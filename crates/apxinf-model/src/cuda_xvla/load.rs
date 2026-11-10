@@ -260,22 +260,16 @@ pub(crate) fn load_action(
         });
     }
 
-    let time_tokens = device_bf16(
-        ctx,
-        &[config.profile.num_flow_steps, dim_time],
-        &timestep_table(
-            config.profile.num_flow_steps,
-            dim_time,
-            head.time_max_period,
-        ),
-    )?;
-
-    // Everything the captured flow loop reads that is constant for the
-    // checkpoint is built here: the per-step timestep rows broadcast over the
-    // chunk, the proprio broadcast table, and the gripper masks.
     let horizon = config.profile.action_horizon;
     let steps = config.profile.num_flow_steps;
-    let time_values = tensor_values(&time_tokens)?;
+    let time_values = timestep_table(steps, dim_time, head.time_max_period);
+    let time_tokens = device_bf16(ctx, &[steps, dim_time], &time_values)?;
+
+    // Everything the captured flow loop reads that is constant for the
+    // checkpoint is built here, from host values: the per-step timestep rows
+    // broadcast over the chunk, the proprio broadcast table, and the gripper
+    // masks. Reading any of these back from the device would be a host copy
+    // inside the captured region.
     let mut time_block = Vec::with_capacity(steps * horizon * dim_time);
     for step in 0..steps {
         let row = &time_values[step * dim_time..(step + 1) * dim_time];
