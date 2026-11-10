@@ -270,6 +270,32 @@ pub(crate) fn load_action(
         ),
     )?;
 
+    // Everything the captured flow loop reads that is constant for the
+    // checkpoint is built here: the per-step timestep rows broadcast over the
+    // chunk, the proprio broadcast table, and the gripper masks.
+    let horizon = config.profile.action_horizon;
+    let steps = config.profile.num_flow_steps;
+    let time_values = tensor_values(&time_tokens)?;
+    let mut time_block = Vec::with_capacity(steps * horizon * dim_time);
+    for step in 0..steps {
+        let row = &time_values[step * dim_time..(step + 1) * dim_time];
+        for _ in 0..horizon {
+            time_block.extend_from_slice(row);
+        }
+    }
+    let time_block = device_bf16(ctx, &[steps * horizon, dim_time], &time_block)?;
+    let broadcast_horizon = RowTable::prepare(ctx, &vec![0u32; horizon], 1)?;
+    let mut keep = vec![1.0f32; horizon * dim_action];
+    let mut inverse = vec![0.0f32; horizon * dim_action];
+    for row in 0..horizon {
+        for column in config.action_space.gripper_indices {
+            keep[row * dim_action + column] = 0.0;
+            inverse[row * dim_action + column] = 1.0;
+        }
+    }
+    let gripper_keep = device_bf16(ctx, &[horizon, dim_action], &keep)?;
+    let gripper_inverse = device_bf16(ctx, &[horizon, dim_action], &inverse)?;
+
     Ok(ActionHeadWeights {
         vlm_proj,
         aux_visual_proj,
@@ -280,6 +306,10 @@ pub(crate) fn load_action(
         soft_prompt,
         blocks,
         time_tokens,
+        time_block,
+        broadcast_horizon,
+        gripper_keep,
+        gripper_inverse,
     })
 }
 

@@ -38,7 +38,7 @@ pub fn generate_actions(
         x1,
         &mut |_, _| Ok(()),
     )?;
-    layers::sigmoid_columns(ctx, &action, config.action_space.gripper_indices)
+    layers::sigmoid_columns(ctx, &action, &weights.gripper_keep, &weights.gripper_inverse)
 }
 
 /// Linear flow loop, returning the raw (pre-postprocess) final chunk.
@@ -110,16 +110,11 @@ pub fn denoise_actions_probed(
         )));
     }
 
-    // The proprio block and every timestep row are broadcast once, outside the
-    // loop: only the action rows change between flow steps.
-    let proprio_rows = layers::broadcast_row(ctx, proprio, num_actions)?;
-    let time_rows = (1..=steps)
-        .rev()
-        .map(|step| {
-            let row = rows_slice(&weights.time_tokens, step - 1, 1)?.reshape(vec![head.dim_time])?;
-            layers::broadcast_row(ctx, &row, num_actions)
-        })
-        .collect::<Result<Vec<_>>>()?;
+    // Both static blocks are pre-broadcast at load time: only the action rows
+    // change between flow steps, and this loop runs inside a captured graph, so
+    // it may not allocate or copy from the host.
+    let proprio_row = proprio.reshape(vec![1, config.action_space.dim_proprio])?;
+    let proprio_rows = weights.broadcast_horizon.gather(ctx, &proprio_row)?;
 
     let mut action = zeros_bf16(ctx, num_actions, dim_action)?;
     for (index, step) in (1..=steps).rev().enumerate() {
@@ -127,7 +122,13 @@ pub fn denoise_actions_probed(
         let scaled_noise = layers::scale(ctx, x1, t)?;
         let scaled_action = layers::scale(ctx, &action, 1.0 - t)?;
         let noisy = layers::add(ctx, &scaled_noise, &scaled_action)?;
-        let tokens = layers::pack_action_tokens(ctx, &noisy, &proprio_rows, &time_rows[index])?;
+        let time_rows = ops::elementwise::contiguous_rows(
+            ctx,
+            &weights.time_block,
+            index * num_actions,
+            num_actions,
+        )?;
+        let tokens = layers::pack_action_tokens(ctx, &noisy, &proprio_rows, &time_rows)?;
         action = forward(
             ctx,
             weights,

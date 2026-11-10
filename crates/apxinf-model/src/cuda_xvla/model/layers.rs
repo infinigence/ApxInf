@@ -7,7 +7,7 @@
 
 use apxinf_core::{DType, Error, Result, Shape, Tensor};
 
-use super::super::backend::{ops, transfers, Context, DeviceBuffer};
+use super::super::backend::{ops, Context, DeviceBuffer};
 use super::super::weights::LayerNormWeights;
 
 /// `x @ weight^T (+ bias)`, BF16 in and out.
@@ -155,32 +155,27 @@ pub(super) fn scale(ctx: &Context, x: &Tensor, factor: f32) -> Result<Tensor> {
     Ok(out)
 }
 
-/// Sigmoid over two named columns, every other column copied unchanged.
+/// Sigmoid over the gripper columns, every other column copied unchanged.
 ///
 /// The ee6d action space stores the gripper command as a logit; the reference
-/// postprocess squashes exactly those two columns of the final chunk. The mask
-/// form is used because the columns are not contiguous: `x*keep + sigmoid(x)*inv`
-/// reproduces `x` bit-for-bit where `keep` is one and changes only the gripper.
+/// postprocess squashes exactly those two columns of the final chunk. `keep` is
+/// one everywhere except those columns and `inverse` is its complement, both
+/// built once at load time — the columns are not contiguous, and nothing here
+/// may touch the host once the flow loop is captured.
 pub(super) fn sigmoid_columns(
     ctx: &Context,
     x: &Tensor,
-    columns: [usize; 2],
+    keep: &Tensor,
+    inverse: &Tensor,
 ) -> Result<Tensor> {
     let dims = x.shape().dims();
-    if dims.len() != 2 || columns[0] >= dims[1] || columns[1] >= dims[1] {
+    if dims.len() != 2 || keep.shape().dims() != dims || inverse.shape().dims() != dims {
         return Err(Error::Other(format!(
-            "X-VLA gripper columns {columns:?} are outside {dims:?}"
+            "X-VLA gripper masks {:?}/{:?} do not match {dims:?}",
+            keep.shape().dims(),
+            inverse.shape().dims()
         )));
     }
-    let mut keep = vec![1.0f32; dims[1]];
-    let mut inverse = vec![0.0f32; dims[1]];
-    for column in columns {
-        keep[column] = 0.0;
-        inverse[column] = 1.0;
-    }
-    let keep = broadcast_row(ctx, &to_bf16_vector(ctx, &keep)?, dims[0])?;
-    let inverse = broadcast_row(ctx, &to_bf16_vector(ctx, &inverse)?, dims[0])?;
-
     let mut activated = ctx.allocate_output(x.shape().clone(), DType::BF16)?;
     let mut args =
         ops::PointwiseArgs::new(ops::PointwiseSemantic::BiasActivation, x, &mut activated);
@@ -188,14 +183,10 @@ pub(super) fn sigmoid_columns(
     ops::pointwise(ctx, args)?;
 
     let unaffected = ctx.allocate_output(x.shape().clone(), DType::BF16)?;
-    ops::elementwise::mul(ctx, x, &keep, &unaffected)?;
+    ops::elementwise::mul(ctx, x, keep, &unaffected)?;
     let squashed = ctx.allocate_output(x.shape().clone(), DType::BF16)?;
-    ops::elementwise::mul(ctx, &activated, &inverse, &squashed)?;
+    ops::elementwise::mul(ctx, &activated, inverse, &squashed)?;
     add(ctx, &unaffected, &squashed)
-}
-
-fn to_bf16_vector(ctx: &Context, values: &[f32]) -> Result<Tensor> {
-    transfers::to_cuda(&Tensor::from_f32(Shape::new(vec![values.len()]), values)?, ctx.device_id())
 }
 
 /// Pack `[action | proprio | time]` rows for the flow head.
@@ -312,6 +303,16 @@ pub(crate) struct RowTable {
     indices: DeviceBuffer,
     rows: usize,
     input_rows: usize,
+}
+
+impl std::fmt::Debug for RowTable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RowTable")
+            .field("rows", &self.rows)
+            .field("input_rows", &self.input_rows)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RowTable {

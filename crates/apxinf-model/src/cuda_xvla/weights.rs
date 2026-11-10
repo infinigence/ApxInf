@@ -201,6 +201,15 @@ pub struct ActionHeadWeights {
     /// Precomputed timestep embeddings `[flow_steps, dim_time]`, row `k` for
     /// `t = (k + 1) / flow_steps`.
     pub time_tokens: Tensor,
+    /// `flow_steps * action_horizon` rows, each step's timestep broadcast over
+    /// the whole chunk, so the flow loop never allocates or copies.
+    pub time_block: Tensor,
+    /// Broadcasts the single proprioception row over `action_horizon` rows.
+    pub broadcast_horizon: RowTable,
+    /// `[action_horizon, dim_action]` masks that leave every column of the
+    /// final chunk untouched except the two gripper logits.
+    pub gripper_keep: Tensor,
+    pub gripper_inverse: Tensor,
 }
 
 impl ActionHeadWeights {
