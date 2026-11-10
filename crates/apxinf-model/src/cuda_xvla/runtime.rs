@@ -125,6 +125,10 @@ impl VlaRuntime for XvlaRuntime {
     }
 
     fn infer(&self, request: &VlaRequest<'_>) -> Result<Action> {
+        // Reject a malformed request before the cached plan is replaced: the
+        // spec check below evicts a captured plan on any change, and a request
+        // that then fails validation would cost the next call a full recapture.
+        request_parts(&self.config, request)?;
         let spec = request.observation.inference_spec();
         let needs_plan = {
             let cache = self.prepared.borrow();
@@ -485,7 +489,7 @@ impl XvlaGraphs {
         let frame_bytes = side * side * 3;
         let hidden = config.head.hidden_size;
         let image_tokens = config.vision.feature_sides(side)[3].pow(2) + 1;
-        let aux_rows = profile.tokens * (profile.num_views - 1);
+        let aux_rows = config.aux_tokens();
         let latent_shape = [profile.action_horizon, config.action_space.dim_action];
 
         let raw_rgb = DeviceBuffer::alloc(parts.views * frame_bytes, ctx.device_id())
