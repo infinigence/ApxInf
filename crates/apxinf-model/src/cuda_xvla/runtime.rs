@@ -456,7 +456,12 @@ struct XvlaGraphs {
     views: usize,
     domain: usize,
     buffers: StageBuffers,
-    workspace: ops::ExecutionSession,
+    // One session per captured stage: prepare records the operator order a
+    // replay must follow, so a stage captured against a session prepared for
+    // the whole pipeline would mismatch at its first operator.
+    vision_workspace: ops::ExecutionSession,
+    language_workspace: ops::ExecutionSession,
+    flow_workspace: ops::ExecutionSession,
     vision: Box<dyn Graph>,
     language: Box<dyn Graph>,
     flow: Box<dyn Graph>,
@@ -537,7 +542,7 @@ impl XvlaGraphs {
             indices,
         };
 
-        let (workspace, vision, language, flow) = {
+        let captured = {
             let body = StageBody {
                 ctx,
                 config: config.as_ref(),
@@ -547,41 +552,59 @@ impl XvlaGraphs {
                 domain: parts.domain,
                 buffers: &buffers,
             };
-            let mut capacity = INITIAL_WORKSPACE_BYTES;
-            let (workspace, peak) = loop {
-                let workspace = ops::ExecutionSession::with_capacity(capacity, ctx.device_id())?;
-                match warmup(backend, &workspace, &body) {
-                    Ok(peak) => break (workspace, peak),
-                    Err(error)
-                        if is_workspace_exhaustion(&error) && capacity < MAX_WORKSPACE_BYTES =>
-                    {
-                        capacity = (capacity * 2).min(MAX_WORKSPACE_BYTES);
+            let stages: [(&str, &dyn Fn() -> Result<()>); 3] = [
+                ("vision", &|| body.vision()),
+                ("language", &|| body.language()),
+                ("action", &|| body.action()),
+            ];
+            let mut sessions = Vec::with_capacity(stages.len());
+            let mut graphs = Vec::with_capacity(stages.len());
+            for (label, stage) in stages {
+                let mut capacity = INITIAL_WORKSPACE_BYTES;
+                let session = loop {
+                    let session = ops::ExecutionSession::with_capacity(capacity, ctx.device_id())?;
+                    match ops::prepare_with_session(&session, stage) {
+                        Ok(()) => break session,
+                        Err(error)
+                            if is_workspace_exhaustion(&error) && capacity < MAX_WORKSPACE_BYTES =>
+                        {
+                            capacity = (capacity * 2).min(MAX_WORKSPACE_BYTES);
+                        }
+                        Err(error) => return Err(error),
                     }
-                    Err(error) => return Err(error),
-                }
-            };
-            eprintln!(
-                "[apxinf] X-VLA warmup arena: capacity={} MiB peak={} MiB",
-                workspace.capacity() / (1024 * 1024),
-                peak / (1024 * 1024)
-            );
-            let (vision, _) = backend
-                .capture_graph(|| ops::with_session(&workspace, || body.vision()))
-                .map_err(|error| Error::Other(format!("X-VLA vision graph capture: {error}")))?;
-            let (language, _) = backend
-                .capture_graph(|| ops::with_session(&workspace, || body.language()))
-                .map_err(|error| Error::Other(format!("X-VLA language graph capture: {error}")))?;
-            let (flow, _) = backend
-                .capture_graph(|| ops::with_session(&workspace, || body.action()))
-                .map_err(|error| Error::Other(format!("X-VLA action graph capture: {error}")))?;
-            (workspace, vision, language, flow)
+                };
+                backend.synchronize()?;
+                let (graph, ()) = backend
+                    .capture_graph(|| ops::with_session(&session, stage))
+                    .map_err(|error| {
+                        Error::Other(format!("X-VLA {label} graph capture: {error}"))
+                    })?;
+                eprintln!(
+                    "[apxinf] X-VLA {label} arena: capacity={} MiB used={} MiB",
+                    session.capacity() / (1024 * 1024),
+                    session.used() / (1024 * 1024)
+                );
+                sessions.push(session);
+                graphs.push(graph);
+            }
+            let flow = graphs.pop().expect("action graph");
+            let language = graphs.pop().expect("language graph");
+            let vision = graphs.pop().expect("vision graph");
+            let flow_workspace = sessions.pop().expect("action session");
+            let language_workspace = sessions.pop().expect("language session");
+            let vision_workspace = sessions.pop().expect("vision session");
+            (vision_workspace, language_workspace, flow_workspace, vision, language, flow)
         };
 
+        let (vision_workspace, language_workspace, flow_workspace, vision, language, flow) =
+            captured;
         let plan = Self {
             views: parts.views,
             domain: parts.domain,
             buffers,
-            workspace,
+            vision_workspace,
+            language_workspace,
+            flow_workspace,
             vision,
             language,
             flow,
@@ -595,8 +618,8 @@ impl XvlaGraphs {
             "[apxinf] X-VLA captured CUDA graphs: views={} domain={} arena={} MiB used={} MiB",
             plan.views,
             plan.domain,
-            plan.workspace.capacity() / (1024 * 1024),
-            plan.workspace.used() / (1024 * 1024)
+            plan.vision_workspace.capacity() / (1024 * 1024),
+            plan.vision_workspace.used() / (1024 * 1024)
         );
         Ok(plan)
     }
@@ -718,28 +741,6 @@ impl StageBody<'_> {
     }
 }
 
-fn warmup(
-    backend: &RuntimeBackend,
-    workspace: &ops::ExecutionSession,
-    body: &StageBody<'_>,
-) -> Result<usize> {
-    backend.synchronize()?;
-    // One prepared traversal per stage installs every native execution the
-    // captured pass will reuse; cuda-new rejects an unprepared operator during
-    // capture rather than tuning inside it.
-    let mut peak = 0;
-    for stage in 0..3 {
-        ops::prepare_with_session(workspace, || match stage {
-            0 => body.vision(),
-            1 => body.language(),
-            _ => body.action(),
-        })?;
-        backend.synchronize()?;
-        peak = peak.max(workspace.used());
-    }
-    Ok(peak)
-}
-
 /// Normalize `views` packed RGB frames into token-major BF16 `[views * S², 3]`
 /// rows with the checkpoint's CLIP mean/std.
 fn normalize_views(
@@ -748,7 +749,10 @@ fn normalize_views(
     views: usize,
     side: usize,
 ) -> Result<Tensor> {
-    let tokens = ctx.allocate_output(Shape::new(vec![views * side * side, 3]), DType::BF16)?;
+    let tokens = ctx.allocate_output(
+        Shape::new(vec![views * side * side, 3]),
+        DType::BF16,
+    )?;
     ops::preprocess::preprocess(
         ctx,
         ops::preprocess::PreprocessArgs {
