@@ -174,6 +174,17 @@ pub struct XvlaConfig {
 }
 
 impl XvlaConfig {
+    /// Spatial features plus the pooled token emitted for each image view.
+    pub(crate) fn image_tokens(&self) -> usize {
+        self.vision.feature_sides(self.profile.image_size)[3].pow(2) + 1
+    }
+
+    /// Rows the auxiliary stream carries: image features of every view after
+    /// the first. Text length does not enter this count.
+    pub(crate) fn aux_tokens(&self) -> usize {
+        self.image_tokens() * (self.profile.num_views - 1)
+    }
+
     /// Validated X-VLA-Libero profile.
     pub fn xvla_libero() -> Self {
         Self {
@@ -435,6 +446,17 @@ fn fixed4<T: Copy>(values: &[T]) -> Result<[T; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auxiliary_stream_size_is_independent_of_text_length() {
+        let mut config = XvlaConfig::xvla_libero();
+        // Deliberately break the production profile's 50-image/50-text coincidence.
+        config.profile.tokens = 17;
+        assert_eq!(config.image_tokens(), 50);
+        assert_eq!(config.aux_tokens(), 100);
+        config.profile.num_views = 2;
+        assert_eq!(config.aux_tokens(), 50);
+    }
 
     #[test]
     fn validated_profile_roundtrips() {

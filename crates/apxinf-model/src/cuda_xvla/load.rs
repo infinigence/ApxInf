@@ -187,7 +187,7 @@ pub(crate) fn load_action(
 
     let image_tokens = config.vision.feature_sides(config.profile.image_size)[3].pow(2) + 1;
     let merged_tokens = image_tokens + config.profile.tokens;
-    let aux_tokens = config.profile.tokens * (config.profile.num_views - 1);
+    let aux_tokens = config.aux_tokens();
     let position_tokens = config.profile.action_horizon + merged_tokens + aux_tokens;
     let positions = take_f32(
         tensors,

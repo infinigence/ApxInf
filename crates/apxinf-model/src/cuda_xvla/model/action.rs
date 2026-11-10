@@ -64,7 +64,7 @@ pub fn denoise_actions_probed(
 
     let image_tokens = config.vision.feature_sides(config.profile.image_size)[3].pow(2) + 1;
     let merged_tokens = image_tokens + config.profile.tokens;
-    let aux_tokens = config.profile.tokens * (config.profile.num_views - 1);
+    let aux_tokens = config.aux_tokens();
     let expected_positions = num_actions + merged_tokens + aux_tokens;
 
     if vlm_features.dtype() != DType::BF16
@@ -463,7 +463,7 @@ mod tests {
         let hidden = config.head.hidden_size;
         let image_tokens = config.vision.feature_sides(config.profile.image_size)[3].pow(2) + 1;
         let merged_tokens = image_tokens + config.profile.tokens;
-        let aux_tokens = config.profile.tokens * (config.profile.num_views - 1);
+        let aux_tokens = config.aux_tokens();
         let num_actions = config.profile.action_horizon;
         let dim_action = config.action_space.dim_action;
 
