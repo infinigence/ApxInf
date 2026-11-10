@@ -122,10 +122,12 @@ pub fn denoise_actions_probed(
         let scaled_noise = layers::scale(ctx, x1, t)?;
         let scaled_action = layers::scale(ctx, &action, 1.0 - t)?;
         let noisy = layers::add(ctx, &scaled_noise, &scaled_action)?;
+        // `time_block` is stored in ascending `t`, while the loop descends, so
+        // the first denoising step reads the last block.
         let time_rows = ops::elementwise::contiguous_rows(
             ctx,
             &weights.time_block,
-            index * num_actions,
+            (steps - 1 - index) * num_actions,
             num_actions,
         )?;
         let tokens = layers::pack_action_tokens(ctx, &noisy, &proprio_rows, &time_rows)?;
