@@ -615,6 +615,10 @@ the preserved kernels with the same arithmetic and parameter order.
 | `embedding_gather` | `apxinf_gather_embedding` | plain BF16 row gather; **not** `GatherSemantic::EmbeddingLookup`, which always applies Gemma's `sqrt(cols)` scale and indexes with `u32` |
 | **sampling.rs** (↔ `abi/sampling.rs` ↔ `kernels/custom/sampling_argmax.cu`) | | |
 | `argmax` | `apxinf_sampling_argmax` | greedy selection; correctly fixed — no variants expected |
+| `softmax` | `apxinf_attention_fixed_decode_softmax_bf16` / `_f32` | unmasked row softmax; reaches the preserved decode softmax with one head and a full-width offset, so the causal window always covers the row |
+| **conv.rs** (↔ `abi/conv.rs` ↔ `kernels/custom/conv_ops.cu`) | | |
+| `im2col(Im2colArgs)` | `apxinf_conv_im2col` | unfold kernel taps of a token-major image; kernel, stride and padding are fields, output geometry is derived |
+| `depthwise_conv2d(DepthwiseConv2dArgs)` | `apxinf_conv_depthwise_conv2d` | depthwise convolution, unit stride, `(kernel - 1) / 2` padding |
 | **crate-root `sampling.rs`** (↔ `raw/sampling.rs` ↔ `kernels/custom/sampling.cuh`) | | stateful samplers: workspace + device RNG |
 | `create_token_sampler` / `create_normal_generator` | `apxinf_sampling_sample_token` etc. | return `cudaError_t`, so they are declared through `raw/` rather than `abi/` — that split is the error convention, not an inconsistency |
 | **quantization/block.rs** (↔ private `gemm/nvfp4_scales.rs` ↔ `abi/gemm.rs` ↔ `kernels/cutlass/ops/gemm/gemm_nvfp4_sm100.cu`) | | |
