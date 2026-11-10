@@ -328,10 +328,40 @@ fn request_parts<'a, 'lat>(
             profile.num_views
         )));
     }
+    // Vocabulary and position-table bounds: a token the table cannot address
+    // would otherwise fail inside the captured gather, where the error reads as
+    // a capture failure instead of a rejected request.
+    if let Some(id) = observation
+        .token_ids
+        .iter()
+        .find(|&&id| id as usize >= config.text.vocab_size)
+    {
+        return Err(Error::Other(format!(
+            "X-VLA token id {id} is outside vocabulary size {}",
+            config.text.vocab_size
+        )));
+    }
+    let image_tokens = config.vision.feature_sides(side)[3].pow(2) + 1;
+    if image_tokens + observation.token_ids.len() > config.text.max_positions {
+        return Err(Error::Other(
+            "X-VLA input exceeds the text position table".into(),
+        ));
+    }
     let state = observation
         .state
         .as_ref()
         .ok_or_else(|| Error::Other("X-VLA requires proprioception (Observation.state)".into()))?;
+    // Shape, dtype and device of the host tensors are checked here rather than
+    // in `XvlaGraphs::capture`, so a malformed request is rejected before the
+    // plan is replaced and cannot set the sticky capture fallback.
+    validate_host_float(state, &[config.action_space.dim_proprio], "proprioception")?;
+    if let InitialLatent::Provided(tensor) = request.initial_latent {
+        validate_host_float(
+            tensor,
+            &[profile.action_horizon, config.action_space.dim_action],
+            "initial latent",
+        )?;
+    }
     let domain = request.metadata.embodiment_id.ok_or_else(|| {
         Error::Other("X-VLA requires a domain id (VlaMetadata.embodiment_id)".into())
     })?;
@@ -777,15 +807,7 @@ fn copy_into(destination: &Tensor, source: &Tensor, ctx: &Context) -> Result<()>
 
 /// Convert one host float tensor of `dims` into a CPU BF16 tensor.
 fn host_bf16(tensor: &Tensor, dims: &[usize], label: &str) -> Result<Tensor> {
-    if tensor.device() != Device::Cpu {
-        return Err(Error::Other(format!("X-VLA {label} must be a CPU tensor")));
-    }
-    if tensor.shape().dims() != dims {
-        return Err(Error::Other(format!(
-            "X-VLA {label} shape {:?} does not match {dims:?}",
-            tensor.shape().dims()
-        )));
-    }
+    validate_host_float(tensor, dims, label)?;
     match tensor.dtype() {
         DType::BF16 => Ok(tensor.clone()),
         DType::F32 | DType::F16 => {
@@ -796,6 +818,26 @@ fn host_bf16(tensor: &Tensor, dims: &[usize], label: &str) -> Result<Tensor> {
                 .collect();
             Tensor::from_bf16(dims.to_vec(), &rounded)
         }
+        _ => unreachable!("host dtype was validated"),
+    }
+}
+
+/// Device, shape and dtype checks for a host-side request tensor.
+///
+/// Performs no upload and mutates no graph state, so it is safe to call while
+/// validating a request that will never run.
+fn validate_host_float(tensor: &Tensor, dims: &[usize], label: &str) -> Result<()> {
+    if tensor.device() != Device::Cpu {
+        return Err(Error::Other(format!("X-VLA {label} must be a CPU tensor")));
+    }
+    if tensor.shape().dims() != dims {
+        return Err(Error::Other(format!(
+            "X-VLA {label} shape {:?} does not match {dims:?}",
+            tensor.shape().dims()
+        )));
+    }
+    match tensor.dtype() {
+        DType::BF16 | DType::F32 | DType::F16 => Ok(()),
         dtype => Err(Error::Other(format!(
             "X-VLA {label} must be f32, f16 or bf16, got {dtype}"
         ))),
@@ -814,10 +856,62 @@ mod tests {
 
     use apxinf_core::{Device, Shape, Tensor};
 
-    use super::load_runtime;
+    use super::{load_runtime, request_parts};
+    use crate::cuda_xvla::config::XvlaConfig;
     use crate::vla::{
         ImageLayout, Observation, VisionObservation, VlaMetadata, VlaRequest, VlaRuntime,
     };
+
+    fn valid_request_inputs() -> (Observation, Tensor) {
+        let config = XvlaConfig::xvla_libero();
+        (
+            Observation {
+                vision: VisionObservation::RgbU8 {
+                    bytes: vec![127; config.profile.image_size.pow(2) * 3],
+                    layout: ImageLayout::Nhwc,
+                },
+                token_ids: vec![0; config.profile.tokens],
+                state: Some(Tensor::from_f32(Shape::new(vec![20]), &[0.0; 20]).unwrap()),
+                action_mask: None,
+            },
+            Tensor::from_f32(Shape::new(vec![30, 20]), &[0.0; 600]).unwrap(),
+        )
+    }
+
+    fn with_domain<'a>(observation: &'a Observation, latent: &'a Tensor) -> VlaRequest<'a> {
+        VlaRequest::provided_with_metadata(
+            observation,
+            latent,
+            VlaMetadata {
+                embodiment_id: Some(0),
+                ..VlaMetadata::default()
+            },
+        )
+    }
+
+    /// Malformed tensors and tokens are rejected by `request_parts` itself, so
+    /// no capture is attempted and no fallback can be latched.
+    #[test]
+    fn request_validation_rejects_before_any_capture() {
+        let config = XvlaConfig::xvla_libero();
+        let (observation, latent) = valid_request_inputs();
+        assert!(request_parts(&config, &with_domain(&observation, &latent)).is_ok());
+
+        let mut bad = observation.clone();
+        bad.state = Some(Tensor::from_f32(Shape::new(vec![1, 20]), &[0.0; 20]).unwrap());
+        assert!(request_parts(&config, &with_domain(&bad, &latent)).is_err());
+        bad.state = Some(Tensor::from_i32(Shape::new(vec![20]), &[0; 20]).unwrap());
+        assert!(request_parts(&config, &with_domain(&bad, &latent)).is_err());
+        bad.state = observation.state.clone();
+        bad.token_ids[0] = config.text.vocab_size as u32;
+        assert!(request_parts(&config, &with_domain(&bad, &latent)).is_err());
+        bad.token_ids = observation.token_ids.clone();
+        bad.token_ids.pop();
+        assert!(request_parts(&config, &with_domain(&bad, &latent)).is_err());
+        // A latent of the wrong rank is caught here, not inside capture.
+        let wrong_latent = Tensor::from_f32(Shape::new(vec![600]), &[0.0; 600]).unwrap();
+        assert!(request_parts(&config, &with_domain(&observation, &wrong_latent)).is_err());
+    }
 
     fn read_f32(path: &Path) -> Vec<f32> {
         let bytes = std::fs::read(path)
