@@ -188,7 +188,7 @@ fn im2col_rejects_an_output_that_disagrees_with_the_geometry() {
     )
     .unwrap_err();
     assert!(
-        error.to_string().contains("column count"),
+        error.to_string().contains("im2col output must be"),
         "unexpected error: {error}"
     );
 }

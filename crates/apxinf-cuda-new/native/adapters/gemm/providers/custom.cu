@@ -225,11 +225,13 @@ cudaError_t launch_postprocess(const Spec& spec,
         reinterpret_cast<uintptr_t>(bindings.output) % 8 == 0) {
       bias_activation_bf16_packed4_kernel<<<std::min<int64_t>((count / 4 + 255) / 256, 4096), 256, 0, stream>>>(
           static_cast<const __nv_bfloat16*>(projection), nullptr,
-          static_cast<__nv_bfloat16*>(bindings.output), count / 4, spec.n, 3);
+          static_cast<__nv_bfloat16*>(bindings.output), count / 4, spec.n, 3,
+          0.0f);
     } else {
       bias_activation_bf16_kernel<<<std::min<int64_t>((count + 255) / 256, 4096), 256, 0, stream>>>(
           static_cast<const __nv_bfloat16*>(projection), nullptr,
-          static_cast<__nv_bfloat16*>(bindings.output), count, spec.n, 3);
+          static_cast<__nv_bfloat16*>(bindings.output), count, spec.n, 3,
+          0.0f);
     }
     return cudaGetLastError();
   }
