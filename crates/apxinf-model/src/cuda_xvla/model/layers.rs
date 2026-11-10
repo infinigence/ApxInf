@@ -229,10 +229,11 @@ pub(super) fn split_qkv(
     head_dim: usize,
 ) -> Result<(Tensor, Tensor, Tensor)> {
     let dims = qkv.shape().dims();
-    if dims.len() != 2 || dims[1] != heads * head_dim {
+    // A packed projection carries Q, K and V side by side.
+    if dims.len() != 2 || dims[1] != 3 * heads * head_dim {
         return Err(Error::Other(format!(
             "X-VLA QKV split expects [tokens, {}], got {dims:?}",
-            heads * head_dim
+            3 * heads * head_dim
         )));
     }
     let tokens = dims[0];
