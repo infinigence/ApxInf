@@ -202,6 +202,14 @@ pub(crate) fn load_action(
 
     let norm = take_layer_norm(ctx, tensors, &format!("{prefix}.norm"), hidden)?;
 
+    // The packed action token is `[action | proprio | time]`, and the action
+    // space zeroes the gripper channels of both action and proprio blocks.
+    let gripper_input_rows: Vec<usize> = config
+        .action_space
+        .gripper_indices
+        .iter()
+        .flat_map(|&column| [column, dim_action + column])
+        .collect();
     let action_encoder = take_domain_linear(
         ctx,
         tensors,
@@ -209,6 +217,7 @@ pub(crate) fn load_action(
         head.num_domains,
         dim_action + dim_proprio + dim_time,
         hidden,
+        &gripper_input_rows,
     )?;
     let action_decoder = take_domain_linear(
         ctx,
@@ -217,6 +226,7 @@ pub(crate) fn load_action(
         head.num_domains,
         hidden,
         dim_action,
+        &[],
     )?;
 
     let soft_prompt = device_bf16(
@@ -315,12 +325,21 @@ fn take_domain_linear(
     domains: usize,
     input_dim: usize,
     output_dim: usize,
+    zero_input_rows: &[usize],
 ) -> Result<DomainLinearWeights> {
-    let weight = take_f32(
+    let mut weight = take_f32(
         tensors,
         &format!("{prefix}.fc.weight"),
         &[domains, output_dim * input_dim],
     )?;
+    // The reference zeroes these input channels before the projection, so the
+    // same zeros belong in the weight rows: identical result, no per-step mask.
+    for domain in 0..domains {
+        for row in zero_input_rows {
+            let start = domain * input_dim * output_dim + row * output_dim;
+            weight[start..start + output_dim].fill(0.0);
+        }
+    }
     Ok(DomainLinearWeights {
         weight: device_bf16(ctx, &[domains * input_dim, output_dim], &weight)?,
         bias: device_bf16(

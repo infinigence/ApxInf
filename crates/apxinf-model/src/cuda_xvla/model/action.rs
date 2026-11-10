@@ -496,6 +496,7 @@ mod tests {
         let step_reference = read_f32(&case.join("step_actions.f32"));
         let step_len = num_actions * dim_action;
 
+        let dump = std::env::var("XVLA_ACTION_DUMP").ok();
         let mut probe = |name: &str, action: &Tensor| -> apxinf_core::Result<()> {
             let index: usize = name
                 .strip_prefix("step.")
@@ -507,6 +508,11 @@ mod tests {
                 &values,
                 &step_reference[index * step_len..(index + 1) * step_len],
             );
+            if let Some(root) = &dump {
+                let path = std::path::Path::new(root).join(format!("ours_step_{index}.f32"));
+                let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+                std::fs::write(&path, bytes).unwrap();
+            }
             Ok(())
         };
         let final_raw = denoise_actions_probed(
