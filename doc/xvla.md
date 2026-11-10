@@ -4,10 +4,10 @@ X-VLA is a cross-embodiment VLA: a FLORENCE-2 vision-language stack with a
 soft-prompted, domain-aware action transformer. This port lives in
 `crates/apxinf-model/src/cuda_xvla/` as a backend-native CUDA port per the
 [module rule](model-layer-architecture.md#where-backend-native-model-code-lives):
-it talks to cuda-new through `crate::accelerator::cuda` and its own kernels
-(`crates/apxinf-cuda/src/kernels/xvla_ops.rs`), imports no other model module,
-and registers under the key `xvla` (the checkpoint `config.json`
-`model_type`).
+it talks to cuda-new through `crate::accelerator` and allocates through
+`ops`, imports no other model module, and registers under the key `xvla-cuda`
+(the checkpoint `config.json` declares `model_type: "xvla"`, which resolves
+through the device suffix).
 
 ## Input contract
 
@@ -23,12 +23,23 @@ and registers under the key `xvla` (the checkpoint `config.json`
 Returns `result["actions"]`, shape `(action_horizon, action_dim)` `(30, 20)`
 for the LIBERO checkpoint, unnormalized.
 
-## Precisions
+## Operators
 
-BF16 end to end (vision tower, language stack, action head). The five custom
-kernels (`rgb_u8_to_normalized_tokens`, `im2col`, `dwconv3x3`, `gelu_erf`,
-`sigmoid`, `gather_rows`, `pack_action_tokens`) run BF16 with CPU-reference
-parity tests in `crates/apxinf-cuda/src/tests/xvla.rs`.
+BF16 end to end (vision tower, language stack, action head). The port adds two
+kernels to cuda-new, in the `conv` family:
+
+- `ops::conv::im2col` — patch-embedding taps, `(c * kh + ky) * kw + kx` order
+- `ops::conv::depthwise_conv2d` — the DaViT channel-wise convolutions
+
+Everything else is composed from operators cuda-new already owns: RGB
+normalization and patchification through `ops::preprocess`, erf-GELU through
+`ops::pointwise::gelu_exact`, the unmasked row softmax of channel attention
+through `ops::attention::softmax`, window attention through one batched
+`ops::attention` call, the gripper postprocess through
+`PointwiseActivation::Sigmoid`, and the flow's action packing through
+`concat_columns` (the reference's gripper-column zeroing is folded into the
+encoder weight rows at load time). CPU-reference parity tests live in
+`crates/apxinf-cuda-new/tests/conv_ops.rs`.
 
 ## Parity
 
@@ -49,9 +60,15 @@ the activation scale of the case).
 
 The harnesses are `#[ignore]`d GPU tests driven by `XVLA_VISION_CASE`,
 `XVLA_VLM_CASE`, `XVLA_ACTION_CASE`, `XVLA_RUNTIME_CASE` and
-`XVLA_CKPT_DIR` (defaults to `~/refs/checkpoints/X-VLA-Libero`).
+`XVLA_CKPT_DIR` (defaults to `~/refs/checkpoints/X-VLA-Libero`). They need the
+oracle dumps; the generator for those is not part of this repository.
 
 ## Measurements
+
+> These numbers were taken against the removed legacy CUDA runtime. The port now
+> runs on `apxinf-cuda-new`; the timings below have **not** been re-measured and
+> the parity table above has **not** been re-run. Treat both as the baseline to
+> reproduce, not as a property of the current code.
 
 RTX 4090 (sm_89, CUDA 12.8), batch 1, two views 224x224, `X-VLA-Libero`:
 
@@ -61,8 +78,10 @@ RTX 4090 (sm_89, CUDA 12.8), batch 1, two views 224x224, `X-VLA-Libero`:
   7.4 s
 
 Reproduce with `python scripts/bench_xvla.py --model-dir <path>`. The Python
-surface always selects `PreferGraph`; `ExecutionPolicy::Eager` is a
-runtime-internal path (the pre-capture warm-up).
+surface always selects `PreferGraph`; the ten-step flow loop, the language stack
+and the vision tower are each captured once per `(views, domain)` pair, with the
+fixed world refreshed before every replay. The eager preflight before capture is
+`ops::prepare_with_session`, not a separate `ExecutionPolicy`.
 
 ## Limits
 
