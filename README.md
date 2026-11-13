@@ -58,7 +58,7 @@ Orin devices, and supports BF16, FP8 and INT8 precisions.
         <ul style="margin-left: 0; padding-left: 16px;">
           <li>NVIDIA CUDA ✅
           </li>
-          <li>AMD ROCm
+          <li>AMD HIP/ROCm
           </li>
           <li>Apple Metal
           </li>
@@ -745,4 +745,5 @@ Scan the QR Code to join our Wechat Group
 
 <div align="left">
   <img src="https://media.githubusercontent.com/media/apxinf/apxinf.brand/refs/heads/main/wechat.jpg" alt="wechat-group" width="256"/>
+  <img src="https://media.githubusercontent.com/media/apxinf/apxinf.brand/refs/heads/main/qrcode.xhs.jpg" alt="xhs-account" width="256"/>
 </div>
