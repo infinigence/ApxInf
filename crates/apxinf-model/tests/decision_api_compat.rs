@@ -62,6 +62,7 @@ fn kind(model: &LoadedModel) -> &'static str {
         LoadedModel::Image(_) => "image",
         LoadedModel::Video(_) => "video",
         LoadedModel::Tts(_) => "tts",
+        LoadedModel::Asr(_) => "asr",
     }
 }
 
