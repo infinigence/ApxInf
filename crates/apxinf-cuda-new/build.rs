@@ -427,6 +427,7 @@ fn main() {
         "embedding/sinusoidal_table.cu",
         "gemm/gemv.cpp",
         "gdn/fixed.cu",
+        "moe/fixed_bf16.cu",
         "norm/fixed_bf16.cu",
         "norm/fixed_decode.cu",
         "norm/fixed_f16.cu",

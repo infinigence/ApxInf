@@ -1,7 +1,8 @@
 """Concrete per-model L2 policies - the volatile part of the policy layer.
 
 One module per model family (:mod:`~apxinf.policies.impls.pi05`,
-:mod:`~apxinf.policies.impls.pi0fast`, :mod:`~apxinf.policies.impls.qwen_drive`,
+:mod:`~apxinf.policies.impls.pi0fast`, :mod:`~apxinf.policies.impls.lingbot_vla2`,
+:mod:`~apxinf.policies.impls.qwen_drive`,
 :mod:`~apxinf.policies.impls.smolvla`,
 :mod:`~apxinf.policies.impls.walloss`, and future ``groot``, ...). The stable
 machinery — contracts, registry, dispatch — lives one level up in
@@ -25,6 +26,7 @@ from .cosmos3_edge import Cosmos3EdgePolicy
 from .gpt_sovits import GptSovitsPolicy
 from .gr00t import Gr00tPolicy
 from .molmoact2 import MolmoAct2Policy
+from .lingbot_vla2 import LingbotVla2Policy
 from .pi05 import Pi05Policy
 from .pi0fast import Pi0FastPolicy
 from .qwen3_asr import Qwen3AsrPolicy
@@ -42,6 +44,7 @@ __all__ = [
     "Pi0FastPolicy",
     "Gr00tPolicy",
     "Qwen3AsrPolicy",
+    "LingbotVla2Policy",
     "QwenDrivePolicy",
     "SmolVlaPolicy",
     "WallossPolicy",
