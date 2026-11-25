@@ -35,6 +35,9 @@ cuda-no-nvtx = ["dep:apxinf-cuda-new", "apxinf-model/cuda"]
 mlx = ["dep:apxinf-mlx", "apxinf-mlx/native", "apxinf-model/mlx"]
 # Metal plus Core ML stages on the Apple Neural Engine (for example Clef on GPU+ANE).
 coreml = ["mlx", "apxinf-model/coreml"]
+# Adds os_signpost trace ranges for Instruments, kept as a separate opt-in
+# feature so builds that never profile do not record signposts.
+mlx-signpost = ["mlx", "apxinf-model/mlx-signpost"]
 # Deprecated alias of `cuda`, kept so existing build commands keep working.
 # `cuda` already links cuda-new and enables every CUDA model family, Qwen3.8
 # included — see crates/apxinf-model/Cargo.toml.

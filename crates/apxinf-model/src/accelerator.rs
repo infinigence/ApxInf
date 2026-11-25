@@ -60,6 +60,13 @@ pub(crate) mod hip {
     }
 }
 
+/// Apple seam. What `profiling::trace` needs from this backend is its marker
+/// module, and it is compiled exactly when Apple is the backend that module
+/// picks.
+#[cfg(all(feature = "mlx-signpost", not(feature = "cuda")))]
+pub(crate) mod mlx {
+    pub(crate) use apxinf_mlx::signpost;
+}
 /// Create a backend on the `apxinf-cuda-new` runtime.
 ///
 /// Models written entirely against `dyn Backend` — llama and qwen3-vl — take
