@@ -116,16 +116,40 @@ pub fn ada_rms_norm(
     eps: f32,
     out: &Tensor,
 ) -> Result<()> {
+    ada_rms_norm_at(ctx, x, style, 0, eps, out)
+}
+
+/// [`ada_rms_norm`](self::ada_rms_norm) reading its `[scale; shift]` pair at
+/// `style_offset` inside a wider row. MolmoAct2's step modulation is one
+/// `[9 * width]` projection output; each of a block's three sublayers reads its
+/// own pair from it, so the slice never becomes a copy.
+pub fn ada_rms_norm_at(
+    ctx: &HipContext,
+    x: &Tensor,
+    style: &Tensor,
+    style_offset: usize,
+    eps: f32,
+    out: &Tensor,
+) -> Result<()> {
     let (rows, cols) = rows_cols(x)?;
     same_shape(x, out)?;
-    style_covers(style, 2 * cols)?;
+    style_covers(style, style_offset + 2 * cols)?;
     let (px, ps, py) = (
         bf16_ptr(ctx, x)?,
         bf16_ptr(ctx, style)?,
         bf16_ptr(ctx, out)?,
     );
     check("ada_rms_norm", unsafe {
-        ffi::apxinf_hip_native_ada_rms_norm(px, ps, py, long(rows)?, int(cols)?, eps, ctx.stream())
+        ffi::apxinf_hip_native_ada_rms_norm(
+            px,
+            ps,
+            py,
+            long(rows)?,
+            int(cols)?,
+            int(style_offset)?,
+            eps,
+            ctx.stream(),
+        )
     })
 }
 
@@ -319,10 +343,55 @@ pub fn ada_gate_residual_rms_norm(
     })
 }
 
+/// [`ada_gate_residual_rms_norm`] with both style slices taken at element
+/// offsets inside (possibly shared) modulation rows. `gate_offset` is the
+/// BASE of the (scale, shift, gate) group (the kernel reads its gate slot at
+/// +2*cols); `norm_offset` is the base of a (scale, shift) pair. The
+/// MolmoAct2 action block reads two different groups of ONE modulation row
+/// in each fused tail.
+#[allow(clippy::too_many_arguments)]
+pub fn ada_gate_residual_rms_norm_at(
+    ctx: &HipContext,
+    projection: &Tensor,
+    residual: &Tensor,
+    gate_style: &Tensor,
+    gate_offset: usize,
+    norm_style: &Tensor,
+    norm_offset: usize,
+    eps: f32,
+    hidden: &Tensor,
+    normalized: &Tensor,
+) -> Result<()> {
+    let (rows, cols) = rows_cols(projection)?;
+    for t in [residual, hidden, normalized] {
+        same_shape(projection, t)?;
+    }
+    style_covers(gate_style, gate_offset + 3 * cols)?;
+    style_covers(norm_style, norm_offset + 2 * cols)?;
+    let (pp, pr) = (bf16_ptr(ctx, projection)?, bf16_ptr(ctx, residual)?);
+    let (pg, ps) = (bf16_ptr(ctx, gate_style)?, bf16_ptr(ctx, norm_style)?);
+    let (ph, pn) = (bf16_ptr(ctx, hidden)?, bf16_ptr(ctx, normalized)?);
+    check("ada_gate_residual_rms_norm", unsafe {
+        ffi::apxinf_hip_native_ada_gate_residual_rms_norm_at(
+            pp,
+            pr,
+            pg,
+            ps,
+            ph,
+            pn,
+            long(rows)?,
+            int(cols)?,
+            int(gate_offset)?,
+            int(norm_offset)?,
+            eps,
+            ctx.stream(),
+        )
+    })
+}
+
 /// Modulation vectors carry more segments than any one kernel reads; only the
 /// prefix a kernel uses has to be present.
-fn style_covers(style: &Tensor, elements: usize) -> Result<()> {
-    if style.numel() >= elements {
+fn style_covers(style: &Tensor, elements: usize) -> Result<()> {    if style.numel() >= elements {
         Ok(())
     } else {
         Err(apxinf_core::Error::ShapeMismatch {
