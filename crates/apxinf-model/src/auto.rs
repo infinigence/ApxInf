@@ -88,6 +88,15 @@ pub struct LoadOptions {
     pub d3_text_profile_token_budget: Option<usize>,
     /// Serve fewer camera views than the checkpoint declares.
     pub num_views: Option<usize>,
+    /// Flow-matching denoising step count, overriding the checkpoint's
+    /// schedule. `None` keeps the checkpoint's own value. Families loaded
+    /// through the registry read this field directly; PI0.5 applies the same
+    /// knob through its frontend `config`.
+    pub num_flow_steps: Option<usize>,
+    /// Action chunk length, overriding the checkpoint's horizon. `None`
+    /// keeps the checkpoint's own value; the family validates the result
+    /// against its own limits.
+    pub action_horizon: Option<usize>,
     /// Explicit architecture config, overriding any on-disk `config.json`.
     pub config: Option<Pi05Config>,
     /// When set, load deterministic random weights instead of a checkpoint.

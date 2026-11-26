@@ -605,6 +605,20 @@ __global__ void copy_columns_kernel(const bf16* src, bf16* dst, int rows, int sr
   }
 }
 
+// Copy `rows x cols` elements whose source rows sit `src_row_stride` apart
+// into a dense `rows x cols` destination. This is what materializing a
+// column section of a packed qkv projection costs on the rare path that
+// needs dense k/v; the common path reads the section in place.
+__global__ void copy_rows_strided_kernel(const bf16* src, bf16* dst, int64_t rows, int cols,
+                                         int64_t src_row_stride) {
+  const int64_t count = rows * cols;
+  for (int64_t i = global_index(); i < count; i += grid_stride()) {
+    const int64_t row = i / cols;
+    const int64_t col = i % cols;
+    dst[i] = src[row * src_row_stride + col];
+  }
+}
+
 const bf16* in(const void* p) { return static_cast<const bf16*>(p); }
 bf16* out(void* p) { return static_cast<bf16*>(p); }
 
@@ -722,6 +736,35 @@ extern "C" int apxinf_hip_native_copy_columns(const void* src, void* dst, int ro
   return last_launch_status();
 }
 
+
+
+// SwiGLU over a packed `[rows, 2 * inner]` projection whose rows are
+// `[gate | up]`: `out = silu(gate) * up`. The action expert's gate and up
+// projections consume the same input, so one [rows, in] x [in, 2 * inner]
+// GEMM (211 GB/s measured against 138 for each narrow half) writes this
+// layout directly and this kernel splits it in flight — no second GEMM, no
+// separate silu_mul pass over two tensors.
+__global__ void packed_silu_mul_kernel(const bf16* x, bf16* y, int64_t rows, int inner) {
+  const int64_t count = rows * inner;
+  for (int64_t i = global_index(); i < count; i += grid_stride()) {
+    const int64_t row = i / inner;
+    const int col = static_cast<int>(i - row * inner);
+    const int64_t base = row * 2 * inner;
+    const float g = bf16_to_f32(x[base + col]);
+    const float u = bf16_to_f32(x[base + inner + col]);
+    y[i] = f32_to_bf16(g / (1.0f + expf(-g)) * u);
+  }
+}
+
+extern "C" int apxinf_hip_native_packed_silu_mul(const void* x, void* y, int64_t rows, int inner,
+                                                 void* stream) {
+  if (rows <= 0 || inner <= 0) return kInvalidArgument;
+  const int64_t count = rows * inner;
+  packed_silu_mul_kernel<<<elementwise_grid(count), kElementwiseBlock, 0, as_stream(stream)>>>(
+      in(x), out(y), rows, inner);
+  return last_launch_status();
+}
+
 extern "C" int apxinf_hip_native_silu_mul(const void* gate, const void* up, void* y,
                                           int64_t count, void* stream) {
   if (count <= 0) return kInvalidArgument;
@@ -746,6 +789,93 @@ extern "C" int apxinf_hip_native_euler_update(const void* state, const void* vel
   if (count <= 0) return kInvalidArgument;
   euler_update_kernel<<<elementwise_grid(count), kElementwiseBlock, 0, as_stream(stream)>>>(
       in(state), in(velocity), out(y), count, dt);
+  return last_launch_status();
+}
+
+
+// A gated residual, broadcast per column: `y[r, c] = residual[r, c] + gate[c] *
+// projection[r, c]`. MolmoAct2's action expert applies three of these per block
+// (self-attention, cross-attention, MLP), with the gate a `[width]` vector the
+// step's modulation produced, so the scale never materializes as a matrix.
+__global__ void gated_residual_kernel(const bf16* residual, const bf16* gate,
+                                      const bf16* projection, bf16* y, int64_t rows, int cols) {
+  const int64_t count = rows * cols;
+  for (int64_t i = global_index(); i < count; i += grid_stride()) {
+    const int c = static_cast<int>(i % cols);
+    y[i] = f32_to_bf16(ld(residual, i) + ld(gate, c) * ld(projection, i));
+  }
+}
+
+// `gate_offset` picks the `[width]` gate out of a wider modulation row; see
+// `apxinf_hip_native_ada_rms_norm`'s note on why the offsets exist.
+
+// The Molmo adapter's pooling query: the validity-weighted mean over the
+// `slots` patches a pooled token covers,
+//   y[t, c] = sum_s valid[t, s] * x[t, s, c] / max(1, sum_s valid[t, s]).
+// The 27-wide patch grid does not divide into 2x2 windows, so edge tokens have
+// missing patches; the invalid feature rows are zero, which is why the divisor
+// has to count them out rather than divide by `slots`.
+__global__ void pooled_query_kernel(const bf16* x, const unsigned char* valid, bf16* y,
+                                    int64_t tokens, int slots, int width) {
+  const int64_t count = tokens * width;
+  for (int64_t i = global_index(); i < count; i += grid_stride()) {
+    const int64_t t = i / width;
+    const int c = static_cast<int>(i - t * width);
+    const bf16* window = x + (t * slots) * width;
+    int kept = 0;
+    float sum = 0.0f;
+    for (int s = 0; s < slots; ++s) {
+      if (valid[t * slots + s] == 0) continue;
+      sum += bf16_to_f32(window[static_cast<int64_t>(s) * width + c]);
+      ++kept;
+    }
+    y[i] = f32_to_bf16(sum / static_cast<float>(kept > 0 ? kept : 1));
+  }
+}
+
+
+// Zero the columns a per-plan byte mask marks inactive:
+//   y[r, c] = mask[c] != 0 ? x[r, c] : 0.
+// MolmoAct2's flow loop re-masks the trajectory after every Euler step so the
+// action dimensions a checkpoint does not use (`mask_action_dim_padding`) stay
+// zero: `action_embed` mixes all 32 state columns, so a padded column left
+// carrying noise would perturb the real ones.
+__global__ void column_mask_kernel(const bf16* x, const unsigned char* mask, bf16* y, int64_t rows,
+                                   int cols) {
+  const int64_t count = rows * cols;
+  for (int64_t i = global_index(); i < count; i += grid_stride()) {
+    const int c = static_cast<int>(i % static_cast<int64_t>(cols));
+    const float v = mask[c] != 0 ? bf16_to_f32(x[i]) : 0.0f;
+    y[i] = f32_to_bf16(v);
+  }
+}
+
+extern "C" int apxinf_hip_native_column_mask(const void* x, const void* mask, void* y, int64_t rows,
+                                             int cols, void* stream) {
+  if (rows <= 0 || cols <= 0) return kInvalidArgument;
+  const int64_t count = rows * cols;
+  column_mask_kernel<<<elementwise_grid(count), kElementwiseBlock, 0, as_stream(stream)>>>(
+      in(x), static_cast<const unsigned char*>(mask), out(y), rows, cols);
+  return last_launch_status();
+}
+
+extern "C" int apxinf_hip_native_pooled_query(const void* x, const void* valid, void* y,
+                                              int64_t tokens, int slots, int width,
+                                              void* stream) {
+  if (tokens <= 0 || slots <= 0 || width <= 0) return kInvalidArgument;
+  const int64_t count = tokens * width;
+  pooled_query_kernel<<<elementwise_grid(count), kElementwiseBlock, 0, as_stream(stream)>>>(
+      in(x), static_cast<const unsigned char*>(valid), out(y), tokens, slots, width);
+  return last_launch_status();
+}
+
+extern "C" int apxinf_hip_native_gated_residual(const void* residual, const void* gate,
+                                                const void* projection, void* y, int64_t rows,
+                                                int cols, int gate_offset, void* stream) {
+  if (rows <= 0 || cols <= 0 || gate_offset < 0) return kInvalidArgument;
+  const int64_t count = rows * cols;
+  gated_residual_kernel<<<elementwise_grid(count), kElementwiseBlock, 0, as_stream(stream)>>>(
+      in(residual), in(gate) + gate_offset, in(projection), out(y), rows, cols);
   return last_launch_status();
 }
 
@@ -806,6 +936,47 @@ extern "C" int apxinf_hip_native_split_qkv_bias(const void* qkv, const void* bia
   if (tokens <= 0 || width <= 0) return kInvalidArgument;
   split_qkv_bias_kernel<<<tokens, kElementwiseBlock, 0, as_stream(stream)>>>(
       in(qkv), in(bias), out(q), out(k), out(v), width);
+  return last_launch_status();
+}
+
+// Split a packed [tokens, qw + kw + vw] projection into q/k/v with explicit,
+// possibly unequal widths: the equal-thirds `split_qkv_bias_kernel` cannot
+// serve the text projection (4096/1024/1024 for 32 q heads and 8 kv heads of
+// 128). Pure bf16 copy, no bias, no rounding -- bit-identical to reading the
+// columns the separate GEMMs would have produced. Same per-token block shape
+// as the vision split.
+__global__ void split_qkv_widths_kernel(const bf16* qkv, bf16* q, bf16* k, bf16* v, int qw,
+                                        int kw, int vw) {
+  const int64_t token = blockIdx.x;
+  const int fused = qw + kw + vw;
+  for (int col = threadIdx.x; col < fused; col += blockDim.x) {
+    const bf16 value = qkv[token * fused + col];
+    if (col < qw) {
+      q[token * qw + col] = value;
+    } else if (col < qw + kw) {
+      k[token * kw + col - qw] = value;
+    } else {
+      v[token * vw + col - qw - kw] = value;
+    }
+  }
+}
+
+extern "C" int apxinf_hip_native_split_qkv_widths(const void* qkv, void* q, void* k, void* v,
+                                                  long tokens, int qw, int kw, int vw,
+                                                  void* stream) {
+  if (tokens <= 0 || qw <= 0 || kw <= 0 || vw <= 0) return kInvalidArgument;
+  split_qkv_widths_kernel<<<dim3(static_cast<unsigned>(tokens)), kElementwiseBlock, 0,
+                            as_stream(stream)>>>(in(qkv), out(q), out(k), out(v), qw, kw, vw);
+  return last_launch_status();
+}
+
+extern "C" int apxinf_hip_native_copy_rows_strided(const void* src, void* dst, long long rows,
+                                                   int cols, long long src_row_stride,
+                                                   void* stream) {
+  if (rows <= 0 || cols <= 0 || src_row_stride < cols) return kInvalidArgument;
+  const int64_t count = static_cast<int64_t>(rows) * cols;
+  copy_rows_strided_kernel<<<elementwise_grid(count), kElementwiseBlock, 0, as_stream(stream)>>>(
+      in(src), out(dst), rows, cols, src_row_stride);
   return last_launch_status();
 }
 

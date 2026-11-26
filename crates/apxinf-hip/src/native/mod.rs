@@ -31,26 +31,35 @@ use apxinf_core::{DType, Error, NormalGenerator, Result, Tensor};
 
 pub use arena::HipArena;
 pub use attention::{
-    attention, attention_apxinf_for_test, attention_counts, attention_kernel,
-    attention_qkv_packed, attention_scratch_elements, folded_attention_count,
+    act_self_attention, attention, attention_apxinf_for_test, attention_counts,
+    attention_image_bias, attention_kernel, attention_masked, attention_masked_ck_composite,
+    attention_masked_lse, attention_masked_tiled, attention_masked_wmma, attention_qkv_packed,
+    attention_scratch_elements, causal_lse, folded_attention_count, merge_attention,
     reset_attention_counts, AttentionGeometry, AttentionKernel,
 };
 pub use elementwise::{
-    add_position, bias_activation, copy_columns, copy_row_range, copy_rows, embedding,
-    euler_update, gather_rows, geglu, geglu_transposed, rgb_to_patches, scatter_rows, silu_mul,
-    split_qkv_axial_rope, split_qkv_bias, split_qkv_rope, Activation, EmbeddingScale,
+    add_position, bias_activation, column_mask, copy_columns, copy_row_range, copy_rows,
+    copy_rows_strided, embedding,
+    euler_update, gather_rows, gather_rows_repeating, gated_residual, gated_residual_at, geglu, geglu_transposed,
+    rgb_to_patches,
+    packed_silu_mul, pooled_query, scatter_rows, silu_mul,
+    split_qkv_axial_rope, split_qkv_bias, split_qkv_rope, split_qkv_widths,
+    Activation, EmbeddingScale,
     HipDeviceBytes, ImageLayout, PreparedRowIndices, QkvRope,
 };
 pub use gemm::{
-    dispatch_counts, gemm, gemm_bias_activation, gemm_nt, recorded_shapes, reset_dispatch_counts,
-    reset_recorded_shapes, routed_shapes, Provider,
+    dispatch_counts, gemm, gemm_batched, gemm_bias_activation, gemm_nt, recorded_shapes,
+    reset_dispatch_counts, reset_recorded_shapes, routed_shapes, Provider,
 };
 pub use norm::{
-    ada_gate_residual_rms_norm, ada_layer_norm, ada_rms_norm, bias_residual,
-    bias_residual_ada_layer_norm, bias_residual_layer_norm, bias_residual_rms_norm, layer_norm,
-    rms_norm,
+    ada_gate_residual_rms_norm, ada_gate_residual_rms_norm_at, ada_layer_norm, ada_rms_norm,
+    ada_rms_norm_at, bias_residual, bias_residual_ada_layer_norm, bias_residual_layer_norm,
+    bias_residual_rms_norm, layer_norm, rms_norm,
 };
-pub use rope::{apply_mrope, apply_vision_2d, rms_norm_apply_mrope_qk};
+pub use rope::{
+    apply_mrope, apply_vision_2d, mrope_sincos_table, rms_norm_apply_mrope_qk,
+    rms_norm_apply_mrope_qk_table,
+};
 
 use crate::runtime::HipContext;
 
@@ -137,6 +146,16 @@ fn require_numel(tensor: &Tensor, numel: usize, expected: impl FnOnce() -> Strin
 }
 
 /// Device address of a BF16 tensor on this context's device.
+/// Device address of an F32 tensor on this context's device.
+fn f32_ptr(ctx: &HipContext, tensor: &Tensor) -> Result<*mut c_void> {
+    if tensor.dtype() != apxinf_core::DType::F32 {
+        return Err(apxinf_core::Error::Contract(
+            "apxinf-hip native: tensor must be f32",
+        ));
+    }
+    ctx.ptr(tensor)
+}
+
 fn bf16_ptr(ctx: &HipContext, tensor: &Tensor) -> Result<*mut c_void> {
     require_bf16(tensor)?;
     ctx.ptr(tensor)

@@ -1,0 +1,669 @@
+//! MolmoAct2 weights on a HIP device, in BF16.
+//!
+//! Built from this port's [`host::Checkpoint`]. Two packings happen here, both
+//! once at load and never per inference:
+//!
+//! * the ViT's separate `wq`/`wk`/`wv` become one `[hidden, 3·hidden]`
+//!   projection with one concatenated bias, so the tower runs one GEMM and one
+//!   `split_qkv_bias` per block instead of three GEMMs.
+//! * the text MLP's fused `ff_proj` is **split into `gate` and `up`**. The
+//!   checkpoint packs `[up | gate]`, the opposite of LLaMA's order, and the
+//!   backend's packed GeGLU assumes gate-first. Splitting is FLOP-neutral
+//!   (two `[S, hidden, inner]` GEMMs instead of one `[S, hidden, 2·inner]`)
+//!   and lets the existing `silu_mul` do the activation, so no new kernel is
+//!   needed and no ordering assumption is left implicit in the runtime.
+//!   Measured 2026-11-25: the split and packed forms run at the same ~40
+//!   TF/s (both non-splitK, at the library wall), and the packed form's
+//!   scalar `packed_silu_mul` is slower than the vectorized `silu_mul` —
+//!   packing this family is a measured non-win and stays split.
+//!
+//! Every matrix keeps the row-major `[in, out]` the checkpoint reader produced.
+
+use apxinf_core::{DType, Error, Result, Tensor};
+use apxinf_hip::HipContext;
+use half::bf16;
+
+use super::host::{self, Checkpoint};
+use super::super::config::Config;
+
+/// A row-major `[in, out]` projection and its optional bias.
+pub struct Linear {
+    pub weight: Tensor,
+    pub bias: Option<Tensor>,
+}
+
+/// LayerNorm with a learned scale and offset.
+pub struct LayerNorm {
+    pub weight: Tensor,
+    pub bias: Tensor,
+}
+
+pub struct VisionLayer {
+    pub attention_norm: LayerNorm,
+    /// `[hidden, 3·hidden]` with the bias concatenated the same way.
+    pub qkv: Linear,
+    pub output: Linear,
+    pub ffn_norm: LayerNorm,
+    pub w1: Linear,
+    pub w2: Linear,
+}
+
+pub struct TextLayer {
+    pub attn_norm: Tensor,
+    /// The checkpoint's fused `att_proj`, kept packed `[hidden, q + 2·kv]`:
+    /// one `[tokens, hidden, q+2·kv]` GEMM runs at the library rate where the
+    /// separate q (28.3 TF/s, 3.2-wave tail) and k/v (23.5, 0.8-wave
+    /// starvation) projections do not (37.8 TF/s measured, 2026-11-25).
+    /// The forward reads the q/k/v column sections as strided views of the
+    /// one GEMM output — no split kernel (2026-11-25).
+    pub qkv: Linear,
+    pub q_norm: Tensor,
+    pub k_norm: Tensor,
+    pub attn_out: Linear,
+    pub ff_norm: Tensor,
+    pub gate: Linear,
+    pub up: Linear,
+    pub ff_out: Linear,
+}
+
+pub struct ActionBlock {
+    /// Split from the checkpoint's fused `self_attn.qkv`, for the same reason
+    /// the text projection is: the q/k/v halves must be dense for the
+    /// qk-norm-plus-RoPE kernel.
+    pub q_proj: Linear,
+    pub k_proj: Linear,
+    pub v_proj: Linear,
+    pub self_out: Linear,
+    pub cross_q: Linear,
+    pub cross_out: Linear,
+    /// gate and up fused along the output dimension: both consume the same
+    /// `normed` input, and one [10, 768] x [768, 6144] GEMM measured 211 GB/s
+    /// against 138 GB/s for each separate [768, 3072] call — the wider tile
+    /// fills the memory system where the narrow one cannot. `silu_mul` reads
+    /// the two halves of the packed output as its gate/up operands.
+    pub gate_up: Linear,
+    pub down: Linear,
+    pub modulation: Linear,
+}
+
+pub struct ActionWeights {
+    pub action_embed: Linear,
+    pub time_first: Linear,
+    pub time_second: Linear,
+    pub context_k: Linear,
+    pub context_v: Linear,
+    pub blocks: Vec<ActionBlock>,
+    pub final_linear: Linear,
+    pub final_modulation: Linear,
+}
+
+pub struct HipMolmoAct2Weights {
+    pub patch_embedding: Linear,
+    pub position_embedding: Tensor,
+    pub vision_layers: Vec<VisionLayer>,
+    pub pooling_q: Linear,
+    pub pooling_k: Linear,
+    pub pooling_v: Linear,
+    pub pooling_out: Linear,
+    pub projector_w1: Linear,
+    pub projector_w2: Linear,
+    pub projector_w3: Linear,
+    pub token_embedding: Tensor,
+    pub text_layers: Vec<TextLayer>,
+    pub ln_f: Tensor,
+    pub action: ActionWeights,
+}
+
+impl HipMolmoAct2Weights {
+    pub fn from_checkpoint(checkpoint: Checkpoint, ctx: &HipContext, config: &Config) -> Result<Self> {
+        let mut vision_layers = Vec::with_capacity(checkpoint.vision_blocks.len());
+        for block in checkpoint.vision_blocks {
+            vision_layers.push(VisionLayer {
+                attention_norm: layer_norm(&block.attention_norm, ctx)?,
+                qkv: fuse_qkv(&block.q, &block.k, &block.v, ctx)?,
+                output: linear(&block.output, ctx)?,
+                ffn_norm: layer_norm(&block.ffn_norm, ctx)?,
+                w1: linear(&block.w1, ctx)?,
+                w2: linear(&block.w2, ctx)?,
+            });
+            // `block` is dropped here, releasing its host tensors before the
+            // next layer's arrive: on a machine where the checkpoint and the
+            // device tree only just both fit, the peak is what matters.
+            drop(block);
+        }
+
+        let mut text_layers = Vec::with_capacity(checkpoint.text_layers.len());
+        for layer in checkpoint.text_layers {
+            // The checkpoint packs `[up | gate]`: the second half is the gate.
+            let (up, gate) = split_packed(&layer.ff_proj, config.text.intermediate_size, ctx)?;
+            if layer.att_proj.bias.is_some() {
+                return Err(Error::Other(
+                    "molmoact2 text att_proj has a bias; the fused qkv path assumes none".into(),
+                ));
+            }
+            text_layers.push(TextLayer {
+                attn_norm: bf16_to_device(&layer.attn_norm.weight, ctx)?,
+                qkv: linear(&layer.att_proj, ctx)?,
+                q_norm: bf16_to_device(&layer.q_norm.weight, ctx)?,
+                k_norm: bf16_to_device(&layer.k_norm.weight, ctx)?,
+                attn_out: linear(&layer.attn_out, ctx)?,
+                ff_norm: bf16_to_device(&layer.ff_norm.weight, ctx)?,
+                gate,
+                up,
+                ff_out: linear(&layer.ff_out, ctx)?,
+            });
+            drop(layer);
+        }
+
+        let mut blocks = Vec::with_capacity(checkpoint.action.blocks.len());
+        for block in checkpoint.action.blocks {
+            let (q_proj, k_proj, v_proj) = split_qkv(
+                &block.qkv,
+                &[
+                    config.action.hidden_size,
+                    config.action.hidden_size,
+                    config.action.hidden_size,
+                ],
+            )?;
+            blocks.push(ActionBlock {
+                q_proj: linear(&q_proj, ctx)?,
+                k_proj: linear(&k_proj, ctx)?,
+                v_proj: linear(&v_proj, ctx)?,
+                self_out: linear(&block.self_out, ctx)?,
+                cross_q: linear(&block.cross_q, ctx)?,
+                cross_out: linear(&block.cross_out, ctx)?,
+                gate_up: fuse_gate_up(&block.gate, &block.up, ctx)?,
+                down: linear(&block.down, ctx)?,
+                modulation: reorder_modulation(&block.modulation, config.action.hidden_size, 9, 3, ctx)?,
+            });
+            drop(block);
+        }
+
+        Ok(Self {
+            patch_embedding: linear(&checkpoint.patch_embedding, ctx)?,
+            position_embedding: bf16_to_device(&checkpoint.position_embedding, ctx)?,
+            vision_layers,
+            pooling_q: linear(&checkpoint.pooling.q, ctx)?,
+            pooling_k: linear(&checkpoint.pooling.k, ctx)?,
+            pooling_v: linear(&checkpoint.pooling.v, ctx)?,
+            pooling_out: linear(&checkpoint.pooling.output, ctx)?,
+            projector_w1: linear(&checkpoint.projector.w1, ctx)?,
+            projector_w2: linear(&checkpoint.projector.w2, ctx)?,
+            projector_w3: linear(&checkpoint.projector.w3, ctx)?,
+            token_embedding: bf16_to_device(&checkpoint.token_embedding, ctx)?,
+            text_layers,
+            ln_f: bf16_to_device(&checkpoint.ln_f.weight, ctx)?,
+            action: ActionWeights {
+                action_embed: linear(&checkpoint.action.action_embed, ctx)?,
+                time_first: linear(&checkpoint.action.time_first, ctx)?,
+                time_second: linear(&checkpoint.action.time_second, ctx)?,
+                context_k: linear(&checkpoint.action.context_k, ctx)?,
+                context_v: linear(&checkpoint.action.context_v, ctx)?,
+                blocks,
+                final_linear: linear(&checkpoint.action.final_linear, ctx)?,
+                final_modulation: reorder_modulation(
+                &checkpoint.action.final_modulation,
+                config.action.hidden_size,
+                2,
+                2,
+                ctx,
+            )?,
+            },
+        })
+    }
+}
+
+fn linear(source: &host::Linear, ctx: &HipContext) -> Result<Linear> {
+    Ok(Linear {
+        weight: bf16_to_device(&source.weight, ctx)?,
+        bias: source
+            .bias
+            .as_ref()
+            .map(|bias| bf16_to_device(bias, ctx))
+            .transpose()?,
+    })
+}
+
+fn layer_norm(source: &host::LayerNorm, ctx: &HipContext) -> Result<LayerNorm> {
+    Ok(LayerNorm {
+        weight: bf16_to_device(&source.weight, ctx)?,
+        bias: bf16_to_device(&source.bias, ctx)?,
+    })
+}
+
+/// Concatenate `q`, `k` and `v` along the output dimension.
+fn fuse_qkv(q: &host::Linear, k: &host::Linear, v: &host::Linear, ctx: &HipContext) -> Result<Linear> {
+    let weight = concat_columns(&[&q.weight, &k.weight, &v.weight])?;
+    let bias = match (&q.bias, &k.bias, &v.bias) {
+        (Some(a), Some(b), Some(c)) => Some(concat(&[a, b, c])?),
+        (None, None, None) => None,
+        _ => {
+            return Err(Error::Other(
+                "molmoact2 qkv fusion needs all three biases or none".into(),
+            ))
+        }
+    };
+    Ok(Linear {
+        weight: bf16_to_device(&weight, ctx)?,
+        bias: bias
+            .as_ref()
+            .map(|bias| bf16_to_device(bias, ctx))
+            .transpose()?,
+    })
+}
+
+/// Split a fused `[in, 2·inner]` projection into its two `[in, inner]` halves,
+/// returning them in `(first, second)` order as stored.
+fn split_packed(
+    packed: &host::Linear,
+    inner: usize,
+    ctx: &HipContext,
+) -> Result<(Linear, Linear)> {
+    let dims = packed.weight.shape().dims();
+    if dims.len() != 2 || dims[1] != 2 * inner {
+        return Err(Error::Other(format!(
+            "molmoact2 packed projection expects [in, {inner}*2], got {dims:?}"
+        )));
+    }
+    let (rows, cols) = (dims[0], dims[1]);
+    let source = f32_values(&packed.weight)?;
+    let mut first = vec![0f32; rows * inner];
+    let mut second = vec![0f32; rows * inner];
+    for r in 0..rows {
+        let row = &source[r * cols..(r + 1) * cols];
+        first[r * inner..(r + 1) * inner].copy_from_slice(&row[..inner]);
+        second[r * inner..(r + 1) * inner].copy_from_slice(&row[inner..]);
+    }
+    let make = |data: Vec<f32>| -> Result<Linear> {
+        Ok(Linear {
+            weight: bf16_to_device(&Tensor::from_f32(vec![rows, inner], &data)?, ctx)?,
+            bias: None,
+        })
+    };
+    Ok((make(first)?, make(second)?))
+}
+
+/// Split a fused `[in, sum(widths)]` projection into per-part `Linear`s.
+/// Biases split the same way when the source has one.
+fn split_qkv(
+    fused: &host::Linear,
+    widths: &[usize; 3],
+) -> Result<(host::Linear, host::Linear, host::Linear)> {
+    let dims = fused.weight.shape().dims();
+    let total: usize = widths.iter().sum();
+    if dims.len() != 2 || dims[1] != total {
+        return Err(Error::Other(format!(
+            "molmoact2 fused qkv expects [in, {total}], got {dims:?}"
+        )));
+    }
+    let rows = dims[0];
+    let data = f32_values(&fused.weight)?;
+    let bias = fused.bias.as_ref().map(|b| f32_values(b)).transpose()?;
+    let mut parts = Vec::with_capacity(3);
+    let mut offset = 0usize;
+    for &width in widths {
+        let mut part = vec![0f32; rows * width];
+        for r in 0..rows {
+            part[r * width..(r + 1) * width]
+                .copy_from_slice(&data[r * total + offset..r * total + offset + width]);
+        }
+        let part_bias = bias
+            .as_ref()
+            .map(|b| Tensor::from_f32(vec![width], &b[offset..offset + width]))
+            .transpose()?;
+        parts.push(host::Linear {
+            weight: Tensor::from_f32(vec![rows, width], &part)?,
+            bias: part_bias,
+        });
+        offset += width;
+    }
+    let v_proj = parts.pop().unwrap();
+    let k_proj = parts.pop().unwrap();
+    let q_proj = parts.pop().unwrap();
+    Ok((q_proj, k_proj, v_proj))
+}
+
+/// Reorder a modulation projection's output chunks into the layout the fused
+/// adaptive norm expects. The reference emits `(shift, scale, gate)` per
+/// sublayer; `ada_rms_norm` takes `[scale; shift]` and the gate on its own, so
+/// the columns are permuted once here and inference reads them in place.
+fn reorder_modulation(
+    source: &host::Linear,
+    width: usize,
+    chunks: usize,
+    per_group: usize,
+    ctx: &HipContext,
+) -> Result<Linear> {
+    let dims = source.weight.shape().dims();
+    if dims.len() != 2
+        || dims[1] != chunks * width
+        || per_group == 0
+        || chunks % per_group != 0
+    {
+        return Err(Error::Other(format!(
+            "molmoact2 modulation expects [in, {}] in groups of {per_group}, got {dims:?}",
+            chunks * width
+        )));
+    }
+    // The reference emits (shift, scale[, gate]) per group; emit
+    // (scale, shift[, gate]) so the first `2 * width` of each group is directly
+    // the `[scale; shift]` style pair `ada_rms_norm` takes, and the optional
+    // third chunk is the gate.
+    let order: Vec<usize> = (0..chunks / per_group)
+        .flat_map(|group| {
+            let base = group * per_group;
+            (0..per_group).map(move |slot| match slot {
+                0 => base + 1,
+                1 => base,
+                other => base + other,
+            })
+        })
+        .collect();
+    let rows = dims[0];
+    let data = f32_values(&source.weight)?;
+    let bias = source.bias.as_ref().map(|b| f32_values(b)).transpose()?;
+    let mut weight = vec![0f32; rows * chunks * width];
+    let mut new_bias = vec![0f32; chunks * width];
+    for (target, &source_chunk) in order.iter().enumerate() {
+        for r in 0..rows {
+            let from = r * chunks * width + source_chunk * width;
+            let to = r * chunks * width + target * width;
+            weight[to..to + width].copy_from_slice(&data[from..from + width]);
+        }
+        if let Some(b) = &bias {
+            let from = source_chunk * width;
+            new_bias[target * width..(target + 1) * width]
+                .copy_from_slice(&b[from..from + width]);
+        }
+    }
+    Ok(Linear {
+        weight: bf16_to_device(&Tensor::from_f32(vec![rows, chunks * width], &weight)?, ctx)?,
+        bias: bias
+            .as_ref()
+            .map(|_| Tensor::from_f32(vec![chunks * width], &new_bias))
+            .transpose()?
+            .map(|t| bf16_to_device(&t, ctx))
+            .transpose()?,
+    })
+}
+
+/// Concatenate a block's gate and up projections along the output dimension,
+/// `[in, 2 * inner]`, gate half first — the layout `silu_mul`'s operands slice.
+fn fuse_gate_up(gate: &host::Linear, up: &host::Linear, ctx: &HipContext) -> Result<Linear> {
+    let gw = f32_values(&gate.weight)?;
+    let uw = f32_values(&up.weight)?;
+    let (rows, inner) = (gw.len() / gate.weight.shape().dims()[1], gate.weight.shape().dims()[1]);
+    let mut packed = Vec::with_capacity(gw.len() + uw.len());
+    for r in 0..rows {
+        packed.extend_from_slice(&gw[r * inner..(r + 1) * inner]);
+        packed.extend_from_slice(&uw[r * inner..(r + 1) * inner]);
+    }
+    Ok(Linear {
+        weight: bf16_to_device(&Tensor::from_f32(vec![rows, 2 * inner], &packed)?, ctx)?,
+        bias: None,
+    })
+}
+
+/// Concatenate 2-D tensors along their second dimension.
+fn concat_columns(tensors: &[&Tensor]) -> Result<Tensor> {
+    let first = tensors
+        .first()
+        .ok_or_else(|| Error::Other("molmoact2 concat needs at least one tensor".into()))?;
+    let dims = first.shape().dims();
+    if dims.len() != 2 {
+        return Err(Error::Other(format!(
+            "molmoact2 concat expects 2-D tensors, got {dims:?}"
+        )));
+    }
+    let rows = dims[0];
+    if tensors.iter().any(|t| t.shape().dims()[0] != rows) {
+        return Err(Error::Other(
+            "molmoact2 concat needs a shared row count".into(),
+        ));
+    }
+    let cols: usize = tensors.iter().map(|t| t.shape().dims()[1]).sum();
+    let mut out = vec![0f32; rows * cols];
+    for r in 0..rows {
+        let mut at = r * cols;
+        for tensor in tensors {
+            let width = tensor.shape().dims()[1];
+            let data = f32_values(tensor)?;
+            out[at..at + width].copy_from_slice(&data[r * width..(r + 1) * width]);
+            at += width;
+        }
+    }
+    Tensor::from_f32(vec![rows, cols], &out)
+}
+
+/// Concatenate 1-D tensors.
+fn concat(tensors: &[&Tensor]) -> Result<Tensor> {
+    let mut out = Vec::new();
+    for tensor in tensors {
+        out.extend_from_slice(&f32_values(tensor)?);
+    }
+    Tensor::from_f32(vec![out.len()], &out)
+}
+
+/// Read a tensor's values as F32, converting BF16/F16 if the checkpoint is
+/// already stored that way. The shipped MolmoAct2 checkpoint is F32, but the
+/// packing helpers must not depend on that.
+fn f32_values(tensor: &Tensor) -> Result<Vec<f32>> {
+    match tensor.dtype() {
+        DType::F32 => Ok(tensor.as_f32()?.to_vec()),
+        DType::BF16 => Ok(tensor.as_bf16()?.iter().map(|v| v.to_f32()).collect()),
+        DType::F16 => Ok(tensor.as_f16()?.iter().map(|v| v.to_f32()).collect()),
+        other => Err(Error::Other(format!(
+            "molmoact2 weight has unsupported dtype {other:?}"
+        ))),
+    }
+}
+
+fn bf16_to_device(tensor: &Tensor, ctx: &HipContext) -> Result<Tensor> {
+    let dims = tensor.shape().dims();
+    let converted = match tensor.dtype() {
+        DType::BF16 => tensor.clone(),
+        DType::F32 | DType::F16 => {
+            let half: Vec<bf16> = f32_values(tensor)?
+                .into_iter()
+                .map(bf16::from_f32)
+                .collect();
+            Tensor::from_bf16(dims, &half)?
+        }
+        other => {
+            return Err(Error::Other(format!(
+                "molmoact2 weight has unsupported dtype {other:?}"
+            )))
+        }
+    };
+    ctx.to_device(&converted)
+}
+
+impl HipMolmoAct2Weights {
+    /// Build the device tree from seeded synthetic values, generating and
+    /// uploading one tensor at a time.
+    ///
+    /// The real checkpoint is 21.8 GB of F32 on the host before conversion,
+    /// which does not fit beside the 10.9 GB BF16 tree it becomes. This and
+    /// [`Self::from_checkpoint`] therefore share a shape walk but not a
+    /// lifetime: nothing here holds a host tensor after its upload, so a
+    /// full-size geometry can be exercised — and timed — on a machine that
+    /// cannot hold the checkpoint.
+    pub fn synthetic(config: &Config, ctx: &HipContext, seed: u64) -> Result<Self> {
+        use std::cell::Cell;
+        let state = Cell::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut linear_of = |rows: usize, cols: usize, bias: usize| -> Result<Linear> {
+            let weight = synth(&state, &[rows, cols], ctx)?;
+            let bias = if bias > 0 { Some(synth(&state, &[bias], ctx)?) } else { None };
+            Ok(Linear { weight, bias })
+        };
+
+        let v = &config.vit;
+        let a = &config.adapter;
+        let t = &config.text;
+        let act = &config.action;
+
+        let mut vision_layers = Vec::with_capacity(v.built_layers);
+        for _ in 0..v.built_layers {
+            vision_layers.push(VisionLayer {
+                attention_norm: LayerNorm {
+                    weight: synth(&state, &[v.hidden_size], ctx)?,
+                    bias: synth(&state, &[v.hidden_size], ctx)?,
+                },
+                // The fused qkv this port builds, not the checkpoint's three.
+                qkv: linear_of(v.hidden_size, 3 * v.hidden_size, 3 * v.hidden_size)?,
+                output: linear_of(v.hidden_size, v.hidden_size, v.hidden_size)?,
+                ffn_norm: LayerNorm {
+                    weight: synth(&state, &[v.hidden_size], ctx)?,
+                    bias: synth(&state, &[v.hidden_size], ctx)?,
+                },
+                w1: linear_of(v.hidden_size, v.intermediate_size, v.intermediate_size)?,
+                w2: linear_of(v.intermediate_size, v.hidden_size, v.hidden_size)?,
+            });
+        }
+
+        let mut text_layers = Vec::with_capacity(t.num_layers);
+        for _ in 0..t.num_layers {
+            text_layers.push(TextLayer {
+                attn_norm: synth(&state, &[t.hidden_size], ctx)?,
+                qkv: linear_of(t.hidden_size, t.q_width() + 2 * t.kv_width(), 0)?,
+                q_norm: synth(&state, &[t.head_dim], ctx)?,
+                k_norm: synth(&state, &[t.head_dim], ctx)?,
+                attn_out: linear_of(t.q_width(), t.hidden_size, 0)?,
+                ff_norm: synth(&state, &[t.hidden_size], ctx)?,
+                gate: linear_of(t.hidden_size, t.intermediate_size, 0)?,
+                up: linear_of(t.hidden_size, t.intermediate_size, 0)?,
+                ff_out: linear_of(t.intermediate_size, t.hidden_size, 0)?,
+            });
+        }
+
+        let mut blocks = Vec::with_capacity(act.num_layers);
+        for _ in 0..act.num_layers {
+            blocks.push(ActionBlock {
+                q_proj: linear_of(act.hidden_size, act.hidden_size, act.hidden_size)?,
+                k_proj: linear_of(act.hidden_size, act.hidden_size, act.hidden_size)?,
+                v_proj: linear_of(act.hidden_size, act.hidden_size, act.hidden_size)?,
+                self_out: linear_of(act.hidden_size, act.hidden_size, act.hidden_size)?,
+                cross_q: linear_of(act.hidden_size, act.hidden_size, act.hidden_size)?,
+                cross_out: linear_of(act.hidden_size, act.hidden_size, act.hidden_size)?,
+                gate_up: linear_of(act.hidden_size, 2 * act.intermediate_size, 0)?,
+                down: linear_of(act.intermediate_size, act.hidden_size, act.hidden_size)?,
+                modulation: linear_of(
+                    act.hidden_size,
+                    9 * act.hidden_size,
+                    9 * act.hidden_size,
+                )?,
+            });
+        }
+
+        Ok(Self {
+            patch_embedding: linear_of(v.patch_width(), v.hidden_size, v.hidden_size)?,
+            position_embedding: synth(
+                &state,
+                &[v.patches_per_image(), v.hidden_size],
+                ctx,
+            )?,
+            vision_layers,
+            pooling_q: linear_of(a.stacked_width(), a.hidden_size, a.hidden_size)?,
+            pooling_k: linear_of(a.stacked_width(), a.hidden_size, a.hidden_size)?,
+            pooling_v: linear_of(a.stacked_width(), a.hidden_size, a.hidden_size)?,
+            pooling_out: linear_of(a.hidden_size, a.hidden_size, a.hidden_size)?,
+            projector_w1: linear_of(a.hidden_size, a.intermediate_size, 0)?,
+            projector_w2: linear_of(a.intermediate_size, a.text_hidden_size, 0)?,
+            projector_w3: linear_of(a.hidden_size, a.intermediate_size, 0)?,
+            token_embedding: synth(
+                &state,
+                &[t.embedding_rows(), t.hidden_size],
+                ctx,
+            )?,
+            text_layers,
+            ln_f: synth(&state, &[t.hidden_size], ctx)?,
+            action: ActionWeights {
+                action_embed: linear_of(config.action_dim, act.hidden_size, act.hidden_size)?,
+                time_first: linear_of(
+                    act.timestep_embed_dim,
+                    act.hidden_size,
+                    act.hidden_size,
+                )?,
+                time_second: linear_of(act.hidden_size, act.hidden_size, act.hidden_size)?,
+                context_k: linear_of(act.context_width, act.hidden_size, 0)?,
+                context_v: linear_of(act.context_width, act.hidden_size, 0)?,
+                blocks,
+                final_linear: linear_of(act.hidden_size, config.action_dim, config.action_dim)?,
+                final_modulation: linear_of(
+                    act.hidden_size,
+                    2 * act.hidden_size,
+                    2 * act.hidden_size,
+                )?,
+            },
+        })
+    }
+}
+
+/// Generate a seeded tensor and upload it, keeping nothing on the host.
+fn synth(
+    state: &std::cell::Cell<u64>,
+    dims: &[usize],
+    ctx: &HipContext,
+) -> Result<Tensor> {
+    let count: usize = dims.iter().product();
+    let values: Vec<bf16> = (0..count)
+        .map(|_| {
+            let next = state
+                .get()
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            state.set(next);
+            // Centered in [-0.05, 0.05): a deep stack stays finite, and a
+            // zeroed buffer would not look like this.
+            bf16::from_f32(((next >> 33) as f32 / (1u64 << 31) as f32 - 0.5) * 0.1)
+        })
+        .collect();
+    let host = Tensor::from_bf16(dims.to_vec(), &values)?;
+    ctx.to_device(&host)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concatenates_columns_row_major() {
+        // [2, 1] and [2, 2] -> [2, 3], rows kept together.
+        let a = Tensor::from_f32(vec![2, 1], &[1.0, 4.0]).unwrap();
+        let b = Tensor::from_f32(vec![2, 2], &[2.0, 3.0, 5.0, 6.0]).unwrap();
+        let joined = concat_columns(&[&a, &b]).unwrap();
+        assert_eq!(joined.shape().dims(), vec![2, 3]);
+        assert_eq!(joined.as_f32().unwrap(), &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    }
+}
+
+#[cfg(test)]
+mod reorder_tests {
+    use super::*;
+
+    /// The reference emits `(shift, scale, gate)` per sublayer; the fused norm
+    /// wants `(scale, shift)`. Check the permutation without a device by
+    /// running the same index walk the loader performs.
+    fn order(chunks: usize, per_group: usize) -> Vec<usize> {
+        (0..chunks / per_group)
+            .flat_map(|group| {
+                let base = group * per_group;
+                (0..per_group).map(move |slot| match slot {
+                    0 => base + 1,
+                    1 => base,
+                    other => base + other,
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn reorders_nine_modulation_chunks_into_scale_shift_gate_groups() {
+        assert_eq!(order(9, 3), vec![1, 0, 2, 4, 3, 5, 7, 6, 8]);
+    }
+
+    #[test]
+    fn reorders_the_final_layers_two_chunks_into_scale_shift() {
+        assert_eq!(order(2, 2), vec![1, 0]);
+    }
+}

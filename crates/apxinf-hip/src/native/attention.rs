@@ -34,7 +34,7 @@ use std::sync::OnceLock;
 
 use apxinf_core::{DType, Error, Result, Tensor};
 
-use super::{bf16_ptr, int, long, require_numel};
+use super::{bf16_ptr, f32_ptr, int, long, require_numel};
 use crate::ffi::{self, check, DTYPE_BF16};
 use crate::runtime::HipContext;
 
@@ -318,6 +318,89 @@ pub fn attention(
 /// The kernel is chosen the same way [`attention_kernel`] would: CK where a
 /// vendored instance covers the geometry, apxinf's kernel otherwise, with the
 /// dispatch counters on both paths.
+/// `out = softmax(q k^T / sqrt(dim)) v` for the action expert's cross
+/// attention: few query rows (`rows <= 16`) over a long unmasked key set,
+/// `[rows / keys, heads * dim]` row-major operands with `heads == kv_heads`.
+///
+/// One warp per (row, head): the lane ownership covers two of the head's
+/// dims, so the PV accumulation needs no reduction and the score dot is one
+/// 5-step shuffle per key -- all 120 warps of the model's shape run
+/// concurrently where CK's 12-block dispatch idles (30.9 µs at 61 GB/s
+/// effective, 2026-11-25 profile). `dim` must be 64; other geometries stay
+/// on the dispatcher path. `APXINF_HIP_ACT_CROSS=ck` forces that route
+/// back: an A/B control, not a fallback.
+/// `out = softmax(q k^T / sqrt(dim)) v` for the action expert's self
+/// attention: a small square (`rows == keys <= 16`, unmasked, e.g. 10x10
+/// with 8 heads of 96). One block per head holds the whole problem in LDS,
+/// so the kernel is launch overhead plus a microsecond of work where CK's
+/// 64-row pipeline charges its full fill cost (7.8 us, 26x roofline,
+/// 2026-11-25 profile). `APXINF_HIP_ACT_SELF=ck` forces the dispatcher
+/// route back: an A/B control, not a fallback.
+pub fn act_self_attention(
+    ctx: &HipContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    heads: usize,
+    head_dim: usize,
+    out: &Tensor,
+) -> Result<()> {
+    static CK_FORCED: OnceLock<bool> = OnceLock::new();
+    if *CK_FORCED.get_or_init(|| {
+        std::env::var("APXINF_HIP_ACT_SELF")
+            .map(|v| v.trim().eq_ignore_ascii_case("ck"))
+            .unwrap_or(false)
+    }) {
+        return Err(Error::Contract(
+            "apxinf-hip act_self_attention: forced to CK by APXINF_HIP_ACT_SELF=ck",
+        ));
+    }
+    let rows = q.shape().dims()[0];
+    let keys = k.shape().dims()[0];
+    let width = heads * head_dim;
+    if q.shape().dims()[1] != width
+        || k.shape().dims()[1] != width
+        || v.shape().dims()[1] != width
+        || v.shape().dims()[0] != keys
+        || out.shape().dims() != &[rows, width]
+    {
+        return Err(Error::ShapeMismatch {
+            expected: format!("q/k/v/out of width {width}, k/v of {keys} rows"),
+            got: format!(
+                "q {} / k {} / v {} / out {}",
+                q.shape(),
+                k.shape(),
+                v.shape(),
+                out.shape()
+            ),
+        });
+    }
+    if rows != keys || rows > 16 || head_dim > 256 {
+        return Err(Error::Contract(
+            "apxinf-hip act_self_attention: geometry outside the small-square contract",
+        ));
+    }
+    let (pq, pk, pv, po) = (
+        bf16_ptr(ctx, q)?,
+        bf16_ptr(ctx, k)?,
+        bf16_ptr(ctx, v)?,
+        bf16_ptr(ctx, out)?,
+    );
+    check("act_self_attention", unsafe {
+        ffi::apxinf_hip_native_act_self_attention(
+            pq,
+            pk,
+            pv,
+            po,
+            int(rows)?,
+            int(heads)?,
+            int(head_dim)?,
+            long(width)?,
+            ctx.stream(),
+        )
+    })
+}
+
 pub fn attention_qkv_packed(
     ctx: &HipContext,
     packed: &Tensor,
@@ -503,6 +586,609 @@ fn launch_native(
             long(q_token_stride)?,
             scale,
             query_start,
+            ctx.stream(),
+        )
+    })
+}
+
+/// [`attention`](self::attention) with MolmoAct2's query-type mask: a query row
+/// whose token is an image token also sees every image key, including ones
+/// past its own causal bound and in other image blocks.
+///
+/// `is_image` holds one byte per key row (`1` = image token), indexed by the
+/// key row; a prefill, where query rows and key rows are the same positions,
+/// is the case this exists for. The rule the reference applies is
+/// `allow(q, k) = (k <= q) or (image[q] and image[k])`, both with and without a
+/// causal bound, so `geometry.causal_query_start` still selects the causal
+/// part. Only the correctness kernel implements this: CK's instances have no
+/// arbitrary mask, so this always takes the native path.
+pub fn attention_image_bias(
+    ctx: &HipContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    geometry: &AttentionGeometry,
+    is_image: &crate::native::HipDeviceBytes,
+    out: &Tensor,
+) -> Result<()> {
+    attention_masked(ctx, q, k, v, geometry, Some(is_image), None, out)
+}
+
+/// [`attention_image_bias`](self::attention_image_bias) plus an optional
+/// per-key validity bitmap: a key whose byte is `0` is removed from the
+/// softmax entirely, rather than scoring zero and still taking weight.
+/// MolmoAct2's pooling attention needs this for the patches a 2x2 window
+/// leaves out at the edge of a 27-wide patch grid.
+pub fn attention_masked(
+    ctx: &HipContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    geometry: &AttentionGeometry,
+    is_image: Option<&crate::native::HipDeviceBytes>,
+    valid_key: Option<&crate::native::HipDeviceBytes>,
+    out: &Tensor,
+) -> Result<()> {
+    let bound = validate_and_bind(ctx, q, k, v, geometry, out)?;
+    if is_image.is_none() && valid_key.is_none() {
+        return Err(Error::Contract(
+            "apxinf-hip attention_masked: at least one bitmap is required",
+        ));
+    }
+    // `is_image` is indexed by key row (one prompt), `valid_key` by
+    // (batch, key row) -- the pooling runs one window per batch entry.
+    if let Some(bitmap) = is_image {
+        if bitmap.len() < geometry.kv_tokens {
+            return Err(Error::DataLengthMismatch {
+                expected: geometry.kv_tokens,
+                got: bitmap.len(),
+            });
+        }
+    }
+    if let Some(bitmap) = valid_key {
+        let needed = geometry.batch * geometry.kv_tokens;
+        if bitmap.len() < needed {
+            return Err(Error::DataLengthMismatch {
+                expected: needed,
+                got: bitmap.len(),
+            });
+        }
+    }
+    let AttentionGeometry {
+        batch,
+        q_tokens,
+        q_heads,
+        kv_heads,
+        head_dim,
+        kv_tokens,
+        causal_query_start,
+    } = *geometry;
+    let query_start = match causal_query_start {
+        None => -1,
+        Some(start) => int(start)?,
+    };
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    check("attention_masked", unsafe {
+        ffi::apxinf_hip_native_attention_masked(
+            bound.q,
+            bound.k,
+            bound.v,
+            bound.out,
+            is_image.map_or(std::ptr::null(), |b| b.ptr()),
+            valid_key.map_or(std::ptr::null(), |b| b.ptr()),
+            int(batch)?,
+            int(q_tokens)?,
+            int(q_heads)?,
+            int(kv_heads)?,
+            int(head_dim)?,
+            int(kv_tokens)?,
+            long(bound.kv_batch_stride)?,
+            long(bound.kv_token_stride)?,
+            long(q_heads * head_dim)?,
+            scale,
+            query_start,
+            ctx.stream(),
+        )
+    })
+}
+
+/// [`attention_masked`](self::attention_masked) with a tile of query rows per
+/// block, so each K/V element is loaded once per tile instead of once per row.
+///
+/// The arithmetic order is unchanged — the dot accumulates in `head_dim` order,
+/// the softmax reduction walks the same tree, and each row's PV sum still runs
+/// over keys in order — so the result is bit-identical to the one-row kernel.
+/// On the MolmoAct2 text prefill the one-row kernel re-reads ~4 GB of K/V per
+/// layer; this one reads a `kAttentionRows`-th of that.
+pub fn attention_masked_tiled(
+    ctx: &HipContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    geometry: &AttentionGeometry,
+    is_image: Option<&crate::native::HipDeviceBytes>,
+    valid_key: Option<&crate::native::HipDeviceBytes>,
+    out: &Tensor,
+) -> Result<()> {
+    let bound = validate_and_bind(ctx, q, k, v, geometry, out)?;
+    if is_image.is_none() && valid_key.is_none() {
+        return Err(Error::Contract(
+            "apxinf-hip attention_masked_tiled: at least one bitmap is required",
+        ));
+    }
+    // `is_image` is indexed by key row (one prompt), `valid_key` by
+    // (batch, key row) -- the pooling runs one window per batch entry.
+    if let Some(bitmap) = is_image {
+        if bitmap.len() < geometry.kv_tokens {
+            return Err(Error::DataLengthMismatch {
+                expected: geometry.kv_tokens,
+                got: bitmap.len(),
+            });
+        }
+    }
+    if let Some(bitmap) = valid_key {
+        let needed = geometry.batch * geometry.kv_tokens;
+        if bitmap.len() < needed {
+            return Err(Error::DataLengthMismatch {
+                expected: needed,
+                got: bitmap.len(),
+            });
+        }
+    }
+    let AttentionGeometry {
+        batch,
+        q_tokens,
+        q_heads,
+        kv_heads,
+        head_dim,
+        kv_tokens,
+        causal_query_start,
+    } = *geometry;
+    let query_start = match causal_query_start {
+        None => -1,
+        Some(start) => int(start)?,
+    };
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    check("attention_masked_tiled", unsafe {
+        ffi::apxinf_hip_native_attention_masked_tiled(
+            bound.q,
+            bound.k,
+            bound.v,
+            bound.out,
+            is_image.map_or(std::ptr::null(), |b| b.ptr()),
+            valid_key.map_or(std::ptr::null(), |b| b.ptr()),
+            int(batch)?,
+            int(q_tokens)?,
+            int(q_heads)?,
+            int(kv_heads)?,
+            int(head_dim)?,
+            int(kv_tokens)?,
+            long(bound.kv_batch_stride)?,
+            long(bound.kv_token_stride)?,
+            long(q_heads * head_dim)?,
+            scale,
+            query_start,
+            0,
+            ctx.stream(),
+        )
+    })
+}
+
+/// [`attention_masked`](self::attention_masked) that also writes each row's
+/// log-sum-exp: `lse[(batch * q_heads + head) * q_tokens + row]`, `-inf` for
+/// a row with no visible key. The composite CK path merges two such parts by
+/// these values.
+pub fn attention_masked_lse(
+    ctx: &HipContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    geometry: &AttentionGeometry,
+    is_image: Option<&crate::native::HipDeviceBytes>,
+    valid_key: Option<&crate::native::HipDeviceBytes>,
+    out: &Tensor,
+    lse: &Tensor,
+) -> Result<()> {
+    let bound = validate_and_bind(ctx, q, k, v, geometry, out)?;
+    if is_image.is_none() && valid_key.is_none() {
+        return Err(Error::Contract(
+            "apxinf-hip attention_masked_lse: at least one bitmap is required",
+        ));
+    }
+    if lse.dtype() != apxinf_core::DType::F32
+        || lse.numel() != geometry.batch * geometry.q_heads * geometry.q_tokens
+    {
+        return Err(Error::ShapeMismatch {
+            expected: format!("[batch * heads * q_tokens] f32 = {}", geometry.batch * geometry.q_heads * geometry.q_tokens),
+            got: lse.shape().to_string(),
+        });
+    }
+    for bitmap in [is_image, valid_key].into_iter().flatten() {
+        if bitmap.len() < geometry.kv_tokens {
+            return Err(Error::DataLengthMismatch {
+                expected: geometry.kv_tokens,
+                got: bitmap.len(),
+            });
+        }
+    }
+    let AttentionGeometry {
+        batch,
+        q_tokens,
+        q_heads,
+        kv_heads,
+        head_dim,
+        kv_tokens,
+        causal_query_start,
+    } = *geometry;
+    let query_start = match causal_query_start {
+        None => -1,
+        Some(start) => int(start)?,
+    };
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let (pq, pk, pv, po, plse) = (
+        bf16_ptr(ctx, q)?,
+        bf16_ptr(ctx, k)?,
+        bf16_ptr(ctx, v)?,
+        bf16_ptr(ctx, out)?,
+        f32_ptr(ctx, lse)?,
+    );
+    let null = std::ptr::null();
+    check("attention_masked_lse", unsafe {
+        ffi::apxinf_hip_native_attention_masked_lse(
+            pq,
+            pk,
+            pv,
+            po,
+            plse,
+            is_image.map_or(null, |b| b.ptr()),
+            valid_key.map_or(null, |b| b.ptr()),
+            int(batch)?,
+            int(q_tokens)?,
+            int(q_heads)?,
+            int(kv_heads)?,
+            int(head_dim)?,
+            int(kv_tokens)?,
+            long(bound.kv_batch_stride)?,
+            long(bound.kv_token_stride)?,
+            long(q_heads * head_dim)?,
+            scale,
+            query_start,
+            ctx.stream(),
+        )
+    })
+}
+
+/// MolmoAct2's "causal OR image-to-image" attention as three device pieces,
+/// all CK-or-our-own fast kernels, merged exactly:
+///
+/// * **A** — CK causal over every row, `mask_top_left`. CK does not export its
+///   softmax statistics, so the rows that need to merge (the image rows) get
+///   their A-side log-sum-exp from [`causal_lse`], a q·k-only kernel that
+///   costs about half of A's traffic.
+/// * **B** — the image tail, `image_q ∧ image_k ∧ k > q`: the masked kernel
+///   in `past_only` mode, with its log-sum-exp.
+/// * **merge** — online-softmax weighted sum over the disjoint key sets.
+///
+/// The key sets of A and B are disjoint (`k <= q` against `k > q`), so the
+/// merge is exact. Text rows have no B keys, so their weight is zero and they
+/// take A unchanged.
+///
+/// The three scratch tensors are caller-owned (an arena plan allocates them
+/// once): `out_b` `[q_tokens, q_heads, head_dim]` BF16, `lse_a`/`lse_b`
+/// `[q_heads, q_tokens]` F32.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_masked_ck_composite(
+    ctx: &HipContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    geometry: &AttentionGeometry,
+    is_image: &crate::native::HipDeviceBytes,
+    out_b: &Tensor,
+    lse_a: &Tensor,
+    lse_b: &Tensor,
+    out: &Tensor,
+) -> Result<()> {
+    let AttentionGeometry { batch, q_tokens, q_heads, head_dim, .. } = *geometry;
+    if batch != 1 {
+        return Err(Error::Contract(
+            "apxinf-hip attention_masked_ck_composite: batch 1 only",
+        ));
+    }
+    if out_b.shape().dims() != &[q_tokens, q_heads, head_dim] {
+        return Err(Error::ShapeMismatch {
+            expected: format!("[{q_tokens}, {q_heads}, {head_dim}]"),
+            got: out_b.shape().to_string(),
+        });
+    }
+    // A: CK causal over every row, with its log-sum-exp exported directly --
+    // the vendored set now carries an LSE variant of the d128 masked
+    // instantiation, so the merge needs no second statistics pass. Geometries
+    // it does not cover fall back to the attention-plus-causal-lse pair.
+    let AttentionGeometry {
+        q_tokens: a_tokens,
+        q_heads: a_heads,
+        kv_heads: a_kv_heads,
+        head_dim: a_dim,
+        kv_tokens: a_kv_tokens,
+        causal_query_start: a_start,
+        ..
+    } = *geometry;
+    let bound = validate_and_bind(ctx, q, k, v, geometry, out)?;
+    let query_start = match a_start {
+        None => -1,
+        Some(start) => int(start)?,
+    };
+    let scale = 1.0 / (a_dim as f32).sqrt();
+    let ck_lse = unsafe {
+        ffi::apxinf_hip_ck_attention_lse(
+            DTYPE_BF16,
+            bound.q,
+            bound.k,
+            bound.v,
+            bound.out,
+            f32_ptr(ctx, lse_a)?,
+            int(geometry.batch)?,
+            int(a_tokens)?,
+            int(a_heads)?,
+            int(a_kv_heads)?,
+            int(a_dim)?,
+            int(a_kv_tokens)?,
+            long(bound.kv_batch_stride)?,
+            long(bound.kv_token_stride)?,
+            long(a_heads * a_dim)?,
+            scale,
+            query_start,
+            ctx.stream(),
+        )
+    };
+    if ck_lse != 0 {
+        attention(ctx, q, k, v, geometry, AttentionKernel::Ck, None, out)?;
+        causal_lse(ctx, q, k, geometry, is_image, lse_a)?;
+    }
+    // B: the image tail (`image_q ∧ image_k ∧ k > q`), with its log-sum-exp,
+    // on the tiled kernel (the one-row path measured 5x slower here).
+    let AttentionGeometry {
+        q_tokens,
+        q_heads: heads,
+        kv_heads,
+        head_dim: hdim,
+        kv_tokens,
+        causal_query_start,
+        ..
+    } = *geometry;
+    let bound = validate_and_bind(ctx, q, k, v, geometry, out)?;
+    let query_start = match causal_query_start {
+        None => -1,
+        Some(start) => int(start)?,
+    };
+    let scale = 1.0 / (hdim as f32).sqrt();
+    check("attention_masked_tiled_lse_past", unsafe {
+        ffi::apxinf_hip_native_attention_masked_tiled_lse(
+            bound.q,
+            bound.k,
+            bound.v,
+            bf16_ptr(ctx, out_b)?,
+            f32_ptr(ctx, lse_b)?,
+            is_image.ptr(),
+            int(q_tokens)?,
+            int(heads)?,
+            int(kv_heads)?,
+            int(hdim)?,
+            int(kv_tokens)?,
+            long(bound.kv_batch_stride)?,
+            long(bound.kv_token_stride)?,
+            long(heads * hdim)?,
+            scale,
+            query_start,
+            1,
+            ctx.stream(),
+        )
+    })?;
+    // Merge: image rows combine A and B; text rows keep A (B is -inf). The
+    // merge reads and writes the same storage `out` already holds: part A
+    // wrote it, and the elementwise merge reads each index once, so an
+    // in-place pass over a reshaped alias is safe.
+    let merged = out.reshape(vec![q_tokens, q_heads, head_dim])?;
+    let o_a = out.reshape(vec![q_tokens, q_heads, head_dim])?;
+    merge_attention(ctx, &[&o_a, &out_b], &[&lse_a, &lse_b], &merged)
+}
+
+/// MolmoAct2's prefill mask on the WMMA path: `(k <= q) OR (image_q AND
+/// image_k)`, head_dim 128, batch 1, `kv_tokens == q_tokens`. Same semantics
+/// as [`attention_masked_tiled`](self::attention_masked_tiled); the
+/// numerics contract is XGH4's (F32 softmax, P rounded to BF16 for both the
+/// row sum and the PV product).
+///
+/// `v_row_stride` overrides the v input's row stride in elements — the packed
+/// row width when v is a column section of a fused qkv projection output.
+/// `q` and `k` keep their dense strides here (the text path rotates both
+/// into dense tensors before the call; only v stays a section).
+pub fn attention_masked_wmma(
+    ctx: &HipContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    geometry: &AttentionGeometry,
+    is_image: &crate::native::HipDeviceBytes,
+    v_row_stride: usize,
+    out: &Tensor,
+) -> Result<()> {
+    let AttentionGeometry {
+        batch,
+        q_tokens,
+        q_heads,
+        kv_heads,
+        head_dim,
+        kv_tokens,
+        ..
+    } = *geometry;
+    if batch != 1 || head_dim != 128 || kv_tokens != q_tokens {
+        return Err(Error::Contract(
+            "apxinf-hip attention_masked_wmma: batch 1, head_dim 128, kv == q",
+        ));
+    }
+    if is_image.len() < q_tokens {
+        return Err(Error::DataLengthMismatch {
+            expected: q_tokens,
+            got: is_image.len(),
+        });
+    }
+    if v_row_stride < kv_heads * head_dim {
+        return Err(Error::Contract(
+            "apxinf-hip attention_masked_wmma: v row stride below the dense minimum",
+        ));
+    }
+    let bound = validate_and_bind(ctx, q, k, v, geometry, out)?;
+    check("attention_masked_wmma", unsafe {
+        ffi::apxinf_hip_native_wmma_masked(
+            bound.q,
+            bound.k,
+            bound.v,
+            bound.out,
+            is_image.ptr(),
+            int(q_tokens)?,
+            int(q_heads)?,
+            int(kv_heads)?,
+            int(head_dim)?,
+            int(kv_tokens)?,
+            long(q_heads * head_dim)?,
+            long(kv_heads * head_dim)?,
+            long(v_row_stride)?,
+            ctx.stream(),
+        )
+    })
+}
+
+/// The causal log-sum-exp for MolmoAct2's merge:
+/// `lse[head, row] = logsumexp(scale · q[row, head] · k[0..=row])` for every
+/// row (text rows merge with weight 1 against B's `-inf`). Reads q and k
+/// only, so it costs about half the traffic of the attention it merges with.
+pub fn causal_lse(
+    ctx: &HipContext,
+    q: &Tensor,
+    k: &Tensor,
+    geometry: &AttentionGeometry,
+    is_image: &crate::native::HipDeviceBytes,
+    lse: &Tensor,
+) -> Result<()> {
+    let AttentionGeometry {
+        batch,
+        q_tokens,
+        q_heads,
+        kv_heads,
+        head_dim,
+        kv_tokens,
+        causal_query_start,
+    } = *geometry;
+    if lse.dtype() != apxinf_core::DType::F32 || lse.numel() != batch * q_heads * q_tokens {
+        return Err(Error::ShapeMismatch {
+            expected: format!("[batch * heads * q_tokens] f32 = {}", batch * q_heads * q_tokens),
+            got: lse.shape().to_string(),
+        });
+    }
+    if is_image.len() < q_tokens {
+        return Err(Error::DataLengthMismatch {
+            expected: q_tokens,
+            got: is_image.len(),
+        });
+    }
+    // Not `validate_and_bind`: `lse` is a statistics buffer, not an attention
+    // output with the query's shape. Bind q and k directly.
+    let (pq, pk) = (bf16_ptr(ctx, q)?, bf16_ptr(ctx, k)?);
+    let kv_batch_stride = k.numel() / batch;
+    let kv_token_stride = kv_heads * head_dim;
+    let query_start = match causal_query_start {
+        None => -1,
+        Some(start) => int(start)?,
+    };
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    check("causal_lse", unsafe {
+        ffi::apxinf_hip_native_causal_lse(
+            pq,
+            pk,
+            f32_ptr(ctx, lse)?,
+            int(q_tokens)?,
+            int(q_heads)?,
+            int(kv_heads)?,
+            int(head_dim)?,
+            int(kv_tokens)?,
+            long(kv_batch_stride)?,
+            long(kv_token_stride)?,
+            long(q_heads * head_dim)?,
+            scale,
+            query_start,
+            is_image.ptr(),
+            0,
+            ctx.stream(),
+        )
+    })
+}
+
+/// Merge `n` partial attention results over disjoint key sets into `out`,
+/// weighted by their log-sum-exps: `out = Σ w_i o_i / Σ w_i`.
+/// `outs[i]` is `[rows, heads, head_dim]` BF16 and `lses[i]` the matching
+/// `[heads, rows]`-major F32 from [`attention_masked_lse`].
+pub fn merge_attention(
+    ctx: &HipContext,
+    outs: &[&Tensor],
+    lses: &[&Tensor],
+    out: &Tensor,
+) -> Result<()> {
+    if outs.is_empty() || outs.len() != lses.len() || outs.len() > 3 {
+        return Err(Error::Contract(
+            "apxinf-hip merge_attention: 1..=3 parts with matching lses",
+        ));
+    }
+    let rows = outs[0].shape().dims()[0];
+    let heads = outs[0].shape().dims()[1];
+    let head_dim = outs[0].shape().dims()[2];
+    for (o, l) in outs.iter().zip(lses) {
+        if o.shape().dims() != &[rows, heads, head_dim] || o.dtype() != apxinf_core::DType::BF16 {
+            return Err(Error::ShapeMismatch {
+                expected: format!("[{rows}, {heads}, {head_dim}] bf16"),
+                got: o.shape().to_string(),
+            });
+        }
+        if l.numel() != rows * heads || l.dtype() != apxinf_core::DType::F32 {
+            return Err(Error::ShapeMismatch {
+                expected: format!("[{heads}, {rows}] f32"),
+                got: l.shape().to_string(),
+            });
+        }
+    }
+    if out.shape().dims() != &[rows, heads, head_dim] {
+        return Err(Error::ShapeMismatch {
+            expected: format!("[{rows}, {heads}, {head_dim}]"),
+            got: out.shape().to_string(),
+        });
+    }
+    // The pointers travel as kernel arguments, not a device array; the two
+    // unused slots of the fixed three are null.
+    let null = std::ptr::null();
+    let mut parts: Vec<(*const c_void, *const c_void)> = outs
+        .iter()
+        .zip(lses)
+        .map(|(o, l)| Ok((bf16_ptr(ctx, o)? as *const c_void, f32_ptr(ctx, l)? as *const c_void)))
+        .collect::<Result<_>>()?;
+    while parts.len() < 3 {
+        parts.push((null, null));
+    }
+    let po = bf16_ptr(ctx, out)?;
+    let [(o0, l0), (o1, l1), (o2, l2)] = [parts[0], parts[1], parts[2]];
+    check("merge_attention", unsafe {
+        ffi::apxinf_hip_native_merge_attention(
+            o0,
+            l0,
+            o1,
+            l1,
+            o2,
+            l2,
+            outs.len() as i32,
+            po,
+            rows as i64,
+            heads as i32,
+            head_dim as i32,
             ctx.stream(),
         )
     })
