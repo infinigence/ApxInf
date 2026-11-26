@@ -692,9 +692,15 @@ extern "C" int apxinf_hip_native_ada_layer_norm(const void* x, const void* style
   return last_launch_status();
 }
 
+// `style_offset` selects the `[scale; shift]` pair to use inside a wider style
+// row: MolmoAct2's per-step modulation is one `[9 * width]` projection output
+// whose sublayers each read their own pair, so the offset keeps that a single
+// record instead of six copies.
 extern "C" int apxinf_hip_native_ada_rms_norm(const void* x, const void* style, void* y,
-                                              int64_t rows, int cols, float eps, void* stream) {
-  if (!valid_rows(rows, cols)) return kInvalidArgument;
+                                              int64_t rows, int cols, int style_offset, float eps,
+                                              void* stream) {
+  if (!valid_rows(rows, cols) || style_offset < 0) return kInvalidArgument;
+  style = static_cast<const bf16*>(style) + style_offset;
   if (vec_slices(cols) > 0 && aligned16({x, style, y})) {
     switch (vec_slices(cols)) {
       case 1:
@@ -829,10 +835,20 @@ extern "C" int apxinf_hip_native_bias_residual_ada_layer_norm(
   return last_launch_status();
 }
 
-extern "C" int apxinf_hip_native_ada_gate_residual_rms_norm(
+// Same as the offset-free entry with the style slices taken at element
+// offsets inside (possibly shared) modulation rows. `gate_offset` points at
+// the START of a 3-slot (scale, shift, gate) group — the kernel reads the
+// group's gate slot at +2*cols internally; `norm_offset` points at the START
+// of a (scale, shift) pair. The MolmoAct2 action block passes one modulation
+// row with group(0)/group(1)/group(2) bases and the final layer's pair at 0.
+extern "C" int apxinf_hip_native_ada_gate_residual_rms_norm_at(
     const void* projection, const void* residual, const void* gate_style, const void* norm_style,
-    void* hidden, void* normalized, int64_t rows, int cols, float eps, void* stream) {
-  if (!valid_rows(rows, cols)) return kInvalidArgument;
+    void* hidden, void* normalized, int64_t rows, int cols,
+    int gate_offset, int norm_offset, float eps, void* stream) {
+  if (!valid_rows(rows, cols) || gate_offset < 0 || norm_offset < 0)
+    return kInvalidArgument;
+  gate_style = static_cast<const bf16*>(gate_style) + gate_offset;
+  norm_style = static_cast<const bf16*>(norm_style) + norm_offset;
   if (vec_slices(cols) > 0 && aligned16({projection, residual, gate_style, norm_style, hidden, normalized})) {
     switch (vec_slices(cols)) {
       case 1:
@@ -856,3 +872,12 @@ extern "C" int apxinf_hip_native_ada_gate_residual_rms_norm(
       cols, eps);
   return last_launch_status();
 }
+
+extern "C" int apxinf_hip_native_ada_gate_residual_rms_norm(
+    const void* projection, const void* residual, const void* gate_style, const void* norm_style,
+    void* hidden, void* normalized, int64_t rows, int cols, float eps, void* stream) {
+  return apxinf_hip_native_ada_gate_residual_rms_norm_at(
+      projection, residual, gate_style, norm_style, hidden, normalized, rows, cols,
+      0, 0, eps, stream);
+}
+

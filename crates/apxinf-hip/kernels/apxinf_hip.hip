@@ -541,6 +541,37 @@ extern "C" int apxinf_hip_gemm(void* handle, int dtype, int m, int n, int k, con
   return status == HIPBLAS_STATUS_SUCCESS ? 0 : kBlasStatusBase + static_cast<int>(status);
 }
 
+// Batched form of `apxinf_hip_gemm`: `count` independent row-major
+// C_i[m, n] = A_i[m, k] @ B_i[k, n] products in one launch, the pointer
+// arrays (`a_array`, `b_array`, `c_array`, `count` entries each) already in
+// device memory. Col-major mapping as the single-GEMM entry: op(A) = B_i
+// (ld n), op(B) = A_i (ld k). Entries may repeat pointers (a shared weight)
+// or alias nothing — each product is independent, beta = 0.
+extern "C" int apxinf_hip_gemm_batched(void* handle, int dtype, int m, int n, int k,
+                                       const void* a_array, const void* b_array, void* c_array,
+                                       int count) {
+  hipDataType type;
+  if (dtype == kDTypeF32) {
+    type = HIP_R_32F;
+  } else if (dtype == kDTypeBF16) {
+    type = HIP_R_16BF;
+  } else {
+    return kInvalidArgument;
+  }
+  if (m <= 0 || n <= 0 || k <= 0 || count <= 0) return kInvalidArgument;
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+  // The arrays arrive as `const void*`/`void*` pointing at device pointer
+  // tables; the library's parameters decay to `const void**` / `void**`.
+  const hipblasStatus_t status = hipblasGemmBatchedEx(
+      static_cast<hipblasHandle_t>(handle), HIPBLAS_OP_N, HIPBLAS_OP_N, n, m, k, &alpha,
+      reinterpret_cast<const void**>(const_cast<void*>(b_array)), type, n,
+      reinterpret_cast<const void**>(const_cast<void*>(a_array)), type, k, &beta,
+      reinterpret_cast<void**>(c_array), type, n, count, HIPBLAS_COMPUTE_32F,
+      HIPBLAS_GEMM_DEFAULT);
+  return status == HIPBLAS_STATUS_SUCCESS ? 0 : kBlasStatusBase + static_cast<int>(status);
+}
+
 // Row-major C[m,n] = A^T[k,m] @ B[k,n] in BF16 with F32 accumulation: the
 // same product as `apxinf_hip_gemm` with the activation stored k-major
 // instead of m-major. A is column-major [m, k] (row-major [k, m]) with
