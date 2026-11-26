@@ -1796,6 +1796,8 @@ impl ModelRunner {
             assets: assets.unwrap_or_default(),
             autotune,
             num_views,
+            num_flow_steps,
+            action_horizon,
             config,
             ..LoadOptions::default()
         };
