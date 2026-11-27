@@ -66,6 +66,8 @@ pub fn register_builtin_models() {
     #[cfg(feature = "cuda")]
     registry::register("qwen3_asr", crate::cuda_qwen3_asr::load::load);
     #[cfg(feature = "cuda")]
+    registry::register("cuda_qwen3_tts", crate::qwen3_tts::load::load);
+    #[cfg(feature = "cuda")]
     crate::cuda_xvla::register_builtin();
 }
 fn load_llama(

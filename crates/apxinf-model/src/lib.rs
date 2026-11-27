@@ -46,6 +46,8 @@ pub mod profiling;
 pub mod cuda_qwen3_asr;
 #[cfg(feature = "cuda")]
 pub mod qwen38;
+#[cfg(feature = "cuda")]
+pub mod qwen3_tts;
 pub mod qwen3vl;
 pub mod qwen_drive;
 pub mod registry;
