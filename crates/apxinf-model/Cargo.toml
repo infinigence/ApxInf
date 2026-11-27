@@ -125,5 +125,41 @@ name = "minimax_h3_image_generate"
 required-features = ["cuda"]
 
 [[example]]
+name = "tts_dev"
+required-features = ["cuda"]
+
+[[example]]
+name = "tts_oracle"
+required-features = ["cuda"]
+
+[[example]]
+name = "code2wav_run"
+required-features = ["cuda"]
+
+[[example]]
+name = "tts_perf"
+required-features = ["cuda"]
+
+[[example]]
+name = "tts_attn_ab"
+required-features = ["cuda"]
+
+[[example]]
+name = "tts_e2e"
+required-features = ["cuda"]
+
+[[example]]
+name = "tts_state_probe"
+required-features = ["cuda"]
+
+[[example]]
+name = "tts_predictor_check"
+required-features = ["cuda"]
+
+[[example]]
+name = "tts_predictor_perf"
+required-features = ["cuda"]
+
+[[example]]
 name = "clef_decision_index"
 required-features = ["mlx"]
