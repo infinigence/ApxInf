@@ -31,9 +31,11 @@ use apxinf_core::{DType, Error, NormalGenerator, Result, Tensor};
 
 pub use arena::HipArena;
 pub use attention::{
-    act_self_attention, attention, attention_apxinf_for_test, attention_counts,
-    attention_image_bias, attention_kernel, attention_provider_for_test, attention_masked, attention_masked_ck_composite,
-    attention_masked_lse, attention_masked_tiled, attention_masked_wmma, attention_qkv_packed,
+    act_cross_attention, act_cross_scratch_elements, act_self_attention, attention,
+    attention_apxinf_for_test, attention_counts, attention_image_bias, attention_kernel,
+    attention_masked, attention_masked_ck_composite, attention_masked_lse,
+    attention_masked_tiled, attention_masked_wmma, attention_provider_for_test,
+    attention_qkv_packed,
     attention_scratch_elements, causal_lse, folded_attention_count, merge_attention,
     reset_attention_counts, AttentionGeometry, AttentionKernel,
 };
@@ -54,7 +56,8 @@ pub use gemm::{
 pub use norm::{
     ada_gate_residual_rms_norm, ada_gate_residual_rms_norm_at, ada_layer_norm, ada_rms_norm,
     ada_rms_norm_at, bias_residual, bias_residual_ada_layer_norm, bias_residual_layer_norm,
-    bias_residual_rms_norm, layer_norm, rms_norm,
+    bias_residual_layer_norm_qkv, bias_residual_rms_norm, layer_norm, layer_norm_qkv, rms_norm,
+    rms_norm_per_head, QKV_ONES_PAD,
 };
 pub use rope::{
     apply_mrope, apply_vision_2d, mrope_sincos_table, rms_norm_apply_mrope_qk,
