@@ -286,6 +286,33 @@ __global__ void rms_norm(const T* input, const T* weight, T* output, int rows,
   }
 }
 
+template <class T, int kPerThread>
+__global__ void rms_norm_registered(const T* input, const T* weight, T* output,
+                                    int rows, int cols, float eps) {
+  __shared__ float scratch[32];
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  const int64_t base = static_cast<int64_t>(row) * cols;
+  float cached[kPerThread];
+#pragma unroll
+  for (int i = 0; i < kPerThread; ++i) {
+    cached[i] = to_float(input[base + threadIdx.x + i * blockDim.x]);
+  }
+  float square_sum = 0.0f;
+#pragma unroll
+  for (int i = 0; i < kPerThread; ++i) {
+    square_sum += cached[i] * cached[i];
+  }
+  const float inverse_rms =
+      rsqrtf(block_sum_parallel_unsafe(square_sum, scratch) / cols + eps);
+#pragma unroll
+  for (int i = 0; i < kPerThread; ++i) {
+    const int64_t index = base + threadIdx.x + i * blockDim.x;
+    output[index] = from_float<T>(cached[i] * inverse_rms *
+                                  to_float(weight[threadIdx.x + i * blockDim.x]));
+  }
+}
+
 // Eight independent rows per CTA. Keep the four 32-element partial sums
 // and their combination in the same order as the 256-thread RMS kernel.
 // Eight BF16 values per lane; preserve the scalar 128-column reduction tree.
