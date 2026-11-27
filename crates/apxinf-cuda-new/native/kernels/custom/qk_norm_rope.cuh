@@ -105,6 +105,68 @@ __global__ void qk_norm_rope_kernel(
   }
 }
 
+/* Fused per-head RMSNorm + partial rope for q and k in one launch. Grid is
+ * dim3(tokens, q_heads + k_heads): blockIdx.y below `q_heads` selects the q
+ * side, the rest select k with `local_head = blockIdx.y - q_heads`. Each side
+ * runs the per-side body above on its own input, weight and output, with
+ * `base` computed from that side's own head count. The k output is exactly
+ * the pointer the caller passed -- a pre-offset cache row slice, if any --
+ * and the kernel adds no cache offset of its own. */
+__global__ void qk_norm_rope_pair_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ k,
+    const __nv_bfloat16* __restrict__ q_weight,
+    const __nv_bfloat16* __restrict__ k_weight,
+    const int32_t* __restrict__ positions,
+    /* No __restrict__ on either output: the rope stage reads it again
+     * (round_trip) after the norm stage writes it. */
+    __nv_bfloat16* q_output, __nv_bfloat16* k_output, int tokens, int q_heads,
+    int k_heads, int head_dim, int rotary_dim, float theta, float eps) {
+  __shared__ float scratch[32];
+  const int token = blockIdx.x;
+  const int head = blockIdx.y;
+  const bool query = head < q_heads;
+  const int local_head = query ? head : head - q_heads;
+  const int heads = query ? q_heads : k_heads;
+  if (token >= tokens || local_head >= heads) return;
+  const __nv_bfloat16* input = query ? q : k;
+  const __nv_bfloat16* weight = query ? q_weight : k_weight;
+  __nv_bfloat16* output = query ? q_output : k_output;
+  const int half = rotary_dim / 2;
+  const long long base = ((long long)token * heads + local_head) * head_dim;
+  const float position = static_cast<float>(positions[token]);
+
+  float square_sum = 0.0f;
+  for (int col = threadIdx.x; col < head_dim; col += blockDim.x) {
+    const float value = to_float(input[base + col]);
+    square_sum += value * value;
+  }
+  const float inverse_rms =
+      rsqrtf(block_sum_parallel_unsafe(square_sum, scratch) / head_dim + eps);
+  for (int col = threadIdx.x; col < head_dim; col += blockDim.x) {
+    const int64_t index = base + col;
+    output[index] = from_float(
+        to_float(input[index]) * inverse_rms * to_float(weight[col]));
+  }
+
+  __syncthreads();
+  __nv_bfloat16 volatile* round_trip = output;
+  for (int index = threadIdx.x; index < half; index += blockDim.x) {
+    const float inverse_frequency =
+        __powf(theta, -2.0f * static_cast<float>(index) /
+                          static_cast<float>(rotary_dim));
+    const float angle = position * inverse_frequency;
+    float sine;
+    float cosine;
+    __sincosf(angle, &sine, &cosine);
+
+    const float low = __bfloat162float(round_trip[base + index]);
+    const float high = __bfloat162float(round_trip[base + half + index]);
+    output[base + index] = __float2bfloat16(low * cosine - high * sine);
+    output[base + half + index] = __float2bfloat16(high * cosine + low * sine);
+  }
+}
+
 /* Scatter one `row_elems`-wide BF16 row of `src` into the row-major `cache`
  * [capacity, row_elems] at the row index read from position[0].
  *
