@@ -2,6 +2,7 @@
 
 pub mod attention;
 pub mod cache;
+pub mod code2wav;
 pub mod conv;
 pub mod conv1d;
 pub mod conv2d;
@@ -46,6 +47,10 @@ pub use attention::{
     AttentionPolicy, KvCacheAttentionArgs, KvCacheDecodeMeta, SegmentedAttentionArgs,
 };
 pub use cache::core::{append as cache_append, concat_rows, copy_tensor, reserve_prefix};
+pub use code2wav::{
+    add_bias_residual, channel_scale, clamp_bf16, rms_norm_hf, snake_beta,
+    snake_beta_bias, window_attention,
+};
 pub use conv1d::{conv1d, Conv1dAccumulation, Conv1dArgs, Conv1dSemantic};
 pub use conv2d::{conv2d, Conv2dArgs};
 pub use elementwise::add_into;

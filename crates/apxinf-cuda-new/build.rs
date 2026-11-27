@@ -406,6 +406,7 @@ fn main() {
         "attention/providers/wide_bf16.cu",
         "elementwise/ops.cpp",
         "cache/ops.cpp",
+        "code2wav/ops.cpp",
         "pointwise/fixed_bf16.cu",
         "activation/fixed_bf16.cu",
         "activation/fixed_decode.cu",
@@ -481,6 +482,7 @@ fn main() {
     generic_sources.push(native.join("kernels/custom/attention_gates.cu"));
     generic_sources.push(native.join("kernels/custom/gather_embedding.cu"));
     generic_sources.push(native.join("kernels/custom/sampling_argmax.cu"));
+    generic_sources.push(native.join("kernels/custom/code2wav_ops.cu"));
     generic_sources.push(native.join("adapters/conv1d/launch.cu"));
     generic_sources.push(native.join("adapters/relative_attention/launch.cu"));
     generic_sources.push(native.join("kernels/custom/conv_ops.cu"));
