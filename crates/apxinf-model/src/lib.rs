@@ -41,6 +41,8 @@ pub mod pi0fast;
 pub mod profiling;
 #[cfg(feature = "cuda")]
 pub mod qwen38;
+#[cfg(feature = "cuda")]
+pub mod qwen3_tts;
 pub mod qwen3vl;
 pub mod qwen_drive;
 pub mod registry;

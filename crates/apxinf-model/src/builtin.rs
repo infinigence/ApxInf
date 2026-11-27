@@ -58,6 +58,8 @@ pub fn register_builtin_models() {
     crate::cuda_minimax_h3_image::register_builtin();
     #[cfg(feature = "cuda")]
     registry::register("gpt_sovits", crate::cuda_gpt_sovits::load::load);
+    #[cfg(feature = "cuda")]
+    registry::register("cuda_qwen3_tts", crate::qwen3_tts::load::load);
 }
 fn load_llama(
     path: &Path,
