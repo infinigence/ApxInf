@@ -286,11 +286,19 @@ bool aligned16(std::initializer_list<const void*> ps) {
   return true;
 }
 
-template <int S>
+// `PAD` writes `y` with a row stride of `cols + 8` instead of `cols`, and each
+// row carries one extra V8 after the normalized columns: 1.0 then seven zeros.
+// That is the ones-row pad the qkv projection's K dimension consumes when its
+// bias is folded into the weight (see `fuse_qkv_padded` in apxinf-model's
+// hip_molmoact2 weights): the GEMM's last k-slice multiplies the pad row of
+// the weight -- the bias -- by 1.0, so the product leaves the GEMM already
+// biased and the separate bias pass over the [rows, qkv_width] output is gone.
+template <int S, bool PAD = false>
 __global__ void layer_norm_vec(const bf16* x, const bf16* weight, const bf16* bias, bf16* y,
                                int cols, float eps) {
   __shared__ float scratch[kReduceBlock];
   const int64_t base = static_cast<int64_t>(blockIdx.x) * cols;
+  const int64_t ybase = static_cast<int64_t>(blockIdx.x) * (PAD ? cols + 8 : cols);
   float cache[S][8];
   float sum = 0.0f;
 #pragma unroll
@@ -334,8 +342,14 @@ __global__ void layer_norm_vec(const bf16* x, const bf16* weight, const bf16* bi
       for (int j = 0; j < 8; ++j)
         o.e[j] = f32_to_bf16((cache[s][j] - mean) * inverse_std * bf16_to_f32(w.e[j]) +
                              (bias != nullptr ? bf16_to_f32(b.e[j]) : 0.0f));
-      st8(y + base + v0, o.raw);
+      st8(y + ybase + v0, o.raw);
     }
+  }
+  if (PAD && threadIdx.x == 0) {
+    // 0x3F80 is bf16 1.0; the other seven lanes stay zero.
+    V8 pad;
+    pad.raw = make_uint4(0x00003F80u, 0u, 0u, 0u);
+    st8(y + ybase + cols, pad.raw);
   }
 }
 
@@ -494,7 +508,10 @@ __global__ void bias_residual_rms_norm_vec(const bf16* projection, const bf16* b
   }
 }
 
-template <int S>
+// Same `PAD` contract as `layer_norm_vec` above, on the `normalized` output:
+// row stride `cols + 8` plus the ones-row V8, so the next block's qkv GEMM
+// reads its A operand biased-bias-free straight from this kernel's output.
+template <int S, bool PAD = false>
 __global__ void bias_residual_layer_norm_vec(const bf16* projection, const bf16* bias,
                                              const bf16* residual, const bf16* norm_weight,
                                              const bf16* norm_bias, bf16* hidden, bf16* normalized,
@@ -523,7 +540,7 @@ __global__ void bias_residual_layer_norm_vec(const bf16* projection, const bf16*
     }
   }
   const float inverse_std = rsqrtf(block_sum(centered_sum, scratch) / cols + eps);
-  const int64_t base = static_cast<int64_t>(blockIdx.x) * cols;
+  const int64_t base = static_cast<int64_t>(blockIdx.x) * (PAD ? cols + 8 : cols);
 #pragma unroll
   for (int s = 0; s < S; ++s) {
     const int v0 = threadIdx.x * 8 + s * 2048;
@@ -537,6 +554,12 @@ __global__ void bias_residual_layer_norm_vec(const bf16* projection, const bf16*
                              bf16_to_f32(b.e[j]));
       st8(normalized + base + v0, o.raw);
     }
+  }
+  if (PAD && threadIdx.x == 0) {
+    // 0x3F80 is bf16 1.0; the other seven lanes stay zero.
+    V8 pad;
+    pad.raw = make_uint4(0x00003F80u, 0u, 0u, 0u);
+    st8(normalized + base + cols, pad.raw);
   }
 }
 
@@ -634,6 +657,105 @@ __global__ void ada_gate_residual_rms_norm_vec(const bf16* projection, const bf1
   }
 }
 
+// ── Full-width RMSNorm, then per-head RMSNorm of the rounded result ──────
+
+// The action expert's context-key norm pair in one pass: a full-width RMSNorm
+// (`context_norm`), its result rounded to BF16 exactly as the separate kernel
+// would store it, then a per-head RMSNorm over those rounded values (the
+// cross-attention key norm). One read of x and one write of y replace the
+// pair's two of each, and one launch replaces two (2026-11-26: the context
+// stage's per-layer key pair of `rms_norm` calls collapses).
+//
+// The acceptance contract is bit-identity with the two-kernel sequence, both
+// of which take the `rms_norm_vec<1>` path at these widths:
+// - the full-width sum uses its partitioning (thread t owns cols 8t..8t+7,
+//   j-order accumulation) and `block_sum`'s 256-wide halving tree;
+// - each head's sum reproduces the *separate* per-head call's tree exactly:
+//   that call's partials sit at tree lanes 0..HT-1 with zeros beyond
+//   (HT = head_dim/8 threads hold its data), so the halving tree folds them
+//   in a fixed order the segment tree below replays stride-for-stride —
+//   strides that only add zeros are exact no-ops for non-negative sums and
+//   may run or be skipped (e.g. HT=12 folds s_i = (p_i + p_{i+8}) + p_{i+4},
+//   total = (s_0 + s_2) + (s_1 + s_3)). Heads occupy 32-lane segments of one
+//   shared pass: head h's partials at lanes 32h..32h+HT-1, its total at
+//   lane 32h after the tree.
+//
+// Contract: head_dim % 8 == 0, head_dim <= 256 (HT <= 32, the segment width),
+// cols % head_dim == 0, at most 8 heads (256/32 lanes), cols <= 2048 (one
+// vec slice). The action expert is 768/96 -> 8 heads.
+__global__ void rms_norm_per_head_kernel(const bf16* x, const bf16* weight,
+                                         const bf16* head_weight, bf16* y, int cols,
+                                         int head_dim, float eps) {
+  __shared__ float ss_lane[kReduceBlock];  // per-thread head square sums
+  __shared__ float scratch[kReduceBlock];  // block_sum workspace, then segments
+  const int64_t base = static_cast<int64_t>(blockIdx.x) * cols;
+  const int tid = threadIdx.x;
+  const int v0 = tid * 8;  // single slice
+  const bool active = v0 < cols;
+
+  // Phase A: full-width RMS, `rms_norm_vec<1>`'s partitioning and tree.
+  float v[8];
+  float wv[8];
+  float square_sum = 0.0f;
+  if (active) {
+    V8 raw, w8;
+    raw.raw = ld8(x + base + v0);
+    w8.raw = ld8(weight + v0);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      v[j] = bf16_to_f32(raw.e[j]);
+      wv[j] = bf16_to_f32(w8.e[j]);
+      square_sum += v[j] * v[j];
+    }
+  } else {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      v[j] = 0.0f;
+      wv[j] = 0.0f;
+    }
+  }
+  const float inverse_rms =
+      rsqrtf(block_sum(square_sum, scratch) / static_cast<float>(cols) + eps);
+
+  // The intermediate the second kernel would read: rounded to BF16 once,
+  // held as the exact F32 value of that BF16 (the store/load round trip).
+  float normed[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    normed[j] = bf16_to_f32(f32_to_bf16(v[j] * inverse_rms * wv[j]));
+  }
+
+  // Per-thread head square sums, j-order like the per-head call's threads.
+  float head_sum = 0.0f;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) head_sum += normed[j] * normed[j];
+  ss_lane[tid] = head_sum;
+  __syncthreads();
+
+  // Phase B: one tree pass, head h in lanes [32h, 32h + head_threads).
+  const int head_threads = head_dim / 8;
+  const int seg = tid / 32;
+  const int lane = tid % 32;
+  scratch[tid] = (lane < head_threads) ? ss_lane[seg * head_threads + lane] : 0.0f;
+  __syncthreads();
+  for (int stride = 16; stride > 0; stride >>= 1) {
+    if (lane < stride) scratch[seg * 32 + lane] += scratch[seg * 32 + lane + stride];
+    __syncthreads();
+  }
+  const int my_head = active ? v0 / head_dim : -1;
+  if (my_head >= 0) {
+    const float inverse_head =
+        rsqrtf(scratch[32 * my_head] / static_cast<float>(head_dim) + eps);
+    V8 hw, o;
+    hw.raw = ld8(head_weight + (v0 - my_head * head_dim));
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      o.e[j] = f32_to_bf16(normed[j] * inverse_head * bf16_to_f32(hw.e[j]));
+    }
+    st8(y + base + v0, o.raw);
+  }
+}
+
 const bf16* in(const void* p) { return static_cast<const bf16*>(p); }
 bf16* out(void* p) { return static_cast<bf16*>(p); }
 
@@ -665,6 +787,35 @@ extern "C" int apxinf_hip_native_layer_norm(const void* x, const void* weight, c
   layer_norm_kernel<<<static_cast<unsigned>(rows), kReduceBlock, 0, as_stream(stream)>>>(
       in(x), in(weight), in(bias), out(y), cols, eps);
   return last_launch_status();
+}
+
+// The qkv-fold variant of the entry above: `y` is [rows, cols + 8] -- the
+// normalized columns at stride `cols + 8`, then the ones-row pad V8. Vec path
+// only: a layout the vectorized kernel cannot serve is an argument error,
+// never a silent fallback to the unpadded kernel (that would hand the qkv
+// GEMM a wrong row stride).
+extern "C" int apxinf_hip_native_layer_norm_qkv(const void* x, const void* weight,
+                                                 const void* bias, void* y, int64_t rows,
+                                                 int cols, float eps, void* stream) {
+  if (!valid_rows(rows, cols)) return kInvalidArgument;
+  if (vec_slices(cols) > 0 && aligned16({x, weight, bias, y})) {
+    switch (vec_slices(cols)) {
+      case 1:
+        layer_norm_vec<1, true><<<(unsigned)rows, kReduceBlock, 0, as_stream(stream)>>>(in(x), in(weight), in(bias), out(y), cols, eps);
+        return last_launch_status();
+      case 2:
+        layer_norm_vec<2, true><<<(unsigned)rows, kReduceBlock, 0, as_stream(stream)>>>(in(x), in(weight), in(bias), out(y), cols, eps);
+        return last_launch_status();
+      case 3:
+        layer_norm_vec<3, true><<<(unsigned)rows, kReduceBlock, 0, as_stream(stream)>>>(in(x), in(weight), in(bias), out(y), cols, eps);
+        return last_launch_status();
+      case 4:
+        layer_norm_vec<4, true><<<(unsigned)rows, kReduceBlock, 0, as_stream(stream)>>>(in(x), in(weight), in(bias), out(y), cols, eps);
+        return last_launch_status();
+      default: break;
+    }
+  }
+  return kInvalidArgument;
 }
 
 extern "C" int apxinf_hip_native_ada_layer_norm(const void* x, const void* style, void* y,
@@ -807,6 +958,35 @@ extern "C" int apxinf_hip_native_bias_residual_layer_norm(
   return last_launch_status();
 }
 
+// The qkv-fold variant of the entry above: `normalized` is [rows, cols + 8] --
+// the normalized columns at stride `cols + 8`, then the ones-row pad V8 the
+// next block's qkv GEMM consumes. Vec path only, for the same no-silent-
+// fallback reason as `apxinf_hip_native_layer_norm_qkv`.
+extern "C" int apxinf_hip_native_bias_residual_layer_norm_qkv(
+    const void* projection, const void* bias, const void* residual, const void* norm_weight,
+    const void* norm_bias, void* hidden, void* normalized, int64_t rows, int cols, float eps,
+    void* stream) {
+  if (!valid_rows(rows, cols)) return kInvalidArgument;
+  if (vec_slices(cols) > 0 && aligned16({projection, bias, residual, norm_weight, norm_bias, hidden, normalized})) {
+    switch (vec_slices(cols)) {
+      case 1:
+        bias_residual_layer_norm_vec<1, true><<<(unsigned)rows, kReduceBlock, 0, as_stream(stream)>>>(in(projection), in(bias), in(residual), in(norm_weight), in(norm_bias), out(hidden), out(normalized), cols, eps);
+        return last_launch_status();
+      case 2:
+        bias_residual_layer_norm_vec<2, true><<<(unsigned)rows, kReduceBlock, 0, as_stream(stream)>>>(in(projection), in(bias), in(residual), in(norm_weight), in(norm_bias), out(hidden), out(normalized), cols, eps);
+        return last_launch_status();
+      case 3:
+        bias_residual_layer_norm_vec<3, true><<<(unsigned)rows, kReduceBlock, 0, as_stream(stream)>>>(in(projection), in(bias), in(residual), in(norm_weight), in(norm_bias), out(hidden), out(normalized), cols, eps);
+        return last_launch_status();
+      case 4:
+        bias_residual_layer_norm_vec<4, true><<<(unsigned)rows, kReduceBlock, 0, as_stream(stream)>>>(in(projection), in(bias), in(residual), in(norm_weight), in(norm_bias), out(hidden), out(normalized), cols, eps);
+        return last_launch_status();
+      default: break;
+    }
+  }
+  return kInvalidArgument;
+}
+
 extern "C" int apxinf_hip_native_bias_residual_ada_layer_norm(
     const void* projection, const void* bias, const void* residual, const void* style,
     void* hidden, void* normalized, int64_t rows, int cols, float eps, void* stream) {
@@ -881,3 +1061,18 @@ extern "C" int apxinf_hip_native_ada_gate_residual_rms_norm(
       0, 0, eps, stream);
 }
 
+
+extern "C" int apxinf_hip_native_rms_norm_per_head(const void* x, const void* weight,
+                                                   const void* head_weight, void* y,
+                                                   int64_t rows, int cols, int head_dim,
+                                                   float eps, void* stream) {
+  if (!valid_rows(rows, cols) || head_dim <= 0 || head_dim % 8 != 0 || head_dim > 256 ||
+      cols % head_dim != 0 || cols / head_dim > 8 || cols > 2048) {
+    return kInvalidArgument;
+  }
+  if (!aligned16({x, weight, head_weight, y})) return kInvalidArgument;
+  rms_norm_per_head_kernel<<<static_cast<unsigned>(rows), kReduceBlock, 0,
+                             as_stream(stream)>>>(in(x), in(weight), in(head_weight), out(y),
+                                                  cols, head_dim, eps);
+  return last_launch_status();
+}

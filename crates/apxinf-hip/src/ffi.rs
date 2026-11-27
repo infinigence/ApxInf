@@ -234,6 +234,19 @@ hip_abi! {
         eps: f32,
         stream: *mut c_void,
     );
+    // The qkv-fold variant: `y` is `[rows, cols + 8]`, the normalized columns
+    // at row stride `cols + 8` plus the ones-row pad V8 (1.0 then seven
+    // zeros) that the qkv GEMM's padded K dimension consumes.
+    fn apxinf_hip_native_layer_norm_qkv(
+        x: *const c_void,
+        weight: *const c_void,
+        bias: *const c_void,
+        y: *mut c_void,
+        rows: i64,
+        cols: i32,
+        eps: f32,
+        stream: *mut c_void,
+    );
     fn apxinf_hip_native_ada_layer_norm(
         x: *const c_void,
         style: *const c_void,
@@ -288,6 +301,22 @@ hip_abi! {
         eps: f32,
         stream: *mut c_void,
     );
+    // The qkv-fold variant: `normalized` is `[rows, cols + 8]`, the normalized
+    // columns at row stride `cols + 8` plus the ones-row pad V8 that the next
+    // block's qkv GEMM consumes.
+    fn apxinf_hip_native_bias_residual_layer_norm_qkv(
+        projection: *const c_void,
+        bias: *const c_void,
+        residual: *const c_void,
+        norm_weight: *const c_void,
+        norm_bias: *const c_void,
+        hidden: *mut c_void,
+        normalized: *mut c_void,
+        rows: i64,
+        cols: i32,
+        eps: f32,
+        stream: *mut c_void,
+    );
     fn apxinf_hip_native_bias_residual_ada_layer_norm(
         projection: *const c_void,
         bias: *const c_void,
@@ -309,6 +338,17 @@ hip_abi! {
         normalized: *mut c_void,
         rows: i64,
         cols: i32,
+        eps: f32,
+        stream: *mut c_void,
+    );
+    fn apxinf_hip_native_rms_norm_per_head(
+        x: *const c_void,
+        weight: *const c_void,
+        head_weight: *const c_void,
+        y: *mut c_void,
+        rows: i64,
+        cols: i32,
+        head_dim: i32,
         eps: f32,
         stream: *mut c_void,
     );
@@ -729,6 +769,23 @@ hip_abi! {
         heads: i32,
         dim: i32,
         token_stride: i64,
+        v_token_stride: i64,
+        stream: *mut c_void,
+    );
+    // act cross attention: block flash-decoding pair. scratch must hold
+    // chunks*heads*rows*(2*128+2) F32 elements, chunks = ceil(keys/64).
+    fn apxinf_hip_native_act_cross_attention(
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        out: *mut c_void,
+        scratch: *mut c_void,
+        rows: i32,
+        keys: i32,
+        heads: i32,
+        dim: i32,
+        q_row_stride: i64,
+        kv_stride: i64,
         stream: *mut c_void,
     );
     fn apxinf_hip_native_merge_attention(

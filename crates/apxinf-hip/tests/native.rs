@@ -691,6 +691,134 @@ fn packed_qkv_attention_matches_split_tensors_exactly() {
     }
 }
 
+/// The qkv bias fold: a GEMM whose A operand carries the ones-row pad and
+/// whose weight carries the bias in its first padded row must match the
+/// separately-biased product. The fold is one rounding point instead of two
+/// (the bias rides the F32 accumulator), so the contract is one BF16 ulp,
+/// not bit equality.
+#[test]
+fn qkv_ones_row_fold_matches_bias_pass() {
+    let ctx = ctx();
+    let arena = arena(&ctx);
+    // `k` must stay a multiple of 16 so the padded K differs from the plain
+    // one by exactly one remainder k-slice, as the tower's 1152 does.
+    let cases = [(37usize, 64usize, 96usize, "small"), (97, 1152, 384, "ViT K")];
+    for (rows, k, n, name) in cases {
+        let (a, a_host) = input(&ctx, &[rows, k], 5 + k as u64, 1.0);
+        let (w, w_host) = input(&ctx, &[k, n], 9 + n as u64, 1.0);
+        let (bias, bias_host) = input(&ctx, &[n], 3 + n as u64, 1.0);
+
+        // Reference: the pair the tower used to run -- plain GEMM, then the
+        // in-place bias pass (round to BF16, add in F32, round again).
+        let reference = arena.tensor(vec![rows, n], DType::BF16).unwrap();
+        native::gemm(&ctx, &a, &w, &reference).unwrap();
+        native::bias_activation(&ctx, &reference, Some(&bias), Activation::None, &reference)
+            .unwrap();
+
+        // Fold: A gains the ones-row pad (1.0 then `QKV_ONES_PAD - 1` zeros),
+        // the weight gains the bias row then zero rows, and the single GEMM
+        // must land on the biased product.
+        let pad = native::QKV_ONES_PAD;
+        let a_padded: Vec<bf16> = (0..rows)
+            .flat_map(|row| {
+                let mut out: Vec<bf16> =
+                    a_host[row * k..(row + 1) * k].iter().map(|&v| bf16::from_f32(v)).collect();
+                out.push(bf16::from_f32(1.0));
+                out.resize(k + pad, bf16::from_f32(0.0));
+                out
+            })
+            .collect();
+        let a_padded = ctx
+            .to_device(&Tensor::from_bf16(vec![rows, k + pad], &a_padded).unwrap())
+            .unwrap();
+        let w_padded: Vec<bf16> = (0..k + pad)
+            .flat_map(|row| {
+                let source: Vec<bf16> = if row < k {
+                    w_host[row * n..(row + 1) * n].iter().map(|&v| bf16::from_f32(v)).collect()
+                } else if row == k {
+                    bias_host.iter().map(|&v| bf16::from_f32(v)).collect()
+                } else {
+                    vec![bf16::from_f32(0.0); n]
+                };
+                source
+            })
+            .collect();
+        let w_padded = ctx
+            .to_device(&Tensor::from_bf16(vec![k + pad, n], &w_padded).unwrap())
+            .unwrap();
+
+        let folded = arena.tensor(vec![rows, n], DType::BF16).unwrap();
+        native::gemm(&ctx, &a_padded, &w_padded, &folded).unwrap();
+
+        assert_close(
+            &host(&ctx, &folded),
+            &host(&ctx, &reference),
+            BF16_TOL,
+            &format!("{name}: the ones-row bias fold left the GEMM's product"),
+        );
+    }
+}
+
+/// The action expert's cross-attention: [rows, heads * dim] q over
+/// [keys, heads * dim] k/v, no mask, rows < keys. The block flash-decoding
+/// pair against an F64 reference -- the oracle class that caught the v2
+/// cross-term bug (bench numbers alone cannot).
+#[test]
+fn act_cross_attention_matches_f64_reference() {
+    let ctx = ctx();
+    let arena = arena(&ctx);
+    // The expert's own shape, plus the 64-dim template and odd counts.
+    let cases = [
+        (10usize, 492usize, 8usize, 96usize, "action expert"),
+        (10, 130, 8, 96, "ragged tail chunk"),
+        (7, 200, 4, 64, "64-dim template"),
+        (16, 64, 2, 64, "row maximum, one chunk"),
+    ];
+    for (rows, keys, heads, dim, name) in cases {
+        let width = heads * dim;
+        let (q, qe) = input(&ctx, &[rows, width], 19 + rows as u64, 1.0);
+        let (k, ke) = input(&ctx, &[keys, width], 23 + keys as u64, 1.0);
+        let (v, ve) = input(&ctx, &[keys, width], 29 + keys as u64, 1.0);
+        let out = arena.tensor(vec![rows, width], DType::BF16).unwrap();
+        let scratch = arena
+            .tensor(
+                vec![native::act_cross_scratch_elements(rows, heads, keys)],
+                DType::F32,
+            )
+            .unwrap();
+        native::act_cross_attention(&ctx, &q, &k, &v, heads, dim, &scratch, &out).unwrap();
+        let got = host(&ctx, &out);
+
+        let scale = 1.0 / (dim as f64).sqrt();
+        let mut want = vec![0.0f32; rows * width];
+        for r in 0..rows {
+            for h in 0..heads {
+                let base = h * dim;
+                let scores: Vec<f64> = (0..keys)
+                    .map(|j| {
+                        (0..dim)
+                            .map(|d| {
+                                qe[r * width + base + d] as f64 * ke[j * width + base + d] as f64
+                            })
+                            .sum::<f64>()
+                            * scale
+                    })
+                    .collect();
+                let max = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                let weights: Vec<f64> = scores.iter().map(|s| (s - max).exp()).collect();
+                let total: f64 = weights.iter().sum();
+                for d in 0..dim {
+                    want[r * width + base + d] = ((0..keys)
+                        .map(|j| weights[j] * ve[j * width + base + d] as f64)
+                        .sum::<f64>()
+                        / total) as f32;
+                }
+            }
+        }
+        assert_close(&got, &want, 2e-2, name);
+    }
+}
+
 /// The fused vision split + axial rotation must produce exactly the values
 /// the three-kernel sequence produces: the kernel rounds the biased
 /// The action expert's self-attention: [rows, heads * dim] row-major, no
@@ -712,7 +840,7 @@ fn act_self_attention_matches_f64_reference() {
         let (k, ke) = input(&ctx, &[rows, width], 13 + rows as u64, 1.0);
         let (v, ve) = input(&ctx, &[rows, width], 17 + rows as u64, 1.0);
         let out = arena.tensor(vec![rows, width], DType::BF16).unwrap();
-        native::act_self_attention(&ctx, &q, &k, &v, heads, dim, &out).unwrap();
+        native::act_self_attention(&ctx, &q, &k, &v, heads, dim, width, &out).unwrap();
         let got = host(&ctx, &out);
 
         let scale = 1.0 / (dim as f64).sqrt();
@@ -742,9 +870,141 @@ fn act_self_attention_matches_f64_reference() {
             }
         }
         assert_close(&got, &want, 2e-2, name);
+
+        // The fused-qkv form: v read as a strided column section of the packed
+        // [rows, 3*width] GEMM output. The same elements at a wider row pitch
+        // must give the same bits as the dense call -- the acceptance contract
+        // between the two forms. The q/k sections carry junk so a stride bug
+        // cannot alias into plausible values.
+        let fused = 3 * width;
+        let mut packed_host = vec![bf16::from_f32(0.0); rows * fused];
+        for r in 0..rows {
+            for c in 0..width {
+                packed_host[r * fused + c] = bf16::from_f32(9.0);
+                packed_host[r * fused + width + c] = bf16::from_f32(-9.0);
+                packed_host[r * fused + 2 * width + c] = bf16::from_f32(ve[r * width + c]);
+            }
+        }
+        let packed = ctx
+            .to_device(&Tensor::from_bf16(vec![rows, fused], &packed_host).unwrap())
+            .unwrap();
+        let v_section = column_section(&packed, rows, fused, 2 * width, width);
+        let strided_out = arena.tensor(vec![rows, width], DType::BF16).unwrap();
+        native::act_self_attention(&ctx, &q, &k, &v_section, heads, dim, fused, &strided_out)
+            .unwrap();
+        assert_eq!(
+            host(&ctx, &strided_out),
+            got,
+            "{name}: strided v section must match the dense call bit for bit"
+        );
     }
 }
 
+/// A `[rows, width]` view of a packed `[rows, fused]` tensor's column
+/// section, for the kernels that take an explicit row stride.
+///
+/// SAFETY: the caller keeps `packed` alive for the view's lifetime.
+fn column_section(
+    packed: &Tensor,
+    rows: usize,
+    fused: usize,
+    column_offset: usize,
+    width: usize,
+) -> Tensor {
+    use apxinf_core::storage::{GpuStorageHandle, Storage};
+    let device = packed.device();
+    let Storage::Gpu { handle, .. } = packed.storage() else {
+        panic!("column_section: expected a device tensor");
+    };
+    let element = DType::BF16.size_in_bytes();
+    // SAFETY: `ptr + offset .. ptr + offset + rows*width` lies inside the
+    // parent allocation, whose owner the cloned handle retains.
+    let view_handle = unsafe {
+        GpuStorageHandle::from_raw_parts(
+            handle.ptr() + column_offset * element,
+            rows * width * element,
+            handle.owner().cloned(),
+        )
+    };
+    // SAFETY: exactly `rows * width` BF16 elements at that address.
+    unsafe {
+        Tensor::from_raw_parts_unchecked(
+            apxinf_core::Shape::new(vec![rows, width]),
+            DType::BF16,
+            device,
+            Storage::Gpu {
+                device,
+                handle: view_handle,
+            },
+        )
+    }
+}
+
+
+/// The action expert's context-key double norm: full-width RMSNorm, rounded
+/// to BF16, then per-head RMSNorm over the rounded values. The fused kernel
+/// must match the two-`rms_norm` sequence **bit for bit** (the acceptance
+/// contract), and the mathematical identity that the full-width scale cancels
+/// (`(x·w)/rms_head(x·w)·hw` in exact arithmetic, mod eps) to F64 precision.
+#[test]
+fn rms_norm_per_head_matches_the_two_kernel_sequence() {
+    let ctx = ctx();
+    let arena = arena(&ctx);
+    // The model's shape plus odd geometries inside the kernel's contract.
+    let cases = [
+        (492usize, 768usize, 96usize, "action context"),
+        (5, 64, 16, "small"),
+        (3, 32, 8, "minimal head"),
+        (7, 256, 32, "wide head"),
+        (2, 48, 8, "six heads"),
+    ];
+    for (rows, cols, head_dim, name) in cases {
+        let heads = cols / head_dim;
+        let (x, xe) = input(&ctx, &[rows, cols], 29 + rows as u64, 1.0);
+        let (w, we) = input(&ctx, &[cols], 101 + rows as u64, 0.25);
+        let (hw, hwe) = input(&ctx, &[head_dim], 59 + rows as u64, 0.5);
+
+        // The sequence the model ran before the fusion: full-width rms_norm,
+        // then rms_norm over the per-head reshape of the stored result.
+        let mid = arena.tensor(vec![rows, cols], DType::BF16).unwrap();
+        native::rms_norm(&ctx, &x, &w, EPS, &mid).unwrap();
+        let mid_rows = mid.reshape(vec![rows * heads, head_dim]).unwrap();
+        let seq_rows = arena.tensor(vec![rows * heads, head_dim], DType::BF16).unwrap();
+        native::rms_norm(&ctx, &mid_rows, &hw, EPS, &seq_rows).unwrap();
+        let seq = seq_rows.reshape(vec![rows, cols]).unwrap();
+
+        let fused = arena.tensor(vec![rows, cols], DType::BF16).unwrap();
+        native::rms_norm_per_head(&ctx, &x, &w, &hw, head_dim, EPS, &fused).unwrap();
+
+        assert_eq!(
+            host(&ctx, &fused),
+            host(&ctx, &seq),
+            "{name}: fused must match the two-kernel sequence bit for bit"
+        );
+
+        // F64 oracle: the full-width scale cancels, so the exact value is the
+        // per-head norm of x·w; the kernel's two roundings stay within a few
+        // BF16 ulps of it.
+        let mut want = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            for h in 0..heads {
+                let base = h * head_dim;
+                let mut sum = 0.0f64;
+                for d in 0..head_dim {
+                    let v = xe[r * cols + base + d] as f64 * we[base + d] as f64;
+                    sum += v * v;
+                }
+                let inverse = 1.0 / (sum / head_dim as f64 + EPS as f64).sqrt();
+                for d in 0..head_dim {
+                    let v = xe[r * cols + base + d] as f64 * we[base + d] as f64;
+                    want[r * cols + base + d] =
+                        (v * inverse * hwe[d] as f64) as f32;
+                }
+            }
+        }
+        assert_close(&host(&ctx, &fused), &want, BF16_TOL, name);
+    }
+}
 
 fn split_qkv_widths_copies_unequal_parts_exactly() {
     let ctx = ctx();
