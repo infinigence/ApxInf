@@ -1,0 +1,111 @@
+//! Native MiniCPM5-2B on CUDA (`apxinf-cuda-new`).
+//!
+//! Copied from `llama/{general,weights,decode_graph}.rs` and renamed. The
+//! official checkpoint identifies itself as `llama`; load through AutoModel
+//! with `--model-name minicpm5` (or `cuda_minicpm5` / `minicpm5-cuda`).
+mod backend;
+mod config;
+mod decode_graph;
+mod model;
+mod weights;
+
+pub use config::{Config, CONTEXT_CAPACITY, EOS_TOKEN_IDS};
+pub use model::MiniCpm5;
+
+use crate::{LoadOptions, LoadedModel, ModelPrecision};
+use apxinf_core::{Backend, DType, Device, Error, Result};
+use std::{path::Path, sync::Arc};
+
+pub fn load(
+    path: &Path,
+    device: Device,
+    backend: Arc<dyn Backend>,
+    options: &LoadOptions,
+) -> Result<LoadedModel> {
+    Ok(LoadedModel::text(Box::new(load_native(
+        path, device, backend, options,
+    )?)))
+}
+
+pub fn load_native(
+    path: &Path,
+    device: Device,
+    backend: Arc<dyn Backend>,
+    options: &LoadOptions,
+) -> Result<MiniCpm5> {
+    if !matches!(device, Device::Cuda(_)) {
+        return Err(Error::UnsupportedDevice(device));
+    }
+    admit(options)?;
+    if backend.device() != device {
+        return Err(Error::DeviceMismatch {
+            expected: device,
+            got: backend.device(),
+        });
+    }
+    let directory = if path.is_dir() {
+        path
+    } else {
+        path.parent()
+            .ok_or(Error::Contract("checkpoint file has no parent"))?
+    };
+    let config = Config::from_json(&std::fs::read_to_string(directory.join("config.json"))?)?;
+    let (map, _) = apxinf_loader::safetensors::load_native_path(path).map_err(Error::Other)?;
+    let weights = weights::Weights::load(&config, map)?;
+    MiniCpm5::new(config, weights, backend)
+}
+
+fn admit(options: &LoadOptions) -> Result<()> {
+    if !matches!(
+        options.precision,
+        ModelPrecision::Auto | ModelPrecision::Bf16
+    ) || options.text_weight_dtype.is_some_and(|d| d != DType::BF16)
+        || options.config.is_some()
+        || options.synthetic.is_some()
+        || options.calibration_path.is_some()
+        || options.uniform_fp8_scale.is_some()
+    {
+        return Err(Error::Contract(
+            "MiniCPM5 CUDA requires native checkpoint BF16 and no VLA/calibration overrides",
+        ));
+    }
+    match options.model_variant.as_deref() {
+        None | Some("auto") | Some("bf16") => {}
+        Some(name) => {
+            return Err(Error::Other(format!(
+                "unsupported MiniCPM5 CUDA variant: {name}"
+            )))
+        }
+    }
+    if !options.assets.is_empty() {
+        return Err(Error::Contract(
+            "MiniCPM5 CUDA does not accept auxiliary assets",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod golden;
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    fn options(variant: Option<&str>) -> LoadOptions {
+        LoadOptions {
+            model_variant: variant.map(str::to_owned),
+            ..LoadOptions::default()
+        }
+    }
+
+    #[test]
+    fn admission_needs_no_device_or_checkpoint() {
+        assert!(admit(&options(None)).is_ok());
+        assert!(admit(&options(Some("bf16"))).is_ok());
+        assert!(admit(&options(Some("auto"))).is_ok());
+        assert!(admit(&options(Some("bf16-compiled"))).is_err());
+        assert!(admit(&options(Some("dspark"))).is_err());
+        assert!(admit(&options(Some("mixed-w8"))).is_err());
+    }
+}

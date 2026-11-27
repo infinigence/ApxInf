@@ -881,8 +881,11 @@ fn supports_model_variant(model_name: &str, device: Device) -> bool {
             | "cuda_minimax_h3_image"
             | "minimax-h3"
             | "cuda_minimax_h3"
+            | "minicpm5"
+            | "cuda_minicpm5"
     ) || matches!(device, Device::Metal(_))
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1047,7 +1050,6 @@ mod tests {
             "qwen3",
             "metal_qwen3",
             "qwen3-mlx",
-            "minicpm5",
             "metal_minicpm5",
             "minicpm5-mlx",
             "llama",
@@ -1059,6 +1061,11 @@ mod tests {
             assert!(supports_model_variant(name, Device::Metal(0)));
             assert!(!supports_model_variant(name, Device::Cpu));
             assert!(!supports_model_variant(name, Device::Cuda(0)));
+        }
+        for name in ["minicpm5", "cuda_minicpm5", "minicpm5-cuda"] {
+            assert!(supports_model_variant(name, Device::Metal(0)));
+            assert!(!supports_model_variant(name, Device::Cpu));
+            assert!(supports_model_variant(name, Device::Cuda(0)), "{name}");
         }
         assert!(supports_model_variant("pi05-cuda", Device::Cuda(0)));
         assert!(supports_model_variant("pi05-hip", Device::Hip(0)));
@@ -1180,6 +1187,17 @@ mod tests {
                 ),
                 Err(Error::UnsupportedDevice(Device::Metal(0)))
             ));
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn minicpm5_cuda_is_registered_and_admits_bf16() {
+        register_builtin_models();
+        assert!(registry::get("cuda_minicpm5").is_some());
+        assert!(registry::get("minicpm5-cuda").is_some());
+        for name in ["minicpm5", "cuda_minicpm5", "minicpm5-cuda"] {
+            assert!(supports_model_variant(name, Device::Cuda(0)), "{name}");
         }
     }
 
