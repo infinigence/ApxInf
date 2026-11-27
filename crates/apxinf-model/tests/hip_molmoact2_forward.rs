@@ -12,7 +12,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use apxinf_core::{DType, Tensor};
-use apxinf_hip::native::{HipArena, HipDeviceBytes, PreparedRowIndices};
+use apxinf_hip::native::{
+    act_cross_scratch_elements, HipArena, HipDeviceBytes, PreparedRowIndices,
+};
 use apxinf_hip::HipContext;
 use apxinf_model::hip_molmoact2::config::{
     ActionConfig, AdapterConfig, Config, TextConfig, VitConfig,
@@ -227,6 +229,16 @@ fn a_flow_step_produces_a_finite_velocity_at_the_action_width() {
     }
     action_positions.upload_u32(&action_values).unwrap();
 
+    let cross_scratch = arena
+        .tensor(
+            vec![act_cross_scratch_elements(
+                config.action_horizon,
+                config.action.num_heads,
+                context.kv[0].key.shape().dims()[0],
+            )],
+            DType::F32,
+        )
+        .unwrap();
     let velocity = model
         .flow_step(
             &arena,
@@ -235,6 +247,7 @@ fn a_flow_step_produces_a_finite_velocity_at_the_action_width() {
             &final_modulation,
             &context,
             &action_positions,
+            &cross_scratch,
         )
         .unwrap();
     assert_eq!(

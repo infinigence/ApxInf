@@ -189,13 +189,20 @@ impl HipMolmoAct2Model {
         // Flow: the masked start state, then per step per block the
         // normalization, q/k/v, rotated pair, both attention outputs, both
         // residuals, the MLP widening and the new hidden; plus the Euler
-        // result, its masked copy and the final layer.
+        // result, its masked copy, the final layer, and the one
+        // cross-attention flash-decoding scratch (F32 elements: one stats
+        // block of 258 per (chunk, head, row), 16 chunks at the context
+        // length).
         let per_block = 8 * act.hidden_size + 3 * act.intermediate_size;
+        let context_len = token_count;
+        let cross_chunks = (context_len + 31) / 32;
+        let cross_scratch = cross_chunks * act.num_heads * horizon * 258;
         let flow = horizon * config.action_dim
             + horizon
                 * (per_block * act.num_layers + 3 * act.hidden_size + config.action_dim)
                 * steps
-            + horizon * act.hidden_size * 2;
+            + horizon * act.hidden_size * 2
+            + cross_scratch;
 
         // The modulation schedule lives in its own arena (see `prepare`); a
         // small allowance here covers the plan-time conditioning vectors.
@@ -253,9 +260,33 @@ impl HipMolmoAct2Model {
 
         // `normed` is produced by the previous iteration's fused tail (or the
         // head norm for block 0); each iteration consumes it and produces the
-        // next pair.
-        let mut normed = arena.tensor(vec![rows, v.hidden_size], DType::BF16)?;
-        native::layer_norm(
+        // next pair. Its width is `hidden + QKV_ONES_PAD`: the qkv projection
+        // carries its bias in the weight's first padded row, and the norm
+        // kernels write the matching ones-row pad, so the GEMM's product
+        // leaves already biased and the separate bias pass over
+        // `[rows, 3 * hidden]` (31 µs per block, ~0.78 ms per forward) is
+        // gone. The bias enters the GEMM's F32 accumulator directly -- one
+        // rounding point instead of two, at most one BF16 ulp per element
+        // off the separately-biased product, inside the acceptance gate.
+        let qkv_width = {
+            let dims = self.weights.vision_layers[0].qkv.weight.shape().dims();
+            if dims.len() != 2 || dims[0] != v.hidden_size + native::QKV_ONES_PAD || dims[1] != 3 * v.hidden_size
+            {
+                return Err(Error::Contract(
+                    "hip_molmoact2 vision qkv: the weights must be bias-folded to \
+                     [hidden + QKV_ONES_PAD, 3 * hidden]",
+                ));
+            }
+            if self.weights.vision_layers[0].qkv.bias.is_some() {
+                return Err(Error::Contract(
+                    "hip_molmoact2 vision qkv: the bias is folded into the weight; \
+                     a separate bias would double-apply",
+                ));
+            }
+            dims[0]
+        };
+        let mut normed = arena.tensor(vec![rows, qkv_width], DType::BF16)?;
+        native::layer_norm_qkv(
             &self.ctx,
             &hidden,
             &self.weights.vision_layers[0].attention_norm.weight,
@@ -265,21 +296,14 @@ impl HipMolmoAct2Model {
         )?;
         for (index, block) in self.weights.vision_layers.iter().enumerate() {
             let qkv = arena.tensor(vec![rows, 3 * v.hidden_size], DType::BF16)?;
-            native::gemm_bias_activation(
-                &self.ctx,
-                &normed,
-                &block.qkv.weight,
-                block.qkv.bias.as_ref(),
-                native::Activation::None,
-                &qkv,
-            )?;
+            native::gemm(&self.ctx, &normed, &block.qkv.weight, &qkv)?;
             // The tower has no RoPE and no QK norm, and attention writes a
             // fresh output, so the q/k/v column sections of the fused
             // projection are all this block ever needs: attention reads them
             // in place (the gr00t packed contract — same values, same order,
-            // bit-identical), and the split copy that used to materialize
-            // q/k/v is gone. The one bias pass above stays: attention must
-            // see the biased values.
+            // bit-identical). The product already carries the qkv bias: it
+            // rides the GEMM's last k-slice off the ones-row pad in
+            // `normed` (see the tower comment above).
             let attended = arena.tensor(vec![rows, v.hidden_size], DType::BF16)?;
             native::attention_qkv_packed(
                 &self.ctx,
@@ -338,7 +362,7 @@ impl HipMolmoAct2Model {
             // folded in here (the loop's head norm consumed `hidden` from the
             // previous iteration's tail, which this fused call now provides).
             let mut next_hidden = arena.tensor(vec![rows, v.hidden_size], DType::BF16)?;
-            let mut next_normed = arena.tensor(vec![rows, v.hidden_size], DType::BF16)?;
+            let mut next_normed = arena.tensor(vec![rows, qkv_width], DType::BF16)?;
             let next_norm = self
                 .weights
                 .vision_layers
@@ -346,7 +370,10 @@ impl HipMolmoAct2Model {
                 .map(|b| (&b.attention_norm.weight, &b.attention_norm.bias));
             match next_norm {
                 Some((nw, nb)) => {
-                    native::bias_residual_layer_norm(
+                    // The qkv-fold form: `next_normed` carries the ones-row
+                    // pad, so the next block's qkv GEMM reads a biased
+                    // product without a bias pass.
+                    native::bias_residual_layer_norm_qkv(
                         &self.ctx,
                         &narrowed,
                         None,
@@ -799,30 +826,29 @@ impl HipMolmoAct2Model {
             &table,
         )?;
 
-        // The norms over the projections, per layer. `context_norm`, then the
-        // cross-attention key norm: both are pure RMS in the checkpoint, so
-        // each is a normalize with an all-ones scale. Applying the second only
-        // after the first matches the reference, which normalizes the
-        // projected key again per head. `context_norm` is applied to **both**
-        // projections, over the full width; then the cross-attention key norm
-        // runs again, per head. Missing either one leaves the expert's keys on
-        // the wrong scale, which is invisible in the output's magnitude but
-        // fatal to the match.
+        // The norms over the projections, per layer. The key's pair —
+        // `context_norm` over the full width, then the cross-attention key
+        // norm per head — is pure RMS twice in the checkpoint, so it runs as
+        // ONE fused kernel (`rms_norm_per_head`, bit-identical to the two
+        // passes: same rounding points, same reduction trees): one read and
+        // one write of the key and one launch per layer instead of two of
+        // each. Applying the head norm only after the full-width one matches
+        // the reference, which normalizes the projected key again per head;
+        // missing either one leaves the expert's keys on the wrong scale,
+        // which is invisible in the output's magnitude but fatal to the
+        // match. The value keeps its single full-width `context_norm`.
         let mut projected = Vec::with_capacity(kv.len());
         for pair in raw.chunks(2) {
-            let mut key = arena.tensor(vec![token_count, a.hidden_size], DType::BF16)?;
-            native::rms_norm(&self.ctx, &pair[0], &self.ones.action, c.action_rms_eps, &key)?;
-            let head_rows = key.reshape(vec![token_count * a.num_heads, a.head_dim])?;
-            let key_per_head =
-                arena.tensor(vec![token_count * a.num_heads, a.head_dim], DType::BF16)?;
-            native::rms_norm(
+            let key = arena.tensor(vec![token_count, a.hidden_size], DType::BF16)?;
+            native::rms_norm_per_head(
                 &self.ctx,
-                &head_rows,
+                &pair[0],
+                &self.ones.action,
                 &self.ones.action_head,
+                a.head_dim,
                 c.action_rms_eps,
-                &key_per_head,
+                &key,
             )?;
-            key = key_per_head.reshape(vec![token_count, a.hidden_size])?;
 
             let value = arena.tensor(vec![token_count, a.hidden_size], DType::BF16)?;
             native::rms_norm(&self.ctx, &pair[1], &self.ones.action, c.action_rms_eps, &value)?;
@@ -844,6 +870,7 @@ impl HipMolmoAct2Model {
         final_modulation: &Tensor,
         context: &ActionContext,
         positions: &HipDeviceBytes,
+        cross_scratch: &Tensor,
     ) -> Result<Tensor> {
         let c = &self.config;
         let a = &c.action;
@@ -894,33 +921,28 @@ impl HipMolmoAct2Model {
                     n
                 }
             };
-            let q = arena.tensor(vec![horizon, width], DType::BF16)?;
+            // One [horizon, 3·width] GEMM replaces the separate q/k/v
+            // projections (all three consume `normed`): 152 GB/s against 59
+            // for each 768-wide call — the wider tile fills the memory system
+            // where the narrow one cannot (2026-11-26 profile), the same
+            // measured law the text qkv and act gate_up fusions follow. The
+            // q/k/v column sections stay *views* of the GEMM output: the
+            // QK-norm+RoPE kernel reads q and k with the packed row stride,
+            // the self-attention kernel reads v strided, and the rotated
+            // outputs stay dense, so the rest of the block is unchanged.
+            let fused = 3 * width;
+            let qkv = arena.tensor(vec![horizon, fused], DType::BF16)?;
             native::gemm_bias_activation(
                 &self.ctx,
                 &normed,
-                &block.q_proj.weight,
-                block.q_proj.bias.as_ref(),
+                &block.qkv.weight,
+                block.qkv.bias.as_ref(),
                 native::Activation::None,
-                &q,
+                &qkv,
             )?;
-            let k_raw = arena.tensor(vec![horizon, width], DType::BF16)?;
-            native::gemm_bias_activation(
-                &self.ctx,
-                &normed,
-                &block.k_proj.weight,
-                block.k_proj.bias.as_ref(),
-                native::Activation::None,
-                &k_raw,
-            )?;
-            let value = arena.tensor(vec![horizon, width], DType::BF16)?;
-            native::gemm_bias_activation(
-                &self.ctx,
-                &normed,
-                &block.v_proj.weight,
-                block.v_proj.bias.as_ref(),
-                native::Activation::None,
-                &value,
-            )?;
+            let q = column_view(&qkv, horizon, fused, 0, width)?;
+            let k_raw = column_view(&qkv, horizon, fused, width, width)?;
+            let value = column_view(&qkv, horizon, fused, 2 * width, width)?;
             // The expert's qk norms are pure RMS (no affine weights), then
             // RoPE at the action expert's own base.
             let q_rows = q.reshape(vec![horizon * a.num_heads, a.head_dim])?;
@@ -928,6 +950,8 @@ impl HipMolmoAct2Model {
             let q_rotated_rows =
                 arena.tensor(vec![horizon * a.num_heads, a.head_dim], DType::BF16)?;
             let key_rows = arena.tensor(vec![horizon * a.num_heads, a.head_dim], DType::BF16)?;
+            // q and k are qkv column sections, so their *input* row stride is
+            // the packed width; the rotated outputs are dense.
             native::rms_norm_apply_mrope_qk(
                 &self.ctx,
                 &q_rows,
@@ -941,8 +965,8 @@ impl HipMolmoAct2Model {
                 c.action_rms_eps,
                 ACTION_ROPE_BASE,
                 [a.head_dim / 2, 0, 0],
-                a.num_heads * a.head_dim,
-                a.num_heads * a.head_dim,
+                fused,
+                fused,
                 &q_rotated_rows,
                 &key_rows,
             )?;
@@ -965,7 +989,8 @@ impl HipMolmoAct2Model {
             // The small-square kernel holds the whole 10x10 problem in LDS
             // where CK's 64-row pipeline pays its full fill cost (7.8 us,
             // 26x roofline, 2026-11-25); `APXINF_HIP_ACT_SELF=ck` is the A/B
-            // control and falls through to the selector route.
+            // control and falls through to the selector route. `value` is a
+            // strided qkv section, so its row stride rides along.
             let self_custom = native::act_self_attention(
                 &self.ctx,
                 &q_rotated,
@@ -973,16 +998,23 @@ impl HipMolmoAct2Model {
                 &value,
                 a.num_heads,
                 a.head_dim,
+                fused,
                 &attended,
             );
             if self_custom.is_err() {
+                // The dispatcher path needs a dense v: the strided section is
+                // materialized once here. Dead for the real geometry (the
+                // small-square kernel serves it); the A/B control and the
+                // synthetic-checkpoint tests exercise this path.
+                let dense_v = arena.tensor(vec![horizon, width], DType::BF16)?;
+                native::copy_rows_strided(&self.ctx, &value, fused, &dense_v)?;
                 let self_kernel =
                     native::attention_kernel(self.ctx.caps().base_arch(), &self_geometry);
                 native::attention(
                     &self.ctx,
                     &q_rotated,
                     &key,
-                    &value,
+                    &dense_v,
                     &self_geometry,
                     self_kernel,
                     None,
@@ -1042,28 +1074,48 @@ impl HipMolmoAct2Model {
             )?;
             let q = q_normed.reshape(vec![horizon, width])?;
             let layer = &context.kv[index];
+            let kv_tokens = layer.key.shape().dims()[0];
             let cross_geometry = AttentionGeometry {
                 batch: 1,
                 q_tokens: horizon,
                 q_heads: a.num_heads,
                 kv_heads: a.num_heads,
                 head_dim: a.head_dim,
-                kv_tokens: layer.key.shape().dims()[0],
+                kv_tokens,
                 causal_query_start: None,
             };
             let attended = arena.tensor(vec![horizon, width], DType::BF16)?;
-            let cross_kernel =
-                native::attention_kernel(self.ctx.caps().base_arch(), &cross_geometry);
-            native::attention(
+            // Block flash-decoding: the K/V pass is one read through the
+            // MALL with 160 warps of occupancy where CK's 8-CTA dispatch
+            // idles (30.9 µs, 2026-11-25); `APXINF_HIP_ACT_CROSS=ck` is the
+            // A/B control and falls through to the selector route. The
+            // scratch is allocated once per flow (the caller passes it) --
+            // 0.6 MB reused across 360 block calls rather than 226 MB of
+            // arena accumulation.
+            let cross_custom = native::act_cross_attention(
                 &self.ctx,
                 &q,
                 &layer.key,
                 &layer.value,
-                &cross_geometry,
-                cross_kernel,
-                None,
+                a.num_heads,
+                a.head_dim,
+                cross_scratch,
                 &attended,
-            )?;
+            );
+            if cross_custom.is_err() {
+                let cross_kernel =
+                    native::attention_kernel(self.ctx.caps().base_arch(), &cross_geometry);
+                native::attention(
+                    &self.ctx,
+                    &q,
+                    &layer.key,
+                    &layer.value,
+                    &cross_geometry,
+                    cross_kernel,
+                    None,
+                    &attended,
+                )?;
+            }
             let projected = arena.tensor(vec![horizon, width], DType::BF16)?;
             native::gemm_bias_activation(
                 &self.ctx,
@@ -1297,6 +1349,16 @@ impl HipMolmoAct2Model {
         // starting state here keeps the padded columns zero, which is what
         // makes re-masking the velocity unnecessary.
         let dt = 1.0 / steps as f32;
+        // One cross-attention scratch for the whole flow: the block
+        // flash-decoding pair reuses it for every (block, step) call.
+        let cross_scratch = arena.tensor(
+            vec![native::act_cross_scratch_elements(
+                self.config.action_horizon,
+                self.config.action.num_heads,
+                context.kv[0].key.shape().dims()[0],
+            )],
+            DType::F32,
+        )?;
         let mut trajectory = match mask {
             Some(mask) => {
                 let masked = arena.tensor(state.shape().dims().to_vec(), DType::BF16)?;
@@ -1313,6 +1375,7 @@ impl HipMolmoAct2Model {
                 &finals[step],
                 context,
                 positions,
+                &cross_scratch,
             )?;
             let advanced = arena.tensor(trajectory.shape().dims().to_vec(), DType::BF16)?;
             native::euler_update(&self.ctx, &trajectory, &velocity, dt, &advanced)?;

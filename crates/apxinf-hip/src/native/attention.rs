@@ -385,20 +385,119 @@ fn attention_with_provider(
 /// attention: few query rows (`rows <= 16`) over a long unmasked key set,
 /// `[rows / keys, heads * dim]` row-major operands with `heads == kv_heads`.
 ///
-/// One warp per (row, head): the lane ownership covers two of the head's
-/// dims, so the PV accumulation needs no reduction and the score dot is one
-/// 5-step shuffle per key -- all 120 warps of the model's shape run
-/// concurrently where CK's 12-block dispatch idles (30.9 µs at 61 GB/s
-/// effective, 2026-11-25 profile). `dim` must be 64; other geometries stay
-/// on the dispatcher path. `APXINF_HIP_ACT_CROSS=ck` forces that route
-/// back: an A/B control, not a fallback.
+/// Block flash-decoding: grid (key chunks, heads), one 128-thread block per
+/// (chunk, head) staging the chunk's K/V in LDS once and amortizing it
+/// across every row -- the structure the 2026-11-25 six-version campaign
+/// stopped short of (v2 read K/V once at 8 CTAs, warp-level splits had the
+/// occupancy but re-read K/V once per row). F32 online softmax per row,
+/// chunk partials in `scratch` (F32, `act_cross_scratch_elements`
+/// elements), merged by the combine kernel.
+///
+/// `dim` must be 96 or 64 (`rows <= 16`); other geometries stay on the
+/// dispatcher path. `APXINF_HIP_ACT_CROSS=ck` forces that route back: an
+/// A/B control, not a fallback.
+///
 /// `out = softmax(q k^T / sqrt(dim)) v` for the action expert's self
 /// attention: a small square (`rows == keys <= 16`, unmasked, e.g. 10x10
 /// with 8 heads of 96). One block per head holds the whole problem in LDS,
 /// so the kernel is launch overhead plus a microsecond of work where CK's
-/// 64-row pipeline charges its full fill cost (7.8 us, 26x roofline,
+/// 64-row pipeline charges its fill cost (7.8 us, 26x roofline,
 /// 2026-11-25 profile). `APXINF_HIP_ACT_SELF=ck` forces the dispatcher
 /// route back: an A/B control, not a fallback.
+///
+/// `v_row_stride` is the element distance between consecutive rows of `v`:
+/// `heads * head_dim` for a dense operand, or the packed row width when `v`
+/// is a column-section view of the fused qkv GEMM's output (q and k arrive
+/// dense from the RoPE kernel). The kernel addresses with the stride and
+/// reads the same elements in the same order, so the two agree bit for bit.
+/// F32 scratch elements the act cross pair needs: one stats block
+/// (2*128 + 2) per (chunk, head, row). `chunks = ceil(keys / 32)` — the
+/// kernel's per-block key chunk.
+pub fn act_cross_scratch_elements(rows: usize, heads: usize, keys: usize) -> usize {
+    let chunks = (keys + 31) / 32;
+    chunks * heads * rows * (2 * 128 + 2)
+}
+
+/// `out = softmax(q k^T / sqrt(dim)) v`, the act cross pair. See
+/// [`act_cross_scratch_elements`] for `scratch`'s size; the caller owns it
+/// (an arena tensor, capture-stable across a plan).
+pub fn act_cross_attention(
+    ctx: &HipContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    heads: usize,
+    head_dim: usize,
+    scratch: &Tensor,
+    out: &Tensor,
+) -> Result<()> {
+    static CK_FORCED: OnceLock<bool> = OnceLock::new();
+    if *CK_FORCED.get_or_init(|| {
+        std::env::var("APXINF_HIP_ACT_CROSS")
+            .map(|v| v.trim().eq_ignore_ascii_case("ck"))
+            .unwrap_or(false)
+    }) {
+        return Err(Error::Contract(
+            "apxinf-hip act_cross_attention: forced to CK by APXINF_HIP_ACT_CROSS=ck",
+        ));
+    }
+    let rows = q.shape().dims()[0];
+    let keys = k.shape().dims()[0];
+    let width = heads * head_dim;
+    if q.shape().dims()[1] != width
+        || k.shape().dims()[1] != width
+        || v.shape().dims()[1] != width
+        || v.shape().dims()[0] != keys
+        || out.shape().dims() != &[rows, width]
+    {
+        return Err(Error::ShapeMismatch {
+            expected: format!("q/k/v/out of width {width}, k/v of {keys} rows"),
+            got: format!(
+                "q {} / k {} / v {} / out {}",
+                q.shape(),
+                k.shape(),
+                v.shape(),
+                out.shape()
+            ),
+        });
+    }
+    if rows > 16 || head_dim > 96 || head_dim % 2 != 0 || (head_dim != 96 && head_dim != 64) {
+        return Err(Error::Contract(
+            "apxinf-hip act_cross_attention: geometry outside the small-rows contract",
+        ));
+    }
+    let needed = act_cross_scratch_elements(rows, heads, keys);
+    if scratch.dtype() != apxinf_core::DType::F32 || scratch.numel() < needed {
+        return Err(Error::ShapeMismatch {
+            expected: format!("at least {needed} f32 scratch elements"),
+            got: format!("{} {}", scratch.shape(), scratch.dtype()),
+        });
+    }
+    let (pq, pk, pv, po, pscratch) = (
+        bf16_ptr(ctx, q)?,
+        bf16_ptr(ctx, k)?,
+        bf16_ptr(ctx, v)?,
+        bf16_ptr(ctx, out)?,
+        f32_ptr(ctx, scratch)?,
+    );
+    check("act_cross_attention", unsafe {
+        ffi::apxinf_hip_native_act_cross_attention(
+            pq,
+            pk,
+            pv,
+            po,
+            pscratch,
+            int(rows)?,
+            int(keys)?,
+            int(heads)?,
+            int(head_dim)?,
+            long(width)?,
+            long(width)?,
+            ctx.stream(),
+        )
+    })
+}
+
 pub fn act_self_attention(
     ctx: &HipContext,
     q: &Tensor,
@@ -406,6 +505,7 @@ pub fn act_self_attention(
     v: &Tensor,
     heads: usize,
     head_dim: usize,
+    v_row_stride: usize,
     out: &Tensor,
 ) -> Result<()> {
     static CK_FORCED: OnceLock<bool> = OnceLock::new();
@@ -443,6 +543,12 @@ pub fn act_self_attention(
             "apxinf-hip act_self_attention: geometry outside the small-square contract",
         ));
     }
+    // A stride below the dense minimum cannot address the last row.
+    if v_row_stride < width {
+        return Err(Error::Contract(
+            "apxinf-hip act_self_attention: v row stride below the dense minimum",
+        ));
+    }
     let (pq, pk, pv, po) = (
         bf16_ptr(ctx, q)?,
         bf16_ptr(ctx, k)?,
@@ -459,6 +565,7 @@ pub fn act_self_attention(
             int(heads)?,
             int(head_dim)?,
             long(width)?,
+            long(v_row_stride)?,
             ctx.stream(),
         )
     })

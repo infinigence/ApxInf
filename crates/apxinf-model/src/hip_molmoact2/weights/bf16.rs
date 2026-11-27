@@ -6,6 +6,10 @@
 //! * the ViT's separate `wq`/`wk`/`wv` become one `[hidden, 3·hidden]`
 //!   projection with one concatenated bias, so the tower runs one GEMM and one
 //!   `split_qkv_bias` per block instead of three GEMMs.
+//! * the action expert's fused `self_attn.qkv` stays packed `[hidden,
+//!   3·hidden]`, as the text `att_proj` already did: one wide GEMM fills the
+//!   memory system where three 768-wide calls cannot, and the forward reads
+//!   the q/k/v column sections as strided views (2026-11-26).
 //! * the text MLP's fused `ff_proj` is **split into `gate` and `up`**. The
 //!   checkpoint packs `[up | gate]`, the opposite of LLaMA's order, and the
 //!   backend's packed GeGLU assumes gate-first. Splitting is FLOP-neutral
@@ -67,12 +71,15 @@ pub struct TextLayer {
 }
 
 pub struct ActionBlock {
-    /// Split from the checkpoint's fused `self_attn.qkv`, for the same reason
-    /// the text projection is: the q/k/v halves must be dense for the
-    /// qk-norm-plus-RoPE kernel.
-    pub q_proj: Linear,
-    pub k_proj: Linear,
-    pub v_proj: Linear,
+    /// The checkpoint's fused `self_attn.qkv`, kept packed `[hidden, 3·hidden]`
+    /// with its bias: one `[10, 768] x [768, 2304]` GEMM measured 152 GB/s
+    /// against 59 GB/s for each separate 768-wide call (2026-11-26 profile) —
+    /// the wider tile fills the memory system where the narrow one cannot,
+    /// the same measured law the text qkv and act gate_up fusions follow. The
+    /// forward reads the q/k/v column sections as strided views of the one
+    /// GEMM output: the QK-norm+RoPE kernel and the self-attention kernel
+    /// both take the packed row width.
+    pub qkv: Linear,
     pub self_out: Linear,
     pub cross_q: Linear,
     pub cross_out: Linear,
@@ -120,7 +127,7 @@ impl HipMolmoAct2Weights {
         for block in checkpoint.vision_blocks {
             vision_layers.push(VisionLayer {
                 attention_norm: layer_norm(&block.attention_norm, ctx)?,
-                qkv: fuse_qkv(&block.q, &block.k, &block.v, ctx)?,
+                qkv: fuse_qkv_padded(&block.q, &block.k, &block.v, ctx)?,
                 output: linear(&block.output, ctx)?,
                 ffn_norm: layer_norm(&block.ffn_norm, ctx)?,
                 w1: linear(&block.w1, ctx)?,
@@ -157,18 +164,8 @@ impl HipMolmoAct2Weights {
 
         let mut blocks = Vec::with_capacity(checkpoint.action.blocks.len());
         for block in checkpoint.action.blocks {
-            let (q_proj, k_proj, v_proj) = split_qkv(
-                &block.qkv,
-                &[
-                    config.action.hidden_size,
-                    config.action.hidden_size,
-                    config.action.hidden_size,
-                ],
-            )?;
             blocks.push(ActionBlock {
-                q_proj: linear(&q_proj, ctx)?,
-                k_proj: linear(&k_proj, ctx)?,
-                v_proj: linear(&v_proj, ctx)?,
+                qkv: linear(&block.qkv, ctx)?,
                 self_out: linear(&block.self_out, ctx)?,
                 cross_q: linear(&block.cross_q, ctx)?,
                 cross_out: linear(&block.cross_out, ctx)?,
@@ -231,25 +228,59 @@ fn layer_norm(source: &host::LayerNorm, ctx: &HipContext) -> Result<LayerNorm> {
     })
 }
 
-/// Concatenate `q`, `k` and `v` along the output dimension.
-fn fuse_qkv(q: &host::Linear, k: &host::Linear, v: &host::Linear, ctx: &HipContext) -> Result<Linear> {
+/// The bias-folded fused qkv weight, from an already-fused `[k, n]` weight
+/// and its `[n]` bias: the row at index `k` carries the bias, the remaining
+/// `QKV_ONES_PAD - 1` rows are zero, and no separate bias survives. The qkv
+/// GEMM's K dimension covers the bias in its last k-slice, so the product
+/// leaves already biased and the separate bias pass over the
+/// `[rows, 3 * hidden]` output disappears (one 31 µs launch per block,
+/// ~0.78 ms per forward). The norm kernels that feed this GEMM write the
+/// matching ones-row A operand: `layer_norm_qkv` for block 0 and
+/// `bias_residual_layer_norm_qkv` for every fused tail.
+///
+/// Numerically the fold is one rounding point instead of two -- the bias
+/// enters the GEMM's F32 accumulator directly -- so each output element
+/// differs from the separately-biased product by at most one BF16 ulp;
+/// the acceptance gate covers it.
+fn bias_folded_qkv(weight: &Tensor, bias: &Tensor, ctx: &HipContext) -> Result<Linear> {
+    let dims = weight.shape().dims();
+    if dims.len() != 2 {
+        return Err(Error::Other(format!(
+            "molmoact2 qkv bias fold expects a 2-D weight, got {dims:?}"
+        )));
+    }
+    let (rows, cols) = (dims[0], dims[1]);
+    if bias.shape().numel() != cols {
+        return Err(Error::Other(format!(
+            "molmoact2 qkv bias fold expects a [{cols}] bias, got {}",
+            bias.shape()
+        )));
+    }
+    let data = f32_values(weight)?;
+    let bias_values = f32_values(bias)?;
+    let padded_rows = rows + apxinf_hip::native::QKV_ONES_PAD;
+    let mut padded = vec![0f32; padded_rows * cols];
+    padded[..rows * cols].copy_from_slice(&data);
+    padded[rows * cols..(rows + 1) * cols].copy_from_slice(&bias_values);
+    Ok(Linear {
+        weight: bf16_to_device(&Tensor::from_f32(vec![padded_rows, cols], &padded)?, ctx)?,
+        bias: None,
+    })
+}
+
+/// Concatenate `q`, `k` and `v` along the output dimension, then fold the
+/// fused bias into the weight via [`bias_folded_qkv`].
+fn fuse_qkv_padded(q: &host::Linear, k: &host::Linear, v: &host::Linear, ctx: &HipContext) -> Result<Linear> {
     let weight = concat_columns(&[&q.weight, &k.weight, &v.weight])?;
     let bias = match (&q.bias, &k.bias, &v.bias) {
-        (Some(a), Some(b), Some(c)) => Some(concat(&[a, b, c])?),
-        (None, None, None) => None,
+        (Some(a), Some(b), Some(c)) => concat(&[a, b, c])?,
         _ => {
             return Err(Error::Other(
-                "molmoact2 qkv fusion needs all three biases or none".into(),
+                "molmoact2 qkv bias fold needs all three biases".into(),
             ))
         }
     };
-    Ok(Linear {
-        weight: bf16_to_device(&weight, ctx)?,
-        bias: bias
-            .as_ref()
-            .map(|bias| bf16_to_device(bias, ctx))
-            .transpose()?,
-    })
+    bias_folded_qkv(&weight, &bias, ctx)
 }
 
 /// Split a fused `[in, 2·inner]` projection into its two `[in, inner]` halves,
@@ -281,46 +312,6 @@ fn split_packed(
         })
     };
     Ok((make(first)?, make(second)?))
-}
-
-/// Split a fused `[in, sum(widths)]` projection into per-part `Linear`s.
-/// Biases split the same way when the source has one.
-fn split_qkv(
-    fused: &host::Linear,
-    widths: &[usize; 3],
-) -> Result<(host::Linear, host::Linear, host::Linear)> {
-    let dims = fused.weight.shape().dims();
-    let total: usize = widths.iter().sum();
-    if dims.len() != 2 || dims[1] != total {
-        return Err(Error::Other(format!(
-            "molmoact2 fused qkv expects [in, {total}], got {dims:?}"
-        )));
-    }
-    let rows = dims[0];
-    let data = f32_values(&fused.weight)?;
-    let bias = fused.bias.as_ref().map(|b| f32_values(b)).transpose()?;
-    let mut parts = Vec::with_capacity(3);
-    let mut offset = 0usize;
-    for &width in widths {
-        let mut part = vec![0f32; rows * width];
-        for r in 0..rows {
-            part[r * width..(r + 1) * width]
-                .copy_from_slice(&data[r * total + offset..r * total + offset + width]);
-        }
-        let part_bias = bias
-            .as_ref()
-            .map(|b| Tensor::from_f32(vec![width], &b[offset..offset + width]))
-            .transpose()?;
-        parts.push(host::Linear {
-            weight: Tensor::from_f32(vec![rows, width], &part)?,
-            bias: part_bias,
-        });
-        offset += width;
-    }
-    let v_proj = parts.pop().unwrap();
-    let k_proj = parts.pop().unwrap();
-    let q_proj = parts.pop().unwrap();
-    Ok((q_proj, k_proj, v_proj))
 }
 
 /// Reorder a modulation projection's output chunks into the layout the fused
@@ -509,8 +500,13 @@ impl HipMolmoAct2Weights {
                     weight: synth(&state, &[v.hidden_size], ctx)?,
                     bias: synth(&state, &[v.hidden_size], ctx)?,
                 },
-                // The fused qkv this port builds, not the checkpoint's three.
-                qkv: linear_of(v.hidden_size, 3 * v.hidden_size, 3 * v.hidden_size)?,
+                // The bias-folded fused qkv this port builds (matching the
+                // checkpoint path's contract), not the checkpoint's three.
+                qkv: bias_folded_qkv(
+                    &synth_values(&state, &[v.hidden_size, 3 * v.hidden_size])?,
+                    &synth_values(&state, &[3 * v.hidden_size])?,
+                    ctx,
+                )?,
                 output: linear_of(v.hidden_size, v.hidden_size, v.hidden_size)?,
                 ffn_norm: LayerNorm {
                     weight: synth(&state, &[v.hidden_size], ctx)?,
@@ -539,9 +535,7 @@ impl HipMolmoAct2Weights {
         let mut blocks = Vec::with_capacity(act.num_layers);
         for _ in 0..act.num_layers {
             blocks.push(ActionBlock {
-                q_proj: linear_of(act.hidden_size, act.hidden_size, act.hidden_size)?,
-                k_proj: linear_of(act.hidden_size, act.hidden_size, act.hidden_size)?,
-                v_proj: linear_of(act.hidden_size, act.hidden_size, act.hidden_size)?,
+                qkv: linear_of(act.hidden_size, act.qkv_width(), act.qkv_width())?,
                 self_out: linear_of(act.hidden_size, act.hidden_size, act.hidden_size)?,
                 cross_q: linear_of(act.hidden_size, act.hidden_size, act.hidden_size)?,
                 cross_out: linear_of(act.hidden_size, act.hidden_size, act.hidden_size)?,
@@ -605,6 +599,12 @@ fn synth(
     dims: &[usize],
     ctx: &HipContext,
 ) -> Result<Tensor> {
+    ctx.to_device(&synth_values(state, dims)?)
+}
+
+/// The host-side half of [`synth`]: the seeded generator without the upload,
+/// for callers that assemble a packed tensor on the host first.
+fn synth_values(state: &std::cell::Cell<u64>, dims: &[usize]) -> Result<Tensor> {
     let count: usize = dims.iter().product();
     let values: Vec<bf16> = (0..count)
         .map(|_| {
@@ -618,8 +618,7 @@ fn synth(
             bf16::from_f32(((next >> 33) as f32 / (1u64 << 31) as f32 - 0.5) * 0.1)
         })
         .collect();
-    let host = Tensor::from_bf16(dims.to_vec(), &values)?;
-    ctx.to_device(&host)
+    Tensor::from_bf16(dims.to_vec(), &values)
 }
 
 #[cfg(test)]

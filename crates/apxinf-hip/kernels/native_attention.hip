@@ -22,6 +22,8 @@
 
 #include "common.h"
 
+#include <type_traits>
+
 namespace {
 
 using namespace apxinf_hip;
@@ -654,9 +656,23 @@ __global__ void __launch_bounds__(kWmWarps * 32) wmma_masked_attention(
   const int ktok = QT ? QT : kv_tokens;
   const int heads = QH ? QH : q_heads;
   const int kvh_den = QH && KVH ? QH / KVH : q_heads / kv_heads;
-  const int64_t qstr = q_row_stride;
-  const int64_t kstr = k_row_stride;
-  const int64_t vstr = v_row_stride;
+  // Stride/offset arithmetic width. In the frozen instantiation the strides
+  // are compile-time (the launch wrapper's dispatch guarantees dense
+  // q/k/v there: qstr = QH*128, kstr = vstr = KVH*128) and every q/k/v
+  // element offset stays < 2^21 (492 * 4096), so all address math can run
+  // as 32-bit offsets added to the SGPR-resident tensor bases: the baseline
+  // instead kept 64-bit per-thread base pointers (kh etc.) live across the
+  // whole group loop, and the register allocator spilled them -- 2 of the
+  // 20 in-loop scratch_load_b32 fed the K-tile address chains every group.
+  // The generic instantiation keeps the runtime int64 strides.
+  using str_t = std::conditional_t<(QT != 0), int, int64_t>;
+  const str_t qstr = QT ? (str_t)(QH * kWmHeadDim) : (str_t)q_row_stride;
+  const str_t kstr = QT ? (str_t)(KVH * kWmHeadDim) : (str_t)k_row_stride;
+  // v keeps the RUNTIME stride even in the frozen instantiation: the
+  // production text path hands this kernel a strided v column section of
+  // the fused qkv GEMM output (v_row_stride = the packed width), so a
+  // compile-time dense vstr would silently misread it.
+  const str_t vstr = (str_t)v_row_stride;
   (void)heads;
   // Softmax runs in the log2 domain: log2(e) is folded into the scale so
   // every exp is a single v_exp_f32 (no per-exp multiply).
@@ -693,10 +709,18 @@ __global__ void __launch_bounds__(kWmWarps * 32) wmma_masked_attention(
   __shared__ __align__(16) bf16 ldsKt[2][16][kWmKtRow];
 
   const int kvh = head / kvh_den;
-  const bf16* qh = q + (int64_t)head * kWmHeadDim;
-  const bf16* kh = k + (int64_t)kvh * kWmHeadDim;
-  const bf16* vh_ = v + (int64_t)kvh * kWmHeadDim;
-  bf16* oh = out + (int64_t)head * kWmHeadDim;
+  // 32-bit per-head offsets (frozen: < 2^11); addresses form as
+  // base + (str_t)offset so no 64-bit per-thread base pointer is kept
+  // live across the group loop (see the stride comment above). oh stays a
+  // pointer: it is used only in the epilogue, outside the loop.
+  const int qh_off = head * kWmHeadDim;
+  const int kh_off = kvh * kWmHeadDim;
+  // Uniform per-head K/V bases: kh_off derives from blockIdx, so these stay
+  // scalar (an SGPR pair each) and every K/V global access is
+  // base + 32-bit offset -- no kh_off value folded into per-thread VGPR
+  // offsets (the allocator spilled that one, too).
+  const bf16* kb = k + (str_t)kh_off;
+  const bf16* vb = v + (str_t)kh_off;
 
   // Each lane owns ONE query row for the whole kernel (duplicated across
   // the hi lane halves, matching the w32 fragment encoding). Loads use a
@@ -713,7 +737,7 @@ __global__ void __launch_bounds__(kWmWarps * 32) wmma_masked_attention(
   // Q B-fragments: lane (hi, lrow) stages row lrow's dims [hi*64, hi*64+64)
   // into ldsQ (8B granularity, unconditional via the clamped row).
   {
-    const bf16* qrow = qh + (int64_t)row_c * qstr + hi * 64;
+    const bf16* qrow = q + (str_t)(qh_off + row_c * qstr) + hi * 64;
 #pragma unroll
     for (int j = 0; j < 16; ++j) {
       const uint2 w = *(const uint2*)(qrow + j * 4);
@@ -738,11 +762,10 @@ __global__ void __launch_bounds__(kWmWarps * 32) wmma_masked_attention(
     for (int c = 0; c < kPasses; ++c) {
       const int i = tid + c * (kWmWarps * 32);
       const int key = i % kWmKPerIter, u = i / kWmKPerIter;
-      prev[c] = *(const uint4*)(vh_ + (int64_t)(koff + key) * vstr + u * 8);
+      prev[c] = *(const uint4*)(vb + (str_t)((koff + key) * vstr + u * 8));
     }
   };
   auto store_full = [&](int g, int buf) {
-    const int koff = g * kWmKPerIter;
 #pragma unroll
     for (int c = 0; c < kPasses; ++c) {
       const int i = tid + c * (kWmWarps * 32);
@@ -760,14 +783,13 @@ __global__ void __launch_bounds__(kWmWarps * 32) wmma_masked_attention(
       const int i = tid + c * (kWmWarps * 32);
       const int key = i % kWmKPerIter, u = i / kWmKPerIter;
       prev[c] = (key < rem)
-                    ? *(const uint4*)(vh_ + (int64_t)(koff + key) *
-                                                    vstr +
-                                                u * 8)
+                    ? *(const uint4*)(vb + (str_t)((koff + key) *
+                                                     vstr +
+                                                 u * 8))
                     : uint4{0, 0, 0, 0};
     }
   };
   auto store_tail = [&](int g, int buf) {
-    const int koff = g * kWmKPerIter;
 #pragma unroll
     for (int c = 0; c < kPasses; ++c) {
       const int i = tid + c * (kWmWarps * 32);
@@ -791,7 +813,7 @@ __global__ void __launch_bounds__(kWmWarps * 32) wmma_masked_attention(
     const int key = g * kWmKPerIter + (tid & 15);
     const int d = (tid >> 4) << 3;
     const int key_c = key < ktok ? key : ktok - 1;
-    kpre = *(const uint4*)(kh + (int64_t)key_c * kstr + d);
+    kpre = *(const uint4*)(kb + (str_t)(key_c * kstr + d));
   };
   auto store_ktile = [&](int g) {
     // Row stride is 264 B (8 mod 16): store as two 8 B halves — a uint4
@@ -808,26 +830,148 @@ __global__ void __launch_bounds__(kWmWarps * 32) wmma_masked_attention(
   float run_max = -INFINITY;
   float run_sum = 0.0f;
 
+  // ---- D3 (round 3): cross-group QK(g+1)-before-softmax/PV(g) overlap ----
+  // The t=1 (global-K) half of group g+1's QK is issued INSIDE group g's
+  // pipe-idle middle segment (the mask/softmax VALU window between the QK
+  // and PV wmma batches): its global loads hoist into the QK(t=0) LDS-wait
+  // shadow, its 8 wmmas fire between the mask and the exp so the matrix
+  // pipe receives issue during the window that previously carried only
+  // VALU. g+1's t=1 wmmas have NO dependency on group g's ldsVt/ldsKt
+  // stores or on the loop-bottom barrier (A-fragments: global K rows; B:
+  // ldsQ, loop-invariant and warp-private) -- only the t=0 half must wait
+  // for the barrier, and it still does. The next iteration's QK region
+  // therefore shrinks to the LDS-fed t=0 half, and the 8 just-in-time
+  // global-load waits that used to sit in that region are gone (the loads
+  // now issue one full segment earlier).
+  //
+  // s1_park is the loop-carried live range: produced by the early wmma
+  // chain in group g's middle segment, consumed by group g+1's mask/exp.
+  // The rotation copy s[1] = s1_park at the body top lets the early chain
+  // overwrite s1_park (a genuine cross-iteration live range, not a renamed
+  // array) while the mask still reads the copy. VGPR cost: +8 parked
+  // across the barrier +8 double-live inside the middle segment.
+  float8 s1_park = float8{};
+  // 2-deep early-chain fragment batch: the 4-deep form measured 256 VGPR +
+  // 5 spill slots + 24 B scratch (over the wall); 2 fragments keep kfa2
+  // concurrently live with the t=0 chain while staying under the cap.
+  // r4_d2: the deferred wmma (the early chain's LAST, completed in the
+  // loop-tail window) reuses kfa2[1] -- loaded by the same batch-3 load
+  // that feeds the in-middle ks-6 wmma, so the deferral costs at most
+  // 8 VGPR of live-range extension (kfa2[1] lives from its load in the
+  // middle segment to the tail wmma) instead of a dedicated 16-register
+  // array.
+  FragW kfa2[2];
+
+  // t=0 half of QK: A-fragments from the prefetched ldsKt[buf] tile
+  // (published by the previous group's loop-bottom barrier), B from ldsQ.
+  auto qk_t0 = [&](int g) -> float8 {
+    const int buf = g & 1;
+    float8 s0 = float8{};
+    FragW kfa[4];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int ks = h * 4 + j;
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+          kfa[j].q[i] = *(const uint2*)&ldsKt[buf][lrow][ks * 16 + i * 4];
+      }
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int ks = h * 4 + j;
+        FragW qb;
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+          qb.q[i] = *(const uint2*)&ldsQ[warp][lrow][ks * 16 + i * 4];
+        s0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(kfa[j].s, qb.s, s0);
+      }
+    }
+    return s0;
+  };
+
+  // t=1 half of QK for group gn, split into a load part and a wmma part so
+  // the global loads issue early (covered by the QK(t=0) shadow and the
+  // mask VALU stream) while the wmmas fire in the middle segment. A-frag
+  // rows are gn*32+16+lrow (out-of-range keys clamp to ktok-1; the -inf
+  // mask makes the value unreachable -- same contract as the old in-body
+  // t=1 loads). kf is the fragment batch: kfa2 for the in-middle batches,
+  // kfa2d for the deferred (loop-tail) batches.
+  auto t1e_load = [&](int gn, int b, FragW (&kf)[2]) {
+    const int kkey = gn * kWmKPerIter + kWmKeyTile + lrow;
+    const int kkey_c = kkey < ktok ? kkey : ktok - 1;
+    const int krow_off = kkey_c * kstr;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      const int ks = b * 2 + j;
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+        kf[j].q[i] =
+            *(const uint2*)(kb + (str_t)(krow_off + ks * 16 + i * 4));
+    }
+  };
+  auto t1e_wmma = [&](int b, float8 s1, const FragW (&kf)[2]) -> float8 {
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      const int ks = b * 2 + j;
+      FragW qb;
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+        qb.q[i] = *(const uint2*)&ldsQ[warp][lrow][ks * 16 + i * 4];
+      s1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(kf[j].s, qb.s, s1);
+    }
+    return s1;
+  };
+  // Single-wmma step of the same chain (k-step ks, fragment kf): used to
+  // split a batch across the middle segment / loop-tail boundary.
+  auto t1e_wmma1 = [&](int ks, float8 s1, const FragW& kf) -> float8 {
+    FragW qb;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      qb.q[i] = *(const uint2*)&ldsQ[warp][lrow][ks * 16 + i * 4];
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(kf.s, qb.s, s1);
+  };
+
   if (full > 0) {
     load_full(0);
     load_ktile(0);
+    t1e_load(0, 0, kfa2);  // group 0's t=1 A-fragments: issued pre-barrier so the
+                           // barrier wait covers the global-load latency
     store_full(0, 0);
     store_ktile(0);
     if (full > 1) load_full(1);
     __syncthreads();
+    float8 s1p = float8{};
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+      if (b) t1e_load(0, b, kfa2);
+      s1p = t1e_wmma(b, s1p, kfa2);
+    }
+    s1_park = s1p;
   } else {
     load_tail(0);
+    t1e_load(0, 0, kfa2);
     store_tail(0, 0);
     load_ktile(0);
     store_ktile(0);
     __syncthreads();
+    float8 s1p = float8{};
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+      if (b) t1e_load(0, b, kfa2);
+      s1p = t1e_wmma(b, s1p, kfa2);
+    }
+    s1_park = s1p;
   }
 
   // One 32-key group. kv_rem = number of valid keys in the group (32 for
   // full groups, ktok % 32 for the tail): every tail-only adjustment is
   // pure DATA (no branch inside the unrolled body — a runtime `partial`
   // bool here compiled to 16 exec-mask branch pairs per group).
-  auto group_body = [&](int g, int kv_rem) {
+  // `early` (compile-time at both call sites) gates the next group's t=1
+  // early chain: true inside the loop (there is always a group g+1 there),
+  // false for the tail body (no successor).
+  auto group_body = [&](int g, int kv_rem, bool early) {
     const int buf = g & 1;
     const int row_local = row - g * kWmKPerIter;
 
@@ -839,57 +983,43 @@ __global__ void __launch_bounds__(kWmWarps * 32) wmma_masked_attention(
 
     // QK^T with operands swapped: D' = K x Q^T = S^T.
     // s[t][i] = S[row][key g*32 + t*16 + 2i + hi].
-    // K fragments are loaded in two 4-step batches through a reused
-    // array (WAR reuse bounds K liveness). Out-of-range keys clamp to
-    // ktok-1: they are -inf-masked below, so the value cannot reach the
-    // output. The t=0 tile comes from the prefetched ldsKt buffer
-    // (staged one iteration ahead); t=1 stays on global loads (its
-    // latency is already covered by t=0's wmma chain).
+    // The t=0 half reads the prefetched ldsKt tile (published by the
+    // previous group's barrier). The t=1 half is the PARKED accumulator
+    // produced by the previous group's early chain (the prologue's for
+    // g==0) -- no wmmas issue here anymore.
     float8 s[2] = {float8{}, float8{}};
-#pragma unroll
-    for (int t = 0; t < 2; ++t) {
-      const int kkey = g * kWmKPerIter + t * kWmKeyTile + lrow;
-      const int kkey_c = kkey < ktok ? kkey : ktok - 1;
-      const bf16* krow = kh + (int64_t)kkey_c * kstr;
-      FragW kfa[4];
-#pragma unroll
-      for (int h = 0; h < 2; ++h) {
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          const int ks = h * 4 + j;
-#pragma unroll
-          for (int i = 0; i < 4; ++i)
-            kfa[j].q[i] =
-                (t == 0)
-                    ? *(const uint2*)&ldsKt[buf][lrow][ks * 16 + i * 4]
-                    : *(const uint2*)(krow + ks * 16 + i * 4);
-        }
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          const int ks = h * 4 + j;
-          FragW qb;
-#pragma unroll
-          for (int i = 0; i < 4; ++i)
-            qb.q[i] = *(const uint2*)&ldsQ[warp][lrow][ks * 16 + i * 4];
-          s[t] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(kfa[j].s,
-                                                              qb.s, s[t]);
-        }
-      }
-    }
+    s[1] = s1_park;
+    s[0] = qk_t0(g);
+    if (early) t1e_load(g + 1, 0, kfa2);
 
-    // Mask + scale: (key <= row) OR (is_image[row] AND is_image[key]),
-    // as integer arithmetic so it stays VALU selects.
+    // Mask: (key <= row) OR (is_image[row] AND is_image[key]), as integer
+    // arithmetic so it stays VALU selects. RAW domain — lgscale is folded into
+    // the exp argument below via the monotone-max identity (lgscale > 0:
+    // max(s*lgs) == max(s)*lgs, rounding is monotone), which deletes the 16
+    // per-slot multiplies and turns the 16 subtracts into FMA addends.
+    // hi is folded OUT of the per-slot key indices: key_idx = kc + hi with
+    // kc = t*16 + 2i compile-time, so (exact integer identities)
+    //   imgbm >> key_idx      ==  (imgbm >> hi) >> kc
+    //   key_idx <= row_local  ==  kc <= row_local - hi
+    //   key_idx <  kv_rem     ==  kc <  kv_rem - hi
+    // The canonical form materialized all 16 key_idx values as registers,
+    // LICM-hoisted them across the group loop, and the allocator spilled
+    // ~10 of them. With the fold, the shifts and compares take kc as an
+    // immediate: zero per-slot key registers, zero spill slots.
+    const unsigned imgbm_h = imgbm >> hi;
+    const int rlh = row_local - hi;
+    const int kvr_h = kv_rem - hi;
 #pragma unroll
     for (int t = 0; t < 2; ++t)
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
-        const int key_idx = t * kWmKeyTile + 2 * i + hi;
-        const int img_k = (int)((imgbm >> key_idx) & 1u);
+        const int kc = t * kWmKeyTile + 2 * i;
+        const int img_k = (int)((imgbm_h >> kc) & 1u);
         const int ok =
             row_valid_i &
-            (((key_idx <= row_local) | (img_row_i & img_k)) &
-             (key_idx < kv_rem));
-        s[t][i] = ok ? s[t][i] * lgscale : -INFINITY;
+            (((kc <= rlh) | (img_row_i & img_k)) &
+             (kc < kvr_h));
+        s[t][i] = ok ? s[t][i] : -INFINITY;
       }
 
     // Row max: lane-local tree over the 16 slots + one pair exchange.
@@ -902,8 +1032,49 @@ __global__ void __launch_bounds__(kWmWarps * 32) wmma_masked_attention(
     const float m = fmaxf(mt[0], mt[1]);
     const float tmax = fmaxf(m, wma_bshuf(m, 16));
 
+    // nmax/run_max stay in the RAW score domain; the exp argument carries
+    // lgscale (one FMA) instead of the pre-scaled values.
     const float nmax = fmaxf(run_max, tmax);
-    const float corr = exp2f(run_max - nmax);
+    const float nmax_lgs = nmax * lgscale;
+    // Raw v_exp_f32 (TRANS pipe, 2^-23): the exp argument is always <= 0 and
+    // the result rounds to BF16, so the libm exp2f denormal-fixup chain
+    // (cmp + 2 cndmask + add + ldexp per call) is dead weight — arguments
+    // below -134 round to bf16 0 anyway. NaN/-inf propagation matches.
+    const float corr = __builtin_amdgcn_exp2f(fmaf(run_max, lgscale, -nmax_lgs));
+
+    // Early chain, corr-PINNED to the mid segment: the wmma chain's
+    // accumulator init is corr*0.0f -- numerically exactly +0.0 (corr is
+    // finite and positive for every row that is ever stored: the exp2
+    // argument is <= 0, so corr in [0,1]; the only NaN case is the
+    // fully-masked invalid rows, whose slots the mask overwrites with
+    // -inf before anything is stored). IEEE NaN/Inf semantics forbid the
+    // compiler from folding the multiply to a literal zero, and because
+    // corr is produced HERE -- after the row-max tree, inside the
+    // pipe-idle window -- the scheduler cannot hoist the wmma issues back
+    // into the QK region (the round-3 v1 attempt without this pin was
+    // exactly that codegen no-op: the wmmas followed their loads to the
+    // top). The A-fragment loads above stay free to hoist; their
+    // registers then stay genuinely concurrently live with the t=0 chain.
+    if (early) {
+      const float zero_c = corr * 0.0f;
+      float8 zc = float8{};
+#pragma unroll
+      for (int i = 0; i < 8; ++i) zc[i] = zero_c;
+      s1_park = t1e_wmma(0, zc, kfa2);
+      t1e_load(g + 1, 1, kfa2);
+      s1_park = t1e_wmma(1, s1_park, kfa2);
+      t1e_load(g + 1, 2, kfa2);
+      s1_park = t1e_wmma(2, s1_park, kfa2);
+      t1e_load(g + 1, 3, kfa2);  // ks 6 -> kfa2[0], ks 7 -> kfa2[1]
+      s1_park = t1e_wmma1(6, s1_park, kfa2[0]);
+      // The LAST wmma of the chain (kfa2[1], ks 7) defers to the loop-tail
+      // window below the last PV wmmas (r4_d2, mechanism b): matrix issue
+      // covering the 16-V-store cluster + barrier arrival window. Its
+      // B-fragment re-reads ldsQ at the consumption point (ldsQ is
+      // loop-invariant; a re-read avoids extending the top-region
+      // B-fragments' liveness through the PV cluster, which would collide
+      // with the ldsVt A-read registers).
+    }
 
     // P: exp, ONE bf16 rounding (bits reused for the PV fragment, the
     // rounded value for the row sum).
@@ -912,7 +1083,8 @@ __global__ void __launch_bounds__(kWmWarps * 32) wmma_masked_attention(
     for (int t = 0; t < 2; ++t)
 #pragma unroll
       for (int i = 0; i < 8; ++i)
-        pb[t][i] = wma_f2b_nn(exp2f(s[t][i] - nmax));
+        pb[t][i] =
+            wma_f2b_nn(__builtin_amdgcn_exp2f(fmaf(s[t][i], lgscale, -nmax_lgs)));
 
     // Row sum of the rounded P: lane-local tree + one pair exchange.
     float st[2];
@@ -972,24 +1144,65 @@ __global__ void __launch_bounds__(kWmWarps * 32) wmma_masked_attention(
                                                               acc[ns]);
       }
     }
+
+    // Loop-tail cover (r4_d2, mechanism b): the early chain's LAST wmma
+    // (kfa2[1], ks 7) completes HERE, below the last PV wmmas, inside the
+    // 16-V-store + K-store + barrier-arrival window. The MMA-class
+    // sched_barrier is the position pin: without it the scheduler hoists
+    // the wmma back toward its fragment loads (codegen no-op -- the
+    // round-3 unpinned attempt measured exactly that); with mask 0x8 only
+    // matrix-pipe instructions cannot cross the fence, so the PV wmmas
+    // stay above it, the deferred wmma stays below it, and the global/LDS
+    // loads keep their freedom to hoist (the r3_d0 win mechanism). The
+    // accumulator is the chain's RAW continuation of the corr-pinned
+    // b0/b1/b2 result; the wmma result's latency is covered by the
+    // barrier wait itself (s1_park is consumed only by the NEXT group's
+    // mask, after the barrier), and the park is COMPLETE pre-barrier so
+    // the next mask's critical path is unchanged. In the emitted SASS the
+    // scheduler additionally sinks the chain's tail wmma into the
+    // post-barrier backedge block (matrix issue spanning the barrier) --
+    // both sides of the barrier now receive matrix issue.
+    if (early) {
+      __builtin_amdgcn_sched_barrier(8);
+      s1_park = t1e_wmma1(7, s1_park, kfa2[1]);
+    }
   };
+
+  // Frozen shape: the loop's g+1 always exists (full=15, groups=16), so the
+  // early-chain guard folds to a constant; generic shapes keep the runtime
+  // check.
+  const bool always_next = (QT != 0);
 
   for (int g = 0; g < full; ++g) {
     if (g + 1 < groups) load_ktile(g + 1);
     if (g + 1 < full) load_full(g + 1);
-    group_body(g, kWmKPerIter);
-    if (g + 1 < full) store_full(g + 1, (g + 1) & 1);
-    if (g + 1 < groups) store_ktile(g + 1);
+    else if (tail_keys) load_tail(g + 1);
+    group_body(g, kWmKPerIter, always_next || (g + 1 < groups));
+    // One branchless staging path: when g+1 is the tail group, load_tail has
+    // already zero-filled the out-of-range key slots (a separate store_tail
+    // arm here spilled kpre and put a scratch reload + two extra vmcnt waits
+    // on the barrier's critical path). The -inf mask makes the zeroed slots
+    // unreachable, so store_full is valid for the tail as well.
+    if (g + 1 < groups) {
+      store_full(g + 1, (g + 1) & 1);
+      store_ktile(g + 1);
+    }
     __syncthreads();
   }
 
+  // Tail group: its ldsVt/ldsKt stores were already published by the last
+  // full-group barrier (load_tail/store_tail ran inside that iteration, the
+  // load's latency covered by the full group body), and the epilogue that
+  // follows reads no LDS — so the two former tail __syncthreads are both
+  // dead: the pre-body one is subsumed by the loop's barrier, the post-body
+  // one has no readers to publish to. This also removes the tail's exposed
+  // global-load wait (the old code loaded the tail V right after a barrier
+  // and consumed it immediately). The tail's t=1 scores are the s1_park
+  // produced by the LAST loop iteration's early chain (its A-fragments
+  // clamped/masked exactly as before); no early chain fires here (no
+  // successor group).
   if (tail_keys) {
-    const int g = full;
-    load_tail(g);
-    store_tail(g, g & 1);
-    __syncthreads();
-    group_body(g, tail_keys);
-    __syncthreads();
+    group_body(full, tail_keys, false);
   }
 
   // Epilogue: lane owns O[row][dim ns*16 + 2i + hi]. row_valid is uniform
@@ -1000,7 +1213,13 @@ __global__ void __launch_bounds__(kWmWarps * 32) wmma_masked_attention(
   // in the round-2 SASS. rcp-then-multiply rounds differently than divide;
   // the harness judge gates that. run_sum <= 0 / NaN rows still write 0
   // (value-level select), out-of-range rows still never store (the guard).
+  // (r4_d2: oh is computed HERE, inside the epilogue guard, so the output
+  // pointer's 2 registers do not stay live across the group loop -- at the
+  // 256-VGPR cap the allocator was otherwise forced to spill exactly that
+  // pointer once per block; recomputing it from `head` after the loop is 2
+  // VALU ops on a path that runs once per block.)
   if (row_valid) {
+    bf16* oh = out + (int64_t)head * kWmHeadDim;
     // v_rcp_f32 (raw, 22-bit): the outputs are rounded to bf16 (8-bit
     // mantissa), so a 2^-22-accurate reciprocal is invisible next to the
     // final rounding step — and it keeps all 64 multiplies off the
@@ -1025,6 +1244,7 @@ __global__ void __launch_bounds__(kWmWarps * 32) wmma_masked_attention(
   }
 }
 
+
 extern "C" int apxinf_hip_native_wmma_masked(
     const void* q, const void* k, const void* v, void* out,
     const void* is_image, int q_tokens, int q_heads, int kv_heads,
@@ -1042,7 +1262,14 @@ extern "C" int apxinf_hip_native_wmma_masked(
   const dim3 grid(splits * q_heads);
   const dim3 block(kWmWarps * 32);
   hipStream_t s = as_stream(stream);
-  if (q_tokens == 492 && q_heads == 32 && kv_heads == 8) {
+  if (q_tokens == 492 && q_heads == 32 && kv_heads == 8 &&
+      // The frozen instantiation folds DENSE q/k strides into compile-time
+      // 32-bit offsets (the addressing diet), so it only serves calls that
+      // actually pass the dense widths; anything else takes the generic
+      // form. v's stride is always honored at runtime (strided column
+      // sections are the production path).
+      q_row_stride == static_cast<long long>(q_heads) * kWmHeadDim &&
+      k_row_stride == static_cast<long long>(kv_heads) * kWmHeadDim) {
     // Frozen MolmoAct2 text-prefill shape (GEAK-verified specialization).
     wmma_masked_attention<492, 32, 8><<<grid, block, 0, s>>>(
         static_cast<const bf16*>(q), static_cast<const bf16*>(k),
@@ -1166,9 +1393,15 @@ extern "C" int apxinf_hip_native_attention_masked(
 // kernel is launch overhead plus ~1 us of scalar work: no tiling, no
 // online softmax, no merge, no scratch.
 //
-//   q, k, v, out  [rows, heads * dim] row-major, head-major columns,
-//                 `token_stride` elements per row; rows == keys (self),
-//                 rows <= 16, q_heads == kv_heads.
+//   q, k, out    [rows, heads * dim] row-major, head-major columns,
+//                `token_stride` elements per row; rows == keys (self),
+//                rows <= 16, q_heads == kv_heads.
+//   v            same layout but `v_token_stride` elements per row: the fused
+//                qkv GEMM writes v as a strided column section of its packed
+//                output (q and k arrive dense from the RoPE kernel), so the
+//                v loads take the packed row width. The stride only widens
+//                the addressing -- the same elements are read in the same
+//                order as the dense call.
 __device__ __forceinline__ float2 bf16x2_to_f32(uint p) {
   return make_float2(bf16_to_f32(static_cast<uint16_t>(p & 0xFFFFu)),
                      bf16_to_f32(static_cast<uint16_t>(p >> 16)));
@@ -1176,7 +1409,8 @@ __device__ __forceinline__ float2 bf16x2_to_f32(uint p) {
 
 __global__ void act_self_attention_kernel(const bf16* q, const bf16* k, const bf16* v,
                                           bf16* out, int rows, int heads, int dim,
-                                          int64_t token_stride, float scale) {
+                                          int64_t token_stride, int64_t v_token_stride,
+                                          float scale) {
   extern __shared__ unsigned char smem_raw[];
   bf16* q_s = reinterpret_cast<bf16*>(smem_raw);         // [rows, dim]
   bf16* k_s = q_s + rows * dim;                          // [rows, dim]
@@ -1196,8 +1430,9 @@ __global__ void act_self_attention_kernel(const bf16* q, const bf16* k, const bf
         *reinterpret_cast<const uint*>(q + src);
     *reinterpret_cast<uint*>(k_s + r * dim + 2 * d2) =
         *reinterpret_cast<const uint*>(k + src);
+    const int64_t vsrc = static_cast<int64_t>(r) * v_token_stride + hoff + 2 * d2;
     *reinterpret_cast<uint*>(v_s + r * dim + 2 * d2) =
-        *reinterpret_cast<const uint*>(v + src);
+        *reinterpret_cast<const uint*>(v + vsrc);
   }
   __syncthreads();
 
@@ -1253,12 +1488,217 @@ __global__ void act_self_attention_kernel(const bf16* q, const bf16* k, const bf
   }
 }
 
+// ── Block flash-decoding for the action expert's cross attention ────
+// rows x keys x dim with rows <= 16, unmasked, e.g. 10 x 492 x 96 x 8 heads
+// (360 calls per forward). Five hand-written versions measured 30.2-322 us
+// against CK's 30.9 (2026-11-25): block-per-head idles at 8 CTAs
+// (scalar phase-instruction bound), warp-per-row cannot hide the
+// per-key shuffle/global-load chain at 80 warps, and warp-level key splits
+// re-read K/V once per row -- 15.4 MB through the MALL at ~350 GB/s. The
+// design that closes all three: block flash-decoding (the v6 estimate the
+// campaign stopped before writing). Grid (chunks, heads): each block
+// covers all rows against one key chunk with one warp per row half
+// (rows*2 <= 32 lanes = one warp), lanes owning two dims of a
+// multi-warp-folded row slice. K/V for the chunk is staged in LDS once,
+// so its 2*chunk*dim elements are read once per block no matter how many
+// rows: 8 heads x 1.5 MB of K/V per call is one pass through the MALL.
+// Four warps per block x 40+ blocks = 160+ warps fill the machine (the
+// occupancy v3/v4 starved on). Per key, each row's dot is a 5-step
+// shuffle butterfly; the rows' chains are independent, so the issue slots
+// interleave them -- the account that estimates ~20 us against the
+// measured 30.9.
+//
+// Scratch layout (F32, 5*rows per (chunk, head) row-block):
+//   [chunk][head][row][acc(2*dim), max, sum]
+// The combine kernel (grid rows*heads) merges the chunks' online-softmax
+// partials, so the pair is flash-decoding with the split at block
+// granularity rather than CK's per-query-tile pipelines.
+
+constexpr int kCkChunk = 32;   // keys per block: 16 blocks x 8 heads for 492
+                               // keys doubles the occupancy of the 64-key
+                               // chunk (128 blocks) at zero K/V cost: every
+                               // (chunk, head) block stages its own slice,
+                               // so total reads stay one pass.
+// Scratch stats per (chunk, head, row): [acc(DIM), max, sum]. DIM is the
+// template's, so the stride rides as a kernel arg; 256 covers the contract
+// maximum and keeps the combine's address math simple.
+constexpr int kCkStatsMax = 2 * 128 + 2;
+
+// bf16x2 held as raw uint bits; `lowf/highf` extract the halves as F32
+// without a convert (the bf16 payload IS the top 16 bits of an F32).
+__device__ __forceinline__ float xlowf(uint32_t w) {
+  return __uint_as_float(w << 16);
+}
+__device__ __forceinline__ float xhighf(uint32_t w) {
+  return __uint_as_float(w & 0xffff0000u);
+}
+
+// One-instruction lane exchange (see action_attention.hip for the
+// primitive's cost account; the __shfl_xor_sync wrapper is ~11 instrs).
+__device__ __forceinline__ float xbshuf(float v, int mask) {
+  const int r = __builtin_amdgcn_ds_bpermute((__lane_id() ^ mask) << 2,
+                                             __float_as_int(v));
+  return __int_as_float(r);
+}
+
+// Per (chunk, head) block: 128 threads = 4 warps, one warp per 2-3 rows
+// (ROWS=10: warps 0-2 own rows 0-2? no -- see `row_of`). Lane ownership of
+// the head's DIM: uints {l, 32+l, 64+l...} while the index is < DIM/2 --
+// DIM=96 is 48 uints, so lanes 0-15 own 2 uints (l, 32+l... 32+l < 48
+// only for l < 16) and lanes 16-31 own 1. The ragged map is a compile-time
+// constant per lane, so the unrolled load/FMA arrays have fixed offsets.
+// The dot needs a 5-step butterfly over the ragged partials, which is
+// ownership-agnostic (the reduce sums whatever each lane holds).
+template <int ROWS, int DIM>
+__global__ void act_cross_partial_kernel(const bf16* q, const bf16* k, const bf16* v,
+                                         float* scratch, int keys, int64_t kv_stride,
+                                         int q_row_stride, int rows, float scale) {
+  extern __shared__ unsigned char smem_raw[];
+  bf16* k_s = reinterpret_cast<bf16*>(smem_raw);              // [chunk, DIM]
+  bf16* v_s = k_s + kCkChunk * DIM;                           // [chunk, DIM]
+  const int head = blockIdx.y;
+  const int chunk = blockIdx.x;
+  const int chunk_keys = min(kCkChunk, keys - chunk * kCkChunk);
+  const int lane = threadIdx.x & 31;
+  const int64_t hoff = static_cast<int64_t>(head) * DIM;
+
+  // Stage the chunk's K and V once per block: rows*DIM elements shared by
+  // every row -- the amortization the warp-level splits paid 10x for.
+#pragma unroll 2
+  for (int i = threadIdx.x; i < chunk_keys * DIM / 2; i += blockDim.x) {
+    const int j = i / (DIM / 2), d2 = i % (DIM / 2);
+    const int64_t src = static_cast<int64_t>(chunk * kCkChunk + j) * kv_stride + hoff + 2 * d2;
+    *reinterpret_cast<uint*>(k_s + j * DIM + 2 * d2) =
+        *reinterpret_cast<const uint*>(k + src);
+    *reinterpret_cast<uint*>(v_s + j * DIM + 2 * d2) =
+        *reinterpret_cast<const uint*>(v + src);
+  }
+  __syncthreads();
+
+  // Row assignment: 8 lanes per row (kLanes), 4 rows per warp. The dot's
+  // reduce is a 3-step butterfly over the 8-lane group (vs 5 at 32 lanes),
+  // and four independent row chains per warp interleave in the issue
+  // slots -- the latency hiding the one-row-per-warp form starved on.
+  constexpr int kLanes = 8;
+  constexpr int kUInts = DIM / 2;            // uints per row
+  constexpr int kUPG = kUInts / kLanes;      // uints per (row) lane
+  const int sublane = lane & (kLanes - 1);   // lane's column group
+  // Warp w covers rows [w*4, w*4+4): group g = lane/8 is the row in-warp.
+  const int warp = threadIdx.x >> 5;
+  const int row0 = warp * 4 + (lane >> 3);
+  uint qreg[kUPG];
+  float acc[kUPG * 2];
+  float run_max = -INFINITY;
+  float run_sum = 0.0f;
+  const bool row_live = row0 < rows;
+
+  if (row_live) {
+    // Lane (row0, sublane) owns uints sublane*kUPG .. +kUPG-1: a
+    // contiguous block, so the warp's K/V LDS reads are conflict-free.
+#pragma unroll
+    for (int n = 0; n < kUPG; ++n) {
+      qreg[n] = *reinterpret_cast<const uint*>(
+          q + static_cast<int64_t>(row0) * q_row_stride + hoff + 2 * (sublane * kUPG + n));
+    }
+#pragma unroll
+    for (int n = 0; n < kUPG * 2; ++n) acc[n] = 0.0f;
+  }
+  // Scratch: [chunk][head][row][acc(DIM), max, sum]; `rows` (not the
+  // template ROWS) strides so the combine kernel's layout matches.
+  float* row_scratch = scratch +
+      (static_cast<int64_t>(chunk) * gridDim.y + head) * rows * kCkStatsMax;
+
+  // All four row groups run the same key loop together (SIMD), each with
+  // its own accumulators: one LDS read of K/V serves four rows.
+  const int j_end = chunk_keys;
+  for (int j = 0; j < j_end; ++j) {
+    const uint* k2 = reinterpret_cast<const uint*>(k_s + j * DIM);
+    const uint* v2 = reinterpret_cast<const uint*>(v_s + j * DIM);
+    float d = 0.0f;
+    if (row_live) {
+#pragma unroll
+      for (int n = 0; n < kUPG; ++n) {
+        d += xlowf(qreg[n]) * xlowf(k2[sublane * kUPG + n]) +
+             xhighf(qreg[n]) * xhighf(k2[sublane * kUPG + n]);
+      }
+    }
+    // 3-step butterfly within the 8-lane row group. The mask stays
+    // `sublane ^ k`-free: the xor pattern crosses group boundaries for
+    // masks >= 8 only, which the 3 steps never touch.
+    d += xbshuf(d, 4);
+    d += xbshuf(d, 2);
+    d += xbshuf(d, 1);
+    if (row_live) {
+      const float s = d * scale;
+      const float m = fmaxf(run_max, s);
+      const float c = __expf(run_max - m), p = __expf(s - m);
+      run_sum = run_sum * c + p;
+      run_max = m;
+#pragma unroll
+      for (int n = 0; n < kUPG; ++n) {
+        acc[2 * n] = acc[2 * n] * c + p * xlowf(v2[sublane * kUPG + n]);
+        acc[2 * n + 1] = acc[2 * n + 1] * c + p * xhighf(v2[sublane * kUPG + n]);
+      }
+    }
+  }
+  if (row_live) {
+    float* stats = row_scratch + static_cast<int64_t>(row0) * kCkStatsMax;
+#pragma unroll
+    for (int n = 0; n < kUPG; ++n) {
+      stats[2 * (sublane * kUPG + n)] = acc[2 * n];
+      stats[2 * (sublane * kUPG + n) + 1] = acc[2 * n + 1];
+    }
+    if (sublane == 0) {
+      stats[DIM] = run_max;
+      stats[DIM + 1] = run_sum;
+    }
+  }
+}
+
+// Flash-decoding combine over the chunks' partials, one warp-sized block
+// per (row, head) with thread u owning uint u: out = sum_chunk (acc_c *
+// exp(m_c - m)) / sum_chunk (l_c * exp(m_c - m)). Online rescaling in a
+// single pass over the chunks (the m-first two-pass form serialized two
+// dependent load loops; this form's loads all issue before the rescale
+// chain needs them). `chunks` rides as an argument (the partial kernel's
+// gridDim.x), `heads` for the scratch layout's head stride.
+__global__ void act_cross_combine_kernel(const float* scratch, bf16* out, int chunks,
+                                         int heads, int rows, int dim,
+                                         int64_t out_row_stride) {
+  const int rh = blockIdx.x;  // row * heads + head
+  const int row = rh / heads, head = rh % heads;
+  const int u = threadIdx.x;  // uint index within the row (dim/2 threads)
+  // Scratch layout matches the partial kernel: [chunk][head][row][stats].
+  const float* base = scratch + static_cast<int64_t>(row) * kCkStatsMax +
+      static_cast<int64_t>(head) * rows * kCkStatsMax;
+  const int64_t chunk_stride = static_cast<int64_t>(heads) * rows * kCkStatsMax;
+  float m = -INFINITY, l = 0.0f, a0 = 0.0f, a1 = 0.0f;
+  for (int c = 0; c < chunks; ++c) {
+    const float* slot = base + static_cast<int64_t>(c) * chunk_stride;
+    const float mc = slot[dim];
+    const float lc = slot[dim + 1];
+    const float x0 = slot[2 * u], x1 = slot[2 * u + 1];
+    const float mn = fmaxf(m, mc);
+    const float w = __expf(m - mn), wc = __expf(mc - mn);
+    l = l * w + lc * wc;
+    a0 = a0 * w + x0 * wc;
+    a1 = a1 * w + x1 * wc;
+    m = mn;
+  }
+  *reinterpret_cast<uint*>(
+      out + static_cast<int64_t>(row) * out_row_stride +
+      static_cast<int64_t>(head) * dim + 2 * u) =
+      static_cast<uint>(f32_to_bf16(a0 / l)) |
+      (static_cast<uint>(f32_to_bf16(a1 / l)) << 16);
+}
+
 extern "C" int apxinf_hip_native_act_self_attention(const void* q, const void* k,
                                                     const void* v, void* out, int rows,
                                                     int heads, int dim, long token_stride,
-                                                    void* stream) {
+                                                    long v_token_stride, void* stream) {
   if (rows <= 0 || rows > 16 || heads <= 0 || dim <= 0 || dim > 256 || dim % 2 != 0 ||
-      token_stride != static_cast<long>(dim) * heads) {
+      token_stride != static_cast<long>(dim) * heads ||
+      v_token_stride < static_cast<long>(dim) * heads) {
     return kInvalidArgument;
   }
   const size_t shared = static_cast<size_t>(3 * rows * dim) * 2 +
@@ -1266,6 +1706,49 @@ extern "C" int apxinf_hip_native_act_self_attention(const void* q, const void* k
   const float scale = 1.0f / sqrtf(static_cast<float>(dim));
   act_self_attention_kernel<<<heads, kAttentionBlock, shared, as_stream(stream)>>>(
       static_cast<const bf16*>(q), static_cast<const bf16*>(k), static_cast<const bf16*>(v),
-      static_cast<bf16*>(out), rows, heads, dim, token_stride, scale);
+      static_cast<bf16*>(out), rows, heads, dim, token_stride, v_token_stride, scale);
+  return last_launch_status();
+}
+
+extern "C" int apxinf_hip_native_act_cross_attention(
+    const void* q, const void* k, const void* v, void* out, void* scratch,
+    int rows, int keys, int heads, int dim, long q_row_stride, long kv_stride,
+    void* stream) {
+  // Contract: rows <= 16, dim <= 96 (uints/row <= 48), 128-thread blocks
+  // with 4 warps. The partial template instantiates on (ROWS, DIM); the
+  // geometric shapes the model runs are (10, 96) and a few oracle shapes.
+  if (rows <= 0 || rows > 16 || keys <= 0 || heads <= 0 || dim <= 0 ||
+      dim > 96 || dim % 2 != 0 || q_row_stride < static_cast<long>(dim) * heads ||
+      kv_stride < static_cast<long>(dim) * heads || scratch == nullptr) {
+    return kInvalidArgument;
+  }
+  const int chunks = (keys + kCkChunk - 1) / kCkChunk;
+  const float scale = 1.0f / sqrtf(static_cast<float>(dim));
+  const dim3 grid(chunks, heads);
+  const size_t shared = static_cast<size_t>(2 * kCkChunk * dim) * 2;
+  auto launch = [&](auto rows_tag, auto dim_tag) {
+    constexpr int R = decltype(rows_tag)::value;
+    constexpr int D = decltype(dim_tag)::value;
+    act_cross_partial_kernel<R, D><<<grid, kAttentionBlock, shared, as_stream(stream)>>>(
+        static_cast<const bf16*>(q), static_cast<const bf16*>(k),
+        static_cast<const bf16*>(v), static_cast<float*>(scratch), keys,
+        static_cast<int64_t>(kv_stride), static_cast<int64_t>(q_row_stride),
+        rows, scale);
+  };
+  hipError_t partial_status;
+  if (rows == 10 && dim == 96) {
+    launch(std::integral_constant<int, 10>{}, std::integral_constant<int, 96>{});
+  } else if (rows <= 8 && dim == 64) {
+    launch(std::integral_constant<int, 8>{}, std::integral_constant<int, 64>{});
+  } else if (rows <= 16 && dim == 64) {
+    launch(std::integral_constant<int, 16>{}, std::integral_constant<int, 64>{});
+  } else {
+    return kNoCkInstance;  // no template instantiation for this geometry
+  }
+  partial_status = hipGetLastError();
+  if (partial_status != hipSuccess) return static_cast<int>(partial_status);
+  act_cross_combine_kernel<<<rows * heads, dim / 2, 0, as_stream(stream)>>>(
+      static_cast<const float*>(scratch), static_cast<bf16*>(out), chunks, heads,
+      rows, dim, static_cast<int64_t>(dim) * heads);
   return last_launch_status();
 }

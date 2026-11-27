@@ -4,7 +4,7 @@
 //! `hidden` is the residual sum rounded to BF16 and `normalized` is computed
 //! from that stored value.
 
-use apxinf_core::{Result, Tensor};
+use apxinf_core::{Error, Result, Tensor};
 
 use super::{bf16_ptr, int, long, optional_ptr, require_numel, rows_cols, same_shape};
 use crate::ffi::{self, check, DTYPE_BF16};
@@ -40,6 +40,64 @@ pub fn rms_norm(
     })
 }
 
+/// Full-width RMSNorm whose BF16-rounded output is immediately re-normalized
+/// per head chunk — the action expert's context-key pair (`context_norm`
+/// over the whole width, then the cross-attention key norm per head) in one
+/// pass: one read and one write of the row instead of two of each, and one
+/// launch instead of two.
+///
+/// `weight` is the full-width scale, `head_weight` the per-head one; both are
+/// all-ones in the model (the checkpoint's norms are affine-free). The kernel
+/// reproduces both rounding points and both reduction trees of the
+/// [`rms_norm`] pair (see `norm.hip`), so the two agree bit for bit — which
+/// is the acceptance contract between them.
+pub fn rms_norm_per_head(
+    ctx: &HipContext,
+    x: &Tensor,
+    weight: &Tensor,
+    head_weight: &Tensor,
+    head_dim: usize,
+    eps: f32,
+    out: &Tensor,
+) -> Result<()> {
+    let (rows, cols) = rows_cols(x)?;
+    same_shape(x, out)?;
+    require_numel(weight, cols, || format!("[{cols}]"))?;
+    require_numel(head_weight, head_dim, || format!("[{head_dim}]"))?;
+    if head_dim == 0
+        || head_dim % 8 != 0
+        || head_dim > 256
+        || cols % head_dim != 0
+        || cols / head_dim > 8
+        || cols > 2048
+    {
+        return Err(Error::Contract(
+            "apxinf-hip rms_norm_per_head: geometry outside the fused contract \
+             (head_dim a multiple of 8 and at most 256, cols a multiple of head_dim, \
+             at most 8 heads, cols at most 2048)",
+        ));
+    }
+    let (px, pw, phw, py) = (
+        bf16_ptr(ctx, x)?,
+        bf16_ptr(ctx, weight)?,
+        bf16_ptr(ctx, head_weight)?,
+        bf16_ptr(ctx, out)?,
+    );
+    check("rms_norm_per_head", unsafe {
+        ffi::apxinf_hip_native_rms_norm_per_head(
+            px.cast_const(),
+            pw.cast_const(),
+            phw.cast_const(),
+            py,
+            long(rows)?,
+            int(cols)?,
+            int(head_dim)?,
+            eps,
+            ctx.stream(),
+        )
+    })
+}
+
 /// `out = (x - mean) * rsqrt(var + eps) * weight + bias`, per row.
 pub fn layer_norm(
     ctx: &HipContext,
@@ -61,6 +119,65 @@ pub fn layer_norm(
     );
     check("layer_norm", unsafe {
         ffi::apxinf_hip_native_layer_norm(
+            px,
+            pw,
+            pb,
+            py,
+            long(rows)?,
+            int(cols)?,
+            eps,
+            ctx.stream(),
+        )
+    })
+}
+
+/// Width of the ones-row pad the qkv fold appends to a normalized output:
+/// one BF16 `1.0` then seven zeros. Eight keeps the padded row 16-byte
+/// aligned (`2 * (cols + 8)` bytes) so one V8 store covers the pad, and the
+/// K dimension the qkv GEMM runs with stays a multiple of the k-tile width
+/// plus one remainder slice.
+pub const QKV_ONES_PAD: usize = 8;
+
+/// `out` is `[rows, cols + QKV_ONES_PAD]` for a `[rows, cols]` input.
+fn require_qkv_padded(out: &Tensor, rows: usize, cols: usize) -> Result<()> {
+    let dims = out.shape().dims();
+    let padded = cols + QKV_ONES_PAD;
+    if dims.len() == 2 && dims[0] == rows && dims[1] == padded {
+        Ok(())
+    } else {
+        Err(Error::ShapeMismatch {
+            expected: format!("[{rows}, {padded}]"),
+            got: out.shape().to_string(),
+        })
+    }
+}
+
+/// The qkv-fold variant of [`layer_norm`]: `out` is `[rows, cols +
+/// QKV_ONES_PAD]` -- the normalized columns at row stride `cols +
+/// QKV_ONES_PAD`, then the ones-row pad. A GEMM whose weight carries the
+/// projection bias in its `K + QKV_ONES_PAD`-th row reads this output as its
+/// A operand and leaves the GEMM already biased, replacing the separate bias
+/// pass over the `[rows, qkv_width]` product.
+pub fn layer_norm_qkv(
+    ctx: &HipContext,
+    x: &Tensor,
+    weight: &Tensor,
+    bias: &Tensor,
+    eps: f32,
+    out: &Tensor,
+) -> Result<()> {
+    let (rows, cols) = rows_cols(x)?;
+    require_qkv_padded(out, rows, cols)?;
+    require_numel(weight, cols, || format!("[{cols}]"))?;
+    require_numel(bias, cols, || format!("[{cols}]"))?;
+    let (px, pw, pb, py) = (
+        bf16_ptr(ctx, x)?,
+        bf16_ptr(ctx, weight)?,
+        bf16_ptr(ctx, bias)?,
+        bf16_ptr(ctx, out)?,
+    );
+    check("layer_norm_qkv", unsafe {
+        ffi::apxinf_hip_native_layer_norm_qkv(
             px,
             pw,
             pb,
@@ -240,6 +357,50 @@ pub fn bias_residual_layer_norm(
     let (ph, pn) = (bf16_ptr(ctx, hidden)?, bf16_ptr(ctx, normalized)?);
     check("bias_residual_layer_norm", unsafe {
         ffi::apxinf_hip_native_bias_residual_layer_norm(
+            pp,
+            pb,
+            pr,
+            pw,
+            pnb,
+            ph,
+            pn,
+            long(rows)?,
+            int(cols)?,
+            eps,
+            ctx.stream(),
+        )
+    })
+}
+
+/// The qkv-fold variant of [`bias_residual_layer_norm`]: `normalized` is
+/// `[rows, cols + QKV_ONES_PAD]` -- the normalized columns at row stride
+/// `cols + QKV_ONES_PAD`, then the ones-row pad. `hidden` keeps the plain
+/// `[rows, cols]` shape: only the tensor the next block's qkv GEMM reads as
+/// its A operand carries the pad. See [`layer_norm_qkv`] for the fold.
+pub fn bias_residual_layer_norm_qkv(
+    ctx: &HipContext,
+    projection: &Tensor,
+    bias: Option<&Tensor>,
+    residual: &Tensor,
+    norm_weight: &Tensor,
+    norm_bias: &Tensor,
+    eps: f32,
+    hidden: &Tensor,
+    normalized: &Tensor,
+) -> Result<()> {
+    let (rows, cols) = rows_cols(projection)?;
+    for t in [residual, hidden] {
+        same_shape(projection, t)?;
+    }
+    require_qkv_padded(normalized, rows, cols)?;
+    require_numel(norm_weight, cols, || format!("[{cols}]"))?;
+    require_numel(norm_bias, cols, || format!("[{cols}]"))?;
+    let pb = optional_ptr(ctx, bias, cols)?;
+    let (pp, pr) = (bf16_ptr(ctx, projection)?, bf16_ptr(ctx, residual)?);
+    let (pw, pnb) = (bf16_ptr(ctx, norm_weight)?, bf16_ptr(ctx, norm_bias)?);
+    let (ph, pn) = (bf16_ptr(ctx, hidden)?, bf16_ptr(ctx, normalized)?);
+    check("bias_residual_layer_norm_qkv", unsafe {
+        ffi::apxinf_hip_native_bias_residual_layer_norm_qkv(
             pp,
             pb,
             pr,
