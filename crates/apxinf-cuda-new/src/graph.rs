@@ -23,6 +23,21 @@ impl CapturedGraph {
             })
             .map_err(Error::Cuda)
     }
+
+    /// Node count of the captured graph (read-only query; `nodes == NULL`
+    /// returns just the count).
+    pub fn node_count(&self) -> Result<usize> {
+        self.stream.with_current_device(|| unsafe {
+            let mut count: usize = 0;
+            ffi::check_cuda(ffi::cudaGraphGetNodes(
+                self.graph,
+                std::ptr::null_mut(),
+                &mut count,
+            ))?;
+            Ok(count)
+        })
+        .map_err(Error::Cuda)
+    }
 }
 
 impl apxinf_core::Graph for CapturedGraph {
