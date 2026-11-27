@@ -57,7 +57,6 @@ unsafe extern "C" {
     ) -> i32;
     pub(crate) fn apxinf_conv1d_enqueue(execution: Execution) -> i32;
     pub(crate) fn apxinf_conv1d_destroy(execution: Execution);
-    #[cfg(test)]
     pub(crate) fn apxinf_conv1d_summary(execution: Execution) -> *const std::ffi::c_char;
 
     pub(crate) fn apxinf_conv1d_launch(
