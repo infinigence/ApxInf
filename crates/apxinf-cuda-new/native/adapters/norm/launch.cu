@@ -1017,6 +1017,12 @@ cudaError_t launch(const apxinf_norm_spec_t& spec,
       }
       kernels::rms_norm_128<T><<<(rows - 1) / 8 + 1, 256, 0, stream>>>(
           input, weight, normalized, rows, bindings.eps);
+    } else if (cols == kThreads * 4) {
+      kernels::rms_norm_registered<T, 4><<<rows, kThreads, 0, stream>>>(
+          input, weight, normalized, rows, cols, bindings.eps);
+    } else if (cols == kThreads * 8) {
+      kernels::rms_norm_registered<T, 8><<<rows, kThreads, 0, stream>>>(
+          input, weight, normalized, rows, cols, bindings.eps);
     } else {
       kernels::rms_norm<T><<<rows, kThreads, 0, stream>>>(
           input, weight, normalized, rows, cols, bindings.eps);
