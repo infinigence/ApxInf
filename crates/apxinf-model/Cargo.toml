@@ -93,6 +93,10 @@ name = "qwen38_bench"
 required-features = ["cuda"]
 
 [[example]]
+name = "minicpm5_profile"
+required-features = ["cuda"]
+
+[[example]]
 name = "d3_smoke"
 required-features = ["cuda"]
 
