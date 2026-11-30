@@ -90,6 +90,86 @@ __global__ void bias_position(const T* projection, const T* bias,
   }
 }
 
+// bias_position with one block per row (grid-stride) and 32-bit column math;
+// the same expression per element.
+template <class T>
+__global__ void bias_position_rows(const T* projection, const T* bias,
+                                   const T* position, T* output, int rows,
+                                   int cols, int tokens_per_view, bool vectorized) {
+  for (int row = blockIdx.x; row < rows; row += gridDim.x) {
+    const int token = row % tokens_per_view;
+    const int64_t offset = static_cast<int64_t>(row) * cols;
+    const T* position_row = position + static_cast<int64_t>(token) * cols;
+    if (vectorized) {
+      // Eight columns per 16-byte access (F16/BF16, cols % 8 == 0, aligned).
+      for (int vector = threadIdx.x; vector < cols / 8; vector += blockDim.x) {
+        const uint4 p_bits =
+            reinterpret_cast<const uint4*>(projection + offset)[vector];
+        const uint4 q_bits = reinterpret_cast<const uint4*>(position_row)[vector];
+        uint4 b_bits = {};
+        if (bias != nullptr) b_bits = reinterpret_cast<const uint4*>(bias)[vector];
+        const T* p = reinterpret_cast<const T*>(&p_bits);
+        const T* q = reinterpret_cast<const T*>(&q_bits);
+        const T* b = reinterpret_cast<const T*>(&b_bits);
+        uint4 out_bits;
+        T* out = reinterpret_cast<T*>(&out_bits);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          float value = to_float(p[i]) + to_float(q[i]);
+          if (bias != nullptr) value += to_float(b[i]);
+          out[i] = from_float<T>(value);
+        }
+        reinterpret_cast<uint4*>(output + offset)[vector] = out_bits;
+      }
+      continue;
+    }
+    for (int col = threadIdx.x; col < cols; col += blockDim.x) {
+      float value = to_float(projection[offset + col]) +
+                    to_float(position_row[col]);
+      if (bias != nullptr) value += to_float(bias[col]);
+      output[offset + col] = from_float<T>(value);
+    }
+  }
+}
+
+// rgb_u8_to_patches with one block per patch: the same index mapping and
+// normalization per element, with 32-bit math.
+template <class T, bool kNhwc>
+__global__ void rgb_u8_to_patches_per_patch(const uint8_t* images, T* patches,
+                                            int views, int image_size,
+                                            int patch_size) {
+  const int patches_per_side = image_size / patch_size;
+  const int patches_per_view = patches_per_side * patches_per_side;
+  const int patch_area = patch_size * patch_size;
+  const int patch_width = 3 * patch_area;
+  const int patch_count = views * patches_per_view;
+  for (int patch_index = blockIdx.x; patch_index < patch_count;
+       patch_index += gridDim.x) {
+    const int view = patch_index / patches_per_view;
+    const int patch_in_view = patch_index - view * patches_per_view;
+    const int patch_y = patch_in_view / patches_per_side;
+    const int patch_x = patch_in_view - patch_y * patches_per_side;
+    T* out = patches + static_cast<int64_t>(patch_index) * patch_width;
+    for (int patch_element = threadIdx.x; patch_element < patch_width;
+         patch_element += blockDim.x) {
+      const int channel = patch_element / patch_area;
+      const int pixel_in_patch = patch_element - channel * patch_area;
+      const int dy = pixel_in_patch / patch_size;
+      const int dx = pixel_in_patch - dy * patch_size;
+      const int y = patch_y * patch_size + dy;
+      const int x = patch_x * patch_size + dx;
+      const int64_t input_index =
+          kNhwc ? ((static_cast<int64_t>(view) * image_size + y) * image_size +
+                   x) * 3 + channel
+                : ((static_cast<int64_t>(view) * 3 + channel) * image_size + y) *
+                          image_size + x;
+      const float normalized =
+          (static_cast<float>(images[input_index]) / 255.0f) * 2.0f - 1.0f;
+      out[patch_element] = from_float<T>(normalized);
+    }
+  }
+}
+
 // Cuts RGB images into flattened patches and maps [0, 255] to [-1, 1].
 // Output is [views * patches_per_view, 3 * patch_size * patch_size].
 template <class T, bool kNhwc>

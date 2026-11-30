@@ -1392,4 +1392,325 @@ __global__ void column_norm_input_statistics(
   }
 }
 
+// Warp-per-row FP8-output variants of the kernels above, for kernels
+// launched with 256 threads per row, cols % 8 == 0, cols <= 8 * 32 *
+// kVectors and 16-byte aligned rows. They are bitwise equal to the generic
+// kernels.
+//
+// Lane L owns the 16-byte vectors L, L + 32, ... of the row, i.e. columns
+// 8L + i + 256 j. Those are exactly the columns generic thread t = 8L + i
+// visits (t, t + 256, ...), so the lane's eight per-i partial sums in
+// ascending j are the generic threads' partial sums, and warp_row_sum
+// replays the generic warp_sum / block_sum_parallel_unsafe tree over those
+// 256 values addition by addition. Elementwise values use the generic
+// expressions unchanged. One warp per row keeps many rows in flight per SM
+// without block barriers.
+namespace warp_row {
+
+constexpr int kVectors = 8;  // most 16-byte vectors per lane (cols <= 2048)
+constexpr int kRowsPerBlock = 4;
+constexpr unsigned kFull = 0xffffffffu;
+
+struct alignas(16) Half8 {
+  half2 h[4];
+};
+
+__device__ __forceinline__ void to_float8(const Half8& in, float out[8]) {
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    out[2 * i] = __low2float(in.h[i]);
+    out[2 * i + 1] = __high2float(in.h[i]);
+  }
+}
+
+// One 128-bit load / store per vector (a Half8 copy would split into four
+// 32-bit accesses).
+__device__ __forceinline__ Half8 load8(const half* row, int vector) {
+  const uint4 bits = reinterpret_cast<const uint4*>(row)[vector];
+  Half8 out;
+  out.h[0] = *reinterpret_cast<const half2*>(&bits.x);
+  out.h[1] = *reinterpret_cast<const half2*>(&bits.y);
+  out.h[2] = *reinterpret_cast<const half2*>(&bits.z);
+  out.h[3] = *reinterpret_cast<const half2*>(&bits.w);
+  return out;
+}
+
+__device__ __forceinline__ void store8(half* row, int vector,
+                                       const Half8& value) {
+  uint4 bits;
+  bits.x = *reinterpret_cast<const unsigned*>(&value.h[0]);
+  bits.y = *reinterpret_cast<const unsigned*>(&value.h[1]);
+  bits.z = *reinterpret_cast<const unsigned*>(&value.h[2]);
+  bits.w = *reinterpret_cast<const unsigned*>(&value.h[3]);
+  reinterpret_cast<uint4*>(row)[vector] = bits;
+}
+
+__device__ __forceinline__ __nv_fp8_e4m3 quantize(float value,
+                                                  float inverse_scale) {
+  value = fminf(448.0f, fmaxf(-448.0f, value * inverse_scale));
+  return static_cast<__nv_fp8_e4m3>(value);
+}
+
+__device__ __forceinline__ void store_fp8x8(__nv_fp8_e4m3* row, int vector,
+                                            const __nv_fp8_e4m3 value[8]) {
+  uint2 packed;
+  packed.x = value[0].__x | (value[1].__x << 8) | (value[2].__x << 16) |
+             (static_cast<unsigned>(value[3].__x) << 24);
+  packed.y = value[4].__x | (value[5].__x << 8) | (value[6].__x << 16) |
+             (static_cast<unsigned>(value[7].__x) << 24);
+  reinterpret_cast<uint2*>(row)[vector] = packed;
+}
+
+// The generic 256-thread block sum of the partials of threads 8L + i
+// (partial[i] on lane L), returned on every lane.
+__device__ __forceinline__ float warp_row_sum(const float partial[8]) {
+  // warp_sum offset 16 and 8: generic lane x pairs with x + 16 (two lanes
+  // up here) and then with x + 8 (one lane up).
+  float b[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float a = partial[i] + __shfl_down_sync(kFull, partial[i], 2);
+    b[i] = a + __shfl_down_sync(kFull, a, 1);
+  }
+  // Offsets 4, 2, 1 stay within the lane; valid on lanes 4w (warp w).
+  const float c0 = b[0] + b[4], c1 = b[1] + b[5];
+  const float c2 = b[2] + b[6], c3 = b[3] + b[7];
+  const float warp_total = (c0 + c2) + (c1 + c3);
+  // Block level: warp 0 sums scratch[0..7] padded with zeros; adding the
+  // zeros leaves each value unchanged, so the tree is (e_x + e_{x+4}), then
+  // pairs two apart, then the last pair.
+  float f = warp_total + __shfl_down_sync(kFull, warp_total, 16);
+  f = f + __shfl_down_sync(kFull, f, 8);
+  f = f + __shfl_down_sync(kFull, f, 4);
+  return __shfl_sync(kFull, f, 0);
+}
+
+}  // namespace warp_row
+
+// The kernels below are templated on V, the 16-byte vectors per lane
+// (ceil(cols / 256)), and keep the row as packed halves: every cached value
+// is an F16 (an input element or the rounded hidden value), so converting it
+// to float on each use gives the same float as converting it once. Both keep
+// the register count low enough for every row of a prefill to be resident in
+// one wave.
+
+template <int V>
+__device__ __forceinline__ float warp_row_square_sum(const warp_row::Half8 (&row)[V],
+                                                     int lane, int vectors) {
+  using namespace warp_row;
+  float partial[8] = {};
+#pragma unroll
+  for (int j = 0; j < V; ++j) {
+    if (lane + 32 * j >= vectors) continue;
+    float x[8];
+    to_float8(row[j], x);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) partial[i] += x[i] * x[i];
+  }
+  return warp_row_sum(partial);
+}
+
+// Mean and inverse standard deviation of the cached row, as the generic
+// layer-norm kernels compute them.
+template <int V>
+__device__ __forceinline__ void warp_row_layer_stats(
+    const warp_row::Half8 (&row)[V], int lane, int vectors, int cols,
+    float eps, float& mean, float& inverse_std) {
+  using namespace warp_row;
+  float partial[8] = {};
+#pragma unroll
+  for (int j = 0; j < V; ++j) {
+    if (lane + 32 * j >= vectors) continue;
+    float x[8];
+    to_float8(row[j], x);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) partial[i] += x[i];
+  }
+  mean = warp_row_sum(partial) / cols;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) partial[i] = 0.0f;
+#pragma unroll
+  for (int j = 0; j < V; ++j) {
+    if (lane + 32 * j >= vectors) continue;
+    float x[8];
+    to_float8(row[j], x);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const float centered = x[i] - mean;
+      partial[i] += centered * centered;
+    }
+  }
+  inverse_std = rsqrtf(warp_row_sum(partial) / cols + eps);
+}
+
+template <int V>
+__device__ __forceinline__ void warp_row_load(const half* row_ptr, int lane,
+                                              int vectors,
+                                              warp_row::Half8 (&row)[V]) {
+  using namespace warp_row;
+#pragma unroll
+  for (int j = 0; j < V; ++j) {
+    const int vector = lane + 32 * j;
+    if (vector < vectors) row[j] = load8(row_ptr, vector);
+  }
+}
+
+// hidden = round_f16(projection + residual [+ bias]) as in the generic
+// kernels; the rounded values become the cached row. The projection and
+// residual loads of the row are issued before the first use so they are all
+// in flight.
+template <int V>
+__device__ __forceinline__ void warp_row_bias_residual(
+    const half* projection, const half* bias, const half* residual,
+    half* hidden, int64_t offset, int lane, int vectors,
+    warp_row::Half8 (&row)[V]) {
+  using namespace warp_row;
+  Half8 q[V];
+  warp_row_load<V>(projection + offset, lane, vectors, row);
+  warp_row_load<V>(residual + offset, lane, vectors, q);
+#pragma unroll
+  for (int j = 0; j < V; ++j) {
+    const int vector = lane + 32 * j;
+    if (vector >= vectors) continue;
+    float pf[8], qf[8], bf[8];
+    to_float8(row[j], pf);
+    to_float8(q[j], qf);
+    if (bias != nullptr) to_float8(load8(bias, vector), bf);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      float lo = pf[2 * i] + qf[2 * i];
+      float hi = pf[2 * i + 1] + qf[2 * i + 1];
+      if (bias != nullptr) {
+        lo += bf[2 * i];
+        hi += bf[2 * i + 1];
+      }
+      row[j].h[i] = __halves2half2(__float2half(lo), __float2half(hi));
+    }
+    store8(hidden + offset, vector, row[j]);
+  }
+}
+
+template <int V>
+__device__ __forceinline__ void warp_row_store_rms(
+    const warp_row::Half8 (&row)[V], const half* weight, float inverse_rms,
+    float inverse_scale, __nv_fp8_e4m3* out_row, int lane, int vectors) {
+  using namespace warp_row;
+#pragma unroll
+  for (int j = 0; j < V; ++j) {
+    const int vector = lane + 32 * j;
+    if (vector >= vectors) continue;
+    float x[8], w[8];
+    to_float8(row[j], x);
+    to_float8(load8(weight, vector), w);
+    __nv_fp8_e4m3 q[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      q[i] = quantize(x[i] * inverse_rms * w[i], inverse_scale);
+    store_fp8x8(out_row, vector, q);
+  }
+}
+
+template <int V>
+__device__ __forceinline__ void warp_row_store_layer(
+    const warp_row::Half8 (&row)[V], const half* weight, const half* bias,
+    float mean, float inverse_std, float inverse_scale,
+    __nv_fp8_e4m3* out_row, int lane, int vectors) {
+  using namespace warp_row;
+#pragma unroll
+  for (int j = 0; j < V; ++j) {
+    const int vector = lane + 32 * j;
+    if (vector >= vectors) continue;
+    float x[8], w[8], b[8];
+    to_float8(row[j], x);
+    to_float8(load8(weight, vector), w);
+    to_float8(load8(bias, vector), b);
+    __nv_fp8_e4m3 q[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      float value = (x[i] - mean) * inverse_std;
+      value = value * w[i] + b[i];
+      q[i] = quantize(value, inverse_scale);
+    }
+    store_fp8x8(out_row, vector, q);
+  }
+}
+
+template <int V>
+__global__ void rms_norm_quant_f16_e4m3_warp(
+    const half* input, const half* weight, __nv_fp8_e4m3* output,
+    int rows, int cols, float eps, float inverse_scale) {
+  using namespace warp_row;
+  const int lane = threadIdx.x & 31;
+  const int row_index = blockIdx.x * kRowsPerBlock + (threadIdx.x >> 5);
+  if (row_index >= rows) return;
+  const int vectors = cols / 8;
+  const int64_t offset = static_cast<int64_t>(row_index) * cols;
+  Half8 row[V];
+  warp_row_load<V>(input + offset, lane, vectors, row);
+  const float inverse_rms =
+      rsqrtf(warp_row_square_sum<V>(row, lane, vectors) / cols + eps);
+  warp_row_store_rms<V>(row, weight, inverse_rms, inverse_scale,
+                        output + offset, lane, vectors);
+}
+
+template <int V>
+__global__ void layer_norm_quant_f16_e4m3_warp(
+    const half* input, const half* weight, const half* bias,
+    __nv_fp8_e4m3* output, int rows, int cols, float eps,
+    float inverse_scale) {
+  using namespace warp_row;
+  const int lane = threadIdx.x & 31;
+  const int row_index = blockIdx.x * kRowsPerBlock + (threadIdx.x >> 5);
+  if (row_index >= rows) return;
+  const int vectors = cols / 8;
+  const int64_t offset = static_cast<int64_t>(row_index) * cols;
+  Half8 row[V];
+  warp_row_load<V>(input + offset, lane, vectors, row);
+  float mean, inverse_std;
+  warp_row_layer_stats<V>(row, lane, vectors, cols, eps, mean, inverse_std);
+  warp_row_store_layer<V>(row, weight, bias, mean, inverse_std, inverse_scale,
+                          output + offset, lane, vectors);
+}
+
+template <int V>
+__global__ void bias_residual_rms_norm_quant_f16_e4m3_warp(
+    const half* projection, const half* bias, const half* residual,
+    const half* weight, half* hidden, __nv_fp8_e4m3* normalized,
+    int rows, int cols, float eps, float inverse_scale) {
+  using namespace warp_row;
+  const int lane = threadIdx.x & 31;
+  const int row_index = blockIdx.x * kRowsPerBlock + (threadIdx.x >> 5);
+  if (row_index >= rows) return;
+  const int vectors = cols / 8;
+  const int64_t offset = static_cast<int64_t>(row_index) * cols;
+  Half8 row[V];
+  warp_row_bias_residual<V>(projection, bias, residual, hidden, offset, lane,
+                            vectors, row);
+  const float inverse_rms =
+      rsqrtf(warp_row_square_sum<V>(row, lane, vectors) / cols + eps);
+  warp_row_store_rms<V>(row, weight, inverse_rms, inverse_scale,
+                        normalized + offset, lane, vectors);
+}
+
+template <int V>
+__global__ void bias_residual_layer_norm_quant_f16_e4m3_warp(
+    const half* projection, const half* projection_bias, const half* residual,
+    const half* norm_weight, const half* norm_bias, half* hidden,
+    __nv_fp8_e4m3* normalized, int rows, int cols, float eps,
+    float inverse_scale) {
+  using namespace warp_row;
+  const int lane = threadIdx.x & 31;
+  const int row_index = blockIdx.x * kRowsPerBlock + (threadIdx.x >> 5);
+  if (row_index >= rows) return;
+  const int vectors = cols / 8;
+  const int64_t offset = static_cast<int64_t>(row_index) * cols;
+  Half8 row[V];
+  warp_row_bias_residual<V>(projection, projection_bias, residual, hidden,
+                            offset, lane, vectors, row);
+  float mean, inverse_std;
+  warp_row_layer_stats<V>(row, lane, vectors, cols, eps, mean, inverse_std);
+  warp_row_store_layer<V>(row, norm_weight, norm_bias, mean, inverse_std,
+                          inverse_scale, normalized + offset, lane, vectors);
+}
+
 }  // namespace apxinf::norm::kernels
