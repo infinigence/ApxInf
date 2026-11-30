@@ -135,16 +135,22 @@ fn ingest(c: &mut Collected, name: &str, tensor: &Tensor, cfg: &MolmoAct2Config,
     let b = host::to_bf16(name, tensor)?;
     let t = &cfg.text;
     if let Some(prefix) = name.strip_suffix("att_proj.weight") {
+        let [rows, _cols] = *b.shape().dims() else {
+            return Err(bad(format!("{name}: expected a rank-2 tensor, got {:?}", b.shape().dims())));
+        };
         let (q, kv) = (t.heads * t.head_dim, t.kv_heads * t.head_dim);
-        if b.shape().dims()[0] != q + 2 * kv {
+        if rows != q + 2 * kv {
             return Err(bad(format!("{name}: fused QKV rows do not match the head layout")));
         }
         put_linear(c, format!("{prefix}att_q.weight"), host::row_slice(&b, 0, q)?, device)?;
         put_linear(c, format!("{prefix}att_k.weight"), host::row_slice(&b, q, q + kv)?, device)?;
         put_linear(c, format!("{prefix}att_v.weight"), host::row_slice(&b, q + kv, q + 2 * kv)?, device)?;
     } else if let Some(prefix) = name.strip_suffix("ff_proj.weight") {
+        let [rows, _cols] = *b.shape().dims() else {
+            return Err(bad(format!("{name}: expected a rank-2 tensor, got {:?}", b.shape().dims())));
+        };
         let i = t.intermediate;
-        if b.shape().dims()[0] != 2 * i {
+        if rows != 2 * i {
             return Err(bad(format!("{name}: expected {} rows", 2 * i)));
         }
         // `x, gate = ff_proj(h).chunk(2)`: the first half is multiplied by act(second half).
@@ -314,5 +320,33 @@ impl Bf16Weights {
             expert,
             inv_freq,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cuda_molmoact2::config::tests::libero_json;
+
+    #[test]
+    fn scalar_fused_weights_return_format_errors() {
+        let cfg = MolmoAct2Config::from_json(&libero_json()).unwrap();
+        let scalars = [
+            Tensor::from_f32(vec![], &[1.0]).unwrap(),
+            Tensor::from_bf16(vec![], &[half::bf16::ONE]).unwrap(),
+        ];
+        for name in [
+            "model.transformer.blocks.0.self_attn.att_proj.weight",
+            "model.transformer.blocks.0.mlp.ff_proj.weight",
+        ] {
+            for scalar in &scalars {
+                let mut collected = Collected { tensors: BTreeMap::new(), inv_freq: None };
+                let error = ingest(&mut collected, name, scalar, &cfg, 0).unwrap_err();
+                let Error::Other(message) = error else {
+                    panic!("expected a weight format error, got {error}");
+                };
+                assert_eq!(message, format!("MolmoAct2 weights: {name}: expected a rank-2 tensor, got []"));
+            }
+        }
     }
 }
