@@ -786,7 +786,12 @@ fn act_cross_attention_matches_f64_reference() {
                 DType::F32,
             )
             .unwrap();
-        native::act_cross_attention(&ctx, &q, &k, &v, heads, dim, &scratch, &out).unwrap();
+        // The kernel applies the per-head RMS to the query projection it is
+        // handed (the fused form of the separate norm launch), so the
+        // reference normalizes q too.
+        let eps = 1e-6f64;
+        native::act_cross_attention(&ctx, &q, &k, &v, heads, dim, eps as f32, &scratch, &out)
+            .unwrap();
         let got = host(&ctx, &out);
 
         let scale = 1.0 / (dim as f64).sqrt();
@@ -794,11 +799,22 @@ fn act_cross_attention_matches_f64_reference() {
         for r in 0..rows {
             for h in 0..heads {
                 let base = h * dim;
+                let mean_square = (0..dim)
+                    .map(|d| {
+                        let v = qe[r * width + base + d] as f64;
+                        v * v
+                    })
+                    .sum::<f64>()
+                    / dim as f64;
+                let inverse_rms = 1.0 / (mean_square + eps).sqrt();
+                let qn: Vec<f64> = (0..dim)
+                    .map(|d| qe[r * width + base + d] as f64 * inverse_rms)
+                    .collect();
                 let scores: Vec<f64> = (0..keys)
                     .map(|j| {
                         (0..dim)
                             .map(|d| {
-                                qe[r * width + base + d] as f64 * ke[j * width + base + d] as f64
+                                qn[d] * ke[j * width + base + d] as f64
                             })
                             .sum::<f64>()
                             * scale
@@ -1411,6 +1427,65 @@ fn rms_norm_mrope_qk_table_is_bit_identical_to_inline() {
                     "{name}: table {what} element {i}: {x} != {y}"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn rms_norm_apply_mrope_qk_table_matches_inline_head96() {
+    let ctx = ctx();
+    let arena = arena(&ctx);
+    let (tokens, q_heads, kv_heads, head_dim) = (10, 8, 8, 96);
+    let sections = [head_dim / 2, 0, 0];
+    let q_width = q_heads * head_dim;
+    let kv_width = kv_heads * head_dim;
+    let (q, _) = input(&ctx, &[tokens * q_heads, head_dim], 21, 1.5);
+    let (k, _) = input(&ctx, &[tokens * kv_heads, head_dim], 22, 1.5);
+    let (qw, _) = input(&ctx, &[head_dim], 23, 1.0);
+    let (kw, _) = input(&ctx, &[head_dim], 24, 1.0);
+    let ids: Vec<u32> = (0..tokens)
+        .flat_map(|t| [t as u32, t as u32, t as u32])
+        .collect();
+    let positions = HipDeviceBytes::new(&ctx, ids.len() * std::mem::size_of::<u32>()).unwrap();
+    positions.upload_u32(&ids).unwrap();
+
+    let (qo_inline, ko_inline) = (
+        arena.tensor(vec![tokens * q_heads, head_dim], DType::BF16).unwrap(),
+        arena.tensor(vec![tokens * kv_heads, head_dim], DType::BF16).unwrap(),
+    );
+    native::rms_norm_apply_mrope_qk(
+        &ctx, &q, &qw, &k, &kw, &positions, q_heads, kv_heads, head_dim, EPS, 10_000.0,
+        sections, q_width, kv_width, &qo_inline, &ko_inline,
+    )
+    .unwrap();
+
+    let table = arena
+        .tensor(vec![tokens * head_dim / 2, 2], DType::F32)
+        .unwrap();
+    native::mrope_sincos_table(
+        &ctx, &positions, tokens, head_dim, 10_000.0, sections, &table,
+    )
+    .unwrap();
+    let (qo_table, ko_table) = (
+        arena.tensor(vec![tokens * q_heads, head_dim], DType::BF16).unwrap(),
+        arena.tensor(vec![tokens * kv_heads, head_dim], DType::BF16).unwrap(),
+    );
+    native::rms_norm_apply_mrope_qk_table(
+        &ctx, &q, &qw, &k, &kw, &table, q_heads, kv_heads, head_dim, EPS, sections,
+        q_width, kv_width, &qo_table, &ko_table,
+    )
+    .unwrap();
+
+    for (inline, tbl, what) in [(&qo_inline, &qo_table, "q"), (&ko_inline, &ko_table, "k")] {
+        let (a, b) = (host(&ctx, inline), host(&ctx, tbl));
+        assert_eq!(a.len(), b.len(), "head96 {what} length");
+        for (i, (&x, &y)) in a.iter().zip(&b).enumerate() {
+            let diff = (x - y).abs();
+            let tol = 0.02 * x.abs().max(1e-3);
+            assert!(
+                diff <= tol,
+                "head96 {what} element {i}: inline={x} vs table={y} (diff={diff})"
+            );
         }
     }
 }
@@ -3702,4 +3777,840 @@ fn tiled_past_only_matches_the_one_row_past() {
         ACCUMULATE_TOL,
         "tiled with lse plumbing still matches (mode 0)",
     );
+}
+
+#[test]
+fn micro_fused_ops_match_unfused_sequences() {
+    let ctx = ctx();
+    let arena = arena(&ctx);
+
+    // 1. euler_update_masked vs euler_update + column_mask
+    {
+        let rows = 10;
+        let cols = 32;
+        let (state, _) = input(&ctx, &[rows, cols], 11, 1.0);
+        let (vel, _) = input(&ctx, &[rows, cols], 22, 1.0);
+        let mask_bytes: Vec<u8> = (0..cols).map(|c| if c < 14 { 1 } else { 0 }).collect();
+        let mask = HipDeviceBytes::new(&ctx, cols).unwrap();
+        mask.upload(&mask_bytes).unwrap();
+        let tmp = arena.tensor(vec![rows, cols], DType::BF16).unwrap();
+        let ref_out = arena.tensor(vec![rows, cols], DType::BF16).unwrap();
+        let fused_out = arena.tensor(vec![rows, cols], DType::BF16).unwrap();
+        native::euler_update(&ctx, &state, &vel, 0.1, &tmp).unwrap();
+        native::column_mask(&ctx, &tmp, &mask, &ref_out).unwrap();
+        native::euler_update_masked(&ctx, &state, &vel, Some(&mask), 0.1, &fused_out).unwrap();
+        assert_eq!(host(&ctx, &fused_out), host(&ctx, &ref_out));
+    }
+
+    // 2. bias_gated_residual vs bias_activation + gated_residual
+    {
+        let rows = 16;
+        let cols = 64;
+        let (residual, _) = input(&ctx, &[rows, cols], 33, 1.0);
+        let gate = ctx
+            .to_device(&Tensor::from_bf16(vec![cols], &vec![bf16::from_f32(1.0); cols]).unwrap())
+            .unwrap();
+        let (proj, _) = input(&ctx, &[rows, cols], 44, 1.0);
+        let (bias, _) = input(&ctx, &[cols], 55, 0.5);
+        let biased = arena.tensor(vec![rows, cols], DType::BF16).unwrap();
+        let ref_out = arena.tensor(vec![rows, cols], DType::BF16).unwrap();
+        let fused_out = arena.tensor(vec![rows, cols], DType::BF16).unwrap();
+        native::bias_activation(&ctx, &proj, Some(&bias), native::Activation::None, &biased).unwrap();
+        native::gated_residual(&ctx, &residual, &gate, &biased, &ref_out).unwrap();
+        native::bias_gated_residual(&ctx, &residual, &gate, &proj, Some(&bias), &fused_out).unwrap();
+        assert_close(&host(&ctx, &fused_out), &host(&ctx, &ref_out), ACCUMULATE_TOL, "bias_gated_residual");
+    }
+
+    // 3. add_position_layer_norm_qkv vs add_position + layer_norm_qkv
+    {
+        let tokens_per_view = 8;
+        let rows = 16;
+        let cols = 128;
+        let (proj, _) = input(&ctx, &[rows, cols], 66, 1.0);
+        let (pos, _) = input(&ctx, &[tokens_per_view, cols], 77, 1.0);
+        let (nw, _) = input(&ctx, &[cols], 88, 1.0);
+        let (nb, _) = input(&ctx, &[cols], 99, 0.5);
+        let ref_pos = arena.tensor(vec![rows, cols], DType::BF16).unwrap();
+        let ref_norm = arena.tensor(vec![rows, cols + native::QKV_ONES_PAD], DType::BF16).unwrap();
+        let fused_pos = arena.tensor(vec![rows, cols], DType::BF16).unwrap();
+        let fused_norm = arena.tensor(vec![rows, cols + native::QKV_ONES_PAD], DType::BF16).unwrap();
+        native::add_position(&ctx, &proj, None, &pos, tokens_per_view, &ref_pos).unwrap();
+        native::layer_norm_qkv(&ctx, &ref_pos, &nw, &nb, 1e-5, &ref_norm).unwrap();
+        native::add_position_layer_norm_qkv(
+            &ctx, &proj, &pos, tokens_per_view, &nw, &nb, 1e-5, &fused_pos, &fused_norm,
+        ).unwrap();
+        assert_eq!(host(&ctx, &fused_pos), host(&ctx, &ref_pos));
+        assert_close(&host(&ctx, &fused_norm), &host(&ctx, &ref_norm), ACCUMULATE_TOL, "add_position_layer_norm_qkv");
+    }
+
+    // 4. gather_rows_repeating_concat vs copy_columns*2 + gather_rows_repeating
+    {
+        let in_rows = 12;
+        let cols = 64;
+        let out_rows = 16;
+        let (first, _) = input(&ctx, &[in_rows, cols], 111, 1.0);
+        let (second, _) = input(&ctx, &[in_rows, cols], 122, 1.0);
+        let idx_vec: Vec<usize> = (0..out_rows).map(|i| i * 5 % in_rows).collect();
+        let indices = native::PreparedRowIndices::new(&ctx, &idx_vec, in_rows).unwrap();
+        let stacked = arena.tensor(vec![in_rows, cols * 2], DType::BF16).unwrap();
+        let ref_out = arena.tensor(vec![out_rows, cols * 2], DType::BF16).unwrap();
+        let fused_out = arena.tensor(vec![out_rows, cols * 2], DType::BF16).unwrap();
+        native::copy_columns(&ctx, &first, &stacked, 0).unwrap();
+        native::copy_columns(&ctx, &second, &stacked, cols).unwrap();
+        native::gather_rows_repeating(&ctx, &stacked, &indices, &ref_out).unwrap();
+        native::gather_rows_repeating_concat(&ctx, &first, &second, &indices, &fused_out).unwrap();
+        assert_eq!(host(&ctx, &fused_out), host(&ctx, &ref_out));
+    }
+}
+
+#[test]
+fn wmma_unmasked_d72_matches_reference_on_vit_shape() {
+    let ctx = ctx();
+    let arena = HipArena::new(&ctx, 128 * 1024 * 1024).unwrap();
+    let (batch, tokens, heads, head_dim) = (2usize, 729usize, 16usize, 72usize);
+    let width = heads * head_dim;
+    let rows = batch * tokens;
+    let (packed, packed_host) = input(&ctx, &[rows, 3 * width], 79, 0.25);
+    fn sec(packed: &[f32], first: usize, rows: usize, width: usize) -> Vec<bf16> {
+        (0..rows)
+            .flat_map(|row| {
+                (0..width).map(move |col| bf16::from_f32(packed[row * 3 * width + first * width + col]))
+            })
+            .collect()
+    }
+    let to_dev = |v: Vec<bf16>| ctx.to_device(&Tensor::from_bf16(vec![rows, width], &v).unwrap()).unwrap();
+    let q = to_dev(sec(&packed_host, 0, rows, width));
+    let k = to_dev(sec(&packed_host, 1, rows, width));
+    let v = to_dev(sec(&packed_host, 2, rows, width));
+    let geometry = AttentionGeometry {
+        batch,
+        q_tokens: tokens,
+        q_heads: heads,
+        kv_heads: heads,
+        head_dim,
+        kv_tokens: tokens,
+        causal_query_start: None,
+    };
+    let dims = vec![batch, tokens, heads, head_dim];
+    let out_wmma = arena.tensor(dims.clone(), DType::BF16).unwrap();
+    let out_ref = arena.tensor(dims, DType::BF16).unwrap();
+    native::attention_qkv_packed(&ctx, &packed, width, width, &geometry, &out_wmma).unwrap();
+    native::attention(&ctx, &q, &k, &v, &geometry, AttentionKernel::Reference, None, &out_ref).unwrap();
+    let got = host(&ctx, &out_wmma);
+    let expected = host(&ctx, &out_ref);
+    let max_diff = got.iter().zip(&expected).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(max_diff < 0.02, "wmma_unmasked_d72 max_diff={max_diff}");
+}
+
+#[test]
+fn adapter_fused_ops_match_unfused_references() {
+    let ctx = ctx();
+    let arena = arena(&ctx);
+
+    // 1. gather_rows_repeating_concat_and_pool vs unfused
+    let (in_rows, cols_each, tokens, slots) = (16usize, 64usize, 8usize, 4usize);
+    let (first, _) = input(&ctx, &[in_rows, cols_each], 101, 1.0);
+    let (second, _) = input(&ctx, &[in_rows, cols_each], 202, 1.0);
+    let idx_host: Vec<usize> = (0..tokens * slots).map(|i| (i * 5 + 3) % in_rows).collect();
+    let indices = native::PreparedRowIndices::new(&ctx, &idx_host, in_rows).unwrap();
+    let valid_host: Vec<u8> = (0..tokens * slots).map(|i| if i % 7 == 0 { 0 } else { 1 }).collect();
+    let valid = HipDeviceBytes::new(&ctx, tokens * slots).unwrap();
+    valid.upload(&valid_host).unwrap();
+
+    let g_ref = arena.tensor(vec![tokens * slots, cols_each * 2], DType::BF16).unwrap();
+    let q_ref = arena.tensor(vec![tokens, cols_each * 2], DType::BF16).unwrap();
+    native::gather_rows_repeating_concat(&ctx, &first, &second, &indices, &g_ref).unwrap();
+    native::pooled_query(&ctx, &g_ref, &valid, slots, &q_ref).unwrap();
+
+    let g_fused = arena.tensor(vec![tokens * slots, cols_each * 2], DType::BF16).unwrap();
+    let q_fused = arena.tensor(vec![tokens, cols_each * 2], DType::BF16).unwrap();
+    native::gather_rows_repeating_concat_and_pool(
+        &ctx, &first, &second, &indices, &valid, slots, &g_fused, &q_fused,
+    ).unwrap();
+    assert_eq!(host(&ctx, &g_ref), host(&ctx, &g_fused));
+    assert_eq!(host(&ctx, &q_ref), host(&ctx, &q_fused));
+
+    // 2. pooling_attention_biased (head_dim=72, kv_tokens=4) vs bias_activation + attention_masked
+    let (batch, q_heads, kv_heads, head_dim, kv_tokens) = (12usize, 4usize, 4usize, 72usize, 4usize);
+    let hidden = q_heads * head_dim;
+    let (q, _) = input(&ctx, &[batch, hidden], 301, 0.5);
+    let (k, _) = input(&ctx, &[batch * kv_tokens, hidden], 302, 0.5);
+    let (v, _) = input(&ctx, &[batch * kv_tokens, hidden], 303, 0.5);
+    let (qb, _) = input(&ctx, &[hidden], 304, 0.2);
+    let (kb, _) = input(&ctx, &[hidden], 305, 0.2);
+    let (vb, _) = input(&ctx, &[hidden], 306, 0.2);
+    let vkey_host: Vec<u8> = (0..batch * kv_tokens).map(|i| if i % 5 == 0 { 0 } else { 1 }).collect();
+    let vkey = HipDeviceBytes::new(&ctx, batch * kv_tokens).unwrap();
+    vkey.upload(&vkey_host).unwrap();
+
+    let q_b = arena.tensor(vec![batch, hidden], DType::BF16).unwrap();
+    let k_b = arena.tensor(vec![batch * kv_tokens, hidden], DType::BF16).unwrap();
+    let v_b = arena.tensor(vec![batch * kv_tokens, hidden], DType::BF16).unwrap();
+    native::bias_activation(&ctx, &q, Some(&qb), native::Activation::None, &q_b).unwrap();
+    native::bias_activation(&ctx, &k, Some(&kb), native::Activation::None, &k_b).unwrap();
+    native::bias_activation(&ctx, &v, Some(&vb), native::Activation::None, &v_b).unwrap();
+    let geom = AttentionGeometry {
+        batch,
+        q_tokens: 1,
+        q_heads,
+        kv_heads,
+        head_dim,
+        kv_tokens,
+        causal_query_start: None,
+    };
+    let out_ref = arena.tensor(vec![batch, hidden], DType::BF16).unwrap();
+    native::attention_masked(&ctx, &q_b, &k_b, &v_b, &geom, None, Some(&vkey), &out_ref).unwrap();
+
+    let out_fast = arena.tensor(vec![batch, hidden], DType::BF16).unwrap();
+    native::pooling_attention_biased(
+        &ctx, &q, &k, &v, Some(&qb), Some(&kb), Some(&vb), &geom, Some(&vkey), &out_fast,
+    ).unwrap();
+    let r = host(&ctx, &out_ref);
+    let f = host(&ctx, &out_fast);
+    let max_diff = r.iter().zip(&f).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(max_diff <= 1e-3, "pooling_attention_biased max_diff={max_diff}");
+
+    // 3. packed_silu_mul (vec path: vcount >= 16384) vs silu_mul
+    let (p_rows, p_inner) = (64usize, 2048usize);
+    let (g_t, g_host) = input(&ctx, &[p_rows, p_inner], 401, 1.0);
+    let (u_t, u_host) = input(&ctx, &[p_rows, p_inner], 402, 1.0);
+    let mut p_host = Vec::with_capacity(p_rows * 2 * p_inner);
+    for r_i in 0..p_rows {
+        let off = r_i * p_inner;
+        p_host.extend_from_slice(&g_host[off..off + p_inner]);
+        p_host.extend_from_slice(&u_host[off..off + p_inner]);
+    }
+    let p_bf16: Vec<bf16> = p_host.iter().map(|&v| bf16::from_f32(v)).collect();
+    let packed = ctx.to_device(&Tensor::from_bf16(vec![p_rows, 2 * p_inner], &p_bf16).unwrap()).unwrap();
+    let y_ref = arena.tensor(vec![p_rows, p_inner], DType::BF16).unwrap();
+    let y_packed = arena.tensor(vec![p_rows, p_inner], DType::BF16).unwrap();
+    native::silu_mul(&ctx, &g_t, &u_t, &y_ref).unwrap();
+    native::packed_silu_mul(&ctx, &packed, &y_packed).unwrap();
+    assert_eq!(host(&ctx, &y_ref), host(&ctx, &y_packed));
+}
+
+#[test]
+fn act_self_mrope_and_cross_single_match_references() {
+    let ctx = std::sync::Arc::new(HipContext::new(0).unwrap());
+    let arena = HipArena::new(&ctx, 64 << 20).unwrap();
+
+    // 1. act_self_attention_mrope vs rms_norm_apply_mrope_qk_table + act_self_attention
+    let (rows, heads, head_dim) = (10usize, 8usize, 96usize);
+    let width = heads * head_dim;
+    let fused = 3 * width;
+    let (qkv, qkv_host) = input(&ctx, &[rows, fused], 501, 1.5);
+    let ones_bf16 = vec![bf16::from_f32(1.0); head_dim];
+    let ones = ctx.to_device(&Tensor::from_bf16(vec![head_dim], &ones_bf16).unwrap()).unwrap();
+    let ids: Vec<u32> = (0..rows as u32).flat_map(|t| [t, 0, 0]).collect();
+    let pos_dev = native::HipDeviceBytes::new(&ctx, ids.len() * std::mem::size_of::<u32>()).unwrap();
+    pos_dev.upload_u32(&ids).unwrap();
+    let table = arena.tensor(vec![rows * head_dim / 2, 2], DType::F32).unwrap();
+    native::mrope_sincos_table(&ctx, &pos_dev, rows, head_dim, 10_000.0, [head_dim / 2, 0, 0], &table).unwrap();
+
+    // Slice q, k, v dense for reference
+    let mut q_h = Vec::with_capacity(rows * width);
+    let mut k_h = Vec::with_capacity(rows * width);
+    let mut v_h = Vec::with_capacity(rows * width);
+    for r in 0..rows {
+        let base = r * fused;
+        q_h.extend_from_slice(&qkv_host[base..base + width]);
+        k_h.extend_from_slice(&qkv_host[base + width..base + 2 * width]);
+        v_h.extend_from_slice(&qkv_host[base + 2 * width..base + 3 * width]);
+    }
+    let q_t = ctx.to_device(&Tensor::from_bf16(vec![rows * heads, head_dim], &q_h.iter().map(|&x| bf16::from_f32(x)).collect::<Vec<_>>()).unwrap()).unwrap();
+    let k_t = ctx.to_device(&Tensor::from_bf16(vec![rows * heads, head_dim], &k_h.iter().map(|&x| bf16::from_f32(x)).collect::<Vec<_>>()).unwrap()).unwrap();
+    let v_t = ctx.to_device(&Tensor::from_bf16(vec![rows, width], &v_h.iter().map(|&x| bf16::from_f32(x)).collect::<Vec<_>>()).unwrap()).unwrap();
+    let qr = arena.tensor(vec![rows * heads, head_dim], DType::BF16).unwrap();
+    let kr = arena.tensor(vec![rows * heads, head_dim], DType::BF16).unwrap();
+    native::rms_norm_apply_mrope_qk_table(
+        &ctx, &q_t, &ones, &k_t, &ones, &table, heads, heads, head_dim, 1e-6, [head_dim / 2, 0, 0],
+        width, width, &qr, &kr,
+    ).unwrap();
+    let out_ref = arena.tensor(vec![rows, width], DType::BF16).unwrap();
+    native::act_self_attention(
+        &ctx, &qr.reshape(vec![rows, width]).unwrap(), &kr.reshape(vec![rows, width]).unwrap(),
+        &v_t, heads, head_dim, width, &out_ref,
+    ).unwrap();
+
+    let out_fused = arena.tensor(vec![rows, width], DType::BF16).unwrap();
+    native::act_self_attention_mrope(&ctx, &qkv, &table, heads, head_dim, 1e-6, &out_fused).unwrap();
+    let r = host(&ctx, &out_ref);
+    let f = host(&ctx, &out_fused);
+    let max_diff = r.iter().zip(&f).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(max_diff <= 1e-2, "act_self_attention_mrope max_diff={max_diff}");
+
+    // 2. act_cross_attention_single (2 consecutive calls to verify counter self-reset)
+    let keys = 492usize;
+    let (cq, _) = input(&ctx, &[rows, width], 502, 1.0);
+    let (ck, _) = input(&ctx, &[keys, width], 503, 1.0);
+    let (cv, _) = input(&ctx, &[keys, width], 504, 1.0);
+    let scratch = arena.tensor(vec![native::act_cross_scratch_elements(rows, heads, keys)], DType::F32).unwrap();
+    native::act_cross_reset_counters(&ctx, &scratch, rows, heads, keys).unwrap();
+    let co_ref = arena.tensor(vec![rows, width], DType::BF16).unwrap();
+    let co_s1 = arena.tensor(vec![rows, width], DType::BF16).unwrap();
+    let co_s2 = arena.tensor(vec![rows, width], DType::BF16).unwrap();
+    native::act_cross_attention(&ctx, &cq, &ck, &cv, heads, head_dim, 1e-6, &scratch, &co_ref).unwrap();
+    native::act_cross_attention_single(&ctx, &cq, &ck, &cv, heads, head_dim, 1e-6, &scratch, &co_s1).unwrap();
+    native::act_cross_attention_single(&ctx, &cq, &ck, &cv, heads, head_dim, 1e-6, &scratch, &co_s2).unwrap();
+    assert_eq!(host(&ctx, &co_ref), host(&ctx, &co_s1));
+    assert_eq!(host(&ctx, &co_ref), host(&ctx, &co_s2));
+}
+
+#[test]
+fn m10_w32_tiled_wmma_and_splitk_ada_match_references() {
+    let ctx = std::sync::Arc::new(HipContext::new(0).unwrap());
+    let arena = HipArena::new(&ctx, 128 << 20).unwrap();
+    let rel_l2 = |a: &[f32], b: &[f32]| -> f32 {
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        for (&x, &y) in a.iter().zip(b) {
+            let d = (x - y) as f64;
+            num += d * d;
+            den += (x as f64) * (x as f64);
+        }
+        (num / (den + 1e-12)).sqrt() as f32
+    };
+
+    // 1. gate_up + silu_mul (10 x 768 x 6144 -> 10 x 3072)
+    {
+        let (a, _) = input(&ctx, &[10, 768], 601, 0.5);
+        let (w, _) = input(&ctx, &[768, 6144], 602, 0.1);
+        let w_pack = arena.tensor(vec![768, 6144], DType::BF16).unwrap();
+        native::pack_w32_gate_up(&ctx, &w, &w_pack).unwrap();
+        let packed_ref = arena.tensor(vec![10, 6144], DType::BF16).unwrap();
+        let out_ref = arena.tensor(vec![10, 3072], DType::BF16).unwrap();
+        native::gemm(&ctx, &a, &w, &packed_ref).unwrap();
+        native::packed_silu_mul(&ctx, &packed_ref, &out_ref).unwrap();
+        let out_fast = arena.tensor(vec![10, 3072], DType::BF16).unwrap();
+        native::m10_w32_gate_up_silu(&ctx, &a, &w_pack, &out_fast).unwrap();
+        let err = rel_l2(&host(&ctx, &out_ref), &host(&ctx, &out_fast));
+        assert!(err < 5e-3, "m10_w32_gate_up_silu rel_l2={err}");
+    }
+
+    // 2. self_qkv with bias (10 x 768 x 2304)
+    {
+        let (a, _) = input(&ctx, &[10, 768], 603, 0.5);
+        let (w, _) = input(&ctx, &[768, 2304], 604, 0.1);
+        let (b, _) = input(&ctx, &[2304], 605, 0.2);
+        let w_pack = arena.tensor(vec![768, 2304], DType::BF16).unwrap();
+        native::pack_w32_n2(&ctx, &w, &w_pack).unwrap();
+        let out_ref = arena.tensor(vec![10, 2304], DType::BF16).unwrap();
+        native::gemm_bias_activation(&ctx, &a, &w, Some(&b), native::Activation::None, &out_ref).unwrap();
+        let out_fast = arena.tensor(vec![10, 2304], DType::BF16).unwrap();
+        native::m10_w32_gemm_bias(&ctx, &a, &w_pack, Some(&b), &out_fast).unwrap();
+        let err = rel_l2(&host(&ctx, &out_ref), &host(&ctx, &out_fast));
+        assert!(err < 5e-3, "m10_w32_gemm_bias(2304) rel_l2={err}");
+    }
+
+    // 3. Split-K=4 (10 x 768 x 768) & Split-K=8 (10 x 3072 x 768) + ada_gate_768_splitk
+    let partials = arena.tensor(vec![8, 10, 768], DType::F32).unwrap();
+    let (res, _) = input(&ctx, &[10, 768], 606, 0.5);
+    let (style, _) = input(&ctx, &[9 * 768], 607, 0.3);
+    for (k, ks, seed) in [(768usize, 4usize, 610u64), (3072usize, 8usize, 620u64)] {
+        let (a, _) = input(&ctx, &[10, k], seed, 0.5);
+        let (w, _) = input(&ctx, &[k, 768], seed + 1, 0.05);
+        let (b, _) = input(&ctx, &[768], seed + 2, 0.2);
+        let w_pack = arena.tensor(vec![k, 768], DType::BF16).unwrap();
+        native::pack_w32_n2(&ctx, &w, &w_pack).unwrap();
+        let proj_ref = arena.tensor(vec![10, 768], DType::BF16).unwrap();
+        native::gemm_bias_activation(&ctx, &a, &w, Some(&b), native::Activation::None, &proj_ref).unwrap();
+        let h_ref = arena.tensor(vec![10, 768], DType::BF16).unwrap();
+        let n_ref = arena.tensor(vec![10, 768], DType::BF16).unwrap();
+        native::ada_gate_residual_rms_norm_at(
+            &ctx, &proj_ref, &res, &style, 0, &style, 3 * 768, 1e-6, &h_ref, &n_ref,
+        ).unwrap();
+
+        let h_fast = arena.tensor(vec![10, 768], DType::BF16).unwrap();
+        let n_fast = arena.tensor(vec![10, 768], DType::BF16).unwrap();
+        native::m10_w32_gemm_splitk(&ctx, &a, &w_pack, ks, &partials).unwrap();
+        native::ada_gate_residual_rms_norm_768_splitk_at(
+            &ctx, &partials, ks, Some(&b), &res, &style, 0, &style, 3 * 768, 1e-6, &h_fast, &n_fast,
+        ).unwrap();
+        let eh = rel_l2(&host(&ctx, &h_ref), &host(&ctx, &h_fast));
+        let en = rel_l2(&host(&ctx, &n_ref), &host(&ctx, &n_fast));
+        assert!(eh < 5e-3 && en < 5e-3, "splitk({k}, {ks}) rel_l2 h={eh} n={en}");
+    }
+}
+
+#[test]
+fn act_cross_single_splitk4_matches_reference() {
+    let ctx = std::sync::Arc::new(HipContext::new(0).unwrap());
+    let arena = HipArena::new(&ctx, 64 << 20).unwrap();
+    let (rows, heads, head_dim, keys) = (10usize, 8usize, 96usize, 492usize);
+    let width = heads * head_dim;
+    let (a, _) = input(&ctx, &[rows, width], 701, 0.5);
+    let (w, _) = input(&ctx, &[width, width], 702, 0.08);
+    let (b, _) = input(&ctx, &[width], 703, 0.1);
+    let (ck, _) = input(&ctx, &[keys, width], 704, 0.5);
+    let (cv, _) = input(&ctx, &[keys, width], 705, 0.5);
+    let scratch = arena.tensor(vec![native::act_cross_scratch_elements(rows, heads, keys)], DType::F32).unwrap();
+    native::act_cross_reset_counters(&ctx, &scratch, rows, heads, keys).unwrap();
+
+    let q_ref = arena.tensor(vec![rows, width], DType::BF16).unwrap();
+    native::gemm_bias_activation(&ctx, &a, &w, Some(&b), native::Activation::None, &q_ref).unwrap();
+    let out_ref = arena.tensor(vec![rows, width], DType::BF16).unwrap();
+    native::act_cross_attention(&ctx, &q_ref, &ck, &cv, heads, head_dim, 1e-6, &scratch, &out_ref).unwrap();
+
+    let w_pack = arena.tensor(vec![width, width], DType::BF16).unwrap();
+    native::pack_w32_n2(&ctx, &w, &w_pack).unwrap();
+    let partials = arena.tensor(vec![4, rows, width], DType::F32).unwrap();
+    native::m10_w32_gemm_splitk(&ctx, &a, &w_pack, 4, &partials).unwrap();
+    let out_fast = arena.tensor(vec![rows, width], DType::BF16).unwrap();
+    native::act_cross_attention_single_splitk4(&ctx, &partials, Some(&b), &ck, &cv, 1e-6, &scratch, &out_fast).unwrap();
+
+    let r = host(&ctx, &out_ref);
+    let f = host(&ctx, &out_fast);
+    let mut num = 0.0f64;
+    let mut den = 0.0f64;
+    for (&x, &y) in r.iter().zip(&f) {
+        let d = (x - y) as f64;
+        num += d * d;
+        den += (x as f64) * (x as f64);
+    }
+    let rel_l2 = (num / (den + 1e-12)).sqrt();
+    assert!(rel_l2 < 5e-3, "act_cross_single_splitk4 rel_l2={rel_l2}");
+}
+
+#[test]
+fn ctx_kv_norm_pack_w32_and_act_cross_w32_match_references() {
+    let ctx = std::sync::Arc::new(HipContext::new(0).unwrap());
+    let arena = HipArena::new(&ctx, 64 << 20).unwrap();
+    let (rows, heads, head_dim) = (10usize, 8usize, 96usize);
+    let width = heads * head_dim;
+    let ones_full = ctx.to_device(&Tensor::from_bf16(vec![width], &vec![bf16::ONE; width]).unwrap()).unwrap();
+    let ones_head = ctx.to_device(&Tensor::from_bf16(vec![head_dim], &vec![bf16::ONE; head_dim]).unwrap()).unwrap();
+
+    for (keys, seed) in [(492usize, 801u64), (20usize, 850u64)] {
+        arena.reset();
+        let layers = 2usize;
+        let (a, _) = input(&ctx, &[rows, width], seed, 0.5);
+        let (w, _) = input(&ctx, &[width, width], seed + 1, 0.08);
+        let (b, _) = input(&ctx, &[width], seed + 2, 0.1);
+        let (raw_k, _) = input(&ctx, &[layers * keys, width], seed + 3, 0.6);
+        let (raw_v, _) = input(&ctx, &[layers * keys, width], seed + 4, 0.6);
+
+        let w_pack = arena.tensor(vec![width, width], DType::BF16).unwrap();
+        native::pack_w32_n2(&ctx, &w, &w_pack).unwrap();
+        let partials = arena.tensor(vec![4, rows, width], DType::F32).unwrap();
+        native::m10_w32_gemm_splitk(&ctx, &a, &w_pack, 4, &partials).unwrap();
+
+        // Reference: unfused rms_norm_per_head + rms_norm + act_cross_attention_single_splitk4
+        let k_ref = arena.tensor(vec![layers * keys, width], DType::BF16).unwrap();
+        let v_ref = arena.tensor(vec![layers * keys, width], DType::BF16).unwrap();
+        native::rms_norm_per_head(&ctx, &raw_k, &ones_full, &ones_head, head_dim, 1e-6, &k_ref).unwrap();
+        native::rms_norm(&ctx, &raw_v, &ones_full, 1e-6, &v_ref).unwrap();
+        let scratch = arena.tensor(vec![native::act_cross_scratch_elements(rows, heads, keys)], DType::F32).unwrap();
+        native::act_cross_reset_counters(&ctx, &scratch, rows, heads, keys).unwrap();
+
+        // Fast: fused ctx_kv_norm_pack_w32 + act_cross_w32_splitk4
+        let layer_elems = native::ctx_kv_pack_w32_layer_elements(keys);
+        let kv_pack = arena.tensor(vec![layers, layer_elems], DType::BF16).unwrap();
+        native::ctx_kv_norm_pack_w32(&ctx, &raw_k, &raw_v, layers, keys, 1e-6, &kv_pack).unwrap();
+
+        // Check layer 1 (non-zero layer offset!)
+        let slice_bf16 = |t: &Tensor, elem_off: usize, shape: Vec<usize>| -> Tensor {
+            use apxinf_core::storage::{GpuStorageHandle, Storage};
+            let Storage::Gpu { handle, .. } = t.storage() else { panic!("expected gpu") };
+            let elems: usize = shape.iter().product();
+            let h = unsafe {
+                GpuStorageHandle::from_raw_parts(
+                    handle.ptr() + elem_off * 2,
+                    elems * 2,
+                    handle.owner().cloned(),
+                )
+            };
+            unsafe {
+                Tensor::from_raw_parts_unchecked(
+                    apxinf_core::Shape::new(shape),
+                    DType::BF16,
+                    t.device(),
+                    Storage::Gpu { device: t.device(), handle: h },
+                )
+            }
+        };
+        let k_ref_l1 = slice_bf16(&k_ref, keys * width, vec![keys, width]);
+        let v_ref_l1 = slice_bf16(&v_ref, keys * width, vec![keys, width]);
+        let kv_pack_l1 = slice_bf16(&kv_pack, layer_elems, vec![1, layer_elems]);
+
+        let out_ref = arena.tensor(vec![rows, width], DType::BF16).unwrap();
+        native::act_cross_attention_single_splitk4(
+            &ctx, &partials, Some(&b), &k_ref_l1, &v_ref_l1, 1e-6, &scratch, &out_ref,
+        ).unwrap();
+        let out_fast = arena.tensor(vec![rows, width], DType::BF16).unwrap();
+        native::act_cross_w32_splitk4(
+            &ctx, &partials, Some(&b), &kv_pack_l1, keys, 1e-6, &out_fast,
+        ).unwrap();
+
+        let r = host(&ctx, &out_ref);
+        let f = host(&ctx, &out_fast);
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        for (&x, &y) in r.iter().zip(&f) {
+            let d = (x - y) as f64;
+            num += d * d;
+            den += (x as f64) * (x as f64);
+        }
+        let rel_l2 = (num / (den + 1e-12)).sqrt();
+        assert!(rel_l2 < 5e-3, "act_cross_w32_splitk4(keys={keys}) rel_l2={rel_l2}");
+    }
+}
+
+#[test]
+fn text_gate_up_silu_2lds_matches_unfused_reference() {
+    let ctx = std::sync::Arc::new(HipContext::new(0).unwrap());
+    let arena = HipArena::new(&ctx, 256 << 20).unwrap();
+    let (k, inner) = (2560usize, 9728usize);
+    let (w, _) = input(&ctx, &[k, 2 * inner], 901, 0.05);
+    let w_pack = arena.tensor(vec![k, 2 * inner], DType::BF16).unwrap();
+    native::pack_gate_up_128x32(&ctx, &w, &w_pack).unwrap();
+
+    for (m, seed) in [(492usize, 910u64), (135usize, 920u64)] {
+        let (a, _) = input(&ctx, &[m, k], seed, 0.4);
+        let packed_ref = arena.tensor(vec![m, 2 * inner], DType::BF16).unwrap();
+        let out_ref = arena.tensor(vec![m, inner], DType::BF16).unwrap();
+        native::gemm(&ctx, &a, &w, &packed_ref).unwrap();
+        native::packed_silu_mul(&ctx, &packed_ref, &out_ref).unwrap();
+
+        let out_fast = arena.tensor(vec![m, inner], DType::BF16).unwrap();
+        native::gemm_gate_up_silu_2lds(&ctx, &a, &w_pack, &out_fast).unwrap();
+
+        let r = host(&ctx, &out_ref);
+        let f = host(&ctx, &out_fast);
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        for (&x, &y) in r.iter().zip(&f) {
+            let d = (x - y) as f64;
+            num += d * d;
+            den += (x as f64) * (x as f64);
+        }
+        let rel_l2 = (num / (den + 1e-12)).sqrt();
+        assert!(rel_l2 < 5e-3, "gemm_gate_up_silu_2lds(m={m}) rel_l2={rel_l2}");
+    }
+}
+
+
+#[test]
+fn adapter_gate_up_silu_2lds_64x128_matches_unfused_reference() {
+    let ctx = std::sync::Arc::new(HipContext::new(0).unwrap());
+    let arena = HipArena::new(&ctx, 256 << 20).unwrap();
+    let (k, inner) = (1152usize, 9728usize);
+    let (w, _) = input(&ctx, &[k, 2 * inner], 931, 0.05);
+    let w_pack = arena.tensor(vec![k, 2 * inner], DType::BF16).unwrap();
+    native::pack_gate_up_128x32(&ctx, &w, &w_pack).unwrap();
+
+    for (m, seed) in [(392usize, 940u64), (135usize, 950u64)] {
+        let (a, _) = input(&ctx, &[m, k], seed, 0.4);
+        let packed_ref = arena.tensor(vec![m, 2 * inner], DType::BF16).unwrap();
+        let out_ref = arena.tensor(vec![m, inner], DType::BF16).unwrap();
+        native::gemm(&ctx, &a, &w, &packed_ref).unwrap();
+        native::packed_silu_mul(&ctx, &packed_ref, &out_ref).unwrap();
+
+        let out_fast = arena.tensor(vec![m, inner], DType::BF16).unwrap();
+        native::gemm_gate_up_silu_2lds(&ctx, &a, &w_pack, &out_fast).unwrap();
+
+        let r = host(&ctx, &out_ref);
+        let f = host(&ctx, &out_fast);
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        for (&x, &y) in r.iter().zip(&f) {
+            let d = (x - y) as f64;
+            num += d * d;
+            den += (x as f64) * (x as f64);
+        }
+        let rel_l2 = (num / (den + 1e-12)).sqrt();
+        assert!(
+            rel_l2 < 5e-3,
+            "adapter gemm_gate_up_silu_2lds(m={m}) rel_l2={rel_l2}"
+        );
+    }
+}
+
+#[test]
+fn gemm_bias_gelu_2lds_matches_reference() {
+    let ctx = std::sync::Arc::new(HipContext::new(0).unwrap());
+    let arena = HipArena::new(&ctx, 128 << 20).unwrap();
+    let (k, n) = (1152usize, 4304usize);
+    let padded_n = ((n + 127) / 128) * 128;
+    let (w, _) = input(&ctx, &[k, n], 951, 0.05);
+    let (bias, _) = input(&ctx, &[n], 952, 0.05);
+    let w_pack = arena.tensor(vec![k, padded_n], DType::BF16).unwrap();
+    native::pack_128x32(&ctx, &w, &w_pack).unwrap();
+    for (m, seed) in [(64usize, 953u64), (1458usize, 954u64)] {
+        let (a, _) = input(&ctx, &[m, k], seed, 0.4);
+        let out_ref = arena.tensor(vec![m, n], DType::BF16).unwrap();
+        let out_fast = arena.tensor(vec![m, n], DType::BF16).unwrap();
+        native::gemm_bias_activation(
+            &ctx,
+            &a,
+            &w,
+            Some(&bias),
+            native::Activation::GeluTanh,
+            &out_ref,
+        )
+        .unwrap();
+        native::gemm_bias_gelu_2lds(&ctx, &a, &w_pack, &bias, &out_fast).unwrap();
+        let r = host(&ctx, &out_ref);
+        let f = host(&ctx, &out_fast);
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        for (&x, &y) in r.iter().zip(&f) {
+            let d = (x - y) as f64;
+            num += d * d;
+            den += (x as f64) * (x as f64);
+        }
+        let rel_l2 = (num / (den + 1e-12)).sqrt();
+        assert!(rel_l2 < 5e-3, "gemm_bias_gelu_2lds(m={m}) rel_l2={rel_l2}");
+    }
+}
+
+#[test]
+fn wmma_masked_precomputed_matches_inline_bit_identical() {
+    let ctx = std::sync::Arc::new(HipContext::new(0).unwrap());
+    let arena = HipArena::new(&ctx, 128 << 20).unwrap();
+    let (tokens, q_heads, kv_heads, head_dim) = (492usize, 32usize, 8usize, 128usize);
+    let q_width = q_heads * head_dim;
+    let kv_width = kv_heads * head_dim;
+    let v_row_stride = q_width + 2 * kv_width;
+    let g = AttentionGeometry {
+        batch: 1,
+        q_tokens: tokens,
+        q_heads,
+        kv_heads,
+        head_dim,
+        kv_tokens: tokens,
+        causal_query_start: Some(0),
+    };
+    let (q, _) = input(&ctx, &[1, tokens, q_heads, head_dim], 910, 1.0);
+    let (k, _) = input(&ctx, &[tokens, kv_heads, head_dim], 911, 1.0);
+    let (v_buf, _) = input(&ctx, &[tokens, v_row_stride], 912, 1.0);
+    let v_view = {
+        use apxinf_core::storage::{GpuStorageHandle, Storage};
+        let device = v_buf.device();
+        let Storage::Gpu { handle, .. } = v_buf.storage() else { panic!("expected gpu") };
+        unsafe {
+            let view = GpuStorageHandle::from_raw_parts(
+                handle.ptr() + (q_width + kv_width) * 2,
+                tokens * kv_width * 2,
+                handle.owner().cloned(),
+            );
+            Tensor::from_raw_parts_unchecked(
+                apxinf_core::Shape::new(vec![tokens, kv_heads, head_dim]),
+                DType::BF16,
+                device,
+                Storage::Gpu { device, handle: view },
+            )
+        }
+    };
+    for case in 0..2 {
+        let mut image = vec![0u8; tokens];
+        if case == 0 {
+            for b in &mut image[5..399] { *b = 1; }
+        } else {
+            for (i, b) in image.iter_mut().enumerate() {
+                if (i * 37 + 11) % 3 == 0 { *b = 1; }
+            }
+        }
+        let bitmap = HipDeviceBytes::new(&ctx, tokens).unwrap();
+        bitmap.upload(&image).unwrap();
+        let meta = arena.tensor(vec![64], DType::F32).unwrap();
+        native::prep_text_attn_meta(&ctx, &bitmap, tokens, &meta).unwrap();
+
+        let out_inline = arena.tensor(vec![1, tokens, q_heads, head_dim], DType::BF16).unwrap();
+        let out_pre = arena.tensor(vec![1, tokens, q_heads, head_dim], DType::BF16).unwrap();
+        native::attention_masked_wmma(&ctx, &q, &k, &v_view, &g, &bitmap, v_row_stride, &out_inline).unwrap();
+        native::attention_masked_wmma_precomputed(&ctx, &q, &k, &v_view, &g, &bitmap, Some(&meta), v_row_stride, &out_pre).unwrap();
+
+        let a = host(&ctx, &out_inline);
+        let b = host(&ctx, &out_pre);
+        assert_eq!(a.len(), b.len());
+        let diffs = a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+        assert_eq!(diffs, 0, "case={case}: precomputed text attn must be bit-identical to inline");
+    }
+}
+
+#[test]
+fn ctx_kv_padded_strides_match_dense_bit_identical() {
+    use apxinf_core::storage::{GpuStorageHandle, Storage};
+    let ctx = std::sync::Arc::new(HipContext::new(0).unwrap());
+    let arena = HipArena::new(&ctx, 512 << 20).unwrap();
+
+    let col_view = |buf: &Tensor, rows: usize, col_off: usize, width: usize| -> Tensor {
+        let device = buf.device();
+        let Storage::Gpu { handle, .. } = buf.storage() else { panic!("expected gpu") };
+        unsafe {
+            let view = GpuStorageHandle::from_raw_parts(
+                handle.ptr() + col_off * 2,
+                rows * width * 2,
+                handle.owner().cloned(),
+            );
+            Tensor::from_raw_parts_unchecked(
+                apxinf_core::Shape::new(vec![rows, width]),
+                DType::BF16,
+                device,
+                Storage::Gpu { device, handle: view },
+            )
+        }
+    };
+
+    // 1. gemm_strided_c (492x2560x6144, ldc=6160) vs dense gemm (ldc=6144)
+    let (m, k_in, n_qkv, qkv_stride) = (492usize, 2560usize, 6144usize, 6160usize);
+    let (x, _) = input(&ctx, &[m, k_in], 920, 0.25);
+    let (w, _) = input(&ctx, &[k_in, n_qkv], 921, 0.25);
+    let qkv_dense = arena.tensor(vec![m, n_qkv], DType::BF16).unwrap();
+    let qkv_padded = arena.tensor(vec![m, qkv_stride], DType::BF16).unwrap();
+    native::gemm(&ctx, &x, &w, &qkv_dense).unwrap();
+    native::gemm_strided_c(&ctx, &x, &w, &qkv_padded, qkv_stride).unwrap();
+    let h_dense = host(&ctx, &qkv_dense);
+    let h_padded = host(&ctx, &qkv_padded);
+    for r in 0..m {
+        for c in 0..n_qkv {
+            assert_eq!(
+                h_dense[r * n_qkv + c].to_bits(),
+                h_padded[r * qkv_stride + c].to_bits(),
+                "gemm_strided_c mismatch at ({r},{c})"
+            );
+        }
+    }
+
+    // 2. rms_norm_apply_mrope_qk_table_strided_k_out (qkv_stride=6160, k_out_stride=1088)
+    let (q_heads, kv_heads, head_dim) = (32usize, 8usize, 128usize);
+    let q_width = q_heads * head_dim;
+    let kv_width = kv_heads * head_dim;
+    let key_stride = kv_width + 64; // 1088
+    let (qw, _) = input(&ctx, &[head_dim], 922, 1.0);
+    let (kw, _) = input(&ctx, &[head_dim], 923, 1.0);
+    let mut pos_vals = Vec::with_capacity(m * 3);
+    for t in 0..m as u32 {
+        pos_vals.extend_from_slice(&[t, 0, 0]);
+    }
+    let positions = HipDeviceBytes::new(&ctx, m * 3 * 4).unwrap();
+    positions.upload_u32(&pos_vals).unwrap();
+    let angle_table = arena.tensor(vec![m, head_dim], DType::F32).unwrap();
+    native::mrope_sincos_table(&ctx, &positions, m, head_dim, 1_000_000.0, [64, 0, 0], &angle_table).unwrap();
+
+    let q_dense_in = col_view(&qkv_dense, m, 0, q_width).reshape(vec![m * q_heads, head_dim]).unwrap();
+    let k_dense_in = col_view(&qkv_dense, m, q_width, kv_width).reshape(vec![m * kv_heads, head_dim]).unwrap();
+    let q_pad_in = col_view(&qkv_padded, m, 0, q_width).reshape(vec![m * q_heads, head_dim]).unwrap();
+    let k_pad_in = col_view(&qkv_padded, m, q_width, kv_width).reshape(vec![m * kv_heads, head_dim]).unwrap();
+
+    let q_out_ref = arena.tensor(vec![m * q_heads, head_dim], DType::BF16).unwrap();
+    let k_out_ref = arena.tensor(vec![m * kv_heads, head_dim], DType::BF16).unwrap();
+    let q_out_pad = arena.tensor(vec![m * q_heads, head_dim], DType::BF16).unwrap();
+    let k_slab_pad = arena.tensor(vec![m, key_stride], DType::BF16).unwrap();
+    // Poison key_slab_pad so any out-of-bounds read from padding columns is caught.
+    let poison = vec![bf16::from_f32(123.0); m * key_stride];
+    native::upload(&ctx, &Tensor::from_bf16(vec![m, key_stride], &poison).unwrap(), &k_slab_pad).unwrap();
+    let k_view_pad = col_view(&k_slab_pad, m, 0, kv_width);
+    let k_rows_pad = k_view_pad.reshape(vec![m * kv_heads, head_dim]).unwrap();
+
+    native::rms_norm_apply_mrope_qk_table(
+        &ctx, &q_dense_in, &qw, &k_dense_in, &kw, &angle_table,
+        q_heads, kv_heads, head_dim, 1e-6, [64, 0, 0], n_qkv, n_qkv, &q_out_ref, &k_out_ref,
+    ).unwrap();
+    native::rms_norm_apply_mrope_qk_table_strided_k_out(
+        &ctx, &q_pad_in, &qw, &k_pad_in, &kw, &angle_table,
+        q_heads, kv_heads, head_dim, 1e-6, [64, 0, 0], qkv_stride, qkv_stride, key_stride,
+        &q_out_pad, &k_rows_pad,
+    ).unwrap();
+
+    assert_eq!(
+        host(&ctx, &q_out_ref).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        host(&ctx, &q_out_pad).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "q_out mismatch with padded qkv_stride"
+    );
+    let hk_ref = host(&ctx, &k_out_ref);
+    let hk_pad = host(&ctx, &k_slab_pad);
+    for r in 0..m {
+        for c in 0..kv_width {
+            assert_eq!(
+                hk_ref[r * kv_width + c].to_bits(),
+                hk_pad[r * key_stride + c].to_bits(),
+                "k_out mismatch at ({r},{c})"
+            );
+        }
+    }
+
+    // 3. attention_masked_wmma_precomputed_strided (k_row_stride=1088, v_row_stride=6160)
+    let g = AttentionGeometry {
+        batch: 1, q_tokens: m, q_heads, kv_heads, head_dim, kv_tokens: m, causal_query_start: Some(0),
+    };
+    let mut image = vec![0u8; m];
+    for b in &mut image[5..399] { *b = 1; }
+    let bitmap = HipDeviceBytes::new(&ctx, m).unwrap();
+    bitmap.upload(&image).unwrap();
+    let meta = arena.tensor(vec![64], DType::F32).unwrap();
+    native::prep_text_attn_meta(&ctx, &bitmap, m, &meta).unwrap();
+
+    let q_att = q_out_ref.reshape(vec![m, q_width]).unwrap();
+    let k_att_ref = k_out_ref.reshape(vec![m, kv_width]).unwrap();
+    let v_att_ref = col_view(&qkv_dense, m, q_width + kv_width, kv_width);
+    let v_att_pad = col_view(&qkv_padded, m, q_width + kv_width, kv_width);
+    let att_ref = arena.tensor(vec![m, q_width], DType::BF16).unwrap();
+    let att_pad = arena.tensor(vec![m, q_width], DType::BF16).unwrap();
+    native::attention_masked_wmma_precomputed(
+        &ctx, &q_att, &k_att_ref, &v_att_ref, &g, &bitmap, Some(&meta), n_qkv, &att_ref,
+    ).unwrap();
+    native::attention_masked_wmma_precomputed_strided(
+        &ctx, &q_att, &k_view_pad, &v_att_pad, &g, &bitmap, Some(&meta), key_stride, qkv_stride, &att_pad,
+    ).unwrap();
+    let ha_ref = host(&ctx, &att_ref);
+    let ha_pad = host(&ctx, &att_pad);
+    let att_diffs = ha_ref.iter().zip(&ha_pad).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+    assert_eq!(att_diffs, 0, "strided text attn must be bit-identical to dense");
+
+    // 4. gemm_batched_strided_a (batch=36, 492x1024x768) at a_stride=1088 and a_stride=6160 (WGM4 -1162085913)
+    let layers = 36usize;
+    let n_ctx = 768usize;
+    let (w_ctx, _) = input(&ctx, &[kv_width, n_ctx], 924, 0.25);
+    let table_bytes = 3 * layers * std::mem::size_of::<usize>();
+    let tbl_ref = arena.tensor(vec![table_bytes], DType::I8).unwrap();
+    let tbl_k = arena.tensor(vec![table_bytes], DType::I8).unwrap();
+    let tbl_v_ref = arena.tensor(vec![table_bytes], DType::I8).unwrap();
+    let tbl_v_pad = arena.tensor(vec![table_bytes], DType::I8).unwrap();
+    let c_k_ref = arena.tensor(vec![layers * m, n_ctx], DType::BF16).unwrap();
+    let c_k_pad = arena.tensor(vec![layers * m, n_ctx], DType::BF16).unwrap();
+    let c_v_ref = arena.tensor(vec![layers * m, n_ctx], DType::BF16).unwrap();
+    let c_v_pad = arena.tensor(vec![layers * m, n_ctx], DType::BF16).unwrap();
+    let make_c_views = |slab: &Tensor| -> Vec<Tensor> {
+        (0..layers).map(|i| {
+            let device = slab.device();
+            let Storage::Gpu { handle, .. } = slab.storage() else { panic!("expected gpu") };
+            unsafe {
+                let view = GpuStorageHandle::from_raw_parts(
+                    handle.ptr() + i * m * n_ctx * 2,
+                    m * n_ctx * 2,
+                    handle.owner().cloned(),
+                );
+                Tensor::from_raw_parts_unchecked(
+                    apxinf_core::Shape::new(vec![m, n_ctx]),
+                    DType::BF16,
+                    device,
+                    Storage::Gpu { device, handle: view },
+                )
+            }
+        }).collect()
+    };
+    let ck_ref_v = make_c_views(&c_k_ref);
+    let ck_pad_v = make_c_views(&c_k_pad);
+    let cv_ref_v = make_c_views(&c_v_ref);
+    let cv_pad_v = make_c_views(&c_v_pad);
+    let ka_ref: Vec<&Tensor> = vec![&k_att_ref; layers];
+    let ka_pad: Vec<&Tensor> = vec![&k_view_pad; layers];
+    let va_ref: Vec<&Tensor> = vec![&v_att_ref; layers];
+    let va_pad: Vec<&Tensor> = vec![&v_att_pad; layers];
+    let wb: Vec<&Tensor> = vec![&w_ctx; layers];
+    let ckr: Vec<&Tensor> = ck_ref_v.iter().collect();
+    let ckp: Vec<&Tensor> = ck_pad_v.iter().collect();
+    let cvr: Vec<&Tensor> = cv_ref_v.iter().collect();
+    let cvp: Vec<&Tensor> = cv_pad_v.iter().collect();
+
+    native::gemm_batched(&ctx, m, kv_width, n_ctx, &ka_ref, &wb, &ckr, &tbl_ref).unwrap();
+    native::gemm_batched_strided_a(&ctx, m, kv_width, n_ctx, key_stride, &ka_pad, &wb, &ckp, &tbl_k).unwrap();
+    native::gemm_batched_strided_a(&ctx, m, kv_width, n_ctx, n_qkv, &va_ref, &wb, &cvr, &tbl_v_ref).unwrap();
+    native::gemm_batched_strided_a(&ctx, m, kv_width, n_ctx, qkv_stride, &va_pad, &wb, &cvp, &tbl_v_pad).unwrap();
+
+    let dk = host(&ctx, &c_k_ref).iter().zip(host(&ctx, &c_k_pad)).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+    let dv = host(&ctx, &c_v_ref).iter().zip(host(&ctx, &c_v_pad)).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+    assert_eq!(dk, 0, "ctx K batched padded stride (-1162085913) must be bit-identical");
+    assert_eq!(dv, 0, "ctx V batched padded stride (-1162085913) must be bit-identical");
 }

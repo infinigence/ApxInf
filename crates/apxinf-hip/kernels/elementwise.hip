@@ -306,6 +306,39 @@ __global__ void euler_update_kernel(const bf16* state, const bf16* velocity, bf1
 // `scale_by_sqrt_width` is pi05's Gemma convention; GR00T's Qwen3-VL table is
 // consumed unscaled (cuda-new's `EmbeddingScale::None`), and the two differ
 // numerically, so the caller states which it wants.
+__global__ void embedding_vec_kernel(const bf16* table, const uint32_t* ids, bf16* y,
+                                     int tokens, int width, uint32_t vocab,
+                                     int scale_by_sqrt_width) {
+  const int64_t row_v = width / 8;
+  const int64_t vcount = static_cast<int64_t>(tokens) * row_v;
+  const float normalizer = scale_by_sqrt_width ? sqrtf(static_cast<float>(width)) : 1.0f;
+  const uint4* tv = reinterpret_cast<const uint4*>(table);
+  uint4* yv = reinterpret_cast<uint4*>(y);
+  for (int64_t v = global_index(); v < vcount; v += grid_stride()) {
+    const int64_t token = v / row_v;
+    const int64_t vcol = v - token * row_v;
+    const uint32_t id = ids[token];
+    if (id < vocab) {
+      const uint4 tq = tv[static_cast<int64_t>(id) * row_v + vcol];
+      if (scale_by_sqrt_width) {
+        const uint32_t tw[4] = {tq.x, tq.y, tq.z, tq.w};
+        uint32_t r[4] = {0u, 0u, 0u, 0u};
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const int sh = (j & 1) * 16;
+          const float val = bf16_to_f32(static_cast<uint16_t>(tw[j >> 1] >> sh)) * normalizer;
+          r[j >> 1] |= static_cast<uint32_t>(f32_to_bf16(val)) << sh;
+        }
+        yv[v] = uint4{r[0], r[1], r[2], r[3]};
+      } else {
+        yv[v] = tq;
+      }
+    } else {
+      yv[v] = uint4{0u, 0u, 0u, 0u};
+    }
+  }
+}
+
 __global__ void embedding_kernel(const bf16* table, const uint32_t* ids, bf16* y, int tokens,
                                  int width, uint32_t vocab, int scale_by_sqrt_width) {
   const int64_t count = static_cast<int64_t>(tokens) * width;
@@ -580,6 +613,36 @@ __global__ void gather_rows_kernel(const bf16* input, const uint32_t* indices, b
 // Scatter whole rows of `source` into the rows of `destination` named by u32
 // `indices`, replacing or accumulating. The indices GR00T scatters by are a
 // permutation of distinct rows, so accumulation needs no atomics.
+__global__ void scatter_rows_vec_kernel(bf16* destination, const uint32_t* indices,
+                                        const bf16* source, int rows, int cols, int accumulate) {
+  const int64_t row_v = cols / 8;
+  const int64_t vcount = static_cast<int64_t>(rows) * row_v;
+  uint4* dv = reinterpret_cast<uint4*>(destination);
+  const uint4* sv = reinterpret_cast<const uint4*>(source);
+  for (int64_t v = global_index(); v < vcount; v += grid_stride()) {
+    const int64_t row = v / row_v;
+    const int64_t vcol = v - row * row_v;
+    const int64_t target_v = static_cast<int64_t>(indices[row]) * row_v + vcol;
+    const uint4 sq = sv[v];
+    if (accumulate) {
+      const uint4 dq = dv[target_v];
+      const uint32_t dw[4] = {dq.x, dq.y, dq.z, dq.w};
+      const uint32_t sw[4] = {sq.x, sq.y, sq.z, sq.w};
+      uint32_t r[4] = {0u, 0u, 0u, 0u};
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const int sh = (j & 1) * 16;
+        const float d = bf16_to_f32(static_cast<uint16_t>(dw[j >> 1] >> sh));
+        const float s = bf16_to_f32(static_cast<uint16_t>(sw[j >> 1] >> sh));
+        r[j >> 1] |= static_cast<uint32_t>(f32_to_bf16(d + s)) << sh;
+      }
+      dv[target_v] = uint4{r[0], r[1], r[2], r[3]};
+    } else {
+      dv[target_v] = sq;
+    }
+  }
+}
+
 __global__ void scatter_rows_kernel(bf16* destination, const uint32_t* indices, const bf16* source,
                                     int rows, int cols, int accumulate) {
   const int64_t count = static_cast<int64_t>(rows) * cols;
@@ -705,6 +768,163 @@ extern "C" int apxinf_hip_native_geglu_transposed(const void* gate_up, void* yt,
   return last_launch_status();
 }
 
+__global__ void gather_rows_concat_vec_kernel(const bf16* first, const bf16* second,
+                                              const uint32_t* indices, bf16* y, int rows,
+                                              int cols_each) {
+  const int64_t half_v = cols_each / 8;
+  const int64_t row_v = half_v * 2;
+  const int64_t vcount = static_cast<int64_t>(rows) * row_v;
+  const uint4* fv = reinterpret_cast<const uint4*>(first);
+  const uint4* sv = reinterpret_cast<const uint4*>(second);
+  uint4* yv = reinterpret_cast<uint4*>(y);
+  for (int64_t v = global_index(); v < vcount; v += grid_stride()) {
+    const int64_t row = v / row_v;
+    const int64_t vcol = v - row * row_v;
+    const int64_t src_row = static_cast<int64_t>(indices[row]);
+    if (vcol < half_v) {
+      yv[v] = fv[src_row * half_v + vcol];
+    } else {
+      yv[v] = sv[src_row * half_v + (vcol - half_v)];
+    }
+  }
+}
+
+__global__ void gather_rows_concat_kernel(const bf16* first, const bf16* second,
+                                          const uint32_t* indices, bf16* y, int rows,
+                                          int cols_each) {
+  const int cols = cols_each * 2;
+  const int64_t count = static_cast<int64_t>(rows) * cols;
+  for (int64_t i = global_index(); i < count; i += grid_stride()) {
+    const int64_t row = i / cols;
+    const int64_t col = i % cols;
+    const int64_t src_row = static_cast<int64_t>(indices[row]);
+    if (col < cols_each) {
+      y[i] = first[src_row * cols_each + col];
+    } else {
+      y[i] = second[src_row * cols_each + (col - cols_each)];
+    }
+  }
+}
+
+__global__ void gather_concat_and_pool_vec_kernel(
+    const bf16* __restrict__ first, const bf16* __restrict__ second,
+    const uint32_t* __restrict__ indices, const unsigned char* __restrict__ valid,
+    bf16* __restrict__ gathered, bf16* __restrict__ query, int tokens, int slots, int cols_each) {
+  const int64_t half_v = cols_each / 8;
+  const int64_t row_v = half_v * 2;
+  const int64_t vcount = static_cast<int64_t>(tokens) * row_v;
+  const uint4* fv = reinterpret_cast<const uint4*>(first);
+  const uint4* sv = reinterpret_cast<const uint4*>(second);
+  uint4* gv = reinterpret_cast<uint4*>(gathered);
+  uint4* qv = reinterpret_cast<uint4*>(query);
+  const int64_t step = grid_stride();
+  for (int64_t v = global_index(); v < vcount; v += step) {
+    const int64_t t = v / row_v;
+    const int64_t vcol = v - t * row_v;
+    const bool is_first = (vcol < half_v);
+    const uint4* src = is_first ? fv : sv;
+    const int64_t src_vcol = is_first ? vcol : (vcol - half_v);
+    int kept = 0;
+    float sum[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int s = 0; s < slots; ++s) {
+      const int64_t row = t * slots + s;
+      const int64_t src_row = static_cast<int64_t>(indices[row]);
+      const uint4 xq = src[src_row * half_v + src_vcol];
+      gv[row * row_v + vcol] = xq;
+      if (valid[row] != 0) {
+        const uint32_t xw[4] = {xq.x, xq.y, xq.z, xq.w};
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const int sh = (j & 1) * 16;
+          sum[j] += bf16_to_f32(static_cast<uint16_t>(xw[j >> 1] >> sh));
+        }
+        ++kept;
+      }
+    }
+    const float inv = 1.0f / static_cast<float>(kept > 0 ? kept : 1);
+    uint32_t r[4] = {0u, 0u, 0u, 0u};
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int sh = (j & 1) * 16;
+      r[j >> 1] |= static_cast<uint32_t>(f32_to_bf16(sum[j] * inv)) << sh;
+    }
+    qv[v] = uint4{r[0], r[1], r[2], r[3]};
+  }
+}
+
+__global__ void gather_concat_and_pool_kernel(
+    const bf16* __restrict__ first, const bf16* __restrict__ second,
+    const uint32_t* __restrict__ indices, const unsigned char* __restrict__ valid,
+    bf16* __restrict__ gathered, bf16* __restrict__ query, int tokens, int slots, int cols_each) {
+  const int cols = cols_each * 2;
+  const int64_t count = static_cast<int64_t>(tokens) * cols;
+  for (int64_t i = global_index(); i < count; i += grid_stride()) {
+    const int64_t t = i / cols;
+    const int col = static_cast<int>(i - t * cols);
+    const bool is_first = (col < cols_each);
+    const bf16* src = is_first ? first : second;
+    const int src_col = is_first ? col : (col - cols_each);
+    int kept = 0;
+    float sum = 0.0f;
+    for (int s = 0; s < slots; ++s) {
+      const int64_t row = t * slots + s;
+      const int64_t src_row = static_cast<int64_t>(indices[row]);
+      const bf16 val = src[src_row * cols_each + src_col];
+      gathered[row * cols + col] = val;
+      if (valid[row] != 0) {
+        sum += bf16_to_f32(val);
+        ++kept;
+      }
+    }
+    const float inv = 1.0f / static_cast<float>(kept > 0 ? kept : 1);
+    query[i] = f32_to_bf16(sum * inv);
+  }
+}
+
+extern "C" int apxinf_hip_native_gather_rows_concat_and_pool(
+    const void* first, const void* second, const void* indices, const void* valid,
+    void* gathered, void* query, int tokens, int slots, int cols_each, void* stream) {
+  if (tokens <= 0 || slots <= 0 || cols_each <= 0) return kInvalidArgument;
+  if (cols_each % 8 == 0 && (reinterpret_cast<uintptr_t>(first) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(second) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(gathered) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(query) & 15u) == 0) {
+    const int64_t vcount = static_cast<int64_t>(tokens) * ((cols_each * 2) / 8);
+    gather_concat_and_pool_vec_kernel<<<elementwise_grid(vcount), kElementwiseBlock, 0,
+                                        as_stream(stream)>>>(
+        in(first), in(second), static_cast<const uint32_t*>(indices),
+        static_cast<const unsigned char*>(valid), out(gathered), out(query), tokens, slots,
+        cols_each);
+    return last_launch_status();
+  }
+  const int64_t count = static_cast<int64_t>(tokens) * (cols_each * 2);
+  gather_concat_and_pool_kernel<<<elementwise_grid(count), kElementwiseBlock, 0,
+                                  as_stream(stream)>>>(
+      in(first), in(second), static_cast<const uint32_t*>(indices),
+      static_cast<const unsigned char*>(valid), out(gathered), out(query), tokens, slots,
+      cols_each);
+  return last_launch_status();
+}
+
+extern "C" int apxinf_hip_native_gather_rows_concat(const void* first, const void* second,
+                                                    const void* indices, void* y, int rows,
+                                                    int cols_each, void* stream) {
+  if (rows <= 0 || cols_each <= 0) return kInvalidArgument;
+  if (cols_each % 8 == 0 && (reinterpret_cast<uintptr_t>(first) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(second) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(y) & 15u) == 0) {
+    const int64_t vcount = static_cast<int64_t>(rows) * (cols_each / 4);
+    gather_rows_concat_vec_kernel<<<elementwise_grid(vcount), kElementwiseBlock, 0,
+                                    as_stream(stream)>>>(
+        in(first), in(second), static_cast<const uint32_t*>(indices), out(y), rows, cols_each);
+    return last_launch_status();
+  }
+  const int64_t count = static_cast<int64_t>(rows) * (cols_each * 2);
+  gather_rows_concat_kernel<<<elementwise_grid(count), kElementwiseBlock, 0, as_stream(stream)>>>(
+      in(first), in(second), static_cast<const uint32_t*>(indices), out(y), rows, cols_each);
+  return last_launch_status();
+}
+
 extern "C" int apxinf_hip_native_gather_rows(const void* input, const void* indices, void* y,
                                             int rows, int cols, void* stream) {
   if (rows <= 0 || cols <= 0) return kInvalidArgument;
@@ -718,6 +938,14 @@ extern "C" int apxinf_hip_native_scatter_rows(void* destination, const void* ind
                                               const void* source, int rows, int cols,
                                               int accumulate, void* stream) {
   if (rows <= 0 || cols <= 0) return kInvalidArgument;
+  if (cols % 8 == 0 && (reinterpret_cast<uintptr_t>(destination) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(source) & 15u) == 0) {
+    scatter_rows_vec_kernel<<<elementwise_grid(static_cast<int64_t>(rows) * (cols / 8)),
+                              kElementwiseBlock, 0, as_stream(stream)>>>(
+        out(destination), static_cast<const uint32_t*>(indices), in(source), rows, cols,
+        accumulate);
+    return last_launch_status();
+  }
   scatter_rows_kernel<<<elementwise_grid(static_cast<int64_t>(rows) * cols), kElementwiseBlock, 0,
                         as_stream(stream)>>>(out(destination),
                                              static_cast<const uint32_t*>(indices), in(source),
@@ -756,10 +984,42 @@ __global__ void packed_silu_mul_kernel(const bf16* x, bf16* y, int64_t rows, int
   }
 }
 
+__global__ void packed_silu_mul_vec_kernel(const bf16* x, bf16* y, int64_t rows, int inner) {
+  const int64_t row_v = inner / 8;
+  const int64_t row = static_cast<int64_t>(blockIdx.y);
+  const int64_t vc = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (row >= rows || vc >= row_v) return;
+  const uint4* xv = reinterpret_cast<const uint4*>(x);
+  uint4* yv = reinterpret_cast<uint4*>(y);
+  const int64_t base = row * (2 * row_v) + vc;
+  const uint4 gq = xv[base];
+  const uint4 uq = xv[base + row_v];
+  const uint32_t gw[4] = {gq.x, gq.y, gq.z, gq.w};
+  const uint32_t uw[4] = {uq.x, uq.y, uq.z, uq.w};
+  uint32_t r[4] = {0u, 0u, 0u, 0u};
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const int sh = (j & 1) * 16;
+    const float g = bf16_to_f32(static_cast<uint16_t>(gw[j >> 1] >> sh));
+    const float u = bf16_to_f32(static_cast<uint16_t>(uw[j >> 1] >> sh));
+    r[j >> 1] |= static_cast<uint32_t>(f32_to_bf16(g / (1.0f + expf(-g)) * u)) << sh;
+  }
+  yv[row * row_v + vc] = uint4{r[0], r[1], r[2], r[3]};
+}
+
 extern "C" int apxinf_hip_native_packed_silu_mul(const void* x, void* y, int64_t rows, int inner,
                                                  void* stream) {
   if (rows <= 0 || inner <= 0) return kInvalidArgument;
   const int64_t count = rows * inner;
+  const bool aligned = ((reinterpret_cast<uintptr_t>(x) & 15u) == 0) &&
+                       ((reinterpret_cast<uintptr_t>(y) & 15u) == 0);
+  if (inner % 8 == 0 && aligned && (count / 8) >= 16384 && rows <= 65535) {
+    const unsigned gx = static_cast<unsigned>(((inner / 8) + kElementwiseBlock - 1) / kElementwiseBlock);
+    dim3 grid(gx, static_cast<unsigned>(rows), 1);
+    packed_silu_mul_vec_kernel<<<grid, kElementwiseBlock, 0,
+                                 as_stream(stream)>>>(in(x), out(y), rows, inner);
+    return last_launch_status();
+  }
   packed_silu_mul_kernel<<<elementwise_grid(count), kElementwiseBlock, 0, as_stream(stream)>>>(
       in(x), out(y), rows, inner);
   return last_launch_status();
@@ -781,6 +1041,26 @@ extern "C" int apxinf_hip_native_silu_mul(const void* gate, const void* up, void
   }
   silu_mul_kernel<<<elementwise_grid(count), kElementwiseBlock, 0, as_stream(stream)>>>(
       in(gate), in(up), out(y), count);
+  return last_launch_status();
+}
+
+__global__ void euler_update_masked_kernel(const bf16* state, const bf16* velocity,
+                                           const unsigned char* mask, bf16* y, int64_t count,
+                                           int64_t cols, float dt) {
+  for (int64_t i = global_index(); i < count; i += grid_stride()) {
+    const int64_t c = i % cols;
+    const float v = (mask == nullptr || mask[c] != 0) ? (ld(state, i) + dt * ld(velocity, i)) : 0.0f;
+    y[i] = f32_to_bf16(v);
+  }
+}
+
+extern "C" int apxinf_hip_native_euler_update_masked(const void* state, const void* velocity,
+                                                     const void* mask, void* y, int64_t rows,
+                                                     int64_t cols, float dt, void* stream) {
+  if (rows <= 0 || cols <= 0) return kInvalidArgument;
+  const int64_t count = rows * cols;
+  euler_update_masked_kernel<<<elementwise_grid(count), kElementwiseBlock, 0, as_stream(stream)>>>(
+      in(state), in(velocity), static_cast<const unsigned char*>(mask), out(y), count, cols, dt);
   return last_launch_status();
 }
 
@@ -815,6 +1095,39 @@ __global__ void gated_residual_kernel(const bf16* residual, const bf16* gate,
 // The 27-wide patch grid does not divide into 2x2 windows, so edge tokens have
 // missing patches; the invalid feature rows are zero, which is why the divisor
 // has to count them out rather than divide by `slots`.
+__global__ void pooled_query_vec_kernel(const bf16* x, const unsigned char* valid, bf16* y,
+                                        int64_t tokens, int slots, int width) {
+  const int64_t row_v = width / 8;
+  const int64_t vcount = tokens * row_v;
+  uint4* yv = reinterpret_cast<uint4*>(y);
+  for (int64_t v = global_index(); v < vcount; v += grid_stride()) {
+    const int64_t t = v / row_v;
+    const int64_t vcol = v - t * row_v;
+    const uint4* window = reinterpret_cast<const uint4*>(x + (t * slots) * width);
+    int kept = 0;
+    float sum[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int s = 0; s < slots; ++s) {
+      if (valid[t * slots + s] == 0) continue;
+      const uint4 xq = window[static_cast<int64_t>(s) * row_v + vcol];
+      const uint32_t xw[4] = {xq.x, xq.y, xq.z, xq.w};
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const int sh = (j & 1) * 16;
+        sum[j] += bf16_to_f32(static_cast<uint16_t>(xw[j >> 1] >> sh));
+      }
+      ++kept;
+    }
+    const float inv = 1.0f / static_cast<float>(kept > 0 ? kept : 1);
+    uint32_t r[4] = {0u, 0u, 0u, 0u};
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int sh = (j & 1) * 16;
+      r[j >> 1] |= static_cast<uint32_t>(f32_to_bf16(sum[j] * inv)) << sh;
+    }
+    yv[v] = uint4{r[0], r[1], r[2], r[3]};
+  }
+}
+
 __global__ void pooled_query_kernel(const bf16* x, const unsigned char* valid, bf16* y,
                                     int64_t tokens, int slots, int width) {
   const int64_t count = tokens * width;
@@ -863,9 +1176,38 @@ extern "C" int apxinf_hip_native_pooled_query(const void* x, const void* valid, 
                                               int64_t tokens, int slots, int width,
                                               void* stream) {
   if (tokens <= 0 || slots <= 0 || width <= 0) return kInvalidArgument;
+  if (width % 8 == 0 && (reinterpret_cast<uintptr_t>(x) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(y) & 15u) == 0) {
+    pooled_query_vec_kernel<<<elementwise_grid(tokens * (width / 8)), kElementwiseBlock, 0,
+                              as_stream(stream)>>>(
+        in(x), static_cast<const unsigned char*>(valid), out(y), tokens, slots, width);
+    return last_launch_status();
+  }
   const int64_t count = tokens * width;
   pooled_query_kernel<<<elementwise_grid(count), kElementwiseBlock, 0, as_stream(stream)>>>(
       in(x), static_cast<const unsigned char*>(valid), out(y), tokens, slots, width);
+  return last_launch_status();
+}
+
+__global__ void bias_gated_residual_kernel(const bf16* residual, const bf16* gate,
+                                           const bf16* projection, const bf16* bias, bf16* y,
+                                           int64_t rows, int cols) {
+  const int64_t count = rows * cols;
+  for (int64_t i = global_index(); i < count; i += grid_stride()) {
+    const int c = static_cast<int>(i % cols);
+    const float proj = ld(projection, i) + (bias != nullptr ? ld(bias, c) : 0.0f);
+    y[i] = f32_to_bf16(ld(residual, i) + ld(gate, c) * proj);
+  }
+}
+
+extern "C" int apxinf_hip_native_bias_gated_residual(const void* residual, const void* gate,
+                                                     const void* projection, const void* bias,
+                                                     void* y, int64_t rows, int cols,
+                                                     int gate_offset, void* stream) {
+  if (rows <= 0 || cols <= 0 || gate_offset < 0) return kInvalidArgument;
+  const int64_t count = rows * cols;
+  bias_gated_residual_kernel<<<elementwise_grid(count), kElementwiseBlock, 0, as_stream(stream)>>>(
+      in(residual), in(gate) + gate_offset, in(projection), in(bias), out(y), rows, cols);
   return last_launch_status();
 }
 
@@ -883,6 +1225,14 @@ extern "C" int apxinf_hip_native_embedding(const void* table, const void* ids, v
                                            int width, uint32_t vocab, int scale_by_sqrt_width,
                                            void* stream) {
   if (tokens <= 0 || width <= 0 || vocab == 0) return kInvalidArgument;
+  if (width % 8 == 0 && (reinterpret_cast<uintptr_t>(table) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(y) & 15u) == 0) {
+    const int64_t vcount = static_cast<int64_t>(tokens) * (width / 8);
+    embedding_vec_kernel<<<elementwise_grid(vcount), kElementwiseBlock, 0, as_stream(stream)>>>(
+        in(table), static_cast<const uint32_t*>(ids), out(y), tokens, width, vocab,
+        scale_by_sqrt_width);
+    return last_launch_status();
+  }
   const int64_t count = static_cast<int64_t>(tokens) * width;
   embedding_kernel<<<elementwise_grid(count), kElementwiseBlock, 0, as_stream(stream)>>>(
       in(table), static_cast<const uint32_t*>(ids), out(y), tokens, width, vocab,
