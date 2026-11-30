@@ -109,8 +109,13 @@ class Qwen3AsrPolicy:
         "stopped_reason": str, "valid_tokens": int}``.
         """
         values = np.asarray(waveform, dtype=np.float32).reshape(-1)
-        if values.size < 1:
-            raise ValueError("waveform must be non-empty")
+        min_samples = self.sample_rate // 100
+        if values.size < min_samples:
+            raise ValueError(
+                f"waveform has {values.size} samples; qwen3-asr needs at least "
+                f"{min_samples} to fill one 10 ms log-mel hop at "
+                f"{self.sample_rate} Hz"
+            )
         if values.size > self.max_audio_samples:
             raise ValueError(
                 f"waveform has {values.size} samples; qwen3-asr accepts at "
