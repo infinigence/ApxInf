@@ -328,18 +328,33 @@ __global__ void rms_norm_mrope_qk_vec_table_kernel(const bf16* q, const bf16* q_
   bf16* output = is_query ? q_out : k_out;
   const int lane = threadIdx.x;
 
-  const uint32_t* xw = reinterpret_cast<const uint32_t*>(input + input_base);
-  const uint32_t* ww = reinterpret_cast<const uint32_t*>(weight);
-  uint32_t xq[EPL / 2], wq[EPL / 2];
+  uint16_t x_bits[EPL], w_bits[EPL];
+  if constexpr (EPL % 2 == 0) {
+    const uint32_t* xw = reinterpret_cast<const uint32_t*>(input + input_base);
+    const uint32_t* ww = reinterpret_cast<const uint32_t*>(weight);
 #pragma unroll
-  for (int w = 0; w < EPL / 2; ++w) xq[w] = xw[lane * (EPL / 2) + w];
+    for (int w = 0; w < EPL / 2; ++w) {
+      const uint32_t xv = xw[lane * (EPL / 2) + w];
+      const uint32_t wv = ww[lane * (EPL / 2) + w];
+      x_bits[2 * w] = static_cast<uint16_t>(xv);
+      x_bits[2 * w + 1] = static_cast<uint16_t>(xv >> 16);
+      w_bits[2 * w] = static_cast<uint16_t>(wv);
+      w_bits[2 * w + 1] = static_cast<uint16_t>(wv >> 16);
+    }
+  } else {
+    const uint16_t* xb = reinterpret_cast<const uint16_t*>(input + input_base);
+    const uint16_t* wb = reinterpret_cast<const uint16_t*>(weight);
 #pragma unroll
-  for (int w = 0; w < EPL / 2; ++w) wq[w] = ww[lane * (EPL / 2) + w];
+    for (int j = 0; j < EPL; ++j) {
+      x_bits[j] = xb[lane * EPL + j];
+      w_bits[j] = wb[lane * EPL + j];
+    }
+  }
 
   float square_sum = 0.0f;
 #pragma unroll
   for (int j = 0; j < EPL; ++j) {
-    const float v = bf16_to_f32(static_cast<uint16_t>(xq[j >> 1] >> ((j & 1) * 16)));
+    const float v = bf16_to_f32(x_bits[j]);
     square_sum += v * v;
   }
   float warp_total = square_sum;
@@ -351,8 +366,8 @@ __global__ void rms_norm_mrope_qk_vec_table_kernel(const bf16* q, const bf16* q_
   float val[EPL];
 #pragma unroll
   for (int j = 0; j < EPL; ++j) {
-    const float x = bf16_to_f32(static_cast<uint16_t>(xq[j >> 1] >> ((j & 1) * 16)));
-    const float wv = bf16_to_f32(static_cast<uint16_t>(wq[j >> 1] >> ((j & 1) * 16)));
+    const float x = bf16_to_f32(x_bits[j]);
+    const float wv = bf16_to_f32(w_bits[j]);
     val[j] = bf16_to_f32(f32_to_bf16(x * inverse_rms * wv));
   }
 
@@ -362,21 +377,34 @@ __global__ void rms_norm_mrope_qk_vec_table_kernel(const bf16* q, const bf16* q_
   const float* angles = table + static_cast<int64_t>(token) * (head_dim / 2) * 2;
   const int half = head_dim / 2;
   const bool low_half = lane < 16;
-  uint32_t oq[EPL / 2] = {};
+  uint16_t out_bits[EPL];
 #pragma unroll
   for (int j = 0; j < EPL; ++j) {
-    const int pair = (EPL * lane + j) & (half - 1);
+    const int idx = EPL * lane + j;
+    const int pair = low_half ? idx : (idx - half);
     const float partner = __shfl_xor_sync(0xffffffffffffffffull, val[j], 16);
     const float sine = angles[pair * 2];
     const float cosine = angles[pair * 2 + 1];
     const float rotated = low_half
         ? __fmaf_rn(val[j], cosine, -(partner * sine))
         : __fmaf_rn(val[j], cosine, partner * sine);
-    oq[j >> 1] |= static_cast<uint32_t>(f32_to_bf16(rotated)) << ((j & 1) * 16);
+    out_bits[j] = f32_to_bf16(rotated);
   }
-  uint32_t* ow = reinterpret_cast<uint32_t*>(output + base);
+  if constexpr (EPL % 2 == 0) {
+    uint32_t* ow = reinterpret_cast<uint32_t*>(output + base);
 #pragma unroll
-  for (int w = 0; w < EPL / 2; ++w) ow[lane * (EPL / 2) + w] = oq[w];
+    for (int w = 0; w < EPL / 2; ++w) {
+      ow[lane * (EPL / 2) + w] =
+          static_cast<uint32_t>(out_bits[2 * w]) |
+          (static_cast<uint32_t>(out_bits[2 * w + 1]) << 16);
+    }
+  } else {
+    uint16_t* ob = reinterpret_cast<uint16_t*>(output + base);
+#pragma unroll
+    for (int j = 0; j < EPL; ++j) {
+      ob[lane * EPL + j] = out_bits[j];
+    }
+  }
 }
 
 }  // namespace
@@ -427,6 +455,86 @@ extern "C" int apxinf_hip_native_mrope_sincos_table(const void* positions, void*
   return last_launch_status();
 }
 
+
+// Multi-warp (8 heads/WG, 256 threads) table-driven mRoPE+RMSNorm for head_dim=128 (EPL=4).
+// Raises CU occupancy from 25% (1 warp/WG) to 100%, uses 64-bit uint2 loads/stores and
+// float2 sin/cos table loads, and is bit-identical to rms_norm_mrope_qk_vec_table_kernel<4>.
+__global__ void __launch_bounds__(256) rms_norm_mrope_qk_vec_table_d128_mw_kernel(
+    const bf16* q, const bf16* q_weight, bf16* q_out,
+    const bf16* k, const bf16* k_weight, bf16* k_out,
+    const float* table, int q_heads, int kv_heads,
+    float eps, int64_t q_row_stride, int64_t k_row_stride, int64_t k_out_stride) {
+  constexpr int head_dim = 128;
+  constexpr int EPL = 4;
+  const int token = blockIdx.x;
+  const int warp = threadIdx.x >> 5;
+  const int h_global = blockIdx.y * 8 + warp;
+  if (h_global >= q_heads + kv_heads) return;
+  const bool is_query = h_global < q_heads;
+  const int head = is_query ? h_global : h_global - q_heads;
+  const int64_t input_base = static_cast<int64_t>(token) *
+                                 (is_query ? q_row_stride : k_row_stride) +
+                             static_cast<int64_t>(head) * head_dim;
+  const int64_t base = is_query
+      ? (static_cast<int64_t>(token) * q_heads + head) * head_dim
+      : static_cast<int64_t>(token) * k_out_stride + static_cast<int64_t>(head) * head_dim;
+  const bf16* input = is_query ? q : k;
+  const bf16* weight = is_query ? q_weight : k_weight;
+  bf16* output = is_query ? q_out : k_out;
+  const int lane = threadIdx.x & 31;
+
+  const uint2 xv2 = reinterpret_cast<const uint2*>(input + input_base)[lane];
+  const uint2 wv2 = reinterpret_cast<const uint2*>(weight)[lane];
+  const uint16_t x_bits[EPL] = {
+      static_cast<uint16_t>(xv2.x), static_cast<uint16_t>(xv2.x >> 16),
+      static_cast<uint16_t>(xv2.y), static_cast<uint16_t>(xv2.y >> 16)};
+  const uint16_t w_bits[EPL] = {
+      static_cast<uint16_t>(wv2.x), static_cast<uint16_t>(wv2.x >> 16),
+      static_cast<uint16_t>(wv2.y), static_cast<uint16_t>(wv2.y >> 16)};
+
+  float square_sum = 0.0f;
+#pragma unroll
+  for (int j = 0; j < EPL; ++j) {
+    const float v = bf16_to_f32(x_bits[j]);
+    square_sum += v * v;
+  }
+  float warp_total = square_sum;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    warp_total += __shfl_xor_sync(0xffffffffffffffffull, warp_total, off);
+  }
+  const float inverse_rms = rsqrtf(warp_total / static_cast<float>(head_dim) + eps);
+
+  float val[EPL];
+#pragma unroll
+  for (int j = 0; j < EPL; ++j) {
+    const float x = bf16_to_f32(x_bits[j]);
+    const float wv = bf16_to_f32(w_bits[j]);
+    val[j] = bf16_to_f32(f32_to_bf16(x * inverse_rms * wv));
+  }
+
+  const float2* angles2 = reinterpret_cast<const float2*>(
+      table + static_cast<int64_t>(token) * head_dim);
+  const int half = head_dim / 2;
+  const bool low_half = lane < 16;
+  uint16_t out_bits[EPL];
+#pragma unroll
+  for (int j = 0; j < EPL; ++j) {
+    const int idx = EPL * lane + j;
+    const int pair = low_half ? idx : (idx - half);
+    const float partner = __shfl_xor_sync(0xffffffffffffffffull, val[j], 16);
+    const float2 sc = angles2[pair];
+    const float rotated = low_half
+        ? __fmaf_rn(val[j], sc.y, -(partner * sc.x))
+        : __fmaf_rn(val[j], sc.y, partner * sc.x);
+    out_bits[j] = f32_to_bf16(rotated);
+  }
+  uint2 ov2;
+  ov2.x = static_cast<uint32_t>(out_bits[0]) | (static_cast<uint32_t>(out_bits[1]) << 16);
+  ov2.y = static_cast<uint32_t>(out_bits[2]) | (static_cast<uint32_t>(out_bits[3]) << 16);
+  reinterpret_cast<uint2*>(output + base)[lane] = ov2;
+}
+
 extern "C" int apxinf_hip_native_rms_norm_apply_mrope_qk_table(
     const void* q, const void* q_weight, void* q_out, const void* k, const void* k_weight,
     void* k_out, const void* table, int tokens, int q_heads, int kv_heads, int head_dim,
@@ -456,12 +564,19 @@ extern "C" int apxinf_hip_native_rms_norm_apply_mrope_qk_table(
           static_cast<const uint32_t*>(nullptr), static_cast<const float*>(table), q_heads,
           kv_heads, head_dim, eps, section_h, section_w, q_row_stride, k_row_stride);
       return last_launch_status();
-    case 128:
-      rms_norm_mrope_qk_vec_table_kernel<4><<<dim3(tokens, q_heads + kv_heads), 32, 0,
+    case 96:
+      rms_norm_mrope_qk_vec_table_kernel<3><<<dim3(tokens, q_heads + kv_heads), 32, 0,
                                               as_stream(stream)>>>(
           in(q), in(q_weight), out(q_out), in(k), in(k_weight), out(k_out),
           static_cast<const uint32_t*>(nullptr), static_cast<const float*>(table), q_heads,
           kv_heads, head_dim, eps, section_h, section_w, q_row_stride, k_row_stride);
+      return last_launch_status();
+    case 128:
+      rms_norm_mrope_qk_vec_table_d128_mw_kernel<<<dim3(tokens, (q_heads + kv_heads + 7) / 8), 256,
+                                                   0, as_stream(stream)>>>(
+          in(q), in(q_weight), out(q_out), in(k), in(k_weight), out(k_out),
+          static_cast<const float*>(table), q_heads, kv_heads, eps, q_row_stride, k_row_stride,
+          static_cast<int64_t>(kv_heads) * head_dim);
       return last_launch_status();
     case 256:
       rms_norm_mrope_qk_vec_table_kernel<8><<<dim3(tokens, q_heads + kv_heads), 32, 0,
@@ -473,6 +588,39 @@ extern "C" int apxinf_hip_native_rms_norm_apply_mrope_qk_table(
     default:
       return kInvalidArgument;
   }
+}
+
+extern "C" int apxinf_hip_native_rms_norm_apply_mrope_qk_table_strided_k_out(
+    const void* q, const void* q_weight, void* q_out, const void* k, const void* k_weight,
+    void* k_out, const void* table, int tokens, int q_heads, int kv_heads, int head_dim, float eps,
+    int section_h, int section_w, long long q_row_stride, long long k_row_stride,
+    long long k_out_stride, void* stream) {
+  if (k_out_stride == static_cast<long long>(kv_heads) * head_dim) {
+    return apxinf_hip_native_rms_norm_apply_mrope_qk_table(
+        q, q_weight, q_out, k, k_weight, k_out, table, tokens, q_heads, kv_heads, head_dim, eps,
+        section_h, section_w, q_row_stride, k_row_stride, stream);
+  }
+  if (tokens <= 0 || q_heads <= 0 || kv_heads <= 0 || head_dim != 128 || section_h < 0 ||
+      section_w < 0 || section_h + section_w > head_dim / 2 ||
+      q_row_stride < static_cast<long long>(q_heads) * head_dim ||
+      k_row_stride < static_cast<long long>(kv_heads) * head_dim ||
+      k_out_stride < static_cast<long long>(kv_heads) * head_dim ||
+      (q_row_stride & 3) != 0 || (k_row_stride & 3) != 0 || (k_out_stride & 3) != 0) {
+    return kInvalidArgument;
+  }
+  const bool aligned = [](std::initializer_list<const void*> ps) {
+    for (const void* p : ps) {
+      if (p == nullptr || (reinterpret_cast<uintptr_t>(p) & 0xf) != 0) return false;
+    }
+    return true;
+  }({q, q_weight, q_out, k, k_weight, k_out, table});
+  if (!aligned) return kInvalidArgument;
+  rms_norm_mrope_qk_vec_table_d128_mw_kernel<<<dim3(tokens, (q_heads + kv_heads + 7) / 8), 256, 0,
+                                               as_stream(stream)>>>(
+      in(q), in(q_weight), out(q_out), in(k), in(k_weight), out(k_out),
+      static_cast<const float*>(table), q_heads, kv_heads, eps, q_row_stride, k_row_stride,
+      k_out_stride);
+  return last_launch_status();
 }
 
 extern "C" int apxinf_hip_native_rms_norm_apply_mrope_qk(

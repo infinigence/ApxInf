@@ -205,6 +205,45 @@ pub fn geglu_transposed(ctx: &HipContext, gate_up: &Tensor, out_t: &Tensor) -> R
 }
 
 /// One explicit-Euler flow step: `out = state + dt * velocity`.
+pub fn euler_update_masked(
+    ctx: &HipContext,
+    state: &Tensor,
+    velocity: &Tensor,
+    mask: Option<&HipDeviceBytes>,
+    dt: f32,
+    out: &Tensor,
+) -> Result<()> {
+    let (rows, cols) = rows_cols(state)?;
+    same_shape(state, velocity)?;
+    same_shape(state, out)?;
+    if let Some(m) = mask {
+        if m.len() < cols {
+            return Err(Error::DataLengthMismatch {
+                expected: cols,
+                got: m.len(),
+            });
+        }
+    }
+    let (ps, pv, py) = (
+        bf16_ptr(ctx, state)?,
+        bf16_ptr(ctx, velocity)?,
+        bf16_ptr(ctx, out)?,
+    );
+    let pm = mask.map_or(std::ptr::null(), |m| m.ptr());
+    check("euler_update_masked", unsafe {
+        ffi::apxinf_hip_native_euler_update_masked(
+            ps,
+            pv,
+            pm,
+            py,
+            long(rows)?,
+            long(cols)?,
+            dt,
+            ctx.stream(),
+        )
+    })
+}
+
 pub fn euler_update(
     ctx: &HipContext,
     state: &Tensor,
@@ -296,6 +335,51 @@ pub fn pooled_query(
             long(tokens)?,
             int(slots)?,
             int(width)?,
+            ctx.stream(),
+        )
+    })
+}
+
+pub fn bias_gated_residual(
+    ctx: &HipContext,
+    residual: &Tensor,
+    gate: &Tensor,
+    projection: &Tensor,
+    bias: Option<&Tensor>,
+    out: &Tensor,
+) -> Result<()> {
+    let (rows, cols) = rows_cols(projection)?;
+    same_shape(projection, residual)?;
+    same_shape(projection, out)?;
+    if gate.numel() < cols {
+        return Err(Error::DataLengthMismatch {
+            expected: cols,
+            got: gate.numel(),
+        });
+    }
+    let pb = match bias {
+        Some(b) => {
+            require_numel(b, cols, || format!("[{cols}]"))?;
+            bf16_ptr(ctx, b)?
+        }
+        None => std::ptr::null(),
+    };
+    let (pr, pg, pp, py) = (
+        bf16_ptr(ctx, residual)?,
+        bf16_ptr(ctx, gate)?,
+        bf16_ptr(ctx, projection)?,
+        bf16_ptr(ctx, out)?,
+    );
+    check("bias_gated_residual", unsafe {
+        ffi::apxinf_hip_native_bias_gated_residual(
+            pr,
+            pg,
+            pp,
+            pb,
+            py,
+            long(rows)?,
+            int(cols)?,
+            0,
             ctx.stream(),
         )
     })
@@ -1022,6 +1106,114 @@ pub fn gather_rows(
 /// once and may select more rows than the input has. MolmoAct2's pooling reads
 /// each 2×2 window's four patches into four rows, and a window at a grid edge
 /// pads by repeating a patch that its validity mask then discards.
+pub fn gather_rows_repeating_concat_and_pool(
+    ctx: &HipContext,
+    first: &Tensor,
+    second: &Tensor,
+    indices: &PreparedRowIndices,
+    valid: &HipDeviceBytes,
+    slots: usize,
+    gathered: &Tensor,
+    query: &Tensor,
+) -> Result<()> {
+    let (input_rows, cols_each) = rows_cols(first)?;
+    let (second_rows, second_cols) = rows_cols(second)?;
+    if second_rows != input_rows || second_cols != cols_each {
+        return Err(Error::ShapeMismatch {
+            expected: format!("[{input_rows}, {cols_each}]"),
+            got: second.shape().to_string(),
+        });
+    }
+    let (rows, out_cols) = rows_cols(gathered)?;
+    let (tokens, q_cols) = rows_cols(query)?;
+    if out_cols != cols_each * 2 || q_cols != cols_each * 2 || rows != tokens * slots {
+        return Err(Error::ShapeMismatch {
+            expected: format!("gathered [{}, {}] / query [{tokens}, {}]", tokens * slots, cols_each * 2, cols_each * 2),
+            got: format!("{} / {}", gathered.shape(), query.shape()),
+        });
+    }
+    indices.validate(input_rows, "apxinf-hip gather_rows_repeating_concat_and_pool")?;
+    if rows != indices.row_count {
+        return Err(Error::DataLengthMismatch {
+            expected: indices.row_count,
+            got: rows,
+        });
+    }
+    if valid.len() != rows {
+        return Err(Error::DataLengthMismatch {
+            expected: rows,
+            got: valid.len(),
+        });
+    }
+    let (p1, p2, pg, pq) = (
+        bf16_ptr(ctx, first)?,
+        bf16_ptr(ctx, second)?,
+        bf16_ptr(ctx, gathered)?,
+        bf16_ptr(ctx, query)?,
+    );
+    check("gather_rows_repeating_concat_and_pool", unsafe {
+        ffi::apxinf_hip_native_gather_rows_concat_and_pool(
+            p1.cast_const(),
+            p2.cast_const(),
+            indices.bytes.ptr(),
+            valid.ptr(),
+            pg,
+            pq,
+            int(tokens)?,
+            int(slots)?,
+            int(cols_each)?,
+            ctx.stream(),
+        )
+    })
+}
+
+pub fn gather_rows_repeating_concat(
+    ctx: &HipContext,
+    first: &Tensor,
+    second: &Tensor,
+    indices: &PreparedRowIndices,
+    out: &Tensor,
+) -> Result<()> {
+    let (input_rows, cols_each) = rows_cols(first)?;
+    let (second_rows, second_cols) = rows_cols(second)?;
+    if second_rows != input_rows || second_cols != cols_each {
+        return Err(Error::ShapeMismatch {
+            expected: format!("[{input_rows}, {cols_each}]"),
+            got: second.shape().to_string(),
+        });
+    }
+    let (rows, out_cols) = rows_cols(out)?;
+    if out_cols != cols_each * 2 {
+        return Err(Error::ShapeMismatch {
+            expected: format!("[rows, {}]", cols_each * 2),
+            got: out.shape().to_string(),
+        });
+    }
+    indices.validate(input_rows, "apxinf-hip gather_rows_repeating_concat")?;
+    if rows != indices.row_count {
+        return Err(Error::DataLengthMismatch {
+            expected: indices.row_count,
+            got: rows,
+        });
+    }
+    let (p1, p2, py) = (
+        bf16_ptr(ctx, first)?,
+        bf16_ptr(ctx, second)?,
+        bf16_ptr(ctx, out)?,
+    );
+    check("gather_rows_repeating_concat", unsafe {
+        ffi::apxinf_hip_native_gather_rows_concat(
+            p1.cast_const(),
+            p2.cast_const(),
+            indices.bytes.ptr(),
+            py,
+            int(rows)?,
+            int(cols_each)?,
+            ctx.stream(),
+        )
+    })
+}
+
 pub fn gather_rows_repeating(
     ctx: &HipContext,
     input: &Tensor,
