@@ -63,6 +63,15 @@ return its final `[1, vocab_size]` row. The common sampler selects the last row
 through `NextTokenLogits::last`; specialized schedules such as DSpark override
 the request-level generation hook without weakening `forward`.
 
+The optional `LlmTrait::token_sequence` hook changes token production while the
+shared driver retains publication, EOS, budget and cancellation. Its default is
+synchronous. `mlx_decode.rs` owns the one-step greedy cursor used by compiled
+Qwen3 and MiniCPM5; each family builds its own lazy step and drains/trims its KV.
+The backend owns array operations and greedy selection, not the request schedule.
+`LoadedModel::generate_streaming_cancellable` accepts a sticky
+`GenerationCancellation` handle. Cancellation is cooperative at token boundaries;
+DSpark's specialized schedule rejects this new entry explicitly.
+
 `decision.rs` defines the non-generative Decision category and two request
 protocols. A family implements the one it supports, and loading wraps it in
 `DecisionModel`, so `LoadedModel::Decision` states the protocol at load time.
@@ -111,7 +120,7 @@ not a port requirement.
 | --- | --- | --- |
 | Python policy (`<Family>Policy`) | Public observation → canonical native inputs → decoded actions; prompt, tokenizer, state/action normalization and output context | [Pi05Policy](../python/apxinf/apxinf/policies/impls/pi05.py) |
 | Native binding (`ModelRunner`) | NumPy/Rust conversion, public shape validation, default sampling keys, host result conversion; delegates family computation to `VlaRuntime` | [PyO3 ModelRunner](../crates/apxinf-py/src/lib.rs) |
-| Loading factory (`AutoModel`) and result (`LoadedModel`) | Resolve a registry entry, invoke its loader, return `Text`, `Vla`, `Decision`, `Image` or `Speech`; these do not add another inference loop | [auto.rs](../crates/apxinf-model/src/auto.rs), [registry.rs](../crates/apxinf-model/src/registry.rs) |
+| Loading factory (`AutoModel`) and result (`LoadedModel`) | Resolve a registry entry, invoke its loader, return `Text`, `Vla`, `Decision`, `Image` or `Tts`; these do not add another inference loop | [auto.rs](../crates/apxinf-model/src/auto.rs), [registry.rs](../crates/apxinf-model/src/registry.rs) |
 | `config.rs`, `load.rs` | Validate family config; select a supported implementation, materialize weights and fixed embeddings, construct the runner through its constructor | [load.rs](../crates/apxinf-model/src/pi05/load.rs) |
 | `model_runner/` (`<Family>ModelRunner`) | Implements `VlaRuntime`; validates requests, owns preparation policy, input/RNG binding, bounded cache and invalidation | [runner.rs](../crates/apxinf-model/src/pi05/model_runner/runner.rs) |
 | `model_runner/prepare.rs` and prepared inference | Query requirements, allocate stable inputs/output/workspace, warm up, capture and retain resources; compatible `run` executes without capture/autotune | [prepare.rs](../crates/apxinf-model/src/pi05/model_runner/prepare.rs) |
@@ -140,13 +149,15 @@ the result is caller-owned row-major RGB8. Each family documents the sizes and
 step counts it supports, rejects others before device work, and keeps guidance,
 scheduler and file encoding out of the request.
 
-`SpeechRuntime` ([speech.rs](../crates/apxinf-model/src/speech.rs)) is the shared
-text-to-speech contract. A request carries the text, voice, language, an optional
-style instruction and a seed; the result is caller-owned interleaved `f32` samples
+`TtsTrait` ([tts_trait.rs](../crates/apxinf-model/src/tts_trait.rs)) is the shared
+text-to-speech contract. A request carries the text and seed, optional sampling
+knobs (voice, language, an optional style instruction, sampling and a length
+limit; unset knobs fall back to the family's own defaults) and one typed
+per-family extension; the result is caller-owned interleaved `f32` samples
 with their sample rate and channel count, and whether generation reached its end
 token. The family owns its random stream: the seed resets it per request. Each
-family documents its voices and languages and rejects others before device work.
-Streaming output is not part of this contract.
+family documents its extension, voices and languages and rejects others before
+device work. Streaming output is not part of this contract.
 
 The native binding and the family runner are existing language-boundary and
 execution owners. `apxinf.ModelRunner` re-exports `apxinf_py.ModelRunner`; there
@@ -354,6 +365,7 @@ renamed as part of unrelated work.
 | PI0.5 / `VlaRuntime`, MUSA | Independent `musa_pi05/` (`config.rs`, `math.rs`, `load.rs`, `model/`, `model_runner/`, `weights/`); `model_variant` selects `auto` (resolves to BF16), `bf16`, `int8_dynamic` or `int8_dynamic_no_encode`, while `fp8_static` is rejected before weights load; eager and captured execution, a prepared-shape ledger and a load-time tactic database. See [MUSA backend](musa-backend.md). |
 | PI0.5 / `VlaRuntime`, HIP | Independent `hip_pi05/` (`config.rs`, `math.rs`, `load.rs`, `model/`, `model_runner/`, `weights/`); BF16 only, `model_variant` `auto`/`bf16`; explicit preparation policy with warmup-then-capture and graph replay verified bit-identical to eager. See [HIP port](hip-pi05.md). |
 | Cosmos Policy / `VlaRuntime` | `cuda_cosmos_policy/`; single `model/blocks/bf16.rs` behind `Bf16Blocks`, `weights/{host,bf16}`, and `model_runner/{runner,prepare}`; BF16 LIBERO direct profile, full joint action/future-state/image/value denoising, FP64 solver state and family-owned fixed-profile preparation. [Scope and validation status](cosmos-policy.md) |
+| MiniMax-H3-Image / `ImageRuntime` | `cuda_minimax_h3_image/`; `model/blocks/{int8,text,vae,refiner}`, `weights/{host,bf16,text,vae}`, and `model_runner/{runner,prepare}`; INT8 ConvRot DiT with graph-captured six-step PDD denoise, Qwen3-VL text encoder streamed by DMA from the page-locked checkpoint, and tiled ViT VAE decode. [Scope and validation status](minimax-h3-image.md) |
 | SmolVLA / `VlaRuntime` | `smolvla/`; native BF16 default with optional FP16 tensor-core GEMMs over a BF16 residual stream, two resized RGB views, native HF tokenizer in the Python policy, eager preparation and a 10-step flow schedule |
 | Qwen-Drive / `VlaRuntime` | Planning-only `model/`, `model_runner/`, `weights/`; one BF16 Blocks file; direct planning prepares the whole model and replays a captured graph, while variable-length reasoning stays eager with local GDN graphs. See [benchmark and runtime notes](qwen-drive-benchmark.md). |
 | WallOSS / `VlaRuntime` | `model/` (`WallossModel` + `ModelVariant` over BF16 and dynamic FP8, `blocks/`), `model_runner/` (`WallossModelRunner`, `prepare.rs`: explicit preparation policy/status, capture during preparation, one implicit plan replaced on shape change), `weights/`; per-request grids via `VlaMetadata::image_grid_thw` kept in the family's plan key; model-reported workspace backed by the config-only `workspace.rs` budget; rejected host requests preserve the cached plan; `check_walloss_module_boundaries.py`. See [WallOSS](walloss.md). |
@@ -365,6 +377,7 @@ renamed as part of unrelated work.
 | Qwen3 / `LlmTrait`, MLX | Independent `metal_qwen3/{config,weights,model}.rs`; exact 0.6B geometry/context 2048; `bf16-public`, `bf16-compiled` (local functions and decoder blocks), `mixed-w8` (scoped projections, packed tied table, local functions and Q/K Metal fusion). |
 | MiniCPM5 / `LlmTrait`, MLX | Independent `metal_minicpm5/` with `model.rs`, `math.rs`, `weights.rs` and `dspark.rs`; official 2B/context 4096; `bf16-public`, `bf16-compiled` (whole decode step and packed residual/norm), explicit `dspark` (compiled draft chain plus target verification). |
 | Clef Flash / `SchemaDecisionRuntime`, MLX | Independent `metal_clef/{config,encode,weights,model}.rs`; affine Q4 Qwen3.5 hybrid backbone and BF16 joint schema head, up to 16384 tokens. `auto` (default) selects the composition qualified on the device: on `applegpu_g13s`, optimized GPU kernels (gate GEMM with SwiGLU epilogue, wm1/wn2 split projections, causal convolution and eight-lane recurrence), which passed quality and paired latency gates there; elsewhere the reference. With `coreml`, explicit `gpu-ane-columns` selects 6656 GPU columns and 5632 ANE INT8 columns per MLP in 512-token tiles; this is not device-qualified by the GPU path's evidence. `reference` is the stock MLX-VLM composition. The decision CLI owns its 1 GiB process cache limit; loading the library model leaves the caller's limit unchanged. All compositions prepare the local shapeless decay/beta callable at load for lengths 1, 2 and 16384; this is not whole-backbone/head or Core ML preparation. |
+| d3 / `CodeDecisionRuntime`, MLX | Independent `metal_d3/{config,weights,model,profiles,vision,preprocess}.rs`; d3-lite geometry only (18 GatedDeltaNet + 6 non-causal full attention, FP32 255-code readout), no decode or KV cache, plus the `visual.*` tower and multimodal wiring for one still image; `bf16` (also `auto`). Whole-request `Compiled` profiles per prompt length (and image-token count), bounded and evicted under `d3_text_profile_limit`/`d3_text_profile_token_budget`. Registered as `metal_d3`; `capabilities() == VISION`. Video and multi-image requests are not wired. See its [README](../crates/apxinf-model/src/metal_d3/README.md). |
 
 New VLA code should use `Model` for forward computation and `ModelRunner` for
 execution ownership. Existing family symbols remain their actual names until
@@ -377,9 +390,11 @@ The common loader accepts `model_variant` for all six built-in Python VLA
 families and D3, and for every Metal request. Metal admission reaches only a
 registered `metal_` factory, and each MLX family parses its variants locally;
 the common loader does not infer quantization from a shared CUDA precision
-choice. A new Metal family needs no central admission edit. Supporting it for a
-new non-Metal family requires updating that admission check and implementing
-family-local parsing/validation; registration alone is not
+choice. A new Metal family needs no central *variant* admission edit; a name
+already claimed by a device-specific intercept does (the d3 family's CUDA
+intercept in `AutoModel` is gated to non-Metal devices so `metal_d3` can
+resolve). Supporting a new non-Metal family requires updating that admission
+check and implementing family-local parsing/validation; registration alone is not
 enough. `LoadOptions.config`, Python `config_json`/shape overrides and
 `ModelRunner.random` are currently PI0.5-specific. A new family's config belongs
 in that family and its loader; use existing named assets where applicable and
@@ -387,10 +402,14 @@ extend a shared option only for a demonstrated contract, not by copying
 `Pi05Config` or adding unrelated fields to it.
 
 Metal model composition is performance-first and independent of the provisional
-cross-backend design. With the `mlx` feature, Metal selection resolves `metal_qwen3` or `metal_minicpm5`.
+cross-backend design. With the `mlx` feature, Metal selection resolves the
+registered `metal_<family>` factory: `metal_qwen3`, `metal_minicpm5`,
+`metal_clef` and `metal_d3`.
 Qwen3 checkpoint detection uses `model_type=qwen3`; MiniCPM5 requires explicit
-family selection because its official metadata says `llama`. Unsupported
-families fail instead of silently moving work to CPU. See the
+family selection because its official metadata says `llama`; a `d3-code-readout-v1`
+package detects as `d3` and resolves to `metal_d3` on Metal while keeping the
+CUDA loader for non-Metal devices. Unsupported families fail instead of silently
+moving work to CPU. See the
 [implemented MLX selection table](mlx-backend.md#implemented-text-selections)
 for profiles, compilation scopes and CLI options.
 
@@ -436,6 +455,16 @@ tokenization, robot mapping, and action postprocessing remain policy- or
 adapter-owned. PI0.5 and WallOSS both use this distinction: their native RGB
 paths perform model tensor canonicalization in Rust/CUDA, while their Python
 policies still construct the model inputs and interpret the model actions.
+
+Autoregressive VLMs expose `LlmTrait::vision_contract`: decoded RGB is the
+application seam, while the model owns checkpoint-fixed canonicalization,
+image-placeholder expansion and pixel dtype. `vision_preprocess` shares the
+pure CPU algorithm used by Qwen3-VL/Qwen38 and the Metal d3 frontage; it is not
+an image-container decoder or a backend selector. Text and image chat rendering
+share `apxinf-tokenizer`. Registered vision loaders validate local preprocessor
+assets before returning a capability. `sequence_capacity` reports allocated KV
+capacity (or the admitted bound of a dynamic request allocator), so callers can
+reject prompt + generation overflow before inference.
 
 ## Five responsibilities inside a model
 
