@@ -215,7 +215,7 @@ impl ModelRunner {
                 attention,
                 ..
             } = &mut state;
-            session.prepare_right_sized(self.ctx.device_id(), 1 << 20, |session| {
+            session.prepare_right_sized(self.ctx.device_id(), |session| {
                 session.prepare(|| model.forward(gemm, attention))
             })?;
         }

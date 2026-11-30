@@ -47,13 +47,6 @@ struct Mutable {
     state: PlanningState,
     generator: Box<dyn NormalGenerator>,
 }
-/// Headroom added to the measured arena peak when right-sizing the workspace.
-///
-/// The capture replays the identical traversal (`validate_phase_usage` enforces
-/// it), so the measured high-water mark is exact; a small margin guards any
-/// address-dependent native scratch variation. Kept far below the former 32 GiB
-/// reservation.
-const WORKSPACE_MARGIN: usize = 1 << 20;
 /// Graph output aliases plan storage until the next run. Plans are serial and
 /// retain weights, stable inputs, KV/state, workspace and native execution choices.
 pub(super) struct DirectPlan {
@@ -219,23 +212,21 @@ impl DirectPlan {
         let mut mutable = self.mutable.borrow_mut();
         self.bind(sample, &valid, &mut mutable)?;
         // `prepare_right_sized` runs the forward once to measure the arena
-        // high-water mark, rebuilds the arena to that peak plus margin, then
-        // runs it again. Each traversal resets the recurrent state first, so
-        // the measurement traversal's mutation is discarded.
-        let (output, preflight_usage) =
-            self.workspace
-                .prepare_right_sized(device, WORKSPACE_MARGIN, |session| {
-                    let mut execution = WorkspaceExecution {
-                        workspace: session,
-                        usage: Vec::new(),
-                    };
-                    let output = ops::prepare_with_session(session, || {
-                        self.model.reset_state(&mut mutable.state)?;
-                        self.model
-                            .forward_direct(&self.inputs, &mut mutable.state, &mut execution)
-                    })?;
-                    Ok((output, execution.usage))
-                })?;
+        // high-water mark, rebuilds the arena to exactly that peak, then runs
+        // it again. Each traversal resets the recurrent state first, so the
+        // measurement traversal's mutation is discarded.
+        let (output, preflight_usage) = self.workspace.prepare_right_sized(device, |session| {
+            let mut execution = WorkspaceExecution {
+                workspace: session,
+                usage: Vec::new(),
+            };
+            let output = ops::prepare_with_session(session, || {
+                self.model.reset_state(&mut mutable.state)?;
+                self.model
+                    .forward_direct(&self.inputs, &mut mutable.state, &mut execution)
+            })?;
+            Ok((output, execution.usage))
+        })?;
         eprintln!(
             "qwen_drive prepared workspace: reserved={} bytes, phase_used={:?}",
             self.workspace.capacity(),

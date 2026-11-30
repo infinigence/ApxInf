@@ -205,13 +205,18 @@ preparation and lease APIs.
 
 Plan activation storage before allocating it. Create a virtual `GraphWorkspace`
 (or `ExecutionSession::with_virtual_capacity`) with a logical capacity bound,
-then call `prepare_right_sized(device, margin, operation)` before capture.
+then call `prepare_right_sized(device, operation)` before capture.
 The first traversal allocates synthetic-address views and skips device execution
 and GEMM/Attention/Conv3d native selection. It records allocation sizes and offsets, using lease lifetimes
 to measure the high-water mark; it cannot read device results back to the host. The final
-arena is allocated once at the aligned high-water mark plus margin. Its prepare
-and capture traversals reuse the recorded offsets and reject changed allocation
+arena is allocated once at the aligned high-water mark, with no margin: its prepare
+and capture traversals bind every allocation to its recorded offset and reject changed allocation
 sizes/order or reuse of a region still held by a live lease.
+
+Every cuda-new operator that launches a kernel or calls a CUDA API on a tensor
+pointer must return after its output allocation and before that call when
+`workspace::is_measurement()` is true. A missed guard hands a synthetic address
+to the device.
 
 PI0.5 (graph and eager), WallOSS, GR00T, Qwen-Drive and Cosmos Policy use this
 flow. Model precision/fusion paths must be fixed before measurement; provider
