@@ -478,8 +478,10 @@ impl ExecutionSession {
     ///
     /// Runs `operation` — one shape-deterministic prepare traversal — against
     /// the current arena to measure its high-water mark, then rebuilds the
-    /// arena to that mark plus `margin` and runs `operation` once more. Returns
-    /// the second traversal's result. The arena is only ever rebuilt smaller,
+    /// arena to exactly that mark and runs `operation` once more. No margin is
+    /// added: the rebuilt arena binds every allocation to its measured offset,
+    /// so bytes past the mark could never be used. Returns the second
+    /// traversal's result. The arena is only ever rebuilt smaller,
     /// so an existing real-arena caller may retain its conservative upper
     /// bound. New fixed-profile callers should use a virtual arena: its bound
     /// limits logical offsets, without reserving that much device memory.
@@ -504,7 +506,6 @@ impl ExecutionSession {
     pub fn prepare_right_sized<T>(
         &mut self,
         device: usize,
-        margin: usize,
         mut operation: impl FnMut(&Self) -> Result<T>,
     ) -> Result<T> {
         operation(self)?;
@@ -518,10 +519,7 @@ impl ExecutionSession {
                 ),
             )
         })?;
-        let exact = peak
-            .checked_add(margin)
-            .ok_or_else(|| Error::Other("activation capacity overflow".into()))?
-            .max(WORKSPACE_ALIGNMENT);
+        let exact = peak.max(WORKSPACE_ALIGNMENT);
         // A virtual (synthetic-address) arena must be rebuilt with real storage before
         // capture, even when the measured peak already fits its logical capacity.
         if self.inner.workspace.is_virtual() || exact < self.capacity() {
@@ -1138,7 +1136,7 @@ mod tests {
         // the same offsets; the first pass makes no device allocation.
         let pass = std::cell::Cell::new(0usize);
         let result = session
-            .prepare_right_sized(0, 256, |sess| {
+            .prepare_right_sized(0, |sess| {
                 sess.prepare(|| {
                     let a = sess.workspace().allocate(1024, 0).unwrap();
                     let b = sess.workspace().allocate(4096, 0).unwrap();
@@ -1154,11 +1152,10 @@ mod tests {
             .unwrap();
         assert_eq!(result, 7);
         // The virtual arena has been replaced by real storage sized to the
-        // measured high-water plus the margin, and the second traversal ran
-        // against that real arena.
+        // measured high-water mark, and the second traversal ran against it.
         assert!(!session.workspace().is_virtual());
         assert!(session.inner.retire_stale_bindings);
-        assert_eq!(session.capacity(), 5120 + 256);
+        assert_eq!(session.capacity(), 5120);
         assert_eq!(session.used(), 5120);
     }
 
@@ -1166,7 +1163,7 @@ mod tests {
     fn zero_byte_layout_rebuilds_minimum_real_arena() {
         let mut session = ExecutionSession::with_virtual_capacity(4096).unwrap();
         session
-            .prepare_right_sized(0, 0, |sess| {
+            .prepare_right_sized(0, |sess| {
                 sess.prepare(|| {
                     let _empty = sess.workspace().allocate(0, 0)?;
                     Ok(())

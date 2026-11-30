@@ -27,9 +27,6 @@ use super::super::model::{
 use super::super::WallossConfig;
 use super::runner::{prepare_host_inputs, WallossHostInputs, WallossHostVision};
 
-/// Headroom added to the measured arena peak by `prepare_right_sized`.
-const WORKSPACE_MARGIN: usize = 1 << 20;
-
 /// Vision grids a prepared plan is built for, `[t, h, w]` patches per image.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PreparedShape {
@@ -198,35 +195,23 @@ impl WallossPreparedInference {
                 .model()
                 .infer(&self.schedule, &self.inputs, &self.geometry)
         };
-        let output = match request {
-            Some(request) => {
-                let host = prepare_host_inputs(
-                    &self.spec,
-                    &self.shape,
-                    &self.config,
-                    self.inputs.patches.shape().dims()[0],
-                    request,
-                )?;
-                self.bind(&host, request)?;
-                self.workspace.prepare_right_sized(
-                    self.backend.device_id(),
-                    WORKSPACE_MARGIN,
-                    |session| ops::prepare_with_session(session, forward),
-                )?
-            }
-            None => self.workspace.prepare_right_sized(
-                self.backend.device_id(),
-                WORKSPACE_MARGIN,
-                |session| ops::prepare_with_session(session, forward),
-            )?,
-        };
+        if let Some(request) = request {
+            let host = prepare_host_inputs(
+                &self.spec,
+                &self.shape,
+                &self.config,
+                self.inputs.patches.shape().dims()[0],
+                request,
+            )?;
+            self.bind(&host, request)?;
+        }
+        let output = self
+            .workspace
+            .prepare_right_sized(self.backend.device_id(), |session| {
+                ops::prepare_with_session(session, forward)
+            })?;
         self.backend.synchronize()?;
         drop(output);
-        eprintln!(
-            "WallOSS prepared workspace: reserved={} bytes, peak={} bytes",
-            self.workspace.capacity(),
-            self.workspace.used(),
-        );
         Ok(())
     }
 

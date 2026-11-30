@@ -37,8 +37,6 @@ use super::Gr00tConfig;
 // Logical bound for virtual activation placement; no device seed is allocated.
 // The measured offsets determine the final arena before native preparation.
 const INITIAL_GRAPH_WORKSPACE_BYTES: usize = 4usize << 30;
-/// Headroom added to the measured arena peak by `prepare_right_sized`.
-const WORKSPACE_MARGIN: usize = 1 << 20;
 const USE_FUSED_FP8_RMS_NORM: bool = true;
 const USE_FUSED_FP8_VISION_LAYER_NORM: bool = true;
 const USE_FUSED_FP8_VISION_CONCAT_QUANT: bool = true;
@@ -808,14 +806,10 @@ impl<E: Gr00tPrecisionExecution> Gr00tExecutor<E> {
             ops::ExecutionSession::with_virtual_capacity(INITIAL_GRAPH_WORKSPACE_BYTES)?;
 
         let preflight_start = Instant::now();
-        let eager_output = workspace.prepare_right_sized(
-            self.backend.device_id(),
-            WORKSPACE_MARGIN,
-            |session| {
-                ops::prepare_with_session(session, || self.infer_device(&device_observation))
-                    .map_err(|error| Error::Other(format!("whole-graph preflight failed: {error}")))
-            },
-        )?;
+        let eager_output = workspace.prepare_right_sized(self.backend.device_id(), |session| {
+            ops::prepare_with_session(session, || self.infer_device(&device_observation))
+                .map_err(|error| Error::Other(format!("whole-graph preflight failed: {error}")))
+        })?;
         self.backend.synchronize()?;
         let preflight_seconds = preflight_start.elapsed().as_secs_f64();
         drop(eager_output);

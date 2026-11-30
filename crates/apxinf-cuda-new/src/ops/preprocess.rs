@@ -434,11 +434,11 @@ fn temporal_merged_rect_patches(
     let mut byte_offset = 0usize;
     let mut word_offset = 0usize;
     let output_ptr = output.ptr() as *mut u16;
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
     for frame in frames {
         let frame_rows = frame.grid_h * frame.grid_w;
-        if crate::workspace::is_measurement() {
-            return Ok(());
-        }
         unsafe {
             raw::check_cuda(abi::apxinf_preprocess_rgb_u8_to_temporal2_merge2_rect_bf16(
                 (rgb.ptr() as *const u8).add(byte_offset).cast(),
