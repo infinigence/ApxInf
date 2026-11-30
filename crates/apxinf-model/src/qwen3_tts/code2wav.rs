@@ -964,7 +964,7 @@ fn forward_uploaded(
     )?;
     capture!(tap, ctx, "decoder.6.conv", &waveform);
     let clamped = alloc(ctx, &[rows, 1])?;
-    ops::clamp_bf16(ctx, &waveform, &clamped, CLAMP_LOW, CLAMP_HIGH)
+    ops::clamp(ctx, &waveform, &clamped, CLAMP_LOW, CLAMP_HIGH)
         .map_err(|error| Error::Other(format!("code2wav clamp: {error}")))?;
     capture!(tap, ctx, "final_wav", &clamped);
     Ok(clamped)
