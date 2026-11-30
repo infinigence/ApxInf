@@ -3329,3 +3329,84 @@ fn interleaved_table_rope_rotates_adjacent_pairs_with_f16_boundaries() {
         }
     }
 }
+
+#[test]
+fn whisper_power_covers_elements_past_the_grid_cap() {
+    use whisper_frontend::power;
+
+    let ctx = CudaContext::new(0).unwrap();
+    // 4096 blocks x 256 threads is the launch cap; the extra tail elements
+    // only run under the kernel's grid-stride loop.
+    let count = 4096 * 256 + 3;
+    let re: Vec<f32> = (0..count).map(|i| (i % 17) as f32 * 0.5).collect();
+    let im: Vec<f32> = (0..count).map(|i| (i % 5) as f32 * 0.25).collect();
+    let re_tensor = f32_tensor(0, vec![count], &re);
+    let im_tensor = f32_tensor(0, vec![count], &im);
+    let mut out = zeros_tensor(0, vec![count], DType::F32);
+    power(&ctx, &re_tensor, &im_tensor, &mut out).unwrap();
+    ctx.synchronize().unwrap();
+    let actual = f32_values(&out);
+    for index in [0, 1, count / 2, 4096 * 256 - 1, 4096 * 256, count - 1] {
+        assert_eq!(
+            actual[index],
+            re[index] * re[index] + im[index] * im[index],
+            "index {index}"
+        );
+    }
+}
+
+#[test]
+fn whisper_frames_matches_host_reflection_and_rejects_overflowing_geometry() {
+    use whisper_frontend::frames;
+
+    let ctx = CudaContext::new(0).unwrap();
+    let (n_samples, n_fft, hop, pad, rows) = (400usize, 400usize, 160usize, 200usize, 2usize);
+    let waveform: Vec<f32> = (0..n_samples).map(|i| (i as f32) * 0.001).collect();
+    let hann: Vec<f32> = (0..n_fft).map(|i| 1.0 - (i as f32) * 0.001).collect();
+    let waveform_tensor = f32_tensor(0, vec![n_samples], &waveform);
+    let hann_tensor = f32_tensor(0, vec![n_fft], &hann);
+    let mut out = zeros_tensor(0, vec![rows, n_fft], DType::F32);
+    frames(
+        &ctx,
+        &waveform_tensor,
+        &hann_tensor,
+        &mut out,
+        n_fft,
+        hop,
+        pad,
+    )
+    .unwrap();
+    ctx.synchronize().unwrap();
+    let actual = f32_values(&out);
+    let reflect = |index: i64| -> usize {
+        let length = n_samples as i64;
+        let mut index = if index < 0 { -index } else { index };
+        if index >= length {
+            index = length - 1 - (index - (length - 1));
+        }
+        index as usize
+    };
+    for row in 0..rows {
+        for column in 0..n_fft {
+            let raw = (row * hop) as i64 - pad as i64 + column as i64;
+            let expected = waveform[reflect(raw)] * hann[column];
+            assert_eq!(actual[row * n_fft + column], expected, "row {row} col {column}");
+        }
+    }
+
+    // Same shape but eight rows: the last row's reflection would read past
+    // the padded signal, so the launch must reject the geometry.
+    let mut too_long = zeros_tensor(0, vec![8, n_fft], DType::F32);
+    let error = frames(
+        &ctx,
+        &waveform_tensor,
+        &hann_tensor,
+        &mut too_long,
+        n_fft,
+        hop,
+        pad,
+    )
+    .unwrap_err();
+    let message = format!("{error}");
+    assert!(message.contains("padded signal"), "{message}");
+}

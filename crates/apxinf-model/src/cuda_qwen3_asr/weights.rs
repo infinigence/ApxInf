@@ -43,7 +43,9 @@ impl Weights {
                 host.dtype()
             )));
         }
-        let device = transfers::to_cuda(&host, ctx.device_id())?;
+        // Stream-ordered upload: every consumer launch runs on the context's
+        // non-blocking stream, so the weight must be ordered against it.
+        let device = transfers::to_cuda_on(ctx, &host)?;
         self.device.insert(key.to_owned(), device.clone());
         Ok(device)
     }
