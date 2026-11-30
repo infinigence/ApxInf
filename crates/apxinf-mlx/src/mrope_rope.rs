@@ -78,11 +78,21 @@ impl MropeHalfSplitRope {
                  [rotary_dim / 2] inverse frequencies and I32 [rotary_dim / 2] axis selectors",
             ));
         }
+        // The kernel indexes position rows by selector value, so every entry
+        // must name one of the three axes before it reaches the device.
+        let in_range = selector
+            .to_bytes()?
+            .chunks_exact(4)
+            .all(|v| (0..3).contains(&i32::from_ne_bytes(v.try_into().unwrap())));
+        if !in_range {
+            return Err(Error::Contract("mRoPE axis selectors must be in 0..3"));
+        }
         // SAFETY: one thread per (b, h, t, slot); threads at or after the work
         // size return. A rotary slot i reads and writes features i and
         // i + rotary_dim / 2 < D of its own row, reads inv_freq[i], selector[i]
-        // and one of the three position rows at column t. A pass-through slot
-        // copies one feature >= rotary_dim. No two threads write one feature.
+        // (checked above to be in 0..3) and that position row at column t. A
+        // pass-through slot copies one feature >= rotary_dim. No two threads
+        // write one feature.
         let out = unsafe {
             self.kernel.call(
                 &[

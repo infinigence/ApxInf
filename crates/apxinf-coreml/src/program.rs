@@ -333,6 +333,8 @@ impl ProgramBuilder {
             return Err(contract("lut_to_dense index outside the palette"));
         }
         let name = self.op_name("constexpr_lut_to_dense", None);
+        self.reserve_symbols(std::slice::from_ref(&name))?;
+        self.commit_op_name("constexpr_lut_to_dense", None, &name);
         let (mil_dtype, blob_dtype) = match bits {
             4 => (data_type::UINT4, BlobDataType::UInt4),
             _ => (data_type::UINT6, BlobDataType::UInt6),
@@ -1046,6 +1048,20 @@ mod tests {
         let package = b.finish(&[&y]).unwrap();
         let decoded: proto::Model = prost::Message::decode(&package.model_bytes()[..]).unwrap();
         assert_eq!(decoded, package.model);
+
+        // Repeated LUT ops take sequential names like every other builder.
+        let mut b = ProgramBuilder::new();
+        let lut = [f16::ONE; 16];
+        let w0 = b
+            .constexpr_lut_to_dense(&[0; 4], &[1, 4], &lut, 1, 4)
+            .unwrap();
+        let w1 = b
+            .constexpr_lut_to_dense(&[1; 4], &[1, 4], &lut, 1, 4)
+            .unwrap();
+        assert_eq!(
+            [w0.name(), w1.name()],
+            ["constexpr_lut_to_dense_0", "constexpr_lut_to_dense_1"]
+        );
     }
 
     /// The order and names of coremltools 9.0's FP16 conv programs: a NumPy FP16
