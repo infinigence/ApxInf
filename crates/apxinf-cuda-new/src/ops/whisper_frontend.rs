@@ -176,8 +176,9 @@ pub fn log_mel(
     Ok(())
 }
 
-/// Upload a host F32 tensor to the context device.
+/// Upload a host F32 tensor to the context device, ordered on the context
+/// stream so later kernels on that stream observe it.
 pub fn to_device(ctx: &Context, shape: &[usize], values: &[f32]) -> Result<Tensor> {
     let host = Tensor::from_f32(shape.to_vec(), values)?;
-    transfers::to_cuda(&host, ctx.device_id())
+    transfers::to_cuda_on(ctx, &host)
 }

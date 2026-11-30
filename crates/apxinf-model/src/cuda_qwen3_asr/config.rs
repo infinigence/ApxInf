@@ -8,6 +8,8 @@ pub const SAMPLES: usize = 480_000;
 pub const MEL_BINS: usize = 128;
 /// Mel frames per window (fixed 30 s contract).
 pub const FRAMES: usize = 3_000;
+/// STFT hop in samples: one mel frame per 160 input samples.
+pub const HOP: usize = 160;
 /// Mel frames per encoder chunk (`n_window * 2`).
 pub const CHUNK_FRAMES: usize = 100;
 /// Number of chunks in one window.
@@ -88,10 +90,19 @@ pub fn prompt_suffix(language: &str) -> Option<Vec<u32>> {
     }
 }
 
-/// Mel frames HF computes for `samples` waveform values (reflect-padded
-/// STFT, last frame dropped, capped at the 30 s window).
+/// Mel frames the reference marks valid for `samples` waveform values.
+///
+/// The reference centers the waveform with `n_fft / 2` zeros on both sides,
+/// takes `1 + samples / hop` frames, drops the trailing one, and marks every
+/// frame of that list valid (`input_features_mask` sums to the frame count):
+/// the valid frames are `floor(samples / hop)` -- 16000 samples -> 100 frames,
+/// 16100 -> 100, 16200 -> 101, 480000 -> 3000. Computing `samples / hop + 1`
+/// adds one spurious frame on every hop multiple, which turns into an extra
+/// audio token whenever that frame is the only frame of a chunk (1 s audio:
+/// 14 tokens instead of 13); `ceil(samples / hop)` adds one on every
+/// non-multiple (16100 samples: 101 frames where the reference has 100).
 pub fn valid_frames(samples: usize) -> usize {
-    (samples / 160 + 1).min(FRAMES)
+    (samples / HOP).min(FRAMES)
 }
 
 /// Post-conv length of one chunk with `frames` valid mel frames, applying
@@ -128,4 +139,64 @@ pub fn attention_windows(n_positions: usize, valid_frames: usize) -> Vec<usize> 
         windows.push(remaining);
     }
     windows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_frames_matches_the_reference_mask() {
+        // Sample -> mel frames: the reference's `[..., :-1]` truncated frame
+        // list, which its `input_features_mask` marks valid in full.
+        for (samples, frames) in [
+            (0, 0),
+            (1, 0),
+            (159, 0),
+            (160, 1),
+            (161, 1),
+            (16_000, 100),
+            (16_100, 100),
+            (16_200, 101),
+            (479_999, 2_999),
+            (480_000, 3_000),
+        ] {
+            assert_eq!(valid_frames(samples), frames, "samples={samples}");
+        }
+    }
+
+    #[test]
+    fn one_second_audio_yields_one_chunk_of_thirteen_tokens() {
+        // Audio tokens = sum of post-conv lengths over the 100-frame chunks.
+        fn tokens(frames: usize) -> usize {
+            (0..N_CHUNKS)
+                .map(|i| {
+                    let chunk = frames
+                        .saturating_sub(i * CHUNK_FRAMES)
+                        .min(CHUNK_FRAMES);
+                    post_cnn_len(chunk)
+                })
+                .sum()
+        }
+        // 1 s = 100 valid frames: a single chunk, 100 -> 50 -> 25 -> 13.
+        assert_eq!(tokens(valid_frames(16_000)), 13);
+        // 101 frames (the old `n / hop + 1`) fork into a 100-frame chunk plus
+        // a single-frame chunk: 13 + 1 = 14 tokens.
+        assert_eq!(tokens(101), 14);
+    }
+
+    #[test]
+    fn full_window_keeps_thirty_chunks() {
+        assert_eq!(valid_frames(SAMPLES), FRAMES);
+        let chunks: usize = (1..=N_CHUNKS)
+            .map(|i| {
+                let start = (i - 1) * CHUNK_FRAMES;
+                let frames = valid_frames(SAMPLES)
+                    .saturating_sub(start)
+                    .min(CHUNK_FRAMES);
+                post_cnn_len(frames)
+            })
+            .sum();
+        assert_eq!(chunks, N_CHUNKS * POST_CNN_TIME);
+    }
 }

@@ -131,8 +131,8 @@ impl DecodeGraph {
                 first_position + 1
             )));
         }
-        ws.set_token(first_token)?;
-        ws.set_position(first_position)?;
+        ws.set_token(ctx, first_token)?;
+        ws.set_position(ctx, first_position)?;
         let session = ExecutionSession::with_capacity(PHASE_WORKSPACE_BYTES, ctx.device_id())?;
         let phase = PreparedPhase::prepare_and_capture(ctx, session, || {
             step_body(ctx, weights, caches, ws, first_position)
@@ -163,8 +163,8 @@ impl DecodeGraph {
         ws.decode_meta
             .update(position + 1, position)
             .map_err(|e| Error::Other(format!("decode meta update: {e}")))?;
-        ws.set_token(token)?;
-        ws.set_position(position)?;
+        ws.set_token(ctx, token)?;
+        ws.set_position(ctx, position)?;
         self.phase.replay()?;
         let next = id_to_host(ctx, &ws.index)?;
         crate::cuda_qwen3_asr::model::decoder::dump_logits_step(ctx, ws)?;
@@ -329,8 +329,8 @@ impl Decoder {
                 "kv cache overflow: {kv_len} rows exceed capacity {KV_CAPACITY}"
             )));
         }
-        ws.set_token(token)?;
-        ws.set_position(position)?;
+        ws.set_token(ctx, token)?;
+        ws.set_position(ctx, position)?;
         step_body(ctx, weights, caches, ws, position)?;
         let next = id_to_host(ctx, &ws.index)?;
         crate::cuda_qwen3_asr::model::decoder::dump_logits_step(ctx, ws)?;

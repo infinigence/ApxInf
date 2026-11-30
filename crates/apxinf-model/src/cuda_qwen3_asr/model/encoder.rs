@@ -472,7 +472,7 @@ pub fn encode(
         .collect();
     CudaBuffer::from_tensor(&ws.hidden[0])
         .map_err(Error::Cuda)?
-        .copy_from_host(&bytes)
+        .copy_from_host_on(&bytes, ctx.stream())
         .map_err(|e| Error::Other(format!("packed upload: {e}")))?;
     if let Some(stages) = stages.as_deref_mut() {
         stages.packed = deep_clone(ctx, &ws.hidden[0])?;

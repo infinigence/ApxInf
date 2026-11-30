@@ -142,8 +142,10 @@ impl Qwen3AsrModel {
         let mut wave = vec![0.0f32; SAMPLES];
         wave[..samples].copy_from_slice(&waveform[..samples]);
         let host = Tensor::from_f32(vec![SAMPLES], &wave)?;
-        let wave_dev =
-            apxinf_cuda_new::transfers::to_cuda(&host, self.ctx.device_id())?;
+        // Stream-ordered upload: the frontend launches on the context's
+        // non-blocking stream, which a legacy default-stream copy is not
+        // ordered against.
+        let wave_dev = apxinf_cuda_new::transfers::to_cuda_on(&self.ctx, &host)?;
         if wave_dev.device() != Device::Cuda(self.ctx.device_id()) {
             return Err(Error::Other("qwen3-asr waveform upload failed".into()));
         }
