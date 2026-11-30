@@ -49,6 +49,7 @@ pub struct VisionLayer {
     pub output: Linear,
     pub ffn_norm: LayerNorm,
     pub w1: Linear,
+    pub w1_packed: bool,
     pub w2: Linear,
 }
 
@@ -65,8 +66,13 @@ pub struct TextLayer {
     pub k_norm: Tensor,
     pub attn_out: Linear,
     pub ff_norm: Tensor,
-    pub gate: Linear,
-    pub up: Linear,
+    /// Packed `[gate | up]` (`[hidden, 2*inner]`): checkpoint `[up | gate]`
+    /// halves are swapped once at load time so one GEMM + vectorized
+    /// `packed_silu_mul` replaces two GEMMs.
+    pub gate_up: Linear,
+    /// True when `gate_up.weight` is pre-packed in 2LDS 128x32 layout for fused
+    /// `gemm_gate_up_silu_2lds` (production 2560/9728 geometry).
+    pub gate_up_packed: bool,
     pub ff_out: Linear,
 }
 
@@ -91,6 +97,9 @@ pub struct ActionBlock {
     pub gate_up: Linear,
     pub down: Linear,
     pub modulation: Linear,
+    /// True when qkv/self_out/cross_out/gate_up/down weights are pre-packed
+    /// in Wave32-512B tiled WMMA layout (production 768/3072 geometry).
+    pub w32_packed: bool,
 }
 
 pub struct ActionWeights {
@@ -112,9 +121,11 @@ pub struct HipMolmoAct2Weights {
     pub pooling_k: Linear,
     pub pooling_v: Linear,
     pub pooling_out: Linear,
-    pub projector_w1: Linear,
+    pub projector_gate_up: Linear,
+    /// True when `projector_gate_up.weight` is pre-packed in 2LDS 128x32 layout
+    /// for fused `gemm_gate_up_silu_2lds` (production 1152/9728 geometry).
+    pub projector_gate_up_packed: bool,
     pub projector_w2: Linear,
-    pub projector_w3: Linear,
     pub token_embedding: Tensor,
     pub text_layers: Vec<TextLayer>,
     pub ln_f: Tensor,
@@ -125,14 +136,19 @@ impl HipMolmoAct2Weights {
     pub fn from_checkpoint(checkpoint: Checkpoint, ctx: &HipContext, config: &Config) -> Result<Self> {
         let mut vision_layers = Vec::with_capacity(checkpoint.vision_blocks.len());
         for block in checkpoint.vision_blocks {
-            vision_layers.push(VisionLayer {
+            let mut vl = VisionLayer {
                 attention_norm: layer_norm(&block.attention_norm, ctx)?,
                 qkv: fuse_qkv_padded(&block.q, &block.k, &block.v, ctx)?,
                 output: linear(&block.output, ctx)?,
                 ffn_norm: layer_norm(&block.ffn_norm, ctx)?,
                 w1: linear(&block.w1, ctx)?,
+                w1_packed: false,
                 w2: linear(&block.w2, ctx)?,
-            });
+            };
+            if config.vit.hidden_size == 1152 && config.vit.intermediate_size == 4304 && vl.w1.bias.is_some() {
+                pack_vision_w1(&mut vl, ctx)?;
+            }
+            vision_layers.push(vl);
             // `block` is dropped here, releasing its host tensors before the
             // next layer's arrive: on a machine where the checkpoint and the
             // device tree only just both fit, the peak is what matters.
@@ -141,30 +157,37 @@ impl HipMolmoAct2Weights {
 
         let mut text_layers = Vec::with_capacity(checkpoint.text_layers.len());
         for layer in checkpoint.text_layers {
-            // The checkpoint packs `[up | gate]`: the second half is the gate.
-            let (up, gate) = split_packed(&layer.ff_proj, config.text.intermediate_size, ctx)?;
+            // The checkpoint packs `[up | gate]`; swap to `[gate | up]` once at load.
+            let gate_up = swap_packed_gate_up(&layer.ff_proj, config.text.intermediate_size, ctx)?;
             if layer.att_proj.bias.is_some() {
                 return Err(Error::Other(
                     "molmoact2 text att_proj has a bias; the fused qkv path assumes none".into(),
                 ));
             }
-            text_layers.push(TextLayer {
+            let mut tl = TextLayer {
                 attn_norm: bf16_to_device(&layer.attn_norm.weight, ctx)?,
                 qkv: linear(&layer.att_proj, ctx)?,
                 q_norm: bf16_to_device(&layer.q_norm.weight, ctx)?,
                 k_norm: bf16_to_device(&layer.k_norm.weight, ctx)?,
                 attn_out: linear(&layer.attn_out, ctx)?,
                 ff_norm: bf16_to_device(&layer.ff_norm.weight, ctx)?,
-                gate,
-                up,
+                gate_up,
+                gate_up_packed: false,
                 ff_out: linear(&layer.ff_out, ctx)?,
-            });
+            };
+            if config.text.hidden_size == 2560 && config.text.intermediate_size == 9728 {
+                pack_text_gate_up(&mut tl, ctx)?;
+            }
+            text_layers.push(tl);
             drop(layer);
         }
 
+        let pack_action = config.action.hidden_size == 768
+            && config.action.intermediate_size == 3072
+            && config.action.qkv_width() == 2304;
         let mut blocks = Vec::with_capacity(checkpoint.action.blocks.len());
         for block in checkpoint.action.blocks {
-            blocks.push(ActionBlock {
+            let mut ab = ActionBlock {
                 qkv: linear(&block.qkv, ctx)?,
                 self_out: linear(&block.self_out, ctx)?,
                 cross_q: linear(&block.cross_q, ctx)?,
@@ -172,7 +195,12 @@ impl HipMolmoAct2Weights {
                 gate_up: fuse_gate_up(&block.gate, &block.up, ctx)?,
                 down: linear(&block.down, ctx)?,
                 modulation: reorder_modulation(&block.modulation, config.action.hidden_size, 9, 3, ctx)?,
-            });
+                w32_packed: false,
+            };
+            if pack_action {
+                pack_action_block(&mut ab, ctx)?;
+            }
+            blocks.push(ab);
             drop(block);
         }
 
@@ -184,9 +212,16 @@ impl HipMolmoAct2Weights {
             pooling_k: linear(&checkpoint.pooling.k, ctx)?,
             pooling_v: linear(&checkpoint.pooling.v, ctx)?,
             pooling_out: linear(&checkpoint.pooling.output, ctx)?,
-            projector_w1: linear(&checkpoint.projector.w1, ctx)?,
+            projector_gate_up: {
+                let mut lin = fuse_gate_up(&checkpoint.projector.w1, &checkpoint.projector.w3, ctx)?;
+                if config.adapter.hidden_size == 1152 && config.adapter.intermediate_size == 9728 {
+                    pack_linear_gate_up(&mut lin, ctx)?;
+                }
+                lin
+            },
+            projector_gate_up_packed: config.adapter.hidden_size == 1152
+                && config.adapter.intermediate_size == 9728,
             projector_w2: linear(&checkpoint.projector.w2, ctx)?,
-            projector_w3: linear(&checkpoint.projector.w3, ctx)?,
             token_embedding: bf16_to_device(&checkpoint.token_embedding, ctx)?,
             text_layers,
             ln_f: bf16_to_device(&checkpoint.ln_f.weight, ctx)?,
@@ -285,6 +320,38 @@ fn fuse_qkv_padded(q: &host::Linear, k: &host::Linear, v: &host::Linear, ctx: &H
 
 /// Split a fused `[in, 2·inner]` projection into its two `[in, inner]` halves,
 /// returning them in `(first, second)` order as stored.
+fn swap_packed_gate_up(
+    packed: &host::Linear,
+    inner: usize,
+    ctx: &HipContext,
+) -> Result<Linear> {
+    let dims = packed.weight.shape().dims();
+    if dims.len() != 2 || dims[1] != 2 * inner {
+        return Err(Error::Other(format!(
+            "molmoact2 packed projection expects [in, {inner}*2], got {dims:?}"
+        )));
+    }
+    if packed.bias.is_some() {
+        return Err(Error::Other(
+            "molmoact2 text ff_proj has a bias; packed path assumes none".into(),
+        ));
+    }
+    let (rows, cols) = (dims[0], dims[1]);
+    let source = f32_values(&packed.weight)?;
+    let mut swapped = vec![0f32; rows * cols];
+    for r in 0..rows {
+        let src = &source[r * cols..(r + 1) * cols];
+        let dst = &mut swapped[r * cols..(r + 1) * cols];
+        dst[..inner].copy_from_slice(&src[inner..]);
+        dst[inner..].copy_from_slice(&src[..inner]);
+    }
+    Ok(Linear {
+        weight: bf16_to_device(&Tensor::from_f32(vec![rows, cols], &swapped)?, ctx)?,
+        bias: None,
+    })
+}
+
+#[allow(dead_code)]
 fn split_packed(
     packed: &host::Linear,
     inner: usize,
@@ -495,7 +562,7 @@ impl HipMolmoAct2Weights {
 
         let mut vision_layers = Vec::with_capacity(v.built_layers);
         for _ in 0..v.built_layers {
-            vision_layers.push(VisionLayer {
+            let mut vl = VisionLayer {
                 attention_norm: LayerNorm {
                     weight: synth(&state, &[v.hidden_size], ctx)?,
                     bias: synth(&state, &[v.hidden_size], ctx)?,
@@ -513,28 +580,40 @@ impl HipMolmoAct2Weights {
                     bias: synth(&state, &[v.hidden_size], ctx)?,
                 },
                 w1: linear_of(v.hidden_size, v.intermediate_size, v.intermediate_size)?,
+                w1_packed: false,
                 w2: linear_of(v.intermediate_size, v.hidden_size, v.hidden_size)?,
-            });
+            };
+            if v.hidden_size == 1152 && v.intermediate_size == 4304 && vl.w1.bias.is_some() {
+                pack_vision_w1(&mut vl, ctx)?;
+            }
+            vision_layers.push(vl);
         }
 
         let mut text_layers = Vec::with_capacity(t.num_layers);
         for _ in 0..t.num_layers {
-            text_layers.push(TextLayer {
+            let mut tl = TextLayer {
                 attn_norm: synth(&state, &[t.hidden_size], ctx)?,
                 qkv: linear_of(t.hidden_size, t.q_width() + 2 * t.kv_width(), 0)?,
                 q_norm: synth(&state, &[t.head_dim], ctx)?,
                 k_norm: synth(&state, &[t.head_dim], ctx)?,
                 attn_out: linear_of(t.q_width(), t.hidden_size, 0)?,
                 ff_norm: synth(&state, &[t.hidden_size], ctx)?,
-                gate: linear_of(t.hidden_size, t.intermediate_size, 0)?,
-                up: linear_of(t.hidden_size, t.intermediate_size, 0)?,
+                gate_up: linear_of(t.hidden_size, 2 * t.intermediate_size, 0)?,
+                gate_up_packed: false,
                 ff_out: linear_of(t.intermediate_size, t.hidden_size, 0)?,
-            });
+            };
+            if t.hidden_size == 2560 && t.intermediate_size == 9728 {
+                pack_text_gate_up(&mut tl, ctx)?;
+            }
+            text_layers.push(tl);
         }
 
+        let pack_action = act.hidden_size == 768
+            && act.intermediate_size == 3072
+            && act.qkv_width() == 2304;
         let mut blocks = Vec::with_capacity(act.num_layers);
         for _ in 0..act.num_layers {
-            blocks.push(ActionBlock {
+            let mut ab = ActionBlock {
                 qkv: linear_of(act.hidden_size, act.qkv_width(), act.qkv_width())?,
                 self_out: linear_of(act.hidden_size, act.hidden_size, act.hidden_size)?,
                 cross_q: linear_of(act.hidden_size, act.hidden_size, act.hidden_size)?,
@@ -546,7 +625,12 @@ impl HipMolmoAct2Weights {
                     9 * act.hidden_size,
                     9 * act.hidden_size,
                 )?,
-            });
+                w32_packed: false,
+            };
+            if pack_action {
+                pack_action_block(&mut ab, ctx)?;
+            }
+            blocks.push(ab);
         }
 
         Ok(Self {
@@ -561,9 +645,15 @@ impl HipMolmoAct2Weights {
             pooling_k: linear_of(a.stacked_width(), a.hidden_size, a.hidden_size)?,
             pooling_v: linear_of(a.stacked_width(), a.hidden_size, a.hidden_size)?,
             pooling_out: linear_of(a.hidden_size, a.hidden_size, a.hidden_size)?,
-            projector_w1: linear_of(a.hidden_size, a.intermediate_size, 0)?,
+            projector_gate_up: {
+                let mut lin = linear_of(a.hidden_size, 2 * a.intermediate_size, 0)?;
+                if a.hidden_size == 1152 && a.intermediate_size == 9728 {
+                    pack_linear_gate_up(&mut lin, ctx)?;
+                }
+                lin
+            },
+            projector_gate_up_packed: a.hidden_size == 1152 && a.intermediate_size == 9728,
             projector_w2: linear_of(a.intermediate_size, a.text_hidden_size, 0)?,
-            projector_w3: linear_of(a.hidden_size, a.intermediate_size, 0)?,
             token_embedding: synth(
                 &state,
                 &[t.embedding_rows(), t.hidden_size],
@@ -665,4 +755,55 @@ mod reorder_tests {
     fn reorders_the_final_layers_two_chunks_into_scale_shift() {
         assert_eq!(order(2, 2), vec![1, 0]);
     }
+}
+
+fn pack_action_block(ab: &mut ActionBlock, ctx: &HipContext) -> Result<()> {
+    let repack_n2 = |w: &Tensor| -> Result<Tensor> {
+        let dst = ctx.to_device(&Tensor::zeros(w.shape().dims().to_vec(), DType::BF16))?;
+        apxinf_hip::native::pack_w32_n2(ctx, w, &dst)?;
+        Ok(dst)
+    };
+    let repack_gu = |w: &Tensor| -> Result<Tensor> {
+        let dst = ctx.to_device(&Tensor::zeros(w.shape().dims().to_vec(), DType::BF16))?;
+        apxinf_hip::native::pack_w32_gate_up(ctx, w, &dst)?;
+        Ok(dst)
+    };
+    ab.qkv.weight = repack_n2(&ab.qkv.weight)?;
+    ab.self_out.weight = repack_n2(&ab.self_out.weight)?;
+    ab.cross_q.weight = repack_n2(&ab.cross_q.weight)?;
+    ab.cross_out.weight = repack_n2(&ab.cross_out.weight)?;
+    ab.gate_up.weight = repack_gu(&ab.gate_up.weight)?;
+    ab.down.weight = repack_n2(&ab.down.weight)?;
+    ctx.synchronize()?;
+    ab.w32_packed = true;
+    Ok(())
+}
+
+fn pack_vision_w1(vl: &mut VisionLayer, ctx: &HipContext) -> Result<()> {
+    let dims = vl.w1.weight.shape().dims();
+    let (k, n) = (dims[0], dims[1]);
+    let padded_n = ((n + 127) / 128) * 128;
+    let dst = ctx.to_device(&Tensor::zeros(vec![k, padded_n], DType::BF16))?;
+    apxinf_hip::native::pack_128x32(ctx, &vl.w1.weight, &dst)?;
+    ctx.synchronize()?;
+    vl.w1.weight = dst;
+    vl.w1_packed = true;
+    Ok(())
+}
+
+fn pack_linear_gate_up(lin: &mut Linear, ctx: &HipContext) -> Result<()> {
+    let dst = ctx.to_device(&Tensor::zeros(
+        lin.weight.shape().dims().to_vec(),
+        DType::BF16,
+    ))?;
+    apxinf_hip::native::pack_gate_up_128x32(ctx, &lin.weight, &dst)?;
+    ctx.synchronize()?;
+    lin.weight = dst;
+    Ok(())
+}
+
+fn pack_text_gate_up(tl: &mut TextLayer, ctx: &HipContext) -> Result<()> {
+    pack_linear_gate_up(&mut tl.gate_up, ctx)?;
+    tl.gate_up_packed = true;
+    Ok(())
 }

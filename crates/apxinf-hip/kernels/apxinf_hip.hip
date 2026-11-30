@@ -15,6 +15,7 @@
 // this file keeps the runtime, hipBLAS and the `Backend` operators.
 
 #include <hipblas/hipblas.h>
+#include <rocblas/rocblas.h>
 
 #if APXINF_HIP_HAS_BLASLT
 #include <hipblaslt/hipblaslt.h>
@@ -518,6 +519,57 @@ extern "C" int apxinf_hip_blas_destroy(void* handle) {
   return status == HIPBLAS_STATUS_SUCCESS ? 0 : kBlasStatusBase + static_cast<int>(status);
 }
 
+extern "C" int apxinf_hip_rocblas_create(void** handle, void* stream) {
+  rocblas_handle raw = nullptr;
+  rocblas_status status = rocblas_create_handle(&raw);
+  *handle = raw;
+  if (status != rocblas_status_success) return kBlasStatusBase + static_cast<int>(status);
+  status = rocblas_set_stream(raw, as_stream(stream));
+  return status == rocblas_status_success ? 0 : kBlasStatusBase + static_cast<int>(status);
+}
+
+extern "C" int apxinf_hip_rocblas_destroy(void* handle) {
+  if (!handle) return 0;
+  const rocblas_status status = rocblas_destroy_handle(static_cast<rocblas_handle>(handle));
+  return status == rocblas_status_success ? 0 : kBlasStatusBase + static_cast<int>(status);
+}
+
+extern "C" int apxinf_hip_rocblas_gemm_bf16(void* handle, int m, int n, int k, const void* a,
+                                            const void* b, void* c, int solution_index) {
+  if (!handle) return kInvalidArgument;
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+  const rocblas_status status = rocblas_gemm_ex(
+      static_cast<rocblas_handle>(handle), rocblas_operation_none, rocblas_operation_none,
+      n, m, k, &alpha, b, rocblas_datatype_bf16_r, n, a, rocblas_datatype_bf16_r, k, &beta,
+      c, rocblas_datatype_bf16_r, n, c, rocblas_datatype_bf16_r, n, rocblas_datatype_f32_r,
+      rocblas_gemm_algo_solution_index, solution_index, 0);
+  if (status == rocblas_status_success) return 0;
+  if (status == rocblas_status_invalid_value || status == rocblas_status_not_implemented) {
+    return kInvalidArgument;
+  }
+  return kBlasStatusBase + static_cast<int>(status);
+}
+
+extern "C" int apxinf_hip_rocblas_gemm_strided_c_bf16(void* handle, int m, int n, int k,
+                                                      int c_stride, const void* a, const void* b,
+                                                      void* c, int solution_index) {
+  if (!handle || m <= 0 || n <= 0 || k <= 0 || c_stride < n) return kInvalidArgument;
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+  const rocblas_status status = rocblas_gemm_ex(
+      static_cast<rocblas_handle>(handle), rocblas_operation_none, rocblas_operation_none,
+      n, m, k, &alpha, b, rocblas_datatype_bf16_r, n, a, rocblas_datatype_bf16_r, k, &beta,
+      c, rocblas_datatype_bf16_r, c_stride, c, rocblas_datatype_bf16_r, c_stride,
+      rocblas_datatype_f32_r, rocblas_gemm_algo_solution_index, solution_index, 0);
+  if (status == rocblas_status_success) return 0;
+  if (status == rocblas_status_invalid_value || status == rocblas_status_not_implemented) {
+    return kInvalidArgument;
+  }
+  return kBlasStatusBase + static_cast<int>(status);
+}
+
+
 // Row-major C[m,n] = A[m,k] @ B[k,n] with F32 accumulation; C has A's dtype.
 // hipBLAS is column-major, and a row-major matrix is its column-major
 // transpose, so this computes C^T[n,m] = B^T[n,k] @ A^T[k,m]: B goes first and
@@ -541,12 +593,55 @@ extern "C" int apxinf_hip_gemm(void* handle, int dtype, int m, int n, int k, con
   return status == HIPBLAS_STATUS_SUCCESS ? 0 : kBlasStatusBase + static_cast<int>(status);
 }
 
+extern "C" int apxinf_hip_gemm_strided_c(void* handle, int dtype, int m, int n, int k,
+                                         int c_stride, const void* a, const void* b, void* c) {
+  if (c_stride < n) return kInvalidArgument;
+  hipDataType type;
+  if (dtype == kDTypeF32) {
+    type = HIP_R_32F;
+  } else if (dtype == kDTypeBF16) {
+    type = HIP_R_16BF;
+  } else {
+    return kInvalidArgument;
+  }
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+  const hipblasStatus_t status =
+      hipblasGemmEx(static_cast<hipblasHandle_t>(handle), HIPBLAS_OP_N, HIPBLAS_OP_N, n, m, k,
+                    &alpha, b, type, n, a, type, k, &beta, c, type, c_stride, HIPBLAS_COMPUTE_32F,
+                    HIPBLAS_GEMM_DEFAULT);
+  return status == HIPBLAS_STATUS_SUCCESS ? 0 : kBlasStatusBase + static_cast<int>(status);
+}
+
 // Batched form of `apxinf_hip_gemm`: `count` independent row-major
 // C_i[m, n] = A_i[m, k] @ B_i[k, n] products in one launch, the pointer
 // arrays (`a_array`, `b_array`, `c_array`, `count` entries each) already in
 // device memory. Col-major mapping as the single-GEMM entry: op(A) = B_i
 // (ld n), op(B) = A_i (ld k). Entries may repeat pointers (a shared weight)
 // or alias nothing — each product is independent, beta = 0.
+extern "C" int apxinf_hip_rocblas_gemm_batched_strided_a_bf16(
+    void* handle, int m, int n, int k, int a_stride, const void* a_array,
+    const void* b_array, void* c_array, int count, int solution_index) {
+  if (!handle || m <= 0 || n <= 0 || k <= 0 || a_stride < k || count <= 0) {
+    return kInvalidArgument;
+  }
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+  const rocblas_status status = rocblas_gemm_batched_ex(
+      static_cast<rocblas_handle>(handle), rocblas_operation_none, rocblas_operation_none,
+      n, m, k, &alpha,
+      b_array, rocblas_datatype_bf16_r, n,
+      a_array, rocblas_datatype_bf16_r, a_stride, &beta,
+      c_array, rocblas_datatype_bf16_r, n,
+      c_array, rocblas_datatype_bf16_r, n,
+      count, rocblas_datatype_f32_r, rocblas_gemm_algo_solution_index, solution_index, 0);
+  if (status == rocblas_status_success) return 0;
+  if (status == rocblas_status_invalid_value || status == rocblas_status_not_implemented) {
+    return kInvalidArgument;
+  }
+  return kBlasStatusBase + static_cast<int>(status);
+}
+
 extern "C" int apxinf_hip_gemm_batched(void* handle, int dtype, int m, int n, int k,
                                        const void* a_array, const void* b_array, void* c_array,
                                        int count) {
@@ -567,6 +662,29 @@ extern "C" int apxinf_hip_gemm_batched(void* handle, int dtype, int m, int n, in
       static_cast<hipblasHandle_t>(handle), HIPBLAS_OP_N, HIPBLAS_OP_N, n, m, k, &alpha,
       reinterpret_cast<const void**>(const_cast<void*>(b_array)), type, n,
       reinterpret_cast<const void**>(const_cast<void*>(a_array)), type, k, &beta,
+      reinterpret_cast<void**>(c_array), type, n, count, HIPBLAS_COMPUTE_32F,
+      HIPBLAS_GEMM_DEFAULT);
+  return status == HIPBLAS_STATUS_SUCCESS ? 0 : kBlasStatusBase + static_cast<int>(status);
+}
+
+extern "C" int apxinf_hip_gemm_batched_strided_a(void* handle, int dtype, int m, int n, int k,
+                                                 int a_stride, const void* a_array,
+                                                 const void* b_array, void* c_array, int count) {
+  hipDataType type;
+  if (dtype == kDTypeF32) {
+    type = HIP_R_32F;
+  } else if (dtype == kDTypeBF16) {
+    type = HIP_R_16BF;
+  } else {
+    return kInvalidArgument;
+  }
+  if (m <= 0 || n <= 0 || k <= 0 || a_stride < k || count <= 0) return kInvalidArgument;
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+  const hipblasStatus_t status = hipblasGemmBatchedEx(
+      static_cast<hipblasHandle_t>(handle), HIPBLAS_OP_N, HIPBLAS_OP_N, n, m, k, &alpha,
+      reinterpret_cast<const void**>(const_cast<void*>(b_array)), type, n,
+      reinterpret_cast<const void**>(const_cast<void*>(a_array)), type, a_stride, &beta,
       reinterpret_cast<void**>(c_array), type, n, count, HIPBLAS_COMPUTE_32F,
       HIPBLAS_GEMM_DEFAULT);
   return status == HIPBLAS_STATUS_SUCCESS ? 0 : kBlasStatusBase + static_cast<int>(status);
