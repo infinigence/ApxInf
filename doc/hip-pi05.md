@@ -241,7 +241,7 @@ GeGLU run at the roof. The residuals, largest first:
 
 - **Action attention, closed 2026-11-17: the folded flash-decoding pair.**
   The CK split-KV + combine pair it replaces cost 27.5 µs per call × 180
-  calls. `kernels/action_attention.hip` folds the 8 query heads (which share
+  calls. `kernels/folded_attention.hip` folds the 8 query heads (which share
   one KV head) into 80 rows, reads K/V about once, and lands the split
   reduction in a small combine kernel: 19.9 µs per pair warm (probe
   `devlocal/pi05-hip/perf/attention_probe.cpp`), and **−3.0 ms end to end**
@@ -291,10 +291,10 @@ differently-tiled `Alik`-family kernel that never sees the two-wave shape.
 
 The activation comes from geglu, so k-major means the producer transposes. A
 naive transposed store (each thread's eight results landing in eight
-different rows) measured 2.4x slower than the m-major kernel; the shipped
-`geglu_vec_transposed_kernel` stages a [64 col x 32 row] tile in LDS and
-writes each column's 32 rows as one contiguous 64-byte store per warp,
-keeping both sides coalesced (probe: 118.4 vs 112.6 us, ~5%). The language
+different rows) measured 2.4x slower than the m-major kernel; the kernel at
+that point staged a [64 col x 32 row] tile in LDS and wrote each column's 32
+rows as one contiguous 64-byte store per warp, keeping both sides coalesced
+(probe: 118.4 vs 112.6 us, ~5%). The language
 layer now writes its geglu output k-major and projects down through
 `apxinf_hip_gemm_nt` (plain hipBLAS, op(B)=T, no recipe — the census put
 every Lt candidate slower). The action expert keeps the m-major path: its

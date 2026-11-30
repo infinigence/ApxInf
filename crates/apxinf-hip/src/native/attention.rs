@@ -48,13 +48,21 @@ use crate::runtime::HipContext;
 /// most convincingly when CK never ran.
 static DISPATCHES: [AtomicUsize; 3] = [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)];
 
-/// `(apxinf, CK, folded)` attention dispatch counts since [`reset_attention_counts`].
-pub fn attention_counts() -> (usize, usize, usize) {
+/// `(apxinf, CK)` attention dispatch counts since [`reset_attention_counts`].
+///
+/// The folded pair has its own accessor, [`folded_attention_count`]: a tuple
+/// is already at the end of its useful length, and a test that cares about
+/// the folded path names it rather than indexing position three.
+pub fn attention_counts() -> (usize, usize) {
     (
         DISPATCHES[0].load(Ordering::Relaxed),
         DISPATCHES[1].load(Ordering::Relaxed),
-        DISPATCHES[2].load(Ordering::Relaxed),
     )
+}
+
+/// Folded-pair attention dispatch count since [`reset_attention_counts`].
+pub fn folded_attention_count() -> usize {
+    DISPATCHES[2].load(Ordering::Relaxed)
 }
 
 pub fn reset_attention_counts() {
@@ -92,7 +100,10 @@ fn ck_enabled() -> bool {
             .as_str()
         {
             "apxinf" | "native" => false,
-            "" | "folded" | "auto" => true,
+            // `ck` is a documented value: CK serves, the folded pair is off
+            // (see `folded_enabled`), and there is nothing worth warning
+            // about.
+            "" | "folded" | "auto" | "ck" => true,
             other => {
                 eprintln!(
                     "apxinf-hip: APXINF_HIP_ATTENTION={other} is not folded or apxinf; using ck"
@@ -143,7 +154,7 @@ pub enum AttentionKernel {
     /// CK split-KV forward: keys split across `splits` workgroups per query
     /// tile, then combined. Needs [`attention_scratch_elements`] F32 scratch.
     CkSplitKv { splits: usize },
-    /// apxinf's folded flash-decoding pair (`kernels/action_attention.hip`):
+    /// apxinf's folded flash-decoding pair (`kernels/folded_attention.hip`):
     /// query heads sharing one KV head fold into rows, K/V is read ~once, and
     /// the split reduction lands in one combine kernel. Needs
     /// [`attention_scratch_elements`] F32 scratch. Serves pi05's action
@@ -172,7 +183,7 @@ const SPLITKV_SPLITS: usize = 4;
 ///
 /// `Folded` takes the small-GQA slice of that split-KV case — one batch, one
 /// KV head, few query rows — and runs the pair from
-/// `kernels/action_attention.hip` instead. That kernel is head-dim-256,
+/// `kernels/folded_attention.hip` instead. That kernel is head-dim-256,
 /// q-rows-a-multiple-of-8, wave32 specialized, so the gate stays narrow and
 /// everything outside it keeps the CK path.
 pub fn attention_kernel(arch: &str, geometry: &AttentionGeometry) -> AttentionKernel {
@@ -497,7 +508,7 @@ fn launch_native(
     })
 }
 
-/// apxinf's folded flash-decoding pair (`kernels/action_attention.hip`).
+/// apxinf's folded flash-decoding pair (`kernels/folded_attention.hip`).
 ///
 /// The geometry gate in [`attention_kernel`] guarantees everything the C entry
 /// validates; `scratch` missing is the one runtime gap, returned as `false`

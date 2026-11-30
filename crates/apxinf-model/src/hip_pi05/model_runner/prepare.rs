@@ -190,10 +190,13 @@ impl HipPi05Prepared {
                 native::upload(ctx, &patches, &self.patches)?;
             }
             VisionObservation::RgbU8 { bytes, .. } => {
-                let images = self
-                    .images
-                    .as_ref()
-                    .expect("an RGB plan holds an image buffer");
+                let images = self.images.as_ref().ok_or_else(|| {
+                    Error::Other(
+                        "π0.5 plan holds no image buffer for an RGB observation; \
+                         spec.matches and bind_inputs disagree"
+                            .into(),
+                    )
+                })?;
                 if bytes.len() != images.len() {
                     return Err(Error::Other(format!(
                         "π0.5 expected {} raw image bytes, got {}",
