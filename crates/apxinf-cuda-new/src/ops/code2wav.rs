@@ -150,7 +150,7 @@ pub fn add_bias_residual(
 }
 
 /// Elementwise clamp, one rounding.
-pub fn clamp_bf16(
+pub fn clamp(
     ctx: &CudaContext,
     input: &Tensor,
     output: &Tensor,
