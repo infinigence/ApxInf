@@ -353,21 +353,28 @@ impl StepWorkspace {
         })
     }
 
-    /// Rewrite the persistent token tensor from the host (synchronous 4-byte
-    /// H2D; called between graph replays / eager steps, never during capture).
-    pub(crate) fn set_token(&mut self, token: i32) -> Result<()> {
+    /// Rewrite the persistent token tensor from the host (4-byte H2D ordered
+    /// on the context stream; called between graph replays / eager steps,
+    /// never during capture).
+    ///
+    /// The upload must be ordered on the context stream, not the legacy
+    /// default stream: graph replay and the eager launches run on the
+    /// context's non-blocking stream, which a default-stream `cudaMemcpy`
+    /// does not synchronize with, so its DMA could still be in flight when
+    /// the step reads the token.
+    pub(crate) fn set_token(&mut self, ctx: &Context, token: i32) -> Result<()> {
         let buffer = CudaBuffer::from_tensor(&self.token).map_err(Error::Cuda)?;
         buffer
-            .copy_from_host(&token.to_le_bytes())
+            .copy_from_host_on(&token.to_le_bytes(), ctx.stream())
             .map_err(|e| Error::Other(format!("token upload: {e}")))?;
         Ok(())
     }
 
     /// Rewrite the persistent position tensor from the host (same contract).
-    pub(crate) fn set_position(&mut self, position: usize) -> Result<()> {
+    pub(crate) fn set_position(&mut self, ctx: &Context, position: usize) -> Result<()> {
         let buffer = CudaBuffer::from_tensor(&self.positions).map_err(Error::Cuda)?;
         buffer
-            .copy_from_host(&(position as i32).to_le_bytes())
+            .copy_from_host_on(&(position as i32).to_le_bytes(), ctx.stream())
             .map_err(|e| Error::Other(format!("position upload: {e}")))?;
         Ok(())
     }
@@ -491,9 +498,9 @@ impl PrefillWorkspace {
         })
     }
 
-    /// Host rewrite of the ids buffer (a synchronous H2D copy, called between
-    /// transcriptions only, never during capture).
-    pub(crate) fn set_ids(&mut self, ids: &[i32]) -> Result<()> {
+    /// Host rewrite of the ids buffer (H2D ordered on the context stream,
+    /// called between transcriptions only, never during capture).
+    pub(crate) fn set_ids(&mut self, ctx: &Context, ids: &[i32]) -> Result<()> {
         if ids.len() != self.tokens {
             return Err(Error::Other(format!(
                 "prefill ids len {} does not match workspace signature {}",
@@ -504,13 +511,14 @@ impl PrefillWorkspace {
         let bytes: Vec<u8> = ids.iter().flat_map(|v| v.to_le_bytes()).collect();
         let buffer = CudaBuffer::from_tensor(&self.ids).map_err(Error::Cuda)?;
         buffer
-            .copy_from_host(&bytes)
+            .copy_from_host_on(&bytes, ctx.stream())
             .map_err(|e| Error::Other(format!("prefill ids upload: {e}")))?;
         Ok(())
     }
 
-    /// Host rewrite of the positions buffer to `[kv_offset, kv_offset + tokens)`.
-    pub(crate) fn set_positions(&mut self, kv_offset: usize, tokens: usize) -> Result<()> {
+    /// Host rewrite of the positions buffer to `[kv_offset, kv_offset + tokens)`,
+    /// ordered on the context stream (see [`Self::set_ids`]).
+    pub(crate) fn set_positions(&mut self, ctx: &Context, kv_offset: usize, tokens: usize) -> Result<()> {
         if tokens != self.tokens {
             return Err(Error::Other(format!(
                 "prefill positions len {tokens} does not match workspace signature {}",
@@ -521,7 +529,7 @@ impl PrefillWorkspace {
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
         let buffer = CudaBuffer::from_tensor(&self.positions).map_err(Error::Cuda)?;
         buffer
-            .copy_from_host(&bytes)
+            .copy_from_host_on(&bytes, ctx.stream())
             .map_err(|e| Error::Other(format!("prefill positions upload: {e}")))?;
         Ok(())
     }
@@ -644,7 +652,7 @@ impl Decoder {
         ws: &mut PrefillWorkspace,
     ) -> Result<()> {
         let table = weights.get(ctx, "text.embed.w")?;
-        ws.set_ids(ids)?;
+        ws.set_ids(ctx, ids)?;
         ops::embedding_gather(ctx, &table, &ws.ids, &ws.hidden[0])
             .map_err(|e| Error::Other("embedding_gather: ".to_owned() + &e.to_string()))?;
         Ok(())
@@ -678,7 +686,7 @@ impl Decoder {
                 "kv cache overflow: {kv_len} rows exceed capacity {KV_CAPACITY}"
             )));
         }
-        ws.set_positions(kv_offset, tokens)?;
+        ws.set_positions(ctx, kv_offset, tokens)?;
         let mut cur = 0usize;
         for layer in 0..TXT_LAYERS {
             let p = format!("text.layers.{layer}");
