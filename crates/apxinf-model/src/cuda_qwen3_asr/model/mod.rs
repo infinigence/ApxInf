@@ -132,6 +132,11 @@ impl Qwen3AsrModel {
             ))
         })?;
         let samples = waveform.len();
+        if samples < HOP {
+            return Err(Error::Other(format!(
+                "waveform has {samples} samples; qwen3-asr needs at least {HOP} to fill one log-mel hop"
+            )));
+        }
         if samples > SAMPLES {
             return Err(Error::Other(format!(
                 "waveform has {samples} samples; qwen3-asr accepts at most {SAMPLES} (30 s at 16 kHz)"

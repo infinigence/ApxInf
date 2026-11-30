@@ -6,11 +6,8 @@
 
 #include <climits>
 #include <cstdint>
-#include <map>
 #include <memory>
-#include <mutex>
 #include <string>
-#include <vector>
 
 namespace {
 
@@ -187,11 +184,7 @@ bool fast_geometry_eligible(const apxinf_conv2d_spec_t& spec) {
  *   column-major matrix it is [K, rows] with ld = K, used with opB = N.
  *
  *   C = D = the output binding (column-major [Cout, rows], ld = Cout) with
- *   beta = 0; C is never read.
- *
- * Pointer alignment is not re-checked here: valid_alignment already
- * guarantees power-of-two alignment up to 256 bytes for every binding, and
- * the layouts' leading dimensions are element counts fixed by the geometry. */
+ *   beta = 0; C is never read. */
 struct LtConvPlan {
   cublasLtMatmulDesc_t matmul_desc = nullptr;
   cublasLtMatrixLayout_t a_layout = nullptr;  // weight, column-major [K, Cout]
@@ -231,6 +224,12 @@ struct LtConvPlan {
     has_algo = false;
   }
 };
+
+uint32_t lt_pointer_alignment(const void* pointer) {
+  const auto address = reinterpret_cast<uintptr_t>(pointer);
+  const uintptr_t low_bit = address & (uintptr_t{0} - address);
+  return low_bit < 256 ? static_cast<uint32_t>(low_bit) : 256U;
+}
 
 /* Builds the cuBLASLt plan into *plan. Any failure (allocation, descriptor
  * creation, heuristic) releases the partially built plan and returns false
@@ -295,6 +294,24 @@ bool try_build_lt_plan(const apxinf_conv2d_spec_t& spec,
       cublasLtMatmulPreferenceDestroy(preference);
       check_cublas(status);
     }
+    const cublasLtMatmulPreferenceAttributes_t alignment_attrs[] = {
+        CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES,
+        CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES,
+        CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES,
+        CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES};
+    const uint32_t output_alignment = lt_pointer_alignment(bindings.output);
+    const uint32_t alignment[] = {lt_pointer_alignment(bindings.weight),
+                                  lt_pointer_alignment(plan->im2col_buffer),
+                                  output_alignment, output_alignment};
+    for (int index = 0; index < 4; ++index) {
+      status = cublasLtMatmulPreferenceSetAttribute(
+          preference, alignment_attrs[index], &alignment[index],
+          sizeof(alignment[index]));
+      if (status != CUBLAS_STATUS_SUCCESS) {
+        cublasLtMatmulPreferenceDestroy(preference);
+        check_cublas(status);
+      }
+    }
     cublasLtMatmulHeuristicResult_t candidates[8]{};
     int candidate_count = 0;
     status = cublasLtMatmulAlgoGetHeuristic(
@@ -327,8 +344,7 @@ bool try_build_lt_plan(const apxinf_conv2d_spec_t& spec,
 /* Runs one fast-path convolution: im2col into the plan's buffer, then the
  * cuBLASLt GEMM with an optional fused bias epilogue. Both input and output
  * data are re-read on every call; only buffer pointers and the plan are
- * baked in. The bias pointer is refreshed from the bindings before the GEMM
- * so the same helper serves the prepared and direct paths. */
+ * baked in. */
 void run_lt_conv(LtConvPlan& plan, cublasLtHandle_t handle,
                  const apxinf_conv2d_spec_t& spec,
                  const apxinf_conv2d_bindings_t& bindings) {
@@ -354,12 +370,6 @@ void run_lt_conv(LtConvPlan& plan, cublasLtHandle_t handle,
   }
   check_cuda(im2col_status);
 
-  if (plan.with_bias) {
-    const void* bias_pointer = bindings.bias;
-    check_cublas(cublasLtMatmulDescSetAttribute(
-        plan.matmul_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias_pointer,
-        sizeof(bias_pointer)));
-  }
   const float alpha = 1.0F;
   const float beta = 0.0F;
   check_cublas(cublasLtMatmul(handle, plan.matmul_desc, &alpha, bindings.weight,
@@ -403,103 +413,6 @@ cudaError_t launch(const apxinf_conv2d_spec_t& spec,
   }
 }
 
-/* ---- Per-device plan cache for the direct (unprepared) launch path ----
- *
- * The direct launch entry point used to be allocation-free including under
- * stream capture. The first fast-path invocation for a new geometry now
- * allocates static scratch (im2col buffer + cuBLASLt workspace) and creates
- * descriptors, neither of which may happen while capturing. qwen3_asr does
- * not use stream capture, so the static buffers are warmed on a normal
- * stream by the first call; if a capture is already active and the plan is
- * not ready yet, we fall back to the naive kernel. Buffers are grow-only:
- * entries are never freed or shrunk, so once warmed every call is again
- * allocation-free. The cache itself is deliberately leaked at process exit
- * to avoid destroying cuBLASLt state during CUDA context teardown. */
-bool same_lt_geometry(const apxinf_conv2d_spec_t& a,
-                      const apxinf_conv2d_spec_t& b) {
-  return a.dtype == b.dtype && a.has_bias == b.has_bias &&
-         a.batch == b.batch && a.in_h == b.in_h && a.in_w == b.in_w &&
-         a.in_channels == b.in_channels &&
-         a.out_channels == b.out_channels &&
-         a.kernel_h == b.kernel_h && a.kernel_w == b.kernel_w &&
-         a.stride_h == b.stride_h && a.stride_w == b.stride_w &&
-         a.pad_h == b.pad_h && a.pad_w == b.pad_w &&
-         a.out_h == b.out_h && a.out_w == b.out_w;
-}
-
-struct LtCacheEntry {
-  apxinf_conv2d_spec_t geometry{};
-  LtConvPlan plan;
-  bool usable = false;
-};
-
-struct LtDeviceCache {
-  cublasLtHandle_t handle = nullptr;
-  std::vector<std::unique_ptr<LtCacheEntry>> entries;
-};
-
-std::mutex& lt_cache_mutex() {
-  static std::mutex mutex;
-  return mutex;
-}
-
-std::map<int, LtDeviceCache>& lt_device_caches() {
-  static auto* caches = new std::map<int, LtDeviceCache>();
-  return *caches;
-}
-
-LtCacheEntry* find_lt_entry(LtDeviceCache& cache,
-                            const apxinf_conv2d_spec_t& spec) {
-  for (const auto& entry : cache.entries) {
-    if (same_lt_geometry(entry->geometry, spec)) return entry.get();
-  }
-  return nullptr;
-}
-
-/* Attempts the fast path for the unprepared launch entry point. Returns
- * true when the convolution was enqueued via im2col + cuBLASLt; false when
- * the caller should run the naive kernel (gate rejected, capture with an
- * unready plan, or a build failure recorded earlier). Launch-time errors
- * inside the fast path propagate as exceptions. */
-bool try_direct_fast(int device, const apxinf_conv2d_spec_t& spec,
-                     const apxinf_conv2d_bindings_t& bindings) {
-  if (!fast_geometry_eligible(spec)) return false;
-  const auto stream = static_cast<cudaStream_t>(bindings.stream);
-  cudaStreamCaptureStatus capture_status{};
-  // A failed capture query (e.g. the legacy stream during someone else's
-  // capture) is treated conservatively as "not fast-path eligible".
-  if (cudaStreamIsCapturing(stream, &capture_status) != cudaSuccess) {
-    return false;
-  }
-  const bool capturing = capture_status != cudaStreamCaptureStatusNone;
-
-  std::lock_guard<std::mutex> guard(lt_cache_mutex());
-  LtDeviceCache& cache = lt_device_caches()[device];
-  LtCacheEntry* entry = find_lt_entry(cache, spec);
-  if (entry == nullptr) {
-    if (capturing) return false;
-    auto fresh = std::make_unique<LtCacheEntry>();
-    fresh->geometry = spec;
-    if (cache.handle == nullptr &&
-        cublasLtCreate(&cache.handle) != CUBLAS_STATUS_SUCCESS) {
-      cache.handle = nullptr;
-      // Record the geometry as unusable so the failure is not retried on
-      // every call.
-      cache.entries.push_back(std::move(fresh));
-      return false;
-    }
-    fresh->usable = try_build_lt_plan(spec, bindings, cache.handle,
-                                      &fresh->plan);
-    entry = fresh.get();
-    cache.entries.push_back(std::move(fresh));
-    if (!entry->usable) return false;
-  } else if (!entry->usable) {
-    return false;
-  }
-  run_lt_conv(entry->plan, cache.handle, spec, bindings);
-  return true;
-}
-
 }  // namespace
 
 extern "C" apxinf_status_t apxinf_conv2d_launch(
@@ -512,7 +425,7 @@ extern "C" apxinf_status_t apxinf_conv2d_launch(
     validate_spec(*spec);
     validate_bindings(*spec, *bindings);
     apxinf::framework::check_cuda(cudaSetDevice(runtime->device));
-    if (try_direct_fast(runtime->device, *spec, *bindings)) return;
+    // The direct ABI enqueues without owning scratch or a graph lifetime.
     apxinf::framework::check_cuda(launch(*spec, *bindings));
   });
 }

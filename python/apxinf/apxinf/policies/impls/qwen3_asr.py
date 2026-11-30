@@ -132,7 +132,7 @@ class Qwen3AsrPolicy:
         # The runtime builds the full prompt (chat template + audio pads +
         # language suffix) internally; no prefix is passed here.
         result = self.model_runner.transcribe(
-            values, language=language, task="transcribe",
+            np.ascontiguousarray(values), language=language, task="transcribe",
             max_new_tokens=int(max_new_tokens),
         )
         token_ids = [int(token) for token in result["token_ids"]]
