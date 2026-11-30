@@ -1049,6 +1049,40 @@ fn pointwise_operators_match_the_reference() {
     assert_close(&host(&ctx, &out), &want, BF16_TOL, "euler_update");
 }
 
+/// The k-major pair's whole contract is "same values, different layout":
+/// `geglu_transposed` + `gemm_nt` must agree with `geglu` + `gemm` at every
+/// row count. The set below includes the tail row blocks whose `r_valid` is
+/// in 33..63 -- the half of a 64-row tile that a single-`lane` write-back
+/// misses -- and one block-aligned and one padded-stride case around them.
+#[test]
+fn geglu_transposed_with_gemm_nt_matches_the_m_major_pair() {
+    let ctx = ctx();
+    let arena = arena(&ctx);
+    let (inner, n) = (256, 128);
+    for rows in [31usize, 33, 40, 64, 522, 550] {
+        let (gate_up, _) = input(&ctx, &[rows, 2 * inner], rows as u64, 3.0);
+        let (weight, _) = input(&ctx, &[inner, n], 9000 + rows as u64, 1.0);
+
+        let activated = arena.tensor(vec![rows, inner], DType::BF16).unwrap();
+        native::geglu(&ctx, &gate_up, &activated).unwrap();
+        let want = arena.tensor(vec![rows, n], DType::BF16).unwrap();
+        native::gemm(&ctx, &activated, &weight, &want).unwrap();
+
+        let stride = rows.next_multiple_of(16);
+        let activated_t = arena.tensor(vec![inner, stride], DType::BF16).unwrap();
+        native::geglu_transposed(&ctx, &gate_up, &activated_t).unwrap();
+        let got = arena.tensor(vec![rows, n], DType::BF16).unwrap();
+        native::gemm_nt(&ctx, &activated_t, &weight, &got).unwrap();
+
+        assert_close(
+            &host(&ctx, &got),
+            &host(&ctx, &want),
+            ACCUMULATE_TOL,
+            &format!("geglu_transposed + gemm_nt, rows = {rows}"),
+        );
+    }
+}
+
 #[test]
 fn embedding_scales_rows_by_sqrt_width_and_zeroes_unknown_ids() {
     let ctx = ctx();
