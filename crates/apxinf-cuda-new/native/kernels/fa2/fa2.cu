@@ -132,6 +132,13 @@ int fa2(
               q, k, v, output, softmax_lse, batch, query_tokens,
               key_tokens, query_heads, kv_heads, head_dim, softmax_scale);
   params.is_causal = false;
+  if constexpr (std::is_same<Element, cutlass::bfloat16_t>::value) {
+    if (head_dim == 64 && query_heads == 16 && kv_heads == 16 &&
+        query_tokens == 256 && key_tokens == 256 && (batch == 1 || batch == 2)) {
+      FLASH_NAMESPACE::run_mha_fwd_<Element, 64, false>(params, stream);
+      return static_cast<int>(cudaSuccess);
+    }
+  }
   if (head_dim <= 96) {
     FLASH_NAMESPACE::run_mha_fwd_<Element, 96, false>(params, stream);
   } else if (head_dim <= 128) {
