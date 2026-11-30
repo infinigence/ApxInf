@@ -499,6 +499,25 @@ Note: `key_tokens` is a scalar argument and **gets frozen into a captured graph*
 path meant for CUDA Graph should use `kv_cache_attention + with_decode_meta` instead
 (design doc §5.6). Availability: §6 `FA2_DECODE`.
 
+### 4.9 `ops::` L2 weight prefetch side branch (`prefetch.rs`)
+
+```rust
+ops::l2_prefetch(ctx, &[&Tensor]) -> Result<L2PrefetchTicket>  // at most L2_PREFETCH_MAX_REGIONS tensors
+ops::l2_prefetch_wait(ctx, ticket) -> Result<()>   // context stream waits for one fork (last 64 forks)
+ops::l2_prefetch_join(ctx) -> Result<()>           // context stream waits for every fork
+```
+
+A fork records the context stream and, once the work enqueued so far completes, reads the
+tensors' bytes into L2 on a per-device side stream (one 32-bit load per 32-byte sector:
+the prefetch hint instructions leave almost nothing resident on Thor). The context stream does
+not wait for side work until `l2_prefetch_join`; a graph capture must join every fork before
+it ends. The branch only reads, so it changes timing and never results. Side kernels share SMs
+with the main chain: few large CTAs (default 2 × 1024 threads; `APXINF_L2PF_CTAS`,
+`APXINF_L2PF_THREADS`) interfere least. PI0.5 FP8 streams the action-expert GEMM weights (plus the layer's prefix K/V and
+modulation) three GEMMs ahead, forking at the QKV and gate/up GEMMs of each layer, letting each
+GEMM wait for its own prefetch and continuing across denoise steps; it joins after the last step
+(`APXINF_PI05_L2PF_LEAD` / `_SLOTS` / `_WAIT` / `_EXTRAS` for experiments, `LEAD=0` disables).
+
 ---
 
 ## 5. Sessions and Graph Capture

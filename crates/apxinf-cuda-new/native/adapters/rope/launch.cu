@@ -407,6 +407,16 @@ cudaError_t launch_split(const apxinf_rope_spec_t& spec,
 
   switch (spec.semantic) {
     case APXINF_ROPE_SEMANTIC_SPLIT_QKV_ROPE: {
+      // Prefill-sized calls are bound by the launch rate of tiny per-head
+      // blocks; give each block a whole token instead.
+      if (tokens >= 128) {
+        kernels::split_qkv_rope_token<T>
+            <<<tokens, rope_threads(head_dim), 0, stream>>>(
+                qkv, bias, q, kv_k, kv_v, tokens, q_heads, kv_heads, head_dim,
+                bindings.theta, bindings.position_offset,
+                bindings.kv_output_offset);
+        break;
+      }
       const dim3 grid(static_cast<unsigned>(tokens),
                       static_cast<unsigned>(q_heads + 2 * kv_heads));
       kernels::split_qkv_rope<T><<<grid, rope_threads(head_dim), 0, stream>>>(
