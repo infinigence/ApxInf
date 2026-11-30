@@ -671,11 +671,14 @@ extern "C" int apxinf_hip_native_geglu_transposed(const void* gate_up, void* yt,
   if (rows > (1 << 30)) return kInvalidArgument;
   // The tiled kernel's contracts: `inner % 128 == 0` for whole column tiles,
   // `stride % 16 == 0 && stride >= rows` for the 32-B-aligned strips,
-  // `rows <= 4096` for the int row arithmetic, and 16-byte alignment for the
-  // uint4 loads. Every geglu width in π0.5 is a multiple of 128 (language
-  // 16384), so the m-major kernel stays the general fallback.
+  // `rows <= (1 << 30)` (the guard above) to keep the tile and grid
+  // arithmetic inside the kernel's integer types, and 16-byte alignment for
+  // the uint4 loads and the row-pair stores. Every geglu width in π0.5 is a
+  // multiple of 128 (language 16384), so the m-major kernel stays the general
+  // fallback.
   if (inner % 128 != 0 || stride % 16 != 0 || stride < rows ||
-      (reinterpret_cast<uintptr_t>(gate_up) & 15u) != 0) {
+      (reinterpret_cast<uintptr_t>(gate_up) & 15u) != 0 ||
+      (reinterpret_cast<uintptr_t>(yt) & 15u) != 0) {
     return kInvalidArgument;
   }
   const int64_t tiles = ((rows + 63) / 64) * (inner / 128);

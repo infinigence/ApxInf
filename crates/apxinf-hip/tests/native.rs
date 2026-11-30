@@ -559,7 +559,7 @@ fn folded_attention_serves_the_action_geometry_and_matches_the_apxinf_kernel() {
         )
         .unwrap();
     native::attention(&ctx, &q, &k, &v, &geometry, kernel, Some(&scratch), &out).unwrap();
-    let served = native::attention_counts().2;
+    let served = native::folded_attention_count();
     assert_eq!(
         served, 1,
         "the folded pair must serve the action geometry; a silent fallback is a routing bug"

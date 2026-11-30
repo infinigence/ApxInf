@@ -184,6 +184,14 @@ pub fn geglu_transposed(ctx: &HipContext, gate_up: &Tensor, out_t: &Tensor) -> R
         });
     }
     let (pg, py) = (bf16_ptr(ctx, gate_up)?, bf16_ptr(ctx, out_t)?);
+    // The tiled kernel has no scalar fallback, so a misaligned operand is a
+    // contract violation rather than a slow path: report it here instead of
+    // letting the launch fail with a backend status code.
+    if (pg as usize) % 16 != 0 || (py as usize) % 16 != 0 {
+        return Err(Error::Contract(
+            "geglu_transposed requires 16-byte-aligned gate_up and out_t",
+        ));
+    }
     check("geglu_transposed", unsafe {
         ffi::apxinf_hip_native_geglu_transposed(
             pg,
