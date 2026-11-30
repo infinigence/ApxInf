@@ -220,7 +220,8 @@ __global__ void geglu_vec_transposed_kernel(const bf16* gate_up, bf16* yt, int64
     // store instructions writes one column's 64 rows -- lanes = consecutive
     // ROW PAIRS packed into uint32, 128 B contiguous, starting at a 32-B
     // aligned strip head. Threads in the tail row block (rows not a
-    // multiple of 64) fall back to scalar row stores.
+    // multiple of 64) fall back to scalar row stores, two 32-row passes so
+    // the second half of a block (r_valid > 32) is stored too.
     const int w = (int)(threadIdx.x >> 5);
     const int lane = (int)(threadIdx.x & 31);
     const bool full = (r_valid == kTileRows) && ((r0 + kTileRows) <= rows);
@@ -235,11 +236,18 @@ __global__ void geglu_vec_transposed_kernel(const bf16* gate_up, bf16* yt, int64
         *dst = lo | (hi << 16);
       }
     } else {
+      // `lane` alone spans rows 0..31 only: a tail block with
+      // 32 < r_valid < 64 would otherwise leave rows 32..r_valid-1 unstored,
+      // and the k-major consumer reads whatever the arena held there.
 #pragma unroll
-      for (int j = 0; j < 16; ++j) {
-        const int col = c0 + w * 16 + j;
-        const bf16 v = tile[w * 16 + j][lane];
-        if (lane < r_valid) yt[(int64_t)col * stride + r0 + lane] = v;
+      for (int pass = 0; pass < 2; ++pass) {
+        const int r = lane + 32 * pass;
+        if (r >= r_valid) break;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+          const int col = c0 + w * 16 + j;
+          yt[(int64_t)col * stride + r0 + r] = tile[w * 16 + j][r];
+        }
       }
     }
     __syncthreads();
