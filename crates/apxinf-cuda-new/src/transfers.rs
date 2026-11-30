@@ -21,9 +21,8 @@ pub fn to_cuda(tensor: &Tensor, device_id: usize) -> Result<Tensor> {
 
 /// Transfer a CPU tensor to the context device on the context stream.
 ///
-/// Unlike [`to_cuda`] the copy is enqueued asynchronously, so the transfer
-/// overlaps earlier work on the same stream; the source is pageable host
-/// memory, and CUDA stages it before the call returns.
+/// The copy completes on the context stream before this function returns,
+/// so the caller can immediately drop or reuse the host tensor.
 pub fn to_cuda_on(ctx: &crate::CudaContext, tensor: &Tensor) -> Result<Tensor> {
     if tensor.device() != Device::Cpu {
         return Err(Error::Other("tensor is already on GPU".into()));
@@ -33,16 +32,9 @@ pub fn to_cuda_on(ctx: &crate::CudaContext, tensor: &Tensor) -> Result<Tensor> {
         .as_cpu()
         .ok_or_else(|| Error::Other("expected CPU storage".into()))?;
     let buffer = CudaBuffer::alloc(bytes.len(), ctx.device_id()).map_err(Error::Cuda)?;
-    unsafe {
-        ffi::check_cuda(ffi::cudaMemcpyAsync(
-            buffer.ptr(),
-            bytes.as_ptr().cast(),
-            bytes.len(),
-            ffi::cudaMemcpyKind::cudaMemcpyHostToDevice,
-            ctx.stream().handle(),
-        ))
+    buffer
+        .copy_from_host_on(bytes, ctx.stream())
         .map_err(Error::Cuda)?;
-    }
     Ok(buffer.into_tensor(tensor.shape().clone(), tensor.dtype()))
 }
 

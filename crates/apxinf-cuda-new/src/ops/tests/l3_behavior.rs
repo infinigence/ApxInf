@@ -3409,4 +3409,133 @@ fn whisper_frames_matches_host_reflection_and_rejects_overflowing_geometry() {
     .unwrap_err();
     let message = format!("{error}");
     assert!(message.contains("padded signal"), "{message}");
+
+    let error = frames(
+        &ctx,
+        &waveform_tensor,
+        &hann_tensor,
+        &mut out,
+        usize::MAX,
+        hop,
+        pad,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("geometry"), "{error}");
+}
+
+#[test]
+fn whisper_power_rejects_short_backing_storage() {
+    use apxinf_core::Tensor;
+
+    let ctx = CudaContext::new(0).unwrap();
+    let input = f32_tensor(0, vec![32], &[1.0; 32]);
+    let short = zeros_tensor(0, vec![1], DType::F32);
+    let mut out = Tensor::from_raw_parts(
+        Shape::new(vec![32]),
+        DType::F32,
+        short.device(),
+        short.storage().clone(),
+    );
+    let error = whisper_frontend::power(&ctx, &input, &input, &mut out).unwrap_err();
+    assert!(error.to_string().contains("power storage"), "{error}");
+}
+
+#[test]
+fn qk_norm_and_cache_append_use_the_context_device() {
+    use crate::ffi;
+
+    let ctx = CudaContext::new(0).unwrap();
+    let input = tensor(0, vec![1, 4], &[1.0; 4]);
+    let weight = tensor(0, vec![4], &[1.0; 4]);
+    let mut out = zeros_tensor(0, vec![1, 4], DType::BF16);
+    let position = zeros_tensor(0, vec![1], DType::I32);
+    let cache = zeros_tensor(0, vec![2, 4], DType::BF16);
+    let mut count = 0;
+    unsafe { ffi::check_cuda(ffi::cudaGetDeviceCount(&mut count)).unwrap() };
+    let caller_device = i32::from(count > 1);
+    unsafe { ffi::check_cuda(ffi::cudaSetDevice(caller_device)).unwrap() };
+
+    qk_norm_rope(
+        &ctx, &input, &weight, &mut out, &position, 1, 4, 4, 10_000.0, 0.0,
+    )
+    .unwrap();
+    cache_append_row(&ctx, &out, &cache, &position).unwrap();
+    let mut current = -1;
+    unsafe { ffi::check_cuda(ffi::cudaGetDevice(&mut current)).unwrap() };
+    assert_eq!(current, caller_device);
+    ctx.synchronize().unwrap();
+    unsafe { ffi::check_cuda(ffi::cudaSetDevice(0)).unwrap() };
+    assert_eq!(values(&cache), [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+}
+
+#[test]
+fn conv2d_direct_graphs_keep_their_streams_independent() {
+    use crate::ffi::abi::{conv2d as abi, status};
+    use conv2d::contracts::normalize;
+
+    let left = CudaContext::new(0).unwrap();
+    let right = CudaContext::new(0).unwrap();
+    let shape = vec![1, 64, 64, 8];
+    let count = shape.iter().product::<usize>();
+    let left_input = f32_tensor(0, shape.clone(), &vec![1.0; count]);
+    let right_input = f32_tensor(0, shape.clone(), &vec![2.0; count]);
+    let weight = f32_tensor(0, vec![8, 8, 1, 1], &[1.0; 64]);
+    let mut left_out = zeros_tensor(0, shape.clone(), DType::F32);
+    let mut right_out = zeros_tensor(0, shape, DType::F32);
+    let left_args = normalize(&left, Conv2dArgs::new(&left_input, &weight, &mut left_out)).unwrap();
+    let right_args = normalize(
+        &right,
+        Conv2dArgs::new(&right_input, &weight, &mut right_out),
+    )
+    .unwrap();
+    let left_launch = || unsafe {
+        status::check(abi::apxinf_conv2d_launch(
+            left.runtime(),
+            &left_args.spec,
+            &left_args.bindings,
+        ))
+    };
+    let right_launch = || unsafe {
+        status::check(abi::apxinf_conv2d_launch(
+            right.runtime(),
+            &right_args.spec,
+            &right_args.bindings,
+        ))
+    };
+    left_launch().unwrap();
+    left.synchronize().unwrap();
+    let left_graph = crate::capture(&left, left_launch).unwrap();
+    let right_graph = crate::capture(&right, right_launch).unwrap();
+    for _ in 0..16 {
+        left_graph.replay().unwrap();
+        right_graph.replay().unwrap();
+        left.synchronize().unwrap();
+        right.synchronize().unwrap();
+        assert!(f32_values(&left_out).iter().all(|value| *value == 8.0));
+        assert!(f32_values(&right_out).iter().all(|value| *value == 16.0));
+    }
+}
+
+#[test]
+fn conv2d_prepared_accepts_naturally_aligned_buffer_views() {
+    use std::mem::size_of;
+
+    let ctx = CudaContext::new(0).unwrap();
+    let shape = Shape::new(vec![1, 8, 8, 16]);
+    let bytes = shape.numel() * size_of::<f32>();
+    let input = f32_tensor(0, vec![1, 8, 8, 16], &[1.0; 1024]);
+    let weight = crate::CudaBuffer::from_tensor(&f32_tensor(0, vec![257], &[1.0; 257]))
+        .unwrap()
+        .view(size_of::<f32>(), 256 * size_of::<f32>())
+        .unwrap()
+        .as_tensor(Shape::new(vec![16, 16, 1, 1]), DType::F32)
+        .unwrap();
+    let mut out = crate::CudaBuffer::alloc(bytes + size_of::<f32>(), 0)
+        .unwrap()
+        .view(size_of::<f32>(), bytes)
+        .unwrap()
+        .as_tensor(shape, DType::F32)
+        .unwrap();
+    conv2d::conv2d(&ctx, Conv2dArgs::new(&input, &weight, &mut out)).unwrap();
+    assert!(f32_values(&out).iter().all(|value| *value == 16.0));
 }
