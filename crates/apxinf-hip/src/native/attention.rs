@@ -415,12 +415,157 @@ fn attention_with_provider(
 /// kernel's per-block key chunk.
 pub fn act_cross_scratch_elements(rows: usize, heads: usize, keys: usize) -> usize {
     let chunks = (keys + 31) / 32;
-    chunks * heads * rows * (2 * 128 + 2)
+    chunks * heads * rows * (2 * 128 + 2) + heads
+}
+
+pub fn act_cross_reset_counters(
+    ctx: &HipContext,
+    scratch: &Tensor,
+    rows: usize,
+    heads: usize,
+    keys: usize,
+) -> Result<()> {
+    let need = act_cross_scratch_elements(rows, heads, keys);
+    if scratch.numel() < need {
+        return Err(Error::ShapeMismatch {
+            expected: format!("at least {need} F32 scratch elements"),
+            got: format!("{}", scratch.shape()),
+        });
+    }
+    let ptr = ctx.ptr(scratch)?;
+    check("act_cross_reset_counters", unsafe {
+            ffi::apxinf_hip_native_act_cross_reset_counters(
+                ptr,
+                i32::try_from(rows).map_err(|_| Error::Contract("rows out of i32".into()))?,
+                i32::try_from(keys).map_err(|_| Error::Contract("keys out of i32".into()))?,
+                i32::try_from(heads).map_err(|_| Error::Contract("heads out of i32".into()))?,
+                ctx.stream(),
+            )
+        })
+}
+
+pub fn act_cross_attention_single(
+    ctx: &HipContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    heads: usize,
+    head_dim: usize,
+    eps: f32,
+    scratch: &Tensor,
+    out: &Tensor,
+) -> Result<()> {
+    static CK_FORCED: OnceLock<bool> = OnceLock::new();
+    if *CK_FORCED.get_or_init(|| {
+        std::env::var("APXINF_HIP_ACT_CROSS")
+            .map(|v| v.trim().eq_ignore_ascii_case("ck"))
+            .unwrap_or(false)
+    }) {
+        return Err(Error::Contract(
+            "apxinf-hip act_cross_attention_single: forced to CK by APXINF_HIP_ACT_CROSS=ck",
+        ));
+    }
+    let rows = q.shape().dims()[0];
+    let keys = k.shape().dims()[0];
+    let width = heads * head_dim;
+    if q.shape().dims()[1] != width
+        || k.shape().dims()[1] != width
+        || v.shape().dims()[1] != width
+        || v.shape().dims()[0] != keys
+        || out.shape().dims() != &[rows, width]
+    {
+        return Err(Error::ShapeMismatch {
+            expected: format!("q/k/v/out of width {width}, k/v of {keys} rows"),
+            got: format!(
+                "q {} / k {} / v {} / out {}",
+                q.shape(),
+                k.shape(),
+                v.shape(),
+                out.shape()
+            ),
+        });
+    }
+    if rows > 16 || head_dim > 96 || head_dim % 2 != 0 || (head_dim != 96 && head_dim != 64) {
+        return Err(Error::Contract(
+            "apxinf-hip act_cross_attention_single: geometry outside the small-rows contract",
+        ));
+    }
+    let need = act_cross_scratch_elements(rows, heads, keys);
+    if scratch.numel() < need {
+        return Err(Error::ShapeMismatch {
+            expected: format!("at least {need} F32 scratch elements"),
+            got: format!("{}", scratch.shape()),
+        });
+    }
+    check("act_cross_attention_single", unsafe {
+            ffi::apxinf_hip_native_act_cross_attention_single(
+                ctx.ptr(q)?,
+                ctx.ptr(k)?,
+                ctx.ptr(v)?,
+                ctx.ptr(out)?,
+                ctx.ptr(scratch)?,
+                i32::try_from(rows).map_err(|_| Error::Contract("rows out of i32".into()))?,
+                i32::try_from(keys).map_err(|_| Error::Contract("keys out of i32".into()))?,
+                i32::try_from(heads).map_err(|_| Error::Contract("heads out of i32".into()))?,
+                i32::try_from(head_dim).map_err(|_| Error::Contract("head_dim out of i32".into()))?,
+                i64::try_from(width).map_err(|_| Error::Contract("q_stride out of i64".into()))?,
+                i64::try_from(width).map_err(|_| Error::Contract("kv_stride out of i64".into()))?,
+                eps,
+                ctx.stream(),
+            )
+        })
+}
+
+pub fn act_self_attention_mrope(
+    ctx: &HipContext,
+    qkv: &Tensor,
+    table: &Tensor,
+    heads: usize,
+    head_dim: usize,
+    eps: f32,
+    out: &Tensor,
+) -> Result<()> {
+    static CK_FORCED: OnceLock<bool> = OnceLock::new();
+    if *CK_FORCED.get_or_init(|| {
+        std::env::var("APXINF_HIP_ACT_SELF")
+            .map(|v| v.trim().eq_ignore_ascii_case("ck"))
+            .unwrap_or(false)
+    }) {
+        return Err(Error::Contract(
+            "apxinf-hip act_self_attention_mrope: forced to CK by APXINF_HIP_ACT_SELF=ck",
+        ));
+    }
+    let rows = qkv.shape().dims()[0];
+    let qkv_stride = qkv.shape().dims()[1];
+    let width = heads * head_dim;
+    if rows != 10 || head_dim != 96 || qkv_stride < 3 * width || out.shape().dims() != &[rows, width] {
+        return Err(Error::Contract(
+            "apxinf-hip act_self_attention_mrope: geometry outside (10, 96) fast contract",
+        ));
+    }
+    check("act_self_attention_mrope", unsafe {
+            ffi::apxinf_hip_native_act_self_attention_mrope(
+                ctx.ptr(qkv)?,
+                ctx.ptr(table)?,
+                ctx.ptr(out)?,
+                i32::try_from(rows).map_err(|_| Error::Contract("rows out of i32".into()))?,
+                i32::try_from(heads).map_err(|_| Error::Contract("heads out of i32".into()))?,
+                i32::try_from(head_dim).map_err(|_| Error::Contract("head_dim out of i32".into()))?,
+                i64::try_from(qkv_stride).map_err(|_| Error::Contract("qkv_stride out of i64".into()))?,
+                eps,
+                ctx.stream(),
+            )
+        })
 }
 
 /// `out = softmax(q k^T / sqrt(dim)) v`, the act cross pair. See
 /// [`act_cross_scratch_elements`] for `scratch`'s size; the caller owns it
 /// (an arena tensor, capture-stable across a plan).
+///
+/// `q` is the query *projection's* output: the kernel applies the per-head
+/// RMS (`eps`) on the way in, folding the standalone norm launch the
+/// sequence used to run. Shapes and the S^T precision follow the separate
+/// path (the normalized value is rounded to BF16 before it is dotted).
 pub fn act_cross_attention(
     ctx: &HipContext,
     q: &Tensor,
@@ -428,6 +573,7 @@ pub fn act_cross_attention(
     v: &Tensor,
     heads: usize,
     head_dim: usize,
+    eps: f32,
     scratch: &Tensor,
     out: &Tensor,
 ) -> Result<()> {
@@ -493,6 +639,7 @@ pub fn act_cross_attention(
             int(head_dim)?,
             long(width)?,
             long(width)?,
+            eps,
             ctx.stream(),
         )
     })
@@ -789,6 +936,72 @@ pub fn attention_image_bias(
 /// softmax entirely, rather than scoring zero and still taking weight.
 /// MolmoAct2's pooling attention needs this for the patches a 2x2 window
 /// leaves out at the edge of a 27-wide patch grid.
+#[allow(clippy::too_many_arguments)]
+pub fn pooling_attention_biased(
+    ctx: &HipContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    q_bias: Option<&Tensor>,
+    k_bias: Option<&Tensor>,
+    v_bias: Option<&Tensor>,
+    geometry: &AttentionGeometry,
+    valid_key: Option<&crate::native::HipDeviceBytes>,
+    out: &Tensor,
+) -> Result<()> {
+    let bound = validate_and_bind(ctx, q, k, v, geometry, out)?;
+    if let Some(bitmap) = valid_key {
+        let needed = geometry.batch * geometry.kv_tokens;
+        if bitmap.len() < needed {
+            return Err(Error::DataLengthMismatch {
+                expected: needed,
+                got: bitmap.len(),
+            });
+        }
+    }
+    if geometry.q_tokens != 1 || geometry.head_dim != 72 || geometry.kv_tokens == 0 || geometry.kv_tokens > 4 {
+        return Err(Error::Contract(
+            "pooling_attention_biased requires q_tokens=1, head_dim=72, kv_tokens in 1..=4",
+        ));
+    }
+    let qb_ptr = match q_bias {
+        Some(b) => bf16_ptr(ctx, b)?.cast_const(),
+        None => std::ptr::null(),
+    };
+    let kb_ptr = match k_bias {
+        Some(b) => bf16_ptr(ctx, b)?.cast_const(),
+        None => std::ptr::null(),
+    };
+    let vb_ptr = match v_bias {
+        Some(b) => bf16_ptr(ctx, b)?.cast_const(),
+        None => std::ptr::null(),
+    };
+    let scale = 1.0f32 / (geometry.head_dim as f32).sqrt();
+    check("pooling_attention_biased", unsafe {
+        ffi::apxinf_hip_native_pooling_attention_biased(
+            bound.q,
+            bound.k,
+            bound.v,
+            qb_ptr,
+            kb_ptr,
+            vb_ptr,
+            bound.out,
+            valid_key.map_or(std::ptr::null(), |b| b.ptr()),
+            int(geometry.batch)?,
+            int(geometry.q_heads)?,
+            int(geometry.kv_heads)?,
+            int(geometry.head_dim)?,
+            int(geometry.kv_tokens)?,
+            long(bound.kv_batch_stride)?,
+            long(bound.kv_token_stride)?,
+            scale,
+            ctx.stream(),
+        )
+    })?;
+    DISPATCHES[0].fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
 pub fn attention_masked(
     ctx: &HipContext,
     q: &Tensor,
@@ -1230,6 +1443,139 @@ pub fn attention_masked_wmma(
     })
 }
 
+/// Precompute per-tile `(active_groups, q_img_bits)` and per-32-key-group `k_img_bits`
+/// once for all layers sharing `is_image`. `meta` must be at least 64 F32 slots (256 B).
+pub fn prep_text_attn_meta(
+    ctx: &HipContext,
+    is_image: &crate::native::HipDeviceBytes,
+    tokens: usize,
+    meta: &Tensor,
+) -> Result<()> {
+    if tokens == 0 || tokens > 512 {
+        return Err(Error::Contract(
+            "apxinf-hip prep_text_attn_meta: tokens must be in 1..=512",
+        ));
+    }
+    if is_image.len() < tokens {
+        return Err(Error::DataLengthMismatch {
+            expected: tokens,
+            got: is_image.len(),
+        });
+    }
+    if meta.dtype() != apxinf_core::DType::F32 || meta.numel() < 64 {
+        return Err(Error::Contract(
+            "apxinf-hip prep_text_attn_meta: meta must be F32 with >= 64 elements",
+        ));
+    }
+    check("prep_text_attn_meta", unsafe {
+        ffi::apxinf_hip_native_prep_text_attn_meta(
+            is_image.ptr(),
+            ctx.ptr(meta)? as *mut std::ffi::c_void,
+            int(tokens)?,
+            ctx.stream(),
+        )
+    })
+}
+
+/// Same as `attention_masked_wmma`, optionally consuming `meta` built by `prep_text_attn_meta`
+/// to skip per-CTA `is_image` scans and inner-loop global byte loads.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_masked_wmma_precomputed(
+    ctx: &HipContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    geometry: &AttentionGeometry,
+    is_image: &crate::native::HipDeviceBytes,
+    meta: Option<&Tensor>,
+    v_row_stride: usize,
+    out: &Tensor,
+) -> Result<()> {
+    attention_masked_wmma_precomputed_strided(
+        ctx,
+        q,
+        k,
+        v,
+        geometry,
+        is_image,
+        meta,
+        geometry.kv_heads * geometry.head_dim,
+        v_row_stride,
+        out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn attention_masked_wmma_precomputed_strided(
+    ctx: &HipContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    geometry: &AttentionGeometry,
+    is_image: &crate::native::HipDeviceBytes,
+    meta: Option<&Tensor>,
+    k_row_stride: usize,
+    v_row_stride: usize,
+    out: &Tensor,
+) -> Result<()> {
+    let AttentionGeometry {
+        batch,
+        q_tokens,
+        q_heads,
+        kv_heads,
+        head_dim,
+        kv_tokens,
+        ..
+    } = *geometry;
+    if batch != 1 || head_dim != 128 || kv_tokens != q_tokens {
+        return Err(Error::Contract(
+            "apxinf-hip attention_masked_wmma_precomputed: requires batch == 1, head_dim == 128, kv_tokens == q_tokens",
+        ));
+    }
+    if is_image.len() < q_tokens {
+        return Err(Error::DataLengthMismatch {
+            expected: q_tokens,
+            got: is_image.len(),
+        });
+    }
+    if k_row_stride < kv_heads * head_dim || v_row_stride < kv_heads * head_dim {
+        return Err(Error::Contract(
+            "apxinf-hip attention_masked_wmma_precomputed: k/v row stride below the dense minimum",
+        ));
+    }
+    let meta_ptr = match meta {
+        Some(m) => {
+            if m.dtype() != apxinf_core::DType::F32 || m.numel() < 64 {
+                return Err(Error::Contract(
+                    "apxinf-hip attention_masked_wmma_precomputed: invalid meta buffer",
+                ));
+            }
+            ctx.ptr(m)? as *const std::ffi::c_void
+        }
+        None => std::ptr::null(),
+    };
+    let bound = validate_and_bind(ctx, q, k, v, geometry, out)?;
+    check("attention_masked_wmma_precomputed", unsafe {
+        ffi::apxinf_hip_native_wmma_masked_precomputed(
+            bound.q,
+            bound.k,
+            bound.v,
+            bound.out,
+            is_image.ptr(),
+            meta_ptr,
+            int(q_tokens)?,
+            int(q_heads)?,
+            int(kv_heads)?,
+            int(head_dim)?,
+            int(kv_tokens)?,
+            long(q_heads * head_dim)?,
+            long(k_row_stride)?,
+            long(v_row_stride)?,
+            ctx.stream(),
+        )
+    })
+}
+
 /// The causal log-sum-exp for MolmoAct2's merge:
 /// `lse[head, row] = logsumexp(scale · q[row, head] · k[0..=row])` for every
 /// row (text rows merge with weight 1 against B's `-inf`). Reads q and k
@@ -1551,6 +1897,36 @@ fn dispatch_attention(
     bound: &Bound,
     q_token_stride: usize,
 ) -> Result<()> {
+    if geometry.head_dim == 72
+        && geometry.causal_query_start.is_none()
+        && geometry.q_tokens >= 128
+        && geometry.kv_tokens >= 128
+        && (q_token_stride & 3) == 0
+        && (bound.kv_token_stride & 3) == 0
+        && (bound.kv_batch_stride & 3) == 0
+    {
+        let scale = 1.0 / (geometry.head_dim as f32).sqrt();
+        check("attention (WMMA d72)", unsafe {
+            ffi::apxinf_hip_native_wmma_unmasked_d72(
+                bound.q,
+                bound.k,
+                bound.v,
+                bound.out,
+                int(geometry.batch)?,
+                int(geometry.q_tokens)?,
+                int(geometry.q_heads)?,
+                int(geometry.kv_heads)?,
+                int(geometry.kv_tokens)?,
+                long(bound.kv_batch_stride)?,
+                long(bound.kv_token_stride)?,
+                long(q_token_stride)?,
+                scale,
+                ctx.stream(),
+            )
+        })?;
+        DISPATCHES[0].fetch_add(1, Ordering::Relaxed);
+        return Ok(());
+    }
     if ck_enabled() {
         let query_start = match geometry.causal_query_start {
             None => -1,
@@ -1578,4 +1954,124 @@ fn dispatch_attention(
         }
     }
     launch_native(ctx, geometry, bound, q_token_stride)
+}
+
+pub fn act_cross_attention_single_splitk4(
+    ctx: &HipContext,
+    q_partials: &Tensor,
+    q_bias: Option<&Tensor>,
+    k: &Tensor,
+    v: &Tensor,
+    eps: f32,
+    scratch: &Tensor,
+    out: &Tensor,
+) -> Result<()> {
+    let keys = k.shape().dims()[0];
+    let need = act_cross_scratch_elements(10, 8, keys);
+    if q_partials.dtype() != apxinf_core::DType::F32
+        || q_partials.numel() < 4 * 10 * 768
+        || k.shape().dims()[1] != 768
+        || v.shape().dims() != &[keys, 768]
+        || out.shape().dims() != &[10, 768]
+        || scratch.numel() < need
+    {
+        return Err(Error::Contract("act_cross_attention_single_splitk4 shape mismatch".into()));
+    }
+    let pb = match q_bias {
+        Some(b) => ctx.ptr(b)? as *const std::ffi::c_void,
+        None => std::ptr::null(),
+    };
+    check("act_cross_attention_single_splitk4", unsafe {
+        ffi::apxinf_hip_native_act_cross_attention_single_splitk4(
+            ctx.ptr(q_partials)?,
+            pb,
+            ctx.ptr(k)?,
+            ctx.ptr(v)?,
+            ctx.ptr(out)?,
+            ctx.ptr(scratch)?,
+            i32::try_from(keys).map_err(|_| Error::Contract("keys out of i32".into()))?,
+            768,
+            eps,
+            ctx.stream(),
+        )
+    })
+}
+
+/// Elements (in BF16) of one layer's Wave32-512B packed K+V slab for 8 heads x head_dim=96.
+pub fn ctx_kv_pack_w32_layer_elements(keys: usize) -> usize {
+    let k_tiles = keys.div_ceil(16);
+    8 * k_tiles * 12 * 32 * 8
+}
+
+/// Fused per-head K RMSNorm (8 heads x 96) + full-row V RMSNorm (768) -> Wave32-512B packed K+V.
+pub fn ctx_kv_norm_pack_w32(
+    ctx: &HipContext,
+    raw_k: &Tensor,
+    raw_v: &Tensor,
+    layers: usize,
+    keys: usize,
+    eps: f32,
+    kv_pack_all: &Tensor,
+) -> Result<()> {
+    let total_rows = layers * keys;
+    let layer_elems = ctx_kv_pack_w32_layer_elements(keys);
+    if layers == 0
+        || keys == 0
+        || raw_k.shape().dims() != &[total_rows, 768]
+        || raw_v.shape().dims() != &[total_rows, 768]
+        || kv_pack_all.dtype() != apxinf_core::DType::BF16
+        || kv_pack_all.numel() < layers * layer_elems
+    {
+        return Err(Error::Contract("ctx_kv_norm_pack_w32 shape mismatch"));
+    }
+    let (pk, pv, pd) = (bf16_ptr(ctx, raw_k)?, bf16_ptr(ctx, raw_v)?, bf16_ptr(ctx, kv_pack_all)?);
+    check("ctx_kv_norm_pack_w32", unsafe {
+        ffi::apxinf_hip_native_ctx_kv_norm_pack_w32(
+            pk,
+            pv,
+            pd,
+            int(layers)?,
+            int(keys)?,
+            eps,
+            ctx.stream(),
+        )
+    })
+}
+
+/// Zero-scratch, single-CTA-per-head Wave32-512B WMMA action cross-attention (10 x keys x 8 x 96)
+/// consuming cross_q K_SPLIT=4 F32 partials + optional bias and pre-packed KV slab.
+pub fn act_cross_w32_splitk4(
+    ctx: &HipContext,
+    q_partials: &Tensor,
+    q_bias: Option<&Tensor>,
+    kv_pack: &Tensor,
+    keys: usize,
+    eps: f32,
+    out: &Tensor,
+) -> Result<()> {
+    let need_kv = ctx_kv_pack_w32_layer_elements(keys);
+    if keys == 0
+        || q_partials.dtype() != apxinf_core::DType::F32
+        || q_partials.numel() < 4 * 10 * 768
+        || kv_pack.dtype() != apxinf_core::DType::BF16
+        || kv_pack.numel() < need_kv
+        || out.shape().dims() != &[10, 768]
+    {
+        return Err(Error::Contract("act_cross_w32_splitk4 shape mismatch"));
+    }
+    let pb = match q_bias {
+        Some(b) => bf16_ptr(ctx, b)? as *const std::ffi::c_void,
+        None => std::ptr::null(),
+    };
+    check("act_cross_w32_splitk4", unsafe {
+        ffi::apxinf_hip_native_act_cross_w32_splitk4(
+            ctx.ptr(q_partials)?,
+            pb,
+            bf16_ptr(ctx, kv_pack)?,
+            bf16_ptr(ctx, out)?,
+            int(keys)?,
+            eps,
+            ctx.stream(),
+        )
+    })
 }

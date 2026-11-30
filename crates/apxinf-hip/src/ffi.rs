@@ -69,6 +69,29 @@ hip_abi! {
 
     fn apxinf_hip_blas_create(handle: *mut *mut c_void, stream: *mut c_void);
     fn apxinf_hip_blas_destroy(handle: *mut c_void);
+    fn apxinf_hip_rocblas_create(handle: *mut *mut c_void, stream: *mut c_void);
+    fn apxinf_hip_rocblas_destroy(handle: *mut c_void);
+    fn apxinf_hip_rocblas_gemm_bf16(
+        handle: *mut c_void,
+        m: i32,
+        n: i32,
+        k: i32,
+        a: *const c_void,
+        b: *const c_void,
+        c: *mut c_void,
+        solution_index: i32,
+    );
+    fn apxinf_hip_rocblas_gemm_strided_c_bf16(
+        handle: *mut c_void,
+        m: i32,
+        n: i32,
+        k: i32,
+        c_stride: i32,
+        a: *const c_void,
+        b: *const c_void,
+        c: *mut c_void,
+        solution_index: i32,
+    );
     fn apxinf_hip_gemm(
         handle: *mut c_void,
         dtype: i32,
@@ -79,12 +102,47 @@ hip_abi! {
         b: *const c_void,
         c: *mut c_void,
     );
+    fn apxinf_hip_gemm_strided_c(
+        handle: *mut c_void,
+        dtype: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        c_stride: i32,
+        a: *const c_void,
+        b: *const c_void,
+        c: *mut c_void,
+    );
+    fn apxinf_hip_rocblas_gemm_batched_strided_a_bf16(
+        handle: *mut c_void,
+        m: i32,
+        n: i32,
+        k: i32,
+        a_stride: i32,
+        a_array: *const c_void,
+        b_array: *const c_void,
+        c_array: *mut c_void,
+        count: i32,
+        solution_index: i32,
+    );
     fn apxinf_hip_gemm_batched(
         handle: *mut c_void,
         dtype: i32,
         m: i32,
         n: i32,
         k: i32,
+        a_array: *const c_void,
+        b_array: *const c_void,
+        c_array: *mut c_void,
+        count: i32,
+    );
+    fn apxinf_hip_gemm_batched_strided_a(
+        handle: *mut c_void,
+        dtype: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        a_stride: i32,
         a_array: *const c_void,
         b_array: *const c_void,
         c_array: *mut c_void,
@@ -304,6 +362,19 @@ hip_abi! {
     // The qkv-fold variant: `normalized` is `[rows, cols + 8]`, the normalized
     // columns at row stride `cols + 8` plus the ones-row pad V8 that the next
     // block's qkv GEMM consumes.
+    fn apxinf_hip_native_add_position_layer_norm_qkv(
+        projection: *const c_void,
+        position: *const c_void,
+        norm_weight: *const c_void,
+        norm_bias: *const c_void,
+        positioned: *mut c_void,
+        normalized: *mut c_void,
+        rows: i64,
+        cols: i32,
+        tokens_per_view: i32,
+        eps: f32,
+        stream: *mut c_void,
+    );
     fn apxinf_hip_native_bias_residual_layer_norm_qkv(
         projection: *const c_void,
         bias: *const c_void,
@@ -338,6 +409,85 @@ hip_abi! {
         normalized: *mut c_void,
         rows: i64,
         cols: i32,
+        eps: f32,
+        stream: *mut c_void,
+    );
+    fn apxinf_hip_native_pack_w32_n2(
+        src: *const c_void,
+        dst: *mut c_void,
+        k: i32,
+        n: i32,
+        stream: *mut c_void,
+    );
+    fn apxinf_hip_native_pack_w32_gate_up(
+        src: *const c_void,
+        dst: *mut c_void,
+        k: i32,
+        inner: i32,
+        stream: *mut c_void,
+    );
+    fn apxinf_hip_native_m10_w32_gate_up_silu(
+        a: *const c_void,
+        b_pack: *const c_void,
+        out: *mut c_void,
+        k: i32,
+        inner: i32,
+        stream: *mut c_void,
+    );
+    fn apxinf_hip_native_pack_128x32(
+        src: *const c_void,
+        dst: *mut c_void,
+        k: i32,
+        n: i32,
+        stream: *mut c_void,
+    );
+    fn apxinf_hip_native_gemm_bias_gelu_2lds(
+        a: *const c_void,
+        b_pack: *const c_void,
+        bias: *const c_void,
+        out: *mut c_void,
+        m: i32,
+        k: i32,
+        n: i32,
+        stream: *mut c_void,
+    );
+    fn apxinf_hip_native_pack_gate_up_128x32(
+        src: *const c_void,
+        dst: *mut c_void,
+        k: i32,
+        inner: i32,
+        stream: *mut c_void,
+    );
+    fn apxinf_hip_native_gemm_gate_up_silu_2lds(
+        a: *const c_void,
+        b_pack: *const c_void,
+        out: *mut c_void,
+        m: i32,
+        k: i32,
+        inner: i32,
+        stream: *mut c_void,
+    );
+    fn apxinf_hip_native_m10_w32_gemm(
+        a: *const c_void,
+        b_pack: *const c_void,
+        bias: *const c_void,
+        out: *mut c_void,
+        k: i32,
+        n: i32,
+        k_split: i32,
+        stream: *mut c_void,
+    );
+    fn apxinf_hip_native_ada_gate_residual_rms_norm_768_splitk_at(
+        partials: *const c_void,
+        k_split: i32,
+        bias: *const c_void,
+        residual: *const c_void,
+        gate_style: *const c_void,
+        norm_style: *const c_void,
+        hidden: *mut c_void,
+        normalized: *mut c_void,
+        gate_offset: i32,
+        norm_offset: i32,
         eps: f32,
         stream: *mut c_void,
     );
@@ -395,6 +545,16 @@ hip_abi! {
         stride: i32,
         stream: *mut c_void,
     );
+    fn apxinf_hip_native_euler_update_masked(
+        state: *const c_void,
+        velocity: *const c_void,
+        mask: *const c_void,
+        y: *mut c_void,
+        rows: i64,
+        cols: i64,
+        dt: f32,
+        stream: *mut c_void,
+    );
     fn apxinf_hip_native_euler_update(
         state: *const c_void,
         velocity: *const c_void,
@@ -420,6 +580,17 @@ hip_abi! {
         width: i32,
         stream: *mut c_void,
     );
+    fn apxinf_hip_native_bias_gated_residual(
+        residual: *const c_void,
+        gate: *const c_void,
+        projection: *const c_void,
+        bias: *const c_void,
+        y: *mut c_void,
+        rows: i64,
+        cols: i32,
+        gate_offset: i32,
+        stream: *mut c_void,
+    );
     fn apxinf_hip_native_gated_residual(
         residual: *const c_void,
         gate: *const c_void,
@@ -441,6 +612,27 @@ hip_abi! {
         stream: *mut c_void,
     );
 
+    fn apxinf_hip_native_gather_rows_concat(
+        first: *const c_void,
+        second: *const c_void,
+        indices: *const c_void,
+        y: *mut c_void,
+        rows: i32,
+        cols_each: i32,
+        stream: *mut c_void,
+    );
+    fn apxinf_hip_native_gather_rows_concat_and_pool(
+        first: *const c_void,
+        second: *const c_void,
+        indices: *const c_void,
+        valid: *const c_void,
+        gathered: *mut c_void,
+        query: *mut c_void,
+        tokens: i32,
+        slots: i32,
+        cols_each: i32,
+        stream: *mut c_void,
+    );
     fn apxinf_hip_native_gather_rows(
         input: *const c_void,
         indices: *const c_void,
@@ -723,6 +915,45 @@ hip_abi! {
         v_row_stride: i64,
         stream: *mut c_void,
     );
+    fn apxinf_hip_native_prep_text_attn_meta(
+        is_image: *const c_void,
+        meta: *mut c_void,
+        tokens: i32,
+        stream: *mut c_void,
+    );
+    fn apxinf_hip_native_wmma_masked_precomputed(
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        out: *mut c_void,
+        is_image: *const c_void,
+        meta: *const c_void,
+        q_tokens: i32,
+        q_heads: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        kv_tokens: i32,
+        q_row_stride: i64,
+        k_row_stride: i64,
+        v_row_stride: i64,
+        stream: *mut c_void,
+    );
+    fn apxinf_hip_native_wmma_unmasked_d72(
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        out: *mut c_void,
+        batch: i32,
+        q_tokens: i32,
+        q_heads: i32,
+        kv_heads: i32,
+        kv_tokens: i32,
+        kv_batch_stride: i64,
+        kv_token_stride: i64,
+        q_token_stride: i64,
+        scale: f32,
+        stream: *mut c_void,
+    );
     fn apxinf_hip_native_causal_lse(
         q: *const c_void,
         k: *const c_void,
@@ -774,7 +1005,8 @@ hip_abi! {
         stream: *mut c_void,
     );
     // act cross attention: block flash-decoding pair. scratch must hold
-    // chunks*heads*rows*(2*128+2) F32 elements, chunks = ceil(keys/64).
+    // chunks*heads*rows*(2*128+2) F32 elements, chunks = ceil(keys/32). q is
+    // the projection output: the kernel applies the per-head RMS itself.
     fn apxinf_hip_native_act_cross_attention(
         q: *const c_void,
         k: *const c_void,
@@ -787,6 +1019,70 @@ hip_abi! {
         dim: i32,
         q_row_stride: i64,
         kv_stride: i64,
+        eps: f32,
+        stream: *mut c_void,
+    );
+    fn apxinf_hip_native_act_self_attention_mrope(
+        qkv: *const c_void,
+        table: *const c_void,
+        out: *mut c_void,
+        rows: i32,
+        heads: i32,
+        dim: i32,
+        qkv_stride: i64,
+        eps: f32,
+        stream: *mut c_void,
+    );
+    fn apxinf_hip_native_act_cross_reset_counters(
+        scratch: *mut c_void,
+        rows: i32,
+        keys: i32,
+        heads: i32,
+        stream: *mut c_void,
+    );
+    fn apxinf_hip_native_act_cross_attention_single(
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        out: *mut c_void,
+        scratch: *mut c_void,
+        rows: i32,
+        keys: i32,
+        heads: i32,
+        dim: i32,
+        q_row_stride: i64,
+        kv_stride: i64,
+        eps: f32,
+        stream: *mut c_void,
+    );
+    fn apxinf_hip_native_act_cross_attention_single_splitk4(
+        q_partials: *const c_void,
+        q_bias: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        out: *mut c_void,
+        scratch: *mut c_void,
+        keys: i32,
+        kv_stride: i64,
+        eps: f32,
+        stream: *mut c_void,
+    );
+    fn apxinf_hip_native_ctx_kv_norm_pack_w32(
+        raw_k: *const c_void,
+        raw_v: *const c_void,
+        kv_pack_all: *mut c_void,
+        layers: i32,
+        keys: i32,
+        eps: f32,
+        stream: *mut c_void,
+    );
+    fn apxinf_hip_native_act_cross_w32_splitk4(
+        q_partials: *const c_void,
+        q_bias: *const c_void,
+        kv_pack: *const c_void,
+        out: *mut c_void,
+        keys: i32,
+        eps: f32,
         stream: *mut c_void,
     );
     fn apxinf_hip_native_merge_attention(
@@ -801,6 +1097,25 @@ hip_abi! {
         rows: i64,
         heads: i32,
         head_dim: i32,
+        stream: *mut c_void,
+    );
+    fn apxinf_hip_native_pooling_attention_biased(
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        q_bias: *const c_void,
+        k_bias: *const c_void,
+        v_bias: *const c_void,
+        out: *mut c_void,
+        valid_key: *const c_void,
+        batch: i32,
+        q_heads: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        kv_tokens: i32,
+        kv_batch_stride: i64,
+        kv_token_stride: i64,
+        scale: f32,
         stream: *mut c_void,
     );
     fn apxinf_hip_native_attention_masked(
@@ -908,6 +1223,26 @@ hip_abi! {
         section_w: i32,
         q_row_stride: i64,
         k_row_stride: i64,
+        stream: *mut c_void,
+    );
+    fn apxinf_hip_native_rms_norm_apply_mrope_qk_table_strided_k_out(
+        q: *const c_void,
+        q_weight: *const c_void,
+        q_out: *mut c_void,
+        k: *const c_void,
+        k_weight: *const c_void,
+        k_out: *mut c_void,
+        table: *const c_void,
+        tokens: i32,
+        q_heads: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        eps: f32,
+        section_h: i32,
+        section_w: i32,
+        q_row_stride: i64,
+        k_row_stride: i64,
+        k_out_stride: i64,
         stream: *mut c_void,
     );
 }

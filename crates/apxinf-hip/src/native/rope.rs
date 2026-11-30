@@ -371,6 +371,133 @@ pub fn rms_norm_apply_mrope_qk_table(
     })
 }
 
+/// [`rms_norm_apply_mrope_qk_table`] writing rotated `K` rows with a padded row
+/// stride `k_out_stride >= kv_heads * head_dim` (e.g. 1088 instead of 1024 to
+/// break 2 KB power-of-2 cache-set camping on downstream batched GEMMs).
+#[allow(clippy::too_many_arguments)]
+pub fn rms_norm_apply_mrope_qk_table_strided_k_out(
+    ctx: &HipContext,
+    query: &Tensor,
+    query_weight: &Tensor,
+    key: &Tensor,
+    key_weight: &Tensor,
+    table: &Tensor,
+    q_heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    eps: f32,
+    sections: [usize; 3],
+    q_row_stride: usize,
+    k_row_stride: usize,
+    k_out_stride: usize,
+    query_out: &Tensor,
+    key_out: &Tensor,
+) -> Result<()> {
+    if k_out_stride == kv_heads * head_dim {
+        return rms_norm_apply_mrope_qk_table(
+            ctx,
+            query,
+            query_weight,
+            key,
+            key_weight,
+            table,
+            q_heads,
+            kv_heads,
+            head_dim,
+            eps,
+            sections,
+            q_row_stride,
+            k_row_stride,
+            query_out,
+            key_out,
+        );
+    }
+    if head_dim == 0 || head_dim % 2 != 0 {
+        return Err(Error::Contract(
+            "apxinf-hip QK rms+mRoPE (table strided k_out): head_dim must be even and non-zero",
+        ));
+    }
+    let section_hw = sections[1]
+        .checked_add(sections[2])
+        .ok_or(Error::Contract("apxinf-hip QK rms+mRoPE (table strided k_out): section overflow"))?;
+    if section_hw > head_dim / 2 {
+        return Err(Error::Other(format!(
+            "apxinf-hip QK rms+mRoPE (table strided k_out): sections h+w {section_hw} exceed head_dim/2 {}",
+            head_dim / 2
+        )));
+    }
+    let (q_rows, cols) = rows_cols(query)?;
+    let (k_rows, k_cols) = rows_cols(key)?;
+    if cols != head_dim || k_cols != head_dim {
+        return Err(Error::ShapeMismatch {
+            expected: format!("[tokens * heads, {head_dim}]"),
+            got: format!("{} columns and {}", cols, k_cols),
+        });
+    }
+    if q_rows % q_heads != 0 || k_rows % kv_heads != 0 {
+        return Err(Error::ShapeMismatch {
+            expected: format!("[{q_heads}]- and [{kv_heads}]-divisible row counts"),
+            got: format!("{q_rows} and {k_rows} rows"),
+        });
+    }
+    let tokens = q_rows / q_heads;
+    if tokens == 0 || k_rows / kv_heads != tokens {
+        return Err(Error::ShapeMismatch {
+            expected: format!("the same token count, {tokens}"),
+            got: format!("{} q rows, {} k rows", q_rows / q_heads, k_rows / kv_heads),
+        });
+    }
+    if q_row_stride < q_heads * head_dim
+        || k_row_stride < kv_heads * head_dim
+        || k_out_stride < kv_heads * head_dim
+    {
+        return Err(Error::Contract(
+            "apxinf-hip QK rms+mRoPE (table strided k_out): row strides below the dense minimum",
+        ));
+    }
+    for (weight, what) in [(query_weight, "query"), (key_weight, "key")] {
+        require_numel(weight, head_dim, || format!("[{head_dim}] {what} norm weight"))?;
+    }
+    require_numel(query_out, q_rows * head_dim, || format!("[{tokens}, {q_heads}, {head_dim}]"))?;
+    require_numel(key_out, k_rows * head_dim, || {
+        format!("[{tokens}, {kv_heads}, {head_dim}]")
+    })?;
+    require_numel(table, tokens * head_dim, || {
+        format!("[{tokens}, {head_dim}] f32 angle table")
+    })?;
+    let (pq, pqw, pk, pkw, pt, po, pok) = (
+        bf16_ptr(ctx, query)?,
+        bf16_ptr(ctx, query_weight)?,
+        bf16_ptr(ctx, key)?,
+        bf16_ptr(ctx, key_weight)?,
+        ctx.ptr(table)?.cast_const(),
+        bf16_ptr(ctx, query_out)?,
+        bf16_ptr(ctx, key_out)?,
+    );
+    check("rms_norm_apply_mrope_qk_table_strided_k_out", unsafe {
+        ffi::apxinf_hip_native_rms_norm_apply_mrope_qk_table_strided_k_out(
+            pq.cast_const(),
+            pqw.cast_const(),
+            po,
+            pk.cast_const(),
+            pkw.cast_const(),
+            pok,
+            pt,
+            int(tokens)?,
+            int(q_heads)?,
+            int(kv_heads)?,
+            int(head_dim)?,
+            eps,
+            int(sections[1])?,
+            int(sections[2])?,
+            long(q_row_stride)?,
+            long(k_row_stride)?,
+            long(k_out_stride)?,
+            ctx.stream(),
+        )
+    })
+}
+
 /// Qwen3-VL vision-tower 2D RoPE over a `[tokens, heads, head_dim]` BF16
 /// tensor.
 ///

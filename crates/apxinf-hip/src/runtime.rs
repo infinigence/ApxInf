@@ -97,6 +97,22 @@ impl Drop for BlasLtHandle {
     }
 }
 
+
+struct RocBlasHandle {
+    raw: *mut c_void,
+}
+
+unsafe impl Send for RocBlasHandle {}
+unsafe impl Sync for RocBlasHandle {}
+
+impl Drop for RocBlasHandle {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { ffi::apxinf_hip_rocblas_destroy(self.raw) };
+        }
+    }
+}
+
 /// A device allocation, owned by the tensor storage that refers to it.
 ///
 /// Holding an `Arc` to the stream keeps the stream alive as long as any tensor
@@ -134,6 +150,7 @@ pub struct HipContext {
     stream: Arc<HipStream>,
     blas: BlasHandle,
     blaslt: BlasLtHandle,
+    rocblas: RocBlasHandle,
     caps: HipDeviceCaps,
 }
 
@@ -203,6 +220,9 @@ impl HipContext {
         let mut raw_blaslt = std::ptr::null_mut();
         let _ = unsafe { ffi::apxinf_hip_blaslt_create(&mut raw_blaslt, stream.raw()) };
         let blaslt = BlasLtHandle { raw: raw_blaslt };
+        let mut raw_rocblas = std::ptr::null_mut();
+        let _ = unsafe { ffi::apxinf_hip_rocblas_create(&mut raw_rocblas, stream.raw()) };
+        let rocblas = RocBlasHandle { raw: raw_rocblas };
         drop(_library_init);
 
         Ok(Self {
@@ -210,6 +230,7 @@ impl HipContext {
             stream,
             blas,
             blaslt,
+            rocblas,
             caps,
         })
     }
@@ -237,6 +258,10 @@ impl HipContext {
     /// The hipBLASLt handle, or null when the provider is unavailable.
     pub(crate) fn blaslt(&self) -> *mut c_void {
         self.blaslt.raw
+    }
+
+    pub(crate) fn rocblas(&self) -> *mut c_void {
+        self.rocblas.raw
     }
 
     /// Make this device current on the calling thread. HIP's current device is
