@@ -115,6 +115,9 @@ pub enum NormNumerics {
     /// Round LayerNorm, (1 + scale), their product, and shifted result to BF16;
     /// for a grouped gated residual, round the product before residual addition.
     StagedBf16,
+    /// Sum squares in four interleaved FP32 accumulators per lane before
+    /// the warp reduction. Supported for plain BF16 RMSNorm of width 2048.
+    InterleavedRms,
 }
 
 impl NormNumerics {
@@ -124,6 +127,7 @@ impl NormNumerics {
             Self::StableDecode => 1,
             Self::StablePlanning => 2,
             Self::StagedBf16 => 3,
+            Self::InterleavedRms => 4,
         }
     }
 }
