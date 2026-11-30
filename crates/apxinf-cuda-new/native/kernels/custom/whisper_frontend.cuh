@@ -19,11 +19,17 @@ constexpr int kThreads = 256;
 
 __global__ void power_kernel(const float* re, const float* im, float* out,
                              int64_t count) {
+  // Grid-stride: the launch grid is capped at 4096 blocks, so a flat
+  // one-index-per-thread kernel would silently leave the tail of counts
+  // above 4096 * kThreads elements unwritten.
   int64_t index = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x;
-  if (index >= count) return;
-  const float r = re[index];
-  const float i = im[index];
-  out[index] = r * r + i * i;
+  const int64_t stride = gridDim.x * static_cast<int64_t>(blockDim.x);
+  while (index < count) {
+    const float r = re[index];
+    const float i = im[index];
+    out[index] = r * r + i * i;
+    index += stride;
+  }
 }
 
 __global__ void block_max_kernel(const float* spec, float* block_max,

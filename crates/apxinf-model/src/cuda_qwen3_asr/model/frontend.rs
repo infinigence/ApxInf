@@ -14,11 +14,10 @@ use apxinf_cuda_new::ops::whisper_frontend::{
 use apxinf_cuda_new::ops::GemmArgs;
 use apxinf_cuda_new::{transfers, CudaContext as Context};
 
-use crate::cuda_qwen3_asr::config::{FRAMES, MEL_BINS, SAMPLES};
+use crate::cuda_qwen3_asr::config::{FRAMES, HOP, MEL_BINS, SAMPLES};
 use crate::cuda_qwen3_asr::weights::Weights;
 
 pub const N_FFT: usize = 400;
-pub const HOP: usize = 160;
 pub const PAD: usize = 200;
 pub const BINS: usize = 201;
 
@@ -176,7 +175,10 @@ impl Frontend {
             }
         }
         let host = Tensor::from_bf16(vec![FRAMES, MEL_BINS], &mel_host)?;
-        transfers::copy_cpu_to_cuda(&host, out)
+        // Stream-ordered upload: the conv2d consumer launches on the context's
+        // non-blocking stream, which a legacy default-stream copy is not
+        // ordered against.
+        transfers::copy_cpu_to_cuda_on(ctx, &host, out)
     }
 
     fn gemm_f32(&self, ctx: &Context, a: &Tensor, b: &Tensor) -> Result<Tensor> {

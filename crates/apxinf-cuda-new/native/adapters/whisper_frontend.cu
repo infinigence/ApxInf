@@ -23,6 +23,25 @@ int blocks_for(int64_t count) {
   return static_cast<int>(blocks == 0 ? 1 : blocks);
 }
 
+// Every frame row reads waveform[reflect(f * hop - pad + j)] for j < n_fft.
+// Reflect padding spans raw indices [-pad, n_samples - 1 + pad], and the
+// one-fold reflect mapping stays valid for any index inside that span when
+// pad < n_samples, so the whole geometry is admissible iff the last access
+// lands inside it. The comparison runs in 128-bit arithmetic: a geometry
+// whose range does not fit must fail the launch, not wrap into a plausible
+// index and turn a parameter error into a device fault.
+bool frames_range_valid(int64_t n_samples, int64_t n_fft, int64_t hop,
+                        int64_t pad, int64_t frames) {
+  if (n_samples <= 0 || n_fft <= 0 || hop <= 0 || frames <= 0 || pad < 0) {
+    return false;
+  }
+  if (pad >= n_samples || pad >= n_fft) return false;
+  const __int128 reach = static_cast<__int128>(frames - 1) * hop +
+                         static_cast<__int128>(n_fft - 1 - pad);
+  const __int128 limit = static_cast<__int128>(n_samples - 1 + pad);
+  return reach <= limit;
+}
+
 }  // namespace
 
 extern "C" apxinf_status_t apxinf_whisper_frames_launch(
@@ -41,6 +60,10 @@ extern "C" apxinf_status_t apxinf_whisper_frames_launch(
     if (pad >= n_samples || pad >= n_fft) {
       throw apxinf::framework::Failure(APXINF_STATUS_INVALID_ARGUMENT,
                                        "log-mel frames pad exceeds reflect range");
+    }
+    if (!frames_range_valid(n_samples, n_fft, hop, pad, frames)) {
+      throw apxinf::framework::Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                                       "log-mel frames range exceeds the padded signal");
     }
     apxinf::framework::check_cuda(cudaSetDevice(runtime->device));
     const auto stream = static_cast<cudaStream_t>(bindings->stream);
