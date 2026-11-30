@@ -11,7 +11,7 @@
 //! numerics mode of the `norm` family (`with_weight_offset`) and does not
 //! apply to q/k norm.
 
-use apxinf_core::{DType, Result, Tensor};
+use apxinf_core::{DType, Error, Result, Tensor};
 
 use crate::ffi::abi::{qk_norm_rope as abi, status};
 use crate::ops::rope::contracts::{invalid, tensor_storage};
@@ -60,21 +60,25 @@ pub fn qk_norm_rope(
     let output_buffer = tensor_storage(ctx, output, DType::BF16, rows * cols)?;
     let weight_buffer = tensor_storage(ctx, weight, DType::BF16, cols)?;
     let position_buffer = tensor_storage(ctx, positions, DType::I32, tokens)?;
-    unsafe {
-        status::check(abi::apxinf_qk_norm_rope_fused(
-            input_buffer.ptr(),
-            weight_buffer.ptr(),
-            position_buffer.ptr(),
-            output_buffer.ptr(),
-            tokens as i64,
-            heads as i64,
-            head_dim as i64,
-            rotary_dim as i64,
-            theta,
-            eps,
-            ctx.stream().handle(),
-        ))
-    }
+    let stream = ctx.stream();
+    let launch_status = stream
+        .with_current_device(|| unsafe {
+            Ok(abi::apxinf_qk_norm_rope_fused(
+                input_buffer.ptr(),
+                weight_buffer.ptr(),
+                position_buffer.ptr(),
+                output_buffer.ptr(),
+                tokens as i64,
+                heads as i64,
+                head_dim as i64,
+                rotary_dim as i64,
+                theta,
+                eps,
+                stream.handle(),
+            ))
+        })
+        .map_err(Error::Cuda)?;
+    status::check(launch_status)
 }
 
 /// Fused per-head RMSNorm (weighted, bf16-rounded) + partial rope for q and k
@@ -204,14 +208,18 @@ pub fn cache_append_row(
     let src_buffer = tensor_storage(ctx, src, DType::BF16, src_elems)?;
     let cache_buffer = tensor_storage(ctx, cache, DType::BF16, cache_dims[0] * cols)?;
     let position_buffer = tensor_storage(ctx, position, DType::I32, 1)?;
-    unsafe {
-        status::check(abi::apxinf_qk_norm_rope_cache_append_row(
-            src_buffer.ptr(),
-            cache_buffer.ptr(),
-            position_buffer.ptr(),
-            cols as i64,
-            cache_dims[0] as i64,
-            ctx.stream().handle(),
-        ))
-    }
+    let stream = ctx.stream();
+    let launch_status = stream
+        .with_current_device(|| unsafe {
+            Ok(abi::apxinf_qk_norm_rope_cache_append_row(
+                src_buffer.ptr(),
+                cache_buffer.ptr(),
+                position_buffer.ptr(),
+                cols as i64,
+                cache_dims[0] as i64,
+                stream.handle(),
+            ))
+        })
+        .map_err(Error::Cuda)?;
+    status::check(launch_status)
 }
