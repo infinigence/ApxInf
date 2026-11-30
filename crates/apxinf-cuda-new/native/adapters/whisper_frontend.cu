@@ -9,13 +9,14 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <climits>
 #include <cstdint>
-
-#include <cmath>
 
 namespace {
 
 namespace kernels = apxinf::whisper_frontend::kernels;
+
+constexpr int64_t kMaxF32Elements = INT64_MAX / sizeof(float);
 
 int blocks_for(int64_t count) {
   const int64_t blocks = (count + kernels::kThreads - 1) / kernels::kThreads;
@@ -32,14 +33,10 @@ int blocks_for(int64_t count) {
 // index and turn a parameter error into a device fault.
 bool frames_range_valid(int64_t n_samples, int64_t n_fft, int64_t hop,
                         int64_t pad, int64_t frames) {
-  if (n_samples <= 0 || n_fft <= 0 || hop <= 0 || frames <= 0 || pad < 0) {
-    return false;
-  }
-  if (pad >= n_samples || pad >= n_fft) return false;
-  const __int128 reach = static_cast<__int128>(frames - 1) * hop +
-                         static_cast<__int128>(n_fft - 1 - pad);
-  const __int128 limit = static_cast<__int128>(n_samples - 1 + pad);
-  return reach <= limit;
+  const __int128 frame_offset = static_cast<__int128>(frames - 1) * hop;
+  const __int128 reach = frame_offset + n_fft - 1 - pad;
+  const __int128 limit = static_cast<__int128>(n_samples) - 1 + pad;
+  return frame_offset <= INT64_MAX && reach <= INT64_MAX && reach <= limit;
 }
 
 }  // namespace
@@ -60,6 +57,11 @@ extern "C" apxinf_status_t apxinf_whisper_frames_launch(
     if (pad >= n_samples || pad >= n_fft) {
       throw apxinf::framework::Failure(APXINF_STATUS_INVALID_ARGUMENT,
                                        "log-mel frames pad exceeds reflect range");
+    }
+    if (frames > INT_MAX || n_samples > kMaxF32Elements ||
+        frames > kMaxF32Elements / n_fft) {
+      throw apxinf::framework::Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                                       "log-mel frames geometry exceeds launch limits");
     }
     if (!frames_range_valid(n_samples, n_fft, hop, pad, frames)) {
       throw apxinf::framework::Failure(APXINF_STATUS_INVALID_ARGUMENT,
@@ -85,9 +87,9 @@ extern "C" apxinf_status_t apxinf_whisper_power_launch(
       throw apxinf::framework::Failure(APXINF_STATUS_INVALID_ARGUMENT,
                                        "null log-mel power argument");
     }
-    if (count < 0) {
+    if (count < 0 || count > kMaxF32Elements) {
       throw apxinf::framework::Failure(APXINF_STATUS_INVALID_ARGUMENT,
-                                       "negative log-mel power count");
+                                       "invalid log-mel power count");
     }
     if (count == 0) return;
     apxinf::framework::check_cuda(cudaSetDevice(runtime->device));
@@ -109,9 +111,9 @@ extern "C" apxinf_status_t apxinf_whisper_log_mel_launch(
       throw apxinf::framework::Failure(APXINF_STATUS_INVALID_ARGUMENT,
                                        "null log-mel argument");
     }
-    if (rows <= 0 || cols <= 0) {
+    if (rows <= 0 || cols <= 0 || rows > kMaxF32Elements / cols) {
       throw apxinf::framework::Failure(APXINF_STATUS_INVALID_ARGUMENT,
-                                       "empty log-mel geometry");
+                                       "invalid log-mel geometry");
     }
     const int64_t count = rows * cols;
     apxinf::framework::check_cuda(cudaSetDevice(runtime->device));

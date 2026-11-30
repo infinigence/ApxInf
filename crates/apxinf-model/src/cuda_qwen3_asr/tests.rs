@@ -636,6 +636,14 @@ fn qwen3_asr_e2e_tokens_match_hf() {
         prompt_token_ids: &[],
         max_new_tokens: MAX_NEW_TOKENS,
     };
+    for samples in [0, HOP - 1] {
+        let short_request = AsrRequest {
+            waveform: &waveform[..samples],
+            ..request
+        };
+        let error = model.transcribe(&short_request).unwrap_err().to_string();
+        assert!(error.contains("needs at least 160"), "{error}");
+    }
     let result = model.transcribe(&request).unwrap();
 
     println!(
