@@ -446,6 +446,7 @@ fn main() {
         "quantization/launch.cu",
         "volume.cu",
         "conv3d.cu",
+        "qk_norm_rope.cu",
         "recurrence.cu",
         "reduction.cu",
     ]

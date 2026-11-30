@@ -10,6 +10,7 @@ pub(crate) mod gemm;
 pub(crate) mod norm;
 pub(crate) mod pointwise;
 pub(crate) mod preprocess;
+pub(crate) mod qk_norm_rope;
 pub(crate) mod quantization;
 pub(crate) mod relative_attention;
 pub(crate) mod rope;

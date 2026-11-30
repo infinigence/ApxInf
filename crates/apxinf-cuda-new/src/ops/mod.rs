@@ -12,6 +12,8 @@ pub mod norm;
 pub mod pillow_bicubic;
 pub mod pointwise;
 pub mod preprocess;
+pub mod qk_norm_rope;
+pub use qk_norm_rope::{cache_append_row, qk_norm_rope};
 pub mod quantization;
 pub mod relative_attention;
 pub mod rope;
@@ -66,7 +68,7 @@ pub use gemm::{
     OutputMajorSlot, RepackedWeight, WeightVersion,
 };
 pub use norm::{
-    channel_l2_norm, channel_l2_norm_silu, fused_add_channel_l2_norm_silu, fused_add_norm,
+    channel_l2_norm, channel_l2_norm_silu, fused_add_channel_l2_norm_silu, fused_add_norm, norm,
     residual_add, Affine, BiasOrder, ChannelL2NormArgs, FusedAddChannelL2NormArgs,
     FusedAddNormArgs, NormArgs, NormKind, NormNumerics, QuantOut, ResidualAddArgs, ResidualGate,
 };
