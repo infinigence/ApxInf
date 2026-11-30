@@ -56,6 +56,7 @@ pub fn synchronize_device() -> std::result::Result<(), String> {
     unsafe { ffi::check_cuda(ffi::cudaDeviceSynchronize()) }
 }
 
+
 /// Copy a CPU tensor into shape-identical, stable-address CUDA storage.
 pub fn copy_cpu_to_cuda(source: &Tensor, destination: &Tensor) -> Result<()> {
     let (device_id, bytes, destination_ptr) = fixed_copy_parts(source, destination)?;
