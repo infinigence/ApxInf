@@ -15,8 +15,8 @@ use std::time::Instant;
 
 use apxinf_core::{Device, Shape, Tensor};
 use apxinf_cuda_new::transfers;
-use apxinf_model::qwen3_tts::decoder::DecoderStages;
-use apxinf_model::qwen3_tts::model::Qwen3TtsModel;
+use apxinf_model::cuda_qwen3_tts::decoder::DecoderStages;
+use apxinf_model::cuda_qwen3_tts::model::Qwen3TtsModel;
 use half::bf16;
 
 /// Deterministic LCG (same scheme as qwen38_bench): reproducible, values in

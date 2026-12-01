@@ -25,9 +25,6 @@ use super::weights::Weights;
 
 pub struct Qwen3TtsModel {
     ctx: Arc<Context>,
-    /// Lazy-upload weight store: uploads are mutating, the public API takes
-    /// `&self` (same interior-mutability shape as the qwen3-asr model).
-    weights: RefCell<Weights>,
     /// Persistent decode state (KV caches + fixed-address step workspace +
     /// persistent prefill workspace + the captured decode graph, built
     /// lazily). Owned by the model so the graph's captured addresses stay
@@ -49,6 +46,9 @@ pub struct Qwen3TtsModel {
     prefill_prepared: Cell<Option<usize>>,
     /// eager decode 的 step 形状固定，prepare 一次即可。
     eager_prepared: Cell<bool>,
+    /// Lazy-upload weight store: uploads are mutating, the public API takes
+    /// `&self` (same interior-mutability shape as the qwen3-asr model).
+    weights: RefCell<Weights>,
 }
 
 /// 加载/上传统计（冒烟与汇报用）。
@@ -183,7 +183,7 @@ impl Qwen3TtsModel {
                 attn,
                 ..
             } = &mut *state;
-            ws.set_x(x_host)?;
+            ws.set_x(&self.ctx, x_host)?;
             if graph.is_none() {
                 // capture 的 prepare 是真实执行，图内绝不能触发 H2D 权重
                 // 上传——prefill 会触碰全部层权重，未 prefill 过就拒绝。
@@ -203,8 +203,8 @@ impl Qwen3TtsModel {
             let DecodeState {
                 caches, ws, attn, ..
             } = &mut *state;
-            ws.set_x(x_host)?;
-            ws.set_position(position)?;
+            ws.set_x(&self.ctx, x_host)?;
+            ws.set_position(&self.ctx, position)?;
             ws.decode_meta
                 .update(position + 1, position)
                 .map_err(|e| Error::Other(format!("decode meta update: {e}")))?;
@@ -242,7 +242,7 @@ impl Qwen3TtsModel {
         let mut state = self.predictor.borrow_mut();
         let mut weights = self.weights.borrow_mut();
         let PredictorState { caches, ws, graph } = &mut *state;
-        ws.set_frame(last_hidden, first_code)?;
+        ws.set_frame(&self.ctx, last_hidden, first_code)?;
         if graph.is_none() {
             self.ctx.synchronize().map_err(Error::Cuda)?;
             weights.ensure_predictor_uploaded(&self.ctx)?;
@@ -251,9 +251,7 @@ impl Qwen3TtsModel {
             captured.replay()?;
             self.ctx.synchronize().map_err(Error::Cuda)?;
             let codes = ws.codes_host()?;
-            eprintln!(
-                "[qwen3-tts] predictor first frame: prepare {prepare:?} replay {codes:?}"
-            );
+            eprintln!("[qwen3-tts] predictor first frame: prepare {prepare:?} replay {codes:?}");
             *graph = Some(captured);
             if prepare != codes {
                 return Err(Error::Other(format!(
@@ -282,7 +280,7 @@ impl Qwen3TtsModel {
         let mut state = self.predictor.borrow_mut();
         let mut weights = self.weights.borrow_mut();
         let PredictorState { caches, ws, .. } = &mut *state;
-        ws.set_frame(last_hidden, first_code)?;
+        ws.set_frame(&self.ctx, last_hidden, first_code)?;
         weights.ensure_predictor_uploaded(&self.ctx)?;
         predictor_margins(&self.ctx, &mut *weights, caches, ws, reference)
     }
@@ -299,7 +297,7 @@ impl Qwen3TtsModel {
         let mut state = self.predictor.borrow_mut();
         let mut weights = self.weights.borrow_mut();
         let PredictorState { caches, ws, .. } = &mut *state;
-        ws.set_frame(last_hidden, first_code)?;
+        ws.set_frame(&self.ctx, last_hidden, first_code)?;
         weights.ensure_predictor_uploaded(&self.ctx)?;
         let segments =
             super::code_predictor::predictor_body_timed(&self.ctx, &mut *weights, caches, ws)?;
@@ -341,11 +339,7 @@ impl Qwen3TtsModel {
             .map_err(|e| Error::Other(format!("hidden to_cpu: {e}")))?;
         let logits = transfers::to_cpu(&state.ws.logits)
             .map_err(|e| Error::Other(format!("logits to_cpu: {e}")))?;
-        Ok((
-            code,
-            hidden.as_bf16()?.to_vec(),
-            logits.as_bf16()?.to_vec(),
-        ))
+        Ok((code, hidden.as_bf16()?.to_vec(), logits.as_bf16()?.to_vec()))
     }
 
     /// 对账用：decode 一步并带回 codec-head logits（host `[CODEC_VOCAB]`
@@ -430,10 +424,7 @@ impl Qwen3TtsModel {
 
     fn dram_warm_keys(&self) -> Result<Vec<String>> {
         // 只查 host/device 表：预热窗内不允许出现 H2D，这个探测不能触发懒上传。
-        let packed_qkv = self
-            .weights
-            .borrow()
-            .has("text.layers.0.self_attn.qkv.w");
+        let packed_qkv = self.weights.borrow().has("text.layers.0.self_attn.qkv.w");
         let mut keys: Vec<String> = Vec::with_capacity(TXT_LAYERS * 4 + 1);
         for layer in 0..TXT_LAYERS {
             let prefix = format!("text.layers.{layer}");
@@ -590,9 +581,8 @@ fn prefix_view(tensor: &Tensor, bytes: usize) -> Result<Tensor> {
     let device = *device;
     // SAFETY: 视图起点是原句柄的基址，长度只到 `bytes`（≤ 原 len）；
     // owner 原样克隆，原分配活到最后一个句柄释放，与视图同寿命。
-    let view = unsafe {
-        GpuStorageHandle::from_raw_parts(handle.ptr(), bytes, handle.owner().cloned())
-    };
+    let view =
+        unsafe { GpuStorageHandle::from_raw_parts(handle.ptr(), bytes, handle.owner().cloned()) };
     Ok(Tensor::from_raw_parts(
         Shape::new(vec![bytes / 2]),
         DType::BF16,
@@ -659,7 +649,11 @@ impl Qwen3TtsModel {
         let old_ws = self.decode_state.borrow_mut().prefill_ws.take();
         eprintln!(
             "[probe] prefill_ws take at prewarm: {}",
-            if old_ws.is_some() { "was_some" } else { "was_none" }
+            if old_ws.is_some() {
+                "was_some"
+            } else {
+                "was_none"
+            }
         );
         let prefill_start = Instant::now();
         let prefill_code = self.prefill(inputs_embeds, stages.as_mut().map(|held| &mut **held))?;

@@ -28,7 +28,13 @@ fn alloc(ctx: &Context, dims: &[usize]) -> Result<Tensor> {
 /// Gemm without bias, into a caller-provided output buffer. Reused outputs
 /// keep the a/output addresses step-invariant so the Execution cache hits;
 /// the buffer is assumed pre-shaped `[M, N]` by the caller.
-pub(crate) fn gemm_into(ctx: &Context, a: &Tensor, b: &Tensor, out: &mut Tensor) -> Result<()> {
+pub(crate) fn gemm_into(
+    ctx: &Context,
+    weights: &Weights,
+    a: &Tensor,
+    b: &Tensor,
+    out: &mut Tensor,
+) -> Result<()> {
     let a_dims = a.shape().dims().to_vec();
     let b_dims = b.shape().dims().to_vec();
     if a_dims.len() != 2 || b_dims.len() != 2 || a_dims[1] != b_dims[0] {
@@ -36,14 +42,19 @@ pub(crate) fn gemm_into(ctx: &Context, a: &Tensor, b: &Tensor, out: &mut Tensor)
             "qwen3-tts text gemm shape mismatch: a={a_dims:?} b={b_dims:?}"
         )));
     }
-    if a_dims[0] == 2 && row_gemv_rows2_enabled(a, b, out) && super::w8::find(b).is_none() {
+    let w8 = if a_dims[0] <= 2 {
+        weights.w8.find(b)
+    } else {
+        None
+    };
+    if a_dims[0] == 2 && row_gemv_rows2_enabled(a, b, out) && w8.is_none() {
         if ops::gemv_stream_pair(ctx, b, a, out, 1.0).is_ok() {
             return Ok(());
         }
     }
     if row_gemv_enabled(a, b, out) {
-        if let Some((weight, scale)) = super::w8::find(b) {
-            ops::gemv_stream_quantized(ctx, &weight, &scale, a, out, 1.0).map_err(|e| {
+        if let Some((weight, scale)) = w8 {
+            ops::gemv_stream_quantized(ctx, weight, scale, a, out, 1.0).map_err(|e| {
                 Error::Other(format!("text int8 gemv a={a_dims:?} b={b_dims:?}: {e}"))
             })?;
             return Ok(());
@@ -377,7 +388,7 @@ impl StepWorkspace {
 
     /// Rewrite the step-input buffer from the host (synchronous H2D; called
     /// between graph replays / eager steps, never during capture).
-    pub(crate) fn set_x(&mut self, x: &[bf16]) -> Result<()> {
+    pub(crate) fn set_x(&mut self, ctx: &Context, x: &[bf16]) -> Result<()> {
         if x.len() != TXT_HIDDEN {
             return Err(Error::Other(format!(
                 "x len {} does not match hidden size {TXT_HIDDEN}",
@@ -387,16 +398,16 @@ impl StepWorkspace {
         let bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
         let buffer = CudaBuffer::from_tensor(&self.x).map_err(Error::Cuda)?;
         buffer
-            .copy_from_host(&bytes)
+            .copy_from_host_on(&bytes, ctx.stream())
             .map_err(|e| Error::Other(format!("x upload: {e}")))?;
         Ok(())
     }
 
     /// Rewrite the persistent position tensor from the host (same contract).
-    pub(crate) fn set_position(&mut self, position: usize) -> Result<()> {
+    pub(crate) fn set_position(&mut self, ctx: &Context, position: usize) -> Result<()> {
         let buffer = CudaBuffer::from_tensor(&self.positions).map_err(Error::Cuda)?;
         buffer
-            .copy_from_host(&(position as i32).to_le_bytes())
+            .copy_from_host_on(&(position as i32).to_le_bytes(), ctx.stream())
             .map_err(|e| Error::Other(format!("position upload: {e}")))?;
         Ok(())
     }
@@ -487,7 +498,12 @@ impl PrefillWorkspace {
     }
 
     /// host 重写 positions 缓冲为 `[kv_offset, kv_offset + tokens)`。
-    pub(crate) fn set_positions(&mut self, kv_offset: usize, tokens: usize) -> Result<()> {
+    pub(crate) fn set_positions(
+        &mut self,
+        ctx: &Context,
+        kv_offset: usize,
+        tokens: usize,
+    ) -> Result<()> {
         if tokens != self.tokens {
             return Err(Error::Other(format!(
                 "prefill positions len {tokens} does not match workspace signature {}",
@@ -498,7 +514,7 @@ impl PrefillWorkspace {
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
         let buffer = CudaBuffer::from_tensor(&self.positions).map_err(Error::Cuda)?;
         buffer
-            .copy_from_host(&bytes)
+            .copy_from_host_on(&bytes, ctx.stream())
             .map_err(|e| Error::Other(format!("prefill positions upload: {e}")))?;
         Ok(())
     }
@@ -624,7 +640,7 @@ impl Decoder {
                 "kv cache overflow: {kv_len} rows exceed capacity {KV_CAPACITY}"
             )));
         }
-        ws.set_positions(kv_offset, tokens)?;
+        ws.set_positions(ctx, kv_offset, tokens)?;
         let mut cur = 0usize;
         // 第 0 层的 input norm 单独跑一次；之后每层的 input norm 都并进上一层
         // MLP 后的残差加法（见循环尾），所以进入循环体时 `ws.normed` 已就绪。
@@ -640,9 +656,9 @@ impl Decoder {
             let qw = weights.get(ctx, &format!("{p}.self_attn.q.w"))?;
             let kw = weights.get(ctx, &format!("{p}.self_attn.k.w"))?;
             let vw = weights.get(ctx, &format!("{p}.self_attn.v.w"))?;
-            gemm_into(ctx, &ws.normed, &qw, &mut ws.q)?; // [T, 2048]
-            gemm_into(ctx, &ws.normed, &kw, &mut ws.k)?; // [T, 1024]
-            gemm_into(ctx, &ws.normed, &vw, &mut ws.v)?; // [T, 1024]
+            gemm_into(ctx, weights, &ws.normed, &qw, &mut ws.q)?; // [T, 2048]
+            gemm_into(ctx, weights, &ws.normed, &kw, &mut ws.k)?; // [T, 1024]
+            gemm_into(ctx, weights, &ws.normed, &vw, &mut ws.v)?; // [T, 1024]
 
             // Per-head q_norm / k_norm. Qwen3's RMSNorm multiplies the weight
             // directly, but `head_rms_norm` applies (1 + w), so the plain
@@ -698,7 +714,7 @@ impl Decoder {
                 })?;
             }
             let ow = weights.get(ctx, &format!("{p}.self_attn.o.w"))?;
-            gemm_into(ctx, &ws.attn_out, &ow, &mut ws.attn_proj)?;
+            gemm_into(ctx, weights, &ws.attn_out, &ow, &mut ws.attn_proj)?;
             let pln_w = weights.get(ctx, &format!("{p}.post_attention_layernorm.w"))?;
             residual_add_norm_into(
                 ctx,
@@ -714,10 +730,10 @@ impl Decoder {
             let residual2 = ws.hidden[cur].clone();
             let guw = weights.get(ctx, &format!("{p}.mlp.gate_up.w"))?;
             let dw = weights.get(ctx, &format!("{p}.mlp.down.w"))?;
-            gemm_into(ctx, &ws.normed2, &guw, &mut ws.fused)?; // [T, 12288]
+            gemm_into(ctx, weights, &ws.normed2, &guw, &mut ws.fused)?; // [T, 12288]
             ops::swiglu_into(ctx, &ws.fused, &ws.inner)
                 .map_err(|e| Error::Other(format!("layer {layer} swiglu: {e}")))?;
-            gemm_into(ctx, &ws.inner, &dw, &mut ws.outer)?;
+            gemm_into(ctx, weights, &ws.inner, &dw, &mut ws.outer)?;
             if layer + 1 < TXT_LAYERS {
                 let next_iln =
                     weights.get(ctx, &format!("text.layers.{}.input_layernorm.w", layer + 1))?;
@@ -759,7 +775,7 @@ impl Decoder {
     ) -> Result<i32> {
         let last = view_rows(final_hidden, row, 1, TXT_HIDDEN)?;
         let codec_head = weights.get(ctx, "codec.head.w")?; // [TXT_HIDDEN, CODEC_VOCAB]
-        gemm_into(ctx, &last, &codec_head, logits)
+        gemm_into(ctx, weights, &last, &codec_head, logits)
             .map_err(|e| Error::Other(format!("codec head gemm: {e}")))?;
         ops::argmax(ctx, ArgmaxArgs::new(logits, index))
             .map_err(|e| Error::Other(format!("argmax: {e}")))?;

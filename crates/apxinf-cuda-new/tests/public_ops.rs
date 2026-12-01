@@ -187,3 +187,118 @@ fn public_l3_capture_rejects_a_different_operator_order() {
         "unexpected error: {error}"
     );
 }
+
+#[test]
+fn qk_pair_matches_single_and_rejects_shared_output() {
+    use apxinf_cuda_new::ops::{qk_norm_rope, qk_norm_rope_pair};
+    let ctx = CudaContext::new(0).unwrap();
+    let q = bf16_tensor(0, vec![2, 64], &[1.0; 128]);
+    let k = bf16_tensor(0, vec![2, 64], &[2.0; 128]);
+    let w = bf16_tensor(0, vec![64], &[0.5; 64]);
+    let positions = ctx
+        .allocate_output(Shape::new(vec![2]), DType::I32)
+        .unwrap();
+    let mut position_bytes = Vec::new();
+    for position in [1_i32, 19] {
+        position_bytes.extend(position.to_ne_bytes());
+    }
+    CudaBuffer::from_tensor(&positions)
+        .unwrap()
+        .copy_from_host_on(&position_bytes, ctx.stream())
+        .unwrap();
+    let out = || {
+        ctx.allocate_output(Shape::new(vec![2, 64]), DType::BF16)
+            .unwrap()
+    };
+    let (mut q_ref, mut k_ref, mut q_out, mut k_out) = (out(), out(), out(), out());
+    qk_norm_rope(
+        &ctx, &q, &w, &mut q_ref, &positions, 1, 64, 64, 10000.0, 1e-5,
+    )
+    .unwrap();
+    qk_norm_rope(
+        &ctx, &k, &w, &mut k_ref, &positions, 1, 64, 64, 10000.0, 1e-5,
+    )
+    .unwrap();
+    qk_norm_rope_pair(
+        &ctx, &q, &k, &w, &w, &mut q_out, &mut k_out, &positions, 1, 1, 64, 64, 10000.0, 1e-5,
+    )
+    .unwrap();
+    ctx.synchronize().unwrap();
+    assert_eq!(values(&q_out), values(&q_ref));
+    assert_eq!(values(&k_out), values(&k_ref));
+    let mut alias = q_out.clone();
+    assert!(qk_norm_rope_pair(
+        &ctx, &q, &k, &w, &w, &mut q_out, &mut alias, &positions, 1, 1, 64, 64, 10000.0, 1e-5
+    )
+    .is_err());
+}
+
+#[test]
+fn dynamic_fa2_graph_retains_decode_metadata() {
+    use apxinf_cuda_new::ops::{
+        decode_attention_dynamic, decode_attention_dynamic_workspace_bytes, KvCacheDecodeMeta,
+    };
+    let ctx = CudaContext::new(0).unwrap();
+    let upload = |shape: Vec<usize>, value: f32| {
+        let word = bf16::from_f32(value).to_bits().to_ne_bytes();
+        let bytes = word.repeat(shape.iter().product());
+        let tensor = ctx.allocate_output(Shape::new(shape), DType::BF16).unwrap();
+        CudaBuffer::from_tensor(&tensor)
+            .unwrap()
+            .copy_from_host_on(&bytes, ctx.stream())
+            .unwrap();
+        tensor
+    };
+    let query = upload(vec![1, 1, 16, 128], 0.0);
+    let key = upload(vec![1, 4, 8, 128], 0.0);
+    let value = upload(vec![1, 4, 8, 128], 2.0);
+    let output = upload(vec![1, 1, 16, 128], 0.0);
+    let workspace = ctx
+        .allocate_output(
+            Shape::new(vec![decode_attention_dynamic_workspace_bytes().div_ceil(4)]),
+            DType::F32,
+        )
+        .unwrap();
+    let meta = KvCacheDecodeMeta::new(0, 4).unwrap();
+    meta.update(2, 1).unwrap();
+    let graph = PreparedPhase::prepare_and_capture(
+        &ctx,
+        ExecutionSession::with_capacity(4096, 0).unwrap(),
+        || {
+            decode_attention_dynamic(
+                &ctx, &query, &key, &value, &output, &workspace, &meta, 0.125,
+            )
+        },
+    )
+    .unwrap();
+    meta.update(4, 3).unwrap();
+    drop(meta);
+    let churn: Vec<_> = (0..8)
+        .map(|_| KvCacheDecodeMeta::new(0, 4).unwrap())
+        .collect();
+    for other in &churn {
+        other.update(1, 0).unwrap();
+    }
+    CudaBuffer::from_tensor(&output)
+        .unwrap()
+        .copy_from_host_on(&[0; 4096], ctx.stream())
+        .unwrap();
+    graph.replay().unwrap();
+    ctx.synchronize().unwrap();
+    assert!(values(&output).iter().all(|&x| x == 2.0));
+}
+
+#[test]
+fn code2wav_scalar_covers_rows_past_grid_y_limit() {
+    let ctx = CudaContext::new(0).unwrap();
+    let rows = 65_535 * 8 + 1;
+    let input = bf16_tensor(0, vec![rows, 1], &vec![2.0; rows]);
+    let gain = bf16_tensor(0, vec![1], &[3.0]);
+    let output = ctx
+        .allocate_output(Shape::new(vec![rows, 1]), DType::BF16)
+        .unwrap();
+    ctx.synchronize().unwrap();
+    apxinf_cuda_new::ops::channel_scale(&ctx, &input, &gain, &output).unwrap();
+    ctx.synchronize().unwrap();
+    assert!(values(&output).iter().all(|&value| value == 6.0));
+}

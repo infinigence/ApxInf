@@ -1,3 +1,4 @@
+#include <algorithm>
 // Copyright 2026 ApxInf contributors.
 #include "code2wav_ops.h"
 
@@ -25,14 +26,17 @@ __global__ void snake_beta_kernel(const __nv_bfloat16* __restrict__ input,
   const float beta = __bfloat162float(beta_exp[channel]);
   const float inv_beta =
       round_bf16(1.0f / round_bf16(beta + 1e-9f));
-  const int row_begin = blockIdx.y * kRowsPerBlock;
-  const int row_end = min(rows, row_begin + kRowsPerBlock);
-  for (int row = row_begin; row < row_end; ++row) {
-    const long long index = static_cast<long long>(row) * channels + channel;
-    const float x = __bfloat162float(input[index]);
-    const float sine = round_bf16(sinf(round_bf16(x * alpha)));
-    const float squared = round_bf16(sine * sine);
-    output[index] = __float2bfloat16(x + round_bf16(inv_beta * squared));
+  const long long stride = static_cast<long long>(gridDim.y) * kRowsPerBlock;
+  for (long long row_begin = blockIdx.y * kRowsPerBlock; row_begin < rows;
+       row_begin += stride) {
+    const long long row_end = min(static_cast<long long>(rows), row_begin + kRowsPerBlock);
+    for (long long row = row_begin; row < row_end; ++row) {
+      const long long index = static_cast<long long>(row) * channels + channel;
+      const float x = __bfloat162float(input[index]);
+      const float sine = round_bf16(sinf(round_bf16(x * alpha)));
+      const float squared = round_bf16(sine * sine);
+      output[index] = __float2bfloat16(x + round_bf16(inv_beta * squared));
+    }
   }
 }
 
@@ -129,14 +133,17 @@ __global__ void snake_beta_bias_kernel(const __nv_bfloat16* __restrict__ input,
   const float beta = __bfloat162float(beta_exp[channel]);
   const float inv_beta = round_bf16(1.0f / round_bf16(beta + 1e-9f));
   const float shift = __bfloat162float(bias[channel]);
-  const int row_begin = blockIdx.y * kRowsPerBlock;
-  const int row_end = min(rows, row_begin + kRowsPerBlock);
-  for (int row = row_begin; row < row_end; ++row) {
-    const long long index = static_cast<long long>(row) * channels + channel;
-    const float x = round_bf16(__bfloat162float(input[index]) + shift);
-    const float sine = round_bf16(sinf(round_bf16(x * alpha)));
-    const float squared = round_bf16(sine * sine);
-    output[index] = __float2bfloat16(x + round_bf16(inv_beta * squared));
+  const long long stride = static_cast<long long>(gridDim.y) * kRowsPerBlock;
+  for (long long row_begin = blockIdx.y * kRowsPerBlock; row_begin < rows;
+       row_begin += stride) {
+    const long long row_end = min(static_cast<long long>(rows), row_begin + kRowsPerBlock);
+    for (long long row = row_begin; row < row_end; ++row) {
+      const long long index = static_cast<long long>(row) * channels + channel;
+      const float x = round_bf16(__bfloat162float(input[index]) + shift);
+      const float sine = round_bf16(sinf(round_bf16(x * alpha)));
+      const float squared = round_bf16(sine * sine);
+      output[index] = __float2bfloat16(x + round_bf16(inv_beta * squared));
+    }
   }
 }
 
@@ -208,12 +215,15 @@ __global__ void channel_scale_kernel(const __nv_bfloat16* __restrict__ input,
   const int channel = blockIdx.x * blockDim.x + threadIdx.x;
   if (channel >= channels) return;
   const float scale = __bfloat162float(gamma[channel]);
-  const int row_begin = blockIdx.y * kRowsPerBlock;
-  const int row_end = min(rows, row_begin + kRowsPerBlock);
-  for (int row = row_begin; row < row_end; ++row) {
-    const long long index = static_cast<long long>(row) * channels + channel;
-    output[index] =
-        __float2bfloat16(__bfloat162float(input[index]) * scale);
+  const long long stride = static_cast<long long>(gridDim.y) * kRowsPerBlock;
+  for (long long row_begin = blockIdx.y * kRowsPerBlock; row_begin < rows;
+       row_begin += stride) {
+    const long long row_end = min(static_cast<long long>(rows), row_begin + kRowsPerBlock);
+    for (long long row = row_begin; row < row_end; ++row) {
+      const long long index = static_cast<long long>(row) * channels + channel;
+      output[index] =
+          __float2bfloat16(__bfloat162float(input[index]) * scale);
+    }
   }
 }
 
@@ -326,7 +336,7 @@ int snake_beta(const void* input, const void* alpha_exp, const void* beta_exp,
     return status_of(cudaGetLastError());
   }
   dim3 grid(static_cast<unsigned>((channels + kThreads - 1) / kThreads),
-            static_cast<unsigned>((rows + kRowsPerBlock - 1) / kRowsPerBlock));
+            static_cast<unsigned>(std::min<int64_t>(65535, (rows + kRowsPerBlock - 1) / kRowsPerBlock)));
   snake_beta_kernel<<<grid, kThreads, 0, stream>>>(
       static_cast<const __nv_bfloat16*>(input),
       static_cast<const __nv_bfloat16*>(alpha_exp),
@@ -358,7 +368,7 @@ int snake_beta_bias(const void* input, const void* bias,
     return status_of(cudaGetLastError());
   }
   dim3 grid(static_cast<unsigned>((channels + kThreads - 1) / kThreads),
-            static_cast<unsigned>((rows + kRowsPerBlock - 1) / kRowsPerBlock));
+            static_cast<unsigned>(std::min<int64_t>(65535, (rows + kRowsPerBlock - 1) / kRowsPerBlock)));
   snake_beta_bias_kernel<<<grid, kThreads, 0, stream>>>(
       static_cast<const __nv_bfloat16*>(input),
       static_cast<const __nv_bfloat16*>(bias),
@@ -410,7 +420,7 @@ int clamp_bf16(const void* input, void* output, int64_t count, float low,
 int channel_scale(const void* input, const void* gamma, void* output,
                   int64_t rows, int64_t channels, cudaStream_t stream) {
   dim3 grid(static_cast<unsigned>((channels + kThreads - 1) / kThreads),
-            static_cast<unsigned>((rows + kRowsPerBlock - 1) / kRowsPerBlock));
+            static_cast<unsigned>(std::min<int64_t>(65535, (rows + kRowsPerBlock - 1) / kRowsPerBlock)));
   channel_scale_kernel<<<grid, kThreads, 0, stream>>>(
       static_cast<const __nv_bfloat16*>(input),
       static_cast<const __nv_bfloat16*>(gamma),

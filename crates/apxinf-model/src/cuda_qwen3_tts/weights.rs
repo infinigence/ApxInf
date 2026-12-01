@@ -17,7 +17,7 @@ use apxinf_cuda_new::{transfers, CudaContext as Context};
 use half::bf16;
 
 use super::config::{
-    CODEC_VOCAB, PRED_GROUPS, PRED_HEAD_DIM, PRED_HEADS, PRED_HIDDEN, PRED_INTER, PRED_KV_HEADS,
+    CODEC_VOCAB, PRED_GROUPS, PRED_HEADS, PRED_HEAD_DIM, PRED_HIDDEN, PRED_INTER, PRED_KV_HEADS,
     PRED_LAYERS, PRED_VOCAB, TEXT_VOCAB, TXT_HEAD_DIM, TXT_HIDDEN, TXT_INTER, TXT_KV_HEADS,
     TXT_LAYERS,
 };
@@ -129,6 +129,7 @@ fn expected_loaded_tensors(switches: Switches) -> usize {
 pub struct Weights {
     host: HashMap<String, Tensor>,
     device: HashMap<String, Tensor>,
+    pub(super) w8: super::w8::W8Weights,
     total_bytes: usize,
     consumed_keys: usize,
     skipped_keys: usize,
@@ -490,6 +491,7 @@ impl Weights {
         Ok(Self {
             host,
             device: HashMap::new(),
+            w8: Default::default(),
             total_bytes,
             consumed_keys,
             skipped_keys,
@@ -644,7 +646,7 @@ impl Weights {
             if dims.len() != 2 || dims[0] % 32 != 0 || dims[1] % 64 != 0 {
                 continue;
             }
-            super::w8::register(ctx, &device)?;
+            self.w8.register(ctx, &device)?;
         }
         Ok(())
     }
@@ -785,13 +787,7 @@ fn fused_qkv(q: &Tensor, k: &Tensor, v: &Tensor, hidden: usize, kv: usize) -> Re
 /// columns first, then k: the code predictor's single-row projection layout,
 /// so the columns are copied in place and never transposed again. The q width
 /// is passed explicitly because it differs from `in_dim` here.
-fn fused_qk(
-    q: &Tensor,
-    k: &Tensor,
-    in_dim: usize,
-    q_out: usize,
-    kv: usize,
-) -> Result<Tensor> {
+fn fused_qk(q: &Tensor, k: &Tensor, in_dim: usize, q_out: usize, kv: usize) -> Result<Tensor> {
     if q.shape().dims() != [in_dim, q_out] {
         return Err(Error::Other(format!(
             "q_proj shape {:?}, expected [{in_dim}, {q_out}]",

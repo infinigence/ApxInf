@@ -7,10 +7,10 @@ use std::time::Instant;
 use apxinf_core::{Shape, Tensor};
 use apxinf_cuda_new::transfers;
 use apxinf_cuda_new::{ExecutionSession, PreparedPhase};
-use apxinf_model::qwen3_tts::code2wav::Code2WavDecoder;
-use apxinf_model::qwen3_tts::code2wav_dump::read_f32;
-use apxinf_model::qwen3_tts::decoder::DecoderStages;
-use apxinf_model::qwen3_tts::model::Qwen3TtsModel;
+use apxinf_model::cuda_qwen3_tts::code2wav::Code2WavDecoder;
+use apxinf_model::cuda_qwen3_tts::code2wav_dump::read_f32;
+use apxinf_model::cuda_qwen3_tts::decoder::DecoderStages;
+use apxinf_model::cuda_qwen3_tts::model::Qwen3TtsModel;
 use half::bf16;
 
 const TXT_HIDDEN: usize = 2048;

@@ -4,6 +4,7 @@ pub mod attention;
 pub mod cache;
 pub mod code2wav;
 pub mod conv1d;
+pub mod conv2d;
 pub mod elementwise;
 pub mod embedding;
 pub mod gather;
@@ -21,6 +22,7 @@ pub mod rope;
 pub mod sampling;
 pub(crate) mod validation;
 mod volume;
+pub mod whisper_frontend;
 
 // Keep these crate-private aliases while graph/workspace and unit tests still
 // refer to the GEMM implementation through `crate::ops`.
@@ -51,6 +53,7 @@ pub use code2wav::{
     snake_beta_bias, window_attention,
 };
 pub use conv1d::{conv1d, Conv1dAccumulation, Conv1dArgs, Conv1dSemantic};
+pub use conv2d::{conv2d, Conv2dArgs};
 pub use elementwise::add_into;
 pub use elementwise::core::{
     activation as elementwise_activation, add as elementwise_add, add_bias as elementwise_add_bias,

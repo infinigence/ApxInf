@@ -316,7 +316,7 @@ Two views, 512x512 NHWC `uint8`, batch 1.
 
 ### Qwen3-TTS
 
-The CUDA preview runs Qwen3-TTS 1.7B-Base in BF16 using the Rust model API.
+The CUDA preview runs Qwen3-TTS 1.7B-Base in BF16 using the Rust component API.
 The examples accept reference embeddings or codec codes and can render 24 kHz
 PCM.
 
@@ -545,6 +545,9 @@ format, native LIBERO sampling, and output options.
 
 ## LIBERO evaluation
 
+Linux: [Get the checkpoint](#get-the-checkpoint), [Run](#run), and [Options](#options) below.
+Native Windows: [Native Windows](#native-windows); details in [Windows + CUDA, LIBERO closed loop](doc/windows-cuda.md#libero-closed-loop).
+
 ### Get the checkpoint
 
 The published accuracy is `pi05_libero_base`, π0.5 fine-tuned on LIBERO — an
@@ -612,6 +615,16 @@ That is the published protocol: all 10 LIBERO-10 tasks x 50 episodes at seed 7
   read them, so an in-process and a websocket run stay comparable.
 - Runs are resumable: completed task/trial rows in the JSONL ledger are skipped,
   and the summary reports success rate alongside per-segment latency.
+
+### Native Windows
+
+On native Windows the closed loop is:
+
+1. `scripts\build-win.ps1 -Wheel -Libero` — build `apxinf_py` and install the pinned simulator
+2. Download the checkpoint and `norm_stats.json` (same files as **Get the checkpoint**)
+3. `scripts\run-libero-win.ps1 -ModelDir <path-to-model>` — wraps `eval_libero.py --backend in-process` with `MUJOCO_GL=glfw`
+
+Full prerequisites, flags, and troubleshooting: [Windows + CUDA, LIBERO closed loop](doc/windows-cuda.md#libero-closed-loop).
 
 
 ## π0-FAST

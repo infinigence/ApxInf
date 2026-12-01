@@ -3,6 +3,7 @@ pub(crate) mod attention;
 pub(crate) mod cache;
 pub(crate) mod code2wav;
 pub(crate) mod conv1d;
+pub(crate) mod conv2d;
 pub(crate) mod elementwise;
 pub(crate) mod embedding;
 pub(crate) mod gather;
@@ -20,6 +21,8 @@ pub(crate) mod sampling;
 pub(crate) mod status;
 pub(crate) mod types;
 pub(crate) mod volume;
+
+pub(crate) mod whisper_frontend;
 
 pub(crate) mod recurrence;
 

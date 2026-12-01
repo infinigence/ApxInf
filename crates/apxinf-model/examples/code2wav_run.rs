@@ -24,8 +24,8 @@ use std::time::Instant;
 
 use apxinf_core::{Error, Tensor};
 use apxinf_cuda_new::{ExecutionSession, PreparedPhase};
-use apxinf_model::qwen3_tts::code2wav::{Code2WavDecoder, DecodeIndices, STAGES};
-use apxinf_model::qwen3_tts::code2wav_dump::{read_f32, Tap};
+use apxinf_model::cuda_qwen3_tts::code2wav::{Code2WavDecoder, DecodeIndices, STAGES};
+use apxinf_model::cuda_qwen3_tts::code2wav_dump::{read_f32, Tap};
 
 /// Static arena for one decode shape. Allocations inside a session come from
 /// this arena instead of fresh device buffers. Measured preparation peaks:

@@ -40,9 +40,7 @@
 //! relaxed session and only then captures.
 
 use apxinf_core::{Error, Result, Shape};
-use apxinf_cuda_new::ops::{
-    self, decode_attention_dynamic, ArgmaxArgs, KvCacheAttentionArgs,
-};
+use apxinf_cuda_new::ops::{self, decode_attention_dynamic, ArgmaxArgs, KvCacheAttentionArgs};
 use apxinf_cuda_new::transfers::copy_cuda_to_cuda;
 use apxinf_cuda_new::{CudaContext as Context, ExecutionSession, PreparedPhase};
 
@@ -131,7 +129,7 @@ pub(crate) fn step_body(
         // below address exactly what each path wrote.
         let (q, k, v) = if switches.qkv_pack {
             let qkv_w = weights.get(ctx, &format!("{p}.self_attn.qkv.w"))?;
-            gemm_into(ctx, &ws.normed, &qkv_w, &mut ws.qkv)?; // [1, 4096]
+            gemm_into(ctx, weights, &ws.normed, &qkv_w, &mut ws.qkv)?; // [1, 4096]
             (
                 view_cols(&ws.qkv, 0, TXT_HIDDEN)?,
                 view_cols(&ws.qkv, TXT_HIDDEN, TXT_KV_HEADS * TXT_HEAD_DIM)?,
@@ -145,9 +143,9 @@ pub(crate) fn step_body(
             let qw = weights.get(ctx, &format!("{p}.self_attn.q.w"))?;
             let kw = weights.get(ctx, &format!("{p}.self_attn.k.w"))?;
             let vw = weights.get(ctx, &format!("{p}.self_attn.v.w"))?;
-            gemm_into(ctx, &ws.normed, &qw, &mut ws.q)?; // [1, 2048]
-            gemm_into(ctx, &ws.normed, &kw, &mut ws.k)?; // [1, 1024]
-            gemm_into(ctx, &ws.normed, &vw, &mut ws.v)?; // [1, 1024]
+            gemm_into(ctx, weights, &ws.normed, &qw, &mut ws.q)?; // [1, 2048]
+            gemm_into(ctx, weights, &ws.normed, &kw, &mut ws.k)?; // [1, 1024]
+            gemm_into(ctx, weights, &ws.normed, &vw, &mut ws.v)?; // [1, 1024]
             (ws.q.clone(), ws.k.clone(), ws.v.clone())
         };
 
@@ -288,7 +286,7 @@ pub(crate) fn step_body(
             }
         }
         let ow = weights.get(ctx, &format!("{p}.self_attn.o.w"))?;
-        gemm_into(ctx, &ws.attn_out, &ow, &mut ws.attn_proj)?;
+        gemm_into(ctx, weights, &ws.attn_out, &ow, &mut ws.attn_proj)?;
         // Residual add into the other hidden slot, fused with the
         // post-attention norm that reads that slot back.
         let pln_w = weights.get(ctx, &format!("{p}.post_attention_layernorm.w"))?;
@@ -306,10 +304,10 @@ pub(crate) fn step_body(
         let residual2 = ws.hidden[cur].clone();
         let guw = weights.get(ctx, &format!("{p}.mlp.gate_up.w"))?;
         let dw = weights.get(ctx, &format!("{p}.mlp.down.w"))?;
-        gemm_into(ctx, &ws.normed2, &guw, &mut ws.fused)?; // [1, 12288]
+        gemm_into(ctx, weights, &ws.normed2, &guw, &mut ws.fused)?; // [1, 12288]
         ops::swiglu_into(ctx, &ws.fused, &ws.inner)
             .map_err(|e| Error::Other(format!("layer {layer} swiglu: {e}")))?;
-        gemm_into(ctx, &ws.inner, &dw, &mut ws.outer)?;
+        gemm_into(ctx, weights, &ws.inner, &dw, &mut ws.outer)?;
         if layer + 1 < TXT_LAYERS {
             let next_iln =
                 weights.get(ctx, &format!("text.layers.{}.input_layernorm.w", layer + 1))?;
@@ -332,7 +330,7 @@ pub(crate) fn step_body(
     // Codec head logits + argmax into the workspace buffers.
     let last = view_rows(&ws.final_norm, 0, 1, TXT_HIDDEN)?;
     let codec_head = weights.get(ctx, "codec.head.w")?; // [TXT_HIDDEN, CODEC_VOCAB]
-    gemm_into(ctx, &last, &codec_head, &mut ws.logits)?;
+    gemm_into(ctx, weights, &last, &codec_head, &mut ws.logits)?;
     ops::argmax(ctx, ArgmaxArgs::new(&ws.logits, &ws.index))
         .map_err(|e| Error::Other(format!("argmax: {e}")))?;
     Ok(())
@@ -422,7 +420,7 @@ impl DecodeGraph {
         // 号也读它，必须先发布；decode_meta 同步更新（qwen3-asr 的 prepare
         // 侧元数据靠 step_body 里 args.valid_key_tokens/query_start 播种，
         // 这里显式 update 到设备内存，两条路都正确）。
-        ws.set_position(first_position)?;
+        ws.set_position(ctx, first_position)?;
         ws.decode_meta
             .update(first_position + 1, first_position)
             .map_err(|e| Error::Other(format!("decode meta update: {e}")))?;
@@ -456,7 +454,7 @@ impl DecodeGraph {
         ws.decode_meta
             .update(position + 1, position)
             .map_err(|e| Error::Other(format!("decode meta update: {e}")))?;
-        ws.set_position(position)?;
+        ws.set_position(ctx, position)?;
         self.phase.replay()?;
         id_to_host(ctx, &ws.index)
     }

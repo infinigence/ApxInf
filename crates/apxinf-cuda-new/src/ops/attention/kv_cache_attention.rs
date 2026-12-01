@@ -433,6 +433,11 @@ pub fn decode_attention_dynamic(
     seqused: &KvCacheDecodeMeta,
     scale: f32,
 ) -> Result<()> {
+    if seqused.device() != ctx.device_id() {
+        return Err(invalid(
+            "FA2 dynamic decode metadata is on the wrong CUDA device",
+        ));
+    }
     let q_shape = [1, 1, 16, 128];
     let q = tensor_storage(ctx, query, DType::BF16, &q_shape)?;
     let out = tensor_storage(ctx, output, DType::BF16, &q_shape)?;
@@ -472,6 +477,7 @@ pub fn decode_attention_dynamic(
             "FA2 dynamic decode workspace has {workspace_bytes} bytes, need {required}"
         )));
     }
+    seqused.retain();
     unsafe {
         status::check(abi::apxinf_decode_attention_dynamic(
             ctx.runtime(),

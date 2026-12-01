@@ -4,10 +4,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use apxinf_core::{Shape, Tensor};
 use apxinf_cuda_new::transfers;
 use apxinf_cuda_new::{CudaBuffer, CudaContext, ExecutionSession, PreparedPhase};
-use apxinf_model::qwen3_tts::code2wav::{Code2WavDecoder, DecodeIndices};
-use apxinf_model::qwen3_tts::code2wav_dump::read_f32;
-use apxinf_model::qwen3_tts::decoder::DecoderStages;
-use apxinf_model::qwen3_tts::model::{DramWarm, FirstFramePrewarm, Qwen3TtsModel};
+use apxinf_model::cuda_qwen3_tts::code2wav::{Code2WavDecoder, DecodeIndices};
+use apxinf_model::cuda_qwen3_tts::code2wav_dump::read_f32;
+use apxinf_model::cuda_qwen3_tts::decoder::DecoderStages;
+use apxinf_model::cuda_qwen3_tts::model::{DramWarm, FirstFramePrewarm, Qwen3TtsModel};
 use half::bf16;
 
 const TXT_HIDDEN: usize = 2048;
@@ -30,7 +30,11 @@ fn arg_value(args: &[String], name: &str) -> Option<String> {
         .cloned()
 }
 
-fn number(args: &[String], name: &str, default: usize) -> Result<usize, Box<dyn std::error::Error>> {
+fn number(
+    args: &[String],
+    name: &str,
+    default: usize,
+) -> Result<usize, Box<dyn std::error::Error>> {
     match arg_value(args, name) {
         Some(value) => Ok(value
             .parse()
@@ -361,8 +365,10 @@ fn codec_graph(
     let capacity = session_bytes();
     let t_build = Instant::now();
     let indices = decoder.upload_indices(codes, frames)?;
-    let session =
-        ExecutionSession::with_capacity_pinning_prepared_buffers(capacity, decoder.ctx().device_id())?;
+    let session = ExecutionSession::with_capacity_pinning_prepared_buffers(
+        capacity,
+        decoder.ctx().device_id(),
+    )?;
     let mut waveform: Option<Tensor> = None;
     let phase = PreparedPhase::prepare_and_capture(decoder.ctx(), session, || {
         waveform = Some(decoder.decode_indices(&indices, frames)?);
@@ -453,7 +459,13 @@ impl CodecPrecap {
         codes: &[i32],
         valid_frames: usize,
     ) -> Result<(f64, Vec<f32>), Box<dyn std::error::Error>> {
-        rewrite_indices(decoder.ctx(), self.indices.ids(), codes, valid_frames, self.frames)?;
+        rewrite_indices(
+            decoder.ctx(),
+            self.indices.ids(),
+            codes,
+            valid_frames,
+            self.frames,
+        )?;
         let t_replay = Instant::now();
         self.phase.replay()?;
         let mut samples = read_f32(decoder.ctx(), &self.waveform)?;
@@ -514,7 +526,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ready_wait_ms = env_number("APXINF_TTS_READY_WAIT_MS").unwrap_or(0);
     let warm_arrive = env_flag("APXINF_TTS_WARM_ARRIVE");
     let keepalive_ms = env_number("APXINF_TTS_WARM_KEEPALIVE").unwrap_or(0);
-    let keepalive_mib = env_number("APXINF_TTS_WARM_KEEPALIVE_MIB").unwrap_or(4).max(1);
+    let keepalive_mib = env_number("APXINF_TTS_WARM_KEEPALIVE_MIB")
+        .unwrap_or(4)
+        .max(1);
     let frames_arg = match arg_value(&args, "--frames") {
         Some(value) => Some(
             value
@@ -552,6 +566,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut model: Option<Qwen3TtsModel> = None;
     let mut step_bits: Vec<u16> = Vec::new();
     let mut prefill_ms = 0.0f64;
+    let mut first_request_start = None;
     let mut prefill_warmup_ms = 0.0f64;
     let mut position_base = PREFILL_TOKENS;
     let mut first_code = 0i32;
@@ -592,10 +607,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let loaded = Qwen3TtsModel::load(Path::new(&checkpoint), 0, true)?;
 
-        let embeds = Tensor::from_bf16(
-            Shape::new(vec![PREFILL_TOKENS, TXT_HIDDEN]),
-            &prefill_flat,
-        )?;
+        let embeds =
+            Tensor::from_bf16(Shape::new(vec![PREFILL_TOKENS, TXT_HIDDEN]), &prefill_flat)?;
         let embeds_dev = transfers::to_cuda(&embeds, 0)?;
 
         // W1 ②：到达时预热（`APXINF_TTS_WARM_ARRIVE=1`）。只在能真正与
@@ -778,6 +791,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("[warm] request at_ns={}", epoch_ns());
         }
         let t_prefill = Instant::now();
+        first_request_start = Some(t_prefill);
         first_code = loaded.prefill(&embeds_dev, None)?;
         prefill_ms = millis(t_prefill);
         eprintln!("[e2e] prefill first_code={first_code}");
@@ -837,6 +851,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut seg_cp_single_all: Vec<f64> = Vec::new();
 
     for rep in 0..repeat {
+        let step_start = Instant::now();
         let decode_ms;
         let decode_probe_ms;
         let cp_ms;
@@ -892,13 +907,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 all_codes.push(first_code);
                 all_codes.extend_from_slice(&predicted0);
-                let mut cp_mark = if seg { t_cp.elapsed() } else { std::time::Duration::ZERO };
+                let mut cp_mark = if seg {
+                    t_cp.elapsed()
+                } else {
+                    std::time::Duration::ZERO
+                };
                 for frame in 0..frames - 1 {
                     let predicted = model.predictor_step(&hiddens[frame], talker_codes[frame])?;
                     if seg {
                         let elapsed = t_cp.elapsed();
-                        rep_cp_single
-                            .push(elapsed.saturating_sub(cp_mark).as_secs_f64() * 1e3);
+                        rep_cp_single.push(elapsed.saturating_sub(cp_mark).as_secs_f64() * 1e3);
                         cp_mark = elapsed;
                     }
                     all_codes.push(talker_codes[frame]);
@@ -948,6 +966,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
 
         audio_seconds = samples.len() as f64 / SAMPLE_RATE;
+        let (wall_kind, start) = match (rep, first_request_start, idle_ms) {
+            (0, Some(start), 0) => ("prefill_to_pcm", start),
+            (0, Some(_), _) => ("decode_to_pcm_after_idle", step_start),
+            (0, None, _) => ("codec_only", step_start),
+            (_, Some(_), _) => ("continuation", step_start),
+            (_, None, _) => ("codec_only", step_start),
+        };
+        let wall_ms = millis(start);
+        let wall_rtf = if audio_seconds > 0.0 {
+            wall_ms / 1e3 / audio_seconds
+        } else {
+            f64::NAN
+        };
+        eprintln!("[e2e-wall] i={rep} kind={wall_kind} wall_ms={wall_ms:.2} rtf={wall_rtf:.4} valid_frames={valid_frames}");
         eprintln!(
             "[e2e-rep] i={rep} decode={decode_ms:.2} decode_probe={decode_probe_ms:.2} cp={cp_ms:.2} codec={codec_ms:.2} samples={}",
             samples.len()
@@ -1058,8 +1090,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let decode_probe_ms = median(&mut probe_times);
     let cp_ms = median(&mut cp_times);
     let codec_ms = median(&mut codec_times);
-    let total_ms = prefill_ms + decode_ms + cp_ms + codec_ms;
-    let rtf = total_ms / 1e3 / audio_seconds;
+    let stage_sum_ms = prefill_ms + decode_ms + cp_ms + codec_ms;
+    let stage_rtf = stage_sum_ms / 1e3 / audio_seconds;
     let codes_match = match (&model, mismatches) {
         (None, _) => "n/a",
         (Some(_), 0) => "yes",
@@ -1067,7 +1099,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let codec_mode = if codec_eager { "eager" } else { "graph" };
     println!(
-        "[e2e] prefill_warmup={prefill_warmup_ms:.2} prefill={prefill_ms:.2} decode={decode_ms:.2} decode_probe={decode_probe_ms:.2} cp={cp_ms:.2} codec={codec_ms:.2} total={total_ms:.2} audio={audio_seconds:.3} rtf={rtf:.4} frames={frames}"
+        "[e2e] prefill_warmup={prefill_warmup_ms:.2} prefill={prefill_ms:.2} decode={decode_ms:.2} decode_probe={decode_probe_ms:.2} cp={cp_ms:.2} codec={codec_ms:.2} stage_sum={stage_sum_ms:.2} audio={audio_seconds:.3} stage_rtf={stage_rtf:.4} frames={frames}"
     );
     println!("[e2e] codes_match={codes_match}");
     let external_note = if external_codes.is_some() {
@@ -1075,7 +1107,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         ""
     };
-    println!("[e2e] note: text-frontend(tok/speaker/ICL) NOT included codec={codec_mode}{external_note}");
+    println!(
+        "[e2e] note: text-frontend(tok/speaker/ICL) NOT included codec={codec_mode}{external_note}"
+    );
 
     let talker_upload = model
         .as_ref()

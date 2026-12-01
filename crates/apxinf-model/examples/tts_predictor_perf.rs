@@ -21,11 +21,11 @@ use std::time::{Duration, Instant};
 
 use apxinf_core::{Shape, Tensor};
 use apxinf_cuda_new::transfers;
-use apxinf_model::qwen3_tts::config::{
+use apxinf_model::cuda_qwen3_tts::config::{
     PRED_GROUPS, PRED_HEADS, PRED_HEAD_DIM, PRED_HIDDEN, PRED_INTER, PRED_KV_HEADS, PRED_LAYERS,
     PRED_ROWS, PRED_VOCAB, TXT_HIDDEN,
 };
-use apxinf_model::qwen3_tts::model::Qwen3TtsModel;
+use apxinf_model::cuda_qwen3_tts::model::Qwen3TtsModel;
 use half::bf16;
 
 const PREFILL_TOKENS: usize = 114;

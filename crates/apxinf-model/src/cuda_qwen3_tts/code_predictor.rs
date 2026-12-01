@@ -170,7 +170,12 @@ impl PredictorWorkspace {
     /// normed hidden (straight into `smtp_in` row 0, the row the prefix
     /// projection reads) and the talker's own code (`codes[0]`). Both are
     /// synchronous H2D copies outside the graph.
-    pub(crate) fn set_frame(&self, last_hidden: &[bf16], first_code: i32) -> Result<()> {
+    pub(crate) fn set_frame(
+        &self,
+        ctx: &Context,
+        last_hidden: &[bf16],
+        first_code: i32,
+    ) -> Result<()> {
         if last_hidden.len() != TXT_HIDDEN {
             return Err(Error::Other(format!(
                 "predictor frame hidden len {}, expected {TXT_HIDDEN}",
@@ -184,11 +189,11 @@ impl PredictorWorkspace {
         let row0 = view_rows(&self.smtp_in, 0, 1, TXT_HIDDEN)?;
         let frame = CudaBuffer::from_tensor(&row0).map_err(Error::Cuda)?;
         frame
-            .copy_from_host(&bytes)
+            .copy_from_host_on(&bytes, ctx.stream())
             .map_err(|e| Error::Other(format!("predictor frame upload: {e}")))?;
         let code = view_i32(&self.codes, 0, 1)?;
         let code = CudaBuffer::from_tensor(&code).map_err(Error::Cuda)?;
-        code.copy_from_host(&first_code.to_le_bytes())
+        code.copy_from_host_on(&first_code.to_le_bytes(), ctx.stream())
             .map_err(|e| Error::Other(format!("predictor first code upload: {e}")))?;
         Ok(())
     }
@@ -257,7 +262,7 @@ fn predictor_layers(
 
         let vw = weights.get(ctx, &format!("{p}.self_attn.v.w"))?;
         let mut v = caches.rows(&caches.values[layer], write_row, tokens)?;
-        gemm_into(ctx, &normed, &vw, &mut v)?;
+        gemm_into(ctx, weights, &normed, &vw, &mut v)?;
 
         // A single-row step may project q and k in one gemm over the packed
         // weight and read them back as column views; a two-row pass cannot,
@@ -265,7 +270,7 @@ fn predictor_layers(
         // is off or the pass is two rows wide, both keep the two gemms.
         let (q_flat, k_flat) = if switches.qk_pack && tokens == 1 {
             let qkw = weights.get(ctx, &format!("{p}.self_attn.qk.w"))?;
-            gemm_into(ctx, &normed, &qkw, &mut ws.qk)?;
+            gemm_into(ctx, weights, &normed, &qkw, &mut ws.qk)?;
             (
                 view_cols(&ws.qk, 0, PRED_HEADS * PRED_HEAD_DIM)?
                     .reshape(Shape::new(vec![PRED_HEADS, PRED_HEAD_DIM]))?,
@@ -281,8 +286,8 @@ fn predictor_layers(
             let kw = weights.get(ctx, &format!("{p}.self_attn.k.w"))?;
             let mut q = view_rows(&ws.q, 0, tokens, PRED_HEADS * PRED_HEAD_DIM)?;
             let mut k = view_rows(&ws.k, 0, tokens, PRED_KV_HEADS * PRED_HEAD_DIM)?;
-            gemm_into(ctx, &normed, &qw, &mut q)?;
-            gemm_into(ctx, &normed, &kw, &mut k)?;
+            gemm_into(ctx, weights, &normed, &qw, &mut q)?;
+            gemm_into(ctx, weights, &normed, &kw, &mut k)?;
             (
                 view_rows(&ws.q, 0, tokens * PRED_HEADS, PRED_HEAD_DIM)?,
                 view_rows(&ws.k, 0, tokens * PRED_KV_HEADS, PRED_HEAD_DIM)?,
@@ -316,9 +321,7 @@ fn predictor_layers(
                 ROPE_THETA,
                 RMS_EPS,
             )
-            .map_err(|e| {
-                Error::Other(format!("predictor layer {layer} qk norm+rope pair: {e}"))
-            })?;
+            .map_err(|e| Error::Other(format!("predictor layer {layer} qk norm+rope pair: {e}")))?;
             (
                 q_normed.reshape(Shape::new(vec![tokens, PRED_HEADS, PRED_HEAD_DIM]))?,
                 k_normed.reshape(Shape::new(vec![tokens, PRED_KV_HEADS, PRED_HEAD_DIM]))?,
@@ -383,7 +386,7 @@ fn predictor_layers(
         let attn_flat = view_rows(&ws.attn_out, 0, tokens, PRED_HEADS * PRED_HEAD_DIM)?;
         let ow = weights.get(ctx, &format!("{p}.self_attn.o.w"))?;
         let mut attn_proj = view_rows(&ws.attn_proj, 0, tokens, PRED_HIDDEN)?;
-        gemm_into(ctx, &attn_flat, &ow, &mut attn_proj)?;
+        gemm_into(ctx, weights, &attn_flat, &ow, &mut attn_proj)?;
         let next = view_rows(&ws.hidden[(cur + 1) % 2], 0, tokens, PRED_HIDDEN)?;
         let pln_w = weights.get(ctx, &format!("{p}.post_attention_layernorm.w"))?;
         let mut normed2 = view_rows(&ws.normed2, 0, tokens, PRED_HIDDEN)?;
@@ -394,12 +397,12 @@ fn predictor_layers(
         let guw = weights.get(ctx, &format!("{p}.mlp.gate_up.w"))?;
         let dw = weights.get(ctx, &format!("{p}.mlp.down.w"))?;
         let mut fused = view_rows(&ws.fused, 0, tokens, 2 * PRED_INTER)?;
-        gemm_into(ctx, &normed2, &guw, &mut fused)?;
+        gemm_into(ctx, weights, &normed2, &guw, &mut fused)?;
         let inner = view_rows(&ws.inner, 0, tokens, PRED_INTER)?;
         ops::swiglu_into(ctx, &fused, &inner)
             .map_err(|e| Error::Other(format!("predictor layer {layer} swiglu: {e}")))?;
         let mut outer = view_rows(&ws.outer, 0, tokens, PRED_HIDDEN)?;
-        gemm_into(ctx, &inner, &dw, &mut outer)?;
+        gemm_into(ctx, weights, &inner, &dw, &mut outer)?;
         let mut next2 = view_rows(&ws.hidden[(cur + 1) % 2], 0, tokens, PRED_HIDDEN)?;
         if layer + 1 < PRED_LAYERS {
             let next_iln = weights.get(
@@ -438,7 +441,7 @@ fn head_to_code(
     let last = view_rows(&ws.final_norm, tokens - 1, 1, PRED_HIDDEN)?;
     let head = weights.get(ctx, &format!("predictor.head.{group}.w"))?;
     let mut logits = view_rows(&ws.logits, tokens - 1, 1, PRED_VOCAB)?;
-    gemm_into(ctx, &last, &head, &mut logits)?;
+    gemm_into(ctx, weights, &last, &head, &mut logits)?;
     let dst = view_i32(&ws.codes, group + 1, 1)?;
     ops::argmax(ctx, ArgmaxArgs::new(&logits, &dst))
         .map_err(|e| Error::Other(format!("predictor head {group} argmax: {e}")))?;
