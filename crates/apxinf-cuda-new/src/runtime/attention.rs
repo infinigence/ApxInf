@@ -476,3 +476,95 @@ pub fn flash_into(
         )
     })
 }
+
+/// Bytes of caller-owned workspace required by [`flash_split_into`].
+pub fn flash_split_workspace_bytes(kv_heads: usize, head_dim: usize) -> usize {
+    use crate::ffi::abi::attention as abi;
+    unsafe {
+        abi::apxinf_attention_fixed_decode_flash_splitkv_workspace_bytes(
+            kv_heads as u32,
+            head_dim as u32,
+        )
+    }
+}
+
+/// Split-KV variant of [`flash_into`]: same semantics and cache
+/// layout, but the KV range is split across blocks and one block serves a
+/// whole GQA group, so long contexts use the whole GPU and each K/V row is
+/// read once per group. Supports `head_dim` 64/128 and `heads / kv_heads <= 8`.
+///
+/// `workspace` holds per-split partials plus per-KV-head completion counters.
+/// It must be zero-filled once at allocation; every launch leaves the counters
+/// at zero again. Launches sharing a workspace must be stream-ordered.
+#[allow(clippy::too_many_arguments)]
+pub fn flash_split_into(
+    ctx: &CudaContext,
+    query: &CudaBuffer,
+    key_cache: &CudaBuffer,
+    value_cache: &CudaBuffer,
+    output: &CudaBuffer,
+    workspace: &CudaBuffer,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    bucket_kv_len: usize,
+    max_seq_len: usize,
+    scale: f32,
+    position: crate::CudaDeviceAddress,
+) -> Result<()> {
+    use crate::ffi::abi::attention as abi;
+    use crate::ops::validation::{
+        check_cuda, checked_bytes, require_address, require_buffers, require_finite,
+    };
+    require_finite("split-KV flash attention", &[scale])?;
+    if heads == 0
+        || kv_heads == 0
+        || heads % kv_heads != 0
+        || heads / kv_heads > 8
+        || !matches!(head_dim, 64 | 128)
+        || bucket_kv_len > max_seq_len
+    {
+        return Err(Error::Other(
+            "split-KV flash attention received unsupported head or sequence dimensions".into(),
+        ));
+    }
+    let query_size = checked_bytes(DType::BF16, &[heads, head_dim], "split-KV flash attention")?;
+    let cache_size = checked_bytes(
+        DType::BF16,
+        &[kv_heads, max_seq_len, head_dim],
+        "split-KV flash attention",
+    )?;
+    require_buffers(
+        ctx,
+        "split-KV flash attention",
+        &[
+            ("query", query, query_size),
+            ("key cache", key_cache, cache_size),
+            ("value cache", value_cache, cache_size),
+            ("output", output, query_size),
+            (
+                "workspace",
+                workspace,
+                flash_split_workspace_bytes(kv_heads, head_dim),
+            ),
+        ],
+    )?;
+    require_address(ctx, "split-KV flash attention", "position", position, 4)?;
+    check_cuda(unsafe {
+        abi::apxinf_attention_fixed_decode_flash_splitkv_bf16(
+            query.ptr(),
+            key_cache.ptr(),
+            value_cache.ptr(),
+            output.ptr(),
+            workspace.ptr(),
+            heads as u32,
+            kv_heads as u32,
+            head_dim as u32,
+            bucket_kv_len as u32,
+            max_seq_len as u32,
+            scale,
+            position.ptr(),
+            ctx.stream().handle(),
+        )
+    })
+}
