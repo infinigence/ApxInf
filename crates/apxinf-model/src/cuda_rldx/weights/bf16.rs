@@ -1,0 +1,29 @@
+use std::collections::HashMap;
+
+use apxinf_core::{Error, Result, Tensor};
+use apxinf_cuda_new::transfers;
+
+use super::host::HostWeights;
+
+pub(crate) fn upload(host: &HostWeights, device: usize) -> Result<HashMap<String, Tensor>> {
+    let mut tensors = HashMap::new();
+    for (name, value) in &host.tensors {
+        let shape = value.shape().dims();
+        let selected = if name.ends_with(".W") || name.ends_with(".b") {
+            if shape.first() != Some(&36) {
+                return Err(Error::Other(format!(
+                    "RLDX invalid embodiment bank: {name}"
+                )));
+            }
+            let shape = shape[1..].to_vec();
+            let count = shape.iter().product::<usize>();
+            Tensor::from_bf16(shape, &value.as_bf16()?[..count])?
+        } else if name.ends_with("patch_embed.proj.weight") {
+            value.reshape(vec![1152, 1536])?
+        } else {
+            value.clone()
+        };
+        tensors.insert(name.clone(), transfers::to_cuda(&selected, device)?);
+    }
+    Ok(tensors)
+}
