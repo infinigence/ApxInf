@@ -13,11 +13,11 @@ use apxinf_cuda_new::{
     CudaNewBackend as CudaBackend, HostMappedBuffer,
 };
 
-/// Ampere BF16 tensor cores want M multiple of 8. Decode `wo` is 1×hidden×q_dim
-/// and cuBLAS otherwise picks `gemvNSP` (~58% of the DRAM roof). Padding the
-/// activation to 8 rows keeps the weight traffic identical and switches to the
-/// same Ampere GEMM the other projections already use.
-const WO_GEMM_ROWS: usize = 8;
+/// Ampere BF16 tensor cores want M multiple of 8. Decode `M=1` packed QKV
+/// (1×2560×2048) is the remaining `gemvNSP` on Orin; `wo` already picked
+/// Ampere at M=1, but padding both keeps one tile family. Extra rows are
+/// zeros, so row 0 is unchanged and weight traffic is identical.
+const AMPERE_GEMM_ROWS: usize = 8;
 
 // ── Config + weight view types (model-level, not backend) ───────────────
 
@@ -109,21 +109,20 @@ struct DecodeWorkspace {
     x: CudaBuffer,      // [hidden] flowing residual
     logits: CudaBuffer, // [vocab] — device mem (GPU→host mapped write is
     // slower on Tegra due to coherency; D2H copy wins)
-    norm_out: CudaBuffer,     // [hidden] pre-attn normed (reused across layers)
-    q: CudaBuffer,            // [n_heads * head_dim]
-    k: CudaBuffer,            // [n_kv_heads*head_dim]
-    v: CudaBuffer,            // [n_kv_heads*head_dim]
-    qkv: CudaBuffer,          // [q_dim + 2*kv_proj] fused QKV output
+    // Padded to 8 rows so packed QKV uses Ampere GEMM. RMS / RoPE / lm_head
+    // only touch row 0; rows 1–7 stay zero.
+    norm_out: CudaBuffer, // [AMPERE_GEMM_ROWS * hidden]
+    q: CudaBuffer,        // [n_heads * head_dim]
+    k: CudaBuffer,        // [n_kv_heads*head_dim]
+    v: CudaBuffer,        // [n_kv_heads*head_dim]
+    qkv: CudaBuffer,      // [AMPERE_GEMM_ROWS * (q_dim + 2*kv_proj)]
     gate_up: CudaBuffer,      // [2*intermediate] fused Gate/Up output
     q_rope: CudaBuffer,       // [n_heads * head_dim]
     k_rope: CudaBuffer,       // [n_kv_heads*head_dim]
     scores: CudaBuffer,       // [n_heads * max_seq_len]
     attn_weights: CudaBuffer, // [n_heads * max_seq_len]
-    // Padded to 8 rows so cuBLAS picks Ampere tensor GEMM instead of gemvNSP
-    // for the 1×2048×2048 `wo` projection. Only row 0 is written by attention
-    // and consumed by the residual.
-    attn_out: CudaBuffer,  // [WO_GEMM_ROWS * n_heads * head_dim]
-    attn_proj: CudaBuffer, // [WO_GEMM_ROWS * hidden] (wo output)
+    attn_out: CudaBuffer,  // [AMPERE_GEMM_ROWS * n_heads * head_dim]
+    attn_proj: CudaBuffer, // [AMPERE_GEMM_ROWS * hidden] (wo output)
     ffn_norm_out: CudaBuffer, // [hidden]
     gate: CudaBuffer,         // [intermediate]
     gate_silu: CudaBuffer,    // [intermediate]
@@ -148,18 +147,18 @@ impl DecodeWorkspace {
             dtype: cfg.dtype,
             x: f(h)?,
             logits: f(vocab)?,
-            norm_out: f(h)?,
+            norm_out: f(AMPERE_GEMM_ROWS * h)?,
             q: f(q_dim)?,
             k: f(kv)?,
             v: f(kv)?,
-            qkv: f(q_dim + 2 * kv)?,
+            qkv: f(AMPERE_GEMM_ROWS * (q_dim + 2 * kv))?,
             gate_up: f(2 * inter)?,
             q_rope: f(q_dim)?,
             k_rope: f(kv)?,
             scores: f(scores_n)?,
             attn_weights: f(scores_n)?,
-            attn_out: f(WO_GEMM_ROWS * q_dim)?,
-            attn_proj: f(WO_GEMM_ROWS * h)?,
+            attn_out: f(AMPERE_GEMM_ROWS * q_dim)?,
+            attn_proj: f(AMPERE_GEMM_ROWS * h)?,
             ffn_norm_out: f(h)?,
             gate: f(inter)?,
             gate_silu: f(inter)?,
@@ -192,6 +191,14 @@ fn weight_view(tensor: &Tensor, device_id: usize) -> Result<CudaBuffer> {
 fn activation_view(buffer: &CudaBuffer, elements: usize, dtype: DType) -> Result<Tensor> {
     buffer
         .as_tensor(Shape::new(vec![elements]), dtype)
+        .map_err(Error::Cuda)
+}
+
+/// First row of an Ampere-padded activation. RMS / RoPE / lm_head need an
+/// exact-size view; `as_tensor` rejects a longer buffer.
+fn row0(buffer: &CudaBuffer, cols: usize, dtype: DType) -> Result<CudaBuffer> {
+    buffer
+        .view(0, cols * dtype.size_in_bytes())
         .map_err(Error::Cuda)
 }
 
@@ -318,12 +325,13 @@ fn decode_forward_capturable(
 
     // Layer 0 pre-attention norm (standalone — subsequent layers' norms are
     // fused into the previous layer's post-FFN rms_norm_add).
+    let norm_row = row0(&ws.norm_out, hidden, dtype)?;
     stable_rms_norm(
         ctx,
         dtype,
         &ws.x,
         weights.layers[0].attn_norm_weight,
-        &ws.norm_out,
+        &norm_row,
         1,
         hidden,
         cfg.rms_norm_eps,
@@ -332,14 +340,21 @@ fn decode_forward_capturable(
     for (i, layer) in weights.layers.iter().enumerate() {
         let kv_proj = n_kv_heads * head_dim;
         let (q_view, k_view, v_view) = if let Some(qkv_w) = layer.qkv_packed {
-            let norm_view = ws
-                .norm_out
-                .view(0, ws.norm_out.len())
-                .map_err(Error::Cuda)?;
             let qkv_wv = weight_view(qkv_w, device_id)?;
             let fused_n = q_dim + 2 * kv_proj;
+            // M is padded to AMPERE_GEMM_ROWS so cuBLAS uses Ampere tensor
+            // GEMM instead of gemvNSP. Only row 0 of norm_out is live.
             ops::gemm::write(
-                ctx, dtype, 1, fused_n, hidden, 1.0, &norm_view, &qkv_wv, 0.0, &ws.qkv,
+                ctx,
+                dtype,
+                AMPERE_GEMM_ROWS,
+                fused_n,
+                hidden,
+                1.0,
+                &ws.norm_out,
+                &qkv_wv,
+                0.0,
+                &ws.qkv,
             )?;
             (
                 ws.qkv.view(0, q_dim * elem).map_err(Error::Cuda)?,
@@ -351,10 +366,7 @@ fn decode_forward_capturable(
                     .map_err(Error::Cuda)?,
             )
         } else {
-            let norm_view = ws
-                .norm_out
-                .view(0, ws.norm_out.len())
-                .map_err(Error::Cuda)?;
+            let norm_view = row0(&ws.norm_out, hidden, dtype)?;
             let wq_v = weight_view(layer.wq, device_id)?;
             let wk_v = weight_view(layer.wk, device_id)?;
             let wv_v = weight_view(layer.wv, device_id)?;
@@ -569,7 +581,7 @@ fn decode_forward_capturable(
             }
         }
 
-        // wo projection. M is padded to WO_GEMM_ROWS so cuBLAS uses Ampere
+        // wo projection. M is padded to AMPERE_GEMM_ROWS so cuBLAS uses Ampere
         // tensor GEMM; only row 0 of attn_out is live (zeros below).
         let ao_view = ws
             .attn_out
@@ -579,7 +591,7 @@ fn decode_forward_capturable(
         ops::gemm::write(
             ctx,
             dtype,
-            WO_GEMM_ROWS,
+            AMPERE_GEMM_ROWS,
             hidden,
             q_dim,
             1.0,
@@ -697,7 +709,7 @@ fn decode_forward_capturable(
                 &ws.x,
                 &ws.mlp_out,
                 next_norm_w,
-                &ws.norm_out,
+                &norm_row,
                 1,
                 hidden,
                 cfg.rms_norm_eps,
@@ -711,7 +723,7 @@ fn decode_forward_capturable(
                 dtype,
                 &ws.x,
                 next_norm_w,
-                &ws.norm_out,
+                &norm_row,
                 1,
                 hidden,
                 cfg.rms_norm_eps,
@@ -719,11 +731,9 @@ fn decode_forward_capturable(
         }
     }
 
-    // lm_head matmul (norm_out already holds the final normed output)
-    let no_view = ws
-        .norm_out
-        .view(0, ws.norm_out.len())
-        .map_err(Error::Cuda)?;
+    // lm_head stays M=1: padding it to 8 rows would reread the 267M vocab
+    // weights eight times (~4.3 GB/tok).
+    let no_view = row0(&ws.norm_out, hidden, dtype)?;
     let ow_v = weight_view(weights.output_weight, device_id)?;
     ops::gemm::write(
         ctx, dtype, 1, vocab, hidden, 1.0, &no_view, &ow_v, 0.0, &ws.logits,
