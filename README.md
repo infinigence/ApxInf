@@ -314,15 +314,6 @@ Two views, 512x512 NHWC `uint8`, batch 1.
 | RTX 4090 | BF16 | 13.47 ms | 74.2 Hz |
 
 
-### Qwen3-TTS
-
-The CUDA preview runs Qwen3-TTS 1.7B-Base in BF16 using the Rust component API.
-The examples accept reference embeddings or codec codes and can render 24 kHz
-PCM.
-
-[Checkpoint layout, reference inputs and Rust examples](doc/qwen3-tts.md).
-
-
 ## Port a new model with an agent
 
 `skills/model-port-workflow` drives the whole sequence.
