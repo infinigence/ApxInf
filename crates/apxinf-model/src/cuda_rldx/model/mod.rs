@@ -14,6 +14,7 @@ pub(crate) struct RldxModel {
     weights: HashMap<String, Tensor>,
     vision: VisionProfile,
     action: ActionProfile,
+    gemm_policy: apxinf_cuda_new::ops::GemmPolicy,
 }
 
 impl RldxModel {
@@ -21,6 +22,7 @@ impl RldxModel {
         context: Arc<CudaContext>,
         host: HostWeights,
         weights: HashMap<String, Tensor>,
+        gemm_policy: apxinf_cuda_new::ops::GemmPolicy,
     ) -> Result<Self> {
         let vision = VisionProfile::new(
             &context,
@@ -33,6 +35,7 @@ impl RldxModel {
             weights,
             vision,
             action,
+            gemm_policy,
         })
     }
 
@@ -46,6 +49,7 @@ impl RldxModel {
         let blocks = Bf16Blocks {
             context: &self.context,
             weights: &self.weights,
+            gemm_policy: &self.gemm_policy,
         };
         let (images, deepstack) = self.vision.forward(&blocks, patches)?;
         let cognition = text.forward(&blocks, &images, &deepstack)?;

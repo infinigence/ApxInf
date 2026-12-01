@@ -44,12 +44,6 @@ pub(crate) fn load(
             "RLDX does not support shape overrides or FP8 calibration".into(),
         ));
     }
-    if options.autotune {
-        return Err(Error::Other(
-            "RLDX BF16 currently pins its validated baseline operators; autotune is unsupported"
-                .into(),
-        ));
-    }
     let root = if path.is_dir() {
         path
     } else {
@@ -65,10 +59,17 @@ pub(crate) fn load(
     }
     let host = HostWeights::load(path)?;
     let weights = bf16::upload(&host, 0)?;
+    let recipe = crate::auto::cuda_recipe_options(options)?;
+    let gemm_policy = apxinf_cuda_new::ops::GemmPolicy {
+        online_tune: recipe.online_tune,
+        cache_dir: recipe.cache_dir,
+        ..Default::default()
+    };
     let model = Rc::new(RldxModel::new(
         Arc::clone(backend.shared_context()),
         host,
         weights,
+        gemm_policy,
     )?);
     Ok(LoadedModel::Vla(Box::new(RldxModelRunner::new(
         model,

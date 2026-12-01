@@ -132,4 +132,3 @@ Descriptor tensor(int64_t id, std::vector<int64_t> dimensions) {
   }
   void enqueue() { ck(lib.cudnnBackendExecute_fn(handle, plan, pack)); }
 };
-

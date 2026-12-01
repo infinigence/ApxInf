@@ -36,6 +36,23 @@ pub(crate) fn upload(host: &HostWeights, device: usize) -> Result<HashMap<String
         } else {
             value.clone()
         };
+        let selected = if selected.shape().dims().len() == 2
+            && name.ends_with(".weight")
+            && !name.contains("embed_tokens")
+            && !name.contains("pos_embed")
+            && !name.contains("position_embedding")
+        {
+            let dimensions = selected.shape().dims();
+            let source = selected.as_bf16()?;
+            let transposed = (0..dimensions[1])
+                .flat_map(|column| {
+                    (0..dimensions[0]).map(move |row| source[row * dimensions[1] + column])
+                })
+                .collect::<Vec<_>>();
+            Tensor::from_bf16(vec![dimensions[1], dimensions[0]], &transposed)?
+        } else {
+            selected
+        };
         tensors.insert(name.clone(), transfers::to_cuda(&selected, device)?);
     }
     Ok(tensors)

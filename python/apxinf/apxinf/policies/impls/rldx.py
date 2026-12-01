@@ -64,8 +64,6 @@ class RldxPolicy:
                         processor=None, processor_assets=None, seed=0, autotune=False, tactics=None):
         if model_variant not in ("auto", "bf16"):
             raise ValueError("RLDX supports model_variant=auto or bf16")
-        if autotune:
-            raise ValueError("RLDX currently requires autotune=False")
         model_dir = Path(model_dir)
         if processor is None:
             processor = _load_processor(model_dir, processor_assets)
@@ -74,7 +72,7 @@ class RldxPolicy:
 
             model_runner = apxinf_py.ModelRunner.load(
                 "RLDX-1", model_dir, device=device, model_variant=model_variant,
-                sampling_seed=int(seed), autotune=False,
+                sampling_seed=int(seed), autotune=bool(autotune),
                 tactics=str(tactics) if tactics is not None else None,
             )
         return cls(model_runner, processor=processor, seed=seed)

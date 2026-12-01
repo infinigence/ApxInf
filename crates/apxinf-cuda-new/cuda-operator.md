@@ -600,6 +600,27 @@ retain the input, index map, output and execution; enqueue has no allocation,
 host transfer or tuning. Noncontiguous selection and graph lifetime are tested
 in `tests/mixed_precision_ops.rs`.
 
+<!-- l3-operator:HalfSplitTableBf16RoPE -->
+## HalfSplitTableBf16RoPE
+
+`ops::rope::apply_half_split_table_bf16(ctx, input, cos, sin, output, round_products)`
+applies half-split rotary embedding and writes BF16 directly. Contiguous input is
+F32 or BF16 `[batch,time,heads,dim]`, with positive extents and even `dim`.
+Both coefficient tables are F32 `[time,dim]`; entry `2*pair` supplies the
+coefficient for channels `pair` and `pair+dim/2`. Odd entries are unused.
+With `round_products=true`, every product rounds to BF16 before the separate
+F32 add/subtract. Otherwise products and add/subtract remain F32 until the
+BF16 output conversion. There is no FMA contraction, trigonometry, allocation,
+autotuning, or host transfer in the fixed launcher. Output must have the same
+shape as input and disjoint storage from all input/table bindings.
+
+This explicit layout/output extension eliminates materialized interleaving and
+casts; existing pair-table and fused RMSNorm rotary contracts retain their
+arithmetic. The safe API retains backing storage through graph replay without
+pinning session arena leases. `tests/half_split_table_rope.rs` covers independent
+CPU arithmetic, both input dtypes, both rounding modes, real vision/language
+shapes, retained graph replay, malformed tables, and overlap rejection.
+
 ## Precomputed RMSNorm + rotary embedding
 
 `ops::rope::rms_norm_apply_precomputed(ctx, input, weight, table, epsilon, output)`
