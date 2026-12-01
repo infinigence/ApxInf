@@ -26,7 +26,7 @@ The checkpoint contains 6,912,894,784 parameters, approximately 6.913B.
   change requires a new plan, including when its length is unchanged. The
   implicit runtime caches one token profile; patches, state and noise rebind
   on every run. Explicit plans retain their model after the loader is dropped.
-- Online autotuning, other embodiments, RTC, memory, motion, physics, shape
+- Other embodiments, RTC, memory, motion, physics, shape
   overrides, quantization and raw RGB runtime input are currently unsupported.
 
 BF16 refers to matrix computation/weights, not every intermediate tensor.
@@ -50,6 +50,8 @@ policy = AutoPolicy.from_pretrained(
     processor_assets="/models/RLDX-1-VLM-processor",
     device="cuda:0",
     model_variant="bf16",
+    autotune=True,
+    tactics="/models/rldx-tuning",
 )
 result = policy.infer(observation, noise=initial_noise)
 actions = result["actions"]
@@ -74,6 +76,12 @@ The result includes `actions` `[16,12]`, named `action_fields`,
 The first inference includes preparation/capture and is not steady-state latency.
 Native prepared outputs may be overwritten by the next invocation; copy or
 download them before retaining values. Python results own their host arrays.
+
+Online GEMM tuning is opt-in at load. Warm the intended token profile once with
+`autotune=True`, then reuse the same `tactics` directory with `autotune=False`.
+Preparation and tuning are excluded from steady-state timings. Dense weights
+are uploaded in canonical KN layout to enable existing native GEMM bias fusion;
+category linears preserve their separate BF16 GEMM/bias rounding boundary.
 
 ## Implementation and isolation
 
@@ -112,17 +120,28 @@ is imported or modified.
   patch/vision merger/cognition checkpoints for all three cases. All 27 vision
   block outputs were also checked bitwise on case 0. Final normalized actions
   have maximum errors 0.00390625, 0.00439453125 and 0.00390625, respectively;
-  all elements satisfy `0.02 + 0.02*abs(reference)`.
+  all elements satisfy `0.02 + 0.02*abs(reference)`. Subsequent canonical-KN
+  GEMM tuning and fused half-split RoPE preserve bitwise exact patch, all 27
+  vision block outputs, merger, cognition and encoded state on all three cases.
+  Final action maximum errors are 0.003997803, 0.004486084 and 0.00390625;
+  decoded physical actions also pass the same elementwise threshold.
 - Product integration is checked through the complete Python policy and native
   registry, including decoded physical actions. Repeated graph actions are
   bitwise identical. The native device regression checks eager/graph equality,
   changed-input replay, generated noise, stale-token rejection and retained
   plan lifetime. Eleven policy/registry tests pass (one existing test skipped),
   and fourteen affected normalization tests pass. Model-family boundary checks pass.
-- Preliminary public warm end-to-end calls take approximately 435–443 ms on
-  these three cases, including official CPU preprocessing, transfers and decode;
-  these are single warm observations per case, not a statistical benchmark.
-  The requested approximately 100 ms BF16 end-to-end target is not met.
+- Twenty sequential warm public calls after preparation have mean model-call
+  latency 202.51 ms (median 202.23 ms) and complete end-to-end latency 252.95 ms
+  (median 252.34 ms, P95 255.79 ms). This includes official CPU preprocessing,
+  transfers and action decoding; the model-call timer includes native input
+  binding and output download, rather than timing CUDA kernels alone. A fresh
+  process reused saved recipes with online tuning disabled. OMP/MKL/OpenBLAS
+  each used one thread. The aligned baseline measured 412.16 ms model-call
+  and 478.72 ms complete end-to-end under the same sequential workload.
+  Fused RoPE removes permutation gathers and intermediate casts; matching-dtype
+  text RMSNorm directly applies its learned affine with the existing explicit
+  staged rounding. The approximately 100 ms BF16 end-to-end target is not met.
 - These deterministic cases establish the stated numerical tolerance, not
   bitwise equality of every action-model intermediate or verified robot task success.
 

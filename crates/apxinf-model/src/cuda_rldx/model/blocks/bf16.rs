@@ -10,6 +10,7 @@ use std::collections::HashMap;
 pub struct Bf16Blocks<'a> {
     pub context: &'a CudaContext,
     pub weights: &'a HashMap<String, Tensor>,
+    pub gemm_policy: &'a ops::GemmPolicy,
 }
 
 impl Bf16Blocks<'_> {
@@ -27,17 +28,6 @@ impl Bf16Blocks<'_> {
         ops::norm::norm(self.context, args)?;
         Ok(output)
     }
-    pub fn projection(&self, input: &Tensor, weight: &Tensor) -> Result<Tensor> {
-        let dims = weight.shape().dims();
-        let rows = input.numel() / dims[1];
-        let input = input.reshape(vec![rows, dims[1]])?;
-        let mut output = self.output(vec![rows, dims[0]], DType::BF16)?;
-        let mut args = ops::GemmArgs::new(&input, weight, &mut output);
-        args.weight_layout = ops::GemmWeightLayout::OutputMajor;
-        args.policy.online_tune = false;
-        ops::gemm(self.context, args)?;
-        Ok(output)
-    }
     pub fn weight(&self, name: &str) -> Result<&Tensor> {
         self.weights
             .get(name)
@@ -51,17 +41,18 @@ impl Bf16Blocks<'_> {
     pub fn linear(&self, input: &Tensor, prefix: &str) -> Result<Tensor> {
         let weight = self.weight(&format!("{prefix}.weight"))?;
         let dims = weight.shape().dims();
-        let rows = input.numel() / dims[1];
-        let input = input.reshape(vec![rows, dims[1]])?;
+        let input_width = dims[0];
+        let output_width = dims[1];
+        let rows = input.numel() / input_width;
+        let input = input.reshape(vec![rows, input_width])?;
         let input = if input.dtype() == DType::F32 {
             self.cast(&input, DType::BF16)?
         } else {
             input
         };
-        let mut output = self.output(vec![rows, dims[0]], DType::BF16)?;
+        let mut output = self.output(vec![rows, output_width], DType::BF16)?;
         let mut args = ops::gemm::GemmArgs::new(&input, weight, &mut output);
-        args.weight_layout = ops::gemm::GemmWeightLayout::OutputMajor;
-        args.policy.online_tune = false;
+        args.policy = self.gemm_policy.clone();
         match self.weights.get(&format!("{prefix}.bias")) {
             Some(bias) => {
                 ops::gemm::gemm_bias(self.context, ops::gemm::GemmBiasArgs { gemm: args, bias })?
@@ -83,7 +74,7 @@ impl Bf16Blocks<'_> {
         };
         let mut output = self.output(vec![rows, dims[1]], DType::BF16)?;
         let mut args = ops::gemm::GemmArgs::new(&input, weight, &mut output);
-        args.policy.online_tune = false;
+        args.policy = self.gemm_policy.clone();
         ops::gemm::gemm(self.context, args)?;
         self.bias(&output, self.weight(&format!("{prefix}.b"))?)
     }
@@ -220,7 +211,7 @@ impl Bf16Blocks<'_> {
 }
 
 pub struct ColumnMaps {
-    indices: HashMap<(usize, usize, usize, usize), PreparedRowIndices>,
+    indices: HashMap<(usize, usize, usize, usize), (PreparedRowIndices, usize)>,
 }
 
 impl ColumnMaps {
@@ -233,12 +224,27 @@ impl ColumnMaps {
             if start + width > columns {
                 return Err(Error::Other("RLDX invalid column map".into()));
             }
+            let mut chunk = width;
+            for value in [columns, start] {
+                let mut remainder = value;
+                while remainder != 0 {
+                    let next = chunk % remainder;
+                    chunk = remainder;
+                    remainder = next;
+                }
+            }
             let values = (0..rows)
-                .flat_map(|row| (start..start + width).map(move |column| row * columns + column))
+                .flat_map(|row| {
+                    (start / chunk..(start + width) / chunk)
+                        .map(move |column| row * (columns / chunk) + column)
+                })
                 .collect::<Vec<_>>();
             indices.insert(
                 (rows, columns, start, width),
-                prepare_row_indices(context, &values, rows * columns)?,
+                (
+                    prepare_row_indices(context, &values, rows * columns / chunk)?,
+                    chunk,
+                ),
             );
         }
         Ok(Self { indices })
@@ -253,12 +259,16 @@ impl ColumnMaps {
     ) -> Result<Tensor> {
         let shape = input.shape().dims();
         let key = (shape[0], shape[1], start, width);
-        let indices = self
+        let (indices, chunk) = self
             .indices
             .get(&key)
             .ok_or_else(|| Error::Other(format!("RLDX unprepared column map {key:?}")))?;
-        gather_rows_prepared(context, &input.reshape(vec![input.numel(), 1])?, indices)?
-            .reshape(vec![shape[0], width])
+        gather_rows_prepared(
+            context,
+            &input.reshape(vec![input.numel() / chunk, *chunk])?,
+            indices,
+        )?
+        .reshape(vec![shape[0], width])
     }
 }
 
@@ -267,8 +277,6 @@ pub struct VisionProfile {
     positions: Tensor,
     zero_qkv_bias: Tensor,
     identity_rotation: CudaBuffer,
-    permutation: ops::elementwise::PreparedRowIndices,
-    inverse_permutation: ops::elementwise::PreparedRowIndices,
     pair_cos: Tensor,
     pair_sin: Tensor,
 }
@@ -387,12 +395,6 @@ impl VisionProfile {
         identity_rotation
             .copy_from_host(&identity_bytes)
             .map_err(Error::Cuda)?;
-        let permutation = (0..3072 * 16)
-            .flat_map(|row| (0..72).map(move |channel| row * 72 + channel / 2 + channel % 2 * 36))
-            .collect::<Vec<_>>();
-        let inverse_permutation = (0..3072 * 16)
-            .flat_map(|row| (0..72).map(move |channel| row * 72 + channel % 36 * 2 + channel / 36))
-            .collect::<Vec<_>>();
         let cos = coefficients
             .chunks_exact(2)
             .flat_map(|pair| [pair[0]; 2])
@@ -422,16 +424,6 @@ impl VisionProfile {
                 context.device_id(),
             )?,
             identity_rotation,
-            permutation: ops::elementwise::prepare_row_indices(
-                context,
-                &permutation,
-                3072 * 16 * 72,
-            )?,
-            inverse_permutation: ops::elementwise::prepare_row_indices(
-                context,
-                &inverse_permutation,
-                3072 * 16 * 72,
-            )?,
             pair_cos: transfers::to_cuda(
                 &Tensor::from_f32(vec![3072, 72], &cos)?,
                 context.device_id(),
@@ -473,19 +465,17 @@ impl VisionProfile {
             },
         )?;
         let rotate = |input: &Tensor| -> Result<Tensor> {
-            let input = ops::elementwise::gather_rows_prepared(
+            let input = input.reshape(vec![1, 3072, 16, 72])?;
+            let output = blocks.output(vec![1, 3072, 16, 72], DType::BF16)?;
+            ops::rope::apply_half_split_table_bf16(
                 blocks.context,
-                &input.reshape(vec![input.numel(), 1])?,
-                &self.permutation,
-            )?
-            .reshape(vec![1, 3072, 16, 72])?;
-            let rotated = blocks.rope_pairs(&input, &self.pair_cos, &self.pair_sin)?;
-            ops::elementwise::gather_rows_prepared(
-                blocks.context,
-                &rotated.reshape(vec![rotated.numel(), 1])?,
-                &self.inverse_permutation,
-            )?
-            .reshape(vec![3072, 16, 72])
+                &input,
+                &self.pair_cos,
+                &self.pair_sin,
+                &output,
+                false,
+            )?;
+            output.reshape(vec![3072, 16, 72])
         };
         let query = rotate(&query)?;
         let key = rotate(&key)?;
@@ -559,8 +549,6 @@ impl VisionProfile {
 }
 
 struct Rotation {
-    cos_bf16: Tensor,
-    sin_bf16: Tensor,
     cos_f32: Tensor,
     sin_f32: Tensor,
 }
@@ -572,10 +560,8 @@ pub struct TextProfile {
     end: usize,
     token_ids: PreparedRowIndices,
     image_rows: PreparedRowIndices,
-    permutations: HashMap<usize, PreparedRowIndices>,
-    inverse_permutations: HashMap<usize, PreparedRowIndices>,
-    repeated_heads: HashMap<usize, PreparedRowIndices>,
     norm_weights: HashMap<String, Tensor>,
+    norm_affines: HashMap<String, Tensor>,
     ones_hidden: Tensor,
     ones_head: Tensor,
     full_rotation: Rotation,
@@ -621,8 +607,6 @@ fn rotation(positions: &[[usize; 3]]) -> Result<Rotation> {
     }
     let shape = vec![positions.len(), 128];
     Ok(Rotation {
-        cos_bf16: upload_text(&cos, shape.clone(), DType::BF16)?,
-        sin_bf16: upload_text(&sin, shape.clone(), DType::BF16)?,
         cos_f32: upload_text(&cos, shape.clone(), DType::F32)?,
         sin_f32: upload_text(&sin, shape, DType::F32)?,
     })
@@ -692,32 +676,8 @@ impl TextProfile {
             .chain(positions[end..].iter())
             .copied()
             .collect::<Vec<_>>();
-        let mut permutations = HashMap::new();
-        let mut inverse_permutations = HashMap::new();
-        let mut repeated_heads = HashMap::new();
-        for tokens in [token_count, compressed_count] {
-            let indices = (0..tokens)
-                .flat_map(|token| (0..32).map(move |head| token * 8 + head / 4))
-                .collect::<Vec<_>>();
-            repeated_heads.insert(tokens, prepare_row_indices(context, &indices, tokens * 32)?);
-            for heads in [8, 32] {
-                let rows = tokens * heads;
-                let indices = (0..rows)
-                    .flat_map(|row| {
-                        (0..128).map(move |channel| row * 128 + channel / 2 + (channel % 2) * 64)
-                    })
-                    .collect::<Vec<_>>();
-                permutations.insert(rows, prepare_row_indices(context, &indices, rows * 128)?);
-                let inverse = (0..rows)
-                    .flat_map(|row| {
-                        (0..128).map(move |channel| row * 128 + channel % 64 * 2 + channel / 64)
-                    })
-                    .collect::<Vec<_>>();
-                inverse_permutations
-                    .insert(rows, prepare_row_indices(context, &inverse, rows * 128)?);
-            }
-        }
         let mut norm_weights = HashMap::new();
+        let mut norm_affines = HashMap::new();
         for layer in 0..18 {
             let tokens = if layer < 4 {
                 token_count
@@ -737,9 +697,7 @@ impl TextProfile {
                     .ok_or_else(|| Error::Other(format!("RLDX missing {name}")))?
                     .to_f32_vec()?;
                 let (values, rows, dtype) = if suffix.contains("self_attn") {
-                    let values = (0..128)
-                        .map(|channel| source[channel / 2 + channel % 2 * 64])
-                        .collect::<Vec<_>>();
+                    let values = source;
                     let heads = if suffix.contains("q_norm") { 32 } else { 8 };
                     (
                         values,
@@ -754,13 +712,18 @@ impl TextProfile {
                     )
                 };
                 norm_weights.insert(
-                    name,
+                    name.clone(),
                     upload_text(&values.repeat(rows), vec![rows, values.len()], dtype)?,
                 );
+                norm_affines.insert(name, upload_text(&values, vec![values.len()], dtype)?);
             }
         }
         let final_name = "backbone.qwen_model.model.language_model.norm.weight";
         let final_values = host_weights[final_name].to_f32_vec()?;
+        norm_affines.insert(
+            final_name.into(),
+            upload_text(&final_values, vec![4096], DType::F32)?,
+        );
         norm_weights.insert(
             final_name.into(),
             upload_text(
@@ -776,10 +739,8 @@ impl TextProfile {
             end,
             token_ids,
             image_rows,
-            permutations,
-            inverse_permutations,
-            repeated_heads,
             norm_weights,
+            norm_affines,
             ones_hidden: upload_text(&vec![1.0; 4096], vec![4096], DType::BF16)?,
             ones_head: upload_text(&vec![1.0; 128], vec![128], DType::BF16)?,
             full_rotation: rotation(&positions)?,
@@ -787,13 +748,17 @@ impl TextProfile {
         })
     }
 
-    pub fn norm(
-        &self,
-        blocks: &Bf16Blocks<'_>,
-        input: &Tensor,
-        name: &str,
-        permute: bool,
-    ) -> Result<Tensor> {
+    pub fn norm(&self, blocks: &Bf16Blocks<'_>, input: &Tensor, name: &str) -> Result<Tensor> {
+        let affine = &self.norm_affines[name];
+        if input.dtype() == affine.dtype() {
+            let output = blocks.output(input.shape().dims().to_vec(), input.dtype())?;
+            let mut args = ops::NormArgs::rms(input, affine, &output, 1e-6);
+            if input.dtype() == DType::BF16 {
+                args.numerics = ops::NormNumerics::StagedBf16;
+            }
+            ops::norm::norm(blocks.context, args)?;
+            return Ok(output);
+        }
         let width = input.shape().dims()[1];
         let ones = if width == 128 {
             &self.ones_head
@@ -801,17 +766,6 @@ impl TextProfile {
             &self.ones_hidden
         };
         let normalized = blocks.qwen_rms(input, ones)?;
-        let normalized = if permute {
-            let indices = &self.permutations[&input.shape().dims()[0]];
-            gather_rows_prepared(
-                blocks.context,
-                &normalized.reshape(vec![normalized.numel(), 1])?,
-                indices,
-            )?
-            .reshape(input.shape().dims().to_vec())?
-        } else {
-            normalized
-        };
         let weight = &self.norm_weights[name];
         let normalized = if normalized.dtype() != weight.dtype() {
             blocks.cast(&normalized, weight.dtype())?
@@ -835,24 +789,16 @@ impl TextProfile {
         };
         let shape = vec![1, tokens, heads, 128];
         let input = input.reshape(shape.clone())?;
-        let output = blocks.output(shape, input.dtype())?;
-        let (cos, sin) = if input.dtype() == DType::BF16 {
-            (&rotation.cos_bf16, &rotation.sin_bf16)
-        } else {
-            (&rotation.cos_f32, &rotation.sin_f32)
-        };
-        ops::rope::apply_pair_table(blocks.context, &input, cos, sin, &output)?;
-        let output = if output.dtype() == DType::BF16 {
-            output
-        } else {
-            blocks.cast(&output, DType::BF16)?
-        };
-        let restored = gather_rows_prepared(
+        let output = blocks.output(shape, DType::BF16)?;
+        ops::rope::apply_half_split_table_bf16(
             blocks.context,
-            &output.reshape(vec![output.numel(), 1])?,
-            &self.inverse_permutations[&(tokens * heads)],
+            &input,
+            &rotation.cos_f32,
+            &rotation.sin_f32,
+            &output,
+            input.dtype() == DType::BF16,
         )?;
-        restored.reshape(vec![1, tokens, heads, 128])
+        Ok(output)
     }
 
     pub fn attention_inputs(
@@ -863,12 +809,7 @@ impl TextProfile {
     ) -> Result<(Tensor, Tensor, Tensor)> {
         let tokens = input.shape().dims()[0];
         let prefix = format!("backbone.qwen_model.model.language_model.layers.{index}.layer");
-        let normalized = self.norm(
-            blocks,
-            input,
-            &format!("{prefix}.input_layernorm.weight"),
-            false,
-        )?;
+        let normalized = self.norm(blocks, input, &format!("{prefix}.input_layernorm.weight"))?;
         let query = blocks
             .linear(&normalized, &format!("{prefix}.self_attn.q_proj"))?
             .reshape(vec![tokens * 32, 128])?;
@@ -878,38 +819,17 @@ impl TextProfile {
         let value = blocks
             .linear(&normalized, &format!("{prefix}.self_attn.v_proj"))?
             .reshape(vec![1, tokens, 8, 128])?;
-        let query = self.norm(
-            blocks,
-            &query,
-            &format!("{prefix}.self_attn.q_norm.weight"),
-            true,
-        )?;
-        let key = self.norm(
-            blocks,
-            &key,
-            &format!("{prefix}.self_attn.k_norm.weight"),
-            true,
-        )?;
+        let query = self.norm(blocks, &query, &format!("{prefix}.self_attn.q_norm.weight"))?;
+        let key = self.norm(blocks, &key, &format!("{prefix}.self_attn.k_norm.weight"))?;
         let query = self.rotary(blocks, &query, tokens, 32)?;
         let key = self.rotary(blocks, &key, tokens, 8)?;
         Ok((query, key, value))
-    }
-
-    pub fn repeat_heads(&self, blocks: &Bf16Blocks<'_>, tensor: &Tensor) -> Result<Tensor> {
-        let tokens = tensor.shape().dims()[1];
-        let source = tensor.reshape(vec![tokens * 8, 128])?;
-        let twice = ops::concat_rows(blocks.context, &source, &source)?;
-        let source = ops::concat_rows(blocks.context, &twice, &twice)?;
-        gather_rows_prepared(blocks.context, &source, &self.repeated_heads[&tokens])?
-            .reshape(vec![1, tokens, 32, 128])
     }
 
     pub fn block(&self, blocks: &Bf16Blocks<'_>, input: &Tensor, index: usize) -> Result<Tensor> {
         let tokens = input.shape().dims()[0];
         let prefix = format!("backbone.qwen_model.model.language_model.layers.{index}.layer");
         let (query, key, value) = self.attention_inputs(blocks, input, index)?;
-        let key = self.repeat_heads(blocks, &key)?;
-        let value = self.repeat_heads(blocks, &value)?;
         let mut attended = blocks.output(vec![1, tokens, 32, 128], DType::BF16)?;
         let mut args = ops::AttentionArgs::new(&query, &key, &value, &mut attended).causal();
         args.scale = 128.0_f64.powf(-0.5) as f32;
@@ -926,7 +846,6 @@ impl TextProfile {
             blocks,
             &hidden,
             &format!("{prefix}.post_attention_layernorm.weight"),
-            false,
         )?;
         let gate = blocks.linear(&normalized, &format!("{prefix}.mlp.gate_proj"))?;
         let up = blocks.linear(&normalized, &format!("{prefix}.mlp.up_proj"))?;
@@ -997,7 +916,6 @@ impl TextProfile {
             blocks,
             &hidden,
             "backbone.qwen_model.model.language_model.norm.weight",
-            false,
         )?;
         contiguous_rows(blocks.context, &hidden, self.compressed_count - 64, 64)
     }

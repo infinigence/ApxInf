@@ -28,4 +28,4 @@ pub use rope::{
 };
 
 #[cfg(test)]
-pub(crate) const DOC_IDS: &[&str] = &["RmsNormPrecomputedRoPE"];
+pub(crate) const DOC_IDS: &[&str] = &["RmsNormPrecomputedRoPE", "HalfSplitTableBf16RoPE"];

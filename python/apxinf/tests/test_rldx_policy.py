@@ -81,8 +81,6 @@ def test_policy_rejects_invalid_inputs_and_variants(tmp_path, policy_parts):
             policy.infer(observation, noise=noise)
     with pytest.raises(ValueError, match="model_variant"):
         RldxPolicy.from_pretrained(tmp_path, model_variant="fp8", model_runner=runner, processor=processor)
-    with pytest.raises(ValueError, match="autotune"):
-        RldxPolicy.from_pretrained(tmp_path, autotune=True, model_runner=runner, processor=processor)
     observation["video"]["camera"] = np.zeros((2, 4, 32, 32, 3), np.uint8)
     with pytest.raises(ValueError, match="video"):
         policy.infer(observation)
