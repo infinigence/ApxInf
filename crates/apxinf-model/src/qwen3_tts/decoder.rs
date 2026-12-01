@@ -36,9 +36,75 @@ pub(crate) fn gemm_into(ctx: &Context, a: &Tensor, b: &Tensor, out: &mut Tensor)
             "qwen3-tts text gemm shape mismatch: a={a_dims:?} b={b_dims:?}"
         )));
     }
+    if a_dims[0] == 2 && row_gemv_rows2_enabled(a, b, out) && super::w8::find(b).is_none() {
+        if ops::gemv_stream_pair(ctx, b, a, out, 1.0).is_ok() {
+            return Ok(());
+        }
+    }
+    if row_gemv_enabled(a, b, out) {
+        if let Some((weight, scale)) = super::w8::find(b) {
+            ops::gemv_stream_quantized(ctx, &weight, &scale, a, out, 1.0).map_err(|e| {
+                Error::Other(format!("text int8 gemv a={a_dims:?} b={b_dims:?}: {e}"))
+            })?;
+            return Ok(());
+        }
+        ops::gemv_stream(ctx, b, a, out, 1.0)
+            .map_err(|e| Error::Other(format!("text gemv a={a_dims:?} b={b_dims:?}: {e}")))?;
+        return Ok(());
+    }
     ops::gemm(ctx, GemmArgs::new(a, b, out))
         .map_err(|e| Error::Other(format!("text gemm a={a_dims:?} b={b_dims:?}: {e}")))?;
     Ok(())
+}
+
+/// Single-row decode projections take the streaming GEMV instead of a
+/// provider GEMM: same weight layout, no repack, and the K reduction is
+/// summed in a fixed warp order so the result does not depend on scheduling.
+/// Shapes the kernel does not tile exactly stay on the provider.
+fn row_gemv_enabled(a: &Tensor, b: &Tensor, out: &Tensor) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| {
+        std::env::var("APXINF_QWEN3TTS_GEMV")
+            .map(|v| v == "1")
+            .unwrap_or(true)
+    }) {
+        return false;
+    }
+    let a_dims = a.shape().dims();
+    let b_dims = b.shape().dims();
+    if a_dims.first() != Some(&1) || b_dims.len() != 2 || b_dims[0] % 32 != 0 || b_dims[1] % 64 != 0
+    {
+        return false;
+    }
+    [a, b, out]
+        .iter()
+        .all(|t| t.dtype() == apxinf_core::DType::BF16)
+}
+
+/// Two-row decode projections (the code predictor's prefix) take the paired
+/// streaming GEMV: the weight vector is read once for both rows, which a
+/// provider GEMM at M=2 cannot do. Shapes the kernel does not tile exactly
+/// stay on the provider.
+fn row_gemv_rows2_enabled(a: &Tensor, b: &Tensor, out: &Tensor) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| {
+        let on = |name: &str| std::env::var(name).map(|v| v != "0").unwrap_or(true);
+        on("APXINF_QWEN3TTS_GEMV")
+            && std::env::var("APXINF_TTS_GEMV_ROWS2")
+                .map(|v| v != "0")
+                .unwrap_or(false)
+    }) {
+        return false;
+    }
+    let a_dims = a.shape().dims();
+    let b_dims = b.shape().dims();
+    if a_dims.first() != Some(&2) || b_dims.len() != 2 || b_dims[0] % 32 != 0 || b_dims[1] % 64 != 0
+    {
+        return false;
+    }
+    [a, b, out]
+        .iter()
+        .all(|t| t.dtype() == apxinf_core::DType::BF16)
 }
 
 /// RMSNorm into a caller-provided output buffer (same shape as `input`).
@@ -277,10 +343,9 @@ pub(crate) struct StepWorkspace {
 impl StepWorkspace {
     pub fn alloc(ctx: &Context) -> Result<Self> {
         let kv = TXT_KV_HEADS * TXT_HEAD_DIM;
-        let attn_ws_elems = apxinf_cuda_new::ops::decode_attention_dynamic_workspace_bytes()
-            .div_ceil(256)
-            * 256
-            / 4;
+        let attn_ws_elems =
+            apxinf_cuda_new::ops::decode_attention_dynamic_workspace_bytes().div_ceil(256) * 256
+                / 4;
         Ok(Self {
             x: alloc(ctx, &[1, TXT_HIDDEN])?,
             hidden: [alloc(ctx, &[1, TXT_HIDDEN])?, alloc(ctx, &[1, TXT_HIDDEN])?],
