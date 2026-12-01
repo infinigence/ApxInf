@@ -54,10 +54,12 @@ struct Direct {
   cudnnConvolutionFwdAlgo_t algorithm{};
   Buffer input, weight, workspace;
   std::unique_ptr<BackendPlan> backend;
+  std::unique_ptr<StableImplicitPlan> stable_implicit;
   int64_t padded[3]{}, input_count = 0;
   size_t workspace_bytes = 0;
   bool materialize = false;
   ~Direct() {
+    stable_implicit.reset();
     backend.reset();
     if (conv) lib.cudnnDestroyConvolutionDescriptor_fn(conv);
     if (w) lib.cudnnDestroyFilterDescriptor_fn(w);
@@ -126,7 +128,7 @@ std::unique_ptr<Direct> prepare_direct(Execution& e, uint64_t limit, int backend
   if (!library().available ||
       reinterpret_cast<uintptr_t>(e.bindings.volume.input)%16 ||
       reinterpret_cast<uintptr_t>(e.bindings.volume.output)%16) return nullptr;
-  if (backend_configuration >= 0) {
+  if (backend_configuration >= 0 && backend_configuration != 5) {
     cudaDeviceProp prop{}; check_cuda(cudaGetDeviceProperties(&prop,e.device));
     if (!library().backend_available || library().cudnnGetVersion_fn()!=92000 ||
         prop.major!=11 || prop.minor!=0 || backend_configuration>4) return nullptr;
@@ -165,7 +167,19 @@ std::unique_ptr<Direct> prepare_direct(Execution& e, uint64_t limit, int backend
   ck(l.cudnnSetFilterNdDescriptor_fn(d->w,CUDNN_DATA_BFLOAT16,CUDNN_TENSOR_NHWC,5,wd));
   ck(l.cudnnSetConvolutionNdDescriptor_fn(d->conv,3,pad,stride,dilation,CUDNN_CROSS_CORRELATION,CUDNN_DATA_FLOAT));
   ck(l.cudnnSetConvolutionMathType_fn(d->conv,CUDNN_TENSOR_OP_MATH));
-  if (backend_configuration >= 0) {
+  if (backend_configuration == 5) {
+    const auto version = l.cudnnGetVersion_fn ? l.cudnnGetVersion_fn() : 0;
+    cudaDeviceProp properties{};
+    check_cuda(cudaGetDeviceProperties(&properties, e.device));
+    if (!l.backend_available || version != 91900 || properties.major != 11 || properties.minor != 0 ||
+        s.history_frames || s.padding_before[0] || s.padding_before[1] || s.padding_before[2] ||
+        s.padding_after[0] || s.padding_after[1] || s.padding_after[2] ||
+        s.stride[0] != s.kernel[0] || s.stride[1] != s.kernel[1] || s.stride[2] != s.kernel[2])
+      throw Failure(APXINF_STATUS_UNSUPPORTED, "stable implicit Conv3d requires nonoverlapping unpadded Thor cuDNN9.19");
+    d->stable_implicit = std::make_unique<StableImplicitPlan>(l, d->handle);
+    d->stable_implicit->prepare(xd, wd, yd, stride, limit - scratch);
+    d->workspace_bytes = d->stable_implicit->workspace_bytes;
+  } else if (backend_configuration >= 0) {
     d->backend=std::make_unique<BackendPlan>(l,d->handle);
     d->backend->prepare(xd,wd,yd,pad,stride,backend_configuration);
     if (uint64_t(d->backend->workspace_bytes)>limit-uint64_t(scratch)) return nullptr;
@@ -188,6 +202,8 @@ std::unique_ptr<Direct> prepare_direct(Execution& e, uint64_t limit, int backend
   if (d->workspace_bytes) d->workspace.allocate(d->workspace_bytes);
   if (d->backend) d->backend->bind(d->materialize?d->input.ptr:const_cast<void*>(e.bindings.volume.input),
       d->weight.ptr,e.bindings.volume.output,d->workspace.ptr);
+  if (d->stable_implicit) d->stable_implicit->bind(const_cast<void*>(e.bindings.volume.input),
+      d->weight.ptr, e.bindings.volume.output, d->workspace.ptr);
   apxinf::volume::kernels::conv3d_weight<<<int(std::min<int64_t>(4096,(weight_bytes/2+255)/256)),256,0,
       static_cast<cudaStream_t>(e.bindings.volume.stream)>>>(
       static_cast<const __nv_bfloat16*>(e.bindings.weight), static_cast<__nv_bfloat16*>(d->weight.ptr),e.k,e.spec.output_channels);
@@ -196,6 +212,7 @@ std::unique_ptr<Direct> prepare_direct(Execution& e, uint64_t limit, int backend
       " workspace=" + std::to_string(scratch + d->workspace_bytes);
   if (d->backend) e.summary="conv3d/cudnn-backend/v1 config="+std::to_string(backend_configuration)+
       " engine="+std::to_string(d->backend->engine_id)+" workspace="+std::to_string(scratch+d->workspace_bytes);
+  if (d->stable_implicit) e.summary = "conv3d/stable-implicit/v1 workspace=" + std::to_string(scratch + d->workspace_bytes);
   return d;
 }
 #endif
@@ -317,6 +334,7 @@ extern "C" apxinf_status_t apxinf_conv3d_enqueue(void* opaque) {
         check_cuda(cudaGetLastError());x=d.input.ptr;
       }
       if(d.backend) { d.backend->enqueue(); return; }
+      if(d.stable_implicit) { d.stable_implicit->enqueue(); return; }
       float alpha=1,beta=0;
       ck(d.lib.cudnnConvolutionForward_fn(d.handle,&alpha,d.x,x,d.w,d.weight.ptr,d.conv,d.algorithm,
           d.workspace.ptr,d.workspace_bytes,&beta,d.y,e.bindings.volume.output));

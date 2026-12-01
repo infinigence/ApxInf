@@ -6,13 +6,14 @@ Rust `AutoModel` detects `model_type=RLDX-1`; explicit names `rldx`,
 `rldx-1` and `cuda_rldx` select the same implementation. Python `AutoPolicy`
 detects `RLDX-1` or accepts `model_type="rldx"`.
 
-This is a working integration under numerical qualification. It is not a
-claim that every intermediate or final action meets the reference tolerance.
+This is an experimental integration qualified on the three recorded inputs below.
+It is not a claim of robot task success or universal checkpoint compatibility.
 The checkpoint contains 6,912,894,784 parameters, approximately 6.913B.
 
 ## Supported profile
 
-- NVIDIA Thor SM110, CUDA device 0; `model_variant="auto"` or `"bf16"`.
+- NVIDIA Thor SM110, CUDA device 0, cuDNN9.19 headers/runtime;
+  `model_variant="auto"` or `"bf16"`.
 - GENERAL embodiment 0, batch one, three cameras with four frames each.
 - Canonical BF16 patches `[3072,1536]`, normalized state `[1,64]`, unpadded
   token IDs (at most 2048), twelve `[1,16,16]` grids.
@@ -83,8 +84,13 @@ provider workspace, graph arena, RNG and plan lifetime. Python owns official
 observation processing and physical action decoding.
 
 Backend additions are F32 plain normalization and explicitly selected stable
-LayerNorm/staged BF16 RMSNorm. Existing supported normalization arithmetic and
-the shared FA2 kernel are unchanged. Norm launch additionally retains backing
+LayerNorm/staged BF16 RMSNorm, unfused softmax attention and stable implicit
+convolution. Existing supported normalization arithmetic and the shared FA2
+kernel are unchanged. The new attention translation unit uses separate F32
+scale/subtract operations, double log2(e) scale conversion and ordinary CUDA
+math; the model explicitly selects it. Canonical patches are rearranged into
+a temporal THWC volume for native convolution, preserving the official
+cuDNN accumulation order. Norm launch additionally retains backing
 allocations for prepared/captured execution. No other model-family directory
 is imported or modified.
 
@@ -99,16 +105,17 @@ is imported or modified.
   This differs from upstream's Python 3.10 / Torch 2.7 environment.
 - The official reference loads with no missing/unexpected/mismatched keys.
   Repeated actions for three deterministic inputs are bitwise reproducible.
-- Before product promotion, native whole-model eager action comparisons used
-  the same processor tensors and initial noise. Case 0 has maximum absolute
-  error 0.02381897 with 1/1024 elements outside `0.02 + 0.02*abs(reference)`;
-  cases 1/2 have maximum errors 0.01171875/0.00390625 and zero failed elements.
-  Some accumulated vision/language intermediate tensors exceed that tolerance.
-  These measurements describe the private prototype after restoring shared FA2
-  arithmetic; rerun qualification when changing the implementation.
-- Product integration reproduces these errors through the complete Python
-  policy and native registry on all three inputs. Repeated graph actions are
-  bitwise identical. The native device regression passes eager/graph equality,
+- The initial integration commit `46d644c` had one out-of-tolerance action
+  element and intermediate drift. The alignment revision adds opt-in native
+  attention/convolution numerical contracts. With identical canonical inputs
+  and supplied initial noise, native whole-model replay now has bitwise exact
+  patch/vision merger/cognition checkpoints for all three cases. All 27 vision
+  block outputs were also checked bitwise on case 0. Final normalized actions
+  have maximum errors 0.00390625, 0.00439453125 and 0.00390625, respectively;
+  all elements satisfy `0.02 + 0.02*abs(reference)`.
+- Product integration is checked through the complete Python policy and native
+  registry, including decoded physical actions. Repeated graph actions are
+  bitwise identical. The native device regression checks eager/graph equality,
   changed-input replay, generated noise, stale-token rejection and retained
   plan lifetime. Eleven policy/registry tests pass (one existing test skipped),
   and fourteen affected normalization tests pass. Model-family boundary checks pass.
@@ -116,8 +123,8 @@ is imported or modified.
   these three cases, including official CPU preprocessing, transfers and decode;
   these are single warm observations per case, not a statistical benchmark.
   The requested approximately 100 ms BF16 end-to-end target is not met.
-- The user accepts the current drift provisionally. Do not describe that as
-  completed numerical equivalence or verified robot task success.
+- These deterministic cases establish the stated numerical tolerance, not
+  bitwise equality of every action-model intermediate or verified robot task success.
 
 The native device regression loads through `AutoModel`, compares eager with
 required whole-model graph execution, replays changed patches/state/noise,

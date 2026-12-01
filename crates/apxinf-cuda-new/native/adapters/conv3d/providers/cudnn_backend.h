@@ -1,6 +1,7 @@
 // Optional cuDNN backend provider. No library calls or allocations at enqueue.
 // Included inside the Conv3d adapter namespace after cudnn_library.h.
 #pragma once
+#include "stable_implicit.h"
 #if CUDNN_VERSION >= 92000
 struct BackendPlan {
   using Descriptor = cudnnBackendDescriptor_t;

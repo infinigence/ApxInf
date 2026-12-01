@@ -209,6 +209,33 @@ Attention computes `softmax(mask(scale * (Q @ K^T))) @ V`. Q/K/V have the same d
 | Constraints | Causal requires `Tk>=Tq`, with queries aligned to the final positions of the key sequence; ordinary output requires `output_scale=1`; E4M3 stores `round_to_e4m3(attention/output_scale)` |
 | Reference test | `attention_all_candidates_match_reference` |
 
+`AttentionNumerics::UnfusedSoftmax` is an explicitly selected dense BF16
+numerical contract: convert the supplied F32 scale times the F64 log2(e)
+constant to F32, keep score scaling and max subtraction as separate F32
+operations, and use ordinary CUDA math without fast-math substitutions. Its
+current implementation admits noncausal D72 and causal/noncausal D128 with
+separate, 16-byte-aligned Q/K/V and BF16 output, including GQA. KV-cache,
+segmented, packed, quantized output and other widths are unsupported.
+The FA2 headers and existing compilation flags are unchanged; a separate
+translation unit enables the upstream `UNFUSE_FMA` path in its own namespace.
+Tuning keys include the numerical mode, and incompatible candidates cannot
+serve this contract. The arithmetic follows PyTorch 2.11's FlashAttention
+configuration; it is not a request to select a provider. Tests in
+`attention_unfused_softmax.rs` cover independent F64 dense/causal GQA
+references, changed-value replay, unsupported-width rejection and the unchanged
+Flexible default.
+
+`PreparedConv3d::stable_implicit` explicitly requests deterministic BF16
+nonoverlapping, unpadded convolution with FP32 accumulation and BF16 output.
+It currently requires Thor SM110 and cuDNN9.19 headers/runtime. It selects a
+compatible fallback-heuristic execution plan during preparation, rejects
+nondeterministic, input-downconversion and reduced-reduction numerical notes,
+and respects the workspace limit. No GEMM lowering is allowed for this explicit
+contract. Existing `new`/`with_policy` calls retain their selection behavior.
+Prepared execution owns the plan, packed weights and scratch; capture only
+enqueues the bound plan. `conv3d_stable_implicit.rs` checks an independent F64
+reference and changed-input graph replay on the qualified device.
+
 The BF16 custom fallback parallelizes score generation for noncausal,
 single-head, 384-dimensional inputs with at least 128 query/key tokens and
 contiguous K/V rows, without dynamic decode metadata. It tiles K through shared
