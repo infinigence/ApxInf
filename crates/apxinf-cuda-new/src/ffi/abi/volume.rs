@@ -26,6 +26,10 @@ pub(crate) struct Bindings {
 }
 
 unsafe extern "C" {
+    pub(crate) fn apxinf_unfold3d_destroy(execution: *mut c_void);
+}
+
+device_work_abi! {
     pub(crate) fn apxinf_unfold3d_prepare(
         runtime: Runtime,
         spec: *const Spec,
@@ -33,7 +37,6 @@ unsafe extern "C" {
         execution: *mut *mut c_void,
     ) -> i32;
     pub(crate) fn apxinf_unfold3d_enqueue(execution: *mut c_void) -> i32;
-    pub(crate) fn apxinf_unfold3d_destroy(execution: *mut c_void);
 }
 
 #[repr(C)]
@@ -57,6 +60,11 @@ pub(crate) struct ConvPolicy {
     pub cache_dir: *const std::ffi::c_char,
 }
 unsafe extern "C" {
+    pub(crate) fn apxinf_conv3d_destroy(execution: *mut c_void);
+    pub(crate) fn apxinf_conv3d_summary(execution: *mut c_void) -> *const std::ffi::c_char;
+}
+
+device_work_abi! {
     pub(crate) fn apxinf_conv3d_prepare(
         runtime: Runtime,
         spec: *const ConvSpec,
@@ -65,6 +73,4 @@ unsafe extern "C" {
         execution: *mut *mut c_void,
     ) -> i32;
     pub(crate) fn apxinf_conv3d_enqueue(execution: *mut c_void) -> i32;
-    pub(crate) fn apxinf_conv3d_destroy(execution: *mut c_void);
-    pub(crate) fn apxinf_conv3d_summary(execution: *mut c_void) -> *const std::ffi::c_char;
 }

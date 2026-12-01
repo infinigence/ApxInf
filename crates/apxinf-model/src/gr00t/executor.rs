@@ -34,9 +34,12 @@ use super::math::{
 use super::weights::Gr00tWeights;
 use super::Gr00tConfig;
 
-// Logical bound for virtual activation placement; no device seed is allocated.
-// The measured offsets determine the final arena before native preparation.
-const INITIAL_GRAPH_WORKSPACE_BYTES: usize = 4usize << 30;
+// Logical bound on activation offsets during virtual measurement; it reserves
+// no device memory, and the final arena is allocated at the measured peak.
+// The value is the real arena the graph path reserved before measurement
+// (Nsight measured 2.521 GiB cumulative for three views), so every profile
+// that prepared before still fits.
+const MEASUREMENT_ADDRESS_SPACE_BYTES: usize = 4usize << 30;
 const USE_FUSED_FP8_RMS_NORM: bool = true;
 const USE_FUSED_FP8_VISION_LAYER_NORM: bool = true;
 const USE_FUSED_FP8_VISION_CONCAT_QUANT: bool = true;
@@ -803,7 +806,7 @@ impl<E: Gr00tPrecisionExecution> Gr00tExecutor<E> {
         // Measure activation offsets without device execution or tuning;
         // native selection and binding happen on the final real arena.
         let mut workspace =
-            ops::ExecutionSession::with_virtual_capacity(INITIAL_GRAPH_WORKSPACE_BYTES)?;
+            ops::ExecutionSession::with_virtual_capacity(MEASUREMENT_ADDRESS_SPACE_BYTES)?;
 
         let preflight_start = Instant::now();
         let eager_output = workspace.prepare_right_sized(self.backend.device_id(), |session| {

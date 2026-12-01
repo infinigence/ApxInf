@@ -696,6 +696,9 @@ pub fn apply_pair_table(
     let output_buffer = super::contracts::tensor_storage(ctx, output, dtype, elements)?;
     let cos_buffer = super::contracts::tensor_storage(ctx, cos, dtype, table_elements)?;
     let sin_buffer = super::contracts::tensor_storage(ctx, sin, dtype, table_elements)?;
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
     let status = unsafe {
         abi::apxinf_rope_apply_interleaved_table(
             input_buffer.ptr(),

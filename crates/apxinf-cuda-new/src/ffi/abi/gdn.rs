@@ -159,11 +159,6 @@ impl Bindings {
 }
 
 unsafe extern "C" {
-    pub(crate) fn apxinf_gdn_launch(
-        runtime: Runtime,
-        spec: *const Spec,
-        bindings: *const Bindings,
-    ) -> i32;
     pub(crate) fn apxinf_gdn_prepare_fixed(
         device: i32,
         head_k_dim: i32,
@@ -181,6 +176,14 @@ unsafe extern "C" {
     pub(crate) fn apxinf_gdn_prefill_workspace_bytes(v_heads: i64, num_seqs: i64) -> i64;
 }
 
+device_work_abi! {
+    pub(crate) fn apxinf_gdn_launch(
+        runtime: Runtime,
+        spec: *const Spec,
+        bindings: *const Bindings,
+    ) -> i32;
+}
+
 mod fixed_launchers {
     use std::ffi::c_void;
 
@@ -189,6 +192,9 @@ mod fixed_launchers {
     unsafe extern "C" {
         #[cfg(apxinf_segmented_attention_sm110)]
         pub(crate) fn apxinf_gdn_bf16_prefill_sm110_init() -> i32;
+    }
+
+    device_work_abi! {
         #[cfg(apxinf_segmented_attention_sm110)]
         pub(crate) fn apxinf_gdn_bf16_prefill_sm110(
             zba: *const c_void,

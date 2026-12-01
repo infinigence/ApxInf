@@ -46,6 +46,12 @@ pub(crate) struct Bindings {
 pub(crate) type Execution = *mut c_void;
 
 unsafe extern "C" {
+    pub(crate) fn apxinf_conv1d_destroy(execution: Execution);
+    #[cfg(test)]
+    pub(crate) fn apxinf_conv1d_summary(execution: Execution) -> *const std::ffi::c_char;
+}
+
+device_work_abi! {
     pub(crate) fn apxinf_conv1d_prepare(
         runtime: Runtime,
         spec: *const Spec,
@@ -55,9 +61,6 @@ unsafe extern "C" {
         execution: *mut Execution,
     ) -> i32;
     pub(crate) fn apxinf_conv1d_enqueue(execution: Execution) -> i32;
-    pub(crate) fn apxinf_conv1d_destroy(execution: Execution);
-    #[cfg(test)]
-    pub(crate) fn apxinf_conv1d_summary(execution: Execution) -> *const std::ffi::c_char;
 
     pub(crate) fn apxinf_conv1d_launch(
         runtime: Runtime,

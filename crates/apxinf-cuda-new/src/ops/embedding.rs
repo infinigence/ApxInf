@@ -227,6 +227,9 @@ pub fn sinusoidal_embedding_table(
     {
         return Err(invalid("sinusoidal table storage is too small"));
     }
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
     unsafe {
         check_cuda(crate::ffi::abi::embedding::apxinf_embedding_sinusoidal_table(
             times_buffer.ptr(),

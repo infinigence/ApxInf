@@ -82,6 +82,9 @@ pub fn mean_rows(ctx: &CudaContext, input: &Tensor, out: &Tensor) -> Result<()> 
     }
     let input_buffer = tensor_storage(ctx, input, dtype, rows * cols, "row mean input")?;
     let out_buffer = tensor_storage(ctx, out, dtype, cols, "row mean output")?;
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
     unsafe {
         status::check(abi::apxinf_elementwise_mean_rows(
             input_buffer.ptr(),
@@ -112,6 +115,9 @@ pub fn argmax_rows(ctx: &CudaContext, logits: &Tensor, index: &Tensor) -> Result
     }
     let logits_buffer = tensor_storage(ctx, logits, dtype, rows * cols, "row argmax logits")?;
     let index_buffer = tensor_storage(ctx, index, DType::I32, rows, "row argmax index")?;
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
     unsafe {
         status::check(abi::apxinf_elementwise_argmax_rows(
             logits_buffer.ptr(),
@@ -137,6 +143,9 @@ pub fn fill_zero(ctx: &CudaContext, tensor: &Tensor) -> Result<()> {
         return Err(invalid("fill zero device mismatch"));
     }
     let buffer = tensor_storage(ctx, tensor, dtype, tensor.numel(), "fill zero")?;
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
     unsafe {
         check_cuda(abi::apxinf_elementwise_fill_zero(
             buffer.ptr(),

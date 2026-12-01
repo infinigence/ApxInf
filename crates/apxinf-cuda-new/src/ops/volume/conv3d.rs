@@ -195,9 +195,17 @@ impl PreparedConv3d {
             allow_fallback: selection.allow_fallback,
             cache_dir: selection.cache_dir.clone(),
         };
+        let mut storage = vec![input, weight, out];
+        storage.extend(history);
+        // Retain only the graph-owned arena storage, not the per-tensor
+        // leases: a pooled output must be reusable after its producer is dead,
+        // and pinning the lease would make measured, prepared and captured
+        // lifetimes differ. Matches GEMM's `retained_for_execution`.
+        let storage: Vec<_> = storage
+            .iter()
+            .map(CudaBuffer::retained_for_execution)
+            .collect();
         if crate::workspace::is_measurement() {
-            let mut storage = vec![input, weight, out];
-            storage.extend(history);
             return Ok(Self(Rc::new(Execution {
                 raw: None,
                 _storage: storage,
@@ -223,18 +231,9 @@ impl PreparedConv3d {
                 &mut raw,
             ))?;
         }
-        let mut storage = vec![input, weight, out];
-        storage.extend(history);
         let execution = Rc::new(Execution {
             raw: Some(NonNull::new(raw).ok_or_else(|| invalid("null Conv3d execution"))?),
-            // Retain only the graph-owned arena storage, not the per-tensor
-            // leases: a pooled output must be reusable after its producer is
-            // dead, and pinning the lease would make prepare/capture bindings
-            // asymmetric. Matches GEMM's `retained_for_execution`.
-            _storage: storage
-                .iter()
-                .map(CudaBuffer::retained_for_execution)
-                .collect(),
+            _storage: storage,
             stream: ctx.shared_stream(),
         });
         crate::workspace::store_execution(key, Rc::clone(&execution));

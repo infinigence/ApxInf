@@ -142,6 +142,26 @@ impl CudaBuffer {
         }
     }
 
+    /// Activation measurement submits no device work. A host upload into a
+    /// synthetic arena view is skipped. One into real device memory is
+    /// rejected: skipping it silently could leave a host-side cache describing
+    /// data that never reached the device, so such uploads must happen before
+    /// measurement. Device-side fills and copies are skipped for every buffer
+    /// because the real traversal repeats them.
+    fn skip_host_upload_during_measurement(&self) -> Result<bool, String> {
+        if !crate::workspace::is_measurement() {
+            return Ok(false);
+        }
+        if crate::workspace::is_synthetic_address(self.ptr as usize) {
+            return Ok(true);
+        }
+        Err(
+            "host upload into device memory during activation measurement; \
+             upload persistent data before measuring"
+                .into(),
+        )
+    }
+
     /// Allocate and zero-fill.
     pub fn alloc_zeros(num_bytes: usize, device: usize) -> Result<Self, String> {
         let buf = Self::alloc(num_bytes, device)?;
@@ -166,7 +186,7 @@ impl CudaBuffer {
 
     /// Copy data from host to this device buffer.
     pub fn copy_from_host(&self, src: &[u8]) -> Result<(), String> {
-        if crate::workspace::is_measurement() {
+        if self.skip_host_upload_during_measurement()? {
             return Ok(());
         }
         assert!(src.len() <= self.len, "source exceeds buffer size");
@@ -183,7 +203,7 @@ impl CudaBuffer {
     /// Copy host data after earlier work on `stream`, and do not return until
     /// the pageable host slice is no longer needed by CUDA.
     pub fn copy_from_host_on(&self, src: &[u8], stream: &crate::CudaStream) -> Result<(), String> {
-        if crate::workspace::is_measurement() {
+        if self.skip_host_upload_during_measurement()? {
             return Ok(());
         }
         assert!(src.len() <= self.len, "source exceeds buffer size");
@@ -218,6 +238,9 @@ impl CudaBuffer {
         len: usize,
         stream: &crate::CudaStream,
     ) -> Result<(), String> {
+        if self.skip_host_upload_during_measurement()? {
+            return Ok(());
+        }
         if src_offset
             .checked_add(len)
             .is_none_or(|end| end > region.len())
