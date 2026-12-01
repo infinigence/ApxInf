@@ -625,6 +625,30 @@ impl Weights {
         Ok(keys.len())
     }
 
+    /// Weight-only int8 copies of every `[K, N]` projection the decode and
+    /// frame graphs stream. Uploads and quantizes eagerly, at load, so no
+    /// capture ever allocates; the BF16 copies stay resident for the A/B arm.
+    /// Embedding tables are skipped: they are gathered, never projected.
+    pub fn register_w8(&mut self, ctx: &Context) -> Result<()> {
+        if !super::w8::enabled() {
+            return Ok(());
+        }
+        let mut keys: Vec<String> = self.host.keys().cloned().collect();
+        keys.sort();
+        for key in keys {
+            if key.contains(".embed.") {
+                continue;
+            }
+            let device = self.get(ctx, &key)?;
+            let dims = device.shape().dims();
+            if dims.len() != 2 || dims[0] % 32 != 0 || dims[1] % 64 != 0 {
+                continue;
+            }
+            super::w8::register(ctx, &device)?;
+        }
+        Ok(())
+    }
+
     /// Upload a tensor once and return a shallow clone of the device tensor.
     pub fn get(&mut self, ctx: &Context, key: &str) -> Result<Tensor> {
         if let Some(tensor) = self.device.get(key) {

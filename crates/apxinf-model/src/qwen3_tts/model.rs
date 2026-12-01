@@ -66,7 +66,8 @@ impl Qwen3TtsModel {
     /// talker subset is converted at load, `speech_tokenizer/` is not read).
     pub fn load(directory: &Path, device_id: usize, autotune: bool) -> Result<Self> {
         let ctx = Context::new_with_autotune(device_id, autotune).map_err(Error::Cuda)?;
-        let weights = Weights::load(directory)?;
+        let mut weights = Weights::load(directory)?;
+        weights.register_w8(&ctx)?;
         eprintln!(
             "[qwen3-tts] talker weights loaded: {} bytes, {} tensors (consumed {} HF keys, skipped {})",
             weights.total_bytes(),
