@@ -2130,7 +2130,7 @@ impl ModelRunner {
         token_ids: PyReadonlyArray1<'py, u32>,
         state: PyReadonlyArray1<'py, f32>,
         embodiment_id: usize,
-        noise: Option<PyReadonlyArray2<'py, f32>>,
+        noise: Option<PyReadonlyArrayDyn<'py, f32>>,
     ) -> PyResult<Bound<'py, PyArray2<f32>>> {
         let contract = self.require_rgb_contract("infer_rgb_state")?;
         let layout = parse_layout(layout)?;
