@@ -350,22 +350,22 @@ fn decode_forward_capturable(
     for (i, layer) in weights.layers.iter().enumerate() {
         let kv_proj = n_kv_heads * head_dim;
         let (q_view, k_view, v_view) = if let Some(qkv_w) = layer.qkv_packed {
-            let qkv_wv = weight_view(qkv_w, device_id)?;
             let fused_n = q_dim + 2 * kv_proj;
             // M is padded to AMPERE_GEMM_ROWS so cuBLAS uses Ampere tensor
-            // GEMM instead of gemvNSP. Only row 0 of norm_out is live.
-            ops::gemm::write(
-                ctx,
-                dtype,
-                AMPERE_GEMM_ROWS,
-                fused_n,
-                hidden,
-                1.0,
-                &ws.norm_out,
-                &qkv_wv,
-                0.0,
-                &ws.qkv,
-            )?;
+            // GEMM instead of gemvNSP. Only row 0 of norm_out is live. The
+            // tuned L3 GEMM picks a tile whose block count fills the SMs; the
+            // default 128-wide tile leaves N=2560 as 20 blocks on Orin's 16.
+            let input = ws
+                .norm_out
+                .as_tensor(Shape::new(vec![AMPERE_GEMM_ROWS, hidden]), dtype)
+                .map_err(Error::Cuda)?;
+            let mut output = ws
+                .qkv
+                .as_tensor(Shape::new(vec![AMPERE_GEMM_ROWS, fused_n]), dtype)
+                .map_err(Error::Cuda)?;
+            let mut args = ops::GemmArgs::new(&input, qkv_w, &mut output);
+            args.weight_version = Some(ops::WeightVersion::new(1));
+            ops::gemm(ctx, args)?;
             (
                 ws.qkv.view(0, q_dim * elem).map_err(Error::Cuda)?,
                 ws.qkv
@@ -765,6 +765,9 @@ struct BucketGraph {
     graph: Box<dyn Graph>,
 }
 
+/// Arena for L3 executions (tuned QKV GEMM) prepared inside the decode session.
+const DECODE_SESSION_ARENA: usize = 64 * 1024 * 1024;
+
 /// Manages one captured CUDA Graph per kv_len bucket (powers of two).
 /// First visit to a bucket warms up (real forward → cuBLAS workspace alloc
 /// + this token's logits) then captures; subsequent tokens in the bucket
@@ -773,6 +776,10 @@ pub struct DecodeGraph {
     config: DecodeGraphConfig,
     workspace: DecodeWorkspace,
     buckets: Vec<BucketGraph>,
+    // L3 operators must be prepared once, then captured/replayed in the same
+    // order inside this session.
+    session: ops::ExecutionSession,
+    prepared: bool,
 }
 
 impl DecodeGraph {
@@ -782,7 +789,49 @@ impl DecodeGraph {
             config: cfg,
             workspace: ws,
             buckets: Vec::new(),
+            session: ops::ExecutionSession::with_capacity(
+                DECODE_SESSION_ARENA,
+                backend.device_id(),
+            )?,
+            prepared: false,
         })
+    }
+
+    /// Run one eager decode forward: the first one prepares (and tunes) the
+    /// session's L3 executions, later ones reuse them.
+    fn forward_eager(
+        &mut self,
+        ctx: &CudaContext,
+        weights: &DecodeGraphWeights,
+        kv: &mut dyn KvCache,
+        bucket_kv_len: usize,
+    ) -> Result<()> {
+        let (ws, cfg) = (&self.workspace, &self.config);
+        let forward = || decode_forward_capturable(ctx, ws, weights, kv, cfg, bucket_kv_len);
+        if self.prepared {
+            ops::with_session(&self.session, forward)
+        } else {
+            ops::prepare_with_session(&self.session, forward)?;
+            self.prepared = true;
+            Ok(())
+        }
+    }
+
+    fn capture(
+        &self,
+        backend: &CudaBackend,
+        weights: &DecodeGraphWeights,
+        kv: &mut dyn KvCache,
+        bucket_kv_len: usize,
+    ) -> Result<Box<dyn Graph>> {
+        let ctx = backend.context();
+        backend.begin_capture()?;
+        let cap_res = ops::with_session(&self.session, || {
+            decode_forward_capturable(ctx, &self.workspace, weights, kv, &self.config, bucket_kv_len)
+        });
+        let graph = backend.end_capture()?;
+        cap_res?;
+        Ok(graph)
     }
 
     fn bucket_for(&self, _pos: u32) -> usize {
@@ -825,15 +874,11 @@ impl DecodeGraph {
             // fresh cache (overwritten by prefill) or a bit-identical rewrite
             // of the last decoded token's row.
             if !warmed {
-                decode_forward_capturable(ctx, &self.workspace, weights, kv, &self.config, bkl)?;
+                self.forward_eager(ctx, weights, kv, bkl)?;
                 backend.synchronize()?;
                 warmed = true;
             }
-            backend.begin_capture()?;
-            let cap_res =
-                decode_forward_capturable(ctx, &self.workspace, weights, kv, &self.config, bkl);
-            let graph = backend.end_capture()?;
-            cap_res?;
+            let graph = self.capture(backend, weights, kv, bkl)?;
             self.buckets.push(BucketGraph {
                 bucket_kv_len: bkl,
                 graph,
@@ -861,28 +906,11 @@ impl DecodeGraph {
         if !have {
             write_u32_mapped(&self.workspace.token_buf, token);
             write_u32_mapped(&self.workspace.pos_buf, pos);
-            decode_forward_capturable(
-                ctx,
-                &self.workspace,
-                weights,
-                kv,
-                &self.config,
-                bucket_kv_len,
-            )?;
+            self.forward_eager(ctx, weights, kv, bucket_kv_len)?;
             backend.synchronize()?;
             let logits = device_logits(&self.workspace, vocab)?;
 
-            backend.begin_capture()?;
-            let cap_res = decode_forward_capturable(
-                ctx,
-                &self.workspace,
-                weights,
-                kv,
-                &self.config,
-                bucket_kv_len,
-            );
-            let graph = backend.end_capture()?;
-            cap_res?;
+            let graph = self.capture(backend, weights, kv, bucket_kv_len)?;
             self.buckets.push(BucketGraph {
                 bucket_kv_len,
                 graph,
@@ -900,14 +928,7 @@ impl DecodeGraph {
             .map(|v| !v.is_empty())
             .unwrap_or(false)
         {
-            decode_forward_capturable(
-                ctx,
-                &self.workspace,
-                weights,
-                kv,
-                &self.config,
-                bucket_kv_len,
-            )?;
+            self.forward_eager(ctx, weights, kv, bucket_kv_len)?;
             return device_logits(&self.workspace, vocab);
         }
         let graph = &self
