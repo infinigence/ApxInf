@@ -443,3 +443,55 @@ pub fn silu_mul_into(
         )
     })
 }
+
+/// Packed `[rows, 2*inner]` BF16 gate/up → `[rows, inner]` `SiLU(gate)*up`.
+///
+/// `rows == 1` is the decode kernel. `rows > 1` uses the full-precision SwiGLU
+/// launcher (same SiLU-in-fp32 rounding as decode `silu_mul_into`).
+pub fn silu_mul_rows_into(
+    ctx: &CudaContext,
+    gate_up: &crate::CudaBuffer,
+    output: &crate::CudaBuffer,
+    rows: usize,
+    inner: usize,
+) -> Result<()> {
+    if rows == 1 {
+        return silu_mul_into(ctx, gate_up, output, inner);
+    }
+    use crate::ffi::abi::activation as abi;
+    use crate::ffi::raw::cuda_runtime as raw;
+    use crate::ops::validation::{checked_bytes, require_buffers};
+    if rows == 0 || inner == 0 {
+        return Err(Error::Other(
+            "batched SiLU multiply requires non-empty rows and inner".into(),
+        ));
+    }
+    require_buffers(
+        ctx,
+        "batched SiLU multiply",
+        &[
+            (
+                "gate_up",
+                gate_up,
+                checked_bytes(DType::BF16, &[rows, 2 * inner], "batched SiLU multiply")?,
+            ),
+            (
+                "output",
+                output,
+                checked_bytes(DType::BF16, &[rows, inner], "batched SiLU multiply")?,
+            ),
+        ],
+    )?;
+    let rows_i = i32::try_from(rows).map_err(|_| Error::Other("SiLU rows exceed i32".into()))?;
+    let inner_i = i32::try_from(inner).map_err(|_| Error::Other("SiLU inner exceeds i32".into()))?;
+    raw::check_cuda(unsafe {
+        abi::apxinf_activation_swiglu_bf16(
+            gate_up.ptr(),
+            output.ptr(),
+            rows_i,
+            inner_i,
+            ctx.stream().handle(),
+        )
+    })
+    .map_err(Error::Cuda)
+}
