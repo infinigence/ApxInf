@@ -527,6 +527,9 @@ format, native LIBERO sampling, and output options.
 
 ## LIBERO evaluation
 
+Linux: [Get the checkpoint](#get-the-checkpoint), [Run](#run), and [Options](#options) below.
+Native Windows: [Native Windows](#native-windows); details in [Windows + CUDA, LIBERO closed loop](doc/windows-cuda.md#libero-closed-loop).
+
 ### Get the checkpoint
 
 The published accuracy is `pi05_libero_base`, π0.5 fine-tuned on LIBERO — an
@@ -597,8 +600,7 @@ That is the published protocol: all 10 LIBERO-10 tasks x 50 episodes at seed 7
 
 ### Native Windows
 
-Do not follow **Run** above (`pip install -e .`, `MUJOCO_GL=egl`). On native Windows
-the closed loop is:
+On native Windows the closed loop is:
 
 1. `scripts\build-win.ps1 -Wheel -Libero` — build `apxinf_py` and install the pinned simulator
 2. Download the checkpoint and `norm_stats.json` (same files as **Get the checkpoint**)
