@@ -7,6 +7,7 @@ mod backend;
 mod config;
 mod decode_graph;
 mod model;
+mod prefill;
 mod weights;
 
 pub use config::{Config, CONTEXT_CAPACITY, EOS_TOKEN_IDS};

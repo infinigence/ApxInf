@@ -15,9 +15,12 @@ stores θ on `rope_scaling` / `rope_parameters` rather than a top-level
 
 `LlmTrait::forward` returns `[input_tokens, vocabulary]` logits. Generation
 `prefill` consumes the prompt and returns only the last row `[1, vocabulary]`,
-applying `lm_head` to that row. Decode (`seq_len == 1`) uses the family CUDA
-Graph workspace. Set `APXINF_NO_GRAPH=1` to replay the same decode kernels
-eagerly.
+applying `lm_head` to that row. Prefill reuses a grow-to-fit activation
+workspace with packed QKV / gate_up GEMMs and fused SiLU×up. Decode
+(`seq_len == 1`) uses the family CUDA Graph workspace. The `wo` projection is
+padded to 8 rows so cuBLAS keeps Ampere tensor GEMM; packed QKV is still
+`M=1` and cuBLAS still launches `gemvNSP`. Set `APXINF_NO_GRAPH=1` to replay
+the same decode kernels eagerly.
 
 ```sh
 apxinf generate --model /path/to/MiniCPM5-2B --model-name minicpm5 \

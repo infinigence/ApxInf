@@ -13,6 +13,12 @@ use apxinf_cuda_new::{
     CudaNewBackend as CudaBackend, HostMappedBuffer,
 };
 
+/// Ampere BF16 tensor cores want M multiple of 8. Decode `wo` is 1×hidden×q_dim
+/// and cuBLAS otherwise picks `gemvNSP` (~58% of the DRAM roof). Padding the
+/// activation to 8 rows keeps the weight traffic identical and switches to the
+/// same Ampere GEMM the other projections already use.
+const WO_GEMM_ROWS: usize = 8;
+
 // ── Config + weight view types (model-level, not backend) ───────────────
 
 /// Model dimensions needed to build a decode workspace/graph.
@@ -113,8 +119,11 @@ struct DecodeWorkspace {
     k_rope: CudaBuffer,       // [n_kv_heads*head_dim]
     scores: CudaBuffer,       // [n_heads * max_seq_len]
     attn_weights: CudaBuffer, // [n_heads * max_seq_len]
-    attn_out: CudaBuffer,     // [n_heads * head_dim]
-    attn_proj: CudaBuffer,    // [hidden] (wo output)
+    // Padded to 8 rows so cuBLAS picks Ampere tensor GEMM instead of gemvNSP
+    // for the 1×2048×2048 `wo` projection. Only row 0 is written by attention
+    // and consumed by the residual.
+    attn_out: CudaBuffer,  // [WO_GEMM_ROWS * n_heads * head_dim]
+    attn_proj: CudaBuffer, // [WO_GEMM_ROWS * hidden] (wo output)
     ffn_norm_out: CudaBuffer, // [hidden]
     gate: CudaBuffer,         // [intermediate]
     gate_silu: CudaBuffer,    // [intermediate]
@@ -149,8 +158,8 @@ impl DecodeWorkspace {
             k_rope: f(kv)?,
             scores: f(scores_n)?,
             attn_weights: f(scores_n)?,
-            attn_out: f(q_dim)?,
-            attn_proj: f(h)?,
+            attn_out: f(WO_GEMM_ROWS * q_dim)?,
+            attn_proj: f(WO_GEMM_ROWS * h)?,
             ffn_norm_out: f(h)?,
             gate: f(inter)?,
             gate_silu: f(inter)?,
@@ -560,7 +569,8 @@ fn decode_forward_capturable(
             }
         }
 
-        // wo projection
+        // wo projection. M is padded to WO_GEMM_ROWS so cuBLAS uses Ampere
+        // tensor GEMM; only row 0 of attn_out is live (zeros below).
         let ao_view = ws
             .attn_out
             .view(0, ws.attn_out.len())
@@ -569,7 +579,7 @@ fn decode_forward_capturable(
         ops::gemm::write(
             ctx,
             dtype,
-            1,
+            WO_GEMM_ROWS,
             hidden,
             q_dim,
             1.0,
@@ -578,13 +588,17 @@ fn decode_forward_capturable(
             0.0,
             &ws.attn_proj,
         )?;
+        let attn_proj_row = ws
+            .attn_proj
+            .view(0, hidden * elem)
+            .map_err(Error::Cuda)?;
 
         // Fused post-attn residual add + pre-FFN norm
         if is_bf16 {
             stable_residual_rms_norm(
                 ctx,
                 &ws.x,
-                &ws.attn_proj,
+                &attn_proj_row,
                 layer.ffn_norm_weight,
                 &ws.ffn_norm_out,
                 1,
@@ -593,7 +607,7 @@ fn decode_forward_capturable(
             )?;
         } else {
             let residual = activation_view(&ws.x, hidden, dtype)?;
-            let projected = activation_view(&ws.attn_proj, hidden, dtype)?;
+            let projected = activation_view(&attn_proj_row, hidden, dtype)?;
             ops::elementwise::add(ctx, &residual, &projected, &residual)?;
             stable_rms_norm(
                 ctx,
