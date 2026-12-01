@@ -17,10 +17,10 @@ stores θ on `rope_scaling` / `rope_parameters` rather than a top-level
 `prefill` consumes the prompt and returns only the last row `[1, vocabulary]`,
 applying `lm_head` to that row. Prefill reuses a grow-to-fit activation
 workspace with packed QKV / gate_up GEMMs and fused SiLU×up. Decode
-(`seq_len == 1`) uses the family CUDA Graph workspace. The `wo` projection is
-padded to 8 rows so cuBLAS keeps Ampere tensor GEMM; packed QKV is still
-`M=1` and cuBLAS still launches `gemvNSP`. Set `APXINF_NO_GRAPH=1` to replay
-the same decode kernels eagerly.
+(`seq_len == 1`) uses the family CUDA Graph workspace. Packed QKV and `wo`
+activations are padded to 8 rows so cuBLAS uses Ampere tensor GEMM instead of
+`gemvNSP`; RMS / RoPE / residual / lm_head still consume row 0. Set
+`APXINF_NO_GRAPH=1` to replay the same decode kernels eagerly.
 
 ```sh
 apxinf generate --model /path/to/MiniCPM5-2B --model-name minicpm5 \
