@@ -263,6 +263,7 @@ impl ColumnMaps {
 }
 
 pub struct VisionProfile {
+    patch_indices: ops::elementwise::PreparedRowIndices,
     positions: Tensor,
     zero_qkv_bias: Tensor,
     identity_rotation: CudaBuffer,
@@ -274,10 +275,31 @@ pub struct VisionProfile {
 
 impl VisionProfile {
     pub fn patch_embed(&self, blocks: &Bf16Blocks<'_>, patches: &Tensor) -> Result<Tensor> {
-        let projected = blocks.projection(
-            patches,
-            blocks.weight("backbone.qwen_model.model.visual.patch_embed.proj.weight")?,
+        let input = ops::elementwise::gather_rows_prepared(
+            blocks.context,
+            &patches.reshape(vec![patches.numel(), 1])?,
+            &self.patch_indices,
+        )?
+        .reshape(vec![6144, 16, 16, 3])?;
+        let mut output = blocks.output(vec![3072, 1, 1, 1152], DType::BF16)?;
+        let prepared = ops::PreparedConv3d::stable_implicit(
+            blocks.context,
+            ops::Conv3dArgs {
+                input: &input,
+                history: None,
+                weight: blocks.weight("rldx.patch_projection.weight")?,
+                geometry: ops::Unfold3dGeometry {
+                    kernel: [2, 16, 16],
+                    stride: [2, 16, 16],
+                    padding_before: [0; 3],
+                    padding_after: [0; 3],
+                },
+                out: &mut output,
+                workspace_limit: 256 * 1024 * 1024,
+            },
         )?;
+        prepared.enqueue()?;
+        let projected = output.reshape(vec![3072, 1152])?;
         blocks.bias(
             &projected,
             blocks.weight("backbone.qwen_model.model.visual.patch_embed.proj.bias")?,
@@ -380,6 +402,17 @@ impl VisionProfile {
             .flat_map(|pair| [pair[1]; 2])
             .collect::<Vec<_>>();
         Ok(Self {
+            patch_indices: ops::elementwise::prepare_row_indices(
+                context,
+                &(0..3072)
+                    .flat_map(|patch| {
+                        (0..512).flat_map(move |position| {
+                            (0..3).map(move |channel| patch * 1536 + channel * 512 + position)
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+                3072 * 1536,
+            )?,
             positions: transfers::to_cuda(
                 &Tensor::from_bf16(vec![3072, 1152], &positions)?,
                 context.device_id(),
@@ -463,6 +496,7 @@ impl VisionProfile {
         let mut attention = blocks.output(shape, DType::BF16)?;
         let mut args = ops::AttentionArgs::new(&query, &key, &value, &mut attention);
         args.scale = 72.0_f64.powf(-0.5) as f32;
+        args.numerics = ops::AttentionNumerics::UnfusedSoftmax;
         args.policy.online_tune = false;
         args.policy.cache_dir = Some(String::new());
         ops::attention(blocks.context, args)?;
@@ -879,6 +913,7 @@ impl TextProfile {
         let mut attended = blocks.output(vec![1, tokens, 32, 128], DType::BF16)?;
         let mut args = ops::AttentionArgs::new(&query, &key, &value, &mut attended).causal();
         args.scale = 128.0_f64.powf(-0.5) as f32;
+        args.numerics = ops::AttentionNumerics::UnfusedSoftmax;
         args.policy.online_tune = false;
         args.policy.cache_dir = Some(String::new());
         ops::attention(blocks.context, args)?;

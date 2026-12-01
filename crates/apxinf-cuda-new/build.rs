@@ -584,6 +584,7 @@ fn main() {
             [
                 "fa2_fwd_hdim96_f16.cu",
                 "fa2_fwd_hdim96_bf16.cu",
+                "fa2_bf16_unfused.cu",
                 "fa2_fwd_hdim128_extra.cu",
                 "fa2_fwd_hdim256_extra.cu",
                 "fa2_fwd_split_hdim256_f16.cu",
@@ -735,6 +736,11 @@ fn main() {
         if source.components().any(|part| part.as_os_str() == "conv1d") {
             if let Some(directory) = &cudnn_include {
                 command.arg("-DAPXINF_CONV1D_CUDNN=1");
+                command.arg(format!("-I{}", directory.display()));
+            }
+        }
+        if source.file_name().is_some_and(|name| name == "conv3d.cu") {
+            if let Some(directory) = &cudnn_include {
                 command.arg(format!("-I{}", directory.display()));
             }
         }
@@ -891,7 +897,10 @@ fn main() {
                 "-U__CUDA_NO_HALF_CONVERSIONS__",
                 "-U__CUDA_NO_HALF2_OPERATORS__",
                 "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
-            ]);
+            ].into_iter().filter(|flag| {
+                *flag != "--use_fast_math"
+                    || source.file_name().and_then(|name| name.to_str()) != Some("fa2_bf16_unfused.cu")
+            }));
             // The runtime never enables these FA2 feature axes. Keep the
             // legacy compile-time pruning so every compiled specialization
             // matches the contract and split-KV does not instantiate an
