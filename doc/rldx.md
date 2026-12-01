@@ -1,0 +1,139 @@
+# RLDX-1 RC365 on Thor (experimental)
+
+The `cuda_rldx` family integrates native BF16 inference for
+[RLWRLD/RLDX-1-FT-RC365](https://huggingface.co/RLWRLD/RLDX-1-FT-RC365).
+Rust `AutoModel` detects `model_type=RLDX-1`; explicit names `rldx`,
+`rldx-1` and `cuda_rldx` select the same implementation. Python `AutoPolicy`
+detects `RLDX-1` or accepts `model_type="rldx"`.
+
+This is a working integration under numerical qualification. It is not a
+claim that every intermediate or final action meets the reference tolerance.
+The checkpoint contains 6,912,894,784 parameters, approximately 6.913B.
+
+## Supported profile
+
+- NVIDIA Thor SM110, CUDA device 0; `model_variant="auto"` or `"bf16"`.
+- GENERAL embodiment 0, batch one, three cameras with four frames each.
+- Canonical BF16 patches `[3072,1536]`, normalized state `[1,64]`, unpadded
+  token IDs (at most 2048), twelve `[1,16,16]` grids.
+- 27 vision blocks, 18 language blocks, 64 cognition tokens, frame compression
+  before language block 4, four double-stream and eight single-stream action blocks.
+- Four Euler steps, supplied or generated F32 noise `[16,64]`, normalized F32
+  actions `[16,64]`; the policy decodes twelve physical action dimensions.
+- Whole-model CUDA Graph or explicit eager execution. `prepare_for` uses real
+  tokens to establish rotary positions and the compression boundary. A token
+  change requires a new plan, including when its length is unchanged. The
+  implicit runtime caches one token profile; patches, state and noise rebind
+  on every run. Explicit plans retain their model after the loader is dropped.
+- Online autotuning, other embodiments, RTC, memory, motion, physics, shape
+  overrides, quantization and raw RGB runtime input are currently unsupported.
+
+BF16 refers to matrix computation/weights, not every intermediate tensor.
+LayerNorm statistics and nonlinear evaluation use F32, with explicit BF16
+rounding boundaries where the reference uses them. Compression means,
+cognition residuals and Euler state retain F32.
+
+## Python policy
+
+Install the official RLDX processor dependencies from the pinned reference below.
+The official package is used for CPU preprocessing and action decoding only;
+its model inference engine is not called. Provide a local checkpoint and local
+RLDX-1-VLM tokenizer/processor assets, or inject an already constructed official
+processor. The VLM weights are not needed separately.
+
+```python
+from apxinf.policies import AutoPolicy
+
+policy = AutoPolicy.from_pretrained(
+    "/models/RLDX-1-FT-RC365",
+    processor_assets="/models/RLDX-1-VLM-processor",
+    device="cuda:0",
+    model_variant="bf16",
+)
+result = policy.infer(observation, noise=initial_noise)
+actions = result["actions"]
+```
+
+`observation` uses the official schema: `video[camera]` is uint8
+`[1,4,H,W,3]`, `state[field]` is F32 `[1,1,D]`, and
+`language[language_key]` is `[[instruction]]`. Camera/state/language keys come
+from the checkpoint processor's GENERAL modality configuration. Camera names
+for this checkpoint are `robot0_agentview_left`, `robot0_agentview_right`,
+and `robot0_eye_in_hand`. Action fields are concatenated in the processor's
+configured action-key order, also exposed in policy metadata and `action_fields`.
+
+`initial_noise` is optional F32 `[16,64]`. Compare reference implementations
+with identical supplied noise; equal RNG seeds across frameworks do not imply
+identical samples. Without supplied noise the policy generates noise using
+its advancing NumPy RNG. Native Rust callers can generate noise on the GPU
+using `InitialLatent::Generate`.
+
+The result includes `actions` `[16,12]`, named `action_fields`,
+`normalized_actions` `[16,64]`, and `timing.model_ms`/`timing.total_ms`.
+The first inference includes preparation/capture and is not steady-state latency.
+Native prepared outputs may be overwritten by the next invocation; copy or
+download them before retaining values. Python results own their host arrays.
+
+## Implementation and isolation
+
+`weights/` owns checkpoint validation, category-zero slicing and device upload.
+`model/blocks/bf16.rs` composes safe CUDA operators; `model/mod.rs` owns the
+vision/language/action connection. `model_runner/` owns input validation,
+provider workspace, graph arena, RNG and plan lifetime. Python owns official
+observation processing and physical action decoding.
+
+Backend additions are F32 plain normalization and explicitly selected stable
+LayerNorm/staged BF16 RMSNorm. Existing supported normalization arithmetic and
+the shared FA2 kernel are unchanged. Norm launch additionally retains backing
+allocations for prepared/captured execution. No other model-family directory
+is imported or modified.
+
+## Reference and current evidence
+
+- Reference: [RLWRLD/RLDX-1](https://github.com/RLWRLD/RLDX-1), v1.0.2,
+  commit `cf67c31f7f168ebbca6d06e8c3c23914cb94435c`.
+- Checkpoint revision: `c53d0bc01f723dd536fe505d9a3dac25bacbe78a`.
+- Processor assets revision: `2c0960dfa27647c7f211ead942bec947ab10940a`.
+- Reference environment on Thor: Python 3.12, Torch 2.11.0+cu130,
+  Transformers 4.57.0, Diffusers 0.35.1, PEFT 0.17.1, SDPA attention.
+  This differs from upstream's Python 3.10 / Torch 2.7 environment.
+- The official reference loads with no missing/unexpected/mismatched keys.
+  Repeated actions for three deterministic inputs are bitwise reproducible.
+- Before product promotion, native whole-model eager action comparisons used
+  the same processor tensors and initial noise. Case 0 has maximum absolute
+  error 0.02381897 with 1/1024 elements outside `0.02 + 0.02*abs(reference)`;
+  cases 1/2 have maximum errors 0.01171875/0.00390625 and zero failed elements.
+  Some accumulated vision/language intermediate tensors exceed that tolerance.
+  These measurements describe the private prototype after restoring shared FA2
+  arithmetic; rerun qualification when changing the implementation.
+- Product integration reproduces these errors through the complete Python
+  policy and native registry on all three inputs. Repeated graph actions are
+  bitwise identical. The native device regression passes eager/graph equality,
+  changed-input replay, generated noise, stale-token rejection and retained
+  plan lifetime. Eleven policy/registry tests pass (one existing test skipped),
+  and fourteen affected normalization tests pass. Model-family boundary checks pass.
+- Preliminary public warm end-to-end calls take approximately 435–443 ms on
+  these three cases, including official CPU preprocessing, transfers and decode;
+  these are single warm observations per case, not a statistical benchmark.
+  The requested approximately 100 ms BF16 end-to-end target is not met.
+- The user accepts the current drift provisionally. Do not describe that as
+  completed numerical equivalence or verified robot task success.
+
+The native device regression loads through `AutoModel`, compares eager with
+required whole-model graph execution, replays changed patches/state/noise,
+checks generated-noise determinism, rejects stale tokens and retains plans
+after clearing/dropping the loader:
+
+```bash
+RLDX_CHECKPOINT=/models/RLDX-1-FT-RC365 \
+RLDX_FIXTURE=/fixtures/rldx/native-case-0.safetensors \
+cargo test --release -p apxinf-model --features cuda \
+  --test cuda_rldx_runtime -- --ignored --nocapture --test-threads=1
+```
+
+The fixture contains official canonical `input.inputs.pixel_values`,
+`input.inputs.input_ids`, `input.inputs.state` and indexed
+`action_encoder.input_latent` boundaries (the first is the initial noise).
+Integer IDs are stored as exactly representable
+F32 values for the current native SafeTensors loader. Generated captures,
+checkpoints and timing logs remain ignored development artifacts.

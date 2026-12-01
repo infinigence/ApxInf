@@ -193,6 +193,21 @@ bool valid_contract(const apxinf_norm_spec_t& spec) {
 }
 
 void validate_spec(const apxinf_norm_spec_t& spec) {
+  const bool stable_layer = spec.numerics == APXINF_NORM_NUMERICS_STABLE_LAYER;
+  if (stable_layer &&
+      !(is_contract(spec, APXINF_NORM_OPERATION_NORM, APXINF_NORM_STATISTIC_LAYER,
+                    APXINF_NORM_AFFINE_WEIGHT, APXINF_NORM_GATE_NONE) &&
+        (spec.dtype == APXINF_DTYPE_F32 || spec.dtype == APXINF_DTYPE_BF16) &&
+        spec.weight_offset == 0 && spec.quantization == APXINF_NORM_QUANTIZATION_NONE &&
+        spec.has_bias == 0 && spec.cols % 4 == 0)) {
+    throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "invalid stable LayerNorm contract");
+  }
+  const bool staged_rms =
+      is_contract(spec, APXINF_NORM_OPERATION_NORM, APXINF_NORM_STATISTIC_RMS,
+                  APXINF_NORM_AFFINE_WEIGHT, APXINF_NORM_GATE_NONE) &&
+      spec.dtype == APXINF_DTYPE_BF16 && spec.weight_offset == 0 &&
+      spec.quantization == APXINF_NORM_QUANTIZATION_NONE && spec.has_bias == 0 &&
+      spec.numerics == APXINF_NORM_NUMERICS_STAGED_BF16;
   const bool grouped = spec.style_group_rows != 0;
   const bool grouped_norm = is_contract(spec, APXINF_NORM_OPERATION_NORM,
       APXINF_NORM_STATISTIC_LAYER, APXINF_NORM_AFFINE_ADAPTIVE, APXINF_NORM_GATE_NONE);
@@ -213,7 +228,7 @@ void validate_spec(const apxinf_norm_spec_t& spec) {
       throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "invalid grouped adaptive Norm contract");
     }
   } else if (grouped_fused || spec.style_parts != 0 || spec.shift_first != 0 ||
-             spec.numerics == APXINF_NORM_NUMERICS_STAGED_BF16) {
+             (spec.numerics == APXINF_NORM_NUMERICS_STAGED_BF16 && !staged_rms)) {
     throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "staged BF16 requires grouped adaptive Norm");
   }
   if (spec.statistic == APXINF_NORM_STATISTIC_CHANNEL_L2 &&
@@ -314,10 +329,18 @@ void validate_spec(const apxinf_norm_spec_t& spec) {
       spec.output_dtype == spec.dtype && spec.quantized_cols == 0 &&
       spec.output_scale_is_unit != 0 &&
       spec.has_native_output == static_cast<uint32_t>(writes_normalized(spec));
+  const bool f32_plain =
+      is_contract(spec, APXINF_NORM_OPERATION_NORM,
+                  spec.statistic, APXINF_NORM_AFFINE_WEIGHT,
+                  APXINF_NORM_GATE_NONE) &&
+      (spec.statistic == APXINF_NORM_STATISTIC_LAYER || spec.statistic == APXINF_NORM_STATISTIC_RMS) &&
+      (spec.numerics == APXINF_NORM_NUMERICS_FLEXIBLE || stable_layer) &&
+      spec.weight_offset == 0 &&
+      spec.quantization == APXINF_NORM_QUANTIZATION_NONE;
   if (spec.version != APXINF_NORM_SPEC_VERSION ||
       !valid_contract(spec) ||
       spec.quantization > APXINF_NORM_QUANTIZATION_ROWWISE_I8 ||
-      spec.numerics > APXINF_NORM_NUMERICS_STAGED_BF16 ||
+      spec.numerics > APXINF_NORM_NUMERICS_STABLE_LAYER ||
       spec.weight_offset > 1 ||
       (spec.weight_offset != 0 &&
        !weight_offset_plain && !weight_offset_fused) ||
@@ -326,6 +349,7 @@ void validate_spec(const apxinf_norm_spec_t& spec) {
        (!stable_decode_plain && !stable_decode_residual ||
         spec.quantization != APXINF_NORM_QUANTIZATION_NONE)) ||
       (spec.dtype == APXINF_DTYPE_F32 &&
+       !f32_plain &&
        (!stable_decode || !stable_decode_plain ||
         spec.quantization != APXINF_NORM_QUANTIZATION_NONE)) ||
       (spec.dtype != APXINF_DTYPE_F32 && spec.dtype != APXINF_DTYPE_F16 &&
@@ -745,6 +769,21 @@ cudaError_t launch_fixed_bf16(const apxinf_runtime& runtime,
                               const apxinf_norm_spec_t& spec,
                               const apxinf_norm_bindings_t& bindings) {
   auto stream = static_cast<cudaStream_t>(bindings.stream);
+  if (spec.numerics == APXINF_NORM_NUMERICS_STABLE_LAYER) {
+    kernels::stable_layer_norm<__nv_bfloat16><<<spec.rows, 128, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(bindings.input), static_cast<const __nv_bfloat16*>(bindings.weight),
+        static_cast<const __nv_bfloat16*>(bindings.norm_bias), static_cast<__nv_bfloat16*>(bindings.normalized),
+        spec.rows, spec.cols, bindings.eps);
+    return cudaGetLastError();
+  }
+  if (spec.numerics == APXINF_NORM_NUMERICS_STAGED_BF16 &&
+      spec.statistic == APXINF_NORM_STATISTIC_RMS) {
+    kernels::staged_rms_norm<__nv_bfloat16><<<(spec.rows + 15) / 16, 512, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(bindings.input),
+        static_cast<const __nv_bfloat16*>(bindings.weight),
+        static_cast<__nv_bfloat16*>(bindings.normalized), spec.rows, spec.cols, bindings.eps);
+    return cudaGetLastError();
+  }
   const int rows = static_cast<int>(spec.rows);
   const int cols = static_cast<int>(spec.cols);
   const int sm = runtime.compute_major * 10 + runtime.compute_minor;
@@ -1079,6 +1118,32 @@ cudaError_t launch(const apxinf_norm_spec_t& spec,
   return cudaGetLastError();
 }
 
+cudaError_t launch_plain_f32(const apxinf_norm_spec_t& spec,
+                             const apxinf_norm_bindings_t& bindings) {
+  if (spec.numerics == APXINF_NORM_NUMERICS_STABLE_LAYER) {
+    kernels::stable_layer_norm<float><<<spec.rows, 128, 0, static_cast<cudaStream_t>(bindings.stream)>>>(
+        static_cast<const float*>(bindings.input), static_cast<const float*>(bindings.weight),
+        static_cast<const float*>(bindings.norm_bias), static_cast<float*>(bindings.normalized),
+        spec.rows, spec.cols, bindings.eps);
+    return cudaGetLastError();
+  }
+  if (spec.statistic == APXINF_NORM_STATISTIC_RMS) {
+    kernels::staged_rms_norm<float><<<(spec.rows + 15) / 16, 512, 0,
+                                     static_cast<cudaStream_t>(bindings.stream)>>>(
+        static_cast<const float*>(bindings.input), static_cast<const float*>(bindings.weight),
+        static_cast<float*>(bindings.normalized), spec.rows, spec.cols, bindings.eps);
+    return cudaGetLastError();
+  }
+  kernels::layer_norm<float><<<static_cast<int>(spec.rows), kThreads, 0,
+                              static_cast<cudaStream_t>(bindings.stream)>>>(
+      static_cast<const float*>(bindings.input),
+      static_cast<const float*>(bindings.weight),
+      static_cast<const float*>(bindings.norm_bias),
+      static_cast<float*>(bindings.normalized), static_cast<int>(spec.rows),
+      static_cast<int>(spec.cols), bindings.eps);
+  return cudaGetLastError();
+}
+
 }  // namespace
 
 extern "C" apxinf_status_t apxinf_norm_launch(
@@ -1102,6 +1167,8 @@ extern "C" apxinf_status_t apxinf_norm_launch(
                    ? launch_stable_decode(*spec, *bindings)
                    : (spec->dtype == APXINF_DTYPE_BF16
                           ? launch_fixed_bf16(*runtime, *spec, *bindings)
-                          : launch_fixed_f16(*spec, *bindings))));
+                          : (spec->dtype == APXINF_DTYPE_F32
+                                 ? launch_plain_f32(*spec, *bindings)
+                                 : launch_fixed_f16(*spec, *bindings)))));
   });
 }

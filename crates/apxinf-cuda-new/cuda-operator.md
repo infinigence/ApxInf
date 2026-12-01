@@ -14,6 +14,29 @@ This document describes only public contracts and does not promise a specific pr
 
 ## Representation Conversion
 
+`NormNumerics::StableLayer` selects a plain weighted F32/BF16 LayerNorm
+with width divisible by four. Statistics use FP32 online Welford updates over
+consecutive groups of four, followed by warp and four-warp moment merges.
+Affine evaluation stays FP32 until the output cast. Quantization, adaptive
+affine, residual fusion and weight offsets are rejected for this mode.
+Flexible and existing grouped/staged LayerNorm retain their prior arithmetic.
+
+Plain weighted RMSNorm and LayerNorm accept F32 input, weight and output through
+`ops::norm::norm` with `NormNumerics::Flexible`; LayerNorm also requires F32 bias.
+Statistics and affine arithmetic remain F32. Quantization, adaptive affine and
+fused residuals remain unsupported for this F32 path. The fixed implementation needs
+no scratch allocation or tuning and supports exact input/output aliasing and
+CUDA Graph replay. `tests/f32_layer_norm.rs` checks independent CPU values,
+tail widths, in-place execution, changed inputs and captured storage lifetime.
+
+Plain BF16 weighted RMSNorm additionally accepts `NormNumerics::StagedBf16`.
+It squares and reduces in FP32, rounds the normalized value to BF16, then
+multiplies the BF16 learned weight and rounds again. Plain flexible F32 RMSNorm
+uses the same four-accumulator, one-warp-per-row reduction, with separate FP32
+square, sum, normalization and affine rounds. Existing flexible BF16 and stable
+decode paths retain their arithmetic. Both paths handle partial row/column tiles
+without scratch or tuning and preserve exact input/output aliasing.
+
 `ops::quantization(ctx, QuantizationArgs)` also owns shape-preserving representation conversions used between L3 operators. `CastF16ToBf16` converts F16 to BF16 and `CastBf16ToF32` converts BF16 to F32; both require identical nonempty input/output shapes and distinct device buffers. The latter is the standard boundary for a BF16 backbone feeding an FP32 readout GEMM.
 
 `RotateRowwiseI8` is the activation half of ConvRot W8A8. For BF16 `[rows, cols]` with `cols % 256 == 0` it multiplies every 256-column group by the normalized regular Hadamard matrix `H = (H4 ⊗ H4 ⊗ H4 ⊗ H4) / 16`, `H4 = [[1,1,1,-1],[1,1,-1,1],[1,-1,1,1],[-1,1,1,1]]` (symmetric, `H·H = I`), in FP32 without an intermediate BF16 rounding. It then quantizes each row exactly like `RowwiseI8` (`scale = max(amax/127, 1e-12)`, divide in FP32, round half away from zero, clamp to `[-128, 127]`) and returns INT8 `[rows, cols]` plus F32 `[rows]` scales. The weight must have been rotated offline as `W·H` per 256-column group. Comfy-kitchen divides in BF16 instead, so INT8 codes differ from it in about 6% of activations; the FP32 division is the more accurate of the two against the unquantized product.
