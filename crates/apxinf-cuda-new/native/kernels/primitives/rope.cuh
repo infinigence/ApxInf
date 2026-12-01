@@ -211,6 +211,57 @@ __global__ void rope_k_write_bf16_kernel(
     k_cache[dst_base + half + pair_idx] = __float2bfloat16(x0 * sin_val + x1 * cos_val);
 }
 
+// Single-launch decode Q RoPE + K RoPE/cache write + V cache append.
+// blockIdx.y < n_heads selects a query head, the next n_kv_heads a key head,
+// the last n_kv_heads a value head. Per-element math is identical to
+// rope_decode_bf16_kernel, rope_k_write_bf16_kernel and
+// kv_cache_append_decode_bf16_kernel, so results are bit-identical.
+__global__ void rope_decode_qkv_cache_bf16_kernel(
+    const __nv_bfloat16* q_in, __nv_bfloat16* q_out,
+    const __nv_bfloat16* k_in, __nv_bfloat16* k_cache,
+    const __nv_bfloat16* v_in, __nv_bfloat16* v_cache,
+    uint32_t head_dim, uint32_t n_heads, uint32_t n_kv_heads,
+    uint32_t max_seq_len, float rope_theta, const uint32_t* pos_ptr)
+{
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t head = blockIdx.y;
+    uint32_t pos = *pos_ptr;
+
+    if (head >= n_heads + n_kv_heads) {
+        uint32_t h = head - n_heads - n_kv_heads;
+        if (idx >= head_dim) return;
+        v_cache[h * max_seq_len * head_dim + pos * head_dim + idx] = v_in[h * head_dim + idx];
+        return;
+    }
+
+    uint32_t half = head_dim / 2;
+    if (idx >= half) return;
+    float freq = 1.0f / powf(rope_theta, 2.0f * (float)idx / (float)head_dim);
+    float angle = (float)pos * freq;
+    float cos_val = cosf(angle);
+    float sin_val = sinf(angle);
+
+    const __nv_bfloat16* src;
+    __nv_bfloat16* dst;
+    uint32_t src_base, dst_base;
+    if (head < n_heads) {
+        src = q_in;
+        dst = q_out;
+        src_base = head * head_dim;
+        dst_base = src_base;
+    } else {
+        uint32_t h = head - n_heads;
+        src = k_in;
+        dst = k_cache;
+        src_base = h * head_dim;
+        dst_base = h * max_seq_len * head_dim + pos * head_dim;
+    }
+    float x0 = __bfloat162float(src[src_base + idx]);
+    float x1 = __bfloat162float(src[src_base + half + idx]);
+    dst[dst_base + idx] = __float2bfloat16(x0 * cos_val - x1 * sin_val);
+    dst[dst_base + half + idx] = __float2bfloat16(x0 * sin_val + x1 * cos_val);
+}
+
 
 
 // ── mRoPE (bf16) — Qwen3-VL multimodal RoPE ───────────────────────────────
