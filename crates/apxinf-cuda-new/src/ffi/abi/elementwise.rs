@@ -3,7 +3,7 @@ use std::ffi::c_void;
 use super::types::CudaStream;
 use crate::ffi::raw::cuda_runtime::{cudaError_t, cudaStream_t};
 
-unsafe extern "C" {
+device_work_abi! {
     pub(crate) fn apxinf_elementwise_activation_bf16(
         input: *const c_void,
         output: *mut c_void,
@@ -82,7 +82,7 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
 }
-unsafe extern "C" {
+device_work_abi! {
     pub(crate) fn apxinf_elementwise_fixed_decode_add_f32(
         a: *const c_void,
         b: *const c_void,
@@ -132,7 +132,7 @@ mod fixed_launchers {
 
     use crate::ffi::raw::cuda_runtime::{cudaError_t, cudaStream_t};
 
-    unsafe extern "C" {
+    device_work_abi! {
         pub(crate) fn apxinf_elementwise_scatter_rows_bf16(
             source: *const c_void,
             rows: *const c_void,

@@ -12,7 +12,10 @@ use apxinf_core::{Error, Result};
 use crate::buffer::CudaBuffer;
 
 const WORKSPACE_ALIGNMENT: usize = 256;
-pub(crate) const VIRTUAL_ADDRESS_BASE: usize = 0x100000;
+/// Synthetic arena views start here. Bit 55 lies above every 48- and 52-bit
+/// user virtual address, so a synthetic view can never alias real host or
+/// device memory in alias checks, and such a pointer can never be valid.
+pub(crate) const VIRTUAL_ADDRESS_BASE: usize = 1 << 55;
 
 /// Provider scratch blocks are rounded up to this granularity, so per-block
 /// overhead stays under one granularity unit instead of up to 2× at each
@@ -474,40 +477,45 @@ impl ExecutionSession {
         self.inner.workspace.used()
     }
 
-    /// Right-size this session's arena to what `operation` actually needs.
+    /// Measure `operation` on this session's virtual arena, then replace the
+    /// arena with real storage of exactly the measured size and run
+    /// `operation` again. Returns the second traversal's result.
     ///
-    /// Runs `operation` — one shape-deterministic prepare traversal — against
-    /// the current arena to measure its high-water mark, then rebuilds the
-    /// arena to exactly that mark and runs `operation` once more. No margin is
-    /// added: the rebuilt arena binds every allocation to its measured offset,
-    /// so bytes past the mark could never be used. Returns the second
-    /// traversal's result. The arena is only ever rebuilt smaller,
-    /// so an existing real-arena caller may retain its conservative upper
-    /// bound. New fixed-profile callers should use a virtual arena: its bound
-    /// limits logical offsets, without reserving that much device memory.
+    /// The session must have been created with a virtual arena
+    /// ([`Self::with_virtual_capacity`] or [`GraphWorkspace::new_virtual`]);
+    /// its capacity bounds logical offsets only and reserves no device
+    /// memory. The first traversal records each allocation's size and offset
+    /// and submits no device work. The rebuilt arena holds the aligned
+    /// high-water mark with no margin, because every later prepare, run and
+    /// capture traversal binds each allocation to its recorded offset and
+    /// rejects changed sizes, order or count, or reuse of a region still held
+    /// by a live lease. Provider scratch, stale-binding retirement and prepare
+    /// pinning carry over to the rebuilt session.
     ///
     /// The contract on `operation`:
     ///
     /// * It must run a complete prepare traversal via [`prepare_with_session`]
-    ///   against the `&ExecutionSession` it receives, so the arena's free-list
-    ///   high-water mark reflects the traversal's live extent.
-    /// * Allocation sizes/order must be shape-deterministic. The measured
-    ///   offsets are installed in the rebuilt arena; subsequent prepare/run
-    ///   traversals validate sizes and that each planned region is free.
-    ///   Native implementation choice must not change model tensor geometry.
-    /// * It must be idempotent with respect to persistent device state it
-    ///   mutates (a recurrent/planning state, for example, is reset at the
-    ///   start of `operation`), since it is invoked twice.
+    ///   against the `&ExecutionSession` it receives.
+    /// * Allocation sizes and order must be shape-deterministic; native
+    ///   implementation choice must not change model tensor geometry.
+    /// * It is invoked twice. Persistent device state it mutates must be reset
+    ///   at the start of each traversal, and host-side caches that refer to
+    ///   device data must be populated before the call: host uploads into real
+    ///   device memory are rejected during measurement.
     ///
     /// A captured CUDA graph cannot be re-pointed at a different arena, so call
-    /// this before capture. Virtual measurement creates no native plans; the
-    /// second traversal selects and prepares them against final real pointers.
-    /// Legacy real-arena callers rebuild their provisional native plans.
+    /// this before capture. Native plans and online tuning are created only by
+    /// the second traversal, against final real pointers.
     pub fn prepare_right_sized<T>(
         &mut self,
         device: usize,
         mut operation: impl FnMut(&Self) -> Result<T>,
     ) -> Result<T> {
+        if !self.inner.workspace.is_virtual() {
+            return Err(Error::Other(
+                "prepare_right_sized requires a session created with a virtual arena".into(),
+            ));
+        }
         operation(self)?;
         let layout = Arc::new(self.workspace().lock_state()?.allocations.clone());
         let peak = layout.iter().try_fold(0usize, |peak, &(bytes, start)| {
@@ -520,24 +528,19 @@ impl ExecutionSession {
             )
         })?;
         let exact = peak.max(WORKSPACE_ALIGNMENT);
-        // A virtual (synthetic-address) arena must be rebuilt with real storage before
-        // capture, even when the measured peak already fits its logical capacity.
-        if self.inner.workspace.is_virtual() || exact < self.capacity() {
-            // Rebuild the activation arena only; the provider workspace (native
-            // GEMM/Attention scratch) is shared with the caller and survives the
-            // resize, so a runner that shares one scratch across profiles keeps
-            // that bound intact.
-            let scratch = self.inner.scratch.clone();
-            let retire_stale_bindings = self.inner.retire_stale_bindings;
-            let rebuilt =
-                Self::with_provider_workspace(GraphWorkspace::new(exact, device)?, scratch);
-            rebuilt.workspace().lock_state()?.layout = Some(layout);
-            *self = if retire_stale_bindings {
-                rebuilt.retire_stale_bindings()
-            } else {
-                rebuilt
-            };
-        }
+        // Rebuild the activation arena only; the provider workspace (native
+        // GEMM/Attention scratch) is shared with the caller and survives, so a
+        // runner that shares one scratch across profiles keeps that bound.
+        let mut rebuilt = Self::build(
+            GraphWorkspace::new(exact, device)?,
+            self.inner.pin_prepared_buffers,
+            self.inner.scratch.clone(),
+        );
+        Rc::get_mut(&mut rebuilt.inner)
+            .expect("a newly built session is not shared")
+            .retire_stale_bindings = self.inner.retire_stale_bindings;
+        rebuilt.workspace().lock_state()?.layout = Some(layout);
+        *self = rebuilt;
         operation(self)
     }
 
@@ -706,6 +709,25 @@ pub(crate) fn may_prepare_native_resources() -> bool {
 /// geometry is resolved here; full provider validation runs on the real pass.
 pub(crate) fn is_measurement() -> bool {
     MEASURING.with(Cell::get)
+}
+
+/// True for an address inside a virtual arena's synthetic range.
+pub(crate) fn is_synthetic_address(address: usize) -> bool {
+    address >= VIRTUAL_ADDRESS_BASE
+}
+
+/// Backstop called by every native entry point that submits device work.
+/// Operators must return before launching while measuring; reaching a launch
+/// then is an operator bug that would pass a synthetic address to a kernel.
+///
+/// # Panics
+/// Panics while an activation measurement traversal is active.
+pub(crate) fn forbid_device_work_during_measurement(entry_point: &str) {
+    assert!(
+        !is_measurement(),
+        "{entry_point} reached during activation measurement; \
+         the operator must return after allocating its output"
+    );
 }
 
 pub(crate) fn has_active_session() -> bool {
@@ -1123,7 +1145,7 @@ mod tests {
         drop(first);
         assert!(arena.allocate(1024, 0).is_err());
         let second = arena.allocate(512, 0).unwrap();
-        assert_eq!(second.ptr() as usize, 0x100000 + 1024);
+        assert_eq!(second.ptr() as usize, VIRTUAL_ADDRESS_BASE + 1024);
     }
 
     #[test]
@@ -1173,5 +1195,91 @@ mod tests {
         assert!(!session.workspace().is_virtual());
         assert_eq!(session.capacity(), WORKSPACE_ALIGNMENT);
         assert_eq!(session.used(), 0);
+    }
+
+    #[test]
+    fn synthetic_views_lie_outside_real_address_space() {
+        let arena = GraphWorkspace::new_virtual(4096).unwrap();
+        let view = arena.allocate(256, 0).unwrap();
+        assert!(is_synthetic_address(view.ptr() as usize));
+        let real = CudaBuffer::alloc(256, 0).unwrap();
+        assert!(!is_synthetic_address(real.ptr() as usize));
+    }
+
+    #[test]
+    fn right_sizing_requires_a_virtual_arena() {
+        let mut session = ExecutionSession::with_capacity(4096, 0).unwrap();
+        let calls = Cell::new(0);
+        let result = session.prepare_right_sized(0, |sess| {
+            calls.set(calls.get() + 1);
+            sess.prepare(|| Ok(()))
+        });
+        assert!(result.is_err());
+        assert_eq!(calls.get(), 0);
+    }
+
+    #[test]
+    fn right_sizing_keeps_prepare_pinning() {
+        let mut session = ExecutionSession::new_pinning_prepared_buffers(
+            GraphWorkspace::new_virtual(4096).unwrap(),
+        );
+        session
+            .prepare_right_sized(0, |sess| {
+                sess.prepare(|| {
+                    let _buffer = sess.workspace().allocate(256, 0)?;
+                    Ok(())
+                })
+            })
+            .unwrap();
+        assert!(!session.workspace().is_virtual());
+        assert!(session.inner.pin_prepared_buffers);
+        assert!(!session.inner.retire_stale_bindings);
+    }
+
+    #[test]
+    fn measurement_rejects_host_uploads_into_real_memory() {
+        let real = CudaBuffer::alloc(256, 0).unwrap();
+        let session = ExecutionSession::with_virtual_capacity(4096).unwrap();
+        session
+            .prepare(|| {
+                let synthetic = session.workspace().allocate(256, 0)?;
+                synthetic.copy_from_host(&[1; 16]).unwrap();
+                assert!(real.copy_from_host(&[1; 16]).is_err());
+                // Device-side fills are skipped; the real traversal repeats them.
+                real.zero().unwrap();
+                Ok(())
+            })
+            .unwrap();
+        real.copy_from_host(&[1; 16]).unwrap();
+    }
+
+    #[test]
+    fn device_work_entry_points_panic_during_measurement() {
+        let session = ExecutionSession::with_virtual_capacity(4096).unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _: Result<()> = session.prepare(|| {
+                let buffer = session.workspace().allocate(256, 0)?;
+                // Zero elements: even without the backstop nothing is written.
+                unsafe {
+                    crate::ffi::abi::elementwise::apxinf_elementwise_fill_zero(
+                        buffer.ptr(),
+                        0,
+                        0,
+                        std::ptr::null_mut(),
+                    );
+                }
+                Ok(())
+            });
+        }));
+        let message = result.unwrap_err();
+        let message = message
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .unwrap_or_default();
+        assert!(
+            message.contains("apxinf_elementwise_fill_zero"),
+            "{message}"
+        );
+        assert!(!is_measurement());
     }
 }

@@ -203,23 +203,31 @@ see the [ownership contract](model-layer-architecture.md#repacked-gemm-weight-ow
 This contract is cuda-new-specific; other backends own their workspace
 preparation and lease APIs.
 
-Plan activation storage before allocating it. Create a virtual `GraphWorkspace`
-(or `ExecutionSession::with_virtual_capacity`) with a logical capacity bound,
-then call `prepare_right_sized(device, operation)` before capture.
-The first traversal allocates synthetic-address views and skips device execution
-and GEMM/Attention/Conv3d native selection. It records allocation sizes and offsets, using lease lifetimes
-to measure the high-water mark; it cannot read device results back to the host. The final
-arena is allocated once at the aligned high-water mark, with no margin: its prepare
-and capture traversals bind every allocation to its recorded offset and reject changed allocation
-sizes/order or reuse of a region still held by a live lease.
+Fixed-profile cuda-new runners plan activation storage before allocating it.
+Create the session with `ExecutionSession::with_virtual_capacity` (or a
+`GraphWorkspace::new_virtual` arena) with a logical capacity bound, then call
+`prepare_right_sized(device, operation)` before capture; it rejects a real
+arena. The first traversal allocates synthetic-address views and submits no
+device work: no kernels, no native selection or tuning, no readback. It records
+allocation sizes and offsets, using lease lifetimes to measure the high-water
+mark. The final arena is allocated once at the aligned high-water mark, with no
+margin: its prepare and capture traversals bind every allocation to its
+recorded offset and reject changed allocation sizes/order/count or reuse of a
+region still held by a live lease. A request whose allocation sequence differs
+from the measured one therefore fails instead of using spare capacity.
 
-Every cuda-new operator that launches a kernel or calls a CUDA API on a tensor
-pointer must return after its output allocation and before that call when
-`workspace::is_measurement()` is true. A missed guard hands a synthetic address
-to the device.
+Upload persistent inputs, state and host-side caches before calling
+`prepare_right_sized`. During measurement, device allocation, readback and host
+uploads into real device memory are errors; device-side fills and copies are
+skipped and repeated by the real traversal. Every cuda-new operator returns
+after allocating its outputs when `workspace::is_measurement()` is true; native
+entry points declared with `device_work_abi!` panic if a missing guard lets a
+launch through (see [adding new kernels](adding-new-kernels.md)).
 
 PI0.5 (graph and eager), WallOSS, GR00T, Qwen-Drive and Cosmos Policy use this
-flow. Model precision/fusion paths must be fixed before measurement; provider
+flow. Runners not yet migrated (for example Qwen3.8, D3, SmolVLA, PI0-FAST,
+GPT-SoVITS and MiniMax H3 Image) still reserve a real `with_capacity` arena;
+migrate them by the same steps when their fixed profiles are revalidated. Model precision/fusion paths must be fixed before measurement; provider
 scratch is separate and selected on the real arena. Online tuning runs only on
 real inputs/outputs during native preparation. Persistent model state must be
 reset at the start of each traversal. The real prepare remains necessary for

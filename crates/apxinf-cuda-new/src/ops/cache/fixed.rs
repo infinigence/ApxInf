@@ -212,6 +212,9 @@ pub fn write_kv_cache_token(
     meta.retain();
     crate::workspace::retain_buffer(&input_buffer);
     crate::workspace::retain_buffer(&cache_buffer);
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
     crate::workspace::validate_capture_target(ctx.device_id(), ctx.stream().handle() as usize)?;
     let status = unsafe {
         abi::apxinf_cache_write_token(

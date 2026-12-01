@@ -12,6 +12,12 @@ use apxinf_core::{DType, Device, Error, Graph, NormalGenerator, Result, Sampling
 #[cfg(test)]
 use std::sync::Arc;
 use std::{cell::RefCell, rc::Rc};
+
+/// Logical bound on activation offsets during virtual measurement. It reserves
+/// no device memory: the final arena is allocated at the measured peak. The
+/// value is the real reservation the direct plan made before measurement, so
+/// any profile that prepared before still fits.
+const MEASUREMENT_ADDRESS_SPACE_BYTES: usize = 32 << 30;
 struct WorkspaceExecution<'a> {
     workspace: &'a ops::ExecutionSession,
     usage: Vec<usize>,
@@ -160,10 +166,8 @@ impl DirectPlan {
         let generator = backend.create_normal_generator(inputs.noise.clone())?;
         // One arena is reused sequentially for Vision, Language and Action inside
         // the same graph. Only persistent visual features and shared KV cross phases.
-        // Measure activation offsets without device execution or tuning;
-        // native selection and binding happen on the final real arena.
-        let bytes = 32usize * (1 << 30);
-        let workspace = ops::ExecutionSession::with_virtual_capacity(bytes)?;
+        let workspace =
+            ops::ExecutionSession::with_virtual_capacity(MEASUREMENT_ADDRESS_SPACE_BYTES)?;
         let noise_workspace =
             ops::ExecutionSession::with_capacity(inputs.noise.numel() * 4 + 256, ctx.device_id())?;
         let spec = sample.observation.inference_spec();
@@ -191,16 +195,14 @@ impl DirectPlan {
             fallback: None,
             model,
         };
-        {
-            plan.preflight_and_capture(sample, policy)?;
-        }
+        plan.preflight_and_capture(sample, policy)?;
         Ok(plan)
     }
-    /// Run the prepared forward once, then capture it against `self.workspace`.
-    ///
-    /// Revalidates and rebinds so the caller may swap the arena between a
-    /// measurement traversal and this one. `validate_phase_usage` asserts the
-    /// capture reproduces the preflight layout exactly.
+
+    /// Bind `sample`, size the virtual arena by measurement, run the real
+    /// preflight on the final arena, then capture unless the policy is eager.
+    /// `validate_phase_usage` asserts the capture reproduces the preflight
+    /// layout exactly.
     fn preflight_and_capture(
         &mut self,
         sample: &VlaRequest<'_>,
@@ -211,22 +213,29 @@ impl DirectPlan {
         let valid = validate(&self.model, sample)?;
         let mut mutable = self.mutable.borrow_mut();
         self.bind(sample, &valid, &mut mutable)?;
-        // `prepare_right_sized` runs the forward once to measure the arena
-        // high-water mark, rebuilds the arena to exactly that peak, then runs
-        // it again. Each traversal resets the recurrent state first, so the
-        // measurement traversal's mutation is discarded.
-        let (output, preflight_usage) = self.workspace.prepare_right_sized(device, |session| {
+        // `prepare_right_sized` measures the forward on the virtual arena,
+        // allocates the arena at that peak and runs the real preflight. The
+        // forward resets the recurrent state first, so both traversals start
+        // from the same state.
+        let prepared = self.workspace.prepare_right_sized(device, |session| {
             let mut execution = WorkspaceExecution {
                 workspace: session,
                 usage: Vec::new(),
             };
             let output = ops::prepare_with_session(session, || {
-                self.model.reset_state(&mut mutable.state)?;
                 self.model
                     .forward_direct(&self.inputs, &mut mutable.state, &mut execution)
             })?;
             Ok((output, execution.usage))
-        })?;
+        });
+        let (output, preflight_usage) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                // A partial RGB frame sequence can have queued work.
+                backend.synchronize()?;
+                return Err(error);
+            }
+        };
         eprintln!(
             "qwen_drive prepared workspace: reserved={} bytes, phase_used={:?}",
             self.workspace.capacity(),

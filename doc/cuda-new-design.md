@@ -847,6 +847,7 @@ Two thread-local flags control this (`src/workspace.rs`):
 thread_local! {
     static ACTIVE_SESSION: Cell<*const Session> = Cell::new(null());  // null = not inside any session
     static PREPARING:      Cell<bool> = Cell::new(false);             // inside a session: true = prepare, false = replay
+    static MEASURING:      Cell<bool> = Cell::new(false);             // prepare on a virtual arena (sizing only)
 }
 ```
 
@@ -858,6 +859,19 @@ Every `ops::gemm` call reads these two flags to decide what to do. They combine 
 | eager | null | — | direct call | may allocate and tune; builds a handle; returns when done | synchronous |
 | prepare pass | set | `true` | `prepare_with_session(s, f)` | may allocate and tune; builds handles into the cache and records call order | synchronous |
 | replay pass | set | `false` | `with_session(s, f)` | cache hits only; verifies against the recorded order; enqueue only | asynchronous |
+| measurement | set, virtual arena | `true` | `prepare_right_sized` (first traversal) | allocates its output from the arena, then returns: no handle, tuning or launch | none |
+
+`MEASURING` is set only for a prepare traversal of a session whose arena is
+virtual (`GraphWorkspace::new_virtual`). Its views carry synthetic addresses at
+or above `1 << 55`, outside every real host or device address. Operators read
+`workspace::is_measurement()` and return after allocating their outputs.
+Native entry points that submit device work are declared with
+`device_work_abi!` (`src/ffi/abi/mod.rs`), whose bindings panic while
+measuring, so a missing operator guard fails loudly instead of passing a
+synthetic address to a kernel. `CudaBuffer` rejects allocation, readback and
+host uploads into real device memory while measuring, and skips host uploads
+into synthetic views and device-side fills or copies; the real traversal that
+follows repeats all device work.
 
 The flags are non-null only inside that one `with_session_phase` call; an RAII guard
 restores them on exit.

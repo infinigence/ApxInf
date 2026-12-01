@@ -173,6 +173,9 @@ pub fn exponential_race_sample(
     }
     let seen = tensor_buffer(ctx, args.seen, DType::I8, seen_count, "seen")?;
     let output = tensor_buffer(ctx, args.output, DType::I32, 4, "output")?;
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
     unsafe {
         status::check(sampling_abi::apxinf_sampling_exponential_race(
             logits.ptr(),
