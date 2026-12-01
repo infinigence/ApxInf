@@ -69,8 +69,36 @@ pub(crate) struct Choice {
 }
 
 unsafe extern "C" {
+    pub(crate) fn apxinf_gemm_bf16_gemv(
+        weight: *const c_void,
+        activation: *const c_void,
+        output: *mut c_void,
+        n: i64,
+        k: i64,
+        alpha: f32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn apxinf_gemm_bf16_gemv2(
+        weight: *const c_void,
+        activation: *const c_void,
+        output: *mut c_void,
+        n: i64,
+        k: i64,
+        alpha: f32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn apxinf_gemm_fp8_gemv(
         weight: *const c_void,
+        activation: *const c_void,
+        output: *mut c_void,
+        n: i64,
+        k: i64,
+        alpha: f32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn apxinf_gemm_i8_gemv(
+        weight: *const c_void,
+        weight_scale: *const c_void,
         activation: *const c_void,
         output: *mut c_void,
         n: i64,

@@ -25,5 +25,8 @@ pub use gemm_gelu::{gemm_bias_gelu, gemm_gelu_exact, GemmBiasGeluArgs};
 pub use gemm_swiglu::{
     gemm_swiglu, pack_swiglu_weight_host, BlockQuantizedSwiGluArgs, GemmSwiGluArgs,
 };
-pub use gemv::{gemv, gemv_bias, GemvArgs, GemvBiasArgs, GemvBlockScales};
+pub use gemv::{
+    gemv, gemv_bias, gemv_stream, gemv_stream_pair, gemv_stream_quantized, GemvArgs, GemvBiasArgs,
+    GemvBlockScales,
+};
 pub use observer::{install_gemm_observer, GemmActivationObserver, GemmObserverGuard};
