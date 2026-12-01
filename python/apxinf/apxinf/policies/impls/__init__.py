@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from .cosmos_policy import CosmosPolicy
 from .cosmos3_edge import Cosmos3EdgePolicy
+from .gpt_sovits import GptSovitsPolicy
 from .gr00t import Gr00tPolicy
 from .pi05 import Pi05Policy
 from .pi0fast import Pi0FastPolicy
@@ -32,6 +33,7 @@ from .walloss import WallossPolicy
 __all__ = [
     "CosmosPolicy",
     "Cosmos3EdgePolicy",
+    "GptSovitsPolicy",
     "Pi05Policy",
     "Pi0FastPolicy",
     "Gr00tPolicy",

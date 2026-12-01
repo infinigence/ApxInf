@@ -102,6 +102,15 @@ See the [MLX architecture and supported profiles](doc/mlx-backend.md) and
 [native SDK setup](crates/apxinf-mlx/README.md) for build requirements,
 MiniCPM/DSpark commands and supported options.
 
+### Serve an LLM/VLM over HTTP
+
+Build with `--features server,cuda` and run `apxinf serve --model /path/to/checkpoint
+--device cuda:0` to expose OpenAI Chat Completions and Anthropic Messages APIs.
+The optional server supports streaming, Qwen3 XML tool calls, and inline PNG/JPEG
+input for native vision-capable models through a bounded, serial worker.
+See [LLM/VLM HTTP serving](crates/apxinf-serving/README.md) for CPU/Metal builds,
+processor setup, request examples and supported protocol limits.
+
 ### Run a d3-mini text decision
 
 Download the complete [`vllm-sr/d3-mini`](https://huggingface.co/vllm-sr/d3-mini)
@@ -725,14 +734,14 @@ Built with Rust 1.95 and 1.96; no minimum supported version is declared.
 
 ## Acknowledgement
 
-<div align="left">
-  <img src="https://media.githubusercontent.com/media/apxinf/apxinf.brand/refs/heads/main/vendor/MTLOGO-PNG/horizontal-color1.png" alt="moorethreads-logo" width="128"/>
-  <p>
-  We sincerely thank Moore Threads for providing the hardware platform, software ecosystem, and engineering support for adapting APXInf to the MTT E300. This effort focuses on the deployment and inference of the PI 0.5 model, further extending APXInf’s capabilities across diverse computing platforms and contributing valuable practical experience to the efficient on-device deployment of embodied AI models. We look forward to deeper collaboration with Moore Threads across cloud, edge, and on-device computing, jointly exploring new possibilities for efficient on-device AI deployment and applications at scale.
-  </p>
-</div>
-
-
+> [!TIP]
+> <img src="https://media.githubusercontent.com/media/apxinf/apxinf.brand/refs/heads/main/vendor/MTLOGO-PNG/horizontal-color1.png" alt="Moore Threads logo" width="128px" />
+>
+> We sincerely thank **Moore Threads** for providing the hardware platform, software ecosystem, and engineering support for adapting APXInf to the MTT E300. This effort focuses on the deployment and inference of the PI 0.5 model, further extending APXInf’s capabilities across diverse computing platforms and contributing valuable practical experience to the efficient on-device deployment of embodied AI models. We look forward to deeper collaboration with Moore Threads across cloud, edge, and on-device computing, jointly exploring new possibilities for efficient on-device AI deployment and applications at scale.
+>
+> <img src="https://media.githubusercontent.com/media/apxinf/apxinf.brand/refs/heads/main/vendor/drobotics/logo.png" alt="D-Robotics logo" width="128px" />
+>
+> We sincerely thank **D-Robotics** for its support and collaboration during the adaptation of APXInf-robo to the RDK S600. We look forward to jointly exploring further opportunities for efficient on-device AI deployment and applications at scale.
 
 The development of APXInf has been inspired by, and benefits from, the ideas and tooling of the broader open-source community.
 In particular, we would like to thank the teams and contributors behind

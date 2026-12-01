@@ -1,9 +1,15 @@
 //! Native Clef Flash on Apple Metal: Qwen3.5 hybrid backbone (affine Q4) in
 //! the stock MLX-VLM composition or the optimized GPU composition, and the
 //! BF16 joint schema head. No Python model execution.
+#[cfg(feature = "coreml")]
+mod ane;
+#[cfg(feature = "coreml")]
+mod ane_admission;
 mod config;
 mod encode;
 mod model;
+mod preprocess;
+mod vision;
 mod weights;
 
 pub use config::{Config, MAX_INPUT_TOKENS};
@@ -22,6 +28,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub struct ClefRunner {
+    /// Checkpoint preprocessing contract, resolved once.
+    preprocessor: preprocess::Preprocessor,
     tokenizer: Tokenizer,
     network: Network,
 }
@@ -38,9 +46,11 @@ fn admit(options: &LoadOptions) -> Result<Option<Composition>> {
     let requested = match options.model_variant.as_deref() {
         None | Some("auto") => None,
         Some("reference") => Some(Composition::Reference),
+        #[cfg(feature = "coreml")]
+        Some("gpu-ane-columns") => Some(Composition::GpuAneColumns),
         Some(_) => {
             return Err(Error::Contract(
-                "Clef MLX supports the auto and reference variants",
+                "Clef MLX variant is unavailable in this build",
             ))
         }
     };
@@ -118,16 +128,52 @@ pub fn load(
     let head = weights::Head::load(&config, &stream, &path.join("joint_head.safetensors"))?;
     Ok(LoadedModel::Decision(DecisionModel::Schema(Box::new(
         ClefRunner {
+            preprocessor: preprocess::Preprocessor::load(path, 4)?,
             tokenizer,
-            network: Network::new(config, stream, backbone, head, composition)?,
+            network: Network::new(config, stream, backbone, head, composition, path)?,
         },
     ))))
 }
 
 impl ClefRunner {
     fn score_schema(&self, schema: &DecisionSchema) -> Result<SchemaDecisionOutput> {
-        let encoded = encode::encode(&self.tokenizer, schema)?;
-        let logits = self.network.logits(&encoded)?;
+        self.score_schema_with_images(schema, &[])
+    }
+
+    /// The same readout, with the tower's features spliced into the prompt.
+    fn score_schema_with_images(
+        &self,
+        schema: &DecisionSchema,
+        images: &[crate::vision_preprocess::DecodedImage],
+    ) -> Result<SchemaDecisionOutput> {
+        let prepared = if images.is_empty() {
+            None
+        } else {
+            Some(self.preprocessor.prepare(images)?)
+        };
+        let encoded = match &prepared {
+            None => encode::encode(&self.tokenizer, schema)?,
+            Some(prepared) => encode::encode_with_images(
+                &self.tokenizer,
+                schema,
+                &prepared.grids,
+                self.network.image_token_id(),
+            )?,
+        };
+        let logits = match &prepared {
+            None => self.network.logits(&encoded)?,
+            Some(prepared) => {
+                let pixels = Array::from_f32(
+                    self.network.stream(),
+                    &[prepared.rows(), preprocess::PATCH_WIDTH],
+                    &prepared.pixels,
+                )?;
+                self.network.logits_with_vision(
+                    &encoded,
+                    Some((&pixels, &prepared.grids, &prepared.image_key)),
+                )?
+            }
+        };
         self.network.stream().eval(&logits)?;
         let probabilities = logits
             .iter()
@@ -169,11 +215,22 @@ impl ClefRunner {
 
 impl SchemaDecisionRuntime for ClefRunner {
     fn capabilities(&self) -> LlmCapabilities {
-        LlmCapabilities::TEXT_ONLY
+        LlmCapabilities {
+            image: true,
+            ..LlmCapabilities::TEXT_ONLY
+        }
     }
 
     fn decide_schema(&mut self, schema: &DecisionSchema) -> Result<SchemaDecisionOutput> {
         self.score_schema(schema)
+    }
+
+    fn decide_schema_with_images(
+        &mut self,
+        schema: &DecisionSchema,
+        images: &[crate::vision_preprocess::DecodedImage],
+    ) -> Result<SchemaDecisionOutput> {
+        self.score_schema_with_images(schema, images)
     }
 }
 
@@ -215,7 +272,25 @@ mod tests {
     }
 
     #[test]
-    fn auto_runs_the_gpu_composition_only_on_qualified_architectures() {
+    fn coreml_requires_an_explicit_available_variant() {
+        let options = LoadOptions {
+            model_variant: Some("gpu-ane-columns".into()),
+            ..LoadOptions::default()
+        };
+        #[cfg(feature = "coreml")]
+        {
+            assert_eq!(admit(&options).unwrap(), Some(Composition::GpuAneColumns));
+            assert_eq!(
+                select(admit(&options).unwrap(), ""),
+                Composition::GpuAneColumns
+            );
+        }
+        #[cfg(not(feature = "coreml"))]
+        assert!(admit(&options).is_err());
+    }
+
+    #[test]
+    fn auto_runs_each_composition_only_on_its_qualified_architectures() {
         assert_eq!(select(None, "applegpu_g13s"), Composition::Gpu);
         for other in ["applegpu_g16g", "applegpu_g14g", "applegpu_g13g", ""] {
             assert_eq!(select(None, other), Composition::Reference, "{other}");

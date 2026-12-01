@@ -59,14 +59,29 @@ entry from the compiler cache of the thread that created it. Dropping a Rust
 `Compiled` uses that ownership path;
 the bridge does not clear other functions' compiler caches.
 
+`Stream::async_eval` enqueues evaluation and returns, so host work such as a
+Neural Engine prediction overlaps the GPU; a later evaluation, download or
+dependent operation waits for it.
+
 `Stream::counters()` snapshots cumulative trace callbacks, explicit upload and
 download bytes, and evaluation boundaries (including downloads). Cloned streams
 share counters; separate logical streams do not. Byte counters report bridge
-host IO, not driver transfers. `memory_stats`, `reset_peak_memory` and
-`clear_cache` observe or change the process-wide MLX allocator. Synchronize before
+host IO, not driver transfers. `memory_stats`, `reset_peak_memory`, `set_cache_limit`
+and `clear_cache` observe or change the process-wide MLX allocator. Synchronize before
 comparing release observations and run memory qualification in an isolated
 process. The ignored `metal_memory` integration executable checks repeated
 compiled-instance release and pool reuse when run under the shared Metal lock.
+
+MLX keeps freed buffers in that allocator for reuse, and its own cache limit is
+its memory limit. Every new input shape adds buffers that later shapes rarely
+reuse, so a workload with many prompt lengths or image sizes grows the cache
+far past its live memory. `Stream::metal` therefore sets the cache limit to
+`DEFAULT_CACHE_LIMIT_BYTES` (1 GiB) unless the caller has already set one. A
+caller that wants another bound calls `set_cache_limit` before or after loading;
+creating another stream does not replace it. `set_cache_limit(usize::MAX)`
+removes the bound. MLX has no getter for the cache limit, so a stream treats a
+limit equal to MLX's memory limit, MLX's own initial value, as not chosen. The
+ignored `metal_cache_limit` executable checks both cases.
 
 Native `Array` operations use MLX semantics, including broadcasting. Metal
 models compose them directly and own their rounding, fusion and compilation
@@ -140,6 +155,12 @@ only; they keep no decoded weight resident. `F16GateSwiglu` includes MLX
 recurrence layouts change only the reduction order, not the operation.
 Their tests compare each kernel with MLX operators or a host reference on
 small shapes. They do not qualify the Clef model.
+
+The Neural Engine boundary kernels are `AneTileHandoff` (padded FP16 rows
+and channel-first tiles) and `AneTileMerge` (both per-token scales plus the
+GPU share); `MppF16Gemm` and `SplitMppF16Gemm` are the Metal 4 projection
+pair. `Array::to_bytes_ready` waits for one row-contiguous array only and
+leaves later work on its stream running.
 
 `InterleavedQkNormRope` adapts the mflux Qwen-Image attention prologue:
 per-head RMSNorm, interleaved-pair RoPE from FP32 tables and the
