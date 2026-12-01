@@ -28,20 +28,57 @@ for directory in "$model_root"/*; do
 done
 
 violations=0
-for family in "${families[@]}"; do
-    family_dir="$model_root/$family"
-    for other in "${families[@]}"; do
-        [[ "$family" == "$other" ]] && continue
-        pattern="(crate::${other}|super::super::${other})([^[:alnum:]_]|$)|^[[:space:]]*use[[:space:]]+crate::\\{[^;]*${other}::"
-        if command -v rg >/dev/null 2>&1; then
-            if rg -n -g '*.rs' "$pattern" "$family_dir"; then
-                violations=1
-            fi
-        elif grep -R -n -E --include='*.rs' "$pattern" "$family_dir"; then
-            violations=1
-        fi
-    done
-done
+# One scanner for every family pair. `use` items are matched across newlines,
+# so a braced multi-line import cannot hide a cross-family reference from a
+# line-oriented regex.
+if ! python3 - "$model_root" "${families[@]}" <<'PY'
+import pathlib, re, sys
+
+root = pathlib.Path(sys.argv[1])
+families = sys.argv[2:]
+
+
+def flatten_use_items(text):
+    """Join `use ..;` items across line breaks so multi-line imports scan as
+    one line; everything else keeps its original positions."""
+    return re.sub(r"\buse\b[^;]*;", lambda m: m.group(0).replace("\n", " "), text)
+
+
+failed = False
+for family in families:
+    others = [other for other in families if other != family]
+    if not others:
+        continue
+    for path in sorted((root / family).rglob("*.rs")):
+        raw = path.read_text(encoding="utf-8", errors="replace")
+        flattened = flatten_use_items(raw)
+        for other in others:
+            # Direct path reference, e.g. `crate::<family>::Foo`.
+            for match in re.finditer(re.escape(f"crate::{other}") + r"\b", flattened):
+                print(
+                    f"{path}:{flattened[: match.start()].count(chr(10)) + 1}: "
+                    f"reference to `crate::{other}`",
+                    file=sys.stderr,
+                )
+                failed = True
+            # Braced or relative import naming the family anywhere in its path,
+            # e.g. `use crate::{ <family>::Foo }` or `use super::super::<family>`.
+            for match in re.finditer(r"\buse\b[^;]*;", flattened):
+                item = match.group(0)
+                if not re.match(r"\s*use\s+(?:crate|super|self)\b", item):
+                    continue
+                if re.search(rf"\b{re.escape(other)}\b", item):
+                    print(
+                        f"{path}:{flattened[: match.start()].count(chr(10)) + 1}: "
+                        f"import of `{other}`: {item.strip()}",
+                        file=sys.stderr,
+                    )
+                    failed = True
+sys.exit(1 if failed else 0)
+PY
+then
+    violations=1
+fi
 
 if ((violations)); then
     echo 'model-family boundary violation: a family references another family directory' >&2

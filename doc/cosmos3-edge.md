@@ -21,10 +21,10 @@ Policy model, weights or sampler.
 | Output | FP32 `[16,10]`, DROID reference gripper convention (`1 - value` in the final dimension) |
 
 Configuration admission checks every fixed geometry, numerical constant and
-revision. LeRobot LIBERO checkpoints, arbitrary token lengths, FP8, FP16 and
-other sampling schedules are unsupported. Legacy prepared files that declare
-17 VAE pixel frames remain readable by Rust; newly converted assets declare
-one frame. This compatibility does not alter the five-frame GEN latent.
+revision. LeRobot LIBERO checkpoints, arbitrary token lengths, FP8, FP16,
+other sampling schedules and prepared files that declare any pixel-frame count
+other than one are unsupported; the Rust loader and the Python policy gate
+reject the same values.
 
 ## Loading and inference
 

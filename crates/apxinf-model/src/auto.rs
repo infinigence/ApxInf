@@ -541,13 +541,6 @@ impl AutoModel {
             return Err(Error::Other("Cosmos Policy requires CUDA support".into()));
         }
 
-        if matches!(model_name, "cosmos3-edge" | "cuda_cosmos3_edge") {
-            #[cfg(feature = "cuda")]
-            return crate::cuda_cosmos3_edge::load::load_with_cuda_new(path, device, options);
-            #[cfg(not(feature = "cuda"))]
-            return Err(Error::Other("Cosmos3-Edge requires CUDA support".into()));
-        }
-
         register_builtin_models();
         let device_name = match device {
             Device::Cuda(_) => Some("cuda"),

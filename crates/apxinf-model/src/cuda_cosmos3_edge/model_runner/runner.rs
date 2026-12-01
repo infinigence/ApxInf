@@ -139,7 +139,10 @@ impl VlaRuntime for ModelRunner {
         plan.run(request)
     }
     fn prepare(&self, spec: &InferenceSpec) -> Result<Box<dyn PreparedInference>> {
-        self.prepare_with_policy(spec, ExecutionPolicy::PreferGraph)
+        // Honor the policy the model was loaded with, exactly like `infer`.
+        // Hard-coding `PreferGraph` here would silently override an `eager` or
+        // `require_graph` request.
+        self.prepare_with_policy(spec, self.execution_policy)
     }
     fn prepare_with_policy(
         &self,

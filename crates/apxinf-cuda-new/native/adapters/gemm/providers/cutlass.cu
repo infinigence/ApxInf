@@ -145,12 +145,34 @@ void pack_weight(const Spec& spec, const apxinf_gemm_bindings_t& bindings,
           static_cast<__nv_bfloat16*>(destination), spec.k, spec.n);
       break;
 #endif
-#ifdef APXINF_GEMM_CUTLASS_SM87_W8A8
+#if defined(APXINF_GEMM_CUTLASS_SM87_W8A8)
     case APXINF_GEMM_LAYOUT_NK:
-      transpose_w8a8_weight<<<blocks, 256, 0, stream>>>(
-          static_cast<const int8_t*>(bindings.b),
-          static_cast<int8_t*>(destination), spec.k, spec.n);
-      break;
+      if (spec.b_dtype == APXINF_DTYPE_I8) {
+        transpose_w8a8_weight<<<blocks, 256, 0, stream>>>(
+            static_cast<const int8_t*>(bindings.b),
+            static_cast<int8_t*>(destination), spec.k, spec.n);
+        break;
+      }
+      if (spec.b_dtype == APXINF_DTYPE_BF16) {
+        apxinf::cuda_new::custom::relayout_weight_bits<<<blocks, 256, 0, stream>>>(
+            static_cast<const uint16_t*>(bindings.b),
+            static_cast<uint16_t*>(destination), spec.k, spec.n,
+            APXINF_GEMM_LAYOUT_CANONICAL, APXINF_GEMM_LAYOUT_NK);
+        break;
+      }
+      throw Failure(APXINF_STATUS_UNSUPPORTED,
+                    "NK packing supports only I8 and BF16");
+#else
+    case APXINF_GEMM_LAYOUT_NK:
+      if (spec.b_dtype == APXINF_DTYPE_BF16) {
+        apxinf::cuda_new::custom::relayout_weight_bits<<<blocks, 256, 0, stream>>>(
+            static_cast<const uint16_t*>(bindings.b),
+            static_cast<uint16_t*>(destination), spec.k, spec.n,
+            APXINF_GEMM_LAYOUT_CANONICAL, APXINF_GEMM_LAYOUT_NK);
+        break;
+      }
+      throw Failure(APXINF_STATUS_UNSUPPORTED,
+                    "NK packing supports only BF16 in this build");
 #endif
     default:
       throw Failure(APXINF_STATUS_UNSUPPORTED, "unsupported weight packing");
@@ -625,15 +647,15 @@ void destroy_exact_gelu(Execution& state) noexcept {
       static_cast<apxinf::cuda_new::cutlass_ops::ExactGeluExecution*>(state.provider_state));
   state.provider_state=nullptr;
 }
-size_t relu2_resource_requirements(const Spec&) {
-  return apxinf::cuda_new::cutlass_ops::relu2_workspace();
+size_t relu2_resource_requirements(const Spec& spec) {
+  return apxinf::cuda_new::cutlass_ops::relu2_workspace(static_cast<int>(spec.m));
 }
 void prepare_relu2(Execution& state) {
   const auto& b = state.bindings;
   state.resource_bytes = relu2_resource_requirements(state.spec);
   state.provider_state = apxinf::cuda_new::cutlass_ops::prepare_relu2(
-      b.a, b.b, b.output, state.configuration, state.resource_limit,
-      static_cast<cudaStream_t>(b.stream));
+      b.a, b.b, b.output, static_cast<int>(state.spec.m), state.configuration,
+      state.resource_limit, static_cast<cudaStream_t>(b.stream));
 }
 cudaError_t launch_relu2(Execution& state) {
   using namespace apxinf::cuda_new::cutlass_ops;
@@ -645,6 +667,49 @@ void destroy_relu2(Execution& state) noexcept {
   apxinf::cuda_new::cutlass_ops::destroy_relu2(
       static_cast<apxinf::cuda_new::cutlass_ops::Relu2Execution*>(state.provider_state));
   state.provider_state=nullptr;
+}
+// K-major B UP candidate (kernels/upkmajor). The caller commits the NK weight,
+// so this provider binds it as-is: no transpose, no second allocation.
+extern "C" void* task_k_prepare(const void*, const void*, void*, size_t,
+                                cudaStream_t);
+extern "C" int task_k_run(void*, cudaStream_t);
+extern "C" void task_k_destroy(void*);
+struct KMajorRelu2State {
+  void* plan = nullptr;
+};
+size_t relu2_kmajor_resource_requirements(const Spec&) { return 0; }
+void prepare_relu2_kmajor(Execution& state) {
+  const auto& b = state.bindings;
+  if (state.spec.b_layout != APXINF_GEMM_LAYOUT_NK) {
+    throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                  "K-major UP requires a committed NK weight");
+  }
+  auto* st = new KMajorRelu2State();
+  st->plan = task_k_prepare(b.a, b.b, b.output,
+                            static_cast<size_t>(state.resource_limit),
+                            static_cast<cudaStream_t>(b.stream));
+  if (st->plan == nullptr) {
+    delete st;
+    throw Failure(APXINF_STATUS_INTERNAL_ERROR,
+                  "K-major UP preparation failed; requires an SM20 device");
+  }
+  state.resource_bytes = 0;
+  state.provider_state = st;
+}
+cudaError_t launch_relu2_kmajor(Execution& state) {
+  auto* st = static_cast<KMajorRelu2State*>(state.provider_state);
+  if (st == nullptr ||
+      task_k_run(st->plan, static_cast<cudaStream_t>(state.bindings.stream)) != 0) {
+    return cudaErrorUnknown;
+  }
+  return cudaGetLastError();
+}
+void destroy_relu2_kmajor(Execution& state) noexcept {
+  auto* st = static_cast<KMajorRelu2State*>(state.provider_state);
+  if (st == nullptr) return;
+  if (st->plan) task_k_destroy(st->plan);
+  delete st;
+  state.provider_state = nullptr;
 }
 #endif
 }  // namespace apxinf::gemm

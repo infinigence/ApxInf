@@ -1389,3 +1389,58 @@ fn plain_rms_all_candidates_match_torch() {
     }
     assert_eq!(visited.len(), 8, "visit both dtypes and every alignment domain");
 }
+
+#[test]
+fn gemm_relu2_edge_shapes_all_candidates_match_reference_and_graph() {
+    let ctx = CudaContext::new(0).unwrap();
+    // Cosmos3-Edge MLP up-projection contract shape.
+    let (m, n, k) = (1971usize, 9216, 2048);
+    let mut av = vec![0.0; m * k];
+    let mut bv = vec![0.0; k * n];
+    for row in 0..m {
+        av[row * k] = (row % 5) as f32 - 2.0;
+        av[row * k + k - 1] = av[row * k] * 0.5;
+    }
+    for col in 0..n {
+        bv[col] = ((col % 7) as f32 - 3.0) / 4.0;
+        bv[(k - 1) * n + col] = bv[col];
+    }
+    // Exact dyadic projection exercises both edges and the final K term.
+    let expected: Vec<_> = (0..m * n)
+        .map(|i| {
+            let acc = half::bf16::from_f32(av[(i / n) * k] * bv[i % n] * 1.5).to_f32();
+            half::bf16::from_f32(acc.max(0.0).powi(2)).to_f32()
+        })
+        .collect();
+    let a = tensor(0, vec![m, k], &av);
+    let b = tensor(0, vec![k, n], &bv);
+    let mut out = zeros_tensor(0, vec![m, n], DType::BF16);
+    let mut args = GemmArgs::new(&a, &b, &mut out);
+    args.policy.graph_safe = true;
+    validate_all_candidates(
+        &ctx,
+        args,
+        super::contracts::Semantic::GemmRelu2,
+        None,
+        &expected,
+    )
+    .unwrap();
+    let run = || {
+        let mut output = out.clone();
+        let mut args = GemmArgs::new(&a, &b, &mut output);
+        args.policy.online_tune = true;
+        args.policy.cache_dir = Some(String::new());
+        args.weight_version = Some(WeightVersion::new(1));
+        gemm_relu_squared(&ctx, args)
+    };
+    let session = crate::ExecutionSession::with_capacity(256 * 1024 * 1024, 0).unwrap();
+    session.prepare(run).unwrap();
+    ctx.synchronize().unwrap();
+    assert_eq!(values(&out), expected);
+    let graph = crate::capture(&ctx, || session.run(run)).unwrap();
+    for _ in 0..3 {
+        graph.replay().unwrap();
+        ctx.synchronize().unwrap();
+        assert_eq!(values(&out), expected);
+    }
+}

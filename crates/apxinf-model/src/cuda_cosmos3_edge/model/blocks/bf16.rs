@@ -2,7 +2,8 @@
 mod tensor_ops {
     //! Family composition helpers; device ownership and kernels stay in cuda-new.
     use crate::cuda_cosmos3_edge::backend::ops::{
-        embedding_gather, gemm, gemm_relu_squared, GemmArgs, GemmPolicy, WeightVersion,
+        embedding_gather, gemm, gemm_relu_squared, GemmArgs, GemmPolicy, GemmWeightLayout,
+        WeightVersion,
     };
     use crate::cuda_cosmos3_edge::backend::{
         pointwise, quantization, CudaContext, PointwiseActivation, PointwiseArgs,
@@ -57,18 +58,27 @@ mod tensor_ops {
     /// The fused kernel rounds the accumulator to BF16 before `relu^2`, so it
     /// reproduces `linear` followed by `relu2` exactly; the weights carry no
     /// bias (the contract rejects one).
+    ///
+    /// `output_major` declares that `w.weight` was uploaded in the checkpoint's
+    /// `[output, input]` order (see `Reader::linear_nk`). It does not change the
+    /// arithmetic: only the K-major provider can consume that layout, and the
+    /// tuner selects it by layout alone.
     pub fn linear_relu_squared(
         ctx: &CudaContext,
         input: &Tensor,
         w: &Linear,
         output: &Tensor,
         policy: &GemmPolicy,
+        output_major: bool,
     ) -> Result<()> {
         debug_assert!(w.bias.is_none(), "fused relu2 GEMM does not admit a bias");
         let mut output = output.clone();
         let mut args = GemmArgs::new(input, &w.weight, &mut output);
         args.policy = policy.clone();
         args.weight_version = Some(WeightVersion::new(1));
+        if output_major {
+            args.weight_layout = GemmWeightLayout::OutputMajor;
+        }
         gemm_relu_squared(ctx, args)
     }
     pub fn activate(
@@ -1147,10 +1157,6 @@ pub(in crate::cuda_cosmos3_edge::model) struct Bf16Blocks {
     gripper_bias: Tensor,
     s_und: usize,
     steps: usize,
-    /// Run the MLP up-projection as one GEMM whose epilogue applies the
-    /// squared ReLU. The separate activation pass is skipped when this is set;
-    /// `APXINF_COSMOS3_SCALAR_RELU2=1` restores the split path.
-    fused_relu2: bool,
     // scratch
     und_x: Tensor,
     und_norm: Tensor,
@@ -1219,11 +1225,6 @@ impl Bf16Blocks {
         convolution: &crate::cuda_cosmos3_edge::backend::Conv3dPolicy,
     ) -> Result<Self> {
         let s_und = weights.text_tokens;
-        // The fused epilogue measured ~20 ms/request faster than the separate
-        // relu2 pass. `APXINF_COSMOS3_SCALAR_RELU2=1` restores the old path;
-        // the fused provider admits only the M=1971 up-projection shape and
-        // falls back to GEMM + staged relu2 elsewhere.
-        let fused_relu2 = std::env::var_os("APXINF_COSMOS3_SCALAR_RELU2").is_none();
         let bf = |r: usize, c: usize| alloc2(&ctx, vec![r, c], DType::BF16);
         let mut und_k = Vec::with_capacity(28);
         let mut und_v = Vec::with_capacity(28);
@@ -1350,7 +1351,6 @@ impl Bf16Blocks {
             gripper_bias,
             s_und,
             steps: schedule.len(),
-            fused_relu2,
             und_x: bf(s_und, 2048)?,
             und_norm: bf(s_und, 2048)?,
             und_q: bf(s_und, 2048)?,
@@ -1418,10 +1418,6 @@ impl Bf16Blocks {
             te_bcast: bf(S_GEN, 2048)?,
             gen_rows,
         })
-    }
-
-    pub fn prepare_constants(&mut self, _g: &GemmPolicy, _a: &AttentionPolicy) -> Result<()> {
-        Ok(())
     }
 
     /// VAE-encode the singleton observation into the frame-0 condition latent.
@@ -1691,12 +1687,10 @@ impl Bf16Blocks {
                 &w.post_norm,
                 &self.gen_norm,
             )?;
-            if self.fused_relu2 {
-                tensor_ops::linear_relu_squared(&ctx, &self.gen_norm, &w.mlp_up, &self.gen_mlp, g)?;
-            } else {
-                linear(&ctx, &self.gen_norm, &w.mlp_up, &self.gen_mlp, g)?;
-                relu2(&ctx, &self.gen_mlp)?;
-            }
+            // The fused epilogue measured ~20 ms/request faster than the
+            // separate relu2 pass and is the only GEN MLP path; the up weight
+            // is stored in the checkpoint's output-major order for it.
+            tensor_ops::linear_relu_squared(&ctx, &self.gen_norm, &w.mlp_up, &self.gen_mlp, g, true)?;
             let down = bf(&ctx, S_GEN, 2048)?;
             linear(&ctx, &self.gen_mlp, &w.mlp_down, &down, g)?;
             let next_norm = match self.weights.transformer.gen.get(i + 1) {
@@ -1846,8 +1840,9 @@ impl Bf16Blocks {
         let ap = self.action_latent.reshape(vec![16 * 64, 1])?;
         let out = self.actions.reshape(vec![16 * 10, 1])?;
         tensor_ops::gather(&self.ctx, &ap, &self.action_map, 1, &out)?;
-        // droid_lerobot 的 gripper（最后一个 action 维）在 JSON 边界要 1-value 翻转，
-        // 对应参考 writeActionJson 里的 invertGripper。
+        // droid_lerobot's gripper (the last raw action dim) is inverted at the
+        // JSON boundary, mirroring `invertGripper` in the reference
+        // `writeActionJson`; the scale/bias pair applies `1 - value`.
         tensor_ops::multiply(&self.ctx, &out, &self.gripper_scale, &out)?;
         tensor_ops::add(&self.ctx, &out, &self.gripper_bias, &out)?;
         Ok(())
@@ -1855,8 +1850,23 @@ impl Bf16Blocks {
     pub fn actions(&self) -> &Tensor {
         &self.actions
     }
+    /// Bytes the graph arena must reserve for one forward traversal.
+    ///
+    /// The arena holds the tensors allocated inside `und_prefill`, `denoise_step`
+    /// and `finish`: the UND/GEN attention projections and output views, the
+    /// FP32 velocity, and the pointwise/gather outputs aliasing the model
+    /// scratch. Sizing is derived from the model geometry (largest concurrent
+    /// allocations, doubled for operator temporaries) rather than reserving a
+    /// fixed gigabyte that has no relationship to what the model uses.
     pub fn workspace_bytes(&self) -> usize {
-        1 << 30
+        const BF16: usize = 2;
+        const F32: usize = 4;
+        let und = self.s_und;
+        let attention = (und * 16 * 128 + und * 8 * 128 + und * 16 * 128) * BF16;
+        let gen_attention = S_GEN * 16 * 128 * BF16;
+        let velocity = (LAT + LAT_A) * F32;
+        let mlp = S_GEN * 9216 * BF16;
+        2 * (attention + gen_attention + velocity + mlp)
     }
 }
 

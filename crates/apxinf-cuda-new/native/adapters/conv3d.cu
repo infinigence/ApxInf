@@ -5,6 +5,8 @@
 #include "../kernels/custom/conv3d.cuh"
 #include <algorithm>
 #include <climits>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <map>
 #include <vector>
@@ -274,6 +276,14 @@ extern "C" apxinf_status_t apxinf_conv3d_prepare(apxinf_runtime_t runtime,
     require(policy->version==1 && policy->online_tune<=1 && policy->allow_fallback<=1,
         "invalid Conv3d policy");
     auto e=select_execution(runtime,*spec,*policy,*bindings);
+    // Report selection during preparation only, never from captured enqueue.
+    static const bool report = std::getenv("APXINF_CONV3D_REPORT") != nullptr;
+    if (report) {
+      std::fprintf(stderr, "[apxinf-conv3d] rows=%lld channels=%lld | %s\n",
+                   static_cast<long long>(spec->geometry.rows),
+                   static_cast<long long>(spec->output_channels),
+                   e->summary.c_str());
+    }
     *execution=e.release();
   });
 }

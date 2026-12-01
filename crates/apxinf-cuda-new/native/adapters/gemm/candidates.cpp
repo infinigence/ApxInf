@@ -231,19 +231,6 @@ bool supports_extended_tiles(const Spec& spec) {
          spec.m == 1764;
 }
 
-// Cosmos3-Edge MLP down-projection: M=1971, N=2048, K=9216. The 36 MiB weight
-// and 34.6 MiB activation both exceed the 32 MiB L2. Split-K offers smaller
-// K-slices and a wider grid to the tuner; a recipe still decides the winner.
-bool supports_cosmos3_splitk(const Spec& spec) {
-  return spec.a_dtype == APXINF_DTYPE_BF16 &&
-         spec.b_dtype == APXINF_DTYPE_BF16 &&
-         spec.output_dtype == APXINF_DTYPE_BF16 &&
-         spec.accumulation_dtype == APXINF_DTYPE_F32 &&
-         spec.quantization == APXINF_GEMM_QUANT_NONE &&
-         spec.semantic == APXINF_GEMM_SEMANTIC_GEMM &&
-         spec.m == 1971 && spec.n == 2048 && spec.k == 9216;
-}
-
 void cublaslt_plain_configurations(const Spec& spec, std::vector<int>& configs) {
   cublaslt_configurations(spec, configs);
   if (supports_extended_tiles(spec)) {
@@ -259,15 +246,9 @@ void cublaslt_plain_configurations(const Spec& spec, std::vector<int>& configs) 
     }
 #endif
   }
-#if CUDART_VERSION >= 13000
-  // Configurations 80..82 encode the 128x224 tile with split-K 2/4/8, the
-  // lever for the Cosmos3-Edge down-projection's L2 wall.
-  if (supports_cosmos3_splitk(spec)) {
-    for (int configuration = 80; configuration < 83; ++configuration) {
-      configs.push_back(configuration);
-    }
-  }
-#endif
+  // Configurations 80..82 (split-K 2/4/8) were measured monotonically slower
+  // on the only shape that could select them (1.25x/1.44x/2.12x), so they are
+  // not offered at all.
 }
 
 #ifdef APXINF_GEMM_CUTLASS
@@ -431,8 +412,15 @@ bool supports_cutlass_bf16_geglu_sm89(const Spec& spec) {
 
 bool supports_weight_layout(const Implementation& implementation, const Spec& spec) {
   if (spec.b_layout == 0) return true;
-  // cuBLAS is the layout-aware baseline for shape/semantic changes.
-  if (implementation.provider_id == kProviderCublas) return true;
+  // cuBLAS is the layout-aware baseline for shape/semantic changes, except on
+  // the K-major relu2 path: its launch has no NK branch, so admitting it there
+  // would select a candidate that cannot read the committed weight. Scope the
+  // exclusion to that pair so other non-canonical layouts keep their existing
+  // candidate sets.
+  if (implementation.provider_id == kProviderCublas) {
+    return !(spec.semantic == APXINF_GEMM_SEMANTIC_GEMM_RELU2 &&
+             spec.b_layout == APXINF_GEMM_LAYOUT_NK);
+  }
   return static_cast<uint32_t>(implementation.weight_layout) == spec.b_layout;
 }
 
@@ -494,6 +482,16 @@ bool supports_relu2(const Spec& s) {
       s.b_layout==APXINF_GEMM_LAYOUT_KN && s.alpha_is_unit && s.output_scale_is_unit &&
       s.numerics==APXINF_GEMM_NUMERICS_DEFAULT;
 }
+// Only the K-major provider consumes the committed NK weight; the KN provider
+// below keeps its existing contract for every other caller.
+bool supports_relu2_kmajor(const Spec& s) {
+  return s.semantic == APXINF_GEMM_SEMANTIC_GEMM_RELU2 &&
+      s.m==1971 && s.n==9216 && s.k==2048 &&
+      s.a_dtype==APXINF_DTYPE_BF16 && s.b_dtype==APXINF_DTYPE_BF16 &&
+      s.output_dtype==APXINF_DTYPE_BF16 && s.quantization==APXINF_GEMM_QUANT_NONE &&
+      s.b_layout==APXINF_GEMM_LAYOUT_NK && s.alpha_is_unit && s.output_scale_is_unit &&
+      s.numerics==APXINF_GEMM_NUMERICS_DEFAULT;
+}
 AlignmentRequirements relu2_alignment(const Spec&) {
   AlignmentRequirements requirements{};
   requirements.a = 32;
@@ -501,7 +499,12 @@ AlignmentRequirements relu2_alignment(const Spec&) {
   requirements.output = 16;
   return requirements;
 }
-void relu2_configurations(const Spec&,std::vector<int>& out) { for(int i=0;i<15;++i)out.push_back(i); }
+// Eager-sweep winners regress once captured in the policy graph, so the
+// production recipe is pinned to the in-graph winner (256x192x64, 2SM,
+// cluster 2x1). Re-tuning here would silently drop the measured gain.
+void relu2_configurations(const Spec&, std::vector<int>& out) {
+  out.push_back(4);
+}
 
 #endif
 const ImplementationRegistry& registry(uint32_t semantic) {
@@ -693,6 +696,13 @@ const ImplementationRegistry& registry(uint32_t semantic) {
        kDeviceFeatureFixedSm110, true, true, false, supports_relu2,
        relu2_alignment, relu2_resource_requirements,
        relu2_configurations, prepare_relu2, launch_relu2, destroy_relu2},
+      // K-major UP: consumes the model-committed [N,K] weight directly, so it
+      // is only eligible when the caller declares that layout.
+      {kProviderCutlass, 14, 1, "cutlass-bf16-relu2-kmajor", WeightLayout::NK,
+       kDeviceFeatureFixedSm110, true, true, false, supports_relu2_kmajor,
+       relu2_alignment, relu2_kmajor_resource_requirements,
+       one_configuration, prepare_relu2_kmajor, launch_relu2_kmajor,
+       destroy_relu2_kmajor},
 #endif
   };
   const ImplementationRegistry* selected = nullptr;

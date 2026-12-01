@@ -148,12 +148,11 @@ impl ModelRunner {
                 return Err(invalid("sample/spec mismatch"));
             }
         }
-        let inputs = Inputs::allocate(&self.ctx, self.weights.text_tokens)?;
+        let (prompt, prompt_tokens) = self.weights.prompt_embeddings();
+        let inputs = Inputs::allocate(&self.ctx, prompt_tokens)?;
         // Single cached prompt: the text table already matches the input buffer.
         crate::cuda_cosmos3_edge::backend::transfers::copy_cuda_to_cuda(
-            &self.ctx,
-            &self.weights.text,
-            &inputs.text,
+            &self.ctx, prompt, &inputs.text,
         )?;
         let mut gemm = self.gemm.clone();
         let mut attention = self.attention.clone();
@@ -209,7 +208,6 @@ impl ModelRunner {
                 attention,
                 ..
             } = &mut state;
-            model.prepare_constants(gemm, attention)?;
             session.prepare(|| model.forward(gemm, attention))?;
         }
         // Capture replays exactly the operators prepared above, so keep the

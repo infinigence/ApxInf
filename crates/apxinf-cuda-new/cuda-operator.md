@@ -443,8 +443,11 @@ KN weights `[K,N]`, and BF16 output `[M,N]`; no bias, quantization or nonunit
 scales. Existing GEMM device, storage, overflow and non-overlap validation
 applies. cuBLAS plus a staged activation is the baseline. Thor SM110 has fifteen
 prepared CUTLASS epilogue configurations for 1971×9216×2048, including explicit
-tile shapes and tile-scheduler swizzle/raster policies; the in-graph tuner picks
-the 256×192×64 2-SM cluster-2×1 tile. Other valid shapes and insufficiently
+tile shapes and tile-scheduler swizzle/raster policies. Only the production
+in-graph winner (256×192×64, 2 SM, cluster 2×1) is enumerated: eager-only sweep
+winners regress once the operator is captured in the policy Graph, so the
+candidate list stays pinned to that configuration. Other valid shapes and
+insufficiently
 aligned bindings use the baseline. Prepared executions retain bindings,
 including mutable weights, across capture; enqueue allocates nothing.
 

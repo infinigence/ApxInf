@@ -96,7 +96,7 @@ impl Cosmos3EdgeConfig {
             || self.num_train_timesteps != 1000
             || self.num_embodiment_domains != 32
             || self.image_size != [544, 736]
-            || !matches!(self.pixel_frames, 1 | 17)
+            || self.pixel_frames != 1
             || self.domain_id != 8
             || self.vocab_size != 131072
             || self.max_text_tokens != 126
@@ -147,7 +147,7 @@ mod tests {
             vocab_size: 131072,
             max_text_tokens: 126,
             image_size: [544, 736],
-            pixel_frames: 17,
+            pixel_frames: 1,
         }
     }
 

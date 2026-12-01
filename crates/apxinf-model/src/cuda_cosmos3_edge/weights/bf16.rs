@@ -117,6 +117,18 @@ impl Reader {
             bias: None,
         })
     }
+    /// Upload a weight in the checkpoint's `[output, input]` order. Those bytes
+    /// are exactly the output-major (`APXINF_GEMM_LAYOUT_NK`) packing, so no
+    /// host transpose and only one device copy are needed.
+    fn linear_output_major(&mut self, prefix: &str, output: usize, input: usize) -> Result<Linear> {
+        let tensor = self
+            .host
+            .take(&format!("{prefix}.weight"), &[output, input])?;
+        Ok(Linear {
+            weight: upload(&tensor, self.device)?,
+            bias: None,
+        })
+    }
     fn linear_bias(&mut self, prefix: &str, output: usize, input: usize) -> Result<Linear> {
         let tensor = self
             .host
@@ -203,7 +215,9 @@ impl TransformerWeights {
                 k: r.linear(&format!("{p}.self_attn.add_k_proj"), KV_WIDTH, WIDTH)?,
                 v: r.linear(&format!("{p}.self_attn.add_v_proj"), KV_WIDTH, WIDTH)?,
                 o: r.linear(&format!("{p}.self_attn.to_add_out"), WIDTH, WIDTH)?,
-                mlp_up: r.linear(&format!("{p}.mlp_moe_gen.up_proj"), MLP, WIDTH)?,
+                // Consumed only by the fused K-major up-projection, so it is
+                // stored once, untransposed (see `linear_output_major`).
+                mlp_up: r.linear_output_major(&format!("{p}.mlp_moe_gen.up_proj"), MLP, WIDTH)?,
                 mlp_down: r.linear(&format!("{p}.mlp_moe_gen.down_proj"), WIDTH, MLP)?,
                 norm_q: r.vector(&format!("{p}.self_attn.norm_added_q.weight"), &[HEAD_DIM])?,
                 norm_k: r.vector(&format!("{p}.self_attn.norm_added_k.weight"), &[HEAD_DIM])?,
@@ -394,6 +408,12 @@ pub(in crate::cuda_cosmos3_edge) struct Bf16Weights {
     pub text_tokens: usize,
 }
 impl Bf16Weights {
+    /// The cached prompt embedding `[1, text_tokens * 2048]` and its row count.
+    /// Callers outside this module bind it to the plan input buffer instead of
+    /// reaching into the weight tree.
+    pub fn prompt_embeddings(&self) -> (&Tensor, usize) {
+        (&self.text, self.text_tokens)
+    }
     pub fn load(path: &Path, device: usize, num_tasks: usize, text_tokens: usize) -> Result<Self> {
         let transformer = TransformerWeights::load(&path.join("model.safetensors"), device)?;
         let vae = VaeWeights::load(&path.join("vae_encoder.safetensors"), device)?;

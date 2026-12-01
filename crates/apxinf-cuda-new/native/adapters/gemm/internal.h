@@ -268,5 +268,10 @@ size_t relu2_resource_requirements(const Spec&);
 void prepare_relu2(Execution&);
 cudaError_t launch_relu2(Execution&);
 void destroy_relu2(Execution&) noexcept;
+bool supports_relu2_kmajor(const Spec&);
+size_t relu2_kmajor_resource_requirements(const Spec&);
+void prepare_relu2_kmajor(Execution&);
+cudaError_t launch_relu2_kmajor(Execution&);
+void destroy_relu2_kmajor(Execution&) noexcept;
 
 }  // namespace apxinf::gemm

@@ -250,7 +250,7 @@ AlignmentRequirements fa2_alignment(const Spec&) {
 #if defined(APXINF_ATTENTION_CUTLASS)
 bool supports_cutlass(const Spec& spec) {
   // Cosmos3-Edge GEN joint attention: 1971 GEN queries over the [UND ; GEN]
-  // keys (126 + 1971), GQA 16/8. The kernel masks the residual key tile.
+  // keys (126 + 1971), GQA 16/8. ResidualMask handles the final key tile.
   const bool cosmos3_edge_joint =
       spec.batch == 1 && spec.query_tokens == 1971 && spec.key_tokens == 2097 &&
       spec.head_dim == 128 && spec.query_heads == 16 && spec.kv_heads == 8;

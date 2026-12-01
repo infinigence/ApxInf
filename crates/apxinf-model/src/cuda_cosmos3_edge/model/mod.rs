@@ -55,7 +55,6 @@ fn schedule(steps: usize) -> Vec<SolverStep> {
 pub(super) struct Cosmos3EdgeModel {
     blocks: Bf16Blocks,
     steps: usize,
-    constants_prepared: bool,
 }
 
 impl Cosmos3EdgeModel {
@@ -74,24 +73,9 @@ impl Cosmos3EdgeModel {
         Ok(Self {
             blocks: Bf16Blocks::new(ctx, weights, inputs, &schedule, convolution)?,
             steps: schedule.len(),
-            constants_prepared: false,
         })
     }
-    pub fn prepare_constants(
-        &mut self,
-        gemm: &GemmPolicy,
-        attention: &AttentionPolicy,
-    ) -> Result<()> {
-        self.blocks.prepare_constants(gemm, attention)?;
-        self.constants_prepared = true;
-        Ok(())
-    }
     pub fn forward(&mut self, gemm: &GemmPolicy, attention: &AttentionPolicy) -> Result<()> {
-        if !self.constants_prepared {
-            return Err(Error::Other(
-                "Cosmos3-Edge constants have not been prepared".into(),
-            ));
-        }
         self.blocks.encode_observation(gemm, attention)?;
         self.blocks.und_prefill(gemm, attention)?;
         self.blocks.initial_state()?;

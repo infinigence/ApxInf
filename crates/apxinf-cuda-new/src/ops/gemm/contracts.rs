@@ -446,12 +446,15 @@ fn normalize_fused<'a>(
             || args.b.dtype() != DType::BF16
             || args.out.dtype() != DType::BF16
             || !matches!(args.quantization, GemmQuantization::None)
-            || args.weight_layout != GemmWeightLayout::Kn
+            || !matches!(
+                args.weight_layout,
+                GemmWeightLayout::Kn | GemmWeightLayout::OutputMajor
+            )
             || args.alpha != 1.0
             || args.output_scale != 1.0)
     {
         return Err(invalid(
-            "staged relu2 GEMM requires BF16, KN weights, no quantization and unit scales",
+            "staged relu2 GEMM requires BF16, KN or output-major weights, no quantization and unit scales",
         ));
     }
     let a_shape = args.a.shape().dims();
