@@ -185,4 +185,209 @@ __global__ void flash_attn_decode_bf16_splitk_kernel(
     }
 }
 
+// ── Split-KV GQA flash decoding ──────────────────────────────────────────
+// grid = (kv_heads, SPLITKV_MAX_SPLITS). One block owns every query head of a
+// GQA group, so each K/V row is read once per group. The active split count
+// derives from *pos_ptr, so one captured graph serves every position. Each
+// split writes an unnormalized (acc, m, l) record; the last split to finish
+// (atomic counter) merges them and resets its counter to zero.
+
+#define SPLITKV_WARPS 8
+#define SPLITKV_MAX_GROUP 8
+#define SPLITKV_MAX_SPLITS 32
+#define SPLITKV_MIN_CHUNK 16
+
+template<int E>
+__device__ __forceinline__ void splitkv_load_bf16(const __nv_bfloat16* p, float (&out)[E]) {
+    static_assert(E == 2 || E == 4, "head_dim must be 64 or 128");
+    if constexpr (E == 4) {
+        uint2 raw = *reinterpret_cast<const uint2*>(p);
+        float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+        float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+        out[0] = a.x; out[1] = a.y; out[2] = b.x; out[3] = b.y;
+    } else {
+        uint32_t raw = *reinterpret_cast<const uint32_t*>(p);
+        float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw));
+        out[0] = a.x; out[1] = a.y;
+    }
+}
+
+template<int HEAD_DIM>
+__global__ void __launch_bounds__(SPLITKV_WARPS * 32)
+flash_decode_splitkv_bf16_kernel(
+    const __nv_bfloat16* q, const __nv_bfloat16* k_cache,
+    const __nv_bfloat16* v_cache, __nv_bfloat16* out,
+    float* partial, uint32_t* counters,
+    uint32_t n_heads, uint32_t n_kv_heads,
+    uint32_t bucket_kv_len, uint32_t max_seq_len,
+    float scale, const uint32_t* pos_ptr)
+{
+    constexpr int E = HEAD_DIM / 32;
+    constexpr int G = SPLITKV_MAX_GROUP;
+    constexpr int REC = HEAD_DIM + 2;
+    static_assert(G == 8, "the score reduce-scatter maps head h to lanes 4h..4h+3");
+    const uint32_t kv_head = blockIdx.x;
+    const uint32_t split = blockIdx.y;
+    const uint32_t group = n_heads / n_kv_heads;
+    const int tid = threadIdx.x;
+    const int warp = tid / 32;
+    const int lane = tid % 32;
+
+    uint32_t valid = min(*pos_ptr + 1, bucket_kv_len);
+    uint32_t splits = min(gridDim.y, (valid + SPLITKV_MIN_CHUNK - 1) / SPLITKV_MIN_CHUNK);
+    if (split >= splits) return;
+    uint32_t chunk = (valid + splits - 1) / splits;
+    uint32_t begin = split * chunk;
+    uint32_t end = min(begin + chunk, valid);
+
+    // Scores live in the log2 domain: q is pre-scaled by scale*log2(e).
+    const float q_scale = scale * 1.4426950408889634f;
+    float qr[G][E];
+    #pragma unroll
+    for (int g = 0; g < G; g++) {
+        if (g < (int)group) {
+            splitkv_load_bf16<E>(q + (kv_head * group + g) * HEAD_DIM + lane * E, qr[g]);
+            #pragma unroll
+            for (int e = 0; e < E; e++) qr[g][e] *= q_scale;
+        } else {
+            #pragma unroll
+            for (int e = 0; e < E; e++) qr[g][e] = 0.0f;
+        }
+    }
+
+    const __nv_bfloat16* k_base = k_cache + (size_t)kv_head * max_seq_len * HEAD_DIM + lane * E;
+    const __nv_bfloat16* v_base = v_cache + (size_t)kv_head * max_seq_len * HEAD_DIM + lane * E;
+
+    // After the reduce-scatter below, lanes 4h..4h+3 own head h's score, so
+    // each lane tracks the softmax state (m, l) of head lane/4 only.
+    const bool b4 = lane & 16, b3 = lane & 8, b2 = lane & 4;
+    float m = -INFINITY, l = 0.0f;
+    float acc[G][E];
+    #pragma unroll
+    for (int g = 0; g < G; g++) {
+        #pragma unroll
+        for (int e = 0; e < E; e++) acc[g][e] = 0.0f;
+    }
+
+    #pragma unroll 2
+    for (uint32_t t = begin + warp; t < end; t += SPLITKV_WARPS) {
+        float kf[E], vf[E];
+        splitkv_load_bf16<E>(k_base + (size_t)t * HEAD_DIM, kf);
+        splitkv_load_bf16<E>(v_base + (size_t)t * HEAD_DIM, vf);
+        float dot[G];
+        #pragma unroll
+        for (int g = 0; g < G; g++) {
+            dot[g] = 0.0f;
+            #pragma unroll
+            for (int e = 0; e < E; e++) dot[g] += qr[g][e] * kf[e];
+        }
+        float w4[4];
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            float keep = b4 ? dot[i + 4] : dot[i];
+            float send = b4 ? dot[i] : dot[i + 4];
+            w4[i] = keep + __shfl_xor_sync(0xffffffff, send, 16);
+        }
+        float w2[2];
+        #pragma unroll
+        for (int j = 0; j < 2; j++) {
+            float keep = b3 ? w4[j + 2] : w4[j];
+            float send = b3 ? w4[j] : w4[j + 2];
+            w2[j] = keep + __shfl_xor_sync(0xffffffff, send, 8);
+        }
+        float s = (b2 ? w2[1] : w2[0]) + __shfl_xor_sync(0xffffffff, b2 ? w2[0] : w2[1], 4);
+        s += __shfl_xor_sync(0xffffffff, s, 2);
+        s += __shfl_xor_sync(0xffffffff, s, 1);
+
+        float m_new = fmaxf(m, s);
+        float c = exp2f(m - m_new);
+        float p = exp2f(s - m_new);
+        l = l * c + p;
+        m = m_new;
+        #pragma unroll
+        for (int g = 0; g < G; g++) {
+            float cg = __shfl_sync(0xffffffff, c, g * 4);
+            float pg = __shfl_sync(0xffffffff, p, g * 4);
+            #pragma unroll
+            for (int e = 0; e < E; e++) acc[g][e] = acc[g][e] * cg + pg * vf[e];
+        }
+    }
+
+    __shared__ float s_m[SPLITKV_WARPS][G];
+    __shared__ float s_l[SPLITKV_WARPS][G];
+    __shared__ float s_acc[SPLITKV_WARPS][G][HEAD_DIM];
+    __shared__ bool s_last;
+    if ((lane & 3) == 0) { s_m[warp][lane >> 2] = m; s_l[warp][lane >> 2] = l; }
+    #pragma unroll
+    for (int g = 0; g < G; g++) {
+        #pragma unroll
+        for (int e = 0; e < E; e++) s_acc[warp][g][lane * E + e] = acc[g][e];
+    }
+    __syncthreads();
+
+    float* block_rec = partial + ((size_t)(kv_head * gridDim.y + split) * G) * REC;
+    for (uint32_t idx = tid; idx < group * HEAD_DIM; idx += blockDim.x) {
+        uint32_t g = idx / HEAD_DIM;
+        uint32_t d = idx % HEAD_DIM;
+        float mt = -INFINITY;
+        #pragma unroll
+        for (int w = 0; w < SPLITKV_WARPS; w++) mt = fmaxf(mt, s_m[w][g]);
+        float lt = 0.0f, at = 0.0f;
+        if (mt != -INFINITY) {
+            #pragma unroll
+            for (int w = 0; w < SPLITKV_WARPS; w++) {
+                float f = s_m[w][g] == -INFINITY ? 0.0f : exp2f(s_m[w][g] - mt);
+                lt += s_l[w][g] * f;
+                at += s_acc[w][g][d] * f;
+            }
+        }
+        float* rec = block_rec + g * REC;
+        rec[d] = at;
+        if (d == 0) { rec[HEAD_DIM] = mt; rec[HEAD_DIM + 1] = lt; }
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) s_last = atomicAdd(&counters[kv_head], 1u) == splits - 1;
+    __syncthreads();
+    if (!s_last) return;
+
+    // Merge: stage every split's (m, l) in shared memory once, turn them into
+    // normalized weights, then stream only the acc vectors with loads in flight.
+    __shared__ float s_w[SPLITKV_MAX_SPLITS][G];
+    const float* head_recs = partial + ((size_t)kv_head * gridDim.y * G) * REC;
+    float* s_split_m = &s_acc[0][0][0];
+    float* s_split_l = s_split_m + SPLITKV_MAX_SPLITS * G;
+    for (uint32_t i = tid; i < splits * G; i += blockDim.x) {
+        const float* rec = head_recs + i * REC;
+        s_split_m[i] = __ldcg(rec + HEAD_DIM);
+        s_split_l[i] = __ldcg(rec + HEAD_DIM + 1);
+    }
+    __syncthreads();
+    if (tid < G) {
+        float mt = -INFINITY;
+        for (uint32_t s = 0; s < splits; s++) mt = fmaxf(mt, s_split_m[s * G + tid]);
+        float lt = 0.0f;
+        for (uint32_t s = 0; s < splits; s++) {
+            float ms = s_split_m[s * G + tid];
+            float f = ms == -INFINITY ? 0.0f : exp2f(ms - mt);
+            s_w[s][tid] = f;
+            lt += s_split_l[s * G + tid] * f;
+        }
+        float inv = lt > 0.0f ? 1.0f / lt : 0.0f;
+        for (uint32_t s = 0; s < splits; s++) s_w[s][tid] *= inv;
+    }
+    __syncthreads();
+    for (uint32_t idx = tid; idx < group * HEAD_DIM; idx += blockDim.x) {
+        uint32_t g = idx / HEAD_DIM;
+        uint32_t d = idx % HEAD_DIM;
+        const float* acc_col = head_recs + g * REC + d;
+        float at = 0.0f;
+        #pragma unroll 8
+        for (uint32_t s = 0; s < splits; s++)
+            at += __ldcg(acc_col + (size_t)s * G * REC) * s_w[s][g];
+        out[(kv_head * group + g) * HEAD_DIM + d] = __float2bfloat16(at);
+    }
+    if (tid == 0) counters[kv_head] = 0;
+}
+
 }  // namespace

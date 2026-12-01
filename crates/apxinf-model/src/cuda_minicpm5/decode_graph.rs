@@ -129,6 +129,9 @@ struct DecodeWorkspace {
     up: CudaBuffer,           // [intermediate]
     mlp_hidden: CudaBuffer,   // [intermediate]
     mlp_out: CudaBuffer,      // [hidden]
+    // Split-KV flash partials + completion counters; zero-filled once, the
+    // kernel leaves the counters at zero after every launch.
+    attn_split: CudaBuffer,
     token_buf: HostMappedBuffer, // [1] u32 — zero-copy host-write, device-read
     pos_buf: HostMappedBuffer, // [1] u32
 }
@@ -165,6 +168,13 @@ impl DecodeWorkspace {
             up: f(inter)?,
             mlp_hidden: f(inter)?,
             mlp_out: f(h)?,
+            attn_split: CudaBuffer::alloc_zeros(
+                apxinf_cuda_new::runtime::attention::flash_split_workspace_bytes(
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                ),
+                device_id,
+            )?,
             token_buf: HostMappedBuffer::alloc(4, device_id)?,
             pos_buf: HostMappedBuffer::alloc(4, device_id)?,
         })
@@ -486,14 +496,15 @@ fn decode_forward_capturable(
             )?;
         }
 
-        // Attention. bf16: flash attention decode (1 kernel). fp32: 17-kernel fallback.
+        // Attention. bf16: split-KV flash decode (1 kernel). fp32: 17-kernel fallback.
         if is_bf16 {
-            apxinf_cuda_new::runtime::attention::flash_into(
+            apxinf_cuda_new::runtime::attention::flash_split_into(
                 ctx,
                 &ws.q_rope,
                 cache.k_buffer(i),
                 cache.v_buffer(i),
                 &ws.attn_out,
+                &ws.attn_split,
                 n_heads,
                 n_kv_heads,
                 head_dim,

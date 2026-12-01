@@ -19,8 +19,12 @@ applying `lm_head` to that row. Prefill reuses a grow-to-fit activation
 workspace with packed QKV / gate_up GEMMs and fused SiLU×up. Decode
 (`seq_len == 1`) uses the family CUDA Graph workspace. Packed QKV and `wo`
 activations are padded to 8 rows so cuBLAS uses Ampere tensor GEMM instead of
-`gemvNSP`; RMS / RoPE / residual / lm_head still consume row 0. Set
-`APXINF_NO_GRAPH=1` to replay the same decode kernels eagerly.
+`gemvNSP`; RMS / RoPE / residual / lm_head still consume row 0. Decode
+attention uses `runtime::attention::flash_split_into`: the KV range is split
+across blocks by the device position, and one block serves a whole GQA group,
+so each K/V row is read once per group. Its partials/counters live in the
+zero-initialized decode workspace. Set `APXINF_NO_GRAPH=1` to replay the same
+decode kernels eagerly.
 
 ```sh
 apxinf generate --model /path/to/MiniCPM5-2B --model-name minicpm5 \

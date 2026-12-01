@@ -181,6 +181,25 @@ unsafe extern "C" {
         pos_ptr: *const c_void,
         stream: cudaStream_t,
     ) -> cudaError_t;
+    pub(crate) fn apxinf_attention_fixed_decode_flash_splitkv_workspace_bytes(
+        n_kv_heads: u32,
+        head_dim: u32,
+    ) -> usize;
+    pub(crate) fn apxinf_attention_fixed_decode_flash_splitkv_bf16(
+        q: *const c_void,
+        k_cache: *const c_void,
+        v_cache: *const c_void,
+        out: *mut c_void,
+        workspace: *mut c_void,
+        n_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        bucket_kv_len: u32,
+        max_seq_len: u32,
+        scale: f32,
+        pos_ptr: *const c_void,
+        stream: cudaStream_t,
+    ) -> cudaError_t;
 }
 
 mod fixed_launchers {
