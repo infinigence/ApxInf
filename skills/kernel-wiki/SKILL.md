@@ -13,9 +13,13 @@ and what failed**. Techniques are not advice; they are results with provenance.
 
 The upstream KernelWiki is organised by topic and by architecture, and its description
 named only Blackwell (SM100/B200) and Hopper (SM90/H100). It was installed and explicitly
-named in a task contract, and across three sessions it was **called zero times** — because
-Thor is SM110 and no page said so. The agent did not ignore it; it found nothing usable
-and moved on.
+named in a task contract, and across three sessions it was **called zero times** — the
+agent did not ignore it, it found no page that matched SM110 and moved on.
+
+Naming the chip is necessary but not sufficient: in a controlled re-run on the sibling
+`ncu-report` skill, a Blackwell-only description and an SM110/SM87 description both
+triggered 3/3 when the task handed over an ncu export. What actually blocks use is the
+task framing and whether the CLI can find the skill at all.
 
 So the retrieval key here is the question the agent actually has: *this node is short on
 bandwidth and ncu says the cause is a scoreboard stall — what has worked on this chip?*
