@@ -291,8 +291,9 @@ impl PrefillWorkspace {
             tuned_gemm(ctx, dtype, &norm, qkv_w, &qkv, seq, fused_qkv, hidden)?;
 
             let qkv_t = matrix(&qkv, seq, fused_qkv, dtype)?;
-            let mut q_t = matrix(&q, seq, q_dim, dtype)?;
             let q_3d = if dtype == DType::BF16 {
+                let mut q_t = matrix(&q, seq, q_dim, dtype)?
+                    .reshape(vec![seq, n_heads, head_dim])?;
                 let cache_bytes = n_kv_heads * max_seq * head_dim * elem;
                 let key_cache_view = cache
                     .k_buffer(layer_idx)
@@ -330,8 +331,9 @@ impl PrefillWorkspace {
                         cache_offset: cache_len,
                     },
                 )?;
-                q_t.reshape(vec![seq, n_heads, head_dim])?
+                q_t
             } else {
+                let mut q_t = matrix(&q, seq, q_dim, dtype)?;
                 let mut k_t = matrix(&k, seq, kv_proj, dtype)?;
                 let mut v_t = matrix(&v, seq, kv_proj, dtype)?;
                 ops::rope::rope(
