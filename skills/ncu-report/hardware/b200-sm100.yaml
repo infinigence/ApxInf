@@ -1,0 +1,77 @@
+# NVIDIA B200, sm_100. Kept so the skill can say *why* B200 advice does not
+# transfer, instead of silently returning a nearest-neighbour answer.
+#
+# NOT PROBED for this skill. Metric names here come from the upstream
+# ncu-report-skill reference for sm_100 and from the sm_90 family; treat every
+# entry as a candidate, not a fact. Run `probe --arch sm100` on a B200 and
+# replace the guesses with what it reports, then flip `verified`.
+
+arch: sm100
+chip: gb100
+device_name: NVIDIA B200
+compute_capability: "10.0"
+
+verified: false
+verified_on:
+  board: none
+  date: null
+  ncu: ">=2026.1"
+
+ncu:
+  binary_candidates:
+    - ncu
+    - /usr/local/cuda/bin/ncu
+  requires_sudo: false
+  query_metrics_needs_chip: false
+  # Same reason as Thor: the default replay cache flush hides L2 effects.
+  default_cache_control: none
+
+limits:
+  - what: this profile is unverified
+    consequence: >
+      Run `probe --arch sm100` on the actual B200 before trusting any slot.
+      The skill reports which slots resolved, so an unverified profile fails
+      loudly rather than quietly producing a wrong cause.
+
+metrics:
+  time.duration_ns: gpu__time_duration.sum
+  sm.util_pct: sm__throughput.avg.pct_of_peak_sustained_elapsed
+  l2.util_pct: lts__throughput.avg.pct_of_peak_sustained_elapsed
+  dram.util_pct:
+    - dram__throughput.avg.pct_of_peak_sustained_elapsed
+    - mcc__dram_throughput_op_read.avg.pct_of_peak_sustained_elapsed
+
+  occ.achieved_pct: sm__warps_active.avg.pct_of_peak_sustained_active
+  occ.achieved_warps: sm__warps_active.avg
+  occ.theoretical_pct: sm__maximum_warps_per_active_cycle_pct
+
+  launch.grid_size: launch__grid_size
+  launch.block_size: launch__block_size
+  launch.sm_count: device__attribute_multiprocessor_count
+  launch.waves_per_sm: launch__waves_per_multiprocessor
+  regs.per_thread: launch__registers_per_thread
+  smem.bytes_per_block: launch__shared_mem_per_block
+
+  l1.sectors_global_ld: l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum
+  l1.requests_global_ld: l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum
+  smem.bank_conflicts: l1tex__data_bank_conflicts_pipe_lsu_mem_shared.sum
+  smem.wavefronts: l1tex__data_pipe_lsu_wavefronts_mem_shared.sum
+
+  stall.long_scoreboard: smsp__average_warps_issue_stalled_long_scoreboard_per_issue_active.ratio
+  stall.short_scoreboard: smsp__average_warps_issue_stalled_short_scoreboard_per_issue_active.ratio
+  stall.mio_throttle: smsp__average_warps_issue_stalled_mio_throttle_per_issue_active.ratio
+  stall.lg_throttle: smsp__average_warps_issue_stalled_lg_throttle_per_issue_active.ratio
+  stall.math_pipe_throttle: smsp__average_warps_issue_stalled_math_pipe_throttle_per_issue_active.ratio
+  stall.not_selected: smsp__average_warps_issue_stalled_not_selected_per_issue_active.ratio
+  stall.wait: smsp__average_warps_issue_stalled_wait_per_issue_active.ratio
+  stall.barrier: smsp__average_warps_issue_stalled_barrier_per_issue_active.ratio
+  stall.drain: smsp__average_warps_issue_stalled_drain_per_issue_active.ratio
+  stall.misc: smsp__average_warps_issue_stalled_misc_per_issue_active.ratio
+  stall.no_instruction: smsp__average_warps_issue_stalled_no_instruction_per_issue_active.ratio
+  stall.sleeping: smsp__average_warps_issue_stalled_sleeping_per_issue_active.ratio
+  stall.dispatch_stall: smsp__average_warps_issue_stalled_dispatch_stall_per_issue_active.ratio
+  stall.membar: smsp__average_warps_issue_stalled_membar_per_issue_active.ratio
+  stall.branch_resolving: smsp__average_warps_issue_stalled_branch_resolving_per_issue_active.ratio
+  stall.tex_throttle: smsp__average_warps_issue_stalled_tex_throttle_per_issue_active.ratio
+  stall.selected: smsp__average_warps_issue_stalled_selected_per_issue_active.ratio
+  stall.imc_miss: smsp__average_warps_issue_stalled_imc_miss_per_issue_active.ratio
