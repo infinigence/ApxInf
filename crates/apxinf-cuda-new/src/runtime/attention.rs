@@ -353,14 +353,8 @@ fn bf16_fa2_prefill_kv(
         kv_offset,
     )?;
     Ok((
-        gather_k
-            .clone()
-            .into_tensor(shape.clone(), DType::BF16)
-            .map_err(Error::Cuda)?,
-        gather_v
-            .clone()
-            .into_tensor(shape, DType::BF16)
-            .map_err(Error::Cuda)?,
+        gather_k.clone().into_tensor(shape.clone(), DType::BF16),
+        gather_v.clone().into_tensor(shape, DType::BF16),
     ))
 }
 
