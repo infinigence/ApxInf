@@ -43,45 +43,60 @@ encoder weight rows at load time). CPU-reference parity tests live in
 
 ## Parity
 
-The port is validated against an fp32 oracle (the X-VLA reference
-implementation) on four recorded observation cases, stage by stage:
+Validated stage by stage against the checkpoint's own reference implementation
+(`modeling_xvla.py`, shipped inside `X-VLA-Libero`) running fp32 on CUDA. Both
+sides see the same raw frames, instruction, proprioception and initial noise, so
+the only difference is the implementation. `scripts/xvla_reference_parity.py`
+runs the comparison end to end; `scripts/xvla_oracle_dump.py` writes the stage
+dumps that the `#[ignore]`d GPU harnesses read.
 
-| Stage | Tolerance | Observed |
-|---|---|---|
-| Vision tower (BF16 vs fp32) | max-abs 0.06, cosine > 0.9999 | max-abs 0.053-0.065, cosine ≈ 0.99994 |
-| Language/VLM features | max-abs 0.3, cosine > 0.9999 | max-abs 0.265, cosine 0.99995 |
-| Action head, 10 denoise steps | max-abs 0.01 | max-abs ≤ 0.0041, cosine ≥ 0.99999 |
-| End-to-end pipeline | max-abs 0.01 | max-abs ≤ 0.0038, cosine ≥ 0.99999 |
-| Runtime with CUDA graphs | max-abs 0.02 | max-abs ≤ 0.0038, cosine ≥ 0.99999 |
+| Stage | Tolerance | Measured | |
+|---|---|---|---|
+| Vision tower (BF16 vs fp32) | max-abs 0.06, cosine > 0.9999 | max-abs 0.0488, cosine 0.99994 | pass |
+| Language/VLM features | max-abs 0.3, cosine > 0.9999 | max-abs 0.2085, cosine 0.99994 | pass |
+| Auxiliary view stream | max-abs 0.02 | max-abs 0.0084, cosine 0.999999 | pass |
+| Runtime with CUDA graphs | max-abs 0.02 | max-abs 0.0131, cosine 0.99991 | pass |
+| End-to-end pipeline (strict) | max-abs 0.01 | max-abs 0.0131, cosine 0.99991 | misses by 0.003 |
+| Raw flow steps (before postprocess) | max-abs 0.01 | max-abs ~0.20, cosine 0.99999 | see below |
 
-One vision case needs `XVLA_VISION_TOL=0.07` (max-abs 0.0646 against the 0.06
-default; cosine is unchanged at 0.99994 — the BF16 storage floor scales with
-the activation scale of the case).
+Measured on Jetson Thor (sm_110, CUDA 13.2), one observation case, two views.
+
+The bottom two rows are precision floors, not defects, and cosine is the honest
+signal for them:
+
+- The raw-flow error sits entirely in the two gripper logits, which the ee6d
+  action space stores unnormalized at magnitude ≈22.7. One BF16 rounding step at
+  that magnitude is 0.125, so ≈0.20 is about 1.6 ulps; every other column is
+  within 0.013. The postprocess applies a sigmoid to exactly those columns, which
+  is why the returned action differs there by ~1e-10.
+- The strict 0.01 end-to-end gate dates from the legacy runtime. The action head
+  contributes ~0.013 on its own even when fed the reference's own VLM features,
+  so the residual is BF16 accumulation over 24 blocks rather than the vision
+  tower, which clears its own gate at 0.0488 of 0.06.
 
 The harnesses are `#[ignore]`d GPU tests driven by `XVLA_VISION_CASE`,
-`XVLA_VLM_CASE`, `XVLA_ACTION_CASE`, `XVLA_RUNTIME_CASE` and
-`XVLA_CKPT_DIR` (defaults to `~/refs/checkpoints/X-VLA-Libero`). They need the
-oracle dumps; the generator for those is not part of this repository.
+`XVLA_VLM_CASE`, `XVLA_ACTION_CASE`, `XVLA_RUNTIME_CASE` and `XVLA_CKPT_DIR`
+(defaults to `~/refs/checkpoints/X-VLA-Libero`).
 
 ## Measurements
 
-> These numbers were taken against the removed legacy CUDA runtime. The port now
-> runs on `apxinf-cuda-new`; the timings below have **not** been re-measured and
-> the parity table above has **not** been re-run. Treat both as the baseline to
-> reproduce, not as a property of the current code.
+Jetson Thor (sm_110, CUDA 13.2), batch 1, two views 224x224, `X-VLA-Libero`,
+`python scripts/bench_xvla.py --warmup 10 --samples 30 --runs 3`:
 
-RTX 4090 (sm_89, CUDA 12.8), batch 1, two views 224x224, `X-VLA-Libero`:
+- Steady-state (CUDA-graph replay) P50 **107.03 ms** (9.3 Hz); P95 107.4 ms;
+  30 samples after 10 warm-ups, 3 runs: 107.01 / 107.03 / 107.23 ms
+- Cold first inference (eager warm-up and three graph captures): 968 ms; model
+  load 6.0 s
 
-- Steady-state (CUDA-graph replay) P50 **39.95 ms** (25.0 Hz); P95 40.06 ms;
-  30 samples after 10 warm-ups, 3 runs: 39.92 / 39.95 / 39.95 ms
-- Cold first inference (eager warm-up + graph capture): 482 ms; model load
-  7.4 s
+The 39.95 ms P50 and 482 ms cold figures previously recorded here were measured
+on the removed legacy CUDA runtime on an RTX 4090 and are not comparable to the
+numbers above.
 
-Reproduce with `python scripts/bench_xvla.py --model-dir <path>`. The Python
-surface always selects `PreferGraph`; the ten-step flow loop, the language stack
-and the vision tower are each captured once per `(views, domain)` pair, with the
-fixed world refreshed before every replay. The eager preflight before capture is
-`ops::prepare_with_session`, not a separate `ExecutionPolicy`.
+The Python surface always selects `PreferGraph`. Each stage — vision tower,
+language stack and the ten-step flow loop — is prepared and captured against its
+own `ExecutionSession`, so a replay is three graph launches. The fixed device
+buffers are refreshed before every replay, and nothing allocates or copies from
+the host inside a capture.
 
 ## Limits
 
