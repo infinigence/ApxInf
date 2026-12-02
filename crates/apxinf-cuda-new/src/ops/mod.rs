@@ -41,6 +41,7 @@ pub use attention::{
     segmented_attention, AttentionArgs, AttentionInput, AttentionMask, AttentionNumerics,
     AttentionPolicy, KvCacheAttentionArgs, KvCacheDecodeMeta, SegmentedAttentionArgs,
 };
+pub use cache::{l2_prefetch_prefix, l2_warm, l2_warm_join};
 pub use cache::core::{append as cache_append, concat_rows, copy_tensor, reserve_prefix};
 pub use conv1d::{conv1d, Conv1dAccumulation, Conv1dArgs, Conv1dSemantic};
 pub use elementwise::add_into;

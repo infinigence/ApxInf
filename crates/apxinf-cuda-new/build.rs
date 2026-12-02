@@ -445,6 +445,7 @@ fn main() {
         "rope/launch.cu",
         "gather/launch.cu",
         "quantization/launch.cu",
+        "cache/l2_warm.cu",
         "volume.cu",
         "conv3d.cu",
         "recurrence.cu",
@@ -585,6 +586,7 @@ fn main() {
         fa2_sources.extend(
             [
                 "fa2_fwd_hdim96_f16.cu",
+                "fa2_fwd_hdim64_bf16.cu",
                 "fa2_fwd_hdim96_bf16.cu",
                 "fa2_fwd_hdim128_extra.cu",
                 "fa2_fwd_hdim256_extra.cu",

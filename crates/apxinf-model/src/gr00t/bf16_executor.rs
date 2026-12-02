@@ -21,6 +21,7 @@ impl Gr00tPrecisionExecution for Gr00tBf16Execution {
     type FusedQkv = Gr00tBf16LinearWeights;
     type Backbone = Gr00tBf16LinearWeights;
 
+    const USE_DIT_WINDOW_L2_PREFETCH: bool = true;
     const USE_BIAS_RESIDUAL_ADAPTIVE_LAYER_NORM: bool = true;
     const USE_BIAS_RESIDUAL_LAYER_NORM: bool = true;
     const NAME: &'static str = "bf16";

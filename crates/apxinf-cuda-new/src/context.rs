@@ -63,9 +63,32 @@ fn format_cublas_version(version: i32) -> Result<String, String> {
     Ok(format_version(major, minor, patch))
 }
 
+/// Side stream for L2 warming, forked from and joined back to the compute
+/// stream with events (see `ops::l2_warm`).
+pub(crate) struct WarmStream {
+    pub(crate) stream: CudaStream,
+    pub(crate) fork: ffi::cudaEvent_t,
+    pub(crate) join: ffi::cudaEvent_t,
+    pub(crate) sink: crate::CudaBuffer,
+    pub(crate) pending: std::sync::atomic::AtomicBool,
+}
+
+unsafe impl Send for WarmStream {}
+unsafe impl Sync for WarmStream {}
+
+impl Drop for WarmStream {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = ffi::cudaEventDestroy(self.fork);
+            let _ = ffi::cudaEventDestroy(self.join);
+        }
+    }
+}
+
 pub struct CudaContext {
     device_id: usize,
     stream: Arc<CudaStream>,
+    warm: std::sync::OnceLock<WarmStream>,
     runtime: crate::ffi::abi::types::Runtime,
     caps: CudaDeviceCaps,
     cublas: crate::cublas::CublasHandle,
@@ -132,6 +155,7 @@ impl CudaContext {
         Ok(Self {
             device_id,
             stream,
+            warm: std::sync::OnceLock::new(),
             runtime,
             caps,
             library_versions,
@@ -175,6 +199,42 @@ impl CudaContext {
     pub fn caps(&self) -> &CudaDeviceCaps {
         &self.caps
     }
+    /// The L2-warming side stream, created on first use (never inside a
+    /// capture: the first `ops::l2_warm` runs during eager preparation).
+    pub(crate) fn warm_stream(&self) -> Result<&WarmStream, String> {
+        if let Some(warm) = self.warm.get() {
+            return Ok(warm);
+        }
+        let stream = CudaStream::new_on(self.device_id)?;
+        let mut fork = std::ptr::null_mut();
+        let mut join = std::ptr::null_mut();
+        unsafe {
+            ffi::check_cuda(ffi::cudaEventCreateWithFlags(&mut fork, 0x02))?;
+            if let Err(error) = ffi::check_cuda(ffi::cudaEventCreateWithFlags(&mut join, 0x02)) {
+                let _ = ffi::cudaEventDestroy(fork);
+                return Err(error);
+            }
+        }
+        let sink = match crate::CudaBuffer::alloc(16, self.device_id) {
+            Ok(sink) => sink,
+            Err(error) => {
+                unsafe {
+                    let _ = ffi::cudaEventDestroy(fork);
+                    let _ = ffi::cudaEventDestroy(join);
+                }
+                return Err(error);
+            }
+        };
+        let _ = self.warm.set(WarmStream {
+            stream,
+            fork,
+            join,
+            sink,
+            pending: std::sync::atomic::AtomicBool::new(false),
+        });
+        Ok(self.warm.get().expect("warm stream was just set"))
+    }
+
     pub(crate) fn shared_stream(&self) -> Arc<CudaStream> {
         Arc::clone(&self.stream)
     }

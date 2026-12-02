@@ -293,6 +293,12 @@ Minimum release gates are:
 - INT8: cosine similarity at least `0.995`, relative L2 at most `0.10`.
 - Every output must be finite and have the exact expected shape.
 
+On Jetson Thor, BF16 uses the standard RMSNorm reduction order by default.
+To reproduce the experimental four-accumulator reduction, set
+`APXINF_GR00T_BF16_INTERLEAVED_RMS=1` before starting the process. It applies
+to plain 2048-wide GR00T BF16 norms with at least 16 rows. Changing the
+FP32 summation order can change the resulting actions.
+
 One-view constructed inputs are used for performance; they are never used
 for LIBERO closed-loop task evaluation. The
 two-view release campaign uses 10 episodes for each of the 10 LIBERO-10 tasks
