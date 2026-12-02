@@ -20,6 +20,12 @@ def _numpy(value, dtype):
 def _load_processor(model_dir, processor_assets):
     from rldx.model.core.processing_rldx import RLDXProcessor
 
+    class PackedImageProcessor(RLDXProcessor):
+        def _apply_vlm_processing(self, images, language):
+            packed = [np.ascontiguousarray(image.transpose(1, 2, 0)).transpose(2, 0, 1)
+                      for image in images]
+            return super()._apply_vlm_processing(packed, language)
+
     if processor_assets is None:
         raise ValueError("RLDX requires processor_assets pointing to local RLDX-1-VLM processor/tokenizer assets")
     config = json.loads((model_dir / "processor_config.json").read_text())["processor_kwargs"]
@@ -29,7 +35,7 @@ def _load_processor(model_dir, processor_assets):
         config["embodiment_id_mapping"] = json.loads(mapping.read_text())
     config["model_name"] = str(Path(processor_assets).resolve())
     config["transformers_loading_kwargs"] = {"local_files_only": True}
-    processor = RLDXProcessor(**config)
+    processor = PackedImageProcessor(**config)
     processor.eval()
     return processor
 

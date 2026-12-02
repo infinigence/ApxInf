@@ -188,7 +188,7 @@ impl Bf16Blocks<'_> {
     }
 
     pub fn swiglu(&self, gate: &Tensor, up: &Tensor) -> Result<Tensor> {
-        self.mul(&self.activation(gate, ops::PointwiseActivation::Silu)?, up)
+        ops::pointwise::silu_mul(self.context, gate, up)
     }
 
     pub fn swish(&self, input: &Tensor) -> Result<Tensor> {
@@ -276,9 +276,7 @@ pub struct VisionProfile {
     patch_indices: ops::elementwise::PreparedRowIndices,
     positions: Tensor,
     zero_qkv_bias: Tensor,
-    identity_rotation: CudaBuffer,
-    pair_cos: Tensor,
-    pair_sin: Tensor,
+    rotation: CudaBuffer,
 }
 
 impl VisionProfile {
@@ -385,24 +383,15 @@ impl VisionProfile {
                 coefficients.extend([round(argument.cos()), round(argument.sin())]);
             }
         }
-        let identity_bytes = [1.0_f32, 0.0_f32]
-            .repeat(3072 * 36)
+        let rotation_bytes = coefficients
             .iter()
             .flat_map(|value| value.to_ne_bytes())
             .collect::<Vec<_>>();
-        let identity_rotation =
-            CudaBuffer::alloc(identity_bytes.len(), context.device_id()).map_err(Error::Cuda)?;
-        identity_rotation
-            .copy_from_host(&identity_bytes)
+        let rotation =
+            CudaBuffer::alloc(rotation_bytes.len(), context.device_id()).map_err(Error::Cuda)?;
+        rotation
+            .copy_from_host(&rotation_bytes)
             .map_err(Error::Cuda)?;
-        let cos = coefficients
-            .chunks_exact(2)
-            .flat_map(|pair| [pair[0]; 2])
-            .collect::<Vec<_>>();
-        let sin = coefficients
-            .chunks_exact(2)
-            .flat_map(|pair| [pair[1]; 2])
-            .collect::<Vec<_>>();
         Ok(Self {
             patch_indices: ops::elementwise::prepare_row_indices(
                 context,
@@ -423,15 +412,7 @@ impl VisionProfile {
                 &Tensor::from_bf16(vec![3456], &vec![bf16::ZERO; 3456])?,
                 context.device_id(),
             )?,
-            identity_rotation,
-            pair_cos: transfers::to_cuda(
-                &Tensor::from_f32(vec![3072, 72], &cos)?,
-                context.device_id(),
-            )?,
-            pair_sin: transfers::to_cuda(
-                &Tensor::from_f32(vec![3072, 72], &sin)?,
-                context.device_id(),
-            )?,
+            rotation,
         })
     }
 
@@ -461,24 +442,9 @@ impl VisionProfile {
                 v: &mut value,
                 heads: 16,
                 head_dim: 72,
-                rotation: ops::rope::VisionRotation::Table(&self.identity_rotation),
+                rotation: ops::rope::VisionRotation::Table(&self.rotation),
             },
         )?;
-        let rotate = |input: &Tensor| -> Result<Tensor> {
-            let input = input.reshape(vec![1, 3072, 16, 72])?;
-            let output = blocks.output(vec![1, 3072, 16, 72], DType::BF16)?;
-            ops::rope::apply_half_split_table_bf16(
-                blocks.context,
-                &input,
-                &self.pair_cos,
-                &self.pair_sin,
-                &output,
-                false,
-            )?;
-            output.reshape(vec![3072, 16, 72])
-        };
-        let query = rotate(&query)?;
-        let key = rotate(&key)?;
         let shape = vec![12, 256, 16, 72];
         let query = query.reshape(shape.clone())?;
         let key = key.reshape(shape.clone())?;
