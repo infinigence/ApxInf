@@ -48,6 +48,12 @@ pub(in crate::pi05) fn concat_host_2d(tensors: &[&Tensor]) -> Result<Tensor> {
     Tensor::from_f32(vec![rows, total_cols], &output)
 }
 
+/// Bytes of a BF16 value in native endianness — identical to what
+/// `bytemuck::cast_slice` produces for `&[bf16]` storage.
+fn bf16_native_bytes(value: half::bf16) -> [u8; 2] {
+    value.to_bits().to_ne_bytes()
+}
+
 /// Preserve native BF16 host storage instead of expanding it through F32.
 /// Other floating inputs retain the same elementwise BF16 rounding.
 pub(super) fn to_bf16_host(tensor: &Tensor) -> Result<Cow<'_, Tensor>> {
@@ -63,27 +69,32 @@ pub(super) fn to_bf16_host(tensor: &Tensor) -> Result<Cow<'_, Tensor>> {
             "cannot convert scale-less E4M3 data to BF16".into(),
         ));
     }
-    let values = match tensor.dtype() {
+    let bytes = match tensor.dtype() {
         DType::F32 => tensor
             .as_f32()?
             .iter()
             .copied()
             .map(half::bf16::from_f32)
-            .collect::<Vec<_>>(),
+            .flat_map(bf16_native_bytes)
+            .collect::<Vec<u8>>(),
         DType::F16 => tensor
             .as_f16()?
             .iter()
             .map(|value| half::bf16::from_f32(value.to_f32()))
-            .collect::<Vec<_>>(),
+            .flat_map(bf16_native_bytes)
+            .collect::<Vec<u8>>(),
         _ => tensor
             .to_f32_vec()?
             .into_iter()
             .map(half::bf16::from_f32)
-            .collect::<Vec<_>>(),
+            .flat_map(bf16_native_bytes)
+            .collect::<Vec<u8>>(),
     };
-    Ok(Cow::Owned(Tensor::from_bf16(
-        tensor.shape().dims().to_vec(),
-        &values,
+    Ok(Cow::Owned(Tensor::from_raw(
+        tensor.shape().dims().to_vec().into(),
+        DType::BF16,
+        Device::Cpu,
+        bytes,
     )?))
 }
 
