@@ -11,6 +11,11 @@ template <class T>
 __device__ float to_float(T value);
 
 template <>
+__device__ inline float to_float(float value) {
+  return value;
+}
+
+template <>
 __device__ inline float to_float(__half value) {
   return __half2float(value);
 }
@@ -22,6 +27,11 @@ __device__ inline float to_float(__nv_bfloat16 value) {
 
 template <class T>
 __device__ T from_float(float value);
+
+template <>
+__device__ inline float from_float(float value) {
+  return value;
+}
 
 template <>
 __device__ inline __half from_float(float value) {
@@ -37,6 +47,93 @@ __device__ __forceinline__ float warp_sum(float value) {
   for (int offset = 16; offset > 0; offset >>= 1)
     value += __shfl_down_sync(0xffffffff, value, offset);
   return value;
+}
+
+template <class T>
+__global__ void staged_rms_norm(const T* input, const T* weight, T* output,
+                                int rows, int cols, float eps) {
+  const int lane = threadIdx.x % 32;
+  const int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  if (row >= rows) return;
+  const int64_t base = static_cast<int64_t>(row) * cols;
+  float partial[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  for (int column = lane * 4; column < cols; column += 128) {
+    #pragma unroll
+    for (int element = 0; element < 4; ++element) {
+      if (column + element < cols) {
+        const float value = to_float(input[base + column + element]);
+        partial[element] = __fadd_rn(partial[element], __fmul_rn(value, value));
+      }
+    }
+  }
+  float sum = __fadd_rn(__fadd_rn(__fadd_rn(partial[0], partial[1]), partial[2]), partial[3]);
+  for (int offset = 16; offset > 0; offset >>= 1)
+    sum = __fadd_rn(sum, __shfl_down_sync(0xffffffff, sum, offset));
+  sum = __shfl_sync(0xffffffff, sum, 0);
+  const float inverse_rms = rsqrtf(__fadd_rn(__fmul_rn(sum, 1.0f / cols), eps));
+  for (int column = lane; column < cols; column += 32) {
+    const T normalized = from_float<T>(__fmul_rn(to_float(input[base + column]), inverse_rms));
+    output[base + column] = from_float<T>(__fmul_rn(to_float(normalized), to_float(weight[column])));
+  }
+}
+
+struct LayerMoments {
+  float mean;
+  float variance_sum;
+  float count;
+};
+
+__device__ LayerMoments merge_layer_moments(LayerMoments upper, LayerMoments lower) {
+  const float count = lower.count + upper.count;
+  if (count == 0.0f) return {0.0f, 0.0f, 0.0f};
+  const float reciprocal = 1.0f / count;
+  const float lower_fraction = lower.count * reciprocal;
+  const float upper_fraction = upper.count * reciprocal;
+  const float delta = upper.mean - lower.mean;
+  return {lower_fraction * lower.mean + upper_fraction * upper.mean,
+          lower.variance_sum + upper.variance_sum + delta * delta * lower.count * upper_fraction,
+          count};
+}
+
+template <class T>
+__global__ void stable_layer_norm(const T* input, const T* weight, const T* bias,
+                                  T* output, int rows, int cols, float eps) {
+  __shared__ LayerMoments shared[8];
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  const int lane = threadIdx.x % 32;
+  const int warp = threadIdx.x / 32;
+  const int64_t base = static_cast<int64_t>(row) * cols;
+  LayerMoments moments{0.0f, 0.0f, 0.0f};
+  for (int vector = threadIdx.x; vector < cols / 4; vector += blockDim.x) {
+    #pragma unroll
+    for (int element = 0; element < 4; ++element) {
+      const float value = to_float(input[base + vector * 4 + element]);
+      const float delta = value - moments.mean;
+      const float count = moments.count + 1.0f;
+      const float mean = moments.mean + delta * (1.0f / count);
+      moments = {mean, moments.variance_sum + delta * (value - mean), count};
+    }
+  }
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    LayerMoments other{__shfl_down_sync(0xffffffff, moments.mean, offset),
+                       __shfl_down_sync(0xffffffff, moments.variance_sum, offset),
+                       __shfl_down_sync(0xffffffff, moments.count, offset)};
+    moments = merge_layer_moments(moments, other);
+  }
+  if (lane == 0) shared[warp] = moments;
+  __syncthreads();
+  for (int offset = blockDim.x / 64; offset > 0; offset >>= 1) {
+    if (lane == 0 && warp < offset)
+      shared[warp] = merge_layer_moments(shared[warp], shared[warp + offset]);
+    __syncthreads();
+  }
+  const float mean = shared[0].mean;
+  const float inverse_std = rsqrtf(shared[0].variance_sum / cols + eps);
+  for (int column = threadIdx.x; column < cols; column += blockDim.x) {
+    const float normalized = inverse_std * (to_float(input[base + column]) - mean);
+    output[base + column] = from_float<T>(to_float(weight[column]) * normalized + to_float(bias[column]));
+  }
 }
 
 // One block per row; `scratch` must hold blockDim.x / 32 floats. The final

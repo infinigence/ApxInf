@@ -49,6 +49,7 @@ from .impls import (
     QwenDrivePolicy,
     SmolVlaPolicy,
     WallossPolicy,
+    RldxPolicy,
     XvlaPolicy,
 )
 
@@ -73,5 +74,6 @@ __all__ = [
     "QwenDrivePolicy",
     "SmolVlaPolicy",
     "WallossPolicy",
+    "RldxPolicy",
     "XvlaPolicy",
 ]

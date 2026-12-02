@@ -12,6 +12,12 @@
 
 namespace apxinf::cuda_new::cutlass_ops {
 
+int fa2_bf16_unfused(const void* query, const void* key, const void* value,
+                     void* output, void* softmax_lse, int batch,
+                     int query_tokens, int key_tokens, int query_heads,
+                     int kv_heads, int head_dim, float scale, bool causal,
+                     cudaStream_t stream);
+
 int fa2_bf16_decode_splitkv(const void* q, const void* k, const void* v,
                            void* output, void* workspace, int key_tokens,
                            float softmax_scale, cudaStream_t stream);
@@ -353,6 +359,15 @@ cudaError_t launch_fa2(Execution& execution) {
   const auto& spec = execution.spec;
   const auto& bindings = execution.bindings;
   const auto stream = static_cast<cudaStream_t>(bindings.stream);
+  if (spec.numerics == APXINF_ATTENTION_NUMERICS_UNFUSED_SOFTMAX) {
+    return static_cast<cudaError_t>(apxinf::cuda_new::cutlass_ops::fa2_bf16_unfused(
+        bindings.query, bindings.key, bindings.value, bindings.output,
+        state->softmax_lse, static_cast<int>(spec.batch),
+        static_cast<int>(spec.query_tokens), static_cast<int>(spec.key_tokens),
+        static_cast<int>(spec.query_heads), static_cast<int>(spec.kv_heads),
+        static_cast<int>(spec.head_dim), bindings.scale,
+        spec.mask == APXINF_ATTENTION_MASK_CAUSAL, stream));
+  }
   if (state->splitkv) {
     return static_cast<cudaError_t>(
         apxinf::cuda_new::cutlass_ops::fa2_bf16_decode_splitkv(
