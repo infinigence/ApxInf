@@ -491,8 +491,9 @@ cudaError_t launch_split_head_major_cache(const apxinf_rope_spec_t& spec,
   auto stream = static_cast<cudaStream_t>(bindings.stream);
   const uint32_t tokens = static_cast<uint32_t>(spec.tokens);
   const uint32_t capacity = static_cast<uint32_t>(spec.cache_capacity);
-  dim3 grid((spec.head_dim + kDecodeThreads - 1) / kDecodeThreads,
-            spec.q_heads + 2 * spec.kv_heads, tokens);
+  // tokens on X (2^31-1); heads on Y; dim tiles on Z — avoids 65535 Y/Z cap.
+  dim3 grid(tokens, spec.q_heads + 2 * spec.kv_heads,
+            (spec.head_dim + kDecodeThreads - 1) / kDecodeThreads);
   dim3 block(kDecodeThreads, 1, 1);
   split_qkv_rope_head_major_cache_bf16_kernel<<<grid, block, 0, stream>>>(
       static_cast<const __nv_bfloat16*>(bindings.qkv),
