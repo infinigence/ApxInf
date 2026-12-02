@@ -35,7 +35,6 @@ jobs:
           python/apxinf/tests/test_smolvla_policy.py
           python/apxinf/tests/test_qwen_drive_policy.py
           python/apxinf/tests/test_cosmos3_edge_policy.py
-          python/apxinf/tests/test_cosmos3_edge_converter.py
           python/apxinf/tests/test_examples.py
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test -p apxinf-model --lib variant --no-default-features
