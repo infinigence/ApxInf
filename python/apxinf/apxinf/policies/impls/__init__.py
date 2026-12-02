@@ -29,6 +29,7 @@ from .qwen_drive import QwenDrivePolicy
 from .smolvla import SmolVlaPolicy
 from .walloss import WallossPolicy
 from .rldx import RldxPolicy
+from .xvla import XvlaPolicy
 
 __all__ = [
     "CosmosPolicy",
@@ -40,4 +41,5 @@ __all__ = [
     "SmolVlaPolicy",
     "WallossPolicy",
     "RldxPolicy",
+    "XvlaPolicy",
 ]

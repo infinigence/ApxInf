@@ -436,6 +436,7 @@ fn main() {
         "preprocess/ops.cpp",
         "gdn/execution.cpp",
         "sampling/argmax.cpp",
+        "conv/ops.cpp",
         "sampling/suppress_bf16.cu",
         "sampling/launch.cu",
         "sampling/exponential_race.cu",
@@ -469,6 +470,7 @@ fn main() {
     generic_sources.push(native.join("kernels/custom/sampling_argmax.cu"));
     generic_sources.push(native.join("adapters/conv1d/launch.cu"));
     generic_sources.push(native.join("adapters/relative_attention/launch.cu"));
+    generic_sources.push(native.join("kernels/custom/conv_ops.cu"));
     generic_sources.push(native.join("tests/framework_backend.cu"));
     let cutlass_root = native.join("kernels/cutlass");
     let fa2_root = native.join("kernels/fa2");

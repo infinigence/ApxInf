@@ -50,6 +50,7 @@ from .impls import (
     SmolVlaPolicy,
     WallossPolicy,
     RldxPolicy,
+    XvlaPolicy,
 )
 
 __all__ = [
@@ -74,4 +75,5 @@ __all__ = [
     "SmolVlaPolicy",
     "WallossPolicy",
     "RldxPolicy",
+    "XvlaPolicy",
 ]
