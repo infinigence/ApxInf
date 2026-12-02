@@ -10,9 +10,14 @@ use apxinf_core::{DType, Error, KvCache, Result, Shape, Tensor};
 
 use apxinf_cuda_new::{
     ops, CudaBuffer, CudaContext, CudaKvCache as CudaKVCache, CudaNewBackend as CudaBackend,
+    ExecutionSession,
 };
 
 use super::decode_graph::{DecodeGraphConfig, DecodeGraphWeights};
+
+/// Native FA2 softmax LSE scratch is pooled per execution session (see
+/// `ProviderWorkspace`); activations stay in `PrefillWorkspace` buffers.
+const PREFILL_ATTN_SESSION_ARENA: usize = 4 * 1024 * 1024;
 
 pub struct PrefillWorkspace {
     cfg: DecodeGraphConfig,
@@ -31,6 +36,11 @@ pub struct PrefillWorkspace {
     mlp_out: Option<CudaBuffer>,
     logits: Option<CudaBuffer>,
     logits_full: Option<CudaBuffer>,
+    attn_out: Option<CudaBuffer>,
+    gather_k: Option<CudaBuffer>,
+    gather_v: Option<CudaBuffer>,
+    attn_session: Option<ExecutionSession>,
+    attn_session_key: Option<(usize, usize, u32)>,
 }
 
 impl PrefillWorkspace {
@@ -52,6 +62,11 @@ impl PrefillWorkspace {
             mlp_out: None,
             logits: None,
             logits_full: None,
+            attn_out: None,
+            gather_k: None,
+            gather_v: None,
+            attn_session: None,
+            attn_session_key: None,
         }
     }
 
@@ -129,7 +144,24 @@ impl PrefillWorkspace {
             self.mlp_hidden = Some(f(cap * inter)?);
             self.mlp_out = Some(f(cap * hidden)?);
             self.logits = Some(f(cfg.vocab_size)?);
+            let attn_elems = cap * q_dim;
+            let gather_elems = cfg.max_seq_len * kv;
+            self.attn_out = Some(f(attn_elems)?);
+            if self
+                .gather_k
+                .as_ref()
+                .map(CudaBuffer::len)
+                .unwrap_or(0)
+                < gather_elems * elem
+            {
+                self.gather_k = Some(f(gather_elems)?);
+                self.gather_v = Some(f(gather_elems)?);
+            }
             self.cap = cap;
+        }
+        if self.attn_session.is_none() {
+            self.attn_session =
+                Some(ExecutionSession::with_capacity(PREFILL_ATTN_SESSION_ARENA, device_id)?);
         }
         if full_logits {
             let need = cap * cfg.vocab_size * elem;
@@ -156,6 +188,40 @@ impl PrefillWorkspace {
         }
         let ctx = backend.context();
         self.ensure(ctx.device_id(), seq, false)?;
+        let cache_len_preview = kv.seq_len();
+        let kv_len_preview = cache_len_preview + seq;
+        let session_key = (seq, kv_len_preview, start_pos);
+        let session = self.attn_session.as_ref().expect("prefill attn session");
+        let run = || {
+            self.run_layers_inner(
+                backend,
+                weights,
+                kv,
+                token_ids,
+                start_pos,
+                &mut hidden_hook,
+            )
+        };
+        if self.attn_session_key == Some(session_key) {
+            ops::with_session(session, run)
+        } else {
+            let out = ops::prepare_with_session(session, run)?;
+            self.attn_session_key = Some(session_key);
+            Ok(out)
+        }
+    }
+
+    fn run_layers_inner(
+        &mut self,
+        backend: &CudaBackend,
+        weights: &DecodeGraphWeights<'_>,
+        kv: &mut dyn KvCache,
+        token_ids: &[u32],
+        start_pos: u32,
+        hidden_hook: &mut Option<&mut dyn FnMut(usize, &Tensor) -> Result<()>>,
+    ) -> Result<usize> {
+        let seq = token_ids.len();
+        let ctx = backend.context();
         let cfg = self.cfg;
         let dtype = cfg.dtype;
         let elem = dtype.size_in_bytes();
@@ -218,66 +284,150 @@ impl PrefillWorkspace {
 
             let qkv_t = matrix(&qkv, seq, fused_qkv, dtype)?;
             let mut q_t = matrix(&q, seq, q_dim, dtype)?;
-            let mut k_t = matrix(&k, seq, kv_proj, dtype)?;
-            let mut v_t = matrix(&v, seq, kv_proj, dtype)?;
-            ops::rope::rope(
-                ctx,
-                ops::RopeArgs {
-                    semantic: ops::RopeSemantic::SplitQkvRope,
-                    qkv: &qkv_t,
-                    bias: None,
-                    q: &mut q_t,
-                    k: &mut k_t,
-                    v: &mut v_t,
-                    q_heads: n_heads,
-                    kv_heads: n_kv_heads,
+            let q_3d = if dtype == DType::BF16 {
+                let cache_bytes = n_kv_heads * max_seq * head_dim * elem;
+                let key_cache_view = cache
+                    .k_buffer(layer_idx)
+                    .view(0, cache_bytes)
+                    .map_err(Error::Cuda)?;
+                let value_cache_view = cache
+                    .v_buffer(layer_idx)
+                    .view(0, cache_bytes)
+                    .map_err(Error::Cuda)?;
+                let mut key_cache = key_cache_view
+                    .as_tensor(
+                        Shape::new(vec![1, n_kv_heads, max_seq, head_dim]),
+                        dtype,
+                    )
+                    .map_err(Error::Cuda)?;
+                let mut value_cache = value_cache_view
+                    .as_tensor(
+                        Shape::new(vec![1, n_kv_heads, max_seq, head_dim]),
+                        dtype,
+                    )
+                    .map_err(Error::Cuda)?;
+                ops::rope::split_qkv_rope_append(
+                    ctx,
+                    ops::rope::SplitQkvRopeAppendArgs {
+                        qkv: &qkv_t,
+                        q: &mut q_t,
+                        key_cache: &mut key_cache,
+                        value_cache: &mut value_cache,
+                        q_heads: n_heads,
+                        kv_heads: n_kv_heads,
+                        head_dim,
+                        max_seq_len: max_seq,
+                        theta: cfg.rope_theta,
+                        position_offset: start_pos as usize,
+                        cache_offset: cache_len,
+                    },
+                )?;
+                q_t.reshape(vec![seq, n_heads, head_dim])?
+            } else {
+                let mut k_t = matrix(&k, seq, kv_proj, dtype)?;
+                let mut v_t = matrix(&v, seq, kv_proj, dtype)?;
+                ops::rope::rope(
+                    ctx,
+                    ops::RopeArgs {
+                        semantic: ops::RopeSemantic::SplitQkvRope,
+                        qkv: &qkv_t,
+                        bias: None,
+                        q: &mut q_t,
+                        k: &mut k_t,
+                        v: &mut v_t,
+                        q_heads: n_heads,
+                        kv_heads: n_kv_heads,
+                        head_dim,
+                        theta: cfg.rope_theta,
+                        position_offset: start_pos as usize,
+                        kv_output_offset: 0,
+                    },
+                )?;
+                let k_3d = k_t.reshape(vec![seq, n_kv_heads, head_dim])?;
+                let v_3d = v_t.reshape(vec![seq, n_kv_heads, head_dim])?;
+                CudaKVCache::append(cache, ctx, layer_idx, &k_3d, &v_3d, seq)?;
+                q_t.reshape(vec![seq, n_heads, head_dim])?
+            };
+            let attn_out = view(self.attn_out.as_ref().unwrap(), 0, seq * q_dim * elem)?;
+            let mut attn_t = matrix(&attn_out, seq, n_heads, head_dim)?;
+            let gather_k = self.gather_k.as_ref().unwrap();
+            let gather_v = self.gather_v.as_ref().unwrap();
+            let dense_kv = if cache_len == 0 && kv_len == seq && dtype != DType::BF16 {
+                let k_t = matrix(&k, seq, kv_proj, dtype)?;
+                let v_t = matrix(&v, seq, kv_proj, dtype)?;
+                let k_3d = k_t.reshape(vec![seq, n_kv_heads, head_dim])?;
+                let v_3d = v_t.reshape(vec![seq, n_kv_heads, head_dim])?;
+                Some((&k_3d, &v_3d))
+            } else {
+                None
+            };
+            let attn_buf = if dtype == DType::BF16 && head_dim == 128 {
+                apxinf_cuda_new::runtime::attention::sdpa_prefill_into(
+                    ctx,
+                    &q_3d,
+                    cache,
+                    layer_idx,
+                    n_heads,
+                    n_kv_heads,
                     head_dim,
-                    theta: cfg.rope_theta,
-                    position_offset: start_pos as usize,
-                    kv_output_offset: 0,
-                },
-            )?;
+                    kv_len,
+                    max_seq,
+                    cache_len as u32,
+                    dense_kv,
+                    gather_k,
+                    gather_v,
+                    &mut attn_t,
+                )?;
+                attn_out
+            } else {
+                let attn = apxinf_cuda_new::runtime::attention::sdpa(
+                    ctx,
+                    &q_3d,
+                    cache,
+                    layer_idx,
+                    n_heads,
+                    n_kv_heads,
+                    head_dim,
+                    kv_len,
+                    max_seq,
+                    cache_len as u32,
+                )?;
+                CudaBuffer::from_tensor(&attn).map_err(Error::Cuda)?
+            };
 
-            let k_3d = k_t.reshape(vec![seq, n_kv_heads, head_dim])?;
-            let v_3d = v_t.reshape(vec![seq, n_kv_heads, head_dim])?;
-            CudaKVCache::append(cache, ctx, layer_idx, &k_3d, &v_3d, seq)?;
-
-            let q_3d = q_t.reshape(vec![seq, n_heads, head_dim])?;
-            let attn = apxinf_cuda_new::runtime::attention::sdpa(
-                ctx,
-                &q_3d,
-                cache,
-                layer_idx,
-                n_heads,
-                n_kv_heads,
-                head_dim,
-                kv_len,
-                max_seq,
-                cache_len as u32,
-            )?;
-
-            let attn_buf = CudaBuffer::from_tensor(&attn).map_err(Error::Cuda)?;
             let attn_proj = view(self.attn_proj.as_ref().unwrap(), 0, seq * hidden * elem)?;
             let wo = weight_view(layer.wo, ctx.device_id())?;
             ops::gemm::write(
                 ctx, dtype, seq, hidden, q_dim, 1.0, &attn_buf, &wo, 0.0, &attn_proj,
             )?;
 
-            let x_t = matrix(&x, seq, hidden, dtype)?;
-            let delta = matrix(&attn_proj, seq, hidden, dtype)?;
-            ops::add_into(ctx, &delta, &x_t)?;
-
             let ffn_norm = view(self.ffn_norm.as_ref().unwrap(), 0, seq * hidden * elem)?;
-            rms(
-                ctx,
-                dtype,
-                &x,
-                layer.ffn_norm_weight,
-                &ffn_norm,
-                seq,
-                hidden,
-                cfg.rms_norm_eps,
-            )?;
+            if dtype == DType::BF16 {
+                fused_residual_rms_norm(
+                    ctx,
+                    &x,
+                    self.attn_proj.as_ref().unwrap(),
+                    layer.ffn_norm_weight,
+                    &ffn_norm,
+                    seq,
+                    hidden,
+                    cfg.rms_norm_eps,
+                )?;
+            } else {
+                let x_t = matrix(&x, seq, hidden, dtype)?;
+                let delta = matrix(&attn_proj, seq, hidden, dtype)?;
+                ops::add_into(ctx, &delta, &x_t)?;
+                rms(
+                    ctx,
+                    dtype,
+                    &x,
+                    layer.ffn_norm_weight,
+                    &ffn_norm,
+                    seq,
+                    hidden,
+                    cfg.rms_norm_eps,
+                )?;
+            }
 
             let Some(gate_up_w) = layer.gate_up_packed else {
                 return Err(Error::Contract(
@@ -297,8 +447,24 @@ impl PrefillWorkspace {
             ops::gemm::write(
                 ctx, dtype, seq, hidden, inter, 1.0, &mlp_hidden, &wd, 0.0, &mlp_out,
             )?;
-            let down = matrix(&mlp_out, seq, hidden, dtype)?;
-            ops::add_into(ctx, &down, &x_t)?;
+            let x_t = matrix(&x, seq, hidden, dtype)?;
+            if dtype == DType::BF16 {
+                let delta = matrix(&mlp_out, seq, hidden, dtype)?;
+                ops::residual_add(
+                    ctx,
+                    ops::ResidualAddArgs {
+                        input: &delta,
+                        bias: None,
+                        residual: &x_t,
+                        gate: None,
+                        hidden: &x_t,
+                        bias_order: ops::BiasOrder::SingleRound,
+                    },
+                )?;
+            } else {
+                let down = matrix(&mlp_out, seq, hidden, dtype)?;
+                ops::add_into(ctx, &down, &x_t)?;
+            }
 
             if let Some(hook) = hidden_hook.as_mut() {
                 if layer_idx + 1 == weights.layers.len() {
@@ -406,4 +572,43 @@ fn rms(
     let input = matrix(input, rows, cols, dtype)?;
     let output = matrix(output, rows, cols, dtype)?;
     ops::norm::norm(ctx, ops::NormArgs::rms(&input, weight, &output, eps))
+}
+
+/// Fused residual add + RMSNorm for BF16 prefill. Uses `NormNumerics::Flexible`
+/// to match historical standalone `norm` + `add_into` golden numerics (decode
+/// uses `StableDecode`, which is stricter).
+fn fused_residual_rms_norm(
+    ctx: &CudaContext,
+    residual: &CudaBuffer,
+    delta: &CudaBuffer,
+    weight: &Tensor,
+    output: &CudaBuffer,
+    rows: usize,
+    cols: usize,
+    eps: f32,
+) -> Result<()> {
+    let residual = matrix(residual, rows, cols, DType::BF16)?;
+    let delta = matrix(delta, rows, cols, DType::BF16)?;
+    let output = matrix(output, rows, cols, DType::BF16)?;
+    ops::fused_add_norm(
+        ctx,
+        ops::FusedAddNormArgs {
+            input: &delta,
+            bias: None,
+            residual: &residual,
+            gate: None,
+            hidden: &residual,
+            normalized: Some(&output),
+            kind: ops::NormKind::Rms,
+            affine: ops::Affine::Weight {
+                weight,
+                bias: None,
+                offset: false,
+            },
+            quantized: None,
+            numerics: ops::NormNumerics::Flexible,
+            bias_order: ops::BiasOrder::SingleRound,
+            eps,
+        },
+    )
 }

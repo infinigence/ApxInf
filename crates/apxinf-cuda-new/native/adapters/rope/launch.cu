@@ -49,6 +49,7 @@ bool valid_alignment(uint32_t alignment) {
 
 bool applies_rope(uint32_t semantic) {
   return semantic == APXINF_ROPE_SEMANTIC_SPLIT_QKV_ROPE ||
+         semantic == APXINF_ROPE_SEMANTIC_SPLIT_QKV_ROPE_HEAD_MAJOR_CACHE ||
          semantic == APXINF_ROPE_SEMANTIC_DECODE_QKV_CACHE ||
          semantic == APXINF_ROPE_SEMANTIC_SPLIT_QKV_AXIAL ||
          semantic == APXINF_ROPE_SEMANTIC_PARTIAL_MROPE ||
@@ -62,6 +63,11 @@ bool valid_contract_fields(const apxinf_rope_spec_t& spec) {
     case APXINF_ROPE_SEMANTIC_SPLIT_QKV_ROPE:
       return spec.layout == APXINF_ROPE_LAYOUT_PACKED_QKV &&
              spec.cache_write == APXINF_ROPE_CACHE_WRITE_TOKEN_MAJOR &&
+             spec.rotation_source == APXINF_ROPE_ROTATION_POSITION_OFFSET &&
+             spec.rotary_convention == APXINF_ROPE_CONVENTION_HALF_SPLIT;
+    case APXINF_ROPE_SEMANTIC_SPLIT_QKV_ROPE_HEAD_MAJOR_CACHE:
+      return spec.layout == APXINF_ROPE_LAYOUT_PACKED_QKV &&
+             spec.cache_write == APXINF_ROPE_CACHE_WRITE_HEAD_MAJOR &&
              spec.rotation_source == APXINF_ROPE_ROTATION_POSITION_OFFSET &&
              spec.rotary_convention == APXINF_ROPE_CONVENTION_HALF_SPLIT;
     case APXINF_ROPE_SEMANTIC_SPLIT_QKV_BIAS:
@@ -128,7 +134,7 @@ void validate_spec(const apxinf_rope_spec_t& spec) {
        spec.semantic == APXINF_ROPE_SEMANTIC_APPLY &&
        spec.rotation_source == APXINF_ROPE_ROTATION_POSITION_OFFSET);
   if (spec.version != APXINF_ROPE_SPEC_VERSION ||
-      spec.semantic > APXINF_ROPE_SEMANTIC_APPLY ||
+      spec.semantic > APXINF_ROPE_SEMANTIC_SPLIT_QKV_ROPE_HEAD_MAJOR_CACHE ||
       !dtype_ok ||
       spec.has_bias > 1 || spec.tokens <= 0 || spec.tokens > INT32_MAX ||
       spec.q_heads == 0 || spec.kv_heads == 0 || spec.head_dim == 0 ||
@@ -162,10 +168,18 @@ void validate_spec(const apxinf_rope_spec_t& spec) {
     throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
                   "invalid dynamic decode RoPE Spec");
   }
+  if (spec.semantic == APXINF_ROPE_SEMANTIC_SPLIT_QKV_ROPE_HEAD_MAJOR_CACHE &&
+      (spec.dtype != APXINF_DTYPE_BF16 || spec.has_bias != 0 ||
+       spec.cache_capacity <= 0 || spec.cache_capacity > UINT32_MAX ||
+       static_cast<int64_t>(spec.tokens) > spec.cache_capacity)) {
+    throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                  "invalid packed QKV head-major cache RoPE Spec");
+  }
   if (spec.semantic != APXINF_ROPE_SEMANTIC_SPLIT_QKV_AXIAL &&
       spec.semantic != APXINF_ROPE_SEMANTIC_PARTIAL_MROPE &&
       spec.semantic != APXINF_ROPE_SEMANTIC_SPLIT_QKV_VISION &&
       spec.semantic != APXINF_ROPE_SEMANTIC_SPLIT_QKV_MROPE_CACHE &&
+      spec.semantic != APXINF_ROPE_SEMANTIC_SPLIT_QKV_ROPE_HEAD_MAJOR_CACHE &&
       spec.semantic != APXINF_ROPE_SEMANTIC_APPLY &&
       (spec.rotary_dim != 0 || spec.section_t != 0 ||
        spec.section_h != 0 || spec.section_w != 0)) {
@@ -325,6 +339,13 @@ void validate_bindings(const apxinf_rope_spec_t& spec,
     throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
                   "missing dynamic decode RoPE binding");
   }
+  if (spec.semantic == APXINF_ROPE_SEMANTIC_SPLIT_QKV_ROPE_HEAD_MAJOR_CACHE &&
+      (bindings.kv_output_offset < 0 ||
+       static_cast<int64_t>(bindings.kv_output_offset) + spec.tokens >
+           spec.cache_capacity)) {
+    throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                  "invalid head-major cache RoPE binding");
+  }
   if (spec.semantic == APXINF_ROPE_SEMANTIC_SPLIT_QKV_VISION &&
       (bindings.position_offset != 0 || bindings.kv_output_offset != 0)) {
     throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
@@ -465,6 +486,25 @@ cudaError_t launch_mrope_cache(const apxinf_rope_spec_t& spec,
           static_cast<cudaStream_t>(bindings.stream)));
 }
 
+cudaError_t launch_split_head_major_cache(const apxinf_rope_spec_t& spec,
+                                          const apxinf_rope_bindings_t& bindings) {
+  auto stream = static_cast<cudaStream_t>(bindings.stream);
+  const uint32_t tokens = static_cast<uint32_t>(spec.tokens);
+  const uint32_t capacity = static_cast<uint32_t>(spec.cache_capacity);
+  dim3 grid((spec.head_dim + kDecodeThreads - 1) / kDecodeThreads,
+            spec.q_heads + 2 * spec.kv_heads, tokens);
+  dim3 block(kDecodeThreads, 1, 1);
+  split_qkv_rope_head_major_cache_bf16_kernel<<<grid, block, 0, stream>>>(
+      static_cast<const __nv_bfloat16*>(bindings.qkv),
+      static_cast<const __nv_bfloat16*>(bindings.bias),
+      static_cast<__nv_bfloat16*>(bindings.q),
+      static_cast<__nv_bfloat16*>(bindings.k),
+      static_cast<__nv_bfloat16*>(bindings.v), spec.head_dim, spec.q_heads,
+      spec.kv_heads, tokens, capacity, bindings.position_offset,
+      bindings.kv_output_offset, bindings.theta);
+  return cudaGetLastError();
+}
+
 cudaError_t launch_decode(const apxinf_rope_spec_t& spec,
                           const apxinf_rope_bindings_t& bindings) {
   const uint32_t capacity = static_cast<uint32_t>(spec.cache_capacity);
@@ -573,6 +613,8 @@ extern "C" apxinf_status_t apxinf_rope_launch(
     const cudaError_t status =
         spec->semantic == APXINF_ROPE_SEMANTIC_DECODE_QKV_CACHE
             ? launch_decode(*spec, *bindings)
+            : spec->semantic == APXINF_ROPE_SEMANTIC_SPLIT_QKV_ROPE_HEAD_MAJOR_CACHE
+                  ? launch_split_head_major_cache(*spec, *bindings)
             : spec->semantic == APXINF_ROPE_SEMANTIC_APPLY
                   ? launch_apply(*spec, *bindings)
             : spec->semantic == APXINF_ROPE_SEMANTIC_PARTIAL_MROPE

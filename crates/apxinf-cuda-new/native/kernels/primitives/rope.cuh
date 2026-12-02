@@ -262,7 +262,85 @@ __global__ void rope_decode_qkv_cache_bf16_kernel(
     dst[dst_base + half + idx] = __float2bfloat16(x0 * sin_val + x1 * cos_val);
 }
 
+// Multi-token packed QKV split + RoPE on Q/K + head-major K/V cache append.
+// Grid: ((head_dim + block-1) / block, q_heads + 2 * kv_heads, tokens).
+// Math matches split_qkv_rope (__nv_bfloat16) followed by kv_cache_append_bf16.
+__global__ void split_qkv_rope_head_major_cache_bf16_kernel(
+    const __nv_bfloat16* qkv, const __nv_bfloat16* bias,
+    __nv_bfloat16* q, __nv_bfloat16* k_cache, __nv_bfloat16* v_cache,
+    uint32_t head_dim, uint32_t q_heads, uint32_t kv_heads, uint32_t tokens,
+    uint32_t max_seq_len, int32_t position_offset, int32_t cache_offset,
+    float theta)
+{
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t projection_head = blockIdx.y;
+    uint32_t token = blockIdx.z;
+    if (token >= tokens) return;
 
+    const uint32_t q_width = q_heads * head_dim;
+    const uint32_t kv_width = kv_heads * head_dim;
+    const uint32_t fused_width = q_width + 2 * kv_width;
+    const int32_t position = position_offset + static_cast<int32_t>(token);
+
+    if (projection_head >= q_heads + 2 * kv_heads) return;
+
+    if (projection_head >= q_heads + kv_heads) {
+        if (idx >= head_dim) return;
+        const uint32_t head = projection_head - q_heads - kv_heads;
+        const uint32_t source =
+            token * fused_width + q_width + kv_width + head * head_dim;
+        float value = __bfloat162float(qkv[source + idx]);
+        if (bias != nullptr) {
+            value += __bfloat162float(
+                bias[q_width + kv_width + head * head_dim + idx]);
+        }
+        const uint32_t dst =
+            head * max_seq_len * head_dim +
+            (static_cast<uint32_t>(cache_offset) + token) * head_dim + idx;
+        v_cache[dst] = __float2bfloat16(value);
+        return;
+    }
+
+    const uint32_t half = head_dim / 2;
+    if (idx >= half) return;
+    float freq = 1.0f / powf(theta, 2.0f * (float)idx / (float)head_dim);
+    float angle = (float)position * freq;
+    float cos_val = cosf(angle);
+    float sin_val = sinf(angle);
+
+    if (projection_head < q_heads) {
+        const uint32_t source =
+            token * fused_width + projection_head * head_dim;
+        float first = __bfloat162float(qkv[source + idx]);
+        float second = __bfloat162float(qkv[source + half + idx]);
+        if (bias != nullptr) {
+            first += __bfloat162float(bias[projection_head * head_dim + idx]);
+            second +=
+                __bfloat162float(bias[projection_head * head_dim + half + idx]);
+        }
+        const uint32_t destination =
+            (token * q_heads + projection_head) * head_dim;
+        q[destination + idx] = __float2bfloat16(first * cos_val - second * sin_val);
+        q[destination + half + idx] =
+            __float2bfloat16(second * cos_val + first * sin_val);
+    } else {
+        const uint32_t head = projection_head - q_heads;
+        const uint32_t source = token * fused_width + q_width + head * head_dim;
+        float first = __bfloat162float(qkv[source + idx]);
+        float second = __bfloat162float(qkv[source + half + idx]);
+        if (bias != nullptr) {
+            first += __bfloat162float(bias[q_width + head * head_dim + idx]);
+            second += __bfloat162float(
+                bias[q_width + head * head_dim + half + idx]);
+        }
+        const uint32_t dst_base =
+            head * max_seq_len * head_dim +
+            (static_cast<uint32_t>(cache_offset) + token) * head_dim;
+        k_cache[dst_base + idx] = __float2bfloat16(first * cos_val - second * sin_val);
+        k_cache[dst_base + half + idx] =
+            __float2bfloat16(second * cos_val + first * sin_val);
+    }
+}
 
 // ── mRoPE (bf16) — Qwen3-VL multimodal RoPE ───────────────────────────────
 //
