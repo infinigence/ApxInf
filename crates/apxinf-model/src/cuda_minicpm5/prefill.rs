@@ -351,7 +351,6 @@ impl PrefillWorkspace {
                 q_t.reshape(vec![seq, n_heads, head_dim])?
             };
             let attn_out = view(self.attn_out.as_ref().unwrap(), 0, seq * q_dim * elem)?;
-            let mut attn_t = matrix(&attn_out, seq, n_heads, head_dim)?;
             let gather_k = self.gather_k.as_ref().unwrap();
             let gather_v = self.gather_v.as_ref().unwrap();
             let dense_kv = if cache_len == 0 && kv_len == seq && dtype != DType::BF16 {
@@ -364,6 +363,9 @@ impl PrefillWorkspace {
                 None
             };
             let attn_buf = if dtype == DType::BF16 && head_dim == 128 {
+                let mut attn_t = attn_out
+                    .as_tensor(Shape::new(vec![seq, n_heads, head_dim]), dtype)
+                    .map_err(Error::Cuda)?;
                 apxinf_cuda_new::runtime::attention::sdpa_prefill_into(
                     ctx,
                     &q_3d,
