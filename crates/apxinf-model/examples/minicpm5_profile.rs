@@ -185,8 +185,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             profiler_stop();
             let per = ms / max_new as f64;
             println!(
-                "{{\"phase\":\"decode\",\"tokens\":{max_new},\"decode_ms\":{ms:.2},\
-                 \"ms_per_token\":{per:.3},\"tok_s\":{:.2},\"last_token\":{token}}}",
+                "{{\"phase\":\"decode\",\"prompt_len\":{prompt_len},\"tokens\":{max_new},\
+                 \"decode_ms\":{ms:.2},\"ms_per_token\":{per:.3},\"tok_s\":{:.2},\
+                 \"last_token\":{token}}}",
                 1e3 / per
             );
         }
