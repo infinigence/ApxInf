@@ -212,12 +212,7 @@ fn softmax_causal_legacy(
     Ok(output.into_tensor(input.shape().clone(), input.dtype()))
 }
 
-fn causal_prefill(
-    ctx: &CudaContext,
-    query: &Tensor,
-    key: &Tensor,
-    value: &Tensor,
-) -> Result<Tensor> {
+fn validate_causal_prefill_shapes(query: &Tensor, key: &Tensor, value: &Tensor) -> Result<(Vec<usize>, Vec<usize>)> {
     let q = query.shape().dims();
     let k = key.shape().dims();
     if q.len() != 3
@@ -231,16 +226,206 @@ fn causal_prefill(
     {
         return Err(Error::Other("causal attention shape mismatch".into()));
     }
+    Ok((q.to_vec(), k.to_vec()))
+}
+
+/// Causal FA2 prefill into caller-owned `[seq, query_heads, head_dim]` storage.
+pub fn causal_prefill_into(
+    ctx: &CudaContext,
+    query: &Tensor,
+    key: &Tensor,
+    value: &Tensor,
+    output: &mut Tensor,
+) -> Result<()> {
+    let (q, k) = validate_causal_prefill_shapes(query, key, value)?;
     let query = query.reshape(vec![1, q[0], q[1], q[2]])?;
     let key = key.reshape(vec![1, k[0], k[1], k[2]])?;
     let value = value.reshape(vec![1, k[0], k[1], k[2]])?;
-    let mut output = ctx.allocate_output(query.shape().clone(), query.dtype())?;
+    let mut output = output.reshape(vec![1, q[0], q[1], q[2]])?;
     let mut args = ops::KvCacheAttentionArgs::new(&query, &key, &value, &mut output);
     args.valid_key_tokens = k[0];
     args.query_start = k[0] - q[0];
     args.numerics = ops::AttentionNumerics::Flexible;
+    ops::kv_cache_attention(ctx, args)
+}
+
+fn causal_prefill(
+    ctx: &CudaContext,
+    query: &Tensor,
+    key: &Tensor,
+    value: &Tensor,
+) -> Result<Tensor> {
+    let (q, _k) = validate_causal_prefill_shapes(query, key, value)?;
+    let query_4d = query.reshape(vec![1, q[0], q[1], q[2]])?;
+    let mut output = ctx.allocate_output(query_4d.shape().clone(), query.dtype())?;
+    let key = key.reshape(vec![1, _k[0], _k[1], _k[2]])?;
+    let value = value.reshape(vec![1, _k[0], _k[1], _k[2]])?;
+    let mut args = ops::KvCacheAttentionArgs::new(&query_4d, &key, &value, &mut output);
+    args.valid_key_tokens = _k[0];
+    args.query_start = _k[0] - q[0];
+    args.numerics = ops::AttentionNumerics::Flexible;
     ops::kv_cache_attention(ctx, args)?;
-    output.reshape(q.to_vec())
+    output.reshape(q)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gather_kv_cache_bf16_into(
+    ctx: &CudaContext,
+    src: &CudaBuffer,
+    dst: &CudaBuffer,
+    seq_len: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    max_seq_len: usize,
+    kv_offset: u32,
+) -> Result<()> {
+    use crate::ffi::abi::cache as abi;
+    use crate::ops::validation::{check_cuda, checked_bytes, require_buffers};
+    let src_bytes = checked_bytes(
+        DType::BF16,
+        &[n_kv_heads, max_seq_len, head_dim],
+        "KV cache gather",
+    )?;
+    let dst_bytes = checked_bytes(
+        DType::BF16,
+        &[seq_len, n_kv_heads, head_dim],
+        "KV cache gather",
+    )?;
+    require_buffers(
+        ctx,
+        "KV cache gather",
+        &[("src", src, src_bytes), ("dst", dst, dst_bytes)],
+    )?;
+    if dst.len() < dst_bytes {
+        return Err(Error::Other("KV gather destination is too small".into()));
+    }
+    unsafe {
+        check_cuda(abi::apxinf_cache_fixed_decode_gather_bf16(
+            src.ptr(),
+            dst.ptr(),
+            seq_len as u32,
+            n_kv_heads as u32,
+            head_dim as u32,
+            max_seq_len as u32,
+            kv_offset,
+            ctx.stream().handle(),
+        ))?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bf16_fa2_prefill_kv(
+    ctx: &CudaContext,
+    cache: &CudaKvCache,
+    layer_idx: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    kv_len: usize,
+    max_seq_len: usize,
+    kv_offset: u32,
+    dense_kv: Option<(&Tensor, &Tensor)>,
+    gather_k: &CudaBuffer,
+    gather_v: &CudaBuffer,
+) -> Result<(Tensor, Tensor)> {
+    let shape = Shape::new(vec![kv_len, n_kv_heads, head_dim]);
+    if let Some((key, value)) = dense_kv {
+        return Ok((key.clone(), value.clone()));
+    }
+    gather_kv_cache_bf16_into(
+        ctx,
+        cache.k_buffer(layer_idx),
+        gather_k,
+        kv_len,
+        n_kv_heads,
+        head_dim,
+        max_seq_len,
+        kv_offset,
+    )?;
+    gather_kv_cache_bf16_into(
+        ctx,
+        cache.v_buffer(layer_idx),
+        gather_v,
+        kv_len,
+        n_kv_heads,
+        head_dim,
+        max_seq_len,
+        kv_offset,
+    )?;
+    Ok((
+        gather_k
+            .clone()
+            .into_tensor(shape.clone(), DType::BF16)
+            .map_err(Error::Cuda)?,
+        gather_v
+            .clone()
+            .into_tensor(shape, DType::BF16)
+            .map_err(Error::Cuda)?,
+    ))
+}
+
+/// BF16 FA2 prefill path using caller-owned gather and output buffers.
+///
+/// When `dense_kv` is `Some`, K/V are already token-major and the cache gather
+/// is skipped (cold full prefill). Otherwise `gather_k` / `gather_v` must hold
+/// at least `kv_len × n_kv_heads × head_dim` BF16 elements.
+#[allow(clippy::too_many_arguments)]
+pub fn sdpa_prefill_into(
+    ctx: &CudaContext,
+    query: &Tensor,
+    kv: &dyn KvCache,
+    layer_idx: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    kv_len: usize,
+    max_seq_len: usize,
+    kv_offset: u32,
+    dense_kv: Option<(&Tensor, &Tensor)>,
+    gather_k: &CudaBuffer,
+    gather_v: &CudaBuffer,
+    output: &mut Tensor,
+) -> Result<()> {
+    let cache = kv
+        .as_any()
+        .downcast_ref::<CudaKvCache>()
+        .ok_or_else(|| Error::Other("expected a cuda-new KV cache".into()))?;
+    let (key, value) = bf16_fa2_prefill_kv(
+        ctx,
+        cache,
+        layer_idx,
+        n_kv_heads,
+        head_dim,
+        kv_len,
+        max_seq_len,
+        kv_offset,
+        dense_kv,
+        gather_k,
+        gather_v,
+    )?;
+    causal_prefill_into(ctx, query, &key, &value, output)
+}
+
+fn uses_bf16_fa2_prefill_fast_path(
+    dtype: DType,
+    head_dim: usize,
+    kv_offset: u32,
+    kv_len: usize,
+    seq_len: usize,
+) -> bool {
+    #[cfg(apxinf_fa2_decode)]
+    {
+        dtype == DType::BF16
+            && head_dim == 128
+            && kv_offset == 0
+            && kv_len == seq_len
+            && std::env::var_os("APXINF_PREFILL_SDPA_LEGACY").is_none()
+    }
+    #[cfg(not(apxinf_fa2_decode))]
+    {
+        let _ = (dtype, head_dim, kv_offset, kv_len, seq_len);
+        false
+    }
 }
 
 pub fn sdpa(
@@ -299,38 +484,30 @@ pub fn sdpa(
 
     // Preserve the legacy Qwen3-VL BF16 prefill fast path: gather the valid
     // head-major prefix into dense token-major K/V solely for the FA2 call.
-    #[cfg(apxinf_fa2_decode)]
-    if dtype == DType::BF16
-        && head_dim == 128
-        && kv_offset == 0
-        && kv_len == seq_len
-        && std::env::var_os("APXINF_PREFILL_SDPA_LEGACY").is_none()
-    {
-        use crate::ffi::abi::cache as abi;
-        let gather = |src: &CudaBuffer| -> Result<CudaBuffer> {
-            let dst = CudaBuffer::alloc(
-                seq_len * n_kv_heads * head_dim * element_bytes,
-                ctx.device_id(),
-            )
-            .map_err(Error::Cuda)?;
-            unsafe {
-                crate::ops::validation::check_cuda(abi::apxinf_cache_fixed_decode_gather_bf16(
-                    src.ptr(),
-                    dst.ptr(),
-                    seq_len as u32,
-                    n_kv_heads as u32,
-                    head_dim as u32,
-                    max_seq_len as u32,
-                    kv_offset,
-                    ctx.stream().handle(),
-                ))?;
-            }
-            Ok(dst)
-        };
-        let key = gather(cache.k_buffer(layer_idx))?
-            .into_tensor(Shape::new(vec![seq_len, n_kv_heads, head_dim]), DType::BF16);
-        let value = gather(cache.v_buffer(layer_idx))?
-            .into_tensor(Shape::new(vec![seq_len, n_kv_heads, head_dim]), DType::BF16);
+    if uses_bf16_fa2_prefill_fast_path(dtype, head_dim, kv_offset, kv_len, seq_len) {
+        let key_buf = CudaBuffer::alloc(
+            kv_len * n_kv_heads * head_dim * element_bytes,
+            ctx.device_id(),
+        )
+        .map_err(Error::Cuda)?;
+        let value_buf = CudaBuffer::alloc(
+            kv_len * n_kv_heads * head_dim * element_bytes,
+            ctx.device_id(),
+        )
+        .map_err(Error::Cuda)?;
+        let (key, value) = bf16_fa2_prefill_kv(
+            ctx,
+            cache,
+            layer_idx,
+            n_kv_heads,
+            head_dim,
+            kv_len,
+            max_seq_len,
+            kv_offset,
+            None,
+            &key_buf,
+            &value_buf,
+        )?;
         return causal_prefill(ctx, query, &key, &value)?
             .reshape(vec![seq_len, n_heads * head_dim]);
     }
@@ -497,16 +674,20 @@ pub fn flash_split_num_splits(
     let max_by_len = bucket_kv_len
         .div_ceil(FLASH_SPLITKV_MIN_CHUNK)
         .clamp(1, FLASH_SPLITKV_MAX_SPLITS);
+    // Prefer enough CTAs for ~4 blocks/SM; long buckets may go higher so each
+    // split stays shorter and more SMs stay busy after WARPS was cut to 4.
     let splits_lo = (2 * sm).div_ceil(kv).max(1);
     let splits_hi = (4 * sm).div_ceil(kv).max(1);
-    let mut splits = splits_lo.min(splits_hi).min(max_by_len);
+    let mut splits = splits_hi.min(max_by_len).max(splits_lo.min(max_by_len));
     if bucket_kv_len <= 2048 {
         splits = splits.clamp(1, 16.min(max_by_len));
         if max_by_len >= 8 {
             splits = splits.clamp(8, 16.min(max_by_len));
         }
     } else if bucket_kv_len >= 32 * 1024 {
-        splits = splits_hi.min(max_by_len).max(splits_lo);
+        // Orin 16 SM × ~8 blocks/SM / 2 KV heads → up to 64 splits.
+        let long_hi = (8 * sm).div_ceil(kv).min(FLASH_SPLITKV_MAX_SPLITS);
+        splits = long_hi.min(max_by_len).max(splits_hi.min(max_by_len));
     }
     splits.clamp(1, FLASH_SPLITKV_MAX_SPLITS)
 }
