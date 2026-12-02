@@ -713,7 +713,7 @@ pub fn apply_pair_table(
 }
 
 #[doc = "Applies half-split RoPE to contiguous [batch,time,heads,dim] F32/BF16 input, writing BF16. Tables are F32 [time,dim]; entry 2*pair supplies each pair's coefficient. With round_products, each product rounds to BF16 before the F32 addition. Output storage must be disjoint from all inputs."]
-pub fn apply_half_split_table_bf16(
+pub fn apply_half_split_table(
     ctx: &CudaContext,
     input: &Tensor,
     cos: &Tensor,

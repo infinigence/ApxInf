@@ -756,7 +756,7 @@ impl TextProfile {
         let shape = vec![1, tokens, heads, 128];
         let input = input.reshape(shape.clone())?;
         let output = blocks.output(shape, DType::BF16)?;
-        ops::rope::apply_half_split_table_bf16(
+        ops::rope::apply_half_split_table(
             blocks.context,
             &input,
             &rotation.cos_f32,

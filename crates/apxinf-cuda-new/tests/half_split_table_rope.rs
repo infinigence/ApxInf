@@ -1,5 +1,5 @@
 use apxinf_core::{DType, Shape, Tensor};
-use apxinf_cuda_new::{capture, ops::rope::apply_half_split_table_bf16, CudaBuffer, CudaContext};
+use apxinf_cuda_new::{capture, ops::rope::apply_half_split_table, CudaBuffer, CudaContext};
 use half::bf16;
 
 fn upload(shape: &[usize], values: &[f32], dtype: DType) -> Tensor {
@@ -84,7 +84,7 @@ fn half_split_table_cpu_and_retained_graph() {
                 let cosine = upload(&[time, dim], &cos, DType::F32);
                 let sine = upload(&[time, dim], &sin, DType::F32);
                 let output = upload(&shape, &vec![0.0; values.len()], DType::BF16);
-                apply_half_split_table_bf16(
+                apply_half_split_table(
                     &context,
                     &input,
                     &cosine,
@@ -96,7 +96,7 @@ fn half_split_table_cpu_and_retained_graph() {
                 context.synchronize().unwrap();
                 assert_eq!(read(&output), expected);
                 let graph = capture(&context, || {
-                    apply_half_split_table_bf16(
+                    apply_half_split_table(
                         &context,
                         &input,
                         &cosine,
@@ -124,9 +124,9 @@ fn half_split_table_rejects_overlap_and_wrong_tables() {
     let context = CudaContext::new(0).unwrap();
     let input = upload(&[1, 2, 1, 8], &[0.5; 16], DType::BF16);
     let table = upload(&[2, 8], &[0.5; 16], DType::F32);
-    assert!(apply_half_split_table_bf16(&context, &input, &table, &table, &input, true).is_err());
+    assert!(apply_half_split_table(&context, &input, &table, &table, &input, true).is_err());
     let output = upload(&[1, 2, 1, 8], &[0.0; 16], DType::BF16);
-    assert!(apply_half_split_table_bf16(
+    assert!(apply_half_split_table(
         &context,
         &input,
         &table.reshape(vec![16]).unwrap(),
@@ -146,5 +146,5 @@ fn half_split_table_rejects_overlap_and_wrong_tables() {
         .unwrap()
         .as_tensor(input.shape().clone(), DType::BF16)
         .unwrap();
-    assert!(apply_half_split_table_bf16(&context, &first, &table, &table, &second, true).is_err());
+    assert!(apply_half_split_table(&context, &first, &table, &table, &second, true).is_err());
 }
