@@ -89,8 +89,7 @@ impl PointwiseActivation {
             Self::LeakyRelu => 7,
             Self::Sigmoid => 8,
             Self::LeakyReluOnePercent => 9,
-    /// `relu(x)^2` (Primer / Nemotron squared-ReLU MLP).
-    ReluSquared,
+            Self::ReluSquared => 10,
         }
     }
 }

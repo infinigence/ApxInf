@@ -24,7 +24,6 @@ pub(crate) fn load_with_cuda_new(
         ));
     }
     if options.config.is_some()
-        || options.synthetic.is_some()
         || options.calibration_path.is_some()
         || options.uniform_fp8_scale.is_some()
         || options.text_weight_dtype.is_some()
@@ -37,7 +36,13 @@ pub(crate) fn load_with_cuda_new(
                 .into(),
         ));
     }
-    let config = Cosmos3EdgeConfig::from_file(&path.join("config.json"))?;
+    // `synthetic` selects the pinned profile without reading assets; latency
+    // depends only on shape and dtype, so the benchmark needs no checkpoint.
+    let config = if options.synthetic.is_some() {
+        Cosmos3EdgeConfig::benchmark_config()
+    } else {
+        Cosmos3EdgeConfig::from_file(&path.join("config.json"))?
+    };
     let recipe = cuda_recipe_options(options)?;
     let ctx =
         Rc::new(CudaContext::new_with_autotune(device, options.autotune).map_err(Error::Cuda)?);
@@ -46,6 +51,7 @@ pub(crate) fn load_with_cuda_new(
         device,
         config.num_tasks,
         config.max_text_tokens,
+        options.synthetic.map(|source| source.seed),
     )?);
     let gemm = GemmPolicy {
         online_tune: recipe.online_tune,

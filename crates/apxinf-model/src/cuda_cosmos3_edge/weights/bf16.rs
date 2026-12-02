@@ -98,9 +98,12 @@ struct Reader {
     device: usize,
 }
 impl Reader {
-    fn new(path: &Path, device: usize) -> Result<Self> {
+    fn new(path: &Path, device: usize, seed: Option<u64>) -> Result<Self> {
         Ok(Self {
-            host: Store::new(path)?,
+            host: match seed {
+                Some(seed) => Store::synthetic(seed),
+                None => Store::new(path)?,
+            },
             device,
         })
     }
@@ -185,8 +188,8 @@ impl Reader {
 }
 
 impl TransformerWeights {
-    pub fn load(path: &Path, device: usize) -> Result<Self> {
-        let mut r = Reader::new(path, device)?;
+    pub fn load(path: &Path, device: usize, seed: Option<u64>) -> Result<Self> {
+        let mut r = Reader::new(path, device, seed)?;
         let mut und = Vec::with_capacity(LAYERS);
         let mut gen = Vec::with_capacity(LAYERS);
         for i in 0..LAYERS {
@@ -244,8 +247,8 @@ impl TransformerWeights {
 }
 
 impl VaeWeights {
-    pub fn load(path: &Path, device: usize) -> Result<Self> {
-        let mut r = Reader::new(path, device)?;
+    pub fn load(path: &Path, device: usize, seed: Option<u64>) -> Result<Self> {
+        let mut r = Reader::new(path, device, seed)?;
         let mut down_blocks = Vec::new();
         let mut downsample = Vec::new();
         let outs = [160usize, 320, 640, 640];
@@ -414,10 +417,16 @@ impl Bf16Weights {
     pub fn prompt_embeddings(&self) -> (&Tensor, usize) {
         (&self.text, self.text_tokens)
     }
-    pub fn load(path: &Path, device: usize, num_tasks: usize, text_tokens: usize) -> Result<Self> {
-        let transformer = TransformerWeights::load(&path.join("model.safetensors"), device)?;
-        let vae = VaeWeights::load(&path.join("vae_encoder.safetensors"), device)?;
-        let mut r = Reader::new(&path.join("text.safetensors"), device)?;
+    pub fn load(
+        path: &Path,
+        device: usize,
+        num_tasks: usize,
+        text_tokens: usize,
+        seed: Option<u64>,
+    ) -> Result<Self> {
+        let transformer = TransformerWeights::load(&path.join("model.safetensors"), device, seed)?;
+        let vae = VaeWeights::load(&path.join("vae_encoder.safetensors"), device, seed)?;
+        let mut r = Reader::new(&path.join("text.safetensors"), device, seed)?;
         let text = upload(
             &r.host
                 .take("embeddings", &[num_tasks, text_tokens, WIDTH])?

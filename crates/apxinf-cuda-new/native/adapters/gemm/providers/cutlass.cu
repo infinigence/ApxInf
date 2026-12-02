@@ -648,14 +648,14 @@ void destroy_exact_gelu(Execution& state) noexcept {
   state.provider_state=nullptr;
 }
 size_t relu2_resource_requirements(const Spec& spec) {
-  return apxinf::cuda_new::cutlass_ops::relu2_workspace(static_cast<int>(spec.m));
+  return apxinf::cuda_new::cutlass_ops::relu2_workspace();
 }
 void prepare_relu2(Execution& state) {
   const auto& b = state.bindings;
   state.resource_bytes = relu2_resource_requirements(state.spec);
   state.provider_state = apxinf::cuda_new::cutlass_ops::prepare_relu2(
-      b.a, b.b, b.output, static_cast<int>(state.spec.m), state.configuration,
-      state.resource_limit, static_cast<cudaStream_t>(b.stream));
+      b.a, b.b, b.output, state.configuration, state.resource_limit,
+      static_cast<cudaStream_t>(b.stream));
 }
 cudaError_t launch_relu2(Execution& state) {
   using namespace apxinf::cuda_new::cutlass_ops;

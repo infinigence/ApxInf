@@ -56,7 +56,9 @@ void validate_spec(const apxinf::gemm::Spec& spec) {
   if (spec.semantic == APXINF_GEMM_SEMANTIC_GEMM_RELU2 &&
       (spec.a_dtype != APXINF_DTYPE_BF16 || spec.b_dtype != APXINF_DTYPE_BF16 ||
        spec.output_dtype != APXINF_DTYPE_BF16 || spec.accumulation_dtype != APXINF_DTYPE_F32 ||
-       spec.quantization != APXINF_GEMM_QUANT_NONE || spec.b_layout != APXINF_GEMM_LAYOUT_KN ||
+       spec.quantization != APXINF_GEMM_QUANT_NONE ||
+       (spec.b_layout != APXINF_GEMM_LAYOUT_KN &&
+        spec.b_layout != APXINF_GEMM_LAYOUT_NK) ||
        !spec.alpha_is_unit || !spec.output_scale_is_unit || spec.bias_alignment || spec.residual_alignment)) {
     throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "invalid staged relu2 GEMM contract");
   }

@@ -1566,7 +1566,7 @@ impl Bf16Blocks {
     ) -> Result<()> {
         use crate::cuda_cosmos3_edge::backend::{attention, AttentionArgs, PointwiseActivation};
         use tensor_ops::{activate, add, bf, cast, gather, linear};
-        use transformer::{relu2, rms, slice};
+        use transformer::{rms, slice};
         let ctx = self.ctx.clone();
         // seed the BF16 latent from the F32 solver state, then patchify
         cast(&ctx, &self.state, &self.latent)?;

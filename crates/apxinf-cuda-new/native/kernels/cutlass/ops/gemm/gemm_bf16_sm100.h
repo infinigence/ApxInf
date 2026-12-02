@@ -13,8 +13,8 @@ int enqueue_exact_gelu(ExactGeluExecution*, cudaStream_t);
 void destroy_exact_gelu(ExactGeluExecution*);
 
 struct Relu2Execution;
-size_t relu2_workspace(int);
-Relu2Execution* prepare_relu2(const void*, const void*, void*, int, int, size_t, cudaStream_t);
+size_t relu2_workspace();
+Relu2Execution* prepare_relu2(const void*, const void*, void*, int, size_t, cudaStream_t);
 int enqueue_relu2(Relu2Execution*, cudaStream_t);
 void destroy_relu2(Relu2Execution*);
 

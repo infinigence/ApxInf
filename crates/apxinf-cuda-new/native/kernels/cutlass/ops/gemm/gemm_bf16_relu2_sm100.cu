@@ -159,8 +159,8 @@ struct Relu2Plan : Relu2Execution {
     if (workspace) cudaFree(workspace);
   }
   static typename Kernel::Arguments arguments(
-      const void* a, const void* b, void* d, int m) {
-    constexpr int n = 9216, k = 2048;
+      const void* a, const void* b, void* d) {
+    constexpr int m = 1971, n = 9216, k = 2048;
     auto sa = cutlass::make_cute_packed_stride(
         typename Kernel::StrideA{}, cute::make_shape(m, k, 1));
     auto sb = cutlass::make_cute_packed_stride(
@@ -190,12 +190,12 @@ struct Relu2Plan : Relu2Execution {
     return {cutlass::gemm::GemmUniversalMode::kGemm, {m, n, k, 1},
             mainloop, epilogue, hw, {Gemm::Swizzle, Gemm::Raster}};
   }
-  static size_t bytes(int m) {
-    return Gemm::Device::get_workspace_size(arguments(nullptr, nullptr, nullptr, m));
+  static size_t bytes() {
+    return Gemm::Device::get_workspace_size(arguments(nullptr, nullptr, nullptr));
   }
-  void initialize(const void* a, const void* b, void* d, int m, size_t limit,
+  void initialize(const void* a, const void* b, void* d, size_t limit,
                   cudaStream_t stream) {
-    auto args = arguments(a, b, d, m);
+    auto args = arguments(a, b, d);
     if (device.can_implement(args) != cutlass::Status::kSuccess)
       throw std::runtime_error("relu2 unsupported arguments");
     const auto size = device.get_workspace_size(args);
@@ -209,22 +209,96 @@ struct Relu2Plan : Relu2Execution {
     return device.run(stream) == cutlass::Status::kSuccess ? 0 : -1;
   }
 };
-// The validated captured-policy tile retains configuration ID 4.
+using P0 = Relu2Plan<
+    StagedRelu2Gemm<Shape<_128, _256, _64>, Shape<_1, _2, _1>,
+                    cutlass::gemm::KernelTmaWarpSpecialized1SmSm100>>;
+using P1 = Relu2Plan<
+    StagedRelu2Gemm<Shape<_256, _256, _64>, Shape<_2, _2, _1>,
+                    cutlass::gemm::KernelTmaWarpSpecialized2SmSm100>>;
+using P2 = Relu2Plan<
+    StagedRelu2Gemm<Shape<_128, _128, _64>, Shape<_1, _1, _1>,
+                    cutlass::gemm::KernelTmaWarpSpecialized1SmSm100>>;
+using P3 = Relu2Plan<
+    StagedRelu2Gemm<Shape<_256, _128, _64>, Shape<_2, _1, _1>,
+                    cutlass::gemm::KernelTmaWarpSpecialized2SmSm100>>;
 using P4 = Relu2Plan<
     StagedRelu2Gemm<Shape<_256, _192, _64>, Shape<_2, _1, _1>,
                     cutlass::gemm::KernelTmaWarpSpecialized2SmSm100>>;
-size_t relu2_workspace(int m) { return P4::bytes(m); }
+using P5 = Relu2Plan<
+    StagedRelu2Gemm<Shape<_256, _256, _128>, Shape<_2, _2, _1>,
+                    cutlass::gemm::KernelTmaWarpSpecialized2SmSm100>>;
+// Config 5 plus explicit tile-scheduler policies. The N-major raster keeps the
+// small A (activation) panel resident; the M-major raster keeps the 36 MB
+// weight panel resident across the four M-cluster rows.
+using P6 = Relu2Plan<
+    StagedRelu2Gemm<Shape<_256, _256, _128>, Shape<_2, _2, _1>,
+                    cutlass::gemm::KernelTmaWarpSpecialized2SmSm100, 8,
+                    cutlass::gemm::kernel::detail::RasterOrderOptions::AlongM>>;
+using P7 = Relu2Plan<
+    StagedRelu2Gemm<Shape<_256, _256, _128>, Shape<_2, _2, _1>,
+                    cutlass::gemm::KernelTmaWarpSpecialized2SmSm100, 8,
+                    cutlass::gemm::kernel::detail::RasterOrderOptions::AlongN>>;
+using P8 = Relu2Plan<
+    StagedRelu2Gemm<Shape<_256, _256, _128>, Shape<_2, _2, _1>,
+                    cutlass::gemm::KernelTmaWarpSpecialized2SmSm100, 4,
+                    cutlass::gemm::kernel::detail::RasterOrderOptions::AlongM>>;
+using P9 = Relu2Plan<
+    StagedRelu2Gemm<Shape<_256, _256, _128>, Shape<_2, _2, _1>,
+                    cutlass::gemm::KernelTmaWarpSpecialized2SmSm100, 0,
+                    cutlass::gemm::kernel::detail::RasterOrderOptions::AlongM>>;
+using P10 = Relu2Plan<
+    StagedRelu2Gemm<Shape<_256, _256, _128>, Shape<_2, _2, _1>,
+                    cutlass::gemm::KernelTmaWarpSpecialized2SmSm100, 16,
+                    cutlass::gemm::kernel::detail::RasterOrderOptions::AlongM>>;
+// N=192 divides 9216 exactly and won the eager/session sweep over 256: the smaller
+// N tile (closer to nvjet's 200) leaves more TMEM/epilogue slack. Variants
+// probe 208 (closer to nvjet but with a partial N tile), K=128, and the
+// 2x2 cluster for A multicast.
+using P11 = Relu2Plan<
+    StagedRelu2Gemm<Shape<_256, _208, _64>, Shape<_2, _1, _1>,
+                    cutlass::gemm::KernelTmaWarpSpecialized2SmSm100>>;
+using P12 = Relu2Plan<
+    StagedRelu2Gemm<Shape<_256, _192, _128>, Shape<_2, _1, _1>,
+                    cutlass::gemm::KernelTmaWarpSpecialized2SmSm100>>;
+using P13 = Relu2Plan<
+    StagedRelu2Gemm<Shape<_256, _208, _128>, Shape<_2, _1, _1>,
+                    cutlass::gemm::KernelTmaWarpSpecialized2SmSm100>>;
+using P14 = Relu2Plan<
+    StagedRelu2Gemm<Shape<_256, _192, _64>, Shape<_2, _2, _1>,
+                    cutlass::gemm::KernelTmaWarpSpecialized2SmSm100>>;
+size_t relu2_workspace() {
+  return std::max({P0::bytes(), P1::bytes(), P2::bytes(), P3::bytes(), P4::bytes(),
+                   P5::bytes(), P6::bytes(), P7::bytes(), P8::bytes(), P9::bytes(),
+                   P10::bytes(), P11::bytes(), P12::bytes(), P13::bytes(),
+                   P14::bytes()});
+}
 template <class Plan>
-Relu2Execution* make_relu2(const void* a, const void* b, void* d, int m, size_t limit,
+Relu2Execution* make_relu2(const void* a, const void* b, void* d, size_t limit,
                            cudaStream_t stream) {
   auto owned = std::make_unique<Plan>();
-  owned->initialize(a, b, d, m, limit, stream);
+  owned->initialize(a, b, d, limit, stream);
   return owned.release();
 }
-Relu2Execution* prepare_relu2(const void* a, const void* b, void* d, int m, int config,
+Relu2Execution* prepare_relu2(const void* a, const void* b, void* d, int config,
                               size_t limit, cudaStream_t stream) {
-  if (config != 4) throw std::runtime_error("invalid relu2 configuration");
-  return make_relu2<P4>(a, b, d, m, limit, stream);
+  switch (config) {
+    case 0: return make_relu2<P0>(a, b, d, limit, stream);
+    case 1: return make_relu2<P1>(a, b, d, limit, stream);
+    case 2: return make_relu2<P2>(a, b, d, limit, stream);
+    case 3: return make_relu2<P3>(a, b, d, limit, stream);
+    case 4: return make_relu2<P4>(a, b, d, limit, stream);
+    case 5: return make_relu2<P5>(a, b, d, limit, stream);
+    case 6: return make_relu2<P6>(a, b, d, limit, stream);
+    case 7: return make_relu2<P7>(a, b, d, limit, stream);
+    case 8: return make_relu2<P8>(a, b, d, limit, stream);
+    case 9: return make_relu2<P9>(a, b, d, limit, stream);
+    case 10: return make_relu2<P10>(a, b, d, limit, stream);
+    case 11: return make_relu2<P11>(a, b, d, limit, stream);
+    case 12: return make_relu2<P12>(a, b, d, limit, stream);
+    case 13: return make_relu2<P13>(a, b, d, limit, stream);
+    case 14: return make_relu2<P14>(a, b, d, limit, stream);
+    default: throw std::runtime_error("invalid relu2 configuration");
+  }
 }
 int enqueue_relu2(Relu2Execution* plan, cudaStream_t stream) {
   return plan->run(stream);

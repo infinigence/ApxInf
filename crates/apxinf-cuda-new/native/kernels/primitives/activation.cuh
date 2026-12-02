@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../../include/apxinf_cuda/pointwise_types.h"
+
 struct alignas(8) Bf16x4 {
   __nv_bfloat162 low;
   __nv_bfloat162 high;
@@ -433,12 +435,12 @@ __global__ void bias_activation_bf16_kernel(
   for (; index < count; index += stride) {
     float value = __bfloat162float(input[index]);
     if (bias != nullptr) value += __bfloat162float(bias[index % cols]);
-    if (activation == 1) value = gelu_tanh(value);
-    if (activation == 2) value = value / (1.0f + expf(-value));
-    if (activation == 3)
+    if (activation == APXINF_POINTWISE_ACTIVATION_GELU) value = gelu_tanh(value);
+    if (activation == APXINF_POINTWISE_ACTIVATION_SILU) value = value / (1.0f + expf(-value));
+    if (activation == APXINF_POINTWISE_ACTIVATION_GELU_EXACT)
       value = 0.5f * value * (1.0f + erff(value * 0.7071067811865475f));
-    if (activation == 4) value = fmaxf(value, 0.0f);
-    if (activation == 5) value = fmaxf(value, 0.0f) * fmaxf(value, 0.0f);
+    if (activation == APXINF_POINTWISE_ACTIVATION_RELU) value = fmaxf(value, 0.0f);
+    if (activation == APXINF_POINTWISE_ACTIVATION_RELU_SQUARED) value = fmaxf(value, 0.0f) * fmaxf(value, 0.0f);
     output[index] = __float2bfloat16(value);
   }
 }
@@ -512,23 +514,23 @@ __global__ void bias_activation_bf16_packed2_kernel(
       first += __bfloat162float(packed_bias.x);
       second += __bfloat162float(packed_bias.y);
     }
-    if (activation == 1) {
+    if (activation == APXINF_POINTWISE_ACTIVATION_GELU) {
       first = gelu_tanh(first);
       second = gelu_tanh(second);
     }
-    if (activation == 2) {
+    if (activation == APXINF_POINTWISE_ACTIVATION_SILU) {
       first = first / (1.0f + expf(-first));
       second = second / (1.0f + expf(-second));
     }
-    if (activation == 3) {
+    if (activation == APXINF_POINTWISE_ACTIVATION_GELU_EXACT) {
       first = 0.5f * first * (1.0f + erff(first * 0.7071067811865475f));
       second = 0.5f * second * (1.0f + erff(second * 0.7071067811865475f));
     }
-    if (activation == 4) {
+    if (activation == APXINF_POINTWISE_ACTIVATION_RELU) {
       first = fmaxf(first, 0.0f);
       second = fmaxf(second, 0.0f);
     }
-    if (activation == 5) {
+    if (activation == APXINF_POINTWISE_ACTIVATION_RELU_SQUARED) {
       first = fmaxf(first, 0.0f) * fmaxf(first, 0.0f);
       second = fmaxf(second, 0.0f) * fmaxf(second, 0.0f);
     }
@@ -561,26 +563,26 @@ __global__ void bias_activation_bf16_packed4_kernel(
       values[2] += __bfloat162float(packed_bias.high.x);
       values[3] += __bfloat162float(packed_bias.high.y);
     }
-    if (activation == 1) {
+    if (activation == APXINF_POINTWISE_ACTIVATION_GELU) {
 #pragma unroll
       for (int i = 0; i < 4; ++i) values[i] = gelu_tanh(values[i]);
     }
-    if (activation == 2) {
+    if (activation == APXINF_POINTWISE_ACTIVATION_SILU) {
 #pragma unroll
       for (int i = 0; i < 4; ++i)
         values[i] = values[i] / (1.0f + expf(-values[i]));
     }
-    if (activation == 3) {
+    if (activation == APXINF_POINTWISE_ACTIVATION_GELU_EXACT) {
 #pragma unroll
       for (int i = 0; i < 4; ++i)
         values[i] = 0.5f * values[i] *
                     (1.0f + erff(values[i] * 0.7071067811865475f));
     }
-    if (activation == 4) {
+    if (activation == APXINF_POINTWISE_ACTIVATION_RELU) {
 #pragma unroll
       for (int i = 0; i < 4; ++i) values[i] = fmaxf(values[i], 0.0f);
     }
-    if (activation == 5) {
+    if (activation == APXINF_POINTWISE_ACTIVATION_RELU_SQUARED) {
 #pragma unroll
       for (int i = 0; i < 4; ++i) values[i] = fmaxf(values[i], 0.0f) * fmaxf(values[i], 0.0f);
     }

@@ -109,13 +109,11 @@ impl Cosmos3EdgeConfig {
         }
         Ok(())
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn config() -> Cosmos3EdgeConfig {
+    /// The pinned DROID direct profile, independent of any checkpoint. Used by
+    /// the checkpoint-free benchmark: latency depends only on shape and dtype,
+    /// so the same geometry, schedule and prompt length are exercised without
+    /// trained weights.
+    pub fn benchmark_config() -> Self {
         Cosmos3EdgeConfig {
             model_type: "cosmos3-edge".into(),
             profile: PROFILE.into(),
@@ -149,6 +147,15 @@ mod tests {
             image_size: [544, 736],
             pixel_frames: 1,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> Cosmos3EdgeConfig {
+        Cosmos3EdgeConfig::benchmark_config()
     }
 
     #[test]
