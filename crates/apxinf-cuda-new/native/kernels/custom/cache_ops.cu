@@ -20,9 +20,9 @@ __global__ void append_bf16_kernel(__nv_bfloat16* __restrict__ cache,
                                    const __nv_bfloat16* __restrict__ new_data,
                                    int n_kv_heads, int head_dim, int max_seq_len,
                                    int seq_len, int append_len) {
-  const int d = blockIdx.x * blockDim.x + threadIdx.x;
+  const int s = blockIdx.x;
   const int h = blockIdx.y;
-  const int s = blockIdx.z;
+  const int d = blockIdx.z * blockDim.x + threadIdx.x;
   if (d >= head_dim || h >= n_kv_heads || s >= append_len) return;
   const long long src = (long long)s * n_kv_heads * head_dim +
                         (long long)h * head_dim + d;
@@ -41,7 +41,7 @@ int append_bf16(void* cache, const void* new_data, int n_kv_heads, int head_dim,
       seq_len + append_len > max_seq_len) {
     return -1;
   }
-  const dim3 grid((head_dim + kThreads - 1) / kThreads, n_kv_heads, append_len);
+  const dim3 grid(append_len, n_kv_heads, (head_dim + kThreads - 1) / kThreads);
   append_bf16_kernel<<<grid, kThreads, 0, stream>>>(
       static_cast<__nv_bfloat16*>(cache),
       static_cast<const __nv_bfloat16*>(new_data), n_kv_heads, head_dim,

@@ -18,8 +18,8 @@ extern "C" cudaError_t apxinf_cache_fixed_decode_append_f32(
     uint32_t n_kv_heads, uint32_t head_dim, uint32_t max_seq_len,
     uint32_t seq_len, uint32_t append_len, void* stream)
 {
-    dim3 grid((head_dim + FIXED_DECODE_BLOCK_SIZE - 1) / FIXED_DECODE_BLOCK_SIZE,
-              n_kv_heads, append_len);
+    dim3 grid(append_len, n_kv_heads,
+              (head_dim + FIXED_DECODE_BLOCK_SIZE - 1) / FIXED_DECODE_BLOCK_SIZE);
     dim3 block(FIXED_DECODE_BLOCK_SIZE, 1, 1);
     llmdec_kv_cache_append_f32_kernel<<<grid, block, 0, (cudaStream_t)stream>>>(
         (float*)cache, (const float*)new_data,
@@ -32,8 +32,8 @@ extern "C" cudaError_t apxinf_cache_fixed_decode_append_bf16(
     uint32_t n_kv_heads, uint32_t head_dim, uint32_t max_seq_len,
     uint32_t seq_len, uint32_t append_len, void* stream)
 {
-    dim3 grid((head_dim + FIXED_DECODE_BLOCK_SIZE - 1) / FIXED_DECODE_BLOCK_SIZE,
-              n_kv_heads, append_len);
+    dim3 grid(append_len, n_kv_heads,
+              (head_dim + FIXED_DECODE_BLOCK_SIZE - 1) / FIXED_DECODE_BLOCK_SIZE);
     dim3 block(FIXED_DECODE_BLOCK_SIZE, 1, 1);
     llmdec_kv_cache_append_bf16_kernel<<<grid, block, 0, (cudaStream_t)stream>>>(
         (__nv_bfloat16*)cache, (const __nv_bfloat16*)new_data,
