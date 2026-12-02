@@ -196,7 +196,13 @@ impl PrefillWorkspace {
         let cache_len_preview = kv.seq_len();
         let kv_len_preview = cache_len_preview + seq;
         let session_key = (seq, kv_len_preview, start_pos);
-        let session = self.attn_session.as_ref().expect("prefill attn session");
+        let reuse = self.attn_session_key == Some(session_key);
+        // Clone the Rc-backed session so the closure can uniquely borrow `self`.
+        let session = self
+            .attn_session
+            .as_ref()
+            .expect("prefill attn session")
+            .clone();
         let run = || {
             self.run_layers_inner(
                 backend,
@@ -207,10 +213,10 @@ impl PrefillWorkspace {
                 &mut hidden_hook,
             )
         };
-        if self.attn_session_key == Some(session_key) {
-            ops::with_session(session, run)
+        if reuse {
+            ops::with_session(&session, run)
         } else {
-            let out = ops::prepare_with_session(session, run)?;
+            let out = ops::prepare_with_session(&session, run)?;
             self.attn_session_key = Some(session_key);
             Ok(out)
         }
@@ -353,15 +359,9 @@ impl PrefillWorkspace {
             let attn_out = view(self.attn_out.as_ref().unwrap(), 0, seq * q_dim * elem)?;
             let gather_k = self.gather_k.as_ref().unwrap();
             let gather_v = self.gather_v.as_ref().unwrap();
-            let dense_kv = if cache_len == 0 && kv_len == seq && dtype != DType::BF16 {
-                let k_t = matrix(&k, seq, kv_proj, dtype)?;
-                let v_t = matrix(&v, seq, kv_proj, dtype)?;
-                let k_3d = k_t.reshape(vec![seq, n_kv_heads, head_dim])?;
-                let v_3d = v_t.reshape(vec![seq, n_kv_heads, head_dim])?;
-                Some((&k_3d, &v_3d))
-            } else {
-                None
-            };
+            // Dense-KV skip-gather is unused on MiniCPM5 BF16 (fused rope already
+            // wrote head-major cache). Keep the hook as None to avoid short-lived
+            // reshape borrows.
             let attn_buf = if dtype == DType::BF16 && head_dim == 128 {
                 let mut attn_t = attn_out
                     .as_tensor(Shape::new(vec![seq, n_heads, head_dim]), dtype)
@@ -377,7 +377,7 @@ impl PrefillWorkspace {
                     kv_len,
                     max_seq,
                     cache_len as u32,
-                    dense_kv,
+                    None,
                     gather_k,
                     gather_v,
                     &mut attn_t,
