@@ -2,6 +2,7 @@
 
 pub mod attention;
 pub mod cache;
+pub mod conv;
 pub mod conv1d;
 pub mod elementwise;
 pub mod embedding;

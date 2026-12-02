@@ -226,15 +226,18 @@ cudaError_t launch_postprocess(const Spec& spec,
       bias_activation_bf16_packed4_kernel<<<std::min<int64_t>((count / 4 + 255) / 256, 4096), 256, 0, stream>>>(
           static_cast<const __nv_bfloat16*>(projection), nullptr,
           static_cast<__nv_bfloat16*>(bindings.output), count / 4, spec.n,
-          APXINF_POINTWISE_ACTIVATION_GELU_EXACT);
+          APXINF_POINTWISE_ACTIVATION_GELU_EXACT, 0.0f);
     } else {
       bias_activation_bf16_kernel<<<std::min<int64_t>((count + 255) / 256, 4096), 256, 0, stream>>>(
           static_cast<const __nv_bfloat16*>(projection), nullptr,
           static_cast<__nv_bfloat16*>(bindings.output), count, spec.n,
-          APXINF_POINTWISE_ACTIVATION_GELU_EXACT);
+          APXINF_POINTWISE_ACTIVATION_GELU_EXACT, 0.0f);
     }
     return cudaGetLastError();
   }
+  // Cosmos3-Edge squared-ReLU. The code is passed by name: upstream assigns
+  // 5..9 to MISH..LEAKY_RELU_ONE_PERCENT, so a literal here silently selects a
+  // different activation once a value is appended.
   if (spec.semantic == APXINF_GEMM_SEMANTIC_GEMM_RELU2) {
     const int64_t count = spec.m * spec.n;
     const auto stream = static_cast<cudaStream_t>(bindings.stream);
@@ -243,12 +246,12 @@ cudaError_t launch_postprocess(const Spec& spec,
       bias_activation_bf16_packed4_kernel<<<std::min<int64_t>((count / 4 + 255) / 256, 4096), 256, 0, stream>>>(
           static_cast<const __nv_bfloat16*>(projection), nullptr,
           static_cast<__nv_bfloat16*>(bindings.output), count / 4, spec.n,
-          APXINF_POINTWISE_ACTIVATION_RELU_SQUARED);
+          APXINF_POINTWISE_ACTIVATION_RELU_SQUARED, 0.0f);
     } else {
       bias_activation_bf16_kernel<<<std::min<int64_t>((count + 255) / 256, 4096), 256, 0, stream>>>(
           static_cast<const __nv_bfloat16*>(projection), nullptr,
           static_cast<__nv_bfloat16*>(bindings.output), count, spec.n,
-          APXINF_POINTWISE_ACTIVATION_RELU_SQUARED);
+          APXINF_POINTWISE_ACTIVATION_RELU_SQUARED, 0.0f);
     }
     return cudaGetLastError();
   }
