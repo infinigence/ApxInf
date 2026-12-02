@@ -643,7 +643,7 @@ already exponentiated `[channels]` parameters (the checkpoint stores them in log
 <!-- l3-operator:HalfSplitTableBf16RoPE -->
 ## HalfSplitTableBf16RoPE
 
-`ops::rope::apply_half_split_table_bf16(ctx, input, cos, sin, output, round_products)`
+`ops::rope::apply_half_split_table(ctx, input, cos, sin, output, round_products)`
 applies half-split rotary embedding and writes BF16 directly. Contiguous input is
 F32 or BF16 `[batch,time,heads,dim]`, with positive extents and even `dim`.
 Both coefficient tables are F32 `[time,dim]`; entry `2*pair` supplies the
