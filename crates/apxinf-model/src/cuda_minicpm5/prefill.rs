@@ -1,8 +1,10 @@
 //! Allocation-free MiniCPM5-2B prefill.
 //!
 //! Grows a persistent activation workspace to the request sequence, then
-//! reuses it. Packed QKV / gate_up GEMMs and fused SiLU×up match the decode
-//! path. Attention still goes through the existing FA2 sdpa helper.
+//! reuses it. Packed QKV / gate_up / wo / down GEMMs use L3 `ops::gemm` (with
+//! an ExecutionSession) so cublasLt can cache tile choices; fused SiLU×up,
+//! RoPE+KV append, and residual+RMS match the decode-side fusion pattern.
+//! FA2 attention writes into preallocated buffers and reuses provider scratch.
 
 #![cfg(feature = "cuda")]
 
@@ -15,9 +17,12 @@ use apxinf_cuda_new::{
 
 use super::decode_graph::{DecodeGraphConfig, DecodeGraphWeights};
 
-/// Native FA2 softmax LSE scratch is pooled per execution session (see
-/// `ProviderWorkspace`); activations stay in `PrefillWorkspace` buffers.
-const PREFILL_ATTN_SESSION_ARENA: usize = 4 * 1024 * 1024;
+/// Arena for FA2 LSE + cublasLt GEMM scratch (same order as decode session).
+/// Activations stay in `PrefillWorkspace` buffers.
+const PREFILL_ATTN_SESSION_ARENA: usize = 64 * 1024 * 1024;
+
+/// Immutable packed / projection weights for L3 GEMM recipe caching.
+const PREFILL_WEIGHT_VERSION: ops::WeightVersion = ops::WeightVersion::new(1);
 
 pub struct PrefillWorkspace {
     cfg: DecodeGraphConfig,
@@ -277,10 +282,7 @@ impl PrefillWorkspace {
             let Some(qkv_w) = layer.qkv_packed else {
                 return Err(Error::Contract("MiniCPM5 prefill requires packed QKV weights"));
             };
-            let qkv_weight = weight_view(qkv_w, ctx.device_id())?;
-            ops::gemm::write(
-                ctx, dtype, seq, fused_qkv, hidden, 1.0, &norm, &qkv_weight, 0.0, &qkv,
-            )?;
+            tuned_gemm(ctx, dtype, &norm, qkv_w, &qkv, seq, fused_qkv, hidden)?;
 
             let qkv_t = matrix(&qkv, seq, fused_qkv, dtype)?;
             let mut q_t = matrix(&q, seq, q_dim, dtype)?;
@@ -396,10 +398,7 @@ impl PrefillWorkspace {
             };
 
             let attn_proj = view(self.attn_proj.as_ref().unwrap(), 0, seq * hidden * elem)?;
-            let wo = weight_view(layer.wo, ctx.device_id())?;
-            ops::gemm::write(
-                ctx, dtype, seq, hidden, q_dim, 1.0, &attn_buf, &wo, 0.0, &attn_proj,
-            )?;
+            tuned_gemm(ctx, dtype, &attn_buf, layer.wo, &attn_proj, seq, hidden, q_dim)?;
 
             let ffn_norm = view(self.ffn_norm.as_ref().unwrap(), 0, seq * hidden * elem)?;
             if dtype == DType::BF16 {
@@ -435,17 +434,29 @@ impl PrefillWorkspace {
                 ));
             };
             let gate_up = view(self.gate_up.as_ref().unwrap(), 0, seq * 2 * inter * elem)?;
-            let gu_w = weight_view(gate_up_w, ctx.device_id())?;
-            ops::gemm::write(
-                ctx, dtype, seq, 2 * inter, hidden, 1.0, &ffn_norm, &gu_w, 0.0, &gate_up,
+            tuned_gemm(
+                ctx,
+                dtype,
+                &ffn_norm,
+                gate_up_w,
+                &gate_up,
+                seq,
+                2 * inter,
+                hidden,
             )?;
             let mlp_hidden = view(self.mlp_hidden.as_ref().unwrap(), 0, seq * inter * elem)?;
             ops::pointwise::silu_mul_rows_into(ctx, &gate_up, &mlp_hidden, seq, inter)?;
 
             let mlp_out = view(self.mlp_out.as_ref().unwrap(), 0, seq * hidden * elem)?;
-            let wd = weight_view(layer.w_down, ctx.device_id())?;
-            ops::gemm::write(
-                ctx, dtype, seq, hidden, inter, 1.0, &mlp_hidden, &wd, 0.0, &mlp_out,
+            tuned_gemm(
+                ctx,
+                dtype,
+                &mlp_hidden,
+                layer.w_down,
+                &mlp_out,
+                seq,
+                hidden,
+                inter,
             )?;
             let x_t = matrix(&x, seq, hidden, dtype)?;
             if dtype == DType::BF16 {
@@ -557,6 +568,37 @@ fn weight_view(tensor: &Tensor, device_id: usize) -> Result<CudaBuffer> {
         )));
     }
     Ok(buffer)
+}
+
+/// BF16: L3 `ops::gemm` + immutable weight version so cublasLt recipes can
+/// fix large-M `down_gemm` regressions. Other dtypes keep raw `gemm::write`.
+#[allow(clippy::too_many_arguments)]
+fn tuned_gemm(
+    ctx: &CudaContext,
+    dtype: DType,
+    a: &CudaBuffer,
+    weight: &Tensor,
+    out: &CudaBuffer,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Result<()> {
+    if dtype != DType::BF16 {
+        let w = weight_view(weight, ctx.device_id())?;
+        return ops::gemm::write(ctx, dtype, m, n, k, 1.0, a, &w, 0.0, out);
+    }
+    if weight.device() != apxinf_core::Device::Cuda(ctx.device_id()) {
+        return Err(Error::Other(format!(
+            "weight is on {}, expected CUDA {}",
+            weight.device(),
+            ctx.device_id()
+        )));
+    }
+    let a_t = matrix(a, m, k, dtype)?;
+    let mut out_t = matrix(out, m, n, dtype)?;
+    let mut args = ops::GemmArgs::new(&a_t, weight, &mut out_t);
+    args.weight_version = Some(PREFILL_WEIGHT_VERSION);
+    ops::gemm(ctx, args)
 }
 
 fn rms(
