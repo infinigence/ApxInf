@@ -268,15 +268,15 @@ cudaError_t launch_bf16_bias_activation(
   if (packed4) {
     bias_activation_bf16_packed4_kernel<<<
         elementwise_blocks_for(count / 4), kThreads, 0, stream>>>(
-        input, bias, output, count / 4, cols, activation);
+        input, bias, output, count / 4, cols, activation, negative_slope);
   } else if (packed2) {
     bias_activation_bf16_packed2_kernel<<<
         elementwise_blocks_for(count / 2), kThreads, 0, stream>>>(
-        input, bias, output, count / 2, cols, activation);
+        input, bias, output, count / 2, cols, activation, negative_slope);
   } else {
     bias_activation_bf16_kernel<<<elementwise_blocks_for(count), kThreads, 0,
                                   stream>>>(
-        input, bias, output, count, cols, activation);
+        input, bias, output, count, cols, activation, negative_slope);
   }
   return cudaGetLastError();
 }

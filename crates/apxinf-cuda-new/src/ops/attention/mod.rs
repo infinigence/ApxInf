@@ -4,6 +4,7 @@ pub(crate) mod execution;
 mod gates;
 mod kv_cache_attention;
 mod segmented_attention;
+mod softmax;
 
 pub use attention::attention;
 pub use contracts::{
@@ -17,6 +18,7 @@ pub use kv_cache_attention::{
     KvCacheDecodeMeta,
 };
 pub use segmented_attention::{segmented_attention, SegmentedAttentionArgs};
+pub use softmax::softmax;
 
 #[cfg(test)]
 pub(crate) use kv_cache_attention::normalize as normalize_kv_cache_attention;

@@ -437,10 +437,30 @@ embedding_gather(ctx, table, ids, output)                  // embedding row gath
 argmax(ctx, ArgmaxArgs::new(logits, index))                // index is a 1-element I32
 argmax(ctx, ArgmaxArgs::new(logits, index).with_remap(remap))
                                                             // optional I32 token-id remap
+softmax(ctx, input)                                        // [rows, cols] -> [rows, cols]
 ```
 
 The logits dtype is inferred from the tensor. Unsupported dtypes are rejected by
 the sampling family instead of selecting a dtype-named L3 entry point.
+
+`softmax` is an unmasked row normalization for BF16 or F32 score matrices: it
+reaches the preserved decode softmax with a single head and a full-width offset, so
+no causal window is applied. The kernel recomputes each row's maximum and sum per
+thread, which suits the narrow score matrices channel attention produces.
+
+### 4.5a `ops::conv`
+
+```rust
+im2col(ctx, Im2colArgs { input, out, height, width, kernel, stride, padding })
+depthwise_conv2d(ctx, DepthwiseConv2dArgs { input, weight, bias, out, height, width, kernel })
+```
+
+Both read and write token-major `[height * width, channels]` BF16 matrices.
+`im2col` unfolds every kernel tap into `[out_h * out_w, channels * kh * kw]` in the
+order `(c * kh + ky) * kw + kx`, with out-of-image taps read as zero; `out_h` and
+`out_w` are derived from the arguments rather than supplied. `depthwise_conv2d` has
+unit stride and `(kernel - 1) / 2` padding, weight `[channels, kh * kw]` and an
+optional bias `[channels]`. Accumulation is FP32 in both.
 
 ### 4.6 `ops::` block quantization (`quantization/block.rs`)
 
