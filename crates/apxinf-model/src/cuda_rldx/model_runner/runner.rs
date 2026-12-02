@@ -28,7 +28,13 @@ fn canonical(value: &Tensor, shape: &[usize], dtype: DType, label: &str) -> Resu
             "RLDX {label} requires a host F32/BF16 tensor {shape:?}"
         )));
     }
-    let values = value.to_f32_vec()?;
+    let converted;
+    let values = if value.dtype() == DType::F32 {
+        value.as_f32()?
+    } else {
+        converted = value.to_f32_vec()?;
+        &converted
+    };
     if values.iter().any(|value| !value.is_finite()) {
         return Err(Error::Other(format!(
             "RLDX {label} contains non-finite values"
@@ -38,12 +44,15 @@ fn canonical(value: &Tensor, shape: &[usize], dtype: DType, label: &str) -> Resu
         Tensor::from_bf16(
             shape.to_vec(),
             &values
-                .into_iter()
+                .iter()
+                .copied()
                 .map(half::bf16::from_f32)
                 .collect::<Vec<_>>(),
         )
+    } else if value.dtype() == DType::F32 {
+        Ok(value.clone())
     } else {
-        Tensor::from_f32(shape.to_vec(), &values)
+        Tensor::from_f32(shape.to_vec(), values)
     }
 }
 
@@ -162,7 +171,6 @@ impl VlaRuntime for RldxModelRunner {
     }
 
     fn infer(&self, request: &VlaRequest<'_>) -> Result<Action> {
-        validate(request)?;
         let cached = self.cached.borrow().clone();
         let plan = match cached {
             Some(plan) if plan.matches(request) => plan,
