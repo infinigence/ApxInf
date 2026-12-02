@@ -263,7 +263,8 @@ __global__ void rope_decode_qkv_cache_bf16_kernel(
 }
 
 // Multi-token packed QKV split + RoPE on Q/K + head-major K/V cache append.
-// Grid: ((head_dim + block-1) / block, q_heads + 2 * kv_heads, tokens).
+// Grid: (tokens, q_heads + 2 * kv_heads, (head_dim + block-1) / block).
+// tokens stay on grid.x so S>=65536 does not hit the 65535 Y/Z limit.
 // Math matches split_qkv_rope (__nv_bfloat16) followed by kv_cache_append_bf16.
 __global__ void split_qkv_rope_head_major_cache_bf16_kernel(
     const __nv_bfloat16* qkv, const __nv_bfloat16* bias,
@@ -272,9 +273,9 @@ __global__ void split_qkv_rope_head_major_cache_bf16_kernel(
     uint32_t max_seq_len, int32_t position_offset, int32_t cache_offset,
     float theta)
 {
-    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t token = blockIdx.x;
     uint32_t projection_head = blockIdx.y;
-    uint32_t token = blockIdx.z;
+    uint32_t idx = blockIdx.z * blockDim.x + threadIdx.x;
     if (token >= tokens) return;
 
     const uint32_t q_width = q_heads * head_dim;
