@@ -3184,7 +3184,7 @@ fn assert_close(got: &[f32], want: &[f64], what: &str) {
 
 #[test]
 fn conv1d_matches_a_reference_for_dense_dilated_replicate_and_depthwise_shapes() {
-    use crate::{conv1d, Conv1dArgs, Conv1dPadding};
+    use crate::{vocoder_conv1d, VocoderConv1dArgs, Conv1dPadding};
     let ctx = CudaContext::new(0).unwrap();
     // (batch, cin, cout, len, kernel, stride, dilation, before, out_len, replicate, depthwise): the shapes of a BigVGAN decoder
     // (k 7 pre/post convs, dilated k 3/7/11 residual convs, the depthwise k 12 anti-aliasing filter with stride 2) plus edge cases
@@ -3216,13 +3216,13 @@ fn conv1d_matches_a_reference_for_dense_dilated_replicate_and_depthwise_shapes()
         let b_t = f32_tensor(0, vec![cout], &bias);
         let out = zeros_tensor(0, vec![batch, cout, out_len], DType::F32);
         let padding = if replicate { Conv1dPadding::Replicate { before } } else { Conv1dPadding::Zeros { before } };
-        conv1d(&ctx, Conv1dArgs { input: &x_t, weight: &w_t, bias: Some(&b_t), out: &out, stride, dilation, padding, depthwise }).unwrap();
+        vocoder_conv1d(&ctx, VocoderConv1dArgs { input: &x_t, weight: &w_t, bias: Some(&b_t), out: &out, stride, dilation, padding, depthwise }).unwrap();
         ctx.synchronize().unwrap();
         let want = conv1d_reference(&x, &w, Some(&bias), batch, cin, cout, len, out_len, kernel, stride, dilation, before, replicate, depthwise);
         assert_close(&f32_values(&out), &want, &format!("case {i}: conv1d {batch}x{cin}->{cout} len {len} k {kernel} s {stride} d {dilation}"));
         // without bias
         let out = zeros_tensor(0, vec![batch, cout, out_len], DType::F32);
-        conv1d(&ctx, Conv1dArgs { input: &x_t, weight: &w_t, bias: None, out: &out, stride, dilation, padding, depthwise }).unwrap();
+        vocoder_conv1d(&ctx, VocoderConv1dArgs { input: &x_t, weight: &w_t, bias: None, out: &out, stride, dilation, padding, depthwise }).unwrap();
         ctx.synchronize().unwrap();
         let want = conv1d_reference(&x, &w, None, batch, cin, cout, len, out_len, kernel, stride, dilation, before, replicate, depthwise);
         assert_close(&f32_values(&out), &want, &format!("case {i}: conv1d without bias"));
@@ -3342,52 +3342,52 @@ fn snake_beta_matches_the_formula_and_may_run_in_place() {
 
 #[test]
 fn conv1d_family_rejects_inconsistent_arguments() {
-    use crate::{conv1d, conv_transpose1d, snake_beta, Conv1dArgs, Conv1dPadding, ConvTranspose1dArgs, SnakeBetaArgs};
+    use crate::{vocoder_conv1d, conv_transpose1d, snake_beta, VocoderConv1dArgs, Conv1dPadding, ConvTranspose1dArgs, SnakeBetaArgs};
     let ctx = CudaContext::new(0).unwrap();
     let x = f32_tensor(0, vec![1, 4, 10], &conv1d_values(40, 1));
     let w = f32_tensor(0, vec![6, 4, 3], &conv1d_values(72, 2));
     let out = zeros_tensor(0, vec![1, 6, 10], DType::F32);
-    let ok = |padding| Conv1dArgs { input: &x, weight: &w, bias: None, out: &out, stride: 1, dilation: 1, padding, depthwise: false };
-    assert!(conv1d(&ctx, ok(Conv1dPadding::Zeros { before: 1 })).is_ok());
+    let ok = |padding| VocoderConv1dArgs { input: &x, weight: &w, bias: None, out: &out, stride: 1, dilation: 1, padding, depthwise: false };
+    assert!(vocoder_conv1d(&ctx, ok(Conv1dPadding::Zeros { before: 1 })).is_ok());
     // weight with the wrong input-channel count, wrong bias length, zero stride, a non-FP32 input, depthwise with unequal channels
     let bad_weight = f32_tensor(0, vec![6, 3, 3], &conv1d_values(54, 3));
-    assert!(conv1d(
+    assert!(vocoder_conv1d(
         &ctx,
-        Conv1dArgs {
+        VocoderConv1dArgs {
             weight: &bad_weight,
             ..ok(Conv1dPadding::Zeros { before: 1 })
         }
     )
     .is_err());
     let bad_bias = f32_tensor(0, vec![5], &[0.0; 5]);
-    assert!(conv1d(
+    assert!(vocoder_conv1d(
         &ctx,
-        Conv1dArgs {
+        VocoderConv1dArgs {
             bias: Some(&bad_bias),
             ..ok(Conv1dPadding::Zeros { before: 1 })
         }
     )
     .is_err());
-    assert!(conv1d(
+    assert!(vocoder_conv1d(
         &ctx,
-        Conv1dArgs {
+        VocoderConv1dArgs {
             stride: 0,
             ..ok(Conv1dPadding::Zeros { before: 1 })
         }
     )
     .is_err());
     let bf16_input = zeros_tensor(0, vec![1, 4, 10], DType::BF16);
-    assert!(conv1d(
+    assert!(vocoder_conv1d(
         &ctx,
-        Conv1dArgs {
+        VocoderConv1dArgs {
             input: &bf16_input,
             ..ok(Conv1dPadding::Zeros { before: 1 })
         }
     )
     .is_err());
-    assert!(conv1d(
+    assert!(vocoder_conv1d(
         &ctx,
-        Conv1dArgs {
+        VocoderConv1dArgs {
             depthwise: true,
             ..ok(Conv1dPadding::Zeros { before: 1 })
         }
@@ -3414,4 +3414,224 @@ fn conv1d_family_rejects_inconsistent_arguments() {
         }
     )
     .is_err());
+}
+
+#[test]
+fn conv1d_geometry_and_deferred_bias_follow_the_channel_last_contract() {
+    let ctx = CudaContext::new(0).unwrap();
+    // One input channel, two output channels, kernel 2 over four positions: each
+    // output is a pair-weighted sum of two adjacent inputs. Two output channels
+    // keep the geometry servable; the provider has no single-output engine.
+    let input = f32_tensor(0, vec![1, 4, 1], &[1.0, 2.0, 3.0, 4.0]);
+    let weight = f32_tensor(0, vec![2, 1, 2], &[1.0, 1.0, 1.0, 2.0]);
+    let bias = f32_tensor(0, vec![2], &[0.5, 0.25]);
+    let mut output = zeros_tensor(0, vec![1, 3, 2], DType::F32);
+    conv1d(
+        &ctx,
+        Conv1dArgs::new(Conv1dSemantic::Conv1d, &input, &weight, &mut output).with_bias(&bias),
+    )
+    .unwrap();
+    ctx.synchronize().unwrap();
+    assert_eq!(f32_values(&output), [3.5, 5.25, 5.5, 8.25, 7.5, 11.25]);
+
+    // `direct_channel_last` applies no bias; the caller adds it afterwards, so
+    // its output is the biased result minus the broadcast bias.
+    let mut deferred = zeros_tensor(0, vec![1, 3, 2], DType::F32);
+    conv1d(
+        &ctx,
+        Conv1dArgs::new(Conv1dSemantic::Conv1d, &input, &weight, &mut deferred)
+            .with_direct_channel_last(),
+    )
+    .unwrap();
+    ctx.synchronize().unwrap();
+    assert_eq!(f32_values(&deferred), [3.0, 5.0, 5.0, 8.0, 7.0, 11.0]);
+}
+
+#[test]
+fn conv_transpose1d_scatters_the_adjoint_over_the_dilated_axis() {
+    let ctx = CudaContext::new(0).unwrap();
+    let input = f32_tensor(0, vec![1, 3, 1], &[3.0, 5.0, 7.0]);
+    let weight = f32_tensor(0, vec![1, 1, 2], &[1.0, 1.0]);
+    let bias = f32_tensor(0, vec![1], &[0.0]);
+    let mut output = zeros_tensor(0, vec![1, 4, 1], DType::F32);
+    conv1d(
+        &ctx,
+        Conv1dArgs::new(
+            Conv1dSemantic::ConvTranspose1d,
+            &input,
+            &weight,
+            &mut output,
+        )
+        .with_bias(&bias),
+    )
+    .unwrap();
+    ctx.synchronize().unwrap();
+    assert_eq!(f32_values(&output), [3.0, 8.0, 12.0, 7.0]);
+}
+
+#[test]
+fn conv1d_rejects_geometry_dtype_and_deferred_bias_violations() {
+    let ctx = CudaContext::new(0).unwrap();
+    let input = f32_tensor(0, vec![1, 4, 1], &[1.0, 2.0, 3.0, 4.0]);
+    let weight = f32_tensor(0, vec![1, 1, 2], &[1.0, 1.0]);
+    let bias = f32_tensor(0, vec![1], &[0.5]);
+
+    // The output length is implied by the geometry.
+    let mut wrong_length = zeros_tensor(0, vec![1, 2, 1], DType::F32);
+    let error = conv1d(
+        &ctx,
+        Conv1dArgs::new(Conv1dSemantic::Conv1d, &input, &weight, &mut wrong_length),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("output length"), "{error}");
+
+    // The deferred-bias path owns no bias.
+    let mut deferred = zeros_tensor(0, vec![1, 3, 1], DType::F32);
+    let error = conv1d(
+        &ctx,
+        Conv1dArgs::new(Conv1dSemantic::Conv1d, &input, &weight, &mut deferred)
+            .with_direct_channel_last()
+            .with_bias(&bias),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("defers the bias"), "{error}");
+
+    // Input, weight, bias, and output share one dtype.
+    let mut half_output = f16_tensor(0, vec![1, 3, 1], &[0.0; 3]);
+    let error = conv1d(
+        &ctx,
+        Conv1dArgs::new(Conv1dSemantic::Conv1d, &input, &weight, &mut half_output).with_bias(&bias),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("dtypes must match"), "{error}");
+}
+
+#[test]
+fn argmax_rows_picks_the_first_maximal_index_per_row() {
+    let ctx = CudaContext::new(0).unwrap();
+    let rows = 3;
+    let cols = 257;
+    let mut logits = vec![0.0f32; rows * cols];
+    // Row 0: clear winner. Row 1: tie between columns 4 and 130 — first wins.
+    // Row 2: all equal — column 0 wins.
+    logits[7] = 2.5;
+    logits[4] = 1.0;
+    logits[130 + cols] = 1.0;
+    logits[cols + 4] = 1.0;
+    let input = f16_tensor(0, vec![rows, cols], &logits);
+    let index = zeros_tensor(0, vec![rows], DType::I32);
+    argmax_rows(&ctx, &input, &index).unwrap();
+    ctx.synchronize().unwrap();
+    assert_eq!(i32_values(&index), [7, 4, 0]);
+}
+
+#[test]
+fn fill_zero_clears_every_supported_dtype() {
+    let ctx = CudaContext::new(0).unwrap();
+    for (shape, dtype, bytes_per_element) in [
+        (vec![3, 5], DType::F32, 4usize),
+        (vec![7], DType::F16, 2),
+        (vec![2, 2, 2], DType::BF16, 2),
+        (vec![9], DType::I32, 4),
+        (vec![11], DType::I8, 1),
+    ] {
+        let count: usize = shape.iter().product();
+        let bytes = vec![0xa5u8; count * bytes_per_element];
+        let buffer = bytes_tensor(0, shape, dtype, &bytes);
+        fill_zero(&ctx, &buffer).unwrap();
+        ctx.synchronize().unwrap();
+        assert!(
+            raw_bytes(&buffer).iter().all(|&byte| byte == 0),
+            "{dtype:?} fill zero left nonzero bytes"
+        );
+    }
+}
+
+#[test]
+fn write_kv_cache_token_writes_the_metadata_row_in_place() {
+    let ctx = CudaContext::new(0).unwrap();
+    let (capacity, heads, head_dim) = (8usize, 2usize, 4usize);
+    let row_elements = heads * head_dim;
+    let cache_values: Vec<f32> = (0..capacity * row_elements)
+        .map(|index| index as f32)
+        .collect();
+    let cache = f16_tensor(0, vec![1, capacity, heads, head_dim], &cache_values);
+    let token_values: Vec<f32> = (0..row_elements).map(|index| 100.0 + index as f32).collect();
+    let input = f16_tensor(0, vec![1, 1, heads, head_dim], &token_values);
+    let meta = KvCacheDecodeMeta::new(0, capacity).unwrap();
+    meta.update(6, 5).unwrap();
+    write_kv_cache_token(&ctx, &input, &cache, &meta).unwrap();
+    ctx.synchronize().unwrap();
+
+    let after = f16_values(&cache);
+    let written: Vec<f32> = after[5 * row_elements..6 * row_elements].to_vec();
+    assert_eq!(written, token_values, "meta row 5 must receive the token");
+    for row in 0..capacity {
+        if row == 5 {
+            continue;
+        }
+        let original: Vec<f32> = cache_values[row * row_elements..(row + 1) * row_elements].to_vec();
+        assert_eq!(
+            &after[row * row_elements..(row + 1) * row_elements],
+            &original[..],
+            "row {row} must stay untouched"
+        );
+    }
+}
+
+#[test]
+fn interleaved_table_rope_rotates_adjacent_pairs_with_f16_boundaries() {
+    // The speech CFM decoder's table convention: tables are [time, head_dim]
+    // whose even entry (and its odd duplicate) drives the rotation of the
+    // matching element pair. The wrapper must expand one thread per (row,
+    // pair) over batch * time rows -- not per element -- so the launch covers
+    // exactly the activation.
+    let ctx = CudaContext::new(0).unwrap();
+    let (batch, time, heads, head_dim) = (2usize, 3usize, 2usize, 4usize);
+    let rows = batch * time * heads;
+    let input: Vec<f32> = (0..rows * head_dim)
+        .map(|index| ((index % 17) as f32 - 8.0) * 0.25)
+        .collect();
+    let mut cos_table = Vec::with_capacity(time * head_dim);
+    let mut sin_table = Vec::with_capacity(time * head_dim);
+    for t in 0..time {
+        for pair in 0..head_dim / 2 {
+            let c = (0.125 * (t as f32 + 1.0) + 0.03125 * pair as f32).cos();
+            let s = (0.125 * (t as f32 + 1.0) + 0.03125 * pair as f32).sin();
+            cos_table.push(c);
+            cos_table.push(c);
+            sin_table.push(s);
+            sin_table.push(s);
+        }
+    }
+    let input_tensor = f16_tensor(0, vec![batch, time, heads, head_dim], &input);
+    let cos_tensor = f16_tensor(0, vec![time, head_dim], &cos_table);
+    let sin_tensor = f16_tensor(0, vec![time, head_dim], &sin_table);
+    let mut output = zeros_tensor(0, vec![batch, time, heads, head_dim], DType::F16);
+
+    rope::apply_pair_table(&ctx, &input_tensor, &cos_tensor, &sin_tensor, &mut output).unwrap();
+    ctx.synchronize().unwrap();
+
+    let round16 = |value: f32| f16::from_f32(value).to_f32();
+    let actual = f16_values(&output);
+    for b in 0..batch {
+        for t in 0..time {
+            for h in 0..heads {
+                for pair in 0..head_dim / 2 {
+                    let first = ((b * time + t) * heads + h) * head_dim + 2 * pair;
+                    let c = round16(cos_table[t * head_dim + 2 * pair] as f64 as f32);
+                    let s = round16(sin_table[t * head_dim + 2 * pair] as f64 as f32);
+                    let x1 = round16(input[first]);
+                    let x2 = round16(input[first + 1]);
+                    let expected_first = round16(round16(x1 * c) - round16(x2 * s));
+                    let expected_second = round16(round16(x2 * c) + round16(x1 * s));
+                    assert_eq!(
+                        (actual[first], actual[first + 1]),
+                        (expected_first, expected_second),
+                        "row ({b},{t},{h}) pair {pair}"
+                    );
+                }
+            }
+        }
+    }
 }

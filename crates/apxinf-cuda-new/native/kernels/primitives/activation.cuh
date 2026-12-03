@@ -425,20 +425,55 @@ __global__ void geglu_quant_f16_e4m3_packed4_kernel(
 }
 
 
+// Codes are `apxinf_pointwise_activation_t`: NONE 0, GELU 1, SILU 2,
+// GELU_EXACT 3, RELU 4, SIGMOID 5. Every bias-activation kernel routes through
+// this one function so a new code cannot be silently a no-op in a vectorized
+// variant.
+// Codes are `apxinf_pointwise_activation_t`: NONE 0, GELU 1, SILU 2,
+// GELU_EXACT 3, RELU 4, MISH 5, TANH 6, LEAKY_RELU 7, SIGMOID 8,
+// LEAKY_RELU_ONE_PERCENT 9. Every bias-activation kernel routes through this
+// one function, matching `apply_activation` in `pointwise.cuh`, so a code
+// cannot be handled in one traversal and silently passed through in another.
+__device__ __forceinline__ float apply_activation_code(float value,
+                                                       int activation,
+                                                       float negative_slope) {
+  switch (activation) {
+    case 1:
+      return gelu_tanh(value);
+    case 2:
+      return value / (1.0f + expf(-value));
+    case 3:
+      return 0.5f * value * (1.0f + erff(value * 0.7071067811865475f));
+    case 4:
+      return fmaxf(value, 0.0f);
+    case 5: {
+      const float softplus = value > 20.0f ? value : log1pf(expf(value));
+      return value * tanhf(softplus);
+    }
+    case 6:
+      return tanhf(value);
+    case 7:
+      return value >= 0.0f ? value : negative_slope * value;
+    case 8:
+      return 1.0f / (1.0f + expf(-value));
+    case 9:
+      return value >= 0.0f ? value : 0.01f * value;
+    default:
+      return value;
+  }
+}
+
 __global__ void bias_activation_bf16_kernel(
     const __nv_bfloat16* input, const __nv_bfloat16* bias,
-    __nv_bfloat16* output, int64_t count, int cols, int activation) {
+    __nv_bfloat16* output, int64_t count, int cols, int activation,
+    float negative_slope) {
   int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
   for (; index < count; index += stride) {
     float value = __bfloat162float(input[index]);
     if (bias != nullptr) value += __bfloat162float(bias[index % cols]);
-    if (activation == 1) value = gelu_tanh(value);
-    if (activation == 2) value = value / (1.0f + expf(-value));
-    if (activation == 3)
-      value = 0.5f * value * (1.0f + erff(value * 0.7071067811865475f));
-    if (activation == 4) value = fmaxf(value, 0.0f);
-    output[index] = __float2bfloat16(value);
+    output[index] = __float2bfloat16(
+        apply_activation_code(value, activation, negative_slope));
   }
 }
 
@@ -492,7 +527,8 @@ __global__ void bias_qkv_in_place_bf16_packed4_kernel(
 
 __global__ void bias_activation_bf16_packed2_kernel(
     const __nv_bfloat16* input, const __nv_bfloat16* bias,
-    __nv_bfloat16* output, int64_t pair_count, int cols, int activation) {
+    __nv_bfloat16* output, int64_t pair_count, int cols, int activation,
+    float negative_slope) {
   int64_t pair_index =
       static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
@@ -511,29 +547,16 @@ __global__ void bias_activation_bf16_packed2_kernel(
       first += __bfloat162float(packed_bias.x);
       second += __bfloat162float(packed_bias.y);
     }
-    if (activation == 1) {
-      first = gelu_tanh(first);
-      second = gelu_tanh(second);
-    }
-    if (activation == 2) {
-      first = first / (1.0f + expf(-first));
-      second = second / (1.0f + expf(-second));
-    }
-    if (activation == 3) {
-      first = 0.5f * first * (1.0f + erff(first * 0.7071067811865475f));
-      second = 0.5f * second * (1.0f + erff(second * 0.7071067811865475f));
-    }
-    if (activation == 4) {
-      first = fmaxf(first, 0.0f);
-      second = fmaxf(second, 0.0f);
-    }
-    output2[pair_index] = __floats2bfloat162_rn(first, second);
+    output2[pair_index] = __floats2bfloat162_rn(
+        apply_activation_code(first, activation, negative_slope),
+        apply_activation_code(second, activation, negative_slope));
   }
 }
 
 __global__ void bias_activation_bf16_packed4_kernel(
     const __nv_bfloat16* input, const __nv_bfloat16* bias,
-    __nv_bfloat16* output, int64_t quad_count, int cols, int activation) {
+    __nv_bfloat16* output, int64_t quad_count, int cols, int activation,
+    float negative_slope) {
   int64_t quad_index =
       static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
@@ -556,25 +579,9 @@ __global__ void bias_activation_bf16_packed4_kernel(
       values[2] += __bfloat162float(packed_bias.high.x);
       values[3] += __bfloat162float(packed_bias.high.y);
     }
-    if (activation == 1) {
 #pragma unroll
-      for (int i = 0; i < 4; ++i) values[i] = gelu_tanh(values[i]);
-    }
-    if (activation == 2) {
-#pragma unroll
-      for (int i = 0; i < 4; ++i)
-        values[i] = values[i] / (1.0f + expf(-values[i]));
-    }
-    if (activation == 3) {
-#pragma unroll
-      for (int i = 0; i < 4; ++i)
-        values[i] = 0.5f * values[i] *
-                    (1.0f + erff(values[i] * 0.7071067811865475f));
-    }
-    if (activation == 4) {
-#pragma unroll
-      for (int i = 0; i < 4; ++i) values[i] = fmaxf(values[i], 0.0f);
-    }
+    for (int i = 0; i < 4; ++i)
+      values[i] = apply_activation_code(values[i], activation, negative_slope);
     output4[quad_index] = Bf16x4{
         __floats2bfloat162_rn(values[0], values[1]),
         __floats2bfloat162_rn(values[2], values[3]),

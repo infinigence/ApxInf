@@ -66,8 +66,8 @@ pub use ops::{F64RecurrenceState, PreparedRecurrence, RecurrenceCoefficients};
 pub use ops::PreparedIndexedMean;
 
 pub use ops::{
-    conv1d, conv_transpose1d, snake_beta, Conv1dArgs, Conv1dPadding, ConvTranspose1dArgs,
-    SnakeBetaArgs,
+    conv_transpose1d, snake_beta, vocoder_conv1d, Conv1dPadding, ConvTranspose1dArgs,
+    SnakeBetaArgs, VocoderConv1dArgs,
 };
 
 pub use ops::rms_norm_apply_precomputed;

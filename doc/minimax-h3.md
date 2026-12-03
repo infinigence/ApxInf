@@ -80,7 +80,7 @@ of each stream, video VAE decode, audio VAE decode.
   prepared `ExecutionSession`, so intermediates come from a fixed arena and the GEMM and attention executions are bound once.
   `APXINF_H3_VAE_BATCH` raises the tile batch where memory allows; `APXINF_H3_DROP_PLAN` frees the denoising plan before decoding.
 - **Audio VAE** (`weights/audio_vae.rs`, `model/blocks/audio_vae.rs`, `model_runner/audio.rs`): BigVGAN decoder, FP32 throughout, on the new
-  `apxinf-cuda-new` operators `conv1d`, `conv_transpose1d` and `snake_beta` (below). 260 MB resident.
+  `apxinf-cuda-new` operators `vocoder_conv1d`, `conv_transpose1d` and `snake_beta` (below). 260 MB resident.
 - **Preparation** (`model_runner/prepare.rs`): a plan per `(layout, steps)` holds the persistent latents, text rows and head outputs and a
   captured CUDA Graph of the 50-block forward; between replays only the step's AdaLN table and folded heads are copied.
 - **Environment variables**. `APXINF_H3_EAGER` (run the DiT eagerly instead of replaying the captured graph: debugging, parity checks),
@@ -88,8 +88,9 @@ of each stream, video VAE decode, audio VAE decode.
   and `APXINF_H3_DROP_PLAN` are on when set to any value, including `0`. `APXINF_H3_VAE_SESSION=0|off` decodes the video without a
   prepared session. `APXINF_H3_TE_PIN` is `0|off` (never page-lock), `1|on` (page-lock, and fail the load if that is refused) or unset
   (automatic). `APXINF_H3_VAE_BATCH=<tiles>` must be a positive integer; anything else fails the load.
-- **Additions to `apxinf-cuda-new`**: FP32 `ops::conv1d` (zero or replicate padding, stride, dilation, dense or depthwise),
-  `ops::conv_transpose1d` (replicate input padding, left crop, output scale, dense or depthwise) and `ops::snake_beta`, with catalog entries
+- **Additions to `apxinf-cuda-new`**: the FP32 `ops::conv1d::vocoder` family — `ops::vocoder_conv1d` (zero or replicate padding, stride, dilation, dense or depthwise),
+  `ops::conv_transpose1d` (replicate input padding, left crop, output scale, dense or depthwise) and `ops::snake_beta`, alongside the channel-last
+  `ops::conv1d` provider path, with catalog entries
   in `cuda-operator.md` and behaviour tests against FP64 references. They are direct kernels rather than GEMM lowerings.
 - **Additions to `apxinf-model`**: `video.rs` (`VideoRequest`, `GeneratedVideo`, `VideoRuntime`), `LoadedModel::Video`
   (`video_mut`, `generate_video`).

@@ -15,14 +15,14 @@ use crate::generation_config::{
     load_generation_options, GenerationConfigSource, GenerationOptions,
 };
 use crate::image::{GeneratedImage, ImageRequest, ImageRuntime};
-use crate::video::{GeneratedVideo, VideoRequest, VideoRuntime};
 use crate::llm_trait::{
     GeneratedToken, GenerationOutput, GenerationRequest, LlmCapabilities, LlmInput, LlmTrait,
 };
 use crate::pi05::Pi05Config;
 use crate::profiling::GenerationProfile;
 use crate::registry;
-use crate::speech::{GeneratedAudio, SpeechRequest, SpeechRuntime};
+use crate::tts_trait::{GeneratedAudio, TtsRequest, TtsTrait};
+use crate::video::{GeneratedVideo, VideoRequest, VideoRuntime};
 use crate::vla::{
     Action, ExecutionPolicy, InferenceSpec, PreparedInference, VlaRequest, VlaRuntime,
 };
@@ -80,8 +80,9 @@ pub struct LoadOptions {
     /// on recipe misses during preparation or first execution. When false,
     /// missing records resolve once to a safe inference fallback.
     pub autotune: bool,
-    /// Maximum number of fixed-length d3 text CUDA Graph profiles retained in
-    /// memory. `None` uses the d3 runtime's safe default.
+    /// Maximum number of fixed-length d3 text profiles retained in memory
+    /// (CUDA Graphs on CUDA, compiled MLX callables on Metal). `None` uses the
+    /// d3 runtime's safe default.
     pub d3_text_profile_limit: Option<usize>,
     /// Sum of token capacities across retained d3 text profiles. `None` uses
     /// the d3 runtime's safe default. A single request may exceed the budget.
@@ -113,7 +114,7 @@ pub enum LoadedModel {
     Decision(DecisionModel),
     Image(Box<dyn ImageRuntime>),
     Video(Box<dyn VideoRuntime>),
-    Speech(Box<dyn SpeechRuntime>),
+    Tts(Box<dyn TtsTrait>),
 }
 
 impl LoadedModel {
@@ -131,7 +132,7 @@ impl LoadedModel {
             Self::Decision(_) => Err(Error::Other("loaded model is decision, not text".into())),
             Self::Image(_) => Err(Error::Other("loaded model is image, not text".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not text".into())),
-            Self::Speech(_) => Err(Error::Other("loaded model is speech, not text".into())),
+            Self::Tts(_) => Err(Error::Other("loaded model is tts, not text".into())),
         }
     }
 
@@ -142,7 +143,7 @@ impl LoadedModel {
             Self::Decision(_) => Err(Error::Other("loaded model is decision, not VLA".into())),
             Self::Image(_) => Err(Error::Other("loaded model is image, not VLA".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not VLA".into())),
-            Self::Speech(_) => Err(Error::Other("loaded model is speech, not VLA".into())),
+            Self::Tts(_) => Err(Error::Other("loaded model is tts, not VLA".into())),
         }
     }
 
@@ -153,7 +154,7 @@ impl LoadedModel {
             Self::Vla(_) => Err(Error::Other("loaded model is VLA, not decision".into())),
             Self::Image(_) => Err(Error::Other("loaded model is image, not decision".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not decision".into())),
-            Self::Speech(_) => Err(Error::Other("loaded model is speech, not decision".into())),
+            Self::Tts(_) => Err(Error::Other("loaded model is tts, not decision".into())),
         }
     }
 
@@ -180,7 +181,7 @@ impl LoadedModel {
             Self::Vla(_) => Err(Error::Other("loaded model is VLA, not decision".into())),
             Self::Image(_) => Err(Error::Other("loaded model is image, not decision".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not decision".into())),
-            Self::Speech(_) => Err(Error::Other("loaded model is speech, not decision".into())),
+            Self::Tts(_) => Err(Error::Other("loaded model is tts, not decision".into())),
         }
     }
 
@@ -191,7 +192,7 @@ impl LoadedModel {
             Self::Vla(_) => Err(Error::Other("loaded model is VLA, not decision".into())),
             Self::Image(_) => Err(Error::Other("loaded model is image, not decision".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not decision".into())),
-            Self::Speech(_) => Err(Error::Other("loaded model is speech, not decision".into())),
+            Self::Tts(_) => Err(Error::Other("loaded model is tts, not decision".into())),
         }
     }
 
@@ -202,7 +203,7 @@ impl LoadedModel {
             Self::Vla(_) => Err(Error::Other("loaded model is VLA, not decision".into())),
             Self::Image(_) => Err(Error::Other("loaded model is image, not decision".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not decision".into())),
-            Self::Speech(_) => Err(Error::Other("loaded model is speech, not decision".into())),
+            Self::Tts(_) => Err(Error::Other("loaded model is tts, not decision".into())),
         }
     }
 
@@ -217,7 +218,30 @@ impl LoadedModel {
             Self::Decision(model) => Ok(model.capabilities()),
             Self::Image(_) => Err(Error::Other("loaded model is image, not text".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not text".into())),
-            Self::Speech(_) => Err(Error::Other("loaded model is speech, not text".into())),
+            Self::Tts(_) => Err(Error::Other("loaded model is tts, not text".into())),
+        }
+    }
+
+    pub fn sequence_capacity(&self) -> Option<usize> {
+        match self {
+            Self::Text { model, .. } => model.sequence_capacity(),
+            _ => None,
+        }
+    }
+
+    pub fn vision_contract(&self) -> Option<&crate::vision_preprocess::VisionContract> {
+        match self {
+            Self::Text { model, .. } => model.vision_contract(),
+            _ => None,
+        }
+    }
+
+    pub fn prepare_images(
+        &self, tokens: &[u32], images: &[crate::vision_preprocess::DecodedImage], limit: usize,
+    ) -> Result<crate::vision_preprocess::PreparedVision> {
+        match self {
+            Self::Text { model, .. } => model.prepare_images(tokens, images, limit),
+            _ => Err(Error::Other("decoded image generation needs a text runtime".into())),
         }
     }
 
@@ -240,8 +264,8 @@ impl LoadedModel {
             Self::Video(_) => Err(Error::Other(
                 "video models do not use autoregressive generation defaults".into(),
             )),
-            Self::Speech(_) => Err(Error::Other(
-                "speech models do not use autoregressive generation defaults".into(),
+            Self::Tts(_) => Err(Error::Other(
+                "tts models do not use autoregressive generation defaults".into(),
             )),
         }
     }
@@ -287,7 +311,7 @@ impl LoadedModel {
             Self::Decision(_) => Err(Error::Other("loaded model is decision, not text".into())),
             Self::Image(_) => Err(Error::Other("loaded model is image, not text".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not text".into())),
-            Self::Speech(_) => Err(Error::Other("loaded model is speech, not text".into())),
+            Self::Tts(_) => Err(Error::Other("loaded model is tts, not text".into())),
         }
     }
 
@@ -298,7 +322,7 @@ impl LoadedModel {
             Self::Vla(_) => Err(Error::Other("loaded model is VLA, not image".into())),
             Self::Decision(_) => Err(Error::Other("loaded model is decision, not image".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not image".into())),
-            Self::Speech(_) => Err(Error::Other("loaded model is speech, not image".into())),
+            Self::Tts(_) => Err(Error::Other("loaded model is tts, not image".into())),
         }
     }
 
@@ -313,7 +337,7 @@ impl LoadedModel {
             Self::Vla(_) => Err(Error::Other("loaded model is VLA, not video".into())),
             Self::Decision(_) => Err(Error::Other("loaded model is decision, not video".into())),
             Self::Image(_) => Err(Error::Other("loaded model is image, not video".into())),
-            Self::Speech(_) => Err(Error::Other("loaded model is speech, not video".into())),
+            Self::Tts(_) => Err(Error::Other("loaded model is tts, not video".into())),
         }
     }
 
@@ -321,19 +345,45 @@ impl LoadedModel {
         self.video_mut()?.generate(request)
     }
 
-    pub fn speech_mut(&mut self) -> Result<&mut dyn SpeechRuntime> {
+    pub fn tts_mut(&mut self) -> Result<&mut dyn TtsTrait> {
         match self {
-            Self::Speech(model) => Ok(&mut **model),
-            Self::Text { .. } => Err(Error::Other("loaded model is text, not speech".into())),
-            Self::Vla(_) => Err(Error::Other("loaded model is VLA, not speech".into())),
-            Self::Decision(_) => Err(Error::Other("loaded model is decision, not speech".into())),
-            Self::Image(_) => Err(Error::Other("loaded model is image, not speech".into())),
-            Self::Video(_) => Err(Error::Other("loaded model is video, not speech".into())),
+            Self::Tts(model) => Ok(&mut **model),
+            Self::Text { .. } => Err(Error::Other("loaded model is text, not tts".into())),
+            Self::Vla(_) => Err(Error::Other("loaded model is VLA, not tts".into())),
+            Self::Decision(_) => Err(Error::Other("loaded model is decision, not tts".into())),
+            Self::Image(_) => Err(Error::Other("loaded model is image, not tts".into())),
+            Self::Video(_) => Err(Error::Other("loaded model is video, not tts".into())),
         }
     }
 
-    pub fn synthesize(&mut self, request: &SpeechRequest<'_>) -> Result<GeneratedAudio> {
-        self.speech_mut()?.synthesize(request)
+    pub fn synthesize(&mut self, request: &TtsRequest<'_>) -> Result<GeneratedAudio> {
+        self.tts_mut()?.synthesize(request)
+    }
+
+    /// Stop at the next token boundary and return the published prefix.
+    pub fn generate_streaming_cancellable(
+        &mut self,
+        input: LlmInput<'_>,
+        options: &GenerationOptions,
+        cancel: &crate::GenerationCancellation,
+        mut on_token: impl FnMut(GeneratedToken),
+    ) -> Result<GenerationOutput> {
+        let effective = GenerationOptions::apxinf_defaults()
+            .overlay(self.generation_defaults()?)
+            .overlay(options);
+        match self {
+            Self::Text { model, .. } => model.generate_streaming_cancellable_dyn(
+                GenerationRequest {
+                    input,
+                    options: &effective,
+                },
+                cancel,
+                &mut on_token,
+            ),
+            _ => Err(Error::Other(
+                "loaded model does not support text generation".into(),
+            )),
+        }
     }
 
     pub fn reset(&mut self) -> Result<()> {
@@ -560,7 +610,9 @@ impl AutoModel {
             ));
         }
 
-        if matches!(model_name, "d3" | "d3-cuda") {
+        // On Metal, fall through to the registered `metal_d3` port, which
+        // `metal_registry_name` resolves from the detected `d3` name.
+        if matches!(model_name, "d3" | "d3-cuda") && !matches!(device, Device::Metal(_)) {
             #[cfg(feature = "cuda")]
             return crate::d3::load::load_with_cuda_new(path, device, options);
 
@@ -1030,7 +1082,7 @@ mod tests {
         config.validate().unwrap();
     }
 
-    /// The MiniMax-H3 loaders accept `model_variant` `auto` and `int8_convrot`; admission must let those reach them.
+    /// The MiniMax-H3 and MiniMax-H3-Image loaders accept `model_variant` `auto` and `int8_convrot`; admission must let those reach them.
     #[test]
     fn minimax_h3_families_admit_their_model_variants() {
         for name in [

@@ -1,11 +1,11 @@
 // Copyright 2026 ApxInf contributors.
-// Fixed family launchers of the FP32 1-D convolution operators; kernel bodies live in kernels/custom/conv1d.cuh.
+// Fixed family launchers of the FP32 1-D convolution operators; kernel bodies live in kernels/custom/conv1d_f32.cuh.
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cstdint>
 
-#include "../../kernels/custom/conv1d.cuh"
+#include "../../kernels/custom/conv1d_f32.cuh"
 
 namespace {
 using apxinf::conv1d::Geometry;

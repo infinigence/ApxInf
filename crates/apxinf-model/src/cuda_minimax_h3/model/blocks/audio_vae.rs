@@ -3,7 +3,7 @@
 //! the 1-D convolution operators of `apxinf-cuda-new`. The two stereo channels are decoded as a batch of two mono signals.
 use super::util::alloc;
 use crate::cuda_minimax_h3::backend::ops::{
-    self, Conv1dArgs, Conv1dPadding, ConvTranspose1dArgs, SnakeBetaArgs,
+    self, Conv1dPadding, ConvTranspose1dArgs, SnakeBetaArgs, VocoderConv1dArgs,
 };
 use crate::cuda_minimax_h3::backend::CudaContext;
 use crate::cuda_minimax_h3::config::*;
@@ -41,9 +41,9 @@ impl AudioVaeBlocks {
         let [batch, _, len] = dims(x);
         let out_channels = conv.weight.shape().dims()[0];
         let out = alloc(&self.ctx, &[batch, out_channels, len], DType::F32)?;
-        ops::conv1d(
+        ops::vocoder_conv1d(
             &self.ctx,
-            Conv1dArgs {
+            VocoderConv1dArgs {
                 input: x,
                 weight: &conv.weight,
                 bias: conv.bias.as_ref(),
@@ -88,9 +88,9 @@ impl AudioVaeBlocks {
             },
         )?;
         let down = alloc(ctx, &[batch, channels, len], DType::F32)?;
-        ops::conv1d(
+        ops::vocoder_conv1d(
             ctx,
-            Conv1dArgs {
+            VocoderConv1dArgs {
                 input: &up,
                 weight: &act.down_filter,
                 bias: None,
@@ -134,9 +134,9 @@ impl AudioVaeBlocks {
         let w = &*self.weights;
         let [batch, _, frames] = dims(latents);
         let lifted = alloc(ctx, &[batch, AUDIO_MEL_DIM, frames], DType::F32)?;
-        ops::conv1d(
+        ops::vocoder_conv1d(
             ctx,
-            Conv1dArgs {
+            VocoderConv1dArgs {
                 input: latents,
                 weight: &w.dec_in.weight,
                 bias: w.dec_in.bias.as_ref(),
