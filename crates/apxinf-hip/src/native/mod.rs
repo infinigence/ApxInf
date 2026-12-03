@@ -31,26 +31,45 @@ use apxinf_core::{DType, Error, NormalGenerator, Result, Tensor};
 
 pub use arena::HipArena;
 pub use attention::{
-    attention, attention_apxinf_for_test, attention_counts, attention_kernel,
-    attention_qkv_packed, attention_scratch_elements, reset_attention_counts, AttentionGeometry,
-    AttentionKernel,
+    act_cross_attention, act_cross_attention_single, act_cross_attention_single_splitk4,
+    act_cross_reset_counters, act_cross_scratch_elements, act_cross_w32_splitk4,
+    act_self_attention, act_self_attention_mrope, attention, attention_apxinf_for_test,
+    attention_counts, attention_image_bias, attention_kernel, attention_masked,
+    attention_masked_ck_composite, attention_masked_lse, attention_masked_tiled,
+    attention_masked_wmma, attention_masked_wmma_precomputed,
+    attention_masked_wmma_precomputed_strided, attention_qkv_packed,
+    attention_scratch_elements, causal_lse, ctx_kv_norm_pack_w32,
+    ctx_kv_pack_w32_layer_elements, folded_attention_count, merge_attention,
+    pooling_attention_biased, prep_text_attn_meta, reset_attention_counts,
+    AttentionGeometry, AttentionKernel,
 };
 pub use elementwise::{
-    add_position, bias_activation, copy_columns, copy_row_range, copy_rows, embedding,
-    euler_update, gather_rows, geglu, rgb_to_patches, scatter_rows, silu_mul, split_qkv_axial_rope,
-    split_qkv_bias, split_qkv_rope, Activation, EmbeddingScale, HipDeviceBytes, ImageLayout,
-    PreparedRowIndices, QkvRope,
+    add_position, bias_activation, bias_gated_residual, column_mask, copy_columns, copy_row_range, copy_rows,
+    copy_rows_strided, embedding,
+    euler_update, euler_update_masked, gather_rows, gather_rows_repeating,
+    gather_rows_repeating_concat, gather_rows_repeating_concat_and_pool, gated_residual, gated_residual_at, geglu, geglu_transposed,
+    rgb_to_patches,
+    packed_silu_mul, pooled_query, scatter_rows, silu_mul,
+    split_qkv_axial_rope, split_qkv_bias, split_qkv_rope, split_qkv_widths,
+    Activation, EmbeddingScale,
+    HipDeviceBytes, ImageLayout, PreparedRowIndices, QkvRope,
 };
 pub use gemm::{
-    dispatch_counts, gemm, gemm_bias_activation, recorded_shapes, reset_dispatch_counts,
-    reset_recorded_shapes, routed_shapes, Provider,
+    dispatch_counts, gemm, gemm_batched, gemm_batched_strided_a, gemm_bias_activation, gemm_nt, gemm_strided_c, recorded_shapes,
+    reset_dispatch_counts, reset_recorded_shapes, routed_shapes, Provider,
 };
 pub use norm::{
-    ada_gate_residual_rms_norm, ada_layer_norm, ada_rms_norm, bias_residual,
-    bias_residual_ada_layer_norm, bias_residual_layer_norm, bias_residual_rms_norm, layer_norm,
-    rms_norm,
+    ada_gate_residual_rms_norm, ada_gate_residual_rms_norm_at, ada_layer_norm, ada_rms_norm,
+    ada_rms_norm_at, bias_residual, bias_residual_ada_layer_norm, bias_residual_layer_norm,
+    add_position_layer_norm_qkv, bias_residual_layer_norm_qkv, bias_residual_rms_norm, layer_norm, layer_norm_qkv, rms_norm,
+    ada_gate_residual_rms_norm_768_splitk_at, m10_w32_gate_up_silu, m10_w32_gemm_bias,
+    gemm_bias_gelu_2lds, gemm_gate_up_silu_2lds, m10_w32_gemm_splitk, pack_128x32, pack_gate_up_128x32, pack_w32_gate_up,
+    pack_w32_n2, rms_norm_per_head, QKV_ONES_PAD,
 };
-pub use rope::{apply_mrope, apply_vision_2d, rms_norm_apply_mrope_qk};
+pub use rope::{
+    apply_mrope, apply_vision_2d, mrope_sincos_table, rms_norm_apply_mrope_qk,
+    rms_norm_apply_mrope_qk_table, rms_norm_apply_mrope_qk_table_strided_k_out,
+};
 
 use crate::runtime::HipContext;
 
@@ -137,6 +156,16 @@ fn require_numel(tensor: &Tensor, numel: usize, expected: impl FnOnce() -> Strin
 }
 
 /// Device address of a BF16 tensor on this context's device.
+/// Device address of an F32 tensor on this context's device.
+fn f32_ptr(ctx: &HipContext, tensor: &Tensor) -> Result<*mut c_void> {
+    if tensor.dtype() != apxinf_core::DType::F32 {
+        return Err(apxinf_core::Error::Contract(
+            "apxinf-hip native: tensor must be f32",
+        ));
+    }
+    ctx.ptr(tensor)
+}
+
 fn bf16_ptr(ctx: &HipContext, tensor: &Tensor) -> Result<*mut c_void> {
     require_bf16(tensor)?;
     ctx.ptr(tensor)

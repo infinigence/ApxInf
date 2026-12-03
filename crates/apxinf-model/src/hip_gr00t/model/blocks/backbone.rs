@@ -213,6 +213,8 @@ fn text_layer(
         eps,
         text.rope_theta,
         text.mrope_section,
+        heads * head_dim,
+        kv_heads * head_dim,
         &q_rotated,
         &k_rotated,
     )?;

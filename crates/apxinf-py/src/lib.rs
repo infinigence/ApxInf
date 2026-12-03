@@ -1591,6 +1591,8 @@ impl ModelRunner {
             assets: assets.unwrap_or_default(),
             autotune,
             num_views,
+            num_flow_steps,
+            action_horizon,
             config,
             execution_policy: execution.map(parse_execution_policy).transpose()?,
             ..LoadOptions::default()
