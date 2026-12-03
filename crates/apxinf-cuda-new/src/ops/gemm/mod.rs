@@ -11,6 +11,10 @@ mod gemv;
 pub(crate) mod nvfp4_scales;
 mod observer;
 mod weight;
+mod weight_gemv;
+pub use weight_gemv::block_quantized_weight_gemv;
+#[cfg(test)]
+pub(crate) use weight_gemv::DOC_IDS as FIXED_DOC_IDS;
 pub use weight::{OutputMajorSlot, RepackedWeight};
 
 pub use contracts::{

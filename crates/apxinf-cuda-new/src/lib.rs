@@ -69,3 +69,6 @@ pub use ops::rms_norm_apply_precomputed;
 
 /// BF16 staged exact-erf GELU GEMM.
 pub use ops::gemm_gelu_exact;
+
+/// Fixed weight-only block-quantized projection.
+pub use ops::block_quantized_weight_gemv;
