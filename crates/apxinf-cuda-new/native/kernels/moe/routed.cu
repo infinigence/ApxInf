@@ -301,7 +301,7 @@ __global__ void nvfp4_swiglu_warp_kernel(
     const bool valid_route = expert >= 0 && expert < experts && token >= 0 &&
                              token < tokens;
     if (cache_activation) {
-      for (int feature = threadIdx.x; feature < hidden; feature += blockDim.x) {
+      for (int64_t feature = threadIdx.x; feature < hidden; feature += blockDim.x) {
         shared_activation[feature] =
             valid_route
                 ? input[static_cast<int64_t>(token) * hidden + feature]
@@ -372,7 +372,7 @@ __global__ void nvfp4_down_warp_kernel(
         static_cast<int>(tile % output_tiles) * kWarpsPerBlock + warp;
     const int expert = routed ? assignment_expert_ids[row] : 0;
     if (cache_activation) {
-      for (int feature = threadIdx.x; feature < intermediate;
+      for (int64_t feature = threadIdx.x; feature < intermediate;
            feature += blockDim.x) {
         shared_activation[feature] =
             intermediate_input[static_cast<int64_t>(row) * intermediate +
@@ -447,7 +447,7 @@ __global__ void combine_kernel(
   }
   __syncthreads();
 
-  for (int dimension = threadIdx.x; dimension < hidden;
+  for (int64_t dimension = threadIdx.x; dimension < hidden;
        dimension += blockDim.x) {
     float result = 0.0f;
     for (int slot = 0; slot < top_k; ++slot) {
@@ -484,7 +484,7 @@ __global__ void add_shared_kernel(
   const float gate = gate_logit >= 0.0f
                          ? 1.0f / (1.0f + expf(-gate_logit))
                          : expf(gate_logit) / (1.0f + expf(gate_logit));
-  for (int dimension = threadIdx.x; dimension < hidden;
+  for (int64_t dimension = threadIdx.x; dimension < hidden;
        dimension += blockDim.x) {
     const int64_t offset = static_cast<int64_t>(token) * hidden + dimension;
     output[offset] = from_float<T>(as_float(routed_output[offset]) +
