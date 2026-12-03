@@ -1,6 +1,6 @@
 ---
 name: ncu-report
-description: Diagnose why a CUDA kernel is slow on NVIDIA Thor (sm_110, GB10B) or Jetson Orin (sm_87, GB10B/GA10B) — and refuse to guess when the chip cannot answer. Use when profiling a kernel, reading an ncu report, asking "为什么这个 kernel 慢" / "profile 一下" / "这个算子还有多少空间", or when you already have a bandwidth gap from the graph-level tool and need the cause. Not for Blackwell B200 (sm_100) diagnosis — that profile is unverified here.
+description: Diagnose CUDA kernel bottlenecks with Nsight Compute on NVIDIA Thor (SM110, sm_110a, GB10B) and Jetson Orin (SM87, sm_87, GA10B). Use for ncu reports and raw CSVs, low bandwidth or stalls, "为什么这个 kernel 慢", and when end-to-end optimization reaches a specific Thor or Orin kernel. Reports the measured cause or marks it unassessable.
 ---
 
 # ncu-report — cause, not a report
@@ -15,30 +15,30 @@ whether a change helped, what the end-to-end effect was — belongs to the graph
 
 - It does not decide **what to optimise**. That is the flow analysis (which node, how many µs).
 - It does not decide **whether a change worked**. That is paired end-to-end A/B.
-- It does not carry optimising knowledge. That is the technique catalog, keyed by
-  `(arch, cause)`.
+- The project [kernel-wiki skill](../kernel-wiki/SKILL.md) looks up measured
+  techniques by architecture and bottleneck state after diagnosis.
 
 The split is deliberate: this skill produces the middle column — the **why** — and nothing else.
 
-## Quickstart
+## Run from the repository root
 
-```bash
-# 1. Prove what this machine can actually answer, before trusting anything.
-python3 -m ncu_report probe --arch sm110        # Thor
-python3 -m ncu_report probe --arch sm87         # Orin
+Use a Python interpreter with PyYAML. If `python3 -c 'import yaml'` fails,
+use `devlocal/kernel-tuning-skills/.venv/bin/python` in the commands below.
+To create that interpreter, run `python3 -m venv devlocal/kernel-tuning-skills/.venv`
+and `devlocal/kernel-tuning-skills/.venv/bin/python -m pip install PyYAML`.
 
-# 2. Collect. `-o` is mandatory: with --csv to stdout, the target program's own
-#    output is interleaved into the CSV and silently corrupts it.
-python3 -m ncu_report collect --arch sm110 --app ./bench --kernel my_kernel \
-        -o run.ncu-rep --set full
-
-# 3. Diagnose.
-python3 -m ncu_report judge --arch sm110 --report run.ncu-rep
-python3 -m ncu_report judge --arch sm110 --report raw.csv --show-slots
-```
-
-Requirements: `pip install pyyaml`. `ncu_report` (the Nsight Python module) is **not**
-required — everything is parsed from `ncu --csv`.
+- **Existing raw CSV.** Run
+  `PYTHONPATH=skills/ncu-report/scripts python3 -m ncu_report judge --arch sm110 --report raw.csv --show-slots`.
+  This runs offline. Use `--arch sm87` for Orin. Report the primary cause and its measured evidence.
+- **Existing `.ncu-rep`.** Run the same `judge` command with that file and an
+  available `ncu` for CSV export.
+- **New collection.** On the target board, run
+  `PYTHONPATH=skills/ncu-report/scripts python3 -m ncu_report probe --arch sm110`.
+  Then run
+  `PYTHONPATH=skills/ncu-report/scripts python3 -m ncu_report collect --arch sm110 --kernel my_kernel -o run.ncu-rep --set full --app ./bench`.
+  Put collector options before `--app`. Arguments after the executable go to the target program.
+  Exporting from `.ncu-rep` keeps the target program's output out of the CSV.
+  Diagnose the resulting report with `judge`.
 
 ## The eight causes
 
@@ -68,7 +68,7 @@ produce the same verdict on every chip.
 `probe` is the self-certification step: it reports which slots resolve here and which do not.
 **Read its output before believing any diagnosis.**
 
-Three things measured the hard way on Thor/Orin, all encoded in the profiles:
+Collection details for Thor and Orin:
 
 1. **`ncu --query-metrics` in base mode is not an availability oracle.** The entire `dram__`
    and `launch__` families are missing from that listing on these chips yet present and
@@ -77,9 +77,9 @@ Three things measured the hard way on Thor/Orin, all encoded in the profiles:
 2. **`--query-metrics-mode suffix` is not authoritative either.** It answers "does this
    *base* name have suffixes", and rejects names that a real report nonetheless contains.
    The only ground truth is a report you actually collected.
-3. **`--cache-control none` is a correctness requirement here.** With the default, ncu
-   flushes caches between replay passes and every L2-resident kernel reports ~11% hit rate.
-   Anyone measuring a prefetch change with defaults will conclude the opposite of the truth.
+3. The Thor profile uses `--cache-control none` to preserve cache state during
+   replay. Evaluate prefetch gains with paired end-to-end A/B measurements and
+   use Nsight Compute to diagnose the observed behavior.
 
 ## When the GPU is busy
 
