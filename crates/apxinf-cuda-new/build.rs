@@ -466,6 +466,7 @@ fn main() {
     generic_sources.push(native.join("kernels/custom/pointwise_ops.cu"));
     generic_sources.push(native.join("kernels/custom/quantization_ops.cu"));
     generic_sources.push(native.join("kernels/custom/gemv.cu"));
+    generic_sources.push(native.join("kernels/custom/nvfp4_weight_gemv.cu"));
     generic_sources.push(native.join("kernels/custom/elementwise_ops.cu"));
     generic_sources.push(native.join("kernels/custom/cache_ops.cu"));
     generic_sources.push(native.join("kernels/custom/quant_ops.cu"));

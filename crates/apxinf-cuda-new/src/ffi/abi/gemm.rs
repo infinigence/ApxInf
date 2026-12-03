@@ -89,6 +89,17 @@ unsafe extern "C" {
         alpha: f32,
         stream: CudaStream,
     ) -> i32;
+    pub(crate) fn apxinf_gemm_nvfp4_weight_gemv(
+        activation: *const c_void,
+        qweights: *const c_void,
+        block_scales: *const c_void,
+        global_scale: *const c_void,
+        output: *mut c_void,
+        n: i64,
+        k: i64,
+        rows: i64,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn apxinf_gemm_prepare(
         runtime: Runtime,
         spec: *const Spec,
