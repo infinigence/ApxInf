@@ -12,10 +12,10 @@
 mod backend;
 // Host-side modules whose only consumers are the CUDA model; they still compile (and their CPU tests run)
 // without the feature, where nothing uses them.
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[cfg(any(feature = "cuda", test))]
 mod config;
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-mod geometry;
+#[cfg(any(feature = "cuda", test))]
+mod math;
 #[cfg(feature = "cuda")]
 pub(crate) mod load;
 #[cfg(feature = "cuda")]
@@ -25,10 +25,12 @@ mod model_runner;
 #[cfg(feature = "cuda")]
 mod weights;
 
+#[cfg(any(feature = "cuda", test))]
 pub use config::MolmoAct2Config;
 
 #[cfg(feature = "cuda")]
 pub(super) fn register_builtin() {
     crate::registry::register("cuda_molmoact2", load::load_registered);
     crate::registry::register("molmoact2", load::load_registered);
+    crate::registry::register("molmoact2-cuda", load::load_registered);
 }

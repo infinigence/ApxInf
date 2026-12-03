@@ -2,7 +2,7 @@
 //! with round-to-nearest-even (the conversion the official BF16 load performs).
 use apxinf_core::{DType, Error, Result, Shape, Tensor};
 use half::bf16;
-use std::{collections::BTreeMap, path::Path};
+use std::collections::BTreeMap;
 
 fn bad(what: impl std::fmt::Display) -> Error {
     Error::Other(format!("MolmoAct2 weights: {what}"))
@@ -99,30 +99,6 @@ pub(super) fn slice_1d(tensor: &Tensor, start: usize, end: usize) -> Result<Tens
     Tensor::from_bf16(vec![end - start], &tensor.as_bf16()?[start..end])
 }
 
-/// Names of the shards listed by `model.safetensors.index.json`, sorted.
-pub(super) fn shard_files(dir: &Path) -> Result<Vec<std::path::PathBuf>> {
-    let index = dir.join("model.safetensors.index.json");
-    let text = std::fs::read_to_string(&index).map_err(|e| bad(format!("read {}: {e}", index.display())))?;
-    let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| bad(format!("index: {e}")))?;
-    let map = value
-        .get("weight_map")
-        .and_then(|m| m.as_object())
-        .ok_or_else(|| bad("index has no weight_map"))?;
-    let mut shards: Vec<String> = map.values().filter_map(|v| v.as_str().map(str::to_owned)).collect();
-    shards.sort();
-    shards.dedup();
-    if shards.is_empty() {
-        return Err(bad("index lists no shards"));
-    }
-    for s in &shards {
-        let p = Path::new(s);
-        if p.is_absolute() || p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
-            return Err(bad(format!("unsafe shard path {s}")));
-        }
-    }
-    Ok(shards.into_iter().map(|s| dir.join(s)).collect())
-}
-
 /// Collected, validated BF16 host tensors by checkpoint name, with split tensors already
 /// separated. Consumed strictly: `take` removes, `finish` rejects leftovers.
 pub(super) struct Collected {
@@ -131,6 +107,18 @@ pub(super) struct Collected {
 }
 
 impl Collected {
+    pub fn insert(&mut self, name: String, tensor: Tensor) -> Result<()> {
+        match self.tensors.entry(name) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(tensor);
+                Ok(())
+            }
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                Err(bad(format!("duplicate weight {}", entry.key())))
+            }
+        }
+    }
+
     pub fn take(&mut self, name: &str, shape: &[usize]) -> Result<Tensor> {
         let t = self.tensors.remove(name).ok_or_else(|| bad(format!("missing {name}")))?;
         if t.shape().dims() != shape {

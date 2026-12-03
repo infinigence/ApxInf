@@ -50,7 +50,7 @@ typedef enum {
   APXINF_GATHER_EMBEDDING_SCALE_SQRT_WIDTH = 1,
 } apxinf_gather_embedding_scale_t;
 
-#define APXINF_GATHER_SPEC_VERSION 3u
+#define APXINF_GATHER_SPEC_VERSION 4u
 
 typedef struct {
   uint32_t version;

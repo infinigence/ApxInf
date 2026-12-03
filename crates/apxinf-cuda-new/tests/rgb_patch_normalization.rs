@@ -190,6 +190,13 @@ fn reciprocal_recipe_matches_the_cpu_reference() {
 #[test]
 fn reciprocal_is_a_distinct_recipe_within_one_output_step_of_the_plain_one() {
     let ctx = CudaContext::new(0).unwrap();
+    // One geometry intentionally covers all 256 byte values for these elementwise recipes.
+    // Compare every F32 bit pattern before output casts hide most of the differences.
+    let plain_f32 = run_gather(&ctx, GatherSemantic::RgbToPatches, DType::F32, true).unwrap();
+    let recip_f32 = run_gather(&ctx, GatherSemantic::RgbToPatchesReciprocal, DType::F32, true).unwrap();
+    let f32_differences = plain_f32.iter().zip(&recip_f32)
+        .filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+    assert_eq!(f32_differences, 111 * (plain_f32.len() / 256));
     let plain = run_gather(&ctx, GatherSemantic::RgbToPatches, DType::BF16, true).unwrap();
     let recip = run_gather(&ctx, GatherSemantic::RgbToPatchesReciprocal, DType::BF16, true).unwrap();
     let differing: Vec<usize> = (0..plain.len()).filter(|&i| plain[i].to_bits() != recip[i].to_bits()).collect();

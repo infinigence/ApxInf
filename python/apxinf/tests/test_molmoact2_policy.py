@@ -205,6 +205,23 @@ def test_bos_is_inserted_once():
 # ----------------------------------------------------------------------------- statistics
 
 
+@pytest.mark.parametrize(
+    "key, value, message",
+    [
+        ("q01", [None] + [0.0] * (STATE_DIM - 1), "q01.*finite"),
+        ("q99", [2.0] * (STATE_DIM - 1) + [float("inf")], "q99.*finite"),
+        ("q99", [-10.0] * STATE_DIM, "q99 >= q01"),
+        ("min", 0.0, "min.*shape"),
+        ("max", [[2.0] * STATE_DIM], "max.*shape"),
+    ],
+)
+def test_normalizer_rejects_invalid_checkpoint_statistics(key, value, message):
+    stats = _stats(STATE_DIM)
+    stats[key] = value
+    with pytest.raises(ValueError, match=message):
+        _Q01Q99(stats, STATE_DIM, "state")
+
+
 def test_normalizers_follow_the_masked_q01_q99_rule():
     action = _Q01Q99(_stats(ACTION_DIM), ACTION_DIM, "action")
     x = np.full((10, ACTION_DIM), 0.25, dtype=np.float32)
@@ -482,6 +499,30 @@ def test_new_images_reach_the_runner_and_chw_input_is_accepted():
     assert np.array_equal(runner.calls[0]["rgb"], runner.calls[1]["rgb"])
     assert not np.array_equal(runner.calls[0]["rgb"][1], runner.calls[2]["rgb"][1])
     assert np.array_equal(runner.calls[0]["rgb"][0], runner.calls[2]["rgb"][0])
+
+
+@pytest.mark.parametrize("mode, expected_shape", [("hwc", (3, 224, 3)), ("chw", (224, 3, 3))])
+def test_ambiguous_rgb_requires_explicit_layout(mode, expected_shape):
+    image = np.arange(3 * 224 * 3, dtype=np.uint16).reshape(3, 224, 3).astype(np.uint8)
+    observation = _observation()
+    for key in KEYS:
+        observation[key] = image
+    runner = FakeRunner()
+    frames = []
+
+    def transform(frame):
+        frames.append(frame.copy())
+        return np.zeros((378, 378, 3), np.uint8)
+
+    with pytest.raises(ValueError, match="ambiguous layout"):
+        _policy(runner, image_transform=transform).infer(observation)
+    assert not runner.calls and not frames
+    _policy(runner, image_transform=transform, image_layout=mode).infer(observation)
+    assert len(frames) == len(KEYS)
+    expected = image if mode == "hwc" else image.transpose(1, 2, 0)
+    for frame in frames:
+        assert frame.shape == expected_shape
+        np.testing.assert_array_equal(frame, expected)
 
 
 def test_image_transform_replaces_the_resize_and_is_validated():

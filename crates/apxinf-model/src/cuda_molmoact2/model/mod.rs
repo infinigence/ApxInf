@@ -10,7 +10,8 @@
 //! The VLM context and the adapter output belong to one observation: [`MolmoAct2Model::encode`] runs
 //! them once and the flow reuses the result for every step; a new observation always re-encodes.
 mod blocks;
-pub(super) use blocks::*;
+pub(super) use blocks::HostPlan;
+use blocks::{Bf16Blocks, ContextRows, ExpertCache, ExpertContext, Prepared};
 
 use crate::cuda_molmoact2::backend::ops::{AttentionNumerics, GemmPolicy};
 use crate::cuda_molmoact2::backend::{AttentionPolicy, CudaBuffer, CudaContext};
@@ -39,7 +40,7 @@ impl MolmoAct2Model {
         gemm: GemmPolicy,
         attention: AttentionPolicy,
     ) -> Result<Self> {
-        let blocks = Bf16Blocks::new(ctx, weights, cfg.clone(), gemm, attention, AttentionNumerics::Flexible, true)?;
+        let blocks = Bf16Blocks::new(ctx, weights, cfg.clone(), gemm, attention, AttentionNumerics::Flexible)?;
         let ex = &cfg.expert;
         let cache = blocks.expert_cache(ex.flow_steps, ex.max_action_horizon, LIBERO_ACTION_DIM)?;
         Ok(Self { blocks, cache, cfg })

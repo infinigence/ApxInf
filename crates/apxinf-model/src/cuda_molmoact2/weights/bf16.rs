@@ -112,18 +112,21 @@ fn bad(what: impl std::fmt::Display) -> Error {
 
 /// Host tensor -> CUDA tensor through the backend's own transfer helper.
 pub(in crate::cuda_molmoact2) fn upload(tensor: &Tensor, device: usize) -> Result<Tensor> {
-    apxinf_cuda_new::transfers::to_cuda(tensor, device)
+    crate::cuda_molmoact2::backend::transfers::to_cuda(tensor, device)
 }
 
 /// Upload a checkpoint `[out, in]` linear weight as `[in, out]`.
 fn put_linear(c: &mut Collected, key: String, host_weight: Tensor, device: usize) -> Result<()> {
-    c.tensors.insert(key, upload(&host::transpose(&host_weight)?, device)?);
-    Ok(())
+    c.insert(key, upload(&host::transpose(&host_weight)?, device)?)
 }
 
 fn ingest(c: &mut Collected, name: &str, tensor: &Tensor, cfg: &MolmoAct2Config, device: usize) -> Result<()> {
     if host::is_skipped(name) {
         return Ok(());
+    }
+    // Reject empty tensors before asking core for a typed view of zero-byte storage.
+    if tensor.shape().dims().contains(&0) {
+        return Err(bad(format!("{name}: empty tensor with shape {:?}", tensor.shape().dims())));
     }
     if name == "model.transformer.rotary_emb.inv_freq" {
         if tensor.dtype() != DType::F32 {
@@ -171,17 +174,17 @@ fn ingest(c: &mut Collected, name: &str, tensor: &Tensor, cfg: &MolmoAct2Config,
             return Err(bad(format!("{name}: expected [{}]", 3 * h)));
         }
         for (i, part) in ["q", "k", "v"].into_iter().enumerate() {
-            c.tensors.insert(format!("{prefix}self_attn.{part}.bias"), upload(&host::slice_1d(&b, i * h, (i + 1) * h)?, device)?);
+            c.insert(format!("{prefix}self_attn.{part}.bias"), upload(&host::slice_1d(&b, i * h, (i + 1) * h)?, device)?)?;
         }
     } else if name == "model.vision_backbone.image_vit.patch_embedding.weight" {
         let permuted = host::patch_columns_to_channel_major(&b, cfg.vit.patch_size)?;
         put_linear(c, name.to_owned(), permuted, device)?;
     } else if name == "model.transformer.wte.embedding" || name == "model.transformer.wte.new_embedding" {
-        c.tensors.insert(name.to_owned(), b); // stays on the host until the tables are joined
+        c.insert(name.to_owned(), b)?; // stays on the host until the tables are joined
     } else if name.ends_with(".weight") && b.shape().ndim() == 2 {
         put_linear(c, name.to_owned(), b, device)?;
     } else {
-        c.tensors.insert(name.to_owned(), upload(&b, device)?);
+        c.insert(name.to_owned(), upload(&b, device)?)?;
     }
     Ok(())
 }
@@ -192,13 +195,12 @@ impl Bf16Weights {
             tensors: BTreeMap::new(),
             inv_freq: None,
         };
-        for shard in host::shard_files(dir)? {
-            let (tensors, _) = apxinf_loader::safetensors::load_native(&shard)
-                .map_err(|e| bad(format!("load {}: {e}", shard.display())))?;
-            for (name, tensor) in &tensors {
-                ingest(&mut c, name, tensor, cfg, device)?;
+        apxinf_loader::safetensors::visit_native_shards(dir, |e| bad(e), |tensors| {
+            for (name, tensor) in tensors {
+                ingest(&mut c, &name, &tensor, cfg, device)?;
             }
-        }
+            Ok(())
+        })?;
         let inv_freq = c.inv_freq.take().ok_or_else(|| bad("missing rotary inv_freq"))?;
         if inv_freq.len() != cfg.text.head_dim / 2 {
             return Err(bad("rotary inv_freq length does not match head_dim / 2"));
@@ -327,6 +329,21 @@ impl Bf16Weights {
 mod tests {
     use super::*;
     use crate::cuda_molmoact2::config::tests::libero_json;
+
+    #[test]
+    fn empty_checkpoint_weights_return_format_errors() {
+        let cfg = MolmoAct2Config::from_json(&libero_json()).unwrap();
+        for dtype in [DType::BF16, DType::F32] {
+            for shape in [vec![1, 0], vec![0, 1], vec![0]] {
+                let tensor = Tensor::from_raw(shape.clone().into(), dtype, apxinf_core::Device::Cpu, vec![]).unwrap();
+                let name = if shape.len() == 1 { "model.transformer.rotary_emb.inv_freq" } else { "linear.weight" };
+                let mut collected = Collected { tensors: BTreeMap::new(), inv_freq: None };
+                let error = ingest(&mut collected, name, &tensor, &cfg, 0).unwrap_err();
+                assert_eq!(error.to_string(), format!("MolmoAct2 weights: {name}: empty tensor with shape {shape:?}"));
+                assert!(collected.tensors.is_empty() && collected.inv_freq.is_none());
+            }
+        }
+    }
 
     #[test]
     fn scalar_fused_weights_return_format_errors() {

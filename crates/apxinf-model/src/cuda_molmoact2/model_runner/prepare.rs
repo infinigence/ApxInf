@@ -23,7 +23,7 @@ use crate::cuda_molmoact2::config::MolmoAct2Config;
 use crate::cuda_molmoact2::model::{HostPlan, MolmoAct2Model, RequestPlan};
 use crate::vla::*;
 use apxinf_core::{DType, Error, NormalGenerator, Result, Shape, Tensor};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use super::runner::{invalid, ModelRunner};
@@ -79,7 +79,7 @@ impl ModelRunner {
         let plan = self.model.plan(&observation.token_ids)?;
         let noise = match request.initial_latent {
             InitialLatent::Provided(noise) => {
-                let device = apxinf_cuda_new::transfers::to_cuda(
+                let device = crate::cuda_molmoact2::backend::transfers::to_cuda(
                     &Tensor::from_f32(vec![horizon, width], noise.as_f32()?)?,
                     self.ctx.device_id(),
                 )?;
@@ -104,9 +104,36 @@ impl ModelRunner {
 
 // ----------------------------------------------------------------------------- prepared plan
 
-/// Upper bound of the probe arena that measures the traversal's peak (the real arena is sized from it).
-const PROBE_ARENA_BYTES: usize = 3 << 30;
 const MIB: usize = 1 << 20;
+// The fixed profile's measured real arena fits below 256 MiB on the validation
+// prompts. Longer prompts can retry, up to the previous fixed 3 GiB allocation.
+const PROBE_CAPACITIES: [usize; 5] = [256 * MIB, 512 * MIB, 1024 * MIB, 2048 * MIB, 3072 * MIB];
+
+/// Drain work even on failure: the traversal may have enqueued kernels that
+/// still refer to this session's allocations or the plan's stable buffers.
+fn prepare_and_drain(ctx: &CudaContext, prepare: impl FnOnce() -> Result<()>) -> Result<()> {
+    let result = prepare();
+    ctx.synchronize().map_err(Error::Cuda)?;
+    result
+}
+
+fn probe_high_water(
+    ctx: &CudaContext,
+    capacities: &[usize],
+    prepare: impl Fn(&ExecutionSession) -> Result<()>,
+) -> Result<(usize, usize)> {
+    for (i, &capacity) in capacities.iter().enumerate() {
+        let probe = ExecutionSession::with_capacity(capacity, ctx.device_id())?;
+        match prepare_and_drain(ctx, || prepare(&probe)) {
+            Ok(()) => return Ok((probe.used(), capacity)),
+            Err(Error::WorkspaceExhausted { .. }) if i + 1 < capacities.len() => {
+                // The stream was drained; the failed session is dropped before retrying.
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("probe requires at least one capacity")
+}
 
 #[cfg(test)]
 thread_local! {
@@ -141,6 +168,13 @@ pub(in crate::cuda_molmoact2) struct Plan {
     model: Rc<MolmoAct2Model>,
     ctx: Rc<CudaContext>,
     fallback_reason: Option<String>,
+    pending_work: Cell<bool>,
+    #[cfg(test)]
+    pub(super) probe_bytes: usize,
+    #[cfg(test)]
+    pub(super) fail_after_enqueue: Cell<bool>,
+    #[cfg(test)]
+    pub(super) recovery_waits: Cell<usize>,
 }
 
 impl Plan {
@@ -153,12 +187,23 @@ impl Plan {
         host: HostPlan,
         policy: ExecutionPolicy,
     ) -> Result<Self> {
+        Self::build_with_probe_capacities(model, ctx, sample, host, policy, &PROBE_CAPACITIES)
+    }
+
+    pub(super) fn build_with_probe_capacities(
+        model: Rc<MolmoAct2Model>,
+        ctx: Rc<CudaContext>,
+        sample: &VlaRequest<'_>,
+        host: HostPlan,
+        policy: ExecutionPolicy,
+        capacities: &[usize],
+    ) -> Result<Self> {
         let cfg = model.config();
         let (horizon, width) = (cfg.expert.max_action_horizon, cfg.expert.max_action_dim);
         let size = cfg.vit.image_size;
         let device = ctx.device_id();
         let plan = model.plan_from(&host)?;
-        let rgb = CudaBuffer::alloc_zeros(crate::cuda_molmoact2::geometry::NUM_VIEWS * size * size * 3, device).map_err(Error::Cuda)?;
+        let rgb = CudaBuffer::alloc_zeros(crate::cuda_molmoact2::math::NUM_VIEWS * size * size * 3, device).map_err(Error::Cuda)?;
         let noise = alloc_zeroed_tensor(&ctx, vec![horizon, width], DType::BF16)?;
         let noise_stage = alloc_zeroed_tensor(&ctx, vec![horizon, width], DType::F32)?;
         let generator = create_normal_generator(&ctx, noise.clone())?;
@@ -169,19 +214,15 @@ impl Plan {
             model.forward(&rgb, &plan, &noise, &mut out)
         };
 
-        // 1. Warm-up traversal in a large probe arena: it prepares nothing that is kept, it measures the
-        //    arena the real traversal needs (the arena is deterministic: same calls, same allocations).
-        let probe = ExecutionSession::with_capacity(PROBE_ARENA_BYTES, device)?;
-        prepare_with_session(&probe, traverse)?;
-        ctx.synchronize().map_err(Error::Cuda)?;
-        let high_water = probe.used();
-        drop(probe);
+        // 1. Probe only the arena high-water mark; no prepared resources are kept.
+        let (high_water, _probe_bytes) = probe_high_water(&ctx, capacities, |probe| {
+            prepare_with_session(probe, traverse)
+        })?;
         let arena_bytes = (high_water + high_water / 8 + 16 * MIB).next_multiple_of(MIB);
 
         // 2. The real arena: prepare (native GEMM / attention executions) then capture the same traversal.
         let session = ExecutionSession::with_capacity(arena_bytes, device)?;
-        prepare_with_session(&session, traverse)?;
-        ctx.synchronize().map_err(Error::Cuda)?;
+        prepare_and_drain(&ctx, || prepare_with_session(&session, traverse))?;
 
         // The captured traversal; tests can make it fail to exercise the capture-failure paths.
         let capture_body = || {
@@ -220,6 +261,13 @@ impl Plan {
             model,
             ctx,
             fallback_reason,
+            pending_work: Cell::new(false),
+            #[cfg(test)]
+            probe_bytes: _probe_bytes,
+            #[cfg(test)]
+            fail_after_enqueue: Cell::new(false),
+            #[cfg(test)]
+            recovery_waits: Cell::new(0),
         })
     }
 
@@ -242,9 +290,14 @@ impl Plan {
             return Err(invalid("the prompt tokens do not have the image layout / context size this plan was prepared for; prepare again"));
         }
         let stream = self.ctx.stream();
-        // Inputs are free: every run ends with a synchronization. Re-synchronize anyway so a plan can never
-        // overwrite a buffer a previous (possibly failed) run still reads.
-        self.ctx.synchronize().map_err(Error::Cuda)?;
+        // A successful run already drained this stream. A failed one may still
+        // read the plan's inputs or workspace, so drain it before rebinding.
+        if self.pending_work.get() {
+            self.ctx.synchronize().map_err(Error::Cuda)?;
+            #[cfg(test)]
+            self.recovery_waits.set(self.recovery_waits.get() + 1);
+        }
+        self.pending_work.set(true);
         self.model.update_plan(&self.plan, host)?;
         self.rgb.copy_from_host_on(bytes, stream).map_err(Error::Cuda)?;
         match request.initial_latent {
@@ -267,6 +320,10 @@ impl Plan {
                 with_session(&self.session, || self.model.forward(&self.rgb, &self.plan, &self.noise, &mut out))?;
             }
         }
+        #[cfg(test)]
+        if self.fail_after_enqueue.replace(false) {
+            return Err(Error::Other("injected failure after enqueue".into()));
+        }
         // The graph output buffer is reused by the next run: publish an independent copy.
         let cfg = self.model.config();
         let (horizon, width) = (cfg.expert.max_action_horizon, cfg.expert.max_action_dim);
@@ -275,7 +332,18 @@ impl Plan {
         let src = CudaBuffer::from_tensor(&self.out).map_err(Error::Cuda)?;
         dst.copy_from_device_async(&src, horizon * width * 4, stream).map_err(Error::Cuda)?;
         self.ctx.synchronize().map_err(Error::Cuda)?;
+        self.pending_work.set(false);
         Ok(Action::new(fresh))
+    }
+}
+
+impl Drop for Plan {
+    fn drop(&mut self) {
+        if self.pending_work.get() {
+            // An explicit caller can discard a plan immediately after a failed run.
+            // Best effort here; a retained plan reports sync failures on its next run.
+            let _ = self.ctx.synchronize();
+        }
     }
 }
 
@@ -300,5 +368,34 @@ impl PreparedInference for Plan {
         super::runner::validate_request(self.model.config(), request)?;
         let host = self.model.analyze(&observation.token_ids)?;
         self.run_host(request, &host)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn probe_retries_only_workspace_exhaustion_within_the_cap() -> Result<()> {
+        let ctx = CudaContext::new_with_autotune(0, false).map_err(Error::Cuda)?;
+        let attempts = Cell::new(0);
+        let alloc = |session: &ExecutionSession| {
+            attempts.set(attempts.get() + 1);
+            session.workspace().allocate(384, ctx.device_id())?;
+            Ok(())
+        };
+        assert_eq!(probe_high_water(&ctx, &[256, 512], alloc)?, (384, 512));
+        assert_eq!(attempts.get(), 2);
+        assert!(matches!(probe_high_water(&ctx, &[256], alloc),
+            Err(Error::WorkspaceExhausted { required: 512, capacity: 256 })));
+        assert_eq!(attempts.get(), 3);
+        let error = probe_high_water(&ctx, &[256, 512], |_| {
+            attempts.set(attempts.get() + 1);
+            Err(Error::Cuda("injected CUDA error".into()))
+        });
+        assert!(matches!(error, Err(Error::Cuda(message)) if message == "injected CUDA error"));
+        assert_eq!(attempts.get(), 4);
+        Ok(())
     }
 }

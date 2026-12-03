@@ -203,22 +203,33 @@ def resize_bilinear_u8(image: np.ndarray, size: int = IMAGE_SIZE) -> np.ndarray:
 
 
 class _Q01Q99:
-    """The official ``_FeatureNormalizer`` for ``norm_mode='q01_q99'`` (float32 NumPy arithmetic)."""
+    """The official ``_FeatureNormalizer`` for ``norm_mode='q01_q99'`` (float32 NumPy arithmetic).
+
+    The checkpoint floors the normalization denominator at 1e-6, but
+    unnormalizes using the original quantile range. For a zero range this
+    intentionally decodes to q01 rather than inverting normalization.
+    """
 
     def __init__(self, stats: Mapping[str, Any], width: int, what: str):
-        arrays = {}
-        for key in ("q01", "q99"):
-            value = np.asarray(stats[key], dtype=np.float32)
+        def stat(key: str, raw) -> np.ndarray:
+            value = np.asarray(raw, dtype=np.float32)
             if value.shape != (width,):
                 raise ValueError(f"MolmoAct2 {what} statistics {key!r} have shape {value.shape}, expected ({width},)")
-            arrays[key] = value
-        self.q_low, self.q_high = arrays["q01"], arrays["q99"]
+            if not np.isfinite(value).all():
+                raise ValueError(f"MolmoAct2 {what} statistics {key!r} must be finite")
+            return value
+
+        self.q_low, self.q_high = stat("q01", stats["q01"]), stat("q99", stats["q99"])
+        if np.any(self.q_high < self.q_low):
+            raise ValueError(f"MolmoAct2 {what} statistics require q99 >= q01")
         mask = stats.get("mask")
         self.mask = None if mask is None else np.asarray(mask, dtype=np.bool_)
         if self.mask is not None and self.mask.shape != (width,):
             raise ValueError(f"MolmoAct2 {what} statistics mask has shape {self.mask.shape}")
         lo, hi = stats.get("min"), stats.get("max")
-        self.zero_mask = None if lo is None or hi is None else (np.asarray(lo, np.float32) == np.asarray(hi, np.float32))
+        lo = None if lo is None else stat("min", lo)
+        hi = None if hi is None else stat("max", hi)
+        self.zero_mask = None if lo is None or hi is None else (lo == hi)
 
     def normalize(self, x: np.ndarray) -> np.ndarray:
         arr = np.asarray(x, dtype=np.float32)
@@ -307,6 +318,7 @@ class MolmoAct2Policy:
         state_key: str = "observation.state",
         prompt_key: str = "task",
         image_transform: Optional[Callable[[np.ndarray], np.ndarray]] = None,
+        image_layout: Optional[str] = None,
         metadata: Optional[Mapping[str, Any]] = None,
     ):
         self.model_runner = model_runner
@@ -325,6 +337,9 @@ class MolmoAct2Policy:
         self.state_key = state_key
         self.prompt_key = prompt_key
         self.image_transform = image_transform
+        if image_layout not in (None, "hwc", "chw"):
+            raise ValueError("MolmoAct2 image_layout must be 'hwc', 'chw', or None (auto)")
+        self.image_layout = image_layout
 
         if len(self.image_keys) != int(model_runner.num_views):
             raise ValueError(
@@ -370,6 +385,7 @@ class MolmoAct2Policy:
         state_key: Optional[str] = None,
         prompt_key: str = "task",
         image_transform: Optional[Callable[[np.ndarray], np.ndarray]] = None,
+        image_layout: Optional[str] = None,
         tokenizer=None,
         tactics: Optional[Path | str] = None,
         autotune: bool = False,
@@ -422,6 +438,7 @@ class MolmoAct2Policy:
             state_key=state_key if state_key is not None else str(tag.get("state_key") or "observation.state"),
             prompt_key=prompt_key,
             image_transform=image_transform,
+            image_layout=image_layout,
             metadata=metadata,
         )
 
@@ -540,9 +557,19 @@ class MolmoAct2Policy:
             image = np.asarray(lookup_key(observation, key))
             if image.dtype != np.uint8:
                 raise TypeError(f"MolmoAct2 image {key!r} must be uint8, got {image.dtype}; convert it explicitly")
-            if image.ndim != 3 or 3 not in (image.shape[0], image.shape[-1]):
-                raise ValueError(f"MolmoAct2 image {key!r} must be HWC or CHW with 3 channels, got {image.shape}")
-            if image.shape[-1] != 3:
+            hwc = image.ndim == 3 and image.shape[-1] == 3
+            chw = image.ndim == 3 and image.shape[0] == 3
+            layout = self.image_layout
+            if layout is None:
+                if hwc and chw:
+                    raise ValueError(
+                        f"MolmoAct2 image {key!r} has ambiguous layout {image.shape}; set image_layout='hwc' or 'chw'"
+                    )
+                layout = "hwc" if hwc else "chw"
+            if not (hwc if layout == "hwc" else chw):
+                expected = "HWC or CHW" if self.image_layout is None else layout.upper()
+                raise ValueError(f"MolmoAct2 image {key!r} must be {expected} with 3 channels, got {image.shape}")
+            if layout == "chw":
                 image = np.ascontiguousarray(image.transpose(1, 2, 0))
             if self.image_transform is None:
                 frame = resize_bilinear_u8(image, self.image_size)

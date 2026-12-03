@@ -35,8 +35,10 @@ int rgb_recipe(uint32_t semantic) {
       return kernels::kRgbRecipeStaged;
     case APXINF_GATHER_SEMANTIC_RGB_TO_PATCHES_RECIPROCAL:
       return kernels::kRgbRecipeReciprocal;
-    default:
+    case APXINF_GATHER_SEMANTIC_RGB_TO_PATCHES:
       return kernels::kRgbRecipeUnitRange;
+    default:
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "unknown RGB patch semantic");
   }
 }
 

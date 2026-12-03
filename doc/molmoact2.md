@@ -59,7 +59,9 @@ Without `noise` the runner draws it on the device from a seeded generator
 (`seed=` of `from_pretrained`); successive calls differ. Image, state and prompt
 keys can be renamed with `image_keys=`, `state_key=`, `prompt_key=`. Images must
 be `uint8`; floating-point images are rejected instead of being rescaled by a
-guess. A runner can be injected with `model_runner=`. A runnable example is
+guess. If both the first and last axes have length 3, set `image_layout="hwc"`
+or `image_layout="chw"` for the camera inputs; the policy cannot infer the
+layout of those shapes. A runner can be injected with `model_runner=`. A runnable example is
 `python/apxinf/examples/molmoact2policy_infer.py` (needs the CUDA binding, the
 checkpoint and `torch`/`torchvision`; options `--execution`, `--tactics`,
 `--autotune`).
@@ -70,7 +72,7 @@ checkpoint and `torch`/`torchvision`; options `--execution`, `--tactics`,
 | --- | --- |
 | Resize to 378×378 (bilinear, no antialias), prompt text, state normalization and 256-bin discretization, tokenization, image-token expansion, BOS, post-processing | Python policy (`python/apxinf/apxinf/policies/impls/molmoact2.py`) |
 | uint8 upload, normalization and patchification on the GPU (`RgbToPatchesReciprocal`), vision encoder, pooling connector, VLM prefill | native family (`crates/apxinf-model/src/cuda_molmoact2/model/blocks/bf16.rs`) |
-| Context adapter (36 layers of K/V → per-block cross-attention K/V), action expert, ten Euler steps, publish | native family (`model/blocks/bf16/expert.rs`, `model/mod.rs`) |
+| Context adapter (36 layers of K/V → per-block cross-attention K/V), action expert, ten Euler steps, publish | native family (`model/blocks/bf16.rs`, `model/mod.rs`) |
 | Request validation, noise handling, plan cache, result ownership | `model_runner/{runner,prepare}.rs` |
 | Checkpoint config, loader options, host/device weights | `config.rs`, `load.rs`, `weights/{host,bf16}.rs` |
 
@@ -137,10 +139,20 @@ model math exists once. They differ in what is prepared and kept:
   live in a pre-sized workspace arena owned by the plan; no device allocation takes
   place while it replays. If capture fails, `PreferGraph` falls back to the
   prepared-eager plan and reports the reason.
-* A plan is built from a sample request: a sizing probe traversal measures the
-  arena, a prepare traversal creates the native executions, then (graph only) the
-  identical sequence is captured. Raw eager is **not** a baseline for eager
-  inference: it creates every execution per call.
+* A plan is built from a sample request. Its sizing probe starts at 256 MiB and
+  retries up to 3 GiB only on arena slice exhaustion, not on CUDA allocation or
+  execution errors. The stream is drained before a failed probe is discarded.
+  The real arena is still sized from the measured high-water mark; a prepare
+  traversal creates its executions and the graph path captures the same sequence.
+  Raw eager is **not** a baseline for eager inference: it creates every execution
+  per call. On Thor1, a same-build A/B on one checkpoint prompt measured 725–774
+  ms to build a required-Graph plan with the former 3 GiB probe, versus about
+  615 ms with the 256 MiB probe (two builds per setting, ABBA order, identical
+  actions). This measures probe allocation size and plan build time, not total
+  system memory peak or steady-state inference latency.
+* A prepared run waits before rebinding only when a previous run may have left
+  work queued on the plan's stream. A successful run already waits for its final
+  independent output copy; host staging copies retain their own waits.
 * **Structure** (camera count and layout, prefill segments, number of visible
   context rows) is fixed by a plan; **content** (image bytes, token ids,
   visible-row indices, noise) is rewritten in place before each run.
@@ -179,6 +191,15 @@ the raw path so that recipes are tuned on real data, then the plan is prepared),
 and a later process with `autotune=False` only reads them. Tuned recipes select
 different algorithms, so **tuned outputs are not bit-equal to untuned ones**.
 
+The CUDA reference for `images.float() / 255.0 * 2.0 - 1.0` is PyTorch
+2.10.0's [true-division CUDA kernel](https://github.com/pytorch/pytorch/blob/449b1768410104d3ed79d3bcfe4ba1d65c7f22c0/aten/src/ATen/native/cuda/BinaryDivTrueKernel.cu#L33-L48).
+When the divisor is a CPU scalar (`iter.is_cpu_scalar(2)`), it computes the
+reciprocal in double, casts it to the operation's FP32 type, and uses
+`MulFunctor`. For this input domain the reciprocal and true-division recipes
+differ at 111 of 256 byte values in FP32 and at byte 127 after BF16 rounding.
+The resize dependency is confined to default host preprocessing; a caller with
+canonical pixels can supply `image_transform` instead.
+
 ### Resources and transfers
 
 Measured on Jetson Thor (unified memory), before the test-only cleanup of this
@@ -192,6 +213,12 @@ below are different kinds and must not be added up or substituted for one anothe
 | Explicit native GEMM workspace, one traversal | 7,668,895,104 bytes (7.142215 GiB) for the 1,461 GEMM executions of one traversal; 39 construction-time executions add 173,654,016 bytes | exact integer sum of the per-execution `workspace=` reports (`APXINF_GEMM_REPORT=1`); a *reservation* made at creation, not a measured resident size |
 | Process RSS | high-water mark about 10.8 GB (`VmHWM`) | host figure; does not contain the device allocations |
 | System-wide `MemAvailable` | fell by about 3.5 GiB while a plan was built | whole-machine reading next to the run (other tenants and page cache included) |
+
+The workspace figures above describe the historical run. Serving cuBLAS
+executions now share the 4 MiB scratch owned by their handle; the per-execution
+admission charge remains unchanged, so summed charges are not physical bytes.
+Autotune and validation trials get private handles and scratch, even when a
+serving handle is alive on the same stream.
 
 **Execution counts.** Building a whole-model plan *creates* 39 (model
 construction) + 1,461 (sizing probe) + 1,461 (real prepare) = 2,961 native GEMM
@@ -218,16 +245,28 @@ operator from the host.
 one `cublasHandle_t` per GEMM execution; on Jetson Thor a handle cost about
 65–70 MB of device-visible memory, and a whole-model prepare drove the system
 `MemAvailable` down to 3.0–3.3 GiB and took 12.6 s for the probe. The provider now
-shares one handle per (device, stream, thread, math mode); the math mode is set once
-at creation (changing it per launch fails graph capture with cuBLAS status 14),
-stream and workspace are still set per launch, and the handle is destroyed with its
-last execution. In the measured runs after the fix `MemAvailable` stayed above
-94 GiB during a whole-model prepare and the probe took 1–4 s (observations of those
-runs on that machine, not a lower bound). Selection and numerics are unchanged: the
-untuned outputs are bit-identical to those obtained before the fix. Attention and
-cuBLASLt executions still own one handle each. Other model families that use this
-provider were not smoke-tested for this change; multi-device, multi-stream and
-mixed-math-mode use have no dedicated test.
+shares a handle and its workspace per (device, stream, host thread, math mode)
+for serving executions; autotune and validation trials have private handles and
+workspaces. Math mode is set at creation (changing it per launch fails graph
+capture with cuBLAS status 14). Launch binds the stream and then rebinds the
+workspace; the owner destroys the handle before releasing that workspace. In
+historical MolmoAct2 runs after introducing sharing, `MemAvailable` stayed above
+94 GiB during whole-model prepare and the probe took 1–4 s (observations on that
+machine, not a lower bound); untuned outputs were bit-identical to the pre-sharing
+run. Attention and cuBLASLt executions still own one handle each. Multi-device,
+multi-stream and mixed-math-mode use have no dedicated test.
+
+**Existing-model check (PI0.5 BF16, Thor1).** Compared pre-sharing `f8703a2`
+with the review revision using the same `pi05_libero_base` checkpoint and
+`bench_pi05.py --layer l2` workload (two 224×224 views, 10 prompt tokens,
+50-action horizon). Each build tuned from an empty recipe directory and reloaded
+its own recipes with autotune off. Ignoring only the build namespace in the
+keys, all 18 GEMM keys matched: 11 kept the same provider, implementation and
+configuration; 7 changed. With two fresh processes per build, 10 warmups and 30
+samples per process (base–patch–patch–base order), pooled p50 was 73.05 → 73.68 ms
+(+0.86 %) and p95 was 73.24 → 74.08 ms (+1.16 %). This describes one cold tune per
+build on one workload; it does not isolate a cuBLAS-only causal effect, measure
+tune-to-tune variance, or establish latency for other models.
 
 ## Validation
 
@@ -300,11 +339,19 @@ recipes; a fresh process with tuning off read them, took every GEMM selection fr
 them, and reproduced the tuned actions bit for bit (tuned against the references:
 normalized max-abs 3.9e-3 to 7.8e-3 vs BF16 and 4.3e-3 to 5.3e-3 vs FP32).
 
-These results were measured on the development source before the test-only code
-(acceptance entries, probes, progress logging, numerical taps) was removed; that
-cleanup changed no model computation or execution path. After it, the maintained
-test described below was run on the final source (see the review description for
-its result), and the earlier numbers were not re-measured.
+The detailed measurements above are historical: they predate removal of the
+acceptance entries, probes, progress logging and numerical taps. A separate
+Thor1 rerun built the review revision and exercised the public policy on all
+three frozen fixtures with untuned defaults. Both `require-graph` and prepared
+`eager` matched the official token IDs and resized pixels, and passed the final
+action screen against both references. The two modes produced bit-identical
+normalized and physical actions to each other. The largest normalized absolute
+error was 0.0078125 against BF16 and 0.0054943 against FP32 (limit 0.04);
+physical errors passed the per-dimension 2 % limits in all cases. This rerun did
+not repeat the internal Euler taps, tuned results, or raw eager comparisons
+above. The maintained checkpoint test below checks native execution behavior,
+not parity against the official reference. No closed-loop task success rate was
+measured for this PR.
 
 ### Performance
 
@@ -376,11 +423,9 @@ references for every byte value):
 cargo test -p apxinf-cuda-new --test rgb_patch_normalization
 ```
 
-For this change the test was **compiled only** on the final source; it was not
-executed on the GPU in the final round. Its earlier passing result on the
-development source is reused on the strength of source continuity (no edit of the
-gather sources it covers is recorded after that result; the hashes were not
-re-compared mechanically in the final round), not as a new pass.
+The review revision ran all seven tests in this binary on Thor1: seven passed,
+none were ignored. That run covered the F32 distinction between the two recipes
+and captured replay, in addition to the CPU-reference comparisons.
 
 Checkpoint behaviour test (`#[ignore]`d; needs a CUDA device and the public
 checkpoint; it builds its inputs from the checkpoint config, so no exported data is
@@ -389,7 +434,7 @@ needed, and holds one prepared plan at a time):
 ```bash
 APXINF_MOLMOACT2_TEST_CHECKPOINT=/path/to/MolmoAct2-LIBERO \
 cargo test -p apxinf-model --features cuda --release --lib \
-    cuda_molmoact2::model_runner::tests -- --ignored --nocapture
+    execution_paths_agree_and_follow_the_runner_contract -- --ignored --nocapture
 ```
 
 It checks that raw eager, prepared eager and the graph give identical actions,

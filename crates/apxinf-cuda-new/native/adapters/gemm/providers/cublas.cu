@@ -11,7 +11,7 @@
 namespace apxinf::gemm {
 namespace {
 
-// One cuBLAS handle is shared by every execution prepared for the same
+// Serving executions share one cuBLAS handle and workspace for the same
 // (device, stream, thread, math mode). A handle is a heavyweight object (on
 // Thor each one cost on the order of 60 MB of device memory, measured with the
 // MolmoAct2 whole-model prepare of ~3000 executions). The math mode is fixed
@@ -19,24 +19,38 @@ namespace {
 // while a CUDA graph is being captured: toggling it per launch made capture
 // fail with cuBLAS status 14), so legacy and pedantic executions use two
 // separate shared handles. Stream and workspace are applied again at every
-// launch below, exactly as before. Executions of one stream run serially, so
-// sharing is safe; the thread component keeps concurrent host threads apart.
+// launch below. Rust Execution is thread-confined (!Send and !Sync); native
+// callers must also prepare, enqueue and destroy on the same host thread.
+// GPU ordering on the bound stream protects reuse of scratch, not host setters.
+constexpr size_t kCublasWorkspaceBytes = 4 * 1024 * 1024;
+
 struct SharedHandle {
   cublasHandle_t handle = nullptr;
+  void* workspace = nullptr;
   SharedHandle() = default;
   SharedHandle(const SharedHandle&) = delete;
   SharedHandle& operator=(const SharedHandle&) = delete;
   ~SharedHandle() {
     if (handle != nullptr) cublasDestroy(handle);
+    if (workspace != nullptr) cudaFree(workspace);
   }
 };
+
+std::shared_ptr<SharedHandle> create_handle(bool legacy_math) {
+  auto created = std::make_shared<SharedHandle>();
+  check_cublas(cublasCreate(&created->handle));
+  check_cublas(cublasSetMathMode(
+      created->handle, legacy_math ? CUBLAS_DEFAULT_MATH : CUBLAS_PEDANTIC_MATH));
+  check_cuda(cudaMalloc(&created->workspace, kCublasWorkspaceBytes));
+  return created;
+}
 
 std::shared_ptr<SharedHandle> acquire_shared_handle(int device,
                                                     cudaStream_t stream,
                                                     bool legacy_math) {
   static std::mutex mutex;
-  // weak_ptr: the handle lives exactly as long as some execution (or a graph
-  // retaining one) uses it, so nothing outlives the executions.
+  // The registry does not own handles. Graph replay does not call cuBLAS
+  // on the host; safe Rust graphs retain the executions that own device scratch.
   static std::map<std::tuple<int, void*, std::thread::id, bool>,
                   std::weak_ptr<SharedHandle>>
       registry;
@@ -49,10 +63,7 @@ std::shared_ptr<SharedHandle> acquire_shared_handle(int device,
   if (const auto found = registry.find(key); found != registry.end()) {
     if (auto existing = found->second.lock()) return existing;
   }
-  auto created = std::make_shared<SharedHandle>();
-  check_cublas(cublasCreate(&created->handle));
-  check_cublas(cublasSetMathMode(
-      created->handle, legacy_math ? CUBLAS_DEFAULT_MATH : CUBLAS_PEDANTIC_MATH));
+  auto created = create_handle(legacy_math);
   registry[key] = created;
   return created;
 }
@@ -61,8 +72,6 @@ struct CublasState {
   vendor::CommonResources common;
   std::shared_ptr<SharedHandle> shared;
   cublasHandle_t handle = nullptr;  // borrowed from `shared`
-  void* workspace = nullptr;
-  size_t workspace_bytes = 0;
   void* dequant_a = nullptr;
   void* dequant_b = nullptr;
 
@@ -72,10 +81,8 @@ struct CublasState {
   }
 
   void release_resources() noexcept {
-    if (workspace != nullptr) cudaFree(workspace);
     if (dequant_a != nullptr) cudaFree(dequant_a);
     if (dequant_b != nullptr) cudaFree(dequant_b);
-    workspace = nullptr;
     dequant_a = nullptr;
     dequant_b = nullptr;
     common.release();
@@ -151,7 +158,7 @@ size_t dequantization_resource_requirements(const Spec& spec) {
 size_t cublas_resource_requirements(const Spec& spec) {
   return dequantization_resource_requirements(spec) +
          vendor::common_resource_requirements(cublas_compute_spec(spec), false) +
-         4 * 1024 * 1024;
+         kCublasWorkspaceBytes;
 }
 
 void prepare_cublas(Execution& state) {
@@ -166,14 +173,17 @@ void prepare_cublas(Execution& state) {
     check_cuda(cudaMalloc(&resources->dequant_a, a_bytes));
     check_cuda(cudaMalloc(&resources->dequant_b, b_bytes));
   }
-  resources->shared = acquire_shared_handle(
-      state.device, static_cast<cudaStream_t>(state.bindings.stream),
-      uses_legacy_cublas_numerics(state.spec));
+  const bool legacy_math = uses_legacy_cublas_numerics(state.spec);
+  // Do not let tuning or validation inherit a serving handle's warm state.
+  resources->shared = state.candidate_trial
+      ? create_handle(legacy_math)
+      : acquire_shared_handle(state.device,
+                              static_cast<cudaStream_t>(state.bindings.stream),
+                              legacy_math);
   resources->handle = resources->shared->handle;
-  resources->workspace_bytes = 4 * 1024 * 1024;
-  check_cuda(cudaMalloc(&resources->workspace, resources->workspace_bytes));
+  // Charge the same per-execution budget even when physical scratch is shared.
   state.resource_bytes =
-      resources->common.resource_bytes + resources->workspace_bytes +
+      resources->common.resource_bytes + kCublasWorkspaceBytes +
       dequantization_resource_requirements(state.spec);
   state.provider_state = resources.release();
 }
@@ -251,8 +261,10 @@ cudaError_t launch_cublas(Execution& state) {
           ? data_type
           : input_cuda_dtype(compute_spec.a_dtype);
   check_cublas(cublasSetStream(resources.handle, stream));
-  check_cublas(cublasSetWorkspace(resources.handle, resources.workspace,
-                                  resources.workspace_bytes));
+  // SetStream resets the binding. Bind handle-owned scratch, which remains
+  // alive even when the execution that last enqueued is destroyed.
+  check_cublas(cublasSetWorkspace(resources.handle, resources.shared->workspace,
+                                  kCublasWorkspaceBytes));
   const bool output_major_weight =
       compute_spec.b_layout == APXINF_GEMM_LAYOUT_NK;
   check_cublas(cublasGemmEx(

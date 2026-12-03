@@ -67,12 +67,16 @@ alignment, and workspace before allocating provider resources. Configurations
 and autotuner, with no model-specific dispatch.
 
 The cuBLAS (`cublas+custom-epilogue`) provider, which is also the fallback when no
-recipe exists, shares one `cublasHandle_t` among all executions prepared for the same
-device, stream, host thread and math mode (legacy default or pedantic; the mode is
-set once when the handle is created and never changed afterwards, in particular not
-during graph capture). Stream and the execution's own 4 MiB workspace are still set at
-every launch, so numerics and algorithm selection are unchanged. The handle is
-destroyed with its last user. Before this, every execution created its own handle; on
+recipe exists, shares one `cublasHandle_t` and its 4 MiB workspace among serving
+executions prepared for the same device, stream, host thread and math mode. The
+math mode (legacy default or pedantic) is set once at handle creation. Each launch
+sets the stream before rebinding the shared workspace; captured graphs retain the
+executions and replay on that stream. The handle and scratch live until the last
+user releases them. Admission still charges 4 MiB per execution; this is not the
+physical allocation per execution. Tuning and validation trials use a private
+handle and workspace. These rules do not guarantee an identical cold-tuned winner
+across builds (see the [PI0.5 comparison](../../doc/molmoact2.md)).
+Previously every execution created its own handle; on
 Jetson Thor a handle costs tens of megabytes of device memory, so a whole-model
 preparation with thousands of executions (MolmoAct2: 1,461 GEMM executions per plan traversal,
 created again by the sizing probe and by the real preparation, 2,961 in total including model
