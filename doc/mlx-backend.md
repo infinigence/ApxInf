@@ -59,12 +59,24 @@ combinations fail at construction with an explicit error.
 `LlmTrait::forward` retains its full `[seq_len, vocab_size]` logits contract.
 The generation-oriented `prefill(LlmInput)` hook may consume the whole prompt
 and return only `[1, vocab_size]`. Qwen3 uses cache-only prefix chunks of at
-most 512 followed by a final-token forward; MiniCPM5 projects only the final
-normalized prompt row. Call `forward` for every input row's logits. Ordinary
+most 512 followed by a final-token forward; MiniCPM5 uses 512-token chunks above
+4096 prompt tokens and projects the final normalized row of each chunk.
+Long preparation advertises bounded chunk shapes, not a full prompt-sized
+forward. Call `forward` on an admitted shape for every input row's logits. Ordinary
 generation uses the shared sampler/EOS loop; DSpark overrides the request-level
 generation schedule. The infallible `reset`/`prewarm_decode` hooks cannot
 swallow MLX failures: use a fallible family preparation method, or retain an
 invalidated error returned by the next fallible call.
+
+Compiled Qwen3 and ordinary compiled MiniCPM5 use one-step greedy lookahead.
+`greedy_token_arrays` produces an in-vocabulary device ID and a checked ID with
+an invalid-logits sentinel. `mlx_decode.rs` submits only the next checked ID
+with `async_eval` before reading the current checked ID with
+`to_bytes_ready`. The latter waits only for that array. Stop/error cleanup drains
+the stream; EOS/cancellation then trims the unused logical position. No KV
+snapshot is retained. `APXINF_MLX_SYNC_DECODE=1` selects the synchronous fallback.
+Async generation profiles include callback wall time and the final drain, since
+callbacks can overlap GPU execution. Other variants keep their existing schedule.
 
 Keep `LlmTrait` and `VlaRuntime` distinct. A small text model may retain the
 existing `config.rs`, `weights.rs`, `general.rs` organization. A VLA uses its
@@ -79,12 +91,13 @@ placing a model-name switch in the backend. Reuse the existing registry,
 
 ### Implemented text selections
 
-The `mlx` Cargo feature registers `metal_qwen3` and `metal_minicpm5` with
-`AutoModel`. `Device::Metal(N)` resolves a `metal_<family>` implementation; the CLI
-accepts `metal[:N]` and `mlx[:N]`, and displays `metal:N`; native MLX currently
-accepts only index 0 and rejects other indices before creating a stream. A missing feature,
-unsupported device or absent family implementation fails explicitly. Existing
-CPU/CUDA models do not silently execute a Metal request on CPU.
+The `mlx` Cargo feature registers `metal_qwen3`, `metal_minicpm5`, `metal_clef`
+and `metal_d3` with `AutoModel`. `Device::Metal(N)` resolves a `metal_<family>`
+implementation; the CLI accepts `metal[:N]` and `mlx[:N]`, and displays `metal:N`;
+native MLX currently accepts only index 0 and rejects other indices before
+creating a stream. A missing feature, unsupported device or absent family
+implementation fails explicitly. Existing CPU/CUDA models do not silently
+execute a Metal request on CPU.
 
 Metal admission requires a registered `metal_` factory and is resolved before
 device construction or checkpoint loading. It does not fall back to a legacy
@@ -92,17 +105,20 @@ generic model factory; CPU/CUDA registry fallback remains unchanged. Only the
 selected family parses `model_variant`, so adding a Metal family does not edit
 a central variant list. Explicit
 `--model-name metal_qwen3` and `--model-name metal_minicpm5` select these
-implementations. The original `qwen3`/`minicpm5` and `qwen3-mlx`/`minicpm5-mlx`
-selectors remain aliases on Metal; Qwen3 checkpoint detection still works.
+implementations, as does `--model-name metal_d3` (the detected `d3` name already
+resolves to it). The original
+`qwen3`/`minicpm5` and `qwen3-mlx`/`minicpm5-mlx` selectors remain aliases on
+Metal; Qwen3 checkpoint detection still works.
 
 | Family selection | Profile admitted by current code | Actual prepared execution |
 | --- | --- | --- |
-| Qwen3 `bf16-public` | Qwen3-0.6B BF16, B1, up to 2048 positions | Ordered device composition; source public SwiGLU remains locally compiled |
+| Qwen3 `bf16-public` | Qwen3-0.6B BF16, B1, up to 40960 total positions | Ordered device composition; source public SwiGLU remains locally compiled |
 | Qwen3 `bf16-compiled` (default) | Same profile | Local norm/RoPE compilation plus explicit-state B1/L1 decoder blocks after prefix state exists; no whole-step callable |
 | Qwen3 `mixed-w8` | Same profile; affine W8/group 64 | Transformer projections use W8 at M1 and BF16 for larger M; fused gate/up; the tied input/output table is packed at every M; local norm/RoPE and fixed Q/K norm-to-RoPE Metal fusion; no BF16 decoder-block callable |
-| MiniCPM5 `bf16-public` | Official 2B BF16 geometry, B1, up to 4096 positions | Ordered device composition; source public SwiGLU remains locally compiled |
+| MiniCPM5 `bf16-public` | Official 2B BF16 geometry, B1, up to 65792 total positions, including 65536 prompt + 256 output | Ordered device composition; source public SwiGLU remains locally compiled |
 | MiniCPM5 `bf16-compiled` (default) | Same profile | Local norm/RoPE and complete decode-step compilation, including the packed residual/RMSNorm kernel |
-| MiniCPM5 `dspark` | Same target plus the pinned official BF16 drafter; 1–256 output tokens within the context profile | Compiled five-layer draft and sequential Markov-head proposal chain, plus compiled target verification for up to eight rows; explicit accept/trim/pending-token schedule |
+| MiniCPM5 `dspark` | Same target plus the pinned official BF16 drafter; 1–256 output tokens within a separate 4096-total-position limit | Compiled five-layer draft and sequential Markov-head proposal chain, plus compiled target verification for up to eight rows; explicit accept/trim/pending-token schedule |
+| d3 `bf16` (also `auto`) | `vllm-sr/d3-lite` BF16: hidden 1024, 24 layers (18 GDN + 6 non-causal full attention), B1, up to 262144 positions, 255-code FP32 readout; image requests add the `visual.*` tower (12 blocks + merger) over **one still image** per request | Text: one whole-request `Compiled` callable per prompt length (`ids [1,L]`, `candidate_count [1]` → masked FP32 probabilities), traced on first use, replayed without retracing, least recently used evicted under `d3_text_profile_limit`/`d3_text_profile_token_budget`. Image: eager preprocess and vision tower, then one compiled callable per `(length, image_tokens)` under the same default bound. Video and multi-image requests are rejected by name |
 
 These rows describe implemented scopes, not qualified targets. The maintained
 owners are [Qwen3](../crates/apxinf-model/src/metal_qwen3/README.md) and
@@ -111,6 +127,12 @@ arrays and guarded fusions in [apxinf-mlx](../crates/apxinf-mlx/README.md).
 Qwen3 reads `head_dim` explicitly (128, although hidden/heads is 64). MiniCPM5's
 official `model_type` is `llama`, so select `--model-name metal_minicpm5` explicitly.
 DSpark requires the named `draft` asset and is never selected by default.
+
+The MLX allocator cache budget is process-wide and belongs to the embedding
+application, applied once before model loading. A cache limit does not cap
+active tensors or physical process memory. MiniCPM5 64K qualification on the
+16 GiB M4 uses `2147483648` bytes with the external 12 GiB physical-memory guard.
+Family modules do not change process-wide allocator policy.
 
 ```sh
 cargo run --features mlx -- generate --model /path/to/Qwen3-0.6B \
@@ -123,6 +145,9 @@ cargo run --features mlx -- generate --model /path/to/MiniCPM5-2B \
   --asset draft=/path/to/official-DSpark --greedy \
   --chat-options '{"enable_thinking":false}' --max-tokens 80 \
   --prompt 'Explain gravity briefly.'
+
+cargo run --features mlx -- decide --model /path/to/d3-lite \
+  --device metal:0 --prompt 'Which option is correct?' --candidates 255
 ```
 
 The CLI renders the checkpoint chat template with the supplied options.
@@ -213,9 +238,32 @@ cargo run --features mlx -- speak --model /path/to/Qwen3-TTS-12Hz-1.7B-CustomVoi
 ```
 ## Clef decision preparation
 
+`auto` selects only GPU execution. Core ML column splitting requires the explicit
+`gpu-ane-columns` model variant and the `coreml` feature. An architecture name
+does not qualify a new OS, checkpoint, or execution profile. The declared
+placement and complete-request qualification requirements still apply.
+
+The decision CLI sets its process allocator cache limit before loading.
+Library callers retain ownership of their process policy through
+`apxinf_mlx::set_cache_limit`; loading Clef does not change that limit.
+
+With `coreml`, Clef checks its selected fixed input/output profile before
+compilation and matches the inspected expected plan to the generated source
+graph. Typed literals and bounded weight blobs establish static dependencies;
+all other operations require known ANE support and preference. Unknown graph
+rewrites or unacceptable placement fail loading rather than selecting CPU.
+This checks anticipated placement, not actual or exclusive ANE execution.
+
+Before returning a GPU+ANE runner, construction warms the actual retained
+programs in two complete layer-ordered passes through their native prediction
+entry points. Neuron batches use the declared maximum tile depth where that
+composition is implemented. Warmup failures abort construction. This does not
+replace complete-request, artifact-identity, transfer, lifetime or native trace
+qualification in [the Core ML contract](coreml-ane.md).
+
 The `metal_clef` decision family prepares its existing shapeless decay/beta
 callable during loading, before returning the runner. Its disposable BF16
-operands match the admitted 32 value heads and token lengths 1, 2 and 4096;
+operands match the admitted 32 value heads and token lengths 1, 2 and 16384;
 `Compiled::prepare` evaluates both outputs and verifies Rust trace reuse for
 each warm profile. Preparation errors fail loading. Real requests retain the
 original single lazy invocation with their actual layer weights and values.
@@ -226,6 +274,21 @@ do not certify native shader/JIT behavior for every length. Qualification must
 separately check changed operands, unseen lengths, Metal parity, retained
 outputs and warm resources. The non-generative `SchemaDecisionRuntime` does not
 borrow the text runtime's readiness status or advertise a fabricated `Ready`.
+
+## d3 decision execution
+
+The `metal_d3` family compiles the whole request rather than a local seam: the
+forward is one graph (embedding, 24 layers, final norm, FP32 readout, masked
+softmax) with no decode and no KV cache, so there is no smaller repeated unit to
+qualify. Each prompt length gets its own compiled profile, traced and warmed by
+`Compiled::prepare` on first use; the candidate count is an input value and
+reuses the profile. Profiles are bounded by the shared d3 text-profile options
+and evicted least recently used first; an evicted length traces again. The same
+body runs eagerly in the maintained ignored test that compares the two and
+checks replay, changed inputs and eviction. Image requests add an eager
+preprocess and vision tower and a second compiled callable per
+`(length, image_tokens)`. See the
+[module README](../crates/apxinf-model/src/metal_d3/README.md).
 
 ## Native dependency and ABI
 
@@ -404,6 +467,9 @@ A latency result does not waive retained-memory growth or stale-state errors.
 `Stream::counters` records explicit bridge upload/download bytes and Rust trace
 callbacks. It does not count every internal MLX pipeline compilation or physical
 DMA. `memory_stats` is the process-wide MLX allocator, not process RSS.
+Its buffer cache is bounded to `apxinf_mlx::DEFAULT_CACHE_LIMIT_BYTES` when
+the first Metal stream is created, unless the application has set a limit with
+`apxinf_mlx::set_cache_limit`; model code does not clear the cache to bound it.
 Synchronize before reading allocator statistics, and measure preparation
 separately from warm requests. Keep numerical, semantic and performance
 validation independent of these diagnostic counters.
@@ -433,6 +499,36 @@ by a later call. `Tensor::clone` is not assumed to deep-copy. Tests cover two
 live engines, repeated reset/load/unload, retained outputs, cancellation/error
 cleanup and capacity exhaustion. Unified memory does not remove ownership,
 copy, device-residency or synchronization obligations.
+
+## Profiling with Instruments
+
+Build with `--features mlx-signpost` and every `profiling::trace::range` in the
+process becomes an `os_signpost` interval. Each interval has subsystem
+`com.apxinf`, category `PointsOfInterest`, signpost name `range`, and the range
+name as its start message. Metal Qwen3 opens a `prefill` or `decode` range per
+step with an `eval` range inside it, so the time before `eval` is host graph
+construction and `eval` covers evaluation, including the wait for the GPU.
+
+```sh
+cargo build --release --features mlx-signpost
+xcrun xctrace record --template 'Metal System Trace' \
+  --instrument 'Points of Interest' --output run.trace \
+  --env DYLD_LIBRARY_PATH="$MLX_ROOT/lib" \
+  --launch -- target/release/apxinf generate --model /path/to/Qwen3-0.6B \
+  --device metal --dtype bf16 --greedy --max-tokens 8 --prompt 'Hello'
+```
+
+The recording holds the ranges in the Points of Interest instrument, on the
+same timeline as Metal System Trace's GPU intervals. Without Instruments,
+`/usr/bin/log show --signpost --last 5m --predicate 'subsystem == "com.apxinf"'`
+lists the same intervals (zsh has a `log` builtin, hence the full path).
+
+Points of Interest signposts are written to the unified log whether or not a
+recorder is attached, so each range costs an FFI call and a log write: a few
+microseconds (1.5 to 5 µs per begin/end pair in a tight C loop on Apple M2 with
+nothing recording). That is why the backend is a separate feature. Keep ranges
+at step or stage granularity, not per operation. Names are logged as public
+strings and kept in the system log, so a name must not carry request content.
 
 ## Migration sequence and acceptance
 

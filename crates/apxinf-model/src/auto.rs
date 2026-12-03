@@ -79,8 +79,9 @@ pub struct LoadOptions {
     /// on recipe misses during preparation or first execution. When false,
     /// missing records resolve once to a safe inference fallback.
     pub autotune: bool,
-    /// Maximum number of fixed-length d3 text CUDA Graph profiles retained in
-    /// memory. `None` uses the d3 runtime's safe default.
+    /// Maximum number of fixed-length d3 text profiles retained in memory
+    /// (CUDA Graphs on CUDA, compiled MLX callables on Metal). `None` uses the
+    /// d3 runtime's safe default.
     pub d3_text_profile_limit: Option<usize>,
     /// Sum of token capacities across retained d3 text profiles. `None` uses
     /// the d3 runtime's safe default. A single request may exceed the budget.
@@ -306,6 +307,32 @@ impl LoadedModel {
         self.speech_mut()?.synthesize(request)
     }
 
+    /// Stop at the next token boundary and return the published prefix.
+    pub fn generate_streaming_cancellable(
+        &mut self,
+        input: LlmInput<'_>,
+        options: &GenerationOptions,
+        cancel: &crate::GenerationCancellation,
+        mut on_token: impl FnMut(GeneratedToken),
+    ) -> Result<GenerationOutput> {
+        let effective = GenerationOptions::apxinf_defaults()
+            .overlay(self.generation_defaults()?)
+            .overlay(options);
+        match self {
+            Self::Text { model, .. } => model.generate_streaming_cancellable_dyn(
+                GenerationRequest {
+                    input,
+                    options: &effective,
+                },
+                cancel,
+                &mut on_token,
+            ),
+            _ => Err(Error::Other(
+                "loaded model does not support text generation".into(),
+            )),
+        }
+    }
+
     pub fn reset(&mut self) -> Result<()> {
         self.text_mut()?.reset();
         Ok(())
@@ -523,7 +550,9 @@ impl AutoModel {
             ));
         }
 
-        if matches!(model_name, "d3" | "d3-cuda") {
+        // On Metal, fall through to the registered `metal_d3` port, which
+        // `metal_registry_name` resolves from the detected `d3` name.
+        if matches!(model_name, "d3" | "d3-cuda") && !matches!(device, Device::Metal(_)) {
             #[cfg(feature = "cuda")]
             return crate::d3::load::load_with_cuda_new(path, device, options);
 
@@ -830,6 +859,9 @@ fn supports_model_variant(model_name: &str, device: Device) -> bool {
             | "pi0fast"
             | "smolvla"
             | "smolvla_libero"
+            | "Gr00tN1d7-hip"
+            | "gr00t-hip"
+            | "gr00t_n1_7-hip"
             | "cosmos-policy"
             | "cuda_cosmos_policy"
             | "molmoact2"
@@ -1096,6 +1128,52 @@ mod tests {
                     !error.contains("does not yet support model_variant"),
                     "model_name={alias} model_variant={variant} was rejected before the PI0.5 \
                      loader: {error}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    /// `Gr00tN1d7` on HIP must resolve through the registry: detection reads
+    /// `config.json:model_type`, the device suffix picks `Gr00tN1d7-hip`, and
+    /// an `auto` or `bf16` model_variant passes admission so the request
+    /// reaches this port's loader, which then rejects the empty directory --
+    /// a rejection from routing instead is the bug this test catches.
+    #[test]
+    fn gr00t_hip_resolves_from_config_json_through_the_registry() {
+        let path = temporary_directory("gr00t-hip-routing");
+        std::fs::write(
+            path.join("config.json"),
+            r#"{"model_type": "Gr00tN1d7"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            AutoModel::detect_model_name(&path).unwrap(),
+            "Gr00tN1d7",
+            "detection must name the family from config.json"
+        );
+        #[cfg(feature = "hip")]
+        {
+            register_builtin_models();
+            for name in ["Gr00tN1d7-hip", "gr00t-hip", "gr00t_n1_7-hip"] {
+                assert!(registry::get(name).is_some(), "{name} is not registered");
+            }
+            for variant in ["auto", "bf16"] {
+                let options = LoadOptions {
+                    model_variant: Some(variant.into()),
+                    ..LoadOptions::default()
+                };
+                let error = match AutoModel::load_model(Device::Hip(0), &path, &options) {
+                    Ok(_) => panic!("an empty directory cannot load as GR00T"),
+                    Err(error) => error.to_string(),
+                };
+                assert!(
+                    !error.contains("does not yet support model_variant"),
+                    "model_variant={variant} was rejected before the GR00T loader: {error}"
+                );
+                assert!(
+                    !error.contains("no model implementation"),
+                    "Gr00tN1d7 on HIP did not resolve to the registered factory: {error}"
                 );
             }
         }

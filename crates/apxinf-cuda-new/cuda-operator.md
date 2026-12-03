@@ -73,7 +73,9 @@ math mode (legacy default or pedantic) is set once at handle creation. Each laun
 sets the stream before rebinding the shared workspace; captured graphs retain the
 executions and replay on that stream. The handle and scratch live until the last
 user releases them. Admission still charges 4 MiB per execution; this is not the
-physical allocation per execution. Tuning and validation trials use a private
+physical allocation per execution. The cuBLAS library workspace is not rebound
+into the session scratch pool; projection, unpack and dequantization buffers
+still use that pool when available. Tuning and validation trials use a private
 handle and workspace. These rules do not guarantee an identical cold-tuned winner
 across builds (see the [PI0.5 comparison](../../doc/molmoact2.md)).
 Previously every execution created its own handle; on

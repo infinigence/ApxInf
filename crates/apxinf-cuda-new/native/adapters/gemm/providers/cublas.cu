@@ -81,8 +81,7 @@ struct CublasState {
   }
 
   void release_resources() noexcept {
-    if (dequant_a != nullptr) cudaFree(dequant_a);
-    if (dequant_b != nullptr) cudaFree(dequant_b);
+    // Execution::scratch owns these buffers (or borrows the session pool).
     dequant_a = nullptr;
     dequant_b = nullptr;
     common.release();
@@ -164,17 +163,20 @@ size_t cublas_resource_requirements(const Spec& spec) {
 void prepare_cublas(Execution& state) {
   auto resources = std::make_unique<CublasState>();
   const Spec compute_spec = cublas_compute_spec(state.spec);
-  vendor::allocate_common_resources(compute_spec, resources->common, false);
+  vendor::allocate_common_resources(state, compute_spec, resources->common, false);
   if (needs_safe_dequantization(state.spec)) {
     const size_t a_bytes = static_cast<size_t>(state.spec.m * state.spec.k) *
                            dtype_bytes(APXINF_DTYPE_BF16);
     const size_t b_bytes = static_cast<size_t>(state.spec.k * state.spec.n) *
                            dtype_bytes(APXINF_DTYPE_BF16);
-    check_cuda(cudaMalloc(&resources->dequant_a, a_bytes));
-    check_cuda(cudaMalloc(&resources->dequant_b, b_bytes));
+    state.scratch.allocate(&resources->dequant_a, a_bytes);
+    state.scratch.allocate(&resources->dequant_b, b_bytes);
   }
   const bool legacy_math = uses_legacy_cublas_numerics(state.spec);
-  // Do not let tuning or validation inherit a serving handle's warm state.
+  // Keep the library workspace with the handle: a peer may be destroyed while
+  // this handle still has its last workspace binding. Only the projection,
+  // unpack and dequantization buffers above participate in the session pool.
+  // Trials use a private handle and workspace, never serving state.
   resources->shared = state.candidate_trial
       ? create_handle(legacy_math)
       : acquire_shared_handle(state.device,

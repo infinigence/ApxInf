@@ -63,6 +63,15 @@ return its final `[1, vocab_size]` row. The common sampler selects the last row
 through `NextTokenLogits::last`; specialized schedules such as DSpark override
 the request-level generation hook without weakening `forward`.
 
+The optional `LlmTrait::token_sequence` hook changes token production while the
+shared driver retains publication, EOS, budget and cancellation. Its default is
+synchronous. `mlx_decode.rs` owns the one-step greedy cursor used by compiled
+Qwen3 and MiniCPM5; each family builds its own lazy step and drains/trims its KV.
+The backend owns array operations and greedy selection, not the request schedule.
+`LoadedModel::generate_streaming_cancellable` accepts a sticky
+`GenerationCancellation` handle. Cancellation is cooperative at token boundaries;
+DSpark's specialized schedule rejects this new entry explicitly.
+
 `decision.rs` defines the non-generative Decision category and two request
 protocols. A family implements the one it supports, and loading wraps it in
 `DecisionModel`, so `LoadedModel::Decision` states the protocol at load time.
@@ -202,8 +211,31 @@ storage/state and retiring the old graph readers.
 
 Ordinary Tensor/`WeightVersion` arguments stay canonical: they do not authorize
 in-place packing and cannot select kernels requiring packed weights. Callers
-wanting these kernels must attach `RepackedWeight`. This change does not move
-computation scratch out of provider state or change activation workspace ownership.
+wanting these kernels must attach `RepackedWeight`. Provider computation scratch
+is managed separately from weights and activations.
+PI0.5's runner owns a cuda-new `ProviderWorkspace`, shared by its prepared
+profiles on the same stream. Each session owns its activation `GraphWorkspace`;
+persistent KV/state remains model/request storage. Serial GEMM vendor scratch
+(workspace, unpack/dequantization and projection) and attention temporary
+probabilities/LSE/partials borrow aligned slices of a per-stream block. Different
+streams/devices use distinct blocks. Blocks are rounded up to a fixed
+granularity, so growth never rewrites an old binding and per-block overhead stays
+bounded; executions and captured graphs retain the actual block they reference.
+Constants such as cuBLASLt zero bias and output scale remain private. The opaque
+prepared NVFP4 GEMM workspace and the segmented FA2 LSE buffer remain private
+until their embedded launch state supports external rebinding.
+
+Tuning candidates use private scratch. Final prepared executions borrow runner
+storage after selection and retain the actual block for graph lifetime.
+Repeated `ExecutionSession::prepare` reuses matching cached executions and
+retains them until session drop by default. Variable-length eager runners such
+as PI0FAST keep later decode executions warm across multiple early stops.
+Runner authors may opt in with `ExecutionSession::retire_stale_bindings()` before
+cloning the session when changing bindings should be discarded: executions
+unused for two prepare traversals are retired after a successful traversal.
+Captured graphs retain their own executions and storage. Retirement is separate
+from provider scratch sharing; stable eager arena bindings remain cache hits
+across repeated preparation without enabling CUDA Graphs.
 
 Kernel weight layout is an explicit property of each native `Implementation`
 registry entry. Implementation IDs are local to a semantic registry and must
@@ -335,10 +367,14 @@ renamed as part of unrelated work.
 | Qwen-Drive / `VlaRuntime` | Planning-only `model/`, `model_runner/`, `weights/`; one BF16 Blocks file; direct planning prepares the whole model and replays a captured graph, while variable-length reasoning stays eager with local GDN graphs. See [benchmark and runtime notes](qwen-drive-benchmark.md). |
 | WallOSS / `VlaRuntime` | `model/` (`WallossModel` + `ModelVariant` over BF16 and dynamic FP8, `blocks/`), `model_runner/` (`WallossModelRunner`, `prepare.rs`: explicit preparation policy/status, capture during preparation, one implicit plan replaced on shape change), `weights/`; per-request grids via `VlaMetadata::image_grid_thw` kept in the family's plan key; model-reported workspace backed by the config-only `workspace.rs` budget; rejected host requests preserve the cached plan; `check_walloss_module_boundaries.py`. See [WallOSS](walloss.md). |
 | GR00T / `VlaRuntime` | Existing `vla_runtime.rs`, `executor.rs`, precision runtime/executor files and private `backbone/`; not migrated to PI0.5's explicit preparation contract |
+| GR00T on HIP / `VlaRuntime` | `hip_gr00t/` in the PI0.5 layout (`model/`, `model_runner/`, `weights/`); `ModelVariant` dispatch over a `Blocks` seam, audited workspace requirements, `EmbodimentSource` outliving upload, execution-policy-driven capture with graph replay; `check_hip_gr00t_module_boundaries.py` applies the PI0.5 rule set. See [HIP port](hip-gr00t.md) |
 | Llama, Qwen3-VL / `LlmTrait` | Existing `general.rs` and family-specific state/decode graph paths; shared autoregressive generation remains in `LlmTrait`, not the VLA runner |
+| Qwen3 / `LlmTrait`, MLX | Independent `metal_qwen3/{config,weights,model}.rs`; exact 0.6B geometry/total context 40960, request-sized KV/RoPE and 256-token decode attention buckets; `bf16-public`, `bf16-compiled` (local functions and decoder blocks), `mixed-w8` (scoped projections, packed tied table, local functions and Q/K Metal fusion). |
+| MiniCPM5 / `LlmTrait`, MLX | Independent `metal_minicpm5/` with `model.rs`, `math.rs`, `weights.rs` and `dspark.rs`; official 2B/ordinary total context 65792, admitting 65536 prompt tokens plus 256 output tokens; request-sized KV/RoPE and 512-token long prefill; DSpark total context 4096; `bf16-public`, `bf16-compiled` (whole decode step and packed residual/norm), explicit `dspark` (compiled draft chain plus target verification). |
 | Qwen3 / `LlmTrait`, MLX | Independent `metal_qwen3/{config,weights,model}.rs`; exact 0.6B geometry/context 2048; `bf16-public`, `bf16-compiled` (local functions and decoder blocks), `mixed-w8` (scoped projections, packed tied table, local functions and Q/K Metal fusion). |
 | MiniCPM5 / `LlmTrait`, MLX | Independent `metal_minicpm5/` with `model.rs`, `math.rs`, `weights.rs` and `dspark.rs`; official 2B/context 4096; `bf16-public`, `bf16-compiled` (whole decode step and packed residual/norm), explicit `dspark` (compiled draft chain plus target verification). |
-| Clef Flash / `SchemaDecisionRuntime`, MLX | Independent `metal_clef/{config,encode,weights,model}.rs`; affine Q4 Qwen3.5 hybrid backbone and BF16 joint schema head, up to 16384 tokens; `auto` (default) selects the composition qualified on the device: on `applegpu_g13s`, optimized GPU kernels (gate GEMM with SwiGLU epilogue, wm1/wn2 split projections, causal convolution and eight-lane recurrence), which passed quality and paired latency gates there; elsewhere the reference; `reference` is the stock MLX-VLM composition. Both prepare the local shapeless decay/beta callable at load for lengths 1, 2 and 16384; this is not whole-backbone/head preparation. |
+| Clef Flash / `SchemaDecisionRuntime`, MLX | Independent `metal_clef/{config,encode,weights,model}.rs`; affine Q4 Qwen3.5 hybrid backbone and BF16 joint schema head, up to 16384 tokens. `auto` (default) selects the composition qualified on the device: on `applegpu_g13s`, optimized GPU kernels (gate GEMM with SwiGLU epilogue, wm1/wn2 split projections, causal convolution and eight-lane recurrence), which passed quality and paired latency gates there; elsewhere the reference. With `coreml`, explicit `gpu-ane-columns` selects 6656 GPU columns and 5632 ANE INT8 columns per MLP in 512-token tiles; this is not device-qualified by the GPU path's evidence. `reference` is the stock MLX-VLM composition. The decision CLI owns its 1 GiB process cache limit; loading the library model leaves the caller's limit unchanged. All compositions prepare the local shapeless decay/beta callable at load for lengths 1, 2 and 16384; this is not whole-backbone/head or Core ML preparation. |
+| d3 / `CodeDecisionRuntime`, MLX | Independent `metal_d3/{config,weights,model,profiles,vision,preprocess}.rs`; d3-lite geometry only (18 GatedDeltaNet + 6 non-causal full attention, FP32 255-code readout), no decode or KV cache, plus the `visual.*` tower and multimodal wiring for one still image; `bf16` (also `auto`). Whole-request `Compiled` profiles per prompt length (and image-token count), bounded and evicted under `d3_text_profile_limit`/`d3_text_profile_token_budget`. Registered as `metal_d3`; `capabilities() == VISION`. Video and multi-image requests are not wired. See its [README](../crates/apxinf-model/src/metal_d3/README.md). |
 
 New VLA code should use `Model` for forward computation and `ModelRunner` for
 execution ownership. Existing family symbols remain their actual names until
@@ -351,9 +387,11 @@ The common loader accepts `model_variant` for all six built-in Python VLA
 families and D3, and for every Metal request. Metal admission reaches only a
 registered `metal_` factory, and each MLX family parses its variants locally;
 the common loader does not infer quantization from a shared CUDA precision
-choice. A new Metal family needs no central admission edit. Supporting it for a
-new non-Metal family requires updating that admission check and implementing
-family-local parsing/validation; registration alone is not
+choice. A new Metal family needs no central *variant* admission edit; a name
+already claimed by a device-specific intercept does (the d3 family's CUDA
+intercept in `AutoModel` is gated to non-Metal devices so `metal_d3` can
+resolve). Supporting a new non-Metal family requires updating that admission
+check and implementing family-local parsing/validation; registration alone is not
 enough. `LoadOptions.config`, Python `config_json`/shape overrides and
 `ModelRunner.random` are currently PI0.5-specific. A new family's config belongs
 in that family and its loader; use existing named assets where applicable and
@@ -361,10 +399,14 @@ extend a shared option only for a demonstrated contract, not by copying
 `Pi05Config` or adding unrelated fields to it.
 
 Metal model composition is performance-first and independent of the provisional
-cross-backend design. With the `mlx` feature, Metal selection resolves `metal_qwen3` or `metal_minicpm5`.
+cross-backend design. With the `mlx` feature, Metal selection resolves the
+registered `metal_<family>` factory: `metal_qwen3`, `metal_minicpm5`,
+`metal_clef` and `metal_d3`.
 Qwen3 checkpoint detection uses `model_type=qwen3`; MiniCPM5 requires explicit
-family selection because its official metadata says `llama`. Unsupported
-families fail instead of silently moving work to CPU. See the
+family selection because its official metadata says `llama`; a `d3-code-readout-v1`
+package detects as `d3` and resolves to `metal_d3` on Metal while keeping the
+CUDA loader for non-Metal devices. Unsupported families fail instead of silently
+moving work to CPU. See the
 [implemented MLX selection table](mlx-backend.md#implemented-text-selections)
 for profiles, compilation scopes and CLI options.
 
