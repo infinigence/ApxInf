@@ -1392,4 +1392,240 @@ __global__ void column_norm_input_statistics(
   }
 }
 
+struct alignas(16) NormBf16Pack8 {
+  __nv_bfloat162 pairs[4];
+};
+
+__global__ void bias_residual_bf16_vec8(
+    const NormBf16Pack8* projection, const NormBf16Pack8* bias,
+    const NormBf16Pack8* residual, NormBf16Pack8* output,
+    int64_t vec_count, int vec_cols) {
+  int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+  if (bias == nullptr) {
+    for (; index < vec_count; index += stride) {
+      const NormBf16Pack8 proj = projection[index];
+      const NormBf16Pack8 res = residual[index];
+      NormBf16Pack8 out;
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const float2 fp = __bfloat1622float2(proj.pairs[k]);
+        const float2 fr = __bfloat1622float2(res.pairs[k]);
+        out.pairs[k] = __floats2bfloat162_rn(fp.x + fr.x, fp.y + fr.y);
+      }
+      output[index] = out;
+    }
+  } else {
+    for (; index < vec_count; index += stride) {
+      const NormBf16Pack8 proj = projection[index];
+      const NormBf16Pack8 res = residual[index];
+      const NormBf16Pack8 b = bias[index % vec_cols];
+      NormBf16Pack8 out;
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const float2 fp = __bfloat1622float2(proj.pairs[k]);
+        const float2 fr = __bfloat1622float2(res.pairs[k]);
+        const float2 fb = __bfloat1622float2(b.pairs[k]);
+        out.pairs[k] = __floats2bfloat162_rn(
+            fp.x + fr.x + fb.x, fp.y + fr.y + fb.y);
+      }
+      output[index] = out;
+    }
+  }
+}
+
+template <int kVecsPerThread, bool kFullRow>
+__global__ void rms_norm_bf16_vec8_cached(
+    const NormBf16Pack8* input, const NormBf16Pack8* weight,
+    NormBf16Pack8* output, int rows, int vec_cols, float eps) {
+  __shared__ float scratch[32];
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  const int cols = vec_cols * 8;
+  const int64_t row_vec_base = static_cast<int64_t>(row) * vec_cols;
+  float vals[kVecsPerThread * 8];
+  float square_sum = 0.0f;
+#pragma unroll
+  for (int v = 0; v < kVecsPerThread; ++v) {
+    const int vec_col = threadIdx.x + v * static_cast<int>(blockDim.x);
+    if (kFullRow || vec_col < vec_cols) {
+      const NormBf16Pack8 in_pack = input[row_vec_base + vec_col];
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const float2 f = __bfloat1622float2(in_pack.pairs[k]);
+        vals[v * 8 + k * 2] = f.x;
+        vals[v * 8 + k * 2 + 1] = f.y;
+        square_sum += f.x * f.x + f.y * f.y;
+      }
+    }
+  }
+  const float inverse_rms =
+      rsqrtf(block_sum_parallel_unsafe(square_sum, scratch) / cols + eps);
+#pragma unroll
+  for (int v = 0; v < kVecsPerThread; ++v) {
+    const int vec_col = threadIdx.x + v * static_cast<int>(blockDim.x);
+    if (kFullRow || vec_col < vec_cols) {
+      const NormBf16Pack8 w_pack = weight[vec_col];
+      NormBf16Pack8 out_pack;
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const float2 fw = __bfloat1622float2(w_pack.pairs[k]);
+        out_pack.pairs[k] = __floats2bfloat162_rn(
+            vals[v * 8 + k * 2] * inverse_rms * fw.x,
+            vals[v * 8 + k * 2 + 1] * inverse_rms * fw.y);
+      }
+      output[row_vec_base + vec_col] = out_pack;
+    }
+  }
+}
+
+__global__ void rms_norm_bf16_vec8_strided(
+    const NormBf16Pack8* input, const NormBf16Pack8* weight,
+    NormBf16Pack8* output, int rows, int vec_cols, float eps) {
+  __shared__ float scratch[32];
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  const int cols = vec_cols * 8;
+  const int64_t row_vec_base = static_cast<int64_t>(row) * vec_cols;
+  float square_sum = 0.0f;
+  for (int vec_col = threadIdx.x; vec_col < vec_cols; vec_col += blockDim.x) {
+    const NormBf16Pack8 in_pack = input[row_vec_base + vec_col];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const float2 f = __bfloat1622float2(in_pack.pairs[k]);
+      square_sum += f.x * f.x + f.y * f.y;
+    }
+  }
+  const float inverse_rms =
+      rsqrtf(block_sum_parallel_unsafe(square_sum, scratch) / cols + eps);
+  for (int vec_col = threadIdx.x; vec_col < vec_cols; vec_col += blockDim.x) {
+    const NormBf16Pack8 in_pack = input[row_vec_base + vec_col];
+    const NormBf16Pack8 w_pack = weight[vec_col];
+    NormBf16Pack8 out_pack;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const float2 fi = __bfloat1622float2(in_pack.pairs[k]);
+      const float2 fw = __bfloat1622float2(w_pack.pairs[k]);
+      out_pack.pairs[k] = __floats2bfloat162_rn(
+          fi.x * inverse_rms * fw.x, fi.y * inverse_rms * fw.y);
+    }
+    output[row_vec_base + vec_col] = out_pack;
+  }
+}
+
+template <int kVecsPerThread, bool kFullRow>
+__global__ void bias_residual_rms_norm_bf16_vec8_cached(
+    const NormBf16Pack8* projection, const NormBf16Pack8* bias,
+    const NormBf16Pack8* residual, const NormBf16Pack8* weight,
+    NormBf16Pack8* hidden, NormBf16Pack8* normalized, int rows, int vec_cols,
+    float eps) {
+  __shared__ float scratch[32];
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  const int cols = vec_cols * 8;
+  const int64_t row_vec_base = static_cast<int64_t>(row) * vec_cols;
+  float vals[kVecsPerThread * 8];
+  float square_sum = 0.0f;
+#pragma unroll
+  for (int v = 0; v < kVecsPerThread; ++v) {
+    const int vec_col = threadIdx.x + v * static_cast<int>(blockDim.x);
+    if (kFullRow || vec_col < vec_cols) {
+      const NormBf16Pack8 proj = projection[row_vec_base + vec_col];
+      const NormBf16Pack8 res = residual[row_vec_base + vec_col];
+      NormBf16Pack8 b{};
+      if (bias != nullptr) b = bias[vec_col];
+      NormBf16Pack8 h_pack;
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const float2 fp = __bfloat1622float2(proj.pairs[k]);
+        const float2 fr = __bfloat1622float2(res.pairs[k]);
+        float sum_x = fp.x + fr.x;
+        float sum_y = fp.y + fr.y;
+        if (bias != nullptr) {
+          const float2 fb = __bfloat1622float2(b.pairs[k]);
+          sum_x += fb.x;
+          sum_y += fb.y;
+        }
+        const __nv_bfloat162 hp = __floats2bfloat162_rn(sum_x, sum_y);
+        h_pack.pairs[k] = hp;
+        const float2 fh = __bfloat1622float2(hp);
+        vals[v * 8 + k * 2] = fh.x;
+        vals[v * 8 + k * 2 + 1] = fh.y;
+        square_sum += fh.x * fh.x + fh.y * fh.y;
+      }
+      hidden[row_vec_base + vec_col] = h_pack;
+    }
+  }
+  const float inverse_rms =
+      rsqrtf(block_sum_parallel_unsafe(square_sum, scratch) / cols + eps);
+#pragma unroll
+  for (int v = 0; v < kVecsPerThread; ++v) {
+    const int vec_col = threadIdx.x + v * static_cast<int>(blockDim.x);
+    if (kFullRow || vec_col < vec_cols) {
+      const NormBf16Pack8 w_pack = weight[vec_col];
+      NormBf16Pack8 out_pack;
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const float2 fw = __bfloat1622float2(w_pack.pairs[k]);
+        out_pack.pairs[k] = __floats2bfloat162_rn(
+            vals[v * 8 + k * 2] * inverse_rms * fw.x,
+            vals[v * 8 + k * 2 + 1] * inverse_rms * fw.y);
+      }
+      normalized[row_vec_base + vec_col] = out_pack;
+    }
+  }
+}
+
+__global__ void bias_residual_rms_norm_bf16_vec8_strided(
+    const NormBf16Pack8* projection, const NormBf16Pack8* bias,
+    const NormBf16Pack8* residual, const NormBf16Pack8* weight,
+    NormBf16Pack8* hidden, NormBf16Pack8* normalized, int rows, int vec_cols,
+    float eps) {
+  __shared__ float scratch[32];
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  const int cols = vec_cols * 8;
+  const int64_t row_vec_base = static_cast<int64_t>(row) * vec_cols;
+  float square_sum = 0.0f;
+  for (int vec_col = threadIdx.x; vec_col < vec_cols; vec_col += blockDim.x) {
+    const NormBf16Pack8 proj = projection[row_vec_base + vec_col];
+    const NormBf16Pack8 res = residual[row_vec_base + vec_col];
+    NormBf16Pack8 b{};
+    if (bias != nullptr) b = bias[vec_col];
+    NormBf16Pack8 h_pack;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const float2 fp = __bfloat1622float2(proj.pairs[k]);
+      const float2 fr = __bfloat1622float2(res.pairs[k]);
+      float sum_x = fp.x + fr.x;
+      float sum_y = fp.y + fr.y;
+      if (bias != nullptr) {
+        const float2 fb = __bfloat1622float2(b.pairs[k]);
+        sum_x += fb.x;
+        sum_y += fb.y;
+      }
+      const __nv_bfloat162 hp = __floats2bfloat162_rn(sum_x, sum_y);
+      h_pack.pairs[k] = hp;
+      const float2 fh = __bfloat1622float2(hp);
+      square_sum += fh.x * fh.x + fh.y * fh.y;
+    }
+    hidden[row_vec_base + vec_col] = h_pack;
+  }
+  const float inverse_rms =
+      rsqrtf(block_sum_parallel_unsafe(square_sum, scratch) / cols + eps);
+  for (int vec_col = threadIdx.x; vec_col < vec_cols; vec_col += blockDim.x) {
+    const NormBf16Pack8 h_pack = hidden[row_vec_base + vec_col];
+    const NormBf16Pack8 w_pack = weight[vec_col];
+    NormBf16Pack8 out_pack;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const float2 fh = __bfloat1622float2(h_pack.pairs[k]);
+      const float2 fw = __bfloat1622float2(w_pack.pairs[k]);
+      out_pack.pairs[k] = __floats2bfloat162_rn(
+          fh.x * inverse_rms * fw.x, fh.y * inverse_rms * fw.y);
+    }
+    normalized[row_vec_base + vec_col] = out_pack;
+  }
+}
+
 }  // namespace apxinf::norm::kernels
