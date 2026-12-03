@@ -170,6 +170,62 @@ private, is made per prepared execution, and never changes the result.
 | Numerical policy | the same `Conv1dAccumulation` choice, except that `direct_channel_last` has no ordered-accumulation path and is rejected together with `OrderedF32` |
 | Reference test | `conv_transpose1d_matches_reference` |
 
+## Fixed routed MoE baseline
+
+These fixed stream enqueues have one implementation, no recipes, no persistent
+workspace, and are captured by the caller's phase. Imported from ApxInf Final
+`96c62086b4c12fa5ba6a477dbc7d9afab59e1fcf`, with stricter alias/range checks
+and padding-ID bounds protection. They do not select a model or hardware provider.
+
+<!-- l3-operator:RoutedMoeRoute -->
+### `routed_moe_route`
+
+Softmax plus deterministic descending top-k (ties choose the lower expert ID),
+optional selected-probability renormalization, then expert-major dispatch sorted
+by `(expert, token, slot)`. Inputs are finite F32/F16/BF16 `[M,E]`; `1 <= E <= 256`,
+`1 <= K <= min(E,8)`. IDs, inverse indices and offsets are I32, weights F32.
+All caller-owned outputs must be disjoint from inputs and each other.
+
+<!-- l3-operator:RoutedMoeRouteTopk -->
+### `routed_moe_route_topk`
+
+The same routing semantic without expert-major dispatch. Nonfinite device logits
+are outside the mathematical domain but cannot select padding IDs or access
+outside storage. No device-to-host validation or synchronization occurs.
+
+<!-- l3-operator:RoutedMoeNvfp4Experts -->
+### `routed_moe_quantized_experts`
+
+W4A16 correctness baseline: BF16 `[M,H]` activations, checkpoint-native low-nibble
+first E2M1 weights `[E,I,H/2]` / `[E,H,I/2]`, unsigned E4M3 row-major scales per
+16 K elements, and F32 per-expert global weight scales. H and I are positive
+multiples of 16. Produces BF16 expert-major `[routes,H]` and shared `[M,H]` outputs
+with caller-owned BF16 intermediate buffers. Gate/up projections round to BF16,
+then SwiGLU rounds to BF16 before the down projection. This is **not** the fused
+W4A4 Edge path: activations are not FP4-quantized. IDs must come from the route
+operation; out-of-range IDs cannot index weights/input. No AOT artifacts required.
+
+<!-- l3-operator:RoutedMoeCombine -->
+### `routed_moe_combine`
+
+Weighted expert outputs are summed in expert-major order, then
+`sigmoid(shared_gate) * shared_output` is added in FP32 and rounded once to the
+F32/F16/BF16 output. Inverse IDs come from routing; invalid IDs produce nonfinite
+output rather than an out-of-bounds access. Outputs cannot alias any input.
+
+<!-- l3-operator:RoutedMoeAddShared -->
+### `routed_moe_add_shared`
+
+Add an already combined routed contribution to the sigmoid-gated shared expert
+with the same numerical/storage rules. This does not route or run experts.
+
+Validation: `tests/routed_moe_reference.rs` hand-computed CPU contracts;
+`tests/routed_moe.rs` reference routing/combination, graph replay, read-only and
+rejection boundaries; `tests/routed_moe_nvfp4.rs` independent E2M1/E4M3 decode
+oracle at E256/top8/M1/H2048/I512, W4A16 expert/shared/combine and graph replay.
+GPU tests print geometry and maximum absolute errors. All native dimensions and
+route counts fit signed 32-bit indexing; buffer spans are bounds/alias checked.
+
 ## Shared Attention Contract
 
 Attention computes `softmax(mask(scale * (Q @ K^T))) @ V`. Q/K/V have the same dtype, and `scale` is finite and positive with a default of `1/sqrt(head_dim)`. Dense and KV-cache support MHA, GQA, and MQA and require `query_heads % kv_heads == 0`.
