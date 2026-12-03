@@ -19,7 +19,8 @@ screening metric over summed GPU activity. Keep end-to-end wall time separate.
    or matching grid alone leaves the group unresolved.
 3. Run `check`, then `screen` with the same inputs. Review the unresolved rows
    and the assurance on each candidate. Share `guidance.json` with the KDA agent
-   and `report.md` with the reader.
+   and `report.md` with the reader. Supply optional stage annotations when the
+   trace or model evidence establishes them.
 
 Use a group-level gap when the measured activities cover a known set of calls
 with a common optimization target. Add the nominal time of each shape and use

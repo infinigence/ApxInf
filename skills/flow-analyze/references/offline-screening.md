@@ -7,9 +7,9 @@ stated otherwise.
 ## Timing import
 
 Write a workload identity JSON with string fields `id`, `model`, `revision`,
-`workload`, `precision`, and `arch`. An optional `e2e_ms` records the matching
-wall-time estimate. Use an explicit unknown value for unavailable provenance
-and preserve that uncertainty in the mapping.
+`workload`, `precision`, and `arch`. Optional `e2e_ms` and `e2e_basis` record
+the wall-time denominator and its measurement window. Use an explicit unknown
+value for unavailable provenance and preserve that uncertainty in the mapping.
 
 Choose one input:
 
@@ -84,11 +84,37 @@ Use zero for ranges expressed in native Nsight node IDs. A
 capture-specific index layout requires recorded evidence. GEMM output dtype and
 compute precision still come from the operator contract.
 
+When scopes include graph nodes outside the kernel timings, use a
+`node_inventory` reference in the scope evidence. Its JSONL rows contain
+`index`, `kind`, and `original_graph_node_id` from the original captured graph.
+The checker uses the SQLite graph clone events to link original kernel IDs to
+the replay. An older capture can instead set `replay_kernel_intersection: true`
+with a documented `node_id_base`. Every omitted ID must have a clone record and
+each scope must contain a measured kernel. This verifies membership in the
+captured kernel activity, while the inventory also establishes the node kind.
+
 GEMM uses `2*M*N*K` FLOPs and one read or write of each operand.
 `batch` defaults to one and assumes independent operands. For other operators
 or different traffic models, use `kind: "traffic"` with `params` containing
 `read_bytes`, `write_bytes`, `flops`, and `precision` per call, based on the
 cited workload. Multiple work items can describe distinct shapes for one group.
+Use `kind: "timing_only"`, `calls`, and `description` for confirmed assignments
+whose nominal time has not been established. These appear in the complete
+report and `mapped_without_nominal` rather than in the KDA candidate list.
+
+## Optional report stages
+
+Set `report_stages` in `mapping.json` when the trace or model evidence establishes
+stage ownership. The optional `default` applies to the whole selected replay.
+`operators` overrides it by mapping entry ID, and `unresolved` overrides it
+by timing group ID. Each annotation provides `labels` and, for a nonempty
+label list, `evidence` identifying the source of the assignment. For example,
+`{"labels":["decode"],"evidence":"Graph 1 is the single-token decode replay."}`.
+
+Use stage names that fit the model, such as vision encoder, language backbone,
+or action head for VLA, and prefill or decode for autoregressive models. Use
+multiple confirmed labels for a shared, indivisible group. An empty list
+expresses unknown stage ownership. Stage annotations affect only `report.md`.
 
 ## Check and render
 
@@ -109,3 +135,6 @@ contains only part of the trace. Only use the output of a successful run.
 
 Positive gaps are ranked in `candidates`. Matched groups at or below the
 nominal time stay in the report and in `at_or_below_nominal`.
+The complete report includes GPU time per call, cumulative GPU time, share of
+the stated end-to-end denominator, and nominal efficiency (nominal GPU time
+divided by measured GPU time).

@@ -48,7 +48,8 @@ def entry(identifier, selected, kernel_calls, workload, evidence):
 @pytest.fixture
 def run(tmp_path):
     identity = {"id": "decoder-replay", "model": "fixture-decoder", "revision": "r1",
-                "workload": "decode batch 1", "precision": "bf16", "arch": "fixture"}
+                "workload": "decode batch 1", "precision": "bf16", "arch": "fixture",
+                "e2e_ms": 4, "e2e_basis": "fixture wall time"}
     hardware = {
         "arch": "fixture",
         "fields": {
@@ -103,6 +104,23 @@ def test_group_gap_and_unresolved_are_stable(tmp_path, run):
     assert main(["screen", *args, "--out", str(out)]) == 0
     assert (out / "guidance.json").read_bytes() == first
 
+    args = arguments(run, timing, tmp_path / "mapping.json", [selected],
+                     unresolved={"family:2": "same symbol, unknown call set"}, report_stages={
+        "default": {"labels": ["decode"], "evidence": "trace replay window"},
+        "operators": {"shared_projection": {
+            "labels": ["prefill", "decode"], "evidence": "call record covers both stages",
+        }},
+        "unresolved": {"family:2": {"labels": []}},
+    })
+    assert main(["screen", *args, "--out", str(out)]) == 0
+    tagged = json.loads((out / "guidance.json").read_bytes())
+    assert tagged["candidates"] == result["candidates"]
+    assert tagged["unresolved"] == result["unresolved"]
+    report = (out / "report.md").read_text()
+    assert "| 跨阶段 | 1.200 | 0.000 | 1.200 | 30.00% |" in report
+    assert "| 未归类 | 0.000 | 2.500 | 2.500 | 62.50% |" in report
+    assert "400.00 | 1.200 | 30.00% | 0.184 | +1.016 | 15.3%" in report
+
 
 def test_reject_duplicate_wrong_run_and_missing_source(tmp_path, run, capsys):
     timing = tmp_path / "timing.json"
@@ -146,6 +164,8 @@ def test_sqlite_scope_checks_node_ids_and_shapes(tmp_path, run, capsys):
         db.executescript("""
             CREATE TABLE StringIds(id INTEGER, value TEXT);
             INSERT INTO StringIds VALUES (1,'fixture kernel(double)'), (2,'fixture_kernel');
+            CREATE TABLE CUDA_GRAPH_NODE_EVENTS(graphNodeId INTEGER, originalGraphNodeId INTEGER);
+            INSERT INTO CUDA_GRAPH_NODE_EVENTS VALUES (31,101), (32,102), (33,103);
             CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL(
                 start INTEGER, end INTEGER, demangledName INTEGER, shortName INTEGER,
                 gridX INTEGER, gridY INTEGER, gridZ INTEGER,
@@ -191,3 +211,30 @@ def test_sqlite_scope_checks_node_ids_and_shapes(tmp_path, run, capsys):
     args = arguments(run, timing, mapping, [selected])
     assert main(["check", *args]) == 1
     assert "GEMM operands differ" in capsys.readouterr().out
+
+    scope = json.loads(scopes.read_text())
+    scope["nodes_inclusive"] = 3
+    scopes.write_text(json.dumps(scope) + "\n")
+    inventory = tmp_path / "nodes.jsonl"
+    inventory.write_text("\n".join(json.dumps({
+        "index": index, "original_graph_node_id": 100 + index, "kind": kind,
+    }) for index, kind in ((1, "kernel"), (2, "kernel"), (3, "mem_free"))))
+    selected["work"] = [{
+        "kind": "timing_only", "calls": 1, "description": "Fixture fused op", "scope_seqs": [3],
+    }]
+    selected["evidence"].update(source=reference(scopes), node_inventory=reference(inventory))
+    args = arguments(run, timing, mapping, [selected])
+    out = tmp_path / "inventory-report"
+    assert main(["screen", *args, "--out", str(out)]) == 0
+    report = json.loads((out / "guidance.json").read_text())
+    assert not report["unresolved"] and not report["candidates"]
+    assert report["mapped_without_nominal"][0]["kernel_calls"] == 2
+    assert report["mapped_without_nominal"][0]["nominal_ms"] is None
+
+    del selected["evidence"]["node_inventory"]
+    selected["evidence"]["replay_kernel_intersection"] = True
+    args = arguments(run, timing, mapping, [selected])
+    assert main(["check", *args]) == 0
+    selected["evidence"]["node_id_base"] = 31
+    args = arguments(run, timing, mapping, [selected])
+    assert main(["check", *args]) == 1
