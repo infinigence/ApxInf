@@ -262,6 +262,134 @@ __global__ void rope_decode_qkv_cache_bf16_kernel(
     dst[dst_base + half + idx] = __float2bfloat16(x0 * sin_val + x1 * cos_val);
 }
 
+struct alignas(16) RopeBf16Pack8 {
+    __nv_bfloat16 x[8];
+};
+
+// Vectorized multi-token packed QKV split + RoPE on Q/K + head-major K/V cache
+// append for 16B-aligned BF16 inputs without bias and head_dim <= 256,
+// head_dim % 16 == 0.
+// Computes (cos, sin) once per (token, pair) in shared memory and reuses them
+// across all q_heads + kv_heads using 128-bit (8xBF16) vector loads/stores.
+template <int kToksPerBlock>
+__global__ void split_qkv_rope_head_major_cache_bf16_vec8_kernel(
+    const __nv_bfloat16* __restrict__ qkv,
+    __nv_bfloat16* __restrict__ q,
+    __nv_bfloat16* __restrict__ k_cache,
+    __nv_bfloat16* __restrict__ v_cache,
+    uint32_t head_dim, uint32_t q_heads, uint32_t kv_heads, uint32_t tokens,
+    uint32_t max_seq_len, int32_t position_offset, int32_t cache_offset,
+    float theta)
+{
+    static_assert(kToksPerBlock == 1 || kToksPerBlock == 2);
+    constexpr uint32_t kBlockThreads = 128;
+    constexpr uint32_t kThreadsPerTok = kBlockThreads / kToksPerBlock;
+
+    __shared__ float s_cos[128];
+    __shared__ float s_sin[128];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t t_local = tid / kThreadsPerTok;
+    const uint32_t lane = tid % kThreadsPerTok;
+    const uint32_t token = blockIdx.x * kToksPerBlock + t_local;
+    const uint32_t half = head_dim >> 1;
+
+    if (token < tokens && lane < half) {
+        const int32_t position = position_offset + static_cast<int32_t>(token);
+        const float freq =
+            1.0f / powf(theta, 2.0f * static_cast<float>(lane) /
+                                   static_cast<float>(head_dim));
+        float sin_val, cos_val;
+        sincosf(static_cast<float>(position) * freq, &sin_val, &cos_val);
+        s_cos[t_local * half + lane] = cos_val;
+        s_sin[t_local * half + lane] = sin_val;
+    }
+    __syncthreads();
+
+    if (token >= tokens) return;
+
+    const uint32_t vec_half = half >> 3;
+    const uint32_t v_idx = lane % vec_half;
+    const uint32_t h_group = lane / vec_half;
+    const uint32_t heads_per_step = kThreadsPerTok / vec_half;
+
+    const uint32_t q_width = q_heads * head_dim;
+    const uint32_t kv_width = kv_heads * head_dim;
+    const uint32_t fused_width = q_width + 2 * kv_width;
+    const int64_t qkv_tok_base = static_cast<int64_t>(token) * fused_width;
+    const int64_t cache_tok_off =
+        (static_cast<int64_t>(cache_offset) + token) * head_dim;
+    const int64_t head_stride = static_cast<int64_t>(max_seq_len) * head_dim;
+
+    if (h_group < heads_per_step) {
+        float c[8], s[8];
+        const uint32_t pair_base = t_local * half + v_idx * 8;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            c[i] = s_cos[pair_base + i];
+            s[i] = s_sin[pair_base + i];
+        }
+
+        const int64_t q_tok_base = static_cast<int64_t>(token) * q_width;
+        for (uint32_t h = h_group; h < q_heads; h += heads_per_step) {
+            const int64_t src_off =
+                qkv_tok_base + static_cast<int64_t>(h) * head_dim + v_idx * 8;
+            const int64_t dst_off =
+                q_tok_base + static_cast<int64_t>(h) * head_dim + v_idx * 8;
+            const RopeBf16Pack8 first =
+                *reinterpret_cast<const RopeBf16Pack8*>(qkv + src_off);
+            const RopeBf16Pack8 second =
+                *reinterpret_cast<const RopeBf16Pack8*>(qkv + src_off + half);
+            RopeBf16Pack8 out0, out1;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float x0 = __bfloat162float(first.x[i]);
+                const float x1 = __bfloat162float(second.x[i]);
+                out0.x[i] = __float2bfloat16(x0 * c[i] - x1 * s[i]);
+                out1.x[i] = __float2bfloat16(x1 * c[i] + x0 * s[i]);
+            }
+            *reinterpret_cast<RopeBf16Pack8*>(q + dst_off) = out0;
+            *reinterpret_cast<RopeBf16Pack8*>(q + dst_off + half) = out1;
+        }
+
+        const int64_t k_src_base = qkv_tok_base + q_width;
+        for (uint32_t h = h_group; h < kv_heads; h += heads_per_step) {
+            const int64_t src_off =
+                k_src_base + static_cast<int64_t>(h) * head_dim + v_idx * 8;
+            const int64_t dst_off =
+                static_cast<int64_t>(h) * head_stride + cache_tok_off +
+                v_idx * 8;
+            const RopeBf16Pack8 first =
+                *reinterpret_cast<const RopeBf16Pack8*>(qkv + src_off);
+            const RopeBf16Pack8 second =
+                *reinterpret_cast<const RopeBf16Pack8*>(qkv + src_off + half);
+            RopeBf16Pack8 out0, out1;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float x0 = __bfloat162float(first.x[i]);
+                const float x1 = __bfloat162float(second.x[i]);
+                out0.x[i] = __float2bfloat16(x0 * c[i] - x1 * s[i]);
+                out1.x[i] = __float2bfloat16(x1 * c[i] + x0 * s[i]);
+            }
+            *reinterpret_cast<RopeBf16Pack8*>(k_cache + dst_off) = out0;
+            *reinterpret_cast<RopeBf16Pack8*>(k_cache + dst_off + half) = out1;
+        }
+    }
+
+    const uint32_t vec_full = head_dim >> 3;
+    const uint32_t total_v_vecs = kv_heads * vec_full;
+    const int64_t v_src_base = qkv_tok_base + q_width + kv_width;
+    for (uint32_t task = lane; task < total_v_vecs; task += kThreadsPerTok) {
+        const uint32_t h = task / vec_full;
+        const uint32_t vv = task % vec_full;
+        const RopeBf16Pack8 val = *reinterpret_cast<const RopeBf16Pack8*>(
+            qkv + v_src_base + static_cast<int64_t>(h) * head_dim + vv * 8);
+        *reinterpret_cast<RopeBf16Pack8*>(
+            v_cache + static_cast<int64_t>(h) * head_stride + cache_tok_off +
+            vv * 8) = val;
+    }
+}
+
 // Multi-token packed QKV split + RoPE on Q/K + head-major K/V cache append.
 // Grid: (tokens, q_heads + 2 * kv_heads, (head_dim + block-1) / block).
 // tokens stay on grid.x so S>=65536 does not hit the 65535 Y/Z limit.
