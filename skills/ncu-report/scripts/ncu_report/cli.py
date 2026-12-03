@@ -1,7 +1,7 @@
 """Command line: probe / collect / judge.
 
     python3 -m ncu_report probe --arch sm110
-    python3 -m ncu_report collect --arch sm110 --app ./bench --kernel gemm -o run.ncu-rep
+    python3 -m ncu_report collect --arch sm110 --kernel gemm -o run.ncu-rep --set full --app ./bench
     python3 -m ncu_report judge --arch sm110 --report run.ncu-rep
     python3 -m ncu_report judge --arch sm110 --csv raw.csv
 """

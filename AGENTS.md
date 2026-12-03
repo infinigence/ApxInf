@@ -1,5 +1,16 @@
 # Repository Instructions
 
+## Thor and Orin kernel optimization
+
+- Use the project [ncu-report skill](skills/ncu-report/SKILL.md) to profile or
+  diagnose a CUDA kernel on Thor (SM110, `sm_110a`) or Orin (SM87). This applies
+  when an end-to-end optimization reaches a specific kernel or Nsight Compute
+  report. Take the cause from the skill's `judge` output.
+- Use the project [kernel-wiki skill](skills/kernel-wiki/SKILL.md) to choose a
+  measured technique once the architecture and bottleneck state are known.
+  Run its lookup for that architecture and state, and carry its
+  `no_verified_page` result forward when coverage is missing.
+
 ## Development artifacts
 
 - This policy applies to ordinary development sessions, skills, and workflows.

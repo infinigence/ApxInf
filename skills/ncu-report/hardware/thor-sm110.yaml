@@ -4,11 +4,8 @@
 # was checked with `--query-metrics --query-metrics-mode suffix`; none are
 # copied from a datasheet. Re-run `probe --arch sm110` after an ncu upgrade.
 #
-# Two traps this profile exists to record:
-#   * `ncu --query-metrics` in base mode is NOT an availability oracle — IRON
-#     the whole dram__ and launch__ families are absent from that listing on
-#     this chip yet present and collectable. Never gate on the base listing.
-#   * `--cache-control none` is a correctness requirement here, not a nicety.
+# The base-mode metric listing omits dram__ and launch__ metrics that can
+# appear in reports. Use a collected report to confirm availability.
 
 arch: sm110
 chip: gb10b
@@ -27,6 +24,12 @@ verified_on:
     three known kernels judged on real reports: a coalesced stream
     (scoreboard_stall), a 32-float stride (uncoalesced, 32 sectors/request),
     and a 61-CTA launch (wave_tail, 0.311 tail).
+  cache_control_probe:
+    board: thor2
+    date: 2026-12-03
+    ncu: "2026.1.1.0"
+    driver: "595.78"
+    evidence: "l2probe sweep, 3 runs per mode, median hit-rate difference 0.04 percentage points"
 
 ncu:
   binary_candidates:
@@ -35,9 +38,7 @@ ncu:
     - ncu
   requires_sudo: true
   query_metrics_needs_chip: true
-  # FM-7: without this the profiler flushes caches between replay passes and
-  # every L2-resident kernel reports ~11% hit rate. Measuring a prefetch change
-  # with the default settings answers the wrong question.
+  # Preserve cache state during replay in this collection profile.
   default_cache_control: none
 
 limits:

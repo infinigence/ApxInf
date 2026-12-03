@@ -1,6 +1,6 @@
 ---
 name: kernel-wiki
-description: Look up measured techniques for a CUDA kernel bottleneck on NVIDIA Thor (sm_110, GB10B) or Jetson Orin (sm_87) — keyed by the bottleneck's state and cause, with preconditions and the variants that are known NOT to work. Use when you already know which node is short and why and need to pick a concrete change; returns no_verified_page when the chip has no measured page rather than borrowing one from another architecture.
+description: Choose a CUDA kernel optimization with measured results on NVIDIA Thor (SM110, sm_110a, GB10B) or Jetson Orin (SM87, sm_87). Look up the architecture and bottleneck state, such as streaming_deficit, for prefetch and other techniques, their preconditions, and measured failures. Returns no_verified_page when the architecture and state have no measured page.
 ---
 
 # kernel-wiki — what has actually been measured on this chip
@@ -9,30 +9,19 @@ A lookup table keyed by `(arch, state)`, where `state` is the bottleneck classif
 from the graph-level flow analysis and each entry records **what was tried, what it bought,
 and what failed**. Techniques are not advice; they are results with provenance.
 
-## Why this exists instead of a knowledge base
+## Query from the repository root
 
-The upstream KernelWiki is organised by topic and by architecture, and its description
-named only Blackwell (SM100/B200) and Hopper (SM90/H100). It was installed and explicitly
-named in a task contract, and across three sessions it was **called zero times** — the
-agent did not ignore it, it found no page that matched SM110 and moved on.
-
-Naming the chip is necessary but not sufficient: in a controlled re-run on the sibling
-`ncu-report` skill, a Blackwell-only description and an SM110/SM87 description both
-triggered 3/3 when the task handed over an ncu export. What actually blocks use is the
-task framing and whether the CLI can find the skill at all.
-
-So the retrieval key here is the question the agent actually has: *this node is short on
-bandwidth and ncu says the cause is a scoreboard stall — what has worked on this chip?*
-
-## Query
+Use Python with PyYAML. The [ncu-report skill](../ncu-report/SKILL.md) gives
+the setup for a shared local environment. Run the lookup before selecting a
+technique and check that its preconditions match the current kernel.
 
 ```bash
-python3 scripts/kernel_wiki.py lookup --arch sm110 --state streaming_deficit
-python3 scripts/kernel_wiki.py lookup --arch orin  --state streaming_deficit
-python3 scripts/kernel_wiki.py list   --arch sm110
+python3 skills/kernel-wiki/scripts/kernel_wiki.py lookup --arch sm110 --state streaming_deficit
+python3 skills/kernel-wiki/scripts/kernel_wiki.py lookup --arch orin --state streaming_deficit
+python3 skills/kernel-wiki/scripts/kernel_wiki.py list --arch sm110
 ```
 
-`--arch` accepts `sm110`, `sm_110`, `thor`, `gb10b`, `orin`, `sm87`, `ga10b`.
+`--arch` accepts `sm110`, `sm_110a`, `thor`, `gb10b`, `orin`, `sm87`, `ga10b`.
 
 Output is capped at 20 lines: technique, precondition, expected gain, and the three most
 relevant measured failures.
