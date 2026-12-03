@@ -22,6 +22,9 @@ serde_json = "1"
 sha2 = { version = "0.10", optional = true }
 
 [dev-dependencies]
+apxinf-tokenizer = { path = "../apxinf-tokenizer" }
+flate2 = "1"
+tempfile = "3"
 # Decodes recorded Core ML packages in the Clef GPU+ANE device test.
 prost = "0.14"
 sha2 = "0.10"
@@ -33,7 +36,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 default = []
 openblas = ["apxinf-cpu/openblas"]
 # Full NVIDIA CUDA inference on the apxinf-cuda-new runtime.
-cuda = ["dep:apxinf-cuda-new"]
+cuda = ["dep:apxinf-cuda-new", "dep:apxinf-tokenizer"]
 mlx = ["dep:apxinf-mlx", "apxinf-mlx/native", "dep:sha2", "dep:apxinf-tokenizer"]
 # Core ML (Apple Neural Engine) stages in Metal families; implies `mlx`.
 coreml = ["mlx", "dep:apxinf-coreml", "apxinf-coreml/native"]
@@ -115,6 +118,10 @@ name = "d3_decision_index"
 
 [[example]]
 name = "cosmos_policy_bench"
+required-features = ["cuda"]
+
+[[example]]
+name = "minimax_h3_image_generate"
 required-features = ["cuda"]
 
 [[example]]

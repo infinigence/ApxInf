@@ -23,7 +23,9 @@ pub fn gather_rows(
     rows: usize,
 ) -> Result<Tensor> {
     let dims = input.shape().dims();
-    if dims.len() != 2 || input.dtype() != DType::BF16 || rows == 0 || rows > dims[0] {
+    // `rows` may exceed `dims[0]`: window partitions pad by re-reading rows that
+    // already exist, and index bounds are checked when the table is prepared.
+    if dims.len() != 2 || input.dtype() != DType::BF16 || rows == 0 {
         return Err(Error::Other("row gather has incompatible shape".into()));
     }
     let cols = dims[1];

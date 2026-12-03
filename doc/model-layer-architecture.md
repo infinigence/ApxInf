@@ -120,7 +120,7 @@ not a port requirement.
 | --- | --- | --- |
 | Python policy (`<Family>Policy`) | Public observation → canonical native inputs → decoded actions; prompt, tokenizer, state/action normalization and output context | [Pi05Policy](../python/apxinf/apxinf/policies/impls/pi05.py) |
 | Native binding (`ModelRunner`) | NumPy/Rust conversion, public shape validation, default sampling keys, host result conversion; delegates family computation to `VlaRuntime` | [PyO3 ModelRunner](../crates/apxinf-py/src/lib.rs) |
-| Loading factory (`AutoModel`) and result (`LoadedModel`) | Resolve a registry entry, invoke its loader, return `Text`, `Vla`, `Decision`, `Image` or `Speech`; these do not add another inference loop | [auto.rs](../crates/apxinf-model/src/auto.rs), [registry.rs](../crates/apxinf-model/src/registry.rs) |
+| Loading factory (`AutoModel`) and result (`LoadedModel`) | Resolve a registry entry, invoke its loader, return `Text`, `Vla`, `Decision`, `Image` or `Tts`; these do not add another inference loop | [auto.rs](../crates/apxinf-model/src/auto.rs), [registry.rs](../crates/apxinf-model/src/registry.rs) |
 | `config.rs`, `load.rs` | Validate family config; select a supported implementation, materialize weights and fixed embeddings, construct the runner through its constructor | [load.rs](../crates/apxinf-model/src/pi05/load.rs) |
 | `model_runner/` (`<Family>ModelRunner`) | Implements `VlaRuntime`; validates requests, owns preparation policy, input/RNG binding, bounded cache and invalidation | [runner.rs](../crates/apxinf-model/src/pi05/model_runner/runner.rs) |
 | `model_runner/prepare.rs` and prepared inference | Query requirements, allocate stable inputs/output/workspace, warm up, capture and retain resources; compatible `run` executes without capture/autotune | [prepare.rs](../crates/apxinf-model/src/pi05/model_runner/prepare.rs) |
@@ -149,13 +149,15 @@ the result is caller-owned row-major RGB8. Each family documents the sizes and
 step counts it supports, rejects others before device work, and keeps guidance,
 scheduler and file encoding out of the request.
 
-`SpeechRuntime` ([speech.rs](../crates/apxinf-model/src/speech.rs)) is the shared
-text-to-speech contract. A request carries the text, voice, language, an optional
-style instruction and a seed; the result is caller-owned interleaved `f32` samples
+`TtsTrait` ([tts_trait.rs](../crates/apxinf-model/src/tts_trait.rs)) is the shared
+text-to-speech contract. A request carries the text and seed, optional sampling
+knobs (voice, language, an optional style instruction, sampling and a length
+limit; unset knobs fall back to the family's own defaults) and one typed
+per-family extension; the result is caller-owned interleaved `f32` samples
 with their sample rate and channel count, and whether generation reached its end
 token. The family owns its random stream: the seed resets it per request. Each
-family documents its voices and languages and rejects others before device work.
-Streaming output is not part of this contract.
+family documents its extension, voices and languages and rejects others before
+device work. Streaming output is not part of this contract.
 
 The native binding and the family runner are existing language-boundary and
 execution owners. `apxinf.ModelRunner` re-exports `apxinf_py.ModelRunner`; there
@@ -175,6 +177,14 @@ RGB; it must not silently apply or skip checkpoint-profile transforms based
 only on image dimensions.
 
 ### Repacked GEMM weight ownership
+
+PI0.5 BF16 host preparation borrows an already-BF16 CPU tensor for a single
+projection or direct upload. Fused QKV and gate/up projections concatenate their
+output columns directly in BF16, after the same elementwise rounding for F32 or
+F16 inputs. These conversions read typed host slices directly instead of cloning
+an F32 staging vector. This avoids an intermediate F32 concatenation and redundant
+native BF16 conversion. The CUDA upload still creates and owns its device allocation;
+host borrowing does not extend into prepared executions or graph lifetimes.
 
 PI0.5 device linear weights retain cuda-new `RepackedWeight` layout state next
 to their allocation. INT8 row/channel W8A8 loading uses
@@ -362,6 +372,7 @@ renamed as part of unrelated work.
 | PI0.5 CPU / `VlaRuntime` | Independent `cpu_pi05/{config,weights,model,runner,load}.rs`; concrete `CpuPi05Model` and `CpuPi05Runner`, FP32 eager reference. See [CPU contract](pi05-cpu-reference.md). |
 | PI0.5 / `VlaRuntime`, MUSA | Independent `musa_pi05/` (`config.rs`, `math.rs`, `load.rs`, `model/`, `model_runner/`, `weights/`); `model_variant` selects `auto` (resolves to BF16), `bf16`, `int8_dynamic` or `int8_dynamic_no_encode`, while `fp8_static` is rejected before weights load; eager and captured execution, a prepared-shape ledger and a load-time tactic database. See [MUSA backend](musa-backend.md). |
 | Cosmos Policy / `VlaRuntime` | `cuda_cosmos_policy/`; single `model/blocks/bf16.rs` behind `Bf16Blocks`, `weights/{host,bf16}`, and `model_runner/{runner,prepare}`; BF16 LIBERO direct profile, full joint action/future-state/image/value denoising, FP64 solver state and family-owned fixed-profile preparation. [Scope and validation status](cosmos-policy.md) |
+| MiniMax-H3-Image / `ImageRuntime` | `cuda_minimax_h3_image/`; `model/blocks/{int8,text,vae,refiner}`, `weights/{host,bf16,text,vae}`, and `model_runner/{runner,prepare}`; INT8 ConvRot DiT with graph-captured six-step PDD denoise, Qwen3-VL text encoder streamed by DMA from the page-locked checkpoint, and tiled ViT VAE decode. [Scope and validation status](minimax-h3-image.md) |
 | SmolVLA / `VlaRuntime` | `smolvla/`; native BF16 default with optional FP16 tensor-core GEMMs over a BF16 residual stream, two resized RGB views, native HF tokenizer in the Python policy, eager preparation and a 10-step flow schedule |
 | MolmoAct2 / `VlaRuntime` | `cuda_molmoact2/`; single `model/blocks/bf16.rs` behind `Bf16Blocks` with an inline `expert` module (context adapter, action expert, forward Euler flow) and host-only `math.rs`, `weights/{host,bf16}`, `model_runner/{runner,prepare}`; BF16 LIBERO continuous-action profile (two 378×378 views, state in prompt tokens, `[10,32]` normalized actions), one whole-model CUDA Graph by default (`PreferGraph`; `RequireGraph` fails instead of falling back) or prepared eager (`ExecutionPolicy::Eager`: the same traversal enqueued from the host on reused executions, no capture), accepted only after the config confirms the action-expert profile; central `model_variant` admission accepts `bf16` and the family loader owns its meaning. [Scope and validation status](molmoact2.md) |
 | Qwen-Drive / `VlaRuntime` | Planning-only `model/`, `model_runner/`, `weights/`; one BF16 Blocks file; direct planning prepares the whole model and replays a captured graph, while variable-length reasoning stays eager with local GDN graphs. See [benchmark and runtime notes](qwen-drive-benchmark.md). |
@@ -452,6 +463,16 @@ tokenization, robot mapping, and action postprocessing remain policy- or
 adapter-owned. PI0.5 and WallOSS both use this distinction: their native RGB
 paths perform model tensor canonicalization in Rust/CUDA, while their Python
 policies still construct the model inputs and interpret the model actions.
+
+Autoregressive VLMs expose `LlmTrait::vision_contract`: decoded RGB is the
+application seam, while the model owns checkpoint-fixed canonicalization,
+image-placeholder expansion and pixel dtype. `vision_preprocess` shares the
+pure CPU algorithm used by Qwen3-VL/Qwen38 and the Metal d3 frontage; it is not
+an image-container decoder or a backend selector. Text and image chat rendering
+share `apxinf-tokenizer`. Registered vision loaders validate local preprocessor
+assets before returning a capability. `sequence_capacity` reports allocated KV
+capacity (or the admitted bound of a dynamic request allocator), so callers can
+reject prompt + generation overflow before inference.
 
 ## Five responsibilities inside a model
 

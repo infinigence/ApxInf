@@ -147,11 +147,10 @@ fn stage_patched_fa2(native: &Path, fa2_root: &Path, out: &Path) -> PathBuf {
             .unwrap_or_else(|error| panic!("remove {}: {error}", staged.display()));
     }
     copy_tree(&fa2_root.join("flash_attn"), &staged.join("flash_attn"));
-    let mut command = Command::new("patch");
-    command
-        .current_dir(&staged)
-        .args(["--batch", "--forward", "-p0", "-i"])
-        .arg(&patch);
+    let mut command = Command::new(if cfg!(windows) { "git" } else { "patch" });
+    command.current_dir(&staged);
+    if cfg!(windows) { command.args(["apply", "--unsafe-paths", "-p0"]).arg(&patch); }
+    else { command.args(["--batch", "--forward", "-p0", "-i"]).arg(&patch); }
     run(&mut command, "apply FA2 direct-E4M3 patch");
     std::fs::write(&stamp, &key)
         .unwrap_or_else(|error| panic!("write {}: {error}", stamp.display()));
@@ -160,6 +159,7 @@ fn stage_patched_fa2(native: &Path, fa2_root: &Path, out: &Path) -> PathBuf {
 
 fn cuda_library_directories(cuda: &str, cpu_arch: &str) -> Vec<PathBuf> {
     [
+        format!("{cuda}/lib/x64"),
         format!("{cuda}/lib64"),
         format!("{cuda}/lib"),
         format!("{cuda}/targets/{cpu_arch}/lib"),
@@ -180,6 +180,41 @@ fn run(command: &mut Command, action: &str) {
     assert!(status.success(), "{action} failed with {status}");
 }
 
+/// Locate a cuDNN installation for the optional conv1d provider.
+///
+/// For the ordinary conv1d path the provider is an optimization, not a
+/// requirement: without cuDNN the adapter still runs its own kernels, so a
+/// missing installation degrades performance instead of failing the build.
+/// The direct channel-last path (used by the GPT-SoVITS vocoder) is the
+/// exception: it is only implemented by the provider, so without cuDNN a
+/// channel-last launch returns UNSUPPORTED at prepare time rather than
+/// falling back. `APXINF_CUDNN_ROOT` pins a specific installation; otherwise
+/// the CUDA toolkit include directory and the distribution multiarch include
+/// directories are searched.
+fn cudnn_include_directory(cuda: &str, cpu_arch: &str) -> Option<PathBuf> {
+    println!("cargo:rerun-if-env-changed=APXINF_CUDNN_ROOT");
+    let mut candidates = Vec::new();
+    if let Some(root) = env::var_os("APXINF_CUDNN_ROOT") {
+        let root = PathBuf::from(root);
+        for library in ["lib64", "lib"] {
+            let directory = root.join(library);
+            if directory.is_dir() {
+                println!("cargo:rustc-link-search=native={}", directory.display());
+            }
+        }
+        candidates.push(root.join("include"));
+        candidates.push(root);
+    }
+    candidates.push(PathBuf::from(cuda).join("include"));
+    candidates.push(PathBuf::from("/usr/include"));
+    if !cpu_arch.is_empty() {
+        candidates.push(PathBuf::from(format!("/usr/include/{cpu_arch}-linux-gnu")));
+    }
+    candidates
+        .into_iter()
+        .find(|directory| directory.join("cudnn.h").is_file())
+}
+
 fn configure_nvtx(cuda: &str, library_directories: &[PathBuf]) {
     if env::var_os("CARGO_FEATURE_NVTX").is_none() {
         return;
@@ -194,7 +229,7 @@ fn configure_nvtx(cuda: &str, library_directories: &[PathBuf]) {
             .file(adapter)
             .include(PathBuf::from(cuda).join("include"))
             .compile("apxinf_nvtx");
-        println!("cargo:rustc-link-lib=dl");
+        if !cfg!(windows) { println!("cargo:rustc-link-lib=dl"); }
         println!("cargo:rustc-cfg=nvtx_header");
         return;
     }
@@ -244,7 +279,7 @@ fn main() {
         .unwrap_or_else(|_| "/usr/local/cuda".into());
     let cpu_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let library_directories = cuda_library_directories(&cuda, &cpu_arch);
-    let bundled_nvcc = PathBuf::from(format!("{cuda}/bin/nvcc"));
+    let bundled_nvcc = PathBuf::from(&cuda).join(if cfg!(windows) { "bin/nvcc.exe" } else { "bin/nvcc" });
     if library_directories.is_empty() || !bundled_nvcc.is_file() {
         let id = env::var("APXINF_KERNEL_BUILD_ID")
             .unwrap_or_else(|_| format!("gemm-no-cuda-{}", env!("CARGO_PKG_VERSION")));
@@ -257,6 +292,17 @@ fn main() {
         println!("cargo:rustc-link-search=native={}", directory.display());
     }
     configure_nvtx(&cuda, &library_directories);
+    let cudnn_include = cudnn_include_directory(&cuda, &cpu_arch);
+    println!(
+        "cargo:warning=conv1d cuDNN provider: {}",
+        match &cudnn_include {
+            Some(directory) => format!("enabled ({})", directory.display()),
+            None => "disabled (cudnn.h not found); conv1d runs its own kernels, \
+                     but the direct channel-last path (GPT-SoVITS vocoder) requires \
+                     the provider and will return UNSUPPORTED"
+                .to_string(),
+        }
+    );
 
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let host = env::var("HOST").unwrap_or_default();
@@ -360,12 +406,15 @@ fn main() {
         "attention/fixed_decode.cu",
         "attention/fixed_f16.cu",
         "cache/fixed_decode.cu",
+        "cache/write_token.cu",
         "elementwise/fixed_bf16.cu",
         "elementwise/fixed_decode.cu",
         "elementwise/fixed_f16.cu",
+        "elementwise/fixed_rows.cu",
         "attention/gates_rounded_bf16.cu",
         "embedding/fixed_bf16.cu",
         "embedding/fixed_decode.cu",
+        "embedding/sinusoidal_table.cu",
         "gemm/gemv.cpp",
         "gdn/fixed.cu",
         "norm/fixed_bf16.cu",
@@ -381,13 +430,16 @@ fn main() {
         "rope/fixed_bf16.cu",
         "rope/fixed_decode.cu",
         "rope/fixed_f16.cu",
+        "rope/interleaved.cu",
         "rope/qkv_bf16.cu",
         "rope/partial.cpp",
         "preprocess/ops.cpp",
         "gdn/execution.cpp",
         "sampling/argmax.cpp",
+        "conv/ops.cpp",
         "sampling/suppress_bf16.cu",
         "sampling/launch.cu",
+        "sampling/exponential_race.cu",
         "norm/launch.cu",
         "pointwise/launch.cu",
         "rope/launch.cu",
@@ -416,6 +468,9 @@ fn main() {
     generic_sources.push(native.join("kernels/custom/attention_gates.cu"));
     generic_sources.push(native.join("kernels/custom/gather_embedding.cu"));
     generic_sources.push(native.join("kernels/custom/sampling_argmax.cu"));
+    generic_sources.push(native.join("adapters/conv1d/launch.cu"));
+    generic_sources.push(native.join("adapters/relative_attention/launch.cu"));
+    generic_sources.push(native.join("kernels/custom/conv_ops.cu"));
     generic_sources.push(native.join("tests/framework_backend.cu"));
     let cutlass_root = native.join("kernels/cutlass");
     let fa2_root = native.join("kernels/fa2");
@@ -428,7 +483,7 @@ fn main() {
     if selection
         .targets
         .iter()
-        .any(|target| target.cutlass_arch == "sm_87")
+        .any(|target| matches!(target.cutlass_arch.as_str(), "sm_87" | "sm_89"))
     {
         cutlass_sm87_sources.push(cutlass_root.join("ops/gemm").join("gemm_i8_bf16_sm80.cu"));
     }
@@ -483,7 +538,19 @@ fn main() {
         // Vendored FlashInfer Cake GDN prefill: plain CUDA C++, but it needs
         // the same compute_110a codegen as the CUTLASS group because it emits
         // tcgen05 and TMA. See native/kernels/flashinfer_gdn/README.md.
-        cutlass_sources.push(native.join("kernels/flashinfer_gdn/flashinfer_gdn_launch.cu"));
+        // sm_120/sm_120a (consumer Blackwell) have no tcgen05, so keep the
+        // unsupported-status stub there (the Cake prefill emits tcgen05).
+        let has_tcgen05 = selection.targets.iter().any(|target| {
+            matches!(
+                target.cutlass_arch.as_str(),
+                "sm_100" | "sm_100a" | "sm_101" | "sm_101a" | "sm_110" | "sm_110a"
+            )
+        });
+        if has_tcgen05 {
+            cutlass_sources.push(native.join("kernels/flashinfer_gdn/flashinfer_gdn_launch.cu"));
+        } else {
+            generic_sources.push(native.join("kernels/flashinfer_gdn/flashinfer_gdn_stub.cpp"));
+        }
     } else {
         // No sm100 target: the kernel translation unit is absent, so link the
         // unsupported-status stub in its place (a weak symbol is not enough —
@@ -602,7 +669,7 @@ fn main() {
         selection
             .targets
             .iter()
-            .filter(|target| target.cutlass_arch == "sm_87")
+            .filter(|target| matches!(target.cutlass_arch.as_str(), "sm_87" | "sm_89"))
             .map(|target| target.cutlass_arch.clone()),
     );
     let fa2_codegen = gencode_args(
@@ -653,8 +720,9 @@ fn main() {
         let (source, is_cutlass, is_sm110, is_cutlass_sm87, is_cutlass_sm89, is_fa2, is_fa2_e4m3) =
             source;
         let object = out.join(format!(
-            "gemm-{index}-{}.o",
-            source.file_stem().unwrap().to_string_lossy()
+            "gemm-{index}-{}.{}",
+            source.file_stem().unwrap().to_string_lossy(),
+            if cfg!(windows) { "obj" } else { "o" }
         ));
         let mut command = Command::new(&bundled_nvcc);
         command
@@ -662,9 +730,16 @@ fn main() {
             .arg(&source)
             .arg("-o")
             .arg(&object)
-            .args(["--compiler-options", "-fPIC", "-O3", "-std=c++17"])
+            .args(if cfg!(windows) { &["-O3", "-std=c++17"][..] } else { &["--compiler-options", "-fPIC", "-O3", "-std=c++17"][..] })
             .arg(format!("-I{}", native.join("include").display()))
             .arg(format!("-I{}", out.display()));
+        // The conv1d adapter carries an optional cuDNN provider.
+        if source.components().any(|part| part.as_os_str() == "conv1d") {
+            if let Some(directory) = &cudnn_include {
+                command.arg("-DAPXINF_CONV1D_CUDNN=1");
+                command.arg(format!("-I{}", directory.display()));
+            }
+        }
         // The build IDs fold a whole-tree fingerprint, so they change on any
         // kernel edit. Only the two tuning-key translation units read them;
         // putting them on every command line would invalidate the whole object
@@ -673,7 +748,7 @@ fn main() {
             .file_name()
             .is_some_and(|name| name == "tuning_key.cpp")
         {
-            if source.to_string_lossy().contains("/gemm/") {
+            if source.to_string_lossy().replace('\\', "/").contains("/gemm/") {
                 command.arg(format!("-DAPXINF_GEMM_BUILD_ID=\"{id}\""));
             } else {
                 command.arg(format!("-DAPXINF_ATTENTION_BUILD_ID=\"{attention_id}\""));
@@ -853,11 +928,11 @@ fn main() {
         let deps = out.join(format!("gemm-{index}-{stem}.d"));
         let stamp = out.join(format!("gemm-{index}-{stem}.cmdline"));
         let cmdline = nvcc_build::describe_command(&command);
-        if nvcc_build::object_is_current(&object, &deps, &stamp, &cmdline) {
+        if !cfg!(windows) && nvcc_build::object_is_current(&object, &deps, &stamp, &cmdline) {
             objects.push(object);
             continue;
         }
-        command.arg("-MD").arg("-MF").arg(&deps);
+        if !cfg!(windows) { command.arg("-MD").arg("-MF").arg(&deps); }
         jobs.push(nvcc_build::CompileJob {
             command,
             action: format!("compile {}", source.display()),
@@ -868,21 +943,25 @@ fn main() {
     }
     nvcc_build::run_parallel(jobs, workers);
 
-    let archive = out.join("libapxinf_gemm_native.a");
+    let archive = out.join(if cfg!(windows) { "apxinf_gemm_native.lib" } else { "libapxinf_gemm_native.a" });
     let _ = std::fs::remove_file(&archive);
-    let mut ar = Command::new("ar");
-    ar.arg("rcs").arg(&archive).args(&objects);
+    let mut ar = Command::new(if cfg!(windows) { "lib.exe" } else { "ar" });
+    if cfg!(windows) { ar.arg("/NOLOGO").arg(format!("/OUT:{}", archive.display())).args(&objects); }
+    else { ar.arg("rcs").arg(&archive).args(&objects); }
     run(&mut ar, "archive GEMM native objects");
 
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=apxinf_gemm_native");
+    if cudnn_include.is_some() {
+        println!("cargo:rustc-link-lib=cudnn");
+    }
     println!("cargo:rustc-link-lib=cublasLt");
     println!("cargo:rustc-link-lib=cublas");
     println!("cargo:rustc-link-lib=cudart");
-    println!("cargo:rustc-link-lib=dl");
+    if !cfg!(windows) { println!("cargo:rustc-link-lib=dl"); }
     // The vendored FlashInfer GDN prefill builds its TMA descriptors with
     // cuTensorMapEncodeTiled, which lives in the driver library rather than
     // the runtime.
     println!("cargo:rustc-link-lib=cuda");
-    println!("cargo:rustc-link-lib=stdc++");
+    if !cfg!(windows) { println!("cargo:rustc-link-lib=stdc++"); }
 }
