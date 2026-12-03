@@ -1,0 +1,31 @@
+{
+  "id": "thor",
+  "arch": "sm_110a",
+  "fields": {
+    "memory_bandwidth_bytes_s": {
+      "value": 273000000000.0,
+      "source_kind": "nominal",
+      "source": "Jetson Thor T5000 LPDDR5X bandwidth, 273 GB/s; team roofline standard v2026-11-25.",
+      "confidence": "high",
+      "date": "2026-11-30"
+    },
+    "fp8_dense_flops_s": {
+      "value": 517500000000000.0,
+      "source_kind": "derived",
+      "source": "fp4_dense / 2",
+      "derivation": "1.035e15 / 2",
+      "confidence": "low",
+      "date": "2026-11-30"
+    },
+    "fp16_dense_flops_s": {
+      "value": 258000000000000.0,
+      "source_kind": "nominal",
+      "source": "NVIDIA Jetson Thor technical brief TB-12572-001, p. 15 (FP16 dense); BF16 uses the same HMMA path (team roofline standard v2026-11-25)."
+    }
+  },
+  "precision_for_roof": {
+    "fp8": "fp8_dense_flops_s",
+    "fp16": "fp16_dense_flops_s",
+    "bf16": "fp16_dense_flops_s"
+  }
+}
