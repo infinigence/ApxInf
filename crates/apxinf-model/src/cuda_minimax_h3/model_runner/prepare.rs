@@ -1,7 +1,7 @@
-//! Prepared denoising for one request shape: persistent latent and conditioning buffers, the per-step tables and, unless disabled, one
-//! captured CUDA Graph of a whole DiT forward. Shape = (text rows, video latent grid, audio steps, step count); nothing here depends on the
-//! prompt's content or the seed, so a plan is reused by every request of the same shape and a request only refreshes the text rows and
-//! the two noise tensors.
+//! Prepared denoising for one request shape: persistent latent and conditioning buffers, the per-step tables, the Euler update's scratch
+//! and, unless disabled, one captured CUDA Graph of a whole DiT forward. Shape = (text rows, video latent grid, audio steps, step count);
+//! nothing here depends on the prompt's content or the seed, so a plan is reused by every request of the same shape and a request only
+//! refreshes the text rows and the two noise tensors.
 use crate::cuda_minimax_h3::backend::ops::{self, GemmPolicy};
 use crate::cuda_minimax_h3::backend::{
     AttentionPolicy, CudaBuffer, CudaContext, ExecutionSession, PreparedPhase,
@@ -45,6 +45,9 @@ pub(in crate::cuda_minimax_h3) struct PreparedDenoise {
     /// The DiT's FP32 head outputs of the current step (the model returns their negation).
     video_head: Tensor,
     audio_head: Tensor,
+    /// Step-invariant scratch of each stream's Euler update, written by every step and never re-allocated.
+    video_euler: EulerScratch,
+    audio_euler: EulerScratch,
     /// Refined BF16 text rows `[text_rows, HIDDEN]`.
     text: Tensor,
     sigma_video: Vec<f32>,
@@ -88,6 +91,59 @@ fn upload_f32(ctx: &CudaContext, tensor: &Tensor, values: &[f32]) -> Result<()> 
         .map_err(Error::Cuda)
 }
 
+/// One stream's Euler-update scratch, allocated once per plan instead of once per step.
+///
+/// The update runs eagerly after every graph replay and its shapes never change, so a per-step `alloc_like` would put a `cudaMalloc`, a
+/// zero-fill and a `cudaFree` of three FP32 and one BF16 `[rows, cols]` buffer (several MiB each) on the denoise loop, right after
+/// capture made the forward fast.
+///
+/// Reuse is bit-identical to the fresh zeroed allocations it replaces, because each step overwrites every element of every buffer before
+/// anything reads it, so neither the zero-fill nor the previous step's contents can be observed. This is the update's only read order,
+/// and every write below covers the whole tensor (each `cast` takes the logical element count, `copy_tensor` copies the whole tensor):
+///
+/// 1. `cast(head -> narrow)` writes all of `narrow`, read by the next `cast`;
+/// 2. `cast(narrow -> widened)` writes all of `widened`, read by `scale`;
+/// 3. `scale(widened -> delta)` writes all of `delta`, read by `add`;
+/// 4. `add(latent, delta -> next)` writes all of `next`, read by the copy;
+/// 5. `copy(next -> latent)` overwrites the latent that the next step's forward reads.
+///
+/// No call has its output among its inputs, so no buffer is read and written in the same pass; `latent` and `next` alternate only across
+/// steps. Video and audio own separate scratch, so the two updates share no buffer even if their enqueueing order changed, and every
+/// operation is enqueued on the context's single compute stream, keeping each step ordered against the replay that follows it.
+struct EulerScratch {
+    /// The head output rounded to BF16 (the dtype ComfyUI's DiT returns).
+    narrow: Tensor,
+    /// `narrow` widened back to FP32.
+    widened: Tensor,
+    /// The step's displacement, `-dt * widened`.
+    delta: Tensor,
+    /// `latent + delta`, copied back over the latent.
+    next: Tensor,
+}
+
+impl EulerScratch {
+    /// The allocations `alloc_like` used to return per step, through the same eager route: the plan is built outside any
+    /// `ExecutionSession`, so `CudaContext::allocate_output` creates ordinary device buffers rather than slices of the capture arena.
+    fn new(ctx: &CudaContext, latent: &Tensor, head: &Tensor) -> Result<Self> {
+        Ok(Self {
+            narrow: alloc_like(ctx, head, DType::BF16)?,
+            widened: alloc_like(ctx, head, DType::F32)?,
+            delta: alloc_like(ctx, head, DType::F32)?,
+            next: alloc_like(ctx, latent, DType::F32)?,
+        })
+    }
+
+    /// `latent += (sigma_next - sigma) * (-head)` for one stream, where the model's returned velocity is the negated head output
+    /// rounded to BF16 (the dtype ComfyUI's DiT returns).
+    fn apply(&self, ctx: &CudaContext, latent: &Tensor, head: &Tensor, dt: f32) -> Result<()> {
+        ops::quantization::cast(ctx, head, &self.narrow)?;
+        ops::quantization::cast(ctx, &self.narrow, &self.widened)?;
+        ops::elementwise_scale(ctx, &self.widened, &self.delta, -dt)?;
+        ops::elementwise_add(ctx, latent, &self.delta, &self.next)?;
+        ops::copy_tensor(ctx, &self.next, latent)
+    }
+}
+
 impl PreparedDenoise {
     /// Build the tables and buffers for `key` and, when `capture` is set, prepare and capture one DiT forward.
     pub fn new(
@@ -114,6 +170,9 @@ impl PreparedDenoise {
         let audio = persistent(&ctx, &[layout.audio_rows(), AUDIO_CHANNELS], DType::F32)?;
         let video_head = persistent(&ctx, &[layout.video_rows(), PATCH_DIM], DType::F32)?;
         let audio_head = persistent(&ctx, &[layout.audio_rows(), AUDIO_CHANNELS], DType::F32)?;
+        // built here, outside any ExecutionSession: the step loop then reuses these instead of allocating per step
+        let video_euler = EulerScratch::new(&ctx, &video, &video_head)?;
+        let audio_euler = EulerScratch::new(&ctx, &audio, &audio_head)?;
         let text = persistent(&ctx, &[layout.text_rows, HIDDEN], DType::BF16)?;
         let mut plan = Self {
             phase: None,
@@ -124,6 +183,8 @@ impl PreparedDenoise {
             audio,
             video_head,
             audio_head,
+            video_euler,
+            audio_euler,
             text,
             sigma_video,
             sigma_audio,
@@ -185,34 +246,23 @@ impl PreparedDenoise {
         upload_f32(&self.ctx, &self.audio, audio_rows)
     }
 
-    /// `latent += (sigma_next - sigma) * (-head)` for one stream, where the model's returned velocity is the negated head output
-    /// rounded to BF16 (the dtype ComfyUI's DiT returns).
-    fn euler(&self, latent: &Tensor, head: &Tensor, dt: f32) -> Result<()> {
-        let ctx = &*self.ctx;
-        let narrow = alloc_like(ctx, head, DType::BF16)?;
-        ops::quantization::cast(ctx, head, &narrow)?;
-        let widened = alloc_like(ctx, head, DType::F32)?;
-        ops::quantization::cast(ctx, &narrow, &widened)?;
-        let delta = alloc_like(ctx, head, DType::F32)?;
-        ops::elementwise_scale(ctx, &widened, &delta, -dt)?;
-        let next = alloc_like(ctx, latent, DType::F32)?;
-        ops::elementwise_add(ctx, latent, &delta, &next)?;
-        ops::copy_tensor(ctx, &next, latent)
-    }
-
-    /// One denoising step: select the step's tables, run the DiT (graph replay or eager), then the FP32 Euler update of both streams.
+    /// One denoising step: select the step's tables, run the DiT (graph replay or eager), then the FP32 Euler update of both streams into
+    /// the plan's scratch buffers.
     pub fn step(&self, step: usize) -> Result<()> {
         self.blocks.select_step(step)?;
         match &self.phase {
             Some(phase) => phase.replay()?,
             None => self.forward()?,
         }
-        self.euler(
+        let ctx = &*self.ctx;
+        self.video_euler.apply(
+            ctx,
             &self.video,
             &self.video_head,
             self.sigma_video[step + 1] - self.sigma_video[step],
         )?;
-        self.euler(
+        self.audio_euler.apply(
+            ctx,
             &self.audio,
             &self.audio_head,
             self.sigma_audio[step + 1] - self.sigma_audio[step],

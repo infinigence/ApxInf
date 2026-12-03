@@ -82,7 +82,8 @@ of each stream, video VAE decode, audio VAE decode.
 - **Audio VAE** (`weights/audio_vae.rs`, `model/blocks/audio_vae.rs`, `model_runner/audio.rs`): BigVGAN decoder, FP32 throughout, on the new
   `apxinf-cuda-new` operators `vocoder_conv1d`, `conv_transpose1d` and `snake_beta` (below). 260 MB resident.
 - **Preparation** (`model_runner/prepare.rs`): a plan per `(layout, steps)` holds the persistent latents, text rows and head outputs and a
-  captured CUDA Graph of the 50-block forward; between replays only the step's AdaLN table and folded heads are copied.
+  captured CUDA Graph of the 50-block forward; between replays only the step's AdaLN table and folded heads are copied. The plan also owns
+  the Euler update's scratch (three FP32 and one BF16 tensor per stream, latent-sized), so a step allocates nothing outside the graph.
 - **Environment variables**. `APXINF_H3_EAGER` (run the DiT eagerly instead of replaying the captured graph: debugging, parity checks),
   `APXINF_H3_TIMINGS` (print per-stage wall time; each stage then ends with a device synchronisation, so leave it off for latency numbers)
   and `APXINF_H3_DROP_PLAN` are on when set to any value, including `0`. `APXINF_H3_VAE_SESSION=0|off` decodes the video without a
@@ -189,8 +190,8 @@ the same process runs out of memory, so it is not a way to serve long clips; 640
   when the host (or its container limit) keeps at least 8 GiB beyond the file, and falls back to the pageable path otherwise or when the
   driver refuses. The video VAE buffer is always attempted and falls back only when the driver refuses. The image family measured the
   text encoder's pageable path at about 3x slower per cold prompt; the video VAE's was not measured.
-- **Eager glue.** The text stage, the per-step Euler update, tile blending and the RGB conversion run outside the graphs. About 0.6 s of
-  each request's video decode is host code.
+- **Eager glue.** The text stage, the per-step Euler update, tile blending and the RGB conversion run outside the graphs. The Euler update
+  reuses the plan's scratch buffers, so it allocates nothing per step. About 0.6 s of each request's video decode is host code.
 - **Baselines not run.** ComfyUI's INT8 attention variant needs a CUDA 13 runtime; no diffusers BF16 or SGLang run exists.
 - **Not implemented.** Keyframes, reference video or audio, the other segment kinds of the model, and the video and audio encoders.
 - **Quality is not measured with a perceptual metric.** There is no LPIPS or CLIP score, and no listening test of the audio.
