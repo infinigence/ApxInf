@@ -186,37 +186,52 @@ __global__ void flash_attn_decode_bf16_splitk_kernel(
 }
 
 // ── Split-KV GQA flash decoding ──────────────────────────────────────────
-// grid = (kv_heads, SPLITKV_MAX_SPLITS). One block owns every query head of a
+// grid = (kv_heads, num_splits). One block owns every query head of a
 // GQA group, so each K/V row is read once per group. The active split count
 // derives from *pos_ptr, so one captured graph serves every position. Each
 // split writes an unnormalized (acc, m, l) record; the last split to finish
 // (atomic counter) merges them and resets its counter to zero.
 
-// 4 warps/block (was 8): halves s_acc shared memory (~16 KiB vs ~32 KiB at
-// head_dim 128), improving occupancy on Orin-class GPUs; MAX_SPLITS raised to
-// 64 so launch grid can still field ~2*n_kv_heads*splits warps across the chip.
-#define SPLITKV_WARPS 4
+// Each warp walks SPLITKV_ROWS consecutive timesteps per iteration: all K/V
+// row loads of the group are issued before any math, so a warp keeps
+// 2*SPLITKV_ROWS rows in flight, and the online-softmax rescale runs once per
+// group. __launch_bounds__(256, 2) caps registers at 128 so two blocks share
+// an SM; the host launches exactly one wave of blocks (see
+// flash_split_num_splits), because a partial second wave doubles latency.
+#define SPLITKV_WARPS 8
+#define SPLITKV_ROWS 4
+#define SPLITKV_MIN_BLOCKS_PER_SM 2
 #define SPLITKV_MAX_GROUP 8
 #define SPLITKV_MAX_SPLITS 64
 #define SPLITKV_MIN_CHUNK 16
 
 template<int E>
-__device__ __forceinline__ void splitkv_load_bf16(const __nv_bfloat16* p, float (&out)[E]) {
+struct SplitkvRaw;
+template<>
+struct SplitkvRaw<4> { using type = uint2; };
+template<>
+struct SplitkvRaw<2> { using type = uint32_t; };
+
+template<int E>
+__device__ __forceinline__ void splitkv_unpack_bf16(
+    const typename SplitkvRaw<E>::type& raw, float (&out)[E]) {
     static_assert(E == 2 || E == 4, "head_dim must be 64 or 128");
-    if constexpr (E == 4) {
-        uint2 raw = __ldg(reinterpret_cast<const uint2*>(p));
-        float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
-        float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
-        out[0] = a.x; out[1] = a.y; out[2] = b.x; out[3] = b.y;
-    } else {
-        uint32_t raw = __ldg(reinterpret_cast<const uint32_t*>(p));
-        float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw));
-        out[0] = a.x; out[1] = a.y;
+    const __nv_bfloat162* pairs = reinterpret_cast<const __nv_bfloat162*>(&raw);
+    #pragma unroll
+    for (int i = 0; i < E / 2; i++) {
+        float2 f = __bfloat1622float2(pairs[i]);
+        out[2 * i] = f.x;
+        out[2 * i + 1] = f.y;
     }
 }
 
+template<int E>
+__device__ __forceinline__ void splitkv_load_bf16(const __nv_bfloat16* p, float (&out)[E]) {
+    splitkv_unpack_bf16<E>(*reinterpret_cast<const typename SplitkvRaw<E>::type*>(p), out);
+}
+
 template<int HEAD_DIM>
-__global__ void __launch_bounds__(SPLITKV_WARPS * 32)
+__global__ void __launch_bounds__(SPLITKV_WARPS * 32, SPLITKV_MIN_BLOCKS_PER_SM)
 flash_decode_splitkv_bf16_kernel(
     const __nv_bfloat16* q, const __nv_bfloat16* k_cache,
     const __nv_bfloat16* v_cache, __nv_bfloat16* out,
@@ -274,62 +289,80 @@ flash_decode_splitkv_bf16_kernel(
         for (int e = 0; e < E; e++) acc[g][e] = 0.0f;
     }
 
-    float kf[E], vf[E];
-    uint32_t t0 = begin + warp;
-    if (t0 < end) {
-        splitkv_load_bf16<E>(k_base + (size_t)t0 * HEAD_DIM, kf);
-        splitkv_load_bf16<E>(v_base + (size_t)t0 * HEAD_DIM, vf);
-    }
-    #pragma unroll 2
-    for (uint32_t t = t0; t < end; t += SPLITKV_WARPS) {
-        float kf_next[E], vf_next[E];
-        const uint32_t t_next = t + SPLITKV_WARPS;
-        if (t_next < end) {
-            splitkv_load_bf16<E>(k_base + (size_t)t_next * HEAD_DIM, kf_next);
-            splitkv_load_bf16<E>(v_base + (size_t)t_next * HEAD_DIM, vf_next);
-        }
-        float dot[G];
+    using Raw = typename SplitkvRaw<E>::type;
+    constexpr int U = SPLITKV_ROWS;
+    for (uint32_t base = begin + warp * U; base < end; base += SPLITKV_WARPS * U) {
+        Raw kr[U], vr[U];
         #pragma unroll
-        for (int g = 0; g < G; g++) {
-            dot[g] = 0.0f;
+        for (int u = 0; u < U; u++) {
+            const uint32_t t = base + u;
+            if (t < end) {
+                kr[u] = *reinterpret_cast<const Raw*>(k_base + (size_t)t * HEAD_DIM);
+                vr[u] = *reinterpret_cast<const Raw*>(v_base + (size_t)t * HEAD_DIM);
+            } else {
+                kr[u] = Raw{};
+                vr[u] = Raw{};
+            }
+        }
+        float s[U];
+        #pragma unroll
+        for (int u = 0; u < U; u++) {
+            float kf[E];
+            splitkv_unpack_bf16<E>(kr[u], kf);
+            float dot[G];
             #pragma unroll
-            for (int e = 0; e < E; e++) dot[g] += qr[g][e] * kf[e];
+            for (int g = 0; g < G; g++) {
+                dot[g] = 0.0f;
+                #pragma unroll
+                for (int e = 0; e < E; e++) dot[g] += qr[g][e] * kf[e];
+            }
+            float w4[4];
+            #pragma unroll
+            for (int i = 0; i < 4; i++) {
+                float keep = b4 ? dot[i + 4] : dot[i];
+                float send = b4 ? dot[i] : dot[i + 4];
+                w4[i] = keep + __shfl_xor_sync(0xffffffff, send, 16);
+            }
+            float w2[2];
+            #pragma unroll
+            for (int j = 0; j < 2; j++) {
+                float keep = b3 ? w4[j + 2] : w4[j];
+                float send = b3 ? w4[j] : w4[j + 2];
+                w2[j] = keep + __shfl_xor_sync(0xffffffff, send, 8);
+            }
+            float x = (b2 ? w2[1] : w2[0]) + __shfl_xor_sync(0xffffffff, b2 ? w2[0] : w2[1], 4);
+            x += __shfl_xor_sync(0xffffffff, x, 2);
+            x += __shfl_xor_sync(0xffffffff, x, 1);
+            s[u] = base + u < end ? x : -INFINITY;
         }
-        float w4[4];
-        #pragma unroll
-        for (int i = 0; i < 4; i++) {
-            float keep = b4 ? dot[i + 4] : dot[i];
-            float send = b4 ? dot[i] : dot[i + 4];
-            w4[i] = keep + __shfl_xor_sync(0xffffffff, send, 16);
-        }
-        float w2[2];
-        #pragma unroll
-        for (int j = 0; j < 2; j++) {
-            float keep = b3 ? w4[j + 2] : w4[j];
-            float send = b3 ? w4[j] : w4[j + 2];
-            w2[j] = keep + __shfl_xor_sync(0xffffffff, send, 8);
-        }
-        float s = (b2 ? w2[1] : w2[0]) + __shfl_xor_sync(0xffffffff, b2 ? w2[0] : w2[1], 4);
-        s += __shfl_xor_sync(0xffffffff, s, 2);
-        s += __shfl_xor_sync(0xffffffff, s, 1);
 
-        float m_new = fmaxf(m, s);
-        float c = exp2f(m - m_new);
-        float p = exp2f(s - m_new);
-        l = l * c + p;
+        float m_new = m;
+        #pragma unroll
+        for (int u = 0; u < U; u++) m_new = fmaxf(m_new, s[u]);
+        const float c = exp2f(m - m_new);
+        float p[U];
+        l *= c;
+        #pragma unroll
+        for (int u = 0; u < U; u++) {
+            p[u] = exp2f(s[u] - m_new);
+            l += p[u];
+        }
         m = m_new;
         #pragma unroll
         for (int g = 0; g < G; g++) {
-            float cg = __shfl_sync(0xffffffff, c, g * 4);
-            float pg = __shfl_sync(0xffffffff, p, g * 4);
+            const float cg = __shfl_sync(0xffffffff, c, g * 4);
             #pragma unroll
-            for (int e = 0; e < E; e++) acc[g][e] = acc[g][e] * cg + pg * vf[e];
+            for (int e = 0; e < E; e++) acc[g][e] *= cg;
         }
-        if (t_next < end) {
+        #pragma unroll
+        for (int u = 0; u < U; u++) {
+            float vf[E];
+            splitkv_unpack_bf16<E>(vr[u], vf);
             #pragma unroll
-            for (int e = 0; e < E; e++) {
-                kf[e] = kf_next[e];
-                vf[e] = vf_next[e];
+            for (int g = 0; g < G; g++) {
+                const float pg = __shfl_sync(0xffffffff, p[u], g * 4);
+                #pragma unroll
+                for (int e = 0; e < E; e++) acc[g][e] += pg * vf[e];
             }
         }
     }

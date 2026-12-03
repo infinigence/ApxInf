@@ -653,11 +653,15 @@ pub const FLASH_SPLITKV_MAX_SPLITS: usize = 64;
 /// Minimum KV positions per split when the kernel derives the active split count.
 pub const FLASH_SPLITKV_MIN_CHUNK: usize = 16;
 
+/// Resident split-KV blocks per SM (the kernel's `__launch_bounds__` minimum).
+const FLASH_SPLITKV_BLOCKS_PER_SM: usize = 2;
+
 /// Choose a launch split count for graph capture / decode.
 ///
-/// Targets ~2–4 blocks per SM from `n_kv_heads * num_splits`, capped by KV
-/// length and [`FLASH_SPLITKV_MAX_SPLITS`]. Short buckets use fewer splits to
-/// limit combine overhead; long buckets may use up to the maximum.
+/// Launches one full wave: `kv_heads * num_splits` equals the resident block
+/// capacity of the device, because a partial extra wave costs a whole wave of
+/// latency. The kernel still shrinks the active split count for short
+/// positions at replay time.
 pub fn flash_split_num_splits(
     bucket_kv_len: usize,
     kv_heads: usize,
@@ -668,22 +672,8 @@ pub fn flash_split_num_splits(
     let max_by_len = bucket_kv_len
         .div_ceil(FLASH_SPLITKV_MIN_CHUNK)
         .clamp(1, FLASH_SPLITKV_MAX_SPLITS);
-    // Prefer enough CTAs for ~4 blocks/SM; long buckets may go higher so each
-    // split stays shorter and more SMs stay busy after WARPS was cut to 4.
-    let splits_lo = (2 * sm).div_ceil(kv).max(1);
-    let splits_hi = (4 * sm).div_ceil(kv).max(1);
-    let mut splits = splits_hi.min(max_by_len).max(splits_lo.min(max_by_len));
-    if bucket_kv_len <= 2048 {
-        splits = splits.clamp(1, 16.min(max_by_len));
-        if max_by_len >= 8 {
-            splits = splits.clamp(8, 16.min(max_by_len));
-        }
-    } else if bucket_kv_len >= 32 * 1024 {
-        // Orin 16 SM × ~8 blocks/SM / 2 KV heads → up to 64 splits.
-        let long_hi = (8 * sm).div_ceil(kv).min(FLASH_SPLITKV_MAX_SPLITS);
-        splits = long_hi.min(max_by_len).max(splits_hi.min(max_by_len));
-    }
-    splits.clamp(1, FLASH_SPLITKV_MAX_SPLITS)
+    let wave = (FLASH_SPLITKV_BLOCKS_PER_SM * sm / kv).max(1);
+    wave.min(max_by_len).clamp(1, FLASH_SPLITKV_MAX_SPLITS)
 }
 
 /// Bytes of caller-owned workspace required by [`flash_split_into`].
