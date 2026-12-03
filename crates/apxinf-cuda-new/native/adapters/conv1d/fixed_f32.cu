@@ -26,9 +26,11 @@ extern "C" cudaError_t apxinf_conv1d_f32(const float* x, const float* w, const f
   const bool depthwise = g.groups == g.in_channels && g.in_channels == g.out_channels;
   if (!valid(g) || (g.groups != 1 && !depthwise)) return cudaErrorInvalidValue;
   if (g.groups == 1) {
-    dim3 grid((g.out_len + apxinf::conv1d::kBn - 1) / apxinf::conv1d::kBn,
-              (g.out_channels + apxinf::conv1d::kBm - 1) / apxinf::conv1d::kBm, g.batch);
-    if (grid.y > 65535 || grid.z > 65535) return cudaErrorInvalidValue;
+    // Whole extents are admitted up to i32::MAX, so the ceiling divisions must not be formed in 32-bit arithmetic.
+    const int64_t bx = ((int64_t)g.out_len + apxinf::conv1d::kBn - 1) / apxinf::conv1d::kBn;
+    const int64_t by = ((int64_t)g.out_channels + apxinf::conv1d::kBm - 1) / apxinf::conv1d::kBm;
+    if (by > 65535 || g.batch > 65535) return cudaErrorInvalidValue;
+    dim3 grid((unsigned)bx, (unsigned)by, (unsigned)g.batch);
     apxinf::conv1d::conv1d_dense_kernel<<<grid, dim3(16, 16), 0, stream>>>(x, w, bias, out, g);
   } else {
     apxinf::conv1d::conv1d_depthwise_kernel<<<grid_for((int64_t)g.batch * g.out_channels * g.out_len), 256, 0, stream>>>(

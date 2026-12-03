@@ -21,8 +21,11 @@ struct Geometry {
   float scale;     // conv_transpose1d: output multiplier
 };
 
-__device__ __forceinline__ int source_index(int t, int tap, const Geometry& g) {
-  int s = t * g.stride + tap * g.dilation - g.pad_left;
+// Every Geometry field is admitted up to i32::MAX, but the derived quantities are not bounded by i32: t * stride and tap * dilation
+// reach 2^62, 2 * pad_left reaches 2^32, and j + crop_left reaches 2^32. All of them are computed in 64 bits: 32-bit arithmetic wraps
+// into a plausible small index instead, which turns into a silently wrong gather (or tap drop) rather than an error.
+__device__ __forceinline__ int64_t source_index(int64_t t, int64_t tap, const Geometry& g) {
+  int64_t s = t * g.stride + tap * g.dilation - g.pad_left;
   if (s < 0 || s >= g.in_len) {
     if (!g.replicate) return -1;
     s = s < 0 ? 0 : g.in_len - 1;
@@ -40,22 +43,24 @@ __global__ void __launch_bounds__(256) conv1d_dense_kernel(
   __shared__ float xs[kBk][kBn];
   const int t0 = blockIdx.x * kBn, co0 = blockIdx.y * kBm, b = blockIdx.z;
   const int tid = threadIdx.y * 16 + threadIdx.x;
-  const int reduce = g.in_channels * g.kernel;
+  const int64_t reduce = (int64_t)g.in_channels * g.kernel;  // admits up to 2^62
   const float* xb = x + (int64_t)b * g.in_channels * g.in_len;
   float acc[kTm][kTn] = {};
-  for (int r0 = 0; r0 < reduce; r0 += kBk) {
+  for (int64_t r0 = 0; r0 < reduce; r0 += kBk) {
     for (int i = tid; i < kBm * kBk; i += 256) {
       const int m = i / kBk, kk = i % kBk;
-      const int co = co0 + m, r = r0 + kk;
+      const int co = co0 + m;
+      const int64_t r = r0 + kk;
       ws[kk][m] = (co < g.out_channels && r < reduce) ? w[(int64_t)co * reduce + r] : 0.0f;
     }
     for (int i = tid; i < kBk * kBn; i += 256) {
       const int kk = i / kBn, n = i % kBn;
-      const int r = r0 + kk, t = t0 + n;
+      const int64_t r = r0 + kk;
+      const int t = t0 + n;
       float v = 0.0f;
       if (r < reduce && t < g.out_len) {
-        const int ci = r / g.kernel, tap = r % g.kernel;
-        const int s = source_index(t, tap, g);
+        const int ci = (int)(r / g.kernel), tap = (int)(r % g.kernel);  // both < their Geometry bound, so they fit int
+        const int64_t s = source_index(t, tap, g);
         if (s >= 0) v = xb[(int64_t)ci * g.in_len + s];
       }
       xs[kk][n] = v;
@@ -99,7 +104,7 @@ __global__ void conv1d_depthwise_kernel(
     const float* xc = x + ((i / g.out_len)) * g.in_len;
     float acc = bias ? bias[c] : 0.0f;
     for (int tap = 0; tap < g.kernel; ++tap) {
-      const int s = source_index(t, tap, g);
+      const int64_t s = source_index(t, tap, g);
       if (s >= 0) acc = fmaf(w[(int64_t)c * g.kernel + tap], xc[s], acc);
     }
     out[i] = acc;
@@ -113,20 +118,20 @@ __global__ void conv_transpose1d_kernel(
     const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ bias, float* __restrict__ out,
     Geometry g) {
   const int64_t total = (int64_t)g.batch * g.out_channels * g.out_len;
-  const int padded = g.in_len + 2 * g.pad_left;
+  const int64_t padded = (int64_t)g.in_len + 2 * (int64_t)g.pad_left;  // admits up to 2 * i32::MAX, i.e. 2^32
   const int per_group_in = g.in_channels / g.groups, per_group_out = g.out_channels / g.groups;
   for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (int64_t)gridDim.x * blockDim.x) {
     const int j = (int)(i % g.out_len);
     const int co = (int)((i / g.out_len) % g.out_channels);
     const int b = (int)(i / ((int64_t)g.out_len * g.out_channels));
     const int group = co / per_group_out;
-    const int tf = j + g.crop_left;
-    const int k0 = ((tf % g.stride) + g.stride) % g.stride;
+    const int64_t tf = (int64_t)j + g.crop_left;
+    const int64_t k0 = ((tf % g.stride) + g.stride) % g.stride;
     float acc = 0.0f;
-    for (int k = k0; k < g.kernel; k += g.stride) {
-      int p = (tf - k) / g.stride;  // index into the padded input
+    for (int64_t k = k0; k < g.kernel; k += g.stride) {
+      const int64_t p = (tf - k) / g.stride;  // index into the padded input
       if (p < 0 || p >= padded) continue;
-      int s = p - g.pad_left;
+      int64_t s = p - g.pad_left;
       s = s < 0 ? 0 : (s >= g.in_len ? g.in_len - 1 : s);
       for (int cg = 0; cg < per_group_in; ++cg) {
         const int ci = group * per_group_in + cg;

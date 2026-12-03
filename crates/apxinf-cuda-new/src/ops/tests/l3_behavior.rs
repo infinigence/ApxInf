@@ -3229,6 +3229,40 @@ fn conv1d_matches_a_reference_for_dense_dilated_replicate_and_depthwise_shapes()
     }
 }
 
+/// The dense and depthwise kernels derive `t * stride + k * dilation - before` per tap. Each field is admitted up to `i32::MAX`, so
+/// that sum leaves i32 well before any shape is rejected: it must be formed in 64-bit or the gather reads the wrong column (or drops
+/// the tap) and returns a silently wrong result.
+#[test]
+fn conv1d_matches_a_reference_where_stride_and_padding_products_exceed_i32() {
+    use crate::{vocoder_conv1d, VocoderConv1dArgs, Conv1dPadding};
+    let ctx = CudaContext::new(0).unwrap();
+    // (batch, cin, cout, len, kernel, stride, dilation, before, out_len, replicate, depthwise), all admitted: before = 2^30 with
+    // stride = 2^30 makes `t * stride` reach 3 * 2^30 at t = 3, and dilation = 2^30 makes `k * dilation` reach 2^31 at k = 2.
+    for (i, &(batch, cin, cout, len, kernel, stride, dilation, before, out_len, replicate, depthwise)) in [
+        (1usize, 1usize, 1usize, 3usize, 1usize, 1usize << 30, 1usize, 1usize << 30, 4usize, true, false),
+        (1, 1, 1, 3, 1, 1 << 30, 1, 1 << 30, 4, false, false),
+        (1, 2, 2, 3, 1, 1 << 30, 1, 1 << 30, 4, true, true),
+        (1, 1, 1, 3, 3, 1, 1 << 30, 0, 3, false, false),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let x = conv1d_values(batch * cin * len, 11 + i as u32);
+        let weight_len = if depthwise { cin * kernel } else { cout * cin * kernel };
+        let w = conv1d_values(weight_len, 120 + i as u32);
+        let bias = conv1d_values(cout, 220 + i as u32);
+        let x_t = f32_tensor(0, vec![batch, cin, len], &x);
+        let w_t = f32_tensor(0, if depthwise { vec![cin, 1, kernel] } else { vec![cout, cin, kernel] }, &w);
+        let b_t = f32_tensor(0, vec![cout], &bias);
+        let out = zeros_tensor(0, vec![batch, cout, out_len], DType::F32);
+        let padding = if replicate { Conv1dPadding::Replicate { before } } else { Conv1dPadding::Zeros { before } };
+        vocoder_conv1d(&ctx, VocoderConv1dArgs { input: &x_t, weight: &w_t, bias: Some(&b_t), out: &out, stride, dilation, padding, depthwise }).unwrap();
+        ctx.synchronize().unwrap();
+        let want = conv1d_reference(&x, &w, Some(&bias), batch, cin, cout, len, out_len, kernel, stride, dilation, before, replicate, depthwise);
+        assert_close(&f32_values(&out), &want, &format!("case {i}: wide conv1d {batch}x{cin}->{cout} len {len} k {kernel} s {stride} d {dilation} before {before}"));
+    }
+}
+
 /// `F.pad(replicate)` then `F.conv_transpose1d(stride)`, cropped and scaled, in FP64; weight `[cin, cout / groups, kernel]`.
 #[allow(clippy::too_many_arguments)]
 fn conv_transpose1d_reference(
@@ -3254,12 +3288,20 @@ fn conv_transpose1d_reference(
         for co in 0..cout {
             let group = co / gout;
             for j in 0..out_len {
-                let tf = j + crop_left;
+                let tf = (j + crop_left) as i64;
                 let mut acc = 0f64;
-                for p in 0..padded_len {
-                    if p * stride > tf || tf - p * stride >= kernel { continue }
-                    let k = tf - p * stride;
-                    let s = (p as i64 - replicate_pad as i64).clamp(0, len as i64 - 1) as usize;
+                // Sweep the taps and invert `p * stride + k = tf` rather than sweeping the padded columns: the same terms, but a
+                // column sweep costs `len + 2 * replicate_pad` iterations per output and cannot reach the padding boundary below.
+                for k in 0..kernel {
+                    let numerator = tf - k as i64;
+                    if numerator < 0 || numerator % stride as i64 != 0 {
+                        continue;
+                    }
+                    let p = numerator / stride as i64;
+                    if p >= padded_len as i64 {
+                        continue;
+                    }
+                    let s = (p - replicate_pad as i64).clamp(0, len as i64 - 1) as usize;
                     for cg in 0..gin {
                         let ci = group * gin + cg;
                         acc += x[(b * cin + ci) * len + s] as f64
@@ -3303,6 +3345,37 @@ fn conv_transpose1d_matches_a_reference_for_plain_cropped_and_anti_aliased_shape
         ctx.synchronize().unwrap();
         let want = conv_transpose1d_reference(&x, &w, Some(&bias), batch, cin, cout, len, kernel, stride, rpad, crop, out_len, groups, scale);
         assert_close(&f32_values(&out), &want, &format!("case {i}: conv_transpose1d {cin}->{cout} len {len} k {kernel} s {stride}"));
+    }
+}
+
+/// The gather kernel derives `padded = in_len + 2 * pad_left` and `tf = j + crop_left`. Both leave i32 for shapes the wrapper admits,
+/// and a wrapped `padded` turns every tap's `p < padded` test into a skip: the output collapses to `bias` with no input contribution.
+#[test]
+fn conv_transpose1d_matches_a_reference_where_padding_and_crop_exceed_i32() {
+    use crate::{conv_transpose1d, ConvTranspose1dArgs};
+    let ctx = CudaContext::new(0).unwrap();
+    // (batch, cin, cout, len, kernel, stride, replicate_pad, crop_left, out_len, groups, scale). `replicate_pad = 2^30` is the reported
+    // repro: `2 * pad_left` is exactly 2^31, one past i32::MAX, with a one-column input and kernel. The large `crop_left` makes
+    // `j + crop_left` exceed i32::MAX as well, and the stride-2 depthwise case combines both with a multi-tap parity filter.
+    for (i, &(batch, cin, cout, len, kernel, stride, rpad, crop, out_len, groups, scale)) in [
+        (1usize, 1usize, 1usize, 1usize, 1usize, 1usize, 1usize << 30, 0usize, 1usize, 1usize, 1.0f32),
+        (1, 2, 2, 1, 3, 2, 1 << 30, 1, 3, 2, 1.0),
+        (1, 1, 1, 1, 1, 1, 1 << 30, (1usize << 31) - 1, 2, 1, 1.0),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let x = conv1d_values(batch * cin * len, 17 + i as u32);
+        let w = conv1d_values(cin * (cout / groups) * kernel, 170 + i as u32);
+        let bias = conv1d_values(cout, 190 + i as u32);
+        let x_t = f32_tensor(0, vec![batch, cin, len], &x);
+        let w_t = f32_tensor(0, vec![cin, cout / groups, kernel], &w);
+        let b_t = f32_tensor(0, vec![cout], &bias);
+        let out = zeros_tensor(0, vec![batch, cout, out_len], DType::F32);
+        conv_transpose1d(&ctx, ConvTranspose1dArgs { input: &x_t, weight: &w_t, bias: Some(&b_t), out: &out, stride, replicate_pad: rpad, crop_left: crop, groups, scale }).unwrap();
+        ctx.synchronize().unwrap();
+        let want = conv_transpose1d_reference(&x, &w, Some(&bias), batch, cin, cout, len, kernel, stride, rpad, crop, out_len, groups, scale);
+        assert_close(&f32_values(&out), &want, &format!("case {i}: wide conv_transpose1d {cin}->{cout} len {len} k {kernel} s {stride} pad {rpad} crop {crop}"));
     }
 }
 

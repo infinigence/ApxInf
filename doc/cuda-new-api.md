@@ -535,6 +535,10 @@ checks are in `cuda-operator.md` ("FP32 one-dimensional convolution family"). Th
 from the channel-last `ops::conv1d` provider path, which serves `Conv1d`/`ConvTranspose1d`
 for every supported dtype.
 
+Geometry fields must fit a positive `i32` (larger values are rejected). Every derived index is
+formed in 64-bit arithmetic inside the kernels, so all admitted shapes — `replicate_pad` up to
+`i32::MAX`, `t * stride` or `j + crop_left` past `i32::MAX` — are served exactly.
+
 ---
 
 ## 5. Sessions and Graph Capture

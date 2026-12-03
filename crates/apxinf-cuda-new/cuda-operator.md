@@ -559,6 +559,11 @@ arithmetic (no TF32, no fast math), so a strict-FP32 reference agrees up to summ
 none uses a recipe, tuning or workspace. All three are enqueued on the context stream, allocate nothing and are graph-safe given stable
 bindings. Output storage must not overlap an input, except that `snake_beta` may write its input in place.
 
+Every geometry field (lengths, kernel, stride, dilation, padding, crop, groups) must fit a positive `i32`; a larger value is rejected
+before enqueue. The kernels form every derived index — `padded = in_len + 2 * pad_left`, `t * stride + k * dilation`, `j + crop_left` —
+in 64-bit arithmetic, so the entire admitted range is served exactly. Nothing wraps: a 32-bit `2 * pad_left` would compare every tap
+against a negative padded length and return `bias` alone, a silent wrong answer rather than an error.
+
 <!-- l3-operator:Conv1d -->
 ### Conv1d
 
