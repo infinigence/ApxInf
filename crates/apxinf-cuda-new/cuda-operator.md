@@ -729,3 +729,38 @@ Other legal sizes and alignments use the staged pointwise update followed by the
 existing channel normalization kernel. No scratch allocation or persistent
 state is required. CUDA Graph callers retain all bound storage through replay.
 The Norm Spec version is 10; its layout and the GEMM recipe contract are unchanged.
+
+
+<!-- l3-operator: BlockQuantizedWeightGemv -->
+## Weight-only block-quantized GEMV
+
+`ops::block_quantized_weight_gemv(ctx, activation, qweights, block_scales,
+ global_scale, output)` is a fixed caller-owned projection. It does not use the
+GEMM candidate registry or modify weights, allocate device workspace, or tune.
+The baseline ports Final `96c62086`'s generic SIMT arithmetic; the LM-head-specific
+StageAll/WMMA optimizations and their performance claims are not part of this port.
+
+| Contract | Value |
+| --- | --- |
+| Math | `Y[m,n] = BF16_RNE(FP32_dot(A[m,:], dequant(W[n,:])) * global_scale[0])` |
+| Activation / output | BF16 `[M,K]` / `[M,N]`; `M ∈ {1,2,3,4,8,16}` |
+| Quantized weight | `E2M1Pair` `[N/128,K/64,128,32]`, low nibble first |
+| Block scales | `F8E4M3` `[N/128,K/64,128,4]`, one E4M3 per 16 logical K values |
+| Global scale | F32 `[1]`; multiply after the complete dot, never pre-round it into weights |
+| Layout | `BLACKWELL_N128_K64_V1`; physical row `((n/128)*(K/64)+k/64)*128+n%128` |
+| Scope | Positive N multiple 128, K multiple 64; both fit i32; SM101/SM110 |
+| Alignment | Activation/packed weight 16 bytes, block scales 2, global scale 4, output 2 |
+| Validation | Exact dtype/device/shape, overflow and output/input overlap rejected before launch |
+| Numerics | Independent FP32 lane accumulators, pairwise FMA and two-lane sum; final BF16 rounding; finite-input domain for finite-output checks |
+| Graph | Asynchronous fixed enqueue; capture retains all five device bindings; replay allocates nothing |
+
+Raw device contents are not inspected by the host, so non-finite input or scale
+contents follow IEEE arithmetic rather than producing a synchronous value error.
+Public full-forward callers with other M must chunk through this declared domain
+or choose another supported projection; this operator does not truncate rows.
+
+Validation is in `tests/nvfp4_weight_gemv.rs` and the independent std-only oracle
+in `tests/support/nvfp4_a16_independent_reference.rs`. CPU reference tests can run
+without CUDA using `rustc --test`. Target-device compile/link, eager/graph oracle,
+readonly/guard/rejection and real-vocabulary geometry checks remain mandatory;
+no end-to-end speedup is claimed by this operator addition.
