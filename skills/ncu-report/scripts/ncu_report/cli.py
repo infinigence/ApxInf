@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 
 from .collect import NcuError, Probe, build_collect_command, find_binary, probe, render_probe
-from .csvparse import parse
+from .csvparse import ParseError, parse
 from .judge import assess, render
 from .profile import Profile, ProfileError
 from .vocab import BASE_SLOTS, DERIVED_SLOTS, SLOTS
@@ -94,7 +94,7 @@ def cmd_judge(args: argparse.Namespace) -> int:
     header = {"arch": profile.arch}
     duration = measurements.get("time.duration_ns")
     if duration:
-        # ncu reports duration in the chip's own unit; do not assume ns.
+        # The parser normalizes the report's display unit to the profile unit.
         header["duration"] = f"{duration:.1f} {profile.time_unit}"
     print(render(verdict, header))
     if args.show_slots:
@@ -145,6 +145,6 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (ProfileError, NcuError) as exc:
+    except (ProfileError, NcuError, ParseError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

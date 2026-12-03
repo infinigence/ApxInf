@@ -1,0 +1,121 @@
+{
+  "schema_version": 1,
+  "model": "Qwen3-VL-2B-Instruct",
+  "calls": {
+    "embedding": [
+      {
+        "path": "crates/apxinf-model/src/qwen3vl/decode_graph.rs",
+        "function": "decode_forward_capturable",
+        "anchor": "ops::embedding::lookup_into("
+      }
+    ],
+    "norm.input": [
+      {
+        "path": "crates/apxinf-model/src/qwen3vl/decode_graph.rs",
+        "function": "decode_forward_capturable",
+        "anchor": "stable_rms_norm(\n        ctx,\n        &ws.x,"
+      }
+    ],
+    "attention.qkv": [
+      {
+        "path": "crates/apxinf-model/src/qwen3vl/decode_graph.rs",
+        "function": "decode_forward_capturable",
+        "anchor": "ctx, dtype, 1, fused_n, hidden, 1.0, &norm_view, &qkv_wv"
+      }
+    ],
+    "attention.q_norm": [
+      {
+        "path": "crates/apxinf-model/src/qwen3vl/decode_graph.rs",
+        "function": "decode_forward_capturable",
+        "anchor": "layer.q_norm_weight,\n            &ws.q_normed,"
+      }
+    ],
+    "attention.k_norm": [
+      {
+        "path": "crates/apxinf-model/src/qwen3vl/decode_graph.rs",
+        "function": "decode_forward_capturable",
+        "anchor": "layer.k_norm_weight,\n            &ws.k_normed,"
+      }
+    ],
+    "attention.q_rope": [
+      {
+        "path": "crates/apxinf-model/src/qwen3vl/decode_graph.rs",
+        "function": "decode_forward_capturable",
+        "anchor": "input: &query,\n                output: &mut query_out,"
+      }
+    ],
+    "attention.k_rope": [
+      {
+        "path": "crates/apxinf-model/src/qwen3vl/decode_graph.rs",
+        "function": "decode_forward_capturable",
+        "anchor": "input: &key,\n                output: &mut key_out,"
+      }
+    ],
+    "attention.kv_append": [
+      {
+        "path": "crates/apxinf-model/src/qwen3vl/decode_graph.rs",
+        "function": "decode_forward_capturable",
+        "anchor": "ops::cache::append_at(\n            ctx,\n            dtype,\n            cache.k_buffer(i),"
+      },
+      {
+        "path": "crates/apxinf-model/src/qwen3vl/decode_graph.rs",
+        "function": "decode_forward_capturable",
+        "anchor": "ops::cache::append_at(\n            ctx,\n            dtype,\n            cache.v_buffer(i),"
+      }
+    ],
+    "attention.flash": [
+      {
+        "path": "crates/apxinf-model/src/qwen3vl/decode_graph.rs",
+        "function": "decode_forward_capturable",
+        "anchor": "apxinf_cuda_new::runtime::attention::flash_into("
+      }
+    ],
+    "attention.out": [
+      {
+        "path": "crates/apxinf-model/src/qwen3vl/decode_graph.rs",
+        "function": "decode_forward_capturable",
+        "anchor": "&ao_view,\n            &wo_v,"
+      }
+    ],
+    "norm.residual": [
+      {
+        "path": "crates/apxinf-model/src/qwen3vl/decode_graph.rs",
+        "function": "decode_forward_capturable",
+        "anchor": "stable_residual_rms_norm(\n            ctx,\n            &ws.x,\n            &ws.attn_proj,"
+      },
+      {
+        "path": "crates/apxinf-model/src/qwen3vl/decode_graph.rs",
+        "function": "decode_forward_capturable",
+        "anchor": "stable_residual_rms_norm(\n            ctx,\n            &ws.x,\n            &ws.mlp_out,"
+      }
+    ],
+    "mlp.gate_up": [
+      {
+        "path": "crates/apxinf-model/src/qwen3vl/decode_graph.rs",
+        "function": "decode_forward_capturable",
+        "anchor": "&fn_view,\n                &gu_wv,"
+      }
+    ],
+    "mlp.activation": [
+      {
+        "path": "crates/apxinf-model/src/qwen3vl/decode_graph.rs",
+        "function": "decode_forward_capturable",
+        "anchor": "ops::pointwise::silu_mul_into("
+      }
+    ],
+    "mlp.down": [
+      {
+        "path": "crates/apxinf-model/src/qwen3vl/decode_graph.rs",
+        "function": "decode_forward_capturable",
+        "anchor": "&mh_view,\n            &wd_v,"
+      }
+    ],
+    "lm_head": [
+      {
+        "path": "crates/apxinf-model/src/qwen3vl/decode_graph.rs",
+        "function": "decode_forward_capturable",
+        "anchor": "ctx, dtype, 1, vocab, hidden, 1.0, &no_view, &lm_v"
+      }
+    ]
+  }
+}

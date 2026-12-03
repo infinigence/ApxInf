@@ -12,12 +12,14 @@ import csv
 import io
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from ncu_report.csvparse import ParseError, parse  # noqa: E402
+from ncu_report.collect import _sudo_ok  # noqa: E402
 from ncu_report.judge import assess  # noqa: E402
 from ncu_report.profile import Profile, ProfileError  # noqa: E402
 
@@ -205,6 +207,21 @@ class ProfileValidation(unittest.TestCase):
 
 
 class Parsing(unittest.TestCase):
+    def test_duration_units_in_wide_and_long_reports(self):
+        profile = Profile.for_arch("sm110")
+        texts = (
+            'ID,Kernel Name,gpu__time_duration.sum,lts__t_sectors_lookup_miss.sum\n'
+            ',,ms,sector\n0,k,1.108128,4325000\n',
+            'ID,Kernel Name,Metric Name,Metric Unit,Metric Value\n'
+            '0,k,gpu__time_duration.sum,ms,1.108128\n'
+            '0,k,lts__t_sectors_lookup_miss.sum,sector,4325000\n',
+        )
+        for text in texts:
+            with self.subTest(text=text):
+                measurements = parse(text, profile)
+                self.assertAlmostEqual(measurements.get("time.duration_ns"), 1108.128)
+                self.assertAlmostEqual(measurements.get("dram.read_bps") / 1e9, 124.8953, places=3)
+
     def test_empty_input_raises(self):
         with self.assertRaises(ParseError):
             parse("", scaling_profile("e_"))
@@ -212,3 +229,14 @@ class Parsing(unittest.TestCase):
     def test_header_only_raises(self):
         with self.assertRaises(ParseError):
             parse("ID,Kernel Name\n", scaling_profile("e_"))
+
+
+class Collection(unittest.TestCase):
+    def test_profiler_only_sudo_grant(self):
+        with patch.dict("os.environ", {"NCU_SUDO_PASSWORD": ""}), patch(
+            "ncu_report.collect._run", return_value=(0, "", "")
+        ) as run:
+            self.assertTrue(_sudo_ok("/usr/local/cuda/bin/ncu"))
+        run.assert_called_once_with(
+            ["sudo", "-n", "/usr/local/cuda/bin/ncu", "--version"], timeout=20
+        )

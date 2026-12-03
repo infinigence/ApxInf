@@ -16,6 +16,7 @@ from .profile import Profile
 from .vocab import SECTOR_BYTES
 
 _FLOAT_RE = re.compile(r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?")
+_TIME_SCALE = {"ns": 1e-9, "us": 1e-6, "ms": 1e-3, "s": 1.0}
 
 # Metric names we can compare exactly; anything else is treated as a prefix and
 # stripped at the first "." so that "sm__x" matches "sm__x.avg.pct".
@@ -56,8 +57,8 @@ def _to_float(cell: str) -> float | None:
     return float(match.group(0)) if match else None
 
 
-def read_rows(text: str) -> tuple[list[dict[str, str]], str]:
-    """Parse ncu CSV in either shape, returning (rows, format).
+def read_rows(text: str) -> tuple[list[dict[str, str]], str, dict[str, str]]:
+    """Parse ncu CSV, retaining the wide-format metric units.
 
     ``ncu --csv --page raw`` emits a **wide** table: one column per metric and
     a units row (``%``, ``byte``, ...) immediately under the header, which must
@@ -81,24 +82,26 @@ def read_rows(text: str) -> tuple[list[dict[str, str]], str]:
             if len(row) < len(names):
                 continue
             out.append(dict(zip(names, row)))
-        return [r for r in out if r.get("Metric Name")], "long"
+        return [r for r in out if r.get("Metric Name")], "long", {}
 
     # Wide format: skip the units row, which has no kernel identity.
     identity = next((i for i, col in enumerate(header) if col in {"ID", "Kernel Name"}), 0)
     out = []
+    units = {}
     for row in rows[1:]:
         if len(row) < len(header):
             continue
         if not row[identity].strip():
+            units.update(zip(header, row))
             continue
         out.append(dict(zip(header, row)))
     if not out:
         raise ParseError("wide CSV had a header but no data rows")
-    return out, "wide"
+    return out, "wide", units
 
 
 def parse(text: str, profile: Profile) -> Measurements:
-    rows, fmt = read_rows(text)
+    rows, fmt, wide_units = read_rows(text)
     present = set(rows[0]) if fmt == "wide" else {r["Metric Name"] for r in rows}
 
     chosen: dict[str, str] = {}
@@ -109,20 +112,29 @@ def parse(text: str, profile: Profile) -> Measurements:
 
     totals: dict[str, float] = {}
     wanted = set(chosen.values())
+    duration_metric = chosen.get("time.duration_ns")
+
+    def add_value(name: str, cell: str, unit: str) -> None:
+        value = _to_float(cell)
+        if value is None:
+            return
+        if name == duration_metric and unit.strip():
+            unit = unit.strip().replace("µ", "u").replace("μ", "u")
+            if unit not in _TIME_SCALE or profile.time_unit not in _TIME_SCALE:
+                raise ParseError(f"unsupported duration unit: {unit!r} → {profile.time_unit!r}")
+            value *= _TIME_SCALE[unit] / _TIME_SCALE[profile.time_unit]
+        totals[name] = totals.get(name, 0.0) + value
+
     for row in rows:
         if fmt == "long":
             name = row["Metric Name"]
             if name not in wanted:
                 continue
-            value = _to_float(row.get("Metric Value", ""))
-            if value is not None:
-                totals[name] = totals.get(name, 0.0) + value
+            add_value(name, row.get("Metric Value", ""), row.get("Metric Unit", ""))
             continue
         # Wide: every column is a candidate, so take them all.
         for name in wanted:
-            value = _to_float(row.get(name, ""))
-            if value is not None:
-                totals[name] = totals.get(name, 0.0) + value
+            add_value(name, row.get(name, ""), wide_units.get(name, ""))
 
     out = Measurements()
     for slot in profile.metrics:
@@ -174,7 +186,7 @@ def _add_derived(m: Measurements, profile: Profile) -> None:
     miss = m.get("l2.miss_sectors")
     duration = m.get("time.duration_ns")
     if miss is not None and duration:
-        seconds = duration * {"ns": 1e-9, "us": 1e-6, "ms": 1e-3}.get(profile.time_unit, 1e-9)
+        seconds = duration * _TIME_SCALE.get(profile.time_unit, 1e-9)
         bytes_read = miss * SECTOR_BYTES
         bps = bytes_read / seconds if seconds > 0 else None
         if bps is not None:
