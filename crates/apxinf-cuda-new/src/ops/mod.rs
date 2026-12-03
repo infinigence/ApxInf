@@ -60,7 +60,8 @@ pub use gdn::{
     GdnFirstPrefillArgs, GdnGate, GdnGatedNormArgs, GdnQuantizedOutput,
 };
 pub use gemm::{
-    gemm, gemm_bias, gemm_bias_gelu, gemm_bias_residual, gemm_geglu, gemm_gelu_exact, gemm_swiglu,
+    gemm, gemm_bias, gemm_bias_gelu, gemm_bias_residual, gemm_geglu, gemm_gelu_exact,
+    gemm_relu_squared, gemm_swiglu,
     gemv, gemv_bias, pack_swiglu_weight_host, BlockQuantizedSwiGluArgs, GemmArgs, GemmBiasArgs,
     GemmBiasGeluArgs, GemmBiasResidualArgs, GemmGegluArgs, GemmNumerics, GemmPolicy,
     GemmQuantization, GemmSwiGluArgs, GemmWeightLayout, GemvArgs, GemvBiasArgs, GemvBlockScales,
@@ -84,6 +85,8 @@ pub use relative_attention::{relative_attention, RelativeAttentionArgs};
 pub use rope::apply_vision_2d as rope_apply_vision_2d;
 pub use rope::{
     decode_rope, decode_rotation, execute_batched as rope_apply_batched,
+    execute_fractional_mrope as rope_apply_fractional_mrope,
+    execute_fractional_mrope_into as rope_apply_fractional_mrope_into,
     execute_mrope as rope_apply_mrope, multimodal_rope, partial_rope, rms_norm_apply_precomputed,
     rope, rotary_dim, split_grouped_qkv, split_qkv_axial_rope, split_qkv_cache,
     split_qkv_mrope_cache, AxialRopeArgs, AxialRopeNumerics, DecodeRopeArgs, DecodeRotationArgs,
@@ -94,7 +97,7 @@ pub use conv1d::vocoder::{
     conv1d as vocoder_conv1d, conv_transpose1d, snake_beta, Conv1dArgs as VocoderConv1dArgs,
     Conv1dPadding, ConvTranspose1dArgs, SnakeBetaArgs,
 };
-pub use volume::{Conv3dArgs, Conv3dPolicy, PreparedConv3d, Unfold3dGeometry};
+pub use volume::{rgb_patch2x2, Conv3dArgs, Conv3dPolicy, PreparedConv3d, Unfold3dGeometry};
 pub use sampling::{argmax, exponential_race_sample, ArgmaxArgs, ExponentialRaceArgs,
     EXPONENTIAL_RACE_MAX_TOP_K, EXPONENTIAL_RACE_MAX_VOCAB};
 pub use cache::write_kv_cache_token;

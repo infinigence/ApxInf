@@ -4,6 +4,7 @@ mod accelerator;
 pub mod auto;
 pub mod builtin;
 pub mod cuda_cosmos_policy;
+pub mod cuda_cosmos3_edge;
 #[cfg(feature = "cuda")]
 pub mod cuda_gpt_sovits;
 pub mod cuda_minimax_h3;

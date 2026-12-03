@@ -5,6 +5,7 @@ on:
       - 'python/apxinf/**'
       - 'crates/apxinf-model/**'
       - 'scripts/check_model_family_boundaries.sh'
+      - 'scripts/check_*_module_boundaries.py'
       - '.github/workflows/qwen-drive-contracts.yml'
   workflow_dispatch:
 permissions:

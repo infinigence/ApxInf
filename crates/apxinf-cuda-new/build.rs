@@ -261,6 +261,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(nvtx_v3)");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
+    println!("cargo:rerun-if-env-changed=APXINF_CUDNN_INCLUDE_DIR");
     println!("cargo:rerun-if-env-changed=APXINF_CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=APXINF_CUDA_ARCH_CUTLASS");
     println!("cargo:rerun-if-env-changed=APXINF_KERNEL_BUILD_ID");
@@ -272,6 +273,14 @@ fn main() {
 
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let native = manifest.join("native");
+    let cudnn_include = env::var_os("APXINF_CUDNN_INCLUDE_DIR").map(PathBuf::from);
+    if let Some(directory) = &cudnn_include {
+        assert!(
+            directory.join("cudnn.h").is_file(),
+            "APXINF_CUDNN_INCLUDE_DIR must contain cudnn.h"
+        );
+        rerun_tree(directory);
+    }
     rerun_tree(&native);
 
     let cuda = env::var("CUDA_PATH")
@@ -513,9 +522,12 @@ fn main() {
                 "gemm_bf16_geglu_interleaved_sm100.cu",
                 "gemm_nvfp4_sm100.cu",
                 "gemm_bf16_gelu_exact_sm100.cu",
+                "gemm_bf16_relu2_sm100.cu",
             ]
             .map(|source| operators.join(source)),
         );
+        // K-major UP candidate (B in N-major layout); see kernels/upkmajor.
+        cutlass_sources.push(native.join("kernels/upkmajor/task-k.cu"));
         if native_sm110 {
             sm110_sources.push(operators.join("gemm_nvfp4_swiglu_sm100.cu"));
             let attention = cutlass_root.join("ops/attention");
@@ -756,6 +768,9 @@ fn main() {
             }
         }
         if source.file_name().is_some_and(|name| name == "conv3d.cu") {
+            if let Some(directory) = &cudnn_include {
+                command.arg(format!("-I{}", directory.display()));
+            }
             command.arg(format!("-DAPXINF_CONV3D_BUILD_ID=\"{conv3d_id}-{id}\""));
         }
         command.args(if is_sm110 {

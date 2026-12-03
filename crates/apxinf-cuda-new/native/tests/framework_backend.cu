@@ -195,6 +195,12 @@ class ContractProblem {
     } else {
       values.insert(values.end(), {10, 20, 30, 40});
     }
+    if (graph_safe_) {
+      // Eager enqueue works for 50, but capture does not. A fast eager tactic
+      // must not prevent another legal candidate from winning Graph tuning.
+      if (reverse_) values.insert(values.begin(), 50);
+      else values.push_back(50);
+    }
   }
 
   std::unique_ptr<Execution> prepare(const Implementation& implementation,
@@ -219,6 +225,7 @@ class ContractProblem {
     if (query_status != cudaSuccess) return query_status;
     if (capture_status != cudaStreamCaptureStatusNone) {
       ++capture_calls[execution.configuration];
+      if (execution.configuration == 50) return cudaErrorInvalidValue;
     }
 
     const unsigned long long cycles =
@@ -275,9 +282,19 @@ void validate_autotune_run(bool reverse, bool graph_safe) {
   require(problem.enqueue_calls[30] > 0 && problem.enqueue_calls[40] > 0,
           "autotune did not time both valid CUDA configurations" + suffix);
   if (graph_safe) {
-    require(problem.capture_calls[40] > 0,
-            "graph-safe winner was not successfully CUDA Graph captured" +
+    require(problem.capture_calls[30] > 0 && problem.capture_calls[40] > 0,
+            "graph-safe tuning did not capture every timed CUDA candidate" +
                 suffix);
+    require(report.find("timing=graph-replay") != std::string::npos,
+            "graph-safe tuning did not report CUDA Graph replay timing" + suffix);
+    require(problem.prepare_calls[50] > 0 && problem.capture_calls[50] > 0 &&
+                report.find("contract-valid#50=reject(") != std::string::npos,
+            "graph-safe tuning did not reject an uncapturable candidate" + suffix);
+  } else {
+    require(problem.capture_calls[30] == 0 && problem.capture_calls[40] == 0,
+            "eager tuning unexpectedly captured a CUDA candidate" + suffix);
+    require(report.find("timing=eager-enqueue") != std::string::npos,
+            "eager tuning did not report eager enqueue timing" + suffix);
   }
 }
 

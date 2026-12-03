@@ -72,6 +72,8 @@ pub enum PointwiseActivation {
     Sigmoid,
     /// Fixed 0.01 negative slope; `negative_slope` is ignored.
     LeakyReluOnePercent,
+    /// `relu(x)^2` (Primer / Nemotron squared-ReLU MLP).
+    ReluSquared,
 }
 
 impl PointwiseActivation {
@@ -87,6 +89,7 @@ impl PointwiseActivation {
             Self::LeakyRelu => 7,
             Self::Sigmoid => 8,
             Self::LeakyReluOnePercent => 9,
+            Self::ReluSquared => 10,
         }
     }
 }

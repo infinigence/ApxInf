@@ -94,6 +94,7 @@ enum Activation : int {
   kActivationLeakyRelu = 7,
   kActivationSigmoid = 8,
   kActivationLeakyReluOnePercent = 9,
+  kActivationReluSquared = 10,
 };
 
 __device__ __forceinline__ float apply_activation(float value, int activation,
@@ -112,6 +113,10 @@ __device__ __forceinline__ float apply_activation(float value, int activation,
   if (activation == kActivationSigmoid) return 1.0f / (1.0f + expf(-value));
   if (activation == kActivationLeakyReluOnePercent) {
     return value >= 0.0f ? value : 0.01f * value;
+  }
+  if (activation == kActivationReluSquared) {
+    const float clamped = fmaxf(value, 0.0f);
+    return clamped * clamped;
   }
   return value;
 }
