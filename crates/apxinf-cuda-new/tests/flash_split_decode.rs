@@ -103,71 +103,75 @@ fn split_kv_flash_decode_matches_fp64_reference_and_replays_across_positions() {
         .unwrap();
         let position = HostMappedBuffer::alloc(4, 0).unwrap();
         let scale = 1.0 / (head_dim as f32).sqrt();
-        let num_splits =
+        let auto_splits =
             attention::flash_split_num_splits(MAX_SEQ, kv_heads, ctx.caps().multiprocessor_count);
-        let run_split = || {
-            attention::flash_split_into(
-                &ctx,
-                &query,
-                &keys,
-                &values,
-                &split_out,
-                &workspace,
-                HEADS,
-                kv_heads,
-                head_dim,
-                MAX_SEQ,
-                MAX_SEQ,
-                num_splits,
-                scale,
-                position.address(),
-            )
-        };
-        let case = format!("kv_heads={kv_heads} head_dim={head_dim}");
+        for num_splits in [1, auto_splits, attention::FLASH_SPLITKV_MAX_SPLITS] {
+            let run_split = || {
+                attention::flash_split_into(
+                    &ctx,
+                    &query,
+                    &keys,
+                    &values,
+                    &split_out,
+                    &workspace,
+                    HEADS,
+                    kv_heads,
+                    head_dim,
+                    MAX_SEQ,
+                    MAX_SEQ,
+                    num_splits,
+                    scale,
+                    position.address(),
+                )
+            };
+            let case = format!("kv_heads={kv_heads} head_dim={head_dim} splits={num_splits}");
 
-        for valid in [1_usize, 15, 16, 17, 128, 300, 1025, 2048, MAX_SEQ] {
-            position.write_u32(valid as u32 - 1).unwrap();
-            run_split().unwrap();
-            attention::flash_into(
-                &ctx,
-                &query,
-                &keys,
-                &values,
-                &legacy_out,
-                HEADS,
-                kv_heads,
-                head_dim,
-                MAX_SEQ,
-                MAX_SEQ,
-                scale,
-                position.address(),
-            )
-            .unwrap();
-            ctx.synchronize().unwrap();
-            let expected = reference(&query_host, &key_host, &value_host, kv_heads, head_dim, valid);
-            let split = download(&split_out, HEADS * head_dim);
-            let legacy = download(&legacy_out, HEADS * head_dim);
-            let (split_l2, split_max) = rel_l2(&split, &expected);
-            let (legacy_l2, _) = rel_l2(&legacy, &expected);
-            assert!(
-                split_l2 < 0.006 && split_max < 0.02,
-                "{case} valid={valid} split rel_l2={split_l2} max={split_max}"
-            );
-            assert!(
-                split_l2 <= legacy_l2 * 1.5 + 1e-4,
-                "{case} valid={valid} split {split_l2} legacy {legacy_l2}"
-            );
-            println!("PASS {case} valid={valid} split={split_l2:.2e} legacy={legacy_l2:.2e}");
-        }
+            for valid in [1_usize, 15, 16, 17, 128, 300, 1025, 2048, MAX_SEQ] {
+                position.write_u32(valid as u32 - 1).unwrap();
+                run_split().unwrap();
+                attention::flash_into(
+                    &ctx,
+                    &query,
+                    &keys,
+                    &values,
+                    &legacy_out,
+                    HEADS,
+                    kv_heads,
+                    head_dim,
+                    MAX_SEQ,
+                    MAX_SEQ,
+                    scale,
+                    position.address(),
+                )
+                .unwrap();
+                ctx.synchronize().unwrap();
+                let expected =
+                    reference(&query_host, &key_host, &value_host, kv_heads, head_dim, valid);
+                let split = download(&split_out, HEADS * head_dim);
+                let legacy = download(&legacy_out, HEADS * head_dim);
+                let (split_l2, split_max) = rel_l2(&split, &expected);
+                let (legacy_l2, _) = rel_l2(&legacy, &expected);
+                assert!(
+                    split_l2 < 0.006 && split_max < 0.02,
+                    "{case} valid={valid} split rel_l2={split_l2} max={split_max}"
+                );
+                assert!(
+                    split_l2 <= legacy_l2 * 1.5 + 1e-4,
+                    "{case} valid={valid} split {split_l2} legacy {legacy_l2}"
+                );
+                println!("PASS {case} valid={valid} split={split_l2:.2e} legacy={legacy_l2:.2e}");
+            }
 
-        let graph = capture(&ctx, run_split).unwrap();
-        for valid in [2048_usize, 7, 513] {
-            position.write_u32(valid as u32 - 1).unwrap();
-            graph.replay().unwrap();
-            ctx.synchronize().unwrap();
-            let expected = reference(&query_host, &key_host, &value_host, kv_heads, head_dim, valid);
-            let (graph_l2, _) = rel_l2(&download(&split_out, HEADS * head_dim), &expected);
-            assert!(graph_l2 < 0.006, "graph {case} valid={valid} rel_l2={graph_l2}");
+            let graph = capture(&ctx, run_split).unwrap();
+            for valid in [2048_usize, 7, 513] {
+                position.write_u32(valid as u32 - 1).unwrap();
+                graph.replay().unwrap();
+                ctx.synchronize().unwrap();
+                let expected =
+                    reference(&query_host, &key_host, &value_host, kv_heads, head_dim, valid);
+                let (graph_l2, _) = rel_l2(&download(&split_out, HEADS * head_dim), &expected);
+                assert!(graph_l2 < 0.006, "graph {case} valid={valid} rel_l2={graph_l2}");
+            }
         }
     }
 }
