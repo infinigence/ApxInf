@@ -2,7 +2,7 @@
 use apxinf_core::{DType, Result, Tensor};
 
 use super::contracts::RoutedMoeConfig;
-use crate::ffi::abi::{moe as abi, status};
+use crate::ffi::abi::moe as abi;
 use crate::ops::gemm::contracts::{dtype, invalid, tensor_storage};
 use crate::ops::ScaleLayout;
 use crate::{CudaBuffer, CudaContext};
@@ -264,6 +264,9 @@ pub(crate) fn normalize_route_topk(
         ));
     }
     let tokens = shape[0];
+    let routes = tokens
+        .checked_mul(args.config.top_k)
+        .ok_or_else(|| invalid("routed MoE route count overflow"))?;
     i32::try_from(routes).map_err(|_| invalid("routed MoE route count exceeds i32"))?;
     let logits_dtype = args.logits.dtype();
     let logits = tensor_storage(ctx, args.logits, logits_dtype, shape)?;
