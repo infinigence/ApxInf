@@ -271,6 +271,97 @@ int nvfp4_gemv(const void* weight, const void* weight_scales,
   return cudaGetLastError() == cudaSuccess ? 0 : -3;
 }
 
+// BF16 single-token projection, weight stored [K, N] as the checkpoint load
+// leaves it, so no repack or second weight copy is needed.
+//
+// A block owns 32*V output columns; each of the W warps accumulates the same
+// columns over its own K slice, and the slices are summed in shared memory in
+// warp order, which makes the result independent of scheduling. Lane L reads
+// V contiguous elements of one row, so a warp touches 32*V*2 bytes per row --
+// 512 B at V=8, one 128 B line at V=2 -- and every access is a single vector
+// load: uint4 at V=8, uint2 at V=4, one packed bf16x2 at V=2.
+//
+// V and W are picked at launch by N, because the arithmetic in the kernel is
+// not the limit: threads = N*W/V, and a narrow projection at V=8 leaves under
+// a thousand threads on the device. Widening W instead of narrowing V does not
+// help -- it shortens each warp's K slice without adding columns.
+template <int V>
+struct GemvVec;
+template <>
+struct GemvVec<8> { using type = uint4; };
+template <>
+struct GemvVec<4> { using type = uint2; };
+template <>
+struct GemvVec<2> { using type = unsigned int; };
+
+template <int V, int W, int U>
+__global__ void bf16_gemv_kn_kernel(const __nv_bfloat16* __restrict__ weight,
+                                    const __nv_bfloat16* __restrict__ activation,
+                                    __nv_bfloat16* __restrict__ output, int n, int k,
+                                    float alpha) {
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int base = blockIdx.x * (32 * V) + lane * V;
+  const int chunk = k / W;
+  const int k0 = warp * chunk;
+  const int steps = chunk / U;
+  float acc[U][V];
+#pragma unroll
+  for (int u = 0; u < U; ++u)
+#pragma unroll
+    for (int i = 0; i < V; ++i) acc[u][i] = 0.f;
+  const __nv_bfloat16* row =
+      weight + static_cast<long long>(k0) * n + base;
+  for (int kk = 0; kk < steps; ++kk) {
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+      const float av = __bfloat162float(activation[k0 + kk * U + u]);
+      const __nv_bfloat16* src = row + static_cast<long long>(u) * n;
+      if constexpr (V == 1) {
+        acc[u][0] = fmaf(__bfloat162float(*src), av, acc[u][0]);
+      } else {
+        using vec = typename GemvVec<V>::type;
+        vec raw = *reinterpret_cast<const vec*>(src);
+        const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&raw);
+#pragma unroll
+        for (int i = 0; i < V / 2; ++i) {
+          acc[u][2 * i] = fmaf(__bfloat162float(p[i].x), av, acc[u][2 * i]);
+          acc[u][2 * i + 1] = fmaf(__bfloat162float(p[i].y), av, acc[u][2 * i + 1]);
+        }
+      }
+    }
+    row += static_cast<long long>(U) * n;
+  }
+#pragma unroll
+  for (int u = 1; u < U; ++u)
+#pragma unroll
+    for (int i = 0; i < V; ++i) acc[0][i] += acc[u][i];
+  __shared__ float sm[W][32 * V];
+#pragma unroll
+  for (int i = 0; i < V; ++i) sm[warp][lane * V + i] = acc[0][i];
+  __syncthreads();
+  const int t = threadIdx.x;
+  if (t < 32 * V) {
+    float s = sm[0][t];
+#pragma unroll
+    for (int i = 1; i < W; ++i) s += sm[i][t];
+    output[blockIdx.x * (32 * V) + t] = __float2bfloat16_rn(alpha * s);
+  }
+}
+
+template <int V, int W, int U>
+inline int bf16_gemv_launch(const void* weight, const void* activation,
+                            void* output, int n, int k, float alpha,
+                            cudaStream_t stream) {
+  const int blocks = n / (32 * V);
+  if ((k / W) % U != 0) return -2;
+  bf16_gemv_kn_kernel<V, W, U><<<blocks, W * 32, 0, stream>>>(
+      static_cast<const __nv_bfloat16*>(weight),
+      static_cast<const __nv_bfloat16*>(activation),
+      static_cast<__nv_bfloat16*>(output), n, k, alpha);
+  return cudaGetLastError() == cudaSuccess ? 0 : -3;
+}
+
 int fp8_gemv(const void* weight, const void* activation, void* output, int n,
              int k, float alpha, cudaStream_t stream) {
   if (n <= 0 || k <= 0) return -1;
@@ -295,6 +386,391 @@ int fp8_gemv(const void* weight, const void* activation, void* output, int n,
       static_cast<const uint4*>(weight), static_cast<const uint4*>(activation),
       static_cast<__nv_bfloat16*>(output), n, k / 16, alpha);
   return cudaGetLastError() == cudaSuccess ? 0 : -3;
+}
+
+// Weight-only int8 GEMV, same [K, N] layout and the same tile as the BF16
+// kernel above. The weight is the BF16 matrix quantized per input channel
+// (one scale per k), so the scale folds into the activation and the K
+// reduction stays FP32; nothing changes for the caller beyond the operand
+// width. Halving the weight bytes is the whole point of this path: these
+// projections are bandwidth-bound, and every byte not read is time saved.
+//
+// V is in bytes here (uint4 loads 16 int8 columns), so the lane count per
+// block is 32*V whether the operand is BF16 or int8.
+template <int V>
+struct GemvI8Vec;
+template <>
+struct GemvI8Vec<16> { using type = uint4; };
+template <>
+struct GemvI8Vec<8> { using type = uint2; };
+template <>
+struct GemvI8Vec<4> { using type = unsigned int; };
+template <>
+struct GemvI8Vec<2> { using type = unsigned short; };
+
+template <int V, int W, int U>
+__global__ void i8_gemv_kernel(const int8_t* __restrict__ weight,
+                               const float* __restrict__ weight_scale,
+                               const __nv_bfloat16* __restrict__ activation,
+                               __nv_bfloat16* __restrict__ output, int n, int k,
+                               float alpha) {
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int base = blockIdx.x * (32 * V) + lane * V;
+  const int chunk = k / W;
+  const int k0 = warp * chunk;
+  const int steps = chunk / U;
+  float acc[U][V];
+#pragma unroll
+  for (int u = 0; u < U; ++u)
+#pragma unroll
+    for (int i = 0; i < V; ++i) acc[u][i] = 0.f;
+  const int8_t* row = weight + static_cast<long long>(k0) * n + base;
+  for (int kk = 0; kk < steps; ++kk) {
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+      const int k1 = k0 + kk * U + u;
+      const float av = __bfloat162float(activation[k1]) * weight_scale[k1];
+      const int8_t* src = row + static_cast<long long>(u) * n;
+      if constexpr (V == 1) {
+        acc[u][0] = fmaf(static_cast<float>(*src), av, acc[u][0]);
+      } else {
+        using vec = typename GemvI8Vec<V>::type;
+        vec raw = *reinterpret_cast<const vec*>(src);
+        const int8_t* p = reinterpret_cast<const int8_t*>(&raw);
+#pragma unroll
+        for (int i = 0; i < V; ++i)
+          acc[u][i] = fmaf(static_cast<float>(p[i]), av, acc[u][i]);
+      }
+    }
+    row += static_cast<long long>(U) * n;
+  }
+#pragma unroll
+  for (int u = 1; u < U; ++u)
+#pragma unroll
+    for (int i = 0; i < V; ++i) acc[0][i] += acc[u][i];
+  __shared__ float sm[W][32 * V];
+#pragma unroll
+  for (int i = 0; i < V; ++i) sm[warp][lane * V + i] = acc[0][i];
+  __syncthreads();
+  const int t = threadIdx.x;
+  if (t < 32 * V) {
+    float s = sm[0][t];
+#pragma unroll
+    for (int i = 1; i < W; ++i) s += sm[i][t];
+    output[blockIdx.x * (32 * V) + t] = __float2bfloat16_rn(alpha * s);
+  }
+}
+
+template <int V, int W, int U>
+inline int i8_gemv_launch(const void* weight, const void* weight_scale,
+                          const void* activation, void* output, int n, int k,
+                          float alpha, cudaStream_t stream) {
+  const int blocks = n / (32 * V);
+  if ((k / W) % U != 0) return -2;
+  i8_gemv_kernel<V, W, U><<<blocks, W * 32, 0, stream>>>(
+      static_cast<const int8_t*>(weight), static_cast<const float*>(weight_scale),
+      static_cast<const __nv_bfloat16*>(activation),
+      static_cast<__nv_bfloat16*>(output), n, k, alpha);
+  return cudaGetLastError() == cudaSuccess ? 0 : -3;
+}
+
+template <int V, int W>
+inline int i8_gemv_u(const void* w, const void* s, const void* a, void* o, int n,
+                     int k, float alpha, cudaStream_t st, int unroll) {
+  switch (unroll) {
+    case 1: return i8_gemv_launch<V, W, 1>(w, s, a, o, n, k, alpha, st);
+    case 2: return i8_gemv_launch<V, W, 2>(w, s, a, o, n, k, alpha, st);
+    case 4: return i8_gemv_launch<V, W, 4>(w, s, a, o, n, k, alpha, st);
+    default: return i8_gemv_launch<V, W, 8>(w, s, a, o, n, k, alpha, st);
+  }
+}
+
+template <int V>
+inline int i8_gemv_w(const void* w, const void* s, const void* a, void* o, int n,
+                     int k, float alpha, cudaStream_t st, int warps,
+                     int unroll) {
+  switch (warps) {
+    case 4: return i8_gemv_u<V, 4>(w, s, a, o, n, k, alpha, st, unroll);
+    case 8: return i8_gemv_u<V, 8>(w, s, a, o, n, k, alpha, st, unroll);
+    case 16: return i8_gemv_u<V, 16>(w, s, a, o, n, k, alpha, st, unroll);
+    default: return i8_gemv_u<V, 32>(w, s, a, o, n, k, alpha, st, unroll);
+  }
+}
+
+// V=16 needs a narrower block: the cross-warp slab is W*32*V floats, which at
+// W=32 would be 64 KiB and overflow the static shared budget.
+template <>
+inline int i8_gemv_w<16>(const void* w, const void* s, const void* a, void* o,
+                         int n, int k, float alpha, cudaStream_t st, int warps,
+                         int unroll) {
+  switch (warps) {
+    case 4: return i8_gemv_u<16, 4>(w, s, a, o, n, k, alpha, st, unroll);
+    case 8: return i8_gemv_u<16, 8>(w, s, a, o, n, k, alpha, st, unroll);
+    default: return i8_gemv_u<16, 16>(w, s, a, o, n, k, alpha, st, unroll);
+  }
+}
+
+inline int i8_gemv_tier(const void* w, const void* s, const void* a, void* o,
+                        int n, int k, float alpha, cudaStream_t st, int v,
+                        int warps, int unroll) {
+  switch (v) {
+    case 16: return i8_gemv_w<16>(w, s, a, o, n, k, alpha, st, warps, unroll);
+    case 8: return i8_gemv_w<8>(w, s, a, o, n, k, alpha, st, warps, unroll);
+    case 4: return i8_gemv_w<4>(w, s, a, o, n, k, alpha, st, warps, unroll);
+    case 2: return i8_gemv_w<2>(w, s, a, o, n, k, alpha, st, warps, unroll);
+    default: return i8_gemv_w<1>(w, s, a, o, n, k, alpha, st, warps, unroll);
+  }
+}
+
+inline int i8_gemv_env(const char* name, int fallback) {
+  const char* raw = std::getenv(name);
+  return raw != nullptr ? std::atoi(raw) : fallback;
+}
+
+int i8_gemv(const void* weight, const void* weight_scale, const void* activation,
+            void* output, int n, int k, float alpha, cudaStream_t stream) {
+  if (n <= 0 || k <= 0) return -1;
+  if ((reinterpret_cast<uintptr_t>(weight) % 16) != 0 ||
+      (reinterpret_cast<uintptr_t>(weight_scale) % 4) != 0 ||
+      (reinterpret_cast<uintptr_t>(activation) % 8) != 0 ||
+      (reinterpret_cast<uintptr_t>(output) % 2) != 0)
+    return -4;
+  if (k % 32 != 0) return -2;
+  // Widest lane vector that still leaves at least one block per SM. A block
+  // covers 32*V columns, so V is capped by the grid the projection can fill.
+  // 16 is the 128-bit load and only the widest projection pays for the coarser
+  // grid it forces, so it needs one block per SM on the 20-SM part, not 16.
+  int v = 0;
+  const int v16_min = i8_gemv_env("APXINF_I8GEMV_V16MIN", 20);
+  if (n % 512 == 0 && n / 512 >= v16_min) v = 16;
+  if (v == 0) {
+    for (int cand : {8, 4, 2}) {
+      if (n % (32 * cand) == 0 && n / (32 * cand) >= 16) { v = cand; break; }
+    }
+  }
+  if (v == 0) {
+    for (int cand : {8, 4, 2}) {
+      if (n % (32 * cand) == 0) { v = cand; break; }
+    }
+  }
+  if (v == 0) {
+    if (n % 32 != 0) return -2;
+    v = 1;
+  }
+  // One k step in flight per iteration. Unrolling the k loop into interleaved
+  // chains was measured at 9% (sm_87) to 20% (sm_110) slower end to end even
+  // with V capped to fit the accumulators, so the default stays serial. The
+  // knob is kept for experiments. Wide-N projections keep half as many warps
+  // so two blocks fit per SM.
+  int warps = i8_gemv_env("APXINF_I8GEMV_W", n >= 6144 ? 16 : 32);
+  int unroll = i8_gemv_env("APXINF_I8GEMV_U", 1);
+  v = i8_gemv_env("APXINF_I8GEMV_V", v);
+  if (unroll > 0 && v > 16 / unroll) v = 16 / unroll;
+  if (v < 1) v = 1;
+  if (v > 16) v = 16;
+  if (n % (32 * v) != 0) return -2;
+  if ((k / warps) % unroll != 0) unroll = 1;
+  return i8_gemv_tier(weight, weight_scale, activation, output, n, k, alpha,
+                      stream, v, warps, unroll);
+}
+
+template <int V, int W>
+inline int bf16_gemv_u(const void* w, const void* a, void* o, int n, int k,
+                       float alpha, cudaStream_t s, int unroll) {
+  switch (unroll) {
+    case 1: return bf16_gemv_launch<V, W, 1>(w, a, o, n, k, alpha, s);
+    case 2: return bf16_gemv_launch<V, W, 2>(w, a, o, n, k, alpha, s);
+    case 4: return bf16_gemv_launch<V, W, 4>(w, a, o, n, k, alpha, s);
+    default: return bf16_gemv_launch<V, W, 8>(w, a, o, n, k, alpha, s);
+  }
+}
+
+template <int V>
+inline int bf16_gemv_w(const void* w, const void* a, void* o, int n, int k,
+                       float alpha, cudaStream_t s, int warps, int unroll) {
+  switch (warps) {
+    case 4: return bf16_gemv_u<V, 4>(w, a, o, n, k, alpha, s, unroll);
+    case 8: return bf16_gemv_u<V, 8>(w, a, o, n, k, alpha, s, unroll);
+    case 16: return bf16_gemv_u<V, 16>(w, a, o, n, k, alpha, s, unroll);
+    default: return bf16_gemv_u<V, 32>(w, a, o, n, k, alpha, s, unroll);
+  }
+}
+
+inline int bf16_gemv_tier(const void* w, const void* a, void* o, int n, int k,
+                          float alpha, cudaStream_t s, int v, int warps,
+                          int unroll) {
+  switch (v) {
+    case 8: return bf16_gemv_w<8>(w, a, o, n, k, alpha, s, warps, unroll);
+    case 4: return bf16_gemv_w<4>(w, a, o, n, k, alpha, s, warps, unroll);
+    case 2: return bf16_gemv_w<2>(w, a, o, n, k, alpha, s, warps, unroll);
+    default: return bf16_gemv_w<1>(w, a, o, n, k, alpha, s, warps, unroll);
+  }
+}
+
+inline int bf16_gemv_env(const char* name, int fallback) {
+  const char* raw = std::getenv(name);
+  return raw != nullptr ? std::atoi(raw) : fallback;
+}
+
+int bf16_gemv(const void* weight, const void* activation, void* output, int n,
+              int k, float alpha, cudaStream_t stream) {
+  if (n <= 0 || k <= 0) return -1;
+  if ((reinterpret_cast<uintptr_t>(weight) % 16) != 0 ||
+      (reinterpret_cast<uintptr_t>(activation) % 8) != 0 ||
+      (reinterpret_cast<uintptr_t>(output) % 2) != 0)
+    return -4;
+  if (k % 32 != 0) return -2;
+  if (n % 64 != 0) return -2;
+  int v = 2;
+  int warps = 32;
+  int unroll = 4;
+  if (n >= 4096) {
+    v = bf16_gemv_env("APXINF_GEMV_V8", 8);
+    warps = bf16_gemv_env("APXINF_GEMV_W8", 32);
+    unroll = bf16_gemv_env("APXINF_GEMV_U8", 4);
+  } else if (n >= 2048) {
+    v = bf16_gemv_env("APXINF_GEMV_V4", 4);
+    warps = bf16_gemv_env("APXINF_GEMV_W4", 32);
+    unroll = bf16_gemv_env("APXINF_GEMV_U4", 4);
+  } else {
+    v = bf16_gemv_env("APXINF_GEMV_V2", 2);
+    warps = bf16_gemv_env("APXINF_GEMV_W2", 32);
+    unroll = bf16_gemv_env("APXINF_GEMV_U2", 4);
+  }
+  if (n % (32 * v) != 0) return -2;
+  if ((k / warps) % unroll != 0) unroll = 1;
+  return bf16_gemv_tier(weight, activation, output, n, k, alpha, stream, v, warps, unroll);
+}
+
+
+// Two-row form of the projection above: the weight vector is read once and
+// applied to both activation rows, so a two-row pass reads the matrix once
+// instead of twice.  The code predictor's prefix runs two rows through every
+// layer and otherwise pays a provider GEMM whose tile cannot use the shape.
+template <int V, int W, int U>
+__global__ void bf16_gemv_kn_rows2_kernel(
+    const __nv_bfloat16* __restrict__ weight,
+    const __nv_bfloat16* __restrict__ activation,
+    __nv_bfloat16* __restrict__ output, int n, int k, float alpha) {
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int base = blockIdx.x * (32 * V) + lane * V;
+  const int chunk = k / W;
+  const int k0 = warp * chunk;
+  const int steps = chunk / U;
+  float acc0[U][V];
+  float acc1[U][V];
+#pragma unroll
+  for (int u = 0; u < U; ++u)
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+      acc0[u][i] = 0.f;
+      acc1[u][i] = 0.f;
+    }
+  const __nv_bfloat16* row = weight + static_cast<long long>(k0) * n + base;
+  const __nv_bfloat16* act0 = activation + k0;
+  const __nv_bfloat16* act1 = activation + k + k0;
+  for (int kk = 0; kk < steps; ++kk) {
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+      const float a0 = __bfloat162float(act0[kk * U + u]);
+      const float a1 = __bfloat162float(act1[kk * U + u]);
+      const __nv_bfloat16* src = row + static_cast<long long>(u) * n;
+      if constexpr (V == 1) {
+        const float wv = __bfloat162float(*src);
+        acc0[u][0] = fmaf(wv, a0, acc0[u][0]);
+        acc1[u][0] = fmaf(wv, a1, acc1[u][0]);
+      } else {
+        using vec = typename GemvVec<V>::type;
+        vec raw = *reinterpret_cast<const vec*>(src);
+        const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&raw);
+#pragma unroll
+        for (int i = 0; i < V / 2; ++i) {
+          const float lo = __bfloat162float(p[i].x);
+          const float hi = __bfloat162float(p[i].y);
+          acc0[u][2 * i] = fmaf(lo, a0, acc0[u][2 * i]);
+          acc0[u][2 * i + 1] = fmaf(hi, a0, acc0[u][2 * i + 1]);
+          acc1[u][2 * i] = fmaf(lo, a1, acc1[u][2 * i]);
+          acc1[u][2 * i + 1] = fmaf(hi, a1, acc1[u][2 * i + 1]);
+        }
+      }
+    }
+    row += static_cast<long long>(U) * n;
+  }
+#pragma unroll
+  for (int u = 1; u < U; ++u)
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+      acc0[0][i] += acc0[u][i];
+      acc1[0][i] += acc1[u][i];
+    }
+  __shared__ float sm[W][32 * V];
+#pragma unroll
+  for (int i = 0; i < V; ++i) sm[warp][lane * V + i] = acc0[0][i];
+  __syncthreads();
+  const int t = threadIdx.x;
+  if (t < 32 * V) {
+    float s = sm[0][t];
+#pragma unroll
+    for (int i = 1; i < W; ++i) s += sm[i][t];
+    output[blockIdx.x * (32 * V) + t] = __float2bfloat16_rn(alpha * s);
+  }
+  __syncthreads();
+#pragma unroll
+  for (int i = 0; i < V; ++i) sm[warp][lane * V + i] = acc1[0][i];
+  __syncthreads();
+  if (t < 32 * V) {
+    float s = sm[0][t];
+#pragma unroll
+    for (int i = 1; i < W; ++i) s += sm[i][t];
+    output[n + blockIdx.x * (32 * V) + t] = __float2bfloat16_rn(alpha * s);
+  }
+}
+
+template <int V, int W, int U>
+inline int bf16_gemv2_launch(const void* weight, const void* activation,
+                             void* output, int n, int k, float alpha,
+                             cudaStream_t stream) {
+  const int blocks = n / (32 * V);
+  if ((k / W) % U != 0) return -2;
+  bf16_gemv_kn_rows2_kernel<V, W, U><<<blocks, W * 32, 0, stream>>>(
+      static_cast<const __nv_bfloat16*>(weight),
+      static_cast<const __nv_bfloat16*>(activation),
+      static_cast<__nv_bfloat16*>(output), n, k, alpha);
+  return cudaGetLastError() == cudaSuccess ? 0 : -3;
+}
+
+template <int V>
+inline int bf16_gemv2_v(const void* w, const void* a, void* o, int n, int k,
+                        float alpha, cudaStream_t s) {
+  return bf16_gemv2_launch<V, 32, 2>(w, a, o, n, k, alpha, s);
+}
+
+int bf16_gemv2(const void* weight, const void* activation, void* output, int n,
+               int k, float alpha, cudaStream_t stream) {
+  if (n <= 0 || k <= 0) return -1;
+  if ((reinterpret_cast<uintptr_t>(weight) % 16) != 0 ||
+      (reinterpret_cast<uintptr_t>(activation) % 2) != 0 ||
+      (reinterpret_cast<uintptr_t>(output) % 2) != 0)
+    return -4;
+  if (k % 32 != 0) return -2;
+  if (n % 64 != 0) return -2;
+  int v = 2;
+  if (n >= 4096) {
+    v = bf16_gemv_env("APXINF_GEMV2_V8", 8);
+  } else if (n >= 2048) {
+    v = bf16_gemv_env("APXINF_GEMV2_V4", 4);
+  } else {
+    v = bf16_gemv_env("APXINF_GEMV2_V2", 2);
+  }
+  if (n % (32 * v) != 0) return -2;
+  switch (v) {
+    case 8: return bf16_gemv2_v<8>(weight, activation, output, n, k, alpha, stream);
+    case 4: return bf16_gemv2_v<4>(weight, activation, output, n, k, alpha, stream);
+    case 2: return bf16_gemv2_v<2>(weight, activation, output, n, k, alpha, stream);
+    default: return bf16_gemv2_v<1>(weight, activation, output, n, k, alpha, stream);
+  }
 }
 
 }  // namespace apxinf::cuda_new::gemm

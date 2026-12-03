@@ -88,6 +88,16 @@ using apxinf::framework::Failure;
 namespace kernels = apxinf::norm::kernels;
 
 constexpr int kThreads = 256;
+
+// Off only when the caller asks for the scalar reference path, so an A/B can
+// run both forms out of one binary.
+bool fused_norm_vec8_enabled() {
+  static const bool enabled = [] {
+    const char* raw = ::getenv("APXINF_TTS_NORM_VEC8");
+    return raw == nullptr || !(raw[0] == '0' && raw[1] == '\0');
+  }();
+  return enabled;
+}
 constexpr int kMaxElementwiseBlocks = 4096;
 
 bool valid_alignment(uint32_t alignment) {
@@ -1001,6 +1011,12 @@ cudaError_t launch(const apxinf_norm_spec_t& spec,
       }
       kernels::rms_norm_128<T><<<(rows - 1) / 8 + 1, 256, 0, stream>>>(
           input, weight, normalized, rows, bindings.eps);
+    } else if (cols == kThreads * 4) {
+      kernels::rms_norm_registered<T, 4><<<rows, kThreads, 0, stream>>>(
+          input, weight, normalized, rows, cols, bindings.eps);
+    } else if (cols == kThreads * 8) {
+      kernels::rms_norm_registered<T, 8><<<rows, kThreads, 0, stream>>>(
+          input, weight, normalized, rows, cols, bindings.eps);
     } else {
       kernels::rms_norm<T><<<rows, kThreads, 0, stream>>>(
           input, weight, normalized, rows, cols, bindings.eps);
@@ -1049,6 +1065,29 @@ cudaError_t launch(const apxinf_norm_spec_t& spec,
                          APXINF_NORM_STATISTIC_RMS,
                          APXINF_NORM_AFFINE_WEIGHT,
                          APXINF_NORM_GATE_NONE)) {
+    if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+      const auto* packed_projection = reinterpret_cast<const uint4*>(input);
+      const auto* packed_bias = reinterpret_cast<const uint4*>(bias);
+      const auto* packed_residual = reinterpret_cast<const uint4*>(residual);
+      const auto* packed_weight = reinterpret_cast<const uint4*>(weight);
+      auto* packed_hidden = reinterpret_cast<uint4*>(hidden);
+      auto* packed_normalized = reinterpret_cast<uint4*>(normalized);
+      if (fused_norm_vec8_enabled() && (cols == 1024 || cols == 2048) &&
+          reinterpret_cast<uintptr_t>(packed_projection) % 16 == 0 &&
+          reinterpret_cast<uintptr_t>(packed_residual) % 16 == 0 &&
+          reinterpret_cast<uintptr_t>(packed_weight) % 16 == 0 &&
+          reinterpret_cast<uintptr_t>(packed_hidden) % 16 == 0 &&
+          reinterpret_cast<uintptr_t>(packed_normalized) % 16 == 0 &&
+          (packed_bias == nullptr ||
+           reinterpret_cast<uintptr_t>(packed_bias) % 16 == 0)) {
+        kernels::bias_residual_rms_norm_vec8_bf16
+            <<<rows, cols / 8, 0, stream>>>(packed_projection, packed_bias,
+                                            packed_residual, packed_weight,
+                                            packed_hidden, packed_normalized,
+                                            cols, bindings.eps);
+        return cudaGetLastError();
+      }
+    }
     kernels::bias_residual_rms_norm<T><<<rows, kThreads, 0, stream>>>(
         input, bias, residual, weight, hidden, normalized, rows, cols,
         bindings.eps);

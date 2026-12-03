@@ -112,6 +112,20 @@ unsafe extern "C" {
         scale: f32,
         stream: CudaStream,
     ) -> i32;
+    pub(crate) fn apxinf_decode_attention_dynamic_workspace_bytes() -> i64;
+    pub(crate) fn apxinf_decode_attention_dynamic(
+        runtime: Runtime,
+        query: *const c_void,
+        key_cache: *const c_void,
+        value_cache: *const c_void,
+        output: *mut c_void,
+        workspace: *mut c_void,
+        workspace_bytes: i64,
+        seqused_device: *const c_void,
+        key_capacity: i64,
+        scale: f32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn apxinf_attention_prepare(
         runtime: Runtime,
         spec: *const Spec,

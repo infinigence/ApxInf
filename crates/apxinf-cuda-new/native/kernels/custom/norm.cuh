@@ -286,6 +286,33 @@ __global__ void rms_norm(const T* input, const T* weight, T* output, int rows,
   }
 }
 
+template <class T, int kPerThread>
+__global__ void rms_norm_registered(const T* input, const T* weight, T* output,
+                                    int rows, int cols, float eps) {
+  __shared__ float scratch[32];
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  const int64_t base = static_cast<int64_t>(row) * cols;
+  float cached[kPerThread];
+#pragma unroll
+  for (int i = 0; i < kPerThread; ++i) {
+    cached[i] = to_float(input[base + threadIdx.x + i * blockDim.x]);
+  }
+  float square_sum = 0.0f;
+#pragma unroll
+  for (int i = 0; i < kPerThread; ++i) {
+    square_sum += cached[i] * cached[i];
+  }
+  const float inverse_rms =
+      rsqrtf(block_sum_parallel_unsafe(square_sum, scratch) / cols + eps);
+#pragma unroll
+  for (int i = 0; i < kPerThread; ++i) {
+    const int64_t index = base + threadIdx.x + i * blockDim.x;
+    output[index] = from_float<T>(cached[i] * inverse_rms *
+                                  to_float(weight[threadIdx.x + i * blockDim.x]));
+  }
+}
+
 // Eight independent rows per CTA. Keep the four 32-element partial sums
 // and their combination in the same order as the 256-thread RMS kernel.
 // Eight BF16 values per lane; preserve the scalar 128-column reduction tree.
@@ -762,6 +789,72 @@ __global__ void bias_residual_rms_norm(const T* projection, const T* bias,
     normalized[index] = from_float<T>(to_float(hidden[index]) * inverse_rms *
                                       to_float(weight[col]));
   }
+}
+
+
+// Vector form of the operator above for the decode shapes: one 16-byte load
+// per operand per thread and the rounded row kept in registers, so `hidden` is
+// written once and never read back.  Requires cols == blockDim.x * 8 and
+// 16-byte aligned pointers; the caller checks both.  The squares are summed
+// over each thread's eight adjacent columns rather than a strided set, so the
+// reduction order differs from the scalar kernel by construction.
+__global__ void bias_residual_rms_norm_vec8_bf16(
+    const uint4* __restrict__ projection, const uint4* __restrict__ bias,
+    const uint4* __restrict__ residual, const uint4* __restrict__ weight,
+    uint4* __restrict__ hidden, uint4* __restrict__ normalized, int cols,
+    float eps) {
+  __shared__ float scratch[32];
+  const int64_t base =
+      static_cast<int64_t>(blockIdx.x) * (cols >> 3) + threadIdx.x;
+  const bool has_bias = bias != nullptr;
+  const uint4 packed_projection = projection[base];
+  const uint4 packed_residual = residual[base];
+  const uint4 packed_weight = weight[threadIdx.x];
+  uint4 packed_bias = make_uint4(0, 0, 0, 0);
+  if (has_bias) packed_bias = bias[threadIdx.x];
+  const __nv_bfloat162* p2 =
+      reinterpret_cast<const __nv_bfloat162*>(&packed_projection);
+  const __nv_bfloat162* r2 =
+      reinterpret_cast<const __nv_bfloat162*>(&packed_residual);
+  const __nv_bfloat162* b2 =
+      reinterpret_cast<const __nv_bfloat162*>(&packed_bias);
+  const __nv_bfloat162* w2 =
+      reinterpret_cast<const __nv_bfloat162*>(&packed_weight);
+  float cached[8];
+  float square_sum = 0.0f;
+  uint4 packed_hidden;
+  __nv_bfloat162* h2 = reinterpret_cast<__nv_bfloat162*>(&packed_hidden);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 projected = __bfloat1622float2(p2[i]);
+    const float2 residual_row = __bfloat1622float2(r2[i]);
+    float lo = projected.x + residual_row.x;
+    float hi = projected.y + residual_row.y;
+    if (has_bias) {
+      const float2 bias_row = __bfloat1622float2(b2[i]);
+      lo += bias_row.x;
+      hi += bias_row.y;
+    }
+    const __nv_bfloat162 rounded = __floats2bfloat162_rn(lo, hi);
+    h2[i] = rounded;
+    const float2 stored = __bfloat1622float2(rounded);
+    cached[2 * i] = stored.x;
+    cached[2 * i + 1] = stored.y;
+    square_sum += stored.x * stored.x;
+    square_sum += stored.y * stored.y;
+  }
+  hidden[base] = packed_hidden;
+  const float inverse_rms =
+      rsqrtf(block_sum_parallel_unsafe(square_sum, scratch) / cols + eps);
+  uint4 packed_normalized;
+  __nv_bfloat162* n2 = reinterpret_cast<__nv_bfloat162*>(&packed_normalized);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 scaled = __bfloat1622float2(w2[i]);
+    n2[i] = __floats2bfloat162_rn(cached[2 * i] * inverse_rms * scaled.x,
+                                  cached[2 * i + 1] * inverse_rms * scaled.y);
+  }
+  normalized[base] = packed_normalized;
 }
 
 template <class T>

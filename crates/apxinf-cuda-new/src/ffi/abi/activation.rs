@@ -1,4 +1,10 @@
 unsafe extern "C" {
+    pub(crate) fn apxinf_activation_elu_bf16(
+        input: *const c_void,
+        output: *mut c_void,
+        count: i64,
+        stream: cudaStream_t,
+    ) -> cudaError_t;
     pub(crate) fn apxinf_activation_fixed_decode_silu_f32(
         input: *const c_void,
         output: *mut c_void,
