@@ -799,7 +799,7 @@ must be on the context device and cannot overlap. The deterministic CUDA
 launch needs no workspace or tuning and retains storage during Graph capture.
 
 
-<!-- l3-operator: BlockQuantizedWeightGemv -->
+<!-- l3-operator:BlockQuantizedWeightGemv -->
 ## Weight-only block-quantized GEMV
 
 `ops::block_quantized_weight_gemv(ctx, activation, qweights, block_scales,
