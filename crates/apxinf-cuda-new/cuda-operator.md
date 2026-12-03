@@ -731,7 +731,7 @@ state is required. CUDA Graph callers retain all bound storage through replay.
 The Norm Spec version is 10; its layout and the GEMM recipe contract are unchanged.
 
 
-<!-- l3-operator: BlockQuantizedWeightGemv -->
+<!-- l3-operator:BlockQuantizedWeightGemv -->
 ## Weight-only block-quantized GEMV
 
 `ops::block_quantized_weight_gemv(ctx, activation, qweights, block_scales,
