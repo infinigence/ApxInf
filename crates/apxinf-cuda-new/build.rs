@@ -469,6 +469,8 @@ fn main() {
     generic_sources.push(native.join("kernels/custom/gather_embedding.cu"));
     generic_sources.push(native.join("kernels/custom/sampling_argmax.cu"));
     generic_sources.push(native.join("adapters/conv1d/launch.cu"));
+    generic_sources.push(native.join("adapters/moe.cu"));
+    generic_sources.push(native.join("kernels/moe/routed.cu"));
     generic_sources.push(native.join("adapters/relative_attention/launch.cu"));
     generic_sources.push(native.join("kernels/custom/conv_ops.cu"));
     generic_sources.push(native.join("tests/framework_backend.cu"));

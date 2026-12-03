@@ -10,6 +10,7 @@ pub mod gather;
 pub mod gdn;
 pub mod gemm;
 pub mod norm;
+pub mod moe;
 pub mod pillow_bicubic;
 pub mod pointwise;
 pub mod preprocess;
@@ -147,3 +148,7 @@ pub use recurrence::{F64RecurrenceState, PreparedRecurrence, RecurrenceCoefficie
 
 mod reduction;
 pub use reduction::PreparedIndexedMean;
+
+pub use moe::{routed_moe_route,routed_moe_route_topk,routed_moe_combine,routed_moe_add_shared,routed_moe_quantized_experts,Nvfp4ExpertProjection,RoutedMoeRouteArgs,RoutedMoeRouteTopkArgs,RoutedMoeCombineArgs,RoutedMoeAddSharedArgs,RoutedMoeNvfp4ExpertsArgs,RoutedMoeConfig};
+
+pub use moe::{route_topk_reference,combine_reference as routed_moe_combine_reference};
