@@ -430,3 +430,41 @@ fn add_shared_extreme_gates_and_topk_graph_match_expected() {
     assert_eq!(read_f32(&weights), vec![0.5, 0.5]);
     eprintln!("MoE E=4 K=2 M=1 topk + M=2 H=2 add_shared: graph max_abs=0");
 }
+
+#[test]
+fn topk_graph_retains_logits_after_caller_drops_them() {
+    let ctx = CudaContext::new_with_autotune(0, false).unwrap();
+    let config = RoutedMoeConfig::new(4, 2);
+    let mut ids = zeros(&ctx, vec![1, 2], DType::I32);
+    let mut weights = zeros(&ctx, vec![1, 2], DType::F32);
+    let graph = {
+        let logits = to_cuda(
+            &ctx,
+            &Tensor::from_f32(vec![1, 4], &[0.0, 3.0, 2.0, 1.0]).unwrap(),
+        );
+        apxinf_cuda_new::capture(&ctx, || {
+            ops::routed_moe_route_topk(
+                &ctx,
+                ops::RoutedMoeRouteTopkArgs {
+                    config,
+                    logits: &logits,
+                    expert_ids: &mut ids,
+                    expert_weights: &mut weights,
+                },
+            )
+        })
+        .unwrap()
+    };
+    // Same-size live allocation makes premature reuse of the captured logits observable.
+    let replacement = to_cuda(
+        &ctx,
+        &Tensor::from_f32(vec![1, 4], &[8.0, 0.0, 1.0, 7.0]).unwrap(),
+    );
+    graph.replay().unwrap();
+    ctx.synchronize().unwrap();
+    assert_eq!(read_i32(&ids), vec![1, 2]);
+    let probabilities = read_f32(&weights);
+    assert!((probabilities[0] - 0.7310586).abs() < 1e-6);
+    assert!((probabilities[1] - 0.26894143).abs() < 1e-6);
+    assert_eq!(read_f32(&replacement), vec![8.0, 0.0, 1.0, 7.0]);
+}
