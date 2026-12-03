@@ -148,7 +148,10 @@ fn main() -> AnyResult<()> {
     let mut samples = Vec::with_capacity(iterations);
     let mut eager_samples = Vec::with_capacity(iterations);
     let mut actions = first.clone();
-    let mut eager_actions = Vec::new();
+    // Require exact bit-identity (`to_bits()`) across every measured graph vs
+    // eager pair: `iterations == 0` has no pair to falsify it, and any single
+    // non-identical iteration latches false for the whole run.
+    let mut graph_vs_eager_bit_identical = true;
     for _ in 0..iterations {
         let started = Instant::now();
         let action = prepared.run(&request)?;
@@ -159,16 +162,11 @@ fn main() -> AnyResult<()> {
         let action = eager.run(&request)?;
         ctx.synchronize()?;
         eager_samples.push(started.elapsed().as_secs_f64() * 1e3);
-        eager_actions = ctx.to_cpu(action.tensor())?.to_f32_vec()?;
+        let eager_actions = ctx.to_cpu(action.tensor())?.to_f32_vec()?;
+        graph_vs_eager_bit_identical &=
+            same_f32_bits(&actions, &eager_actions);
     }
     let repeat = metrics(&actions, &first)?;
-
-    // Bit-identity between a graph replay and an eager forward on the same
-    // request: the graph records the kernels the eager path issues, so on this
-    // device the two must agree exactly. A mismatch means the replay read a
-    // buffer the upload did not fill -- the quiet failure mode of capture --
-    // so it is reported, loudly, next to the latency it would otherwise hide.
-    let graph_vs_eager_bit_identical = eager_actions == actions;
 
     let (replays, nodes) = prepared.graph_usage();
     if nodes > 0 {
@@ -190,8 +188,9 @@ fn main() -> AnyResult<()> {
         .as_ref()
         .map(|expected| metrics(&actions, expected))
         .transpose()?;
-    let passed =
-        reference.as_ref().is_none_or(passes_bf16_gate) && actions.iter().all(|v| v.is_finite());
+    let passed = reference.as_ref().is_none_or(passes_bf16_gate)
+        && actions.iter().all(|v| v.is_finite())
+        && graph_vs_eager_bit_identical;
 
     let stages = match flag("--dump-stages") {
         Some(dir) => Some(dump_stages(
@@ -327,4 +326,22 @@ fn dump_stages(
         (arena.capacity() as f64 / (1 << 20) as f64).into(),
     );
     Ok(serde_json::Value::Object(timings))
+}
+
+fn same_f32_bits(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_f32_bits;
+
+    #[test]
+    fn same_f32_bits_distinguishes_signed_zero_and_nans() {
+        assert!(same_f32_bits(&[1.0, -0.0], &[1.0, -0.0]));
+        // `==` treats +0.0 and -0.0 as equal, while bit-identity does not.
+        assert!(!same_f32_bits(&[0.0], &[-0.0]));
+        assert!(!same_f32_bits(&[1.0, 2.0], &[1.0, 2.0001]));
+        assert!(same_f32_bits(&[f32::NAN], &[f32::NAN]));
+    }
 }
