@@ -528,12 +528,18 @@ Concepts and the two-pass mechanism are in design doc §5. The interface:
 ```rust
 // session: handle cache + operator order + workspace arena
 ExecutionSession::with_capacity(capacity_bytes, device) -> Result<Self>
+ExecutionSession::with_virtual_capacity(capacity_bytes) -> Result<Self>   // no device memory
 ExecutionSession::new(workspace: GraphWorkspace) -> Self
 session.workspace() -> &GraphWorkspace
 
 GraphWorkspace::new(capacity_bytes, device) -> Result<Self>
+GraphWorkspace::new_virtual(capacity_bytes) -> Result<Self>  // synthetic addresses, measurement only
 ws.allocate(bytes, device) -> Result<CudaBuffer>
-ws.capacity() / ws.used()
+ws.capacity() / ws.used() / ws.is_virtual()
+
+// fixed-profile sizing: measure on the virtual arena, allocate the measured
+// peak once, then run `operation` again on the real arena
+session.prepare_right_sized(device, |session| prepare_with_session(session, forward))
 
 // the two passes
 ops::prepare_with_session(&session, || forward())   // prepare pass: may allocate/tune, records order
@@ -558,6 +564,12 @@ Usage constraints (violations are loud errors, never silent):
   `HostMappedBuffer` metadata).
 - `with_session` / `replay()` are asynchronous submissions; the caller invokes
   `ctx.synchronize()` at the outer boundary.
+- A virtual arena is valid only for the measurement prepare inside
+  `prepare_right_sized`; `with_session` and capture reject it. The measurement
+  submits no device work, rejects device allocation, readback and host uploads
+  into real device memory, and skips device-side fills. After sizing, every
+  traversal must reproduce the measured allocation sizes, order and count.
+  See [model execution wiring](model-execution-wiring.md).
 
 ---
 
@@ -582,6 +594,7 @@ let ctx = CudaContext::new(0)?;
 ops::gemm(&ctx, GemmArgs::new(&a, &b, &mut out))?;
 
 // graph one phase: prepare once + capture once, then replay every step
+// (a fixed-profile runner sizes the arena with `prepare_right_sized` first)
 let phase = PreparedPhase::prepare_and_capture(
     &ctx,
     ExecutionSession::with_capacity(64 << 20, ctx.device_id())?,

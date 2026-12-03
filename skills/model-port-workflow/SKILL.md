@@ -169,6 +169,10 @@ cancellation, position restoration, cleanup and synchronous fallback through
    `RuntimeManaged` status and unsupported policy methods are not readiness.
    For cuda-new, verify GEMM and Attention cold-cache tuning, fresh-process recipe
    reuse with autotune disabled, and the public `--autotune`/load-option wiring.
+   Size a cuda-new fixed-profile activation arena with
+   `ExecutionSession::with_virtual_capacity` + `prepare_right_sized`, after
+   uploading persistent inputs, state and host-side caches; see
+   `doc/model-execution-wiring.md`. Report the measured arena bytes.
    Run default-path tests from a task artifact directory to isolate generated
    `configs/tuning/.../*.recipe` files; never depend on legacy JSON presence.
    Completion: registry loading, native contract, Python policy/public inference

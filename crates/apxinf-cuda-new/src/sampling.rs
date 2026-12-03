@@ -134,6 +134,12 @@ impl TokenSampler for CudaTokenSampler {
     }
 
     fn sample(&mut self, logits: NextTokenLogits<'_>) -> Result<TokenSample> {
+        if crate::workspace::is_measurement() {
+            return Err(Error::Other(
+                "token sampling returns a host token and cannot run during activation measurement"
+                    .into(),
+            ));
+        }
         let params = self
             .params
             .as_ref()
@@ -289,6 +295,9 @@ impl NormalGenerator for CudaNormalGenerator {
     }
 
     fn generate(&mut self, rng: RngKey) -> Result<&Tensor> {
+        if crate::workspace::is_measurement() {
+            return Ok(&self.output);
+        }
         let output = CudaBuffer::from_tensor(&self.output).map_err(Error::Cuda)?;
         let status = unsafe {
             sampling_ffi::apxinf_cuda_new_fill_standard_normal(

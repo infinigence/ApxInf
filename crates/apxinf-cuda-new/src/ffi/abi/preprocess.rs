@@ -2,7 +2,7 @@ use std::ffi::c_void;
 
 use super::types::CudaStream;
 
-unsafe extern "C" {
+device_work_abi! {
     pub(crate) fn apxinf_preprocess_temporal_merged_patches_bf16(
         images: *const c_void,
         patches: *mut c_void,
@@ -29,7 +29,7 @@ mod fixed_launchers {
 
     use crate::ffi::raw::cuda_runtime::{cudaError_t, cudaStream_t};
 
-    unsafe extern "C" {
+    device_work_abi! {
         pub(crate) fn apxinf_preprocess_fourier_features_bf16(
             waypoints: *const c_void,
             freqs: *const c_void,

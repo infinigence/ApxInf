@@ -134,7 +134,12 @@ part of the instance identity or a profile key; they need not all appear in one
 struct. Image bytes, token values and noise normally update buffers without
 invalidating a compatible profile.
 
-Allocate stable buffers and initialize native plans before capture. When the
+Allocate stable buffers and initialize native plans before capture. On
+cuda-new, a fixed-profile runner sizes its activation arena by measurement:
+it uploads persistent inputs and state first, measures one traversal on a
+virtual arena, allocates the measured peak once and runs the real prepare
+traversal before capture (see
+[model execution wiring](model-execution-wiring.md)). When the
 public runtime supports multiple profiles, it must select or rebuild the right
 one. An explicitly prepared handle may instead reject incompatible requests.
 Do not infer that graph capture is possible merely because eager execution
