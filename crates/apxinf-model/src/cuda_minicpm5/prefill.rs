@@ -45,7 +45,7 @@ pub struct PrefillWorkspace {
     gather_k: Option<CudaBuffer>,
     gather_v: Option<CudaBuffer>,
     attn_session: Option<ExecutionSession>,
-    attn_session_key: Option<(usize, usize, u32)>,
+    attn_session_key: Option<(usize, usize, u32, bool)>,
 }
 
 impl PrefillWorkspace {
@@ -83,7 +83,7 @@ impl PrefillWorkspace {
         token_ids: &[u32],
         start_pos: u32,
     ) -> Result<Tensor> {
-        let seq = self.run_layers(backend, weights, kv, token_ids, start_pos, None)?;
+        let seq = self.run_layers(backend, weights, kv, token_ids, start_pos, false, None)?;
         self.apply_head(backend, weights, seq, false)
     }
 
@@ -95,7 +95,7 @@ impl PrefillWorkspace {
         token_ids: &[u32],
         start_pos: u32,
     ) -> Result<Tensor> {
-        let seq = self.run_layers(backend, weights, kv, token_ids, start_pos, None)?;
+        let seq = self.run_layers(backend, weights, kv, token_ids, start_pos, true, None)?;
         self.apply_head(backend, weights, seq, true)
     }
 
@@ -119,6 +119,7 @@ impl PrefillWorkspace {
             kv,
             token_ids,
             0,
+            true,
             Some(&mut hook),
         )?;
         let _ = seq;
@@ -193,6 +194,7 @@ impl PrefillWorkspace {
         kv: &mut dyn KvCache,
         token_ids: &[u32],
         start_pos: u32,
+        full_output: bool,
         mut hidden_hook: Option<&mut dyn FnMut(usize, &Tensor) -> Result<()>>,
     ) -> Result<usize> {
         let seq = token_ids.len();
@@ -203,7 +205,8 @@ impl PrefillWorkspace {
         self.ensure(ctx.device_id(), seq, false)?;
         let cache_len_preview = kv.seq_len();
         let kv_len_preview = cache_len_preview + seq;
-        let session_key = (seq, kv_len_preview, start_pos);
+        let full_norm = full_output || hidden_hook.is_some();
+        let session_key = (seq, kv_len_preview, start_pos, full_norm);
         let reuse = self.attn_session_key == Some(session_key);
         // Clone the Rc-backed session so the closure can uniquely borrow `self`.
         let session = self
@@ -218,6 +221,7 @@ impl PrefillWorkspace {
                 kv,
                 token_ids,
                 start_pos,
+                full_norm,
                 &mut hidden_hook,
             )
         };
@@ -237,6 +241,7 @@ impl PrefillWorkspace {
         kv: &mut dyn KvCache,
         token_ids: &[u32],
         start_pos: u32,
+        full_norm: bool,
         hidden_hook: &mut Option<&mut dyn FnMut(usize, &Tensor) -> Result<()>>,
     ) -> Result<usize> {
         let seq = token_ids.len();
@@ -285,9 +290,36 @@ impl PrefillWorkspace {
             .downcast_mut::<CudaKVCache>()
             .ok_or_else(|| Error::Other("expected CudaKvCache".into()))?;
 
+        if dtype == DType::BF16 {
+            if let Some(first_layer) = weights.layers.first() {
+                let norm = view(self.norm.as_ref().unwrap(), 0, seq * hidden * elem)?;
+                rms(
+                    ctx,
+                    dtype,
+                    &x,
+                    first_layer.attn_norm_weight,
+                    &norm,
+                    seq,
+                    hidden,
+                    cfg.rms_norm_eps,
+                )?;
+            }
+        }
+
         for (layer_idx, layer) in weights.layers.iter().enumerate() {
             let norm = view(self.norm.as_ref().unwrap(), 0, seq * hidden * elem)?;
-            rms(ctx, dtype, &x, layer.attn_norm_weight, &norm, seq, hidden, cfg.rms_norm_eps)?;
+            if dtype != DType::BF16 {
+                rms(
+                    ctx,
+                    dtype,
+                    &x,
+                    layer.attn_norm_weight,
+                    &norm,
+                    seq,
+                    hidden,
+                    cfg.rms_norm_eps,
+                )?;
+            }
 
             let qkv = view(self.qkv.as_ref().unwrap(), 0, seq * fused_qkv * elem)?;
             let q = view(self.q.as_ref().unwrap(), 0, seq * q_dim * elem)?;
@@ -470,41 +502,75 @@ impl PrefillWorkspace {
                 hidden,
                 inter,
             )?;
-            let x_t = matrix(&x, seq, hidden, dtype)?;
             if dtype == DType::BF16 {
-                let delta = matrix(&mlp_out, seq, hidden, dtype)?;
-                ops::residual_add(
-                    ctx,
-                    ops::ResidualAddArgs {
-                        input: &delta,
-                        bias: None,
-                        residual: &x_t,
-                        gate: None,
-                        hidden: &x_t,
-                        bias_order: ops::BiasOrder::SingleRound,
-                    },
-                )?;
-            } else {
-                let down = matrix(&mlp_out, seq, hidden, dtype)?;
-                ops::add_into(ctx, &down, &x_t)?;
-            }
-
-            if let Some(hook) = hidden_hook.as_mut() {
-                if layer_idx + 1 == weights.layers.len() {
-                    rms(
+                if layer_idx + 1 < weights.layers.len() {
+                    fused_residual_rms_norm(
                         ctx,
-                        dtype,
                         &x,
+                        self.mlp_out.as_ref().unwrap(),
+                        weights.layers[layer_idx + 1].attn_norm_weight,
+                        &norm,
+                        seq,
+                        hidden,
+                        cfg.rms_norm_eps,
+                    )?;
+                    if let Some(hook) = hidden_hook.as_mut() {
+                        let x_t = matrix(&x, seq, hidden, dtype)?;
+                        hook(layer_idx + 1, &super::backend::last_row(&x_t)?)?;
+                    }
+                } else if full_norm {
+                    fused_residual_rms_norm(
+                        ctx,
+                        &x,
+                        self.mlp_out.as_ref().unwrap(),
                         weights.output_norm_weight,
                         &norm,
                         seq,
                         hidden,
                         cfg.rms_norm_eps,
                     )?;
-                    let normed = matrix(&norm, seq, hidden, dtype)?;
-                    hook(layer_idx + 1, &super::backend::last_row(&normed)?)?;
+                    if let Some(hook) = hidden_hook.as_mut() {
+                        let normed = matrix(&norm, seq, hidden, dtype)?;
+                        hook(layer_idx + 1, &super::backend::last_row(&normed)?)?;
+                    }
                 } else {
-                    hook(layer_idx + 1, &super::backend::last_row(&x_t)?)?;
+                    let last_off = (seq - 1) * hidden * elem;
+                    let last_x = view(&x, last_off, hidden * elem)?;
+                    let last_mlp = view(&mlp_out, last_off, hidden * elem)?;
+                    let last_norm = view(&norm, last_off, hidden * elem)?;
+                    fused_residual_rms_norm(
+                        ctx,
+                        &last_x,
+                        &last_mlp,
+                        weights.output_norm_weight,
+                        &last_norm,
+                        1,
+                        hidden,
+                        cfg.rms_norm_eps,
+                    )?;
+                }
+            } else {
+                let x_t = matrix(&x, seq, hidden, dtype)?;
+                let down = matrix(&mlp_out, seq, hidden, dtype)?;
+                ops::add_into(ctx, &down, &x_t)?;
+
+                if let Some(hook) = hidden_hook.as_mut() {
+                    if layer_idx + 1 == weights.layers.len() {
+                        rms(
+                            ctx,
+                            dtype,
+                            &x,
+                            weights.output_norm_weight,
+                            &norm,
+                            seq,
+                            hidden,
+                            cfg.rms_norm_eps,
+                        )?;
+                        let normed = matrix(&norm, seq, hidden, dtype)?;
+                        hook(layer_idx + 1, &super::backend::last_row(&normed)?)?;
+                    } else {
+                        hook(layer_idx + 1, &super::backend::last_row(&x_t)?)?;
+                    }
                 }
             }
         }
@@ -531,16 +597,18 @@ impl PrefillWorkspace {
         let vocab = cfg.vocab_size;
         let x = view(self.x.as_ref().unwrap(), 0, seq * hidden * elem)?;
         let norm = view(self.norm.as_ref().unwrap(), 0, seq * hidden * elem)?;
-        rms(
-            ctx,
-            dtype,
-            &x,
-            weights.output_norm_weight,
-            &norm,
-            seq,
-            hidden,
-            cfg.rms_norm_eps,
-        )?;
+        if dtype != DType::BF16 || weights.layers.is_empty() {
+            rms(
+                ctx,
+                dtype,
+                &x,
+                weights.output_norm_weight,
+                &norm,
+                seq,
+                hidden,
+                cfg.rms_norm_eps,
+            )?;
+        }
         let ow = weight_view(weights.output_weight, ctx.device_id())?;
         if full {
             let logits = view(
