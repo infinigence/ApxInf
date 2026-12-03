@@ -150,7 +150,15 @@ impl PrefillWorkspace {
             self.mlp_out = Some(f(cap * hidden)?);
             self.logits = Some(f(cfg.vocab_size)?);
             let attn_elems = cap * q_dim;
-            let gather_elems = cfg.max_seq_len * kv;
+            let needs_gather = !apxinf_cuda_new::FA2_DECODE
+                || cfg.dtype != DType::BF16
+                || cfg.head_dim != 128
+                || std::env::var_os("APXINF_PREFILL_SDPA_LEGACY").is_some();
+            let gather_elems = if needs_gather {
+                cfg.max_seq_len * kv
+            } else {
+                16
+            };
             self.attn_out = Some(f(attn_elems)?);
             if self
                 .gather_k

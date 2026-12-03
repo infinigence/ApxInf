@@ -112,6 +112,23 @@ unsafe extern "C" {
         scale: f32,
         stream: CudaStream,
     ) -> i32;
+    pub(crate) fn apxinf_prefill_head_major_attention(
+        runtime: Runtime,
+        query: *const c_void,
+        key_cache: *const c_void,
+        value_cache: *const c_void,
+        output: *mut c_void,
+        softmax_lse: *mut c_void,
+        lse_bytes: i64,
+        query_tokens: i64,
+        key_tokens: i64,
+        key_capacity: i64,
+        query_heads: i64,
+        kv_heads: i64,
+        head_dim: i64,
+        scale: f32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn apxinf_attention_prepare(
         runtime: Runtime,
         spec: *const Spec,

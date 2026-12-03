@@ -13,6 +13,11 @@ namespace apxinf::cuda_new::cutlass_ops {
 int fa2_bf16_decode_splitkv(const void* q, const void* k, const void* v,
                            void* output, void* workspace, int key_tokens,
                            float softmax_scale, cudaStream_t stream);
+int fa2_bf16_causal_head_major(
+    const void* q, const void* k_cache, const void* v_cache, void* output,
+    void* softmax_lse, int batch, int query_tokens, int key_tokens,
+    int key_capacity, int query_heads, int kv_heads, int head_dim,
+    float softmax_scale, cudaStream_t stream);
 }
 #endif
 
@@ -631,6 +636,52 @@ extern "C" apxinf_status_t apxinf_decode_attention(
 #else
     throw Failure(APXINF_STATUS_UNSUPPORTED,
                   "allocation-free FA2 decode is not compiled");
+#endif
+  });
+}
+
+extern "C" apxinf_status_t apxinf_prefill_head_major_attention(
+    apxinf_runtime_t runtime, const void* query, const void* key_cache,
+    const void* value_cache, void* output, void* softmax_lse,
+    int64_t lse_bytes, int64_t query_tokens, int64_t key_tokens,
+    int64_t key_capacity, int64_t query_heads, int64_t kv_heads,
+    int64_t head_dim, float scale, apxinf_cuda_stream_t stream) {
+  return apxinf::attention::abi_boundary([&] {
+    if (runtime == nullptr || query == nullptr || key_cache == nullptr ||
+        value_cache == nullptr || output == nullptr || softmax_lse == nullptr ||
+        query_tokens <= 0 || query_tokens > INT32_MAX ||
+        key_tokens < query_tokens || key_tokens > key_capacity ||
+        key_capacity > INT32_MAX || query_heads <= 0 ||
+        query_heads > INT32_MAX || kv_heads <= 0 ||
+        query_heads % kv_heads != 0 || head_dim <= 0 || head_dim > 256 ||
+        head_dim % 8 != 0 || !std::isfinite(scale) || scale <= 0.0F ||
+        stream == nullptr ||
+        reinterpret_cast<uintptr_t>(query) % 16 != 0 ||
+        reinterpret_cast<uintptr_t>(key_cache) % 16 != 0 ||
+        reinterpret_cast<uintptr_t>(value_cache) % 16 != 0 ||
+        reinterpret_cast<uintptr_t>(output) % 16 != 0 ||
+        reinterpret_cast<uintptr_t>(softmax_lse) % alignof(float) != 0) {
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                    "invalid head-major FA2 prefill arguments");
+    }
+    const int64_t required_lse =
+        query_heads * query_tokens * static_cast<int64_t>(sizeof(float));
+    if (lse_bytes < required_lse) {
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                    "head-major FA2 prefill LSE buffer too small");
+    }
+#if defined(APXINF_ATTENTION_FA2)
+    apxinf::attention::check_cuda(cudaSetDevice(runtime->device));
+    apxinf::attention::check_cuda(static_cast<cudaError_t>(
+        apxinf::cuda_new::cutlass_ops::fa2_bf16_causal_head_major(
+            query, key_cache, value_cache, output, softmax_lse, 1,
+            static_cast<int>(query_tokens), static_cast<int>(key_tokens),
+            static_cast<int>(key_capacity), static_cast<int>(query_heads),
+            static_cast<int>(kv_heads), static_cast<int>(head_dim), scale,
+            static_cast<cudaStream_t>(stream))));
+#else
+    throw Failure(APXINF_STATUS_UNSUPPORTED,
+                  "head-major FA2 prefill is not compiled");
 #endif
   });
 }

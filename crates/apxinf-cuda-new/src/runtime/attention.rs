@@ -358,11 +358,102 @@ fn bf16_fa2_prefill_kv(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn prefill_head_major_fa2_into(
+    ctx: &CudaContext,
+    query: &Tensor,
+    cache: &CudaKvCache,
+    layer_idx: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    kv_len: usize,
+    max_seq_len: usize,
+    output: &mut Tensor,
+) -> Result<()> {
+    use crate::ffi::abi::{attention as abi, status};
+    use crate::ops::validation::{checked_bytes, require_buffers};
+
+    if n_kv_heads == 0 || n_heads == 0 || n_heads % n_kv_heads != 0 {
+        return Err(Error::Other(format!(
+            "attention requires non-zero divisible head counts, got {n_heads}/{n_kv_heads}"
+        )));
+    }
+    let q_dims = query.shape().dims();
+    if query.device() != Device::Cuda(ctx.device_id())
+        || query.dtype() != DType::BF16
+        || q_dims.len() != 3
+        || q_dims[1] != n_heads
+        || q_dims[2] != head_dim
+        || output.device() != Device::Cuda(ctx.device_id())
+        || output.dtype() != DType::BF16
+        || output.shape().dims() != q_dims
+    {
+        return Err(Error::Other("head-major FA2 prefill tensor shape/dtype mismatch".into()));
+    }
+    let seq_len = q_dims[0];
+    if seq_len == 0 || kv_len < seq_len || kv_len > max_seq_len {
+        return Err(Error::Other(format!(
+            "head-major FA2 prefill invalid seq_len={seq_len} kv_len={kv_len} max={max_seq_len}"
+        )));
+    }
+    let q_bytes = checked_bytes(DType::BF16, q_dims, "head-major FA2 prefill")?;
+    let cache_bytes = checked_bytes(
+        DType::BF16,
+        &[n_kv_heads, max_seq_len, head_dim],
+        "head-major FA2 prefill",
+    )?;
+    let q_buf = CudaBuffer::from_tensor(query).map_err(Error::Cuda)?;
+    let out_buf = CudaBuffer::from_tensor(output).map_err(Error::Cuda)?;
+    let k_buf = cache.k_buffer(layer_idx);
+    let v_buf = cache.v_buffer(layer_idx);
+    require_buffers(
+        ctx,
+        "head-major FA2 prefill",
+        &[
+            ("query", &q_buf, q_bytes),
+            ("output", &out_buf, q_bytes),
+            ("key_cache", k_buf, cache_bytes),
+            ("value_cache", v_buf, cache_bytes),
+        ],
+    )?;
+    let lse_bytes = n_heads
+        .checked_mul(seq_len)
+        .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
+        .ok_or_else(|| Error::Other("head-major FA2 prefill LSE size overflow".into()))?;
+    let lse_scratch = match crate::workspace::provider_scratch(ctx, lse_bytes)? {
+        Some(buf) => buf,
+        None => CudaBuffer::alloc(lse_bytes, ctx.device_id()).map_err(Error::Cuda)?,
+    };
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
+    status::check(unsafe {
+        abi::apxinf_prefill_head_major_attention(
+            ctx.runtime(),
+            q_buf.ptr(),
+            k_buf.ptr(),
+            v_buf.ptr(),
+            out_buf.ptr(),
+            lse_scratch.ptr(),
+            i64::try_from(lse_scratch.len())
+                .map_err(|_| Error::Other("head-major FA2 LSE size overflow".into()))?,
+            i64::try_from(seq_len).map_err(|_| Error::Other("seq_len overflow".into()))?,
+            i64::try_from(kv_len).map_err(|_| Error::Other("kv_len overflow".into()))?,
+            i64::try_from(max_seq_len).map_err(|_| Error::Other("max_seq_len overflow".into()))?,
+            i64::try_from(n_heads).map_err(|_| Error::Other("n_heads overflow".into()))?,
+            i64::try_from(n_kv_heads).map_err(|_| Error::Other("n_kv_heads overflow".into()))?,
+            i64::try_from(head_dim).map_err(|_| Error::Other("head_dim overflow".into()))?,
+            scale,
+            ctx.stream().handle(),
+        )
+    })
+}
+
 /// BF16 FA2 prefill path using caller-owned gather and output buffers.
 ///
 /// When `dense_kv` is `Some`, K/V are already token-major and the cache gather
-/// is skipped (cold full prefill). Otherwise `gather_k` / `gather_v` must hold
-/// at least `kv_len × n_kv_heads × head_dim` BF16 elements.
+/// is skipped (cold full prefill). When `dense_kv` is `None` and the build
+/// enables FA2 (`apxinf_fa2_decode`) with 16B-aligned BF16 head-major caches,
+/// FA2 reads the head-major KV cache directly with strides without gathering.
 #[allow(clippy::too_many_arguments)]
 pub fn sdpa_prefill_into(
     ctx: &CudaContext,
@@ -384,6 +475,28 @@ pub fn sdpa_prefill_into(
         .as_any()
         .downcast_ref::<CudaKvCache>()
         .ok_or_else(|| Error::Other("expected a cuda-new KV cache".into()))?;
+    if dense_kv.is_none()
+        && cfg!(apxinf_fa2_decode)
+        && query.dtype() == DType::BF16
+        && output.dtype() == DType::BF16
+        && head_dim > 0
+        && head_dim <= 256
+        && head_dim % 8 == 0
+        && std::env::var_os("APXINF_PREFILL_SDPA_LEGACY").is_none()
+    {
+        return prefill_head_major_fa2_into(
+            ctx,
+            query,
+            cache,
+            layer_idx,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            kv_len,
+            max_seq_len,
+            output,
+        );
+    }
     let (key, value) = bf16_fa2_prefill_kv(
         ctx,
         cache,
