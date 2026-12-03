@@ -16,10 +16,9 @@ __global__ void embedding_gather_kernel(const __nv_bfloat16* __restrict__ table,
   const int token = static_cast<int>(index / hidden);
   const int element = static_cast<int>(index % hidden);
   int id = ids[token];
-  // Clamp rather than fault: an out-of-range id is a caller bug, but reading
-  // arbitrary device memory would turn it into a silent wrong answer.
-  if (id < 0 || id >= vocab) id = 0;
-  output[index] = table[(long long)id * hidden + element];
+  // Match the generic embedding semantic: invalid indices produce zeros.
+  output[index] = id >= 0 && id < vocab
+      ? table[(long long)id * hidden + element] : __float2bfloat16(0.0f);
 }
 
 // A vector owns eight contiguous BF16 elements. Width/alignment guards in
@@ -32,8 +31,8 @@ __global__ void embedding_gather_vector_kernel(const uint4* __restrict__ table,
   const uint32_t row = index / width;
   const uint32_t element = index % width;
   int id = ids[row];
-  if (id < 0 || id >= vocab) id = 0;
-  output[index] = table[int64_t(id) * width + element];
+  output[index] = id >= 0 && id < vocab
+      ? table[int64_t(id) * width + element] : uint4{0, 0, 0, 0};
 }
 
 }  // namespace

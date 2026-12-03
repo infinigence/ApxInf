@@ -66,6 +66,10 @@ class CapturedCandidate {
     if (graph_ != nullptr) cudaGraphDestroy(graph_);
   }
 
+  cudaError_t enqueue() const {
+    return cudaGraphLaunch(executable_, stream_);
+  }
+
  private:
   Problem& problem_;
   cudaStream_t stream_ = nullptr;
@@ -105,18 +109,34 @@ Recipe autotune(Problem& problem, std::string& report) {
   EventPair events;
   int checked = 0;
   int rejected = 0;
+  const bool graph_safe = problem.graph_safe();
   for (const auto& choice : choices) {
     const auto& implementation = *choice.implementation;
     try {
       auto candidate = problem.prepare(implementation, choice.configuration);
       const std::string label = std::string(implementation.name) + "#" +
                                 std::to_string(choice.configuration);
+      // Initialize vendor/library launch state before attempting capture.
+      // These enqueues are outside both capture and the measured interval.
       for (int iteration = 0; iteration < 3; ++iteration) {
         check_cuda(problem.enqueue(*candidate));
       }
+      std::unique_ptr<CapturedCandidate<Problem>> graph;
+      if (graph_safe) {
+        // Capture failures must reject a candidate before selecting the
+        // winner. Measure the same execution mode that the policy requires,
+        // with preparation and capture outside the timed interval.
+        graph = std::make_unique<CapturedCandidate<Problem>>(problem, *candidate);
+        for (int iteration = 0; iteration < 3; ++iteration) {
+          check_cuda(graph->enqueue());
+        }
+      }
+      const auto enqueue = [&]() {
+        return graph ? graph->enqueue() : problem.enqueue(*candidate);
+      };
       check_cuda(cudaEventRecord(events.start, problem.stream()));
       for (int iteration = 0; iteration < 10; ++iteration) {
-        check_cuda(problem.enqueue(*candidate));
+        check_cuda(enqueue());
       }
       check_cuda(cudaEventRecord(events.stop, problem.stream()));
       check_cuda(cudaEventSynchronize(events.stop));
@@ -142,14 +162,17 @@ Recipe autotune(Problem& problem, std::string& report) {
     throw Failure(APXINF_STATUS_UNSUPPORTED,
                   "no candidate satisfies the operator Spec and Policy");
   }
-  if (problem.graph_safe()) {
-    CapturedCandidate<Problem> graph(problem, *winner);
+  if (graph_safe) {
+    // Every measured candidate, including the winner, already captured and
+    // replayed successfully. Keep the existing summary marker for callers.
     diagnostics.push_back("winner-graph=capture-pass");
   }
 
   report = "tuned checked=" + std::to_string(checked) +
            " rejected=" + std::to_string(rejected) +
-           " ms=" + std::to_string(best) + " candidates=[";
+           " ms=" + std::to_string(best) +
+           " timing=" + (graph_safe ? "graph-replay" : "eager-enqueue") +
+           " candidates=[";
   for (size_t index = 0; index < diagnostics.size(); ++index) {
     if (index != 0) report += ',';
     report += diagnostics[index];

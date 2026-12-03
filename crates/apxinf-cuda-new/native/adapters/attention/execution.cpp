@@ -4,6 +4,8 @@
 #include <cuda_fp8.h>
 
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #if defined(APXINF_ATTENTION_FA2)
@@ -475,6 +477,22 @@ extern "C" apxinf_status_t apxinf_attention_prepare(
         " config=" + std::to_string(recipe.configuration) +
         " workspace=" + std::to_string(execution->resource_bytes) +
         " source=" + source;
+    // Preparation-only diagnostics, matching APXINF_GEMM_REPORT. Graph replay
+    // does not perform selection or emit reports.
+    static const bool report = std::getenv("APXINF_ATTENTION_REPORT") != nullptr;
+    if (report) {
+      std::fprintf(stderr,
+                   "[apxinf-attention] sem=%u batch=%lld q=%lld kv=%lld "
+                   "heads=%lld/%lld d=%lld | %s\n",
+                   normalized.semantic,
+                   static_cast<long long>(normalized.batch),
+                   static_cast<long long>(normalized.query_tokens),
+                   static_cast<long long>(normalized.key_tokens),
+                   static_cast<long long>(normalized.query_heads),
+                   static_cast<long long>(normalized.kv_heads),
+                   static_cast<long long>(normalized.head_dim),
+                   execution->summary.c_str());
+    }
     auto wrapper = std::make_unique<apxinf_attention_execution>();
     wrapper->state = std::move(execution);
     *output = wrapper.release();
