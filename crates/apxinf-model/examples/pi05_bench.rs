@@ -795,7 +795,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .into(),
         );
     }
-    if random && args.reference.is_some() && !matches!(dtype, Dtype::Bf16) {
+    if random && args.reference.is_some() && !matches!(model_variant, BenchVariant::Bf16) {
         return Err(
             "--reference is not valid with the `random` source (no trained weights to match); \
              eager-vs-graph integrity still runs as a self-test"
