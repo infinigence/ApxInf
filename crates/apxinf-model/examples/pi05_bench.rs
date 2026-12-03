@@ -19,6 +19,7 @@
 //!     [--num-flow-steps N] [--max-token-len N]  (views/H also work with checkpoints)
 //!     [--token-count T] [--iterations N] [--seed N]
 //!     [--image-input patches|nhwc|nchw] [--reference <json>] [--min-cosine C]
+//!     [--write-actions <json>]
 //!     [--images-u8 <raw>] [--token-ids-u32le <raw>] [--noise-bf16-u16le <raw>]
 //! ```
 //!
@@ -592,6 +593,7 @@ struct Args {
     iterations: usize,
     seed: u64,
     reference: Option<String>,
+    write_actions: Option<String>,
     min_cosine: Option<f64>,
     image_input: Option<String>,
     images_u8: Option<String>,
@@ -623,6 +625,7 @@ impl Args {
         let mut iterations = 30usize;
         let mut seed = 0u64;
         let mut reference = None;
+        let mut write_actions = None;
         let mut min_cosine = None;
         let mut image_input = None;
         let mut images_u8 = None;
@@ -670,6 +673,9 @@ impl Args {
                 }
                 "--seed" => seed = expect_value(raw, &mut index, "--seed")?.parse()?,
                 "--reference" => reference = Some(expect_value(raw, &mut index, "--reference")?),
+                "--write-actions" => {
+                    write_actions = Some(expect_value(raw, &mut index, "--write-actions")?)
+                }
                 "--min-cosine" => {
                     min_cosine = Some(expect_value(raw, &mut index, "--min-cosine")?.parse()?)
                 }
@@ -721,6 +727,7 @@ impl Args {
             iterations,
             seed,
             reference,
+            write_actions,
             min_cosine,
             image_input,
             images_u8,
@@ -758,6 +765,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
              [--image-size N] [--action-horizon N] [--action-dim N] [--num-flow-steps N] \
              [--max-token-len N] [--token-count T] [--iterations N] [--seed N] \
              [--image-input patches|nhwc|nchw] [--reference <json>] [--min-cosine C] \
+             [--write-actions <json>] \
              [--images-u8 <raw>] [--token-ids-u32le <raw>] [--noise-bf16-u16le <raw>]",
             raw.first().map(String::as_str).unwrap_or("pi05_bench")
         )
@@ -787,7 +795,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .into(),
         );
     }
-    if random && args.reference.is_some() {
+    if random && args.reference.is_some() && !matches!(dtype, Dtype::Bf16) {
         return Err(
             "--reference is not valid with the `random` source (no trained weights to match); \
              eager-vs-graph integrity still runs as a self-test"
@@ -1147,6 +1155,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             metrics.cosine, metrics.relative_l2, metrics.max_abs
         )
         .into());
+    }
+    if let Some(path) = args.write_actions {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        serde_json::to_writer(file, &serde_json::json!({ "raw_actions": captured }))?;
     }
     Ok(())
 }
