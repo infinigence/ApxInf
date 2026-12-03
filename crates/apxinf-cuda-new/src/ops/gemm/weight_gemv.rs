@@ -32,15 +32,23 @@ pub fn block_quantized_weight_gemv(
 ) -> Result<()> {
     let q = qweights.shape().dims();
     if q.len() != 4 || q[2..] != [128, 32] {
-        return Err(invalid("weight GEMV expects packed weight[N/128,K/64,128,32]"));
+        return Err(invalid(
+            "weight GEMV expects packed weight[N/128,K/64,128,32]",
+        ));
     }
-    let n = q[0].checked_mul(128).filter(|v| *v > 0 && i32::try_from(*v).is_ok())
+    let n = q[0]
+        .checked_mul(128)
+        .filter(|v| *v > 0 && i32::try_from(*v).is_ok())
         .ok_or_else(|| invalid("weight GEMV N is zero or overflows i32"))?;
-    let k = q[1].checked_mul(64).filter(|v| *v > 0 && i32::try_from(*v).is_ok())
+    let k = q[1]
+        .checked_mul(64)
+        .filter(|v| *v > 0 && i32::try_from(*v).is_ok())
         .ok_or_else(|| invalid("weight GEMV K is zero or overflows i32"))?;
     let a = activation.shape().dims();
     if a.len() != 2 || a[1] != k || !matches!(a[0], 1 | 2 | 3 | 4 | 8 | 16) {
-        return Err(invalid("weight GEMV expects activation[M,K], M in 1,2,3,4,8,16"));
+        return Err(invalid(
+            "weight GEMV expects activation[M,K], M in 1,2,3,4,8,16",
+        ));
     }
     let m = a[0];
     let buffers = [
@@ -70,14 +78,24 @@ pub fn block_quantized_weight_gemv(
     for buffer in &buffers {
         crate::workspace::retain_buffer(buffer);
     }
-    ctx.stream().with_current_device(|| {
-        unsafe {
-            status::check(abi::apxinf_gemm_nvfp4_weight_gemv(
-                buffers[0].ptr(), buffers[1].ptr(), buffers[2].ptr(), buffers[3].ptr(),
-                buffers[4].ptr(), n as i64, k as i64, m as i64, ctx.stream().handle(),
-            ))
-        }.map_err(|error| error.to_string())
-    }).map_err(Error::Cuda)
+    ctx.stream()
+        .with_current_device(|| {
+            unsafe {
+                status::check(abi::apxinf_gemm_nvfp4_weight_gemv(
+                    buffers[0].ptr(),
+                    buffers[1].ptr(),
+                    buffers[2].ptr(),
+                    buffers[3].ptr(),
+                    buffers[4].ptr(),
+                    n as i64,
+                    k as i64,
+                    m as i64,
+                    ctx.stream().handle(),
+                ))
+            }
+            .map_err(|error| error.to_string())
+        })
+        .map_err(Error::Cuda)
 }
 
 fn address_range(buffer: &CudaBuffer) -> Result<std::ops::Range<usize>> {
@@ -85,7 +103,8 @@ fn address_range(buffer: &CudaBuffer) -> Result<std::ops::Range<usize>> {
     if start == 0 {
         return Err(invalid("weight GEMV binding is null"));
     }
-    let end = start.checked_add(buffer.len())
+    let end = start
+        .checked_add(buffer.len())
         .ok_or_else(|| invalid("weight GEMV storage address range overflow"))?;
     Ok(start..end)
 }

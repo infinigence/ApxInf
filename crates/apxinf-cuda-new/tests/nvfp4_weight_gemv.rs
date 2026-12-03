@@ -82,7 +82,11 @@ impl Guarded {
     fn poison(&self, ctx: &CudaContext) {
         CudaBuffer::from_tensor(&self.view)
             .unwrap()
-            .memset_async(0xff, self.view.shape().numel() * self.view.dtype().size_in_bytes(), ctx.stream())
+            .memset_async(
+                0xff,
+                self.view.shape().numel() * self.view.dtype().size_in_bytes(),
+                ctx.stream(),
+            )
             .unwrap();
     }
 }
@@ -466,83 +470,150 @@ fn capture_and_validation() {
     println!("A16-GATE capture PASS shapes=4 graph_replays=8 eager_replays=8 warmups=4 alias_reject_before_write=true performance_eligible=false");
 }
 
-
 #[test]
 #[ignore = "Requires exclusively scheduled SM101/110 GPU; M8/16 and metadata rejection"]
 fn extra_rows_and_rejections() {
     let ctx = CudaContext::new_with_autotune(0, false).unwrap();
-    let (n,k)=(128,128);
-    let (q,s)=reference::packed_fixture(n,k);
-    let w=Weight::new(&ctx,n,k,&q,&s,1.0/128.0);
-    for rows in [8,16] {
-        let a=reference::activation(rows,k);
-        let gold=reference::evaluate(n,k,rows,&a,&q,&s,1.0/128.0).unwrap();
-        let input=Guarded::new(&ctx,vec![rows,k],DType::BF16,bytes(&a));
-        let out=Guarded::new(&ctx,vec![rows,n],DType::BF16,vec![0xff;rows*n*2]);
-        w.run(&ctx,&input,&out).unwrap();ctx.synchronize().unwrap();
-        let eager=check(&w,&input,&out,&gold.output,rows,"extra-rows",false);
-        let graph=apxinf_cuda_new::capture(&ctx,||w.run(&ctx,&input,&out)).unwrap();
-        out.poison(&ctx);graph.replay().unwrap();ctx.synchronize().unwrap();
-        assert_eq!(check(&w,&input,&out,&gold.output,rows,"extra-rows-graph",false),eager);
+    let (n, k) = (128, 128);
+    let (q, s) = reference::packed_fixture(n, k);
+    let w = Weight::new(&ctx, n, k, &q, &s, 1.0 / 128.0);
+    for rows in [8, 16] {
+        let a = reference::activation(rows, k);
+        let gold = reference::evaluate(n, k, rows, &a, &q, &s, 1.0 / 128.0).unwrap();
+        let input = Guarded::new(&ctx, vec![rows, k], DType::BF16, bytes(&a));
+        let out = Guarded::new(&ctx, vec![rows, n], DType::BF16, vec![0xff; rows * n * 2]);
+        w.run(&ctx, &input, &out).unwrap();
+        ctx.synchronize().unwrap();
+        let eager = check(&w, &input, &out, &gold.output, rows, "extra-rows", false);
+        let graph = apxinf_cuda_new::capture(&ctx, || w.run(&ctx, &input, &out)).unwrap();
+        out.poison(&ctx);
+        graph.replay().unwrap();
+        ctx.synchronize().unwrap();
+        assert_eq!(
+            check(
+                &w,
+                &input,
+                &out,
+                &gold.output,
+                rows,
+                "extra-rows-graph",
+                false
+            ),
+            eager
+        );
     }
-    let input=Guarded::new(&ctx,vec![1,k],DType::BF16,bytes(&vec![1.;k]));
-    let out=Guarded::new(&ctx,vec![1,n],DType::BF16,vec![0x5a;n*2]);
-    let before=out.raw();
-    let bad_m=Guarded::new(&ctx,vec![5,k],DType::BF16,bytes(&vec![1.;5*k]));
-    assert!(w.run(&ctx,&bad_m,&out).is_err());
-    let host=Tensor::from_bf16(vec![1,k],&vec![half::bf16::from_f32(1.0);k]).unwrap();
-    assert!(ops::block_quantized_weight_gemv(&ctx,&host,&w.q.view,&w.s.view,&w.g.view,&out.view).is_err());
-    let wrong_type=Guarded::new(&ctx,vec![1,k],DType::F32,vec![0;k*4]);
-    assert!(w.run(&ctx,&wrong_type,&out).is_err());
-    let wrong_scale=Guarded::new(&ctx,vec![1,k/64,128,4],DType::I8,s.clone());
-    assert!(ops::block_quantized_weight_gemv(&ctx,&input.view,&w.q.view,&wrong_scale.view,&w.g.view,&out.view).is_err());
-    let malformed_scale=Guarded::new(&ctx,vec![s.len()],DType::F8E4M3,s.clone());
-    assert!(ops::block_quantized_weight_gemv(&ctx,&input.view,&w.q.view,&malformed_scale.view,&w.g.view,&out.view).is_err());
-    let storage=CudaBuffer::alloc(q.len()+16,ctx.device_id()).unwrap();
-    let misaligned=storage.view(1,q.len()).unwrap().as_tensor(Shape::new(vec![1,k/64,128,32]),DType::E2M1Pair).unwrap();
-    assert!(ops::block_quantized_weight_gemv(&ctx,&input.view,&misaligned,&w.s.view,&w.g.view,&out.view).is_err());
+    let input = Guarded::new(&ctx, vec![1, k], DType::BF16, bytes(&vec![1.; k]));
+    let out = Guarded::new(&ctx, vec![1, n], DType::BF16, vec![0x5a; n * 2]);
+    let before = out.raw();
+    let bad_m = Guarded::new(&ctx, vec![5, k], DType::BF16, bytes(&vec![1.; 5 * k]));
+    assert!(w.run(&ctx, &bad_m, &out).is_err());
+    let host = Tensor::from_bf16(vec![1, k], &vec![half::bf16::from_f32(1.0); k]).unwrap();
+    assert!(ops::block_quantized_weight_gemv(
+        &ctx, &host, &w.q.view, &w.s.view, &w.g.view, &out.view
+    )
+    .is_err());
+    let wrong_type = Guarded::new(&ctx, vec![1, k], DType::F32, vec![0; k * 4]);
+    assert!(w.run(&ctx, &wrong_type, &out).is_err());
+    let wrong_scale = Guarded::new(&ctx, vec![1, k / 64, 128, 4], DType::I8, s.clone());
+    assert!(ops::block_quantized_weight_gemv(
+        &ctx,
+        &input.view,
+        &w.q.view,
+        &wrong_scale.view,
+        &w.g.view,
+        &out.view
+    )
+    .is_err());
+    let malformed_scale = Guarded::new(&ctx, vec![s.len()], DType::F8E4M3, s.clone());
+    assert!(ops::block_quantized_weight_gemv(
+        &ctx,
+        &input.view,
+        &w.q.view,
+        &malformed_scale.view,
+        &w.g.view,
+        &out.view
+    )
+    .is_err());
+    let storage = CudaBuffer::alloc(q.len() + 16, ctx.device_id()).unwrap();
+    let misaligned = storage
+        .view(1, q.len())
+        .unwrap()
+        .as_tensor(Shape::new(vec![1, k / 64, 128, 32]), DType::E2M1Pair)
+        .unwrap();
+    assert!(ops::block_quantized_weight_gemv(
+        &ctx,
+        &input.view,
+        &misaligned,
+        &w.s.view,
+        &w.g.view,
+        &out.view
+    )
+    .is_err());
     // Same shape N=K ensures this fails for true overlap, not only metadata.
-    assert!(w.run(&ctx,&input,&input).is_err());
-    ctx.synchronize().unwrap();assert_eq!(out.raw(),before);input.readonly();w.readonly();
+    assert!(w.run(&ctx, &input, &input).is_err());
+    ctx.synchronize().unwrap();
+    assert_eq!(out.raw(), before);
+    input.readonly();
+    w.readonly();
 }
 
 #[test]
 #[ignore = "Requires exclusively scheduled SM101/110 GPU; captured input ownership"]
 fn graph_retains_dropped_input_bindings() {
-    let ctx=CudaContext::new_with_autotune(0,false).unwrap();
-    let(n,k)=(128,128);
-    let out=Guarded::new(&ctx,vec![1,n],DType::BF16,vec![0xff;n*2]);
-    let (graph,gold)={
-        let(q,s)=reference::packed_fixture(n,k);let a=reference::activation(1,k);
-        let gold=reference::evaluate(n,k,1,&a,&q,&s,1.0/128.0).unwrap();
-        let w=Weight::new(&ctx,n,k,&q,&s,1.0/128.0);
-        let input=Guarded::new(&ctx,vec![1,k],DType::BF16,bytes(&a));
-        let graph=apxinf_cuda_new::capture(&ctx,||w.run(&ctx,&input,&out)).unwrap();
-        (graph,gold.output)
+    let ctx = CudaContext::new_with_autotune(0, false).unwrap();
+    let (n, k) = (128, 128);
+    let out = Guarded::new(&ctx, vec![1, n], DType::BF16, vec![0xff; n * 2]);
+    let (graph, gold) = {
+        let (q, s) = reference::packed_fixture(n, k);
+        let a = reference::activation(1, k);
+        let gold = reference::evaluate(n, k, 1, &a, &q, &s, 1.0 / 128.0).unwrap();
+        let w = Weight::new(&ctx, n, k, &q, &s, 1.0 / 128.0);
+        let input = Guarded::new(&ctx, vec![1, k], DType::BF16, bytes(&a));
+        let graph = apxinf_cuda_new::capture(&ctx, || w.run(&ctx, &input, &out)).unwrap();
+        (graph, gold.output)
     };
     for _ in 0..3 {
-        out.poison(&ctx);graph.replay().unwrap();ctx.synchronize().unwrap();
-        let got=decode(&out.payload());
-        let max_abs=got.iter().zip(&gold).map(|(x,y)|(f64::from(*x)-f64::from(*y)).abs()).fold(0.0f64,f64::max);
-        assert!(max_abs<MAX_ABS,"dropped binding replay error {max_abs}");
-        assert_eq!(reference::argmax(&got),reference::argmax(&gold));
+        out.poison(&ctx);
+        graph.replay().unwrap();
+        ctx.synchronize().unwrap();
+        let got = decode(&out.payload());
+        let max_abs = got
+            .iter()
+            .zip(&gold)
+            .map(|(x, y)| (f64::from(*x) - f64::from(*y)).abs())
+            .fold(0.0f64, f64::max);
+        assert!(max_abs < MAX_ABS, "dropped binding replay error {max_abs}");
+        assert_eq!(reference::argmax(&got), reference::argmax(&gold));
     }
 }
 
 #[test]
 #[ignore = "Requires exclusively scheduled SM101/110 GPU; mismatched capture stream"]
 fn rejects_foreign_capture_stream() {
-    let a=CudaContext::new_with_autotune(0,false).unwrap();
-    let b=CudaContext::new_with_autotune(0,false).unwrap();
-    let(n,k)=(128,64);let(q,s)=reference::packed_fixture(n,k);
-    let w=Weight::new(&b,n,k,&q,&s,1.0);
-    let input=Guarded::new(&b,vec![1,k],DType::BF16,bytes(&vec![1.0;k]));
-    let out=Guarded::new(&b,vec![1,n],DType::BF16,vec![0x5a;n*2]);
-    let before=out.raw();
-    assert!(apxinf_cuda_new::capture(&a,||w.run(&b,&input,&out)).is_err());
-    b.synchronize().unwrap();assert_eq!(out.raw(),before);w.readonly();input.readonly();
+    let a = CudaContext::new_with_autotune(0, false).unwrap();
+    let b = CudaContext::new_with_autotune(0, false).unwrap();
+    let (n, k) = (128, 64);
+    let (q, s) = reference::packed_fixture(n, k);
+    let w = Weight::new(&b, n, k, &q, &s, 1.0);
+    let input = Guarded::new(&b, vec![1, k], DType::BF16, bytes(&vec![1.0; k]));
+    let out = Guarded::new(&b, vec![1, n], DType::BF16, vec![0x5a; n * 2]);
+    let before = out.raw();
+    assert!(apxinf_cuda_new::capture(&a, || w.run(&b, &input, &out)).is_err());
+    b.synchronize().unwrap();
+    assert_eq!(out.raw(), before);
+    w.readonly();
+    input.readonly();
     // A failed capture must not poison later eager launches.
-    w.run(&b,&input,&out).unwrap();b.synchronize().unwrap();
-    let gold=reference::evaluate(n,k,1,&vec![1.0;k],&q,&s,1.0).unwrap();
-    check(&w,&input,&out,&gold.output,1,"post-invalid-capture",false);
+    w.run(&b, &input, &out).unwrap();
+    b.synchronize().unwrap();
+    let gold = reference::evaluate(n, k, 1, &vec![1.0; k], &q, &s, 1.0).unwrap();
+    check(
+        &w,
+        &input,
+        &out,
+        &gold.output,
+        1,
+        "post-invalid-capture",
+        false,
+    );
 }
