@@ -12,7 +12,7 @@ use std::io::Read;
 use std::sync::OnceLock;
 
 const ATTN_RES_TG: usize = 256;
-const ATTN_RES_REGS_MAX_ROWS: usize = 8;
+const ATTN_RES_REGS_MAX_ROWS: usize = 16;
 const FLASH_MIN_QUERIES: usize = 32;
 const NAX_BQ: usize = 64;
 const NAX_BK: usize = 32;
@@ -505,12 +505,12 @@ const XATTN_PASS1: &str = r#"
     const int N = s_r - lo;
     const int o_offset = h * L + r;
 
-    const device T* queries = q + o_offset * D + simd_lid * qk_per_thread;
+    const device T* queries = q + h * q_strides[1] + r * q_strides[2] + simd_lid * qk_per_thread;
     const device T* keys = k + kv_head_idx * k_strides[1] + (lo + block_idx) * k_strides[2]
         + simd_lid * qk_per_thread;
     const device T* values = v + kv_head_idx * v_strides[1] + (lo + block_idx) * v_strides[2]
         + simd_lid * v_per_thread;
-    const device T* relp = rel + (r * HQ + h) * R;
+    const device T* relp = rel + r * rel_strides[1] + h * rel_strides[2];
     device T* outp = partials + o_offset * BLOCKS * D + block_idx * D + simd_lid * v_per_thread;
 
     for (int i = 0; i < qk_per_thread; i++) {
@@ -519,7 +519,7 @@ const XATTN_PASS1: &str = r#"
     U max_score = Limits<U>::finite_min;
     U sum_exp_score = 0;
     if (block_idx == 0) {
-      max_score = static_cast<U>(sinks[r * HQ + h]);
+      max_score = static_cast<U>(sinks[r * sinks_strides[1] + h * sinks_strides[2]]);
       sum_exp_score = 1;
     }
     const int stride_k_tok = BLOCKS * int(k_strides[2]);
@@ -1453,11 +1453,11 @@ impl BandedAttnKernels {
         let mut p1_outs = unsafe {
             p1.call(
                 &[
-                    q.contiguous()?,
+                    q.clone(),
                     keys.clone(),
                     values.clone(),
-                    rel.contiguous()?,
-                    sink.contiguous()?,
+                    rel.clone(),
+                    sink.clone(),
                     scale_a,
                     dims_a,
                 ],
