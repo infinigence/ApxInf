@@ -5,8 +5,10 @@
 use super::config::Config;
 use super::weights::Inkling2Weights;
 use apxinf_core::{Error, Result};
-use apxinf_mlx::{load_safetensors, Array, MlxDType, QuantMode, Stream};
-use std::{collections::HashMap, path::Path};
+use apxinf_mlx::{
+    exact_gemv::ExactGemvKernels, load_safetensors, Array, Compiled, MlxDType, QuantMode, Stream,
+};
+use std::{cell::RefCell, collections::HashMap, path::Path};
 
 pub const DRAFT_FILENAME: &str = "mtp.safetensors";
 const DRAFT_QUANT_GROUP: i32 = 64;
@@ -80,6 +82,7 @@ impl DSparkConfig {
 }
 
 /// 8-bit affine quantized linear (group 64) for draft transformer layers.
+#[derive(Clone)]
 struct DraftQuantLinear {
     weight: Array,
     scales: Array,
@@ -114,6 +117,7 @@ impl DraftQuantLinear {
     }
 }
 
+#[derive(Clone)]
 struct DraftAttention {
     n_heads: usize,
     n_kv_heads: usize,
@@ -140,6 +144,7 @@ impl DraftAttention {
     }
 }
 
+#[derive(Clone)]
 struct DraftMlp {
     gate_proj: DraftQuantLinear,
     up_proj: DraftQuantLinear,
@@ -155,6 +160,7 @@ impl DraftMlp {
     }
 }
 
+#[derive(Clone)]
 struct DraftLayer {
     self_attn: DraftAttention,
     mlp: DraftMlp,
@@ -162,6 +168,7 @@ struct DraftLayer {
     post_attention_layernorm: Array,
 }
 
+#[derive(Clone)]
 struct MarkovHead {
     rank: usize,
     eps: f32,
@@ -174,6 +181,7 @@ struct MarkovHead {
     fold_weight: Array,        // [V, r] BF16
     fold_bias: Array,          // [V] BF16
     fold_q4: Option<[Array; 3]>,
+    head_bits: i32,
     vocab_bias: Option<Array>, // [V] F32
 }
 
@@ -186,7 +194,7 @@ impl MarkovHead {
 
     fn fold_matvec(&self, latent: &Array) -> Result<Array> {
         if let Some([wq, sc, bi]) = &self.fold_q4 {
-            latent.quantized_matmul(wq, sc, bi, true, D_HEAD_GROUP, RUNTIME_D_HEAD_BITS)
+            latent.quantized_matmul(wq, sc, bi, true, D_HEAD_GROUP, self.head_bits)
         } else {
             let wt = self.fold_weight.transpose(&[1, 0])?;
             latent.matmul(&wt)
@@ -310,14 +318,20 @@ pub struct DSparkDraft {
     norm: Array,
     mask_embed: Array,
     markov_head: MarkovHead,
-    /// Draft-only Q4/g64 copy of target `lm_head` (when target `lm_head` is dense BF16).
+    /// Draft-only quantized copy of target `lm_head` (when target `lm_head` is dense BF16).
     head_q4: Option<[Array; 3]>,
+    head_bits: i32,
     pub target_layer_ids: Vec<usize>,
     pub block_size: usize,
     pub depth: usize,
     pub ring_slots: usize,
     pub capacity: usize,
     kv_shape: [usize; 4],
+    compiled_mask: RefCell<Option<Compiled>>,
+    compiled_pre: RefCell<HashMap<(usize, usize), Compiled>>,
+    compiled_post: RefCell<HashMap<usize, Compiled>>,
+    compiled_head: RefCell<HashMap<(usize, usize), Compiled>>,
+    compiled_rnn: RefCell<Option<Compiled>>,
 }
 
 fn pop_draft(map: &mut HashMap<String, Array>, key: &str) -> Result<Array> {
@@ -448,11 +462,17 @@ impl DSparkDraft {
         let fold_bias = Array::concat(&rb_refs, 0)?;
         stream.eval(&[fold_weight.clone(), fold_bias.clone()])?;
 
-        // Draft-only Q4/g64 copies when target lm_head is dense BF16 (4-bit draft head).
+        // Draft-only quantized copies when target lm_head is dense BF16
+        // (default RUNTIME_D_HEAD_BITS = 4; `APXINF_INKLING2_DRAFT_HEAD_BITS=8|0` overrides).
+        let head_bits: i32 = std::env::var("APXINF_INKLING2_DRAFT_HEAD_BITS")
+            .ok()
+            .and_then(|v| v.parse::<i32>().ok())
+            .filter(|&b| matches!(b, 0 | 4 | 8))
+            .unwrap_or(RUNTIME_D_HEAD_BITS);
         let (head_q4, fold_q4) = if let Some(w_bf16) = target.lm_head.dense_weight() {
-            if w_bf16.dtype() == MlxDType::BF16 && RUNTIME_D_HEAD_BITS > 0 {
-                let hq = w_bf16.quantize(D_HEAD_GROUP, RUNTIME_D_HEAD_BITS)?;
-                let fq = fold_weight.quantize(D_HEAD_GROUP, RUNTIME_D_HEAD_BITS)?;
+            if w_bf16.dtype() == MlxDType::BF16 && head_bits > 0 {
+                let hq = w_bf16.quantize(D_HEAD_GROUP, head_bits)?;
+                let fq = fold_weight.quantize(D_HEAD_GROUP, head_bits)?;
                 to_eval.extend(hq.iter().cloned());
                 to_eval.extend(fq.iter().cloned());
                 (Some(hq), Some(fq))
@@ -477,7 +497,9 @@ impl DSparkDraft {
         let depth = block_size - 1;
         let ring_slots = dcfg.sliding_window - 1;
         let capacity = ring_slots + block_size;
-        let kv_shape = [1, dcfg.num_key_value_heads, capacity, dcfg.head_dim];
+        // Trailing `block_size` slots hold the current cycle's proposal KV in-place,
+        // avoiding a full 4103-slot `Array::concat` copy on every draft layer & cycle.
+        let kv_shape = [1, dcfg.num_key_value_heads, capacity + block_size, dcfg.head_dim];
         let target_layer_ids = dcfg.target_layer_ids.clone();
 
         Ok(Some(Self {
@@ -497,15 +519,22 @@ impl DSparkDraft {
                 fold_weight,
                 fold_bias,
                 fold_q4,
+                head_bits,
                 vocab_bias,
             },
             head_q4,
+            head_bits,
             target_layer_ids,
             block_size,
             depth,
             ring_slots,
             capacity,
             kv_shape,
+            compiled_mask: RefCell::new(None),
+            compiled_pre: RefCell::new(HashMap::new()),
+            compiled_post: RefCell::new(HashMap::new()),
+            compiled_head: RefCell::new(HashMap::new()),
+            compiled_rnn: RefCell::new(None),
         }))
     }
 
@@ -561,7 +590,7 @@ impl DSparkDraft {
                 Some(bi),
                 true,
                 D_HEAD_GROUP,
-                RUNTIME_D_HEAD_BITS,
+                self.head_bits,
                 QuantMode::Affine,
             )
         } else {
@@ -569,15 +598,15 @@ impl DSparkDraft {
         }
     }
 
-    /// Draft `steps` (`1..=self.depth`) proposal tokens anchored on `anchor` (`[1]` I32).
-    /// Returns `[steps]` I32 lazy token IDs.
-    pub fn propose(
+    /// Run the 3-layer DSpark transformer + base `lm_head`, returning
+    /// `(draft_hidden [1, depth, H], base_logits [1, n_steps, V], rows_f [1, H], anchor_last [1] I32)`.
+    fn propose_backbone(
         &self,
         state: &mut DraftState,
         anchor: &Array,
-        steps: usize,
+        n_steps: usize,
         target: &Inkling2Weights,
-    ) -> Result<Array> {
+    ) -> Result<(Array, Array, Array, Array)> {
         if state.pending.is_empty() {
             return Err(Error::Other("DSpark draft has no queued context".into()));
         }
@@ -634,6 +663,8 @@ impl DSparkDraft {
         let mask = Array::concat(&[&ring_valid, &ones_block], 1)?
             .reshape(&[1, 1, 1, self.capacity + self.block_size])?;
 
+        let old_keys = std::mem::take(&mut state.keys);
+        let old_values = std::mem::take(&mut state.values);
         let mut new_keys = Vec::with_capacity(self.layers.len());
         let mut new_values = Vec::with_capacity(self.layers.len());
         for (layer_index, layer) in self.layers.iter().enumerate() {
@@ -654,10 +685,8 @@ impl DSparkDraft {
                 .reshape(&[1, n, attn.n_kv_heads, attn.head_dim])?
                 .transpose(&[0, 2, 1, 3])?;
 
-            let ring_k = write_ring_kv(&state.keys[layer_index], &ctx_k, base, n, self.capacity)?;
-            let ring_v = write_ring_kv(&state.values[layer_index], &ctx_v, base, n, self.capacity)?;
-            new_keys.push(ring_k.clone());
-            new_values.push(ring_v.clone());
+            let ring_k = write_ring_kv(&old_keys[layer_index], &ctx_k, base, n, self.capacity)?;
+            let ring_v = write_ring_kv(&old_values[layer_index], &ctx_v, base, n, self.capacity)?;
 
             let queries = queries
                 .reshape(&[1, self.block_size, attn.n_heads, attn.head_dim])?
@@ -673,8 +702,18 @@ impl DSparkDraft {
                 .reshape(&[1, self.block_size, attn.n_kv_heads, attn.head_dim])?
                 .transpose(&[0, 2, 1, 3])?;
 
-            let keys = Array::concat(&[&ring_k, &prop_k], 2)?;
-            let values = Array::concat(&[&ring_v, &prop_v], 2)?;
+            let keys = ring_k.slice_update_static(
+                &prop_k,
+                &[0, 0, self.capacity, 0],
+                &[1, attn.n_kv_heads, self.capacity + self.block_size, attn.head_dim],
+            )?;
+            let values = ring_v.slice_update_static(
+                &prop_v,
+                &[0, 0, self.capacity, 0],
+                &[1, attn.n_kv_heads, self.capacity + self.block_size, attn.head_dim],
+            )?;
+            new_keys.push(keys.clone());
+            new_values.push(values.clone());
             let attended = queries
                 .sdpa(&keys, &values, attn.scale, false, Some(&mask))?
                 .transpose(&[0, 2, 1, 3])?
@@ -687,6 +726,8 @@ impl DSparkDraft {
             let x = layer.mlp.apply(&x)?;
             h = residual.add(&x)?;
         }
+        drop(old_keys);
+        drop(old_values);
 
         state.keys = new_keys;
         state.values = new_values;
@@ -695,7 +736,6 @@ impl DSparkDraft {
 
         let normed = h.fast_rms_norm(&self.norm, self.config.rms_norm_eps)?;
         let draft_hidden = normed.slice_axis(1, 1, self.block_size)?;
-        let n_steps = steps.clamp(1, self.depth);
         let logits = if self.head_q4.is_some() {
             let sub = draft_hidden.slice_axis(1, 0, n_steps)?;
             self.draft_logits(&sub, target)?
@@ -706,6 +746,22 @@ impl DSparkDraft {
         let last_ctx = context.slice_axis(1, n - 1, n)?;
         let rows_f = self.markov_head.committed_row(&last_ctx)?;
         state.f_rnn = Some(rows_f.clone());
+        Ok((draft_hidden, logits, rows_f, anchor_last))
+    }
+
+    /// Draft `steps` (`1..=self.depth`) proposal tokens anchored on `anchor` (`[1]` I32).
+    /// Returns `[steps]` I32 lazy token IDs.
+    pub fn propose(
+        &self,
+        state: &mut DraftState,
+        anchor: &Array,
+        steps: usize,
+        target: &Inkling2Weights,
+    ) -> Result<Array> {
+        let stream = anchor.stream();
+        let n_steps = steps.clamp(1, self.depth);
+        let (draft_hidden, logits, rows_f, anchor_last) =
+            self.propose_backbone(state, anchor, n_steps, target)?;
         let mut rnn = Array::zeros(stream, &[1, self.markov_head.rank], draft_hidden.dtype())?;
         let mut prev = anchor_last;
         let mut tokens = Vec::with_capacity(n_steps);
@@ -725,5 +781,441 @@ impl DSparkDraft {
         }
         let refs: Vec<&Array> = tokens.iter().collect();
         Array::concat(&refs, 0)?.cast(MlxDType::I32)
+    }
+
+    /// Fused draft proposal returning `[steps * 2]` U32 (`[tok_0, prob_bits_0, tok_1, ...]`),
+    /// using `markov_argmax_prob` with zero logit materialization.
+    pub fn propose_with_probs(
+        &self,
+        state: &mut DraftState,
+        anchor: &Array,
+        steps: usize,
+        target: &Inkling2Weights,
+        gemv: &ExactGemvKernels,
+    ) -> Result<Array> {
+        let stream = anchor.stream();
+        let n_steps = steps.clamp(1, self.depth);
+        let (draft_hidden, logits, rows_f, anchor_last) =
+            self.propose_backbone(state, anchor, n_steps, target)?;
+        let mut rnn = Array::zeros(stream, &[1, self.markov_head.rank], draft_hidden.dtype())?;
+        let mut prev = anchor_last;
+        let mut pairs = Vec::with_capacity(n_steps);
+        let h_dim = draft_hidden.shape()[2];
+        let v_dim = logits.shape()[2];
+        for step in 0..n_steps {
+            let base_l = logits.slice_axis(1, step, step + 1)?.reshape(&[1, v_dim])?;
+            let h_row = draft_hidden
+                .slice_axis(1, step, step + 1)?
+                .reshape(&[1, h_dim])?;
+            let (delta, next_rnn) = {
+                let mut cr = self.compiled_rnn.borrow_mut();
+                let comp = if let Some(c) = cr.as_ref() {
+                    c
+                } else {
+                    let mh_c = self.markov_head.clone();
+                    let c = Compiled::new(stream, 2, move |inp| {
+                        let prev_t = &inp[0];
+                        let st_in = &inp[1];
+                        let hr = &inp[2];
+                        let rf = &inp[3];
+                        let st = st_in.stream();
+                        let dt = st_in.dtype();
+                        let pf = prev_t.reshape(&[prev_t.numel()])?;
+                        let w1 = mh_c.markov_w1.take(&pf, 0)?.cast(dt)?;
+                        let inputs = Array::concat(&[st_in, &w1, hr, rf], 1)?;
+                        let wt = mh_c.rnn_weight.transpose(&[1, 0])?;
+                        let proj = inputs.matmul(&wt)?.add(&mh_c.rnn_bias)?.cast(MlxDType::F32)?;
+                        let r = mh_c.rank;
+                        let p0 = proj.slice_axis(1, 0, r)?;
+                        let p1 = proj.slice_axis(1, r, 2 * r)?;
+                        let p2 = proj.slice_axis(1, 2 * r, 3 * r)?;
+                        let gate = p0.sigmoid()?.cast(dt)?;
+                        let kept = gate.mul(st_in)?.cast(dt)?;
+                        let one = Array::scalar(st, 1.0, dt)?;
+                        let blend = one.sub(&gate)?.mul(&p1.tanh()?.cast(dt)?)?.cast(dt)?;
+                        let new_st = kept.add(&blend)?;
+                        let latent = p2.tanh()?.cast(dt)?;
+                        let d = mh_c.fold_matvec(&latent)?;
+                        Ok(vec![d, new_st])
+                    })?;
+                    cr.insert(c)
+                };
+                let mut outs = comp.call(&[prev.clone(), rnn, h_row, rows_f.clone()])?;
+                let next_st = outs.pop().unwrap();
+                let d = outs.pop().unwrap();
+                (d, next_st)
+            };
+            let tok_prob = gemv.markov_argmax_prob(
+                &base_l,
+                &delta,
+                &self.markov_head.fold_bias,
+                self.markov_head.vocab_bias.as_ref(),
+                self.markov_head.softcap,
+            )?;
+            rnn = next_rnn;
+            prev = tok_prob.slice(&[0], &[1])?.cast(MlxDType::I32)?;
+            pairs.push(tok_prob);
+        }
+        let refs: Vec<&Array> = pairs.iter().collect();
+        Array::concat(&refs, 0)
+    }
+
+    /// GPU-chained draft proposal directly behind a verify forward (1 sync/cycle,
+    /// zero draft-wait bubble). Appends `verify_rows` (`[1, k+1, 4*H]`) into the
+    /// draft ring KV, masks out rejected trailing positions `>= base + pending_len + a + 1`
+    /// using the GPU scalar `a_arr` (`[1]` I32), anchors on `target_arr[a_arr]`,
+    /// and returns `[steps * 2]` U32 (`[tok_0, prob_bits_0, ...]`).
+    ///
+    /// Caller must set `state.fed = old_fed + old_pending_len + a + 1` once `a`
+    /// is read on host (or restore a saved `DraftState` on verify fallback).
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_chained(
+        &self,
+        state: &mut DraftState,
+        verify_rows: &Array,
+        target_arr: &Array,
+        a_arr: &Array,
+        steps: usize,
+        target: &Inkling2Weights,
+        gemv: &ExactGemvKernels,
+    ) -> Result<Array> {
+        let stream = verify_rows.stream();
+        let n_steps = steps.clamp(1, self.depth);
+
+        let mut pending = std::mem::take(&mut state.pending);
+        let pending_len = state.pending_len;
+        state.pending_len = 0;
+        pending.push(verify_rows.clone());
+        let mut context = if pending.len() == 1 {
+            pending.into_iter().next().unwrap()
+        } else {
+            let refs: Vec<&Array> = pending.iter().collect();
+            Array::concat(&refs, 1)?
+        };
+        let ctx_len = context.shape()[1];
+        let skip = ctx_len.saturating_sub(self.ring_slots);
+        if skip > 0 {
+            context = context.slice_axis(1, skip, ctx_len)?;
+        }
+        let n = context.shape()[1];
+        let base = state.fed + skip;
+
+        // Index inside `context` of the accepted bonus row: `pending_len - skip + a_arr`.
+        let pend_minus_skip = (pending_len as i32) - (skip as i32);
+        let offset_arr = a_arr.add(&Array::from_i32(stream, &[1], &[pend_minus_skip])?)?;
+        // Absolute position of the next anchor token: `base + offset_arr + 1`.
+        let total_arr = offset_arr.add(&Array::from_i32(stream, &[1], &[(base + 1) as i32])?)?;
+        let zero_i = Array::from_i32(stream, &[], &[0])?;
+        let anchor_last = target_arr
+            .take(a_arr, 0)?
+            .cast(MlxDType::I32)?
+            .maximum(&zero_i)?;
+        let anchor_2d = anchor_last.reshape(&[1, 1])?;
+
+        let h0 = target
+            .embed
+            .embed(&anchor_2d)?
+            .fast_rms_norm(&target.embed_norm, self.config.rms_norm_eps)?;
+        let fill = self
+            .mask_embed
+            .cast(h0.dtype())?
+            .broadcast_to(&[1, self.block_size - 1, h0.shape()[2]])?;
+        let mut h = Array::concat(&[&h0, &fill], 1)?;
+
+        let base_arr = Array::from_i32(stream, &[1], &[base as i32])?;
+        let query_offsets = total_arr.clone();
+        let pos = write_ring_pos(&state.pos, base, n, self.capacity)?;
+
+        let mask = {
+            let mut cm = self.compiled_mask.borrow_mut();
+            let comp = if let Some(c) = cm.as_ref() {
+                c
+            } else {
+                let ring_slots = self.ring_slots as i32;
+                let block_size = self.block_size;
+                let cap_plus_bs = self.capacity + self.block_size;
+                let c = Compiled::new(stream, 1, move |inp| {
+                    let p = &inp[0];
+                    let tot = &inp[1];
+                    let st = p.stream();
+                    let z0 = Array::from_i32(st, &[], &[0])?;
+                    let rs = Array::from_i32(st, &[1], &[ring_slots])?;
+                    let min_v = tot.sub(&rs)?.reshape(&[1, 1])?;
+                    let max_v = tot.reshape(&[1, 1])?;
+                    let rv = p
+                        .greater_equal(&z0)?
+                        .logical_and(&p.greater_equal(&min_v)?)?
+                        .logical_and(&p.less(&max_v)?)?;
+                    let ts = Array::from_i32(st, &[], &[1])?.cast(MlxDType::Bool)?;
+                    let ob = Array::full(st, &[1, block_size], &ts, MlxDType::Bool)?;
+                    let m = Array::concat(&[&rv, &ob], 1)?.reshape(&[1, 1, 1, cap_plus_bs])?;
+                    Ok(vec![m])
+                })?;
+                cm.insert(c)
+            };
+            comp.call(&[pos.clone(), total_arr.clone()])?.remove(0)
+        };
+
+        let use_compiled = n <= 16;
+        let old_keys = std::mem::take(&mut state.keys);
+        let old_values = std::mem::take(&mut state.values);
+        let mut new_keys = Vec::with_capacity(self.layers.len());
+        let mut new_values = Vec::with_capacity(self.layers.len());
+        for (layer_index, layer) in self.layers.iter().enumerate() {
+            let attn = &layer.self_attn;
+            let (queries, ctx_k, ctx_v, prop_k, prop_v) = if use_compiled {
+                let mut map = self.compiled_pre.borrow_mut();
+                let key = (layer_index, n);
+                let comp = if let Some(c) = map.get(&key) {
+                    c
+                } else {
+                    let l_c = layer.clone();
+                    let bs = self.block_size;
+                    let eps = self.config.rms_norm_eps;
+                    let theta = self.config.rope_theta;
+                    let c = Compiled::new(stream, 5, move |inp| {
+                        let h_in = &inp[0];
+                        let ctx_in = &inp[1];
+                        let ba = &inp[2];
+                        let qo = &inp[3];
+                        let a = &l_c.self_attn;
+                        let x = h_in.fast_rms_norm(&l_c.input_layernorm, eps)?;
+                        let qs = a.q_proj.apply(&x)?;
+                        let (ck, cv) = a.project_context_kv(ctx_in)?;
+                        let pk = a.k_proj.apply(&x)?;
+                        let pv = a.v_proj.apply(&x)?;
+                        let ck = ck
+                            .reshape(&[1, n, a.n_kv_heads, a.head_dim])?
+                            .fast_rms_norm(&a.k_norm_ctx, a.eps)?
+                            .transpose(&[0, 2, 1, 3])?
+                            .rope(ba, a.head_dim, false, theta, 1.0)?;
+                        let cv = cv
+                            .reshape(&[1, n, a.n_kv_heads, a.head_dim])?
+                            .transpose(&[0, 2, 1, 3])?;
+                        let qs = qs
+                            .reshape(&[1, bs, a.n_heads, a.head_dim])?
+                            .fast_rms_norm(&a.q_norm, a.eps)?
+                            .transpose(&[0, 2, 1, 3])?
+                            .rope(qo, a.head_dim, false, theta, 1.0)?;
+                        let pk = pk
+                            .reshape(&[1, bs, a.n_kv_heads, a.head_dim])?
+                            .fast_rms_norm(&a.k_norm, a.eps)?
+                            .transpose(&[0, 2, 1, 3])?
+                            .rope(qo, a.head_dim, false, theta, 1.0)?;
+                        let pv = pv
+                            .reshape(&[1, bs, a.n_kv_heads, a.head_dim])?
+                            .transpose(&[0, 2, 1, 3])?;
+                        Ok(vec![qs, ck, cv, pk, pv])
+                    })?;
+                    map.entry(key).or_insert(c)
+                };
+                let mut outs = comp.call(&[
+                    h.clone(),
+                    context.clone(),
+                    base_arr.clone(),
+                    query_offsets.clone(),
+                ])?;
+                let pv = outs.pop().unwrap();
+                let pk = outs.pop().unwrap();
+                let cv = outs.pop().unwrap();
+                let ck = outs.pop().unwrap();
+                let qs = outs.pop().unwrap();
+                (qs, ck, cv, pk, pv)
+            } else {
+                let x = h.fast_rms_norm(&layer.input_layernorm, self.config.rms_norm_eps)?;
+                let queries = attn.q_proj.apply(&x)?;
+                let (ctx_k, ctx_v) = attn.project_context_kv(&context)?;
+                let prop_k = attn.k_proj.apply(&x)?;
+                let prop_v = attn.v_proj.apply(&x)?;
+
+                let ctx_k = ctx_k
+                    .reshape(&[1, n, attn.n_kv_heads, attn.head_dim])?
+                    .fast_rms_norm(&attn.k_norm_ctx, attn.eps)?
+                    .transpose(&[0, 2, 1, 3])?
+                    .rope(&base_arr, attn.head_dim, false, self.config.rope_theta, 1.0)?;
+                let ctx_v = ctx_v
+                    .reshape(&[1, n, attn.n_kv_heads, attn.head_dim])?
+                    .transpose(&[0, 2, 1, 3])?;
+                let queries = queries
+                    .reshape(&[1, self.block_size, attn.n_heads, attn.head_dim])?
+                    .fast_rms_norm(&attn.q_norm, attn.eps)?
+                    .transpose(&[0, 2, 1, 3])?
+                    .rope(&query_offsets, attn.head_dim, false, self.config.rope_theta, 1.0)?;
+                let prop_k = prop_k
+                    .reshape(&[1, self.block_size, attn.n_kv_heads, attn.head_dim])?
+                    .fast_rms_norm(&attn.k_norm, attn.eps)?
+                    .transpose(&[0, 2, 1, 3])?
+                    .rope(&query_offsets, attn.head_dim, false, self.config.rope_theta, 1.0)?;
+                let prop_v = prop_v
+                    .reshape(&[1, self.block_size, attn.n_kv_heads, attn.head_dim])?
+                    .transpose(&[0, 2, 1, 3])?;
+                (queries, ctx_k, ctx_v, prop_k, prop_v)
+            };
+
+            let ring_k = write_ring_kv(&old_keys[layer_index], &ctx_k, base, n, self.capacity)?;
+            let ring_v = write_ring_kv(&old_values[layer_index], &ctx_v, base, n, self.capacity)?;
+
+            let keys = ring_k.slice_update_static(
+                &prop_k,
+                &[0, 0, self.capacity, 0],
+                &[1, attn.n_kv_heads, self.capacity + self.block_size, attn.head_dim],
+            )?;
+            let values = ring_v.slice_update_static(
+                &prop_v,
+                &[0, 0, self.capacity, 0],
+                &[1, attn.n_kv_heads, self.capacity + self.block_size, attn.head_dim],
+            )?;
+            new_keys.push(keys.clone());
+            new_values.push(values.clone());
+            let attended = queries.sdpa(&keys, &values, attn.scale, false, Some(&mask))?;
+
+            h = {
+                let mut map = self.compiled_post.borrow_mut();
+                let comp = if let Some(c) = map.get(&layer_index) {
+                    c
+                } else {
+                    let l_c = layer.clone();
+                    let bs = self.block_size;
+                    let eps = self.config.rms_norm_eps;
+                    let c = Compiled::new(stream, 1, move |inp| {
+                        let res = &inp[0];
+                        let att = &inp[1];
+                        let a = &l_c.self_attn;
+                        let att_flat = att
+                            .transpose(&[0, 2, 1, 3])?
+                            .reshape(&[1, bs, a.n_heads * a.head_dim])?;
+                        let o = a.o_proj.apply(&att_flat)?;
+                        let h1 = res.add(&o)?;
+                        let x = h1.fast_rms_norm(&l_c.post_attention_layernorm, eps)?;
+                        let m = l_c.mlp.apply(&x)?;
+                        Ok(vec![h1.add(&m)?])
+                    })?;
+                    map.entry(layer_index).or_insert(c)
+                };
+                comp.call(&[h, attended])?.remove(0)
+            };
+        }
+        drop(old_keys);
+        drop(old_values);
+
+        state.keys = new_keys;
+        state.values = new_values;
+        state.pos = pos;
+
+        let (draft_hidden, logits, rows_f) = if use_compiled && self.head_q4.is_some() {
+            let mut map = self.compiled_head.borrow_mut();
+            let key = (n, n_steps);
+            let comp = if let Some(c) = map.get(&key) {
+                c
+            } else {
+                let norm_c = self.norm.clone();
+                let eps = self.config.rms_norm_eps;
+                let bs = self.block_size;
+                let hq = self.head_q4.clone().unwrap();
+                let hbits = self.head_bits;
+                let mh_c = self.markov_head.clone();
+                let c = Compiled::new(stream, 3, move |inp| {
+                    let h_in = &inp[0];
+                    let ctx_in = &inp[1];
+                    let off_in = &inp[2];
+                    let normed = h_in.fast_rms_norm(&norm_c, eps)?;
+                    let dh = normed.slice_axis(1, 1, bs)?;
+                    let sub = dh.slice_axis(1, 0, n_steps)?;
+                    let lg = sub.quantized_matmul_mode(
+                        &hq[0],
+                        &hq[1],
+                        Some(&hq[2]),
+                        true,
+                        D_HEAD_GROUP,
+                        hbits,
+                        QuantMode::Affine,
+                    )?;
+                    let last_ctx = ctx_in.take(off_in, 1)?;
+                    let rf = mh_c.committed_row(&last_ctx)?;
+                    Ok(vec![dh, lg, rf])
+                })?;
+                map.entry(key).or_insert(c)
+            };
+            let mut outs = comp.call(&[h, context, offset_arr])?;
+            let rf = outs.pop().unwrap();
+            let lg = outs.pop().unwrap();
+            let dh = outs.pop().unwrap();
+            (dh, lg, rf)
+        } else {
+            let normed = h.fast_rms_norm(&self.norm, self.config.rms_norm_eps)?;
+            let draft_hidden = normed.slice_axis(1, 1, self.block_size)?;
+            let logits = if self.head_q4.is_some() {
+                let sub = draft_hidden.slice_axis(1, 0, n_steps)?;
+                self.draft_logits(&sub, target)?
+            } else {
+                self.draft_logits(&draft_hidden, target)?
+            };
+            let last_ctx = context.take(&offset_arr, 1)?;
+            let rows_f = self.markov_head.committed_row(&last_ctx)?;
+            (draft_hidden, logits, rows_f)
+        };
+        state.f_rnn = Some(rows_f.clone());
+
+        let mut rnn = Array::zeros(stream, &[1, self.markov_head.rank], draft_hidden.dtype())?;
+        let mut prev = anchor_last;
+        let mut pairs = Vec::with_capacity(n_steps);
+        let h_dim = draft_hidden.shape()[2];
+        let v_dim = logits.shape()[2];
+        for step in 0..n_steps {
+            let base_l = logits.slice_axis(1, step, step + 1)?.reshape(&[1, v_dim])?;
+            let h_row = draft_hidden
+                .slice_axis(1, step, step + 1)?
+                .reshape(&[1, h_dim])?;
+            let (delta, next_rnn) = {
+                let mut cr = self.compiled_rnn.borrow_mut();
+                let comp = if let Some(c) = cr.as_ref() {
+                    c
+                } else {
+                    let mh_c = self.markov_head.clone();
+                    let c = Compiled::new(stream, 2, move |inp| {
+                        let prev_t = &inp[0];
+                        let st_in = &inp[1];
+                        let hr = &inp[2];
+                        let rf = &inp[3];
+                        let st = st_in.stream();
+                        let dt = st_in.dtype();
+                        let pf = prev_t.reshape(&[prev_t.numel()])?;
+                        let w1 = mh_c.markov_w1.take(&pf, 0)?.cast(dt)?;
+                        let inputs = Array::concat(&[st_in, &w1, hr, rf], 1)?;
+                        let wt = mh_c.rnn_weight.transpose(&[1, 0])?;
+                        let proj = inputs.matmul(&wt)?.add(&mh_c.rnn_bias)?.cast(MlxDType::F32)?;
+                        let r = mh_c.rank;
+                        let p0 = proj.slice_axis(1, 0, r)?;
+                        let p1 = proj.slice_axis(1, r, 2 * r)?;
+                        let p2 = proj.slice_axis(1, 2 * r, 3 * r)?;
+                        let gate = p0.sigmoid()?.cast(dt)?;
+                        let kept = gate.mul(st_in)?.cast(dt)?;
+                        let one = Array::scalar(st, 1.0, dt)?;
+                        let blend = one.sub(&gate)?.mul(&p1.tanh()?.cast(dt)?)?.cast(dt)?;
+                        let new_st = kept.add(&blend)?;
+                        let latent = p2.tanh()?.cast(dt)?;
+                        let d = mh_c.fold_matvec(&latent)?;
+                        Ok(vec![d, new_st])
+                    })?;
+                    cr.insert(c)
+                };
+                let mut outs = comp.call(&[prev.clone(), rnn, h_row, rows_f.clone()])?;
+                let next_st = outs.pop().unwrap();
+                let d = outs.pop().unwrap();
+                (d, next_st)
+            };
+            let tok_prob = gemv.markov_argmax_prob(
+                &base_l,
+                &delta,
+                &self.markov_head.fold_bias,
+                self.markov_head.vocab_bias.as_ref(),
+                self.markov_head.softcap,
+            )?;
+            rnn = next_rnn;
+            prev = tok_prob.slice(&[0], &[1])?.cast(MlxDType::I32)?;
+            pairs.push(tok_prob);
+        }
+        let refs: Vec<&Array> = pairs.iter().collect();
+        Array::concat(&refs, 0)
     }
 }

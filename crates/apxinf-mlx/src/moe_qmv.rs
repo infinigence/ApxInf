@@ -419,6 +419,287 @@ const PREFILL_MOE_SWIGLU_V4_SOURCE: &str = r#"
     *(device uint2*)(act + size_t(p) * I + j0) = out_p;
 "#;
 
+/// Packed M=4 GPU expert slot planner (single output buffer `[SCAP * 5]` u32):
+/// Each slot `s` holds 5 contiguous u32s: `[expert_id, p0, p1, p2, p3]`, with
+/// `0xFFFFFFFFu` marking unused slots/entries. Passed unsliced to the M=4 slot
+/// QMV kernels so MLX's compiled graph tracks a single direct producer edge.
+const SLOT_PLAN_M4_SOURCE: &str = r#"
+    const uint e = thread_position_in_threadgroup.x;
+    if (e >= E) {
+        return;
+    }
+    threadgroup uint cnt[128];
+    threadgroup uint base_tg[128];
+    threadgroup uint total_tg[1];
+    uint pairs[NPMAX];
+    uint m = 0;
+    for (uint p = 0; p < NP; ++p) {
+        if (idx[p] == e && m < NPMAX) {
+            pairs[m] = p;
+            m += 1u;
+        }
+    }
+    const uint ns = (m + 3u) >> 2;
+    cnt[e] = ns;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (e == 0) {
+        uint off = 0;
+        for (uint i = 0; i < E; ++i) {
+            base_tg[i] = off;
+            off += cnt[i];
+        }
+        total_tg[0] = off;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint base = base_tg[e];
+    for (uint s = 0; s < ns; ++s) {
+        const uint slot = base + s;
+        const uint off5 = slot * 5u;
+        plan[off5 + 0u] = e;
+        const uint pm0 = s * 4u;
+        plan[off5 + 1u] = (pm0 + 0u < m) ? pairs[pm0 + 0u] : 0xFFFFFFFFu;
+        plan[off5 + 2u] = (pm0 + 1u < m) ? pairs[pm0 + 1u] : 0xFFFFFFFFu;
+        plan[off5 + 3u] = (pm0 + 2u < m) ? pairs[pm0 + 2u] : 0xFFFFFFFFu;
+        plan[off5 + 4u] = (pm0 + 3u < m) ? pairs[pm0 + 3u] : 0xFFFFFFFFu;
+    }
+    const uint total = total_tg[0];
+    for (uint s = total + e; s < SCAP; s += E) {
+        const uint off5 = s * 5u;
+        plan[off5 + 0u] = 0xFFFFFFFFu;
+        plan[off5 + 1u] = 0xFFFFFFFFu;
+        plan[off5 + 2u] = 0xFFFFFFFFu;
+        plan[off5 + 3u] = 0xFFFFFFFFu;
+        plan[off5 + 4u] = 0xFFFFFFFFu;
+    }
+"#;
+
+fn slot_m4_lut_header() -> String {
+    const E2M1: [f32; 16] = [
+        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+       -0.0,-0.5,-1.0,-1.5,-2.0,-3.0,-4.0,-6.0,
+    ];
+    let mut s = String::with_capacity(8192);
+    s.push_str(TILE_QMV_HEADER);
+    s.push_str("\nconstant float2 ET_E2M1B[256] = {\n");
+    for b in 0..256usize {
+        let lo = E2M1[b & 15];
+        let hi = E2M1[(b >> 4) & 15];
+        let fmt = |v: f32| {
+            if v == 0.0 && v.is_sign_negative() {
+                "-0.0f".to_string()
+            } else {
+                format!("{v:.1}f")
+            }
+        };
+        s.push_str(&format!("  float2({},{}),", fmt(lo), fmt(hi)));
+        if b % 8 == 7 {
+            s.push('\n');
+        }
+    }
+    s.push_str("};\n");
+    s.push_str("\nconstant float ET_E4M3[256] = {\n");
+    for b in 0..256usize {
+        let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+        let exp = ((b >> 3) & 0x0F) as i32;
+        let man = (b & 0x07) as u32;
+        let v = if (b & 0x7F) == 0x7F {
+            0.0f32
+        } else if exp == 0 {
+            sign * (man as f32) * 2.0f32.powi(-9)
+        } else {
+            sign * (1.0 + (man as f32) / 8.0) * 2.0f32.powi(exp - 7)
+        };
+        if v == 0.0 && v.is_sign_negative() {
+            s.push_str("  -0.0f,");
+        } else {
+            s.push_str(&format!("  {v:.9e}f,"));
+        }
+        if b % 8 == 7 {
+            s.push('\n');
+        }
+    }
+    s.push_str("};\n");
+    s
+}
+
+fn slot_m4_branch_body(c: usize, with_swiglu: bool) -> String {
+    let mut s = String::new();
+    s.push_str(&format!("      thread U result[{c}][2];\n"));
+    for j in 0..c {
+        s.push_str(&format!("      result[{j}][0] = 0; result[{j}][1] = 0;\n"));
+        s.push_str(&format!(
+            "      const device T* xp{j} = x + size_t(XPER == 1 ? (p{j} / TOPK) : p{j}) * IN + simd_lid * VPT;\n"
+        ));
+    }
+    s.push_str("      int k = 0;\n");
+    s.push_str("      constexpr bool ALIGNED = (IN % BLOCK == 0);\n");
+    s.push_str("      const int kend = ALIGNED ? IN : (IN - BLOCK);\n");
+    s.push_str("      for (; k < kend; k += BLOCK) {\n");
+    s.push_str("        for (int row = 0; row < 2; row++) {\n");
+    s.push_str("          auto wl = (const device uint8_t*)(ws + row * INW);\n");
+    s.push_str("          const device auto* sl = sc + row * ING;\n");
+    s.push_str("          U scale_v = (GS == 16) ? ET_E4M3[sl[0]] : et_dequantize_scale<U, GS>(sl[0]);\n");
+    s.push_str("          if constexpr (BITS == 4) {\n");
+    s.push_str("            const device uint32_t* w32 = (const device uint32_t*)wl;\n");
+    s.push_str("            U wv[VPT];\n");
+    s.push_str("            for (int i = 0; i < (VPT / 8); i++) {\n");
+    s.push_str("              const uint32_t pk = w32[i];\n");
+    s.push_str("              const float2 a01 = ET_E2M1B[pk & 255u];\n");
+    s.push_str("              const float2 a23 = ET_E2M1B[(pk >> 8) & 255u];\n");
+    s.push_str("              const float2 a45 = ET_E2M1B[(pk >> 16) & 255u];\n");
+    s.push_str("              const float2 a67 = ET_E2M1B[pk >> 24];\n");
+    s.push_str("              wv[8*i+0] = a01.x; wv[8*i+1] = a01.y; wv[8*i+2] = a23.x; wv[8*i+3] = a23.y;\n");
+    s.push_str("              wv[8*i+4] = a45.x; wv[8*i+5] = a45.y; wv[8*i+6] = a67.x; wv[8*i+7] = a67.y;\n");
+    s.push_str("            }\n");
+    for j in 0..c {
+        s.push_str(&format!(
+            "            {{\n              const device vec<T, 4>* x4 = (const device vec<T, 4>*)xp{j};\n              U acc = 0;\n              for (int i = 0; i < (VPT / 4); i++) {{\n                const vec<T, 4> xv = x4[i];\n                acc += (U(xv.x) * wv[4*i+0] + U(xv.y) * wv[4*i+1] + U(xv.z) * wv[4*i+2] + U(xv.w) * wv[4*i+3]);\n              }}\n              result[{j}][row] += scale_v * acc;\n            }}\n"
+        ));
+    }
+    s.push_str("          } else {\n");
+    s.push_str("            U wv[VPT];\n");
+    s.push_str("            for (int i = 0; i < VPT; i++) wv[i] = ET_E4M3[wl[i]];\n");
+    for j in 0..c {
+        s.push_str(&format!(
+            "            {{\n              U acc = 0;\n              for (int i = 0; i < VPT; i++) acc += U(xp{j}[i]) * wv[i];\n              result[{j}][row] += scale_v * acc;\n            }}\n"
+        ));
+    }
+    s.push_str("          }\n");
+    s.push_str("        }\n");
+    s.push_str("        ws += BLOCK * 4 / PF;\n");
+    s.push_str("        sc += BLOCK / GS;\n");
+    for j in 0..c {
+        s.push_str(&format!("        xp{j} += BLOCK;\n"));
+    }
+    s.push_str("      }\n");
+    s.push_str("      if constexpr (!ALIGNED) {\n");
+    s.push_str("        const int remaining = clamp(IN - k - simd_lid * VPT, 0, VPT);\n");
+    s.push_str("        if (remaining > 0) {\n");
+    s.push_str("          for (int row = 0; row < 2; row++) {\n");
+    s.push_str("            auto wl = (const device uint8_t*)(ws + row * INW);\n");
+    s.push_str("            const device auto* sl = sc + row * ING;\n");
+    s.push_str("            U scale_v = et_dequantize_scale<U, GS>(sl[0]);\n");
+    s.push_str("            if constexpr (BITS == 4) {\n");
+    s.push_str("              const device uint16_t* w16 = (const device uint16_t*)wl;\n");
+    s.push_str("              U wv[VPT];\n");
+    s.push_str("              for (int i = 0; i < (remaining / 4); i++) {\n");
+    s.push_str("                const uint16_t pk = w16[i];\n");
+    s.push_str("                const float2 a01 = ET_E2M1B[pk & 255u];\n");
+    s.push_str("                const float2 a23 = ET_E2M1B[pk >> 8];\n");
+    s.push_str("                wv[4*i+0] = a01.x; wv[4*i+1] = a01.y; wv[4*i+2] = a23.x; wv[4*i+3] = a23.y;\n");
+    s.push_str("              }\n");
+    for j in 0..c {
+        s.push_str(&format!(
+            "              {{\n                U acc = 0;\n                for (int i = 0; i < (remaining / 4); i++) {{\n                  acc += (U(xp{j}[4*i+0]) * wv[4*i+0] + U(xp{j}[4*i+1]) * wv[4*i+1] + U(xp{j}[4*i+2]) * wv[4*i+2] + U(xp{j}[4*i+3]) * wv[4*i+3]);\n                }}\n                result[{j}][row] += scale_v * acc;\n              }}\n"
+        ));
+    }
+    s.push_str("            } else {\n");
+    s.push_str("              U wv[VPT];\n");
+    s.push_str("              for (int i = 0; i < remaining; i++) wv[i] = EtDequantize<8>{}(wl[i]);\n");
+    for j in 0..c {
+        s.push_str(&format!(
+            "              {{\n                U acc = 0;\n                for (int i = 0; i < remaining; i++) acc += U(xp{j}[i]) * wv[i];\n                result[{j}][row] += scale_v * acc;\n              }}\n"
+        ));
+    }
+    s.push_str("            }\n");
+    s.push_str("          }\n");
+    s.push_str("        }\n");
+    s.push_str("      }\n");
+    for j in 0..c {
+        s.push_str(&format!(
+            "      result[{j}][0] = simd_sum(result[{j}][0]);\n      result[{j}][1] = simd_sum(result[{j}][1]);\n"
+        ));
+    }
+    if with_swiglu {
+        s.push_str("      if (simd_lid == 0) {\n");
+        s.push_str("#pragma clang fp contract(off)\n");
+        s.push_str("        const float gc = static_cast<float>(gcap[0]);\n");
+        s.push_str("        const float uc = static_cast<float>(ucap[0]);\n");
+        s.push_str("        const T sb = HAS_S ? static_cast<T>(static_cast<float>(gs[e]) * static_cast<float>(c[0])) : static_cast<T>(1);\n");
+        for j in 0..c {
+            s.push_str(&format!(
+                r#"        {{
+          const T yraw_g = static_cast<T>(result[{j}][0]);
+          const T yraw_u = static_cast<T>(result[{j}][1]);
+          const float g = HAS_S ? static_cast<float>(yraw_g * sb) : static_cast<float>(yraw_g);
+          const float u = HAS_S ? static_cast<float>(yraw_u * sb) : static_cast<float>(yraw_u);
+          const float a0 = g / gc;
+          const float a1 = metal::precise::tanh(a0);
+          const float a2 = a1 * gc;
+          const float sy = 1 / (1 + metal::precise::exp(metal::abs(g)));
+          const float sg = (g < 0) ? sy : 1 - sy;
+          const float a3 = a2 * sg;
+          const float b0 = u / uc;
+          const float b1 = metal::precise::tanh(b0);
+          const float b2 = b1 * uc;
+          const float o = a3 * b2;
+          act[size_t(p{j}) * (OUT / 2) + out_row / 2] = static_cast<T>(o);
+        }}
+"#
+            ));
+        }
+        s.push_str("      }\n");
+    } else {
+        s.push_str("      if (simd_lid == 0) {\n");
+        for j in 0..c {
+            s.push_str(&format!(
+                "        device T* yp{j} = y + size_t(p{j}) * OUT + out_row;\n"
+            ));
+            s.push_str(&format!(
+                "        yp{j}[0] = static_cast<T>(result[{j}][0]);\n        yp{j}[1] = static_cast<T>(result[{j}][1]);\n"
+            ));
+        }
+        s.push_str("      }\n");
+    }
+    s
+}
+
+fn slot_m4_qmv_source(with_swiglu: bool) -> String {
+    format!(
+        r#"
+    constexpr int PACKS = FAST ? 2 : 1;
+    constexpr int PF = 32 / BITS;
+    constexpr int VPT = PF * PACKS;
+    constexpr int BLOCK = VPT * 32;
+    constexpr int SSTEP = GS / VPT;
+    constexpr int INW = IN * 4 / PF;
+    constexpr int ING = IN / GS;
+    constexpr int TILES = OUT / 8;
+    typedef float U;
+
+    const uint3 tid = threadgroup_position_in_grid;
+    const int simd_gid = int(simdgroup_index_in_threadgroup);
+    const int simd_lid = int(thread_index_in_simdgroup);
+    const int slot = int(tid.y) / TILES;
+    const int tile = int(tid.y) % TILES;
+    const uint off5 = uint(slot) * 5u;
+    const uint e = plan[off5 + 0u];
+    if (e == 0xFFFFFFFFu) {{
+      return;
+    }}
+    const uint p0 = plan[off5 + 1u];
+    const uint p1 = plan[off5 + 2u];
+    const uint p2 = plan[off5 + 3u];
+    const uint p3 = plan[off5 + 4u];
+    const int out_row = tile * 8 + simd_gid * 2;
+
+    const device uint8_t* ws = (const device uint8_t*)w
+        + (size_t(e) * OUT + out_row) * INW + simd_lid * PACKS * 4;
+    const device uint8_t* sc = scales + (size_t(e) * OUT + out_row) * ING + simd_lid / SSTEP;
+
+    if (p1 == 0xFFFFFFFFu) {{
+{b1}    }} else if (p2 == 0xFFFFFFFFu) {{
+{b2}    }} else if (p3 == 0xFFFFFFFFu) {{
+{b3}    }} else {{
+{b4}    }}
+"#,
+        b1 = slot_m4_branch_body(1, with_swiglu),
+        b2 = slot_m4_branch_body(2, with_swiglu),
+        b3 = slot_m4_branch_body(3, with_swiglu),
+        b4 = slot_m4_branch_body(4, with_swiglu),
+    )
+}
+
 /// Cached Metal kernels for MoE routing, quantized gather QMV, SwiGLU, and combine.
 pub struct MoeKernels {
     stream: Stream,
@@ -429,6 +710,9 @@ pub struct MoeKernels {
     swiglu_v4: OnceCell<MetalKernel>,
     combine_sorted: OnceCell<MetalKernel>,
     combine_rows: OnceCell<MetalKernel>,
+    slot_plan_m4: OnceCell<MetalKernel>,
+    tile_qmv_slot_m4: OnceCell<MetalKernel>,
+    qmv_swiglu_slot_m4: OnceCell<MetalKernel>,
 }
 
 impl MoeKernels {
@@ -442,7 +726,199 @@ impl MoeKernels {
             swiglu_v4: OnceCell::new(),
             combine_sorted: OnceCell::new(),
             combine_rows: OnceCell::new(),
+            slot_plan_m4: OnceCell::new(),
+            tile_qmv_slot_m4: OnceCell::new(),
+            qmv_swiglu_slot_m4: OnceCell::new(),
         }
+    }
+
+    pub fn slot_m4_capacity(rows: usize, top_k: usize, n_experts: usize) -> usize {
+        let n_pairs = rows * top_k;
+        if n_pairs <= n_experts {
+            n_pairs
+        } else {
+            n_experts + (n_pairs - n_experts) / 4
+        }
+    }
+
+    /// Packed GPU-side M=4 expert slot plan: returns single `[s_cap * 5]` U32
+    /// buffer where slot `s` holds `[e, p0, p1, p2, p3]` (`0xFFFFFFFF` pad).
+    pub fn expert_slot_plan_m4(
+        &self,
+        idx: &Array,
+        rows: usize,
+        top_k: usize,
+        n_experts: usize,
+    ) -> Result<(Array, usize)> {
+        let idx_u32 = if idx.dtype() == MlxDType::U32 {
+            idx.clone()
+        } else {
+            idx.cast(MlxDType::U32)?
+        };
+        let n_pairs = rows * top_k;
+        if n_experts > 128 {
+            return Err(Error::Contract("expert_slot_plan_m4: n_experts > 128"));
+        }
+        let s_cap = Self::slot_m4_capacity(rows, top_k, n_experts);
+        let npmax = rows.max(16).min(n_pairs);
+        let kernel = self.slot_plan_m4.get_or_init(|| {
+            MetalKernel::new(
+                &self.stream,
+                "apx_inkling2_expert_slot_plan_m4",
+                &["idx"],
+                &["plan"],
+                SLOT_PLAN_M4_SOURCE,
+                "",
+            )
+            .expect("expert_slot_plan_m4 kernel creation failed")
+        });
+        let total_u32 = s_cap * 5;
+        let outs = unsafe {
+            kernel.call(
+                std::slice::from_ref(&idx_u32),
+                &[(&[total_u32][..], MlxDType::U32)],
+                [128, 1, 1],
+                [128, 1, 1],
+                &[
+                    ("E", TemplateArg::Int(n_experts as i32)),
+                    ("NP", TemplateArg::Int(n_pairs as i32)),
+                    ("SCAP", TemplateArg::Int(s_cap as i32)),
+                    ("NPMAX", TemplateArg::Int(npmax as i32)),
+                ],
+            )?
+        };
+        Ok((outs.into_iter().next().unwrap(), s_cap))
+    }
+
+    /// M=4 shared-weight w13 + SwiGLU slot QMV. Loads each expert weight tile
+    /// ONCE per slot and processes 1..4 pairs in registers, writing outputs
+    /// directly to pair-major `act[pair, out/2]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gather_qmv_swiglu_slot_m4(
+        &self,
+        x: &Array,
+        weight: &Array,
+        scales: &Array,
+        plan: &Array,
+        s_cap: usize,
+        rows: usize,
+        top_k: usize,
+        bits: i32,
+        group_size: i32,
+        gs: Option<&Array>,
+        c: Option<&Array>,
+        gcap: &Array,
+        ucap: &Array,
+    ) -> Result<Array> {
+        let n_out = weight.shape()[1];
+        let k = weight.shape()[2] * 32 / (bits as usize);
+        let block = 32 * (32 / (bits as usize)) * 2;
+        let fast = n_out % 8 == 0 && k % block == 0;
+        let tiles = n_out / 8;
+        let has_s = gs.is_some();
+        let gcap1 = gcap.reshape(&[1])?;
+        let ucap1 = ucap.reshape(&[1])?;
+        let kernel = self.qmv_swiglu_slot_m4.get_or_init(|| {
+            MetalKernel::new(
+                &self.stream,
+                "apx_inkling2_gather_qmv_tile_swiglu_slot_m4",
+                &["w", "scales", "x", "plan", "gs", "c", "gcap", "ucap"],
+                &["act"],
+                &slot_m4_qmv_source(true),
+                &slot_m4_lut_header(),
+            )
+            .expect("gather_qmv_swiglu_slot_m4 kernel creation failed")
+        });
+        let n_pairs = rows * top_k;
+        let out_shape = [n_pairs, n_out / 2];
+        let out = unsafe {
+            kernel.call(
+                &[
+                    weight.clone(),
+                    scales.clone(),
+                    x.clone(),
+                    plan.clone(),
+                    gs.cloned().unwrap_or_else(|| gcap1.clone()),
+                    c.cloned().unwrap_or_else(|| gcap1.clone()),
+                    gcap1,
+                    ucap1,
+                ],
+                &[(&out_shape[..], x.dtype())],
+                [32, 4 * tiles * s_cap, 1],
+                [32, 4, 1],
+                &[
+                    ("T", TemplateArg::DType(x.dtype())),
+                    ("BITS", TemplateArg::Int(bits)),
+                    ("GS", TemplateArg::Int(group_size)),
+                    ("IN", TemplateArg::Int(k as i32)),
+                    ("OUT", TemplateArg::Int(n_out as i32)),
+                    ("TOPK", TemplateArg::Int(top_k as i32)),
+                    ("XPER", TemplateArg::Int(1)),
+                    ("SCAP", TemplateArg::Int(s_cap as i32)),
+                    ("FAST", TemplateArg::Bool(fast)),
+                    ("HAS_S", TemplateArg::Bool(has_s)),
+                ],
+            )?
+        }
+        .remove(0);
+        Ok(out)
+    }
+
+    /// M=4 shared-weight w2 slot QMV. Reads pair-major `act[pair, K]`, loads
+    /// each expert weight tile ONCE per slot for 1..4 pairs, and writes
+    /// directly to pair-major `[rows, top_k, 1, N]` for `moe_combine_rows`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gather_qmv_slot_m4(
+        &self,
+        x: &Array,
+        weight: &Array,
+        scales: &Array,
+        plan: &Array,
+        s_cap: usize,
+        rows: usize,
+        top_k: usize,
+        bits: i32,
+        group_size: i32,
+    ) -> Result<Array> {
+        let n_out = weight.shape()[1];
+        let k = weight.shape()[2] * 32 / (bits as usize);
+        let block = 32 * (32 / (bits as usize)) * 2;
+        let fast = n_out % 8 == 0 && k % block == 0;
+        let tiles = n_out / 8;
+        let kernel = self.tile_qmv_slot_m4.get_or_init(|| {
+            MetalKernel::new(
+                &self.stream,
+                "apx_inkling2_gather_qmv_tile_slot_m4",
+                &["w", "scales", "x", "plan"],
+                &["y"],
+                &slot_m4_qmv_source(false),
+                &slot_m4_lut_header(),
+            )
+            .expect("gather_qmv_slot_m4 kernel creation failed")
+        });
+        let n_pairs = rows * top_k;
+        let out_shape = [n_pairs, n_out];
+        let out = unsafe {
+            kernel.call(
+                &[weight.clone(), scales.clone(), x.clone(), plan.clone()],
+                &[(&out_shape[..], x.dtype())],
+                [32, 4 * tiles * s_cap, 1],
+                [32, 4, 1],
+                &[
+                    ("T", TemplateArg::DType(x.dtype())),
+                    ("BITS", TemplateArg::Int(bits)),
+                    ("GS", TemplateArg::Int(group_size)),
+                    ("IN", TemplateArg::Int(k as i32)),
+                    ("OUT", TemplateArg::Int(n_out as i32)),
+                    ("TOPK", TemplateArg::Int(top_k as i32)),
+                    ("XPER", TemplateArg::Int(top_k as i32)),
+                    ("SCAP", TemplateArg::Int(s_cap as i32)),
+                    ("FAST", TemplateArg::Bool(fast)),
+                ],
+            )?
+        }
+        .remove(0);
+        out.reshape(&[rows, top_k, 1, n_out])
     }
 
     /// Sigmoid scores, top-k by `score + bias`, renormalized unbiased weights.

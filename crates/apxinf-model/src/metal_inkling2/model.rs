@@ -41,7 +41,7 @@ use std::{
 
 const PREFILL_STEP: usize = 2048;
 const COMPILED_MAX_TOKENS: usize = 16;
-const VERIFY_MAX_ROWS: usize = 8;
+const VERIFY_MAX_ROWS: usize = 16;
 const XATTN_MIN_KEYS: usize = 1024;
 const XATTN_BLOCKS: usize = 128;
 const V_SPLIT_VISITS: usize = 4;
@@ -94,6 +94,7 @@ struct PostKey {
     n_blocks: usize,
     has_messages: bool,
     fused_gate: bool,
+    expert_dedup: u8,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -102,6 +103,18 @@ pub struct MtpCycleStats {
     pub accepted: usize,
     pub total_ms: f64,
     pub screen_fallback: bool,
+    /// Set only under `APXINF_INKLING2_PHASE_TRACE=1`.
+    pub phases: Option<MtpCyclePhases>,
+}
+
+/// Host wall-clock split of one MTP cycle, in ms.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MtpCyclePhases {
+    pub draft_ms: f64,
+    pub build_ms: f64,
+    pub encode_ms: f64,
+    pub verify_ms: f64,
+    pub gap_ms: f64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -137,6 +150,106 @@ fn decode_trace_enabled() -> bool {
     std::env::var_os("APXINF_INKLING2_DECODE_TRACE").is_some_and(|value| value == "1")
 }
 
+fn phase_trace_enabled() -> bool {
+    std::env::var_os("APXINF_INKLING2_PHASE_TRACE").is_some_and(|value| value == "1")
+}
+
+/// Online probability-calibrated adaptive depth controller (`APXINF_INKLING2_ADAPTIVE=1`).
+/// Tracks empirical per-(step, probability-bucket) acceptance rates with exponential decay
+/// and chooses the cost-optimal draft prefix `k` minimizing `cycle_ms / E[accepted + 1]`.
+struct OnlineCal {
+    acc: [[f64; 5]; 3],
+    cnt: [[f64; 5]; 3],
+    ema_tpc: f64,
+    ema_cyc_ms: f64,
+    row_ms: f64,
+}
+
+impl OnlineCal {
+    fn new(row_ms: f64) -> Self {
+        const PRIOR: [f64; 5] = [0.20, 0.50, 0.70, 0.85, 0.97];
+        const W0: f64 = 4.0;
+        let mut acc = [[0.0; 5]; 3];
+        let mut cnt = [[0.0; 5]; 3];
+        for d in 0..3 {
+            for b in 0..5 {
+                acc[d][b] = PRIOR[b] * W0;
+                cnt[d][b] = W0;
+            }
+        }
+        Self {
+            acc,
+            cnt,
+            ema_tpc: 2.5,
+            ema_cyc_ms: 16.0,
+            row_ms,
+        }
+    }
+
+    #[inline]
+    fn bucket(p: f32) -> usize {
+        if p < 0.50 {
+            0
+        } else if p < 0.80 {
+            1
+        } else if p < 0.95 {
+            2
+        } else if p < 0.99 {
+            3
+        } else {
+            4
+        }
+    }
+
+    #[inline]
+    fn prob(&self, step: usize, p: f32) -> f64 {
+        let d = step.min(2);
+        let b = Self::bucket(p);
+        self.acc[d][b] / self.cnt[d][b]
+    }
+
+    fn choose_k(&self, probs: &[f32], max_k: usize, k_min: usize) -> usize {
+        let thr = (self.row_ms * self.ema_tpc / self.ema_cyc_ms.max(1.0)).clamp(0.18, 0.62);
+        let mut pr = 1.0f64;
+        let mut k = 0usize;
+        for (i, &p) in probs.iter().take(max_k).enumerate() {
+            pr *= self.prob(i, p);
+            if pr >= thr {
+                k = i + 1;
+            } else {
+                break;
+            }
+        }
+        k.clamp(k_min.min(max_k), max_k)
+    }
+
+    fn observe(&mut self, probs: &[f32], accepted: usize, cyc_ms: f64) {
+        const DECAY: f64 = 0.97;
+        for (i, &p) in probs.iter().enumerate() {
+            let d = i.min(2);
+            let b = Self::bucket(p);
+            self.acc[d][b] *= DECAY;
+            self.cnt[d][b] *= DECAY;
+            self.cnt[d][b] += 1.0;
+            if i < accepted {
+                self.acc[d][b] += 1.0;
+            } else {
+                break;
+            }
+        }
+        self.ema_tpc = 0.9 * self.ema_tpc + 0.1 * (accepted + 1) as f64;
+        self.ema_cyc_ms = 0.9 * self.ema_cyc_ms + 0.1 * cyc_ms;
+    }
+}
+
+/// Chained next-cycle draft proposals + top-1 probabilities computed on GPU
+/// directly behind the previous verify forward (1 GPU sync per cycle).
+#[derive(Clone, Debug)]
+struct PrefetchedDraft {
+    toks: Vec<i32>,
+    probs: Vec<f32>,
+}
+
 /// Output of `generate_greedy_benchmark` (with MTP cycle and timing statistics).
 #[derive(Clone, Debug)]
 pub struct BenchmarkRun {
@@ -167,6 +280,14 @@ pub struct MetalInkling2 {
     draft_state: Option<DraftState>,
     mtp_enabled: bool,
     mtp_depth: usize,
+    adaptive: bool,
+    adaptive_row_ms: f64,
+    adaptive_kmin: usize,
+    draft_chain_steps: usize,
+    v_split_visits: usize,
+    expert_dedup: u8,
+    phase_trace: bool,
+    phase_encode_ms: f64,
     last_prefill_logits: Option<Array>,
     planned_tokens: Option<usize>,
     planned_max_new: usize,
@@ -547,14 +668,64 @@ fn layer_pre_compiled_body(
                     Some(x3) => x3.clone(),
                     None => Array::concat(&[&xq, xk.as_ref().unwrap(), xv.as_ref().unwrap()], 0)?,
                 };
-                let proj = if let Some(w_bf16) = in_proj.dense_weight() {
-                    if w_bf16.dtype() == MlxDType::BF16 && b == 1 {
-                        let x2 = xs.reshape(&[3 * length, hidden])?;
-                        kernels
+                if let Some(w_bf16) = in_proj.dense_weight() {
+                    if w_bf16.dtype() == MlxDType::BF16
+                        && b == 1
+                        && layer.cuts[0] % 4 == 0
+                        && layer.cuts[1] % 4 == 0
+                        && layer.cuts[2] % 4 == 0
+                    {
+                        let proj = kernels
                             .gemv
-                            .wide_gemv(w_bf16, &x2)?
-                            .reshape(&[3, length, w_bf16.shape()[0]])?
-                    } else if exact && length > 1 {
+                            .multirow_gemv_qkv3(
+                                w_bf16,
+                                &xs,
+                                layer.cuts[0],
+                                layer.cuts[1],
+                                layer.cuts[2],
+                            )?
+                            .reshape(&[1, length, w_bf16.shape()[0]])?;
+                        let mut parts = split_last_axis(&proj, &layer.cuts)?;
+                        let sink = parts.pop().unwrap();
+                        let gate = parts.pop().unwrap();
+                        let r = parts.pop().unwrap();
+                        let v = parts.pop().unwrap();
+                        let k = parts.pop().unwrap();
+                        let q = parts.pop().unwrap();
+                        (q, k, v, r, gate, sink)
+                    } else {
+                        let proj = if w_bf16.dtype() == MlxDType::BF16 && b == 1 {
+                            let x2 = xs.reshape(&[3 * length, hidden])?;
+                            kernels
+                                .gemv
+                                .wide_gemv(w_bf16, &x2)?
+                                .reshape(&[3, length, w_bf16.shape()[0]])?
+                        } else if exact && length > 1 {
+                            let mut cols = Vec::with_capacity(length);
+                            for t in 0..length {
+                                cols.push(in_proj.apply(&xs.slice_axis(1, t, t + 1)?.contiguous()?)?);
+                            }
+                            let refs: Vec<&Array> = cols.iter().collect();
+                            Array::concat(&refs, 1)?
+                        } else {
+                            in_proj.apply(&xs)?
+                        };
+                        let pq = proj.slice_axis(0, 0, b)?;
+                        let pk = proj.slice_axis(0, b, 2 * b)?;
+                        let pv = proj.slice_axis(0, 2 * b, 3 * b)?;
+                        let mut parts = split_last_axis(&pq, &layer.cuts)?;
+                        let sink = parts.pop().unwrap();
+                        let gate = parts.pop().unwrap();
+                        let r = parts.pop().unwrap();
+                        let _v_unused = parts.pop().unwrap();
+                        let _k_unused = parts.pop().unwrap();
+                        let q = parts.pop().unwrap();
+                        let k = pk.slice_axis(2, layer.cuts[0], layer.cuts[1])?;
+                        let v = pv.slice_axis(2, layer.cuts[1], layer.cuts[2])?;
+                        (q, k, v, r, gate, sink)
+                    }
+                } else {
+                    let proj = if exact && length > 1 {
                         let mut cols = Vec::with_capacity(length);
                         for t in 0..length {
                             cols.push(in_proj.apply(&xs.slice_axis(1, t, t + 1)?.contiguous()?)?);
@@ -563,30 +734,21 @@ fn layer_pre_compiled_body(
                         Array::concat(&refs, 1)?
                     } else {
                         in_proj.apply(&xs)?
-                    }
-                } else if exact && length > 1 {
-                    let mut cols = Vec::with_capacity(length);
-                    for t in 0..length {
-                        cols.push(in_proj.apply(&xs.slice_axis(1, t, t + 1)?.contiguous()?)?);
-                    }
-                    let refs: Vec<&Array> = cols.iter().collect();
-                    Array::concat(&refs, 1)?
-                } else {
-                    in_proj.apply(&xs)?
-                };
-                let pq = proj.slice_axis(0, 0, b)?;
-                let pk = proj.slice_axis(0, b, 2 * b)?;
-                let pv = proj.slice_axis(0, 2 * b, 3 * b)?;
-                let mut parts = split_last_axis(&pq, &layer.cuts)?;
-                let sink = parts.pop().unwrap();
-                let gate = parts.pop().unwrap();
-                let r = parts.pop().unwrap();
-                let _v_unused = parts.pop().unwrap();
-                let _k_unused = parts.pop().unwrap();
-                let q = parts.pop().unwrap();
-                let k = pk.slice_axis(2, layer.cuts[0], layer.cuts[1])?;
-                let v = pv.slice_axis(2, layer.cuts[1], layer.cuts[2])?;
-                (q, k, v, r, gate, sink)
+                    };
+                    let pq = proj.slice_axis(0, 0, b)?;
+                    let pk = proj.slice_axis(0, b, 2 * b)?;
+                    let pv = proj.slice_axis(0, 2 * b, 3 * b)?;
+                    let mut parts = split_last_axis(&pq, &layer.cuts)?;
+                    let sink = parts.pop().unwrap();
+                    let gate = parts.pop().unwrap();
+                    let r = parts.pop().unwrap();
+                    let _v_unused = parts.pop().unwrap();
+                    let _k_unused = parts.pop().unwrap();
+                    let q = parts.pop().unwrap();
+                    let k = pk.slice_axis(2, layer.cuts[0], layer.cuts[1])?;
+                    let v = pv.slice_axis(2, layer.cuts[1], layer.cuts[2])?;
+                    (q, k, v, r, gate, sink)
+                }
             };
             let (k, xk_win) = kernels.glue.conv_fused(
                 &k_raw,
@@ -693,7 +855,7 @@ fn layer_pre_compiled_body(
     }
 }
 
-/// Core `_post` for decode (`!exact`, L=1) and exact verify (`exact`, 2<=L<=8), running inside `Compiled`.
+/// Core `_post` for decode (`!exact`, L=1) and exact verify (`exact`, 2<=L<=16), running inside `Compiled`.
 #[allow(clippy::too_many_arguments)]
 fn layer_post_compiled_body(
     layer: &LayerWeights,
@@ -710,6 +872,7 @@ fn layer_post_compiled_body(
     fused_gate: bool,
     lhs13: &Array,
     lhs2: &Array,
+    dedup_gpu: u8,
 ) -> Result<Vec<Array>> {
     let dtype = h.dtype();
     let (b, length, hidden) = (h.shape()[0], h.shape()[1], h.shape()[2]);
@@ -804,7 +967,40 @@ fn layer_post_compiled_body(
     let r2_epi = (dedup || (!exact && length == 1))
         && MoeKernels::dedup_qmv_supported(layer.w13.mode, &layer.w13.weight, layer.w13.bits, &flat);
 
-    let act = if r2_epi {
+    let use_slots = dedup_gpu > 0 && r2_epi && dedup;
+    let plan_m4 = if use_slots {
+        Some(kernels.moe.expert_slot_plan_m4(
+            &inds,
+            length,
+            layer.top_k,
+            layer.router_bias.shape()[0],
+        )?)
+    } else {
+        None
+    };
+
+    let act = if let Some((ref plan, s_cap)) = plan_m4 {
+        let nv13 = layer.w13.mode == QuantMode::Nvfp4;
+        kernels.moe.gather_qmv_swiglu_slot_m4(
+            &flat,
+            &layer.w13.weight,
+            &layer.w13.scales,
+            plan,
+            s_cap,
+            length,
+            layer.top_k,
+            layer.w13.bits,
+            layer.w13.group_size,
+            if nv13 {
+                layer.w13.global_scale.as_ref()
+            } else {
+                None
+            },
+            if nv13 { Some(&consts.nvfp4_inv) } else { None },
+            &consts.gcap,
+            &consts.ucap,
+        )?
+    } else if r2_epi {
         let nv13 = layer.w13.mode == QuantMode::Nvfp4;
         kernels.moe.gather_qmv_swiglu(
             &flat,
@@ -861,7 +1057,21 @@ fn layer_post_compiled_body(
         }
     };
 
-    let z = if dedup {
+    let z = if let Some((ref plan, s_cap)) = plan_m4 {
+        let inter = *act.shape().last().unwrap();
+        let act2 = act.reshape(&[b * length * layer.top_k, inter])?;
+        kernels.moe.gather_qmv_slot_m4(
+            &act2,
+            &layer.w2.weight,
+            &layer.w2.scales,
+            plan,
+            s_cap,
+            length,
+            layer.top_k,
+            layer.w2.bits,
+            layer.w2.group_size,
+        )?
+    } else if dedup {
         let inter = *act.shape().last().unwrap();
         let act2 = act.reshape(&[b * length * layer.top_k, inter])?;
         kernels.moe.gather_qmv_dedup(
@@ -966,15 +1176,44 @@ impl MetalInkling2 {
             .is_some_and(|v| v == "1");
         let mtp_enabled = draft.is_some() && !disable_mtp;
 
-        // Warm screen_argmax Metal pipelines for 2- and 3-row verify shapes at load time.
+        let adaptive = std::env::var_os("APXINF_INKLING2_ADAPTIVE").is_some_and(|v| v == "1");
+        let adaptive_row_ms = std::env::var("APXINF_INKLING2_ADAPTIVE_ROW_MS")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|&v| v > 0.1)
+            .unwrap_or(2.2);
+        let adaptive_kmin = std::env::var("APXINF_INKLING2_ADAPTIVE_KMIN")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(1);
+        let mtp_depth = std::env::var("APXINF_INKLING2_MTP_DEPTH")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(if adaptive { 7 } else { DEFAULT_MTP_DEPTH }, |d| {
+                d.clamp(1, VERIFY_MAX_ROWS - 1)
+            });
+
+        // Warm screen_argmax Metal pipelines for verify shapes at load time.
         if let (Some(screen), Some(w_bf16)) = (&weights.verify_screen, weights.lm_head.dense_weight()) {
             let h_dim = w_bf16.shape()[1];
-            for rows in [2usize, 3usize] {
+            let warm_rows: &[usize] = if adaptive {
+                &[2, 3, 4, 5, 6, 7, 8, 16]
+            } else {
+                &[2, 3]
+            };
+            for &rows in warm_rows {
                 let z = Array::zeros(&stream, &[rows, h_dim], w_bf16.dtype())?;
                 let out = kernels.gemv.screen_argmax(w_bf16, &z, screen)?;
                 out.eval()?;
             }
         }
+
+        let max_draft_depth = draft.as_ref().map_or(DEFAULT_MTP_DEPTH, |d| d.depth);
+        let draft_chain_steps = std::env::var("APXINF_INKLING2_DRAFT_CHAIN_STEPS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .map_or(max_draft_depth, |n| n.min(max_draft_depth));
 
         Ok(Self {
             config,
@@ -992,7 +1231,22 @@ impl MetalInkling2 {
             draft,
             draft_state: None,
             mtp_enabled,
-            mtp_depth: DEFAULT_MTP_DEPTH,
+            mtp_depth,
+            adaptive,
+            adaptive_row_ms,
+            adaptive_kmin,
+            draft_chain_steps,
+            v_split_visits: std::env::var("APXINF_INKLING2_V_SPLIT_VISITS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&n| n >= 1)
+                .unwrap_or(V_SPLIT_VISITS),
+            expert_dedup: std::env::var("APXINF_INKLING2_EXPERT_DEDUP")
+                .ok()
+                .and_then(|v| v.parse::<u8>().ok())
+                .unwrap_or(0),
+            phase_trace: phase_trace_enabled(),
+            phase_encode_ms: 0.0,
             last_prefill_logits: None,
             planned_tokens: None,
             planned_max_new: 0,
@@ -1213,6 +1467,7 @@ impl MetalInkling2 {
             n_blocks: blocks.len(),
             has_messages: messages.is_some(),
             fused_gate,
+            expert_dedup: if exact && length > 1 { self.expert_dedup } else { 0 },
         };
         let mut post_inputs = Vec::with_capacity(10 + blocks.len());
         post_inputs.push(attn_out);
@@ -1237,6 +1492,7 @@ impl MetalInkling2 {
                 let kernels_c = self.kernels.clone();
                 let n_blk = post_key.n_blocks;
                 let has_msg = post_key.has_messages;
+                let dedup_gpu = post_key.expert_dedup;
                 let n_out = if !exact && length == 1 { 7 } else { 3 };
                 let c = Compiled::new(stream, n_out, move |inp| {
                     let out_in = &inp[0];
@@ -1261,6 +1517,7 @@ impl MetalInkling2 {
                         fused_gate,
                         &lhs13,
                         &lhs2,
+                        dedup_gpu,
                     )
                 })?;
                 map.entry(post_key).or_insert(c)
@@ -1915,7 +2172,7 @@ impl MetalInkling2 {
             && length <= VERIFY_MAX_ROWS
             && self.cache.visits[0].kv.is_allocated();
         let split = if use_exact_verify || use_compiled_decode {
-            V_SPLIT_VISITS
+            self.v_split_visits
         } else {
             0
         };
@@ -1998,7 +2255,11 @@ impl MetalInkling2 {
             self.cache.visits[visit] = visit_cache;
             h = res?;
             if split > 0 && visit < last_visit && (visit + 1) % split == 0 {
+                let t_enc = self.phase_trace.then(Instant::now);
                 self.stream().async_eval(&[h.clone()])?;
+                if let Some(t) = t_enc {
+                    self.phase_encode_ms += t.elapsed().as_secs_f64() * 1000.0;
+                }
             }
         }
 
@@ -2130,8 +2391,610 @@ impl MetalInkling2 {
             accepted: a,
             total_ms: t0.elapsed().as_secs_f64() * 1000.0,
             screen_fallback: fell_back,
+            phases: None,
         };
         Ok((emit, bonus, stats))
+    }
+
+    /// Pre-compile `_pre` / `_post` verify envelopes for each row count in
+    /// `rows_list`, eliminating mid-run JIT stalls when adaptive depth changes `L`.
+    pub fn warm_verify_shapes(&mut self, rows_list: &[usize]) -> Result<()> {
+        let stream = self.stream().clone();
+        self.invalidate_cache();
+        self.reset();
+        let prefill_len = XATTN_MIN_KEYS + 32;
+        let max_r = rows_list.iter().copied().max().unwrap_or(2);
+        self.cache
+            .reserve_capacity(&stream, prefill_len + max_r + 16, MlxDType::BF16)?;
+        let dummy_prompt = vec![100u32; prefill_len];
+        let mut i = 0usize;
+        while i < prefill_len {
+            let j = (i + PREFILL_STEP).min(prefill_len);
+            let chunk = Array::from_u32(&stream, &[1, j - i], &dummy_prompt[i..j])?;
+            let _ = self.forward_backbone(&chunk, &[], false)?;
+            let state = self.cache.state_arrays();
+            stream.eval(&state)?;
+            i = j;
+        }
+        let tap_ids = self
+            .draft
+            .as_ref()
+            .map(|d| d.target_layer_ids.clone())
+            .unwrap_or_default();
+        for &r in rows_list {
+            if r < 2 || r > VERIFY_MAX_ROWS {
+                continue;
+            }
+            let toks = vec![100u32; r];
+            let arr = Array::from_u32(&stream, &[1, r], &toks)?;
+            let (h, _) = self.forward_backbone(&arr, &tap_ids, true)?;
+            h.eval()?;
+            let _ = self.cache.mtp_partial_rollback(0, r - 1)?;
+        }
+        self.invalidate_cache();
+        self.reset();
+        Ok(())
+    }
+
+    /// Component-level GPU timing breakdown of a 48-visit exact-verify cycle
+    /// (backbone total, MoE w13+w2 isolated, screen_argmax, and chained draft).
+    pub fn profile_verify_breakdown(&mut self, ctx: usize, rows_list: &[usize]) -> Result<()> {
+        let stream = self.stream().clone();
+        self.invalidate_cache();
+        self.reset();
+        let max_r = rows_list.iter().copied().max().unwrap_or(8);
+        self.cache
+            .reserve_capacity(&stream, ctx + max_r + 64, MlxDType::BF16)?;
+        let dummy: Vec<u32> = (0..ctx).map(|i| 100 + (i as u32 % 5000)).collect();
+        let tap_ids = self
+            .draft
+            .as_ref()
+            .map(|d| d.target_layer_ids.clone())
+            .unwrap_or_default();
+        if let Some(d) = &self.draft {
+            let kf = ctx.saturating_sub(d.ring_slots);
+            self.draft_state = Some(d.new_state(&stream, kf)?);
+        }
+        let keep_from = self
+            .draft
+            .as_ref()
+            .map_or(ctx, |d| ctx.saturating_sub(d.ring_slots));
+        let mut i = 0usize;
+        while i < ctx {
+            let j = (i + PREFILL_STEP).min(ctx);
+            let chunk = Array::from_u32(&stream, &[1, j - i], &dummy[i..j])?;
+            if j > keep_from && !tap_ids.is_empty() {
+                let (_, taps) = self.forward_backbone(&chunk, &tap_ids, false)?;
+                let rows = Self::tap_rows(&taps, keep_from.saturating_sub(i))?;
+                let mut to_eval = self.cache.state_arrays();
+                to_eval.push(rows.clone());
+                stream.eval(&to_eval)?;
+                self.draft
+                    .as_ref()
+                    .unwrap()
+                    .queue(self.draft_state.as_mut().unwrap(), rows)?;
+            } else {
+                let _ = self.forward_backbone(&chunk, &[], false)?;
+                let state = self.cache.state_arrays();
+                stream.eval(&state)?;
+            }
+            i = j;
+        }
+        println!(
+            "--- Verify Breakdown @ ctx={ctx} (DEDUP={}) ---",
+            self.expert_dedup
+        );
+        let h_dim = self.config.text_config.hidden_size;
+        for &r in rows_list {
+            let toks = vec![200u32; r];
+            let arr = Array::from_u32(&stream, &[1, r], &toks)?;
+            let mut last_h = None;
+            let mut last_rows = None;
+            for _ in 0..2 {
+                let (h, taps) = self.forward_backbone(&arr, &tap_ids, true)?;
+                let rows = Self::tap_rows(&taps, 0)?;
+                stream.eval(&[h.clone(), rows.clone()])?;
+                let _ = self.cache.mtp_partial_rollback(0, r - 1)?;
+                last_h = Some(h);
+                last_rows = Some(rows);
+            }
+            let iters = 5usize;
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let (h, taps) = self.forward_backbone(&arr, &tap_ids, true)?;
+                let rows = Self::tap_rows(&taps, 0)?;
+                stream.eval(&[h, rows])?;
+                let _ = self.cache.mtp_partial_rollback(0, r - 1)?;
+            }
+            let backbone_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+            let h2 = last_h.as_ref().unwrap().reshape(&[r, h_dim])?;
+            h2.eval()?;
+            let screen_ms = if let (Some(sc), Some(wb)) = (
+                &self.weights.verify_screen,
+                self.weights.lm_head.dense_weight(),
+            ) {
+                let out = self.kernels.gemv.screen_argmax(wb, &h2, sc)?;
+                out.eval()?;
+                let ts = Instant::now();
+                for _ in 0..iters {
+                    let out = self.kernels.gemv.screen_argmax(wb, &h2, sc)?;
+                    out.eval()?;
+                }
+                ts.elapsed().as_secs_f64() * 1000.0 / iters as f64
+            } else {
+                0.0
+            };
+
+            let xm = Array::random_normal(
+                &[r, h_dim],
+                MlxDType::F32,
+                &Array::random_key(&stream, 42)?,
+            )?
+            .cast(MlxDType::BF16)?;
+            xm.eval()?;
+            let mut layer_routed = Vec::with_capacity(self.schedule.len());
+            for &(lidx, _) in &self.schedule {
+                let layer = &self.weights.layers[lidx];
+                let rl = if let Some(rw16) = &layer.router_weight_bf16 {
+                    self.kernels.gemv.multirow_gemv_router16(rw16, &xm)?
+                } else {
+                    self.kernels
+                        .gemv
+                        .multirow_gemv(&layer.router_weight, &xm, true)?
+                };
+                let (inds, wts) = self.kernels.moe.route_topk(
+                    &rl,
+                    &layer.router_bias,
+                    layer.top_k,
+                    layer.route_scale,
+                )?;
+                stream.eval(&[inds.clone(), wts.clone()])?;
+                layer_routed.push((lidx, inds, wts));
+            }
+            let run_moe_48 = |dedup_mode: u8| -> Result<f64> {
+                let one_pass = || -> Result<()> {
+                    let mut outs = Vec::with_capacity(layer_routed.len());
+                    for (lidx, inds, wts) in &layer_routed {
+                        let layer = &self.weights.layers[*lidx];
+                        let nv13 = layer.w13.mode == QuantMode::Nvfp4;
+                        let nv2 = layer.w2.mode == QuantMode::Nvfp4;
+                        let (gs13, c13) = if nv13 {
+                            (
+                                layer.w13.global_scale.as_ref(),
+                                Some(&self.consts.nvfp4_inv),
+                            )
+                        } else {
+                            (None, None)
+                        };
+                        let (gs2, c2) = if nv2 {
+                            (layer.w2.global_scale.as_ref(), Some(&self.consts.nvfp4_inv))
+                        } else {
+                            (None, None)
+                        };
+                        let z = if dedup_mode == 1 {
+                            let (plan, s_cap) = self.kernels.moe.expert_slot_plan_m4(
+                                inds,
+                                r,
+                                layer.top_k,
+                                layer.router_bias.shape()[0],
+                            )?;
+                            let act = self.kernels.moe.gather_qmv_swiglu_slot_m4(
+                                &xm,
+                                &layer.w13.weight,
+                                &layer.w13.scales,
+                                &plan,
+                                s_cap,
+                                r,
+                                layer.top_k,
+                                layer.w13.bits,
+                                layer.w13.group_size,
+                                gs13,
+                                c13,
+                                &self.consts.gcap,
+                                &self.consts.ucap,
+                            )?;
+                            let inter = *act.shape().last().unwrap();
+                            let act2 = act.reshape(&[r * layer.top_k, inter])?;
+                            self.kernels.moe.gather_qmv_slot_m4(
+                                &act2,
+                                &layer.w2.weight,
+                                &layer.w2.scales,
+                                &plan,
+                                s_cap,
+                                r,
+                                layer.top_k,
+                                layer.w2.bits,
+                                layer.w2.group_size,
+                            )?
+                        } else {
+                            let act = self.kernels.moe.gather_qmv_swiglu(
+                                &xm,
+                                &layer.w13.weight,
+                                &layer.w13.scales,
+                                inds,
+                                layer.w13.bits,
+                                layer.w13.group_size,
+                                gs13,
+                                c13,
+                                &self.consts.gcap,
+                                &self.consts.ucap,
+                            )?;
+                            let inter = *act.shape().last().unwrap();
+                            let act2 = act.reshape(&[r * layer.top_k, inter])?;
+                            self.kernels.moe.gather_qmv_dedup(
+                                &act2,
+                                &layer.w2.weight,
+                                &layer.w2.scales,
+                                inds,
+                                layer.w2.bits,
+                                layer.w2.group_size,
+                                true,
+                            )?
+                        };
+                        let out = self.kernels.moe.moe_combine_rows(&z, wts, inds, gs2, c2)?;
+                        outs.push(out);
+                    }
+                    stream.eval(&outs)?;
+                    Ok(())
+                };
+                one_pass()?;
+                let tm = Instant::now();
+                for _ in 0..iters {
+                    one_pass()?;
+                }
+                Ok(tm.elapsed().as_secs_f64() * 1000.0 / iters as f64)
+            };
+            let moe0_ms = run_moe_48(0)?;
+            let moe1_ms = run_moe_48(1)?;
+
+            let draft_ms = if let (Some(d), Some(ds), Some(vrows)) =
+                (&self.draft, &mut self.draft_state, &last_rows)
+            {
+                let t_arr = Array::from_i32(&stream, &[r], &vec![200i32; r])?;
+                let a_arr = Array::from_i32(&stream, &[1], &[0i32])?;
+                let tp = d.propose_chained(
+                    ds,
+                    vrows,
+                    &t_arr,
+                    &a_arr,
+                    self.draft_chain_steps,
+                    &self.weights,
+                    &self.kernels.gemv,
+                )?;
+                let mut ev = vec![tp];
+                ev.extend(ds.keys.iter().cloned());
+                ev.extend(ds.values.iter().cloned());
+                ev.push(ds.pos.clone());
+                stream.eval(&ev)?;
+                ds.fed += 1;
+                let td = Instant::now();
+                for _ in 0..iters {
+                    let tp = d.propose_chained(
+                        ds,
+                        vrows,
+                        &t_arr,
+                        &a_arr,
+                        self.draft_chain_steps,
+                        &self.weights,
+                        &self.kernels.gemv,
+                    )?;
+                    let mut ev = vec![tp];
+                    ev.extend(ds.keys.iter().cloned());
+                    ev.extend(ds.values.iter().cloned());
+                    ev.push(ds.pos.clone());
+                    stream.eval(&ev)?;
+                    ds.fed += 1;
+                }
+                td.elapsed().as_secs_f64() * 1000.0 / iters as f64
+            } else {
+                0.0
+            };
+
+            println!(
+                "L={r:2}: backbone={backbone_ms:6.2}ms | moe_d0={moe0_ms:5.2}ms moe_d1={moe1_ms:5.2}ms | screen={screen_ms:4.2}ms | draft(s={})={draft_ms:4.2}ms | non_moe_bb={:5.2}ms",
+                self.draft_chain_steps,
+                backbone_ms - if self.expert_dedup > 0 { moe1_ms } else { moe0_ms },
+            );
+        }
+        self.invalidate_cache();
+        self.reset();
+        Ok(())
+    }
+
+    /// Adaptive MTP cycle with GPU-chained next-cycle draft (1 sync/cycle).
+    /// Consumes `prefetched` if already computed behind the prior verify pass,
+    /// selects the cost-optimal prefix `k` via `OnlineCal`, verifies `k + 1`
+    /// rows, and chains the next cycle's draft directly behind verify on GPU.
+    fn run_adaptive_mtp_cycle(
+        &mut self,
+        anchor: u32,
+        max_k: usize,
+        cal: &mut OnlineCal,
+        prefetched: &mut Option<PrefetchedDraft>,
+        chain_next_steps: usize,
+    ) -> Result<(Vec<u32>, u32, MtpCycleStats)> {
+        let t0 = Instant::now();
+        let mark = |on: bool| on.then(Instant::now);
+        let stream = self.stream().clone();
+        let anchor_arr = Array::from_i32(&stream, &[1], &[anchor as i32])?;
+        let tap_ids = self
+            .draft
+            .as_ref()
+            .ok_or(Error::Contract("MTP draft not loaded"))?
+            .target_layer_ids
+            .clone();
+
+        let (toks, probs) = if let Some(pf) = prefetched.take() {
+            (pf.toks, pf.probs)
+        } else {
+            let tok_probs = {
+                let draft = self.draft.as_ref().unwrap();
+                let dstate = self
+                    .draft_state
+                    .as_mut()
+                    .ok_or(Error::Contract("MTP draft state not initialized"))?;
+                draft.propose_with_probs(
+                    dstate,
+                    &anchor_arr,
+                    max_k,
+                    &self.weights,
+                    &self.kernels.gemv,
+                )?
+            };
+            let raw = tok_probs.to_u32_vec()?;
+            let mut toks = Vec::with_capacity(max_k);
+            let mut probs = Vec::with_capacity(max_k);
+            for i in 0..max_k {
+                toks.push(raw[2 * i] as i32);
+                probs.push(f32::from_bits(raw[2 * i + 1]));
+            }
+            (toks, probs)
+        };
+        let t_draft = mark(self.phase_trace);
+        let avail = toks.len().min(max_k);
+        let k = cal.choose_k(&probs[..avail], avail, self.adaptive_kmin);
+        let props = Array::from_i32(&stream, &[k], &toks[..k])?;
+        self.phase_encode_ms = 0.0;
+        let (emit, bonus, cstats, next_pf) = self.verify_proposals_chained(
+            t0,
+            t_draft,
+            &anchor_arr,
+            props,
+            k,
+            &tap_ids,
+            chain_next_steps,
+        )?;
+        *prefetched = next_pf;
+        cal.observe(&probs[..k], cstats.accepted, cstats.total_ms);
+        Ok((emit, bonus, cstats))
+    }
+
+    /// Verify forward with GPU-chained next-cycle draft (`chain_next_steps > 0`)
+    /// so verify + next draft execute back-to-back on GPU with a single host sync.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_proposals_chained(
+        &mut self,
+        t0: Instant,
+        t_draft: Option<Instant>,
+        anchor_arr: &Array,
+        props: Array,
+        k: usize,
+        tap_ids: &[usize],
+        chain_next_steps: usize,
+    ) -> Result<(Vec<u32>, u32, MtpCycleStats, Option<PrefetchedDraft>)> {
+        let mark = |on: bool| on.then(Instant::now);
+        let stream = self.stream().clone();
+        let verify_in = Array::concat(&[anchor_arr, &props], 0)?.reshape(&[1, k + 1])?;
+        let (hidden, taps) = self.forward_backbone(&verify_in, tap_ids, true)?;
+        let rows = Self::tap_rows(&taps, 0)?;
+
+        let use_screen = self.weights.verify_screen.is_some()
+            && self.weights.lm_head.is_dense_bf16()
+            && hidden.shape()[1] <= VERIFY_MAX_ROWS;
+        let target_arr = if use_screen {
+            let screen = self.weights.verify_screen.as_ref().unwrap();
+            let w_bf16 = self.weights.lm_head.dense_weight().unwrap();
+            let h2 = hidden.reshape(&[k + 1, hidden.shape()[2]])?;
+            self.kernels.gemv.screen_argmax(w_bf16, &h2, screen)?
+        } else {
+            let logits = self.logits_from_hidden(&hidden, true)?;
+            logits
+                .reshape(&[k + 1, logits.shape()[2]])?
+                .argmax(-1)?
+                .cast(MlxDType::I32)?
+        };
+
+        let do_chain = chain_next_steps > 0 && self.draft.is_some() && self.draft_state.is_some();
+        if !do_chain {
+            let t_enc = mark(self.phase_trace);
+            stream.async_eval(&[target_arr.clone(), props.clone(), rows.clone()])?;
+            let t_build = mark(self.phase_trace);
+            if let (Some(e), Some(b)) = (t_enc, t_build) {
+                self.phase_encode_ms += (b - e).as_secs_f64() * 1000.0;
+            }
+            let mut tl = target_arr.to_i32_vec()?;
+            let pl = props.to_i32_vec()?;
+            let fell_back = tl.iter().any(|&t| t < 0);
+            if fell_back {
+                let logits = self.logits_from_hidden(&hidden, true)?;
+                let full = logits
+                    .reshape(&[k + 1, logits.shape()[2]])?
+                    .argmax(-1)?
+                    .cast(MlxDType::I32)?;
+                tl = full.to_i32_vec()?;
+            }
+            let t_verify = mark(self.phase_trace);
+            let mut a = 0usize;
+            while a < k && pl[a] == tl[a] {
+                a += 1;
+            }
+            let mut emit = Vec::with_capacity(a + 1);
+            for &tok in &pl[..a] {
+                emit.push(tok as u32);
+            }
+            let bonus = tl[a] as u32;
+            emit.push(bonus);
+            if !self.cache.mtp_partial_rollback(a, k)? {
+                return Err(Error::Other("MTP verify rollback found no conv windows".into()));
+            }
+            if let (Some(draft), Some(dstate)) = (&self.draft, &mut self.draft_state) {
+                let kept_rows = rows.slice_axis(1, 0, a + 1)?;
+                draft.queue(dstate, kept_rows)?;
+            }
+            let t_end = Instant::now();
+            let phases = match (t_draft, t_build, t_verify) {
+                (Some(d), Some(b), Some(v)) => {
+                    let ms = |from: Instant, to: Instant| (to - from).as_secs_f64() * 1000.0;
+                    Some(MtpCyclePhases {
+                        draft_ms: ms(t0, d),
+                        build_ms: ms(d, b),
+                        encode_ms: self.phase_encode_ms,
+                        verify_ms: ms(b, v),
+                        gap_ms: ms(v, t_end),
+                    })
+                }
+                _ => None,
+            };
+            let stats = MtpCycleStats {
+                k,
+                accepted: a,
+                total_ms: (t_end - t0).as_secs_f64() * 1000.0,
+                screen_fallback: fell_back,
+                phases,
+            };
+            return Ok((emit, bonus, stats, None));
+        }
+
+        // Chain next-cycle DSpark draft directly behind verify on GPU.
+        let a_arr = self.kernels.gemv.accept_len(&target_arr, &props, k)?;
+        let need_backup = {
+            let ds = self.draft_state.as_ref().unwrap();
+            let bs = self.draft.as_ref().unwrap().block_size;
+            ds.pending_len > 0 || (k + 1) > bs
+        };
+        let (old_fed, old_pending_len, backup) = {
+            let ds = self.draft_state.as_ref().unwrap();
+            let b = if need_backup {
+                Some((
+                    ds.keys.clone(),
+                    ds.values.clone(),
+                    ds.pos.clone(),
+                    ds.pending.clone(),
+                    ds.f_rnn.clone(),
+                ))
+            } else {
+                None
+            };
+            (ds.fed, ds.pending_len, b)
+        };
+        let next_tp = {
+            let draft = self.draft.as_ref().unwrap();
+            let dstate = self.draft_state.as_mut().unwrap();
+            draft.propose_chained(
+                dstate,
+                &rows,
+                &target_arr,
+                &a_arr,
+                chain_next_steps,
+                &self.weights,
+                &self.kernels.gemv,
+            )?
+        };
+
+        let t_enc = mark(self.phase_trace);
+        let mut pending_eval = vec![target_arr.clone(), props.clone(), next_tp.clone()];
+        {
+            let ds = self.draft_state.as_ref().unwrap();
+            pending_eval.extend(ds.keys.iter().cloned());
+            pending_eval.extend(ds.values.iter().cloned());
+            pending_eval.push(ds.pos.clone());
+        }
+        stream.async_eval(&pending_eval)?;
+        let t_build = mark(self.phase_trace);
+        if let (Some(e), Some(b)) = (t_enc, t_build) {
+            self.phase_encode_ms += (b - e).as_secs_f64() * 1000.0;
+        }
+
+        // Single GPU->CPU sync returns both verified tokens and next-cycle draft.
+        let mut tl = target_arr.to_i32_vec()?;
+        let pl = props.to_i32_vec()?;
+        let next_raw = next_tp.to_u32_vec()?;
+        let fell_back = tl.iter().any(|&t| t < 0);
+        if fell_back {
+            let logits = self.logits_from_hidden(&hidden, true)?;
+            let full = logits
+                .reshape(&[k + 1, logits.shape()[2]])?
+                .argmax(-1)?
+                .cast(MlxDType::I32)?;
+            tl = full.to_i32_vec()?;
+        }
+        let t_verify = mark(self.phase_trace);
+
+        let mut a = 0usize;
+        while a < k && pl[a] == tl[a] {
+            a += 1;
+        }
+        let mut emit = Vec::with_capacity(a + 1);
+        for &tok in &pl[..a] {
+            emit.push(tok as u32);
+        }
+        let bonus = tl[a] as u32;
+        emit.push(bonus);
+
+        if !self.cache.mtp_partial_rollback(a, k)? {
+            return Err(Error::Other("MTP verify rollback found no conv windows".into()));
+        }
+
+        let prefetched = if fell_back {
+            let ds = self.draft_state.as_mut().unwrap();
+            if let Some((ok, ov, op, opend, ofr)) = backup {
+                ds.keys = ok;
+                ds.values = ov;
+                ds.pos = op;
+                ds.pending = opend;
+                ds.f_rnn = ofr;
+            }
+            ds.fed = old_fed;
+            ds.pending_len = old_pending_len;
+            let kept_rows = rows.slice_axis(1, 0, a + 1)?;
+            self.draft.as_ref().unwrap().queue(ds, kept_rows)?;
+            None
+        } else {
+            let ds = self.draft_state.as_mut().unwrap();
+            ds.fed = old_fed + old_pending_len + a + 1;
+            let n_steps = next_raw.len() / 2;
+            let mut toks = Vec::with_capacity(n_steps);
+            let mut probs = Vec::with_capacity(n_steps);
+            for i in 0..n_steps {
+                toks.push(next_raw[2 * i] as i32);
+                probs.push(f32::from_bits(next_raw[2 * i + 1]));
+            }
+            Some(PrefetchedDraft { toks, probs })
+        };
+
+        let t_end = Instant::now();
+        let phases = match (t_draft, t_build, t_verify) {
+            (Some(d), Some(b), Some(v)) => {
+                let ms = |from: Instant, to: Instant| (to - from).as_secs_f64() * 1000.0;
+                Some(MtpCyclePhases {
+                    draft_ms: ms(t0, d),
+                    build_ms: ms(d, b),
+                    encode_ms: self.phase_encode_ms,
+                    verify_ms: ms(b, v),
+                    gap_ms: ms(v, t_end),
+                })
+            }
+            _ => None,
+        };
+        let stats = MtpCycleStats {
+            k,
+            accepted: a,
+            total_ms: (t_end - t0).as_secs_f64() * 1000.0,
+            screen_fallback: fell_back,
+            phases,
+        };
+        Ok((emit, bonus, stats, prefetched))
     }
 
     /// Prefill `token_ids` and return `(last_logits [1, V] F32, requested_taps)`.
@@ -2271,6 +3134,8 @@ impl MetalInkling2 {
                 cycles: Vec::new(),
                 screen_fallbacks: 0,
             };
+            let mut cal = OnlineCal::new(self.adaptive_row_ms);
+            let mut prefetched: Option<PrefetchedDraft> = None;
             while out.len() < max_new_tokens {
                 let k = depth.min(max_new_tokens - out.len() - 1);
                 if k == 0 {
@@ -2281,7 +3146,18 @@ impl MetalInkling2 {
                     out.push(next_tok);
                     break;
                 }
-                let (emit, bonus, cstats) = self.run_mtp_cycle(anchor, k)?;
+                let (emit, bonus, cstats) = if self.adaptive {
+                    let chain_steps = self.draft_chain_steps.min(depth);
+                    self.run_adaptive_mtp_cycle(
+                        anchor,
+                        k,
+                        &mut cal,
+                        &mut prefetched,
+                        chain_steps,
+                    )?
+                } else {
+                    self.run_mtp_cycle(anchor, k)?
+                };
                 if cstats.screen_fallback {
                     stats.screen_fallbacks += 1;
                 }
@@ -2472,6 +3348,8 @@ struct Inkling2MtpSequence<'a> {
     emitted: usize,
     max_new: usize,
     stats: MtpStats,
+    cal: OnlineCal,
+    prefetched: Option<PrefetchedDraft>,
     failed: bool,
     finished: bool,
 }
@@ -2487,6 +3365,7 @@ impl<'a> Inkling2MtpSequence<'a> {
             .reshape(&[first_logits.shape()[first_logits.shape().len() - 1]])?
             .argmax(0)?;
         model.stream().async_eval(&[first_argmax.clone()])?;
+        let cal = OnlineCal::new(model.adaptive_row_ms);
         Ok(Self {
             model,
             first_pending: Some(first_argmax),
@@ -2499,6 +3378,8 @@ impl<'a> Inkling2MtpSequence<'a> {
                 cycles: Vec::new(),
                 screen_fallbacks: 0,
             },
+            cal,
+            prefetched: None,
             failed: false,
             finished: false,
         })
@@ -2544,7 +3425,18 @@ impl<'a> Inkling2MtpSequence<'a> {
                 logprob: None,
             });
         }
-        let (emit, bonus, cstats) = self.model.run_mtp_cycle(anchor, k)?;
+        let (emit, bonus, cstats) = if self.model.adaptive {
+            let chain_steps = self.model.draft_chain_steps.min(self.stats.depth);
+            self.model.run_adaptive_mtp_cycle(
+                anchor,
+                k,
+                &mut self.cal,
+                &mut self.prefetched,
+                chain_steps,
+            )?
+        } else {
+            self.model.run_mtp_cycle(anchor, k)?
+        };
         if cstats.screen_fallback {
             self.stats.screen_fallbacks += 1;
         }
