@@ -4,7 +4,7 @@
 use crate::{Array, MlxDType, Stream};
 use apxinf_core::{
     Backend, DType, Device, Error, Graph, KvCache, NextTokenLogits, NormalGenerator, Result,
-    SamplingBackend, Shape, Storage, Tensor, TokenPenalties, TokenSample, TokenSampler,
+    RngKey, SamplingBackend, Shape, Storage, Tensor, TokenPenalties, TokenSample, TokenSampler,
     TokenSamplingInit, TokenSamplingParams, TokenSamplingSpec, TokenSelection,
 };
 use std::{any::Any, rc::Rc};
@@ -474,6 +474,7 @@ impl SamplingBackend for MlxBackend {
             spec,
             remaining: None,
             params: TokenSamplingParams::greedy(),
+            rng: RngKey::default(),
             key: None,
         }))
     }
@@ -486,6 +487,7 @@ struct Greedy {
     spec: TokenSamplingSpec,
     remaining: Option<usize>,
     params: TokenSamplingParams,
+    rng: RngKey,
     /// MLX PRNG key state; `None` for pure greedy (no draws).
     key: Option<Array>,
 }
@@ -493,11 +495,15 @@ impl TokenSampler for Greedy {
     fn spec(&self) -> TokenSamplingSpec {
         self.spec
     }
+    fn rng_key(&self) -> Option<RngKey> {
+        Some(self.rng)
+    }
     fn begin(&mut self, init: TokenSamplingInit<'_>) -> Result<()> {
         self.remaining = None;
         self.key = None;
         init.params.validate(self.spec.vocab_size)?;
         self.params = init.params.clone();
+        self.rng = init.rng;
         let needs_rng = matches!(init.params.selection, TokenSelection::Random { .. });
         if init.params.return_logprob {
             return Err(Error::UnsupportedOp("MLX sampler does not return logprobs"));

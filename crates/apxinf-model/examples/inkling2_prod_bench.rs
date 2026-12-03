@@ -29,7 +29,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let prompts_path = PathBuf::from(
         args.get(1)
-            .expect("usage: inkling2_prod_bench <prod_prompts.json> [mtp_on=1|0] [--profile]"),
+            .expect("usage: inkling2_prod_bench <prod_prompts.json> [mtp_on=1|0] [--profile|--sample-test]"),
     );
     let use_mtp = args.get(2).map(|s| s != "0").unwrap_or(true);
     let model_dir = PathBuf::from(
@@ -46,7 +46,7 @@ fn main() {
     let mut model =
         MetalInkling2::load(&model_dir, Device::Metal(0), backend, None).expect("load model");
     println!(
-        "Loaded apxinf MetalInkling2 in {:.2}s | mtp={} | ADAPTIVE={} | DEPTH={} | NGRAM={} | HEAD_BITS={} | DEDUP={}",
+        "Loaded apxinf MetalInkling2 in {:.2}s | mtp={} | ADAPTIVE={} | DEPTH={} | NGRAM={} | HEAD_BITS={} | DEDUP={} | DENSE_QUANT={}",
         t_load.elapsed().as_secs_f64(),
         use_mtp,
         std::env::var("APXINF_INKLING2_ADAPTIVE").unwrap_or_else(|_| "default(1)".into()),
@@ -54,7 +54,100 @@ fn main() {
         std::env::var("APXINF_INKLING2_NGRAM").unwrap_or_else(|_| "default(7)".into()),
         std::env::var("APXINF_INKLING2_DRAFT_HEAD_BITS").unwrap_or_else(|_| "default(8)".into()),
         std::env::var("APXINF_INKLING2_EXPERT_DEDUP").unwrap_or_else(|_| "default(1,L>=6)".into()),
+        std::env::var("APXINF_INKLING2_DENSE_QUANT").unwrap_or_else(|_| "bf16".into()),
     );
+
+    if args.iter().any(|a| a == "--sample-test") {
+        let exact_prompt = &cases[0].prompt_ids[..cases[0].prompt_ids.len().min(512)];
+        let tw = Instant::now();
+        model
+            .warm_verify_shapes(&[2, 3, 4, 5, 6, 7, 8])
+            .expect("warm_verify_shapes");
+        println!("Warmed verify shapes [2..8] in {:.2}s", tw.elapsed().as_secs_f64());
+        let configs: &[(&str, f32, Option<usize>, f32, u64)] = &[
+            ("T=0.7_pure", 0.7, None, 1.0, 0x1234_5678_9abc_def0),
+            ("T=0.7_p0.95", 0.7, None, 0.95, 0xdead_beef_cafe_babe),
+            ("T=1.0_k40_p0.95", 1.0, Some(40), 0.95, 0x0bad_f00d_1337_4242),
+        ];
+        println!(
+            "=== Exact Speculative Sampling Parity (MTP-on vs MTP-off, 64 tok @ ctx={}) ===",
+            exact_prompt.len()
+        );
+        for &(name, temp, top_k, top_p, seed) in configs {
+            let ref_run = model
+                .generate_sampled_benchmark(exact_prompt, 64, temp, top_k, top_p, seed, false)
+                .expect("sampled ref");
+            let mtp_run = model
+                .generate_sampled_benchmark(exact_prompt, 64, temp, top_k, top_p, seed, true)
+                .expect("sampled mtp");
+            let exact = ref_run.tokens == mtp_run.tokens;
+            let first_diff = ref_run
+                .tokens
+                .iter()
+                .zip(&mtp_run.tokens)
+                .position(|(a, b)| a != b);
+            let tpc = mtp_run
+                .mtp
+                .as_ref()
+                .and_then(|m| m.tokens_per_cycle())
+                .unwrap_or(1.0);
+            let diff_detail = first_diff
+                .map(|d| format!("pos={d} ref={} mtp={}", ref_run.tokens[d], mtp_run.tokens[d]))
+                .unwrap_or_else(|| "none".into());
+            println!(
+                "  {:16} exact={} diff={} ref_tpot={:.3}ms ({:.1} tok/s) mtp_tpot={:.3}ms ({:.1} tok/s) tpc={:.3} fnv={}",
+                name,
+                exact,
+                diff_detail,
+                ref_run.tpot_ms,
+                1000.0 / ref_run.tpot_ms.max(1e-6),
+                mtp_run.tpot_ms,
+                1000.0 / mtp_run.tpot_ms.max(1e-6),
+                tpc,
+                fnv1a_hex(&mtp_run.tokens),
+            );
+        }
+        println!("=== OpenCode 7.3k ctx Sampling Throughput (256 tok) ===");
+        let c = &cases[0];
+        for &(name, temp, top_k, top_p, seed) in &[
+            ("T=0.7_pure", 0.7f32, None, 1.0f32, 42u64),
+            ("T=0.7_p0.95", 0.7f32, None, 0.95f32, 42u64),
+        ] {
+            let run = model
+                .generate_sampled_benchmark(
+                    &c.prompt_ids,
+                    c.max_new_tokens,
+                    temp,
+                    top_k,
+                    top_p,
+                    seed,
+                    true,
+                )
+                .expect("sampled bench");
+            let tpc = run
+                .mtp
+                .as_ref()
+                .and_then(|m| m.tokens_per_cycle())
+                .unwrap_or(1.0);
+            let med = run
+                .mtp
+                .as_ref()
+                .and_then(|m| m.median_cycle_ms())
+                .unwrap_or(0.0);
+            println!(
+                "  {:16} ctx={} gen={} tpot={:.3}ms ({:.1} tok/s) tpc={:.3} med_cyc={:.2}ms fnv={}",
+                name,
+                c.prompt_ids.len(),
+                run.tokens.len(),
+                run.tpot_ms,
+                1000.0 / run.tpot_ms.max(1e-6),
+                tpc,
+                med,
+                fnv1a_hex(&run.tokens),
+            );
+        }
+        return;
+    }
 
     if args.iter().any(|a| a == "--profile") {
         if let Ok(ctx_str) = std::env::var("PROFILE_CTX") {

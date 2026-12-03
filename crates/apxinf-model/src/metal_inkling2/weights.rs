@@ -54,6 +54,115 @@ impl LinearWeight {
         }
     }
 
+    /// Quantize a BF16/dense matrix to MLX affine `(bits, group_size)` at load time.
+    /// Already-quantized weights are returned unchanged.
+    pub fn quantize_affine(&self, bits: i32, group_size: i32) -> Result<Self> {
+        match self {
+            Self::Dense(w) => {
+                let [weight, scales, biases] = w.quantize(group_size, bits)?;
+                Ok(Self::Quantized {
+                    weight,
+                    scales,
+                    biases: Some(biases),
+                    mode: QuantMode::Affine,
+                    bits,
+                    group_size,
+                })
+            }
+            Self::Quantized { .. } => Ok(self.clone()),
+        }
+    }
+
+    /// Slice output rows `[start..end)` along axis 0.
+    pub fn slice_rows(&self, start: usize, end: usize) -> Result<Self> {
+        match self {
+            Self::Dense(w) => Ok(Self::Dense(w.slice_axis(0, start, end)?.contiguous()?)),
+            Self::Quantized {
+                weight,
+                scales,
+                biases,
+                mode,
+                bits,
+                group_size,
+            } => Ok(Self::Quantized {
+                weight: weight.slice_axis(0, start, end)?.contiguous()?,
+                scales: scales.slice_axis(0, start, end)?.contiguous()?,
+                biases: match biases {
+                    Some(b) => Some(b.slice_axis(0, start, end)?.contiguous()?),
+                    None => None,
+                },
+                mode: *mode,
+                bits: *bits,
+                group_size: *group_size,
+            }),
+        }
+    }
+
+    /// Concatenate two compatible `LinearWeight` slices along output axis 0.
+    pub fn concat_rows(a: &Self, b: &Self) -> Result<Self> {
+        match (a, b) {
+            (Self::Dense(wa), Self::Dense(wb)) => Ok(Self::Dense(Array::concat(&[wa, wb], 0)?)),
+            (
+                Self::Quantized {
+                    weight: wa,
+                    scales: sa,
+                    biases: ba,
+                    mode,
+                    bits,
+                    group_size,
+                },
+                Self::Quantized {
+                    weight: wb,
+                    scales: sb,
+                    biases: bb,
+                    ..
+                },
+            ) => Ok(Self::Quantized {
+                weight: Array::concat(&[wa, wb], 0)?,
+                scales: Array::concat(&[sa, sb], 0)?,
+                biases: match (ba, bb) {
+                    (Some(x), Some(y)) => Some(Array::concat(&[x, y], 0)?),
+                    _ => None,
+                },
+                mode: *mode,
+                bits: *bits,
+                group_size: *group_size,
+            }),
+            _ => Err(Error::Contract("cannot concat dense and quantized LinearWeight")),
+        }
+    }
+
+    /// Push underlying MLX arrays for eager evaluation.
+    pub fn push_arrays(&self, out: &mut Vec<Array>) {
+        match self {
+            Self::Dense(w) => out.push(w.clone()),
+            Self::Quantized {
+                weight,
+                scales,
+                biases,
+                ..
+            } => {
+                out.push(weight.clone());
+                out.push(scales.clone());
+                if let Some(b) = biases {
+                    out.push(b.clone());
+                }
+            }
+        }
+    }
+
+    /// Build 3-way split `(w_qrgs, w_k, w_v)` for quantized core sliding `in_proj`
+    /// so `xq`/`xk`/`xv` each touch only their own output rows (eliminating 2/3 wasted compute).
+    pub fn build_sliding_split_qkv(&self, cuts: &[usize]) -> Result<(Self, Self, Self)> {
+        let total = self.out_features();
+        let w_q = self.slice_rows(0, cuts[0])?;
+        let w_k = self.slice_rows(cuts[0], cuts[1])?;
+        let w_v = self.slice_rows(cuts[1], cuts[2])?;
+        let w_rgs = self.slice_rows(cuts[2], total)?;
+        let w_qrgs = Self::concat_rows(&w_q, &w_rgs)?;
+        Ok((w_qrgs, w_k, w_v))
+    }
+
     /// Standard forward `x @ W.T`.
     pub fn apply(&self, x: &Array) -> Result<Array> {
         match self {
@@ -218,6 +327,9 @@ pub struct LoopControllerWeights {
 pub enum AttnLayoutWeights {
     Sliding {
         in_proj: LinearWeight,
+        /// Optional 3-way split `(w_qrgs, w_k, w_v)` for quantized core sliding layers so
+        /// `xq`, `xk`, and `xv` only compute their respective output rows (3x less traffic).
+        split_qkv: Option<(LinearWeight, LinearWeight, LinearWeight)>,
         k_conv: Array,     // [dkv, K] BF16
         v_conv: Array,     // [dkv, K] BF16
         k_conv_f32: Array, // [dkv, K] F32
@@ -878,6 +990,15 @@ impl Inkling2Weights {
                     cuts.push(acc);
                 }
                 let in_proj = take_linear(&mut weights, &format!("{pre}attn.in_proj"), config)?;
+                let split_qkv = if loop_ctrl.is_some() && !in_proj.is_dense_bf16() {
+                    let s = in_proj.build_sliding_split_qkv(&cuts)?;
+                    s.0.push_arrays(&mut prepared_arrays);
+                    s.1.push_arrays(&mut prepared_arrays);
+                    s.2.push_arrays(&mut prepared_arrays);
+                    Some(s)
+                } else {
+                    None
+                };
                 let k_conv = pop(&mut weights, &format!("{pre}attn.k_conv"))?;
                 let v_conv = pop(&mut weights, &format!("{pre}attn.v_conv"))?;
                 let k_conv_f32 = k_conv.cast(MlxDType::F32)?;
@@ -889,6 +1010,7 @@ impl Inkling2Weights {
                     cuts,
                     AttnLayoutWeights::Sliding {
                         in_proj,
+                        split_qkv,
                         k_conv,
                         v_conv,
                         k_conv_f32,
@@ -1082,5 +1204,86 @@ impl Inkling2Weights {
             ucap,
             verify_screen,
         })
+    }
+
+    /// Runtime opt-in affine quantization (`group_size=64`, `bits` in `{4, 8}`) of
+    /// dense BF16 attention projections (`APXINF_INKLING2_DENSE_QUANT=q8|q4`) and/or
+    /// `lm_head` (`APXINF_INKLING2_HEAD_QUANT=q8|q4`). Also constructs 3-way
+    /// `split_qkv` slices on core sliding layers so `xq/xk/xv` avoid 3x redundant compute.
+    pub fn quantize_dense_projections(
+        &mut self,
+        stream: &Stream,
+        dense_bits: Option<i32>,
+        head_bits: Option<i32>,
+    ) -> Result<()> {
+        let t0 = std::time::Instant::now();
+        let mut to_eval: Vec<Array> = Vec::new();
+        let mut n_projs = 0usize;
+        if let Some(bits) = dense_bits {
+            for layer_rc in &mut self.layers {
+                let layer = Rc::get_mut(layer_rc).ok_or_else(|| {
+                    Error::Other("dense_quant: layer weights already shared at load".into())
+                })?;
+                let is_core = layer.loop_ctrl.is_some();
+                match &mut layer.attn_layout {
+                    AttnLayoutWeights::Sliding {
+                        in_proj, split_qkv, ..
+                    } => {
+                        if in_proj.is_dense_bf16() {
+                            *in_proj = in_proj.quantize_affine(bits, 64)?;
+                            in_proj.push_arrays(&mut to_eval);
+                            n_projs += 1;
+                        }
+                        if is_core && !in_proj.is_dense_bf16() {
+                            let s = in_proj.build_sliding_split_qkv(&layer.cuts)?;
+                            s.0.push_arrays(&mut to_eval);
+                            s.1.push_arrays(&mut to_eval);
+                            s.2.push_arrays(&mut to_eval);
+                            *split_qkv = Some(s);
+                        }
+                    }
+                    AttnLayoutWeights::Full {
+                        q_proj,
+                        k_proj,
+                        v_proj,
+                        ..
+                    } => {
+                        for p in [q_proj, k_proj, v_proj] {
+                            if p.is_dense_bf16() {
+                                *p = p.quantize_affine(bits, 64)?;
+                                p.push_arrays(&mut to_eval);
+                                n_projs += 1;
+                            }
+                        }
+                    }
+                }
+                if layer.o_proj.is_dense_bf16() {
+                    layer.o_proj = layer.o_proj.quantize_affine(bits, 64)?;
+                    layer.o_proj.push_arrays(&mut to_eval);
+                    n_projs += 1;
+                }
+            }
+        }
+        let mut head_done = false;
+        if let Some(bits) = head_bits {
+            if self.lm_head.is_dense_bf16() {
+                self.lm_head = self.lm_head.quantize_affine(bits, 64)?;
+                self.lm_head.push_arrays(&mut to_eval);
+                self.verify_screen = None;
+                head_done = true;
+            }
+        }
+        if !to_eval.is_empty() {
+            stream.eval(&to_eval)?;
+        }
+        eprintln!(
+            "inkling2 dense_quant: dense_bits={:?} projs={} head_bits={:?} head_done={} group=64 ms={:.0}",
+            dense_bits,
+            n_projs,
+            head_bits,
+            head_done,
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        Ok(())
     }
 }

@@ -9,7 +9,7 @@
 use super::{
     cache::{ConvSlotState, ModelCache, VisitCache},
     config::Config,
-    draft::{DSparkDraft, DraftState},
+    draft::{DSparkDraft, DraftSampling, DraftState},
     ngram::ngram_copy_proposal,
     weights::{AttnLayoutWeights, Inkling2Weights, LayerWeights},
     Variant,
@@ -22,7 +22,8 @@ use crate::{
     mlx_decode::{self, DecodeFinish, DeviceDecode, GreedySequence},
 };
 use apxinf_core::{
-    Backend, Device, Error, Result, Tensor, TokenSampler, TokenSamplingParams,
+    Backend, Device, Error, Result, Tensor, TokenPenalties, TokenSampler, TokenSamplingParams,
+    TokenSelection,
 };
 use apxinf_loader::ModelConfig;
 use apxinf_mlx::{
@@ -105,6 +106,40 @@ struct PostKey {
     has_messages: bool,
     fused_gate: bool,
     expert_dedup: u8,
+}
+
+/// Sampling mode for MTP speculative decode (`Greedy` or exact deterministic Gumbel-Max).
+#[derive(Clone, Copy, Debug)]
+pub enum MtpSampling {
+    Greedy,
+    Random {
+        temperature: f32,
+        top_k: Option<usize>,
+        top_p: f32,
+        seed: u64,
+    },
+}
+
+impl MtpSampling {
+    fn draft_sampling(&self, base_pos: u32) -> Option<DraftSampling> {
+        match *self {
+            Self::Greedy => None,
+            Self::Random {
+                temperature, seed, ..
+            } => Some(DraftSampling {
+                seed,
+                base_pos,
+                inv_temp: 1.0 / temperature,
+            }),
+        }
+    }
+
+    fn is_gpu_chainable(&self) -> bool {
+        match *self {
+            Self::Greedy => true,
+            Self::Random { top_k, top_p, .. } => top_k.is_none() && top_p >= 1.0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -671,6 +706,7 @@ fn layer_pre_compiled_body(
     let (q, k, v, r, gate, sink, xk_win, xv_win) = match &layer.attn_layout {
         AttnLayoutWeights::Sliding {
             in_proj,
+            split_qkv,
             k_conv,
             v_conv,
             ..
@@ -685,6 +721,21 @@ fn layer_pre_compiled_body(
                 let k = parts.pop().unwrap();
                 let q = parts.pop().unwrap();
                 (q, k, v, r, gate, sink)
+            } else if let Some((w_qrgs, w_k, w_v)) = split_qkv {
+                let p_qrgs = w_qrgs.apply(&xq)?;
+                let k_raw = w_k.apply(xk.as_ref().unwrap())?;
+                let v_raw = w_v.apply(xv.as_ref().unwrap())?;
+                let qrgs_cuts = [
+                    layer.cuts[0],
+                    layer.cuts[0] + (layer.cuts[3] - layer.cuts[2]),
+                    layer.cuts[0] + (layer.cuts[4] - layer.cuts[2]),
+                ];
+                let mut parts = split_last_axis(&p_qrgs, &qrgs_cuts)?;
+                let sink = parts.pop().unwrap();
+                let gate = parts.pop().unwrap();
+                let r = parts.pop().unwrap();
+                let q = parts.pop().unwrap();
+                (q, k_raw, v_raw, r, gate, sink)
             } else {
                 let xs = match &x3_normed {
                     Some(x3) => x3.clone(),
@@ -1176,7 +1227,21 @@ impl MetalInkling2 {
             Some(other) => Variant::parse(Some(other))?,
         };
         let stream = backend.stream().clone();
-        let weights = Rc::new(Inkling2Weights::load(&stream, dir, &config)?);
+        let parse_qbits = |var: &str| -> Option<i32> {
+            let raw = std::env::var(var).ok()?;
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "q8" | "8" => Some(8),
+                "q4" | "4" => Some(4),
+                _ => None,
+            }
+        };
+        let dense_quant = parse_qbits("APXINF_INKLING2_DENSE_QUANT");
+        let head_quant = parse_qbits("APXINF_INKLING2_HEAD_QUANT");
+        let mut weights = Inkling2Weights::load(&stream, dir, &config)?;
+        if dense_quant.is_some() || head_quant.is_some() {
+            weights.quantize_dense_projections(&stream, dense_quant, head_quant)?;
+        }
+        let weights = Rc::new(weights);
         let kernels = Rc::new(Inkling2Kernels::new(&stream));
         let consts = Rc::new(SharedConstants {
             nvfp4_inv: weights.nvfp4_inv.clone(),
@@ -1861,6 +1926,7 @@ impl MetalInkling2 {
         let (q, k, v, r, gate, sink, ks_next, vs_next) = match &layer.attn_layout {
             AttnLayoutWeights::Sliding {
                 in_proj,
+                split_qkv,
                 k_conv,
                 v_conv,
                 ..
@@ -1875,6 +1941,21 @@ impl MetalInkling2 {
                     let k = parts.pop().unwrap();
                     let q = parts.pop().unwrap();
                     (q, k, v, r, gate, sink)
+                } else if let Some((w_qrgs, w_k, w_v)) = split_qkv {
+                    let p_qrgs = w_qrgs.apply(&xq)?;
+                    let k_raw = w_k.apply(xk.as_ref().unwrap())?;
+                    let v_raw = w_v.apply(xv.as_ref().unwrap())?;
+                    let qrgs_cuts = [
+                        layer.cuts[0],
+                        layer.cuts[0] + (layer.cuts[3] - layer.cuts[2]),
+                        layer.cuts[0] + (layer.cuts[4] - layer.cuts[2]),
+                    ];
+                    let mut parts = split_last_axis(&p_qrgs, &qrgs_cuts)?;
+                    let sink = parts.pop().unwrap();
+                    let gate = parts.pop().unwrap();
+                    let r = parts.pop().unwrap();
+                    let q = parts.pop().unwrap();
+                    (q, k_raw, v_raw, r, gate, sink)
                 } else {
                     let xs = match &x3_normed {
                         Some(x3) => x3.clone(),
@@ -2516,6 +2597,7 @@ impl MetalInkling2 {
                     self.draft_chain_steps,
                     &self.weights,
                     &self.kernels.gemv,
+                    None,
                 )?;
                 to_eval.push(tp);
                 to_eval.extend(ds.keys.iter().cloned());
@@ -2759,6 +2841,7 @@ impl MetalInkling2 {
                     self.draft_chain_steps,
                     &self.weights,
                     &self.kernels.gemv,
+                    None,
                 )?;
                 let mut ev = vec![tp];
                 ev.extend(ds.keys.iter().cloned());
@@ -2776,6 +2859,7 @@ impl MetalInkling2 {
                         self.draft_chain_steps,
                         &self.weights,
                         &self.kernels.gemv,
+                        None,
                     )?;
                     let mut ev = vec![tp];
                     ev.extend(ds.keys.iter().cloned());
@@ -2800,10 +2884,30 @@ impl MetalInkling2 {
         Ok(())
     }
 
-    /// Adaptive MTP cycle with GPU-chained next-cycle draft (1 sync/cycle).
-    /// Consumes `prefetched` if already computed behind the prior verify pass,
-    /// selects the cost-optimal prefix `k` via `OnlineCal`, verifies `k + 1`
-    /// rows, and chains the next cycle's draft directly behind verify on GPU.
+    /// Sample one token from `[1, 1, V]` or `[1, V]` logits under `sampling` at step `pos`.
+    fn sample_one_token(&self, logits: &Array, sampling: MtpSampling, pos: u32) -> Result<u32> {
+        let v = *logits.shape().last().unwrap();
+        let l2 = logits.reshape(&[1, v])?;
+        match sampling {
+            MtpSampling::Greedy => l2.reshape(&[v])?.argmax(0)?.to_u32_scalar(),
+            MtpSampling::Random {
+                temperature,
+                top_k,
+                top_p,
+                seed,
+            } => {
+                let toks = self
+                    .kernels
+                    .gemv
+                    .sample_gumbel_rows(&l2, seed, pos, temperature, top_k, top_p)?;
+                Ok(toks[0] as u32)
+            }
+        }
+    }
+
+    /// Adaptive MTP cycle with optional GPU-chained next-cycle draft (1 sync/cycle).
+    /// Supports both greedy and exact deterministic Gumbel-Max speculative sampling.
+    #[allow(clippy::too_many_arguments)]
     fn run_adaptive_mtp_cycle(
         &mut self,
         anchor: u32,
@@ -2811,6 +2915,8 @@ impl MetalInkling2 {
         cal: &mut OnlineCal,
         prefetched: &mut Option<PrefetchedDraft>,
         chain_next_steps: usize,
+        sampling: MtpSampling,
+        base_pos: u32,
     ) -> Result<(Vec<u32>, u32, MtpCycleStats)> {
         let t0 = Instant::now();
         let mark = |on: bool| on.then(Instant::now);
@@ -2838,6 +2944,7 @@ impl MetalInkling2 {
                     max_k,
                     &self.weights,
                     &self.kernels.gemv,
+                    sampling.draft_sampling(base_pos),
                 )?
             };
             let raw = tok_probs.to_u32_vec()?;
@@ -2851,7 +2958,11 @@ impl MetalInkling2 {
         };
         let t_draft = mark(self.phase_trace);
         let avail = toks.len().min(max_k);
-        let k = cal.choose_k(&probs[..avail], avail, self.adaptive_kmin);
+        let k = if self.adaptive {
+            cal.choose_k(&probs[..avail], avail, self.adaptive_kmin)
+        } else {
+            avail
+        };
         let props = Array::from_i32(&stream, &[k], &toks[..k])?;
         self.phase_encode_ms = 0.0;
         let (emit, bonus, cstats, next_pf) = self.verify_proposals_chained(
@@ -2863,9 +2974,13 @@ impl MetalInkling2 {
             &tap_ids,
             false,
             chain_next_steps,
+            sampling,
+            base_pos,
         )?;
         *prefetched = next_pf;
-        cal.observe(&probs[..k], cstats.accepted, cstats.total_ms);
+        if self.adaptive {
+            cal.observe(&probs[..k], cstats.accepted, cstats.total_ms);
+        }
         Ok((emit, bonus, cstats))
     }
 
@@ -2902,11 +3017,14 @@ impl MetalInkling2 {
             &tap_ids,
             true,
             chain_next_steps,
+            MtpSampling::Greedy,
+            0,
         )
     }
 
     /// Verify forward with GPU-chained next-cycle draft (`chain_next_steps > 0`)
     /// so verify + next draft execute back-to-back on GPU with a single host sync.
+    /// Supports both greedy and exact deterministic Gumbel-Max sampling.
     #[allow(clippy::too_many_arguments)]
     fn verify_proposals_chained(
         &mut self,
@@ -2918,6 +3036,8 @@ impl MetalInkling2 {
         tap_ids: &[usize],
         copy: bool,
         chain_next_steps: usize,
+        sampling: MtpSampling,
+        base_pos: u32,
     ) -> Result<(Vec<u32>, u32, MtpCycleStats, Option<PrefetchedDraft>)> {
         let mark = |on: bool| on.then(Instant::now);
         let stream = self.stream().clone();
@@ -2925,20 +3045,106 @@ impl MetalInkling2 {
         let (hidden, taps) = self.forward_backbone(&verify_in, tap_ids, true)?;
         let rows = Self::tap_rows(&taps, 0)?;
 
-        let use_screen = self.weights.verify_screen.is_some()
-            && self.weights.lm_head.is_dense_bf16()
-            && hidden.shape()[1] <= VERIFY_MAX_ROWS;
-        let target_arr = if use_screen {
-            let screen = self.weights.verify_screen.as_ref().unwrap();
-            let w_bf16 = self.weights.lm_head.dense_weight().unwrap();
-            let h2 = hidden.reshape(&[k + 1, hidden.shape()[2]])?;
-            self.kernels.gemv.screen_argmax(w_bf16, &h2, screen)?
-        } else {
-            let logits = self.logits_from_hidden(&hidden, true)?;
-            logits
-                .reshape(&[k + 1, logits.shape()[2]])?
-                .argmax(-1)?
-                .cast(MlxDType::I32)?
+        // Branch A: Random sampling with top_k / top_p nucleus filtering.
+        if let MtpSampling::Random {
+            temperature,
+            top_k,
+            top_p,
+            seed,
+        } = sampling
+        {
+            if !sampling.is_gpu_chainable() {
+                let logits = self.logits_from_hidden(&hidden, true)?;
+                let l2 = logits.reshape(&[k + 1, logits.shape()[2]])?;
+                let t_enc = mark(self.phase_trace);
+                stream.async_eval(&[l2.clone(), props.clone(), rows.clone()])?;
+                let t_build = mark(self.phase_trace);
+                if let (Some(e), Some(b)) = (t_enc, t_build) {
+                    self.phase_encode_ms += (b - e).as_secs_f64() * 1000.0;
+                }
+                let tl = self.kernels.gemv.sample_gumbel_rows(
+                    &l2,
+                    seed,
+                    base_pos,
+                    temperature,
+                    top_k,
+                    top_p,
+                )?;
+                let pl = props.to_i32_vec()?;
+                let t_verify = mark(self.phase_trace);
+
+                let mut a = 0usize;
+                while a < k && pl[a] == tl[a] {
+                    a += 1;
+                }
+                let mut emit = Vec::with_capacity(a + 1);
+                for &tok in &pl[..a] {
+                    emit.push(tok as u32);
+                }
+                let bonus = tl[a] as u32;
+                emit.push(bonus);
+
+                if !self.cache.mtp_partial_rollback(a, k)? {
+                    return Err(Error::Other("MTP verify rollback found no conv windows".into()));
+                }
+                if let (Some(draft), Some(dstate)) = (&self.draft, &mut self.draft_state) {
+                    let kept_rows = rows.slice_axis(1, 0, a + 1)?;
+                    draft.queue(dstate, kept_rows)?;
+                }
+                let t_end = Instant::now();
+                let phases = match (t_draft, t_build, t_verify) {
+                    (Some(d), Some(b), Some(v)) => {
+                        let ms = |from: Instant, to: Instant| (to - from).as_secs_f64() * 1000.0;
+                        Some(MtpCyclePhases {
+                            draft_ms: ms(t0, d),
+                            build_ms: ms(d, b),
+                            encode_ms: self.phase_encode_ms,
+                            verify_ms: ms(b, v),
+                            gap_ms: ms(v, t_end),
+                        })
+                    }
+                    _ => None,
+                };
+                let stats = MtpCycleStats {
+                    k,
+                    accepted: a,
+                    total_ms: (t_end - t0).as_secs_f64() * 1000.0,
+                    screen_fallback: false,
+                    phases,
+                    copy,
+                };
+                return Ok((emit, bonus, stats, None));
+            }
+        }
+
+        // Branch B: Greedy OR pure-temperature Random (fully GPU-chainable).
+        let target_arr = match sampling {
+            MtpSampling::Greedy => {
+                let use_screen = self.weights.verify_screen.is_some()
+                    && self.weights.lm_head.is_dense_bf16()
+                    && hidden.shape()[1] <= VERIFY_MAX_ROWS;
+                if use_screen {
+                    let screen = self.weights.verify_screen.as_ref().unwrap();
+                    let w_bf16 = self.weights.lm_head.dense_weight().unwrap();
+                    let h2 = hidden.reshape(&[k + 1, hidden.shape()[2]])?;
+                    self.kernels.gemv.screen_argmax(w_bf16, &h2, screen)?
+                } else {
+                    let logits = self.logits_from_hidden(&hidden, true)?;
+                    logits
+                        .reshape(&[k + 1, logits.shape()[2]])?
+                        .argmax(-1)?
+                        .cast(MlxDType::I32)?
+                }
+            }
+            MtpSampling::Random {
+                temperature, seed, ..
+            } => {
+                let logits = self.logits_from_hidden(&hidden, true)?;
+                let l2 = logits.reshape(&[k + 1, logits.shape()[2]])?;
+                self.kernels
+                    .gemv
+                    .sample_gumbel_gpu(&l2, seed, base_pos, 1.0 / temperature)?
+            }
         };
 
         let do_chain = chain_next_steps > 0 && self.draft.is_some() && self.draft_state.is_some();
@@ -3036,6 +3242,7 @@ impl MetalInkling2 {
                 chain_next_steps,
                 &self.weights,
                 &self.kernels.gemv,
+                sampling.draft_sampling(base_pos),
             )?
         };
 
@@ -3328,6 +3535,8 @@ impl MetalInkling2 {
                                 &mut cal,
                                 &mut prefetched,
                                 chain_steps,
+                                MtpSampling::Greedy,
+                                0,
                             )?
                         } else {
                             self.run_mtp_cycle(anchor, k)?
@@ -3425,6 +3634,182 @@ impl MetalInkling2 {
         }
         let end = Instant::now();
         let first = first_at.unwrap_or(end);
+        let ttft_s = first.duration_since(start).as_secs_f64();
+        let decode_s = end.duration_since(first).as_secs_f64();
+        let tpot_ms = if out.len() > 1 {
+            1000.0 * decode_s / (out.len() - 1) as f64
+        } else {
+            0.0
+        };
+        let peak_gb = apxinf_mlx::memory_stats()?.peak_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        Ok(BenchmarkRun {
+            prompt_tokens: n_prompt,
+            tokens: out,
+            ttft_s,
+            decode_s,
+            tpot_ms,
+            peak_memory_gb: peak_gb,
+            mtp: None,
+        })
+    }
+
+    /// Exact deterministic Gumbel-Max sampling benchmark driver (`use_mtp=true` vs `use_mtp=false`
+    /// produce 100% token-for-token identical sequences for any `(temperature, top_k, top_p, seed)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_sampled_benchmark(
+        &mut self,
+        prompt_ids: &[u32],
+        max_new_tokens: usize,
+        temperature: f32,
+        top_k: Option<usize>,
+        top_p: f32,
+        seed: u64,
+        use_mtp: bool,
+    ) -> Result<BenchmarkRun> {
+        if prompt_ids.is_empty() {
+            return Err(Error::Contract("empty prompt"));
+        }
+        let sampling = MtpSampling::Random {
+            temperature,
+            top_k,
+            top_p,
+            seed,
+        };
+        let n_prompt = prompt_ids.len();
+        let stream = self.stream().clone();
+        self.invalidate_cache();
+        self.reset();
+        let _ = apxinf_mlx::reset_peak_memory();
+        let start = Instant::now();
+        self.cache
+            .reserve_capacity(&stream, n_prompt + max_new_tokens, MlxDType::BF16)?;
+
+        let run_mtp = use_mtp && self.draft.is_some();
+        if run_mtp {
+            let (ring_slots, tap_ids, depth) = {
+                let d = self.draft.as_ref().unwrap();
+                (d.ring_slots, d.target_layer_ids.clone(), self.mtp_depth.min(d.depth))
+            };
+            let keep_from = n_prompt.saturating_sub(ring_slots);
+            self.draft_state = Some(self.draft.as_ref().unwrap().new_state(&stream, keep_from)?);
+
+            let mut i = 0usize;
+            while i + 1 < n_prompt {
+                let j = (i + PREFILL_STEP).min(n_prompt - 1);
+                let chunk = Array::from_u32(&stream, &[1, j - i], &prompt_ids[i..j])?;
+                if j > keep_from {
+                    let (_, taps) = self.forward_backbone(&chunk, &tap_ids, false)?;
+                    let rows = Self::tap_rows(&taps, keep_from.saturating_sub(i))?;
+                    let mut to_eval = self.cache.state_arrays();
+                    to_eval.push(rows.clone());
+                    stream.eval(&to_eval)?;
+                    self.draft
+                        .as_ref()
+                        .unwrap()
+                        .queue(self.draft_state.as_mut().unwrap(), rows)?;
+                } else {
+                    let _ = self.forward_backbone(&chunk, &[], false)?;
+                    let state = self.cache.state_arrays();
+                    stream.eval(&state)?;
+                }
+                i = j;
+            }
+            let last = Array::from_u32(&stream, &[1, 1], &prompt_ids[n_prompt - 1..])?;
+            let (hidden, taps) = self.forward_backbone(&last, &tap_ids, false)?;
+            let rows = Self::tap_rows(&taps, 0)?;
+            self.draft
+                .as_ref()
+                .unwrap()
+                .queue(self.draft_state.as_mut().unwrap(), rows)?;
+            let logits = self.logits_from_hidden(&hidden, false)?;
+            let first_tok = self.sample_one_token(&logits, sampling, 0)?;
+            let first = Instant::now();
+            let mut out = Vec::with_capacity(max_new_tokens);
+            out.push(first_tok);
+            let mut anchor = first_tok;
+            let mut stats = MtpStats {
+                depth,
+                cycles: Vec::new(),
+                screen_fallbacks: 0,
+            };
+            let mut cal = OnlineCal::new(self.adaptive_row_ms);
+            let mut prefetched: Option<PrefetchedDraft> = None;
+            let chain_steps = if sampling.is_gpu_chainable() {
+                self.draft_chain_steps.min(depth)
+            } else {
+                0
+            };
+            while out.len() < max_new_tokens {
+                let k = depth.min(max_new_tokens - out.len() - 1);
+                let base_pos = out.len() as u32;
+                if k == 0 {
+                    let tok_arr = Array::from_u32(&stream, &[1, 1], &[anchor])?;
+                    let (h1, _) = self.forward_backbone(&tok_arr, &[], false)?;
+                    let l1 = self.logits_from_hidden(&h1, false)?;
+                    let next_tok = self.sample_one_token(&l1, sampling, base_pos)?;
+                    out.push(next_tok);
+                    break;
+                }
+                let (emit, bonus, cstats) = self.run_adaptive_mtp_cycle(
+                    anchor,
+                    k,
+                    &mut cal,
+                    &mut prefetched,
+                    chain_steps,
+                    sampling,
+                    base_pos,
+                )?;
+                stats.cycles.push(cstats);
+                let take = (max_new_tokens - out.len()).min(emit.len());
+                out.extend_from_slice(&emit[..take]);
+                anchor = bonus;
+            }
+            let end = Instant::now();
+            let ttft_s = first.duration_since(start).as_secs_f64();
+            let decode_s = end.duration_since(first).as_secs_f64();
+            let tpot_ms = if out.len() > 1 {
+                1000.0 * decode_s / (out.len() - 1) as f64
+            } else {
+                0.0
+            };
+            let peak_gb =
+                apxinf_mlx::memory_stats()?.peak_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+            self.last_mtp_stats = Some(stats.clone());
+            return Ok(BenchmarkRun {
+                prompt_tokens: n_prompt,
+                tokens: out,
+                ttft_s,
+                decode_s,
+                tpot_ms,
+                peak_memory_gb: peak_gb,
+                mtp: Some(stats),
+            });
+        }
+
+        let mut i = 0usize;
+        while i + 1 < n_prompt {
+            let j = (i + PREFILL_STEP).min(n_prompt - 1);
+            let chunk = Array::from_u32(&stream, &[1, j - i], &prompt_ids[i..j])?;
+            let _ = self.forward_backbone(&chunk, &[], false)?;
+            let state = self.cache.state_arrays();
+            stream.eval(&state)?;
+            i = j;
+        }
+        let last = Array::from_u32(&stream, &[1, 1], &prompt_ids[n_prompt - 1..])?;
+        let (hidden, _) = self.forward_backbone(&last, &[], false)?;
+        let logits = self.logits_from_hidden(&hidden, false)?;
+        let mut tok = self.sample_one_token(&logits, sampling, 0)?;
+        let first = Instant::now();
+        let mut out = Vec::with_capacity(max_new_tokens);
+        out.push(tok);
+        for step in 1..max_new_tokens {
+            let tok_arr = Array::from_u32(&stream, &[1, 1], &[tok])?;
+            let (h1, _) = self.forward_backbone(&tok_arr, &[], false)?;
+            let l1 = self.logits_from_hidden(&h1, false)?;
+            tok = self.sample_one_token(&l1, sampling, step as u32)?;
+            out.push(tok);
+        }
+        let end = Instant::now();
         let ttft_s = first.duration_since(start).as_secs_f64();
         let decode_s = end.duration_since(first).as_secs_f64();
         let tpot_ms = if out.len() > 1 {
@@ -3541,9 +3926,11 @@ impl DeviceDecode for MetalInkling2 {
     }
 }
 
-/// Request-owned greedy MTP `TokenSequence` wired into `LlmTrait::token_sequence`.
+/// Request-owned MTP `TokenSequence` wired into `LlmTrait::token_sequence`
+/// (supports both greedy and exact deterministic Gumbel-Max speculative sampling).
 struct Inkling2MtpSequence<'a> {
     model: &'a mut MetalInkling2,
+    sampling: MtpSampling,
     first_pending: Option<Array>,
     anchor: Option<u32>,
     buffer: VecDeque<u32>,
@@ -3560,17 +3947,42 @@ struct Inkling2MtpSequence<'a> {
 }
 
 impl<'a> Inkling2MtpSequence<'a> {
-    fn new(model: &'a mut MetalInkling2, first_logits: Array) -> Result<Self> {
+    fn new(
+        model: &'a mut MetalInkling2,
+        first_logits: Array,
+        sampling: MtpSampling,
+    ) -> Result<Self> {
         let depth = model
             .draft
             .as_ref()
             .map_or(DEFAULT_MTP_DEPTH, |d| model.mtp_depth.min(d.depth));
         let max_new = model.planned_max_new;
-        let first_argmax = first_logits
-            .reshape(&[first_logits.shape()[first_logits.shape().len() - 1]])?
-            .argmax(0)?;
-        model.stream().async_eval(&[first_argmax.clone()])?;
-        let hist = if model.ngram > 0 {
+        let v = *first_logits.shape().last().unwrap();
+        let first_pending = match sampling {
+            MtpSampling::Greedy => {
+                let first_argmax = first_logits.reshape(&[v])?.argmax(0)?;
+                model.stream().async_eval(&[first_argmax.clone()])?;
+                first_argmax
+            }
+            MtpSampling::Random {
+                temperature, seed, ..
+            } if sampling.is_gpu_chainable() => {
+                let l2 = first_logits.reshape(&[1, v])?;
+                let tok = model
+                    .kernels
+                    .gemv
+                    .sample_gumbel_gpu(&l2, seed, 0, 1.0 / temperature)?
+                    .reshape(&[])?
+                    .cast(MlxDType::U32)?;
+                model.stream().async_eval(&[tok.clone()])?;
+                tok
+            }
+            MtpSampling::Random { .. } => {
+                let tok = model.sample_one_token(&first_logits, sampling, 0)?;
+                Array::from_u32(model.stream(), &[], &[tok])?
+            }
+        };
+        let hist = if model.ngram > 0 && matches!(sampling, MtpSampling::Greedy) {
             model.cached_prompt_tokens.clone()
         } else {
             Vec::new()
@@ -3578,7 +3990,8 @@ impl<'a> Inkling2MtpSequence<'a> {
         let cal = OnlineCal::new(model.adaptive_row_ms);
         Ok(Self {
             model,
-            first_pending: Some(first_argmax),
+            sampling,
+            first_pending: Some(first_pending),
             anchor: None,
             buffer: VecDeque::new(),
             emitted: 0,
@@ -3624,12 +4037,13 @@ impl<'a> Inkling2MtpSequence<'a> {
         } else {
             self.stats.depth
         };
+        let base_pos = self.emitted as u32;
         if k == 0 {
             let stream = self.model.stream().clone();
             let tok_arr = Array::from_u32(&stream, &[1, 1], &[anchor])?;
             let (h1, _) = self.model.forward_backbone(&tok_arr, &[], false)?;
             let l1 = self.model.logits_from_hidden(&h1, false)?;
-            let tok = l1.reshape(&[l1.shape()[2]])?.argmax(0)?.to_u32_scalar()?;
+            let tok = self.model.sample_one_token(&l1, self.sampling, base_pos)?;
             self.anchor = Some(tok);
             self.emitted += 1;
             return Ok(GeneratedToken {
@@ -3637,7 +4051,8 @@ impl<'a> Inkling2MtpSequence<'a> {
                 logprob: None,
             });
         }
-        let copy = if self.model.ngram > 0 {
+        let is_greedy = matches!(self.sampling, MtpSampling::Greedy);
+        let copy = if is_greedy && self.model.ngram > 0 {
             debug_assert_eq!(self.hist.last(), Some(&anchor));
             let want = if self.model.ngram_wide && self.ng_full {
                 self.model.ngram_wide_max
@@ -3654,14 +4069,15 @@ impl<'a> Inkling2MtpSequence<'a> {
         } else {
             None
         };
-        let chain_steps = if self.model.adaptive {
+        let chain_steps = if self.sampling.is_gpu_chainable()
+            && (self.model.adaptive || !is_greedy)
+        {
             self.model.draft_chain_steps.min(self.stats.depth)
         } else {
             0
         };
         let (emit, bonus, cstats) = match copy {
             Some(proposals) => {
-                self.prefetched = None;
                 let plen = proposals.len();
                 let copy_chain = if self.ng_full { 0 } else { chain_steps };
                 let (em, bn, cs, npf) = self
@@ -3673,13 +4089,15 @@ impl<'a> Inkling2MtpSequence<'a> {
             }
             None => {
                 self.ng_full = false;
-                if self.model.adaptive {
+                if self.model.adaptive || !is_greedy {
                     self.model.run_adaptive_mtp_cycle(
                         anchor,
                         k,
                         &mut self.cal,
                         &mut self.prefetched,
                         chain_steps,
+                        self.sampling,
+                        base_pos,
                     )?
                 } else {
                     self.model.run_mtp_cycle(anchor, k)?
@@ -3971,16 +4389,21 @@ impl LlmTrait for MetalInkling2 {
         prompt_end: u32,
     ) -> Result<Box<dyn TokenSequence + 'a>> {
         let trace = decode_trace_enabled();
+        let mtp_ready = self.mtp_enabled && self.draft.is_some() && self.draft_state.is_some();
         if mlx_decode::enabled(params) {
             if let Some(first_arr) = self.last_prefill_logits.take() {
-                if self.mtp_enabled && self.draft.is_some() && self.draft_state.is_some() {
+                if mtp_ready {
                     if trace {
                         eprintln!(
                             "inkling2 decode trace: sequence=mtp selection={:?} max_new={} depth={}",
                             params.selection, self.planned_max_new, self.mtp_depth,
                         );
                     }
-                    return Ok(Box::new(Inkling2MtpSequence::new(self, first_arr)?));
+                    return Ok(Box::new(Inkling2MtpSequence::new(
+                        self,
+                        first_arr,
+                        MtpSampling::Greedy,
+                    )?));
                 }
                 if trace {
                     eprintln!(
@@ -3993,6 +4416,47 @@ impl LlmTrait for MetalInkling2 {
                     );
                 }
                 return Ok(Box::new(GreedySequence::new(self, first_arr, prompt_end)?));
+            }
+        } else if mtp_ready
+            && !params.return_logprob
+            && params.penalties == TokenPenalties::default()
+            && std::env::var_os("APXINF_INKLING2_MTP_SAMPLING").map_or(true, |v| v != "0")
+        {
+            if let TokenSelection::Random {
+                temperature,
+                top_k,
+                top_p,
+            } = params.selection
+            {
+                if temperature.is_finite()
+                    && temperature > 0.0
+                    && top_p.is_finite()
+                    && top_p > 0.0
+                    && top_k.is_none_or(|k| k > 0)
+                {
+                    if let (Some(k), Some(first_arr)) =
+                        (sampler.rng_key(), self.last_prefill_logits.take())
+                    {
+                        let seed = k.seed
+                            ^ k.sequence.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                            ^ k.draw.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                        let sampling = MtpSampling::Random {
+                            temperature,
+                            top_k,
+                            top_p,
+                            seed,
+                        };
+                        if trace {
+                            eprintln!(
+                                "inkling2 decode trace: sequence=mtp-sampled selection={:?} seed={:#x} max_new={} depth={}",
+                                params.selection, seed, self.planned_max_new, self.mtp_depth,
+                            );
+                        }
+                        return Ok(Box::new(Inkling2MtpSequence::new(
+                            self, first_arr, sampling,
+                        )?));
+                    }
+                }
             }
         }
         if trace {
