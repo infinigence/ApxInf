@@ -100,24 +100,30 @@ fn qwen35_top8_assign_and_shared_combine_match_cpu_reference() {
     let mut assignment_weights = zeros(&ctx, vec![routes], DType::F32);
     let mut expert_offsets = zeros(&ctx, vec![config.experts + 1], DType::I32);
 
-    let mut route = || ops::routed_moe_route(
-        &ctx,
-        RoutedMoeRouteArgs {
-            config,
-            logits: &logits,
-            expert_ids: &mut expert_ids,
-            expert_weights: &mut expert_weights,
-            assignment_expert_ids: &mut assignment_expert_ids,
-            assignment_token_ids: &mut assignment_token_ids,
-            assignment_slots: &mut assignment_slots,
-            token_assignment_indices: &mut token_assignment_indices,
-            assignment_weights: &mut assignment_weights,
-            expert_offsets: &mut expert_offsets,
-        },
-    )
-    .unwrap();
+    let mut route = || {
+        ops::routed_moe_route(
+            &ctx,
+            RoutedMoeRouteArgs {
+                config,
+                logits: &logits,
+                expert_ids: &mut expert_ids,
+                expert_weights: &mut expert_weights,
+                assignment_expert_ids: &mut assignment_expert_ids,
+                assignment_token_ids: &mut assignment_token_ids,
+                assignment_slots: &mut assignment_slots,
+                token_assignment_indices: &mut token_assignment_indices,
+                assignment_weights: &mut assignment_weights,
+                expert_offsets: &mut expert_offsets,
+            },
+        )
+        .unwrap()
+    };
     route();
-    let graph=apxinf_cuda_new::capture(&ctx, || {route();Ok(())}).unwrap();
+    let graph = apxinf_cuda_new::capture(&ctx, || {
+        route();
+        Ok(())
+    })
+    .unwrap();
     graph.replay().unwrap();
     ctx.synchronize().unwrap();
     drop(graph);
@@ -209,21 +215,27 @@ fn qwen35_top8_assign_and_shared_combine_match_cpu_reference() {
         &Tensor::from_bf16(vec![tokens], &gate_values).unwrap(),
     );
     let mut output = zeros(&ctx, vec![tokens, hidden], DType::BF16);
-    let mut combine = || ops::routed_moe_combine(
-        &ctx,
-        RoutedMoeCombineArgs {
-            assignment_output: &assignment_output,
-            assignment_token_ids: &assignment_token_ids,
-            assignment_weights: &assignment_weights,
-            token_assignment_indices: &token_assignment_indices,
-            shared_output: &shared_output,
-            shared_gate_logits: &shared_gate_logits,
-            output: &mut output,
-        },
-    )
-    .unwrap();
+    let mut combine = || {
+        ops::routed_moe_combine(
+            &ctx,
+            RoutedMoeCombineArgs {
+                assignment_output: &assignment_output,
+                assignment_token_ids: &assignment_token_ids,
+                assignment_weights: &assignment_weights,
+                token_assignment_indices: &token_assignment_indices,
+                shared_output: &shared_output,
+                shared_gate_logits: &shared_gate_logits,
+                output: &mut output,
+            },
+        )
+        .unwrap()
+    };
     combine();
-    let graph=apxinf_cuda_new::capture(&ctx, || {combine();Ok(())}).unwrap();
+    let graph = apxinf_cuda_new::capture(&ctx, || {
+        combine();
+        Ok(())
+    })
+    .unwrap();
     graph.replay().unwrap();
     ctx.synchronize().unwrap();
     drop(graph);
@@ -270,60 +282,151 @@ fn qwen35_top8_assign_and_shared_combine_match_cpu_reference() {
 
 #[test]
 fn route_rejects_alias_and_invalid_contracts_without_writing() {
-    let ctx=CudaContext::new(0).unwrap();
-    let logits=to_cuda(&ctx,&Tensor::from_f32(vec![1,4],&[0.0,1.0,2.0,3.0]).unwrap());
-    let mut ids=zeros(&ctx,vec![1,2],DType::I32);
-    let mut weights=zeros(&ctx,vec![1,2],DType::F32);
-    for config in [RoutedMoeConfig::new(4,0),RoutedMoeConfig::new(4,5),RoutedMoeConfig::new(257,2)] {
-        assert!(ops::routed_moe_route_topk(&ctx,RoutedMoeRouteTopkArgs{config,logits:&logits,expert_ids:&mut ids,expert_weights:&mut weights}).is_err());
+    let ctx = CudaContext::new(0).unwrap();
+    let logits = to_cuda(
+        &ctx,
+        &Tensor::from_f32(vec![1, 4], &[0.0, 1.0, 2.0, 3.0]).unwrap(),
+    );
+    let mut ids = zeros(&ctx, vec![1, 2], DType::I32);
+    let mut weights = zeros(&ctx, vec![1, 2], DType::F32);
+    for config in [
+        RoutedMoeConfig::new(4, 0),
+        RoutedMoeConfig::new(4, 5),
+        RoutedMoeConfig::new(257, 2),
+    ] {
+        assert!(ops::routed_moe_route_topk(
+            &ctx,
+            RoutedMoeRouteTopkArgs {
+                config,
+                logits: &logits,
+                expert_ids: &mut ids,
+                expert_weights: &mut weights
+            }
+        )
+        .is_err());
     }
-    let mut alias=CudaBuffer::from_tensor(&logits).unwrap().view(0,8).unwrap().as_tensor(Shape::new(vec![1,2]),DType::I32).unwrap();
-    assert!(ops::routed_moe_route_topk(&ctx,RoutedMoeRouteTopkArgs{config:RoutedMoeConfig::new(4,2),logits:&logits,expert_ids:&mut alias,expert_weights:&mut weights}).is_err());
-    assert_eq!(read_f32(&logits),vec![0.0,1.0,2.0,3.0]);
-    assert_eq!(read_i32(&ids),vec![0,0]);
-    assert_eq!(read_f32(&weights),vec![0.0,0.0]);
-    eprintln!("MoE rejection checks: zero/excess top-k, >256 experts, aliased output; inputs unchanged");
+    let mut alias = CudaBuffer::from_tensor(&logits)
+        .unwrap()
+        .view(0, 8)
+        .unwrap()
+        .as_tensor(Shape::new(vec![1, 2]), DType::I32)
+        .unwrap();
+    assert!(ops::routed_moe_route_topk(
+        &ctx,
+        RoutedMoeRouteTopkArgs {
+            config: RoutedMoeConfig::new(4, 2),
+            logits: &logits,
+            expert_ids: &mut alias,
+            expert_weights: &mut weights
+        }
+    )
+    .is_err());
+    assert_eq!(read_f32(&logits), vec![0.0, 1.0, 2.0, 3.0]);
+    assert_eq!(read_i32(&ids), vec![0, 0]);
+    assert_eq!(read_f32(&weights), vec![0.0, 0.0]);
+    eprintln!(
+        "MoE rejection checks: zero/excess top-k, >256 experts, aliased output; inputs unchanged"
+    );
 }
 
 #[test]
 fn nonfinite_logits_never_select_padding_lanes() {
-    let ctx=CudaContext::new(0).unwrap();
-    for values in [[0.0,f32::NEG_INFINITY],[f32::NEG_INFINITY;2],[f32::NAN,0.0]] {
-        let logits=to_cuda(&ctx,&Tensor::from_f32(vec![1,2],&values).unwrap());
-        let mut ids=zeros(&ctx,vec![1,2],DType::I32);
-        let mut weights=zeros(&ctx,vec![1,2],DType::F32);
-        ops::routed_moe_route_topk(&ctx,RoutedMoeRouteTopkArgs{config:RoutedMoeConfig::new(2,2),logits:&logits,expert_ids:&mut ids,expert_weights:&mut weights}).unwrap();
+    let ctx = CudaContext::new(0).unwrap();
+    for values in [
+        [0.0, f32::NEG_INFINITY],
+        [f32::NEG_INFINITY; 2],
+        [f32::NAN, 0.0],
+    ] {
+        let logits = to_cuda(&ctx, &Tensor::from_f32(vec![1, 2], &values).unwrap());
+        let mut ids = zeros(&ctx, vec![1, 2], DType::I32);
+        let mut weights = zeros(&ctx, vec![1, 2], DType::F32);
+        ops::routed_moe_route_topk(
+            &ctx,
+            RoutedMoeRouteTopkArgs {
+                config: RoutedMoeConfig::new(2, 2),
+                logits: &logits,
+                expert_ids: &mut ids,
+                expert_weights: &mut weights,
+            },
+        )
+        .unwrap();
         ctx.synchronize().unwrap();
-        let ids=read_i32(&ids);
-        assert!(ids.iter().all(|id| (0..2).contains(id)),"padding lane escaped: {ids:?}");
-        assert_ne!(ids[0],ids[1]);
+        let ids = read_i32(&ids);
+        assert!(
+            ids.iter().all(|id| (0..2).contains(id)),
+            "padding lane escaped: {ids:?}"
+        );
+        assert_ne!(ids[0], ids[1]);
     }
     eprintln!("MoE E=2 top_k=2: NaN/-inf inputs remain memory-safe (outside finite-logit mathematical domain)");
 }
 
 #[test]
 fn add_shared_extreme_gates_and_topk_graph_match_expected() {
-    let ctx=CudaContext::new(0).unwrap();
-    let routed=to_cuda(&ctx,&Tensor::from_f32(vec![2,2],&[1.0,2.0,3.0,4.0]).unwrap());
-    let shared=to_cuda(&ctx,&Tensor::from_f32(vec![2,2],&[4.0,6.0,8.0,10.0]).unwrap());
-    let gates=to_cuda(&ctx,&Tensor::from_f32(vec![2],&[-100.0,100.0]).unwrap());
-    let mut out=zeros(&ctx,vec![2,2],DType::F32);
-    let mut run=|| ops::routed_moe_add_shared(&ctx,apxinf_cuda_new::RoutedMoeAddSharedArgs{routed_output:&routed,shared_output:&shared,shared_gate_logits:&gates,output:&mut out}).unwrap();
+    let ctx = CudaContext::new(0).unwrap();
+    let routed = to_cuda(
+        &ctx,
+        &Tensor::from_f32(vec![2, 2], &[1.0, 2.0, 3.0, 4.0]).unwrap(),
+    );
+    let shared = to_cuda(
+        &ctx,
+        &Tensor::from_f32(vec![2, 2], &[4.0, 6.0, 8.0, 10.0]).unwrap(),
+    );
+    let gates = to_cuda(&ctx, &Tensor::from_f32(vec![2], &[-100.0, 100.0]).unwrap());
+    let mut out = zeros(&ctx, vec![2, 2], DType::F32);
+    let mut run = || {
+        ops::routed_moe_add_shared(
+            &ctx,
+            apxinf_cuda_new::RoutedMoeAddSharedArgs {
+                routed_output: &routed,
+                shared_output: &shared,
+                shared_gate_logits: &gates,
+                output: &mut out,
+            },
+        )
+        .unwrap()
+    };
     run();
-    let graph=apxinf_cuda_new::capture(&ctx,||{run();Ok(())}).unwrap();
+    let graph = apxinf_cuda_new::capture(&ctx, || {
+        run();
+        Ok(())
+    })
+    .unwrap();
     graph.replay().unwrap();
     ctx.synchronize().unwrap();
-    drop(graph);drop(run);
-    assert_eq!(read_f32(&out),vec![1.0,2.0,11.0,14.0]);
-    assert_eq!(read_f32(&routed),vec![1.0,2.0,3.0,4.0]);
-    let logits=to_cuda(&ctx,&Tensor::from_f32(vec![1,4],&[2.0,2.0,0.0,-2.0]).unwrap());
-    let mut ids=zeros(&ctx,vec![1,2],DType::I32);
-    let mut weights=zeros(&ctx,vec![1,2],DType::F32);
-    let mut route=|| ops::routed_moe_route_topk(&ctx,RoutedMoeRouteTopkArgs{config:RoutedMoeConfig::new(4,2),logits:&logits,expert_ids:&mut ids,expert_weights:&mut weights}).unwrap();
+    drop(graph);
+    drop(run);
+    assert_eq!(read_f32(&out), vec![1.0, 2.0, 11.0, 14.0]);
+    assert_eq!(read_f32(&routed), vec![1.0, 2.0, 3.0, 4.0]);
+    let logits = to_cuda(
+        &ctx,
+        &Tensor::from_f32(vec![1, 4], &[2.0, 2.0, 0.0, -2.0]).unwrap(),
+    );
+    let mut ids = zeros(&ctx, vec![1, 2], DType::I32);
+    let mut weights = zeros(&ctx, vec![1, 2], DType::F32);
+    let mut route = || {
+        ops::routed_moe_route_topk(
+            &ctx,
+            RoutedMoeRouteTopkArgs {
+                config: RoutedMoeConfig::new(4, 2),
+                logits: &logits,
+                expert_ids: &mut ids,
+                expert_weights: &mut weights,
+            },
+        )
+        .unwrap()
+    };
     route();
-    let graph=apxinf_cuda_new::capture(&ctx,||{route();Ok(())}).unwrap();
-    graph.replay().unwrap();ctx.synchronize().unwrap();drop(graph);drop(route);
-    assert_eq!(read_i32(&ids),vec![0,1]);
-    assert_eq!(read_f32(&weights),vec![0.5,0.5]);
+    let graph = apxinf_cuda_new::capture(&ctx, || {
+        route();
+        Ok(())
+    })
+    .unwrap();
+    graph.replay().unwrap();
+    ctx.synchronize().unwrap();
+    drop(graph);
+    drop(route);
+    assert_eq!(read_i32(&ids), vec![0, 1]);
+    assert_eq!(read_f32(&weights), vec![0.5, 0.5]);
     eprintln!("MoE E=4 K=2 M=1 topk + M=2 H=2 add_shared: graph max_abs=0");
 }

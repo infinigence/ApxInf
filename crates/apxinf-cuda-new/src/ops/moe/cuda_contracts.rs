@@ -150,7 +150,20 @@ pub(crate) fn normalize_route(
     ctx: &CudaContext,
     args: RoutedMoeRouteArgs<'_>,
 ) -> Result<NormalizedRoute> {
-    validate_aliases(ctx,&[&args.logits],&[&args.expert_ids,&args.expert_weights,&args.assignment_expert_ids,&args.assignment_token_ids,&args.assignment_slots,&args.token_assignment_indices,&args.assignment_weights,&args.expert_offsets])?;
+    validate_aliases(
+        ctx,
+        &[&args.logits],
+        &[
+            &args.expert_ids,
+            &args.expert_weights,
+            &args.assignment_expert_ids,
+            &args.assignment_token_ids,
+            &args.assignment_slots,
+            &args.token_assignment_indices,
+            &args.assignment_weights,
+            &args.expert_offsets,
+        ],
+    )?;
 
     args.config.validate()?;
     if args.config.experts > 256 || args.config.top_k > 8 {
@@ -208,7 +221,8 @@ pub(crate) fn normalize_route(
     let spec = abi::RouteSpec {
         version: abi::ROUTE_SPEC_VERSION,
         logits_dtype: dtype_code,
-        tokens: i32::try_from(tokens).map(|value| value as u32)
+        tokens: i32::try_from(tokens)
+            .map(|value| value as u32)
             .map_err(|_| invalid("routed MoE token count exceeds the CUDA range"))?,
         experts: u32::try_from(args.config.experts)
             .map_err(|_| invalid("routed MoE expert count exceeds the CUDA range"))?,
@@ -249,7 +263,11 @@ pub(crate) fn normalize_route_topk(
     ctx: &CudaContext,
     args: RoutedMoeRouteTopkArgs<'_>,
 ) -> Result<NormalizedRouteTopk> {
-    validate_aliases(ctx,&[&args.logits],&[&args.expert_ids,&args.expert_weights])?;
+    validate_aliases(
+        ctx,
+        &[&args.logits],
+        &[&args.expert_ids, &args.expert_weights],
+    )?;
 
     args.config.validate()?;
     if args.config.experts > 256 || args.config.top_k > 8 {
@@ -285,7 +303,8 @@ pub(crate) fn normalize_route_topk(
     let spec = abi::RouteSpec {
         version: abi::ROUTE_SPEC_VERSION,
         logits_dtype: supported_float(logits_dtype)?,
-        tokens: i32::try_from(tokens).map(|value| value as u32)
+        tokens: i32::try_from(tokens)
+            .map(|value| value as u32)
             .map_err(|_| invalid("routed MoE token count exceeds the CUDA range"))?,
         experts: u32::try_from(args.config.experts)
             .map_err(|_| invalid("routed MoE expert count exceeds the CUDA range"))?,
@@ -316,7 +335,18 @@ pub(crate) fn normalize_combine(
     ctx: &CudaContext,
     args: RoutedMoeCombineArgs<'_>,
 ) -> Result<NormalizedCombine> {
-    validate_aliases(ctx,&[&args.assignment_output,&args.assignment_token_ids,&args.assignment_weights,&args.token_assignment_indices,&args.shared_output,&args.shared_gate_logits],&[&args.output])?;
+    validate_aliases(
+        ctx,
+        &[
+            &args.assignment_output,
+            &args.assignment_token_ids,
+            &args.assignment_weights,
+            &args.token_assignment_indices,
+            &args.shared_output,
+            &args.shared_gate_logits,
+        ],
+        &[&args.output],
+    )?;
 
     let assignment_shape = args.assignment_output.shape().dims();
     let output_shape = args.output.shape().dims();
@@ -365,13 +395,16 @@ pub(crate) fn normalize_combine(
     let spec = abi::CombineSpec {
         version: abi::COMBINE_SPEC_VERSION,
         dtype: dtype_code,
-        tokens: i32::try_from(tokens).map(|value| value as u32)
+        tokens: i32::try_from(tokens)
+            .map(|value| value as u32)
             .map_err(|_| invalid("routed MoE token count exceeds the CUDA range"))?,
-        routes: i32::try_from(routes).map(|value| value as u32)
+        routes: i32::try_from(routes)
+            .map(|value| value as u32)
             .map_err(|_| invalid("routed MoE route count exceeds the CUDA range"))?,
         top_k: u32::try_from(top_k)
             .map_err(|_| invalid("routed MoE top_k exceeds the CUDA range"))?,
-        hidden: i32::try_from(hidden).map(|value| value as u32)
+        hidden: i32::try_from(hidden)
+            .map(|value| value as u32)
             .map_err(|_| invalid("routed MoE hidden width exceeds the CUDA range"))?,
     };
     let bindings = abi::CombineBindings {
@@ -403,7 +436,15 @@ pub(crate) fn normalize_add_shared(
     ctx: &CudaContext,
     args: RoutedMoeAddSharedArgs<'_>,
 ) -> Result<NormalizedAddShared> {
-    validate_aliases(ctx,&[&args.routed_output,&args.shared_output,&args.shared_gate_logits],&[&args.output])?;
+    validate_aliases(
+        ctx,
+        &[
+            &args.routed_output,
+            &args.shared_output,
+            &args.shared_gate_logits,
+        ],
+        &[&args.output],
+    )?;
 
     let shape = args.routed_output.shape().dims();
     if shape.len() != 2 || shape[0] == 0 || shape[1] == 0 {
@@ -419,12 +460,15 @@ pub(crate) fn normalize_add_shared(
     let spec = abi::CombineSpec {
         version: abi::COMBINE_SPEC_VERSION,
         dtype: supported_float(activation_dtype)?,
-        tokens: i32::try_from(tokens).map(|value| value as u32)
+        tokens: i32::try_from(tokens)
+            .map(|value| value as u32)
             .map_err(|_| invalid("routed MoE token count exceeds the CUDA range"))?,
-        routes: i32::try_from(tokens).map(|value| value as u32)
+        routes: i32::try_from(tokens)
+            .map(|value| value as u32)
             .map_err(|_| invalid("routed MoE token count exceeds the CUDA range"))?,
         top_k: 1,
-        hidden: i32::try_from(hidden).map(|value| value as u32)
+        hidden: i32::try_from(hidden)
+            .map(|value| value as u32)
             .map_err(|_| invalid("routed MoE hidden width exceeds the CUDA range"))?,
     };
     let bindings = abi::AddSharedBindings {
@@ -459,7 +503,38 @@ pub(crate) fn normalize_nvfp4_experts(
     ctx: &CudaContext,
     args: RoutedMoeNvfp4ExpertsArgs<'_>,
 ) -> Result<NormalizedNvfp4Experts> {
-    validate_aliases(ctx,&[&args.input,&args.assignment_expert_ids,&args.assignment_token_ids,&args.expert_gate.packed_weight,&args.expert_gate.block_scales,&args.expert_gate.alpha,&args.expert_up.packed_weight,&args.expert_up.block_scales,&args.expert_up.alpha,&args.expert_down.packed_weight,&args.expert_down.block_scales,&args.expert_down.alpha,&args.shared_gate.packed_weight,&args.shared_gate.block_scales,&args.shared_gate.alpha,&args.shared_up.packed_weight,&args.shared_up.block_scales,&args.shared_up.alpha,&args.shared_down.packed_weight,&args.shared_down.block_scales,&args.shared_down.alpha],&[&args.route_intermediate,&args.shared_intermediate,&args.assignment_output,&args.shared_output])?;
+    validate_aliases(
+        ctx,
+        &[
+            &args.input,
+            &args.assignment_expert_ids,
+            &args.assignment_token_ids,
+            &args.expert_gate.packed_weight,
+            &args.expert_gate.block_scales,
+            &args.expert_gate.alpha,
+            &args.expert_up.packed_weight,
+            &args.expert_up.block_scales,
+            &args.expert_up.alpha,
+            &args.expert_down.packed_weight,
+            &args.expert_down.block_scales,
+            &args.expert_down.alpha,
+            &args.shared_gate.packed_weight,
+            &args.shared_gate.block_scales,
+            &args.shared_gate.alpha,
+            &args.shared_up.packed_weight,
+            &args.shared_up.block_scales,
+            &args.shared_up.alpha,
+            &args.shared_down.packed_weight,
+            &args.shared_down.block_scales,
+            &args.shared_down.alpha,
+        ],
+        &[
+            &args.route_intermediate,
+            &args.shared_intermediate,
+            &args.assignment_output,
+            &args.shared_output,
+        ],
+    )?;
 
     args.config.validate()?;
     if args.config.experts > 256 {
@@ -578,15 +653,19 @@ pub(crate) fn normalize_nvfp4_experts(
     let spec = abi::Nvfp4ExpertsSpec {
         version: abi::NVFP4_EXPERTS_SPEC_VERSION,
         dtype: dtype(DType::BF16)?,
-        tokens: i32::try_from(tokens).map(|value| value as u32)
+        tokens: i32::try_from(tokens)
+            .map(|value| value as u32)
             .map_err(|_| invalid("routed NVFP4 token count exceeds the CUDA range"))?,
-        routes: i32::try_from(routes).map(|value| value as u32)
+        routes: i32::try_from(routes)
+            .map(|value| value as u32)
             .map_err(|_| invalid("routed NVFP4 route count exceeds the CUDA range"))?,
         experts: u32::try_from(args.config.experts)
             .map_err(|_| invalid("routed NVFP4 expert count exceeds the CUDA range"))?,
-        hidden: i32::try_from(hidden).map(|value| value as u32)
+        hidden: i32::try_from(hidden)
+            .map(|value| value as u32)
             .map_err(|_| invalid("routed NVFP4 hidden width exceeds the CUDA range"))?,
-        intermediate: i32::try_from(args.intermediate).map(|value| value as u32)
+        intermediate: i32::try_from(args.intermediate)
+            .map(|value| value as u32)
             .map_err(|_| invalid("routed NVFP4 intermediate width exceeds the CUDA range"))?,
         block_size: args.block_size,
         scale_layout: 1,
@@ -655,21 +734,30 @@ pub(crate) fn normalize_nvfp4_experts(
 /// Fixed operators never read tensor contents during normalization. Validate
 /// physical storage intervals so safe callers cannot alias read-only inputs
 /// with outputs, including two differently-shaped views of one allocation.
-fn validate_aliases(ctx:&CudaContext, inputs:&[&Tensor], outputs:&[&Tensor])->Result<()> {
-    let interval = |tensor:&Tensor| -> Result<(usize,usize)> {
-        if tensor.device()!=apxinf_core::Device::Cuda(ctx.device_id()) {
+fn validate_aliases(ctx: &CudaContext, inputs: &[&Tensor], outputs: &[&Tensor]) -> Result<()> {
+    let interval = |tensor: &Tensor| -> Result<(usize, usize)> {
+        if tensor.device() != apxinf_core::Device::Cuda(ctx.device_id()) {
             return Err(invalid("routed MoE tensors must be on the context device"));
         }
-        let buffer=CudaBuffer::from_tensor(tensor).map_err(apxinf_core::Error::Cuda)?;
-        let start=buffer.ptr() as usize;
-        let end=start.checked_add(buffer.len()).ok_or_else(||invalid("routed MoE storage interval overflow"))?;
-        Ok((start,end))
+        let buffer = CudaBuffer::from_tensor(tensor).map_err(apxinf_core::Error::Cuda)?;
+        let start = buffer.ptr() as usize;
+        let end = start
+            .checked_add(buffer.len())
+            .ok_or_else(|| invalid("routed MoE storage interval overflow"))?;
+        Ok((start, end))
     };
-    let reads=inputs.iter().map(|t|interval(t)).collect::<Result<Vec<_>>>()?;
-    let mut writes=Vec::new();
+    let reads = inputs
+        .iter()
+        .map(|t| interval(t))
+        .collect::<Result<Vec<_>>>()?;
+    let mut writes = Vec::new();
     for tensor in outputs {
-        let range=interval(tensor)?;
-        if reads.iter().chain(writes.iter()).any(|&(start,end)|range.0<end && start<range.1) {
+        let range = interval(tensor)?;
+        if reads
+            .iter()
+            .chain(writes.iter())
+            .any(|&(start, end)| range.0 < end && start < range.1)
+        {
             return Err(invalid("routed MoE output aliases another binding"));
         }
         writes.push(range);
