@@ -10,6 +10,7 @@ pub(crate) mod gdn;
 pub(crate) mod gemm;
 pub(crate) mod norm;
 pub(crate) mod pointwise;
+pub(crate) mod prefetch;
 pub(crate) mod preprocess;
 pub(crate) mod quantization;
 pub(crate) mod relative_attention;

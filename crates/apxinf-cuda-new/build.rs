@@ -458,6 +458,7 @@ fn main() {
         "conv3d.cu",
         "recurrence.cu",
         "reduction.cu",
+        "prefetch/l2_prefetch.cu",
     ]
     .map(|source| adapters.join(source))
     .to_vec();

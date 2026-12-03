@@ -339,8 +339,9 @@ int launch(
 
   StrideA stride_a = cutlass::make_cute_packed_stride(
       StrideA{}, cute::make_shape(m, k, 1));
+  // CUTLASS indexes B by (N, K, L), including a row-major [K, N] weight.
   StrideB stride_b = cutlass::make_cute_packed_stride(
-      StrideB{}, cute::make_shape(k, n, 1));
+      StrideB{}, cute::make_shape(n, k, 1));
   StrideD stride_d = cutlass::make_cute_packed_stride(
       StrideD{}, cute::make_shape(m, n, 1));
   typename Kernel::MainloopArguments mainloop{

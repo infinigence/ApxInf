@@ -213,6 +213,59 @@ __global__ void split_qkv_rope(const T* qkv, const T* bias, T* q, T* k, T* v,
   }
 }
 
+// split_qkv_rope with every projection head of one token in one block: the
+// same per-element arithmetic (bitwise equal), but `tokens` blocks instead of
+// tokens * heads tiny ones, whose launch rate bounds prefill-sized calls.
+//
+// Launch: grid (tokens), block >= head_dim / 2.
+template <class T>
+__global__ void split_qkv_rope_token(const T* qkv, const T* bias, T* q, T* k,
+                                     T* v, int tokens, int q_heads,
+                                     int kv_heads, int head_dim, float theta,
+                                     int position_offset,
+                                     int kv_output_offset) {
+  const int token = blockIdx.x;
+  const int half_dim = head_dim / 2;
+  const int pair = threadIdx.x;
+  if (token >= tokens || pair >= half_dim) return;
+  const int q_width = q_heads * head_dim;
+  const int kv_width = kv_heads * head_dim;
+  const int fused_width = q_width + 2 * kv_width;
+  const int position = position_offset + token;
+  const float frequency = powf(theta, -static_cast<float>(pair) / half_dim);
+  float sine, cosine;
+  sincosf(position * frequency, &sine, &cosine);
+  const int heads = q_heads + 2 * kv_heads;
+  for (int projection_head = 0; projection_head < heads; ++projection_head) {
+    const int source = token * fused_width + projection_head * head_dim;
+    float first = to_float(qkv[source + pair]);
+    float second = to_float(qkv[source + half_dim + pair]);
+    if (bias != nullptr) {
+      first += to_float(bias[projection_head * head_dim + pair]);
+      second += to_float(bias[projection_head * head_dim + half_dim + pair]);
+    }
+    if (projection_head < q_heads) {
+      const int destination = (token * q_heads + projection_head) * head_dim;
+      q[destination + pair] = from_float<T>(first * cosine - second * sine);
+      q[destination + half_dim + pair] =
+          from_float<T>(second * cosine + first * sine);
+    } else if (projection_head < q_heads + kv_heads) {
+      const int head = projection_head - q_heads;
+      const int destination =
+          ((kv_output_offset + token) * kv_heads + head) * head_dim;
+      k[destination + pair] = from_float<T>(first * cosine - second * sine);
+      k[destination + half_dim + pair] =
+          from_float<T>(second * cosine + first * sine);
+    } else {
+      const int head = projection_head - q_heads - kv_heads;
+      const int destination =
+          ((kv_output_offset + token) * kv_heads + head) * head_dim;
+      v[destination + pair] = from_float<T>(first);
+      v[destination + half_dim + pair] = from_float<T>(second);
+    }
+  }
+}
+
 // Splits a packed [tokens, 3 * projection_width] projection with an optional
 // fused bias and no rotation; this is the vision tower's MHA layout, where Q,
 // K and V all have the same width.
