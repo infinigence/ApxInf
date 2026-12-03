@@ -116,9 +116,29 @@ pub(crate) struct Nvfp4ExpertsBindings {
 }
 
 unsafe extern "C" {
-pub(crate) fn apxinf_moe_route_topk(runtime:Runtime,spec:*const RouteSpec,bindings:*const RouteBindings)->i32;
-pub(crate) fn apxinf_moe_route_topk_only(runtime:Runtime,spec:*const RouteSpec,bindings:*const RouteBindings)->i32;
-pub(crate) fn apxinf_moe_combine(runtime:Runtime,spec:*const CombineSpec,bindings:*const CombineBindings)->i32;
-pub(crate) fn apxinf_moe_add_shared(runtime:Runtime,spec:*const CombineSpec,bindings:*const AddSharedBindings)->i32;
-pub(crate) fn apxinf_moe_nvfp4_experts(runtime:Runtime,spec:*const Nvfp4ExpertsSpec,bindings:*const Nvfp4ExpertsBindings)->i32;
+    pub(crate) fn apxinf_moe_route_topk(
+        runtime: Runtime,
+        spec: *const RouteSpec,
+        bindings: *const RouteBindings,
+    ) -> i32;
+    pub(crate) fn apxinf_moe_route_topk_only(
+        runtime: Runtime,
+        spec: *const RouteSpec,
+        bindings: *const RouteBindings,
+    ) -> i32;
+    pub(crate) fn apxinf_moe_combine(
+        runtime: Runtime,
+        spec: *const CombineSpec,
+        bindings: *const CombineBindings,
+    ) -> i32;
+    pub(crate) fn apxinf_moe_add_shared(
+        runtime: Runtime,
+        spec: *const CombineSpec,
+        bindings: *const AddSharedBindings,
+    ) -> i32;
+    pub(crate) fn apxinf_moe_nvfp4_experts(
+        runtime: Runtime,
+        spec: *const Nvfp4ExpertsSpec,
+        bindings: *const Nvfp4ExpertsBindings,
+    ) -> i32;
 }

@@ -242,7 +242,11 @@ fn expert_alpha(base: f32, step: f32, expert: usize) -> f32 {
 }
 
 fn assert_bf16_close(actual: &[f32], expected: &[f32], label: &str) {
-    let max_abs = actual.iter().zip(expected).map(|(a,b)|(a-b).abs()).fold(0.0f32,f32::max);
+    let max_abs = actual
+        .iter()
+        .zip(expected)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
     eprintln!("MoE W4A16 E={EXPERTS} top_k={TOP_K} M=1 H={HIDDEN} I={INTERMEDIATE} {label}: max_abs={max_abs}");
     assert_eq!(actual.len(), expected.len());
     for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
@@ -423,7 +427,11 @@ fn qwen35_decode_top8_nvfp4_experts_match_cpu_dequant_reference() {
     // host launch and synchronization jitter without changing the oracle.
     run_experts();
     ctx.synchronize().unwrap();
-    let graph=apxinf_cuda_new::capture(&ctx, || {run_experts();Ok(())}).unwrap();
+    let graph = apxinf_cuda_new::capture(&ctx, || {
+        run_experts();
+        Ok(())
+    })
+    .unwrap();
     graph.replay().unwrap();
     ctx.synchronize().unwrap();
     drop(graph);
@@ -469,7 +477,11 @@ fn qwen35_decode_top8_nvfp4_experts_match_cpu_dequant_reference() {
             expert_alpha(0.002, 0.0001, expert),
         ));
     }
-    assert_eq!(read_bf16(&input), input_values.iter().map(|v|v.to_f32()).collect::<Vec<_>>(), "expert input must remain read-only");
+    assert_eq!(
+        read_bf16(&input),
+        input_values.iter().map(|v| v.to_f32()).collect::<Vec<_>>(),
+        "expert input must remain read-only"
+    );
     let expected_shared = cpu_expert(&input_f32, 0, true, 0.18, 0.09, 0.0015);
     assert_bf16_close(
         &read_bf16(&assignment_output),
