@@ -491,6 +491,38 @@ cudaError_t launch_split_head_major_cache(const apxinf_rope_spec_t& spec,
   auto stream = static_cast<cudaStream_t>(bindings.stream);
   const uint32_t tokens = static_cast<uint32_t>(spec.tokens);
   const uint32_t capacity = static_cast<uint32_t>(spec.cache_capacity);
+  const bool vec8_ok =
+      bindings.bias == nullptr && spec.head_dim <= 256 &&
+      (spec.head_dim % 16) == 0 &&
+      (reinterpret_cast<uintptr_t>(bindings.qkv) % 16) == 0 &&
+      (reinterpret_cast<uintptr_t>(bindings.q) % 16) == 0 &&
+      (reinterpret_cast<uintptr_t>(bindings.k) % 16) == 0 &&
+      (reinterpret_cast<uintptr_t>(bindings.v) % 16) == 0;
+  if (vec8_ok) {
+    if (spec.head_dim <= 128) {
+      const uint32_t blocks = (tokens + 1) / 2;
+      split_qkv_rope_head_major_cache_bf16_vec8_kernel<2>
+          <<<blocks, 128, 0, stream>>>(
+              static_cast<const __nv_bfloat16*>(bindings.qkv),
+              static_cast<__nv_bfloat16*>(bindings.q),
+              static_cast<__nv_bfloat16*>(bindings.k),
+              static_cast<__nv_bfloat16*>(bindings.v), spec.head_dim,
+              spec.q_heads, spec.kv_heads, tokens, capacity,
+              bindings.position_offset, bindings.kv_output_offset,
+              bindings.theta);
+    } else {
+      split_qkv_rope_head_major_cache_bf16_vec8_kernel<1>
+          <<<tokens, 128, 0, stream>>>(
+              static_cast<const __nv_bfloat16*>(bindings.qkv),
+              static_cast<__nv_bfloat16*>(bindings.q),
+              static_cast<__nv_bfloat16*>(bindings.k),
+              static_cast<__nv_bfloat16*>(bindings.v), spec.head_dim,
+              spec.q_heads, spec.kv_heads, tokens, capacity,
+              bindings.position_offset, bindings.kv_output_offset,
+              bindings.theta);
+    }
+    return cudaGetLastError();
+  }
   // tokens on X (2^31-1); heads on Y; dim tiles on Z — avoids 65535 Y/Z cap.
   dim3 grid(tokens, spec.q_heads + 2 * spec.kv_heads,
             (spec.head_dim + kDecodeThreads - 1) / kDecodeThreads);
