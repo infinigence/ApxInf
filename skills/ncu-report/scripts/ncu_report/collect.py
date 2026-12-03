@@ -76,12 +76,13 @@ def _ncu(profile: Profile, binary: str, sudo: bool, *args: str, timeout: int = 1
                 stdin_text=_stdin_for_sudo(sudo))
 
 
-def _sudo_ok() -> bool:
+def _sudo_ok(binary: str) -> bool:
     password = sudo_password()
     if password:
         code, _, _ = _run(["sudo", "-S", "-v"], timeout=30, stdin_text=password + "\n")
         return code == 0
-    code, _, _ = _run(["sudo", "-n", "true"], timeout=20)
+    # Boards may authorize only the profiler via sudoers.
+    code, _, _ = _run(["sudo", "-n", binary, "--version"], timeout=20)
     return code == 0
 
 
@@ -137,7 +138,7 @@ def probe(profile: Profile, *, binary: str | None = None, force_sudo: bool | Non
         return out
 
     want_sudo = profile.requiring_sudo() if force_sudo is None else force_sudo
-    out.sudo = want_sudo and _sudo_ok()
+    out.sudo = want_sudo and _sudo_ok(out.binary)
 
     code, stdout, stderr = _ncu(profile, out.binary, out.sudo, "--version", timeout=60)
     out.version = (stdout or stderr).strip().splitlines()[0] if (stdout or stderr).strip() else ""
