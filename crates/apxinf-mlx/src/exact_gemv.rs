@@ -8,6 +8,34 @@ use crate::{Array, MetalKernel, MlxDType, Stream, TemplateArg};
 use apxinf_core::Result;
 use std::cell::OnceCell;
 
+/// Deterministic per-(seed, pos, token) Gumbel(0, 1) noise via SplitMix64.
+/// Matches `et_gumbel` in `GUMBEL_HEADER` so GPU and host paths draw the exact
+/// same noise for every `(seed, pos, token)`.
+#[inline]
+pub fn gumbel_noise_f32(seed: u64, pos: u32, token: u32) -> f32 {
+    let mut x = seed
+        ^ u64::from(pos).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ u64::from(token).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    let u = (((x >> 40) & 0x00FF_FFFF) as f32 + 0.5) * (1.0 / 16_777_216.0);
+    -(-u.ln()).ln()
+}
+
+const GUMBEL_HEADER: &str = r#"
+static inline float et_gumbel(uint seed_lo, uint seed_hi, uint pos, uint token) {
+  ulong x = (ulong(seed_hi) << 32) | ulong(seed_lo);
+  x ^= ulong(pos) * 0x9E3779B97F4A7C15ULL;
+  x ^= ulong(token) * 0xBF58476D1CE4E5B9ULL;
+  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+  x ^= x >> 31;
+  const float u = (float((x >> 40) & 0x00FFFFFFu) + 0.5f) * (1.0f / 16777216.0f);
+  return -metal::precise::log(-metal::precise::log(u));
+}
+"#;
+
 const LOOPMIX_U: usize = 8;
 const LOOPMIX_TN: usize = 1;
 const LOOPMIX_PERM_U: usize = 6;
@@ -722,6 +750,11 @@ pub struct ExactGemvKernels {
     screen_final: OnceCell<MetalKernel>,
     markov_argmax_p1: OnceCell<MetalKernel>,
     markov_argmax_p2: OnceCell<MetalKernel>,
+    markov_sample_p1: OnceCell<MetalKernel>,
+    markov_sample_p2: OnceCell<MetalKernel>,
+    sample_gumbel_p1: OnceCell<MetalKernel>,
+    sample_topkp_stats: OnceCell<MetalKernel>,
+    sample_topkp_collect: OnceCell<MetalKernel>,
     accept_len: OnceCell<MetalKernel>,
 }
 
@@ -747,6 +780,11 @@ impl ExactGemvKernels {
             screen_final: OnceCell::new(),
             markov_argmax_p1: OnceCell::new(),
             markov_argmax_p2: OnceCell::new(),
+            markov_sample_p1: OnceCell::new(),
+            markov_sample_p2: OnceCell::new(),
+            sample_gumbel_p1: OnceCell::new(),
+            sample_topkp_stats: OnceCell::new(),
+            sample_topkp_collect: OnceCell::new(),
             accept_len: OnceCell::new(),
         }
     }
@@ -1445,6 +1483,628 @@ impl ExactGemvKernels {
             )?
         };
         Ok(outs.remove(0))
+    }
+
+    /// Gumbel-Max coupled draft Markov epilogue: draws the deterministic
+    /// Gumbel-perturbed argmax `argmax_i (z[i] * inv_temp + et_gumbel(seed, pos[0], i))`
+    /// in one DRAM pass over vocab and returns `[2]` U32 `[tok_id, f32_bits(prob_of_tok)]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn markov_argmax_prob_sampled(
+        &self,
+        base: &Array,
+        delta: &Array,
+        fbias: &Array,
+        vb: Option<&Array>,
+        softcap: f32,
+        pos_arr: &Array,
+        seed: u64,
+        inv_temp: f32,
+    ) -> Result<Array> {
+        const TG: usize = 256;
+        const CH: usize = 2048;
+        let n = base.numel();
+        let nc = n.div_ceil(CH);
+        let has_vb = vb.is_some();
+        let params_f = Array::from_f32(&self.stream, &[2], &[softcap, inv_temp])?;
+        let seed_u = Array::from_u32(
+            &self.stream,
+            &[2],
+            &[seed as u32, (seed >> 32) as u32],
+        )?;
+        let vb_in = vb.cloned().unwrap_or_else(|| params_f.clone());
+        let pos_u32 = if pos_arr.dtype() == MlxDType::U32 {
+            pos_arr.clone()
+        } else {
+            pos_arr.cast(MlxDType::U32)?
+        };
+
+        let p1 = self.markov_sample_p1.get_or_init(|| {
+            const SRC: &str = r#"
+    const uint tg = threadgroup_position_in_grid.x;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint start = tg * CH;
+    const float cap = params_f[0];
+    const float inv_t = params_f[1];
+    const bool use_cap = cap > 0.0f;
+    const uint seed_lo = seed_u[0];
+    const uint seed_hi = seed_u[1];
+    const uint pos = pos_u[0];
+
+    float zs[8];
+    float bs = -INFINITY;
+    float bz = -INFINITY;
+    uint bi = 0xFFFFFFFFu;
+    float max_z = -INFINITY;
+    for (uint t = 0; t < 8; ++t) {
+      const uint idx = start + tid + t * TG;
+      if (idx < N) {
+        float v = static_cast<float>(base[idx]) + static_cast<float>(delta[idx]) + static_cast<float>(fbias[idx]);
+        if (use_cap) {
+          v = cap * metal::precise::tanh(v / cap);
+        }
+        if (HAS_VB) {
+          v += static_cast<float>(vb[idx]);
+        }
+        zs[t] = v;
+        if (metal::isfinite(v)) {
+          max_z = metal::max(max_z, v);
+          const float sc = v * inv_t + et_gumbel(seed_lo, seed_hi, pos, idx);
+          if (sc > bs || (sc == bs && idx < bi)) {
+            bs = sc;
+            bz = v;
+            bi = idx;
+          }
+        }
+      } else {
+        zs[t] = -INFINITY;
+      }
+    }
+
+    threadgroup float tg_bs[8];
+    threadgroup float tg_bz[8];
+    threadgroup uint tg_bi[8];
+    threadgroup float tg_mz[8];
+    threadgroup float tg_gmz[1];
+    threadgroup float tg_sum[8];
+
+    float sms = simd_max(bs);
+    uint smi = simd_min((bs == sms) ? bi : 0xFFFFFFFFu);
+    float smz = simd_max((bi == smi && bs == sms) ? bz : -INFINITY);
+    float sm_maxz = simd_max(max_z);
+    if (lane == 0) {
+      tg_bs[sg] = sms;
+      tg_bz[sg] = smz;
+      tg_bi[sg] = smi;
+      tg_mz[sg] = sm_maxz;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+      float s = (lane < 8) ? tg_bs[lane] : -INFINITY;
+      uint i = (lane < 8) ? tg_bi[lane] : 0xFFFFFFFFu;
+      float z = (lane < 8) ? tg_bz[lane] : -INFINITY;
+      float mz = (lane < 8) ? tg_mz[lane] : -INFINITY;
+      float gs = simd_max(s);
+      uint gi = simd_min((s == gs) ? i : 0xFFFFFFFFu);
+      float gz = simd_max((i == gi && s == gs) ? z : -INFINITY);
+      float gmz = simd_max(mz);
+      if (lane == 0) {
+        tg_gmz[0] = gmz;
+        chunks[tg * 5u + 0u] = as_type<uint>(gs);
+        chunks[tg * 5u + 1u] = gi;
+        chunks[tg * 5u + 2u] = as_type<uint>(gz);
+        chunks[tg * 5u + 3u] = as_type<uint>(gmz);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float gmz = tg_gmz[0];
+    float ls = 0.0f;
+    if (metal::isfinite(gmz)) {
+      for (uint t = 0; t < 8; ++t) {
+        const uint idx = start + tid + t * TG;
+        if (idx < N && metal::isfinite(zs[t])) {
+          ls += metal::fast::exp((zs[t] - gmz) * inv_t);
+        }
+      }
+    }
+    float ss = simd_sum(ls);
+    if (lane == 0) {
+      tg_sum[sg] = ss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+      float s = (lane < 8) ? tg_sum[lane] : 0.0f;
+      float tot = simd_sum(s);
+      if (lane == 0) {
+        chunks[tg * 5u + 4u] = as_type<uint>(tot);
+      }
+    }
+"#;
+            MetalKernel::new(
+                &self.stream,
+                "apx_inkling2_markov_sample_p1",
+                &["base", "delta", "fbias", "vb", "params_f", "seed_u", "pos_u"],
+                &["chunks"],
+                SRC,
+                GUMBEL_HEADER,
+            )
+            .expect("markov_sample_p1 kernel creation failed")
+        });
+
+        let chunks_shape = [nc * 5];
+        let chunks = unsafe {
+            p1.call(
+                &[
+                    base.clone(),
+                    delta.clone(),
+                    fbias.clone(),
+                    vb_in,
+                    params_f.clone(),
+                    seed_u,
+                    pos_u32,
+                ],
+                &[(&chunks_shape[..], MlxDType::U32)],
+                [nc * TG, 1, 1],
+                [TG, 1, 1],
+                &[
+                    ("N", TemplateArg::Int(n as i32)),
+                    ("CH", TemplateArg::Int(CH as i32)),
+                    ("TG", TemplateArg::Int(TG as i32)),
+                    ("HAS_VB", TemplateArg::Bool(has_vb)),
+                ],
+            )?
+        }
+        .remove(0);
+
+        let p2 = self.markov_sample_p2.get_or_init(|| {
+            const SRC: &str = r#"
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const float inv_t = params_f[1];
+
+    float bs = -INFINITY;
+    float bz = -INFINITY;
+    uint bi = 0xFFFFFFFFu;
+    float max_z = -INFINITY;
+    for (uint c = tid; c < NC; c += TG) {
+      float s = as_type<float>(chunks[c * 5u + 0u]);
+      uint i = chunks[c * 5u + 1u];
+      float z = as_type<float>(chunks[c * 5u + 2u]);
+      float mz = as_type<float>(chunks[c * 5u + 3u]);
+      if (metal::isfinite(mz)) {
+        max_z = metal::max(max_z, mz);
+      }
+      if (s > bs || (s == bs && i < bi)) {
+        bs = s;
+        bz = z;
+        bi = i;
+      }
+    }
+
+    threadgroup float tg_bs[8];
+    threadgroup float tg_bz[8];
+    threadgroup uint tg_bi[8];
+    threadgroup float tg_mz[8];
+    threadgroup float tg_gmz[1];
+    threadgroup float tg_gbz[1];
+    threadgroup uint tg_gbi[1];
+    threadgroup float tg_sum[8];
+
+    float sms = simd_max(bs);
+    uint smi = simd_min((bs == sms) ? bi : 0xFFFFFFFFu);
+    float smz = simd_max((bi == smi && bs == sms) ? bz : -INFINITY);
+    float sm_maxz = simd_max(max_z);
+    if (lane == 0) {
+      tg_bs[sg] = sms;
+      tg_bz[sg] = smz;
+      tg_bi[sg] = smi;
+      tg_mz[sg] = sm_maxz;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+      float s = (lane < 8) ? tg_bs[lane] : -INFINITY;
+      uint i = (lane < 8) ? tg_bi[lane] : 0xFFFFFFFFu;
+      float z = (lane < 8) ? tg_bz[lane] : -INFINITY;
+      float mz = (lane < 8) ? tg_mz[lane] : -INFINITY;
+      float gs = simd_max(s);
+      uint gi = simd_min((s == gs) ? i : 0xFFFFFFFFu);
+      float gz = simd_max((i == gi && s == gs) ? z : -INFINITY);
+      float gmz = simd_max(mz);
+      if (lane == 0) {
+        tg_gmz[0] = gmz;
+        tg_gbz[0] = gz;
+        tg_gbi[0] = gi;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float gmz = tg_gmz[0];
+    float ls = 0.0f;
+    if (metal::isfinite(gmz)) {
+      for (uint c = tid; c < NC; c += TG) {
+        float mz = as_type<float>(chunks[c * 5u + 3u]);
+        float cs = as_type<float>(chunks[c * 5u + 4u]);
+        if (metal::isfinite(mz)) {
+          ls += cs * metal::fast::exp((mz - gmz) * inv_t);
+        }
+      }
+    }
+    float ss = simd_sum(ls);
+    if (lane == 0) {
+      tg_sum[sg] = ss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+      float s = (lane < 8) ? tg_sum[lane] : 0.0f;
+      float tot = simd_sum(s);
+      if (lane == 0) {
+        float p = (tot > 0.0f && metal::isfinite(tg_gbz[0]) && metal::isfinite(gmz))
+            ? (metal::fast::exp((tg_gbz[0] - gmz) * inv_t) / tot)
+            : 0.0f;
+        out[0] = tg_gbi[0];
+        out[1] = as_type<uint>(p);
+      }
+    }
+"#;
+            MetalKernel::new(
+                &self.stream,
+                "apx_inkling2_markov_sample_p2",
+                &["chunks", "params_f"],
+                &["out"],
+                SRC,
+                "",
+            )
+            .expect("markov_sample_p2 kernel creation failed")
+        });
+
+        let out_shape = [2usize];
+        let mut outs = unsafe {
+            p2.call(
+                &[chunks, params_f],
+                &[(&out_shape[..], MlxDType::U32)],
+                [TG, 1, 1],
+                [TG, 1, 1],
+                &[
+                    ("NC", TemplateArg::Int(nc as i32)),
+                    ("TG", TemplateArg::Int(TG as i32)),
+                ],
+            )?
+        };
+        Ok(outs.remove(0))
+    }
+
+    /// Exact pure-temperature GPU Gumbel-Max sampling for `[R, V]` F32 logits:
+    /// row `r` draws `argmax_v (logits[r, v] * inv_temp + et_gumbel(seed, base_pos + r, v))`,
+    /// returning `[R]` I32 lazily on GPU (chains cleanly behind verify with zero host sync).
+    pub fn sample_gumbel_gpu(
+        &self,
+        logits: &Array,
+        seed: u64,
+        base_pos: u32,
+        inv_temp: f32,
+    ) -> Result<Array> {
+        let rows = logits.shape()[0];
+        let n = logits.shape()[1];
+        let nc = n.div_ceil(ARGMAX_CH);
+        let l32 = if logits.dtype() == MlxDType::F32 {
+            logits.contiguous()?
+        } else {
+            logits.cast(MlxDType::F32)?.contiguous()?
+        };
+        let meta_u = Array::from_u32(
+            &self.stream,
+            &[3],
+            &[seed as u32, (seed >> 32) as u32, base_pos],
+        )?;
+        let inv_t_arr = Array::from_f32(&self.stream, &[1], &[inv_temp])?;
+
+        let p1 = self.sample_gumbel_p1.get_or_init(|| {
+            let src = argmax_p1_source(
+                "({ const float _z = x[r * N + i]; metal::isfinite(_z) ? (_z * inv_t[0] + et_gumbel(meta_u[0], meta_u[1], meta_u[2] + r, i)) : -INFINITY; })",
+            );
+            let hdr = format!("{ARGMAX_BETTER}\n{GUMBEL_HEADER}");
+            MetalKernel::new(
+                &self.stream,
+                "apx_inkling2_sample_gumbel_p1",
+                &["x", "meta_u", "inv_t"],
+                &["pv", "pi"],
+                &src,
+                &hdr,
+            )
+            .expect("sample_gumbel_p1 kernel creation failed")
+        });
+        let p_shape = [rows, nc];
+        let mut p1_outs = unsafe {
+            p1.call(
+                &[l32, meta_u, inv_t_arr],
+                &[
+                    (&p_shape[..], MlxDType::F32),
+                    (&p_shape[..], MlxDType::U32),
+                ],
+                [nc * ARGMAX_TG, rows, 1],
+                [ARGMAX_TG, 1, 1],
+                &[
+                    ("N", TemplateArg::Int(n as i32)),
+                    ("NC", TemplateArg::Int(nc as i32)),
+                    ("CH", TemplateArg::Int(ARGMAX_CH as i32)),
+                    ("TG", TemplateArg::Int(ARGMAX_TG as i32)),
+                ],
+            )?
+        };
+        let pi = p1_outs.pop().unwrap();
+        let pv = p1_outs.pop().unwrap();
+
+        let p2 = self.argmax_p2.get_or_init(|| {
+            let src = argmax_p2_source();
+            MetalKernel::new(
+                &self.stream,
+                "et_inkling2_argmax_p2",
+                &["pv", "pi"],
+                &["out"],
+                &src,
+                ARGMAX_BETTER,
+            )
+            .expect("argmax_p2 kernel creation failed")
+        });
+        let out_shape = [rows];
+        let out = unsafe {
+            p2.call(
+                &[pv, pi],
+                &[(&out_shape[..], MlxDType::U32)],
+                [ARGMAX_TG, rows, 1],
+                [ARGMAX_TG, 1, 1],
+                &[
+                    ("NC", TemplateArg::Int(nc as i32)),
+                    ("TG", TemplateArg::Int(ARGMAX_TG as i32)),
+                ],
+            )?
+        }
+        .remove(0);
+        out.cast(MlxDType::I32)
+    }
+
+    /// Exact multi-row Gumbel-Max sampling with arbitrary `temperature`, `top_k`, and `top_p`.
+    /// Uses GPU sparse nucleus compaction to pull only tokens within `14 * temperature` of
+    /// each row's max, then applies exact `top_k`/`top_p` filtering and deterministic
+    /// `gumbel_noise_f32(seed, base_pos + r, token)`, with full-row fallback for ultra-flat rows.
+    pub fn sample_gumbel_rows(
+        &self,
+        logits: &Array,
+        seed: u64,
+        base_pos: u32,
+        temperature: f32,
+        top_k: Option<usize>,
+        top_p: f32,
+    ) -> Result<Vec<i32>> {
+        let rows = logits.shape()[0];
+        let n = logits.shape()[1];
+        let inv_temp = 1.0 / temperature;
+        if top_k.is_none() && top_p >= 1.0 {
+            return self
+                .sample_gumbel_gpu(logits, seed, base_pos, inv_temp)?
+                .to_i32_vec();
+        }
+        const CAP: usize = 512;
+        const TG: usize = 256;
+        let l32 = if logits.dtype() == MlxDType::F32 {
+            logits.contiguous()?
+        } else {
+            logits.cast(MlxDType::F32)?.contiguous()?
+        };
+        let inv_t_arr = Array::from_f32(&self.stream, &[2], &[inv_temp, 14.0 * temperature])?;
+
+        let k_stats = self.sample_topkp_stats.get_or_init(|| {
+            const SRC: &str = r#"
+    const uint r = threadgroup_position_in_grid.y;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const float inv_t = params_f[0];
+    const device float* rowp = x + size_t(r) * N;
+
+    float lm = -INFINITY;
+    for (uint i = tid; i < N; i += TG) {
+      float v = rowp[i];
+      if (metal::isfinite(v)) lm = metal::max(lm, v);
+    }
+    threadgroup float tg_m[8];
+    threadgroup float tg_gm[1];
+    threadgroup float tg_s[8];
+    float sm = simd_max(lm);
+    if (lane == 0) tg_m[sg] = sm;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+      float m = simd_max((lane < 8) ? tg_m[lane] : -INFINITY);
+      if (lane == 0) tg_gm[0] = m;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float gm = tg_gm[0];
+    float ls = 0.0f;
+    if (metal::isfinite(gm)) {
+      for (uint i = tid; i < N; i += TG) {
+        float v = rowp[i];
+        if (metal::isfinite(v)) ls += metal::fast::exp((v - gm) * inv_t);
+      }
+    }
+    float ss = simd_sum(ls);
+    if (lane == 0) tg_s[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+      float tot = simd_sum((lane < 8) ? tg_s[lane] : 0.0f);
+      if (lane == 0) {
+        stats[r * 2u + 0u] = gm;
+        stats[r * 2u + 1u] = tot;
+      }
+    }
+"#;
+            MetalKernel::new(
+                &self.stream,
+                "apx_inkling2_sample_topkp_stats",
+                &["x", "params_f"],
+                &["stats"],
+                SRC,
+                "",
+            )
+            .expect("sample_topkp_stats kernel creation failed")
+        });
+        let stats_shape = [rows * 2];
+        let stats = unsafe {
+            k_stats.call(
+                &[l32.clone(), inv_t_arr.clone()],
+                &[(&stats_shape[..], MlxDType::F32)],
+                [TG, rows, 1],
+                [TG, 1, 1],
+                &[
+                    ("N", TemplateArg::Int(n as i32)),
+                    ("TG", TemplateArg::Int(TG as i32)),
+                ],
+            )?
+        }
+        .remove(0);
+
+        let k_col = self.sample_topkp_collect.get_or_init(|| {
+            const SRC: &str = r#"
+    const uint i = thread_position_in_grid.x;
+    const uint r = thread_position_in_grid.y;
+    if (i >= N) return;
+    const float gm = stats[r * 2u + 0u];
+    const float v = x[size_t(r) * N + i];
+    if (metal::isfinite(gm) && metal::isfinite(v) && v >= gm - params_f[1]) {
+      uint slot = atomic_fetch_add_explicit(&counts[r], 1u, memory_order_relaxed);
+      if (slot < CAP) {
+        atomic_store_explicit(&c_ids[r * CAP + slot], i, memory_order_relaxed);
+        atomic_store_explicit(&c_vals[r * CAP + slot], as_type<uint>(v), memory_order_relaxed);
+      }
+    }
+"#;
+            MetalKernel::new_with_options(
+                &self.stream,
+                "apx_inkling2_sample_topkp_collect",
+                &["x", "stats", "params_f"],
+                &["counts", "c_ids", "c_vals"],
+                SRC,
+                "",
+                true,
+                true,
+            )
+            .expect("sample_topkp_collect kernel creation failed")
+        });
+        let counts_shape = [rows];
+        let c_shape = [rows, CAP];
+        let mut col_outs = unsafe {
+            k_col.call_with_init(
+                &[l32.clone(), stats.clone(), inv_t_arr],
+                &[
+                    (&counts_shape[..], MlxDType::U32),
+                    (&c_shape[..], MlxDType::U32),
+                    (&c_shape[..], MlxDType::U32),
+                ],
+                [n.div_ceil(TG) * TG, rows, 1],
+                [TG, 1, 1],
+                &[
+                    ("N", TemplateArg::Int(n as i32)),
+                    ("CAP", TemplateArg::Int(CAP as i32)),
+                ],
+                Some(0.0),
+            )?
+        };
+        let c_vals_arr = col_outs.pop().unwrap();
+        let c_ids_arr = col_outs.pop().unwrap();
+        let counts_arr = col_outs.pop().unwrap();
+
+        let stats_host = stats.to_f32_vec()?;
+        let counts_host = counts_arr.to_u32_vec()?;
+        let ids_host = c_ids_arr.to_u32_vec()?;
+        let vals_host = c_vals_arr.to_u32_vec()?;
+
+        let mut out = Vec::with_capacity(rows);
+        let mut full_host: Option<Vec<f32>> = None;
+        for r in 0..rows {
+            let gm = stats_host[r * 2];
+            let tot = stats_host[r * 2 + 1];
+            let cnt = counts_host[r] as usize;
+            let pos = base_pos + r as u32;
+            let used_sparse = cnt > 0 && cnt <= CAP;
+            let mut cands: Vec<(u32, f32)> = if used_sparse {
+                (0..cnt)
+                    .map(|j| (ids_host[r * CAP + j], f32::from_bits(vals_host[r * CAP + j])))
+                    .collect()
+            } else {
+                if full_host.is_none() {
+                    full_host = Some(l32.to_f32_vec()?);
+                }
+                let row_slice = &full_host.as_ref().unwrap()[r * n..(r + 1) * n];
+                row_slice
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, &v)| v.is_finite())
+                    .map(|(idx, &v)| (idx as u32, v))
+                    .collect()
+            };
+            if cands.is_empty() {
+                out.push(0);
+                continue;
+            }
+            cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            if let Some(k) = top_k {
+                if cands.len() > k {
+                    cands.truncate(k);
+                }
+            }
+            if top_p < 1.0 && tot > 0.0 {
+                let mut cum = 0.0f32;
+                let mut keep = 1usize;
+                for (i, &(_, z)) in cands.iter().enumerate() {
+                    cum += ((z - gm) * inv_temp).exp() / tot;
+                    keep = i + 1;
+                    if cum >= top_p {
+                        break;
+                    }
+                }
+                if used_sparse && cum < top_p && top_k.is_none_or(|k| cands.len() < k) {
+                    if full_host.is_none() {
+                        full_host = Some(l32.to_f32_vec()?);
+                    }
+                    let row_slice = &full_host.as_ref().unwrap()[r * n..(r + 1) * n];
+                    cands = row_slice
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, &v)| v.is_finite())
+                        .map(|(idx, &v)| (idx as u32, v))
+                        .collect();
+                    cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    if let Some(k) = top_k {
+                        if cands.len() > k {
+                            cands.truncate(k);
+                        }
+                    }
+                    cum = 0.0;
+                    keep = 1;
+                    for (i, &(_, z)) in cands.iter().enumerate() {
+                        cum += ((z - gm) * inv_temp).exp() / tot;
+                        keep = i + 1;
+                        if cum >= top_p {
+                            break;
+                        }
+                    }
+                }
+                cands.truncate(keep);
+            }
+            let mut best_sc = f32::NEG_INFINITY;
+            let mut best_tok = cands[0].0;
+            for &(tok, z) in &cands {
+                let sc = z * inv_temp + gumbel_noise_f32(seed, pos, tok);
+                if sc > best_sc || (sc == best_sc && tok < best_tok) {
+                    best_sc = sc;
+                    best_tok = tok;
+                }
+            }
+            out.push(best_tok as i32);
+        }
+        Ok(out)
     }
 
     /// Tiny GPU-side acceptance prefix length: counts longest prefix `a in 0..=K`

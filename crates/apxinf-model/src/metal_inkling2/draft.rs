@@ -11,6 +11,15 @@ use apxinf_mlx::{
 use std::{cell::RefCell, collections::HashMap, path::Path};
 
 pub const DRAFT_FILENAME: &str = "mtp.safetensors";
+
+/// Optional Gumbel-Max sampling parameters for coupling draft proposals with
+/// exact target Gumbel-Max verify at identical `(seed, pos, token)` noise.
+#[derive(Clone, Copy, Debug)]
+pub struct DraftSampling {
+    pub seed: u64,
+    pub base_pos: u32,
+    pub inv_temp: f32,
+}
 const DRAFT_QUANT_GROUP: i32 = 64;
 const DRAFT_QUANT_BITS: i32 = 8;
 const D_HEAD_GROUP: i32 = 64;
@@ -784,7 +793,7 @@ impl DSparkDraft {
     }
 
     /// Fused draft proposal returning `[steps * 2]` U32 (`[tok_0, prob_bits_0, tok_1, ...]`),
-    /// using `markov_argmax_prob` with zero logit materialization.
+    /// using `markov_argmax_prob` (greedy) or `markov_argmax_prob_sampled` (Gumbel-Max coupled).
     pub fn propose_with_probs(
         &self,
         state: &mut DraftState,
@@ -792,6 +801,7 @@ impl DSparkDraft {
         steps: usize,
         target: &Inkling2Weights,
         gemv: &ExactGemvKernels,
+        sampling: Option<DraftSampling>,
     ) -> Result<Array> {
         let stream = anchor.stream();
         let n_steps = steps.clamp(1, self.depth);
@@ -845,13 +855,27 @@ impl DSparkDraft {
                 let d = outs.pop().unwrap();
                 (d, next_st)
             };
-            let tok_prob = gemv.markov_argmax_prob(
-                &base_l,
-                &delta,
-                &self.markov_head.fold_bias,
-                self.markov_head.vocab_bias.as_ref(),
-                self.markov_head.softcap,
-            )?;
+            let tok_prob = if let Some(s) = sampling {
+                let pos_arr = Array::from_u32(stream, &[1], &[s.base_pos + step as u32])?;
+                gemv.markov_argmax_prob_sampled(
+                    &base_l,
+                    &delta,
+                    &self.markov_head.fold_bias,
+                    self.markov_head.vocab_bias.as_ref(),
+                    self.markov_head.softcap,
+                    &pos_arr,
+                    s.seed,
+                    s.inv_temp,
+                )?
+            } else {
+                gemv.markov_argmax_prob(
+                    &base_l,
+                    &delta,
+                    &self.markov_head.fold_bias,
+                    self.markov_head.vocab_bias.as_ref(),
+                    self.markov_head.softcap,
+                )?
+            };
             rnn = next_rnn;
             prev = tok_prob.slice(&[0], &[1])?.cast(MlxDType::I32)?;
             pairs.push(tok_prob);
@@ -878,6 +902,7 @@ impl DSparkDraft {
         steps: usize,
         target: &Inkling2Weights,
         gemv: &ExactGemvKernels,
+        sampling: Option<DraftSampling>,
     ) -> Result<Array> {
         let stream = verify_rows.stream();
         let n_steps = steps.clamp(1, self.depth);
@@ -1204,13 +1229,33 @@ impl DSparkDraft {
                 let d = outs.pop().unwrap();
                 (d, next_st)
             };
-            let tok_prob = gemv.markov_argmax_prob(
-                &base_l,
-                &delta,
-                &self.markov_head.fold_bias,
-                self.markov_head.vocab_bias.as_ref(),
-                self.markov_head.softcap,
-            )?;
+            let tok_prob = if let Some(s) = sampling {
+                let step_pos = a_arr
+                    .add(&Array::from_i32(
+                        stream,
+                        &[1],
+                        &[s.base_pos.wrapping_add(1 + step as u32) as i32],
+                    )?)?
+                    .cast(MlxDType::U32)?;
+                gemv.markov_argmax_prob_sampled(
+                    &base_l,
+                    &delta,
+                    &self.markov_head.fold_bias,
+                    self.markov_head.vocab_bias.as_ref(),
+                    self.markov_head.softcap,
+                    &step_pos,
+                    s.seed,
+                    s.inv_temp,
+                )?
+            } else {
+                gemv.markov_argmax_prob(
+                    &base_l,
+                    &delta,
+                    &self.markov_head.fold_bias,
+                    self.markov_head.vocab_bias.as_ref(),
+                    self.markov_head.softcap,
+                )?
+            };
             rnn = next_rnn;
             prev = tok_prob.slice(&[0], &[1])?.cast(MlxDType::I32)?;
             pairs.push(tok_prob);
