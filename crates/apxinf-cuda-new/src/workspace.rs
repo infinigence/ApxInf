@@ -1149,36 +1149,42 @@ mod tests {
     }
 
     #[test]
-    fn virtual_arena_records_offsets_and_rebuilds_real_storage() {
-        let mut session = ExecutionSession::with_virtual_capacity(1 << 20)
+    fn right_sizing_preserves_offsets_when_best_fit_would_change() {
+        let mut session = ExecutionSession::with_virtual_capacity(32 * 1024)
             .unwrap()
             .retire_stale_bindings();
         assert!(session.workspace().is_virtual());
-        // First traverse synthetic offsets, then rebuild real storage with
-        // the same offsets; the first pass makes no device allocation.
-        let pass = std::cell::Cell::new(0usize);
-        let result = session
+        let allocate = |sess: &ExecutionSession| -> Result<[usize; 4]> {
+            let arena = sess.workspace();
+            let a = arena.allocate(3072, 0)?;
+            let base = a.ptr() as usize;
+            let b = arena.allocate(1792, 0)?;
+            let b_offset = b.ptr() as usize - base;
+            drop(b);
+            let c = arena.allocate(1280, 0)?;
+            let c_offset = c.ptr() as usize - base;
+            drop(a);
+            // Shrinking the arena leaves a 512-byte hole after C. Best fit
+            // would choose that hole over offset 0 if the layout were lost.
+            let d = arena.allocate(256, 0)?;
+            Ok([0, b_offset, c_offset, d.ptr() as usize - base])
+        };
+        let mut traversals = Vec::new();
+        let prepared = session
             .prepare_right_sized(0, |sess| {
-                sess.prepare(|| {
-                    let a = sess.workspace().allocate(1024, 0).unwrap();
-                    let b = sess.workspace().allocate(4096, 0).unwrap();
-                    if pass.get() == 0 {
-                        assert_eq!(b.ptr() as usize - a.ptr() as usize, 1024);
-                    }
-                    pass.set(pass.get() + 1);
-                    drop(a);
-                    drop(b);
-                    Ok(7usize)
-                })
+                let offsets = sess.prepare(|| allocate(sess))?;
+                traversals.push(offsets);
+                Ok(offsets)
             })
             .unwrap();
-        assert_eq!(result, 7);
-        // The virtual arena has been replaced by real storage sized to the
-        // measured high-water mark, and the second traversal ran against it.
+        let expected = [0, 3072, 3072, 0];
+        assert_eq!(traversals, [expected, expected]);
+        assert_eq!(prepared, expected);
         assert!(!session.workspace().is_virtual());
         assert!(session.inner.retire_stale_bindings);
-        assert_eq!(session.capacity(), 5120);
-        assert_eq!(session.used(), 5120);
+        assert_eq!(session.capacity(), 4864);
+        assert_eq!(session.used(), 4864);
+        assert_eq!(session.run(|| allocate(&session)).unwrap(), expected);
     }
 
     #[test]
