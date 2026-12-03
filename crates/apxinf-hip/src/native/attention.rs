@@ -186,20 +186,31 @@ const SPLITKV_SPLITS: usize = 4;
 /// `kernels/folded_attention.hip` instead. That kernel is head-dim-256,
 /// q-rows-a-multiple-of-8, wave32 specialized, so the gate stays narrow and
 /// everything outside it keeps the CK path.
+/// Whether `geometry` on `arch` meets the specialization contract of
+/// `kernels/folded_attention.hip`: single batch, single KV head, `head_dim == 256`,
+/// unmasked, `q_rows` a positive multiple of 8 up to 128, and a wave32 `gfx11`
+/// target. `attention_kernel()` checks these (plus `kv_tokens >= 64` as the
+/// profitability threshold); `launch_folded()` re-checks them at launch so a
+/// caller passing `AttentionKernel::Folded` directly cannot trigger OOB accesses
+/// or silently drop a causal mask.
+fn supports_folded_geometry(arch: &str, geometry: &AttentionGeometry) -> bool {
+    let q_rows = geometry.q_tokens * geometry.q_heads;
+    geometry.causal_query_start.is_none()
+        && geometry.batch == 1
+        && geometry.kv_heads == 1
+        && geometry.head_dim == 256
+        && q_rows > 0
+        && q_rows.is_multiple_of(8)
+        && q_rows <= 128
+        && arch.starts_with("gfx11")
+}
+
 pub fn attention_kernel(arch: &str, geometry: &AttentionGeometry) -> AttentionKernel {
     let g = geometry;
     if g.head_dim > 256 || !g.head_dim.is_multiple_of(8) {
         return AttentionKernel::Reference;
     }
-    if g.causal_query_start.is_none()
-        && g.batch == 1
-        && g.kv_heads == 1
-        && g.head_dim == 256
-        && g.q_tokens * g.q_heads % 8 == 0
-        && g.q_tokens * g.q_heads <= 128
-        && g.kv_tokens >= 64
-        && arch.starts_with("gfx11")
-    {
+    if supports_folded_geometry(arch, g) && g.kv_tokens >= 64 {
         return AttentionKernel::Folded;
     }
     if g.causal_query_start.is_none()
@@ -284,6 +295,17 @@ pub fn attention(
             launch_native(ctx, geometry, &bound, geometry.q_heads * geometry.head_dim)
         }
         AttentionKernel::Folded => {
+            // Validate the folded kernel's specialization contract at the
+            // launch boundary so a direct `AttentionKernel::Folded` caller
+            // cannot bypass `attention_kernel()` into an OOB D=256 read/write,
+            // a causal-mask drop, or wave64 execution.
+            if !supports_folded_geometry(ctx.caps().base_arch(), geometry) {
+                return Err(Error::Contract(
+                    "apxinf-hip attention: AttentionKernel::Folded requires batch=1, kv_heads=1, \
+                     head_dim=256, unmasked, q_tokens*q_heads in 8..=128 (multiple of 8), and a \
+                     gfx11 wave32 device",
+                ));
+            }
             // An explicit `APXINF_HIP_ATTENTION=ck` is the A/B control: CK's
             // split-KV is the path this pair replaced. On a missing scratch,
             // graceful degradation: CK's split-KV fits in less than the folded
@@ -510,16 +532,22 @@ fn launch_native(
 
 /// apxinf's folded flash-decoding pair (`kernels/folded_attention.hip`).
 ///
-/// The geometry gate in [`attention_kernel`] guarantees everything the C entry
-/// validates; `scratch` missing is the one runtime gap, returned as `false`
-/// for the split-KV fallback. q here is a whole contiguous tensor — the packed
-/// projection path never routes to `Folded`.
+/// The caller (`attention()`) checks [`supports_folded_geometry`] before
+/// reaching here, and we assert it again as defense in depth; `scratch`
+/// missing is the one runtime gap, returned as `false` for the split-KV
+/// fallback. q here is a whole contiguous tensor — the packed projection path
+/// never routes to `Folded`.
 fn launch_folded(
     ctx: &HipContext,
     geometry: &AttentionGeometry,
     bound: &Bound,
     scratch: Option<&Tensor>,
 ) -> Result<bool> {
+    if !supports_folded_geometry(ctx.caps().base_arch(), geometry) {
+        return Err(Error::Contract(
+            "apxinf-hip attention: AttentionKernel::Folded geometry/device contract failed",
+        ));
+    }
     let Some(scratch) = scratch else {
         return Ok(false);
     };

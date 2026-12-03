@@ -574,6 +574,63 @@ fn folded_attention_serves_the_action_geometry_and_matches_the_apxinf_kernel() {
     );
 }
 
+#[test]
+fn folded_attention_rejects_unsupported_geometries_at_launch_boundary() {
+    let ctx = ctx();
+    let arena = arena(&ctx);
+    // Geometries that violate `AttentionKernel::Folded`'s specialization
+    // contract: (a) wrong head_dim / kv_heads (previously passed validate_and_bind
+    // and would have read/written OOB for fixed kDim=256), (b) causal mask
+    // (previously dropped silently), (c) batch > 1, (d) q_rows not a multiple
+    // of 8, (e) q_rows > 128. Each must be refused cleanly with an Error.
+    let cases = [
+        ("head_dim_128_kv_heads_2", (1usize, 1usize, 8usize, 2usize, 128usize, 64usize), None),
+        ("causal_mask", (1, 10, 8, 1, 256, 64), Some(0usize)),
+        ("batch_2", (2, 4, 8, 1, 256, 64), None),
+        ("q_rows_not_mult_8", (1, 1, 4, 1, 256, 64), None),
+        ("q_rows_over_128", (1, 17, 8, 1, 256, 64), None),
+    ];
+    for (name, (batch, q_tokens, q_heads, kv_heads, head_dim, kv_tokens), causal) in cases {
+        let q = input(&ctx, &[batch, q_tokens, q_heads, head_dim], 61, 1.0).0;
+        let k = input(&ctx, &[batch, kv_tokens, kv_heads, head_dim], 62, 1.0).0;
+        let v = input(&ctx, &[batch, kv_tokens, kv_heads, head_dim], 63, 1.0).0;
+        let out = arena
+            .tensor(vec![batch, q_tokens, q_heads, head_dim], DType::BF16)
+            .unwrap();
+        let geometry = AttentionGeometry {
+            batch,
+            q_tokens,
+            q_heads,
+            kv_heads,
+            head_dim,
+            kv_tokens,
+            causal_query_start: causal,
+        };
+        let scratch = arena
+            .tensor(
+                vec![native::attention_scratch_elements(&geometry, AttentionKernel::Folded)],
+                DType::F32,
+            )
+            .unwrap();
+        let err = native::attention(
+            &ctx,
+            &q,
+            &k,
+            &v,
+            &geometry,
+            AttentionKernel::Folded,
+            Some(&scratch),
+            &out,
+        )
+        .expect_err(&format!("{name}: direct Folded call must be rejected"));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("AttentionKernel::Folded"),
+            "{name}: unexpected error: {msg}"
+        );
+    }
+}
+
 /// A packed q/k/v projection must feed attention exactly the values the split
 /// tensors do, bit for bit. The fused DiT path skips the split kernel, so
 /// this equality is its whole numerical contract. Both calls share a geometry
