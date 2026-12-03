@@ -222,6 +222,20 @@ fn merge_adjacent_free_blocks(free_blocks: &mut BTreeMap<usize, usize>) {
 #[derive(Clone, Default)]
 pub struct ProviderWorkspace {
     buffers: Rc<RefCell<HashMap<(usize, usize), CudaBuffer>>>,
+    geometric_growth: bool,
+}
+
+impl ProviderWorkspace {
+    fn capacity_for(&self, bytes: usize) -> Result<usize> {
+        // Serial switch branches keep the actual bound blocks alive. Geometric
+        // growth bounds the sum of those blocks across adjacent input lengths.
+        let rounded = round_up_to(bytes, PROVIDER_SCRATCH_GRANULARITY)?;
+        if self.geometric_growth {
+            Ok(rounded.checked_next_power_of_two().unwrap_or(rounded))
+        } else {
+            Ok(rounded)
+        }
+    }
 }
 
 // Type-erased caches retain typed lookup while supporting generation pruning.
@@ -331,6 +345,15 @@ impl ExecutionSession {
         device: usize,
     ) -> Result<Self> {
         GraphWorkspace::new(capacity_bytes, device).map(Self::new_pinning_prepared_buffers)
+    }
+
+    pub(crate) fn for_serial_switches(capacity_bytes: usize, device: usize) -> Result<Self> {
+        let workspace = GraphWorkspace::new(capacity_bytes, device)?;
+        let scratch = ProviderWorkspace {
+            geometric_growth: true,
+            ..ProviderWorkspace::default()
+        };
+        Ok(Self::build(workspace, true, scratch))
     }
 
     pub fn with_provider_workspace(workspace: GraphWorkspace, scratch: ProviderWorkspace) -> Self {
@@ -781,7 +804,7 @@ pub(crate) fn provider_scratch(
             .get(&key)
             .is_some_and(|buffer| buffer.len() >= bytes)
         {
-            let capacity = round_up_to(bytes, PROVIDER_SCRATCH_GRANULARITY)?;
+            let capacity = inner.scratch.capacity_for(bytes)?;
             #[cfg(test)]
             let capacity = SCRATCH_ALLOC_OVERRIDE.with(Cell::get).unwrap_or(capacity);
             let Some(buffer) =
@@ -819,6 +842,30 @@ fn round_up_to(value: usize, align: usize) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serial_switch_scratch_growth_bounds_pinned_capacity() {
+        let pool = ProviderWorkspace {
+            geometric_growth: true,
+            ..ProviderWorkspace::default()
+        };
+        let unit = PROVIDER_SCRATCH_GRANULARITY;
+        let (mut capacity, mut retained) = (0, 0);
+        for request in (1..=128 * unit).step_by(unit / 4) {
+            if capacity < request {
+                capacity = pool.capacity_for(request).unwrap();
+                retained += capacity;
+                assert!(retained < 2 * capacity);
+            }
+            assert!(capacity >= request);
+        }
+        assert_eq!(
+            ProviderWorkspace::default()
+                .capacity_for(2 * unit + 1)
+                .unwrap(),
+            3 * unit
+        );
+    }
 
     #[test]
     fn provider_scratch_shares_serial_profiles_isolates_streams_and_keeps_old_blocks() {

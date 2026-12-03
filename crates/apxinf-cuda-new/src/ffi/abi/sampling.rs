@@ -24,6 +24,30 @@ mod fixed_launchers {
             stream: cudaStream_t,
         ) -> cudaError_t;
 
+        pub(crate) fn apxinf_sampling_greedy_audio_bf16(
+            logits: *const c_void,
+            seen: *mut c_void,
+            state: *mut c_void,
+            token: *mut c_void,
+            audio_vocab: i32,
+            eos: i32,
+            min_frames_for_eos: i32,
+            repetition: f32,
+            stream: cudaStream_t,
+        ) -> cudaError_t;
+
+        pub(crate) fn apxinf_sampling_publish_audio_frame(
+            frame: *const c_void,
+            state: *const c_void,
+            codes: *mut c_void,
+            decode: *mut c_void,
+            predicate: *mut c_void,
+            width: i32,
+            budget: i32,
+            prefill_rows: i32,
+            stream: cudaStream_t,
+        ) -> cudaError_t;
+
         pub(crate) fn apxinf_sampling_exponential_race(
             logits: *const c_void,
             seen: *const c_void,

@@ -95,6 +95,134 @@ pub fn argmax(ctx: &CudaContext, args: ArgmaxArgs<'_>) -> Result<()> {
     }
 }
 
+/// Persistent greedy audio state: `[valid_frames, stop_status]` starts at zero.
+/// The stop status becomes 1 on EOS or 2 when no finite logit wins.
+/// A stopped request emits zero as a safe placeholder, not a valid frame.
+pub struct GreedyAudioArgs<'a> {
+    pub logits: &'a Tensor,
+    pub seen: &'a Tensor,
+    pub state: &'a Tensor,
+    pub token: &'a Tensor,
+    pub eos: usize,
+    pub min_frames_for_eos: u32,
+    pub repetition_penalty: f32,
+}
+
+pub fn greedy_audio(ctx: &CudaContext, args: GreedyAudioArgs<'_>) -> Result<()> {
+    let vocab = args.logits.numel();
+    let audio_vocab = args.seen.numel();
+    if audio_vocab == 0
+        || audio_vocab >= i32::MAX as usize
+        || args.min_frames_for_eos > i32::MAX as u32
+        || args.eos < audio_vocab
+        || args.eos >= vocab
+        || vocab > i32::MAX as usize
+        || !args.repetition_penalty.is_finite()
+        || args.repetition_penalty <= 0.0
+    {
+        return Err(Error::Other("invalid greedy audio sampling profile".into()));
+    }
+    let logits = tensor_buffer(ctx, args.logits, DType::BF16, vocab, "audio logits")?;
+    let seen = tensor_buffer(ctx, args.seen, DType::I8, audio_vocab, "audio history")?;
+    let state = tensor_buffer(ctx, args.state, DType::I32, 2, "audio state")?;
+    let token = tensor_buffer(ctx, args.token, DType::I32, 1, "audio token")?;
+    if logits.ptr() == seen.ptr()
+        || logits.ptr() == state.ptr()
+        || logits.ptr() == token.ptr()
+        || seen.ptr() == state.ptr()
+        || seen.ptr() == token.ptr()
+        || state.ptr() == token.ptr()
+    {
+        return Err(Error::Other("greedy audio buffers must be distinct".into()));
+    }
+    unsafe {
+        crate::ffi::check_cuda(sampling_abi::apxinf_sampling_greedy_audio_bf16(
+            logits.ptr(),
+            seen.ptr(),
+            state.ptr(),
+            token.ptr(),
+            audio_vocab as i32,
+            args.eos as i32,
+            args.min_frames_for_eos as i32,
+            args.repetition_penalty,
+            ctx.stream().handle(),
+        ))
+        .map_err(Error::Cuda)
+    }
+}
+
+/// Store an accepted frame in its device-selected row, and publish the next
+/// decode position and loop predicate. `codes` excludes reference frames.
+pub fn publish_audio_frame(
+    ctx: &CudaContext,
+    frame: &Tensor,
+    state: &Tensor,
+    codes: &Tensor,
+    decode: &super::attention::KvCacheDecodeMeta,
+    predicate: &Tensor,
+    prefill_rows: usize,
+) -> Result<()> {
+    let &[budget, width] = codes.shape().dims() else {
+        return Err(Error::Other(
+            "audio code history must be [budget, width]".into(),
+        ));
+    };
+    if budget == 0
+        || width == 0
+        || width > i32::MAX as usize
+        || prefill_rows == 0
+        || prefill_rows
+            .checked_add(budget - 1)
+            .is_none_or(|end| end > decode.capacity())
+    {
+        return Err(Error::Other(
+            "invalid audio frame publication profile".into(),
+        ));
+    }
+    let size = budget
+        .checked_mul(width)
+        .ok_or_else(|| Error::Other("audio history size overflow".into()))?;
+    let decode = decode.device_words()?;
+    let frame = tensor_buffer(ctx, frame, DType::I32, width, "audio frame")?;
+    let state = tensor_buffer(ctx, state, DType::I32, 2, "audio state")?;
+    let codes = tensor_buffer(ctx, codes, DType::I32, size, "audio codes")?;
+    let decode = tensor_buffer(ctx, &decode, DType::I32, 2, "audio decode words")?;
+    let predicate = tensor_buffer(ctx, predicate, DType::I32, 1, "audio loop predicate")?;
+    let buffers = [&frame, &state, &codes, &decode, &predicate];
+    for (i, a) in buffers.iter().enumerate() {
+        let start = a.ptr() as usize;
+        let end = start.saturating_add(a.len());
+        if start % 4 != 0
+            || buffers[..i].iter().any(|b| {
+                let other = b.ptr() as usize;
+                start < other.saturating_add(b.len()) && other < end
+            })
+        {
+            return Err(Error::Other(
+                "audio frame publication needs aligned disjoint buffers".into(),
+            ));
+        }
+    }
+    for buffer in buffers {
+        crate::workspace::retain_buffer(buffer);
+    }
+    ctx.stream()
+        .with_current_device(|| unsafe {
+            crate::ffi::check_cuda(sampling_abi::apxinf_sampling_publish_audio_frame(
+                frame.ptr(),
+                state.ptr(),
+                codes.ptr(),
+                decode.ptr(),
+                predicate.ptr(),
+                width as i32,
+                budget as i32,
+                prefill_rows as i32,
+                ctx.stream().handle(),
+            ))
+        })
+        .map_err(Error::Cuda)
+}
+
 /// Largest vocabulary the exponential-race kernel can resolve in one block.
 pub const EXPONENTIAL_RACE_MAX_VOCAB: usize = 2048;
 
@@ -128,10 +256,7 @@ pub struct ExponentialRaceArgs<'a> {
 /// against per-candidate Philox exponentials — reproducing the reference host
 /// sampler bit for bit, including FP16 rounding boundaries. Nucleus (top_p)
 /// truncation is not supported here; callers keep that path on the host.
-pub fn exponential_race_sample(
-    ctx: &CudaContext,
-    args: ExponentialRaceArgs<'_>,
-) -> Result<()> {
+pub fn exponential_race_sample(ctx: &CudaContext, args: ExponentialRaceArgs<'_>) -> Result<()> {
     let vocab = args.logits.shape().numel();
     if vocab == 0 || vocab > EXPONENTIAL_RACE_MAX_VOCAB {
         return Err(Error::Other(format!(
@@ -155,7 +280,7 @@ pub fn exponential_race_sample(
         other => {
             return Err(Error::Other(format!(
                 "exponential-race logits must be F16 or BF16, got {other}"
-            )))
+            )));
         }
     };
     let logits = tensor_buffer(ctx, args.logits, args.logits.dtype(), vocab, "logits")?;
