@@ -157,6 +157,24 @@ pub(super) fn apply_tensor(
                         "multimodal RoPE position/section contract mismatch".into(),
                     ));
                 }
+                // Use the bytes read or written by this launch, since a
+                // binding can expose more bytes than the kernel accesses.
+                let tensor_bytes = elements * input.dtype().size_in_bytes();
+                let output_start = output_buffer.ptr() as usize;
+                let overlaps_output = |buffer: &CudaBuffer, bytes| {
+                    let start = buffer.ptr() as usize;
+                    output_start < start.saturating_add(bytes)
+                        && start < output_start.saturating_add(tensor_bytes)
+                };
+                if (input_buffer.ptr() != output_buffer.ptr()
+                    && overlaps_output(&input_buffer, tensor_bytes))
+                    || overlaps_output(positions, position_bytes)
+                {
+                    return Err(Error::Other(
+                        "fractional mRoPE rejects partial input/output or positions/output overlap"
+                            .into(),
+                    ));
+                }
                 (
                     abi::ROTATION_MULTIMODAL_F32_IDS,
                     abi::CONVENTION_HALF_SPLIT_INTERLEAVED_AXES,
@@ -406,8 +424,10 @@ pub fn apply_fractional_mrope(
 }
 
 /// [`apply_fractional_mrope`] with caller-owned device positions (`[seq, 3]` f32) and
-/// output. No host transfer or allocation happens here, so the call is
-/// CUDA-Graph-capturable and `output` may be a view into a larger buffer.
+/// output. The call performs no host transfer or device allocation, and a
+/// captured CUDA Graph retains the backing allocations. Exact input/output
+/// aliasing is allowed. The output's written range must be disjoint from
+/// the positions read and, for out-of-place use, from the input read.
 pub fn apply_fractional_mrope_into(
     ctx: &CudaContext,
     input: &Tensor,
