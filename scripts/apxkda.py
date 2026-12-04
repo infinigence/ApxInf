@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import csv
 import datetime
+import hashlib
 import os
 import re
 import subprocess
@@ -26,7 +27,7 @@ def evidence(document, key):
     return evaluator.read(path)
 
 
-def locate(guidance_path, source_map, repo):
+def locate(guidance_path, source_map, repo, revision=None, *, only=None):
     guidance = evaluator.read(guidance_path)
     timing = evidence(guidance, "timing")
     mapping = evidence(guidance, "mapping")
@@ -38,20 +39,30 @@ def locate(guidance_path, source_map, repo):
         raise ValueError("source map model differs from the profiled model")
     entries = {entry["id"]: entry for entry in mapping["entries"]}
     activities = {row["id"]: row for row in timing.get("activities", [])}
+    groups = timing["groups"]
+    group_members = {group["id"]: set(group.get("activity_ids", [group["id"]])) for group in groups}
     result = {}
     for bucket in GROUPS:
         for candidate in guidance[bucket]:
             target = candidate["id"]
+            if only is not None and target != only:
+                continue
             entry = entries[target]
             ids = set(candidate["timing_ids"])
             if ids != set(entry["timing_ids"]):
                 raise ValueError(f"{target}: guidance and mapping cover different activity sets")
+            expanded = set().union(*(group_members.get(item, {item}) for item in ids))
+            if set(candidate.get("activity_ids", expanded)) != expanded:
+                raise ValueError(f"{target}: guidance differs from the normalized activity set")
+            ids = expanded
             sites = []
             for call in locations["calls"].get(target, []):
                 path = (repo / call["path"]).resolve()
                 if not path.is_relative_to(repo.resolve()):
                     raise ValueError(f"{target}: source path is outside the repository")
-                lines = path.read_text().splitlines()
+                source = (path.read_bytes() if revision is None else subprocess.check_output(
+                    ["git", "-C", repo, "show", f"{revision}:{path.relative_to(repo.resolve()).as_posix()}"], timeout=10))
+                lines = source.decode().splitlines()
                 function = re.compile(r"\bfn\s+" + re.escape(call["function"]) + r"\s*\(")
                 starts = [i for i, line in enumerate(lines) if function.search(line)]
                 matches = []
@@ -63,15 +74,16 @@ def locate(guidance_path, source_map, repo):
                                    for match in re.finditer(re.escape(call["anchor"]), scope))
                 if len(matches) != 1:
                     raise ValueError(f"{target}: missing or ambiguous call anchor in {path}: {call['anchor']}")
-                sites.append({**call, "line": matches[0], "sha256": evaluator.digest(path)})
+                sites.append({**call, "line": matches[0], "sha256": hashlib.sha256(source).hexdigest()})
             launches = []
-            for group in timing["groups"]:
-                covered = ids.intersection(group.get("activity_ids", [group["id"]]))
+            for group in groups:
+                members = group_members[group["id"]]
+                covered = ids & members
                 if covered:
                     launches.append({**{key: group[key] for key in
                                         ("id", "kernel", "grid", "block", "shared_mem_bytes") if key in group},
                                      "timing_ids": sorted(covered),
-                                     "exclusive": covered == set(group.get("activity_ids", [group["id"]])),
+                                     "exclusive": covered == members,
                                      "activities": sorted((activities[item] for item in covered if item in activities),
                                                           key=lambda row: row["start_ns"])})
             if not sites or not launches or set().union(*(row["timing_ids"] for row in launches)) != ids:
@@ -107,13 +119,17 @@ def diagnose(report, arch, state, folder, catalog=None, model=None, operator=Non
     return state, cause
 
 
-def run(args):
+def prepare(args):
     config = evaluator.read(args.job)
     folder = args.out.resolve()
     folder.mkdir(parents=True, exist_ok=False)
     repo = args.repo.resolve()
     commit = subprocess.check_output(["git", "-C", repo, "rev-parse", config["revision"] + "^{commit}"],
                                      text=True).strip()
+    if "baseline" in config:
+        evaluator.write(folder / "baseline.json", config["baseline"])
+    if "run_contract" in config:
+        evaluator.write(folder / "run-contract.json", config["run_contract"])
     worktree = folder / "worktree"
     subprocess.run(["git", "-C", repo, "worktree", "add", "--detach", worktree, commit], check=True)
     batch = folder / "batch.json"
@@ -124,7 +140,7 @@ def run(args):
     trace_arch = selected["run"]["arch"].lower().replace("_", "").removesuffix("a")
     if trace_arch != arch:
         raise ValueError("job architecture differs from the selected trace")
-    locations = locate(args.guidance, args.source_map, worktree)
+    locations = locate(args.guidance, args.source_map, worktree, only=operator)
     evaluator.write(folder / "locations.json", locations)
     if locations["guidance_sha256"] != selected["guidance"]["sha256"]:
         raise ValueError("guidance changed during planning")
@@ -154,7 +170,6 @@ def run(args):
 
     state, cause = diagnose(report, arch, config.get("state"), folder, args.catalog,
                             selected["run"]["model"], operator)
-    wiki = ROOT / "skills/kernel-wiki/scripts/kernel_wiki.py"
     run_hook(config["hooks"]["draft"], folder, worktree, "draft")
     draft = evaluator.read(folder / "draft.json")
     for field in ("technique", "precondition", "approach"):
@@ -169,12 +184,38 @@ def run(args):
     if patch.read_bytes() != subprocess.check_output(["git", "-C", worktree, "diff", "--binary", "HEAD"]):
         raise ValueError("tracked source changed after drafting")
     recipe = evaluator.read(folder / "recipe.json")
+    if "baseline" in config and recipe["baseline"] != config["baseline"]["variant"]:
+        raise ValueError("KDA build prepared against a different baseline variant")
     for filename in ("candidate.diff", "diagnosis.json", "judge.txt", "wiki.json", "target.json",
                      "baseline.csv", "self-test.log", "draft.json"):
         path = folder / filename
         recipe["frozen_files"][str(path)] = evaluator.digest(path)
     recipe_path = folder / "frozen-recipe.json"
     evaluator.write(recipe_path, recipe)
+    evaluator.write(folder / "catalog-record.json", {
+        "schema_version": 1, "arch": arch, "state": state, "cause": cause,
+        "technique": draft["technique"], "precondition": draft["precondition"],
+        "board": config["board"], "date": datetime.date.today().isoformat(),
+        "revision": commit, "model": selected["run"]["model"], "patch": str(patch),
+    })
+
+
+def record(folder, catalog, timeout=None, *, task=None):
+    task = task or folder / "task"
+    subprocess.run([
+        sys.executable, ROOT / "skills/kernel-wiki/scripts/kernel_wiki.py", "record",
+        "--catalog", catalog, "--experiment", folder / "catalog-record.json",
+        "--contract", task / "contract.json", "--decision", task / "evaluation/decision.json",
+    ], check=True, timeout=timeout)
+
+
+def run(args):
+    prepare(args)
+    folder = args.out.resolve()
+    config = evaluator.read(args.job)
+    batch = folder / "batch.json"
+    draft = evaluator.read(folder / "draft.json")
+    recipe_path = folder / "frozen-recipe.json"
     task = folder / "task"
     evaluator.contract(SimpleNamespace(batch=batch, recipe=recipe_path, out=task,
                                        approach=draft["approach"], expected_ms=draft["expected_ms"]))
@@ -182,16 +223,9 @@ def run(args):
     code = evaluator.confirm(SimpleNamespace(contract=task / "contract.json", out=evaluation))
     if code not in (0, 1):
         return code
-    record = folder / "catalog-record.json"
-    evaluator.write(record, {"schema_version": 1, "arch": arch, "state": state, "cause": cause,
-                             "technique": draft["technique"], "precondition": draft["precondition"],
-                             "board": config["board"], "date": datetime.date.today().isoformat(),
-                             "revision": commit, "model": selected["run"]["model"], "patch": str(patch)})
-    subprocess.run([sys.executable, wiki, "record", "--catalog", args.catalog,
-                    "--experiment", record, "--contract", task / "contract.json",
-                    "--decision", evaluation / "decision.json"], check=True)
+    record(folder, args.catalog)
     if code == 0 and "refresh" in config["hooks"]:
-        run_hook(config["hooks"]["refresh"], folder, worktree, "refresh")
+        run_hook(config["hooks"]["refresh"], folder, folder / "worktree", "refresh")
     return code
 
 
@@ -204,14 +238,14 @@ def main():
     diagnostic.add_argument("--state")
     diagnostic.add_argument("--out", type=Path, required=True)
     diagnostic.set_defaults(run="diagnose")
-    for name in ("locate", "run"):
+    for name in ("locate", "prepare", "run"):
         command = commands.add_parser(name)
         command.add_argument("--guidance", type=Path, required=True)
         command.add_argument("--source-map", type=Path, required=True)
         command.add_argument("--repo", type=Path, default=ROOT)
         command.add_argument("--out", type=Path, required=True)
         command.set_defaults(run=name)
-        if name == "run":
+        if name in ("prepare", "run"):
             command.add_argument("--job", type=Path, required=True)
             command.add_argument("--catalog", type=Path, required=True)
     args = parser.parse_args()
@@ -223,6 +257,8 @@ def main():
         if args.run == "locate":
             evaluator.write(args.out, locate(args.guidance, args.source_map, args.repo))
             return 0
+        if args.run == "prepare":
+            return prepare(args)
         return run(args)
     except (KeyError, ValueError, OSError, subprocess.SubprocessError) as error:
         print(f"apxkda: {error}", file=sys.stderr)

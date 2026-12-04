@@ -211,15 +211,15 @@ def summarize(pairs, policy):
     }
 
 
-def measure(recipe, variant, directory, timeout):
+def measure(recipe, variant, directory, timeout, *, runner=subprocess.run):
     implementation = recipe[variant]
     command = [implementation["executable"], *recipe["benchmark_args"]]
     env = {**recipe.get("env", {}), **implementation.get("env", {})}
     directory.mkdir()
     write(directory / "command.json", {"argv": command, "env_overrides": env})
     with (directory / "stdout.json").open("wb") as output, (directory / "stderr.log").open("wb") as err:
-        child = subprocess.run(command, cwd=recipe["cwd"], env={**os.environ, **env},
-                               stdout=output, stderr=err, timeout=timeout, check=False)
+        child = runner(command, cwd=recipe["cwd"], env={**os.environ, **env},
+                       stdout=output, stderr=err, timeout=timeout)
     fields = recipe["fields"]
     details = read(directory / "stdout.json")
     for path, expected in recipe["identity"].items():
