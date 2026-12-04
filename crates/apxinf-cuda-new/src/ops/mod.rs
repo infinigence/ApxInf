@@ -93,6 +93,10 @@ pub use rope::{
     DecodeRotationPosition, GroupedQkvRopeArgs, MropeCacheArgs, MultimodalRopeArgs,
     QkvCacheRopeArgs, RopeArgs, RopeSemantic,
 };
+pub use conv1d::vocoder::{
+    conv1d as vocoder_conv1d, conv_transpose1d, snake_beta, Conv1dArgs as VocoderConv1dArgs,
+    Conv1dPadding, ConvTranspose1dArgs, SnakeBetaArgs,
+};
 pub use volume::{rgb_patch2x2, Conv3dArgs, Conv3dPolicy, PreparedConv3d, Unfold3dGeometry};
 pub use sampling::{argmax, exponential_race_sample, ArgmaxArgs, ExponentialRaceArgs,
     EXPONENTIAL_RACE_MAX_TOP_K, EXPONENTIAL_RACE_MAX_VOCAB};
