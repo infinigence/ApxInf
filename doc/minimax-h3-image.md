@@ -8,7 +8,11 @@ a streamed Qwen3-VL 32B text encoder and a ViT VAE decoder, all on the
 
 The family lives in
 [`crates/apxinf-model/src/cuda_minimax_h3_image/`](../crates/apxinf-model/src/cuda_minimax_h3_image/mod.rs)
-and is registered as `cuda_minimax_h3_image` and `minimax-h3-image`.
+and is registered as `cuda_minimax_h3_image` and `minimax-h3-image`. The checkpoint reader, ConvRot weight mapping, streamed
+text encoder, text and token-refiner compositions, torch-compatible noise, DiT geometry and manifest reader are shared with the
+video-and-audio family in
+[`cuda_minimax_h3_shared/`](../crates/apxinf-model/src/cuda_minimax_h3_shared/mod.rs); config, the DiT weight tree and PDD heads,
+the ViT VAE, the runner and the manifest fields stay in this family.
 
 ## Checkpoint and package
 
@@ -120,8 +124,9 @@ VAE decode, RGB8 conversion.
   regression test covers it.
 
 Module boundaries are enforced by
-[`scripts/check_minimax_h3_image_module_boundaries.py`](../scripts/check_minimax_h3_image_module_boundaries.py),
-called from `scripts/check_model_family_boundaries.sh`.
+[`scripts/check_minimax_h3_image_module_boundaries.py`](../scripts/check_minimax_h3_image_module_boundaries.py) and, for the
+shared scaffolding, [`scripts/check_minimax_h3_shared_module_boundaries.py`](../scripts/check_minimax_h3_shared_module_boundaries.py),
+both called from `scripts/check_model_family_boundaries.sh`.
 
 ## Validation and limits
 

@@ -6,7 +6,11 @@ model_root="$repo_root/crates/apxinf-model/src"
 
 # These directories are documented top-level infrastructure rather than model
 # families. Add a directory only after its shared ownership is reviewed.
-shared_dirs=(profiling vla)
+# cuda_minimax_h3_shared is the reviewed extraction of the scaffolding the
+# MiniMax-H3 video-and-audio and image families load identically; its own
+# ownership and one-way dependency are guarded by
+# check_minimax_h3_shared_module_boundaries.py.
+shared_dirs=(profiling vla cuda_minimax_h3_shared)
 
 is_shared_dir() {
     local candidate="$1"
@@ -94,6 +98,7 @@ python3 "$repo_root/scripts/check_hip_gr00t_module_boundaries.py"
 python3 "$repo_root/scripts/check_cosmos_policy_module_boundaries.py"
 python3 "$repo_root/scripts/check_minimax_h3_image_module_boundaries.py"
 python3 "$repo_root/scripts/check_minimax_h3_module_boundaries.py"
+python3 "$repo_root/scripts/check_minimax_h3_shared_module_boundaries.py"
 
 echo 'model-family boundary checks passed'
 

@@ -21,10 +21,10 @@ def production(path):
 def check(root):
     errors = []
     required = {'mod.rs', 'backend.rs', 'config.rs', 'load.rs', 'package.rs',
-                'model/mod.rs', 'model/host.rs', 'model/noise.rs', 'model/vae_host.rs',
-                'model/blocks/mod.rs', 'model/blocks/util.rs', 'model/blocks/int8.rs',
-                'model/blocks/refiner.rs', 'model/blocks/text.rs', 'model/blocks/vae.rs', 'tests/mod.rs', 'tests/parity.rs',
-                'weights/mod.rs', 'weights/host.rs', 'weights/bf16.rs', 'weights/text.rs', 'weights/vae.rs',
+                'model/mod.rs', 'model/host.rs', 'model/vae_host.rs',
+                'model/blocks/mod.rs', 'model/blocks/int8.rs', 'model/blocks/vae.rs',
+                'tests/mod.rs', 'tests/parity.rs',
+                'weights/mod.rs', 'weights/bf16.rs', 'weights/vae.rs',
                 'model_runner/mod.rs', 'model_runner/runner.rs', 'model_runner/prepare.rs'}
     actual = {str(p.relative_to(root)) for p in root.rglob('*.rs')}
     if actual != required:
@@ -51,9 +51,6 @@ def check(root):
     backend = production(root / 'backend.rs')
     if re.search(r'\b(fn|impl|struct|enum)\b', backend):
         errors.append('backend.rs: only safe API reexports belong here')
-    host = production(root / 'weights/host.rs')
-    if re.search(r'\b(backend|CudaBuffer|CudaContext|Device|upload)\b', host):
-        errors.append('weights/host.rs: host storage must not own device representation')
     for name in ['model_runner/runner.rs', 'model_runner/prepare.rs']:
         if re.search(r'\b(Int8Linear|DenseLinear|VaeLinear|RepackedWeight|GemmArgs|AttentionArgs)\b', production(root / name)):
             errors.append(f'{name}: the runner sequences stages through the blocks and never calls operators on weights')
