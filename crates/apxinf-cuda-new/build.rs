@@ -448,6 +448,7 @@ fn main() {
         "conv/ops.cpp",
         "sampling/suppress_bf16.cu",
         "sampling/launch.cu",
+        "conv1d/fixed_f32.cu",
         "sampling/exponential_race.cu",
         "norm/launch.cu",
         "pointwise/launch.cu",
