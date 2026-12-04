@@ -43,6 +43,7 @@ from .registry import available_policies, get_policy, register_policy
 from .impls import (
     CosmosPolicy,
     Cosmos3EdgePolicy,
+    MolmoAct2Policy,
     Pi05Policy,
     Pi0FastPolicy,
     GptSovitsPolicy,
@@ -70,6 +71,7 @@ __all__ = [
     "available_policies",
     "GptSovitsPolicy",
     "Pi05Policy",
+    "MolmoAct2Policy",
     "Pi0FastPolicy",
     "Gr00tPolicy",
     "QwenDrivePolicy",

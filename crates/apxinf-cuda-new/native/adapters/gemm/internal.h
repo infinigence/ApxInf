@@ -165,6 +165,7 @@ struct Execution {
   int configuration = 0;
   int device = 0;
   const Implementation* implementation = nullptr;
+  bool candidate_trial = false;
   // Opaque provider-owned state. The common execution framework never knows which
   // handles, descriptors or algorithms a provider needs. Temporary buffer
   // bindings register with scratch for runner-owned storage after selection.
@@ -249,7 +250,7 @@ std::unique_ptr<Execution> prepare(const Implementation& implementation,
                                    int configuration, const Spec& spec,
                                    const apxinf_gemm_policy_t& policy,
                                    const apxinf_gemm_bindings_t& bindings,
-                                   int device);
+                                   int device, bool candidate_trial = false);
 Recipe tune(
     const Spec& spec, const apxinf_gemm_policy_t& policy,
     const apxinf_gemm_bindings_t& bindings, int device,
