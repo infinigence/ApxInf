@@ -1,0 +1,81 @@
+# Techniques for a kernel that is compute-heavy but its weights are not arriving
+# fast enough. Keyed by state (from the graph-level flow analysis) and cause
+# (from ncu-report). Every entry carries what was actually measured.
+#
+# Source: BAVE Thor pi05-FP8 and gr00t-BF16 runs, three days of wall clock,
+# two agents alternating. Numbers are end-to-end p50 unless marked.
+
+arch: sm110
+state: streaming_deficit
+verified_on:
+  board: thor3
+  date: 2026-12-17
+  commits: ["d83914f (pi05 FP8)", "run-20261117h (gr00t BF16)"]
+
+techniques:
+  - technique: prefetch_downstream_weights
+    name: "move a downstream stage's weight reads into the current node's idle DRAM window"
+    precondition: >
+      window(target) > 0 — the target node must have unused DRAM bandwidth during
+      its own execution. Check `upper` for that node, not the average.
+    expected_upper: "3-4 ms end to end on a 40 ms graph"
+    evidence: >
+      pi05: 8 prefetch CTAs, 40.80 -> 36.84 ms p50 (-3.9 ms), bitwise identical.
+      gr00t: load hoisting steps 1/3/4 confirmed at -1.16 / -0.36 / -0.64 ms.
+    variants_tried:
+      - "8 prefetch CTAs (pi05, -3.9 ms) — the winning shape"
+      - "cluster N=1 with 4 stages (c1s4, -0.8 ms)"
+      - "c7 discard-after-use (-0.75 ms)"
+      - "c10 (-0.17 ms, 5 of 6 rounds)"
+      - "two blocks on gr00t (-0.57 ms); 4 and 8 blocks were slower"
+    observed_failures:
+      - variant: "TMA bulk copy instead of sector loads"
+        result: "worse — in-flight bytes get capped by shared memory"
+      - variant: "prefetching the V/L stages during the A stage"
+        result: "worse, 35.6-35.8 vs 33.8 ms"
+      - variant: "CE prefetch of the vision layers"
+        result: "+1.9 ms"
+      - variant: "prefetching the down-projection weights"
+        result: "+0.5 ms — down is itself DRAM-bound, the extra stream costs more than QKV gains"
+      - variant: "two side streams"
+        result: "within noise (32.75-32.81 vs 32.80-32.98)"
+      - variant: "L2 persistence"
+        result: "no effect at all"
+      - variant: "load-based prefetch instead of bulk hints (gr00t)"
+        result: "slower at every geometry"
+    lesson: >
+      Prefetch is not a general lever. It pays only when the target node has idle
+      DRAM bandwidth; when the target is already DRAM-bound it is a straight loss.
+      Six of nine variants failed, and every failure was predictable from the
+      target node's own bandwidth headroom.
+
+  - technique: sector_load_kernel
+    name: "read weights with an explicit sector-load kernel rather than a plain copy"
+    precondition: "the consumer GEMM is bandwidth-starved and the weights are already resident in L2"
+    expected_upper: "0.5-1 ms"
+    evidence: "pi05: 2x1024 sector-load kernel stays the best setting after sweeping"
+    observed_failures:
+      - variant: "wider in-flight window"
+        result: "capped by shared memory, same failure as TMA bulk copy"
+    lesson: "once in-flight bytes are capped, adding more readers does nothing."
+
+  - technique: wgmma_wait_depth
+    name: "change the MMA wait depth so the next tile's weights arrive before the accumulator drains"
+    precondition: "the GEMM is at its compute floor but stalls on long scoreboard"
+    expected_upper: "0.2-1 ms"
+    evidence: "pi05: M=256 bitwise identical but slower, 613 vs 466 us — the single accumulator stage stopped the epilogue overlapping the mainloop; reverted"
+    lesson: >
+      Faster on paper, slower in the graph. A change that removes overlap can win
+      a microbenchmark and lose end to end; only the paired A/B counts.
+
+numerics:
+  budget: bitwise
+  observed: >
+    On gr00t BF16 the contract's rel-L2 <= 1e-3 gate was not the real budget:
+    the reachable set was *bitwise identical changes only*. Fusing bias or GELU
+    into the matmul measured 3e-3 to 1.2e-2, and the largest single win (FC2
+    41x1536x6144, -1.1 ms) was 3.1e-3 — outside the gate despite being the best
+    candidate found. Full epilogue fusion was -1.0 ms and rejected at 3.8e-3.
+  lesson: >
+    Any change that drops or moves a BF16 rounding step is out before it is
+    measured. Establish this in P0, not after two failed fusion attempts.

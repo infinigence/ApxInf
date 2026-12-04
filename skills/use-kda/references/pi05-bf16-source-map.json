@@ -1,0 +1,293 @@
+{
+  "schema_version": 1,
+  "model": "pi05",
+  "calls": {
+    "language.rms_norm": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "language_layer_bf16_with_policies",
+        "anchor": "let normalized = rms_bf16("
+      }
+    ],
+    "language.qkv_gemm": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "language_layer_bf16_with_policies",
+        "anchor": "gemm_bf16(ctx, policies, &normalized, &weights.qkv)"
+      }
+    ],
+    "language.qkv_rope": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "language_layer_bf16_with_policies",
+        "anchor": "split_qkv_rope_bf16("
+      }
+    ],
+    "language.attention": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "language_layer_bf16_with_policies",
+        "anchor": "mqa_bf16("
+      }
+    ],
+    "language.attention_out_gemm": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "language_layer_bf16_with_policies",
+        "anchor": "gemm_bf16(ctx, policies, &attention, &weights.output)"
+      }
+    ],
+    "language.attention_residual_norm": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "language_layer_bf16_with_policies",
+        "anchor": "bias_residual_rms_bf16("
+      }
+    ],
+    "language.gate_up_geglu": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "language_layer_bf16_with_policies",
+        "anchor": "gemm_geglu_bf16("
+      }
+    ],
+    "language.down_gemm": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "language_layer_bf16_with_policies",
+        "anchor": "gemm_bf16(ctx, policies, &activated, &weights.down)"
+      }
+    ],
+    "language.down_bias_residual": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "language_layer_bf16_with_policies",
+        "anchor": "bias_residual_bf16("
+      }
+    ],
+    "action.adaptive_rms_norm": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "action_layer_bf16_with_policies",
+        "anchor": "None => adaptive_rms_bf16("
+      }
+    ],
+    "action.qkv_gemm": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "action_layer_bf16_with_policies",
+        "anchor": "gemm_bf16(ctx, policies, &normalized, &weights.qkv)"
+      }
+    ],
+    "action.qkv_rope_cache_write": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "action_layer_bf16_with_policies",
+        "anchor": "split_qkv_rope_into_cache_bf16("
+      }
+    ],
+    "action.attention": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "action_layer_bf16_with_policies",
+        "anchor": "mqa_bf16("
+      }
+    ],
+    "action.attention_out_gemm": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "action_layer_bf16_with_policies",
+        "anchor": "gemm_bf16(ctx, policies, &attention, &weights.output)"
+      }
+    ],
+    "action.attention_gate_residual_norm": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "action_layer_bf16_with_policies",
+        "anchor": "        attention_modulation,\n        mlp_modulation,"
+      }
+    ],
+    "action.mlp_gate_residual_next_norm": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "action_layer_bf16_with_policies",
+        "anchor": "next_norm_modulation,\n        rms_eps,"
+      }
+    ],
+    "action.gate_up_geglu": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "action_layer_bf16_with_policies",
+        "anchor": "gemm_geglu_bf16("
+      }
+    ],
+    "action.down_gemm": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "action_layer_bf16_with_policies",
+        "anchor": "gemm_bf16(ctx, policies, &activated, &weights.down)"
+      }
+    ],
+    "vision.patch_gemm": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "vision_patch_embed_bf16_with_policies",
+        "anchor": "gemm_bf16(ctx, policies, patches, &weights)"
+      }
+    ],
+    "vision.bias_position": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "vision_patch_embed_bf16_with_policies",
+        "anchor": "add_position_bf16("
+      }
+    ],
+    "vision.layer_norm": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "vision_layer_bf16_with_policies",
+        "anchor": "let normalized = layer_bf16("
+      }
+    ],
+    "vision.qkv_gemm": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "vision_layer_bf16_with_policies",
+        "anchor": "gemm_bf16(ctx, policies, &normalized, &weights.qkv)"
+      }
+    ],
+    "vision.qkv_split_bias": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "vision_layer_bf16_with_policies",
+        "anchor": "split_qkv_bias_bf16("
+      }
+    ],
+    "vision.attention": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "vision_layer_bf16_with_policies",
+        "anchor": "mha_bf16("
+      }
+    ],
+    "vision.attention_out_gemm": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "vision_layer_bf16_with_policies",
+        "anchor": "gemm_bf16(ctx, policies, &attention, &weights.output)"
+      }
+    ],
+    "vision.attention_residual_norm": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "vision_layer_bf16_with_policies",
+        "anchor": "bias_residual_layer_bf16("
+      }
+    ],
+    "vision.fc1_gemm": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "vision_layer_bf16_with_policies",
+        "anchor": "gemm_bf16(ctx, policies, &fused.normalized, &weights.fc1)"
+      }
+    ],
+    "vision.fc1_bias_gelu": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "vision_layer_bf16_with_policies",
+        "anchor": "let activation = bias_activation_bf16("
+      }
+    ],
+    "vision.fc2_gemm": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "vision_layer_bf16_with_policies",
+        "anchor": "gemm_bf16(ctx, policies, &activation, &weights.fc2)"
+      }
+    ],
+    "vision.fc2_bias_residual": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "vision_layer_bf16_with_policies",
+        "anchor": "bias_residual_bf16("
+      }
+    ],
+    "vision.post_norm": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "encode_vision",
+        "anchor": "let hidden = layer_bf16("
+      }
+    ],
+    "vision.projector": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "encode_vision",
+        "anchor": "let projected = gemm_bf16("
+      }
+    ],
+    "vision.projector_bias": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "encode_vision",
+        "anchor": "bias_activation_bf16("
+      }
+    ],
+    "language.embed_tokens": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "embed_prefix",
+        "anchor": "l3_gather(self.ctx(), args)"
+      }
+    ],
+    "language.concat_prefix": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "embed_prefix",
+        "anchor": "l3_concat_rows(self.ctx(), vision_tokens, &language)"
+      }
+    ],
+    "action.state_in": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "denoise_step_with_modulation",
+        "anchor": "gemm_bf16(self.ctx(), &self.policies, state, &self.weights.action_in)"
+      }
+    ],
+    "action.state_in_bias": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "denoise_step_with_modulation",
+        "anchor": "let mut hidden = bias_activation_bf16("
+      }
+    ],
+    "action.velocity_out": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "denoise_step_with_modulation",
+        "anchor": "let velocity = gemm_bf16("
+      }
+    ],
+    "action.velocity_out_bias": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "denoise_step_with_modulation",
+        "anchor": "let velocity = bias_activation_bf16("
+      }
+    ],
+    "action.euler_update": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "denoise_step_with_modulation",
+        "anchor": "euler_update_bf16("
+      }
+    ],
+    "vision.patchify": [
+      {
+        "path": "crates/apxinf-model/src/pi05/model/blocks/bf16.rs",
+        "function": "preprocess",
+        "anchor": "GatherArgs::rgb_to_patches("
+      }
+    ]
+  }
+}
