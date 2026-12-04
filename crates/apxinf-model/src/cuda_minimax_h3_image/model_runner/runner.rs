@@ -1,13 +1,14 @@
 //! One text-to-image request end to end: tokenize, encode text (streamed layers), refine, run the six PDD steps, decode.
 use super::prepare::{PlanKey, PreparedDenoise, PreparedVae};
 use crate::cuda_minimax_h3_image::backend::ops::GemmPolicy;
-use crate::cuda_minimax_h3_image::backend::{AttentionPolicy, CudaBuffer, CudaContext};
+use crate::cuda_minimax_h3_image::backend::{AttentionPolicy, CudaContext};
 use crate::cuda_minimax_h3_image::config::*;
-use crate::cuda_minimax_h3_image::model::blocks::{refine_text, rows, TextBlocks};
+use crate::cuda_minimax_h3_image::model::blocks::{refine_text, rows, Refiner, TextBlocks};
 use crate::cuda_minimax_h3_image::model::host::{patchify, unpatchify};
 use crate::cuda_minimax_h3_image::model::noise::randn;
 use crate::cuda_minimax_h3_image::model::vae_host::Chw;
 use crate::cuda_minimax_h3_image::weights::{DitWeights, TextWeights};
+use crate::cuda_minimax_h3_shared::model::transfer::download_f32;
 use crate::image::{GeneratedImage, ImageRequest, ImageRuntime};
 use apxinf_core::{Error, Result, Tensor};
 use apxinf_tokenizer::Tokenizer;
@@ -73,18 +74,6 @@ impl<'a> Stages<'a> {
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::Other(format!("MiniMax-H3-Image: {}", message.into()))
-}
-
-fn download_f32(ctx: &CudaContext, tensor: &Tensor) -> Result<Vec<f32>> {
-    let mut bytes = vec![0u8; tensor.numel() * 4];
-    CudaBuffer::from_tensor(tensor)
-        .map_err(Error::Cuda)?
-        .copy_to_host_on(&mut bytes, ctx.stream())
-        .map_err(Error::Cuda)?;
-    Ok(bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect())
 }
 
 impl ModelRunner {
@@ -163,7 +152,17 @@ impl ModelRunner {
         }
         stages.mark("text encoder");
         let states = rows(&x, 0, real, TE_DIM)?;
-        let refined = refine_text(ctx, &self.dit, &states, &self.gemm, &self.attention)?;
+        let refined = refine_text(
+            ctx,
+            Refiner::new(
+                &self.dit.condition,
+                &self.dit.refiner,
+                &self.dit.refiner_final_norm,
+            ),
+            &states,
+            &self.gemm,
+            &self.attention,
+        )?;
         stages.mark("token refiner");
         Ok(refined)
     }

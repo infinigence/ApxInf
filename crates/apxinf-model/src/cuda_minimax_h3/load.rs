@@ -3,7 +3,8 @@ use super::backend;
 use super::model::blocks::{AudioVaeBlocks, VideoVaeBlocks};
 use super::model_runner::{AudioDecoder, ModelRunner, VideoDecoder, TILE_BATCH};
 use super::package::Package;
-use super::weights::{AudioVaeWeights, DitWeights, Pinning, TextWeights, VideoVaeWeights};
+use super::weights::{AudioVaeWeights, DitWeights, TextWeights, VideoVaeWeights};
+use super::PROFILE;
 use crate::auto::{cuda_recipe_options, LoadOptions, LoadedModel, ModelPrecision};
 use apxinf_core::{Backend, Device, Error, Result};
 use apxinf_tokenizer::Tokenizer;
@@ -91,7 +92,7 @@ pub(crate) fn load_with_cuda_new(
         cache_dir: recipe.cache_dir,
         ..Default::default()
     };
-    let text = TextWeights::open(&package.text_encoder, ctx.clone(), Pinning::from_env())?;
+    let text = TextWeights::open(&package.text_encoder, ctx.clone(), &PROFILE)?;
     let batch = vae_batch(std::env::var("APXINF_H3_VAE_BATCH").ok().as_deref())?;
     let video = VideoDecoder::new(
         ctx.clone(),

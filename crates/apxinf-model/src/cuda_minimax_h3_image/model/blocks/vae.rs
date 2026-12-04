@@ -7,7 +7,8 @@ use crate::cuda_minimax_h3_image::backend::{AttentionPolicy, CudaBuffer, CudaCon
 use crate::cuda_minimax_h3_image::config::*;
 use crate::cuda_minimax_h3_image::model::vae_host::{vae_rope_table, TILE_TOKENS};
 use crate::cuda_minimax_h3_image::weights::VaeWeights;
-use apxinf_core::{DType, Error, Result, Shape, Tensor};
+use crate::cuda_minimax_h3_shared::model::transfer::upload_f32;
+use apxinf_core::{DType, Error, Result, Tensor};
 use std::rc::Rc;
 
 /// The decoder's computation over a fixed batch of tiles. Persistent buffers, graph capture and the tile loop belong to
@@ -18,17 +19,6 @@ pub(in crate::cuda_minimax_h3_image) struct VaeBlocks {
     /// FP32 `[max_tiles * TILE_TOKENS, 2, VAE_HEAD_DIM / 2]`: the one-tile table repeated for every tile of a batch.
     rope: Tensor,
     max_tiles: usize,
-}
-
-fn upload_f32(ctx: &CudaContext, values: &[f32], shape: Vec<usize>) -> Result<Tensor> {
-    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let buffer = CudaBuffer::alloc(bytes.len(), ctx.device_id()).map_err(Error::Cuda)?;
-    buffer
-        .copy_from_host_on(&bytes, ctx.stream())
-        .map_err(Error::Cuda)?;
-    buffer
-        .as_tensor(Shape::new(shape), DType::F32)
-        .map_err(Error::Cuda)
 }
 
 impl VaeBlocks {

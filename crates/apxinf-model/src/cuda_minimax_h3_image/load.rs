@@ -3,7 +3,8 @@ use super::backend;
 use super::model::blocks::VaeBlocks;
 use super::model_runner::{ModelRunner, PreparedVae};
 use super::package::Package;
-use super::weights::{DitWeights, Pinning, TextWeights, VaeWeights};
+use super::weights::{DitWeights, TextWeights, VaeWeights};
+use super::PROFILE;
 use crate::auto::{cuda_recipe_options, LoadOptions, LoadedModel, ModelPrecision};
 use apxinf_core::{Backend, Device, Error, Result};
 use apxinf_tokenizer::Tokenizer;
@@ -81,7 +82,7 @@ pub(crate) fn load_with_cuda_new(
         ..Default::default()
     };
     let capture = ModelRunner::capture_enabled();
-    let text = TextWeights::open(&package.text_encoder, ctx.clone(), Pinning::from_env())?;
+    let text = TextWeights::open(&package.text_encoder, ctx.clone(), &PROFILE)?;
     let vae_blocks = Rc::new(VaeBlocks::new(ctx.clone(), vae_weights, VAE_BATCH_TILES)?);
     let vae = PreparedVae::new(
         ctx.clone(),

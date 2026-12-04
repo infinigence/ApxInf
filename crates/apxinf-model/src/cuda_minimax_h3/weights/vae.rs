@@ -5,12 +5,12 @@
 //! separate linears) and cut into one contiguous byte range per block. A video decode streams them to a two-slot device ring on a copy
 //! stream while the compute stream works on the previous block, as the text encoder does. The embedding, the registers and the head are
 //! small and stay on the device.
-use super::bf16::f16_vec;
 use super::host::Checkpoint;
 use crate::cuda_minimax_h3::backend::{
     CudaBuffer, CudaContext, CudaEvent, CudaStream, PinnedRegion,
 };
 use crate::cuda_minimax_h3::config::*;
+use crate::cuda_minimax_h3_shared::weights::f16_vec;
 use apxinf_core::{DType, Error, Result, Shape, Tensor};
 use std::path::Path;
 use std::rc::Rc;

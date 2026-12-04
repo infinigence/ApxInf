@@ -6,7 +6,7 @@ use super::video::VideoDecoder;
 use crate::cuda_minimax_h3::backend::ops::GemmPolicy;
 use crate::cuda_minimax_h3::backend::{AttentionPolicy, CudaContext};
 use crate::cuda_minimax_h3::config::*;
-use crate::cuda_minimax_h3::model::blocks::{refine_text, rows, TextBlocks};
+use crate::cuda_minimax_h3::model::blocks::{refine_text, rows, Refiner, TextBlocks};
 use crate::cuda_minimax_h3::model::host;
 use crate::cuda_minimax_h3::model::layout::{
     align_frame_count, audio_latent_steps, video_latent_steps, Layout,
@@ -217,7 +217,17 @@ impl ModelRunner {
         }
         stages.mark("text encoder");
         let states = rows(&x, 0, real, TE_DIM)?;
-        let refined = refine_text(ctx, &self.dit, &states, &self.gemm, &self.attention)?;
+        let refined = refine_text(
+            ctx,
+            Refiner::new(
+                &self.dit.condition,
+                &self.dit.refiner,
+                &self.dit.refiner_final_norm,
+            ),
+            &states,
+            &self.gemm,
+            &self.attention,
+        )?;
         stages.mark("token refiner");
         Ok(refined)
     }

@@ -1,9 +1,9 @@
 //! Device weights of the audio VAE decoder (`minimax_h3_audio_vae_fp32.safetensors`): a BigVGAN vocoder over latent frames. The file is FP32 with
 //! weight normalisation already folded into plain convolutions, and the decoder stays FP32 on the device (260 MB, resident).
-use super::bf16::{f32_vec, upload};
 use super::host::Checkpoint;
 use crate::cuda_minimax_h3::backend::CudaContext;
 use crate::cuda_minimax_h3::config::*;
+use crate::cuda_minimax_h3_shared::weights::{f32_vec, upload};
 use apxinf_core::{DType, Error, Result, Tensor};
 use std::path::Path;
 

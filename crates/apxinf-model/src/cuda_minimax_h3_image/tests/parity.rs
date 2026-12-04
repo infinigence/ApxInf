@@ -291,7 +291,8 @@ fn noise_matches_torch_randn() {
 #[ignore = "requires the 27 GB text-encoder checkpoint, a ComfyUI TE capture and a CUDA GPU"]
 fn text_encoder_matches_comfyui() {
     use crate::cuda_minimax_h3_image::model::blocks::TextBlocks;
-    use crate::cuda_minimax_h3_image::weights::{Pinning, TextWeights};
+    use crate::cuda_minimax_h3_image::weights::TextWeights;
+    use crate::cuda_minimax_h3_image::PROFILE;
     let te = PathBuf::from(std::env::var("APXINF_H3_IMAGE_TE").expect("APXINF_H3_IMAGE_TE"));
     let trace =
         PathBuf::from(std::env::var("APXINF_H3_IMAGE_TE_TRACE").expect("APXINF_H3_IMAGE_TE_TRACE"));
@@ -309,7 +310,7 @@ fn text_encoder_matches_comfyui() {
     let blocks = TextBlocks::new(ctx.clone(), padded).unwrap();
     let (gemm, attention) = (GemmPolicy::default(), AttentionPolicy::default());
 
-    let weights = TextWeights::open(&te, ctx.clone(), Pinning::from_env()).unwrap();
+    let weights = TextWeights::open(&te, ctx.clone(), &PROFILE).unwrap();
     let embeddings = weights.embed(&ids).unwrap();
     let embedded: Vec<f32> = embeddings.iter().map(|v| v.to_f32()).collect();
     let s = compare(&embedded, &read_f32(&trace.join("embed_out.f32")));

@@ -3,23 +3,13 @@
 use crate::cuda_minimax_h3::backend::{CudaBuffer, CudaContext};
 use crate::cuda_minimax_h3::config::*;
 use crate::cuda_minimax_h3::model::blocks::AudioVaeBlocks;
-use apxinf_core::{DType, Error, Result, Shape, Tensor};
+use crate::cuda_minimax_h3_shared::model::transfer::upload_f32;
+use apxinf_core::{Error, Result, Tensor};
 use std::rc::Rc;
 
 pub(in crate::cuda_minimax_h3) struct AudioDecoder {
     ctx: Rc<CudaContext>,
     blocks: AudioVaeBlocks,
-}
-
-fn upload_f32(ctx: &CudaContext, values: &[f32], shape: Vec<usize>) -> Result<Tensor> {
-    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let buffer = CudaBuffer::alloc(bytes.len(), ctx.device_id()).map_err(Error::Cuda)?;
-    buffer
-        .copy_from_host_on(&bytes, ctx.stream())
-        .map_err(Error::Cuda)?;
-    buffer
-        .as_tensor(Shape::new(shape), DType::F32)
-        .map_err(Error::Cuda)
 }
 
 pub(in crate::cuda_minimax_h3) fn download_f32(

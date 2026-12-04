@@ -11,6 +11,7 @@ use crate::cuda_minimax_h3_image::model::vae_host::{
     assemble, latent_tile_tokens, to_rgb8, unpatchify_pixels, Chw, TilePlan, TILE_TOKENS,
 };
 use crate::cuda_minimax_h3_image::weights::DitWeights;
+use crate::cuda_minimax_h3_shared::model::transfer::persistent;
 use apxinf_core::{DType, Error, Result, Shape, Tensor};
 use std::rc::Rc;
 
@@ -32,14 +33,6 @@ pub(super) struct PreparedDenoise {
     velocity: Tensor,
     gemm: GemmPolicy,
     attention: AttentionPolicy,
-}
-
-fn persistent(ctx: &CudaContext, shape: &[usize], dtype: DType) -> Result<Tensor> {
-    let bytes = shape.iter().product::<usize>() * dtype.size_in_bytes();
-    CudaBuffer::alloc(bytes, ctx.device_id())
-        .map_err(Error::Cuda)?
-        .as_tensor(Shape::new(shape.to_vec()), dtype)
-        .map_err(Error::Cuda)
 }
 
 impl PreparedDenoise {
