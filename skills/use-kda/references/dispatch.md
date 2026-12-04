@@ -26,3 +26,9 @@ Each hook is an argv array. The dispatcher appends the absolute run directory an
 Use a new run directory for each attempt. A completed rejection returns 1 and still records the experiment. A failed hook or invalid evaluation returns 2. After archiving the diff, remove the experiment worktree with Git when it is no longer needed.
 
 Use a persistent writable catalog across runs, for example `devlocal/kernel-tuning-skills/catalog`. The record ties a measured decision to its patch and contract. Later lookups scope results to the selected model and operator. Review the workload and shape recorded by each technique before reusing it.
+
+The model optimization coordinator invokes `apxkda.py prepare` with the same
+arguments to stop after diagnosis, drafting, build and isolated self-test.
+It supplies `baseline` and `run_contract` in the job, which appear as JSON files
+in the preparation directory. The coordinator owns the paired evaluation,
+promotion and recapture in this mode.
