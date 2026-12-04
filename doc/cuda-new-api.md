@@ -521,6 +521,26 @@ Note: `key_tokens` is a scalar argument and **gets frozen into a captured graph*
 path meant for CUDA Graph should use `kv_cache_attention + with_decode_meta` instead
 (design doc §5.6). Availability: §6 `FA2_DECODE`.
 
+### 4.9 FP32 one-dimensional convolution (`conv1d/vocoder`)
+
+```rust
+ops::vocoder_conv1d(ctx, VocoderConv1dArgs { input, weight, bias, out, stride, dilation,
+    padding: Conv1dPadding::Zeros { before } | Replicate { before }, depthwise })
+ops::conv_transpose1d(ctx, ConvTranspose1dArgs { input, weight, bias, out, stride,
+    replicate_pad, crop_left, groups, scale })
+ops::snake_beta(ctx, SnakeBetaArgs { input, alpha, beta, out })           // `out` may alias `input`
+```
+
+Contiguous `[batch, channels, time]` FP32 tensors, exact FP32 arithmetic (no TF32), direct
+kernels. They exist for waveform decoders (MiniMax-H3's BigVGAN); contracts and the reference
+checks are in `cuda-operator.md` ("FP32 one-dimensional convolution family"). They are distinct
+from the channel-last `ops::conv1d` provider path, which serves `Conv1d`/`ConvTranspose1d`
+for every supported dtype.
+
+Geometry fields must fit a positive `i32` (larger values are rejected). Every derived index is
+formed in 64-bit arithmetic inside the kernels, so all admitted shapes — `replicate_pad` up to
+`i32::MAX`, `t * stride` or `j + crop_left` past `i32::MAX` — are served exactly.
+
 ---
 
 ## 5. Sessions and Graph Capture

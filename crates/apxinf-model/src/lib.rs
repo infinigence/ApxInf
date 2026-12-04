@@ -7,6 +7,7 @@ pub mod cuda_cosmos_policy;
 pub mod cuda_cosmos3_edge;
 #[cfg(feature = "cuda")]
 pub mod cuda_gpt_sovits;
+pub mod cuda_minimax_h3;
 pub mod cuda_minimax_h3_image;
 #[cfg(feature = "cuda")]
 pub mod cuda_xvla;
@@ -48,6 +49,7 @@ pub mod registry;
 #[cfg(feature = "cuda")]
 pub mod smolvla;
 pub mod tts_trait;
+pub mod video;
 pub mod vla;
 mod walloss;
 
@@ -64,6 +66,7 @@ pub use decision::{
 };
 pub use debug::{DebugCapture, DebugConfig};
 pub use image::{GeneratedImage, ImageRequest, ImageRuntime};
+pub use video::{GeneratedVideo, VideoRequest, VideoRuntime};
 pub use tts_trait::{
     GeneratedAudio, GptSovitsInputs, PreparedTts, TtsCacheConfig, TtsCacheInfo, TtsContract,
     TtsExtension, TtsRequest, TtsTrait, TtsSampling, TtsSpec, gpt_sovits_inputs,

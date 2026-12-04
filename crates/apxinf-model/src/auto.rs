@@ -22,6 +22,7 @@ use crate::pi05::Pi05Config;
 use crate::profiling::GenerationProfile;
 use crate::registry;
 use crate::tts_trait::{GeneratedAudio, TtsRequest, TtsTrait};
+use crate::video::{GeneratedVideo, VideoRequest, VideoRuntime};
 use crate::vla::{Action, InferenceSpec, PreparedInference, VlaRequest, VlaRuntime};
 
 /// User-level precision policy. Hardware/tactic dispatch remains in kernels.
@@ -107,6 +108,7 @@ pub enum LoadedModel {
     Vla(Box<dyn VlaRuntime>),
     Decision(DecisionModel),
     Image(Box<dyn ImageRuntime>),
+    Video(Box<dyn VideoRuntime>),
     Tts(Box<dyn TtsTrait>),
 }
 
@@ -124,6 +126,7 @@ impl LoadedModel {
             Self::Vla(_) => Err(Error::Other("loaded model is VLA, not text".into())),
             Self::Decision(_) => Err(Error::Other("loaded model is decision, not text".into())),
             Self::Image(_) => Err(Error::Other("loaded model is image, not text".into())),
+            Self::Video(_) => Err(Error::Other("loaded model is video, not text".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not text".into())),
         }
     }
@@ -134,6 +137,7 @@ impl LoadedModel {
             Self::Text { .. } => Err(Error::Other("loaded model is text, not VLA".into())),
             Self::Decision(_) => Err(Error::Other("loaded model is decision, not VLA".into())),
             Self::Image(_) => Err(Error::Other("loaded model is image, not VLA".into())),
+            Self::Video(_) => Err(Error::Other("loaded model is video, not VLA".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not VLA".into())),
         }
     }
@@ -144,6 +148,7 @@ impl LoadedModel {
             Self::Text { .. } => Err(Error::Other("loaded model is text, not decision".into())),
             Self::Vla(_) => Err(Error::Other("loaded model is VLA, not decision".into())),
             Self::Image(_) => Err(Error::Other("loaded model is image, not decision".into())),
+            Self::Video(_) => Err(Error::Other("loaded model is video, not decision".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not decision".into())),
         }
     }
@@ -170,6 +175,7 @@ impl LoadedModel {
             Self::Text { .. } => Err(Error::Other("loaded model is text, not decision".into())),
             Self::Vla(_) => Err(Error::Other("loaded model is VLA, not decision".into())),
             Self::Image(_) => Err(Error::Other("loaded model is image, not decision".into())),
+            Self::Video(_) => Err(Error::Other("loaded model is video, not decision".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not decision".into())),
         }
     }
@@ -180,6 +186,7 @@ impl LoadedModel {
             Self::Text { .. } => Err(Error::Other("loaded model is text, not decision".into())),
             Self::Vla(_) => Err(Error::Other("loaded model is VLA, not decision".into())),
             Self::Image(_) => Err(Error::Other("loaded model is image, not decision".into())),
+            Self::Video(_) => Err(Error::Other("loaded model is video, not decision".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not decision".into())),
         }
     }
@@ -190,6 +197,7 @@ impl LoadedModel {
             Self::Text { .. } => Err(Error::Other("loaded model is text, not decision".into())),
             Self::Vla(_) => Err(Error::Other("loaded model is VLA, not decision".into())),
             Self::Image(_) => Err(Error::Other("loaded model is image, not decision".into())),
+            Self::Video(_) => Err(Error::Other("loaded model is video, not decision".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not decision".into())),
         }
     }
@@ -204,6 +212,7 @@ impl LoadedModel {
             Self::Vla(_) => Err(Error::Other("loaded model is VLA, not text".into())),
             Self::Decision(model) => Ok(model.capabilities()),
             Self::Image(_) => Err(Error::Other("loaded model is image, not text".into())),
+            Self::Video(_) => Err(Error::Other("loaded model is video, not text".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not text".into())),
         }
     }
@@ -246,6 +255,9 @@ impl LoadedModel {
             )),
             Self::Image(_) => Err(Error::Other(
                 "image models do not use autoregressive generation defaults".into(),
+            )),
+            Self::Video(_) => Err(Error::Other(
+                "video models do not use autoregressive generation defaults".into(),
             )),
             Self::Tts(_) => Err(Error::Other(
                 "tts models do not use autoregressive generation defaults".into(),
@@ -293,6 +305,7 @@ impl LoadedModel {
             Self::Vla(_) => Err(Error::Other("loaded model is VLA, not text".into())),
             Self::Decision(_) => Err(Error::Other("loaded model is decision, not text".into())),
             Self::Image(_) => Err(Error::Other("loaded model is image, not text".into())),
+            Self::Video(_) => Err(Error::Other("loaded model is video, not text".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not text".into())),
         }
     }
@@ -303,12 +316,28 @@ impl LoadedModel {
             Self::Text { .. } => Err(Error::Other("loaded model is text, not image".into())),
             Self::Vla(_) => Err(Error::Other("loaded model is VLA, not image".into())),
             Self::Decision(_) => Err(Error::Other("loaded model is decision, not image".into())),
+            Self::Video(_) => Err(Error::Other("loaded model is video, not image".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not image".into())),
         }
     }
 
     pub fn generate_image(&mut self, request: &ImageRequest<'_>) -> Result<GeneratedImage> {
         self.image_mut()?.generate(request)
+    }
+
+    pub fn video_mut(&mut self) -> Result<&mut dyn VideoRuntime> {
+        match self {
+            Self::Video(model) => Ok(&mut **model),
+            Self::Text { .. } => Err(Error::Other("loaded model is text, not video".into())),
+            Self::Vla(_) => Err(Error::Other("loaded model is VLA, not video".into())),
+            Self::Decision(_) => Err(Error::Other("loaded model is decision, not video".into())),
+            Self::Image(_) => Err(Error::Other("loaded model is image, not video".into())),
+            Self::Tts(_) => Err(Error::Other("loaded model is tts, not video".into())),
+        }
+    }
+
+    pub fn generate_video(&mut self, request: &VideoRequest<'_>) -> Result<GeneratedVideo> {
+        self.video_mut()?.generate(request)
     }
 
     pub fn tts_mut(&mut self) -> Result<&mut dyn TtsTrait> {
@@ -318,6 +347,7 @@ impl LoadedModel {
             Self::Vla(_) => Err(Error::Other("loaded model is VLA, not tts".into())),
             Self::Decision(_) => Err(Error::Other("loaded model is decision, not tts".into())),
             Self::Image(_) => Err(Error::Other("loaded model is image, not tts".into())),
+            Self::Video(_) => Err(Error::Other("loaded model is video, not tts".into())),
         }
     }
 
@@ -469,6 +499,9 @@ impl AutoModel {
         if crate::cuda_minimax_h3_image::is_package(model_dir) {
             return Ok("minimax-h3-image".to_owned());
         }
+        if crate::cuda_minimax_h3::is_package(model_dir) {
+            return Ok("minimax-h3".to_owned());
+        }
         let decision_path = model_dir.join("decision_config.json");
         if decision_path.is_file() {
             let raw = std::fs::read_to_string(&decision_path).map_err(|error| {
@@ -584,6 +617,16 @@ impl AutoModel {
             return crate::cuda_cosmos_policy::load::load_with_cuda_new(path, device, options);
             #[cfg(not(feature = "cuda"))]
             return Err(Error::Other("Cosmos Policy requires CUDA support".into()));
+        }
+
+        if matches!(
+            model_name,
+            "minimax-h3" | "minimax-h3-cuda" | "cuda_minimax_h3"
+        ) {
+            #[cfg(feature = "cuda")]
+            return crate::cuda_minimax_h3::load::load_with_cuda_new(path, device, options);
+            #[cfg(not(feature = "cuda"))]
+            return Err(Error::Other("MiniMax-H3 requires CUDA support".into()));
         }
 
         if matches!(
@@ -836,6 +879,8 @@ fn supports_model_variant(model_name: &str, device: Device) -> bool {
             | "cuda_cosmos_policy"
             | "minimax-h3-image"
             | "cuda_minimax_h3_image"
+            | "minimax-h3"
+            | "cuda_minimax_h3"
     ) || matches!(device, Device::Metal(_))
 }
 #[cfg(test)]
@@ -980,13 +1025,16 @@ mod tests {
         config.validate().unwrap();
     }
 
-    /// The MiniMax-H3-Image loader accepts `model_variant` `auto` and `int8_convrot`; admission must let those reach it.
+    /// The MiniMax-H3 and MiniMax-H3-Image loaders accept `model_variant` `auto` and `int8_convrot`; admission must let those reach them.
     #[test]
-    fn minimax_h3_image_admits_its_model_variants() {
+    fn minimax_h3_families_admit_their_model_variants() {
         for name in [
             "minimax-h3-image",
             "minimax-h3-image-cuda",
             "cuda_minimax_h3_image",
+            "minimax-h3",
+            "minimax-h3-cuda",
+            "cuda_minimax_h3",
         ] {
             assert!(supports_model_variant(name, Device::Cuda(0)), "{name}");
         }
@@ -1208,6 +1256,45 @@ mod tests {
             AutoModel::detect_model_name(&directory).unwrap(),
             "minimax-h3-image"
         );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn minimax_h3_package_is_detected_by_its_manifest_and_not_as_the_image_family() {
+        let directory = temporary_directory("h3-detection");
+        assert!(
+            AutoModel::detect_model_name(&directory).is_err(),
+            "no manifest and no config.json"
+        );
+        std::fs::write(directory.join(crate::cuda_minimax_h3::MANIFEST), "{}").unwrap();
+        assert_eq!(
+            AutoModel::detect_model_name(&directory).unwrap(),
+            "minimax-h3"
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn minimax_h3_names_reach_the_h3_loader_and_not_the_image_loader() {
+        // An empty directory has no manifest, so each loader stops at its own package check before any device is opened.
+        let directory = temporary_directory("h3-explicit");
+        for (name, mentions) in [
+            ("minimax-h3", "apxinf_h3.json"),
+            ("minimax-h3-cuda", "apxinf_h3.json"),
+            ("cuda_minimax_h3", "apxinf_h3.json"),
+            ("minimax-h3-image", "apxinf_h3_image.json"),
+        ] {
+            let options = LoadOptions {
+                model_name: Some(name.into()),
+                ..LoadOptions::default()
+            };
+            let error = AutoModel::load_model(Device::Cuda(0), &directory, &options)
+                .err()
+                .unwrap_or_else(|| panic!("{name}: an empty directory must not load"))
+                .to_string();
+            assert!(error.contains(mentions), "{name}: {error}");
+        }
         std::fs::remove_dir_all(directory).unwrap();
     }
 
