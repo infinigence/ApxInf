@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../../include/apxinf_cuda/pointwise_types.h"
+
 struct alignas(8) Bf16x4 {
   __nv_bfloat162 low;
   __nv_bfloat162 high;
@@ -458,6 +460,11 @@ __device__ __forceinline__ float apply_activation_code(float value,
       return 1.0f / (1.0f + expf(-value));
     case 9:
       return value >= 0.0f ? value : 0.01f * value;
+    // Appended by the Cosmos3-Edge branch; codes 5..9 belong to upstream.
+    case APXINF_POINTWISE_ACTIVATION_RELU_SQUARED: {
+      const float clamped = fmaxf(value, 0.0f);
+      return clamped * clamped;
+    }
     default:
       return value;
   }

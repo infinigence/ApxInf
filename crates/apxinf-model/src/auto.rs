@@ -896,6 +896,8 @@ fn supports_model_variant(model_name: &str, device: Device) -> bool {
             | "pi0fast"
             | "smolvla"
             | "smolvla_libero"
+            | "cosmos3-edge"
+            | "cuda_cosmos3_edge"
             | "Gr00tN1d7-hip"
             | "gr00t-hip"
             | "gr00t_n1_7-hip"

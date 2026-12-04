@@ -1576,6 +1576,145 @@ fn standalone_rope_semantics_share_the_family_dispatch_and_replay() {
 }
 
 #[test]
+fn fractional_mrope_rejects_conflicts_and_allows_safe_views() {
+    let ctx = CudaContext::new(0).unwrap();
+    let shape = Shape::new(vec![2, 1, 4]);
+    let output_bytes = 16;
+    let position_bytes = 24;
+    let shared = crate::CudaBuffer::alloc_zeros_async(
+        position_bytes + output_bytes,
+        ctx.device_id(),
+        ctx.stream(),
+    )
+    .unwrap();
+    let view = |offset| {
+        shared
+            .view(offset, output_bytes)
+            .unwrap()
+            .as_tensor(shape.clone(), DType::BF16)
+            .unwrap()
+    };
+    let input_values = [0.25, -0.5, 0.75, -1.0, 0.125, 0.375, -0.625, 0.875];
+    let input = tensor(0, vec![2, 1, 4], &input_values);
+    let separate_positions =
+        crate::CudaBuffer::alloc_zeros_async(position_bytes, ctx.device_id(), ctx.stream())
+            .unwrap();
+    let run = |input: &_, output: &_, positions: &_| {
+        rope_apply_fractional_mrope_into(&ctx, input, output, 1, 4, 10_000.0, [0, 1, 1], positions)
+    };
+    let graph = crate::capture(&ctx, || {
+        let rejected = [
+            run(&view(0), &view(2), &separate_positions),
+            run(&input, &view(position_bytes - 4), &shared),
+        ]
+        .map(|result| {
+            result.is_err_and(|err| {
+                err.to_string()
+                    .contains("partial input/output or positions/output overlap")
+            })
+        });
+        assert_eq!(rejected, [true, true]);
+        // Only the first 24 bytes of `shared` are read as positions.
+        run(&input, &view(position_bytes), &shared)
+    })
+    .unwrap();
+    graph.replay().unwrap();
+    let in_place = tensor(0, vec![2, 1, 4], &input_values);
+    run(&in_place, &in_place, &separate_positions).unwrap();
+    ctx.synchronize().unwrap();
+    assert_eq!(raw_bytes(&view(position_bytes)), raw_bytes(&input));
+    assert_eq!(raw_bytes(&in_place), raw_bytes(&input));
+}
+
+#[test]
+fn fractional_mrope_graph_retains_all_bindings_after_caller_drops_them() {
+    use crate::CudaBuffer;
+    use std::sync::Arc;
+
+    let ctx = CudaContext::new(0).unwrap();
+    let input = tensor(
+        0,
+        vec![2, 1, 4],
+        &[0.25, -0.5, 0.75, -1.0, 0.125, 0.375, -0.625, 0.875],
+    );
+    let output = zeros_tensor(0, vec![2, 1, 4], DType::BF16);
+    let position_values = [0.5_f32, 1.25, -0.75, 1.5, -0.25, 0.75];
+    let positions = CudaBuffer::from_tensor(&f32_tensor(0, vec![2, 3], &position_values)).unwrap();
+    let expected =
+        rope_apply_fractional_mrope(&ctx, &input, 1, 4, 10_000.0, [0, 1, 1], &position_values)
+            .unwrap();
+    ctx.synchronize().unwrap();
+    let input_storage = CudaBuffer::from_tensor(&input).unwrap();
+    let output_storage = CudaBuffer::from_tensor(&output).unwrap();
+    let owners = [&input_storage, &output_storage, &positions]
+        .map(|buffer| Arc::downgrade(buffer.allocation_owner()));
+    let readback = CudaBuffer::alloc(output_storage.len(), 0).unwrap();
+    let graph = crate::capture(&ctx, || {
+        rope_apply_fractional_mrope_into(
+            &ctx,
+            &input,
+            &output,
+            1,
+            4,
+            10_000.0,
+            [0, 1, 1],
+            &positions,
+        )?;
+        readback
+            .copy_from_device_async(&output_storage, output_storage.len(), ctx.stream())
+            .map_err(apxinf_core::Error::Cuda)
+    })
+    .unwrap();
+    drop((input, output, positions, input_storage, output_storage));
+    assert!(owners.iter().all(|owner| owner.upgrade().is_some()));
+    graph.replay().unwrap();
+    ctx.synchronize().unwrap();
+    let mut actual = vec![0; readback.len()];
+    readback.copy_to_host(&mut actual).unwrap();
+    assert_eq!(actual, raw_bytes(&expected));
+    drop(graph);
+    assert!(owners.iter().all(|owner| owner.upgrade().is_none()));
+}
+
+#[test]
+fn fractional_mrope_graph_preserves_session_arena_reuse() {
+    let ctx = CudaContext::new(0).unwrap();
+    let input = tensor(
+        0,
+        vec![2, 1, 4],
+        &[0.25, -0.5, 0.75, -1.0, 0.125, 0.375, -0.625, 0.875],
+    );
+    let positions =
+        crate::CudaBuffer::alloc_zeros_async(24, ctx.device_id(), ctx.stream()).unwrap();
+    let session = ExecutionSession::with_capacity(4096, 0).unwrap();
+    let phase = crate::PreparedPhase::prepare_and_capture(&ctx, session, || {
+        let shape = input.shape().clone();
+        let scratch = ctx.allocate_output(shape.clone(), DType::BF16)?;
+        let address = crate::CudaBuffer::from_tensor(&scratch).unwrap().ptr();
+        rope_apply_fractional_mrope_into(
+            &ctx,
+            &input,
+            &scratch,
+            1,
+            4,
+            10_000.0,
+            [0, 1, 1],
+            &positions,
+        )?;
+        drop(scratch);
+        let next = ctx.allocate_output(shape, DType::BF16)?;
+        assert_eq!(
+            crate::CudaBuffer::from_tensor(&next).unwrap().ptr(),
+            address
+        );
+        Ok(())
+    })
+    .unwrap();
+    phase.replay().unwrap();
+    ctx.synchronize().unwrap();
+}
+
+#[test]
 fn rope_half_split_f16_matches_fp32_reference() {
     let ctx = CudaContext::new(0).unwrap();
     let input_values = [0.25, -0.5, 0.75, -1.0, 0.125, 0.375, -0.625, 0.875];
