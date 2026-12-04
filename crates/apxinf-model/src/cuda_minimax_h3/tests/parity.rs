@@ -456,8 +456,7 @@ fn sampler_final_latents_match_comfyui() {
 #[ignore = "requires the full H3 package (DiT, 27 GB text encoder, tokenizer), a ComfyUI trace export and a CUDA GPU"]
 fn prompt_to_latents_matches_comfyui() {
     use crate::cuda_minimax_h3::model_runner::{GenerationRequest, ModelRunner};
-    use crate::cuda_minimax_h3::weights::TextWeights;
-    use crate::cuda_minimax_h3::PROFILE;
+    use crate::cuda_minimax_h3::weights::{Pinning, TextWeights};
     use apxinf_tokenizer::Tokenizer;
     let package = crate::cuda_minimax_h3::package::Package::open(&PathBuf::from(
         std::env::var("APXINF_H3_PACKAGE").expect("APXINF_H3_PACKAGE"),
@@ -492,7 +491,7 @@ fn prompt_to_latents_matches_comfyui() {
         assert_eq!(ids, expected_ids, "token ids differ from ComfyUI's");
     }
     let dit = Rc::new(DitWeights::load(&package.transformer, &ctx).unwrap());
-    let text = TextWeights::open(&package.text_encoder, ctx.clone(), &PROFILE).unwrap();
+    let text = TextWeights::open(&package.text_encoder, ctx.clone(), Pinning::from_env()).unwrap();
     let video = crate::cuda_minimax_h3::model_runner::VideoDecoder::new(
         ctx.clone(),
         crate::cuda_minimax_h3::model::blocks::VideoVaeBlocks::new(
@@ -940,9 +939,8 @@ fn pixels_from_comfyui_context_match_comfyui() {
 #[test]
 #[ignore = "requires the 27 GB text-encoder checkpoint, the DiT, ComfyUI captures and a CUDA GPU"]
 fn text_path_matches_comfyui_in_two_halves() {
-    use crate::cuda_minimax_h3::model::blocks::{refine_text, Refiner, TextBlocks};
-    use crate::cuda_minimax_h3::weights::TextWeights;
-    use crate::cuda_minimax_h3::PROFILE;
+    use crate::cuda_minimax_h3::model::blocks::{refine_text, TextBlocks};
+    use crate::cuda_minimax_h3::weights::{Pinning, TextWeights};
     let te = PathBuf::from(std::env::var("APXINF_H3_TE").expect("APXINF_H3_TE"));
     let te_trace = PathBuf::from(std::env::var("APXINF_H3_TE_TRACE").expect("APXINF_H3_TE_TRACE"));
     let dit = PathBuf::from(std::env::var("APXINF_H3_DIT").expect("APXINF_H3_DIT"));
@@ -960,7 +958,7 @@ fn text_path_matches_comfyui_in_two_halves() {
     let ctx = Rc::new(CudaContext::new(0).unwrap());
     let (gemm, attention) = (GemmPolicy::default(), AttentionPolicy::default());
     let blocks = TextBlocks::new(ctx.clone(), padded).unwrap();
-    let weights = TextWeights::open(&te, ctx.clone(), &PROFILE).unwrap();
+    let weights = TextWeights::open(&te, ctx.clone(), Pinning::from_env()).unwrap();
     let embeddings = weights.embed(&ids).unwrap();
     let embedded: Vec<f32> = embeddings.iter().map(|v| v.to_f32()).collect();
     let s = compare(&embedded, &read_f32(&te_trace.join("embed_out.f32")));
@@ -998,18 +996,7 @@ fn text_path_matches_comfyui_in_two_halves() {
         vec![real, TE_DIM],
         DType::BF16,
     );
-    let refined = refine_text(
-        &ctx,
-        Refiner::new(
-            &dit_weights.condition,
-            &dit_weights.refiner,
-            &dit_weights.refiner_final_norm,
-        ),
-        &states,
-        &gemm,
-        &attention,
-    )
-    .unwrap();
+    let refined = refine_text(&ctx, &dit_weights, &states, &gemm, &attention).unwrap();
     ctx.synchronize().unwrap();
     let ours = download_bf16(&refined);
     let theirs = read_f32(&trace.join("context.f32"));

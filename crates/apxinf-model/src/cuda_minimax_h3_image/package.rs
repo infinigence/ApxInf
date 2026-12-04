@@ -8,13 +8,8 @@
 //! <dir>/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors
 //! <dir>/tokenizer/{vocab.json, merges.txt, tokenizer_config.json}      (Qwen2 tokenizer of the Comfy-Org repo)
 //! ```
-//!
-//! Reading the manifest, checking its schema and resolving its paths are shared with the video-and-audio family
-//! (`cuda_minimax_h3_shared::package`); only the field set below is this family's.
 #[cfg(feature = "cuda")]
-use crate::cuda_minimax_h3_shared::package::Manifest;
-#[cfg(feature = "cuda")]
-use apxinf_core::Result;
+use apxinf_core::{Error, Result};
 #[cfg(feature = "cuda")]
 use serde::Deserialize;
 use std::path::Path;
@@ -23,14 +18,6 @@ use std::path::PathBuf;
 
 pub const MANIFEST: &str = "apxinf_h3_image.json";
 pub const SCHEMA: &str = "apxinf.minimax-h3-image.v1";
-
-/// This family's manifest name, schema and message label.
-#[cfg(feature = "cuda")]
-const SPEC: Manifest = Manifest {
-    file: MANIFEST,
-    schema: SCHEMA,
-    label: super::PROFILE.label,
-};
 
 #[cfg(feature = "cuda")]
 #[derive(Debug, Deserialize)]
@@ -43,7 +30,7 @@ struct RawManifest {
     tokenizer: String,
 }
 
-/// Resolved, existing paths of the three checkpoints and the tokenizer.
+/// Resolved, existing paths of the four parts.
 #[cfg(feature = "cuda")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Package {
@@ -59,23 +46,59 @@ pub(crate) fn is_package(dir: &Path) -> bool {
 }
 
 #[cfg(feature = "cuda")]
+fn inside(root: &Path, relative: &str, what: &str) -> Result<PathBuf> {
+    let relative_path = Path::new(relative);
+    if relative_path.is_absolute()
+        || relative_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(Error::Other(format!(
+            "{MANIFEST}: {what} `{relative}` must be a relative path inside the package"
+        )));
+    }
+    Ok(root.join(relative_path))
+}
+
+#[cfg(feature = "cuda")]
 impl Package {
     pub fn open(dir: &Path) -> Result<Self> {
-        let raw = SPEC.read(dir)?;
-        let parsed: RawManifest = SPEC.parse(dir, &raw)?;
-        SPEC.check_schema(dir, &parsed.schema)?;
+        let manifest = dir.join(MANIFEST);
+        let raw = std::fs::read_to_string(&manifest)
+            .map_err(|e| Error::Other(format!("read {}: {e}", manifest.display())))?;
+        let parsed: RawManifest = serde_json::from_str(&raw)
+            .map_err(|e| Error::Other(format!("parse {}: {e}", manifest.display())))?;
+        if parsed.schema != SCHEMA {
+            return Err(Error::Other(format!(
+                "{}: schema `{}` is not `{SCHEMA}`",
+                manifest.display(),
+                parsed.schema
+            )));
+        }
         let package = Self {
-            transformer: SPEC.inside(dir, &parsed.transformer, "transformer")?,
-            vae: SPEC.inside(dir, &parsed.vae, "vae")?,
-            text_encoder: SPEC.inside(dir, &parsed.text_encoder, "text_encoder")?,
-            tokenizer: SPEC.inside(dir, &parsed.tokenizer, "tokenizer")?,
+            transformer: inside(dir, &parsed.transformer, "transformer")?,
+            vae: inside(dir, &parsed.vae, "vae")?,
+            text_encoder: inside(dir, &parsed.text_encoder, "text_encoder")?,
+            tokenizer: inside(dir, &parsed.tokenizer, "tokenizer")?,
         };
-        SPEC.require(&[
+        for (what, path, directory) in [
             ("transformer", &package.transformer, false),
             ("vae", &package.vae, false),
             ("text encoder", &package.text_encoder, false),
             ("tokenizer", &package.tokenizer, true),
-        ])?;
+        ] {
+            let exists = if directory {
+                path.is_dir()
+            } else {
+                path.is_file()
+            };
+            if !exists {
+                return Err(Error::Other(format!(
+                    "MiniMax-H3-Image package is missing its {what}: {}",
+                    path.display()
+                )));
+            }
+        }
         Ok(package)
     }
 }

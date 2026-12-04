@@ -1,15 +1,15 @@
 //! Text-encoder layer composition (Qwen3, INT8 ConvRot, BF16 residual stream). One call runs one streamed layer.
 use super::refiner::attend_gqa;
 use super::util::{alloc, int8_linear};
-use crate::cuda_minimax_h3_shared::backend::ops::{self, GemmPolicy};
-use crate::cuda_minimax_h3_shared::backend::{AttentionPolicy, CudaBuffer, CudaContext};
-use crate::cuda_minimax_h3_shared::geometry::*;
-use crate::cuda_minimax_h3_shared::model::rope::text_rope_table;
-use crate::cuda_minimax_h3_shared::weights::TextLayer;
+use crate::cuda_minimax_h3_image::backend::ops::{self, GemmPolicy};
+use crate::cuda_minimax_h3_image::backend::{AttentionPolicy, CudaBuffer, CudaContext};
+use crate::cuda_minimax_h3_image::config::*;
+use crate::cuda_minimax_h3_image::model::host::text_rope_table;
+use crate::cuda_minimax_h3_image::weights::TextLayer;
 use apxinf_core::{DType, Error, Result, Shape, Tensor};
 use std::rc::Rc;
 
-pub(crate) struct TextBlocks {
+pub(in crate::cuda_minimax_h3_image) struct TextBlocks {
     ctx: Rc<CudaContext>,
     rows: usize,
     rope: Tensor,

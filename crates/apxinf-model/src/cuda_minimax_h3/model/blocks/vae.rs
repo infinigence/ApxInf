@@ -8,13 +8,23 @@ use crate::cuda_minimax_h3::backend::{AttentionPolicy, CudaBuffer, CudaContext};
 use crate::cuda_minimax_h3::config::*;
 use crate::cuda_minimax_h3::model::vae_host::{tile_tokens, vae_rope_table};
 use crate::cuda_minimax_h3::weights::VideoVaeWeights;
-use crate::cuda_minimax_h3_shared::model::transfer::upload_f32;
-use apxinf_core::{DType, Error, Result, Tensor};
+use apxinf_core::{DType, Error, Result, Shape, Tensor};
 use std::rc::Rc;
 
 pub(in crate::cuda_minimax_h3) struct VideoVaeBlocks {
     ctx: Rc<CudaContext>,
     weights: Rc<VideoVaeWeights>,
+}
+
+fn upload_f32(ctx: &CudaContext, values: &[f32], shape: Vec<usize>) -> Result<Tensor> {
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let buffer = CudaBuffer::alloc(bytes.len(), ctx.device_id()).map_err(Error::Cuda)?;
+    buffer
+        .copy_from_host_on(&bytes, ctx.stream())
+        .map_err(Error::Cuda)?;
+    buffer
+        .as_tensor(Shape::new(shape), DType::F32)
+        .map_err(Error::Cuda)
 }
 
 /// `x += scale * branch` with one rounding, in place (`style` is `[0; 0; scale]`).

@@ -1,18 +1,39 @@
-//! Request geometry and checkpoint-fixed values of the MiniMax-H3-Image family.
-//!
-//! The DiT and text-encoder dimensions this family shares with the video-and-audio package come from
-//! [`crate::cuda_minimax_h3_shared::geometry`] and are re-exported here, so every module of this family keeps taking
-//! its dimensions from `config::*`. What only this family has — the six-step PDD schedule, the canvas, the ViT VAE
-//! decoder and its latent statistics — is defined below.
 use apxinf_core::{Error, Result};
 use serde::Deserialize;
 
-pub(crate) use crate::cuda_minimax_h3_shared::geometry::*;
-
-pub(crate) const MODALITY_IMAGE: usize = 0;
-
+/// Geometry of the released MiniMax-H3-Image DiT. Every other module takes its
+/// dimensions from here, and `DitMetadata::validate` plus the weight loader reject any checkpoint that
+/// disagrees, so a different model never runs under these shapes by accident.
+pub(crate) const HIDDEN: usize = 5376;
+pub(crate) const BLOCKS: usize = 50;
+pub(crate) const HEADS: usize = 56;
+pub(crate) const HEAD_DIM: usize = 128;
+pub(crate) const INNER: usize = HEADS * HEAD_DIM;
+pub(crate) const FFN: usize = 14336;
+pub(crate) const TEXT_DIM: usize = 5120;
+pub(crate) const REFINER_BLOCKS: usize = 2;
+pub(crate) const LATENT_CHANNELS: usize = 24;
+pub(crate) const PATCH: usize = 2;
+pub(crate) const PATCH_DIM: usize = LATENT_CHANNELS * PATCH * PATCH;
+/// Pixels per latent pixel along each side.
+pub(crate) const VAE_RATIO: usize = 16;
+/// Canvas sides are multiples of this (latent patch of 2 times the VAE ratio).
+pub(crate) const CANVAS_MULTIPLE: usize = PATCH * VAE_RATIO;
 /// Distilled sampling steps: one output head and one forward per step.
 pub const PDD_STEPS: usize = 6;
+/// Rotated channels of every head are `2 * 3 * ROPE_FREQS = 96`: three axes of `ROPE_FREQS` frequencies, duplicated.
+/// The frequencies themselves (theta 10000) come from the checkpoint's `rope.inv_freq` buffer.
+pub(crate) const ROPE_FREQS: usize = 16;
+pub(crate) const NORM_EPS: f32 = 1e-5;
+/// Rows of the AdaLN curve table and its rank.
+pub(crate) const ADALN_GRID: usize = 1025;
+pub(crate) const ADALN_RANK: usize = 8;
+/// Modalities that address AdaLN rows: image 0, text 1 (audio 2 is video-only).
+pub(crate) const MODALITIES: usize = 3;
+pub(crate) const MODALITY_IMAGE: usize = 0;
+pub(crate) const MODALITY_TEXT: usize = 1;
+/// ConvRot group size shared by activation rotation and the weight files.
+pub(crate) const CONVROT_GROUP: usize = 256;
 
 /// The six PDD sigmas of the released checkpoint (`pdd_config.json`). `sigmas[i]`
 /// to `sigmas[i + 1]` is step `i`; the model sees `t = 1 - sigmas[i]`.
@@ -152,6 +173,11 @@ impl Canvas {
 pub(crate) const MIN_AREA: usize = 1024 * 1024;
 pub(crate) const MAX_AREA: usize = 4096 * 4096;
 
+/// Longest prompt this family accepts, in tokens. The released pipelines impose no limit (the tokenizer allows 131072);
+/// this is a deployment bound chosen to keep the text stage's activations and the DiT's packed sequence small, and a
+/// longer prompt is rejected before any device work instead of being truncated.
+pub(crate) const MAX_TEXT_TOKENS: usize = 512;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,6 +235,7 @@ pub(crate) const VAE_ROPE_DIM: usize = VAE_HEAD_DIM / 2;
 pub(crate) const VAE_TILE_PIXELS: usize = 256;
 pub(crate) const VAE_TILE_OVERLAP: usize = 64;
 pub(crate) const VAE_TILE_LATENT: usize = VAE_TILE_PIXELS / VAE_RATIO;
+pub(crate) const PIXEL_CHANNELS: usize = 3;
 pub(crate) const VAE_OUT_DIM: usize = PIXEL_CHANNELS * VAE_RATIO * VAE_RATIO;
 
 /// Per-channel latent statistics of the VAE (`comfy/ldm/minimax/vae.py` `LATENTS_MEAN`, `LATENTS_STD`), exact float32 values.
@@ -243,3 +270,21 @@ pub(crate) const LATENTS_STD: [f32; LATENT_CHANNELS] = [
     0.8419489, 0.7729953, 1.8955938, 0.94684184, 0.79968095, 0.449889, 0.71974, 0.6936293,
     2.961095, 2.76942, 3.0496185, 2.1088054, 3.2762263, 3.1627357, 2.2816813, 2.6127844,
 ];
+pub(crate) const PIXEL_MEAN: [f32; PIXEL_CHANNELS] = [0.485, 0.456, 0.406];
+pub(crate) const PIXEL_STD: [f32; PIXEL_CHANNELS] = [0.229, 0.224, 0.225];
+
+/// Text encoder (Qwen3-VL 32B language stack, first 50 of 64 layers) geometry.
+pub(crate) const TE_DIM: usize = 5120;
+pub(crate) const TE_LAYERS: usize = 50;
+pub(crate) const TE_HEADS: usize = 64;
+pub(crate) const TE_KV_HEADS: usize = 8;
+pub(crate) const TE_HEAD_DIM: usize = 128;
+pub(crate) const TE_Q: usize = TE_HEADS * TE_HEAD_DIM;
+pub(crate) const TE_KV: usize = TE_KV_HEADS * TE_HEAD_DIM;
+pub(crate) const TE_FFN: usize = 25600;
+pub(crate) const TE_VOCAB: usize = 151_936;
+pub(crate) const TE_EPS: f32 = 1e-6;
+pub(crate) const TE_ROPE_THETA: f32 = 5_000_000.0;
+/// Prompt rows are padded up to a multiple of this so the INT8 GEMMs see few distinct shapes; the model is causal,
+/// so padding rows at the end never influence the real rows.
+pub(crate) const TE_ROW_BUCKET: usize = 64;

@@ -9,7 +9,6 @@ use crate::cuda_minimax_h3::model::vae_host::{
     assemble, latent_tile_tokens, splice_chunks, tile_tokens, unpatchify_pixels, TemporalPlan,
     TilePlan, Vid,
 };
-use crate::cuda_minimax_h3_shared::model::transfer::upload_f32;
 use apxinf_core::{DType, Error, Result, Shape, Tensor};
 use std::rc::Rc;
 
@@ -46,6 +45,17 @@ pub(in crate::cuda_minimax_h3) struct VideoDecoder {
     blocks: VideoVaeBlocks,
     gemm: GemmPolicy,
     attention: AttentionPolicy,
+}
+
+fn upload_f32(ctx: &CudaContext, values: &[f32], shape: Vec<usize>) -> Result<Tensor> {
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let buffer = CudaBuffer::alloc(bytes.len(), ctx.device_id()).map_err(Error::Cuda)?;
+    buffer
+        .copy_from_host_on(&bytes, ctx.stream())
+        .map_err(Error::Cuda)?;
+    buffer
+        .as_tensor(Shape::new(shape), DType::F32)
+        .map_err(Error::Cuda)
 }
 
 impl VideoDecoder {

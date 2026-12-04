@@ -1,19 +1,41 @@
-//! Request geometry and checkpoint-fixed values of the MiniMax-H3 (video and audio) family.
-//!
-//! The DiT and text-encoder dimensions this family shares with the image package come from
-//! [`crate::cuda_minimax_h3_shared::geometry`] and are re-exported here, so every module of this family keeps taking
-//! its dimensions from `config::*`. What only this family has — the audio stream, the two flow shifts, the frame grid,
-//! the video and audio VAE decoders and the request bounds — is defined below.
-pub(crate) use crate::cuda_minimax_h3_shared::geometry::*;
-
+/// Geometry of the released MiniMax-H3 (video and audio) DiT. Every other module takes its
+/// dimensions from here, and the weight loader rejects any checkpoint that disagrees, so a different
+/// model never runs under these shapes by accident.
+pub(crate) const HIDDEN: usize = 5376;
+pub(crate) const BLOCKS: usize = 50;
+pub(crate) const HEADS: usize = 56;
+pub(crate) const HEAD_DIM: usize = 128;
+pub(crate) const INNER: usize = HEADS * HEAD_DIM;
+pub(crate) const FFN: usize = 14336;
+pub(crate) const TEXT_DIM: usize = 5120;
+pub(crate) const REFINER_BLOCKS: usize = 2;
+pub(crate) const LATENT_CHANNELS: usize = 24;
+pub(crate) const PATCH: usize = 2;
+pub(crate) const PATCH_DIM: usize = LATENT_CHANNELS * PATCH * PATCH;
+/// Pixels per latent pixel along each spatial side, and frames per latent step in time.
+pub(crate) const VAE_RATIO: usize = 16;
+/// Canvas sides are multiples of this (latent patch of 2 times the VAE ratio).
+pub(crate) const CANVAS_MULTIPLE: usize = PATCH * VAE_RATIO;
 /// Audio latent: 32 channels, 2 stereo channels, `AUDIO_LATENT_FPS` latent frames per second.
 pub(crate) const AUDIO_CHANNELS: usize = 32;
 pub(crate) const AUDIO_STEREO: usize = 2;
 pub(crate) const AUDIO_LATENT_FPS: usize = 40;
 /// Video frame rate; the frame count lies on the `17 k + 5` grid.
 pub(crate) const FPS: usize = 24;
+/// Rotated channels of every head are `2 * 3 * ROPE_FREQS = 96`: three axes of `ROPE_FREQS` frequencies, duplicated.
+/// The frequencies themselves (theta 10000) come from the checkpoint's `rope.inv_freq` buffer.
+pub(crate) const ROPE_FREQS: usize = 16;
+pub(crate) const NORM_EPS: f32 = 1e-5;
+/// Rows of the AdaLN curve table and its rank.
+pub(crate) const ADALN_GRID: usize = 1025;
+pub(crate) const ADALN_RANK: usize = 8;
+/// Modalities that address AdaLN rows: visual 0, text 1, audio 2.
+pub(crate) const MODALITIES: usize = 3;
 pub(crate) const MODALITY_VISUAL: usize = 0;
+pub(crate) const MODALITY_TEXT: usize = 1;
 pub(crate) const MODALITY_AUDIO: usize = 2;
+/// ConvRot group size shared by activation rotation and the weight files.
+pub(crate) const CONVROT_GROUP: usize = 256;
 
 /// Flow shifts of the two target streams (`MiniMaxH3Model` defaults, set by ComfyUI's `ModelSamplingMiniMaxH3`).
 pub(crate) const SIGMA_SHIFT_VIDEO: f32 = 12.0;
@@ -21,6 +43,26 @@ pub(crate) const SIGMA_SHIFT_AUDIO: f32 = 3.0;
 /// Temporal position advance per latent step: five-step cycle of frame counts per token, rescaled.
 pub(crate) const FRAME_PER_TOKEN: [f64; 5] = [1.0, 4.0, 4.0, 4.0, 4.0];
 pub(crate) const FRAME_RESCALE: f64 = 5.0 / 3.0;
+
+/// Text encoder (Qwen3-VL 32B language stack, first 50 of 64 layers) geometry.
+pub(crate) const TE_DIM: usize = 5120;
+pub(crate) const TE_LAYERS: usize = 50;
+pub(crate) const TE_HEADS: usize = 64;
+pub(crate) const TE_KV_HEADS: usize = 8;
+pub(crate) const TE_HEAD_DIM: usize = 128;
+pub(crate) const TE_Q: usize = TE_HEADS * TE_HEAD_DIM;
+pub(crate) const TE_KV: usize = TE_KV_HEADS * TE_HEAD_DIM;
+pub(crate) const TE_FFN: usize = 25600;
+pub(crate) const TE_VOCAB: usize = 151_936;
+pub(crate) const TE_EPS: f32 = 1e-6;
+pub(crate) const TE_ROPE_THETA: f32 = 5_000_000.0;
+/// Prompt rows are padded up to a multiple of this so the INT8 GEMMs see few distinct shapes; the model is causal,
+/// so padding rows at the end never influence the real rows.
+pub(crate) const TE_ROW_BUCKET: usize = 64;
+
+/// Longest prompt, in tokens, a request may carry. A deployment bound (it limits the packed sequence and the text stream's
+/// scratch), not a property of the checkpoint: longer prompts are rejected rather than truncated.
+pub(crate) const MAX_TEXT_TOKENS: usize = 512;
 
 /// Video VAE decoder (`minimax_h3_video_vae_fp16.safetensors`): a ViT over 16x16-pixel, 4-frame patches of the latent grid.
 pub(crate) const VV_DIM: usize = 2048;
@@ -37,6 +79,7 @@ pub(crate) const VV_ROPE_DIM: usize = 48;
 pub(crate) const VV_ROPE_FREQS: usize = 8;
 /// Pixel frames per latent step.
 pub(crate) const VV_RATIO_T: usize = 4;
+pub(crate) const PIXEL_CHANNELS: usize = 3;
 /// Decoder outputs per token: `PIXEL_CHANNELS * VV_RATIO_T * VAE_RATIO^2`.
 pub(crate) const VV_OUT_DIM: usize = PIXEL_CHANNELS * VV_RATIO_T * VAE_RATIO * VAE_RATIO;
 pub(crate) const VV_TILE_PIXELS: usize = 256;
@@ -50,6 +93,9 @@ pub(crate) const VV_TOKEN_OVERLAP: usize = 2;
 pub(crate) const VV_CHUNK_LATENT: usize = VV_CHUNK_TOKENS + VV_TOKEN_OVERLAP;
 pub(crate) const VV_FRAME_PRE_PADDING: usize = 3;
 pub(crate) const VV_FRAME_OVERLAP: usize = 5;
+/// ImageNet statistics the decoder output is denormalised with.
+pub(crate) const PIXEL_MEAN: [f32; PIXEL_CHANNELS] = [0.485, 0.456, 0.406];
+pub(crate) const PIXEL_STD: [f32; PIXEL_CHANNELS] = [0.229, 0.224, 0.225];
 
 /// Audio VAE decoder (`minimax_h3_audio_vae_fp32.safetensors`): `dec_in_proj` lifts the 32 latent channels to `AUDIO_MEL_DIM`, a BigVGAN
 /// vocoder upsamples seven stages (stride, kernel) to 32 kHz audio, each followed by three anti-aliased residual blocks.

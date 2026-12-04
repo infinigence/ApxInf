@@ -10,19 +10,18 @@
 //! The embedding table never moves: only the rows of the prompt are read from the map.
 use super::bf16::{check_convrot_meta, Int8Linear};
 use super::host::{available_host_memory, Checkpoint};
-use crate::cuda_minimax_h3_shared::backend::ops::OutputMajorSlot;
-use crate::cuda_minimax_h3_shared::backend::{
+use crate::cuda_minimax_h3_image::backend::ops::OutputMajorSlot;
+use crate::cuda_minimax_h3_image::backend::{
     CudaBuffer, CudaContext, CudaEvent, CudaStream, PinnedRegion,
 };
-use crate::cuda_minimax_h3_shared::geometry::*;
-use crate::cuda_minimax_h3_shared::profile::FamilyProfile;
+use crate::cuda_minimax_h3_image::config::*;
 use apxinf_core::{DType, Error, Result, Shape, Tensor};
 use apxinf_loader::MappedFile;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
-pub(crate) struct TextLayer {
+pub(in crate::cuda_minimax_h3_image) struct TextLayer {
     pub input_norm: Tensor,
     pub post_norm: Tensor,
     pub q_norm: Tensor,
@@ -82,7 +81,7 @@ struct LayerAt {
 
 /// How the file is exposed to the device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Pinning {
+pub(in crate::cuda_minimax_h3_image) enum Pinning {
     /// Page-lock when the host has memory to spare, otherwise stream through the pageable path.
     Auto,
     /// Never page-lock.
@@ -92,9 +91,9 @@ pub(crate) enum Pinning {
 }
 
 impl Pinning {
-    /// `var`: `0`/`off`, `1`/`on` (required), anything else or unset: automatic.
-    pub(crate) fn from_env(var: &str) -> Self {
-        match std::env::var(var).as_deref() {
+    /// `APXINF_H3_IMAGE_TE_PIN`: `0`/`off`, `1`/`on` (required), anything else or unset: automatic.
+    pub fn from_env() -> Self {
+        match std::env::var("APXINF_H3_IMAGE_TE_PIN").as_deref() {
             Ok("0" | "off") => Self::Off,
             Ok("1" | "on") => Self::Require,
             _ => Self::Auto,
@@ -168,7 +167,7 @@ impl LayerSet {
 }
 
 /// The text encoder's weights: the mapped checkpoint and the device ring they stream through.
-pub(crate) struct TextWeights {
+pub(in crate::cuda_minimax_h3_image) struct TextWeights {
     ctx: Rc<CudaContext>,
     layers: Vec<LayerAt>,
     embed: At,
@@ -183,19 +182,17 @@ pub(crate) struct TextWeights {
 
 impl TextWeights {
     /// Verify the file's whole layout (metadata, the embedding table, exactly the tensors of layers 0-49 and the vision tower,
-    /// which is ignored because edit mode is not supported), map it, and allocate the device ring. `profile` decides whether
-    /// the mapping is page-locked (`APXINF_H3_TE_PIN` or `APXINF_H3_IMAGE_TE_PIN`) and names the family in messages.
-    pub(crate) fn open(path: &Path, ctx: Rc<CudaContext>, profile: &FamilyProfile) -> Result<Self> {
+    /// which is ignored because edit mode is not supported), map it, and allocate the device ring.
+    pub fn open(path: &Path, ctx: Rc<CudaContext>, pinning: Pinning) -> Result<Self> {
         let mut file = Checkpoint::open(path)?;
-        check_layout(&file, path, profile)?;
+        check_layout(&file, path)?;
         verify_convrot(&mut file)?;
         let (layers, embed) = locate(&file)?;
         drop(file);
 
         let mapped = MappedFile::open(path).map_err(Error::Other)?;
         let owner: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(mapped);
-        let pinning = Pinning::from_env(profile.text_pin_env);
-        let region = pin(owner, ctx.device_id(), pinning, path, profile)?;
+        let region = pin(owner, ctx.device_id(), pinning, path)?;
 
         let sets = (0..RING)
             .map(|_| LayerSet::new(&ctx))
@@ -305,7 +302,6 @@ fn pin(
     device: usize,
     pinning: Pinning,
     path: &Path,
-    profile: &FamilyProfile,
 ) -> Result<PinnedRegion> {
     let len = (*owner).as_ref().len() as u64;
     let attempt = match pinning {
@@ -315,9 +311,8 @@ fn pin(
     };
     if !attempt {
         eprintln!(
-            "{}: not page-locking {} ({:.1} GiB): less than {:.0} GiB of host memory would remain; \
+            "MiniMax-H3-Image: not page-locking {} ({:.1} GiB): less than {:.0} GiB of host memory would remain; \
              text layers stream through the pageable path, which is about 3x slower per cold prompt",
-            profile.label,
             path.display(),
             len as f64 / 1073741824.0,
             PIN_HEADROOM as f64 / 1073741824.0
@@ -332,8 +327,7 @@ fn pin(
         ))),
         Err(e) => {
             eprintln!(
-                "{}: page-locking {} failed ({e}); text layers stream through the pageable path, which is about 3x slower per cold prompt",
-                profile.label,
+                "MiniMax-H3-Image: page-locking {} failed ({e}); text layers stream through the pageable path, which is about 3x slower per cold prompt",
                 path.display()
             );
             Ok(PinnedRegion::unregistered(owner, device))
@@ -341,7 +335,7 @@ fn pin(
     }
 }
 
-fn check_layout(file: &Checkpoint, path: &Path, profile: &FamilyProfile) -> Result<()> {
+fn check_layout(file: &Checkpoint, path: &Path) -> Result<()> {
     let meta = file.metadata("minimax_h3_te").ok_or_else(|| {
         Error::Other(format!(
             "{}: missing minimax_h3_te metadata",
@@ -354,9 +348,8 @@ fn check_layout(file: &Checkpoint, path: &Path, profile: &FamilyProfile) -> Resu
         || parsed["output"] != "unnormalized_hidden_after_layer_50"
     {
         return Err(Error::Other(format!(
-            "{}: expected the 50-layer unnormalized {} text encoder, got {meta}",
-            path.display(),
-            profile.label
+            "{}: expected the 50-layer unnormalized MiniMax-H3 text encoder, got {meta}",
+            path.display()
         )));
     }
     let mut expected: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -439,23 +432,14 @@ mod checkpoint_tests {
     use super::*;
     use std::path::PathBuf;
 
-    /// `APXINF_H3_TE=/path/qwen3vl_32b_minimax_h3_int8_convrot.safetensors cargo test --release -p apxinf-model \
-    ///  --features cuda --lib -- --ignored cuda_minimax_h3_shared::weights::text`
-    /// (`APXINF_H3_IMAGE_TE` names the same file for the image family.)
+    /// `APXINF_H3_IMAGE_TE=/path/qwen3vl_32b_minimax_h3_int8_convrot.safetensors cargo test --release -p apxinf-model \
+    ///  --features cuda --lib -- --ignored cuda_minimax_h3_image::weights::text`
     #[test]
     #[ignore = "requires the Comfy-Org text-encoder checkpoint (27 GB) and a CUDA GPU"]
     fn streamed_layers_equal_the_file_bytes_and_ids_are_checked() {
-        let path = PathBuf::from(
-            std::env::var("APXINF_H3_TE")
-                .or_else(|_| std::env::var("APXINF_H3_IMAGE_TE"))
-                .expect("APXINF_H3_TE"),
-        );
+        let path = PathBuf::from(std::env::var("APXINF_H3_IMAGE_TE").expect("APXINF_H3_IMAGE_TE"));
         let ctx = Rc::new(CudaContext::new(0).unwrap());
-        let profile = FamilyProfile {
-            label: "MiniMax-H3",
-            text_pin_env: "APXINF_H3_TE_PIN",
-        };
-        let weights = TextWeights::open(&path, ctx.clone(), &profile).unwrap();
+        let weights = TextWeights::open(&path, ctx.clone(), Pinning::from_env()).unwrap();
         let rows = weights.embed(&[32, 2518, 13]).unwrap();
         assert_eq!(rows.len(), 3 * TE_DIM);
         assert!(rows.iter().all(|v| v.to_f32().is_finite()));

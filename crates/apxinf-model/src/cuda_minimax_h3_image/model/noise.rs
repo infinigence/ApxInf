@@ -3,9 +3,6 @@
 //! reference implementations produce only if this module draws the same numbers: a 32-bit Mersenne Twister with torch's
 //! seeding, 24-bit uniforms, and torch's Box-Muller in blocks of 16 (`normal_fill` in ATen's `DistributionTemplates.h`).
 //! torch's AVX2 build evaluates log/cos/sin with its own vector approximations; those agree with libm to about 1e-7 relative.
-//!
-//! Both families draw their initial latent with this generator; the video-and-audio family also continues one
-//! generator across the video and audio tensors of a nested latent (`comfy.sample.prepare_noise`).
 
 const N: usize = 624;
 const M: usize = 397;
@@ -70,46 +67,26 @@ fn normal_fill_16(data: &mut [f32]) {
     }
 }
 
-/// A torch CPU generator seeded with `manual_seed(seed)`. ComfyUI draws the noise of every tensor of a nested latent in order from
-/// one generator (`comfy.sample.prepare_noise`), so the audio noise is the continuation of the video noise's stream, not a fresh
-/// draw from the same seed.
-pub(crate) struct Generator {
-    rng: Mt19937,
-}
-
-impl Generator {
-    pub fn new(seed: u64) -> Self {
-        Self {
-            rng: Mt19937::new(seed),
-        }
-    }
-
-    /// `torch.randn(n, generator=self)` for a contiguous float32 tensor of `n >= 16` elements. Consumes `n` draws, or `n + 16`
-    /// when `n` is not a multiple of 16 (torch recomputes the last 16 values from fresh draws).
-    pub fn randn(&mut self, n: usize) -> Vec<f32> {
-        assert!(
-            n >= 16,
-            "torch uses a different (scalar) path below 16 elements"
-        );
-        let rng = &mut self.rng;
-        let mut data: Vec<f32> = (0..n).map(|_| rng.uniform()).collect();
-        for i in (0..n - 15).step_by(16) {
-            normal_fill_16(&mut data[i..i + 16]);
-        }
-        if n % 16 != 0 {
-            let tail = &mut data[n - 16..];
-            for value in tail.iter_mut() {
-                *value = rng.uniform();
-            }
-            normal_fill_16(tail);
-        }
-        data
-    }
-}
-
 /// `torch.randn(n, generator=torch.Generator().manual_seed(seed))` for a contiguous float32 tensor of `n >= 16` elements.
 pub(crate) fn randn(seed: u64, n: usize) -> Vec<f32> {
-    Generator::new(seed).randn(n)
+    assert!(
+        n >= 16,
+        "torch uses a different (scalar) path below 16 elements"
+    );
+    let mut rng = Mt19937::new(seed);
+    let mut data: Vec<f32> = (0..n).map(|_| rng.uniform()).collect();
+    for i in (0..n - 15).step_by(16) {
+        normal_fill_16(&mut data[i..i + 16]);
+    }
+    if n % 16 != 0 {
+        // the last 16 values are recomputed from fresh draws
+        let tail = &mut data[n - 16..];
+        for value in tail.iter_mut() {
+            *value = rng.uniform();
+        }
+        normal_fill_16(tail);
+    }
+    data
 }
 
 #[cfg(test)]
@@ -153,27 +130,5 @@ mod tests {
             "values before the recomputed tail are unchanged"
         );
         assert_ne!(b[84..], randn(42, 100 + 12)[84..100]);
-    }
-
-    #[test]
-    fn a_generator_continues_its_stream_across_draws() {
-        // two draws of one generator are not two fresh draws: the second starts where the first stopped
-        let mut generator = Generator::new(7);
-        let (first, second) = (generator.randn(64), generator.randn(32));
-        assert_eq!(first, randn(7, 64));
-        assert_ne!(second, randn(7, 32));
-        // 64 draws were consumed, so the second tensor equals the tail of one 96-element draw
-        assert_eq!(second, randn(7, 96)[64..]);
-        // a length that is not a multiple of 16 consumes 16 extra draws
-        let mut generator = Generator::new(7);
-        let _ = generator.randn(20);
-        let continued = generator.randn(16);
-        let mut reference = Mt19937::new(7);
-        for _ in 0..36 {
-            reference.next_u32();
-        }
-        let mut expected: Vec<f32> = (0..16).map(|_| reference.uniform()).collect();
-        normal_fill_16(&mut expected);
-        assert_eq!(continued, expected);
     }
 }

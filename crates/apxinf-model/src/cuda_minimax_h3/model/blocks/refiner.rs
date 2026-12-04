@@ -1,36 +1,14 @@
 //! Text conditioning: `condition_proj` and the two-block BF16 token refiner. The result does not depend on the
 //! timestep, so a request computes it once and every step reads the same rows.
 use super::util::{alloc, dense_linear};
-use crate::cuda_minimax_h3_shared::backend::ops::{self, GemmPolicy, NormArgs};
-use crate::cuda_minimax_h3_shared::backend::{AttentionPolicy, CudaContext};
-use crate::cuda_minimax_h3_shared::geometry::*;
-use crate::cuda_minimax_h3_shared::weights::{DenseLinear, RefinerBlock};
+use crate::cuda_minimax_h3::backend::ops::{self, GemmPolicy, NormArgs};
+use crate::cuda_minimax_h3::backend::{AttentionPolicy, CudaContext};
+use crate::cuda_minimax_h3::config::*;
+use crate::cuda_minimax_h3::weights::{DitWeights, RefinerBlock};
 use apxinf_core::{DType, Result, Tensor};
 
-/// The weight pieces of the refiner, which both families' `DitWeights` own under these names: `condition_proj`,
-/// the refiner blocks and the final norm. The families' final layers differ, so the composition takes just these.
-pub(crate) struct Refiner<'a> {
-    condition: &'a DenseLinear,
-    blocks: &'a [RefinerBlock],
-    final_norm: &'a Tensor,
-}
-
-impl<'a> Refiner<'a> {
-    pub(crate) fn new(
-        condition: &'a DenseLinear,
-        blocks: &'a [RefinerBlock],
-        final_norm: &'a Tensor,
-    ) -> Self {
-        Self {
-            condition,
-            blocks,
-            final_norm,
-        }
-    }
-}
-
 /// Dense BF16 attention over `[rows, INNER]` projections, returned as `[rows, INNER]`.
-pub(crate) fn attend(
+pub(super) fn attend(
     ctx: &CudaContext,
     q: &Tensor,
     k: &Tensor,
@@ -53,7 +31,7 @@ pub(crate) fn attend(
 
 /// Causal grouped-query attention over `[rows, 64 * 128]` queries and `[rows, 8 * 128]` keys and values, returned as
 /// `[rows, 64 * 128]`.
-pub(crate) fn attend_gqa(
+pub(super) fn attend_gqa(
     ctx: &CudaContext,
     q: &Tensor,
     k: &Tensor,
@@ -73,7 +51,7 @@ pub(crate) fn attend_gqa(
     out.reshape(vec![rows, TE_Q])
 }
 
-pub(crate) fn rms(ctx: &CudaContext, input: &Tensor, weight: &Tensor) -> Result<Tensor> {
+pub(super) fn rms(ctx: &CudaContext, input: &Tensor, weight: &Tensor) -> Result<Tensor> {
     let out = alloc(ctx, input.shape().dims(), DType::BF16)?;
     ops::norm::norm(ctx, NormArgs::rms(input, weight, &out, NORM_EPS))?;
     Ok(out)
@@ -108,16 +86,16 @@ fn refiner_block(
 }
 
 /// `[tokens, TEXT_DIM]` BF16 text states to `[tokens, HIDDEN]` BF16 refined rows.
-pub(crate) fn refine_text(
+pub(in crate::cuda_minimax_h3) fn refine_text(
     ctx: &CudaContext,
-    refiner: Refiner<'_>,
+    weights: &DitWeights,
     text_states: &Tensor,
     gemm: &GemmPolicy,
     attention: &AttentionPolicy,
 ) -> Result<Tensor> {
-    let x = dense_linear(ctx, text_states, refiner.condition, gemm)?;
-    for block in refiner.blocks {
+    let x = dense_linear(ctx, text_states, &weights.condition, gemm)?;
+    for block in &weights.refiner {
         refiner_block(ctx, block, &x, gemm, attention)?;
     }
-    rms(ctx, &x, refiner.final_norm)
+    rms(ctx, &x, &weights.refiner_final_norm)
 }

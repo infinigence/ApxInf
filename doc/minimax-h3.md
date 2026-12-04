@@ -8,11 +8,7 @@ ViT video VAE decoder and a BigVGAN audio VAE decoder, all on the `apxinf-cuda-n
 at inference.
 
 The family lives in [`crates/apxinf-model/src/cuda_minimax_h3/`](../crates/apxinf-model/src/cuda_minimax_h3/mod.rs) and is registered as
-`cuda_minimax_h3` and `minimax-h3`. Both families load the same text encoder and DiT file format, so the checkpoint reader,
-ConvRot weight mapping, streamed text encoder, text and token-refiner compositions, torch-compatible noise, DiT geometry and
-manifest reader live once in [`cuda_minimax_h3_shared/`](../crates/apxinf-model/src/cuda_minimax_h3_shared/mod.rs), which neither family
-may import the other through. What this generation decides alone — config, DiT weight tree and output heads, the video and audio
-VAEs, the runner and the manifest fields — stays in `cuda_minimax_h3/`.
+`cuda_minimax_h3` and `minimax-h3`. It is a separate copy of the image family's code, as the repository's family isolation requires.
 
 ## Checkpoint and package
 
@@ -101,8 +97,7 @@ of each stream, video VAE decode, audio VAE decode.
   (`video_mut`, `generate_video`).
 
 Module boundaries are enforced by
-[`scripts/check_minimax_h3_module_boundaries.py`](../scripts/check_minimax_h3_module_boundaries.py) and, for the shared scaffolding,
-[`scripts/check_minimax_h3_shared_module_boundaries.py`](../scripts/check_minimax_h3_shared_module_boundaries.py), both called from
+[`scripts/check_minimax_h3_module_boundaries.py`](../scripts/check_minimax_h3_module_boundaries.py), called from
 `scripts/check_model_family_boundaries.sh`.
 
 ## Validation and limits

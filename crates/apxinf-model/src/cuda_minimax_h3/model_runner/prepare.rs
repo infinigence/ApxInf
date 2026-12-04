@@ -11,8 +11,7 @@ use crate::cuda_minimax_h3::model::blocks::{alloc_like, Int8Blocks, StepTimes};
 use crate::cuda_minimax_h3::model::host;
 use crate::cuda_minimax_h3::model::layout::Layout;
 use crate::cuda_minimax_h3::weights::DitWeights;
-use crate::cuda_minimax_h3_shared::model::transfer::{download_f32, persistent, write_f32};
-use apxinf_core::{DType, Error, Result, Tensor};
+use apxinf_core::{DType, Error, Result, Shape, Tensor};
 use std::rc::Rc;
 
 /// Identity of a plan: everything the captured graph's shapes and the per-step tables depend on.
@@ -55,6 +54,41 @@ pub(in crate::cuda_minimax_h3) struct PreparedDenoise {
     sigma_audio: Vec<f32>,
     gemm: GemmPolicy,
     attention: AttentionPolicy,
+}
+
+fn persistent(ctx: &CudaContext, shape: &[usize], dtype: DType) -> Result<Tensor> {
+    let bytes = shape.iter().product::<usize>() * dtype.size_in_bytes();
+    CudaBuffer::alloc(bytes, ctx.device_id())
+        .map_err(Error::Cuda)?
+        .as_tensor(Shape::new(shape.to_vec()), dtype)
+        .map_err(Error::Cuda)
+}
+
+fn download_f32(ctx: &CudaContext, tensor: &Tensor) -> Result<Vec<f32>> {
+    let mut bytes = vec![0u8; tensor.numel() * 4];
+    CudaBuffer::from_tensor(tensor)
+        .map_err(Error::Cuda)?
+        .copy_to_host_on(&mut bytes, ctx.stream())
+        .map_err(Error::Cuda)?;
+    Ok(bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect())
+}
+
+fn upload_f32(ctx: &CudaContext, tensor: &Tensor, values: &[f32]) -> Result<()> {
+    if values.len() != tensor.numel() {
+        return Err(Error::Other(format!(
+            "expected {} values, got {}",
+            tensor.numel(),
+            values.len()
+        )));
+    }
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    CudaBuffer::from_tensor(tensor)
+        .map_err(Error::Cuda)?
+        .copy_from_host_on(&bytes, ctx.stream())
+        .map_err(Error::Cuda)
 }
 
 /// One stream's Euler-update scratch, allocated once per plan instead of once per step.
@@ -208,8 +242,8 @@ impl PreparedDenoise {
     /// Install a request's inputs: the refined text rows (BF16 `[text_rows, HIDDEN]`) and the two starting latents in packed row layout.
     pub fn bind(&self, text: &Tensor, video_rows: &[f32], audio_rows: &[f32]) -> Result<()> {
         ops::copy_tensor(&self.ctx, text, &self.text)?;
-        write_f32(&self.ctx, &self.video, video_rows)?;
-        write_f32(&self.ctx, &self.audio, audio_rows)
+        upload_f32(&self.ctx, &self.video, video_rows)?;
+        upload_f32(&self.ctx, &self.audio, audio_rows)
     }
 
     /// One denoising step: select the step's tables, run the DiT (graph replay or eager), then the FP32 Euler update of both streams into

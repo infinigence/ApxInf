@@ -1,9 +1,9 @@
 //! Device weights of the ViT VAE decoder (`minimax_h3_image_vae_fp16.safetensors`). The file stores F16; linears are
 //! uploaded as BF16 `[in, out]` because the decoder computes in BF16 (the DiT's activation dtype in this family).
+use super::bf16::{f16_vec, transpose, upload};
 use super::host::Checkpoint;
 use crate::cuda_minimax_h3_image::backend::CudaContext;
 use crate::cuda_minimax_h3_image::config::*;
-use crate::cuda_minimax_h3_shared::weights::{f16_vec, transpose, upload};
 use apxinf_core::{DType, Error, Result, Tensor};
 use std::path::Path;
 
