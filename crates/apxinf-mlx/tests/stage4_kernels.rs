@@ -175,6 +175,67 @@ fn moe_qmv_and_swiglu_kernels_on_metal() {
     let s2 = gs.take(&idx.reshape(&[12]).unwrap(), 0).unwrap().mul(&c).unwrap().reshape(&[3, 4]).unwrap();
     let comb_sorted = mk.moe_combine_sorted(&z.reshape(&[12, 1, 64]).unwrap(), &inv, &rw, Some(&s2)).unwrap();
     assert!(comb_rows.array_equal(&comb_sorted).unwrap().to_bool_scalar().unwrap());
+
+    // 4. slot_m4 bit-exact parity across Inkling-2-Mini NVFP4 & MXFP8 shapes
+    let idx3 = Array::from_u32(
+        &stream,
+        &[4, 8],
+        &[
+            0, 1, 2, 3, 4, 5, 6, 7,
+            0, 1, 2, 8, 9, 10, 11, 12,
+            0, 1, 4, 8, 12, 13, 14, 15,
+            0, 2, 4, 6, 8, 10, 12, 14,
+        ],
+    )
+    .unwrap();
+    let (plan, s_cap) = mk.expert_slot_plan_m4(&idx3, 4, 8, e).unwrap();
+    for &(label, bits, gs_val, k_d, n_d, has_s) in &[
+        ("nvfp4_w13_2304", 4i32, 16i32, 2304usize, 2304usize, true),
+        ("nvfp4_w2_1152", 4i32, 16i32, 1152usize, 2304usize, false),
+        ("mxfp8_w13_2304", 8i32, 32i32, 2304usize, 2304usize, false),
+        ("mxfp8_w2_1152", 8i32, 32i32, 1152usize, 2304usize, false),
+    ] {
+        let bytes_per_row = k_d * (bits as usize) / 8;
+        let w_bytes: Vec<u8> = (0..(e * n_d * bytes_per_row))
+            .map(|i| {
+                let b = ((i.wrapping_mul(37) + 13) & 0xff) as u8;
+                if bits == 8 && (b & 0x7f) == 0x7f { 0x38 } else { b }
+            })
+            .collect();
+        let w_q = Array::from_u8(&stream, &[e, n_d, bytes_per_row], &w_bytes)
+            .unwrap()
+            .view(MlxDType::U32)
+            .unwrap();
+        let sc_bytes: Vec<u8> = (0..(e * n_d * (k_d / gs_val as usize)))
+            .map(|i| {
+                if gs_val == 16 {
+                    let b = ((i.wrapping_mul(53) + 7) & 0xff) as u8;
+                    if (b & 0x7f) == 0x7f { 0x38 } else { b }
+                } else {
+                    0x70 + ((i.wrapping_mul(17) % 24) as u8)
+                }
+            })
+            .collect();
+        let sc_q = Array::from_u8(&stream, &[e, n_d, k_d / gs_val as usize], &sc_bytes).unwrap();
+        let xr = det_f32(&stream, &[4, k_d], 50, 2.5).cast(MlxDType::BF16).unwrap();
+        let (gs_opt, c_opt) = if has_s { (Some(&gs), Some(&c)) } else { (None, None) };
+        let sw_ref = mk
+            .gather_qmv_swiglu(&xr, &w_q, &sc_q, &idx3, bits, gs_val, gs_opt, c_opt, &gcap, &ucap)
+            .unwrap()
+            .reshape(&[32, n_d / 2])
+            .unwrap();
+        let sw_m4 = mk
+            .gather_qmv_swiglu_slot_m4(&xr, &w_q, &sc_q, &plan, s_cap, 4, 8, bits, gs_val, gs_opt, c_opt, &gcap, &ucap)
+            .unwrap();
+        let sw_eq = sw_ref.array_equal(&sw_m4).unwrap().to_bool_scalar().unwrap();
+        assert!(sw_eq, "{label} swiglu slot_m4 diverged (max_abs={:.6e})", max_abs_diff(&sw_ref, &sw_m4));
+
+        let xp = det_f32(&stream, &[32, k_d], 51, 2.5).cast(MlxDType::BF16).unwrap();
+        let w2_ref = mk.gather_qmv_dedup(&xp, &w_q, &sc_q, &idx3, bits, gs_val, true).unwrap();
+        let w2_m4 = mk.gather_qmv_slot_m4(&xp, &w_q, &sc_q, &plan, s_cap, 4, 8, bits, gs_val).unwrap();
+        let w2_eq = w2_ref.array_equal(&w2_m4).unwrap().to_bool_scalar().unwrap();
+        assert!(w2_eq, "{label} w2 slot_m4 diverged (max_abs={:.6e})", max_abs_diff(&w2_ref, &w2_m4));
+    }
 }
 
 #[test]

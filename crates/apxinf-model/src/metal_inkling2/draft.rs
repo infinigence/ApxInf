@@ -14,7 +14,7 @@ pub const DRAFT_FILENAME: &str = "mtp.safetensors";
 const DRAFT_QUANT_GROUP: i32 = 64;
 const DRAFT_QUANT_BITS: i32 = 8;
 const D_HEAD_GROUP: i32 = 64;
-pub const RUNTIME_D_HEAD_BITS: i32 = 4;
+pub const RUNTIME_D_HEAD_BITS: i32 = 8;
 
 #[derive(Clone, Debug)]
 pub struct DSparkConfig {
@@ -463,7 +463,7 @@ impl DSparkDraft {
         stream.eval(&[fold_weight.clone(), fold_bias.clone()])?;
 
         // Draft-only quantized copies when target lm_head is dense BF16
-        // (default RUNTIME_D_HEAD_BITS = 4; `APXINF_INKLING2_DRAFT_HEAD_BITS=8|0` overrides).
+        // (default RUNTIME_D_HEAD_BITS = 8; `APXINF_INKLING2_DRAFT_HEAD_BITS=4|0` overrides).
         let head_bits: i32 = std::env::var("APXINF_INKLING2_DRAFT_HEAD_BITS")
             .ok()
             .and_then(|v| v.parse::<i32>().ok())
