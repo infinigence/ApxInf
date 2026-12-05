@@ -52,6 +52,9 @@ const ROUTER_SOURCE: &str = r#"
 "#;
 
 const TILE_QMV_HEADER: &str = r#"
+// Disable implicit FMA contraction so TILE_QMV_SOURCE and slot_m4 emit
+// identical rounding on both NVFP4 and MXFP8 experts (bit-exact with MLX gather_qmm).
+#pragma clang fp contract(off)
 struct et_fp4_e2m1 {
   uint8_t bits;
   operator half() thread {
@@ -141,6 +144,24 @@ inline U et_qdot_safe_dev(const device uint8_t* w, const thread U* x_thread, U s
   } else {
     for (int i = 0; i < N; i++) {
       accum += x_thread[i] * EtDequantize<8>{}(w[i]);
+    }
+  }
+  return scale * accum;
+}
+
+template <typename U, typename T, int values_per_thread, int bits>
+inline U et_dot_predecoded(const thread U* wv, const thread T* x_thread, U scale) {
+  U accum = 0;
+  if constexpr (bits == 4) {
+    for (int i = 0; i < (values_per_thread / 4); i++) {
+      accum += (static_cast<U>(x_thread[4 * i]) * wv[4 * i] +
+                static_cast<U>(x_thread[4 * i + 1]) * wv[4 * i + 1] +
+                static_cast<U>(x_thread[4 * i + 2]) * wv[4 * i + 2] +
+                static_cast<U>(x_thread[4 * i + 3]) * wv[4 * i + 3]);
+    }
+  } else {
+    for (int i = 0; i < values_per_thread; i++) {
+      accum += static_cast<U>(x_thread[i]) * wv[i];
     }
   }
   return scale * accum;
@@ -561,7 +582,7 @@ fn slot_m4_branch_body(c: usize, with_swiglu: bool) -> String {
     s.push_str("            for (int i = 0; i < VPT; i++) wv[i] = ET_E4M3[wl[i]];\n");
     for j in 0..c {
         s.push_str(&format!(
-            "            {{\n              U acc = 0;\n              for (int i = 0; i < VPT; i++) acc += U(xp{j}[i]) * wv[i];\n              result[{j}][row] += scale_v * acc;\n            }}\n"
+            "            {{\n              thread U xt[VPT];\n              for (int i = 0; i < VPT; i++) xt[i] = xp{j}[i];\n              result[{j}][row] += et_dot_predecoded<U, U, VPT, 8>(wv, xt, scale_v);\n            }}\n"
         ));
     }
     s.push_str("          }\n");

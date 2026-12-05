@@ -9,6 +9,7 @@ pub mod cache;
 pub mod config;
 pub mod draft;
 pub mod model;
+mod ngram;
 pub mod weights;
 
 pub use config::{Config, MAX_CONTEXT};

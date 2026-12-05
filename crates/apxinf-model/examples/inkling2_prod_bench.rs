@@ -46,30 +46,40 @@ fn main() {
     let mut model =
         MetalInkling2::load(&model_dir, Device::Metal(0), backend, None).expect("load model");
     println!(
-        "Loaded apxinf MetalInkling2 in {:.2}s | mtp={} | DEPTH={} | DEDUP={}",
+        "Loaded apxinf MetalInkling2 in {:.2}s | mtp={} | ADAPTIVE={} | DEPTH={} | NGRAM={} | HEAD_BITS={} | DEDUP={}",
         t_load.elapsed().as_secs_f64(),
         use_mtp,
-        std::env::var("APXINF_INKLING2_MTP_DEPTH").unwrap_or_else(|_| "default(2)".into()),
-        std::env::var("APXINF_INKLING2_EXPERT_DEDUP").unwrap_or_else(|_| "0".into()),
+        std::env::var("APXINF_INKLING2_ADAPTIVE").unwrap_or_else(|_| "default(1)".into()),
+        std::env::var("APXINF_INKLING2_MTP_DEPTH").unwrap_or_else(|_| "default(7)".into()),
+        std::env::var("APXINF_INKLING2_NGRAM").unwrap_or_else(|_| "default(7)".into()),
+        std::env::var("APXINF_INKLING2_DRAFT_HEAD_BITS").unwrap_or_else(|_| "default(8)".into()),
+        std::env::var("APXINF_INKLING2_EXPERT_DEDUP").unwrap_or_else(|_| "default(1,L>=6)".into()),
     );
 
     if args.iter().any(|a| a == "--profile") {
-        model
-            .profile_verify_breakdown(8192, &[3, 4, 6, 8])
-            .expect("profile 8k");
-        model
-            .profile_verify_breakdown(15360, &[3, 4, 6, 8])
-            .expect("profile 15k");
+        if let Ok(ctx_str) = std::env::var("PROFILE_CTX") {
+            let ctx: usize = ctx_str.parse().expect("parse PROFILE_CTX");
+            model
+                .profile_verify_breakdown(ctx, &[2, 3, 4, 5, 6, 7, 8, 10])
+                .expect("profile custom ctx");
+        } else {
+            model
+                .profile_verify_breakdown(8192, &[3, 4, 6, 8])
+                .expect("profile 8k");
+            model
+                .profile_verify_breakdown(15360, &[3, 4, 6, 8])
+                .expect("profile 15k");
+        }
         return;
     }
 
-    if std::env::var_os("APXINF_INKLING2_ADAPTIVE").is_some_and(|v| v == "1") {
+    if std::env::var_os("APXINF_INKLING2_WARM").is_some_and(|v| v == "0") {
         let tw = Instant::now();
         model
-            .warm_verify_shapes(&[2, 3, 4, 5, 6, 7, 8, 10, 16])
+            .warm_verify_shapes(&[2, 3, 4, 5, 6, 7, 8, 10])
             .expect("warm_verify_shapes");
         println!(
-            "Warmed verify shapes [2..8,10,16] in {:.2}s",
+            "Warmed verify shapes [2..8,10] in {:.2}s",
             tw.elapsed().as_secs_f64()
         );
     }

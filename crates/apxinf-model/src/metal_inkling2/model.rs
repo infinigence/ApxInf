@@ -10,6 +10,7 @@ use super::{
     cache::{ConvSlotState, ModelCache, VisitCache},
     config::Config,
     draft::{DSparkDraft, DraftState},
+    ngram::ngram_copy_proposal,
     weights::{AttnLayoutWeights, Inkling2Weights, LayerWeights},
     Variant,
 };
@@ -45,7 +46,16 @@ const VERIFY_MAX_ROWS: usize = 16;
 const XATTN_MIN_KEYS: usize = 1024;
 const XATTN_BLOCKS: usize = 128;
 const V_SPLIT_VISITS: usize = 4;
+/// Minimum verify row count for M=4 expert-dedup slot QMV (`slot_m4`).
+/// Below 6 rows, expert overlap is too low to amortize slot-plan + scatter overhead.
+const SLOT_M4_MIN_ROWS: usize = 6;
 const DEFAULT_MTP_DEPTH: usize = 2;
+/// Default for `APXINF_INKLING2_NGRAM`: lossless greedy n-gram copy proposals (`0` disables).
+const DEFAULT_NGRAM: usize = 7;
+/// Default for `APXINF_INKLING2_NGRAM_MIN`: copy proposals need a suffix match of at least this many tokens.
+const NGRAM_MIN_MATCH: usize = 5;
+/// The suffix-match scan stops at this length.
+const NGRAM_MAX_MATCH: usize = 24;
 
 /// Shared handle to all custom Metal kernel caches.
 struct Inkling2Kernels {
@@ -105,6 +115,8 @@ pub struct MtpCycleStats {
     pub screen_fallback: bool,
     /// Set only under `APXINF_INKLING2_PHASE_TRACE=1`.
     pub phases: Option<MtpCyclePhases>,
+    /// The proposals came from the n-gram copy matcher, not the MTP draft.
+    pub copy: bool,
 }
 
 /// Host wall-clock split of one MTP cycle, in ms.
@@ -280,6 +292,13 @@ pub struct MetalInkling2 {
     draft_state: Option<DraftState>,
     mtp_enabled: bool,
     mtp_depth: usize,
+    /// Max n-gram copy proposal length (`APXINF_INKLING2_NGRAM`); 0 disables copies.
+    ngram: usize,
+    /// Min suffix match for copy proposals (`APXINF_INKLING2_NGRAM_MIN`).
+    ngram_min: usize,
+    /// Escalate n-gram copy proposal from `ngram` to `ngram_wide_max` after a full-accept copy cycle.
+    ngram_wide: bool,
+    ngram_wide_max: usize,
     adaptive: bool,
     adaptive_row_ms: f64,
     adaptive_kmin: usize,
@@ -967,7 +986,7 @@ fn layer_post_compiled_body(
     let r2_epi = (dedup || (!exact && length == 1))
         && MoeKernels::dedup_qmv_supported(layer.w13.mode, &layer.w13.weight, layer.w13.bits, &flat);
 
-    let use_slots = dedup_gpu > 0 && r2_epi && dedup;
+    let use_slots = dedup_gpu > 0 && length >= SLOT_M4_MIN_ROWS && r2_epi && dedup;
     let plan_m4 = if use_slots {
         Some(kernels.moe.expert_slot_plan_m4(
             &inds,
@@ -1176,7 +1195,8 @@ impl MetalInkling2 {
             .is_some_and(|v| v == "1");
         let mtp_enabled = draft.is_some() && !disable_mtp;
 
-        let adaptive = std::env::var_os("APXINF_INKLING2_ADAPTIVE").is_some_and(|v| v == "1");
+        let adaptive = std::env::var_os("APXINF_INKLING2_ADAPTIVE")
+            .map_or(true, |v| v != "0");
         let adaptive_row_ms = std::env::var("APXINF_INKLING2_ADAPTIVE_ROW_MS")
             .ok()
             .and_then(|v| v.parse::<f64>().ok())
@@ -1186,6 +1206,26 @@ impl MetalInkling2 {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(1);
+        let ngram = std::env::var("APXINF_INKLING2_NGRAM")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(DEFAULT_NGRAM, |n| n.min(VERIFY_MAX_ROWS - 1));
+        let ngram_wide = std::env::var_os("APXINF_INKLING2_NGRAM_WIDE")
+            .map(|v| v == "1")
+            .unwrap_or(adaptive && ngram > 0);
+        // Keep wide n-gram verify within verify_attention_exact's single-TG limit
+        // (`32 * gqa * L <= 1024`, i.e., L <= 10 / k <= 9 when gqa == 3) so long
+        // contexts do not fall off `use_rows_in_tg` and re-read KV cache.
+        let gqa = (config.text_config.num_attention_heads
+            / config.text_config.num_key_value_heads.max(1))
+            .max(1);
+        let default_wide_max = (1024 / (32 * gqa))
+            .saturating_sub(1)
+            .clamp(1, VERIFY_MAX_ROWS - 1);
+        let ngram_wide_max = std::env::var("APXINF_INKLING2_NGRAM_WIDE_MAX")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(default_wide_max, |n| n.clamp(1, VERIFY_MAX_ROWS - 1));
         let mtp_depth = std::env::var("APXINF_INKLING2_MTP_DEPTH")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -1193,15 +1233,26 @@ impl MetalInkling2 {
                 d.clamp(1, VERIFY_MAX_ROWS - 1)
             });
 
-        // Warm screen_argmax Metal pipelines for verify shapes at load time.
+        let mut warm_rows: Vec<usize> = (2..=(mtp_depth + 1).min(VERIFY_MAX_ROWS)).collect();
+        if ngram > 0 {
+            for r in 2..=(ngram + 1).min(VERIFY_MAX_ROWS) {
+                if !warm_rows.contains(&r) {
+                    warm_rows.push(r);
+                }
+            }
+            if ngram_wide {
+                let wr = (ngram_wide_max + 1).min(VERIFY_MAX_ROWS);
+                if wr >= 2 && !warm_rows.contains(&wr) {
+                    warm_rows.push(wr);
+                }
+            }
+            warm_rows.sort_unstable();
+        }
+
+        // Warm screen_argmax Metal pipelines for active verify shapes at load time.
         if let (Some(screen), Some(w_bf16)) = (&weights.verify_screen, weights.lm_head.dense_weight()) {
             let h_dim = w_bf16.shape()[1];
-            let warm_rows: &[usize] = if adaptive {
-                &[2, 3, 4, 5, 6, 7, 8, 16]
-            } else {
-                &[2, 3]
-            };
-            for &rows in warm_rows {
+            for &rows in &warm_rows {
                 let z = Array::zeros(&stream, &[rows, h_dim], w_bf16.dtype())?;
                 let out = kernels.gemv.screen_argmax(w_bf16, &z, screen)?;
                 out.eval()?;
@@ -1215,7 +1266,7 @@ impl MetalInkling2 {
             .filter(|&n| n >= 1)
             .map_or(max_draft_depth, |n| n.min(max_draft_depth));
 
-        Ok(Self {
+        let mut model = Self {
             config,
             variant,
             backend,
@@ -1232,6 +1283,14 @@ impl MetalInkling2 {
             draft_state: None,
             mtp_enabled,
             mtp_depth,
+            ngram,
+            ngram_min: std::env::var("APXINF_INKLING2_NGRAM_MIN")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&m| m >= 2)
+                .map_or(NGRAM_MIN_MATCH, |m| m.min(NGRAM_MAX_MATCH)),
+            ngram_wide,
+            ngram_wide_max,
             adaptive,
             adaptive_row_ms,
             adaptive_kmin,
@@ -1244,7 +1303,7 @@ impl MetalInkling2 {
             expert_dedup: std::env::var("APXINF_INKLING2_EXPERT_DEDUP")
                 .ok()
                 .and_then(|v| v.parse::<u8>().ok())
-                .unwrap_or(0),
+                .unwrap_or(1),
             phase_trace: phase_trace_enabled(),
             phase_encode_ms: 0.0,
             last_prefill_logits: None,
@@ -1255,7 +1314,11 @@ impl MetalInkling2 {
             cached_kv_valid: 0,
             cache_generation: 0,
             last_prefix_reuse: 0,
-        })
+        };
+        if mtp_enabled && std::env::var_os("APXINF_INKLING2_WARM").map_or(true, |v| v != "0") {
+            model.warm_verify_shapes(&warm_rows)?;
+        }
+        Ok(model)
     }
 
     pub fn config(&self) -> &Config {
@@ -1467,7 +1530,7 @@ impl MetalInkling2 {
             n_blocks: blocks.len(),
             has_messages: messages.is_some(),
             fused_gate,
-            expert_dedup: if exact && length > 1 { self.expert_dedup } else { 0 },
+            expert_dedup: if exact && length >= SLOT_M4_MIN_ROWS { self.expert_dedup } else { 0 },
         };
         let mut post_inputs = Vec::with_capacity(10 + blocks.len());
         post_inputs.push(attn_out);
@@ -2392,6 +2455,7 @@ impl MetalInkling2 {
             total_ms: t0.elapsed().as_secs_f64() * 1000.0,
             screen_fallback: fell_back,
             phases: None,
+            copy: false,
         };
         Ok((emit, bonus, stats))
     }
@@ -2404,8 +2468,11 @@ impl MetalInkling2 {
         self.reset();
         let prefill_len = XATTN_MIN_KEYS + 32;
         let max_r = rows_list.iter().copied().max().unwrap_or(2);
-        self.cache
-            .reserve_capacity(&stream, prefill_len + max_r + 16, MlxDType::BF16)?;
+        self.cache.reserve_capacity(
+            &stream,
+            prefill_len + rows_list.len() + max_r + 16,
+            MlxDType::BF16,
+        )?;
         let dummy_prompt = vec![100u32; prefill_len];
         let mut i = 0usize;
         while i < prefill_len {
@@ -2421,14 +2488,38 @@ impl MetalInkling2 {
             .as_ref()
             .map(|d| d.target_layer_ids.clone())
             .unwrap_or_default();
+        let mut warm_ds = match &self.draft {
+            Some(d) => Some(d.new_state(&stream, 0)?),
+            None => None,
+        };
         for &r in rows_list {
             if r < 2 || r > VERIFY_MAX_ROWS {
                 continue;
             }
             let toks = vec![100u32; r];
             let arr = Array::from_u32(&stream, &[1, r], &toks)?;
-            let (h, _) = self.forward_backbone(&arr, &tap_ids, true)?;
-            h.eval()?;
+            let (h, taps) = self.forward_backbone(&arr, &tap_ids, true)?;
+            let mut to_eval = vec![h];
+            if let (Some(d), Some(ds)) = (&self.draft, warm_ds.as_mut()) {
+                let vrows = Self::tap_rows(&taps, 0)?;
+                let t_arr = Array::from_i32(&stream, &[r], &vec![100i32; r])?;
+                let a_arr = Array::from_i32(&stream, &[1], &[0i32])?;
+                let tp = d.propose_chained(
+                    ds,
+                    &vrows,
+                    &t_arr,
+                    &a_arr,
+                    self.draft_chain_steps,
+                    &self.weights,
+                    &self.kernels.gemv,
+                )?;
+                to_eval.push(tp);
+                to_eval.extend(ds.keys.iter().cloned());
+                to_eval.extend(ds.values.iter().cloned());
+                to_eval.push(ds.pos.clone());
+                ds.fed += 1;
+            }
+            stream.eval(&to_eval)?;
             let _ = self.cache.mtp_partial_rollback(0, r - 1)?;
         }
         self.invalidate_cache();
@@ -2443,8 +2534,11 @@ impl MetalInkling2 {
         self.invalidate_cache();
         self.reset();
         let max_r = rows_list.iter().copied().max().unwrap_or(8);
-        self.cache
-            .reserve_capacity(&stream, ctx + max_r + 64, MlxDType::BF16)?;
+        self.cache.reserve_capacity(
+            &stream,
+            ctx + rows_list.len() * 8 + max_r + 16,
+            MlxDType::BF16,
+        )?;
         let dummy: Vec<u32> = (0..ctx).map(|i| 100 + (i as u32 % 5000)).collect();
         let tap_ids = self
             .draft
@@ -2763,11 +2857,48 @@ impl MetalInkling2 {
             props,
             k,
             &tap_ids,
+            false,
             chain_next_steps,
         )?;
         *prefetched = next_pf;
         cal.observe(&probs[..k], cstats.accepted, cstats.total_ms);
         Ok((emit, bonus, cstats))
+    }
+
+    /// Exact verify of host-built `proposals` (`1..VERIFY_MAX_ROWS` tokens) with
+    /// optional GPU-chained next-cycle draft when `chain_next_steps > 0`.
+    fn run_verify_cycle_chained(
+        &mut self,
+        anchor: u32,
+        proposals: &[u32],
+        chain_next_steps: usize,
+    ) -> Result<(Vec<u32>, u32, MtpCycleStats, Option<PrefetchedDraft>)> {
+        let k = proposals.len();
+        if k == 0 || k >= VERIFY_MAX_ROWS {
+            return Err(Error::Contract("verify cycle needs 1..VERIFY_MAX_ROWS proposals"));
+        }
+        let t0 = Instant::now();
+        let stream = self.stream().clone();
+        let anchor_arr = Array::from_i32(&stream, &[1], &[anchor as i32])?;
+        let host: Vec<i32> = proposals.iter().map(|&t| t as i32).collect();
+        let props = Array::from_i32(&stream, &[k], &host)?;
+        let tap_ids = self
+            .draft
+            .as_ref()
+            .map(|d| d.target_layer_ids.clone())
+            .unwrap_or_default();
+        let t_draft = self.phase_trace.then(Instant::now);
+        self.phase_encode_ms = 0.0;
+        self.verify_proposals_chained(
+            t0,
+            t_draft,
+            &anchor_arr,
+            props,
+            k,
+            &tap_ids,
+            true,
+            chain_next_steps,
+        )
     }
 
     /// Verify forward with GPU-chained next-cycle draft (`chain_next_steps > 0`)
@@ -2781,6 +2912,7 @@ impl MetalInkling2 {
         props: Array,
         k: usize,
         tap_ids: &[usize],
+        copy: bool,
         chain_next_steps: usize,
     ) -> Result<(Vec<u32>, u32, MtpCycleStats, Option<PrefetchedDraft>)> {
         let mark = |on: bool| on.then(Instant::now);
@@ -2862,6 +2994,7 @@ impl MetalInkling2 {
                 total_ms: (t_end - t0).as_secs_f64() * 1000.0,
                 screen_fallback: fell_back,
                 phases,
+                copy,
             };
             return Ok((emit, bonus, stats, None));
         }
@@ -2993,6 +3126,7 @@ impl MetalInkling2 {
             total_ms: (t_end - t0).as_secs_f64() * 1000.0,
             screen_fallback: fell_back,
             phases,
+            copy,
         };
         Ok((emit, bonus, stats, prefetched))
     }
@@ -3127,8 +3261,14 @@ impl MetalInkling2 {
                 stream.async_eval(&[y.clone()])?;
             }
 
-            // Phase 2: MTP draft + exact verify cycles.
+            // Phase 2: MTP draft + exact verify cycles (with lossless greedy n-gram copy).
             let mut anchor = *out.last().unwrap();
+            let mut hist = Vec::new();
+            if self.ngram > 0 {
+                hist.reserve(prompt_ids.len() + max_new_tokens);
+                hist.extend_from_slice(prompt_ids);
+                hist.extend_from_slice(&out);
+            }
             let mut stats = MtpStats {
                 depth,
                 cycles: Vec::new(),
@@ -3136,6 +3276,7 @@ impl MetalInkling2 {
             };
             let mut cal = OnlineCal::new(self.adaptive_row_ms);
             let mut prefetched: Option<PrefetchedDraft> = None;
+            let mut ng_full = false;
             while out.len() < max_new_tokens {
                 let k = depth.min(max_new_tokens - out.len() - 1);
                 if k == 0 {
@@ -3146,17 +3287,48 @@ impl MetalInkling2 {
                     out.push(next_tok);
                     break;
                 }
-                let (emit, bonus, cstats) = if self.adaptive {
-                    let chain_steps = self.draft_chain_steps.min(depth);
-                    self.run_adaptive_mtp_cycle(
-                        anchor,
-                        k,
-                        &mut cal,
-                        &mut prefetched,
-                        chain_steps,
-                    )?
+                let copy = if self.ngram > 0 {
+                    let want = if self.ngram_wide && ng_full {
+                        self.ngram_wide_max
+                    } else {
+                        self.ngram
+                    };
+                    let n = want
+                        .min(max_new_tokens - out.len() - 1)
+                        .min(VERIFY_MAX_ROWS - 1);
+                    ngram_copy_proposal(&hist, n, self.ngram_min, NGRAM_MAX_MATCH)
                 } else {
-                    self.run_mtp_cycle(anchor, k)?
+                    None
+                };
+                let chain_steps = if self.adaptive {
+                    self.draft_chain_steps.min(depth)
+                } else {
+                    0
+                };
+                let (emit, bonus, cstats) = match copy {
+                    Some(proposals) => {
+                        let plen = proposals.len();
+                        let copy_chain = if ng_full { 0 } else { chain_steps };
+                        let (em, bn, cs, npf) =
+                            self.run_verify_cycle_chained(anchor, &proposals, copy_chain)?;
+                        ng_full = cs.accepted == plen;
+                        prefetched = npf;
+                        (em, bn, cs)
+                    }
+                    None => {
+                        ng_full = false;
+                        if self.adaptive {
+                            self.run_adaptive_mtp_cycle(
+                                anchor,
+                                k,
+                                &mut cal,
+                                &mut prefetched,
+                                chain_steps,
+                            )?
+                        } else {
+                            self.run_mtp_cycle(anchor, k)?
+                        }
+                    }
                 };
                 if cstats.screen_fallback {
                     stats.screen_fallbacks += 1;
@@ -3164,6 +3336,9 @@ impl MetalInkling2 {
                 stats.cycles.push(cstats);
                 let take = (max_new_tokens - out.len()).min(emit.len());
                 out.extend_from_slice(&emit[..take]);
+                if self.ngram > 0 {
+                    hist.extend_from_slice(&emit[..take]);
+                }
                 anchor = bonus;
             }
             let end = Instant::now();
@@ -3348,8 +3523,11 @@ struct Inkling2MtpSequence<'a> {
     emitted: usize,
     max_new: usize,
     stats: MtpStats,
+    /// Prompt plus every emitted token, for n-gram copy proposals.
+    hist: Vec<u32>,
     cal: OnlineCal,
     prefetched: Option<PrefetchedDraft>,
+    ng_full: bool,
     failed: bool,
     finished: bool,
 }
@@ -3365,6 +3543,11 @@ impl<'a> Inkling2MtpSequence<'a> {
             .reshape(&[first_logits.shape()[first_logits.shape().len() - 1]])?
             .argmax(0)?;
         model.stream().async_eval(&[first_argmax.clone()])?;
+        let hist = if model.ngram > 0 {
+            model.cached_prompt_tokens.clone()
+        } else {
+            Vec::new()
+        };
         let cal = OnlineCal::new(model.adaptive_row_ms);
         Ok(Self {
             model,
@@ -3378,8 +3561,10 @@ impl<'a> Inkling2MtpSequence<'a> {
                 cycles: Vec::new(),
                 screen_fallbacks: 0,
             },
+            hist,
             cal,
             prefetched: None,
+            ng_full: false,
             failed: false,
             finished: false,
         })
@@ -3425,17 +3610,54 @@ impl<'a> Inkling2MtpSequence<'a> {
                 logprob: None,
             });
         }
-        let (emit, bonus, cstats) = if self.model.adaptive {
-            let chain_steps = self.model.draft_chain_steps.min(self.stats.depth);
-            self.model.run_adaptive_mtp_cycle(
-                anchor,
-                k,
-                &mut self.cal,
-                &mut self.prefetched,
-                chain_steps,
-            )?
+        let copy = if self.model.ngram > 0 {
+            debug_assert_eq!(self.hist.last(), Some(&anchor));
+            let want = if self.model.ngram_wide && self.ng_full {
+                self.model.ngram_wide_max
+            } else {
+                self.model.ngram
+            };
+            let n = if self.max_new > self.emitted + 1 {
+                want.min(self.max_new - self.emitted - 1)
+            } else {
+                want
+            };
+            let n = n.min(VERIFY_MAX_ROWS - 1);
+            ngram_copy_proposal(&self.hist, n, self.model.ngram_min, NGRAM_MAX_MATCH)
         } else {
-            self.model.run_mtp_cycle(anchor, k)?
+            None
+        };
+        let chain_steps = if self.model.adaptive {
+            self.model.draft_chain_steps.min(self.stats.depth)
+        } else {
+            0
+        };
+        let (emit, bonus, cstats) = match copy {
+            Some(proposals) => {
+                self.prefetched = None;
+                let plen = proposals.len();
+                let copy_chain = if self.ng_full { 0 } else { chain_steps };
+                let (em, bn, cs, npf) = self
+                    .model
+                    .run_verify_cycle_chained(anchor, &proposals, copy_chain)?;
+                self.ng_full = cs.accepted == plen;
+                self.prefetched = npf;
+                (em, bn, cs)
+            }
+            None => {
+                self.ng_full = false;
+                if self.model.adaptive {
+                    self.model.run_adaptive_mtp_cycle(
+                        anchor,
+                        k,
+                        &mut self.cal,
+                        &mut self.prefetched,
+                        chain_steps,
+                    )?
+                } else {
+                    self.model.run_mtp_cycle(anchor, k)?
+                }
+            }
         };
         if cstats.screen_fallback {
             self.stats.screen_fallbacks += 1;
@@ -3457,6 +3679,9 @@ impl TokenSequence for Inkling2MtpSequence<'_> {
     fn next(&mut self, lookahead: bool) -> Result<GeneratedToken> {
         let res = self.step(lookahead);
         self.failed |= res.is_err();
+        if let (Ok(tok), true) = (&res, !self.hist.is_empty()) {
+            self.hist.push(tok.token_id);
+        }
         res
     }
 
@@ -3474,6 +3699,14 @@ impl TokenSequence for Inkling2MtpSequence<'_> {
                 stats.median_cycle_ms().map(|v| (v * 1000.0).round() / 1000.0),
                 self.failed,
             );
+            if self.model.ngram > 0 {
+                let copies = stats.cycles.iter().filter(|c| c.copy);
+                eprintln!(
+                    "inkling2 ngram trace: request copy_cycles={} copy_tokens={}",
+                    copies.clone().count(),
+                    copies.map(|c| c.accepted + 1).sum::<usize>(),
+                );
+            }
         }
         self.model.last_mtp_stats = Some(stats);
         if self.failed {
