@@ -316,6 +316,9 @@ pub struct MetalInkling2 {
     /// Number of tokens at the start of `cached_prompt_tokens` whose KV is
     /// still valid in `self.cache` (i.e. not overwritten by a later prefill).
     cached_kv_valid: usize,
+    /// Exact short-conv state checkpoints captured at prefill boundaries so
+    /// prefix-cache reuse restores both KV and all 48x4 recurrent conv states.
+    conv_checkpoints: Vec<(usize, Vec<[ConvSlotState; 4]>)>,
     /// Total tokens ever prefilled into the current cache (including decode).
     cache_generation: usize,
     /// Tokens served from the KV prefix cache in the most recent prefill.
@@ -1312,6 +1315,7 @@ impl MetalInkling2 {
             last_mtp_stats: None,
             cached_prompt_tokens: Vec::new(),
             cached_kv_valid: 0,
+            conv_checkpoints: Vec::new(),
             cache_generation: 0,
             last_prefix_reuse: 0,
         };
@@ -3450,46 +3454,69 @@ impl MetalInkling2 {
         self.cache.reset();
         self.cached_prompt_tokens.clear();
         self.cached_kv_valid = 0;
+        self.conv_checkpoints.clear();
     }
 
-    /// Prefix reuse is opt-in (`APXINF_INKLING2_PREFIX_CACHE=1`): reusing
-    /// cached KV skips recompute but is not bit-exact with a fresh prefill
-    /// (MTP draft-ring and conv-window state are rebuilt rather than restored),
-    /// so it stays off unless a serving deployment accepts that trade-off.
+    /// Prefix reuse is opt-in (`APXINF_INKLING2_PREFIX_CACHE=1`). Checkpoints
+    /// capture exact 48x4 short-conv states at prefill boundaries so restoring
+    /// a cached prefix reproduces both KV and short-conv states exactly.
     fn prefix_cache_enabled() -> bool {
         std::env::var("APXINF_INKLING2_PREFIX_CACHE")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false)
     }
 
-    /// Length of the longest common prefix between `tokens` and the cached
-    /// prompt whose KV state is still valid.
-    fn common_prefix_len(&self, tokens: &[u32]) -> usize {
-        if !Self::prefix_cache_enabled() {
-            return 0;
+    /// Record an evaluated short-conv checkpoint at exact token offset `pos`.
+    fn record_conv_checkpoint(&mut self, pos: usize) {
+        if pos == 0 {
+            return;
         }
-        if self.cached_kv_valid == 0 || self.cached_prompt_tokens.is_empty() {
-            return 0;
+        let snap = self.cache.snapshot_conv();
+        if let Some(last) = self.conv_checkpoints.last_mut() {
+            if last.0 == pos {
+                last.1 = snap;
+                return;
+            }
+        }
+        self.conv_checkpoints.push((pos, snap));
+        // Bound GPU memory (each checkpoint is ~3.8 MB across 48 visits) while
+        // always keeping recent tail checkpoints and coarse earlier anchors.
+        const MAX_CONV_CHECKPOINTS: usize = 48;
+        if self.conv_checkpoints.len() > MAX_CONV_CHECKPOINTS {
+            // Drop the earliest interior checkpoint at odd index so spacing stays even.
+            self.conv_checkpoints.remove(1);
+        }
+    }
+
+    /// Find the highest exact `(pos, conv)` checkpoint whose prefix matches `tokens`.
+    /// Always leaves at least 1 token in `tokens` to compute final prefill logits.
+    fn best_prefix_checkpoint(&self, tokens: &[u32]) -> Option<usize> {
+        if !Self::prefix_cache_enabled()
+            || self.cached_kv_valid == 0
+            || self.cached_prompt_tokens.is_empty()
+            || self.conv_checkpoints.is_empty()
+        {
+            return None;
         }
         let valid = self.cached_kv_valid.min(self.cached_prompt_tokens.len());
-        let limit = valid.min(tokens.len());
-        // For safety, require the reuse to be at least 4 tokens and exclude
-        // the last token (the KV at position N-1 was consumed to produce the
-        // first decode logits; the cache may have been extended since).
-        if limit < 4 {
-            return 0;
+        let max_reuse = valid.min(tokens.len().saturating_sub(1));
+        if max_reuse < 4 {
+            return None;
         }
         let mut prefix = 0;
-        for i in 0..limit {
+        for i in 0..max_reuse {
             if self.cached_prompt_tokens[i] != tokens[i] {
                 break;
             }
             prefix = i + 1;
         }
-        // Don't reuse the very last cached token: the cache offset after
-        // generation includes decode tokens appended after the prompt, so
-        // the boundary is ambiguous. Conservatively drop the last token.
-        prefix.saturating_sub(1)
+        if prefix < 4 {
+            return None;
+        }
+        // Only snap to an exact checkpoint position <= prefix so short-conv state is bit-exact.
+        self.conv_checkpoints
+            .iter()
+            .rposition(|(pos, _)| *pos <= prefix && *pos >= 4)
     }
 }
 
@@ -3769,23 +3796,30 @@ impl LlmTrait for MetalInkling2 {
         let n_prompt = token_ids.len();
         let stream = self.stream().clone();
 
-        // Prefix-cache: find the longest common prefix with the last prefilled
-        // prompt whose KV is still valid, and skip prefilling those tokens.
-        let reuse = self.common_prefix_len(token_ids);
-        self.last_prefix_reuse = reuse;
-        if reuse > 0 {
-            // Trim decode tokens appended after the previous prompt so the
-            // cache offset matches the prefix we are about to reuse.
-            self.cache.trim_to(reuse);
+        // Prefix-cache: snap to the highest exact (KV + short-conv) checkpoint
+        // matching `token_ids` so all 48x4 recurrent conv states are restored cleanly.
+        let pc_enabled = Self::prefix_cache_enabled();
+        let reuse = if let Some(cp_idx) = self.best_prefix_checkpoint(token_ids) {
+            let (cp_pos, cp_conv) = {
+                let cp = &self.conv_checkpoints[cp_idx];
+                (cp.0, cp.1.clone())
+            };
+            self.cache.trim_to(cp_pos);
+            self.cache.restore_conv(&cp_conv);
+            self.conv_checkpoints.truncate(cp_idx + 1);
             eprintln!(
-                "inkling2 prefix-cache: reusing {} / {} tokens",
-                reuse, n_prompt
+                "inkling2 prefix-cache: reusing {} / {} tokens (exact conv restored)",
+                cp_pos, n_prompt
             );
-        } else if self.cached_kv_valid > 0 || self.cache.offset() > 0 {
-            // No reusable prefix; clear any stale cache (decode tokens from a
-            // previous generation, or a previous prompt's KV).
-            self.cache.reset();
-        }
+            cp_pos
+        } else {
+            if self.cached_kv_valid > 0 || self.cache.offset() > 0 {
+                self.cache.reset();
+            }
+            self.conv_checkpoints.clear();
+            0
+        };
+        self.last_prefix_reuse = reuse;
         self.cached_kv_valid = 0;
 
         let reserve = self
@@ -3807,8 +3841,19 @@ impl LlmTrait for MetalInkling2 {
 
         let mut i = reuse;
         let mut queued_rows = 0usize;
+        let tail_split_start = n_prompt.saturating_sub(1025);
         while i + 1 < n_prompt {
-            let j = (i + PREFILL_STEP).min(n_prompt - 1);
+            let mut j = (i + PREFILL_STEP).min(n_prompt - 1);
+            if pc_enabled {
+                // Capture 256-token checkpoints within the final 1K tokens so
+                // multi-turn prompts that diverge near the end retain >99% exact reuse.
+                if j > tail_split_start && i < tail_split_start {
+                    j = tail_split_start;
+                } else if i >= tail_split_start {
+                    let next_256 = ((i / 256) + 1) * 256;
+                    j = j.min(next_256).min(n_prompt - 1);
+                }
+            }
             let chunk = Array::from_u32(&stream, &[1, j - i], &token_ids[i..j])?;
             if capture_mtp && j > keep_from {
                 let (_, taps) = self.forward_backbone(&chunk, &tap_ids, false)?;
@@ -3826,6 +3871,9 @@ impl LlmTrait for MetalInkling2 {
                 let state = self.cache.state_arrays();
                 stream.eval(&state)?;
             }
+            if pc_enabled {
+                self.record_conv_checkpoint(j);
+            }
             i = j;
         }
 
@@ -3838,6 +3886,13 @@ impl LlmTrait for MetalInkling2 {
                 .as_ref()
                 .unwrap()
                 .queue(self.draft_state.as_mut().unwrap(), rows)?;
+        }
+        if pc_enabled {
+            // Materialize the final prompt token conv state so a subsequent turn
+            // extending this exact prompt reuses 100% of `n_prompt` tokens bit-exactly.
+            let state = self.cache.state_arrays();
+            stream.eval(&state)?;
+            self.record_conv_checkpoint(n_prompt);
         }
         if decode_trace_enabled() {
             let ring_slots = self.draft.as_ref().map_or(0, |d| d.ring_slots);

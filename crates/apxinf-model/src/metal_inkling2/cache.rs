@@ -245,6 +245,21 @@ impl ModelCache {
             if excess > 0 {
                 v.kv.trim(excess);
             }
+            v.verify_windows = None;
+        }
+    }
+
+    /// Snapshot all 48-visit x 4-slot short-conv states (zero-copy MLX Array clones).
+    pub fn snapshot_conv(&self) -> Vec<[ConvSlotState; 4]> {
+        self.visits.iter().map(|v| v.conv.clone()).collect()
+    }
+
+    /// Restore all 48-visit x 4-slot short-conv states from a checkpoint snapshot.
+    pub fn restore_conv(&mut self, snapshot: &[[ConvSlotState; 4]]) {
+        debug_assert_eq!(self.visits.len(), snapshot.len());
+        for (v, saved) in self.visits.iter_mut().zip(snapshot.iter()) {
+            v.conv = saved.clone();
+            v.verify_windows = None;
         }
     }
 
