@@ -13,7 +13,7 @@ mod ngram;
 pub mod weights;
 
 pub use config::{Config, MAX_CONTEXT};
-pub use model::{BenchmarkRun, MetalInkling2, MtpCycleStats, MtpStats};
+pub use model::{BatchRequestState, BenchmarkRun, MetalInkling2, MtpCycleStats, MtpStats};
 
 use crate::{LoadOptions, LoadedModel};
 use apxinf_core::{Backend, Device, Error, Result};

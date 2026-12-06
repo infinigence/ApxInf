@@ -176,26 +176,41 @@ const CONVF_SOURCE: &str = r#"
     const int xr = int(x_strides[1]);
     const int xc = int(x_strides[2]);
     float xv[K];
-    if (TREE_ALTS > 0 && ti >= L - TREE_ALTS) {
+    if (BATCH_IND) {
+      // Continuous batching: each row ti in 0..L-1 is an independent request with its own
+      // stacked [L, C] conv state slices s0/s1/s2; writes new x[ti] to xp[ti, ci].
+      const size_t sb = size_t(ti) * C + size_t(ci);
+      xv[0] = s0[sb];
+      xv[1] = s1[sb];
+      xv[2] = s2[sb];
+      xv[3] = static_cast<float>(x[ti * xr + ci * xc]);
+      xp[sb] = xv[3];
+    } else if (TREE_ALTS > 0 && ti >= L - TREE_ALTS) {
       // Star-extended tree alt node at depth 1 (parent = anchor row 0):
       // exact 4-tap causal history is [s1, s2, x[0], x[ti]].
       xv[0] = s1[ci];
       xv[1] = s2[ci];
       xv[2] = static_cast<float>(x[0 * xr + ci * xc]);
       xv[3] = static_cast<float>(x[ti * xr + ci * xc]);
+      if (ti == 0) {
+        xp[ci] = s0[ci];
+        xp[C + ci] = s1[ci];
+        xp[2 * C + ci] = s2[ci];
+      }
+      xp[size_t(ti + K - 1) * C + ci] = xv[K - 1];
     } else {
       for (int j = 0; j < K; j++) {
         const int r = ti + j;
         xv[j] = r == 0 ? s0[ci] : (r == 1 ? s1[ci] : (r == 2 ? s2[ci]
               : static_cast<float>(x[(r - (K - 1)) * xr + ci * xc])));
       }
+      if (ti == 0) {
+        xp[ci] = s0[ci];
+        xp[C + ci] = s1[ci];
+        xp[2 * C + ci] = s2[ci];
+      }
+      xp[size_t(ti + K - 1) * C + ci] = xv[K - 1];
     }
-    if (ti == 0) {
-      xp[ci] = s0[ci];
-      xp[C + ci] = s1[ci];
-      xp[2 * C + ci] = s2[ci];
-    }
-    xp[size_t(ti + K - 1) * C + ci] = xv[K - 1];
 #if DYN
     const int head = ci / D;
     const int dr = int(dyn_strides[1]);
@@ -967,6 +982,22 @@ impl LoopGlueKernels {
         epilogue: ConvFusedEpilogue<'_>,
         tree_alts: usize,
     ) -> Result<(Array, Array)> {
+        self.conv_fused_ex(x, w, state, scale, dyn_taps, heads, epilogue, tree_alts, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv_fused_ex(
+        &self,
+        x: &Array,
+        w: &Array,
+        state: &[Array; 3],
+        scale: f32,
+        dyn_taps: Option<&Array>,
+        heads: usize,
+        epilogue: ConvFusedEpilogue<'_>,
+        tree_alts: usize,
+        batch_ind: bool,
+    ) -> Result<(Array, Array)> {
         let (_, length, c) = (x.shape()[0], x.shape()[1], x.shape()[2]);
         let is_dyn = dyn_taps.is_some();
         let k = if is_dyn {
@@ -1011,10 +1042,11 @@ impl LoopGlueKernels {
             cache.insert(key, kernel);
         }
         let kernel = cache.get(&key).unwrap();
+        let s_len = if batch_ind { length * c } else { c };
         let mut inputs = vec![
-            state[0].reshape(&[c])?,
-            state[1].reshape(&[c])?,
-            state[2].reshape(&[c])?,
+            state[0].reshape(&[s_len])?,
+            state[1].reshape(&[s_len])?,
+            state[2].reshape(&[s_len])?,
             x.clone(),
             w.clone(),
             Array::from_f32(&self.stream, &[1], &[scale])?,
@@ -1023,6 +1055,7 @@ impl LoopGlueKernels {
             ("C", TemplateArg::Int(c as i32)),
             ("K", TemplateArg::Int(k as i32)),
             ("TREE_ALTS", TemplateArg::Int(tree_alts as i32)),
+            ("BATCH_IND", TemplateArg::Bool(batch_ind)),
             ("TO", TemplateArg::DType(x.dtype())),
         ];
         if let Some(d) = dyn_taps {
@@ -1045,7 +1078,7 @@ impl LoopGlueKernels {
             }
         };
         let y_shape = [1, length, c];
-        let xp_shape = [1, k - 1 + length, c];
+        let xp_shape = if batch_ind { [1, length, c] } else { [1, k - 1 + length, c] };
         let mut outs = unsafe {
             kernel.call(
                 &inputs,
