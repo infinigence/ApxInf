@@ -531,4 +531,53 @@ impl ModelCache {
         }
         Ok(true)
     }
+
+    /// Commit a star-extended tree alt hit (`a == 0 && target[0] == alt_tok`) at row
+    /// `alt_row` (`< num_drafts + 1`): copies KV slot `base + alt_row` into `base + 1`,
+    /// trims remaining `num_drafts - 1` slots, and sets all 4 conv states to
+    /// `[s2, x_0, x_{alt_row}]`.
+    pub fn mtp_tree_alt_commit(&mut self, alt_row: usize, num_drafts: usize) -> Result<bool> {
+        let total_rows = num_drafts + 1;
+        let trim_after = num_drafts.saturating_sub(1);
+        for v in &mut self.visits {
+            let Some(windows) = v.verify_windows.take() else {
+                return Ok(false);
+            };
+            if v.kv.buf_len < total_rows {
+                return Ok(false);
+            }
+            let base_buf = v.kv.buf_len - total_rows;
+            let src_idx = base_buf + alt_row;
+            let dst_idx = base_buf + 1;
+            if src_idx != dst_idx {
+                let keys_buf = v.kv.keys.take().unwrap();
+                let vals_buf = v.kv.values.take().unwrap();
+                let alt_k = keys_buf.slice_axis(2, src_idx, src_idx + 1)?;
+                let alt_v = vals_buf.slice_axis(2, src_idx, src_idx + 1)?;
+                let n_kv = v.kv.n_kv;
+                let d = v.kv.head_dim;
+                v.kv.keys = Some(keys_buf.slice_update_static(
+                    &alt_k,
+                    &[0, 0, dst_idx, 0],
+                    &[1, n_kv, dst_idx + 1, d],
+                )?);
+                v.kv.values = Some(vals_buf.slice_update_static(
+                    &alt_v,
+                    &[0, 0, dst_idx, 0],
+                    &[1, n_kv, dst_idx + 1, d],
+                )?);
+            }
+            if v.kv.trim(trim_after) != trim_after {
+                return Ok(false);
+            }
+            for (slot, window) in windows.into_iter().enumerate() {
+                v.conv[slot] = ConvSlotState::Rows([
+                    window.slice_axis(1, 2, 3)?,
+                    window.slice_axis(1, 3, 4)?,
+                    window.slice_axis(1, 3 + alt_row, 4 + alt_row)?,
+                ]);
+            }
+        }
+        Ok(true)
+    }
 }

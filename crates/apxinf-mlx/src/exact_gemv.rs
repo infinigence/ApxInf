@@ -750,6 +750,8 @@ pub struct ExactGemvKernels {
     screen_final: OnceCell<MetalKernel>,
     markov_argmax_p1: OnceCell<MetalKernel>,
     markov_argmax_p2: OnceCell<MetalKernel>,
+    markov_top2_p1: OnceCell<MetalKernel>,
+    markov_top2_p2: OnceCell<MetalKernel>,
     markov_sample_p1: OnceCell<MetalKernel>,
     markov_sample_p2: OnceCell<MetalKernel>,
     sample_gumbel_p1: OnceCell<MetalKernel>,
@@ -780,6 +782,8 @@ impl ExactGemvKernels {
             screen_final: OnceCell::new(),
             markov_argmax_p1: OnceCell::new(),
             markov_argmax_p2: OnceCell::new(),
+            markov_top2_p1: OnceCell::new(),
+            markov_top2_p2: OnceCell::new(),
             markov_sample_p1: OnceCell::new(),
             markov_sample_p2: OnceCell::new(),
             sample_gumbel_p1: OnceCell::new(),
@@ -1260,6 +1264,259 @@ impl ExactGemvKernels {
     /// `z[i] = softcap(float(base[i]) + float(delta[i]) + float(fbias[i])) + vb[i]`
     /// in a single DRAM read pass with zero logit materialization, returning a
     /// `[2]` U32 array `[argmax_id, f32_bits(top1_prob)]`.
+
+    /// Fused draft Markov top-2 epilogue: single DRAM pass returning `[4]` U32:
+    /// `[top1_id, f32_bits(top1_prob), top2_id, f32_bits(top2_prob)]`.
+    pub fn markov_top2_prob(
+        &self,
+        base: &Array,
+        delta: &Array,
+        fbias: &Array,
+        vb: Option<&Array>,
+        softcap: f32,
+    ) -> Result<Array> {
+        const TG: usize = 256;
+        const CH: usize = 2048;
+        let n = base.numel();
+        let nc = n.div_ceil(CH);
+        let has_vb = vb.is_some();
+        let cap_arr = Array::from_f32(&self.stream, &[1], &[softcap])?;
+        let vb_in = vb.cloned().unwrap_or_else(|| cap_arr.clone());
+
+        let p1 = self.markov_top2_p1.get_or_init(|| {
+            const SRC: &str = r#"
+    const uint tg = threadgroup_position_in_grid.x;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint start = tg * CH;
+    const float cap = cap_arr[0];
+    const bool use_cap = cap > 0.0f;
+
+    float zs[8];
+    float b1v = -INFINITY, b2v = -INFINITY;
+    uint b1i = 0xFFFFFFFFu, b2i = 0xFFFFFFFFu;
+    for (uint t = 0; t < 8; ++t) {
+      const uint idx = start + tid + t * TG;
+      if (idx < N) {
+        float v = static_cast<float>(base[idx]) + static_cast<float>(delta[idx]) + static_cast<float>(fbias[idx]);
+        if (use_cap) {
+          v = cap * metal::precise::tanh(v / cap);
+        }
+        if (HAS_VB) {
+          v += static_cast<float>(vb[idx]);
+        }
+        zs[t] = v;
+        if (v > b1v || (v == b1v && idx < b1i)) {
+          b2v = b1v; b2i = b1i;
+          b1v = v; b1i = idx;
+        } else if (v > b2v || (v == b2v && idx < b2i)) {
+          b2v = v; b2i = idx;
+        }
+      } else {
+        zs[t] = -INFINITY;
+      }
+    }
+
+    threadgroup float tg_v1[8], tg_v2[8], tg_m[1], tg_s[8];
+    threadgroup uint tg_i1[8], tg_i2[8];
+
+    // Simdgroup top-1 then top-2
+    float sm1 = simd_max(b1v);
+    uint si1 = simd_min((b1v == sm1) ? b1i : 0xFFFFFFFFu);
+    float cand2v = (b1i == si1) ? b2v : b1v;
+    uint cand2i = (b1i == si1) ? b2i : b1i;
+    float sm2 = simd_max(cand2v);
+    uint si2 = simd_min((cand2v == sm2) ? cand2i : 0xFFFFFFFFu);
+    if (lane == 0) {
+      tg_v1[sg] = sm1; tg_i1[sg] = si1;
+      tg_v2[sg] = sm2; tg_i2[sg] = si2;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0) {
+      float v1 = (lane < 8) ? tg_v1[lane] : -INFINITY;
+      uint i1 = (lane < 8) ? tg_i1[lane] : 0xFFFFFFFFu;
+      float v2 = (lane < 8) ? tg_v2[lane] : -INFINITY;
+      uint i2 = (lane < 8) ? tg_i2[lane] : 0xFFFFFFFFu;
+      float gm1 = simd_max(v1);
+      uint gi1 = simd_min((v1 == gm1) ? i1 : 0xFFFFFFFFu);
+      float c2v = (i1 == gi1) ? v2 : v1;
+      uint c2i = (i1 == gi1) ? i2 : i1;
+      float gm2 = simd_max(c2v);
+      uint gi2 = simd_min((c2v == gm2) ? c2i : 0xFFFFFFFFu);
+      if (lane == 0) {
+        tg_m[0] = gm1;
+        chunks[tg * 5u + 0u] = as_type<uint>(gm1);
+        chunks[tg * 5u + 1u] = gi1;
+        chunks[tg * 5u + 2u] = as_type<uint>(gm2);
+        chunks[tg * 5u + 3u] = gi2;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float gm = tg_m[0];
+    float ls = 0.0f;
+    if (metal::isfinite(gm)) {
+      for (uint t = 0; t < 8; ++t) {
+        const uint idx = start + tid + t * TG;
+        if (idx < N && metal::isfinite(zs[t])) {
+          ls += metal::fast::exp(zs[t] - gm);
+        }
+      }
+    }
+    float ss = simd_sum(ls);
+    if (lane == 0) {
+      tg_s[sg] = ss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+      float s = (lane < 8) ? tg_s[lane] : 0.0f;
+      float gs = simd_sum(s);
+      if (lane == 0) {
+        chunks[tg * 5u + 4u] = as_type<uint>(gs);
+      }
+    }
+"#;
+            MetalKernel::new(
+                &self.stream,
+                "apx_inkling2_markov_top2_p1",
+                &["base", "delta", "fbias", "vb", "cap_arr"],
+                &["chunks"],
+                SRC,
+                "",
+            )
+            .expect("markov_top2_p1 kernel creation failed")
+        });
+
+        let chunks_shape = [nc * 5];
+        let chunks = unsafe {
+            p1.call(
+                &[base.clone(), delta.clone(), fbias.clone(), vb_in, cap_arr],
+                &[(&chunks_shape[..], MlxDType::U32)],
+                [nc * TG, 1, 1],
+                [TG, 1, 1],
+                &[
+                    ("N", TemplateArg::Int(n as i32)),
+                    ("CH", TemplateArg::Int(CH as i32)),
+                    ("TG", TemplateArg::Int(TG as i32)),
+                    ("HAS_VB", TemplateArg::Bool(has_vb)),
+                ],
+            )?
+        }
+        .remove(0);
+
+        let p2 = self.markov_top2_p2.get_or_init(|| {
+            const SRC: &str = r#"
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+
+    float b1v = -INFINITY, b2v = -INFINITY;
+    uint b1i = 0xFFFFFFFFu, b2i = 0xFFFFFFFFu;
+    for (uint c = tid; c < NC; c += TG) {
+      float v1 = as_type<float>(chunks[c * 5u + 0u]);
+      uint i1 = chunks[c * 5u + 1u];
+      float v2 = as_type<float>(chunks[c * 5u + 2u]);
+      uint i2 = chunks[c * 5u + 3u];
+      if (v1 > b1v || (v1 == b1v && i1 < b1i)) {
+        b2v = b1v; b2i = b1i;
+        b1v = v1; b1i = i1;
+      } else if (v1 > b2v || (v1 == b2v && i1 < b2i)) {
+        b2v = v1; b2i = i1;
+      }
+      if (i2 != 0xFFFFFFFFu && i2 != b1i && (v2 > b2v || (v2 == b2v && i2 < b2i))) {
+        b2v = v2; b2i = i2;
+      }
+    }
+
+    threadgroup float tg_v1[8], tg_v2[8], tg_m1[1], tg_m2[1], tg_s[8];
+    threadgroup uint tg_i1[8], tg_i2[8], tg_bi1[1], tg_bi2[1];
+
+    float sm1 = simd_max(b1v);
+    uint si1 = simd_min((b1v == sm1) ? b1i : 0xFFFFFFFFu);
+    float c2v = (b1i == si1) ? b2v : b1v;
+    uint c2i = (b1i == si1) ? b2i : b1i;
+    float sm2 = simd_max(c2v);
+    uint si2 = simd_min((c2v == sm2) ? c2i : 0xFFFFFFFFu);
+    if (lane == 0) {
+      tg_v1[sg] = sm1; tg_i1[sg] = si1;
+      tg_v2[sg] = sm2; tg_i2[sg] = si2;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0) {
+      float v1 = (lane < 8) ? tg_v1[lane] : -INFINITY;
+      uint i1 = (lane < 8) ? tg_i1[lane] : 0xFFFFFFFFu;
+      float v2 = (lane < 8) ? tg_v2[lane] : -INFINITY;
+      uint i2 = (lane < 8) ? tg_i2[lane] : 0xFFFFFFFFu;
+      float gm1 = simd_max(v1);
+      uint gi1 = simd_min((v1 == gm1) ? i1 : 0xFFFFFFFFu);
+      float k2v = (i1 == gi1) ? v2 : v1;
+      uint k2i = (i1 == gi1) ? i2 : i1;
+      float gm2 = simd_max(k2v);
+      uint gi2 = simd_min((k2v == gm2) ? k2i : 0xFFFFFFFFu);
+      if (lane == 0) {
+        tg_m1[0] = gm1; tg_bi1[0] = gi1;
+        tg_m2[0] = gm2; tg_bi2[0] = gi2;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float gm = tg_m1[0];
+    float ls = 0.0f;
+    for (uint c = tid; c < NC; c += TG) {
+      float cm = as_type<float>(chunks[c * 5u + 0u]);
+      float cs = as_type<float>(chunks[c * 5u + 4u]);
+      if (metal::isfinite(cm) && cs > 0.0f) {
+        ls += cs * metal::fast::exp(cm - gm);
+      }
+    }
+    float ss = simd_sum(ls);
+    if (lane == 0) {
+      tg_s[sg] = ss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+      float s = (lane < 8) ? tg_s[lane] : 0.0f;
+      float gs = simd_sum(s);
+      if (lane == 0) {
+        float p1 = (gs > 0.0f) ? (1.0f / gs) : 0.0f;
+        float p2 = (gs > 0.0f && metal::isfinite(tg_m2[0])) ? (metal::fast::exp(tg_m2[0] - gm) / gs) : 0.0f;
+        out[0] = tg_bi1[0];
+        out[1] = as_type<uint>(p1);
+        out[2] = tg_bi2[0];
+        out[3] = as_type<uint>(p2);
+      }
+    }
+"#;
+            MetalKernel::new(
+                &self.stream,
+                "apx_inkling2_markov_top2_p2",
+                &["chunks"],
+                &["out"],
+                SRC,
+                "",
+            )
+            .expect("markov_top2_p2 kernel creation failed")
+        });
+
+        let out_shape = [4];
+        let mut outs = unsafe {
+            p2.call(
+                &[chunks],
+                &[(&out_shape[..], MlxDType::U32)],
+                [TG, 1, 1],
+                [TG, 1, 1],
+                &[
+                    ("NC", TemplateArg::Int(nc as i32)),
+                    ("TG", TemplateArg::Int(TG as i32)),
+                ],
+            )?
+        };
+        Ok(outs.remove(0))
+    }
+
     pub fn markov_argmax_prob(
         &self,
         base: &Array,
