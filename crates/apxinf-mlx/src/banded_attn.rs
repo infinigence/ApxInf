@@ -500,9 +500,11 @@ const XATTN_PASS1: &str = r#"
     const int g = thread_position_in_threadgroup.y;
     const uint simd_lid = thread_index_in_simdgroup;
     const int h = GQA * kv_head_idx + g;
-    const int s_r = dims[0] + r + 1;
+    const bool is_alt = (TREE_ALTS > 0) && (r >= L - TREE_ALTS);
+    const int s_r = is_alt ? (dims[0] + 2) : (dims[0] + r + 1);
     const int lo = WINDOW > 0 ? max(0, s_r - WINDOW) : 0;
     const int N = s_r - lo;
+    const int N_main = is_alt ? (N - 1) : N;
     const int o_offset = h * L + r;
 
     const device T* queries = q + h * q_strides[1] + r * q_strides[2] + simd_lid * qk_per_thread;
@@ -526,7 +528,7 @@ const XATTN_PASS1: &str = r#"
     const int stride_v_tok = BLOCKS * int(v_strides[2]);
 
     int i = block_idx;
-    for (; i + (TK - 1) * BLOCKS < N; i += BLOCKS * TK) {
+    for (; i + (TK - 1) * BLOCKS < N_main; i += BLOCKS * TK) {
       T k_reg[TK][qk_per_thread];
       T v_reg[TK][v_per_thread];
       for (int t = 0; t < TK; t++) {
@@ -563,7 +565,7 @@ const XATTN_PASS1: &str = r#"
       keys += TK * stride_k_tok;
       values += TK * stride_v_tok;
     }
-    for (; i < N; i += BLOCKS) {
+    for (; i < N_main; i += BLOCKS) {
       int dd = N - 1 - i;
       T fm = dd < R ? relp[dd] : T(0);
       U score = 0;
@@ -582,6 +584,27 @@ const XATTN_PASS1: &str = r#"
       }
       keys += stride_k_tok;
       values += stride_v_tok;
+    }
+    if (is_alt && block_idx == (N_main % BLOCKS)) {
+      const device T* ks = k + kv_head_idx * k_strides[1] + (dims[0] + r) * k_strides[2]
+          + simd_lid * qk_per_thread;
+      const device T* vs = v + kv_head_idx * v_strides[1] + (dims[0] + r) * v_strides[2]
+          + simd_lid * v_per_thread;
+      T fm = relp[0];
+      U score = 0;
+      for (int j = 0; j < qk_per_thread; j++) {
+        score += qv[j] * ks[j];
+      }
+      score = simd_sum(score);
+      score += fm;
+      U new_max = max(max_score, score);
+      U factor = fast::exp(max_score - new_max);
+      U exp_score = fast::exp(score - new_max);
+      max_score = new_max;
+      sum_exp_score = sum_exp_score * factor + exp_score;
+      for (int j = 0; j < v_per_thread; j++) {
+        o[j] = o[j] * factor + exp_score * vs[j];
+      }
     }
     if (simd_lid == 0) {
       sums[o_offset * BLOCKS + block_idx] = sum_exp_score;
@@ -756,16 +779,18 @@ fn xattn_pass1_rows_xr_contig_source() -> String {
     const int g = thread_position_in_threadgroup.y % GQA;
     const uint simd_lid = thread_index_in_simdgroup;
     const int h = GQA * kv_head_idx + g;
-    const int s_r = dims[0] + r + 1;
+    const bool is_alt = (TREE_ALTS > 0) && (r >= L - TREE_ALTS);
+    const int s_r = is_alt ? (dims[0] + 2) : (dims[0] + r + 1);
     const int lo = WINDOW > 0 ? max(0, s_r - WINDOW) : 0;
     const int N = s_r - lo;
+    const int N_main = is_alt ? (N - 1) : N;
     const int o_offset = h * L + r;
 
     // Contiguous chunk partitioning: each block streams sequential 256-byte KV bursts
     // (100% spatial L1/L2 prefetch efficiency, zero 32 KiB strided jumps, hoisted rel-bias check).
-    const int chunk = (N + BLOCKS - 1) / BLOCKS;
-    const int i_start = min(N, block_idx * chunk);
-    const int i_end = min(N, i_start + chunk);
+    const int chunk = (N_main + BLOCKS - 1) / BLOCKS;
+    const int i_start = min(N_main, block_idx * chunk);
+    const int i_end = min(N_main, i_start + chunk);
 
     const device T* queries = q + h * q_strides[1] + r * q_strides[2] + simd_lid * qk_per_thread;
     const int k_tok_stride = int(k_strides[2]);
@@ -876,6 +901,20 @@ fn xattn_pass1_rows_xr_contig_source() -> String {
       }}
     }}
 
+    if (is_alt && block_idx == BLOCKS - 1) {{
+      const float4 kv4 = float4(*reinterpret_cast<const device vec<T, 4>*>(
+          k + kv_head_idx * k_strides[1] + (dims[0] + r) * k_strides[2] + simd_lid * qk_per_thread));
+      const float4 vv4 = float4(*reinterpret_cast<const device vec<T, 4>*>(
+          v + kv_head_idx * v_strides[1] + (dims[0] + r) * v_strides[2] + simd_lid * v_per_thread));
+      U score = simd_sum(dot(qv4, kv4)) + static_cast<U>(relp[0]) * LOG2E;
+      U new_max = max(max_score, score);
+      U factor = fast::exp2(max_score - new_max);
+      U exp_score = fast::exp2(score - new_max);
+      max_score = new_max;
+      sum_exp_score = sum_exp_score * factor + exp_score;
+      o4 = fma(vv4, float4(exp_score), o4 * factor);
+    }}
+
     if (simd_lid == 0) {{
       sums[o_offset * BLOCKS + block_idx] = sum_exp_score;
       maxs[o_offset * BLOCKS + block_idx] = (max_score == Limits<U>::finite_min) ? max_score : (max_score * LN2);
@@ -937,8 +976,9 @@ fn xattn_pass1_rows_xr_tg_source() -> String {
     const int h = GQA * kv_head_idx + g;
 
     // Uniform prefix N_base across all rows r=0..L-1 guarantees identical barrier trip count.
+    const bool is_alt = (TREE_ALTS > 0) && (r >= L - TREE_ALTS);
     const int N_base = dims[0] + 1;
-    const int N_r = dims[0] + r + 1;
+    const int N_r = is_alt ? (dims[0] + 2) : (dims[0] + r + 1);
     const int o_offset = h * L + r;
 
     const int chunk = (N_base + BLOCKS - 1) / BLOCKS;
@@ -1071,7 +1111,7 @@ fn xattn_pass1_rows_xr_tg_source() -> String {
         }}
         threadgroup_barrier(mem_flags::mem_threadgroup);
       }}
-      const int tail_end = (block_idx == BLOCKS - 1) ? N_r : i_end;
+      const int tail_end = (block_idx == BLOCKS - 1) ? (is_alt ? N_base : N_r) : i_end;
       for (int i = loop_end; i < tail_end; i++) {{
         const float4 kv4 = float4(*reinterpret_cast<const device vec<T, 4>*>(k_head + i * k_tok_stride + simd_lid * 4));
         const float4 vv4 = float4(*reinterpret_cast<const device vec<T, 4>*>(v_head + i * v_tok_stride + simd_lid * 4));
@@ -1080,6 +1120,17 @@ fn xattn_pass1_rows_xr_tg_source() -> String {
         if (dd < R) {{
           score += static_cast<U>(relp[dd]) * LOG2E;
         }}
+        U new_max = max(max_score, score);
+        U factor = fast::exp2(max_score - new_max);
+        U exp_score = fast::exp2(score - new_max);
+        max_score = new_max;
+        sum_exp_score = sum_exp_score * factor + exp_score;
+        o4 = fma(vv4, float4(exp_score), o4 * factor);
+      }}
+      if (is_alt && block_idx == BLOCKS - 1) {{
+        const float4 kv4 = float4(*reinterpret_cast<const device vec<T, 4>*>(k_head + (dims[0] + r) * k_tok_stride + simd_lid * 4));
+        const float4 vv4 = float4(*reinterpret_cast<const device vec<T, 4>*>(v_head + (dims[0] + r) * v_tok_stride + simd_lid * 4));
+        U score = simd_sum(dot(qv4, kv4)) + static_cast<U>(relp[0]) * LOG2E;
         U new_max = max(max_score, score);
         U factor = fast::exp2(max_score - new_max);
         U exp_score = fast::exp2(score - new_max);
@@ -1784,6 +1835,28 @@ impl BandedAttnKernels {
         gate: Option<&Array>,
         xr: bool,
     ) -> Result<Array> {
+        self.verify_attention_exact_tree(
+            q, keys, values, rel, sink, scale, window, base, blocks, rows_in_tg, gate, xr, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_attention_exact_tree(
+        &self,
+        q: &Array,
+        keys: &Array,
+        values: &Array,
+        rel: &Array,
+        sink: &Array,
+        scale: f32,
+        window: usize,
+        base: usize,
+        blocks: usize,
+        rows_in_tg: bool,
+        gate: Option<&Array>,
+        xr: bool,
+        tree_alts: usize,
+    ) -> Result<Array> {
         let (_, hq, length, d) = (q.shape()[0], q.shape()[1], q.shape()[2], q.shape()[3]);
         let hkv = keys.shape()[1];
         let r = rel.shape()[3];
@@ -1887,6 +1960,7 @@ impl BandedAttnKernels {
                     ("R", TemplateArg::Int(r as i32)),
                     ("WINDOW", TemplateArg::Int(window as i32)),
                     ("BLOCKS", TemplateArg::Int(blocks as i32)),
+                    ("TREE_ALTS", TemplateArg::Int(tree_alts as i32)),
                 ],
             )?
         };

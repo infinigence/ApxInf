@@ -50,6 +50,15 @@ const V_SPLIT_VISITS: usize = 4;
 /// Minimum verify row count for M=4 expert-dedup slot QMV (`slot_m4`).
 /// Below 6 rows, expert overlap is too low to amortize slot-plan + scatter overhead.
 const SLOT_M4_MIN_ROWS: usize = 5;
+fn tree_verify_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("APXINF_INKLING2_TREE_VERIFY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
 fn slot_m4_min_rows() -> usize {
     static MIN_ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *MIN_ROWS.get_or_init(|| {
@@ -104,6 +113,7 @@ struct PreKey {
     n_blocks: usize,
     has_messages: bool,
     has_tau: bool,
+    tree_alts: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -115,6 +125,7 @@ struct PostKey {
     has_messages: bool,
     fused_gate: bool,
     expert_dedup: u8,
+    tree_alts: usize,
 }
 
 /// Sampling mode for MTP speculative decode (`Greedy` or exact deterministic Gumbel-Max).
@@ -304,6 +315,7 @@ impl OnlineCal {
 struct PrefetchedDraft {
     toks: Vec<i32>,
     probs: Vec<f32>,
+    alt: Option<(i32, f32)>,
 }
 
 /// Output of `generate_greedy_benchmark` (with MTP cycle and timing statistics).
@@ -372,11 +384,20 @@ pub struct MetalInkling2 {
     last_prefix_reuse: usize,
 }
 
-fn log_tau(stream: &Stream, offset: usize, length: usize, floor: usize, alpha: f32) -> Result<Array> {
+fn log_tau(
+    stream: &Stream,
+    offset: usize,
+    length: usize,
+    floor: usize,
+    alpha: f32,
+    tree_alts: usize,
+) -> Result<Array> {
     let mut vals = Vec::with_capacity(length);
     let fl = floor as f32;
+    let k_main = length.saturating_sub(tree_alts);
     for i in 0..length {
-        let ratio = ((offset + i + 1) as f32 / fl).max(1.0);
+        let depth = if tree_alts > 0 && i >= k_main { 1 } else { i };
+        let ratio = ((offset + depth + 1) as f32 / fl).max(1.0);
         vals.push(1.0 + alpha * ratio.ln());
     }
     Array::from_f32(stream, &[1, length, 1, 1], &vals)
@@ -590,6 +611,7 @@ fn layer_pre_compiled_body(
     tau: Option<&Array>,
     messages: Option<&Array>,
     exact: bool,
+    tree_alts: usize,
 ) -> Result<Vec<Array>> {
     let dtype = h.dtype();
     let (b, length, hidden) = (h.shape()[0], h.shape()[1], h.shape()[2]);
@@ -835,7 +857,7 @@ fn layer_pre_compiled_body(
                     (q, k, v, r, gate, sink)
                 }
             };
-            let (k, xk_win) = kernels.glue.conv_fused(
+            let (k, xk_win) = kernels.glue.conv_fused_tree(
                 &k_raw,
                 k_conv,
                 ks,
@@ -843,8 +865,9 @@ fn layer_pre_compiled_body(
                 None,
                 0,
                 ConvFusedEpilogue::None,
+                tree_alts,
             )?;
-            let (v, xv_win) = kernels.glue.conv_fused(
+            let (v, xv_win) = kernels.glue.conv_fused_tree(
                 &v_raw,
                 v_conv,
                 vs,
@@ -852,6 +875,7 @@ fn layer_pre_compiled_body(
                 None,
                 0,
                 ConvFusedEpilogue::None,
+                tree_alts,
             )?;
             (q, k, v, r, gate, sink, xk_win, xv_win)
         }
@@ -875,7 +899,7 @@ fn layer_pre_compiled_body(
             let k_dyn = kp.slice_axis(2, layer.dkv, kp.shape()[2])?;
             let v_x = vp.slice_axis(2, 0, layer.dkv)?;
             let v_dyn = vp.slice_axis(2, layer.dkv, vp.shape()[2])?;
-            let (k, xk_win) = kernels.glue.conv_fused(
+            let (k, xk_win) = kernels.glue.conv_fused_tree(
                 &k_x,
                 k_static,
                 ks,
@@ -883,8 +907,9 @@ fn layer_pre_compiled_body(
                 Some(&k_dyn),
                 layer.n_kv,
                 ConvFusedEpilogue::None,
+                tree_alts,
             )?;
-            let (v, xv_win) = kernels.glue.conv_fused(
+            let (v, xv_win) = kernels.glue.conv_fused_tree(
                 &v_x,
                 v_static,
                 vs,
@@ -892,6 +917,7 @@ fn layer_pre_compiled_body(
                 Some(&v_dyn),
                 layer.n_kv,
                 ConvFusedEpilogue::None,
+                tree_alts,
             )?;
             (q, k, v, r, gate, sink, xk_win, xv_win)
         }
@@ -958,6 +984,7 @@ fn layer_post_compiled_body(
     lhs13: &Array,
     lhs2: &Array,
     dedup_gpu: u8,
+    tree_alts: usize,
 ) -> Result<Vec<Array>> {
     let dtype = h.dtype();
     let (b, length, hidden) = (h.shape()[0], h.shape()[1], h.shape()[2]);
@@ -976,7 +1003,7 @@ fn layer_post_compiled_body(
     let a = layer.o_proj.apply_exact(&gated, exact, &kernels.gemv)?;
 
     // Fused attn_conv + residual start.
-    let (residual, x2_win) = kernels.glue.conv_fused(
+    let (residual, x2_win) = kernels.glue.conv_fused_tree(
         &a,
         &layer.attn_conv,
         s2,
@@ -987,6 +1014,7 @@ fn layer_post_compiled_body(
             h,
             boundary: layer.is_boundary,
         },
+        tree_alts,
     )?;
     let r_n = residual.fast_rms_norm_unweighted(1e-6)?;
 
@@ -1191,7 +1219,7 @@ fn layer_post_compiled_body(
         .reshape(&[b, length, hidden])?;
 
     // Fused mlp_conv + residual output.
-    let (out_h, x3_win) = kernels.glue.conv_fused(
+    let (out_h, x3_win) = kernels.glue.conv_fused_tree(
         &m,
         &layer.mlp_conv,
         s3,
@@ -1202,6 +1230,7 @@ fn layer_post_compiled_body(
             res: &residual,
             out_dtype: dtype,
         },
+        tree_alts,
     )?;
 
     if !exact && length == 1 {
@@ -1466,6 +1495,7 @@ impl MetalInkling2 {
         bank: Option<(&[Array], &Array)>,
         tau: Option<&Array>,
         exact: bool,
+        tree_alts: usize,
     ) -> Result<Array> {
         let stream = self.stream();
         let length = h.shape()[1];
@@ -1494,6 +1524,7 @@ impl MetalInkling2 {
             n_blocks: blocks.len(),
             has_messages: messages.is_some(),
             has_tau: tau.is_some(),
+            tree_alts,
         };
         let mut pre_inputs = Vec::with_capacity(9 + blocks.len());
         pre_inputs.push(h.clone());
@@ -1534,7 +1565,7 @@ impl MetalInkling2 {
                     let msg_in = if has_msg { Some(&inp[idx]) } else { None };
                     layer_pre_compiled_body(
                         &layer_c, &consts_c, &kernels_c, h_in, blks, &ks_in, &vs_in, tau_in,
-                        msg_in, exact,
+                        msg_in, exact, tree_alts,
                     )
                 })?;
                 map.entry(pre_key).or_insert(c)
@@ -1571,7 +1602,7 @@ impl MetalInkling2 {
                 base + 1
             };
             if n_first >= XATTN_MIN_KEYS {
-                let o = self.kernels.banded.verify_attention_exact(
+                let o = self.kernels.banded.verify_attention_exact_tree(
                     &q,
                     &keys,
                     &values,
@@ -1584,15 +1615,24 @@ impl MetalInkling2 {
                     true,
                     Some(&gate),
                     !layer.sliding,
+                    tree_alts,
                 )?;
                 (o, true)
             } else {
                 let mut outs = Vec::with_capacity(length);
+                let k_main = length.saturating_sub(tree_alts);
                 for t in 0..length {
-                    let s_t = base + t + 1;
                     let qt = q.slice_axis(2, t, t + 1)?;
-                    let kt = keys.slice_axis(2, 0, s_t)?;
-                    let vt = values.slice_axis(2, 0, s_t)?;
+                    let (kt, vt) = if tree_alts > 0 && t >= k_main {
+                        let kp = keys.slice_axis(2, 0, base + 1)?;
+                        let ks = keys.slice_axis(2, base + t, base + t + 1)?;
+                        let vp = values.slice_axis(2, 0, base + 1)?;
+                        let vs = values.slice_axis(2, base + t, base + t + 1)?;
+                        (Array::concat(&[&kp, &ks], 2)?, Array::concat(&[&vp, &vs], 2)?)
+                    } else {
+                        let s_t = base + t + 1;
+                        (keys.slice_axis(2, 0, s_t)?, values.slice_axis(2, 0, s_t)?)
+                    };
                     let rt = rel.slice_axis(1, t, t + 1)?;
                     let st = sink.slice_axis(1, t, t + 1)?;
                     outs.push(self.kernels.banded.decode_attention(
@@ -1623,6 +1663,7 @@ impl MetalInkling2 {
             has_messages: messages.is_some(),
             fused_gate,
             expert_dedup: if exact && length >= slot_m4_min_rows() { self.expert_dedup } else { 0 },
+            tree_alts,
         };
         let mut post_inputs = Vec::with_capacity(10 + blocks.len());
         post_inputs.push(attn_out);
@@ -1673,6 +1714,7 @@ impl MetalInkling2 {
                         &lhs13,
                         &lhs2,
                         dedup_gpu,
+                        tree_alts,
                     )
                 })?;
                 map.entry(post_key).or_insert(c)
@@ -2330,6 +2372,16 @@ impl MetalInkling2 {
         tap_visits: &[usize],
         exact_verify: bool,
     ) -> Result<(Array, Vec<Array>)> {
+        self.forward_backbone_tree(tokens, tap_visits, exact_verify, 0)
+    }
+
+    fn forward_backbone_tree(
+        &mut self,
+        tokens: &Array,
+        tap_visits: &[usize],
+        exact_verify: bool,
+        tree_alts: usize,
+    ) -> Result<(Array, Vec<Array>)> {
         let mut h = self
             .weights
             .embed
@@ -2357,6 +2409,7 @@ impl MetalInkling2 {
                 length,
                 self.config.text_config.log_scaling_n_floor,
                 self.config.text_config.log_scaling_alpha,
+                tree_alts,
             )?)
         } else {
             None
@@ -2409,6 +2462,7 @@ impl MetalInkling2 {
                     bank_ref,
                     layer_tau,
                     true,
+                    tree_alts,
                 )
             } else if use_compiled_decode {
                 self.run_layer_compiled(
@@ -2419,6 +2473,7 @@ impl MetalInkling2 {
                     bank_ref,
                     layer_tau,
                     false,
+                    0,
                 )
             } else {
                 self.run_layer_eager(&layer, &h, &mut blocks, &mut visit_cache, bank_ref, layer_tau)
@@ -2952,8 +3007,8 @@ impl MetalInkling2 {
             .target_layer_ids
             .clone();
 
-        let (toks, probs) = if let Some(pf) = prefetched.take() {
-            (pf.toks, pf.probs)
+        let (toks, probs, alt) = if let Some(pf) = prefetched.take() {
+            (pf.toks, pf.probs, pf.alt)
         } else {
             let tok_probs = {
                 let draft = self.draft.as_ref().unwrap();
@@ -2977,7 +3032,14 @@ impl MetalInkling2 {
                 toks.push(raw[2 * i] as i32);
                 probs.push(f32::from_bits(raw[2 * i + 1]));
             }
-            (toks, probs)
+            let alt = if raw.len() >= (max_k + 1) * 2 {
+                let a_tok = raw[2 * max_k] as i32;
+                let a_prob = f32::from_bits(raw[2 * max_k + 1]);
+                (a_tok >= 0).then_some((a_tok, a_prob))
+            } else {
+                None
+            };
+            (toks, probs, alt)
         };
         let t_draft = mark(self.phase_trace);
         let avail = toks.len().min(max_k);
@@ -2986,7 +3048,20 @@ impl MetalInkling2 {
         } else {
             avail
         };
-        let props = Array::from_i32(&stream, &[k], &toks[..k])?;
+        let use_alt = matches!(sampling, MtpSampling::Greedy)
+            && tree_verify_enabled()
+            && k + 2 <= VERIFY_MAX_ROWS
+            && probs.first().copied().unwrap_or(1.0) < 0.65
+            && alt.is_some_and(|(at, ap)| ap >= 0.22 && at != toks[0]);
+        let (props, tree_alts) = if use_alt {
+            let (alt_tok, _) = alt.unwrap();
+            let mut v = Vec::with_capacity(k + 1);
+            v.extend_from_slice(&toks[..k]);
+            v.push(alt_tok);
+            (Array::from_i32(&stream, &[k + 1], &v)?, 1usize)
+        } else {
+            (Array::from_i32(&stream, &[k], &toks[..k])?, 0usize)
+        };
         self.phase_encode_ms = 0.0;
         let (emit, bonus, cstats, next_pf) = self.verify_proposals_chained(
             t0,
@@ -2994,6 +3069,7 @@ impl MetalInkling2 {
             &anchor_arr,
             props,
             k,
+            tree_alts,
             &tap_ids,
             false,
             chain_next_steps,
@@ -3037,6 +3113,7 @@ impl MetalInkling2 {
             &anchor_arr,
             props,
             k,
+            0,
             &tap_ids,
             true,
             chain_next_steps,
@@ -3056,6 +3133,7 @@ impl MetalInkling2 {
         anchor_arr: &Array,
         props: Array,
         k: usize,
+        tree_alts: usize,
         tap_ids: &[usize],
         copy: bool,
         chain_next_steps: usize,
@@ -3064,8 +3142,10 @@ impl MetalInkling2 {
     ) -> Result<(Vec<u32>, u32, MtpCycleStats, Option<PrefetchedDraft>)> {
         let mark = |on: bool| on.then(Instant::now);
         let stream = self.stream().clone();
-        let verify_in = Array::concat(&[anchor_arr, &props], 0)?.reshape(&[1, k + 1])?;
-        let (hidden, taps) = self.forward_backbone(&verify_in, tap_ids, true)?;
+        let total_drafts = k + tree_alts;
+        let verify_len = total_drafts + 1;
+        let verify_in = Array::concat(&[anchor_arr, &props], 0)?.reshape(&[1, verify_len])?;
+        let (hidden, taps) = self.forward_backbone_tree(&verify_in, tap_ids, true, tree_alts)?;
         let rows = Self::tap_rows(&taps, 0)?;
 
         // Branch A: Random sampling with top_k / top_p nucleus filtering.
@@ -3078,7 +3158,7 @@ impl MetalInkling2 {
         {
             if !sampling.is_gpu_chainable() {
                 let logits = self.logits_from_hidden(&hidden, true)?;
-                let l2 = logits.reshape(&[k + 1, logits.shape()[2]])?;
+                let l2 = logits.reshape(&[verify_len, logits.shape()[2]])?;
                 let t_enc = mark(self.phase_trace);
                 stream.async_eval(&[l2.clone(), props.clone(), rows.clone()])?;
                 let t_build = mark(self.phase_trace);
@@ -3129,7 +3209,7 @@ impl MetalInkling2 {
                     _ => None,
                 };
                 let stats = MtpCycleStats {
-                    k,
+                    k: total_drafts,
                     accepted: a,
                     total_ms: (t_end - t0).as_secs_f64() * 1000.0,
                     screen_fallback: false,
@@ -3149,12 +3229,12 @@ impl MetalInkling2 {
                 if use_screen {
                     let screen = self.weights.verify_screen.as_ref().unwrap();
                     let w_bf16 = self.weights.lm_head.dense_weight().unwrap();
-                    let h2 = hidden.reshape(&[k + 1, hidden.shape()[2]])?;
+                    let h2 = hidden.reshape(&[verify_len, hidden.shape()[2]])?;
                     self.kernels.gemv.screen_argmax(w_bf16, &h2, screen)?
                 } else {
                     let logits = self.logits_from_hidden(&hidden, true)?;
                     logits
-                        .reshape(&[k + 1, logits.shape()[2]])?
+                        .reshape(&[verify_len, logits.shape()[2]])?
                         .argmax(-1)?
                         .cast(MlxDType::I32)?
                 }
@@ -3163,7 +3243,7 @@ impl MetalInkling2 {
                 temperature, seed, ..
             } => {
                 let logits = self.logits_from_hidden(&hidden, true)?;
-                let l2 = logits.reshape(&[k + 1, logits.shape()[2]])?;
+                let l2 = logits.reshape(&[verify_len, logits.shape()[2]])?;
                 self.kernels
                     .gemv
                     .sample_gumbel_gpu(&l2, seed, base_pos, 1.0 / temperature)?
@@ -3184,7 +3264,7 @@ impl MetalInkling2 {
             if fell_back {
                 let logits = self.logits_from_hidden(&hidden, true)?;
                 let full = logits
-                    .reshape(&[k + 1, logits.shape()[2]])?
+                    .reshape(&[verify_len, logits.shape()[2]])?
                     .argmax(-1)?
                     .cast(MlxDType::I32)?;
                 tl = full.to_i32_vec()?;
@@ -3194,17 +3274,34 @@ impl MetalInkling2 {
             while a < k && pl[a] == tl[a] {
                 a += 1;
             }
-            let mut emit = Vec::with_capacity(a + 1);
-            for &tok in &pl[..a] {
-                emit.push(tok as u32);
-            }
-            let bonus = tl[a] as u32;
-            emit.push(bonus);
-            if !self.cache.mtp_partial_rollback(a, k)? {
+            let alt_hit = a == 0 && tree_alts == 1 && tl[0] == pl[k];
+            let (emit, bonus, a) = if alt_hit {
+                let b_tok = tl[k + 1] as u32;
+                (vec![pl[k] as u32, b_tok], b_tok, 1usize)
+            } else {
+                let mut emit = Vec::with_capacity(a + 1);
+                for &tok in &pl[..a] {
+                    emit.push(tok as u32);
+                }
+                let bonus = tl[a] as u32;
+                emit.push(bonus);
+                (emit, bonus, a)
+            };
+            if alt_hit {
+                if !self.cache.mtp_tree_alt_commit(k + 1, total_drafts)? {
+                    return Err(Error::Other("MTP tree alt commit failed".into()));
+                }
+            } else if !self.cache.mtp_partial_rollback(a, total_drafts)? {
                 return Err(Error::Other("MTP verify rollback found no conv windows".into()));
             }
             if let (Some(draft), Some(dstate)) = (&self.draft, &mut self.draft_state) {
-                let kept_rows = rows.slice_axis(1, 0, a + 1)?;
+                let kept_rows = if alt_hit {
+                    let r0 = rows.slice_axis(1, 0, 1)?;
+                    let ra = rows.slice_axis(1, k + 1, k + 2)?;
+                    Array::concat(&[&r0, &ra], 1)?
+                } else {
+                    rows.slice_axis(1, 0, a + 1)?
+                };
                 draft.queue(dstate, kept_rows)?;
             }
             let t_end = Instant::now();
@@ -3237,7 +3334,7 @@ impl MetalInkling2 {
         let need_backup = {
             let ds = self.draft_state.as_ref().unwrap();
             let bs = self.draft.as_ref().unwrap().block_size;
-            ds.pending_len > 0 || (k + 1) > bs
+            tree_alts > 0 || ds.pending_len > 0 || verify_len > bs
         };
         let (old_fed, old_pending_len, backup) = {
             let ds = self.draft_state.as_ref().unwrap();
@@ -3302,18 +3399,29 @@ impl MetalInkling2 {
         while a < k && pl[a] == tl[a] {
             a += 1;
         }
-        let mut emit = Vec::with_capacity(a + 1);
-        for &tok in &pl[..a] {
-            emit.push(tok as u32);
-        }
-        let bonus = tl[a] as u32;
-        emit.push(bonus);
+        let alt_hit = a == 0 && tree_alts == 1 && tl[0] == pl[k];
+        let (emit, bonus, accepted_count) = if alt_hit {
+            let b_tok = tl[k + 1] as u32;
+            (vec![pl[k] as u32, b_tok], b_tok, 1usize)
+        } else {
+            let mut emit = Vec::with_capacity(a + 1);
+            for &tok in &pl[..a] {
+                emit.push(tok as u32);
+            }
+            let bonus = tl[a] as u32;
+            emit.push(bonus);
+            (emit, bonus, a)
+        };
 
-        if !self.cache.mtp_partial_rollback(a, k)? {
+        if alt_hit {
+            if !self.cache.mtp_tree_alt_commit(k + 1, total_drafts)? {
+                return Err(Error::Other("MTP tree alt commit failed".into()));
+            }
+        } else if !self.cache.mtp_partial_rollback(a, total_drafts)? {
             return Err(Error::Other("MTP verify rollback found no conv windows".into()));
         }
 
-        let prefetched = if fell_back {
+        let prefetched = if fell_back || alt_hit {
             let ds = self.draft_state.as_mut().unwrap();
             if let Some((ok, ov, op, opend, ofr)) = backup {
                 ds.keys = ok;
@@ -3324,21 +3432,35 @@ impl MetalInkling2 {
             }
             ds.fed = old_fed;
             ds.pending_len = old_pending_len;
-            let kept_rows = rows.slice_axis(1, 0, a + 1)?;
+            let kept_rows = if alt_hit {
+                let r0 = rows.slice_axis(1, 0, 1)?;
+                let ra = rows.slice_axis(1, k + 1, k + 2)?;
+                Array::concat(&[&r0, &ra], 1)?
+            } else {
+                rows.slice_axis(1, 0, a + 1)?
+            };
             self.draft.as_ref().unwrap().queue(ds, kept_rows)?;
             None
         } else {
             let ds = self.draft_state.as_mut().unwrap();
             ds.fed = old_fed + old_pending_len + a + 1;
-            let n_steps = next_raw.len() / 2;
+            let n_steps = chain_next_steps.min(next_raw.len() / 2);
             let mut toks = Vec::with_capacity(n_steps);
             let mut probs = Vec::with_capacity(n_steps);
             for i in 0..n_steps {
                 toks.push(next_raw[2 * i] as i32);
                 probs.push(f32::from_bits(next_raw[2 * i + 1]));
             }
-            Some(PrefetchedDraft { toks, probs })
+            let alt = if next_raw.len() >= (n_steps + 1) * 2 {
+                let a_tok = next_raw[2 * n_steps] as i32;
+                let a_prob = f32::from_bits(next_raw[2 * n_steps + 1]);
+                (a_tok >= 0).then_some((a_tok, a_prob))
+            } else {
+                None
+            };
+            Some(PrefetchedDraft { toks, probs, alt })
         };
+        let a = accepted_count;
 
         let t_end = Instant::now();
         let phases = match (t_draft, t_build, t_verify) {
@@ -3355,7 +3477,7 @@ impl MetalInkling2 {
             _ => None,
         };
         let stats = MtpCycleStats {
-            k,
+            k: total_drafts,
             accepted: a,
             total_ms: (t_end - t0).as_secs_f64() * 1000.0,
             screen_fallback: fell_back,

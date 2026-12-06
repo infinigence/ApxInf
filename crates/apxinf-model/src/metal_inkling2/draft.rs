@@ -809,7 +809,8 @@ impl DSparkDraft {
             self.propose_backbone(state, anchor, n_steps, target)?;
         let mut rnn = Array::zeros(stream, &[1, self.markov_head.rank], draft_hidden.dtype())?;
         let mut prev = anchor_last;
-        let mut pairs = Vec::with_capacity(n_steps);
+        let mut pairs = Vec::with_capacity(n_steps + 1);
+        let mut alt_pair: Option<Array> = None;
         let h_dim = draft_hidden.shape()[2];
         let v_dim = logits.shape()[2];
         for step in 0..n_steps {
@@ -867,6 +868,14 @@ impl DSparkDraft {
                     s.seed,
                     s.inv_temp,
                 )?
+            } else if step == 0 {
+                gemv.markov_top2_prob(
+                    &base_l,
+                    &delta,
+                    &self.markov_head.fold_bias,
+                    self.markov_head.vocab_bias.as_ref(),
+                    self.markov_head.softcap,
+                )?
             } else {
                 gemv.markov_argmax_prob(
                     &base_l,
@@ -878,7 +887,15 @@ impl DSparkDraft {
             };
             rnn = next_rnn;
             prev = tok_prob.slice(&[0], &[1])?.cast(MlxDType::I32)?;
-            pairs.push(tok_prob);
+            if step == 0 && tok_prob.numel() == 4 {
+                pairs.push(tok_prob.slice(&[0], &[2])?);
+                alt_pair = Some(tok_prob.slice(&[2], &[4])?);
+            } else {
+                pairs.push(tok_prob);
+            }
+        }
+        if let Some(alt) = alt_pair {
+            pairs.push(alt);
         }
         let refs: Vec<&Array> = pairs.iter().collect();
         Array::concat(&refs, 0)
@@ -1183,7 +1200,8 @@ impl DSparkDraft {
 
         let mut rnn = Array::zeros(stream, &[1, self.markov_head.rank], draft_hidden.dtype())?;
         let mut prev = anchor_last;
-        let mut pairs = Vec::with_capacity(n_steps);
+        let mut pairs = Vec::with_capacity(n_steps + 1);
+        let mut alt_pair: Option<Array> = None;
         let h_dim = draft_hidden.shape()[2];
         let v_dim = logits.shape()[2];
         for step in 0..n_steps {
@@ -1247,6 +1265,14 @@ impl DSparkDraft {
                     s.seed,
                     s.inv_temp,
                 )?
+            } else if step == 0 {
+                gemv.markov_top2_prob(
+                    &base_l,
+                    &delta,
+                    &self.markov_head.fold_bias,
+                    self.markov_head.vocab_bias.as_ref(),
+                    self.markov_head.softcap,
+                )?
             } else {
                 gemv.markov_argmax_prob(
                     &base_l,
@@ -1258,7 +1284,15 @@ impl DSparkDraft {
             };
             rnn = next_rnn;
             prev = tok_prob.slice(&[0], &[1])?.cast(MlxDType::I32)?;
-            pairs.push(tok_prob);
+            if step == 0 && tok_prob.numel() == 4 {
+                pairs.push(tok_prob.slice(&[0], &[2])?);
+                alt_pair = Some(tok_prob.slice(&[2], &[4])?);
+            } else {
+                pairs.push(tok_prob);
+            }
+        }
+        if let Some(alt) = alt_pair {
+            pairs.push(alt);
         }
         let refs: Vec<&Array> = pairs.iter().collect();
         Array::concat(&refs, 0)

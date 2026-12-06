@@ -176,10 +176,19 @@ const CONVF_SOURCE: &str = r#"
     const int xr = int(x_strides[1]);
     const int xc = int(x_strides[2]);
     float xv[K];
-    for (int j = 0; j < K; j++) {
-      const int r = ti + j;
-      xv[j] = r == 0 ? s0[ci] : (r == 1 ? s1[ci] : (r == 2 ? s2[ci]
-            : static_cast<float>(x[(r - (K - 1)) * xr + ci * xc])));
+    if (TREE_ALTS > 0 && ti >= L - TREE_ALTS) {
+      // Star-extended tree alt node at depth 1 (parent = anchor row 0):
+      // exact 4-tap causal history is [s1, s2, x[0], x[ti]].
+      xv[0] = s1[ci];
+      xv[1] = s2[ci];
+      xv[2] = static_cast<float>(x[0 * xr + ci * xc]);
+      xv[3] = static_cast<float>(x[ti * xr + ci * xc]);
+    } else {
+      for (int j = 0; j < K; j++) {
+        const int r = ti + j;
+        xv[j] = r == 0 ? s0[ci] : (r == 1 ? s1[ci] : (r == 2 ? s2[ci]
+              : static_cast<float>(x[(r - (K - 1)) * xr + ci * xc])));
+      }
     }
     if (ti == 0) {
       xp[ci] = s0[ci];
@@ -943,6 +952,21 @@ impl LoopGlueKernels {
         heads: usize,
         epilogue: ConvFusedEpilogue<'_>,
     ) -> Result<(Array, Array)> {
+        self.conv_fused_tree(x, w, state, scale, dyn_taps, heads, epilogue, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv_fused_tree(
+        &self,
+        x: &Array,
+        w: &Array,
+        state: &[Array; 3],
+        scale: f32,
+        dyn_taps: Option<&Array>,
+        heads: usize,
+        epilogue: ConvFusedEpilogue<'_>,
+        tree_alts: usize,
+    ) -> Result<(Array, Array)> {
         let (_, length, c) = (x.shape()[0], x.shape()[1], x.shape()[2]);
         let is_dyn = dyn_taps.is_some();
         let k = if is_dyn {
@@ -998,6 +1022,7 @@ impl LoopGlueKernels {
         let mut templates = vec![
             ("C", TemplateArg::Int(c as i32)),
             ("K", TemplateArg::Int(k as i32)),
+            ("TREE_ALTS", TemplateArg::Int(tree_alts as i32)),
             ("TO", TemplateArg::DType(x.dtype())),
         ];
         if let Some(d) = dyn_taps {
