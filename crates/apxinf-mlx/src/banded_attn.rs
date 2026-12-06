@@ -714,6 +714,389 @@ fn xattn_pass1_rows_xr_source() -> String {
         .replace(old_loop, &replacement)
 }
 
+
+fn xattn_pass1_rows_xr_contig_source() -> String {
+    let mut reduce = String::new();
+    let mut cur: Vec<String> = (0..8).map(|t| format!("sc[{t}]")).collect();
+    for lev in 0..3 {
+        let m = 1usize << lev;
+        let h = cur.len() / 2;
+        reduce.push_str(&format!("      const bool xb{lev} = (simd_lid & {m}u) != 0;\n"));
+        let mut next = Vec::with_capacity(h);
+        for u in 0..h {
+            reduce.push_str(&format!(
+                "      const U x{lev}_{u} = (xb{lev} ? {} : {}) + simd_shuffle_xor(xb{lev} ? {} : {}, {m});\n",
+                cur[u + h], cur[u], cur[u], cur[u + h]
+            ));
+            next.push(format!("x{lev}_{u}"));
+        }
+        cur = next;
+    }
+    reduce.push_str(&format!("      U xr = {};\n", cur[0]));
+    for lev in 3..5 {
+        reduce.push_str(&format!("      xr = xr + simd_shuffle_xor(xr, {});\n", 1usize << lev));
+    }
+    for t in 0..8usize {
+        let lane = ((t & 1) << 2) | (t & 2) | ((t >> 2) & 1);
+        reduce.push_str(&format!("      sc[{t}] = simd_shuffle(xr, {lane});\n"));
+    }
+
+    format!(r#"
+    constexpr int BD = 32;
+    constexpr int qk_per_thread = D / BD;
+    constexpr int v_per_thread = D / BD;
+    constexpr int TK = 8;
+    constexpr float LOG2E = 1.44269504089f;
+    constexpr float LN2 = 0.69314718056f;
+    typedef float U;
+
+    const int kv_head_idx = threadgroup_position_in_grid.x;
+    const int r = thread_position_in_threadgroup.y / GQA;
+    const int block_idx = threadgroup_position_in_grid.z;
+    const int g = thread_position_in_threadgroup.y % GQA;
+    const uint simd_lid = thread_index_in_simdgroup;
+    const int h = GQA * kv_head_idx + g;
+    const int s_r = dims[0] + r + 1;
+    const int lo = WINDOW > 0 ? max(0, s_r - WINDOW) : 0;
+    const int N = s_r - lo;
+    const int o_offset = h * L + r;
+
+    // Contiguous chunk partitioning: each block streams sequential 256-byte KV bursts
+    // (100% spatial L1/L2 prefetch efficiency, zero 32 KiB strided jumps, hoisted rel-bias check).
+    const int chunk = (N + BLOCKS - 1) / BLOCKS;
+    const int i_start = min(N, block_idx * chunk);
+    const int i_end = min(N, i_start + chunk);
+
+    const device T* queries = q + h * q_strides[1] + r * q_strides[2] + simd_lid * qk_per_thread;
+    const int k_tok_stride = int(k_strides[2]);
+    const int v_tok_stride = int(v_strides[2]);
+    const device T* keys = k + kv_head_idx * k_strides[1] + (lo + i_start) * k_strides[2]
+        + simd_lid * qk_per_thread;
+    const device T* values = v + kv_head_idx * v_strides[1] + (lo + i_start) * v_strides[2]
+        + simd_lid * v_per_thread;
+    const device T* relp = rel + r * rel_strides[1] + h * rel_strides[2];
+    device T* outp = partials + o_offset * BLOCKS * D + block_idx * D + simd_lid * v_per_thread;
+
+    const U s2 = static_cast<U>(scale[0]) * LOG2E;
+    float4 qv4 = float4(*reinterpret_cast<const device vec<T, 4>*>(queries)) * s2;
+    float4 o4 = float4(0.0f);
+
+    U max_score = Limits<U>::finite_min;
+    U sum_exp_score = 0.0f;
+    if (block_idx == 0) {{
+      max_score = static_cast<U>(sinks[r * sinks_strides[1] + h * sinks_strides[2]]) * LOG2E;
+      sum_exp_score = 1.0f;
+    }}
+
+    const bool has_rel = (i_end > i_start) && ((N - i_end) < R);
+    int i = i_start;
+
+    if (!has_rel) {{
+      // Hot fast path (~99% of tokens at 128K-240K): zero rel-bias branches or loads.
+      for (; i + TK <= i_end; i += TK) {{
+        U sc[TK];
+        for (int t = 0; t < TK; t++) {{
+          const float4 kv4 = float4(*reinterpret_cast<const device vec<T, 4>*>(keys + t * k_tok_stride));
+          sc[t] = dot(qv4, kv4);
+        }}
+{reduce}        U bmax = max_score;
+        for (int t = 0; t < TK; t++) {{
+          bmax = max(bmax, sc[t]);
+        }}
+        U factor = fast::exp2(max_score - bmax);
+        o4 *= factor;
+        sum_exp_score *= factor;
+        max_score = bmax;
+        for (int t = 0; t < TK; t++) {{
+          const float4 vv4 = float4(*reinterpret_cast<const device vec<T, 4>*>(values + t * v_tok_stride));
+          U w = fast::exp2(sc[t] - bmax);
+          sum_exp_score += w;
+          o4 = fma(vv4, float4(w), o4);
+        }}
+        keys += TK * k_tok_stride;
+        values += TK * v_tok_stride;
+      }}
+      for (; i < i_end; i++) {{
+        const float4 kv4 = float4(*reinterpret_cast<const device vec<T, 4>*>(keys));
+        const float4 vv4 = float4(*reinterpret_cast<const device vec<T, 4>*>(values));
+        U score = simd_sum(dot(qv4, kv4));
+        U new_max = max(max_score, score);
+        U factor = fast::exp2(max_score - new_max);
+        U exp_score = fast::exp2(score - new_max);
+        max_score = new_max;
+        sum_exp_score = sum_exp_score * factor + exp_score;
+        o4 = fma(vv4, float4(exp_score), o4 * factor);
+        keys += k_tok_stride;
+        values += v_tok_stride;
+      }}
+    }} else {{
+      for (; i + TK <= i_end; i += TK) {{
+        U sc[TK];
+        for (int t = 0; t < TK; t++) {{
+          const float4 kv4 = float4(*reinterpret_cast<const device vec<T, 4>*>(keys + t * k_tok_stride));
+          sc[t] = dot(qv4, kv4);
+        }}
+{reduce}        U bmax = max_score;
+        for (int t = 0; t < TK; t++) {{
+          int dd = N - 1 - (i + t);
+          if (dd < R) {{
+            sc[t] += static_cast<U>(relp[dd]) * LOG2E;
+          }}
+          bmax = max(bmax, sc[t]);
+        }}
+        U factor = fast::exp2(max_score - bmax);
+        o4 *= factor;
+        sum_exp_score *= factor;
+        max_score = bmax;
+        for (int t = 0; t < TK; t++) {{
+          const float4 vv4 = float4(*reinterpret_cast<const device vec<T, 4>*>(values + t * v_tok_stride));
+          U w = fast::exp2(sc[t] - bmax);
+          sum_exp_score += w;
+          o4 = fma(vv4, float4(w), o4);
+        }}
+        keys += TK * k_tok_stride;
+        values += TK * v_tok_stride;
+      }}
+      for (; i < i_end; i++) {{
+        const float4 kv4 = float4(*reinterpret_cast<const device vec<T, 4>*>(keys));
+        const float4 vv4 = float4(*reinterpret_cast<const device vec<T, 4>*>(values));
+        int dd = N - 1 - i;
+        U score = simd_sum(dot(qv4, kv4));
+        if (dd < R) {{
+          score += static_cast<U>(relp[dd]) * LOG2E;
+        }}
+        U new_max = max(max_score, score);
+        U factor = fast::exp2(max_score - new_max);
+        U exp_score = fast::exp2(score - new_max);
+        max_score = new_max;
+        sum_exp_score = sum_exp_score * factor + exp_score;
+        o4 = fma(vv4, float4(exp_score), o4 * factor);
+        keys += k_tok_stride;
+        values += v_tok_stride;
+      }}
+    }}
+
+    if (simd_lid == 0) {{
+      sums[o_offset * BLOCKS + block_idx] = sum_exp_score;
+      maxs[o_offset * BLOCKS + block_idx] = (max_score == Limits<U>::finite_min) ? max_score : (max_score * LN2);
+    }}
+    *reinterpret_cast<device vec<T, 4>*>(outp) = vec<T, 4>(o4);
+"#, reduce = reduce)
+}
+
+
+fn xattn_pass1_rows_xr_tg_source() -> String {
+    let mut reduce = String::new();
+    let mut cur: Vec<String> = (0..8).map(|t| format!("sc[{t}]")).collect();
+    for lev in 0..3 {
+        let m = 1usize << lev;
+        let h = cur.len() / 2;
+        reduce.push_str(&format!("        const bool xb{lev} = (simd_lid & {m}u) != 0;\n"));
+        let mut next = Vec::with_capacity(h);
+        for u in 0..h {
+            reduce.push_str(&format!(
+                "        const U x{lev}_{u} = (xb{lev} ? {} : {}) + simd_shuffle_xor(xb{lev} ? {} : {}, {m});\n",
+                cur[u + h], cur[u], cur[u], cur[u + h]
+            ));
+            next.push(format!("x{lev}_{u}"));
+        }
+        cur = next;
+    }
+    reduce.push_str(&format!("        U xr = {};\n", cur[0]));
+    for lev in 3..5 {
+        reduce.push_str(&format!("        xr = xr + simd_shuffle_xor(xr, {});\n", 1usize << lev));
+    }
+    for t in 0..8usize {
+        let lane = ((t & 1) << 2) | (t & 2) | ((t >> 2) & 1);
+        reduce.push_str(&format!("        sc[{t}] = simd_shuffle(xr, {lane});\n"));
+    }
+
+    format!(r#"
+    // Cooperative 128-bit uint4 threadgroup-staged 2-pass XATTN (WINDOW == 0, D == 128).
+    // All (GQA * L) simdgroups share ONE coalesced DRAM load per 16 tokens into zero-bank-conflict
+    // threadgroup SRAM, eliminating 18-30x redundant device LSU over-issue.
+    constexpr int BD = 32;
+    constexpr int qk_per_thread = D / BD;
+    constexpr int v_per_thread = D / BD;
+    constexpr int TK_STAGE = 16;
+    constexpr int TK = 8;
+    constexpr float LOG2E = 1.44269504089f;
+    constexpr float LN2 = 0.69314718056f;
+    typedef float U;
+
+    threadgroup uint4 k_smem[2][TK_STAGE * 16]; // 8 KiB ping-pong
+    threadgroup uint4 v_smem[2][TK_STAGE * 16]; // 8 KiB ping-pong
+
+    const int kv_head_idx = threadgroup_position_in_grid.x;
+    const int r = thread_position_in_threadgroup.y / GQA;
+    const int block_idx = threadgroup_position_in_grid.z;
+    const int g = thread_position_in_threadgroup.y % GQA;
+    const uint simd_lid = thread_index_in_simdgroup;
+    const uint tg_tid = thread_position_in_threadgroup.y * 32u + simd_lid;
+    const uint tg_size = threads_per_threadgroup.y * 32u;
+    const int h = GQA * kv_head_idx + g;
+
+    // Uniform prefix N_base across all rows r=0..L-1 guarantees identical barrier trip count.
+    const int N_base = dims[0] + 1;
+    const int N_r = dims[0] + r + 1;
+    const int o_offset = h * L + r;
+
+    const int chunk = (N_base + BLOCKS - 1) / BLOCKS;
+    const int i_start = min(N_base, block_idx * chunk);
+    const int i_end = min(N_base, i_start + chunk);
+    const int loop_end = i_start + ((i_end - i_start) / TK_STAGE) * TK_STAGE;
+
+    const device T* queries = q + h * q_strides[1] + r * q_strides[2] + simd_lid * qk_per_thread;
+    const int k_tok_stride = int(k_strides[2]);
+    const int v_tok_stride = int(v_strides[2]);
+    const device T* k_head = k + kv_head_idx * k_strides[1];
+    const device T* v_head = v + kv_head_idx * v_strides[1];
+    const device T* relp = rel + r * rel_strides[1] + h * rel_strides[2];
+    device T* outp = partials + o_offset * BLOCKS * D + block_idx * D + simd_lid * v_per_thread;
+
+    const U s2 = static_cast<U>(scale[0]) * LOG2E;
+    const float4 qv4 = float4(*reinterpret_cast<const device vec<T, 4>*>(queries)) * s2;
+    float4 o4 = float4(0.0f);
+
+    U max_score = Limits<U>::finite_min;
+    U sum_exp_score = 0.0f;
+    if (block_idx == 0) {{
+      max_score = static_cast<U>(sinks[r * sinks_strides[1] + h * sinks_strides[2]]) * LOG2E;
+      sum_exp_score = 1.0f;
+    }}
+
+    // Uniform across all threads in TG: since r >= 0, dd = N_r - 1 - ii >= N_base - i_end.
+    const bool has_rel = (N_base - i_end) < R;
+    if (!has_rel) {{
+      if (i_start < loop_end) {{
+        int buf = 0;
+        for (uint idx = tg_tid; idx < uint(TK_STAGE * 16); idx += tg_size) {{
+          const uint tok = idx >> 4;
+          const uint col = idx & 15u;
+          const int pos = i_start + int(tok);
+          k_smem[0][idx] = *reinterpret_cast<const device uint4*>(k_head + pos * k_tok_stride + int(col) * 8);
+          v_smem[0][idx] = *reinterpret_cast<const device uint4*>(v_head + pos * v_tok_stride + int(col) * 8);
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int i = i_start; i < loop_end; i += TK_STAGE) {{
+          const int next_i = i + TK_STAGE;
+          const int next_buf = buf ^ 1;
+          if (next_i < loop_end) {{
+            for (uint idx = tg_tid; idx < uint(TK_STAGE * 16); idx += tg_size) {{
+              const uint tok = idx >> 4;
+              const uint col = idx & 15u;
+              const int pos = next_i + int(tok);
+              k_smem[next_buf][idx] = *reinterpret_cast<const device uint4*>(k_head + pos * k_tok_stride + int(col) * 8);
+              v_smem[next_buf][idx] = *reinterpret_cast<const device uint4*>(v_head + pos * v_tok_stride + int(col) * 8);
+            }}
+          }}
+          const threadgroup T* k_smem_t = reinterpret_cast<const threadgroup T*>(k_smem[buf]) + simd_lid * 4;
+          const threadgroup T* v_smem_t = reinterpret_cast<const threadgroup T*>(v_smem[buf]) + simd_lid * 4;
+          for (int sub = 0; sub < TK_STAGE; sub += TK) {{
+            U sc[TK];
+            for (int t = 0; t < TK; t++) {{
+              const float4 kv4 = float4(*reinterpret_cast<const threadgroup vec<T, 4>*>(k_smem_t + (sub + t) * D));
+              sc[t] = dot(qv4, kv4);
+            }}
+{reduce}            U bmax = max_score;
+            for (int t = 0; t < TK; t++) {{
+              bmax = max(bmax, sc[t]);
+            }}
+            U factor = fast::exp2(max_score - bmax);
+            o4 *= factor;
+            sum_exp_score *= factor;
+            max_score = bmax;
+            for (int t = 0; t < TK; t++) {{
+              const float4 vv4 = float4(*reinterpret_cast<const threadgroup vec<T, 4>*>(v_smem_t + (sub + t) * D));
+              U w = fast::exp2(sc[t] - bmax);
+              sum_exp_score += w;
+              o4 = fma(vv4, float4(w), o4);
+            }}
+          }}
+          if (next_i < loop_end) {{
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+          }}
+          buf = next_buf;
+        }}
+      }}
+      for (int i = loop_end; i < i_end; i++) {{
+        const float4 kv4 = float4(*reinterpret_cast<const device vec<T, 4>*>(k_head + i * k_tok_stride + simd_lid * 4));
+        const float4 vv4 = float4(*reinterpret_cast<const device vec<T, 4>*>(v_head + i * v_tok_stride + simd_lid * 4));
+        U score = simd_sum(dot(qv4, kv4));
+        U new_max = max(max_score, score);
+        U factor = fast::exp2(max_score - new_max);
+        U exp_score = fast::exp2(score - new_max);
+        max_score = new_max;
+        sum_exp_score = sum_exp_score * factor + exp_score;
+        o4 = fma(vv4, float4(exp_score), o4 * factor);
+      }}
+    }} else {{
+      const threadgroup T* k_smem_t = reinterpret_cast<const threadgroup T*>(k_smem[0]) + simd_lid * 4;
+      const threadgroup T* v_smem_t = reinterpret_cast<const threadgroup T*>(v_smem[0]) + simd_lid * 4;
+      for (int i = i_start; i < loop_end; i += TK_STAGE) {{
+        for (uint idx = tg_tid; idx < uint(TK_STAGE * 16); idx += tg_size) {{
+          const uint tok = idx >> 4;
+          const uint col = idx & 15u;
+          const int pos = i + int(tok);
+          k_smem[0][idx] = *reinterpret_cast<const device uint4*>(k_head + pos * k_tok_stride + int(col) * 8);
+          v_smem[0][idx] = *reinterpret_cast<const device uint4*>(v_head + pos * v_tok_stride + int(col) * 8);
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int sub = 0; sub < TK_STAGE; sub += TK) {{
+          U sc[TK];
+          for (int t = 0; t < TK; t++) {{
+            const float4 kv4 = float4(*reinterpret_cast<const threadgroup vec<T, 4>*>(k_smem_t + (sub + t) * D));
+            sc[t] = dot(qv4, kv4);
+          }}
+{reduce}          U bmax = max_score;
+          for (int t = 0; t < TK; t++) {{
+            int dd = N_r - 1 - (i + sub + t);
+            if (dd < R) {{
+              sc[t] += static_cast<U>(relp[dd]) * LOG2E;
+            }}
+            bmax = max(bmax, sc[t]);
+          }}
+          U factor = fast::exp2(max_score - bmax);
+          o4 *= factor;
+          sum_exp_score *= factor;
+          max_score = bmax;
+          for (int t = 0; t < TK; t++) {{
+            const float4 vv4 = float4(*reinterpret_cast<const threadgroup vec<T, 4>*>(v_smem_t + (sub + t) * D));
+            U w = fast::exp2(sc[t] - bmax);
+            sum_exp_score += w;
+            o4 = fma(vv4, float4(w), o4);
+          }}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }}
+      const int tail_end = (block_idx == BLOCKS - 1) ? N_r : i_end;
+      for (int i = loop_end; i < tail_end; i++) {{
+        const float4 kv4 = float4(*reinterpret_cast<const device vec<T, 4>*>(k_head + i * k_tok_stride + simd_lid * 4));
+        const float4 vv4 = float4(*reinterpret_cast<const device vec<T, 4>*>(v_head + i * v_tok_stride + simd_lid * 4));
+        int dd = N_r - 1 - i;
+        U score = simd_sum(dot(qv4, kv4));
+        if (dd < R) {{
+          score += static_cast<U>(relp[dd]) * LOG2E;
+        }}
+        U new_max = max(max_score, score);
+        U factor = fast::exp2(max_score - new_max);
+        U exp_score = fast::exp2(score - new_max);
+        max_score = new_max;
+        sum_exp_score = sum_exp_score * factor + exp_score;
+        o4 = fma(vv4, float4(exp_score), o4 * factor);
+      }}
+    }}
+
+    if (simd_lid == 0) {{
+      sums[o_offset * BLOCKS + block_idx] = sum_exp_score;
+      maxs[o_offset * BLOCKS + block_idx] = (max_score == Limits<U>::finite_min) ? max_score : (max_score * LN2);
+    }}
+    *reinterpret_cast<device vec<T, 4>*>(outp) = vec<T, 4>(o4);
+"#, reduce = reduce)
+}
+
 fn xattn_pass2_gate_source() -> String {
     let op_decl = "    device T* op = out + q_offset * D + simd_gid * elem_per_thread;\n";
     let old_write = r#"    if (simd_lid == 0) {
@@ -928,6 +1311,7 @@ pub struct BandedAttnKernels {
     xattn_p1: OnceCell<MetalKernel>,
     xattn_p1_rows: OnceCell<MetalKernel>,
     xattn_p1_rows_xr: OnceCell<MetalKernel>,
+    xattn_p1_rows_xr_tg: OnceCell<MetalKernel>,
     xattn_p2: OnceCell<MetalKernel>,
     xattn_p2_gate: OnceCell<MetalKernel>,
     xr_ok: Cell<Option<bool>>,
@@ -945,6 +1329,7 @@ impl BandedAttnKernels {
             xattn_p1: OnceCell::new(),
             xattn_p1_rows: OnceCell::new(),
             xattn_p1_rows_xr: OnceCell::new(),
+            xattn_p1_rows_xr_tg: OnceCell::new(),
             xattn_p2: OnceCell::new(),
             xattn_p2_gate: OnceCell::new(),
             xr_ok: Cell::new(None),
@@ -1406,12 +1791,37 @@ impl BandedAttnKernels {
         let use_rows_in_tg = rows_in_tg && 32 * gqa * length <= 1024;
         let use_xr = xr && use_rows_in_tg && window == 0 && self.xattn_xr_supported()?;
 
-        let p1 = if use_xr {
-            self.xattn_p1_rows_xr.get_or_init(|| {
-                let src = xattn_pass1_rows_xr_source();
+        let env_mode: Option<u8> = std::env::var("APXINF_INKLING2_XATTN_CONTIG")
+            .ok()
+            .and_then(|v| v.parse::<u8>().ok());
+        let xattn_mode: u8 = if d == 128 {
+            env_mode.unwrap_or_else(|| if base >= 32768 && length >= 3 { 2 } else { 1 })
+        } else {
+            0
+        };
+        let p1 = if use_xr && xattn_mode == 2 {
+            self.xattn_p1_rows_xr_tg.get_or_init(|| {
+                let src = xattn_pass1_rows_xr_tg_source();
                 MetalKernel::new_strided(
                     &self.stream,
-                    "et_inkling2_xattn_pass1_rows_xr",
+                    "apx_inkling2_xattn_pass1_rows_xr_tg",
+                    &["q", "k", "v", "rel", "sinks", "scale", "dims"],
+                    &["partials", "sums", "maxs"],
+                    &src,
+                    "",
+                )
+                .expect("xattn p1_rows_xr_tg kernel creation failed")
+            })
+        } else if use_xr {
+            self.xattn_p1_rows_xr.get_or_init(|| {
+                let (kname, src) = if xattn_mode == 1 {
+                    ("apx_inkling2_xattn_pass1_rows_xr_contig", xattn_pass1_rows_xr_contig_source())
+                } else {
+                    ("et_inkling2_xattn_pass1_rows_xr", xattn_pass1_rows_xr_source())
+                };
+                MetalKernel::new_strided(
+                    &self.stream,
+                    kname,
                     &["q", "k", "v", "rel", "sinks", "scale", "dims"],
                     &["partials", "sums", "maxs"],
                     &src,
