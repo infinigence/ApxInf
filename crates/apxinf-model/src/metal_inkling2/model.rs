@@ -7,7 +7,7 @@
 //! split submit every 4 visits, certified q8/g64 `screen_argmax`), and `LlmTrait`.
 
 use super::{
-    cache::{ConvSlotState, ModelCache, VisitCache},
+    cache::{ConvSlotState, ModelCache, SwaKvSnapshot, VisitCache},
     config::Config,
     draft::{DSparkDraft, DraftSampling, DraftState},
     ngram::ngram_copy_proposal,
@@ -354,6 +354,9 @@ pub struct MetalInkling2 {
     /// Exact short-conv state checkpoints captured at prefill boundaries so
     /// prefix-cache reuse restores both KV and all 48x4 recurrent conv states.
     conv_checkpoints: Vec<(usize, Vec<[ConvSlotState; 4]>)>,
+    /// Optional SWA KV tail snapshot at the final prompt boundary so prefix reuse
+    /// remains 100% exact even when >3K decoded tokens compact live SWA ring buffers.
+    prompt_swa_snapshot: Option<(usize, SwaKvSnapshot)>,
     /// Total tokens ever prefilled into the current cache (including decode).
     cache_generation: usize,
     /// Tokens served from the KV prefix cache in the most recent prefill.
@@ -1253,9 +1256,17 @@ impl MetalInkling2 {
         });
 
         let schedule = config.layer_schedule();
+        let swa_ring = std::env::var("APXINF_INKLING2_SWA_RING")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
         let n_kv_per_layer: Vec<usize> = weights.layers.iter().map(|l| l.n_kv).collect();
         let head_dim_per_layer: Vec<usize> = weights.layers.iter().map(|l| l.head_dim).collect();
-        let cache = ModelCache::new(&schedule, &n_kv_per_layer, &head_dim_per_layer);
+        let window_per_layer: Vec<usize> = weights
+            .layers
+            .iter()
+            .map(|l| if swa_ring { l.window } else { 0 })
+            .collect();
+        let cache = ModelCache::new(&schedule, &n_kv_per_layer, &head_dim_per_layer, &window_per_layer);
         let core_start = config.text_config.loop_config.as_ref().map(|lc| lc.core_start);
 
         let draft = DSparkDraft::load_if_present(&stream, dir, &config, &weights)?;
@@ -1381,6 +1392,7 @@ impl MetalInkling2 {
             cached_prompt_tokens: Vec::new(),
             cached_kv_valid: 0,
             conv_checkpoints: Vec::new(),
+            prompt_swa_snapshot: None,
             cache_generation: 0,
             last_prefix_reuse: 0,
         };
@@ -2370,7 +2382,7 @@ impl MetalInkling2 {
             // Borrow cache slot without conflicting with `&self` compiled caches.
             let mut visit_cache = std::mem::replace(
                 &mut self.cache.visits[visit],
-                VisitCache::new(layer.n_kv, layer.head_dim),
+                VisitCache::new(layer.n_kv, layer.head_dim, 0),
             );
             let layer_tau = if layer.log_floor.is_some() {
                 step_tau.as_ref()
@@ -3840,6 +3852,7 @@ impl MetalInkling2 {
         self.cached_prompt_tokens.clear();
         self.cached_kv_valid = 0;
         self.conv_checkpoints.clear();
+        self.prompt_swa_snapshot = None;
     }
 
     /// Prefix reuse is opt-in (`APXINF_INKLING2_PREFIX_CACHE=1`). Checkpoints
@@ -3898,10 +3911,17 @@ impl MetalInkling2 {
         if prefix < 4 {
             return None;
         }
-        // Only snap to an exact checkpoint position <= prefix so short-conv state is bit-exact.
-        self.conv_checkpoints
-            .iter()
-            .rposition(|(pos, _)| *pos <= prefix && *pos >= 4)
+        // Only snap to an exact checkpoint position <= prefix whose SWA KV window is
+        // either still live in the ring buffer or backed by `prompt_swa_snapshot`.
+        self.conv_checkpoints.iter().rposition(|(pos, _)| {
+            *pos <= prefix
+                && *pos >= 4
+                && (self.cache.can_trim_to(*pos)
+                    || self
+                        .prompt_swa_snapshot
+                        .as_ref()
+                        .is_some_and(|(p, _)| *p == *pos))
+        })
     }
 }
 
@@ -4222,6 +4242,14 @@ impl LlmTrait for MetalInkling2 {
                 let cp = &self.conv_checkpoints[cp_idx];
                 (cp.0, cp.1.clone())
             };
+            if !self.cache.can_trim_to(cp_pos) {
+                if let Some((p, snap)) = &self.prompt_swa_snapshot {
+                    if *p == cp_pos {
+                        let snap = snap.clone();
+                        self.cache.restore_swa_kv(&stream, &snap)?;
+                    }
+                }
+            }
             self.cache.trim_to(cp_pos);
             self.cache.restore_conv(&cp_conv);
             self.conv_checkpoints.truncate(cp_idx + 1);
@@ -4235,6 +4263,7 @@ impl LlmTrait for MetalInkling2 {
                 self.cache.reset();
             }
             self.conv_checkpoints.clear();
+        self.prompt_swa_snapshot = None;
             0
         };
         self.last_prefix_reuse = reuse;
@@ -4311,6 +4340,7 @@ impl LlmTrait for MetalInkling2 {
             let state = self.cache.state_arrays();
             stream.eval(&state)?;
             self.record_conv_checkpoint(n_prompt);
+            self.prompt_swa_snapshot = Some((n_prompt, self.cache.snapshot_swa_kv()?));
         }
         if decode_trace_enabled() {
             let ring_slots = self.draft.as_ref().map_or(0, |d| d.ring_slots);
