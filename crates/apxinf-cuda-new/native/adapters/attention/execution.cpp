@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 #if defined(APXINF_ATTENTION_FA2)
 namespace apxinf::cuda_new::cutlass_ops {
@@ -19,6 +20,13 @@ int fa2_bf16_causal_head_major(
     int key_capacity, int query_heads, int kv_heads, int head_dim,
     float softmax_scale, cudaStream_t stream);
 }
+#endif
+
+#if defined(APXINF_SEGMENTED_ATTENTION_SM110)
+extern "C" int apxinf_attention_d128_causal_head_major_sm110(
+    const void* q, const void* k_cache, const void* v_cache, void* output,
+    int query_tokens, int key_tokens, int key_capacity, int query_heads,
+    int kv_heads, float scale, cudaStream_t stream);
 #endif
 
 namespace {
@@ -670,6 +678,35 @@ extern "C" apxinf_status_t apxinf_prefill_head_major_attention(
       throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
                     "head-major FA2 prefill LSE buffer too small");
     }
+#if defined(APXINF_SEGMENTED_ATTENTION_SM110)
+    // Thor (SM110): full causal d128 prefill runs the CUTLASS SM100 FMHA,
+    // reading the same head-major cache through TMA strides. Other devices in
+    // a multi-arch build, partial prefills (query_tokens < key_tokens) and
+    // other head sizes keep the FA2 path below. APXINF_PREFILL_FMHA_SM110=0
+    // forces FA2 for A/B.
+    const char* fmha_env = std::getenv("APXINF_PREFILL_FMHA_SM110");
+    if (runtime->compute_major == 11 && runtime->compute_minor == 0 &&
+        head_dim == 128 && query_tokens == key_tokens &&
+        !(fmha_env != nullptr && fmha_env[0] == '0')) {
+      apxinf::attention::check_cuda(cudaSetDevice(runtime->device));
+      const int rc = apxinf_attention_d128_causal_head_major_sm110(
+          query, key_cache, value_cache, output,
+          static_cast<int>(query_tokens), static_cast<int>(key_tokens),
+          static_cast<int>(key_capacity), static_cast<int>(query_heads),
+          static_cast<int>(kv_heads), scale,
+          static_cast<cudaStream_t>(stream));
+      if (rc == 0) {
+        apxinf::attention::check_cuda(cudaGetLastError());
+        return;
+      }
+      if (rc != -1) {
+        throw Failure(APXINF_STATUS_PROVIDER_ERROR,
+                      "SM110 d128 head-major FMHA failed with status " +
+                          std::to_string(rc));
+      }
+      // rc == -1: CUTLASS rejected the geometry; FA2 below covers it.
+    }
+#endif
 #if defined(APXINF_ATTENTION_FA2)
     apxinf::attention::check_cuda(cudaSetDevice(runtime->device));
     apxinf::attention::check_cuda(static_cast<cudaError_t>(
