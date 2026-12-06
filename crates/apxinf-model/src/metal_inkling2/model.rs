@@ -1306,7 +1306,16 @@ impl MetalInkling2 {
             .iter()
             .map(|l| if swa_ring { l.window } else { 0 })
             .collect();
-        let cache = ModelCache::new(&schedule, &n_kv_per_layer, &head_dim_per_layer, &window_per_layer);
+        let quant_global_q8 = std::env::var("APXINF_INKLING2_KV_QUANT")
+            .map(|v| v.eq_ignore_ascii_case("q8") || v == "8")
+            .unwrap_or(false);
+        let cache = ModelCache::new_with_quant(
+            &schedule,
+            &n_kv_per_layer,
+            &head_dim_per_layer,
+            &window_per_layer,
+            quant_global_q8,
+        );
         let core_start = config.text_config.loop_config.as_ref().map(|lc| lc.core_start);
 
         let draft = DSparkDraft::load_if_present(&stream, dir, &config, &weights)?;
@@ -1582,8 +1591,65 @@ impl MetalInkling2 {
         let h_n = pre_outs[6].clone();
 
         // 2. Eager KV cache in-place publish (donation-safe, outside `Compiled`) + attention.
-        let (keys, values) = visit_cache.kv.update_and_fetch(&k, &v)?;
-        let (attn_out, fused_gate) = if !exact && length == 1 {
+        let (attn_out, fused_gate) = if visit_cache.kv.quant_q8 {
+            let (kq, ks) = self.kernels.banded.kv_quantize_q8(&k)?;
+            let (vq, vs) = self.kernels.banded.kv_quantize_q8(&v)?;
+            let (keys_q8, k_sc, vals_q8, v_sc) =
+                visit_cache.kv.update_and_fetch_q8(&kq, &ks, &vq, &vs)?;
+            let base = keys_q8.shape()[2] - length;
+            let n_first = base + 1;
+            if exact && n_first >= XATTN_MIN_KEYS && 32 * (layer.n_heads / layer.n_kv) * length <= 1024 {
+                let o = self.kernels.banded.verify_attention_exact_q8(
+                    &q,
+                    &keys_q8,
+                    &k_sc,
+                    &vals_q8,
+                    &v_sc,
+                    &rel,
+                    &sink,
+                    layer.attn_scale,
+                    base,
+                    XATTN_BLOCKS,
+                    Some(&gate),
+                    tree_alts,
+                )?;
+                (o, true)
+            } else {
+                let keys = self.kernels.banded.kv_dequantize_q8(&keys_q8, &k_sc, q.dtype())?;
+                let values = self.kernels.banded.kv_dequantize_q8(&vals_q8, &v_sc, q.dtype())?;
+                if !exact && length == 1 {
+                    let o = self.kernels.banded.decode_attention(
+                        &q, &keys, &values, &rel, &sink, layer.attn_scale, layer.window,
+                    )?;
+                    (o, false)
+                } else {
+                    let mut outs = Vec::with_capacity(length);
+                    let k_main = length.saturating_sub(tree_alts);
+                    for t in 0..length {
+                        let qt = q.slice_axis(2, t, t + 1)?;
+                        let (kt, vt) = if tree_alts > 0 && t >= k_main {
+                            let kp = keys.slice_axis(2, 0, base + 1)?;
+                            let ks = keys.slice_axis(2, base + t, base + t + 1)?;
+                            let vp = values.slice_axis(2, 0, base + 1)?;
+                            let vs = values.slice_axis(2, base + t, base + t + 1)?;
+                            (Array::concat(&[&kp, &ks], 2)?, Array::concat(&[&vp, &vs], 2)?)
+                        } else {
+                            let s_t = base + t + 1;
+                            (keys.slice_axis(2, 0, s_t)?, values.slice_axis(2, 0, s_t)?)
+                        };
+                        let rt = rel.slice_axis(1, t, t + 1)?;
+                        let st = sink.slice_axis(1, t, t + 1)?;
+                        outs.push(self.kernels.banded.decode_attention(
+                            &qt, &kt, &vt, &rt, &st, layer.attn_scale, layer.window,
+                        )?);
+                    }
+                    let refs: Vec<&Array> = outs.iter().collect();
+                    (Array::concat(&refs, 2)?, false)
+                }
+            }
+        } else {
+            let (keys, values) = visit_cache.kv.update_and_fetch(&k, &v)?;
+            if !exact && length == 1 {
             let o = self.kernels.banded.decode_attention(
                 &q,
                 &keys,
@@ -1647,6 +1713,7 @@ impl MetalInkling2 {
                 }
                 let refs: Vec<&Array> = outs.iter().collect();
                 (Array::concat(&refs, 2)?, false)
+            }
             }
         };
 
@@ -2148,9 +2215,21 @@ impl MetalInkling2 {
         };
         let rel = r_c.matmul(&layer.rel_proj.cast(r_c.dtype())?)?;
 
-        let (keys, values) = visit_cache
-            .kv
-            .update_and_fetch(&k_c.transpose(&[0, 2, 1, 3])?, &v_n.transpose(&[0, 2, 1, 3])?)?;
+        let (keys, values) = if visit_cache.kv.quant_q8 {
+            let kt = k_c.transpose(&[0, 2, 1, 3])?;
+            let vt = v_n.transpose(&[0, 2, 1, 3])?;
+            let (kq, ks) = self.kernels.banded.kv_quantize_q8(&kt)?;
+            let (vq, vs) = self.kernels.banded.kv_quantize_q8(&vt)?;
+            let (keys_q8, k_sc, vals_q8, v_sc) =
+                visit_cache.kv.update_and_fetch_q8(&kq, &ks, &vq, &vs)?;
+            let dk = self.kernels.banded.kv_dequantize_q8(&keys_q8, &k_sc, kt.dtype())?;
+            let dv = self.kernels.banded.kv_dequantize_q8(&vals_q8, &v_sc, vt.dtype())?;
+            (dk, dv)
+        } else {
+            visit_cache
+                .kv
+                .update_and_fetch(&k_c.transpose(&[0, 2, 1, 3])?, &v_n.transpose(&[0, 2, 1, 3])?)?
+        };
         let attn_out = self.kernels.banded.banded_sink_attention(
             &q_c.transpose(&[0, 2, 1, 3])?,
             &keys,

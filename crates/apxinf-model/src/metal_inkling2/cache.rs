@@ -32,6 +32,9 @@ pub struct SwaKvSnapshot {
 pub struct KvVisitCache {
     pub keys: Option<Array>,
     pub values: Option<Array>,
+    /// Optional per-(head, token) F16 scales `[1, n_kv, cap]` when `quant_q8 == true`.
+    pub k_scales: Option<Array>,
+    pub v_scales: Option<Array>,
     /// Logical token count appended so far (matches total sequence position).
     pub offset: usize,
     /// Logical token index of slot 0 inside `keys`/`values` (always 0 for global visits).
@@ -44,13 +47,21 @@ pub struct KvVisitCache {
     pub head_dim: usize,
     /// Sliding window size (`0` = global full-context visit, `>0` = bounded SWA visit).
     pub window: usize,
+    /// True when this global visit stores symmetric INT8 (`U8` bit-pattern) KV + F16 scales.
+    pub quant_q8: bool,
 }
 
 impl KvVisitCache {
     pub fn new(n_kv: usize, head_dim: usize, window: usize) -> Self {
+        Self::new_with_quant(n_kv, head_dim, window, false)
+    }
+
+    pub fn new_with_quant(n_kv: usize, head_dim: usize, window: usize, quant_q8: bool) -> Self {
         Self {
             keys: None,
             values: None,
+            k_scales: None,
+            v_scales: None,
             offset: 0,
             base_pos: 0,
             buf_len: 0,
@@ -58,12 +69,15 @@ impl KvVisitCache {
             n_kv,
             head_dim,
             window,
+            quant_q8: quant_q8 && window == 0,
         }
     }
 
     pub fn reset(&mut self) {
         self.keys = None;
         self.values = None;
+        self.k_scales = None;
+        self.v_scales = None;
         self.offset = 0;
         self.base_pos = 0;
         self.buf_len = 0;
@@ -87,9 +101,14 @@ impl KvVisitCache {
         if self.keys.is_some() && self.capacity >= want {
             return Ok(());
         }
+        let kv_dt = if self.quant_q8 { MlxDType::U8 } else { dtype };
         if self.buf_len == 0 {
-            self.keys = Some(Array::zeros(stream, &[1, self.n_kv, want, self.head_dim], dtype)?);
-            self.values = Some(Array::zeros(stream, &[1, self.n_kv, want, self.head_dim], dtype)?);
+            self.keys = Some(Array::zeros(stream, &[1, self.n_kv, want, self.head_dim], kv_dt)?);
+            self.values = Some(Array::zeros(stream, &[1, self.n_kv, want, self.head_dim], kv_dt)?);
+            if self.quant_q8 {
+                self.k_scales = Some(Array::zeros(stream, &[1, self.n_kv, want], MlxDType::F16)?);
+                self.v_scales = Some(Array::zeros(stream, &[1, self.n_kv, want], MlxDType::F16)?);
+            }
             self.capacity = want;
             return Ok(());
         }
@@ -97,8 +116,9 @@ impl KvVisitCache {
     }
 
     fn grow_to(&mut self, stream: &Stream, want: usize, dtype: MlxDType) -> Result<()> {
-        let new_k = Array::zeros(stream, &[1, self.n_kv, want, self.head_dim], dtype)?;
-        let new_v = Array::zeros(stream, &[1, self.n_kv, want, self.head_dim], dtype)?;
+        let kv_dt = if self.quant_q8 { MlxDType::U8 } else { dtype };
+        let new_k = Array::zeros(stream, &[1, self.n_kv, want, self.head_dim], kv_dt)?;
+        let new_v = Array::zeros(stream, &[1, self.n_kv, want, self.head_dim], kv_dt)?;
         if let (Some(old_k), Some(old_v)) = (&self.keys, &self.values) {
             if self.buf_len > 0 {
                 let prev_k = old_k.slice_axis(2, 0, self.buf_len)?;
@@ -121,8 +141,65 @@ impl KvVisitCache {
             self.keys = Some(new_k);
             self.values = Some(new_v);
         }
+        if self.quant_q8 {
+            let new_ks = Array::zeros(stream, &[1, self.n_kv, want], MlxDType::F16)?;
+            let new_vs = Array::zeros(stream, &[1, self.n_kv, want], MlxDType::F16)?;
+            if let (Some(oks), Some(ovs)) = (&self.k_scales, &self.v_scales) {
+                if self.buf_len > 0 {
+                    let pks = oks.slice_axis(2, 0, self.buf_len)?;
+                    let pvs = ovs.slice_axis(2, 0, self.buf_len)?;
+                    self.k_scales = Some(new_ks.slice_update_static(&pks, &[0, 0, 0], &[1, self.n_kv, self.buf_len])?);
+                    self.v_scales = Some(new_vs.slice_update_static(&pvs, &[0, 0, 0], &[1, self.n_kv, self.buf_len])?);
+                } else {
+                    self.k_scales = Some(new_ks);
+                    self.v_scales = Some(new_vs);
+                }
+            } else {
+                self.k_scales = Some(new_ks);
+                self.v_scales = Some(new_vs);
+            }
+        }
         self.capacity = want;
         Ok(())
+    }
+
+    /// Append quantized Q8 `k_q8/v_q8` (`[1, n_kv, L, D]` U8) + `k_sc/v_sc` (`[1, n_kv, L]` F16)
+    /// and return views up to `buf_len`.
+    pub fn update_and_fetch_q8(
+        &mut self,
+        k_q8: &Array,
+        k_sc: &Array,
+        v_q8: &Array,
+        v_sc: &Array,
+    ) -> Result<(Array, Array, Array, Array)> {
+        let n_kv = k_q8.shape()[1];
+        let length = k_q8.shape()[2];
+        let d = k_q8.shape()[3];
+        let next_buf = self.buf_len + length;
+        if self.keys.is_none() || next_buf > self.capacity {
+            let want = next_buf.div_ceil(KV_STEP) * KV_STEP;
+            self.grow_to(k_q8.stream(), want, MlxDType::U8)?;
+        }
+        let prev_buf = self.buf_len;
+        let keys_buf = self.keys.take().unwrap();
+        let vals_buf = self.values.take().unwrap();
+        let ks_buf = self.k_scales.take().unwrap();
+        let vs_buf = self.v_scales.take().unwrap();
+        let keys_buf = keys_buf.slice_update_static(k_q8, &[0, 0, prev_buf, 0], &[1, n_kv, next_buf, d])?;
+        let vals_buf = vals_buf.slice_update_static(v_q8, &[0, 0, prev_buf, 0], &[1, n_kv, next_buf, d])?;
+        let ks_buf = ks_buf.slice_update_static(k_sc, &[0, 0, prev_buf], &[1, n_kv, next_buf])?;
+        let vs_buf = vs_buf.slice_update_static(v_sc, &[0, 0, prev_buf], &[1, n_kv, next_buf])?;
+        let k_view = keys_buf.slice_axis(2, 0, next_buf)?;
+        let v_view = vals_buf.slice_axis(2, 0, next_buf)?;
+        let ks_view = ks_buf.slice_axis(2, 0, next_buf)?;
+        let vs_view = vs_buf.slice_axis(2, 0, next_buf)?;
+        self.keys = Some(keys_buf);
+        self.values = Some(vals_buf);
+        self.k_scales = Some(ks_buf);
+        self.v_scales = Some(vs_buf);
+        self.buf_len = next_buf;
+        self.offset += length;
+        Ok((k_view, ks_view, v_view, vs_view))
     }
 
     /// Append `k`, `v` (`[1, n_kv, L, D]`) in place and return views `[1, n_kv, buf_len, D]`.
@@ -335,8 +412,12 @@ pub struct VisitCache {
 
 impl VisitCache {
     pub fn new(n_kv: usize, head_dim: usize, window: usize) -> Self {
+        Self::new_with_quant(n_kv, head_dim, window, false)
+    }
+
+    pub fn new_with_quant(n_kv: usize, head_dim: usize, window: usize, quant_q8: bool) -> Self {
         Self {
-            kv: KvVisitCache::new(n_kv, head_dim, window),
+            kv: KvVisitCache::new_with_quant(n_kv, head_dim, window, quant_q8),
             conv: [
                 ConvSlotState::Empty,
                 ConvSlotState::Empty,
@@ -371,13 +452,24 @@ impl ModelCache {
         head_dim_per_layer: &[usize],
         window_per_layer: &[usize],
     ) -> Self {
+        Self::new_with_quant(schedule, n_kv_per_layer, head_dim_per_layer, window_per_layer, false)
+    }
+
+    pub fn new_with_quant(
+        schedule: &[(usize, usize)],
+        n_kv_per_layer: &[usize],
+        head_dim_per_layer: &[usize],
+        window_per_layer: &[usize],
+        quant_global_q8: bool,
+    ) -> Self {
         let visits = schedule
             .iter()
             .map(|&(layer_idx, _)| {
-                VisitCache::new(
+                VisitCache::new_with_quant(
                     n_kv_per_layer[layer_idx],
                     head_dim_per_layer[layer_idx],
                     window_per_layer[layer_idx],
+                    quant_global_q8,
                 )
             })
             .collect();
@@ -479,6 +571,12 @@ impl ModelCache {
                 if let Some(val) = &v.kv.values {
                     to_eval.push(val.clone());
                 }
+                if let Some(ks) = &v.kv.k_scales {
+                    to_eval.push(ks.clone());
+                }
+                if let Some(vs) = &v.kv.v_scales {
+                    to_eval.push(vs.clone());
+                }
             }
         }
         if !to_eval.is_empty() {
@@ -496,6 +594,12 @@ impl ModelCache {
             }
             if let Some(val) = &v.kv.values {
                 out.push(val.clone());
+            }
+            if let Some(ks) = &v.kv.k_scales {
+                out.push(ks.clone());
+            }
+            if let Some(vs) = &v.kv.v_scales {
+                out.push(vs.clone());
             }
             for slot in &v.conv {
                 slot.push_eval_arrays(&mut out);
@@ -566,6 +670,14 @@ impl ModelCache {
                     &[0, 0, dst_idx, 0],
                     &[1, n_kv, dst_idx + 1, d],
                 )?);
+                if v.kv.quant_q8 {
+                    let ks_buf = v.kv.k_scales.take().unwrap();
+                    let vs_buf = v.kv.v_scales.take().unwrap();
+                    let alt_ks = ks_buf.slice_axis(2, src_idx, src_idx + 1)?;
+                    let alt_vs = vs_buf.slice_axis(2, src_idx, src_idx + 1)?;
+                    v.kv.k_scales = Some(ks_buf.slice_update_static(&alt_ks, &[0, 0, dst_idx], &[1, n_kv, dst_idx + 1])?);
+                    v.kv.v_scales = Some(vs_buf.slice_update_static(&alt_vs, &[0, 0, dst_idx], &[1, n_kv, dst_idx + 1])?);
+                }
             }
             if v.kv.trim(trim_after) != trim_after {
                 return Ok(false);
