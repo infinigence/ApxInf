@@ -114,6 +114,7 @@ struct PreKey {
     has_messages: bool,
     has_tau: bool,
     tree_alts: usize,
+    batch_ind: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -126,6 +127,7 @@ struct PostKey {
     fused_gate: bool,
     expert_dedup: u8,
     tree_alts: usize,
+    batch_ind: bool,
 }
 
 /// Sampling mode for MTP speculative decode (`Greedy` or exact deterministic Gumbel-Max).
@@ -612,6 +614,7 @@ fn layer_pre_compiled_body(
     messages: Option<&Array>,
     exact: bool,
     tree_alts: usize,
+    batch_ind: bool,
 ) -> Result<Vec<Array>> {
     let dtype = h.dtype();
     let (b, length, hidden) = (h.shape()[0], h.shape()[1], h.shape()[2]);
@@ -857,7 +860,7 @@ fn layer_pre_compiled_body(
                     (q, k, v, r, gate, sink)
                 }
             };
-            let (k, xk_win) = kernels.glue.conv_fused_tree(
+            let (k, xk_win) = kernels.glue.conv_fused_ex(
                 &k_raw,
                 k_conv,
                 ks,
@@ -866,8 +869,9 @@ fn layer_pre_compiled_body(
                 0,
                 ConvFusedEpilogue::None,
                 tree_alts,
+                batch_ind,
             )?;
-            let (v, xv_win) = kernels.glue.conv_fused_tree(
+            let (v, xv_win) = kernels.glue.conv_fused_ex(
                 &v_raw,
                 v_conv,
                 vs,
@@ -876,6 +880,7 @@ fn layer_pre_compiled_body(
                 0,
                 ConvFusedEpilogue::None,
                 tree_alts,
+                batch_ind,
             )?;
             (q, k, v, r, gate, sink, xk_win, xv_win)
         }
@@ -899,7 +904,7 @@ fn layer_pre_compiled_body(
             let k_dyn = kp.slice_axis(2, layer.dkv, kp.shape()[2])?;
             let v_x = vp.slice_axis(2, 0, layer.dkv)?;
             let v_dyn = vp.slice_axis(2, layer.dkv, vp.shape()[2])?;
-            let (k, xk_win) = kernels.glue.conv_fused_tree(
+            let (k, xk_win) = kernels.glue.conv_fused_ex(
                 &k_x,
                 k_static,
                 ks,
@@ -908,8 +913,9 @@ fn layer_pre_compiled_body(
                 layer.n_kv,
                 ConvFusedEpilogue::None,
                 tree_alts,
+                batch_ind,
             )?;
-            let (v, xv_win) = kernels.glue.conv_fused_tree(
+            let (v, xv_win) = kernels.glue.conv_fused_ex(
                 &v_x,
                 v_static,
                 vs,
@@ -918,6 +924,7 @@ fn layer_pre_compiled_body(
                 layer.n_kv,
                 ConvFusedEpilogue::None,
                 tree_alts,
+                batch_ind,
             )?;
             (q, k, v, r, gate, sink, xk_win, xv_win)
         }
@@ -985,6 +992,7 @@ fn layer_post_compiled_body(
     lhs2: &Array,
     dedup_gpu: u8,
     tree_alts: usize,
+    batch_ind: bool,
 ) -> Result<Vec<Array>> {
     let dtype = h.dtype();
     let (b, length, hidden) = (h.shape()[0], h.shape()[1], h.shape()[2]);
@@ -1003,7 +1011,7 @@ fn layer_post_compiled_body(
     let a = layer.o_proj.apply_exact(&gated, exact, &kernels.gemv)?;
 
     // Fused attn_conv + residual start.
-    let (residual, x2_win) = kernels.glue.conv_fused_tree(
+    let (residual, x2_win) = kernels.glue.conv_fused_ex(
         &a,
         &layer.attn_conv,
         s2,
@@ -1015,6 +1023,7 @@ fn layer_post_compiled_body(
             boundary: layer.is_boundary,
         },
         tree_alts,
+        batch_ind,
     )?;
     let r_n = residual.fast_rms_norm_unweighted(1e-6)?;
 
@@ -1219,7 +1228,7 @@ fn layer_post_compiled_body(
         .reshape(&[b, length, hidden])?;
 
     // Fused mlp_conv + residual output.
-    let (out_h, x3_win) = kernels.glue.conv_fused_tree(
+    let (out_h, x3_win) = kernels.glue.conv_fused_ex(
         &m,
         &layer.mlp_conv,
         s3,
@@ -1231,6 +1240,7 @@ fn layer_post_compiled_body(
             out_dtype: dtype,
         },
         tree_alts,
+        batch_ind,
     )?;
 
     if !exact && length == 1 {
@@ -1534,6 +1544,7 @@ impl MetalInkling2 {
             has_messages: messages.is_some(),
             has_tau: tau.is_some(),
             tree_alts,
+            batch_ind: false,
         };
         let mut pre_inputs = Vec::with_capacity(9 + blocks.len());
         pre_inputs.push(h.clone());
@@ -1574,7 +1585,7 @@ impl MetalInkling2 {
                     let msg_in = if has_msg { Some(&inp[idx]) } else { None };
                     layer_pre_compiled_body(
                         &layer_c, &consts_c, &kernels_c, h_in, blks, &ks_in, &vs_in, tau_in,
-                        msg_in, exact, tree_alts,
+                        msg_in, exact, tree_alts, false,
                     )
                 })?;
                 map.entry(pre_key).or_insert(c)
@@ -1731,6 +1742,7 @@ impl MetalInkling2 {
             fused_gate,
             expert_dedup: if exact && length >= slot_m4_min_rows() { self.expert_dedup } else { 0 },
             tree_alts,
+            batch_ind: false,
         };
         let mut post_inputs = Vec::with_capacity(10 + blocks.len());
         post_inputs.push(attn_out);
@@ -1782,6 +1794,7 @@ impl MetalInkling2 {
                         &lhs2,
                         dedup_gpu,
                         tree_alts,
+                        false,
                     )
                 })?;
                 map.entry(post_key).or_insert(c)
@@ -4716,5 +4729,466 @@ impl LlmTrait for MetalInkling2 {
         Ok(Box::new(SyncTokenSequence::new(
             self, first, sampler, prompt_end,
         )))
+    }
+}
+
+
+/// Independent per-request cache state for P2 continuous batching (`B = 2..8`
+/// concurrent ragged-length requests sharing Dense BF16, LM-Head, and cross-request
+/// deduplicated `slot_m4` MoE expert loads).
+pub struct BatchRequestState {
+    pub cache: ModelCache,
+    pub last_token: u32,
+}
+
+impl BatchRequestState {
+    pub fn offset(&self) -> usize {
+        self.cache.offset()
+    }
+}
+
+fn log_tau_offsets(stream: &Stream, offsets: &[usize], floor: usize, alpha: f32) -> Result<Array> {
+    let mut vals = Vec::with_capacity(offsets.len());
+    let fl = floor as f32;
+    for &off in offsets {
+        let ratio = ((off + 1) as f32 / fl).max(1.0);
+        vals.push(1.0 + alpha * ratio.ln());
+    }
+    Array::from_f32(stream, &[1, offsets.len(), 1, 1], &vals)
+}
+
+impl MetalInkling2 {
+    /// Allocate a fresh independent request cache slot (inherits SWA Ring-KV & Q8 Global KV settings).
+    pub fn new_batch_slot(&self) -> BatchRequestState {
+        let swa_ring = std::env::var("APXINF_INKLING2_SWA_RING")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        let quant_global_q8 = std::env::var("APXINF_INKLING2_KV_QUANT")
+            .map(|v| v.eq_ignore_ascii_case("q8") || v == "8")
+            .unwrap_or(false);
+        let n_kv_per_layer: Vec<usize> = self.weights.layers.iter().map(|l| l.n_kv).collect();
+        let head_dim_per_layer: Vec<usize> = self.weights.layers.iter().map(|l| l.head_dim).collect();
+        let window_per_layer: Vec<usize> = self
+            .weights
+            .layers
+            .iter()
+            .map(|l| if swa_ring { l.window } else { 0 })
+            .collect();
+        BatchRequestState {
+            cache: ModelCache::new_with_quant(
+                &self.schedule,
+                &n_kv_per_layer,
+                &head_dim_per_layer,
+                &window_per_layer,
+                quant_global_q8,
+            ),
+            last_token: 0,
+        }
+    }
+
+    /// Prefill one independent `BatchRequestState` using the full NAX prefill engine
+    /// and return its greedy first output token.
+    pub fn prefill_batch_slot(
+        &mut self,
+        slot: &mut BatchRequestState,
+        prompt_ids: &[u32],
+        max_new_tokens: usize,
+    ) -> Result<u32> {
+        if prompt_ids.is_empty() {
+            return Err(Error::Contract("prefill_batch_slot requires non-empty prompt"));
+        }
+        let stream = self.stream().clone();
+        std::mem::swap(&mut self.cache, &mut slot.cache);
+        let res = (|| -> Result<u32> {
+            self.cache.reset();
+            let n_prompt = prompt_ids.len();
+            self.cache
+                .reserve_capacity(&stream, n_prompt + max_new_tokens + 16, MlxDType::BF16)?;
+            let mut i = 0usize;
+            while i + PREFILL_STEP < n_prompt {
+                let j = i + PREFILL_STEP;
+                let chunk = Array::from_u32(&stream, &[1, j - i], &prompt_ids[i..j])?;
+                let _ = self.forward_backbone(&chunk, &[], false)?;
+                let state = self.cache.state_arrays();
+                stream.eval(&state)?;
+                i = j;
+            }
+            let tail = Array::from_u32(&stream, &[1, n_prompt - i], &prompt_ids[i..])?;
+            let (hidden, _) = self.forward_backbone(&tail, &[], false)?;
+            let h_last = hidden.slice(
+                &[0, n_prompt - i - 1, 0],
+                &[1, n_prompt - i, self.config.text_config.hidden_size],
+            )?;
+            let logits = self.logits_from_hidden(&h_last, false)?;
+            let tok = logits
+                .reshape(&[1, logits.shape()[2]])?
+                .argmax(-1)?
+                .cast(MlxDType::U32)?;
+            let mut to_eval = self.cache.state_arrays();
+            to_eval.push(tok.clone());
+            stream.eval(&to_eval)?;
+            Ok(tok.to_u32_vec()?[0])
+        })();
+        std::mem::swap(&mut self.cache, &mut slot.cache);
+        let first_tok = res?;
+        slot.last_token = first_tok;
+        Ok(first_tok)
+    }
+
+    /// Execute ONE continuous-batched decode step across `B = slots.len()` concurrent
+    /// ragged-length requests (`1 <= B <= VERIFY_MAX_ROWS`).
+    ///
+    /// Shares ONE single read of Dense BF16 (`2.78 GB`), LM-Head (`0.49 GB`), and
+    /// cross-request deduplicated `slot_m4` MoE experts across all `B` requests, while
+    /// maintaining exact independent per-request KV caches and 48x4 ShortConv states.
+    pub fn decode_batch_step(
+        &mut self,
+        slots: &mut [BatchRequestState],
+        tokens: &[u32],
+    ) -> Result<Vec<u32>> {
+        let batch = slots.len();
+        if batch == 0 || batch != tokens.len() || batch > VERIFY_MAX_ROWS {
+            return Err(Error::Contract(
+                "decode_batch_step requires 1..=VERIFY_MAX_ROWS matching slots and tokens",
+            ));
+        }
+        let stream = self.stream().clone();
+        let tok_arr = Array::from_u32(&stream, &[1, batch], tokens)?;
+        let mut h = self
+            .weights
+            .embed
+            .embed(&tok_arr)?
+            .fast_rms_norm(&self.weights.embed_norm, self.config.text_config.rms_norm_eps)?;
+        let hidden_dim = h.shape()[2];
+
+        let offsets: Vec<usize> = slots.iter().map(|s| s.cache.offset()).collect();
+        let step_tau: Option<Array> = if self.config.text_config.log_scaling_n_floor > 0 {
+            Some(log_tau_offsets(
+                &stream,
+                &offsets,
+                self.config.text_config.log_scaling_n_floor,
+                self.config.text_config.log_scaling_alpha,
+            )?)
+        } else {
+            None
+        };
+
+        let num_visits = self.schedule.len();
+        let last_visit = num_visits - 1;
+        let split = self.v_split_visits;
+        let mut blocks: Vec<Array> = Vec::with_capacity(6);
+        let mut prelude: Option<(Array, Vec<Array>)> = None;
+        let mut bank: Option<(Vec<Array>, Array)> = None;
+
+        for visit in 0..num_visits {
+            let (layer_idx, loop_pass) = self.schedule[visit];
+            if self.core_start == Some(layer_idx) {
+                if prelude.is_none() {
+                    prelude = Some((h.clone(), blocks.clone()));
+                } else {
+                    let h_n = self.kernels.glue.rms_norm_fused(
+                        &h,
+                        None,
+                        1e-6,
+                        MlxDType::F32,
+                        Some(MlxDType::F32),
+                    )?;
+                    bank = Some((blocks.clone(), h_n));
+                    let (ref ph, ref pb) = prelude.as_ref().unwrap();
+                    h = ph.clone();
+                    blocks = pb.clone();
+                }
+            }
+            let layer = self.weights.layers[layer_idx].clone();
+            let bank_ref = if loop_pass > 0 {
+                bank.as_ref().map(|(b, p)| (b.as_slice(), p))
+            } else {
+                None
+            };
+            let layer_tau = if layer.log_floor.is_some() {
+                step_tau.as_ref()
+            } else {
+                None
+            };
+
+            // Stack per-request 3-row ShortConv states into [B, C] for fused single-launch conv.
+            let mut s0_rows: [Vec<Array>; 3] = [Vec::with_capacity(batch), Vec::with_capacity(batch), Vec::with_capacity(batch)];
+            let mut s1_rows: [Vec<Array>; 3] = [Vec::with_capacity(batch), Vec::with_capacity(batch), Vec::with_capacity(batch)];
+            let mut s2_rows: [Vec<Array>; 3] = [Vec::with_capacity(batch), Vec::with_capacity(batch), Vec::with_capacity(batch)];
+            let mut s3_rows: [Vec<Array>; 3] = [Vec::with_capacity(batch), Vec::with_capacity(batch), Vec::with_capacity(batch)];
+            for slot in slots.iter() {
+                let vc = &slot.cache.visits[visit];
+                let r0 = vc.conv[0].as_rows(&stream, layer.dkv)?;
+                let r1 = vc.conv[1].as_rows(&stream, layer.dkv)?;
+                let r2 = vc.conv[2].as_rows(&stream, hidden_dim)?;
+                let r3 = vc.conv[3].as_rows(&stream, hidden_dim)?;
+                for j in 0..3 {
+                    s0_rows[j].push(r0[j].reshape(&[1, layer.dkv])?);
+                    s1_rows[j].push(r1[j].reshape(&[1, layer.dkv])?);
+                    s2_rows[j].push(r2[j].reshape(&[1, hidden_dim])?);
+                    s3_rows[j].push(r3[j].reshape(&[1, hidden_dim])?);
+                }
+            }
+            let stack_3 = |vecs: &[Vec<Array>; 3]| -> Result<[Array; 3]> {
+                let mut arrs = Vec::with_capacity(3);
+                for j in 0..3 {
+                    if batch == 1 {
+                        arrs.push(vecs[j][0].clone());
+                    } else {
+                        let refs: Vec<&Array> = vecs[j].iter().collect();
+                        arrs.push(Array::concat(&refs, 0)?);
+                    }
+                }
+                Ok([arrs.remove(0), arrs.remove(0), arrs.remove(0)])
+            };
+            let s0_b = stack_3(&s0_rows)?;
+            let s1_b = stack_3(&s1_rows)?;
+            let s2_b = stack_3(&s2_rows)?;
+            let s3_b = stack_3(&s3_rows)?;
+
+            let messages = if let Some((b_blocks, b_part)) = bank_ref {
+                let lmq = layer.loop_message_query.as_ref().unwrap();
+                Some(self.kernels.banded.attn_res_mix(
+                    b_blocks,
+                    b_part,
+                    lmq,
+                    layer.attn_res_scale,
+                    true,
+                )?)
+            } else {
+                None
+            };
+
+            // 1. Shared compiled `_pre` across all B requests (amortizes Dense QKV & loop ctrl Bx).
+            let pre_key = PreKey {
+                layer_idx: layer.layer_idx,
+                exact: true,
+                seq_len: batch,
+                n_blocks: blocks.len(),
+                has_messages: messages.is_some(),
+                has_tau: layer_tau.is_some(),
+                tree_alts: 0,
+                batch_ind: true,
+            };
+            let mut pre_inputs = Vec::with_capacity(9 + blocks.len());
+            pre_inputs.push(h.clone());
+            pre_inputs.extend(s0_b.iter().cloned());
+            pre_inputs.extend(s1_b.iter().cloned());
+            pre_inputs.extend(blocks.iter().cloned());
+            if let Some(t) = layer_tau {
+                pre_inputs.push(t.clone());
+            }
+            if let Some(m) = &messages {
+                pre_inputs.push(m.clone());
+            }
+            let pre_outs = {
+                let mut map = self.pre_compiled.borrow_mut();
+                let compiled = if let Some(c) = map.get(&pre_key) {
+                    c
+                } else {
+                    let layer_c = layer.clone();
+                    let consts_c = self.consts.clone();
+                    let kernels_c = self.kernels.clone();
+                    let n_blk = pre_key.n_blocks;
+                    let has_tau = pre_key.has_tau;
+                    let has_msg = pre_key.has_messages;
+                    let c = Compiled::new(&stream, 9, move |inp| {
+                        let h_in = &inp[0];
+                        let ks_in = [inp[1].clone(), inp[2].clone(), inp[3].clone()];
+                        let vs_in = [inp[4].clone(), inp[5].clone(), inp[6].clone()];
+                        let blks = &inp[7..7 + n_blk];
+                        let mut idx = 7 + n_blk;
+                        let tau_in = if has_tau {
+                            let t = &inp[idx];
+                            idx += 1;
+                            Some(t)
+                        } else {
+                            None
+                        };
+                        let msg_in = if has_msg { Some(&inp[idx]) } else { None };
+                        layer_pre_compiled_body(
+                            &layer_c, &consts_c, &kernels_c, h_in, blks, &ks_in, &vs_in, tau_in,
+                            msg_in, true, 0, true,
+                        )
+                    })?;
+                    map.entry(pre_key).or_insert(c)
+                };
+                compiled.call(&pre_inputs)?
+            };
+
+            let q = &pre_outs[0];
+            let k = &pre_outs[1];
+            let v = &pre_outs[2];
+            let rel = &pre_outs[3];
+            let gate = &pre_outs[4];
+            let sink = &pre_outs[5];
+            let h_n = pre_outs[6].clone();
+            let xk_new = &pre_outs[7]; // [1, B, dkv]
+            let xv_new = &pre_outs[8]; // [1, B, dkv]
+
+            // 2. Ragged per-request KV publish & attention (each request at its own length N_b).
+            let mut attn_parts = Vec::with_capacity(batch);
+            for b_idx in 0..batch {
+                let qb = q.slice_axis(2, b_idx, b_idx + 1)?;
+                let kb = k.slice_axis(2, b_idx, b_idx + 1)?;
+                let vb = v.slice_axis(2, b_idx, b_idx + 1)?;
+                let rb = rel.slice_axis(1, b_idx, b_idx + 1)?;
+                let sb = sink.slice_axis(1, b_idx, b_idx + 1)?;
+                let vc = &mut slots[b_idx].cache.visits[visit];
+                let ob = if vc.kv.quant_q8 {
+                    let (kq, ks) = self.kernels.banded.kv_quantize_q8(&kb)?;
+                    let (vq, vs) = self.kernels.banded.kv_quantize_q8(&vb)?;
+                    let (keys_q8, k_sc, vals_q8, v_sc) =
+                        vc.kv.update_and_fetch_q8(&kq, &ks, &vq, &vs)?;
+                    let keys = self.kernels.banded.kv_dequantize_q8(&keys_q8, &k_sc, qb.dtype())?;
+                    let values = self.kernels.banded.kv_dequantize_q8(&vals_q8, &v_sc, qb.dtype())?;
+                    self.kernels.banded.decode_attention(
+                        &qb, &keys, &values, &rb, &sb, layer.attn_scale, layer.window,
+                    )?
+                } else {
+                    let (keys, values) = vc.kv.update_and_fetch(&kb, &vb)?;
+                    self.kernels.banded.decode_attention(
+                        &qb, &keys, &values, &rb, &sb, layer.attn_scale, layer.window,
+                    )?
+                };
+                attn_parts.push(ob);
+            }
+            let attn_out = if batch == 1 {
+                attn_parts.remove(0)
+            } else {
+                let refs: Vec<&Array> = attn_parts.iter().collect();
+                Array::concat(&refs, 2)?
+            };
+
+            if layer.is_boundary {
+                blocks.push(h_n);
+            }
+
+            // 3. Shared compiled `_post` across all B requests (amortizes o_proj + cross-request slot_m4 MoE!).
+            let post_key = PostKey {
+                layer_idx: layer.layer_idx,
+                exact: true,
+                seq_len: batch,
+                n_blocks: blocks.len(),
+                has_messages: messages.is_some(),
+                fused_gate: false,
+                expert_dedup: if batch >= slot_m4_min_rows() { self.expert_dedup } else { 0 },
+                tree_alts: 0,
+                batch_ind: true,
+            };
+            let mut post_inputs = Vec::with_capacity(10 + blocks.len());
+            post_inputs.push(attn_out);
+            post_inputs.push(gate.clone());
+            post_inputs.push(h.clone());
+            post_inputs.extend(s2_b.iter().cloned());
+            post_inputs.extend(s3_b.iter().cloned());
+            post_inputs.extend(blocks.iter().cloned());
+            if let Some(m) = &messages {
+                post_inputs.push(m.clone());
+            }
+            let lhs13 = self.lhs_indices(batch, 1)?;
+            let lhs2 = self.lhs_indices(batch, layer.top_k)?;
+            let post_outs = {
+                let mut map = self.post_compiled.borrow_mut();
+                let compiled = if let Some(c) = map.get(&post_key) {
+                    c
+                } else {
+                    let layer_c = layer.clone();
+                    let consts_c = self.consts.clone();
+                    let kernels_c = self.kernels.clone();
+                    let n_blk = post_key.n_blocks;
+                    let has_msg = post_key.has_messages;
+                    let dedup_gpu = post_key.expert_dedup;
+                    let c = Compiled::new(&stream, 3, move |inp| {
+                        let out_in = &inp[0];
+                        let gate_in = &inp[1];
+                        let h_in = &inp[2];
+                        let s2_in = [inp[3].clone(), inp[4].clone(), inp[5].clone()];
+                        let s3_in = [inp[6].clone(), inp[7].clone(), inp[8].clone()];
+                        let blks = &inp[9..9 + n_blk];
+                        let msg_in = if has_msg { Some(&inp[9 + n_blk]) } else { None };
+                        layer_post_compiled_body(
+                            &layer_c, &consts_c, &kernels_c, out_in, gate_in, h_in, blks,
+                            &s2_in, &s3_in, msg_in, true, false, &lhs13, &lhs2, dedup_gpu, 0, true,
+                        )
+                    })?;
+                    map.entry(post_key).or_insert(c)
+                };
+                compiled.call(&post_inputs)?
+            };
+
+            h = post_outs[0].clone();
+            let x2_new = &post_outs[1]; // [1, B, D]
+            let x3_new = &post_outs[2]; // [1, B, D]
+
+            // Advance each slot's 4 independent 3-row ShortConv states: [s1, s2, x_new].
+            for b_idx in 0..batch {
+                let vc = &mut slots[b_idx].cache.visits[visit];
+                vc.conv[0] = ConvSlotState::Rows([
+                    s0_rows[1][b_idx].reshape(&[1, 1, layer.dkv])?,
+                    s0_rows[2][b_idx].reshape(&[1, 1, layer.dkv])?,
+                    xk_new.slice_axis(1, b_idx, b_idx + 1)?,
+                ]);
+                vc.conv[1] = ConvSlotState::Rows([
+                    s1_rows[1][b_idx].reshape(&[1, 1, layer.dkv])?,
+                    s1_rows[2][b_idx].reshape(&[1, 1, layer.dkv])?,
+                    xv_new.slice_axis(1, b_idx, b_idx + 1)?,
+                ]);
+                vc.conv[2] = ConvSlotState::Rows([
+                    s2_rows[1][b_idx].reshape(&[1, 1, hidden_dim])?,
+                    s2_rows[2][b_idx].reshape(&[1, 1, hidden_dim])?,
+                    x2_new.slice_axis(1, b_idx, b_idx + 1)?,
+                ]);
+                vc.conv[3] = ConvSlotState::Rows([
+                    s3_rows[1][b_idx].reshape(&[1, 1, hidden_dim])?,
+                    s3_rows[2][b_idx].reshape(&[1, 1, hidden_dim])?,
+                    x3_new.slice_axis(1, b_idx, b_idx + 1)?,
+                ]);
+            }
+
+            if split > 0 && visit != last_visit && (visit + 1) % split == 0 {
+                let mut flush = vec![h.clone()];
+                flush.extend(blocks.iter().cloned());
+                stream.async_eval(&flush)?;
+            }
+        }
+
+        // Final norm + shared certified Q8/g64 LM-Head screen across all B requests!
+        let h_final = self.kernels.glue.rms_norm_fused(
+            &h,
+            Some(&self.weights.norm),
+            self.config.text_config.rms_norm_eps,
+            h.dtype(),
+            None,
+        )?;
+        let h2 = h_final.reshape(&[batch, hidden_dim])?;
+        let next_i32 = if let (Some(screen), Some(w_bf16)) = (
+            self.weights.verify_screen.as_ref(),
+            self.weights.lm_head.dense_weight(),
+        ) {
+            let screened = self.kernels.gemv.screen_argmax(w_bf16, &h2, screen)?;
+            let mut tl = screened.to_i32_vec()?;
+            if tl.iter().any(|&t| t < 0) {
+                let logits = self.logits_from_hidden(&h_final, true)?;
+                let full = logits
+                    .reshape(&[batch, logits.shape()[2]])?
+                    .argmax(-1)?
+                    .cast(MlxDType::I32)?;
+                tl = full.to_i32_vec()?;
+            }
+            tl
+        } else {
+            let logits = self.logits_from_hidden(&h_final, true)?;
+            logits
+                .reshape(&[batch, logits.shape()[2]])?
+                .argmax(-1)?
+                .cast(MlxDType::I32)?
+                .to_i32_vec()?
+        };
+        let out: Vec<u32> = next_i32.into_iter().map(|t| t as u32).collect();
+        for (slot, &tok) in slots.iter_mut().zip(out.iter()) {
+            slot.last_token = tok;
+        }
+        Ok(out)
     }
 }
