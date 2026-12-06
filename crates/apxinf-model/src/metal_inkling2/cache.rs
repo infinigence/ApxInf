@@ -12,7 +12,7 @@ pub const KV_STEP: usize = 256;
 const SWA_ROLLBACK_SLACK: usize = 32;
 
 /// Default SWA buffer ceiling (4096 tokens = 16 MiB per visit, 0.67 GB across all 40 SWA visits).
-const SWA_DEFAULT_CAP: usize = 4096;
+const SWA_DEFAULT_CAP: usize = 8192;
 
 /// Snapshot of the active sliding-window KV slices across all SWA visits at a
 /// prompt boundary (`~168 MB` total for 40 visits x 1056 tokens), enabling exact
