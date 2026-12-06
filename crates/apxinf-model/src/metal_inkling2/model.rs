@@ -49,7 +49,16 @@ const XATTN_BLOCKS: usize = 128;
 const V_SPLIT_VISITS: usize = 4;
 /// Minimum verify row count for M=4 expert-dedup slot QMV (`slot_m4`).
 /// Below 6 rows, expert overlap is too low to amortize slot-plan + scatter overhead.
-const SLOT_M4_MIN_ROWS: usize = 6;
+const SLOT_M4_MIN_ROWS: usize = 5;
+fn slot_m4_min_rows() -> usize {
+    static MIN_ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN_ROWS.get_or_init(|| {
+        std::env::var("APXINF_INKLING2_SLOT_M4_MIN_ROWS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(SLOT_M4_MIN_ROWS)
+    })
+}
 const DEFAULT_MTP_DEPTH: usize = 2;
 /// Default for `APXINF_INKLING2_NGRAM`: lossless greedy n-gram copy proposals (`0` disables).
 const DEFAULT_NGRAM: usize = 7;
@@ -1031,11 +1040,6 @@ fn layer_post_compiled_body(
         let rwt = layer.router_weight.transpose(&[1, 0])?;
         flat.cast(MlxDType::F32)?.matmul(&rwt)?
     };
-    let (inds, weights) =
-        kernels
-            .moe
-            .route_topk(&router_logits, &layer.router_bias, layer.top_k, layer.route_scale)?;
-
     let dedup = exact
         && length > 1
         && MoeKernels::dedup_qmv_supported(layer.w13.mode, &layer.w13.weight, layer.w13.bits, &flat)
@@ -1043,16 +1047,23 @@ fn layer_post_compiled_body(
     let r2_epi = (dedup || (!exact && length == 1))
         && MoeKernels::dedup_qmv_supported(layer.w13.mode, &layer.w13.weight, layer.w13.bits, &flat);
 
-    let use_slots = dedup_gpu > 0 && length >= SLOT_M4_MIN_ROWS && r2_epi && dedup;
-    let plan_m4 = if use_slots {
-        Some(kernels.moe.expert_slot_plan_m4(
-            &inds,
-            length,
+    let use_slots = dedup_gpu > 0 && length >= slot_m4_min_rows() && r2_epi && dedup;
+    let (inds, weights, plan_m4) = if use_slots {
+        let (inds, weights, plan, s_cap) = kernels.moe.route_topk_slot_m4(
+            &router_logits,
+            &layer.router_bias,
             layer.top_k,
-            layer.router_bias.shape()[0],
-        )?)
+            layer.route_scale,
+        )?;
+        (inds, weights, Some((plan, s_cap)))
     } else {
-        None
+        let (inds, weights) = kernels.moe.route_topk(
+            &router_logits,
+            &layer.router_bias,
+            layer.top_k,
+            layer.route_scale,
+        )?;
+        (inds, weights, None)
     };
 
     let act = if let Some((ref plan, s_cap)) = plan_m4 {
@@ -1611,7 +1622,7 @@ impl MetalInkling2 {
             n_blocks: blocks.len(),
             has_messages: messages.is_some(),
             fused_gate,
-            expert_dedup: if exact && length >= SLOT_M4_MIN_ROWS { self.expert_dedup } else { 0 },
+            expert_dedup: if exact && length >= slot_m4_min_rows() { self.expert_dedup } else { 0 },
         };
         let mut post_inputs = Vec::with_capacity(10 + blocks.len());
         post_inputs.push(attn_out);

@@ -444,6 +444,109 @@ const PREFILL_MOE_SWIGLU_V4_SOURCE: &str = r#"
 /// Each slot `s` holds 5 contiguous u32s: `[expert_id, p0, p1, p2, p3]`, with
 /// `0xFFFFFFFFu` marking unused slots/entries. Passed unsliced to the M=4 slot
 /// QMV kernels so MLX's compiled graph tracks a single direct producer edge.
+
+/// Fused MoE top-k router + M=4 expert slot planner in a single 128-thread TG.
+/// Eliminates 48 kernel launches, 48 DRAM round-trips of `inds`, and 48 serial
+/// 128-step prefix sums per verify pass while preserving 100% bit-exact routing.
+const ROUTE_TOPK_SLOT_M4_SOURCE: &str = r#"
+    const uint e = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    constexpr uint PER = E / 32;
+    threadgroup uint tg_idx[NP];
+    threadgroup uint sg_totals[4];
+
+    // Phase 1: 4 simdgroups compute bit-exact top-k routing across ROWS rows in parallel.
+    for (uint row = sg; row < ROWS; row += 4u) {
+        float sc[PER];
+        float key[PER];
+        for (uint j = 0; j < PER; ++j) {
+            uint ex = lane + 32u * j;
+            float s = 1.0f / (1.0f + metal::exp(-logits[row * E + ex]));
+            sc[j] = s;
+            key[j] = s + bias[ex];
+        }
+        float picked[K];
+        uint chosen[K];
+        float total = 0.0f;
+        for (uint k = 0; k < K; ++k) {
+            float best = -INFINITY;
+            uint bj = 0;
+            for (uint j = 0; j < PER; ++j) {
+                if (key[j] > best) {
+                    best = key[j];
+                    bj = j;
+                }
+            }
+            float top = simd_max(best);
+            uint mine = (best == top) ? (lane + 32u * bj) : 0xFFFFFFFFu;
+            uint win = simd_min(mine);
+            float s = (lane == (win & 31u)) ? sc[win >> 5] : 0.0f;
+            s = simd_sum(s);
+            if (lane == (win & 31u)) key[win >> 5] = -INFINITY;
+            picked[k] = s;
+            chosen[k] = win;
+            total += s;
+        }
+        if (lane == 0) {
+            float norm = route_scale[0] / (total + 1e-20f);
+            for (uint k = 0; k < K; ++k) {
+                const uint p = row * K + k;
+                inds[p] = chosen[k];
+                weights[p] = picked[k] * norm;
+                tg_idx[p] = chosen[k];
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Phase 2: 128 threads (1 per expert) scan tg_idx directly from SRAM + SIMD prefix sum.
+    uint pairs[NPMAX];
+    uint m = 0;
+    if (e < E) {
+        for (uint p = 0; p < NP; ++p) {
+            if (tg_idx[p] == e && m < NPMAX) {
+                pairs[m] = p;
+                m += 1u;
+            }
+        }
+    }
+    const uint ns = (m + 3u) >> 2;
+    const uint lane_off = simd_prefix_exclusive_sum(ns);
+    const uint sg_sum = simd_sum(ns);
+    if (lane == 0) {
+        sg_totals[sg] = sg_sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint sg_base = 0;
+    for (uint s = 0; s < sg; ++s) {
+        sg_base += sg_totals[s];
+    }
+    const uint base = sg_base + lane_off;
+    const uint total = sg_totals[0] + sg_totals[1] + sg_totals[2] + sg_totals[3];
+
+    // Phase 3: Write packed [e, p0, p1, p2, p3] slots and pad remainder.
+    for (uint s = 0; s < ns; ++s) {
+        const uint slot = base + s;
+        const uint off5 = slot * 5u;
+        plan[off5 + 0u] = e;
+        const uint pm0 = s * 4u;
+        plan[off5 + 1u] = (pm0 + 0u < m) ? pairs[pm0 + 0u] : 0xFFFFFFFFu;
+        plan[off5 + 2u] = (pm0 + 1u < m) ? pairs[pm0 + 1u] : 0xFFFFFFFFu;
+        plan[off5 + 3u] = (pm0 + 2u < m) ? pairs[pm0 + 2u] : 0xFFFFFFFFu;
+        plan[off5 + 4u] = (pm0 + 3u < m) ? pairs[pm0 + 3u] : 0xFFFFFFFFu;
+    }
+    for (uint s = total + e; s < SCAP; s += 128u) {
+        const uint off5 = s * 5u;
+        plan[off5 + 0u] = 0xFFFFFFFFu;
+        plan[off5 + 1u] = 0xFFFFFFFFu;
+        plan[off5 + 2u] = 0xFFFFFFFFu;
+        plan[off5 + 3u] = 0xFFFFFFFFu;
+        plan[off5 + 4u] = 0xFFFFFFFFu;
+    }
+"#;
+
 const SLOT_PLAN_M4_SOURCE: &str = r#"
     const uint e = thread_position_in_threadgroup.x;
     if (e >= E) {
@@ -732,6 +835,7 @@ pub struct MoeKernels {
     combine_sorted: OnceCell<MetalKernel>,
     combine_rows: OnceCell<MetalKernel>,
     slot_plan_m4: OnceCell<MetalKernel>,
+    route_slot_m4: OnceCell<MetalKernel>,
     tile_qmv_slot_m4: OnceCell<MetalKernel>,
     qmv_swiglu_slot_m4: OnceCell<MetalKernel>,
 }
@@ -748,6 +852,7 @@ impl MoeKernels {
             combine_sorted: OnceCell::new(),
             combine_rows: OnceCell::new(),
             slot_plan_m4: OnceCell::new(),
+            route_slot_m4: OnceCell::new(),
             tile_qmv_slot_m4: OnceCell::new(),
             qmv_swiglu_slot_m4: OnceCell::new(),
         }
@@ -944,6 +1049,76 @@ impl MoeKernels {
 
     /// Sigmoid scores, top-k by `score + bias`, renormalized unbiased weights.
     /// `logits`: `[N, E]` F32, `bias`: `[E]` F32. Returns `([N, K] U32, [N, K] F32)`.
+
+    /// Fused `route_topk` + `expert_slot_plan_m4` in a single 128-thread TG launch.
+    /// Returns `(inds [N, K] U32, weights [N, K] F32, plan [s_cap * 5] U32, s_cap)`.
+    pub fn route_topk_slot_m4(
+        &self,
+        logits: &Array,
+        bias: &Array,
+        top_k: usize,
+        route_scale: f32,
+    ) -> Result<(Array, Array, Array, usize)> {
+        let shape = logits.shape();
+        if shape.len() != 2 || shape[1] % 32 != 0 || shape[1] > 128 {
+            return Err(Error::Contract(
+                "route_topk_slot_m4 requires [N, E] with E % 32 == 0 and E <= 128",
+            ));
+        }
+        let (rows, experts) = (shape[0], shape[1]);
+        let n_pairs = rows * top_k;
+        let s_cap = Self::slot_m4_capacity(rows, top_k, experts);
+        let npmax = rows.max(16).min(n_pairs);
+        let kernel = self.route_slot_m4.get_or_init(|| {
+            MetalKernel::new(
+                &self.stream,
+                "apx_inkling2_route_topk_slot_m4",
+                &["logits", "bias", "route_scale"],
+                &["inds", "weights", "plan"],
+                ROUTE_TOPK_SLOT_M4_SOURCE,
+                "",
+            )
+            .expect("route_topk_slot_m4 kernel creation failed")
+        });
+        let lf = if logits.dtype() == MlxDType::F32 {
+            logits.clone()
+        } else {
+            logits.cast(MlxDType::F32)?
+        };
+        let bf = if bias.dtype() == MlxDType::F32 {
+            bias.clone()
+        } else {
+            bias.cast(MlxDType::F32)?
+        };
+        let rs = Array::from_f32(&self.stream, &[1], &[route_scale])?;
+        let out_shape = [rows, top_k];
+        let plan_shape = [s_cap * 5];
+        let mut outs = unsafe {
+            kernel.call(
+                &[lf, bf, rs],
+                &[
+                    (&out_shape[..], MlxDType::U32),
+                    (&out_shape[..], MlxDType::F32),
+                    (&plan_shape[..], MlxDType::U32),
+                ],
+                [128, 1, 1],
+                [128, 1, 1],
+                &[
+                    ("E", TemplateArg::Int(experts as i32)),
+                    ("K", TemplateArg::Int(top_k as i32)),
+                    ("ROWS", TemplateArg::Int(rows as i32)),
+                    ("NP", TemplateArg::Int(n_pairs as i32)),
+                    ("SCAP", TemplateArg::Int(s_cap as i32)),
+                    ("NPMAX", TemplateArg::Int(npmax as i32)),
+                ],
+            )?
+        };
+        let plan = outs.pop().unwrap();
+        let weights = outs.pop().unwrap();
+        let inds = outs.pop().unwrap();
+        Ok((inds, weights, plan, s_cap))
+    }
+
     pub fn route_topk(
         &self,
         logits: &Array,
