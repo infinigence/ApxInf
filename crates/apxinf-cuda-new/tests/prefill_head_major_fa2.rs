@@ -1,4 +1,9 @@
-//! Direct head-major FA2 causal prefill against token-major reference.
+//! Direct head-major causal prefill against the token-major reference.
+//!
+//! Chunked prefill (and every non-SM110 device) runs head-major FA2 and must
+//! match token-major FA2 bit for bit. A cold d128 prefill on SM110 runs the
+//! CUTLASS SM100 FMHA instead, whose accumulation order differs, so it is held
+//! to a cosine / max-error gate against the same FA2 reference.
 
 use apxinf_core::{Backend, DType, KvCache, Shape, Tensor};
 use apxinf_cuda_new::{ops, CudaBuffer, CudaContext, CudaKvCache, CudaNewBackend};
@@ -120,14 +125,37 @@ fn check_case(seq: usize, cache_offset: usize, max_seq: usize) {
     for (a, b) in ref_v.iter().zip(hm_v.iter()) {
         worst = worst.max((a - b).abs());
     }
-    println!("seq={seq} cache_offset={cache_offset} max_seq={max_seq} worst={worst}");
-    assert_eq!(ref_v, hm_v, "head-major FA2 drifted from token-major FA2 (worst={worst})");
+    let (mut dot, mut ref_sq, mut hm_sq) = (0.0f64, 0.0f64, 0.0f64);
+    for (a, b) in ref_v.iter().zip(hm_v.iter()) {
+        dot += f64::from(*a) * f64::from(*b);
+        ref_sq += f64::from(*a) * f64::from(*a);
+        hm_sq += f64::from(*b) * f64::from(*b);
+    }
+    let cosine = dot / (ref_sq.sqrt() * hm_sq.sqrt()).max(f64::MIN_POSITIVE);
+    let sm110_fmha = ctx.caps().sm == 110
+        && cache_offset == 0
+        && std::env::var("APXINF_PREFILL_FMHA_SM110").as_deref() != Ok("0");
+    println!(
+        "seq={seq} cache_offset={cache_offset} max_seq={max_seq} worst={worst} \
+         cosine={cosine:.7} sm110_fmha={sm110_fmha}"
+    );
+    if sm110_fmha {
+        assert!(hm_v.iter().all(|v| v.is_finite()), "SM110 FMHA produced non-finite output");
+        assert!(cosine >= 0.9999, "SM110 FMHA cosine {cosine} vs FA2 (worst={worst})");
+        assert!(worst <= 3.0e-2, "SM110 FMHA max abs error {worst} vs FA2");
+    } else {
+        assert_eq!(ref_v, hm_v, "head-major FA2 drifted from token-major FA2 (worst={worst})");
+    }
 }
 
 #[test]
 fn cold_prefill_matches_token_major_fa2() {
     check_case(128, 0, 256);
     check_case(193, 0, 512);
+    // Capacity well above seq: exercises the head stride (capacity * head_dim)
+    // independently of the token count.
+    check_case(2048, 0, 4096);
+    check_case(1000, 0, 8192);
 }
 
 #[test]
