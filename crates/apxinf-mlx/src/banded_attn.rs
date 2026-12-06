@@ -1148,6 +1148,288 @@ fn xattn_pass1_rows_xr_tg_source() -> String {
 "#, reduce = reduce)
 }
 
+
+const KV_QUANTIZE_Q8_SOURCE: &str = r#"
+    // Per-(head, token) symmetric INT8 quantization (D == 128, 32 lanes x 4 elems/lane).
+    // Stores signed int8 bit-pattern inside U8 buffer (0-cycle as_type<char4> on read)
+    // and half scale = max(absmax / 127.0f, 1e-8f).
+    const uint lane = thread_index_in_simdgroup;
+    const uint h = threadgroup_position_in_grid.y;
+    const uint t = threadgroup_position_in_grid.z;
+    const size_t base = (size_t(h) * L + size_t(t)) * 128u + size_t(lane) * 4u;
+    const float4 v = float4(*reinterpret_cast<const device vec<T, 4>*>(x + base));
+    const float4 av = metal::abs(v);
+    float am = max(max(av.x, av.y), max(av.z, av.w));
+    am = simd_max(am);
+    const float sc = max(am * (1.0f / 127.0f), 1e-8f);
+    const float inv = 1.0f / sc;
+    const float4 qf = metal::rint(metal::clamp(v * inv, -127.0f, 127.0f));
+    const char4 qc = char4(int4(qf));
+    *reinterpret_cast<device uchar4*>(out_q8 + base) = as_type<uchar4>(qc);
+    if (lane == 0) {
+      out_sc[size_t(h) * L + size_t(t)] = half(sc);
+    }
+"#;
+
+const KV_DEQUANTIZE_Q8_SOURCE: &str = r#"
+    const uint lane = thread_index_in_simdgroup;
+    const uint h = threadgroup_position_in_grid.y;
+    const uint t = threadgroup_position_in_grid.z;
+    const size_t base = (size_t(h) * L + size_t(t)) * 128u + size_t(lane) * 4u;
+    const char4 qc = as_type<char4>(*reinterpret_cast<const device uchar4*>(q8 + base));
+    const float sc = float(sc_in[size_t(h) * L + size_t(t)]);
+    *reinterpret_cast<device vec<T, 4>*>(out + base) = vec<T, 4>(float4(qc) * sc);
+"#;
+
+fn xattn_pass1_rows_xr_q8_tg_source() -> String {
+    let mut reduce = String::new();
+    let mut cur: Vec<String> = (0..8).map(|t| format!("sc[{t}]")).collect();
+    for lev in 0..3 {
+        let m = 1usize << lev;
+        let h = cur.len() / 2;
+        reduce.push_str(&format!("        const bool xb{lev} = (simd_lid & {m}u) != 0;\n"));
+        let mut next = Vec::with_capacity(h);
+        for u in 0..h {
+            reduce.push_str(&format!(
+                "        const U x{lev}_{u} = (xb{lev} ? {} : {}) + simd_shuffle_xor(xb{lev} ? {} : {}, {m});\n",
+                cur[u + h], cur[u], cur[u], cur[u + h]
+            ));
+            next.push(format!("x{lev}_{u}"));
+        }
+        cur = next;
+    }
+    reduce.push_str(&format!("        U xr = {};\n", cur[0]));
+    for lev in 3..5 {
+        reduce.push_str(&format!("        xr = xr + simd_shuffle_xor(xr, {});\n", 1usize << lev));
+    }
+    for t in 0..8usize {
+        let lane = ((t & 1) << 2) | (t & 2) | ((t >> 2) & 1);
+        reduce.push_str(&format!("        sc[{t}] = simd_shuffle(xr, {lane});\n"));
+    }
+
+    format!(r#"
+    // Ping-pong TK_STAGE=32 cooperative 128-bit uint4 TG-staged Q8 Global KV XATTN
+    // + native half4 dot/FMA + post-xr scale multiply (2x fewer DRAM bytes, 30x fewer LSU ops).
+    constexpr int BD = 32;
+    constexpr int TK_STAGE = 32;
+    constexpr int TK = 8;
+    constexpr float LOG2E = 1.44269504089f;
+    constexpr float LN2 = 0.69314718056f;
+    typedef float U;
+
+    // 32 tokens * 128B = 4 KiB = 256 uint4s per buffer (exact same 8 KiB ping-pong footprint as BF16!)
+    threadgroup uint4 k_smem[2][TK_STAGE * 8];
+    threadgroup uint4 v_smem[2][TK_STAGE * 8];
+    threadgroup float ks_smem[2][TK_STAGE];
+    threadgroup float vs_smem[2][TK_STAGE];
+
+    const int kv_head_idx = threadgroup_position_in_grid.x;
+    const int r = thread_position_in_threadgroup.y / GQA;
+    const int block_idx = threadgroup_position_in_grid.z;
+    const int g = thread_position_in_threadgroup.y % GQA;
+    const uint simd_lid = thread_index_in_simdgroup;
+    const uint tg_tid = thread_position_in_threadgroup.y * 32u + simd_lid;
+    const uint tg_size = threads_per_threadgroup.y * 32u;
+    const int h = GQA * kv_head_idx + g;
+
+    const bool is_alt = (TREE_ALTS > 0) && (r >= L - TREE_ALTS);
+    const int N_base = dims[0] + 1;
+    const int N_r = is_alt ? (dims[0] + 2) : (dims[0] + r + 1);
+    const int o_offset = h * L + r;
+
+    const int chunk = (N_base + BLOCKS - 1) / BLOCKS;
+    const int i_start = min(N_base, block_idx * chunk);
+    const int i_end = min(N_base, i_start + chunk);
+    const int loop_end = i_start + ((i_end - i_start) / TK_STAGE) * TK_STAGE;
+
+    const device T* queries = q + h * q_strides[1] + r * q_strides[2] + simd_lid * 4;
+    const int k_tok_stride = int(k_strides[2]);
+    const int v_tok_stride = int(v_strides[2]);
+    const int ks_tok_stride = int(k_sc_strides[2]);
+    const int vs_tok_stride = int(v_sc_strides[2]);
+    const device uchar* k_head = k + kv_head_idx * k_strides[1];
+    const device uchar* v_head = v + kv_head_idx * v_strides[1];
+    const device half* ks_head = k_sc + kv_head_idx * k_sc_strides[1];
+    const device half* vs_head = v_sc + kv_head_idx * v_sc_strides[1];
+    const device T* relp = rel + r * rel_strides[1] + h * rel_strides[2];
+    device T* outp = partials + o_offset * BLOCKS * D + block_idx * D + simd_lid * 4;
+
+    const U s2 = static_cast<U>(scale[0]) * LOG2E;
+    const float4 qv4 = float4(*reinterpret_cast<const device vec<T, 4>*>(queries)) * s2;
+    const half4 qv4_h = half4(qv4);
+    float4 o4 = float4(0.0f);
+
+    U max_score = Limits<U>::finite_min;
+    U sum_exp_score = 0.0f;
+    if (block_idx == 0) {{
+      max_score = static_cast<U>(sinks[r * sinks_strides[1] + h * sinks_strides[2]]) * LOG2E;
+      sum_exp_score = 1.0f;
+    }}
+
+    const bool has_rel = (N_base - i_end) < R;
+
+    if (!has_rel) {{
+      if (i_start < loop_end) {{
+        int buf = 0;
+        for (uint idx = tg_tid; idx < uint(TK_STAGE * 8); idx += tg_size) {{
+          const uint tok = idx >> 3;
+          const uint col = idx & 7u;
+          const int pos = i_start + int(tok);
+          k_smem[0][idx] = *reinterpret_cast<const device uint4*>(k_head + pos * k_tok_stride + int(col) * 16);
+          v_smem[0][idx] = *reinterpret_cast<const device uint4*>(v_head + pos * v_tok_stride + int(col) * 16);
+        }}
+        if (tg_tid < uint(TK_STAGE)) {{
+          const int pos = i_start + int(tg_tid);
+          ks_smem[0][tg_tid] = float(ks_head[pos * ks_tok_stride]);
+          vs_smem[0][tg_tid] = float(vs_head[pos * vs_tok_stride]);
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int i = i_start; i < loop_end; i += TK_STAGE) {{
+          const int next_i = i + TK_STAGE;
+          const int next_buf = buf ^ 1;
+          if (next_i < loop_end) {{
+            for (uint idx = tg_tid; idx < uint(TK_STAGE * 8); idx += tg_size) {{
+              const uint tok = idx >> 3;
+              const uint col = idx & 7u;
+              const int pos = next_i + int(tok);
+              k_smem[next_buf][idx] = *reinterpret_cast<const device uint4*>(k_head + pos * k_tok_stride + int(col) * 16);
+              v_smem[next_buf][idx] = *reinterpret_cast<const device uint4*>(v_head + pos * v_tok_stride + int(col) * 16);
+            }}
+            if (tg_tid < uint(TK_STAGE)) {{
+              const int pos = next_i + int(tg_tid);
+              ks_smem[next_buf][tg_tid] = float(ks_head[pos * ks_tok_stride]);
+              vs_smem[next_buf][tg_tid] = float(vs_head[pos * vs_tok_stride]);
+            }}
+          }}
+          const threadgroup uchar* k_smem_b = reinterpret_cast<const threadgroup uchar*>(k_smem[buf]) + simd_lid * 4;
+          const threadgroup uchar* v_smem_b = reinterpret_cast<const threadgroup uchar*>(v_smem[buf]) + simd_lid * 4;
+          for (int sub = 0; sub < TK_STAGE; sub += TK) {{
+            U sc[TK];
+            for (int t = 0; t < TK; t++) {{
+              const char4 kq = as_type<char4>(*reinterpret_cast<const threadgroup uchar4*>(k_smem_b + (sub + t) * 128));
+              sc[t] = float(dot(qv4_h, half4(kq)));
+            }}
+{reduce}            U bmax = max_score;
+            for (int t = 0; t < TK; t++) {{
+              sc[t] *= ks_smem[buf][sub + t];
+              bmax = max(bmax, sc[t]);
+            }}
+            U factor = fast::exp2(max_score - bmax);
+            o4 *= factor;
+            sum_exp_score *= factor;
+            max_score = bmax;
+            half4 o_sub = half4(0.0h);
+            for (int t = 0; t < TK; t++) {{
+              const char4 vq = as_type<char4>(*reinterpret_cast<const threadgroup uchar4*>(v_smem_b + (sub + t) * 128));
+              U w = fast::exp2(sc[t] - bmax);
+              sum_exp_score += w;
+              o_sub = fma(half4(vq), half4(half(w * vs_smem[buf][sub + t])), o_sub);
+            }}
+            o4 += float4(o_sub);
+          }}
+          if (next_i < loop_end) {{
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+          }}
+          buf = next_buf;
+        }}
+      }}
+      for (int i = loop_end; i < i_end; i++) {{
+        const char4 kq = as_type<char4>(*reinterpret_cast<const device uchar4*>(k_head + i * k_tok_stride + simd_lid * 4));
+        const char4 vq = as_type<char4>(*reinterpret_cast<const device uchar4*>(v_head + i * v_tok_stride + simd_lid * 4));
+        U score = simd_sum(float(dot(qv4_h, half4(kq)))) * float(ks_head[i * ks_tok_stride]);
+        U new_max = max(max_score, score);
+        U factor = fast::exp2(max_score - new_max);
+        U exp_score = fast::exp2(score - new_max);
+        max_score = new_max;
+        sum_exp_score = sum_exp_score * factor + exp_score;
+        o4 = fma(float4(half4(vq)), float4(exp_score * float(vs_head[i * vs_tok_stride])), o4 * factor);
+      }}
+    }} else {{
+      const threadgroup uchar* k_smem_b = reinterpret_cast<const threadgroup uchar*>(k_smem[0]) + simd_lid * 4;
+      const threadgroup uchar* v_smem_b = reinterpret_cast<const threadgroup uchar*>(v_smem[0]) + simd_lid * 4;
+      for (int i = i_start; i < loop_end; i += TK_STAGE) {{
+        for (uint idx = tg_tid; idx < uint(TK_STAGE * 8); idx += tg_size) {{
+          const uint tok = idx >> 3;
+          const uint col = idx & 7u;
+          const int pos = i + int(tok);
+          k_smem[0][idx] = *reinterpret_cast<const device uint4*>(k_head + pos * k_tok_stride + int(col) * 16);
+          v_smem[0][idx] = *reinterpret_cast<const device uint4*>(v_head + pos * v_tok_stride + int(col) * 16);
+        }}
+        if (tg_tid < uint(TK_STAGE)) {{
+          const int pos = i + int(tg_tid);
+          ks_smem[0][tg_tid] = float(ks_head[pos * ks_tok_stride]);
+          vs_smem[0][tg_tid] = float(vs_head[pos * vs_tok_stride]);
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int sub = 0; sub < TK_STAGE; sub += TK) {{
+          U sc[TK];
+          for (int t = 0; t < TK; t++) {{
+            const char4 kq = as_type<char4>(*reinterpret_cast<const threadgroup uchar4*>(k_smem_b + (sub + t) * 128));
+            sc[t] = float(dot(qv4_h, half4(kq)));
+          }}
+{reduce}          U bmax = max_score;
+          for (int t = 0; t < TK; t++) {{
+            sc[t] *= ks_smem[0][sub + t];
+            int dd = N_r - 1 - (i + sub + t);
+            if (dd < R) {{
+              sc[t] += static_cast<U>(relp[dd]) * LOG2E;
+            }}
+            bmax = max(bmax, sc[t]);
+          }}
+          U factor = fast::exp2(max_score - bmax);
+          o4 *= factor;
+          sum_exp_score *= factor;
+          max_score = bmax;
+          half4 o_sub = half4(0.0h);
+          for (int t = 0; t < TK; t++) {{
+            const char4 vq = as_type<char4>(*reinterpret_cast<const threadgroup uchar4*>(v_smem_b + (sub + t) * 128));
+            U w = fast::exp2(sc[t] - bmax);
+            sum_exp_score += w;
+            o_sub = fma(half4(vq), half4(half(w * vs_smem[0][sub + t])), o_sub);
+          }}
+          o4 += float4(o_sub);
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }}
+      const int tail_end = (block_idx == BLOCKS - 1) ? (is_alt ? N_base : N_r) : i_end;
+      for (int i = loop_end; i < tail_end; i++) {{
+        const char4 kq = as_type<char4>(*reinterpret_cast<const device uchar4*>(k_head + i * k_tok_stride + simd_lid * 4));
+        const char4 vq = as_type<char4>(*reinterpret_cast<const device uchar4*>(v_head + i * v_tok_stride + simd_lid * 4));
+        int dd = N_r - 1 - i;
+        U score = simd_sum(float(dot(qv4_h, half4(kq)))) * float(ks_head[i * ks_tok_stride]);
+        if (dd < R) {{
+          score += static_cast<U>(relp[dd]) * LOG2E;
+        }}
+        U new_max = max(max_score, score);
+        U factor = fast::exp2(max_score - new_max);
+        U exp_score = fast::exp2(score - new_max);
+        max_score = new_max;
+        sum_exp_score = sum_exp_score * factor + exp_score;
+        o4 = fma(float4(half4(vq)), float4(exp_score * float(vs_head[i * vs_tok_stride])), o4 * factor);
+      }}
+      if (is_alt && block_idx == BLOCKS - 1) {{
+        const int pos = dims[0] + r;
+        const char4 kq = as_type<char4>(*reinterpret_cast<const device uchar4*>(k_head + pos * k_tok_stride + simd_lid * 4));
+        const char4 vq = as_type<char4>(*reinterpret_cast<const device uchar4*>(v_head + pos * v_tok_stride + simd_lid * 4));
+        U score = simd_sum(float(dot(qv4_h, half4(kq)))) * float(ks_head[pos * ks_tok_stride]) + static_cast<U>(relp[0]) * LOG2E;
+        U new_max = max(max_score, score);
+        U factor = fast::exp2(max_score - new_max);
+        U exp_score = fast::exp2(score - new_max);
+        max_score = new_max;
+        sum_exp_score = sum_exp_score * factor + exp_score;
+        o4 = fma(float4(half4(vq)), float4(exp_score * float(vs_head[pos * vs_tok_stride])), o4 * factor);
+      }}
+    }}
+
+    if (simd_lid == 0) {{
+      sums[o_offset * BLOCKS + block_idx] = sum_exp_score;
+      maxs[o_offset * BLOCKS + block_idx] = (max_score == Limits<U>::finite_min) ? max_score : (max_score * LN2);
+    }}
+    *reinterpret_cast<device vec<T, 4>*>(outp) = vec<T, 4>(o4);
+"#, reduce = reduce)
+}
+
 fn xattn_pass2_gate_source() -> String {
     let op_decl = "    device T* op = out + q_offset * D + simd_gid * elem_per_thread;\n";
     let old_write = r#"    if (simd_lid == 0) {
@@ -1363,6 +1645,9 @@ pub struct BandedAttnKernels {
     xattn_p1_rows: OnceCell<MetalKernel>,
     xattn_p1_rows_xr: OnceCell<MetalKernel>,
     xattn_p1_rows_xr_tg: OnceCell<MetalKernel>,
+    xattn_p1_rows_xr_q8_tg: OnceCell<MetalKernel>,
+    kv_quant_q8: OnceCell<MetalKernel>,
+    kv_dequant_q8: OnceCell<MetalKernel>,
     xattn_p2: OnceCell<MetalKernel>,
     xattn_p2_gate: OnceCell<MetalKernel>,
     xr_ok: Cell<Option<bool>>,
@@ -1381,6 +1666,9 @@ impl BandedAttnKernels {
             xattn_p1_rows: OnceCell::new(),
             xattn_p1_rows_xr: OnceCell::new(),
             xattn_p1_rows_xr_tg: OnceCell::new(),
+            xattn_p1_rows_xr_q8_tg: OnceCell::new(),
+            kv_quant_q8: OnceCell::new(),
+            kv_dequant_q8: OnceCell::new(),
             xattn_p2: OnceCell::new(),
             xattn_p2_gate: OnceCell::new(),
             xr_ok: Cell::new(None),
@@ -1959,6 +2247,211 @@ impl BandedAttnKernels {
                     ("L", TemplateArg::Int(length as i32)),
                     ("R", TemplateArg::Int(r as i32)),
                     ("WINDOW", TemplateArg::Int(window as i32)),
+                    ("BLOCKS", TemplateArg::Int(blocks as i32)),
+                    ("TREE_ALTS", TemplateArg::Int(tree_alts as i32)),
+                ],
+            )?
+        };
+        let maxs = p1_outs.pop().unwrap();
+        let sums = p1_outs.pop().unwrap();
+        let partials = p1_outs.pop().unwrap();
+
+        if let Some(gate) = gate {
+            let p2g = self.xattn_p2_gate.get_or_init(|| {
+                let src = xattn_pass2_gate_source();
+                MetalKernel::new_strided(
+                    &self.stream,
+                    "et_inkling2_xattn_pass2_gate",
+                    &["partials", "sums", "maxs", "gate"],
+                    &["out"],
+                    &src,
+                    "",
+                )
+                .expect("xattn p2_gate kernel creation failed")
+            });
+            let out_shape = [1, length, hq * d];
+            let mut outs = unsafe {
+                p2g.call(
+                    &[partials, sums, maxs, gate.clone()],
+                    &[(&out_shape[..], gate.dtype())],
+                    [hq * length * 1024, 1, 1],
+                    [1024, 1, 1],
+                    &[
+                        ("T", TemplateArg::DType(q.dtype())),
+                        ("GT", TemplateArg::DType(gate.dtype())),
+                        ("D", TemplateArg::Int(d as i32)),
+                        ("HQ", TemplateArg::Int(hq as i32)),
+                        ("L", TemplateArg::Int(length as i32)),
+                        ("BLOCKS", TemplateArg::Int(blocks as i32)),
+                    ],
+                )?
+            };
+            return Ok(outs.remove(0));
+        }
+
+        let p2 = self.xattn_p2.get_or_init(|| {
+            MetalKernel::new(
+                &self.stream,
+                "et_inkling2_xattn_pass2",
+                &["partials", "sums", "maxs"],
+                &["out"],
+                XATTN_PASS2,
+                "",
+            )
+            .expect("xattn p2 kernel creation failed")
+        });
+        let out_shape = [hq * length, d];
+        let out = unsafe {
+            p2.call(
+                &[partials, sums, maxs],
+                &[(&out_shape[..], q.dtype())],
+                [hq * length * 1024, 1, 1],
+                [1024, 1, 1],
+                &[
+                    ("T", TemplateArg::DType(q.dtype())),
+                    ("D", TemplateArg::Int(d as i32)),
+                    ("BLOCKS", TemplateArg::Int(blocks as i32)),
+                ],
+            )?
+        }
+        .remove(0);
+        out.reshape(&[1, hq, length, d])
+    }
+
+    /// Quantize `[1, H, L, 128]` BF16/F16 KV tensor into symmetric INT8 (`U8` bit-pattern)
+    /// `[1, H, L, 128]` + per-(head, token) F16 scales `[1, H, L]`.
+    pub fn kv_quantize_q8(&self, x: &Array) -> Result<(Array, Array)> {
+        let h = x.shape()[1];
+        let l = x.shape()[2];
+        let d = x.shape()[3];
+        if d != 128 {
+            return Err(Error::Contract("kv_quantize_q8 requires head_dim == 128"));
+        }
+        let k = self.kv_quant_q8.get_or_init(|| {
+            MetalKernel::new(
+                &self.stream,
+                "apx_inkling2_kv_quantize_q8",
+                &["x"],
+                &["out_q8", "out_sc"],
+                KV_QUANTIZE_Q8_SOURCE,
+                "",
+            )
+            .expect("kv_quantize_q8 kernel creation failed")
+        });
+        let q_shape = [1, h, l, 128];
+        let s_shape = [1, h, l];
+        let mut outs = unsafe {
+            k.call(
+                std::slice::from_ref(x),
+                &[(&q_shape[..], MlxDType::U8), (&s_shape[..], MlxDType::F16)],
+                [32, h, l],
+                [32, 1, 1],
+                &[
+                    ("T", TemplateArg::DType(x.dtype())),
+                    ("L", TemplateArg::Int(l as i32)),
+                ],
+            )?
+        };
+        let sc = outs.pop().unwrap();
+        let q8 = outs.pop().unwrap();
+        Ok((q8, sc))
+    }
+
+    /// Dequantize `[1, H, L, 128]` Q8 KV + `[1, H, L]` F16 scales back to `out_dtype`.
+    pub fn kv_dequantize_q8(&self, q8: &Array, sc: &Array, out_dtype: MlxDType) -> Result<Array> {
+        let h = q8.shape()[1];
+        let l = q8.shape()[2];
+        let k = self.kv_dequant_q8.get_or_init(|| {
+            MetalKernel::new(
+                &self.stream,
+                "apx_inkling2_kv_dequantize_q8",
+                &["q8", "sc_in"],
+                &["out"],
+                KV_DEQUANTIZE_Q8_SOURCE,
+                "",
+            )
+            .expect("kv_dequantize_q8 kernel creation failed")
+        });
+        let out_shape = [1, h, l, 128];
+        let mut outs = unsafe {
+            k.call(
+                &[q8.clone(), sc.clone()],
+                &[(&out_shape[..], out_dtype)],
+                [32, h, l],
+                [32, 1, 1],
+                &[
+                    ("T", TemplateArg::DType(out_dtype)),
+                    ("L", TemplateArg::Int(l as i32)),
+                ],
+            )?
+        };
+        Ok(outs.remove(0))
+    }
+
+    /// 2-pass exact multi-row attention reading Q8 Global KV directly from DRAM (`2x` lower BW).
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_attention_exact_q8(
+        &self,
+        q: &Array,
+        k_q8: &Array,
+        k_sc: &Array,
+        v_q8: &Array,
+        v_sc: &Array,
+        rel: &Array,
+        sink: &Array,
+        scale: f32,
+        base: usize,
+        blocks: usize,
+        gate: Option<&Array>,
+        tree_alts: usize,
+    ) -> Result<Array> {
+        let (_, hq, length, d) = (q.shape()[0], q.shape()[1], q.shape()[2], q.shape()[3]);
+        let hkv = k_q8.shape()[1];
+        let r = rel.shape()[3];
+        let gqa = hq / hkv;
+        let p1 = self.xattn_p1_rows_xr_q8_tg.get_or_init(|| {
+            let src = xattn_pass1_rows_xr_q8_tg_source();
+            MetalKernel::new_strided(
+                &self.stream,
+                "apx_inkling2_xattn_pass1_rows_xr_q8_tg",
+                &["q", "k", "k_sc", "v", "v_sc", "rel", "sinks", "scale", "dims"],
+                &["partials", "sums", "maxs"],
+                &src,
+                "",
+            )
+            .expect("xattn_p1_rows_xr_q8_tg kernel creation failed")
+        });
+        let scale_a = self.cached_scale(scale)?;
+        let dims_a = Array::from_i32(&self.stream, &[1], &[base as i32])?;
+        let p_shape = [hq * length, blocks, d];
+        let sm_shape = [hq * length, blocks];
+        let mut p1_outs = unsafe {
+            p1.call(
+                &[
+                    q.clone(),
+                    k_q8.clone(),
+                    k_sc.clone(),
+                    v_q8.clone(),
+                    v_sc.clone(),
+                    rel.clone(),
+                    sink.clone(),
+                    scale_a,
+                    dims_a,
+                ],
+                &[
+                    (&p_shape[..], q.dtype()),
+                    (&sm_shape[..], MlxDType::F32),
+                    (&sm_shape[..], MlxDType::F32),
+                ],
+                [32 * hkv, gqa * length, blocks],
+                [32, gqa * length, 1],
+                &[
+                    ("T", TemplateArg::DType(q.dtype())),
+                    ("D", TemplateArg::Int(d as i32)),
+                    ("HQ", TemplateArg::Int(hq as i32)),
+                    ("GQA", TemplateArg::Int(gqa as i32)),
+                    ("L", TemplateArg::Int(length as i32)),
+                    ("R", TemplateArg::Int(r as i32)),
                     ("BLOCKS", TemplateArg::Int(blocks as i32)),
                     ("TREE_ALTS", TemplateArg::Int(tree_alts as i32)),
                 ],
