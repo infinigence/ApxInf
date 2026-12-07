@@ -77,3 +77,13 @@ def test_catalog_promotions_and_failures_are_bound_to_contract(tmp_path):
     assert technique["verified_on"]["board"] == "thor3"
     patch.write_text("changed")
     assert subprocess.run(command).returncode == 2
+
+
+def test_nsight_template_name_renderings_preserve_tactic_parameters():
+    from apxkda import canonical_kernel
+
+    systems = ("void cutlass::device_kernel<apxinf::WidePairGemm<"
+               "cute::tuple<cute::C<(int)128>, cute::C<(cutlass::Major)1>>>>(T1::Params)")
+    compute = "void device_kernel<WidePairGemm<tuple<C<128>, C<1>>>>(Params)"
+    assert canonical_kernel(systems) == canonical_kernel(compute)
+    assert canonical_kernel(systems) != canonical_kernel(compute.replace("C<128>", "C<64>"))

@@ -3,12 +3,16 @@
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import apxeval
 import apxkda
 
 
 ROOT = Path(__file__).resolve().parents[1]
+STEP_TIMEOUTS = {
+    "capture": 600, "map": 600, "profile": 600, "draft": 3600, "build": 3600, "self-test": 600,
+}
 
 
 def arch(value):
@@ -20,8 +24,20 @@ def configure(config, architecture):
     apxeval.line(workflow["precision"], "precision")
     for key in ("capture", "map"):
         apxeval.argv(workflow[key], key)
-    workflow["hooks"] = {key: apxeval.argv(workflow["hooks"][key], key)
-                         for key in ("profile", "draft", "build", "self_test")}
+    hooks = workflow["hooks"]
+    workflow["hooks"] = {key: apxeval.argv(hooks[key], key) for key in ("profile", "build", "self_test")}
+    workflow["hooks"]["draft"] = apxeval.argv(
+        hooks.get("draft", [sys.executable, str(ROOT / "scripts/apxkda.py"), "draft-agent"]), "draft")
+    overrides = config.get("step_timeouts_s", {})
+    if not isinstance(overrides, dict) or overrides.keys() - STEP_TIMEOUTS.keys():
+        raise ValueError("unknown workflow step timeout")
+    workflow["step_timeouts_s"] = {
+        key: apxeval.number(overrides.get(key, limit), key, minimum=1)
+        for key, limit in STEP_TIMEOUTS.items()
+    }
+    workflow["isolated_build"] = config.get("isolated_build", False)
+    if type(workflow["isolated_build"]) is not bool:
+        raise ValueError("workflow.isolated_build must be a boolean")
     workflow["catalog"] = str(Path(workflow["catalog"]).resolve())
     hardware = Path(config["hardware"]).resolve(strict=True)
     hardware_arch = apxeval.line(apxeval.read(hardware)["arch"], "hardware.arch")
@@ -104,42 +120,100 @@ def trace_digest(capture):
     return capture["files"][str(Path(capture["directory"]) / "trace.sqlite")]
 
 
-def next_candidate(contract, capture, baseline, excluded):
+def guidance(capture, baseline):
     directory = Path(capture["directory"])
-    guidance = directory / "guidance.json"
-    document = apxeval.read(guidance)
+    document = apxeval.read(directory / "guidance.json")
     if document["run"]["baseline"] != baseline:
         raise ValueError("guidance belongs to a different baseline")
+    return document
+
+
+def launch_for(contract, capture, baseline, operator):
+    directory = Path(capture["directory"])
+    guidance_path = directory / "guidance.json"
+    source_map = directory / "source-map.json"
+    if not apxeval.read(source_map)["calls"].get(operator):
+        return None
+    locations = apxkda.locate(guidance_path, source_map, Path(contract["repo"]),
+                              baseline["revision"], only=operator)["operators"]
+    launches = [launch for launch in locations[operator]["launches"]
+                if launch["exclusive"] and launch["activities"]]
+    return max(launches, key=lambda row: sum(
+        activity["end_ns"] - activity["start_ns"] for activity in row["activities"]), default=None)
+
+
+def next_candidate(contract, capture, baseline, excluded):
+    document = guidance(capture, baseline)
     for item in document["candidates"]:
         operator = item["id"]
         if operator in excluded:
             continue
-        locations = apxkda.locate(guidance, directory / "source-map.json", Path(contract["repo"]),
-                                  baseline["revision"], only=operator)["operators"]
-        launches = [launch for launch in locations[operator]["launches"]
-                    if launch["exclusive"] and launch["activities"]]
-        if launches:
-            launch = max(launches, key=lambda row: sum(
-                activity["end_ns"] - activity["start_ns"] for activity in row["activities"]))
+        launch = launch_for(contract, capture, baseline, operator)
+        if launch:
             return operator, launch
     return None
 
 
-def prepare(directory, contract, current, capture, operator, launch, execute):
+def plan(capture, baseline, target_p50_ms):
+    document = guidance(capture, baseline)
+    candidates = document["candidates"]
+    gap = sum(item["gap_ms"] for item in candidates)
+    # Give overlapping activity only one share of elapsed GPU time.
+    timing = apxeval.read(Path(capture["directory"]) / "timing.json")
+    activity_ids = {activity for item in candidates for activity in item["activity_ids"]}
+    intervals = sorted((row["start_ns"], row["end_ns"]) for row in timing["activities"]
+                       if row["id"] in activity_ids)
+    busy_ns, right = 0, 0
+    for start, end in intervals:
+        busy_ns += max(0, end - max(start, right))
+        right = max(right, end)
+    gpu_ms = sum(item["gpu_ms"] for item in candidates)
+    covered_ms = min(baseline["p50"], busy_ns / 1e6, gpu_ms)
+    projected_gap = covered_ms * (gap / gpu_ms) if gpu_ms else 0
+    unattributed = len(document["unresolved"]) + len(document["mapped_without_nominal"])
+    requested = target_p50_ms
+    if requested is None and (candidates or not unattributed):
+        requested = baseline["p50"] - projected_gap
+    fraction = 1
+    if target_p50_ms is not None and projected_gap:
+        fraction = min(1, max(0, baseline["p50"] - target_p50_ms) / projected_gap)
+    return {
+        "baseline": baseline, "capture": capture["directory"], "target_p50_ms": requested,
+        "target_is_estimate": target_p50_ms is None, "screening_gap_ms": gap,
+        "projected_gap_ms": projected_gap, "covered_gpu_ms": covered_ms,
+        "unattributed": unattributed,
+        "operators": [{
+            "id": item["id"], "initial_gpu_ms": item["gpu_ms"], "gap_ms": item["gap_ms"],
+            "target_gpu_ms": (item["nominal_ms"] if fraction == 1
+                              else item["gpu_ms"] - fraction * item["gap_ms"]),
+        } for item in candidates],
+    }
+
+
+def prepare(directory, contract, current, capture, operator, launch, execute, *, search=None, timeout=None):
     workflow = contract["workflow"]
     folder = directory / "kda"
     source = Path(capture["directory"])
     job = directory / "job.json"
-    apxeval.write(job, {
+    config = {
         "revision": current["revision"], "arch": arch(contract["arch"]), "board": contract["board"],
         "launch": launch["id"], "kernel_token": launch["kernel"].split("(")[0].strip(),
         "candidate": operator, "hooks": workflow["hooks"], "baseline": current,
         "run_contract": contract,
-    })
-    execute("prepare", [sys.executable, ROOT / "scripts/apxkda.py", "prepare",
-                        "--job", job, "--guidance", source / "guidance.json",
-                        "--source-map", source / "source-map.json", "--repo", contract["repo"],
-                        "--catalog", workflow["catalog"], "--out", folder])
+    }
+    if search is not None:
+        config["search"] = search
+    apxeval.write(job, config)
+    if search is None:
+        execute("prepare", [sys.executable, ROOT / "scripts/apxkda.py", "prepare",
+                            "--job", job, "--guidance", source / "guidance.json",
+                            "--source-map", source / "source-map.json", "--repo", contract["repo"],
+                            "--catalog", workflow["catalog"], "--out", folder])
+    elif not apxkda.prepare(SimpleNamespace(
+            job=job, out=folder, repo=Path(contract["repo"]), guidance=source / "guidance.json",
+            source_map=source / "source-map.json", catalog=workflow["catalog"]),
+            execute=execute, timeout=timeout):
+        return {"no_candidate": apxeval.read(folder / "no-candidate.json")["reason"]}
     prepared = apxeval.read(folder / "frozen-recipe.json")
     if prepared["baseline"] != current["variant"]:
         raise ValueError("KDA prepared against a different baseline variant")
@@ -152,6 +226,9 @@ def prepare(directory, contract, current, capture, operator, launch, execute):
     worktree = folder / "worktree"
     worktree_command = ["git", "-C", worktree]
     patch = folder / "candidate.diff"
+    head = subprocess.check_output([*worktree_command, "rev-parse", "HEAD"], text=True, timeout=10).strip()
+    if head != current["revision"]:
+        raise ValueError("KDA worktree revision changed during preparation")
     if subprocess.check_output([*worktree_command, "diff", "--binary", "HEAD"], timeout=10) != patch.read_bytes():
         raise ValueError("KDA worktree changed after preparation")
     execute("commit", [*worktree_command, "-c", "user.name=ApxInf optimizer",
@@ -162,6 +239,9 @@ def prepare(directory, contract, current, capture, operator, launch, execute):
             [*worktree_command, "rev-parse", "HEAD"], text=True, timeout=10).strip(),
         "files": prepared["frozen_files"], "batch": folder / "batch.json",
         "draft": apxeval.read(folder / "draft.json"),
+        **({"patch_id": subprocess.check_output(
+            ["git", "patch-id", "--stable"], input=patch.read_bytes(), timeout=10,
+        ).decode().split()[0]} if search is not None else {}),
     }
 
 

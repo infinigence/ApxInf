@@ -148,10 +148,16 @@ def contract(args):
                            "--contract", str(output / "contract.json"),
                            "--out", str(output / "evaluation")])
     output.mkdir(parents=True)
+    operator_target = getattr(args, "operator_target", None)
     write(output / "contract.json", {
         "schema_version": 1, "batch": batch, "recipe": recipe,
         "approach": approach, "expected_ms": expected_ms,
+        **({"operator_target": operator_target} if operator_target is not None else {}),
     })
+    operator_goal = "\n"
+    if operator_target is not None:
+        operator_goal = (f"\nOperator GPU time per replay: {operator_target['current_gpu_ms']:.6g} ms. "
+                         f"Search goal: {operator_target['target_gpu_ms']:.6g} ms.\n")
     (output / "CONTRACT.md").write_text(f"""# KDA task — {batch['candidate']['label']}
 
 ## Objective
@@ -160,8 +166,7 @@ Reduce end-to-end p50 for {recipe['workload']}.
 Baseline p50: {policy['baseline_p50_ms']} ms. Minimum paired improvement:
 {policy['min_improvement_ms']} ms. Agent estimate: {expected_ms} ms.
 Approach: {approach}
-
-## Constraints
+{operator_goal}## Constraints
 
 Use the workload, input files and executables pinned in `contract.json`.
 Numerical requirement: {recipe['numerical_requirement']}

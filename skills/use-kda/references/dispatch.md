@@ -37,3 +37,13 @@ arguments to stop after diagnosis, drafting, build and isolated self-test.
 It supplies `baseline` and `run_contract` in the job, which appear as JSON files
 in the preparation directory. The coordinator owns the paired evaluation,
 promotion and recapture in this mode.
+
+For concurrent operator search, the coordinator also supplies `search.json`.
+Read its measured and target GPU time, launch evidence, and attempt history.
+Produce one distinct tracked patch and `draft.json`. When further exploration
+needs missing evidence, write `no-candidate.json` with a one-line `reason` and
+exit successfully. A later attempt receives previous attempt paths, including
+superseded patches and failed evaluations. Keep drafts host-only and use the
+provided profile and self-test hooks for board work. Build and report a unique
+candidate executable in the attempt directory. For a shared build staging path,
+keep the coordinator's default serialization.

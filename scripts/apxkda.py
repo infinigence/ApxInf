@@ -93,18 +93,15 @@ def locate(guidance_path, source_map, repo, revision=None, *, only=None):
             "operators": result, "unresolved": guidance["unresolved"]}
 
 
-def run_hook(command, out, worktree, label):
-    log = out / f"{label}.log"
-    with log.open("xb") as stream:
-        subprocess.run(evaluator.argv(command, label) + [str(out), str(worktree)],
-                       stdout=stream, stderr=subprocess.STDOUT, check=True)
+def run_hook(command, out, worktree, label, execute):
+    execute(label, evaluator.argv(command, label) + [str(out), str(worktree)])
 
 
-def diagnose(report, arch, state, folder, catalog=None, model=None, operator=None):
+def diagnose(report, arch, state, folder, catalog=None, model=None, operator=None, *, timeout=None):
     ncu = ROOT / "skills/ncu-report"
     judge = subprocess.check_output([sys.executable, "-m", "ncu_report", "judge", "--arch", arch,
                                      "--report", report, "--show-slots"], text=True,
-                                    env={**os.environ, "PYTHONPATH": str(ncu / "scripts")})
+                                     env={**os.environ, "PYTHONPATH": str(ncu / "scripts")}, timeout=timeout)
     (folder / "judge.txt").write_text(judge)
     cause, = [line.split()[1] for line in judge.splitlines() if line.startswith("primary: ")]
     state = state or cause
@@ -113,25 +110,66 @@ def diagnose(report, arch, state, folder, catalog=None, model=None, operator=Non
                "--cause", cause, "--json"]
     if catalog:
         command.extend(["--catalog", catalog, "--model", model, "--operator", operator])
-    (folder / "wiki.json").write_text(subprocess.check_output(command, text=True))
+    (folder / "wiki.json").write_text(subprocess.check_output(command, text=True, timeout=timeout))
     evaluator.write(folder / "diagnosis.json", {"arch": arch, "state": state, "cause": cause,
                                               "report_sha256": evaluator.digest(report)})
     return state, cause
 
 
-def prepare(args):
+def canonical_kernel(name):
+    """Normalize Nsight's alternate C++ template renderings."""
+    signature = re.sub(r"\([^()]*\)$", "", name.strip())
+    signature = re.sub(r"(?:\b[A-Za-z_]\w*::)+", "", signature)
+    signature = re.sub(r"\((?:int|unsigned int|Major|ScaleIn)\)", "", signature)
+    return re.sub(r"\s+", "", signature)
+
+
+def execute_logged(folder, label, command):
+    with (folder / f"{label}.log").open("xb") as stream:
+        subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, check=True)
+
+
+def draft_agent(folder, worktree):
+    prompt = """Explore one new approach for this ApxInf KDA operator and implement its candidate.
+Read search.json for its GPU-time target and attempt history, target.json for the attributed source,
+and diagnosis.json, judge.txt, and wiki.json for the measured diagnosis and technique evidence.
+Read baseline.json and run-contract.json for the workload and numerical constraints.
+Preserve other operators' changes and the workload contract. Use only this attempt's checkout and
+output directory for writes. The coordinator runs GPU profiling, build, self-test and A/B through
+its hooks. Use offline source inspection while drafting. Preserve measured failures in your plan
+and investigate a distinct approach when possible. The previous attempt directories contain their
+draft, patch, logs and evaluation evidence. Adapt a promising superseded patch to the current baseline.
+
+Leave the candidate as a tracked diff against the checked-out revision for the coordinator to commit.
+Write draft.json in the output directory with approach, expected_ms (estimated end-to-end saving),
+technique and precondition. If the current evidence leaves no viable new approach, write
+no-candidate.json with a one-line reason instead.
+
+Output directory: {folder}
+Checkout: {worktree}
+"""
+    subprocess.run(
+        ["codex", "exec", "--json", "--sandbox", "workspace-write",
+         "--cd", str(worktree), "--add-dir", str(folder), "-"],
+        input=prompt.format(folder=folder, worktree=worktree), text=True, check=True,
+    )
+
+
+def prepare(args, *, execute=None, timeout=None):
     config = evaluator.read(args.job)
     folder = args.out.resolve()
     folder.mkdir(parents=True, exist_ok=False)
+    if execute is None:
+        execute = lambda label, command: execute_logged(folder, label, command)
     repo = args.repo.resolve()
     commit = subprocess.check_output(["git", "-C", repo, "rev-parse", config["revision"] + "^{commit}"],
-                                     text=True).strip()
-    if "baseline" in config:
-        evaluator.write(folder / "baseline.json", config["baseline"])
-    if "run_contract" in config:
-        evaluator.write(folder / "run-contract.json", config["run_contract"])
+                                      text=True, timeout=timeout).strip()
+    for key, name in (("baseline", "baseline"), ("run_contract", "run-contract"), ("search", "search")):
+        if key in config:
+            evaluator.write(folder / f"{name}.json", config[key])
     worktree = folder / "worktree"
-    subprocess.run(["git", "-C", repo, "worktree", "add", "--detach", worktree, commit], check=True)
+    subprocess.run(["git", "-C", repo, "worktree", "add", "--detach", worktree, commit],
+                   check=True, timeout=timeout)
     batch = folder / "batch.json"
     evaluator.plan(SimpleNamespace(guidance=args.guidance, candidate=config.get("candidate"), out=batch))
     selected = evaluator.read(batch)
@@ -150,13 +188,17 @@ def prepare(args):
         raise ValueError("profiling hook needs an exclusive, individually attributed kernel family")
     evaluator.write(folder / "target.json", {"operator": operator, "launch": launch,
                                             "sites": location["sites"], "revision": commit})
-    run_hook(config["hooks"]["profile"], folder, worktree, "profile")
+    run_hook(config["hooks"]["profile"], folder, worktree, "profile", execute)
     report = folder / "baseline.csv"
     with report.open() as stream:
         rows = list(csv.DictReader(stream))
     profiled, = [row for row in rows if row["ID"]]
     token = config["kernel_token"]
-    if token not in launch["kernel"] or token not in profiled["Kernel Name"]:
+    observed = profiled["Kernel Name"]
+    expected = launch["kernel"]
+    same_symbol = (canonical_kernel(expected) == canonical_kernel(observed)
+                   if "<" in expected else token in observed)
+    if token not in expected or not same_symbol:
         raise ValueError("profile kernel differs from the selected trace family")
     for field, key in (("Grid Size", "grid"), ("Block Size", "block")):
         if list(map(int, re.findall(r"\d+", profiled[field]))) != launch[key]:
@@ -169,19 +211,25 @@ def prepare(args):
             raise ValueError("profile dynamic shared memory differs from the selected trace family")
 
     state, cause = diagnose(report, arch, config.get("state"), folder, args.catalog,
-                            selected["run"]["model"], operator)
-    run_hook(config["hooks"]["draft"], folder, worktree, "draft")
+                            selected["run"]["model"], operator, timeout=timeout)
+    run_hook(config["hooks"]["draft"], folder, worktree, "draft", execute)
+    no_candidate = folder / "no-candidate.json"
+    if "search" in config and no_candidate.is_file():
+        evaluator.line(evaluator.read(no_candidate)["reason"], "no candidate reason")
+        return False
     draft = evaluator.read(folder / "draft.json")
     for field in ("technique", "precondition", "approach"):
         evaluator.line(draft[field], field)
     evaluator.number(draft["expected_ms"], "expected_ms")
     patch = folder / "candidate.diff"
-    patch.write_bytes(subprocess.check_output(["git", "-C", worktree, "diff", "--binary", "HEAD"]))
+    patch.write_bytes(subprocess.check_output(["git", "-C", worktree, "diff", "--binary", "HEAD"],
+                                              timeout=timeout))
     if not patch.stat().st_size:
         raise ValueError("draft hook must produce a tracked source change")
-    run_hook(config["hooks"]["build"], folder, worktree, "build")
-    run_hook(config["hooks"]["self_test"], folder, worktree, "self-test")
-    if patch.read_bytes() != subprocess.check_output(["git", "-C", worktree, "diff", "--binary", "HEAD"]):
+    run_hook(config["hooks"]["build"], folder, worktree, "build", execute)
+    run_hook(config["hooks"]["self_test"], folder, worktree, "self-test", execute)
+    if patch.read_bytes() != subprocess.check_output(["git", "-C", worktree, "diff", "--binary", "HEAD"],
+                                                     timeout=timeout):
         raise ValueError("tracked source changed after drafting")
     recipe = evaluator.read(folder / "recipe.json")
     if "baseline" in config and recipe["baseline"] != config["baseline"]["variant"]:
@@ -198,6 +246,7 @@ def prepare(args):
         "board": config["board"], "date": datetime.date.today().isoformat(),
         "revision": commit, "model": selected["run"]["model"], "patch": str(patch),
     })
+    return True
 
 
 def record(folder, catalog, timeout=None, *, task=None):
@@ -210,7 +259,8 @@ def record(folder, catalog, timeout=None, *, task=None):
 
 
 def run(args):
-    prepare(args)
+    if not prepare(args):
+        return 2
     folder = args.out.resolve()
     config = evaluator.read(args.job)
     batch = folder / "batch.json"
@@ -225,13 +275,18 @@ def run(args):
         return code
     record(folder, args.catalog)
     if code == 0 and "refresh" in config["hooks"]:
-        run_hook(config["hooks"]["refresh"], folder, folder / "worktree", "refresh")
+        run_hook(config["hooks"]["refresh"], folder, folder / "worktree", "refresh",
+                 lambda label, command: execute_logged(folder, label, command))
     return code
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True)
+    agent = commands.add_parser("draft-agent", help="prepare one KDA draft with Codex")
+    agent.add_argument("folder", type=Path)
+    agent.add_argument("worktree", type=Path)
+    agent.set_defaults(run="draft-agent")
     diagnostic = commands.add_parser("diagnose")
     diagnostic.add_argument("--report", type=Path, required=True)
     diagnostic.add_argument("--arch", required=True)
@@ -250,6 +305,9 @@ def main():
             command.add_argument("--catalog", type=Path, required=True)
     args = parser.parse_args()
     try:
+        if args.run == "draft-agent":
+            draft_agent(args.folder, args.worktree)
+            return 0
         if args.run == "diagnose":
             args.out.mkdir(parents=True, exist_ok=False)
             diagnose(args.report, args.arch, args.state, args.out)
@@ -258,7 +316,7 @@ def main():
             evaluator.write(args.out, locate(args.guidance, args.source_map, args.repo))
             return 0
         if args.run == "prepare":
-            return prepare(args)
+            return 0 if prepare(args) else 2
         return run(args)
     except (KeyError, ValueError, OSError, subprocess.SubprocessError) as error:
         print(f"apxkda: {error}", file=sys.stderr)
