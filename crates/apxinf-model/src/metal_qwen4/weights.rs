@@ -192,10 +192,19 @@ impl Take {
         })
     }
 
+    /// The checkpoint stores depthwise kernels as `[channels, 1, taps]`; the
+    /// convolution kernel wants `[channels, taps, 1]`.
     fn conv(&mut self, name: &str, channels: usize, kernel: usize) -> Result<DepthwiseConv> {
-        Ok(DepthwiseConv {
-            weight: self.bf16(&format!("{name}.weight"), &[channels, 1, kernel])?,
-        })
+        let weight = self
+            .bf16(&format!("{name}.weight"), &[channels, 1, kernel])?
+            .transpose(&[0, 2, 1])?;
+        if weight.shape() != [channels, kernel, 1] {
+            return Err(Error::Other(format!(
+                "`{name}` convolved weight has shape {:?}, expected [{channels}, {kernel}, 1]",
+                weight.shape()
+            )));
+        }
+        Ok(DepthwiseConv { weight })
     }
 }
 
@@ -250,10 +259,19 @@ fn requantize_expert(
         }
     }
     let dense = Array::from_f32(stream, &[1, rows, cols], &scaled)?;
-    let [packed, scales, _] = dense.quantize(EXPERT_GROUP, EXPERT_BITS)?;
+    // The shared-exponent layout is the whole point: an affine quantization
+    // would produce different bytes and a different resident size.
+    let [packed, scales, _] = dense.quantize_mode(EXPERT_GROUP, EXPERT_BITS, QuantMode::Mxfp8)?;
     // `quantize` in affine mode returns biases; the shared-exponent layout has
     // none, so the third output is ignored rather than retained.
     stream.eval(&[packed.clone(), scales.clone()])?;
+    if packed.dtype() != MlxDType::U32 || scales.dtype() != MlxDType::U8 {
+        return Err(Error::Other(format!(
+            "requantized expert has dtypes {:?}/{:?}, expected uint32 packed weights and uint8 shared exponents",
+            packed.dtype(),
+            scales.dtype()
+        )));
+    }
     Ok((packed, scales))
 }
 
@@ -412,8 +430,20 @@ fn stack_experts(
         packed.push(p);
         scales.push(s);
     }
-    let weight = Array::concat(&packed.iter().collect::<Vec<_>>(), 0)?.squeeze(&[1])?;
-    let scales = Array::concat(&scales.iter().collect::<Vec<_>>(), 0)?.squeeze(&[1])?;
+    // Each expert quantizes as `[1, rows, cols]` with the last axis packed, so
+    // concatenating along the leading axis yields `[experts, rows, cols/4]`
+    // directly. No axis has to be dropped.
+    let weight = Array::concat(&packed.iter().collect::<Vec<_>>(), 0)?;
+    let scales = Array::concat(&scales.iter().collect::<Vec<_>>(), 0)?;
+    let want_weight = [experts, rows, cols / 4];
+    let want_scales = [experts, rows, cols / EXPONENT_GROUP];
+    if weight.shape() != want_weight || scales.shape() != want_scales {
+        return Err(Error::Other(format!(
+            "stacked expert projection has shape {:?}/{:?}, expected {want_weight:?}/{want_scales:?}",
+            weight.shape(),
+            scales.shape()
+        )));
+    }
     stream.eval(&[weight.clone(), scales.clone()])?;
     Ok(ExpertProjection { weight, scales })
 }
@@ -430,9 +460,13 @@ impl Weights {
         // tower and the multi-token-prediction head stay on disk.
         let shards = apxinf_loader::safetensors::safetensors_files(directory)
             .map_err(Error::Other)?;
+        // The per-layer embedding table and the routed experts are read
+        // through the raw shard reader, not the device loader, so they are
+        // excluded here as well as skipped by name.
         let keep = |name: &str| {
             (name.starts_with(prefix) || name == "lm_head.weight")
                 && !name.contains(".experts.")
+                && !name.contains(".ple_embedding.")
                 && !name.starts_with("model.visual")
                 && !name.contains(".mtp.")
         };
