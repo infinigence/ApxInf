@@ -22,6 +22,12 @@ pub fn register_builtin_models() {
     registry::register("metal_minicpm5", crate::metal_minicpm5::load);
     #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
     registry::register("metal_qwen3", crate::metal_qwen3::load);
+    // The checkpoint declares model_type "qwen4_exp"; register both the
+    // prefixed name and the checkpoint's own spelling so detection resolves.
+    #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+    registry::register("metal_qwen4", crate::metal_qwen4::load);
+    #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+    registry::register("metal_qwen4_exp", crate::metal_qwen4::load);
     #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
     registry::register("metal_qwen_image", crate::metal_qwen_image::load);
     #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]

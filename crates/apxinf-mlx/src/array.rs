@@ -653,6 +653,22 @@ impl Array {
         ints.extend(dims(shape)?);
         stream.op(79, &[value], &ints, &[])
     }
+    /// Elementwise `a > b`.
+    pub fn greater(&self, other: &Self) -> Result<Self> {
+        self.stream().op(81, &[self, other], &[], &[])
+    }
+    /// Elementwise `a >= b`.
+    pub fn greater_equal(&self, other: &Self) -> Result<Self> {
+        self.stream().op(82, &[self, other], &[], &[])
+    }
+    /// Elementwise `a < b`.
+    pub fn less(&self, other: &Self) -> Result<Self> {
+        self.stream().op(83, &[self, other], &[], &[])
+    }
+    /// Elementwise logical conjunction.
+    pub fn logical_and(&self, other: &Self) -> Result<Self> {
+        self.stream().op(84, &[self, other], &[], &[])
+    }
     pub fn argmax(&self, axis: i32) -> Result<Self> {
         self.stream().op(21, &[self], &[axis], &[])
     }

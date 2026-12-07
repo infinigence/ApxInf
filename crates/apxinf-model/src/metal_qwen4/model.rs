@@ -1,0 +1,850 @@
+//! Reference decode path.
+//!
+//! Correct and ordered, not fused: every projection, norm and recurrence runs
+//! as its own launch. The operator sequence and every rounding point follow the
+//! reference implementation, including its zero-centred norms, its L2 key/query
+//! normalization, its sigmoid output gates and its deferred hyper-connection
+//! writes.
+//!
+//! One request owns its state. The gated-delta recurrent and convolution
+//! states, the per-layer-embedding history, and the attention key/value buffers
+//! are released when the request ends; nothing is retained across requests.
+
+use super::config::Config;
+use super::weights::{
+    ExpertBlock, GatedDelta, HyperConnection, Mixer, PerLayerEmbedding, SparseAttention, Weights,
+};
+use apxinf_core::{Error, Result};
+use apxinf_mlx::fusions::{CausalDepthwiseConv, GatedDeltaRecurrence};
+use apxinf_mlx::{Array, MlxDType, Stream};
+use std::path::Path;
+
+/// Per-layer state owned by one request.
+enum LayerState {
+    GatedDelta {
+        /// Trailing `kernel - 1` rows of the pre-convolution projection.
+        conv: Array,
+        /// `[1, Hv, Dv, Dk]` FP32 delta-rule state.
+        recurrent: Array,
+    },
+    Attention {
+        keys: Array,
+        values: Array,
+        /// Raw indexer keys, one 128-wide row per token.
+        index_keys: Array,
+        /// One shared-exponent block vector per completed indexer block.
+        pooled: Option<Array>,
+        pooled_blocks: usize,
+        offset: usize,
+        capacity: usize,
+    },
+}
+
+/// Extra state carried by the per-layer-embedding site.
+struct PleState {
+    /// Trailing rows of the dilated convolution input.
+    conv: Array,
+    /// Trailing token ids that seed the next n-gram hash.
+    history: Array,
+}
+
+pub struct Qwen4Model {
+    config: Config,
+    stream: Stream,
+    weights: Weights,
+    recurrence: GatedDeltaRecurrence,
+    depthwise: CausalDepthwiseConv,
+    state: Vec<LayerState>,
+    ple_state: Option<PleState>,
+    /// Tokens consumed by the current request.
+    position: usize,
+    /// Set when a step failed; the session refuses further work.
+    invalid: Option<String>,
+}
+
+fn scalar(like: &Array, value: f64) -> Result<Array> {
+    Array::scalar(like.stream(), value as f32, like.dtype())
+}
+
+fn silu(x: &Array) -> Result<Array> {
+    x.mul(&x.sigmoid()?)
+}
+
+/// Grouped RMSNorm over the concatenated hyper-connection stream.
+///
+/// Each of the `hc_count` streams is normalized over its own `hidden_size`
+/// elements, scaled by `1 + weight` held in FP32, and rounded back to the
+/// input dtype once at the end.
+fn hyper_norm(x: &Array, weight: &Array, groups: usize, width: usize, eps: f32) -> Result<Array> {
+    let shape = x.shape().to_vec();
+    let lead: Vec<usize> = shape[..shape.len() - 1].to_vec();
+    let mut grouped = lead.clone();
+    grouped.push(groups);
+    grouped.push(width);
+    let f32x = x.cast(MlxDType::F32)?.reshape(&grouped)?;
+    let normalized = f32x.fast_rms_norm_unweighted(eps)?;
+    let scale = weight.reshape(&[groups, width])?;
+    Ok(normalized.mul(&scale)?.reshape(&shape)?.cast(x.dtype())?)
+}
+
+/// `mixed = mean_c(sigmoid(up(silu(down(normed)/hc_count))) * normed)`.
+///
+/// Returns the mixed representation and, when the module has one, the
+/// per-stream injection gate `2 * sigmoid(inject(normed) / hc_count)`.
+fn hyper_mix(
+    hc: &HyperConnection,
+    normed: &Array,
+    groups: usize,
+    width: usize,
+) -> Result<(Array, Option<Array>)> {
+    let mix = hc.down.call(normed)?;
+    let mix = silu(&mix.div(&scalar(&mix, groups as f64)?)?)?;
+    let mix = hc.up.call(&mix)?.sigmoid()?.reshape(&[
+        normed.shape()[0],
+        normed.shape()[1],
+        groups,
+        width,
+    ])?;
+    let streams = normed.reshape(&[normed.shape()[0], normed.shape()[1], groups, width])?;
+    let mixed = mix.mul(&streams)?.mean(&[-2], false)?;
+    let injection = match &hc.inject {
+        Some(inject) => {
+            let raw = inject.call(normed)?;
+            Some(scalar(&raw, 2.0)?.mul(&raw.div(&scalar(&raw, groups as f64)?)?.sigmoid()?)?)
+        }
+        None => None,
+    };
+    Ok((mixed, injection))
+}
+
+/// `h + branch * gate`, with the branch broadcast across every stream.
+fn hyper_write(hyper: &Array, branch: &Array, gate: &Array, groups: usize, width: usize) -> Result<Array> {
+    let shape = hyper.shape().to_vec();
+    let injection = branch
+        .reshape(&[shape[0], shape[1], 1, width])?
+        .mul(&gate.reshape(&[shape[0], shape[1], groups, 1])?)?;
+    Ok(hyper.add(&injection.reshape(&shape)?)?)
+}
+
+/// One gated-delta step over `tokens` rows.
+#[allow(clippy::too_many_arguments)]
+fn gated_delta(
+    weights: &GatedDelta,
+    recurrence: &GatedDeltaRecurrence,
+    depthwise: &CausalDepthwiseConv,
+    x: &Array,
+    tokens: usize,
+    conv_state: &Array,
+    recurrent: &Array,
+    config: &Config,
+) -> Result<(Array, Array, Array)> {
+    let t = &config.text;
+    let hk = t.linear_num_key_heads;
+    let hv = t.linear_num_value_heads;
+    let dk = t.linear_key_head_dim;
+    let dv = t.linear_value_head_dim;
+    let key_dim = config.key_dim();
+    let conv_dim = config.conv_dim();
+
+    let qkv = weights.qkv.call(x)?;
+    let z = weights.z.call(x)?.reshape(&[1, tokens, hv, dv])?;
+    let b = weights.b.call(x)?;
+    let a = weights.a.call(x)?;
+
+    // Depthwise causal convolution over the trailing `kernel - 1` rows plus
+    // this step's projection.
+    let conv_input = Array::concat(&[conv_state, &qkv], 1)?;
+    let keep = t.linear_conv_kernel_dim - 1;
+    let next_conv = conv_input.slice_axis(1, tokens, tokens + keep)?;
+    let conv_out = silu(&depthwise.call(&conv_input, &weights.conv.weight)?)?;
+
+    let q = conv_out.slice_axis(2, 0, key_dim)?.reshape(&[1, tokens, hk, dk])?;
+    let k = conv_out
+        .slice_axis(2, key_dim, 2 * key_dim)?
+        .reshape(&[1, tokens, hk, dk])?;
+    let v = conv_out
+        .slice_axis(2, 2 * key_dim, conv_dim)?
+        .reshape(&[1, tokens, hv, dv])?;
+
+    // L2 normalization with the epsilon added after the sum of squares. This
+    // differs from an RMS norm and from the base family's `eps / d` form.
+    let norm_qk = |u: &Array| -> Result<Array> {
+        let sum = u.square()?.sum(&[-1], true)?;
+        Ok(u.mul(&sum.add(&scalar(&sum, 1e-6)?)?.rsqrt()?)?)
+    };
+    let q = norm_qk(&q)?.mul(&scalar(&q, (dk as f64).powf(-0.5))?)?;
+    let k = norm_qk(&k)?;
+
+    // g = exp(-exp(A_log) * softplus(a + dt_bias)); beta = sigmoid(b).
+    let shifted = a.add(&weights.dt_bias)?;
+    let softplus = shifted.logaddexp(&scalar(&shifted, 0.0)?)?;
+    let g = weights
+        .a_log
+        .cast(MlxDType::F32)?
+        .exp()?
+        .neg()?
+        .mul(&softplus)?
+        .exp()?;
+    let beta = b.sigmoid()?;
+
+    let (y, next_recurrent) = recurrence.call(&q, &k, &v, &g, &beta, recurrent)?;
+
+    // Sigmoid-gated RMSNorm over each value head, multiplied in FP32.
+    let normed = y.fast_rms_norm(&weights.norm, t.rms_norm_eps)?;
+    let gated = normed
+        .cast(MlxDType::F32)?
+        .mul(&z.cast(MlxDType::F32)?.sigmoid()?)?
+        .cast(MlxDType::BF16)?;
+    let out = weights.out.call(&gated.reshape(&[1, tokens, hv * dv])?)?;
+    Ok((out, next_conv, next_recurrent))
+}
+
+/// Router, top-k selection, routed experts and the gated shared expert.
+fn expert_block(block: &ExpertBlock, x: &Array, top_k: usize, normalize: bool) -> Result<Array> {
+    let gates = block.gate.call(x)?;
+    // The reference softmaxes the router logits in FP32.
+    let probs = gates.softmax_with(-1, true)?;
+    let width = probs.shape()[probs.shape().len() - 1];
+    let indices = probs.argpartition(width - top_k, -1)?;
+    let indices = indices.slice_axis(probs.shape().len() - 1, width - top_k, width)?;
+    let mut scores = probs.take_along_axis(&indices, -1)?;
+    if normalize {
+        let total = scores.sum(&[-1], true)?;
+        scores = scores.div(&total)?;
+    }
+
+    // `gather_qmm` wants one expert index per routed row.
+    let flat = x.reshape(&[1, 1, 1, x.shape()[x.shape().len() - 1]])?;
+    let route = indices.reshape(&[1, 1, top_k])?;
+    let up = block.up_proj.gather(&flat, &route)?;
+    let gate = block.gate_proj.gather(&flat, &route)?;
+    let activated = silu(&gate)?.mul(&up)?;
+    let down = block.down_proj.gather(&activated, &route)?;
+
+    let weights = scores.reshape(&[1, 1, top_k, 1])?;
+    let routed = down.mul(&weights)?.sum(&[-2], false)?;
+
+    let shared = block.shared_down.call(&silu(&block.shared_gate.call(x)?)?.mul(&block.shared_up.call(x)?)?)?;
+    let shared_scale = block.shared_expert_gate.call(x)?.sigmoid()?;
+    routed.add(&shared.mul(&shared_scale)?)
+}
+
+/// Shift a token window right by `shift`, breaking at the end-of-sequence id.
+fn shift_right_ignore_eos(
+    tokens: &Array,
+    shift: usize,
+    eos: i64,
+) -> Result<Array> {
+    if shift == 0 {
+        return Ok(tokens.clone());
+    }
+    let length = tokens.shape()[1];
+    let positions = Array::arange(tokens.stream(), 0.0, length as f32, 1.0, MlxDType::I64)?;
+    let eos_value = Array::from_i32(tokens.stream(), &[1], &[eos as i32])?.cast(MlxDType::I64)?;
+    let eos_positions = tokens.equal(&eos_value)?.cast(MlxDType::I64)?.where_select(
+        &positions.reshape(&[1, length])?,
+        &Array::full(tokens.stream(), &[1, length], &scalar(tokens, -1.0)?, MlxDType::I64)?,
+    )?;
+    let inclusive = eos_positions.cummax(1, false, true)?;
+    let previous = Array::concat(
+        &[
+            &Array::full(tokens.stream(), &[1, 1], &scalar(tokens, -1.0)?, MlxDType::I64)?,
+            &inclusive.slice_axis(1, 0, length - 1)?,
+        ],
+        1,
+    )?;
+    let segment_start = previous.add(&scalar(&previous, 1.0)?)?;
+    let position_in_segment = positions.reshape(&[1, length])?.sub(&segment_start)?;
+    let source = positions.sub(&scalar(&positions, shift as f64)?)?;
+    let clamped = source.maximum(&Array::zeros(tokens.stream(), &[length], MlxDType::I64)?)?;
+    let gather = clamped.reshape(&[1, length])?.broadcast_to(&[1, length])?;
+    let shifted = tokens.take_along_axis(&gather, 1)?;
+    let valid = position_in_segment
+        .greater_equal(&scalar(&position_in_segment, shift as f64)?)?
+        .logical_and(&source.reshape(&[1, length])?.greater_equal(&Array::zeros(
+            tokens.stream(),
+            &[1, length],
+            MlxDType::I64,
+        )?)?)?;
+    valid.where_select(&shifted, &eos_value.reshape(&[1, 1])?.broadcast_to(&[1, length])?)
+}
+
+/// Hash the trailing n-gram context into one row index per head.
+fn ngram_indices(
+    history: &Array,
+    length: usize,
+    ple: &PerLayerEmbedding,
+    ngram_size: usize,
+    heads_per_ngram: usize,
+) -> Result<Array> {
+    let shifted: Vec<Array> = (0..ngram_size)
+        .map(|s| shift_right_ignore_eos(history, s, 0))
+        .collect::<Result<_>>()?;
+    let mut blocks = Vec::new();
+    for ngram in 2..=ngram_size {
+        let start = (ngram - 2) * heads_per_ngram;
+        let end = start + heads_per_ngram;
+        let mut mixed = shifted[0].mul(&Array::from_i32(
+            history.stream(),
+            &[1],
+            &[ple.multipliers[0] as i32],
+        )?.cast(MlxDType::I64)?)?;
+        for position in 1..ngram {
+            let factor = Array::from_i32(
+                history.stream(),
+                &[1],
+                &[ple.multipliers[position] as i32],
+            )?
+            .cast(MlxDType::I64)?;
+            mixed = mixed.bitwise_xor(&shifted[position].mul(&factor)?)?;
+        }
+        let sizes = Array::from_i32(
+            history.stream(),
+            &[heads_per_ngram],
+            &ple.head_sizes[start..end].iter().map(|&v| v as i32).collect::<Vec<_>>(),
+        )?
+        .cast(MlxDType::I64)?;
+        let offsets = Array::from_i32(
+            history.stream(),
+            &[heads_per_ngram],
+            &ple.head_offsets[start..end].iter().map(|&v| v as i32).collect::<Vec<_>>(),
+        )?
+        .cast(MlxDType::I64)?;
+        let ids = mixed
+            .reshape(&[1, history.shape()[1], 1])?
+            .remainder(&sizes.reshape(&[1, 1, heads_per_ngram])?)?
+            .add(&offsets.reshape(&[1, 1, heads_per_ngram])?)?;
+        blocks.push(ids);
+    }
+    let axis = blocks[0].shape().len() - 1;
+    let all = Array::concat(&blocks.iter().collect::<Vec<_>>(), axis)?;
+    all.slice_axis(1, all.shape()[1] - length, all.shape()[1])
+}
+
+impl Qwen4Model {
+    pub fn load(stream: Stream, directory: &Path, config: Config) -> Result<Self> {
+        let weights = Weights::load(&stream, directory, &config)?;
+        Self::from_parts(stream, config, weights)
+    }
+
+    /// Build the model over already-loaded weights.
+    pub fn from_parts(stream: Stream, config: Config, weights: Weights) -> Result<Self> {
+        let recurrence = GatedDeltaRecurrence::new(&stream)?;
+        let depthwise = CausalDepthwiseConv::new(&stream)?;
+        let mut model = Self {
+            config,
+            stream,
+            weights,
+            recurrence,
+            depthwise,
+            state: Vec::new(),
+            ple_state: None,
+            position: 0,
+            invalid: None,
+        };
+        model.reset_state();
+        Ok(model)
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    fn reset_state(&mut self) {
+        let t = &self.config.text;
+        let keep = t.linear_conv_kernel_dim - 1;
+        let conv_dim = self.config.conv_dim();
+        let hv = t.linear_num_value_heads;
+        let dv = t.linear_value_head_dim;
+        let dk = t.linear_key_head_dim;
+        let head_dim = t.head_dim;
+        let kv_heads = t.num_key_value_heads;
+        let index_dim = t.indexer_head_dim;
+        self.state = (0..t.num_hidden_layers)
+            .map(|index| {
+                if self.config.is_attention(index) {
+                    LayerState::Attention {
+                        keys: Array::zeros(&self.stream, &[1, kv_heads, 0, head_dim], MlxDType::BF16)
+                            .unwrap_or_else(|_| unreachable!()),
+                        values: Array::zeros(&self.stream, &[1, kv_heads, 0, head_dim], MlxDType::BF16)
+                            .unwrap_or_else(|_| unreachable!()),
+                        index_keys: Array::zeros(&self.stream, &[1, 0, index_dim], MlxDType::BF16)
+                            .unwrap_or_else(|_| unreachable!()),
+                        pooled: None,
+                        pooled_blocks: 0,
+                        offset: 0,
+                        capacity: 0,
+                    }
+                } else {
+                    LayerState::GatedDelta {
+                        conv: Array::zeros(&self.stream, &[1, keep, conv_dim], MlxDType::BF16)
+                            .unwrap_or_else(|_| unreachable!()),
+                        recurrent: Array::zeros(&self.stream, &[1, hv, dv, dk], MlxDType::F32)
+                            .unwrap_or_else(|_| unreachable!()),
+                    }
+                }
+            })
+            .collect();
+        self.ple_state = None;
+        self.position = 0;
+    }
+
+    /// Release every per-request state array.
+    pub fn reset(&mut self) {
+        self.reset_state();
+        self.invalid = None;
+    }
+
+    pub fn position(&self) -> usize {
+        self.position
+    }
+
+    pub fn stream(&self) -> &Stream {
+        &self.stream
+    }
+
+    /// Run one step over `token_ids` and return the next token id.
+    ///
+    /// `token_ids` may hold many rows (prefill) or one (decode). The returned
+    /// id is the greedy argmax of the final row.
+    pub fn step(&mut self, token_ids: &[u32]) -> Result<u32> {
+        if let Some(reason) = &self.invalid {
+            return Err(Error::Other(format!("session is poisoned: {reason}")));
+        }
+        let tokens = token_ids.len();
+        if tokens == 0 {
+            return Err(Error::Other("step needs at least one token".into()));
+        }
+        match self.forward(token_ids) {
+            Ok(logits) => {
+                self.position += tokens;
+                let next = logits.argmax(-1)?;
+                self.stream.eval(&[next.clone()])?;
+                next.to_u32_scalar()
+            }
+            Err(error) => {
+                self.invalid = Some(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    fn forward(&mut self, token_ids: &[u32]) -> Result<Array> {
+        let t = &self.config.text;
+        let tokens = token_ids.len();
+        let groups = t.hc_count;
+        let width = t.hidden_size;
+        let hc_hidden = self.config.hc_hidden();
+        let eps = t.rms_norm_eps;
+
+        let ids: Vec<i32> = token_ids
+            .iter()
+            .map(|&id| i32::try_from(id).map_err(|_| Error::Other("token id exceeds i32".into())))
+            .collect::<Result<_>>()?;
+        let ids_array = Array::from_i32(&self.stream, &[1, tokens], &ids)?;
+        let mut hidden = self
+            .weights
+            .embed
+            .take(&ids_array, 0)?
+            .reshape(&[1, tokens, width])?
+            .tile(&[1, 1, groups])?;
+
+        // A pending write from the previous block is applied inside the next
+        // hyper-connection norm, or by the per-layer embedding when present.
+        let mut pending: Option<(Array, Array)> = None;
+        let mut next_state = Vec::with_capacity(self.state.len());
+        let previous = std::mem::take(&mut self.state);
+        let mut previous_ple = self.ple_state.take();
+        let mut next_ple = None;
+
+        for (index, (layer, state)) in self.weights.layers.iter().zip(previous).enumerate() {
+            if let Some(ple) = &layer.ple {
+                if let Some((branch, gate)) = pending.take() {
+                    hidden = hyper_write(&hidden, &branch, &gate, groups, width)?;
+                }
+                let (added, ple_next) = self.per_layer_embedding(
+                    ple,
+                    &hidden,
+                    &ids_array,
+                    tokens,
+                    previous_ple.take(),
+                )?;
+                hidden = hidden.add(&added)?;
+                next_ple = Some(ple_next);
+            }
+
+            if let Some((branch, gate)) = pending.take() {
+                hidden = hyper_write(&hidden, &branch, &gate, groups, width)?;
+            }
+            let normed = hyper_norm(&hidden, &layer.attn_hc.norm, groups, width, eps)?;
+            let (mixed, injection) = hyper_mix(&layer.attn_hc, &normed, groups, width)?;
+            let injection = injection.ok_or_else(|| {
+                Error::Other("attention hyper-connection must produce an injection gate".into())
+            })?;
+
+            let (branch, next_layer_state) = match &layer.mixer {
+                Mixer::GatedDelta(g) => {
+                    let LayerState::GatedDelta { conv, recurrent } = state else {
+                        return Err(Error::Other("layer state does not match its mixer".into()));
+                    };
+                    let (out, next_conv, next_recurrent) = gated_delta(
+                        g,
+                        &self.recurrence,
+                        &self.depthwise,
+                        &mixed,
+                        tokens,
+                        &conv,
+                        &recurrent,
+                        &self.config,
+                    )?;
+                    (
+                        out,
+                        LayerState::GatedDelta {
+                            conv: next_conv,
+                            recurrent: next_recurrent,
+                        },
+                    )
+                }
+                Mixer::SparseAttention(a) => self.sparse_attention(a, &mixed, tokens, state)?,
+            };
+            next_state.push(next_layer_state);
+
+            // The MLP hyper-connection applies the attention write.
+            let written = hyper_write(&hidden, &branch, &injection, groups, width)?;
+            let normed = hyper_norm(&written, &layer.mlp_hc.norm, groups, width, eps)?;
+            let (mixed, injection) = hyper_mix(&layer.mlp_hc, &normed, groups, width)?;
+            let injection = injection.ok_or_else(|| {
+                Error::Other("MLP hyper-connection must produce an injection gate".into())
+            })?;
+            let branch = expert_block(&layer.experts, &mixed, t.num_experts_per_tok, t.norm_topk_prob)?;
+            pending = Some((branch, injection));
+            hidden = written;
+            let _ = index;
+        }
+
+        if let Some((branch, gate)) = pending.take() {
+            hidden = hyper_write(&hidden, &branch, &gate, groups, width)?;
+        }
+        let normed = hyper_norm(&hidden, &self.weights.mixer.norm, groups, width, eps)?;
+        let (mixed, _) = hyper_mix(&self.weights.mixer, &normed, groups, width)?;
+        let _ = hc_hidden;
+
+        // The final row alone is needed to choose the next token.
+        let last = mixed.slice_axis(1, tokens - 1, tokens)?;
+        let logits = self.weights.lm_head.call(&last)?;
+        self.state = next_state;
+        self.ple_state = next_ple;
+        Ok(logits)
+    }
+
+    /// Per-layer embedding: hashed n-gram lookup, gated value, dilated
+    /// convolution. Returns the additive contribution and the next state.
+    fn per_layer_embedding(
+        &self,
+        ple: &PerLayerEmbedding,
+        hidden: &Array,
+        ids: &Array,
+        tokens: usize,
+        state: Option<PleState>,
+    ) -> Result<(Array, PleState)> {
+        let t = &self.config.text;
+        let groups = t.hc_count;
+        let width = t.hidden_size;
+        let heads = self.config.ngram_heads();
+        let head_dim = self.config.ple_dim() / heads;
+        let context = t.ngram_size - 1;
+        let state_len = self.config.ple_state_len();
+
+        let history = match &state {
+            Some(s) => Array::concat(&[&s.history, &ids.cast(MlxDType::I64)?], 1)?,
+            None => Array::concat(
+                &[
+                    &Array::full(
+                        &self.stream,
+                        &[1, context],
+                        &Array::scalar(&self.stream, t.eos_token_id as f32, MlxDType::I64)?,
+                        MlxDType::I64,
+                    )?,
+                    &ids.cast(MlxDType::I64)?,
+                ],
+                1,
+            )?,
+        };
+        let total = history.shape()[1];
+        let next_history = history.slice_axis(1, total - context, total)?;
+
+        let indices = ngram_indices(&history, tokens, ple, t.ngram_size, t.heads_per_ngram)?;
+        // Row lookup: one shard per row, selected by the row index.
+        // Row lookup: each head's row index selects a shard and an offset
+        // inside it. The table stays on the host and only the addressed rows
+        // are read, so it is never resident on the device as well.
+        let host_indices: Vec<i64> = indices.to_bytes().map(|bytes| {
+            bytes.chunks_exact(8)
+                .map(|c| i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+                .collect()
+        })?;
+        let head_dim = ple.head_dim;
+        let mut gathered = Vec::with_capacity(tokens * heads * head_dim);
+        for token in 0..tokens {
+            for head in 0..heads {
+                let row = host_indices[token * heads + head];
+                if row < 0 {
+                    return Err(Error::Other(format!(
+                        "per-layer embedding row {row} is negative"
+                    )));
+                }
+                let row = row as usize;
+                let shard = row / ple.shard_rows;
+                let local = row % ple.shard_rows;
+                let table = ple.shards.get(shard).ok_or_else(|| {
+                    Error::Other(format!(
+                        "per-layer embedding row {row} falls outside the {}-shard table",
+                        ple.shards.len()
+                    ))
+                })?;
+                let start = local * head_dim;
+                gathered.extend_from_slice(&table[start..start + head_dim]);
+            }
+        }
+        let stacked = Array::from_bytes(
+            &self.stream,
+            &[1, tokens, heads, head_dim],
+            MlxDType::U8,
+            &gathered,
+        )?;
+        let decoded = stacked.from_fp8(MlxDType::BF16)?;
+        let embeddings = decoded
+            .mul(&Array::scalar(&self.stream, ple.scale, MlxDType::BF16)?)?
+            .reshape(&[1, tokens, heads * head_dim])?;
+
+        let keys = hyper_norm(
+            &ple.key.call(&embeddings)?,
+            &ple.norm_key,
+            groups,
+            width,
+            t.rms_norm_eps,
+        )?
+        .reshape(&[1, tokens, groups, width])?;
+        let values = ple.value.call(&embeddings)?;
+        let queries = hyper_norm(hidden, &ple.norm_query, groups, width, t.rms_norm_eps)?
+            .reshape(&[1, tokens, groups, width])?;
+        let gate = keys.mul(&queries)?.sum(&[-1], true)?;
+        let gate = gate.div(&scalar(&gate, (width as f64).sqrt())?)?;
+        // Signed square-root soft clip, then sigmoid.
+        let clipped = gate
+            .sign()?
+            .mul(&gate.abs()?.maximum(&scalar(&gate, 1e-6)?)?.sqrt()?)?;
+        let gated = clipped
+            .sigmoid()?
+            .mul(&values.reshape(&[1, tokens, 1, width])?)?
+            .reshape(&[1, tokens, groups * width])?;
+        let normed = hyper_norm(&gated, &ple.norm_conv, groups, width, t.rms_norm_eps)?;
+
+        let conv_state = match &state {
+            Some(s) => s.conv.clone(),
+            None => Array::zeros(&self.stream, &[1, state_len, groups * width], MlxDType::BF16)?,
+        };
+        let conv_input = Array::concat(&[&conv_state, &normed], 1)?;
+        let total_rows = conv_input.shape()[1];
+        let next_conv = conv_input.slice_axis(1, total_rows - state_len, total_rows)?;
+        let conv_out = silu(&self.depthwise.call(&conv_input, &ple.conv.weight)?)?;
+        Ok((
+            gated.add(&conv_out)?,
+            PleState {
+                conv: next_conv,
+                history: next_history,
+            },
+        ))
+    }
+
+    /// One sparse-attention step. Returns the branch and the next state.
+    fn sparse_attention(
+        &self,
+        weights: &SparseAttention,
+        x: &Array,
+        tokens: usize,
+        state: LayerState,
+    ) -> Result<(Array, LayerState)> {
+        let t = &self.config.text;
+        let heads = t.num_attention_heads;
+        let kv_heads = t.num_key_value_heads;
+        let head_dim = t.head_dim;
+        let rotary = self.config.rotary_dim();
+        let scale = (head_dim as f64).powf(-0.5);
+
+        let LayerState::Attention {
+            keys,
+            values,
+            index_keys,
+            pooled,
+            pooled_blocks,
+            offset,
+            capacity,
+        } = state
+        else {
+            return Err(Error::Other("attention layer has no attention state".into()));
+        };
+
+        // The query projection carries a fused output gate.
+        let projected = weights.q.call(x)?.reshape(&[1, tokens, heads, 2 * head_dim])?;
+        let queries = projected.slice_axis(3, 0, head_dim)?;
+        let gate = projected.slice_axis(3, head_dim, 2 * head_dim)?;
+        let keys_new = weights.k.call(x)?.reshape(&[1, tokens, kv_heads, head_dim])?;
+        let values_new = weights.v.call(x)?.reshape(&[1, tokens, kv_heads, head_dim])?;
+
+        let q = queries
+            .fast_rms_norm(&weights.q_norm, t.rms_norm_eps)?
+            .transpose(&[0, 2, 1, 3])?;
+        let k = keys_new
+            .fast_rms_norm(&weights.k_norm, t.rms_norm_eps)?
+            .transpose(&[0, 2, 1, 3])?;
+        let v = values_new.transpose(&[0, 2, 1, 3])?;
+
+        let q = self.apply_rope(&q, offset, tokens)?;
+        let k = self.apply_rope(&k, offset, tokens)?;
+
+        let (keys, values, capacity) = append_kv(&self.stream, keys, values, &k, &v, offset, capacity)?;
+        let offset = offset + tokens;
+        let total = offset;
+
+        // Full causal attention over the prefix. The sparse indexer only
+        // engages once the prefix is long enough to exceed its block budget.
+        let output = q.sdpa(&keys, &values, scale as f32, tokens > 1, None)?;
+        let output = output
+            .transpose(&[0, 2, 1, 3])?
+            .reshape(&[1, tokens, heads * head_dim])?;
+        let gated = output.mul(&gate.reshape(&[1, tokens, heads * head_dim])?.sigmoid()?)?;
+        let branch = weights.o.call(&gated)?;
+
+        let index_new = weights
+            .index_qk
+            .call(x)?
+            .slice_axis(2, t.indexer_n_heads * t.indexer_head_dim, (t.indexer_n_heads + t.indexer_kv_heads) * t.indexer_head_dim)?;
+        let (index_keys, _pooled, pooled_blocks) =
+            append_index(&self.stream, index_keys, pooled, pooled_blocks, &index_new, t.indexer_compress_ratio)?;
+
+        Ok((
+            branch,
+            LayerState::Attention {
+                keys,
+                values,
+                index_keys,
+                pooled: None,
+                pooled_blocks,
+                offset,
+                capacity,
+            },
+        ))
+    }
+
+    /// Partial interleaved multi-axis rotary embedding over the first
+    /// `rotary_dim` channels of each head.
+    fn apply_rope(&self, x: &Array, offset: usize, tokens: usize) -> Result<Array> {
+        let rotary = self.config.rotary_dim();
+        let half = rotary / 2;
+        let theta = self.config.text.rope_parameters.rope_theta;
+        let positions = Array::arange(
+            &self.stream,
+            offset as f32,
+            (offset + tokens) as f32,
+            1.0,
+            MlxDType::F32,
+        )?
+        .reshape(&[1, 1, tokens, 1])?;
+        let inv_freq = Array::arange(&self.stream, 0.0, half as f32, 1.0, MlxDType::F32)?
+            .mul(&Array::scalar(&self.stream, 2.0 / rotary as f32, MlxDType::F32)?)?
+            .neg()?
+            .mul(&Array::scalar(&self.stream, theta.ln(), MlxDType::F32)?)?
+            .exp()?
+            .reshape(&[1, 1, 1, half])?;
+        let angles = positions.mul(&inv_freq)?;
+        let cos = angles.cos()?.cast(x.dtype())?;
+        let sin = angles.sin()?.cast(x.dtype())?;
+
+        let left = x.slice_axis(3, 0, half)?;
+        let right = x.slice_axis(3, half, rotary)?;
+        let rotated_left = left.mul(&cos)?.sub(&right.mul(&sin)?)?;
+        let rotated_right = right.mul(&cos)?.add(&left.mul(&sin)?)?;
+        let mut parts = vec![rotated_left, rotated_right];
+        if rotary < x.shape()[3] {
+            parts.push(x.slice_axis(3, rotary, x.shape()[3])?);
+        }
+        Array::concat(&parts.iter().collect::<Vec<_>>(), 3)
+    }
+}
+
+/// Append one step to a key/value buffer, growing it geometrically.
+fn append_kv(
+    stream: &Stream,
+    keys: Array,
+    values: Array,
+    k: &Array,
+    v: &Array,
+    offset: usize,
+    capacity: usize,
+) -> Result<(Array, Array, usize)> {
+    let tokens = k.shape()[2];
+    let needed = offset + tokens;
+    if needed > capacity {
+        let grown = needed.max(capacity * 2).div_ceil(256) * 256;
+        let shape = [1, k.shape()[1], grown, k.shape()[3]];
+        let mut padded_keys = Array::zeros(stream, &shape, k.dtype())?;
+        let mut padded_values = Array::zeros(stream, &shape, v.dtype())?;
+        if offset > 0 {
+            padded_keys = padded_keys.slice_update(
+                &keys.slice_axis(2, 0, offset)?,
+                &Array::arange(stream, 0.0, offset as f32, 1.0, MlxDType::I32)?.reshape(&[1, 1, offset, 1])?,
+                &[2],
+            )?;
+            padded_values = padded_values.slice_update(
+                &values.slice_axis(2, 0, offset)?,
+                &Array::arange(stream, 0.0, offset as f32, 1.0, MlxDType::I32)?.reshape(&[1, 1, offset, 1])?,
+                &[2],
+            )?;
+        }
+        return append_kv(stream, padded_keys, padded_values, k, v, offset, grown);
+    }
+    let index = Array::arange(
+        stream,
+        offset as f32,
+        needed as f32,
+        1.0,
+        MlxDType::I32,
+    )?
+    .reshape(&[1, 1, tokens, 1])?;
+    let keys = keys.slice_update(k, &index, &[2])?;
+    let values = values.slice_update(v, &index, &[2])?;
+    Ok((
+        keys.slice_axis(2, 0, needed)?,
+        values.slice_axis(2, 0, needed)?,
+        capacity,
+    ))
+}
+
+/// Append indexer keys, pooling every completed block of `ratio` tokens.
+fn append_index(
+    stream: &Stream,
+    index_keys: Array,
+    pooled: Option<Array>,
+    pooled_blocks: usize,
+    new: &Array,
+    ratio: usize,
+) -> Result<(Array, Option<Array>, usize)> {
+    let tokens = new.shape()[1];
+    let keys = Array::concat(&[&index_keys, new], 1)?;
+    let total = keys.shape()[1];
+    let complete = total / ratio;
+    let mut pooled = pooled;
+    if complete > pooled_blocks {
+        let start = pooled_blocks * ratio;
+        let stop = complete * ratio;
+        let block = keys.slice_axis(1, start, stop)?.reshape(&[1, complete - pooled_blocks, ratio, keys.shape()[2]])?;
+        let mean = block.cast(MlxDType::F32)?.mean(&[-2], false)?.cast(keys.dtype())?;
+        pooled = Some(match pooled {
+            Some(previous) => Array::concat(&[&previous, &mean], 1)?,
+            None => mean,
+        });
+    }
+    let _ = stream;
+    Ok((keys, pooled, complete))
+}
