@@ -134,7 +134,12 @@ def test_interrupted_attempt_preserves_confirmed_baseline(run):
     assert [attempt["status"] for attempt in done["attempts"]] == ["blocked", "promoted"]
 
 
-def test_fusion_evidence_keeps_probe_and_variants_in_contract(run):
+@pytest.mark.parametrize(("pattern", "calls"), [
+    ("producer_consumer", ["producer", "consumer"]),
+    ("computation_reuse", ["repeated encoder"]),
+    ("dead_computation", ["unused projection"]),
+])
+def test_graph_evidence_keeps_probe_and_variants_in_contract(run, pattern, calls):
     import hashlib
 
     call, _, candidate, config, folder, _ = run
@@ -155,20 +160,23 @@ def test_fusion_evidence_keeps_probe_and_variants_in_contract(run):
 
     proposal = folder / "fusion.json"
     document = {
-        **evidence, "schema_version": 1, "pattern": "producer_consumer",
-        "baseline_revision": baseline["revision"], "replaced_calls": ["producer", "consumer"],
+        **evidence, "schema_version": 1, "pattern": pattern,
+        "baseline_revision": baseline["revision"],
         "trace": reference(trace),
         **dict.fromkeys(("phase", "boundary", "external_uses", "numerics", "state",
                          "capture", "expected_savings", "added_costs"), "fixture"),
     }
 
-    def submit(correct, **overrides):
+    def submit(correct, replaced_calls=calls, **overrides):
         probe.write_text(json.dumps({**evidence, "correct": correct, "case_count": 2, **overrides}))
-        proposal.write_text(json.dumps({**document, "probe": reference(probe)}))
+        proposal.write_text(json.dumps({
+            **document, "replaced_calls": replaced_calls, "probe": reference(probe),
+        }))
         return call(*candidate("fast"), "--fusion", proposal)
 
     assert submit(False).returncode == 2
     assert submit(True, candidate_env={"VARIANT": "intermediate"}).returncode == 2
+    assert submit(True, replaced_calls=calls[:-1]).returncode == 2
     assert json.loads(call("status").stdout)["attempts"] == []
     assert submit(True).returncode == 0
     recipe = json.loads((folder / "attempt-001/recipe.json").read_text())

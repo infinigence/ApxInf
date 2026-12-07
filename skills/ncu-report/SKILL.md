@@ -35,10 +35,18 @@ and `devlocal/kernel-tuning-skills/.venv/bin/python -m pip install PyYAML`.
 - **New collection.** On the target board, run
   `PYTHONPATH=skills/ncu-report/scripts python3 -m ncu_report probe --arch sm110`.
   Then run
-  `PYTHONPATH=skills/ncu-report/scripts python3 -m ncu_report collect --arch sm110 --kernel my_kernel -o run.ncu-rep --set full --app ./bench`.
+  `PYTHONPATH=skills/ncu-report/scripts python3 -m ncu_report collect --arch sm110 --kernel my_kernel -o run.ncu-rep --set full --timeout-s 180 --app ./bench`.
   Put collector options before `--app`. Arguments after the executable go to the target program.
   Exporting from `.ncu-rep` keeps the target program's output out of the CSV.
   Diagnose the resulting report with `judge`.
+
+`collect` defaults to 300 seconds for the application and replay. Exit 124 means
+the collection timed out and its managed processes were cleaned up. Elevated
+collection uses a delegated cgroup v2 scope on the board via `systemd-run --user`.
+Run it where the board account has a working user systemd manager. After a
+timeout or interruption, check GPU occupancy before retrying. A matching
+isolated launch can provide the diagnosis when it preserves the workload
+geometry and relevant memory and replay conditions.
 
 ## The eight causes
 

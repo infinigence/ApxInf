@@ -10,6 +10,9 @@ from __future__ import annotations
 
 import csv
 import io
+import os
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -232,6 +235,32 @@ class Parsing(unittest.TestCase):
 
 
 class Collection(unittest.TestCase):
+    def test_collection_timeout_stops_the_profiler_and_its_target(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            profile = root / "profile.yaml"
+            profile.write_text("arch: fixture\nmetrics: {}\n")
+            fake_ncu = root / "ncu"
+            fake_ncu.write_text(f"#!{sys.executable}\n"
+                                "import subprocess, sys\n"
+                                "if '--' in sys.argv:\n"
+                                "    print('profiler started', flush=True)\n"
+                                "    sys.exit(subprocess.call(sys.argv[sys.argv.index('--') + 1:]))\n")
+            fake_ncu.chmod(0o700)
+            command = [
+                sys.executable, "-m", "ncu_report", "collect", "--profile", str(profile),
+                "--binary", str(fake_ncu), "--timeout-s", "1", "--app", sys.executable, "-c",
+                "import time; print('target started', flush=True); time.sleep(30)",
+            ]
+            result = subprocess.run(
+                command, capture_output=True, text=True, timeout=10,
+                env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "scripts")},
+            )
+            self.assertIn("profiler started", result.stdout)
+            self.assertIn("target started", result.stdout)
+            self.assertIn("timed out", result.stderr)
+            self.assertEqual(result.returncode, 124)
+
     def test_profiler_only_sudo_grant(self):
         with patch.dict("os.environ", {"NCU_SUDO_PASSWORD": ""}), patch(
             "ncu_report.collect._run", return_value=(0, "", "")

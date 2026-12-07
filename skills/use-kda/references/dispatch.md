@@ -23,6 +23,11 @@ Each hook is an argv array. The dispatcher appends the absolute run directory an
 | `self_test` | Successful exit after isolated validation. Its stdout is saved. |
 | `refresh` | After promotion, capture the new baseline and run the workload's flow import and mapping steps. Omit this hook when those steps run separately. |
 
+For Thor and Orin, run [`ncu_report collect`](../../ncu-report/SKILL.md) in the
+profile hook. Leave time after its per-capture timeout for cleanup inside the
+hook's overall budget. On failure, retain the log, check GPU occupancy, and
+resume from the confirmed baseline once the board is free.
+
 Use a new run directory for each attempt. A completed rejection returns 1 and still records the experiment. A failed hook or invalid evaluation returns 2. After archiving the diff, remove the experiment worktree with Git when it is no longer needed.
 
 Use a persistent writable catalog across runs, for example `devlocal/kernel-tuning-skills/catalog`. The record ties a measured decision to its patch and contract. Later lookups scope results to the selected model and operator. Review the workload and shape recorded by each technique before reusing it.

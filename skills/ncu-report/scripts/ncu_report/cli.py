@@ -14,10 +14,13 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .collect import NcuError, Probe, build_collect_command, find_binary, probe, render_probe
+from .collect import (
+    NcuError, Probe, _sudo_ok, build_collect_command, find_binary, probe, render_probe,
+)
 from .csvparse import ParseError, parse
 from .judge import assess, render
 from .profile import Profile, ProfileError
+from .runner import run_capture
 from .vocab import BASE_SLOTS, DERIVED_SLOTS, SLOTS
 
 
@@ -63,11 +66,11 @@ def cmd_collect(args: argparse.Namespace) -> int:
     if binary is None:
         print("ncu not found", file=sys.stderr)
         return 1
-    result = probe(profile, binary=binary)
+    sudo = profile.requiring_sudo() and _sudo_ok(binary)
     argv = build_collect_command(
         profile,
         binary=binary,
-        sudo=result.sudo,
+        sudo=sudo,
         app=args.app,
         kernel_name=args.kernel,
         out=args.out,
@@ -77,7 +80,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
     print("+ " + " ".join(shlex.quote(a) for a in argv), file=sys.stderr)
     if args.dry_run:
         return 0
-    return subprocess.call(argv)
+    return run_capture(argv, args.timeout_s, elevated=sudo)
 
 
 def cmd_judge(args: argparse.Namespace) -> int:
@@ -129,6 +132,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_collect.add_argument("--kernel", help="kernel name regex")
     p_collect.add_argument("-o", "--out", help="write .ncu-rep here")
     p_collect.add_argument("--set", default="detailed")
+    p_collect.add_argument("--timeout-s", type=int, default=300,
+                           help="maximum seconds for the application and NCU replay (default: 300)")
     p_collect.add_argument("--ncu-arg", action="append", default=[])
     p_collect.add_argument("--dry-run", action="store_true")
     p_collect.set_defaults(func=cmd_collect)
@@ -144,7 +149,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        if args.cmd == "collect" and args.timeout_s < 1:
+            raise NcuError("--timeout-s must be at least 1")
         return args.func(args)
-    except (ProfileError, NcuError, ParseError) as exc:
+    except (ProfileError, NcuError, ParseError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

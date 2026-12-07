@@ -1,9 +1,9 @@
 ---
 name: graph-optimize
-description: Find, implement, and evaluate cross-operator fusions in an existing ApxInf model execution path. Use before kernel tuning on a confirmed model baseline.
+description: Find and evaluate cross-operator fusion, reuse of repeated work, and removal of unused computation in a confirmed ApxInf model execution path before kernel tuning.
 ---
 
-1. Read the [execution wiring guide](../../doc/model-execution-wiring.md) and the model's active loader, preparation, and forward path. Inventory existing fused calls and their guards. Use the current trace to locate work and source or verified buffer use to establish tensor dependencies.
-2. Use [fusion patterns](references/patterns.md) to select a subgraph. Identify its external consumers, layout, rounding, state updates, stable buffers, and expected savings. Record unresolved evidence before choosing an implementation.
-3. Keep model sequencing and fixed weight packing in the family. Reuse safe backend calls when their full contract matches. Place a missing model-neutral device operation behind the backend API. Retain the workload's capture and numerical contract.
-4. Implement one candidate, compare the fused and confirmed unfused subgraph on representative inputs, and submit the [fusion evidence](references/evaluation.md) with the run-level evaluation. On promotion, give the new revision and replaced call sites to the coordinator for trace recapture and attribution.
+1. Read the [execution wiring guide](../../doc/model-execution-wiring.md) and the model's active loader, preparation, and forward path. Trace public outputs and persistent state back to their producers. Use the current trace to locate costly or repeated work and use source or verified buffer use to confirm its dependencies.
+2. Use the [graph patterns](references/patterns.md) to screen for fusion, repeated work that can be reused, and work with no observable consumer. Account for existing optimizations and their guards. Rank viable candidates by expected end-to-end savings, workload frequency, and validation cost. Record the evidence and unresolved dependencies for the selected candidate.
+3. Keep model sequencing, reuse lifetimes, and fixed weight packing in the family. Reuse safe backend calls when their full contract matches. Place a missing model-neutral device operation behind the backend API. Retain the workload's capture and numerical contract.
+4. Implement one candidate, compare its retained outputs and state to the confirmed baseline, and submit the [graph evidence](references/evaluation.md) for end-to-end evaluation. On promotion, give the new revision and affected call sites to the coordinator for trace recapture and attribution.

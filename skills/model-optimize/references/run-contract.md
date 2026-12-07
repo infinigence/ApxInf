@@ -32,7 +32,7 @@ python3 scripts/apxoptimize.py evaluate --run "$run" --candidate candidate.json 
   --revision CANDIDATE_COMMIT --approach 'Describe the change' --expected-ms 0.5
 ```
 
-For graph fusions, follow the [fusion evidence format](../../graph-optimize/references/evaluation.md) and pass `--fusion PROPOSAL.json`.
+For graph changes, follow the [graph evidence format](../../graph-optimize/references/evaluation.md) and pass `--fusion PROPOSAL.json`.
 
 The candidate JSON uses the same variant fields as `baseline`. Use a commit containing the candidate and a binary built from that revision. Keep the current baseline executable available. Use matching variant environment keys for both variants. `evaluate` owns the full A/B window and exits 0 for promotion, 1 for rejection, 2 for blocked or invalid work, or 3 for an exhausted budget or attempt limit.
 

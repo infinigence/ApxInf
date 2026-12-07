@@ -1,4 +1,4 @@
-"""Validate the evidence attached to one graph-fusion candidate."""
+"""Validate the evidence attached to one graph optimization candidate."""
 
 from __future__ import annotations
 
@@ -7,7 +7,13 @@ from pathlib import Path
 import apxeval
 
 
-PATTERNS = ("shared_input_projections", "producer_consumer", "stateful_subgraph")
+MIN_REPLACED_CALLS = {
+    "shared_input_projections": 2,
+    "producer_consumer": 2,
+    "stateful_subgraph": 2,
+    "computation_reuse": 1,
+    "dead_computation": 1,
+}
 
 
 def check(path, baseline, candidate, candidate_sha256):
@@ -15,25 +21,27 @@ def check(path, baseline, candidate, candidate_sha256):
     proposal_sha256 = apxeval.digest(path)
     document = apxeval.read(path)
     if type(document["schema_version"]) is not int or document["schema_version"] != 1:
-        raise ValueError("unsupported fusion proposal schema version")
-    if document["pattern"] not in PATTERNS:
-        raise ValueError("unsupported fusion pattern")
+        raise ValueError("unsupported graph proposal schema version")
+    pattern = document["pattern"]
+    if not isinstance(pattern, str) or pattern not in MIN_REPLACED_CALLS:
+        raise ValueError("unsupported graph optimization pattern")
     if (document["baseline_revision"] != baseline["revision"]
             or document["baseline_sha256"] != baseline["sha256"]
             or document["baseline_id"] != baseline["variant"]["id"]):
-        raise ValueError("fusion proposal refers to a different confirmed baseline")
+        raise ValueError("graph proposal refers to a different confirmed baseline")
     if document["baseline_env"] != baseline["variant"]["env"]:
-        raise ValueError("fusion proposal refers to a different baseline variant environment")
+        raise ValueError("graph proposal refers to a different baseline variant environment")
     if (document["candidate_sha256"] != candidate_sha256
             or document["candidate_id"] != candidate["id"]
             or document["candidate_env"] != candidate["env"]):
-        raise ValueError("fusion proposal refers to a different candidate variant")
+        raise ValueError("graph proposal refers to a different candidate variant")
     for key in ("phase", "boundary", "external_uses", "numerics", "state",
                 "capture", "expected_savings", "added_costs"):
         apxeval.line(document[key], key)
     replaced = document["replaced_calls"]
-    if not isinstance(replaced, list) or len(replaced) < 2:
-        raise ValueError("fusion must identify at least two replaced calls")
+    minimum = MIN_REPLACED_CALLS[pattern]
+    if not isinstance(replaced, list) or len(replaced) < minimum:
+        raise ValueError(f"{pattern} must identify at least {minimum} affected call site(s)")
     for call in replaced:
         apxeval.line(call, "replaced call")
     if len(set(replaced)) != len(replaced):
@@ -43,19 +51,19 @@ def check(path, baseline, candidate, candidate_sha256):
         entry = document[key]
         evidence = Path(entry["path"])
         if not evidence.is_absolute() or apxeval.digest(evidence) != entry["sha256"]:
-            raise ValueError(f"fusion {key} evidence is missing or has changed")
+            raise ValueError(f"graph {key} evidence is missing or has changed")
         files[str(evidence)] = entry["sha256"]
     probe_path = document["probe"]["path"]
     probe = apxeval.read(probe_path)
     if apxeval.digest(probe_path) != files[probe_path]:
-        raise ValueError("fusion probe changed while being checked")
+        raise ValueError("graph probe changed while being checked")
     if probe["correct"] is not True or probe["baseline_id"] != document["baseline_id"]:
-        raise ValueError("fusion subgraph probe did not pass for the confirmed baseline")
+        raise ValueError("graph probe did not pass for the confirmed baseline")
     if (probe["baseline_sha256"] != baseline["sha256"]
             or probe["candidate_sha256"] != candidate_sha256
             or probe["baseline_env"] != document["baseline_env"]
             or probe["candidate_id"] != document["candidate_id"]
             or probe["candidate_env"] != document["candidate_env"]
             or type(probe["case_count"]) is not int or probe["case_count"] < 1):
-        raise ValueError("fusion subgraph probe did not cover the selected variants")
+        raise ValueError("graph probe did not cover the selected variants")
     return files

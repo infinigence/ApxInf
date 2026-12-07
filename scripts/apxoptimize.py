@@ -268,9 +268,9 @@ def baseline(args, contract, state):
 def evaluate(args, contract, state):
     if "workflow" in contract:
         if state["phase"] != "graph" or args.fusion is None:
-            raise ValueError("submit graph fusions with --fusion and use advance for kernel tuning")
+            raise ValueError("submit graph changes with --fusion and use advance for kernel tuning")
         if not apxworkflow.is_current(state):
-            raise ValueError("refresh the promoted baseline with advance before evaluating a fusion")
+            raise ValueError("refresh the promoted baseline with advance before evaluating a graph candidate")
     current = state["baseline"]
     if current is None:
         raise ValueError("measure the initial baseline before evaluating candidates")
@@ -293,7 +293,7 @@ def evaluate(args, contract, state):
                 verify_files(capture["files"])
                 trace = str(Path(capture["directory"]) / "trace.sqlite")
                 if fusion_files.get(trace) != apxworkflow.trace_digest(capture):
-                    raise ValueError("fusion proposal must cite the current workflow trace")
+                    raise ValueError("graph proposal must cite the current workflow trace")
             merge_evidence(benchmark["frozen_files"], fusion_files)
         verify_files(benchmark["frozen_files"])
         benchmark["policy"]["budget_s"] = min(benchmark["policy"]["budget_s"], remaining(contract))
@@ -503,7 +503,7 @@ def main():
         elif name == "evaluate":
             command.add_argument("--candidate", required=True, type=Path)
             command.add_argument("--revision", required=True)
-            command.add_argument("--fusion", type=Path, help="fusion proposal and subgraph probe evidence")
+            command.add_argument("--fusion", type=Path, help="graph proposal and probe evidence")
             command.add_argument("--approach", required=True)
             command.add_argument("--expected-ms", required=True, type=float)
         elif name == "advance":
