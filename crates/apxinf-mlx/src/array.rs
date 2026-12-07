@@ -966,6 +966,12 @@ impl Array {
         self.stream().op(32, &[&source], &p, &[])
     }
     pub fn quantize(&self, group_size: i32, bits: i32) -> Result<[Self; 3]> {
+        self.quantize_mode(group_size, bits, QuantMode::Affine)
+    }
+    /// Quantize along the last axis in an explicit layout. Shared-exponent
+    /// layouts carry no biases, so their third output repeats the scales and
+    /// must not be retained as a bias.
+    pub fn quantize_mode(&self, group_size: i32, bits: i32, mode: QuantMode) -> Result<[Self; 3]> {
         let mut out = [std::ptr::null_mut(); 3];
         check(unsafe {
             ffi::apx_mlx_quantize(
@@ -973,6 +979,7 @@ impl Array {
                 self.raw(),
                 group_size,
                 bits,
+                mode as i32,
                 out.as_mut_ptr(),
             )
         })?;

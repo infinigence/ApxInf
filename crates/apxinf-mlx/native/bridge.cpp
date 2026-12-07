@@ -169,7 +169,13 @@ int apx_mlx_compile_new(apx_mlx_callback cb,void* ctx,size_t outputs,int32_t sha
  *out=new F(mx::compile(body,shapeless!=0));CATCH}
 void apx_mlx_compile_free(void* p){delete static_cast<F*>(p);}
 int apx_mlx_compile_call(void* p,const void* const* inputs,size_t n,void** outputs,size_t count){TRY auto result=(*static_cast<F*>(p))(arrays(inputs,n));publish(result,outputs,count);CATCH}
-int apx_mlx_quantize(void* s,const void* input,int32_t group,int32_t bits,void** outputs){TRY auto result=mx::quantize(*static_cast<const A*>(input),group,bits,"affine",std::nullopt,*static_cast<S*>(s));publish(result,outputs,3);CATCH}
+int apx_mlx_quantize(void* s,const void* input,int32_t group,int32_t bits,int32_t mode,void** outputs){TRY
+ // Shared-exponent layouts return two arrays (weight, scales); affine also
+ // returns biases. Publish whichever the layout produced.
+ auto result=mx::quantize(*static_cast<const A*>(input),group,bits,mode_name(mode),std::nullopt,*static_cast<S*>(s));
+ if(result.size()==2){auto w=result[0];auto sc=result[1];publish({w,sc,sc},outputs,3);}
+ else{publish(result,outputs,3);}
+CATCH}
 // Lazy MLX Load arrays in name order; MLX reads on its CPU device when evaluated.
 using Loaded=std::vector<std::pair<std::string,A>>;
 int apx_mlx_safetensors_load(const char* path,void** out,size_t* count){TRY

@@ -75,6 +75,7 @@ extern "C" {
         input: *const c_void,
         group: i32,
         bits: i32,
+        mode: i32,
         outputs: *mut Handle,
     ) -> i32;
     pub fn apx_mlx_safetensors_load(

@@ -28,7 +28,7 @@ typedef int (*apx_mlx_callback)(void*, const void* const*, size_t, void**, size_
 int apx_mlx_compile_new(apx_mlx_callback callback, void* context, size_t outputs, int32_t shapeless, void** out);
 void apx_mlx_compile_free(void* compiled);
 int apx_mlx_compile_call(void* compiled, const void* const* inputs, size_t count, void** outputs, size_t output_count);
-int apx_mlx_quantize(void* stream, const void* input, int32_t group, int32_t bits, void** outputs);
+int apx_mlx_quantize(void* stream, const void* input, int32_t group, int32_t bits, int32_t mode, void** outputs);
 int apx_mlx_safetensors_load(const char* path, void** out, size_t* count);
 int apx_mlx_safetensors_entry(const void* loaded, size_t index, const char** name, void** array);
 void apx_mlx_safetensors_free(void* loaded);
