@@ -160,6 +160,7 @@ int apx_mlx_op(void* stream,int32_t op,const void* const* inputs,size_t count,co
  case 83:return mx::less(a.at(0),a.at(1),s);
  case 84:return mx::logical_and(a.at(0),a.at(1),s);
  case 85:return mx::full(shape(ints+1,nints-1),a.at(0),dtype(i(0)),s);
+ case 86:return mx::argsort(a.at(0),i(0),s);
  case 61:return mx::random::split(a.at(0),2,s);
  case 62:return mx::random::categorical(a.at(0),i(0),a.at(1),s);
  default:throw std::invalid_argument("unknown MLX bridge operation");}}();

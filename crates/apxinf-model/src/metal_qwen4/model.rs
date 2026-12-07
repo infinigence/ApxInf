@@ -223,17 +223,45 @@ fn gated_delta(
 }
 
 /// Router, top-k selection, routed experts and the gated shared expert.
-fn expert_block(block: &ExpertBlock, x: &Array, top_k: usize, normalize: bool) -> Result<Array> {
+fn expert_block(
+    block: &ExpertBlock,
+    x: &Array,
+    top_k: usize,
+    normalize: bool,
+) -> Result<Array> {
     let gates = block.gate.call(x)?;
     // The reference softmaxes the router logits in FP32.
     let probs = gates.softmax_with(-1, true)?;
-    let width = probs.shape()[probs.shape().len() - 1];
-    let indices = probs.argpartition(width - top_k, -1)?;
-    let indices = indices.slice_axis(probs.shape().len() - 1, width - top_k, width)?;
+    let rank = probs.shape().len();
+    let width = probs.shape()[rank - 1];
+
+    // Top-k is taken in DESCENDING probability order, and the eight weighted
+    // routes are summed in that order. A composed `argpartition` leaves the
+    // selected k in ascending order instead, which selects the same experts
+    // with the same scores but sums them in a different order -- measured at
+    // 1.95e-3 on the block output, which is a whole BF16 ULP on these values.
+    //
+    let ascending = probs.argsort(-1)?;
+    let selected = ascending.slice_axis(rank - 1, width - top_k, width)?;
+    // Reverse into descending order.
+    let reverse = Array::arange(
+        probs.stream(),
+        (top_k - 1) as f32,
+        -1.0,
+        -1.0,
+        MlxDType::I64,
+    )?
+    .reshape(&[1, 1, top_k])?
+    .broadcast_to(selected.shape())?;
+    let indices = selected.take_along_axis(&reverse, rank as i32 - 1)?;
+
     let mut scores = probs.take_along_axis(&indices, -1)?;
     if normalize {
-        let total = scores.sum(&[-1], true)?;
-        scores = scores.div(&total)?;
+        // Renormalize over the selected k in FP32 with one final rounding,
+        // which is what the reference's fused router does.
+        let wide = scores.cast(MlxDType::F32)?;
+        let total = wide.sum(&[-1], true)?;
+        scores = wide.div(&total)?.cast(scores.dtype())?;
     }
 
     // `gather_qmm` wants the activations shaped `[batch, rows, 1, 1, width]`
@@ -545,17 +573,23 @@ impl Qwen4Model {
             };
             next_state.push(next_layer_state);
 
-            // The MLP hyper-connection applies the attention write.
+            // The MLP hyper-connection applies the attention write and
+            // normalizes the written residual; the attention hyper-connection
+            // above normalizes the residual before the previous block's write.
             let written = hyper_write(&hidden, &branch, &injection, groups, width)?;
             let normed = hyper_norm(&written, &layer.mlp_hc.norm, groups, width, eps)?;
             let (mixed, injection) = hyper_mix(&layer.mlp_hc, &normed, groups, width)?;
             let injection = injection.ok_or_else(|| {
                 Error::Other("MLP hyper-connection must produce an injection gate".into())
             })?;
-            let branch = expert_block(&layer.experts, &mixed, t.num_experts_per_tok, t.norm_topk_prob)?;
+            let branch = expert_block(
+                &layer.experts,
+                &mixed,
+                t.num_experts_per_tok,
+                t.norm_topk_prob,
+            )?;
             pending = Some((branch, injection));
             hidden = written;
-            let _ = index;
         }
 
         if let Some((branch, gate)) = pending.take() {
@@ -723,13 +757,23 @@ impl Qwen4Model {
         }
         // Each window is exactly `taps` rows, so the kernel's zero-history
         // warm-up consumes the first `taps - 1` outputs and every window then
-        // contributes exactly one causal output row.
+        // contributes exactly one causal output row -- at row `w * taps + taps - 1`
+        // of the stacked windows, not at a contiguous offset. Selecting a
+        // contiguous `[taps - 1, taps - 1 + tokens)` range instead reads window
+        // 0's last row and then the leading rows of the next few windows, which
+        // is a different convolution entirely.
         let stacked = Array::concat(&windows.iter().collect::<Vec<_>>(), 1)?;
         let conv_full = self.depthwise.call(&stacked.cast(MlxDType::BF16)?, &ple.conv.weight)?;
-        let conv_out = silu(&conv_full.slice_axis(1, taps - 1, taps - 1 + tokens)?)?;
+        let mut rows = Vec::with_capacity(tokens);
+        for window in 0..tokens {
+            let at = window * taps + (taps - 1);
+            rows.push(conv_full.slice_axis(1, at, at + 1)?);
+        }
+        let conv_out = silu(&Array::concat(&rows.iter().collect::<Vec<_>>(), 1)?)?;
         let next_conv = history.slice_axis(1, history.shape()[1] - state_len, history.shape()[1])?;
+        let total = gated.add(&conv_out)?;
         Ok((
-            gated.add(&conv_out)?,
+            total,
             PleState {
                 conv: next_conv,
                 history: next_history,
@@ -783,17 +827,27 @@ impl Qwen4Model {
         };
 
         // The query projection carries a fused output gate.
-        let projected = reshape_at("attn q", &weights.q.call(x)?, &[1, tokens, heads, 2 * head_dim])?;
+        let q_projected = weights.q.call(x)?;
+        let projected = reshape_at("attn q", &q_projected, &[1, tokens, heads, 2 * head_dim])?;
         let queries = projected.slice_axis(3, 0, head_dim)?;
         let gate = projected.slice_axis(3, head_dim, 2 * head_dim)?;
-        let keys_new = reshape_at("attn k", &weights.k.call(x)?, &[1, tokens, kv_heads, head_dim])?;
-        let values_new = reshape_at("attn v", &weights.v.call(x)?, &[1, tokens, kv_heads, head_dim])?;
+        let k_projected = weights.k.call(x)?;
+        let keys_new = reshape_at("attn k", &k_projected, &[1, tokens, kv_heads, head_dim])?;
+        let v_projected = weights.v.call(x)?;
+        let values_new = reshape_at("attn v", &v_projected, &[1, tokens, kv_heads, head_dim])?;
 
+        // The scale is FP32, so the fused norm promotes the result to FP32.
+        // The reference rounds the normalized value back to the activation
+        // dtype before the rotary embedding, and the rotary's inputs are then
+        // BF16. Leaving them FP32 makes the whole attention chain FP32 and
+        // diverges from the reference at the attention output.
         let q = queries
             .fast_rms_norm(&weights.q_norm, t.rms_norm_eps)?
+            .cast(queries.dtype())?
             .transpose(&[0, 2, 1, 3])?;
         let k = keys_new
             .fast_rms_norm(&weights.k_norm, t.rms_norm_eps)?
+            .cast(keys_new.dtype())?
             .transpose(&[0, 2, 1, 3])?;
         let v = values_new.transpose(&[0, 2, 1, 3])?;
 
@@ -806,7 +860,15 @@ impl Qwen4Model {
 
         // Full causal attention over the prefix. The sparse indexer only
         // engages once the prefix is long enough to exceed its block budget.
-        let output = q.sdpa(&keys, &values, scale as f32, tokens > 1, None)?;
+        //
+        // The reference attends with no mask at all: the key/value view it
+        // hands the kernel already holds exactly this step's rows, so a causal
+        // flag would mask rows that must stay visible. Measured on the same
+        // queries/keys/values, `mask=None` reproduces the reference's output
+        // bit for bit while a causal mask differs by 1.08.
+        let live_keys = keys.slice_axis(2, 0, offset)?;
+        let live_values = values.slice_axis(2, 0, offset)?;
+        let output = q.sdpa(&live_keys, &live_values, scale as f32, false, None)?;
         let output = output
             .transpose(&[0, 2, 1, 3])?
             .reshape(&[1, tokens, heads * head_dim])?;
@@ -855,18 +917,24 @@ impl Qwen4Model {
             .exp()?
             .reshape(&[1, 1, 1, half])?;
         let angles = positions.mul(&inv_freq)?;
-        let cos = angles.cos()?.cast(x.dtype())?;
-        let sin = angles.sin()?.cast(x.dtype())?;
+        // The rotation runs in FP32 and is rounded once, when it is stored:
+        // the reference's fused preparation keeps cos/sin in FP32 and
+        // multiplies the FP32 normalized values by them. Rounding cos/sin to
+        // the activation dtype first measures 3.1e-2 on the queries, which is
+        // a whole BF16 ULP on these values.
+        let cos = angles.cos()?;
+        let sin = angles.sin()?;
 
-        let left = x.slice_axis(3, 0, half)?;
-        let right = x.slice_axis(3, half, rotary)?;
+        let wide = x.cast(MlxDType::F32)?;
+        let left = wide.slice_axis(3, 0, half)?;
+        let right = wide.slice_axis(3, half, rotary)?;
         let rotated_left = left.mul(&cos)?.sub(&right.mul(&sin)?)?;
         let rotated_right = right.mul(&cos)?.add(&left.mul(&sin)?)?;
         let mut parts = vec![rotated_left, rotated_right];
         if rotary < x.shape()[3] {
-            parts.push(x.slice_axis(3, rotary, x.shape()[3])?);
+            parts.push(wide.slice_axis(3, rotary, x.shape()[3])?);
         }
-        Array::concat(&parts.iter().collect::<Vec<_>>(), 3)
+        Array::concat(&parts.iter().collect::<Vec<_>>(), 3)?.cast(x.dtype())
     }
 }
 

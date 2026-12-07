@@ -820,6 +820,10 @@ impl Array {
         let kth = i32::try_from(kth).map_err(|_| error("argpartition kth exceeds i32"))?;
         self.stream().op(57, &[self], &[kth, axis], &[])
     }
+    /// MLX `argsort`: indices that sort `self` ascending along `axis`.
+    pub fn argsort(&self, axis: i32) -> Result<Self> {
+        self.stream().op(86, &[self], &[axis], &[])
+    }
     /// Write values at checked host indices with the given shape along `axis`.
     /// Negative indices count from the end. Invalid indices fail before upload.
     /// Arbitrary device index arrays are not accepted: MLX does not bound their writes.
