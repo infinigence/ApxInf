@@ -23,8 +23,22 @@ use std::path::Path;
 
 /// Maximum prompt rows evaluated in one prefill chunk before flushing state.
 const PREFILL_STEP: usize = 8192;
-/// Query-row chunk size for sparse indexer scoring during long prefills.
-const QSA_QUERY_CHUNK: usize = 256;
+
+/// Query-row chunk width for the gathered sparse prefill arm.
+///
+/// The chunk width is part of the reduction's exactness, not a tuning knob: the
+/// gathered score matrix is one batched matmul per chunk, so a different chunk
+/// width groups the FP32 accumulation differently and the two results are not
+/// bit-equal. The widths follow the reference's own schedule.
+fn qsa_query_chunk(key_tokens: usize) -> usize {
+    if key_tokens <= 4096 {
+        32
+    } else if key_tokens <= 16384 {
+        64
+    } else {
+        128
+    }
+}
 
 /// Per-layer state owned by one request.
 enum LayerState {
@@ -1065,97 +1079,210 @@ impl Qwen4Model {
                 let qsa_mask = mask.expand_dims(&[1])?;
                 q.sdpa(&live_keys, &live_values, scale as f32, false, Some(&qsa_mask))?
             } else {
-                // Prefill with sparse block selection, chunked along query rows
-                // to keep the score sheet and boolean mask bounded in memory.
-                let ratio_i32 = Array::from_i32(&self.stream, &[], &[compress_ratio as i32])?;
-                let topk_i32 = Array::from_i32(&self.stream, &[], &[block_topk as i32])?;
-                let block_arange = Array::arange(
-                    &self.stream,
-                    0.0,
-                    max_complete_blocks as f32,
-                    1.0,
-                    MlxDType::I32,
-                )?
-                .reshape(&[1, 1, max_complete_blocks])?;
-                let token_arange =
-                    Array::arange(&self.stream, 0.0, key_len as f32, 1.0, MlxDType::I32)?
-                        .reshape(&[1, 1, key_len])?;
+                // Rows that see at most the block budget select every visible
+                // block, so they are plain causal attention over the cached
+                // prefix. Those rows must take the unmasked causal kernel: a
+                // materialized boolean mask over the same keys is a different
+                // kernel plan with a different reduction order, and the two do
+                // not agree bit for bit.
+                let budget_rows = block_topk * compress_ratio + compress_ratio - 1;
+                let mut dense_rows = tokens.min(budget_rows.saturating_sub(past_len));
+                if tokens - dense_rows == 1 {
+                    // The gathered arm needs at least two query rows.
+                    dense_rows -= 1;
+                }
 
-                let mut chunks = Vec::new();
-                let mut q0 = 0;
-                while q0 < tokens {
-                    let q1 = (q0 + QSA_QUERY_CHUNK).min(tokens);
-                    let chunk_len = q1 - q0;
-                    let chunk_past = past_len + q0;
-                    let iq = if chunk_len == tokens {
-                        index_q.clone()
-                    } else {
-                        index_q.slice_axis(2, q0, q1)?
-                    };
-                    let scores = iq
-                        .cast(MlxDType::F32)?
-                        .matmul(&pooled_t)?
-                        .maximum(&zero_f32)?
-                        .sum(&[1], false)?
-                        .div(&sqrt_d_f32)?;
-
-                    let query_ends = Array::arange(
+                let mut pieces = Vec::new();
+                if dense_rows > 0 {
+                    let prefix_keys = keys.slice_axis(2, 0, past_len + dense_rows)?;
+                    let prefix_values = values.slice_axis(2, 0, past_len + dense_rows)?;
+                    let prefix_q = q.slice_axis(2, 0, dense_rows)?;
+                    pieces.push(prefix_q.sdpa(
+                        &prefix_keys,
+                        &prefix_values,
+                        scale as f32,
+                        true,
+                        None,
+                    )?);
+                }
+                if dense_rows >= tokens {
+                    Array::concat(&pieces.iter().collect::<Vec<_>>(), 2)?
+                } else {
+                    // Prefill with sparse block selection for the remaining rows,
+                    // chunked along query rows to keep the score sheet and
+                    // boolean mask bounded in memory.
+                    let ratio_i32 = Array::from_i32(&self.stream, &[], &[compress_ratio as i32])?;
+                    let topk_i32 = Array::from_i32(&self.stream, &[], &[block_topk as i32])?;
+                    let block_arange = Array::arange(
                         &self.stream,
-                        (chunk_past + 1) as f32,
-                        (chunk_past + chunk_len + 1) as f32,
+                        0.0,
+                        max_complete_blocks as f32,
                         1.0,
                         MlxDType::I32,
-                    )?;
-                    let complete_counts = query_ends.floor_divide(&ratio_i32)?;
-                    let valid_blocks =
-                        block_arange.less(&complete_counts.reshape(&[1, chunk_len, 1])?)?;
-                    let masked_scores = valid_blocks.where_select(&scores, &neg_inf_f32)?;
-                    let block_hits = masked_scores.top_k_bool_mask(block_topk, -1)?;
+                    )?
+                    .reshape(&[1, 1, max_complete_blocks])?;
+                    let token_arange =
+                        Array::arange(&self.stream, 0.0, key_len as f32, 1.0, MlxDType::I32)?
+                            .reshape(&[1, 1, key_len])?;
 
-                    let mut selected_tokens = block_hits.repeat(compress_ratio, -1)?;
-                    if complete_key_len < key_len {
-                        let pad_tail = Array::zeros(
+                    let mut chunks = Vec::new();
+                    let mut q0 = dense_rows;
+                    while q0 < tokens {
+                        let q1 = (q0 + qsa_query_chunk(key_len)).min(tokens);
+                        let chunk_len = q1 - q0;
+                        let chunk_past = past_len + q0;
+                        let iq = index_q.slice_axis(2, q0, q1)?;
+                        let scores = iq
+                            .cast(MlxDType::F32)?
+                            .matmul(&pooled_t)?
+                            .maximum(&zero_f32)?
+                            .sum(&[1], false)?
+                            .div(&sqrt_d_f32)?;
+
+                        let query_ends = Array::arange(
                             &self.stream,
-                            &[1, chunk_len, key_len - complete_key_len],
-                            MlxDType::Bool,
+                            (chunk_past + 1) as f32,
+                            (chunk_past + chunk_len + 1) as f32,
+                            1.0,
+                            MlxDType::I32,
                         )?;
-                        selected_tokens = Array::concat(&[&selected_tokens, &pad_tail], 2)?;
+                        let complete_counts = query_ends.floor_divide(&ratio_i32)?;
+                        let valid_blocks =
+                            block_arange.less(&complete_counts.reshape(&[1, chunk_len, 1])?)?;
+                        let masked_scores = valid_blocks.where_select(&scores, &neg_inf_f32)?;
+                        let block_hits = masked_scores.top_k_bool_mask(block_topk, -1)?;
+
+                        // Selected block ids in ascending order, as the
+                        // reference sorts them before the gathered reduction.
+                        let selected_width = max_complete_blocks.min(block_topk);
+                        let ranked_unsorted = masked_scores
+                            .argpartition(max_complete_blocks - block_topk, -1)?
+                            .slice_axis(2, max_complete_blocks - block_topk, max_complete_blocks)?
+                            .cast(MlxDType::I32)?;
+                        // Ascending block ids: gather by the argsort permutation.
+                        // `take` broadcasts the index array into a higher rank, so
+                        // the elementwise gather is required here.
+                        let ranked = ranked_unsorted
+                            .take_along_axis(&ranked_unsorted.argsort(-1)?, 2)?;
+                        let canonical = Array::arange(
+                            &self.stream,
+                            0.0,
+                            selected_width as f32,
+                            1.0,
+                            MlxDType::I32,
+                        )?
+                        .reshape(&[1, 1, selected_width])?
+                        .broadcast_to(&[1, chunk_len, selected_width])?;
+                        let under_budget = complete_counts
+                            .less_equal(&topk_i32)?
+                            .reshape(&[1, chunk_len, 1])?;
+                        let selected_blocks = under_budget.where_select(&canonical, &ranked)?;
+
+                        // Token indices of the selected blocks, plus the
+                        // zero-to-three visible tail rows after the last
+                        // complete block.
+                        let ratio_range = Array::arange(
+                            &self.stream,
+                            0.0,
+                            compress_ratio as f32,
+                            1.0,
+                            MlxDType::I32,
+                        )?;
+                        let block_tokens = selected_blocks
+                            .expand_dims(&[-1])?
+                            .mul(&ratio_i32)?
+                            .add(&ratio_range)?
+                            .reshape(&[1, chunk_len, selected_width * compress_ratio])?;
+                        let selected_count = complete_counts.minimum(&topk_i32)?;
+                        let block_valid = Array::arange(
+                            &self.stream,
+                            0.0,
+                            selected_width as f32,
+                            1.0,
+                            MlxDType::I32,
+                        )?
+                        .reshape(&[1, 1, selected_width, 1])?
+                        .less(&selected_count.reshape(&[1, chunk_len, 1, 1])?)?
+                        .broadcast_to(&[1, chunk_len, selected_width, compress_ratio])?
+                        .reshape(&[1, chunk_len, selected_width * compress_ratio])?;
+
+                        let tail_width = compress_ratio - 1;
+                        let tail_tokens = complete_counts
+                            .reshape(&[1, chunk_len, 1])?
+                            .mul(&ratio_i32)?
+                            .add(
+                                &Array::arange(
+                                    &self.stream,
+                                    0.0,
+                                    tail_width as f32,
+                                    1.0,
+                                    MlxDType::I32,
+                                )?
+                                .reshape(&[1, 1, tail_width])?,
+                            )?;
+                        let tail_valid = tail_tokens
+                            .less(&query_ends.reshape(&[1, chunk_len, 1])?)?
+                            .cast(MlxDType::Bool)?;
+
+                        let sel_indices =
+                            Array::concat(&[&block_tokens, &tail_tokens], 2)?;
+                        let sel_valid =
+                            Array::concat(&[&block_valid, &tail_valid], 2)?;
+                        let zero_i32 = Array::scalar(&self.stream, 0.0, MlxDType::I32)?;
+                        let safe_indices = sel_valid.where_select(&sel_indices, &zero_i32)?;
+
+                        // Gather the selected K/V rows per query and reduce in
+                        // FP32, exactly as the reference's portable arm does.
+                        // `take_along_axis` needs matching ranks, so the cache is
+                        // viewed as [1, kv_heads, 1, key_len, head_dim] and the
+                        // per-query selection as [1, 1, chunk_len, S, 1], gathered
+                        // along the token axis and broadcast over heads and lanes.
+                        let selected = sel_indices.shape()[2];
+                        let gather = safe_indices
+                            .reshape(&[1, 1, chunk_len, selected, 1])?
+                            .broadcast_to(&[1, kv_heads, chunk_len, selected, head_dim])?;
+                        let keys_5d = live_keys.expand_dims(&[2])?;
+                        let values_5d = live_values.expand_dims(&[2])?;
+                        // [1, kv_heads, chunk_len, S, D] -> [1, chunk_len, kv_heads, S, D]
+                        let sel_keys = keys_5d.take_along_axis(&gather, 3)?.transpose(&[0, 2, 1, 3, 4])?;
+                        let sel_values = values_5d.take_along_axis(&gather, 3)?.transpose(&[0, 2, 1, 3, 4])?;
+
+                        let q_sub = q.slice_axis(2, q0, q1)?.transpose(&[0, 2, 1, 3])?;
+                        let grouped_q = q_sub.reshape(&[1, chunk_len, kv_heads, heads / kv_heads, head_dim])?;
+                        let sel_keys_t = sel_keys
+                            .cast(MlxDType::F32)?
+                            .transpose(&[0, 1, 2, 4, 3])?;
+                        let scores_g = grouped_q
+                            .cast(MlxDType::F32)?
+                            .matmul(&sel_keys_t)?
+                            .div(&Array::scalar(
+                                &self.stream,
+                                (head_dim as f64).sqrt() as f32,
+                                MlxDType::F32,
+                            )?)?;
+                        let min_f32 =
+                            Array::scalar(&self.stream, f32::MIN, MlxDType::F32)?;
+                        let sel_valid_5d = sel_valid.reshape(&[
+                            1,
+                            chunk_len,
+                            1,
+                            1,
+                            sel_indices.shape()[2],
+                        ])?;
+                        let scores_g = sel_valid_5d.where_select(&scores_g, &min_f32)?;
+                        let probs = scores_g
+                            .softmax(-1)?
+                            .cast(q_sub.dtype())?;
+                        let out = probs.matmul(&sel_values)?;
+                        chunks.push(out.reshape(&[1, chunk_len, heads, head_dim])?.transpose(&[0, 2, 1, 3])?);
+                        q0 = q1;
                     }
-
-                    let q_ends_3d = query_ends.reshape(&[1, chunk_len, 1])?;
-                    let tail_starts = complete_counts
-                        .mul(&ratio_i32)?
-                        .reshape(&[1, chunk_len, 1])?;
-                    let causal = token_arange.less(&q_ends_3d)?;
-                    let tail = token_arange
-                        .greater_equal(&tail_starts)?
-                        .logical_and(&causal)?;
-                    let sparse_union = selected_tokens.where_select(&true_bool, &tail)?;
-                    let use_sparse = complete_counts
-                        .greater(&topk_i32)?
-                        .reshape(&[1, chunk_len, 1])?;
-                    let chunk_mask = use_sparse
-                        .where_select(&sparse_union, &causal)?
-                        .expand_dims(&[1])?;
-
-                    let q_sub = if chunk_len == tokens {
-                        q.clone()
+                    if chunks.len() == 1 {
+                        pieces.push(chunks.pop().unwrap());
                     } else {
-                        q.slice_axis(2, q0, q1)?
-                    };
-                    chunks.push(q_sub.sdpa(
-                        &live_keys,
-                        &live_values,
-                        scale as f32,
-                        false,
-                        Some(&chunk_mask),
-                    )?);
-                    q0 = q1;
-                }
-                if chunks.len() == 1 {
-                    chunks.pop().unwrap()
-                } else {
-                    Array::concat(&chunks.iter().collect::<Vec<_>>(), 2)?
+                        pieces.push(Array::concat(&chunks.iter().collect::<Vec<_>>(), 2)?);
+                    }
+                    Array::concat(&pieces.iter().collect::<Vec<_>>(), 2)?
                 }
             }
         };
