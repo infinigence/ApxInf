@@ -22,8 +22,9 @@ using F = std::function<std::vector<A>(const std::vector<A>&)>;
 using K = mx::fast::CustomKernelFunction;
 #define TRY try {
 #define CATCH } catch (const std::exception& e) { last_error = e.what(); return -1; } catch (...) { last_error = "unknown MLX exception"; return -1; } return 0;
-mx::Dtype dtype(int32_t d) { switch(d) {case 0:return mx::float32;case 1:return mx::float16;case 2:return mx::bfloat16;case 3:return mx::int32;case 4:return mx::uint32;case 5:return mx::bool_;default:throw std::invalid_argument("unsupported MLX ABI dtype");} }
-int32_t dtype_code(mx::Dtype d) {for(int32_t i=0;i<6;++i)if(dtype(i)==d)return i;throw std::invalid_argument("MLX dtype outside bridge contract");}
+mx::Dtype dtype(int32_t d) { switch(d) {case 0:return mx::float32;case 1:return mx::float16;case 2:return mx::bfloat16;case 3:return mx::int32;case 4:return mx::uint32;case 5:return mx::bool_;case 6:return mx::uint8;case 7:return mx::int64;default:throw std::invalid_argument("unsupported MLX ABI dtype");} }
+int32_t dtype_code(mx::Dtype d) {for(int32_t i=0;i<8;++i)if(dtype(i)==d)return i;throw std::invalid_argument("MLX dtype outside bridge contract");}
+const char* mode_name(int32_t m) { switch(m) {case 0:return "affine";case 1:return "mxfp8";case 2:return "mxfp4";case 3:return "nvfp4";default:throw std::invalid_argument("unsupported quantization mode");} }
 mx::Shape shape(const int32_t* values,size_t n) {mx::Shape out;for(size_t i=0;i<n;++i){if(values[i]<0)throw std::invalid_argument("negative shape extent");out.push_back(values[i]);}return out;}
 std::vector<A> arrays(const void* const* handles,size_t n) {std::vector<A> out;out.reserve(n);for(size_t i=0;i<n;++i){if(!handles[i])throw std::invalid_argument("null array");out.push_back(*static_cast<const A*>(handles[i]));}return out;}
 void publish(const std::vector<A>& values,void** out,size_t count) {if(values.size()!=count)throw std::invalid_argument("output count differs from contract");std::vector<std::unique_ptr<A>> owned;for(const auto& v:values)owned.emplace_back(std::make_unique<A>(v));for(size_t i=0;i<count;++i)out[i]=owned[i].release();}
@@ -32,10 +33,10 @@ template<class T>A upload(const uint8_t* bytes,size_t len,mx::Shape sh,mx::Dtype
 extern "C" {
 const char* apx_mlx_error(void){return last_error.c_str();}
 int apx_mlx_stream_new(int32_t gpu,int32_t index,void** out){TRY
- if(std::string(mx::version())!="0.32.3")throw std::runtime_error("linked MLX runtime differs from pinned 0.32.3 SDK");
+ if(std::string(mx::version())!="0.32.4")throw std::runtime_error("linked MLX runtime differs from pinned 0.32.4 SDK");
  mx::Device d(gpu?mx::Device::gpu:mx::Device::cpu,index);
  if(!mx::is_available(d))throw std::runtime_error("requested MLX device unavailable");
- // Reuse MLX's thread-local device stream: MLX 0.32.3 has no individual
+ // Reuse MLX's thread-local device stream: MLX 0.32.4 has no individual
  // stream-destruction API, so new_stream per model would retain global queues.
  *out=new S(mx::default_stream(d));CATCH}
 void apx_mlx_stream_free(void* p){delete static_cast<S*>(p);}
@@ -58,7 +59,7 @@ int apx_mlx_device_info(int32_t index,const char** name,const char** architectur
 int apx_mlx_array_new(void*,const int32_t* dims,size_t rank,int32_t dt,const uint8_t* bytes,size_t len,void** out){TRY
  auto sh=shape(dims,rank);size_t count=1;for(auto d:sh){if(d&&count>SIZE_MAX/size_t(d))throw std::overflow_error("shape overflow");count*=d;}
  if(count>SIZE_MAX/mx::size_of(dtype(dt))||count*mx::size_of(dtype(dt))!=len)throw std::invalid_argument("upload byte length mismatch");
- A result=[&](){switch(dt){case 0:return upload<float>(bytes,len,sh,dtype(dt));case 1:return upload<mx::float16_t>(bytes,len,sh,dtype(dt));case 2:return upload<mx::bfloat16_t>(bytes,len,sh,dtype(dt));case 3:return upload<int32_t>(bytes,len,sh,dtype(dt));case 4:return upload<uint32_t>(bytes,len,sh,dtype(dt));default:throw std::invalid_argument("bool host upload unsupported");}}();*out=new A(std::move(result));CATCH}
+ A result=[&](){switch(dt){case 0:return upload<float>(bytes,len,sh,dtype(dt));case 1:return upload<mx::float16_t>(bytes,len,sh,dtype(dt));case 2:return upload<mx::bfloat16_t>(bytes,len,sh,dtype(dt));case 3:return upload<int32_t>(bytes,len,sh,dtype(dt));case 4:return upload<uint32_t>(bytes,len,sh,dtype(dt));case 6:return upload<uint8_t>(bytes,len,sh,dtype(dt));case 7:return upload<int64_t>(bytes,len,sh,dtype(dt));default:throw std::invalid_argument("bool host upload unsupported");}}();*out=new A(std::move(result));CATCH}
 int apx_mlx_array_clone(const void* p,void** out){TRY *out=new A(*static_cast<const A*>(p));CATCH}
 void apx_mlx_array_free(void* p){delete static_cast<A*>(p);}
 int apx_mlx_array_info(const void* p,int32_t* dims,size_t capacity,size_t* rank,int32_t* dt){TRY
@@ -106,7 +107,7 @@ int apx_mlx_op(void* stream,int32_t op,const void* const* inputs,size_t count,co
  case 28:return mx::zeros(shape(ints+1,nints-1),dtype(i(0)),s);
  case 29:return mx::fast::scaled_dot_product_attention(a.at(0),a.at(1),a.at(2),f(0),i(0)?"causal":"",a.size()>3?std::optional<A>(a[3]):std::nullopt,std::nullopt,false,s);
  case 30:return mx::fast::rope(a.at(0),i(0),i(1)!=0,f(0),f(1),a.at(1),std::nullopt,s);
- case 31:return mx::quantized_matmul(a.at(0),a.at(1),a.at(2),a.at(3),i(0)!=0,i(1),i(2),"affine",s);
+ case 31:return mx::quantized_matmul(a.at(0),a.at(1),a.at(2),a.size()>3?std::optional<A>(a[3]):std::nullopt,i(0)!=0,i(1),i(2),mode_name(i(3)),s);
  case 32:{size_t rank=i(0);if(nints!=2+2*rank)throw std::invalid_argument("strides rank mismatch");mx::Strides strides;for(size_t j=0;j<rank;++j)strides.push_back(i(1+rank+j));return mx::as_strided(a.at(0),shape(ints+1,rank),strides,i(1+2*rank),s);}
  case 33:return mx::copy(a.at(0),s);
  case 34:return mx::isfinite(a.at(0),s);
@@ -114,7 +115,7 @@ int apx_mlx_op(void* stream,int32_t op,const void* const* inputs,size_t count,co
  case 36:return mx::equal(a.at(0),a.at(1),s);
  case 37:return mx::nan_to_num(a.at(0),f(0),f(1),f(2),s);
  case 38:return mx::fast::rms_norm(a.at(0),a.size()>1?std::optional<A>(a[1]):std::nullopt,f(0),s);
- case 39:return mx::dequantize(a.at(0),a.at(1),a.at(2),i(0),i(1),"affine",std::nullopt,std::nullopt,s);
+ case 39:return mx::dequantize(a.at(0),a.at(1),a.size()>2?std::optional<A>(a[2]):std::nullopt,i(0),i(1),mode_name(i(2)),std::nullopt,std::nullopt,s);
  case 40:return mx::erf(a.at(0),s);
  case 41:return mx::logaddexp(a.at(0),a.at(1),s);
  case 42:{size_t n=1;auto w=i(0)?std::optional<A>(a.at(n++)):std::nullopt;auto b=i(1)?std::optional<A>(a.at(n++)):std::nullopt;if(n!=a.size())throw std::invalid_argument("layer_norm operand count mismatch");return mx::fast::layer_norm(a.at(0),w,b,f(0),s);}
@@ -136,6 +137,24 @@ int apx_mlx_op(void* stream,int32_t op,const void* const* inputs,size_t count,co
  case 58:return mx::put_along_axis(a.at(0),a.at(1),a.at(2),i(0),s);
  case 59:{auto rank=size_t(i(0));if(nints!=1+2*rank||a.at(0).ndim()!=rank)throw std::invalid_argument("pad rank mismatch");std::vector<int> axes(rank);for(size_t k=0;k<rank;++k)axes[k]=int(k);return mx::pad(a[0],axes,shape(ints+1,rank),shape(ints+1+rank,rank),a.at(1),"constant",s);}
  case 60:return mx::conv_transpose1d(a.at(0),a.at(1),i(0),i(1),i(2),i(3),i(4),s);
+ case 64:return mx::random::categorical(a.at(0),i(0),a.at(1),s);
+ case 63:{size_t n=1;auto w=a.at(n++);auto sc=a.at(n++);std::optional<A> b=i(3)?std::optional<A>(a.at(n++)):std::nullopt;std::optional<A> lhs=i(4)?std::optional<A>(a.at(n++)):std::nullopt;std::optional<A> rhs=i(5)?std::optional<A>(a.at(n++)):std::nullopt;if(n!=a.size())throw std::invalid_argument("gather_qmm operand count mismatch");return mx::gather_qmm(a.at(0),w,sc,b,lhs,rhs,i(0)!=0,i(1),i(2),mode_name(i(6)),std::nullopt,i(7)!=0,s);}
+ case 65:return mx::cummax(a.at(0),i(0),i(1)!=0,i(2)!=0,s);
+ case 66:return mx::cumsum(a.at(0),i(0),i(1)!=0,i(2)!=0,s);
+ case 67:return mx::bitwise_xor(a.at(0),a.at(1),s);
+ case 68:return mx::remainder(a.at(0),a.at(1),s);
+ case 69:return mx::floor_divide(a.at(0),a.at(1),s);
+ case 70:return mx::expand_dims(a.at(0),iv,s);
+ case 71:return mx::tile(a.at(0),std::vector<int>(ints,ints+nints),s);
+ case 72:return mx::sign(a.at(0),s);
+ case 73:return mx::square(a.at(0),s);
+ case 74:return mx::from_fp8(a.at(0),dtype(i(0)),s);
+ case 75:return mx::repeat(a.at(0),i(0),i(1),s);
+ case 76:{std::vector<int> axes(iv.begin()+1,iv.end());return mx::sum(a.at(0),axes,i(0)!=0,s);}
+ case 77:return mx::take_along_axis(a.at(0),a.at(1),i(0),s);
+ case 78:return mx::squeeze(a.at(0),iv,s);
+ case 79:return mx::full(shape(ints+1,nints-1),a.at(0),dtype(i(0)),s);
+ case 80:return mx::astype(a.at(0),dtype(i(0)),s);
  case 61:return mx::random::split(a.at(0),2,s);
  case 62:return mx::random::categorical(a.at(0),i(0),a.at(1),s);
  default:throw std::invalid_argument("unknown MLX bridge operation");}}();

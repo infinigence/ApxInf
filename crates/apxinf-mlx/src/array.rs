@@ -91,12 +91,17 @@ pub enum MlxDType {
     I32 = 3,
     U32 = 4,
     Bool = 5,
+    /// Shared-exponent scale bytes and other byte-wide checkpoint tensors.
+    U8 = 6,
+    /// Wide index arithmetic, including n-gram hash products.
+    I64 = 7,
 }
 impl MlxDType {
     pub fn size_in_bytes(self) -> usize {
         match self {
             Self::F16 | Self::BF16 => 2,
-            Self::Bool => 1,
+            Self::Bool | Self::U8 => 1,
+            Self::I64 => 8,
             _ => 4,
         }
     }
@@ -108,9 +113,21 @@ impl MlxDType {
             3 => Ok(Self::I32),
             4 => Ok(Self::U32),
             5 => Ok(Self::Bool),
+            6 => Ok(Self::U8),
+            7 => Ok(Self::I64),
             _ => Err(error("invalid native dtype")),
         }
     }
+}
+
+/// Weight quantization layout understood by the bridge's quantized ops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuantMode {
+    Affine = 0,
+    /// 8-bit weights with one shared e8m0 exponent per group.
+    Mxfp8 = 1,
+    Mxfp4 = 2,
+    Nvfp4 = 3,
 }
 
 fn metal_caps(index: i32) -> Result<MetalDeviceCaps> {
@@ -567,6 +584,75 @@ impl Array {
     pub fn slice_update(&self, update: &Self, index: &Self, axes: &[i32]) -> Result<Self> {
         self.stream().op(20, &[self, update, index], axes, &[])
     }
+    /// Running maximum along `axis`, inclusive by default.
+    pub fn cummax(&self, axis: i32, reverse: bool, inclusive: bool) -> Result<Self> {
+        self.stream()
+            .op(65, &[self], &[axis, reverse as i32, inclusive as i32], &[])
+    }
+    /// Running sum along `axis`, inclusive by default.
+    pub fn cumsum(&self, axis: i32, reverse: bool, inclusive: bool) -> Result<Self> {
+        self.stream()
+            .op(66, &[self], &[axis, reverse as i32, inclusive as i32], &[])
+    }
+    /// Elementwise bitwise exclusive-or; both operands must be integers.
+    pub fn bitwise_xor(&self, other: &Self) -> Result<Self> {
+        self.stream().op(67, &[self, other], &[], &[])
+    }
+    /// Elementwise remainder with the sign of the divisor.
+    pub fn remainder(&self, other: &Self) -> Result<Self> {
+        self.stream().op(68, &[self, other], &[], &[])
+    }
+    pub fn floor_divide(&self, other: &Self) -> Result<Self> {
+        self.stream().op(69, &[self, other], &[], &[])
+    }
+    /// Insert size-1 axes at every position in `axes`.
+    pub fn expand_dims(&self, axes: &[i32]) -> Result<Self> {
+        self.stream().op(70, &[self], axes, &[])
+    }
+    /// Repeat the whole array once per entry in `reps`, as `mx.tile` does.
+    pub fn tile(&self, reps: &[usize]) -> Result<Self> {
+        let reps: Vec<i32> = reps
+            .iter()
+            .map(|&r| i32::try_from(r).map_err(|_| error("tile repeat exceeds i32")))
+            .collect::<Result<_>>()?;
+        self.stream().op(71, &[self], &reps, &[])
+    }
+    pub fn sign(&self) -> Result<Self> {
+        self.stream().op(72, &[self], &[], &[])
+    }
+    pub fn square(&self) -> Result<Self> {
+        self.stream().op(73, &[self], &[], &[])
+    }
+    /// Decode E4M3 float8 bytes held in a `uint8` array.
+    pub fn from_fp8(&self, dtype: MlxDType) -> Result<Self> {
+        self.stream().op(74, &[self], &[dtype as i32], &[])
+    }
+    /// Repeat each element `repeats` times along `axis`.
+    pub fn repeat_axis(&self, repeats: usize, axis: i32) -> Result<Self> {
+        self.stream().op(
+            75,
+            &[self],
+            &[
+                i32::try_from(repeats).map_err(|_| error("repeat count exceeds i32"))?,
+                axis,
+            ],
+            &[],
+        )
+    }
+    /// Gather `indices` along `axis`, matching the index array's rank.
+    pub fn take_along_axis(&self, indices: &Self, axis: i32) -> Result<Self> {
+        self.stream().op(77, &[self, indices], &[axis], &[])
+    }
+    /// Drop every size-1 axis named in `axes`.
+    pub fn squeeze(&self, axes: &[i32]) -> Result<Self> {
+        self.stream().op(78, &[self], axes, &[])
+    }
+    /// Constant array of `shape` filled with `value`, in `dtype`.
+    pub fn full(stream: &Stream, shape: &[usize], value: &Self, dtype: MlxDType) -> Result<Self> {
+        let mut ints = vec![dtype as i32];
+        ints.extend(dims(shape)?);
+        stream.op(79, &[value], &ints, &[])
+    }
     pub fn argmax(&self, axis: i32) -> Result<Self> {
         self.stream().op(21, &[self], &[axis], &[])
     }
@@ -905,7 +991,7 @@ impl Array {
         self.stream().op(
             31,
             &[self, weight, scales, biases],
-            &[transpose as i32, group_size, bits],
+            &[transpose as i32, group_size, bits, QuantMode::Affine as i32],
             &[],
         )
     }
@@ -918,8 +1004,96 @@ impl Array {
         group_size: i32,
         bits: i32,
     ) -> Result<Self> {
-        self.stream()
-            .op(39, &[self, scales, biases], &[group_size, bits], &[])
+        self.stream().op(
+            39,
+            &[self, scales, biases],
+            &[group_size, bits, QuantMode::Affine as i32],
+            &[],
+        )
+    }
+    /// Quantized matmul in an explicit weight layout, with an optional bias.
+    /// Shared-exponent layouts such as [`QuantMode::Mxfp8`] carry no biases.
+    pub fn quantized_matmul_mode(
+        &self,
+        weight: &Self,
+        scales: &Self,
+        biases: Option<&Self>,
+        transpose: bool,
+        group_size: i32,
+        bits: i32,
+        mode: QuantMode,
+    ) -> Result<Self> {
+        let mut operands = vec![self, weight, scales];
+        if let Some(bias) = biases {
+            operands.push(bias);
+        }
+        self.stream().op(
+            31,
+            &operands,
+            &[transpose as i32, group_size, bits, mode as i32],
+            &[],
+        )
+    }
+    /// Dequantize packed weights in an explicit layout, with an optional bias.
+    pub fn dequantize_mode(
+        &self,
+        scales: &Self,
+        biases: Option<&Self>,
+        group_size: i32,
+        bits: i32,
+        mode: QuantMode,
+    ) -> Result<Self> {
+        let mut operands = vec![self, scales];
+        if let Some(bias) = biases {
+            operands.push(bias);
+        }
+        self.stream().op(
+            39,
+            &operands,
+            &[group_size, bits, mode as i32],
+            &[],
+        )
+    }
+    /// Per-expert quantized matmul: `rhs_indices` selects one weight matrix
+    /// per row of the receiver's leading dimensions, as routed experts do.
+    /// `lhs_indices` selects activation rows and is usually absent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gather_qmm(
+        &self,
+        weight: &Self,
+        scales: &Self,
+        biases: Option<&Self>,
+        lhs_indices: Option<&Self>,
+        rhs_indices: &Self,
+        transpose: bool,
+        group_size: i32,
+        bits: i32,
+        mode: QuantMode,
+        sorted_indices: bool,
+    ) -> Result<Self> {
+        let mut operands = vec![self, weight, scales];
+        if let Some(bias) = biases {
+            operands.push(bias);
+        }
+        if let Some(lhs) = lhs_indices {
+            operands.push(lhs);
+        }
+        operands.push(rhs_indices);
+        self.stream().op(
+            63,
+            &operands,
+            &[
+                transpose as i32,
+                group_size,
+                bits,
+                biases.is_some() as i32,
+                lhs_indices.is_some() as i32,
+                true as i32,
+                mode as i32,
+                sorted_indices as i32,
+            ],
+            &[],
+        )
     }
 }
 fn own_many(stream: &Stream, raw: &mut [ffi::Handle]) -> Result<Vec<Array>> {
