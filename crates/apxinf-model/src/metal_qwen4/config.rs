@@ -350,11 +350,52 @@ impl Config {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+fn parses_and_derives_geometry() -> bool {
+        let Ok(c) = Config::from_json(&minimal()) else { return false; };
+        !c.is_attention(0)
+            && !c.is_attention(1)
+            && c.is_attention(3)
+            && c.ple_layer() == Some(1)
+            && c.hc_hidden() == 8192
+            && c.rotary_dim() == 64
+            && c.block_topk() == 512
+            && c.key_dim() == 2048
+            && c.value_dim() == 4096
+            && c.conv_dim() == 8192
+            && c.ple_state_len() == 9
+            && c.ngram_heads() == 16
+            && c.ple_dim() == 2048
+}
 
-    fn minimal() -> String {
+fn rejects_foreign_model_type() -> bool {
+        let json = minimal().replace("qwen4_exp", "llama");
+        Config::from_json(&json).is_err()
+}
+
+fn rejects_per_layer_embedding_on_attention_layer() -> bool {
+        let json = minimal().replace("\"ple_layer_ids\": [2]", "\"ple_layer_ids\": [4]");
+        Config::from_json(&json).is_err()
+}
+
+fn rejects_unsupported_block_size() -> bool {
+        let json = minimal().replace("[128, 128]", "[64, 64]");
+        Config::from_json(&json).is_err()
+}
+
+fn rejects_layer_types_length_mismatch() -> bool {
+        let json = minimal().replace(
+            "\"linear_attention\",\"linear_attention\",\"linear_attention\",\"full_attention\",\n              \"linear_attention\",\"linear_attention\",\"linear_attention\",\"full_attention\"",
+            "\"linear_attention\",\"linear_attention\"",
+        );
+        Config::from_json(&json).is_err()
+}
+
+fn rejects_non_silu_activation() -> bool {
+        let json = minimal().replace("\"rms_norm_eps\": 1e-6,", "\"rms_norm_eps\": 1e-6, \"hidden_act\": \"gelu\",");
+        Config::from_json(&json).is_err()
+}
+
+fn minimal() -> String {
         r#"{
           "model_type": "qwen4_exp",
           "text_config": {
@@ -398,56 +439,44 @@ mod tests {
           }
         }"#
         .to_string()
-    }
-
-    #[test]
-    fn parses_and_derives_geometry() {
-        let c = Config::from_json(&minimal()).unwrap();
-        assert!(!c.is_attention(0));
-        assert!(!c.is_attention(1));
-        assert!(c.is_attention(3));
-        assert_eq!(c.ple_layer(), Some(1));
-        assert_eq!(c.hc_hidden(), 8192);
-        assert_eq!(c.rotary_dim(), 64);
-        assert_eq!(c.block_topk(), 512);
-        assert_eq!(c.key_dim(), 2048);
-        assert_eq!(c.value_dim(), 4096);
-        assert_eq!(c.conv_dim(), 8192);
-        assert_eq!(c.ple_state_len(), 9);
-        assert_eq!(c.ngram_heads(), 16);
-        assert_eq!(c.ple_dim(), 2048);
-    }
-
-    #[test]
-    fn rejects_foreign_model_type() {
-        let json = minimal().replace("qwen4_exp", "llama");
-        assert!(Config::from_json(&json).is_err());
-    }
-
-    #[test]
-    fn rejects_per_layer_embedding_on_attention_layer() {
-        let json = minimal().replace("\"ple_layer_ids\": [2]", "\"ple_layer_ids\": [4]");
-        assert!(Config::from_json(&json).is_err());
-    }
-
-    #[test]
-    fn rejects_unsupported_block_size() {
-        let json = minimal().replace("[128, 128]", "[64, 64]");
-        assert!(Config::from_json(&json).is_err());
-    }
-
-    #[test]
-    fn rejects_layer_types_length_mismatch() {
-        let json = minimal().replace(
-            "\"linear_attention\",\"linear_attention\",\"linear_attention\",\"full_attention\",\n              \"linear_attention\",\"linear_attention\",\"linear_attention\",\"full_attention\"",
-            "\"linear_attention\",\"linear_attention\"",
-        );
-        assert!(Config::from_json(&json).is_err());
-    }
-
-    #[test]
-    fn rejects_non_silu_activation() {
-        let json = minimal().replace("\"rms_norm_eps\": 1e-6,", "\"rms_norm_eps\": 1e-6, \"hidden_act\": \"gelu\",");
-        assert!(Config::from_json(&json).is_err());
-    }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    pub(super) use super::*;
+
+
+    #[test]
+    fn t_parses_and_derives_geometry() { parses_and_derives_geometry(); }
+
+    #[test]
+    fn t_rejects_foreign_model_type() { rejects_foreign_model_type(); }
+
+    #[test]
+    fn t_rejects_per_layer_embedding_on_attention_layer() { rejects_per_layer_embedding_on_attention_layer(); }
+
+    #[test]
+    fn t_rejects_unsupported_block_size() { rejects_unsupported_block_size(); }
+
+    #[test]
+    fn t_rejects_layer_types_length_mismatch() { rejects_layer_types_length_mismatch(); }
+
+    #[test]
+    fn t_rejects_non_silu_activation() { rejects_non_silu_activation(); }
+}
+
+/// Device-free checks, callable from a host harness.
+pub fn run_tests(passed: &mut usize, failed: &mut usize) {
+    let mut check = |name: &str, ok: bool| {
+        if ok { *passed += 1; println!("ok   {name}"); }
+        else { *failed += 1; println!("FAIL {name}"); }
+    };
+    check("parses_and_derives_geometry", parses_and_derives_geometry());
+    check("rejects_foreign_model_type", rejects_foreign_model_type());
+    check("rejects_ple_on_attention_layer", rejects_per_layer_embedding_on_attention_layer());
+    check("rejects_unsupported_block_size", rejects_unsupported_block_size());
+    check("rejects_layer_types_mismatch", rejects_layer_types_length_mismatch());
+    check("rejects_non_silu", rejects_non_silu_activation());
+}
+

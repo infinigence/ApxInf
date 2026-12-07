@@ -664,24 +664,39 @@ impl Weights {
     }
 }
 
+/// Device-free checks, callable from a host harness.
+pub fn run_tests(passed: &mut usize, failed: &mut usize) {
+    let mut check = |name: &str, ok: bool| {
+        if ok { *passed += 1; println!("ok   {name}"); }
+        else { *failed += 1; println!("FAIL {name}"); }
+    };
+    check("e4m3_decodes_the_documented_grid", e4m3_grid());
+    check("e4m3_sign_applies_to_zero_exponent", e4m3_sign());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn e4m3_decodes_the_documented_grid() {
-        // 0x00 is +0, 0x38 is 1.0, 0xB8 is -1.0, 0x7F is NaN.
-        assert_eq!(decode_e4m3(&[0x00])[0], 0.0);
-        assert_eq!(decode_e4m3(&[0x38])[0], 1.0);
-        assert_eq!(decode_e4m3(&[0xB8])[0], -1.0);
-        assert!(decode_e4m3(&[0x7F])[0].is_nan());
-        // Subnormal: exponent 0, mantissa 1 -> 2^-9.
-        assert_eq!(decode_e4m3(&[0x01])[0], 2f32.powi(-9));
-    }
+    fn t_e4m3_grid() { assert!(e4m3_grid()); }
 
     #[test]
-    fn e4m3_sign_applies_to_zero_exponent() {
-        assert_eq!(decode_e4m3(&[0x80])[0], -0.0);
-        assert_eq!(decode_e4m3(&[0x81])[0], -2f32.powi(-9));
-    }
+    fn t_e4m3_sign() { assert!(e4m3_sign()); }
+}
+
+fn e4m3_grid() -> bool {
+    // 0x00 is +0, 0x38 is 1.0, 0xB8 is -1.0, 0x7F is NaN.
+    decode_e4m3(&[0x00])[0] == 0.0
+        && decode_e4m3(&[0x38])[0] == 1.0
+        && decode_e4m3(&[0xB8])[0] == -1.0
+        && decode_e4m3(&[0x7F])[0].is_nan()
+        // Subnormal: exponent 0, mantissa 1 -> 2^-9.
+        && decode_e4m3(&[0x01])[0] == 2f32.powi(-9)
+}
+
+fn e4m3_sign() -> bool {
+    decode_e4m3(&[0x80])[0] == 0.0
+        && decode_e4m3(&[0x80])[0].is_sign_negative()
+        && decode_e4m3(&[0x81])[0] == -2f32.powi(-9)
 }
