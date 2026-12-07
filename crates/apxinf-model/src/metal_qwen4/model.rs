@@ -301,46 +301,45 @@ fn shift_right_ignore_eos(
 }
 
 /// Hash the trailing n-gram context into one row index per head.
+/// Build an int64 array from 64-bit values.
+///
+/// The n-gram multipliers and head tables exceed the 32-bit range, so they
+/// must be uploaded as int64 rather than narrowed.
+fn i64_array(stream: &Stream, shape: &[usize], values: &[i64]) -> Result<Array> {
+    let mut bytes = Vec::with_capacity(values.len() * 8);
+    for &v in values {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    Array::from_bytes(stream, shape, MlxDType::I64, &bytes)
+}
+
+/// Hash the trailing n-gram context into one row index per head.
+///
+/// The bigram block uses `t * m0 ^ (t-1) * m1`; the trigram block adds
+/// `(t-2) * m2`. All arithmetic is int64.
 fn ngram_indices(
     history: &Array,
     length: usize,
     ple: &PerLayerEmbedding,
     ngram_size: usize,
     heads_per_ngram: usize,
+    eos: i64,
 ) -> Result<Array> {
     let shifted: Vec<Array> = (0..ngram_size)
-        .map(|s| shift_right_ignore_eos(history, s, 0))
+        .map(|s| shift_right_ignore_eos(history, s, eos))
         .collect::<Result<_>>()?;
     let mut blocks = Vec::new();
     for ngram in 2..=ngram_size {
         let start = (ngram - 2) * heads_per_ngram;
         let end = start + heads_per_ngram;
-        let mut mixed = shifted[0].mul(&Array::from_i32(
-            history.stream(),
-            &[1],
-            &[ple.multipliers[0] as i32],
-        )?.cast(MlxDType::I64)?)?;
+        let m0 = i64_array(history.stream(), &[1], &[ple.multipliers[0]])?;
+        let mut mixed = shifted[0].mul(&m0)?;
         for position in 1..ngram {
-            let factor = Array::from_i32(
-                history.stream(),
-                &[1],
-                &[ple.multipliers[position] as i32],
-            )?
-            .cast(MlxDType::I64)?;
+            let factor = i64_array(history.stream(), &[1], &[ple.multipliers[position]])?;
             mixed = mixed.bitwise_xor(&shifted[position].mul(&factor)?)?;
         }
-        let sizes = Array::from_i32(
-            history.stream(),
-            &[heads_per_ngram],
-            &ple.head_sizes[start..end].iter().map(|&v| v as i32).collect::<Vec<_>>(),
-        )?
-        .cast(MlxDType::I64)?;
-        let offsets = Array::from_i32(
-            history.stream(),
-            &[heads_per_ngram],
-            &ple.head_offsets[start..end].iter().map(|&v| v as i32).collect::<Vec<_>>(),
-        )?
-        .cast(MlxDType::I64)?;
+        let sizes = i64_array(history.stream(), &[heads_per_ngram], &ple.head_sizes[start..end])?;
+        let offsets = i64_array(history.stream(), &[heads_per_ngram], &ple.head_offsets[start..end])?;
         let ids = mixed
             .reshape(&[1, history.shape()[1], 1])?
             .remainder(&sizes.reshape(&[1, 1, heads_per_ngram])?)?
@@ -610,7 +609,14 @@ impl Qwen4Model {
         let total = history.shape()[1];
         let next_history = history.slice_axis(1, total - context, total)?;
 
-        let indices = ngram_indices(&history, tokens, ple, t.ngram_size, t.heads_per_ngram)?;
+        let indices = ngram_indices(
+            &history,
+            tokens,
+            ple,
+            t.ngram_size,
+            t.heads_per_ngram,
+            t.eos_token_id as i64,
+        )?;
         // Row lookup: one shard per row, selected by the row index.
         // Row lookup: each head's row index selects a shard and an offset
         // inside it. The table stays on the host and only the addressed rows
@@ -729,6 +735,23 @@ impl Qwen4Model {
                 history: next_history,
             },
         ))
+    }
+
+    /// Expose the per-layer embedding at `layer` for a direct numerical
+    /// comparison against the reference.
+    pub fn per_layer_embedding_probe_at(
+        &self,
+        layer: usize,
+        hidden: &Array,
+        ids: &Array,
+        tokens: usize,
+    ) -> Result<Array> {
+        let ple = self.weights.layers[layer]
+            .ple
+            .as_ref()
+            .ok_or_else(|| Error::Other(format!("layer {layer} has no per-layer embedding")))?;
+        let (out, _) = self.per_layer_embedding(ple, hidden, ids, tokens, None)?;
+        Ok(out)
     }
 
     /// One sparse-attention step. Returns the branch and the next state.

@@ -181,9 +181,12 @@ impl Take {
         self.array(name, MlxDType::BF16, shape)
     }
 
-    /// Norm scales are applied as `1 + w` in FP32, so they are uploaded as FP32.
+    /// Residual norm scale: this checkpoint stores these weights centred on
+    /// zero and the runtime applies `1 + w`. The addition is done in FP32
+    /// because a BF16 sum loses information for direct gammas below 0.5.
     fn norm(&mut self, name: &str, len: usize) -> Result<Array> {
-        Ok(self.bf16(name, &[len])?.cast(MlxDType::F32)?)
+        let weight = self.bf16(name, &[len])?.cast(MlxDType::F32)?;
+        Ok(weight.add(&Array::scalar(weight.stream(), 1.0, MlxDType::F32)?)?)
     }
 
     fn linear(&mut self, name: &str, out: usize, input: usize) -> Result<Linear> {
