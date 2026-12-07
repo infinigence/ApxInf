@@ -15,9 +15,16 @@ use super::weights::{
     ExpertBlock, GatedDelta, HyperConnection, Mixer, PerLayerEmbedding, SparseAttention, Weights,
 };
 use apxinf_core::{Error, Result};
-use apxinf_mlx::fusions::{CausalDepthwiseConv, GatedDeltaRecurrence};
+use apxinf_mlx::fusions::{
+    CausalDepthwiseConv, GatedDeltaLayout, GatedDeltaRecurrence, HalfSplitRope,
+};
 use apxinf_mlx::{Array, MlxDType, Stream};
 use std::path::Path;
+
+/// Maximum prompt rows evaluated in one prefill chunk before flushing state.
+const PREFILL_STEP: usize = 8192;
+/// Query-row chunk size for sparse indexer scoring during long prefills.
+const QSA_QUERY_CHUNK: usize = 256;
 
 /// Per-layer state owned by one request.
 enum LayerState {
@@ -30,9 +37,10 @@ enum LayerState {
     Attention {
         keys: Array,
         values: Array,
-        /// Raw indexer keys, one 128-wide row per token.
+        /// Capacity-backed raw indexer keys, one `indexer_head_dim`-wide row per token.
         index_keys: Array,
-        /// One shared-exponent block vector per completed indexer block.
+        index_capacity: usize,
+        /// Normalized, rotated block vectors for completed indexer blocks.
         pooled: Option<Array>,
         pooled_blocks: usize,
         offset: usize,
@@ -53,6 +61,8 @@ pub struct Qwen4Model {
     stream: Stream,
     weights: Weights,
     recurrence: GatedDeltaRecurrence,
+    recurrence_prefill: GatedDeltaRecurrence,
+    rope: HalfSplitRope,
     depthwise: CausalDepthwiseConv,
     state: Vec<LayerState>,
     ple_state: Option<PleState>,
@@ -233,54 +243,80 @@ fn expert_block(
     // The reference softmaxes the router logits in FP32.
     let probs = gates.softmax_with(-1, true)?;
     let rank = probs.shape().len();
-    let width = probs.shape()[rank - 1];
+    let num_experts = probs.shape()[rank - 1];
+    let rows = x.shape()[1];
+    let width = x.shape()[x.shape().len() - 1];
 
-    // Top-k is taken in DESCENDING probability order, and the eight weighted
-    // routes are summed in that order. A composed `argpartition` leaves the
-    // selected k in ascending order instead, which selects the same experts
-    // with the same scores but sums them in a different order -- measured at
-    // 1.95e-3 on the block output, which is a whole BF16 ULP on these values.
-    //
-    let ascending = probs.argsort(-1)?;
-    let selected = ascending.slice_axis(rank - 1, width - top_k, width)?;
-    // Reverse into descending order.
-    let reverse = Array::arange(
-        probs.stream(),
-        (top_k - 1) as f32,
-        -1.0,
-        -1.0,
-        MlxDType::I64,
-    )?
-    .reshape(&[1, 1, top_k])?
-    .broadcast_to(selected.shape())?;
-    let indices = selected.take_along_axis(&reverse, rank as i32 - 1)?;
+    // Match the reference implementation's routing and reduction regimes:
+    // - Short calls (<= 8 rows, including decode): descending top-k with FP32
+    //   renormalization, matching the fused short-row router.
+    // - Long prefill (> 8 rows): argpartition top-k with activation-dtype
+    //   renormalization, sorted expert dispatch when `rows * top_k >= 64`, and
+    //   FP32 weighted combine for `rows >= 1024`.
+    let indices = if rows <= 8 {
+        let ascending = probs.argsort(-1)?;
+        let selected = ascending.slice_axis(rank - 1, num_experts - top_k, num_experts)?;
+        let reverse = Array::arange(
+            probs.stream(),
+            (top_k - 1) as f32,
+            -1.0,
+            -1.0,
+            MlxDType::I64,
+        )?
+        .reshape(&[1, 1, top_k])?
+        .broadcast_to(selected.shape())?;
+        selected.take_along_axis(&reverse, rank as i32 - 1)?
+    } else {
+        probs
+            .argpartition(num_experts - top_k, -1)?
+            .slice_axis(rank - 1, num_experts - top_k, num_experts)?
+    };
 
     let mut scores = probs.take_along_axis(&indices, -1)?;
     if normalize {
-        // Renormalize over the selected k in FP32 with one final rounding,
-        // which is what the reference's fused router does.
-        let wide = scores.cast(MlxDType::F32)?;
-        let total = wide.sum(&[-1], true)?;
-        scores = wide.div(&total)?.cast(scores.dtype())?;
+        if rows <= 8 {
+            let wide = scores.cast(MlxDType::F32)?;
+            let total = wide.sum(&[-1], true)?;
+            scores = wide.div(&total)?.cast(scores.dtype())?;
+        } else {
+            let total = scores.sum(&[-1], true)?;
+            scores = scores.div(&total)?;
+        }
     }
 
-    // `gather_qmm` wants the activations shaped `[batch, rows, 1, 1, width]`
-    // with one expert index per routed row, so a multi-row prefill routes each
-    // row independently.
-    let rows = x.shape()[1];
-    let width = x.shape()[x.shape().len() - 1];
-    let flat = reshape_at("moe flat", x, &[1, rows, 1, 1, width])?;
     let route = reshape_at("moe route", &indices, &[1, rows, top_k])?;
-    let up = block.up_proj.gather(&flat, &route)?;
-    let gate = block.gate_proj.gather(&flat, &route)?;
-    let activated = silu(&gate)?.mul(&up)?;
-    let down = block.down_proj.gather(&activated, &route)?;
+    let down = if rows * top_k >= 64 {
+        let flat_idx = route.reshape(&[rows * top_k])?;
+        let order = flat_idx.argsort(0)?;
+        let inv_order = order.argsort(0)?;
+        let topk_i32 = Array::from_i32(x.stream(), &[], &[top_k as i32])?;
+        let row_map = order.cast(MlxDType::I32)?.floor_divide(&topk_i32)?;
+        let x_rows = reshape_at("moe rows", x, &[rows, 1, width])?;
+        let x_sorted = x_rows.take(&row_map, 0)?;
+        let idx_sorted = flat_idx.take(&order, 0)?;
+        let up = block.up_proj.gather_with_sort(&x_sorted, &idx_sorted, true)?;
+        let gate = block.gate_proj.gather_with_sort(&x_sorted, &idx_sorted, true)?;
+        let activated = silu(&gate)?.mul(&up)?;
+        let down_sorted = block.down_proj.gather_with_sort(&activated, &idx_sorted, true)?;
+        let down_unsorted = down_sorted.take(&inv_order, 0)?;
+        reshape_at("moe down unsorted", &down_unsorted, &[1, rows, top_k, 1, width])?
+    } else {
+        let flat = reshape_at("moe flat", x, &[1, rows, 1, 1, width])?;
+        let up = block.up_proj.gather(&flat, &route)?;
+        let gate = block.gate_proj.gather(&flat, &route)?;
+        let activated = silu(&gate)?.mul(&up)?;
+        block.down_proj.gather(&activated, &route)?
+    };
 
-    // The gather keeps a singleton axis for the single activation row, so the
-    // per-route scores must be shaped to match before the weighted sum.
     let weights = reshape_at("moe scores", &scores, &[1, rows, top_k, 1, 1])?;
-    // `down` is `[1, rows, top_k, 1, width]`, so the route axis is -3.
-    let combined = down.mul(&weights)?.sum(&[-3], false)?;
+    let combined = if rows >= 1024 {
+        down.cast(MlxDType::F32)?
+            .mul(&weights.cast(MlxDType::F32)?)?
+            .sum(&[-3], false)?
+            .cast(down.dtype())?
+    } else {
+        down.mul(&weights)?.sum(&[-3], false)?
+    };
     let routed = reshape_at("moe routed", &combined, &[1, rows, width])?;
 
     let shared = block.shared_down.call(&silu(&block.shared_gate.call(x)?)?.mul(&block.shared_up.call(x)?)?)?;
@@ -388,12 +424,17 @@ impl Qwen4Model {
     /// Build the model over already-loaded weights.
     pub fn from_parts(stream: Stream, config: Config, weights: Weights) -> Result<Self> {
         let recurrence = GatedDeltaRecurrence::new(&stream)?;
+        let recurrence_prefill =
+            GatedDeltaRecurrence::with_layout(&stream, GatedDeltaLayout::Pipelined16)?;
+        let rope = HalfSplitRope::new(&stream, config.rotary_dim())?;
         let depthwise = CausalDepthwiseConv::new(&stream)?;
         let mut model = Self {
             config,
             stream,
             weights,
             recurrence,
+            recurrence_prefill,
+            rope,
             depthwise,
             state: Vec::new(),
             ple_state: None,
@@ -428,6 +469,7 @@ impl Qwen4Model {
                             .unwrap_or_else(|_| unreachable!()),
                         index_keys: Array::zeros(&self.stream, &[1, 0, index_dim], MlxDType::BF16)
                             .unwrap_or_else(|_| unreachable!()),
+                        index_capacity: 0,
                         pooled: None,
                         pooled_blocks: 0,
                         offset: 0,
@@ -461,10 +503,43 @@ impl Qwen4Model {
         &self.stream
     }
 
+    fn eval_state(&self) -> Result<()> {
+        let mut arrays = Vec::with_capacity(self.state.len() * 3 + 2);
+        for layer_state in &self.state {
+            match layer_state {
+                LayerState::GatedDelta { conv, recurrent } => {
+                    arrays.push(conv.clone());
+                    arrays.push(recurrent.clone());
+                }
+                LayerState::Attention {
+                    keys,
+                    values,
+                    index_keys,
+                    pooled,
+                    ..
+                } => {
+                    arrays.push(keys.clone());
+                    arrays.push(values.clone());
+                    arrays.push(index_keys.clone());
+                    if let Some(p) = pooled {
+                        arrays.push(p.clone());
+                    }
+                }
+            }
+        }
+        if let Some(ple) = &self.ple_state {
+            arrays.push(ple.conv.clone());
+            arrays.push(ple.history.clone());
+        }
+        self.stream.eval(&arrays)
+    }
+
     /// Run one step over `token_ids` and return the next token id.
     ///
-    /// `token_ids` may hold many rows (prefill) or one (decode). The returned
-    /// id is the greedy argmax of the final row.
+    /// Multi-token prompts prefill `token_ids[..len - 1]` in bounded chunks
+    /// matching the reference implementation's prefill schedule (flushing state
+    /// and allocator cache between chunks) and then score the final prompt
+    /// token. Single-token decode calls run directly.
     pub fn step(&mut self, token_ids: &[u32]) -> Result<u32> {
         if let Some(reason) = &self.invalid {
             return Err(Error::Other(format!("session is poisoned: {reason}")));
@@ -473,13 +548,29 @@ impl Qwen4Model {
         if tokens == 0 {
             return Err(Error::Other("step needs at least one token".into()));
         }
-        match self.forward(token_ids) {
-            Ok(logits) => {
-                self.position += tokens;
-                let next = logits.argmax(-1)?;
-                self.stream.eval(&[next.clone()])?;
-                next.to_u32_scalar()
+        let result = (|| -> Result<u32> {
+            if tokens > 1 {
+                let prefix = &token_ids[..tokens - 1];
+                let mut pos = 0;
+                while pos < prefix.len() {
+                    let end = (pos + PREFILL_STEP).min(prefix.len());
+                    let _ = self.forward(&prefix[pos..end], true)?;
+                    self.position += end - pos;
+                    self.eval_state()?;
+                    apxinf_mlx::clear_cache()?;
+                    pos = end;
+                }
             }
+            let logits = self
+                .forward(&token_ids[tokens - 1..], false)?
+                .ok_or_else(|| Error::Other("final step produced no logits".into()))?;
+            self.position += 1;
+            let next = logits.argmax(-1)?;
+            self.stream.eval(&[next.clone()])?;
+            next.to_u32_scalar()
+        })();
+        match result {
+            Ok(id) => Ok(id),
             Err(error) => {
                 self.invalid = Some(error.to_string());
                 Err(error)
@@ -487,7 +578,7 @@ impl Qwen4Model {
         }
     }
 
-    fn forward(&mut self, token_ids: &[u32]) -> Result<Array> {
+    fn forward(&mut self, token_ids: &[u32], skip_logits: bool) -> Result<Option<Array>> {
         let t = &self.config.text;
         let tokens = token_ids.len();
         let groups = t.hc_count;
@@ -551,9 +642,14 @@ impl Qwen4Model {
                     let LayerState::GatedDelta { conv, recurrent } = state else {
                         return Err(Error::Other("layer state does not match its mixer".into()));
                     };
+                    let rec = if tokens >= 64 {
+                        &self.recurrence_prefill
+                    } else {
+                        &self.recurrence
+                    };
                     let (out, next_conv, next_recurrent) = gated_delta(
                         g,
-                        &self.recurrence,
+                        rec,
                         &self.depthwise,
                         &mixed,
                         tokens,
@@ -573,9 +669,8 @@ impl Qwen4Model {
             };
             next_state.push(next_layer_state);
 
-            // The MLP hyper-connection applies the attention write and
-            // normalizes the written residual; the attention hyper-connection
-            // above normalizes the residual before the previous block's write.
+            // Both attention and MLP hyper-connections apply any pending write
+            // before normalizing the written residual.
             let written = hyper_write(&hidden, &branch, &injection, groups, width)?;
             let normed = hyper_norm(&written, &layer.mlp_hc.norm, groups, width, eps)?;
             let (mixed, injection) = hyper_mix(&layer.mlp_hc, &normed, groups, width)?;
@@ -592,19 +687,23 @@ impl Qwen4Model {
             hidden = written;
         }
 
+        self.state = next_state;
+        self.ple_state = next_ple;
+        let _ = hc_hidden;
+        if skip_logits {
+            return Ok(None);
+        }
+
         if let Some((branch, gate)) = pending.take() {
             hidden = hyper_write(&hidden, &branch, &gate, groups, width)?;
         }
         let normed = hyper_norm(&hidden, &self.weights.mixer.norm, groups, width, eps)?;
         let (mixed, _) = hyper_mix(&self.weights.mixer, &normed, groups, width)?;
-        let _ = hc_hidden;
 
         // The final row alone is needed to choose the next token.
         let last = mixed.slice_axis(1, tokens - 1, tokens)?;
         let logits = self.weights.lm_head.call(&last)?;
-        self.state = next_state;
-        self.ple_state = next_ple;
-        Ok(logits)
+        Ok(Some(logits))
     }
 
     /// Per-layer embedding: hashed n-gram lookup, gated value, dilated
@@ -810,16 +909,22 @@ impl Qwen4Model {
         let heads = t.num_attention_heads;
         let kv_heads = t.num_key_value_heads;
         let head_dim = t.head_dim;
-        let rotary = self.config.rotary_dim();
+        let index_heads = t.indexer_n_heads;
+        let index_kv_heads = t.indexer_kv_heads;
+        let index_dim = t.indexer_head_dim;
+        let compress_ratio = t.indexer_compress_ratio;
+        let block_topk = self.config.block_topk();
+        let eps = t.rms_norm_eps;
         let scale = (head_dim as f64).powf(-0.5);
 
         let LayerState::Attention {
             keys,
             values,
             index_keys,
-            pooled,
-            pooled_blocks,
-            offset,
+            index_capacity,
+            mut pooled,
+            mut pooled_blocks,
+            offset: past_len,
             capacity,
         } = state
         else {
@@ -837,50 +942,229 @@ impl Qwen4Model {
         let values_new = reshape_at("attn v", &v_projected, &[1, tokens, kv_heads, head_dim])?;
 
         // The scale is FP32, so the fused norm promotes the result to FP32.
-        // The reference rounds the normalized value back to the activation
-        // dtype before the rotary embedding, and the rotary's inputs are then
-        // BF16. Leaving them FP32 makes the whole attention chain FP32 and
-        // diverges from the reference at the attention output.
+        // Round back to the activation dtype before rotary embedding.
         let q = queries
-            .fast_rms_norm(&weights.q_norm, t.rms_norm_eps)?
+            .fast_rms_norm(&weights.q_norm, eps)?
             .cast(queries.dtype())?
             .transpose(&[0, 2, 1, 3])?;
         let k = keys_new
-            .fast_rms_norm(&weights.k_norm, t.rms_norm_eps)?
+            .fast_rms_norm(&weights.k_norm, eps)?
             .cast(keys_new.dtype())?
             .transpose(&[0, 2, 1, 3])?;
         let v = values_new.transpose(&[0, 2, 1, 3])?;
 
-        let q = self.apply_rope(&q, offset, tokens)?;
-        let k = self.apply_rope(&k, offset, tokens)?;
+        let q = self.apply_rope(&q, past_len, tokens)?;
+        let k = self.apply_rope(&k, past_len, tokens)?;
 
-        let (keys, values, capacity) = append_kv(&self.stream, keys, values, &k, &v, offset, capacity)?;
-        let offset = offset + tokens;
-        let total = offset;
+        let (keys, values, capacity) =
+            append_kv(&self.stream, keys, values, &k, &v, past_len, capacity)?;
+        let key_len = past_len + tokens;
+        let live_keys = keys.slice_axis(2, 0, key_len)?;
+        let live_values = values.slice_axis(2, 0, key_len)?;
 
-        // Full causal attention over the prefix. The sparse indexer only
-        // engages once the prefix is long enough to exceed its block budget.
-        //
-        // The reference attends with no mask at all: the key/value view it
-        // hands the kernel already holds exactly this step's rows, so a causal
-        // flag would mask rows that must stay visible. Measured on the same
-        // queries/keys/values, `mask=None` reproduces the reference's output
-        // bit for bit while a causal mask differs by 1.08.
-        let live_keys = keys.slice_axis(2, 0, offset)?;
-        let live_values = values.slice_axis(2, 0, offset)?;
-        let output = q.sdpa(&live_keys, &live_values, scale as f32, false, None)?;
+        // Update raw indexer keys and check whether the block budget is exceeded.
+        let index_qk = reshape_at(
+            "indexer qk",
+            &weights.index_qk.call(x)?,
+            &[1, tokens, index_heads + index_kv_heads, index_dim],
+        )?;
+        let index_q_raw = index_qk.slice_axis(2, 0, index_heads)?;
+        let index_k_new = index_qk
+            .slice_axis(2, index_heads, index_heads + index_kv_heads)?
+            .squeeze(&[2])?;
+        let (index_keys, index_capacity) =
+            append_index_raw(&self.stream, index_keys, &index_k_new, past_len, index_capacity)?;
+
+        let max_complete_blocks = key_len / compress_ratio;
+        let output = if max_complete_blocks <= block_topk {
+            // All blocks fit within the sparse budget: dense causal attention.
+            // Multi-row prefill requires the causal mask; single-row decode
+            // attends over the full live prefix with no mask.
+            q.sdpa(&live_keys, &live_values, scale as f32, tokens > 1, None)?
+        } else {
+            // Normalize and rotate indexer queries.
+            let index_q = index_q_raw
+                .fast_rms_norm(&weights.index_q_norm, eps)?
+                .cast(index_q_raw.dtype())?
+                .transpose(&[0, 2, 1, 3])?;
+            let index_q = self.apply_rope(&index_q, past_len, tokens)?;
+
+            // Pool, normalize, and rotate newly completed blocks at their
+            // block-start token positions.
+            if max_complete_blocks > pooled_blocks {
+                let start_block = pooled_blocks;
+                let block_count = max_complete_blocks - start_block;
+                let raw_start = start_block * compress_ratio;
+                let raw_stop = max_complete_blocks * compress_ratio;
+                let raw_slice = index_keys.slice_axis(1, raw_start, raw_stop)?.reshape(&[
+                    1,
+                    block_count,
+                    compress_ratio,
+                    index_dim,
+                ])?;
+                let mean = raw_slice
+                    .cast(MlxDType::F32)?
+                    .mean(&[-2], false)?
+                    .cast(index_keys.dtype())?;
+                let normed = mean
+                    .fast_rms_norm(&weights.index_k_norm, eps)?
+                    .cast(index_keys.dtype())?;
+                let block_starts = Array::arange(
+                    &self.stream,
+                    raw_start as f32,
+                    raw_stop as f32,
+                    compress_ratio as f32,
+                    MlxDType::I32,
+                )?
+                .reshape(&[1, block_count])?;
+                let rotated = self
+                    .apply_rope_positions(&normed.expand_dims(&[1])?, &block_starts)?
+                    .squeeze(&[1])?;
+                pooled = Some(match pooled {
+                    Some(prev) => Array::concat(&[&prev, &rotated], 1)?,
+                    None => rotated,
+                });
+                pooled_blocks = max_complete_blocks;
+            }
+
+            let pooled_ref = pooled
+                .as_ref()
+                .ok_or_else(|| Error::Other("missing pooled indexer keys".into()))?;
+            let pooled_t = pooled_ref
+                .expand_dims(&[1])?
+                .cast(MlxDType::F32)?
+                .transpose(&[0, 1, 3, 2])?;
+
+            let zero_f32 = Array::scalar(&self.stream, 0.0, MlxDType::F32)?;
+            let neg_inf_f32 = Array::scalar(&self.stream, f32::NEG_INFINITY, MlxDType::F32)?;
+            let sqrt_d_f32 =
+                Array::scalar(&self.stream, (index_dim as f64).sqrt() as f32, MlxDType::F32)?;
+            let true_bool = Array::scalar(&self.stream, 1.0, MlxDType::Bool)?;
+            let complete_key_len = max_complete_blocks * compress_ratio;
+
+            if tokens == 1 && past_len == key_len - 1 {
+                // Single aligned decode row: every complete block is causal and
+                // the incomplete tail stays visible.
+                let scores = index_q
+                    .cast(MlxDType::F32)?
+                    .matmul(&pooled_t)?
+                    .maximum(&zero_f32)?
+                    .sum(&[1], false)?
+                    .div(&sqrt_d_f32)?;
+                let block_hits = scores.top_k_bool_mask(block_topk, -1)?;
+                let mut mask = block_hits.repeat(compress_ratio, -1)?;
+                if complete_key_len < key_len {
+                    let tail = Array::full(
+                        &self.stream,
+                        &[1, 1, key_len - complete_key_len],
+                        &true_bool,
+                        MlxDType::Bool,
+                    )?;
+                    mask = Array::concat(&[&mask, &tail], 2)?;
+                }
+                let qsa_mask = mask.expand_dims(&[1])?;
+                q.sdpa(&live_keys, &live_values, scale as f32, false, Some(&qsa_mask))?
+            } else {
+                // Prefill with sparse block selection, chunked along query rows
+                // to keep the score sheet and boolean mask bounded in memory.
+                let ratio_i32 = Array::from_i32(&self.stream, &[], &[compress_ratio as i32])?;
+                let topk_i32 = Array::from_i32(&self.stream, &[], &[block_topk as i32])?;
+                let block_arange = Array::arange(
+                    &self.stream,
+                    0.0,
+                    max_complete_blocks as f32,
+                    1.0,
+                    MlxDType::I32,
+                )?
+                .reshape(&[1, 1, max_complete_blocks])?;
+                let token_arange =
+                    Array::arange(&self.stream, 0.0, key_len as f32, 1.0, MlxDType::I32)?
+                        .reshape(&[1, 1, key_len])?;
+
+                let mut chunks = Vec::new();
+                let mut q0 = 0;
+                while q0 < tokens {
+                    let q1 = (q0 + QSA_QUERY_CHUNK).min(tokens);
+                    let chunk_len = q1 - q0;
+                    let chunk_past = past_len + q0;
+                    let iq = if chunk_len == tokens {
+                        index_q.clone()
+                    } else {
+                        index_q.slice_axis(2, q0, q1)?
+                    };
+                    let scores = iq
+                        .cast(MlxDType::F32)?
+                        .matmul(&pooled_t)?
+                        .maximum(&zero_f32)?
+                        .sum(&[1], false)?
+                        .div(&sqrt_d_f32)?;
+
+                    let query_ends = Array::arange(
+                        &self.stream,
+                        (chunk_past + 1) as f32,
+                        (chunk_past + chunk_len + 1) as f32,
+                        1.0,
+                        MlxDType::I32,
+                    )?;
+                    let complete_counts = query_ends.floor_divide(&ratio_i32)?;
+                    let valid_blocks =
+                        block_arange.less(&complete_counts.reshape(&[1, chunk_len, 1])?)?;
+                    let masked_scores = valid_blocks.where_select(&scores, &neg_inf_f32)?;
+                    let block_hits = masked_scores.top_k_bool_mask(block_topk, -1)?;
+
+                    let mut selected_tokens = block_hits.repeat(compress_ratio, -1)?;
+                    if complete_key_len < key_len {
+                        let pad_tail = Array::zeros(
+                            &self.stream,
+                            &[1, chunk_len, key_len - complete_key_len],
+                            MlxDType::Bool,
+                        )?;
+                        selected_tokens = Array::concat(&[&selected_tokens, &pad_tail], 2)?;
+                    }
+
+                    let q_ends_3d = query_ends.reshape(&[1, chunk_len, 1])?;
+                    let tail_starts = complete_counts
+                        .mul(&ratio_i32)?
+                        .reshape(&[1, chunk_len, 1])?;
+                    let causal = token_arange.less(&q_ends_3d)?;
+                    let tail = token_arange
+                        .greater_equal(&tail_starts)?
+                        .logical_and(&causal)?;
+                    let sparse_union = selected_tokens.where_select(&true_bool, &tail)?;
+                    let use_sparse = complete_counts
+                        .greater(&topk_i32)?
+                        .reshape(&[1, chunk_len, 1])?;
+                    let chunk_mask = use_sparse
+                        .where_select(&sparse_union, &causal)?
+                        .expand_dims(&[1])?;
+
+                    let q_sub = if chunk_len == tokens {
+                        q.clone()
+                    } else {
+                        q.slice_axis(2, q0, q1)?
+                    };
+                    chunks.push(q_sub.sdpa(
+                        &live_keys,
+                        &live_values,
+                        scale as f32,
+                        false,
+                        Some(&chunk_mask),
+                    )?);
+                    q0 = q1;
+                }
+                if chunks.len() == 1 {
+                    chunks.pop().unwrap()
+                } else {
+                    Array::concat(&chunks.iter().collect::<Vec<_>>(), 2)?
+                }
+            }
+        };
+
         let output = output
             .transpose(&[0, 2, 1, 3])?
             .reshape(&[1, tokens, heads * head_dim])?;
         let gated = output.mul(&gate.reshape(&[1, tokens, heads * head_dim])?.sigmoid()?)?;
         let branch = weights.o.call(&gated)?;
-
-        let index_new = weights
-            .index_qk
-            .call(x)?
-            .slice_axis(2, t.indexer_n_heads * t.indexer_head_dim, (t.indexer_n_heads + t.indexer_kv_heads) * t.indexer_head_dim)?;
-        let (index_keys, _pooled, pooled_blocks) =
-            append_index(&self.stream, index_keys, pooled, pooled_blocks, &index_new, t.indexer_compress_ratio)?;
 
         Ok((
             branch,
@@ -888,53 +1172,54 @@ impl Qwen4Model {
                 keys,
                 values,
                 index_keys,
-                pooled: None,
+                index_capacity,
+                pooled,
                 pooled_blocks,
-                offset,
+                offset: key_len,
                 capacity,
             },
         ))
     }
 
-    /// Partial interleaved multi-axis rotary embedding over the first
-    /// `rotary_dim` channels of each head.
+    /// Partial rotary embedding over the first `rotary_dim` channels of each head.
     fn apply_rope(&self, x: &Array, offset: usize, tokens: usize) -> Result<Array> {
-        let rotary = self.config.rotary_dim();
-        let half = rotary / 2;
-        let theta = self.config.text.rope_parameters.rope_theta;
         let positions = Array::arange(
             &self.stream,
             offset as f32,
             (offset + tokens) as f32,
             1.0,
-            MlxDType::F32,
+            MlxDType::I32,
         )?
-        .reshape(&[1, 1, tokens, 1])?;
-        let inv_freq = Array::arange(&self.stream, 0.0, half as f32, 1.0, MlxDType::F32)?
-            .mul(&Array::scalar(&self.stream, 2.0 / rotary as f32, MlxDType::F32)?)?
-            .neg()?
-            .mul(&Array::scalar(&self.stream, theta.ln(), MlxDType::F32)?)?
-            .exp()?
-            .reshape(&[1, 1, 1, half])?;
-        let angles = positions.mul(&inv_freq)?;
-        // The rotation runs in FP32 and is rounded once, when it is stored:
-        // the reference's fused preparation keeps cos/sin in FP32 and
-        // multiplies the FP32 normalized values by them. Rounding cos/sin to
-        // the activation dtype first measures 3.1e-2 on the queries, which is
-        // a whole BF16 ULP on these values.
-        let cos = angles.cos()?;
-        let sin = angles.sin()?;
+        .reshape(&[1, tokens])?;
+        self.apply_rope_positions(x, &positions)
+    }
 
-        let wide = x.cast(MlxDType::F32)?;
-        let left = wide.slice_axis(3, 0, half)?;
-        let right = wide.slice_axis(3, half, rotary)?;
-        let rotated_left = left.mul(&cos)?.sub(&right.mul(&sin)?)?;
-        let rotated_right = right.mul(&cos)?.add(&left.mul(&sin)?)?;
-        let mut parts = vec![rotated_left, rotated_right];
-        if rotary < x.shape()[3] {
-            parts.push(wide.slice_axis(3, rotary, x.shape()[3])?);
-        }
-        Array::concat(&parts.iter().collect::<Vec<_>>(), 3)?.cast(x.dtype())
+    /// Partial rotary embedding at arbitrary I32 `positions` `[1, len]`.
+    ///
+    /// The rotation runs in a fused kernel whose angle is `position *
+    /// inv_freq[i]` in FP32 with `metal::cos`/`metal::sin`, and whose
+    /// multiply-add contracts into one FMA before the single rounding to the
+    /// activation dtype. Composing the same expression from array operations
+    /// rounds each product first and flips the stored value of roughly one
+    /// query element in four hundred thousand on a 1024-token prompt.
+    fn apply_rope_positions(&self, x: &Array, positions: &Array) -> Result<Array> {
+        let rotary = self.config.rotary_dim();
+        let half = rotary / 2;
+        let theta = self.config.text.rope_parameters.rope_theta;
+        // Inverse frequencies as `1 / theta^(2i / rotary)`, with the exponent
+        // formed in FP32 and raised to `theta` before the reciprocal. Forming
+        // the same value as `exp(-(2i / rotary) * ln(theta))` instead differs
+        // in the last bit of 24 of the 32 frequencies, which moves the angle
+        // by up to 3e-5 at position 1023 and flips the stored BF16 value of
+        // about one query element in four thousand. Long prompts only.
+        let inv_freq = Array::scalar(&self.stream, theta, MlxDType::F32)?
+            .pow(
+                &Array::arange(&self.stream, 0.0, rotary as f32, 2.0, MlxDType::F32)?
+                    .div(&Array::scalar(&self.stream, rotary as f32, MlxDType::F32)?)?,
+            )?
+            .reshape(&[half])?;
+        let inv_freq = Array::scalar(&self.stream, 1.0, MlxDType::F32)?.div(&inv_freq)?;
+        self.rope.call(x, positions, &inv_freq)
     }
 }
 
@@ -968,57 +1253,48 @@ fn append_kv(
         if offset > 0 {
             let live_keys = keys.slice_axis(2, 0, offset)?;
             let live_values = values.slice_axis(2, 0, offset)?;
-            keys = grown_keys.slice_update(
-                &live_keys,
-                &Array::from_i32(stream, &[4], &[0, 0, 0, 0])?,
-                &[0, 1, 2, 3],
-            )?;
-            values = grown_values.slice_update(
-                &live_values,
-                &Array::from_i32(stream, &[4], &[0, 0, 0, 0])?,
-                &[0, 1, 2, 3],
-            )?;
+            let zero = Array::from_i32(stream, &[4], &[0, 0, 0, 0])?;
+            keys = grown_keys.slice_update(&live_keys, &zero, &[0, 1, 2, 3])?;
+            values = grown_values.slice_update(&live_values, &zero, &[0, 1, 2, 3])?;
         } else {
             keys = grown_keys;
             values = grown_values;
         }
     }
 
-    // Write this step's rows at `offset` by rebuilding the buffer from its two
-    // halves, which avoids a scatter along a middle axis.
-    let head = keys.slice_axis(2, 0, offset)?;
-    let tail = keys.slice_axis(2, needed, capacity)?;
-    let keys = Array::concat(&[&head, k, &tail], 2)?;
-    let head = values.slice_axis(2, 0, offset)?;
-    let tail = values.slice_axis(2, needed, capacity)?;
-    let values = Array::concat(&[&head, v, &tail], 2)?;
+    let start = Array::from_i32(stream, &[4], &[0, 0, offset as i32, 0])?;
+    let keys = keys.slice_update(k, &start, &[0, 1, 2, 3])?;
+    let values = values.slice_update(v, &start, &[0, 1, 2, 3])?;
     Ok((keys, values, capacity))
 }
 
-/// Append indexer keys, pooling every completed block of `ratio` tokens.
-fn append_index(
+/// Append raw indexer keys into a capacity-grown `[1, capacity, dim]` buffer.
+fn append_index_raw(
     stream: &Stream,
     index_keys: Array,
-    pooled: Option<Array>,
-    pooled_blocks: usize,
     new: &Array,
-    ratio: usize,
-) -> Result<(Array, Option<Array>, usize)> {
+    offset: usize,
+    capacity: usize,
+) -> Result<(Array, usize)> {
     let tokens = new.shape()[1];
-    let keys = Array::concat(&[&index_keys, new], 1)?;
-    let total = keys.shape()[1];
-    let complete = total / ratio;
-    let mut pooled = pooled;
-    if complete > pooled_blocks {
-        let start = pooled_blocks * ratio;
-        let stop = complete * ratio;
-        let block = keys.slice_axis(1, start, stop)?.reshape(&[1, complete - pooled_blocks, ratio, keys.shape()[2]])?;
-        let mean = block.cast(MlxDType::F32)?.mean(&[-2], false)?.cast(keys.dtype())?;
-        pooled = Some(match pooled {
-            Some(previous) => Array::concat(&[&previous, &mean], 1)?,
-            None => mean,
-        });
+    let needed = offset + tokens;
+    let dim = new.shape()[2];
+
+    let mut keys = index_keys;
+    let mut capacity = capacity;
+    if needed > capacity {
+        capacity = needed.max(capacity * 2).div_ceil(256) * 256;
+        let grown = Array::zeros(stream, &[1, capacity, dim], new.dtype())?;
+        if offset > 0 {
+            let live = keys.slice_axis(1, 0, offset)?;
+            let zero = Array::from_i32(stream, &[3], &[0, 0, 0])?;
+            keys = grown.slice_update(&live, &zero, &[0, 1, 2])?;
+        } else {
+            keys = grown;
+        }
     }
-    let _ = stream;
-    Ok((keys, pooled, complete))
+
+    let start = Array::from_i32(stream, &[3], &[0, offset as i32, 0])?;
+    let keys = keys.slice_update(new, &start, &[0, 1, 2])?;
+    Ok((keys, capacity))
 }

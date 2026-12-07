@@ -41,6 +41,11 @@ pub(crate) struct ExpertProjection {
 impl ExpertProjection {
     /// One row per routed expert, selected by `indices`.
     pub fn gather(&self, x: &Array, indices: &Array) -> Result<Array> {
+        self.gather_with_sort(x, indices, false)
+    }
+
+    /// One row per routed expert, with optional pre-sorted expert indices.
+    pub fn gather_with_sort(&self, x: &Array, indices: &Array, sorted: bool) -> Result<Array> {
         x.gather_qmm(
             &self.weight,
             &self.scales,
@@ -51,7 +56,7 @@ impl ExpertProjection {
             EXPERT_GROUP,
             EXPERT_BITS,
             QuantMode::Mxfp8,
-            false,
+            sorted,
         )
     }
 }

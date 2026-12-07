@@ -876,6 +876,31 @@ impl Array {
         self.stream()
             .op(58, &[self, &indices, &masked], &[normalized as i32], &[])
     }
+    /// Return a boolean mask marking the largest `count` elements along `axis`.
+    /// Ties follow MLX `argpartition(width - count, axis)[..., width - count:]`.
+    /// Generated indices stay on the device.
+    pub fn top_k_bool_mask(&self, count: usize, axis: i32) -> Result<Self> {
+        let normalized = normalize_axis(axis, self.shape().len())?;
+        let width = self.shape()[normalized];
+        if count == 0 || count > width {
+            return Err(error(
+                "top_k_bool_mask count must be between 1 and the axis length",
+            ));
+        }
+        if !matches!(self.dtype(), MlxDType::F32 | MlxDType::F16 | MlxDType::BF16) {
+            return Err(error("top_k_bool_mask requires floating-point values"));
+        }
+        let yes = Self::scalar(self.stream(), 1.0, MlxDType::Bool)?;
+        if count == width {
+            return Self::full(self.stream(), self.shape(), &yes, MlxDType::Bool);
+        }
+        let kth = width - count;
+        let order = self.argpartition(kth, normalized as i32)?;
+        let indices = order.slice_axis(normalized, kth, width)?;
+        let zeros = Self::zeros(self.stream(), self.shape(), MlxDType::Bool)?;
+        self.stream()
+            .op(58, &[&zeros, &indices, &yes], &[normalized as i32], &[])
+    }
     /// MLX constant `pad` with zeros: `low[d]` and `high[d]` elements before
     /// and after axis `d`.
     pub fn pad(&self, low: &[usize], high: &[usize]) -> Result<Self> {
