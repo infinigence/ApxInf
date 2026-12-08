@@ -27,13 +27,12 @@ const PREFILL_WEIGHT_VERSION: ops::WeightVersion = ops::WeightVersion::new(1);
 /// Width of the gate tile each up tile follows in `gate_up_fused`.
 const SWIGLU_PAIR_WIDTH: usize = 256;
 
-/// Above this M the fused SwiGLU epilogue stops paying, so the MLP keeps the
-/// plain gate_up GEMM plus `silu_mul`. Measured on Thor, best-of-N over the
-/// three real shapes (`reports/p4_mlp_ab.md`): the fused path is 1.43x faster
-/// at 2048 and 1.34x at 4096, then 0.76x at 8192 and 0.55x at 16384/65536,
-/// because its weight-tile reuse collapses as M grows. Enabling it at 64K
-/// would cost about 1230 ms per forward.
-const FUSED_SWIGLU_MAX_M: usize = 4096;
+/// The fused SwiGLU epilogue pays at every prompt length once its tile
+/// rasterization groups M tiles onto one weight tile
+/// (`reports/pb_raster.md`): 0.67/1.25/2.63/5.10/10.89/21.54 ms per layer at
+/// 2K..64K, always ahead of the plain gate_up GEMM plus `silu_mul`. Before the
+/// raster fix it collapsed from 1.43x at 2048 to 0.55x at 65536
+/// (`reports/p4_mlp_ab.md`), which is why an M ceiling used to exist.
 
 /// Row tile of the fused epilogue. A tile-aligned M is what lets it write the
 /// caller's buffer in place instead of going through a padded staging buffer;
@@ -46,10 +45,7 @@ fn fuse_swiglu(dtype: DType, seq: usize) -> bool {
     // two can be compared on identical inputs (golden A/B), and as the escape
     // hatch if the fused epilogue ever regresses on a shape nobody measured.
     let disabled = std::env::var_os("APXINF_MINICPM5_FUSED_SWIGLU").is_some_and(|v| v == "0");
-    !disabled
-        && dtype == DType::BF16
-        && seq <= FUSED_SWIGLU_MAX_M
-        && seq % FUSED_SWIGLU_TILE_M == 0
+    !disabled && dtype == DType::BF16 && seq % FUSED_SWIGLU_TILE_M == 0
 }
 
 pub struct PrefillWorkspace {
