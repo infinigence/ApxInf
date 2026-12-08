@@ -34,6 +34,8 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <type_traits>
 
@@ -1213,6 +1215,75 @@ struct WidePairGemm {
   using Device = cutlass::gemm::device::GemmUniversalAdapter<Kernel>;
 };
 
+// --- Tile-scheduler rasterization ------------------------------------------
+//
+// `GemmUniversal` defaults to `PersistentTileSchedulerSm100` with
+// `RasterOrderOptions::Heuristic` and `max_swizzle_size = 0`. The heuristic
+// picks `AlongN` as soon as `tiles_m > tiles_n`; here
+// `tiles_n = kFullI / 512 = 24`, so that happens between M=4096 and M=8192.
+// With no swizzle `AlongN` walks N fastest, every M tile streams the whole
+// 50 MB weight, and the fused kernel collapses from 144 to 50 TFLOPS
+// (`reports/p4_mlp_ab.md` §0.5).
+//
+// Under `AlongM` the swizzle groups S consecutive N tiles per M row, so the
+// weight band the group streams (S * 512 * K * 2 bytes, 2 MB per column tile)
+// stays resident across the M rows that follow it.
+//
+// Changing the raster only reorders which CTA computes which tile; no tile
+// changes its K accumulation order, so the result is bit-identical.
+enum class RasterChoice { Heuristic, AlongM, AlongN };
+
+struct RasterPolicy {
+  RasterChoice choice = RasterChoice::Heuristic;
+  int max_swizzle_size = 0;
+};
+
+// Production rule, from the 2026-12-08 Thor sweep over the six prefill
+// shapes (`devlocal/minicpm5-thor-prefill/reports/pb_raster.md`). `AlongM`
+// with a group at every length: the unswizzled heuristic is best only at
+// <=4K, and the measured optimum narrows from S=8 at 8K to S=4 at 16K and
+// S=2 at 32K/64K as the activation stream grows.
+inline RasterPolicy production_raster_policy(int m, int full_n) {
+  (void)full_n;
+  const int tiles_m = m / 256;
+  RasterPolicy policy;
+  policy.choice = RasterChoice::AlongM;
+  if (tiles_m <= 16) {
+    policy.max_swizzle_size = 0;  // unswizzled AlongM (the old heuristic)
+  } else if (tiles_m <= 32) {
+    policy.max_swizzle_size = 8;
+  } else if (tiles_m <= 64) {
+    policy.max_swizzle_size = 4;
+  } else {
+    policy.max_swizzle_size = 2;
+  }
+  return policy;
+}
+
+// Measurement knob, parsed per launch (a host-side `getenv`, no stream
+// interaction, so one process can sweep). Values:
+//   auto | m | n | m:<swizzle> | n:<swizzle>
+inline RasterPolicy raster_policy_for(int m, int full_n) {
+  RasterPolicy policy = production_raster_policy(m, full_n);
+  char const* value = std::getenv("APXINF_DUAL_GEGLU_SCHED");
+  if (value == nullptr || *value == '\0' || std::strcmp(value, "auto") == 0) {
+    return policy;
+  }
+  policy.choice = (*value == 'n') ? RasterChoice::AlongN : RasterChoice::AlongM;
+  policy.max_swizzle_size = 1;
+  if (char const* colon = std::strchr(value, ':')) {
+    int parsed = std::atoi(colon + 1);
+    policy.max_swizzle_size = parsed > 1 ? parsed : 1;
+  }
+  // The swizzle group must divide the cluster count along the major axis or
+  // the last group would alias tiles. Fall back to no grouping.
+  int tiles = policy.choice == RasterChoice::AlongM ? m / 256 : full_n / 512;
+  if (policy.max_swizzle_size > 1 && tiles % policy.max_swizzle_size != 0) {
+    policy.max_swizzle_size = 1;
+  }
+  return policy;
+}
+
 // One launch body for both contracts. Every operand pointer is captured by
 // `initialize`, so the adapter is constructed per call rather than cached.
 template <class Contract, class ClusterShape>
@@ -1241,9 +1312,20 @@ int launch_wide_pair(
   cudaError_t cuda_status = cudaDeviceGetAttribute(
       &hardware.sm_count, cudaDevAttrMultiProcessorCount, 0);
   if (cuda_status != cudaSuccess) return -8;
+  typename Kernel::TileSchedulerArguments scheduler{};
+  {
+    RasterPolicy policy = raster_policy_for(m, full_n);
+    using OrderOptions = typename Kernel::TileScheduler::RasterOrderOptions;
+    scheduler.max_swizzle_size = policy.max_swizzle_size;
+    scheduler.raster_order = policy.choice == RasterChoice::AlongM
+                                 ? OrderOptions::AlongM
+                                 : policy.choice == RasterChoice::AlongN
+                                       ? OrderOptions::AlongN
+                                       : OrderOptions::Heuristic;
+  }
   typename Kernel::Arguments arguments{
       cutlass::gemm::GemmUniversalMode::kGemm,
-      {m, full_n, k, 1}, mainloop, epilogue, hardware, {}};
+      {m, full_n, k, 1}, mainloop, epilogue, hardware, scheduler};
   Device operation;
   if (operation.can_implement(arguments) != cutlass::Status::kSuccess) return -1;
   if (operation.get_workspace_size(arguments) != 0) return -4;

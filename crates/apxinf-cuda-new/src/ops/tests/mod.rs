@@ -10,6 +10,8 @@ use super::*;
 
 #[path = "backend_framework.rs"]
 mod framework;
+#[path = "gemm_swiglu_sched_sm110.rs"]
+mod gemm_swiglu_sched_sm110;
 #[path = "hd32_decode.rs"]
 mod hd32_decode;
 mod l3_behavior;
