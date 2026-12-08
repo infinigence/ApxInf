@@ -254,7 +254,8 @@ fn hyper_write(hyper: &Array, branch: &Array, gate: &Array, groups: usize, width
 /// three-launch device schedule. Multi-token prefill shapes appear once per
 /// request and stay on the eager path with zero trace tax.
 struct HyperRead {
-    call: Compiled,
+    call: Option<Compiled>,
+    call_write: Option<Compiled>,
     weights: Rc<HcWeights>,
     groups: usize,
     width: usize,
@@ -270,53 +271,104 @@ impl HyperRead {
         groups: usize,
         width: usize,
         eps: f32,
+        with_write: bool,
     ) -> Result<Self> {
         let owned = Rc::new(HcWeights::of(hc));
         let injects = owned.has_inject();
-        let captured = Rc::clone(&owned);
-        let call = Compiled::new(stream, usize::from(injects) + 1, move |a| {
-            if a.len() != 1 {
-                return Err(Error::Other("hyper read takes one stream".into()));
-            }
-            let (mixed, injection) = match &captured.proj {
-                HcProjWeights::Bf16 { down, up, inject } => {
-                    let w = HyperReadWeights {
-                        norm: &captured.norm,
-                        down: &down.weight,
-                        up: &up.weight,
-                        inject: inject.as_ref().map(|l| &l.weight),
-                    };
-                    fused.call(&a[0], &w)?
+        let (call, call_write) = if with_write {
+            let captured = Rc::clone(&owned);
+            let cw = Compiled::new(stream, usize::from(injects) + 2, move |a| {
+                if a.len() != 3 {
+                    return Err(Error::Other(
+                        "fused hyper write+read takes hidden, branch, and gate".into(),
+                    ));
                 }
-                HcProjWeights::Quant {
-                    down_inj,
-                    up,
-                    has_inject,
-                    ..
-                } => {
-                    let qw = HyperReadQuantWeights {
-                        norm: &captured.norm,
-                        down_q: &down_inj.weight,
-                        down_s: &down_inj.scales,
-                        down_b: &down_inj.biases,
-                        up_q: &up.weight,
-                        up_s: &up.scales,
-                        up_b: &up.biases,
-                        has_inject: *has_inject,
-                        bits: down_inj.bits,
-                        group_size: down_inj.group_size,
-                    };
-                    fused.call_quant(&a[0], &qw)?
+                let (written, mixed, injection) = match &captured.proj {
+                    HcProjWeights::Bf16 { down, up, inject } => {
+                        let w = HyperReadWeights {
+                            norm: &captured.norm,
+                            down: &down.weight,
+                            up: &up.weight,
+                            inject: inject.as_ref().map(|l| &l.weight),
+                        };
+                        fused.call_write(&a[0], &a[1], &a[2], &w)?
+                    }
+                    HcProjWeights::Quant {
+                        down_inj,
+                        up,
+                        has_inject,
+                        ..
+                    } => {
+                        let qw = HyperReadQuantWeights {
+                            norm: &captured.norm,
+                            down_q: &down_inj.weight,
+                            down_s: &down_inj.scales,
+                            down_b: &down_inj.biases,
+                            up_q: &up.weight,
+                            up_s: &up.scales,
+                            up_b: &up.biases,
+                            has_inject: *has_inject,
+                            bits: down_inj.bits,
+                            group_size: down_inj.group_size,
+                        };
+                        fused.call_write_quant(&a[0], &a[1], &a[2], &qw)?
+                    }
+                };
+                let mut out = vec![written, mixed];
+                if let Some(gate) = injection {
+                    out.push(gate);
                 }
-            };
-            let mut out = vec![mixed];
-            if let Some(gate) = injection {
-                out.push(gate);
-            }
-            Ok(out)
-        })?;
+                Ok(out)
+            })?;
+            (None, Some(cw))
+        } else {
+            let captured = Rc::clone(&owned);
+            let cn = Compiled::new(stream, usize::from(injects) + 1, move |a| {
+                if a.len() != 1 {
+                    return Err(Error::Other("hyper read takes one stream".into()));
+                }
+                let (mixed, injection) = match &captured.proj {
+                    HcProjWeights::Bf16 { down, up, inject } => {
+                        let w = HyperReadWeights {
+                            norm: &captured.norm,
+                            down: &down.weight,
+                            up: &up.weight,
+                            inject: inject.as_ref().map(|l| &l.weight),
+                        };
+                        fused.call(&a[0], &w)?
+                    }
+                    HcProjWeights::Quant {
+                        down_inj,
+                        up,
+                        has_inject,
+                        ..
+                    } => {
+                        let qw = HyperReadQuantWeights {
+                            norm: &captured.norm,
+                            down_q: &down_inj.weight,
+                            down_s: &down_inj.scales,
+                            down_b: &down_inj.biases,
+                            up_q: &up.weight,
+                            up_s: &up.scales,
+                            up_b: &up.biases,
+                            has_inject: *has_inject,
+                            bits: down_inj.bits,
+                            group_size: down_inj.group_size,
+                        };
+                        fused.call_quant(&a[0], &qw)?
+                    }
+                };
+                let mut out = vec![mixed];
+                if let Some(gate) = injection {
+                    out.push(gate);
+                }
+                Ok(out)
+            })?;
+            (Some(cn), None)
+        };
         Ok(Self {
             call,
+            call_write,
             weights: owned,
             groups,
             width,
@@ -331,12 +383,54 @@ impl HyperRead {
             let normed = hyper_norm(written, &self.weights.norm, self.groups, self.width, self.eps)?;
             return hyper_mix(&self.weights, &normed, self.groups, self.width);
         }
-        let mut out = self.call.call(std::slice::from_ref(written))?;
+        let Some(compiled) = &self.call else {
+            let normed = hyper_norm(written, &self.weights.norm, self.groups, self.width, self.eps)?;
+            return hyper_mix(&self.weights, &normed, self.groups, self.width);
+        };
+        let mut out = compiled.call(std::slice::from_ref(written))?;
         let injection = if self.injects { out.pop() } else { None };
         let mixed = out
             .pop()
             .ok_or_else(|| Error::Other("hyper read produced no mixed stream".into()))?;
         Ok((mixed, injection))
+    }
+
+    /// `(hidden, branch, gate) -> (written, mixed, injection)`.
+    ///
+    /// Fuses the deferred residual write into the grouped RMSNorm kernel on
+    /// single-token BF16 decode steps and falls back to eager MLX ops for
+    /// multi-token prefill shapes.
+    fn write_and_read(
+        &self,
+        hidden: &Array,
+        branch: &Array,
+        gate: &Array,
+    ) -> Result<(Array, Array, Option<Array>)> {
+        if hidden.shape().get(1).copied() != Some(1)
+            || hidden.dtype() != MlxDType::BF16
+            || branch.dtype() != MlxDType::BF16
+            || gate.dtype() != MlxDType::BF16
+        {
+            let written = hyper_write(hidden, branch, gate, self.groups, self.width)?;
+            let normed =
+                hyper_norm(&written, &self.weights.norm, self.groups, self.width, self.eps)?;
+            let (mixed, injection) = hyper_mix(&self.weights, &normed, self.groups, self.width)?;
+            return Ok((written, mixed, injection));
+        }
+        let Some(compiled) = &self.call_write else {
+            let written = hyper_write(hidden, branch, gate, self.groups, self.width)?;
+            let (mixed, injection) = self.read(&written)?;
+            return Ok((written, mixed, injection));
+        };
+        let mut out = compiled.call(&[hidden.clone(), branch.clone(), gate.clone()])?;
+        let injection = if self.injects { out.pop() } else { None };
+        let mixed = out
+            .pop()
+            .ok_or_else(|| Error::Other("hyper write+read produced no mixed stream".into()))?;
+        let written = out
+            .pop()
+            .ok_or_else(|| Error::Other("hyper write+read produced no written stream".into()))?;
+        Ok((written, mixed, injection))
     }
 }
 
@@ -1077,7 +1171,8 @@ impl Qwen4Model {
         let hc = weights
             .layers
             .iter()
-            .map(|layer| {
+            .enumerate()
+            .map(|(index, layer)| {
                 Ok(LayerHc {
                     attn: HyperRead::new(
                         &stream,
@@ -1086,6 +1181,7 @@ impl Qwen4Model {
                         groups,
                         width,
                         eps,
+                        index > 0 && layer.ple.is_none(),
                     )?,
                     mlp: HyperRead::new(
                         &stream,
@@ -1094,6 +1190,7 @@ impl Qwen4Model {
                         groups,
                         width,
                         eps,
+                        true,
                     )?,
                 })
             })
@@ -1105,6 +1202,7 @@ impl Qwen4Model {
             groups,
             width,
             eps,
+            !weights.layers.is_empty(),
         )?;
         let experts = weights
             .layers
@@ -1427,10 +1525,14 @@ impl Qwen4Model {
                 next_ple = Some(ple_next);
             }
 
-            if let Some((branch, gate)) = pending.take() {
-                hidden = hyper_write(&hidden, &branch, &gate, groups, width)?;
-            }
-            let (mixed, injection) = self.hc[index].attn.read(&hidden)?;
+            let (mixed, injection) = if let Some((branch, gate)) = pending.take() {
+                let (written, m, inj) =
+                    self.hc[index].attn.write_and_read(&hidden, &branch, &gate)?;
+                hidden = written;
+                (m, inj)
+            } else {
+                self.hc[index].attn.read(&hidden)?
+            };
             let injection = injection.ok_or_else(|| {
                 Error::Other("attention hyper-connection must produce an injection gate".into())
             })?;
@@ -1457,10 +1559,10 @@ impl Qwen4Model {
             };
             next_state.push(next_layer_state);
 
-            // Both attention and MLP hyper-connections apply any pending write
-            // before normalizing the written residual.
-            let written = hyper_write(&hidden, &branch, &injection, groups, width)?;
-            let (mixed, injection) = self.hc[index].mlp.read(&written)?;
+            // Both attention and MLP hyper-connections fuse any pending write
+            // into the grouped RMSNorm kernel on single-token decode.
+            let (written, mixed, injection) =
+                self.hc[index].mlp.write_and_read(&hidden, &branch, &injection)?;
             let injection = injection.ok_or_else(|| {
                 Error::Other("MLP hyper-connection must produce an injection gate".into())
             })?;
@@ -1476,10 +1578,12 @@ impl Qwen4Model {
             return Ok(None);
         }
 
-        if let Some((branch, gate)) = pending.take() {
-            hidden = hyper_write(&hidden, &branch, &gate, groups, width)?;
-        }
-        let (mixed, _) = self.mixer_hc.read(&hidden)?;
+        let (mixed, _) = if let Some((branch, gate)) = pending.take() {
+            let (_written, m, _) = self.mixer_hc.write_and_read(&hidden, &branch, &gate)?;
+            (m, None)
+        } else {
+            self.mixer_hc.read(&hidden)?
+        };
 
         // The final row alone is needed to choose the next token.
         let last = mixed.slice_axis(1, tokens - 1, tokens)?;

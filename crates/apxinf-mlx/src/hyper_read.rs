@@ -22,6 +22,15 @@ use crate::{Array, MetalKernel, MlxDType, Stream, TemplateArg};
 use apxinf_core::{Error, Result};
 use std::rc::Rc;
 
+const HC_NORM_WRITE_HEADER: &str = r#"#include <metal_simdgroup>
+#pragma clang fp contract(off)
+inline bfloat16_t apxinf_hc_exact_write_bf16(float hf, float bf, float gt) {
+    bfloat16_t prod = bfloat16_t(bf * gt);
+    return bfloat16_t(hf + float(prod));
+}
+#pragma clang fp contract(on)
+"#;
+
 const HC_DOWN_HEADER: &str = r#"#include <metal_simdgroup>
 #pragma clang fp contract(off)
 inline bfloat16_t apxinf_hc_exact_sigmoid_bf16(bfloat16_t x) {
@@ -111,6 +120,7 @@ pub struct HyperReadQuantWeights<'a> {
 /// library is built once.
 pub struct FusedHyperRead {
     norm: MetalKernel,
+    norm_write: MetalKernel,
     down_act: MetalKernel,
     up_mix: MetalKernel,
     down_act_q: MetalKernel,
@@ -153,6 +163,15 @@ impl FusedHyperRead {
                 .replace("EPSILON", &format!("{epsilon:.12e}f")),
             "",
         )?;
+        let norm_write = MetalKernel::new(
+            stream,
+            &format!("apxinf_hyper_norm_write_{tag}"),
+            &["x", "branch", "gate", "scale"],
+            &["written", "normed"],
+            &include_str!("../native/hyper_norm_write.metal")
+                .replace("EPSILON", &format!("{epsilon:.12e}f")),
+            HC_NORM_WRITE_HEADER,
+        )?;
         let down_act = MetalKernel::new(
             stream,
             &format!("apxinf_hyper_down_act_{tag}"),
@@ -187,6 +206,7 @@ impl FusedHyperRead {
         )?;
         Ok(Rc::new(Self {
             norm,
+            norm_write,
             down_act,
             up_mix,
             down_act_q,
@@ -278,6 +298,118 @@ impl FusedHyperRead {
         let mixed = unsafe {
             self.up_mix.call(
                 &[a, weights.up.clone(), normed],
+                &[(&[1, 1, self.width], MlxDType::BF16)],
+                [up_tgs * 256, 1, 1],
+                [256, 1, 1],
+                &[
+                    ("T", TemplateArg::DType(MlxDType::BF16)),
+                    ("GROUPS", TemplateArg::Int(self.groups as i32)),
+                    ("WIDTH", TemplateArg::Int(self.width as i32)),
+                    ("LOWRANK", TemplateArg::Int(self.down_rows as i32)),
+                ],
+            )?
+        };
+        Ok((mixed.into_iter().next().unwrap(), weights.inject.map(|_| gate)))
+    }
+
+    /// Fused deferred residual write + hyper-connection read:
+    /// `(hidden, branch, gate) -> (written, mixed, injection)`.
+    ///
+    /// Eliminates the separate `hyper_write` dispatch and its `[1, 4, 2048]`
+    /// round-trip by folding `written = hidden + branch * gate` into the
+    /// grouped RMSNorm launch with exact BF16 rounding.
+    pub fn call_write(
+        &self,
+        hidden: &Array,
+        branch: &Array,
+        gate_in: &Array,
+        weights: &HyperReadWeights<'_>,
+    ) -> Result<(Array, Array, Option<Array>)> {
+        let stream_for = self.groups * self.width;
+        if hidden.shape() != [1, 1, stream_for]
+            || hidden.dtype() != MlxDType::BF16
+            || branch.shape() != [1, 1, self.width]
+            || branch.dtype() != MlxDType::BF16
+            || gate_in.shape() != [1, 1, self.groups]
+            || gate_in.dtype() != MlxDType::BF16
+            || weights.norm.shape() != [stream_for]
+            || weights.norm.dtype() != MlxDType::F32
+            || weights.down.shape() != [self.down_rows, stream_for]
+            || weights.down.dtype() != MlxDType::BF16
+            || weights.up.shape() != [stream_for, self.down_rows]
+            || weights.up.dtype() != MlxDType::BF16
+            || weights.inject.is_some_and(|i| {
+                i.shape() != [self.groups, stream_for] || i.dtype() != MlxDType::BF16
+            })
+        {
+            return Err(Error::Contract(
+                "hyper write+read inputs or weights do not match kernel geometry/dtypes",
+            ));
+        }
+
+        // SAFETY: `hyper_norm_write.metal` dispatches `groups` threadgroups of
+        // 512 threads, reading `N_READS = 4` elements per thread from `x`
+        // (`[8192]`), `branch` (`[2048]`), `gate` (`[4]`), and `scale` (`[8192]`),
+        // and writing `written` and `normed` (`[8192]` each). Guards above enforce
+        // all shapes/dtypes.
+        let mut nw = unsafe {
+            self.norm_write.call(
+                &[
+                    hidden.clone(),
+                    branch.clone(),
+                    gate_in.clone(),
+                    weights.norm.clone(),
+                ],
+                &[
+                    (&[1, 1, stream_for], MlxDType::BF16),
+                    (&[1, 1, stream_for], MlxDType::BF16),
+                ],
+                [self.groups * 512, 1, 1],
+                [512, 1, 1],
+                &[("T", TemplateArg::DType(MlxDType::BF16))],
+            )?
+        };
+        let normed = nw.pop().unwrap();
+        let written = nw.pop().unwrap();
+
+        let (mixed, inj) = self.call_body_bf16(&normed, weights)?;
+        Ok((written, mixed, inj))
+    }
+
+    fn call_body_bf16(
+        &self,
+        normed: &Array,
+        weights: &HyperReadWeights<'_>,
+    ) -> Result<(Array, Option<Array>)> {
+        let inject_bound = weights.inject.unwrap_or(weights.down);
+        let rows = self.down_rows + if weights.inject.is_some() { self.groups } else { 0 };
+        let down_tgs = rows / 4;
+        // SAFETY: same bounds as `call`.
+        let mut out = unsafe {
+            self.down_act.call(
+                &[normed.clone(), weights.down.clone(), inject_bound.clone()],
+                &[
+                    (&[1, 1, self.down_rows], MlxDType::BF16),
+                    (&[1, 1, self.groups], MlxDType::BF16),
+                ],
+                [down_tgs * 256, 1, 1],
+                [256, 1, 1],
+                &[
+                    ("T", TemplateArg::DType(MlxDType::BF16)),
+                    ("GROUPS", TemplateArg::Int(self.groups as i32)),
+                    ("DOWN_ROWS", TemplateArg::Int(self.down_rows as i32)),
+                    ("OUT_N", TemplateArg::Int(rows as i32)),
+                ],
+            )?
+        };
+        let gate = out.pop().unwrap();
+        let a = out.pop().unwrap();
+
+        let up_tgs = self.width / (8 * 2);
+        // SAFETY: same bounds as `call`.
+        let mixed = unsafe {
+            self.up_mix.call(
+                &[a, weights.up.clone(), normed.clone()],
                 &[(&[1, 1, self.width], MlxDType::BF16)],
                 [up_tgs * 256, 1, 1],
                 [256, 1, 1],
@@ -399,6 +531,131 @@ impl FusedHyperRead {
             )?
         };
         Ok((
+            mixed.into_iter().next().unwrap(),
+            if weights.has_inject { Some(gate) } else { None },
+        ))
+    }
+
+    /// Fused deferred residual write + quantized-weight hyper-connection read:
+    /// `(hidden, branch, gate) -> (written, mixed, injection)`.
+    pub fn call_write_quant(
+        &self,
+        hidden: &Array,
+        branch: &Array,
+        gate_in: &Array,
+        weights: &HyperReadQuantWeights<'_>,
+    ) -> Result<(Array, Array, Option<Array>)> {
+        let stream_for = self.groups * self.width;
+        let bits = weights.bits;
+        let gs = weights.group_size;
+        if (bits != 4 && bits != 8) || (gs != 32 && gs != 64 && gs != 128) {
+            return Err(Error::Contract(
+                "quantized hyper write+read requires bits in {4, 8} and group_size in {32, 64, 128}",
+            ));
+        }
+        let nper = (32 / bits) as usize;
+        let gs_u = gs as usize;
+        let rows = self.down_rows + if weights.has_inject { self.groups } else { 0 };
+        if hidden.shape() != [1, 1, stream_for]
+            || hidden.dtype() != MlxDType::BF16
+            || branch.shape() != [1, 1, self.width]
+            || branch.dtype() != MlxDType::BF16
+            || gate_in.shape() != [1, 1, self.groups]
+            || gate_in.dtype() != MlxDType::BF16
+            || weights.norm.shape() != [stream_for]
+            || weights.norm.dtype() != MlxDType::F32
+            || weights.down_q.shape() != [rows, stream_for / nper]
+            || weights.down_q.dtype() != MlxDType::U32
+            || weights.down_s.shape() != [rows, stream_for / gs_u]
+            || weights.down_s.dtype() != MlxDType::BF16
+            || weights.down_b.shape() != [rows, stream_for / gs_u]
+            || weights.down_b.dtype() != MlxDType::BF16
+            || weights.up_q.shape() != [stream_for, self.down_rows / nper]
+            || weights.up_q.dtype() != MlxDType::U32
+            || weights.up_s.shape() != [stream_for, self.down_rows / gs_u]
+            || weights.up_s.dtype() != MlxDType::BF16
+            || weights.up_b.shape() != [stream_for, self.down_rows / gs_u]
+            || weights.up_b.dtype() != MlxDType::BF16
+        {
+            return Err(Error::Contract(
+                "quantized hyper write+read inputs or weights do not match kernel geometry/dtypes",
+            ));
+        }
+
+        // SAFETY: same bounds as `call_write`.
+        let mut nw = unsafe {
+            self.norm_write.call(
+                &[
+                    hidden.clone(),
+                    branch.clone(),
+                    gate_in.clone(),
+                    weights.norm.clone(),
+                ],
+                &[
+                    (&[1, 1, stream_for], MlxDType::BF16),
+                    (&[1, 1, stream_for], MlxDType::BF16),
+                ],
+                [self.groups * 512, 1, 1],
+                [512, 1, 1],
+                &[("T", TemplateArg::DType(MlxDType::BF16))],
+            )?
+        };
+        let normed = nw.pop().unwrap();
+        let written = nw.pop().unwrap();
+
+        let down_tgs = rows / 4;
+        // SAFETY: same bounds as `call_quant`.
+        let mut out = unsafe {
+            self.down_act_q.call(
+                &[
+                    normed.clone(),
+                    weights.down_q.clone(),
+                    weights.down_s.clone(),
+                    weights.down_b.clone(),
+                ],
+                &[
+                    (&[1, 1, self.down_rows], MlxDType::BF16),
+                    (&[1, 1, self.groups], MlxDType::BF16),
+                ],
+                [down_tgs * 256, 1, 1],
+                [256, 1, 1],
+                &[
+                    ("GROUPS", TemplateArg::Int(self.groups as i32)),
+                    ("DOWN_ROWS", TemplateArg::Int(self.down_rows as i32)),
+                    ("OUT_N", TemplateArg::Int(rows as i32)),
+                    ("BITS_Q", TemplateArg::Int(bits)),
+                    ("GS_Q", TemplateArg::Int(gs)),
+                ],
+            )?
+        };
+        let gate = out.pop().unwrap();
+        let a = out.pop().unwrap();
+
+        let up_tgs = self.width / (8 * 2);
+        // SAFETY: same bounds as `call_quant`.
+        let mixed = unsafe {
+            self.up_mix_q.call(
+                &[
+                    a,
+                    weights.up_q.clone(),
+                    weights.up_s.clone(),
+                    weights.up_b.clone(),
+                    normed,
+                ],
+                &[(&[1, 1, self.width], MlxDType::BF16)],
+                [up_tgs * 256, 1, 1],
+                [256, 1, 1],
+                &[
+                    ("GROUPS", TemplateArg::Int(self.groups as i32)),
+                    ("WIDTH", TemplateArg::Int(self.width as i32)),
+                    ("LOWRANK", TemplateArg::Int(self.down_rows as i32)),
+                    ("BITS_Q", TemplateArg::Int(bits)),
+                    ("GS_Q", TemplateArg::Int(gs)),
+                ],
+            )?
+        };
+        Ok((
+            written,
             mixed.into_iter().next().unwrap(),
             if weights.has_inject { Some(gate) } else { None },
         ))
