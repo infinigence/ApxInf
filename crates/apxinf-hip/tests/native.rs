@@ -3995,12 +3995,13 @@ fn wmma_masked_attention_reads_a_strided_v_section() {
     let Storage::Gpu { handle, .. } = packed_qkv.storage() else {
         panic!("packed qkv is not on device");
     };
-    // SAFETY: the v section [q_width + kv_width, +kv_width) of every row lies
-    // inside the parent allocation, which the cloned handle keeps alive.
+    // SAFETY: the v section of every padded row lies inside the parent
+    // allocation, which the cloned handle keeps alive; the view declares the
+    // full remainder, which is what the strided read addresses.
     let v_view = unsafe {
         let view = GpuStorageHandle::from_raw_parts(
             handle.ptr() + (q_width + kv_width) * 2,
-            tokens * kv_width * 2,
+            (tokens * row - (q_width + kv_width)) * 2,
             handle.owner().cloned(),
         );
         Tensor::from_raw_parts_unchecked(
@@ -4019,6 +4020,93 @@ fn wmma_masked_attention_reads_a_strided_v_section() {
         ACCUMULATE_TOL,
         "wmma strided-v section differs from the dense v",
     );
+}
+
+/// Dense-sized K/V buffers behind a padded row stride read past their end on
+/// the high rows, so the entry points must refuse them before any launch. A
+/// genuinely padded buffer with the same stride (the fused-qkv layout) is the
+/// positive case and must run.
+#[test]
+fn masked_wmma_strided_entries_check_the_addressed_extent() {
+    let ctx = ctx();
+    let arena = arena(&ctx);
+    let (q_tokens, q_heads, kv_heads, head_dim) = (32usize, 1usize, 1usize, 128usize);
+    let kv_tokens = q_tokens;
+    let stride = 2 * kv_heads * head_dim;
+    let g = AttentionGeometry {
+        batch: 1,
+        q_tokens,
+        q_heads,
+        kv_heads,
+        head_dim,
+        kv_tokens,
+        causal_query_start: None,
+    };
+    let (q, _) = input(&ctx, &[1, q_tokens, q_heads, head_dim], 930, 1.0);
+    let bitmap = HipDeviceBytes::new(&ctx, kv_tokens).unwrap();
+    bitmap.upload(&vec![1u8; kv_tokens]).unwrap();
+    let out = arena.tensor(vec![1, q_tokens, q_heads, head_dim], DType::BF16).unwrap();
+
+    // Dense K/V: 32 x 128 elements each, addressed as 32 rows at stride 256,
+    // so the last attended row starts at element 7936 of a 4096-element
+    // buffer.
+    let (k_dense, _) = input(&ctx, &[kv_tokens, kv_heads, head_dim], 931, 1.0);
+    let (v_dense, _) = input(&ctx, &[kv_tokens, kv_heads, head_dim], 932, 1.0);
+    let err = native::attention_masked_wmma_precomputed_strided(
+        &ctx, &q, &k_dense, &v_dense, &g, &bitmap, None, stride, stride, &out,
+    )
+    .expect_err("dense K/V behind a padded stride must be refused");
+    assert!(err.to_string().contains("stride"), "{err}");
+    let err = native::attention_masked_wmma(
+        &ctx, &q, &k_dense, &v_dense, &g, &bitmap, stride, &out,
+    )
+    .expect_err("dense V behind a padded stride must be refused");
+    assert!(err.to_string().contains("stride"), "{err}");
+
+    // Padded allocation of the same stride: 64 rows of 128 behind it.
+    let k_pad = arena.tensor(vec![2 * kv_tokens, kv_heads, head_dim], DType::BF16).unwrap();
+    let v_pad = arena.tensor(vec![2 * kv_tokens, kv_heads, head_dim], DType::BF16).unwrap();
+    native::attention_masked_wmma_precomputed_strided(
+        &ctx, &q, &k_pad, &v_pad, &g, &bitmap, None, stride, stride, &out,
+    )
+    .expect("a padded buffer covering the addressed extent must run");
+}
+
+/// The act-cross entries interpret scratch as `float*`: a BF16 buffer with a
+/// sufficient *element* count would pass a numel-only check and then be
+/// written (reset) or read out of bounds. Both entries must refuse it, and
+/// the single entry must validate its operand dtype before launch.
+#[test]
+fn act_cross_entries_reject_non_f32_scratch_before_launch() {
+    let ctx = ctx();
+    let arena = arena(&ctx);
+    let (rows, heads, keys, head_dim) = (10usize, 8usize, 492usize, 96usize);
+    let width = heads * head_dim;
+    let need = native::act_cross_scratch_elements(rows, heads, keys);
+
+    let scratch_bf16 = arena.tensor(vec![need], DType::BF16).unwrap();
+    let err = native::act_cross_reset_counters(&ctx, &scratch_bf16, rows, heads, keys)
+        .expect_err("BF16 counter scratch must be refused");
+    assert!(err.to_string().contains("F32"), "{err}");
+
+    let (q, _) = input(&ctx, &[rows, width], 940, 1.0);
+    let (k, _) = input(&ctx, &[keys, width], 941, 1.0);
+    let (v, _) = input(&ctx, &[keys, width], 942, 1.0);
+    let out = arena.tensor(vec![rows, width], DType::BF16).unwrap();
+    let err = native::act_cross_attention_single(
+        &ctx, &q, &k, &v, heads, head_dim, 1e-6, &scratch_bf16, &out,
+    )
+    .expect_err("BF16 scratch must be refused by the single entry");
+    assert!(err.to_string().contains("F32"), "{err}");
+
+    // Operand dtype: an F32 q must be refused, not handed to the kernel.
+    let scratch_f32 = arena.tensor(vec![need], DType::F32).unwrap();
+    let f32_q = arena.tensor(vec![rows, width], DType::F32).unwrap();
+    let err = native::act_cross_attention_single(
+        &ctx, &f32_q, &k, &v, heads, head_dim, 1e-6, &scratch_f32, &out,
+    )
+    .expect_err("non-BF16 q must be refused");
+    assert!(err.to_string().to_lowercase().contains("bf16"), "{err}");
 }
 
 /// The tiled past-only path in isolation: image rows see image keys past
@@ -4673,9 +4761,11 @@ fn wmma_masked_precomputed_matches_inline_bit_identical() {
         let device = v_buf.device();
         let Storage::Gpu { handle, .. } = v_buf.storage() else { panic!("expected gpu") };
         unsafe {
+            // The view declares the remainder of the padded row block; the
+            // strided attention entry validates against the declared extent.
             let view = GpuStorageHandle::from_raw_parts(
                 handle.ptr() + (q_width + kv_width) * 2,
-                tokens * kv_width * 2,
+                (tokens * v_row_stride - (q_width + kv_width)) * 2,
                 handle.owner().cloned(),
             );
             Tensor::from_raw_parts_unchecked(
@@ -4723,9 +4813,12 @@ fn ctx_kv_padded_strides_match_dense_bit_identical() {
         let device = buf.device();
         let Storage::Gpu { handle, .. } = buf.storage() else { panic!("expected gpu") };
         unsafe {
+            // Declare the whole remainder of the parent row block: the
+            // strided attention entries check row-stride addressing against
+            // the declared extent.
             let view = GpuStorageHandle::from_raw_parts(
                 handle.ptr() + col_off * 2,
-                rows * width * 2,
+                (buf.numel() - col_off) * 2,
                 handle.owner().cloned(),
             );
             Tensor::from_raw_parts_unchecked(

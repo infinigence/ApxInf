@@ -25,6 +25,8 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from ..registry import register_policy
+
 # The reference's prompt vocabulary. These are the checkpoint's special tokens,
 # which the runtime's config also carries; the two must agree.
 IMAGE_TOKEN = "<|image|>"
@@ -320,6 +322,13 @@ _TOKEN_IDS = {
 _IMAGE_MARKER = "<|image|>"
 
 
+# Raw-observation keys, the same friendly names Pi0.5 and GR00T use.
+_IMAGE_KEYS = ("observation/image", "observation/wrist_image")
+_STATE_KEY = "observation/state"
+_PROMPT_KEY = "prompt"
+
+
+@register_policy("molmoact2")
 class MolmoAct2Policy:
     """MolmoAct2 observation -> unnormalized action chunk.
 
@@ -344,9 +353,15 @@ class MolmoAct2Policy:
         norm_stats: Mapping[str, Any],
         norm_tag: str = "libero",
         pooling_side: int = 2,
+        image_keys: Sequence[str] = _IMAGE_KEYS,
+        state_key: str = _STATE_KEY,
+        prompt_key: str = _PROMPT_KEY,
     ) -> None:
         self.runner = runner
         self.tokenizer = tokenizer
+        self.image_keys = tuple(image_keys)
+        self.state_key = state_key
+        self.prompt_key = prompt_key
         vit = config["vit_config"]
         self.image_size = int(config.get("image_size", 378))
         self.patch_size = int(vit["image_patch_size"])
@@ -370,26 +385,61 @@ class MolmoAct2Policy:
         self.state_normalizer = MolmoAct2Normalizer.from_stats(stats["state_stats"], mode)
 
     @classmethod
-    def from_checkpoint(cls, checkpoint: str, *, device: str = "cuda:0", **runner_kwargs: Any) -> "MolmoAct2Policy":
+    def from_pretrained(
+        cls,
+        model_dir: str,
+        *,
+        model_runner: Any = None,
+        tokenizer: Any = None,
+        device: str = "cuda:0",
+        norm_tag: str = "libero",
+        image_keys: Sequence[str] = _IMAGE_KEYS,
+        state_key: str = _STATE_KEY,
+        prompt_key: str = _PROMPT_KEY,
+        **runner_kwargs: Any,
+    ) -> "MolmoAct2Policy":
+        """Load a checkpoint directory into the registered policy.
+
+        This is the entry `AutoPolicy.from_pretrained` dispatches to: it reads
+        ``config.json``, ``norm_stats.json`` and ``processor_config.json``
+        under ``model_dir``, then loads the native runner and HF tokenizer.
+        ``model_runner`` and ``tokenizer`` override those loads (tests and
+        embedders supply their own); nothing is downloaded.
+        """
         import json
         from pathlib import Path
 
-        import apxinf_py
-
-        root = Path(checkpoint)
+        root = Path(model_dir)
         config = json.loads((root / "config.json").read_text())
         norm_stats = json.loads((root / "norm_stats.json").read_text())
         processor_config = json.loads((root / "processor_config.json").read_text())
         image_processor = processor_config["image_processor"]
-        runner = apxinf_py.ModelRunner.load("molmoact2", str(root), device=device, **runner_kwargs)
-        tokenizer = apxinf_py.HfTokenizer.from_file(str(root / "tokenizer.json"))
+        if model_runner is None:
+            import apxinf_py  # lazy optional native dependency
+
+            model_runner = apxinf_py.ModelRunner.load(
+                "molmoact2", str(root), device=device, **runner_kwargs
+            )
+        if tokenizer is None:
+            import apxinf_py  # lazy optional native dependency
+
+            tokenizer = apxinf_py.HfTokenizer.from_file(str(root / "tokenizer.json"))
         return cls(
-            runner,
+            model_runner,
             tokenizer,
             config={**config, "image_size": int(image_processor["size"]["height"])},
             norm_stats=norm_stats,
+            norm_tag=norm_tag,
             pooling_side=int(image_processor["pooling_size"][0]),
+            image_keys=image_keys,
+            state_key=state_key,
+            prompt_key=prompt_key,
         )
+
+    @classmethod
+    def from_checkpoint(cls, checkpoint: str, **kwargs: Any) -> "MolmoAct2Policy":
+        """Backward-compatible alias for :meth:`from_pretrained`."""
+        return cls.from_pretrained(checkpoint, **kwargs)
 
     # -- preprocessing ------------------------------------------------------
 
@@ -428,7 +478,25 @@ class MolmoAct2Policy:
 
     # -- inference ----------------------------------------------------------
 
-    def infer(
+    def infer(self, observation: Mapping[str, Any], *, noise: Optional[np.ndarray] = None) -> dict:
+        """One raw observation dict -> the deployable chunk.
+
+        The observation uses the same friendly keys as Pi0.5 and GR00T:
+        ``observation/image``, ``observation/wrist_image`` (``num_views``
+        images in ``image_keys`` order), ``observation/state`` and ``prompt``.
+        """
+        if not isinstance(observation, Mapping):
+            raise TypeError(f"observation must be a mapping, got {type(observation)!r}")
+        missing = [key for key in (*self.image_keys, self.state_key, self.prompt_key) if key not in observation]
+        if missing:
+            raise KeyError(f"MolmoAct2 observation is missing {missing}")
+        images = [np.asarray(observation[key]) for key in self.image_keys]
+        state = np.asarray(observation[self.state_key], dtype=np.float32)
+        return self.predict(images, state, str(observation[self.prompt_key]), noise=noise)
+
+    __call__ = infer
+
+    def predict(
         self,
         images: Sequence[np.ndarray],
         state: np.ndarray,
@@ -436,7 +504,7 @@ class MolmoAct2Policy:
         *,
         noise: Optional[np.ndarray] = None,
     ) -> dict:
-        """One observation -> the deployable chunk.
+        """Observation components -> the deployable chunk.
 
         `noise` fixes the flow's start trajectory; the reference draws it from
         a seeded generator, so an accuracy comparison has to pass the same
