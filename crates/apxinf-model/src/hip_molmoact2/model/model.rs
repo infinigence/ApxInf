@@ -1692,16 +1692,23 @@ fn column_view(packed: &Tensor, rows: usize, fused: usize, column_offset: usize,
         });
     };
     let element = DType::BF16.size_in_bytes();
-    // SAFETY: `ptr + offset .. ptr + offset + rows*width` lies inside the
+    // The view declares the whole remainder of the parent allocation, not
+    // just the dense `rows * width` section: the strided attention entries
+    // validate row-stride addressing against the declared storage extent,
+    // and this view is how the fused qkv path hands them a column of a
+    // padded row.
+    let available = (packed.numel() - column_offset) * element;
+    // SAFETY: `ptr + offset .. ptr + offset + available` lies inside the
     // parent allocation, whose owner the cloned handle retains.
     let view_handle = unsafe {
         GpuStorageHandle::from_raw_parts(
             handle.ptr() + column_offset * element,
-            rows * width * element,
+            available,
             handle.owner().cloned(),
         )
     };
-    // SAFETY: the slice holds exactly `rows * width` BF16 elements.
+    // SAFETY: the view holds at least `rows * width` BF16 elements, and its
+    // shape still describes the dense section.
     Ok(unsafe {
         Tensor::from_raw_parts_unchecked(
             apxinf_core::Shape::new(vec![rows, width]),

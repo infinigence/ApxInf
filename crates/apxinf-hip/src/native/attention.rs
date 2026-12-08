@@ -426,10 +426,13 @@ pub fn act_cross_reset_counters(
     keys: usize,
 ) -> Result<()> {
     let need = act_cross_scratch_elements(rows, heads, keys);
-    if scratch.numel() < need {
+    // The native counter block is `float*`; a BF16 buffer of sufficient
+    // element count would pass a numel-only check and then be reset out of
+    // bounds, since each element is half the width the kernel assumes.
+    if scratch.dtype() != DType::F32 || scratch.numel() < need {
         return Err(Error::ShapeMismatch {
             expected: format!("at least {need} F32 scratch elements"),
-            got: format!("{}", scratch.shape()),
+            got: format!("{} {}", scratch.shape(), scratch.dtype()),
         });
     }
     let ptr = ctx.ptr(scratch)?;
@@ -491,19 +494,29 @@ pub fn act_cross_attention_single(
         ));
     }
     let need = act_cross_scratch_elements(rows, heads, keys);
-    if scratch.numel() < need {
+    // Same dtype gap as `act_cross_reset_counters`: the native side treats
+    // scratch as `float*`.
+    if scratch.dtype() != DType::F32 || scratch.numel() < need {
         return Err(Error::ShapeMismatch {
             expected: format!("at least {need} F32 scratch elements"),
-            got: format!("{}", scratch.shape()),
+            got: format!("{} {}", scratch.shape(), scratch.dtype()),
         });
     }
+    // Validate the operand dtypes before launch, like `act_cross_attention`.
+    let (pq, pk, pv, po, ps) = (
+        bf16_ptr(ctx, q)?,
+        bf16_ptr(ctx, k)?,
+        bf16_ptr(ctx, v)?,
+        bf16_ptr(ctx, out)?,
+        ctx.ptr(scratch)?,
+    );
     check("act_cross_attention_single", unsafe {
             ffi::apxinf_hip_native_act_cross_attention_single(
-                ctx.ptr(q)?,
-                ctx.ptr(k)?,
-                ctx.ptr(v)?,
-                ctx.ptr(out)?,
-                ctx.ptr(scratch)?,
+                pq,
+                pk,
+                pv,
+                po,
+                ps,
                 i32::try_from(rows).map_err(|_| Error::Contract("rows out of i32".into()))?,
                 i32::try_from(keys).map_err(|_| Error::Contract("keys out of i32".into()))?,
                 i32::try_from(heads).map_err(|_| Error::Contract("heads out of i32".into()))?,
@@ -859,6 +872,48 @@ fn validate_and_bind(
         kv_batch_stride: per_batch,
         kv_token_stride: kv_row,
     })
+}
+
+/// The first `kv_tokens` rows of a strided K/V buffer must fit inside the
+/// accessible allocation. `validate_and_bind` checks tightly packed row
+/// counts, but the WMMA kernels address row `r` at `r * row_stride`, so a
+/// dense-sized buffer passed with a padded stride reads (or, for V, can
+/// fault) past its end on the high rows. The bound is
+/// `(kv_tokens - 1) * row_stride + dense_row` elements, computed with
+/// overflow checks.
+///
+/// The extent compared is the *storage* size, not `numel`: the fused-qkv
+/// callers hand these entries a column view whose declared storage covers
+/// the rest of the parent row, which is what the strided read addresses.
+/// A plain dense tensor has `storage == numel` and is rejected here.
+fn check_strided_kv_capacity(
+    what: &str,
+    tensor: &Tensor,
+    kv_tokens: usize,
+    row_stride: usize,
+    dense_row: usize,
+) -> Result<()> {
+    let needed = kv_tokens
+        .saturating_sub(1)
+        .checked_mul(row_stride)
+        .and_then(|tail| tail.checked_add(dense_row))
+        .ok_or_else(|| {
+            Error::Other(format!("{what}: row-stride arithmetic overflows usize"))
+        })?;
+    let accessible = tensor.storage().len() / tensor.dtype().size_in_bytes();
+    if accessible < needed {
+        return Err(Error::ShapeMismatch {
+            expected: format!(
+                "at least {needed} accessible elements for {kv_tokens} rows at stride \
+                 {row_stride} (a padded buffer or a view over one)"
+            ),
+            got: format!(
+                "{accessible} accessible elements ({} declared)",
+                tensor.shape()
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// apxinf's own kernel: F32 scores and probabilities, every geometry.
@@ -1422,6 +1477,13 @@ pub fn attention_masked_wmma(
             "apxinf-hip attention_masked_wmma: v row stride below the dense minimum",
         ));
     }
+    check_strided_kv_capacity(
+        "apxinf-hip attention_masked_wmma: v",
+        v,
+        kv_tokens,
+        v_row_stride,
+        kv_heads * head_dim,
+    )?;
     let bound = validate_and_bind(ctx, q, k, v, geometry, out)?;
     check("attention_masked_wmma", unsafe {
         ffi::apxinf_hip_native_wmma_masked(
@@ -1543,6 +1605,21 @@ pub fn attention_masked_wmma_precomputed_strided(
             "apxinf-hip attention_masked_wmma_precomputed: k/v row stride below the dense minimum",
         ));
     }
+    let dense_row = kv_heads * head_dim;
+    check_strided_kv_capacity(
+        "apxinf-hip attention_masked_wmma_precomputed: k",
+        k,
+        kv_tokens,
+        k_row_stride,
+        dense_row,
+    )?;
+    check_strided_kv_capacity(
+        "apxinf-hip attention_masked_wmma_precomputed: v",
+        v,
+        kv_tokens,
+        v_row_stride,
+        dense_row,
+    )?;
     let meta_ptr = match meta {
         Some(m) => {
             if m.dtype() != apxinf_core::DType::F32 || m.numel() < 64 {
