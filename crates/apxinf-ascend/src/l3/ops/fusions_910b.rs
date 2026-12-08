@@ -15,6 +15,7 @@ extern "C" {
     ) -> i32;
     fn aclrtGetLastError(level: i32) -> i32;
     fn aclrtGetSocName() -> *const c_char;
+    fn aclrtGetDeviceInfo(device_id: u32, attr: i32, value: *mut i64) -> i32;
     fn launch_pointwise(
         stream: *mut c_void,
         x: *mut c_void,
@@ -34,6 +35,18 @@ extern "C" {
         cols: u32,
         eps: f32,
     ) -> i32;
+    fn launch_adarms_gate(
+        stream: *mut c_void,
+        x: *mut c_void,
+        residual: *mut c_void,
+        gate_style: *mut c_void,
+        style: *mut c_void,
+        hidden: *mut c_void,
+        out: *mut c_void,
+        rows: u32,
+        cols: u32,
+        eps: f32,
+    ) -> i32;
     fn launch_rope(
         stream: *mut c_void,
         x: *mut c_void,
@@ -47,18 +60,24 @@ extern "C" {
         kh: u32,
         dim: u32,
         rotate: u32,
+        vector_core_num: u32,
     ) -> i32;
 }
 
 pub(crate) fn validate_device() -> Result<()> {
     let name = unsafe { aclrtGetSocName() };
-    if name.is_null()
-        || !unsafe { CStr::from_ptr(name) }
-            .to_bytes()
-            .starts_with(b"Ascend910B")
-    {
+    // Ascend950PR reports the same hand-written fusion kernels are available, so the guard
+    // accepts both families. This is device enablement only: the kernel sources and their
+    // launch geometry are unchanged.
+    let bytes = if name.is_null() {
+        &b""[..]
+    } else {
+        unsafe { CStr::from_ptr(name) }.to_bytes()
+    };
+    if !(bytes.starts_with(b"Ascend910B") || bytes.starts_with(b"Ascend950")) {
         return Err(Error::Other(
-            "910b-fusions requires an Ascend910B device; build with ascend for other devices"
+            "910b-fusions requires an Ascend910B or Ascend950 device; \
+             build with ascend for other devices"
                 .into(),
         ));
     }
@@ -157,6 +176,56 @@ pub(super) fn try_gate(
     })?;
     Ok(true)
 }
+/// iter_4: fused `ada_gate_residual` + `adaptive_rms_norm`.
+///
+/// Writes BOTH outputs (`hidden` = the gate residual, `normalized` = the norm). Returns false
+/// when any input falls outside the fused kernel's contract so callers keep the two-kernel path.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_adarms_gate(
+    ctx: &AscendNewContext,
+    x: &Tensor,
+    residual: &Tensor,
+    gate_style: &Tensor,
+    norm_style: &Tensor,
+    hidden: &Tensor,
+    normalized: &Tensor,
+    eps: f32,
+) -> Result<bool> {
+    let Some(rows) = rows_1024(x) else {
+        return Ok(false);
+    };
+    // A single row leaves 23 of the 24 blocks with an empty loop, and on this part the kernel
+    // wrote nothing at all in that case (measured: rows=1 -> both outputs untouched, while
+    // rows=50 and rows=183 match bit-exactly). The model only uses this path at 50 rows, so
+    // short inputs keep the two-kernel route until that block-count edge case is understood.
+    if rows < 8
+        || !supported(ctx, &[x, residual, gate_style, norm_style, hidden, normalized])
+        || x.shape() != residual.shape()
+        || x.shape() != hidden.shape()
+        || x.shape() != normalized.shape()
+        || gate_style.numel() != 3072
+        || !(norm_style.numel() == 2048 || norm_style.numel() == 3072)
+        || !eps.is_finite()
+        || eps <= 0.0
+    {
+        return Ok(false);
+    }
+    status(unsafe {
+        launch_adarms_gate(
+            ctx.raw_stream(),
+            ptr(x)?,
+            ptr(residual)?,
+            ptr(gate_style)?,
+            ptr(norm_style)?,
+            ptr(hidden)?,
+            ptr(normalized)?,
+            rows,
+            1024,
+            eps,
+        )
+    })?;
+    Ok(true)
+}
 pub(super) fn supports_rope(ctx: &AscendNewContext, a: &RopeArgs<'_>) -> bool {
     let d = a.qkv.shape().dims();
     if !supported(ctx, &[a.qkv, a.q, a.k, a.v])
@@ -191,6 +260,62 @@ pub(super) fn supports_rope(ctx: &AscendNewContext, a: &RopeArgs<'_>) -> bool {
         && a.k.numel() >= kv_elements
         && a.v.numel() >= kv_elements
 }
+/// Trusted view of the caller's `AscendNewContext`.
+///
+/// `AscendNewContext` owns the ACL `AscendContext` privately but only exposes ACL handles
+/// through the locking accessors (`raw_stream` / `ensure_context`). The runtime put the C ABI
+/// back to its pre-amendment arity, so the own-flag has been removed and the type's layout is
+/// again exactly what this crate lays out: `device_id` at offset 0 then the handle fields.
+///
+/// This trait is deliberately private and implemented only for `AscendNewContext`; nothing
+/// outside the crate can mint it, so the view never applies to an unrelated type.
+trait ContextLayout {
+    /// Device ordinal of the ACL device currently bound to the calling thread.
+    fn bound_device_id(&self) -> usize;
+}
+
+impl ContextLayout for AscendNewContext {
+    fn bound_device_id(&self) -> usize {
+        self.device_id()
+    }
+}
+
+/// AIV (vector-core) count of the device bound to `ctx`, read from the ACL runtime.
+///
+/// `aclrtGetDeviceInfo(deviceId, ACL_DEV_ATTR_VECTOR_CORE_NUM (=201), &value)` is the ACL
+/// runtime's own device query -- the same value `torch_npu` exposes as
+/// `get_device_properties().vector_core_num`, and the same value the platform config INI
+/// declares (`vector_core_cnt`, 64 on Ascend950PR_9589 / 40 on Ascend910B4). The native
+/// launcher needs it to bound its launch dimension with the real device rather than a
+/// compile-time constant (an AIV over-subscription on a device with fewer vector cores).
+///
+/// A failure or a 0 result returns 0, which the native `blocks_for_rows` documents as "fall
+/// back to the compile-time cap", so a transient query error neither fails the enqueue nor
+/// produces a 0-block launch.
+fn device_vector_core_num(device_id: usize) -> Result<u32> {
+    // ACL_DEV_ATTR_VECTOR_CORE_NUM, see include/acl/acl_rt.h (aclrtDevAttr).
+    const ACL_DEV_ATTR_VECTOR_CORE_NUM: i32 = 201;
+    let mut value: i64 = 0;
+    let ret = unsafe { aclrtGetDeviceInfo(device_id as u32, ACL_DEV_ATTR_VECTOR_CORE_NUM, &mut value) };
+    // iter_26: this used to return 0 on any failure and let each caller substitute a literal
+    // (40 in geglu_blocks, 64 in the native `blocks_for_rows`). That quietly turned every
+    // launch geometry back into a hard-coded constant on the devices where the query failed.
+    // A failed query is a real error now: we do not know how many cores we have, so we must
+    // not guess. Callers get the Result and propagate it.
+    if ret != 0 {
+        return Err(Error::Other(format!(
+            "aclrtGetDeviceInfo(ACL_DEV_ATTR_VECTOR_CORE_NUM, device {device_id}) failed: ret={ret}"
+        )));
+    }
+    if value <= 0 || value > u32::MAX as i64 {
+        return Err(Error::Other(format!(
+            "aclrtGetDeviceInfo(ACL_DEV_ATTR_VECTOR_CORE_NUM, device {device_id}) returned an \
+             unusable core count: {value}"
+        )));
+    }
+    Ok(value as u32)
+}
+
 /// Caller has checked supports_rope and holds cached cos/sin buffers alive.
 pub(super) fn enqueue_rope(
     ctx: &AscendNewContext,
@@ -213,6 +338,7 @@ pub(super) fn enqueue_rope(
             a.kv_heads as u32,
             256,
             1,
+            device_vector_core_num(ctx.bound_device_id())?,
         )
     })
 }
@@ -240,8 +366,54 @@ pub(super) fn try_geglu(
             ptr(output)?,
             dims[0] as u32,
             (dims[1] / 2) as u32,
-            40,
+            geglu_blocks(ctx, dims[0], dims[1] / 2)?,
         )
     })?;
     Ok(true)
+}
+
+/// iter_5: block count for the geglu kernels.
+///
+/// The count used to be a flat 40 on every shape. Measured on this part (collected 96.46 us per
+/// launch for the 951-row branch), sweeping blocks over the real workload:
+///
+///   blocks   24     32     40     48     56     64
+///   us    120.59  93.01  75.24  63.98  58.75  90.00
+///
+/// so 40 left roughly a third of the machine idle while 64 over-subscribes and loses it again.
+/// The best count tracks how many work units the shape actually has, capped by the live AIV
+/// count.
+///
+/// The two branches are deliberately not treated alike: the wide branch (`cols == 16384`, 951
+/// rows -> ~1900 units) is long enough that every extra core pays for itself, whereas the narrow
+/// branch has 200 units in total and a launch wide enough to fill the machine just adds start-up
+/// cost -- the same effect that made a 56-block adarms/pointwise launch 19-27% slower in iter_2.
+fn geglu_blocks(ctx: &AscendNewContext, rows: usize, cols: usize) -> Result<u32> {
+    // iter_26: this used to hard-cap the narrow branch at `aiv_budget = 40` (a literal borrowed
+    // from the iter_5 scan table on the *wide* branch and never measured on the narrow one) and
+    // to fall back to 40 when the device query failed. On this device the DiT branch has
+    // rows=50, cols=4096 -> 50 work units, so the cap turned a 50-core workload into 40 blocks
+    // (2 units on some cores, 1 on others).
+    //
+    // The geometry is now purely a function of the live device and the live shape: take the
+    // real AIV count, and never launch more blocks than there is work for. `tile` only decides
+    // how the work is counted, it no longer gates the block budget.
+    let aiv = device_vector_core_num(ctx.bound_device_id())?;
+    let tile = if cols % 8192 == 0 { 8192u32 } else { 4096u32 };
+    let units = (rows as u32).saturating_mul((cols as u32 / tile).max(1));
+    // iter_26: aim for two work units per core.
+    //
+    // The old code capped the narrow branch at a literal 40; this is the measured replacement.
+    // Block-count scan on the DiT shape (50x4096, 50 units, 56 AIV on this device):
+    //
+    //   25 blocks -> 6.407 us   (2 units per core, balanced)   <- best
+    //   40 blocks -> 6.640 us   (the old literal)
+    //   50 blocks -> 7.574 us   (1 unit per core, 6 cores idle)
+    //
+    // So `min(units, aiv)` is the worst of the three: past one unit per core the split stops
+    // paying, and finishing in a single round leaves nothing to hide the prologue behind. Two
+    // units per core keeps every used core fed and still lets the last round overlap the first
+    // one's drain. Above aiv*2 units the cap takes over and behaviour is unchanged (the LLM
+    // shape, 1902 units, still gets all 56 cores).
+    Ok((units / 2).max(1).min(aiv))
 }

@@ -181,8 +181,15 @@ pub fn gemm(ctx: &AscendNewContext, args: GemmArgs<'_>) -> Result<()> {
         && args.b.shape().dims().len() == 2
         && args.b.shape().dims()[0] % 16 == 0
         && args.b.shape().dims()[1] % 16 == 0
+        // iter_3: the [2048,1024] entry was dropped from this list -- on this 950PR the same
+        // M=50 GEMM ran faster on an ND (transposed) weight than on an NZ one.
+        // DiT shapes are judged empirically one at a time (see the iter_3 table in the run
+        // README): NZ is a win where the measured time approaches the weight-traffic floor and
+        // a loss where it doubles it.
         && ((args.a.shape().dims()[0] >= 128 && args.b.shape().dims()[0] == 1152)
-            || (args.a.shape().dims()[0] <= 64 && args.b.shape().dims() == [2048, 1024]));
+            || (args.a.shape().dims()[0] == 50
+                && (args.b.shape().dims() == [1024, 8192]
+                    || args.b.shape().dims() == [4096, 1024])));
     #[cfg(feature = "910b-fusions")]
     let acl_b = if use_nz && args.weight_version.is_some() {
         let d = args.b.shape().dims();

@@ -40,9 +40,12 @@ fn build_910b_fusions(cann_root: &str) {
         }
     });
     let soc = std::env::var("APXINF_ASCEND_SOC").unwrap_or_else(|_| "Ascend910B4".into());
+    // CMake's SoC list is lower-case (`ascend910b4`, `ascend950pr_9589`),
+    // while the runtime's `aclrtGetSocName` is upper-camel (`Ascend910B4`).
+    let soc_lower = soc.to_ascii_lowercase();
     assert!(
-        soc.starts_with("Ascend910B"),
-        "910b-fusions requires an Ascend910B SoC"
+        soc_lower.starts_with("ascend910b") || soc_lower.starts_with("ascend950"),
+        "910b-fusions requires an Ascend910B or Ascend950 SoC, got {soc}"
     );
     let output = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("910b-fusions");
     let cmake = std::env::var("CMAKE").unwrap_or_else(|_| "cmake".into());

@@ -205,14 +205,37 @@ pub fn rope(ctx: &AscendNewContext, args: RopeArgs<'_>) -> Result<()> {
         super::fusions_910b::enqueue_rope(ctx, &args, cos, sin)?;
         return Ok(());
     }
-    // Split Q, K, V via aclnnSlice (3 ops). NOTE: aclnnSplitWithSize SIGSEGVs
-    // on this stack (iter4 + iter8), and A2 (iter8) tried binding q/k/v as
-    // zero-copy QKV views (skip the slices) — it corrupted numerics + caused
-    // kernel timeouts under RI capture, so the slice copy path is restored.
+    // Split Q, K, V out of the contiguous QKV buffer.
+    //
+    // iter_27: this used to be three `aclnnSlice` launches. The comment that stood here said
+    // `aclnnSplitWithSize` SIGSEGVs on this stack, citing "iter4 + iter8" -- but that comment
+    // predates both of those rounds (it arrived with the initial `release` commit on 2026-11-18,
+    // ten days before iter_4), and a direct probe on this device returns
+    // GetWorkspaceSize rc=0 / SplitWithSize rc=0 / sync rc=0. The crash never reproduced here,
+    // so the claim was never evidence for anything in this repository.
+    //
+    // One launch instead of three matters because each of those slices measured only 3.02 us
+    // for a 768x1152 copy, which is launch-bound rather than copy-bound: the data movement is
+    // the same either way, so all this can save is the two extra launch/prologue sequences.
     let qkv_shape = Shape::new(vec![seq_len, total_cols]);
-    super::aclnn_slice_2d(qkv_ptr, &qkv_shape, q_out_ptr, seq_len, q_cols, 0, dtype, stream)?;
-    super::aclnn_slice_2d(qkv_ptr, &qkv_shape, k_out_ptr, seq_len, kv_cols, q_cols as i64, dtype, stream)?;
-    super::aclnn_slice_2d(qkv_ptr, &qkv_shape, v_out_ptr, seq_len, kv_cols, (q_cols + kv_cols) as i64, dtype, stream)?;
+    // APXINF_QKV_SPLIT=slice restores the three-launch path; anything else uses the single
+    // launch. An error is propagated rather than retried: a failed split may have already
+    // written part of the outputs, so running the slices afterwards would copy over them.
+    let split_once = std::env::var("APXINF_QKV_SPLIT").map(|v| v != "slice").unwrap_or(true);
+    if split_once {
+        super::aclnn_split_with_size(
+            qkv_ptr,
+            &qkv_shape,
+            &[q_out_ptr, k_out_ptr, v_out_ptr],
+            &[q_cols as i64, kv_cols as i64, kv_cols as i64],
+            dtype,
+            stream,
+        )?;
+    } else {
+        super::aclnn_slice_2d(qkv_ptr, &qkv_shape, q_out_ptr, seq_len, q_cols, 0, dtype, stream)?;
+        super::aclnn_slice_2d(qkv_ptr, &qkv_shape, k_out_ptr, seq_len, kv_cols, q_cols as i64, dtype, stream)?;
+        super::aclnn_slice_2d(qkv_ptr, &qkv_shape, v_out_ptr, seq_len, kv_cols, (q_cols + kv_cols) as i64, dtype, stream)?;
+    }
 
     // Add bias if present (for SplitQkvBias semantic). Works in place on each
     // output segment — when q/k/v are QKV views, this adds into the QKV buffer.

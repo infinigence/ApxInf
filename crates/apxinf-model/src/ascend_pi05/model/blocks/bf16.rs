@@ -8,13 +8,14 @@ use crate::ascend_pi05::backend::{
         adaptive_rms_norm as l3_adaptive_rms_norm, attention as l3_attention,
         bias_residual as l3_bias_residual, bias_residual_layer_norm as l3_bias_residual_layer_norm,
         bias_residual_rms_norm as l3_bias_residual_rms_norm, concat_rows as l3_concat_rows,
-        gather as l3_gather, gemm as l3_gemm, gemm_geglu as l3_gemm_geglu,
+        gather as l3_gather, gemm as l3_gemm, gemm_bias as l3_gemm_bias,
+        gemm_geglu as l3_gemm_geglu,
         layer_norm as l3_layer_norm, pointwise as l3_pointwise,
         reserve_prefix as l3_reserve_prefix, rms_norm as l3_rms_norm, rope as l3_rope,
         AdaptiveRmsNormArgs, AttentionArgs, BiasResidualArgs, BiasResidualLayerNormArgs,
         BiasResidualRmsNormArgs, GatherArgs, GatherPatchGeometry, GatherSemantic, GemmArgs,
-        GemmGegluArgs, LayerNormArgs, PointwiseActivation, PointwiseArgs, PointwiseSemantic,
-        RmsNormArgs, RopeArgs, RopeSemantic, WeightVersion,
+        GemmBiasArgs, GemmGegluArgs, LayerNormArgs, PointwiseActivation, PointwiseArgs,
+        PointwiseSemantic, RmsNormArgs, RopeArgs, RopeSemantic, WeightVersion,
     },
     Context, DeviceBuffer,
 };
@@ -187,6 +188,43 @@ fn gemm_bf16(
         GemmArgs::new(activation, weight, &mut output).with_immutable_weight(WeightVersion::new(1));
     args.policy = policies.gemm.clone();
     l3_gemm(ctx, args)?;
+    Ok(output)
+}
+
+/// `gemm_bf16` plus a bias, kept in the same place the plain GEMM writes.
+///
+/// iter_19: used for the vision QKV projection so the bias is added once to the
+/// pre-split `[rows, 3*heads*head_dim]` tensor instead of three times after the split.
+fn gemm_bias_bf16(
+    ctx: &Context,
+    policies: &L3Policies,
+    activation: &Tensor,
+    linear: &Bf16LinearWeights,
+    bias: &Tensor,
+) -> Result<Tensor> {
+    let weight = &linear.weight;
+    let a = activation.shape().dims();
+    let b = weight.shape().dims();
+    if activation.dtype() != DType::BF16
+        || weight.dtype() != DType::BF16
+        || bias.dtype() != DType::BF16
+        || a.len() != 2
+        || b.len() != 2
+        || a[1] != b[0]
+    {
+        return Err(Error::Other(format!(
+            "PI0.5 BF16 GEMM+bias shape/dtype mismatch: {} {a:?} @ {} {b:?} + {} {:?}",
+            activation.dtype(),
+            weight.dtype(),
+            bias.dtype(),
+            bias.shape().dims()
+        )));
+    }
+    let mut output = ctx.allocate_output(Shape::new(vec![a[0], b[1]]), DType::BF16)?;
+    let mut gemm =
+        GemmArgs::new(activation, weight, &mut output).with_immutable_weight(WeightVersion::new(1));
+    gemm.policy = policies.gemm.clone();
+    l3_gemm_bias(ctx, GemmBiasArgs { gemm, bias })?;
     Ok(output)
 }
 
@@ -939,8 +977,20 @@ fn vision_layer_bf16_with_policies(
         &weights.norm1.bias,
         layer_norm_eps,
     )?;
-    let qkv = gemm_bf16(ctx, policies, &normalized, &weights.qkv)?;
-    let qkv = split_qkv_bias_bf16(ctx, &qkv, weights.qkv.bias.as_ref(), heads, head_dim)?;
+    // iter_19: fold the QKV bias into the GEMM instead of adding it afterwards.
+    //
+    // The old shape was: gemm -> aclnnSlice x3 -> aclnnInplaceAdd x3, because `split_qkv_bias`
+    // adds a separate bias segment to each of q/k/v after the split: 7 launches per layer.
+    // Bias is a plain additive constant on the pre-split [rows, 3*heads*head_dim] tensor, so
+    // adding it before the split is the same arithmetic for a third of the cost: gemm_bias
+    // (gemm + one add) -> aclnnSlice x3 with no bias argument: 5 launches.
+    //
+    // Rounding: both paths round the same fp32 sum to bf16 once, at the same point.
+    let qkv = match weights.qkv.bias.as_ref() {
+        Some(bias) => gemm_bias_bf16(ctx, policies, &normalized, &weights.qkv, bias)?,
+        None => gemm_bf16(ctx, policies, &normalized, &weights.qkv)?,
+    };
+    let qkv = split_qkv_bias_bf16(ctx, &qkv, None, heads, head_dim)?;
     let attention = mha_bf16(ctx, policies, &qkv.q, &qkv.k, &qkv.v, patches_per_view)?
         .reshape(vec![input.shape().dims()[0], heads * head_dim])?;
     let projection = gemm_bf16(ctx, policies, &attention, &weights.output)?;

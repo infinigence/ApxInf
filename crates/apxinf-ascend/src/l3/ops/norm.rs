@@ -681,6 +681,22 @@ pub fn ada_gate_residual_rms_norm(
     ctx: &AscendNewContext,
     args: AdaGateResidualRmsNormArgs<'_>,
 ) -> Result<()> {
+    // iter_4: one fused launch for both steps when the shapes are in contract. The fused kernel
+    // writes `hidden` as well, so the two-kernel path below stays as the fallback.
+    #[cfg(feature = "910b-fusions")]
+    if super::fusions_910b::try_adarms_gate(
+        ctx,
+        args.input,
+        args.residual,
+        args.gate_style,
+        args.norm_style,
+        args.hidden,
+        args.normalized,
+        args.eps,
+    )? {
+        return Ok(());
+    }
+
     // Step 1: ada_gate_residual ->hidden
     ada_gate_residual(ctx, AdaGateResidualArgs::new(args.input, args.residual, args.gate_style, args.hidden))?;
 

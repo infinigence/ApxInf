@@ -39,3 +39,6 @@ hip = ["apxinf-model/hip"]
 # ascend_pi05 runtime. Builds without CANN too; loading then reports why it
 # cannot.
 ascend = ["apxinf-model/ascend"]
+# Forward the opt-in 910B hand-written fusion kernels (AscendC). Requires a
+# 910B or 950 runtime device; the plain `ascend` feature keeps the ACLNN path.
+ascend-910b-fusions = ["ascend", "apxinf-model/ascend-910b-fusions"]
