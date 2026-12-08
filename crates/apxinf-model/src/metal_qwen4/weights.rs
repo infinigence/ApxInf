@@ -150,14 +150,77 @@ pub(crate) struct DepthwiseConv {
     pub weight: Array,
 }
 
+/// Hyper-connection projection weights: either lossless BF16 or opt-in
+/// affine quantized (`bits in {4, 8}`, `group_size in {32, 64, 128}`) with
+/// superseded BF16 dropped immediately.
+#[derive(Clone)]
+pub(crate) enum HcProjWeights {
+    Bf16 {
+        down: Linear,
+        up: Linear,
+        /// Absent on the final mixer, which produces no injection gate.
+        inject: Option<Linear>,
+    },
+    Quant {
+        /// Concatenated `[down; inject]` (inject sites) or `[down]` (final mixer).
+        down_inj: QuantizedLinear,
+        up: QuantizedLinear,
+        has_inject: bool,
+        down_rows: usize,
+    },
+}
+
 /// Hyper-connection mixer weights.
 #[derive(Clone)]
 pub(crate) struct HyperConnection {
     pub norm: Array,
-    pub down: Linear,
-    pub up: Linear,
-    /// Absent on the final mixer, which produces no injection gate.
-    pub inject: Option<Linear>,
+    pub proj: HcProjWeights,
+}
+
+impl HyperConnection {
+    pub fn has_inject(&self) -> bool {
+        match &self.proj {
+            HcProjWeights::Bf16 { inject, .. } => inject.is_some(),
+            HcProjWeights::Quant { has_inject, .. } => *has_inject,
+        }
+    }
+
+    pub fn quantize_from_bf16(&self, stream: &Stream, bits: i32, group_size: i32) -> Result<Self> {
+        let HcProjWeights::Bf16 { down, up, inject } = &self.proj else {
+            return Err(Error::Contract("HyperConnection::quantize_from_bf16 expects BF16"));
+        };
+        let down_rows = down.weight.shape()[0];
+        let down_inj_w = match inject {
+            Some(inj) => Array::concat(&[&down.weight, &inj.weight], 0)?,
+            None => down.weight.clone(),
+        };
+        let down_inj = QuantizedLinear::from_bf16(stream, &down_inj_w, group_size, bits)?;
+        drop(down_inj_w);
+        let up_q = QuantizedLinear::from_bf16(stream, &up.weight, group_size, bits)?;
+        Ok(Self {
+            norm: self.norm.clone(),
+            proj: HcProjWeights::Quant {
+                down_inj,
+                up: up_q,
+                has_inject: inject.is_some(),
+                down_rows,
+            },
+        })
+    }
+
+    pub fn quant_buffer_count(&self) -> usize {
+        match &self.proj {
+            HcProjWeights::Bf16 { .. } => 0,
+            HcProjWeights::Quant { .. } => 2,
+        }
+    }
+
+    pub fn quant_bytes(&self) -> usize {
+        match &self.proj {
+            HcProjWeights::Bf16 { .. } => 0,
+            HcProjWeights::Quant { down_inj, up, .. } => down_inj.nbytes() + up.nbytes(),
+        }
+    }
 }
 
 /// Gated-delta input projections: either lossless BF16 or a single concatenated
@@ -656,20 +719,53 @@ impl Weights {
         };
 
         let hyper = |take: &mut Take, base: &str, with_inject: bool| -> Result<HyperConnection> {
-            Ok(HyperConnection {
-                norm: take.norm(&format!("{base}.hc_norm.weight"), hc_hidden)?,
-                down: take.linear(&format!("{base}.input_mix_weight_down"), t.hc_lowrank, hc_hidden)?,
-                up: take.linear(&format!("{base}.input_mix_weight_up"), hc_hidden, t.hc_lowrank)?,
-                inject: if with_inject {
-                    Some(take.linear(
-                        &format!("{base}.block_inject_weight"),
-                        t.hc_count,
-                        hc_hidden,
-                    )?)
-                } else {
-                    None
-                },
-            })
+            let norm = take.norm(&format!("{base}.hc_norm.weight"), hc_hidden)?;
+            let down = take.linear(&format!("{base}.input_mix_weight_down"), t.hc_lowrank, hc_hidden)?;
+            let up = take.linear(&format!("{base}.input_mix_weight_up"), hc_hidden, t.hc_lowrank)?;
+            let inject = if with_inject {
+                Some(take.linear(
+                    &format!("{base}.block_inject_weight"),
+                    t.hc_count,
+                    hc_hidden,
+                )?)
+            } else {
+                None
+            };
+            if quant.hc_quant {
+                let down_inj_w = match &inject {
+                    Some(inj) => Array::concat(&[&down.weight, &inj.weight], 0)?,
+                    None => down.weight.clone(),
+                };
+                drop((down, inject));
+                let down_inj = QuantizedLinear::from_bf16(
+                    stream,
+                    &down_inj_w,
+                    quant.hc_group_size,
+                    quant.hc_bits,
+                )?;
+                drop(down_inj_w);
+                let up_q = QuantizedLinear::from_bf16(
+                    stream,
+                    &up.weight,
+                    quant.hc_group_size,
+                    quant.hc_bits,
+                )?;
+                drop(up);
+                Ok(HyperConnection {
+                    norm,
+                    proj: HcProjWeights::Quant {
+                        down_inj,
+                        up: up_q,
+                        has_inject: with_inject,
+                        down_rows: t.hc_lowrank,
+                    },
+                })
+            } else {
+                Ok(HyperConnection {
+                    norm,
+                    proj: HcProjWeights::Bf16 { down, up, inject },
+                })
+            }
         };
 
         let mixer = hyper(&mut take, &format!("{prefix}.hyper_connection_mixer"), false)?;
@@ -1166,26 +1262,46 @@ impl Weights {
                 layer.experts.clone()
             };
 
+            let (attn_hc, mlp_hc) = if quant.hc_quant {
+                (
+                    layer
+                        .attn_hc
+                        .quantize_from_bf16(stream, quant.hc_bits, quant.hc_group_size)?,
+                    layer
+                        .mlp_hc
+                        .quantize_from_bf16(stream, quant.hc_bits, quant.hc_group_size)?,
+                )
+            } else {
+                (layer.attn_hc.clone(), layer.mlp_hc.clone())
+            };
+
             layers.push(Layer {
-                attn_hc: layer.attn_hc.clone(),
-                mlp_hc: layer.mlp_hc.clone(),
+                attn_hc,
+                mlp_hc,
                 mixer,
                 experts,
                 ple: layer.ple.clone(),
             });
         }
+        let mixer_hc = if quant.hc_quant {
+            self.mixer
+                .quantize_from_bf16(stream, quant.hc_bits, quant.hc_group_size)?
+        } else {
+            self.mixer.clone()
+        };
         Ok(Self {
             embed: self.embed.clone(),
             lm_head,
-            mixer: self.mixer.clone(),
+            mixer: mixer_hc,
             layers,
         })
     }
 
     /// Count resident opt-in quantized projection tensors (must be 0 on Default-Lossless).
     pub fn quant_buffer_count(&self) -> usize {
-        let mut n = usize::from(self.lm_head.is_quantized());
+        let mut n = usize::from(self.lm_head.is_quantized()) + self.mixer.quant_buffer_count();
         for layer in &self.layers {
+            n += layer.attn_hc.quant_buffer_count() + layer.mlp_hc.quant_buffer_count();
             match &layer.mixer {
                 Mixer::GatedDelta(g) => {
                     if matches!(g.input, GdnInputProj::QuantCat { .. }) {
@@ -1210,8 +1326,9 @@ impl Weights {
 
     /// Total resident bytes held by opt-in quantized dense buffers (0 on Default-Lossless).
     pub fn quant_bytes(&self) -> usize {
-        let mut bytes = self.lm_head.quant_bytes();
+        let mut bytes = self.lm_head.quant_bytes() + self.mixer.quant_bytes();
         for layer in &self.layers {
+            bytes += layer.attn_hc.quant_bytes() + layer.mlp_hc.quant_bytes();
             match &layer.mixer {
                 Mixer::GatedDelta(g) => {
                     if let GdnInputProj::QuantCat { qkv_zba, .. } = &g.input {

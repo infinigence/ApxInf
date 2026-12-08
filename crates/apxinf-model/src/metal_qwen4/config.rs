@@ -374,6 +374,9 @@ pub struct QuantLaneConfig {
     pub lm_bits: i32,
     pub lm_group_size: i32,
     pub shared_group_size: i32,
+    pub hc_quant: bool,
+    pub hc_bits: i32,
+    pub hc_group_size: i32,
 }
 
 impl Default for QuantLaneConfig {
@@ -386,13 +389,23 @@ impl Default for QuantLaneConfig {
             lm_bits: 8,
             lm_group_size: 128,
             shared_group_size: 128,
+            hc_quant: false,
+            hc_bits: 8,
+            hc_group_size: 64,
         }
+    }
+}
+
+fn parse_opt_bool(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        None | Some("") => false,
+        Some(s) => !matches!(s.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
     }
 }
 
 impl QuantLaneConfig {
     pub fn is_off(&self) -> bool {
-        self.dense_mode == DenseQuantMode::Off
+        self.dense_mode == DenseQuantMode::Off && !self.hc_quant
     }
 
     pub fn quantizes_projections(&self) -> bool {
@@ -412,6 +425,7 @@ impl QuantLaneConfig {
             lm_bits: 8,
             lm_group_size: 128,
             shared_group_size: 128,
+            ..Self::default()
         }
     }
 
@@ -426,10 +440,38 @@ impl QuantLaneConfig {
             lm_bits: 4,
             lm_group_size: 128,
             shared_group_size: 128,
+            ..Self::default()
         }
     }
 
+    pub fn with_hc_quant(mut self, bits: i32, group_size: i32) -> Result<Self> {
+        if bits != 4 && bits != 8 {
+            return Err(Error::Other(format!(
+                "unsupported QWEN4_OPT_HC_QUANT_BITS={bits}; expected 4 or 8"
+            )));
+        }
+        if group_size != 32 && group_size != 64 && group_size != 128 {
+            return Err(Error::Other(format!(
+                "unsupported QWEN4_OPT_HC_QUANT_GS={group_size}; expected 32, 64, or 128"
+            )));
+        }
+        self.hc_quant = true;
+        self.hc_bits = bits;
+        self.hc_group_size = group_size;
+        Ok(self)
+    }
+
     pub fn parse(dense_raw: Option<&str>, variant_raw: Option<&str>) -> Result<Self> {
+        Self::parse_all(dense_raw, variant_raw, None, None, None)
+    }
+
+    pub fn parse_all(
+        dense_raw: Option<&str>,
+        variant_raw: Option<&str>,
+        hc_quant_raw: Option<&str>,
+        hc_bits_raw: Option<&str>,
+        hc_gs_raw: Option<&str>,
+    ) -> Result<Self> {
         let mode_str = dense_raw.unwrap_or("").trim().to_ascii_lowercase();
         let dense_mode = match mode_str.as_str() {
             "" | "0" | "false" | "no" | "off" => DenseQuantMode::Off,
@@ -442,10 +484,9 @@ impl QuantLaneConfig {
                 )));
             }
         };
-        if dense_mode == DenseQuantMode::Off {
-            return Ok(Self::default());
-        }
-        if dense_mode == DenseQuantMode::Q4Mixed {
+        let mut cfg = if dense_mode == DenseQuantMode::Off {
+            Self::default()
+        } else if dense_mode == DenseQuantMode::Q4Mixed {
             let raw_var = variant_raw.map(str::trim).unwrap_or("");
             let variant = match raw_var {
                 "" | "cat_g128" | "cat_g128_lm64" | "cat_g64" | "cat_g32" | "cat_g128_router_w8" => {
@@ -469,7 +510,7 @@ impl QuantLaneConfig {
                     )));
                 }
             };
-            return Ok(Self {
+            Self {
                 dense_mode,
                 variant: variant.to_string(),
                 proj_bits,
@@ -477,38 +518,67 @@ impl QuantLaneConfig {
                 lm_bits,
                 lm_group_size: lm_gs,
                 shared_group_size: 128,
-            });
-        }
-        let variant = match variant_raw.map(str::trim) {
-            Some(v) if !v.is_empty() => v.to_string(),
-            _ => "cat_g128".to_string(),
-        };
-        let (proj_gs, lm_gs) = match variant.as_str() {
-            "cat_g128" => (128, 128),
-            "cat_g128_lm64" => (128, 64),
-            "cat_g64" => (64, 64),
-            "cat_g32" => (32, 32),
-            other => {
-                return Err(Error::Other(format!(
-                    "unsupported QWEN4_DENSE_QUANT_VARIANT={other:?}; expected 'cat_g128', 'cat_g128_lm64', 'cat_g64', or 'cat_g32'"
-                )));
+                ..Self::default()
+            }
+        } else {
+            let variant = match variant_raw.map(str::trim) {
+                Some(v) if !v.is_empty() => v.to_string(),
+                _ => "cat_g128".to_string(),
+            };
+            let (proj_gs, lm_gs) = match variant.as_str() {
+                "cat_g128" => (128, 128),
+                "cat_g128_lm64" => (128, 64),
+                "cat_g64" => (64, 64),
+                "cat_g32" => (32, 32),
+                other => {
+                    return Err(Error::Other(format!(
+                        "unsupported QWEN4_DENSE_QUANT_VARIANT={other:?}; expected 'cat_g128', 'cat_g128_lm64', 'cat_g64', or 'cat_g32'"
+                    )));
+                }
+            };
+            Self {
+                dense_mode,
+                variant,
+                proj_bits: 8,
+                proj_group_size: proj_gs,
+                lm_bits: 8,
+                lm_group_size: lm_gs,
+                shared_group_size: 128,
+                ..Self::default()
             }
         };
-        Ok(Self {
-            dense_mode,
-            variant,
-            proj_bits: 8,
-            proj_group_size: proj_gs,
-            lm_bits: 8,
-            lm_group_size: lm_gs,
-            shared_group_size: 128,
-        })
+
+        if parse_opt_bool(hc_quant_raw) {
+            let bits = match hc_bits_raw.map(str::trim) {
+                None | Some("") => 8,
+                Some(s) => s.parse::<i32>().map_err(|_| {
+                    Error::Other(format!("invalid QWEN4_OPT_HC_QUANT_BITS={s:?}"))
+                })?,
+            };
+            let gs = match hc_gs_raw.map(str::trim) {
+                None | Some("") => 64,
+                Some(s) => s.parse::<i32>().map_err(|_| {
+                    Error::Other(format!("invalid QWEN4_OPT_HC_QUANT_GS={s:?}"))
+                })?,
+            };
+            cfg = cfg.with_hc_quant(bits, gs)?;
+        }
+        Ok(cfg)
     }
 
     pub fn from_env() -> Result<Self> {
         let dense = std::env::var("QWEN4_DENSE_QUANT").ok();
         let variant = std::env::var("QWEN4_DENSE_QUANT_VARIANT").ok();
-        Self::parse(dense.as_deref(), variant.as_deref())
+        let hc_quant = std::env::var("QWEN4_OPT_HC_QUANT").ok();
+        let hc_bits = std::env::var("QWEN4_OPT_HC_QUANT_BITS").ok();
+        let hc_gs = std::env::var("QWEN4_OPT_HC_QUANT_GS").ok();
+        Self::parse_all(
+            dense.as_deref(),
+            variant.as_deref(),
+            hc_quant.as_deref(),
+            hc_bits.as_deref(),
+            hc_gs.as_deref(),
+        )
     }
 }
 

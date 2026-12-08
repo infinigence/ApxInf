@@ -37,6 +37,11 @@ inline bfloat16_t apxinf_hc_exact_inj_div_bf16(bfloat16_t v, bfloat16_t groups) 
     return bfloat16_t(2.0f) * apxinf_hc_exact_sigmoid_bf16(q);
 }
 #pragma clang fp contract(on)
+inline float apxinf_hc_deq(uint word, uint j, uint bits, uint mask, float sc, float bi) {
+    const uint shift = j * bits;
+    const float q = float((word >> shift) & mask);
+    return sc * q + bi;
+}
 "#;
 
 const HC_UP_HEADER: &str = r#"#include <metal_simdgroup>
@@ -59,6 +64,11 @@ inline bfloat16_t apxinf_hc_exact_stream_mean_bf16(
     return s * bfloat16_t(0.25f);
 }
 #pragma clang fp contract(on)
+inline float apxinf_hc_deq(uint word, uint j, uint bits, uint mask, float sc, float bi) {
+    const uint shift = j * bits;
+    const float q = float((word >> shift) & mask);
+    return sc * q + bi;
+}
 "#;
 
 /// One site's weights, borrowed for the call.
@@ -73,7 +83,28 @@ pub struct HyperReadWeights<'a> {
     pub inject: Option<&'a Array>,
 }
 
-/// The three kernels of one hyper-connection read.
+/// One site's affine quantized weights (4-bit or 8-bit), borrowed for the call.
+pub struct HyperReadQuantWeights<'a> {
+    /// `1 + w` in FP32, `[groups * width]`.
+    pub norm: &'a Array,
+    /// Packed `[down_rows + (groups if has_inject), (groups * width) / (32 / bits)]` U32.
+    pub down_q: &'a Array,
+    /// BF16 scales `[out_n, (groups * width) / group_size]`.
+    pub down_s: &'a Array,
+    /// BF16 biases `[out_n, (groups * width) / group_size]`.
+    pub down_b: &'a Array,
+    /// Packed `[groups * width, down_rows / (32 / bits)]` U32.
+    pub up_q: &'a Array,
+    /// BF16 scales `[groups * width, down_rows / group_size]`.
+    pub up_s: &'a Array,
+    /// BF16 biases `[groups * width, down_rows / group_size]`.
+    pub up_b: &'a Array,
+    pub has_inject: bool,
+    pub bits: i32,
+    pub group_size: i32,
+}
+
+/// The three kernels of one hyper-connection read (plus opt-in quantized variants).
 ///
 /// The kernels depend only on the geometry and epsilon, not on a site's
 /// weights, so all 81 sites share one `Rc<FusedHyperRead>` and the Metal
@@ -82,6 +113,8 @@ pub struct FusedHyperRead {
     norm: MetalKernel,
     down_act: MetalKernel,
     up_mix: MetalKernel,
+    down_act_q: MetalKernel,
+    up_mix_q: MetalKernel,
     groups: usize,
     width: usize,
     down_rows: usize,
@@ -136,10 +169,28 @@ impl FusedHyperRead {
             include_str!("../native/hyper_up_mix.metal"),
             HC_UP_HEADER,
         )?;
+        let down_act_q = MetalKernel::new(
+            stream,
+            &format!("apxinf_hyper_down_act_q_{tag}"),
+            &["normed", "w_q", "w_s", "w_b"],
+            &["a", "gate"],
+            include_str!("../native/hyper_down_act_q.metal"),
+            HC_DOWN_HEADER,
+        )?;
+        let up_mix_q = MetalKernel::new(
+            stream,
+            &format!("apxinf_hyper_up_mix_q_{tag}"),
+            &["a", "w_q", "w_s", "w_b", "normed"],
+            &["mixed"],
+            include_str!("../native/hyper_up_mix_q.metal"),
+            HC_UP_HEADER,
+        )?;
         Ok(Rc::new(Self {
             norm,
             down_act,
             up_mix,
+            down_act_q,
+            up_mix_q,
             groups,
             width,
             down_rows,
@@ -239,5 +290,117 @@ impl FusedHyperRead {
             )?
         };
         Ok((mixed.into_iter().next().unwrap(), weights.inject.map(|_| gate)))
+    }
+
+    /// Quantized-weight hyper-connection read (`written -> (mixed, injection)`).
+    ///
+    /// Supports affine `bits in {4, 8}` and `group_size in {32, 64, 128}`.
+    pub fn call_quant(
+        &self,
+        written: &Array,
+        weights: &HyperReadQuantWeights<'_>,
+    ) -> Result<(Array, Option<Array>)> {
+        let stream_for = self.groups * self.width;
+        let bits = weights.bits;
+        let gs = weights.group_size;
+        if (bits != 4 && bits != 8) || (gs != 32 && gs != 64 && gs != 128) {
+            return Err(Error::Contract(
+                "quantized hyper read requires bits in {4, 8} and group_size in {32, 64, 128}",
+            ));
+        }
+        let nper = (32 / bits) as usize;
+        let gs_u = gs as usize;
+        let rows = self.down_rows + if weights.has_inject { self.groups } else { 0 };
+        if written.shape() != [1, 1, stream_for]
+            || written.dtype() != MlxDType::BF16
+            || weights.norm.shape() != [stream_for]
+            || weights.norm.dtype() != MlxDType::F32
+            || weights.down_q.shape() != [rows, stream_for / nper]
+            || weights.down_q.dtype() != MlxDType::U32
+            || weights.down_s.shape() != [rows, stream_for / gs_u]
+            || weights.down_s.dtype() != MlxDType::BF16
+            || weights.down_b.shape() != [rows, stream_for / gs_u]
+            || weights.down_b.dtype() != MlxDType::BF16
+            || weights.up_q.shape() != [stream_for, self.down_rows / nper]
+            || weights.up_q.dtype() != MlxDType::U32
+            || weights.up_s.shape() != [stream_for, self.down_rows / gs_u]
+            || weights.up_s.dtype() != MlxDType::BF16
+            || weights.up_b.shape() != [stream_for, self.down_rows / gs_u]
+            || weights.up_b.dtype() != MlxDType::BF16
+        {
+            return Err(Error::Contract(
+                "quantized hyper read inputs or weights do not match kernel geometry/dtypes",
+            ));
+        }
+
+        // SAFETY: same norm kernel bounds as `call`.
+        let normed = unsafe {
+            self.norm.call(
+                &[written.clone(), weights.norm.clone()],
+                &[(&[1, 1, stream_for], MlxDType::BF16)],
+                [self.groups * 512, 1, 1],
+                [512, 1, 1],
+                &[("T", TemplateArg::DType(MlxDType::BF16))],
+            )?
+        };
+        let normed = normed.into_iter().next().unwrap();
+
+        let down_tgs = rows / 4;
+        // SAFETY: `hyper_down_act_q.metal` reads packed `w_q/w_s/w_b` in bounds for `0..rows`
+        // with `NPER in {4, 8}` and `GS_Q in {32, 64, 128}` dividing `IN_K = 8192`.
+        let mut out = unsafe {
+            self.down_act_q.call(
+                &[
+                    normed.clone(),
+                    weights.down_q.clone(),
+                    weights.down_s.clone(),
+                    weights.down_b.clone(),
+                ],
+                &[
+                    (&[1, 1, self.down_rows], MlxDType::BF16),
+                    (&[1, 1, self.groups], MlxDType::BF16),
+                ],
+                [down_tgs * 256, 1, 1],
+                [256, 1, 1],
+                &[
+                    ("GROUPS", TemplateArg::Int(self.groups as i32)),
+                    ("DOWN_ROWS", TemplateArg::Int(self.down_rows as i32)),
+                    ("OUT_N", TemplateArg::Int(rows as i32)),
+                    ("BITS_Q", TemplateArg::Int(bits)),
+                    ("GS_Q", TemplateArg::Int(gs)),
+                ],
+            )?
+        };
+        let gate = out.pop().unwrap();
+        let a = out.pop().unwrap();
+
+        let up_tgs = self.width / (8 * 2);
+        // SAFETY: `hyper_up_mix_q.metal` stages `a[0..256]` and reads packed `up` `[8192, 256]`
+        // and `normed[0..8192]` inside bounds.
+        let mixed = unsafe {
+            self.up_mix_q.call(
+                &[
+                    a,
+                    weights.up_q.clone(),
+                    weights.up_s.clone(),
+                    weights.up_b.clone(),
+                    normed,
+                ],
+                &[(&[1, 1, self.width], MlxDType::BF16)],
+                [up_tgs * 256, 1, 1],
+                [256, 1, 1],
+                &[
+                    ("GROUPS", TemplateArg::Int(self.groups as i32)),
+                    ("WIDTH", TemplateArg::Int(self.width as i32)),
+                    ("LOWRANK", TemplateArg::Int(self.down_rows as i32)),
+                    ("BITS_Q", TemplateArg::Int(bits)),
+                    ("GS_Q", TemplateArg::Int(gs)),
+                ],
+            )?
+        };
+        Ok((
+            mixed.into_iter().next().unwrap(),
+            if weights.has_inject { Some(gate) } else { None },
+        ))
     }
 }

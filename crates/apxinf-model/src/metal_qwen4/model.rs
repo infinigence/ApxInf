@@ -17,8 +17,8 @@
 
 use super::config::{Config, QuantLaneConfig};
 use super::weights::{
-    DenseLinear, ExpertBlock, ExpertInputProj, GatedDelta, GdnInputProj, HyperConnection, Linear,
-    Mixer, PerLayerEmbedding, QsaInputProj, SparseAttention, Weights,
+    DenseLinear, ExpertBlock, ExpertInputProj, GatedDelta, GdnInputProj, HcProjWeights,
+    HyperConnection, Mixer, PerLayerEmbedding, QsaInputProj, SparseAttention, Weights,
 };
 use apxinf_core::{Error, Result};
 use apxinf_mlx::fusions::{
@@ -26,7 +26,7 @@ use apxinf_mlx::fusions::{
 };
 use apxinf_mlx::{
     Array, CertifiedLmHead, Compiled, FusedHyperRead, FusedMoeDecode, FusedQsaDecode,
-    GdnDecodeStep, HyperReadWeights, MlxDType, QsaIndexerScores, Stream,
+    GdnDecodeStep, HyperReadQuantWeights, HyperReadWeights, MlxDType, QsaIndexerScores, Stream,
 };
 use std::path::Path;
 use std::rc::Rc;
@@ -158,24 +158,23 @@ fn hyper_norm(x: &Array, weight: &Array, groups: usize, width: usize, eps: f32) 
 }
 
 /// Owned copy of one site's weights, so a compiled body can capture them.
-///
-/// `HyperConnection` carries no `Clone` (the probe compiles this file against a
-/// sibling weights module), and the fields it does have hold shared `Array`
-/// handles, so this copies handles rather than tensors.
 struct HcWeights {
     norm: Array,
-    down: Linear,
-    up: Linear,
-    inject: Option<Linear>,
+    proj: HcProjWeights,
 }
 
 impl HcWeights {
     fn of(hc: &HyperConnection) -> Self {
         Self {
             norm: hc.norm.clone(),
-            down: hc.down.clone(),
-            up: hc.up.clone(),
-            inject: hc.inject.clone(),
+            proj: hc.proj.clone(),
+        }
+    }
+
+    fn has_inject(&self) -> bool {
+        match &self.proj {
+            HcProjWeights::Bf16 { inject, .. } => inject.is_some(),
+            HcProjWeights::Quant { has_inject, .. } => *has_inject,
         }
     }
 }
@@ -190,9 +189,36 @@ fn hyper_mix(
     groups: usize,
     width: usize,
 ) -> Result<(Array, Option<Array>)> {
-    let mix = hc.down.call(normed)?;
-    let mix = silu(&mix.div(&scalar(&mix, groups as f64)?)?)?;
-    let mix = hc.up.call(&mix)?.sigmoid()?.reshape(&[
+    let (down_out, inject_raw) = match &hc.proj {
+        HcProjWeights::Bf16 { down, inject, .. } => (
+            down.call(normed)?,
+            match inject {
+                Some(inj) => Some(inj.call(normed)?),
+                None => None,
+            },
+        ),
+        HcProjWeights::Quant {
+            down_inj,
+            has_inject,
+            down_rows,
+            ..
+        } => {
+            let combined = down_inj.call(normed)?;
+            let d = combined.slice_axis(2, 0, *down_rows)?;
+            let inj = if *has_inject {
+                Some(combined.slice_axis(2, *down_rows, *down_rows + groups)?)
+            } else {
+                None
+            };
+            (d, inj)
+        }
+    };
+    let mix = silu(&down_out.div(&scalar(&down_out, groups as f64)?)?)?;
+    let up_out = match &hc.proj {
+        HcProjWeights::Bf16 { up, .. } => up.call(&mix)?,
+        HcProjWeights::Quant { up, .. } => up.call(&mix)?,
+    };
+    let mix = up_out.sigmoid()?.reshape(&[
         normed.shape()[0],
         normed.shape()[1],
         groups,
@@ -200,9 +226,8 @@ fn hyper_mix(
     ])?;
     let streams = normed.reshape(&[normed.shape()[0], normed.shape()[1], groups, width])?;
     let mixed = mix.mul(&streams)?.mean(&[-2], false)?;
-    let injection = match &hc.inject {
-        Some(inject) => {
-            let raw = inject.call(normed)?;
+    let injection = match inject_raw {
+        Some(raw) => {
             Some(scalar(&raw, 2.0)?.mul(&raw.div(&scalar(&raw, groups as f64)?)?.sigmoid()?)?)
         }
         None => None,
@@ -247,19 +272,43 @@ impl HyperRead {
         eps: f32,
     ) -> Result<Self> {
         let owned = Rc::new(HcWeights::of(hc));
-        let injects = owned.inject.is_some();
+        let injects = owned.has_inject();
         let captured = Rc::clone(&owned);
         let call = Compiled::new(stream, usize::from(injects) + 1, move |a| {
             if a.len() != 1 {
                 return Err(Error::Other("hyper read takes one stream".into()));
             }
-            let w = HyperReadWeights {
-                norm: &captured.norm,
-                down: &captured.down.weight,
-                up: &captured.up.weight,
-                inject: captured.inject.as_ref().map(|l| &l.weight),
+            let (mixed, injection) = match &captured.proj {
+                HcProjWeights::Bf16 { down, up, inject } => {
+                    let w = HyperReadWeights {
+                        norm: &captured.norm,
+                        down: &down.weight,
+                        up: &up.weight,
+                        inject: inject.as_ref().map(|l| &l.weight),
+                    };
+                    fused.call(&a[0], &w)?
+                }
+                HcProjWeights::Quant {
+                    down_inj,
+                    up,
+                    has_inject,
+                    ..
+                } => {
+                    let qw = HyperReadQuantWeights {
+                        norm: &captured.norm,
+                        down_q: &down_inj.weight,
+                        down_s: &down_inj.scales,
+                        down_b: &down_inj.biases,
+                        up_q: &up.weight,
+                        up_s: &up.scales,
+                        up_b: &up.biases,
+                        has_inject: *has_inject,
+                        bits: down_inj.bits,
+                        group_size: down_inj.group_size,
+                    };
+                    fused.call_quant(&a[0], &qw)?
+                }
             };
-            let (mixed, injection) = fused.call(&a[0], &w)?;
             let mut out = vec![mixed];
             if let Some(gate) = injection {
                 out.push(gate);
