@@ -6,6 +6,7 @@ pub use crate::gated_delta::{GatedDeltaLayout, GatedDeltaRecurrence};
 pub use crate::half_split_rope::HalfSplitRope;
 pub use crate::hyper_read::{FusedHyperRead, HyperReadWeights};
 pub use crate::interleaved_qk_norm_rope::InterleavedQkNormRope;
+pub use crate::lmhead_screen::CertifiedLmHead;
 pub use crate::moe_decode::FusedMoeDecode;
 pub use crate::mpp_f16_gemm::{MppF16Gemm, SplitMppF16Gemm};
 pub use crate::mpp_gemm::MppBf16GemmNt;

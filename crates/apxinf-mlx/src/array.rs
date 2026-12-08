@@ -453,6 +453,13 @@ impl Array {
         let bytes = self.cast(MlxDType::U32)?.to_bytes()?;
         Ok(u32::from_ne_bytes(bytes.try_into().unwrap()))
     }
+    pub fn to_i32_scalar(&self) -> Result<i32> {
+        if self.numel() != 1 {
+            return Err(error("scalar read requires one element"));
+        }
+        let bytes = self.cast(MlxDType::I32)?.to_bytes()?;
+        Ok(i32::from_ne_bytes(bytes.try_into().unwrap()))
+    }
     pub fn cast(&self, dtype: MlxDType) -> Result<Self> {
         self.stream().op(0, &[self], &[dtype as i32], &[])
     }

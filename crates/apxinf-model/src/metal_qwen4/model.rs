@@ -25,8 +25,8 @@ use apxinf_mlx::fusions::{
     CausalDepthwiseConv, GatedDeltaLayout, GatedDeltaRecurrence, HalfSplitRope,
 };
 use apxinf_mlx::{
-    Array, Compiled, FusedHyperRead, FusedMoeDecode, HyperReadWeights, MlxDType, QsaIndexerScores,
-    Stream,
+    Array, CertifiedLmHead, Compiled, FusedHyperRead, FusedMoeDecode, HyperReadWeights, MlxDType,
+    QsaIndexerScores, Stream,
 };
 use std::path::Path;
 use std::rc::Rc;
@@ -95,6 +95,11 @@ pub struct Qwen4Model {
     fused_moe: Rc<FusedMoeDecode>,
     /// Fused BF16->FP32 MMA scorer matching the reference prefill QSA indexer.
     qsa_scores: QsaIndexerScores,
+    /// Certified q8 g64 argmax screen for greedy single-token `lm_head` steps.
+    /// Non-greedy callers (`forward_logits`) always take the full BF16 head.
+    lm_head_screen: Option<Rc<CertifiedLmHead>>,
+    lm_head_certified_calls: u64,
+    lm_head_certified_fallbacks: u64,
     /// Compiled reads, one per layer site in `weights.layers` order.
     hc: Vec<LayerHc>,
     experts: Vec<ExpertRead>,
@@ -788,6 +793,14 @@ impl Qwen4Model {
             FusedHyperRead::new(&stream, groups, width, config.text.hc_lowrank, eps)?;
         let fused_moe = FusedMoeDecode::new(&stream)?;
         let qsa_scores = QsaIndexerScores::new(&stream)?;
+        let lm_head_screen = if weights.lm_head.weight.dtype() == MlxDType::BF16
+            && weights.lm_head.weight.shape().len() == 2
+            && weights.lm_head.weight.shape()[1] % 256 == 0
+        {
+            Some(CertifiedLmHead::prepare(&stream, &weights.lm_head.weight)?)
+        } else {
+            None
+        };
         let hc = weights
             .layers
             .iter()
@@ -857,6 +870,9 @@ impl Qwen4Model {
             fused_hc,
             fused_moe,
             qsa_scores,
+            lm_head_screen,
+            lm_head_certified_calls: 0,
+            lm_head_certified_fallbacks: 0,
             hc,
             experts,
             gated,
@@ -928,6 +944,17 @@ impl Qwen4Model {
         &self.stream
     }
 
+    /// `(certified_calls, certified_fallbacks)` observed on greedy `step()` rows.
+    pub fn lm_head_certified_stats(&self) -> (u64, u64) {
+        (self.lm_head_certified_calls, self.lm_head_certified_fallbacks)
+    }
+
+    /// Reset certified screen call/fallback counters (e.g. between requests).
+    pub fn reset_lm_head_certified_stats(&mut self) {
+        self.lm_head_certified_calls = 0;
+        self.lm_head_certified_fallbacks = 0;
+    }
+
     fn eval_state(&self) -> Result<()> {
         let mut arrays = Vec::with_capacity(self.state.len() * 3 + 2);
         for layer_state in &self.state {
@@ -959,12 +986,17 @@ impl Qwen4Model {
         self.stream.eval(&arrays)
     }
 
-    /// Run one step over `token_ids` and return the next token id.
+    /// Run one greedy (`T = 0`) step over `token_ids` and return the next token id.
     ///
     /// Multi-token prompts prefill `token_ids[..len - 1]` in bounded chunks
     /// matching the reference implementation's prefill schedule (flushing state
     /// and allocator cache between chunks) and then score the final prompt
     /// token. Single-token decode calls run directly.
+    ///
+    /// Greedy steps use the certified q8 g64 argmax screen when prepared, falling
+    /// back cleanly to the full BF16 head if the certificate ever fails (`-1`).
+    /// Non-greedy sampling (`T > 0`, `top_k`, `top_p`, `logprobs`) must call
+    /// [`forward_logits`](Self::forward_logits) to obtain full BF16 logits.
     pub fn step(&mut self, token_ids: &[u32]) -> Result<u32> {
         if let Some(reason) = &self.invalid {
             return Err(Error::Other(format!("session is poisoned: {reason}")));
@@ -979,17 +1011,32 @@ impl Qwen4Model {
                 let mut pos = 0;
                 while pos < prefix.len() {
                     let end = (pos + PREFILL_STEP).min(prefix.len());
-                    let _ = self.forward(&prefix[pos..end], true)?;
+                    let _ = self.forward_hidden(&prefix[pos..end], false)?;
                     self.position += end - pos;
                     self.eval_state()?;
                     apxinf_mlx::clear_cache()?;
                     pos = end;
                 }
             }
-            let logits = self
-                .forward(&token_ids[tokens - 1..], false)?
-                .ok_or_else(|| Error::Other("final step produced no logits".into()))?;
+            let last = self
+                .forward_hidden(&token_ids[tokens - 1..], true)?
+                .ok_or_else(|| Error::Other("final step produced no hidden row".into()))?;
             self.position += 1;
+            if let Some(screen) = &self.lm_head_screen {
+                self.lm_head_certified_calls += 1;
+                let cert = screen.argmax_certified(&last)?;
+                self.stream.eval(std::slice::from_ref(&cert))?;
+                let id = cert.to_i32_scalar()?;
+                if id >= 0 {
+                    return Ok(id as u32);
+                }
+                self.lm_head_certified_fallbacks += 1;
+                let logits = screen.full_logits(&last)?;
+                let next = logits.argmax(-1)?;
+                self.stream.eval(std::slice::from_ref(&next))?;
+                return next.to_u32_scalar();
+            }
+            let logits = self.weights.lm_head.call(&last)?;
             let next = logits.argmax(-1)?;
             self.stream.eval(&[next.clone()])?;
             next.to_u32_scalar()
@@ -1003,7 +1050,46 @@ impl Qwen4Model {
         }
     }
 
-    fn forward(&mut self, token_ids: &[u32], skip_logits: bool) -> Result<Option<Array>> {
+    /// Run one step over `token_ids` and return the full `[1, 1, vocab_size]`
+    /// BF16 logits without invoking the greedy argmax screen. Used for non-greedy
+    /// sampling (`T > 0`, `top_k`, `top_p`, `logprobs`).
+    pub fn forward_logits(&mut self, token_ids: &[u32]) -> Result<Array> {
+        if let Some(reason) = &self.invalid {
+            return Err(Error::Other(format!("session is poisoned: {reason}")));
+        }
+        let tokens = token_ids.len();
+        if tokens == 0 {
+            return Err(Error::Other("forward_logits needs at least one token".into()));
+        }
+        let result = (|| -> Result<Array> {
+            if tokens > 1 {
+                let prefix = &token_ids[..tokens - 1];
+                let mut pos = 0;
+                while pos < prefix.len() {
+                    let end = (pos + PREFILL_STEP).min(prefix.len());
+                    let _ = self.forward_hidden(&prefix[pos..end], false)?;
+                    self.position += end - pos;
+                    self.eval_state()?;
+                    apxinf_mlx::clear_cache()?;
+                    pos = end;
+                }
+            }
+            let last = self
+                .forward_hidden(&token_ids[tokens - 1..], true)?
+                .ok_or_else(|| Error::Other("final step produced no hidden row".into()))?;
+            self.position += 1;
+            self.weights.lm_head.call(&last)
+        })();
+        match result {
+            Ok(logits) => Ok(logits),
+            Err(error) => {
+                self.invalid = Some(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    fn forward_hidden(&mut self, token_ids: &[u32], need_last: bool) -> Result<Option<Array>> {
         let t = &self.config.text;
         let tokens = token_ids.len();
         let groups = t.hc_count;
@@ -1097,7 +1183,7 @@ impl Qwen4Model {
         self.state = next_state;
         self.ple_state = next_ple;
         let _ = hc_hidden;
-        if skip_logits {
+        if !need_last {
             return Ok(None);
         }
 
@@ -1108,8 +1194,7 @@ impl Qwen4Model {
 
         // The final row alone is needed to choose the next token.
         let last = mixed.slice_axis(1, tokens - 1, tokens)?;
-        let logits = self.weights.lm_head.call(&last)?;
-        Ok(Some(logits))
+        Ok(Some(last))
     }
 
     /// Per-layer embedding: hashed n-gram lookup, gated value, dilated
