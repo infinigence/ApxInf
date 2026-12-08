@@ -24,6 +24,34 @@ const PREFILL_ATTN_SESSION_ARENA: usize = 64 * 1024 * 1024;
 /// Immutable packed / projection weights for L3 GEMM recipe caching.
 const PREFILL_WEIGHT_VERSION: ops::WeightVersion = ops::WeightVersion::new(1);
 
+/// Width of the gate tile each up tile follows in `gate_up_fused`.
+const SWIGLU_PAIR_WIDTH: usize = 256;
+
+/// Above this M the fused SwiGLU epilogue stops paying, so the MLP keeps the
+/// plain gate_up GEMM plus `silu_mul`. Measured on Thor, best-of-N over the
+/// three real shapes (`reports/p4_mlp_ab.md`): the fused path is 1.43x faster
+/// at 2048 and 1.34x at 4096, then 0.76x at 8192 and 0.55x at 16384/65536,
+/// because its weight-tile reuse collapses as M grows. Enabling it at 64K
+/// would cost about 1230 ms per forward.
+const FUSED_SWIGLU_MAX_M: usize = 4096;
+
+/// Row tile of the fused epilogue. A tile-aligned M is what lets it write the
+/// caller's buffer in place instead of going through a padded staging buffer;
+/// other shapes would fall back to a slower staging candidate, so they keep the
+/// plain path.
+const FUSED_SWIGLU_TILE_M: usize = 256;
+
+fn fuse_swiglu(dtype: DType, seq: usize) -> bool {
+    // `APXINF_MINICPM5_FUSED_SWIGLU=0` forces the plain path. It exists so the
+    // two can be compared on identical inputs (golden A/B), and as the escape
+    // hatch if the fused epilogue ever regresses on a shape nobody measured.
+    let disabled = std::env::var_os("APXINF_MINICPM5_FUSED_SWIGLU").is_some_and(|v| v == "0");
+    !disabled
+        && dtype == DType::BF16
+        && seq <= FUSED_SWIGLU_MAX_M
+        && seq % FUSED_SWIGLU_TILE_M == 0
+}
+
 pub struct PrefillWorkspace {
     cfg: DecodeGraphConfig,
     cap: usize,
@@ -472,24 +500,43 @@ impl PrefillWorkspace {
                 )?;
             }
 
-            let Some(gate_up_w) = layer.gate_up_packed else {
-                return Err(Error::Contract(
-                    "MiniCPM5 prefill requires packed gate_up weights",
-                ));
-            };
-            let gate_up = view(self.gate_up.as_ref().unwrap(), 0, seq * 2 * inter * elem)?;
-            tuned_gemm(
-                ctx,
-                dtype,
-                &ffn_norm,
-                gate_up_w,
-                &gate_up,
-                seq,
-                2 * inter,
-                hidden,
-            )?;
             let mlp_hidden = view(self.mlp_hidden.as_ref().unwrap(), 0, seq * inter * elem)?;
-            ops::pointwise::silu_mul_rows_into(ctx, &gate_up, &mlp_hidden, seq, inter)?;
+            let fused_w = if fuse_swiglu(dtype, seq) {
+                layer.gate_up_fused.as_ref()
+            } else {
+                None
+            };
+            if let Some(fused_w) = fused_w {
+                // Fused epilogue: one dual GEMM that writes `silu(gate) * up`
+                // straight into `mlp_hidden`, so the `[seq, 2*inter]` product
+                // is never materialised.
+                let ffn = matrix(&ffn_norm, seq, hidden, dtype)?;
+                let mut hidden_t = matrix(&mlp_hidden, seq, inter, dtype)?;
+                let mut args = ops::GemmArgs::new(&ffn, fused_w, &mut hidden_t);
+                args.weight_layout = ops::GemmWeightLayout::GateUpPairs {
+                    pair_width: SWIGLU_PAIR_WIDTH,
+                };
+                args.weight_version = Some(PREFILL_WEIGHT_VERSION);
+                ops::gemm_swiglu(ctx, ops::GemmSwiGluArgs::new(args))?;
+            } else {
+                let Some(gate_up_w) = layer.gate_up_packed else {
+                    return Err(Error::Contract(
+                        "MiniCPM5 prefill requires packed gate_up weights",
+                    ));
+                };
+                let gate_up = view(self.gate_up.as_ref().unwrap(), 0, seq * 2 * inter * elem)?;
+                tuned_gemm(
+                    ctx,
+                    dtype,
+                    &ffn_norm,
+                    gate_up_w,
+                    &gate_up,
+                    seq,
+                    2 * inter,
+                    hidden,
+                )?;
+                ops::pointwise::silu_mul_rows_into(ctx, &gate_up, &mlp_hidden, seq, inter)?;
+            }
 
             let mlp_out = view(self.mlp_out.as_ref().unwrap(), 0, seq * hidden * elem)?;
             tuned_gemm(

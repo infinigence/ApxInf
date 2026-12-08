@@ -27,6 +27,11 @@ pub struct LayerWeights {
     pub qkv_packed: Option<Tensor>,
     /// Fused `[hidden, 2*intermediate]` = concat(w_gate, w_up).
     pub gate_up_packed: Option<Tensor>,
+    /// `[hidden, 2*intermediate]` with each gate256 tile immediately followed
+    /// by its matching up256 tile: the weight layout the fused SwiGLU epilogue
+    /// consumes. Column order differs from `gate_up_packed`; both exist because
+    /// the plain GEMM is still faster above `FUSED_SWIGLU_MAX_M`.
+    pub gate_up_fused: Option<Tensor>,
 }
 
 impl Weights {
@@ -94,6 +99,7 @@ impl Weights {
                 )?,
                 qkv_packed: None,
                 gate_up_packed: None,
+                gate_up_fused: None,
             });
         }
 
