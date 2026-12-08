@@ -6,20 +6,27 @@
 //! normalization, its sigmoid output gates and its deferred hyper-connection
 //! writes.
 //!
+//! The operator sequence is the reference's, but the graph that carries it is
+//! traced once per shape and replayed, the way the other Metal families here
+//! build their decode steps. Tracing removes host construction and nothing else:
+//! the same kernels launch in the same order.
+//!
 //! One request owns its state. The gated-delta recurrent and convolution
 //! states, the per-layer-embedding history, and the attention key/value buffers
 //! are released when the request ends; nothing is retained across requests.
 
 use super::config::Config;
 use super::weights::{
-    ExpertBlock, GatedDelta, HyperConnection, Mixer, PerLayerEmbedding, SparseAttention, Weights,
+    ExpertBlock, GatedDelta, HyperConnection, Linear, Mixer, PerLayerEmbedding, SparseAttention,
+    Weights,
 };
 use apxinf_core::{Error, Result};
 use apxinf_mlx::fusions::{
     CausalDepthwiseConv, GatedDeltaLayout, GatedDeltaRecurrence, HalfSplitRope,
 };
-use apxinf_mlx::{Array, MlxDType, Stream};
+use apxinf_mlx::{Array, Compiled, MlxDType, Stream};
 use std::path::Path;
+use std::rc::Rc;
 
 /// Maximum prompt rows evaluated in one prefill chunk before flushing state.
 const PREFILL_STEP: usize = 8192;
@@ -74,10 +81,15 @@ pub struct Qwen4Model {
     config: Config,
     stream: Stream,
     weights: Weights,
-    recurrence: GatedDeltaRecurrence,
-    recurrence_prefill: GatedDeltaRecurrence,
     rope: HalfSplitRope,
-    depthwise: CausalDepthwiseConv,
+    /// Kept for the per-layer-embedding path, which calls it eagerly.
+    depthwise: Rc<CausalDepthwiseConv>,
+    /// Compiled reads, one per layer site in `weights.layers` order.
+    hc: Vec<LayerHc>,
+    experts: Vec<ExpertRead>,
+    /// Present only on layers whose mixer is gated-delta.
+    gated: Vec<Option<GatedSeam>>,
+    mixer_hc: HyperRead,
     state: Vec<LayerState>,
     ple_state: Option<PleState>,
     /// Tokens consumed by the current request.
@@ -121,12 +133,35 @@ fn hyper_norm(x: &Array, weight: &Array, groups: usize, width: usize, eps: f32) 
     Ok(reshape_at("hyper_norm out", &normalized.mul(&scale)?, &shape)?.cast(x.dtype())?)
 }
 
+/// Owned copy of one site's weights, so a compiled body can capture them.
+///
+/// `HyperConnection` carries no `Clone` (the probe compiles this file against a
+/// sibling weights module), and the fields it does have hold shared `Array`
+/// handles, so this copies handles rather than tensors.
+struct HcWeights {
+    norm: Array,
+    down: Linear,
+    up: Linear,
+    inject: Option<Linear>,
+}
+
+impl HcWeights {
+    fn of(hc: &HyperConnection) -> Self {
+        Self {
+            norm: hc.norm.clone(),
+            down: hc.down.clone(),
+            up: hc.up.clone(),
+            inject: hc.inject.clone(),
+        }
+    }
+}
+
 /// `mixed = mean_c(sigmoid(up(silu(down(normed)/hc_count))) * normed)`.
 ///
 /// Returns the mixed representation and, when the module has one, the
 /// per-stream injection gate `2 * sigmoid(inject(normed) / hc_count)`.
 fn hyper_mix(
-    hc: &HyperConnection,
+    hc: &HcWeights,
     normed: &Array,
     groups: usize,
     width: usize,
@@ -158,6 +193,232 @@ fn hyper_write(hyper: &Array, branch: &Array, gate: &Array, groups: usize, width
         .reshape(&[shape[0], shape[1], 1, width])?
         .mul(&gate.reshape(&[shape[0], shape[1], groups, 1])?)?;
     Ok(hyper.add(&injection.reshape(&shape)?)?)
+}
+
+/// One hyper-connection site's read, traced once for single-token decode and
+/// run eagerly for multi-token prefill.
+///
+/// The eager form builds about twenty operators here, including a transpose per
+/// projection, and there are 81 sites per token, so the decode step rebuilt this
+/// graph 81 times. MLX's compiler folds the elementwise chain and hoists the
+/// transposes for the repeated `[1, 1, *]` decode shape. Multi-token prefill
+/// shapes appear once per request, so tracing them pays compile overhead with no
+/// replay benefit; they stay on the eager path.
+struct HyperRead {
+    call: Compiled,
+    weights: Rc<HcWeights>,
+    groups: usize,
+    width: usize,
+    eps: f32,
+    injects: bool,
+}
+
+impl HyperRead {
+    fn new(
+        stream: &Stream,
+        hc: &HyperConnection,
+        groups: usize,
+        width: usize,
+        eps: f32,
+    ) -> Result<Self> {
+        let owned = Rc::new(HcWeights::of(hc));
+        let injects = owned.inject.is_some();
+        let captured = Rc::clone(&owned);
+        let call = Compiled::new(stream, usize::from(injects) + 1, move |a| {
+            if a.len() != 1 {
+                return Err(Error::Other("hyper read takes one stream".into()));
+            }
+            let normed = hyper_norm(&a[0], &captured.norm, groups, width, eps)?;
+            let (mixed, injection) = hyper_mix(&captured, &normed, groups, width)?;
+            let mut out = vec![mixed];
+            if let Some(gate) = injection {
+                out.push(gate);
+            }
+            Ok(out)
+        })?;
+        Ok(Self {
+            call,
+            weights: owned,
+            groups,
+            width,
+            eps,
+            injects,
+        })
+    }
+
+    /// `written -> (mixed, injection)`. The gate is absent on the final mixer.
+    fn read(&self, written: &Array) -> Result<(Array, Option<Array>)> {
+        if written.shape().get(1).copied() != Some(1) {
+            let normed = hyper_norm(written, &self.weights.norm, self.groups, self.width, self.eps)?;
+            return hyper_mix(&self.weights, &normed, self.groups, self.width);
+        }
+        let mut out = self.call.call(std::slice::from_ref(written))?;
+        let injection = if self.injects { out.pop() } else { None };
+        let mixed = out
+            .pop()
+            .ok_or_else(|| Error::Other("hyper read produced no mixed stream".into()))?;
+        Ok((mixed, injection))
+    }
+}
+
+/// The compiled reads of one decoder layer's two sites.
+struct LayerHc {
+    attn: HyperRead,
+    mlp: HyperRead,
+}
+
+/// One layer's routed-expert block, traced for decode shapes and eager for
+/// multi-token prefill.
+///
+/// The eager form builds about forty operators per layer here, and the block is
+/// pure: which routing regime and gathering policy apply depends only on the row
+/// count, so a traced profile replays for every single-token decode step while
+/// single-shot prefill shapes skip trace compilation.
+struct ExpertRead {
+    call: Compiled,
+    block: Rc<ExpertBlock>,
+    top_k: usize,
+    normalize: bool,
+}
+
+impl ExpertRead {
+    fn new(stream: &Stream, block: &ExpertBlock, top_k: usize, normalize: bool) -> Result<Self> {
+        let block = Rc::new(block.clone());
+        let captured = Rc::clone(&block);
+        let call = Compiled::new(stream, 1, move |a| {
+            if a.len() != 1 {
+                return Err(Error::Other("expert read takes one stream".into()));
+            }
+            Ok(vec![expert_block(&captured, &a[0], top_k, normalize)?])
+        })?;
+        Ok(Self {
+            call,
+            block,
+            top_k,
+            normalize,
+        })
+    }
+
+    fn read(&self, x: &Array) -> Result<Array> {
+        if x.shape().get(1).copied() != Some(1) {
+            return expert_block(&self.block, x, self.top_k, self.normalize);
+        }
+        let mut out = self.call.call(std::slice::from_ref(x))?;
+        out.pop()
+            .ok_or_else(|| Error::Other("expert read produced nothing".into()))
+    }
+}
+
+/// One gated-delta mixer, traced for single-token decode and eager for
+/// multi-token prefill.
+///
+/// `gated_delta` already takes the convolution and recurrent state as arguments
+/// and returns the next ones, so it is a pure function of them and traces as it
+/// stands. Single-token decode replays the traced graph; multi-token prefill
+/// runs eagerly so one-off prompt shapes pay no trace compilation cost.
+struct GatedSeam {
+    decode: Compiled,
+    weights: Rc<GatedDelta>,
+    recurrence: Rc<GatedDeltaRecurrence>,
+    recurrence_prefill: Rc<GatedDeltaRecurrence>,
+    depthwise: Rc<CausalDepthwiseConv>,
+    config: Config,
+}
+
+/// Trace `gated_delta` over the single-token decode recurrence layout.
+fn gated_compiled(
+    stream: &Stream,
+    weights: Rc<GatedDelta>,
+    recurrence: Rc<GatedDeltaRecurrence>,
+    depthwise: Rc<CausalDepthwiseConv>,
+    config: Config,
+) -> Result<Compiled> {
+    Compiled::new(stream, 3, move |a| {
+        if a.len() != 3 {
+            return Err(Error::Other(
+                "gated delta takes x, conv state and recurrent state".into(),
+            ));
+        }
+        let tokens = a[0].shape()[1];
+        let (out, conv, recurrent) = gated_delta(
+            &weights,
+            &recurrence,
+            &depthwise,
+            &a[0],
+            tokens,
+            &a[1],
+            &a[2],
+            &config,
+        )?;
+        Ok(vec![out, conv, recurrent])
+    })
+}
+
+impl GatedSeam {
+    fn new(
+        stream: &Stream,
+        weights: &GatedDelta,
+        recurrence: Rc<GatedDeltaRecurrence>,
+        recurrence_prefill: Rc<GatedDeltaRecurrence>,
+        depthwise: Rc<CausalDepthwiseConv>,
+        config: Config,
+    ) -> Result<Self> {
+        let weights = Rc::new(weights.clone());
+        let decode = gated_compiled(
+            stream,
+            Rc::clone(&weights),
+            Rc::clone(&recurrence),
+            Rc::clone(&depthwise),
+            config.clone(),
+        )?;
+        Ok(Self {
+            decode,
+            weights,
+            recurrence,
+            recurrence_prefill,
+            depthwise,
+            config,
+        })
+    }
+
+    /// `(x, conv state, recurrent state) -> (out, next conv, next recurrent)`.
+    fn call(
+        &self,
+        x: &Array,
+        conv: &Array,
+        recurrent: &Array,
+        prefill: bool,
+    ) -> Result<(Array, Array, Array)> {
+        let tokens = x.shape()[1];
+        if tokens != 1 {
+            let rec = if prefill {
+                &self.recurrence_prefill
+            } else {
+                &self.recurrence
+            };
+            return gated_delta(
+                &self.weights,
+                rec,
+                &self.depthwise,
+                x,
+                tokens,
+                conv,
+                recurrent,
+                &self.config,
+            );
+        }
+        let mut out = self.decode.call(&[x.clone(), conv.clone(), recurrent.clone()])?;
+        let next_recurrent = out
+            .pop()
+            .ok_or_else(|| Error::Other("gated delta produced no recurrent state".into()))?;
+        let next_conv = out
+            .pop()
+            .ok_or_else(|| Error::Other("gated delta produced no conv state".into()))?;
+        let out = out
+            .pop()
+            .ok_or_else(|| Error::Other("gated delta produced no output".into()))?;
+        Ok((out, next_conv, next_recurrent))
+    }
 }
 
 /// One gated-delta step over `tokens` rows.
@@ -437,19 +698,62 @@ impl Qwen4Model {
 
     /// Build the model over already-loaded weights.
     pub fn from_parts(stream: Stream, config: Config, weights: Weights) -> Result<Self> {
-        let recurrence = GatedDeltaRecurrence::new(&stream)?;
+        let recurrence = Rc::new(GatedDeltaRecurrence::new(&stream)?);
         let recurrence_prefill =
-            GatedDeltaRecurrence::with_layout(&stream, GatedDeltaLayout::Pipelined16)?;
+            Rc::new(GatedDeltaRecurrence::with_layout(&stream, GatedDeltaLayout::Pipelined16)?);
         let rope = HalfSplitRope::new(&stream, config.rotary_dim())?;
-        let depthwise = CausalDepthwiseConv::new(&stream)?;
+        let depthwise = Rc::new(CausalDepthwiseConv::new(&stream)?);
+        let groups = config.text.hc_count;
+        let width = config.text.hidden_size;
+        let eps = config.text.rms_norm_eps;
+        let hc = weights
+            .layers
+            .iter()
+            .map(|layer| {
+                Ok(LayerHc {
+                    attn: HyperRead::new(&stream, &layer.attn_hc, groups, width, eps)?,
+                    mlp: HyperRead::new(&stream, &layer.mlp_hc, groups, width, eps)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mixer_hc = HyperRead::new(&stream, &weights.mixer, groups, width, eps)?;
+        let experts = weights
+            .layers
+            .iter()
+            .map(|layer| {
+                ExpertRead::new(
+                    &stream,
+                    &layer.experts,
+                    config.text.num_experts_per_tok,
+                    config.text.norm_topk_prob,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let gated = weights
+            .layers
+            .iter()
+            .map(|layer| match &layer.mixer {
+                Mixer::GatedDelta(g) => Ok(Some(GatedSeam::new(
+                    &stream,
+                    g,
+                    Rc::clone(&recurrence),
+                    Rc::clone(&recurrence_prefill),
+                    Rc::clone(&depthwise),
+                    config.clone(),
+                )?)),
+                Mixer::SparseAttention(_) => Ok(None),
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut model = Self {
             config,
             stream,
             weights,
-            recurrence,
-            recurrence_prefill,
             rope,
             depthwise,
+            hc,
+            experts,
+            gated,
+            mixer_hc,
             state: Vec::new(),
             ple_state: None,
             position: 0,
@@ -598,7 +902,6 @@ impl Qwen4Model {
         let groups = t.hc_count;
         let width = t.hidden_size;
         let hc_hidden = self.config.hc_hidden();
-        let eps = t.rms_norm_eps;
 
         let ids: Vec<i32> = token_ids
             .iter()
@@ -645,32 +948,21 @@ impl Qwen4Model {
             if let Some((branch, gate)) = pending.take() {
                 hidden = hyper_write(&hidden, &branch, &gate, groups, width)?;
             }
-            let normed = hyper_norm(&hidden, &layer.attn_hc.norm, groups, width, eps)?;
-            let (mixed, injection) = hyper_mix(&layer.attn_hc, &normed, groups, width)?;
+            let (mixed, injection) = self.hc[index].attn.read(&hidden)?;
             let injection = injection.ok_or_else(|| {
                 Error::Other("attention hyper-connection must produce an injection gate".into())
             })?;
 
             let (branch, next_layer_state) = match &layer.mixer {
-                Mixer::GatedDelta(g) => {
+                Mixer::GatedDelta(_) => {
                     let LayerState::GatedDelta { conv, recurrent } = state else {
                         return Err(Error::Other("layer state does not match its mixer".into()));
                     };
-                    let rec = if tokens >= 64 {
-                        &self.recurrence_prefill
-                    } else {
-                        &self.recurrence
-                    };
-                    let (out, next_conv, next_recurrent) = gated_delta(
-                        g,
-                        rec,
-                        &self.depthwise,
-                        &mixed,
-                        tokens,
-                        &conv,
-                        &recurrent,
-                        &self.config,
-                    )?;
+                    let seam = self.gated[index]
+                        .as_ref()
+                        .ok_or_else(|| Error::Other("gated layer has no seam".into()))?;
+                    let (out, next_conv, next_recurrent) =
+                        seam.call(&mixed, &conv, &recurrent, tokens >= 64)?;
                     (
                         out,
                         LayerState::GatedDelta {
@@ -686,17 +978,11 @@ impl Qwen4Model {
             // Both attention and MLP hyper-connections apply any pending write
             // before normalizing the written residual.
             let written = hyper_write(&hidden, &branch, &injection, groups, width)?;
-            let normed = hyper_norm(&written, &layer.mlp_hc.norm, groups, width, eps)?;
-            let (mixed, injection) = hyper_mix(&layer.mlp_hc, &normed, groups, width)?;
+            let (mixed, injection) = self.hc[index].mlp.read(&written)?;
             let injection = injection.ok_or_else(|| {
                 Error::Other("MLP hyper-connection must produce an injection gate".into())
             })?;
-            let branch = expert_block(
-                &layer.experts,
-                &mixed,
-                t.num_experts_per_tok,
-                t.norm_topk_prob,
-            )?;
+            let branch = self.experts[index].read(&mixed)?;
             pending = Some((branch, injection));
             hidden = written;
         }
@@ -711,8 +997,7 @@ impl Qwen4Model {
         if let Some((branch, gate)) = pending.take() {
             hidden = hyper_write(&hidden, &branch, &gate, groups, width)?;
         }
-        let normed = hyper_norm(&hidden, &self.weights.mixer.norm, groups, width, eps)?;
-        let (mixed, _) = hyper_mix(&self.weights.mixer, &normed, groups, width)?;
+        let (mixed, _) = self.mixer_hc.read(&hidden)?;
 
         // The final row alone is needed to choose the next token.
         let last = mixed.slice_axis(1, tokens - 1, tokens)?;
