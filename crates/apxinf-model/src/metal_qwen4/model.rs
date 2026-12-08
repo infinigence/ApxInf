@@ -34,6 +34,15 @@ use std::rc::Rc;
 /// Maximum prompt rows evaluated in one prefill chunk before flushing state.
 const PREFILL_STEP: usize = 8192;
 
+/// Within-step asynchronous dispatch cadence for single-token decode.
+///
+/// The first `EAGER_DISPATCH_WARMUP` layers commit individually so the GPU
+/// starts immediately while the host builds the rest of the step, then every
+/// `EAGER_DISPATCH_EVERY`-th layer commits the next group together with any
+/// updated recurrent/conv states. Scheduling only; outputs are bit-identical.
+const EAGER_DISPATCH_WARMUP: usize = 6;
+const EAGER_DISPATCH_EVERY: usize = 3;
+
 /// Query-row chunk width for the gathered sparse prefill arm.
 ///
 /// The chunk width is part of the reduction's exactness, not a tuning knob: the
@@ -1360,16 +1369,19 @@ impl Qwen4Model {
         self.stream.eval(&arrays)
     }
 
-    /// Evaluate `target` together with all GDN recurrent/conv states in one
-    /// graph submission so compiled GDN state is materialized before publication.
+    /// Evaluate `target` together with all GDN recurrent/conv states and PLE
+    /// conv state in one synchronous barrier before returning from `step()`.
     fn eval_step_with_gdn_state(&self, target: &Array) -> Result<()> {
-        let mut arrays = Vec::with_capacity(self.state.len() * 2 + 1);
+        let mut arrays = Vec::with_capacity(self.state.len() * 2 + 2);
         arrays.push(target.clone());
         for layer_state in &self.state {
             if let LayerState::GatedDelta { conv, recurrent } = layer_state {
                 arrays.push(conv.clone());
                 arrays.push(recurrent.clone());
             }
+        }
+        if let Some(ple) = &self.ple_state {
+            arrays.push(ple.conv.clone());
         }
         self.stream.eval(&arrays)
     }
@@ -1509,6 +1521,11 @@ impl Qwen4Model {
         let previous = std::mem::take(&mut self.state);
         let mut previous_ple = self.ple_state.take();
         let mut next_ple = None;
+        let mut async_flush = if tokens == 1 {
+            Vec::with_capacity(12)
+        } else {
+            Vec::new()
+        };
 
         for (index, (layer, state)) in self.weights.layers.iter().zip(previous).enumerate() {
             if let Some(ple) = &layer.ple {
@@ -1522,6 +1539,9 @@ impl Qwen4Model {
                     previous_ple.take(),
                 )?;
                 hidden = hidden.add(&added)?;
+                if tokens == 1 {
+                    async_flush.push(ple_next.conv.clone());
+                }
                 next_ple = Some(ple_next);
             }
 
@@ -1547,6 +1567,10 @@ impl Qwen4Model {
                         .ok_or_else(|| Error::Other("gated layer has no seam".into()))?;
                     let (out, next_conv, next_recurrent) =
                         seam.call(&mixed, &conv, &recurrent, tokens >= 64)?;
+                    if tokens == 1 {
+                        async_flush.push(next_conv.clone());
+                        async_flush.push(next_recurrent.clone());
+                    }
                     (
                         out,
                         LayerState::GatedDelta {
@@ -1569,6 +1593,23 @@ impl Qwen4Model {
             let branch = self.experts[index].read(&mixed)?;
             pending = Some((branch, injection));
             hidden = written;
+
+            if tokens == 1
+                && (index < EAGER_DISPATCH_WARMUP || index % EAGER_DISPATCH_EVERY == 0)
+            {
+                async_flush.push(hidden.clone());
+                if let Some((ref br, ref gt)) = pending {
+                    async_flush.push(br.clone());
+                    async_flush.push(gt.clone());
+                }
+                self.stream.async_eval(&async_flush)?;
+                async_flush.clear();
+            }
+        }
+
+        if tokens == 1 && !async_flush.is_empty() {
+            self.stream.async_eval(&async_flush)?;
+            async_flush.clear();
         }
 
         self.state = next_state;
