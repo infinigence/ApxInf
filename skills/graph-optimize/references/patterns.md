@@ -16,6 +16,14 @@
 - Derive cache keys and invalidation from all effective dependencies. Check masks, shapes, precision, model or plan versions, state mutations, and randomness where relevant. Verify lifetimes, buffer ownership, stream ordering and any concurrent use. Account for retained memory, key checks, and work on a miss.
 - For cross-request reuse, test hits, misses, and input or state changes that should invalidate reuse. Use the frozen request sequence to estimate hit frequency and report which path was measured. For loop-invariant reuse, test multiple iterations and changes between invocations.
 
+### Precompute before capture
+
+- Find work in the replay trace whose inputs are available during preparation and whose result is fixed for the plan's lifetime. Verify the dependencies in source, including weights, shape, precision and schedule. A fixed schedule can produce different values at each step or layer. Precompute the required entries in their original order. Keep work that depends on request inputs, randomness or evolving state at the scope where those inputs are available.
+- Materialize the results before capture in plan-owned device buffers with stable addresses through replay. Check that the writes finish before use and that a change to any dependency rebuilds the values and refreshes the captured bindings as needed. Preserve the original precision and rounding boundaries.
+- File the proposal as `computation_reuse`. Compare outputs and observable state across repeated replays, then test a changed plan or dependency that requires rebuilding. Confirm the producer launches disappear from replay. Record preparation time, retained memory and steady-state savings alongside end-to-end A/B.
+
+PI0.5 is one example. Its [runner precomputes per-step modulation during preparation](../../../crates/apxinf-model/src/pi05/model_runner/prepare.rs#L191), and the [denoising loop consumes the prepared entries in order](../../../crates/apxinf-model/src/pi05/model/mod.rs#L127).
+
 ## Dead computation elimination
 
 - Start from the required public outputs and state observed by later calls. Follow dataflow through aliases, in-place writes, and control dependencies before removing work. A terminal block can stop after its last consumed projection if its remaining outputs and effects are unobserved.

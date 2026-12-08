@@ -133,6 +133,10 @@ def draft_agent(folder, worktree):
     prompt = """Explore one new approach for this ApxInf KDA operator and implement its candidate.
 Read search.json for its GPU-time target and attempt history, target.json for the attributed source,
 and diagnosis.json, judge.txt, and wiki.json for the measured diagnosis and technique evidence.
+If wiki.json says no_verified_page or its techniques do not fit, read {techniques_reference}
+for hypotheses to test. If diagnosis is unknown or a relevant rule is unassessable, read
+{profiling_reference} and record the missing evidence. Keep unverified hypotheses separate
+from measured causes and gains. Cite the applicable reference and target preconditions in the draft.
 Read baseline.json and run-contract.json for the workload and numerical constraints.
 Preserve other operators' changes and the workload contract. Use only this attempt's checkout and
 output directory for writes. The coordinator runs GPU profiling, build, self-test and A/B through
@@ -151,7 +155,11 @@ Checkout: {worktree}
     subprocess.run(
         ["codex", "exec", "--json", "--sandbox", "workspace-write",
          "--cd", str(worktree), "--add-dir", str(folder), "-"],
-        input=prompt.format(folder=folder, worktree=worktree), text=True, check=True,
+        input=prompt.format(
+            folder=folder, worktree=worktree,
+            techniques_reference=ROOT / "skills/kernel-wiki/references/unverified-techniques.md",
+            profiling_reference=ROOT / "skills/ncu-report/references/unverified-profiling.md",
+        ), text=True, check=True,
     )
 
 

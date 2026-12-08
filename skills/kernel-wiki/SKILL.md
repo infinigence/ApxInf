@@ -1,6 +1,6 @@
 ---
 name: kernel-wiki
-description: Choose a CUDA kernel optimization with measured results on NVIDIA Thor (SM110, sm_110a, GB10B) or Jetson Orin (SM87, sm_87). Look up the architecture and bottleneck state, such as streaming_deficit, for prefetch and other techniques, their preconditions, and measured failures. Returns no_verified_page when the architecture and state have no measured page.
+description: Choose a CUDA kernel optimization for NVIDIA Thor (SM110, sm_110a, GB10B) or Jetson Orin (SM87, sm_87). Look up measured techniques and failure cases by architecture and bottleneck state. Use unverified references to develop hypotheses when measured coverage is missing.
 ---
 
 # kernel-wiki — what has actually been measured on this chip
@@ -26,7 +26,7 @@ python3 skills/kernel-wiki/scripts/kernel_wiki.py list --arch sm110
 Output is capped at 20 lines: technique, precondition, expected gain, and the three most
 relevant measured failures.
 
-## No page is an answer
+## When measured coverage is missing
 
 A missing page prints:
 
@@ -35,9 +35,11 @@ no_verified_page(arch=sm87, state=streaming_deficit)
 covered archs: sm110
 ```
 
-It does **not** fall back to the nearest architecture, and it does not synthesise a
-plausible technique. A borrowed technique that happens to read well is worse than an
-honest gap: it gets applied, it fails, and the failure is then misattributed to the kernel.
+Keep `no_verified_page` in the evidence. When the lookup has no page or none of its
+techniques fit the current workload, read the [unverified optimization patterns](references/unverified-techniques.md).
+Use the observed launch, source and available counters to justify one hypothesis.
+Record target-specific prerequisites and validate the candidate with the workload's
+correctness gate and paired end-to-end A/B.
 
 ## What an entry contains
 
@@ -58,7 +60,5 @@ repeating the sweep.
 
 ## Adding a page
 
-Measurement only. A technique enters the catalog after a paired end-to-end A/B that was
-confirmed by the evaluator, with the board and commit recorded. Do not add a technique
-because a paper says it should work — that is exactly the class of entry that made the
-upstream wiki unusable on this hardware.
+Add a technique to the measured catalog after a passing paired end-to-end A/B,
+with the board and commit recorded. Preserve rejected variants as measured failures.

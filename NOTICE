@@ -1,5 +1,22 @@
 The upstream ApxInf license remains Apache-2.0 (see LICENSE).
 
+The following skill references summarize or adapt methods from installed
+upstream snapshots. The commits below identify the license texts checked
+against the upstream repositories.
+
+KernelWiki, https://github.com/DongyunZou/KernelWiki
+Copyright (c) 2026 hanlab. Upstream MIT text checked at
+b6b4301f15e8ce6955a56776690643ce5db369e6 and retained in
+skills/kernel-wiki/references/LICENSE.KernelWiki.txt.
+  - skills/kernel-wiki/references/unverified-techniques.md summarizes methods.
+    The upstream README identifies its wiki syntheses as derived from PRs,
+    blogs and documentation. Those original materials have their own terms.
+
+ncu-report-skill, https://github.com/DongyunZou/ncu-report-skill
+Copyright (c) 2026 hanlab. MIT text checked at
+c7980a43cb88a8734d113b22b57ff66746cf5719 and retained in
+skills/ncu-report/references/LICENSE.ncu-report-skill.txt.
+  - skills/ncu-report/references/unverified-profiling.md adapts profiling methods.
 Native MLX model and kernel adaptations retain the following notices.
 
 EngineTailor: https://github.com/qhy991/EngineTailor

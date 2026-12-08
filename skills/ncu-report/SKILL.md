@@ -40,6 +40,11 @@ and `devlocal/kernel-tuning-skills/.venv/bin/python -m pip install PyYAML`.
   Exporting from `.ncu-rep` keeps the target program's output out of the CSV.
   Diagnose the resulting report with `judge`.
 
+When `judge` returns `unknown`, a relevant rule is `unassessable`, or the
+collection fails, read the [profiling methods to qualify on the target board](references/unverified-profiling.md).
+Record the missing evidence and use the methods to plan a targeted capture.
+Keep the recorded verdict until a matching report supports a new `judge` result.
+
 `collect` defaults to 300 seconds for the application and replay. Exit 124 means
 the collection timed out and its managed processes were cleaned up. Elevated
 collection uses a delegated cgroup v2 scope on the board via `systemd-run --user`.

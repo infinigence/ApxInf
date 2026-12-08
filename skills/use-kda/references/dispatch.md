@@ -23,6 +23,13 @@ Each hook is an argv array. The dispatcher appends the absolute run directory an
 | `self_test` | Successful exit after isolated validation. Its stdout is saved. |
 | `refresh` | After promotion, capture the new baseline and run the workload's flow import and mapping steps. Omit this hook when those steps run separately. |
 
+When `wiki.json` reports `no_verified_page` or no applicable technique, use the
+[unverified optimization patterns](../../kernel-wiki/references/unverified-techniques.md)
+to form a hypothesis from the attributed launch and source. When diagnosis lacks
+evidence, use the [profiling reference](../../ncu-report/references/unverified-profiling.md)
+to specify what needs to be measured. Custom draft hooks can pass these references
+to their agent with the measured evidence.
+
 For Thor and Orin, run [`ncu_report collect`](../../ncu-report/SKILL.md) in the
 profile hook. Leave time after its per-capture timeout for cleanup inside the
 hook's overall budget. On failure, retain the log, check GPU occupancy, and
