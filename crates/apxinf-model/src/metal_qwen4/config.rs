@@ -361,6 +361,7 @@ pub enum DenseQuantMode {
     Off,
     W8,
     W8Full,
+    Q4Mixed,
 }
 
 /// Complete opt-in quantization lane configuration (default OFF).
@@ -399,7 +400,7 @@ impl QuantLaneConfig {
     }
 
     pub fn quantizes_full(&self) -> bool {
-        matches!(self.dense_mode, DenseQuantMode::W8Full)
+        matches!(self.dense_mode, DenseQuantMode::W8Full | DenseQuantMode::Q4Mixed)
     }
 
     pub fn w8_full() -> Self {
@@ -414,20 +415,69 @@ impl QuantLaneConfig {
         }
     }
 
+    /// Default mixed-bitwidth opt-in preset (`q4_mixed:q6proj_q4lm`):
+    /// Q6 g128 GDN/QSA projections, Q4 g128 lm_head, W8 g128 shared expert.
+    pub fn q6proj_q4lm() -> Self {
+        Self {
+            dense_mode: DenseQuantMode::Q4Mixed,
+            variant: "q6proj_q4lm".to_string(),
+            proj_bits: 6,
+            proj_group_size: 128,
+            lm_bits: 4,
+            lm_group_size: 128,
+            shared_group_size: 128,
+        }
+    }
+
     pub fn parse(dense_raw: Option<&str>, variant_raw: Option<&str>) -> Result<Self> {
         let mode_str = dense_raw.unwrap_or("").trim().to_ascii_lowercase();
         let dense_mode = match mode_str.as_str() {
             "" | "0" | "false" | "no" | "off" => DenseQuantMode::Off,
             "w8" => DenseQuantMode::W8,
             "w8_full" => DenseQuantMode::W8Full,
+            "q4_mixed" => DenseQuantMode::Q4Mixed,
             other => {
                 return Err(Error::Other(format!(
-                    "unsupported QWEN4_DENSE_QUANT={other:?}; expected 'off', 'w8', or 'w8_full'"
+                    "unsupported QWEN4_DENSE_QUANT={other:?}; expected 'off', 'w8', 'w8_full', or 'q4_mixed'"
                 )));
             }
         };
         if dense_mode == DenseQuantMode::Off {
             return Ok(Self::default());
+        }
+        if dense_mode == DenseQuantMode::Q4Mixed {
+            let raw_var = variant_raw.map(str::trim).unwrap_or("");
+            let variant = match raw_var {
+                "" | "cat_g128" | "cat_g128_lm64" | "cat_g64" | "cat_g32" | "cat_g128_router_w8" => {
+                    "q6proj_q4lm"
+                }
+                other => other,
+            };
+            let (proj_bits, proj_gs, lm_bits, lm_gs) = match variant {
+                "q6proj_q4lm" => (6, 128, 4, 128),
+                "q6_all" => (6, 128, 6, 128),
+                "q4_lm" => (8, 128, 4, 128),
+                "q6_lm" => (8, 128, 6, 128),
+                "q4_all" => (4, 128, 4, 128),
+                "q4_all_g64" => (4, 64, 4, 64),
+                "q4_all_g32" => (4, 32, 4, 32),
+                "q4proj_q6lm" => (4, 64, 6, 128),
+                "q4proj64_q4lm128" => (4, 64, 4, 128),
+                other => {
+                    return Err(Error::Other(format!(
+                        "unsupported QWEN4_DENSE_QUANT_VARIANT={other:?} for q4_mixed"
+                    )));
+                }
+            };
+            return Ok(Self {
+                dense_mode,
+                variant: variant.to_string(),
+                proj_bits,
+                proj_group_size: proj_gs,
+                lm_bits,
+                lm_group_size: lm_gs,
+                shared_group_size: 128,
+            });
         }
         let variant = match variant_raw.map(str::trim) {
             Some(v) if !v.is_empty() => v.to_string(),
@@ -519,12 +569,16 @@ fn quant_lane_defaults_off_and_rejects_boolean() -> bool {
         return false;
     }
     let Ok(w8f) = QuantLaneConfig::parse(Some("w8_full"), None) else { return false; };
+    let Ok(q4m) = QuantLaneConfig::parse(Some("q4_mixed"), None) else { return false; };
+    let Ok(q4m_fb) = QuantLaneConfig::parse(Some("q4_mixed"), Some("cat_g128")) else { return false; };
     w8f.dense_mode == DenseQuantMode::W8Full
         && w8f.proj_bits == 8
         && w8f.proj_group_size == 128
         && w8f.lm_bits == 8
         && w8f.lm_group_size == 128
         && w8f.shared_group_size == 128
+        && q4m == QuantLaneConfig::q6proj_q4lm()
+        && q4m_fb == QuantLaneConfig::q6proj_q4lm()
 }
 
 fn minimal() -> String {
