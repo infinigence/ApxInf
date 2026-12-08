@@ -93,7 +93,11 @@ impl VlaRuntime for HipMolmoAct2Runner {
             num_views: c.num_views,
             image_size: c.image_size,
             patch_size: c.vit.patch_size,
-            accepts_rgb_u8: true,
+            // Patches only: the reference's resize/crop pipeline is the
+            // frontend's, and `HipMolmoAct2Prepared::new` rejects a plan with
+            // an image layout. Declaring the capability would let capability-
+            // negotiating callers choose a path that then cannot prepare.
+            accepts_rgb_u8: false,
         }
     }
 

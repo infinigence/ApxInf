@@ -397,6 +397,13 @@ impl Config {
         if self.vit.patches_per_side * self.vit.patches_per_side != self.vit.patches_per_image() {
             return Err(Error::Other("molmoact2 patch grid is not square".into()));
         }
+        // Divisor first: `%` on a zero KV-head count panics, and a checkpoint
+        // that declares one is a format error to report through `Result`.
+        if self.text.num_kv_heads == 0 {
+            return Err(Error::Other(
+                "molmoact2 text num_kv_heads must be non-zero".into(),
+            ));
+        }
         if self.text.num_heads % self.text.num_kv_heads != 0 {
             return Err(Error::Other(format!(
                 "molmoact2 text heads {} is not a multiple of kv heads {}",
@@ -618,6 +625,15 @@ mod tests {
         assert_eq!(cfg.text.qkv_width(), 6144);
         assert_eq!(cfg.adapter.stacked_width(), 2304);
         assert_eq!(cfg.total_patches(), 1458);
+    }
+
+    /// A checkpoint declaring zero KV heads is a format error, not a panic:
+    /// the divisibility check must not evaluate `num_heads % 0`.
+    #[test]
+    fn zero_kv_heads_is_an_error_not_a_panic() {
+        let err = Config::from_json_str(r#"{"text_config":{"num_key_value_heads":0}}"#)
+            .expect_err("zero kv heads must be refused");
+        assert!(err.to_string().contains("kv_heads"), "{err}");
     }
 
     /// The 2×2 pooling of a 27-wide grid does not divide evenly; the reference
