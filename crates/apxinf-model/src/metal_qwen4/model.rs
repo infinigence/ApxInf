@@ -24,7 +24,9 @@ use apxinf_core::{Error, Result};
 use apxinf_mlx::fusions::{
     CausalDepthwiseConv, GatedDeltaLayout, GatedDeltaRecurrence, HalfSplitRope,
 };
-use apxinf_mlx::{Array, Compiled, FusedHyperRead, HyperReadWeights, MlxDType, Stream};
+use apxinf_mlx::{
+    Array, Compiled, FusedHyperRead, HyperReadWeights, MlxDType, QsaIndexerScores, Stream,
+};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -87,6 +89,8 @@ pub struct Qwen4Model {
     /// Shared fused Metal kernels for all 81 hyper-connection read sites.
     #[allow(dead_code)]
     fused_hc: Rc<FusedHyperRead>,
+    /// Fused BF16->FP32 MMA scorer matching the reference prefill QSA indexer.
+    qsa_scores: QsaIndexerScores,
     /// Compiled reads, one per layer site in `weights.layers` order.
     hc: Vec<LayerHc>,
     experts: Vec<ExpertRead>,
@@ -717,6 +721,7 @@ impl Qwen4Model {
         let eps = config.text.rms_norm_eps;
         let fused_hc =
             FusedHyperRead::new(&stream, groups, width, config.text.hc_lowrank, eps)?;
+        let qsa_scores = QsaIndexerScores::new(&stream)?;
         let hc = weights
             .layers
             .iter()
@@ -783,6 +788,7 @@ impl Qwen4Model {
             rope,
             depthwise,
             fused_hc,
+            qsa_scores,
             hc,
             experts,
             gated,
@@ -1439,9 +1445,6 @@ impl Qwen4Model {
                         MlxDType::I32,
                     )?
                     .reshape(&[1, 1, max_complete_blocks])?;
-                    let token_arange =
-                        Array::arange(&self.stream, 0.0, key_len as f32, 1.0, MlxDType::I32)?
-                            .reshape(&[1, 1, key_len])?;
 
                     let mut chunks = Vec::new();
                     let mut q0 = dense_rows;
@@ -1450,12 +1453,6 @@ impl Qwen4Model {
                         let chunk_len = q1 - q0;
                         let chunk_past = past_len + q0;
                         let iq = index_q.slice_axis(2, q0, q1)?;
-                        let scores = iq
-                            .cast(MlxDType::F32)?
-                            .matmul(&pooled_t)?
-                            .maximum(&zero_f32)?
-                            .sum(&[1], false)?
-                            .div(&sqrt_d_f32)?;
 
                         let query_ends = Array::arange(
                             &self.stream,
@@ -1465,10 +1462,25 @@ impl Qwen4Model {
                             MlxDType::I32,
                         )?;
                         let complete_counts = query_ends.floor_divide(&ratio_i32)?;
-                        let valid_blocks =
-                            block_arange.less(&complete_counts.reshape(&[1, chunk_len, 1])?)?;
-                        let masked_scores = valid_blocks.where_select(&scores, &neg_inf_f32)?;
-                        let block_hits = masked_scores.top_k_bool_mask(block_topk, -1)?;
+                        let masked_scores = if chunk_len >= 32
+                            && index_heads == 4
+                            && index_dim == 128
+                            && iq.dtype() == MlxDType::BF16
+                            && pooled_ref.dtype() == MlxDType::BF16
+                        {
+                            self.qsa_scores
+                                .call(&iq, pooled_ref, compress_ratio, chunk_past)?
+                        } else {
+                            let scores = iq
+                                .cast(MlxDType::F32)?
+                                .matmul(&pooled_t)?
+                                .maximum(&zero_f32)?
+                                .sum(&[1], false)?
+                                .div(&sqrt_d_f32)?;
+                            let valid_blocks = block_arange
+                                .less(&complete_counts.reshape(&[1, chunk_len, 1])?)?;
+                            valid_blocks.where_select(&scores, &neg_inf_f32)?
+                        };
 
                         // Selected block ids in ascending order, as the
                         // reference sorts them before the gathered reduction.

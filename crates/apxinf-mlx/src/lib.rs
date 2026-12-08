@@ -46,6 +46,10 @@ mod mrope_rope;
 mod q4_f16;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 mod qk_norm_rope;
+#[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
+mod qsa_indexer;
+#[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
+pub use qsa_indexer::QsaIndexerScores;
 #[cfg(feature = "signpost")]
 pub mod signpost;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]

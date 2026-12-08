@@ -14,6 +14,7 @@ pub use crate::q4_f16::{
     SplitF16Gemm,
 };
 pub use crate::qk_norm_rope::QkNormRope;
+pub use crate::qsa_indexer::QsaIndexerScores;
 pub use crate::swiglu_gemv::{SwigluMlpGemv, SwigluWeights};
 use crate::{Array, MetalKernel, MlxDType, Stream, TemplateArg};
 use apxinf_core::{Error, Result};
