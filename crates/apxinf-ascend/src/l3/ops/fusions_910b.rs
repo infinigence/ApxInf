@@ -244,7 +244,11 @@ pub(super) fn supports_rope(ctx: &AscendNewContext, a: &RopeArgs<'_>) -> bool {
     else {
         return false;
     };
-    if heads > 16 || d[1] != heads * 256 || d[0] > u32::MAX as usize / (heads * 256) {
+    // C5.9 fused_qkv_rope kernel contract: rows are tiled at most 4/block into
+    // at most kAivCount blocks, each holding a [tileMax, width] row tile; the
+    // host launcher rejects rows > 65535, so gate here to keep the unfused path.
+    if heads > 16 || d[1] != heads * 256 || d[0] > 65535
+        || d[0] > u32::MAX as usize / (heads * 256) {
         return false;
     }
     let Some(kv_rows) = a.kv_output_offset.checked_add(d[0]) else {
