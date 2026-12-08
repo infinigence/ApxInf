@@ -10,7 +10,7 @@
 //! reference bytes exactly; inserting a BF16 round first changes ~3.6% of the
 //! weight bytes and some scale groups.
 
-use super::config::{Config, EXPONENT_GROUP, FP8_BLOCK};
+use super::config::{Config, QuantLaneConfig, EXPONENT_GROUP, FP8_BLOCK};
 use apxinf_core::{Error, Result};
 use apxinf_mlx::{Array, MlxDType, QuantMode, Stream};
 use std::collections::HashMap;
@@ -28,6 +28,89 @@ pub(crate) struct Linear {
 impl Linear {
     pub fn call(&self, x: &Array) -> Result<Array> {
         x.matmul(&self.weight.transpose(&[1, 0])?)
+    }
+}
+
+/// An affine weight-only quantized projection stored as packed `[out, in_packed]`
+/// U32 weights with `[out, in / group_size]` BF16 scales and biases.
+#[derive(Clone)]
+pub(crate) struct QuantizedLinear {
+    pub weight: Array,
+    pub scales: Array,
+    pub biases: Array,
+    pub group_size: i32,
+    pub bits: i32,
+}
+
+impl QuantizedLinear {
+    pub fn from_bf16(stream: &Stream, weight: &Array, group_size: i32, bits: i32) -> Result<Self> {
+        let [packed, scales, biases] = weight.quantize_mode(group_size, bits, QuantMode::Affine)?;
+        stream.eval(&[packed.clone(), scales.clone(), biases.clone()])?;
+        Ok(Self {
+            weight: packed,
+            scales,
+            biases,
+            group_size,
+            bits,
+        })
+    }
+
+    pub fn call(&self, x: &Array) -> Result<Array> {
+        x.quantized_matmul(
+            &self.weight,
+            &self.scales,
+            &self.biases,
+            true,
+            self.group_size,
+            self.bits,
+        )
+    }
+
+    pub fn nbytes(&self) -> usize {
+        self.weight.numel() * self.weight.dtype().size_in_bytes()
+            + self.scales.numel() * self.scales.dtype().size_in_bytes()
+            + self.biases.numel() * self.biases.dtype().size_in_bytes()
+    }
+}
+
+/// A dense projection holding exclusively either BF16 or affine quantized weights.
+#[derive(Clone)]
+pub(crate) enum DenseLinear {
+    Bf16(Linear),
+    Affine(QuantizedLinear),
+}
+
+impl DenseLinear {
+    pub fn call(&self, x: &Array) -> Result<Array> {
+        match self {
+            Self::Bf16(l) => l.call(x),
+            Self::Affine(q) => q.call(x),
+        }
+    }
+
+    pub fn as_bf16(&self) -> Option<&Linear> {
+        match self {
+            Self::Bf16(l) => Some(l),
+            Self::Affine(_) => None,
+        }
+    }
+
+    pub fn as_affine(&self) -> Option<&QuantizedLinear> {
+        match self {
+            Self::Bf16(_) => None,
+            Self::Affine(q) => Some(q),
+        }
+    }
+
+    pub fn is_quantized(&self) -> bool {
+        matches!(self, Self::Affine(_))
+    }
+
+    pub fn quant_bytes(&self) -> usize {
+        match self {
+            Self::Bf16(_) => 0,
+            Self::Affine(q) => q.nbytes(),
+        }
     }
 }
 
@@ -77,34 +160,65 @@ pub(crate) struct HyperConnection {
     pub inject: Option<Linear>,
 }
 
+/// Gated-delta input projections: either lossless BF16 or a single concatenated
+/// quantized `[qkv, z, b, a]` matrix (superseded BF16 tensors dropped).
+#[derive(Clone)]
+pub(crate) enum GdnInputProj {
+    Bf16 {
+        qkv: Linear,
+        z: Linear,
+        /// Concatenated `[qkv, z]` backing tensor; `qkv` and `z` above are zero-copy slices.
+        qkv_z: Linear,
+        b: Linear,
+        a: Linear,
+    },
+    QuantCat {
+        qkv_zba: QuantizedLinear,
+        conv_dim: usize,
+        value_dim: usize,
+        num_v_heads: usize,
+    },
+}
+
 /// Gated-delta recurrence weights.
 #[derive(Clone)]
 pub(crate) struct GatedDelta {
-    pub qkv: Linear,
-    pub z: Linear,
-    /// Concatenated `[qkv, z]` backing tensor; `qkv` and `z` above are zero-copy slices.
-    pub qkv_z: Linear,
-    pub b: Linear,
-    pub a: Linear,
-    pub out: Linear,
+    pub input: GdnInputProj,
+    pub out: DenseLinear,
     pub conv: DepthwiseConv,
     pub a_log: Array,
     pub dt_bias: Array,
     pub norm: Array,
 }
 
+/// Sparse-attention input projections: either lossless BF16 or a single
+/// concatenated quantized `[q, k, v, index_qk]` matrix (superseded BF16 dropped).
+#[derive(Clone)]
+pub(crate) enum QsaInputProj {
+    Bf16 {
+        q: Linear,
+        k: Linear,
+        v: Linear,
+        index_qk: Linear,
+        /// Concatenated `[q, k, v, index_qk]` backing tensor; the four linears above are zero-copy slices.
+        qkv_idx: Linear,
+    },
+    QuantCat {
+        qkv_idx: QuantizedLinear,
+        q_rows: usize,
+        k_rows: usize,
+        v_rows: usize,
+        idx_rows: usize,
+    },
+}
+
 /// Sparse-attention weights.
 #[derive(Clone)]
 pub(crate) struct SparseAttention {
-    pub q: Linear,
-    pub k: Linear,
-    pub v: Linear,
-    pub o: Linear,
+    pub input: QsaInputProj,
+    pub o: DenseLinear,
     pub q_norm: Array,
     pub k_norm: Array,
-    pub index_qk: Linear,
-    /// Concatenated `[q, k, v, index_qk]` backing tensor; the four linears above are zero-copy slices.
-    pub qkv_idx: Linear,
     pub index_q_norm: Array,
     pub index_k_norm: Array,
 }
@@ -129,26 +243,46 @@ pub(crate) struct PerLayerEmbedding {
     pub conv: DepthwiseConv,
 }
 
+/// Router and shared-expert input projections: either lossless BF16 or an
+/// opt-in quantized shared-expert layout with superseded BF16 dropped.
+#[derive(Clone)]
+pub(crate) enum ExpertInputProj {
+    Bf16 {
+        gate: Linear,
+        shared_gate: Linear,
+        shared_up: Linear,
+        shared_expert_gate: Linear,
+        /// Concatenated `[gate, shared_gate, shared_up, shared_expert_gate]` backing
+        /// tensor; the four individual linears above are zero-copy slices of it.
+        proj_all: Linear,
+    },
+    SplitRouterBf16 {
+        gate: Linear,
+        /// Concatenated `[shared_gate, shared_up, shared_expert_gate]` affine W8.
+        sgu_q: QuantizedLinear,
+        shared_dim: usize,
+    },
+}
+
 #[derive(Clone)]
 pub(crate) struct ExpertBlock {
-    pub gate: Linear,
+    pub input: ExpertInputProj,
+    pub num_experts: usize,
+    pub hidden_size: usize,
+    pub shared_dim: usize,
     pub gate_proj: ExpertProjection,
     pub up_proj: ExpertProjection,
     pub down_proj: ExpertProjection,
-    pub shared_gate: Linear,
-    pub shared_up: Linear,
-    pub shared_down: Linear,
-    pub shared_expert_gate: Linear,
-    /// Concatenated `[gate, shared_gate, shared_up, shared_expert_gate]` backing
-    /// tensor; the four individual linears above are zero-copy slices of it.
-    pub proj_all: Linear,
+    pub shared_down: DenseLinear,
 }
 
+#[derive(Clone)]
 pub(crate) enum Mixer {
     GatedDelta(GatedDelta),
     SparseAttention(SparseAttention),
 }
 
+#[derive(Clone)]
 pub(crate) struct Layer {
     pub attn_hc: HyperConnection,
     pub mlp_hc: HyperConnection,
@@ -157,9 +291,10 @@ pub(crate) struct Layer {
     pub ple: Option<PerLayerEmbedding>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Weights {
     pub embed: Array,
-    pub lm_head: Linear,
+    pub lm_head: DenseLinear,
     pub mixer: HyperConnection,
     pub layers: Vec<Layer>,
 }
@@ -465,11 +600,26 @@ fn stack_experts(
 
 impl Weights {
     pub fn load(stream: &Stream, directory: &Path, config: &Config) -> Result<Self> {
+        Self::load_with_quant(stream, directory, config, &QuantLaneConfig::default())
+    }
+
+    /// Load weights directly into the selected lane (`Default-Lossless` when
+    /// `quant.is_off()`, or opt-in quantized). Superseded BF16 tensors are
+    /// dropped immediately after quantization so both lanes are never resident
+    /// simultaneously; Default-Lossless allocates zero quant buffers.
+    pub fn load_with_quant(
+        stream: &Stream,
+        directory: &Path,
+        config: &Config,
+        quant: &QuantLaneConfig,
+    ) -> Result<Self> {
         let t = &config.text;
         let reader = ShardReader::new(directory)?;
         let hidden = t.hidden_size;
         let hc_hidden = config.hc_hidden();
         let prefix = "model.language_model";
+        let q_proj = quant.quantizes_projections();
+        let q_full = quant.quantizes_full();
 
         // Only tensors the text decode path consumes are read. The vision
         // tower and the multi-token-prediction head stay on disk.
@@ -489,7 +639,21 @@ impl Weights {
         let mut take = Take { map };
 
         let embed = take.bf16(&format!("{prefix}.embed_tokens.weight"), &[t.vocab_size, hidden])?;
-        let lm_head = take.linear("lm_head", t.vocab_size, hidden)?;
+        let lm_head = {
+            let lm_bf16 = take.linear("lm_head", t.vocab_size, hidden)?;
+            if q_full {
+                let q = QuantizedLinear::from_bf16(
+                    stream,
+                    &lm_bf16.weight,
+                    quant.lm_group_size,
+                    quant.lm_bits,
+                )?;
+                drop(lm_bf16);
+                DenseLinear::Affine(q)
+            } else {
+                DenseLinear::Bf16(lm_bf16)
+            }
+        };
 
         let hyper = |take: &mut Take, base: &str, with_inject: bool| -> Result<HyperConnection> {
             Ok(HyperConnection {
@@ -538,22 +702,57 @@ impl Weights {
                     &[idx_rows, hidden],
                 )?;
                 let qkv_idx_w = Array::concat(&[&q_w, &k_w, &v_w, &idx_w], 0)?;
-                stream.eval(std::slice::from_ref(&qkv_idx_w))?;
-                let o1 = q_rows;
-                let o2 = o1 + k_rows;
-                let o3 = o2 + v_rows;
-                let o4 = o3 + idx_rows;
+                drop((q_w, k_w, v_w, idx_w));
+                let o_bf16 = take.linear(&format!("{base}.self_attn.o_proj"), hidden, heads * head_dim)?;
+                let (input, o) = if q_proj {
+                    let q_in = QuantizedLinear::from_bf16(
+                        stream,
+                        &qkv_idx_w,
+                        quant.proj_group_size,
+                        quant.proj_bits,
+                    )?;
+                    drop(qkv_idx_w);
+                    let q_o = QuantizedLinear::from_bf16(
+                        stream,
+                        &o_bf16.weight,
+                        quant.proj_group_size,
+                        quant.proj_bits,
+                    )?;
+                    drop(o_bf16);
+                    (
+                        QsaInputProj::QuantCat {
+                            qkv_idx: q_in,
+                            q_rows,
+                            k_rows,
+                            v_rows,
+                            idx_rows,
+                        },
+                        DenseLinear::Affine(q_o),
+                    )
+                } else {
+                    stream.eval(std::slice::from_ref(&qkv_idx_w))?;
+                    let o1 = q_rows;
+                    let o2 = o1 + k_rows;
+                    let o3 = o2 + v_rows;
+                    let o4 = o3 + idx_rows;
+                    (
+                        QsaInputProj::Bf16 {
+                            // The query projection carries a fused output gate, so it is
+                            // twice the head width.
+                            q: Linear { weight: qkv_idx_w.slice_axis(0, 0, o1)? },
+                            k: Linear { weight: qkv_idx_w.slice_axis(0, o1, o2)? },
+                            v: Linear { weight: qkv_idx_w.slice_axis(0, o2, o3)? },
+                            index_qk: Linear { weight: qkv_idx_w.slice_axis(0, o3, o4)? },
+                            qkv_idx: Linear { weight: qkv_idx_w },
+                        },
+                        DenseLinear::Bf16(o_bf16),
+                    )
+                };
                 Mixer::SparseAttention(SparseAttention {
-                    // The query projection carries a fused output gate, so it is
-                    // twice the head width.
-                    q: Linear { weight: qkv_idx_w.slice_axis(0, 0, o1)? },
-                    k: Linear { weight: qkv_idx_w.slice_axis(0, o1, o2)? },
-                    v: Linear { weight: qkv_idx_w.slice_axis(0, o2, o3)? },
-                    o: take.linear(&format!("{base}.self_attn.o_proj"), hidden, heads * head_dim)?,
+                    input,
+                    o,
                     q_norm: take.norm(&format!("{base}.self_attn.q_norm.weight"), head_dim)?,
                     k_norm: take.norm(&format!("{base}.self_attn.k_norm.weight"), head_dim)?,
-                    index_qk: Linear { weight: qkv_idx_w.slice_axis(0, o3, o4)? },
-                    qkv_idx: Linear { weight: qkv_idx_w },
                     index_q_norm: take.norm(
                         &format!("{base}.self_attn.indexer.q_layernorm.weight"),
                         index_dim,
@@ -566,23 +765,61 @@ impl Weights {
             } else {
                 let qkv_w = take.bf16(&format!("{base}.linear_attn.in_proj_qkv.weight"), &[conv_dim, hidden])?;
                 let z_w = take.bf16(&format!("{base}.linear_attn.in_proj_z.weight"), &[value_dim, hidden])?;
-                let qkv_z_w = Array::concat(&[&qkv_w, &z_w], 0)?;
-                stream.eval(std::slice::from_ref(&qkv_z_w))?;
+                let b_lin = take.linear(
+                    &format!("{base}.linear_attn.in_proj_b"),
+                    t.linear_num_value_heads,
+                    hidden,
+                )?;
+                let a_lin = take.linear(
+                    &format!("{base}.linear_attn.in_proj_a"),
+                    t.linear_num_value_heads,
+                    hidden,
+                )?;
+                let out_bf16 = take.linear(&format!("{base}.linear_attn.out_proj"), hidden, value_dim)?;
+                let (input, out) = if q_proj {
+                    let qkv_zba_w = Array::concat(&[&qkv_w, &z_w, &b_lin.weight, &a_lin.weight], 0)?;
+                    drop((qkv_w, z_w, b_lin, a_lin));
+                    let q_in = QuantizedLinear::from_bf16(
+                        stream,
+                        &qkv_zba_w,
+                        quant.proj_group_size,
+                        quant.proj_bits,
+                    )?;
+                    drop(qkv_zba_w);
+                    let q_out = QuantizedLinear::from_bf16(
+                        stream,
+                        &out_bf16.weight,
+                        quant.proj_group_size,
+                        quant.proj_bits,
+                    )?;
+                    drop(out_bf16);
+                    (
+                        GdnInputProj::QuantCat {
+                            qkv_zba: q_in,
+                            conv_dim,
+                            value_dim,
+                            num_v_heads: t.linear_num_value_heads,
+                        },
+                        DenseLinear::Affine(q_out),
+                    )
+                } else {
+                    let qkv_z_w = Array::concat(&[&qkv_w, &z_w], 0)?;
+                    drop((qkv_w, z_w));
+                    stream.eval(std::slice::from_ref(&qkv_z_w))?;
+                    (
+                        GdnInputProj::Bf16 {
+                            qkv: Linear { weight: qkv_z_w.slice_axis(0, 0, conv_dim)? },
+                            z: Linear { weight: qkv_z_w.slice_axis(0, conv_dim, conv_dim + value_dim)? },
+                            qkv_z: Linear { weight: qkv_z_w },
+                            b: b_lin,
+                            a: a_lin,
+                        },
+                        DenseLinear::Bf16(out_bf16),
+                    )
+                };
                 Mixer::GatedDelta(GatedDelta {
-                    qkv: Linear { weight: qkv_z_w.slice_axis(0, 0, conv_dim)? },
-                    z: Linear { weight: qkv_z_w.slice_axis(0, conv_dim, conv_dim + value_dim)? },
-                    qkv_z: Linear { weight: qkv_z_w },
-                    b: take.linear(
-                        &format!("{base}.linear_attn.in_proj_b"),
-                        t.linear_num_value_heads,
-                        hidden,
-                    )?,
-                    a: take.linear(
-                        &format!("{base}.linear_attn.in_proj_a"),
-                        t.linear_num_value_heads,
-                        hidden,
-                    )?,
-                    out: take.linear(&format!("{base}.linear_attn.out_proj"), hidden, value_dim)?,
+                    input,
+                    out,
                     conv: take.conv(
                         &format!("{base}.linear_attn.conv1d"),
                         conv_dim,
@@ -659,29 +896,67 @@ impl Weights {
             let sg_w = take.bf16(&format!("{mlp}.shared_expert.gate_proj.weight"), &[shared, hidden])?;
             let su_w = take.bf16(&format!("{mlp}.shared_expert.up_proj.weight"), &[shared, hidden])?;
             let seg_w = take.bf16(&format!("{mlp}.shared_expert_gate.weight"), &[1, hidden])?;
-            let w_all = Array::concat(&[&gate_w, &sg_w, &su_w, &seg_w], 0)?;
-            stream.eval(std::slice::from_ref(&w_all))?;
-            let s1 = t.num_experts;
-            let s2 = s1 + shared;
-            let s3 = s2 + shared;
+            let sdown_bf16 = take.linear(&format!("{mlp}.shared_expert.down_proj"), hidden, shared)?;
+            let (exp_input, shared_down) = if q_full {
+                let sgu_w = Array::concat(&[&sg_w, &su_w, &seg_w], 0)?;
+                drop((sg_w, su_w, seg_w));
+                let sgu_q = QuantizedLinear::from_bf16(
+                    stream,
+                    &sgu_w,
+                    quant.shared_group_size,
+                    8,
+                )?;
+                drop(sgu_w);
+                let sdown_q = QuantizedLinear::from_bf16(
+                    stream,
+                    &sdown_bf16.weight,
+                    quant.shared_group_size,
+                    8,
+                )?;
+                drop(sdown_bf16);
+                (
+                    ExpertInputProj::SplitRouterBf16 {
+                        gate: Linear { weight: gate_w },
+                        sgu_q,
+                        shared_dim: shared,
+                    },
+                    DenseLinear::Affine(sdown_q),
+                )
+            } else {
+                let w_all = Array::concat(&[&gate_w, &sg_w, &su_w, &seg_w], 0)?;
+                drop((gate_w, sg_w, su_w, seg_w));
+                stream.eval(std::slice::from_ref(&w_all))?;
+                let s1 = t.num_experts;
+                let s2 = s1 + shared;
+                let s3 = s2 + shared;
+                (
+                    ExpertInputProj::Bf16 {
+                        gate: Linear {
+                            weight: w_all.slice_axis(0, 0, s1)?,
+                        },
+                        shared_gate: Linear {
+                            weight: w_all.slice_axis(0, s1, s2)?,
+                        },
+                        shared_up: Linear {
+                            weight: w_all.slice_axis(0, s2, s3)?,
+                        },
+                        shared_expert_gate: Linear {
+                            weight: w_all.slice_axis(0, s3, s3 + 1)?,
+                        },
+                        proj_all: Linear { weight: w_all },
+                    },
+                    DenseLinear::Bf16(sdown_bf16),
+                )
+            };
             let experts = ExpertBlock {
-                gate: Linear {
-                    weight: w_all.slice_axis(0, 0, s1)?,
-                },
+                input: exp_input,
+                num_experts: t.num_experts,
+                hidden_size: hidden,
+                shared_dim: shared,
                 gate_proj,
                 up_proj,
                 down_proj,
-                shared_gate: Linear {
-                    weight: w_all.slice_axis(0, s1, s2)?,
-                },
-                shared_up: Linear {
-                    weight: w_all.slice_axis(0, s2, s3)?,
-                },
-                shared_down: take.linear(&format!("{mlp}.shared_expert.down_proj"), hidden, shared)?,
-                shared_expert_gate: Linear {
-                    weight: w_all.slice_axis(0, s3, s3 + 1)?,
-                },
-                proj_all: Linear { weight: w_all },
+                shared_down,
             };
 
             layers.push(Layer {
@@ -710,6 +985,253 @@ impl Weights {
             mixer,
             layers,
         })
+    }
+
+    /// Build a quantized view over an already-loaded BF16 `Weights`, sharing
+    /// `embed`, MXFP8 routed experts, host `Arc` PLE shards, and norms while
+    /// replacing only the selected lane's dense weights with quantized buffers.
+    pub fn quantize_from_bf16(
+        &self,
+        stream: &Stream,
+        config: &Config,
+        quant: &QuantLaneConfig,
+    ) -> Result<Self> {
+        if quant.is_off() {
+            return Ok(self.clone());
+        }
+        let t = &config.text;
+        let q_proj = quant.quantizes_projections();
+        let q_full = quant.quantizes_full();
+        let lm_head = if q_full {
+            let bf16 = self
+                .lm_head
+                .as_bf16()
+                .ok_or_else(|| Error::Contract("quantize_from_bf16 expects BF16 lm_head"))?;
+            DenseLinear::Affine(QuantizedLinear::from_bf16(
+                stream,
+                &bf16.weight,
+                quant.lm_group_size,
+                quant.lm_bits,
+            )?)
+        } else {
+            self.lm_head.clone()
+        };
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for layer in &self.layers {
+            let mixer = match &layer.mixer {
+                Mixer::GatedDelta(g) => {
+                    let (input, out) = if q_proj {
+                        let GdnInputProj::Bf16 { qkv_z, b, a, .. } = &g.input else {
+                            return Err(Error::Contract("quantize_from_bf16 expects BF16 GDN"));
+                        };
+                        let qkv_zba_w = Array::concat(&[&qkv_z.weight, &b.weight, &a.weight], 0)?;
+                        let q_in = QuantizedLinear::from_bf16(
+                            stream,
+                            &qkv_zba_w,
+                            quant.proj_group_size,
+                            quant.proj_bits,
+                        )?;
+                        drop(qkv_zba_w);
+                        let out_bf16 = g
+                            .out
+                            .as_bf16()
+                            .ok_or_else(|| Error::Contract("quantize_from_bf16 expects BF16 GDN out"))?;
+                        let q_out = QuantizedLinear::from_bf16(
+                            stream,
+                            &out_bf16.weight,
+                            quant.proj_group_size,
+                            quant.proj_bits,
+                        )?;
+                        (
+                            GdnInputProj::QuantCat {
+                                qkv_zba: q_in,
+                                conv_dim: config.conv_dim(),
+                                value_dim: config.value_dim(),
+                                num_v_heads: t.linear_num_value_heads,
+                            },
+                            DenseLinear::Affine(q_out),
+                        )
+                    } else {
+                        (g.input.clone(), g.out.clone())
+                    };
+                    Mixer::GatedDelta(GatedDelta {
+                        input,
+                        out,
+                        conv: g.conv.clone(),
+                        a_log: g.a_log.clone(),
+                        dt_bias: g.dt_bias.clone(),
+                        norm: g.norm.clone(),
+                    })
+                }
+                Mixer::SparseAttention(a) => {
+                    let (input, o) = if q_proj {
+                        let QsaInputProj::Bf16 {
+                            q,
+                            k,
+                            v,
+                            index_qk,
+                            qkv_idx,
+                        } = &a.input
+                        else {
+                            return Err(Error::Contract("quantize_from_bf16 expects BF16 QSA"));
+                        };
+                        let q_in = QuantizedLinear::from_bf16(
+                            stream,
+                            &qkv_idx.weight,
+                            quant.proj_group_size,
+                            quant.proj_bits,
+                        )?;
+                        let o_bf16 = a
+                            .o
+                            .as_bf16()
+                            .ok_or_else(|| Error::Contract("quantize_from_bf16 expects BF16 QSA o"))?;
+                        let q_o = QuantizedLinear::from_bf16(
+                            stream,
+                            &o_bf16.weight,
+                            quant.proj_group_size,
+                            quant.proj_bits,
+                        )?;
+                        (
+                            QsaInputProj::QuantCat {
+                                qkv_idx: q_in,
+                                q_rows: q.weight.shape()[0],
+                                k_rows: k.weight.shape()[0],
+                                v_rows: v.weight.shape()[0],
+                                idx_rows: index_qk.weight.shape()[0],
+                            },
+                            DenseLinear::Affine(q_o),
+                        )
+                    } else {
+                        (a.input.clone(), a.o.clone())
+                    };
+                    Mixer::SparseAttention(SparseAttention {
+                        input,
+                        o,
+                        q_norm: a.q_norm.clone(),
+                        k_norm: a.k_norm.clone(),
+                        index_q_norm: a.index_q_norm.clone(),
+                        index_k_norm: a.index_k_norm.clone(),
+                    })
+                }
+            };
+
+            let experts = if q_full {
+                let ExpertInputProj::Bf16 {
+                    gate,
+                    shared_gate,
+                    shared_up,
+                    shared_expert_gate,
+                    ..
+                } = &layer.experts.input
+                else {
+                    return Err(Error::Contract("quantize_from_bf16 expects BF16 experts"));
+                };
+                let sgu_w = Array::concat(
+                    &[&shared_gate.weight, &shared_up.weight, &shared_expert_gate.weight],
+                    0,
+                )?;
+                let sgu_q = QuantizedLinear::from_bf16(
+                    stream,
+                    &sgu_w,
+                    quant.shared_group_size,
+                    8,
+                )?;
+                drop(sgu_w);
+                let sdown_bf16 = layer
+                    .experts
+                    .shared_down
+                    .as_bf16()
+                    .ok_or_else(|| Error::Contract("quantize_from_bf16 expects BF16 shared_down"))?;
+                let sdown_q = QuantizedLinear::from_bf16(
+                    stream,
+                    &sdown_bf16.weight,
+                    quant.shared_group_size,
+                    8,
+                )?;
+                ExpertBlock {
+                    input: ExpertInputProj::SplitRouterBf16 {
+                        gate: gate.clone(),
+                        sgu_q,
+                        shared_dim: layer.experts.shared_dim,
+                    },
+                    num_experts: layer.experts.num_experts,
+                    hidden_size: layer.experts.hidden_size,
+                    shared_dim: layer.experts.shared_dim,
+                    gate_proj: layer.experts.gate_proj.clone(),
+                    up_proj: layer.experts.up_proj.clone(),
+                    down_proj: layer.experts.down_proj.clone(),
+                    shared_down: DenseLinear::Affine(sdown_q),
+                }
+            } else {
+                layer.experts.clone()
+            };
+
+            layers.push(Layer {
+                attn_hc: layer.attn_hc.clone(),
+                mlp_hc: layer.mlp_hc.clone(),
+                mixer,
+                experts,
+                ple: layer.ple.clone(),
+            });
+        }
+        Ok(Self {
+            embed: self.embed.clone(),
+            lm_head,
+            mixer: self.mixer.clone(),
+            layers,
+        })
+    }
+
+    /// Count resident opt-in quantized projection tensors (must be 0 on Default-Lossless).
+    pub fn quant_buffer_count(&self) -> usize {
+        let mut n = usize::from(self.lm_head.is_quantized());
+        for layer in &self.layers {
+            match &layer.mixer {
+                Mixer::GatedDelta(g) => {
+                    if matches!(g.input, GdnInputProj::QuantCat { .. }) {
+                        n += 1;
+                    }
+                    n += usize::from(g.out.is_quantized());
+                }
+                Mixer::SparseAttention(a) => {
+                    if matches!(a.input, QsaInputProj::QuantCat { .. }) {
+                        n += 1;
+                    }
+                    n += usize::from(a.o.is_quantized());
+                }
+            }
+            if !matches!(layer.experts.input, ExpertInputProj::Bf16 { .. }) {
+                n += 1;
+            }
+            n += usize::from(layer.experts.shared_down.is_quantized());
+        }
+        n
+    }
+
+    /// Total resident bytes held by opt-in quantized dense buffers (0 on Default-Lossless).
+    pub fn quant_bytes(&self) -> usize {
+        let mut bytes = self.lm_head.quant_bytes();
+        for layer in &self.layers {
+            match &layer.mixer {
+                Mixer::GatedDelta(g) => {
+                    if let GdnInputProj::QuantCat { qkv_zba, .. } = &g.input {
+                        bytes += qkv_zba.nbytes();
+                    }
+                    bytes += g.out.quant_bytes();
+                }
+                Mixer::SparseAttention(a) => {
+                    if let QsaInputProj::QuantCat { qkv_idx, .. } = &a.input {
+                        bytes += qkv_idx.nbytes();
+                    }
+                    bytes += a.o.quant_bytes();
+                }
+            }
+            if let ExpertInputProj::SplitRouterBf16 { sgu_q, .. } = &layer.experts.input {
+                bytes += sgu_q.nbytes();
+            }
+            bytes += layer.experts.shared_down.quant_bytes();
+        }
+        bytes
     }
 }
 

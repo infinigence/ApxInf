@@ -236,6 +236,7 @@ pub struct FusedMoeDecode {
     router_topk: MetalKernel,
     gate_up_swiglu: MetalKernel,
     down_shared_combine: MetalKernel,
+    down_shared_w8_combine: MetalKernel,
 }
 
 impl FusedMoeDecode {
@@ -264,10 +265,22 @@ impl FusedMoeDecode {
             include_str!("../native/mxfp8_down_shared_combine.metal"),
             MXFP8_MOE_HEADER,
         )?;
+        let down_shared_w8_combine = MetalKernel::new(
+            stream,
+            "apxinf_mxfp8_down_shared_w8_combine",
+            &[
+                "x_act", "w", "scales", "rhs", "scores", "sgu_buf", "gate_buf", "w_sq", "w_ss",
+                "w_sb",
+            ],
+            &["out"],
+            include_str!("../native/mxfp8_down_shared_w8_combine.metal"),
+            MXFP8_MOE_HEADER,
+        )?;
         Ok(Rc::new(Self {
             router_topk,
             gate_up_swiglu,
             down_shared_combine,
+            down_shared_w8_combine,
         }))
     }
 
@@ -441,6 +454,99 @@ impl FusedMoeDecode {
                     ("RPS", TemplateArg::Int(rps as i32)),
                     ("S1", TemplateArg::Int(s1 as i32)),
                     ("S2", TemplateArg::Int(s2 as i32)),
+                ],
+            )?
+        };
+        Ok(out.into_iter().next().unwrap())
+    }
+
+    /// Fused MXFP8 routed down_proj + shared SwiGLU + affine W8 shared down_proj +
+    /// left-to-right BF16 weighted combine + gated shared residual (`rps2`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn down_shared_w8_combine(
+        &self,
+        x_act: &Array,
+        w_down: &Array,
+        s_down: &Array,
+        rhs: &Array,
+        scores: &Array,
+        sgu_buf: &Array,
+        gate_buf: &Array,
+        w_sq: &Array,
+        w_ss: &Array,
+        w_sb: &Array,
+        ni: usize,
+        ks: usize,
+        gs: usize,
+        n_out: usize,
+        sg_off: usize,
+        su_off: usize,
+        gate_off: usize,
+    ) -> Result<Array> {
+        let top_k = rhs.shape().last().copied().unwrap_or(0);
+        let rps = 2usize;
+        if x_act.shape() != [1, 1, top_k, 1, ni]
+            || x_act.dtype() != MlxDType::BF16
+            || w_down.dtype() != MlxDType::U32
+            || s_down.dtype() != MlxDType::U8
+            || rhs.dtype() != MlxDType::U32
+            || scores.shape() != [1, 1, top_k]
+            || scores.dtype() != MlxDType::BF16
+            || sgu_buf.dtype() != MlxDType::BF16
+            || sgu_buf.numel() < (sg_off + ks).max(su_off + ks)
+            || gate_buf.dtype() != MlxDType::BF16
+            || gate_buf.numel() <= gate_off
+            || (gs != 32 && gs != 64 && gs != 128)
+            || ks % gs != 0
+            || w_sq.shape() != [n_out, ks / 4]
+            || w_sq.dtype() != MlxDType::U32
+            || w_ss.shape() != [n_out, ks / gs]
+            || w_ss.dtype() != MlxDType::BF16
+            || w_sb.shape() != [n_out, ks / gs]
+            || w_sb.dtype() != MlxDType::BF16
+            || (top_k != 8 && top_k != 10)
+            || ni % 256 != 0
+            || ks % 128 != 0
+            || n_out % rps != 0
+        {
+            return Err(Error::Contract(
+                "down_shared_w8_combine operands violate MXFP8+W8 combine geometry",
+            ));
+        }
+        let npart = top_k + 1;
+        let n_y_tgs = n_out / rps;
+        // SAFETY: `TOPK` simdgroups read `w_down`/`s_down` for valid expert ids
+        // in `rhs` (parent arrays retained alive by caller); simdgroup `TOPK`
+        // reads `sgu_buf[SG_OFF..+KS]`, `sgu_buf[SU_OFF..+KS]`, and affine W8
+        // `(w_sq, w_ss, w_sb)` rows `out_row..+RPS`; lane `0..RPS` of simdgroup 0
+        // reads `gate_buf[GATE_OFF]` and writes `out[out_row..+RPS]`.
+        let out = unsafe {
+            self.down_shared_w8_combine.call(
+                &[
+                    x_act.clone(),
+                    w_down.clone(),
+                    s_down.clone(),
+                    rhs.clone(),
+                    scores.clone(),
+                    sgu_buf.clone(),
+                    gate_buf.clone(),
+                    w_sq.clone(),
+                    w_ss.clone(),
+                    w_sb.clone(),
+                ],
+                &[(&[1, 1, n_out], MlxDType::BF16)],
+                [32, n_y_tgs * npart, 1],
+                [32, npart, 1],
+                &[
+                    ("K", TemplateArg::Int(ni as i32)),
+                    ("KS", TemplateArg::Int(ks as i32)),
+                    ("GS", TemplateArg::Int(gs as i32)),
+                    ("N", TemplateArg::Int(n_out as i32)),
+                    ("TOPK", TemplateArg::Int(top_k as i32)),
+                    ("RPS", TemplateArg::Int(rps as i32)),
+                    ("SG_OFF", TemplateArg::Int(sg_off as i32)),
+                    ("SU_OFF", TemplateArg::Int(su_off as i32)),
+                    ("GATE_OFF", TemplateArg::Int(gate_off as i32)),
                 ],
             )?
         };

@@ -350,6 +350,118 @@ impl Config {
     }
 }
 
+/// Opt-in dense-weight quantization lane selector (`QWEN4_DENSE_QUANT`).
+///
+/// Default is strictly `Off`: zero quantized dense buffers are materialized and
+/// the default path remains bit-identical to the lossless BF16 reference.
+/// Boolean-style values (`"1"`, `"true"`) are rejected rather than coerced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DenseQuantMode {
+    #[default]
+    Off,
+    W8,
+    W8Full,
+}
+
+/// Complete opt-in quantization lane configuration (default OFF).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuantLaneConfig {
+    pub dense_mode: DenseQuantMode,
+    pub variant: String,
+    pub proj_bits: i32,
+    pub proj_group_size: i32,
+    pub lm_bits: i32,
+    pub lm_group_size: i32,
+    pub shared_group_size: i32,
+}
+
+impl Default for QuantLaneConfig {
+    fn default() -> Self {
+        Self {
+            dense_mode: DenseQuantMode::Off,
+            variant: "off".to_string(),
+            proj_bits: 8,
+            proj_group_size: 128,
+            lm_bits: 8,
+            lm_group_size: 128,
+            shared_group_size: 128,
+        }
+    }
+}
+
+impl QuantLaneConfig {
+    pub fn is_off(&self) -> bool {
+        self.dense_mode == DenseQuantMode::Off
+    }
+
+    pub fn quantizes_projections(&self) -> bool {
+        self.dense_mode != DenseQuantMode::Off
+    }
+
+    pub fn quantizes_full(&self) -> bool {
+        matches!(self.dense_mode, DenseQuantMode::W8Full)
+    }
+
+    pub fn w8_full() -> Self {
+        Self {
+            dense_mode: DenseQuantMode::W8Full,
+            variant: "cat_g128".to_string(),
+            proj_bits: 8,
+            proj_group_size: 128,
+            lm_bits: 8,
+            lm_group_size: 128,
+            shared_group_size: 128,
+        }
+    }
+
+    pub fn parse(dense_raw: Option<&str>, variant_raw: Option<&str>) -> Result<Self> {
+        let mode_str = dense_raw.unwrap_or("").trim().to_ascii_lowercase();
+        let dense_mode = match mode_str.as_str() {
+            "" | "0" | "false" | "no" | "off" => DenseQuantMode::Off,
+            "w8" => DenseQuantMode::W8,
+            "w8_full" => DenseQuantMode::W8Full,
+            other => {
+                return Err(Error::Other(format!(
+                    "unsupported QWEN4_DENSE_QUANT={other:?}; expected 'off', 'w8', or 'w8_full'"
+                )));
+            }
+        };
+        if dense_mode == DenseQuantMode::Off {
+            return Ok(Self::default());
+        }
+        let variant = match variant_raw.map(str::trim) {
+            Some(v) if !v.is_empty() => v.to_string(),
+            _ => "cat_g128".to_string(),
+        };
+        let (proj_gs, lm_gs) = match variant.as_str() {
+            "cat_g128" => (128, 128),
+            "cat_g128_lm64" => (128, 64),
+            "cat_g64" => (64, 64),
+            "cat_g32" => (32, 32),
+            other => {
+                return Err(Error::Other(format!(
+                    "unsupported QWEN4_DENSE_QUANT_VARIANT={other:?}; expected 'cat_g128', 'cat_g128_lm64', 'cat_g64', or 'cat_g32'"
+                )));
+            }
+        };
+        Ok(Self {
+            dense_mode,
+            variant,
+            proj_bits: 8,
+            proj_group_size: proj_gs,
+            lm_bits: 8,
+            lm_group_size: lm_gs,
+            shared_group_size: 128,
+        })
+    }
+
+    pub fn from_env() -> Result<Self> {
+        let dense = std::env::var("QWEN4_DENSE_QUANT").ok();
+        let variant = std::env::var("QWEN4_DENSE_QUANT_VARIANT").ok();
+        Self::parse(dense.as_deref(), variant.as_deref())
+    }
+}
+
 fn parses_and_derives_geometry() -> bool {
         let Ok(c) = Config::from_json(&minimal()) else { return false; };
         !c.is_attention(0)
@@ -393,6 +505,26 @@ fn rejects_layer_types_length_mismatch() -> bool {
 fn rejects_non_silu_activation() -> bool {
         let json = minimal().replace("\"rms_norm_eps\": 1e-6,", "\"rms_norm_eps\": 1e-6, \"hidden_act\": \"gelu\",");
         Config::from_json(&json).is_err()
+}
+
+fn quant_lane_defaults_off_and_rejects_boolean() -> bool {
+    let Ok(off) = QuantLaneConfig::parse(None, None) else { return false; };
+    if !off.is_off() || off.quantizes_projections() || off.quantizes_full() {
+        return false;
+    }
+    if QuantLaneConfig::parse(Some("1"), None).is_ok() {
+        return false;
+    }
+    if QuantLaneConfig::parse(Some("true"), None).is_ok() {
+        return false;
+    }
+    let Ok(w8f) = QuantLaneConfig::parse(Some("w8_full"), None) else { return false; };
+    w8f.dense_mode == DenseQuantMode::W8Full
+        && w8f.proj_bits == 8
+        && w8f.proj_group_size == 128
+        && w8f.lm_bits == 8
+        && w8f.lm_group_size == 128
+        && w8f.shared_group_size == 128
 }
 
 fn minimal() -> String {
@@ -478,5 +610,6 @@ pub fn run_tests(passed: &mut usize, failed: &mut usize) {
     check("rejects_unsupported_block_size", rejects_unsupported_block_size());
     check("rejects_layer_types_mismatch", rejects_layer_types_length_mismatch());
     check("rejects_non_silu", rejects_non_silu_activation());
+    check("quant_lane_defaults_off_and_rejects_boolean", quant_lane_defaults_off_and_rejects_boolean());
 }
 

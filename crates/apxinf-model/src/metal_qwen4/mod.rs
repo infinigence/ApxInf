@@ -6,7 +6,7 @@ pub mod config;
 mod model;
 mod weights;
 
-pub use config::Config;
+pub use config::{Config, DenseQuantMode, QuantLaneConfig};
 pub use model::Qwen4Model;
 
 use crate::auto::{LoadOptions, LoadedModel};

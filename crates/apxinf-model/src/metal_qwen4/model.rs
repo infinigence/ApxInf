@@ -15,10 +15,10 @@
 //! states, the per-layer-embedding history, and the attention key/value buffers
 //! are released when the request ends; nothing is retained across requests.
 
-use super::config::Config;
+use super::config::{Config, QuantLaneConfig};
 use super::weights::{
-    ExpertBlock, GatedDelta, HyperConnection, Linear, Mixer, PerLayerEmbedding, SparseAttention,
-    Weights,
+    DenseLinear, ExpertBlock, ExpertInputProj, GatedDelta, GdnInputProj, HyperConnection, Linear,
+    Mixer, PerLayerEmbedding, QsaInputProj, SparseAttention, Weights,
 };
 use apxinf_core::{Error, Result};
 use apxinf_mlx::fusions::{
@@ -320,21 +320,23 @@ impl ExpertRead {
         normalize: bool,
     ) -> Result<Self> {
         let block = Rc::new(block.clone());
-        let ne = block.gate.weight.shape()[0];
-        let k = block.gate.weight.shape()[1];
+        let ne = block.num_experts;
+        let k = block.hidden_size;
         let ni = block.gate_proj.weight.shape()[1];
-        let ks = block.shared_gate.weight.shape()[0];
-        let can_fuse = normalize
+        let ks = block.shared_dim;
+        let base_geom = normalize
             && (top_k == 8 || top_k == 10)
             && ne % 128 == 0
             && ne <= 4096
             && k % 256 == 0
             && ni % 256 == 0
-            && ks % 128 == 0
-            && block.proj_all.weight.shape() == [ne + 2 * ks + 1, k]
-            && block.proj_all.weight.dtype() == MlxDType::BF16
-            && block.shared_down.weight.shape() == [k, ks]
-            && block.shared_down.weight.dtype() == MlxDType::BF16;
+            && ks % 128 == 0;
+        let can_fuse_bf16 = base_geom
+            && matches!(&block.input, ExpertInputProj::Bf16 { proj_all, .. } if proj_all.weight.shape() == [ne + 2 * ks + 1, k] && proj_all.weight.dtype() == MlxDType::BF16)
+            && matches!(&block.shared_down, DenseLinear::Bf16(l) if l.weight.shape() == [k, ks] && l.weight.dtype() == MlxDType::BF16);
+        let can_fuse_w8 = base_geom
+            && matches!(&block.input, ExpertInputProj::SplitRouterBf16 { gate, sgu_q, .. } if gate.weight.shape() == [ne, k] && gate.weight.dtype() == MlxDType::BF16 && sgu_q.bits == 8)
+            && matches!(&block.shared_down, DenseLinear::Affine(q) if q.bits == 8 && (q.group_size == 32 || q.group_size == 64 || q.group_size == 128) && ks % (q.group_size as usize) == 0);
 
         let gate_wv = block.gate_proj.weight.offset0_first_slice()?;
         let gate_sv = block.gate_proj.scales.offset0_first_slice()?;
@@ -348,37 +350,84 @@ impl ExpertRead {
             if a.len() != 1 {
                 return Err(Error::Other("expert read takes one stream".into()));
             }
-            if can_fuse && a[0].dtype() == MlxDType::BF16 && a[0].shape() == [1, 1, k] {
-                let proj = captured.proj_all.call(&a[0])?;
-                let logits = proj.slice_axis(2, 0, ne)?;
-                let gate_in = proj.slice_axis(2, ne + 2 * ks, ne + 2 * ks + 1)?;
-                let (indices, scores) = fused.router_softmax_topk(&logits, top_k)?;
-                let x_act = fused.gather_gate_up_swiglu(
-                    &a[0],
-                    &gate_wv,
-                    &gate_sv,
-                    &up_wv,
-                    &up_sv,
-                    &indices,
-                    k,
-                    ni,
-                )?;
-                let out = fused.down_shared_combine(
-                    &x_act,
-                    &down_wv,
-                    &down_sv,
-                    &indices,
-                    &scores,
-                    &proj,
-                    &gate_in,
-                    &captured.shared_down.weight,
-                    ni,
-                    ks,
-                    k,
-                    ne,
-                    ne + ks,
-                )?;
-                return Ok(vec![out]);
+            if can_fuse_bf16 && a[0].dtype() == MlxDType::BF16 && a[0].shape() == [1, 1, k] {
+                if let (
+                    ExpertInputProj::Bf16 { proj_all, .. },
+                    DenseLinear::Bf16(shared_down),
+                ) = (&captured.input, &captured.shared_down)
+                {
+                    let proj = proj_all.call(&a[0])?;
+                    let logits = proj.slice_axis(2, 0, ne)?;
+                    let gate_in = proj.slice_axis(2, ne + 2 * ks, ne + 2 * ks + 1)?;
+                    let (indices, scores) = fused.router_softmax_topk(&logits, top_k)?;
+                    let x_act = fused.gather_gate_up_swiglu(
+                        &a[0],
+                        &gate_wv,
+                        &gate_sv,
+                        &up_wv,
+                        &up_sv,
+                        &indices,
+                        k,
+                        ni,
+                    )?;
+                    let out = fused.down_shared_combine(
+                        &x_act,
+                        &down_wv,
+                        &down_sv,
+                        &indices,
+                        &scores,
+                        &proj,
+                        &gate_in,
+                        &shared_down.weight,
+                        ni,
+                        ks,
+                        k,
+                        ne,
+                        ne + ks,
+                    )?;
+                    return Ok(vec![out]);
+                }
+            }
+            if can_fuse_w8 && a[0].dtype() == MlxDType::BF16 && a[0].shape() == [1, 1, k] {
+                if let (
+                    ExpertInputProj::SplitRouterBf16 { gate, sgu_q, .. },
+                    DenseLinear::Affine(sdown_q),
+                ) = (&captured.input, &captured.shared_down)
+                {
+                    let logits = gate.call(&a[0])?;
+                    let sgu_proj = sgu_q.call(&a[0])?;
+                    let (indices, scores) = fused.router_softmax_topk(&logits, top_k)?;
+                    let x_act = fused.gather_gate_up_swiglu(
+                        &a[0],
+                        &gate_wv,
+                        &gate_sv,
+                        &up_wv,
+                        &up_sv,
+                        &indices,
+                        k,
+                        ni,
+                    )?;
+                    let out = fused.down_shared_w8_combine(
+                        &x_act,
+                        &down_wv,
+                        &down_sv,
+                        &indices,
+                        &scores,
+                        &sgu_proj,
+                        &sgu_proj,
+                        &sdown_q.weight,
+                        &sdown_q.scales,
+                        &sdown_q.biases,
+                        ni,
+                        ks,
+                        sdown_q.group_size as usize,
+                        k,
+                        0,
+                        ks,
+                        2 * ks,
+                    )?;
+                    return Ok(vec![out]);
+                }
             }
             Ok(vec![expert_block(&captured, &a[0], top_k, normalize)?])
         })?;
@@ -441,13 +490,50 @@ fn gated_compiled(
                 && a[0].dtype() == MlxDType::BF16
                 && a[1].dtype() == MlxDType::BF16
                 && a[2].dtype() == MlxDType::F32
-                && weights.qkv_z.weight.shape()[0] == conv_dim + value_dim
             {
-                let qkv_z = weights.qkv_z.call(&a[0])?;
-                let qkv = qkv_z.slice_axis(2, 0, conv_dim)?;
-                let z = qkv_z.slice_axis(2, conv_dim, conv_dim + value_dim)?;
-                let b = weights.b.call(&a[0])?;
-                let a_in = weights.a.call(&a[0])?;
+                let (qkv, z, b, a_in) = match &weights.input {
+                    GdnInputProj::Bf16 { qkv_z, b, a: a_w, .. }
+                        if qkv_z.weight.shape()[0] == conv_dim + value_dim =>
+                    {
+                        let qkv_z_out = qkv_z.call(&a[0])?;
+                        (
+                            qkv_z_out.slice_axis(2, 0, conv_dim)?,
+                            qkv_z_out.slice_axis(2, conv_dim, conv_dim + value_dim)?,
+                            b.call(&a[0])?,
+                            a_w.call(&a[0])?,
+                        )
+                    }
+                    GdnInputProj::QuantCat {
+                        qkv_zba,
+                        conv_dim: c_dim,
+                        value_dim: v_dim,
+                        num_v_heads: nvh,
+                    } if *c_dim == conv_dim && *v_dim == value_dim && *nvh == hv => {
+                        let all = qkv_zba.call(&a[0])?;
+                        let s1 = conv_dim;
+                        let s2 = s1 + value_dim;
+                        let s3 = s2 + hv;
+                        (
+                            all.slice_axis(2, 0, s1)?,
+                            all.slice_axis(2, s1, s2)?,
+                            all.slice_axis(2, s2, s3)?,
+                            all.slice_axis(2, s3, s3 + hv)?,
+                        )
+                    }
+                    _ => {
+                        let (out, conv, recurrent) = gated_delta(
+                            &weights,
+                            &recurrence,
+                            &depthwise,
+                            &a[0],
+                            tokens,
+                            &a[1],
+                            &a[2],
+                            &config,
+                        )?;
+                        return Ok(vec![out, conv, recurrent]);
+                    }
+                };
                 let (next_conv, next_recurrent, gated) = fused.call(
                     &qkv,
                     &z,
@@ -569,10 +655,31 @@ fn gated_delta(
     let key_dim = config.key_dim();
     let conv_dim = config.conv_dim();
 
-    let qkv = weights.qkv.call(x)?;
-    let z = reshape_at("gdn z", &weights.z.call(x)?, &[1, tokens, hv, dv])?;
-    let b = weights.b.call(x)?;
-    let a = weights.a.call(x)?;
+    let (qkv, z, b, a) = match &weights.input {
+        GdnInputProj::Bf16 { qkv, z, b, a, .. } => (
+            qkv.call(x)?,
+            reshape_at("gdn z", &z.call(x)?, &[1, tokens, hv, dv])?,
+            b.call(x)?,
+            a.call(x)?,
+        ),
+        GdnInputProj::QuantCat {
+            qkv_zba,
+            conv_dim: c_dim,
+            value_dim: v_dim,
+            num_v_heads: nvh,
+        } => {
+            let all = qkv_zba.call(x)?;
+            let s1 = *c_dim;
+            let s2 = s1 + *v_dim;
+            let s3 = s2 + *nvh;
+            (
+                all.slice_axis(2, 0, s1)?,
+                reshape_at("gdn z", &all.slice_axis(2, s1, s2)?, &[1, tokens, hv, dv])?,
+                all.slice_axis(2, s2, s3)?,
+                all.slice_axis(2, s3, s3 + *nvh)?,
+            )
+        }
+    };
 
     // Depthwise causal convolution over the trailing `kernel - 1` rows plus
     // this step's projection.
@@ -642,7 +749,10 @@ fn expert_block(
     top_k: usize,
     normalize: bool,
 ) -> Result<Array> {
-    let gates = block.gate.call(x)?;
+    let gates = match &block.input {
+        ExpertInputProj::Bf16 { gate, .. } => gate.call(x)?,
+        ExpertInputProj::SplitRouterBf16 { gate, .. } => gate.call(x)?,
+    };
     // The reference softmaxes the router logits in FP32.
     let probs = gates.softmax_with(-1, true)?;
     let rank = probs.shape().len();
@@ -722,8 +832,33 @@ fn expert_block(
     };
     let routed = reshape_at("moe routed", &combined, &[1, rows, width])?;
 
-    let shared = block.shared_down.call(&silu(&block.shared_gate.call(x)?)?.mul(&block.shared_up.call(x)?)?)?;
-    let shared_scale = block.shared_expert_gate.call(x)?.sigmoid()?;
+    let (shared_gate_out, shared_up_out, shared_scale_in) = match &block.input {
+        ExpertInputProj::Bf16 {
+            shared_gate,
+            shared_up,
+            shared_expert_gate,
+            ..
+        } => (
+            shared_gate.call(x)?,
+            shared_up.call(x)?,
+            shared_expert_gate.call(x)?,
+        ),
+        ExpertInputProj::SplitRouterBf16 {
+            sgu_q, shared_dim, ..
+        } => {
+            let sgu = sgu_q.call(x)?;
+            let ks = *shared_dim;
+            (
+                sgu.slice_axis(2, 0, ks)?,
+                sgu.slice_axis(2, ks, 2 * ks)?,
+                sgu.slice_axis(2, 2 * ks, 2 * ks + 1)?,
+            )
+        }
+    };
+    let shared = block
+        .shared_down
+        .call(&silu(&shared_gate_out)?.mul(&shared_up_out)?)?;
+    let shared_scale = shared_scale_in.sigmoid()?;
     routed.add(&shared.mul(&shared_scale)?)
 }
 
@@ -781,7 +916,17 @@ fn ngram_indices_host(
 
 impl Qwen4Model {
     pub fn load(stream: Stream, directory: &Path, config: Config) -> Result<Self> {
-        let weights = Weights::load(&stream, directory, &config)?;
+        let quant = QuantLaneConfig::from_env()?;
+        Self::load_with_quant(stream, directory, config, &quant)
+    }
+
+    pub fn load_with_quant(
+        stream: Stream,
+        directory: &Path,
+        config: Config,
+        quant: &QuantLaneConfig,
+    ) -> Result<Self> {
+        let weights = Weights::load_with_quant(&stream, directory, &config, quant)?;
         Self::from_parts(stream, config, weights)
     }
 
@@ -830,13 +975,15 @@ impl Qwen4Model {
             config.text.head_dim,
         )?;
         let qsa_scores = QsaIndexerScores::new(&stream)?;
-        let lm_head_screen = if weights.lm_head.weight.dtype() == MlxDType::BF16
-            && weights.lm_head.weight.shape().len() == 2
-            && weights.lm_head.weight.shape()[1] % 256 == 0
-        {
-            Some(CertifiedLmHead::prepare(&stream, &weights.lm_head.weight)?)
-        } else {
-            None
+        let lm_head_screen = match &weights.lm_head {
+            DenseLinear::Bf16(lin)
+                if lin.weight.dtype() == MlxDType::BF16
+                    && lin.weight.shape().len() == 2
+                    && lin.weight.shape()[1] % 256 == 0 =>
+            {
+                Some(CertifiedLmHead::prepare(&stream, &lin.weight)?)
+            }
+            _ => None,
         };
         let hc = weights
             .layers
@@ -1468,31 +1615,61 @@ impl Qwen4Model {
         let k_rows = kv_heads * head_dim;
         let v_rows = kv_heads * head_dim;
         let idx_rows = (index_heads + index_kv_heads) * index_dim;
+        let qkv_idx_ready = match &weights.input {
+            QsaInputProj::Bf16 { qkv_idx, .. } => {
+                qkv_idx.weight.shape()[0] == q_rows + k_rows + v_rows + idx_rows
+            }
+            QsaInputProj::QuantCat {
+                q_rows: qr,
+                k_rows: kr,
+                v_rows: vr,
+                idx_rows: ir,
+                ..
+            } => *qr == q_rows && *kr == k_rows && *vr == v_rows && *ir == idx_rows,
+        };
         let fused_decode = tokens == 1
             && x.dtype() == MlxDType::BF16
             && head_dim == 256
             && index_kv_heads == 1
-            && weights.qkv_idx.weight.shape()[0] == q_rows + k_rows + v_rows + idx_rows;
+            && qkv_idx_ready;
 
-        let (q_projected, k_projected, v_projected, index_qk_raw_opt) = if fused_decode {
-            let qkv_idx = weights.qkv_idx.call(x)?;
-            let o1 = q_rows;
-            let o2 = o1 + k_rows;
-            let o3 = o2 + v_rows;
-            let o4 = o3 + idx_rows;
-            (
-                qkv_idx.slice_axis(2, 0, o1)?,
-                qkv_idx.slice_axis(2, o1, o2)?,
-                qkv_idx.slice_axis(2, o2, o3)?,
-                Some(qkv_idx.slice_axis(2, o3, o4)?),
-            )
-        } else {
-            (
-                weights.q.call(x)?,
-                weights.k.call(x)?,
-                weights.v.call(x)?,
-                None,
-            )
+        let (q_projected, k_projected, v_projected, index_qk_raw_opt) = match &weights.input {
+            QsaInputProj::Bf16 {
+                q,
+                k,
+                v,
+                qkv_idx,
+                ..
+            } => {
+                if fused_decode {
+                    let qkv_idx_out = qkv_idx.call(x)?;
+                    let o1 = q_rows;
+                    let o2 = o1 + k_rows;
+                    let o3 = o2 + v_rows;
+                    let o4 = o3 + idx_rows;
+                    (
+                        qkv_idx_out.slice_axis(2, 0, o1)?,
+                        qkv_idx_out.slice_axis(2, o1, o2)?,
+                        qkv_idx_out.slice_axis(2, o2, o3)?,
+                        Some(qkv_idx_out.slice_axis(2, o3, o4)?),
+                    )
+                } else {
+                    (q.call(x)?, k.call(x)?, v.call(x)?, None)
+                }
+            }
+            QsaInputProj::QuantCat { qkv_idx, .. } => {
+                let qkv_idx_out = qkv_idx.call(x)?;
+                let o1 = q_rows;
+                let o2 = o1 + k_rows;
+                let o3 = o2 + v_rows;
+                let o4 = o3 + idx_rows;
+                (
+                    qkv_idx_out.slice_axis(2, 0, o1)?,
+                    qkv_idx_out.slice_axis(2, o1, o2)?,
+                    qkv_idx_out.slice_axis(2, o2, o3)?,
+                    Some(qkv_idx_out.slice_axis(2, o3, o4)?),
+                )
+            }
         };
 
         let (q, k, v, pos_id_opt) = if fused_decode {
@@ -1542,14 +1719,28 @@ impl Qwen4Model {
 
         // Update raw indexer keys and check whether the block budget is exceeded.
         let (index_qk_raw, index_k_new) = if let Some(raw) = index_qk_raw_opt {
-            let k_new = raw.slice_axis(
-                2,
-                index_heads * index_dim,
-                (index_heads + index_kv_heads) * index_dim,
-            )?;
+            let k_new = if tokens == 1 {
+                raw.slice_axis(
+                    2,
+                    index_heads * index_dim,
+                    (index_heads + index_kv_heads) * index_dim,
+                )?
+            } else {
+                let index_qk = reshape_at(
+                    "indexer qk",
+                    &raw,
+                    &[1, tokens, index_heads + index_kv_heads, index_dim],
+                )?;
+                index_qk
+                    .slice_axis(2, index_heads, index_heads + index_kv_heads)?
+                    .squeeze(&[2])?
+            };
             (raw, k_new)
         } else {
-            let raw = weights.index_qk.call(x)?;
+            let QsaInputProj::Bf16 { index_qk: idx_lin, .. } = &weights.input else {
+                return Err(Error::Other("quantized QSA must provide index_qk_raw".into()));
+            };
+            let raw = idx_lin.call(x)?;
             let index_qk = reshape_at(
                 "indexer qk",
                 &raw,
