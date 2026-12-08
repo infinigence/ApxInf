@@ -121,6 +121,16 @@ pub enum GemmQuantization<'a> {
     /// FP8 inputs whose values already include the intended scaling.
     /// This supports existing FP8 kernels which do not consume scale tensors.
     Fp8UnitScale,
+    /// Weight-only block quantization: BF16 A and packed E2M1 B [N,K/2].
+    /// Scales are canonical row-major E4M3 [N,K/block_size]; global_scale is
+    /// device F32 [1], applied after the FP32 dot. A is never requantized.
+    /// The current native baseline requires SM101/110, N%128=0 and K%64=0;
+    /// unsupported devices/geometries fail candidate selection without writes.
+    BlockScaledWeight {
+        block_scales: &'a Tensor,
+        global_scale: &'a Tensor,
+        block_size: u32,
+    },
     /// Pre-quantized NVFP4 inputs: both operands are packed E2M1 and carry one
     /// unsigned-E4M3 scale per `block_size` elements along K.
     ///
@@ -141,6 +151,25 @@ pub enum GemmQuantization<'a> {
 }
 
 impl<'a> GemmArgs<'a> {
+    /// BF16 A [M,K] times checkpoint-order packed E2M1 B [N,K/2].
+    /// No caller-side activation quantization or provider-specific packing.
+    pub fn weight_only_block_quantized(
+        a: &'a Tensor,
+        b: &'a Tensor,
+        block_scales: &'a Tensor,
+        global_scale: &'a Tensor,
+        out: &'a mut Tensor,
+    ) -> Self {
+        let mut args = Self::new(a, b, out);
+        args.quantization = GemmQuantization::BlockScaledWeight {
+            block_scales,
+            global_scale,
+            block_size: 16,
+        };
+        args.weight_layout = GemmWeightLayout::OutputMajor;
+        args
+    }
+
     /// Create a GEMM with canonical contiguous row-major inputs:
     /// `a=[M,K]`, `b=[K,N]`, and `out=[M,N]`.
     pub fn new(a: &'a Tensor, b: &'a Tensor, out: &'a mut Tensor) -> Self {
@@ -463,6 +492,10 @@ fn normalize_fused<'a>(
         return Err(invalid("GEMM requires rank-2 tensors"));
     }
     let nvfp4 = matches!(args.quantization, GemmQuantization::Nvfp4 { .. });
+    let weight_only = matches!(
+        args.quantization,
+        GemmQuantization::BlockScaledWeight { .. }
+    );
     let (output_major, gate_up_pair_width) = match args.weight_layout {
         GemmWeightLayout::Kn => (false, None),
         GemmWeightLayout::OutputMajor => (true, None),
@@ -483,6 +516,13 @@ fn normalize_fused<'a>(
     };
     let (weight_k, n) = if nvfp4 {
         (b_shape[1] * 2, b_shape[0])
+    } else if weight_only {
+        (
+            b_shape[1]
+                .checked_mul(2)
+                .ok_or_else(|| invalid("packed weight K overflow"))?,
+            b_shape[0],
+        )
     } else if output_major {
         (b_shape[1], b_shape[0])
     } else {
@@ -588,6 +628,21 @@ fn normalize_fused<'a>(
             }
             (3, Some(row_scales), Some(channel_scales))
         }
+        GemmQuantization::BlockScaledWeight { block_size, .. } => {
+            if args.a.dtype() != DType::BF16
+                || args.b.dtype() != DType::E2M1Pair
+                || args.out.dtype() != DType::BF16
+                || args.policy.accumulation_dtype != DType::F32
+                || semantic != Semantic::Gemm
+                || !output_major
+                || block_size != 16
+                || k % 16 != 0
+                || args.repacked_weight.is_some()
+            {
+                return Err(invalid("weight-only GEMM requires BF16 A/output, packed output-major B, F32 accumulation and block size 16"));
+            }
+            (5, None, None)
+        }
         GemmQuantization::Nvfp4 {
             a_block_scales,
             b_block_scales,
@@ -613,7 +668,7 @@ fn normalize_fused<'a>(
     };
     let has_row_channel_scales = matches!(quantization, 2 | 3);
     let plain_output_major = output_major && quantization == 0;
-    if (output_major && !plain_output_major && !matches!(quantization, 3 | 4))
+    if (output_major && !plain_output_major && !matches!(quantization, 3 | 4 | 5))
         || (nvfp4 && !output_major)
     {
         return Err(invalid(
@@ -708,6 +763,41 @@ fn normalize_fused<'a>(
         }
     }
 
+    if let GemmQuantization::BlockScaledWeight {
+        block_scales,
+        global_scale,
+        block_size,
+    } = args.quantization
+    {
+        sf_vec_size = block_size;
+        for (tensor, dtype, shape, name) in [
+            (
+                block_scales,
+                DType::F8E4M3,
+                vec![n, k / block_size as usize],
+                "B block scale",
+            ),
+            (global_scale, DType::F32, vec![1], "B global scale"),
+        ] {
+            let buffer = tensor_storage(ctx, tensor, dtype, &shape)?;
+            reject_output_overlap(
+                &output_buffer,
+                output_bytes,
+                &buffer,
+                required_bytes(dtype, &shape)?,
+                name,
+            )?;
+            if dtype == DType::F32 {
+                // Quantization contract determines the meaning of this scale
+                // binding: scalar for weight-only, channel vector for W8A8.
+                bindings.b_scales = buffer.ptr().cast();
+            } else {
+                bindings.b_block_scales = buffer.ptr();
+            }
+            storage.push(buffer);
+        }
+    }
+
     let projection_dtype = if has_row_channel_scales {
         args.out.dtype()
     } else if args.a.dtype() == DType::F8E4M3 {
@@ -765,7 +855,7 @@ fn normalize_fused<'a>(
     }
     Ok(Normalized {
         spec: abi::Spec {
-            version: 9,
+            version: 10,
             semantic: semantic as u32,
             a_dtype: dtype(args.a.dtype())?,
             b_dtype: dtype(args.b.dtype())?,

@@ -8,10 +8,18 @@ TensorRT-Edge-LLM's `nvfp4A16BlackwellGemv` JIT source as its upstream origin.
 The exact NVIDIA upstream commit is not recorded in Final; this port pins the
 actual source used above rather than inventing a vendor revision.
 
-Local changes: namespace/header wiring to the maintained GEMM fixed adapter;
-retain the generic M=1,2,3,4,8,16 kernel only, without StageAll/WMMA dispatch;
-replace the FP4 intrinsic with the existing exact half-bit placement conversion,
-so this translation unit does not require a CUDA-13 FP4 header. The packed
-layout, pairwise dot/FMA sequence, final F32 multiplier and BF16 rounding remain.
-The C ABI and safe Rust entry validate metadata/alignment, and graph capture
-retains bindings. The original NVIDIA SPDX header is preserved in the kernel.
+Local changes: register the implementation as provider 4 / implementation 1 /
+version 1 / configuration 0 under the existing GEMM semantic. Its private
+launch consumes canonical checkpoint-order `[N,K/2]` weights and `[N,K/16]`
+scales directly rather than exposing BLACKWELL_N128_K64_V1 to callers. The
+kernel decodes each FP4/E4M3 block on read; it never expands the full weight
+matrix and never quantizes the BF16 activation. Positive M is decomposed into
+private row tiles up to 16; N must be a multiple of 128 and K of 64. Native
+candidate/device/alignment filtering selects this implementation on SM101/110.
+
+The pairwise dot/FMA sequence, complete-dot F32 global multiplier and one BF16
+output rounding are retained. GEMM alpha and output_scale follow the global
+multiplier. The exact half-bit placement conversion avoids a CUDA-13 FP4
+header. The original NVIDIA SPDX header is preserved. Resources, recipes,
+selection, capture and binding lifetimes belong to the ordinary GEMM execution;
+there is no separate public weight-GEMV operation or C ABI.

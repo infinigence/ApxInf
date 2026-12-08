@@ -116,7 +116,7 @@ pub fn evaluate(
         || n % 128 != 0
         || k == 0
         || k % 64 != 0
-        || !matches!(rows, 1 | 2 | 3 | 4 | 8 | 16)
+        || rows == 0
         || a.len() != rows * k
         || q.len() != n * k / 2
         || s.len() != n * k / 16

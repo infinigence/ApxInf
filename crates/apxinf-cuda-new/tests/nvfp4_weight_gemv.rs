@@ -1,10 +1,34 @@
-//! GPU oracle/guard tests for the fixed weight-only block-quantized projection.
-//! Use the unchanged safe L3 op and C ABI. Model/precision/perf acceptance is
+//! GPU oracle/guard tests for GEMM with BF16 A and block-quantized B.
+//! Exercise the unified safe GEMM and prepared execution lifecycle. Model/precision/perf acceptance is
 //! separate; this fixture is synthetic, including real vocab geometry only.
 use apxinf_core::{DType, Device, Shape, Tensor};
 use apxinf_cuda_new::{ops, transfers, CudaBuffer, CudaContext};
 #[path = "support/nvfp4_a16_independent_reference.rs"]
 mod reference;
+// A test helper, not a new public operator. Output clones retain the same
+// device allocation while matching GEMM's caller-owned mutable output API.
+fn project(
+    ctx: &CudaContext,
+    a: &Tensor,
+    w: &Tensor,
+    s: &Tensor,
+    g: &Tensor,
+    out: &Tensor,
+) -> apxinf_core::Result<()> {
+    let mut output = out.clone();
+    let mut args = ops::GemmArgs::weight_only_block_quantized(a, w, s, g, &mut output);
+    args.policy.online_tune = false;
+    args.policy.cache_dir = Some(String::new());
+    ops::gemm(ctx, args)
+}
+fn prepared_capture(
+    ctx: &CudaContext,
+    mut operation: impl FnMut() -> apxinf_core::Result<()>,
+) -> apxinf_core::Result<apxinf_cuda_new::CapturedGraph> {
+    let session = ops::ExecutionSession::with_capacity(256, ctx.device_id())?;
+    ops::prepare_with_session(&session, &mut operation)?;
+    apxinf_cuda_new::capture(ctx, || ops::with_session(&session, operation))
+}
 const GUARD: usize = 256;
 const MAX_ABS: f64 = 0.01;
 fn bytes(v: &[f32]) -> Vec<u8> {
@@ -99,26 +123,30 @@ struct Weight {
 }
 impl Weight {
     fn new(ctx: &CudaContext, n: usize, k: usize, q: &[u8], s: &[u8], global: f32) -> Self {
+        // The independent oracle uses the old tiled fixture; convert only the
+        // fixture bytes to the public checkpoint-order NK representation.
+        let mut canonical_q = vec![0; q.len()];
+        let mut canonical_s = vec![0; s.len()];
+        for row in 0..n {
+            for kb in 0..k / 64 {
+                let tiled = ((row / 128) * (k / 64) + kb) * 128 + row % 128;
+                let canonical = row * (k / 64) + kb;
+                canonical_q[canonical * 32..canonical * 32 + 32]
+                    .copy_from_slice(&q[tiled * 32..tiled * 32 + 32]);
+                canonical_s[canonical * 4..canonical * 4 + 4]
+                    .copy_from_slice(&s[tiled * 4..tiled * 4 + 4]);
+            }
+        }
         Self {
             n,
             k,
-            q: Guarded::new(
-                ctx,
-                vec![n / 128, k / 64, 128, 32],
-                DType::E2M1Pair,
-                q.to_vec(),
-            ),
-            s: Guarded::new(
-                ctx,
-                vec![n / 128, k / 64, 128, 4],
-                DType::F8E4M3,
-                s.to_vec(),
-            ),
+            q: Guarded::new(ctx, vec![n, k / 2], DType::E2M1Pair, canonical_q),
+            s: Guarded::new(ctx, vec![n, k / 16], DType::F8E4M3, canonical_s),
             g: Guarded::new(ctx, vec![1], DType::F32, global.to_le_bytes().to_vec()),
         }
     }
     fn run(&self, ctx: &CudaContext, a: &Guarded, out: &Guarded) -> apxinf_core::Result<()> {
-        ops::block_quantized_weight_gemv(
+        project(
             ctx,
             &a.view,
             &self.q.view,
@@ -427,7 +455,7 @@ fn capture_and_validation() {
             "capture-warm",
             false,
         );
-        let graph = apxinf_cuda_new::capture(&ctx, || w.run(&ctx, &input, &out)).unwrap();
+        let graph = prepared_capture(&ctx, || w.run(&ctx, &input, &out)).unwrap();
         for i in 0..4 {
             out.poison(&ctx);
             if i % 2 == 0 {
@@ -455,7 +483,7 @@ fn capture_and_validation() {
     let w = Weight::new(&ctx, n, k, &q, &s, 1.0);
     let input = Guarded::new(&ctx, vec![1, k], DType::BF16, bytes(&vec![1.; k]));
     let before = input.raw();
-    assert!(ops::block_quantized_weight_gemv(
+    assert!(project(
         &ctx,
         &input.view,
         &w.q.view,
@@ -477,7 +505,7 @@ fn extra_rows_and_rejections() {
     let (n, k) = (128, 128);
     let (q, s) = reference::packed_fixture(n, k);
     let w = Weight::new(&ctx, n, k, &q, &s, 1.0 / 128.0);
-    for rows in [8, 16] {
+    for rows in [5, 7, 8, 16, 17, 33] {
         let a = reference::activation(rows, k);
         let gold = reference::evaluate(n, k, rows, &a, &q, &s, 1.0 / 128.0).unwrap();
         let input = Guarded::new(&ctx, vec![rows, k], DType::BF16, bytes(&a));
@@ -485,7 +513,7 @@ fn extra_rows_and_rejections() {
         w.run(&ctx, &input, &out).unwrap();
         ctx.synchronize().unwrap();
         let eager = check(&w, &input, &out, &gold.output, rows, "extra-rows", false);
-        let graph = apxinf_cuda_new::capture(&ctx, || w.run(&ctx, &input, &out)).unwrap();
+        let graph = prepared_capture(&ctx, || w.run(&ctx, &input, &out)).unwrap();
         out.poison(&ctx);
         graph.replay().unwrap();
         ctx.synchronize().unwrap();
@@ -508,14 +536,11 @@ fn extra_rows_and_rejections() {
     let bad_m = Guarded::new(&ctx, vec![5, k], DType::BF16, bytes(&vec![1.; 5 * k]));
     assert!(w.run(&ctx, &bad_m, &out).is_err());
     let host = Tensor::from_bf16(vec![1, k], &vec![half::bf16::from_f32(1.0); k]).unwrap();
-    assert!(ops::block_quantized_weight_gemv(
-        &ctx, &host, &w.q.view, &w.s.view, &w.g.view, &out.view
-    )
-    .is_err());
+    assert!(project(&ctx, &host, &w.q.view, &w.s.view, &w.g.view, &out.view).is_err());
     let wrong_type = Guarded::new(&ctx, vec![1, k], DType::F32, vec![0; k * 4]);
     assert!(w.run(&ctx, &wrong_type, &out).is_err());
     let wrong_scale = Guarded::new(&ctx, vec![1, k / 64, 128, 4], DType::I8, s.clone());
-    assert!(ops::block_quantized_weight_gemv(
+    assert!(project(
         &ctx,
         &input.view,
         &w.q.view,
@@ -525,7 +550,7 @@ fn extra_rows_and_rejections() {
     )
     .is_err());
     let malformed_scale = Guarded::new(&ctx, vec![s.len()], DType::F8E4M3, s.clone());
-    assert!(ops::block_quantized_weight_gemv(
+    assert!(project(
         &ctx,
         &input.view,
         &w.q.view,
@@ -538,9 +563,9 @@ fn extra_rows_and_rejections() {
     let misaligned = storage
         .view(1, q.len())
         .unwrap()
-        .as_tensor(Shape::new(vec![1, k / 64, 128, 32]), DType::E2M1Pair)
+        .as_tensor(Shape::new(vec![n, k / 2]), DType::E2M1Pair)
         .unwrap();
-    assert!(ops::block_quantized_weight_gemv(
+    assert!(project(
         &ctx,
         &input.view,
         &misaligned,
@@ -569,7 +594,7 @@ fn graph_retains_dropped_input_bindings() {
         let gold = reference::evaluate(n, k, 1, &a, &q, &s, 1.0 / 128.0).unwrap();
         let w = Weight::new(&ctx, n, k, &q, &s, 1.0 / 128.0);
         let input = Guarded::new(&ctx, vec![1, k], DType::BF16, bytes(&a));
-        let graph = apxinf_cuda_new::capture(&ctx, || w.run(&ctx, &input, &out)).unwrap();
+        let graph = prepared_capture(&ctx, || w.run(&ctx, &input, &out)).unwrap();
         (graph, gold.output)
     };
     for _ in 0..3 {
@@ -597,8 +622,9 @@ fn rejects_foreign_capture_stream() {
     let w = Weight::new(&b, n, k, &q, &s, 1.0);
     let input = Guarded::new(&b, vec![1, k], DType::BF16, bytes(&vec![1.0; k]));
     let out = Guarded::new(&b, vec![1, n], DType::BF16, vec![0x5a; n * 2]);
+    w.run(&b, &input, &out).unwrap();
     let before = out.raw();
-    assert!(apxinf_cuda_new::capture(&a, || w.run(&b, &input, &out)).is_err());
+    assert!(prepared_capture(&a, || w.run(&b, &input, &out)).is_err());
     b.synchronize().unwrap();
     assert_eq!(out.raw(), before);
     w.readonly();
@@ -616,4 +642,90 @@ fn rejects_foreign_capture_stream() {
         "post-invalid-capture",
         false,
     );
+}
+
+#[test]
+#[ignore = "Exclusive GPU; mixed-input GEMM rejection boundaries"]
+fn mixed_contract_rejections() {
+    let ctx = CudaContext::new_with_autotune(0, false).unwrap();
+    let (n, k) = (128, 128);
+    let (q, s) = reference::packed_fixture(n, k);
+    let w = Weight::new(&ctx, n, k, &q, &s, 1.0);
+    let a = Guarded::new(&ctx, vec![1, k], DType::BF16, bytes(&vec![1.; k]));
+    let out = Guarded::new(&ctx, vec![1, n], DType::BF16, vec![0x5a; n * 2]);
+    let before = out.raw();
+    let bad_global = Guarded::new(&ctx, vec![2], DType::F32, vec![0; 8]);
+    let flat_scales = Guarded::new(&ctx, vec![s.len()], DType::F8E4M3, s.clone());
+    let aliased_global = CudaBuffer::from_tensor(&out.view)
+        .unwrap()
+        .view(0, 4)
+        .unwrap()
+        .as_tensor(Shape::new(vec![1]), DType::F32)
+        .unwrap();
+    for case in 0..8 {
+        let mut output = out.view.clone();
+        let mut args = ops::GemmArgs::weight_only_block_quantized(
+            &a.view,
+            &w.q.view,
+            &w.s.view,
+            &w.g.view,
+            &mut output,
+        );
+        args.policy.online_tune = false;
+        args.policy.cache_dir = Some(String::new());
+        match case {
+            0 => args.weight_layout = ops::GemmWeightLayout::Kn,
+            1 => args.policy.accumulation_dtype = DType::BF16,
+            2 => args.alpha = f32::NAN,
+            3 => args.output_scale = 0.0,
+            4 => {
+                args.quantization = ops::GemmQuantization::BlockScaledWeight {
+                    block_scales: &w.s.view,
+                    global_scale: &w.g.view,
+                    block_size: 0,
+                }
+            }
+            5 => {
+                args.quantization = ops::GemmQuantization::BlockScaledWeight {
+                    block_scales: &w.s.view,
+                    global_scale: &bad_global.view,
+                    block_size: 16,
+                }
+            }
+            6 => {
+                args.quantization = ops::GemmQuantization::BlockScaledWeight {
+                    block_scales: &flat_scales.view,
+                    global_scale: &w.g.view,
+                    block_size: 16,
+                }
+            }
+            7 => {
+                args.quantization = ops::GemmQuantization::BlockScaledWeight {
+                    block_scales: &w.s.view,
+                    global_scale: &aliased_global,
+                    block_size: 16,
+                }
+            }
+            _ => unreachable!(),
+        }
+        assert!(ops::gemm(&ctx, args).is_err(), "case {case} must reject");
+        assert_eq!(out.raw(), before);
+    }
+    // Structurally valid mode with no legal native candidate: fail before write.
+    for (n, k) in [(64, 128), (128, 96)] {
+        let a = Guarded::new(&ctx, vec![1, k], DType::BF16, bytes(&vec![1.; k]));
+        let q = Guarded::new(&ctx, vec![n, k / 2], DType::E2M1Pair, vec![0; n * k / 2]);
+        let s = Guarded::new(&ctx, vec![n, k / 16], DType::F8E4M3, vec![0x38; n * k / 16]);
+        let output = Guarded::new(&ctx, vec![1, n], DType::BF16, vec![0x5a; n * 2]);
+        let before = output.raw();
+        assert!(project(&ctx, &a.view, &q.view, &s.view, &w.g.view, &output.view).is_err());
+        assert_eq!(output.raw(), before);
+    }
+    assert!(
+        apxinf_cuda_new::capture(&ctx, || w.run(&ctx, &a, &out)).is_err(),
+        "GEMM capture must not prepare a missing execution"
+    );
+    assert_eq!(out.raw(), before);
+    w.readonly();
+    a.readonly();
 }

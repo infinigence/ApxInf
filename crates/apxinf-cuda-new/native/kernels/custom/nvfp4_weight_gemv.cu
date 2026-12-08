@@ -4,8 +4,8 @@
  *
  * Adapted through ApxInf Final 96c62086 from TensorRT-Edge-LLM's
  * nvfp4A16BlackwellGemv JIT source. This
- * translation unit keeps the exact BLACKWELL_N128_K64_V1 data path, but takes
- * N and K at launch time so one ApxInf binary can serve every Qwen projection.
+ * translation unit consumes checkpoint-order NK packed weights. FP4/E4M3
+ * decoding and pairwise FP32 accumulation are retained; activation stays BF16.
  */
 
 #include "gemv.h"
@@ -78,7 +78,7 @@ void nvfp4_a16_blackwell_gemv_bf16(
     const unsigned char* __restrict__ qweights,
     const unsigned char* __restrict__ block_scales,
     const float* __restrict__ global_scale,
-    __nv_bfloat16* __restrict__ output, int runtime_k_blocks) {
+    __nv_bfloat16* __restrict__ output, int runtime_k_blocks, float alpha, float output_scale) {
   __shared__ __align__(16) float shared_activation[kRows * kSmemRowStride];
 
   const int lane = static_cast<int>(threadIdx.x) & (kWarpSize - 1);
@@ -122,8 +122,7 @@ void nvfp4_a16_blackwell_gemv_bf16(
     __syncthreads();
 
     const long long row_tile_index =
-        (static_cast<long long>(n_block) * k_blocks + k_block) * kNTile +
-        row_in_tile;
+        static_cast<long long>(output_column) * k_blocks + k_block;
     const unsigned char* packed_pointer =
         qweights + row_tile_index * kPackedBytesPerRowTile +
         k_half * kPackedBytesPerThread;
@@ -166,7 +165,7 @@ void nvfp4_a16_blackwell_gemv_bf16(
         0xFFFFFFFFU, accumulators[activation_row], 1, kWarpSize);
     if (k_half == 0) {
       output[static_cast<long long>(activation_row) * n + output_column] =
-          __float2bfloat16_rn(accumulators[activation_row] * global_scale[0]);
+          __float2bfloat16_rn(((accumulators[activation_row] * global_scale[0]) * alpha) / output_scale);
     }
   }
 }
@@ -175,7 +174,7 @@ void nvfp4_a16_blackwell_gemv_bf16(
 
 int nvfp4_a16_gemv(const void* activation, const void* qweights,
                   const void* block_scales, const void* global_scale,
-                  void* output, int n, int k, int rows, cudaStream_t stream) {
+                  void* output, int n, int k, int rows, float alpha, float output_scale, cudaStream_t stream) {
   const auto* a = static_cast<const __nv_bfloat16*>(activation);
   const auto* w = static_cast<const unsigned char*>(qweights);
   const auto* s = static_cast<const unsigned char*>(block_scales);
@@ -183,7 +182,7 @@ int nvfp4_a16_gemv(const void* activation, const void* qweights,
   auto* o = static_cast<__nv_bfloat16*>(output);
 #define APXINF_A16_ROWS(M) \
   case M: nvfp4_a16_blackwell_gemv_bf16<M, 0> \
-      <<<n / kNTile, kThreadsPerBlock, 0, stream>>>(a, w, s, g, o, k / kKTile); break
+      <<<n / kNTile, kThreadsPerBlock, 0, stream>>>(a, w, s, g, o, k / kKTile, alpha, output_scale); break
   switch (rows) {
     APXINF_A16_ROWS(1);
     APXINF_A16_ROWS(2);

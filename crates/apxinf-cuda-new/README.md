@@ -16,9 +16,13 @@ the common operation/statistic/affine/gate/quantization axes directly; the
 previous nine-value combination semantic is rejected. Grouped adaptive affine and gated residual layouts use explicit group geometry and staged BF16 numerical policy; legacy vector styles retain their existing dispatch. `fused_add_norm` also composes grouped gates with independent grouped adaptive LayerNorm, retaining both BF16 outputs and the staged reduction/rounding order. For 16-byte-aligned 2048-column inputs, four independent warp rows share a CTA; other alignment uses the existing packed or staged fallback. Tail rows and group boundaries retain the same contract. The warp path uses separate rounded BF16 pair multiply/add instructions for gates and affine transforms, preserving every staged BF16 boundary. The planning-compatible
 weighted-adaptive and unit-offset-gate implementations are selected behind the
 same three L3 entries while their remaining private launch ABIs are retired.
-GEMM Spec version 9 includes the provider-neutral `GemmNumerics` constraint in
-the execution and recipe key. Older specs are rejected rather than reused
-across incompatible contracts.
+GEMM Spec version 10 adds the mixed-input `BlockScaledWeight` contract:
+BF16 activations, canonical output-major NVFP4 weights and row-major block
+scales, with a device F32 global multiplier. The model calls ordinary `gemm`;
+the native zero-workspace SIMT candidate decodes weight blocks while reading
+and leaves activations in BF16. Selection, recipes, preparation, sessions and
+Graph ownership use the existing GEMM lifecycle. Older Specs are rejected;
+`GemmNumerics` remains part of the execution and recipe key.
 
 The fixed-sm110 staged exact GELU registry includes an independent CUTLASS
 lookup candidate (implementation 12, six configurations). Preparation builds a
@@ -312,7 +316,7 @@ BF16 rounding; neither allocates or tunes during enqueue. Graph capture retains
 input, weight, table and output storage. This fixed selection does not use
 recipes or change the common tuning framework.
 
-The additive GEMM semantic `gemm_gelu_exact` retains the Spec v9 layout and
+The additive GEMM semantic `gemm_gelu_exact` retains the Spec v10 layout and
 existing semantic IDs. ID 6 explicitly rounds the FP32 accumulator to BF16
 before exact erf GELU and rounds the activation to BF16. Its independent
 registry provides a cuBLAS baseline and prepared SM110 CUTLASS epilogues.

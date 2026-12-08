@@ -397,6 +397,7 @@ fn main() {
         "gemm/providers/cublaslt.cu",
         "gemm/providers/cutlass.cu",
         "gemm/providers/custom.cu",
+        "gemm/providers/weight_only.cpp",
         "attention/candidates.cpp",
         "attention/tuning_key.cpp",
         "attention/autotune.cpp",

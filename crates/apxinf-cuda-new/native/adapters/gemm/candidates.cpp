@@ -12,6 +12,23 @@ namespace {
 constexpr uint32_t kProviderCublas = 1;
 constexpr uint32_t kProviderCublasLt = 2;
 constexpr uint32_t kProviderCutlass = 3;
+constexpr uint32_t kProviderCustom = 4;
+
+bool supports_weight_only(const Spec& s) {
+  return s.semantic == APXINF_GEMM_SEMANTIC_GEMM &&
+      s.quantization == APXINF_GEMM_QUANT_BLOCK_SCALED_WEIGHT &&
+      s.a_dtype == APXINF_DTYPE_BF16 && s.b_dtype == APXINF_DTYPE_E2M1_PAIR &&
+      s.output_dtype == APXINF_DTYPE_BF16 && s.accumulation_dtype == APXINF_DTYPE_F32 &&
+      s.b_layout == APXINF_GEMM_LAYOUT_NK && s.numerics == APXINF_GEMM_NUMERICS_DEFAULT &&
+      s.sf_vec_size == 16 && s.m > 0 && s.n > 0 && s.k > 0 &&
+      s.n % 128 == 0 && s.k % 64 == 0;
+}
+AlignmentRequirements weight_only_alignment(const Spec&) {
+  AlignmentRequirements r{};
+  r.a = 16; r.b = 16; r.b_block_scales = 2; r.b_scales = 4; r.output = 2;
+  return r;
+}
+size_t weight_only_resources(const Spec&) { return 0; }
 
 bool supports_vendor_math(const Spec& spec) {
   // Packed FP4 has no vendor BLAS path: cuBLAS would read the bytes as some
@@ -465,6 +482,11 @@ bool supports_device(const Implementation& implementation,
     return false;
   }
   const int sm = properties.major * 10 + properties.minor;
+  if (implementation.provider_id == kProviderCustom && implementation.implementation_id == 1 &&
+      sm != 101 && sm != 110) {
+    if (reason != nullptr) *reason = "weight-only SIMT candidate requires SM101/SM110";
+    return false;
+  }
   const auto* target = compiled_target(sm);
   if (target == nullptr) {
     if (reason != nullptr) {
@@ -536,8 +558,8 @@ void relu2_configurations(const Spec&, std::vector<int>& out) {
 
 #endif
 const ImplementationRegistry& registry(uint32_t semantic) {
-  // Every L3 semantic has exactly one baseline fallback. cuBLAS owns that role;
-  // faster or more specialized providers remain autotuning candidates only.
+  // Every L3 semantic has one designated fallback. Packed formats unsupported
+  // by cuBLAS use the existing format-specific baseline selection in fallback().
   static const ImplementationRegistry gemm_bias_gelu_entries = {
       {kProviderCublas, 1, 1, "cublas+custom-epilogue", WeightLayout::Canonical, 0, true, true, true,
        supports_cublas, vendor_alignment, cublas_resource_requirements,
@@ -604,6 +626,10 @@ const ImplementationRegistry& registry(uint32_t semantic) {
        prepare_cublaslt_native_fp8, launch_cublaslt, destroy_cublaslt},
   };
   static const ImplementationRegistry gemm_entries = {
+      {kProviderCustom, 1, 1, "custom-block-scaled-weight-simt", WeightLayout::NK,
+       0, true, true, false, supports_weight_only, weight_only_alignment,
+       weight_only_resources, one_configuration, prepare_weight_only,
+       launch_weight_only, destroy_weight_only},
       {kProviderCublas, 1, 1, "cublas+custom-epilogue", WeightLayout::Canonical, 0, true, true, true,
        supports_cublas, vendor_alignment, cublas_resource_requirements,
        one_configuration, prepare_cublas, launch_cublas, destroy_cublas},

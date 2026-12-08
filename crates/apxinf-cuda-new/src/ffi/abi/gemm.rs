@@ -44,6 +44,7 @@ pub(crate) struct Bindings {
     pub bias: *const c_void,
     pub residual: *const c_void,
     pub a_scales: *const f32,
+    /// Channel scales, or device F32 [1] global scale for weight-only B.
     pub b_scales: *const f32,
     pub a_block_scales: *const c_void,
     pub b_block_scales: *const c_void,
@@ -87,17 +88,6 @@ unsafe extern "C" {
         n: i64,
         k: i64,
         alpha: f32,
-        stream: CudaStream,
-    ) -> i32;
-    pub(crate) fn apxinf_gemm_nvfp4_weight_gemv(
-        activation: *const c_void,
-        qweights: *const c_void,
-        block_scales: *const c_void,
-        global_scale: *const c_void,
-        output: *mut c_void,
-        n: i64,
-        k: i64,
-        rows: i64,
         stream: CudaStream,
     ) -> i32;
     pub(crate) fn apxinf_gemm_prepare(

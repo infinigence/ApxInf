@@ -14,13 +14,6 @@ apxinf_status_t apxinf_gemm_nvfp4_gemv(
     const void* activation_scales, void* output, int64_t n, int64_t k,
     float alpha, apxinf_cuda_stream_t stream);
 
-/* Fixed BF16 activation / packed-N128-K64 NVFP4 weight projection.
-   Inputs are read-only; output is disjoint, caller-owned BF16 [rows,n]. */
-apxinf_status_t apxinf_gemm_nvfp4_weight_gemv(
-    const void* activation, const void* qweights, const void* block_scales,
-    const void* global_scale, void* output, int64_t n, int64_t k, int64_t rows,
-    apxinf_cuda_stream_t stream);
-
 typedef struct apxinf_gemm_execution* apxinf_gemm_execution_t;
 
 /* weight_layout is model-owned state for an initially unprepared B (layout 0).

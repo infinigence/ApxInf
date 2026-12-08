@@ -50,25 +50,3 @@ extern "C" apxinf_status_t apxinf_gemm_nvfp4_gemv(
           "NVFP4 GEMV");
   });
 }
-
-extern "C" apxinf_status_t apxinf_gemm_nvfp4_weight_gemv(
-    const void* activation, const void* qweights, const void* block_scales,
-    const void* global_scale, void* output, int64_t n, int64_t k, int64_t rows,
-    apxinf_cuda_stream_t stream) {
-  return abi_boundary([&] {
-    const auto aligned = [](const void* pointer, uintptr_t alignment) {
-      return pointer != nullptr && reinterpret_cast<uintptr_t>(pointer) % alignment == 0;
-    };
-    if (!extent(n) || !extent(k) || n % 128 || k % 64 ||
-        !(rows == 1 || rows == 2 || rows == 3 || rows == 4 || rows == 8 || rows == 16) ||
-        !aligned(activation, 16) || !aligned(qweights, 16) ||
-        !aligned(block_scales, 2) || !aligned(global_scale, 4) || !aligned(output, 2))
-      throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
-                    "invalid packed weight-only NVFP4 GEMV arguments/alignment");
-    check(apxinf::cuda_new::gemm::nvfp4_a16_gemv(
-              activation, qweights, block_scales, global_scale, output,
-              static_cast<int>(n), static_cast<int>(k), static_cast<int>(rows),
-              static_cast<cudaStream_t>(stream)),
-          "weight-only NVFP4 GEMV");
-  });
-}
