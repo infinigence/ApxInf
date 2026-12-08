@@ -98,6 +98,9 @@ pub struct DecodeLayerWeights<'a> {
     pub k_norm_weight: Option<&'a Tensor>,
     pub qkv_packed: Option<&'a Tensor>,
     pub gate_up_packed: Option<&'a Tensor>,
+    /// Gate256/up256 interleave for the fused SwiGLU prefill epilogue. Decode
+    /// keeps using `gate_up_packed`: it is a plain GEMM at seq_len=1.
+    pub gate_up_fused: Option<&'a Tensor>,
 }
 
 // ── Workspace ────────────────────────────────────────────────────────────

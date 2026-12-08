@@ -24,7 +24,7 @@ pub struct MiniCpm5 {
 }
 
 impl MiniCpm5 {
-    pub fn new(config: Config, weights: Weights, backend: Arc<dyn Backend>) -> Result<Self> {
+    pub fn new(config: Config, mut weights: Weights, backend: Arc<dyn Backend>) -> Result<Self> {
         if !matches!(backend.device(), Device::Cuda(_)) {
             return Err(Error::UnsupportedDevice(backend.device()));
         }
@@ -35,6 +35,10 @@ impl MiniCpm5 {
             config.head_dim,
             config.kv_capacity(),
         );
+        // The SwiGLU interleave is a host-side permutation: doing it before the
+        // upload keeps it off the device entirely, whereas `concat_2d` below
+        // runs on device tensors.
+        pack_swiglu_fused(&mut weights)?;
         let mut weights = transfer_weights(&weights, &*backend)?;
         pack_fused_weights(&mut weights, &*backend);
         let decode_cfg = decode_cfg(&config, weights.token_embedding.dtype());
@@ -72,6 +76,7 @@ impl MiniCpm5 {
                     k_norm_weight: None,
                     qkv_packed: layer.qkv_packed.as_ref(),
                     gate_up_packed: layer.gate_up_packed.as_ref(),
+                    gate_up_fused: layer.gate_up_fused.as_ref(),
                 })
                 .collect(),
             output_norm_weight: &weights.output_norm_weight,
@@ -208,6 +213,50 @@ fn decode_cfg(config: &Config, dtype: DType) -> DecodeGraphConfig {
     }
 }
 
+/// Materialise the `[K, 2I]` gate256/up256 interleave the fused SwiGLU epilogue
+/// consumes, from the host projection weights. `pack_swiglu_weight_host` is the
+/// single implementation of that layout (the same one the MLP A/B bench
+/// verified), so this only has to present the checkpoint orientation `[2I, K]`
+/// it expects.
+fn pack_swiglu_fused(weights: &mut Weights) -> Result<()> {
+    const PAIR_WIDTH: usize = 256;
+    for layer in &mut weights.layers {
+        let dims = layer.w_gate.shape().dims().to_vec();
+        if dims.len() != 2 {
+            return Err(Error::Other(format!(
+                "MiniCPM5 w_gate must be 2-D, got {dims:?}"
+            )));
+        }
+        let (k, inter) = (dims[0], dims[1]);
+        if layer.w_up.shape().dims() != [k, inter] {
+            return Err(Error::Other(format!(
+                "MiniCPM5 w_up must be [{k}, {inter}], got {:?}",
+                layer.w_up.shape().dims()
+            )));
+        }
+        let full_n = 2 * inter;
+        let gate = layer.w_gate.as_bf16()?;
+        let up = layer.w_up.as_bf16()?;
+        let mut source = vec![0f32; full_n * k];
+        for row_k in 0..k {
+            for col in 0..inter {
+                source[col * k + row_k] = gate[row_k * inter + col].to_f32();
+                source[(inter + col) * k + row_k] = up[row_k * inter + col].to_f32();
+            }
+        }
+        let packed = apxinf_cuda_new::ops::pack_swiglu_weight_host(
+            &source,
+            full_n,
+            k,
+            apxinf_cuda_new::ops::GemmWeightLayout::GateUpPairs {
+                pair_width: PAIR_WIDTH,
+            },
+        )?;
+        layer.gate_up_fused = Some(Tensor::from_bf16(vec![k, full_n], &packed)?);
+    }
+    Ok(())
+}
+
 fn pack_fused_weights(weights: &mut Weights, backend: &dyn Backend) {
     for layer in &mut weights.layers {
         if let Ok(packed) = backend.concat_2d(&[&layer.wq, &layer.wk, &layer.wv]) {
@@ -236,6 +285,10 @@ fn transfer_weights(weights: &Weights, backend: &dyn Backend) -> Result<Weights>
                 w_down: backend.to_device(&layer.w_down)?,
                 qkv_packed: None,
                 gate_up_packed: None,
+                gate_up_fused: match &layer.gate_up_fused {
+                    Some(fused) => Some(backend.to_device(fused)?),
+                    None => None,
+                },
             })
         })
         .collect::<Result<Vec<_>>>()?;

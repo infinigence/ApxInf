@@ -33,7 +33,18 @@ fn golden_eager_graph_prefill_match_c2() -> Result<()> {
     let mut report = Vec::new();
     eprintln!("logit gate: cosine >= {MIN_COSINE} && relative L2 <= {MAX_REL_L2}");
     eprintln!("hidden last-row is diagnostic only");
-    for &n in &[128usize, 512, 2048] {
+    // Long-context runs reuse this gate with the `results/golden_long` corpus;
+    // overriding the lengths keeps its hard asserts (exact greedy tokens)
+    // instead of editing them out.
+    let lens: Vec<usize> = match std::env::var("APXINF_MINICPM5_GOLDEN_LENS") {
+        Ok(raw) => raw
+            .split(',')
+            .filter_map(|v| v.trim().parse().ok())
+            .collect(),
+        Err(_) => vec![128, 512, 2048],
+    };
+    assert!(!lens.is_empty(), "APXINF_MINICPM5_GOLDEN_LENS is empty");
+    for &n in &lens {
         let case = golden.join(format!("prompt_{n}"));
         let input_ids = read_npy_u32(&case.join("input_ids.npy"));
         assert_eq!(input_ids.len(), n, "prompt_{n} input_ids length");
