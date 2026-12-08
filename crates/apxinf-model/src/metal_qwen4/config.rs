@@ -377,6 +377,7 @@ pub struct QuantLaneConfig {
     pub hc_quant: bool,
     pub hc_bits: i32,
     pub hc_group_size: i32,
+    pub router_w8: bool,
 }
 
 impl Default for QuantLaneConfig {
@@ -392,6 +393,7 @@ impl Default for QuantLaneConfig {
             hc_quant: false,
             hc_bits: 8,
             hc_group_size: 64,
+            router_w8: false,
         }
     }
 }
@@ -405,7 +407,7 @@ fn parse_opt_bool(raw: Option<&str>) -> bool {
 
 impl QuantLaneConfig {
     pub fn is_off(&self) -> bool {
-        self.dense_mode == DenseQuantMode::Off && !self.hc_quant
+        self.dense_mode == DenseQuantMode::Off && !self.hc_quant && !self.router_w8
     }
 
     pub fn quantizes_projections(&self) -> bool {
@@ -461,8 +463,21 @@ impl QuantLaneConfig {
         Ok(self)
     }
 
+    pub fn with_router_w8(mut self, enabled: bool) -> Self {
+        self.router_w8 = enabled;
+        self
+    }
+
+    /// Full composed opt-in quantized lane: `q4_mixed:q6proj_q4lm` + `hc_quant(8, 64)` + `router_w8`.
+    pub fn opt_in_full() -> Self {
+        Self::q6proj_q4lm()
+            .with_hc_quant(8, 64)
+            .expect("8-bit g64 hc_quant is valid")
+            .with_router_w8(true)
+    }
+
     pub fn parse(dense_raw: Option<&str>, variant_raw: Option<&str>) -> Result<Self> {
-        Self::parse_all(dense_raw, variant_raw, None, None, None)
+        Self::parse_all(dense_raw, variant_raw, None, None, None, None)
     }
 
     pub fn parse_all(
@@ -471,6 +486,7 @@ impl QuantLaneConfig {
         hc_quant_raw: Option<&str>,
         hc_bits_raw: Option<&str>,
         hc_gs_raw: Option<&str>,
+        router_w8_raw: Option<&str>,
     ) -> Result<Self> {
         let mode_str = dense_raw.unwrap_or("").trim().to_ascii_lowercase();
         let dense_mode = match mode_str.as_str() {
@@ -525,14 +541,15 @@ impl QuantLaneConfig {
                 Some(v) if !v.is_empty() => v.to_string(),
                 _ => "cat_g128".to_string(),
             };
-            let (proj_gs, lm_gs) = match variant.as_str() {
-                "cat_g128" => (128, 128),
-                "cat_g128_lm64" => (128, 64),
-                "cat_g64" => (64, 64),
-                "cat_g32" => (32, 32),
+            let (proj_gs, lm_gs, var_router_w8) = match variant.as_str() {
+                "cat_g128" => (128, 128, false),
+                "cat_g128_router_w8" => (128, 128, true),
+                "cat_g128_lm64" => (128, 64, false),
+                "cat_g64" => (64, 64, false),
+                "cat_g32" => (32, 32, false),
                 other => {
                     return Err(Error::Other(format!(
-                        "unsupported QWEN4_DENSE_QUANT_VARIANT={other:?}; expected 'cat_g128', 'cat_g128_lm64', 'cat_g64', or 'cat_g32'"
+                        "unsupported QWEN4_DENSE_QUANT_VARIANT={other:?}; expected 'cat_g128', 'cat_g128_router_w8', 'cat_g128_lm64', 'cat_g64', or 'cat_g32'"
                     )));
                 }
             };
@@ -544,6 +561,7 @@ impl QuantLaneConfig {
                 lm_bits: 8,
                 lm_group_size: lm_gs,
                 shared_group_size: 128,
+                router_w8: var_router_w8,
                 ..Self::default()
             }
         };
@@ -563,6 +581,9 @@ impl QuantLaneConfig {
             };
             cfg = cfg.with_hc_quant(bits, gs)?;
         }
+        if parse_opt_bool(router_w8_raw) {
+            cfg.router_w8 = true;
+        }
         Ok(cfg)
     }
 
@@ -572,12 +593,14 @@ impl QuantLaneConfig {
         let hc_quant = std::env::var("QWEN4_OPT_HC_QUANT").ok();
         let hc_bits = std::env::var("QWEN4_OPT_HC_QUANT_BITS").ok();
         let hc_gs = std::env::var("QWEN4_OPT_HC_QUANT_GS").ok();
+        let router_w8 = std::env::var("QWEN4_OPT_ROUTER_W8").ok();
         Self::parse_all(
             dense.as_deref(),
             variant.as_deref(),
             hc_quant.as_deref(),
             hc_bits.as_deref(),
             hc_gs.as_deref(),
+            router_w8.as_deref(),
         )
     }
 }
@@ -641,6 +664,14 @@ fn quant_lane_defaults_off_and_rejects_boolean() -> bool {
     let Ok(w8f) = QuantLaneConfig::parse(Some("w8_full"), None) else { return false; };
     let Ok(q4m) = QuantLaneConfig::parse(Some("q4_mixed"), None) else { return false; };
     let Ok(q4m_fb) = QuantLaneConfig::parse(Some("q4_mixed"), Some("cat_g128")) else { return false; };
+    let Ok(full) = QuantLaneConfig::parse_all(
+        Some("q4_mixed"),
+        None,
+        Some("1"),
+        None,
+        None,
+        Some("1"),
+    ) else { return false; };
     w8f.dense_mode == DenseQuantMode::W8Full
         && w8f.proj_bits == 8
         && w8f.proj_group_size == 128
@@ -649,6 +680,7 @@ fn quant_lane_defaults_off_and_rejects_boolean() -> bool {
         && w8f.shared_group_size == 128
         && q4m == QuantLaneConfig::q6proj_q4lm()
         && q4m_fb == QuantLaneConfig::q6proj_q4lm()
+        && full == QuantLaneConfig::opt_in_full()
 }
 
 fn minimal() -> String {

@@ -325,6 +325,12 @@ pub(crate) enum ExpertInputProj {
         sgu_q: QuantizedLinear,
         shared_dim: usize,
     },
+    Cat4W8 {
+        /// Concatenated `[gate, shared_gate, shared_up, shared_expert_gate]` affine W8.
+        proj_all_q: QuantizedLinear,
+        num_experts: usize,
+        shared_dim: usize,
+    },
 }
 
 #[derive(Clone)]
@@ -994,15 +1000,6 @@ impl Weights {
             let seg_w = take.bf16(&format!("{mlp}.shared_expert_gate.weight"), &[1, hidden])?;
             let sdown_bf16 = take.linear(&format!("{mlp}.shared_expert.down_proj"), hidden, shared)?;
             let (exp_input, shared_down) = if q_full {
-                let sgu_w = Array::concat(&[&sg_w, &su_w, &seg_w], 0)?;
-                drop((sg_w, su_w, seg_w));
-                let sgu_q = QuantizedLinear::from_bf16(
-                    stream,
-                    &sgu_w,
-                    quant.shared_group_size,
-                    8,
-                )?;
-                drop(sgu_w);
                 let sdown_q = QuantizedLinear::from_bf16(
                     stream,
                     &sdown_bf16.weight,
@@ -1010,14 +1007,38 @@ impl Weights {
                     8,
                 )?;
                 drop(sdown_bf16);
-                (
+                let input = if quant.router_w8 {
+                    let w_all = Array::concat(&[&gate_w, &sg_w, &su_w, &seg_w], 0)?;
+                    drop((gate_w, sg_w, su_w, seg_w));
+                    let proj_all_q = QuantizedLinear::from_bf16(
+                        stream,
+                        &w_all,
+                        quant.shared_group_size,
+                        8,
+                    )?;
+                    drop(w_all);
+                    ExpertInputProj::Cat4W8 {
+                        proj_all_q,
+                        num_experts: t.num_experts,
+                        shared_dim: shared,
+                    }
+                } else {
+                    let sgu_w = Array::concat(&[&sg_w, &su_w, &seg_w], 0)?;
+                    drop((sg_w, su_w, seg_w));
+                    let sgu_q = QuantizedLinear::from_bf16(
+                        stream,
+                        &sgu_w,
+                        quant.shared_group_size,
+                        8,
+                    )?;
+                    drop(sgu_w);
                     ExpertInputProj::SplitRouterBf16 {
                         gate: Linear { weight: gate_w },
                         sgu_q,
                         shared_dim: shared,
-                    },
-                    DenseLinear::Affine(sdown_q),
-                )
+                    }
+                };
+                (input, DenseLinear::Affine(sdown_q))
             } else {
                 let w_all = Array::concat(&[&gate_w, &sg_w, &su_w, &seg_w], 0)?;
                 drop((gate_w, sg_w, su_w, seg_w));
@@ -1217,22 +1238,11 @@ impl Weights {
                     shared_gate,
                     shared_up,
                     shared_expert_gate,
-                    ..
+                    proj_all,
                 } = &layer.experts.input
                 else {
                     return Err(Error::Contract("quantize_from_bf16 expects BF16 experts"));
                 };
-                let sgu_w = Array::concat(
-                    &[&shared_gate.weight, &shared_up.weight, &shared_expert_gate.weight],
-                    0,
-                )?;
-                let sgu_q = QuantizedLinear::from_bf16(
-                    stream,
-                    &sgu_w,
-                    quant.shared_group_size,
-                    8,
-                )?;
-                drop(sgu_w);
                 let sdown_bf16 = layer
                     .experts
                     .shared_down
@@ -1244,12 +1254,38 @@ impl Weights {
                     quant.shared_group_size,
                     8,
                 )?;
-                ExpertBlock {
-                    input: ExpertInputProj::SplitRouterBf16 {
+                let input = if quant.router_w8 {
+                    let proj_all_q = QuantizedLinear::from_bf16(
+                        stream,
+                        &proj_all.weight,
+                        quant.shared_group_size,
+                        8,
+                    )?;
+                    ExpertInputProj::Cat4W8 {
+                        proj_all_q,
+                        num_experts: layer.experts.num_experts,
+                        shared_dim: layer.experts.shared_dim,
+                    }
+                } else {
+                    let sgu_w = Array::concat(
+                        &[&shared_gate.weight, &shared_up.weight, &shared_expert_gate.weight],
+                        0,
+                    )?;
+                    let sgu_q = QuantizedLinear::from_bf16(
+                        stream,
+                        &sgu_w,
+                        quant.shared_group_size,
+                        8,
+                    )?;
+                    drop(sgu_w);
+                    ExpertInputProj::SplitRouterBf16 {
                         gate: gate.clone(),
                         sgu_q,
                         shared_dim: layer.experts.shared_dim,
-                    },
+                    }
+                };
+                ExpertBlock {
+                    input,
                     num_experts: layer.experts.num_experts,
                     hidden_size: layer.experts.hidden_size,
                     shared_dim: layer.experts.shared_dim,
@@ -1343,8 +1379,10 @@ impl Weights {
                     bytes += a.o.quant_bytes();
                 }
             }
-            if let ExpertInputProj::SplitRouterBf16 { sgu_q, .. } = &layer.experts.input {
-                bytes += sgu_q.nbytes();
+            match &layer.experts.input {
+                ExpertInputProj::Bf16 { .. } => {}
+                ExpertInputProj::SplitRouterBf16 { sgu_q, .. } => bytes += sgu_q.nbytes(),
+                ExpertInputProj::Cat4W8 { proj_all_q, .. } => bytes += proj_all_q.nbytes(),
             }
             bytes += layer.experts.shared_down.quant_bytes();
         }

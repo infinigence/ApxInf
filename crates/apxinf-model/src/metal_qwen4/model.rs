@@ -384,7 +384,15 @@ impl ExpertRead {
             && matches!(&block.input, ExpertInputProj::Bf16 { proj_all, .. } if proj_all.weight.shape() == [ne + 2 * ks + 1, k] && proj_all.weight.dtype() == MlxDType::BF16)
             && matches!(&block.shared_down, DenseLinear::Bf16(l) if l.weight.shape() == [k, ks] && l.weight.dtype() == MlxDType::BF16);
         let can_fuse_w8 = base_geom
-            && matches!(&block.input, ExpertInputProj::SplitRouterBf16 { gate, sgu_q, .. } if gate.weight.shape() == [ne, k] && gate.weight.dtype() == MlxDType::BF16 && sgu_q.bits == 8)
+            && match &block.input {
+                ExpertInputProj::SplitRouterBf16 { gate, sgu_q, .. } => {
+                    gate.weight.shape() == [ne, k]
+                        && gate.weight.dtype() == MlxDType::BF16
+                        && sgu_q.bits == 8
+                }
+                ExpertInputProj::Cat4W8 { proj_all_q, .. } => proj_all_q.bits == 8,
+                ExpertInputProj::Bf16 { .. } => false,
+            }
             && matches!(&block.shared_down, DenseLinear::Affine(q) if q.bits == 8 && (q.group_size == 32 || q.group_size == 64 || q.group_size == 128) && ks % (q.group_size as usize) == 0);
 
         let gate_wv = block.gate_proj.weight.offset0_first_slice()?;
@@ -438,13 +446,20 @@ impl ExpertRead {
                 }
             }
             if can_fuse_w8 && a[0].dtype() == MlxDType::BF16 && a[0].shape() == [1, 1, k] {
-                if let (
-                    ExpertInputProj::SplitRouterBf16 { gate, sgu_q, .. },
-                    DenseLinear::Affine(sdown_q),
-                ) = (&captured.input, &captured.shared_down)
-                {
-                    let logits = gate.call(&a[0])?;
-                    let sgu_proj = sgu_q.call(&a[0])?;
+                if let DenseLinear::Affine(sdown_q) = &captured.shared_down {
+                    let (logits, sgu_buf, sg_off, su_off, gate_off) = match &captured.input {
+                        ExpertInputProj::SplitRouterBf16 { gate, sgu_q, .. } => {
+                            let logits = gate.call(&a[0])?;
+                            let sgu_proj = sgu_q.call(&a[0])?;
+                            (logits, sgu_proj, 0usize, ks, 2 * ks)
+                        }
+                        ExpertInputProj::Cat4W8 { proj_all_q, .. } => {
+                            let proj_q = proj_all_q.call(&a[0])?;
+                            let logits = proj_q.slice_axis(2, 0, ne)?;
+                            (logits, proj_q, ne, ne + ks, ne + 2 * ks)
+                        }
+                        ExpertInputProj::Bf16 { .. } => unreachable!(),
+                    };
                     let (indices, scores) = fused.router_softmax_topk(&logits, top_k)?;
                     let x_act = fused.gather_gate_up_swiglu(
                         &a[0],
@@ -462,8 +477,8 @@ impl ExpertRead {
                         &down_sv,
                         &indices,
                         &scores,
-                        &sgu_proj,
-                        &sgu_proj,
+                        &sgu_buf,
+                        &sgu_buf,
                         &sdown_q.weight,
                         &sdown_q.scales,
                         &sdown_q.biases,
@@ -471,9 +486,9 @@ impl ExpertRead {
                         ks,
                         sdown_q.group_size as usize,
                         k,
-                        0,
-                        ks,
-                        2 * ks,
+                        sg_off,
+                        su_off,
+                        gate_off,
                     )?;
                     return Ok(vec![out]);
                 }
@@ -798,9 +813,18 @@ fn expert_block(
     top_k: usize,
     normalize: bool,
 ) -> Result<Array> {
-    let gates = match &block.input {
-        ExpertInputProj::Bf16 { gate, .. } => gate.call(x)?,
-        ExpertInputProj::SplitRouterBf16 { gate, .. } => gate.call(x)?,
+    let (gates, cat4_out) = match &block.input {
+        ExpertInputProj::Bf16 { gate, .. } => (gate.call(x)?, None),
+        ExpertInputProj::SplitRouterBf16 { gate, .. } => (gate.call(x)?, None),
+        ExpertInputProj::Cat4W8 {
+            proj_all_q,
+            num_experts,
+            ..
+        } => {
+            let proj = proj_all_q.call(x)?;
+            let g = proj.slice_axis(2, 0, *num_experts)?;
+            (g, Some(proj))
+        }
     };
     // The reference softmaxes the router logits in FP32.
     let probs = gates.softmax_with(-1, true)?;
@@ -901,6 +925,22 @@ fn expert_block(
                 sgu.slice_axis(2, 0, ks)?,
                 sgu.slice_axis(2, ks, 2 * ks)?,
                 sgu.slice_axis(2, 2 * ks, 2 * ks + 1)?,
+            )
+        }
+        ExpertInputProj::Cat4W8 {
+            num_experts,
+            shared_dim,
+            ..
+        } => {
+            let proj = cat4_out
+                .as_ref()
+                .ok_or_else(|| Error::Other("Cat4W8 missing concatenated projection".into()))?;
+            let ne = *num_experts;
+            let ks = *shared_dim;
+            (
+                proj.slice_axis(2, ne, ne + ks)?,
+                proj.slice_axis(2, ne + ks, ne + 2 * ks)?,
+                proj.slice_axis(2, ne + 2 * ks, ne + 2 * ks + 1)?,
             )
         }
     };
