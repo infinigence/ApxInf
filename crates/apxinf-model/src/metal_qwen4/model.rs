@@ -24,7 +24,7 @@ use apxinf_core::{Error, Result};
 use apxinf_mlx::fusions::{
     CausalDepthwiseConv, GatedDeltaLayout, GatedDeltaRecurrence, HalfSplitRope,
 };
-use apxinf_mlx::{Array, Compiled, MlxDType, Stream};
+use apxinf_mlx::{Array, Compiled, FusedHyperRead, HyperReadWeights, MlxDType, Stream};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -84,6 +84,9 @@ pub struct Qwen4Model {
     rope: HalfSplitRope,
     /// Kept for the per-layer-embedding path, which calls it eagerly.
     depthwise: Rc<CausalDepthwiseConv>,
+    /// Shared fused Metal kernels for all 81 hyper-connection read sites.
+    #[allow(dead_code)]
+    fused_hc: Rc<FusedHyperRead>,
     /// Compiled reads, one per layer site in `weights.layers` order.
     hc: Vec<LayerHc>,
     experts: Vec<ExpertRead>,
@@ -195,15 +198,15 @@ fn hyper_write(hyper: &Array, branch: &Array, gate: &Array, groups: usize, width
     Ok(hyper.add(&injection.reshape(&shape)?)?)
 }
 
-/// One hyper-connection site's read, traced once for single-token decode and
-/// run eagerly for multi-token prefill.
+/// One hyper-connection site's read: three fused bit-exact Metal kernels
+/// replayed inside `Compiled` for single-token BF16 decode, and eager MLX
+/// primitives for multi-token prefill.
 ///
-/// The eager form builds about twenty operators here, including a transpose per
-/// projection, and there are 81 sites per token, so the decode step rebuilt this
-/// graph 81 times. MLX's compiler folds the elementwise chain and hoists the
-/// transposes for the repeated `[1, 1, *]` decode shape. Multi-token prefill
-/// shapes appear once per request, so tracing them pays compile overhead with no
-/// replay benefit; they stay on the eager path.
+/// All 81 sites share one `Rc<FusedHyperRead>` so the Metal library is built
+/// once rather than 81 times. Wrapping the decode call in `Compiled` eliminates
+/// the per-step host FFI overhead across all 81 sites while preserving the
+/// three-launch device schedule. Multi-token prefill shapes appear once per
+/// request and stay on the eager path with zero trace tax.
 struct HyperRead {
     call: Compiled,
     weights: Rc<HcWeights>,
@@ -216,6 +219,7 @@ struct HyperRead {
 impl HyperRead {
     fn new(
         stream: &Stream,
+        fused: Rc<FusedHyperRead>,
         hc: &HyperConnection,
         groups: usize,
         width: usize,
@@ -228,8 +232,13 @@ impl HyperRead {
             if a.len() != 1 {
                 return Err(Error::Other("hyper read takes one stream".into()));
             }
-            let normed = hyper_norm(&a[0], &captured.norm, groups, width, eps)?;
-            let (mixed, injection) = hyper_mix(&captured, &normed, groups, width)?;
+            let w = HyperReadWeights {
+                norm: &captured.norm,
+                down: &captured.down.weight,
+                up: &captured.up.weight,
+                inject: captured.inject.as_ref().map(|l| &l.weight),
+            };
+            let (mixed, injection) = fused.call(&a[0], &w)?;
             let mut out = vec![mixed];
             if let Some(gate) = injection {
                 out.push(gate);
@@ -248,7 +257,7 @@ impl HyperRead {
 
     /// `written -> (mixed, injection)`. The gate is absent on the final mixer.
     fn read(&self, written: &Array) -> Result<(Array, Option<Array>)> {
-        if written.shape().get(1).copied() != Some(1) {
+        if written.shape().get(1).copied() != Some(1) || written.dtype() != MlxDType::BF16 {
             let normed = hyper_norm(written, &self.weights.norm, self.groups, self.width, self.eps)?;
             return hyper_mix(&self.weights, &normed, self.groups, self.width);
         }
@@ -706,17 +715,40 @@ impl Qwen4Model {
         let groups = config.text.hc_count;
         let width = config.text.hidden_size;
         let eps = config.text.rms_norm_eps;
+        let fused_hc =
+            FusedHyperRead::new(&stream, groups, width, config.text.hc_lowrank, eps)?;
         let hc = weights
             .layers
             .iter()
             .map(|layer| {
                 Ok(LayerHc {
-                    attn: HyperRead::new(&stream, &layer.attn_hc, groups, width, eps)?,
-                    mlp: HyperRead::new(&stream, &layer.mlp_hc, groups, width, eps)?,
+                    attn: HyperRead::new(
+                        &stream,
+                        Rc::clone(&fused_hc),
+                        &layer.attn_hc,
+                        groups,
+                        width,
+                        eps,
+                    )?,
+                    mlp: HyperRead::new(
+                        &stream,
+                        Rc::clone(&fused_hc),
+                        &layer.mlp_hc,
+                        groups,
+                        width,
+                        eps,
+                    )?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let mixer_hc = HyperRead::new(&stream, &weights.mixer, groups, width, eps)?;
+        let mixer_hc = HyperRead::new(
+            &stream,
+            Rc::clone(&fused_hc),
+            &weights.mixer,
+            groups,
+            width,
+            eps,
+        )?;
         let experts = weights
             .layers
             .iter()
@@ -750,6 +782,7 @@ impl Qwen4Model {
             weights,
             rope,
             depthwise,
+            fused_hc,
             hc,
             experts,
             gated,

@@ -110,7 +110,7 @@ pub(crate) struct SparseAttention {
 pub(crate) struct PerLayerEmbedding {
     /// One byte table per shard, kept on the host. Only the rows a request
     /// actually addresses are read, so the table is never resident twice.
-    pub shards: Vec<Vec<u8>>,
+    pub shards: std::sync::Arc<Vec<Vec<u8>>>,
     pub shard_rows: usize,
     pub head_dim: usize,
     pub scale: f32,
@@ -595,7 +595,7 @@ impl Weights {
                     shards.push(bytes);
                 }
                 Some(PerLayerEmbedding {
-                    shards,
+                    shards: std::sync::Arc::new(shards),
                     shard_rows,
                     head_dim,
                     scale: reader.f32_scalar(&format!("{ngram}.weight_scale"))?,
