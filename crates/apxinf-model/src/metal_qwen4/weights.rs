@@ -82,6 +82,8 @@ pub(crate) struct HyperConnection {
 pub(crate) struct GatedDelta {
     pub qkv: Linear,
     pub z: Linear,
+    /// Concatenated `[qkv, z]` backing tensor; `qkv` and `z` above are zero-copy slices.
+    pub qkv_z: Linear,
     pub b: Linear,
     pub a: Linear,
     pub out: Linear,
@@ -101,6 +103,8 @@ pub(crate) struct SparseAttention {
     pub q_norm: Array,
     pub k_norm: Array,
     pub index_qk: Linear,
+    /// Concatenated `[q, k, v, index_qk]` backing tensor; the four linears above are zero-copy slices.
+    pub qkv_idx: Linear,
     pub index_q_norm: Array,
     pub index_k_norm: Array,
 }
@@ -522,20 +526,34 @@ impl Weights {
             let mlp_hc = hyper(&mut take, &format!("{base}.mlp_hyper_connection"), true)?;
 
             let mixer_block = if config.is_attention(index) {
+                let q_rows = heads * head_dim * 2;
+                let k_rows = kv_heads * head_dim;
+                let v_rows = kv_heads * head_dim;
+                let idx_rows = (index_heads + t.indexer_kv_heads) * index_dim;
+                let q_w = take.bf16(&format!("{base}.self_attn.q_proj.weight"), &[q_rows, hidden])?;
+                let k_w = take.bf16(&format!("{base}.self_attn.k_proj.weight"), &[k_rows, hidden])?;
+                let v_w = take.bf16(&format!("{base}.self_attn.v_proj.weight"), &[v_rows, hidden])?;
+                let idx_w = take.bf16(
+                    &format!("{base}.self_attn.indexer.index_qk_proj.weight"),
+                    &[idx_rows, hidden],
+                )?;
+                let qkv_idx_w = Array::concat(&[&q_w, &k_w, &v_w, &idx_w], 0)?;
+                stream.eval(std::slice::from_ref(&qkv_idx_w))?;
+                let o1 = q_rows;
+                let o2 = o1 + k_rows;
+                let o3 = o2 + v_rows;
+                let o4 = o3 + idx_rows;
                 Mixer::SparseAttention(SparseAttention {
                     // The query projection carries a fused output gate, so it is
                     // twice the head width.
-                    q: take.linear(&format!("{base}.self_attn.q_proj"), heads * head_dim * 2, hidden)?,
-                    k: take.linear(&format!("{base}.self_attn.k_proj"), kv_heads * head_dim, hidden)?,
-                    v: take.linear(&format!("{base}.self_attn.v_proj"), kv_heads * head_dim, hidden)?,
+                    q: Linear { weight: qkv_idx_w.slice_axis(0, 0, o1)? },
+                    k: Linear { weight: qkv_idx_w.slice_axis(0, o1, o2)? },
+                    v: Linear { weight: qkv_idx_w.slice_axis(0, o2, o3)? },
                     o: take.linear(&format!("{base}.self_attn.o_proj"), hidden, heads * head_dim)?,
                     q_norm: take.norm(&format!("{base}.self_attn.q_norm.weight"), head_dim)?,
                     k_norm: take.norm(&format!("{base}.self_attn.k_norm.weight"), head_dim)?,
-                    index_qk: take.linear(
-                        &format!("{base}.self_attn.indexer.index_qk_proj"),
-                        (index_heads + t.indexer_kv_heads) * index_dim,
-                        hidden,
-                    )?,
+                    index_qk: Linear { weight: qkv_idx_w.slice_axis(0, o3, o4)? },
+                    qkv_idx: Linear { weight: qkv_idx_w },
                     index_q_norm: take.norm(
                         &format!("{base}.self_attn.indexer.q_layernorm.weight"),
                         index_dim,
@@ -546,9 +564,14 @@ impl Weights {
                     )?,
                 })
             } else {
+                let qkv_w = take.bf16(&format!("{base}.linear_attn.in_proj_qkv.weight"), &[conv_dim, hidden])?;
+                let z_w = take.bf16(&format!("{base}.linear_attn.in_proj_z.weight"), &[value_dim, hidden])?;
+                let qkv_z_w = Array::concat(&[&qkv_w, &z_w], 0)?;
+                stream.eval(std::slice::from_ref(&qkv_z_w))?;
                 Mixer::GatedDelta(GatedDelta {
-                    qkv: take.linear(&format!("{base}.linear_attn.in_proj_qkv"), conv_dim, hidden)?,
-                    z: take.linear(&format!("{base}.linear_attn.in_proj_z"), value_dim, hidden)?,
+                    qkv: Linear { weight: qkv_z_w.slice_axis(0, 0, conv_dim)? },
+                    z: Linear { weight: qkv_z_w.slice_axis(0, conv_dim, conv_dim + value_dim)? },
+                    qkv_z: Linear { weight: qkv_z_w },
                     b: take.linear(
                         &format!("{base}.linear_attn.in_proj_b"),
                         t.linear_num_value_heads,

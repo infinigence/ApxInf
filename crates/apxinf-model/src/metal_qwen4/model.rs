@@ -25,8 +25,8 @@ use apxinf_mlx::fusions::{
     CausalDepthwiseConv, GatedDeltaLayout, GatedDeltaRecurrence, HalfSplitRope,
 };
 use apxinf_mlx::{
-    Array, CertifiedLmHead, Compiled, FusedHyperRead, FusedMoeDecode, HyperReadWeights, MlxDType,
-    QsaIndexerScores, Stream,
+    Array, CertifiedLmHead, Compiled, FusedHyperRead, FusedMoeDecode, FusedQsaDecode,
+    GdnDecodeStep, HyperReadWeights, MlxDType, QsaIndexerScores, Stream,
 };
 use std::path::Path;
 use std::rc::Rc;
@@ -76,8 +76,9 @@ enum LayerState {
 struct PleState {
     /// Trailing rows of the dilated convolution input.
     conv: Array,
-    /// Trailing token ids that seed the next n-gram hash.
-    history: Array,
+    /// Trailing token ids kept on the host to seed the next n-gram hash without
+    /// a mid-graph GPU synchronization.
+    history: Vec<i64>,
 }
 
 pub struct Qwen4Model {
@@ -85,6 +86,8 @@ pub struct Qwen4Model {
     stream: Stream,
     weights: Weights,
     rope: HalfSplitRope,
+    /// Precomputed F32 RoPE inverse frequencies `[rotary_dim / 2]`.
+    inv_freq: Array,
     /// Kept for the per-layer-embedding path, which calls it eagerly.
     depthwise: Rc<CausalDepthwiseConv>,
     /// Shared fused Metal kernels for all 81 hyper-connection read sites.
@@ -93,6 +96,11 @@ pub struct Qwen4Model {
     /// Shared fused Metal kernels for all 40 single-token MoE decode blocks.
     #[allow(dead_code)]
     fused_moe: Rc<FusedMoeDecode>,
+    /// Shared single-launch fused Metal kernel for all 30 GDN decode layers.
+    #[allow(dead_code)]
+    fused_gdn: Option<Rc<GdnDecodeStep>>,
+    /// Shared fused Metal kernels for all 10 single-token QSA decode layers.
+    fused_qsa: Rc<FusedQsaDecode>,
     /// Fused BF16->FP32 MMA scorer matching the reference prefill QSA indexer.
     qsa_scores: QsaIndexerScores,
     /// Certified q8 g64 argmax screen for greedy single-token `lm_head` steps.
@@ -412,10 +420,15 @@ struct GatedSeam {
 fn gated_compiled(
     stream: &Stream,
     weights: Rc<GatedDelta>,
+    fused_gdn: Option<Rc<GdnDecodeStep>>,
     recurrence: Rc<GatedDeltaRecurrence>,
     depthwise: Rc<CausalDepthwiseConv>,
     config: Config,
 ) -> Result<Compiled> {
+    let hk = config.text.linear_num_key_heads;
+    let hv = config.text.linear_num_value_heads;
+    let conv_dim = config.conv_dim();
+    let value_dim = config.value_dim();
     Compiled::new(stream, 3, move |a| {
         if a.len() != 3 {
             return Err(Error::Other(
@@ -423,6 +436,36 @@ fn gated_compiled(
             ));
         }
         let tokens = a[0].shape()[1];
+        if let Some(fused) = &fused_gdn {
+            if tokens == 1
+                && a[0].dtype() == MlxDType::BF16
+                && a[1].dtype() == MlxDType::BF16
+                && a[2].dtype() == MlxDType::F32
+                && weights.qkv_z.weight.shape()[0] == conv_dim + value_dim
+            {
+                let qkv_z = weights.qkv_z.call(&a[0])?;
+                let qkv = qkv_z.slice_axis(2, 0, conv_dim)?;
+                let z = qkv_z.slice_axis(2, conv_dim, conv_dim + value_dim)?;
+                let b = weights.b.call(&a[0])?;
+                let a_in = weights.a.call(&a[0])?;
+                let (next_conv, next_recurrent, gated) = fused.call(
+                    &qkv,
+                    &z,
+                    &b,
+                    &a_in,
+                    &a[1],
+                    &weights.conv.weight,
+                    &weights.a_log,
+                    &weights.dt_bias,
+                    &a[2],
+                    &weights.norm,
+                    hk,
+                    hv,
+                )?;
+                let out = weights.out.call(&gated)?;
+                return Ok(vec![out, next_conv, next_recurrent]);
+            }
+        }
         let (out, conv, recurrent) = gated_delta(
             &weights,
             &recurrence,
@@ -441,6 +484,7 @@ impl GatedSeam {
     fn new(
         stream: &Stream,
         weights: &GatedDelta,
+        fused_gdn: Option<Rc<GdnDecodeStep>>,
         recurrence: Rc<GatedDeltaRecurrence>,
         recurrence_prefill: Rc<GatedDeltaRecurrence>,
         depthwise: Rc<CausalDepthwiseConv>,
@@ -450,6 +494,7 @@ impl GatedSeam {
         let decode = gated_compiled(
             stream,
             Rc::clone(&weights),
+            fused_gdn,
             Rc::clone(&recurrence),
             Rc::clone(&depthwise),
             config.clone(),
@@ -682,95 +727,56 @@ fn expert_block(
     routed.add(&shared.mul(&shared_scale)?)
 }
 
-/// Shift a token window right by `shift`, breaking at the end-of-sequence id.
-fn shift_right_ignore_eos(
-    tokens: &Array,
-    shift: usize,
-    eos: i64,
-) -> Result<Array> {
-    if shift == 0 {
-        return Ok(tokens.clone());
-    }
-    let length = tokens.shape()[1];
-    let positions = Array::arange(tokens.stream(), 0.0, length as f32, 1.0, MlxDType::I64)?;
-    let eos_value = Array::from_i32(tokens.stream(), &[1], &[eos as i32])?.cast(MlxDType::I64)?;
-    let eos_positions = tokens.equal(&eos_value)?.cast(MlxDType::I64)?.where_select(
-        &positions.reshape(&[1, length])?,
-        &Array::full(tokens.stream(), &[1, length], &scalar(tokens, -1.0)?, MlxDType::I64)?,
-    )?;
-    let inclusive = eos_positions.cummax(1, false, true)?;
-    let previous = Array::concat(
-        &[
-            &Array::full(tokens.stream(), &[1, 1], &scalar(tokens, -1.0)?, MlxDType::I64)?,
-            &inclusive.slice_axis(1, 0, length - 1)?,
-        ],
-        1,
-    )?;
-    let segment_start = previous.add(&scalar(&previous, 1.0)?)?;
-    let position_in_segment = positions.reshape(&[1, length])?.sub(&segment_start)?;
-    let source = positions.sub(&scalar(&positions, shift as f64)?)?;
-    let clamped = source.maximum(&Array::zeros(tokens.stream(), &[length], MlxDType::I64)?)?;
-    let gather = clamped.reshape(&[1, length])?.broadcast_to(&[1, length])?;
-    let shifted = tokens.take_along_axis(&gather, 1)?;
-    let valid = position_in_segment
-        .greater_equal(&scalar(&position_in_segment, shift as f64)?)?
-        .logical_and(&source.reshape(&[1, length])?.greater_equal(&Array::zeros(
-            tokens.stream(),
-            &[1, length],
-            MlxDType::I64,
-        )?)?)?;
-    valid.where_select(&shifted, &eos_value.reshape(&[1, 1])?.broadcast_to(&[1, length])?)
-}
-
-/// Hash the trailing n-gram context into one row index per head.
-/// Build an int64 array from 64-bit values.
+/// Hash the trailing n-gram context into one row index per head on the host.
 ///
-/// The n-gram multipliers and head tables exceed the 32-bit range, so they
-/// must be uploaded as int64 rather than narrowed.
-fn i64_array(stream: &Stream, shape: &[usize], values: &[i64]) -> Result<Array> {
-    let mut bytes = Vec::with_capacity(values.len() * 8);
-    for &v in values {
-        bytes.extend_from_slice(&v.to_le_bytes());
-    }
-    Array::from_bytes(stream, shape, MlxDType::I64, &bytes)
-}
-
-/// Hash the trailing n-gram context into one row index per head.
-///
-/// The bigram block uses `t * m0 ^ (t-1) * m1`; the trigram block adds
-/// `(t-2) * m2`. All arithmetic is int64.
-fn ngram_indices(
-    history: &Array,
+/// Matches MLX's int64 `remainder` (Euclidean floor-mod for positive `sz`) and
+/// EOS segment resets bit-for-bit, avoiding a mid-graph GPU synchronization at
+/// the per-layer embedding site.
+fn ngram_indices_host(
+    history: &[i64],
     length: usize,
     ple: &PerLayerEmbedding,
     ngram_size: usize,
     heads_per_ngram: usize,
     eos: i64,
-) -> Result<Array> {
-    let shifted: Vec<Array> = (0..ngram_size)
-        .map(|s| shift_right_ignore_eos(history, s, eos))
-        .collect::<Result<_>>()?;
-    let mut blocks = Vec::new();
-    for ngram in 2..=ngram_size {
-        let start = (ngram - 2) * heads_per_ngram;
-        let end = start + heads_per_ngram;
-        let m0 = i64_array(history.stream(), &[1], &[ple.multipliers[0]])?;
-        let mut mixed = shifted[0].mul(&m0)?;
-        for position in 1..ngram {
-            let factor = i64_array(history.stream(), &[1], &[ple.multipliers[position]])?;
-            mixed = mixed.bitwise_xor(&shifted[position].mul(&factor)?)?;
+) -> Vec<i64> {
+    let total = history.len();
+    let mut seg_start = Vec::with_capacity(total);
+    let mut last_eos = -1i64;
+    for (p, &tok) in history.iter().enumerate() {
+        seg_start.push(last_eos + 1);
+        if tok == eos {
+            last_eos = p as i64;
         }
-        let sizes = i64_array(history.stream(), &[heads_per_ngram], &ple.head_sizes[start..end])?;
-        let offsets = i64_array(history.stream(), &[heads_per_ngram], &ple.head_offsets[start..end])?;
-        let ids = mixed
-            .reshape(&[1, history.shape()[1], 1])?
-            .remainder(&sizes.reshape(&[1, 1, heads_per_ngram])?)?
-            .add(&offsets.reshape(&[1, 1, heads_per_ngram])?)?;
-        blocks.push(ids);
     }
-    let axis = blocks[0].shape().len() - 1;
-    let all = Array::concat(&blocks.iter().collect::<Vec<_>>(), axis)?;
-    all.slice_axis(1, all.shape()[1] - length, all.shape()[1])
+    let heads = (ngram_size - 1) * heads_per_ngram;
+    let start_pos = total - length;
+    let mut out = Vec::with_capacity(length * heads);
+    let mut sh = vec![eos; ngram_size];
+    for p in start_pos..total {
+        let pos_in_seg = (p as i64) - seg_start[p];
+        sh[0] = history[p];
+        for s in 1..ngram_size {
+            if pos_in_seg >= s as i64 && p >= s {
+                sh[s] = history[p - s];
+            } else {
+                sh[s] = eos;
+            }
+        }
+        for ngram in 2..=ngram_size {
+            let start = (ngram - 2) * heads_per_ngram;
+            let mut mixed = sh[0].wrapping_mul(ple.multipliers[0]);
+            for position in 1..ngram {
+                mixed ^= sh[position].wrapping_mul(ple.multipliers[position]);
+            }
+            for h in 0..heads_per_ngram {
+                let sz = ple.head_sizes[start + h];
+                let rem = mixed.rem_euclid(sz);
+                out.push(rem + ple.head_offsets[start + h]);
+            }
+        }
+    }
+    out
 }
 
 impl Qwen4Model {
@@ -785,6 +791,19 @@ impl Qwen4Model {
         let recurrence_prefill =
             Rc::new(GatedDeltaRecurrence::with_layout(&stream, GatedDeltaLayout::Pipelined16)?);
         let rope = HalfSplitRope::new(&stream, config.rotary_dim())?;
+        // Inverse frequencies as `1 / theta^(2i / rotary)`, formed in FP32 and
+        // raised to `theta` before the reciprocal (matching reference bit-for-bit).
+        let rotary = config.rotary_dim();
+        let half = rotary / 2;
+        let theta = config.text.rope_parameters.rope_theta;
+        let inv_freq = Array::scalar(&stream, theta, MlxDType::F32)?
+            .pow(
+                &Array::arange(&stream, 0.0, rotary as f32, 2.0, MlxDType::F32)?
+                    .div(&Array::scalar(&stream, rotary as f32, MlxDType::F32)?)?,
+            )?
+            .reshape(&[half])?;
+        let inv_freq = Array::scalar(&stream, 1.0, MlxDType::F32)?.div(&inv_freq)?;
+        stream.eval(std::slice::from_ref(&inv_freq))?;
         let depthwise = Rc::new(CausalDepthwiseConv::new(&stream)?);
         let groups = config.text.hc_count;
         let width = config.text.hidden_size;
@@ -792,6 +811,24 @@ impl Qwen4Model {
         let fused_hc =
             FusedHyperRead::new(&stream, groups, width, config.text.hc_lowrank, eps)?;
         let fused_moe = FusedMoeDecode::new(&stream)?;
+        let fused_gdn = if config.text.linear_key_head_dim == 128
+            && config.text.linear_value_head_dim == 128
+            && config.text.linear_conv_kernel_dim == 4
+        {
+            Some(GdnDecodeStep::new(
+                &stream,
+                config.text.linear_key_head_dim,
+                eps,
+            )?)
+        } else {
+            None
+        };
+        let fused_qsa = FusedQsaDecode::new(
+            &stream,
+            eps,
+            config.text.indexer_head_dim,
+            config.text.head_dim,
+        )?;
         let qsa_scores = QsaIndexerScores::new(&stream)?;
         let lm_head_screen = if weights.lm_head.weight.dtype() == MlxDType::BF16
             && weights.lm_head.weight.shape().len() == 2
@@ -853,6 +890,7 @@ impl Qwen4Model {
                 Mixer::GatedDelta(g) => Ok(Some(GatedSeam::new(
                     &stream,
                     g,
+                    fused_gdn.clone(),
                     Rc::clone(&recurrence),
                     Rc::clone(&recurrence_prefill),
                     Rc::clone(&depthwise),
@@ -866,9 +904,12 @@ impl Qwen4Model {
             stream,
             weights,
             rope,
+            inv_freq,
             depthwise,
             fused_hc,
             fused_moe,
+            fused_gdn,
+            fused_qsa,
             qsa_scores,
             lm_head_screen,
             lm_head_certified_calls: 0,
@@ -981,7 +1022,20 @@ impl Qwen4Model {
         }
         if let Some(ple) = &self.ple_state {
             arrays.push(ple.conv.clone());
-            arrays.push(ple.history.clone());
+        }
+        self.stream.eval(&arrays)
+    }
+
+    /// Evaluate `target` together with all GDN recurrent/conv states in one
+    /// graph submission so compiled GDN state is materialized before publication.
+    fn eval_step_with_gdn_state(&self, target: &Array) -> Result<()> {
+        let mut arrays = Vec::with_capacity(self.state.len() * 2 + 1);
+        arrays.push(target.clone());
+        for layer_state in &self.state {
+            if let LayerState::GatedDelta { conv, recurrent } = layer_state {
+                arrays.push(conv.clone());
+                arrays.push(recurrent.clone());
+            }
         }
         self.stream.eval(&arrays)
     }
@@ -1025,7 +1079,7 @@ impl Qwen4Model {
             if let Some(screen) = &self.lm_head_screen {
                 self.lm_head_certified_calls += 1;
                 let cert = screen.argmax_certified(&last)?;
-                self.stream.eval(std::slice::from_ref(&cert))?;
+                self.eval_step_with_gdn_state(&cert)?;
                 let id = cert.to_i32_scalar()?;
                 if id >= 0 {
                     return Ok(id as u32);
@@ -1038,7 +1092,7 @@ impl Qwen4Model {
             }
             let logits = self.weights.lm_head.call(&last)?;
             let next = logits.argmax(-1)?;
-            self.stream.eval(&[next.clone()])?;
+            self.eval_step_with_gdn_state(&next)?;
             next.to_u32_scalar()
         })();
         match result {
@@ -1130,8 +1184,7 @@ impl Qwen4Model {
                 let (added, ple_next) = self.per_layer_embedding(
                     ple,
                     &hidden,
-                    &ids_array,
-                    tokens,
+                    token_ids,
                     previous_ple.take(),
                 )?;
                 hidden = hidden.add(&added)?;
@@ -1197,59 +1250,44 @@ impl Qwen4Model {
         Ok(Some(last))
     }
 
-    /// Per-layer embedding: hashed n-gram lookup, gated value, dilated
-    /// convolution. Returns the additive contribution and the next state.
+    /// Per-layer embedding: host-side hashed n-gram lookup (zero mid-graph GPU
+    /// sync), gated value, dilated convolution. Returns the additive
+    /// contribution and the next state.
     fn per_layer_embedding(
         &self,
         ple: &PerLayerEmbedding,
         hidden: &Array,
-        ids: &Array,
-        tokens: usize,
+        token_ids: &[u32],
         state: Option<PleState>,
     ) -> Result<(Array, PleState)> {
         let t = &self.config.text;
+        let tokens = token_ids.len();
         let groups = t.hc_count;
         let width = t.hidden_size;
         let heads = self.config.ngram_heads();
-        let head_dim = self.config.ple_dim() / heads;
         let context = t.ngram_size - 1;
         let state_len = self.config.ple_state_len();
+        let eos = t.eos_token_id as i64;
 
-        let history = match &state {
-            Some(s) => Array::concat(&[&s.history, &ids.cast(MlxDType::I64)?], 1)?,
-            None => Array::concat(
-                &[
-                    &Array::full(
-                        &self.stream,
-                        &[1, context],
-                        &Array::scalar(&self.stream, t.eos_token_id as f32, MlxDType::I64)?,
-                        MlxDType::I64,
-                    )?,
-                    &ids.cast(MlxDType::I64)?,
-                ],
-                1,
-            )?,
-        };
-        let total = history.shape()[1];
-        let next_history = history.slice_axis(1, total - context, total)?;
+        let mut history_ids = Vec::with_capacity(context + tokens);
+        match &state {
+            Some(s) => history_ids.extend_from_slice(&s.history),
+            None => history_ids.resize(context, eos),
+        }
+        history_ids.extend(token_ids.iter().map(|&id| id as i64));
+        let total = history_ids.len();
+        let next_history = history_ids[total - context..].to_vec();
 
-        let indices = ngram_indices(
-            &history,
+        // Compute n-gram hash indices on the host and read the addressed rows
+        // straight from the host-resident shard table without syncing the GPU.
+        let host_indices = ngram_indices_host(
+            &history_ids,
             tokens,
             ple,
             t.ngram_size,
             t.heads_per_ngram,
-            t.eos_token_id as i64,
-        )?;
-        // Row lookup: one shard per row, selected by the row index.
-        // Row lookup: each head's row index selects a shard and an offset
-        // inside it. The table stays on the host and only the addressed rows
-        // are read, so it is never resident on the device as well.
-        let host_indices: Vec<i64> = indices.to_bytes().map(|bytes| {
-            bytes.chunks_exact(8)
-                .map(|c| i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
-                .collect()
-        })?;
+            eos,
+        );
         let head_dim = ple.head_dim;
         let mut gathered = Vec::with_capacity(tokens * heads * head_dim);
         for token in 0..tokens {
@@ -1316,12 +1354,6 @@ impl Qwen4Model {
         let normed = hyper_norm(&gated, &ple.norm_conv, groups, width, t.rms_norm_eps)?;
 
         // Dilated causal convolution with `taps` taps at stride `dilation`.
-        //
-        // The convolution kernel reads zero history, returns one row per input
-        // row, and has no dilation argument. A dilated causal convolution over
-        // the current step therefore needs, for output row t, the input rows
-        // t, t - d, t - 2d, ... t - (taps-1)d. Those are gathered into a
-        // `taps`-row window per output row and the kernel is run undilated.
         let taps = t.ple_conv_kernel_size;
         let dilation = t.ngram_size;
         let channels = groups * width;
@@ -1332,34 +1364,36 @@ impl Qwen4Model {
         };
         // `conv_state` holds the last `state_len = (taps - 1) * dilation` rows.
         let history = Array::concat(&[&conv_state, &normed_bf16], 1)?;
-        let mut windows = Vec::with_capacity(tokens);
-        for row in 0..tokens {
-            // Output row `row` reads history rows `row + state_len - i*dilation`.
-            let end = row + state_len + 1;
+        let conv_out = if tokens == 1 {
             let mut taps_rows = Vec::with_capacity(taps);
             for tap in 0..taps {
-                let at = end - 1 - tap * dilation;
+                let at = state_len - tap * dilation;
                 taps_rows.push(history.slice_axis(1, at, at + 1)?);
             }
-            // The kernel's own causal window is `taps` rows ending at the last.
             let window = Array::concat(&taps_rows.iter().rev().collect::<Vec<_>>(), 1)?;
-            windows.push(window);
-        }
-        // Each window is exactly `taps` rows, so the kernel's zero-history
-        // warm-up consumes the first `taps - 1` outputs and every window then
-        // contributes exactly one causal output row -- at row `w * taps + taps - 1`
-        // of the stacked windows, not at a contiguous offset. Selecting a
-        // contiguous `[taps - 1, taps - 1 + tokens)` range instead reads window
-        // 0's last row and then the leading rows of the next few windows, which
-        // is a different convolution entirely.
-        let stacked = Array::concat(&windows.iter().collect::<Vec<_>>(), 1)?;
-        let conv_full = self.depthwise.call(&stacked.cast(MlxDType::BF16)?, &ple.conv.weight)?;
-        let mut rows = Vec::with_capacity(tokens);
-        for window in 0..tokens {
-            let at = window * taps + (taps - 1);
-            rows.push(conv_full.slice_axis(1, at, at + 1)?);
-        }
-        let conv_out = silu(&Array::concat(&rows.iter().collect::<Vec<_>>(), 1)?)?;
+            let conv_full = self.depthwise.call(&window, &ple.conv.weight)?;
+            silu(&conv_full.slice_axis(1, taps - 1, taps)?)?
+        } else {
+            let mut windows = Vec::with_capacity(tokens);
+            for row in 0..tokens {
+                let end = row + state_len + 1;
+                let mut taps_rows = Vec::with_capacity(taps);
+                for tap in 0..taps {
+                    let at = end - 1 - tap * dilation;
+                    taps_rows.push(history.slice_axis(1, at, at + 1)?);
+                }
+                let window = Array::concat(&taps_rows.iter().rev().collect::<Vec<_>>(), 1)?;
+                windows.push(window);
+            }
+            let stacked = Array::concat(&windows.iter().collect::<Vec<_>>(), 1)?;
+            let conv_full = self.depthwise.call(&stacked.cast(MlxDType::BF16)?, &ple.conv.weight)?;
+            let mut rows = Vec::with_capacity(tokens);
+            for window in 0..tokens {
+                let at = window * taps + (taps - 1);
+                rows.push(conv_full.slice_axis(1, at, at + 1)?);
+            }
+            silu(&Array::concat(&rows.iter().collect::<Vec<_>>(), 1)?)?
+        };
         let next_conv = history.slice_axis(1, history.shape()[1] - state_len, history.shape()[1])?;
         let total = gated.add(&conv_out)?;
         Ok((
@@ -1378,13 +1412,18 @@ impl Qwen4Model {
         layer: usize,
         hidden: &Array,
         ids: &Array,
-        tokens: usize,
+        _tokens: usize,
     ) -> Result<Array> {
         let ple = self.weights.layers[layer]
             .ple
             .as_ref()
             .ok_or_else(|| Error::Other(format!("layer {layer} has no per-layer embedding")))?;
-        let (out, _) = self.per_layer_embedding(ple, hidden, ids, tokens, None)?;
+        let bytes = ids.cast(MlxDType::I32)?.to_bytes()?;
+        let token_ids: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u32)
+            .collect();
+        let (out, _) = self.per_layer_embedding(ple, hidden, &token_ids, None)?;
         Ok(out)
     }
 
@@ -1422,30 +1461,78 @@ impl Qwen4Model {
             return Err(Error::Other("attention layer has no attention state".into()));
         };
 
-        // The query projection carries a fused output gate.
-        let q_projected = weights.q.call(x)?;
-        let projected = reshape_at("attn q", &q_projected, &[1, tokens, heads, 2 * head_dim])?;
-        let queries = projected.slice_axis(3, 0, head_dim)?;
-        let gate = projected.slice_axis(3, head_dim, 2 * head_dim)?;
-        let k_projected = weights.k.call(x)?;
-        let keys_new = reshape_at("attn k", &k_projected, &[1, tokens, kv_heads, head_dim])?;
-        let v_projected = weights.v.call(x)?;
-        let values_new = reshape_at("attn v", &v_projected, &[1, tokens, kv_heads, head_dim])?;
+        // The query projection carries a fused output gate. For single-token
+        // BF16 decode, fuse `[q, k, v, index_qk]` into one GEMV and run fused
+        // Q/K RMSNorm + HalfSplitRope + transpose (`prep_qk`).
+        let q_rows = heads * head_dim * 2;
+        let k_rows = kv_heads * head_dim;
+        let v_rows = kv_heads * head_dim;
+        let idx_rows = (index_heads + index_kv_heads) * index_dim;
+        let fused_decode = tokens == 1
+            && x.dtype() == MlxDType::BF16
+            && head_dim == 256
+            && index_kv_heads == 1
+            && weights.qkv_idx.weight.shape()[0] == q_rows + k_rows + v_rows + idx_rows;
 
-        // The scale is FP32, so the fused norm promotes the result to FP32.
-        // Round back to the activation dtype before rotary embedding.
-        let q = queries
-            .fast_rms_norm(&weights.q_norm, eps)?
-            .cast(queries.dtype())?
-            .transpose(&[0, 2, 1, 3])?;
-        let k = keys_new
-            .fast_rms_norm(&weights.k_norm, eps)?
-            .cast(keys_new.dtype())?
-            .transpose(&[0, 2, 1, 3])?;
-        let v = values_new.transpose(&[0, 2, 1, 3])?;
+        let (q_projected, k_projected, v_projected, index_qk_raw_opt) = if fused_decode {
+            let qkv_idx = weights.qkv_idx.call(x)?;
+            let o1 = q_rows;
+            let o2 = o1 + k_rows;
+            let o3 = o2 + v_rows;
+            let o4 = o3 + idx_rows;
+            (
+                qkv_idx.slice_axis(2, 0, o1)?,
+                qkv_idx.slice_axis(2, o1, o2)?,
+                qkv_idx.slice_axis(2, o2, o3)?,
+                Some(qkv_idx.slice_axis(2, o3, o4)?),
+            )
+        } else {
+            (
+                weights.q.call(x)?,
+                weights.k.call(x)?,
+                weights.v.call(x)?,
+                None,
+            )
+        };
 
-        let q = self.apply_rope(&q, past_len, tokens)?;
-        let k = self.apply_rope(&k, past_len, tokens)?;
+        let (q, k, v, pos_id_opt) = if fused_decode {
+            let pos_id = Array::from_i32(&self.stream, &[1], &[past_len as i32])?;
+            let (q, k) = self.fused_qsa.prep_qk(
+                &q_projected,
+                &k_projected,
+                &weights.q_norm,
+                &weights.k_norm,
+                &pos_id,
+                &self.inv_freq,
+                heads,
+                kv_heads,
+                head_dim,
+                self.config.rotary_dim(),
+            )?;
+            let v = reshape_at("attn v", &v_projected, &[1, kv_heads, 1, head_dim])?;
+            (q, k, v, Some(pos_id))
+        } else {
+            let projected = reshape_at("attn q", &q_projected, &[1, tokens, heads, 2 * head_dim])?;
+            let queries = projected.slice_axis(3, 0, head_dim)?;
+            let keys_new = reshape_at("attn k", &k_projected, &[1, tokens, kv_heads, head_dim])?;
+            let values_new = reshape_at("attn v", &v_projected, &[1, tokens, kv_heads, head_dim])?;
+
+            // The scale is FP32, so the fused norm promotes the result to FP32.
+            // Round back to the activation dtype before rotary embedding.
+            let q = queries
+                .fast_rms_norm(&weights.q_norm, eps)?
+                .cast(queries.dtype())?
+                .transpose(&[0, 2, 1, 3])?;
+            let k = keys_new
+                .fast_rms_norm(&weights.k_norm, eps)?
+                .cast(keys_new.dtype())?
+                .transpose(&[0, 2, 1, 3])?;
+            let v = values_new.transpose(&[0, 2, 1, 3])?;
+
+            let q = self.apply_rope(&q, past_len, tokens)?;
+            let k = self.apply_rope(&k, past_len, tokens)?;
+            (q, k, v, None)
+        };
 
         let (keys, values, capacity) =
             append_kv(&self.stream, keys, values, &k, &v, past_len, capacity)?;
@@ -1454,32 +1541,48 @@ impl Qwen4Model {
         let live_values = values.slice_axis(2, 0, key_len)?;
 
         // Update raw indexer keys and check whether the block budget is exceeded.
-        let index_qk = reshape_at(
-            "indexer qk",
-            &weights.index_qk.call(x)?,
-            &[1, tokens, index_heads + index_kv_heads, index_dim],
-        )?;
-        let index_q_raw = index_qk.slice_axis(2, 0, index_heads)?;
-        let index_k_new = index_qk
-            .slice_axis(2, index_heads, index_heads + index_kv_heads)?
-            .squeeze(&[2])?;
+        let (index_qk_raw, index_k_new) = if let Some(raw) = index_qk_raw_opt {
+            let k_new = raw.slice_axis(
+                2,
+                index_heads * index_dim,
+                (index_heads + index_kv_heads) * index_dim,
+            )?;
+            (raw, k_new)
+        } else {
+            let raw = weights.index_qk.call(x)?;
+            let index_qk = reshape_at(
+                "indexer qk",
+                &raw,
+                &[1, tokens, index_heads + index_kv_heads, index_dim],
+            )?;
+            let k_new = index_qk
+                .slice_axis(2, index_heads, index_heads + index_kv_heads)?
+                .squeeze(&[2])?;
+            (raw, k_new)
+        };
         let (index_keys, index_capacity) =
             append_index_raw(&self.stream, index_keys, &index_k_new, past_len, index_capacity)?;
 
         let max_complete_blocks = key_len / compress_ratio;
-        let output = if max_complete_blocks <= block_topk {
-            // All blocks fit within the sparse budget: dense causal attention.
-            // Multi-row prefill requires the causal mask; single-row decode
-            // attends over the full live prefix with no mask.
-            q.sdpa(&live_keys, &live_values, scale as f32, tokens > 1, None)?
+        let mut fused_gated: Option<Array> = None;
+        let output_opt = if max_complete_blocks <= block_topk {
+            if fused_decode {
+                fused_gated = self.fused_qsa.dense_decode_sdpa_gate(
+                    &q,
+                    &live_keys,
+                    &live_values,
+                    &q_projected,
+                )?;
+            }
+            if fused_gated.is_some() {
+                None
+            } else {
+                // All blocks fit within the sparse budget: dense causal attention.
+                // Multi-row prefill requires the causal mask; single-row decode
+                // attends over the full live prefix with no mask.
+                Some(q.sdpa(&live_keys, &live_values, scale as f32, tokens > 1, None)?)
+            }
         } else {
-            // Normalize and rotate indexer queries.
-            let index_q = index_q_raw
-                .fast_rms_norm(&weights.index_q_norm, eps)?
-                .cast(index_q_raw.dtype())?
-                .transpose(&[0, 2, 1, 3])?;
-            let index_q = self.apply_rope(&index_q, past_len, tokens)?;
-
             // Pool, normalize, and rotate newly completed blocks at their
             // block-start token positions.
             if max_complete_blocks > pooled_blocks {
@@ -1521,41 +1624,81 @@ impl Qwen4Model {
             let pooled_ref = pooled
                 .as_ref()
                 .ok_or_else(|| Error::Other("missing pooled indexer keys".into()))?;
-            let pooled_t = pooled_ref
-                .expand_dims(&[1])?
-                .cast(MlxDType::F32)?
-                .transpose(&[0, 1, 3, 2])?;
 
-            let zero_f32 = Array::scalar(&self.stream, 0.0, MlxDType::F32)?;
-            let neg_inf_f32 = Array::scalar(&self.stream, f32::NEG_INFINITY, MlxDType::F32)?;
-            let sqrt_d_f32 =
-                Array::scalar(&self.stream, (index_dim as f64).sqrt() as f32, MlxDType::F32)?;
-            let true_bool = Array::scalar(&self.stream, 1.0, MlxDType::Bool)?;
-            let complete_key_len = max_complete_blocks * compress_ratio;
-
-            if tokens == 1 && past_len == key_len - 1 {
-                // Single aligned decode row: every complete block is causal and
-                // the incomplete tail stays visible.
-                let scores = index_q
-                    .cast(MlxDType::F32)?
-                    .matmul(&pooled_t)?
-                    .maximum(&zero_f32)?
-                    .sum(&[1], false)?
-                    .div(&sqrt_d_f32)?;
-                let block_hits = scores.top_k_bool_mask(block_topk, -1)?;
-                let mut mask = block_hits.repeat(compress_ratio, -1)?;
-                if complete_key_len < key_len {
-                    let tail = Array::full(
-                        &self.stream,
-                        &[1, 1, key_len - complete_key_len],
-                        &true_bool,
-                        MlxDType::Bool,
-                    )?;
-                    mask = Array::concat(&[&mask, &tail], 2)?;
+            if fused_decode && past_len == key_len - 1 {
+                if let Some(pos_id) = &pos_id_opt {
+                    if let Some(mask) = self.fused_qsa.decode_index_score_and_mask(
+                        &index_qk_raw,
+                        pooled_ref,
+                        &weights.index_q_norm,
+                        pos_id,
+                        &self.inv_freq,
+                        key_len,
+                        compress_ratio,
+                        block_topk,
+                    )? {
+                        fused_gated = self.fused_qsa.masked_decode_sdpa_gate(
+                            &q,
+                            &live_keys,
+                            &live_values,
+                            &mask,
+                            &q_projected,
+                        )?;
+                    }
                 }
-                let qsa_mask = mask.expand_dims(&[1])?;
-                q.sdpa(&live_keys, &live_values, scale as f32, false, Some(&qsa_mask))?
+            }
+
+            if fused_gated.is_some() {
+                None
             } else {
+                // Normalize and rotate indexer queries.
+                let index_qk = reshape_at(
+                    "indexer qk",
+                    &index_qk_raw,
+                    &[1, tokens, index_heads + index_kv_heads, index_dim],
+                )?;
+                let index_q_raw = index_qk.slice_axis(2, 0, index_heads)?;
+                let index_q = index_q_raw
+                    .fast_rms_norm(&weights.index_q_norm, eps)?
+                    .cast(index_q_raw.dtype())?
+                    .transpose(&[0, 2, 1, 3])?;
+                let index_q = self.apply_rope(&index_q, past_len, tokens)?;
+
+                let pooled_t = pooled_ref
+                    .expand_dims(&[1])?
+                    .cast(MlxDType::F32)?
+                    .transpose(&[0, 1, 3, 2])?;
+
+                let zero_f32 = Array::scalar(&self.stream, 0.0, MlxDType::F32)?;
+                let neg_inf_f32 = Array::scalar(&self.stream, f32::NEG_INFINITY, MlxDType::F32)?;
+                let sqrt_d_f32 =
+                    Array::scalar(&self.stream, (index_dim as f64).sqrt() as f32, MlxDType::F32)?;
+                let true_bool = Array::scalar(&self.stream, 1.0, MlxDType::Bool)?;
+                let complete_key_len = max_complete_blocks * compress_ratio;
+
+                Some(if tokens == 1 && past_len == key_len - 1 {
+                    // Single aligned decode row: every complete block is causal and
+                    // the incomplete tail stays visible.
+                    let scores = index_q
+                        .cast(MlxDType::F32)?
+                        .matmul(&pooled_t)?
+                        .maximum(&zero_f32)?
+                        .sum(&[1], false)?
+                        .div(&sqrt_d_f32)?;
+                    let block_hits = scores.top_k_bool_mask(block_topk, -1)?;
+                    let mut mask = block_hits.repeat(compress_ratio, -1)?;
+                    if complete_key_len < key_len {
+                        let tail = Array::full(
+                            &self.stream,
+                            &[1, 1, key_len - complete_key_len],
+                            &true_bool,
+                            MlxDType::Bool,
+                        )?;
+                        mask = Array::concat(&[&mask, &tail], 2)?;
+                    }
+                    let qsa_mask = mask.expand_dims(&[1])?;
+                    q.sdpa(&live_keys, &live_values, scale as f32, false, Some(&qsa_mask))?
+                } else {
                 // Rows that see at most the block budget select every visible
                 // block, so they are plain causal attention over the cached
                 // prefix. Those rows must take the unmasked causal kernel: a
@@ -1767,13 +1910,21 @@ impl Qwen4Model {
                     }
                     Array::concat(&pieces.iter().collect::<Vec<_>>(), 2)?
                 }
+            })
             }
         };
 
-        let output = output
-            .transpose(&[0, 2, 1, 3])?
-            .reshape(&[1, tokens, heads * head_dim])?;
-        let gated = output.mul(&gate.reshape(&[1, tokens, heads * head_dim])?.sigmoid()?)?;
+        let gated = if let Some(g) = fused_gated {
+            g
+        } else {
+            let output = output_opt
+                .ok_or_else(|| Error::Other("sparse attention produced no output".into()))?
+                .transpose(&[0, 2, 1, 3])?
+                .reshape(&[1, tokens, heads * head_dim])?;
+            let projected = reshape_at("attn q", &q_projected, &[1, tokens, heads, 2 * head_dim])?;
+            let gate = projected.slice_axis(3, head_dim, 2 * head_dim)?;
+            output.mul(&gate.reshape(&[1, tokens, heads * head_dim])?.sigmoid()?)?
+        };
         let branch = weights.o.call(&gated)?;
 
         Ok((
@@ -1813,23 +1964,7 @@ impl Qwen4Model {
     /// rounds each product first and flips the stored value of roughly one
     /// query element in four hundred thousand on a 1024-token prompt.
     fn apply_rope_positions(&self, x: &Array, positions: &Array) -> Result<Array> {
-        let rotary = self.config.rotary_dim();
-        let half = rotary / 2;
-        let theta = self.config.text.rope_parameters.rope_theta;
-        // Inverse frequencies as `1 / theta^(2i / rotary)`, with the exponent
-        // formed in FP32 and raised to `theta` before the reciprocal. Forming
-        // the same value as `exp(-(2i / rotary) * ln(theta))` instead differs
-        // in the last bit of 24 of the 32 frequencies, which moves the angle
-        // by up to 3e-5 at position 1023 and flips the stored BF16 value of
-        // about one query element in four thousand. Long prompts only.
-        let inv_freq = Array::scalar(&self.stream, theta, MlxDType::F32)?
-            .pow(
-                &Array::arange(&self.stream, 0.0, rotary as f32, 2.0, MlxDType::F32)?
-                    .div(&Array::scalar(&self.stream, rotary as f32, MlxDType::F32)?)?,
-            )?
-            .reshape(&[half])?;
-        let inv_freq = Array::scalar(&self.stream, 1.0, MlxDType::F32)?.div(&inv_freq)?;
-        self.rope.call(x, positions, &inv_freq)
+        self.rope.call(x, positions, &self.inv_freq)
     }
 }
 
