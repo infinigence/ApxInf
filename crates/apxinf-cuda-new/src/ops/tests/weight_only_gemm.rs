@@ -5,11 +5,20 @@ use apxinf_core::DType;
 
 #[test]
 fn weight_only_gemm_all_candidates_recipes_and_dynamic_scale() {
+    // Exercise both the short-K path and multiple groups of eight K64 tiles.
+    for k in [128, 1024, 2048] {
+        for m in [1, 2, 17] {
+            check_weight_only_gemm(m, k);
+        }
+    }
+}
+
+fn check_weight_only_gemm(m: usize, k: usize) {
     let ctx = crate::CudaContext::new(0).unwrap();
     if !matches!(ctx.caps().sm, 101 | 110) {
         return;
     }
-    let (m, n, k) = (17, 128, 128);
+    let n = 128;
     let av: Vec<f32> = (0..m * k)
         .map(|i| ((i * 7 % 17) as f32 - 8.0) / 16.0)
         .collect();
@@ -119,6 +128,34 @@ fn weight_only_gemm_all_candidates_recipes_and_dynamic_scale() {
         .unwrap()
         .copy_from_host(&(1f32 / 32.).to_ne_bytes())
         .unwrap();
+    // Without WeightVersion, packed weights and block scales remain live
+    // bindings too. A captured execution must observe same-pointer writes.
+    assert!(expected.iter().any(|x| *x != 0.));
+    crate::CudaBuffer::from_tensor(&scales)
+        .unwrap()
+        .copy_from_host(&vec![0; sv.len()])
+        .unwrap();
+    graph.replay().unwrap();
+    restored_ctx.synchronize().unwrap();
+    assert!(values(&output).iter().all(|x| *x == 0.));
+    crate::CudaBuffer::from_tensor(&scales)
+        .unwrap()
+        .copy_from_host(&sv)
+        .unwrap();
+    crate::CudaBuffer::from_tensor(&b)
+        .unwrap()
+        .copy_from_host(&vec![0; q.len()])
+        .unwrap();
+    graph.replay().unwrap();
+    restored_ctx.synchronize().unwrap();
+    assert!(values(&output).iter().all(|x| *x == 0.));
+    crate::CudaBuffer::from_tensor(&b)
+        .unwrap()
+        .copy_from_host(&q)
+        .unwrap();
+    graph.replay().unwrap();
+    restored_ctx.synchronize().unwrap();
+    assert_eq!(values(&output), expected);
     // Exercise non-unit GEMM scalars without introducing another rounding stage.
     let scaled = super::execution::prepare(&ctx, normalize(&ctx, false, true, 2., 2.)).unwrap();
     scaled.enqueue().unwrap();
@@ -126,6 +163,59 @@ fn weight_only_gemm_all_candidates_recipes_and_dynamic_scale() {
     assert_eq!(values(&output), expected);
     drop(scaled);
     drop(graph);
+    // The generic validator can skip a configuration that fails preparation.
+    // Force every configuration promised for these cases through a strict
+    // recipe, then check eager and captured execution against the F64 oracle.
+    let configurations: &[i32] = match (k, m) {
+        (128, 2) => &[0, 1],
+        (128, _) => &[0],
+        (1024, _) => &[0, 1, 2],
+        (2048, _) => &[0, 1, 2, 3],
+        _ => unreachable!(),
+    };
+    for &configuration in configurations {
+        for (alpha, output_scale) in [(1., 1.), (2., 1.), (1., 2.)] {
+            // Power-of-two scaling commutes with the final BF16 rounding for
+            // these finite, normal fixtures; neither scalar can be ignored.
+            let scaled_expected: Vec<f32> = expected
+                .iter()
+                .map(|x| (*x * alpha) / output_scale)
+                .collect();
+            let config_ctx = crate::CudaContext::new(0).unwrap();
+            let normalized = normalize(&config_ctx, false, false, alpha, output_scale);
+            super::execution::seed_recipe(&config_ctx, &normalized, 4, 1, 2, configuration)
+                .unwrap();
+            let prepared = super::execution::prepare(&config_ctx, normalized).unwrap();
+            assert!(prepared.summary().contains("source=recipe"));
+            assert!(prepared
+                .summary()
+                .contains(&format!(" config={configuration} ")));
+            let poison = || {
+                crate::CudaBuffer::from_tensor(&output)
+                    .unwrap()
+                    .memset_async(0xff, m * n * 2, config_ctx.stream())
+                    .unwrap();
+            };
+            poison();
+            prepared.enqueue().unwrap();
+            config_ctx.synchronize().unwrap();
+            assert_eq!(
+                values(&output),
+                scaled_expected,
+                "eager cfg={configuration}"
+            );
+            let graph = crate::capture(&config_ctx, || prepared.enqueue()).unwrap();
+            drop(prepared);
+            poison();
+            graph.replay().unwrap();
+            config_ctx.synchronize().unwrap();
+            assert_eq!(
+                values(&output),
+                scaled_expected,
+                "graph cfg={configuration}"
+            );
+        }
+    }
     // Corrupt persisted recipes must miss; stale candidate versions/configs
     // are rejected by the same GEMM validation used for every other mode.
     for entry in std::fs::read_dir(&cache).unwrap() {
@@ -137,8 +227,9 @@ fn weight_only_gemm_all_candidates_recipes_and_dynamic_scale() {
     let ctx = crate::CudaContext::new(0).unwrap();
     assert!(super::execution::prepare(&ctx, normalize(&ctx, false, false, 1., 1.)).is_err());
     let normalized = normalize(&ctx, false, false, 1., 1.);
-    assert!(super::execution::seed_recipe(&ctx, &normalized, 4, 1, 2, 0).is_err());
-    assert!(super::execution::seed_recipe(&ctx, &normalized, 4, 1, 1, 1).is_err());
+    assert!(super::execution::seed_recipe(&ctx, &normalized, 4, 1, 1, 0).is_err());
+    assert!(super::execution::seed_recipe(&ctx, &normalized, 4, 1, u32::MAX, 0).is_err());
+    assert!(super::execution::seed_recipe(&ctx, &normalized, 4, 1, 2, 99).is_err());
     let retuned = super::execution::prepare(&ctx, normalize(&ctx, true, false, 1., 1.)).unwrap();
     assert!(retuned.summary().contains("source=tuned"));
     drop(retuned);

@@ -21,7 +21,7 @@ cudaError_t launch_weight_only(Execution& e) {
     const int result = apxinf::cuda_new::gemm::nvfp4_a16_gemv(
         a, b.b, b.b_block_scales, b.b_scales, out,
         static_cast<int>(s.n), static_cast<int>(s.k), rows,
-        b.alpha, b.output_scale, static_cast<cudaStream_t>(b.stream));
+        b.alpha, b.output_scale, e.configuration, static_cast<cudaStream_t>(b.stream));
     if (result != 0) return cudaErrorLaunchFailure;
     row += rows;
   }

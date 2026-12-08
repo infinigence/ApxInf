@@ -14,6 +14,6 @@ int nvfp4_gemv(const void* weight, const void* weight_scales,
 // Checkpoint-order NK packed E2M1 weights; BF16 activation/output, F32 final multiplier.
 int nvfp4_a16_gemv(const void* activation, const void* qweights,
                   const void* block_scales, const void* global_scale,
-                  void* output, int n, int k, int rows, float alpha, float output_scale, cudaStream_t stream);
+                  void* output, int n, int k, int rows, float alpha, float output_scale, int configuration, cudaStream_t stream);
 
 }  // namespace apxinf::cuda_new::gemm

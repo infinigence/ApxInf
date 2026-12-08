@@ -23,6 +23,13 @@ the native zero-workspace SIMT candidate decodes weight blocks while reading
 and leaves activations in BF16. Selection, recipes, preparation, sessions and
 Graph ownership use the existing GEMM lifecycle. Older Specs are rejected;
 `GemmNumerics` remains part of the execution and recipe key.
+The weight-only candidate exposes thread geometry only as internal GEMM
+configurations: one/two-row tiles can use four, eight or sixteen cooperating
+lanes per output column when K permits. The existing autotuner selects and
+persists the configuration; other tiles use smaller thread blocks. Weight
+decoding and geometry stay below the GEMM API. Weights and scales remain live
+device bindings on every launch, including Graph replay; no immutable-weight assumption or device
+workspace is introduced. Candidate version 2 invalidates its earlier recipes.
 
 The fixed-sm110 staged exact GELU registry includes an independent CUTLASS
 lookup candidate (implementation 12, six configurations). Preparation builds a

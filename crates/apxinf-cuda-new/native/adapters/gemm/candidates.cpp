@@ -29,6 +29,18 @@ AlignmentRequirements weight_only_alignment(const Spec&) {
   return r;
 }
 size_t weight_only_resources(const Spec&) { return 0; }
+void weight_only_configurations(const Spec& s, std::vector<int>& configs) {
+  configs.push_back(0);
+  // Only a final one/two-row tile uses alternative K cooperation. Other
+  // tiles share the same implementation, avoiding duplicate tuning work.
+  const int tail = static_cast<int>(s.m % 4);
+  if (tail != 1 && tail != 2) return;
+  if ((tail == 1 && s.k % 256 == 0) ||
+      (tail == 2 && s.k % 128 == 0)) configs.push_back(1);  // Swap four/eight lanes.
+  if (s.k % 512 == 0) configs.push_back(2);  // Sixteen lanes, K512.
+  if (s.k == 2048) configs.push_back(3);     // Eight lanes, fixed eight steps.
+}
+
 
 bool supports_vendor_math(const Spec& spec) {
   // Packed FP4 has no vendor BLAS path: cuBLAS would read the bytes as some
@@ -626,9 +638,9 @@ const ImplementationRegistry& registry(uint32_t semantic) {
        prepare_cublaslt_native_fp8, launch_cublaslt, destroy_cublaslt},
   };
   static const ImplementationRegistry gemm_entries = {
-      {kProviderCustom, 1, 1, "custom-block-scaled-weight-simt", WeightLayout::NK,
+      {kProviderCustom, 1, 2, "custom-block-scaled-weight-simt", WeightLayout::NK,
        0, true, true, false, supports_weight_only, weight_only_alignment,
-       weight_only_resources, one_configuration, prepare_weight_only,
+       weight_only_resources, weight_only_configurations, prepare_weight_only,
        launch_weight_only, destroy_weight_only},
       {kProviderCublas, 1, 1, "cublas+custom-epilogue", WeightLayout::Canonical, 0, true, true, true,
        supports_cublas, vendor_alignment, cublas_resource_requirements,
