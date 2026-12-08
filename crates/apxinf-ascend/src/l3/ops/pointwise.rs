@@ -53,6 +53,26 @@ impl<'a> PointwiseArgs<'a> {
 
 // ── Implementation ────────────────────────────────────────────────────
 
+/// Bias + GELU. The opt-in 910B kernel keeps the baseline's two BF16 round
+/// points; otherwise this falls back to the ACLNN Add + Gelu path.
+pub fn bias_gelu(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    bias: &Tensor,
+    out: &mut Tensor,
+) -> Result<()> {
+    #[cfg(feature = "910b-fusions")]
+    if super::fusions_910b::experiment_flag("v_bias_gelu")
+        && super::fusions_910b::supports_bias_gelu(ctx, input, bias, out)
+    {
+        return super::fusions_910b::enqueue_bias_gelu(ctx, input, bias, out);
+    }
+    let mut args = PointwiseArgs::new(PointwiseSemantic::BiasActivation, input, out);
+    args.bias = Some(bias);
+    args.activation = PointwiseActivation::Gelu;
+    pointwise(ctx, args)
+}
+
 pub fn pointwise(ctx: &AscendNewContext, args: PointwiseArgs<'_>) -> Result<()> {
     match args.semantic {
         PointwiseSemantic::Geglu => pointwise_geglu(ctx, args),

@@ -199,10 +199,37 @@ pub fn rope(ctx: &AscendNewContext, args: RopeArgs<'_>) -> Result<()> {
 
     #[cfg(feature = "910b-fusions")]
     if args.semantic == RopeSemantic::SplitQkvRope && args.bias.is_none()
+        && super::fusions_910b::experiment_flag("l_rope_v2")
+        && super::fusions_910b::supports_rope_v2(ctx, &args)
+    {
+        let (cos,sin) = get_or_compute_cos_sin(ctx, seq_len, head_dim, args.theta, args.position_offset, q_heads)?;
+        super::fusions_910b::enqueue_rope_v2(ctx, &args, cos, sin)?;
+        return Ok(());
+    }
+    #[cfg(feature = "910b-fusions")]
+    if args.semantic == RopeSemantic::SplitQkvRope && args.bias.is_none()
         && super::fusions_910b::supports_rope(ctx, &args)
     {
         let (cos,sin) = get_or_compute_cos_sin(ctx, seq_len, head_dim, args.theta, args.position_offset, q_heads)?;
         super::fusions_910b::enqueue_rope(ctx, &args, cos, sin)?;
+        return Ok(());
+    }
+    // Vision split+bias: one vector pass replaces SplitWithSize + 3 bias Adds.
+    #[cfg(feature = "910b-fusions")]
+    if args.semantic == RopeSemantic::SplitQkvBias
+        && super::fusions_910b::experiment_flag("v_qkv_bias")
+        && super::fusions_910b::experiment_flag("v_qkv_bias_v2")
+        && super::fusions_910b::supports_qkv_bias_v2(ctx, &args)
+    {
+        super::fusions_910b::enqueue_qkv_bias_v2(ctx, &args)?;
+        return Ok(());
+    }
+    #[cfg(feature = "910b-fusions")]
+    if args.semantic == RopeSemantic::SplitQkvBias
+        && super::fusions_910b::experiment_flag("v_qkv_bias")
+        && super::fusions_910b::supports_qkv_bias(ctx, &args)
+    {
+        super::fusions_910b::enqueue_qkv_bias(ctx, &args)?;
         return Ok(());
     }
     // Split Q, K, V out of the contiguous QKV buffer.

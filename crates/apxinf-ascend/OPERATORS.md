@@ -34,8 +34,9 @@ both source and packed storage, preventing address reuse; capture misses fail.
 Copies are released with their owning context. Models never select layouts.
 
 GeGLU BF16 `[M,8192]` or `[M,32768]`, 1<=M<=4096 uses a single-output
-AscendC kernel with 40 blocks, 4096-element tiles for output width 4096 and
-8192-element tiles for output width 16384; unsupported shapes/dtypes
+AscendC kernel with a launch width derived from the live vector-core count and
+workload, using 4096-element tiles for output width 4096 and 8192-element tiles
+for output width 16384. Unsupported shapes/dtypes
 use ACLNN GeGlu. It evaluates the tanh approximation in FP32 and rounds the
 final result to BF16. Rare rounding-boundary differences are validated against
 independent CANN references, graph replay, changed inputs and whole-model gates.
@@ -47,3 +48,12 @@ version invalidation, including M=695/951 and vision K=4304,N=1152.
 BF16 NZ checks independent sums and captured parity. Native `test_fusions.py`
 checks GeGLU across small/prefix rows, seeds, saturation values and changed-input
 replay. Whole-model lifecycle and both view profiles require target validation.
+
+### Optional 910B BF16 fusions
+
+On 910B, `APXINF_910B_NONGEMM=1` enables additional shape-guarded BF16 kernels
+for vision QKV split and bias, vision bias plus GELU, long-prefix QKV/RoPE, and
+wide GeGLU. Their launch widths are bounded by the ACL runtime's vector-core
+count and the row count. A failed core-count query is returned as an error.
+The 950PR build uses its CATLASS QKV/RoPE kernel; 910B uses the row-oriented
+implementation compatible with its CANN vector-copy instructions.

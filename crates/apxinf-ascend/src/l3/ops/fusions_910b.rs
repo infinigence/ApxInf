@@ -1,11 +1,19 @@
 //! Private, bounded BF16 specializations; unsupported shapes use ACLNN.
-use super::rope::RopeArgs;
+use super::rope::{RopeArgs, RopeSemantic};
 use crate::l3::context::AscendNewContext;
 use apxinf_core::{DType, Device, Error, Result, Tensor};
 use std::ffi::{c_char, c_void, CStr};
 
 extern "C" {
     fn launch_geglu(
+        stream: *mut c_void,
+        x: *mut c_void,
+        out: *mut c_void,
+        rows: u32,
+        cols: u32,
+        blocks: u32,
+    ) -> i32;
+    fn launch_geglu_v2_b(
         stream: *mut c_void,
         x: *mut c_void,
         out: *mut c_void,
@@ -62,6 +70,101 @@ extern "C" {
         rotate: u32,
         vector_core_num: u32,
     ) -> i32;
+    fn launch_qkv_bias_v2_b(
+        stream: *mut c_void,
+        x: *mut c_void,
+        bias: *mut c_void,
+        q: *mut c_void,
+        k: *mut c_void,
+        v: *mut c_void,
+        rows: u32,
+        qh: u32,
+        kh: u32,
+        dim: u32,
+        blocks: u32,
+    ) -> i32;
+    fn launch_qkv_bias(
+        stream: *mut c_void,
+        x: *mut c_void,
+        bias: *mut c_void,
+        q: *mut c_void,
+        k: *mut c_void,
+        v: *mut c_void,
+        rows: u32,
+        qh: u32,
+        kh: u32,
+        dim: u32,
+        blocks: u32,
+    ) -> i32;
+    fn launch_fused_bias_gelu(
+        stream: *mut c_void,
+        x: *mut c_void,
+        bias: *mut c_void,
+        out: *mut c_void,
+        rows: u32,
+        cols: u32,
+        blocks: u32,
+    ) -> i32;
+    fn launch_rope_v2(
+        stream: *mut c_void,
+        x: *mut c_void,
+        cos: *mut c_void,
+        sin: *mut c_void,
+        q: *mut c_void,
+        k: *mut c_void,
+        v: *mut c_void,
+        rows: u32,
+        qh: u32,
+        kh: u32,
+        dim: u32,
+        rotate: u32,
+        blocks: u32,
+    ) -> i32;
+}
+
+// ── Experiment switches (opt-in, process-stable) ──────────────────────
+//
+// The enclosing `910b-fusions` feature remains the main opt-in. Inside it,
+// each non-GEMM candidate keeps its own switch so baseline behaviour can be
+// restored and each change can be attributed. `APXINF_910B_NONGEMM=1` arms
+// the candidates; individual `APXINF_910B_*` variables set to "0" disable one.
+fn is_910b() -> bool {
+    let name = unsafe { aclrtGetSocName() };
+    !name.is_null()
+        && unsafe { CStr::from_ptr(name) }
+            .to_bytes()
+            .starts_with(b"Ascend910B")
+}
+
+fn flags() -> &'static std::collections::HashMap<&'static str, bool> {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<HashMap<&'static str, bool>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let on = |name: &str, default: bool| match std::env::var(name) {
+            Ok(value) => !matches!(value.as_str(), "0" | "false" | "off" | ""),
+            Err(_) => default,
+        };
+        let master = on("APXINF_910B_NONGEMM", false) && is_910b();
+        let mut map = HashMap::new();
+        for (key, var) in [
+            ("v_qkv_bias", "APXINF_910B_V_QKV_BIAS"),
+            ("v_ffn_fuse", "APXINF_910B_V_FFN_FUSE"),
+            ("l_kv_direct", "APXINF_910B_L_KV_DIRECT"),
+            ("l_rope_v2", "APXINF_910B_L_ROPE_V2"),
+            ("v_bias_gelu", "APXINF_910B_V_BIAS_GELU"),
+            ("v_qkv_bias_v2", "APXINF_910B_V_QKV_BIAS_V2"),
+            ("l_geglu_v2", "APXINF_910B_L_GEGLU_V2"),
+        ] {
+            map.insert(key, master && on(var, true));
+        }
+        map.insert("master", master);
+        map
+    })
+}
+
+pub(crate) fn experiment_flag(name: &str) -> bool {
+    flags().get(name).copied().unwrap_or(false)
 }
 
 pub(crate) fn validate_device() -> Result<()> {
@@ -199,7 +302,10 @@ pub(super) fn try_adarms_gate(
     // rows=50 and rows=183 match bit-exactly). The model only uses this path at 50 rows, so
     // short inputs keep the two-kernel route until that block-count edge case is understood.
     if rows < 8
-        || !supported(ctx, &[x, residual, gate_style, norm_style, hidden, normalized])
+        || !supported(
+            ctx,
+            &[x, residual, gate_style, norm_style, hidden, normalized],
+        )
         || x.shape() != residual.shape()
         || x.shape() != hidden.shape()
         || x.shape() != normalized.shape()
@@ -247,8 +353,8 @@ pub(super) fn supports_rope(ctx: &AscendNewContext, a: &RopeArgs<'_>) -> bool {
     // C5.9 fused_qkv_rope kernel contract: rows are tiled at most 4/block into
     // at most kAivCount blocks, each holding a [tileMax, width] row tile; the
     // host launcher rejects rows > 65535, so gate here to keep the unfused path.
-    if heads > 16 || d[1] != heads * 256 || d[0] > 65535
-        || d[0] > u32::MAX as usize / (heads * 256) {
+    if heads > 16 || d[1] != heads * 256 || d[0] > 65535 || d[0] > u32::MAX as usize / (heads * 256)
+    {
         return false;
     }
     let Some(kv_rows) = a.kv_output_offset.checked_add(d[0]) else {
@@ -293,14 +399,13 @@ impl ContextLayout for AscendNewContext {
 /// launcher needs it to bound its launch dimension with the real device rather than a
 /// compile-time constant (an AIV over-subscription on a device with fewer vector cores).
 ///
-/// A failure or a 0 result returns 0, which the native `blocks_for_rows` documents as "fall
-/// back to the compile-time cap", so a transient query error neither fails the enqueue nor
-/// produces a 0-block launch.
+/// Invalid core counts are returned as errors.
 fn device_vector_core_num(device_id: usize) -> Result<u32> {
     // ACL_DEV_ATTR_VECTOR_CORE_NUM, see include/acl/acl_rt.h (aclrtDevAttr).
     const ACL_DEV_ATTR_VECTOR_CORE_NUM: i32 = 201;
     let mut value: i64 = 0;
-    let ret = unsafe { aclrtGetDeviceInfo(device_id as u32, ACL_DEV_ATTR_VECTOR_CORE_NUM, &mut value) };
+    let ret =
+        unsafe { aclrtGetDeviceInfo(device_id as u32, ACL_DEV_ATTR_VECTOR_CORE_NUM, &mut value) };
     // iter_26: this used to return 0 on any failure and let each caller substitute a literal
     // (40 in geglu_blocks, 64 in the native `blocks_for_rows`). That quietly turned every
     // launch geometry back into a hard-coded constant on the devices where the query failed.
@@ -318,6 +423,10 @@ fn device_vector_core_num(device_id: usize) -> Result<u32> {
         )));
     }
     Ok(value as u32)
+}
+
+fn vector_blocks(ctx: &AscendNewContext, rows: u32) -> Result<u32> {
+    Ok(device_vector_core_num(ctx.device_id())?.min(rows))
 }
 
 /// Caller has checked supports_rope and holds cached cos/sin buffers alive.
@@ -347,6 +456,80 @@ pub(super) fn enqueue_rope(
     })
 }
 
+/// Vision FC1 bias+GELU, bit-exact with Add->Gelu (real-op probe on 910B).
+pub(super) fn supports_bias_gelu(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    bias: &Tensor,
+    out: &Tensor,
+) -> bool {
+    let d = input.shape().dims();
+    !d.is_empty()
+        && d.len() >= 2
+        && supported(ctx, &[input, bias, out])
+        && input.shape() == out.shape()
+        && bias.numel() == *d.last().unwrap()
+        && bias.numel() % 16 == 0
+        && input.numel() > 0
+        && input.numel() <= u32::MAX as usize
+        && *d.last().unwrap() <= 8192
+}
+pub(super) fn enqueue_bias_gelu(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    bias: &Tensor,
+    out: &Tensor,
+) -> Result<()> {
+    let d = input.shape().dims();
+    let cols = *d.last().unwrap();
+    let rows = input.numel() / cols;
+    status(unsafe {
+        launch_fused_bias_gelu(
+            ctx.raw_stream(),
+            ptr(input)?,
+            ptr(bias)?,
+            ptr(out)?,
+            rows as u32,
+            cols as u32,
+            vector_blocks(ctx, rows as u32)?,
+        )
+    })
+}
+
+/// Row-blocked variant for the long prefix cases. Rotated sweeps selected it
+/// only at M=951 (3view); M=695 showed no trustworthy throughput gain, so the
+/// 2view prefix and the action expert keep the original kernel.
+pub(super) fn supports_rope_v2(ctx: &AscendNewContext, a: &RopeArgs<'_>) -> bool {
+    supports_rope(ctx, a) && a.qkv.shape().dims()[0] >= 768
+}
+
+/// Caller has checked supports_rope_v2 and holds cached cos/sin buffers alive.
+pub(super) fn enqueue_rope_v2(
+    ctx: &AscendNewContext,
+    a: &RopeArgs<'_>,
+    cos: usize,
+    sin: usize,
+) -> Result<()> {
+    let offset = a.kv_output_offset * a.kv_heads * 256 * 2;
+    status(unsafe {
+        launch_rope_v2(
+            ctx.raw_stream(),
+            ptr(a.qkv)?,
+            cos as *mut _,
+            sin as *mut _,
+            ptr(a.q)?,
+            (super::gemm::device_ptr(a.k)? + offset) as *mut _,
+            (super::gemm::device_ptr(a.v)? + offset) as *mut _,
+            a.qkv.shape().dims()[0] as u32,
+            a.q_heads as u32,
+            a.kv_heads as u32,
+            256,
+            1,
+            vector_blocks(ctx, a.qkv.shape().dims()[0] as u32)?,
+        )
+    })
+}
+
 pub(super) fn try_geglu(
     ctx: &AscendNewContext,
     input: &Tensor,
@@ -362,6 +545,19 @@ pub(super) fn try_geglu(
         || input.numel() > u32::MAX as usize
     {
         return Ok(false);
+    }
+    if experiment_flag("l_geglu_v2") && dims[1] == 32768 && dims[0] >= 256 {
+        status(unsafe {
+            launch_geglu_v2_b(
+                ctx.raw_stream(),
+                ptr(input)?,
+                ptr(output)?,
+                dims[0] as u32,
+                (dims[1] / 2) as u32,
+                vector_blocks(ctx, dims[0] as u32)?,
+            )
+        })?;
+        return Ok(true);
     }
     status(unsafe {
         launch_geglu(
@@ -420,4 +616,100 @@ fn geglu_blocks(ctx: &AscendNewContext, rows: usize, cols: usize) -> Result<u32>
     // one's drain. Above aiv*2 units the cap takes over and behaviour is unchanged (the LLM
     // shape, 1902 units, still gets all 56 cores).
     Ok((units / 2).max(1).min(aiv))
+}
+
+/// Vision MHA QKV split + bias, one bounded pass over `[rows, (qh+2kh)*dim]`.
+pub(super) fn supports_qkv_bias(ctx: &AscendNewContext, a: &RopeArgs<'_>) -> bool {
+    if a.semantic != RopeSemantic::SplitQkvBias || a.kv_output_offset != 0 {
+        return false;
+    }
+    let Some(bias) = a.bias else {
+        return false;
+    };
+    let d = a.qkv.shape().dims();
+    if !supported(ctx, &[a.qkv, bias, a.q, a.k, a.v])
+        || d.len() != 2
+        || d[0] == 0
+        || a.head_dim == 0
+        || a.q_heads == 0
+        || a.kv_heads == 0
+    {
+        return false;
+    }
+    let Some(heads) = a
+        .kv_heads
+        .checked_mul(2)
+        .and_then(|k| a.q_heads.checked_add(k))
+    else {
+        return false;
+    };
+    let Some(width) = heads.checked_mul(a.head_dim) else {
+        return false;
+    };
+    if width > 4096
+        || d[1] != width
+        || bias.numel() != width
+        || (a.q_heads * a.head_dim) % 16 != 0
+        || (a.kv_heads * a.head_dim) % 16 != 0
+        || d[0] > u32::MAX as usize / width
+    {
+        return false;
+    }
+    let row = |heads: usize, rows: usize| {
+        rows.checked_mul(heads)
+            .and_then(|n| n.checked_mul(a.head_dim))
+    };
+    row(a.q_heads, d[0]) == Some(a.q.numel())
+        && row(a.kv_heads, d[0]).is_some_and(|n| a.k.numel() >= n)
+        && row(a.kv_heads, d[0]).is_some_and(|n| a.v.numel() >= n)
+}
+
+/// Row-blocked QKV split+bias. Rotated operator sweeps selected it only for
+/// the 768-row (3view) vision shape; 512 rows keeps the original kernel.
+pub(super) fn supports_qkv_bias_v2(ctx: &AscendNewContext, a: &RopeArgs<'_>) -> bool {
+    supports_qkv_bias(ctx, a) && a.qkv.shape().dims()[0] >= 768
+}
+
+/// Caller has checked [`supports_qkv_bias_v2`].
+pub(super) fn enqueue_qkv_bias_v2(ctx: &AscendNewContext, a: &RopeArgs<'_>) -> Result<()> {
+    let bias = a
+        .bias
+        .ok_or_else(|| Error::Other("qkv_bias requires bias".into()))?;
+    status(unsafe {
+        launch_qkv_bias_v2_b(
+            ctx.raw_stream(),
+            ptr(a.qkv)?,
+            ptr(bias)?,
+            ptr(a.q)?,
+            ptr(a.k)?,
+            ptr(a.v)?,
+            a.qkv.shape().dims()[0] as u32,
+            a.q_heads as u32,
+            a.kv_heads as u32,
+            a.head_dim as u32,
+            vector_blocks(ctx, a.qkv.shape().dims()[0] as u32)?,
+        )
+    })
+}
+
+/// Caller has checked [`supports_qkv_bias`]; bias must be present.
+pub(super) fn enqueue_qkv_bias(ctx: &AscendNewContext, a: &RopeArgs<'_>) -> Result<()> {
+    let bias = a
+        .bias
+        .ok_or_else(|| Error::Other("qkv_bias requires bias".into()))?;
+    status(unsafe {
+        launch_qkv_bias(
+            ctx.raw_stream(),
+            ptr(a.qkv)?,
+            ptr(bias)?,
+            ptr(a.q)?,
+            ptr(a.k)?,
+            ptr(a.v)?,
+            a.qkv.shape().dims()[0] as u32,
+            a.q_heads as u32,
+            a.kv_heads as u32,
+            a.head_dim as u32,
+            vector_blocks(ctx, a.qkv.shape().dims()[0] as u32)?,
+        )
+    })
 }

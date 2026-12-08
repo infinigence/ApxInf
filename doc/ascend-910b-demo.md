@@ -63,10 +63,25 @@ the current shared `VlaRuntime` trait. Unsupported native shapes use CANN,
 and no model-layer code launches an unsafe kernel. Graph resources retain
 context, source/packed weights and outputs until pending work is released.
 
-The fork notes a SplitWithSize crash in its slice-based QKV fallback. The demo
-keeps that fallback and enables the native kernel only for its bounded no-bias
-RoPE contract. This is code evidence of a stack limitation, not a diagnosis
-of every issue encountered by the partner.
+The ACLNN QKV fallback defaults to `SplitWithSize`. Set
+`APXINF_QKV_SPLIT=slice` to use three slice launches on stacks that require it.
+
+## Optional 910B BF16 fusion pass
+
+Set `APXINF_910B_NONGEMM=1` before starting the benchmark or application.
+This enables vision QKV split/bias, FC1 bias/GELU, FC2 bias/residual with the
+next normalization, direct writes to the language prefix K/V cache, and
+shape-specific RoPE and GeGLU kernels. The vision FC2 fusion changes BF16
+intermediate rounding. The opt-in is restricted to 910B and the new
+launchers use the live vector-core count. The 950PR CATLASS path keeps its
+own launch policy.
+
+On the December 2 development build (`12c6ae9`), the three-view BF16
+Euler10 fixture measured a 65.059 ms median graph completion p50 across three
+rounds. The paired reduction was 1.714 ms (2.56%) against the earlier ApxInf
+build and 1.717 ms against IB Robot. Device kernel time summed to 64.885 ms,
+down from 67.240 ms (3.50%). This is the result for the original development
+build and its benchmark harness.
 
 ## Review and upstream integration
 

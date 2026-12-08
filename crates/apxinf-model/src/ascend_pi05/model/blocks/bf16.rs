@@ -6,7 +6,8 @@
 use crate::ascend_pi05::backend::{
     ops::{
         adaptive_rms_norm as l3_adaptive_rms_norm, attention as l3_attention,
-        bias_residual as l3_bias_residual, bias_residual_layer_norm as l3_bias_residual_layer_norm,
+        bias_gelu as l3_bias_gelu, bias_residual as l3_bias_residual,
+        bias_residual_layer_norm as l3_bias_residual_layer_norm,
         bias_residual_rms_norm as l3_bias_residual_rms_norm, concat_rows as l3_concat_rows,
         gather as l3_gather, gemm as l3_gemm, gemm_bias as l3_gemm_bias,
         gemm_geglu as l3_gemm_geglu,
@@ -127,6 +128,12 @@ fn bias_activation_bf16(
     activation: PointwiseActivation,
 ) -> Result<Tensor> {
     let mut output = ctx.allocate_output(input.shape().clone(), DType::BF16)?;
+    if activation == PointwiseActivation::Gelu {
+        if let Some(bias) = bias {
+            l3_bias_gelu(ctx, input, bias, &mut output)?;
+            return Ok(output);
+        }
+    }
     let mut args = PointwiseArgs::new(PointwiseSemantic::BiasActivation, input, &mut output);
     args.bias = bias;
     args.activation = activation;
@@ -658,6 +665,77 @@ fn language_layer_bf16_with_policies(
     })
 }
 
+/// Language prefix layer that writes K/V directly into the persistent cache
+/// (final layout) instead of producing row tensors that are then copied.
+///
+/// The cache is zero-initialized by allocation, so the action-horizon rows
+/// beyond the prefix remain zero exactly as in the reserve-then-copy baseline.
+/// QKV GEMM, RoPE math, attention and the FFN tail are unchanged.
+#[cfg(feature = "ascend-910b-fusions")]
+#[allow(clippy::too_many_arguments)]
+fn language_layer_bf16_into_cache(
+    ctx: &Context,
+    policies: &L3Policies,
+    config: GemmaVariantConfig,
+    weights: &Bf16DeviceLanguageLayer,
+    input: &Tensor,
+    compute_tail: bool,
+    position_offset: usize,
+    rms_eps: f32,
+    rope_theta: f32,
+    key_cache: &Tensor,
+    value_cache: &Tensor,
+    cache_offset: usize,
+) -> Result<Tensor> {
+    let tokens = input.shape().dims()[0];
+    let normalized = rms_bf16(ctx, input, &weights.input_norm_scale, rms_eps)?;
+    let qkv = gemm_bf16(ctx, policies, &normalized, &weights.qkv)?;
+    let q = split_qkv_rope_into_cache_bf16(
+        ctx,
+        &qkv,
+        weights.qkv.bias.as_ref(),
+        config.num_heads,
+        config.num_kv_heads,
+        config.head_dim,
+        rope_theta,
+        position_offset,
+        key_cache,
+        value_cache,
+        cache_offset,
+    )?;
+    if !compute_tail {
+        return Ok(input.clone());
+    }
+    let key = slice_kv_rows_bf16(
+        key_cache,
+        cache_offset,
+        tokens,
+        config.num_kv_heads,
+        config.head_dim,
+    )?;
+    let value = slice_kv_rows_bf16(
+        value_cache,
+        cache_offset,
+        tokens,
+        config.num_kv_heads,
+        config.head_dim,
+    )?;
+    let attention = mqa_bf16(ctx, policies, &q, &key, &value, tokens)?
+        .reshape(vec![tokens, config.num_heads * config.head_dim])?;
+    let projected = gemm_bf16(ctx, policies, &attention, &weights.output)?;
+    let fused = bias_residual_rms_bf16(
+        ctx,
+        &projected,
+        weights.output.bias.as_ref(),
+        input,
+        &weights.post_attention_norm_scale,
+        rms_eps,
+    )?;
+    let activated = gemm_geglu_bf16(ctx, policies, &fused.normalized, &weights.gate_up)?;
+    let projected = gemm_bf16(ctx, policies, &activated, &weights.down)?;
+    bias_residual_bf16(ctx, &projected, weights.down.bias.as_ref(), &fused.hidden)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn action_layer_bf16(
     ctx: &Context,
@@ -959,6 +1037,28 @@ pub fn vision_layer_bf16(
     )
 }
 
+/// Choose the 910B split+bias fusion when enabled. Other paths use the
+/// partner's pre-split QKV bias.
+fn vision_qkv_bf16(
+    ctx: &Context,
+    policies: &L3Policies,
+    normalized: &Tensor,
+    weights: &Bf16LinearWeights,
+    heads: usize,
+    head_dim: usize,
+) -> Result<QkvTensors> {
+    #[cfg(feature = "ascend-910b-fusions")]
+    if crate::ascend_pi05::backend::ops::experiment_flag("v_qkv_bias") {
+        let qkv = gemm_bf16(ctx, policies, normalized, weights)?;
+        return split_qkv_bias_bf16(ctx, &qkv, weights.bias.as_ref(), heads, head_dim);
+    }
+    let qkv = match weights.bias.as_ref() {
+        Some(bias) => gemm_bias_bf16(ctx, policies, normalized, weights, bias)?,
+        None => gemm_bf16(ctx, policies, normalized, weights)?,
+    };
+    split_qkv_bias_bf16(ctx, &qkv, None, heads, head_dim)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn vision_layer_bf16_with_policies(
     ctx: &Context,
@@ -977,20 +1077,7 @@ fn vision_layer_bf16_with_policies(
         &weights.norm1.bias,
         layer_norm_eps,
     )?;
-    // iter_19: fold the QKV bias into the GEMM instead of adding it afterwards.
-    //
-    // The old shape was: gemm -> aclnnSlice x3 -> aclnnInplaceAdd x3, because `split_qkv_bias`
-    // adds a separate bias segment to each of q/k/v after the split: 7 launches per layer.
-    // Bias is a plain additive constant on the pre-split [rows, 3*heads*head_dim] tensor, so
-    // adding it before the split is the same arithmetic for a third of the cost: gemm_bias
-    // (gemm + one add) -> aclnnSlice x3 with no bias argument: 5 launches.
-    //
-    // Rounding: both paths round the same fp32 sum to bf16 once, at the same point.
-    let qkv = match weights.qkv.bias.as_ref() {
-        Some(bias) => gemm_bias_bf16(ctx, policies, &normalized, &weights.qkv, bias)?,
-        None => gemm_bf16(ctx, policies, &normalized, &weights.qkv)?,
-    };
-    let qkv = split_qkv_bias_bf16(ctx, &qkv, None, heads, head_dim)?;
+    let qkv = vision_qkv_bf16(ctx, policies, &normalized, &weights.qkv, heads, head_dim)?;
     let attention = mha_bf16(ctx, policies, &qkv.q, &qkv.k, &qkv.v, patches_per_view)?
         .reshape(vec![input.shape().dims()[0], heads * head_dim])?;
     let projection = gemm_bf16(ctx, policies, &attention, &weights.output)?;
@@ -1012,6 +1099,60 @@ fn vision_layer_bf16_with_policies(
     )?;
     let projection = gemm_bf16(ctx, policies, &activation, &weights.fc2)?;
     bias_residual_bf16(ctx, &projection, weights.fc2.bias.as_ref(), &fused.hidden)
+}
+
+/// Vision block with the FC2 bias, FFN residual and *next* normalization
+/// folded into one AddLayerNorm.
+///
+/// Baseline emits `Add(fc2_bias) -> Add(residual) -> LayerNorm(next)`; the
+/// fused form removes the two intermediate BF16 round points inside that
+/// chain. Attention residual/norm2, FC1 bias+GELU and every GEMM stay as in
+/// the baseline composition. `next_norm` is the following block's `norm1`, or
+/// the final vision post-norm for the last block.
+#[cfg(feature = "ascend-910b-fusions")]
+#[allow(clippy::too_many_arguments)]
+fn vision_layer_ffn_fused_bf16(
+    ctx: &Context,
+    policies: &L3Policies,
+    weights: &Bf16DeviceVisionBlock,
+    normalized: &Tensor,
+    residual: &Tensor,
+    patches_per_view: usize,
+    heads: usize,
+    head_dim: usize,
+    layer_norm_eps: f32,
+    next_norm: &crate::ascend_pi05::Bf16DeviceLayerNorm,
+) -> Result<ResidualNormTensors> {
+    let qkv = vision_qkv_bf16(ctx, policies, normalized, &weights.qkv, heads, head_dim)?;
+    let attention = mha_bf16(ctx, policies, &qkv.q, &qkv.k, &qkv.v, patches_per_view)?
+        .reshape(vec![residual.shape().dims()[0], heads * head_dim])?;
+    let projection = gemm_bf16(ctx, policies, &attention, &weights.output)?;
+    let fused = bias_residual_layer_bf16(
+        ctx,
+        &projection,
+        weights.output.bias.as_ref(),
+        residual,
+        &weights.norm2.weight,
+        &weights.norm2.bias,
+        layer_norm_eps,
+    )?;
+    let activation = gemm_bf16(ctx, policies, &fused.normalized, &weights.fc1)?;
+    let activation = bias_activation_bf16(
+        ctx,
+        &activation,
+        weights.fc1.bias.as_ref(),
+        PointwiseActivation::Gelu,
+    )?;
+    let projection = gemm_bf16(ctx, policies, &activation, &weights.fc2)?;
+    bias_residual_layer_bf16(
+        ctx,
+        &projection,
+        weights.fc2.bias.as_ref(),
+        &fused.hidden,
+        &next_norm.weight,
+        &next_norm.bias,
+        layer_norm_eps,
+    )
 }
 
 trait QkvViews {
@@ -1038,6 +1179,12 @@ pub(in crate::ascend_pi05::model) mod backbone {
     use crate::ascend_pi05::Pi05Config;
     use apxinf_core::{DType, Error, Result, Tensor};
     use std::sync::Arc;
+
+    /// Opt-in non-GEMM experiment switch (process-stable, off by default).
+    #[cfg(feature = "ascend-910b-fusions")]
+    fn non_gemm_flag(name: &str) -> bool {
+        crate::ascend_pi05::backend::ops::experiment_flag(name)
+    }
 
     pub struct Bf16PrefixKvCache {
         pub keys: Vec<Tensor>,
@@ -1110,6 +1257,12 @@ pub(in crate::ascend_pi05::model) mod backbone {
                     got: patches.dtype(),
                 });
             }
+            #[cfg(feature = "ascend-910b-fusions")]
+            if non_gemm_flag("v_ffn_fuse") && !self.weights.vision_layers.is_empty() {
+                let mut layer_outputs = Vec::with_capacity(self.config.vision_depth + 1);
+                let output = self.encode_vision_ffn_fused(patches, Some(&mut layer_outputs))?;
+                return Ok((output, layer_outputs));
+            }
             let mut hidden = vision_patch_embed_bf16_with_policies(
                 self.ctx(),
                 &self.policies,
@@ -1155,6 +1308,43 @@ pub(in crate::ascend_pi05::model) mod backbone {
             Ok((output, layer_outputs))
         }
 
+        /// Prefix layer whose K/V are written directly into the persistent
+        /// cache, skipping the reserve-and-copy step. Returns (hidden, key, value).
+        #[cfg(feature = "ascend-910b-fusions")]
+        fn prefix_layer_into_cache(
+            &self,
+            layer: &Bf16DeviceLanguageLayer,
+            input: &Tensor,
+            compute_tail: bool,
+        ) -> Result<(Tensor, Tensor, Tensor)> {
+            let rows = input.shape().dims()[0];
+            let kv_cols = self.config.language.num_kv_heads * self.config.language.head_dim;
+            let cache_rows = rows + self.config.action_horizon;
+            let key = self.ctx().allocate_output(
+                Shape::new(vec![cache_rows, kv_cols]),
+                DType::BF16,
+            )?;
+            let value = self.ctx().allocate_output(
+                Shape::new(vec![cache_rows, kv_cols]),
+                DType::BF16,
+            )?;
+            let hidden = language_layer_bf16_into_cache(
+                self.ctx(),
+                &self.policies,
+                self.config.language,
+                layer,
+                input,
+                compute_tail,
+                0,
+                self.config.rms_norm_eps,
+                self.config.rope_theta,
+                &key,
+                &value,
+                0,
+            )?;
+            Ok((hidden, key, value))
+        }
+
         pub fn prefix_forward_with_dump(
             &self,
             prefix: &Tensor,
@@ -1165,13 +1355,24 @@ pub(in crate::ascend_pi05::model) mod backbone {
             let mut values = Vec::with_capacity(self.config.language.depth);
             let mut layer_outputs = Vec::with_capacity(self.config.language.depth);
             for (index, layer) in self.weights.language_layers.iter().enumerate() {
+                let compute_tail = index + 1 < self.config.language.depth;
+                #[cfg(feature = "ascend-910b-fusions")]
+                if non_gemm_flag("l_kv_direct") {
+                    let (next, key, value) =
+                        self.prefix_layer_into_cache(layer, &hidden, compute_tail)?;
+                    hidden = next;
+                    layer_outputs.push(hidden.clone());
+                    keys.push(key);
+                    values.push(value);
+                    continue;
+                }
                 let output = language_layer_bf16_with_policies(
                     self.ctx(),
                     &self.policies,
                     self.config.language,
                     layer,
                     &hidden,
-                    index + 1 < self.config.language.depth,
+                    compute_tail,
                     0,
                     self.config.rms_norm_eps,
                     self.config.rope_theta,
@@ -1295,12 +1496,84 @@ pub(in crate::ascend_pi05::model) mod backbone {
             Ok((next_state, layer_outputs, first_block_internals))
         }
 
+        /// Vision stack with FC2-bias + FFN-residual + next-normalization
+        /// folded per block. `record` receives the patch-embed hidden and each
+        /// block's post-residual hidden, matching the dump layout.
+        #[cfg(feature = "ascend-910b-fusions")]
+        fn encode_vision_ffn_fused(
+            &self,
+            patches: &Tensor,
+            mut record: Option<&mut Vec<Tensor>>,
+        ) -> Result<Tensor> {
+            let mut hidden = vision_patch_embed_bf16_with_policies(
+                self.ctx(),
+                &self.policies,
+                &self.weights.patch_embedding,
+                &self.weights.position_embedding,
+                patches,
+                self.config.patches_per_view(),
+            )?;
+            if let Some(outputs) = record.as_deref_mut() {
+                outputs.push(hidden.clone());
+            }
+            let layers = &self.weights.vision_layers;
+            let first = layers
+                .first()
+                .ok_or_else(|| Error::Other("PI0.5 vision stack is empty".into()))?;
+            let mut normalized = layer_bf16(
+                self.ctx(),
+                &hidden,
+                &first.norm1.weight,
+                &first.norm1.bias,
+                self.config.layer_norm_eps,
+            )?;
+            for (index, layer) in layers.iter().enumerate() {
+                let next_norm = match layers.get(index + 1) {
+                    Some(next) => &next.norm1,
+                    None => &self.weights.vision_post_norm,
+                };
+                let fused = vision_layer_ffn_fused_bf16(
+                    self.ctx(),
+                    &self.policies,
+                    layer,
+                    &normalized,
+                    &hidden,
+                    self.config.patches_per_view(),
+                    self.config.vision_heads,
+                    self.config.vision_head_dim,
+                    self.config.layer_norm_eps,
+                    next_norm,
+                )?;
+                hidden = fused.hidden;
+                normalized = fused.normalized;
+                if let Some(outputs) = record.as_deref_mut() {
+                    outputs.push(hidden.clone());
+                }
+            }
+            let projected = gemm_bf16(
+                self.ctx(),
+                &self.policies,
+                &normalized,
+                &self.weights.multimodal_projector,
+            )?;
+            bias_activation_bf16(
+                self.ctx(),
+                &projected,
+                self.weights.multimodal_projector.bias.as_ref(),
+                PointwiseActivation::None,
+            )
+        }
+
         pub fn encode_vision(&self, patches: &Tensor) -> Result<Tensor> {
             if patches.dtype() != DType::BF16 {
                 return Err(Error::DTypeMismatch {
                     expected: DType::BF16,
                     got: patches.dtype(),
                 });
+            }
+            #[cfg(feature = "ascend-910b-fusions")]
+            if non_gemm_flag("v_ffn_fuse") && !self.weights.vision_layers.is_empty() {
+                return self.encode_vision_ffn_fused(patches, None);
             }
             let mut hidden = vision_patch_embed_bf16_with_policies(
                 self.ctx(),
@@ -1379,13 +1652,23 @@ pub(in crate::ascend_pi05::model) mod backbone {
             let mut keys = Vec::with_capacity(self.config.language.depth);
             let mut values = Vec::with_capacity(self.config.language.depth);
             for (index, layer) in self.weights.language_layers.iter().enumerate() {
+                let compute_tail = index + 1 < self.config.language.depth;
+                #[cfg(feature = "ascend-910b-fusions")]
+                if non_gemm_flag("l_kv_direct") {
+                    let (next, key, value) =
+                        self.prefix_layer_into_cache(layer, &hidden, compute_tail)?;
+                    hidden = next;
+                    keys.push(key);
+                    values.push(value);
+                    continue;
+                }
                 let output = language_layer_bf16_with_policies(
                     self.ctx(),
                     &self.policies,
                     self.config.language,
                     layer,
                     &hidden,
-                    index + 1 < self.config.language.depth,
+                    compute_tail,
                     0,
                     self.config.rms_norm_eps,
                     self.config.rope_theta,

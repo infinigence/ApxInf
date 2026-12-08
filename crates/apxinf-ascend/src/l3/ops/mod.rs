@@ -17,6 +17,15 @@ pub mod shape_ops;
 // Re-export session helpers
 pub use crate::l3::workspace::{with_session, prepare_with_session, ExecutionSession};
 
+/// Process-stable experimental switch inside the opt-in `910b-fusions` build.
+///
+/// `APXINF_910B_NONGEMM=1` arms the non-GEMM candidates; each candidate can
+/// still be disabled with its own `APXINF_910B_*` variable set to "0".
+#[cfg(feature = "910b-fusions")]
+pub fn experiment_flag(name: &str) -> bool {
+    fusions_910b::experiment_flag(name)
+}
+
 /// D2D copy using `aclnnInplaceCopy` (RI-capture compatible).
 ///
 /// Replaces `aclrtMemcpy` D2D calls which are forbidden during graph capture
@@ -198,7 +207,7 @@ pub use norm::{
     AddLayerNormArgs, BiasResidualArgs, BiasResidualLayerNormArgs, BiasResidualRmsNormArgs,
     BiasThenResidualArgs, LayerNormArgs, RmsNormArgs,
 };
-pub use pointwise::{pointwise, PointwiseActivation, PointwiseArgs, PointwiseSemantic};
+pub use pointwise::{bias_gelu, pointwise, PointwiseActivation, PointwiseArgs, PointwiseSemantic};
 pub use rope::{rope, RopeArgs, RopeSemantic};
 pub use shape_ops::{transpose, cast, cat, expand, sub, div, clamp};
 

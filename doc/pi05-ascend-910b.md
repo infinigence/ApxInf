@@ -11,7 +11,7 @@ The enabled path uses:
 - context-owned physical `[N,K]` copies of explicitly immutable BF16 GEMM weights,
   exposed to ACLNN as logical `[K,N]` strided descriptors;
 - ACLNN AddLayerNorm for vision residual normalization; biased/unsupported QKV
-  uses the fork's slice fallback (its stack reports SplitWithSize capture failures);
+  uses ACLNN SplitWithSize or the slice fallback selected by `APXINF_QKV_SPLIT`;
 - handwritten AscendC QKV/RoPE, AdaRMS and gate/residual fusion, behind the
   existing safe backend operations. Attention and GEMM remain ACLNN; bounded
   GeGLU shapes use the single-output native kernel described below.
@@ -19,9 +19,12 @@ The enabled path uses:
 The custom kernels are local implementations, not copied partner kernels.
 AdaRMS and gate/residual specialize BF16 width 1024; QKV/RoPE specializes HALF
 rotation, head dimension 256, no bias, and at most 4096 QKV elements per row.
-Other shapes retain the ACLNN implementation. The feature requires a 910B
-runtime device and was validated on Ascend910B4-1 with CANN 9.0.0. It is opt-in
+Other shapes retain the ACLNN implementation. The 910B configuration was
+validated on Ascend910B4-1 with CANN 9.0.0. It is opt-in
 because normalization reduction order can change BF16 output rounding.
+
+See the [optional 910B BF16 fusion pass](ascend-910b-demo.md#optional-910b-bf16-fusion-pass)
+for its runtime switch and benchmark scope.
 
 ## Build and run
 
