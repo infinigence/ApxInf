@@ -135,6 +135,9 @@ pub(crate) struct ExpertBlock {
     pub shared_up: Linear,
     pub shared_down: Linear,
     pub shared_expert_gate: Linear,
+    /// Concatenated `[gate, shared_gate, shared_up, shared_expert_gate]` backing
+    /// tensor; the four individual linears above are zero-copy slices of it.
+    pub proj_all: Linear,
 }
 
 pub(crate) enum Mixer {
@@ -629,15 +632,33 @@ impl Weights {
             let down_proj = stack_experts(
                 stream, &reader, &mlp, "down_proj", t.num_experts, hidden, inter,
             )?;
+            let gate_w = take.bf16(&format!("{mlp}.gate.weight"), &[t.num_experts, hidden])?;
+            let sg_w = take.bf16(&format!("{mlp}.shared_expert.gate_proj.weight"), &[shared, hidden])?;
+            let su_w = take.bf16(&format!("{mlp}.shared_expert.up_proj.weight"), &[shared, hidden])?;
+            let seg_w = take.bf16(&format!("{mlp}.shared_expert_gate.weight"), &[1, hidden])?;
+            let w_all = Array::concat(&[&gate_w, &sg_w, &su_w, &seg_w], 0)?;
+            stream.eval(std::slice::from_ref(&w_all))?;
+            let s1 = t.num_experts;
+            let s2 = s1 + shared;
+            let s3 = s2 + shared;
             let experts = ExpertBlock {
-                gate: take.linear(&format!("{mlp}.gate"), t.num_experts, hidden)?,
+                gate: Linear {
+                    weight: w_all.slice_axis(0, 0, s1)?,
+                },
                 gate_proj,
                 up_proj,
                 down_proj,
-                shared_gate: take.linear(&format!("{mlp}.shared_expert.gate_proj"), shared, hidden)?,
-                shared_up: take.linear(&format!("{mlp}.shared_expert.up_proj"), shared, hidden)?,
+                shared_gate: Linear {
+                    weight: w_all.slice_axis(0, s1, s2)?,
+                },
+                shared_up: Linear {
+                    weight: w_all.slice_axis(0, s2, s3)?,
+                },
                 shared_down: take.linear(&format!("{mlp}.shared_expert.down_proj"), hidden, shared)?,
-                shared_expert_gate: take.linear(&format!("{mlp}.shared_expert_gate"), 1, hidden)?,
+                shared_expert_gate: Linear {
+                    weight: w_all.slice_axis(0, s3, s3 + 1)?,
+                },
+                proj_all: Linear { weight: w_all },
             };
 
             layers.push(Layer {

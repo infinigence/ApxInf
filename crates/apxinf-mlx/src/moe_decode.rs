@@ -1,0 +1,449 @@
+//! Bit-exact single-token MoE decode kernels:
+//!   1. `router_softmax_topk`: fused precise FP32 softmax + descending top-k +
+//!      FP32 renormalization over one BF16 router logit row.
+//!   2. `gather_gate_up_swiglu`: fused MXFP8 gate+up routed gather with exact
+//!      BF16 SwiGLU epilogue, accepting separate gate/up expert tensors (zero
+//!      weight duplication) and verified offset-0 one-expert views.
+//!   3. `down_shared_combine`: fused MXFP8 down_proj gather + shared-expert
+//!      SwiGLU + BF16 shared down_proj GEMV + left-to-right BF16 weighted
+//!      combine + gated shared residual.
+
+use crate::{Array, MetalKernel, MlxDType, Stream, TemplateArg};
+use apxinf_core::{Error, Result};
+use std::rc::Rc;
+
+const ROUTER_TOPK_HEADER: &str = r#"#include <metal_stdlib>
+#include <metal_simdgroup>
+using namespace metal;
+
+template <typename T, int NE>
+METAL_FUNC void apxinf_router_softmax_row(
+    const device T* logits, uint lane, thread float* vals) {
+  constexpr int S = NE / 128;
+  float ld[S][4];
+  for (int s = 0; s < S; s++) {
+    for (int i = 0; i < 4; i++) {
+      ld[s][i] = float(logits[(s * 32 + int(lane)) * 4 + i]);
+    }
+  }
+  float lane_max = -metal::numeric_limits<float>::infinity();
+  for (int s = 0; s < S; s++) {
+    float m = -metal::numeric_limits<float>::max();
+    for (int i = 0; i < 4; i++) {
+      m = (m < ld[s][i]) ? ld[s][i] : m;
+    }
+    m = simd_max(m);
+    lane_max = int(lane) == s ? m : lane_max;
+  }
+  const float maxval = simd_max(lane_max);
+  float lane_sum = 0;
+  for (int s = 0; s < S; s++) {
+    float n = 0;
+    for (int i = 0; i < 4; i++) {
+      const float e = metal::fast::exp(ld[s][i] - maxval);
+      ld[s][i] = e;
+      n += e;
+    }
+    n = simd_sum(n);
+    lane_sum = int(lane) == s ? n : lane_sum;
+  }
+  const float normalizer = 1 / simd_sum(lane_sum);
+  for (int s = 0; s < S; s++) {
+    for (int i = 0; i < 4; i++) {
+      vals[s * 4 + i] = float(static_cast<T>(ld[s][i] * normalizer));
+    }
+  }
+}
+
+template <typename T, int K>
+METAL_FUNC void apxinf_router_topk_store(
+    thread const float* sel_p, thread const uint* sel_i, uint lane,
+    device uint32_t* indices, device T* scores) {
+  if (lane == 0) {
+    float total = 0.0f;
+    for (uint j = 0; j < K; ++j) {
+      total += sel_p[j];
+    }
+    for (uint j = 0; j < K; ++j) {
+      indices[j] = sel_i[j];
+      scores[j] = T(metal::precise::divide(sel_p[j], total));
+    }
+  }
+}
+
+template <typename T, int NE>
+struct apxinf_router_topk;
+
+template <int NE>
+struct apxinf_router_topk<bfloat16_t, NE> {
+  enum : uint { PER = uint(NE) / 32 };
+
+  static METAL_FUNC void keys(const device bfloat16_t* logits, uint lane, thread uint* key) {
+    float vals[PER];
+    apxinf_router_softmax_row<bfloat16_t, NE>(logits, lane, vals);
+    for (uint k = 0; k < PER; ++k) {
+      const uint expert = ((k / 4) * 32 + lane) * 4 + (k % 4);
+      key[k] = metal::isnan(vals[k])
+          ? 0u
+          : ((((as_type<uint>(vals[k]) >> 16) + 1u) << 16) | expert);
+    }
+  }
+
+  static METAL_FUNC void top3(thread const uint* key, uint below, thread uint* head) {
+    uint a = 0u, b = 0u, c = 0u;
+    for (uint k = 0; k < PER; ++k) {
+      const uint v = key[k] < below ? key[k] : 0u;
+      const bool ga = v > a, gb = v > b, gc = v > c;
+      c = gb ? b : (gc ? v : c);
+      b = ga ? a : (gb ? v : b);
+      a = ga ? v : a;
+    }
+    head[0] = a;
+    head[1] = b;
+    head[2] = c;
+  }
+
+  static METAL_FUNC uint step(thread const uint* key, thread uint* head, thread int& left) {
+    const uint sel = simd_max(head[0]);
+    if (sel != 0u && head[0] == sel) {
+      head[0] = head[1];
+      head[1] = head[2];
+      head[2] = 0u;
+      if (--left == 0) {
+        top3(key, sel, head);
+        left = 3;
+      }
+    }
+    return sel;
+  }
+
+  template <int K>
+  static METAL_FUNC void write(
+      const device bfloat16_t* logits, uint lane, device uint32_t* indices,
+      device bfloat16_t* scores) {
+    uint key[PER];
+    keys(logits, lane, key);
+    uint head[3];
+    top3(key, 0xffffffffu, head);
+    int left = 3;
+    float sel_p[K];
+    uint sel_i[K];
+    for (int j = 0; j < K; ++j) {
+      const uint sel = step(key, head, left);
+      sel_p[j] = sel == 0u ? -INFINITY : as_type<float>(((sel >> 16) - 1u) << 16);
+      sel_i[j] = sel == 0u ? uint(NE) : (sel & 0xffffu);
+    }
+    apxinf_router_topk_store<bfloat16_t, K>(sel_p, sel_i, lane, indices, scores);
+  }
+};
+"#;
+
+const MXFP8_MOE_HEADER: &str = r#"#include <metal_stdlib>
+#include <metal_simdgroup>
+using namespace metal;
+
+struct fp8_e4m3 {
+  operator float16_t() thread {
+    uint16_t v = bits & 127;
+    uint16_t sign_bit = ((uint16_t)((bits >> 7) & 1)) << 15;
+    uint16_t u = (v << 7) | (((v + 1) >> 7) << 14) | sign_bit;
+    half converted = as_type<half>(u);
+    return converted * 256.0;
+  }
+
+  operator float() thread {
+    return static_cast<float>(this->operator float16_t());
+  }
+
+  uint8_t bits;
+};
+
+struct fp8_e8m0 {
+  operator float() thread {
+    uint32_t out = (bits == 0 ? 0x400000 : (static_cast<uint32_t>(bits) << 23));
+    return as_type<float>(out);
+  }
+
+  uint8_t bits;
+};
+
+inline float dequantize_e8m0(uint8_t s) {
+  return float(*(thread fp8_e8m0*)(&s));
+}
+
+inline float dequantize_e4m3(uint8_t x) {
+  return float(*(thread fp8_e4m3*)(&x));
+}
+
+inline float mxfp8_qdot8(
+    const device uint8_t* w,
+    const thread float* x_thread,
+    float scale) {
+  float accum = 0.0f;
+  for (int i = 0; i < 8; i++) {
+    accum += x_thread[i] * dequantize_e4m3(w[i]);
+  }
+  return scale * accum;
+}
+
+#pragma clang fp contract(off)
+inline bfloat16_t mxfp8_exact_sigmoid_bf16(bfloat16_t x) {
+  bfloat16_t y = bfloat16_t(1.0f) / (bfloat16_t(1.0f) + metal::precise::exp(metal::abs(x)));
+  return (x < bfloat16_t(0.0f)) ? y : (bfloat16_t(1.0f) - y);
+}
+
+inline bfloat16_t mxfp8_exact_swiglu_bf16(bfloat16_t g, bfloat16_t u) {
+  bfloat16_t silu_g = g * mxfp8_exact_sigmoid_bf16(g);
+  return silu_g * u;
+}
+
+inline bfloat16_t moe_exact_combine_gate_bf16(bfloat16_t gate_val) {
+  const float g = float(gate_val);
+  const bfloat16_t e = bfloat16_t(1.0f + float(bfloat16_t(metal::precise::exp(metal::abs(g)))));
+  const bfloat16_t y = bfloat16_t(metal::precise::divide(1.0f, float(e)));
+  return g < 0.0f ? y : bfloat16_t(1.0f - float(y));
+}
+
+inline bfloat16_t moe_exact_combine_row_bf16(
+    const threadgroup bfloat16_t* part,
+    int row_offset,
+    int rps,
+    int top_k,
+    const device bfloat16_t* scores,
+    bfloat16_t shared_val,
+    bfloat16_t gate_val) {
+  bfloat16_t lane[8];
+  for (int l = 0; l < 8; ++l) {
+    lane[l] = bfloat16_t(0.0f);
+  }
+  for (int j = 0; j < top_k; ++j) {
+    const bfloat16_t p = bfloat16_t(float(part[j * rps + row_offset]) * float(scores[j]));
+    lane[j % 8] = bfloat16_t(float(p) + float(lane[j % 8]));
+  }
+  bfloat16_t acc = lane[0];
+  for (int l = 1; l < 8; ++l) {
+    acc = bfloat16_t(float(lane[l]) + float(acc));
+  }
+  const bfloat16_t s = moe_exact_combine_gate_bf16(gate_val);
+  const bfloat16_t sh = bfloat16_t(float(s) * float(shared_val));
+  return bfloat16_t(float(acc) + float(sh));
+}
+#pragma clang fp contract(on)
+"#;
+
+/// Shared fused Metal kernels for single-token MXFP8 MoE decode.
+pub struct FusedMoeDecode {
+    router_topk: MetalKernel,
+    gate_up_swiglu: MetalKernel,
+    down_shared_combine: MetalKernel,
+}
+
+impl FusedMoeDecode {
+    pub fn new(stream: &Stream) -> Result<Rc<Self>> {
+        let router_topk = MetalKernel::new(
+            stream,
+            "apxinf_moe_router_softmax_topk_row",
+            &["logits"],
+            &["indices", "scores"],
+            include_str!("../native/moe_router_softmax_topk.metal"),
+            ROUTER_TOPK_HEADER,
+        )?;
+        let gate_up_swiglu = MetalKernel::new(
+            stream,
+            "apxinf_mxfp8_gather_gate_up_swiglu",
+            &["x", "w_gate", "s_gate", "w_up", "s_up", "rhs"],
+            &["y"],
+            include_str!("../native/mxfp8_gather_gate_up_swiglu.metal"),
+            MXFP8_MOE_HEADER,
+        )?;
+        let down_shared_combine = MetalKernel::new(
+            stream,
+            "apxinf_mxfp8_down_shared_combine",
+            &["x_act", "w", "scales", "rhs", "scores", "proj", "gate", "w_sdown"],
+            &["out"],
+            include_str!("../native/mxfp8_down_shared_combine.metal"),
+            MXFP8_MOE_HEADER,
+        )?;
+        Ok(Rc::new(Self {
+            router_topk,
+            gate_up_swiglu,
+            down_shared_combine,
+        }))
+    }
+
+    /// Fused precise FP32 softmax + descending top-k + FP32 renormalize for one
+    /// `[1, 1, NE]` BF16 router logit row. Returns `(indices [1, 1, K] U32,
+    /// scores [1, 1, K] BF16)`.
+    pub fn router_softmax_topk(&self, logits: &Array, top_k: usize) -> Result<(Array, Array)> {
+        let shape = logits.shape();
+        if shape.len() != 3 || shape[0] != 1 || shape[1] != 1 || logits.dtype() != MlxDType::BF16 {
+            return Err(Error::Contract(
+                "router_softmax_topk requires [1, 1, NE] BF16 logits",
+            ));
+        }
+        let ne = shape[2];
+        if ne == 0 || ne % 128 != 0 || ne > 4096 || top_k == 0 || top_k > ne {
+            return Err(Error::Contract(
+                "router_softmax_topk requires NE % 128 == 0, NE <= 4096, 0 < top_k <= NE",
+            ));
+        }
+        // SAFETY: one 32-thread simdgroup reads `NE` contiguous BF16 logits and
+        // writes `top_k` U32 indices and `top_k` BF16 scores.
+        let mut out = unsafe {
+            self.router_topk.call(
+                std::slice::from_ref(logits),
+                &[(&[1, 1, top_k], MlxDType::U32), (&[1, 1, top_k], MlxDType::BF16)],
+                [32, 1, 1],
+                [32, 1, 1],
+                &[
+                    ("T", TemplateArg::DType(MlxDType::BF16)),
+                    ("NE", TemplateArg::Int(ne as i32)),
+                    ("K", TemplateArg::Int(top_k as i32)),
+                ],
+            )?
+        };
+        let scores = out.pop().unwrap();
+        let indices = out.pop().unwrap();
+        Ok((indices, scores))
+    }
+
+    /// Fused MXFP8 routed gate+up gather + exact BF16 SwiGLU epilogue (`nsg2_rps1`).
+    ///
+    /// `w_gate`/`s_gate`/`w_up`/`s_up` may be verified offset-0 one-expert views
+    /// whose parent stacked `[E, NI, K/4]` / `[E, NI, K/32]` arrays remain alive.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gather_gate_up_swiglu(
+        &self,
+        x: &Array,
+        w_gate: &Array,
+        s_gate: &Array,
+        w_up: &Array,
+        s_up: &Array,
+        rhs: &Array,
+        k: usize,
+        ni: usize,
+    ) -> Result<Array> {
+        let top_k = rhs.shape().last().copied().unwrap_or(0);
+        if x.shape() != [1, 1, k]
+            || x.dtype() != MlxDType::BF16
+            || w_gate.dtype() != MlxDType::U32
+            || s_gate.dtype() != MlxDType::U8
+            || w_up.dtype() != MlxDType::U32
+            || s_up.dtype() != MlxDType::U8
+            || rhs.dtype() != MlxDType::U32
+            || k % 256 != 0
+            || ni % 16 != 0
+            || top_k == 0
+        {
+            return Err(Error::Contract(
+                "gather_gate_up_swiglu operands violate MXFP8 kernel geometry",
+            ));
+        }
+        let nsg = 2usize;
+        let rps = 1usize;
+        let n_y_tgs = ni / (nsg * rps);
+        // SAFETY: `rhs` holds valid expert indices in `0..E`; caller retains parent
+        // stacked weights/scales alive for offset-0 views. `K % 256 == 0` and
+        // `NI % (NSG*RPS) == 0` ensure exact in-bounds reads and writes.
+        let out = unsafe {
+            self.gate_up_swiglu.call(
+                &[
+                    x.clone(),
+                    w_gate.clone(),
+                    s_gate.clone(),
+                    w_up.clone(),
+                    s_up.clone(),
+                    rhs.clone(),
+                ],
+                &[(&[1, 1, top_k, 1, ni], MlxDType::BF16)],
+                [32, n_y_tgs * nsg, top_k],
+                [32, nsg, 1],
+                &[
+                    ("K", TemplateArg::Int(k as i32)),
+                    ("NI", TemplateArg::Int(ni as i32)),
+                    ("NSG", TemplateArg::Int(nsg as i32)),
+                    ("RPS", TemplateArg::Int(rps as i32)),
+                ],
+            )?
+        };
+        Ok(out.into_iter().next().unwrap())
+    }
+
+    /// Fused MXFP8 routed down_proj + shared SwiGLU + BF16 shared down_proj +
+    /// left-to-right BF16 weighted combine + gated shared residual (`rps2`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn down_shared_combine(
+        &self,
+        x_act: &Array,
+        w_down: &Array,
+        s_down: &Array,
+        rhs: &Array,
+        scores: &Array,
+        proj: &Array,
+        gate: &Array,
+        w_sdown: &Array,
+        ni: usize,
+        ks: usize,
+        n_out: usize,
+        s1: usize,
+        s2: usize,
+    ) -> Result<Array> {
+        let top_k = rhs.shape().last().copied().unwrap_or(0);
+        let rps = 2usize;
+        if x_act.shape() != [1, 1, top_k, 1, ni]
+            || x_act.dtype() != MlxDType::BF16
+            || w_down.dtype() != MlxDType::U32
+            || s_down.dtype() != MlxDType::U8
+            || rhs.dtype() != MlxDType::U32
+            || scores.shape() != [1, 1, top_k]
+            || scores.dtype() != MlxDType::BF16
+            || proj.dtype() != MlxDType::BF16
+            || proj.numel() < s2 + ks
+            || gate.dtype() != MlxDType::BF16
+            || gate.numel() != 1
+            || w_sdown.shape() != [n_out, ks]
+            || w_sdown.dtype() != MlxDType::BF16
+            || (top_k != 8 && top_k != 10)
+            || ni % 256 != 0
+            || ks % 128 != 0
+            || n_out % rps != 0
+        {
+            return Err(Error::Contract(
+                "down_shared_combine operands violate MXFP8 combine geometry",
+            ));
+        }
+        let npart = top_k + 1;
+        let n_y_tgs = n_out / rps;
+        // SAFETY: `TOPK` simdgroups read `w_down`/`s_down` for valid expert ids
+        // in `rhs` (parent arrays retained alive by caller); simdgroup `TOPK`
+        // reads `proj[S1..S1+KS]`, `proj[S2..S2+KS]`, and `w_sdown[out_row..+RPS, 0..KS]`;
+        // lane `0..RPS` of simdgroup 0 writes `out[out_row..+RPS]`.
+        let out = unsafe {
+            self.down_shared_combine.call(
+                &[
+                    x_act.clone(),
+                    w_down.clone(),
+                    s_down.clone(),
+                    rhs.clone(),
+                    scores.clone(),
+                    proj.clone(),
+                    gate.clone(),
+                    w_sdown.clone(),
+                ],
+                &[(&[1, 1, n_out], MlxDType::BF16)],
+                [32, n_y_tgs * npart, 1],
+                [32, npart, 1],
+                &[
+                    ("K", TemplateArg::Int(ni as i32)),
+                    ("KS", TemplateArg::Int(ks as i32)),
+                    ("N", TemplateArg::Int(n_out as i32)),
+                    ("TOPK", TemplateArg::Int(top_k as i32)),
+                    ("RPS", TemplateArg::Int(rps as i32)),
+                    ("S1", TemplateArg::Int(s1 as i32)),
+                    ("S2", TemplateArg::Int(s2 as i32)),
+                ],
+            )?
+        };
+        Ok(out.into_iter().next().unwrap())
+    }
+}

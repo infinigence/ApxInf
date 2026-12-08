@@ -335,6 +335,13 @@ impl Array {
     pub fn stream(&self) -> &Stream {
         &self.0.stream
     }
+    pub fn offset0_first_slice(&self) -> Result<Self> {
+        let mut out = std::ptr::null_mut();
+        check(unsafe {
+            ffi::apx_mlx_array_offset0_view(self.stream().raw(), self.raw(), &mut out)
+        })?;
+        unsafe { Self::own(self.stream().clone(), out) }
+    }
     pub fn shape(&self) -> &[usize] {
         &self.0.shape
     }
@@ -1400,6 +1407,19 @@ impl MetalKernel {
         source: &str,
         header: &str,
     ) -> Result<Self> {
+        Self::with_options(stream, name, inputs, outputs, source, header, true, false)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_options(
+        stream: &Stream,
+        name: &str,
+        inputs: &[&str],
+        outputs: &[&str],
+        source: &str,
+        header: &str,
+        ensure_row_contiguous: bool,
+        atomic_outputs: bool,
+    ) -> Result<Self> {
         if stream.metal_index().is_none() {
             return Err(error("custom Metal kernels require a Metal stream"));
         }
@@ -1413,7 +1433,7 @@ impl MetalKernel {
         let op: Vec<_> = outs.iter().map(|s| s.as_ptr()).collect();
         let mut raw = std::ptr::null_mut();
         check(unsafe {
-            ffi::apx_mlx_metal_new(
+            ffi::apx_mlx_metal_new_ext(
                 name.as_ptr(),
                 source.as_ptr(),
                 header.as_ptr(),
@@ -1421,6 +1441,8 @@ impl MetalKernel {
                 ip.len(),
                 op.as_ptr(),
                 op.len(),
+                ensure_row_contiguous as i32,
+                atomic_outputs as i32,
                 &mut raw,
             )
         })?;
@@ -1443,6 +1465,19 @@ impl MetalKernel {
         grid: [usize; 3],
         threadgroup: [usize; 3],
         templates: &[(&str, TemplateArg)],
+    ) -> Result<Vec<Array>> {
+        self.call_with_init(inputs, output_specs, grid, threadgroup, templates, None)
+    }
+    /// # Safety
+    /// Same safety invariants as [`call`](Self::call).
+    pub unsafe fn call_with_init(
+        &self,
+        inputs: &[Array],
+        output_specs: &[(&[usize], MlxDType)],
+        grid: [usize; 3],
+        threadgroup: [usize; 3],
+        templates: &[(&str, TemplateArg)],
+        init_value: Option<f32>,
     ) -> Result<Vec<Array>> {
         if inputs.len() != self.input_count || output_specs.len() != self.output_count {
             return Err(error("Metal kernel arity mismatch"));
@@ -1476,7 +1511,11 @@ impl MetalKernel {
             })
             .unzip();
         let mut out = vec![std::ptr::null_mut(); self.output_count];
-        check(ffi::apx_mlx_metal_call(
+        let (has_init, iv) = match init_value {
+            Some(v) => (1, v),
+            None => (0, 0.0f32),
+        };
+        check(ffi::apx_mlx_metal_call_init(
             self.stream.raw(),
             self.raw.as_ptr(),
             p.as_ptr(),
@@ -1491,6 +1530,8 @@ impl MetalKernel {
             kinds.as_ptr(),
             values.as_ptr(),
             templates.len(),
+            has_init,
+            iv,
             out.as_mut_ptr(),
         ))?;
         own_many(&self.stream, &mut out)

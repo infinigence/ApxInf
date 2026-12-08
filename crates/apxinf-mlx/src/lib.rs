@@ -37,6 +37,10 @@ pub use hyper_read::{FusedHyperRead, HyperReadWeights};
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 mod interleaved_qk_norm_rope;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
+mod moe_decode;
+#[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
+pub use moe_decode::FusedMoeDecode;
+#[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 mod mpp_f16_gemm;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 mod mpp_gemm;

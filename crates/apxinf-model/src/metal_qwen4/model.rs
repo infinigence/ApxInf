@@ -25,7 +25,8 @@ use apxinf_mlx::fusions::{
     CausalDepthwiseConv, GatedDeltaLayout, GatedDeltaRecurrence, HalfSplitRope,
 };
 use apxinf_mlx::{
-    Array, Compiled, FusedHyperRead, HyperReadWeights, MlxDType, QsaIndexerScores, Stream,
+    Array, Compiled, FusedHyperRead, FusedMoeDecode, HyperReadWeights, MlxDType, QsaIndexerScores,
+    Stream,
 };
 use std::path::Path;
 use std::rc::Rc;
@@ -89,6 +90,9 @@ pub struct Qwen4Model {
     /// Shared fused Metal kernels for all 81 hyper-connection read sites.
     #[allow(dead_code)]
     fused_hc: Rc<FusedHyperRead>,
+    /// Shared fused Metal kernels for all 40 single-token MoE decode blocks.
+    #[allow(dead_code)]
+    fused_moe: Rc<FusedMoeDecode>,
     /// Fused BF16->FP32 MMA scorer matching the reference prefill QSA indexer.
     qsa_scores: QsaIndexerScores,
     /// Compiled reads, one per layer site in `weights.layers` order.
@@ -295,12 +299,73 @@ struct ExpertRead {
 }
 
 impl ExpertRead {
-    fn new(stream: &Stream, block: &ExpertBlock, top_k: usize, normalize: bool) -> Result<Self> {
+    fn new(
+        stream: &Stream,
+        fused: Rc<FusedMoeDecode>,
+        block: &ExpertBlock,
+        top_k: usize,
+        normalize: bool,
+    ) -> Result<Self> {
         let block = Rc::new(block.clone());
+        let ne = block.gate.weight.shape()[0];
+        let k = block.gate.weight.shape()[1];
+        let ni = block.gate_proj.weight.shape()[1];
+        let ks = block.shared_gate.weight.shape()[0];
+        let can_fuse = normalize
+            && (top_k == 8 || top_k == 10)
+            && ne % 128 == 0
+            && ne <= 4096
+            && k % 256 == 0
+            && ni % 256 == 0
+            && ks % 128 == 0
+            && block.proj_all.weight.shape() == [ne + 2 * ks + 1, k]
+            && block.proj_all.weight.dtype() == MlxDType::BF16
+            && block.shared_down.weight.shape() == [k, ks]
+            && block.shared_down.weight.dtype() == MlxDType::BF16;
+
+        let gate_wv = block.gate_proj.weight.offset0_first_slice()?;
+        let gate_sv = block.gate_proj.scales.offset0_first_slice()?;
+        let up_wv = block.up_proj.weight.offset0_first_slice()?;
+        let up_sv = block.up_proj.scales.offset0_first_slice()?;
+        let down_wv = block.down_proj.weight.offset0_first_slice()?;
+        let down_sv = block.down_proj.scales.offset0_first_slice()?;
+
         let captured = Rc::clone(&block);
         let call = Compiled::new(stream, 1, move |a| {
             if a.len() != 1 {
                 return Err(Error::Other("expert read takes one stream".into()));
+            }
+            if can_fuse && a[0].dtype() == MlxDType::BF16 && a[0].shape() == [1, 1, k] {
+                let proj = captured.proj_all.call(&a[0])?;
+                let logits = proj.slice_axis(2, 0, ne)?;
+                let gate_in = proj.slice_axis(2, ne + 2 * ks, ne + 2 * ks + 1)?;
+                let (indices, scores) = fused.router_softmax_topk(&logits, top_k)?;
+                let x_act = fused.gather_gate_up_swiglu(
+                    &a[0],
+                    &gate_wv,
+                    &gate_sv,
+                    &up_wv,
+                    &up_sv,
+                    &indices,
+                    k,
+                    ni,
+                )?;
+                let out = fused.down_shared_combine(
+                    &x_act,
+                    &down_wv,
+                    &down_sv,
+                    &indices,
+                    &scores,
+                    &proj,
+                    &gate_in,
+                    &captured.shared_down.weight,
+                    ni,
+                    ks,
+                    k,
+                    ne,
+                    ne + ks,
+                )?;
+                return Ok(vec![out]);
             }
             Ok(vec![expert_block(&captured, &a[0], top_k, normalize)?])
         })?;
@@ -721,6 +786,7 @@ impl Qwen4Model {
         let eps = config.text.rms_norm_eps;
         let fused_hc =
             FusedHyperRead::new(&stream, groups, width, config.text.hc_lowrank, eps)?;
+        let fused_moe = FusedMoeDecode::new(&stream)?;
         let qsa_scores = QsaIndexerScores::new(&stream)?;
         let hc = weights
             .layers
@@ -760,6 +826,7 @@ impl Qwen4Model {
             .map(|layer| {
                 ExpertRead::new(
                     &stream,
+                    Rc::clone(&fused_moe),
                     &layer.experts,
                     config.text.num_experts_per_tok,
                     config.text.norm_topk_prob,
@@ -788,6 +855,7 @@ impl Qwen4Model {
             rope,
             depthwise,
             fused_hc,
+            fused_moe,
             qsa_scores,
             hc,
             experts,
