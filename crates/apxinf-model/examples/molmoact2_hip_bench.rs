@@ -133,6 +133,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let abs_sum: f64 = values.iter().map(|v| (*v as f64).abs()).sum();
         println!("action abs_sum {abs_sum:.6}  (zero would mean the forward writes nothing)");
     }
+
+    // Graph replay vs eager forward on the same request, bit for bit: the
+    // graph records the kernels the eager path issues, so a mismatch means the
+    // replay read a buffer the upload did not fill -- the quiet failure mode of
+    // capture -- and the run must not report a pass.
+    let graph_values = {
+        let probe = plan.run(&request)?;
+        ctx.to_cpu(probe.tensor())?.to_f32_vec()?
+    };
+    let eager_plan = runner.prepare_plan(&spec, ExecutionPolicy::Eager)?;
+    let eager_values = {
+        let probe = eager_plan.run(&request)?;
+        ctx.to_cpu(probe.tensor())?.to_f32_vec()?
+    };
+    let graph_vs_eager_bit_identical = graph_values.len() == eager_values.len()
+        && graph_values
+            .iter()
+            .zip(&eager_values)
+            .all(|(graph, eager)| graph.to_bits() == eager.to_bits());
+    println!("graph-vs-eager bit-identical: {graph_vs_eager_bit_identical}");
+    if !graph_vs_eager_bit_identical {
+        eprintln!("graph replay and eager forward disagree; refusing to report a pass");
+        std::process::exit(1);
+    }
     println!("\nper plan over {iterations} runs (graph replays: {replays})");
     println!("  P50 {p50:7.2} ms   P95 {p95:7.2} ms   min {best:7.2} ms");
     println!(
