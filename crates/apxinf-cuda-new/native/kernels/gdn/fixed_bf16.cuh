@@ -425,10 +425,11 @@ __global__ void gdn_tri_solve_kernel(float* a, int chunk_size) {
   }
   __syncthreads();
   for (int i = 1; i < chunk_size; ++i) {
-    if (threadIdx.x < i) row_copy[threadIdx.x] = matrix[i * chunk_size + threadIdx.x];
+    for (int j = threadIdx.x; j < i; j += blockDim.x) {
+      row_copy[j] = matrix[i * chunk_size + j];
+    }
     __syncthreads();
-    if (threadIdx.x < i) {
-      const int j = threadIdx.x;
+    for (int j = threadIdx.x; j < i; j += blockDim.x) {
       float sum = 0.0f;
       for (int m = 0; m < i; ++m) sum += row_copy[m] * matrix[m * chunk_size + j];
       matrix[i * chunk_size + j] = row_copy[j] + sum;
@@ -732,9 +733,13 @@ __global__ __launch_bounds__(1024) void gdn_chunk_state_kernel(
     //
     // Each cell still sums over m in increasing order against the same
     // operands; only which thread owns it changes. The values are unchanged.
+    // Both Pass 1 (writing attn_inter[it]) and Pass 2 (reading attn_inter[it])
+    // must use the exact same cell-ownership layout so per-thread register indices match.
     const int inter_span = static_cast<int>(blockDim.x) * GDN_TILE;
-    if (cells % inter_span == 0 && v_cols % GDN_TILE == 0 &&
-        head_k_dim % 4 == 0) {
+    const bool use_tiled_layout =
+        cells % inter_span == 0 && v_cols % GDN_TILE == 0 &&
+        head_k_dim % 4 == 0 && chunk_size % 4 == 0;
+    if (use_tiled_layout) {
       for (int base = static_cast<int>(threadIdx.x) * GDN_TILE, it = 0;
            base < cells; base += inter_span) {
         const int i = base / v_cols;
@@ -818,8 +823,7 @@ __global__ __launch_bounds__(1024) void gdn_chunk_state_kernel(
     // instead of registers, and the kernel gets about twice as slow. Hence the
     // divisibility guard and the plain path beside it.
     const int tile_span = static_cast<int>(blockDim.x) * GDN_TILE;
-    if (cells % tile_span == 0 && v_cols % GDN_TILE == 0 &&
-        chunk_size % 4 == 0) {
+    if (use_tiled_layout) {
       for (int base = static_cast<int>(threadIdx.x) * GDN_TILE, it = 0;
            base < cells; base += tile_span) {
         const int i = base / v_cols;

@@ -329,7 +329,14 @@ extern "C" cudaError_t apxinf_gdn_tri_solve_f32(
   }
   const size_t smem =
       (static_cast<size_t>(chunk_size) * chunk_size + chunk_size) * sizeof(float);
-  gdn_tri_solve_kernel<<<matrices, 64, smem, stream>>>(
+  if (smem > 48u * 1024u) {
+    const cudaError_t attr_err = cudaFuncSetAttribute(
+        gdn_tri_solve_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(smem));
+    if (attr_err != cudaSuccess) return attr_err;
+  }
+  const int threads = chunk_size <= 64 ? 64 : 128;
+  gdn_tri_solve_kernel<<<matrices, threads, smem, stream>>>(
       static_cast<float*>(a), chunk_size);
   return cudaGetLastError();
 }
@@ -497,6 +504,10 @@ extern "C" cudaError_t apxinf_gdn_chunk_state_f32(
         break;
       }
     }
+  }
+  // `gdn_chunk_state_kernel` stores per-thread cells in `float attn_inter[32]`.
+  if ((cells_per_chunk + block_threads - 1) / block_threads > 32) {
+    return cudaErrorInvalidValue;
   }
   // v_new, a BF16 copy of the carried state, and a BF16 tile holding v_new's
   // round trip for the chunk (see the kernel comment). 32KB + 32KB + 16KB at

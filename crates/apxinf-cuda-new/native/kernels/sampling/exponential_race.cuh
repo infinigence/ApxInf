@@ -52,6 +52,7 @@ __device__ __forceinline__ void apxinf_race_block_reduce(
   }
   *best_value = shared_values[0];
   *best_index = shared_indices[0];
+  __syncthreads();
 }
 
 // Output layout: [0] sampled token, [1] adjusted argmax, [2] status, [3] 0.

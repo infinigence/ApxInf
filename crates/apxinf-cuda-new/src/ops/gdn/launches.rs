@@ -850,7 +850,7 @@ pub(super) fn gdn_chunk_state(
         || seq_pad % chunk_size != 0
         || seq > seq_pad
         || out_width != num_v_heads * head_v_dim
-        || chunk_size * head_v_dim / 256 > 32
+        || (chunk_size * head_v_dim).div_ceil(256) > 32
         || num_v_heads == 0
     {
         return Err(Error::Other("GDN chunk state shape mismatch".into()));
@@ -936,7 +936,7 @@ pub(super) fn gdn_chunk_state_qk_bf16(
         || seq_pad % chunk_size != 0
         || seq > seq_pad
         || out_width != num_v_heads * head_v_dim
-        || chunk_size * head_v_dim / 256 > 32
+        || (chunk_size * head_v_dim).div_ceil(256) > 32
         || num_v_heads == 0
     {
         return Err(Error::Other("GDN chunk state shape mismatch".into()));
