@@ -39,6 +39,7 @@ const SOURCES: &[&str] = &[
     "elementwise.hip",
     "native_attention.hip",
     "folded_attention.hip",
+    "prefix_attention.hip",
     "rope.hip",
 ];
 

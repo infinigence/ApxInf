@@ -270,6 +270,58 @@ pub fn ada_rms_norm_at(
     })
 }
 
+/// [`ada_rms_norm_at`] on rows `[row_offset, row_offset + rows)` of `x` and
+/// `out`, whose tensors may hold more rows than the call covers.
+///
+/// This is how one buffer of `N * C` rows gets per-chunk modulation: each
+/// chunk of `C` rows is normalized against its own `[scale; shift]` pair, which
+/// sits at `style_offset` in a wider style row, without copying the rows out.
+/// A single call over all `N * C` rows would have to share one pair.
+#[allow(clippy::too_many_arguments)]
+pub fn ada_rms_norm_rows(
+    ctx: &HipContext,
+    x: &Tensor,
+    style: &Tensor,
+    style_offset: usize,
+    eps: f32,
+    out: &Tensor,
+    row_offset: usize,
+    rows: usize,
+) -> Result<()> {
+    let (total, cols) = rows_cols(x)?;
+    same_shape(x, out)?;
+    if rows == 0 || total < row_offset + rows {
+        return Err(Error::ShapeMismatch {
+            expected: format!("{rows} rows at row offset {row_offset} inside {total}"),
+            got: x.shape().to_string(),
+        });
+    }
+    style_covers(style, style_offset + 2 * cols)?;
+    let offset = row_offset * cols * 2;
+    // SAFETY: both pointers advance by `offset`, which the check above proved
+    // stays inside tensors of `total * cols` elements, and only `rows * cols`
+    // elements are read or written from there.
+    let (px, ps, py) = unsafe {
+        (
+            (bf16_ptr(ctx, x)? as *mut u8).add(offset) as *mut std::ffi::c_void,
+            bf16_ptr(ctx, style)?,
+            (bf16_ptr(ctx, out)? as *mut u8).add(offset) as *mut std::ffi::c_void,
+        )
+    };
+    check("ada_rms_norm", unsafe {
+        ffi::apxinf_hip_native_ada_rms_norm(
+            px,
+            ps,
+            py,
+            long(rows)?,
+            int(cols)?,
+            int(style_offset)?,
+            eps,
+            ctx.stream(),
+        )
+    })
+}
+
 /// `hidden = projection + residual (+ bias)`, rounded once.
 pub fn bias_residual(
     ctx: &HipContext,
@@ -581,6 +633,69 @@ pub fn ada_gate_residual_rms_norm_at(
     let (pp, pr) = (bf16_ptr(ctx, projection)?, bf16_ptr(ctx, residual)?);
     let (pg, ps) = (bf16_ptr(ctx, gate_style)?, bf16_ptr(ctx, norm_style)?);
     let (ph, pn) = (bf16_ptr(ctx, hidden)?, bf16_ptr(ctx, normalized)?);
+    check("ada_gate_residual_rms_norm", unsafe {
+        ffi::apxinf_hip_native_ada_gate_residual_rms_norm_at(
+            pp,
+            pr,
+            pg,
+            ps,
+            ph,
+            pn,
+            long(rows)?,
+            int(cols)?,
+            int(gate_offset)?,
+            int(norm_offset)?,
+            eps,
+            ctx.stream(),
+        )
+    })
+}
+
+/// [`ada_gate_residual_rms_norm_at`] on rows `[row_offset, row_offset + rows)`
+/// of every row tensor, which may each hold more rows than the call covers.
+///
+/// The row tensors share one window because they always do in the caller: one
+/// block of `N * C` rows is fused tail by tail, each chunk against its own
+/// gate and norm style pair.
+#[allow(clippy::too_many_arguments)]
+pub fn ada_gate_residual_rms_norm_rows(
+    ctx: &HipContext,
+    projection: &Tensor,
+    residual: &Tensor,
+    gate_style: &Tensor,
+    gate_offset: usize,
+    norm_style: &Tensor,
+    norm_offset: usize,
+    eps: f32,
+    hidden: &Tensor,
+    normalized: &Tensor,
+    row_offset: usize,
+    rows: usize,
+) -> Result<()> {
+    let (total, cols) = rows_cols(projection)?;
+    for t in [residual, hidden, normalized] {
+        same_shape(projection, t)?;
+    }
+    if rows == 0 || total < row_offset + rows {
+        return Err(Error::ShapeMismatch {
+            expected: format!("{rows} rows at row offset {row_offset} inside {total}"),
+            got: projection.shape().to_string(),
+        });
+    }
+    style_covers(gate_style, gate_offset + 3 * cols)?;
+    style_covers(norm_style, norm_offset + 2 * cols)?;
+    let offset = row_offset * cols * 2;
+    // SAFETY: as in `ada_rms_norm_rows` -- the range check above bounds every
+    // advance, and only `rows * cols` elements are touched from each base.
+    let (pp, pr, ph, pn) = unsafe {
+        (
+            (bf16_ptr(ctx, projection)? as *mut u8).add(offset) as *mut std::ffi::c_void,
+            (bf16_ptr(ctx, residual)? as *mut u8).add(offset) as *mut std::ffi::c_void,
+            (bf16_ptr(ctx, hidden)? as *mut u8).add(offset) as *mut std::ffi::c_void,
+            (bf16_ptr(ctx, normalized)? as *mut u8).add(offset) as *mut std::ffi::c_void,
+        )
+    };
+    let (pg, ps) = (bf16_ptr(ctx, gate_style)?, bf16_ptr(ctx, norm_style)?);
     check("ada_gate_residual_rms_norm", unsafe {
         ffi::apxinf_hip_native_ada_gate_residual_rms_norm_at(
             pp,

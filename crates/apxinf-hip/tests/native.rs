@@ -735,7 +735,6 @@ fn folded_attention_rejects_unsupported_geometries_at_launch_boundary() {
         );
     }
 }
-
 /// The folded pair loads Q, K and V as uint4 vectors straight from their base
 /// pointers, and a contiguous BF16 view is only guaranteed 2-byte alignment.
 /// One element of offset is a legal view and an unaligned vector load, so it
@@ -836,6 +835,64 @@ fn folded_attention_rejects_operands_that_are_not_16_byte_aligned() {
             );
         }
     }
+}
+
+#[test]
+fn prefix_wmma_attention_matches_ck_and_folded_wide_with_key_gap() {
+    let ctx = ctx();
+    let arena = arena(&ctx);
+    let (batch, q_tokens, q_heads, kv_heads, head_dim, kv_tokens) = (1, 712, 8, 1, 256, 712);
+    let q = input(&ctx, &[batch, q_tokens, q_heads, head_dim], 31, 1.0).0;
+    let k = input(&ctx, &[batch, kv_tokens, kv_heads, head_dim], 41, 1.0).0;
+    let v = input(&ctx, &[batch, kv_tokens, kv_heads, head_dim], 53, 1.0).0;
+    let geometry = AttentionGeometry {
+        batch,
+        q_tokens,
+        q_heads,
+        kv_heads,
+        head_dim,
+        kv_tokens,
+        causal_query_start: None,
+    };
+    let dims = vec![batch, q_tokens, q_heads, head_dim];
+    let out = arena.tensor(dims.clone(), DType::BF16).unwrap();
+    let reference = arena.tensor(dims, DType::BF16).unwrap();
+
+    // Unmasked: must match CK / native attention.
+    native::attention(&ctx, &q, &k, &v, &geometry, AttentionKernel::Ck, None, &reference).unwrap();
+    native::attention_prefix_wmma(&ctx, &q, &k, &v, &geometry, &out, None, 0).unwrap();
+    assert_close(
+        &host(&ctx, &out),
+        &host(&ctx, &reference),
+        ACCUMULATE_TOL,
+        "prefix WMMA attention (unmasked)",
+    );
+
+    // Key gap [558, 712): must match folded_wide oracle on the same gap.
+    let q_rows = q_tokens * q_heads;
+    let scratch = arena.tensor(vec![q_rows * 2 * 258], DType::F32).unwrap();
+    let gap = Some((558, 712));
+    native::attention_folded_wide(&ctx, &q, &k, &v, &geometry, &scratch, &reference, 32, 2, gap)
+        .unwrap();
+    native::attention_prefix_wmma(&ctx, &q, &k, &v, &geometry, &out, gap, 0).unwrap();
+    assert_close(
+        &host(&ctx, &out),
+        &host(&ctx, &reference),
+        ACCUMULATE_TOL,
+        "prefix WMMA attention (gap [558, 712))",
+    );
+
+    // Interior gap [512, 600) exercising both ranges before and after the gap.
+    let gap2 = Some((512, 600));
+    native::attention_folded_wide(&ctx, &q, &k, &v, &geometry, &scratch, &reference, 32, 2, gap2)
+        .unwrap();
+    native::attention_prefix_wmma(&ctx, &q, &k, &v, &geometry, &out, gap2, 0).unwrap();
+    assert_close(
+        &host(&ctx, &out),
+        &host(&ctx, &reference),
+        ACCUMULATE_TOL,
+        "prefix WMMA attention (gap [512, 600))",
+    );
 }
 
 /// A packed q/k/v projection must feed attention exactly the values the split
@@ -4991,4 +5048,207 @@ fn ctx_kv_padded_strides_match_dense_bit_identical() {
     let dv = host(&ctx, &c_v_ref).iter().zip(host(&ctx, &c_v_pad)).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
     assert_eq!(dk, 0, "ctx K batched padded stride (-1162085913) must be bit-identical");
     assert_eq!(dv, 0, "ctx V batched padded stride (-1162085913) must be bit-identical");
+}
+
+/// A chunk-wise causal pass built from row windows of one buffer must equal
+/// the same windows as separate tensors.
+///
+/// `attention_at` is the offset arithmetic under test: it advances q and out
+/// into a larger buffer, where `attention` gets tensors that are exactly the
+/// window. pi05 action geometry is the case that needs it -- four 10-row chunks
+/// over one KV head, each reading a longer prefix of the cache -- and every
+/// call stays inside the `Folded` gate, which one call over all 40 rows would
+/// not.
+#[test]
+fn row_window_attention_matches_separate_tensors_exactly() {
+    let ctx = ctx();
+    let arena = arena(&ctx);
+    let (q_heads, kv_heads, head_dim) = (8usize, 1usize, 256usize);
+    let (chunk, slots, prefix) = (10usize, 4usize, 522usize);
+    let q_width = q_heads * head_dim;
+    let kv_width = kv_heads * head_dim;
+    let kv_rows = prefix + slots * chunk;
+
+    let (k, _) = input(&ctx, &[kv_rows, kv_width], 11, 1.0);
+    let (v, _) = input(&ctx, &[kv_rows, kv_width], 12, 1.0);
+    let (q_all, q_host) = input(&ctx, &[slots * chunk, q_width], 13, 1.0);
+    let out_all = arena
+        .tensor(vec![slots * chunk, q_width], DType::BF16)
+        .unwrap();
+
+    let geometry_at = |s: usize| AttentionGeometry {
+        batch: 1,
+        q_tokens: chunk,
+        q_heads,
+        kv_heads,
+        head_dim,
+        kv_tokens: prefix + (s + 1) * chunk,
+        causal_query_start: None,
+    };
+
+    for s in 0..slots {
+        let geometry = geometry_at(s);
+        let kernel = native::attention_kernel(ctx.caps().base_arch(), &geometry);
+        let elements = native::attention_scratch_elements(&geometry, kernel);
+        let scratch = (elements > 0).then(|| arena.tensor(vec![elements], DType::F32).unwrap());
+        native::attention_at(
+            &ctx,
+            &q_all,
+            &k,
+            &v,
+            &geometry,
+            kernel,
+            scratch.as_ref(),
+            &out_all,
+            s * chunk,
+            s * chunk,
+        )
+        .unwrap();
+    }
+    let windowed = host(&ctx, &out_all);
+
+    for s in 0..slots {
+        let rows: Vec<bf16> = q_host[s * chunk * q_width..(s + 1) * chunk * q_width]
+            .iter()
+            .map(|&x| bf16::from_f32(x))
+            .collect();
+        let q = ctx
+            .to_device(&Tensor::from_bf16(vec![chunk, q_width], &rows).unwrap())
+            .unwrap();
+        let geometry = geometry_at(s);
+        let kernel = native::attention_kernel(ctx.caps().base_arch(), &geometry);
+        let elements = native::attention_scratch_elements(&geometry, kernel);
+        let scratch = (elements > 0).then(|| arena.tensor(vec![elements], DType::F32).unwrap());
+        let out = arena.tensor(vec![chunk, q_width], DType::BF16).unwrap();
+        native::attention(&ctx, &q, &k, &v, &geometry, kernel, scratch.as_ref(), &out).unwrap();
+        assert_eq!(
+            windowed[s * chunk * q_width..(s + 1) * chunk * q_width],
+            host(&ctx, &out)[..],
+            "slot {s}: reading the row window out of the buffer changed the result"
+        );
+    }
+}
+
+/// The row-window norm entry points must equal the same windows as separate
+/// tensors, each window reading its own `[scale; shift]` pair out of a wider
+/// style row. That is the per-chunk modulation a buffer of staggered chunks
+/// needs: one call over all `N * C` rows would have to share one pair.
+#[test]
+fn row_window_ada_rms_norm_matches_separate_tensors_exactly() {
+    let ctx = ctx();
+    let arena = arena(&ctx);
+    let (chunk, slots, cols) = (10usize, 4usize, 1024usize);
+    let (x_all, x_host) = input(&ctx, &[slots * chunk, cols], 21, 1.0);
+    let (style, _) = input(&ctx, &[1, slots * 2 * cols], 22, 0.5);
+    let out_all = arena
+        .tensor(vec![slots * chunk, cols], DType::BF16)
+        .unwrap();
+
+    for s in 0..slots {
+        native::ada_rms_norm_rows(
+            &ctx,
+            &x_all,
+            &style,
+            s * 2 * cols,
+            EPS,
+            &out_all,
+            s * chunk,
+            chunk,
+        )
+        .unwrap();
+    }
+    let windowed = host(&ctx, &out_all);
+
+    for s in 0..slots {
+        let rows: Vec<bf16> = x_host[s * chunk * cols..(s + 1) * chunk * cols]
+            .iter()
+            .map(|&v| bf16::from_f32(v))
+            .collect();
+        let x = ctx
+            .to_device(&Tensor::from_bf16(vec![chunk, cols], &rows).unwrap())
+            .unwrap();
+        let out = arena.tensor(vec![chunk, cols], DType::BF16).unwrap();
+        native::ada_rms_norm_at(&ctx, &x, &style, s * 2 * cols, EPS, &out).unwrap();
+        assert_eq!(
+            windowed[s * chunk * cols..(s + 1) * chunk * cols],
+            host(&ctx, &out)[..],
+            "slot {s}: normalizing the row window changed the result"
+        );
+    }
+}
+
+/// The fused tail, windowed: `hidden` and `normalized` of one buffer against
+/// the same windows as separate tensors, each window with its own gate group
+/// and norm pair.
+#[test]
+fn row_window_ada_gate_residual_matches_separate_tensors_exactly() {
+    let ctx = ctx();
+    let arena = arena(&ctx);
+    let (chunk, slots, cols) = (10usize, 4usize, 1024usize);
+    let (projection, projection_host) = input(&ctx, &[slots * chunk, cols], 31, 1.0);
+    let (residual, residual_host) = input(&ctx, &[slots * chunk, cols], 32, 1.0);
+    let (gate_style, _) = input(&ctx, &[1, slots * 3 * cols], 33, 0.5);
+    let (norm_style, _) = input(&ctx, &[1, slots * 2 * cols], 34, 0.5);
+    let hidden_all = arena
+        .tensor(vec![slots * chunk, cols], DType::BF16)
+        .unwrap();
+    let normalized_all = arena
+        .tensor(vec![slots * chunk, cols], DType::BF16)
+        .unwrap();
+
+    for s in 0..slots {
+        native::ada_gate_residual_rms_norm_rows(
+            &ctx,
+            &projection,
+            &residual,
+            &gate_style,
+            s * 3 * cols,
+            &norm_style,
+            s * 2 * cols,
+            EPS,
+            &hidden_all,
+            &normalized_all,
+            s * chunk,
+            chunk,
+        )
+        .unwrap();
+    }
+    let windowed_hidden = host(&ctx, &hidden_all);
+    let windowed_normalized = host(&ctx, &normalized_all);
+
+    let window = |host: &[f32], s: usize| -> Tensor {
+        let rows: Vec<bf16> = host[s * chunk * cols..(s + 1) * chunk * cols]
+            .iter()
+            .map(|&v| bf16::from_f32(v))
+            .collect();
+        ctx.to_device(&Tensor::from_bf16(vec![chunk, cols], &rows).unwrap())
+            .unwrap()
+    };
+    for s in 0..slots {
+        let hidden = arena.tensor(vec![chunk, cols], DType::BF16).unwrap();
+        let normalized = arena.tensor(vec![chunk, cols], DType::BF16).unwrap();
+        native::ada_gate_residual_rms_norm_at(
+            &ctx,
+            &window(&projection_host, s),
+            &window(&residual_host, s),
+            &gate_style,
+            s * 3 * cols,
+            &norm_style,
+            s * 2 * cols,
+            EPS,
+            &hidden,
+            &normalized,
+        )
+        .unwrap();
+        assert_eq!(
+            windowed_hidden[s * chunk * cols..(s + 1) * chunk * cols],
+            host(&ctx, &hidden)[..],
+            "slot {s}: fusing the row window changed `hidden`"
+        );
+        assert_eq!(
+            windowed_normalized[s * chunk * cols..(s + 1) * chunk * cols],
+            host(&ctx, &normalized)[..],
+            "slot {s}: fusing the row window changed `normalized`"
+        );
+    }
 }

@@ -21,6 +21,7 @@ mod arena;
 mod attention;
 mod elementwise;
 mod gemm;
+pub mod gemm_probe;
 mod norm;
 mod rope;
 
@@ -34,6 +35,7 @@ pub use attention::{
     act_cross_attention, act_cross_attention_single, act_cross_attention_single_splitk4,
     act_cross_reset_counters, act_cross_scratch_elements, act_cross_w32_splitk4,
     act_self_attention, act_self_attention_mrope, attention, attention_apxinf_for_test,
+    attention_at, attention_folded_at_masked, attention_folded_wide, attention_prefix_wmma, attention_prefix_wmma_masked,
     attention_counts, attention_image_bias, attention_kernel, attention_masked,
     attention_masked_ck_composite, attention_masked_lse, attention_masked_tiled,
     attention_masked_wmma, attention_masked_wmma_precomputed,
@@ -50,7 +52,7 @@ pub use elementwise::{
     gather_rows_repeating_concat, gather_rows_repeating_concat_and_pool, gated_residual, gated_residual_at, geglu, geglu_transposed,
     rgb_to_patches,
     packed_silu_mul, pooled_query, scatter_rows, silu_mul,
-    split_qkv_axial_rope, split_qkv_bias, split_qkv_rope, split_qkv_widths,
+    split_qkv_axial_rope, split_qkv_bias, split_qkv_rope, split_qkv_rope_at_pos, split_qkv_widths,
     Activation, EmbeddingScale,
     HipDeviceBytes, ImageLayout, PreparedRowIndices, QkvRope,
 };
@@ -59,8 +61,9 @@ pub use gemm::{
     reset_dispatch_counts, reset_recorded_shapes, routed_shapes, Provider,
 };
 pub use norm::{
-    ada_gate_residual_rms_norm, ada_gate_residual_rms_norm_at, ada_layer_norm, ada_rms_norm,
-    ada_rms_norm_at, bias_residual, bias_residual_ada_layer_norm, bias_residual_layer_norm,
+    ada_gate_residual_rms_norm, ada_gate_residual_rms_norm_at,
+    ada_gate_residual_rms_norm_rows, ada_layer_norm, ada_rms_norm, ada_rms_norm_at,
+    ada_rms_norm_rows, bias_residual, bias_residual_ada_layer_norm, bias_residual_layer_norm,
     add_position_layer_norm_qkv, bias_residual_layer_norm_qkv, bias_residual_rms_norm, layer_norm, layer_norm_qkv, rms_norm,
     ada_gate_residual_rms_norm_768_splitk_at, m10_w32_gate_up_silu, m10_w32_gemm_bias,
     gemm_bias_gelu_2lds, gemm_gate_up_silu_2lds, m10_w32_gemm_splitk, pack_128x32, pack_gate_up_128x32, pack_w32_gate_up,
