@@ -304,7 +304,7 @@ impl GeneralQwen3VL {
                 "image_pad count {} != vision primary tokens {}",
                 img_positions.len(), n_img_tokens)));
         }
-        x = scatter_add(&x, &img_positions, &vis.primary, &*self.backend)?;
+        x = scatter_replace(&x, &img_positions, &vis.primary, &*self.backend)?;
 
         // mRoPE position IDs (3D for image tokens).
         let pos_ids = self.get_rope_index(token_ids, grid_thw);
@@ -609,12 +609,26 @@ fn pack_fused_weights(weights: &mut Qwen3VLTextWeights, backend: &dyn Backend) {
     }
 }
 
+/// Scatter-replace: for each (i, pos) in positions, x[pos, :] = src[i, :].
+/// Used to replace image_pad token embeddings with vision primary outputs.
+fn scatter_replace(
+    x: &Tensor, positions: &[usize], src: &Tensor, backend: &dyn Backend,
+) -> Result<Tensor> {
+    scatter_rows(x, positions, src, backend, false)
+}
+
 /// Scatter-add: for each (i, row) in positions, x[positions[i], :] += src[i, :].
-/// Used to inject vision embeddings at image_pad positions. Done on CPU
+/// Used to inject deepstack vision features at image_pad positions. Done on CPU
 /// (round-trip through to_cpu/to_device) since the Backend trait has no
 /// scatter op. One-time per forward, not on the hot path.
 fn scatter_add(
     x: &Tensor, positions: &[usize], src: &Tensor, backend: &dyn Backend,
+) -> Result<Tensor> {
+    scatter_rows(x, positions, src, backend, true)
+}
+
+fn scatter_rows(
+    x: &Tensor, positions: &[usize], src: &Tensor, backend: &dyn Backend, add: bool,
 ) -> Result<Tensor> {
     let x_cpu = backend.to_cpu(x)?;
     let src_cpu = backend.to_cpu(src)?;
@@ -626,19 +640,27 @@ fn scatter_add(
             let src_data = src_cpu.to_f32_vec()?;
             for (i, &pos) in positions.iter().enumerate() {
                 for c in 0..hidden {
-                    data[pos * hidden + c] += src_data[i * hidden + c];
+                    if add {
+                        data[pos * hidden + c] += src_data[i * hidden + c];
+                    } else {
+                        data[pos * hidden + c] = src_data[i * hidden + c];
+                    }
                 }
             }
             let out = Tensor::from_f32(dims, &data)?;
             backend.to_device(&out)
         }
         apxinf_core::DType::BF16 => {
-            // Work in f32 for the addition, then cast back to bf16.
+            // Work in f32 for accumulation/conversion, then cast back to bf16.
             let mut data = x_cpu.to_f32_vec()?;
             let src_data = src_cpu.to_f32_vec()?;
             for (i, &pos) in positions.iter().enumerate() {
                 for c in 0..hidden {
-                    data[pos * hidden + c] += src_data[i * hidden + c];
+                    if add {
+                        data[pos * hidden + c] += src_data[i * hidden + c];
+                    } else {
+                        data[pos * hidden + c] = src_data[i * hidden + c];
+                    }
                 }
             }
             let bf16: Vec<half::bf16> = data.iter().map(|&v| half::bf16::from_f32(v)).collect();
@@ -646,6 +668,25 @@ fn scatter_add(
             backend.to_device(&out)
         }
         dtype => Err(Error::Other(format!("Qwen3-VL scatter does not support {dtype}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apxinf_cpu::CpuBackend;
+
+    #[test]
+    fn scatter_replace_overwrites_and_scatter_add_accumulates() {
+        let backend = CpuBackend;
+        let x = Tensor::from_f32(vec![3, 2], &[1.0, 2.0, 10.0, 20.0, 3.0, 4.0]).unwrap();
+        let src = Tensor::from_f32(vec![1, 2], &[5.0, 6.0]).unwrap();
+
+        let replaced = scatter_replace(&x, &[1], &src, &backend).unwrap();
+        assert_eq!(replaced.as_f32().unwrap(), &[1.0, 2.0, 5.0, 6.0, 3.0, 4.0]);
+
+        let added = scatter_add(&x, &[1], &src, &backend).unwrap();
+        assert_eq!(added.as_f32().unwrap(), &[1.0, 2.0, 15.0, 26.0, 3.0, 4.0]);
     }
 }
 

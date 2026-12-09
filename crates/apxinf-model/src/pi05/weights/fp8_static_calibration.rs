@@ -692,15 +692,23 @@ pub fn encode_e4m3(value: f32) -> u8 {
         return sign | 0x7e;
     }
 
-    // Subnormals have a fixed 2^-9 quantum.
+    // Subnormals have a fixed 2^-9 quantum. Carry to the smallest normal
+    // (0x08 = 2^-6) when ties-to-even rounds up to 8.
     if value < 2f32.powi(-6) {
-        let mantissa = round_ties_even(value * 512.0).min(7) as u8;
-        return sign | mantissa;
+        let mantissa = round_ties_even(value * 512.0);
+        if mantissa >= 8 {
+            return sign | 0x08;
+        }
+        return sign | mantissa as u8;
     }
 
-    let exponent = value.log2().floor() as i32;
+    // Extract the exact IEEE-754 exponent and fraction bits instead of using
+    // `value.log2().floor()`, which can round up to `e + 1` for values 1 ULP
+    // below `2^(e + 1)`.
+    let bits = value.to_bits();
+    let exponent = ((bits >> 23) & 0xff) as i32 - 127;
     let mut exponent_bits = exponent + 7;
-    let normalized = value / 2f32.powi(exponent) - 1.0;
+    let normalized = ((bits & 0x007f_ffff) as f32) / (1u32 << 23) as f32;
     let mut mantissa = round_ties_even(normalized * 8.0) as i32;
     if mantissa == 8 {
         exponent_bits += 1;
@@ -751,6 +759,16 @@ mod tests {
         assert_eq!(decode_e4m3(0x01), 2f32.powi(-9));
         assert_eq!(decode_e4m3(0x7e), 448.0);
         assert!(decode_e4m3(0x7f).is_nan());
+    }
+
+    #[test]
+    fn encoding_handles_subnormal_carry_and_sub_power_of_two_ulp() {
+        assert_eq!(encode_e4m3(f32::from_bits(0x42ff_ffff)), 0x70);
+        assert_eq!(encode_e4m3(f32::from_bits(0x3f7f_ffff)), 0x38);
+        assert_eq!(encode_e4m3(-f32::from_bits(0x42ff_ffff)), 0xf0);
+        assert_eq!(encode_e4m3(7.5 * 2f32.powi(-9)), 0x08);
+        assert_eq!(encode_e4m3(7.75 * 2f32.powi(-9)), 0x08);
+        assert_eq!(encode_e4m3(7.25 * 2f32.powi(-9)), 0x07);
     }
 
     #[test]

@@ -386,14 +386,14 @@ fn compute_pos_embeds(
     let n_tokens = t * merged_h * merged_w * merge * merge;  // = t * h * width
     let mut permuted = vec![0.0f32; n_tokens * hidden];
     let mut idx = 0usize;
-    for ti in 0..t {
+    for _ti in 0..t {
         for mh in 0..merged_h {
             for mw in 0..merged_w {
                 for ih in 0..merge {
                     for iw in 0..merge {
                         let src_hi = mh * merge + ih;
                         let src_wi = mw * merge + iw;
-                        let src = (ti * h * width + src_hi * width + src_wi) * hidden;
+                        let src = (src_hi * width + src_wi) * hidden;
                         for c in 0..hidden {
                             permuted[idx * hidden + c] = interp[src + c];
                         }
@@ -454,4 +454,59 @@ fn dump_tensor(b: &dyn Backend, t: &Tensor, path: &str) -> Result<()> {
         .map_err(|e| apxinf_core::Error::Other(format!("dump {path}: {e}")))?;
     eprintln!("dumped {path}.npy shape={:?}", dims);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apxinf_cpu::CpuBackend;
+
+    #[test]
+    fn compute_pos_embeds_repeats_spatial_grid_across_temporal_frames() {
+        let cfg = Qwen3VLConfig::from_json_str(
+            r#"{
+                "text_config": {
+                    "hidden_size": 16,
+                    "intermediate_size": 32,
+                    "num_hidden_layers": 1,
+                    "num_attention_heads": 2,
+                    "num_key_value_heads": 2,
+                    "head_dim": 8,
+                    "vocab_size": 32,
+                    "max_position_embeddings": 64,
+                    "rms_norm_eps": 1e-6,
+                    "rope_theta": 10000.0,
+                    "rope_scaling": {"mrope_section": [2, 1, 1], "mrope_interleaved": true},
+                    "tie_word_embeddings": true
+                },
+                "vision_config": {
+                    "depth": 1,
+                    "hidden_size": 4,
+                    "intermediate_size": 8,
+                    "num_heads": 1,
+                    "patch_size": 16,
+                    "temporal_patch_size": 2,
+                    "in_channels": 3,
+                    "spatial_merge_size": 2,
+                    "num_position_embeddings": 16,
+                    "out_hidden_size": 16,
+                    "deepstack_visual_indexes": []
+                }
+            }"#,
+        )
+        .unwrap();
+        let hidden = 4;
+        let table_data: Vec<f32> = (0..(16 * hidden)).map(|i| i as f32 * 0.25).collect();
+        let table = Tensor::from_f32(vec![16, hidden], &table_data).unwrap();
+        let backend = CpuBackend;
+
+        let single = compute_pos_embeds(&cfg, &backend, &table, 1, 2, 2, 2, hidden).unwrap();
+        let multi = compute_pos_embeds(&cfg, &backend, &table, 2, 2, 2, 2, hidden).unwrap();
+
+        assert_eq!(multi.shape().dims(), &[8, hidden]);
+        let single_vals = single.to_f32_vec().unwrap();
+        let multi_vals = multi.to_f32_vec().unwrap();
+        assert_eq!(&multi_vals[..4 * hidden], single_vals.as_slice());
+        assert_eq!(&multi_vals[4 * hidden..], single_vals.as_slice());
+    }
 }
