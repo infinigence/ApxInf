@@ -324,11 +324,14 @@ def detect_checkpoint(
             config_document = json.loads(config_json.read_text())
         except (OSError, ValueError) as exc:
             raise CheckpointError(f"{config_json}: {exc}") from exc
-        if not isinstance(config_document, dict) or config_document.get("type") != "pi05":
-            declared = config_document.get("type") if isinstance(config_document, dict) else None
+        # `pi05-flashvla` is the same LeRobot PI0.5 layout with streaming action
+        # decoding declared on top. `type` is what the policy registry routes
+        # on, so the checkpoint has to keep saying what it is here too.
+        declared = config_document.get("type") if isinstance(config_document, dict) else None
+        if not isinstance(config_document, dict) or declared not in ("pi05", "pi05-flashvla"):
             raise CheckpointError(
                 f"{config_json} is not a supported LeRobot PI0.5 config "
-                f"(expected type='pi05', got {declared!r})"
+                f"(expected type='pi05' or 'pi05-flashvla', got {declared!r})"
             )
         if has_metadata:
             notes.append(

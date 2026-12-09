@@ -49,6 +49,13 @@ impl HipDeviceBytes {
         self.upload(&bytes)
     }
 
+    /// Upload `i32` values (e.g. device-side gap / position-offset scalars)
+    /// into this fixed-address buffer.
+    pub fn upload_i32(&self, values: &[i32]) -> Result<()> {
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        self.upload(&bytes)
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }
@@ -624,6 +631,76 @@ pub struct QkvRope {
 /// `[rows, kv_heads, head_dim]` buffers — typically a KV cache — and token `t`
 /// lands at row `kv_row_offset + t`.
 #[allow(clippy::too_many_arguments)]
+/// [`split_qkv_rope`] reading `position_offset` from a device `i32` scalar
+/// so a captured graph can vary the action RoPE offset with the real prompt length.
+#[allow(clippy::too_many_arguments)]
+pub fn split_qkv_rope_at_pos(
+    ctx: &HipContext,
+    qkv: &Tensor,
+    bias: Option<&Tensor>,
+    rope: &QkvRope,
+    position_offset_device: &HipDeviceBytes,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    kv_row_offset: usize,
+) -> Result<()> {
+    let QkvRope {
+        q_heads,
+        kv_heads,
+        head_dim,
+        theta,
+        ..
+    } = *rope;
+    let (tokens, width) = rows_cols(qkv)?;
+    let fused = (q_heads + 2 * kv_heads) * head_dim;
+    if width != fused || head_dim % 2 != 0 {
+        return Err(Error::ShapeMismatch {
+            expected: format!("[tokens, {fused}] with an even head_dim"),
+            got: qkv.shape().to_string(),
+        });
+    }
+    if position_offset_device.len() < std::mem::size_of::<i32>() {
+        return Err(Error::DataLengthMismatch {
+            expected: std::mem::size_of::<i32>(),
+            got: position_offset_device.len(),
+        });
+    }
+    require_numel(q, tokens * q_heads * head_dim, || {
+        format!("[{tokens}, {q_heads}, {head_dim}]")
+    })?;
+    let kv_row = kv_heads * head_dim;
+    for cache in [k, v] {
+        if !cache.numel().is_multiple_of(kv_row) || cache.numel() / kv_row < kv_row_offset + tokens
+        {
+            return Err(Error::ShapeMismatch {
+                expected: format!("[>= {}, {kv_heads}, {head_dim}]", kv_row_offset + tokens),
+                got: cache.shape().to_string(),
+            });
+        }
+    }
+    let pb = optional_ptr(ctx, bias, fused)?;
+    let pqkv = bf16_ptr(ctx, qkv)?;
+    let (pq, pk, pv) = (bf16_ptr(ctx, q)?, bf16_ptr(ctx, k)?, bf16_ptr(ctx, v)?);
+    check("split_qkv_rope_at_pos", unsafe {
+        ffi::apxinf_hip_native_split_qkv_rope_at_pos(
+            pqkv,
+            pb,
+            pq,
+            pk,
+            pv,
+            int(tokens)?,
+            int(q_heads)?,
+            int(kv_heads)?,
+            int(head_dim)?,
+            theta,
+            position_offset_device.ptr(),
+            int(kv_row_offset)?,
+            ctx.stream(),
+        )
+    })
+}
+
 pub fn split_qkv_rope(
     ctx: &HipContext,
     qkv: &Tensor,

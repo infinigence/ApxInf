@@ -299,7 +299,26 @@ fn attention_with_provider(
     scratch: Option<&Tensor>,
     out: &Tensor,
 ) -> Result<AttentionKernel> {
-    let bound = validate_and_bind(ctx, q, k, v, geometry, out)?;
+    attention_with_provider_at(ctx, q, k, v, geometry, kernel, scratch, out, 0, 0)
+}
+
+/// [`attention`] and [`attention_at`] share this; `q_row_offset` and
+/// `out_row_offset` select the query rows and output rows of the larger
+/// tensors they may be views into.
+#[allow(clippy::too_many_arguments)]
+fn attention_with_provider_at(
+    ctx: &HipContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    geometry: &AttentionGeometry,
+    kernel: AttentionKernel,
+    scratch: Option<&Tensor>,
+    out: &Tensor,
+    q_row_offset: usize,
+    out_row_offset: usize,
+) -> Result<AttentionKernel> {
+    let bound = validate_and_bind_at(ctx, q, k, v, geometry, out, q_row_offset, out_row_offset)?;
     if !ck_enabled() || kernel == AttentionKernel::Reference {
         launch_native(ctx, geometry, &bound, geometry.q_heads * geometry.head_dim)?;
         return Ok(AttentionKernel::Reference);
@@ -359,6 +378,242 @@ fn attention_with_provider(
             Ok(AttentionKernel::Reference)
         }
     }
+}
+
+/// The folded pair at a caller-chosen tile, for shapes with many query rows
+/// over few keys -- pi05's prefix is 5696 rows over 712 keys, where the tuned
+/// 8-row/8-split tile re-reads K/V every 8 rows and splits keys for parallelism
+/// it already has. `rows_per_block * 32` threads must fit a 1024-thread block
+/// and `q_rows` must divide by `rows_per_block`.
+///
+/// `key_gap` masks keys `[start, end)` for every query; `None` is the ordinary
+/// unmasked pass. `scratch` must hold `q_rows * splits * 258` F32 elements.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_folded_wide(
+    ctx: &HipContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    geometry: &AttentionGeometry,
+    scratch: &Tensor,
+    out: &Tensor,
+    rows_per_block: usize,
+    splits: usize,
+    key_gap: Option<(usize, usize)>,
+) -> Result<()> {
+    let bound = validate_and_bind(ctx, q, k, v, geometry, out)?;
+    let q_rows = geometry.batch * geometry.q_tokens * geometry.q_heads;
+    let (gap_start, gap_end) = key_gap.unwrap_or((0, 0));
+    let scale = 1.0 / (geometry.head_dim as f32).sqrt();
+    check("attention (folded wide)", unsafe {
+        ffi::apxinf_hip_folded_wide_attention(
+            bound.q,
+            bound.k,
+            bound.v,
+            bound.out,
+            ctx.ptr(scratch)?,
+            int(q_rows)?,
+            int(geometry.kv_tokens)?,
+            long(bound.kv_token_stride)?,
+            scale,
+            int(gap_start)?,
+            int(gap_end)?,
+            int(rows_per_block)?,
+            int(splits)?,
+            ctx.stream(),
+        )
+    })
+}
+
+/// Prefix-tuned WMMA flash attention for batch=1, kv_heads=1, head_dim=256,
+/// bidirectional with an optional contiguous key gap `[start, end)` masked to
+/// -inf.
+pub fn attention_prefix_wmma(
+    ctx: &HipContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    geometry: &AttentionGeometry,
+    out: &Tensor,
+    key_gap: Option<(usize, usize)>,
+    variant: usize,
+) -> Result<()> {
+    if geometry.batch != 1
+        || geometry.kv_heads != 1
+        || geometry.head_dim != 256
+        || geometry.causal_query_start.is_some()
+    {
+        return Err(Error::Contract(
+            "attention_prefix_wmma requires batch=1, kv_heads=1, head_dim=256, unmasked",
+        ));
+    }
+    let bound = validate_and_bind(ctx, q, k, v, geometry, out)?;
+    let q_rows = geometry.q_tokens * geometry.q_heads;
+    let (gap_start, gap_end) = key_gap.unwrap_or((0, 0));
+    let scale = 1.0 / (geometry.head_dim as f32).sqrt();
+    check("attention (prefix wmma)", unsafe {
+        ffi::apxinf_hip_prefix_wmma_attention(
+            bound.q,
+            bound.k,
+            bound.v,
+            bound.out,
+            int(q_rows)?,
+            int(geometry.kv_tokens)?,
+            long(bound.kv_token_stride)?,
+            scale,
+            int(gap_start)?,
+            int(gap_end)?,
+            int(variant)?,
+            ctx.stream(),
+        )
+    })
+}
+
+/// Prefix-tuned WMMA flash attention reading `[gap_start, gap_end)` from a
+/// fixed-address device `[i32; 2]` buffer (`gap_pair`), so a captured HIP
+/// graph can adjust the masked language-padding range per request.
+pub fn attention_prefix_wmma_masked(
+    ctx: &HipContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    geometry: &AttentionGeometry,
+    out: &Tensor,
+    gap_pair: &super::HipDeviceBytes,
+) -> Result<()> {
+    if geometry.batch != 1
+        || geometry.kv_heads != 1
+        || geometry.head_dim != 256
+        || geometry.causal_query_start.is_some()
+    {
+        return Err(Error::Contract(
+            "attention_prefix_wmma_masked requires batch=1, kv_heads=1, head_dim=256, unmasked",
+        ));
+    }
+    if gap_pair.len() < 2 * std::mem::size_of::<i32>() {
+        return Err(Error::DataLengthMismatch {
+            expected: 2 * std::mem::size_of::<i32>(),
+            got: gap_pair.len(),
+        });
+    }
+    let bound = validate_and_bind(ctx, q, k, v, geometry, out)?;
+    let q_rows = geometry.q_tokens * geometry.q_heads;
+    let scale = 1.0 / (geometry.head_dim as f32).sqrt();
+    DISPATCHES[2].fetch_add(1, Ordering::Relaxed);
+    check("attention (prefix wmma masked)", unsafe {
+        ffi::apxinf_hip_prefix_wmma_attention_masked(
+            bound.q,
+            bound.k,
+            bound.v,
+            bound.out,
+            int(q_rows)?,
+            int(geometry.kv_tokens)?,
+            long(bound.kv_token_stride)?,
+            scale,
+            gap_pair.ptr(),
+            ctx.stream(),
+        )
+    })
+}
+
+/// Folded attention on a row range `[q_row_offset, ...)` reading `[gap_start, gap_end)`
+/// from a fixed-address device `[i32; 2]` buffer (`gap_pair`).
+#[allow(clippy::too_many_arguments)]
+pub fn attention_folded_at_masked(
+    ctx: &HipContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    geometry: &AttentionGeometry,
+    scratch: &Tensor,
+    out: &Tensor,
+    q_row_offset: usize,
+    out_row_offset: usize,
+    gap_pair: &super::HipDeviceBytes,
+) -> Result<()> {
+    if geometry.batch != 1
+        || geometry.kv_heads != 1
+        || geometry.head_dim != 256
+        || geometry.causal_query_start.is_some()
+        || !(geometry.q_tokens * geometry.q_heads).is_multiple_of(8)
+    {
+        return Err(Error::Contract(
+            "attention_folded_at_masked requires batch=1, kv_heads=1, head_dim=256, q_rows % 8 == 0",
+        ));
+    }
+    if gap_pair.len() < 2 * std::mem::size_of::<i32>() {
+        return Err(Error::DataLengthMismatch {
+            expected: 2 * std::mem::size_of::<i32>(),
+            got: gap_pair.len(),
+        });
+    }
+    let q_rows = geometry.batch * geometry.q_tokens * geometry.q_heads;
+    let needed = attention_scratch_elements(geometry, AttentionKernel::Folded);
+    if scratch.dtype() != DType::F32 || scratch.numel() < needed {
+        return Err(Error::ShapeMismatch {
+            expected: format!("at least {needed} f32 scratch elements"),
+            got: format!("{} {}", scratch.shape(), scratch.dtype()),
+        });
+    }
+    let bound = validate_and_bind_at(ctx, q, k, v, geometry, out, q_row_offset, out_row_offset)?;
+    let scale = 1.0 / (geometry.head_dim as f32).sqrt();
+    DISPATCHES[2].fetch_add(1, Ordering::Relaxed);
+    check("attention (folded masked)", unsafe {
+        ffi::apxinf_hip_folded_attention_masked(
+            bound.q,
+            bound.k,
+            bound.v,
+            bound.out,
+            ctx.ptr(scratch)?,
+            int(q_rows)?,
+            int(geometry.kv_tokens)?,
+            long(bound.kv_token_stride)?,
+            scale,
+            gap_pair.ptr(),
+            ctx.stream(),
+        )
+    })
+}
+
+/// [`attention`] on a row range of `q` and `out`: query rows
+/// `[q_row_offset, q_row_offset + batch * q_tokens)` of each, against the same
+/// keys. `k` and `v` are read from row 0 as always, so the caller picks how
+/// much of the cache a slice sees through `geometry.kv_tokens`.
+///
+/// This is what makes a chunk-wise causal pass out of a buffer of staggered
+/// chunks: one buffer of `N * C` rows is split into `N` calls of `C` rows, the
+/// s-th reading `kv_tokens = prefix + (s + 1) * C`. Every call keeps the
+/// geometry the fast kernels are gated on (`q_tokens * q_heads` small and a
+/// multiple of 8), which a single call over all `N * C` rows would not.
+///
+/// `q` and `out` must each hold at least `row_offset + batch * q_tokens` rows
+/// of `q_heads * head_dim` elements; the tensors may be larger.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_at(
+    ctx: &HipContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    geometry: &AttentionGeometry,
+    kernel: AttentionKernel,
+    scratch: Option<&Tensor>,
+    out: &Tensor,
+    q_row_offset: usize,
+    out_row_offset: usize,
+) -> Result<()> {
+    attention_with_provider_at(
+        ctx,
+        q,
+        k,
+        v,
+        geometry,
+        kernel,
+        scratch,
+        out,
+        q_row_offset,
+        out_row_offset,
+    )
+    .map(|_| ())
 }
 
 /// `out = softmax(q kᵀ / sqrt(head_dim)) v` where q, k and v are the column
@@ -817,6 +1072,31 @@ fn validate_and_bind(
     geometry: &AttentionGeometry,
     out: &Tensor,
 ) -> Result<Bound> {
+    // The offset-free entry points take tensors that are exactly the query
+    // block, and that exactness is a contract their callers rely on. A window
+    // into a larger buffer goes through `attention_at` instead.
+    let q_elements = geometry.batch * geometry.q_tokens * geometry.q_heads * geometry.head_dim;
+    for t in [q, out] {
+        require_numel(t, q_elements, || {
+            format!(
+                "[{}, {}, {}, {}]",
+                geometry.batch, geometry.q_tokens, geometry.q_heads, geometry.head_dim
+            )
+        })?;
+    }
+    validate_and_bind_at(ctx, q, k, v, geometry, out, 0, 0)
+}
+
+fn validate_and_bind_at(
+    ctx: &HipContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    geometry: &AttentionGeometry,
+    out: &Tensor,
+    q_row_offset: usize,
+    out_row_offset: usize,
+) -> Result<Bound> {
     let AttentionGeometry {
         batch,
         q_tokens,
@@ -829,11 +1109,21 @@ fn validate_and_bind(
     if batch == 0 || kv_heads == 0 || q_heads % kv_heads != 0 || head_dim == 0 || kv_tokens == 0 {
         return Err(Error::Contract("apxinf-hip attention: invalid geometry"));
     }
-    let q_elements = batch * q_tokens * q_heads * head_dim;
-    for t in [q, out] {
-        require_numel(t, q_elements, || {
-            format!("[{batch}, {q_tokens}, {q_heads}, {head_dim}]")
-        })?;
+    let rows = batch * q_tokens;
+    let row_width = q_heads * head_dim;
+    // A window into a larger buffer: only the range has to be inside, and the
+    // tensor has to be a whole number of rows for the row stride to mean
+    // anything.
+    for (t, offset) in [(q, q_row_offset), (out, out_row_offset)] {
+        let needed = (offset + rows) * row_width;
+        if t.numel() < needed || !t.numel().is_multiple_of(row_width) {
+            return Err(Error::ShapeMismatch {
+                expected: format!(
+                    "at least {needed} elements: {rows} rows of {row_width} at row offset {offset}"
+                ),
+                got: t.shape().to_string(),
+            });
+        }
     }
     let kv_row = kv_heads * head_dim;
     let per_batch = k.numel() / batch;
@@ -864,11 +1154,22 @@ fn validate_and_bind(
             )));
         }
     }
+    // BF16 elements are two bytes; every kernel indexes rows off these bases.
+    let offset_bytes = |offset: usize| offset * row_width * 2;
+    // SAFETY: each pointer is advanced by `offset_bytes`, which the range check
+    // above proved stays inside its tensor, and the result is only read or
+    // written through `rows * row_width` elements from there.
+    let (q_ptr, out_ptr) = unsafe {
+        (
+            (bf16_ptr(ctx, q)? as *mut u8).add(offset_bytes(q_row_offset)) as *mut c_void,
+            (bf16_ptr(ctx, out)? as *mut u8).add(offset_bytes(out_row_offset)) as *mut c_void,
+        )
+    };
     Ok(Bound {
-        q: bf16_ptr(ctx, q)?,
+        q: q_ptr,
         k: bf16_ptr(ctx, k)?,
         v: bf16_ptr(ctx, v)?,
-        out: bf16_ptr(ctx, out)?,
+        out: out_ptr,
         kv_batch_stride: per_batch,
         kv_token_stride: kv_row,
     })
@@ -1840,6 +2141,9 @@ fn launch_folded(
             int(geometry.kv_tokens)?,
             long(bound.kv_token_stride)?,
             scale,
+            // No key gap yet: the kernel takes its original single-range path.
+            0,
+            0,
             ctx.stream(),
         )
     })?;

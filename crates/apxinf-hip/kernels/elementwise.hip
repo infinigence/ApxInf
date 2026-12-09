@@ -410,7 +410,9 @@ __global__ void rgb_to_patches_kernel(const uint8_t* images, bf16* patches, int 
 // Dynamic LDS: half * 2 floats.
 __global__ void split_qkv_rope_kernel(const bf16* qkv, const bf16* bias, bf16* q, bf16* k,
                                       bf16* v, int q_heads, int kv_heads, int head_dim,
-                                      float theta, int position_offset, int kv_row_offset) {
+                                      float theta, int position_offset,
+                                      const int* position_offset_ptr, int kv_row_offset) {
+  if (position_offset_ptr != nullptr) position_offset = *position_offset_ptr;
   const int token = blockIdx.x;
   const int half = head_dim / 2;
   const int heads = q_heads + 2 * kv_heads;
@@ -1336,7 +1338,7 @@ extern "C" int apxinf_hip_native_split_qkv_rope(const void* qkv, const void* bia
   if (use_trig_table) {
     split_qkv_rope_kernel<<<tokens, block, half * 2 * sizeof(float), as_stream(stream)>>>(
         in(qkv), in(bias), out(q), out(k), out(v), q_heads, kv_heads, head_dim, theta,
-        position_offset, kv_row_offset);
+        position_offset, nullptr, kv_row_offset);
     return last_launch_status();
   }
   const int wide_block = half >= block ? block : ((half + 31) / 32) * 32;
@@ -1344,6 +1346,22 @@ extern "C" int apxinf_hip_native_split_qkv_rope(const void* qkv, const void* bia
                                as_stream(stream)>>>(
       in(qkv), in(bias), out(q), out(k), out(v), q_heads, kv_heads, head_dim, theta,
       position_offset, kv_row_offset);
+  return last_launch_status();
+}
+
+extern "C" int apxinf_hip_native_split_qkv_rope_at_pos(
+    const void* qkv, const void* bias, void* q, void* k, void* v, int tokens,
+    int q_heads, int kv_heads, int head_dim, float theta,
+    const void* position_offset_ptr, int kv_row_offset, void* stream) {
+  if (tokens <= 0 || q_heads <= 0 || kv_heads <= 0 || head_dim <= 0 ||
+      head_dim % 2 != 0 || position_offset_ptr == nullptr || kv_row_offset < 0) {
+    return kInvalidArgument;
+  }
+  const int half = head_dim / 2;
+  const int block = 512;
+  split_qkv_rope_kernel<<<tokens, block, half * 2 * sizeof(float), as_stream(stream)>>>(
+      in(qkv), in(bias), out(q), out(k), out(v), q_heads, kv_heads, head_dim, theta,
+      0, static_cast<const int*>(position_offset_ptr), kv_row_offset);
   return last_launch_status();
 }
 
