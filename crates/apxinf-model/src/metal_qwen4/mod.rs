@@ -7,7 +7,7 @@ mod model;
 mod weights;
 
 pub use config::{Config, DenseQuantMode, QuantLaneConfig};
-pub use model::Qwen4Model;
+pub use model::{ModelSnapshot, Qwen4Model, StateInventoryBytes};
 
 use crate::auto::{LoadOptions, LoadedModel};
 use apxinf_core::{Backend, Device, Error, Result};

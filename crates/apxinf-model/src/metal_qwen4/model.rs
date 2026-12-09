@@ -34,6 +34,121 @@ use std::rc::Rc;
 /// Maximum prompt rows evaluated in one prefill chunk before flushing state.
 const PREFILL_STEP: usize = 8192;
 
+/// Default cap on retained in-session atomic non-KV prefix checkpoints
+/// (~61.55 MiB each, never duplicating QSA KV or the host PLE table).
+const DEFAULT_MAX_PREFIX_CHECKPOINTS: usize = 8;
+
+/// Exact byte sizes of the four mutable per-request state classes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StateInventoryBytes {
+    pub gdn_recurrent_bytes: usize,
+    pub gdn_conv1d_bytes: usize,
+    pub ple_conv_and_history_bytes: usize,
+    pub qsa_kv_bytes: usize,
+    pub qsa_index_and_pooled_bytes: usize,
+}
+
+impl StateInventoryBytes {
+    pub fn non_kv_total_bytes(&self) -> usize {
+        self.gdn_recurrent_bytes + self.gdn_conv1d_bytes + self.ple_conv_and_history_bytes
+    }
+
+    pub fn non_kv_total_mib(&self) -> f64 {
+        self.non_kv_total_bytes() as f64 / (1024.0 * 1024.0)
+    }
+}
+
+#[derive(Clone)]
+enum LayerSnapshot {
+    GatedDelta {
+        conv: Array,
+        recurrent: Array,
+    },
+    Attention {
+        keys: Array,
+        values: Array,
+        index_keys: Array,
+        index_capacity: usize,
+        pooled: Option<Array>,
+        pooled_blocks: usize,
+        offset: usize,
+        capacity: usize,
+    },
+}
+
+#[derive(Clone)]
+struct PleSnapshot {
+    conv: Array,
+    history: Vec<i64>,
+}
+
+/// Complete atomic snapshot of all four mutable per-request state classes
+/// (30L GDN recurrent + 30L GDN conv1d + 1L PLE conv/history + 10L QSA
+/// KV/index_keys/pooled) at a fixed token prefix boundary.
+///
+/// Every array is evaluated before publication and sliced cleanly to `position`
+/// so later mutations cannot alias the snapshot. The host-resident PLE shard
+/// table is immutable weight data and is never duplicated.
+#[derive(Clone)]
+pub struct ModelSnapshot {
+    layers: Vec<LayerSnapshot>,
+    ple: Option<PleSnapshot>,
+    position: usize,
+    tokens: Vec<u32>,
+}
+
+impl ModelSnapshot {
+    pub fn position(&self) -> usize {
+        self.position
+    }
+
+    pub fn tokens(&self) -> &[u32] {
+        &self.tokens
+    }
+
+    pub fn state_inventory_bytes(&self) -> StateInventoryBytes {
+        let mut inv = StateInventoryBytes::default();
+        for layer in &self.layers {
+            match layer {
+                LayerSnapshot::GatedDelta { conv, recurrent } => {
+                    inv.gdn_conv1d_bytes += conv.numel() * conv.dtype().size_in_bytes();
+                    inv.gdn_recurrent_bytes += recurrent.numel() * recurrent.dtype().size_in_bytes();
+                }
+                LayerSnapshot::Attention {
+                    keys,
+                    values,
+                    index_keys,
+                    pooled,
+                    ..
+                } => {
+                    inv.qsa_kv_bytes += keys.numel() * keys.dtype().size_in_bytes()
+                        + values.numel() * values.dtype().size_in_bytes();
+                    inv.qsa_index_and_pooled_bytes +=
+                        index_keys.numel() * index_keys.dtype().size_in_bytes();
+                    if let Some(p) = pooled {
+                        inv.qsa_index_and_pooled_bytes += p.numel() * p.dtype().size_in_bytes();
+                    }
+                }
+            }
+        }
+        if let Some(ple) = &self.ple {
+            inv.ple_conv_and_history_bytes =
+                ple.conv.numel() * ple.conv.dtype().size_in_bytes() + ple.history.len() * 8;
+        }
+        inv
+    }
+}
+
+/// Compact atomic checkpoint of the non-KV recurrent/conv state (~61.55 MiB)
+/// paired with live in-place QSA KV trimming for multi-turn `trim_to(LCP)`.
+#[derive(Clone)]
+struct NonKvCheckpoint {
+    position: usize,
+    global_boundary: bool,
+    gdn: Vec<(usize, Array, Array)>,
+    ple: Option<PleSnapshot>,
+}
+
 /// Within-step asynchronous dispatch cadence for single-token decode.
 ///
 /// The first `EAGER_DISPATCH_WARMUP` layers commit individually so the GPU
@@ -127,6 +242,17 @@ pub struct Qwen4Model {
     ple_state: Option<PleState>,
     /// Tokens consumed by the current request.
     position: usize,
+    /// Exact token sequence reflected in `self.state` (`len == position`).
+    cached_tokens: Vec<u32>,
+    /// Ordered atomic non-KV checkpoints recorded at prefill boundaries.
+    checkpoints: Vec<NonKvCheckpoint>,
+    /// Optional fixed global chunk stride for prefix-cached prefill.
+    /// `None` preserves the unmodified `PREFILL_STEP` default lane.
+    prefix_checkpoint_stride: Option<usize>,
+    /// Maximum number of retained non-KV checkpoints per session.
+    max_prefix_checkpoints: usize,
+    /// Prompt tokens reused on the most recent `step_cached` / `forward_logits_cached`.
+    last_reused_prompt_tokens: usize,
     /// Set when a step failed; the session refuses further work.
     invalid: Option<String>,
 }
@@ -1264,6 +1390,11 @@ impl Qwen4Model {
             state: Vec::new(),
             ple_state: None,
             position: 0,
+            cached_tokens: Vec::new(),
+            checkpoints: Vec::new(),
+            prefix_checkpoint_stride: None,
+            max_prefix_checkpoints: DEFAULT_MAX_PREFIX_CHECKPOINTS,
+            last_reused_prompt_tokens: 0,
             invalid: None,
         };
         model.reset_state();
@@ -1312,6 +1443,9 @@ impl Qwen4Model {
             .collect();
         self.ple_state = None;
         self.position = 0;
+        self.cached_tokens.clear();
+        self.checkpoints.clear();
+        self.last_reused_prompt_tokens = 0;
     }
 
     /// Release every per-request state array.
@@ -1322,6 +1456,629 @@ impl Qwen4Model {
 
     pub fn position(&self) -> usize {
         self.position
+    }
+
+    pub fn cached_tokens(&self) -> &[u32] {
+        &self.cached_tokens
+    }
+
+    pub fn last_reused_prompt_tokens(&self) -> usize {
+        self.last_reused_prompt_tokens
+    }
+
+    pub fn checkpoint_positions(&self) -> Vec<usize> {
+        self.checkpoints.iter().map(|c| c.position).collect()
+    }
+
+    /// Configure a fixed global chunk stride for prefix-cached prefill.
+    ///
+    /// When `Some(stride)` is set, `prefill_prefix` and `step_cached` split
+    /// multi-token prefill at global multiples of `stride` (independent of
+    /// total prompt length) and record an atomic non-KV checkpoint at each
+    /// boundary so cold and warm arms share identical prefill chunk geometry.
+    /// `None` preserves the unmodified `PREFILL_STEP` schedule.
+    pub fn set_prefix_checkpoint_stride(&mut self, stride: Option<usize>) {
+        self.prefix_checkpoint_stride = stride.filter(|&s| s > 0);
+    }
+
+    /// Set the maximum number of retained in-session atomic non-KV checkpoints.
+    pub fn set_max_prefix_checkpoints(&mut self, max_checkpoints: usize) {
+        self.max_prefix_checkpoints = max_checkpoints.max(1);
+        while self.checkpoints.len() > self.max_prefix_checkpoints {
+            self.checkpoints.remove(0);
+        }
+    }
+
+    /// Measure exact live byte sizes of all four mutable per-request state classes.
+    pub fn state_inventory_bytes(&self) -> StateInventoryBytes {
+        let mut inv = StateInventoryBytes::default();
+        for s in &self.state {
+            match s {
+                LayerState::GatedDelta { conv, recurrent } => {
+                    inv.gdn_conv1d_bytes += conv.numel() * conv.dtype().size_in_bytes();
+                    inv.gdn_recurrent_bytes += recurrent.numel() * recurrent.dtype().size_in_bytes();
+                }
+                LayerState::Attention {
+                    keys,
+                    values: _,
+                    index_keys,
+                    pooled,
+                    offset,
+                    ..
+                } => {
+                    let kv_heads = keys.shape()[1];
+                    let head_dim = keys.shape()[3];
+                    let elem = keys.dtype().size_in_bytes();
+                    inv.qsa_kv_bytes += 2 * kv_heads * (*offset) * head_dim * elem;
+                    let idx_dim = index_keys.shape()[2];
+                    inv.qsa_index_and_pooled_bytes +=
+                        (*offset) * idx_dim * index_keys.dtype().size_in_bytes();
+                    if let Some(p) = pooled {
+                        inv.qsa_index_and_pooled_bytes += p.numel() * p.dtype().size_in_bytes();
+                    }
+                }
+            }
+        }
+        if let Some(ple) = &self.ple_state {
+            inv.ple_conv_and_history_bytes =
+                ple.conv.numel() * ple.conv.dtype().size_in_bytes() + ple.history.len() * 8;
+        }
+        inv
+    }
+
+    /// Deep-snapshot all four mutable per-request state classes atomically at
+    /// `self.position`. Every array is evaluated before publication and QSA
+    /// buffers are sliced cleanly to `offset` so later updates cannot alias.
+    pub fn snapshot(&self) -> Result<ModelSnapshot> {
+        if let Some(reason) = &self.invalid {
+            return Err(Error::Other(format!("session is poisoned: {reason}")));
+        }
+        self.eval_state()?;
+        let mut layers = Vec::with_capacity(self.state.len());
+        let mut to_eval = Vec::with_capacity(self.state.len() * 3 + 2);
+        for s in &self.state {
+            match s {
+                LayerState::GatedDelta { conv, recurrent } => {
+                    let c = conv.contiguous()?;
+                    let r = recurrent.contiguous()?;
+                    to_eval.push(c.clone());
+                    to_eval.push(r.clone());
+                    layers.push(LayerSnapshot::GatedDelta {
+                        conv: c,
+                        recurrent: r,
+                    });
+                }
+                LayerState::Attention {
+                    keys,
+                    values,
+                    index_keys,
+                    pooled,
+                    pooled_blocks,
+                    offset,
+                    ..
+                } => {
+                    let k = keys.slice_axis(2, 0, *offset)?.contiguous()?;
+                    let v = values.slice_axis(2, 0, *offset)?.contiguous()?;
+                    let ik = index_keys.slice_axis(1, 0, *offset)?.contiguous()?;
+                    to_eval.push(k.clone());
+                    to_eval.push(v.clone());
+                    to_eval.push(ik.clone());
+                    let p = match pooled {
+                        Some(arr) if *pooled_blocks > 0 => {
+                            let sliced = if arr.shape()[1] > *pooled_blocks {
+                                arr.slice_axis(1, 0, *pooled_blocks)?
+                            } else {
+                                arr.clone()
+                            };
+                            let pc = sliced.contiguous()?;
+                            to_eval.push(pc.clone());
+                            Some(pc)
+                        }
+                        _ => None,
+                    };
+                    layers.push(LayerSnapshot::Attention {
+                        keys: k,
+                        values: v,
+                        index_keys: ik,
+                        index_capacity: *offset,
+                        pooled: p,
+                        pooled_blocks: *pooled_blocks,
+                        offset: *offset,
+                        capacity: *offset,
+                    });
+                }
+            }
+        }
+        let ple = match &self.ple_state {
+            Some(p) => {
+                let c = p.conv.contiguous()?;
+                to_eval.push(c.clone());
+                Some(PleSnapshot {
+                    conv: c,
+                    history: p.history.clone(),
+                })
+            }
+            None => None,
+        };
+        if !to_eval.is_empty() {
+            self.stream.eval(&to_eval)?;
+        }
+        Ok(ModelSnapshot {
+            layers,
+            ple,
+            position: self.position,
+            tokens: self.cached_tokens.clone(),
+        })
+    }
+
+    /// Atomically restore all four mutable state classes from `snap`.
+    pub fn restore(&mut self, snap: &ModelSnapshot) -> Result<()> {
+        if snap.layers.len() != self.state.len() {
+            return Err(Error::Other(format!(
+                "snapshot has {} layers, expected {}",
+                snap.layers.len(),
+                self.state.len()
+            )));
+        }
+        let mut next = Vec::with_capacity(snap.layers.len());
+        let mut gdn_cp = Vec::new();
+        for (idx, s) in snap.layers.iter().enumerate() {
+            match s {
+                LayerSnapshot::GatedDelta { conv, recurrent } => {
+                    gdn_cp.push((idx, conv.clone(), recurrent.clone()));
+                    next.push(LayerState::GatedDelta {
+                        conv: conv.clone(),
+                        recurrent: recurrent.clone(),
+                    });
+                }
+                LayerSnapshot::Attention {
+                    keys,
+                    values,
+                    index_keys,
+                    index_capacity,
+                    pooled,
+                    pooled_blocks,
+                    offset,
+                    capacity,
+                } => {
+                    next.push(LayerState::Attention {
+                        keys: keys.clone(),
+                        values: values.clone(),
+                        index_keys: index_keys.clone(),
+                        index_capacity: *index_capacity,
+                        pooled: pooled.clone(),
+                        pooled_blocks: *pooled_blocks,
+                        offset: *offset,
+                        capacity: *capacity,
+                    });
+                }
+            }
+        }
+        self.state = next;
+        self.ple_state = snap.ple.as_ref().map(|p| PleState {
+            conv: p.conv.clone(),
+            history: p.history.clone(),
+        });
+        self.position = snap.position;
+        self.cached_tokens = snap.tokens.clone();
+        self.checkpoints.clear();
+        if snap.position > 0 {
+            let is_global = self
+                .prefix_checkpoint_stride
+                .map_or(snap.position % PREFILL_STEP == 0, |s| snap.position % s == 0);
+            self.checkpoints.push(NonKvCheckpoint {
+                position: snap.position,
+                global_boundary: is_global,
+                gdn: gdn_cp,
+                ple: snap.ple.clone(),
+            });
+        }
+        self.invalid = None;
+        self.eval_state()
+    }
+
+    /// Record an evaluated atomic non-KV checkpoint (`~61.55 MiB`: 30L GDN
+    /// recurrent + 30L GDN conv1d + 1L PLE conv/history) at `self.position`.
+    pub fn checkpoint_current(&mut self) -> Result<()> {
+        if let Some(reason) = &self.invalid {
+            return Err(Error::Other(format!("session is poisoned: {reason}")));
+        }
+        let is_global = self
+            .prefix_checkpoint_stride
+            .map_or(self.position % PREFILL_STEP == 0, |s| self.position % s == 0);
+        self.record_non_kv_checkpoint(is_global)
+    }
+
+    fn record_non_kv_checkpoint(&mut self, global_boundary: bool) -> Result<()> {
+        if self.position == 0 {
+            return Ok(());
+        }
+        let mut gdn = Vec::new();
+        let mut to_eval = Vec::with_capacity(self.state.len() * 2 + 1);
+        for (idx, s) in self.state.iter().enumerate() {
+            if let LayerState::GatedDelta { conv, recurrent } = s {
+                let c = conv.contiguous()?;
+                let r = recurrent.contiguous()?;
+                to_eval.push(c.clone());
+                to_eval.push(r.clone());
+                gdn.push((idx, c, r));
+            }
+        }
+        let ple = match &self.ple_state {
+            Some(p) => {
+                let c = p.conv.contiguous()?;
+                to_eval.push(c.clone());
+                Some(PleSnapshot {
+                    conv: c,
+                    history: p.history.clone(),
+                })
+            }
+            None => None,
+        };
+        if !to_eval.is_empty() {
+            self.stream.eval(&to_eval)?;
+        }
+        let cp = NonKvCheckpoint {
+            position: self.position,
+            global_boundary,
+            gdn,
+            ple,
+        };
+        if let Some(last) = self.checkpoints.last_mut() {
+            if last.position == self.position {
+                *last = cp;
+                return Ok(());
+            }
+        }
+        self.checkpoints.push(cp);
+        while self.checkpoints.len() > self.max_prefix_checkpoints {
+            self.checkpoints.remove(0);
+        }
+        Ok(())
+    }
+
+    /// Atomically restore non-KV state (30L GDN + 1L PLE) from `checkpoints[cp_idx]`
+    /// and trim all 10L QSA states (offset, pooled_blocks, pooled slice) to `cp_pos`.
+    fn restore_checkpoint_index(&mut self, cp_idx: usize) -> Result<usize> {
+        let cp = self.checkpoints[cp_idx].clone();
+        let cp_pos = cp.position;
+        if cp_pos > self.position {
+            return Err(Error::Other(format!(
+                "checkpoint position {cp_pos} exceeds model position {}",
+                self.position
+            )));
+        }
+        // 1. Restore all 30L GDN (conv, recurrent) atomically.
+        for (idx, conv, recurrent) in cp.gdn {
+            match self.state.get_mut(idx) {
+                Some(LayerState::GatedDelta {
+                    conv: dst_c,
+                    recurrent: dst_r,
+                }) => {
+                    *dst_c = conv;
+                    *dst_r = recurrent;
+                }
+                _ => {
+                    return Err(Error::Other(format!(
+                        "checkpoint layer {idx} does not match GDN state"
+                    )));
+                }
+            }
+        }
+        // 2. Restore 1L PLE (conv, history) atomically.
+        self.ple_state = cp.ple.map(|p| PleState {
+            conv: p.conv,
+            history: p.history,
+        });
+        // 3. Trim all 10L QSA states (offset + pooled_blocks + pooled slice) atomically
+        //    so pooled block count always matches `cp_pos / compress_ratio`.
+        let compress_ratio = self.config.text.indexer_compress_ratio;
+        let keep_blocks = cp_pos / compress_ratio;
+        let mut trimmed_pooled = Vec::new();
+        for layer_state in &mut self.state {
+            if let LayerState::Attention {
+                offset,
+                pooled,
+                pooled_blocks,
+                ..
+            } = layer_state
+            {
+                if cp_pos > *offset {
+                    return Err(Error::Other(format!(
+                        "cannot trim QSA offset {} to larger position {cp_pos}",
+                        *offset
+                    )));
+                }
+                *offset = cp_pos;
+                *pooled_blocks = keep_blocks;
+                if keep_blocks == 0 {
+                    *pooled = None;
+                } else if let Some(p) = pooled {
+                    if p.shape()[1] > keep_blocks {
+                        let sliced = p.slice_axis(1, 0, keep_blocks)?.contiguous()?;
+                        trimmed_pooled.push(sliced.clone());
+                        *p = sliced;
+                    }
+                }
+            }
+        }
+        if !trimmed_pooled.is_empty() {
+            self.stream.eval(&trimmed_pooled)?;
+        }
+        self.position = cp_pos;
+        self.cached_tokens.truncate(cp_pos);
+        self.checkpoints.truncate(cp_idx + 1);
+        self.invalid = None;
+        Ok(cp_pos)
+    }
+
+    /// Rewind all four state classes atomically to the highest retained
+    /// checkpoint at or below `lcp`. Never falls back to KV-only trim: if no
+    /// atomic non-KV checkpoint exists `<= lcp`, resets cleanly to `0`.
+    pub fn trim_to_checkpoint(&mut self, lcp: usize) -> Result<usize> {
+        if let Some(reason) = &self.invalid {
+            return Err(Error::Other(format!("session is poisoned: {reason}")));
+        }
+        if lcp > self.position {
+            return Err(Error::Other(format!(
+                "trim_to_checkpoint({lcp}) exceeds current position {}",
+                self.position
+            )));
+        }
+        if lcp == 0 {
+            self.reset();
+            return Ok(0);
+        }
+        if let Some(cp_idx) = self.checkpoints.iter().rposition(|c| c.position <= lcp) {
+            return self.restore_checkpoint_index(cp_idx);
+        }
+        self.reset();
+        Ok(0)
+    }
+
+    /// Rewind all four mutable state classes atomically to exact token position
+    /// `lcp` (restoring the highest atomic checkpoint `<= lcp` and replaying
+    /// any delta `cp..lcp` cleanly; never leaves GDN/conv1d/PLE/pooled stale).
+    pub fn trim_to(&mut self, lcp: usize) -> Result<usize> {
+        if let Some(reason) = &self.invalid {
+            return Err(Error::Other(format!("session is poisoned: {reason}")));
+        }
+        if lcp > self.position {
+            return Err(Error::Other(format!(
+                "trim_to({lcp}) exceeds current position {}",
+                self.position
+            )));
+        }
+        if lcp == self.position {
+            self.eval_state()?;
+            return Ok(lcp);
+        }
+        if lcp == 0 {
+            self.reset();
+            return Ok(0);
+        }
+        let saved_prefix = self.cached_tokens[..lcp].to_vec();
+        let cp_pos = self.trim_to_checkpoint(lcp)?;
+        if cp_pos < lcp {
+            self.prefill_prefix(&saved_prefix[cp_pos..lcp])?;
+        }
+        Ok(self.position)
+    }
+
+    /// Prefill `token_ids` without scoring logits, using the configured chunk
+    /// schedule and recording an atomic non-KV checkpoint at each chunk end.
+    pub fn prefill_prefix(&mut self, token_ids: &[u32]) -> Result<()> {
+        if let Some(reason) = &self.invalid {
+            return Err(Error::Other(format!("session is poisoned: {reason}")));
+        }
+        if token_ids.is_empty() {
+            return Ok(());
+        }
+        let result = self.prefill_chunks(token_ids, true);
+        if let Err(ref error) = result {
+            self.invalid = Some(error.to_string());
+        }
+        result
+    }
+
+    fn prefill_chunks(&mut self, prefix: &[u32], record_checkpoints: bool) -> Result<()> {
+        let mut pos = 0;
+        while pos < prefix.len() {
+            let abs_pos = self.position;
+            let remaining = prefix.len() - pos;
+            let (chunk_len, is_global) = match self.prefix_checkpoint_stride {
+                Some(stride) => {
+                    let next_global = ((abs_pos / stride) + 1) * stride;
+                    let to_global = next_global - abs_pos;
+                    if remaining >= to_global {
+                        (to_global, true)
+                    } else {
+                        (remaining, false)
+                    }
+                }
+                None => {
+                    let len = PREFILL_STEP.min(remaining);
+                    (len, (abs_pos + len) % PREFILL_STEP == 0)
+                }
+            };
+            let end = pos + chunk_len;
+            let _ = self.forward_hidden(&prefix[pos..end], false)?;
+            self.position += chunk_len;
+            self.cached_tokens.extend_from_slice(&prefix[pos..end]);
+            self.eval_state()?;
+            apxinf_mlx::clear_cache()?;
+            if record_checkpoints {
+                self.record_non_kv_checkpoint(is_global)?;
+            }
+            pos = end;
+        }
+        Ok(())
+    }
+
+    fn score_final_token_greedy(&mut self, last_token: u32) -> Result<u32> {
+        let last = self
+            .forward_hidden(std::slice::from_ref(&last_token), true)?
+            .ok_or_else(|| Error::Other("final step produced no hidden row".into()))?;
+        self.position += 1;
+        self.cached_tokens.push(last_token);
+        if let Some(screen) = &self.lm_head_screen {
+            self.lm_head_certified_calls += 1;
+            let cert = screen.argmax_certified(&last)?;
+            self.eval_step_with_gdn_state(&cert)?;
+            let id = cert.to_i32_scalar()?;
+            if id >= 0 {
+                return Ok(id as u32);
+            }
+            self.lm_head_certified_fallbacks += 1;
+            let logits = screen.full_logits(&last)?;
+            let next = logits.argmax(-1)?;
+            self.stream.eval(std::slice::from_ref(&next))?;
+            return next.to_u32_scalar();
+        }
+        let logits = self.weights.lm_head.call(&last)?;
+        let next = logits.argmax(-1)?;
+        self.eval_step_with_gdn_state(&next)?;
+        next.to_u32_scalar()
+    }
+
+    /// Multi-turn prefix-reusing greedy step over `full_prompt`.
+    ///
+    /// Computes the longest common prefix with `self.cached_tokens`, restores
+    /// the highest matching atomic checkpoint (all 30L GDN + 1L PLE + trimmed
+    /// 10L QSA KV/index/pooled), prefills only the uncached suffix along the
+    /// same chunk geometry, and returns `(next_token_id, reused_prompt_tokens)`.
+    pub fn step_cached(&mut self, full_prompt: &[u32]) -> Result<(u32, usize)> {
+        if let Some(reason) = &self.invalid {
+            return Err(Error::Other(format!("session is poisoned: {reason}")));
+        }
+        if full_prompt.is_empty() {
+            return Err(Error::Other("step_cached needs at least one token".into()));
+        }
+        let result = (|| -> Result<(u32, usize)> {
+            let max_reuse = self
+                .cached_tokens
+                .len()
+                .min(full_prompt.len().saturating_sub(1));
+            let mut lcp = 0usize;
+            while lcp < max_reuse && self.cached_tokens[lcp] == full_prompt[lcp] {
+                lcp += 1;
+            }
+            let exact_prompt_boundary = lcp == full_prompt.len() - 1;
+            let cp_idx = if lcp == 0 {
+                None
+            } else if exact_prompt_boundary {
+                self.checkpoints.iter().rposition(|c| c.position == lcp)
+                    .or_else(|| {
+                        if self.prefix_checkpoint_stride.is_some() {
+                            self.checkpoints
+                                .iter()
+                                .rposition(|c| c.global_boundary && c.position <= lcp)
+                        } else {
+                            self.checkpoints.iter().rposition(|c| c.position <= lcp)
+                        }
+                    })
+            } else if self.prefix_checkpoint_stride.is_some() {
+                self.checkpoints
+                    .iter()
+                    .rposition(|c| c.global_boundary && c.position <= lcp)
+            } else {
+                self.checkpoints.iter().rposition(|c| c.position <= lcp)
+            };
+            let reused = match cp_idx {
+                Some(idx) => self.restore_checkpoint_index(idx)?,
+                None => {
+                    if self.position > 0 {
+                        self.reset();
+                    }
+                    0
+                }
+            };
+            if full_prompt.len() - 1 > reused {
+                self.prefill_chunks(&full_prompt[reused..full_prompt.len() - 1], true)?;
+            }
+            let tok = self.score_final_token_greedy(full_prompt[full_prompt.len() - 1])?;
+            self.last_reused_prompt_tokens = reused;
+            Ok((tok, reused))
+        })();
+        match result {
+            Ok(pair) => Ok(pair),
+            Err(error) => {
+                self.invalid = Some(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    /// Multi-turn prefix-reusing full-BF16 logits step over `full_prompt`.
+    /// Returns `(logits [1, 1, vocab_size], reused_prompt_tokens)`.
+    pub fn forward_logits_cached(&mut self, full_prompt: &[u32]) -> Result<(Array, usize)> {
+        if let Some(reason) = &self.invalid {
+            return Err(Error::Other(format!("session is poisoned: {reason}")));
+        }
+        if full_prompt.is_empty() {
+            return Err(Error::Other(
+                "forward_logits_cached needs at least one token".into(),
+            ));
+        }
+        let result = (|| -> Result<(Array, usize)> {
+            let max_reuse = self
+                .cached_tokens
+                .len()
+                .min(full_prompt.len().saturating_sub(1));
+            let mut lcp = 0usize;
+            while lcp < max_reuse && self.cached_tokens[lcp] == full_prompt[lcp] {
+                lcp += 1;
+            }
+            let exact_prompt_boundary = lcp == full_prompt.len() - 1;
+            let cp_idx = if lcp == 0 {
+                None
+            } else if exact_prompt_boundary {
+                self.checkpoints.iter().rposition(|c| c.position == lcp)
+                    .or_else(|| {
+                        if self.prefix_checkpoint_stride.is_some() {
+                            self.checkpoints
+                                .iter()
+                                .rposition(|c| c.global_boundary && c.position <= lcp)
+                        } else {
+                            self.checkpoints.iter().rposition(|c| c.position <= lcp)
+                        }
+                    })
+            } else if self.prefix_checkpoint_stride.is_some() {
+                self.checkpoints
+                    .iter()
+                    .rposition(|c| c.global_boundary && c.position <= lcp)
+            } else {
+                self.checkpoints.iter().rposition(|c| c.position <= lcp)
+            };
+            let reused = match cp_idx {
+                Some(idx) => self.restore_checkpoint_index(idx)?,
+                None => {
+                    if self.position > 0 {
+                        self.reset();
+                    }
+                    0
+                }
+            };
+            if full_prompt.len() - 1 > reused {
+                self.prefill_chunks(&full_prompt[reused..full_prompt.len() - 1], true)?;
+            }
+            let last_tok = full_prompt[full_prompt.len() - 1];
+            let last = self
+                .forward_hidden(std::slice::from_ref(&last_tok), true)?
+                .ok_or_else(|| Error::Other("final step produced no hidden row".into()))?;
+            self.position += 1;
+            self.cached_tokens.push(last_tok);
+            self.last_reused_prompt_tokens = reused;
+            let logits = self.weights.lm_head.call(&last)?;
+            Ok((logits, reused))
+        })();
+        match result {
+            Ok(pair) => Ok(pair),
+            Err(error) => {
+                self.invalid = Some(error.to_string());
+                Err(error)
+            }
+        }
     }
 
     pub fn stream(&self) -> &Stream {
@@ -1407,39 +2164,10 @@ impl Qwen4Model {
         }
         let result = (|| -> Result<u32> {
             if tokens > 1 {
-                let prefix = &token_ids[..tokens - 1];
-                let mut pos = 0;
-                while pos < prefix.len() {
-                    let end = (pos + PREFILL_STEP).min(prefix.len());
-                    let _ = self.forward_hidden(&prefix[pos..end], false)?;
-                    self.position += end - pos;
-                    self.eval_state()?;
-                    apxinf_mlx::clear_cache()?;
-                    pos = end;
-                }
+                let record = self.prefix_checkpoint_stride.is_some();
+                self.prefill_chunks(&token_ids[..tokens - 1], record)?;
             }
-            let last = self
-                .forward_hidden(&token_ids[tokens - 1..], true)?
-                .ok_or_else(|| Error::Other("final step produced no hidden row".into()))?;
-            self.position += 1;
-            if let Some(screen) = &self.lm_head_screen {
-                self.lm_head_certified_calls += 1;
-                let cert = screen.argmax_certified(&last)?;
-                self.eval_step_with_gdn_state(&cert)?;
-                let id = cert.to_i32_scalar()?;
-                if id >= 0 {
-                    return Ok(id as u32);
-                }
-                self.lm_head_certified_fallbacks += 1;
-                let logits = screen.full_logits(&last)?;
-                let next = logits.argmax(-1)?;
-                self.stream.eval(std::slice::from_ref(&next))?;
-                return next.to_u32_scalar();
-            }
-            let logits = self.weights.lm_head.call(&last)?;
-            let next = logits.argmax(-1)?;
-            self.eval_step_with_gdn_state(&next)?;
-            next.to_u32_scalar()
+            self.score_final_token_greedy(token_ids[tokens - 1])
         })();
         match result {
             Ok(id) => Ok(id),
@@ -1463,21 +2191,15 @@ impl Qwen4Model {
         }
         let result = (|| -> Result<Array> {
             if tokens > 1 {
-                let prefix = &token_ids[..tokens - 1];
-                let mut pos = 0;
-                while pos < prefix.len() {
-                    let end = (pos + PREFILL_STEP).min(prefix.len());
-                    let _ = self.forward_hidden(&prefix[pos..end], false)?;
-                    self.position += end - pos;
-                    self.eval_state()?;
-                    apxinf_mlx::clear_cache()?;
-                    pos = end;
-                }
+                let record = self.prefix_checkpoint_stride.is_some();
+                self.prefill_chunks(&token_ids[..tokens - 1], record)?;
             }
+            let last_tok = token_ids[tokens - 1];
             let last = self
-                .forward_hidden(&token_ids[tokens - 1..], true)?
+                .forward_hidden(std::slice::from_ref(&last_tok), true)?
                 .ok_or_else(|| Error::Other("final step produced no hidden row".into()))?;
             self.position += 1;
+            self.cached_tokens.push(last_tok);
             self.weights.lm_head.call(&last)
         })();
         match result {
@@ -1579,7 +2301,12 @@ impl Qwen4Model {
                         },
                     )
                 }
-                Mixer::SparseAttention(a) => self.sparse_attention(a, &mixed, tokens, state)?,
+                Mixer::SparseAttention(a) => {
+                    let flush_gathered = tokens >= 2048
+                        && self.position + tokens > 16384
+                        && (need_last || index + 1 < self.weights.layers.len());
+                    self.sparse_attention(a, &mixed, tokens, state, flush_gathered)?
+                }
             };
             next_state.push(next_layer_state);
 
@@ -1604,6 +2331,50 @@ impl Qwen4Model {
                 }
                 self.stream.async_eval(&async_flush)?;
                 async_flush.clear();
+            } else if tokens >= 2048
+                && index + 1 < self.weights.layers.len()
+                && matches!(layer.mixer, Mixer::SparseAttention(_))
+            {
+                // Flush at each live QSA attention boundary (every 4 layers, 9 evals
+                // per chunk) during long multi-token prefill, including the preceding
+                // GDN layers' states, so scratch buffers are freed per 4-layer group
+                // rather than held across all 40 layers (bit-exact).
+                let group_start = index.saturating_sub(3);
+                let mut flush = Vec::with_capacity(16);
+                flush.push(hidden.clone());
+                if let Some((ref br, ref gt)) = pending {
+                    flush.push(br.clone());
+                    flush.push(gt.clone());
+                }
+                for st in &next_state[group_start..] {
+                    match st {
+                        LayerState::GatedDelta { conv, recurrent } => {
+                            flush.push(conv.clone());
+                            flush.push(recurrent.clone());
+                        }
+                        LayerState::Attention {
+                            keys,
+                            values,
+                            index_keys,
+                            pooled,
+                            ..
+                        } => {
+                            flush.push(keys.clone());
+                            flush.push(values.clone());
+                            flush.push(index_keys.clone());
+                            if let Some(p) = pooled {
+                                flush.push(p.clone());
+                            }
+                        }
+                    }
+                }
+                if let Some(ref ple) = next_ple {
+                    flush.push(ple.conv.clone());
+                }
+                self.stream.eval(&flush)?;
+                if self.position + tokens > 16384 {
+                    apxinf_mlx::clear_cache()?;
+                }
             }
         }
 
@@ -1815,6 +2586,7 @@ impl Qwen4Model {
         x: &Array,
         tokens: usize,
         state: LayerState,
+        flush_gathered: bool,
     ) -> Result<(Array, LayerState)> {
         let t = &self.config.text;
         let heads = t.num_attention_heads;
@@ -2325,7 +3097,17 @@ impl Qwen4Model {
                             .softmax(-1)?
                             .cast(q_sub.dtype())?;
                         let out = probs.matmul(&sel_values)?;
-                        chunks.push(out.reshape(&[1, chunk_len, heads, head_dim])?.transpose(&[0, 2, 1, 3])?);
+                        chunks.push(
+                            out.reshape(&[1, chunk_len, heads, head_dim])?
+                                .transpose(&[0, 2, 1, 3])?,
+                        );
+                        // Bound gathered QSA scratch during >16K long-context prefill
+                        // (where query chunk width jumps to 128) by evaluating every 2
+                        // live chunks (bit-exact; zero extra syncs at <=16K or decode).
+                        if flush_gathered && chunks.len() % 2 == 0 {
+                            let start = chunks.len() - 2;
+                            self.stream.eval(&chunks[start..])?;
+                        }
                         q0 = q1;
                     }
                     if chunks.len() == 1 {
@@ -2415,9 +3197,17 @@ fn append_kv(
     let mut values = values;
     let mut capacity = capacity;
     if needed > capacity {
-        // Grow geometrically, rounded to a 256-token grain, and copy the live
-        // prefix into the new buffer.
-        capacity = needed.max(capacity * 2).div_ceil(256) * 256;
+        // Grow geometrically at short contexts (<= 4096) to avoid frequent
+        // decode reallocations, then step linearly so 64K decode does not
+        // double capacity to 128K (+1.41 GiB wasted KV/index allocation).
+        let grow = if capacity < 4096 {
+            capacity * 2
+        } else if capacity < 16384 {
+            capacity + 4096
+        } else {
+            capacity + 1024
+        };
+        capacity = needed.max(grow).div_ceil(256) * 256;
         let grown_keys = Array::zeros(stream, &[1, heads, capacity, width], k.dtype())?;
         let grown_values = Array::zeros(stream, &[1, heads, capacity, width], v.dtype())?;
         if offset > 0 {
@@ -2453,7 +3243,14 @@ fn append_index_raw(
     let mut keys = index_keys;
     let mut capacity = capacity;
     if needed > capacity {
-        capacity = needed.max(capacity * 2).div_ceil(256) * 256;
+        let grow = if capacity < 4096 {
+            capacity * 2
+        } else if capacity < 16384 {
+            capacity + 4096
+        } else {
+            capacity + 1024
+        };
+        capacity = needed.max(grow).div_ceil(256) * 256;
         let grown = Array::zeros(stream, &[1, capacity, dim], new.dtype())?;
         if offset > 0 {
             let live = keys.slice_axis(1, 0, offset)?;
