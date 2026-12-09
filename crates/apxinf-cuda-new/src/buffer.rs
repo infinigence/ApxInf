@@ -216,6 +216,53 @@ impl CudaBuffer {
         })
     }
 
+    /// Queue a host-to-device copy of `len` bytes from pinned host memory.
+    ///
+    /// The copy is ordered on `ctx.stream()` instead of the synchronous host
+    /// call [`Self::copy_from_host`] issues: earlier kernels reading the same
+    /// bytes still see the old contents, and later kernels see the new ones.
+    /// The device reads the source when the copy executes, so the caller must
+    /// keep `[source_byte_offset, source_byte_offset + len)` stable until then.
+    pub fn copy_from_host_async(
+        &self,
+        ctx: &crate::CudaContext,
+        byte_offset: usize,
+        source: &crate::HostMappedBuffer,
+        source_byte_offset: usize,
+        len: usize,
+    ) -> Result<(), String> {
+        if source.device != self.device || self.device != ctx.device_id() {
+            return Err("mapped copy device mismatch".into());
+        }
+        let end = byte_offset
+            .checked_add(len)
+            .ok_or_else(|| "mapped copy range overflow".to_string())?;
+        if end > self.len {
+            return Err(format!(
+                "mapped copy [{byte_offset}..{end}] exceeds {} bytes",
+                self.len
+            ));
+        }
+        let source_end = source_byte_offset
+            .checked_add(len)
+            .ok_or_else(|| "mapped copy range overflow".to_string())?;
+        if source_end > source.len {
+            return Err(format!(
+                "mapped copy source [{source_byte_offset}..{source_end}] exceeds {} bytes",
+                source.len
+            ));
+        }
+        unsafe {
+            ffi::check_cuda(ffi::cudaMemcpyAsync(
+                (self.ptr as *mut u8).add(byte_offset).cast(),
+                (source.host_ptr as *const u8).add(source_byte_offset).cast(),
+                len,
+                ffi::cudaMemcpyKind::cudaMemcpyHostToDevice,
+                ctx.stream().handle(),
+            ))
+        }
+    }
+
     /// Copy data from this device buffer to host.
     pub fn copy_to_host(&self, dst: &mut [u8]) -> Result<(), String> {
         assert!(dst.len() <= self.len, "destination exceeds buffer size");
@@ -683,6 +730,75 @@ impl HostMappedBuffer {
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         Ok(())
+    }
+
+    pub fn write_u32s_at(&self, word_offset: usize, values: &[u32]) -> Result<(), String> {
+        let offset_bytes = word_offset
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or_else(|| "mapped u32 write offset overflow".to_string())?;
+        let bytes = values
+            .len()
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or_else(|| "mapped u32 write size overflow".to_string())?;
+        let end = offset_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| "mapped u32 write size overflow".to_string())?;
+        if end > self.len {
+            return Err(format!("mapped buffer is {} bytes, need {end}", self.len));
+        }
+        unsafe {
+            for (index, value) in values.iter().copied().enumerate() {
+                std::ptr::write_volatile((self.host_ptr as *mut u32).add(word_offset + index), value);
+            }
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub fn read_u32(&self, index: usize) -> Result<u32, String> {
+        let end = index
+            .checked_add(1)
+            .and_then(|value| value.checked_mul(std::mem::size_of::<u32>()))
+            .ok_or_else(|| "mapped u32 read overflow".to_string())?;
+        if end > self.len {
+            return Err(format!("mapped u32 index {index} exceeds {} bytes", self.len));
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        unsafe { Ok(std::ptr::read_volatile((self.host_ptr as *const u32).add(index))) }
+    }
+
+    /// Queue a device-to-host copy of `source` into this mapping at `byte_offset`.
+    ///
+    /// Ordered on `ctx.stream()` so the host may observe the result after the
+    /// matching event synchronizes.
+    pub fn copy_from_device_async(
+        &self,
+        ctx: &crate::CudaContext,
+        byte_offset: usize,
+        source: &Tensor,
+    ) -> Result<(), String> {
+        let source = CudaBuffer::from_tensor(source)?;
+        if source.device() != self.device || self.device != ctx.device_id() {
+            return Err("mapped copy device mismatch".into());
+        }
+        let end = byte_offset
+            .checked_add(source.len())
+            .ok_or_else(|| "mapped copy range overflow".to_string())?;
+        if end > self.len {
+            return Err(format!(
+                "mapped copy [{byte_offset}..{end}] exceeds {} bytes",
+                self.len
+            ));
+        }
+        unsafe {
+            ffi::check_cuda(ffi::cudaMemcpyAsync(
+                (self.host_ptr as *mut u8).add(byte_offset).cast(),
+                source.ptr(),
+                source.len(),
+                ffi::cudaMemcpyKind::cudaMemcpyDeviceToHost,
+                ctx.stream().handle(),
+            ))
+        }
     }
 
     pub fn address_at(&self, byte_offset: usize, len: usize) -> Result<CudaDeviceAddress, String> {

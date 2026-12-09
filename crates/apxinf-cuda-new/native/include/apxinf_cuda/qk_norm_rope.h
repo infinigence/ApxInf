@@ -11,7 +11,7 @@
  * I32 tensor, so a captured decode graph stays valid as the position
  * advances.
  */
-#define APXINF_QK_NORM_ROPE_VERSION 2u
+#define APXINF_QK_NORM_ROPE_VERSION 3u
 
 #ifdef __cplusplus
 extern "C" {
@@ -30,6 +30,12 @@ apxinf_status_t apxinf_qk_norm_rope_fused(
 apxinf_status_t apxinf_qk_norm_rope_cache_append_row(
     const void* src, void* cache, const void* position, int64_t row_elems,
     int64_t capacity, apxinf_cuda_stream_t stream);
+
+/* F16 counterpart that scatters one K row and one V row per launch. */
+apxinf_status_t apxinf_qk_norm_rope_cache_append_row_dual(
+    const void* src_k, const void* src_v, void* cache_k, void* cache_v,
+    const void* position, int64_t row_elems, int64_t capacity,
+    apxinf_cuda_stream_t stream);
 
 #ifdef __cplusplus
 }

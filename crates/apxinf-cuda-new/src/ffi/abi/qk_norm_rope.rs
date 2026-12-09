@@ -25,4 +25,15 @@ unsafe extern "C" {
         capacity: i64,
         stream: CudaStream,
     ) -> i32;
+
+    pub(crate) fn apxinf_qk_norm_rope_cache_append_row_dual(
+        src_k: *const c_void,
+        src_v: *const c_void,
+        cache_k: *mut c_void,
+        cache_v: *mut c_void,
+        position: *const c_void,
+        row_elems: i64,
+        capacity: i64,
+        stream: CudaStream,
+    ) -> i32;
 }

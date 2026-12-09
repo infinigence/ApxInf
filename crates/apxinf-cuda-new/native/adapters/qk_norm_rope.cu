@@ -92,3 +92,27 @@ extern "C" apxinf_status_t apxinf_qk_norm_rope_cache_append_row(
     apxinf::framework::check_cuda(cudaGetLastError());
   });
 }
+extern "C" apxinf_status_t apxinf_qk_norm_rope_cache_append_row_dual(
+    const void* src_k, const void* src_v, void* cache_k, void* cache_v,
+    const void* position, int64_t row_elems, int64_t capacity,
+    apxinf_cuda_stream_t stream) {
+  return apxinf::framework::abi_boundary([&] {
+    if (src_k == nullptr || src_v == nullptr || cache_k == nullptr ||
+        cache_v == nullptr || position == nullptr) {
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                    "null cache append dual argument");
+    }
+    if (row_elems <= 0 || capacity <= 0 || row_elems > INT_MAX) {
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                    "invalid cache append dual geometry");
+    }
+    const auto device_stream = static_cast<cudaStream_t>(stream);
+    apxinf::qk_norm_rope::kernels::cache_append_row_dual_kernel<<<
+        1, kCacheAppendRowThreads, 0, device_stream>>>(
+        static_cast<const __half*>(src_k), static_cast<const __half*>(src_v),
+        static_cast<__half*>(cache_k), static_cast<__half*>(cache_v),
+        static_cast<const int32_t*>(position), static_cast<int>(row_elems),
+        static_cast<long long>(capacity));
+    apxinf::framework::check_cuda(cudaGetLastError());
+  });
+}

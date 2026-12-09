@@ -43,6 +43,9 @@ pub fn register_builtin_models() {
     registry::register("qwen3_5_text", load_qwen38);
 
     #[cfg(feature = "cuda")]
+    registry::register("whisper", crate::cuda_whisper::load::load);
+
+    #[cfg(feature = "cuda")]
     crate::walloss::register_builtin();
     #[cfg(feature = "cuda")]
     crate::pi0fast::register_builtin();

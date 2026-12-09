@@ -51,6 +51,7 @@ from .impls import (
     QwenDrivePolicy,
     SmolVlaPolicy,
     WallossPolicy,
+    WhisperPolicy,
     XvlaPolicy,
 )
 
@@ -77,5 +78,6 @@ __all__ = [
     "QwenDrivePolicy",
     "SmolVlaPolicy",
     "WallossPolicy",
+    "WhisperPolicy",
     "XvlaPolicy",
 ]

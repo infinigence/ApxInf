@@ -124,3 +124,72 @@ pub fn cache_append_row(
         .map_err(Error::Cuda)?;
     status::check(launch_status)
 }
+fn cache_extent(dims: &[usize], name: &str) -> Result<(usize, usize)> {
+    let (capacity, cols) = match dims {
+        [capacity, cols] => (*capacity, *cols),
+        [1, capacity, heads, dim] => (*capacity, heads * dim),
+        _ => {
+            return Err(invalid(format!(
+                "cache append {name} must be [capacity, cols] or [1, capacity, heads, dim]"
+            )))
+        }
+    };
+    if capacity == 0 || cols == 0 {
+        return Err(invalid(format!("cache append {name} has an empty extent")));
+    }
+    Ok((capacity, cols))
+}
+
+/// Append one F16 K row and one F16 V row per launch, both at the row index
+/// read from `position` (I32 `[1]`).
+///
+/// Same device-indexed semantics as [`cache_append_row`], for the F16 caches
+/// of the decoder self-attention.
+pub fn cache_append_row_dual(
+    ctx: &CudaContext,
+    src_k: &Tensor,
+    src_v: &Tensor,
+    cache_k: &Tensor,
+    cache_v: &Tensor,
+    position: &Tensor,
+) -> Result<()> {
+    let (capacity, cols) = cache_extent(cache_k.shape().dims(), "key cache")?;
+    let (value_capacity, value_cols) = cache_extent(cache_v.shape().dims(), "value cache")?;
+    if capacity != value_capacity || cols != value_cols {
+        return Err(invalid(
+            "cache append dual needs equal key and value cache extents",
+        ));
+    }
+    for (src, name) in [(src_k, "key"), (src_v, "value")] {
+        let src_elems: usize = src.shape().dims().iter().product();
+        if src.shape().dims().is_empty() || src_elems != cols {
+            return Err(invalid(format!(
+                "cache append dual {name} source holds {src_elems} elements, cache row is {cols}"
+            )));
+        }
+    }
+    let cache_elems = capacity
+        .checked_mul(cols)
+        .ok_or_else(|| invalid("cache append dual extent overflow"))?;
+    let src_k_buffer = tensor_storage(ctx, src_k, DType::F16, cols)?;
+    let src_v_buffer = tensor_storage(ctx, src_v, DType::F16, cols)?;
+    let cache_k_buffer = tensor_storage(ctx, cache_k, DType::F16, cache_elems)?;
+    let cache_v_buffer = tensor_storage(ctx, cache_v, DType::F16, cache_elems)?;
+    let position_buffer = tensor_storage(ctx, position, DType::I32, 1)?;
+    let stream = ctx.stream();
+    let launch_status = stream
+        .with_current_device(|| unsafe {
+            Ok(abi::apxinf_qk_norm_rope_cache_append_row_dual(
+                src_k_buffer.ptr(),
+                src_v_buffer.ptr(),
+                cache_k_buffer.ptr(),
+                cache_v_buffer.ptr(),
+                position_buffer.ptr(),
+                cols as i64,
+                capacity as i64,
+                stream.handle(),
+            ))
+        })
+        .map_err(Error::Cuda)?;
+    status::check(launch_status)
+}

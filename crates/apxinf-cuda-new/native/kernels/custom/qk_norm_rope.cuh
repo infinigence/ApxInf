@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 
 #include <cstdint>
 
@@ -120,6 +121,21 @@ __global__ void cache_append_row_kernel(
   const long long base = static_cast<long long>(row) * row_elems;
   for (int index = threadIdx.x; index < row_elems; index += blockDim.x) {
     cache[base + index] = src[index];
+  }
+}
+
+/* F16 counterpart: scatter one `row_elems`-wide K row and one V row per
+ * launch, both indexed by the same device-side position word. */
+__global__ void cache_append_row_dual_kernel(
+    const __half* __restrict__ src_k, const __half* __restrict__ src_v,
+    __half* __restrict__ cache_k, __half* __restrict__ cache_v,
+    const int32_t* __restrict__ position, int row_elems, long long capacity) {
+  const int row = position[0];
+  if (row < 0 || static_cast<long long>(row) >= capacity) return;
+  const long long base = static_cast<long long>(row) * row_elems;
+  for (int index = threadIdx.x; index < row_elems; index += blockDim.x) {
+    cache_k[base + index] = src_k[index];
+    cache_v[base + index] = src_v[index];
   }
 }
 

@@ -45,6 +45,8 @@ pub mod profiling;
 #[cfg(feature = "cuda")]
 pub mod cuda_qwen3_asr;
 #[cfg(feature = "cuda")]
+pub mod cuda_whisper;
+#[cfg(feature = "cuda")]
 pub mod qwen38;
 pub mod qwen3vl;
 pub mod qwen_drive;

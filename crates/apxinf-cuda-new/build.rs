@@ -484,6 +484,8 @@ fn main() {
     generic_sources.push(native.join("adapters/conv1d/launch.cu"));
     generic_sources.push(native.join("adapters/relative_attention/launch.cu"));
     generic_sources.push(native.join("kernels/custom/conv_ops.cu"));
+    generic_sources.push(native.join("kernels/custom/cross_attn_decode.cu"));
+    generic_sources.push(native.join("kernels/custom/decode_advance.cu"));
     generic_sources.push(native.join("tests/framework_backend.cu"));
     let cutlass_root = native.join("kernels/cutlass");
     let fa2_root = native.join("kernels/fa2");
