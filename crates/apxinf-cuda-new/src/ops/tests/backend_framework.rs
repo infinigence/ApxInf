@@ -578,6 +578,39 @@ fn gr00t_m41_fp8_down_projection_rejects_the_unvalidated_cutlass_bf16_candidate(
 }
 
 #[test]
+fn cublas_survivor_runs_and_replays_after_peer_drop() {
+    let ctx = CudaContext::new(0).unwrap();
+    let a = tensor(0, vec![2, 3], &[1.0, 2.0, -1.0, 0.0, 3.0, 1.0]);
+    let b = tensor(0, vec![3, 2], &[1.0, 2.0, 0.0, -1.0, 2.0, 1.0]);
+    let mut out = zeros_tensor(0, vec![2, 2], DType::BF16);
+    let mut peer_out = zeros_tensor(0, vec![2, 2], DType::BF16);
+    let prepare = |output: &mut Tensor| {
+        let mut args = GemmArgs::new(&a, &b, output);
+        args.policy.online_tune = false;
+        args.policy.cache_dir = Some(String::new());
+        let execution = prepare_test_gemm(&ctx, args).unwrap();
+        assert!(execution.summary().starts_with("cublas+custom-epilogue "), "{}", execution.summary());
+        execution
+    };
+    let survivor = prepare(&mut out);
+    let peer = prepare(&mut peer_out);
+    survivor.enqueue().unwrap();
+    ctx.synchronize().unwrap();
+    let graph = crate::capture(&ctx, || survivor.enqueue()).unwrap();
+    peer.enqueue().unwrap();
+    drop(peer);
+    survivor.enqueue().unwrap();
+    ctx.synchronize().unwrap();
+    assert_eq!(values(&out), vec![-1.0, -1.0, 2.0, -2.0]);
+    drop(survivor);
+    let output = CudaBuffer::from_tensor(&out).unwrap();
+    output.copy_from_host(&vec![0; output.len()]).unwrap();
+    graph.replay().unwrap();
+    ctx.synchronize().unwrap();
+    assert_eq!(values(&out), vec![-1.0, -1.0, 2.0, -2.0]);
+}
+
+#[test]
 fn gpu_e2e_autotune_times_candidates_and_checks_winner_capture() {
     let ctx = CudaContext::new(0).unwrap();
     let (m, k, n) = (64, 64, 64);
@@ -3607,12 +3640,15 @@ fn shared_scratch_oom_keeps_private_scratch_and_enqueues() {
     let ctx = CudaContext::new(0).unwrap();
     let a = tensor(0, vec![2, 2], &[1.0, 2.0, 3.0, 4.0]);
     let b = tensor(0, vec![2, 2], &[1.0, 0.0, 0.0, 1.0]);
+    let bias = tensor(0, vec![2], &[0.0; 2]);
     let mut output = tensor(0, vec![2, 2], &[0.0; 4]);
     let enqueue = |out: &mut Tensor| {
         let mut args = GemmArgs::new(&a, &b, out);
         args.policy.online_tune = false;
         args.policy.cache_dir = Some(String::new());
-        gemm(&ctx, args)
+        // Use a projection scratch slice: the cuBLAS library workspace now
+        // belongs to the handle and does not participate in the session pool.
+        crate::ops::gemm_bias(&ctx, crate::ops::GemmBiasArgs { gemm: args, bias: &bias })
     };
 
     // Without injection the GEMM borrows a shared block, so it does request

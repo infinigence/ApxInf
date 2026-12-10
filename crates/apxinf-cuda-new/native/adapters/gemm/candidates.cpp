@@ -790,7 +790,7 @@ Execution::~Execution() {
 std::unique_ptr<Execution> prepare(
     const Implementation& implementation, int configuration, const Spec& spec,
     const apxinf_gemm_policy_t& policy,
-    const apxinf_gemm_bindings_t& bindings, int device) {
+    const apxinf_gemm_bindings_t& bindings, int device, bool candidate_trial) {
   std::string device_reason;
   if (!supports_device(implementation, device, &device_reason)) {
     throw Failure(APXINF_STATUS_UNSUPPORTED,
@@ -829,6 +829,7 @@ std::unique_ptr<Execution> prepare(
   execution->configuration = configuration;
   execution->implementation = &implementation;
   execution->device = device;
+  execution->candidate_trial = candidate_trial;
   execution->resource_limit = policy.workspace_limit;
   check_cuda(cudaSetDevice(device));
   implementation.prepare(*execution);
@@ -862,7 +863,8 @@ std::unique_ptr<CandidateTrial> prepare_trial(
   auto execution_policy = policy;
   execution_policy.workspace_limit -= bytes;
   trial->execution = prepare(implementation, configuration, trial_spec,
-                             execution_policy, trial_bindings, device);
+                             execution_policy, trial_bindings, device,
+                             /*candidate_trial=*/true);
   trial->implementation = &implementation;
   trial->configuration = configuration;
   return trial;

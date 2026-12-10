@@ -45,9 +45,9 @@ use apxinf_model::tts_trait::{
     GptSovitsInputs, PreparedTts, TtsCacheConfig, TtsExtension, TtsRequest, TtsSampling, TtsSpec,
 };
 use apxinf_model::{
-    AutoModel, DecisionInput, DecisionOutput, DecisionSchema, ImageLayout, LoadOptions,
-    LoadedModel, ModelPrecision, Observation, Pi05Config, SchemaDecisionAnswer, SyntheticWeights,
-    VisionObservation, VlaContract, VlaMetadata, VlaRequest,
+    AutoModel, DecisionInput, DecisionOutput, DecisionSchema, ExecutionPolicy, ImageLayout,
+    LoadOptions, LoadedModel, ModelPrecision, Observation, Pi05Config, SchemaDecisionAnswer,
+    SyntheticWeights, VisionObservation, VlaContract, VlaMetadata, VlaRequest,
 };
 use apxinf_tokenizer::{SentencePieceTokenizer as NativeSentencePiece, Tokenizer as NativeHf};
 
@@ -156,6 +156,17 @@ fn parse_precision(spec: &str) -> PyResult<ModelPrecision> {
         "int8" | "w8a8" => Ok(ModelPrecision::W8A8),
         other => Err(PyValueError::new_err(format!(
             "apxinf_py.load: unknown precision `{other}` (expected auto|fp8|bf16|int8)"
+        ))),
+    }
+}
+
+fn parse_execution_policy(spec: &str) -> PyResult<ExecutionPolicy> {
+    match spec {
+        "eager" => Ok(ExecutionPolicy::Eager),
+        "prefer-graph" => Ok(ExecutionPolicy::PreferGraph),
+        "require-graph" => Ok(ExecutionPolicy::RequireGraph),
+        other => Err(PyValueError::new_err(format!(
+            "apxinf_py.load: unknown execution `{other}` (expected eager|prefer-graph|require-graph)"
         ))),
     }
 }
@@ -1497,6 +1508,9 @@ impl ModelRunner {
     ///   over it. The horizon is a sequence length, not a weight dimension, so
     ///   the same weights load and run at the requested chunk length.
     /// * `num_views` - serve fewer cameras than the checkpoint declares.
+    /// * `execution` - for VLA runtimes with selectable implicit plans, choose
+    ///   `"eager"`, `"prefer-graph"` (allows fallback), or `"require-graph"`
+    ///   (capture failure is an error). Omit to use the model's default.
     ///
     /// `num_views` exists because a deployment often has fewer cameras than the
     /// checkpoint was trained with. Dropping the trailing views is numerically
@@ -1506,7 +1520,7 @@ impl ModelRunner {
     /// tokens per step. Nothing weight-shaped depends on the count; it only sizes
     /// the prefix, so this is a load-time constant, not a per-request one.
     #[staticmethod]
-    #[pyo3(signature = (model, path, device="cuda:0", precision="auto", calibration=None, tactics=None, autotune=false, config_json=None, action_horizon=None, num_views=None, num_flow_steps=None, flow_start_time=None, sampling_seed=0, assets=None, model_variant=None, weight_layout_budget_bytes=None))]
+    #[pyo3(signature = (model, path, device="cuda:0", precision="auto", calibration=None, tactics=None, autotune=false, config_json=None, action_horizon=None, num_views=None, num_flow_steps=None, flow_start_time=None, sampling_seed=0, assets=None, model_variant=None, weight_layout_budget_bytes=None, execution=None))]
     fn load(
         model: &str,
         path: PathBuf,
@@ -1524,6 +1538,7 @@ impl ModelRunner {
         assets: Option<BTreeMap<String, PathBuf>>,
         model_variant: Option<String>,
         weight_layout_budget_bytes: Option<usize>,
+        execution: Option<&str>,
     ) -> PyResult<Self> {
         let device = parse_device(device)?;
         // Only explicit PI0.5 overrides bypass AutoModel's config loading.
@@ -1567,6 +1582,7 @@ impl ModelRunner {
             precision: parse_precision(precision)?,
             model_variant,
             weight_layout_budget_bytes,
+            execution_policy: execution.map(parse_execution_policy).transpose()?,
             calibration_path: calibration,
             tuning_path: tactics,
             assets: assets.unwrap_or_default(),
@@ -2388,6 +2404,13 @@ impl ModelRunner {
     #[getter]
     fn model_variant(&self) -> PyResult<Option<&'static str>> {
         Ok(self.model.vla().map_err(runtime_err)?.model_variant())
+    }
+
+    /// Current implicit execution mode, as reported by the loaded VLA runtime.
+    /// Check after inference: a runtime may prepare its plan on first use.
+    #[getter]
+    fn execution_mode(&self) -> PyResult<&'static str> {
+        Ok(self.model.vla().map_err(runtime_err)?.execution_mode())
     }
 
     /// Complete supplied-noise shape; it may differ from the action readout.

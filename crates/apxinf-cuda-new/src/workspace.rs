@@ -126,13 +126,9 @@ impl GraphWorkspace {
         }
         let extent = align_extent(bytes)?;
         let mut state = self.lock_state()?;
-        let start = take_free_block(&mut state.free_blocks, extent).ok_or_else(|| {
-            Error::Other(format!(
-                "static inference workspace exhausted: need {} contiguous bytes, capacity is {} bytes",
-                extent.max(bytes),
-                self.storage.len()
-            ))
-        })?;
+        let start = take_free_block(&mut state.free_blocks, extent).ok_or(
+            Error::WorkspaceExhausted { required: extent, capacity: self.capacity() },
+        )?;
         state.active_allocations = state
             .active_allocations
             .checked_add(1)
