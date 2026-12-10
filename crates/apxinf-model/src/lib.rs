@@ -96,3 +96,6 @@ pub use vla::{
 
 /// Self-contained FP32 CPU PI0.5 port.
 pub mod cpu_pi05;
+
+#[cfg(feature = "cuda")]
+pub mod qwen35moe;
