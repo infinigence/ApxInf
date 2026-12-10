@@ -132,6 +132,13 @@ runtime's actual sequence/KV capacity, including Qwen3-VL's allocated cache cap.
 Exceeding either the configured input limit or runtime capacity returns 400
 before inference; the next valid request remains usable.
 
+Decoded RGB images use a router-local, model-independent content cache bounded
+at 32 entries and 64 MiB. SHA-256 of encoded image bytes identifies entries;
+no encoded request is retained. Hits still enforce the current per-image and
+aggregate request limits, including repeated images. Request-owned RGB copies
+keep callers from mutating cached content. This cache skips container decoding;
+model-specific resizing/patchification and model KV state are separate.
+
 Image prompts bypass the host text-token cache and start a fresh sequence.
 There is no image-feature or cross-request KV reuse. A malformed image is a
 client error. HTTP draining after SIGTERM/Ctrl-C is bounded to five seconds.
