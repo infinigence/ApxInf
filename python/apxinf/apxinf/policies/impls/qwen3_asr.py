@@ -4,8 +4,8 @@ The native runtime (``apxinf_py.AsrRunner``) owns every neural computation
 from the waveform upload to token ids — including the chat-template prompt
 (prefix + audio pad tokens + language suffix), which it builds internally.
 This policy owns only the tokenizer: text decoding of the generated ids.
-The decoder prefix is NOT constructed here; a non-empty ``prompt_token_ids``
-is rejected by the runtime.
+Unlike whisper, the decoder prefix is NOT constructed here; a non-empty
+``prompt_token_ids`` is rejected by the runtime.
 """
 
 from __future__ import annotations
