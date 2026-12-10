@@ -232,6 +232,7 @@ __device__ __forceinline__ float decode_e2m1(uint8_t code) {
 
 __device__ __forceinline__ float decode_e4m3_nonnegative(uint8_t code) {
   code &= 0x7fU;
+  if (code == 0x7fU) return __int_as_float(0x7fffffff);
   const int exponent = (code >> 3) & 0x0f;
   const float fraction = static_cast<float>(code & 0x07U);
   if (exponent == 0) return fraction * 0.001953125f;

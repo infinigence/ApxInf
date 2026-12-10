@@ -537,9 +537,9 @@ pub(crate) fn normalize_nvfp4_experts(
     )?;
 
     args.config.validate()?;
-    if args.config.experts > 256 {
+    if args.config.experts > 256 || args.config.top_k > 8 {
         return Err(invalid(
-            "the routed NVFP4 expert candidate supports at most 256 experts",
+            "the routed NVFP4 expert candidate supports at most 256 experts and top-8",
         ));
     }
     if args.block_size != 16 {
@@ -573,7 +573,14 @@ pub(crate) fn normalize_nvfp4_experts(
             "routed NVFP4 assignment IDs must have shape [routes]",
         ));
     }
-    let routes = assignment_shape[0];
+    let routes = tokens
+        .checked_mul(args.config.top_k)
+        .ok_or_else(|| invalid("routed NVFP4 route count overflow"))?;
+    if assignment_shape[0] != routes {
+        return Err(invalid(
+            "routed NVFP4 assignment count must equal tokens * top_k",
+        ));
+    }
     let input = tensor_storage(ctx, args.input, DType::BF16, &[tokens, hidden])?;
     let assignment_expert_ids =
         tensor_storage(ctx, args.assignment_expert_ids, DType::I32, &[routes])?;

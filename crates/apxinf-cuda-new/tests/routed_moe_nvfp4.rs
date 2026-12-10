@@ -19,19 +19,23 @@ const BLOCK: usize = 16;
 
 fn zeros(ctx: &CudaContext, shape: Vec<usize>, dtype: DType) -> Tensor {
     let bytes = shape.iter().product::<usize>() * dtype.size_in_bytes();
-    CudaBuffer::alloc_zeros(bytes, ctx.device_id())
-        .unwrap()
-        .as_tensor(Shape::new(shape), dtype)
-        .unwrap()
+    let buffer = CudaBuffer::alloc(bytes, ctx.device_id()).unwrap();
+    buffer.memset_async(0, bytes, ctx.stream()).unwrap();
+    buffer.as_tensor(Shape::new(shape), dtype).unwrap()
 }
 
 fn upload(ctx: &CudaContext, tensor: &Tensor) -> Tensor {
-    transfers::to_cuda(tensor, ctx.device_id()).unwrap()
+    upload_bytes(
+        ctx,
+        tensor.storage().as_cpu().unwrap(),
+        tensor.shape().dims().to_vec(),
+        tensor.dtype(),
+    )
 }
 
 fn upload_bytes(ctx: &CudaContext, bytes: &[u8], shape: Vec<usize>, dtype: DType) -> Tensor {
     let buffer = CudaBuffer::alloc(bytes.len(), ctx.device_id()).unwrap();
-    buffer.copy_from_host(bytes).unwrap();
+    buffer.copy_from_host_on(bytes, ctx.stream()).unwrap();
     buffer.as_tensor(Shape::new(shape), dtype).unwrap()
 }
 
@@ -52,7 +56,7 @@ fn stacked_packed(
         buffer
             .view(expert * expert_bytes, expert_bytes)
             .unwrap()
-            .copy_from_host(&staging)
+            .copy_from_host_on(&staging, ctx.stream())
             .unwrap();
     }
     buffer
@@ -68,7 +72,7 @@ fn stacked_unit_scales(ctx: &CudaContext, rows: usize, inputs: usize) -> Tensor 
         buffer
             .view(expert * expert_bytes, expert_bytes)
             .unwrap()
-            .copy_from_host(&staging)
+            .copy_from_host_on(&staging, ctx.stream())
             .unwrap();
     }
     buffer
@@ -123,6 +127,9 @@ fn decode_e2m1(code: u8) -> f32 {
 
 fn decode_cache_element(code: u8) -> f32 {
     let code = code & 0x7f;
+    if code == 0x7f {
+        return f32::NAN;
+    }
     let exponent = (code >> 3) & 0x0f;
     let fraction = (code & 7) as f32;
     if exponent == 0 {
@@ -368,11 +375,42 @@ fn qwen35_decode_top8_nvfp4_experts_match_cpu_dequant_reference() {
     let shared_up_alpha = upload(&ctx, &Tensor::from_f32(vec![1], &[0.09]).unwrap());
     let shared_down_alpha = upload(&ctx, &Tensor::from_f32(vec![1], &[0.0015]).unwrap());
 
-    let mut route_intermediate = zeros(&ctx, vec![routes, INTERMEDIATE], DType::BF16);
-    let mut shared_intermediate = zeros(&ctx, vec![tokens, INTERMEDIATE], DType::BF16);
-    let mut assignment_output = zeros(&ctx, vec![routes, HIDDEN], DType::BF16);
-    let mut shared_output = zeros(&ctx, vec![tokens, HIDDEN], DType::BF16);
-    let mut run_experts = || {
+    let route_intermediate = zeros(&ctx, vec![routes, INTERMEDIATE], DType::BF16);
+    let shared_intermediate = zeros(&ctx, vec![tokens, INTERMEDIATE], DType::BF16);
+    let assignment_output = zeros(&ctx, vec![routes, HIDDEN], DType::BF16);
+    let shared_output = zeros(&ctx, vec![tokens, HIDDEN], DType::BF16);
+    ctx.synchronize().unwrap();
+    let assignment_ids = read_i32(&assignment_expert_ids);
+    assert_eq!(
+        assignment_ids,
+        reference_plan
+            .assignments()
+            .iter()
+            .map(|assignment| assignment.expert_id as i32)
+            .collect::<Vec<_>>()
+    );
+    let input_f32 = input_values
+        .iter()
+        .map(|value| value.to_f32())
+        .collect::<Vec<_>>();
+    let mut expected_assignments = Vec::with_capacity(routes * HIDDEN);
+    for &expert in &assignment_ids {
+        let expert = expert as usize;
+        expected_assignments.extend(cpu_expert(
+            &input_f32,
+            expert,
+            false,
+            expert_alpha(0.20, 0.01, expert),
+            expert_alpha(0.10, 0.005, expert),
+            expert_alpha(0.002, 0.0001, expert),
+        ));
+    }
+    let expected_shared = cpu_expert(&input_f32, 0, true, 0.18, 0.09, 0.0015);
+    let run_experts = || {
+        let mut route_intermediate = route_intermediate.clone();
+        let mut shared_intermediate = shared_intermediate.clone();
+        let mut assignment_output = assignment_output.clone();
+        let mut shared_output = shared_output.clone();
         ops::routed_moe_quantized_experts(
             &ctx,
             RoutedMoeNvfp4ExpertsArgs {
@@ -432,8 +470,24 @@ fn qwen35_decode_top8_nvfp4_experts_match_cpu_dequant_reference() {
         Ok(())
     })
     .unwrap();
+    for output in [&assignment_output, &shared_output] {
+        CudaBuffer::from_tensor(output)
+            .unwrap()
+            .memset_async(0xff, output.size_in_bytes(), ctx.stream())
+            .unwrap();
+    }
     graph.replay().unwrap();
     ctx.synchronize().unwrap();
+    assert_bf16_close(
+        &read_bf16(&assignment_output),
+        &expected_assignments,
+        "assignment_output",
+    );
+    assert_bf16_close(
+        &read_bf16(&shared_output),
+        &expected_shared,
+        "shared_output",
+    );
     drop(graph);
     let iterations = std::env::var("APXINF_MOE_BENCH_ITERS")
         .ok()
@@ -445,44 +499,17 @@ fn qwen35_decode_top8_nvfp4_experts_match_cpu_dequant_reference() {
         run_experts();
     }
     ctx.synchronize().unwrap();
-    drop(run_experts);
     let elapsed = started.elapsed();
     println!(
         "Qwen3.5 routed NVFP4 experts: total={elapsed:?}, iterations={iterations}, mean={:?}",
         elapsed / iterations
     );
 
-    let assignment_ids = read_i32(&assignment_expert_ids);
-    assert_eq!(
-        assignment_ids,
-        reference_plan
-            .assignments()
-            .iter()
-            .map(|assignment| assignment.expert_id as i32)
-            .collect::<Vec<_>>()
-    );
-    let input_f32 = input_values
-        .iter()
-        .map(|value| value.to_f32())
-        .collect::<Vec<_>>();
-    let mut expected_assignments = Vec::with_capacity(routes * HIDDEN);
-    for &expert in &assignment_ids {
-        let expert = expert as usize;
-        expected_assignments.extend(cpu_expert(
-            &input_f32,
-            expert,
-            false,
-            expert_alpha(0.20, 0.01, expert),
-            expert_alpha(0.10, 0.005, expert),
-            expert_alpha(0.002, 0.0001, expert),
-        ));
-    }
     assert_eq!(
         read_bf16(&input),
         input_values.iter().map(|v| v.to_f32()).collect::<Vec<_>>(),
         "expert input must remain read-only"
     );
-    let expected_shared = cpu_expert(&input_f32, 0, true, 0.18, 0.09, 0.0015);
     assert_bf16_close(
         &read_bf16(&assignment_output),
         &expected_assignments,
@@ -537,4 +564,149 @@ fn qwen35_decode_top8_nvfp4_experts_match_cpu_dequant_reference() {
     )
     .unwrap();
     assert_bf16_close(&read_bf16(&combined), &expected_combined, "combined");
+}
+
+// Tiny public-API fixture: all weights are +1, gate/up scales are 1, and
+// only the down-projection block scale changes between finite/NaN cases.
+fn tiny_experts(
+    ctx: &CudaContext,
+    top_k: usize,
+    routes: usize,
+    down_scale: u8,
+) -> apxinf_core::Result<(Vec<f32>, Vec<f32>)> {
+    let (tokens, experts, hidden) = (2, 16, 16);
+    let input = upload(
+        ctx,
+        &Tensor::from_bf16(
+            vec![tokens, hidden],
+            &vec![bf16::from_f32(1. / 16.); tokens * hidden],
+        )
+        .unwrap(),
+    );
+    let ids = upload(
+        ctx,
+        &Tensor::from_i32(
+            vec![routes],
+            &(0..routes)
+                .map(|i| (i % experts) as i32)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap(),
+    );
+    let token_ids = upload(
+        ctx,
+        &Tensor::from_i32(
+            vec![routes],
+            &(0..routes).map(|i| (i % tokens) as i32).collect::<Vec<_>>(),
+        )
+        .unwrap(),
+    );
+    let ew = upload_bytes(
+        ctx,
+        &vec![0x22; experts * hidden * hidden / 2],
+        vec![experts, hidden, hidden / 2],
+        DType::E2M1Pair,
+    );
+    let es = upload_bytes(
+        ctx,
+        &vec![0x38; experts * hidden],
+        vec![experts, hidden, 1],
+        DType::F8E4M3,
+    );
+    let ed = upload_bytes(
+        ctx,
+        &vec![down_scale; experts * hidden],
+        vec![experts, hidden, 1],
+        DType::F8E4M3,
+    );
+    let ea = upload(
+        ctx,
+        &Tensor::from_f32(vec![experts], &vec![1.; experts]).unwrap(),
+    );
+    let sw = upload_bytes(
+        ctx,
+        &vec![0x22; hidden * hidden / 2],
+        vec![hidden, hidden / 2],
+        DType::E2M1Pair,
+    );
+    let ss = upload_bytes(ctx, &vec![0x38; hidden], vec![hidden, 1], DType::F8E4M3);
+    let sd = upload_bytes(
+        ctx,
+        &vec![down_scale; hidden],
+        vec![hidden, 1],
+        DType::F8E4M3,
+    );
+    let sa = upload(ctx, &Tensor::from_f32(vec![1], &[1.]).unwrap());
+    let mut ri = zeros(ctx, vec![routes, hidden], DType::BF16);
+    let mut si = zeros(ctx, vec![tokens, hidden], DType::BF16);
+    let mut ro = zeros(ctx, vec![routes, hidden], DType::BF16);
+    let mut so = zeros(ctx, vec![tokens, hidden], DType::BF16);
+    let ep = Nvfp4ExpertProjection {
+        packed_weight: &ew,
+        block_scales: &es,
+        alpha: &ea,
+    };
+    let sp = Nvfp4ExpertProjection {
+        packed_weight: &sw,
+        block_scales: &ss,
+        alpha: &sa,
+    };
+    ops::routed_moe_quantized_experts(
+        ctx,
+        RoutedMoeNvfp4ExpertsArgs {
+            config: RoutedMoeConfig::new(experts, top_k),
+            intermediate: hidden,
+            block_size: 16,
+            scale_layout: ops::ScaleLayout::RowMajor,
+            input: &input,
+            assignment_expert_ids: &ids,
+            assignment_token_ids: &token_ids,
+            expert_gate: ep,
+            expert_up: ep,
+            expert_down: Nvfp4ExpertProjection {
+                block_scales: &ed,
+                ..ep
+            },
+            shared_gate: sp,
+            shared_up: sp,
+            shared_down: Nvfp4ExpertProjection {
+                block_scales: &sd,
+                ..sp
+            },
+            route_intermediate: &mut ri,
+            shared_intermediate: &mut si,
+            assignment_output: &mut ro,
+            shared_output: &mut so,
+        },
+    )?;
+    ctx.synchronize().map_err(apxinf_core::Error::Cuda)?;
+    Ok((read_bf16(&ro), read_bf16(&so)))
+}
+
+#[test]
+fn nvfp4_experts_reject_mismatched_assignment_counts_and_top9() {
+    let ctx = CudaContext::new(0).unwrap();
+    for (top_k, routes, error) in [
+        (2, 2, "assignment count"),
+        (2, 6, "assignment count"),
+        (9, 18, "top-8"),
+    ] {
+        let err = tiny_experts(&ctx, top_k, routes, 0x38).unwrap_err();
+        assert!(err.to_string().contains(error), "{err}");
+    }
+    tiny_experts(&ctx, 2, 4, 0x38).unwrap();
+}
+
+#[test]
+fn nvfp4_experts_preserve_ue4m3_max_finite_and_nan() {
+    let ctx = CudaContext::new(0).unwrap();
+    let silu = bf16::from_f32(1.0 / (1.0 + (-1.0f32).exp())).to_f32();
+    let expected = bf16::from_f32(silu * 16.0 * 448.0).to_f32();
+    let (routed, shared) = tiny_experts(&ctx, 2, 4, 0x7e).unwrap();
+    assert!(routed
+        .iter()
+        .chain(&shared)
+        .all(|x| x.is_finite() && *x == expected));
+    let (routed, shared) = tiny_experts(&ctx, 2, 4, 0x7f).unwrap();
+    assert!(routed.iter().chain(&shared).all(|x| x.is_nan()));
 }
