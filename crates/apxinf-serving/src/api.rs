@@ -75,7 +75,9 @@ pub fn router_with_limits(
         created: unix_seconds(),
         media_limits: limits,
         decode_slots: Arc::new(tokio::sync::Semaphore::new(2)),
-        decoded_images: Arc::new(std::sync::Mutex::new(crate::media::DecodedImageCache::default())),
+        decoded_images: Arc::new(std::sync::Mutex::new(
+            crate::media::DecodedImageCache::default(),
+        )),
     };
     Router::new()
         .route("/health", get(health))

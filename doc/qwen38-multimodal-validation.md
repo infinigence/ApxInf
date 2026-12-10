@@ -143,6 +143,52 @@ existing native/reference disagreement; its root cause is not established.
 No threshold was relaxed. Framework parity and production task quality remain
 unqualified.
 
+### Reference triangulation and correction attempts
+
+The 2%/0.999 criteria above are investigation thresholds, not Qwen's official
+quality standard. Transformers is a reference implementation whose version,
+dtype and attention path must be recorded. FP32 arithmetic with the same stored
+BF16 weight values is a useful roundoff reference; casting the weights to FP32
+does not recover any lost checkpoint precision. End-to-end task labels remain
+necessary to assess practical quality.
+
+Using identical weights and the 640-patch input, additional comparisons give:
+
+| Actual output | Reference output | Relative L2 |
+|---|---|---:|
+| Transformers BF16 eager | Transformers FP32 CPU | 4.162% |
+| Transformers BF16 SDPA | Transformers FP32 CPU | 3.937% |
+| Transformers BF16 eager | Transformers BF16 SDPA | 5.124% |
+| Native original path | Transformers FP32 CPU | 2.642% |
+| Native original path | Transformers BF16 eager | 4.480% |
+| Native original path | Transformers BF16 SDPA | 4.169% |
+
+Relative L2 is directional: the reference is the denominator. PyTorch documents
+that [SDPA kernels can produce different floating-point outputs](https://docs.pytorch.org/docs/2.10/generated/torch.nn.functional.scaled_dot_product_attention.html).
+The reference/reference variation here exceeds the original native/eager gap;
+that gap alone is not proof of an implementation bug. The original diagnostic
+still fails and is not relabeled as a quality pass.
+
+Layer probes identify different BF16 rounding boundaries in patch Conv3d bias,
+learned-position interpolation, and fused linear/GELU. A candidate that stages
+patch bias and linear/GELU rounding improves those local comparisons, but worsens
+the complete tower's FP32-relative L2 from 2.642% to 4.000%. Substituting reference
+position embeddings alone also fails to resolve the complete discrepancy.
+These numerical candidates are rejected; the production arithmetic is retained.
+The PR includes diagnostic probes and a reusable three-reference checker,
+not a claim that a visual numerical bug has been fixed.
+
+The checker also ran on eight original BLINK image pairs, in addition to the two
+synthetic cases. Native packed/independent outputs, prepared replay and image
+reversal are elementwise identical on all ten cases. On the eight real pairs,
+native/FP32 relative L2 ranges from 1.753% to 2.848% (2/8 meet the original
+diagnostic criteria); native/BF16 eager ranges from 2.532% to 5.537%, and
+native/BF16 SDPA from 2.138% to 5.670%. These results do not establish framework
+parity or production task quality.
+
+This PR does not implement visual-feature/KV reuse, add MTP to the Qwen27B
+runtime, or fix the Final branch's image/MTP row-verification decode issue.
+
 ## Reproduction
 
 Start the server using the [model instructions](qwen38-nvfp4.md#ordered-image-and-text-requests).
@@ -167,6 +213,13 @@ APXINF_PREPROCESS_REPEATS=10 cargo test --release -p apxinf-model \
 APXINF_QWEN38_MODEL=<checkpoint-directory> cargo test --release \
     -p apxinf-model --features cuda --lib \
     packed_images_equal_independent_prepared_visual_encoding -- --ignored --nocapture
+
+# Export inputs/features by setting APXINF_VISION_EVIDENCE_DIR on the test above.
+# Optional APXINF_VISION_REFERENCE_IMAGES points to a JSON array of local image
+# filenames, grouped in pairs. No checkpoint or images are downloaded by the test.
+python3 scripts/check_qwen38_vision_reference.py \
+    --checkpoint <checkpoint-directory> --evidence <exported-evidence-directory> \
+    --output <run-directory>/vision-reference.json
 ```
 
 The HTTP tool can also target another OpenAI-compatible engine with the same

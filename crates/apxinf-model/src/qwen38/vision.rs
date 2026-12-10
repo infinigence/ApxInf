@@ -65,7 +65,16 @@ fn dump_vision_stage(stage: &str, tensor: &Tensor) -> Result<()> {
         .iter()
         .flat_map(|value| value.to_le_bytes())
         .collect();
-    let data_path = directory.join(format!("{stage}.f32"));
+    // Keep different shapes' evidence during a packed traversal. Repeated
+    // identical shapes retain their last observation in this diagnostic hook.
+    let dims = tensor
+        .shape()
+        .dims()
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join("x");
+    let data_path = directory.join(format!("{stage}-{dims}.f32"));
     std::fs::write(&data_path, bytes).map_err(|error| {
         Error::Other(format!(
             "write qwen38 vision stage {}: {error}",
@@ -79,7 +88,7 @@ fn dump_vision_stage(stage: &str, tensor: &Tensor) -> Result<()> {
         .map(usize::to_string)
         .collect::<Vec<_>>()
         .join(" ");
-    let shape_path = directory.join(format!("{stage}.shape"));
+    let shape_path = directory.join(format!("{stage}-{dims}.shape"));
     std::fs::write(&shape_path, format!("{shape}\n")).map_err(|error| {
         Error::Other(format!(
             "write qwen38 vision stage shape {}: {error}",
@@ -267,6 +276,7 @@ fn forward_single(
                 merge_size: VISION_MERGE,
             },
         )?;
+        dump_vision_stage("position_embeddings", &pos_embeds)?;
         forward_device(weights, ctx, scratch, pixel_values, &plan)
     }
 }
@@ -526,6 +536,7 @@ fn forward_device(
         &weights.patch_b,
         &mut current,
     )?;
+    dump_vision_stage("patch_projection", &current)?;
     ops::add_into(ctx, &scratch.pos_embeds, &current)?;
     dump_vision_stage("00_patch_position", &current)?;
     layer_norm_into(
@@ -588,7 +599,13 @@ fn forward_device(
         )?;
         std::mem::swap(&mut current, &mut spare);
 
+        if block_index == 0 {
+            dump_vision_stage("block_00_norm2", &normed)?;
+        }
         gemm_bias_gelu_into(ctx, &normed, &block.fc1_w, &block.fc1_b, &mut mlp_hidden)?;
+        if block_index == 0 {
+            dump_vision_stage("block_00_mlp_activated", &mlp_hidden)?;
+        }
         gemm_bias_into(ctx, &mlp_hidden, &block.fc2_w, &block.fc2_b, &mut mlp_out)?;
         // The fused norm for the next block, or the merger's own norm after
         // the last one, so no separate LayerNorm pass is needed.
@@ -789,12 +806,51 @@ mod tests {
         let ctx = CudaContext::new(0).map_err(Error::Cuda)?;
         let weights = VisionWeights::load(&tensors, &ctx)?;
         drop(tensors);
+        let mut cases = Vec::new();
         for grids in [vec![[1, 16, 16], [1, 16, 24]], vec![[1, 2, 2], [1, 2, 4]]] {
-            let offsets = image_offsets(&grids)?;
-            let count = *offsets.last().unwrap();
+            let count = *image_offsets(&grids)?.last().unwrap();
             let values: Vec<half::bf16> = (0..count * 1536)
                 .map(|i| half::bf16::from_f32(((i * 17 % 251) as f32 - 125.) / 127.))
                 .collect();
+            cases.push((format!("patches{count}"), grids, values));
+        }
+        // Optional fixed local inputs, e.g. original BLINK JPEG pairs. Model
+        // preprocessing is unchanged; no data or checkpoint is downloaded here.
+        if let Ok(manifest) = std::env::var("APXINF_VISION_REFERENCE_IMAGES") {
+            let paths: Vec<String> = serde_json::from_slice(
+                &std::fs::read(manifest).map_err(|e| Error::Other(e.to_string()))?,
+            )
+            .map_err(|e| Error::Other(e.to_string()))?;
+            assert!(!paths.is_empty() && paths.len() % 2 == 0);
+            let contract = crate::vision_preprocess::VisionContract::from_dir(
+                &checkpoint,
+                "qwen38",
+                16,
+                DType::BF16,
+            )?;
+            for (i, pair) in paths.chunks_exact(2).enumerate() {
+                let images = pair
+                    .iter()
+                    .map(|path| {
+                        let rgb = image::open(path).unwrap().into_rgb8();
+                        crate::vision_preprocess::DecodedImage {
+                            width: rgb.width() as usize,
+                            height: rgb.height() as usize,
+                            rgb: rgb.into_raw(),
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let input = contract.prepare(&[contract.image_token_id; 2], &images, 8192)?;
+                cases.push((
+                    format!("image-pair-{i}"),
+                    input.grid,
+                    input.pixels.as_bf16()?.to_vec(),
+                ));
+            }
+        }
+        for (name, grids, values) in cases {
+            let offsets = image_offsets(&grids)?;
+            let count = *offsets.last().unwrap();
             let pixels = Tensor::from_bf16(vec![count, 1536], &values)?;
             let pixels = upload_pixels(&ctx, &pixels)?;
             let scratch = VisionScratch::new(&ctx, &grids)?;
@@ -809,9 +865,9 @@ mod tests {
                     .flat_map(|v| v.to_bits().to_le_bytes())
                     .collect();
                 let output: Vec<_> = expected.iter().flat_map(|v| v.to_le_bytes()).collect();
-                std::fs::write(dir.join(format!("patches{count}-input.bf16")), input).unwrap();
-                std::fs::write(dir.join(format!("patches{count}-native.f32")), output).unwrap();
-                std::fs::write(dir.join(format!("patches{count}-metadata.json")), serde_json::to_vec(&serde_json::json!({"grids":grids,"shape":[count,1536],"output_shape":[count/4,VISION_OUT_HIDDEN]})).unwrap()).unwrap();
+                std::fs::write(dir.join(format!("{name}-input.bf16")), input).unwrap();
+                std::fs::write(dir.join(format!("{name}-native.f32")), output).unwrap();
+                std::fs::write(dir.join(format!("{name}-metadata.json")), serde_json::to_vec(&serde_json::json!({"grids":grids,"shape":[count,1536],"output_shape":[count/4,VISION_OUT_HIDDEN]})).unwrap()).unwrap();
             }
             let mut independent = Vec::new();
             for i in 0..grids.len() {
@@ -830,9 +886,9 @@ mod tests {
                 )?;
                 independent.extend(transfers::to_cpu(&output)?.to_f32_vec()?);
             }
-            assert_eq!(
-                expected, independent,
-                "multiple-image encoding changed single-image numerics"
+            assert!(
+                expected == independent,
+                "{name}: multiple-image encoding changed single-image numerics"
             );
             assert!(expected.iter().all(|v| v.is_finite()));
             // Rebind request-owned pixels to a different address, replay the
@@ -840,7 +896,10 @@ mod tests {
             let host = Tensor::from_bf16(vec![count, 1536], &values)?;
             let rebound = upload_pixels(&ctx, &host)?;
             let replay = forward(&weights, &ctx, &scratch, &session, true, &rebound, &grids)?;
-            assert_eq!(transfers::to_cpu(&replay)?.to_f32_vec()?, expected);
+            assert!(
+                transfers::to_cpu(&replay)?.to_f32_vec()? == expected,
+                "{name}: prepared replay changed output"
+            );
             assert_eq!(host.as_bf16()?, values);
             let mut reversed_values = values[offsets[1] * 1536..].to_vec();
             reversed_values.extend_from_slice(&values[..offsets[1] * 1536]);
@@ -867,9 +926,9 @@ mod tests {
                 .chain(&expected[..split])
                 .copied()
                 .collect();
-            assert_eq!(
-                transfers::to_cpu(&reversed)?.to_f32_vec()?,
-                reversed_expected
+            assert!(
+                transfers::to_cpu(&reversed)?.to_f32_vec()? == reversed_expected,
+                "{name}: image reversal changed independent output"
             );
             println!(
                 "vision_multi_exact {}",
