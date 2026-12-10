@@ -696,4 +696,4 @@ These narrow contracts support caller-owned outputs and Graph replay.
 `transpose_pad_channels` transforms BF16 `[B,C,S]` to `[B,S,Cp]` with zero
 padding for `Cp >= C`, rejecting overlapping input/output storage.
 
-GELU tanh-exp2 uses additive pointwise activation ABI value11; existing Mish5 through squared-ReLU10 retain their encodings. The ordered-pair GEMM baseline has custom implementation2, independent of weight-only implementation1. Both the ordered-pair GEMM and staged attention provide fallback implementations for their explicit numerical contracts.
+GELU tanh-exp2 uses additive pointwise activation ABI value11; existing Mish5 through squared-ReLU10 retain their encodings. The ordered-pair GEMM baseline has custom implementation2, independent of weight-only implementation1. The existing default fallback identities are unchanged. These strict numerical policies require an exact prepared recipe or online tuning; they never fall back to different arithmetic.

@@ -422,7 +422,7 @@ const ImplementationRegistry& registry(uint32_t semantic) {
   };
   static const ImplementationRegistry segmented_entries = {
       {kProviderCustom, 4, 1, "staged-bf16-segmented-attention", 0, true, true,
-       true, supports_segmented_staged_bf16, natural_alignment,
+       false, supports_segmented_staged_bf16, natural_alignment,
        custom_resource_requirements, one_configuration, prepare_custom,
        launch_custom, destroy_custom},
 #if defined(APXINF_SEGMENTED_ATTENTION_SM110)
