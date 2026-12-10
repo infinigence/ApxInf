@@ -1576,6 +1576,145 @@ fn standalone_rope_semantics_share_the_family_dispatch_and_replay() {
 }
 
 #[test]
+fn fractional_mrope_rejects_conflicts_and_allows_safe_views() {
+    let ctx = CudaContext::new(0).unwrap();
+    let shape = Shape::new(vec![2, 1, 4]);
+    let output_bytes = 16;
+    let position_bytes = 24;
+    let shared = crate::CudaBuffer::alloc_zeros_async(
+        position_bytes + output_bytes,
+        ctx.device_id(),
+        ctx.stream(),
+    )
+    .unwrap();
+    let view = |offset| {
+        shared
+            .view(offset, output_bytes)
+            .unwrap()
+            .as_tensor(shape.clone(), DType::BF16)
+            .unwrap()
+    };
+    let input_values = [0.25, -0.5, 0.75, -1.0, 0.125, 0.375, -0.625, 0.875];
+    let input = tensor(0, vec![2, 1, 4], &input_values);
+    let separate_positions =
+        crate::CudaBuffer::alloc_zeros_async(position_bytes, ctx.device_id(), ctx.stream())
+            .unwrap();
+    let run = |input: &_, output: &_, positions: &_| {
+        rope_apply_fractional_mrope_into(&ctx, input, output, 1, 4, 10_000.0, [0, 1, 1], positions)
+    };
+    let graph = crate::capture(&ctx, || {
+        let rejected = [
+            run(&view(0), &view(2), &separate_positions),
+            run(&input, &view(position_bytes - 4), &shared),
+        ]
+        .map(|result| {
+            result.is_err_and(|err| {
+                err.to_string()
+                    .contains("partial input/output or positions/output overlap")
+            })
+        });
+        assert_eq!(rejected, [true, true]);
+        // Only the first 24 bytes of `shared` are read as positions.
+        run(&input, &view(position_bytes), &shared)
+    })
+    .unwrap();
+    graph.replay().unwrap();
+    let in_place = tensor(0, vec![2, 1, 4], &input_values);
+    run(&in_place, &in_place, &separate_positions).unwrap();
+    ctx.synchronize().unwrap();
+    assert_eq!(raw_bytes(&view(position_bytes)), raw_bytes(&input));
+    assert_eq!(raw_bytes(&in_place), raw_bytes(&input));
+}
+
+#[test]
+fn fractional_mrope_graph_retains_all_bindings_after_caller_drops_them() {
+    use crate::CudaBuffer;
+    use std::sync::Arc;
+
+    let ctx = CudaContext::new(0).unwrap();
+    let input = tensor(
+        0,
+        vec![2, 1, 4],
+        &[0.25, -0.5, 0.75, -1.0, 0.125, 0.375, -0.625, 0.875],
+    );
+    let output = zeros_tensor(0, vec![2, 1, 4], DType::BF16);
+    let position_values = [0.5_f32, 1.25, -0.75, 1.5, -0.25, 0.75];
+    let positions = CudaBuffer::from_tensor(&f32_tensor(0, vec![2, 3], &position_values)).unwrap();
+    let expected =
+        rope_apply_fractional_mrope(&ctx, &input, 1, 4, 10_000.0, [0, 1, 1], &position_values)
+            .unwrap();
+    ctx.synchronize().unwrap();
+    let input_storage = CudaBuffer::from_tensor(&input).unwrap();
+    let output_storage = CudaBuffer::from_tensor(&output).unwrap();
+    let owners = [&input_storage, &output_storage, &positions]
+        .map(|buffer| Arc::downgrade(buffer.allocation_owner()));
+    let readback = CudaBuffer::alloc(output_storage.len(), 0).unwrap();
+    let graph = crate::capture(&ctx, || {
+        rope_apply_fractional_mrope_into(
+            &ctx,
+            &input,
+            &output,
+            1,
+            4,
+            10_000.0,
+            [0, 1, 1],
+            &positions,
+        )?;
+        readback
+            .copy_from_device_async(&output_storage, output_storage.len(), ctx.stream())
+            .map_err(apxinf_core::Error::Cuda)
+    })
+    .unwrap();
+    drop((input, output, positions, input_storage, output_storage));
+    assert!(owners.iter().all(|owner| owner.upgrade().is_some()));
+    graph.replay().unwrap();
+    ctx.synchronize().unwrap();
+    let mut actual = vec![0; readback.len()];
+    readback.copy_to_host(&mut actual).unwrap();
+    assert_eq!(actual, raw_bytes(&expected));
+    drop(graph);
+    assert!(owners.iter().all(|owner| owner.upgrade().is_none()));
+}
+
+#[test]
+fn fractional_mrope_graph_preserves_session_arena_reuse() {
+    let ctx = CudaContext::new(0).unwrap();
+    let input = tensor(
+        0,
+        vec![2, 1, 4],
+        &[0.25, -0.5, 0.75, -1.0, 0.125, 0.375, -0.625, 0.875],
+    );
+    let positions =
+        crate::CudaBuffer::alloc_zeros_async(24, ctx.device_id(), ctx.stream()).unwrap();
+    let session = ExecutionSession::with_capacity(4096, 0).unwrap();
+    let phase = crate::PreparedPhase::prepare_and_capture(&ctx, session, || {
+        let shape = input.shape().clone();
+        let scratch = ctx.allocate_output(shape.clone(), DType::BF16)?;
+        let address = crate::CudaBuffer::from_tensor(&scratch).unwrap().ptr();
+        rope_apply_fractional_mrope_into(
+            &ctx,
+            &input,
+            &scratch,
+            1,
+            4,
+            10_000.0,
+            [0, 1, 1],
+            &positions,
+        )?;
+        drop(scratch);
+        let next = ctx.allocate_output(shape, DType::BF16)?;
+        assert_eq!(
+            crate::CudaBuffer::from_tensor(&next).unwrap().ptr(),
+            address
+        );
+        Ok(())
+    })
+    .unwrap();
+    phase.replay().unwrap();
+    ctx.synchronize().unwrap();
+}
+
+#[test]
 fn rope_half_split_f16_matches_fp32_reference() {
     let ctx = CudaContext::new(0).unwrap();
     let input_values = [0.25, -0.5, 0.75, -1.0, 0.125, 0.375, -0.625, 0.875];
@@ -3108,6 +3247,385 @@ fn video_precision_semantics_reject_incompatible_bindings() {
     let mut args=crate::GatherArgs::rgb_to_patches(&images,&mut out,crate::GatherPatchGeometry{views:1,image_size:1,patch_size:1,nhwc:true});
     args.semantic=crate::GatherSemantic::RgbToPatchesStaged;
     assert!(crate::gather(&ctx,args).is_err());
+}
+
+// ---- FP32 one-dimensional convolution family -------------------------------------------------------------------------------------
+
+/// Deterministic pseudo-random values in [-0.5, 0.5).
+fn conv1d_values(count: usize, seed: u32) -> Vec<f32> {
+    let mut state = seed.wrapping_mul(2654435761).wrapping_add(12345);
+    (0..count)
+        .map(|_| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((state >> 8) as f32 / (1u32 << 24) as f32) - 0.5
+        })
+        .collect()
+}
+
+/// `F.pad(mode="replicate")` or zero padding, then a valid strided, dilated cross-correlation, in FP64.
+#[allow(clippy::too_many_arguments)]
+fn conv1d_reference(
+    x: &[f32],
+    w: &[f32],
+    bias: Option<&[f32]>,
+    batch: usize,
+    cin: usize,
+    cout: usize,
+    len: usize,
+    out_len: usize,
+    kernel: usize,
+    stride: usize,
+    dilation: usize,
+    before: usize,
+    replicate: bool,
+    depthwise: bool,
+) -> Vec<f64> {
+    let mut out = vec![0f64; batch * cout * out_len];
+    for b in 0..batch {
+        for co in 0..cout {
+            for t in 0..out_len {
+                let mut acc = bias.map_or(0.0, |b| b[co] as f64);
+                let channels: Vec<usize> = if depthwise {
+                    vec![co]
+                } else {
+                    (0..cin).collect()
+                };
+                for ci in channels {
+                    for k in 0..kernel {
+                        let s = (t * stride + k * dilation) as i64 - before as i64;
+                        let s = if s < 0 || s >= len as i64 {
+                            if !replicate { continue } else if s < 0 { 0 } else { len as i64 - 1 }
+                        } else { s };
+                        let weight = if depthwise { w[co * kernel + k] } else { w[(co * cin + ci) * kernel + k] };
+                        acc += weight as f64 * x[(b * cin + ci) * len + s as usize] as f64;
+                    }
+                }
+                out[(b * cout + co) * out_len + t] = acc;
+            }
+        }
+    }
+    out
+}
+
+fn assert_close(got: &[f32], want: &[f64], what: &str) {
+    assert_eq!(got.len(), want.len(), "{what}: length");
+    let scale = want.iter().map(|v| v.abs()).fold(0.0, f64::max).max(1e-6);
+    let worst = got
+        .iter()
+        .zip(want)
+        .map(|(g, w)| (*g as f64 - w).abs())
+        .fold(0.0, f64::max);
+    assert!(
+        worst <= 2e-5 * scale,
+        "{what}: worst error {worst:.3e} against scale {scale:.3e}"
+    );
+}
+
+#[test]
+fn conv1d_matches_a_reference_for_dense_dilated_replicate_and_depthwise_shapes() {
+    use crate::{vocoder_conv1d, VocoderConv1dArgs, Conv1dPadding};
+    let ctx = CudaContext::new(0).unwrap();
+    // (batch, cin, cout, len, kernel, stride, dilation, before, out_len, replicate, depthwise): the shapes of a BigVGAN decoder
+    // (k 7 pre/post convs, dilated k 3/7/11 residual convs, the depthwise k 12 anti-aliasing filter with stride 2) plus edge cases
+    // (a single output column, an output longer than the padded input, tile-size remainders in time and channels).
+    for (i, &(batch, cin, cout, len, kernel, stride, dilation, before, out_len, replicate, depthwise)) in [
+        (2usize, 32usize, 40usize, 37usize, 7usize, 1usize, 1usize, 3usize, 37usize, false, false),
+        (1, 16, 16, 100, 3, 1, 5, 5, 100, false, false),
+        (1, 8, 8, 64, 11, 1, 3, 15, 64, false, false),
+        (2, 70, 65, 130, 3, 1, 1, 1, 130, false, false),
+        (1, 4, 3, 1, 1, 1, 1, 0, 1, false, false),
+        (1, 8, 8, 200, 12, 2, 1, 5, 100, true, true),
+        (2, 6, 6, 51, 12, 1, 1, 5, 51, true, true),
+        (1, 5, 5, 9, 12, 2, 1, 5, 5, true, true),
+        (1, 3, 2, 10, 5, 3, 2, 4, 6, true, false),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let x = conv1d_values(batch * cin * len, 1 + i as u32);
+        let weight_len = if depthwise {
+            cin * kernel
+        } else {
+            cout * cin * kernel
+        };
+        let w = conv1d_values(weight_len, 100 + i as u32);
+        let bias = conv1d_values(cout, 200 + i as u32);
+        let x_t = f32_tensor(0, vec![batch, cin, len], &x);
+        let w_t = f32_tensor(0, if depthwise { vec![cin, 1, kernel] } else { vec![cout, cin, kernel] }, &w);
+        let b_t = f32_tensor(0, vec![cout], &bias);
+        let out = zeros_tensor(0, vec![batch, cout, out_len], DType::F32);
+        let padding = if replicate { Conv1dPadding::Replicate { before } } else { Conv1dPadding::Zeros { before } };
+        vocoder_conv1d(&ctx, VocoderConv1dArgs { input: &x_t, weight: &w_t, bias: Some(&b_t), out: &out, stride, dilation, padding, depthwise }).unwrap();
+        ctx.synchronize().unwrap();
+        let want = conv1d_reference(&x, &w, Some(&bias), batch, cin, cout, len, out_len, kernel, stride, dilation, before, replicate, depthwise);
+        assert_close(&f32_values(&out), &want, &format!("case {i}: conv1d {batch}x{cin}->{cout} len {len} k {kernel} s {stride} d {dilation}"));
+        // without bias
+        let out = zeros_tensor(0, vec![batch, cout, out_len], DType::F32);
+        vocoder_conv1d(&ctx, VocoderConv1dArgs { input: &x_t, weight: &w_t, bias: None, out: &out, stride, dilation, padding, depthwise }).unwrap();
+        ctx.synchronize().unwrap();
+        let want = conv1d_reference(&x, &w, None, batch, cin, cout, len, out_len, kernel, stride, dilation, before, replicate, depthwise);
+        assert_close(&f32_values(&out), &want, &format!("case {i}: conv1d without bias"));
+    }
+}
+
+/// The dense and depthwise kernels derive `t * stride + k * dilation - before` per tap. Each field is admitted up to `i32::MAX`, so
+/// that sum leaves i32 well before any shape is rejected: it must be formed in 64-bit or the gather reads the wrong column (or drops
+/// the tap) and returns a silently wrong result.
+#[test]
+fn conv1d_matches_a_reference_where_stride_and_padding_products_exceed_i32() {
+    use crate::{vocoder_conv1d, VocoderConv1dArgs, Conv1dPadding};
+    let ctx = CudaContext::new(0).unwrap();
+    // (batch, cin, cout, len, kernel, stride, dilation, before, out_len, replicate, depthwise), all admitted: before = 2^30 with
+    // stride = 2^30 makes `t * stride` reach 3 * 2^30 at t = 3, and dilation = 2^30 makes `k * dilation` reach 2^31 at k = 2.
+    for (i, &(batch, cin, cout, len, kernel, stride, dilation, before, out_len, replicate, depthwise)) in [
+        (1usize, 1usize, 1usize, 3usize, 1usize, 1usize << 30, 1usize, 1usize << 30, 4usize, true, false),
+        (1, 1, 1, 3, 1, 1 << 30, 1, 1 << 30, 4, false, false),
+        (1, 2, 2, 3, 1, 1 << 30, 1, 1 << 30, 4, true, true),
+        (1, 1, 1, 3, 3, 1, 1 << 30, 0, 3, false, false),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let x = conv1d_values(batch * cin * len, 11 + i as u32);
+        let weight_len = if depthwise { cin * kernel } else { cout * cin * kernel };
+        let w = conv1d_values(weight_len, 120 + i as u32);
+        let bias = conv1d_values(cout, 220 + i as u32);
+        let x_t = f32_tensor(0, vec![batch, cin, len], &x);
+        let w_t = f32_tensor(0, if depthwise { vec![cin, 1, kernel] } else { vec![cout, cin, kernel] }, &w);
+        let b_t = f32_tensor(0, vec![cout], &bias);
+        let out = zeros_tensor(0, vec![batch, cout, out_len], DType::F32);
+        let padding = if replicate { Conv1dPadding::Replicate { before } } else { Conv1dPadding::Zeros { before } };
+        vocoder_conv1d(&ctx, VocoderConv1dArgs { input: &x_t, weight: &w_t, bias: Some(&b_t), out: &out, stride, dilation, padding, depthwise }).unwrap();
+        ctx.synchronize().unwrap();
+        let want = conv1d_reference(&x, &w, Some(&bias), batch, cin, cout, len, out_len, kernel, stride, dilation, before, replicate, depthwise);
+        assert_close(&f32_values(&out), &want, &format!("case {i}: wide conv1d {batch}x{cin}->{cout} len {len} k {kernel} s {stride} d {dilation} before {before}"));
+    }
+}
+
+/// `F.pad(replicate)` then `F.conv_transpose1d(stride)`, cropped and scaled, in FP64; weight `[cin, cout / groups, kernel]`.
+#[allow(clippy::too_many_arguments)]
+fn conv_transpose1d_reference(
+    x: &[f32],
+    w: &[f32],
+    bias: Option<&[f32]>,
+    batch: usize,
+    cin: usize,
+    cout: usize,
+    len: usize,
+    kernel: usize,
+    stride: usize,
+    replicate_pad: usize,
+    crop_left: usize,
+    out_len: usize,
+    groups: usize,
+    scale: f32,
+) -> Vec<f64> {
+    let padded_len = len + 2 * replicate_pad;
+    let mut out = vec![0f64; batch * cout * out_len];
+    let (gin, gout) = (cin / groups, cout / groups);
+    for b in 0..batch {
+        for co in 0..cout {
+            let group = co / gout;
+            for j in 0..out_len {
+                let tf = (j + crop_left) as i64;
+                let mut acc = 0f64;
+                // Sweep the taps and invert `p * stride + k = tf` rather than sweeping the padded columns: the same terms, but a
+                // column sweep costs `len + 2 * replicate_pad` iterations per output and cannot reach the padding boundary below.
+                for k in 0..kernel {
+                    let numerator = tf - k as i64;
+                    if numerator < 0 || numerator % stride as i64 != 0 {
+                        continue;
+                    }
+                    let p = numerator / stride as i64;
+                    if p >= padded_len as i64 {
+                        continue;
+                    }
+                    let s = (p - replicate_pad as i64).clamp(0, len as i64 - 1) as usize;
+                    for cg in 0..gin {
+                        let ci = group * gin + cg;
+                        acc += x[(b * cin + ci) * len + s] as f64
+                            * w[(ci * gout + (co - group * gout)) * kernel + k] as f64;
+                    }
+                }
+                out[(b * cout + co) * out_len + j] =
+                    acc * scale as f64 + bias.map_or(0.0, |v| v[co] as f64);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn conv_transpose1d_matches_a_reference_for_plain_cropped_and_anti_aliased_shapes() {
+    use crate::{conv_transpose1d, ConvTranspose1dArgs};
+    let ctx = CudaContext::new(0).unwrap();
+    // (batch, cin, cout, len, kernel, stride, replicate_pad, crop_left, out_len, groups, scale): the vocoder's upsamplers
+    // (k 9 / s 5 with padding (k - s) / 2 cropped on both sides, k 4 / s 2), the anti-aliasing depthwise k 12 / s 2 with its replicate
+    // padding, crop and ratio scale, and degenerate ones (stride 1, a single input column, no crop).
+    for (i, &(batch, cin, cout, len, kernel, stride, rpad, crop, out_len, groups, scale)) in [
+        (1usize, 24usize, 12usize, 37usize, 9usize, 5usize, 0usize, 2usize, 181usize, 1usize, 1.0f32),
+        (2, 8, 4, 20, 4, 2, 0, 1, 38, 1, 1.0),
+        (1, 6, 6, 50, 12, 2, 5, 15, 100, 6, 2.0),
+        (1, 3, 3, 7, 12, 2, 5, 15, 14, 3, 2.0),
+        (1, 4, 5, 1, 6, 3, 0, 0, 6, 1, 0.5),
+        (1, 4, 4, 13, 3, 1, 0, 1, 13, 1, 1.0),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let x = conv1d_values(batch * cin * len, 7 + i as u32);
+        let w = conv1d_values(cin * (cout / groups) * kernel, 70 + i as u32);
+        let bias = conv1d_values(cout, 90 + i as u32);
+        let x_t = f32_tensor(0, vec![batch, cin, len], &x);
+        let w_t = f32_tensor(0, vec![cin, cout / groups, kernel], &w);
+        let b_t = f32_tensor(0, vec![cout], &bias);
+        let out = zeros_tensor(0, vec![batch, cout, out_len], DType::F32);
+        conv_transpose1d(&ctx, ConvTranspose1dArgs { input: &x_t, weight: &w_t, bias: Some(&b_t), out: &out, stride, replicate_pad: rpad, crop_left: crop, groups, scale }).unwrap();
+        ctx.synchronize().unwrap();
+        let want = conv_transpose1d_reference(&x, &w, Some(&bias), batch, cin, cout, len, kernel, stride, rpad, crop, out_len, groups, scale);
+        assert_close(&f32_values(&out), &want, &format!("case {i}: conv_transpose1d {cin}->{cout} len {len} k {kernel} s {stride}"));
+    }
+}
+
+/// The gather kernel derives `padded = in_len + 2 * pad_left` and `tf = j + crop_left`. Both leave i32 for shapes the wrapper admits,
+/// and a wrapped `padded` turns every tap's `p < padded` test into a skip: the output collapses to `bias` with no input contribution.
+#[test]
+fn conv_transpose1d_matches_a_reference_where_padding_and_crop_exceed_i32() {
+    use crate::{conv_transpose1d, ConvTranspose1dArgs};
+    let ctx = CudaContext::new(0).unwrap();
+    // (batch, cin, cout, len, kernel, stride, replicate_pad, crop_left, out_len, groups, scale). `replicate_pad = 2^30` is the reported
+    // repro: `2 * pad_left` is exactly 2^31, one past i32::MAX, with a one-column input and kernel. The large `crop_left` makes
+    // `j + crop_left` exceed i32::MAX as well, and the stride-2 depthwise case combines both with a multi-tap parity filter.
+    for (i, &(batch, cin, cout, len, kernel, stride, rpad, crop, out_len, groups, scale)) in [
+        (1usize, 1usize, 1usize, 1usize, 1usize, 1usize, 1usize << 30, 0usize, 1usize, 1usize, 1.0f32),
+        (1, 2, 2, 1, 3, 2, 1 << 30, 1, 3, 2, 1.0),
+        (1, 1, 1, 1, 1, 1, 1 << 30, (1usize << 31) - 1, 2, 1, 1.0),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let x = conv1d_values(batch * cin * len, 17 + i as u32);
+        let w = conv1d_values(cin * (cout / groups) * kernel, 170 + i as u32);
+        let bias = conv1d_values(cout, 190 + i as u32);
+        let x_t = f32_tensor(0, vec![batch, cin, len], &x);
+        let w_t = f32_tensor(0, vec![cin, cout / groups, kernel], &w);
+        let b_t = f32_tensor(0, vec![cout], &bias);
+        let out = zeros_tensor(0, vec![batch, cout, out_len], DType::F32);
+        conv_transpose1d(&ctx, ConvTranspose1dArgs { input: &x_t, weight: &w_t, bias: Some(&b_t), out: &out, stride, replicate_pad: rpad, crop_left: crop, groups, scale }).unwrap();
+        ctx.synchronize().unwrap();
+        let want = conv_transpose1d_reference(&x, &w, Some(&bias), batch, cin, cout, len, kernel, stride, rpad, crop, out_len, groups, scale);
+        assert_close(&f32_values(&out), &want, &format!("case {i}: wide conv_transpose1d {cin}->{cout} len {len} k {kernel} s {stride} pad {rpad} crop {crop}"));
+    }
+}
+
+#[test]
+fn snake_beta_matches_the_formula_and_may_run_in_place() {
+    use crate::{snake_beta, SnakeBetaArgs};
+    let ctx = CudaContext::new(0).unwrap();
+    let (batch, channels, len) = (2usize, 5usize, 41usize);
+    let x = conv1d_values(batch * channels * len, 3);
+    let alpha: Vec<f32> = conv1d_values(channels, 4)
+        .iter()
+        .map(|v| (v * 2.0).exp())
+        .collect();
+    let beta: Vec<f32> = conv1d_values(channels, 5)
+        .iter()
+        .map(|v| (v * 2.0).exp())
+        .collect();
+    let want: Vec<f64> = x
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let c = (i / len) % channels;
+            let s = (alpha[c] as f64 * *v as f64).sin();
+            *v as f64 + s * s / (beta[c] as f64 + 1e-9)
+        })
+        .collect();
+    let x_t = f32_tensor(0, vec![batch, channels, len], &x);
+    let (alpha_t, beta_t) = (f32_tensor(0, vec![channels], &alpha), f32_tensor(0, vec![channels], &beta));
+    let out = zeros_tensor(0, vec![batch, channels, len], DType::F32);
+    snake_beta(&ctx, SnakeBetaArgs { input: &x_t, alpha: &alpha_t, beta: &beta_t, out: &out }).unwrap();
+    ctx.synchronize().unwrap();
+    assert_close(&f32_values(&out), &want, "snake_beta");
+    snake_beta(&ctx, SnakeBetaArgs { input: &x_t, alpha: &alpha_t, beta: &beta_t, out: &x_t }).unwrap();
+    ctx.synchronize().unwrap();
+    assert_close(&f32_values(&x_t), &want, "snake_beta in place");
+}
+
+#[test]
+fn conv1d_family_rejects_inconsistent_arguments() {
+    use crate::{vocoder_conv1d, conv_transpose1d, snake_beta, VocoderConv1dArgs, Conv1dPadding, ConvTranspose1dArgs, SnakeBetaArgs};
+    let ctx = CudaContext::new(0).unwrap();
+    let x = f32_tensor(0, vec![1, 4, 10], &conv1d_values(40, 1));
+    let w = f32_tensor(0, vec![6, 4, 3], &conv1d_values(72, 2));
+    let out = zeros_tensor(0, vec![1, 6, 10], DType::F32);
+    let ok = |padding| VocoderConv1dArgs { input: &x, weight: &w, bias: None, out: &out, stride: 1, dilation: 1, padding, depthwise: false };
+    assert!(vocoder_conv1d(&ctx, ok(Conv1dPadding::Zeros { before: 1 })).is_ok());
+    // weight with the wrong input-channel count, wrong bias length, zero stride, a non-FP32 input, depthwise with unequal channels
+    let bad_weight = f32_tensor(0, vec![6, 3, 3], &conv1d_values(54, 3));
+    assert!(vocoder_conv1d(
+        &ctx,
+        VocoderConv1dArgs {
+            weight: &bad_weight,
+            ..ok(Conv1dPadding::Zeros { before: 1 })
+        }
+    )
+    .is_err());
+    let bad_bias = f32_tensor(0, vec![5], &[0.0; 5]);
+    assert!(vocoder_conv1d(
+        &ctx,
+        VocoderConv1dArgs {
+            bias: Some(&bad_bias),
+            ..ok(Conv1dPadding::Zeros { before: 1 })
+        }
+    )
+    .is_err());
+    assert!(vocoder_conv1d(
+        &ctx,
+        VocoderConv1dArgs {
+            stride: 0,
+            ..ok(Conv1dPadding::Zeros { before: 1 })
+        }
+    )
+    .is_err());
+    let bf16_input = zeros_tensor(0, vec![1, 4, 10], DType::BF16);
+    assert!(vocoder_conv1d(
+        &ctx,
+        VocoderConv1dArgs {
+            input: &bf16_input,
+            ..ok(Conv1dPadding::Zeros { before: 1 })
+        }
+    )
+    .is_err());
+    assert!(vocoder_conv1d(
+        &ctx,
+        VocoderConv1dArgs {
+            depthwise: true,
+            ..ok(Conv1dPadding::Zeros { before: 1 })
+        }
+    )
+    .is_err());
+    // transposed: an output longer than the transposed convolution produces, groups that are neither 1 nor depthwise
+    let tw = f32_tensor(0, vec![4, 3, 4], &conv1d_values(48, 4));
+    let t_out = zeros_tensor(0, vec![1, 3, 100], DType::F32);
+    let t_args = ConvTranspose1dArgs { input: &x, weight: &tw, bias: None, out: &t_out, stride: 2, replicate_pad: 0, crop_left: 0, groups: 1, scale: 1.0 };
+    assert!(conv_transpose1d(&ctx, t_args).is_err());
+    let t_out = zeros_tensor(0, vec![1, 3, 22], DType::F32);
+    let t_args = ConvTranspose1dArgs { input: &x, weight: &tw, bias: None, out: &t_out, stride: 2, replicate_pad: 0, crop_left: 0, groups: 2, scale: 1.0 };
+    assert!(conv_transpose1d(&ctx, t_args).is_err());
+    // snake: alpha of the wrong length
+    let alpha = f32_tensor(0, vec![3], &[1.0; 3]);
+    let beta = f32_tensor(0, vec![4], &[1.0; 4]);
+    assert!(snake_beta(
+        &ctx,
+        SnakeBetaArgs {
+            input: &x,
+            alpha: &alpha,
+            beta: &beta,
+            out: &x
+        }
+    )
+    .is_err());
 }
 
 #[test]

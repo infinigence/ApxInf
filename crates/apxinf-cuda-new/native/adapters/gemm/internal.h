@@ -48,7 +48,8 @@ inline bool has_row_channel_scales(const Spec& spec) {
 }
 
 inline bool has_block_scales(const Spec& spec) {
-  return spec.quantization == APXINF_GEMM_QUANT_NVFP4_BLOCK;
+  return spec.quantization == APXINF_GEMM_QUANT_NVFP4_BLOCK ||
+         spec.quantization == APXINF_GEMM_QUANT_BLOCK_SCALED_WEIGHT;
 }
 
 struct Execution;
@@ -134,9 +135,9 @@ inline bool supports_alignment(const Implementation& implementation,
          spec.a_scales_alignment >=
              (has_row_channel_scales(spec) ? required.a_scales : 0) &&
          spec.b_scales_alignment >=
-             (has_row_channel_scales(spec) ? required.b_scales : 0) &&
+             ((has_row_channel_scales(spec) || spec.quantization == APXINF_GEMM_QUANT_BLOCK_SCALED_WEIGHT) ? required.b_scales : 0) &&
          spec.a_block_scales_alignment >=
-             (has_block_scales(spec) ? required.a_block_scales : 0) &&
+             (spec.quantization == APXINF_GEMM_QUANT_NVFP4_BLOCK ? required.a_block_scales : 0) &&
          spec.b_block_scales_alignment >=
              (has_block_scales(spec) ? required.b_block_scales : 0) &&
          spec.output_alignment >= required.output;
@@ -194,6 +195,9 @@ std::unique_ptr<CandidateTrial> prepare_trial(
 
 using ImplementationRegistry = apxinf::framework::Registry<Implementation>;
 const ImplementationRegistry& registry(uint32_t semantic);
+void prepare_weight_only(Execution& execution);
+cudaError_t launch_weight_only(Execution& execution);
+void destroy_weight_only(Execution& execution) noexcept;
 void prepare_cublas(Execution& execution);
 size_t cublas_resource_requirements(const Spec& spec);
 void destroy_cublas(Execution& execution) noexcept;
@@ -268,4 +272,15 @@ void prepare_exact_gelu_lut(Execution&);
 void prepare_exact_gelu(Execution&);
 cudaError_t launch_exact_gelu(Execution&);
 void destroy_exact_gelu(Execution&) noexcept;
+
+size_t relu2_resource_requirements(const Spec&);
+void prepare_relu2(Execution&);
+cudaError_t launch_relu2(Execution&);
+void destroy_relu2(Execution&) noexcept;
+bool supports_relu2_kmajor(const Spec&);
+size_t relu2_kmajor_resource_requirements(const Spec&);
+void prepare_relu2_kmajor(Execution&);
+cudaError_t launch_relu2_kmajor(Execution&);
+void destroy_relu2_kmajor(Execution&) noexcept;
+
 }  // namespace apxinf::gemm

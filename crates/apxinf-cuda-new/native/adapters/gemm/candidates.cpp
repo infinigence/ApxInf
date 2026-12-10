@@ -12,6 +12,35 @@ namespace {
 constexpr uint32_t kProviderCublas = 1;
 constexpr uint32_t kProviderCublasLt = 2;
 constexpr uint32_t kProviderCutlass = 3;
+constexpr uint32_t kProviderCustom = 4;
+
+bool supports_weight_only(const Spec& s) {
+  return s.semantic == APXINF_GEMM_SEMANTIC_GEMM &&
+      s.quantization == APXINF_GEMM_QUANT_BLOCK_SCALED_WEIGHT &&
+      s.a_dtype == APXINF_DTYPE_BF16 && s.b_dtype == APXINF_DTYPE_E2M1_PAIR &&
+      s.output_dtype == APXINF_DTYPE_BF16 && s.accumulation_dtype == APXINF_DTYPE_F32 &&
+      s.b_layout == APXINF_GEMM_LAYOUT_NK && s.numerics == APXINF_GEMM_NUMERICS_DEFAULT &&
+      s.sf_vec_size == 16 && s.m > 0 && s.n > 0 && s.k > 0 &&
+      s.n % 128 == 0 && s.k % 64 == 0;
+}
+AlignmentRequirements weight_only_alignment(const Spec&) {
+  AlignmentRequirements r{};
+  r.a = 16; r.b = 16; r.b_block_scales = 2; r.b_scales = 4; r.output = 2;
+  return r;
+}
+size_t weight_only_resources(const Spec&) { return 0; }
+void weight_only_configurations(const Spec& s, std::vector<int>& configs) {
+  configs.push_back(0);
+  // Only a final one/two-row tile uses alternative K cooperation. Other
+  // tiles share the same implementation, avoiding duplicate tuning work.
+  const int tail = static_cast<int>(s.m % 4);
+  if (tail != 1 && tail != 2) return;
+  if ((tail == 1 && s.k % 256 == 0) ||
+      (tail == 2 && s.k % 128 == 0)) configs.push_back(1);  // Swap four/eight lanes.
+  if (s.k % 512 == 0) configs.push_back(2);  // Sixteen lanes, K512.
+  if (s.k == 2048) configs.push_back(3);     // Eight lanes, fixed eight steps.
+}
+
 
 bool supports_vendor_math(const Spec& spec) {
   // Packed FP4 has no vendor BLAS path: cuBLAS would read the bytes as some
@@ -274,6 +303,9 @@ void cublaslt_plain_configurations(const Spec& spec, std::vector<int>& configs) 
     }
 #endif
   }
+  // Configurations 80..82 (split-K 2/4/8) were measured monotonically slower
+  // on the only shape that could select them (1.25x/1.44x/2.12x), so they are
+  // not offered at all.
 }
 
 #ifdef APXINF_GEMM_CUTLASS
@@ -437,8 +469,15 @@ bool supports_cutlass_bf16_geglu_sm89(const Spec& spec) {
 
 bool supports_weight_layout(const Implementation& implementation, const Spec& spec) {
   if (spec.b_layout == 0) return true;
-  // cuBLAS is the layout-aware baseline for shape/semantic changes.
-  if (implementation.provider_id == kProviderCublas) return true;
+  // cuBLAS is the layout-aware baseline for shape/semantic changes, except on
+  // the K-major relu2 path: its launch has no NK branch, so admitting it there
+  // would select a candidate that cannot read the committed weight. Scope the
+  // exclusion to that pair so other non-canonical layouts keep their existing
+  // candidate sets.
+  if (implementation.provider_id == kProviderCublas) {
+    return !(spec.semantic == APXINF_GEMM_SEMANTIC_GEMM_RELU2 &&
+             spec.b_layout == APXINF_GEMM_LAYOUT_NK);
+  }
   return static_cast<uint32_t>(implementation.weight_layout) == spec.b_layout;
 }
 
@@ -455,6 +494,11 @@ bool supports_device(const Implementation& implementation,
     return false;
   }
   const int sm = properties.major * 10 + properties.minor;
+  if (implementation.provider_id == kProviderCustom && implementation.implementation_id == 1 &&
+      sm != 101 && sm != 110) {
+    if (reason != nullptr) *reason = "weight-only SIMT candidate requires SM101/SM110";
+    return false;
+  }
   const auto* target = compiled_target(sm);
   if (target == nullptr) {
     if (reason != nullptr) {
@@ -491,10 +535,43 @@ AlignmentRequirements exact_gelu_alignment(const Spec&) {
   return requirements;
 }
 void exact_gelu_configurations(const Spec&,std::vector<int>& out) { for(int i=0;i<6;++i)out.push_back(i); }
+
+bool supports_relu2(const Spec& s) {
+  return s.semantic == APXINF_GEMM_SEMANTIC_GEMM_RELU2 &&
+      s.m==1971 && s.n==9216 && s.k==2048 &&
+      s.a_dtype==APXINF_DTYPE_BF16 && s.b_dtype==APXINF_DTYPE_BF16 &&
+      s.output_dtype==APXINF_DTYPE_BF16 && s.quantization==APXINF_GEMM_QUANT_NONE &&
+      s.b_layout==APXINF_GEMM_LAYOUT_KN && s.alpha_is_unit && s.output_scale_is_unit &&
+      s.numerics==APXINF_GEMM_NUMERICS_DEFAULT;
+}
+// Only the K-major provider consumes the committed NK weight; the KN provider
+// below keeps its existing contract for every other caller.
+bool supports_relu2_kmajor(const Spec& s) {
+  return s.semantic == APXINF_GEMM_SEMANTIC_GEMM_RELU2 &&
+      s.m==1971 && s.n==9216 && s.k==2048 &&
+      s.a_dtype==APXINF_DTYPE_BF16 && s.b_dtype==APXINF_DTYPE_BF16 &&
+      s.output_dtype==APXINF_DTYPE_BF16 && s.quantization==APXINF_GEMM_QUANT_NONE &&
+      s.b_layout==APXINF_GEMM_LAYOUT_NK && s.alpha_is_unit && s.output_scale_is_unit &&
+      s.numerics==APXINF_GEMM_NUMERICS_DEFAULT;
+}
+AlignmentRequirements relu2_alignment(const Spec&) {
+  AlignmentRequirements requirements{};
+  requirements.a = 32;
+  requirements.b = 32;
+  requirements.output = 16;
+  return requirements;
+}
+// Eager-sweep winners regress once captured in the policy graph, so the
+// production recipe is pinned to the in-graph winner (256x192x64, 2SM,
+// cluster 2x1). Re-tuning here would silently drop the measured gain.
+void relu2_configurations(const Spec&, std::vector<int>& out) {
+  out.push_back(4);
+}
+
 #endif
 const ImplementationRegistry& registry(uint32_t semantic) {
-  // Every L3 semantic has exactly one baseline fallback. cuBLAS owns that role;
-  // faster or more specialized providers remain autotuning candidates only.
+  // Every L3 semantic has one designated fallback. Packed formats unsupported
+  // by cuBLAS use the existing format-specific baseline selection in fallback().
   static const ImplementationRegistry gemm_bias_gelu_entries = {
       {kProviderCublas, 1, 1, "cublas+custom-epilogue", WeightLayout::Canonical, 0, true, true, true,
        supports_cublas, vendor_alignment, cublas_resource_requirements,
@@ -561,6 +638,10 @@ const ImplementationRegistry& registry(uint32_t semantic) {
        prepare_cublaslt_native_fp8, launch_cublaslt, destroy_cublaslt},
   };
   static const ImplementationRegistry gemm_entries = {
+      {kProviderCustom, 1, 2, "custom-block-scaled-weight-simt", WeightLayout::NK,
+       0, true, true, false, supports_weight_only, weight_only_alignment,
+       weight_only_resources, weight_only_configurations, prepare_weight_only,
+       launch_weight_only, destroy_weight_only},
       {kProviderCublas, 1, 1, "cublas+custom-epilogue", WeightLayout::Canonical, 0, true, true, true,
        supports_cublas, vendor_alignment, cublas_resource_requirements,
        one_configuration, prepare_cublas, launch_cublas, destroy_cublas},
@@ -677,6 +758,24 @@ const ImplementationRegistry& registry(uint32_t semantic) {
        destroy_exact_gelu},
 #endif
   };
+  static const ImplementationRegistry relu2_entries = {
+      {kProviderCublas, 1, 1, "cublas+staged-relu2", WeightLayout::Canonical, 0, true, true, true,
+       supports_cublas, vendor_alignment, cublas_resource_requirements,
+       one_configuration, prepare_cublas, launch_cublas, destroy_cublas},
+#ifdef APXINF_GEMM_CUTLASS
+      {kProviderCutlass, 13, 1, "cutlass-bf16-relu2", WeightLayout::Canonical,
+       kDeviceFeatureFixedSm110, true, true, false, supports_relu2,
+       relu2_alignment, relu2_resource_requirements,
+       relu2_configurations, prepare_relu2, launch_relu2, destroy_relu2},
+      // K-major UP: consumes the model-committed [N,K] weight directly, so it
+      // is only eligible when the caller declares that layout.
+      {kProviderCutlass, 14, 1, "cutlass-bf16-relu2-kmajor", WeightLayout::NK,
+       kDeviceFeatureFixedSm110, true, true, false, supports_relu2_kmajor,
+       relu2_alignment, relu2_kmajor_resource_requirements,
+       one_configuration, prepare_relu2_kmajor, launch_relu2_kmajor,
+       destroy_relu2_kmajor},
+#endif
+  };
   const ImplementationRegistry* selected = nullptr;
   switch (semantic) {
     case APXINF_GEMM_SEMANTIC_GEMM:
@@ -696,6 +795,9 @@ const ImplementationRegistry& registry(uint32_t semantic) {
       break;
     case APXINF_GEMM_SEMANTIC_GEMM_GELU_EXACT:
       selected = &exact_gelu_entries;
+      break;
+    case APXINF_GEMM_SEMANTIC_GEMM_RELU2:
+      selected = &relu2_entries;
       break;
     case APXINF_GEMM_SEMANTIC_GEMM_SWIGLU:
       selected = &gemm_swiglu_entries;

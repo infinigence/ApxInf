@@ -167,7 +167,7 @@ pub struct GemmPolicy {
 }
 ```
 
-### 3.2 GEMM family (6 semantics)
+### 3.2 GEMM family (8 semantics)
 
 ```rust
 ops::gemm(ctx, GemmArgs) -> Result<()>                      // Y = alpha·A@B / output_scale
@@ -176,6 +176,8 @@ ops::gemm_bias_gelu(ctx, GemmBiasGeluArgs { gemm, bias }) -> Result<()>
 ops::gemm_bias_residual(ctx, GemmBiasResidualArgs { gemm, bias, residual }) -> Result<()>
 ops::gemm_geglu(ctx, GemmGegluArgs { gemm }) -> Result<()>  // B=[K,2N], gate/up halves
 ops::gemm_swiglu(ctx, GemmSwiGluArgs { gemm }) -> Result<()> // paired gate/up layout
+ops::gemm_gelu_exact(ctx, GemmArgs) -> Result<()>          // staged BF16 exact GELU
+ops::gemm_relu_squared(ctx, GemmArgs) -> Result<()>        // staged BF16 squared ReLU
 ```
 
 `GemmArgs` fields and constructors:
@@ -437,10 +439,30 @@ embedding_gather(ctx, table, ids, output)                  // embedding row gath
 argmax(ctx, ArgmaxArgs::new(logits, index))                // index is a 1-element I32
 argmax(ctx, ArgmaxArgs::new(logits, index).with_remap(remap))
                                                             // optional I32 token-id remap
+softmax(ctx, input)                                        // [rows, cols] -> [rows, cols]
 ```
 
 The logits dtype is inferred from the tensor. Unsupported dtypes are rejected by
 the sampling family instead of selecting a dtype-named L3 entry point.
+
+`softmax` is an unmasked row normalization for BF16 or F32 score matrices: it
+reaches the preserved decode softmax with a single head and a full-width offset, so
+no causal window is applied. The kernel recomputes each row's maximum and sum per
+thread, which suits the narrow score matrices channel attention produces.
+
+### 4.5a `ops::conv`
+
+```rust
+im2col(ctx, Im2colArgs { input, out, height, width, kernel, stride, padding })
+depthwise_conv2d(ctx, DepthwiseConv2dArgs { input, weight, bias, out, height, width, kernel })
+```
+
+Both read and write token-major `[height * width, channels]` BF16 matrices.
+`im2col` unfolds every kernel tap into `[out_h * out_w, channels * kh * kw]` in the
+order `(c * kh + ky) * kw + kx`, with out-of-image taps read as zero; `out_h` and
+`out_w` are derived from the arguments rather than supplied. `depthwise_conv2d` has
+unit stride and `(kernel - 1) / 2` padding, weight `[channels, kh * kw]` and an
+optional bias `[channels]`. Accumulation is FP32 in both.
 
 ### 4.6 `ops::` block quantization (`quantization/block.rs`)
 
@@ -498,6 +520,26 @@ Qwen3.8-specialized allocation-free FA2 decode (`[1,1,24,256]` query, BF16 cache
 Note: `key_tokens` is a scalar argument and **gets frozen into a captured graph** — any
 path meant for CUDA Graph should use `kv_cache_attention + with_decode_meta` instead
 (design doc §5.6). Availability: §6 `FA2_DECODE`.
+
+### 4.9 FP32 one-dimensional convolution (`conv1d/vocoder`)
+
+```rust
+ops::vocoder_conv1d(ctx, VocoderConv1dArgs { input, weight, bias, out, stride, dilation,
+    padding: Conv1dPadding::Zeros { before } | Replicate { before }, depthwise })
+ops::conv_transpose1d(ctx, ConvTranspose1dArgs { input, weight, bias, out, stride,
+    replicate_pad, crop_left, groups, scale })
+ops::snake_beta(ctx, SnakeBetaArgs { input, alpha, beta, out })           // `out` may alias `input`
+```
+
+Contiguous `[batch, channels, time]` FP32 tensors, exact FP32 arithmetic (no TF32), direct
+kernels. They exist for waveform decoders (MiniMax-H3's BigVGAN); contracts and the reference
+checks are in `cuda-operator.md` ("FP32 one-dimensional convolution family"). They are distinct
+from the channel-last `ops::conv1d` provider path, which serves `Conv1d`/`ConvTranspose1d`
+for every supported dtype.
+
+Geometry fields must fit a positive `i32` (larger values are rejected). Every derived index is
+formed in 64-bit arithmetic inside the kernels, so all admitted shapes — `replicate_pad` up to
+`i32::MAX`, `t * stride` or `j + crop_left` past `i32::MAX` — are served exactly.
 
 ---
 
@@ -608,3 +650,33 @@ Hidden and normalized outputs must be disjoint; each may exactly alias an
 activation input. The backend preserves the two-stage BF16 gate/residual
 rounding and grouped normalization semantics, with an aligned 2048-column
 vectorized path and a general two-kernel fallback.
+
+
+### Cosmos3-Edge operator coverage
+
+`ops::gemm_relu_squared(ctx, GemmArgs)` computes an unquantized BF16
+projection, rounds it to BF16, then computes squared ReLU and rounds again.
+It admits unit alpha/output scale and no bias. An exact-shape SM110 CUTLASS
+epilogue is offered to autotuning for `[1971,2048] @ [2048,9216]`; the baseline
+cuBLAS plus staged activation remains available for other admitted shapes.
+`PointwiseActivation::ReluSquared` provides the separate activation contract.
+
+`ops::rope_apply_fractional_mrope_into` accepts caller-owned FP32 `[tokens,3]`
+position storage and BF16 input/output, preserving fractional temporal IDs
+without changing integer mRoPE callers. It performs no host upload or output
+allocation. `ops::rgb_patch2x2` converts rectangular NHWC u8 RGB to BF16
+`[frames,height/2,width/2,12]`, ordered `(color,patch-x,patch-y)`, with one final
+BF16 rounding after FP32 normalization. Both are Graph-capturable with retained
+input/output storage.
+
+Attention offers the joint BF16 GQA geometry Q=1971/KV=2097, heads16/8,
+dim128 to CUTLASS, and wide single-head dim640 to the existing BF16 provider.
+Causal volume lowering vectorizes 160/320/640 channels; channel-L2 normalization
+uses aligned warp kernels at these widths while retaining staged BF16 rounding
+(the FP32 reduction order differs). Aligned 2048-column fused residual/RMSNorm
+uses packed eight-element loads/stores while retaining the original reduction
+tree. Geometry and alignment misses continue through existing generic paths.
+
+The BF16 plain `1971x2048x9216` GEMM offers CUDA13 cuBLASLt split-K2/4/8
+configurations during autotuning. These additions offer candidates; they do not
+replace a persisted recipe or establish an end-to-end latency claim.

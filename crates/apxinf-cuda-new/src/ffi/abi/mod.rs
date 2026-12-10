@@ -27,6 +27,7 @@ macro_rules! device_work_abi {
 pub(crate) mod activation;
 pub(crate) mod attention;
 pub(crate) mod cache;
+pub(crate) mod conv;
 pub(crate) mod conv1d;
 pub(crate) mod elementwise;
 pub(crate) mod embedding;
@@ -48,3 +49,5 @@ pub(crate) mod volume;
 pub(crate) mod recurrence;
 
 pub(crate) mod reduction;
+
+pub(crate) mod moe;

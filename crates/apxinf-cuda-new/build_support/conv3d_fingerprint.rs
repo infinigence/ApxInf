@@ -54,6 +54,30 @@ pub fn build_id<'a>(
     }
     hash_bytes(&mut hash, include_str!("../build.rs").as_bytes());
     hash_bytes(&mut hash, include_str!("conv3d_fingerprint.rs").as_bytes());
+    // Explicit external headers can change compiled backend eligibility and
+    // engine knobs. Bind their contents to recipes, without keying on a
+    // machine-specific installation path.
+    if let Some(directory) = std::env::var_os("APXINF_CUDNN_INCLUDE_DIR") {
+        let directory = PathBuf::from(directory);
+        let mut headers = Vec::new();
+        collect_tree(&directory, &mut headers);
+        headers.sort_unstable();
+        for header in headers {
+            hash_bytes(
+                &mut hash,
+                header
+                    .strip_prefix(&directory)
+                    .unwrap()
+                    .to_string_lossy()
+                    .as_bytes(),
+            );
+            hash_bytes(
+                &mut hash,
+                &std::fs::read(&header).expect("read explicit cuDNN header"),
+            );
+            hash_bytes(&mut hash, &[0xff]);
+        }
+    }
     for (nvcc_arch, cutlass_arch) in architectures {
         hash_bytes(&mut hash, nvcc_arch.as_bytes());
         hash_bytes(&mut hash, &[0]);

@@ -5,6 +5,8 @@
 #include "../kernels/custom/conv3d.cuh"
 #include <algorithm>
 #include <climits>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <map>
 #include <vector>
@@ -218,7 +220,7 @@ void prepare_lowered(apxinf_runtime_t runtime, Execution& e, uint64_t limit) {
       tile->gemm=existing->second; e.tiles.push_back(std::move(tile)); continue;
     }
     apxinf_gemm_spec_t gs{};
-    gs.version=9; gs.a_dtype=gs.b_dtype=gs.output_dtype=APXINF_DTYPE_BF16;
+    gs.version=10; gs.a_dtype=gs.b_dtype=gs.output_dtype=APXINF_DTYPE_BF16;
     gs.accumulation_dtype=APXINF_DTYPE_F32; gs.b_is_immutable=1;
     gs.a_alignment=gs.output_alignment=256; gs.b_alignment=2;
     gs.m=tile->rows; gs.n=n; gs.k=e.k; gs.alpha_is_unit=gs.output_scale_is_unit=1;
@@ -274,6 +276,14 @@ extern "C" apxinf_status_t apxinf_conv3d_prepare(apxinf_runtime_t runtime,
     require(policy->version==1 && policy->online_tune<=1 && policy->allow_fallback<=1,
         "invalid Conv3d policy");
     auto e=select_execution(runtime,*spec,*policy,*bindings);
+    // Report selection during preparation only, never from captured enqueue.
+    static const bool report = std::getenv("APXINF_CONV3D_REPORT") != nullptr;
+    if (report) {
+      std::fprintf(stderr, "[apxinf-conv3d] rows=%lld channels=%lld | %s\n",
+                   static_cast<long long>(spec->geometry.rows),
+                   static_cast<long long>(spec->output_channels),
+                   e->summary.c_str());
+    }
     *execution=e.release();
   });
 }

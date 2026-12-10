@@ -54,6 +54,8 @@ typedef enum {
   APXINF_POINTWISE_ACTIVATION_LEAKY_RELU = 7,
   APXINF_POINTWISE_ACTIVATION_SIGMOID = 8,
   APXINF_POINTWISE_ACTIVATION_LEAKY_RELU_ONE_PERCENT = 9,
+  /* relu(x)^2, one FP32 square of the clamped value, rounded once. */
+  APXINF_POINTWISE_ACTIVATION_RELU_SQUARED = 10,
 } apxinf_pointwise_activation_t;
 
 /* Rounding applied to input + bias inside BIAS_ACTIVATION before the

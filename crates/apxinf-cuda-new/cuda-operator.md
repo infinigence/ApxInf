@@ -46,11 +46,19 @@ streaming one weight after another through a fixed address from a `PinnedRegion`
 so a fill must be ordered before its readers and not overwritten until they complete.
 The tensor retains its logical `[K,N]` shape and must not be read as canonical
 storage after upload. Channel scales retain their original output-channel order.
+- `BlockScaledWeight`: BF16 A `[M,K]`, output-major E2M1 B `[N,K/2]`, row-major E4M3 block scales `[N,K/16]`, device F32 global scale `[1]`, BF16 output. No activation quantization. The global scale multiplies the complete FP32 dot, followed by `alpha` and division by `output_scale`, then one BF16 rounding. The current zero-workspace SIMT candidate supports SM101/SM110, positive M, N multiples of 128 and K multiples of 64. All pointers and scale storage are retained by the ordinary GEMM Execution/session/Graph lifecycle.
 - `Nvfp4`: A/B are both packed FP4 (`DType::E2M1Pair`, two E2M1 values per byte, low nibble first) with one unsigned-E4M3 scale per `block_size` elements along K. Output is BF16, `K` is a multiple of `block_size`, and the mode applies only to `gemm`.
 
-`Nvfp4` is the one contract whose operand storage is not the canonical `A=[M,K]`, `B=[K,N]`: both operands are K-packed, so `A` is stored `[M, K/2]` and `B` is stored `[N, K/2]`. That is the orientation a ModelOpt checkpoint already uses and the one the block-scaled kernel consumes, so requiring the usual layout would force a transpose that buys nothing. Any per-tensor scale a checkpoint carries alongside the block scales (ModelOpt's `weight_scale_2` and `input_scale`) multiplies the whole projection and therefore belongs in `alpha`, which also keeps it out of the tuning key.
+`Nvfp4` uses operand storage different from the canonical `A=[M,K]`, `B=[K,N]`: both operands are K-packed, so `A` is stored `[M, K/2]` and `B` is stored `[N, K/2]`. That is the orientation a ModelOpt checkpoint already uses and the one the block-scaled kernel consumes, so requiring the usual layout would force a transpose that buys nothing. Any per-tensor scale a checkpoint carries alongside the block scales (ModelOpt's `weight_scale_2` and `input_scale`) multiplies the whole projection and therefore belongs in `alpha`, which also keeps it out of the tuning key.
 
-Block-scale tensors must be in the layout the candidate reads, which is **not** a plain `[rows, K/block_size]` array. Build them once with `ops::pack_block_scales` into a buffer sized by `ops::block_scale_buffer_bytes`; the layout depends only on `block_size`, so the result stays valid when the autotuner selects a different configuration.
+`GemmArgs::weight_only_block_quantized(a, weight, block_scales, global_scale, out)`
+constructs the `BlockScaledWeight` description; the public execution call remains
+`ops::gemm(ctx, args)`. It accepts checkpoint-order weights and scales, without
+caller-side tile packing. The provider selects private row tiles and decodes
+weight blocks as they are read. A recipe miss with fallback allowed uses this
+format-specific baseline, without persisting it as a tuned winner.
+
+For `Nvfp4` (both operands quantized), block-scale tensors must be in the layout the candidate reads, which is **not** a plain `[rows, K/block_size]` array. Build them once with `ops::pack_block_scales` into a buffer sized by `ops::block_scale_buffer_bytes`; the layout depends only on `block_size`, so the result stays valid when the autotuner selects a different configuration.
 
 Quantization occurs before the API call; the current L3 contract does not include dynamic quantization. At least one registered candidate must still support the concrete spec.
 
@@ -60,7 +68,7 @@ Quantization occurs before the API call; the current L3 contract does not includ
 | Item | Contract |
 | --- | --- |
 | Rust API | `ops::gemm(ctx, GemmArgs)` |
-| Inputs | `A=[M,K]`, logical `B=[K,N]`; `GemmWeightLayout` records canonical `[K,N]`, checkpoint `[N,K]`, or the semantic-specific gate/up-pair encoding; supports `None`, `Fp8UnitScale`, `Fp8`, `W8A8`, and `Nvfp4` (whose operands are stored `A=[M,K/2]`, `B=[N,K/2]`) |
+| Inputs | `A=[M,K]`, logical `B=[K,N]`; `GemmWeightLayout` records canonical `[K,N]`, checkpoint `[N,K]`, or the semantic-specific gate/up-pair encoding; supports `None`, `Fp8UnitScale`, `Fp8`, `W8A8`, `BlockScaledWeight`, and `Nvfp4` (whose operands are stored `A=[M,K/2]`, `B=[N,K/2]`) |
 | Output | `Y=[M,N]` |
 | Mathematical semantic | `Y = alpha * projection(A,B) / output_scale` |
 | Constraints | W8A8 and NVFP4 output must be BF16; `WeightVersion` may declare immutable weights and allow prepare to cache an internal prepacked copy; `RepackedWeight` commits a model-owned layout in place and reuses it across executions; packing temporaries belong to preparation, never Execution |
@@ -169,6 +177,62 @@ private, is made per prepared execution, and never changes the result.
 | Constraints | `dilation` is 1 and `0<=output_padding<stride`; every other constraint is that of `conv1d` |
 | Numerical policy | the same `Conv1dAccumulation` choice, except that `direct_channel_last` has no ordered-accumulation path and is rejected together with `OrderedF32` |
 | Reference test | `conv_transpose1d_matches_reference` |
+
+## Fixed routed MoE baseline
+
+These fixed stream enqueues have one implementation, no recipes, no persistent
+workspace, and are captured by the caller's phase. Imported from ApxInf Final
+`96c62086b4c12fa5ba6a477dbc7d9afab59e1fcf`, with stricter alias/range checks
+and padding-ID bounds protection. They do not select a model or hardware provider.
+
+<!-- l3-operator:RoutedMoeRoute -->
+### `routed_moe_route`
+
+Softmax plus deterministic descending top-k (ties choose the lower expert ID),
+optional selected-probability renormalization, then expert-major dispatch sorted
+by `(expert, token, slot)`. Inputs are finite F32/F16/BF16 `[M,E]`; `1 <= E <= 256`,
+`1 <= K <= min(E,8)`. IDs, inverse indices and offsets are I32, weights F32.
+All caller-owned outputs must be disjoint from inputs and each other.
+
+<!-- l3-operator:RoutedMoeRouteTopk -->
+### `routed_moe_route_topk`
+
+The same routing semantic without expert-major dispatch. Nonfinite device logits
+are outside the mathematical domain but cannot select padding IDs or access
+outside storage. No device-to-host validation or synchronization occurs.
+
+<!-- l3-operator:RoutedMoeNvfp4Experts -->
+### `routed_moe_quantized_experts`
+
+W4A16 correctness baseline: BF16 `[M,H]` activations, checkpoint-native low-nibble
+first E2M1 weights `[E,I,H/2]` / `[E,H,I/2]`, unsigned E4M3 row-major scales per
+16 K elements, and F32 per-expert global weight scales. H and I are positive
+multiples of 16. Produces BF16 expert-major `[routes,H]` and shared `[M,H]` outputs
+with caller-owned BF16 intermediate buffers. Gate/up projections round to BF16,
+then SwiGLU rounds to BF16 before the down projection. This is **not** the fused
+W4A4 Edge path: activations are not FP4-quantized. IDs must come from the route
+operation; out-of-range IDs cannot index weights/input. No AOT artifacts required.
+
+<!-- l3-operator:RoutedMoeCombine -->
+### `routed_moe_combine`
+
+Weighted expert outputs are summed in expert-major order, then
+`sigmoid(shared_gate) * shared_output` is added in FP32 and rounded once to the
+F32/F16/BF16 output. Inverse IDs come from routing; invalid IDs produce nonfinite
+output rather than an out-of-bounds access. Outputs cannot alias any input.
+
+<!-- l3-operator:RoutedMoeAddShared -->
+### `routed_moe_add_shared`
+
+Add an already combined routed contribution to the sigmoid-gated shared expert
+with the same numerical/storage rules. This does not route or run experts.
+
+Validation: `tests/routed_moe_reference.rs` hand-computed CPU contracts;
+`tests/routed_moe.rs` reference routing/combination, graph replay, read-only and
+rejection boundaries; `tests/routed_moe_nvfp4.rs` independent E2M1/E4M3 decode
+oracle at E256/top8/M1/H2048/I512, W4A16 expert/shared/combine and graph replay.
+GPU tests print geometry and maximum absolute errors. All native dimensions and
+route counts fit signed 32-bit indexing; buffer spans are bounds/alias checked.
 
 ## Shared Attention Contract
 
@@ -550,6 +614,46 @@ retain the input, index map, output and execution; enqueue has no allocation,
 host transfer or tuning. Noncontiguous selection and graph lifetime are tested
 in `tests/mixed_precision_ops.rs`.
 
+## FP32 one-dimensional convolution family
+
+`ops::vocoder_conv1d`, `ops::conv_transpose1d` and `ops::snake_beta` (`ops::conv1d::vocoder`) are the waveform-decoder operators of a
+BigVGAN-style vocoder, separate from the channel-last `conv1d`/`conv-transpose1d` operator above. All tensors are
+contiguous FP32 `[batch, channels, time]` on the context's device; accumulation is FP32 in input-channel-then-tap order with exact FP32
+arithmetic (no TF32, no fast math), so a strict-FP32 reference agrees up to summation order. They are direct kernels, not GEMM lowerings, and
+none uses a recipe, tuning or workspace. All three are enqueued on the context stream, allocate nothing and are graph-safe given stable
+bindings. Output storage must not overlap an input, except that `snake_beta` may write its input in place.
+
+Every geometry field (lengths, kernel, stride, dilation, padding, crop, groups) must fit a positive `i32`; a larger value is rejected
+before enqueue. The kernels form every derived index — `padded = in_len + 2 * pad_left`, `t * stride + k * dilation`, `j + crop_left` —
+in 64-bit arithmetic, so the entire admitted range is served exactly. Nothing wraps: a 32-bit `2 * pad_left` would compare every tap
+against a negative padded length and return `bias` alone, a silent wrong answer rather than an error.
+
+<!-- l3-operator:Conv1d -->
+### Conv1d
+
+`VocoderConv1dArgs { input, weight, bias, out, stride, dilation, padding, depthwise }`. `weight` is `[out_channels, in_channels, kernel]`, or
+`[channels, 1, kernel]` with `depthwise` (one filter per channel, `in_channels == out_channels`). The result is
+`out[b, co, t] = bias[co] + sum_{ci, k} weight[co, ci, k] * x[b, ci, t * stride + k * dilation - before]`. `Conv1dPadding::Zeros { before }`
+reads zero outside the input; `Replicate { before }` reads the first or last column (`F.pad(mode="replicate")` followed by a valid
+convolution). The output length is the caller's `out.shape[2]`; the operator performs no padding arithmetic of its own beyond `before`, so
+"same", causal and anti-aliasing filters are all expressed by the caller's `before` and `out_len`.
+
+<!-- l3-operator:ConvTranspose1d -->
+### ConvTranspose1d
+
+`ConvTranspose1dArgs { input, weight, bias, out, stride, replicate_pad, crop_left, groups, scale }`. The input is first padded with
+`replicate_pad` copies of its first and last columns on both sides, the transposed convolution
+`full[co, tf] = sum_{ci, k, p: p * stride + k = tf} x_padded[ci, p] * weight[ci, co, k]` is formed (`weight` is
+`[in_channels, out_channels / groups, kernel]`, the `F.conv_transpose1d` layout, `groups` is 1 or depthwise), and
+`out[co, j] = scale * full[co, j + crop_left] + bias[co]`. This covers a plain transposed convolution (`replicate_pad = 0`, `scale = 1`) and
+the anti-aliased upsampler (`replicate_pad`, crop and `scale = ratio`) with one entry point.
+
+<!-- l3-operator:SnakeBeta -->
+### SnakeBeta
+
+`SnakeBetaArgs { input, alpha, beta, out }`: `out = x + sin(alpha[c] * x)^2 / (beta[c] + 1e-9)` per channel, with `alpha` and `beta` the
+already exponentiated `[channels]` parameters (the checkpoint stores them in log scale). `out` may be `input`.
+
 ## Precomputed RMSNorm + rotary embedding
 
 `ops::rope::rms_norm_apply_precomputed(ctx, input, weight, table, epsilon, output)`
@@ -652,6 +756,24 @@ CUTLASS epilogue configurations for 1764×8192×2048; other valid shapes and
 insufficiently aligned bindings use the baseline. Prepared executions retain
 bindings, including mutable weights, across capture; enqueue allocates nothing.
 
+<!-- l3-operator:gemm_relu2 -->
+### BF16 staged squared-ReLU GEMM
+
+`gemm_relu_squared(ctx, GemmArgs)` computes `bf16(relu(bf16(A @ B))^2)` with
+FP32 accumulation. The accumulator is rounded to BF16 before the activation,
+matching the projection boundary of a separate `relu^2` pass. BF16 A `[M,K]`,
+KN weights `[K,N]`, and BF16 output `[M,N]`; no bias, quantization or nonunit
+scales. Existing GEMM device, storage, overflow and non-overlap validation
+applies. cuBLAS plus a staged activation is the baseline. Thor SM110 has fifteen
+prepared CUTLASS epilogue configurations for 1971×9216×2048, including explicit
+tile shapes and tile-scheduler swizzle/raster policies. Only the production
+in-graph winner (256×192×64, 2 SM, cluster 2×1) is enumerated: eager-only sweep
+winners regress once the operator is captured in the policy Graph, so the
+candidate list stays pinned to that configuration. Other valid shapes and
+insufficiently
+aligned bindings use the baseline. Prepared executions retain bindings,
+including mutable weights, across capture; enqueue allocates nothing.
+
 ### Grouped gated residual followed by adaptive LayerNorm
 
 `fused_add_norm` combines `NormKind::Layer`, `ResidualGate::GroupedStyle` and
@@ -729,3 +851,13 @@ Other legal sizes and alignments use the staged pointwise update followed by the
 existing channel normalization kernel. No scratch allocation or persistent
 state is required. CUDA Graph callers retain all bound storage through replay.
 The Norm Spec version is 10; its layout and the GEMM recipe contract are unchanged.
+
+<!-- l3-operator:RgbPatch2x2 -->
+### RgbPatch2x2
+
+`ops::rgb_patch2x2` converts NHWC RGB bytes to BF16 `[T,H/2,W/2,12]`
+patches for even rectangular image dimensions. Each output cell orders its
+channels as `(color, patch-x, patch-y)` and preserves FP32 division by 127.5,
+FP32 subtraction of one, and a single final BF16 rounding. Input/output storage
+must be on the context device and cannot overlap. The deterministic CUDA
+launch needs no workspace or tuning and retains storage during Graph capture.

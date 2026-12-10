@@ -65,7 +65,14 @@ pub use ops::{F64RecurrenceState, PreparedRecurrence, RecurrenceCoefficients};
 
 pub use ops::PreparedIndexedMean;
 
+pub use ops::{
+    conv_transpose1d, snake_beta, vocoder_conv1d, Conv1dPadding, ConvTranspose1dArgs,
+    SnakeBetaArgs, VocoderConv1dArgs,
+};
+
 pub use ops::rms_norm_apply_precomputed;
 
 /// BF16 staged exact-erf GELU GEMM.
 pub use ops::gemm_gelu_exact;
+
+pub use ops::moe::{routed_moe_route,routed_moe_route_topk,routed_moe_combine,routed_moe_add_shared,routed_moe_quantized_experts,Nvfp4ExpertProjection,RoutedMoeRouteArgs,RoutedMoeRouteTopkArgs,RoutedMoeCombineArgs,RoutedMoeAddSharedArgs,RoutedMoeNvfp4ExpertsArgs,RoutedMoeConfig,RoutePlan,RoutedMoeSemantic,SharedExpertOutput};
