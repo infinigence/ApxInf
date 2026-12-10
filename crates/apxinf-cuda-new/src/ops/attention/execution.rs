@@ -48,6 +48,22 @@ impl ExecutionKey {
             deterministic: normalized.policy.deterministic,
         }
     }
+
+    /// True when this key and `other` describe the same native execution and
+    /// can only differ in the pooled operand addresses (`query`, `key`,
+    /// `value`, `offsets`, `decode_meta`, `output`). Used by relaxed-session
+    /// eviction: the older entry is bound to pooled addresses that will not
+    /// recur, so it can never hit again.
+    fn same_execution_shape(&self, other: &Self) -> bool {
+        self.spec == other.spec
+            && self.device == other.device
+            && self.stream == other.stream
+            && self.scale == other.scale
+            && self.output_scale == other.output_scale
+            && self.workspace_limit == other.workspace_limit
+            && self.graph_safe == other.graph_safe
+            && self.deterministic == other.deterministic
+    }
 }
 
 pub(crate) struct Execution {
@@ -70,8 +86,22 @@ impl Drop for Execution {
 pub(crate) fn prepare(ctx: &CudaContext, normalized: Normalized) -> Result<Rc<Execution>> {
     let key = ExecutionKey::new(ctx, &normalized);
     if let Some(execution) = crate::workspace::lookup_execution(&key) {
+        crate::ops::pipeline_stats::record_attention_hit();
         crate::workspace::use_execution(&execution)?;
         return Ok(execution);
+    }
+    crate::ops::pipeline_stats::record_attention_miss();
+    // Relaxed sessions: the pooled operand addresses in this key will not
+    // recur on later traversals, so any cached entry with the same execution
+    // shape is permanently stale — it can never hit again while it pins a
+    // native workspace. Evict it now instead of letting one accumulate per
+    // traversal.
+    if crate::workspace::is_relaxed_session_active() {
+        let _ = crate::workspace::with_execution_cache::<ExecutionKey, Execution, ()>(|map| {
+            let retained = map.len();
+            map.retain(|k, _| !(k.same_execution_shape(&key) && *k != key));
+            crate::ops::pipeline_stats::record_attention_evicted((retained - map.len()) as u64);
+        });
     }
     if !crate::workspace::may_prepare_native_resources() {
         return Err(Error::Other(
@@ -111,11 +141,19 @@ pub(crate) fn prepare(ctx: &CudaContext, normalized: Normalized) -> Result<Rc<Ex
             "native Attention prepare returned a null execution".into(),
         ));
     }
-    let retained_storage = normalized
-        .storage
-        .iter()
-        .map(CudaBuffer::retained_for_execution)
-        .collect();
+    // Relaxed sessions: do not retain operand storage on the cached
+    // execution (see gemm_execution.rs for the full rationale — key hits
+    // imply identical buffers at identical addresses; retention would pin
+    // pool blocks and starve the cache). Strict/capture sessions keep it.
+    let retained_storage = if crate::workspace::is_relaxed_session_active() {
+        Vec::new()
+    } else {
+        normalized
+            .storage
+            .iter()
+            .map(CudaBuffer::retained_for_execution)
+            .collect()
+    };
     #[cfg(test)]
     let summary = unsafe { CStr::from_ptr(abi::apxinf_attention_summary(raw)) }
         .to_string_lossy()

@@ -369,10 +369,13 @@ fn normalize_packed_qkv(
     }
     let (batch, tokens, heads, head_dim) = (shape[0], shape[1], shape[3], shape[4]);
     let out_shape = [batch, tokens, heads, head_dim];
+    let packed_elements = heads.checked_mul(head_dim);
     if batch == 0
-        || tokens != 256
-        || heads != 16
-        || head_dim != 72
+        || tokens == 0
+        || tokens > 4096
+        || head_dim < 8
+        || head_dim > 256
+        || packed_elements.map_or(true, |value| value > 8192)
         || args.out.shape().dims() != out_shape
         || args.out.dtype() != qkv_tensor.dtype()
         || qkv_tensor.dtype() != DType::F16

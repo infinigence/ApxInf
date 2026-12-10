@@ -5,7 +5,7 @@
 
 use apxinf_core::Result;
 
-use crate::{capture, CapturedGraph, CudaContext, ExecutionSession};
+use crate::{capture, CapturedGraph, CudaContext, ExecutionSession, WhileGraph};
 
 /// A prepared model phase with one captured graph.
 ///
@@ -58,6 +58,77 @@ impl PreparedPhase {
             session,
             prepared_workspace_used,
         })
+    }
+
+    /// Prepare and capture a phase that lives inside a WHILE conditional body.
+    ///
+    /// Both traversals hold a device-meta guard, so the operators publish no
+    /// runtime position/length metadata from host staging:
+    /// the captured body carries only device reads, and the loop advances them
+    /// in a device step of its own. `operation` runs eagerly with `None` to
+    /// select native executions (a device step cannot run outside the graph),
+    /// then again inside the capture with the conditional handle it must set.
+    pub fn prepare_and_capture_while(
+        ctx: &CudaContext,
+        session: ExecutionSession,
+        while_graph: WhileGraph,
+        mut operation: impl FnMut(Option<u64>) -> Result<()>,
+    ) -> Result<Self> {
+        {
+            let _device_meta = crate::graph::enter_device_meta();
+            crate::ops::prepare_with_session(&session, || operation(None))?;
+        }
+        // Read before capture: `with_session` below resets the offset.
+        let prepared_workspace_used = session.workspace().used();
+        ctx.synchronize().map_err(apxinf_core::Error::Cuda)?;
+        let handle = while_graph.handle();
+        let graph = crate::ops::with_session(&session, || {
+            let _device_meta = crate::graph::enter_device_meta();
+            while_graph.capture(ctx, || operation(Some(handle)))
+        })?;
+        Ok(Self {
+            graph,
+            session,
+            prepared_workspace_used,
+        })
+    }
+
+    /// Prepare and capture a straight-line phase whose loop-carried decode
+    /// state is published from the device, like a WHILE body but without a
+    /// conditional node: `operation` runs the whole block eagerly to select the
+    /// native executions, then again inside the capture.
+    pub fn prepare_and_capture_device_meta(
+        ctx: &CudaContext,
+        session: ExecutionSession,
+        mut operation: impl FnMut() -> Result<()>,
+    ) -> Result<Self> {
+        {
+            let _device_meta = crate::graph::enter_device_meta();
+            crate::ops::prepare_with_session(&session, &mut operation)?;
+        }
+        // Read before capture: `with_session` below resets the offset.
+        let prepared_workspace_used = session.workspace().used();
+        ctx.synchronize().map_err(apxinf_core::Error::Cuda)?;
+        let graph = crate::ops::with_session(&session, || {
+            let _device_meta = crate::graph::enter_device_meta();
+            capture(ctx, operation)
+        })?;
+        Ok(Self {
+            graph,
+            session,
+            prepared_workspace_used,
+        })
+    }
+
+    /// The captured graph itself, for structural audits.
+    pub fn graph(&self) -> *mut std::ffi::c_void {
+        self.graph.graph()
+    }
+
+    /// Conditional body graph this phase captured into, if it was captured as
+    /// a WHILE body (see [`Self::prepare_and_capture_while`]).
+    pub fn body_graph(&self) -> Option<*mut std::ffi::c_void> {
+        self.graph.body_graph()
     }
 
     /// Replay the prepared phase on its original stream.

@@ -24,6 +24,12 @@ const PROVIDER_SCRATCH_GRANULARITY: usize = 1 << 20;
 /// tolerated; variable-length runners should leave retirement disabled.
 pub(crate) const STALE_GENERATIONS: u64 = 2;
 
+/// Upper bound on a relaxed session's typed execution caches. Relaxed sessions
+/// see a fresh key per decode step for specs that encode dynamic lengths, so
+/// the cache is cleared wholesale once it grows past this size instead of
+/// accumulating native plans and workspaces without bound.
+const RELAXED_CACHE_MAX_ENTRIES: usize = 4096;
+
 #[derive(Default)]
 struct WorkspaceState {
     generation: u64,
@@ -256,6 +262,10 @@ struct ExecutionSessionInner {
     sequence_cursor: Cell<usize>,
     /// Opt-in: pin arena blocks during `prepare` the way capture does.
     pin_prepared_buffers: bool,
+    /// Relaxed (eager, dynamic-shape) session: the arena is unused, outputs
+    /// allocate through the pooled path, and cache lookups skip sequence
+    /// bookkeeping. Capture is rejected on a relaxed session.
+    relaxed: bool,
 }
 
 impl ExecutionSessionInner {
@@ -289,6 +299,9 @@ impl ExecutionSessionInner {
             .as_any_mut()
             .downcast_mut::<TypedExecutionCache<K, V>>()
             .expect("execution cache type identity collision");
+        if self.relaxed && cache.0.len() >= RELAXED_CACHE_MAX_ENTRIES {
+            cache.0.clear();
+        }
         cache
             .0
             .insert(key, (value, Cell::new(self.generation.get())));
@@ -311,6 +324,26 @@ impl ExecutionSession {
 
     pub fn with_capacity(capacity_bytes: usize, device: usize) -> Result<Self> {
         GraphWorkspace::new(capacity_bytes, device).map(Self::new)
+    }
+
+    /// Relaxed eager session for dynamic-shape inference (e.g. an
+    /// autoregressive decode loop whose attention length grows every step).
+    /// The workspace arena is unused in this mode: outputs allocate through
+    /// the pooled path, so the capacity only needs to cover bookkeeping.
+    pub fn dynamic(device: usize) -> Result<Self> {
+        GraphWorkspace::new(1 << 16, device).map(|workspace| Self {
+            inner: Rc::new(ExecutionSessionInner {
+                workspace: Rc::new(workspace),
+                scratch: ProviderWorkspace::default(),
+                caches: RefCell::new(HashMap::new()),
+                generation: Cell::new(0),
+                retire_stale_bindings: false,
+                prepared_sequence: RefCell::new(Vec::new()),
+                sequence_cursor: Cell::new(0),
+                pin_prepared_buffers: false,
+                relaxed: true,
+            }),
+        })
     }
 
     /// Like [`Self::new`], but preparation pins arena blocks for the length of
@@ -352,6 +385,7 @@ impl ExecutionSession {
                 prepared_sequence: RefCell::new(Vec::new()),
                 sequence_cursor: Cell::new(0),
                 pin_prepared_buffers,
+                relaxed: false,
             }),
         }
     }
@@ -521,15 +555,72 @@ pub(crate) fn with_session<T>(
     with_session_phase(session, false, operation)
 }
 
-/// Native resources may be created only outside capture. A non-preparation
-/// traversal with an active session must hit the execution cache.
+/// Native resources may be created only outside capture. Strict sessions
+/// additionally require them to be created during the preparation traversal;
+/// relaxed sessions allow dynamic shapes to prepare mid-traversal.
 pub(crate) fn may_prepare_native_resources() -> bool {
-    !is_capturing()
-        && (PREPARING.with(Cell::get) || ACTIVE_SESSION.with(|active| active.get().is_null()))
+    if is_capturing() {
+        return false;
+    }
+    if PREPARING.with(Cell::get) {
+        return true;
+    }
+    ACTIVE_SESSION.with(|active| {
+        let inner = active.get();
+        inner.is_null() || unsafe { &*inner }.relaxed
+    })
 }
 
 pub(crate) fn has_active_session() -> bool {
     ACTIVE_SESSION.with(|active| !active.get().is_null())
+}
+
+/// True while a relaxed (eager, dynamic-shape) session traversal is active.
+/// Operators use this to drop operand retention from cached executions: a
+/// relaxed cache entry is keyed on exact binding addresses, so a later hit
+/// implies the same buffers at the same addresses, and pinning them would
+/// only starve the allocator pool (addresses could never recur).
+pub(crate) fn is_relaxed_session_active() -> bool {
+    ACTIVE_SESSION.with(|active| {
+        let inner = active.get();
+        !inner.is_null() && unsafe { &*inner }.relaxed
+    })
+}
+
+pub(crate) fn is_preparing_session() -> bool {
+    PREPARING.with(Cell::get)
+}
+
+/// Relaxed-session eviction hook: hand the owning operator module mutable
+/// access to its typed execution cache so it can drop stale entries whose
+/// key matches on every non-address field but differs on binding addresses.
+/// Pooled operand addresses do not recur across traversals, so such entries
+/// can never hit again while each of them pins a native workspace; evicting
+/// them on the next same-shape miss bounds the session's native memory at one
+/// execution per shape instead of one per traversal. Dropping an execution
+/// synchronizes and destroys the native plan, which is safe at any traversal
+/// point (see `store`).
+pub(crate) fn with_execution_cache<K, V, R>(
+    f: impl FnOnce(&mut HashMap<K, (Rc<V>, Cell<u64>)>) -> R,
+) -> Option<R>
+where
+    K: Eq + Hash + 'static,
+    V: Any,
+{
+    ACTIVE_SESSION.with(|active| {
+        let inner = active.get();
+        if inner.is_null() {
+            return None;
+        }
+        let inner = unsafe { &*inner };
+        let mut caches = inner.caches.borrow_mut();
+        let cache = caches.get_mut(&TypeId::of::<(K, V)>())?;
+        let map = cache
+            .as_any_mut()
+            .downcast_mut::<TypedExecutionCache<K, V>>()
+            .expect("execution cache type identity collision");
+        Some(f(&mut map.0))
+    })
 }
 
 pub(crate) fn begin_capture_retention(device: usize, stream: usize) {
@@ -602,6 +693,13 @@ pub(crate) fn use_execution<T: Any>(resource: &Rc<T>) -> Result<()> {
             inner.prepared_sequence.borrow_mut().push(identity);
             return Ok(());
         }
+        if inner.relaxed {
+            // Dynamic-shape eager mode: new shapes prepare mid-traversal, so
+            // the prepared sequence cannot describe the traversal. Skip the
+            // bookkeeping entirely (capture is rejected on relaxed sessions
+            // before it starts).
+            return Ok(());
+        }
         let cursor = inner.sequence_cursor.get();
         let sequence = inner.prepared_sequence.borrow();
         if sequence.get(cursor).copied() != Some(identity) {
@@ -665,7 +763,7 @@ pub(crate) fn retain_buffer(buffer: &CudaBuffer) {
 pub(crate) fn output_buffer(ctx: &crate::CudaContext, bytes: usize) -> Result<CudaBuffer> {
     ACTIVE_SESSION.with(|active| {
         let inner = active.get();
-        if inner.is_null() {
+        if inner.is_null() || unsafe { &*inner }.relaxed {
             // The runtime stream is deliberately non-blocking, so a memset on
             // the legacy default stream is not ordered before the operator
             // that consumes this output. Keep initialization on the same
@@ -687,7 +785,7 @@ pub(crate) fn output_buffer_uninitialized(
 ) -> Result<CudaBuffer> {
     ACTIVE_SESSION.with(|active| {
         let inner = active.get();
-        if inner.is_null() {
+        if inner.is_null() || unsafe { &*inner }.relaxed {
             CudaBuffer::alloc(bytes, ctx.device_id()).map_err(Error::Cuda)
         } else {
             unsafe { &*inner }
@@ -702,7 +800,7 @@ pub(crate) fn output_buffer_uninitialized(
 pub(crate) fn output_buffer_zeroed(ctx: &crate::CudaContext, bytes: usize) -> Result<CudaBuffer> {
     ACTIVE_SESSION.with(|active| {
         let inner = active.get();
-        if inner.is_null() {
+        if inner.is_null() || unsafe { &*inner }.relaxed {
             CudaBuffer::alloc_zeros_async(bytes, ctx.device_id(), ctx.stream()).map_err(Error::Cuda)
         } else {
             let buffer = unsafe { &*inner }
@@ -732,7 +830,7 @@ pub(crate) fn output_buffer_tail_zeroed(
         .ok_or_else(|| Error::Other("scratch used bytes exceed group extent".into()))?;
     ACTIVE_SESSION.with(|active| {
         let inner = active.get();
-        let buffer = if inner.is_null() {
+        let buffer = if inner.is_null() || unsafe { &*inner }.relaxed {
             // A fresh driver allocation still has to establish the tail, but
             // it is not a reused arena, so the payload rows need no clearing.
             CudaBuffer::alloc(bytes, ctx.device_id()).map_err(Error::Cuda)?

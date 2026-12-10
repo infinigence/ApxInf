@@ -47,9 +47,11 @@ from .impls import (
     Pi0FastPolicy,
     GptSovitsPolicy,
     Gr00tPolicy,
+    Qwen3AsrPolicy,
     QwenDrivePolicy,
     SmolVlaPolicy,
     WallossPolicy,
+    WhisperPolicy,
     XvlaPolicy,
 )
 
@@ -72,8 +74,10 @@ __all__ = [
     "Pi05Policy",
     "Pi0FastPolicy",
     "Gr00tPolicy",
+    "Qwen3AsrPolicy",
     "QwenDrivePolicy",
     "SmolVlaPolicy",
     "WallossPolicy",
+    "WhisperPolicy",
     "XvlaPolicy",
 ]

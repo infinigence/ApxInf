@@ -198,9 +198,8 @@ bool supports_fa2_packed_qkv(const Spec& spec) {
   return spec.semantic == APXINF_ATTENTION_SEMANTIC_DENSE &&
          spec.qkv_layout == APXINF_ATTENTION_QKV_LAYOUT_PACKED_TOKEN &&
          spec.dtype == APXINF_DTYPE_F16 &&
-         spec.output_dtype == APXINF_DTYPE_F16 && spec.query_tokens == 256 &&
-         spec.query_heads == 16 && spec.kv_heads == 16 &&
-         spec.head_dim == 72 &&
+         spec.output_dtype == APXINF_DTYPE_F16 &&
+         spec.query_heads == spec.kv_heads && fa2_head_dim_supported(spec) &&
          spec.numerics == APXINF_ATTENTION_NUMERICS_FLEXIBLE;
 }
 
@@ -355,7 +354,7 @@ const ImplementationRegistry& registry(uint32_t semantic) {
 #endif
 #if defined(APXINF_ATTENTION_FA2)
       {kProviderFa2, 4, 1, "flash-attention-2-packed-qkv",
-       apxinf::gemm::kDeviceFeatureCutlassSm100, true, true, true,
+       apxinf::gemm::kDeviceFeatureFa2, true, true, true,
        supports_fa2_packed_qkv, fa2_alignment, fa2_resource_requirements,
        one_configuration, prepare_fa2, launch_fa2, destroy_fa2},
 #if defined(APXINF_ATTENTION_FA2_E4M3)
