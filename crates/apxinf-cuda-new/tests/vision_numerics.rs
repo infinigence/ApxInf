@@ -193,43 +193,75 @@ fn staged_exp2_gelu_matches_pinned_bf16_cpu_values() {
 
 #[test]
 fn staged_axial_rope_matches_independent_rotation_and_preserves_values() {
-    let ctx=CudaContext::new(0).unwrap();
-    let values:Vec<f32>=(0..4*3*72).map(|i|((i*13%127) as f32-63.)/64.).collect();
-    let qkv=device(&ctx,vec![4,216],&values);
-    let positions_host=[[0i32,0],[1,0],[0,1],[4,7]];
-    let positions=transfers::to_cuda(&Tensor::from_i32(vec![4,2],&positions_host.into_iter().flatten().collect::<Vec<_>>()).unwrap(),0).unwrap();
-    let q=device(&ctx,vec![4,1,72],&vec![0.;4*72]);
+    let ctx = CudaContext::new(0).unwrap();
+    let values: Vec<f32> = (0..4 * 3 * 72)
+        .map(|i| ((i * 13 % 127) as f32 - 63.) / 64.)
+        .collect();
+    let qkv = device(&ctx, vec![4, 216], &values);
+    let positions_host = [[0i32, 0], [1, 0], [0, 1], [4, 7]];
+    let positions = transfers::to_cuda(
+        &Tensor::from_i32(
+            vec![4, 2],
+            &positions_host.into_iter().flatten().collect::<Vec<_>>(),
+        )
+        .unwrap(),
+        0,
+    )
+    .unwrap();
+    let q = device(&ctx, vec![4, 1, 72], &vec![0.; 4 * 72]);
     // Keep distinct output allocations; exact aliases between Q/K/V are invalid.
-    let k=device(&ctx,vec![4,1,72],&vec![0.;4*72]);
-    let v=device(&ctx,vec![4,1,72],&vec![0.;4*72]);
-    let run=|| {
-        let (mut qo,mut ko,mut vo)=(q.clone(),k.clone(),v.clone());
-        ops::split_qkv_axial_rope(&ctx,ops::AxialRopeArgs {
-            qkv:&qkv,bias:None,positions:&positions,query:&mut qo,key:&mut ko,value:&mut vo,
-            theta:10_000.,numerics:ops::AxialRopeNumerics::StagedFp32,
-        })
+    let k = device(&ctx, vec![4, 1, 72], &vec![0.; 4 * 72]);
+    let v = device(&ctx, vec![4, 1, 72], &vec![0.; 4 * 72]);
+    let run = || {
+        let (mut qo, mut ko, mut vo) = (q.clone(), k.clone(), v.clone());
+        ops::split_qkv_axial_rope(
+            &ctx,
+            ops::AxialRopeArgs {
+                qkv: &qkv,
+                bias: None,
+                positions: &positions,
+                query: &mut qo,
+                key: &mut ko,
+                value: &mut vo,
+                theta: 10_000.,
+                numerics: ops::AxialRopeNumerics::StagedFp32,
+            },
+        )
     };
-    let phase=PreparedPhase::prepare_and_capture(&ctx,ExecutionSession::with_capacity(1<<20,0).unwrap(),run).unwrap();
-    phase.replay().unwrap();ctx.synchronize().unwrap();
-    let outputs=[read(&q),read(&k),read(&v)];
+    let phase = PreparedPhase::prepare_and_capture(
+        &ctx,
+        ExecutionSession::with_capacity(1 << 20, 0).unwrap(),
+        run,
+    )
+    .unwrap();
+    phase.replay().unwrap();
+    ctx.synchronize().unwrap();
+    let outputs = [read(&q), read(&k), read(&v)];
     for token in 0..4 {
         for channel in 0..72 {
-            assert_eq!(outputs[2][token*72+channel],values[token*216+144+channel]);
+            assert_eq!(
+                outputs[2][token * 72 + channel],
+                values[token * 216 + 144 + channel]
+            );
         }
-        for (part,actual) in outputs[..2].iter().enumerate() {
+        for (part, actual) in outputs[..2].iter().enumerate() {
             for d in 0..36 {
-                let axis=d/18;let frequency=1.0f64/10_000.0f64.powf((d%18) as f64/18.);
-                let angle=positions_host[token][axis] as f64*frequency;
-                let x=values[token*216+part*72+d] as f64;
-                let y=values[token*216+part*72+d+36] as f64;
-                let expected=[x*angle.cos()-y*angle.sin(),y*angle.cos()+x*angle.sin()];
-                for (index,want) in [d,d+36].into_iter().zip(expected) {
+                let axis = d / 18;
+                let frequency = 1.0f64 / 10_000.0f64.powf((d % 18) as f64 / 18.);
+                let angle = positions_host[token][axis] as f64 * frequency;
+                let x = values[token * 216 + part * 72 + d] as f64;
+                let y = values[token * 216 + part * 72 + d + 36] as f64;
+                let expected = [
+                    x * angle.cos() - y * angle.sin(),
+                    y * angle.cos() + x * angle.sin(),
+                ];
+                for (index, want) in [d, d + 36].into_iter().zip(expected) {
                     // One BF16 rounding step at magnitude below2; this covers
                     // the independent f64-vs-staged-f32 trigonometric rounding.
-                    assert!((actual[token*72+index]-want as f32).abs()<=1./128.);
+                    assert!((actual[token * 72 + index] - want as f32).abs() <= 1. / 128.);
                 }
             }
         }
     }
-    assert_eq!(read(&qkv),values);
+    assert_eq!(read(&qkv), values);
 }
