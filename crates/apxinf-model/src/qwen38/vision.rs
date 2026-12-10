@@ -1,9 +1,8 @@
 //! Native BF16 Qwen3.5 vision tower and image-embedding injection.
 //!
-//! Scope is one image per request. Processor output enters as canonical
-//! `[patches, 1536]` F32/BF16 plus `grid_thw`, whose `t` must be 1. Several
-//! images, and a video's `t > 1`, both need Attention segmented per frame and
-//! are rejected rather than fused into one span; see `prepare`.
+//! Ordered still images enter as packed `[patches, 1536]` F32/BF16 plus
+//! `grid_thw` with `t = 1`. Each image runs the existing prepared dense FA2
+//! tower independently; merged features are concatenated in request order.
 //!
 //! All per-request tower computation remains on CUDA. One fused kernel
 //! interpolates the learned 48x48 position table, applies spatial-merge order,
@@ -117,20 +116,134 @@ pub(crate) fn upload_pixels(ctx: &CudaContext, pixels: &Tensor) -> Result<Tensor
     }
 }
 
-/// Run the complete vision tower over one image's patch stream. Attention is
-/// dense over all patches, which is what a single unsegmented image is.
-///
-/// `scratch` supplies stable per-shape buffers and `session` owns the prepared
-/// GEMM/Attention executions. The first call for a given scratch must pass
-/// `prepared = false` so the traversal may tune and create native resources;
-/// later calls on the same scratch replay them without allocating. Sessions do
-/// not nest, so this must not be called inside the language prefill session.
+/// One bounded execution profile for an ordered set of independent images.
+/// Sessions bind each image's stable scratch and preserve the native single
+/// image arithmetic, weight layout and 5120-wide output projection.
+pub(crate) struct VisionScratch {
+    grids: Vec<[u32; 3]>,
+    images: Vec<SingleVisionScratch>,
+    pixels: Tensor,
+    output: Option<Tensor>,
+}
+impl VisionScratch {
+    pub(crate) fn matches_grids(&self, grids: &[[u32; 3]]) -> bool {
+        self.grids == grids
+    }
+    pub(crate) fn new(ctx: &CudaContext, grids: &[[u32; 3]]) -> Result<Self> {
+        let offsets = image_offsets(grids)?;
+        let images = grids
+            .iter()
+            .map(|&[_, h, w]| SingleVisionScratch::new(ctx, h as usize * w as usize))
+            .collect::<Result<Vec<_>>>()?;
+        let output = if grids.len() > 1 {
+            Some(device_tensor(
+                ctx,
+                &[*offsets.last().unwrap() / 4, VISION_OUT_HIDDEN],
+                DType::BF16,
+            )?)
+        } else {
+            None
+        };
+        let pixels = device_tensor(ctx, &[*offsets.last().unwrap(), 1536], DType::BF16)?;
+        Ok(Self {
+            grids: grids.to_vec(),
+            images,
+            pixels,
+            output,
+        })
+    }
+}
+
+fn image_offsets(grids: &[[u32; 3]]) -> Result<Vec<usize>> {
+    if grids.is_empty() || grids.len() > 16 {
+        return Err(Error::Other("qwen38 requires 1..=16 still images".into()));
+    }
+    let mut offsets = vec![0usize];
+    for grid in grids {
+        let patches = (grid[1] as usize)
+            .checked_mul(grid[2] as usize)
+            .filter(|&n| n <= i32::MAX as usize)
+            .ok_or_else(|| Error::Other("image grid overflow".into()))?;
+        single_image_grid(&[*grid], patches)?;
+        offsets.push(
+            offsets
+                .last()
+                .unwrap()
+                .checked_add(patches)
+                .filter(|&n| n <= i32::MAX as usize)
+                .ok_or_else(|| Error::Other("packed image grid overflow".into()))?,
+        );
+    }
+    Ok(offsets)
+}
+
+fn row_slice(tensor: &Tensor, start: usize, count: usize) -> Result<Tensor> {
+    let width = tensor.shape().dims()[1];
+    let bytes = width * tensor.dtype().size_in_bytes();
+    CudaBuffer::from_tensor(tensor)
+        .map_err(Error::Cuda)?
+        .view(start * bytes, count * bytes)
+        .map_err(Error::Cuda)?
+        .as_tensor(Shape::new(vec![count, width]), tensor.dtype())
+        .map_err(Error::Cuda)
+}
+
 pub(crate) fn forward(
     weights: &VisionWeights,
     ctx: &CudaContext,
     scratch: &VisionScratch,
     session: &ops::ExecutionSession,
     prepared: bool,
+    pixel_values: &Tensor,
+    grids: &[[u32; 3]],
+) -> Result<Tensor> {
+    let offsets = image_offsets(grids)?;
+    if !scratch.matches_grids(grids)
+        || pixel_values.shape().dims() != [*offsets.last().unwrap(), 1536]
+        || pixel_values.device() != Device::Cuda(ctx.device_id())
+        || pixel_values.dtype() != DType::BF16
+    {
+        return Err(Error::Other(
+            "qwen38 packed pixels or vision profile mismatch".into(),
+        ));
+    }
+    transfers::copy_cuda_to_cuda(ctx, pixel_values, &scratch.pixels)?;
+    let pixel_values = &scratch.pixels;
+    let run = || {
+        if grids.len() == 1 {
+            return forward_single(weights, ctx, &scratch.images[0], pixel_values, grids);
+        }
+        let output = scratch.output.as_ref().unwrap();
+        for (i, grid) in grids.iter().enumerate() {
+            let count = offsets[i + 1] - offsets[i];
+            let pixels = row_slice(pixel_values, offsets[i], count)?;
+            let features = forward_single(weights, ctx, &scratch.images[i], &pixels, &[*grid])?;
+            transfers::copy_cuda_to_cuda(
+                ctx,
+                &features,
+                &row_slice(output, offsets[i] / 4, count / 4)?,
+            )?;
+        }
+        Ok(output.clone())
+    };
+    let output = if prepared {
+        ops::with_session(session, run)?
+    } else {
+        ops::prepare_with_session(session, run)?
+    };
+    ctx.synchronize().map_err(Error::Cuda)?;
+    if let Ok(path) = std::env::var("APXINF_QWEN38_VISION_DUMP") {
+        let values = transfers::to_cpu(&output)?.to_f32_vec()?;
+        let bytes: Vec<_> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(path, bytes).map_err(|e| Error::Other(e.to_string()))?;
+    }
+    Ok(output)
+}
+
+fn forward_single(
+    weights: &VisionWeights,
+    ctx: &CudaContext,
+    scratch: &SingleVisionScratch,
     pixel_values: &Tensor,
     grid_thw: &[[u32; 3]],
 ) -> Result<Tensor> {
@@ -140,7 +253,7 @@ pub(crate) fn forward(
         ));
     }
     let plan = prepare(pixel_values, grid_thw)?;
-    let run = || {
+    {
         let mut pos_embeds = scratch.pos_embeds.clone();
         let mut pos_ids = scratch.pos_ids.clone();
         ops::vision_position(
@@ -155,28 +268,7 @@ pub(crate) fn forward(
             },
         )?;
         forward_device(weights, ctx, scratch, pixel_values, &plan)
-    };
-    let output = if prepared {
-        ops::with_session(session, run)?
-    } else {
-        ops::prepare_with_session(session, run)?
-    };
-    ctx.synchronize().map_err(Error::Cuda)?;
-    if let Ok(path) = std::env::var("APXINF_QWEN38_VISION_DUMP") {
-        let values = transfers::to_cpu(&output)?.to_f32_vec()?;
-        let bytes: Vec<u8> = values
-            .iter()
-            .flat_map(|value| value.to_le_bytes())
-            .collect();
-        std::fs::write(&path, bytes)
-            .map_err(|error| Error::Other(format!("write qwen38 vision dump {path}: {error}")))?;
-        eprintln!(
-            "qwen38 vision dump: {} rows x {} columns -> {path}",
-            output.shape().dims()[0],
-            output.shape().dims()[1]
-        );
     }
-    Ok(output)
 }
 
 /// The single-image contract, checked before any device work.
@@ -247,7 +339,7 @@ fn prepare(pixel_values: &Tensor, grid_thw: &[[u32; 3]]) -> Result<PreparedVisio
 /// that reads it has been enqueued. Addresses are stable for the lifetime of
 /// the scratch, which is what lets the session's GEMM/Attention execution
 /// cache hit on a repeated grid -- `ExecutionKey` includes binding pointers.
-pub(crate) struct VisionScratch {
+pub(crate) struct SingleVisionScratch {
     patches: usize,
     pos_embeds: Tensor,
     pos_ids: Tensor,
@@ -266,7 +358,7 @@ pub(crate) struct VisionScratch {
     merger_out: Tensor,
 }
 
-impl VisionScratch {
+impl SingleVisionScratch {
     pub(crate) fn patches(&self) -> usize {
         self.patches
     }
@@ -399,7 +491,7 @@ fn bias_residual_layer_norm_into(
 fn forward_device(
     weights: &VisionWeights,
     ctx: &CudaContext,
-    scratch: &VisionScratch,
+    scratch: &SingleVisionScratch,
     pixel_values: &Tensor,
     prepared: &PreparedVision,
 ) -> Result<Tensor> {
@@ -652,6 +744,145 @@ pub(crate) fn rope_positions(token_ids: &[u32], grid_thw: &[[u32; 3]]) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordered_images_require_independent_valid_still_grids() {
+        assert_eq!(
+            image_offsets(&[[1, 2, 2], [1, 2, 4]]).unwrap(),
+            vec![0, 4, 12]
+        );
+        assert!(image_offsets(&[[2, 2, 2]]).is_err());
+        assert!(image_offsets(&[[1, 3, 2]]).is_err());
+        assert!(image_offsets(&[]).is_err());
+        assert!(image_offsets(&[[1, 2, 2]; 17]).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires CUDA, the real 27B checkpoint and prepared recipes"]
+    fn packed_images_equal_independent_prepared_visual_encoding() -> Result<()> {
+        use apxinf_loader::{safetensors, MappedFile};
+        use std::collections::HashMap;
+        let checkpoint = std::path::PathBuf::from(std::env::var("APXINF_QWEN38_MODEL").unwrap());
+        let mut tensors = HashMap::new();
+        // Read only the visual tensors from existing shards, never a full host
+        // copy of the language weights or a second checkpoint on disk.
+        for file in safetensors::safetensors_files(&checkpoint).map_err(Error::Other)? {
+            let mapped = MappedFile::open(&file).map_err(Error::Other)?;
+            let raw = mapped.as_ref();
+            let header_len = u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;
+            let header: serde_json::Value =
+                serde_json::from_slice(&raw[8..8 + header_len]).unwrap();
+            for (name, meta) in header.as_object().unwrap() {
+                if !name.starts_with("model.visual.") {
+                    continue;
+                }
+                assert_eq!(meta["dtype"], "BF16");
+                let shape: Vec<usize> = serde_json::from_value(meta["shape"].clone()).unwrap();
+                let begin = 8 + header_len + meta["data_offsets"][0].as_u64().unwrap() as usize;
+                let end = 8 + header_len + meta["data_offsets"][1].as_u64().unwrap() as usize;
+                tensors.insert(
+                    name.clone(),
+                    Tensor::from_raw(
+                        Shape::new(shape),
+                        DType::BF16,
+                        Device::Cpu,
+                        raw[begin..end].to_vec(),
+                    )?,
+                );
+            }
+        }
+        let ctx = CudaContext::new(0).map_err(Error::Cuda)?;
+        let weights = VisionWeights::load(&tensors, &ctx)?;
+        drop(tensors);
+        for grids in [vec![[1, 16, 16], [1, 16, 24]], vec![[1, 2, 2], [1, 2, 4]]] {
+            let offsets = image_offsets(&grids)?;
+            let count = *offsets.last().unwrap();
+            let values: Vec<half::bf16> = (0..count * 1536)
+                .map(|i| half::bf16::from_f32(((i * 17 % 251) as f32 - 125.) / 127.))
+                .collect();
+            let pixels = Tensor::from_bf16(vec![count, 1536], &values)?;
+            let pixels = upload_pixels(&ctx, &pixels)?;
+            let scratch = VisionScratch::new(&ctx, &grids)?;
+            let session = ops::ExecutionSession::with_capacity(64 * 1024 * 1024, ctx.device_id())?;
+            let all = forward(&weights, &ctx, &scratch, &session, false, &pixels, &grids)?;
+            let expected = transfers::to_cpu(&all)?.to_f32_vec()?;
+            if let Ok(directory) = std::env::var("APXINF_VISION_EVIDENCE_DIR") {
+                let dir = std::path::Path::new(&directory);
+                std::fs::create_dir_all(dir).map_err(|e| Error::Other(e.to_string()))?;
+                let input: Vec<_> = values
+                    .iter()
+                    .flat_map(|v| v.to_bits().to_le_bytes())
+                    .collect();
+                let output: Vec<_> = expected.iter().flat_map(|v| v.to_le_bytes()).collect();
+                std::fs::write(dir.join(format!("patches{count}-input.bf16")), input).unwrap();
+                std::fs::write(dir.join(format!("patches{count}-native.f32")), output).unwrap();
+                std::fs::write(dir.join(format!("patches{count}-metadata.json")), serde_json::to_vec(&serde_json::json!({"grids":grids,"shape":[count,1536],"output_shape":[count/4,VISION_OUT_HIDDEN]})).unwrap()).unwrap();
+            }
+            let mut independent = Vec::new();
+            for i in 0..grids.len() {
+                let single = VisionScratch::new(&ctx, &grids[i..i + 1])?;
+                let session =
+                    ops::ExecutionSession::with_capacity(64 * 1024 * 1024, ctx.device_id())?;
+                let view = row_slice(&pixels, offsets[i], offsets[i + 1] - offsets[i])?;
+                let output = forward(
+                    &weights,
+                    &ctx,
+                    &single,
+                    &session,
+                    false,
+                    &view,
+                    &grids[i..i + 1],
+                )?;
+                independent.extend(transfers::to_cpu(&output)?.to_f32_vec()?);
+            }
+            assert_eq!(
+                expected, independent,
+                "multiple-image encoding changed single-image numerics"
+            );
+            assert!(expected.iter().all(|v| v.is_finite()));
+            // Rebind request-owned pixels to a different address, replay the
+            // prepared profile, and retain input/output ownership across calls.
+            let host = Tensor::from_bf16(vec![count, 1536], &values)?;
+            let rebound = upload_pixels(&ctx, &host)?;
+            let replay = forward(&weights, &ctx, &scratch, &session, true, &rebound, &grids)?;
+            assert_eq!(transfers::to_cpu(&replay)?.to_f32_vec()?, expected);
+            assert_eq!(host.as_bf16()?, values);
+            let mut reversed_values = values[offsets[1] * 1536..].to_vec();
+            reversed_values.extend_from_slice(&values[..offsets[1] * 1536]);
+            let reversed_pixels = upload_pixels(
+                &ctx,
+                &Tensor::from_bf16(vec![count, 1536], &reversed_values)?,
+            )?;
+            let reversed_grids = [grids[1], grids[0]];
+            let reversed_scratch = VisionScratch::new(&ctx, &reversed_grids)?;
+            let reversed_session =
+                ops::ExecutionSession::with_capacity(64 * 1024 * 1024, ctx.device_id())?;
+            let reversed = forward(
+                &weights,
+                &ctx,
+                &reversed_scratch,
+                &reversed_session,
+                false,
+                &reversed_pixels,
+                &reversed_grids,
+            )?;
+            let split = offsets[1] / 4 * VISION_OUT_HIDDEN;
+            let reversed_expected: Vec<_> = expected[split..]
+                .iter()
+                .chain(&expected[..split])
+                .copied()
+                .collect();
+            assert_eq!(
+                transfers::to_cpu(&reversed)?.to_f32_vec()?,
+                reversed_expected
+            );
+            println!(
+                "vision_multi_exact {}",
+                serde_json::json!({"grids":grids,"patches":count,"out_hidden":VISION_OUT_HIDDEN,"elements":expected.len()})
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn image_positions_match_qwen35_group_semantics() {

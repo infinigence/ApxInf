@@ -53,7 +53,10 @@ pub struct Qwen38 {
 }
 
 impl Qwen38 {
-    pub(crate) fn set_vision_contract(&mut self, contract: crate::vision_preprocess::VisionContract) {
+    pub(crate) fn set_vision_contract(
+        &mut self,
+        contract: crate::vision_preprocess::VisionContract,
+    ) {
         self.input_contract = Some(contract);
     }
 
@@ -316,13 +319,12 @@ impl Qwen38 {
             // count repeats; a different shape needs both rebuilt, since the
             // prepared traversal binds this scratch's addresses and GEMM
             // shapes. The first traversal on a fresh pair must prepare.
-            let patches = pixels.shape().dims()[0];
             let reuse = self
                 .vision_session
                 .as_ref()
-                .is_some_and(|(scratch, _)| scratch.patches() == patches);
+                .is_some_and(|(scratch, _)| scratch.matches_grids(grid_thw));
             if !reuse {
-                let scratch = vision::VisionScratch::new(&self.ctx, patches)?;
+                let scratch = vision::VisionScratch::new(&self.ctx, grid_thw)?;
                 let session = ops::ExecutionSession::with_capacity(
                     VISION_SESSION_ARENA,
                     self.ctx.device_id(),
