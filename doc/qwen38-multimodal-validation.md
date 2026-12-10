@@ -11,8 +11,8 @@ The benchmark binary SHA256 is
 `6d14a3f14ef740500d6a547f6ba050d2ef1b07dba46fc8d4a82f738805104ca8`.
 CPU and CUDA preprocessing are selected in that same binary by
 `--model-variant cpu_preprocess` and `--model-variant auto` respectively.
-Preparation/autotuning runs separately; measured processes require existing
-recipes. All measured processes retain the same 83 records, aggregate SHA256
+Preparation/autotuning runs separately; measured processes use an explicit prepared
+recipe directory with online tuning disabled. All measured processes retain the same 83 records, aggregate SHA256
 `9fd8a351cc03ca6fb405b4daf3e7590751d1940aaf809cf613d316fa3047dd1b`.
 
 The final CUDA implementation commit is `70798e54`. Its rebuilt binary is
@@ -175,7 +175,7 @@ patch bias and linear/GELU rounding improves those local comparisons, but worsen
 the complete tower's FP32-relative L2 from 2.642% to 4.000%. Substituting reference
 position embeddings alone also fails to resolve the complete discrepancy.
 These numerical candidates are rejected; the production arithmetic is retained.
-The PR includes diagnostic probes and a reusable three-reference checker,
+The PR includes diagnostic probes; a three-reference checker is retained locally,
 not a claim that a visual numerical bug has been fixed.
 
 The checker also ran on eight original BLINK image pairs, in addition to the two
@@ -193,37 +193,31 @@ runtime, or fix the Final branch's image/MTP row-verification decode issue.
 
 Start the server using the [model instructions](qwen38-nvfp4.md#ordered-image-and-text-requests).
 Prepare the union of request shapes with `--autotune` in a separate process;
-restart without it and set `APXINF_REQUIRE_RECIPES=1` for measurements.
+restart without it for measurements. Audit selection with
+`APXINF_GEMM_REPORT=1` and `APXINF_ATTENTION_REPORT=1`: restored selections
+should report `source=recipe` or `source=memory-recipe`; reject a timed run
+that selects tuning or fallback.
 Keep checkpoint, image bytes, recipe set, generation settings and clocks fixed.
 
 ```bash
-python3 scripts/benchmark_vlm_http.py --model qwen27b \
-    --images first.png second.png --warmups 2 --repeats 10 \
-    --max-tokens 24 --recipes <absolute-recipe-directory> \
-    --output <run-directory>/http.json
-
-python3 scripts/prepare_blink_multiview.py --output <dataset-directory>
-python3 scripts/benchmark_vlm_http.py --model qwen27b \
-    --dataset-manifest <dataset-directory>/manifest.json --max-tokens 64 \
-    --recipes <absolute-recipe-directory> --output <run-directory>/blink.json
-
 APXINF_PREPROCESS_REPEATS=10 cargo test --release -p apxinf-model \
     --features cuda --test vision_preprocessing -- --ignored --nocapture
 
 APXINF_QWEN38_MODEL=<checkpoint-directory> cargo test --release \
     -p apxinf-model --features cuda --lib \
     packed_images_equal_independent_prepared_visual_encoding -- --ignored --nocapture
-
-# Export inputs/features by setting APXINF_VISION_EVIDENCE_DIR on the test above.
-# Optional APXINF_VISION_REFERENCE_IMAGES points to a JSON array of local image
-# filenames, grouped in pairs. No checkpoint or images are downloaded by the test.
-python3 scripts/check_qwen38_vision_reference.py \
-    --checkpoint <checkpoint-directory> --evidence <exported-evidence-directory> \
-    --output <run-directory>/vision-reference.json
 ```
 
-The HTTP tool can also target another OpenAI-compatible engine with the same
-inputs; its reports include image hashes and raw answers. GPU/build commands
+For the visual test, `APXINF_VISION_EVIDENCE_DIR` exports input patches,
+features and grid metadata. Optional `APXINF_VISION_REFERENCE_IMAGES` points to
+a JSON array of local image filenames grouped in pairs; the test downloads no
+checkpoint or image data. Independent reference measurements use the same
+checkpoint visual weights and exported patches, with the Transformers version,
+dtype and attention implementation recorded above.
+
+HTTP/BLINK replay, dataset preparation and reference-checker scripts are local
+acceptance tools under `devlocal/qwen27b-multi-image/scripts/` and are excluded
+from this PR. Their reports retain image hashes and raw answers. GPU/build commands
 on shared Thor boards must run under the board's canonical lease. The local
 task evidence retains raw responses, samples, recipe identities and failure
 logs under `devlocal/qwen27b-multi-image/`; raw tensors/traces expire after

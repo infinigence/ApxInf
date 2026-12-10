@@ -104,6 +104,14 @@ device. `--model-variant cpu_preprocess` selects the original CPU processor for
 comparison; omitted/`auto` selects CUDA for supported equal-RGB normalization.
 Other normalization configurations retain CPU preprocessing.
 
+Only the Qwen38 adapter currently selects `vision_preprocess/cuda.rs`; other
+adapters keep their existing preprocessing path. The CUDA implementation accepts
+BF16 patch16/temporal2/merge2 inputs with equal RGB normalization parameters.
+The parent `vision_preprocess.rs` retains the shared checkpoint contract, image
+admission and token/grid planning, plus the CPU implementation used by other
+backends and numerical tests. The tower's 5120-wide output projection is
+downstream of this preprocessing contract.
+
 Each of up to 16 still images has its own position grid and independent visual
 attention span. Image features are concatenated in input order and projected
 to this checkpoint's 5120-wide language embeddings. The prepared visual profile
@@ -126,7 +134,7 @@ cargo run -p apxinf-model --features cuda --release --example qwen38_bench -- \
     --prepare --tuning-path ./devlocal/qwen38-bench/recipes
 
 cargo run -p apxinf-model --features cuda --release --example qwen38_bench -- \
-    <path-to-Qwen3.8-27B-NVFP4> --prompt-len 2048 --max-new 128 --repeats 3 \
+    <path-to-Qwen3.8-27B-NVFP4> --prompt-len 2048 --max-new 128 --repeats 11 \
     --tuning-path ./devlocal/qwen38-bench/recipes
 ```
 
@@ -145,12 +153,33 @@ Deterministic prompt through the public entry (`AutoModel` →
 warm-up and excluded from the means. The run asserts identical tokens
 across repeats.
 
-Jetson AGX Thor, locked clocks (1575 MHz GPC):
+2026-12-10, Thor-1 / CUDA 13.0, fixed MAXN clocks (1575 MHz GPC,
+2601 MHz CPU, 4266 MHz EMC), NVFP4/FP8 weights and BF16 KV:
 
 | Metric | Steady state |
 |---|---:|
-| TTFT, 2048-token prompt | 534 ms |
-| Decode | 78.1 ms/token (12.8 tok/s) |
+| Prefill / TTFT, 2048-token prompt | 447.3 ms |
+| Decode | 13.07 tok/s |
+
+The table uses means from ten generations after two excluded warmups, with
+128 generated tokens and 127 decode intervals per generation. The example
+marks repeat 0 as warmup; to reproduce this table, also discard repeat 1 and
+average repeats 2–11 from the command above, rather than its 11-sample summary.
+All generated token sequences are identical. Preparation is a separate process;
+the 12 recipe files remain unchanged during measurement. Selection reports
+contain only `source=recipe` or `source=memory-recipe`, with no tuning or fallback.
+
+The initial process showed a timing step and is retained as an unqualified
+run. A complete second process, using the same frozen recipes and counting
+all ten measured generations, gives the table above; its decode rates range
+from 13.065 to 13.070 tok/s. This is a refreshed absolute measurement, not a
+paired demonstration of a new decode-kernel speedup or an MTP result.
+Evidence and local validation tools are retained under
+`devlocal/qwen27b-multi-image/text-bench/`.
+Benchmark source revision: `167b7d8d`; binary SHA256:
+`fc3d3b5982d03ab89364c1c2ba25fce06e969f081adac32f441e5eadfbd1930f`.
+Recipe-set SHA256:
+`70730ad0c32cad72ed0ca0141eda45f44a8b30d281673a1a327f6752dfb4e625`.
 
 ## Correctness
 

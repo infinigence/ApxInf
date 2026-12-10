@@ -16,7 +16,6 @@ The first version of ApxInf ships with highly optimized PI-0.5 VLA model on Jets
 Orin devices, and supports BF16, FP8 and INT8 precisions.
 
 ## What's NEW!
-- [2026/12] Qwen3.8-27B supports ordered multi-image HTTP requests, decoded RGB reuse and CUDA image preprocessing. Two-large-image request latency is reduced by 4.4% in the [paired Thor measurements](doc/qwen38-multimodal-validation.md).
 - [2026/10] 🔥 ApxInf supports Decision 3.0 mini and Qwen3.8-27B with image inference.
 - [2026/10] 🔥 ApxInf supoorts SmolVLA, deployable on Jetson Xavier / Thor / Orin / RTX 4090.
 - [2026/09] 🔥 ApxInf supports PI0-FAST, GR00T-N1.7, Qwen-Drive, Qwen3.8-27B.
@@ -308,50 +307,19 @@ One or two views, batch 1. Best recorded P50.
 
 ### Qwen3.8-27B-NVFP4
 
-Vision-language model, 48 Gated DeltaNet + 16 full-attention layers, mixed
-NVFP4/FP8 language weights and a BF16 visual tower. Supports text and up to
-16 ordered still images through the OpenAI/Anthropic HTTP interfaces, with
-decoded RGB reuse and CUDA image preprocessing.
+Text/image VLM, 48 Gated DeltaNet + 16 full-attention layers, mixed NVFP4/FP8.
+2048-token prompt, 128 greedy tokens, batch 1, BF16 KV cache; prepared recipes,
+two excluded warm-up generations and ten measured generations. Thor-1, CUDA 13.0,
+2026-12-10; see [doc/qwen38-nvfp4.md](doc/qwen38-nvfp4.md) for inference, recipe
+preparation and measurement details.
 
-Published text benchmark: 2048-token prompt, 128 greedy tokens, batch 1,
-BF16 KV cache; prepared recipes
-and one excluded warm-up generation. See [doc/qwen38-nvfp4.md](doc/qwen38-nvfp4.md)
-for CLI inference and recipe preparation.
-
-| Hardware | Precision | TTFT (2048) | Decode | Throughput |
-|---|---|---:|---:|---:|
-| Jetson AGX Thor | NVFP4/FP8 | 534 ms | 78.1 ms/token | 12.8 tok/s |
-
-Image-request measurements on Thor-1, comparing CPU and CUDA preprocessing
-in the same binary with the same checkpoint and recipe set:
-
-| HTTP input | CPU preprocessing | CUDA preprocessing | Result |
-|---|---:|---:|---|
-| Two 256×256 images | 353.26 ms | 352.79 ms | No material change |
-| Four 256×256 images | 695.03 ms | 695.44 ms | No material change |
-| 1280×720 + 720×1280 images | 918.01 ms | 877.92 ms | 4.37% lower latency |
-
-These are median end-to-end HTTP latencies with fixed MAXN clocks, two
-warmups and ten measured requests; the two-color prompts generate four tokens
-and the four-color prompt generates eight. Both arms use the decoded RGB
-cache. Separately, preprocessing two 1024×768 / 768×1024 images from decoded
-RGB to GPU-ready patches takes **24.828 → 0.402 ms**, including transfers and
-synchronization. That stage improvement is not the end-to-end speedup.
-
-This update makes no claim of faster text decode or added MTP. The text table
-above is retained from the published benchmark, rather than remeasured here.
-See [multimodal validation](doc/qwen38-multimodal-validation.md) for reproduction,
-precision checks and unresolved reference differences.
+| Hardware | Precision | Prefill / TTFT (ms) | Decode (tok/s) |
+|---|---|---:|---:|
+| Jetson AGX Thor | NVFP4/FP8 | 447.3 | 13.07 |
 
 ```bash
-# Prepare recipes in a separate process; this does not report benchmark timings.
 cargo run -p apxinf-model --features cuda --release --example qwen38_bench -- \
-    <path-to-Qwen3.8-27B-NVFP4> --prompt-len 2048 --max-new 128 \
-    --prepare --tuning-path ./devlocal/qwen38-bench/recipes
-
-# Measure with autotuning disabled, using the same recipes and configuration.
-cargo run -p apxinf-model --features cuda --release --example qwen38_bench -- \
-    <path-to-Qwen3.8-27B-NVFP4> --prompt-len 2048 --max-new 128 --repeats 3 \
+    <path-to-Qwen3.8-27B-NVFP4> --prompt-len 2048 --max-new 128 --repeats 11 \
     --tuning-path ./devlocal/qwen38-bench/recipes
 ```
 
