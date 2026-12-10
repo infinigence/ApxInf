@@ -423,3 +423,9 @@ multiple shorter requests. Runner authors can opt in with
 bindings unused for two prepare traversals are retired after a successful
 traversal. This policy does not change provider scratch sharing. Old captured
 graphs retain the executions and buffers they actually reference.
+
+The fixed routed-MoE baseline (`ops::moe`) provides softmax/top-k dispatch,
+NVFP4-weight/BF16-activation experts (W4A16), shared experts and weighted combine.
+It has no autotuning or AOT dependency and enqueues on the context stream with
+caller-owned buffers. It is a correctness path, not the Final branch's fused
+W4A4 performance path. See the catalog for supported domains and test commands.
