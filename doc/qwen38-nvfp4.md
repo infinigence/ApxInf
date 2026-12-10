@@ -113,6 +113,10 @@ decoding only; it does not cache visual embeddings or language KV state.
 
 ## Benchmarking
 
+For ordered-image HTTP measurements, CPU/CUDA preprocessing comparisons,
+BLINK multi-view results and the unresolved independent-reference discrepancy,
+see [multimodal validation](qwen38-multimodal-validation.md).
+
 ```bash
 cargo run -p apxinf-model --features cuda --release --example qwen38_bench -- \
     <path-to-Qwen3.8-27B-NVFP4> --prompt-len 2048 --max-new 128 --repeats 3

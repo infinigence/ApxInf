@@ -175,3 +175,42 @@ fn decoded_cache_has_byte_and_entry_bounds_and_no_negative_entries() {
     .is_err());
     assert_eq!(cache.lock().unwrap().entries.len(), 1);
 }
+
+#[test]
+#[ignore = "isolated CPU benchmark; two warmups and ten scored requests"]
+fn decoded_rgb_cache_benchmark() {
+    use std::time::Instant;
+    for side in [256, 1024, 2048] {
+        let bytes = encoded(ImageFormat::Png, side, side);
+        let input = vec![message(json!([
+            part(&bytes, "image/png"),
+            part(&bytes, "image/png")
+        ]))];
+        let cache = Mutex::new(DecodedImageCache::default());
+        let mut report = Vec::new();
+        for arm in ["uncached", "cached"] {
+            let mut times = Vec::new();
+            for i in 0..12 {
+                let request = input.clone();
+                let start = Instant::now();
+                let result = decode_messages_cached(
+                    request,
+                    MediaLimits::default(),
+                    (arm == "cached").then_some(&cache),
+                )
+                .unwrap();
+                let ms = start.elapsed().as_secs_f64() * 1000.;
+                assert_eq!(result.1.len(), 2);
+                if i >= 2 {
+                    times.push(ms);
+                }
+            }
+            times.sort_by(f64::total_cmp);
+            report.push((arm, (times[4] + times[5]) / 2.));
+        }
+        println!(
+            "media_cache_benchmark {}",
+            json!({"side":side,"images":2,"warmups":2,"measurements":10,"median_ms":report})
+        );
+    }
+}
