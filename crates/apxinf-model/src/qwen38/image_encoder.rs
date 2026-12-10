@@ -98,6 +98,35 @@ impl ImageEncoder {
         pixels: &Tensor,
         grids: &[[u32; 3]],
     ) -> Result<Tensor> {
+        let before = self.info();
+        let started = std::time::Instant::now();
+        let result = self.encode_inner(ctx, pixels, grids);
+        if std::env::var("APXINF_QWEN38_ENCODER_CACHE_REPORT").as_deref() == Ok("1") {
+            let after = self.info();
+            eprintln!(
+                "qwen38_encoder_cache {}",
+                serde_json::json!({
+                    "images": grids.len(),
+                    "encoded_images": after.encoded_images - before.encoded_images,
+                    "hits": after.cache.hits - before.cache.hits,
+                    "misses": after.cache.misses - before.cache.misses,
+                    "evictions": after.cache.evictions - before.cache.evictions,
+                    "retained_bytes": after.cache.bytes,
+                    "entries": after.cache.entries,
+                    "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0,
+                    "ok": result.is_ok(),
+                })
+            );
+        }
+        result
+    }
+
+    fn encode_inner(
+        &mut self,
+        ctx: &CudaContext,
+        pixels: &Tensor,
+        grids: &[[u32; 3]],
+    ) -> Result<Tensor> {
         vision::validate_input(pixels, grids)?;
         if pixels.device() != Device::Cpu && pixels.device() != Device::Cuda(ctx.device_id()) {
             return Err(Error::Other(

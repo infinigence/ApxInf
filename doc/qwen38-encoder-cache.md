@@ -96,3 +96,33 @@ was stopped because of low network throughput; no second checkpoint was stored.
 No cached/uncached full-model HTTP or performance result is claimed. Keep the
 change draft until device correctness and ordinary/SSE/multi-turn HTTP A/B
 validation are complete.
+
+### Controlled partial-hit HTTP demo
+
+`benchmarks/serving/encoder_cache_http.py` accepts three fixed JPEG/PNG files,
+a running server URL, the server log and a frozen recipe directory. Enable
+`APXINF_QWEN38_ENCODER_CACHE_REPORT=1` on the server to record actual encoded
+image counts, hit/miss/eviction counts, retained bytes and encoder elapsed wall
+time (including hashing/readback/copy overhead).
+
+For repeated partial-hit measurements, use equal-sized 1024x768 images and
+`--encoder-cache-budget-bytes 15728640`: exactly two 768x5120 BF16 features fit.
+The partial arm seeds AB outside each timed ABC request; every target must report
+two hits and one newly encoded image. C is evicted by the next AB seed. This
+prevents later all-hit requests from being reported as partial hits. The uncached
+arm repeats fully prepared ABC with budget0, a conservative baseline. Both arms
+must use identical target payloads, binary, checkpoint and frozen recipes.
+
+```bash
+python3 benchmarks/serving/encoder_cache_http.py \
+  --mode partial --images A.jpg B.jpg C.jpg \
+  --server-log /path/to/server.log --recipes /path/to/frozen-recipes \
+  --warmups 2 --repeats 10 --output partial.json
+```
+
+Use `--mode uncached` against the same binary with the cache disabled for the
+other arm. The tool also checks ordinary/SSE output parity and exercises a
+three-image multi-turn history. Compare response text, finish reasons and token
+usage between arm reports before reporting latency. The 40% HTTP reduction is
+a target; no result is implied by this command. As requested, the queued real
+27B validation waits for the ongoing GPQA's board lease and never pauses it.
