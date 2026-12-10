@@ -598,7 +598,7 @@ const ImplementationRegistry& registry(uint32_t semantic) {
   // Keep GEMM+bias as a separate L3 tuning domain even though its current L1
   // candidates happen to be the same vendor implementations.
   static const ImplementationRegistry gemm_bias_entries = {
-      {kProviderCustom, 2, 1, "bf16-pairwise-round-odd", WeightLayout::NK, 0, true, true, true,
+      {kProviderCustom, 2, 1, "bf16-pairwise-round-odd", WeightLayout::NK, 0, true, true, false,
        supports_pairwise_bf16_bias, vendor_alignment, pairwise_bf16_resource_requirements,
        one_configuration, prepare_pairwise_bf16, launch_pairwise_bf16, destroy_pairwise_bf16},
       {kProviderCublas, 1, 1, "cublas+custom-epilogue", WeightLayout::Canonical, 0, true, true, true,
