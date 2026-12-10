@@ -266,6 +266,10 @@ enum Commands {
         #[arg(long)]
         model_variant: Option<String>,
 
+        /// Qwen38 retained encoder feature budget in bytes; 0 disables reuse
+        #[arg(long)]
+        encoder_cache_budget_bytes: Option<usize>,
+
         /// Auxiliary checkpoint asset as NAME=PATH
         #[arg(long, value_parser = parse_asset)]
         asset: Vec<(String, PathBuf)>,
@@ -525,6 +529,7 @@ fn main() {
             model,
             model_name,
             model_variant,
+            encoder_cache_budget_bytes,
             asset,
             served_model_name,
             host,
@@ -583,6 +588,7 @@ fn main() {
             let load_options = LoadOptions {
                 model_name,
                 model_variant,
+                encoder_cache_budget_bytes,
                 text_weight_dtype,
                 assets,
                 autotune,
@@ -698,6 +704,28 @@ mod device_tests {
     use super::{parse_device, run_generate_image, Cli, Commands, ImageRequest};
     use apxinf_core::Device;
     use clap::Parser;
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn serve_accepts_zero_encoder_feature_budget() {
+        let cli = Cli::try_parse_from([
+            "apxinf",
+            "serve",
+            "--model",
+            "unused",
+            "--encoder-cache-budget-bytes",
+            "0",
+        ])
+        .unwrap();
+        let Commands::Serve {
+            encoder_cache_budget_bytes,
+            ..
+        } = cli.command else {
+            panic!("expected serve")
+        };
+        assert_eq!(encoder_cache_budget_bytes, Some(0));
+    }
+
 
     #[test]
     fn parses_explicit_accelerator_devices() {

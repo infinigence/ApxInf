@@ -177,6 +177,12 @@ fn load_qwen38(
         recipe.cache_dir,
     )?;
     model.set_cuda_image_preprocessing(cuda_images);
+    if let Some(max_bytes) = options.encoder_cache_budget_bytes {
+        model.set_encoder_cache_limits(crate::bounded_cache::CacheLimits {
+            max_bytes,
+            ..crate::qwen38::DEFAULT_ENCODER_CACHE_LIMITS
+        })?;
+    }
     if let Some(contract) = contract { model.set_vision_contract(contract); }
     Ok(LoadedModel::text(Box::new(model)))
 }

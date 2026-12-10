@@ -861,3 +861,19 @@ channels as `(color, patch-x, patch-y)` and preserves FP32 division by 127.5,
 FP32 subtraction of one, and a single final BF16 rounding. Input/output storage
 must be on the context device and cannot overlap. The deterministic CUDA
 launch needs no workspace or tuning and retains storage during Graph capture.
+
+## Explicit vision numerical policies
+
+`GemmNumerics::PairwiseBf16Odd` admits only unit-scale NK BF16 GEMM+bias
+with even K, ordered BF16 pair products and round-to-odd F32 pair/accumulator
+updates. Its baseline has no workspace. `NormNumerics::Welford4F32` selects
+plain BF16 weighted LayerNorm with four-lane FP32 Welford accumulation, widths
+divisible by eight and at most32768. `PointwiseActivation::GeluTanhExp2`
+provides unbiased BF16 tanh GELU with staged FP32 exp2 arithmetic (ABI value11).
+`AttentionNumerics::StagedBf16` admits segmented BF16 self-attention with
+explicit QK, scaling, probability and output boundaries. `AxialRopeNumerics::StagedFp32`
+and `vision_position_staged` preserve explicit FP32 position arithmetic.
+`transpose_pad_channels` transforms BF16 `[B,C,S]` to `[B,S,Cp]`, with zero
+padding and nonoverlapping output. Existing default policies retain their
+contracts. See `tests/vision_numerics.rs` and `tests/segmented_staged_bf16.rs`
+for independent references, rejection and prepared Graph replay.
