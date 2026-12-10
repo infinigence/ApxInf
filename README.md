@@ -311,11 +311,13 @@ Text/image VLM, 48 Gated DeltaNet + 16 full-attention layers, mixed NVFP4/FP8.
 2048-token prompt, 128 greedy tokens, batch 1, BF16 KV cache; prepared recipes,
 two excluded warm-up generations and ten measured generations. Thor-1, CUDA 13.0,
 2026-12-10; see [doc/qwen38-nvfp4.md](doc/qwen38-nvfp4.md) for inference, recipe
-preparation and measurement details.
+preparation and evaluation details. Accuracy below is the complete BLINK
+Multi-view_Reasoning validation subtask (133 questions), with identical CPU/CUDA
+predictions; GPQA Diamond has not been measured for this checkpoint.
 
-| Hardware | Precision | Prefill / TTFT (ms) | Decode (tok/s) |
-|---|---|---:|---:|
-| Jetson AGX Thor | NVFP4/FP8 | 447.3 | 13.07 |
+| Hardware | Precision | Prefill / TTFT (ms) | Decode (tok/s) | BLINK multi-view val |
+|---|---|---:|---:|---:|
+| Jetson AGX Thor | NVFP4/FP8 | 447.3 | 13.07 | 42.86% (57/133) |
 
 ```bash
 cargo run -p apxinf-model --features cuda --release --example qwen38_bench -- \

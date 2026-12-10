@@ -72,6 +72,11 @@ is wanted, and raise `--max-tokens` accordingly.
 | `--no-eos-stop` | fixed-length generation |
 | `--sample --temperature T --top-k K --top-p P --seed S` | categorical sampling |
 
+Typical demonstrations are text chat/reasoning, image description or OCR, and
+comparison of two ordered screenshots or document images. The HTTP interface
+accepts those image/text blocks as described below; the color-order examples in
+the validation report are protocol smoke tests, not a task-quality benchmark.
+
 Latency notes: online autotuning is disabled by default. A missing recipe
 uses an inference fallback, which can make prefill substantially slower;
 additional warm-up generations do not enable tuning. Explicit preparation
@@ -182,6 +187,20 @@ Recipe-set SHA256:
 `70730ad0c32cad72ed0ca0141eda45f44a8b30d281673a1a327f6752dfb4e625`.
 
 ## Correctness
+
+Task accuracy and tensor numerical agreement are separate checks.
+[GPQA Diamond](https://github.com/idavidrein/gpqa) evaluates text reasoning and
+has not been measured on this 27B checkpoint in ApxInf. Historical 35B-A3B GPQA
+runs and an original model's published scores cannot be reused as this result.
+For vision, [MMMU](https://github.com/MMMU-Benchmark/MMMU) covers multimodal
+understanding/reasoning; OCRBench targets text recognition, while
+[BLINK](https://huggingface.co/datasets/BLINK-Benchmark/BLINK) includes multi-view
+perception. This PR's complete BLINK Multi-view_Reasoning validation subtask
+scores **57/133 (42.86%)** in both preprocessing arms. This low subtask score is
+not an overall BLINK score or a qualification of general task quality. Any
+future engine comparison must use the same checkpoint, prompts, thinking mode,
+sampling, output budget and scoring protocol. See the
+[validation report](qwen38-multimodal-validation.md) for current evidence.
 
 - Quantizer contract suites: `qwen38_fp8_quant_contract`,
   `qwen38_nvfp4_quant_contract` (`apxinf-cuda-new`).
