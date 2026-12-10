@@ -1,6 +1,6 @@
 # Qwen3.8-27B-NVFP4
 
-Text LLM with 64 layers — 48 Gated DeltaNet (linear attention) + 16 full
+Vision-language model with 64 language layers — 48 Gated DeltaNet (linear attention) + 16 full
 attention — quantized to mixed NVFP4/FP8 by NVIDIA ModelOpt. ApxInf runs it
 on Jetson AGX Thor (sm_110): batch 1, BF16 KV cache, CUDA-graph decode.
 
@@ -77,6 +77,40 @@ kernel autotuning (recipes persist under `/tmp/apxinf-qwen38-*-recipes`);
 each CLI invocation pays weight loading and one CUDA-graph capture. A
 resident process reaches steady state from its second generation.
 
+## Ordered image and text requests
+
+Build with `--features cuda,server` and start a resident server:
+
+```bash
+./target/release/apxinf serve \
+    --model <path-to-Qwen3.8-27B-NVFP4> --device cuda:0 \
+    --served-model-name qwen27b --port 8000 \
+    --tuning-dir <absolute-recipe-directory>
+```
+
+Supply several `image_url` blocks and text blocks in the OpenAI request's
+`messages[].content` array. Images must be inline PNG/JPEG base64 data URLs;
+remote HTTP URLs are not fetched. Anthropic image blocks use the same decoded
+RGB pipeline. See the [serving request example](../crates/apxinf-serving/README.md#image-input).
+
+The checkpoint owns resize policy, normalization, patch layout and image-token
+expansion. CUDA preprocessing preserves the CPU processor's uint8 antialiased
+bicubic coefficient rounding and FP32-normalize-to-BF16 values. It reuses backend
+resize/patch operators; the serving RGB cache is independent of this model and
+device. `--model-variant cpu_preprocess` selects the original CPU processor for
+comparison; omitted/`auto` selects CUDA for supported equal-RGB normalization.
+Other normalization configurations retain CPU preprocessing.
+
+Each of up to 16 still images has its own position grid and independent visual
+attention span. Image features are concatenated in input order and projected
+to this checkpoint's 5120-wide language embeddings. The prepared visual profile
+is keyed by the ordered grids, with stable staging buffers across input-address
+changes. This shares no weights or family code with the 35B MoE model.
+
+Image count includes conversation history. The existing image-byte, decoded-pixel
+and expanded-prompt limits still apply. Decoded RGB reuse avoids container
+decoding only; it does not cache visual embeddings or language KV state.
+
 ## Benchmarking
 
 ```bash
@@ -107,6 +141,8 @@ Jetson AGX Thor, locked clocks (1575 MHz GPC):
 
 ## Limitations
 
-- Batch 1, text only; prompt + generation bounded by the KV capacity fixed
+- Batch 1, text and up to 16 still images; prompt + generation bounded by the KV capacity fixed
   at load (`max_seq_len`, minimum 4096).
+- Video is not supported. Visual execution uses one prepared dense-attention
+  traversal per image, rather than a fused variable-length multi-image kernel.
 - Validated on sm_110 only.

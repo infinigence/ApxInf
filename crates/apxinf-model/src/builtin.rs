@@ -151,6 +151,11 @@ fn load_qwen38(
     _backend: Arc<dyn Backend>,
     options: &LoadOptions,
 ) -> Result<LoadedModel> {
+    let cuda_images = match options.model_variant.as_deref() {
+        None | Some("auto") => true,
+        Some("cpu_preprocess") => false,
+        Some(other) => return Err(Error::Other(format!("qwen38 unsupported model variant '{other}'; use auto or cpu_preprocess"))),
+    };
     let model_dir = if path.is_dir() { path } else { path.parent().unwrap_or(Path::new(".")) };
     let (tensors, metadata) = apxinf_loader::safetensors::load_native_path(path)
         .map_err(|error| Error::Other(format!("load {}: {error}", path.display())))?;
@@ -171,6 +176,7 @@ fn load_qwen38(
         recipe.online_tune,
         recipe.cache_dir,
     )?;
+    model.set_cuda_image_preprocessing(cuda_images);
     if let Some(contract) = contract { model.set_vision_contract(contract); }
     Ok(LoadedModel::text(Box::new(model)))
 }

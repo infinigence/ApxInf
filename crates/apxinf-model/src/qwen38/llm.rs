@@ -32,6 +32,8 @@ pub struct Qwen38 {
     /// Some text-only checkpoints intentionally omit the visual tower.
     vision: Option<VisionWeights>,
     input_contract: Option<crate::vision_preprocess::VisionContract>,
+    image_preprocessor: std::cell::RefCell<crate::vision_preprocess::CudaVisionPreprocessor>,
+    cuda_image_preprocessing: bool,
     /// Stable per-shape vision buffers and the session owning that traversal's
     /// prepared executions. `ExecutionKey` includes binding pointers, so the
     /// cache only hits while the scratch addresses stay put; a new patch count
@@ -53,6 +55,18 @@ pub struct Qwen38 {
 }
 
 impl Qwen38 {
+    pub(crate) fn set_cuda_image_preprocessing(&mut self, enabled: bool) {
+        self.cuda_image_preprocessing = enabled;
+        eprintln!(
+            "qwen38 image preprocessing: {}",
+            if enabled {
+                "cuda (checkpoint-eligible RGB)"
+            } else {
+                "cpu"
+            }
+        );
+    }
+
     pub(crate) fn set_vision_contract(
         &mut self,
         contract: crate::vision_preprocess::VisionContract,
@@ -123,6 +137,8 @@ impl Qwen38 {
             model,
             vision,
             input_contract: None,
+            image_preprocessor: std::cell::RefCell::new(Default::default()),
+            cuda_image_preprocessing: true,
             vision_session: None,
             scratch,
             prefill: None,
@@ -424,6 +440,34 @@ impl LlmTrait for Qwen38 {
 
     fn vision_contract(&self) -> Option<&crate::vision_preprocess::VisionContract> {
         self.input_contract.as_ref()
+    }
+
+    fn prepare_images(
+        &self,
+        tokens: &[u32],
+        images: &[crate::vision_preprocess::DecodedImage],
+        max_prompt_tokens: usize,
+    ) -> Result<crate::vision_preprocess::PreparedVision> {
+        let c = self
+            .input_contract
+            .as_ref()
+            .ok_or_else(|| Error::Other("qwen38 has no image contract".into()))?;
+        // Preserve the existing accepted CPU contract for normalization
+        // configurations outside the CUDA lookup-table support domain.
+        if self.cuda_image_preprocessing
+            && c.image_mean == [c.image_mean[0]; 3]
+            && c.image_std == [c.image_std[0]; 3]
+        {
+            self.image_preprocessor.borrow_mut().prepare(
+                &self.ctx,
+                c,
+                tokens,
+                images,
+                max_prompt_tokens,
+            )
+        } else {
+            c.prepare(tokens, images, max_prompt_tokens)
+        }
     }
 
     fn capabilities(&self) -> LlmCapabilities {

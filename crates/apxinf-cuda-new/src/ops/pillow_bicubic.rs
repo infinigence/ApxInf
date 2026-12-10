@@ -96,13 +96,28 @@ fn cubic(mut x: f64) -> f64 {
     0.0
 }
 
+/// Integer coefficient rounding used by the RGB8 separable filter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RgbBicubicNumerics {
+    Pillow,
+    /// Torch's uint8 antialiased path quantizes coefficients to an int16
+    /// precision selected from their largest value. Scale these exact integers
+    /// to the kernel's 22-bit representation without changing the rounding.
+    TorchUint8,
+}
+
 struct Coeff {
     bounds: CudaBuffer,
     weights: CudaBuffer,
     ksize: i32,
 }
 
-fn make_coeff(ctx: &CudaContext, in_size: u32, out_size: u32) -> Result<Coeff> {
+fn make_coeff(
+    ctx: &CudaContext,
+    in_size: u32,
+    out_size: u32,
+    numerics: RgbBicubicNumerics,
+) -> Result<Coeff> {
     // Pillow passes the box endpoint through float before computing double scale.
     let scale = f64::from(in_size as f32) / f64::from(out_size);
     let filterscale = scale.max(1.0);
@@ -118,6 +133,8 @@ fn make_coeff(ctx: &CudaContext, in_size: u32, out_size: u32) -> Result<Coeff> {
         .ok_or_else(|| Error::Other("Pillow coefficient table too large".into()))?;
     let mut bounds = vec![0i32; out_size as usize * 2];
     let mut weights = vec![0i32; coeff_count];
+    let mut normalized = vec![0f64; coeff_count];
+    let mut weight_max = 0f64;
     let inv_filterscale = 1.0 / filterscale;
     for xx in 0..out_size as usize {
         let center = (xx as f64 + 0.5) * scale;
@@ -132,7 +149,12 @@ fn make_coeff(ctx: &CudaContext, in_size: u32, out_size: u32) -> Result<Coeff> {
         let mut pre = vec![0f64; ksize];
         let mut sum = 0.0;
         for (x, value) in pre.iter_mut().enumerate().take(taps) {
-            let w = cubic((x as f64 + f64::from(xmin) - center + 0.5) * inv_filterscale);
+            let arg = ((x as f64 + f64::from(xmin) - center + 0.5) * inv_filterscale).abs();
+            let w = if numerics == RgbBicubicNumerics::TorchUint8 && arg >= 1.0 && arg < 2.0 {
+                ((-0.5 * arg + 2.5) * arg - 4.0) * arg + 2.0
+            } else {
+                cubic(arg)
+            };
             *value = w;
             sum += w;
         }
@@ -142,9 +164,24 @@ fn make_coeff(ctx: &CudaContext, in_size: u32, out_size: u32) -> Result<Coeff> {
             }
         }
         for (x, &value) in pre.iter().enumerate() {
-            weights[xx * ksize + x] =
-                ((if value < 0.0 { -0.5 } else { 0.5 }) + value * f64::from(1 << 22)) as i32;
+            normalized[xx * ksize + x] = value;
+            weight_max = weight_max.max(value);
         }
+    }
+    let mut precision = 22u32;
+    if numerics == RgbBicubicNumerics::TorchUint8 {
+        for candidate in 0..22u32 {
+            if (0.5 + weight_max * (1i64 << (candidate + 1)) as f64) as i64 >= (1 << 15) {
+                precision = candidate.max(1);
+                break;
+            }
+        }
+    }
+    for (weight, &value) in weights.iter_mut().zip(&normalized) {
+        let rounded =
+            ((if value < 0.0 { -0.5 } else { 0.5 }) + value * (1i64 << precision) as f64) as i64;
+        *weight = i32::try_from(rounded * (1i64 << (22 - precision)))
+            .map_err(|_| Error::Other("bicubic coefficient overflow".into()))?;
     }
     Ok(Coeff {
         bounds: upload_i32(ctx, &bounds)?,
@@ -181,6 +218,14 @@ pub struct PillowBicubicRgbPlan {
 
 impl PillowBicubicRgbPlan {
     pub fn new(ctx: &CudaContext, frames: &[RgbResizeFrame]) -> Result<Self> {
+        Self::new_with_numerics(ctx, frames, RgbBicubicNumerics::Pillow)
+    }
+
+    pub fn new_with_numerics(
+        ctx: &CudaContext,
+        frames: &[RgbResizeFrame],
+        numerics: RgbBicubicNumerics,
+    ) -> Result<Self> {
         if frames.is_empty() || frames.len() > 65535 {
             return Err(Error::Other("invalid Pillow RGB frame count".into()));
         }
@@ -227,7 +272,7 @@ impl PillowBicubicRgbPlan {
                 return Ok(index);
             }
             let index = coeffs.len();
-            coeffs.push(make_coeff(ctx, in_size, out_size)?);
+            coeffs.push(make_coeff(ctx, in_size, out_size, numerics)?);
             coeff_map.insert((in_size, out_size), index);
             Ok(index)
         };

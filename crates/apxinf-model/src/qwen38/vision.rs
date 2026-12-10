@@ -271,19 +271,14 @@ fn forward_single(
     }
 }
 
-/// The single-image contract, checked before any device work.
-///
-/// The tower runs Attention through the dense semantic, which is one
-/// self-attention span. Several images, or a video's `t > 1`, need Attention
-/// segmented per frame -- Transformers builds `cu_seqlens` with
-/// `repeat_interleave(h * w, t)` -- so fusing them into one span would let
-/// patches attend across an image or frame boundary. Reject instead.
+/// Validate one independent still-image attention span. The outer traversal
+/// invokes this once per image; video frames are not admitted by this path.
 fn single_image_grid(grid_thw: &[[u32; 3]], total_patches: usize) -> Result<(usize, usize)> {
     let &[t, h, w] = match grid_thw {
         [grid] => grid,
         grids => {
             return Err(Error::Other(format!(
-                "qwen38 image input takes one image per request, got {} grids",
+                "qwen38 vision span requires one image, got {} grids",
                 grids.len()
             )))
         }
@@ -926,7 +921,7 @@ mod tests {
         let error = single_image_grid(&[[1, 4, 4], [1, 4, 4]], 32)
             .err()
             .expect("dense Attention would fuse two images into one span");
-        assert!(error.to_string().contains("one image per request"));
+        assert!(error.to_string().contains("span requires one image"));
     }
 
     #[test]
