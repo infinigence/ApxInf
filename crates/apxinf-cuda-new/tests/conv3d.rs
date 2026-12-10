@@ -339,11 +339,13 @@ fn conv3d_lowered_gemm_tiled_fallback_eager_and_graph() {
         .iter()
         .flat_map(|&x| bf16::from_f32(x).to_bits().to_ne_bytes())
         .collect();
-    input_view.copy_from_host(&updated_bytes).unwrap();
+    input_view
+        .copy_from_host_on(&updated_bytes, ctx.stream())
+        .unwrap();
     for _ in 0..3 {
         CudaBuffer::from_tensor(&output)
             .unwrap()
-            .copy_from_host(&vec![0xff; output.size_in_bytes()])
+            .memset_async(0xff, output.size_in_bytes(), ctx.stream())
             .unwrap();
         graph.replay().unwrap();
         ctx.synchronize().unwrap();

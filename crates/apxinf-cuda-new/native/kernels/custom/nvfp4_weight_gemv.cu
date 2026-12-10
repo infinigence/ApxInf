@@ -145,8 +145,11 @@ void nvfp4_a16_blackwell_gemv_bf16(
         const int pair = word * 4 + byte;
         const unsigned int packed_byte =
             (words[word] >> (byte * 8)) & 0xFFU;
-        const float2 weights = fp4_pair_to_float2(packed_byte);
+        const float2 decoded = fp4_pair_to_float2(packed_byte);
         const float scale = pair < 8 ? scales.x : scales.y;
+        // Dequantize before the activation product: an unscaled FP4 product
+        // can overflow even when the scaled weight and final dot are finite.
+        const float2 weights = make_float2(decoded.x * scale, decoded.y * scale);
         const int k_in_tile = (kLanes == 2 ? k_lane * 36 : k_lane * 34) + pair * 2;
 #pragma unroll
         for (int activation_row = 0; activation_row < kRows;
@@ -155,8 +158,7 @@ void nvfp4_a16_blackwell_gemv_bf16(
               shared_activation + activation_row * kSmemRowStride +
               k_in_tile);
           const float dot = fmaf(values.x, weights.x, values.y * weights.y);
-          accumulators[activation_row] =
-              fmaf(dot, scale, accumulators[activation_row]);
+          accumulators[activation_row] += dot;
         }
       }
     }

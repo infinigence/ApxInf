@@ -729,3 +729,36 @@ fn mixed_contract_rejections() {
     w.readonly();
     a.readonly();
 }
+
+#[test]
+#[ignore = "GPU exclusive lock; finite activation overflow regression"]
+fn block_scale_precedes_large_activation_product() {
+    let ctx = CudaContext::new_with_autotune(0, false).unwrap();
+    let n = 128;
+    for k in [64, 128, 1024, 2048] {
+        let mut q = vec![0; n * k / 2];
+        let s = vec![0x28; n * k / 16]; // E4M3 0.25.
+        q[0] = 7; // FP4 +6; scaled weight is exactly 1.5.
+        let w = Weight::new(&ctx, n, k, &q, &s, 1.0);
+        for rows in [1, 2, 3, 4, 8, 16, 17] {
+            let mut a = vec![0.; rows * k];
+            let mut expected = vec![0.; rows * n];
+            for row in 0..rows {
+                a[row * k] = f32::from_bits(0x7e800000); // 2^126.
+                expected[row * n] = f32::from_bits(0x7ec00000); // 1.5 * 2^126.
+            }
+            let input = Guarded::new(&ctx, vec![rows, k], DType::BF16, bytes(&a));
+            let output = Guarded::new(&ctx, vec![rows, n], DType::BF16, vec![0xff; rows * n * 2]);
+            w.run(&ctx, &input, &output).unwrap();
+            ctx.synchronize().unwrap();
+            assert_eq!(output.payload(), bytes(&expected), "K={k} M={rows}");
+            let graph = prepared_capture(&ctx, || w.run(&ctx, &input, &output)).unwrap();
+            output.poison(&ctx);
+            graph.replay().unwrap();
+            ctx.synchronize().unwrap();
+            assert_eq!(output.payload(), bytes(&expected), "graph K={k} M={rows}");
+            input.readonly();
+            w.readonly();
+        }
+    }
+}
