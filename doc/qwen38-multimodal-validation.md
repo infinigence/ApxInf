@@ -125,11 +125,14 @@ other engine is measured here.
 ## Unresolved independent-reference discrepancy
 
 The same packed synthetic input and checkpoint visual weights were also compared
-against Transformers 5.3.0 `Qwen3_5VisionModel`, PyTorch 2.10.0. The diagnostic
+against Transformers 5.3.0 `Qwen3_5VisionModel`, PyTorch 2.10.0. The historical
+BF16 measurements below used a whole-module `.to(BF16)` cast, including the
+nonpersistent RoPE frequency buffer; they are not standard `from_pretrained`
+loading. The diagnostic
 criteria were fixed at finite outputs, cosine ≥ 0.999 and relative L2 ≤ 0.02.
 This diagnostic **does not pass**:
 
-| Packed patches | FP32 reference relative L2 | BF16 CUDA reference relative L2 |
+| Packed patches | FP32 reference relative L2 | Historical all-buffer BF16 CUDA relative L2 |
 |---|---:|---:|
 | 12 | 0.01576 | 0.02294 |
 | 640 | 0.02642 | 0.04480 |
@@ -156,12 +159,12 @@ Using identical weights and the 640-patch input, additional comparisons give:
 
 | Actual output | Reference output | Relative L2 |
 |---|---|---:|
-| Transformers BF16 eager | Transformers FP32 CPU | 4.162% |
-| Transformers BF16 SDPA | Transformers FP32 CPU | 3.937% |
-| Transformers BF16 eager | Transformers BF16 SDPA | 5.124% |
+| Historical all-buffer BF16 eager | Transformers FP32 CPU | 4.162% |
+| Historical all-buffer BF16 SDPA | Transformers FP32 CPU | 3.937% |
+| Historical all-buffer BF16 eager | Historical all-buffer BF16 SDPA | 5.124% |
 | Native original path | Transformers FP32 CPU | 2.642% |
-| Native original path | Transformers BF16 eager | 4.480% |
-| Native original path | Transformers BF16 SDPA | 4.169% |
+| Native original path | Historical all-buffer BF16 eager | 4.480% |
+| Native original path | Historical all-buffer BF16 SDPA | 4.169% |
 
 Relative L2 is directional: the reference is the denominator. PyTorch documents
 that [SDPA kernels can produce different floating-point outputs](https://docs.pytorch.org/docs/2.10/generated/torch.nn.functional.scaled_dot_product_attention.html).
@@ -182,9 +185,64 @@ The checker also ran on eight original BLINK image pairs, in addition to the two
 synthetic cases. Native packed/independent outputs, prepared replay and image
 reversal are elementwise identical on all ten cases. On the eight real pairs,
 native/FP32 relative L2 ranges from 1.753% to 2.848% (2/8 meet the original
-diagnostic criteria); native/BF16 eager ranges from 2.532% to 5.537%, and
-native/BF16 SDPA from 2.138% to 5.670%. These results do not establish framework
+diagnostic criteria); native/historical all-buffer BF16 eager ranges from 2.532% to 5.537%, and
+native/historical all-buffer BF16 SDPA from 2.138% to 5.670%. These results do not establish framework
 parity or production task quality.
+
+### Reference loading and identical-input operator checks (2026-12-10)
+
+A CPU loading audit used `Qwen3_5VisionModel.from_pretrained(None, config,
+state_dict=original_visual_weights, dtype=torch.bfloat16)` and verified every
+checkpoint weight element. This standard loading keeps
+`rotary_pos_emb.inv_freq` in FP32. The original checker instead cast an already
+constructed module with `.to(BF16)`, changing this buffer and its trigonometric
+computations too. The local checker now uses standard loading and records buffer
+dtypes; the historical evidence is retained under its explicit all-buffer label.
+
+The corrected checker ran standard BF16 loading with device-only CUDA transfer
+on both synthetic cases and all eight original BLINK pairs. All checkpoint
+weights are verified elementwise and the FP32 buffer dtype is recorded:
+
+| Packed patches | Native / standard BF16 eager | Native / standard BF16 SDPA |
+|---|---:|---:|
+| 12 | 1.337% | 1.455% |
+| 640 | 4.368% | 3.030% |
+
+On the eight real pairs, relative L2 is 2.106–3.139% for eager (0/8 pass the
+original diagnostic) and 1.904–3.237% for SDPA (1/8 pass). Correcting reference
+loading fixes the test setup; the whole-tower numerical diagnostic still fails.
+The unchanged native/FP32 results also remain part of the evidence.
+
+A single-model control held weights, inputs and all other settings fixed.
+Replacing the standard CPU-initialized FP32 frequency buffer with the same
+formula evaluated on CUDA changed its largest value by only `5.96e-8`, yet changed
+the 640-patch BF16 eager output by 2.446% relative L2. Casting only that buffer
+to BF16 changed output by 3.780%. Restoring the original buffer restored output
+**bit-exactly**. Thus BF16 whole-tower output is sensitive to small arithmetic
+changes even within one reference implementation. This explains why local
+operator agreement does not guarantee smaller final feature L2; it does not
+waive the original diagnostic or substitute for task-label accuracy.
+
+Further CPU FP64 oracles consume **identical captured native BF16 inputs** and
+the stored BF16 weights, isolating local computation from propagated feature
+differences. For the 384-patch span, relative L2 after rounding the oracle to BF16
+is 0.00745% for QKV projection, 0.000453% for LayerNorm, 0.000792% / 0.00117%
+for axial Q / K RoPE, and 0.1056% for attention. V splitting is exact. Attention
+versus an eager BF16-materialization oracle differs by 0.4696% on those same
+Q/K/V inputs. These checks narrow the investigation; they are not whole-model
+quality acceptance.
+
+The BF16 GEMM/GELU vendor path materializes the matmul in BF16 **before** its
+bias/GELU postprocess. An oracle reproducing that boundary has 0.0168% local L2,
+versus 0.3207% for a once-rounded FP64 affine/GELU oracle. This is a specific
+rounding difference, rather than evidence of an incorrect activation function.
+A private native prototype retained the matmul in FP32 until bias/GELU.
+Packed/independent execution and replay passed, but its FP32-relative whole-tower
+L2 changed from 1.576% to 1.153% on 12 patches and **worsened from 2.642% to
+3.655% on 640 patches**. The prototype was rejected, its source restored, and
+no expensive performance/quality matrix was run for this negative candidate.
+The GPQA server binary was verified unchanged. No production visual arithmetic
+or diagnostic threshold is changed.
 
 This PR does not implement visual-feature/KV reuse, add MTP to the Qwen27B
 runtime, or fix the Final branch's image/MTP row-verification decode issue.

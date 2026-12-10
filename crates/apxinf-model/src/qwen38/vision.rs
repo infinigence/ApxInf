@@ -550,6 +550,10 @@ fn forward_device(
 
     for (block_index, block) in weights.blocks.iter().enumerate() {
         gemm_bias_into(ctx, &normed, &block.qkv_w, &block.qkv_b, &mut qkv)?;
+        if block_index == 0 {
+            dump_vision_stage("block_00_norm1", &normed)?;
+            dump_vision_stage("block_00_qkv", &qkv)?;
+        }
         ops::split_qkv_axial_rope(
             ctx,
             ops::AxialRopeArgs {
@@ -563,6 +567,11 @@ fn forward_device(
                 numerics: ops::AxialRopeNumerics::Flexible,
             },
         )?;
+        if block_index == 0 {
+            dump_vision_stage("block_00_query", &query)?;
+            dump_vision_stage("block_00_key", &key)?;
+            dump_vision_stage("block_00_value", &value)?;
+        }
         // Dense Attention, not `ops::segmented_attention`: a single image is
         // one unsegmented span, and only the dense semantic has FA2 registered
         // as a candidate. The segmented semantic carries one shape-general
@@ -577,6 +586,9 @@ fn forward_device(
                 &mut attn,
             ),
         )?;
+        if block_index == 0 {
+            dump_vision_stage("block_00_attention", &attn)?;
+        }
         gemm_bias_into(
             ctx,
             &attn.reshape(vec![patches, VISION_HIDDEN])?,
