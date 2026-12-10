@@ -3,7 +3,95 @@ use crate::{protocol::ChatCompletionMessage, ApiError};
 use apxinf_model::vision_preprocess::DecodedImage;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 use std::io::Cursor;
+use std::sync::Mutex;
+
+/// Router-local, model-independent RGB cache. Encoded bytes identify content;
+/// each request receives its own RGB buffer, never mutable shared storage.
+pub(crate) struct DecodedImageCache {
+    entries: VecDeque<([u8; 32], DecodedImage)>,
+    bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+    hits: usize,
+}
+impl Default for DecodedImageCache {
+    fn default() -> Self {
+        Self::new(32, 64 * 1024 * 1024)
+    }
+}
+impl DecodedImageCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            bytes: 0,
+            max_entries,
+            max_bytes,
+            hits: 0,
+        }
+    }
+    fn get(
+        &mut self,
+        key: &[u8; 32],
+        limits: MediaLimits,
+        total: &mut usize,
+    ) -> Result<Option<DecodedImage>, String> {
+        let Some(index) = self.entries.iter().position(|(k, _)| k == key) else {
+            return Ok(None);
+        };
+        let image = &self.entries[index].1;
+        admit_dimensions(image.width, image.height, limits, total)?;
+        let entry = self.entries.remove(index).unwrap();
+        let image = entry.1.clone();
+        self.entries.push_front(entry);
+        self.hits += 1;
+        Ok(Some(image))
+    }
+    fn insert(&mut self, key: [u8; 32], image: &DecodedImage) {
+        let bytes = image.rgb.len();
+        if self.max_entries == 0 || bytes > self.max_bytes {
+            return;
+        }
+        if let Some(i) = self.entries.iter().position(|(k, _)| *k == key) {
+            let (_, old) = self.entries.remove(i).unwrap();
+            self.bytes -= old.rgb.len();
+        }
+        while self.entries.len() >= self.max_entries || self.bytes + bytes > self.max_bytes {
+            self.bytes -= self.entries.pop_back().unwrap().1.rgb.len();
+        }
+        self.entries.push_front((key, image.clone()));
+        self.bytes += bytes;
+    }
+}
+
+fn admit_dimensions(
+    width: usize,
+    height: usize,
+    limits: MediaLimits,
+    total: &mut usize,
+) -> Result<(), String> {
+    if width > limits.image_dimension as usize || height > limits.image_dimension as usize {
+        return Err(format!(
+            "decoded image exceeds image_dimension={}",
+            limits.image_dimension
+        ));
+    }
+    let pixels = width
+        .checked_mul(height)
+        .ok_or("decoded pixel count overflow")?;
+    *total = total
+        .checked_add(pixels)
+        .filter(|&n| n <= limits.decoded_pixels)
+        .ok_or_else(|| {
+            format!(
+                "decoded images exceed decoded_pixels={}",
+                limits.decoded_pixels
+            )
+        })?;
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct MediaLimits {
@@ -42,8 +130,16 @@ impl MediaLimits {
 /// Only decoded RGB is sent to the inference queue; encoded request data never
 /// leaves memory. The caller runs this on its bounded blocking decoder pool.
 pub(crate) fn decode_messages(
+    messages: Vec<ChatCompletionMessage>,
+    limits: MediaLimits,
+) -> Result<(Vec<ChatCompletionMessage>, Vec<DecodedImage>), ApiError> {
+    decode_messages_cached(messages, limits, None)
+}
+
+pub(crate) fn decode_messages_cached(
     mut messages: Vec<ChatCompletionMessage>,
     limits: MediaLimits,
+    cache: Option<&Mutex<DecodedImageCache>>,
 ) -> Result<(Vec<ChatCompletionMessage>, Vec<DecodedImage>), ApiError> {
     let mut images = Vec::new();
     let mut total_pixels = 0usize;
@@ -98,7 +194,7 @@ pub(crate) fn decode_messages(
                         .get("url")
                         .and_then(Value::as_str)
                         .ok_or_else(|| invalid("image_url.url must be a base64 data URL", index))?;
-                    let image = decode_image(url, limits, &mut total_pixels)
+                    let image = decode_image(url, limits, &mut total_pixels, cache)
                         .map_err(|e| invalid(e, index))?;
                     images.push(image);
                     normalized.push(json!({"type":"image"}));
@@ -129,6 +225,7 @@ fn decode_image(
     url: &str,
     limits: MediaLimits,
     total_pixels: &mut usize,
+    cache: Option<&Mutex<DecodedImageCache>>,
 ) -> Result<DecodedImage, String> {
     let (header, data) = url
         .split_once(',')
@@ -153,6 +250,17 @@ fn decode_image(
     }
     if image::guess_format(&bytes).ok() != Some(format) {
         return Err("image bytes do not match their media type".into());
+    }
+    let key: [u8; 32] = Sha256::digest(&bytes).into();
+    if let Some(cache) = cache {
+        if let Some(image) =
+            cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key, limits, total_pixels)?
+        {
+            return Ok(image);
+        }
     }
     if format == ImageFormat::Png {
         let mut chunks = &bytes[8..];
@@ -187,18 +295,7 @@ fn decode_image(
         return Err("only 8-bit PNG/JPEG images are supported".into());
     }
     let (w, h) = decoder.dimensions();
-    let pixels = (w as usize)
-        .checked_mul(h as usize)
-        .ok_or("decoded pixel count overflow")?;
-    *total_pixels = total_pixels
-        .checked_add(pixels)
-        .filter(|&n| n <= limits.decoded_pixels)
-        .ok_or_else(|| {
-            format!(
-                "decoded images exceed decoded_pixels={}",
-                limits.decoded_pixels
-            )
-        })?;
+    admit_dimensions(w as usize, h as usize, limits, total_pixels)?;
     let orientation = decoder
         .orientation()
         .map_err(|e| format!("invalid image orientation: {e}"))?;
@@ -206,11 +303,18 @@ fn decode_image(
         DynamicImage::from_decoder(decoder).map_err(|e| format!("invalid image: {e}"))?;
     decoded.apply_orientation(orientation);
     let rgb = decoded.into_rgb8();
-    Ok(DecodedImage {
+    let image = DecodedImage {
         width: rgb.width() as usize,
         height: rgb.height() as usize,
         rgb: rgb.into_raw(),
-    })
+    };
+    if let Some(cache) = cache {
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, &image);
+    }
+    Ok(image)
 }
 
 #[cfg(test)]

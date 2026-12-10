@@ -151,13 +151,18 @@ fn load_qwen38(
     _backend: Arc<dyn Backend>,
     options: &LoadOptions,
 ) -> Result<LoadedModel> {
+    let cuda_images = match options.model_variant.as_deref() {
+        None | Some("auto") => true,
+        Some("cpu_preprocess") => false,
+        Some(other) => return Err(Error::Other(format!("qwen38 unsupported model variant '{other}'; use auto or cpu_preprocess"))),
+    };
     let model_dir = if path.is_dir() { path } else { path.parent().unwrap_or(Path::new(".")) };
     let (tensors, metadata) = apxinf_loader::safetensors::load_native_path(path)
         .map_err(|error| Error::Other(format!("load {}: {error}", path.display())))?;
     let config = apxinf_loader::safetensors::config_from_metadata(&metadata);
     let recipe = crate::auto::cuda_recipe_options(options)?;
     let contract = if tensors.contains_key("model.visual.patch_embed.proj.weight") {
-        let contract = crate::vision_preprocess::VisionContract::from_dir(model_dir, "qwen38", 1, DType::BF16)?;
+        let contract = crate::vision_preprocess::VisionContract::from_dir(model_dir, "qwen38", 16, DType::BF16)?;
         // The maintained Qwen38 kernel surface supports this checkpoint geometry.
         if (contract.patch_size, contract.temporal_patch_size, contract.spatial_merge_size) != (16, 2, 2) {
             return Err(Error::Other("preprocessor_config.json: unsupported patch_size/temporal_patch_size/merge_size for qwen38".into()));
@@ -171,6 +176,13 @@ fn load_qwen38(
         recipe.online_tune,
         recipe.cache_dir,
     )?;
+    model.set_cuda_image_preprocessing(cuda_images);
+    if let Some(max_bytes) = options.encoder_cache_budget_bytes {
+        model.set_encoder_cache_limits(crate::bounded_cache::CacheLimits {
+            max_bytes,
+            ..crate::qwen38::DEFAULT_ENCODER_CACHE_LIMITS
+        })?;
+    }
     if let Some(contract) = contract { model.set_vision_contract(contract); }
     Ok(LoadedModel::text(Box::new(model)))
 }

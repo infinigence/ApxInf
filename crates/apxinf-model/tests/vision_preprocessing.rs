@@ -195,3 +195,150 @@ fn image_budget_and_placeholder_errors_are_rejected_before_pixel_work() {
         .to_string();
     assert!(error.contains("prompt limit"));
 }
+
+/// Exact CUDA-vs-CPU patch acceptance, including transfers, plan replacement
+/// and a retained output across subsequent requests. Run under the board lease.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires CUDA; includes a short and formal preprocessing A/B"]
+fn cuda_canonicalization_matches_frozen_cpu_and_measures_complete_boundary() {
+    use apxinf_cuda_new::{transfers, CudaContext};
+    use apxinf_model::vision_preprocess::CudaVisionPreprocessor;
+    use std::time::Instant;
+    let ctx = CudaContext::new(0).unwrap();
+    let contract = VisionContract::from_dir(&fixtures(), "qwen38", 16, DType::BF16).unwrap();
+    let input = vec![contract.image_token_id; 3];
+    let images = vec![
+        rgb("non-square", 517, 281),
+        rgb("scale-up", 17, 31),
+        rgb("other", 320, 192),
+    ];
+    let expected = contract.prepare(&input, &images, usize::MAX).unwrap();
+    let mut gpu = CudaVisionPreprocessor::default();
+    let got = gpu
+        .prepare(&ctx, &contract, &input, &images, usize::MAX)
+        .unwrap();
+    assert_eq!(got.tokens, expected.tokens);
+    assert_eq!(got.grid, expected.grid);
+    let actual = transfers::to_cpu(&got.pixels)
+        .unwrap()
+        .to_f32_vec()
+        .unwrap();
+    let expected_values = expected.pixels.to_f32_vec().unwrap();
+    let differences: Vec<_> = actual
+        .iter()
+        .zip(&expected_values)
+        .enumerate()
+        .filter(|(_, (a, b))| a != b)
+        .take(5)
+        .collect();
+    assert!(
+        differences.is_empty(),
+        "first differing patches: {:?}",
+        differences
+    );
+    // Shape changes cannot invalidate caller-owned patches from a prior request.
+    gpu.prepare(
+        &ctx,
+        &contract,
+        &[contract.image_token_id],
+        &images[..1],
+        usize::MAX,
+    )
+    .unwrap();
+    let actual = transfers::to_cpu(&got.pixels)
+        .unwrap()
+        .to_f32_vec()
+        .unwrap();
+    let expected_values = expected.pixels.to_f32_vec().unwrap();
+    let differences: Vec<_> = actual
+        .iter()
+        .zip(&expected_values)
+        .enumerate()
+        .filter(|(_, (a, b))| a != b)
+        .take(5)
+        .collect();
+    assert!(
+        differences.is_empty(),
+        "first differing patches: {:?}",
+        differences
+    );
+    assert!(gpu.prepare(&ctx, &contract, &input, &images, 1).is_err());
+    // Downscale uses the same checkpoint-independent geometry policy. This
+    // fixture contract deliberately selects a smaller pixel budget; production
+    // always reads its own unchanged checkpoint budget.
+    let mut downscale = contract.clone();
+    downscale.max_pixels = 65536;
+    let down = downscale.prepare(&input, &images, usize::MAX).unwrap();
+    let down_gpu = gpu
+        .prepare(&ctx, &downscale, &input, &images, usize::MAX)
+        .unwrap();
+    let down_values = down.pixels.to_f32_vec().unwrap();
+    let got_values = transfers::to_cpu(&down_gpu.pixels)
+        .unwrap()
+        .to_f32_vec()
+        .unwrap();
+    assert!(
+        down_values == got_values,
+        "CUDA downscale changed normalized patch values"
+    );
+    let invalid = DecodedImage {
+        rgb: vec![],
+        width: 10,
+        height: 10,
+    };
+    assert!(gpu
+        .prepare(
+            &ctx,
+            &contract,
+            &[contract.image_token_id],
+            &[invalid],
+            usize::MAX
+        )
+        .is_err());
+    let mut unsupported = contract.clone();
+    unsupported.image_mean[1] = 0.4;
+    assert!(gpu
+        .prepare(&ctx, &unsupported, &input, &images, usize::MAX)
+        .is_err());
+    unsupported = contract.clone();
+    unsupported.pixel_dtype = DType::F32;
+    assert!(gpu
+        .prepare(&ctx, &unsupported, &input, &images, usize::MAX)
+        .is_err());
+    for (w, h) in [(256, 256), (1024, 768), (1920, 1080)] {
+        let frames = vec![rgb("perf", w, h), rgb("perf", h, w)];
+        let ids = [contract.image_token_id; 2];
+        let mut measurements = Vec::new();
+        for arm in ["cpu", "cuda"] {
+            let mut times = Vec::new();
+            let repeats: usize = std::env::var("APXINF_PREPROCESS_REPEATS")
+                .unwrap_or_else(|_| "3".into())
+                .parse()
+                .unwrap();
+            for i in 0..2 + repeats {
+                let start = Instant::now();
+                let out = if arm == "cpu" {
+                    let mut out = contract.prepare(&ids, &frames, usize::MAX).unwrap();
+                    out.pixels = transfers::to_cuda(&out.pixels, ctx.device_id()).unwrap();
+                    ctx.synchronize().unwrap();
+                    out
+                } else {
+                    gpu.prepare(&ctx, &contract, &ids, &frames, usize::MAX)
+                        .unwrap()
+                };
+                let elapsed = start.elapsed().as_secs_f64() * 1000.;
+                assert_eq!(out.grid.len(), 2);
+                if i >= 2 {
+                    times.push(elapsed);
+                }
+            }
+            times.sort_by(f64::total_cmp);
+            measurements.push(serde_json::json!({"arm":arm,"median_ms":(times[(times.len()-1)/2]+times[times.len()/2])/2.,"samples_ms":times}));
+        }
+        println!(
+            "preprocess_benchmark {}",
+            serde_json::json!({"width":w,"height":h,"images":2,"warmups":2,"measurements": std::env::var("APXINF_PREPROCESS_REPEATS").unwrap_or_else(|_| "3".into()),"median_ms":measurements})
+        );
+    }
+}

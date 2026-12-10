@@ -1,6 +1,6 @@
 # Qwen3.8-27B-NVFP4
 
-Text LLM with 64 layers — 48 Gated DeltaNet (linear attention) + 16 full
+Vision-language model with 64 language layers — 48 Gated DeltaNet (linear attention) + 16 full
 attention — quantized to mixed NVFP4/FP8 by NVIDIA ModelOpt. ApxInf runs it
 on Jetson AGX Thor (sm_110): batch 1, BF16 KV cache, CUDA-graph decode.
 
@@ -72,41 +72,146 @@ is wanted, and raise `--max-tokens` accordingly.
 | `--no-eos-stop` | fixed-length generation |
 | `--sample --temperature T --top-k K --top-p P --seed S` | categorical sampling |
 
-Latency notes: the first process on a machine additionally pays one-time
-kernel autotuning (recipes persist under `/tmp/apxinf-qwen38-*-recipes`);
-each CLI invocation pays weight loading and one CUDA-graph capture. A
-resident process reaches steady state from its second generation.
+Typical demonstrations are text chat/reasoning, image description or OCR, and
+comparison of two ordered screenshots or document images. The HTTP interface
+accepts those image/text blocks as described below; the color-order examples in
+the validation report are protocol smoke tests, not a task-quality benchmark.
+
+Latency notes: online autotuning is disabled by default. A missing recipe
+uses an inference fallback, which can make prefill substantially slower;
+additional warm-up generations do not enable tuning. Explicit preparation
+pays the tuning cost and persists recipes. The default directory is
+`configs/tuning/nvidia/thor-sm110/cuda<version>-cublas<version>/`, relative to
+the working directory. Each CLI invocation also pays weight loading and one
+CUDA-graph capture.
+
+## Ordered image and text requests
+
+Build with `--features cuda,server` and start a resident server:
+
+```bash
+./target/release/apxinf serve \
+    --model <path-to-Qwen3.8-27B-NVFP4> --device cuda:0 \
+    --served-model-name qwen27b --port 8000 \
+    --tuning-dir <absolute-recipe-directory>
+```
+
+Supply several `image_url` blocks and text blocks in the OpenAI request's
+`messages[].content` array. Images must be inline PNG/JPEG base64 data URLs;
+remote HTTP URLs are not fetched. Anthropic image blocks use the same decoded
+RGB pipeline. See the [serving request example](../crates/apxinf-serving/README.md#image-input).
+
+The checkpoint owns resize policy, normalization, patch layout and image-token
+expansion. CUDA preprocessing preserves the CPU processor's uint8 antialiased
+bicubic coefficient rounding and FP32-normalize-to-BF16 values. It reuses backend
+resize/patch operators; the serving RGB cache is independent of this model and
+device. `--model-variant cpu_preprocess` selects the original CPU processor for
+comparison; omitted/`auto` selects CUDA for supported equal-RGB normalization.
+Other normalization configurations retain CPU preprocessing.
+
+Only the Qwen38 adapter currently selects `vision_preprocess/cuda.rs`; other
+adapters keep their existing preprocessing path. The CUDA implementation accepts
+BF16 patch16/temporal2/merge2 inputs with equal RGB normalization parameters.
+The parent `vision_preprocess.rs` retains the shared checkpoint contract, image
+admission and token/grid planning, plus the CPU implementation used by other
+backends and numerical tests. The tower's 5120-wide output projection is
+downstream of this preprocessing contract.
+
+Each of up to 16 still images has its own position grid and independent visual
+attention span. Image features are concatenated in input order and projected
+to this checkpoint's 5120-wide language embeddings. The prepared visual profile
+is keyed by the ordered grids, with stable staging buffers across input-address
+changes. This shares no weights or family code with the 35B MoE model.
+
+Image count includes conversation history. The existing image-byte, decoded-pixel
+and expanded-prompt limits still apply. Decoded RGB reuse avoids container
+decoding only; it does not cache visual embeddings or language KV state.
 
 ## Benchmarking
 
+For ordered-image HTTP measurements, CPU/CUDA preprocessing comparisons,
+BLINK multi-view results and the unresolved independent-reference discrepancy,
+see [multimodal validation](qwen38-multimodal-validation.md).
+
 ```bash
 cargo run -p apxinf-model --features cuda --release --example qwen38_bench -- \
-    <path-to-Qwen3.8-27B-NVFP4> --prompt-len 2048 --max-new 128 --repeats 3
+    <path-to-Qwen3.8-27B-NVFP4> --prompt-len 2048 --max-new 128 \
+    --prepare --tuning-path ./devlocal/qwen38-bench/recipes
+
+cargo run -p apxinf-model --features cuda --release --example qwen38_bench -- \
+    <path-to-Qwen3.8-27B-NVFP4> --prompt-len 2048 --max-new 128 --repeats 11 \
+    --tuning-path ./devlocal/qwen38-bench/recipes
 ```
+
+`--prepare` enables tuning in a separate process, verifies two deterministic
+generations and exits without reporting latency statistics. The measurement
+process disables tuning. Keep checkpoint, shapes, toolkit, kernel build and
+recipe directory identical between the two commands; repeat preparation when
+they change. Existing `APXINF_QWEN38_GEMM_TUNE_CACHE` and
+`APXINF_QWEN38_TUNE_CACHE` overrides still take precedence for their operations;
+unset them when using the explicit directory above, or keep them identical
+throughout preparation and measurement. Without `--tuning-path`, both modes
+use the default hardware/toolkit directory from the same working directory.
 
 Deterministic prompt through the public entry (`AutoModel` →
 `generate_streaming`); JSON per repeat plus a summary. Repeat 0 is the
 warm-up and excluded from the means. The run asserts identical tokens
 across repeats.
 
-Jetson AGX Thor, locked clocks (1575 MHz GPC):
+2026-12-10, Thor-1 / CUDA 13.0, fixed MAXN clocks (1575 MHz GPC,
+2601 MHz CPU, 4266 MHz EMC), NVFP4/FP8 weights and BF16 KV:
 
 | Metric | Steady state |
 |---|---:|
-| TTFT, 2048-token prompt | 534 ms |
-| Decode | 78.1 ms/token (12.8 tok/s) |
+| Prefill / TTFT, 2048-token prompt | 447.3 ms |
+| Decode | 13.07 tok/s |
+
+The table uses means from ten generations after two excluded warmups, with
+128 generated tokens and 127 decode intervals per generation. The example
+marks repeat 0 as warmup; to reproduce this table, also discard repeat 1 and
+average repeats 2–11 from the command above, rather than its 11-sample summary.
+All generated token sequences are identical. Preparation is a separate process;
+the 12 recipe files remain unchanged during measurement. Selection reports
+contain only `source=recipe` or `source=memory-recipe`, with no tuning or fallback.
+
+The initial process showed a timing step and is retained as an unqualified
+run. A complete second process, using the same frozen recipes and counting
+all ten measured generations, gives the table above; its decode rates range
+from 13.065 to 13.070 tok/s. This is a refreshed absolute measurement, not a
+paired demonstration of a new decode-kernel speedup or an MTP result.
+Evidence and local validation tools are retained under
+`devlocal/qwen27b-multi-image/text-bench/`.
+Benchmark source revision: `167b7d8d`; binary SHA256:
+`fc3d3b5982d03ab89364c1c2ba25fce06e969f081adac32f441e5eadfbd1930f`.
+Recipe-set SHA256:
+`70730ad0c32cad72ed0ca0141eda45f44a8b30d281673a1a327f6752dfb4e625`.
 
 ## Correctness
+
+Task accuracy and tensor numerical agreement are separate checks.
+[GPQA Diamond](https://github.com/idavidrein/gpqa) evaluates text reasoning and
+has not been measured on this 27B checkpoint in ApxInf. Historical 35B-A3B GPQA
+runs and an original model's published scores cannot be reused as this result.
+For vision, [MMMU](https://github.com/MMMU-Benchmark/MMMU) covers multimodal
+understanding/reasoning; OCRBench targets text recognition, while
+[BLINK](https://huggingface.co/datasets/BLINK-Benchmark/BLINK) includes multi-view
+perception. This PR's complete BLINK Multi-view_Reasoning validation subtask
+scores **57/133 (42.86%)** in both preprocessing arms. This low subtask score is
+not an overall BLINK score or a qualification of general task quality. Any
+future engine comparison must use the same checkpoint, prompts, thinking mode,
+sampling, output budget and scoring protocol. See the
+[validation report](qwen38-multimodal-validation.md) for current evidence.
 
 - Quantizer contract suites: `qwen38_fp8_quant_contract`,
   `qwen38_nvfp4_quant_contract` (`apxinf-cuda-new`).
 - The 2048-token end-to-end benchmark exercises `ops::gemm_swiglu` with the
-  block-quantized binding in every layer, checks deterministic generated tokens, and compares the token
-  hash with the accepted reference run. Other prompt lengths exercise the
-  generic fallback.
+  block-quantized binding in every layer and checks identical generated tokens
+  across repeats. Other prompt lengths exercise the generic fallback.
 
 ## Limitations
 
-- Batch 1, text only; prompt + generation bounded by the KV capacity fixed
+- Batch 1, text and up to 16 still images; prompt + generation bounded by the KV capacity fixed
   at load (`max_seq_len`, minimum 4096).
+- Video is not supported. Visual execution uses one prepared dense-attention
+  traversal per image, rather than a fused variable-length multi-image kernel.
 - Validated on sm_110 only.
