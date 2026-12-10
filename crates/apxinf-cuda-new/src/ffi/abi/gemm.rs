@@ -70,6 +70,40 @@ pub(crate) struct Choice {
 }
 
 unsafe extern "C" {
+    pub(crate) fn apxinf_gemm_candidate_layouts(
+        runtime: Runtime,
+        spec: *const Spec,
+        policy: *const Policy,
+        layouts: *mut u32,
+    ) -> i32;
+    pub(crate) fn apxinf_gemm_get_choice(execution: Execution, choice: *mut Choice) -> i32;
+    pub(crate) fn apxinf_gemm_scratch_bytes(execution: Execution) -> u64;
+    pub(crate) fn apxinf_gemm_bind_scratch(
+        execution: Execution,
+        buffer: *mut c_void,
+        bytes: u64,
+    ) -> i32;
+    pub(crate) fn apxinf_gemm_destroy(execution: Execution);
+    pub(crate) fn apxinf_gemm_nvfp4_scale_buffer_bytes(rows: i64, k: i64, sf_vec_size: u32) -> u64;
+    #[cfg(test)]
+    pub(crate) fn apxinf_gemm_summary(execution: Execution) -> *const c_char;
+    #[cfg(test)]
+    #[cfg(test)]
+    pub(crate) fn apxinf_gemm_execution_weight_prepack_count(execution: Execution) -> u64;
+
+    #[cfg(test)]
+    pub(crate) fn apxinf_gemm_test_seed_recipe(
+        spec: *const Spec,
+        policy: *const Policy,
+        device: i32,
+        provider_id: u32,
+        implementation_id: u32,
+        implementation_version: u32,
+        configuration: i32,
+    ) -> i32;
+}
+
+device_work_abi! {
     pub(crate) fn apxinf_gemm_fp8_gemv(
         weight: *const c_void,
         activation: *const c_void,
@@ -99,13 +133,6 @@ unsafe extern "C" {
         weight_layout: *mut u32,
     ) -> i32;
     pub(crate) fn apxinf_gemm_enqueue(execution: Execution) -> i32;
-    pub(crate) fn apxinf_gemm_candidate_layouts(
-        runtime: Runtime,
-        spec: *const Spec,
-        policy: *const Policy,
-        layouts: *mut u32,
-    ) -> i32;
-    pub(crate) fn apxinf_gemm_get_choice(execution: Execution, choice: *mut Choice) -> i32;
     pub(crate) fn apxinf_gemm_prepare_choice(
         runtime: Runtime,
         spec: *const Spec,
@@ -124,14 +151,6 @@ unsafe extern "C" {
         target_layout: u32,
         stream: CudaStream,
     ) -> i32;
-    pub(crate) fn apxinf_gemm_scratch_bytes(execution: Execution) -> u64;
-    pub(crate) fn apxinf_gemm_bind_scratch(
-        execution: Execution,
-        buffer: *mut c_void,
-        bytes: u64,
-    ) -> i32;
-    pub(crate) fn apxinf_gemm_destroy(execution: Execution);
-    pub(crate) fn apxinf_gemm_nvfp4_scale_buffer_bytes(rows: i64, k: i64, sf_vec_size: u32) -> u64;
     pub(crate) fn apxinf_gemm_nvfp4_pack_block_scales(
         source_row_major: *const c_void,
         destination: *mut c_void,
@@ -191,11 +210,6 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
     #[cfg(test)]
-    pub(crate) fn apxinf_gemm_summary(execution: Execution) -> *const c_char;
-    #[cfg(test)]
-    #[cfg(test)]
-    pub(crate) fn apxinf_gemm_execution_weight_prepack_count(execution: Execution) -> u64;
-    #[cfg(test)]
     pub(crate) fn apxinf_gemm_test_validate_candidates(
         runtime: Runtime,
         spec: *const Spec,
@@ -203,16 +217,5 @@ unsafe extern "C" {
         bindings: *const Bindings,
         expected_output: *const f32,
         expected_output_len: u64,
-    ) -> i32;
-
-    #[cfg(test)]
-    pub(crate) fn apxinf_gemm_test_seed_recipe(
-        spec: *const Spec,
-        policy: *const Policy,
-        device: i32,
-        provider_id: u32,
-        implementation_id: u32,
-        implementation_version: u32,
-        configuration: i32,
     ) -> i32;
 }

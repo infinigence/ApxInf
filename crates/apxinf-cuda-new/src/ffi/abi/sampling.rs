@@ -2,7 +2,7 @@ use std::ffi::c_void;
 
 pub(crate) use super::types::CudaStream;
 
-unsafe extern "C" {
+device_work_abi! {
     pub(crate) fn apxinf_sampling_argmax(
         logits: *const c_void,
         index: *mut c_void,
@@ -16,7 +16,7 @@ mod fixed_launchers {
 
     use crate::ffi::raw::cuda_runtime::{cudaError_t, cudaStream_t};
 
-    unsafe extern "C" {
+    device_work_abi! {
         pub(crate) fn apxinf_sampling_suppress_logits_bf16(
             logits: *mut c_void,
             ids: *const u32,

@@ -50,6 +50,9 @@ pub fn rgb_patch2x2(ctx: &CudaContext, input: &CudaBuffer, output: &Tensor) -> R
     if out.device() != ctx.device_id() || out.len() != count * 2 {
         return Err(invalid());
     }
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
     crate::workspace::validate_capture_target(ctx.device_id(), ctx.stream().handle() as usize)?;
     let key = ExecutionKey {
         input: input.ptr() as usize,

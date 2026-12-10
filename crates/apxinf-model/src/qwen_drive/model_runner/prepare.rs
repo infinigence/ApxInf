@@ -12,6 +12,12 @@ use apxinf_core::{DType, Device, Error, Graph, NormalGenerator, Result, Sampling
 #[cfg(test)]
 use std::sync::Arc;
 use std::{cell::RefCell, rc::Rc};
+
+/// Logical bound on activation offsets during virtual measurement. It reserves
+/// no device memory: the final arena is allocated at the measured peak. The
+/// value is the real reservation the direct plan made before measurement, so
+/// any profile that prepared before still fits.
+const MEASUREMENT_ADDRESS_SPACE_BYTES: usize = 32 << 30;
 struct WorkspaceExecution<'a> {
     workspace: &'a ops::ExecutionSession,
     usage: Vec<usize>,
@@ -160,8 +166,8 @@ impl DirectPlan {
         let generator = backend.create_normal_generator(inputs.noise.clone())?;
         // One arena is reused sequentially for Vision, Language and Action inside
         // the same graph. Only persistent visual features and shared KV cross phases.
-        let bytes = 32usize * (1 << 30);
-        let workspace = ops::ExecutionSession::with_capacity(bytes, ctx.device_id())?;
+        let workspace =
+            ops::ExecutionSession::with_virtual_capacity(MEASUREMENT_ADDRESS_SPACE_BYTES)?;
         let noise_workspace =
             ops::ExecutionSession::with_capacity(inputs.noise.numel() * 4 + 256, ctx.device_id())?;
         let spec = sample.observation.inference_spec();
@@ -189,69 +195,88 @@ impl DirectPlan {
             fallback: None,
             model,
         };
-        {
-            let valid = validate(&plan.model, sample)?;
-            let mut mutable = plan.mutable.borrow_mut();
-            plan.bind(sample, &valid, &mut mutable)?;
-            // Resolve address-dependent native resources before capture. The
-            // complete forward is one cuda-new session traversal; phase
-            // boundaries remain a model-level diagnostic only.
-            let mut preflight = WorkspaceExecution {
-                workspace: &plan.workspace,
-                usage: Vec::new(),
-            };
-            let output = match ops::prepare_with_session(&plan.workspace, || {
-                plan.model
-                    .forward_direct(&plan.inputs, &mut mutable.state, &mut preflight)
-            }) {
-                Ok(output) => output,
-                Err(error) => {
-                    // A partial RGB frame sequence can have queued work.
-                    backend.synchronize()?;
-                    return Err(error);
-                }
-            };
-            eprintln!(
-                "qwen_drive prepared workspace: reserved={} bytes, phase_used={:?}",
-                plan.workspace.capacity(),
-                preflight.usage
-            );
-            backend.synchronize()?;
-            // The preflight result is not externally visible. Retaining its
-            // workspace lease while capturing the same traversal changes the
-            // deterministic allocation addresses and misses pointer-bound
-            // native execution entries (notably GEMM output bindings).
-            drop(output);
-            if policy != ExecutionPolicy::Eager {
-                let mut captured = WorkspaceExecution {
-                    workspace: &plan.workspace,
-                    usage: Vec::new(),
-                };
-                match backend.capture_graph(|| {
-                    let output = ops::with_session(&plan.workspace, || {
-                        plan.model
-                            .forward_direct(&plan.inputs, &mut mutable.state, &mut captured)
-                    })?;
-                    validate_phase_usage(&preflight.usage, &captured.usage)?;
-                    Ok(output)
-                }) {
-                    Ok((graph, output)) => {
-                        // Complete first-launch setup before reporting Ready.
-                        graph.replay()?;
-                        backend.synchronize()?;
-                        plan.graph = Some(graph);
-                        plan.output = output;
-                    }
-                    Err(error) if policy == ExecutionPolicy::PreferGraph => {
-                        plan.fallback = Some(error.to_string());
-                        eprintln!("qwen_drive whole-model capture fell back to eager: {error}");
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-        }
+        plan.preflight_and_capture(sample, policy)?;
         Ok(plan)
     }
+
+    /// Bind `sample`, size the virtual arena by measurement, run the real
+    /// preflight on the final arena, then capture unless the policy is eager.
+    /// `validate_phase_usage` asserts the capture reproduces the preflight
+    /// layout exactly.
+    fn preflight_and_capture(
+        &mut self,
+        sample: &VlaRequest<'_>,
+        policy: ExecutionPolicy,
+    ) -> Result<()> {
+        let backend = self.model.backend().clone();
+        let device = backend.context().device_id();
+        let valid = validate(&self.model, sample)?;
+        let mut mutable = self.mutable.borrow_mut();
+        self.bind(sample, &valid, &mut mutable)?;
+        // `prepare_right_sized` measures the forward on the virtual arena,
+        // allocates the arena at that peak and runs the real preflight. The
+        // forward resets the recurrent state first, so both traversals start
+        // from the same state.
+        let prepared = self.workspace.prepare_right_sized(device, |session| {
+            let mut execution = WorkspaceExecution {
+                workspace: session,
+                usage: Vec::new(),
+            };
+            let output = ops::prepare_with_session(session, || {
+                self.model
+                    .forward_direct(&self.inputs, &mut mutable.state, &mut execution)
+            })?;
+            Ok((output, execution.usage))
+        });
+        let (output, preflight_usage) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                // A partial RGB frame sequence can have queued work.
+                backend.synchronize()?;
+                return Err(error);
+            }
+        };
+        eprintln!(
+            "qwen_drive prepared workspace: reserved={} bytes, phase_used={:?}",
+            self.workspace.capacity(),
+            preflight_usage
+        );
+        backend.synchronize()?;
+        // The preflight result is not externally visible. Retaining its
+        // workspace lease while capturing the same traversal changes the
+        // deterministic allocation addresses and misses pointer-bound native
+        // execution entries (notably GEMM output bindings).
+        drop(output);
+        if policy != ExecutionPolicy::Eager {
+            let mut captured = WorkspaceExecution {
+                workspace: &self.workspace,
+                usage: Vec::new(),
+            };
+            match backend.capture_graph(|| {
+                let output = ops::with_session(&self.workspace, || {
+                    self.model
+                        .forward_direct(&self.inputs, &mut mutable.state, &mut captured)
+                })?;
+                validate_phase_usage(&preflight_usage, &captured.usage)?;
+                Ok(output)
+            }) {
+                Ok((graph, output)) => {
+                    // Complete first-launch setup before reporting Ready.
+                    graph.replay()?;
+                    backend.synchronize()?;
+                    self.graph = Some(graph);
+                    self.output = output;
+                }
+                Err(error) if policy == ExecutionPolicy::PreferGraph => {
+                    self.fallback = Some(error.to_string());
+                    eprintln!("qwen_drive whole-model capture fell back to eager: {error}");
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
     fn bind(
         &self,
         request: &VlaRequest<'_>,

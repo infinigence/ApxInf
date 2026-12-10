@@ -72,6 +72,9 @@ pub fn argmax(ctx: &CudaContext, args: ArgmaxArgs<'_>) -> Result<()> {
     }
     let logits = tensor_buffer(ctx, args.logits, DType::BF16, count, "logits")?;
     let index = tensor_buffer(ctx, args.index, DType::I32, 1, "index")?;
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
     if let Some(remap) = args.remap {
         let remap = tensor_buffer(ctx, remap, DType::I32, count, "remap")?;
         unsafe {
@@ -170,6 +173,9 @@ pub fn exponential_race_sample(
     }
     let seen = tensor_buffer(ctx, args.seen, DType::I8, seen_count, "seen")?;
     let output = tensor_buffer(ctx, args.output, DType::I32, 4, "output")?;
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
     unsafe {
         status::check(sampling_abi::apxinf_sampling_exponential_race(
             logits.ptr(),

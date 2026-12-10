@@ -6,6 +6,9 @@ use crate::CudaContext;
 use std::rc::Rc;
 
 pub(crate) fn execute(ctx: &CudaContext, normalized: Normalized) -> Result<()> {
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
     crate::workspace::validate_capture_target(
         ctx.device_id(),
         normalized.bindings.stream as usize,

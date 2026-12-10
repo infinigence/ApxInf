@@ -53,6 +53,9 @@ pub fn append(
             ),
         ],
     )?;
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
     let status = unsafe {
         match dtype {
             DType::F32 => abi::apxinf_cache_fixed_decode_append_f32(
@@ -116,6 +119,9 @@ pub fn append_at(
         ],
     )?;
     require_address(ctx, "KV append", "position", position, 4)?;
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
     let status = unsafe {
         match dtype {
             DType::F32 => abi::apxinf_cache_fixed_decode_append_decode_f32(
@@ -206,6 +212,9 @@ pub fn write_kv_cache_token(
     meta.retain();
     crate::workspace::retain_buffer(&input_buffer);
     crate::workspace::retain_buffer(&cache_buffer);
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
     crate::workspace::validate_capture_target(ctx.device_id(), ctx.stream().handle() as usize)?;
     let status = unsafe {
         abi::apxinf_cache_write_token(

@@ -94,12 +94,24 @@ pub(crate) struct GateBindings {
 pub(crate) type Execution = *mut c_void;
 
 unsafe extern "C" {
+    pub(crate) fn apxinf_decode_attention_workspace_bytes() -> i64;
+    pub(crate) fn apxinf_attention_scratch_bytes(execution: Execution) -> u64;
+    pub(crate) fn apxinf_attention_bind_scratch(
+        execution: Execution,
+        buffer: *mut c_void,
+        bytes: u64,
+    ) -> i32;
+    pub(crate) fn apxinf_attention_destroy(execution: Execution);
+    #[cfg(test)]
+    pub(crate) fn apxinf_attention_summary(execution: Execution) -> *const c_char;
+}
+
+device_work_abi! {
     pub(crate) fn apxinf_attention_gate_launch(
         runtime: Runtime,
         spec: *const GateSpec,
         bindings: *const GateBindings,
     ) -> i32;
-    pub(crate) fn apxinf_decode_attention_workspace_bytes() -> i64;
     pub(crate) fn apxinf_decode_attention(
         runtime: Runtime,
         query: *const c_void,
@@ -120,15 +132,6 @@ unsafe extern "C" {
         execution: *mut Execution,
     ) -> i32;
     pub(crate) fn apxinf_attention_enqueue(execution: Execution) -> i32;
-    pub(crate) fn apxinf_attention_scratch_bytes(execution: Execution) -> u64;
-    pub(crate) fn apxinf_attention_bind_scratch(
-        execution: Execution,
-        buffer: *mut c_void,
-        bytes: u64,
-    ) -> i32;
-    pub(crate) fn apxinf_attention_destroy(execution: Execution);
-    #[cfg(test)]
-    pub(crate) fn apxinf_attention_summary(execution: Execution) -> *const c_char;
     #[cfg(test)]
     pub(crate) fn apxinf_attention_test_validate_candidates(
         runtime: Runtime,
@@ -140,7 +143,7 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-unsafe extern "C" {
+device_work_abi! {
     pub(crate) fn apxinf_attention_fixed_decode_softmax_decode_f32(
         scores: *const c_void,
         output: *mut c_void,
@@ -188,7 +191,7 @@ mod fixed_launchers {
 
     use crate::ffi::raw::cuda_runtime::{cudaError_t, cudaStream_t};
 
-    unsafe extern "C" {
+    device_work_abi! {
         // FIX (implement_r8): tiled block-per-row softmax (fp32 in, bf16 out) for the
         // route-3 composed vision attention; defined in adapters/custom_kernels.cu.
         pub(crate) fn apxinf_attention_row_softmax_f32_bf16(
