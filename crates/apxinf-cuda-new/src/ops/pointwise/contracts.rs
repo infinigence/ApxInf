@@ -531,10 +531,21 @@ mod activation_abi_regression {
     #[test]
     fn vision_activation_keeps_existing_codes_and_uses_a_new_value() {
         // These are stable native ABI values, not Rust enum discriminants.
-        let codes = [A::None, A::Gelu, A::Silu, A::GeluExact, A::Relu,
-            A::Mish, A::Tanh, A::LeakyRelu, A::Sigmoid,
-            A::LeakyReluOnePercent, A::ReluSquared, A::GeluTanhExp2]
-            .map(A::code);
-        assert_eq!(codes, [0,1,2,3,4,5,6,7,8,9,10,11]);
+        let codes = [
+            A::None,
+            A::Gelu,
+            A::Silu,
+            A::GeluExact,
+            A::Relu,
+            A::Mish,
+            A::Tanh,
+            A::LeakyRelu,
+            A::Sigmoid,
+            A::LeakyReluOnePercent,
+            A::ReluSquared,
+            A::GeluTanhExp2,
+        ]
+        .map(A::code);
+        assert_eq!(codes, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     }
 }
