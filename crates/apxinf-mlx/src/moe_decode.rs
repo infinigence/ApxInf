@@ -135,6 +135,39 @@ struct apxinf_router_topk<bfloat16_t, NE> {
     }
     apxinf_router_topk_store<bfloat16_t, K>(sel_p, sel_i, lane, indices, scores);
   }
+
+  template <int K>
+  static METAL_FUNC void write_fused(
+      const device bfloat16_t* logits, uint lane, threadgroup uint* tg_rhs,
+      device uint32_t* indices, device bfloat16_t* scores, bool write_global) {
+    uint key[PER];
+    keys(logits, lane, key);
+    uint head[3];
+    top3(key, 0xffffffffu, head);
+    int left = 3;
+    float sel_p[K];
+    uint sel_i[K];
+    for (int j = 0; j < K; ++j) {
+      const uint sel = step(key, head, left);
+      sel_p[j] = sel == 0u ? -INFINITY : as_type<float>(((sel >> 16) - 1u) << 16);
+      sel_i[j] = sel == 0u ? uint(NE) : (sel & 0xffffu);
+    }
+    if (lane == 0u) {
+      for (uint j = 0; j < K; ++j) {
+        tg_rhs[j] = sel_i[j];
+      }
+      if (write_global) {
+        float total = 0.0f;
+        for (uint j = 0; j < K; ++j) {
+          total += sel_p[j];
+        }
+        for (uint j = 0; j < K; ++j) {
+          indices[j] = sel_i[j];
+          scores[j] = bfloat16_t(metal::precise::divide(sel_p[j], total));
+        }
+      }
+    }
+  }
 };
 "#;
 
@@ -175,6 +208,12 @@ inline float dequantize_e4m3(uint8_t x) {
   return float(*(thread fp8_e4m3*)(&x));
 }
 
+inline float dequantize_e4m3_raw(uint8_t bits) {
+  const uint16_t v = bits & 127u;
+  const uint16_t u = (v << 7) | (((v + 1u) >> 7) << 14) | (uint16_t(bits & 0x80u) << 8);
+  return float(as_type<half>(u));
+}
+
 inline float mxfp8_qdot8(
     const device uint8_t* w,
     const thread float* x_thread,
@@ -184,6 +223,25 @@ inline float mxfp8_qdot8(
     accum += x_thread[i] * dequantize_e4m3(w[i]);
   }
   return scale * accum;
+}
+
+inline float mxfp8_qdot8_fast(
+    const device uint8_t* w,
+    const thread float* x_thread,
+    float scale_x256) {
+  const uint2 w2 = *reinterpret_cast<const device uint2*>(w);
+  const uint w0 = w2.x;
+  const uint w1 = w2.y;
+  float accum = 0.0f;
+  accum += x_thread[0] * dequantize_e4m3_raw(uint8_t(w0));
+  accum += x_thread[1] * dequantize_e4m3_raw(uint8_t(w0 >> 8));
+  accum += x_thread[2] * dequantize_e4m3_raw(uint8_t(w0 >> 16));
+  accum += x_thread[3] * dequantize_e4m3_raw(uint8_t(w0 >> 24));
+  accum += x_thread[4] * dequantize_e4m3_raw(uint8_t(w1));
+  accum += x_thread[5] * dequantize_e4m3_raw(uint8_t(w1 >> 8));
+  accum += x_thread[6] * dequantize_e4m3_raw(uint8_t(w1 >> 16));
+  accum += x_thread[7] * dequantize_e4m3_raw(uint8_t(w1 >> 24));
+  return scale_x256 * accum;
 }
 
 #pragma clang fp contract(off)
@@ -235,6 +293,7 @@ inline bfloat16_t moe_exact_combine_row_bf16(
 pub struct FusedMoeDecode {
     router_topk: MetalKernel,
     gate_up_swiglu: MetalKernel,
+    router_gate_up_swiglu: MetalKernel,
     down_shared_combine: MetalKernel,
     down_shared_w8_combine: MetalKernel,
 }
@@ -256,6 +315,15 @@ impl FusedMoeDecode {
             &["y"],
             include_str!("../native/mxfp8_gather_gate_up_swiglu.metal"),
             MXFP8_MOE_HEADER,
+        )?;
+        let router_moe_header = format!("{ROUTER_TOPK_HEADER}\n{MXFP8_MOE_HEADER}");
+        let router_gate_up_swiglu = MetalKernel::new(
+            stream,
+            "apxinf_mxfp8_router_gather_gate_up_swiglu",
+            &["x", "w_gate", "s_gate", "w_up", "s_up", "logits"],
+            &["y", "indices", "scores"],
+            include_str!("../native/mxfp8_router_gather_gate_up_swiglu.metal"),
+            &router_moe_header,
         )?;
         let down_shared_combine = MetalKernel::new(
             stream,
@@ -279,6 +347,7 @@ impl FusedMoeDecode {
         Ok(Rc::new(Self {
             router_topk,
             gate_up_swiglu,
+            router_gate_up_swiglu,
             down_shared_combine,
             down_shared_w8_combine,
         }))
@@ -382,6 +451,88 @@ impl FusedMoeDecode {
         Ok(out.into_iter().next().unwrap())
     }
 
+    /// Fused router FP32 softmax + descending top-k + MXFP8 routed gate+up gather
+    /// + exact BF16 SwiGLU epilogue. Eliminates the separate 1-simdgroup
+    /// `router_softmax_topk` launch and returns `(y, indices, scores)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn router_gather_gate_up_swiglu(
+        &self,
+        x: &Array,
+        w_gate: &Array,
+        s_gate: &Array,
+        w_up: &Array,
+        s_up: &Array,
+        logits: &Array,
+        k: usize,
+        ni: usize,
+        top_k: usize,
+        nsg: usize,
+        rps: usize,
+    ) -> Result<(Array, Array, Array)> {
+        let shape = logits.shape();
+        if shape.len() != 3 || shape[0] != 1 || shape[1] != 1 || logits.dtype() != MlxDType::BF16 {
+            return Err(Error::Contract(
+                "router_gather_gate_up_swiglu requires [1, 1, NE] BF16 logits",
+            ));
+        }
+        let ne = shape[2];
+        if x.shape() != [1, 1, k]
+            || x.dtype() != MlxDType::BF16
+            || w_gate.dtype() != MlxDType::U32
+            || s_gate.dtype() != MlxDType::U8
+            || w_up.dtype() != MlxDType::U32
+            || s_up.dtype() != MlxDType::U8
+            || k % 256 != 0
+            || nsg == 0
+            || rps == 0
+            || ni % (nsg * rps) != 0
+            || ne == 0
+            || ne % 128 != 0
+            || ne > 4096
+            || top_k == 0
+            || top_k > ne
+        {
+            return Err(Error::Contract(
+                "router_gather_gate_up_swiglu operands violate MXFP8 kernel geometry",
+            ));
+        }
+        let n_y_tgs = ni / (nsg * rps);
+        // SAFETY: `logits` holds `NE` BF16 logits; `simd_gid == 0` computes exact top-k
+        // into `tg_rhs` (and `(tg_y == 0 && slot == 0)` writes `indices`/`scores`).
+        // Caller retains parent stacked weights/scales alive for offset-0 views.
+        let mut out = unsafe {
+            self.router_gate_up_swiglu.call(
+                &[
+                    x.clone(),
+                    w_gate.clone(),
+                    s_gate.clone(),
+                    w_up.clone(),
+                    s_up.clone(),
+                    logits.clone(),
+                ],
+                &[
+                    (&[1, 1, top_k, 1, ni], MlxDType::BF16),
+                    (&[1, 1, top_k], MlxDType::U32),
+                    (&[1, 1, top_k], MlxDType::BF16),
+                ],
+                [32, n_y_tgs * nsg, top_k],
+                [32, nsg, 1],
+                &[
+                    ("K", TemplateArg::Int(k as i32)),
+                    ("NI", TemplateArg::Int(ni as i32)),
+                    ("NSG", TemplateArg::Int(nsg as i32)),
+                    ("RPS", TemplateArg::Int(rps as i32)),
+                    ("NE", TemplateArg::Int(ne as i32)),
+                    ("TOPK", TemplateArg::Int(top_k as i32)),
+                ],
+            )?
+        };
+        let scores = out.pop().unwrap();
+        let indices = out.pop().unwrap();
+        let y = out.pop().unwrap();
+        Ok((y, indices, scores))
+    }
+
     /// Fused MXFP8 routed down_proj + shared SwiGLU + BF16 shared down_proj +
     /// left-to-right BF16 weighted combine + gated shared residual (`rps2`).
     #[allow(clippy::too_many_arguments)]
@@ -401,8 +552,31 @@ impl FusedMoeDecode {
         s1: usize,
         s2: usize,
     ) -> Result<Array> {
+        self.down_shared_combine_rps(
+            x_act, w_down, s_down, rhs, scores, proj, gate, w_sdown, ni, ks, n_out, s1, s2, 2,
+        )
+    }
+
+    /// Configurable `rps` variant of `down_shared_combine` (`rps in 1..=32`, `n_out % rps == 0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn down_shared_combine_rps(
+        &self,
+        x_act: &Array,
+        w_down: &Array,
+        s_down: &Array,
+        rhs: &Array,
+        scores: &Array,
+        proj: &Array,
+        gate: &Array,
+        w_sdown: &Array,
+        ni: usize,
+        ks: usize,
+        n_out: usize,
+        s1: usize,
+        s2: usize,
+        rps: usize,
+    ) -> Result<Array> {
         let top_k = rhs.shape().last().copied().unwrap_or(0);
-        let rps = 2usize;
         if x_act.shape() != [1, 1, top_k, 1, ni]
             || x_act.dtype() != MlxDType::BF16
             || w_down.dtype() != MlxDType::U32
@@ -419,6 +593,8 @@ impl FusedMoeDecode {
             || (top_k != 8 && top_k != 10)
             || ni % 256 != 0
             || ks % 128 != 0
+            || rps == 0
+            || rps > 32
             || n_out % rps != 0
         {
             return Err(Error::Contract(
@@ -483,8 +659,36 @@ impl FusedMoeDecode {
         su_off: usize,
         gate_off: usize,
     ) -> Result<Array> {
+        self.down_shared_w8_combine_rps(
+            x_act, w_down, s_down, rhs, scores, sgu_buf, gate_buf, w_sq, w_ss, w_sb, ni, ks, gs,
+            n_out, sg_off, su_off, gate_off, 2,
+        )
+    }
+
+    /// Configurable `rps` variant of `down_shared_w8_combine` (`rps in 1..=32`, `n_out % rps == 0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn down_shared_w8_combine_rps(
+        &self,
+        x_act: &Array,
+        w_down: &Array,
+        s_down: &Array,
+        rhs: &Array,
+        scores: &Array,
+        sgu_buf: &Array,
+        gate_buf: &Array,
+        w_sq: &Array,
+        w_ss: &Array,
+        w_sb: &Array,
+        ni: usize,
+        ks: usize,
+        gs: usize,
+        n_out: usize,
+        sg_off: usize,
+        su_off: usize,
+        gate_off: usize,
+        rps: usize,
+    ) -> Result<Array> {
         let top_k = rhs.shape().last().copied().unwrap_or(0);
-        let rps = 2usize;
         if x_act.shape() != [1, 1, top_k, 1, ni]
             || x_act.dtype() != MlxDType::BF16
             || w_down.dtype() != MlxDType::U32
@@ -507,6 +711,8 @@ impl FusedMoeDecode {
             || (top_k != 8 && top_k != 10)
             || ni % 256 != 0
             || ks % 128 != 0
+            || rps == 0
+            || rps > 32
             || n_out % rps != 0
         {
             return Err(Error::Contract(

@@ -631,6 +631,18 @@ impl ExpertRead {
         let down_wv = block.down_proj.weight.offset0_first_slice()?;
         let down_sv = block.down_proj.scales.offset0_first_slice()?;
 
+        // Default-off launch consolidation: when `QWEN4_OPT_MOE_ROUTER_FUSE=1` the router
+        // top-k is computed inside the routed gate/up gather launch instead of in its own
+        // 1-simdgroup dispatch. The fused launch is bit-identical by construction (same
+        // softmax/top-k arithmetic, same lane mapping, same SwiGLU epilogue); the env flag
+        // exists only so the two launch shapes can be A/B measured in one process.
+        let fuse_router = std::env::var("QWEN4_OPT_MOE_ROUTER_FUSE")
+            .map(|v| {
+                let v = v.trim().to_ascii_lowercase();
+                !v.is_empty() && !matches!(v.as_str(), "0" | "false" | "no" | "off")
+            })
+            .unwrap_or(false);
+
         let captured = Rc::clone(&block);
         let call = Compiled::new(stream, 1, move |a| {
             if a.len() != 1 {
@@ -645,17 +657,24 @@ impl ExpertRead {
                     let proj = proj_all.call(&a[0])?;
                     let logits = proj.slice_axis(2, 0, ne)?;
                     let gate_in = proj.slice_axis(2, ne + 2 * ks, ne + 2 * ks + 1)?;
-                    let (indices, scores) = fused.router_softmax_topk(&logits, top_k)?;
-                    let x_act = fused.gather_gate_up_swiglu(
-                        &a[0],
-                        &gate_wv,
-                        &gate_sv,
-                        &up_wv,
-                        &up_sv,
-                        &indices,
-                        k,
-                        ni,
-                    )?;
+                    let (x_act, indices, scores) = if fuse_router {
+                        fused.router_gather_gate_up_swiglu(
+                            &a[0], &gate_wv, &gate_sv, &up_wv, &up_sv, &logits, k, ni, top_k, 8, 2,
+                        )?
+                    } else {
+                        let (indices, scores) = fused.router_softmax_topk(&logits, top_k)?;
+                        let x_act = fused.gather_gate_up_swiglu(
+                            &a[0],
+                            &gate_wv,
+                            &gate_sv,
+                            &up_wv,
+                            &up_sv,
+                            &indices,
+                            k,
+                            ni,
+                        )?;
+                        (x_act, indices, scores)
+                    };
                     let out = fused.down_shared_combine(
                         &x_act,
                         &down_wv,
@@ -689,17 +708,24 @@ impl ExpertRead {
                         }
                         ExpertInputProj::Bf16 { .. } => unreachable!(),
                     };
-                    let (indices, scores) = fused.router_softmax_topk(&logits, top_k)?;
-                    let x_act = fused.gather_gate_up_swiglu(
-                        &a[0],
-                        &gate_wv,
-                        &gate_sv,
-                        &up_wv,
-                        &up_sv,
-                        &indices,
-                        k,
-                        ni,
-                    )?;
+                    let (x_act, indices, scores) = if fuse_router {
+                        fused.router_gather_gate_up_swiglu(
+                            &a[0], &gate_wv, &gate_sv, &up_wv, &up_sv, &logits, k, ni, top_k, 8, 2,
+                        )?
+                    } else {
+                        let (indices, scores) = fused.router_softmax_topk(&logits, top_k)?;
+                        let x_act = fused.gather_gate_up_swiglu(
+                            &a[0],
+                            &gate_wv,
+                            &gate_sv,
+                            &up_wv,
+                            &up_sv,
+                            &indices,
+                            k,
+                            ni,
+                        )?;
+                        (x_act, indices, scores)
+                    };
                     let out = fused.down_shared_w8_combine(
                         &x_act,
                         &down_wv,
