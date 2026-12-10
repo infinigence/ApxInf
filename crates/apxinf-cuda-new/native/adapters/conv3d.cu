@@ -220,7 +220,7 @@ void prepare_lowered(apxinf_runtime_t runtime, Execution& e, uint64_t limit) {
       tile->gemm=existing->second; e.tiles.push_back(std::move(tile)); continue;
     }
     apxinf_gemm_spec_t gs{};
-    gs.version=9; gs.a_dtype=gs.b_dtype=gs.output_dtype=APXINF_DTYPE_BF16;
+    gs.version=10; gs.a_dtype=gs.b_dtype=gs.output_dtype=APXINF_DTYPE_BF16;
     gs.accumulation_dtype=APXINF_DTYPE_F32; gs.b_is_immutable=1;
     gs.a_alignment=gs.output_alignment=256; gs.b_alignment=2;
     gs.m=tile->rows; gs.n=n; gs.k=e.k; gs.alpha_is_unit=gs.output_scale_is_unit=1;

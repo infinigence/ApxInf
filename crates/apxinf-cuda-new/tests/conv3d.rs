@@ -260,6 +260,102 @@ fn conv3d_cpu_geometry_capture_and_lifetime() {
     }
 }
 #[test]
+fn conv3d_lowered_gemm_tiled_fallback_eager_and_graph() {
+    let ctx = CudaContext::new_with_autotune(0, false).unwrap();
+    let (width, channels, outputs, kernel) = (8195usize, 8usize, 7usize, 3usize);
+    let input_values = values(width * channels);
+    let weights = values(kernel * channels * outputs);
+    // A two-byte-aligned view is legal BF16 but excludes every direct cuDNN
+    // candidate, even on machines where cuDNN is installed.
+    let input_buffer = CudaBuffer::alloc(input_values.len() * 2 + 2, 0).unwrap();
+    let input_view = input_buffer.view(2, input_values.len() * 2).unwrap();
+    let input_bytes: Vec<_> = input_values
+        .iter()
+        .flat_map(|&x| bf16::from_f32(x).to_bits().to_ne_bytes())
+        .collect();
+    input_view.copy_from_host(&input_bytes).unwrap();
+    let input = input_view
+        .as_tensor(Shape::new(vec![1, 1, width, channels]), DType::BF16)
+        .unwrap();
+    let weight = tensor(&[kernel * channels, outputs], &weights);
+    let mut output = tensor(&[1, 1, width, outputs], &vec![f32::NAN; width * outputs]);
+    let reference = |input: &[f32]| {
+        let mut expected = vec![0.; width * outputs];
+        for x in 0..width {
+            for c in 0..outputs {
+                let mut sum = 0f32;
+                for tap in 0..kernel {
+                    let source = (x + tap) as isize - 1;
+                    if !(0..width as isize).contains(&source) {
+                        continue;
+                    }
+                    for ic in 0..channels {
+                        sum += input[source as usize * channels + ic]
+                            * weights[(tap * channels + ic) * outputs + c];
+                    }
+                }
+                expected[x * outputs + c] = bf16::from_f32(sum).to_f32();
+            }
+        }
+        expected
+    };
+    let plan = PreparedConv3d::with_policy(
+        &ctx,
+        Conv3dArgs {
+            input: &input,
+            history: None,
+            weight: &weight,
+            geometry: Unfold3dGeometry {
+                kernel: [1, 1, kernel],
+                stride: [1; 3],
+                padding_before: [0, 0, 1],
+                padding_after: [0, 0, 1],
+            },
+            out: &mut output,
+            // Two full 4096-row tiles reuse one GEMM plan; the final three
+            // rows use a second plan. Also leave room for cuBLAS workspace.
+            workspace_limit: 16 << 20,
+        },
+        &apxinf_cuda_new::Conv3dPolicy {
+            online_tune: false,
+            allow_fallback: true,
+            cache_dir: Some(String::new()),
+        },
+    )
+    .unwrap();
+    eprintln!("forced fallback: {}", plan.summary());
+    assert!(plan.summary().contains("lowered-gemm/v1 tile_rows=4096"));
+    assert!(plan.summary().contains("fallback=untuned"));
+    plan.enqueue().unwrap();
+    ctx.synchronize().unwrap();
+    assert_eq!(read(&output), reference(&input_values));
+    assert_eq!(read(&input), input_values);
+    assert_eq!(read(&weight), weights);
+
+    let graph = capture(&ctx, || plan.enqueue()).unwrap();
+    drop(plan);
+    let updated: Vec<_> = input_values.iter().map(|x| -*x).collect();
+    let updated_bytes: Vec<_> = updated
+        .iter()
+        .flat_map(|&x| bf16::from_f32(x).to_bits().to_ne_bytes())
+        .collect();
+    input_view
+        .copy_from_host_on(&updated_bytes, ctx.stream())
+        .unwrap();
+    for _ in 0..3 {
+        CudaBuffer::from_tensor(&output)
+            .unwrap()
+            .memset_async(0xff, output.size_in_bytes(), ctx.stream())
+            .unwrap();
+        graph.replay().unwrap();
+        ctx.synchronize().unwrap();
+        assert_eq!(read(&output), reference(&updated));
+    }
+    assert_eq!(read(&input), updated);
+    assert_eq!(read(&weight), weights);
+}
+
+#[test]
 fn conv3d_rejects_alias_shape_and_workspace() {
     let ctx = CudaContext::new(0).unwrap();
     let x = tensor(&[1, 2, 3, 8], &values(48));

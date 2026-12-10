@@ -44,6 +44,7 @@ pub(crate) struct Bindings {
     pub bias: *const c_void,
     pub residual: *const c_void,
     pub a_scales: *const f32,
+    /// Channel scales, or device F32 [1] global scale for weight-only B.
     pub b_scales: *const f32,
     pub a_block_scales: *const c_void,
     pub b_block_scales: *const c_void,

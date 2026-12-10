@@ -32,13 +32,13 @@ void validate_recorded_alignment(const void* pointer, uint32_t alignment,
 }
 
 void validate_spec(const apxinf::gemm::Spec& spec) {
-  if (spec.version != 9 ||
+  if (spec.version != 10 ||
       spec.semantic > APXINF_GEMM_SEMANTIC_GEMM_RELU2 ||
       spec.a_dtype > APXINF_DTYPE_E2M1_PAIR ||
       spec.b_dtype > APXINF_DTYPE_E2M1_PAIR ||
       spec.accumulation_dtype > APXINF_DTYPE_I32 ||
       spec.output_dtype > APXINF_DTYPE_E4M3 ||
-      spec.quantization > APXINF_GEMM_QUANT_NVFP4_BLOCK ||
+      spec.quantization > APXINF_GEMM_QUANT_BLOCK_SCALED_WEIGHT ||
       spec.numerics > APXINF_GEMM_NUMERICS_LEGACY_CUBLAS || spec.m <= 0 ||
       spec.n <= 0 || spec.k <= 0 || spec.m > INT32_MAX ||
       spec.n > INT32_MAX || spec.k > INT32_MAX ||
@@ -101,7 +101,8 @@ void validate_spec(const apxinf::gemm::Spec& spec) {
   if (spec.b_layout == APXINF_GEMM_LAYOUT_NK &&
       spec.quantization != APXINF_GEMM_QUANT_NONE &&
       spec.quantization != APXINF_GEMM_QUANT_W8A8_ROW_CHANNEL &&
-      spec.quantization != APXINF_GEMM_QUANT_NVFP4_BLOCK) {
+      spec.quantization != APXINF_GEMM_QUANT_NVFP4_BLOCK &&
+      spec.quantization != APXINF_GEMM_QUANT_BLOCK_SCALED_WEIGHT) {
     throw Failure(APXINF_STATUS_UNSUPPORTED,
                   "output-major B requires plain, W8A8, or NVFP4 operands");
   }
@@ -162,6 +163,14 @@ void validate_spec(const apxinf::gemm::Spec& spec) {
     if (spec.sf_vec_size == 0 || spec.k % spec.sf_vec_size != 0) {
       throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
                     "NVFP4 K must be a multiple of the block size");
+    }
+  } else if (spec.quantization == APXINF_GEMM_QUANT_BLOCK_SCALED_WEIGHT) {
+    if (spec.a_dtype != APXINF_DTYPE_BF16 || spec.b_dtype != APXINF_DTYPE_E2M1_PAIR ||
+        spec.output_dtype != APXINF_DTYPE_BF16 || spec.accumulation_dtype != APXINF_DTYPE_F32 ||
+        spec.semantic != APXINF_GEMM_SEMANTIC_GEMM || spec.b_layout != APXINF_GEMM_LAYOUT_NK ||
+        spec.sf_vec_size != 16 || spec.k % 16 != 0 ||
+        spec.a_scales_alignment != 0 || spec.a_block_scales_alignment != 0) {
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "invalid weight-only block GEMM contract");
     }
   } else if (spec.a_dtype == APXINF_DTYPE_E2M1_PAIR ||
              spec.b_dtype == APXINF_DTYPE_E2M1_PAIR ||
@@ -228,14 +237,16 @@ void validate_bindings(const apxinf::gemm::Spec& spec,
   const bool needs_scales =
       apxinf::gemm::has_row_channel_scales(spec);
   const bool needs_block_scales = apxinf::gemm::has_block_scales(spec);
+  const bool weight_only = spec.quantization == APXINF_GEMM_QUANT_BLOCK_SCALED_WEIGHT;
   if (bindings.a == nullptr || bindings.b == nullptr ||
       (require_output && bindings.output == nullptr) ||
       (needs_bias && bindings.bias == nullptr) ||
       (needs_residual && bindings.residual == nullptr) ||
       (needs_scales &&
        (bindings.a_scales == nullptr || bindings.b_scales == nullptr)) ||
-      (needs_block_scales && (bindings.a_block_scales == nullptr ||
-                              bindings.b_block_scales == nullptr))) {
+      (needs_block_scales && ((!weight_only && bindings.a_block_scales == nullptr) ||
+                              bindings.b_block_scales == nullptr)) ||
+      (weight_only && (bindings.b_scales == nullptr || bindings.a_scales != nullptr || bindings.a_block_scales != nullptr))) {
     throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
                   "missing required GEMM bindings");
   }
