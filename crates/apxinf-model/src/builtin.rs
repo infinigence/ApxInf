@@ -65,6 +65,8 @@ pub fn register_builtin_models() {
     registry::register("gpt_sovits", crate::cuda_gpt_sovits::load::load);
     #[cfg(feature = "cuda")]
     crate::cuda_xvla::register_builtin();
+    #[cfg(feature = "cuda")]
+    crate::cuda_molmoact2::register_builtin();
 }
 fn load_llama(
     path: &Path,
