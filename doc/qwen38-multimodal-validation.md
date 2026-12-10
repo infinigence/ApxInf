@@ -244,6 +244,84 @@ no expensive performance/quality matrix was run for this negative candidate.
 The GPQA server binary was verified unchanged. No production visual arithmetic
 or diagnostic threshold is changed.
 
+### Task impact of the visual-feature differences (133 paired questions)
+
+A private diagnostic binary held the native language runtime, checkpoint,
+preprocessing, image/text order, mRoPE, BF16 KV and generation fixed. Only the
+visual feature source changed. Requests use all 133 original BLINK
+Multi-view_Reasoning validation questions, greedy decoding, thinking disabled,
+and a 32-token output limit. The exact native BF16 patch bytes and grids were
+recorded; each reference processes images independently with identical stored
+BF16 visual weights. Standard Transformers loading retains FP32 RoPE buffers.
+FP32-computed features are rounded to BF16 only at the language-model interface.
+These are **visual-source comparisons with a fixed native language model**, not
+Transformers whole-model accuracy scores.
+
+| Visual feature source | Correct / 133 | Accuracy | Predictions changed vs native |
+|---|---:|---:|---:|
+| Original native tower | 57 | 42.86% | — |
+| Saved native features replayed | 57 | 42.86% | 0 |
+| Transformers FP32 CPU | 54 | 40.60% | 11 |
+| Transformers BF16 CUDA SDPA | 53 | 39.85% | 14 |
+
+All 133 native-feature replay responses and token-usage values match the original
+run exactly. Oracle inputs are checked byte-for-byte, grids/shapes and finite
+features are validated, and copies target stable native storage with explicit
+synchronization. No missing reference silently falls back to native features.
+All arms have zero invalid answers. The diagnostic source is restored and the
+GPQA binary SHA256 is verified unchanged; no feature override is added to the PR.
+
+For the primary FP32 comparison, native is correct/reference wrong on 7 questions
+and reference correct/native wrong on 4; exact two-sided McNemar p = 0.5488.
+For BF16 SDPA the counts are 9 and 5, p = 0.4240. Thus these data show answer
+changes in both directions and **no observed native accuracy decrease**. They do
+not demonstrate statistical equivalence, native superiority, general production
+quality, or correctness of the fixed native language runtime. All three scores
+remain low on this one subtask.
+
+The numerical diagnostic is still failed. On the complete 133 pairs,
+native/FP32 relative L2 ranges from 1.402% to 7.240% (29/133 satisfy the original
+2%/cosine criteria); native/standard BF16 SDPA ranges from 1.593% to 8.026%
+(20/133 satisfy them). Therefore the old 4.48% synthetic result is not a bound on
+real-image discrepancies. Task-label results do not relabel this tensor check as
+passed or remove the remaining reference-alignment limitation.
+
+An additional reference/reference control compares the exact BF16-serialized
+features supplied to the fixed language interface. Native versus FP32-computed
+features has median/max L2 2.597% / 7.243%; Transformers BF16 SDPA versus its
+FP32-computed features has median/max 2.570% / 7.382%. Native is closer to this
+FP32 interface reference on 73/133 pairs. Thus the native discrepancy is on the
+same scale as this reference implementation's own BF16/FP32 spread; that supports
+a rounding-sensitivity explanation without proving absence of every native bug.
+
+Further localization covers all 27 blocks at four synthetic sizes (108 controls).
+Each block is fed its exact captured native BF16 input; a CPU FP64 oracle uses
+the stored weights and the native rounding boundaries, with ideal full softmax
+rather than FA2 tile reductions. Local relative L2 has median 0.1801% and maximum
+0.3510%, all finite. Separately, independent unrounded FP64 block equations agree
+with actual Transformers FP32 blocks 0/13/26 within 2.24e-6 relative L2 (a distinct
+1e-5 equation-check tolerance). These controls find no isolated large block error;
+they are not a relaxation of the whole-tower diagnostic.
+
+Native mRoPE indices and prompt/decode deltas exactly match Transformers for the
+actual BLINK prompt/grid pattern and CPU fixtures with 0/1/2/4/16 images,
+asymmetric grids, order reversal and interleaved text. This narrows the remaining
+investigation toward accumulated low-precision numerical differences; it does
+not prove every input or model component correct. Standalone diagnostic scripts
+and feature tensors remain local acceptance evidence, retained through 2027-01-09.
+
+### GPQA response-finalization audit
+
+The ongoing thinking evaluation exposed an evaluator issue: this serving path
+returns thinking and answer text together in `content`. A raw first-`Answer:`
+regex can count a provisional answer from a length-truncated, unclosed thinking
+span. Result finalization now applies the same answer regex after `</think>`
+(or to answer content when reasoning is supplied separately); unfinished thinking
+has no final answer and scores zero. Raw compatibility scores are retained for
+audit, and no published full-run score is available yet. Five extraction boundary
+cases pass. Requests, per-item seeds/budgets and model arithmetic are unchanged;
+this is an evaluator correction, not a native-model precision fix.
+
 This PR does not implement visual-feature/KV reuse, add MTP to the Qwen27B
 runtime, or fix the Final branch's image/MTP row-verification decode issue.
 
