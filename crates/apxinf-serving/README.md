@@ -123,8 +123,10 @@ Transport limits are explicit `ServeConfig.media_limits` values with CLI flags:
 | `--max-decoded-pixels` | 16777216 | All decoded images in one request |
 
 Model limits are separate: serving reads the loaded vision contract and never
-narrows the checkpoint's resize budget. Qwen3-VL and Qwen38 currently declare
-`max_images=1`; a second image returns 400 naming the model and `max_images`.
+narrows the checkpoint's resize budget. Qwen3-VL declares `max_images=1`;
+Qwen38 declares `max_images=16` after independent multi-image visual execution
+validation. Image counts include historical user turns. Exceeding the loaded
+model's limit returns 400 naming the model and `max_images`.
 Remote/file URLs, animations, tool-result images and image detail other than
 `auto` are rejected. Input length is checked after image-placeholder expansion.
 Both text and image admission check `prompt_tokens + max_tokens` against the

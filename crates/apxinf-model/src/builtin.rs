@@ -157,7 +157,7 @@ fn load_qwen38(
     let config = apxinf_loader::safetensors::config_from_metadata(&metadata);
     let recipe = crate::auto::cuda_recipe_options(options)?;
     let contract = if tensors.contains_key("model.visual.patch_embed.proj.weight") {
-        let contract = crate::vision_preprocess::VisionContract::from_dir(model_dir, "qwen38", 1, DType::BF16)?;
+        let contract = crate::vision_preprocess::VisionContract::from_dir(model_dir, "qwen38", 16, DType::BF16)?;
         // The maintained Qwen38 kernel surface supports this checkpoint geometry.
         if (contract.patch_size, contract.temporal_patch_size, contract.spatial_merge_size) != (16, 2, 2) {
             return Err(Error::Other("preprocessor_config.json: unsupported patch_size/temporal_patch_size/merge_size for qwen38".into()));
