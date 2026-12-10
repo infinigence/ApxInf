@@ -476,6 +476,26 @@ impl QuantLaneConfig {
             .with_router_w8(true)
     }
 
+    /// Named single-request fast quantized preset (`q4_fast`):
+    /// `q4_all_g64` (4-bit g64 GDN/QSA projections and `lm_head`, W8 g128 shared expert) +
+    /// `hc4_g64` (4-bit g64 affine hyper-connections) + `router_w8` (`Cat4W8` router/shared input).
+    /// Default OFF; enabled only by explicit opt-in (`QWEN4_DENSE_QUANT=q4_fast`).
+    pub fn q4_fast() -> Self {
+        Self {
+            dense_mode: DenseQuantMode::Q4Mixed,
+            variant: "q4_all_g64".to_string(),
+            proj_bits: 4,
+            proj_group_size: 64,
+            lm_bits: 4,
+            lm_group_size: 64,
+            shared_group_size: 128,
+            hc_quant: true,
+            hc_bits: 4,
+            hc_group_size: 64,
+            router_w8: true,
+        }
+    }
+
     pub fn parse(dense_raw: Option<&str>, variant_raw: Option<&str>) -> Result<Self> {
         Self::parse_all(dense_raw, variant_raw, None, None, None, None)
     }
@@ -489,18 +509,27 @@ impl QuantLaneConfig {
         router_w8_raw: Option<&str>,
     ) -> Result<Self> {
         let mode_str = dense_raw.unwrap_or("").trim().to_ascii_lowercase();
+        let is_q4_fast_preset = mode_str == "q4_fast";
         let dense_mode = match mode_str.as_str() {
             "" | "0" | "false" | "no" | "off" => DenseQuantMode::Off,
             "w8" => DenseQuantMode::W8,
             "w8_full" => DenseQuantMode::W8Full,
-            "q4_mixed" => DenseQuantMode::Q4Mixed,
+            "q4_mixed" | "q4_fast" => DenseQuantMode::Q4Mixed,
             other => {
                 return Err(Error::Other(format!(
-                    "unsupported QWEN4_DENSE_QUANT={other:?}; expected 'off', 'w8', 'w8_full', or 'q4_mixed'"
+                    "unsupported QWEN4_DENSE_QUANT={other:?}; expected 'off', 'w8', 'w8_full', 'q4_mixed', or 'q4_fast'"
                 )));
             }
         };
-        let mut cfg = if dense_mode == DenseQuantMode::Off {
+        let mut cfg = if is_q4_fast_preset {
+            let raw_var = variant_raw.map(str::trim).unwrap_or("");
+            if !raw_var.is_empty() && raw_var != "q4_fast" && raw_var != "q4_all_g64" {
+                return Err(Error::Other(format!(
+                    "unsupported QWEN4_DENSE_QUANT_VARIANT={raw_var:?} for q4_fast"
+                )));
+            }
+            Self::q4_fast()
+        } else if dense_mode == DenseQuantMode::Off {
             Self::default()
         } else if dense_mode == DenseQuantMode::Q4Mixed {
             let raw_var = variant_raw.map(str::trim).unwrap_or("");
@@ -672,6 +701,18 @@ fn quant_lane_defaults_off_and_rejects_boolean() -> bool {
         None,
         Some("1"),
     ) else { return false; };
+    let Ok(q4f) = QuantLaneConfig::parse(Some("q4_fast"), None) else { return false; };
+    let Ok(q4f_raw) = QuantLaneConfig::parse_all(
+        Some("q4_mixed"),
+        Some("q4_all_g64"),
+        Some("1"),
+        Some("4"),
+        Some("64"),
+        Some("1"),
+    ) else { return false; };
+    if QuantLaneConfig::parse(Some("q4_fast"), Some("q6_all")).is_ok() {
+        return false;
+    }
     w8f.dense_mode == DenseQuantMode::W8Full
         && w8f.proj_bits == 8
         && w8f.proj_group_size == 128
@@ -681,6 +722,15 @@ fn quant_lane_defaults_off_and_rejects_boolean() -> bool {
         && q4m == QuantLaneConfig::q6proj_q4lm()
         && q4m_fb == QuantLaneConfig::q6proj_q4lm()
         && full == QuantLaneConfig::opt_in_full()
+        && q4f == QuantLaneConfig::q4_fast()
+        && q4f == q4f_raw
+        && !q4f.is_off()
+        && q4f.quantizes_projections()
+        && q4f.quantizes_full()
+        && q4f.hc_quant
+        && q4f.hc_bits == 4
+        && q4f.hc_group_size == 64
+        && q4f.router_w8
 }
 
 fn minimal() -> String {
@@ -751,7 +801,12 @@ mod tests {
     fn t_rejects_layer_types_length_mismatch() { rejects_layer_types_length_mismatch(); }
 
     #[test]
-    fn t_rejects_non_silu_activation() { rejects_non_silu_activation(); }
+    fn t_rejects_non_silu_activation() { assert!(rejects_non_silu_activation()); }
+
+    #[test]
+    fn t_quant_lane_defaults_off_and_rejects_boolean() {
+        assert!(quant_lane_defaults_off_and_rejects_boolean());
+    }
 }
 
 /// Device-free checks, callable from a host harness.
