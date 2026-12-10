@@ -397,6 +397,7 @@ fn main() {
         "gemm/providers/cublaslt.cu",
         "gemm/providers/cutlass.cu",
         "gemm/providers/custom.cu",
+        "gemm/providers/weight_only.cpp",
         "attention/candidates.cpp",
         "attention/tuning_key.cpp",
         "attention/autotune.cpp",
@@ -466,6 +467,7 @@ fn main() {
     generic_sources.push(native.join("kernels/custom/pointwise_ops.cu"));
     generic_sources.push(native.join("kernels/custom/quantization_ops.cu"));
     generic_sources.push(native.join("kernels/custom/gemv.cu"));
+    generic_sources.push(native.join("kernels/custom/nvfp4_weight_gemv.cu"));
     generic_sources.push(native.join("kernels/custom/elementwise_ops.cu"));
     generic_sources.push(native.join("kernels/custom/cache_ops.cu"));
     generic_sources.push(native.join("kernels/custom/quant_ops.cu"));
@@ -479,6 +481,8 @@ fn main() {
     generic_sources.push(native.join("kernels/custom/gather_embedding.cu"));
     generic_sources.push(native.join("kernels/custom/sampling_argmax.cu"));
     generic_sources.push(native.join("adapters/conv1d/launch.cu"));
+    generic_sources.push(native.join("adapters/moe.cu"));
+    generic_sources.push(native.join("kernels/moe/routed.cu"));
     generic_sources.push(native.join("adapters/relative_attention/launch.cu"));
     generic_sources.push(native.join("kernels/custom/conv_ops.cu"));
     generic_sources.push(native.join("tests/framework_backend.cu"));

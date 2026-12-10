@@ -20,3 +20,5 @@ mod operator_doc;
 mod precision;
 mod rope_precomputed;
 mod volume_lowering;
+
+mod weight_only_gemm;

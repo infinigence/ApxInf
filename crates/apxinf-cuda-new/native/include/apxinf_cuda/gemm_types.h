@@ -47,6 +47,9 @@ typedef enum {
      carries is folded into `alpha`, so the block scales are the only extra
      bindings this contract needs. */
   APXINF_GEMM_QUANT_NVFP4_BLOCK = 4,
+  /* BF16 A and output-major packed E2M1 B; only B is quantized.
+     b_block_scales is row-major [N,K/sf_vec_size], b_scales is F32 [1]. */
+  APXINF_GEMM_QUANT_BLOCK_SCALED_WEIGHT = 5,
 } apxinf_gemm_quantization_t;
 
 typedef enum {
@@ -89,7 +92,7 @@ typedef struct {
   uint32_t a_scales_alignment;
   uint32_t b_scales_alignment;
   uint32_t output_alignment;
-  /* Block-scale bindings, used only by APXINF_GEMM_QUANT_NVFP4_BLOCK. */
+  /* Block-scale alignments. Weight-only quantization has no A block scales. */
   uint32_t a_block_scales_alignment;
   uint32_t b_block_scales_alignment;
   /* Elements per block scale along K. Zero when the quantization contract has
@@ -119,9 +122,10 @@ typedef struct {
   const void* bias;
   const void* residual;
   const float* a_scales;
+  /* Row/channel vector, or device global F32 [1] for weight-only B. */
   const float* b_scales;
   /* Unsigned-E4M3 block scales laid out in the candidate's expected atom
-     order. Null unless the quantization contract is NVFP4. */
+     order. Weight-only B uses canonical row-major block scales and no A scales. */
   const void* a_block_scales;
   const void* b_block_scales;
   void* output;
