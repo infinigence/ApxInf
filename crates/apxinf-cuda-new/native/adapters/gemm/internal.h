@@ -195,6 +195,11 @@ std::unique_ptr<CandidateTrial> prepare_trial(
 
 using ImplementationRegistry = apxinf::framework::Registry<Implementation>;
 const ImplementationRegistry& registry(uint32_t semantic);
+bool supports_pairwise_bf16_bias(const Spec&);
+size_t pairwise_bf16_resource_requirements(const Spec&);
+void prepare_pairwise_bf16(Execution&);
+void destroy_pairwise_bf16(Execution&) noexcept;
+cudaError_t launch_pairwise_bf16(Execution&);
 void prepare_weight_only(Execution& execution);
 cudaError_t launch_weight_only(Execution& execution);
 void destroy_weight_only(Execution& execution) noexcept;
