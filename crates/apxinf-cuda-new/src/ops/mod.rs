@@ -12,6 +12,7 @@ pub mod gemm;
 pub mod norm;
 pub mod pillow_bicubic;
 pub mod pointwise;
+pub mod prefetch;
 pub mod preprocess;
 pub mod quantization;
 pub mod relative_attention;
@@ -74,6 +75,9 @@ pub use norm::{
 };
 pub use pointwise::{
     pointwise, swiglu_into, PointwiseActivation, PointwiseArgs, PointwiseSemantic,
+};
+pub use prefetch::{
+    l2_prefetch, l2_prefetch_join, l2_prefetch_wait, L2PrefetchTicket, L2_PREFETCH_MAX_REGIONS,
 };
 pub use preprocess::{vision_position, VisionPositionArgs};
 pub use quantization::{
