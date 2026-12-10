@@ -23,7 +23,7 @@ use crate::profiling::GenerationProfile;
 use crate::registry;
 use crate::tts_trait::{GeneratedAudio, TtsRequest, TtsTrait};
 use crate::video::{GeneratedVideo, VideoRequest, VideoRuntime};
-use crate::vla::{Action, InferenceSpec, PreparedInference, VlaRequest, VlaRuntime};
+use crate::vla::{Action, ExecutionPolicy, InferenceSpec, PreparedInference, VlaRequest, VlaRuntime};
 
 /// User-level precision policy. Hardware/tactic dispatch remains in kernels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -55,6 +55,9 @@ pub struct LoadOptions {
     pub model_variant: Option<String>,
     /// Legacy selection for model families not yet migrated to model_variant.
     pub precision: ModelPrecision,
+    /// Execution policy for VLA runtimes that support choosing how to build
+    /// their implicit plans. `None` leaves the choice to the model family.
+    pub execution_policy: Option<ExecutionPolicy>,
     /// Optional text-model weight dtype. `None` preserves checkpoint dtype
     /// (except CPU backends, which currently require f32).
     pub text_weight_dtype: Option<DType>,
