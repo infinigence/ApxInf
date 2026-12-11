@@ -882,9 +882,12 @@ fn supports_model_variant(model_name: &str, device: Device) -> bool {
             | "cuda_minimax_h3_image"
             | "minimax-h3"
             | "cuda_minimax_h3"
-            | "minicpm5"
-            | "cuda_minicpm5"
     ) || matches!(device, Device::Metal(_))
+        || (matches!(device, Device::Cuda(_))
+            && matches!(
+                model_name,
+                "minicpm5" | "cuda_minicpm5" | "minicpm5-cuda"
+            ))
 }
 
 #[cfg(test)]
