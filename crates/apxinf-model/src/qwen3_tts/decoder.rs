@@ -378,7 +378,7 @@ impl StepWorkspace {
 
     /// Rewrite the step-input buffer from the host (synchronous H2D; called
     /// between graph replays / eager steps, never during capture).
-    pub(crate) fn set_x(&mut self, x: &[bf16]) -> Result<()> {
+    pub(crate) fn set_x(&mut self, ctx: &Context, x: &[bf16]) -> Result<()> {
         if x.len() != TXT_HIDDEN {
             return Err(Error::Other(format!(
                 "x len {} does not match hidden size {TXT_HIDDEN}",
@@ -388,16 +388,16 @@ impl StepWorkspace {
         let bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
         let buffer = CudaBuffer::from_tensor(&self.x).map_err(Error::Cuda)?;
         buffer
-            .copy_from_host(&bytes)
+            .copy_from_host_on(&bytes, ctx.stream())
             .map_err(|e| Error::Other(format!("x upload: {e}")))?;
         Ok(())
     }
 
     /// Rewrite the persistent position tensor from the host (same contract).
-    pub(crate) fn set_position(&mut self, position: usize) -> Result<()> {
+    pub(crate) fn set_position(&mut self, ctx: &Context, position: usize) -> Result<()> {
         let buffer = CudaBuffer::from_tensor(&self.positions).map_err(Error::Cuda)?;
         buffer
-            .copy_from_host(&(position as i32).to_le_bytes())
+            .copy_from_host_on(&(position as i32).to_le_bytes(), ctx.stream())
             .map_err(|e| Error::Other(format!("position upload: {e}")))?;
         Ok(())
     }

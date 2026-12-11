@@ -1058,7 +1058,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let decode_probe_ms = median(&mut probe_times);
     let cp_ms = median(&mut cp_times);
     let codec_ms = median(&mut codec_times);
-    let total_ms = prefill_ms + decode_ms + cp_ms + codec_ms;
+    let total_ms = prefill_ms + decode_ms + decode_probe_ms + cp_ms + codec_ms;
     let rtf = total_ms / 1e3 / audio_seconds;
     let codes_match = match (&model, mismatches) {
         (None, _) => "n/a",

@@ -183,7 +183,7 @@ impl Qwen3TtsModel {
                 attn,
                 ..
             } = &mut *state;
-            ws.set_x(x_host)?;
+            ws.set_x(&self.ctx, x_host)?;
             if graph.is_none() {
                 // capture 的 prepare 是真实执行，图内绝不能触发 H2D 权重
                 // 上传——prefill 会触碰全部层权重，未 prefill 过就拒绝。
@@ -203,8 +203,8 @@ impl Qwen3TtsModel {
             let DecodeState {
                 caches, ws, attn, ..
             } = &mut *state;
-            ws.set_x(x_host)?;
-            ws.set_position(position)?;
+            ws.set_x(&self.ctx, x_host)?;
+            ws.set_position(&self.ctx, position)?;
             ws.decode_meta
                 .update(position + 1, position)
                 .map_err(|e| Error::Other(format!("decode meta update: {e}")))?;

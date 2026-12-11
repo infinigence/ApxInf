@@ -422,7 +422,7 @@ impl DecodeGraph {
         // 号也读它，必须先发布；decode_meta 同步更新（qwen3-asr 的 prepare
         // 侧元数据靠 step_body 里 args.valid_key_tokens/query_start 播种，
         // 这里显式 update 到设备内存，两条路都正确）。
-        ws.set_position(first_position)?;
+        ws.set_position(ctx, first_position)?;
         ws.decode_meta
             .update(first_position + 1, first_position)
             .map_err(|e| Error::Other(format!("decode meta update: {e}")))?;
@@ -456,7 +456,7 @@ impl DecodeGraph {
         ws.decode_meta
             .update(position + 1, position)
             .map_err(|e| Error::Other(format!("decode meta update: {e}")))?;
-        ws.set_position(position)?;
+        ws.set_position(ctx, position)?;
         self.phase.replay()?;
         id_to_host(ctx, &ws.index)
     }
