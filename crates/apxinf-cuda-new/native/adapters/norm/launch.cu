@@ -21,6 +21,8 @@ extern "C" cudaError_t apxinf_norm_layer_norm_f16(
 extern "C" cudaError_t apxinf_norm_bias_then_residual_bf16(
     const void* projection, const void* bias, const void* residual,
     void* output, int rows, int cols, cudaStream_t stream);
+extern "C" cudaError_t apxinf_norm_rms_bf16_2048(
+    const void* input, const void* weight, void* output, int rows, float eps, cudaStream_t stream);
 extern "C" cudaError_t apxinf_norm_bias_residual_bf16_packed4(
     const void* projection, const void* bias, const void* residual,
     void* output, int rows, int cols, cudaStream_t stream);
@@ -318,7 +320,11 @@ void validate_spec(const apxinf_norm_spec_t& spec) {
   if (spec.version != APXINF_NORM_SPEC_VERSION ||
       !valid_contract(spec) ||
       spec.quantization > APXINF_NORM_QUANTIZATION_ROWWISE_I8 ||
-      spec.numerics > APXINF_NORM_NUMERICS_STAGED_BF16 ||
+      spec.numerics > APXINF_NORM_NUMERICS_INTERLEAVED_RMS ||
+      (spec.numerics == APXINF_NORM_NUMERICS_INTERLEAVED_RMS &&
+       (!stable_decode_plain || spec.dtype != APXINF_DTYPE_BF16 ||
+        spec.quantization != APXINF_NORM_QUANTIZATION_NONE || spec.has_bias ||
+        spec.cols != 2048 || spec.weight_offset != 0)) ||
       spec.weight_offset > 1 ||
       (spec.weight_offset != 0 &&
        !weight_offset_plain && !weight_offset_fused) ||
@@ -758,6 +764,15 @@ cudaError_t launch_fixed_bf16(const apxinf_runtime& runtime,
   const int rows = static_cast<int>(spec.rows);
   const int cols = static_cast<int>(spec.cols);
   const int sm = runtime.compute_major * 10 + runtime.compute_minor;
+  if (spec.numerics == APXINF_NORM_NUMERICS_INTERLEAVED_RMS) {
+    if (sm != 110 || spec.input_alignment < 16 ||
+        spec.weight_alignment < 16 || spec.normalized_alignment < 16) {
+      throw Failure(APXINF_STATUS_UNSUPPORTED,
+                    "interleaved BF16 RMSNorm requires SM110 and 16-byte alignment");
+    }
+    return apxinf_norm_rms_bf16_2048(bindings.input, bindings.weight, bindings.normalized,
+                                     rows, bindings.eps, stream);
+  }
   if (spec.style_group_rows != 0 && spec.operation == APXINF_NORM_OPERATION_FUSED_ADD_NORM) {
     if (cols == 2048 && spec.input_alignment >= 16 && spec.residual_alignment >= 16 &&
         spec.style_alignment >= 16 && spec.hidden_alignment >= 16 && spec.normalized_alignment >= 16) {

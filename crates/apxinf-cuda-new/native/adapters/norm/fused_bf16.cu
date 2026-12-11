@@ -13,6 +13,14 @@ extern "C" cudaError_t apxinf_norm_bias_then_residual_bf16(
   return cudaGetLastError();
 }
 
+extern "C" cudaError_t apxinf_norm_rms_bf16_2048(
+    const void* input, const void* weight, void* output, int rows, float eps, cudaStream_t stream) {
+  rms_norm_bf16_warp_2048_kernel<<<(rows + 3) / 4, 128, 0, stream>>>(
+      static_cast<const __nv_bfloat16*>(input), static_cast<const __nv_bfloat16*>(weight),
+      static_cast<__nv_bfloat16*>(output), rows, 2048, eps);
+  return cudaGetLastError();
+}
+
 extern "C" cudaError_t apxinf_norm_bias_residual_bf16_packed4(
     const void* projection, const void* bias, const void* residual,
     void* output, int rows, int cols, cudaStream_t stream) {
