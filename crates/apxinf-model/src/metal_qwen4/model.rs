@@ -26,8 +26,8 @@ use apxinf_mlx::fusions::{
 };
 use apxinf_mlx::{
     Array, CertifiedLmHead, Compiled, FusedHyperRead, FusedMoeDecode, FusedQsaDecode,
-    GdnDecodeStep, HyperReadQuantWeights, HyperReadWeights, MlxDType, QsaIndexerScores,
-    QsaIndexerScoresTiled, QsaIndexerSelect, Stream,
+    FusedQsaSparsePrefill, GdnDecodeStep, HyperReadQuantWeights, HyperReadWeights, MlxDType,
+    QsaIndexerScores, QsaIndexerScoresTiled, QsaIndexerSelect, Stream,
 };
 use std::path::Path;
 use std::rc::Rc;
@@ -167,6 +167,7 @@ const EAGER_DISPATCH_EVERY: usize = 3;
 struct QsaPrefillOpt {
     fused_select: bool,
     tiled_scores: bool,
+    fused_gather: bool,
 }
 
 impl QsaPrefillOpt {
@@ -186,6 +187,7 @@ impl QsaPrefillOpt {
         Self {
             fused_select: flag("QWEN4_OPT_QSA_SELECT_FUSE", true),
             tiled_scores: flag("QWEN4_OPT_QSA_SCORE_TILED", true),
+            fused_gather: flag("QWEN4_OPT_QSA_GATHER_FUSE", true),
         }
     }
 }
@@ -323,6 +325,8 @@ pub struct Qwen4Model {
     qsa_scores_tiled: QsaIndexerScoresTiled,
     /// Fused bit-exact top-K block select for the prefill indexer.
     qsa_select: QsaIndexerSelect,
+    /// Fused bit-exact sparse gather + FP32 QK + softmax + PV for prefill.
+    qsa_sparse_prefill: FusedQsaSparsePrefill,
     /// Certified q8 g64 argmax screen for greedy single-token `lm_head` steps.
     /// Non-greedy callers (`forward_logits`) always take the full BF16 head.
     lm_head_screen: Option<Rc<CertifiedLmHead>>,
@@ -1417,6 +1421,7 @@ impl Qwen4Model {
         let qsa_scores = QsaIndexerScores::new(&stream)?;
         let qsa_scores_tiled = QsaIndexerScoresTiled::new(&stream)?;
         let qsa_select = QsaIndexerSelect::new(&stream)?;
+        let qsa_sparse_prefill = FusedQsaSparsePrefill::new(&stream)?;
         let lm_head_screen = match &weights.lm_head {
             DenseLinear::Bf16(lin)
                 if lin.weight.dtype() == MlxDType::BF16
@@ -1506,6 +1511,7 @@ impl Qwen4Model {
             qsa_scores,
             qsa_scores_tiled,
             qsa_select,
+            qsa_sparse_prefill,
             lm_head_screen,
             lm_head_certified_calls: 0,
             lm_head_certified_fallbacks: 0,
@@ -3151,6 +3157,25 @@ impl Qwen4Model {
                         };
                         let zero_i32 = Array::scalar(&self.stream, 0.0, MlxDType::I32)?;
                         let safe_indices = sel_valid.where_select(&sel_indices, &zero_i32)?;
+
+                        // The fused path loads the selected K/V rows straight into
+                        // the matmul operand tiles; every shape it does not
+                        // accept keeps the portable gather + reduce chain below.
+                        if qsa_opt.fused_gather {
+                            if let Some(fused_out) = self.qsa_sparse_prefill.call(
+                                &q,
+                                q0,
+                                q1,
+                                &live_keys,
+                                &live_values,
+                                &safe_indices,
+                                &sel_valid,
+                            )? {
+                                chunks.push(fused_out);
+                                q0 = q1;
+                                continue;
+                            }
+                        }
 
                         // Gather the selected K/V rows per query and reduce in
                         // FP32, exactly as the reference's portable arm does.

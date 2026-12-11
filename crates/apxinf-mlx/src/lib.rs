@@ -70,6 +70,10 @@ pub use qsa_indexer::{QsaIndexerScores, QsaIndexerScoresTiled};
 mod qsa_indexer_select;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 pub use qsa_indexer_select::QsaIndexerSelect;
+#[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
+mod qsa_sparse_prefill;
+#[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
+pub use qsa_sparse_prefill::FusedQsaSparsePrefill;
 #[cfg(feature = "signpost")]
 pub mod signpost;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
