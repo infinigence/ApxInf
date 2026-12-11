@@ -40,8 +40,25 @@ On Thor-2 / CUDA 13.2 / SM110, serving and CPU fixture suites pass, the BF16
 oversized-storage copy test preserves destination canaries, and repeated
 same-shape/different-content CUDA preprocessing remains elementwise equal to
 CPU. Qwen38 unit checks, the benchmark example compile check and existing
-GEMM/grouped-normalization copy callers pass. Real-weight retry/transpose checks,
-paired HTTP/BLINK checks and fixed-clock retiming on Thor-1 are pending.
+GEMM/grouped-normalization copy callers pass.
+
+Corrected source `9a2e1c51ec572371ec5ef26a12024df1106a59e7` also passes
+the real-weight checks on Thor-1 / CUDA 13.0 / SM110. The packed/independent,
+prepared replay, reversal and transposed-profile/fresh-profile visual checks
+pass on two synthetic cases and eight original BLINK image pairs. A separate
+complete-model regression passes invalid-input rejection, valid retry after
+reset, preservation of an existing profile after rejection, transposed-grid
+workspace reuse and exact fresh/replay logits. The test binary SHA256 is
+`629c7acaf707143bd306ff4c874bcb19c5f5428025311947397baa750f1e01f9`.
+
+Paired HTTP/max32 BLINK and fixed-clock retiming remain pending. Their Thor-1
+controller stopped at its memory admission check (about 57 GiB available,
+below its 80 GiB model-load headroom requirement), before starting a server or
+changing clocks. No timing samples or new task score were produced. A separate
+Thor-3 attempt lost SSH connectivity during the legacy retry test; its result
+and cleanup are unconfirmed. Neither condition establishes a model regression
+or a cause for the device/connection failure. Whole-model vLLM reference
+inference had not started at the last confirmed status.
 These checks do not claim to reproduce the old stream race on hardware.
 
 The latency tables below retain the frozen pre-correction observations. They
