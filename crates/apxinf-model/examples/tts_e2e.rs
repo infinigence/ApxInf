@@ -886,6 +886,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 decode_ms = decode_elapsed.as_secs_f64() * 1e3;
                 decode_probe_ms = 0.0;
                 cp_ms = cp_elapsed.as_secs_f64() * 1e3;
+                let valid_frames = all_codes.len() / N_Q;
 
                 if let Some(stop) = all_codes
                     .chunks_exact(N_Q)

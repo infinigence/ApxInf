@@ -220,7 +220,7 @@ impl Qwen3TtsModel {
                 step_body(&self.ctx, &mut weights, caches, ws, position, *attn)?;
                 id_to_host(&self.ctx, &ws.index)
             };
-            match &self.prefill_session {
+            match &self.decode_session {
                 Some(session) => {
                     if self.eager_prepared.get() {
                         session.run(step)
