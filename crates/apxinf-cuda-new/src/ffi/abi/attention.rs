@@ -196,6 +196,7 @@ unsafe extern "C" {
         head_dim: u32,
         bucket_kv_len: u32,
         max_seq_len: u32,
+        num_splits: u32,
         scale: f32,
         pos_ptr: *const c_void,
         stream: cudaStream_t,

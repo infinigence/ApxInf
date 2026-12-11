@@ -477,6 +477,40 @@ pub fn flash_into(
     })
 }
 
+/// Maximum launch splits for [`flash_split_into`] (workspace sizing).
+pub const FLASH_SPLITKV_MAX_SPLITS: usize = 64;
+/// Minimum KV positions per split when the kernel derives the active split count.
+pub const FLASH_SPLITKV_MIN_CHUNK: usize = 16;
+
+/// Choose a launch split count for graph capture / decode.
+///
+/// Targets ~2–4 blocks per SM from `n_kv_heads * num_splits`, capped by KV
+/// length and [`FLASH_SPLITKV_MAX_SPLITS`]. Short buckets use fewer splits to
+/// limit combine overhead; long buckets may use up to the maximum.
+pub fn flash_split_num_splits(
+    bucket_kv_len: usize,
+    kv_heads: usize,
+    multiprocessor_count: u32,
+) -> usize {
+    let sm = multiprocessor_count.max(1) as usize;
+    let kv = kv_heads.max(1);
+    let max_by_len = bucket_kv_len
+        .div_ceil(FLASH_SPLITKV_MIN_CHUNK)
+        .clamp(1, FLASH_SPLITKV_MAX_SPLITS);
+    let splits_lo = (2 * sm).div_ceil(kv).max(1);
+    let splits_hi = (4 * sm).div_ceil(kv).max(1);
+    let mut splits = splits_lo.min(splits_hi).min(max_by_len);
+    if bucket_kv_len <= 2048 {
+        splits = splits.clamp(1, 16.min(max_by_len));
+        if max_by_len >= 8 {
+            splits = splits.clamp(8, 16.min(max_by_len));
+        }
+    } else if bucket_kv_len >= 32 * 1024 {
+        splits = splits_hi.min(max_by_len).max(splits_lo);
+    }
+    splits.clamp(1, FLASH_SPLITKV_MAX_SPLITS)
+}
+
 /// Bytes of caller-owned workspace required by [`flash_split_into`].
 pub fn flash_split_workspace_bytes(kv_heads: usize, head_dim: usize) -> usize {
     use crate::ffi::abi::attention as abi;
@@ -509,6 +543,7 @@ pub fn flash_split_into(
     head_dim: usize,
     bucket_kv_len: usize,
     max_seq_len: usize,
+    num_splits: usize,
     scale: f32,
     position: crate::CudaDeviceAddress,
 ) -> Result<()> {
@@ -523,6 +558,8 @@ pub fn flash_split_into(
         || heads / kv_heads > 8
         || !matches!(head_dim, 64 | 128)
         || bucket_kv_len > max_seq_len
+        || num_splits == 0
+        || num_splits > FLASH_SPLITKV_MAX_SPLITS
     {
         return Err(Error::Other(
             "split-KV flash attention received unsupported head or sequence dimensions".into(),
@@ -562,6 +599,7 @@ pub fn flash_split_into(
             head_dim as u32,
             bucket_kv_len as u32,
             max_seq_len as u32,
+            num_splits as u32,
             scale,
             position.ptr(),
             ctx.stream().handle(),
