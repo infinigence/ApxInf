@@ -100,7 +100,20 @@ fn dump_vision_stage(stage: &str, tensor: &Tensor) -> Result<()> {
 
 pub(crate) fn upload_pixels(ctx: &CudaContext, pixels: &Tensor) -> Result<Tensor> {
     let on_device = if pixels.device() != Device::Cuda(ctx.device_id()) {
-        transfers::to_cuda(pixels, ctx.device_id())?
+        let host = pixels.storage().as_cpu().ok_or_else(|| {
+            Error::Other("qwen38 pixels must be on CPU or the model's CUDA device".into())
+        })?;
+        let bytes = pixels.size_in_bytes();
+        let host = host
+            .get(..bytes)
+            .ok_or(Error::Contract("qwen38 pixel storage is too small"))?;
+        let buffer = CudaBuffer::alloc(bytes, ctx.device_id()).map_err(Error::Cuda)?;
+        buffer
+            .copy_from_host_on(host, ctx.stream())
+            .map_err(Error::Cuda)?;
+        buffer
+            .as_tensor(pixels.shape().clone(), pixels.dtype())
+            .map_err(Error::Cuda)?
     } else {
         pixels.clone()
     };
@@ -129,14 +142,16 @@ pub(crate) fn upload_pixels(ctx: &CudaContext, pixels: &Tensor) -> Result<Tensor
 /// Sessions bind each image's stable scratch and preserve the native single
 /// image arithmetic, weight layout and 5120-wide output projection.
 pub(crate) struct VisionScratch {
-    grids: Vec<[u32; 3]>,
+    patch_offsets: Vec<usize>,
     images: Vec<SingleVisionScratch>,
     pixels: Tensor,
     output: Option<Tensor>,
 }
 impl VisionScratch {
     pub(crate) fn matches_grids(&self, grids: &[[u32; 3]]) -> bool {
-        self.grids == grids
+        // Height/width are fresh position-kernel arguments, not prepared GEMM
+        // or Attention keys. Preserve every independent image's patch count.
+        image_offsets(grids).is_ok_and(|offsets| offsets == self.patch_offsets)
     }
     pub(crate) fn new(ctx: &CudaContext, grids: &[[u32; 3]]) -> Result<Self> {
         let offsets = image_offsets(grids)?;
@@ -155,12 +170,25 @@ impl VisionScratch {
         };
         let pixels = device_tensor(ctx, &[*offsets.last().unwrap(), 1536], DType::BF16)?;
         Ok(Self {
-            grids: grids.to_vec(),
+            patch_offsets: offsets,
             images,
             pixels,
             output,
         })
     }
+}
+
+/// Validate the legacy tensor input before allocating or publishing a session.
+pub(crate) fn validate_pixels(pixel_values: &Tensor, grids: &[[u32; 3]]) -> Result<()> {
+    let offsets = image_offsets(grids)?;
+    if pixel_values.shape().dims() != [*offsets.last().unwrap(), 1536]
+        || !matches!(pixel_values.dtype(), DType::F32 | DType::BF16)
+    {
+        return Err(Error::Other(
+            "qwen38 packed pixel shape or dtype mismatch".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn image_offsets(grids: &[[u32; 3]]) -> Result<Vec<usize>> {
@@ -913,6 +941,41 @@ mod tests {
                 "{name}: prepared replay changed output"
             );
             assert_eq!(host.as_bf16()?, values);
+            let transposed: Vec<_> = grids.iter().map(|&[t, h, w]| [t, w, h]).collect();
+            assert!(scratch.matches_grids(&transposed));
+            if grids[0][1] * grids[0][2] != grids[1][1] * grids[1][2] {
+                assert!(
+                    !scratch.matches_grids(&[grids[1], grids[0]]),
+                    "equal total patches must not fuse image profiles"
+                );
+            }
+            let reused = forward(
+                &weights,
+                &ctx,
+                &scratch,
+                &session,
+                true,
+                &pixels,
+                &transposed,
+            )?;
+            let reused = transfers::to_cpu(&reused)?.to_f32_vec()?;
+            let fresh_scratch = VisionScratch::new(&ctx, &transposed)?;
+            let fresh_session =
+                ops::ExecutionSession::with_capacity(64 * 1024 * 1024, ctx.device_id())?;
+            let fresh = forward(
+                &weights,
+                &ctx,
+                &fresh_scratch,
+                &fresh_session,
+                false,
+                &pixels,
+                &transposed,
+            )?;
+            assert_eq!(
+                reused,
+                transfers::to_cpu(&fresh)?.to_f32_vec()?,
+                "{name}: transpose reused stale position geometry"
+            );
             let mut reversed_values = values[offsets[1] * 1536..].to_vec();
             reversed_values.extend_from_slice(&values[..offsets[1] * 1536]);
             let reversed_pixels = upload_pixels(

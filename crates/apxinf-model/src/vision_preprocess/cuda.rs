@@ -96,7 +96,7 @@ impl CudaVisionPreprocessor {
                 .raw()
                 .view(offset, image.rgb.len())
                 .map_err(Error::Cuda)?
-                .copy_from_host(&image.rgb)
+                .copy_from_host_on(&image.rgb, ctx.stream())
                 .map_err(Error::Cuda)?;
             offset += image.rgb.len();
         }
@@ -109,7 +109,8 @@ impl CudaVisionPreprocessor {
             })
             .collect();
         let lut = CudaBuffer::alloc(512, ctx.device_id()).map_err(Error::Cuda)?;
-        lut.copy_from_host(&bytes).map_err(Error::Cuda)?;
+        lut.copy_from_host_on(&bytes, ctx.stream())
+            .map_err(Error::Cuda)?;
         let rows: usize = grid.iter().map(|g| g[1] as usize * g[2] as usize).sum();
         // Request-owned patches outlive reuse of the resize scratch.
         let pixels = CudaBuffer::alloc(rows * 1536 * 2, ctx.device_id())

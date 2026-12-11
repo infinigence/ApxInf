@@ -72,13 +72,17 @@ fn bytes_i64(values: &[i64]) -> Vec<u8> {
 fn upload_i32(ctx: &CudaContext, values: &[i32]) -> Result<CudaBuffer> {
     let host = bytes_i32(values);
     let device = CudaBuffer::alloc(host.len(), ctx.device_id()).map_err(Error::Cuda)?;
-    device.copy_from_host(&host).map_err(Error::Cuda)?;
+    device
+        .copy_from_host_on(&host, ctx.stream())
+        .map_err(Error::Cuda)?;
     Ok(device)
 }
 fn upload_i64(ctx: &CudaContext, values: &[i64]) -> Result<CudaBuffer> {
     let host = bytes_i64(values);
     let device = CudaBuffer::alloc(host.len(), ctx.device_id()).map_err(Error::Cuda)?;
-    device.copy_from_host(&host).map_err(Error::Cuda)?;
+    device
+        .copy_from_host_on(&host, ctx.stream())
+        .map_err(Error::Cuda)?;
     Ok(device)
 }
 

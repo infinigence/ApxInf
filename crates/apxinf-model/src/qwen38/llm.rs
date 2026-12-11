@@ -330,6 +330,7 @@ impl Qwen38 {
                 )
             })?;
             let positions = vision::rope_positions(token_ids, grid_thw)?;
+            vision::validate_pixels(pixel_values, grid_thw)?;
             let pixels = vision::upload_pixels(&self.ctx, pixel_values)?;
             // Reuse the scratch and its prepared executions when the patch
             // count repeats; a different shape needs both rebuilt, since the
@@ -339,30 +340,37 @@ impl Qwen38 {
                 .vision_session
                 .as_ref()
                 .is_some_and(|(scratch, _)| scratch.matches_grids(grid_thw));
-            if !reuse {
+            let visual = if !reuse {
                 let scratch = vision::VisionScratch::new(&self.ctx, grid_thw)?;
                 let session = ops::ExecutionSession::with_capacity(
                     VISION_SESSION_ARENA,
                     self.ctx.device_id(),
                 )?;
+                let visual = vision::forward(
+                    vision_weights,
+                    &self.ctx,
+                    &scratch,
+                    &session,
+                    false,
+                    &pixels,
+                    grid_thw,
+                )?;
+                model_runner::report_session("vision", &session);
+                // A failed prepare must not become a reusable execution profile.
                 self.vision_session = Some((scratch, session));
-            }
-            let (scratch, session) = self
-                .vision_session
-                .as_ref()
-                .expect("vision session installed above");
-            let visual = vision::forward(
-                vision_weights,
-                &self.ctx,
-                scratch,
-                session,
-                reuse,
-                &pixels,
-                grid_thw,
-            )?;
-            if !reuse {
-                model_runner::report_session("vision", session);
-            }
+                visual
+            } else {
+                let (scratch, session) = self.vision_session.as_ref().unwrap();
+                vision::forward(
+                    vision_weights,
+                    &self.ctx,
+                    scratch,
+                    session,
+                    true,
+                    &pixels,
+                    grid_thw,
+                )?
+            };
             let embeddings =
                 vision::embed_and_replace(&self.ctx, &self.model.embedding, token_ids, &visual)?;
             let max_position = positions
@@ -547,7 +555,69 @@ use ops as _ops_used;
 
 #[cfg(test)]
 mod tests {
-    use super::validate_kv_capacity;
+    use super::*;
+
+    #[test]
+    #[ignore = "requires CUDA, real Qwen27B checkpoint and board lease"]
+    fn invalid_image_then_valid_retry_and_transposed_grid_reuse() -> Result<()> {
+        let path = std::path::PathBuf::from(std::env::var("APXINF_QWEN38_MODEL").unwrap());
+        let (weights, _) =
+            apxinf_loader::safetensors::load_native_path(&path).map_err(Error::Other)?;
+        let mut model = Qwen38::new_with_recipe_options(
+            weights,
+            Device::Cuda(0),
+            8192,
+            false,
+            std::env::var("APXINF_QWEN38_TEST_RECIPES").ok(),
+        )?;
+        let tokens = [
+            7,
+            super::super::config::IMAGE_TOKEN_ID,
+            super::super::config::IMAGE_TOKEN_ID,
+            8,
+        ];
+        let pixels = |rows| {
+            Tensor::from_bf16(
+                vec![rows, 1536],
+                &vec![half::bf16::from_f32(0.25); rows * 1536],
+            )
+        };
+        let grid = [[1, 2, 4]];
+        assert!(model
+            .prefill_with_image(&tokens, &pixels(4)?, &grid)
+            .is_err());
+        assert!(
+            model.vision_session.is_none(),
+            "rejected input published a profile"
+        );
+        model.reset();
+        model.prefill_with_image(&tokens, &pixels(8)?, &grid)?;
+        let identity = model.vision_session.as_ref().unwrap().1.workspace() as *const _;
+        assert!(model
+            .prefill_with_image(&tokens, &pixels(4)?, &grid)
+            .is_err());
+        assert_eq!(
+            identity,
+            model.vision_session.as_ref().unwrap().1.workspace() as *const _
+        );
+        model.reset();
+        let transposed = [[1, 4, 2]];
+        let replay = model.prefill_with_image(&tokens, &pixels(8)?, &transposed)?;
+        let replay = apxinf_cuda_new::transfers::to_cpu(&replay)?.to_f32_vec()?;
+        assert_eq!(
+            identity,
+            model.vision_session.as_ref().unwrap().1.workspace() as *const _,
+            "transpose rebuilt the profile"
+        );
+        model.reset();
+        model.vision_session = None;
+        let fresh = model.prefill_with_image(&tokens, &pixels(8)?, &transposed)?;
+        assert_eq!(
+            replay,
+            apxinf_cuda_new::transfers::to_cpu(&fresh)?.to_f32_vec()?
+        );
+        Ok(())
+    }
 
     #[test]
     fn kv_capacity_accepts_boundary_and_rejects_oversized_prefill() {

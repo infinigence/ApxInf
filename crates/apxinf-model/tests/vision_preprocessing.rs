@@ -237,6 +237,30 @@ fn cuda_canonicalization_matches_frozen_cpu_and_measures_complete_boundary() {
         "first differing patches: {:?}",
         differences
     );
+    // Reuse exactly the same resize plan while changing every input byte.
+    // A final context-stream wait alone cannot order a default-stream upload.
+    for value in [0, 255, 17, 231, 0, 255, 93, 42] {
+        let changed: Vec<_> = images
+            .iter()
+            .map(|image| DecodedImage {
+                rgb: vec![value; image.rgb.len()],
+                width: image.width,
+                height: image.height,
+            })
+            .collect();
+        let expected = contract.prepare(&input, &changed, usize::MAX).unwrap();
+        let actual = gpu
+            .prepare(&ctx, &contract, &input, &changed, usize::MAX)
+            .unwrap();
+        assert_eq!(
+            transfers::to_cpu(&actual.pixels)
+                .unwrap()
+                .to_f32_vec()
+                .unwrap(),
+            expected.pixels.to_f32_vec().unwrap(),
+            "same-shape content replacement {value}"
+        );
+    }
     // Shape changes cannot invalidate caller-owned patches from a prior request.
     gpu.prepare(
         &ctx,
@@ -320,7 +344,13 @@ fn cuda_canonicalization_matches_frozen_cpu_and_measures_complete_boundary() {
                 let start = Instant::now();
                 let out = if arm == "cpu" {
                     let mut out = contract.prepare(&ids, &frames, usize::MAX).unwrap();
-                    out.pixels = transfers::to_cuda(&out.pixels, ctx.device_id()).unwrap();
+                    let bytes = out.pixels.storage().as_cpu().unwrap();
+                    let device =
+                        apxinf_cuda_new::CudaBuffer::alloc(bytes.len(), ctx.device_id()).unwrap();
+                    device.copy_from_host_on(bytes, ctx.stream()).unwrap();
+                    out.pixels = device
+                        .as_tensor(out.pixels.shape().clone(), out.pixels.dtype())
+                        .unwrap();
                     ctx.synchronize().unwrap();
                     out
                 } else {

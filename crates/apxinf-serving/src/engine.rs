@@ -95,6 +95,16 @@ pub struct ApxInfChatEngine {
 
 const PROMPT_TOKEN_CACHE_ENTRIES: usize = 4;
 
+fn image_preparation_error(error: apxinf_core::Error) -> ApiError {
+    use apxinf_core::Error;
+    match error {
+        Error::Cuda(_) | Error::Io(_) | Error::UnsupportedOp(_) | Error::UnsupportedDevice(_) => {
+            ApiError::internal(format!("image preparation failed: {error}"))
+        }
+        _ => ApiError::invalid(error.to_string(), Some("messages".into())),
+    }
+}
+
 impl ApxInfChatEngine {
     pub(crate) fn load(config: ApxInfEngineConfig) -> Result<Self, ApiError> {
         let tokenizer_path = config.model_path.join("tokenizer.json");
@@ -275,7 +285,7 @@ impl ChatEngine for ApxInfChatEngine {
             Some(
                 self.model
                     .prepare_images(&rendered_tokens, &request.images, max_prompt)
-                    .map_err(|e| ApiError::invalid(e.to_string(), Some("messages".into())))?,
+                    .map_err(image_preparation_error)?,
             )
         };
         let prompt_tokens = prepared_image
