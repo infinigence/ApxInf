@@ -120,7 +120,7 @@ Metal; Qwen3 checkpoint detection still works.
 | Qwen3 `bf16-compiled` (default) | Same profile | Local norm/RoPE compilation plus explicit-state B1/L1 decoder blocks after prefix state exists; no whole-step callable |
 | Qwen3 `mixed-w8` | Same profile; affine W8/group 64 | Transformer projections use W8 at M1 and BF16 for larger M; fused gate/up; the tied input/output table is packed at every M; local norm/RoPE and fixed Q/K norm-to-RoPE Metal fusion; no BF16 decoder-block callable |
 | MiniCPM5 `bf16-public` | Official 2B BF16 geometry, B1, up to 65792 total positions, including 65536 prompt + 256 output | Ordered device composition; source public SwiGLU remains locally compiled |
-| MiniCPM5 `bf16-compiled` (default) | Same profile | Local norm/RoPE and complete decode-step compilation, including the packed residual/RMSNorm kernel |
+| MiniCPM5 `bf16-compiled` (default) | Same profile | Native weighted prefill RMSNorm with BF16 rounding before weight multiplication, local RoPE and complete decode-step compilation with packed residual/RMSNorm |
 | MiniCPM5 `dspark` | Same target plus the pinned official BF16 drafter; 1–256 output tokens within a separate 4096-total-position limit | Compiled five-layer draft and sequential Markov-head proposal chain, plus compiled target verification for up to eight rows; explicit accept/trim/pending-token schedule |
 | d3 `bf16` (also `auto`) | `vllm-sr/d3-lite` BF16: hidden 1024, 24 layers (18 GDN + 6 non-causal full attention), B1, up to 262144 positions, 255-code FP32 readout; image requests add the `visual.*` tower (12 blocks + merger) over **one still image** per request | Text: one whole-request `Compiled` callable per prompt length (`ids [1,L]`, `candidate_count [1]` → masked FP32 probabilities), traced on first use, replayed without retracing, least recently used evicted under `d3_text_profile_limit`/`d3_text_profile_token_budget`. Image: eager preprocess and vision tower, then one compiled callable per `(length, image_tokens)` under the same default bound. Video and multi-image requests are rejected by name |
 
@@ -398,6 +398,14 @@ This native loader depends on the pinned MLX 0.32.3 SDK upgrade, including its
 lazy payload-read error propagation. Matching function signatures in 0.31.2
 do not establish that guarantee. Native CPU regression tests cover failure
 after header validation, before payload evaluation completes.
+
+MiniCPM5 compiled prefill uses native weighted RMSNorm with its existing BF16
+weights. The pinned MLX 0.32.3 Metal kernel casts the normalized value to BF16
+before multiplying the weight. Public and DSpark retain ordered normalization,
+and compiled decode retains packed residual/RMSNorm. Short-token, teacher and
+eight long logits/state checks match the unweighted path. Five clean 1K blocks
+give a median total-time ratio of 0.9961 against that path; the full matrix
+remains pending.
 
 Keep structural checks at preparation where possible, preserve safe operand and
 resource checks at invocation, and compare the actual compiled/fused path with
