@@ -76,3 +76,7 @@ pub(crate) fn register(ctx: &Context, weight: &Tensor) -> Result<()> {
     guard().insert(address, (quantized.values, quantized.scales, dims));
     Ok(())
 }
+
+pub(crate) fn clear() {
+    guard().clear();
+}

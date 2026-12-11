@@ -42,7 +42,8 @@ pub struct Qwen3TtsModel {
     /// makes binding addresses recur) and suppresses the eager per-operator
     /// stream sync that would otherwise serialize the decode loop. Disable
     /// with APXINF_QWEN3TTS_SESSION=0 for A/B measurement.
-    session: Option<ExecutionSession>,
+    prefill_session: Option<ExecutionSession>,
+    decode_session: Option<ExecutionSession>,
     /// 首跑标志：session.run 只查执行缓存，首次遍历必须 session.prepare
     /// 建立缓存（qwen38 llm.rs 的同款模式）。prefill 带 tokens 签名：
     /// T 变化会重建 prefill_ws，绑定地址全变，需重新 prepare。
@@ -77,19 +78,26 @@ impl Qwen3TtsModel {
         );
         let decode_state = RefCell::new(DecodeState::alloc(&ctx)?);
         let predictor = RefCell::new(PredictorState::alloc(&ctx)?);
-        let session = match std::env::var("APXINF_QWEN3TTS_SESSION") {
-            Ok(value) if value == "0" => None,
-            _ => Some(ExecutionSession::with_capacity(
-                128 * 1024 * 1024,
-                device_id,
-            )?),
+        let (prefill_session, decode_session) = match std::env::var("APXINF_QWEN3TTS_SESSION") {
+            Ok(value) if value == "0" => (None, None),
+            _ => (
+                Some(ExecutionSession::with_capacity(
+                    128 * 1024 * 1024,
+                    device_id,
+                )?),
+                Some(ExecutionSession::with_capacity(
+                    16 * 1024 * 1024,
+                    device_id,
+                )?),
+            ),
         };
         Ok(Self {
             ctx: Arc::new(ctx),
             weights: RefCell::new(weights),
             decode_state,
             predictor,
-            session,
+            prefill_session,
+            decode_session,
             prefill_prepared: Cell::new(None),
             eager_prepared: Cell::new(false),
         })
@@ -128,7 +136,7 @@ impl Qwen3TtsModel {
         // Result 传播），与 qwen3-asr 的 `session.run(stage)?` 等价——ASR
         // 那处 match 不是函数尾所以带 `?`，这里 match 即尾表达式故不带。
         let tokens = inputs_embeds.shape().dims().first().copied().unwrap_or(0);
-        match &self.session {
+        match &self.prefill_session {
             Some(session) => {
                 if self.prefill_prepared.get() == Some(tokens) {
                     session.run(stage)
@@ -212,7 +220,7 @@ impl Qwen3TtsModel {
                 step_body(&self.ctx, &mut weights, caches, ws, position, *attn)?;
                 id_to_host(&self.ctx, &ws.index)
             };
-            match &self.session {
+            match &self.prefill_session {
                 Some(session) => {
                     if self.eager_prepared.get() {
                         session.run(step)
@@ -242,7 +250,7 @@ impl Qwen3TtsModel {
         let mut state = self.predictor.borrow_mut();
         let mut weights = self.weights.borrow_mut();
         let PredictorState { caches, ws, graph } = &mut *state;
-        ws.set_frame(last_hidden, first_code)?;
+        ws.set_frame(&self.ctx, last_hidden, first_code)?;
         if graph.is_none() {
             self.ctx.synchronize().map_err(Error::Cuda)?;
             weights.ensure_predictor_uploaded(&self.ctx)?;
@@ -282,7 +290,7 @@ impl Qwen3TtsModel {
         let mut state = self.predictor.borrow_mut();
         let mut weights = self.weights.borrow_mut();
         let PredictorState { caches, ws, .. } = &mut *state;
-        ws.set_frame(last_hidden, first_code)?;
+        ws.set_frame(&self.ctx, last_hidden, first_code)?;
         weights.ensure_predictor_uploaded(&self.ctx)?;
         predictor_margins(&self.ctx, &mut *weights, caches, ws, reference)
     }
@@ -299,7 +307,7 @@ impl Qwen3TtsModel {
         let mut state = self.predictor.borrow_mut();
         let mut weights = self.weights.borrow_mut();
         let PredictorState { caches, ws, .. } = &mut *state;
-        ws.set_frame(last_hidden, first_code)?;
+        ws.set_frame(&self.ctx, last_hidden, first_code)?;
         weights.ensure_predictor_uploaded(&self.ctx)?;
         let segments =
             super::code_predictor::predictor_body_timed(&self.ctx, &mut *weights, caches, ws)?;
@@ -749,5 +757,11 @@ fn warm_first_frame_enabled() -> bool {
             !matches!(value.as_str(), "" | "0" | "false" | "off" | "no")
         }
         Err(_) => false,
+    }
+}
+
+impl Drop for Qwen3TtsModel {
+    fn drop(&mut self) {
+        super::w8::clear();
     }
 }

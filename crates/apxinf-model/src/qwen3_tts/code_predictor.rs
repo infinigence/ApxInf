@@ -170,7 +170,7 @@ impl PredictorWorkspace {
     /// normed hidden (straight into `smtp_in` row 0, the row the prefix
     /// projection reads) and the talker's own code (`codes[0]`). Both are
     /// synchronous H2D copies outside the graph.
-    pub(crate) fn set_frame(&self, last_hidden: &[bf16], first_code: i32) -> Result<()> {
+    pub(crate) fn set_frame(&self, ctx: &Context, last_hidden: &[bf16], first_code: i32) -> Result<()> {
         if last_hidden.len() != TXT_HIDDEN {
             return Err(Error::Other(format!(
                 "predictor frame hidden len {}, expected {TXT_HIDDEN}",
@@ -184,11 +184,11 @@ impl PredictorWorkspace {
         let row0 = view_rows(&self.smtp_in, 0, 1, TXT_HIDDEN)?;
         let frame = CudaBuffer::from_tensor(&row0).map_err(Error::Cuda)?;
         frame
-            .copy_from_host(&bytes)
+            .copy_from_host_on(&bytes, ctx.stream())
             .map_err(|e| Error::Other(format!("predictor frame upload: {e}")))?;
         let code = view_i32(&self.codes, 0, 1)?;
         let code = CudaBuffer::from_tensor(&code).map_err(Error::Cuda)?;
-        code.copy_from_host(&first_code.to_le_bytes())
+        code.copy_from_host_on(&first_code.to_le_bytes(), ctx.stream())
             .map_err(|e| Error::Other(format!("predictor first code upload: {e}")))?;
         Ok(())
     }
