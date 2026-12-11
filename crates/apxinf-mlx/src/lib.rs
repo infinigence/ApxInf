@@ -65,7 +65,11 @@ pub use qsa_decode::FusedQsaDecode;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 mod qsa_indexer;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
-pub use qsa_indexer::QsaIndexerScores;
+pub use qsa_indexer::{QsaIndexerScores, QsaIndexerScoresTiled};
+#[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
+mod qsa_indexer_select;
+#[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
+pub use qsa_indexer_select::QsaIndexerSelect;
 #[cfg(feature = "signpost")]
 pub mod signpost;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]

@@ -26,7 +26,8 @@ use apxinf_mlx::fusions::{
 };
 use apxinf_mlx::{
     Array, CertifiedLmHead, Compiled, FusedHyperRead, FusedMoeDecode, FusedQsaDecode,
-    GdnDecodeStep, HyperReadQuantWeights, HyperReadWeights, MlxDType, QsaIndexerScores, Stream,
+    GdnDecodeStep, HyperReadQuantWeights, HyperReadWeights, MlxDType, QsaIndexerScores,
+    QsaIndexerScoresTiled, QsaIndexerSelect, Stream,
 };
 use std::path::Path;
 use std::rc::Rc;
@@ -158,6 +159,97 @@ struct NonKvCheckpoint {
 const EAGER_DISPATCH_WARMUP: usize = 6;
 const EAGER_DISPATCH_EVERY: usize = 3;
 
+/// Environment switches for the QSA prefill indexer fast paths.
+///
+/// Both paths are bit-exact against the portable chain. The variables exist so
+/// the two arms can be A/B measured inside one weight-resident process.
+#[derive(Clone, Copy, Debug)]
+struct QsaPrefillOpt {
+    fused_select: bool,
+    tiled_scores: bool,
+}
+
+impl QsaPrefillOpt {
+    fn from_env() -> Self {
+        let flag = |name: &str, default: bool| {
+            std::env::var(name)
+                .map(|v| {
+                    let v = v.trim().to_ascii_lowercase();
+                    if v.is_empty() {
+                        default
+                    } else {
+                        !matches!(v.as_str(), "0" | "false" | "no" | "off")
+                    }
+                })
+                .unwrap_or(default)
+        };
+        Self {
+            fused_select: flag("QWEN4_OPT_QSA_SELECT_FUSE", true),
+            tiled_scores: flag("QWEN4_OPT_QSA_SCORE_TILED", true),
+        }
+    }
+}
+
+/// Portable top-K block selection: selected block ids in ascending order, as
+/// the reference sorts them before the gathered reduction, expanded to token
+/// indices with their validity mask.
+#[allow(clippy::too_many_arguments)]
+fn portable_qsa_selection(
+    stream: &Stream,
+    masked_scores: &Array,
+    complete_counts: &Array,
+    query_ends: &Array,
+    ratio_i32: &Array,
+    topk_i32: &Array,
+    max_complete_blocks: usize,
+    block_topk: usize,
+    chunk_len: usize,
+    compress_ratio: usize,
+) -> Result<(Array, Array)> {
+    let selected_width = max_complete_blocks.min(block_topk);
+    let ranked_unsorted = masked_scores
+        .argpartition(max_complete_blocks - block_topk, -1)?
+        .slice_axis(2, max_complete_blocks - block_topk, max_complete_blocks)?
+        .cast(MlxDType::I32)?;
+    // Ascending block ids: gather by the argsort permutation.
+    // `take` broadcasts the index array into a higher rank, so
+    // the elementwise gather is required here.
+    let ranked = ranked_unsorted.take_along_axis(&ranked_unsorted.argsort(-1)?, 2)?;
+    let canonical = Array::arange(stream, 0.0, selected_width as f32, 1.0, MlxDType::I32)?
+        .reshape(&[1, 1, selected_width])?
+        .broadcast_to(&[1, chunk_len, selected_width])?;
+    let under_budget = complete_counts
+        .less_equal(topk_i32)?
+        .reshape(&[1, chunk_len, 1])?;
+    let selected_blocks = under_budget.where_select(&canonical, &ranked)?;
+
+    let ratio_range = Array::arange(stream, 0.0, compress_ratio as f32, 1.0, MlxDType::I32)?;
+    let block_tokens = selected_blocks
+        .expand_dims(&[-1])?
+        .mul(ratio_i32)?
+        .add(&ratio_range)?
+        .reshape(&[1, chunk_len, selected_width * compress_ratio])?;
+    let selected_count = complete_counts.minimum(topk_i32)?;
+    let block_valid = Array::arange(stream, 0.0, selected_width as f32, 1.0, MlxDType::I32)?
+        .reshape(&[1, 1, selected_width, 1])?
+        .less(&selected_count.reshape(&[1, chunk_len, 1, 1])?)?
+        .broadcast_to(&[1, chunk_len, selected_width, compress_ratio])?
+        .reshape(&[1, chunk_len, selected_width * compress_ratio])?;
+
+    let tail_width = compress_ratio - 1;
+    let tail_tokens = complete_counts.reshape(&[1, chunk_len, 1])?.mul(ratio_i32)?.add(
+        &Array::arange(stream, 0.0, tail_width as f32, 1.0, MlxDType::I32)?
+            .reshape(&[1, 1, tail_width])?,
+    )?;
+    let tail_valid = tail_tokens
+        .less(&query_ends.reshape(&[1, chunk_len, 1])?)?
+        .cast(MlxDType::Bool)?;
+
+    let sel_indices = Array::concat(&[&block_tokens, &tail_tokens], 2)?;
+    let sel_valid = Array::concat(&[&block_valid, &tail_valid], 2)?;
+    Ok((sel_indices, sel_valid))
+}
+
 /// Query-row chunk width for the gathered sparse prefill arm.
 ///
 /// The chunk width is part of the reduction's exactness, not a tuning knob: the
@@ -227,6 +319,10 @@ pub struct Qwen4Model {
     fused_qsa: Rc<FusedQsaDecode>,
     /// Fused BF16->FP32 MMA scorer matching the reference prefill QSA indexer.
     qsa_scores: QsaIndexerScores,
+    /// Shared-key tiled variant of the same scorer (bit-equal FP32 scores).
+    qsa_scores_tiled: QsaIndexerScoresTiled,
+    /// Fused bit-exact top-K block select for the prefill indexer.
+    qsa_select: QsaIndexerSelect,
     /// Certified q8 g64 argmax screen for greedy single-token `lm_head` steps.
     /// Non-greedy callers (`forward_logits`) always take the full BF16 head.
     lm_head_screen: Option<Rc<CertifiedLmHead>>,
@@ -1319,6 +1415,8 @@ impl Qwen4Model {
             config.text.head_dim,
         )?;
         let qsa_scores = QsaIndexerScores::new(&stream)?;
+        let qsa_scores_tiled = QsaIndexerScoresTiled::new(&stream)?;
+        let qsa_select = QsaIndexerSelect::new(&stream)?;
         let lm_head_screen = match &weights.lm_head {
             DenseLinear::Bf16(lin)
                 if lin.weight.dtype() == MlxDType::BF16
@@ -1406,6 +1504,8 @@ impl Qwen4Model {
             fused_gdn,
             fused_qsa,
             qsa_scores,
+            qsa_scores_tiled,
+            qsa_select,
             lm_head_screen,
             lm_head_certified_calls: 0,
             lm_head_certified_fallbacks: 0,
@@ -2965,6 +3065,7 @@ impl Qwen4Model {
                     )?
                     .reshape(&[1, 1, max_complete_blocks])?;
 
+                    let qsa_opt = QsaPrefillOpt::from_env();
                     let mut chunks = Vec::new();
                     let mut q0 = dense_rows;
                     while q0 < tokens {
@@ -2987,8 +3088,26 @@ impl Qwen4Model {
                             && iq.dtype() == MlxDType::BF16
                             && pooled_ref.dtype() == MlxDType::BF16
                         {
-                            self.qsa_scores
-                                .call(&iq, pooled_ref, compress_ratio, chunk_past)?
+                            let tiled = if qsa_opt.tiled_scores && chunk_len >= 4 {
+                                self.qsa_scores_tiled.call(
+                                    &iq,
+                                    pooled_ref,
+                                    compress_ratio,
+                                    chunk_past,
+                                    4,
+                                )?
+                            } else {
+                                None
+                            };
+                            match tiled {
+                                Some(scores) => scores,
+                                None => self.qsa_scores.call(
+                                    &iq,
+                                    pooled_ref,
+                                    compress_ratio,
+                                    chunk_past,
+                                )?,
+                            }
                         } else {
                             let scores = iq
                                 .cast(MlxDType::F32)?
@@ -3001,82 +3120,35 @@ impl Qwen4Model {
                             valid_blocks.where_select(&scores, &neg_inf_f32)?
                         };
 
-                        // Selected block ids in ascending order, as the
-                        // reference sorts them before the gathered reduction.
-                        let selected_width = max_complete_blocks.min(block_topk);
-                        let ranked_unsorted = masked_scores
-                            .argpartition(max_complete_blocks - block_topk, -1)?
-                            .slice_axis(2, max_complete_blocks - block_topk, max_complete_blocks)?
-                            .cast(MlxDType::I32)?;
-                        // Ascending block ids: gather by the argsort permutation.
-                        // `take` broadcasts the index array into a higher rank, so
-                        // the elementwise gather is required here.
-                        let ranked = ranked_unsorted
-                            .take_along_axis(&ranked_unsorted.argsort(-1)?, 2)?;
-                        let canonical = Array::arange(
-                            &self.stream,
-                            0.0,
-                            selected_width as f32,
-                            1.0,
-                            MlxDType::I32,
-                        )?
-                        .reshape(&[1, 1, selected_width])?
-                        .broadcast_to(&[1, chunk_len, selected_width])?;
-                        let under_budget = complete_counts
-                            .less_equal(&topk_i32)?
-                            .reshape(&[1, chunk_len, 1])?;
-                        let selected_blocks = under_budget.where_select(&canonical, &ranked)?;
-
                         // Token indices of the selected blocks, plus the
                         // zero-to-three visible tail rows after the last
-                        // complete block.
-                        let ratio_range = Array::arange(
-                            &self.stream,
-                            0.0,
-                            compress_ratio as f32,
-                            1.0,
-                            MlxDType::I32,
-                        )?;
-                        let block_tokens = selected_blocks
-                            .expand_dims(&[-1])?
-                            .mul(&ratio_i32)?
-                            .add(&ratio_range)?
-                            .reshape(&[1, chunk_len, selected_width * compress_ratio])?;
-                        let selected_count = complete_counts.minimum(&topk_i32)?;
-                        let block_valid = Array::arange(
-                            &self.stream,
-                            0.0,
-                            selected_width as f32,
-                            1.0,
-                            MlxDType::I32,
-                        )?
-                        .reshape(&[1, 1, selected_width, 1])?
-                        .less(&selected_count.reshape(&[1, chunk_len, 1, 1])?)?
-                        .broadcast_to(&[1, chunk_len, selected_width, compress_ratio])?
-                        .reshape(&[1, chunk_len, selected_width * compress_ratio])?;
-
-                        let tail_width = compress_ratio - 1;
-                        let tail_tokens = complete_counts
-                            .reshape(&[1, chunk_len, 1])?
-                            .mul(&ratio_i32)?
-                            .add(
-                                &Array::arange(
-                                    &self.stream,
-                                    0.0,
-                                    tail_width as f32,
-                                    1.0,
-                                    MlxDType::I32,
-                                )?
-                                .reshape(&[1, 1, tail_width])?,
-                            )?;
-                        let tail_valid = tail_tokens
-                            .less(&query_ends.reshape(&[1, chunk_len, 1])?)?
-                            .cast(MlxDType::Bool)?;
-
-                        let sel_indices =
-                            Array::concat(&[&block_tokens, &tail_tokens], 2)?;
-                        let sel_valid =
-                            Array::concat(&[&block_valid, &tail_valid], 2)?;
+                        // complete block. The fused select emits both tensors
+                        // directly; every other call keeps the portable chain.
+                        let fused_selection = if qsa_opt.fused_select {
+                            self.qsa_select.call(
+                                &masked_scores,
+                                compress_ratio,
+                                chunk_past,
+                                block_topk,
+                            )?
+                        } else {
+                            None
+                        };
+                        let (sel_indices, sel_valid) = match fused_selection {
+                            Some(selection) => selection,
+                            None => portable_qsa_selection(
+                                &self.stream,
+                                &masked_scores,
+                                &complete_counts,
+                                &query_ends,
+                                &ratio_i32,
+                                &topk_i32,
+                                max_complete_blocks,
+                                block_topk,
+                                chunk_len,
+                                compress_ratio,
+                            )?,
+                        };
                         let zero_i32 = Array::scalar(&self.stream, 0.0, MlxDType::I32)?;
                         let safe_indices = sel_valid.where_select(&sel_indices, &zero_i32)?;
 
