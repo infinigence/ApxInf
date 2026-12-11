@@ -463,31 +463,13 @@ impl MiniCpm5 {
                 "MiniCPM input shape is outside its prepared prompt/decode profile",
             ));
         }
-        let previous = std::mem::take(&mut self.states);
         let result = (|| {
-            let ids = ids.iter().map(|&v| v as i32).collect::<Vec<_>>();
-            let tokens = Array::from_i32(self.backend.stream(), &[1, ids.len()], &ids)?;
-            let compiled = matches!(pass, TokenPass::Forward)
-                && position > 0
-                && (ids.len() == 1 || (self.variant == Variant::DSpark && ids.len() <= 8));
-            let output = match (&self.step, compiled) {
-                (Some(step), true) => {
-                    let width = attention_width(self.variant, position + ids.len(), self.capacity);
-                    let positions = self
-                        .decode_positions
-                        .get(&width)
-                        .ok_or(Error::Contract("MiniCPM attention width was not prepared"))?;
-                    step.call(&self.step_inputs(
-                        tokens,
-                        position,
-                        ids.len(),
-                        &previous,
-                        positions,
-                    )?)?
-                }
-                _ => self.eager(&tokens, position, last_only, &previous)?,
-            };
-            drop(previous);
+            let tokens = Array::from_i32(
+                self.backend.stream(),
+                &[1, ids.len()],
+                &ids.iter().map(|&v| v as i32).collect::<Vec<_>>(),
+            )?;
+            let output = self.run_graph(tokens, position, last_only)?;
             self.backend.stream().eval(&output)?;
             Ok::<_, Error>(self.install_output(output, position + ids.len()))
         })();
@@ -619,6 +601,9 @@ impl crate::mlx_decode::DeviceDecode for MiniCpm5 {
             }
         }
     }
+    fn kv_outputs(&self) -> Vec<Array> {
+        self.states.clone()
+    }
     fn finish_decode(&mut self, outcome: crate::mlx_decode::DecodeFinish) -> Result<()> {
         if let Err(error) = self.backend.stream().synchronize() {
             self.failure = Some(error.to_string());
@@ -646,8 +631,6 @@ impl crate::mlx_decode::DeviceDecode for MiniCpm5 {
 }
 
 impl LlmTrait for MiniCpm5 {
-    fn sequence_capacity(&self) -> Option<usize> { Some(self.config.max_position_embeddings.min(super::config::CONTEXT_CAPACITY)) }
-
     fn token_sequence<'a>(
         &'a mut self,
         first: Tensor,
