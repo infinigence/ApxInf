@@ -59,7 +59,7 @@ impl MiniCpm5 {
         backend: MlxBackend,
         variant: Variant,
     ) -> Result<Self> {
-        config.validate_variant(variant)?;
+        config.validate()?;
         let stream = backend.stream();
         let epsilon = Array::scalar(stream, config.rms_norm_eps, MlxDType::F32)?;
         let (cos, sin) = math::tables(stream, 256)?;
@@ -450,20 +450,20 @@ impl MiniCpm5 {
         if self.states.is_empty() || self.prepared_prompt.is_none() {
             return Err(Error::Contract("prepare MiniCPM before inference"));
         }
-        let admitted = match pass {
-            TokenPass::PrefillChunk => self.prepared_prompt.is_some_and(|prompt| {
-                self.variant.prefill_rows(prompt, position) == Some(ids.len())
-            }),
-            TokenPass::Forward if position == 0 => self.prepared_prompt == Some(ids.len()),
-            TokenPass::Forward => {
-                ids.len() == 1 || (self.variant == Variant::DSpark && ids.len() <= 8)
-            }
+        let prompt = self.prepared_prompt.unwrap();
+        let admitted = if prompt > DSPARK_CONTEXT_CAPACITY && position < prompt {
+            position % PREFILL_CHUNK == 0 && ids.len() == PREFILL_CHUNK.min(prompt - position)
+        } else if position == 0 {
+            prompt == ids.len()
+        } else {
+            ids.len() == 1 || (self.variant == Variant::DSpark && ids.len() <= 8)
         };
         if !admitted {
             return Err(Error::Contract(
                 "MiniCPM input shape is outside its prepared prompt/decode profile",
             ));
         }
+        let previous = std::mem::take(&mut self.states);
         let result = (|| {
             let ids = ids.iter().map(|&v| v as i32).collect::<Vec<_>>();
             let tokens = Array::from_i32(self.backend.stream(), &[1, ids.len()], &ids)?;
@@ -472,10 +472,22 @@ impl MiniCpm5 {
                 && (ids.len() == 1 || (self.variant == Variant::DSpark && ids.len() <= 8));
             let output = match (&self.step, compiled) {
                 (Some(step), true) => {
-                    step.call(&self.step_inputs(tokens, position, ids.len())?)?
+                    let width = attention_width(self.variant, position + ids.len(), self.capacity);
+                    let positions = self
+                        .decode_positions
+                        .get(&width)
+                        .ok_or(Error::Contract("MiniCPM attention width was not prepared"))?;
+                    step.call(&self.step_inputs(
+                        tokens,
+                        position,
+                        ids.len(),
+                        &previous,
+                        positions,
+                    )?)?
                 }
-                _ => self.eager(&tokens, position, last_only)?,
+                _ => self.eager(&tokens, position, last_only, &previous)?,
             };
+            drop(previous);
             self.backend.stream().eval(&output)?;
             Ok::<_, Error>(self.install_output(output, position + ids.len()))
         })();
@@ -542,7 +554,13 @@ impl MiniCpm5 {
         if !boundary(GenerationBoundary::PrefillStart)? {
             return Ok(None);
         }
-        while let Some(rows) = self.variant.prefill_rows(ids.len(), self.offset) {
+        let chunk_size = if ids.len() > DSPARK_CONTEXT_CAPACITY {
+            PREFILL_CHUNK
+        } else {
+            ids.len()
+        };
+        while self.offset < ids.len() {
+            let rows = chunk_size.min(ids.len() - self.offset);
             let end = self.offset + rows;
             let logits = self.run_tokens_for(
                 &ids[self.offset..end],
