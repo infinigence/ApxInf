@@ -307,18 +307,39 @@ One or two views, batch 1. Best recorded P50.
 
 ### Qwen3.8-27B-NVFP4
 
-Text LLM, 48 Gated DeltaNet + 16 full-attention layers, mixed NVFP4/FP8.
-2048-token prompt, 128 greedy tokens, batch 1, BF16 KV cache; steady state
-after one warm-up generation. See [doc/qwen38-nvfp4.md](doc/qwen38-nvfp4.md)
-for CLI inference.
+Text/image VLM, 48 Gated DeltaNet + 16 full-attention layers, mixed NVFP4/FP8.
+2048-token prompt, 128 greedy tokens, batch 1, BF16 KV cache; prepared recipes,
+two excluded warm-up generations and ten measured generations. Thor-1, CUDA 13.0,
+2026-12-10; see [doc/qwen38-nvfp4.md](doc/qwen38-nvfp4.md) for inference, recipe
+preparation and evaluation details. Accuracy below is complete
+BLINK Multi-view_Reasoning validation (133 questions, greedy/no-thinking/max_tokens=32)
+and GPQA Diamond (198 questions,
+thinking/xhigh, 8192 total prompt+output tokens). GPQA has 98 length-limited
+responses and 97 unfinished thinking spans; unfinished thinking scores zero.
+A matched vLLM whole-model reference is still in progress; no reference score is
+available yet. A separate CPU/CUDA preprocessing control used max_tokens=64 and
+had identical predictions on all 133 BLINK questions. See the validation report
+for exact budgets and scoring.
 
-| Hardware | Precision | TTFT (2048) | Decode | Throughput |
-|---|---|---:|---:|---:|
-| Jetson AGX Thor | NVFP4/FP8 | 534 ms | 78.1 ms/token | 12.8 tok/s |
+| Hardware | Precision | Prefill / TTFT (ms) | Decode (tok/s) | BLINK multi-view val | GPQA Diamond (thinking) |
+|---|---|---:|---:|---:|---:|
+| Jetson AGX Thor | NVFP4/FP8 | 447.3 | 13.07 | 42.86% (57/133) | 48.48% (96/198) |
+
+Community references (different protocols): [NVIDIA's model
+card](https://huggingface.co/nvidia/Qwen3.8-27B-NVFP4/blob/482ca0f3832238542f8f5295dde86b5f22711d80/README.md#evaluation)
+reports GPQA Diamond **88.01%** for NVFP4, with 262144-token context and up to 65536 output tokens.
+For the same 133 BLINK validation IDs, our recount of the authors' saved predictions gives [GPT-4o
+59.40%
+(79/133)](https://github.com/zeyofu/BLINK_Benchmark/blob/529b0ba055416dea5df79d594e7f62a910d8a308/eval/saved_outputs/GPT4o/Multi-view_Reasoning.json)
+and [Qwen-VL-Max 51.88%
+(69/133)](https://github.com/zeyofu/BLINK_Benchmark/blob/529b0ba055416dea5df79d594e7f62a910d8a308/eval/saved_outputs/QwenVLMax/Multi-view_Reasoning.json).
+Those cross-model results use different generation/answer-extraction settings; none is a matched
+runtime comparison or an overall BLINK score.
 
 ```bash
 cargo run -p apxinf-model --features cuda --release --example qwen38_bench -- \
-    <path-to-Qwen3.8-27B-NVFP4> --prompt-len 2048 --max-new 128 --repeats 3
+    <path-to-Qwen3.8-27B-NVFP4> --prompt-len 2048 --max-new 128 --warmups 2 --repeats 10 \
+    --tuning-path ./devlocal/qwen38-bench/recipes
 ```
 
 

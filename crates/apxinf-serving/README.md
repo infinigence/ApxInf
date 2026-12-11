@@ -123,14 +123,23 @@ Transport limits are explicit `ServeConfig.media_limits` values with CLI flags:
 | `--max-decoded-pixels` | 16777216 | All decoded images in one request |
 
 Model limits are separate: serving reads the loaded vision contract and never
-narrows the checkpoint's resize budget. Qwen3-VL and Qwen38 currently declare
-`max_images=1`; a second image returns 400 naming the model and `max_images`.
+narrows the checkpoint's resize budget. Qwen3-VL declares `max_images=1`;
+Qwen38 declares `max_images=16` after independent multi-image visual execution
+validation. Image counts include historical user turns. Exceeding the loaded
+model's limit returns 400 naming the model and `max_images`.
 Remote/file URLs, animations, tool-result images and image detail other than
 `auto` are rejected. Input length is checked after image-placeholder expansion.
 Both text and image admission check `prompt_tokens + max_tokens` against the
 runtime's actual sequence/KV capacity, including Qwen3-VL's allocated cache cap.
 Exceeding either the configured input limit or runtime capacity returns 400
 before inference; the next valid request remains usable.
+
+Decoded RGB images use a router-local, model-independent content cache bounded
+at 32 entries and 64 MiB. SHA-256 of encoded image bytes identifies entries;
+no encoded request is retained. Hits still enforce the current per-image and
+aggregate request limits, including repeated images. Request-owned RGB copies
+keep callers from mutating cached content. This cache skips container decoding;
+model-specific resizing/patchification and model KV state are separate.
 
 Image prompts bypass the host text-token cache and start a fresh sequence.
 There is no image-feature or cross-request KV reuse. A malformed image is a
