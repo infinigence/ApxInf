@@ -388,6 +388,7 @@ renamed as part of unrelated work.
 | GR00T on HIP / `VlaRuntime` | `hip_gr00t/` in the PI0.5 layout (`model/`, `model_runner/`, `weights/`); `ModelVariant` dispatch over a `Blocks` seam, audited workspace requirements, `EmbodimentSource` outliving upload, execution-policy-driven capture with graph replay; `check_hip_gr00t_module_boundaries.py` applies the PI0.5 rule set. See [HIP port](hip-gr00t.md) |
 | Llama, Qwen3-VL / `LlmTrait` | Existing `general.rs` and family-specific state/decode graph paths; shared autoregressive generation remains in `LlmTrait`, not the VLA runner |
 | Qwen3 / `LlmTrait`, MLX | Independent `metal_qwen3/{config,weights,model}.rs`; exact 0.6B geometry/total context 40960, request-sized KV/RoPE and 256-token decode attention buckets; `bf16-public`, `bf16-compiled` (local functions and decoder blocks), `mixed-w8` (scoped projections, packed tied table, local functions and Q/K Metal fusion). |
+| Qwen4 / `LlmTrait`, MLX | Independent `metal_qwen4/{config,weights,model,mod}.rs`; 40-layer hybrid GDN (30L) + sparse QSA (10L) + MXFP8 routed MoE + hyper-connections + host-resident PLE, registered as `metal_qwen4` / `metal_qwen4_exp`; default-lossless decode (fused HC, MoE, certified Q8 `lm_head` screen, GDN/QSA, within-step `async_eval`, atomic full-state prefix snapshot/`trim_to`, 64K bounded memory) plus opt-in default-OFF quantized lanes (`w8_full`, `q4_mixed`, `q4_fast`). |
 | MiniCPM5 / `LlmTrait`, MLX | Independent `metal_minicpm5/` with `model.rs`, `math.rs`, `weights.rs` and `dspark.rs`; official 2B/ordinary total context 65792, admitting 65536 prompt tokens plus 256 output tokens; request-sized KV/RoPE and 512-token long prefill; DSpark total context 4096; `bf16-public`, `bf16-compiled` (whole decode step and packed residual/norm), explicit `dspark` (compiled draft chain plus target verification). |
 | Qwen3 / `LlmTrait`, MLX | Independent `metal_qwen3/{config,weights,model}.rs`; exact 0.6B geometry/context 2048; `bf16-public`, `bf16-compiled` (local functions and decoder blocks), `mixed-w8` (scoped projections, packed tied table, local functions and Q/K Metal fusion). |
 | MiniCPM5 / `LlmTrait`, MLX | Independent `metal_minicpm5/` with `model.rs`, `math.rs`, `weights.rs` and `dspark.rs`; official 2B/context 4096; `bf16-public`, `bf16-compiled` (whole decode step and packed residual/norm), explicit `dspark` (compiled draft chain plus target verification). |
@@ -418,7 +419,7 @@ extend a shared option only for a demonstrated contract, not by copying
 
 Metal model composition is performance-first and independent of the provisional
 cross-backend design. With the `mlx` feature, Metal selection resolves the
-registered `metal_<family>` factory: `metal_qwen3`, `metal_minicpm5`,
+registered `metal_<family>` factory: `metal_qwen3`, `metal_qwen4`, `metal_minicpm5`,
 `metal_clef` and `metal_d3`.
 Qwen3 checkpoint detection uses `model_type=qwen3`; MiniCPM5 requires explicit
 family selection because its official metadata says `llama`; a `d3-code-readout-v1`
