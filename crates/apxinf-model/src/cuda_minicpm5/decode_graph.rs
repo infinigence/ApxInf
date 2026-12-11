@@ -498,6 +498,11 @@ fn decode_forward_capturable(
 
         // Attention. bf16: split-KV flash decode (1 kernel). fp32: 17-kernel fallback.
         if is_bf16 {
+            let num_splits = apxinf_cuda_new::runtime::attention::flash_split_num_splits(
+                bucket_kv_len,
+                n_kv_heads,
+                ctx.caps().multiprocessor_count,
+            );
             apxinf_cuda_new::runtime::attention::flash_split_into(
                 ctx,
                 &ws.q_rope,
@@ -510,6 +515,7 @@ fn decode_forward_capturable(
                 head_dim,
                 bucket_kv_len,
                 max_seq,
+                num_splits,
                 scale,
                 position,
             )?;

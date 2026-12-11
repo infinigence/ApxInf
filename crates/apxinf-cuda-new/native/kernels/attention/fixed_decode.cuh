@@ -192,21 +192,24 @@ __global__ void flash_attn_decode_bf16_splitk_kernel(
 // split writes an unnormalized (acc, m, l) record; the last split to finish
 // (atomic counter) merges them and resets its counter to zero.
 
-#define SPLITKV_WARPS 8
+// 4 warps/block (was 8): halves s_acc shared memory (~16 KiB vs ~32 KiB at
+// head_dim 128), improving occupancy on Orin-class GPUs; MAX_SPLITS raised to
+// 64 so launch grid can still field ~2*n_kv_heads*splits warps across the chip.
+#define SPLITKV_WARPS 4
 #define SPLITKV_MAX_GROUP 8
-#define SPLITKV_MAX_SPLITS 32
+#define SPLITKV_MAX_SPLITS 64
 #define SPLITKV_MIN_CHUNK 16
 
 template<int E>
 __device__ __forceinline__ void splitkv_load_bf16(const __nv_bfloat16* p, float (&out)[E]) {
     static_assert(E == 2 || E == 4, "head_dim must be 64 or 128");
     if constexpr (E == 4) {
-        uint2 raw = *reinterpret_cast<const uint2*>(p);
+        uint2 raw = __ldg(reinterpret_cast<const uint2*>(p));
         float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
         float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
         out[0] = a.x; out[1] = a.y; out[2] = b.x; out[3] = b.y;
     } else {
-        uint32_t raw = *reinterpret_cast<const uint32_t*>(p);
+        uint32_t raw = __ldg(reinterpret_cast<const uint32_t*>(p));
         float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw));
         out[0] = a.x; out[1] = a.y;
     }
@@ -234,7 +237,9 @@ flash_decode_splitkv_bf16_kernel(
     const int lane = tid % 32;
 
     uint32_t valid = min(*pos_ptr + 1, bucket_kv_len);
-    uint32_t splits = min(gridDim.y, (valid + SPLITKV_MIN_CHUNK - 1) / SPLITKV_MIN_CHUNK);
+    const uint32_t launch_splits = gridDim.y;
+    uint32_t splits = min(
+        launch_splits, (valid + SPLITKV_MIN_CHUNK - 1) / SPLITKV_MIN_CHUNK);
     if (split >= splits) return;
     uint32_t chunk = (valid + splits - 1) / splits;
     uint32_t begin = split * chunk;
@@ -269,11 +274,20 @@ flash_decode_splitkv_bf16_kernel(
         for (int e = 0; e < E; e++) acc[g][e] = 0.0f;
     }
 
+    float kf[E], vf[E];
+    uint32_t t0 = begin + warp;
+    if (t0 < end) {
+        splitkv_load_bf16<E>(k_base + (size_t)t0 * HEAD_DIM, kf);
+        splitkv_load_bf16<E>(v_base + (size_t)t0 * HEAD_DIM, vf);
+    }
     #pragma unroll 2
-    for (uint32_t t = begin + warp; t < end; t += SPLITKV_WARPS) {
-        float kf[E], vf[E];
-        splitkv_load_bf16<E>(k_base + (size_t)t * HEAD_DIM, kf);
-        splitkv_load_bf16<E>(v_base + (size_t)t * HEAD_DIM, vf);
+    for (uint32_t t = t0; t < end; t += SPLITKV_WARPS) {
+        float kf_next[E], vf_next[E];
+        const uint32_t t_next = t + SPLITKV_WARPS;
+        if (t_next < end) {
+            splitkv_load_bf16<E>(k_base + (size_t)t_next * HEAD_DIM, kf_next);
+            splitkv_load_bf16<E>(v_base + (size_t)t_next * HEAD_DIM, vf_next);
+        }
         float dot[G];
         #pragma unroll
         for (int g = 0; g < G; g++) {
@@ -311,6 +325,13 @@ flash_decode_splitkv_bf16_kernel(
             #pragma unroll
             for (int e = 0; e < E; e++) acc[g][e] = acc[g][e] * cg + pg * vf[e];
         }
+        if (t_next < end) {
+            #pragma unroll
+            for (int e = 0; e < E; e++) {
+                kf[e] = kf_next[e];
+                vf[e] = vf_next[e];
+            }
+        }
     }
 
     __shared__ float s_m[SPLITKV_WARPS][G];
@@ -325,7 +346,8 @@ flash_decode_splitkv_bf16_kernel(
     }
     __syncthreads();
 
-    float* block_rec = partial + ((size_t)(kv_head * gridDim.y + split) * G) * REC;
+    float* block_rec =
+        partial + ((size_t)(kv_head * SPLITKV_MAX_SPLITS + split) * G) * REC;
     for (uint32_t idx = tid; idx < group * HEAD_DIM; idx += blockDim.x) {
         uint32_t g = idx / HEAD_DIM;
         uint32_t d = idx % HEAD_DIM;
@@ -354,7 +376,8 @@ flash_decode_splitkv_bf16_kernel(
     // Merge: stage every split's (m, l) in shared memory once, turn them into
     // normalized weights, then stream only the acc vectors with loads in flight.
     __shared__ float s_w[SPLITKV_MAX_SPLITS][G];
-    const float* head_recs = partial + ((size_t)kv_head * gridDim.y * G) * REC;
+    const float* head_recs =
+        partial + ((size_t)kv_head * SPLITKV_MAX_SPLITS * G) * REC;
     float* s_split_m = &s_acc[0][0][0];
     float* s_split_l = s_split_m + SPLITKV_MAX_SPLITS * G;
     for (uint32_t i = tid; i < splits * G; i += blockDim.x) {

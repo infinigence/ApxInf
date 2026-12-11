@@ -103,6 +103,8 @@ fn split_kv_flash_decode_matches_fp64_reference_and_replays_across_positions() {
         .unwrap();
         let position = HostMappedBuffer::alloc(4, 0).unwrap();
         let scale = 1.0 / (head_dim as f32).sqrt();
+        let num_splits =
+            attention::flash_split_num_splits(MAX_SEQ, kv_heads, ctx.caps().multiprocessor_count);
         let run_split = || {
             attention::flash_split_into(
                 &ctx,
@@ -116,6 +118,7 @@ fn split_kv_flash_decode_matches_fp64_reference_and_replays_across_positions() {
                 head_dim,
                 MAX_SEQ,
                 MAX_SEQ,
+                num_splits,
                 scale,
                 position.address(),
             )
