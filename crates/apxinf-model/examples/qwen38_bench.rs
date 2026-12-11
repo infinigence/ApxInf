@@ -7,13 +7,13 @@
 //!
 //! ```text
 //! cargo run -p apxinf-model --features cuda --release --example qwen38_bench -- \
-//!     <checkpoint-dir> [--prompt-len N] [--max-new N] [--repeats N]
+//!     <checkpoint-dir> [--prompt-len N] [--max-new N] [--warmups N] [--repeats N]
 //!     [--prepare] [--tuning-path DIR]
 //! ```
 //!
 //! Run `--prepare` in a separate process to tune missing recipes. Measurement
-//! disables autotuning; its first generation captures the decode graphs and is
-//! reported with `"warmup": true`, excluded from the summary statistics.
+//! disables autotuning; the requested warmups (default 1) are reported with
+//! `"warmup": true` and excluded from the summary statistics.
 
 use std::time::Instant;
 
@@ -51,12 +51,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let checkpoint = args
         .get(1)
         .filter(|arg| !arg.starts_with("--"))
-        .expect("usage: qwen38_bench <checkpoint-dir> [--prompt-len N] [--max-new N] [--repeats N] [--prepare] [--tuning-path DIR]");
+        .expect("usage: qwen38_bench <checkpoint-dir> [--prompt-len N] [--max-new N] [--warmups N] [--repeats N] [--prepare] [--tuning-path DIR]");
     let mut index = 2;
     while index < args.len() {
         match args[index].as_str() {
             "--prepare" => index += 1,
-            "--prompt-len" | "--max-new" | "--repeats" | "--tuning-path" => {
+            "--prompt-len" | "--max-new" | "--warmups" | "--repeats" | "--tuning-path" => {
                 if args
                     .get(index + 1)
                     .is_none_or(|value| value.starts_with("--"))
@@ -71,14 +71,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let prompt_len = arg_value(&args, "--prompt-len", 2048);
     let max_new = arg_value(&args, "--max-new", 128);
     let repeats = arg_value(&args, "--repeats", 3);
+    let warmups = arg_value(&args, "--warmups", 1);
     let prepare = args.iter().any(|arg| arg == "--prepare");
     let tuning_path = args
         .iter()
         .position(|arg| arg == "--tuning-path")
         .map(|index| std::path::PathBuf::from(&args[index + 1]));
-    if prompt_len == 0 || max_new < 2 || repeats == 0 {
-        return Err("require --prompt-len > 0, --max-new >= 2 and --repeats > 0".into());
+    if prompt_len == 0 || max_new < 2 || repeats == 0 || warmups == 0 {
+        return Err(
+            "require --prompt-len > 0, --max-new >= 2, --warmups > 0 and --repeats > 0".into(),
+        );
     }
+    let generations = if prepare {
+        2
+    } else {
+        warmups
+            .checked_add(repeats)
+            .ok_or("warmup + repeat count overflow")?
+    };
     if let Some(path) = tuning_path.as_ref() {
         if prepare {
             std::fs::create_dir_all(path)?;
@@ -104,7 +114,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mode = if prepare { "prepare" } else { "benchmark" };
     println!(
         "{{\"schema\": \"apxinf.qwen38.benchmark.v1\", \"checkpoint\": {checkpoint:?}, \
-         \"prompt_len\": {prompt_len}, \"max_new\": {max_new}, \"repeats\": {repeats}, \
+         \"prompt_len\": {prompt_len}, \"max_new\": {max_new}, \"warmups\": {warmups}, \"repeats\": {repeats}, \
          \"mode\": {mode:?}, \"autotune\": {prepare}, \"load_s\": {load_secs:.1}}}"
     );
 
@@ -113,7 +123,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut outputs: Vec<Vec<u32>> = Vec::new();
     // Preparation tunes and verifies a second generation without reporting
     // benchmark timings. Measurement warms only graphs and prepared executions.
-    let generations = if prepare { 2 } else { repeats + 1 };
     for repeat in 0..generations {
         let (tokens, profile) = model.generate_streaming(
             LlmInput::text(&prompt),
@@ -129,7 +138,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let ttft = profile.ttft_ms().expect("profile records first token");
         let tpot = profile.tpot_ms().expect("profile records decode");
-        let warmup = repeat == 0;
+        let warmup = repeat < warmups;
         println!(
             "{{\"repeat\": {repeat}, \"warmup\": {warmup}, \"ttft_ms\": {ttft:.2}, \
              \"decode_ms_per_token\": {tpot:.3}, \"decode_tokens_per_second\": {:.2}}}",

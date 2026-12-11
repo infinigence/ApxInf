@@ -120,8 +120,10 @@ downstream of this preprocessing contract.
 Each of up to 16 still images has its own position grid and independent visual
 attention span. Image features are concatenated in input order and projected
 to this checkpoint's 5120-wide language embeddings. The prepared visual profile
-is keyed by the ordered grids, with stable staging buffers across input-address
-changes. This shares no weights or family code with the 35B MoE model.
+is keyed by ordered per-image patch counts, with stable staging buffers across
+input-address changes. Transposing a grid reuses the plan while recomputing
+positions from its current height/width. This shares no weights or family code
+with the 35B MoE model.
 
 Image count includes conversation history. The existing image-byte, decoded-pixel
 and expanded-prompt limits still apply. Decoded RGB reuse avoids container
@@ -139,7 +141,7 @@ cargo run -p apxinf-model --features cuda --release --example qwen38_bench -- \
     --prepare --tuning-path ./devlocal/qwen38-bench/recipes
 
 cargo run -p apxinf-model --features cuda --release --example qwen38_bench -- \
-    <path-to-Qwen3.8-27B-NVFP4> --prompt-len 2048 --max-new 128 --repeats 11 \
+    <path-to-Qwen3.8-27B-NVFP4> --prompt-len 2048 --max-new 128 --warmups 2 --repeats 10 \
     --tuning-path ./devlocal/qwen38-bench/recipes
 ```
 
@@ -154,8 +156,8 @@ throughout preparation and measurement. Without `--tuning-path`, both modes
 use the default hardware/toolkit directory from the same working directory.
 
 Deterministic prompt through the public entry (`AutoModel` →
-`generate_streaming`); JSON per repeat plus a summary. Repeat 0 is the
-warm-up and excluded from the means. The run asserts identical tokens
+`generate_streaming`); JSON per repeat plus a summary. `--warmups` controls
+the excluded generations (default 1). The run asserts identical tokens
 across repeats.
 
 2026-12-10, Thor-1 / CUDA 13.0, fixed MAXN clocks (1575 MHz GPC,
@@ -167,9 +169,10 @@ across repeats.
 | Decode | 13.07 tok/s |
 
 The table uses means from ten generations after two excluded warmups, with
-128 generated tokens and 127 decode intervals per generation. The example
-marks repeat 0 as warmup; to reproduce this table, also discard repeat 1 and
-average repeats 2–11 from the command above, rather than its 11-sample summary.
+128 generated tokens and 127 decode intervals per generation. Use
+`--warmups 2 --repeats 10`; the summary excludes repeats 0–1 and averages 2–11.
+The historical run used the earlier example and manually excluded repeat 1;
+the explicit warmup option now reproduces that same sampling rule directly.
 All generated token sequences are identical. Preparation is a separate process;
 the 12 recipe files remain unchanged during measurement. Selection reports
 contain only `source=recipe` or `source=memory-recipe`, with no tuning or fallback.
@@ -198,7 +201,8 @@ model accuracy.
 
 [BLINK](https://huggingface.co/datasets/BLINK-Benchmark/BLINK)
 Multi-view_Reasoning validation scores **57/133 (42.86%)**, greedy,
-no thinking and `max_tokens=32`, with identical native CPU/CUDA preprocessing predictions.
+no thinking and `max_tokens=32`. A separate CPU/CUDA preprocessing comparison
+used `max_tokens=64`; all 133 predictions matched in that comparison.
 It is one complete subtask, not the overall BLINK score. The matched vLLM
 whole-model reference remains in progress. The
 [validation report](qwen38-multimodal-validation.md#whole-model-accuracy-and-community-references)

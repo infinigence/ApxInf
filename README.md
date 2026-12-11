@@ -312,12 +312,14 @@ Text/image VLM, 48 Gated DeltaNet + 16 full-attention layers, mixed NVFP4/FP8.
 two excluded warm-up generations and ten measured generations. Thor-1, CUDA 13.0,
 2026-12-10; see [doc/qwen38-nvfp4.md](doc/qwen38-nvfp4.md) for inference, recipe
 preparation and evaluation details. Accuracy below is complete
-BLINK Multi-view_Reasoning validation (133 questions, greedy/no-thinking/max_tokens=32;
-identical CPU/CUDA preprocessing predictions) and GPQA Diamond (198 questions,
+BLINK Multi-view_Reasoning validation (133 questions, greedy/no-thinking/max_tokens=32)
+and GPQA Diamond (198 questions,
 thinking/xhigh, 8192 total prompt+output tokens). GPQA has 98 length-limited
 responses and 97 unfinished thinking spans; unfinished thinking scores zero.
 A matched vLLM whole-model reference is still in progress; no reference score is
-available yet. See the validation report for exact budgets and scoring.
+available yet. A separate CPU/CUDA preprocessing control used max_tokens=64 and
+had identical predictions on all 133 BLINK questions. See the validation report
+for exact budgets and scoring.
 
 | Hardware | Precision | Prefill / TTFT (ms) | Decode (tok/s) | BLINK multi-view val | GPQA Diamond (thinking) |
 |---|---|---:|---:|---:|---:|
@@ -336,7 +338,7 @@ runtime comparison or an overall BLINK score.
 
 ```bash
 cargo run -p apxinf-model --features cuda --release --example qwen38_bench -- \
-    <path-to-Qwen3.8-27B-NVFP4> --prompt-len 2048 --max-new 128 --repeats 11 \
+    <path-to-Qwen3.8-27B-NVFP4> --prompt-len 2048 --max-new 128 --warmups 2 --repeats 10 \
     --tuning-path ./devlocal/qwen38-bench/recipes
 ```
 

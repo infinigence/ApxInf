@@ -15,7 +15,7 @@ Preparation/autotuning runs separately; measured processes use an explicit prepa
 recipe directory with online tuning disabled. All measured processes retain the same 83 records, aggregate SHA256
 `9fd8a351cc03ca6fb405b4daf3e7590751d1940aaf809cf613d316fa3047dd1b`.
 
-The final CUDA implementation commit is `70798e54`. Its rebuilt binary is
+The 2026-12-10 CUDA implementation commit is `70798e54`. Its rebuilt binary is
 `51b597dbe19169b0ef7b413204e5ca5e4f04853cfa5fb7c8ba80255dc026a417`;
 all 12 final HTTP smoke responses/usage match the measured binary, and the
 maintained HTTP tool passes against it. Since the timing build, the final source
@@ -23,6 +23,38 @@ adds invalidation when a cached resize plan belongs to a different device;
 that condition is false in this single-device benchmark. Rejection wording,
 tests, comments and formatting also changed. The rebuilt binary is identified separately, rather
 than represented as the identical measured artifact.
+
+## Review corrections — 2026-12-11
+
+The review of `979f06a` identified valid copy-boundary, stream-ordering,
+prepared-state recovery, error-classification and profile-reuse issues. The
+corrected source copies only checked logical tensor bytes; orders RGB, resize
+coefficients, LUT and legacy pixel uploads on the consuming context stream;
+validates patch inputs before session changes; and publishes a fresh session
+only after successful preparation. Ordered per-image patch counts identify
+compatible visual profiles; current height/width still determine positions.
+CUDA/device failures during image preparation now return server errors rather
+than client input errors.
+
+On Thor-2 / CUDA 13.2 / SM110, serving and CPU fixture suites pass, the BF16
+oversized-storage copy test preserves destination canaries, and repeated
+same-shape/different-content CUDA preprocessing remains elementwise equal to
+CPU. Qwen38 unit checks, the benchmark example compile check and existing
+GEMM/grouped-normalization copy callers pass. Real-weight retry/transpose checks,
+paired HTTP/BLINK checks and fixed-clock retiming on Thor-1 are pending.
+These checks do not claim to reproduce the old stream race on hardware.
+
+The latency tables below retain the frozen pre-correction observations. They
+are **not performance qualification of the corrected source**. In particular,
+the old preprocessing test waited only for the context stream, which did not
+establish that default-stream H2D DMA was included. Corrected timing explicitly
+orders and completes uploads in both arms; its fixed-clock results are pending.
+The independent pure-text benchmark is unaffected by these image-path fixes.
+
+The example now accepts `--warmups`; `--warmups 2 --repeats 10` directly
+reproduces the text table's sampling rule. BLINK protocols remain separate:
+the original CPU/CUDA preprocessing control used max64, while visual-source
+controls and the matched whole-model comparison use max32.
 
 ## Functionality and preservation checks
 
