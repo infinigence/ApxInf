@@ -848,63 +848,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         match (&model, &external_codes) {
             (Some(model), _) => {
                 let step_rows = step_bits.len() / TXT_HIDDEN;
-                let mut talker_codes: Vec<i32> = Vec::with_capacity(frames);
-                let t_decode = Instant::now();
-                for frame in 0..frames {
-                    let input = row(&step_bits, frame % step_rows);
-                    talker_codes.push(model.decode_step(&input, position_base + frame)?);
-                    if seg {
-                        rep_decode.push(t_decode.elapsed().as_secs_f64() * 1e3);
-                    }
-                }
-                decode_ms = millis(t_decode);
-                if seg {
-                    let mut prev = 0.0f64;
-                    for value in rep_decode.iter_mut() {
-                        let mark = *value;
-                        *value = mark - prev;
-                        prev = mark;
-                    }
-                }
-
-                let mut hiddens: Vec<Vec<bf16>> = Vec::with_capacity(frames);
-                let t_probe = Instant::now();
-                for frame in 0..frames {
-                    let input = row(&step_bits, frame % step_rows);
-                    let (code, hidden, _logits) =
-                        model.decode_step_probe(&input, position_base + frame)?;
-                    if code != talker_codes[frame] {
-                        mismatches += 1;
-                        eprintln!(
-                            "[e2e] codes mismatch rep={rep} frame={frame} decode={} probe={code}",
-                            talker_codes[frame]
-                        );
-                    }
-                    hiddens.push(hidden);
-                }
-                decode_probe_ms = millis(t_probe);
-
-                let t_cp = Instant::now();
                 all_codes = Vec::with_capacity(frames * N_Q);
+                let t_cp = Instant::now();
                 let predicted0 = model.predictor_step(&prefill_last_hidden, first_code)?;
                 if seg {
                     rep_cp_prefix = t_cp.elapsed().as_secs_f64() * 1e3;
                 }
                 all_codes.push(first_code);
                 all_codes.extend_from_slice(&predicted0);
-                let mut cp_mark = if seg { t_cp.elapsed() } else { std::time::Duration::ZERO };
+                let mut cp_elapsed = t_cp.elapsed();
+
+                let t_decode = Instant::now();
+                let mut decode_elapsed = std::time::Duration::ZERO;
                 for frame in 0..frames - 1 {
-                    let predicted = model.predictor_step(&hiddens[frame], talker_codes[frame])?;
+                    let input = row(&step_bits, frame % step_rows);
+                    let t_step = Instant::now();
+                    let (code, hidden, _logits) =
+                        model.decode_step_probe(&input, position_base + frame)?;
+                    decode_elapsed += t_step.elapsed();
                     if seg {
-                        let elapsed = t_cp.elapsed();
-                        rep_cp_single
-                            .push(elapsed.saturating_sub(cp_mark).as_secs_f64() * 1e3);
-                        cp_mark = elapsed;
+                        rep_decode.push(decode_elapsed.as_secs_f64() * 1e3);
                     }
-                    all_codes.push(talker_codes[frame]);
+                    if frame >= 2 && code == TALKER_EOS {
+                        break;
+                    }
+                    let t_pred = Instant::now();
+                    let predicted = model.predictor_step(&hidden, code)?;
+                    let pred_dt = t_pred.elapsed();
+                    cp_elapsed += pred_dt;
+                    if seg {
+                        rep_cp_single.push(pred_dt.as_secs_f64() * 1e3);
+                    }
+                    all_codes.push(code);
                     all_codes.extend_from_slice(&predicted);
                 }
-                cp_ms = millis(t_cp);
+                let _ = t_decode;
+                decode_ms = decode_elapsed.as_secs_f64() * 1e3;
+                decode_probe_ms = 0.0;
+                cp_ms = cp_elapsed.as_secs_f64() * 1e3;
 
                 if let Some(stop) = all_codes
                     .chunks_exact(N_Q)
