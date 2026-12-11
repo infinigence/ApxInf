@@ -70,6 +70,10 @@ pub struct PrefillWorkspace {
     gather_v: Option<CudaBuffer>,
     attn_session: Option<ExecutionSession>,
     attn_session_key: Option<(usize, usize, u32, bool)>,
+    /// Sticky: the fused SwiGLU candidate is Thor-only. Ampere falls back to
+    /// packed gate_up + `silu_mul` after the first "no candidate" error so a
+    /// 64K Orin prefill does not die on the interleaved layout.
+    fused_swiglu_disabled: bool,
 }
 
 impl PrefillWorkspace {
@@ -96,6 +100,7 @@ impl PrefillWorkspace {
             gather_v: None,
             attn_session: None,
             attn_session_key: None,
+            fused_swiglu_disabled: false,
         }
     }
 
@@ -497,12 +502,12 @@ impl PrefillWorkspace {
             }
 
             let mlp_hidden = view(self.mlp_hidden.as_ref().unwrap(), 0, seq * inter * elem)?;
-            let fused_w = if fuse_swiglu(dtype, seq) {
+            let fused_w = if fuse_swiglu(dtype, seq) && !self.fused_swiglu_disabled {
                 layer.gate_up_fused.as_ref()
             } else {
                 None
             };
-            if let Some(fused_w) = fused_w {
+            let fused_ok = if let Some(fused_w) = fused_w {
                 // Fused epilogue: one dual GEMM that writes `silu(gate) * up`
                 // straight into `mlp_hidden`, so the `[seq, 2*inter]` product
                 // is never materialised.
@@ -513,8 +518,21 @@ impl PrefillWorkspace {
                     pair_width: SWIGLU_PAIR_WIDTH,
                 };
                 args.weight_version = Some(PREFILL_WEIGHT_VERSION);
-                ops::gemm_swiglu(ctx, ops::GemmSwiGluArgs::new(args))?;
+                match ops::gemm_swiglu(ctx, ops::GemmSwiGluArgs::new(args)) {
+                    Ok(()) => true,
+                    Err(error) if format!("{error}").contains("no candidate") => {
+                        eprintln!(
+                            "minicpm5: fused SwiGLU has no candidate at seq={seq}; using packed gate_up"
+                        );
+                        self.fused_swiglu_disabled = true;
+                        false
+                    }
+                    Err(error) => return Err(error),
+                }
             } else {
+                false
+            };
+            if !fused_ok {
                 let Some(gate_up_w) = layer.gate_up_packed else {
                     return Err(Error::Contract(
                         "MiniCPM5 prefill requires packed gate_up weights",
