@@ -378,6 +378,12 @@ pub struct QuantLaneConfig {
     pub hc_bits: i32,
     pub hc_group_size: i32,
     pub router_w8: bool,
+    /// Routed-expert weight width in bits: 8 is the shared-exponent MXFP8
+    /// layout every lane uses by default; 4 selects the MXFP4 layout and is
+    /// reachable only through a named opt-in preset that also quantizes the
+    /// dense roles (the fused single-token decode path reads the routed
+    /// experts and the shared-expert down projection in one launch).
+    pub expert_bits: i32,
 }
 
 impl Default for QuantLaneConfig {
@@ -394,6 +400,7 @@ impl Default for QuantLaneConfig {
             hc_bits: 8,
             hc_group_size: 64,
             router_w8: false,
+            expert_bits: 8,
         }
     }
 }
@@ -407,7 +414,15 @@ fn parse_opt_bool(raw: Option<&str>) -> bool {
 
 impl QuantLaneConfig {
     pub fn is_off(&self) -> bool {
-        self.dense_mode == DenseQuantMode::Off && !self.hc_quant && !self.router_w8
+        self.dense_mode == DenseQuantMode::Off
+            && !self.hc_quant
+            && !self.router_w8
+            && self.expert_bits == 8
+    }
+
+    /// Whether the routed experts are requantized to the 4-bit layout.
+    pub fn quantizes_routed_experts(&self) -> bool {
+        self.expert_bits == 4
     }
 
     pub fn quantizes_projections(&self) -> bool {
@@ -493,6 +508,39 @@ impl QuantLaneConfig {
             hc_bits: 4,
             hc_group_size: 64,
             router_w8: true,
+            expert_bits: 8,
+        }
+    }
+
+    /// Named maximum-speed quantized preset (`q4_ultra`): the `q4_fast`
+    /// dense/hyper-connection composition plus 4-bit routed experts.
+    /// Default OFF; enabled only by explicit opt-in (`QWEN4_DENSE_QUANT=q4_ultra`).
+    pub fn q4_ultra() -> Self {
+        Self {
+            expert_bits: 4,
+            ..Self::q4_fast()
+        }
+    }
+
+    /// Named lower-divergence quantized preset (`q4_moe_q8_dense`): 4-bit
+    /// routed experts, 8-bit g64 GDN/QSA projections, `lm_head` and shared
+    /// expert, BF16 routers and hyper-connections.
+    /// Default OFF; enabled only by explicit opt-in
+    /// (`QWEN4_DENSE_QUANT=q4_moe_q8_dense`).
+    pub fn q4_moe_q8_dense() -> Self {
+        Self {
+            dense_mode: DenseQuantMode::W8Full,
+            variant: "cat_g64".to_string(),
+            proj_bits: 8,
+            proj_group_size: 64,
+            lm_bits: 8,
+            lm_group_size: 64,
+            shared_group_size: 64,
+            hc_quant: false,
+            hc_bits: 8,
+            hc_group_size: 64,
+            router_w8: false,
+            expert_bits: 4,
         }
     }
 
@@ -510,18 +558,39 @@ impl QuantLaneConfig {
     ) -> Result<Self> {
         let mode_str = dense_raw.unwrap_or("").trim().to_ascii_lowercase();
         let is_q4_fast_preset = mode_str == "q4_fast";
+        let is_q4_ultra_preset = mode_str == "q4_ultra";
+        let is_q4_moe_q8_dense_preset = mode_str == "q4_moe_q8_dense";
         let dense_mode = match mode_str.as_str() {
             "" | "0" | "false" | "no" | "off" => DenseQuantMode::Off,
             "w8" => DenseQuantMode::W8,
-            "w8_full" => DenseQuantMode::W8Full,
-            "q4_mixed" | "q4_fast" => DenseQuantMode::Q4Mixed,
+            "w8_full" | "q4_moe_q8_dense" => DenseQuantMode::W8Full,
+            "q4_mixed" | "q4_fast" | "q4_ultra" => DenseQuantMode::Q4Mixed,
             other => {
                 return Err(Error::Other(format!(
-                    "unsupported QWEN4_DENSE_QUANT={other:?}; expected 'off', 'w8', 'w8_full', 'q4_mixed', or 'q4_fast'"
+                    "unsupported QWEN4_DENSE_QUANT={other:?}; expected 'off', 'w8', 'w8_full', 'q4_mixed', 'q4_fast', 'q4_ultra', or 'q4_moe_q8_dense'"
                 )));
             }
         };
-        let mut cfg = if is_q4_fast_preset {
+        let mut cfg = if is_q4_ultra_preset || is_q4_moe_q8_dense_preset {
+            // The two routed-expert presets are named configurations: a
+            // conflicting variant is rejected rather than silently ignored.
+            let (preset_name, allowed, preset) = if is_q4_ultra_preset {
+                ("q4_ultra", &["q4_ultra", "q4_all_g64"][..], Self::q4_ultra())
+            } else {
+                (
+                    "q4_moe_q8_dense",
+                    &["q4_moe_q8_dense", "cat_g64"][..],
+                    Self::q4_moe_q8_dense(),
+                )
+            };
+            let raw_var = variant_raw.map(str::trim).unwrap_or("");
+            if !raw_var.is_empty() && !allowed.contains(&raw_var) {
+                return Err(Error::Other(format!(
+                    "unsupported QWEN4_DENSE_QUANT_VARIANT={raw_var:?} for {preset_name}"
+                )));
+            }
+            preset
+        } else if is_q4_fast_preset {
             let raw_var = variant_raw.map(str::trim).unwrap_or("");
             if !raw_var.is_empty() && raw_var != "q4_fast" && raw_var != "q4_all_g64" {
                 return Err(Error::Other(format!(
@@ -713,7 +782,53 @@ fn quant_lane_defaults_off_and_rejects_boolean() -> bool {
     if QuantLaneConfig::parse(Some("q4_fast"), Some("q6_all")).is_ok() {
         return false;
     }
+    let Ok(q4u) = QuantLaneConfig::parse(Some("q4_ultra"), None) else { return false; };
+    let Ok(q4d) = QuantLaneConfig::parse(Some("q4_moe_q8_dense"), None) else { return false; };
+    if QuantLaneConfig::parse(Some("q4_ultra"), Some("q6_all")).is_ok() {
+        return false;
+    }
+    // The routed-expert width is reachable only through the two named presets;
+    // no flag combination and no raw dense lane may select it.
+    let Ok(raw_full) = QuantLaneConfig::parse_all(
+        Some("w8_full"),
+        Some("cat_g64"),
+        Some("1"),
+        Some("4"),
+        Some("64"),
+        Some("1"),
+    ) else { return false; };
+    if raw_full.quantizes_routed_experts() || raw_full.expert_bits != 8 {
+        return false;
+    }
+    if off.expert_bits != 8 || !off.is_off() {
+        return false;
+    }
     w8f.dense_mode == DenseQuantMode::W8Full
+        && w8f.expert_bits == 8
+        && q4f.expert_bits == 8
+        && q4u == QuantLaneConfig::q4_ultra()
+        && q4u.expert_bits == 4
+        && q4u.quantizes_routed_experts()
+        && q4u.proj_bits == 4
+        && q4u.proj_group_size == 64
+        && q4u.lm_bits == 4
+        && q4u.lm_group_size == 64
+        && q4u.hc_quant
+        && q4u.hc_bits == 4
+        && q4u.router_w8
+        && q4d == QuantLaneConfig::q4_moe_q8_dense()
+        && q4d.expert_bits == 4
+        && q4d.quantizes_routed_experts()
+        && q4d.dense_mode == DenseQuantMode::W8Full
+        && q4d.proj_bits == 8
+        && q4d.proj_group_size == 64
+        && q4d.lm_bits == 8
+        && q4d.lm_group_size == 64
+        && q4d.shared_group_size == 64
+        && !q4d.hc_quant
+        && !q4d.router_w8
+        && !q4u.is_off()
+        && !q4d.is_off()
         && w8f.proj_bits == 8
         && w8f.proj_group_size == 128
         && w8f.lm_bits == 8

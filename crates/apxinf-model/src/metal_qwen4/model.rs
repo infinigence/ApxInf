@@ -723,6 +723,12 @@ impl ExpertRead {
                 ExpertInputProj::Bf16 { .. } => false,
             }
             && matches!(&block.shared_down, DenseLinear::Affine(q) if q.bits == 8 && (q.group_size == 32 || q.group_size == 64 || q.group_size == 128) && ks % (q.group_size as usize) == 0);
+        // The opt-in 4-bit routed experts reuse the fused W8 shared-expert
+        // launch shape with 4-bit routed kernels. Every routed projection of
+        // one block carries the same width, so one flag selects both kernels.
+        let routed_q4 = block.gate_proj.is_q4()
+            && block.up_proj.is_q4()
+            && block.down_proj.is_q4();
 
         let gate_wv = block.gate_proj.weight.offset0_first_slice()?;
         let gate_sv = block.gate_proj.scales.offset0_first_slice()?;
@@ -741,7 +747,10 @@ impl ExpertRead {
                 let v = v.trim().to_ascii_lowercase();
                 !v.is_empty() && !matches!(v.as_str(), "0" | "false" | "no" | "off")
             })
-            .unwrap_or(false);
+            .unwrap_or(false)
+            // The fused router+gather launch reads 8-bit routed weights; the
+            // 4-bit layout always takes the separate router launch.
+            && !routed_q4;
 
         let captured = Rc::clone(&block);
         let call = Compiled::new(stream, 1, move |a| {
@@ -814,37 +823,72 @@ impl ExpertRead {
                         )?
                     } else {
                         let (indices, scores) = fused.router_softmax_topk(&logits, top_k)?;
-                        let x_act = fused.gather_gate_up_swiglu(
-                            &a[0],
-                            &gate_wv,
-                            &gate_sv,
-                            &up_wv,
-                            &up_sv,
-                            &indices,
-                            k,
-                            ni,
-                        )?;
+                        let x_act = if routed_q4 {
+                            fused.gather_gate_up_swiglu_q4(
+                                &a[0],
+                                &gate_wv,
+                                &gate_sv,
+                                &up_wv,
+                                &up_sv,
+                                &indices,
+                                k,
+                                ni,
+                            )?
+                        } else {
+                            fused.gather_gate_up_swiglu(
+                                &a[0],
+                                &gate_wv,
+                                &gate_sv,
+                                &up_wv,
+                                &up_sv,
+                                &indices,
+                                k,
+                                ni,
+                            )?
+                        };
                         (x_act, indices, scores)
                     };
-                    let out = fused.down_shared_w8_combine(
-                        &x_act,
-                        &down_wv,
-                        &down_sv,
-                        &indices,
-                        &scores,
-                        &sgu_buf,
-                        &sgu_buf,
-                        &sdown_q.weight,
-                        &sdown_q.scales,
-                        &sdown_q.biases,
-                        ni,
-                        ks,
-                        sdown_q.group_size as usize,
-                        k,
-                        sg_off,
-                        su_off,
-                        gate_off,
-                    )?;
+                    let out = if routed_q4 {
+                        fused.down_shared_w8_combine_q4(
+                            &x_act,
+                            &down_wv,
+                            &down_sv,
+                            &indices,
+                            &scores,
+                            &sgu_buf,
+                            &sgu_buf,
+                            &sdown_q.weight,
+                            &sdown_q.scales,
+                            &sdown_q.biases,
+                            ni,
+                            ks,
+                            sdown_q.group_size as usize,
+                            k,
+                            sg_off,
+                            su_off,
+                            gate_off,
+                        )?
+                    } else {
+                        fused.down_shared_w8_combine(
+                            &x_act,
+                            &down_wv,
+                            &down_sv,
+                            &indices,
+                            &scores,
+                            &sgu_buf,
+                            &sgu_buf,
+                            &sdown_q.weight,
+                            &sdown_q.scales,
+                            &sdown_q.biases,
+                            ni,
+                            ks,
+                            sdown_q.group_size as usize,
+                            k,
+                            sg_off,
+                            su_off,
+                            gate_off,
+                        )?
+                    };
                     return Ok(vec![out]);
                 }
             }

@@ -17,6 +17,9 @@ use std::collections::HashMap;
 use std::path::Path;
 
 pub(crate) const EXPERT_BITS: i32 = 8;
+/// Routed-expert width of the opt-in 4-bit layout. The default lane is 8-bit
+/// and nothing but a named preset selects this width.
+pub(crate) const EXPERT_BITS_Q4: i32 = 4;
 pub(crate) const EXPERT_GROUP: i32 = EXPONENT_GROUP as i32;
 
 /// A dense BF16 projection stored as `[out, in]`, used transposed.
@@ -114,14 +117,34 @@ impl DenseLinear {
     }
 }
 
-/// A stacked routed-expert projection in shared-exponent 8-bit form.
+/// A stacked routed-expert projection in shared-exponent form: 8-bit by
+/// default, 4-bit only in the opt-in presets.
 #[derive(Clone)]
 pub(crate) struct ExpertProjection {
     pub weight: Array,
     pub scales: Array,
+    pub bits: i32,
 }
 
 impl ExpertProjection {
+    fn mode(&self) -> QuantMode {
+        if self.bits == EXPERT_BITS_Q4 {
+            QuantMode::Mxfp4
+        } else {
+            QuantMode::Mxfp8
+        }
+    }
+
+    /// Whether this projection is the opt-in 4-bit layout.
+    pub fn is_q4(&self) -> bool {
+        self.bits == EXPERT_BITS_Q4
+    }
+
+    pub fn nbytes(&self) -> usize {
+        self.weight.numel() * self.weight.dtype().size_in_bytes()
+            + self.scales.numel() * self.scales.dtype().size_in_bytes()
+    }
+
     /// One row per routed expert, selected by `indices`.
     pub fn gather(&self, x: &Array, indices: &Array) -> Result<Array> {
         self.gather_with_sort(x, indices, false)
@@ -137,8 +160,8 @@ impl ExpertProjection {
             indices,
             true,
             EXPERT_GROUP,
-            EXPERT_BITS,
-            QuantMode::Mxfp8,
+            self.bits,
+            self.mode(),
             sorted,
         )
     }
@@ -460,6 +483,7 @@ fn requantize_expert(
     scale: &[f32],
     rows: usize,
     cols: usize,
+    bits: i32,
 ) -> Result<(Array, Array)> {
     let values = decode_e4m3(weight);
     let scale_rows = rows.div_ceil(FP8_BLOCK);
@@ -480,7 +504,12 @@ fn requantize_expert(
     let dense = Array::from_f32(stream, &[1, rows, cols], &scaled)?;
     // The shared-exponent layout is the whole point: an affine quantization
     // would produce different bytes and a different resident size.
-    let [packed, scales, _] = dense.quantize_mode(EXPERT_GROUP, EXPERT_BITS, QuantMode::Mxfp8)?;
+    let mode = if bits == EXPERT_BITS_Q4 {
+        QuantMode::Mxfp4
+    } else {
+        QuantMode::Mxfp8
+    };
+    let [packed, scales, _] = dense.quantize_mode(EXPERT_GROUP, bits, mode)?;
     // `quantize` in affine mode returns biases; the shared-exponent layout has
     // none, so the third output is ignored rather than retained.
     stream.eval(&[packed.clone(), scales.clone()])?;
@@ -632,6 +661,7 @@ fn stack_experts(
     experts: usize,
     rows: usize,
     cols: usize,
+    bits: i32,
 ) -> Result<ExpertProjection> {
     let mut packed = Vec::with_capacity(experts);
     let mut scales = Vec::with_capacity(experts);
@@ -645,7 +675,7 @@ fn stack_experts(
                 weight.len()
             )));
         }
-        let (p, s) = requantize_expert(stream, &weight, &scale, rows, cols)?;
+        let (p, s) = requantize_expert(stream, &weight, &scale, rows, cols, bits)?;
         packed.push(p);
         scales.push(s);
     }
@@ -654,7 +684,7 @@ fn stack_experts(
     // directly. No axis has to be dropped.
     let weight = Array::concat(&packed.iter().collect::<Vec<_>>(), 0)?;
     let scales = Array::concat(&scales.iter().collect::<Vec<_>>(), 0)?;
-    let want_weight = [experts, rows, cols / 4];
+    let want_weight = [experts, rows, cols * bits as usize / 32];
     let want_scales = [experts, rows, cols / EXPONENT_GROUP];
     if weight.shape() != want_weight || scales.shape() != want_scales {
         return Err(Error::Other(format!(
@@ -664,7 +694,11 @@ fn stack_experts(
         )));
     }
     stream.eval(&[weight.clone(), scales.clone()])?;
-    Ok(ExpertProjection { weight, scales })
+    Ok(ExpertProjection {
+        weight,
+        scales,
+        bits,
+    })
 }
 
 impl Weights {
@@ -985,14 +1019,15 @@ impl Weights {
             let mlp = format!("{base}.mlp");
             let inter = t.moe_intermediate_size;
             let shared = t.shared_expert_intermediate_size;
+            let expert_bits = quant.expert_bits;
             let gate_proj = stack_experts(
-                stream, &reader, &mlp, "gate_proj", t.num_experts, inter, hidden,
+                stream, &reader, &mlp, "gate_proj", t.num_experts, inter, hidden, expert_bits,
             )?;
             let up_proj = stack_experts(
-                stream, &reader, &mlp, "up_proj", t.num_experts, inter, hidden,
+                stream, &reader, &mlp, "up_proj", t.num_experts, inter, hidden, expert_bits,
             )?;
             let down_proj = stack_experts(
-                stream, &reader, &mlp, "down_proj", t.num_experts, hidden, inter,
+                stream, &reader, &mlp, "down_proj", t.num_experts, hidden, inter, expert_bits,
             )?;
             let gate_w = take.bf16(&format!("{mlp}.gate.weight"), &[t.num_experts, hidden])?;
             let sg_w = take.bf16(&format!("{mlp}.shared_expert.gate_proj.weight"), &[shared, hidden])?;
@@ -1115,6 +1150,14 @@ impl Weights {
     ) -> Result<Self> {
         if quant.is_off() {
             return Ok(self.clone());
+        }
+        if quant.quantizes_routed_experts() {
+            // This view shares the already-loaded routed experts, which are
+            // 8-bit. Silently sharing them under a 4-bit preset would run a
+            // different lane than the one that was asked for.
+            return Err(Error::Contract(
+                "a 4-bit routed-expert preset must be loaded with load_with_quant",
+            ));
         }
         let t = &config.text;
         let q_proj = quant.quantizes_projections();
@@ -1356,6 +1399,9 @@ impl Weights {
                 n += 1;
             }
             n += usize::from(layer.experts.shared_down.is_quantized());
+            if layer.experts.gate_proj.is_q4() {
+                n += 3;
+            }
         }
         n
     }
@@ -1385,8 +1431,27 @@ impl Weights {
                 ExpertInputProj::Cat4W8 { proj_all_q, .. } => bytes += proj_all_q.nbytes(),
             }
             bytes += layer.experts.shared_down.quant_bytes();
+            if layer.experts.gate_proj.is_q4() {
+                bytes += layer.experts.gate_proj.nbytes()
+                    + layer.experts.up_proj.nbytes()
+                    + layer.experts.down_proj.nbytes();
+            }
         }
         bytes
+    }
+
+    /// Resident bytes of the routed-expert stacks, by projection.
+    #[allow(dead_code)]
+    pub fn routed_expert_bytes(&self) -> (usize, usize, usize) {
+        self.layers
+            .iter()
+            .fold((0, 0, 0), |(g, u, d), layer| {
+                (
+                    g + layer.experts.gate_proj.nbytes(),
+                    u + layer.experts.up_proj.nbytes(),
+                    d + layer.experts.down_proj.nbytes(),
+                )
+            })
     }
 }
 
