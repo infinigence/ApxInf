@@ -80,7 +80,7 @@ impl Qwen3TtsModel {
         let session = match std::env::var("APXINF_QWEN3TTS_SESSION") {
             Ok(value) if value == "0" => None,
             _ => Some(ExecutionSession::with_capacity(
-                64 * 1024 * 1024,
+                128 * 1024 * 1024,
                 device_id,
             )?),
         };

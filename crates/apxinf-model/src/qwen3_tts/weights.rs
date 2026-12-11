@@ -656,7 +656,7 @@ impl Weights {
         }
         let host = self
             .host
-            .remove(key)
+            .get(key)
             .ok_or_else(|| Error::Other(format!("missing qwen3-tts weight {key}")))?;
         if host.dtype() != DTYPE {
             return Err(Error::Other(format!(
@@ -665,9 +665,10 @@ impl Weights {
             )));
         }
         let t_upload = Instant::now();
-        let device = transfers::to_cuda_on(ctx, &host)?;
+        let device = transfers::to_cuda_on(ctx, host)?;
         self.upload_elapsed += t_upload.elapsed();
         self.uploaded += 1;
+        self.host.remove(key);
         self.device.insert(key.to_owned(), device.clone());
         Ok(device)
     }
