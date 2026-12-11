@@ -8,6 +8,8 @@ use std::{cell::RefCell, rc::Rc};
 
 use super::prepare::Plan;
 
+const DEFAULT_EXECUTION_POLICY: ExecutionPolicy = ExecutionPolicy::PreferGraph;
+
 /// Frames of RGB the runtime encodes. Only the singleton (frame 0) conditions
 /// the denoiser; the 16-frame rollout chunk is dropped because the causal VAE
 /// never reads its output back, so the public path takes a single image.
@@ -83,7 +85,6 @@ pub(in crate::cuda_cosmos3_edge) struct ModelRunner {
     /// UniPC denoising step count, driven by the checkpoint config (4 for the
     /// DROID real-time profile, 30 for the LIBERO accuracy profile).
     pub(super) num_inference_steps: usize,
-    execution_policy: ExecutionPolicy,
     implicit: RefCell<Option<Plan>>,
 }
 impl ModelRunner {
@@ -93,7 +94,6 @@ impl ModelRunner {
         gemm: GemmPolicy,
         attention: AttentionPolicy,
         num_inference_steps: usize,
-        execution_policy: ExecutionPolicy,
     ) -> Self {
         Self {
             ctx,
@@ -101,7 +101,6 @@ impl ModelRunner {
             gemm,
             attention,
             num_inference_steps,
-            execution_policy,
             implicit: RefCell::new(None),
         }
     }
@@ -130,7 +129,7 @@ impl VlaRuntime for ModelRunner {
         if self.implicit.borrow().is_none() {
             let plan = self.plan(
                 &request.observation.inference_spec(),
-                self.execution_policy,
+                DEFAULT_EXECUTION_POLICY,
                 Some(request),
             )?;
             *self.implicit.borrow_mut() = Some(plan);
@@ -139,10 +138,7 @@ impl VlaRuntime for ModelRunner {
         plan.run(request)
     }
     fn prepare(&self, spec: &InferenceSpec) -> Result<Box<dyn PreparedInference>> {
-        // Honor the policy the model was loaded with, exactly like `infer`.
-        // Hard-coding `PreferGraph` here would silently override an `eager` or
-        // `require_graph` request.
-        self.prepare_with_policy(spec, self.execution_policy)
+        self.prepare_with_policy(spec, DEFAULT_EXECUTION_POLICY)
     }
     fn prepare_with_policy(
         &self,
