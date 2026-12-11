@@ -221,6 +221,11 @@ impl Stream {
         self.record(|c| c.eval_calls = c.eval_calls.saturating_add(1));
         check(unsafe { ffi::apx_mlx_eval(self.raw(), p.as_ptr(), p.len()) })
     }
+    pub fn eval_nosync(&self, arrays: &[Array]) -> Result<()> {
+        let p = self.inputs(arrays.iter())?;
+        self.record(|c| c.eval_calls = c.eval_calls.saturating_add(1));
+        check(unsafe { ffi::apx_mlx_eval_nosync(p.as_ptr(), p.len()) })
+    }
     /// Enqueues evaluation of `arrays` and returns without waiting, so host
     /// work (such as a Neural Engine prediction) overlaps the device. A later
     /// [`eval`](Self::eval), download or dependent evaluation waits for it.
@@ -453,12 +458,32 @@ impl Array {
         let bytes = self.cast(MlxDType::U32)?.to_bytes()?;
         Ok(u32::from_ne_bytes(bytes.try_into().unwrap()))
     }
+    pub fn to_u32_scalar_ready(&self) -> Result<u32> {
+        if self.numel() != 1 {
+            return Err(error("scalar read requires one element"));
+        }
+        if self.dtype() == MlxDType::U32 {
+            let bytes = self.to_bytes_ready()?;
+            return Ok(u32::from_ne_bytes(bytes.try_into().unwrap()));
+        }
+        self.to_u32_scalar()
+    }
     pub fn to_i32_scalar(&self) -> Result<i32> {
         if self.numel() != 1 {
             return Err(error("scalar read requires one element"));
         }
         let bytes = self.cast(MlxDType::I32)?.to_bytes()?;
         Ok(i32::from_ne_bytes(bytes.try_into().unwrap()))
+    }
+    pub fn to_i32_scalar_ready(&self) -> Result<i32> {
+        if self.numel() != 1 {
+            return Err(error("scalar read requires one element"));
+        }
+        if self.dtype() == MlxDType::I32 {
+            let bytes = self.to_bytes_ready()?;
+            return Ok(i32::from_ne_bytes(bytes.try_into().unwrap()));
+        }
+        self.to_i32_scalar()
     }
     pub fn cast(&self, dtype: MlxDType) -> Result<Self> {
         self.stream().op(0, &[self], &[dtype as i32], &[])

@@ -76,6 +76,7 @@ int apx_mlx_array_offset0_view(void* s,const void* p,void** out){TRY
  if(a.flags().row_contiguous&&view.flags().row_contiguous&&a.data<uint8_t>()==view.data<uint8_t>()){*out=new A(std::move(view));}else{*out=new A(std::move(a));}
 CATCH}
 int apx_mlx_eval(void* s,const void* const* p,size_t n){TRY mx::eval(arrays(p,n));mx::synchronize(*static_cast<S*>(s));CATCH}
+int apx_mlx_eval_nosync(const void* const* p,size_t n){TRY mx::eval(arrays(p,n));CATCH}
 // Enqueues evaluation and returns; a later eval or read of the same arrays waits for it.
 int apx_mlx_async_eval(const void* const* p,size_t n){TRY mx::async_eval(arrays(p,n));CATCH}
 int apx_mlx_op(void* stream,int32_t op,const void* const* inputs,size_t count,const int32_t* ints,size_t nints,const float* floats,size_t nfloats,void** out){TRY

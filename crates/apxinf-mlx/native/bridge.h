@@ -24,6 +24,7 @@ int apx_mlx_array_read_ready(const void* array, uint8_t* bytes, size_t len);
 /* Verified zero-copy offset-0 first-element slice along axis 0, or the input array if not aliased. */
 int apx_mlx_array_offset0_view(void* stream, const void* array, void** out);
 int apx_mlx_eval(void* stream, const void* const* arrays, size_t count);
+int apx_mlx_eval_nosync(const void* const* arrays, size_t count);
 int apx_mlx_async_eval(const void* const* arrays, size_t count);
 int apx_mlx_op(void* stream, int32_t op, const void* const* inputs, size_t count, const int32_t* ints, size_t nints, const float* floats, size_t nfloats, void** out);
 typedef int (*apx_mlx_callback)(void*, const void* const*, size_t, void**, size_t);

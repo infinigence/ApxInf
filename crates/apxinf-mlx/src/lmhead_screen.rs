@@ -31,8 +31,9 @@ static inline bool apxinf_argmax_better(float v, uint i, float bv, uint bi) {
 
 const SCREEN_TM: usize = 2;
 const SCREEN_BM: usize = 8;
-const SCREEN_CAP: usize = 256;
-const GROUP_SIZE: usize = 64;
+const SCREEN_CAP_Q8: usize = 256;
+const SCREEN_CAP_Q6: usize = 1024;
+const GROUP_SIZE_DEFAULT: usize = 64;
 
 /// Build `ptab[65536]`: for every BF16 bit pattern `v`, the largest BF16 value
 /// strictly below `v` (and `-inf` for NaN or the minimum finite/infinite value).
@@ -60,7 +61,8 @@ fn build_threshold_table() -> Vec<f32> {
     ptab
 }
 
-/// Prepared q8 g64 certified argmax screen for one `[V, H]` BF16 `lm_head`.
+/// Prepared certified argmax screen (default q6 g64 Cauchy-Schwarz L2; optional q8 g64)
+/// for one `[V, H]` BF16 `lm_head`.
 pub struct CertifiedLmHead {
     weight: Array,
     wq: Array,
@@ -71,8 +73,12 @@ pub struct CertifiedLmHead {
     ptab: Array,
     vocab: usize,
     hidden: usize,
+    bits: i32,
+    group_size: usize,
+    cap: usize,
     screen_bytes: usize,
     k_q8: MetalKernel,
+    k_q6: MetalKernel,
     k_lstar: MetalKernel,
     k_select: MetalKernel,
     k_gather: MetalKernel,
@@ -81,6 +87,23 @@ pub struct CertifiedLmHead {
 
 impl CertifiedLmHead {
     pub fn prepare(stream: &Stream, weight: &Array) -> Result<Rc<Self>> {
+        let mode = std::env::var("QWEN4_LMHEAD_SCREEN_MODE")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        match mode.as_str() {
+            "q8" | "q8_g64" => Self::prepare_with_mode(stream, weight, 8, GROUP_SIZE_DEFAULT),
+            "q6_g32" => Self::prepare_with_mode(stream, weight, 6, 32),
+            _ => Self::prepare_with_mode(stream, weight, 6, GROUP_SIZE_DEFAULT),
+        }
+    }
+
+    pub fn prepare_with_mode(
+        stream: &Stream,
+        weight: &Array,
+        bits: i32,
+        group_size: usize,
+    ) -> Result<Rc<Self>> {
         if weight.shape().len() != 2 || weight.dtype() != MlxDType::BF16 {
             return Err(Error::Contract(
                 "CertifiedLmHead requires a 2D [V, H] BF16 weight matrix",
@@ -93,16 +116,27 @@ impl CertifiedLmHead {
                 "CertifiedLmHead requires non-empty V and H divisible by 256",
             ));
         }
+        if !((bits == 8 && group_size == 64)
+            || (bits == 6 && (group_size == 32 || group_size == 64)))
+        {
+            return Err(Error::Contract(
+                "CertifiedLmHead supports (6, 64), (6, 32), or (8, 64)",
+            ));
+        }
+        let cap = if bits == 6 { SCREEN_CAP_Q6 } else { SCREEN_CAP_Q8 };
 
-        let [wq, sc, bi] = weight.quantize_mode(GROUP_SIZE as i32, 8, QuantMode::Affine)?;
+        let [wq, sc, bi] = weight.quantize_mode(group_size as i32, bits, QuantMode::Affine)?;
         stream.eval(&[wq.clone(), sc.clone(), bi.clone()])?;
 
-        let s_255 = Array::scalar(stream, 255.0, MlxDType::F32)?;
+        let qmax = ((1u32 << bits) - 1) as f32;
+        let s_qmax = Array::scalar(stream, qmax, MlxDType::F32)?;
+        let s_1_p_m18 = Array::scalar(stream, 1.0 + 2f32.powi(-18), MlxDType::F32)?;
         let s_1_p_m20 = Array::scalar(stream, 1.0 + 2f32.powi(-20), MlxDType::F32)?;
         let s_p_m20 = Array::scalar(stream, 2f32.powi(-20), MlxDType::F32)?;
+        let s_p_m19_gs = Array::scalar(stream, 2f32.powi(-19) * (group_size as f32).sqrt(), MlxDType::F32)?;
         let s_1_p_m6 = Array::scalar(stream, 1.0 + 2f32.powi(-6), MlxDType::F32)?;
 
-        let groups = hidden / GROUP_SIZE;
+        let groups = hidden / group_size;
         let mut errs = Vec::new();
         let mut mmax = 0.0f32;
         let mut wmax = 0.0f32;
@@ -116,15 +150,26 @@ impl CertifiedLmHead {
             let b32 = bi.slice_axis(0, r0, r1)?.cast(MlxDType::F32)?;
             let deq = wq
                 .slice_axis(0, r0, r1)?
-                .dequantize(&s32, &b32, GROUP_SIZE as i32, 8)?;
-            let e = w32
-                .sub(&deq)?
-                .abs()?
-                .reshape(&[rows, groups, GROUP_SIZE])?
-                .max(-1)?
-                .reshape(&[rows, groups])?;
-            let m_g = s32.abs()?.mul(&s_255)?.add(&b32.abs()?)?;
-            let e_marg = e.mul(&s_1_p_m20)?.add(&m_g.mul(&s_p_m20)?)?;
+                .dequantize(&s32, &b32, group_size as i32, bits)?;
+            let diff = w32.sub(&deq)?;
+            let m_g = s32.abs()?.mul(&s_qmax)?.add(&b32.abs()?)?;
+            let e_marg = if bits < 8 {
+                // Per-group Cauchy-Schwarz L2 bound: ||e_g||_2 with upward FP32 rounding slack.
+                let e_l2 = diff
+                    .square()?
+                    .reshape(&[rows, groups, group_size])?
+                    .sum(&[-1], false)?
+                    .sqrt()?
+                    .reshape(&[rows, groups])?;
+                e_l2.mul(&s_1_p_m18)?.add(&m_g.mul(&s_p_m19_gs)?)?
+            } else {
+                let e = diff
+                    .abs()?
+                    .reshape(&[rows, groups, group_size])?
+                    .max(-1)?
+                    .reshape(&[rows, groups])?;
+                e.mul(&s_1_p_m20)?.add(&m_g.mul(&s_p_m20)?)?
+            };
             let eb = e_marg.mul(&s_1_p_m6)?.cast(MlxDType::BF16)?;
 
             // Rigorous certificate check: every rounded BF16 bound must be >= e_marg.
@@ -167,6 +212,16 @@ impl CertifiedLmHead {
             &["wq", "sc", "bi", "err", "x", "ca"],
             &["upper", "tgmax"],
             include_str!("../native/lmhead_screen_q8.metal"),
+            SCREEN_HEADER,
+            true,
+            false,
+        )?;
+        let k_q6 = MetalKernel::with_options(
+            stream,
+            "apxinf_lmhead_screen_q6",
+            &["wq", "sc", "bi", "err", "x", "ca"],
+            &["upper", "tgmax"],
+            include_str!("../native/lmhead_screen_q6.metal"),
             SCREEN_HEADER,
             true,
             false,
@@ -222,8 +277,12 @@ impl CertifiedLmHead {
             ptab,
             vocab,
             hidden,
+            bits,
+            group_size,
+            cap,
             screen_bytes,
             k_q8,
+            k_q6,
             k_lstar,
             k_select,
             k_gather,
@@ -269,34 +328,63 @@ impl CertifiedLmHead {
 
         let per_tg = SCREEN_TM * SCREEN_BM;
         let ntg = self.vocab.div_ceil(per_tg);
-        // SAFETY: `lmhead_screen_q8.metal` reads `wq`, `sc`, `bi`, `err`, `x`, `ca`
-        // within `min(base+m, V-1)` and writes `upper[1, V]` and `tgmax[1, ntg]`.
-        let mut q8_out = unsafe {
-            self.k_q8.call(
-                &[
-                    self.wq.clone(),
-                    self.sc.clone(),
-                    self.bi.clone(),
-                    self.err.clone(),
-                    x2.clone(),
-                    self.ca.clone(),
-                ],
-                &[
-                    (&[rows, self.vocab], MlxDType::F32),
-                    (&[rows, ntg], MlxDType::F32),
-                ],
-                [ntg * 32 * SCREEN_BM, 1, 1],
-                [32 * SCREEN_BM, 1, 1],
-                &[
-                    ("R", TemplateArg::Int(rows as i32)),
-                    ("H", TemplateArg::Int(self.hidden as i32)),
-                    ("V", TemplateArg::Int(self.vocab as i32)),
-                    ("VU", TemplateArg::Int(self.vocab as i32)),
-                    ("TM", TemplateArg::Int(SCREEN_TM as i32)),
-                    ("BM", TemplateArg::Int(SCREEN_BM as i32)),
-                    ("NTG", TemplateArg::Int(ntg as i32)),
-                ],
-            )?
+        let mut q8_out = if self.bits == 6 {
+            unsafe {
+                self.k_q6.call(
+                    &[
+                        self.wq.clone(),
+                        self.sc.clone(),
+                        self.bi.clone(),
+                        self.err.clone(),
+                        x2.clone(),
+                        self.ca.clone(),
+                    ],
+                    &[
+                        (&[rows, self.vocab], MlxDType::F32),
+                        (&[rows, ntg], MlxDType::F32),
+                    ],
+                    [ntg * 32 * SCREEN_BM, 1, 1],
+                    [32 * SCREEN_BM, 1, 1],
+                    &[
+                        ("R", TemplateArg::Int(rows as i32)),
+                        ("H", TemplateArg::Int(self.hidden as i32)),
+                        ("V", TemplateArg::Int(self.vocab as i32)),
+                        ("VU", TemplateArg::Int(self.vocab as i32)),
+                        ("TM", TemplateArg::Int(SCREEN_TM as i32)),
+                        ("BM", TemplateArg::Int(SCREEN_BM as i32)),
+                        ("NTG", TemplateArg::Int(ntg as i32)),
+                        ("GS", TemplateArg::Int(self.group_size as i32)),
+                    ],
+                )?
+            }
+        } else {
+            unsafe {
+                self.k_q8.call(
+                    &[
+                        self.wq.clone(),
+                        self.sc.clone(),
+                        self.bi.clone(),
+                        self.err.clone(),
+                        x2.clone(),
+                        self.ca.clone(),
+                    ],
+                    &[
+                        (&[rows, self.vocab], MlxDType::F32),
+                        (&[rows, ntg], MlxDType::F32),
+                    ],
+                    [ntg * 32 * SCREEN_BM, 1, 1],
+                    [32 * SCREEN_BM, 1, 1],
+                    &[
+                        ("R", TemplateArg::Int(rows as i32)),
+                        ("H", TemplateArg::Int(self.hidden as i32)),
+                        ("V", TemplateArg::Int(self.vocab as i32)),
+                        ("VU", TemplateArg::Int(self.vocab as i32)),
+                        ("TM", TemplateArg::Int(SCREEN_TM as i32)),
+                        ("BM", TemplateArg::Int(SCREEN_BM as i32)),
+                        ("NTG", TemplateArg::Int(ntg as i32)),
+                    ],
+                )?
+            }
         };
         let tgmax = q8_out.pop().unwrap();
         let upper = q8_out.pop().unwrap();
@@ -318,18 +406,19 @@ impl CertifiedLmHead {
         .next()
         .unwrap();
 
+        let cap = self.cap;
         // SAFETY: `lmhead_screen_select.metal` bounds-checks `r < V` and `slot < CAP`
         // with zero-initialized atomic `count` and `cand`.
         let mut sel_out = unsafe {
             self.k_select.call_with_init(
                 &[upper, thr.clone()],
-                &[(&[1], MlxDType::U32), (&[SCREEN_CAP], MlxDType::U32)],
+                &[(&[1], MlxDType::U32), (&[cap], MlxDType::U32)],
                 [self.vocab, 1, 1],
                 [256, 1, 1],
                 &[
                     ("R", TemplateArg::Int(rows as i32)),
                     ("V", TemplateArg::Int(self.vocab as i32)),
-                    ("CAP", TemplateArg::Int(SCREEN_CAP as i32)),
+                    ("CAP", TemplateArg::Int(cap as i32)),
                 ],
                 Some(0.0),
             )?
@@ -339,20 +428,20 @@ impl CertifiedLmHead {
 
         // MLX 0.32.4 exact single-row BF16 GEMV reduction parameters for [V, 2048].
         let (bm_g, bn_g, sm_g, sn_g, tm_g, tn_g) = (8usize, 1usize, 1usize, 32usize, 4usize, 4usize);
-        let gather_tgs = SCREEN_CAP.div_ceil(bm_g * sm_g * tm_g);
+        let gather_tgs = cap.div_ceil(bm_g * sm_g * tm_g);
         // SAFETY: `lmhead_screen_gather.metal` clamps `n_cand = min(count[0], CAP)`
         // and reads only valid vocab rows `cand[slot] < V` with `CAP % TM == 0`.
         let rech = unsafe {
             self.k_gather.call(
                 &[self.weight.clone(), x2, cand.clone(), count.clone()],
-                &[(&[rows, SCREEN_CAP], MlxDType::BF16)],
+                &[(&[rows, cap], MlxDType::BF16)],
                 [gather_tgs * 32 * bn_g * bm_g, 1, 1],
                 [32 * bn_g * bm_g, 1, 1],
                 &[
                     ("T", TemplateArg::DType(MlxDType::BF16)),
                     ("R", TemplateArg::Int(rows as i32)),
                     ("IN", TemplateArg::Int(self.hidden as i32)),
-                    ("OUT", TemplateArg::Int(SCREEN_CAP as i32)),
+                    ("OUT", TemplateArg::Int(cap as i32)),
                     ("BM", TemplateArg::Int(bm_g as i32)),
                     ("BN", TemplateArg::Int(bn_g as i32)),
                     ("SM", TemplateArg::Int(sm_g as i32)),
@@ -375,7 +464,7 @@ impl CertifiedLmHead {
                 [256, rows, 1],
                 [256, 1, 1],
                 &[
-                    ("CAP", TemplateArg::Int(SCREEN_CAP as i32)),
+                    ("CAP", TemplateArg::Int(cap as i32)),
                     ("TG", TemplateArg::Int(256)),
                     ("R", TemplateArg::Int(rows as i32)),
                 ],

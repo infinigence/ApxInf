@@ -337,6 +337,8 @@ pub struct Qwen4Model {
     experts: Vec<ExpertRead>,
     /// Present only on layers whose mixer is gated-delta.
     gated: Vec<Option<GatedSeam>>,
+    /// Compiled single-token GPU body for per-layer embedding (layer 0 when present).
+    ple_decode: Option<Compiled>,
     mixer_hc: HyperRead,
     state: Vec<LayerState>,
     ple_state: Option<PleState>,
@@ -737,20 +739,15 @@ impl ExpertRead {
         let down_wv = block.down_proj.weight.offset0_first_slice()?;
         let down_sv = block.down_proj.scales.offset0_first_slice()?;
 
-        // Default-off launch consolidation: when `QWEN4_OPT_MOE_ROUTER_FUSE=1` the router
-        // top-k is computed inside the routed gate/up gather launch instead of in its own
-        // 1-simdgroup dispatch. The fused launch is bit-identical by construction (same
-        // softmax/top-k arithmetic, same lane mapping, same SwiGLU epilogue); the env flag
-        // exists only so the two launch shapes can be A/B measured in one process.
+        // Fused router top-k + routed gate/up gather is bit-identical and ON by
+        // default for both 8-bit and 4-bit routed experts; set
+        // `QWEN4_OPT_MOE_ROUTER_FUSE=0` to force the separate router launch.
         let fuse_router = std::env::var("QWEN4_OPT_MOE_ROUTER_FUSE")
             .map(|v| {
                 let v = v.trim().to_ascii_lowercase();
-                !v.is_empty() && !matches!(v.as_str(), "0" | "false" | "no" | "off")
+                !matches!(v.as_str(), "0" | "false" | "no" | "off")
             })
-            .unwrap_or(false)
-            // The fused router+gather launch reads 8-bit routed weights; the
-            // 4-bit layout always takes the separate router launch.
-            && !routed_q4;
+            .unwrap_or(true);
 
         let captured = Rc::clone(&block);
         let call = Compiled::new(stream, 1, move |a| {
@@ -767,9 +764,17 @@ impl ExpertRead {
                     let logits = proj.slice_axis(2, 0, ne)?;
                     let gate_in = proj.slice_axis(2, ne + 2 * ks, ne + 2 * ks + 1)?;
                     let (x_act, indices, scores) = if fuse_router {
-                        fused.router_gather_gate_up_swiglu(
-                            &a[0], &gate_wv, &gate_sv, &up_wv, &up_sv, &logits, k, ni, top_k, 8, 2,
-                        )?
+                        if routed_q4 {
+                            fused.router_gather_gate_up_swiglu_q4(
+                                &a[0], &gate_wv, &gate_sv, &up_wv, &up_sv, &logits, k, ni, top_k,
+                                8, 2,
+                            )?
+                        } else {
+                            fused.router_gather_gate_up_swiglu(
+                                &a[0], &gate_wv, &gate_sv, &up_wv, &up_sv, &logits, k, ni, top_k,
+                                8, 2,
+                            )?
+                        }
                     } else {
                         let (indices, scores) = fused.router_softmax_topk(&logits, top_k)?;
                         let x_act = fused.gather_gate_up_swiglu(
@@ -818,9 +823,17 @@ impl ExpertRead {
                         ExpertInputProj::Bf16 { .. } => unreachable!(),
                     };
                     let (x_act, indices, scores) = if fuse_router {
-                        fused.router_gather_gate_up_swiglu(
-                            &a[0], &gate_wv, &gate_sv, &up_wv, &up_sv, &logits, k, ni, top_k, 8, 2,
-                        )?
+                        if routed_q4 {
+                            fused.router_gather_gate_up_swiglu_q4(
+                                &a[0], &gate_wv, &gate_sv, &up_wv, &up_sv, &logits, k, ni, top_k,
+                                8, 2,
+                            )?
+                        } else {
+                            fused.router_gather_gate_up_swiglu(
+                                &a[0], &gate_wv, &gate_sv, &up_wv, &up_sv, &logits, k, ni, top_k,
+                                8, 2,
+                            )?
+                        }
                     } else {
                         let (indices, scores) = fused.router_softmax_topk(&logits, top_k)?;
                         let x_act = if routed_q4 {
@@ -1541,6 +1554,65 @@ impl Qwen4Model {
                 Mixer::SparseAttention(_) => Ok(None),
             })
             .collect::<Result<Vec<_>>>()?;
+        let ple_decode = if let Some(ple) = weights.layers.iter().find_map(|l| l.ple.as_ref()) {
+            let ple_c = ple.clone();
+            let depthwise_c = Rc::clone(&depthwise);
+            let cfg_c = config.clone();
+            let stream_c = stream.clone();
+            let heads = cfg_c.ngram_heads();
+            let head_dim = ple_c.head_dim;
+            let state_len = cfg_c.ple_state_len();
+            let taps = cfg_c.text.ple_conv_kernel_size;
+            let dilation = cfg_c.text.ngram_size;
+            Some(Compiled::new(&stream, 2, move |a| {
+                let stacked = &a[0];
+                let hidden = &a[1];
+                let conv_state = &a[2];
+                let decoded = stacked.from_fp8(MlxDType::BF16)?;
+                let embeddings = reshape_at(
+                    "ple embeddings",
+                    &decoded.mul(&Array::scalar(&stream_c, ple_c.scale, MlxDType::BF16)?)?,
+                    &[1, 1, heads * head_dim],
+                )?;
+                let keys = reshape_at(
+                    "ple keys",
+                    &hyper_norm(&ple_c.key.call(&embeddings)?, &ple_c.norm_key, groups, width, eps)?,
+                    &[1, 1, groups, width],
+                )?;
+                let values = ple_c.value.call(&embeddings)?;
+                let queries = reshape_at(
+                    "ple queries",
+                    &hyper_norm(hidden, &ple_c.norm_query, groups, width, eps)?,
+                    &[1, 1, groups, width],
+                )?;
+                let gate = keys.mul(&queries)?.sum(&[-1], true)?;
+                let gate = gate.div(&scalar(&gate, (width as f64).sqrt())?)?;
+                let clipped = gate
+                    .sign()?
+                    .mul(&gate.abs()?.maximum(&scalar(&gate, 1e-6)?)?.sqrt()?)?;
+                let gated = clipped
+                    .sigmoid()?
+                    .mul(&reshape_at("ple values", &values, &[1, 1, 1, width])?)?;
+                let gated = reshape_at("ple gated", &gated, &[1, 1, groups * width])?;
+                let normed = hyper_norm(&gated, &ple_c.norm_conv, groups, width, eps)?;
+                let normed_bf16 = normed.cast(MlxDType::BF16)?;
+                let history = Array::concat(&[conv_state, &normed_bf16], 1)?;
+                let mut taps_rows = Vec::with_capacity(taps);
+                for tap in 0..taps {
+                    let at = state_len - tap * dilation;
+                    taps_rows.push(history.slice_axis(1, at, at + 1)?);
+                }
+                let window = Array::concat(&taps_rows.iter().rev().collect::<Vec<_>>(), 1)?;
+                let conv_full = depthwise_c.call(&window, &ple_c.conv.weight)?;
+                let conv_out = silu(&conv_full.slice_axis(1, taps - 1, taps)?)?;
+                let next_conv =
+                    history.slice_axis(1, history.shape()[1] - state_len, history.shape()[1])?;
+                let total = gated.add(&conv_out)?;
+                Ok(vec![total, next_conv])
+            })?)
+        } else {
+            None
+        };
         let mut model = Self {
             config,
             stream,
@@ -1562,6 +1634,7 @@ impl Qwen4Model {
             hc,
             experts,
             gated,
+            ple_decode,
             mixer_hc,
             state: Vec::new(),
             ple_state: None,
@@ -2101,20 +2174,20 @@ impl Qwen4Model {
             self.lm_head_certified_calls += 1;
             let cert = screen.argmax_certified(&last)?;
             self.eval_step_with_gdn_state(&cert)?;
-            let id = cert.to_i32_scalar()?;
+            let id = cert.to_i32_scalar_ready()?;
             if id >= 0 {
                 return Ok(id as u32);
             }
             self.lm_head_certified_fallbacks += 1;
             let logits = screen.full_logits(&last)?;
             let next = logits.argmax(-1)?;
-            self.stream.eval(std::slice::from_ref(&next))?;
-            return next.to_u32_scalar();
+            self.stream.eval_nosync(std::slice::from_ref(&next))?;
+            return next.to_u32_scalar_ready();
         }
         let logits = self.weights.lm_head.call(&last)?;
         let next = logits.argmax(-1)?;
         self.eval_step_with_gdn_state(&next)?;
-        next.to_u32_scalar()
+        next.to_u32_scalar_ready()
     }
 
     /// Multi-turn prefix-reusing greedy step over `full_prompt`.
@@ -2299,7 +2372,7 @@ impl Qwen4Model {
         if let Some(ple) = &self.ple_state {
             arrays.push(ple.conv.clone());
         }
-        self.stream.eval(&arrays)
+        self.stream.eval_nosync(&arrays)
     }
 
     /// Evaluate `target` together with all GDN recurrent/conv states and PLE
@@ -2316,7 +2389,7 @@ impl Qwen4Model {
         if let Some(ple) = &self.ple_state {
             arrays.push(ple.conv.clone());
         }
-        self.stream.eval(&arrays)
+        self.stream.eval_nosync(&arrays)
     }
 
     /// Run one greedy (`T = 0`) step over `token_ids` and return the next token id.
@@ -2645,6 +2718,25 @@ impl Qwen4Model {
             MlxDType::U8,
             &gathered,
         )?;
+        if tokens == 1 {
+            if let Some(ple_compiled) = &self.ple_decode {
+                let channels = groups * width;
+                let conv_state = match &state {
+                    Some(s) => s.conv.clone(),
+                    None => Array::zeros(&self.stream, &[1, state_len, channels], MlxDType::BF16)?,
+                };
+                let mut out = ple_compiled.call(&[stacked, hidden.clone(), conv_state])?;
+                let next_conv = out.pop().unwrap();
+                let total = out.pop().unwrap();
+                return Ok((
+                    total,
+                    PleState {
+                        conv: next_conv,
+                        history: next_history,
+                    },
+                ));
+            }
+        }
         let decoded = stacked.from_fp8(MlxDType::BF16)?;
         let embeddings = reshape_at(
             "ple embeddings",

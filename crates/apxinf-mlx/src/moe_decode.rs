@@ -333,6 +333,7 @@ pub struct FusedMoeDecode {
     down_shared_combine: MetalKernel,
     down_shared_w8_combine: MetalKernel,
     gate_up_swiglu_q4: MetalKernel,
+    router_gate_up_swiglu_q4: MetalKernel,
     down_shared_w8_combine_q4: MetalKernel,
 }
 
@@ -390,6 +391,14 @@ impl FusedMoeDecode {
             include_str!("../native/mxfp4_gather_gate_up_swiglu.metal"),
             MXFP8_MOE_HEADER,
         )?;
+        let router_gate_up_swiglu_q4 = MetalKernel::new(
+            stream,
+            "apxinf_mxfp4_router_gather_gate_up_swiglu",
+            &["x", "w_gate", "s_gate", "w_up", "s_up", "logits"],
+            &["y", "indices", "scores"],
+            include_str!("../native/mxfp4_router_gather_gate_up_swiglu.metal"),
+            &router_moe_header,
+        )?;
         let down_shared_w8_combine_q4 = MetalKernel::new(
             stream,
             "apxinf_mxfp4_down_shared_w8_combine",
@@ -408,6 +417,7 @@ impl FusedMoeDecode {
             down_shared_combine,
             down_shared_w8_combine,
             gate_up_swiglu_q4,
+            router_gate_up_swiglu_q4,
             down_shared_w8_combine_q4,
         }))
     }
@@ -620,6 +630,88 @@ impl FusedMoeDecode {
         // Caller retains parent stacked weights/scales alive for offset-0 views.
         let mut out = unsafe {
             self.router_gate_up_swiglu.call(
+                &[
+                    x.clone(),
+                    w_gate.clone(),
+                    s_gate.clone(),
+                    w_up.clone(),
+                    s_up.clone(),
+                    logits.clone(),
+                ],
+                &[
+                    (&[1, 1, top_k, 1, ni], MlxDType::BF16),
+                    (&[1, 1, top_k], MlxDType::U32),
+                    (&[1, 1, top_k], MlxDType::BF16),
+                ],
+                [32, n_y_tgs * nsg, top_k],
+                [32, nsg, 1],
+                &[
+                    ("K", TemplateArg::Int(k as i32)),
+                    ("NI", TemplateArg::Int(ni as i32)),
+                    ("NSG", TemplateArg::Int(nsg as i32)),
+                    ("RPS", TemplateArg::Int(rps as i32)),
+                    ("NE", TemplateArg::Int(ne as i32)),
+                    ("TOPK", TemplateArg::Int(top_k as i32)),
+                ],
+            )?
+        };
+        let scores = out.pop().unwrap();
+        let indices = out.pop().unwrap();
+        let y = out.pop().unwrap();
+        Ok((y, indices, scores))
+    }
+
+    /// Fused router FP32 softmax + descending top-k + MXFP4 routed gate+up gather
+    /// + exact BF16 SwiGLU epilogue. Eliminates the separate 1-simdgroup
+    /// `router_softmax_topk` launch and returns `(y, indices, scores)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn router_gather_gate_up_swiglu_q4(
+        &self,
+        x: &Array,
+        w_gate: &Array,
+        s_gate: &Array,
+        w_up: &Array,
+        s_up: &Array,
+        logits: &Array,
+        k: usize,
+        ni: usize,
+        top_k: usize,
+        nsg: usize,
+        rps: usize,
+    ) -> Result<(Array, Array, Array)> {
+        let shape = logits.shape();
+        if shape.len() != 3 || shape[0] != 1 || shape[1] != 1 || logits.dtype() != MlxDType::BF16 {
+            return Err(Error::Contract(
+                "router_gather_gate_up_swiglu_q4 requires [1, 1, NE] BF16 logits",
+            ));
+        }
+        let ne = shape[2];
+        if x.shape() != [1, 1, k]
+            || x.dtype() != MlxDType::BF16
+            || w_gate.dtype() != MlxDType::U32
+            || s_gate.dtype() != MlxDType::U8
+            || w_up.dtype() != MlxDType::U32
+            || s_up.dtype() != MlxDType::U8
+            || k % 256 != 0
+            || nsg == 0
+            || rps == 0
+            || ni % (nsg * rps) != 0
+            || ne == 0
+            || ne % 128 != 0
+            || ne > 4096
+            || top_k == 0
+            || top_k > ne
+        {
+            return Err(Error::Contract(
+                "router_gather_gate_up_swiglu_q4 operands violate MXFP4 kernel geometry",
+            ));
+        }
+        let n_y_tgs = ni / (nsg * rps);
+        // SAFETY: `logits` holds `NE` BF16 logits; `simd_gid == 0` computes exact top-k
+        // into `tg_rhs` (and `(tg_y == 0 && slot == 0)` writes `indices`/`scores`).
+        // Caller retains parent stacked weights/scales alive for offset-0 views.
+        let mut out = unsafe {
+            self.router_gate_up_swiglu_q4.call(
                 &[
                     x.clone(),
                     w_gate.clone(),
