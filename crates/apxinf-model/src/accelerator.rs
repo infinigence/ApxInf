@@ -39,12 +39,6 @@ pub(crate) fn create_backend_with_recipe_options(
         Device::Hip(id) => hip::create(id),
         #[cfg(not(feature = "hip"))]
         Device::Hip(_) => Err(Error::Other("HIP support not compiled in".into())),
-        #[cfg(feature = "musa")]
-        Device::Musa(_) => Err(apxinf_core::Error::UnsupportedDevice(device)),
-        #[cfg(not(feature = "musa"))]
-        Device::Musa(_) => Err(apxinf_core::Error::Other(
-            "MUSA support not compiled in".into(),
-        )),
     }
 }
 
