@@ -34,7 +34,7 @@ fn main() {
     let gen_tokens: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(64);
     let model_dir = PathBuf::from(
         std::env::var("INKLING2_MODEL_DIR")
-            .unwrap_or_else(|_| "/Users/infini-studio/ApxInf-Model/Inkling-2-Mini".to_string()),
+            .unwrap_or_else(|_| "./Inkling-2-Mini".to_string()),
     );
     let cases: Vec<PromptCase> =
         serde_json::from_str(&std::fs::read_to_string(&prompts_path).expect("read prompts"))

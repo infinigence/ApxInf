@@ -34,7 +34,7 @@ fn main() {
     let use_mtp = args.get(2).map(|s| s != "0").unwrap_or(true);
     let model_dir = PathBuf::from(
         std::env::var("INKLING2_MODEL_DIR")
-            .unwrap_or_else(|_| "/Users/infini-studio/ApxInf-Model/Inkling-2-Mini".to_string()),
+            .unwrap_or_else(|_| "./Inkling-2-Mini".to_string()),
     );
 
     let cases: Vec<PromptCase> =
