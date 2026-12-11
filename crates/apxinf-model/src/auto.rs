@@ -644,6 +644,7 @@ impl AutoModel {
             Device::Cuda(_) => Some("cuda"),
             Device::Hip(_) => Some("hip"),
             Device::Metal(_) | Device::Cpu => None,
+            _ => None,
         };
 
         let specific_name = device_name.map(|suffix| format!("{model_name}-{suffix}"));

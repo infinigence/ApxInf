@@ -39,6 +39,7 @@ pub(crate) fn create_backend_with_recipe_options(
         Device::Hip(id) => hip::create(id),
         #[cfg(not(feature = "hip"))]
         Device::Hip(_) => Err(Error::Other("HIP support not compiled in".into())),
+        other => Err(Error::UnsupportedDevice(other)),
     }
 }
 
