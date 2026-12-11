@@ -484,14 +484,78 @@ fn generate_streaming_with_resolved_options<M, F>(
     model: &mut M,
     input: LlmInput<'_>,
     options: &ResolvedGenerationOptions,
-    mut boundary: F,
+    boundary: F,
 ) -> Result<GenerationOutput>
 where
     M: LlmTrait + ?Sized,
     F: FnMut(GenerationBoundary) -> Result<bool>,
 {
-    let prompt_tokens = input.token_ids;
-    if prompt_tokens.is_empty() {
+    validate_generation_input(model, input)?;
+    let profile = GenerationProfile::new();
+    if options.max_new_tokens == 0 {
+        return Ok(empty_generation_output(input.token_ids.len(), profile));
+    }
+    let spec = generation_sampling_spec(model, input, options)?;
+    let mut sampler = model.backend().create_token_sampler(spec)?;
+    generate_streaming_with_resolved_sampler(
+        model,
+        input,
+        options,
+        sampler.as_mut(),
+        profile,
+        boundary,
+    )
+}
+
+/// Run controlled generation with a caller-selected sampler.
+/// Check its vocabulary and capacity before model mutation.
+/// The caller must supply a sampler that accepts this model's logits.
+pub fn generate_streaming_controlled_with_sampler<M, F>(
+    model: &mut M,
+    request: GenerationRequest<'_>,
+    sampler: &mut dyn TokenSampler,
+    boundary: F,
+) -> Result<GenerationOutput>
+where
+    M: LlmTrait + ?Sized,
+    F: FnMut(GenerationBoundary) -> Result<bool>,
+{
+    let options = request.options.resolve()?;
+    validate_generation_input(model, request.input)?;
+    let profile = GenerationProfile::new();
+    let required = generation_sampling_spec(model, request.input, &options)?;
+    let spec = sampler.spec();
+    spec.validate()?;
+    if spec.vocab_size != required.vocab_size {
+        return Err(Error::Other(format!(
+            "sampler vocabulary size must equal {}, got {}",
+            required.vocab_size, spec.vocab_size
+        )));
+    }
+    if spec.max_sequence_len < required.max_sequence_len {
+        return Err(Error::Other(format!(
+            "sampler capacity must be at least {}, got {}",
+            required.max_sequence_len, spec.max_sequence_len
+        )));
+    }
+    if options.max_new_tokens == 0 {
+        return Ok(empty_generation_output(
+            request.input.token_ids.len(),
+            profile,
+        ));
+    }
+    generate_streaming_with_resolved_sampler(
+        model,
+        request.input,
+        &options,
+        sampler,
+        profile,
+        boundary,
+    )
+}
+
+fn validate_generation_input<M: LlmTrait + ?Sized>(model: &M, input: LlmInput<'_>) -> Result<()> {
+    if input.token_ids.is_empty() {
         return Err(Error::Other("generate_streaming: empty prompt".into()));
     }
     if input.image.is_some() && !model.capabilities().image {
@@ -499,32 +563,47 @@ where
             "this model does not support image input".into(),
         ));
     }
-    let mut profile = GenerationProfile::new();
-    if options.max_new_tokens == 0 {
-        profile.finalize(prompt_tokens.len(), 0);
-        return Ok(GenerationOutput {
-            tokens: Vec::new(),
-            profile,
-        });
-    }
+    Ok(())
+}
 
-    let capacity = prompt_tokens
+fn generation_sampling_spec<M: LlmTrait + ?Sized>(
+    model: &M,
+    input: LlmInput<'_>,
+    options: &ResolvedGenerationOptions,
+) -> Result<TokenSamplingSpec> {
+    let capacity = input
+        .token_ids
         .len()
         .checked_add(options.max_new_tokens)
         .ok_or_else(|| Error::Other("generation sequence length overflow".into()))?;
-    if let Some(limit) = model.sequence_capacity() {
-        if capacity > limit {
-            return Err(Error::Other(format!("prompt + generation requires {capacity} tokens; runtime KV capacity is {limit}")));
-        }
-    }
-    let prompt_end = u32::try_from(prompt_tokens.len())
-        .map_err(|_| Error::Other("generation position exceeds u32".into()))?;
-    u32::try_from(capacity).map_err(|_| Error::Other("generation position exceeds u32".into()))?;
-    let spec = TokenSamplingSpec {
+    Ok(TokenSamplingSpec {
         vocab_size: model.vocab_size(),
         max_sequence_len: capacity,
-    };
-    let mut sampler = model.backend().create_token_sampler(spec)?;
+    })
+}
+
+fn empty_generation_output(prompt_len: usize, mut profile: GenerationProfile) -> GenerationOutput {
+    profile.finalize(prompt_len, 0);
+    GenerationOutput {
+        tokens: Vec::new(),
+        profile,
+    }
+}
+
+fn generate_streaming_with_resolved_sampler<M, F>(
+    model: &mut M,
+    input: LlmInput<'_>,
+    options: &ResolvedGenerationOptions,
+    sampler: &mut dyn TokenSampler,
+    mut profile: GenerationProfile,
+    mut boundary: F,
+) -> Result<GenerationOutput>
+where
+    M: LlmTrait + ?Sized,
+    F: FnMut(GenerationBoundary) -> Result<bool>,
+{
+    let prompt_tokens = input.token_ids;
+    let vocab_size = model.vocab_size();
     sampler.begin(TokenSamplingInit {
         prompt_token_ids: prompt_tokens,
         params: &options.sampling,
@@ -542,36 +621,32 @@ where
             profile,
         });
     };
-    let mut sequence = model.token_sequence(logits, sampler, &options.sampling, prompt_end)?;
-    let overlaps = sequence.overlaps_callbacks();
-    let run = (|| -> Result<()> {
-        for index in 0..options.max_new_tokens {
-            let token = sequence.next(index + 1 < options.max_new_tokens)?;
-            if index == 0 {
-                profile.record_first_token();
-            }
-            generated.push(token);
-            let keep_going = if overlaps {
-                boundary(GenerationBoundary::Token(token))?
-            } else {
-                profile.run_unprofiled(|| boundary(GenerationBoundary::Token(token)))?
-            };
-            if !keep_going || options.eos_token_ids.contains(&token.token_id) {
-                break;
-            }
+    let first = sampler.sample(NextTokenLogits::last(&logits, vocab_size)?)?;
+    profile.record_first_token();
+    let mut current = GeneratedToken {
+        token_id: first.token_id,
+        logprob: first.logprob,
+    };
+    generated.push(current);
+    let mut keep_going = profile.run_unprofiled(|| boundary(GenerationBoundary::Token(current)))?;
+
+    for index in 1..options.max_new_tokens {
+        if !keep_going || options.eos_token_ids.contains(&current.token_id) {
+            break;
         }
-        Ok(())
-    })();
-    let cleanup = sequence.finish(generated.len());
-    match (run, cleanup) {
-        (Err(primary), Err(cleanup)) => {
-            return Err(Error::Other(format!(
-                "{primary}; cleanup failed: {cleanup}"
-            )))
-        }
-        (Err(primary), _) => return Err(primary),
-        (_, Err(cleanup)) => return Err(cleanup),
-        _ => {}
+        let position = prompt_tokens
+            .len()
+            .checked_add(index - 1)
+            .and_then(|position| u32::try_from(position).ok())
+            .ok_or_else(|| Error::Other("generation position exceeds u32".into()))?;
+        let logits = model.forward(&[current.token_id], position)?;
+        let sample = sampler.sample(NextTokenLogits::last(&logits, vocab_size)?)?;
+        current = GeneratedToken {
+            token_id: sample.token_id,
+            logprob: sample.logprob,
+        };
+        generated.push(current);
+        keep_going = profile.run_unprofiled(|| boundary(GenerationBoundary::Token(current)))?;
     }
 
     profile.finalize(prompt_tokens.len(), generated.len());
