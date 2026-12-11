@@ -839,7 +839,8 @@ extern "C" int apxinf_hip_native_rgb_to_patches(const void* images, void* patche
 extern "C" int apxinf_hip_native_split_qkv_rope(const void* qkv, const void* bias, void* q, void* k,
                                                 void* v, int tokens, int q_heads, int kv_heads,
                                                 int head_dim, float theta, int position_offset,
-                                                int kv_row_offset, void* stream) {
+                                                int kv_row_offset, int use_trig_table,
+                                                void* stream) {
   if (tokens <= 0 || q_heads <= 0 || kv_heads <= 0 || head_dim <= 0 || head_dim % 2 != 0 ||
       position_offset < 0 || kv_row_offset < 0) {
     return kInvalidArgument;
@@ -849,11 +850,10 @@ extern "C" int apxinf_hip_native_split_qkv_rope(const void* qkv, const void* bia
   // The table kernel requests `head_dim * sizeof(float)` of dynamic LDS per
   // block, which the public contract (any positive even head_dim) can exceed:
   // a device with a 64 KiB per-block budget cannot launch one for a 32768-wide
-  // head. Keep every width launchable by falling back to the per-(token, head)
-  // kernel, which needs no shared memory. 32 KiB keeps the table path inside
-  // the per-block budget of every device this backend targets.
-  constexpr int kMaxTrigLdsBytes = 32 * 1024;
-  if (head_dim * static_cast<int>(sizeof(float)) <= kMaxTrigLdsBytes) {
+  // head. The caller passes `use_trig_table` -- whether the table fits its
+  // per-block budget -- because computing that product here overflowed `int`
+  // for the widest extents the entry accepts.
+  if (use_trig_table) {
     split_qkv_rope_kernel<<<tokens, block, half * 2 * sizeof(float), as_stream(stream)>>>(
         in(qkv), in(bias), out(q), out(k), out(v), q_heads, kv_heads, head_dim, theta,
         position_offset, kv_row_offset);

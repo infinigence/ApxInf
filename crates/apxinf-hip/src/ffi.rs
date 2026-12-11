@@ -416,6 +416,7 @@ hip_abi! {
         theta: f32,
         position_offset: i32,
         kv_row_offset: i32,
+        use_trig_table: i32,
         stream: *mut c_void,
     );
     fn apxinf_hip_native_split_qkv_bias(

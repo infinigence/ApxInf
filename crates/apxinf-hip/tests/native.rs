@@ -689,6 +689,11 @@ fn folded_attention_rejects_unsupported_geometries_at_launch_boundary() {
 /// pointers, and a contiguous BF16 view is only guaranteed 2-byte alignment.
 /// One element of offset is a legal view and an unaligned vector load, so it
 /// must be refused before any launch.
+///
+/// Which refusal comes first depends on the device: a `gfx11` wave32 part
+/// reaches the operand check and must report the misalignment, while any other
+/// architecture is refused by the geometry/device contract before the
+/// operands are looked at. Both are asserted, per device.
 #[test]
 fn folded_attention_rejects_operands_that_are_not_16_byte_aligned() {
     // `apxinf`/`native` run the reference kernel and `ck` is the documented
@@ -749,6 +754,8 @@ fn folded_attention_rejects_operands_that_are_not_16_byte_aligned() {
     };
     let q_dims = vec![batch, q_tokens, q_heads, head_dim];
     let kv_dims = vec![batch, kv_tokens, kv_heads, head_dim];
+    let folded_device =
+        native::attention_kernel(ctx.caps().base_arch(), &geometry) == AttentionKernel::Folded;
     for (name, q_in, k_in, v_in) in [
         ("q", shifted(q_elements, q_dims.clone()), k.clone(), v.clone()),
         ("k", q.clone(), shifted(kv_elements, kv_dims.clone()), v.clone()),
@@ -765,10 +772,18 @@ fn folded_attention_rejects_operands_that_are_not_16_byte_aligned() {
             &out,
         )
         .expect_err(&format!("a {name} view that is not 16-byte aligned must be refused"));
-        assert!(
-            err.to_string().contains("16-byte-aligned"),
-            "{name}: unexpected error: {err}"
-        );
+        let message = err.to_string();
+        if folded_device {
+            assert!(
+                message.contains("16-byte-aligned"),
+                "{name}: unexpected error: {err}"
+            );
+        } else {
+            assert!(
+                message.contains("gfx11 wave32"),
+                "{name}: expected the device refusal, got: {err}"
+            );
+        }
     }
 }
 
@@ -1732,14 +1747,16 @@ fn attention_matches_the_reference_for_every_pi05_shape() {
     let (q, _) = input(&ctx, &[1, 10, 8, 256], 1, 1.0);
     let (k, _) = input(&ctx, &[540, 1, 256], 2, 1.0);
     let out = arena.tensor(vec![1, 10, 8, 256], DType::BF16).unwrap();
-    // The two contract refusals below belong to the CK path: `apxinf`/`native`
-    // run the reference kernel for every request before either is reached, so
-    // under those configurations there is no CK refusal to assert.
+    // Asking for more keys than the cache holds is refused by the shared
+    // validation, so every provider must refuse it.
+    assert!(
+        native::attention(&ctx, &q, &k, &k, &g, AttentionKernel::Ck, None, &out).is_err(),
+        "more keys than the cache holds"
+    );
+    // Split-KV without scratch is a CK-path refusal: `apxinf`/`native` run the
+    // reference kernel for every request before it is reached, so under those
+    // configurations there is nothing to assert.
     if !matches!(attention_env().as_deref(), Some("apxinf" | "native")) {
-        assert!(
-            native::attention(&ctx, &q, &k, &k, &g, AttentionKernel::Ck, None, &out).is_err(),
-            "more keys than the cache holds"
-        );
         let split = AttentionKernel::CkSplitKv { splits: 4 };
         let g = AttentionGeometry {
             kv_tokens: 540,
