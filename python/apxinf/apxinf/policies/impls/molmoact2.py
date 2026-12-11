@@ -380,6 +380,16 @@ class MolmoAct2Policy:
         self.control_mode = str(stats.get("control_mode", ""))
         self.action_horizon = int(stats.get("action_horizon", config.get("max_action_horizon", 10)))
         self.action_dim = int(len(stats["action_stats"]["mean"]))
+        # `mask_action_dim_padding: True` in the checkpoint config: the flow
+        # state is `max_action_dim` wide while the tag only defines
+        # `action_dim` real columns, and the reference zeroes the padded ones
+        # on every step (`_mask_action_dim_tensor`: the start state, each
+        # velocity and each Euler update). Without the mask the padded columns
+        # carry noise through the action expert's input projection and move the
+        # real columns -- measurably: the reference's own masked and unmasked
+        # runs on one frame differ by cosine 0.95-0.96 on the real columns.
+        self.action_mask = np.zeros(self.max_action_dim, dtype=np.float32)
+        self.action_mask[: self.action_dim] = 1.0
         mode = str(norm_stats.get("norm_mode", "min_max"))
         self.action_normalizer = MolmoAct2Normalizer.from_stats(stats["action_stats"], mode)
         self.state_normalizer = MolmoAct2Normalizer.from_stats(stats["state_stats"], mode)
@@ -515,9 +525,11 @@ class MolmoAct2Policy:
         kwargs = {}
         if noise is not None:
             kwargs["noise"] = np.ascontiguousarray(noise, dtype=np.float32)
+        mask = np.broadcast_to(self.action_mask, (self.action_horizon, self.max_action_dim))
         normalized = self.runner._infer_patches(
             np.ascontiguousarray(patches, dtype=np.float32),
             np.ascontiguousarray(tokens, dtype=np.uint32),
+            action_mask=np.ascontiguousarray(mask, dtype=np.float32),
             **kwargs,
         )
         normalized = np.asarray(normalized, dtype=np.float32)

@@ -284,14 +284,24 @@ impl HipMolmoAct2Prepared {
         let mask: Vec<u8> = match observations.action_mask.as_ref() {
             Some(mask) => {
                 let values = mask.as_f32()?;
-                if values.len() != config.action_dim {
+                // The mask is per action dimension and the reference broadcasts
+                // one row over the horizon (`_action_dim_valid_mask` expands a
+                // [1, max_action_dim] mask across the chunk). Accept either the
+                // [action_dim] vector the Rust callers pass or the
+                // [rows, action_dim] tensor the Python binding validates
+                // against `action_shape`, and use its first row.
+                let per_dim: &[f32] = if values.len() == config.action_dim {
+                    &values
+                } else if config.action_dim > 0 && values.len() % config.action_dim == 0 {
+                    &values[..config.action_dim]
+                } else {
                     return Err(Error::Other(format!(
-                        "molmoact2 action mask has {} entries, expected {}",
+                        "molmoact2 action mask has {} entries, expected {} or a multiple of it",
                         values.len(),
                         config.action_dim
                     )));
-                }
-                values.iter().map(|v| u8::from(*v != 0.0)).collect()
+                };
+                per_dim.iter().map(|v| u8::from(*v != 0.0)).collect()
             }
             None => vec![1u8; config.action_dim],
         };
