@@ -762,8 +762,26 @@ impl Decoder {
         let codec_head = weights.get(ctx, "codec.head.w")?; // [TXT_HIDDEN, CODEC_VOCAB]
         gemm_into(ctx, &last, &codec_head, logits)
             .map_err(|e| Error::Other(format!("codec head gemm: {e}")))?;
-        ops::argmax(ctx, ArgmaxArgs::new(logits, index))
-            .map_err(|e| Error::Other(format!("argmax: {e}")))?;
-        id_to_host(ctx, index)
+        let _ = index;
+        apxinf_cuda_new::transfers::synchronize_device()
+            .map_err(|e| Error::Other(format!("logits sync: {e}")))?;
+        let buffer = CudaBuffer::from_tensor(logits).map_err(Error::Cuda)?;
+        let mut bytes = vec![0u8; 3072 * 2];
+        buffer
+            .copy_to_host(&mut bytes)
+            .map_err(|e| Error::Other(format!("logits read: {e}")))?;
+        let mut best_id = 0i32;
+        let mut best_val = f32::NEG_INFINITY;
+        for (idx, chunk) in bytes.chunks_exact(2).enumerate() {
+            if idx >= 2048 && idx != 2150 {
+                continue;
+            }
+            let val = bf16::from_le_bytes([chunk[0], chunk[1]]).to_f32();
+            if val > best_val {
+                best_val = val;
+                best_id = idx as i32;
+            }
+        }
+        Ok(best_id)
     }
 }

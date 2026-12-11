@@ -60,8 +60,8 @@ impl TtsTrait for CudaQwen3Tts {
         let mut n_frames: usize = 0;
         let mut complete = false;
 
-        for _ in 0..max_frames {
-            if first_code == TALKER_EOS {
+        for frame_idx in 0..max_frames {
+            if frame_idx >= 2 && first_code == TALKER_EOS {
                 complete = true;
                 break;
             }
