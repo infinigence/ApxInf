@@ -554,9 +554,19 @@ impl HipPi05Model {
             &hidden,
             &normalized,
         )?;
-        let activated = ops.geglu_transposed(&normalized, &layer.gate_up)?;
+        // The k-major pair is the measured path for the checkpoint's 16384
+        // width, but the transposed kernel only exists for whole 128-column
+        // tiles and its C entry refuses anything else. A valid custom config
+        // (the public loader takes one, synthetic weights included) must keep
+        // the general m-major GeGLU + GEMM path the port had before.
         let projected = ops.tensor(&[tokens, lang.width])?;
-        native::gemm_nt(&self.ctx, &activated, &layer.down.weight, &projected)?;
+        if lang.mlp_dim % 128 == 0 {
+            let activated = ops.geglu_transposed(&normalized, &layer.gate_up)?;
+            native::gemm_nt(&self.ctx, &activated, &layer.down.weight, &projected)?;
+        } else {
+            let activated = ops.geglu(&normalized, &layer.gate_up)?;
+            native::gemm(&self.ctx, &activated, &layer.down.weight, &projected)?;
+        }
         let out = ops.tensor(&[tokens, lang.width])?;
         native::bias_residual(
             &self.ctx,

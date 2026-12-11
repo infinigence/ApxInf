@@ -434,6 +434,58 @@ __global__ void split_qkv_rope_kernel(const bf16* qkv, const bf16* bias, bf16* q
   }
 }
 
+// The same split + RoPE with no shared table, for head widths whose table
+// would not fit a block's LDS budget: every thread evaluates its own
+// (cosine, sine) pair, so the dynamic shared request is zero and any even
+// head_dim launches. Grid (tokens, q_heads + 2 kv_heads); the expressions
+// are verbatim, so the result is bit-identical to the table kernel above.
+__global__ void split_qkv_rope_wide_kernel(const bf16* qkv, const bf16* bias, bf16* q, bf16* k,
+                                           bf16* v, int q_heads, int kv_heads, int head_dim,
+                                           float theta, int position_offset,
+                                           int kv_row_offset) {
+  const int token = blockIdx.x;
+  const int head = blockIdx.y;
+  const int half = head_dim / 2;
+  const int64_t q_width = static_cast<int64_t>(q_heads) * head_dim;
+  const int64_t kv_width = static_cast<int64_t>(kv_heads) * head_dim;
+  const int64_t row = static_cast<int64_t>(token) * (q_width + 2 * kv_width);
+  const int position = position_offset + token;
+  int64_t column;  // offset of this head inside the packed projection
+  bf16* destination;
+  bool rotate = true;
+  if (head < q_heads) {
+    column = static_cast<int64_t>(head) * head_dim;
+    destination = q + (static_cast<int64_t>(token) * q_heads + head) * head_dim;
+  } else if (head < q_heads + kv_heads) {
+    const int h = head - q_heads;
+    column = q_width + static_cast<int64_t>(h) * head_dim;
+    destination = k + (static_cast<int64_t>(kv_row_offset + token) * kv_heads + h) * head_dim;
+  } else {
+    const int h = head - q_heads - kv_heads;
+    column = q_width + kv_width + static_cast<int64_t>(h) * head_dim;
+    destination = v + (static_cast<int64_t>(kv_row_offset + token) * kv_heads + h) * head_dim;
+    rotate = false;
+  }
+  for (int pair = threadIdx.x; pair < half; pair += blockDim.x) {
+    float first = ld(qkv, row + column + pair);
+    float second = ld(qkv, row + column + half + pair);
+    if (bias != nullptr) {
+      first += ld(bias, column + pair);
+      second += ld(bias, column + half + pair);
+    }
+    if (rotate) {
+      const float frequency = powf(theta, -static_cast<float>(pair) / half);
+      float sine, cosine;
+      sincosf(position * frequency, &sine, &cosine);
+      destination[pair] = f32_to_bf16(first * cosine - second * sine);
+      destination[half + pair] = f32_to_bf16(second * cosine + first * sine);
+    } else {
+      destination[pair] = f32_to_bf16(first);
+      destination[half + pair] = f32_to_bf16(second);
+    }
+  }
+}
+
 // Split a packed [tokens, 3 * width] projection with an optional bias and no
 // rotation: the vision tower's MHA layout, where Q, K and V share one width.
 __global__ void split_qkv_bias_kernel(const bf16* qkv, const bf16* bias, bf16* q, bf16* k, bf16* v,
@@ -794,7 +846,22 @@ extern "C" int apxinf_hip_native_split_qkv_rope(const void* qkv, const void* bia
   }
   const int half = head_dim / 2;
   const int block = 512;
-  split_qkv_rope_kernel<<<tokens, block, half * 2 * sizeof(float), as_stream(stream)>>>(
+  // The table kernel requests `head_dim * sizeof(float)` of dynamic LDS per
+  // block, which the public contract (any positive even head_dim) can exceed:
+  // a device with a 64 KiB per-block budget cannot launch one for a 32768-wide
+  // head. Keep every width launchable by falling back to the per-(token, head)
+  // kernel, which needs no shared memory. 32 KiB keeps the table path inside
+  // the per-block budget of every device this backend targets.
+  constexpr int kMaxTrigLdsBytes = 32 * 1024;
+  if (head_dim * static_cast<int>(sizeof(float)) <= kMaxTrigLdsBytes) {
+    split_qkv_rope_kernel<<<tokens, block, half * 2 * sizeof(float), as_stream(stream)>>>(
+        in(qkv), in(bias), out(q), out(k), out(v), q_heads, kv_heads, head_dim, theta,
+        position_offset, kv_row_offset);
+    return last_launch_status();
+  }
+  const int wide_block = half >= block ? block : ((half + 31) / 32) * 32;
+  split_qkv_rope_wide_kernel<<<dim3(tokens, q_heads + 2 * kv_heads), wide_block, 0,
+                               as_stream(stream)>>>(
       in(qkv), in(bias), out(q), out(k), out(v), q_heads, kv_heads, head_dim, theta,
       position_offset, kv_row_offset);
   return last_launch_status();

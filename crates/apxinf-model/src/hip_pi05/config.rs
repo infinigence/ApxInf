@@ -10,6 +10,11 @@ use std::path::Path;
 
 use apxinf_core::{Error, Result};
 
+/// Moved to [`super::math`]; re-exported here because
+/// `hip_pi05::config::sinusoidal_time_embedding` was the public path before
+/// the restructure.
+pub use super::math::sinusoidal_time_embedding;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GemmaConfig {
     pub width: usize,

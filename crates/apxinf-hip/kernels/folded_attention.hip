@@ -168,6 +168,14 @@ extern "C" int apxinf_hip_folded_attention(const void* q, const void* k,
       kv_row_stride < kDim || kv_row_stride % 8 != 0) {
     return kInvalidArgument;
   }
+  // Both kernels read Q, K and V as uint4 vectors from the base pointers;
+  // the Rust entry checks this too, and a caller reaching the C ABI directly
+  // must get a refusal rather than an unaligned vector load.
+  if ((reinterpret_cast<uintptr_t>(q) & 15u) != 0 ||
+      (reinterpret_cast<uintptr_t>(k) & 15u) != 0 ||
+      (reinterpret_cast<uintptr_t>(v) & 15u) != 0) {
+    return kInvalidArgument;
+  }
   hipStream_t s = as_stream(stream);
   const dim3 grid(q_rows / kRowsPerBlock, kSplits);
   folded_partial<<<grid, kRowsPerBlock * 32, 0, s>>>(

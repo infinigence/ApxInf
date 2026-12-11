@@ -32,8 +32,8 @@ use apxinf_core::{DType, Error, NormalGenerator, Result, Tensor};
 pub use arena::HipArena;
 pub use attention::{
     attention, attention_apxinf_for_test, attention_counts, attention_kernel,
-    attention_qkv_packed, attention_scratch_elements, folded_attention_count,
-    reset_attention_counts, AttentionGeometry, AttentionKernel,
+    attention_provider_for_test, attention_qkv_packed, attention_scratch_elements,
+    folded_attention_count, reset_attention_counts, AttentionGeometry, AttentionKernel,
 };
 pub use elementwise::{
     add_position, bias_activation, copy_columns, copy_row_range, copy_rows, embedding,

@@ -265,9 +265,44 @@ pub fn attention(
     scratch: Option<&Tensor>,
     out: &Tensor,
 ) -> Result<()> {
+    attention_with_provider(ctx, q, k, v, geometry, kernel, scratch, out).map(|_| ())
+}
+
+/// [`attention`] that also reports which provider served *this* call.
+///
+/// The process-wide dispatch counters answer "did CK run at all"; a routing
+/// assertion in a parallel test suite needs the per-call answer, which no
+/// other test's launches or resets can disturb.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn attention_provider_for_test(
+    ctx: &HipContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    geometry: &AttentionGeometry,
+    kernel: AttentionKernel,
+    scratch: Option<&Tensor>,
+    out: &Tensor,
+) -> Result<AttentionKernel> {
+    attention_with_provider(ctx, q, k, v, geometry, kernel, scratch, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attention_with_provider(
+    ctx: &HipContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    geometry: &AttentionGeometry,
+    kernel: AttentionKernel,
+    scratch: Option<&Tensor>,
+    out: &Tensor,
+) -> Result<AttentionKernel> {
     let bound = validate_and_bind(ctx, q, k, v, geometry, out)?;
     if !ck_enabled() || kernel == AttentionKernel::Reference {
-        return launch_native(ctx, geometry, &bound, geometry.q_heads * geometry.head_dim);
+        launch_native(ctx, geometry, &bound, geometry.q_heads * geometry.head_dim)?;
+        return Ok(AttentionKernel::Reference);
     }
     match kernel {
         AttentionKernel::Reference => unreachable!(),
@@ -284,15 +319,17 @@ pub fn attention(
                     (geometry.q_tokens, geometry.q_heads, geometry.q_heads * geometry.head_dim)
                 };
             if launch_ck_fused(ctx, geometry, &bound, rows, heads, stride)? {
-                return Ok(());
+                return Ok(AttentionKernel::Ck);
             }
-            launch_native(ctx, geometry, &bound, geometry.q_heads * geometry.head_dim)
+            launch_native(ctx, geometry, &bound, geometry.q_heads * geometry.head_dim)?;
+            Ok(AttentionKernel::Reference)
         }
         AttentionKernel::CkSplitKv { splits } => {
             if launch_ck_splitkv(ctx, geometry, &bound, splits, scratch)? {
-                return Ok(());
+                return Ok(AttentionKernel::CkSplitKv { splits });
             }
-            launch_native(ctx, geometry, &bound, geometry.q_heads * geometry.head_dim)
+            launch_native(ctx, geometry, &bound, geometry.q_heads * geometry.head_dim)?;
+            Ok(AttentionKernel::Reference)
         }
         AttentionKernel::Folded => {
             // Validate the folded kernel's specialization contract at the
@@ -310,12 +347,16 @@ pub fn attention(
             // split-KV is the path this pair replaced. On a missing scratch,
             // graceful degradation: CK's split-KV fits in less than the folded
             // scratch, so the allocation the caller made covers it.
-            if (folded_enabled() && launch_folded(ctx, geometry, &bound, scratch)?)
-                || launch_ck_splitkv(ctx, geometry, &bound, SPLITKV_SPLITS, scratch)?
-            {
-                return Ok(());
+            if folded_enabled() && launch_folded(ctx, geometry, &bound, scratch)? {
+                return Ok(AttentionKernel::Folded);
             }
-            launch_native(ctx, geometry, &bound, geometry.q_heads * geometry.head_dim)
+            if launch_ck_splitkv(ctx, geometry, &bound, SPLITKV_SPLITS, scratch)? {
+                return Ok(AttentionKernel::CkSplitKv {
+                    splits: SPLITKV_SPLITS,
+                });
+            }
+            launch_native(ctx, geometry, &bound, geometry.q_heads * geometry.head_dim)?;
+            Ok(AttentionKernel::Reference)
         }
     }
 }
@@ -546,6 +587,17 @@ fn launch_folded(
     if !supports_folded_geometry(ctx.caps().base_arch(), geometry) {
         return Err(Error::Contract(
             "apxinf-hip attention: AttentionKernel::Folded geometry/device contract failed",
+        ));
+    }
+    // The pair loads Q, K and V as uint4 (16-byte) vectors straight from the
+    // base pointers. A contiguous BF16 view is only guaranteed 2-byte aligned
+    // and neither the geometry nor the stride checks imply otherwise, so a
+    // view offset by an odd element count must be refused rather than
+    // launched.
+    if (bound.q as usize) % 16 != 0 || (bound.k as usize) % 16 != 0 || (bound.v as usize) % 16 != 0
+    {
+        return Err(Error::Contract(
+            "apxinf-hip attention: AttentionKernel::Folded requires 16-byte-aligned q, k and v",
         ));
     }
     let Some(scratch) = scratch else {

@@ -26,3 +26,18 @@ pub(crate) use load::load;
 pub use load::load_runner;
 pub use model::{HipPi05Model, PrefixKvCache};
 pub use model_runner::{HipPi05Prepared, HipPi05Runner};
+
+/// The pre-restructure path of the checkpoint module. Every item lives in
+/// `weights::host` now; this keeps `hip_pi05::checkpoint::…` compiling for
+/// callers that were written against the old layout.
+pub mod checkpoint {
+    pub use super::weights::host::{
+        ActionLayer, Attention, Checkpoint, LanguageLayer, LayerNorm, Linear, Mlp, VisionBlock,
+    };
+}
+
+/// The pre-restructure path of the runner module; the types are
+/// `model_runner`'s, re-exported here under their old spelling.
+pub mod runner {
+    pub use super::model_runner::{HipPi05Prepared, HipPi05Runner};
+}

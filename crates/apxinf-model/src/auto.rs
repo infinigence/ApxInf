@@ -77,9 +77,12 @@ pub struct LoadOptions {
     /// on recipe misses during preparation or first execution. When false,
     /// missing records resolve once to a safe inference fallback.
     pub autotune: bool,
-    /// Override the execution policy a fixed-profile loader would otherwise
-    /// choose (capture where the backend supports it). `None` keeps the
-    /// family's default; families that never capture ignore it.
+    /// Execution-policy override for the loader that reads it. Today that is
+    /// the Cosmos3-Edge loader only (`cuda_cosmos3_edge/load.rs`), which
+    /// defaults to `PreferGraph`; `None` keeps that default. Every other
+    /// loader ignores this field and applies its own default policy, so a
+    /// caller that needs a specific policy for another family passes it per
+    /// plan through `VlaRuntime::prepare_with_policy` / `prepare_for`.
     pub execution_policy: Option<ExecutionPolicy>,
     /// Maximum number of fixed-length d3 text profiles retained in memory
     /// (CUDA Graphs on CUDA, compiled MLX callables on Metal). `None` uses the
