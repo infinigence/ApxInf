@@ -312,13 +312,13 @@ and feature tensors remain local acceptance evidence, retained through 2027-01-0
 
 ### GPQA response-finalization audit
 
-The ongoing thinking evaluation exposed an evaluator issue: this serving path
+The thinking evaluation exposed an evaluator issue: this serving path
 returns thinking and answer text together in `content`. A raw first-`Answer:`
 regex can count a provisional answer from a length-truncated, unclosed thinking
 span. Result finalization now applies the same answer regex after `</think>`
 (or to answer content when reasoning is supplied separately); unfinished thinking
 has no final answer and scores zero. Raw compatibility scores are retained for
-audit, and no published full-run score is available yet. Five extraction boundary
+audit; the completed native full-run result appears below. Five extraction boundary
 cases pass. Requests, per-item seeds/budgets and model arithmetic are unchanged;
 this is an evaluator correction, not a native-model precision fix.
 
@@ -358,3 +358,58 @@ on shared Thor boards must run under the board's canonical lease. The local
 task evidence retains raw responses, samples, recipe identities and failure
 logs under `devlocal/qwen27b-multi-image/`; raw tensors/traces expire after
 2027-01-09. Accepted summaries and reproduction inputs are retained.
+
+## Whole-model accuracy and community references
+
+The native GPQA Diamond run completed on 2026-12-11: **96/198 (48.48%)**, all
+198 questions, thinking enabled with the checkpoint's xhigh template. Current
+runtime capacity is 8192 total prompt+output tokens, not 8192 output tokens.
+All native rendered prompts/token IDs match Transformers; exact prompt lengths
+are 138–2841, leaving 5351–8054 output tokens per question. One repeat, serial
+requests, frozen per-item seeds from base seed 42, temperature 1.0, top_p 0.95,
+top_k 20, min_p 0, presence penalty 1.5, frequency penalty 0, repetition penalty 1.0.
+
+There are **98 length-limited responses, 97 unfinished thinking spans and
+98 unparsed final answers**. Only finalized answer content is graded using the
+same case-insensitive `Answer: A-D` regex; unfinished thinking scores zero.
+A provisional answer inside thinking is not counted. Raw responses and the
+legacy raw-thought regex counters remain local audit evidence. The low score
+must be read with these budget/extraction limits; its cause cannot be settled
+from a community score with a different protocol.
+
+The dataset SHA256 is
+`fdd6e95117cdf87075f56bf673a5bae4680b143bc2d29b486470810122c33f39`;
+plan SHA256 is `52d18dcb577e557054417ebb71fd1c36ab8c8464643b188213a284dcdb536509`.
+Evaluated source: `cad9d757e5e88159977929f398b8da36dacf07f7`; binary SHA256:
+`f9ea4e567f6d473a5e369e1d166cce911ab7e42da85c33ccca73f7a9aa3bdbd7`. Full sample SHA256:
+`54c29770f0fc3f064187cd13c7ff0ba117e79000fdb2fad128d0eac6bf1f17d9`. Every item’s seed, answer mapping,
+output budget, native prompt-token count and total usage were validated. The
+server exited cleanly and its pre-run clock settings were restored.
+
+Native BLINK Multi-view_Reasoning validation remains **57/133 (42.86%)** in
+both CPU/CUDA preprocessing arms, with zero invalid answers. That is one complete
+subtask, not the overall BLINK benchmark.
+
+A matched **full visual+language model vLLM reference is in progress** on both
+tasks. It uses the same checkpoint bytes, original images, prompts, per-item
+budgets and final-answer rules. Native presence penalty includes prompt as well
+as generated tokens; the reference evaluation adapter matches that rule and
+stable top-k/top-p filtering rather than using vLLM's different default semantics.
+Original JPEG bytes match; decoder differences between runtimes are tracked
+separately from the earlier fixed-patch controls. No partial reference score is
+published.
+
+Community references (different protocols): [NVIDIA's model
+card](https://huggingface.co/nvidia/Qwen3.8-27B-NVFP4/blob/482ca0f3832238542f8f5295dde86b5f22711d80/README.md#evaluation)
+reports GPQA Diamond **88.01%** for NVFP4, with 262144-token context and up to 65536 output tokens.
+For the same 133 BLINK validation IDs, our recount of the authors' saved predictions gives [GPT-4o
+59.40%
+(79/133)](https://github.com/zeyofu/BLINK_Benchmark/blob/529b0ba055416dea5df79d594e7f62a910d8a308/eval/saved_outputs/GPT4o/Multi-view_Reasoning.json)
+and [Qwen-VL-Max 51.88%
+(69/133)](https://github.com/zeyofu/BLINK_Benchmark/blob/529b0ba055416dea5df79d594e7f62a910d8a308/eval/saved_outputs/QwenVLMax/Multi-view_Reasoning.json).
+Those cross-model results use different generation/answer-extraction settings; none is a matched
+runtime comparison or an overall BLINK score.
+
+The original visual relative-L2 diagnostic still fails its frozen 2% gate on
+some inputs. Completed native task scores and pending reference work do not waive
+that gate or establish full numerical/quality acceptance.

@@ -189,18 +189,22 @@ Recipe-set SHA256:
 ## Correctness
 
 Task accuracy and tensor numerical agreement are separate checks.
-[GPQA Diamond](https://github.com/idavidrein/gpqa) evaluates text reasoning and
-has not been measured on this 27B checkpoint in ApxInf. Historical 35B-A3B GPQA
-runs and an original model's published scores cannot be reused as this result.
-For vision, [MMMU](https://github.com/MMMU-Benchmark/MMMU) covers multimodal
-understanding/reasoning; OCRBench targets text recognition, while
-[BLINK](https://huggingface.co/datasets/BLINK-Benchmark/BLINK) includes multi-view
-perception. This PR's complete BLINK Multi-view_Reasoning validation subtask
-scores **57/133 (42.86%)** in both preprocessing arms. This low subtask score is
-not an overall BLINK score or a qualification of general task quality. Any
-future engine comparison must use the same checkpoint, prompts, thinking mode,
-sampling, output budget and scoring protocol. See the
-[validation report](qwen38-multimodal-validation.md) for current evidence.
+[GPQA Diamond](https://github.com/idavidrein/gpqa) completed all **198 questions: 96/198 (48.48%)**, thinking enabled with checkpoint
+xhigh effort and the current **8192-token prompt+output capacity**. Per-question
+output budgets are 5351–8054 tokens. There are 98 length-limited responses and
+97 unfinished thinking spans; unfinished thinking has no final answer and scores
+zero. This score is not a 64K-output evaluation or a qualification of general
+model accuracy.
+
+[BLINK](https://huggingface.co/datasets/BLINK-Benchmark/BLINK)
+Multi-view_Reasoning validation scores **57/133 (42.86%)**, greedy,
+no thinking and `max_tokens=32`, with identical native CPU/CUDA preprocessing predictions.
+It is one complete subtask, not the overall BLINK score. The matched vLLM
+whole-model reference remains in progress. The
+[validation report](qwen38-multimodal-validation.md#whole-model-accuracy-and-community-references)
+records exact settings, completed-run identities and separately labeled community
+references; published scores with different budgets are not substituted for
+measured results.
 
 - Quantizer contract suites: `qwen38_fp8_quant_contract`,
   `qwen38_nvfp4_quant_contract` (`apxinf-cuda-new`).
