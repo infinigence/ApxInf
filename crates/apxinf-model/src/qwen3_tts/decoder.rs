@@ -162,8 +162,9 @@ pub(crate) fn residual_add_norm_into(
 
 /// Device I32 `[1]` -> host value.
 pub(crate) fn id_to_host(ctx: &Context, tensor: &Tensor) -> Result<i32> {
-    ctx.synchronize()
-        .map_err(|e| Error::Other(format!("sync: {e}")))?;
+    let _ = ctx;
+    apxinf_cuda_new::transfers::synchronize_device()
+        .map_err(|e| Error::Other(format!("id read sync: {e}")))?;
     let buffer = CudaBuffer::from_tensor(tensor).map_err(Error::Cuda)?;
     let mut bytes = [0u8; 4];
     buffer

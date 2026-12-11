@@ -222,7 +222,7 @@ fn channel_scale(ctx: &Context, input: &Tensor, gamma: &Tensor, out: &Tensor) ->
 }
 
 fn snake(ctx: &Context, input: &Tensor, alpha: &Tensor, beta: &Tensor, out: &Tensor) -> Result<()> {
-    ops::snake_beta(ctx, input, alpha, beta, out)
+    ops::codec_snake_beta(ctx, input, alpha, beta, out)
         .map_err(|error| Error::Other(format!("code2wav snake beta: {error}")))
 }
 
