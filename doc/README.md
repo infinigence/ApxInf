@@ -79,6 +79,10 @@ ignored `devlocal/<feat-name>/` according to [AGENTS.md](../AGENTS.md).
   sections at the end. Those sections explain design history; their old
   Session/Network names and proposed APIs are not a template for new code.
 
+## Planned model integrations
+
+- [Alpamayo 2 Edge for Robotics](alpamayo2-edge-robotics.md) — planned Thor BF16 indoor waypoint port; not supported yet.
+
 ## Model operation
 
 - [LLM/VLM HTTP serving](../crates/apxinf-serving/README.md) — optional OpenAI/Anthropic APIs, image input, streaming, tool calls and serial worker contracts
