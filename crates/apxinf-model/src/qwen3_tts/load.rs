@@ -46,7 +46,7 @@ impl TtsTrait for CudaQwen3Tts {
         let trailing_text = vec![bf16::ZERO; TXT_HIDDEN];
 
         let mut position = seed_len;
-        let prefill_tensor = self.codec.ctx().allocate_output(Shape::new(vec![1, seed_len, TXT_HIDDEN]), DType::BF16)?;
+        let prefill_tensor = self.codec.ctx().allocate_output(Shape::new(vec![seed_len, TXT_HIDDEN]), DType::BF16)?;
         let prefill_bytes: &[u8] = unsafe {
             std::slice::from_raw_parts(prefill_embeds.as_ptr() as *const u8, prefill_embeds.len() * 2)
         };
@@ -54,8 +54,10 @@ impl TtsTrait for CudaQwen3Tts {
             .map_err(Error::Cuda)?
             .copy_from_host_on(prefill_bytes, self.codec.ctx().stream())
             .map_err(Error::Cuda)?;
+        apxinf_cuda_new::transfers::synchronize_device().map_err(Error::Cuda)?;
         let mut first_code = self.model.prefill(&prefill_tensor, None)?;
-        let mut frames: Vec<Vec<i32>> = Vec::new();
+        let mut flat_codes: Vec<i32> = Vec::new();
+        let mut n_frames: usize = 0;
         let mut complete = false;
 
         for _ in 0..max_frames {
@@ -64,13 +66,12 @@ impl TtsTrait for CudaQwen3Tts {
                 break;
             }
             let codes = self.model.predictor_step(&trailing_text, first_code)?;
-            frames.push(codes);
+            flat_codes.push(first_code);
+            flat_codes.extend_from_slice(&codes);
+            n_frames += 1;
             first_code = self.model.decode_step(&trailing_text, position)?;
             position += 1;
         }
-
-        let flat_codes: Vec<i32> = frames.iter().flat_map(|f| f.iter().copied()).collect();
-        let n_frames = frames.len();
         let samples = if n_frames == 0 {
             Vec::new()
         } else {

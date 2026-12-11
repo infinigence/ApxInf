@@ -35,9 +35,14 @@ class Qwen3TtsBasePolicy:
         device: str = "cuda:0",
         **kwargs: Any,
     ) -> "Qwen3TtsBasePolicy":
-        import apxinf._native as _native
+        from apxinf_py import SpeechRunner
 
-        runner = _native.load_model(str(model_dir), device=device, model_name="cuda_qwen3_tts", **kwargs)
+        runner = SpeechRunner.from_pretrained(
+            str(model_dir),
+            device=device,
+            model_name="cuda_qwen3_tts",
+            **kwargs,
+        )
         return cls(runner, metadata={"model_dir": str(model_dir), "device": device})
 
     def synthesize(
