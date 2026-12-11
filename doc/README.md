@@ -38,6 +38,10 @@ Qwen3.8-27B-NVFP4 is a text LLM behind `LlmTrait` with the same
 `weights`/`model`/`model_runner` owners as single files.
 [CLI inference, benchmarking and limits](qwen38-nvfp4.md) cover Jetson Thor.
 
+MiniCPM5-2B BF16 on CUDA is a text LLM behind `LlmTrait` in
+`cuda_minicpm5/` (eager prefill, decode CUDA Graph). Load with
+`--model-name minicpm5 --device cuda`. [Family README](../crates/apxinf-model/src/cuda_minicpm5/README.md).
+
 GPT-SoVITS V5 is a TTS model behind `TtsTrait`, the single contract shared by
 every TTS family (Qwen3-TTS uses it too), with its phone/BERT/reference inputs
 carried in a typed extension. Its

@@ -90,8 +90,13 @@ when the architecture requires them.
 The native [Qwen3](../crates/apxinf-model/src/metal_qwen3/README.md) and
 [MiniCPM5](../crates/apxinf-model/src/metal_minicpm5/README.md) MLX families use their
 own `config`, `weights` and `model` modules, plus family-specific math/state
-files. They demonstrate family ownership and explicit state, not a license to import another family's
-model or to generalize its accepted hardware/geometry.
+files. The CUDA MiniCPM5 port is a separate
+[`cuda_minicpm5/`](../crates/apxinf-model/src/cuda_minicpm5/README.md) directory
+with the same ownership split (`config` / `weights` / `model`, plus `prefill`
+and `decode_graph`). Select it with `--model-name minicpm5 --device cuda`;
+do not load it as Llama. These families demonstrate ownership and explicit
+state, not a license to import another family's model or to generalize its
+accepted hardware/geometry.
 
 ### VLA
 
@@ -306,7 +311,8 @@ Complete these steps in the new family's own code and the existing registries:
    metadata; test both explicit selection and the supported detection path.
    For Metal, the current `mlx` feature registers `metal_qwen3`,
    `metal_minicpm5`, `metal_clef` and `metal_d3`; `AutoModel` resolves the
-   Metal prefix. MiniCPM5 must be explicitly named because its official
+   Metal prefix. For CUDA, `cuda_minicpm5` also registers as `minicpm5` and
+   `minicpm5-cuda`. MiniCPM5 must be explicitly named because its official
    checkpoint identifies as `llama`; a `d3-code-readout-v1` package detects as
    `d3` and resolves to `metal_d3` on Metal (its CUDA-only intercept is gated
    to non-Metal devices).

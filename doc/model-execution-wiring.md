@@ -44,6 +44,14 @@ readback, dynamic allocation and synchronization between segments are not a
 completed port. An eager path remains useful for parity and explicit fallback;
 it does not satisfy this capture gate by itself.
 
+Native MiniCPM5 CUDA (`cuda_minicpm5/`) captures one decode Graph from the
+token id through last-row logits, with stable KV, padded GEMM rows and
+split-KV attention workspace allocated before capture. Prefill is eager: fused
+RoPE writes head-major K/V, then FA2 (`sm_87`) or CUTLASS FMHA d128 (`sm_110`,
+`Tq=Tk`) reads that cache with no host round trip. `APXINF_NO_GRAPH=1` replays
+the same decode kernels without capture; it does not replace the Graph gate.
+See the [family README](../crates/apxinf-model/src/cuda_minicpm5/README.md).
+
 For Apple Silicon MLX ports, use the separate [prepared compiled execution
 contract](mlx-backend.md#prepared-compiled-execution). Compiled functions are
 not CUDA Graphs: report their actual scope and mode, retain device-resident
@@ -58,6 +66,8 @@ MiniCPM5 BF16 whole decode steps plus packed residual/norm, and MiniCPM5 DSpark
 compiled draft chains plus target verification. Their exact profiles and
 selection rules are in the [MLX table](mlx-backend.md#implemented-text-selections).
 The public variants are construction choices, not a new universal runtime class.
+CUDA MiniCPM5 is a separate native family: its Graph scope is decode-only, as
+above, and is not MLX compile evidence.
 
 These are new-port acceptance requirements, not a statement that every existing
 family has migrated. Record a missing device/capture path as a blocker. Once

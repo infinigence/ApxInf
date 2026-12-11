@@ -32,6 +32,8 @@ There is no Python `AutoModel` binding or Python PI0.5 network class.
 | `gr00t/` | Existing `vla_runtime.rs`, shared `executor.rs`, precision runtime/executor and weight files, plus a private `backbone/` |
 | `hip_gr00t/` | GR00T N1.7 written directly against HIP: `model/` (`HipGr00tModel<B>`, `ModelVariant`, public stage methods, `blocks/`), `model_runner/` (validation, plan cache, embodiment selection, `prepare.rs` lifecycle), `weights/` (host tree, BF16 device tree, `EmbodimentSource`); registered as `Gr00tN1d7-hip`; [HIP port notes](hip-gr00t.md) |
 | `llama/` | `GeneralLlama` in `general.rs`, family weights and decode graph; legacy `LlamaModel` remains in `model.rs` |
+| `cuda_minicpm5/` | Native MiniCPM5-2B BF16 on cuda-new: `config.rs` / `weights.rs` / `model.rs`, eager `prefill.rs`, fixed-profile `decode_graph.rs`. Registered as `minicpm5`, `cuda_minicpm5`, `minicpm5-cuda`. [Family README](../crates/apxinf-model/src/cuda_minicpm5/README.md) |
+| `metal_minicpm5/` | MiniCPM5 on MLX; not imported by the CUDA port. [Family README](../crates/apxinf-model/src/metal_minicpm5/README.md) |
 | `qwen_drive/` | Planning VLA: `load.rs`, `model/mod.rs`, one `model/blocks/bf16.rs`, `model_runner/` execution state/local GDN graphs, and `weights/`; [scope and current limits](qwen-drive-benchmark.md) |
 | `qwen3vl/` | `GeneralQwen3VL` in `general.rs`, text/vision weights, vision computation and family-specific multimodal/decode state |
 
