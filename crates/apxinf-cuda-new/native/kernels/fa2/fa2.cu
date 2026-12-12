@@ -257,6 +257,38 @@ int fa2_bf16_causal(
       query_heads, kv_heads, head_dim, softmax_scale, stream);
 }
 
+int fa2_bf16_causal_head_major(
+    const void* q, const void* k_cache, const void* v_cache, void* output,
+    void* softmax_lse, int batch, int query_tokens, int key_tokens,
+    int key_capacity, int query_heads, int kv_heads, int head_dim,
+    float softmax_scale, cudaStream_t stream) {
+  if (q == nullptr || k_cache == nullptr || v_cache == nullptr ||
+      output == nullptr || softmax_lse == nullptr || batch <= 0 ||
+      query_tokens <= 0 || key_tokens < query_tokens ||
+      key_capacity < key_tokens || query_heads <= 0 || kv_heads <= 0 ||
+      head_dim <= 0 || head_dim > 256 || query_heads % kv_heads != 0) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  FLASH_NAMESPACE::Flash_fwd_params params;
+  fill_params(params, true, q, k_cache, v_cache, output, softmax_lse, batch,
+              query_tokens, key_tokens, query_heads, kv_heads, head_dim,
+              softmax_scale);
+  params.k_row_stride = head_dim;
+  params.v_row_stride = head_dim;
+  params.k_head_stride = static_cast<int64_t>(key_capacity) * head_dim;
+  params.v_head_stride = static_cast<int64_t>(key_capacity) * head_dim;
+  params.k_batch_stride = static_cast<int64_t>(kv_heads) * params.k_head_stride;
+  params.v_batch_stride = params.k_batch_stride;
+  params.is_causal = true;
+  params.window_size_right = 0;
+  if (head_dim <= 128) {
+    FLASH_NAMESPACE::run_mha_fwd_<cutlass::bfloat16_t, 128, true>(params, stream);
+  } else {
+    FLASH_NAMESPACE::run_mha_fwd_<cutlass::bfloat16_t, 256, true>(params, stream);
+  }
+  return static_cast<int>(cudaSuccess);
+}
+
 int fa2_bf16_splitkv(
     const void* q, const void* k, const void* v, void* output,
     void* softmax_lse, void* softmax_lse_accum, void* o_accum, int batch,

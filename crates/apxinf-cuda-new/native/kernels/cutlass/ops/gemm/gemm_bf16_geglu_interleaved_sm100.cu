@@ -34,6 +34,9 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
 #include <type_traits>
 
 #include <cute/tensor.hpp>
@@ -272,6 +275,76 @@ __device__ __forceinline__ float quack_swiglu(float gate, float up) {
   const float t = ex2_approx(gate * -1.4426950216293334961f);
   const float s = rcp_approx(t + 1.0f);
   return up * (gate * s);
+}
+
+// Numerically identical to `swiglu_bf16_kernel<false>`, the two-step path a
+// caller that projects gate/up to BF16 and then runs `silu_mul_rows_into`
+// already takes. There the projection's store rounds gate and up to BF16,
+// SiLU is evaluated in FP32 from those rounded values with the correctly
+// rounded libdevice `expf` and a true IEEE divide, and only the product is
+// rounded at the store. A fused epilogue that keeps gate/up in FP32 and uses
+// `ex2.approx`/`rcp.approx` is a *different* (single-rounding) pipeline: it
+// changes the model output enough to flip greedy tokens at long context, so
+// any dispatch that swaps one path for the other has to reproduce these three
+// rounding boundaries exactly.
+__device__ __forceinline__ float silu_bf16_scalar(float g) {
+  return g / (1.0f + expf(-g));
+}
+
+// Evaluating `silu_bf16_scalar` per output element costs about 70 cycles, which
+// at 2048 rows is +0.23 ms per layer -- more than the fusion saves, and it
+// turned a 1.43x win into a 0.96x loss. But its input is a BF16 value, so there
+// are only 65536 of them: evaluate each once with the same `expf` and the table
+// is exact by construction rather than by approximation. The fill is one kernel
+// and one synchronize per process; in exchange the epilogue drops to a gather,
+// a multiply and the store rounding, which buys back the whole epilogue cost.
+constexpr int kSiluBf16LutSize = 1 << 16;
+__device__ float kSiluBf16Lut[kSiluBf16LutSize];
+
+__device__ __forceinline__ unsigned short bf16_bits(__nv_bfloat16 value) {
+  return *reinterpret_cast<const unsigned short*>(&value);
+}
+
+__device__ __forceinline__ float silu_bf16_table(float gate) {
+  const __nv_bfloat16 rounded = __float2bfloat16(gate);
+  // Read-only after the one-time fill; `__ldg` keeps it in the read-only cache.
+  return __ldg(&kSiluBf16Lut[bf16_bits(rounded)]);
+}
+
+__global__ void fill_silu_bf16_lut_kernel() {
+  const int index = blockIdx.x * blockDim.x + threadIdx.x;
+  if (index >= kSiluBf16LutSize) return;
+  const unsigned short bits = static_cast<unsigned short>(index);
+  const __nv_bfloat16 value = *reinterpret_cast<const __nv_bfloat16*>(&bits);
+  kSiluBf16Lut[index] = silu_bf16_scalar(__bfloat162float(value));
+}
+
+// Fills the table and waits for it, once per process. The launch stream is
+// synchronized rather than merely ordered so a later launch on a different
+// stream cannot observe a partially written table.
+cudaError_t ensure_silu_bf16_lut(cudaStream_t stream) {
+  constexpr int kThreads = 256;
+  constexpr int kBlocks = kSiluBf16LutSize / kThreads;
+  fill_silu_bf16_lut_kernel<<<kBlocks, kThreads, 0, stream>>>();
+  if (const cudaError_t status = cudaGetLastError(); status != cudaSuccess) {
+    return status;
+  }
+  // A stream synchronize is illegal while the stream is being captured, and it
+  // is also unnecessary there: the fill is ordered ahead of every reader in the
+  // same capture. Outside a capture the sync is what lets a later launch on a
+  // different stream read a complete table.
+  cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+  if (const cudaError_t status = cudaStreamIsCapturing(stream, &capture);
+      status != cudaSuccess) {
+    return status;
+  }
+  if (capture != cudaStreamCaptureStatusNone) return cudaSuccess;
+  return cudaStreamSynchronize(stream);
+}
+
+__device__ __forceinline__ float baseline_swiglu(float gate, float up) {
+  const float u = __bfloat162float(__float2bfloat16(up));
+  return silu_bf16_table(gate) * u;
 }
 
 // CUTLASS's bfloat16_t(float) converter compiles to F2F plus a software
@@ -696,6 +769,47 @@ static_assert(SwigluContract::valid_m(3387));
 static_assert(!SwigluContract::valid_m(3386));
 static_assert(!SwigluContract::valid_m(3388));
 
+// MiniCPM5-2B SwiGLU: hidden 2048, intermediate 6144. Same physical
+// `[K, 2I]` `[gate256, up256]` weight contract as `SwigluContract`, but the
+// epilogue reproduces `swiglu_bf16_kernel<false>` instead of the AOT kernel,
+// because the MiniCPM5 prefill dispatch switches between this fused operator
+// and the two-step `gate_up` projection + `silu_mul_rows_into` at a fixed M
+// threshold. Those two paths must produce the same tokens, so this epilogue
+// keeps the two-step path's BF16 boundaries (see `baseline_swiglu`); the
+// single store rounding `SwigluContract` uses is a different pipeline.
+//
+// Tile-aligned M only. Every MiniCPM5 prefill length is a multiple of the
+// 256-row tile, so the epilogue never takes its predicated tail and the caller
+// never needs a padded staging buffer -- which matters here, because that
+// buffer costs a full M x I device-to-device copy per layer (805 MB per layer
+// at 64K, ~124 ms over 42 layers).
+struct SwigluMiniCpm5Contract {
+  static constexpr int kI = 6144;
+  static constexpr int kFullI = 2 * kI;
+  static constexpr int kDepth = 2048;
+  static_assert(kI % kPairColumns == 0, "interleave must divide I");
+  static constexpr int kTileM = APXINF_DUAL_GEGLU_SWIGLU_TILE_M;
+  static constexpr int kStages = APXINF_DUAL_GEGLU_SWIGLU_STAGE_COUNT;
+  static constexpr bool kHoistFullTilePredicate = true;
+  static constexpr bool valid_m(int m) { return m > 0 && m % kTileM == 0; }
+  // Both operands arrive as FP32 accumulators; `baseline_swiglu` rounds each
+  // of them to BF16 before the nonlinearity, exactly as the two-step path's
+  // BF16 projection store does.
+  using ElementRendezvous = float;
+  CUTLASS_DEVICE static ElementRendezvous widen(float accumulator, float) {
+    return accumulator;
+  }
+  CUTLASS_DEVICE static ElementOutput combine(ElementRendezvous gate,
+                                              ElementRendezvous up) {
+    return swiglu_store(baseline_swiglu(gate, up));
+  }
+};
+
+static_assert(SwigluMiniCpm5Contract::valid_m(2048));
+static_assert(SwigluMiniCpm5Contract::valid_m(65536));
+static_assert(!SwigluMiniCpm5Contract::valid_m(3387));
+static_assert(!SwigluMiniCpm5Contract::valid_m(0));
+
 template <class TileShape, class ClusterShape, class Contract = GegluContract>
 struct WidePairGemm {
   using LayoutA = cutlass::layout::RowMajor;
@@ -1101,6 +1215,75 @@ struct WidePairGemm {
   using Device = cutlass::gemm::device::GemmUniversalAdapter<Kernel>;
 };
 
+// --- Tile-scheduler rasterization ------------------------------------------
+//
+// `GemmUniversal` defaults to `PersistentTileSchedulerSm100` with
+// `RasterOrderOptions::Heuristic` and `max_swizzle_size = 0`. The heuristic
+// picks `AlongN` as soon as `tiles_m > tiles_n`; here
+// `tiles_n = kFullI / 512 = 24`, so that happens between M=4096 and M=8192.
+// With no swizzle `AlongN` walks N fastest, every M tile streams the whole
+// 50 MB weight, and the fused kernel collapses from 144 to 50 TFLOPS
+// (`reports/p4_mlp_ab.md` §0.5).
+//
+// Under `AlongM` the swizzle groups S consecutive N tiles per M row, so the
+// weight band the group streams (S * 512 * K * 2 bytes, 2 MB per column tile)
+// stays resident across the M rows that follow it.
+//
+// Changing the raster only reorders which CTA computes which tile; no tile
+// changes its K accumulation order, so the result is bit-identical.
+enum class RasterChoice { Heuristic, AlongM, AlongN };
+
+struct RasterPolicy {
+  RasterChoice choice = RasterChoice::Heuristic;
+  int max_swizzle_size = 0;
+};
+
+// Production rule, from the 2026-12-08 Thor sweep over the six prefill
+// shapes (`devlocal/minicpm5-thor-prefill/reports/pb_raster.md`). `AlongM`
+// with a group at every length: the unswizzled heuristic is best only at
+// <=4K, and the measured optimum narrows from S=8 at 8K to S=4 at 16K and
+// S=2 at 32K/64K as the activation stream grows.
+inline RasterPolicy production_raster_policy(int m, int full_n) {
+  (void)full_n;
+  const int tiles_m = m / 256;
+  RasterPolicy policy;
+  policy.choice = RasterChoice::AlongM;
+  if (tiles_m <= 16) {
+    policy.max_swizzle_size = 0;  // unswizzled AlongM (the old heuristic)
+  } else if (tiles_m <= 32) {
+    policy.max_swizzle_size = 8;
+  } else if (tiles_m <= 64) {
+    policy.max_swizzle_size = 4;
+  } else {
+    policy.max_swizzle_size = 2;
+  }
+  return policy;
+}
+
+// Measurement knob, parsed per launch (a host-side `getenv`, no stream
+// interaction, so one process can sweep). Values:
+//   auto | m | n | m:<swizzle> | n:<swizzle>
+inline RasterPolicy raster_policy_for(int m, int full_n) {
+  RasterPolicy policy = production_raster_policy(m, full_n);
+  char const* value = std::getenv("APXINF_DUAL_GEGLU_SCHED");
+  if (value == nullptr || *value == '\0' || std::strcmp(value, "auto") == 0) {
+    return policy;
+  }
+  policy.choice = (*value == 'n') ? RasterChoice::AlongN : RasterChoice::AlongM;
+  policy.max_swizzle_size = 1;
+  if (char const* colon = std::strchr(value, ':')) {
+    int parsed = std::atoi(colon + 1);
+    policy.max_swizzle_size = parsed > 1 ? parsed : 1;
+  }
+  // The swizzle group must divide the cluster count along the major axis or
+  // the last group would alias tiles. Fall back to no grouping.
+  int tiles = policy.choice == RasterChoice::AlongM ? m / 256 : full_n / 512;
+  if (policy.max_swizzle_size > 1 && tiles % policy.max_swizzle_size != 0) {
+    policy.max_swizzle_size = 1;
+  }
+  return policy;
+}
+
 // One launch body for both contracts. Every operand pointer is captured by
 // `initialize`, so the adapter is constructed per call rather than cached.
 template <class Contract, class ClusterShape>
@@ -1129,9 +1312,20 @@ int launch_wide_pair(
   cudaError_t cuda_status = cudaDeviceGetAttribute(
       &hardware.sm_count, cudaDevAttrMultiProcessorCount, 0);
   if (cuda_status != cudaSuccess) return -8;
+  typename Kernel::TileSchedulerArguments scheduler{};
+  {
+    RasterPolicy policy = raster_policy_for(m, full_n);
+    using OrderOptions = typename Kernel::TileScheduler::RasterOrderOptions;
+    scheduler.max_swizzle_size = policy.max_swizzle_size;
+    scheduler.raster_order = policy.choice == RasterChoice::AlongM
+                                 ? OrderOptions::AlongM
+                                 : policy.choice == RasterChoice::AlongN
+                                       ? OrderOptions::AlongN
+                                       : OrderOptions::Heuristic;
+  }
   typename Kernel::Arguments arguments{
       cutlass::gemm::GemmUniversalMode::kGemm,
-      {m, full_n, k, 1}, mainloop, epilogue, hardware, {}};
+      {m, full_n, k, 1}, mainloop, epilogue, hardware, scheduler};
   Device operation;
   if (operation.can_implement(arguments) != cutlass::Status::kSuccess) return -1;
   if (operation.get_workspace_size(arguments) != 0) return -4;
@@ -1170,16 +1364,37 @@ int production_dual_swiglu_bf16(
     const void* activation, const void* interleaved_weight, void* output,
     int m, int n, int k, int full_n, cudaStream_t stream) {
   if (activation == nullptr || interleaved_weight == nullptr || output == nullptr ||
-      stream == nullptr || !SwigluContract::valid_m(m) ||
-      n != SwigluContract::kI || k != SwigluContract::kDepth ||
-      full_n != SwigluContract::kFullI || full_n != 2 * n ||
+      stream == nullptr ||
       (reinterpret_cast<uintptr_t>(activation) & 0xf) != 0 ||
       (reinterpret_cast<uintptr_t>(interleaved_weight) & 0xf) != 0 ||
       (reinterpret_cast<uintptr_t>(output) & 0xf) != 0) {
     return -6;
   }
-  return launch_wide_pair<SwigluContract, Shape<_2, _1, _1>>(
-      activation, interleaved_weight, output, m, n, k, full_n, stream);
+  // Two exact-shape contracts now share this entry; each owns its own shape
+  // check, so a mismatched shape is still a contract error and not a fallback.
+  if (full_n != 2 * n) return -6;
+  if (n == SwigluContract::kI && k == SwigluContract::kDepth &&
+      full_n == SwigluContract::kFullI && SwigluContract::valid_m(m)) {
+    return launch_wide_pair<SwigluContract, Shape<_2, _1, _1>>(
+        activation, interleaved_weight, output, m, n, k, full_n, stream);
+  }
+  if (n == SwigluMiniCpm5Contract::kI && k == SwigluMiniCpm5Contract::kDepth &&
+      full_n == SwigluMiniCpm5Contract::kFullI &&
+      SwigluMiniCpm5Contract::valid_m(m)) {
+    // This epilogue reads `kSiluBf16Lut`. Fill it before the first launch; the
+    // stored status makes a failed fill fail every later launch rather than
+    // read an uninitialized table. `SwigluContract` above does not touch the
+    // table, so the qwen shapes never pay for it.
+    static std::once_flag lut_once;
+    static cudaError_t lut_status = cudaSuccess;
+    std::call_once(lut_once, [stream] {
+      lut_status = ensure_silu_bf16_lut(stream);
+    });
+    if (lut_status != cudaSuccess) return -7;
+    return launch_wide_pair<SwigluMiniCpm5Contract, Shape<_2, _1, _1>>(
+        activation, interleaved_weight, output, m, n, k, full_n, stream);
+  }
+  return -6;
 }
 
 }  // namespace apxinf::cuda_new::cutlass_ops::bf16_dual_geglu_detail

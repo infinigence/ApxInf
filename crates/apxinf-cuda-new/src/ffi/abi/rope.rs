@@ -8,6 +8,7 @@ pub(crate) const SPEC_VERSION: u32 = 6;
 
 pub(crate) const SEMANTIC_SPLIT_QKV_MROPE_CACHE: u32 = 6;
 pub(crate) const SEMANTIC_APPLY: u32 = 7;
+pub(crate) const SEMANTIC_SPLIT_QKV_ROPE_HEAD_MAJOR_CACHE: u32 = 8;
 
 pub(crate) const LAYOUT_PACKED_QKV: u32 = 0;
 pub(crate) const LAYOUT_SEPARATE_QKV: u32 = 1;

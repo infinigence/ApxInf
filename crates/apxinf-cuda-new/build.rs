@@ -540,6 +540,7 @@ fn main() {
                     "fmha_d256_causal_sm110.cu",
                     "fmha_d256_split_batch_sm110.cu",
                     "fmha_strided_groups_sm110.cu",
+                    "fmha_d128_causal_sm110.cu",
                 ]
                 .map(|source| attention.join(source)),
             );
@@ -847,6 +848,11 @@ fn main() {
                 "-DAPXINF_CORR_RING2=1",
                 "-DAPXINF_LOAD_SHAPE_PER_MODE=1",
             ];
+            if file_name == Some("fmha_d128_causal_sm110.cu") {
+                // MiniCPM5 head-major prefill FMHA: asm `ex2.approx.ftz`
+                // instead of the guarded `exp2f`; equal in the normal range.
+                command.args(["-DAPXINF_EX2_APPROX=1", "-DAPXINF_EX2_FTZ=1"]);
+            }
             if file_name == Some("fmha_d256_causal_sm110.cu") {
                 command.args(D256_COMMON).args([
                     "-DAPXINF_EX2_EMU_FREQ=14",

@@ -40,6 +40,15 @@ apxinf_status_t apxinf_decode_attention(
     int64_t workspace_bytes, int64_t key_tokens, float scale,
     apxinf_cuda_stream_t stream);
 
+// Direct causal BF16 FA2 prefill over head-major `[1, kv_heads, key_capacity,
+// head_dim]` caches without gathering K/V into token-major scratch.
+apxinf_status_t apxinf_prefill_head_major_attention(
+    apxinf_runtime_t runtime, const void* query, const void* key_cache,
+    const void* value_cache, void* output, void* softmax_lse,
+    int64_t lse_bytes, int64_t query_tokens, int64_t key_tokens,
+    int64_t key_capacity, int64_t query_heads, int64_t kv_heads,
+    int64_t head_dim, float scale, apxinf_cuda_stream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

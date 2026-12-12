@@ -392,15 +392,23 @@ bool supports_cutlass_bf16_geglu(const Spec& spec) {
 }
 
 bool supports_cutlass_bf16_swiglu_sm110(const Spec& spec) {
-  return spec.m == 3387 && spec.n == 18432 && spec.k == 2560 &&
-         spec.a_dtype == APXINF_DTYPE_BF16 &&
-         spec.b_dtype == APXINF_DTYPE_BF16 &&
-         spec.output_dtype == APXINF_DTYPE_BF16 &&
-         spec.accumulation_dtype == APXINF_DTYPE_F32 &&
-         spec.alpha_is_unit != 0 && spec.output_scale_is_unit != 0 &&
-         spec.quantization == APXINF_GEMM_QUANT_NONE &&
-         spec.semantic == APXINF_GEMM_SEMANTIC_GEMM_SWIGLU &&
-         spec.b_layout == APXINF_GEMM_LAYOUT_GATE_UP_INTERLEAVED_256;
+  const bool common =
+      spec.a_dtype == APXINF_DTYPE_BF16 &&
+      spec.b_dtype == APXINF_DTYPE_BF16 &&
+      spec.output_dtype == APXINF_DTYPE_BF16 &&
+      spec.accumulation_dtype == APXINF_DTYPE_F32 &&
+      spec.alpha_is_unit != 0 && spec.output_scale_is_unit != 0 &&
+      spec.quantization == APXINF_GEMM_QUANT_NONE &&
+      spec.semantic == APXINF_GEMM_SEMANTIC_GEMM_SWIGLU &&
+      spec.b_layout == APXINF_GEMM_LAYOUT_GATE_UP_INTERLEAVED_256;
+  // Qwen-drive: hidden 2560, intermediate 9216, M pinned at 3387 so the
+  // epilogue's predicated tail is the only way to write it.
+  const bool qwen_drive = spec.m == 3387 && spec.n == 18432 && spec.k == 2560;
+  // MiniCPM5-2B: hidden 2048, intermediate 6144. Tile-aligned M only, which is
+  // what lets the epilogue write in place and skip the staging copy.
+  const bool minicpm5 = spec.m > 0 && spec.m % kCutlassBf16SwiGluTileM == 0 &&
+                        spec.n == 12288 && spec.k == 2048;
+  return common && (qwen_drive || minicpm5);
 }
 
 void cutlass_configurations(const Spec&,

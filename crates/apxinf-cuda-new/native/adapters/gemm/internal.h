@@ -221,6 +221,12 @@ void prepare_cutlass_fp8_gemm(Execution& execution);
 void prepare_cutlass_w8a8(Execution& execution);
 void prepare_cutlass_geglu(Execution& execution);
 void prepare_cutlass_geglu_sm89(Execution& execution);
+// M tile shared by the BF16 SwiGLU dual-GEMM contracts
+// (gemm_bf16_geglu_interleaved_sm100.cu :: SwigluContract::kTileM and
+// ::SwigluMiniCpm5Contract::kTileM). A problem whose M is a multiple of it is
+// written in place by the epilogue, so it needs neither a padded staging
+// buffer nor the device-to-device copy that follows one.
+inline constexpr int64_t kCutlassBf16SwiGluTileM = 256;
 void prepare_cutlass_bf16_swiglu(Execution& execution);
 size_t cutlass_fp8_resource_requirements(const Spec& spec);
 size_t cutlass_w8a8_resource_requirements(const Spec& spec);
