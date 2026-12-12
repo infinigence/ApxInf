@@ -2,7 +2,7 @@
 pub use crate::ane_tiles::{AneTileHandoff, AneTileMerge};
 pub use crate::causal_conv::CausalDepthwiseConv;
 pub use crate::gate_swiglu::F16GateSwiglu;
-pub use crate::gated_delta::{GatedDeltaLayout, GatedDeltaRecurrence};
+pub use crate::gated_delta::{GatedDeltaLayout, GatedDeltaRecurrence, GatedDeltaRowStates};
 pub use crate::gdn_decode::GdnDecodeStep;
 pub use crate::half_split_rope::HalfSplitRope;
 pub use crate::hyper_read::{FusedHyperRead, HyperReadWeights};

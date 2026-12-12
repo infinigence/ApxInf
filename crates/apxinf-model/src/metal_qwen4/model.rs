@@ -22,7 +22,7 @@ use super::weights::{
 };
 use apxinf_core::{Error, Result};
 use apxinf_mlx::fusions::{
-    CausalDepthwiseConv, GatedDeltaLayout, GatedDeltaRecurrence, HalfSplitRope,
+    CausalDepthwiseConv, GatedDeltaLayout, GatedDeltaRecurrence, GatedDeltaRowStates, HalfSplitRope,
 };
 use apxinf_mlx::{
     Array, CertifiedLmHead, Compiled, FusedHyperRead, FusedMoeDecode, FusedQsaDecode,
@@ -357,6 +357,30 @@ pub struct Qwen4Model {
     last_reused_prompt_tokens: usize,
     /// Set when a step failed; the session refuses further work.
     invalid: Option<String>,
+    /// Optional sorted layer indices whose attention-entry `mixed` (`[1, L, H]`)
+    /// vectors are captured for speculative draft conditioning (e.g. DFlash2).
+    /// Empty on the default path (zero overhead, zero allocations).
+    tap_layers: Vec<usize>,
+    /// Optional trailing-token cap on accumulated prefill taps (e.g. `Some(2048)`
+    /// for a sliding-window draft so long prefills stay bounded in memory).
+    tap_max_tail: Option<usize>,
+    /// Captured `[1, chunk_tokens, tap_layers.len() * hidden_size]` BF16 tensors
+    /// from the most recent forward/prefill calls since the last `take_captured_taps`.
+    captured_taps: Vec<Array>,
+    /// Lazily-initialized per-row GDN state capture kernel for speculative verify/rollback.
+    /// Never constructed on the default non-speculative path.
+    gdn_row_states: Option<GatedDeltaRowStates>,
+}
+
+/// Per-row recurrent and convolution state captured during one multi-row
+/// speculative verification call, enabling O(1) rollback to any kept prefix
+/// `keep_rows in 1..=L`.
+pub struct RowCapture {
+    position: usize,
+    /// `(layer_index, conv_input [1, keep + L, conv_dim], row_states [L, Hv, Dv, Dk])`.
+    gdn: Vec<(usize, Array, Array)>,
+    /// `(ple_conv_history [1, state_len + L, hc_hidden], n-gram history_ids)`.
+    ple: Option<(Array, Vec<i64>)>,
 }
 
 /// Reshape that names its call site on failure.
@@ -1218,6 +1242,103 @@ fn gated_delta(
     Ok((out, next_conv, next_recurrent))
 }
 
+/// Multi-row gated-delta step that also returns `(conv_input, row_states)` for
+/// O(1) speculative rollback to any prefix `1..=tokens`.
+#[allow(clippy::too_many_arguments)]
+fn gated_delta_with_states(
+    weights: &GatedDelta,
+    recurrence: &GatedDeltaRowStates,
+    depthwise: &CausalDepthwiseConv,
+    x: &Array,
+    tokens: usize,
+    conv_state: &Array,
+    recurrent: &Array,
+    config: &Config,
+) -> Result<(Array, Array, Array, Array, Array)> {
+    let t = &config.text;
+    let hk = t.linear_num_key_heads;
+    let hv = t.linear_num_value_heads;
+    let dk = t.linear_key_head_dim;
+    let dv = t.linear_value_head_dim;
+    let key_dim = config.key_dim();
+    let conv_dim = config.conv_dim();
+
+    let (qkv, z, b, a) = match &weights.input {
+        GdnInputProj::Bf16 { qkv, z, b, a, .. } => (
+            qkv.call(x)?,
+            reshape_at("gdn z", &z.call(x)?, &[1, tokens, hv, dv])?,
+            b.call(x)?,
+            a.call(x)?,
+        ),
+        GdnInputProj::QuantCat {
+            qkv_zba,
+            conv_dim: c_dim,
+            value_dim: v_dim,
+            num_v_heads: nvh,
+        } => {
+            let all = qkv_zba.call(x)?;
+            let s1 = *c_dim;
+            let s2 = s1 + *v_dim;
+            let s3 = s2 + *nvh;
+            (
+                all.slice_axis(2, 0, s1)?,
+                reshape_at("gdn z", &all.slice_axis(2, s1, s2)?, &[1, tokens, hv, dv])?,
+                all.slice_axis(2, s2, s3)?,
+                all.slice_axis(2, s3, s3 + *nvh)?,
+            )
+        }
+    };
+
+    let conv_input = Array::concat(&[conv_state, &qkv], 1)?;
+    let keep = t.linear_conv_kernel_dim - 1;
+    let next_conv = conv_input.slice_axis(1, tokens, tokens + keep)?;
+    let conv_full = depthwise.call(&conv_input.cast(MlxDType::BF16)?, &weights.conv.weight)?;
+    let conv_out = silu(&conv_full.slice_axis(1, keep, keep + tokens)?)?;
+
+    let q = reshape_at("gdn q", &conv_out.slice_axis(2, 0, key_dim)?, &[1, tokens, hk, dk])?;
+    let k = reshape_at(
+        "gdn k",
+        &conv_out.slice_axis(2, key_dim, 2 * key_dim)?,
+        &[1, tokens, hk, dk],
+    )?;
+    let v = reshape_at(
+        "gdn v",
+        &conv_out.slice_axis(2, 2 * key_dim, conv_dim)?,
+        &[1, tokens, hv, dv],
+    )?;
+
+    let norm_qk = |u: &Array| -> Result<Array> {
+        let sum = u.square()?.sum(&[-1], true)?;
+        Ok(u.mul(&sum.add(&scalar(&sum, 1e-6)?)?.rsqrt()?)?)
+    };
+    let q = norm_qk(&q)?
+        .mul(&scalar(&q, (dk as f64).powf(-0.5))?)?
+        .cast(MlxDType::BF16)?;
+    let k = norm_qk(&k)?.cast(MlxDType::BF16)?;
+    let v = v.cast(MlxDType::BF16)?;
+
+    let shifted = a.add(&weights.dt_bias)?;
+    let softplus = shifted.logaddexp(&scalar(&shifted, 0.0)?)?;
+    let g = weights
+        .a_log
+        .cast(MlxDType::F32)?
+        .exp()?
+        .neg()?
+        .mul(&softplus.cast(MlxDType::F32)?)?
+        .exp()?;
+    let beta = b.cast(MlxDType::BF16)?.sigmoid()?;
+
+    let (y, next_recurrent, row_states) = recurrence.call(&q, &k, &v, &g, &beta, recurrent)?;
+
+    let normed = y.fast_rms_norm(&weights.norm, t.rms_norm_eps)?;
+    let gated = normed
+        .cast(MlxDType::F32)?
+        .mul(&z.cast(MlxDType::F32)?.sigmoid()?)?
+        .cast(MlxDType::BF16)?;
+    let out = weights.out.call(&reshape_at("gdn out", &gated, &[1, tokens, hv * dv])?)?;
+    Ok((out, next_conv, next_recurrent, conv_input, row_states))
+}
+
 /// Router, top-k selection, routed experts and the gated shared expert.
 fn expert_block(
     block: &ExpertBlock,
@@ -1645,6 +1766,10 @@ impl Qwen4Model {
             max_prefix_checkpoints: DEFAULT_MAX_PREFIX_CHECKPOINTS,
             last_reused_prompt_tokens: 0,
             invalid: None,
+            tap_layers: Vec::new(),
+            tap_max_tail: None,
+            captured_taps: Vec::new(),
+            gdn_row_states: None,
         };
         model.reset_state();
         Ok(model)
@@ -1652,6 +1777,411 @@ impl Qwen4Model {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    pub(crate) fn embed_weight(&self) -> &Array {
+        &self.weights.embed
+    }
+
+    pub(crate) fn lm_head_call(&self, x: &Array) -> Result<Array> {
+        self.weights.lm_head.call(x)
+    }
+
+    /// Run a multi-row speculative verification pass (`1..=8` tokens),
+    /// returning `(greedy_predictions, taps, RowCapture)`.
+    ///
+    /// Captures per-row GDN & PLE states so `rollback_rows` can roll back to
+    /// any prefix `keep_rows in 1..=token_ids.len()` in O(1) without recomputing.
+    pub fn verify_rows_greedy_with_taps(
+        &mut self,
+        token_ids: &[u32],
+    ) -> Result<(Vec<u32>, Option<Array>, RowCapture)> {
+        if let Some(reason) = &self.invalid {
+            return Err(Error::Other(format!("session is poisoned: {reason}")));
+        }
+        let tokens = token_ids.len();
+        if tokens == 0 {
+            return Err(Error::Other("verify_rows needs at least one token".into()));
+        }
+        if self.gdn_row_states.is_none() {
+            self.gdn_row_states = Some(GatedDeltaRowStates::new(&self.stream)?);
+        }
+        let result = (|| -> Result<(Vec<u32>, Option<Array>, RowCapture)> {
+            let (all_mixed, taps, capture) = self.forward_rows_with_state(token_ids)?;
+            self.position += tokens;
+            self.cached_tokens.extend_from_slice(token_ids);
+            let logits = self.weights.lm_head.call(&all_mixed)?;
+            let preds_arr = logits.argmax(-1)?.cast(MlxDType::U32)?;
+            // Evaluate predictions, taps, and live state together in one submit.
+            let mut to_eval = Vec::with_capacity(self.state.len() * 2 + 4);
+            to_eval.push(preds_arr.clone());
+            if let Some(ref t) = taps {
+                to_eval.push(t.clone());
+            }
+            for s in &self.state {
+                match s {
+                    LayerState::GatedDelta { conv, recurrent } => {
+                        to_eval.push(conv.clone());
+                        to_eval.push(recurrent.clone());
+                    }
+                    LayerState::Attention {
+                        keys,
+                        values,
+                        index_keys,
+                        pooled,
+                        ..
+                    } => {
+                        to_eval.push(keys.clone());
+                        to_eval.push(values.clone());
+                        to_eval.push(index_keys.clone());
+                        if let Some(p) = pooled {
+                            to_eval.push(p.clone());
+                        }
+                    }
+                }
+            }
+            if let Some(ref ple) = self.ple_state {
+                to_eval.push(ple.conv.clone());
+            }
+            self.stream.eval(&to_eval)?;
+            let bytes = preds_arr.to_bytes_ready()?;
+            let preds = bytes
+                .chunks_exact(4)
+                .map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+                .collect::<Vec<_>>();
+            Ok((preds, taps, capture))
+        })();
+        match result {
+            Ok(v) => Ok(v),
+            Err(error) => {
+                self.invalid = Some(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    /// Roll back all four mutable state classes to the exact state after the
+    /// first `keep_rows` rows of the `verify_rows_greedy_with_taps` call that
+    /// produced `capture`.
+    pub fn rollback_rows(&mut self, capture: RowCapture, keep_rows: usize) -> Result<()> {
+        if let Some(reason) = &self.invalid {
+            return Err(Error::Other(format!("session is poisoned: {reason}")));
+        }
+        let rows = self.cached_tokens.len() - capture.position;
+        if keep_rows == 0 || keep_rows > rows {
+            return Err(Error::Other(format!(
+                "cannot keep {keep_rows} of {rows} verified rows"
+            )));
+        }
+        if keep_rows == rows {
+            // Full accept: live state is already exact; drop `capture` to free row_states.
+            drop(capture);
+            return Ok(());
+        }
+        let t = &self.config.text;
+        let keep = t.linear_conv_kernel_dim - 1;
+        let hv = t.linear_num_value_heads;
+        let dv = t.linear_value_head_dim;
+        let dk = t.linear_key_head_dim;
+        let position = capture.position + keep_rows;
+        let mut gdn = capture.gdn.iter();
+        let mut to_eval = Vec::with_capacity(self.state.len() * 2 + 2);
+        for (index, state) in self.state.iter_mut().enumerate() {
+            match state {
+                LayerState::GatedDelta { conv, recurrent } => {
+                    let (captured_index, conv_input, row_states) = gdn
+                        .next()
+                        .ok_or_else(|| Error::Other("row capture is missing a gated layer".into()))?;
+                    if *captured_index != index {
+                        return Err(Error::Other(format!(
+                            "row capture layer {captured_index} does not match layer {index}"
+                        )));
+                    }
+                    let c = conv_input.slice_axis(1, keep_rows, keep_rows + keep)?.contiguous()?;
+                    let r = reshape_at(
+                        "rollback recurrent",
+                        &row_states.slice_axis(0, keep_rows - 1, keep_rows)?,
+                        &[1, hv, dv, dk],
+                    )?
+                    .contiguous()?;
+                    to_eval.push(c.clone());
+                    to_eval.push(r.clone());
+                    *conv = c;
+                    *recurrent = r;
+                }
+                LayerState::Attention {
+                    pooled,
+                    pooled_blocks,
+                    offset,
+                    ..
+                } => {
+                    if *offset < position {
+                        return Err(Error::Other(format!(
+                            "cannot trim attention offset {} to larger position {position}",
+                            *offset
+                        )));
+                    }
+                    *offset = position;
+                    let keep_blocks = position / t.indexer_compress_ratio;
+                    *pooled_blocks = keep_blocks;
+                    if keep_blocks == 0 {
+                        *pooled = None;
+                    } else if let Some(p) = pooled {
+                        if p.shape()[1] > keep_blocks {
+                            let sliced = p.slice_axis(1, 0, keep_blocks)?.contiguous()?;
+                            to_eval.push(sliced.clone());
+                            *p = sliced;
+                        }
+                    }
+                }
+            }
+        }
+        if let (Some(ple_state), Some((history, ids))) = (&mut self.ple_state, &capture.ple) {
+            let state_len = self.config.ple_state_len();
+            let context = t.ngram_size - 1;
+            let c = history.slice_axis(1, keep_rows, keep_rows + state_len)?.contiguous()?;
+            to_eval.push(c.clone());
+            ple_state.conv = c;
+            ple_state.history = ids[keep_rows..keep_rows + context].to_vec();
+        }
+        if !to_eval.is_empty() {
+            self.stream.eval(&to_eval)?;
+        }
+        // Explicitly drop `capture` after materialized contiguous copies so the
+        // `[L, Hv, Dv, Dk]` scratch buffers are released immediately.
+        drop(capture);
+        self.position = position;
+        self.cached_tokens.truncate(position);
+        self.checkpoints.clear();
+        Ok(())
+    }
+
+    /// Multi-row forward returning `(all_final_mixed [1, L, H], Option<taps [1, L, K*H]>, RowCapture)`.
+    fn forward_rows_with_state(
+        &mut self,
+        token_ids: &[u32],
+    ) -> Result<(Array, Option<Array>, RowCapture)> {
+        let t = &self.config.text;
+        let tokens = token_ids.len();
+        let groups = t.hc_count;
+        let width = t.hidden_size;
+        let hc_hidden = self.config.hc_hidden();
+        let start_position = self.position;
+
+        let ids: Vec<i32> = token_ids
+            .iter()
+            .map(|&id| i32::try_from(id).map_err(|_| Error::Other("token id exceeds i32".into())))
+            .collect::<Result<_>>()?;
+        let ids_array = Array::from_i32(&self.stream, &[1, tokens], &ids)?;
+        let mut hidden = self
+            .weights
+            .embed
+            .take(&ids_array, 0)?
+            .reshape(&[1, tokens, width])?
+            .tile(&[1, 1, groups])?;
+        if hidden.shape() != [1, tokens, hc_hidden] {
+            return Err(Error::Other(format!(
+                "embedding stream has shape {:?}, expected [1, {tokens}, {hc_hidden}]",
+                hidden.shape()
+            )));
+        }
+
+        let mut pending: Option<(Array, Array)> = None;
+        let mut next_state = Vec::with_capacity(self.state.len());
+        let previous = std::mem::take(&mut self.state);
+        let mut previous_ple = self.ple_state.take();
+        let mut next_ple = None;
+        let mut gdn_capture = Vec::new();
+        let mut ple_capture = None;
+        let capture_taps = !self.tap_layers.is_empty();
+        let mut step_taps: Vec<Array> = if capture_taps {
+            Vec::with_capacity(self.tap_layers.len())
+        } else {
+            Vec::new()
+        };
+        let mut next_tap_cursor = 0usize;
+
+        let row_states_kernel = self
+            .gdn_row_states
+            .as_ref()
+            .ok_or_else(|| Error::Other("gdn_row_states kernel not initialized".into()))?;
+
+        for (index, (layer, state)) in self.weights.layers.iter().zip(previous).enumerate() {
+            if let Some(ple) = &layer.ple {
+                if let Some((branch, gate)) = pending.take() {
+                    hidden = hyper_write(&hidden, &branch, &gate, groups, width)?;
+                }
+                let (added, ple_next, conv_history, history_ids) =
+                    self.per_layer_embedding_with_history(
+                        ple,
+                        &hidden,
+                        token_ids,
+                        previous_ple.take(),
+                    )?;
+                hidden = hidden.add(&added)?;
+                next_ple = Some(ple_next);
+                ple_capture = Some((conv_history, history_ids));
+            }
+
+            let (mixed, injection) = if let Some((branch, gate)) = pending.take() {
+                let (written, m, inj) =
+                    self.hc[index].attn.write_and_read(&hidden, &branch, &gate)?;
+                hidden = written;
+                (m, inj)
+            } else {
+                self.hc[index].attn.read(&hidden)?
+            };
+            let injection = injection.ok_or_else(|| {
+                Error::Other("attention hyper-connection must produce an injection gate".into())
+            })?;
+            if capture_taps
+                && next_tap_cursor < self.tap_layers.len()
+                && self.tap_layers[next_tap_cursor] == index
+            {
+                step_taps.push(mixed.clone());
+                next_tap_cursor += 1;
+            }
+
+            let (branch, next_layer_state) = match &layer.mixer {
+                Mixer::GatedDelta(gdn_w) => {
+                    let LayerState::GatedDelta { conv, recurrent } = state else {
+                        return Err(Error::Other("layer state does not match its mixer".into()));
+                    };
+                    let (out, next_conv, next_recurrent, conv_input, row_states) =
+                        gated_delta_with_states(
+                            gdn_w,
+                            row_states_kernel,
+                            &self.depthwise,
+                            &mixed,
+                            tokens,
+                            &conv,
+                            &recurrent,
+                            &self.config,
+                        )?;
+                    gdn_capture.push((index, conv_input, row_states));
+                    (
+                        out,
+                        LayerState::GatedDelta {
+                            conv: next_conv,
+                            recurrent: next_recurrent,
+                        },
+                    )
+                }
+                Mixer::SparseAttention(a) => {
+                    self.sparse_attention(a, &mixed, tokens, state, false)?
+                }
+            };
+            next_state.push(next_layer_state);
+
+            let (written, mixed, injection) =
+                self.hc[index].mlp.write_and_read(&hidden, &branch, &injection)?;
+            let injection = injection.ok_or_else(|| {
+                Error::Other("MLP hyper-connection must produce an injection gate".into())
+            })?;
+            let branch = self.experts[index].read(&mixed)?;
+            pending = Some((branch, injection));
+            hidden = written;
+        }
+
+        self.state = next_state;
+        self.ple_state = next_ple;
+
+        let taps = if capture_taps {
+            if step_taps.len() != self.tap_layers.len() {
+                return Err(Error::Other(format!(
+                    "captured {} tap layers, expected {}",
+                    step_taps.len(),
+                    self.tap_layers.len()
+                )));
+            }
+            let refs: Vec<&Array> = step_taps.iter().collect();
+            Some(Array::concat(&refs, 2)?)
+        } else {
+            None
+        };
+
+        let (mixed, _) = if let Some((branch, gate)) = pending.take() {
+            let (_written, m, _) = self.mixer_hc.write_and_read(&hidden, &branch, &gate)?;
+            (m, None)
+        } else {
+            self.mixer_hc.read(&hidden)?
+        };
+
+        Ok((
+            mixed,
+            taps,
+            RowCapture {
+                position: start_position,
+                gdn: gdn_capture,
+                ple: ple_capture,
+            },
+        ))
+    }
+
+    /// Configure optional layer-entry `mixed` tap capture (empty disables).
+    pub fn set_tap_layers(&mut self, layers: Vec<usize>, max_tail: Option<usize>) -> Result<()> {
+        let num_layers = self.config.text.num_hidden_layers;
+        for &l in &layers {
+            if l >= num_layers {
+                return Err(Error::Other(format!(
+                    "tap layer index {l} out of range (num_hidden_layers={num_layers})"
+                )));
+            }
+        }
+        self.tap_layers = layers;
+        self.tap_max_tail = max_tail;
+        self.captured_taps.clear();
+        Ok(())
+    }
+
+    /// Discard any accumulated tap chunks without returning them.
+    pub fn clear_captured_taps(&mut self) {
+        self.captured_taps.clear();
+    }
+
+    /// Concatenate and return all accumulated tap chunks `[1, total_tokens, K * H]`
+    /// (trimmed to `tap_max_tail` if configured), clearing the internal buffer.
+    pub fn take_captured_taps(&mut self) -> Result<Option<Array>> {
+        if self.captured_taps.is_empty() {
+            return Ok(None);
+        }
+        let chunks = std::mem::take(&mut self.captured_taps);
+        let merged = if chunks.len() == 1 {
+            chunks.into_iter().next().unwrap()
+        } else {
+            let refs: Vec<&Array> = chunks.iter().collect();
+            Array::concat(&refs, 1)?
+        };
+        let total = merged.shape()[1];
+        if let Some(cap) = self.tap_max_tail {
+            if total > cap {
+                return Ok(Some(merged.slice_axis(1, total - cap, total)?));
+            }
+        }
+        Ok(Some(merged))
+    }
+
+    fn trim_captured_taps_tail(&mut self) -> Result<()> {
+        let Some(cap) = self.tap_max_tail else {
+            return Ok(());
+        };
+        let total: usize = self.captured_taps.iter().map(|a| a.shape()[1]).sum();
+        if total <= cap {
+            return Ok(());
+        }
+        let mut drop_n = total - cap;
+        while drop_n > 0 && !self.captured_taps.is_empty() {
+            let first_len = self.captured_taps[0].shape()[1];
+            if first_len <= drop_n {
+                self.captured_taps.remove(0);
+                drop_n -= first_len;
+            } else {
+                let sliced = self.captured_taps[0].slice_axis(1, drop_n, first_len)?;
+                self.captured_taps[0] = sliced;
+                drop_n = 0;
+            }
+        }
+        Ok(())
     }
 
     fn reset_state(&mut self) {
@@ -1695,6 +2225,7 @@ impl Qwen4Model {
         self.cached_tokens.clear();
         self.checkpoints.clear();
         self.last_reused_prompt_tokens = 0;
+        self.captured_taps.clear();
     }
 
     /// Release every per-request state array.
@@ -2497,6 +3028,13 @@ impl Qwen4Model {
         } else {
             Vec::new()
         };
+        let capture_taps = !self.tap_layers.is_empty();
+        let mut step_taps: Vec<Array> = if capture_taps {
+            Vec::with_capacity(self.tap_layers.len())
+        } else {
+            Vec::new()
+        };
+        let mut next_tap_cursor = 0usize;
 
         for (index, (layer, state)) in self.weights.layers.iter().zip(previous).enumerate() {
             if let Some(ple) = &layer.ple {
@@ -2527,6 +3065,13 @@ impl Qwen4Model {
             let injection = injection.ok_or_else(|| {
                 Error::Other("attention hyper-connection must produce an injection gate".into())
             })?;
+            if capture_taps
+                && next_tap_cursor < self.tap_layers.len()
+                && self.tap_layers[next_tap_cursor] == index
+            {
+                step_taps.push(mixed.clone());
+                next_tap_cursor += 1;
+            }
 
             let (branch, next_layer_state) = match &layer.mixer {
                 Mixer::GatedDelta(_) => {
@@ -2634,6 +3179,22 @@ impl Qwen4Model {
 
         self.state = next_state;
         self.ple_state = next_ple;
+        if capture_taps {
+            if step_taps.len() != self.tap_layers.len() {
+                return Err(Error::Other(format!(
+                    "captured {} tap layers, expected {}",
+                    step_taps.len(),
+                    self.tap_layers.len()
+                )));
+            }
+            let refs: Vec<&Array> = step_taps.iter().collect();
+            let cat = Array::concat(&refs, 2)?;
+            if tokens > 1 {
+                self.stream.eval(std::slice::from_ref(&cat))?;
+            }
+            self.captured_taps.push(cat);
+            self.trim_captured_taps_tail()?;
+        }
         let _ = hc_hidden;
         if !need_last {
             return Ok(None);
@@ -2822,6 +3383,146 @@ impl Qwen4Model {
                 conv: next_conv,
                 history: next_history,
             },
+        ))
+    }
+
+    /// Same as `per_layer_embedding` for multi-row speculative verify, also
+    /// returning `(conv_history, history_ids)` for O(1) rollback.
+    fn per_layer_embedding_with_history(
+        &self,
+        ple: &PerLayerEmbedding,
+        hidden: &Array,
+        token_ids: &[u32],
+        state: Option<PleState>,
+    ) -> Result<(Array, PleState, Array, Vec<i64>)> {
+        let t = &self.config.text;
+        let tokens = token_ids.len();
+        let groups = t.hc_count;
+        let width = t.hidden_size;
+        let heads = self.config.ngram_heads();
+        let context = t.ngram_size - 1;
+        let state_len = self.config.ple_state_len();
+        let eos = t.eos_token_id as i64;
+
+        let mut history_ids = Vec::with_capacity(context + tokens);
+        match &state {
+            Some(s) => history_ids.extend_from_slice(&s.history),
+            None => history_ids.resize(context, eos),
+        }
+        history_ids.extend(token_ids.iter().map(|&id| id as i64));
+        let total_ids = history_ids.len();
+        let next_history = history_ids[total_ids - context..].to_vec();
+
+        let host_indices = ngram_indices_host(
+            &history_ids,
+            tokens,
+            ple,
+            t.ngram_size,
+            t.heads_per_ngram,
+            eos,
+        );
+        let head_dim = ple.head_dim;
+        let mut gathered = Vec::with_capacity(tokens * heads * head_dim);
+        for token in 0..tokens {
+            for head in 0..heads {
+                let row = host_indices[token * heads + head];
+                if row < 0 {
+                    return Err(Error::Other(format!(
+                        "per-layer embedding row {row} is negative"
+                    )));
+                }
+                let row = row as usize;
+                let shard = row / ple.shard_rows;
+                let local = row % ple.shard_rows;
+                let table = ple.shards.get(shard).ok_or_else(|| {
+                    Error::Other(format!(
+                        "per-layer embedding row {row} falls outside the {}-shard table",
+                        ple.shards.len()
+                    ))
+                })?;
+                let start = local * head_dim;
+                gathered.extend_from_slice(&table[start..start + head_dim]);
+            }
+        }
+        let stacked = Array::from_bytes(
+            &self.stream,
+            &[1, tokens, heads, head_dim],
+            MlxDType::U8,
+            &gathered,
+        )?;
+        let decoded = stacked.from_fp8(MlxDType::BF16)?;
+        let embeddings = reshape_at(
+            "ple embeddings",
+            &decoded.mul(&Array::scalar(&self.stream, ple.scale, MlxDType::BF16)?)?,
+            &[1, tokens, heads * head_dim],
+        )?;
+
+        let keys = reshape_at(
+            "ple keys",
+            &hyper_norm(
+                &ple.key.call(&embeddings)?,
+                &ple.norm_key,
+                groups,
+                width,
+                t.rms_norm_eps,
+            )?,
+            &[1, tokens, groups, width],
+        )?;
+        let values = ple.value.call(&embeddings)?;
+        let queries = reshape_at(
+            "ple queries",
+            &hyper_norm(hidden, &ple.norm_query, groups, width, t.rms_norm_eps)?,
+            &[1, tokens, groups, width],
+        )?;
+        let gate = keys.mul(&queries)?.sum(&[-1], true)?;
+        let gate = gate.div(&scalar(&gate, (width as f64).sqrt())?)?;
+        let clipped = gate
+            .sign()?
+            .mul(&gate.abs()?.maximum(&scalar(&gate, 1e-6)?)?.sqrt()?)?;
+        let gated = clipped
+            .sigmoid()?
+            .mul(&reshape_at("ple values", &values, &[1, tokens, 1, width])?)?;
+        let gated = reshape_at("ple gated", &gated, &[1, tokens, groups * width])?;
+        let normed = hyper_norm(&gated, &ple.norm_conv, groups, width, t.rms_norm_eps)?;
+
+        let taps = t.ple_conv_kernel_size;
+        let dilation = t.ngram_size;
+        let channels = groups * width;
+        let normed_bf16 = normed.cast(MlxDType::BF16)?;
+        let conv_state = match &state {
+            Some(s) => s.conv.clone(),
+            None => Array::zeros(&self.stream, &[1, state_len, channels], MlxDType::BF16)?,
+        };
+        let history = Array::concat(&[&conv_state, &normed_bf16], 1)?;
+        let mut windows = Vec::with_capacity(tokens);
+        for row in 0..tokens {
+            let end = row + state_len + 1;
+            let mut taps_rows = Vec::with_capacity(taps);
+            for tap in 0..taps {
+                let at = end - 1 - tap * dilation;
+                taps_rows.push(history.slice_axis(1, at, at + 1)?);
+            }
+            let window = Array::concat(&taps_rows.iter().rev().collect::<Vec<_>>(), 1)?;
+            windows.push(window);
+        }
+        let stacked_w = Array::concat(&windows.iter().collect::<Vec<_>>(), 1)?;
+        let conv_full = self.depthwise.call(&stacked_w.cast(MlxDType::BF16)?, &ple.conv.weight)?;
+        let mut rows = Vec::with_capacity(tokens);
+        for window in 0..tokens {
+            let at = window * taps + (taps - 1);
+            rows.push(conv_full.slice_axis(1, at, at + 1)?);
+        }
+        let conv_out = silu(&Array::concat(&rows.iter().collect::<Vec<_>>(), 1)?)?;
+        let next_conv = history.slice_axis(1, history.shape()[1] - state_len, history.shape()[1])?;
+        let total = gated.add(&conv_out)?;
+        Ok((
+            total,
+            PleState {
+                conv: next_conv,
+                history: next_history,
+            },
+            history,
+            history_ids,
         ))
     }
 
