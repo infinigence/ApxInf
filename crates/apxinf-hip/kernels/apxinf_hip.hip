@@ -15,6 +15,7 @@
 // this file keeps the runtime, hipBLAS and the `Backend` operators.
 
 #include <hipblas/hipblas.h>
+#include <rocblas/rocblas.h>
 
 #if APXINF_HIP_HAS_BLASLT
 #include <hipblaslt/hipblaslt.h>
@@ -518,6 +519,57 @@ extern "C" int apxinf_hip_blas_destroy(void* handle) {
   return status == HIPBLAS_STATUS_SUCCESS ? 0 : kBlasStatusBase + static_cast<int>(status);
 }
 
+extern "C" int apxinf_hip_rocblas_create(void** handle, void* stream) {
+  rocblas_handle raw = nullptr;
+  rocblas_status status = rocblas_create_handle(&raw);
+  *handle = raw;
+  if (status != rocblas_status_success) return kBlasStatusBase + static_cast<int>(status);
+  status = rocblas_set_stream(raw, as_stream(stream));
+  return status == rocblas_status_success ? 0 : kBlasStatusBase + static_cast<int>(status);
+}
+
+extern "C" int apxinf_hip_rocblas_destroy(void* handle) {
+  if (!handle) return 0;
+  const rocblas_status status = rocblas_destroy_handle(static_cast<rocblas_handle>(handle));
+  return status == rocblas_status_success ? 0 : kBlasStatusBase + static_cast<int>(status);
+}
+
+extern "C" int apxinf_hip_rocblas_gemm_bf16(void* handle, int m, int n, int k, const void* a,
+                                            const void* b, void* c, int solution_index) {
+  if (!handle) return kInvalidArgument;
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+  const rocblas_status status = rocblas_gemm_ex(
+      static_cast<rocblas_handle>(handle), rocblas_operation_none, rocblas_operation_none,
+      n, m, k, &alpha, b, rocblas_datatype_bf16_r, n, a, rocblas_datatype_bf16_r, k, &beta,
+      c, rocblas_datatype_bf16_r, n, c, rocblas_datatype_bf16_r, n, rocblas_datatype_f32_r,
+      rocblas_gemm_algo_solution_index, solution_index, 0);
+  if (status == rocblas_status_success) return 0;
+  if (status == rocblas_status_invalid_value || status == rocblas_status_not_implemented) {
+    return kInvalidArgument;
+  }
+  return kBlasStatusBase + static_cast<int>(status);
+}
+
+extern "C" int apxinf_hip_rocblas_gemm_strided_c_bf16(void* handle, int m, int n, int k,
+                                                      int c_stride, const void* a, const void* b,
+                                                      void* c, int solution_index) {
+  if (!handle || m <= 0 || n <= 0 || k <= 0 || c_stride < n) return kInvalidArgument;
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+  const rocblas_status status = rocblas_gemm_ex(
+      static_cast<rocblas_handle>(handle), rocblas_operation_none, rocblas_operation_none,
+      n, m, k, &alpha, b, rocblas_datatype_bf16_r, n, a, rocblas_datatype_bf16_r, k, &beta,
+      c, rocblas_datatype_bf16_r, c_stride, c, rocblas_datatype_bf16_r, c_stride,
+      rocblas_datatype_f32_r, rocblas_gemm_algo_solution_index, solution_index, 0);
+  if (status == rocblas_status_success) return 0;
+  if (status == rocblas_status_invalid_value || status == rocblas_status_not_implemented) {
+    return kInvalidArgument;
+  }
+  return kBlasStatusBase + static_cast<int>(status);
+}
+
+
 // Row-major C[m,n] = A[m,k] @ B[k,n] with F32 accumulation; C has A's dtype.
 // hipBLAS is column-major, and a row-major matrix is its column-major
 // transpose, so this computes C^T[n,m] = B^T[n,k] @ A^T[k,m]: B goes first and
@@ -537,6 +589,142 @@ extern "C" int apxinf_hip_gemm(void* handle, int dtype, int m, int n, int k, con
   const hipblasStatus_t status =
       hipblasGemmEx(static_cast<hipblasHandle_t>(handle), HIPBLAS_OP_N, HIPBLAS_OP_N, n, m, k,
                     &alpha, b, type, n, a, type, k, &beta, c, type, n, HIPBLAS_COMPUTE_32F,
+                    HIPBLAS_GEMM_DEFAULT);
+  return status == HIPBLAS_STATUS_SUCCESS ? 0 : kBlasStatusBase + static_cast<int>(status);
+}
+
+extern "C" int apxinf_hip_gemm_strided_c(void* handle, int dtype, int m, int n, int k,
+                                         int c_stride, const void* a, const void* b, void* c) {
+  if (c_stride < n) return kInvalidArgument;
+  hipDataType type;
+  if (dtype == kDTypeF32) {
+    type = HIP_R_32F;
+  } else if (dtype == kDTypeBF16) {
+    type = HIP_R_16BF;
+  } else {
+    return kInvalidArgument;
+  }
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+  const hipblasStatus_t status =
+      hipblasGemmEx(static_cast<hipblasHandle_t>(handle), HIPBLAS_OP_N, HIPBLAS_OP_N, n, m, k,
+                    &alpha, b, type, n, a, type, k, &beta, c, type, c_stride, HIPBLAS_COMPUTE_32F,
+                    HIPBLAS_GEMM_DEFAULT);
+  return status == HIPBLAS_STATUS_SUCCESS ? 0 : kBlasStatusBase + static_cast<int>(status);
+}
+
+// Batched form of `apxinf_hip_gemm`: `count` independent row-major
+// C_i[m, n] = A_i[m, k] @ B_i[k, n] products in one launch, the pointer
+// arrays (`a_array`, `b_array`, `c_array`, `count` entries each) already in
+// device memory. Col-major mapping as the single-GEMM entry: op(A) = B_i
+// (ld n), op(B) = A_i (ld k). Entries may repeat pointers (a shared weight)
+// or alias nothing — each product is independent, beta = 0.
+extern "C" int apxinf_hip_rocblas_gemm_batched_strided_a_bf16(
+    void* handle, int m, int n, int k, int a_stride, const void* a_array,
+    const void* b_array, void* c_array, int count, int solution_index) {
+  if (!handle || m <= 0 || n <= 0 || k <= 0 || a_stride < k || count <= 0) {
+    return kInvalidArgument;
+  }
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+  const rocblas_status status = rocblas_gemm_batched_ex(
+      static_cast<rocblas_handle>(handle), rocblas_operation_none, rocblas_operation_none,
+      n, m, k, &alpha,
+      b_array, rocblas_datatype_bf16_r, n,
+      a_array, rocblas_datatype_bf16_r, a_stride, &beta,
+      c_array, rocblas_datatype_bf16_r, n,
+      c_array, rocblas_datatype_bf16_r, n,
+      count, rocblas_datatype_f32_r, rocblas_gemm_algo_solution_index, solution_index, 0);
+  if (status == rocblas_status_success) return 0;
+  if (status == rocblas_status_invalid_value || status == rocblas_status_not_implemented) {
+    return kInvalidArgument;
+  }
+  return kBlasStatusBase + static_cast<int>(status);
+}
+
+extern "C" int apxinf_hip_gemm_batched(void* handle, int dtype, int m, int n, int k,
+                                       const void* a_array, const void* b_array, void* c_array,
+                                       int count) {
+  hipDataType type;
+  if (dtype == kDTypeF32) {
+    type = HIP_R_32F;
+  } else if (dtype == kDTypeBF16) {
+    type = HIP_R_16BF;
+  } else {
+    return kInvalidArgument;
+  }
+  if (m <= 0 || n <= 0 || k <= 0 || count <= 0) return kInvalidArgument;
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+  // The arrays arrive as `const void*`/`void*` pointing at device pointer
+  // tables; the library's parameters decay to `const void**` / `void**`.
+  const hipblasStatus_t status = hipblasGemmBatchedEx(
+      static_cast<hipblasHandle_t>(handle), HIPBLAS_OP_N, HIPBLAS_OP_N, n, m, k, &alpha,
+      reinterpret_cast<const void**>(const_cast<void*>(b_array)), type, n,
+      reinterpret_cast<const void**>(const_cast<void*>(a_array)), type, k, &beta,
+      reinterpret_cast<void**>(c_array), type, n, count, HIPBLAS_COMPUTE_32F,
+      HIPBLAS_GEMM_DEFAULT);
+  return status == HIPBLAS_STATUS_SUCCESS ? 0 : kBlasStatusBase + static_cast<int>(status);
+}
+
+extern "C" int apxinf_hip_gemm_batched_strided_a(void* handle, int dtype, int m, int n, int k,
+                                                 int a_stride, const void* a_array,
+                                                 const void* b_array, void* c_array, int count) {
+  hipDataType type;
+  if (dtype == kDTypeF32) {
+    type = HIP_R_32F;
+  } else if (dtype == kDTypeBF16) {
+    type = HIP_R_16BF;
+  } else {
+    return kInvalidArgument;
+  }
+  if (m <= 0 || n <= 0 || k <= 0 || a_stride < k || count <= 0) return kInvalidArgument;
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+  const hipblasStatus_t status = hipblasGemmBatchedEx(
+      static_cast<hipblasHandle_t>(handle), HIPBLAS_OP_N, HIPBLAS_OP_N, n, m, k, &alpha,
+      reinterpret_cast<const void**>(const_cast<void*>(b_array)), type, n,
+      reinterpret_cast<const void**>(const_cast<void*>(a_array)), type, a_stride, &beta,
+      reinterpret_cast<void**>(c_array), type, n, count, HIPBLAS_COMPUTE_32F,
+      HIPBLAS_GEMM_DEFAULT);
+  return status == HIPBLAS_STATUS_SUCCESS ? 0 : kBlasStatusBase + static_cast<int>(status);
+}
+
+// Row-major C[m,n] = A^T[k,m] @ B[k,n] in BF16 with F32 accumulation: the
+// same product as `apxinf_hip_gemm` with the activation stored k-major
+// instead of m-major. A is column-major [m, k] (row-major [k, m]) with
+// leading dimension `lda >= m` (the caller pads `m` to a multiple of 16 so
+// the k-major producer's stores stay 32-B aligned), served with opB=T; the
+// weight keeps its [k, n] row-major layout.
+//
+// Why a shape this narrow exists: for pi05's language `down` projection
+// (522x16384x2048) hipBLAS's NN pick runs a 128x128-tiled Tensile kernel
+// at 80 blocks -- exactly 2 waves on gfx1151's 40 CUs -- and pays a 4 ms
+// per-forward tail for it. With the activation k-major the library picks
+// an `Alik`-family kernel that tiles the problem differently and runs the
+// same shape at 1086 vs 1330 us (32.3 vs 26.3 TF/s, full op-matrix census
+// in devlocal/pi05-hip/perf/langdown_{census,tn,nt}.{cpp,log}; the Lt
+// enumeration never beat either, so this is plain hipBLAS, no recipe).
+// The k-major copy is produced by the caller's own producer kernel, which
+// pays no extra bandwidth over writing m-major.
+extern "C" int apxinf_hip_gemm_nt(void* handle, int dtype, int m, int n, int k, int lda,
+                                  const void* a, const void* b, void* c) {
+  hipDataType type;
+  if (dtype == kDTypeF32) {
+    type = HIP_R_32F;
+  } else if (dtype == kDTypeBF16) {
+    type = HIP_R_16BF;
+  } else {
+    return kInvalidArgument;
+  }
+  if (lda < m) return kInvalidArgument;
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+  // Column-major C^T[n,m] = B^T[n,k] @ A[k,m]: opB=T reads the k-major
+  // activation as column-major [m, k] with leading dimension lda.
+  const hipblasStatus_t status =
+      hipblasGemmEx(static_cast<hipblasHandle_t>(handle), HIPBLAS_OP_N, HIPBLAS_OP_T, n, m, k,
+                    &alpha, b, type, n, a, type, lda, &beta, c, type, n, HIPBLAS_COMPUTE_32F,
                     HIPBLAS_GEMM_DEFAULT);
   return status == HIPBLAS_STATUS_SUCCESS ? 0 : kBlasStatusBase + static_cast<int>(status);
 }
@@ -568,11 +756,15 @@ extern "C" int apxinf_hip_gemm(void* handle, int dtype, int m, int n, int k, con
 //     ("Could not initialize Tensile host"). So `problem_for` always queries,
 //     then overrides with the recorded tactic.
 //
-//  3. No workspace is needed. The fastest tactic for every one of those 26
-//     shapes wants zero bytes, and offering none costs 0.00 ms, so the
-//     preference is 0 and `hipblasLtMatmul` gets a null workspace. Tactics
-//     must be *recorded* under the same preference, or the heuristic offers a
-//     different candidate set.
+//  3. A 32 MiB workspace is offered, so split-K candidates compete. The
+//     GR00T-era finding was that no winner wanted any workspace; the pi05
+//     shapes (K = 16384, or M = 10 shapes that tile to 16 workgroups) are
+//     exactly the ones that do. One buffer per handle, allocated at handle
+//     creation -- never inside a capture, where hipMalloc is illegal -- and
+//     shared by every call on the handle's stream: stream order serializes
+//     the transient use. The same size goes into the heuristic preference
+//     at dispatch time and in the tuner, because a tactic is only valid
+//     recorded and replayed under the preference it was offered.
 
 #if APXINF_HIP_HAS_BLASLT
 
@@ -595,6 +787,9 @@ constexpr int kEpilogueNone = 0;
 constexpr int kEpilogueBias = 1;
 constexpr int kEpilogueBiasGeluTanh = 2;
 constexpr int kEpilogueBiasRelu = 3;
+
+// The workspace every Lt call may use; see note 3 in the block comment.
+constexpr uint64_t kLtWorkspaceBytes = 32ull << 20;
 
 // Descriptors for one problem, built once and kept for the handle's lifetime.
 // Creating them per call costs more than the kernel saves: the dominant DiT
@@ -627,6 +822,11 @@ struct LtProblem {
 struct LtContext {
   hipblasLtHandle_t handle = nullptr;
   hipStream_t stream = nullptr;
+  // One workspace shared by every Lt call on `stream` (see note 3 above).
+  // Null when the allocation failed, in which case the preference stays 0
+  // and the behavior is the old no-workspace one.
+  void* workspace = nullptr;
+  uint64_t workspace_bytes = 0;
   std::map<LtKey, LtProblem> problems;
   std::map<LtKey, hipblasLtMatmulAlgo_t> tactics;
 };
@@ -697,7 +897,7 @@ LtProblem* problem_for(LtContext* lt, int dtype, int m, int n, int k, int epilog
     lt->problems.erase(key);
     return nullptr;
   }
-  const uint64_t workspace = 0;
+  const uint64_t workspace = lt->workspace_bytes;
   hipblasLtMatmulPreferenceSetAttribute(preference,
                                         HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
                                         &workspace, sizeof(workspace));
@@ -770,8 +970,8 @@ void promote_tactic(LtContext* lt, LtProblem* problem, const void* a, const void
   const float alpha = 1.0f, beta = 0.0f;
   hipblasLtMatmulAlgo_t trial = candidate;
   if (hipblasLtMatmul(lt->handle, problem->desc, &alpha, b, problem->b, a, problem->a,
-                      &beta, c, problem->c, c, problem->c, &trial, nullptr, 0,
-                      lt->stream) != HIPBLAS_STATUS_SUCCESS) {
+                      &beta, c, problem->c, c, problem->c, &trial, lt->workspace,
+                      lt->workspace_bytes, lt->stream) != HIPBLAS_STATUS_SUCCESS) {
     return;
   }
   if (hipStreamSynchronize(lt->stream) != hipSuccess) return;
@@ -789,6 +989,15 @@ extern "C" int apxinf_hip_blaslt_create(void** handle, void* stream) {
     return kBlasStatusBase + static_cast<int>(status);
   }
   lt->stream = as_stream(stream);
+  // Allocated here, at handle creation, because a later lazy allocation could
+  // land inside a graph capture where hipMalloc is illegal. A failure is not
+  // fatal: the preference falls back to 0 and the no-workspace tactics that
+  // the GR00T-era measurements preferred are still offered.
+  if (hipMalloc(&lt->workspace, kLtWorkspaceBytes) == hipSuccess) {
+    lt->workspace_bytes = kLtWorkspaceBytes;
+  } else {
+    lt->workspace = nullptr;
+  }
   *handle = lt;
   return 0;
 }
@@ -797,6 +1006,7 @@ extern "C" int apxinf_hip_blaslt_destroy(void* handle) {
   if (!handle) return 0;
   LtContext* lt = static_cast<LtContext*>(handle);
   lt->problems.clear();  // descriptors before the handle they belong to
+  if (lt->workspace) hipFree(lt->workspace);
   const hipblasStatus_t status = hipblasLtDestroy(lt->handle);
   delete lt;
   return status == HIPBLAS_STATUS_SUCCESS ? 0 : kBlasStatusBase + static_cast<int>(status);
@@ -870,8 +1080,8 @@ extern "C" int apxinf_hip_gemm_lt(void* handle, int dtype, int m, int n, int k,
   const float alpha = 1.0f, beta = 0.0f;
   const hipblasStatus_t status =
       hipblasLtMatmul(lt->handle, problem->desc, &alpha, b, problem->b, a, problem->a,
-                      &beta, c, problem->c, c, problem->c, &problem->algo, nullptr, 0,
-                      lt->stream);
+                      &beta, c, problem->c, c, problem->c, &problem->algo, lt->workspace,
+                      lt->workspace_bytes, lt->stream);
   return status == HIPBLAS_STATUS_SUCCESS ? 0 : kBlasStatusBase + static_cast<int>(status);
 }
 
@@ -1229,10 +1439,15 @@ extern "C" int apxinf_hip_gemm_tune(void* lt_handle, void* blas_handle, int dtyp
 
   hipblasLtMatmulPreference_t preference = nullptr;
   hipblasLtMatmulPreferenceCreate(&preference);
-  const uint64_t workspace = 0;
+  // The same size the dispatch-time heuristic offers (note 3): a tactic is
+  // only valid recorded under the preference it will be replayed with.
+  const uint64_t workspace = lt->workspace_bytes;
   hipblasLtMatmulPreferenceSetAttribute(
       preference, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace, sizeof(workspace));
-  constexpr int kMaxCandidates = 16;
+  // 32, not 16: with a workspace the heuristic offers a larger set, and the
+  // split-K candidates this whole change exists to reach sit at the tail of
+  // its ordering.
+  constexpr int kMaxCandidates = 32;
   hipblasLtMatmulHeuristicResult_t candidates[kMaxCandidates];
   int found = 0;
   hipblasLtMatmulAlgoGetHeuristic(lt->handle, problem->desc, problem->b, problem->a,
@@ -1246,7 +1461,8 @@ extern "C" int apxinf_hip_gemm_tune(void* lt_handle, void* blas_handle, int dtyp
     auto run_lt = [&] {
       return hipblasLtMatmul(lt->handle, problem->desc, &alpha, rotate(), problem->b, a,
                              problem->a, &beta, out, problem->c, out, problem->c,
-                             &candidates[i].algo, nullptr, 0, lt->stream);
+                             &candidates[i].algo, lt->workspace, lt->workspace_bytes,
+                             lt->stream);
     };
     if (run_lt() != HIPBLAS_STATUS_SUCCESS) continue;
     if (hipStreamSynchronize(lt->stream) != hipSuccess) continue;

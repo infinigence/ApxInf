@@ -112,6 +112,148 @@ __global__ void geglu_kernel(const bf16* gate_up, bf16* y, int64_t rows, int inn
   }
 }
 
+// Vectorized geglu: uint4, eight output elements per thread. The gate and up
+// halves live `inner` elements apart in the same row, so the two uint4 loads
+// are strided by half a row and the store is contiguous; the per-element F32
+// expression (and its evaluation order) is unchanged, so the output is
+// bit-identical to the scalar kernel. That kernel stays as the fallback for
+// `inner % 8 != 0` or tensors that are not 16-byte aligned.
+// Probe (devlocal/pi05-hip/perf/pointwise_probe.cpp, cold ring): language
+// 522x8192 150.6 -> 79.9 us (1.89x), action 10x4096 4.21 -> 3.06 us (1.38x),
+// diffs 0 on both.
+__global__ void geglu_vec_kernel(const bf16* gate_up, bf16* y, int64_t rows, int inner) {
+  const int64_t row_v = inner / 8;  // uint4 units per output row
+  const int64_t vcount = rows * row_v;
+  for (int64_t v = global_index(); v < vcount; v += grid_stride()) {
+    const int64_t row = v / row_v;
+    const int64_t vcol = v - row * row_v;
+    const uint4* gate = reinterpret_cast<const uint4*>(gate_up + row * 2 * inner);
+    const uint4* up = reinterpret_cast<const uint4*>(gate_up + row * 2 * inner + inner);
+    const uint4 gq = gate[vcol], uq = up[vcol];
+    const uint32_t gw[4] = {gq.x, gq.y, gq.z, gq.w};
+    const uint32_t uw[4] = {uq.x, uq.y, uq.z, uq.w};
+    uint32_t r[4] = {0u, 0u, 0u, 0u};
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int sh = (j & 1) * 16;
+      const float g = bf16_to_f32(static_cast<uint16_t>(gw[j >> 1] >> sh));
+      const float u = bf16_to_f32(static_cast<uint16_t>(uw[j >> 1] >> sh));
+      r[j >> 1] |= static_cast<uint32_t>(f32_to_bf16(gelu_tanh(g) * u)) << sh;
+    }
+    reinterpret_cast<uint4*>(y)[v] = uint4{r[0], r[1], r[2], r[3]};
+  }
+}
+
+// GeGLU writing k-major: yt[inner, stride] where the first `rows` entries of
+// each column strip hold that column's activation (the transpose of
+// `geglu_vec_kernel`'s y), so the down projection runs as op(B)=T over a
+// column-major [rows, inner] activation -- see `apxinf_hip_gemm_nt`. A naive
+// transposed store scatters one thread's eight results across eight rows and
+// measured 2.4x slower than the m-major kernel (pointwise_probe V2T, 272 vs
+// 113 us); this version stages a [128 col x 64 row] tile in LDS and writes
+// each column's rows through 32-B-aligned strips. The reads are the same
+// uint4 pattern, the per-element F32 expression (and its evaluation order)
+// is unchanged, so the element values are bit-identical -- only their
+// address changes.
+//
+// `stride` MUST be a multiple of 16 elements (32 B): with rows=522 the
+// natural stride 522 leaves every strip start at 1044 mod 32 = 20 B, so each
+// 64-B store straddles misaligned 32-B sectors and the partial lines force
+// read-modify-write on eviction -- the full-size cold-output probe
+// (perf/geglu_t_probe.cpp, 2026-11-19) measured the 32-row/64-B variant at
+// 484 us = 106 GB/s on 522x16384 while the m-major kernel runs 230 us.
+// Padding the stride to a multiple of 16 (528, +1.1% memory) plus the wider
+// tile takes the same shape to 314 us = 164 GB/s. The half-size probe that
+// greenlit the 11-18 kernel (522x8192, fixed output buffer) was blind to
+// both effects: its 8.5-MB output lived entirely in L2.
+__global__ void geglu_vec_transposed_kernel(const bf16* gate_up, bf16* yt, int64_t rows,
+                                            int inner, int stride) {
+  constexpr int kTileRows = 64;   // two 32-row halves per read pass
+  constexpr int kTileCols = 128;  // 16 uint4 column groups per tile row
+  constexpr int kLdsCols = kTileCols;
+  constexpr int kLdsRows = kTileRows + 1;  // +1: odd stride, 2-B banks de-conflict
+  __shared__ bf16 tile[kLdsCols][kLdsRows];
+  const int64_t col_blocks = inner / kTileCols;
+  const int64_t row_blocks = (rows + kTileRows - 1) / kTileRows;
+  const int64_t tiles = row_blocks * col_blocks;
+  // One tile per block per iteration: the tile is block-shared state, so
+  // unlike the other kernels here the grid-stride loop strides by blocks,
+  // not by threads.
+  for (int64_t t = blockIdx.x; t < tiles; t += gridDim.x) {
+    const int64_t rb = t / col_blocks;
+    const int64_t cb = t - rb * col_blocks;
+    const int64_t r0 = rb * kTileRows;
+    const int c0 = (int)(cb * kTileCols);
+    const int r_valid = (int)min((int64_t)kTileRows, rows - r0);
+    // Read: 256 threads cover 64 rows x 16 uint4 column groups in four
+    // passes of (row = (tid>>3) + 32*(half&1), colgroup = (half>>1)*8 +
+    // (tid&7)); each pass loads one gate uint4 and one up uint4 -- eight
+    // columns of one row. A warp covers one row's 128-B lines per pass.
+    const int r_in = (int)(threadIdx.x >> 3);
+    const int cg = (int)(threadIdx.x & 7);
+#pragma unroll
+    for (int half = 0; half < 4; ++half) {
+      const int rr = (half & 1) * 32 + r_in;
+      const int cc = (half >> 1) * 8 + cg;  // col group 0..15
+      const int64_t rrow = r0 + (rr < r_valid ? rr : 0);  // clamp: never OOB
+      const uint4* gate =
+          reinterpret_cast<const uint4*>(gate_up + rrow * 2 * inner) + c0 / 8 + cc;
+      const uint4* up =
+          reinterpret_cast<const uint4*>(gate_up + rrow * 2 * inner + inner) + c0 / 8 + cc;
+      const uint4 gq = *gate;
+      const uint4 uq = *up;
+      const uint32_t gw[4] = {gq.x, gq.y, gq.z, gq.w};
+      const uint32_t uw[4] = {uq.x, uq.y, uq.z, uq.w};
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const int sh = (j & 1) * 16;
+        const float g = bf16_to_f32(static_cast<uint16_t>(gw[j >> 1] >> sh));
+        const float u = bf16_to_f32(static_cast<uint16_t>(uw[j >> 1] >> sh));
+        // Rows past r_valid hold garbage here (their reads were clamped to a
+        // valid row); the write phase masks those lanes out, so it never
+        // escapes.
+        tile[cc * 8 + j][rr] = f32_to_bf16(gelu_tanh(g) * u);
+      }
+    }
+    __syncthreads();
+    // Write: warp w owns columns c0 + w*16 .. +15; each of its sixteen
+    // store instructions writes one column's 64 rows -- lanes = consecutive
+    // ROW PAIRS packed into uint32, 128 B contiguous, starting at a 32-B
+    // aligned strip head. Threads in the tail row block (rows not a
+    // multiple of 64) fall back to scalar row stores, two 32-row passes so
+    // the second half of a block (r_valid > 32) is stored too.
+    const int w = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & 31);
+    const bool full = (r_valid == kTileRows) && ((r0 + kTileRows) <= rows);
+    if (full) {
+      const int r_lo = (int)(r0 + 2 * lane);
+#pragma unroll
+      for (int j = 0; j < 16; ++j) {
+        const uint32_t lo = tile[w * 16 + j][2 * lane];
+        const uint32_t hi = tile[w * 16 + j][2 * lane + 1];
+        uint32_t* dst =
+            reinterpret_cast<uint32_t*>(yt + (int64_t)(c0 + w * 16 + j) * stride + r_lo);
+        *dst = lo | (hi << 16);
+      }
+    } else {
+      // `lane` alone spans rows 0..31 only: a tail block with
+      // 32 < r_valid < 64 would otherwise leave rows 32..r_valid-1 unstored,
+      // and the k-major consumer reads whatever the arena held there.
+#pragma unroll
+      for (int pass = 0; pass < 2; ++pass) {
+        const int r = lane + 32 * pass;
+        if (r >= r_valid) break;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+          const int col = c0 + w * 16 + j;
+          yt[(int64_t)col * stride + r0 + r] = tile[w * 16 + j][r];
+        }
+      }
+    }
+    __syncthreads();
+  }
+}
+
 // y = silu(gate) * up over separate operands -- GR00T's SwiGLU MLP, where the
 // two projections are distinct tensors rather than the packed `gate_up` that
 // `geglu` splits.
@@ -164,6 +306,39 @@ __global__ void euler_update_kernel(const bf16* state, const bf16* velocity, bf1
 // `scale_by_sqrt_width` is pi05's Gemma convention; GR00T's Qwen3-VL table is
 // consumed unscaled (cuda-new's `EmbeddingScale::None`), and the two differ
 // numerically, so the caller states which it wants.
+__global__ void embedding_vec_kernel(const bf16* table, const uint32_t* ids, bf16* y,
+                                     int tokens, int width, uint32_t vocab,
+                                     int scale_by_sqrt_width) {
+  const int64_t row_v = width / 8;
+  const int64_t vcount = static_cast<int64_t>(tokens) * row_v;
+  const float normalizer = scale_by_sqrt_width ? sqrtf(static_cast<float>(width)) : 1.0f;
+  const uint4* tv = reinterpret_cast<const uint4*>(table);
+  uint4* yv = reinterpret_cast<uint4*>(y);
+  for (int64_t v = global_index(); v < vcount; v += grid_stride()) {
+    const int64_t token = v / row_v;
+    const int64_t vcol = v - token * row_v;
+    const uint32_t id = ids[token];
+    if (id < vocab) {
+      const uint4 tq = tv[static_cast<int64_t>(id) * row_v + vcol];
+      if (scale_by_sqrt_width) {
+        const uint32_t tw[4] = {tq.x, tq.y, tq.z, tq.w};
+        uint32_t r[4] = {0u, 0u, 0u, 0u};
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const int sh = (j & 1) * 16;
+          const float val = bf16_to_f32(static_cast<uint16_t>(tw[j >> 1] >> sh)) * normalizer;
+          r[j >> 1] |= static_cast<uint32_t>(f32_to_bf16(val)) << sh;
+        }
+        yv[v] = uint4{r[0], r[1], r[2], r[3]};
+      } else {
+        yv[v] = tq;
+      }
+    } else {
+      yv[v] = uint4{0u, 0u, 0u, 0u};
+    }
+  }
+}
+
 __global__ void embedding_kernel(const bf16* table, const uint32_t* ids, bf16* y, int tokens,
                                  int width, uint32_t vocab, int scale_by_sqrt_width) {
   const int64_t count = static_cast<int64_t>(tokens) * width;
@@ -224,10 +399,83 @@ __global__ void rgb_to_patches_kernel(const uint8_t* images, bf16* patches, int 
 // theta^(-pair / half), position = position_offset + token) and copy V.
 // K and V land at row `kv_row_offset + token` of [rows, kv_heads, head_dim]
 // buffers, so the same kernel fills a fresh prefix cache or appends to one.
-// Grid (tokens, q_heads + 2 kv_heads); threads loop over the head's pairs.
+//
+// Grid (tokens); one block covers every head of the token. The (cosine,
+// sine) pair depends only on (pair, position), not on the head, so the
+// per-(token, head)-block form computed each token's 128 pairs once per
+// rotating head — q_heads + kv_heads times — while pi05's language side
+// pays 9x for 601K trig evaluations per call (~10 us of a 36.6 us kernel).
+// The block builds the table in LDS once (the expressions verbatim, so the
+// values are bit-identical), then threads stride the (head, pair) slots.
+// Dynamic LDS: half * 2 floats.
 __global__ void split_qkv_rope_kernel(const bf16* qkv, const bf16* bias, bf16* q, bf16* k,
                                       bf16* v, int q_heads, int kv_heads, int head_dim,
                                       float theta, int position_offset, int kv_row_offset) {
+  const int token = blockIdx.x;
+  const int half = head_dim / 2;
+  const int heads = q_heads + 2 * kv_heads;
+  const int64_t q_width = static_cast<int64_t>(q_heads) * head_dim;
+  const int64_t kv_width = static_cast<int64_t>(kv_heads) * head_dim;
+  const int64_t row = static_cast<int64_t>(token) * (q_width + 2 * kv_width);
+  const int position = position_offset + token;
+
+  extern __shared__ float trig[];  // [2 * half]: cosine then sine.
+  for (int pair = threadIdx.x; pair < half; pair += blockDim.x) {
+    const float frequency = powf(theta, -static_cast<float>(pair) / half);
+    float sine, cosine;
+    sincosf(position * frequency, &sine, &cosine);
+    trig[pair] = cosine;
+    trig[half + pair] = sine;
+  }
+  __syncthreads();
+
+  const int slots = heads * half;
+  for (int slot = threadIdx.x; slot < slots; slot += blockDim.x) {
+    const int head = slot / half;
+    const int pair = slot - head * half;
+    int64_t column;  // offset of this head inside the packed projection
+    bf16* destination;
+    bool rotate = true;
+    if (head < q_heads) {
+      column = static_cast<int64_t>(head) * head_dim;
+      destination = q + (static_cast<int64_t>(token) * q_heads + head) * head_dim;
+    } else if (head < q_heads + kv_heads) {
+      const int h = head - q_heads;
+      column = q_width + static_cast<int64_t>(h) * head_dim;
+      destination = k + (static_cast<int64_t>(kv_row_offset + token) * kv_heads + h) * head_dim;
+    } else {
+      const int h = head - q_heads - kv_heads;
+      column = q_width + kv_width + static_cast<int64_t>(h) * head_dim;
+      destination = v + (static_cast<int64_t>(kv_row_offset + token) * kv_heads + h) * head_dim;
+      rotate = false;
+    }
+    float first = ld(qkv, row + column + pair);
+    float second = ld(qkv, row + column + half + pair);
+    if (bias != nullptr) {
+      first += ld(bias, column + pair);
+      second += ld(bias, column + half + pair);
+    }
+    if (rotate) {
+      const float cosine = trig[pair];
+      const float sine = trig[half + pair];
+      destination[pair] = f32_to_bf16(first * cosine - second * sine);
+      destination[half + pair] = f32_to_bf16(second * cosine + first * sine);
+    } else {
+      destination[pair] = f32_to_bf16(first);
+      destination[half + pair] = f32_to_bf16(second);
+    }
+  }
+}
+
+// The same split + RoPE with no shared table, for head widths whose table
+// would not fit a block's LDS budget: every thread evaluates its own
+// (cosine, sine) pair, so the dynamic shared request is zero and any even
+// head_dim launches. Grid (tokens, q_heads + 2 kv_heads); the expressions
+// are verbatim, so the result is bit-identical to the table kernel above.
+__global__ void split_qkv_rope_wide_kernel(const bf16* qkv, const bf16* bias, bf16* q, bf16* k,
+                                           bf16* v, int q_heads, int kv_heads, int head_dim,
+                                           float theta, int position_offset,
+                                           int kv_row_offset) {
   const int token = blockIdx.x;
   const int head = blockIdx.y;
   const int half = head_dim / 2;
@@ -417,6 +665,36 @@ __global__ void gather_rows_kernel(const bf16* input, const uint32_t* indices, b
 // Scatter whole rows of `source` into the rows of `destination` named by u32
 // `indices`, replacing or accumulating. The indices GR00T scatters by are a
 // permutation of distinct rows, so accumulation needs no atomics.
+__global__ void scatter_rows_vec_kernel(bf16* destination, const uint32_t* indices,
+                                        const bf16* source, int rows, int cols, int accumulate) {
+  const int64_t row_v = cols / 8;
+  const int64_t vcount = static_cast<int64_t>(rows) * row_v;
+  uint4* dv = reinterpret_cast<uint4*>(destination);
+  const uint4* sv = reinterpret_cast<const uint4*>(source);
+  for (int64_t v = global_index(); v < vcount; v += grid_stride()) {
+    const int64_t row = v / row_v;
+    const int64_t vcol = v - row * row_v;
+    const int64_t target_v = static_cast<int64_t>(indices[row]) * row_v + vcol;
+    const uint4 sq = sv[v];
+    if (accumulate) {
+      const uint4 dq = dv[target_v];
+      const uint32_t dw[4] = {dq.x, dq.y, dq.z, dq.w};
+      const uint32_t sw[4] = {sq.x, sq.y, sq.z, sq.w};
+      uint32_t r[4] = {0u, 0u, 0u, 0u};
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const int sh = (j & 1) * 16;
+        const float d = bf16_to_f32(static_cast<uint16_t>(dw[j >> 1] >> sh));
+        const float s = bf16_to_f32(static_cast<uint16_t>(sw[j >> 1] >> sh));
+        r[j >> 1] |= static_cast<uint32_t>(f32_to_bf16(d + s)) << sh;
+      }
+      dv[target_v] = uint4{r[0], r[1], r[2], r[3]};
+    } else {
+      dv[target_v] = sq;
+    }
+  }
+}
+
 __global__ void scatter_rows_kernel(bf16* destination, const uint32_t* indices, const bf16* source,
                                     int rows, int cols, int accumulate) {
   const int64_t count = static_cast<int64_t>(rows) * cols;
@@ -439,6 +717,20 @@ __global__ void copy_columns_kernel(const bf16* src, bf16* dst, int rows, int sr
     const int64_t row = i / src_cols;
     const int64_t col = i % src_cols;
     dst[row * dst_cols + dst_col + col] = src[i];
+  }
+}
+
+// Copy `rows x cols` elements whose source rows sit `src_row_stride` apart
+// into a dense `rows x cols` destination. This is what materializing a
+// column section of a packed qkv projection costs on the rare path that
+// needs dense k/v; the common path reads the section in place.
+__global__ void copy_rows_strided_kernel(const bf16* src, bf16* dst, int64_t rows, int cols,
+                                         int64_t src_row_stride) {
+  const int64_t count = rows * cols;
+  for (int64_t i = global_index(); i < count; i += grid_stride()) {
+    const int64_t row = i / cols;
+    const int64_t col = i % cols;
+    dst[i] = src[row * src_row_stride + col];
   }
 }
 
@@ -483,8 +775,205 @@ extern "C" int apxinf_hip_native_bias_activation(const void* x, const void* bias
 extern "C" int apxinf_hip_native_geglu(const void* gate_up, void* y, int64_t rows, int inner,
                                        void* stream) {
   if (rows <= 0 || inner <= 0) return kInvalidArgument;
+  // The vectorized kernel's per-row unit count requires `inner % 8 == 0`, and
+  // uint4 requires 16-byte alignment of both halves of every row, which the
+  // base pointer and an even `inner` together provide (`inner` is a multiple
+  // of 8, so the up half starts at a multiple of 16 bytes into the row).
+  if (inner % 8 == 0 && (reinterpret_cast<uintptr_t>(gate_up) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(y) & 15u) == 0) {
+    geglu_vec_kernel<<<elementwise_grid(rows * (inner / 8)), kElementwiseBlock, 0,
+                       as_stream(stream)>>>(in(gate_up), out(y), rows, inner);
+    return last_launch_status();
+  }
   geglu_kernel<<<elementwise_grid(rows * inner), kElementwiseBlock, 0, as_stream(stream)>>>(
       in(gate_up), out(y), rows, inner);
+  return last_launch_status();
+}
+
+// `apxinf_hip_native_geglu` with the output stored k-major: y^T[inner, stride]
+// with `stride >= rows` the caller's padded row count (see the kernel's
+// comment for why the padding exists). Feeds `apxinf_hip_gemm_nt`; see the
+// kernels' comments for why one shape wants the pair.
+extern "C" int apxinf_hip_native_geglu_transposed(const void* gate_up, void* yt, int64_t rows,
+                                                  int inner, int stride, void* stream) {
+  if (rows <= 0 || inner <= 0) return kInvalidArgument;
+  if (rows > (1 << 30)) return kInvalidArgument;
+  // The tiled kernel's contracts: `inner % 128 == 0` for whole column tiles,
+  // `stride % 16 == 0 && stride >= rows` for the 32-B-aligned strips,
+  // `rows <= (1 << 30)` (the guard above) to keep the tile and grid
+  // arithmetic inside the kernel's integer types, and 16-byte alignment for
+  // the uint4 loads and the row-pair stores. Every geglu width in π0.5 is a
+  // multiple of 128 (language 16384), so the m-major kernel stays the general
+  // fallback.
+  if (inner % 128 != 0 || stride % 16 != 0 || stride < rows ||
+      (reinterpret_cast<uintptr_t>(gate_up) & 15u) != 0 ||
+      (reinterpret_cast<uintptr_t>(yt) & 15u) != 0) {
+    return kInvalidArgument;
+  }
+  const int64_t tiles = ((rows + 63) / 64) * (inner / 128);
+  // `tiles * kElementwiseBlock` asks for one block per tile;
+  // `elementwise_grid` caps it at kMaxGrid and the kernel's per-block loop
+  // covers the rest.
+  geglu_vec_transposed_kernel<<<elementwise_grid(tiles * kElementwiseBlock),
+                                kElementwiseBlock, 0, as_stream(stream)>>>(
+      in(gate_up), out(yt), rows, inner, stride);
+  return last_launch_status();
+}
+
+__global__ void gather_rows_concat_vec_kernel(const bf16* first, const bf16* second,
+                                              const uint32_t* indices, bf16* y, int rows,
+                                              int cols_each) {
+  const int64_t half_v = cols_each / 8;
+  const int64_t row_v = half_v * 2;
+  const int64_t vcount = static_cast<int64_t>(rows) * row_v;
+  const uint4* fv = reinterpret_cast<const uint4*>(first);
+  const uint4* sv = reinterpret_cast<const uint4*>(second);
+  uint4* yv = reinterpret_cast<uint4*>(y);
+  for (int64_t v = global_index(); v < vcount; v += grid_stride()) {
+    const int64_t row = v / row_v;
+    const int64_t vcol = v - row * row_v;
+    const int64_t src_row = static_cast<int64_t>(indices[row]);
+    if (vcol < half_v) {
+      yv[v] = fv[src_row * half_v + vcol];
+    } else {
+      yv[v] = sv[src_row * half_v + (vcol - half_v)];
+    }
+  }
+}
+
+__global__ void gather_rows_concat_kernel(const bf16* first, const bf16* second,
+                                          const uint32_t* indices, bf16* y, int rows,
+                                          int cols_each) {
+  const int cols = cols_each * 2;
+  const int64_t count = static_cast<int64_t>(rows) * cols;
+  for (int64_t i = global_index(); i < count; i += grid_stride()) {
+    const int64_t row = i / cols;
+    const int64_t col = i % cols;
+    const int64_t src_row = static_cast<int64_t>(indices[row]);
+    if (col < cols_each) {
+      y[i] = first[src_row * cols_each + col];
+    } else {
+      y[i] = second[src_row * cols_each + (col - cols_each)];
+    }
+  }
+}
+
+__global__ void gather_concat_and_pool_vec_kernel(
+    const bf16* __restrict__ first, const bf16* __restrict__ second,
+    const uint32_t* __restrict__ indices, const unsigned char* __restrict__ valid,
+    bf16* __restrict__ gathered, bf16* __restrict__ query, int tokens, int slots, int cols_each) {
+  const int64_t half_v = cols_each / 8;
+  const int64_t row_v = half_v * 2;
+  const int64_t vcount = static_cast<int64_t>(tokens) * row_v;
+  const uint4* fv = reinterpret_cast<const uint4*>(first);
+  const uint4* sv = reinterpret_cast<const uint4*>(second);
+  uint4* gv = reinterpret_cast<uint4*>(gathered);
+  uint4* qv = reinterpret_cast<uint4*>(query);
+  const int64_t step = grid_stride();
+  for (int64_t v = global_index(); v < vcount; v += step) {
+    const int64_t t = v / row_v;
+    const int64_t vcol = v - t * row_v;
+    const bool is_first = (vcol < half_v);
+    const uint4* src = is_first ? fv : sv;
+    const int64_t src_vcol = is_first ? vcol : (vcol - half_v);
+    int kept = 0;
+    float sum[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int s = 0; s < slots; ++s) {
+      const int64_t row = t * slots + s;
+      const int64_t src_row = static_cast<int64_t>(indices[row]);
+      const uint4 xq = src[src_row * half_v + src_vcol];
+      gv[row * row_v + vcol] = xq;
+      if (valid[row] != 0) {
+        const uint32_t xw[4] = {xq.x, xq.y, xq.z, xq.w};
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const int sh = (j & 1) * 16;
+          sum[j] += bf16_to_f32(static_cast<uint16_t>(xw[j >> 1] >> sh));
+        }
+        ++kept;
+      }
+    }
+    const float inv = 1.0f / static_cast<float>(kept > 0 ? kept : 1);
+    uint32_t r[4] = {0u, 0u, 0u, 0u};
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int sh = (j & 1) * 16;
+      r[j >> 1] |= static_cast<uint32_t>(f32_to_bf16(sum[j] * inv)) << sh;
+    }
+    qv[v] = uint4{r[0], r[1], r[2], r[3]};
+  }
+}
+
+__global__ void gather_concat_and_pool_kernel(
+    const bf16* __restrict__ first, const bf16* __restrict__ second,
+    const uint32_t* __restrict__ indices, const unsigned char* __restrict__ valid,
+    bf16* __restrict__ gathered, bf16* __restrict__ query, int tokens, int slots, int cols_each) {
+  const int cols = cols_each * 2;
+  const int64_t count = static_cast<int64_t>(tokens) * cols;
+  for (int64_t i = global_index(); i < count; i += grid_stride()) {
+    const int64_t t = i / cols;
+    const int col = static_cast<int>(i - t * cols);
+    const bool is_first = (col < cols_each);
+    const bf16* src = is_first ? first : second;
+    const int src_col = is_first ? col : (col - cols_each);
+    int kept = 0;
+    float sum = 0.0f;
+    for (int s = 0; s < slots; ++s) {
+      const int64_t row = t * slots + s;
+      const int64_t src_row = static_cast<int64_t>(indices[row]);
+      const bf16 val = src[src_row * cols_each + src_col];
+      gathered[row * cols + col] = val;
+      if (valid[row] != 0) {
+        sum += bf16_to_f32(val);
+        ++kept;
+      }
+    }
+    const float inv = 1.0f / static_cast<float>(kept > 0 ? kept : 1);
+    query[i] = f32_to_bf16(sum * inv);
+  }
+}
+
+extern "C" int apxinf_hip_native_gather_rows_concat_and_pool(
+    const void* first, const void* second, const void* indices, const void* valid,
+    void* gathered, void* query, int tokens, int slots, int cols_each, void* stream) {
+  if (tokens <= 0 || slots <= 0 || cols_each <= 0) return kInvalidArgument;
+  if (cols_each % 8 == 0 && (reinterpret_cast<uintptr_t>(first) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(second) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(gathered) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(query) & 15u) == 0) {
+    const int64_t vcount = static_cast<int64_t>(tokens) * ((cols_each * 2) / 8);
+    gather_concat_and_pool_vec_kernel<<<elementwise_grid(vcount), kElementwiseBlock, 0,
+                                        as_stream(stream)>>>(
+        in(first), in(second), static_cast<const uint32_t*>(indices),
+        static_cast<const unsigned char*>(valid), out(gathered), out(query), tokens, slots,
+        cols_each);
+    return last_launch_status();
+  }
+  const int64_t count = static_cast<int64_t>(tokens) * (cols_each * 2);
+  gather_concat_and_pool_kernel<<<elementwise_grid(count), kElementwiseBlock, 0,
+                                  as_stream(stream)>>>(
+      in(first), in(second), static_cast<const uint32_t*>(indices),
+      static_cast<const unsigned char*>(valid), out(gathered), out(query), tokens, slots,
+      cols_each);
+  return last_launch_status();
+}
+
+extern "C" int apxinf_hip_native_gather_rows_concat(const void* first, const void* second,
+                                                    const void* indices, void* y, int rows,
+                                                    int cols_each, void* stream) {
+  if (rows <= 0 || cols_each <= 0) return kInvalidArgument;
+  if (cols_each % 8 == 0 && (reinterpret_cast<uintptr_t>(first) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(second) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(y) & 15u) == 0) {
+    const int64_t vcount = static_cast<int64_t>(rows) * (cols_each / 4);
+    gather_rows_concat_vec_kernel<<<elementwise_grid(vcount), kElementwiseBlock, 0,
+                                    as_stream(stream)>>>(
+        in(first), in(second), static_cast<const uint32_t*>(indices), out(y), rows, cols_each);
+    return last_launch_status();
+  }
+  const int64_t count = static_cast<int64_t>(rows) * (cols_each * 2);
+  gather_rows_concat_kernel<<<elementwise_grid(count), kElementwiseBlock, 0, as_stream(stream)>>>(
+      in(first), in(second), static_cast<const uint32_t*>(indices), out(y), rows, cols_each);
   return last_launch_status();
 }
 
@@ -501,6 +990,14 @@ extern "C" int apxinf_hip_native_scatter_rows(void* destination, const void* ind
                                               const void* source, int rows, int cols,
                                               int accumulate, void* stream) {
   if (rows <= 0 || cols <= 0) return kInvalidArgument;
+  if (cols % 8 == 0 && (reinterpret_cast<uintptr_t>(destination) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(source) & 15u) == 0) {
+    scatter_rows_vec_kernel<<<elementwise_grid(static_cast<int64_t>(rows) * (cols / 8)),
+                              kElementwiseBlock, 0, as_stream(stream)>>>(
+        out(destination), static_cast<const uint32_t*>(indices), in(source), rows, cols,
+        accumulate);
+    return last_launch_status();
+  }
   scatter_rows_kernel<<<elementwise_grid(static_cast<int64_t>(rows) * cols), kElementwiseBlock, 0,
                         as_stream(stream)>>>(out(destination),
                                              static_cast<const uint32_t*>(indices), in(source),
@@ -516,6 +1013,67 @@ extern "C" int apxinf_hip_native_copy_columns(const void* src, void* dst, int ro
   copy_columns_kernel<<<elementwise_grid(static_cast<int64_t>(rows) * src_cols), kElementwiseBlock,
                         0, as_stream(stream)>>>(in(src), out(dst), rows, src_cols, dst_cols,
                                                 dst_col);
+  return last_launch_status();
+}
+
+
+
+// SwiGLU over a packed `[rows, 2 * inner]` projection whose rows are
+// `[gate | up]`: `out = silu(gate) * up`. The action expert's gate and up
+// projections consume the same input, so one [rows, in] x [in, 2 * inner]
+// GEMM (211 GB/s measured against 138 for each narrow half) writes this
+// layout directly and this kernel splits it in flight — no second GEMM, no
+// separate silu_mul pass over two tensors.
+__global__ void packed_silu_mul_kernel(const bf16* x, bf16* y, int64_t rows, int inner) {
+  const int64_t count = rows * inner;
+  for (int64_t i = global_index(); i < count; i += grid_stride()) {
+    const int64_t row = i / inner;
+    const int col = static_cast<int>(i - row * inner);
+    const int64_t base = row * 2 * inner;
+    const float g = bf16_to_f32(x[base + col]);
+    const float u = bf16_to_f32(x[base + inner + col]);
+    y[i] = f32_to_bf16(g / (1.0f + expf(-g)) * u);
+  }
+}
+
+__global__ void packed_silu_mul_vec_kernel(const bf16* x, bf16* y, int64_t rows, int inner) {
+  const int64_t row_v = inner / 8;
+  const int64_t row = static_cast<int64_t>(blockIdx.y);
+  const int64_t vc = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (row >= rows || vc >= row_v) return;
+  const uint4* xv = reinterpret_cast<const uint4*>(x);
+  uint4* yv = reinterpret_cast<uint4*>(y);
+  const int64_t base = row * (2 * row_v) + vc;
+  const uint4 gq = xv[base];
+  const uint4 uq = xv[base + row_v];
+  const uint32_t gw[4] = {gq.x, gq.y, gq.z, gq.w};
+  const uint32_t uw[4] = {uq.x, uq.y, uq.z, uq.w};
+  uint32_t r[4] = {0u, 0u, 0u, 0u};
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const int sh = (j & 1) * 16;
+    const float g = bf16_to_f32(static_cast<uint16_t>(gw[j >> 1] >> sh));
+    const float u = bf16_to_f32(static_cast<uint16_t>(uw[j >> 1] >> sh));
+    r[j >> 1] |= static_cast<uint32_t>(f32_to_bf16(g / (1.0f + expf(-g)) * u)) << sh;
+  }
+  yv[row * row_v + vc] = uint4{r[0], r[1], r[2], r[3]};
+}
+
+extern "C" int apxinf_hip_native_packed_silu_mul(const void* x, void* y, int64_t rows, int inner,
+                                                 void* stream) {
+  if (rows <= 0 || inner <= 0) return kInvalidArgument;
+  const int64_t count = rows * inner;
+  const bool aligned = ((reinterpret_cast<uintptr_t>(x) & 15u) == 0) &&
+                       ((reinterpret_cast<uintptr_t>(y) & 15u) == 0);
+  if (inner % 8 == 0 && aligned && (count / 8) >= 16384 && rows <= 65535) {
+    const unsigned gx = static_cast<unsigned>(((inner / 8) + kElementwiseBlock - 1) / kElementwiseBlock);
+    dim3 grid(gx, static_cast<unsigned>(rows), 1);
+    packed_silu_mul_vec_kernel<<<grid, kElementwiseBlock, 0,
+                                 as_stream(stream)>>>(in(x), out(y), rows, inner);
+    return last_launch_status();
+  }
+  packed_silu_mul_kernel<<<elementwise_grid(count), kElementwiseBlock, 0, as_stream(stream)>>>(
+      in(x), out(y), rows, inner);
   return last_launch_status();
 }
 
@@ -538,6 +1096,26 @@ extern "C" int apxinf_hip_native_silu_mul(const void* gate, const void* up, void
   return last_launch_status();
 }
 
+__global__ void euler_update_masked_kernel(const bf16* state, const bf16* velocity,
+                                           const unsigned char* mask, bf16* y, int64_t count,
+                                           int64_t cols, float dt) {
+  for (int64_t i = global_index(); i < count; i += grid_stride()) {
+    const int64_t c = i % cols;
+    const float v = (mask == nullptr || mask[c] != 0) ? (ld(state, i) + dt * ld(velocity, i)) : 0.0f;
+    y[i] = f32_to_bf16(v);
+  }
+}
+
+extern "C" int apxinf_hip_native_euler_update_masked(const void* state, const void* velocity,
+                                                     const void* mask, void* y, int64_t rows,
+                                                     int64_t cols, float dt, void* stream) {
+  if (rows <= 0 || cols <= 0) return kInvalidArgument;
+  const int64_t count = rows * cols;
+  euler_update_masked_kernel<<<elementwise_grid(count), kElementwiseBlock, 0, as_stream(stream)>>>(
+      in(state), in(velocity), static_cast<const unsigned char*>(mask), out(y), count, cols, dt);
+  return last_launch_status();
+}
+
 extern "C" int apxinf_hip_native_euler_update(const void* state, const void* velocity, void* y,
                                               int64_t count, float dt, void* stream) {
   if (count <= 0) return kInvalidArgument;
@@ -546,10 +1124,167 @@ extern "C" int apxinf_hip_native_euler_update(const void* state, const void* vel
   return last_launch_status();
 }
 
+
+// A gated residual, broadcast per column: `y[r, c] = residual[r, c] + gate[c] *
+// projection[r, c]`. MolmoAct2's action expert applies three of these per block
+// (self-attention, cross-attention, MLP), with the gate a `[width]` vector the
+// step's modulation produced, so the scale never materializes as a matrix.
+__global__ void gated_residual_kernel(const bf16* residual, const bf16* gate,
+                                      const bf16* projection, bf16* y, int64_t rows, int cols) {
+  const int64_t count = rows * cols;
+  for (int64_t i = global_index(); i < count; i += grid_stride()) {
+    const int c = static_cast<int>(i % cols);
+    y[i] = f32_to_bf16(ld(residual, i) + ld(gate, c) * ld(projection, i));
+  }
+}
+
+// `gate_offset` picks the `[width]` gate out of a wider modulation row; see
+// `apxinf_hip_native_ada_rms_norm`'s note on why the offsets exist.
+
+// The Molmo adapter's pooling query: the validity-weighted mean over the
+// `slots` patches a pooled token covers,
+//   y[t, c] = sum_s valid[t, s] * x[t, s, c] / max(1, sum_s valid[t, s]).
+// The 27-wide patch grid does not divide into 2x2 windows, so edge tokens have
+// missing patches; the invalid feature rows are zero, which is why the divisor
+// has to count them out rather than divide by `slots`.
+__global__ void pooled_query_vec_kernel(const bf16* x, const unsigned char* valid, bf16* y,
+                                        int64_t tokens, int slots, int width) {
+  const int64_t row_v = width / 8;
+  const int64_t vcount = tokens * row_v;
+  uint4* yv = reinterpret_cast<uint4*>(y);
+  for (int64_t v = global_index(); v < vcount; v += grid_stride()) {
+    const int64_t t = v / row_v;
+    const int64_t vcol = v - t * row_v;
+    const uint4* window = reinterpret_cast<const uint4*>(x + (t * slots) * width);
+    int kept = 0;
+    float sum[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int s = 0; s < slots; ++s) {
+      if (valid[t * slots + s] == 0) continue;
+      const uint4 xq = window[static_cast<int64_t>(s) * row_v + vcol];
+      const uint32_t xw[4] = {xq.x, xq.y, xq.z, xq.w};
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const int sh = (j & 1) * 16;
+        sum[j] += bf16_to_f32(static_cast<uint16_t>(xw[j >> 1] >> sh));
+      }
+      ++kept;
+    }
+    const float inv = 1.0f / static_cast<float>(kept > 0 ? kept : 1);
+    uint32_t r[4] = {0u, 0u, 0u, 0u};
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int sh = (j & 1) * 16;
+      r[j >> 1] |= static_cast<uint32_t>(f32_to_bf16(sum[j] * inv)) << sh;
+    }
+    yv[v] = uint4{r[0], r[1], r[2], r[3]};
+  }
+}
+
+__global__ void pooled_query_kernel(const bf16* x, const unsigned char* valid, bf16* y,
+                                    int64_t tokens, int slots, int width) {
+  const int64_t count = tokens * width;
+  for (int64_t i = global_index(); i < count; i += grid_stride()) {
+    const int64_t t = i / width;
+    const int c = static_cast<int>(i - t * width);
+    const bf16* window = x + (t * slots) * width;
+    int kept = 0;
+    float sum = 0.0f;
+    for (int s = 0; s < slots; ++s) {
+      if (valid[t * slots + s] == 0) continue;
+      sum += bf16_to_f32(window[static_cast<int64_t>(s) * width + c]);
+      ++kept;
+    }
+    y[i] = f32_to_bf16(sum / static_cast<float>(kept > 0 ? kept : 1));
+  }
+}
+
+
+// Zero the columns a per-plan byte mask marks inactive:
+//   y[r, c] = mask[c] != 0 ? x[r, c] : 0.
+// MolmoAct2's flow loop re-masks the trajectory after every Euler step so the
+// action dimensions a checkpoint does not use (`mask_action_dim_padding`) stay
+// zero: `action_embed` mixes all 32 state columns, so a padded column left
+// carrying noise would perturb the real ones.
+__global__ void column_mask_kernel(const bf16* x, const unsigned char* mask, bf16* y, int64_t rows,
+                                   int cols) {
+  const int64_t count = rows * cols;
+  for (int64_t i = global_index(); i < count; i += grid_stride()) {
+    const int c = static_cast<int>(i % static_cast<int64_t>(cols));
+    const float v = mask[c] != 0 ? bf16_to_f32(x[i]) : 0.0f;
+    y[i] = f32_to_bf16(v);
+  }
+}
+
+extern "C" int apxinf_hip_native_column_mask(const void* x, const void* mask, void* y, int64_t rows,
+                                             int cols, void* stream) {
+  if (rows <= 0 || cols <= 0) return kInvalidArgument;
+  const int64_t count = rows * cols;
+  column_mask_kernel<<<elementwise_grid(count), kElementwiseBlock, 0, as_stream(stream)>>>(
+      in(x), static_cast<const unsigned char*>(mask), out(y), rows, cols);
+  return last_launch_status();
+}
+
+extern "C" int apxinf_hip_native_pooled_query(const void* x, const void* valid, void* y,
+                                              int64_t tokens, int slots, int width,
+                                              void* stream) {
+  if (tokens <= 0 || slots <= 0 || width <= 0) return kInvalidArgument;
+  if (width % 8 == 0 && (reinterpret_cast<uintptr_t>(x) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(y) & 15u) == 0) {
+    pooled_query_vec_kernel<<<elementwise_grid(tokens * (width / 8)), kElementwiseBlock, 0,
+                              as_stream(stream)>>>(
+        in(x), static_cast<const unsigned char*>(valid), out(y), tokens, slots, width);
+    return last_launch_status();
+  }
+  const int64_t count = tokens * width;
+  pooled_query_kernel<<<elementwise_grid(count), kElementwiseBlock, 0, as_stream(stream)>>>(
+      in(x), static_cast<const unsigned char*>(valid), out(y), tokens, slots, width);
+  return last_launch_status();
+}
+
+__global__ void bias_gated_residual_kernel(const bf16* residual, const bf16* gate,
+                                           const bf16* projection, const bf16* bias, bf16* y,
+                                           int64_t rows, int cols) {
+  const int64_t count = rows * cols;
+  for (int64_t i = global_index(); i < count; i += grid_stride()) {
+    const int c = static_cast<int>(i % cols);
+    const float proj = ld(projection, i) + (bias != nullptr ? ld(bias, c) : 0.0f);
+    y[i] = f32_to_bf16(ld(residual, i) + ld(gate, c) * proj);
+  }
+}
+
+extern "C" int apxinf_hip_native_bias_gated_residual(const void* residual, const void* gate,
+                                                     const void* projection, const void* bias,
+                                                     void* y, int64_t rows, int cols,
+                                                     int gate_offset, void* stream) {
+  if (rows <= 0 || cols <= 0 || gate_offset < 0) return kInvalidArgument;
+  const int64_t count = rows * cols;
+  bias_gated_residual_kernel<<<elementwise_grid(count), kElementwiseBlock, 0, as_stream(stream)>>>(
+      in(residual), in(gate) + gate_offset, in(projection), in(bias), out(y), rows, cols);
+  return last_launch_status();
+}
+
+extern "C" int apxinf_hip_native_gated_residual(const void* residual, const void* gate,
+                                                const void* projection, void* y, int64_t rows,
+                                                int cols, int gate_offset, void* stream) {
+  if (rows <= 0 || cols <= 0 || gate_offset < 0) return kInvalidArgument;
+  const int64_t count = rows * cols;
+  gated_residual_kernel<<<elementwise_grid(count), kElementwiseBlock, 0, as_stream(stream)>>>(
+      in(residual), in(gate) + gate_offset, in(projection), out(y), rows, cols);
+  return last_launch_status();
+}
+
 extern "C" int apxinf_hip_native_embedding(const void* table, const void* ids, void* y, int tokens,
                                            int width, uint32_t vocab, int scale_by_sqrt_width,
                                            void* stream) {
   if (tokens <= 0 || width <= 0 || vocab == 0) return kInvalidArgument;
+  if (width % 8 == 0 && (reinterpret_cast<uintptr_t>(table) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(y) & 15u) == 0) {
+    const int64_t vcount = static_cast<int64_t>(tokens) * (width / 8);
+    embedding_vec_kernel<<<elementwise_grid(vcount), kElementwiseBlock, 0, as_stream(stream)>>>(
+        in(table), static_cast<const uint32_t*>(ids), out(y), tokens, width, vocab,
+        scale_by_sqrt_width);
+    return last_launch_status();
+  }
   const int64_t count = static_cast<int64_t>(tokens) * width;
   embedding_kernel<<<elementwise_grid(count), kElementwiseBlock, 0, as_stream(stream)>>>(
       in(table), static_cast<const uint32_t*>(ids), out(y), tokens, width, vocab,
@@ -584,14 +1319,29 @@ extern "C" int apxinf_hip_native_rgb_to_patches(const void* images, void* patche
 extern "C" int apxinf_hip_native_split_qkv_rope(const void* qkv, const void* bias, void* q, void* k,
                                                 void* v, int tokens, int q_heads, int kv_heads,
                                                 int head_dim, float theta, int position_offset,
-                                                int kv_row_offset, void* stream) {
+                                                int kv_row_offset, int use_trig_table,
+                                                void* stream) {
   if (tokens <= 0 || q_heads <= 0 || kv_heads <= 0 || head_dim <= 0 || head_dim % 2 != 0 ||
       position_offset < 0 || kv_row_offset < 0) {
     return kInvalidArgument;
   }
   const int half = head_dim / 2;
-  const int block = half >= kAttentionBlock ? kAttentionBlock : ((half + 31) / 32) * 32;
-  split_qkv_rope_kernel<<<dim3(tokens, q_heads + 2 * kv_heads), block, 0, as_stream(stream)>>>(
+  const int block = 512;
+  // The table kernel requests `head_dim * sizeof(float)` of dynamic LDS per
+  // block, which the public contract (any positive even head_dim) can exceed:
+  // a device with a 64 KiB per-block budget cannot launch one for a 32768-wide
+  // head. The caller passes `use_trig_table` -- whether the table fits its
+  // per-block budget -- because computing that product here overflowed `int`
+  // for the widest extents the entry accepts.
+  if (use_trig_table) {
+    split_qkv_rope_kernel<<<tokens, block, half * 2 * sizeof(float), as_stream(stream)>>>(
+        in(qkv), in(bias), out(q), out(k), out(v), q_heads, kv_heads, head_dim, theta,
+        position_offset, kv_row_offset);
+    return last_launch_status();
+  }
+  const int wide_block = half >= block ? block : ((half + 31) / 32) * 32;
+  split_qkv_rope_wide_kernel<<<dim3(tokens, q_heads + 2 * kv_heads), wide_block, 0,
+                               as_stream(stream)>>>(
       in(qkv), in(bias), out(q), out(k), out(v), q_heads, kv_heads, head_dim, theta,
       position_offset, kv_row_offset);
   return last_launch_status();
@@ -603,6 +1353,47 @@ extern "C" int apxinf_hip_native_split_qkv_bias(const void* qkv, const void* bia
   if (tokens <= 0 || width <= 0) return kInvalidArgument;
   split_qkv_bias_kernel<<<tokens, kElementwiseBlock, 0, as_stream(stream)>>>(
       in(qkv), in(bias), out(q), out(k), out(v), width);
+  return last_launch_status();
+}
+
+// Split a packed [tokens, qw + kw + vw] projection into q/k/v with explicit,
+// possibly unequal widths: the equal-thirds `split_qkv_bias_kernel` cannot
+// serve the text projection (4096/1024/1024 for 32 q heads and 8 kv heads of
+// 128). Pure bf16 copy, no bias, no rounding -- bit-identical to reading the
+// columns the separate GEMMs would have produced. Same per-token block shape
+// as the vision split.
+__global__ void split_qkv_widths_kernel(const bf16* qkv, bf16* q, bf16* k, bf16* v, int qw,
+                                        int kw, int vw) {
+  const int64_t token = blockIdx.x;
+  const int fused = qw + kw + vw;
+  for (int col = threadIdx.x; col < fused; col += blockDim.x) {
+    const bf16 value = qkv[token * fused + col];
+    if (col < qw) {
+      q[token * qw + col] = value;
+    } else if (col < qw + kw) {
+      k[token * kw + col - qw] = value;
+    } else {
+      v[token * vw + col - qw - kw] = value;
+    }
+  }
+}
+
+extern "C" int apxinf_hip_native_split_qkv_widths(const void* qkv, void* q, void* k, void* v,
+                                                  long tokens, int qw, int kw, int vw,
+                                                  void* stream) {
+  if (tokens <= 0 || qw <= 0 || kw <= 0 || vw <= 0) return kInvalidArgument;
+  split_qkv_widths_kernel<<<dim3(static_cast<unsigned>(tokens)), kElementwiseBlock, 0,
+                            as_stream(stream)>>>(in(qkv), out(q), out(k), out(v), qw, kw, vw);
+  return last_launch_status();
+}
+
+extern "C" int apxinf_hip_native_copy_rows_strided(const void* src, void* dst, long long rows,
+                                                   int cols, long long src_row_stride,
+                                                   void* stream) {
+  if (rows <= 0 || cols <= 0 || src_row_stride < cols) return kInvalidArgument;
+  const int64_t count = static_cast<int64_t>(rows) * cols;
+  copy_rows_strided_kernel<<<elementwise_grid(count), kElementwiseBlock, 0, as_stream(stream)>>>(
+      in(src), out(dst), rows, cols, src_row_stride);
   return last_launch_status();
 }
 

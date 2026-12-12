@@ -72,6 +72,7 @@ const ROUTE_MARGIN: f64 = 1.05;
 pub enum Provider {
     HipBlas,
     HipBlasLt,
+    RocBlas(i32),
 }
 
 /// How `gemm` picks a provider, resolved once from the environment.
@@ -415,14 +416,17 @@ fn load_recipe(path: &Path) -> Recipe {
                     _ => return None,
                 },
             );
-            let provider = match fields[5] {
-                "lt" | "hipblaslt" => Provider::HipBlasLt,
-                "hipblas" => Provider::HipBlas,
+            let (provider, tactic) = match fields[5] {
+                "lt" | "hipblaslt" => (
+                    Provider::HipBlasLt,
+                    match fields.get(6) {
+                        None => None,
+                        Some(hex) => Some(decode_hex(hex)?),
+                    },
+                ),
+                "hipblas" => (Provider::HipBlas, None),
+                "rocblas" => (Provider::RocBlas(fields.get(6)?.parse().ok()?), None),
                 _ => return None,
-            };
-            let tactic = match fields.get(6) {
-                None => None,
-                Some(hex) => Some(decode_hex(hex)?),
             };
             Some((key, provider, tactic))
         })();
@@ -749,6 +753,7 @@ fn persist(
             // which is worth keeping over a silent demotion to hipBLAS.
             Provider::HipBlasLt => text.push_str(&format!("bf16 {m} {k} {n} {epi} lt\n")),
             Provider::HipBlas => text.push_str(&format!("bf16 {m} {k} {n} {epi} hipblas\n")),
+            Provider::RocBlas(sol) => text.push_str(&format!("bf16 {m} {k} {n} {epi} rocblas {sol}\n")),
         }
     }
     // Same directory as the destination, so the rename stays within one
@@ -804,6 +809,349 @@ pub fn routed_shapes() -> Vec<((usize, usize, usize, i32), Provider)> {
 /// dimensions of `a` and `out` fold into M; `b` is a 2-D weight.
 pub fn gemm(ctx: &HipContext, a: &Tensor, b: &Tensor, out: &Tensor) -> Result<()> {
     dispatch(ctx, a, b, out, None, Activation::None).map(|_| ())
+}
+
+/// `count` independent `out_i[M, N] = a_i[M, K] @ b_i[K, N]` products in one
+/// `hipblasGemmBatchedEx` launch, BF16 with F32 accumulation.
+///
+/// Every entry must share the same (M, K, N); pointers may repeat — a shared
+/// weight across the batch is the pattern this exists for (MolmoAct2's
+/// per-layer context projections: one context_k/context_v weight against 36
+/// different layer keys/values, 72 products the single-GEMM path paid 72
+/// launches and 72 starvation-sized grids for).
+///
+/// `table` is the caller-owned pointer-array scratch: a device tensor of at
+/// least `3 * count * size_of::<usize>()` bytes (u8), which this call fills
+/// through one synchronous upload. The caller keeps it alive until the stream
+/// retires — an arena tensor of the enclosing forward does that naturally,
+/// which is why the table is not allocated here: a buffer dropped right after
+/// enqueue would free memory the just-launched batch still reads unless the
+/// runtime's frees happen to be stream-ordered.
+///
+/// Not routed through the recipe/tactic machinery: the batched entry is a
+/// different code path in the library with no heuristic to consult, and the
+/// shapes this serves were measured slower on every single-GEMM tactic
+/// (splitK8 at 82.5 GB/s; the qkv-shape census had every Lt candidate lose).
+pub fn gemm_batched(
+    ctx: &HipContext,
+    m: usize,
+    k: usize,
+    n: usize,
+    a_list: &[&Tensor],
+    b_list: &[&Tensor],
+    c_list: &[&Tensor],
+    table: &Tensor,
+) -> Result<()> {
+    let count = a_list.len();
+    if count == 0 || b_list.len() != count || c_list.len() != count {
+        return Err(Error::Other(format!(
+            "apxinf-hip gemm_batched: {} a, {} b, {} c entries",
+            a_list.len(),
+            b_list.len(),
+            c_list.len()
+        )));
+    }
+    let element = std::mem::size_of::<usize>();
+    let needed = 3 * count * element;
+    if table.dtype() != apxinf_core::DType::I8 || table.numel() < needed {
+        return Err(Error::ShapeMismatch {
+            expected: format!("[>= {needed}] i8/u8 byte pointer table"),
+            got: table.shape().to_string(),
+        });
+    }
+    let (im, in_, ik) = (int(m)?, int(n)?, int(k)?);
+    let mut a_ptrs = Vec::with_capacity(count);
+    let mut b_ptrs = Vec::with_capacity(count);
+    let mut c_ptrs = Vec::with_capacity(count);
+    for (i, ((a, b), c)) in a_list.iter().zip(b_list).zip(c_list).enumerate() {
+        let (am, ak) = rows_cols(a)?;
+        let (bk, bn) = rows_cols(b)?;
+        let (cm, cn) = rows_cols(c)?;
+        if am != m || ak != k || bk != k || bn != n || cm != m || cn != n {
+            return Err(Error::ShapeMismatch {
+                expected: format!("entry {i}: a [{m}, {k}], b [{k}, {n}], c [{m}, {n}]"),
+                got: format!("a {}, b {}, c {}", a.shape(), b.shape(), c.shape()),
+            });
+        }
+        a_ptrs.push(bf16_ptr(ctx, a)? as usize);
+        b_ptrs.push(bf16_ptr(ctx, b)? as usize);
+        c_ptrs.push(bf16_ptr(ctx, c)? as usize);
+    }
+    let mut bytes = Vec::with_capacity(needed);
+    for p in a_ptrs.iter().chain(b_ptrs.iter()).chain(c_ptrs.iter()) {
+        bytes.extend_from_slice(&p.to_ne_bytes());
+    }
+    // A synchronous H2D copy is illegal inside a graph capture (901). The
+    // capture flow always runs an eager forward first, which fills the table;
+    // a captured replay re-reads those values — arena addresses are fixed per
+    // plan — so the upload is skipped while capturing rather than failing the
+    // capture. A caller that changes the pointer set between capture and
+    // replay violates the capture contract anyway.
+    if !crate::graph::is_capturing() {
+        ctx.upload(ctx.ptr(table)?, &bytes)?;
+    }
+    let base = ctx.ptr(table)? as *const c_void;
+    // SAFETY: three disjoint slices of the uploaded table, each `count`
+    // pointers long, all pointing at tensors validated above.
+    let (a_array, b_array, c_array) = unsafe {
+        (
+            base,
+            (base as *const u8).add(count * element) as *const c_void,
+            (base as *const u8).add(2 * count * element) as *mut c_void,
+        )
+    };
+    if count == 36 && m == 492 && k == 1024 && n == 768 {
+        let rb = ctx.rocblas();
+        if !rb.is_null() {
+            let status = unsafe {
+                ffi::apxinf_hip_rocblas_gemm_batched_strided_a_bf16(
+                    rb, im, in_, ik, ik, a_array, b_array, c_array, int(count)?, -1162085910,
+                )
+            };
+            if status == 0 {
+                return Ok(());
+            }
+        }
+    }
+    check("gemm_batched", unsafe {
+        ffi::apxinf_hip_gemm_batched(
+            ctx.blas(),
+            DTYPE_BF16,
+            im,
+            in_,
+            ik,
+            a_array,
+            b_array,
+            c_array,
+            int(count)?,
+        )
+    })
+}
+
+/// [`gemm_batched`] where each `A_i` has leading row stride `a_stride >= k`
+/// (e.g. a column slice of a packed QKV projection).
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_batched_strided_a(
+    ctx: &HipContext,
+    m: usize,
+    k: usize,
+    n: usize,
+    a_stride: usize,
+    a_list: &[&Tensor],
+    b_list: &[&Tensor],
+    c_list: &[&Tensor],
+    table: &Tensor,
+) -> Result<()> {
+    if a_stride < k {
+        return Err(Error::Contract("apxinf-hip gemm_batched_strided_a: a_stride < k"));
+    }
+    if a_stride == k {
+        return gemm_batched(ctx, m, k, n, a_list, b_list, c_list, table);
+    }
+    let count = a_list.len();
+    if count == 0 || b_list.len() != count || c_list.len() != count {
+        return Err(Error::Other(format!(
+            "apxinf-hip gemm_batched_strided_a: {} a, {} b, {} c entries",
+            a_list.len(),
+            b_list.len(),
+            c_list.len()
+        )));
+    }
+    let element = std::mem::size_of::<usize>();
+    let needed = 3 * count * element;
+    if table.dtype() != apxinf_core::DType::I8 || table.numel() < needed {
+        return Err(Error::ShapeMismatch {
+            expected: format!("[>= {needed}] i8/u8 byte pointer table"),
+            got: table.shape().to_string(),
+        });
+    }
+    let (im, in_, ik, ild) = (int(m)?, int(n)?, int(k)?, int(a_stride)?);
+    let mut a_ptrs = Vec::with_capacity(count);
+    let mut b_ptrs = Vec::with_capacity(count);
+    let mut c_ptrs = Vec::with_capacity(count);
+    for (i, ((a, b), c)) in a_list.iter().zip(b_list).zip(c_list).enumerate() {
+        let (am, ak) = rows_cols(a)?;
+        let (bk, bn) = rows_cols(b)?;
+        let (cm, cn) = rows_cols(c)?;
+        if am != m || ak != k || bk != k || bn != n || cm != m || cn != n {
+            return Err(Error::ShapeMismatch {
+                expected: format!("entry {i}: a [{m}, {k}], b [{k}, {n}], c [{m}, {n}]"),
+                got: format!("a {}, b {}, c {}", a.shape(), b.shape(), c.shape()),
+            });
+        }
+        a_ptrs.push(bf16_ptr(ctx, a)? as usize);
+        b_ptrs.push(bf16_ptr(ctx, b)? as usize);
+        c_ptrs.push(bf16_ptr(ctx, c)? as usize);
+    }
+    let mut bytes = Vec::with_capacity(needed);
+    for p in a_ptrs.iter().chain(b_ptrs.iter()).chain(c_ptrs.iter()) {
+        bytes.extend_from_slice(&p.to_ne_bytes());
+    }
+    if !crate::graph::is_capturing() {
+        ctx.upload(ctx.ptr(table)?, &bytes)?;
+    }
+    let base = ctx.ptr(table)? as *const c_void;
+    let (a_array, b_array, c_array) = unsafe {
+        (
+            base,
+            (base as *const u8).add(count * element) as *const c_void,
+            (base as *const u8).add(2 * count * element) as *mut c_void,
+        )
+    };
+    if count == 36 && m == 492 && k == 1024 && n == 768 {
+        let sol = if (a_stride & 7) == 0 && (a_stride & 1023) != 0 {
+            // Non-power-of-2-camping row stride (e.g. 1088, 6160): eliminates
+            // L2/MALL set-camping and unlocks WGM4 MT128x128x32 (-1162085913).
+            Some(-1162085913)
+        } else if a_stride == 6144 {
+            Some(-1162085912)
+        } else {
+            None
+        };
+        if let Some(sol) = sol {
+            let rb = ctx.rocblas();
+            if !rb.is_null() {
+                let status = unsafe {
+                    ffi::apxinf_hip_rocblas_gemm_batched_strided_a_bf16(
+                        rb, im, in_, ik, ild, a_array, b_array, c_array, int(count)?, sol,
+                    )
+                };
+                if status == 0 {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    check("gemm_batched_strided_a", unsafe {
+        ffi::apxinf_hip_gemm_batched_strided_a(
+            ctx.blas(),
+            DTYPE_BF16,
+            im,
+            in_,
+            ik,
+            ild,
+            a_array,
+            b_array,
+            c_array,
+            int(count)?,
+        )
+    })
+}
+
+/// [`gemm`](self::gemm) with the activation stored k-major: `a` holds
+/// `a^T[K, M_padded]` (the transpose of what `gemm` expects, with each
+/// column strip padded to `M_padded >= M` rows), `b` and `out` are
+/// unchanged. Plain hipBLAS with op(B)=T -- no recipe, no Lt, because the
+/// full op-matrix census on the shape this exists for (522x16384x2048,
+/// devlocal/pi05-hip/perf/langdown_*) put every hipBLASLt candidate slower
+/// than this call. The model reaches it through a producer that writes the
+/// k-major copy directly, so the transpose costs no extra pass. The padding
+/// exists for the producer's stores (see `geglu_transposed`); the GEMM just
+/// sees it as the leading dimension.
+/// BF16 GEMM `out[0..m, 0..n] = a[m, k] @ b[k, n]` writing into a row-padded
+/// output buffer `[m, c_stride]` (`c_stride >= n`). Padding the row stride off
+/// 2 KB / 4 KB multiples breaks L2/MALL set-camping for downstream strided
+/// readers (e.g. `text qkv` 6144 -> 6160) with zero extra FLOPs.
+pub fn gemm_strided_c(
+    ctx: &HipContext,
+    a: &Tensor,
+    b: &Tensor,
+    out: &Tensor,
+    c_stride: usize,
+) -> Result<()> {
+    let (m, k) = rows_cols(a)?;
+    let weight = b.shape().dims();
+    let (out_rows, out_cols) = rows_cols(out)?;
+    if weight.len() != 2 || weight[0] != k {
+        return Err(Error::ShapeMismatch {
+            expected: format!("[{k}, N]"),
+            got: b.shape().to_string(),
+        });
+    }
+    let n = weight[1];
+    if c_stride < n || out_rows != m || out_cols != c_stride {
+        return Err(Error::ShapeMismatch {
+            expected: format!("[{m}, {c_stride}] with c_stride >= {n}"),
+            got: out.shape().to_string(),
+        });
+    }
+    if c_stride == n {
+        return gemm(ctx, a, b, out);
+    }
+    let (pa, pb, pc) = (bf16_ptr(ctx, a)?, bf16_ptr(ctx, b)?, bf16_ptr(ctx, out)?);
+    let (im, in_, ik, ildc) = (int(m)?, int(n)?, int(k)?, int(c_stride)?);
+    let routing = routing();
+    let provider = provider_for(routing, (m, k, n, EPILOGUE_NONE));
+    if !matches!(routing.mode, Mode::HipBlasOnly | Mode::HipBlasForced) {
+        if let Provider::RocBlas(sol) = provider {
+            if !ctx.rocblas().is_null() {
+                let status = unsafe {
+                    ffi::apxinf_hip_rocblas_gemm_strided_c_bf16(
+                        ctx.rocblas(),
+                        im,
+                        in_,
+                        ik,
+                        ildc,
+                        pa,
+                        pb,
+                        pc,
+                        sol,
+                    )
+                };
+                if status == 0 {
+                    DISPATCHES[0].fetch_add(1, Ordering::Relaxed);
+                    return Ok(());
+                }
+                if status != ffi::INVALID_ARGUMENT {
+                    check("gemm_strided_c (rocBLAS)", status)?;
+                }
+            }
+        }
+    }
+    DISPATCHES[0].fetch_add(1, Ordering::Relaxed);
+    check("gemm_strided_c", unsafe {
+        ffi::apxinf_hip_gemm_strided_c(
+            ctx.blas(),
+            DTYPE_BF16,
+            im,
+            in_,
+            ik,
+            ildc,
+            pa,
+            pb,
+            pc,
+        )
+    })
+}
+
+pub fn gemm_nt(ctx: &HipContext, a_t: &Tensor, b: &Tensor, out: &Tensor) -> Result<()> {
+    let (k, m_padded) = rows_cols(a_t)?;
+    let weight = b.shape().dims();
+    let (out_rows, n) = rows_cols(out)?;
+    let m = out_rows;
+    if weight.len() != 2 || weight[0] != k || weight[1] != n || m_padded < m {
+        return Err(Error::ShapeMismatch {
+            expected: format!("[{m}, {k}]^T (padded to {m_padded}) @ [{k}, {n}] -> [{m}, {n}]"),
+            got: format!("{} @ {} -> {}", a_t.shape(), b.shape(), out.shape()),
+        });
+    }
+    let (pa, pb, pc) = (bf16_ptr(ctx, a_t)?, bf16_ptr(ctx, b)?, bf16_ptr(ctx, out)?);
+    check(
+        "gemm_nt",
+        unsafe {
+            ffi::apxinf_hip_gemm_nt(
+                ctx.blas(),
+                DTYPE_BF16,
+                int(m)?,
+                int(n)?,
+                int(k)?,
+                int(m_padded)?,
+                pa,
+                pb,
+                pc,
+            )
+        },
+    )
 }
 
 /// `out[M, N] = activation(a[M, K] @ b[K, N] + bias[N])`, fused where the
@@ -929,7 +1277,7 @@ fn dispatch(
         }
         code => match resolve((m, k, n, code), bias_ptr) {
             Provider::HipBlasLt => (code, bias_ptr, Provider::HipBlasLt),
-            Provider::HipBlas => {
+            Provider::HipBlas | Provider::RocBlas(_) => {
                 let key = (m, k, n, EPILOGUE_NONE);
                 (
                     EPILOGUE_NONE,
@@ -942,6 +1290,22 @@ fn dispatch(
     let key: Key = (m, k, n, epilogue);
     let _ = key;
 
+    if !matches!(routing.mode, Mode::HipBlasOnly | Mode::HipBlasForced) {
+        if let Provider::RocBlas(sol) = provider {
+            if !ctx.rocblas().is_null() {
+                let status = unsafe {
+                    ffi::apxinf_hip_rocblas_gemm_bf16(ctx.rocblas(), im, i_n, ik, pa, pb, pc, sol)
+                };
+                if status == 0 {
+                    DISPATCHES[0].fetch_add(1, Ordering::Relaxed);
+                    return Ok(false);
+                }
+                if status != ffi::INVALID_ARGUMENT {
+                    check("gemm (rocBLAS)", status)?;
+                }
+            }
+        }
+    }
     if !matches!(routing.mode, Mode::HipBlasOnly | Mode::HipBlasForced)
         && provider == Provider::HipBlasLt
         && !ctx.blaslt().is_null()

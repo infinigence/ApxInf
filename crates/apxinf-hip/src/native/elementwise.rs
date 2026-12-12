@@ -166,7 +166,84 @@ pub fn geglu(ctx: &HipContext, gate_up: &Tensor, out: &Tensor) -> Result<()> {
     })
 }
 
+/// [`geglu`](self::geglu) with the output stored k-major:
+/// `out^T[inner, stride]` where the first `rows` entries of each column
+/// strip hold that column's activation, for the GEMM that
+/// [`crate::native::gemm_nt`] consumes (with the strip stride as its
+/// leading dimension). Same math, same rounding, element order unchanged --
+/// only the store layout moves. `out_t`'s row count is the strip stride:
+/// the caller pads `rows` up to a multiple of 16 so every strip starts on a
+/// 32-B boundary (see the kernel's comment for why).
+pub fn geglu_transposed(ctx: &HipContext, gate_up: &Tensor, out_t: &Tensor) -> Result<()> {
+    let (rows, packed) = rows_cols(gate_up)?;
+    let (inner, stride) = rows_cols(out_t)?;
+    if packed != 2 * inner || stride < rows || stride % 16 != 0 {
+        return Err(Error::ShapeMismatch {
+            expected: format!("[{inner}, {rows} padded to a multiple of 16] from [{rows}, {packed}]"),
+            got: out_t.shape().to_string(),
+        });
+    }
+    let (pg, py) = (bf16_ptr(ctx, gate_up)?, bf16_ptr(ctx, out_t)?);
+    // The tiled kernel has no scalar fallback, so a misaligned operand is a
+    // contract violation rather than a slow path: report it here instead of
+    // letting the launch fail with a backend status code.
+    if (pg as usize) % 16 != 0 || (py as usize) % 16 != 0 {
+        return Err(Error::Contract(
+            "geglu_transposed requires 16-byte-aligned gate_up and out_t",
+        ));
+    }
+    check("geglu_transposed", unsafe {
+        ffi::apxinf_hip_native_geglu_transposed(
+            pg,
+            py,
+            long(rows)?,
+            int(inner)?,
+            int(stride)?,
+            ctx.stream(),
+        )
+    })
+}
+
 /// One explicit-Euler flow step: `out = state + dt * velocity`.
+pub fn euler_update_masked(
+    ctx: &HipContext,
+    state: &Tensor,
+    velocity: &Tensor,
+    mask: Option<&HipDeviceBytes>,
+    dt: f32,
+    out: &Tensor,
+) -> Result<()> {
+    let (rows, cols) = rows_cols(state)?;
+    same_shape(state, velocity)?;
+    same_shape(state, out)?;
+    if let Some(m) = mask {
+        if m.len() < cols {
+            return Err(Error::DataLengthMismatch {
+                expected: cols,
+                got: m.len(),
+            });
+        }
+    }
+    let (ps, pv, py) = (
+        bf16_ptr(ctx, state)?,
+        bf16_ptr(ctx, velocity)?,
+        bf16_ptr(ctx, out)?,
+    );
+    let pm = mask.map_or(std::ptr::null(), |m| m.ptr());
+    check("euler_update_masked", unsafe {
+        ffi::apxinf_hip_native_euler_update_masked(
+            ps,
+            pv,
+            pm,
+            py,
+            long(rows)?,
+            long(cols)?,
+            dt,
+            ctx.stream(),
+        )
+    })
+}
+
 pub fn euler_update(
     ctx: &HipContext,
     state: &Tensor,
@@ -189,6 +266,176 @@ pub fn euler_update(
 /// Token-embedding lookup scaled by `sqrt(width)`: `out[t] = table[ids[t]] *
 /// sqrt(width)` for the first `out.rows` ids in `ids` (`u32`, native order).
 /// Ids outside the vocabulary produce zero rows.
+/// `out[r, c] = residual[r, c] + gate[c] * projection[r, c]`: the gated
+/// residual MolmoAct2's action expert applies after each of its three
+/// sublayers, with the gate a per-column vector the step's modulation
+/// produced.
+/// The Molmo adapter's pooling query: the validity-weighted mean over the
+/// `slots` patches under each pooled token,
+/// `out[t, c] = Σ_s valid[t, s] · gathered[t, s, c] / Σ_s valid[t, s]`.
+///
+/// `gathered` is `[tokens * slots, width]` (the windows back to back) and
+/// `valid` one byte per slot. A 27-wide patch grid does not divide into 2×2
+/// windows, so edge tokens have missing patches; their feature rows are zero,
+/// which is why the divisor counts the valid slots rather than dividing by
+/// `slots`.
+/// Zero the columns whose mask byte is `0`: `out[r, c] = mask[c] != 0 ? x : 0`.
+///
+/// MolmoAct2's flow loop re-masks the trajectory after every Euler step so the
+/// action dimensions the checkpoint does not use stay zero: `action_embed`
+/// mixes every state column, so a padded column left carrying noise would
+/// perturb the real ones.
+pub fn column_mask(
+    ctx: &HipContext,
+    x: &Tensor,
+    mask: &HipDeviceBytes,
+    out: &Tensor,
+) -> Result<()> {
+    let (rows, cols) = rows_cols(x)?;
+    same_shape(x, out)?;
+    if mask.len() < cols {
+        return Err(Error::DataLengthMismatch {
+            expected: cols,
+            got: mask.len(),
+        });
+    }
+    let (px, py) = (bf16_ptr(ctx, x)?, bf16_ptr(ctx, out)?);
+    check("column_mask", unsafe {
+        ffi::apxinf_hip_native_column_mask(px, mask.ptr(), py, long(rows)?, int(cols)?, ctx.stream())
+    })
+}
+
+pub fn pooled_query(
+    ctx: &HipContext,
+    gathered: &Tensor,
+    valid: &HipDeviceBytes,
+    slots: usize,
+    out: &Tensor,
+) -> Result<()> {
+    let (rows, width) = rows_cols(gathered)?;
+    let (tokens, out_width) = rows_cols(out)?;
+    if width != out_width || rows != tokens * slots || slots == 0 {
+        return Err(Error::ShapeMismatch {
+            expected: format!("[{tokens} * {slots}, {out_width}]"),
+            got: gathered.shape().to_string(),
+        });
+    }
+    if valid.len() < tokens * slots {
+        return Err(Error::DataLengthMismatch {
+            expected: tokens * slots,
+            got: valid.len(),
+        });
+    }
+    let (px, py) = (bf16_ptr(ctx, gathered)?, bf16_ptr(ctx, out)?);
+    check("pooled_query", unsafe {
+        ffi::apxinf_hip_native_pooled_query(
+            px,
+            valid.ptr(),
+            py,
+            long(tokens)?,
+            int(slots)?,
+            int(width)?,
+            ctx.stream(),
+        )
+    })
+}
+
+pub fn bias_gated_residual(
+    ctx: &HipContext,
+    residual: &Tensor,
+    gate: &Tensor,
+    projection: &Tensor,
+    bias: Option<&Tensor>,
+    out: &Tensor,
+) -> Result<()> {
+    let (rows, cols) = rows_cols(projection)?;
+    same_shape(projection, residual)?;
+    same_shape(projection, out)?;
+    if gate.numel() < cols {
+        return Err(Error::DataLengthMismatch {
+            expected: cols,
+            got: gate.numel(),
+        });
+    }
+    let pb = match bias {
+        Some(b) => {
+            require_numel(b, cols, || format!("[{cols}]"))?;
+            bf16_ptr(ctx, b)?
+        }
+        None => std::ptr::null(),
+    };
+    let (pr, pg, pp, py) = (
+        bf16_ptr(ctx, residual)?,
+        bf16_ptr(ctx, gate)?,
+        bf16_ptr(ctx, projection)?,
+        bf16_ptr(ctx, out)?,
+    );
+    check("bias_gated_residual", unsafe {
+        ffi::apxinf_hip_native_bias_gated_residual(
+            pr,
+            pg,
+            pp,
+            pb,
+            py,
+            long(rows)?,
+            int(cols)?,
+            0,
+            ctx.stream(),
+        )
+    })
+}
+
+pub fn gated_residual(
+    ctx: &HipContext,
+    residual: &Tensor,
+    gate: &Tensor,
+    projection: &Tensor,
+    out: &Tensor,
+) -> Result<()> {
+    gated_residual_at(ctx, residual, gate, 0, projection, out)
+}
+
+/// [`gated_residual`](self::gated_residual) reading its `[width]` gate at
+/// `gate_offset` inside a wider modulation row.
+pub fn gated_residual_at(
+    ctx: &HipContext,
+    residual: &Tensor,
+    gate: &Tensor,
+    gate_offset: usize,
+    projection: &Tensor,
+    out: &Tensor,
+) -> Result<()> {
+    let (rows, cols) = rows_cols(projection)?;
+    same_shape(projection, residual)?;
+    same_shape(projection, out)?;
+    // The gate is a slice of a wider row, so the requirement is a lower bound,
+    // not the exact width the unsliced call needs.
+    if gate.numel() < gate_offset + cols {
+        return Err(Error::ShapeMismatch {
+            expected: format!("at least {} elements of gate", gate_offset + cols),
+            got: gate.shape().to_string(),
+        });
+    }
+    let (pr, pg, pp, py) = (
+        bf16_ptr(ctx, residual)?,
+        bf16_ptr(ctx, gate)?,
+        bf16_ptr(ctx, projection)?,
+        bf16_ptr(ctx, out)?,
+    );
+    check("gated_residual", unsafe {
+        ffi::apxinf_hip_native_gated_residual(
+            pr,
+            pg,
+            pp,
+            py,
+            long(rows)?,
+            int(cols)?,
+            int(gate_offset)?,
+            ctx.stream(),
+        )
+    })
+}
+
 pub fn embedding(
     ctx: &HipContext,
     table: &Tensor,
@@ -237,6 +484,25 @@ pub fn embedding(
 ///
 /// GR00T's SwiGLU MLP keeps the two projections apart; [`geglu`] is the packed
 /// `gate_up` form pi05 uses.
+/// SwiGLU over a packed `[rows, 2 * inner]` projection whose rows are
+/// `[gate | up]`: `out[rows, inner] = silu(gate) * up`. The action expert's
+/// fused gate+up GEMM writes this layout; splitting in flight avoids a second
+/// GEMM and a separate two-tensor silu_mul pass.
+pub fn packed_silu_mul(ctx: &HipContext, packed: &Tensor, out: &Tensor) -> Result<()> {
+    let (rows, packed_inner) = rows_cols(packed)?;
+    let (out_rows, inner) = rows_cols(out)?;
+    if packed_inner != 2 * inner || out_rows != rows {
+        return Err(Error::ShapeMismatch {
+            expected: format!("[{rows}, {}] from [{rows}, {packed_inner}]", packed_inner / 2),
+            got: out.shape().to_string(),
+        });
+    }
+    let (px, py) = (bf16_ptr(ctx, packed)?, bf16_ptr(ctx, out)?);
+    check("packed_silu_mul", unsafe {
+        ffi::apxinf_hip_native_packed_silu_mul(px, py, long(rows)?, int(inner)?, ctx.stream())
+    })
+}
+
 pub fn silu_mul(ctx: &HipContext, gate: &Tensor, up: &Tensor, out: &Tensor) -> Result<()> {
     same_shape(gate, up)?;
     same_shape(gate, out)?;
@@ -413,9 +679,25 @@ pub fn split_qkv_rope(
             theta,
             int(position_offset)?,
             int(kv_row_offset)?,
+            i32::from(trig_table_fits(head_dim)),
             ctx.stream(),
         )
     })
+}
+
+/// Largest `head_dim` whose (cosine, sine) table fits the dynamic-LDS
+/// budget a block has on every device this backend targets: 8192 floats is
+/// 32 KiB. Wider heads take the per-(token, head) kernel, which needs no
+/// shared memory, so the public contract (any positive even `head_dim`)
+/// stays launchable.
+const TRIG_TABLE_MAX_HEAD_DIM: usize = 8192;
+
+/// Whether [`split_qkv_rope`] may build the shared (cosine, sine) table for
+/// `head_dim`. A width comparison on purpose: the kernel's byte count
+/// (`head_dim * 4`) overflows `i32` long before the entry's extents do, so
+/// the decision never multiplies.
+fn trig_table_fits(head_dim: usize) -> bool {
+    head_dim <= TRIG_TABLE_MAX_HEAD_DIM
 }
 
 /// Split a packed `[tokens, 3 * width]` projection into `q`, `k`, `v` of
@@ -450,6 +732,91 @@ pub fn split_qkv_bias(
             pv,
             int(tokens)?,
             int(width)?,
+            ctx.stream(),
+        )
+    })
+}
+
+/// Split a packed `[tokens, qw + kw + vw]` projection into `q`/`k`/`v` with
+/// explicit, possibly unequal widths (the text projection is
+/// 4096/1024/1024). Pure bf16 copy: bit-identical to the columns separate
+/// GEMMs would have produced. No bias -- the text projection has none.
+pub fn split_qkv_widths(
+    ctx: &HipContext,
+    qkv: &Tensor,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+) -> Result<()> {
+    let (tokens, fused) = rows_cols(qkv)?;
+    let (q_rows, qw) = rows_cols(q)?;
+    let (k_rows, kw) = rows_cols(k)?;
+    let (v_rows, vw) = rows_cols(v)?;
+    if q_rows != tokens || k_rows != tokens || v_rows != tokens {
+        return Err(Error::ShapeMismatch {
+            expected: format!("[{tokens}, {fused}] split into {tokens}-row outputs"),
+            got: format!("q {} / k {} / v {}", q.shape(), k.shape(), v.shape()),
+        });
+    }
+    if fused != qw + kw + vw {
+        return Err(Error::Contract(
+            "apxinf-hip split_qkv_widths: widths do not add up to the fused columns",
+        ));
+    }
+    let (pqkv, pq, pk, pv) = (
+        bf16_ptr(ctx, qkv)?,
+        bf16_ptr(ctx, q)?,
+        bf16_ptr(ctx, k)?,
+        bf16_ptr(ctx, v)?,
+    );
+    check("split_qkv_widths", unsafe {
+        ffi::apxinf_hip_native_split_qkv_widths(
+            pqkv,
+            pq,
+            pk,
+            pv,
+            long(tokens)?,
+            int(qw)?,
+            int(kw)?,
+            int(vw)?,
+            ctx.stream(),
+        )
+    })
+}
+
+/// Materialize `src` — `[rows, cols]` elements whose source rows sit
+/// `src_row_stride` apart, i.e. a column section of a packed `[rows,
+/// src_row_stride]` tensor — into a dense `[rows, cols]` `dst`. Bit-identical
+/// copy; the cost is one pass over `rows * cols` elements. Used on the rare
+/// paths that need dense operands where the common path reads sections in
+/// place.
+pub fn copy_rows_strided(
+    ctx: &HipContext,
+    src: &Tensor,
+    src_row_stride: usize,
+    dst: &Tensor,
+) -> Result<()> {
+    let (rows, cols) = rows_cols(dst)?;
+    let (src_rows, src_cols) = rows_cols(src)?;
+    if src_rows != rows || src_cols != cols {
+        return Err(Error::ShapeMismatch {
+            expected: format!("[{rows}, {cols}]"),
+            got: src.shape().to_string(),
+        });
+    }
+    if src_row_stride < cols {
+        return Err(Error::Contract(
+            "apxinf-hip copy_rows_strided: source row stride below the dense minimum",
+        ));
+    }
+    let (ps, pd) = (bf16_ptr(ctx, src)?, bf16_ptr(ctx, dst)?);
+    check("copy_rows_strided", unsafe {
+        ffi::apxinf_hip_native_copy_rows_strided(
+            ps.cast_const(),
+            pd,
+            long(rows)?,
+            int(cols)?,
+            long(src_row_stride)?,
             ctx.stream(),
         )
     })
@@ -639,6 +1006,34 @@ impl PreparedRowIndices {
         })
     }
 
+    /// Rewrite the table in place, keeping its device address.
+    ///
+    /// A captured graph records addresses, so a plan that re-derives its row
+    /// selection per request must not build a new table: the replay would read
+    /// the old one. The row count and bound are fixed at construction, which is
+    /// what makes an in-place rewrite safe.
+    pub fn refill(&self, rows: &[usize]) -> Result<()> {
+        if rows.len() != self.row_count {
+            return Err(Error::ShapeMismatch {
+                expected: format!("{} rows", self.row_count),
+                got: format!("{} rows", rows.len()),
+            });
+        }
+        let indices = rows
+            .iter()
+            .map(|&row| {
+                if row >= self.bound {
+                    return Err(Error::Other(format!(
+                        "apxinf-hip row index {row} is outside 0..{}",
+                        self.bound
+                    )));
+                }
+                u32::try_from(row).map_err(|_| Error::Contract("row index exceeds u32"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.bytes.upload_u32(&indices)
+    }
+
     fn validate(&self, matrix_rows: usize, operation: &str) -> Result<()> {
         if self.bound != matrix_rows {
             return Err(Error::Other(format!(
@@ -707,6 +1102,152 @@ pub fn gather_rows(
 /// is built and re-checked here, and must be distinct: accumulation reads and
 /// writes each target row once, without atomics, which is what cuda-new's
 /// permutation scatter relies on.
+/// [`gather_rows`](self::gather_rows) where the table may name a row more than
+/// once and may select more rows than the input has. MolmoAct2's pooling reads
+/// each 2×2 window's four patches into four rows, and a window at a grid edge
+/// pads by repeating a patch that its validity mask then discards.
+pub fn gather_rows_repeating_concat_and_pool(
+    ctx: &HipContext,
+    first: &Tensor,
+    second: &Tensor,
+    indices: &PreparedRowIndices,
+    valid: &HipDeviceBytes,
+    slots: usize,
+    gathered: &Tensor,
+    query: &Tensor,
+) -> Result<()> {
+    let (input_rows, cols_each) = rows_cols(first)?;
+    let (second_rows, second_cols) = rows_cols(second)?;
+    if second_rows != input_rows || second_cols != cols_each {
+        return Err(Error::ShapeMismatch {
+            expected: format!("[{input_rows}, {cols_each}]"),
+            got: second.shape().to_string(),
+        });
+    }
+    let (rows, out_cols) = rows_cols(gathered)?;
+    let (tokens, q_cols) = rows_cols(query)?;
+    if out_cols != cols_each * 2 || q_cols != cols_each * 2 || rows != tokens * slots {
+        return Err(Error::ShapeMismatch {
+            expected: format!("gathered [{}, {}] / query [{tokens}, {}]", tokens * slots, cols_each * 2, cols_each * 2),
+            got: format!("{} / {}", gathered.shape(), query.shape()),
+        });
+    }
+    indices.validate(input_rows, "apxinf-hip gather_rows_repeating_concat_and_pool")?;
+    if rows != indices.row_count {
+        return Err(Error::DataLengthMismatch {
+            expected: indices.row_count,
+            got: rows,
+        });
+    }
+    if valid.len() != rows {
+        return Err(Error::DataLengthMismatch {
+            expected: rows,
+            got: valid.len(),
+        });
+    }
+    let (p1, p2, pg, pq) = (
+        bf16_ptr(ctx, first)?,
+        bf16_ptr(ctx, second)?,
+        bf16_ptr(ctx, gathered)?,
+        bf16_ptr(ctx, query)?,
+    );
+    check("gather_rows_repeating_concat_and_pool", unsafe {
+        ffi::apxinf_hip_native_gather_rows_concat_and_pool(
+            p1.cast_const(),
+            p2.cast_const(),
+            indices.bytes.ptr(),
+            valid.ptr(),
+            pg,
+            pq,
+            int(tokens)?,
+            int(slots)?,
+            int(cols_each)?,
+            ctx.stream(),
+        )
+    })
+}
+
+pub fn gather_rows_repeating_concat(
+    ctx: &HipContext,
+    first: &Tensor,
+    second: &Tensor,
+    indices: &PreparedRowIndices,
+    out: &Tensor,
+) -> Result<()> {
+    let (input_rows, cols_each) = rows_cols(first)?;
+    let (second_rows, second_cols) = rows_cols(second)?;
+    if second_rows != input_rows || second_cols != cols_each {
+        return Err(Error::ShapeMismatch {
+            expected: format!("[{input_rows}, {cols_each}]"),
+            got: second.shape().to_string(),
+        });
+    }
+    let (rows, out_cols) = rows_cols(out)?;
+    if out_cols != cols_each * 2 {
+        return Err(Error::ShapeMismatch {
+            expected: format!("[rows, {}]", cols_each * 2),
+            got: out.shape().to_string(),
+        });
+    }
+    indices.validate(input_rows, "apxinf-hip gather_rows_repeating_concat")?;
+    if rows != indices.row_count {
+        return Err(Error::DataLengthMismatch {
+            expected: indices.row_count,
+            got: rows,
+        });
+    }
+    let (p1, p2, py) = (
+        bf16_ptr(ctx, first)?,
+        bf16_ptr(ctx, second)?,
+        bf16_ptr(ctx, out)?,
+    );
+    check("gather_rows_repeating_concat", unsafe {
+        ffi::apxinf_hip_native_gather_rows_concat(
+            p1.cast_const(),
+            p2.cast_const(),
+            indices.bytes.ptr(),
+            py,
+            int(rows)?,
+            int(cols_each)?,
+            ctx.stream(),
+        )
+    })
+}
+
+pub fn gather_rows_repeating(
+    ctx: &HipContext,
+    input: &Tensor,
+    indices: &PreparedRowIndices,
+    out: &Tensor,
+) -> Result<()> {
+    let (input_rows, cols) = rows_cols(input)?;
+    let (rows, out_cols) = rows_cols(out)?;
+    if cols != out_cols {
+        return Err(Error::ShapeMismatch {
+            expected: format!("[rows, {cols}]"),
+            got: out.shape().to_string(),
+        });
+    }
+    indices.validate(input_rows, "apxinf-hip gather_rows_repeating")?;
+    if rows != indices.row_count {
+        return Err(Error::DataLengthMismatch {
+            expected: indices.row_count,
+            got: rows,
+        });
+    }
+    let (pi, py) = (bf16_ptr(ctx, input)?, bf16_ptr(ctx, out)?);
+    check("gather_rows_repeating", unsafe {
+        ffi::apxinf_hip_native_gather_rows(
+            pi.cast_const(),
+            indices.bytes.ptr(),
+            py,
+            int(rows)?,
+            int(cols)?,
+            ctx.stream(),
+        )
+    })
+}
+
 pub fn scatter_rows(
     ctx: &HipContext,
     destination: &Tensor,
@@ -778,4 +1319,28 @@ pub fn copy_columns(ctx: &HipContext, src: &Tensor, dst: &Tensor, dst_col: usize
             ctx.stream(),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{trig_table_fits, TRIG_TABLE_MAX_HEAD_DIM};
+
+    /// The threshold is a width comparison, not a byte product: the kernel's
+    /// `head_dim * sizeof(float)` overflows `i32` for extents the entry still
+    /// accepts, so the boundary is tested where the decision is made.
+    #[test]
+    fn trig_table_selection_is_a_width_comparison() {
+        // 8192 floats is exactly the 32 KiB budget; one pair more is not.
+        assert_eq!(TRIG_TABLE_MAX_HEAD_DIM * 4, 32 * 1024);
+        assert!(trig_table_fits(2));
+        assert!(trig_table_fits(256));
+        assert!(trig_table_fits(TRIG_TABLE_MAX_HEAD_DIM - 2));
+        assert!(trig_table_fits(TRIG_TABLE_MAX_HEAD_DIM));
+        assert!(!trig_table_fits(TRIG_TABLE_MAX_HEAD_DIM + 2));
+        assert!(!trig_table_fits(32_768));
+        // The widest extents a caller can reach: the old product overflowed
+        // here (`i32::MAX * 4`).
+        assert!(!trig_table_fits(i32::MAX as usize));
+        assert!(!trig_table_fits(usize::MAX));
+    }
 }
