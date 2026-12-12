@@ -14,6 +14,29 @@ This document describes only public contracts and does not promise a specific pr
 
 ## Representation Conversion
 
+`NormNumerics::StableLayer` selects a plain weighted F32/BF16 LayerNorm
+with width divisible by four. Statistics use FP32 online Welford updates over
+consecutive groups of four, followed by warp and four-warp moment merges.
+Affine evaluation stays FP32 until the output cast. Quantization, adaptive
+affine, residual fusion and weight offsets are rejected for this mode.
+Flexible and existing grouped/staged LayerNorm retain their prior arithmetic.
+
+Plain weighted RMSNorm and LayerNorm accept F32 input, weight and output through
+`ops::norm::norm` with `NormNumerics::Flexible`; LayerNorm also requires F32 bias.
+Statistics and affine arithmetic remain F32. Quantization, adaptive affine and
+fused residuals remain unsupported for this F32 path. The fixed implementation needs
+no scratch allocation or tuning and supports exact input/output aliasing and
+CUDA Graph replay. `tests/f32_layer_norm.rs` checks independent CPU values,
+tail widths, in-place execution, changed inputs and captured storage lifetime.
+
+Plain BF16 weighted RMSNorm additionally accepts `NormNumerics::StagedBf16`.
+It squares and reduces in FP32, rounds the normalized value to BF16, then
+multiplies the BF16 learned weight and rounds again. Plain flexible F32 RMSNorm
+uses the same four-accumulator, one-warp-per-row reduction, with separate FP32
+square, sum, normalization and affine rounds. Existing flexible BF16 and stable
+decode paths retain their arithmetic. Both paths handle partial row/column tiles
+without scratch or tuning and preserve exact input/output aliasing.
+
 `ops::quantization(ctx, QuantizationArgs)` also owns shape-preserving representation conversions used between L3 operators. `CastF16ToBf16` converts F16 to BF16 and `CastBf16ToF32` converts BF16 to F32; both require identical nonempty input/output shapes and distinct device buffers. The latter is the standard boundary for a BF16 backbone feeding an FP32 readout GEMM.
 
 `RotateRowwiseI8` is the activation half of ConvRot W8A8. For BF16 `[rows, cols]` with `cols % 256 == 0` it multiplies every 256-column group by the normalized regular Hadamard matrix `H = (H4 ⊗ H4 ⊗ H4 ⊗ H4) / 16`, `H4 = [[1,1,1,-1],[1,1,-1,1],[1,-1,1,1],[-1,1,1,1]]` (symmetric, `H·H = I`), in FP32 without an intermediate BF16 rounding. It then quantizes each row exactly like `RowwiseI8` (`scale = max(amax/127, 1e-12)`, divide in FP32, round half away from zero, clamp to `[-128, 127]`) and returns INT8 `[rows, cols]` plus F32 `[rows]` scales. The weight must have been rotated offline as `W·H` per 256-column group. Comfy-kitchen divides in BF16 instead, so INT8 codes differ from it in about 6% of activations; the FP32 division is the more accurate of the two against the unquantized product.
@@ -249,6 +272,33 @@ Attention computes `softmax(mask(scale * (Q @ K^T))) @ V`. Q/K/V have the same d
 | Mathematical semantic | dense scaled dot-product attention |
 | Constraints | Causal requires `Tk>=Tq`, with queries aligned to the final positions of the key sequence; ordinary output requires `output_scale=1`; E4M3 stores `round_to_e4m3(attention/output_scale)` |
 | Reference test | `attention_all_candidates_match_reference` |
+
+`AttentionNumerics::UnfusedSoftmax` is an explicitly selected dense BF16
+numerical contract: convert the supplied F32 scale times the F64 log2(e)
+constant to F32, keep score scaling and max subtraction as separate F32
+operations, and use ordinary CUDA math without fast-math substitutions. Its
+current implementation admits noncausal D72 and causal/noncausal D128 with
+separate, 16-byte-aligned Q/K/V and BF16 output, including GQA. KV-cache,
+segmented, packed, quantized output and other widths are unsupported.
+The FA2 headers and existing compilation flags are unchanged; a separate
+translation unit enables the upstream `UNFUSE_FMA` path in its own namespace.
+Tuning keys include the numerical mode, and incompatible candidates cannot
+serve this contract. The arithmetic follows PyTorch 2.11's FlashAttention
+configuration; it is not a request to select a provider. Tests in
+`attention_unfused_softmax.rs` cover independent F64 dense/causal GQA
+references, changed-value replay, unsupported-width rejection and the unchanged
+Flexible default.
+
+`PreparedConv3d::stable_implicit` explicitly requests deterministic BF16
+nonoverlapping, unpadded convolution with FP32 accumulation and BF16 output.
+It currently requires Thor SM110 and cuDNN9.19 headers/runtime. It selects a
+compatible fallback-heuristic execution plan during preparation, rejects
+nondeterministic, input-downconversion and reduced-reduction numerical notes,
+and respects the workspace limit. No GEMM lowering is allowed for this explicit
+contract. Existing `new`/`with_policy` calls retain their selection behavior.
+Prepared execution owns the plan, packed weights and scratch; capture only
+enqueues the bound plan. `conv3d_stable_implicit.rs` checks an independent F64
+reference and changed-input graph replay on the qualified device.
 
 The BF16 custom fallback parallelizes score generation for noncausal,
 single-head, 384-dimensional inputs with at least 128 query/key tokens and
@@ -653,6 +703,27 @@ the anti-aliased upsampler (`replicate_pad`, crop and `scale = ratio`) with one 
 
 `SnakeBetaArgs { input, alpha, beta, out }`: `out = x + sin(alpha[c] * x)^2 / (beta[c] + 1e-9)` per channel, with `alpha` and `beta` the
 already exponentiated `[channels]` parameters (the checkpoint stores them in log scale). `out` may be `input`.
+
+<!-- l3-operator:HalfSplitTableBf16RoPE -->
+## HalfSplitTableBf16RoPE
+
+`ops::rope::apply_half_split_table(ctx, input, cos, sin, output, round_products)`
+applies half-split rotary embedding and writes BF16 directly. Contiguous input is
+F32 or BF16 `[batch,time,heads,dim]`, with positive extents and even `dim`.
+Both coefficient tables are F32 `[time,dim]`; entry `2*pair` supplies the
+coefficient for channels `pair` and `pair+dim/2`. Odd entries are unused.
+With `round_products=true`, every product rounds to BF16 before the separate
+F32 add/subtract. Otherwise products and add/subtract remain F32 until the
+BF16 output conversion. There is no FMA contraction, trigonometry, allocation,
+autotuning, or host transfer in the fixed launcher. Output must have the same
+shape as input and disjoint storage from all input/table bindings.
+
+This explicit layout/output extension eliminates materialized interleaving and
+casts; existing pair-table and fused RMSNorm rotary contracts retain their
+arithmetic. The safe API retains backing storage through graph replay without
+pinning session arena leases. `tests/half_split_table_rope.rs` covers independent
+CPU arithmetic, both input dtypes, both rounding modes, real vision/language
+shapes, retained graph replay, malformed tables, and overlap rejection.
 
 ## Precomputed RMSNorm + rotary embedding
 

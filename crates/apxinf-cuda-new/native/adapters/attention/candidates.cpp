@@ -160,6 +160,14 @@ int stable_split_count(const Spec& spec) {
 }
 
 bool supports_fa2(const Spec& spec) {
+  if (spec.numerics == APXINF_ATTENTION_NUMERICS_UNFUSED_SOFTMAX) {
+    return spec.semantic == APXINF_ATTENTION_SEMANTIC_DENSE &&
+           spec.qkv_layout == APXINF_ATTENTION_QKV_LAYOUT_SEPARATE &&
+           spec.dtype == APXINF_DTYPE_BF16 && spec.output_dtype == APXINF_DTYPE_BF16 &&
+           spec.dynamic_decode == 0 &&
+           ((spec.head_dim == 72 && spec.mask == APXINF_ATTENTION_MASK_NONE) ||
+            spec.head_dim == 128);
+  }
   const bool layout_supported =
       spec.semantic == APXINF_ATTENTION_SEMANTIC_DENSE ||
       (spec.semantic == APXINF_ATTENTION_SEMANTIC_KV_CACHE &&
@@ -208,7 +216,8 @@ bool supports_fa2_splitkv(const Spec& spec) {
   if (std::getenv("APXINF_DISABLE_FA2_SPLITKV") != nullptr) return false;
   return splitkv_shape_supported(spec) &&
          (spec.numerics == APXINF_ATTENTION_NUMERICS_FLEXIBLE ||
-          stable_split_count(spec) > 1);
+          (spec.numerics == APXINF_ATTENTION_NUMERICS_STABLE &&
+           stable_split_count(spec) > 1));
 }
 
 void splitkv_configurations(const Spec& spec,

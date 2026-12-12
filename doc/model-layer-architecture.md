@@ -381,6 +381,7 @@ renamed as part of unrelated work.
 | Cosmos3-Edge / `VlaRuntime` | Self-contained `cuda_cosmos3_edge/{model/blocks,model_runner,weights}`; fixed BF16 DROID domain-8 profile, one canonical 544×736 RGB view and cached 126-token prompt, four-step joint UniPC denoising, whole-model Graph. [Scope and measurements](cosmos3-edge.md). |
 | MiniMax-H3-Image / `ImageRuntime` | `cuda_minimax_h3_image/`; `model/blocks/{int8,text,vae,refiner}`, `weights/{host,bf16,text,vae}`, and `model_runner/{runner,prepare}`; INT8 ConvRot DiT with graph-captured six-step PDD denoise, Qwen3-VL text encoder streamed by DMA from the page-locked checkpoint, and tiled ViT VAE decode. [Scope and validation status](minimax-h3-image.md) |
 | MiniMax-H3 / `VideoRuntime` | `cuda_minimax_h3/`; `model/blocks/{int8,text,vae,audio_vae,refiner}`, `weights/{host,bf16,text,vae,audio_vae}`, and `model_runner/{runner,prepare,video,audio}`; INT8 ConvRot DiT over a packed text/audio/video sequence with a graph-captured denoise, the Qwen3-VL text encoder streamed by DMA, a ViT video VAE decoder streamed block by block and a BigVGAN audio decoder on the cuda-new FP32 `conv1d` vocoder operators; text-to-video-and-audio only. [Scope and validation status](minimax-h3.md) |
+| RLDX-1 RC365 / `VlaRuntime` | `cuda_rldx/`: single BF16 Blocks implementation, separate weights and runner, whole-model graph/eager preparation from actual tokens; official CPU processor adapter and known numerical drift. See [RLDX](rldx.md). |
 | SmolVLA / `VlaRuntime` | `smolvla/`; native BF16 default with optional FP16 tensor-core GEMMs over a BF16 residual stream, two resized RGB views, native HF tokenizer in the Python policy, eager preparation and a 10-step flow schedule |
 | Qwen38 / `LlmTrait`, CUDA | `qwen38/`; native NVFP4/FP8 language model and BF16 vision tower, ordered independent attention spans for up to 16 still images; shared checkpoint input policy in `vision_preprocess.rs`, CUDA canonicalization in `vision_preprocess/cuda.rs`. `auto` uses CUDA for eligible RGB normalization; `cpu_preprocess` retains the CPU comparison path. See [scope and validation](qwen38-nvfp4.md). |
 | Qwen-Drive / `VlaRuntime` | Planning-only `model/`, `model_runner/`, `weights/`; one BF16 Blocks file; direct planning prepares the whole model and replays a captured graph, while variable-length reasoning stays eager with local GDN graphs. See [benchmark and runtime notes](qwen-drive-benchmark.md). |
@@ -663,6 +664,7 @@ The generic loader only admits model names; it does not interpret variant names.
 | PI0.5 | auto, bf16, fp8_static, int8_dynamic |
 | WallOSS | auto, bf16, fp8_dynamic |
 | SmolVLA | bf16, fp16 |
+| RLDX-1 RC365 (experimental, Thor) | auto, bf16 |
 | Qwen-Drive | auto, bf16 |
 | GR00T | auto, bf16, fp8_static, int8_dynamic (hardware restrictions still apply) |
 | PI0-FAST | auto, bf16, fp8_static |

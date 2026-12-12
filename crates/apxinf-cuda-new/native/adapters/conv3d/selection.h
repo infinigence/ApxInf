@@ -72,7 +72,22 @@ struct TuningProblem {
 std::unique_ptr<Execution> select_execution(apxinf_runtime_t runtime,
     const apxinf_conv3d_spec_t& spec,const apxinf_conv3d_policy_t& policy,
     const apxinf_conv3d_bindings_t& bindings) {
-  require(!policy.reserved,"invalid Conv3d policy reserved field");
+  require(policy.reserved <= 1,"invalid Conv3d numerical mode");
+  if (policy.reserved == 1) {
+#ifdef APXINF_OPTIONAL_CUDNN
+    auto execution = std::make_unique<Execution>();
+    execution->spec = spec;
+    execution->bindings = bindings;
+    execution->device = runtime->device;
+    execution->k = spec.geometry.input[3];
+    for (int axis = 0; axis < 3; ++axis) execution->k = mul(execution->k, spec.geometry.kernel[axis]);
+    execution->direct = prepare_direct(*execution, policy.workspace_limit, 5);
+    if (!execution->direct) throw Failure(APXINF_STATUS_UNSUPPORTED, "stable implicit Conv3d unavailable");
+    return execution;
+#else
+    throw Failure(APXINF_STATUS_UNSUPPORTED, "stable implicit Conv3d requires cuDNN development headers");
+#endif
+  }
   const std::string directory=policy.cache_dir?policy.cache_dir:runtime->default_cache_dir+"/conv3d";
   const auto key=tuning_key(runtime,spec,policy,bindings);
   // Preparation only. Serialize same-process persistent recipe writes without

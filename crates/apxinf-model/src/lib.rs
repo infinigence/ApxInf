@@ -10,6 +10,8 @@ pub mod cuda_gpt_sovits;
 pub mod cuda_minimax_h3;
 pub mod cuda_minimax_h3_image;
 #[cfg(feature = "cuda")]
+mod cuda_rldx;
+#[cfg(feature = "cuda")]
 pub mod cuda_xvla;
 pub mod d3;
 pub mod decision;
