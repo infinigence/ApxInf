@@ -63,6 +63,6 @@ APXINF_INKLING2_PREFIX_CACHE=1 ./target/release/apxinf serve \
 - `APXINF_INKLING2_KV_QUANT=bf16|q8` (default `bf16`): opt-in symmetric Q8 global KV cache (`31.89 GB` peak @ 320K, 100% token-exact).
 - `APXINF_INKLING2_SCREEN_MODE=q6|q8` (default `q6`): certified LM-head argmax screen (`q6` uses hoisted-`xstats` Cauchy-Schwarz `L2·L2` and zero-copy shares weights with the draft head).
 - `APXINF_INKLING2_DRAFT_HEAD_BITS=6|8|4|0` (default `6`): draft LM-head bit width (`6` shares the `q6` verify screen weights with zero extra allocation).
-- `APXINF_INKLING2_TREE_TOP2=0|1` (default `0`): opt-in star-extended top-2 tree verification for low-acceptance prompts.
+- `APXINF_INKLING2_TREE_VERIFY=0|1` (default `0`): opt-in star-extended top-2 tree verification for low-acceptance prompts.
 - `APXINF_INKLING2_PREFIX_CACHE=0|1` (default `0`): opt-in cross-request atomic KV + `ShortConv` prefix reuse (`8.79×–1395×` warm TTFT).
 - `APXINF_INKLING2_DECODE_TRACE=0|1` (default `0`): log per-request decode path and MTP verifier statistics to `stderr`.
