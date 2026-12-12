@@ -23,7 +23,9 @@ use crate::profiling::GenerationProfile;
 use crate::registry;
 use crate::tts_trait::{GeneratedAudio, TtsRequest, TtsTrait};
 use crate::video::{GeneratedVideo, VideoRequest, VideoRuntime};
-use crate::vla::{Action, InferenceSpec, PreparedInference, VlaRequest, VlaRuntime};
+use crate::vla::{
+    Action, ExecutionPolicy, InferenceSpec, PreparedInference, VlaRequest, VlaRuntime,
+};
 
 /// User-level precision policy. Hardware/tactic dispatch remains in kernels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -75,6 +77,13 @@ pub struct LoadOptions {
     /// on recipe misses during preparation or first execution. When false,
     /// missing records resolve once to a safe inference fallback.
     pub autotune: bool,
+    /// Execution-policy override for the loader that reads it. Today that is
+    /// the Cosmos3-Edge loader only (`cuda_cosmos3_edge/load.rs`), which
+    /// defaults to `PreferGraph`; `None` keeps that default. Every other
+    /// loader ignores this field and applies its own default policy, so a
+    /// caller that needs a specific policy for another family passes it per
+    /// plan through `VlaRuntime::prepare_with_policy` / `prepare_for`.
+    pub execution_policy: Option<ExecutionPolicy>,
     /// Maximum number of fixed-length d3 text profiles retained in memory
     /// (CUDA Graphs on CUDA, compiled MLX callables on Metal). `None` uses the
     /// d3 runtime's safe default.

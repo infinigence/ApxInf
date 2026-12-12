@@ -166,6 +166,44 @@ pub fn geglu(ctx: &HipContext, gate_up: &Tensor, out: &Tensor) -> Result<()> {
     })
 }
 
+/// [`geglu`](self::geglu) with the output stored k-major:
+/// `out^T[inner, stride]` where the first `rows` entries of each column
+/// strip hold that column's activation, for the GEMM that
+/// [`crate::native::gemm_nt`] consumes (with the strip stride as its
+/// leading dimension). Same math, same rounding, element order unchanged --
+/// only the store layout moves. `out_t`'s row count is the strip stride:
+/// the caller pads `rows` up to a multiple of 16 so every strip starts on a
+/// 32-B boundary (see the kernel's comment for why).
+pub fn geglu_transposed(ctx: &HipContext, gate_up: &Tensor, out_t: &Tensor) -> Result<()> {
+    let (rows, packed) = rows_cols(gate_up)?;
+    let (inner, stride) = rows_cols(out_t)?;
+    if packed != 2 * inner || stride < rows || stride % 16 != 0 {
+        return Err(Error::ShapeMismatch {
+            expected: format!("[{inner}, {rows} padded to a multiple of 16] from [{rows}, {packed}]"),
+            got: out_t.shape().to_string(),
+        });
+    }
+    let (pg, py) = (bf16_ptr(ctx, gate_up)?, bf16_ptr(ctx, out_t)?);
+    // The tiled kernel has no scalar fallback, so a misaligned operand is a
+    // contract violation rather than a slow path: report it here instead of
+    // letting the launch fail with a backend status code.
+    if (pg as usize) % 16 != 0 || (py as usize) % 16 != 0 {
+        return Err(Error::Contract(
+            "geglu_transposed requires 16-byte-aligned gate_up and out_t",
+        ));
+    }
+    check("geglu_transposed", unsafe {
+        ffi::apxinf_hip_native_geglu_transposed(
+            pg,
+            py,
+            long(rows)?,
+            int(inner)?,
+            int(stride)?,
+            ctx.stream(),
+        )
+    })
+}
+
 /// One explicit-Euler flow step: `out = state + dt * velocity`.
 pub fn euler_update(
     ctx: &HipContext,
@@ -413,9 +451,25 @@ pub fn split_qkv_rope(
             theta,
             int(position_offset)?,
             int(kv_row_offset)?,
+            i32::from(trig_table_fits(head_dim)),
             ctx.stream(),
         )
     })
+}
+
+/// Largest `head_dim` whose (cosine, sine) table fits the dynamic-LDS
+/// budget a block has on every device this backend targets: 8192 floats is
+/// 32 KiB. Wider heads take the per-(token, head) kernel, which needs no
+/// shared memory, so the public contract (any positive even `head_dim`)
+/// stays launchable.
+const TRIG_TABLE_MAX_HEAD_DIM: usize = 8192;
+
+/// Whether [`split_qkv_rope`] may build the shared (cosine, sine) table for
+/// `head_dim`. A width comparison on purpose: the kernel's byte count
+/// (`head_dim * 4`) overflows `i32` long before the entry's extents do, so
+/// the decision never multiplies.
+fn trig_table_fits(head_dim: usize) -> bool {
+    head_dim <= TRIG_TABLE_MAX_HEAD_DIM
 }
 
 /// Split a packed `[tokens, 3 * width]` projection into `q`, `k`, `v` of
@@ -778,4 +832,28 @@ pub fn copy_columns(ctx: &HipContext, src: &Tensor, dst: &Tensor, dst_col: usize
             ctx.stream(),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{trig_table_fits, TRIG_TABLE_MAX_HEAD_DIM};
+
+    /// The threshold is a width comparison, not a byte product: the kernel's
+    /// `head_dim * sizeof(float)` overflows `i32` for extents the entry still
+    /// accepts, so the boundary is tested where the decision is made.
+    #[test]
+    fn trig_table_selection_is_a_width_comparison() {
+        // 8192 floats is exactly the 32 KiB budget; one pair more is not.
+        assert_eq!(TRIG_TABLE_MAX_HEAD_DIM * 4, 32 * 1024);
+        assert!(trig_table_fits(2));
+        assert!(trig_table_fits(256));
+        assert!(trig_table_fits(TRIG_TABLE_MAX_HEAD_DIM - 2));
+        assert!(trig_table_fits(TRIG_TABLE_MAX_HEAD_DIM));
+        assert!(!trig_table_fits(TRIG_TABLE_MAX_HEAD_DIM + 2));
+        assert!(!trig_table_fits(32_768));
+        // The widest extents a caller can reach: the old product overflowed
+        // here (`i32::MAX * 4`).
+        assert!(!trig_table_fits(i32::MAX as usize));
+        assert!(!trig_table_fits(usize::MAX));
+    }
 }

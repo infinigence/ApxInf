@@ -36,6 +36,16 @@ fn ctx() -> Arc<HipContext> {
     Arc::new(HipContext::new(0).expect("hip:0 must be available to run the device tests"))
 }
 
+/// The operator's `APXINF_HIP_ATTENTION` choice, normalized the way the
+/// runtime reads it. Tests that assert on a provider skip when a deliberate
+/// configuration keeps that provider off the call.
+fn attention_env() -> Option<String> {
+    std::env::var("APXINF_HIP_ATTENTION")
+        .ok()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+}
+
 /// Reproducible values in [-1, 1), independent of platform.
 fn values(count: usize, seed: u64) -> Vec<f32> {
     let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
@@ -415,13 +425,12 @@ fn ck_attention_matches_the_apxinf_kernel_where_it_is_available() {
     // configuration, and the assertion below exists to catch CK being
     // *unexpectedly* absent -- a build without `kernels/ck`, or a geometry no
     // instance covers -- not to override a deliberate choice.
-    if std::env::var("APXINF_HIP_ATTENTION").as_deref() == Ok("apxinf") {
-        eprintln!("skipping: APXINF_HIP_ATTENTION=apxinf disables the provider under test");
+    if matches!(attention_env().as_deref(), Some("apxinf" | "native")) {
+        eprintln!("skipping: APXINF_HIP_ATTENTION disables the provider under test");
         return;
     }
     let ctx = ctx();
     let arena = arena(&ctx);
-    native::reset_attention_counts();
 
     // GR00T's four sites plus a bottom-right-aligned causal case, plus a GQA
     // geometry: q heads over half as many kv heads, which the kernel serves by
@@ -492,12 +501,22 @@ fn ck_attention_matches_the_apxinf_kernel_where_it_is_available() {
         let dims = vec![batch, q_tokens, q_heads, head_dim];
 
         let reference = arena.tensor(dims.clone(), DType::BF16).unwrap();
-        let before = native::attention_counts();
         let out = arena.tensor(dims, DType::BF16).unwrap();
-        native::attention(&ctx, &q, &k, &v, &geometry, AttentionKernel::Ck, None, &out)
-            .unwrap();
-        let after = native::attention_counts();
-        if after.1 == before.1 {
+        // What served *this* call, not a process-wide counter another test in
+        // this parallel suite can launch into or reset between here and the
+        // read.
+        let served_by = native::attention_provider_for_test(
+            &ctx,
+            &q,
+            &k,
+            &v,
+            &geometry,
+            AttentionKernel::Ck,
+            None,
+            &out,
+        )
+        .unwrap();
+        if served_by != AttentionKernel::Ck {
             eprintln!("  {name}: CK did not serve this geometry; skipping the comparison");
             continue;
         }
@@ -522,6 +541,250 @@ fn ck_attention_matches_the_apxinf_kernel_where_it_is_available() {
          silently back on the slow kernel",
         cases.len()
     );
+}
+
+#[test]
+fn folded_attention_serves_the_action_geometry_and_matches_the_apxinf_kernel() {
+    // pi05's action expert: 10 tokens x 8 q heads over 532 shared-KV-head
+    // keys, head_dim 256 -- the one geometry the folded pair is built for.
+    // It must serve the call (not silently fall back) and agree with the
+    // reference kernel, which shares its F32-score numerics.
+    //
+    // A deliberate provider configuration (`ck` is the documented A/B control,
+    // `apxinf`/`native` force the reference kernel) or a device outside the
+    // folded gate legitimately keeps the pair off this call, so those runs
+    // skip; the assertion is about *unexpected* fallbacks.
+    if matches!(attention_env().as_deref(), Some("apxinf" | "native" | "ck")) {
+        eprintln!("skipping: APXINF_HIP_ATTENTION does not route to the folded pair");
+        return;
+    }
+    let ctx = ctx();
+    let arena = arena(&ctx);
+    let (batch, q_tokens, q_heads, kv_heads, head_dim, kv_tokens) = (1, 10, 8, 1, 256, 532);
+    let q = input(&ctx, &[batch, q_tokens, q_heads, head_dim], 31, 1.0).0;
+    let kv_rows = kv_tokens;
+    let k = input(&ctx, &[batch, kv_rows, kv_heads, head_dim], 41, 1.0).0;
+    let v = input(&ctx, &[batch, kv_rows, kv_heads, head_dim], 53, 1.0).0;
+    let geometry = AttentionGeometry {
+        batch,
+        q_tokens,
+        q_heads,
+        kv_heads,
+        head_dim,
+        kv_tokens,
+        causal_query_start: None,
+    };
+    let dims = vec![batch, q_tokens, q_heads, head_dim];
+    let out = arena.tensor(dims.clone(), DType::BF16).unwrap();
+    let reference = arena.tensor(dims, DType::BF16).unwrap();
+
+    let kernel = native::attention_kernel(ctx.caps().base_arch(), &geometry);
+    if kernel != AttentionKernel::Folded {
+        eprintln!(
+            "skipping: {} does not select the folded pair for this geometry",
+            ctx.caps().base_arch()
+        );
+        return;
+    }
+    let scratch = arena
+        .tensor(
+            vec![native::attention_scratch_elements(&geometry, kernel)],
+            DType::F32,
+        )
+        .unwrap();
+    // The provider that served this call: a process-wide counter would be
+    // open to launches and resets from the other tests running in parallel.
+    let served_by = native::attention_provider_for_test(
+        &ctx,
+        &q,
+        &k,
+        &v,
+        &geometry,
+        kernel,
+        Some(&scratch),
+        &out,
+    )
+    .unwrap();
+    assert_eq!(
+        served_by,
+        AttentionKernel::Folded,
+        "the folded pair must serve the action geometry; a silent fallback is a routing bug"
+    );
+
+    native::attention_apxinf_for_test(&ctx, &q, &k, &v, &geometry, &reference).unwrap();
+    assert_close(
+        &host(&ctx, &out),
+        &host(&ctx, &reference),
+        ACCUMULATE_TOL,
+        "folded attention (action geometry)",
+    );
+}
+
+#[test]
+fn folded_attention_rejects_unsupported_geometries_at_launch_boundary() {
+    // `apxinf`/`native` run the reference kernel for every provider before
+    // the explicit-Folded branch is reached, so nothing unsafe launches and
+    // there is no Folded error to assert; the CK control still reaches the
+    // contract check.
+    if matches!(attention_env().as_deref(), Some("apxinf" | "native")) {
+        eprintln!("skipping: APXINF_HIP_ATTENTION forces the reference kernel");
+        return;
+    }
+    let ctx = ctx();
+    let arena = arena(&ctx);
+    // Geometries that violate `AttentionKernel::Folded`'s specialization
+    // contract: (a) wrong head_dim / kv_heads (previously passed validate_and_bind
+    // and would have read/written OOB for fixed kDim=256), (b) causal mask
+    // (previously dropped silently), (c) batch > 1, (d) q_rows not a multiple
+    // of 8, (e) q_rows > 128. Each must be refused cleanly with an Error.
+    let cases = [
+        ("head_dim_128_kv_heads_2", (1usize, 1usize, 8usize, 2usize, 128usize, 64usize), None),
+        ("causal_mask", (1, 10, 8, 1, 256, 64), Some(0usize)),
+        ("batch_2", (2, 4, 8, 1, 256, 64), None),
+        ("q_rows_not_mult_8", (1, 1, 4, 1, 256, 64), None),
+        ("q_rows_over_128", (1, 17, 8, 1, 256, 64), None),
+    ];
+    for (name, (batch, q_tokens, q_heads, kv_heads, head_dim, kv_tokens), causal) in cases {
+        let q = input(&ctx, &[batch, q_tokens, q_heads, head_dim], 61, 1.0).0;
+        let k = input(&ctx, &[batch, kv_tokens, kv_heads, head_dim], 62, 1.0).0;
+        let v = input(&ctx, &[batch, kv_tokens, kv_heads, head_dim], 63, 1.0).0;
+        let out = arena
+            .tensor(vec![batch, q_tokens, q_heads, head_dim], DType::BF16)
+            .unwrap();
+        let geometry = AttentionGeometry {
+            batch,
+            q_tokens,
+            q_heads,
+            kv_heads,
+            head_dim,
+            kv_tokens,
+            causal_query_start: causal,
+        };
+        let scratch = arena
+            .tensor(
+                vec![native::attention_scratch_elements(&geometry, AttentionKernel::Folded)],
+                DType::F32,
+            )
+            .unwrap();
+        let err = native::attention(
+            &ctx,
+            &q,
+            &k,
+            &v,
+            &geometry,
+            AttentionKernel::Folded,
+            Some(&scratch),
+            &out,
+        )
+        .expect_err(&format!("{name}: direct Folded call must be rejected"));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("AttentionKernel::Folded"),
+            "{name}: unexpected error: {msg}"
+        );
+    }
+}
+
+/// The folded pair loads Q, K and V as uint4 vectors straight from their base
+/// pointers, and a contiguous BF16 view is only guaranteed 2-byte alignment.
+/// One element of offset is a legal view and an unaligned vector load, so it
+/// must be refused before any launch.
+///
+/// Which refusal comes first depends on the device: a `gfx11` wave32 part
+/// reaches the operand check and must report the misalignment, while any other
+/// architecture is refused by the geometry/device contract before the
+/// operands are looked at. Both are asserted, per device.
+#[test]
+fn folded_attention_rejects_operands_that_are_not_16_byte_aligned() {
+    // `apxinf`/`native` run the reference kernel and `ck` is the documented
+    // control that keeps the folded pair off: in none of them does the pair
+    // load anything, so there is no unaligned vector load to refuse.
+    if matches!(attention_env().as_deref(), Some("apxinf" | "native" | "ck")) {
+        eprintln!("skipping: APXINF_HIP_ATTENTION does not launch the folded pair");
+        return;
+    }
+    use apxinf_core::storage::{GpuStorageHandle, Storage};
+    let ctx = ctx();
+    let arena = arena(&ctx);
+    let (batch, q_tokens, q_heads, kv_heads, head_dim, kv_tokens) = (1, 10, 8, 1, 256, 64);
+    let geometry = AttentionGeometry {
+        batch,
+        q_tokens,
+        q_heads,
+        kv_heads,
+        head_dim,
+        kv_tokens,
+        causal_query_start: None,
+    };
+    let q_elements = batch * q_tokens * q_heads * head_dim;
+    let kv_elements = batch * kv_tokens * kv_heads * head_dim;
+    let (q, _) = input(&ctx, &[batch, q_tokens, q_heads, head_dim], 71, 1.0);
+    let (k, _) = input(&ctx, &[batch, kv_tokens, kv_heads, head_dim], 72, 1.0);
+    let (v, _) = input(&ctx, &[batch, kv_tokens, kv_heads, head_dim], 73, 1.0);
+    let out = arena
+        .tensor(vec![batch, q_tokens, q_heads, head_dim], DType::BF16)
+        .unwrap();
+    let scratch = arena
+        .tensor(
+            vec![native::attention_scratch_elements(&geometry, AttentionKernel::Folded)],
+            DType::F32,
+        )
+        .unwrap();
+
+    // A view starting one BF16 element into a 256-byte-aligned arena
+    // allocation: address ≡ 2 (mod 16).
+    let shifted = |elements: usize, dims: Vec<usize>| -> Tensor {
+        let padded = arena.tensor(vec![elements + 1], DType::BF16).unwrap();
+        let device = padded.device();
+        let Storage::Gpu { handle, .. } = padded.storage() else {
+            panic!("expected a GPU tensor");
+        };
+        // SAFETY: `ptr + 2 .. ptr + 2 + elements * 2` lies inside the arena
+        // allocation, whose owner the cloned handle retains.
+        unsafe {
+            let view =
+                GpuStorageHandle::from_raw_parts(handle.ptr() + 2, elements * 2, handle.owner().cloned());
+            Tensor::from_raw_parts_unchecked(
+                apxinf_core::Shape::new(dims),
+                DType::BF16,
+                device,
+                Storage::Gpu { device, handle: view },
+            )
+        }
+    };
+    let q_dims = vec![batch, q_tokens, q_heads, head_dim];
+    let kv_dims = vec![batch, kv_tokens, kv_heads, head_dim];
+    let folded_device =
+        native::attention_kernel(ctx.caps().base_arch(), &geometry) == AttentionKernel::Folded;
+    for (name, q_in, k_in, v_in) in [
+        ("q", shifted(q_elements, q_dims.clone()), k.clone(), v.clone()),
+        ("k", q.clone(), shifted(kv_elements, kv_dims.clone()), v.clone()),
+        ("v", q.clone(), k.clone(), shifted(kv_elements, kv_dims)),
+    ] {
+        let err = native::attention(
+            &ctx,
+            &q_in,
+            &k_in,
+            &v_in,
+            &geometry,
+            AttentionKernel::Folded,
+            Some(&scratch),
+            &out,
+        )
+        .expect_err(&format!("a {name} view that is not 16-byte aligned must be refused"));
+        let message = err.to_string();
+        if folded_device {
+            assert!(
+                message.contains("16-byte-aligned"),
+                "{name}: unexpected error: {err}"
+            );
+        } else {
+            assert!(
+                message.contains("gfx11 wave32"),
+                "{name}: expected the device refusal, got: {err}"
+            );
+        }
+    }
 }
 
 /// A packed q/k/v projection must feed attention exactly the values the split
@@ -999,6 +1262,40 @@ fn pointwise_operators_match_the_reference() {
     assert_close(&host(&ctx, &out), &want, BF16_TOL, "euler_update");
 }
 
+/// The k-major pair's whole contract is "same values, different layout":
+/// `geglu_transposed` + `gemm_nt` must agree with `geglu` + `gemm` at every
+/// row count. The set below includes the tail row blocks whose `r_valid` is
+/// in 33..63 -- the half of a 64-row tile that a single-`lane` write-back
+/// misses -- and one block-aligned and one padded-stride case around them.
+#[test]
+fn geglu_transposed_with_gemm_nt_matches_the_m_major_pair() {
+    let ctx = ctx();
+    let arena = arena(&ctx);
+    let (inner, n) = (256, 128);
+    for rows in [31usize, 33, 40, 64, 522, 550] {
+        let (gate_up, _) = input(&ctx, &[rows, 2 * inner], rows as u64, 3.0);
+        let (weight, _) = input(&ctx, &[inner, n], 9000 + rows as u64, 1.0);
+
+        let activated = arena.tensor(vec![rows, inner], DType::BF16).unwrap();
+        native::geglu(&ctx, &gate_up, &activated).unwrap();
+        let want = arena.tensor(vec![rows, n], DType::BF16).unwrap();
+        native::gemm(&ctx, &activated, &weight, &want).unwrap();
+
+        let stride = rows.next_multiple_of(16);
+        let activated_t = arena.tensor(vec![inner, stride], DType::BF16).unwrap();
+        native::geglu_transposed(&ctx, &gate_up, &activated_t).unwrap();
+        let got = arena.tensor(vec![rows, n], DType::BF16).unwrap();
+        native::gemm_nt(&ctx, &activated_t, &weight, &got).unwrap();
+
+        assert_close(
+            &host(&ctx, &got),
+            &host(&ctx, &want),
+            ACCUMULATE_TOL,
+            &format!("geglu_transposed + gemm_nt, rows = {rows}"),
+        );
+    }
+}
+
 #[test]
 fn embedding_scales_rows_by_sqrt_width_and_zeroes_unknown_ids() {
     let ctx = ctx();
@@ -1189,6 +1486,71 @@ fn split_qkv_rope_rotates_q_and_k_into_a_cache_row_offset() {
         native::split_qkv_rope(&ctx, &qkv, None, &rope, &q, &short, &v, offset).is_err(),
         "cache too short"
     );
+}
+
+/// The public contract is any positive even `head_dim`, and the shared-table
+/// kernel requests `head_dim * sizeof(float)` of dynamic LDS per block. A
+/// width whose table would exceed the per-block budget must still launch --
+/// on the per-(token, head) kernel, with the same values.
+#[test]
+fn split_qkv_rope_serves_head_dims_whose_trig_table_does_not_fit_lds() {
+    let ctx = ctx();
+    let arena = arena(&ctx);
+    // 32768 * 4 B = 128 KiB of table, twice the 64 KiB per-block budget, so
+    // this call can only run on the fallback.
+    let (tokens, q_heads, kv_heads, head_dim, offset) = (2usize, 1usize, 1usize, 32_768usize, 0usize);
+    let fused = (q_heads + 2 * kv_heads) * head_dim;
+    let (qkv, qh) = input(&ctx, &[tokens, fused], 28, 2.0);
+    let q = arena
+        .tensor(vec![tokens, q_heads, head_dim], DType::BF16)
+        .unwrap();
+    let k = arena
+        .tensor(vec![tokens, kv_heads, head_dim], DType::BF16)
+        .unwrap();
+    let v = arena
+        .tensor(vec![tokens, kv_heads, head_dim], DType::BF16)
+        .unwrap();
+    let rope = QkvRope {
+        q_heads,
+        kv_heads,
+        head_dim,
+        theta: 10_000.0,
+        position_offset: offset,
+    };
+    native::split_qkv_rope(&ctx, &qkv, None, &rope, &q, &k, &v, offset).unwrap();
+
+    let half = head_dim / 2;
+    let (got_q, got_k, got_v) = (host(&ctx, &q), host(&ctx, &k), host(&ctx, &v));
+    let (mut want, mut got) = (Vec::new(), Vec::new());
+    for t in 0..tokens {
+        for p in [0, 1, 7, 255, 1023, 4095, 8191, half - 1] {
+            let row = t * fused;
+            // Q head, then the K head, then V: one column of each section.
+            let (qx, qy) = rotate(
+                qh[row + p],
+                qh[row + half + p],
+                offset + t,
+                p,
+                half,
+                10_000.0,
+            );
+            want.extend([qx, qy]);
+            got.extend([got_q[t * head_dim + p], got_q[t * head_dim + half + p]]);
+            let (kx, ky) = rotate(
+                qh[row + head_dim + p],
+                qh[row + head_dim + half + p],
+                offset + t,
+                p,
+                half,
+                10_000.0,
+            );
+            want.extend([kx, ky]);
+            got.extend([got_k[t * head_dim + p], got_k[t * head_dim + half + p]]);
+            want.extend([qh[row + 2 * head_dim + p], qh[row + 2 * head_dim + half + p]]);
+            got.extend([got_v[t * head_dim + p], got_v[t * head_dim + half + p]]);
+        }
+    }
+    assert_close(&got, &want, BF16_TOL, "wide split_qkv_rope fallback");
 }
 
 #[test]
@@ -1385,19 +1747,26 @@ fn attention_matches_the_reference_for_every_pi05_shape() {
     let (q, _) = input(&ctx, &[1, 10, 8, 256], 1, 1.0);
     let (k, _) = input(&ctx, &[540, 1, 256], 2, 1.0);
     let out = arena.tensor(vec![1, 10, 8, 256], DType::BF16).unwrap();
+    // Asking for more keys than the cache holds is refused by the shared
+    // validation, so every provider must refuse it.
     assert!(
         native::attention(&ctx, &q, &k, &k, &g, AttentionKernel::Ck, None, &out).is_err(),
         "more keys than the cache holds"
     );
-    let split = AttentionKernel::CkSplitKv { splits: 4 };
-    let g = AttentionGeometry {
-        kv_tokens: 540,
-        ..g
-    };
-    assert!(
-        native::attention(&ctx, &q, &k, &k, &g, split, None, &out).is_err(),
-        "split-KV without scratch"
-    );
+    // Split-KV without scratch is a CK-path refusal: `apxinf`/`native` run the
+    // reference kernel for every request before it is reached, so under those
+    // configurations there is nothing to assert.
+    if !matches!(attention_env().as_deref(), Some("apxinf" | "native")) {
+        let split = AttentionKernel::CkSplitKv { splits: 4 };
+        let g = AttentionGeometry {
+            kv_tokens: 540,
+            ..g
+        };
+        assert!(
+            native::attention(&ctx, &q, &k, &k, &g, split, None, &out).is_err(),
+            "split-KV without scratch"
+        );
+    }
 }
 
 /// Forcing CK onto a geometry the vendored instances cannot resolve (head dim
@@ -1446,9 +1815,16 @@ fn default_attention_kernels_for_pi05() {
         native::attention_kernel("gfx1151", &g(1, 522, 8, 1, 256, 522)),
         AttentionKernel::Ck
     );
-    // Action expert: 10 queries over the prefix plus its own rows, split-KV.
+    // Action expert: 10 queries over the prefix plus its own rows, the folded
+    // flash-decoding pair (1.4x the CK split-KV pair on gfx1151).
     assert_eq!(
         native::attention_kernel("gfx1151", &g(1, 10, 8, 1, 256, 532)),
+        AttentionKernel::Folded
+    );
+    // A small GQA geometry outside the folded gate (q rows not a multiple of
+    // 8) keeps the CK split-KV path.
+    assert_eq!(
+        native::attention_kernel("gfx1151", &g(1, 12, 9, 1, 256, 532)),
         AttentionKernel::CkSplitKv { splits: 4 }
     );
     // Head dims CK's vendored instances cannot run fall back to apxinf's kernel.
@@ -1476,7 +1852,7 @@ fn default_attention_kernels_for_pi05() {
     );
     assert_eq!(
         native::attention_kernel("gfx1100", &g(1, 10, 8, 1, 256, 532)),
-        AttentionKernel::CkSplitKv { splits: 4 }
+        AttentionKernel::Folded
     );
     assert_eq!(
         native::attention_kernel("gfx1201", &g(2, 256, 16, 16, 72, 256)),
