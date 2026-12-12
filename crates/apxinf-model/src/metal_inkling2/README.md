@@ -8,15 +8,61 @@ following [Adding a New Model](../../../../doc/adding-a-new-model.md) and
 - Hidden size `2304`, `24` physical layers expanded to `48` layer visits via
   `loop_config` (`core_start: 6`, `core_end: 18`, `num_passes: 3`, `gate_rank: 64`).
 - Attention: GQA (`24` Q heads, `8` KV heads, `head_dim: 128`) with sliding-window
-  local layers (`sliding_window_size: 1024`, `sconv_kernel_size: 4`), relative
-  attention (`d_rel: 16`, `rel_extent: 1024`), QK/rel L2 clipping, and log-scaling.
+  local layers (`sliding_window_size: 1024`, `sconv_kernel_size: 4`, fixed `O(1)`
+  Ring-KV buffer), relative attention (`d_rel: 16`, `rel_extent: 1024`), QK/rel L2
+  clipping, and log-scaling.
 - MoE: `128` routed experts, `top-8`, `intermediate_size: 1152`, `route_scale: 8.0`,
   `mlp_gate_softcap: 4.0`, `mlp_up_softcap: 25.0`.
 - Attention residuals: `n_layers_per_attn_res_block: 6` with `AttnResQuery`.
-- Quantization: `modelopt` NVFP4 / MXFP8 / affine Q4/Q8 mixed precision + 3-layer MTP draft head.
+- Quantization & Speculation: `modelopt` NVFP4 / MXFP8 / affine Q4/Q8 mixed precision,
+  3-layer fused DSpark MTP drafter + n-gram copy drafter, hoisted-`xstats` certified
+  `Q6/g64` Cauchy-Schwarz LM-head screen (zero-copy shared with the draft LM head,
+  saving `-608 MB` device weights), exact Gumbel-Max speculative sampling, atomic
+  `ShortConv` + KV prefix-cache snapshots, and ragged continuous batching (`B=1..8`).
+
+## Memory Footprint & Apple Silicon Selection Guide
+
+Measured on Apple M5 Ultra unified memory (4-prompt OpenCode coding suite, `512` new
+tokens, zero swap across all tiers up to `320K`):
+
+| Mode | Peak RSS (1K–16K) | Peak RSS (128K / 320K) | Mean Decode (M5 Ultra) | Fidelity | Recommended Mac RAM |
+| --- | ---: | ---: | ---: | --- | --- |
+| **Default-Lossless** (`BF16 + MTP`) | **19.57 GB** | **28.5 / 35.7 GB** | **195.8 tok/s** (`157–269 tok/s`) | 100% bit-exact | **36–48 GB+** (up to 240K on 48 GB; 320K on 64–96 GB+) |
+| `APXINF_INKLING2_DENSE_QUANT=q8` | **18.93 GB** | **27.8 / 35.0 GB** | **204.3 tok/s** (up to `356 tok/s`) | Opt-in Q8 dense | **36–48 GB** or **96 GB+** for peak single-stream speed |
+| `APXINF_INKLING2_DENSE_QUANT=q4` | **18.93 GB** | **27.8 / 35.0 GB** | **187.2 tok/s** (`14.4–14.7 ms` cycle) | Opt-in Q4 dense | **36–48 GB** lowest per-cycle latency |
+| `+ APXINF_INKLING2_KV_QUANT=q8` | **19.57 GB** | **26.5 / 31.9 GB** | ~195 tok/s | 100% token-exact @ 128K–320K | **48 GB Mac** running full **320K** context with zero swap |
+| Ragged Batching (`B=4..8`) | ~22–28 GB | — | **261 tok/s** (BF16) / **276 tok/s** (Q8) | Bit-exact per-slot | **64–96 GB+** multi-user / multi-agent serving |
+
+## Recommended Commands by Hardware Tier
+
+```sh
+# 36–48 GB Mac (M5 / M4 Pro 48 GB) — default bit-exact lossless (195.8 tok/s):
+./target/release/apxinf generate \
+  --model /path/to/Inkling-2-Mini --model-name metal_inkling2 --device metal --greedy \
+  --max-tokens 512 --prompt 'Write a lock-free ring buffer in Rust.'
+
+# 48 GB Mac @ extreme 320K context (31.9 GB peak, zero swap, 100% token-exact):
+APXINF_INKLING2_KV_QUANT=q8 ./target/release/apxinf generate \
+  --model /path/to/Inkling-2-Mini --model-name metal_inkling2 --device metal --greedy \
+  --max-tokens 512 --prompt 'Analyze this long codebase context.'
+
+# 48 GB or 96 GB+ Mac — maximum single-stream speed (204.3 tok/s mean, up to 356 tok/s):
+APXINF_INKLING2_DENSE_QUANT=q8 ./target/release/apxinf generate \
+  --model /path/to/Inkling-2-Mini --model-name metal_inkling2 --device metal --greedy \
+  --max-tokens 512 --prompt 'Write a lock-free ring buffer in Rust.'
+
+# 96 GB+ Mac — multi-turn coding agent server with exact ShortConv+KV prefix reuse:
+APXINF_INKLING2_PREFIX_CACHE=1 ./target/release/apxinf serve \
+  --model /path/to/Inkling-2-Mini --model-name metal_inkling2 --device metal
+```
 
 ## Runtime Switches
-- `APXINF_INKLING2_MTP=0|1` (default `1`): enable or disable the 3-layer MTP speculative draft/verify loop on greedy decode.
-- `APXINF_INKLING2_MTP_DEPTH=<n>`: override the MTP draft depth.
-- `APXINF_INKLING2_PREFIX_CACHE=1` (default `0`): opt-in cross-request KV prefix reuse for multi-turn / agentic workloads.
-- `APXINF_INKLING2_DECODE_TRACE=1` (default `0`): log per-request decode path and MTP verifier statistics to `stderr`.
+- `APXINF_INKLING2_MTP=0|1` (default `1`): enable or disable the 3-layer MTP speculative draft/verify loop.
+- `APXINF_INKLING2_MTP_DEPTH=<n>` (default `7`): override MTP draft depth (`APXINF_INKLING2_ADAPTIVE=1` adjusts dynamically).
+- `APXINF_INKLING2_DENSE_QUANT=bf16|q8|q4` (default `bf16`): opt-in affine group-64 quantization of dense attention projections.
+- `APXINF_INKLING2_KV_QUANT=bf16|q8` (default `bf16`): opt-in symmetric Q8 global KV cache (`31.89 GB` peak @ 320K, 100% token-exact).
+- `APXINF_INKLING2_SCREEN_MODE=q6|q8` (default `q6`): certified LM-head argmax screen (`q6` uses hoisted-`xstats` Cauchy-Schwarz `L2·L2` and zero-copy shares weights with the draft head).
+- `APXINF_INKLING2_DRAFT_HEAD_BITS=6|8|4|0` (default `6`): draft LM-head bit width (`6` shares the `q6` verify screen weights with zero extra allocation).
+- `APXINF_INKLING2_TREE_TOP2=0|1` (default `0`): opt-in star-extended top-2 tree verification for low-acceptance prompts.
+- `APXINF_INKLING2_PREFIX_CACHE=0|1` (default `0`): opt-in cross-request atomic KV + `ShortConv` prefix reuse (`8.79×–1395×` warm TTFT).
+- `APXINF_INKLING2_DECODE_TRACE=0|1` (default `0`): log per-request decode path and MTP verifier statistics to `stderr`.

@@ -792,14 +792,34 @@ pub fn build_verify_head_screen(
         None => Array::zeros(stream, &[v_dim], MlxDType::F32)?,
     };
 
-    // 3. Quantize lm_head to q8/g64 and compute rigorous per-group error bound `err` and `ca`.
-    let [wq, sc, bi] = lm_head_bf16.quantize(64, 8)?;
+    // 3. Quantize lm_head to certified q6/g64 Cauchy-Schwarz L2 (default; override
+    //    via `APXINF_INKLING2_SCREEN_MODE=q8` for legacy q8/g64 Holder L1) and
+    //    compute rigorous per-group error bound `err` and `ca`.
+    let screen_bits: i32 = match std::env::var("APXINF_INKLING2_SCREEN_MODE")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "q8" | "q8_g64" | "8" => 8,
+        _ => 6,
+    };
+    let group_size: usize = 64;
+    let [wq, sc, bi] = lm_head_bf16.quantize(group_size as i32, screen_bits)?;
     stream.eval(&[wq.clone(), sc.clone(), bi.clone()])?;
 
-    let c255 = Array::scalar(stream, 255.0, MlxDType::F32)?;
+    let qmax = ((1u32 << screen_bits) - 1) as f32;
+    let c_qmax = Array::scalar(stream, qmax, MlxDType::F32)?;
     let eps_20 = Array::scalar(stream, 2.0f32.powi(-20), MlxDType::F32)?;
     let one_plus_20 = Array::scalar(stream, 1.0 + 2.0f32.powi(-20), MlxDType::F32)?;
+    let one_plus_18 = Array::scalar(stream, 1.0 + 2.0f32.powi(-18), MlxDType::F32)?;
+    let eps_19_gs = Array::scalar(
+        stream,
+        2.0f32.powi(-19) * (group_size as f32).sqrt(),
+        MlxDType::F32,
+    )?;
     let one_plus_6 = Array::scalar(stream, 1.0 + 2.0f32.powi(-6), MlxDType::F32)?;
+    let groups = h_dim / group_size;
     let mut errs = Vec::new();
     let mut mmax = 0.0f32;
     let mut wmax = 0.0f32;
@@ -813,18 +833,46 @@ pub fn build_verify_head_screen(
         let b32 = bi.slice_axis(0, r0, r1)?.cast(MlxDType::F32)?;
         let deq = wq
             .slice_axis(0, r0, r1)?
-            .dequantize_mode(&s32, Some(&b32), 64, 8, QuantMode::Affine, Some(MlxDType::F32))?;
-        let e = w32
-            .sub(&deq)?
-            .abs()?
-            .reshape(&[nr, h_dim / 64, 64])?
-            .max(2)?
-            .reshape(&[nr, h_dim / 64])?;
-        let m_g = s32.abs()?.mul(&c255)?.add(&b32.abs()?)?;
-        let e = e.mul(&one_plus_20)?.add(&m_g.mul(&eps_20)?)?;
-        let eb = e.mul(&one_plus_6)?.cast(MlxDType::BF16)?;
+            .dequantize_mode(
+                &s32,
+                Some(&b32),
+                group_size as i32,
+                screen_bits,
+                QuantMode::Affine,
+                Some(MlxDType::F32),
+            )?;
+        let diff = w32.sub(&deq)?;
+        let m_g = s32.abs()?.mul(&c_qmax)?.add(&b32.abs()?)?;
+        let e_marg = if screen_bits < 8 {
+            // Per-group Cauchy-Schwarz L2 bound: ||e_g||_2 with upward FP32 slack.
+            let e_l2 = diff
+                .mul(&diff)?
+                .reshape(&[nr, groups, group_size])?
+                .sum(&[2], false)?
+                .sqrt()?
+                .reshape(&[nr, groups])?;
+            e_l2.mul(&one_plus_18)?.add(&m_g.mul(&eps_19_gs)?)?
+        } else {
+            let e = diff
+                .abs()?
+                .reshape(&[nr, groups, group_size])?
+                .max(2)?
+                .reshape(&[nr, groups])?;
+            e.mul(&one_plus_20)?.add(&m_g.mul(&eps_20)?)?
+        };
+        let eb = e_marg.mul(&one_plus_6)?.cast(MlxDType::BF16)?;
+        let bad = eb
+            .cast(MlxDType::F32)?
+            .less(&e_marg)?
+            .cast(MlxDType::F32)?
+            .sum(&[0, 1], false)?;
         let chunk_mmax = m_g.reshape(&[m_g.numel()])?.max(0)?.to_f32_vec()?[0];
         let chunk_wmax = w32.abs()?.reshape(&[w32.numel()])?.max(0)?.to_f32_vec()?[0];
+        if bad.to_f32_vec()?[0] != 0.0 {
+            return Err(Error::Other(
+                "VerifyHeadScreen error bound failed upward BF16 rounding check".into(),
+            ));
+        }
         if chunk_mmax > mmax {
             mmax = chunk_mmax;
         }
@@ -851,6 +899,8 @@ pub fn build_verify_head_screen(
         ptab,
         bias,
         unpadded: unpadded_vocab,
+        bits: screen_bits,
+        group_size,
     })
 }
 

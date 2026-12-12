@@ -479,6 +479,19 @@ impl Array {
         let bytes = self.cast(MlxDType::U32)?.to_bytes()?;
         Ok(u32::from_ne_bytes(bytes.try_into().unwrap()))
     }
+    /// Fast scalar readback for an already-evaluated contiguous `U32` or `I32`
+    /// scalar array without enqueueing an extra `cast + contiguous + sync`.
+    pub fn to_u32_scalar_ready(&self) -> Result<u32> {
+        if self.numel() != 1 {
+            return Err(error("scalar read requires one element"));
+        }
+        if matches!(self.dtype(), MlxDType::U32 | MlxDType::I32) {
+            let bytes = self.to_bytes_ready()?;
+            Ok(u32::from_ne_bytes(bytes.try_into().unwrap()))
+        } else {
+            self.to_u32_scalar()
+        }
+    }
     pub fn cast(&self, dtype: MlxDType) -> Result<Self> {
         self.stream().op(0, &[self], &[dtype as i32], &[])
     }
@@ -1174,6 +1187,19 @@ impl Array {
             .map(|x| i32::from_ne_bytes(x.try_into().unwrap()))
             .collect())
     }
+    /// Fast vector readback for an already-evaluated contiguous `I32` array,
+    /// avoiding a redundant `cast + contiguous + synchronize` round-trip.
+    pub fn to_i32_vec_ready(&self) -> Result<Vec<i32>> {
+        if self.dtype() == MlxDType::I32 {
+            Ok(self
+                .to_bytes_ready()?
+                .chunks_exact(4)
+                .map(|x| i32::from_ne_bytes(x.try_into().unwrap()))
+                .collect())
+        } else {
+            self.to_i32_vec()
+        }
+    }
     pub fn to_u32_vec(&self) -> Result<Vec<u32>> {
         Ok(self
             .cast(MlxDType::U32)?
@@ -1181,6 +1207,19 @@ impl Array {
             .chunks_exact(4)
             .map(|x| u32::from_ne_bytes(x.try_into().unwrap()))
             .collect())
+    }
+    /// Fast vector readback for an already-evaluated contiguous `U32` array,
+    /// avoiding a redundant `cast + contiguous + synchronize` round-trip.
+    pub fn to_u32_vec_ready(&self) -> Result<Vec<u32>> {
+        if self.dtype() == MlxDType::U32 {
+            Ok(self
+                .to_bytes_ready()?
+                .chunks_exact(4)
+                .map(|x| u32::from_ne_bytes(x.try_into().unwrap()))
+                .collect())
+        } else {
+            self.to_u32_vec()
+        }
     }
     pub fn to_bool_scalar(&self) -> Result<bool> {
         if self.numel() != 1 || self.dtype() != MlxDType::Bool {

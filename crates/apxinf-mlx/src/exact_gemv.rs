@@ -46,7 +46,8 @@ const ARGMAX_TG: usize = 256;
 const ARGMAX_CH: usize = 2048;
 const SCREEN_TM: usize = 2;
 const SCREEN_BM: usize = 8;
-const SCREEN_CAP: usize = 256;
+const SCREEN_CAP_Q8: usize = 256;
+const SCREEN_CAP_Q6: usize = 1024;
 
 const MULTIROW_GEMV_SOURCE: &str = r#"
     constexpr int threadsM = BM * SM;
@@ -459,6 +460,157 @@ const Q8_SCREEN_SOURCE: &str = r#"
     }
 "#;
 
+const SCREEN_XSTATS_SOURCE: &str = r#"
+    // Precompute per-(row, group) sum, L2 norm, and per-row L1 norm of x [R, H]
+    // once before scanning 201K vocabulary rows, eliminating all abs/sq/shuffle/sqrt
+    // from the inner Q6 screen loop.
+    // Grid: [R * 32, 1, 1], TG: [32, 1, 1], templates: R, H, GS, G.
+    const uint j = threadgroup_position_in_grid.x;
+    const uint lane = thread_index_in_simdgroup;
+    if (j >= uint(R)) return;
+    float row_l1 = 0.0f;
+    for (int g = 0; g < G; g++) {
+      const int base = j * H + g * GS;
+      float s_loc = 0.0f;
+      float a_loc = 0.0f;
+      float q2_loc = 0.0f;
+      for (int off = int(lane) * 2; off < GS; off += 64) {
+        const float v0 = static_cast<float>(x[base + off]);
+        const float v1 = static_cast<float>(x[base + off + 1]);
+        s_loc += v0 + v1;
+        a_loc += metal::abs(v0) + metal::abs(v1);
+        q2_loc += v0 * v0 + v1 * v1;
+      }
+      const float gs_sum = simd_sum(s_loc);
+      const float gs_l1  = simd_sum(a_loc);
+      const float gs_q2  = simd_sum(q2_loc);
+      row_l1 += gs_l1;
+      if (lane == 0) {
+        xgsum[j * G + g] = gs_sum;
+        xgl2[j * G + g]  = metal::sqrt(gs_q2);
+      }
+    }
+    if (lane == 0) {
+      xl1[j] = row_l1;
+    }
+"#;
+
+const Q6_SCREEN_SOURCE: &str = r#"
+    constexpr int G = H / GS;
+    constexpr int NIT = H / 256;
+    constexpr int LPG = GS / 8;
+    const uint tg = threadgroup_position_in_grid.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const int base = (int(tg) * BM + int(sg)) * TM;
+    const bool is_grp_leader = ((lane & uint(LPG - 1)) == 0u);
+    const device ushort* wq16 = reinterpret_cast<const device ushort*>(wq);
+    constexpr size_t ROW_U16 = size_t(H / 8) * 3;
+    threadgroup float tmax[BM][R];
+    float acc[R][TM];
+    float bnd[R][TM];
+    for (int j = 0; j < R; j++) { for (int m = 0; m < TM; m++) { acc[j][m] = 0; bnd[j][m] = 0; } }
+    if constexpr (TM == 1) {
+      const int row = min(base, V - 1);
+      for (int it = 0; it < NIT; it++) {
+        const int k0 = it * 256 + int(lane) * 8;
+        const int g = k0 / GS;
+        const size_t col_u16 = size_t(k0 / 8) * 3;
+        const device ushort* wp = wq16 + size_t(row) * ROW_U16 + col_u16;
+        const uint u0 = uint(wp[0]);
+        const uint u1 = uint(wp[1]);
+        const uint u2 = uint(wp[2]);
+        const size_t goff = size_t(row) * size_t(G) + size_t(g);
+        const float s = static_cast<float>(sc[goff]);
+        const float b = is_grp_leader ? static_cast<float>(bi[goff]) : 0.0f;
+        const float e = is_grp_leader ? static_cast<float>(err[goff]) : 0.0f;
+        const float q0 = float(u0 & 0x3fu);
+        const float q1 = float((u0 >> 6) & 0x3fu);
+        const float q2 = float(((u0 >> 12) | ((u1 & 0x3u) << 4)) & 0x3fu);
+        const float q3 = float((u1 >> 2) & 0x3fu);
+        const float q4 = float((u1 >> 8) & 0x3fu);
+        const float q5 = float(((u1 >> 14) | ((u2 & 0xfu) << 2)) & 0x3fu);
+        const float q6 = float((u2 >> 4) & 0x3fu);
+        const float q7 = float((u2 >> 10) & 0x3fu);
+        for (int j = 0; j < R; j++) {
+          const device vec<T, 4>* xp = (const device vec<T, 4>*)(x + j * H + k0);
+          const float4 x0 = float4(xp[0]);
+          const float4 x1 = float4(xp[1]);
+          const float d = q0 * x0.x + q1 * x0.y + q2 * x0.z + q3 * x0.w
+                        + q4 * x1.x + q5 * x1.y + q6 * x1.z + q7 * x1.w;
+          acc[j][0] += s * d;
+          if (is_grp_leader) {
+            acc[j][0] += b * xgsum[j * G + g];
+            bnd[j][0] += e * xgl2[j * G + g];
+          }
+        }
+      }
+    } else {
+      for (int it = 0; it < NIT; it++) {
+        const int k0 = it * 256 + int(lane) * 8;
+        const int g = k0 / GS;
+        const size_t col_u16 = size_t(k0 / 8) * 3;
+        float4 x0v[R];
+        float4 x1v[R];
+        for (int j = 0; j < R; j++) {
+          const device vec<T, 4>* xp = (const device vec<T, 4>*)(x + j * H + k0);
+          x0v[j] = float4(xp[0]);
+          x1v[j] = float4(xp[1]);
+        }
+        for (int m = 0; m < TM; m++) {
+          const int row = min(base + m, V - 1);
+          const device ushort* wp = wq16 + size_t(row) * ROW_U16 + col_u16;
+          const uint u0 = uint(wp[0]);
+          const uint u1 = uint(wp[1]);
+          const uint u2 = uint(wp[2]);
+          const size_t goff = size_t(row) * size_t(G) + size_t(g);
+          const float s = static_cast<float>(sc[goff]);
+          const float b = is_grp_leader ? static_cast<float>(bi[goff]) : 0.0f;
+          const float e = is_grp_leader ? static_cast<float>(err[goff]) : 0.0f;
+          const float q0 = float(u0 & 0x3fu);
+          const float q1 = float((u0 >> 6) & 0x3fu);
+          const float q2 = float(((u0 >> 12) | ((u1 & 0x3u) << 4)) & 0x3fu);
+          const float q3 = float((u1 >> 2) & 0x3fu);
+          const float q4 = float((u1 >> 8) & 0x3fu);
+          const float q5 = float(((u1 >> 14) | ((u2 & 0xfu) << 2)) & 0x3fu);
+          const float q6 = float((u2 >> 4) & 0x3fu);
+          const float q7 = float((u2 >> 10) & 0x3fu);
+          for (int j = 0; j < R; j++) {
+            const float d = q0 * x0v[j].x + q1 * x0v[j].y + q2 * x0v[j].z + q3 * x0v[j].w
+                          + q4 * x1v[j].x + q5 * x1v[j].y + q6 * x1v[j].z + q7 * x1v[j].w;
+            acc[j][m] += s * d;
+            if (is_grp_leader) {
+              acc[j][m] += b * xgsum[j * G + g];
+              bnd[j][m] += e * xgl2[j * G + g];
+            }
+          }
+        }
+      }
+    }
+    float lmax[R];
+    for (int j = 0; j < R; j++) {
+      const float tl1 = xl1[j];
+      lmax[j] = -INFINITY;
+      for (int m = 0; m < TM; m++) {
+        const float a = simd_sum(acc[j][m]);
+        const float B = simd_sum(bnd[j][m]) * (1.0f + 0x1p-14f) + ca[0] * tl1;
+        const int row = base + m;
+        const bool ok = row < VU;
+        const float up = ok ? a + B : -INFINITY;
+        const float lo = ok ? a - B : -INFINITY;
+        if (lane == 0 && row < V) { upper[j * V + row] = up; }
+        lmax[j] = metal::max(lmax[j], lo);
+      }
+    }
+    if (lane == 0) { for (int j = 0; j < R; j++) tmax[sg][j] = lmax[j]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0 && lane < R) {
+      float mx_ = -INFINITY;
+      for (int s2 = 0; s2 < BM; s2++) mx_ = metal::max(mx_, tmax[s2][lane]);
+      tgmax[lane * NTG + tg] = mx_;
+    }
+"#;
+
 const SCREEN_LSTAR_SOURCE: &str = r#"
     const uint j = threadgroup_position_in_grid.y;
     const uint t = thread_position_in_threadgroup.x;
@@ -716,7 +868,7 @@ fn screen_final_source() -> String {
     )
 }
 
-/// Precomputed certified q8 g64 screen tables for a BF16 LM head.
+/// Precomputed certified q6/q8 g64 screen tables for a BF16 LM head.
 pub struct VerifyHeadScreen {
     pub wq: Array,
     pub sc: Array,
@@ -727,6 +879,8 @@ pub struct VerifyHeadScreen {
     pub ptab: Array,
     pub bias: Array,
     pub unpadded: usize,
+    pub bits: i32,
+    pub group_size: usize,
 }
 
 /// Cached Metal kernels for exact multi-row GEMV, loop-mix GEMV_T, argmax, and LM-head screen.
@@ -744,6 +898,8 @@ pub struct ExactGemvKernels {
     argmax_p1_plain: OnceCell<MetalKernel>,
     argmax_p2: OnceCell<MetalKernel>,
     screen_q8: OnceCell<MetalKernel>,
+    screen_xstats: OnceCell<MetalKernel>,
+    screen_q6: OnceCell<MetalKernel>,
     screen_lstar: OnceCell<MetalKernel>,
     screen_select: OnceCell<MetalKernel>,
     screen_gather: OnceCell<MetalKernel>,
@@ -776,6 +932,8 @@ impl ExactGemvKernels {
             argmax_p1_plain: OnceCell::new(),
             argmax_p2: OnceCell::new(),
             screen_q8: OnceCell::new(),
+            screen_xstats: OnceCell::new(),
+            screen_q6: OnceCell::new(),
             screen_lstar: OnceCell::new(),
             screen_select: OnceCell::new(),
             screen_gather: OnceCell::new(),
@@ -2399,7 +2557,7 @@ impl ExactGemvKernels {
         Ok(outs.remove(0))
     }
 
-    /// Certified q8 g64 LM-head screen argmax for BF16 `w` `[V, H]` and `x` `[R, H]`.
+    /// Certified q6/q8 g64 LM-head screen argmax for BF16 `w` `[V, H]` and `x` `[R, H]`.
     /// Returns `[R]` I32 token IDs, or `-1` everywhere if the certificate fails.
     pub fn screen_argmax(&self, w: &Array, x: &Array, screen: &VerifyHeadScreen) -> Result<Array> {
         let (n_out, k) = (w.shape()[0], w.shape()[1]);
@@ -2412,47 +2570,134 @@ impl ExactGemvKernels {
         let tm = if rows > 4 { 1 } else { SCREEN_TM };
         let per_tg = tm * SCREEN_BM;
         let ntg = n_out.div_ceil(per_tg);
+        let screen_cap = if screen.bits == 6 {
+            SCREEN_CAP_Q6
+        } else {
+            SCREEN_CAP_Q8
+        };
 
-        let k_q8 = self.screen_q8.get_or_init(|| {
-            MetalKernel::new(
-                &self.stream,
-                "et_inkling2_screen_q8",
-                &["wq", "sc", "bi", "err", "x", "ca"],
-                &["upper", "tgmax"],
-                Q8_SCREEN_SOURCE,
-                "",
-            )
-            .expect("screen_q8 kernel creation failed")
-        });
         let upper_shape = [rows, n_out];
         let tgmax_shape = [rows, ntg];
-        let mut q8_outs = unsafe {
-            k_q8.call(
-                &[
-                    screen.wq.clone(),
-                    screen.sc.clone(),
-                    screen.bi.clone(),
-                    screen.err.clone(),
-                    xw.clone(),
-                    screen.ca.clone(),
-                ],
-                &[
-                    (&upper_shape[..], MlxDType::F32),
-                    (&tgmax_shape[..], MlxDType::F32),
-                ],
-                [ntg * 32 * SCREEN_BM, 1, 1],
-                [32 * SCREEN_BM, 1, 1],
-                &[
-                    ("T", TemplateArg::DType(w.dtype())),
-                    ("R", TemplateArg::Int(rows as i32)),
-                    ("H", TemplateArg::Int(k as i32)),
-                    ("V", TemplateArg::Int(n_out as i32)),
-                    ("VU", TemplateArg::Int(screen.unpadded as i32)),
-                    ("TM", TemplateArg::Int(tm as i32)),
-                    ("BM", TemplateArg::Int(SCREEN_BM as i32)),
-                    ("NTG", TemplateArg::Int(ntg as i32)),
-                ],
-            )?
+        let mut q8_outs = if screen.bits == 6 {
+            let n_groups = k / screen.group_size;
+            let k_xs = self.screen_xstats.get_or_init(|| {
+                MetalKernel::new(
+                    &self.stream,
+                    "et_inkling2_screen_xstats",
+                    &["x"],
+                    &["xgsum", "xgl2", "xl1"],
+                    SCREEN_XSTATS_SOURCE,
+                    "",
+                )
+                .expect("screen_xstats kernel creation failed")
+            });
+            let g_shape = [rows, n_groups];
+            let r_shape = [rows];
+            let mut xs_outs = unsafe {
+                k_xs.call(
+                    &[xw.clone()],
+                    &[
+                        (&g_shape[..], MlxDType::F32),
+                        (&g_shape[..], MlxDType::F32),
+                        (&r_shape[..], MlxDType::F32),
+                    ],
+                    [rows * 32, 1, 1],
+                    [32, 1, 1],
+                    &[
+                        ("R", TemplateArg::Int(rows as i32)),
+                        ("H", TemplateArg::Int(k as i32)),
+                        ("GS", TemplateArg::Int(screen.group_size as i32)),
+                        ("G", TemplateArg::Int(n_groups as i32)),
+                    ],
+                )?
+            };
+            let xl1 = xs_outs.pop().unwrap();
+            let xgl2 = xs_outs.pop().unwrap();
+            let xgsum = xs_outs.pop().unwrap();
+
+            let k_q6 = self.screen_q6.get_or_init(|| {
+                MetalKernel::new(
+                    &self.stream,
+                    "et_inkling2_screen_q6",
+                    &["wq", "sc", "bi", "err", "x", "ca", "xgsum", "xgl2", "xl1"],
+                    &["upper", "tgmax"],
+                    Q6_SCREEN_SOURCE,
+                    "",
+                )
+                .expect("screen_q6 kernel creation failed")
+            });
+            unsafe {
+                k_q6.call(
+                    &[
+                        screen.wq.clone(),
+                        screen.sc.clone(),
+                        screen.bi.clone(),
+                        screen.err.clone(),
+                        xw.clone(),
+                        screen.ca.clone(),
+                        xgsum,
+                        xgl2,
+                        xl1,
+                    ],
+                    &[
+                        (&upper_shape[..], MlxDType::F32),
+                        (&tgmax_shape[..], MlxDType::F32),
+                    ],
+                    [ntg * 32 * SCREEN_BM, 1, 1],
+                    [32 * SCREEN_BM, 1, 1],
+                    &[
+                        ("T", TemplateArg::DType(w.dtype())),
+                        ("R", TemplateArg::Int(rows as i32)),
+                        ("H", TemplateArg::Int(k as i32)),
+                        ("V", TemplateArg::Int(n_out as i32)),
+                        ("VU", TemplateArg::Int(screen.unpadded as i32)),
+                        ("TM", TemplateArg::Int(tm as i32)),
+                        ("BM", TemplateArg::Int(SCREEN_BM as i32)),
+                        ("NTG", TemplateArg::Int(ntg as i32)),
+                        ("GS", TemplateArg::Int(screen.group_size as i32)),
+                    ],
+                )?
+            }
+        } else {
+            let k_q8 = self.screen_q8.get_or_init(|| {
+                MetalKernel::new(
+                    &self.stream,
+                    "et_inkling2_screen_q8",
+                    &["wq", "sc", "bi", "err", "x", "ca"],
+                    &["upper", "tgmax"],
+                    Q8_SCREEN_SOURCE,
+                    "",
+                )
+                .expect("screen_q8 kernel creation failed")
+            });
+            unsafe {
+                k_q8.call(
+                    &[
+                        screen.wq.clone(),
+                        screen.sc.clone(),
+                        screen.bi.clone(),
+                        screen.err.clone(),
+                        xw.clone(),
+                        screen.ca.clone(),
+                    ],
+                    &[
+                        (&upper_shape[..], MlxDType::F32),
+                        (&tgmax_shape[..], MlxDType::F32),
+                    ],
+                    [ntg * 32 * SCREEN_BM, 1, 1],
+                    [32 * SCREEN_BM, 1, 1],
+                    &[
+                        ("T", TemplateArg::DType(w.dtype())),
+                        ("R", TemplateArg::Int(rows as i32)),
+                        ("H", TemplateArg::Int(k as i32)),
+                        ("V", TemplateArg::Int(n_out as i32)),
+                        ("VU", TemplateArg::Int(screen.unpadded as i32)),
+                        ("TM", TemplateArg::Int(tm as i32)),
+                        ("BM", TemplateArg::Int(SCREEN_BM as i32)),
+                        ("NTG", TemplateArg::Int(ntg as i32)),
+                    ],
+                )?
+            }
         };
         let tgmax = q8_outs.pop().unwrap();
         let upper = q8_outs.pop().unwrap();
@@ -2497,7 +2742,7 @@ impl ExactGemvKernels {
             .expect("screen_select kernel creation failed")
         });
         let count_shape = [1usize];
-        let cand_shape = [SCREEN_CAP];
+        let cand_shape = [screen_cap];
         let mut sel_outs = unsafe {
             k_select.call_with_init(
                 &[upper, thr.clone()],
@@ -2510,7 +2755,7 @@ impl ExactGemvKernels {
                 &[
                     ("R", TemplateArg::Int(rows as i32)),
                     ("V", TemplateArg::Int(n_out as i32)),
-                    ("CAP", TemplateArg::Int(SCREEN_CAP as i32)),
+                    ("CAP", TemplateArg::Int(screen_cap as i32)),
                 ],
                 Some(0.0),
             )?
@@ -2531,9 +2776,9 @@ impl ExactGemvKernels {
             )
             .expect("screen_gather kernel creation failed")
         });
-        let rech_shape = [rows, SCREEN_CAP];
+        let rech_shape = [rows, screen_cap];
         let g_per_tgp = bm_g * sm_g * tm_g;
-        let g_ntgp = SCREEN_CAP.div_ceil(g_per_tgp);
+        let g_ntgp = screen_cap.div_ceil(g_per_tgp);
         let rech = unsafe {
             k_gather.call(
                 &[w.clone(), xw, cand.clone(), count.clone()],
@@ -2544,7 +2789,7 @@ impl ExactGemvKernels {
                     ("T", TemplateArg::DType(w.dtype())),
                     ("R", TemplateArg::Int(rows as i32)),
                     ("IN", TemplateArg::Int(k as i32)),
-                    ("OUT", TemplateArg::Int(SCREEN_CAP as i32)),
+                    ("OUT", TemplateArg::Int(screen_cap as i32)),
                     ("BM", TemplateArg::Int(bm_g as i32)),
                     ("BN", TemplateArg::Int(bn_g as i32)),
                     ("SM", TemplateArg::Int(sm_g as i32)),
@@ -2583,7 +2828,7 @@ impl ExactGemvKernels {
                 [256, rows, 1],
                 [256, 1, 1],
                 &[
-                    ("CAP", TemplateArg::Int(SCREEN_CAP as i32)),
+                    ("CAP", TemplateArg::Int(screen_cap as i32)),
                     ("TG", TemplateArg::Int(256)),
                     ("R", TemplateArg::Int(rows as i32)),
                 ],

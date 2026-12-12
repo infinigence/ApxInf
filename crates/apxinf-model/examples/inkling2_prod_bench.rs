@@ -46,13 +46,14 @@ fn main() {
     let mut model =
         MetalInkling2::load(&model_dir, Device::Metal(0), backend, None).expect("load model");
     println!(
-        "Loaded apxinf MetalInkling2 in {:.2}s | mtp={} | ADAPTIVE={} | DEPTH={} | NGRAM={} | HEAD_BITS={} | DEDUP={} | DENSE_QUANT={}",
+        "Loaded apxinf MetalInkling2 in {:.2}s | mtp={} | ADAPTIVE={} | DEPTH={} | NGRAM={} | SCREEN={} | HEAD_BITS={} | DEDUP={} | DENSE_QUANT={}",
         t_load.elapsed().as_secs_f64(),
         use_mtp,
         std::env::var("APXINF_INKLING2_ADAPTIVE").unwrap_or_else(|_| "default(1)".into()),
         std::env::var("APXINF_INKLING2_MTP_DEPTH").unwrap_or_else(|_| "default(7)".into()),
         std::env::var("APXINF_INKLING2_NGRAM").unwrap_or_else(|_| "default(7)".into()),
-        std::env::var("APXINF_INKLING2_DRAFT_HEAD_BITS").unwrap_or_else(|_| "default(8)".into()),
+        std::env::var("APXINF_INKLING2_SCREEN_MODE").unwrap_or_else(|_| "default(q6)".into()),
+        std::env::var("APXINF_INKLING2_DRAFT_HEAD_BITS").unwrap_or_else(|_| "default(6)".into()),
         std::env::var("APXINF_INKLING2_EXPERT_DEDUP").unwrap_or_else(|_| "default(1,L>=6)".into()),
         std::env::var("APXINF_INKLING2_DENSE_QUANT").unwrap_or_else(|_| "bf16".into()),
     );

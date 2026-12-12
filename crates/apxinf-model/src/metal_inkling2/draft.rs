@@ -23,7 +23,7 @@ pub struct DraftSampling {
 const DRAFT_QUANT_GROUP: i32 = 64;
 const DRAFT_QUANT_BITS: i32 = 8;
 const D_HEAD_GROUP: i32 = 64;
-pub const RUNTIME_D_HEAD_BITS: i32 = 8;
+pub const RUNTIME_D_HEAD_BITS: i32 = 6;
 
 #[derive(Clone, Debug)]
 pub struct DSparkConfig {
@@ -131,14 +131,13 @@ struct DraftAttention {
     n_heads: usize,
     n_kv_heads: usize,
     head_dim: usize,
+    q_dim: usize,
+    kv_dim: usize,
     scale: f32,
     eps: f32,
-    q_proj: DraftQuantLinear,
-    k_proj: DraftQuantLinear,
-    v_proj: DraftQuantLinear,
+    qkv_proj: DraftQuantLinear,
     o_proj: DraftQuantLinear,
-    k_proj_ctx: DraftQuantLinear,
-    v_proj_ctx: DraftQuantLinear,
+    kv_ctx_proj: DraftQuantLinear,
     q_norm: Array,
     k_norm: Array,
     k_norm_ctx: Array,
@@ -149,21 +148,25 @@ struct DraftAttention {
 impl DraftAttention {
     fn project_context_kv(&self, context: &Array) -> Result<(Array, Array)> {
         let mixed = mix_rmsnorm(context, &self.alpha, &self.mix_weight, self.eps)?;
-        Ok((self.k_proj_ctx.apply(&mixed)?, self.v_proj_ctx.apply(&mixed)?))
+        let kv = self.kv_ctx_proj.apply(&mixed)?;
+        let k = kv.slice_axis(2, 0, self.kv_dim)?;
+        let v = kv.slice_axis(2, self.kv_dim, 2 * self.kv_dim)?;
+        Ok((k, v))
     }
 }
 
 #[derive(Clone)]
 struct DraftMlp {
-    gate_proj: DraftQuantLinear,
-    up_proj: DraftQuantLinear,
+    inter_dim: usize,
+    gate_up_proj: DraftQuantLinear,
     down_proj: DraftQuantLinear,
 }
 
 impl DraftMlp {
     fn apply(&self, x: &Array) -> Result<Array> {
-        let g = self.gate_proj.apply(x)?;
-        let u = self.up_proj.apply(x)?;
+        let gu = self.gate_up_proj.apply(x)?;
+        let g = gu.slice_axis(2, 0, self.inter_dim)?;
+        let u = gu.slice_axis(2, self.inter_dim, 2 * self.inter_dim)?;
         let act = g.mul(&g.sigmoid()?)?.mul(&u)?;
         self.down_proj.apply(&act)
     }
@@ -376,12 +379,16 @@ impl DSparkDraft {
         let mut layers = Vec::with_capacity(dcfg.num_hidden_layers);
         for i in 0..dcfg.num_hidden_layers {
             let pre = format!("layers.{i}.");
-            let q_proj = DraftQuantLinear::from_dense(&pop_draft(&mut raw, &format!("{pre}self_attn.q_proj.weight"))?)?;
-            let k_proj = DraftQuantLinear::from_dense(&pop_draft(&mut raw, &format!("{pre}self_attn.k_proj.weight"))?)?;
-            let v_proj = DraftQuantLinear::from_dense(&pop_draft(&mut raw, &format!("{pre}self_attn.v_proj.weight"))?)?;
+            let q_w = pop_draft(&mut raw, &format!("{pre}self_attn.q_proj.weight"))?;
+            let k_w = pop_draft(&mut raw, &format!("{pre}self_attn.k_proj.weight"))?;
+            let v_w = pop_draft(&mut raw, &format!("{pre}self_attn.v_proj.weight"))?;
+            let q_dim = q_w.shape()[0];
+            let kv_dim = k_w.shape()[0];
+            let qkv_proj = DraftQuantLinear::from_dense(&Array::concat(&[&q_w, &k_w, &v_w], 0)?)?;
             let o_proj = DraftQuantLinear::from_dense(&pop_draft(&mut raw, &format!("{pre}self_attn.o_proj.weight"))?)?;
-            let k_proj_ctx = DraftQuantLinear::from_dense(&pop_draft(&mut raw, &format!("{pre}self_attn.k_proj_ctx.weight"))?)?;
-            let v_proj_ctx = DraftQuantLinear::from_dense(&pop_draft(&mut raw, &format!("{pre}self_attn.v_proj_ctx.weight"))?)?;
+            let k_ctx_w = pop_draft(&mut raw, &format!("{pre}self_attn.k_proj_ctx.weight"))?;
+            let v_ctx_w = pop_draft(&mut raw, &format!("{pre}self_attn.v_proj_ctx.weight"))?;
+            let kv_ctx_proj = DraftQuantLinear::from_dense(&Array::concat(&[&k_ctx_w, &v_ctx_w], 0)?)?;
             let q_norm = pop_draft(&mut raw, &format!("{pre}self_attn.q_norm.weight"))?;
             let k_norm = pop_draft(&mut raw, &format!("{pre}self_attn.k_norm.weight"))?;
             let k_norm_ctx = pop_draft(&mut raw, &format!("{pre}self_attn.k_norm_ctx.weight"))?;
@@ -392,11 +399,13 @@ impl DSparkDraft {
                 .slice_axis(0, i, i + 1)?
                 .reshape(&[dcfg.target_layer_ids.len()])?;
 
-            let gate_proj = DraftQuantLinear::from_dense(&pop_draft(&mut raw, &format!("{pre}mlp.gate_proj.weight"))?)?;
-            let up_proj = DraftQuantLinear::from_dense(&pop_draft(&mut raw, &format!("{pre}mlp.up_proj.weight"))?)?;
+            let gate_w = pop_draft(&mut raw, &format!("{pre}mlp.gate_proj.weight"))?;
+            let up_w = pop_draft(&mut raw, &format!("{pre}mlp.up_proj.weight"))?;
+            let inter_dim = gate_w.shape()[0];
+            let gate_up_proj = DraftQuantLinear::from_dense(&Array::concat(&[&gate_w, &up_w], 0)?)?;
             let down_proj = DraftQuantLinear::from_dense(&pop_draft(&mut raw, &format!("{pre}mlp.down_proj.weight"))?)?;
 
-            for ql in [&q_proj, &k_proj, &v_proj, &o_proj, &k_proj_ctx, &v_proj_ctx, &gate_proj, &up_proj, &down_proj] {
+            for ql in [&qkv_proj, &o_proj, &kv_ctx_proj, &gate_up_proj, &down_proj] {
                 ql.push_arrays(&mut to_eval);
             }
             to_eval.extend([
@@ -414,14 +423,13 @@ impl DSparkDraft {
                     n_heads: dcfg.num_attention_heads,
                     n_kv_heads: dcfg.num_key_value_heads,
                     head_dim: dcfg.head_dim,
+                    q_dim,
+                    kv_dim,
                     scale: (dcfg.head_dim as f32).powf(-0.5),
                     eps: dcfg.rms_norm_eps,
-                    q_proj,
-                    k_proj,
-                    v_proj,
+                    qkv_proj,
                     o_proj,
-                    k_proj_ctx,
-                    v_proj_ctx,
+                    kv_ctx_proj,
                     q_norm,
                     k_norm,
                     k_norm_ctx,
@@ -429,8 +437,8 @@ impl DSparkDraft {
                     mix_weight: dflare_norm,
                 },
                 mlp: DraftMlp {
-                    gate_proj,
-                    up_proj,
+                    inter_dim,
+                    gate_up_proj,
                     down_proj,
                 },
                 input_layernorm,
@@ -472,17 +480,29 @@ impl DSparkDraft {
         stream.eval(&[fold_weight.clone(), fold_bias.clone()])?;
 
         // Draft-only quantized copies when target lm_head is dense BF16
-        // (default RUNTIME_D_HEAD_BITS = 8; `APXINF_INKLING2_DRAFT_HEAD_BITS=4|0` overrides).
+        // (default RUNTIME_D_HEAD_BITS = 6, zero-copy shared with VerifyHeadScreen when
+        // screen bits match; `APXINF_INKLING2_DRAFT_HEAD_BITS=4|6|8|0` overrides).
         let head_bits: i32 = std::env::var("APXINF_INKLING2_DRAFT_HEAD_BITS")
             .ok()
             .and_then(|v| v.parse::<i32>().ok())
-            .filter(|&b| matches!(b, 0 | 4 | 8))
+            .filter(|&b| matches!(b, 0 | 4 | 6 | 8))
             .unwrap_or(RUNTIME_D_HEAD_BITS);
         let (head_q4, fold_q4) = if let Some(w_bf16) = target.lm_head.dense_weight() {
             if w_bf16.dtype() == MlxDType::BF16 && head_bits > 0 {
-                let hq = w_bf16.quantize(D_HEAD_GROUP, head_bits)?;
+                let hq = if let Some(screen) = &target.verify_screen {
+                    if screen.bits == head_bits && screen.group_size == D_HEAD_GROUP as usize {
+                        [screen.wq.clone(), screen.sc.clone(), screen.bi.clone()]
+                    } else {
+                        let q = w_bf16.quantize(D_HEAD_GROUP, head_bits)?;
+                        to_eval.extend(q.iter().cloned());
+                        q
+                    }
+                } else {
+                    let q = w_bf16.quantize(D_HEAD_GROUP, head_bits)?;
+                    to_eval.extend(q.iter().cloned());
+                    q
+                };
                 let fq = fold_weight.quantize(D_HEAD_GROUP, head_bits)?;
-                to_eval.extend(hq.iter().cloned());
                 to_eval.extend(fq.iter().cloned());
                 (Some(hq), Some(fq))
             } else {
@@ -680,10 +700,11 @@ impl DSparkDraft {
             let attn = &layer.self_attn;
             let residual = h.clone();
             let x = h.fast_rms_norm(&layer.input_layernorm, self.config.rms_norm_eps)?;
-            let queries = attn.q_proj.apply(&x)?;
+            let qkv = attn.qkv_proj.apply(&x)?;
+            let queries = qkv.slice_axis(2, 0, attn.q_dim)?;
+            let prop_k = qkv.slice_axis(2, attn.q_dim, attn.q_dim + attn.kv_dim)?;
+            let prop_v = qkv.slice_axis(2, attn.q_dim + attn.kv_dim, attn.q_dim + 2 * attn.kv_dim)?;
             let (ctx_k, ctx_v) = attn.project_context_kv(&context)?;
-            let prop_k = attn.k_proj.apply(&x)?;
-            let prop_v = attn.v_proj.apply(&x)?;
 
             let ctx_k = ctx_k
                 .reshape(&[1, n, attn.n_kv_heads, attn.head_dim])?
@@ -1022,10 +1043,11 @@ impl DSparkDraft {
                         let qo = &inp[3];
                         let a = &l_c.self_attn;
                         let x = h_in.fast_rms_norm(&l_c.input_layernorm, eps)?;
-                        let qs = a.q_proj.apply(&x)?;
+                        let qkv = a.qkv_proj.apply(&x)?;
+                        let qs = qkv.slice_axis(2, 0, a.q_dim)?;
+                        let pk = qkv.slice_axis(2, a.q_dim, a.q_dim + a.kv_dim)?;
+                        let pv = qkv.slice_axis(2, a.q_dim + a.kv_dim, a.q_dim + 2 * a.kv_dim)?;
                         let (ck, cv) = a.project_context_kv(ctx_in)?;
-                        let pk = a.k_proj.apply(&x)?;
-                        let pv = a.v_proj.apply(&x)?;
                         let ck = ck
                             .reshape(&[1, n, a.n_kv_heads, a.head_dim])?
                             .fast_rms_norm(&a.k_norm_ctx, a.eps)?
@@ -1065,10 +1087,11 @@ impl DSparkDraft {
                 (qs, ck, cv, pk, pv)
             } else {
                 let x = h.fast_rms_norm(&layer.input_layernorm, self.config.rms_norm_eps)?;
-                let queries = attn.q_proj.apply(&x)?;
+                let qkv = attn.qkv_proj.apply(&x)?;
+                let queries = qkv.slice_axis(2, 0, attn.q_dim)?;
+                let prop_k = qkv.slice_axis(2, attn.q_dim, attn.q_dim + attn.kv_dim)?;
+                let prop_v = qkv.slice_axis(2, attn.q_dim + attn.kv_dim, attn.q_dim + 2 * attn.kv_dim)?;
                 let (ctx_k, ctx_v) = attn.project_context_kv(&context)?;
-                let prop_k = attn.k_proj.apply(&x)?;
-                let prop_v = attn.v_proj.apply(&x)?;
 
                 let ctx_k = ctx_k
                     .reshape(&[1, n, attn.n_kv_heads, attn.head_dim])?

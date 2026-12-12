@@ -2674,8 +2674,8 @@ impl MetalInkling2 {
         };
         stream.async_eval(&[target_arr.clone(), props.clone(), rows.clone()])?;
 
-        let mut tl = target_arr.to_i32_vec()?;
-        let pl = props.to_i32_vec()?;
+        let mut tl = target_arr.to_i32_vec_ready()?;
+        let pl = props.to_i32_vec_ready()?;
         let fell_back = tl.iter().any(|&t| t < 0);
         if fell_back {
             let logits = self.logits_from_hidden(&hidden, true)?;
@@ -3350,8 +3350,8 @@ impl MetalInkling2 {
             if let (Some(e), Some(b)) = (t_enc, t_build) {
                 self.phase_encode_ms += (b - e).as_secs_f64() * 1000.0;
             }
-            let mut tl = target_arr.to_i32_vec()?;
-            let pl = props.to_i32_vec()?;
+            let mut tl = target_arr.to_i32_vec_ready()?;
+            let pl = props.to_i32_vec_ready()?;
             let fell_back = tl.iter().any(|&t| t < 0);
             if fell_back {
                 let logits = self.logits_from_hidden(&hidden, true)?;
@@ -3473,9 +3473,9 @@ impl MetalInkling2 {
         }
 
         // Single GPU->CPU sync returns both verified tokens and next-cycle draft.
-        let mut tl = target_arr.to_i32_vec()?;
-        let pl = props.to_i32_vec()?;
-        let next_raw = next_tp.to_u32_vec()?;
+        let mut tl = target_arr.to_i32_vec_ready()?;
+        let pl = props.to_i32_vec_ready()?;
+        let next_raw = next_tp.to_u32_vec_ready()?;
         let fell_back = tl.iter().any(|&t| t < 0);
         if fell_back {
             let logits = self.logits_from_hidden(&hidden, true)?;
@@ -3688,7 +3688,7 @@ impl MetalInkling2 {
                 let tok = if out.len() < forced_prefix.len() {
                     forced_prefix[out.len()]
                 } else {
-                    y.to_u32_scalar()?
+                    y.to_u32_scalar_ready()?
                 };
                 out.push(tok);
                 if first_at.is_none() {
@@ -3837,7 +3837,7 @@ impl MetalInkling2 {
                 let tok = if step < forced_prefix.len() {
                     forced_prefix[step]
                 } else {
-                    y.to_u32_scalar()?
+                    y.to_u32_scalar_ready()?
                 };
                 out.push(tok);
                 if first_at.is_none() {
@@ -3862,7 +3862,7 @@ impl MetalInkling2 {
                 } else {
                     None
                 };
-                out.push(y.to_u32_scalar()?);
+                out.push(y.to_u32_scalar_ready()?);
                 match nxt {
                     Some(n_arr) => y = n_arr,
                     None => break,
@@ -5167,7 +5167,8 @@ impl MetalInkling2 {
             self.weights.lm_head.dense_weight(),
         ) {
             let screened = self.kernels.gemv.screen_argmax(w_bf16, &h2, screen)?;
-            let mut tl = screened.to_i32_vec()?;
+            stream.async_eval(&[screened.clone()])?;
+            let mut tl = screened.to_i32_vec_ready()?;
             if tl.iter().any(|&t| t < 0) {
                 let logits = self.logits_from_hidden(&h_final, true)?;
                 let full = logits
