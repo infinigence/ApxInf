@@ -90,8 +90,24 @@ struct DraftLayerWeights {
     down_proj_t: Array,
 }
 
+/// Verification strategy for DFlash2 speculative decoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DFlash2VerifyMode {
+    /// Decode-shaped per-position `M=1` verification using `Qwen4Model::step`
+    /// with early exit on first mismatch. Guarantees bit-exact parity with the
+    /// no-draft lossless decode path (`rollback_ms = 0`).
+    PerPositionExact,
+    /// Batched multi-row `verify_rows_greedy_with_taps` + `rollback_rows`.
+    /// Diagnostic only: `M >= 2` GEMM/SDPA accumulation order differs from `M=1`
+    /// GEMV, flipping top-8 MoE router choices and failing strict bit-exactness.
+    BatchedDiagnostic,
+}
+
 #[derive(Debug, Clone)]
 pub struct DFlash2StepMetrics {
+    pub block_size: usize,
+    pub proposals_per_step: usize,
+    pub verify_mode: DFlash2VerifyMode,
     pub ttft_ms: f64,
     pub prefill_ctx_ms: f64,
     pub decode_wall_ms: f64,
@@ -368,7 +384,7 @@ impl DFlash2Draft {
         Ok(())
     }
 
-    /// Propose `block_size - 1` (7) draft tokens using causal attention + CandidateSelector.
+    /// Propose `config.block_size - 1` draft tokens using causal attention + CandidateSelector.
     pub fn propose(
         &self,
         target: &Qwen4Model,
@@ -376,7 +392,27 @@ impl DFlash2Draft {
         block_pos: usize,
         use_selector: bool,
     ) -> Result<Vec<u32>> {
-        let block_size = self.config.dflash_config.block_size;
+        self.propose_with_block_size(
+            target,
+            anchor_id,
+            block_pos,
+            use_selector,
+            self.config.dflash_config.block_size,
+        )
+    }
+
+    /// Propose `block_size - 1` draft tokens for an arbitrary `block_size >= 2`.
+    pub fn propose_with_block_size(
+        &self,
+        target: &Qwen4Model,
+        anchor_id: u32,
+        block_pos: usize,
+        use_selector: bool,
+        block_size: usize,
+    ) -> Result<Vec<u32>> {
+        if block_size < 2 {
+            return Err(Error::Other("DFlash2 block_size must be >= 2".into()));
+        }
         let mask_id = self.config.dflash_config.mask_token_id;
         let mut block_ids = Vec::with_capacity(block_size);
         block_ids.push(anchor_id as i32);
@@ -583,15 +619,37 @@ impl DFlash2Draft {
             .collect())
     }
 
-    /// Run greedy speculative decoding with exact target verification and O(1) rollback.
+    /// Run greedy speculative decoding with exact bit-exact per-position
+    /// target verification (default qualified path).
     pub fn generate_greedy(
         &mut self,
         target: &mut Qwen4Model,
         prompt_ids: &[u32],
         max_new: usize,
     ) -> Result<DFlash2StepMetrics> {
+        self.generate_greedy_with_options(
+            target,
+            prompt_ids,
+            max_new,
+            self.config.dflash_config.block_size,
+            DFlash2VerifyMode::PerPositionExact,
+        )
+    }
+
+    /// Run greedy speculative decoding with explicit `block_size` and `verify_mode`.
+    pub fn generate_greedy_with_options(
+        &mut self,
+        target: &mut Qwen4Model,
+        prompt_ids: &[u32],
+        max_new: usize,
+        block_size: usize,
+        verify_mode: DFlash2VerifyMode,
+    ) -> Result<DFlash2StepMetrics> {
         if max_new == 0 {
             return Err(Error::Other("max_new must be >= 1".into()));
+        }
+        if block_size < 2 {
+            return Err(Error::Other("block_size must be >= 2".into()));
         }
         self.reset();
         target.reset();
@@ -614,7 +672,7 @@ impl DFlash2Draft {
             self.append_target_taps(&prefill_taps, tap_start_pos)?;
             let prefill_ctx_ms = t_ctx0.elapsed().as_secs_f64() * 1000.0;
 
-            let block_size = self.config.dflash_config.block_size;
+            let proposals_per_step = block_size - 1;
             let mut generated = Vec::with_capacity(max_new);
             generated.push(first);
             let mut draft_offset = prompt_ids.len();
@@ -633,53 +691,105 @@ impl DFlash2Draft {
                 let remaining = max_new - generated.len();
 
                 let td = Instant::now();
-                let proposals = self.propose(target, anchor, draft_offset, true)?;
+                let proposals =
+                    self.propose_with_block_size(target, anchor, draft_offset, true, block_size)?;
                 draft_ms += td.elapsed().as_secs_f64() * 1000.0;
 
                 let n_prop = proposals.len().min(remaining);
-                let mut verify_ids = Vec::with_capacity(1 + n_prop);
-                verify_ids.push(anchor);
-                verify_ids.extend_from_slice(&proposals[..n_prop]);
 
-                let tv = Instant::now();
-                let (preds, taps_opt, capture) = target.verify_rows_greedy_with_taps(&verify_ids)?;
-                verify_ms += tv.elapsed().as_secs_f64() * 1000.0;
+                match verify_mode {
+                    DFlash2VerifyMode::PerPositionExact => {
+                        let tv = Instant::now();
+                        target.clear_captured_taps();
+                        let mut preds = Vec::with_capacity(1 + n_prop);
+                        preds.push(target.step(&[anchor])?);
+                        let mut acc = 0usize;
+                        for j in 0..n_prop {
+                            if preds[j] == proposals[j] {
+                                acc += 1;
+                                if j + 1 < remaining {
+                                    preds.push(target.step(&[proposals[j]])?);
+                                } else {
+                                    break;
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                        verify_ms += tv.elapsed().as_secs_f64() * 1000.0;
 
-                let mut acc = 0usize;
-                for j in 0..n_prop {
-                    if preds[j] == proposals[j] {
-                        acc += 1;
-                    } else {
-                        break;
-                    }
-                }
-                let emitted_now = (acc + 1).min(remaining);
-                let keep_rows = emitted_now;
+                        let emitted_now = (acc + 1).min(remaining);
+                        let keep_rows = emitted_now;
+                        for j in 0..emitted_now {
+                            generated.push(preds[j]);
+                        }
+                        accept_hist[acc] += 1;
+                        accepted_proposals += acc;
+                        steps += 1;
 
-                let tr = Instant::now();
-                target.rollback_rows(capture, keep_rows)?;
-                rollback_ms += tr.elapsed().as_secs_f64() * 1000.0;
-
-                for j in 0..emitted_now {
-                    generated.push(preds[j]);
-                }
-                accept_hist[acc] += 1;
-                accepted_proposals += acc;
-                steps += 1;
-
-                if generated.len() < max_new {
-                    let tc = Instant::now();
-                    if let Some(taps) = taps_opt {
-                        let kept_taps = if keep_rows == taps.shape()[1] {
-                            taps
+                        if generated.len() < max_new {
+                            let tc = Instant::now();
+                            if let Some(taps) = target.take_captured_taps()? {
+                                let kept_taps = if keep_rows == taps.shape()[1] {
+                                    taps
+                                } else {
+                                    taps.slice_axis(1, 0, keep_rows)?
+                                };
+                                self.append_target_taps(&kept_taps, draft_offset)?;
+                            }
+                            draft_ctx_ms += tc.elapsed().as_secs_f64() * 1000.0;
                         } else {
-                            taps.slice_axis(1, 0, keep_rows)?
-                        };
-                        self.append_target_taps(&kept_taps, draft_offset)?;
+                            target.clear_captured_taps();
+                        }
+                        draft_offset += keep_rows;
                     }
-                    draft_ctx_ms += tc.elapsed().as_secs_f64() * 1000.0;
+                    DFlash2VerifyMode::BatchedDiagnostic => {
+                        let mut verify_ids = Vec::with_capacity(1 + n_prop);
+                        verify_ids.push(anchor);
+                        verify_ids.extend_from_slice(&proposals[..n_prop]);
+
+                        let tv = Instant::now();
+                        let (preds, taps_opt, capture) =
+                            target.verify_rows_greedy_with_taps(&verify_ids)?;
+                        verify_ms += tv.elapsed().as_secs_f64() * 1000.0;
+
+                        let mut acc = 0usize;
+                        for j in 0..n_prop {
+                            if preds[j] == proposals[j] {
+                                acc += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        let emitted_now = (acc + 1).min(remaining);
+                        let keep_rows = emitted_now;
+
+                        let tr = Instant::now();
+                        target.rollback_rows(capture, keep_rows)?;
+                        rollback_ms += tr.elapsed().as_secs_f64() * 1000.0;
+
+                        for j in 0..emitted_now {
+                            generated.push(preds[j]);
+                        }
+                        accept_hist[acc] += 1;
+                        accepted_proposals += acc;
+                        steps += 1;
+
+                        if generated.len() < max_new {
+                            let tc = Instant::now();
+                            if let Some(taps) = taps_opt {
+                                let kept_taps = if keep_rows == taps.shape()[1] {
+                                    taps
+                                } else {
+                                    taps.slice_axis(1, 0, keep_rows)?
+                                };
+                                self.append_target_taps(&kept_taps, draft_offset)?;
+                            }
+                            draft_ctx_ms += tc.elapsed().as_secs_f64() * 1000.0;
+                        }
+                        draft_offset += keep_rows;
+                    }
                 }
-                draft_offset += keep_rows;
             }
             let decode_wall_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
             let emitted_spec_tokens = generated.len().saturating_sub(1);
@@ -690,6 +800,9 @@ impl DFlash2Draft {
             };
 
             Ok(DFlash2StepMetrics {
+                block_size,
+                proposals_per_step,
+                verify_mode,
                 ttft_ms,
                 prefill_ctx_ms,
                 decode_wall_ms,
