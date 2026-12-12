@@ -3,10 +3,12 @@
 //! per-layer embedding.
 
 pub mod config;
+pub mod dflash2;
 mod model;
 mod weights;
 
 pub use config::{Config, DenseQuantMode, QuantLaneConfig};
+pub use dflash2::{DFlash2Config, DFlash2Draft, DFlash2StepMetrics};
 pub use model::{ModelSnapshot, Qwen4Model, StateInventoryBytes};
 
 use crate::auto::{LoadOptions, LoadedModel};

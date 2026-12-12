@@ -13,8 +13,8 @@
 //!     frozen `reference_ids` (e.g. e1k,e4k,e16k -> 384/384) and measures
 //!     min/median/max TTFT, decode ms/tok, tok/s, MLX peak memory, RSS, and swap.
 
-use apxinf_mlx::Stream;
-use apxinf_model::metal_qwen4::{Config, Qwen4Model};
+use apxinf_mlx::{Array, MlxDType, Stream};
+use apxinf_model::metal_qwen4::{Config, DFlash2Draft, Qwen4Model};
 use serde_json::Value;
 use std::path::Path;
 use std::process::Command;
@@ -24,7 +24,9 @@ fn usage() -> ! {
     eprintln!(
         "usage:\n  \
          qwen4_dflash2_probe dump-taps <model_dir> <prompt_ids.json> <window> <max_new> <out_dir>\n  \
-         qwen4_dflash2_probe baseline <model_dir> <prompt_ids.json> <windows_csv> <max_new> <rounds> <out_json>"
+         qwen4_dflash2_probe baseline <model_dir> <prompt_ids.json> <windows_csv> <max_new> <rounds> <out_json>\n  \
+         qwen4_dflash2_probe golden-check <model_dir> <draft_dir> <golden_dir>\n  \
+         qwen4_dflash2_probe dflash2-bench <model_dir> <draft_dir> <prompt_ids.json> <window> <max_new> <rounds> <out_json>"
     );
     std::process::exit(2);
 }
@@ -407,6 +409,295 @@ fn cmd_baseline(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn cmd_golden_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if args.len() != 3 {
+        usage();
+    }
+    let model_dir = Path::new(&args[0]);
+    let draft_dir = Path::new(&args[1]);
+    let golden_dir = Path::new(&args[2]);
+
+    let golden: Value =
+        serde_json::from_str(&std::fs::read_to_string(golden_dir.join("golden_cpu_ref.json"))?)?;
+    let anchor_id = golden["anchor_id"].as_u64().ok_or("missing anchor_id")? as u32;
+    let ctx_len = golden["ctx_len"].as_u64().ok_or("missing ctx_len")? as usize;
+    let block_pos = golden["block_pos"].as_u64().ok_or("missing block_pos")? as usize;
+    let exp_sel: Vec<u32> = golden["proposals_selector"]
+        .as_array()
+        .ok_or("missing proposals_selector")?
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u32)
+        .collect();
+    let exp_unary: Vec<u32> = golden["proposals_unary"]
+        .as_array()
+        .ok_or("missing proposals_unary")?
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u32)
+        .collect();
+
+    let ctx_bytes = std::fs::read(golden_dir.join("golden_ctx_bf16.bin"))?;
+    let stream = Stream::metal(0)?;
+    let cfg = Config::from_json(&std::fs::read_to_string(model_dir.join("config.json"))?)?;
+    let target = Qwen4Model::load(stream.clone(), model_dir, cfg)?;
+    let mut draft = DFlash2Draft::load(stream.clone(), draft_dir)?;
+
+    let ctx_arr = Array::from_bytes(&stream, &[1, ctx_len, 10240], MlxDType::BF16, &ctx_bytes)?;
+    draft.append_target_taps(&ctx_arr, 0)?;
+
+    let got_sel = draft.propose(&target, anchor_id, block_pos, true)?;
+    let got_unary = draft.propose(&target, anchor_id, block_pos, false)?;
+
+    eprintln!("Golden selector expected: {exp_sel:?}");
+    eprintln!("Golden selector got:      {got_sel:?}");
+    eprintln!("Golden unary    expected: {exp_unary:?}");
+    eprintln!("Golden unary    got:      {got_unary:?}");
+
+    if got_sel != exp_sel || got_unary != exp_unary {
+        return Err("DFlash2 Metal golden check MISMATCH vs CPU ref".into());
+    }
+    eprintln!("GOLDEN CHECK PASS: Metal DFlash2 proposals match CPU reference 100%");
+    Ok(())
+}
+
+fn cmd_dflash2_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if args.len() != 7 {
+        usage();
+    }
+    let model_dir = Path::new(&args[0]);
+    let draft_dir = Path::new(&args[1]);
+    let prompt_json_path = Path::new(&args[2]);
+    let window = &args[3];
+    let max_new: usize = args[4].parse()?;
+    let rounds: usize = args[5].parse()?;
+    let out_json_path = Path::new(&args[6]);
+    if max_new < 2 || rounds == 0 {
+        return Err("invalid max_new/rounds".into());
+    }
+    if let Some(parent) = out_json_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let quant_mode = std::env::var("QWEN4_DENSE_QUANT").unwrap_or_else(|_| "lossless".into());
+    let frozen: Value = serde_json::from_str(&std::fs::read_to_string(prompt_json_path)?)?;
+    let prompt_ids: Vec<u32> = frozen[window]["prompt_ids"]
+        .as_array()
+        .ok_or_else(|| format!("missing prompt_ids for {window}"))?
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u32)
+        .collect();
+    let ref_ids: Vec<u32> = frozen[window]["reference_ids"]
+        .as_array()
+        .ok_or_else(|| format!("missing reference_ids for {window}"))?
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u32)
+        .collect();
+    let check_len = max_new.min(ref_ids.len());
+
+    let swap_init = swap_usage_string();
+    let t_load = Instant::now();
+    let stream = Stream::metal(0)?;
+    let cfg = Config::from_json(&std::fs::read_to_string(model_dir.join("config.json"))?)?;
+    let mut target = Qwen4Model::load(stream.clone(), model_dir, cfg)?;
+    let target_load_s = t_load.elapsed().as_secs_f64();
+
+    let t_dload = Instant::now();
+    let mut draft = DFlash2Draft::load(stream, draft_dir)?;
+    let draft_load_s = t_dload.elapsed().as_secs_f64();
+    eprintln!(
+        "Loaded Qwen4Model (mode={quant_mode}) in {target_load_s:.2}s + DFlash2Draft in {draft_load_s:.2}s | swap: {swap_init}"
+    );
+
+    // Optional untimed golden check if golden_cpu_ref.json exists beside out_json.
+    if let Some(parent) = out_json_path.parent() {
+        let gjson = parent.join("golden_cpu_ref.json");
+        let gbin = parent.join("golden_ctx_bf16.bin");
+        if gjson.is_file() && gbin.is_file() {
+            let golden: Value = serde_json::from_str(&std::fs::read_to_string(&gjson)?)?;
+            let anchor_id = golden["anchor_id"].as_u64().unwrap() as u32;
+            let ctx_len = golden["ctx_len"].as_u64().unwrap() as usize;
+            let block_pos = golden["block_pos"].as_u64().unwrap() as usize;
+            let exp_sel: Vec<u32> = golden["proposals_selector"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap() as u32)
+                .collect();
+            let ctx_bytes = std::fs::read(&gbin)?;
+            let ctx_arr = Array::from_bytes(
+                target.stream(),
+                &[1, ctx_len, 10240],
+                MlxDType::BF16,
+                &ctx_bytes,
+            )?;
+            draft.reset();
+            draft.append_target_taps(&ctx_arr, 0)?;
+            let got_sel = draft.propose(&target, anchor_id, block_pos, true)?;
+            eprintln!(
+                "Inline golden check: match={} (got={got_sel:?}, exp={exp_sel:?})",
+                got_sel == exp_sel
+            );
+            draft.reset();
+        }
+    }
+
+    // Untimed short warmup (16 tokens) to compile Metal pipelines (including row_states & draft).
+    {
+        let _ = draft.generate_greedy(&mut target, &prompt_ids, 16)?;
+        target.reset();
+        draft.reset();
+        apxinf_mlx::clear_cache()?;
+    }
+
+    let mut ttft_vals = Vec::with_capacity(rounds);
+    let mut ms_per_tok_vals = Vec::with_capacity(rounds);
+    let mut tok_per_s_vals = Vec::with_capacity(rounds);
+    let mut al_vals = Vec::with_capacity(rounds);
+    let mut draft_ms_vals = Vec::with_capacity(rounds);
+    let mut draft_ctx_ms_vals = Vec::with_capacity(rounds);
+    let mut verify_ms_vals = Vec::with_capacity(rounds);
+    let mut rollback_ms_vals = Vec::with_capacity(rounds);
+    let mut round_entries = Vec::with_capacity(rounds);
+    let mut peak_mlx_bytes = 0usize;
+    let mut peak_rss_bytes = 0u64;
+    let mut all_rounds_exact = true;
+
+    for r in 0..rounds {
+        target.reset();
+        draft.reset();
+        apxinf_mlx::clear_cache()?;
+        apxinf_mlx::reset_peak_memory()?;
+        let swap_before = swap_usage_string();
+
+        let m = draft.generate_greedy(&mut target, &prompt_ids, max_new)?;
+        let decode_steps = m.emitted_spec_tokens;
+        let ms_per_tok = m.decode_wall_ms / decode_steps as f64;
+        let tok_per_s = (decode_steps as f64) / (m.decode_wall_ms / 1000.0);
+
+        let matches = m
+            .generated_tokens
+            .iter()
+            .zip(ref_ids.iter())
+            .take(check_len)
+            .filter(|(a, b)| a == b)
+            .count();
+        let first_diff = m
+            .generated_tokens
+            .iter()
+            .zip(ref_ids.iter())
+            .take(check_len)
+            .position(|(a, b)| a != b);
+        if matches != check_len {
+            all_rounds_exact = false;
+        }
+
+        let mem = apxinf_mlx::memory_stats()?;
+        let rss = current_rss_bytes().unwrap_or(0);
+        let swap_after = swap_usage_string();
+        peak_mlx_bytes = peak_mlx_bytes.max(mem.peak_bytes);
+        peak_rss_bytes = peak_rss_bytes.max(rss);
+
+        ttft_vals.push(m.ttft_ms);
+        ms_per_tok_vals.push(ms_per_tok);
+        tok_per_s_vals.push(tok_per_s);
+        al_vals.push(m.mean_al);
+        draft_ms_vals.push(m.draft_ms);
+        draft_ctx_ms_vals.push(m.draft_ctx_ms);
+        verify_ms_vals.push(m.verify_ms);
+        rollback_ms_vals.push(m.rollback_ms);
+
+        eprintln!(
+            "[dflash2 {window} r{}/{}] prompt={} decode={} steps={} AL={:.4} | TTFT={:.1}ms (+ctx {:.1}ms) | decode={:.3}ms/tok ({:.2} tok/s) | draft={:.1}ms ctx={:.1}ms verify={:.1}ms rollback={:.1}ms | parity={}/{} first_diff={:?} | mlx_peak={:.2}GB rss={:.2}GB",
+            r + 1,
+            rounds,
+            prompt_ids.len(),
+            decode_steps,
+            m.steps,
+            m.mean_al,
+            m.ttft_ms,
+            m.prefill_ctx_ms,
+            ms_per_tok,
+            tok_per_s,
+            m.draft_ms,
+            m.draft_ctx_ms,
+            m.verify_ms,
+            m.rollback_ms,
+            matches,
+            check_len,
+            first_diff,
+            mem.peak_bytes as f64 / 1e9,
+            rss as f64 / 1e9,
+        );
+
+        round_entries.push(serde_json::json!({
+            "round": r + 1,
+            "ttft_ms": m.ttft_ms,
+            "prefill_ctx_ms": m.prefill_ctx_ms,
+            "decode_wall_ms": m.decode_wall_ms,
+            "decode_steps": decode_steps,
+            "ms_per_tok": ms_per_tok,
+            "tok_per_s": tok_per_s,
+            "spec_steps": m.steps,
+            "accepted_proposals": m.accepted_proposals,
+            "mean_al": m.mean_al,
+            "accept_hist": m.accept_hist,
+            "draft_ms": m.draft_ms,
+            "draft_ctx_ms": m.draft_ctx_ms,
+            "verify_ms": m.verify_ms,
+            "rollback_ms": m.rollback_ms,
+            "parity_matches": matches,
+            "parity_total": check_len,
+            "first_diff": first_diff,
+            "mlx_peak_bytes": mem.peak_bytes,
+            "mlx_active_bytes": mem.active_bytes,
+            "mlx_cache_bytes": mem.cache_bytes,
+            "rss_bytes": rss,
+            "swap_before": swap_before,
+            "swap_after": swap_after,
+        }));
+    }
+
+    let (ttft_min, ttft_med, ttft_max) = min_median_max(&ttft_vals);
+    let (ms_min, ms_med, ms_max) = min_median_max(&ms_per_tok_vals);
+    let (tps_min, tps_med, tps_max) = min_median_max(&tok_per_s_vals);
+    let (al_min, al_med, al_max) = min_median_max(&al_vals);
+    let (d_min, d_med, d_max) = min_median_max(&draft_ms_vals);
+    let (dc_min, dc_med, dc_max) = min_median_max(&draft_ctx_ms_vals);
+    let (v_min, v_med, v_max) = min_median_max(&verify_ms_vals);
+    let (rb_min, rb_med, rb_max) = min_median_max(&rollback_ms_vals);
+
+    let report = serde_json::json!({
+        "mode": quant_mode,
+        "draft": "DFlash2",
+        "tap_layers": draft.config().shifted_tap_layers(),
+        "is_causal": draft.config().is_causal,
+        "use_selector": true,
+        "window": window,
+        "prompt_len": prompt_ids.len(),
+        "max_new": max_new,
+        "decode_steps": max_new - 1,
+        "rounds": rounds,
+        "target_load_s": target_load_s,
+        "draft_load_s": draft_load_s,
+        "all_rounds_exact": all_rounds_exact,
+        "ttft_ms": { "min": ttft_min, "median": ttft_med, "max": ttft_max },
+        "ms_per_tok": { "min": ms_min, "median": ms_med, "max": ms_max },
+        "tok_per_s": { "min": tps_min, "median": tps_med, "max": tps_max },
+        "mean_al": { "min": al_min, "median": al_med, "max": al_max },
+        "draft_ms": { "min": d_min, "median": d_med, "max": d_max },
+        "draft_ctx_ms": { "min": dc_min, "median": dc_med, "max": dc_max },
+        "verify_ms": { "min": v_min, "median": v_med, "max": v_max },
+        "rollback_ms": { "min": rb_min, "median": rb_med, "max": rb_max },
+        "peak_mlx_bytes": peak_mlx_bytes,
+        "peak_rss_bytes": peak_rss_bytes,
+        "swap_init": swap_init,
+        "swap_end": swap_usage_string(),
+        "round_details": round_entries,
+    });
+    std::fs::write(out_json_path, serde_json::to_string_pretty(&report)?)?;
+    eprintln!("Wrote {}", out_json_path.display());
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
@@ -415,6 +706,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match args[0].as_str() {
         "dump-taps" => cmd_dump_taps(&args[1..]),
         "baseline" => cmd_baseline(&args[1..]),
+        "golden-check" => cmd_golden_check(&args[1..]),
+        "dflash2-bench" => cmd_dflash2_bench(&args[1..]),
         _ => usage(),
     }
 }
