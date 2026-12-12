@@ -613,8 +613,16 @@ impl Tokenizer {
         options: &serde_json::Map<String, serde_json::Value>,
         hf_whitespace: bool,
     ) -> Result<String> {
-        let template_str = self.chat_template.as_ref()
+        let template_raw = self.chat_template.as_ref()
             .ok_or_else(|| Error::Other("no chat template available (missing tokenizer_config.json with chat_template field)".to_string()))?;
+        // Strip Hugging Face training-only `{% generation %}` / `{% endgeneration %}`
+        // mask tags that MiniJinja does not parse at inference time.
+        let template_cleaned = template_raw
+            .replace("{%- generation -%}", "")
+            .replace("{% generation %}", "")
+            .replace("{%- endgeneration -%}", "")
+            .replace("{% endgeneration %}", "");
+        let template_str = template_cleaned.as_str();
 
         // Create environment and template on demand
         let mut env = Environment::new();
