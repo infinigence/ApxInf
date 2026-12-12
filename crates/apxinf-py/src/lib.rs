@@ -141,9 +141,10 @@ fn parse_device(spec: &str) -> PyResult<Device> {
         "cuda" => Ok(Device::Cuda(index)),
         "hip" => Ok(Device::Hip(index)),
         "metal" | "mlx" => Ok(Device::Metal(index)),
+        "npu" => Ok(Device::Npu(index)),
         "cpu" => Ok(Device::Cpu),
         other => Err(PyValueError::new_err(format!(
-            "apxinf_py.load: unknown device `{other}` (expected cuda|hip|metal|mlx|cpu)"
+            "apxinf_py.load: unknown device `{other}` (expected cuda|hip|metal|mlx|npu|cpu)"
         ))),
     }
 }
