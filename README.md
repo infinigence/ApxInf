@@ -74,13 +74,10 @@ Make sure you have ApxInf built and installed, see [Build ApxInf](#build-apxinf)
 
 ### Native Apple Silicon text inference
 
-The optional `mlx` feature runs Qwen3-0.6B and MiniCPM5-2B through native Rust
-models and the MLX 0.32.3 C++/Metal runtime. Native model composition lives in
-`metal_qwen3` and `metal_minicpm5`, independent of the evolving multi-backend
-contract. It does not run a Python model.
-Qwen3 offers BF16 and mixed W8 selections; MiniCPM5 offers BF16 and an explicit
-DSpark drafter selection. Existing CUDA VLA families retain their own support
-scope.
+The optional `mlx` feature runs `metal_qwen3`, `metal_minicpm5`, and
+`metal_qwen4` (Qwen4-35B-A3B-FP8) through native Rust models and the MLX C++/Metal
+runtime, without running a Python model. Existing CUDA VLA families retain their
+own support scope.
 
 ```sh
 export MLX_ROOT=/path/to/mlx-0.32.3
@@ -93,9 +90,38 @@ cargo build --release --features mlx
   --chat-options '{"enable_thinking":false}' --prompt 'Explain gravity briefly.'
 ```
 
-See the [MLX architecture and supported profiles](doc/mlx-backend.md) and
-[native SDK setup](crates/apxinf-mlx/README.md) for build requirements,
-MiniCPM/DSpark commands and supported options.
+#### Qwen4-35B-A3B-FP8 (`metal_qwen4`) memory footprint & Mac selection guide
+
+Measured on Apple M5 Ultra unified memory (includes the 20.48 GB host PLE table;
+zero swap across supported tiers):
+
+| Mode (`QWEN4_DENSE_QUANT`) | Peak RSS (1K / 4K / 16K) | Decode (`e1k`, M5 Ultra) | Fidelity | Recommended Mac RAM |
+| --- | --- | ---: | --- | --- |
+| *(default — lossless)* | **61.4 / 63.5 / 68.6 GB** (`69.8 GB` @ 64K) | **127.5 tok/s** | 384/384 bit-exact | **96 GB+** (M5 Ultra 96 GB, M4 Max 128 GB) |
+| `q4_moe_q8_dense` | **43.1 / 45.1 / 50.1 GB** | **164.3 tok/s** | KL `0.075`, 6/6 pass | **64 GB+** (best quality/speed balance) |
+| `q4_ultra` | **41.7 / 43.6 / 48.7 GB** | **214.4 tok/s** | KL `0.371`, 6/6 pass | **48 GB** (≤ 4K ctx) or **64 GB+** (up to 64K) |
+
+```sh
+# 48 GB Mac (e.g. M5 / M4 Pro 48 GB, ≤ 4K context; close heavy apps):
+QWEN4_DENSE_QUANT=q4_ultra "$CARGO_TARGET_DIR/release/apxinf" generate \
+  --model /path/to/Qwen4-35B-A3B-FP8 --model-name metal_qwen4 --device metal --greedy \
+  --max-tokens 256 --prompt 'Explain memory-bandwidth rooflines briefly.'
+
+# 64 GB Mac (high-fidelity 164 tok/s through 16K+):
+QWEN4_DENSE_QUANT=q4_moe_q8_dense "$CARGO_TARGET_DIR/release/apxinf" generate \
+  --model /path/to/Qwen4-35B-A3B-FP8 --model-name metal_qwen4 --device metal --greedy \
+  --max-tokens 256 --prompt 'Explain memory-bandwidth rooflines briefly.'
+
+# 96 GB+ Mac (bit-exact lossless 127.5 tok/s through 64K):
+"$CARGO_TARGET_DIR/release/apxinf" generate \
+  --model /path/to/Qwen4-35B-A3B-FP8 --model-name metal_qwen4 --device metal --greedy \
+  --max-tokens 256 --prompt 'Explain memory-bandwidth rooflines briefly.'
+```
+
+See the [MLX architecture and supported profiles](doc/mlx-backend.md),
+[`metal_qwen4` guide](crates/apxinf-model/src/metal_qwen4/README.md), and
+[native SDK setup](crates/apxinf-mlx/README.md) for build requirements and
+all runtime switches.
 
 ### Serve an LLM/VLM over HTTP
 

@@ -1223,7 +1223,15 @@ fn run_generate(
         return Err(format!("Model `{model_name}` does not support image input"));
     }
 
-    let tokenizer_path = model_dir.join("tokenizer.json");
+    let tokenizer_path = {
+        let primary = model_dir.join("tokenizer.json");
+        let compat = model_dir.join("tokenizer-compat").join("tokenizer.json");
+        if primary.exists() || !compat.exists() {
+            primary
+        } else {
+            compat
+        }
+    };
     println!("Loading tokenizer from {:?}...", tokenizer_path);
     let tok = Tokenizer::from_file(&tokenizer_path)
         .map_err(|error| format!("Failed to load tokenizer: {error}"))?;
@@ -1572,7 +1580,15 @@ fn run_decide(
             .map_err(|error| format!("Failed to detect model type: {error}"))?,
     };
 
-    let tokenizer_path = model_dir.join("tokenizer.json");
+    let tokenizer_path = {
+        let primary = model_dir.join("tokenizer.json");
+        let compat = model_dir.join("tokenizer-compat").join("tokenizer.json");
+        if primary.exists() || !compat.exists() {
+            primary
+        } else {
+            compat
+        }
+    };
     println!("Loading tokenizer from {:?}...", tokenizer_path);
     let tok = Tokenizer::from_file(&tokenizer_path)
         .map_err(|error| format!("Failed to load tokenizer: {error}"))?;

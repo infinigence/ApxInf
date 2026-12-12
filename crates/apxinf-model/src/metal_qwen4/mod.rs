@@ -10,8 +10,10 @@ pub use config::{Config, DenseQuantMode, QuantLaneConfig};
 pub use model::{ModelSnapshot, Qwen4Model, StateInventoryBytes};
 
 use crate::auto::{LoadOptions, LoadedModel};
-use apxinf_core::{Backend, Device, Error, Result};
-use apxinf_mlx::{MlxBackend, Stream};
+use crate::llm_trait::{GeneratedToken, LlmInput, SyncTokenSequence, TokenSequence};
+use crate::mlx_decode;
+use apxinf_core::{Backend, Device, Error, Result, TokenSampler, TokenSamplingParams};
+use apxinf_mlx::{Array, MlxBackend};
 use std::{path::Path, sync::Arc};
 
 /// Registry loader. The family owns its own weight preparation and state, so
@@ -46,17 +48,14 @@ pub fn load(
     let json = std::fs::read_to_string(directory.join("config.json"))
         .map_err(|e| Error::Other(format!("cannot read checkpoint config: {e}")))?;
     let config = Config::from_json(&json)?;
-    let index = device_index(device);
-    let stream = Stream::metal(index)?;
+    let stream = native.stream().clone();
     let model = Qwen4Model::load(stream, directory, config)?;
-    Ok(LoadedModel::text(Box::new(TextAdapter { model, backend })))
-}
-
-fn device_index(device: Device) -> usize {
-    match device {
-        Device::Metal(index) => index,
-        _ => 0,
-    }
+    Ok(LoadedModel::text(Box::new(TextAdapter {
+        model,
+        backend,
+        native,
+        last_prefill_logits: None,
+    })))
 }
 
 /// Reject every option this family does not implement, before the checkpoint
@@ -90,6 +89,43 @@ fn admit(options: &LoadOptions) -> Result<()> {
 struct TextAdapter {
     model: Qwen4Model,
     backend: Arc<dyn Backend>,
+    native: MlxBackend,
+    last_prefill_logits: Option<Array>,
+}
+
+struct Qwen4GreedySequence<'a> {
+    model: &'a mut Qwen4Model,
+    first_logits: Option<Array>,
+    previous: Option<u32>,
+}
+
+impl TokenSequence for Qwen4GreedySequence<'_> {
+    fn next(&mut self, _lookahead: bool) -> Result<GeneratedToken> {
+        let token_id = if let Some(first) = self.first_logits.take() {
+            let vocab = first.shape().last().copied().unwrap_or(0);
+            let idx = first.reshape(&[vocab])?.argmax(0)?;
+            let bytes = idx.to_bytes()?;
+            u32::from_ne_bytes(
+                bytes
+                    .try_into()
+                    .map_err(|_| Error::Contract("greedy argmax must return one u32"))?,
+            )
+        } else {
+            let prev = self
+                .previous
+                .ok_or_else(|| Error::Contract("missing previous token for Qwen4 greedy step"))?;
+            self.model.step(&[prev])?
+        };
+        self.previous = Some(token_id);
+        Ok(GeneratedToken {
+            token_id,
+            logprob: None,
+        })
+    }
+
+    fn finish(self: Box<Self>, _published: usize) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl crate::llm_trait::LlmTrait for TextAdapter {
@@ -107,14 +143,52 @@ impl crate::llm_trait::LlmTrait for TextAdapter {
         if start_pos == 0 && self.model.position() != 0 {
             self.model.reset();
         }
-        let mut rows = Vec::with_capacity(token_ids.len());
-        for chunk in token_ids.chunks(1) {
-            rows.push(self.model.step(chunk)?);
+        if token_ids.len() == 1 {
+            let logits = self.model.forward_logits(token_ids)?;
+            let vocab = self.model.config().text.vocab_size;
+            return self.native.from_array(logits.reshape(&[1, vocab])?);
         }
-        let _ = rows;
         Err(Error::Other(
-            "full-sequence logits are not produced by the reference decode path".into(),
+            "full-sequence logits are not produced by the reference decode path; use prefill() for prompts".into(),
         ))
+    }
+
+    fn prefill(&mut self, input: LlmInput<'_>) -> Result<apxinf_core::Tensor> {
+        if input.image.is_some() {
+            return Err(Error::Other(
+                "metal_qwen4 text engine does not support image input".into(),
+            ));
+        }
+        if input.token_ids.is_empty() {
+            return Err(Error::Contract("prefill requires at least one token"));
+        }
+        let (logits, _) = self.model.forward_logits_cached(input.token_ids)?;
+        let vocab = self.model.config().text.vocab_size;
+        let row = logits.reshape(&[1, vocab])?;
+        self.last_prefill_logits = Some(row.clone());
+        self.native.from_array(row)
+    }
+
+    fn token_sequence<'a>(
+        &'a mut self,
+        first: apxinf_core::Tensor,
+        sampler: Box<dyn TokenSampler>,
+        params: &TokenSamplingParams,
+        prompt_end: u32,
+    ) -> Result<Box<dyn TokenSequence + 'a>> {
+        if mlx_decode::enabled(params) {
+            if let Some(first_logits) = self.last_prefill_logits.take() {
+                return Ok(Box::new(Qwen4GreedySequence {
+                    model: &mut self.model,
+                    first_logits: Some(first_logits),
+                    previous: None,
+                }));
+            }
+        }
+        self.last_prefill_logits = None;
+        Ok(Box::new(SyncTokenSequence::new(
+            self, first, sampler, prompt_end,
+        )))
     }
 
     fn backend(&self) -> &dyn Backend {
@@ -126,6 +200,7 @@ impl crate::llm_trait::LlmTrait for TextAdapter {
     }
 
     fn reset(&mut self) {
+        self.last_prefill_logits = None;
         self.model.reset();
     }
 
