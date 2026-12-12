@@ -2119,7 +2119,8 @@ impl Qwen4Model {
     }
 
     /// Configure optional layer-entry `mixed` tap capture (empty disables).
-    pub fn set_tap_layers(&mut self, layers: Vec<usize>, max_tail: Option<usize>) -> Result<()> {
+    /// Layer indices are sorted and deduplicated ascending.
+    pub fn set_tap_layers(&mut self, mut layers: Vec<usize>, max_tail: Option<usize>) -> Result<()> {
         let num_layers = self.config.text.num_hidden_layers;
         for &l in &layers {
             if l >= num_layers {
@@ -2128,6 +2129,8 @@ impl Qwen4Model {
                 )));
             }
         }
+        layers.sort_unstable();
+        layers.dedup();
         self.tap_layers = layers;
         self.tap_max_tail = max_tail;
         self.captured_taps.clear();
