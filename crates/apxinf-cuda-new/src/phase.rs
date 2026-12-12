@@ -72,6 +72,11 @@ impl PreparedPhase {
         crate::ops::with_session(&self.session, operation)
     }
 
+    /// Node count of the captured graph; see `CapturedGraph::node_count`.
+    pub fn node_count(&self) -> Result<usize> {
+        self.graph.node_count()
+    }
+
     /// Arena bytes this phase actually needs.
     ///
     /// Measured during preparation, which is the traversal that sub-allocates;

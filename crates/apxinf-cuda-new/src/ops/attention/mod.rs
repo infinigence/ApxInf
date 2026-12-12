@@ -14,8 +14,8 @@ pub use gates::{
     apply_output_gate, split_query_and_gate, OutputGateArgs, OutputGateNumerics, OutputGateSource,
 };
 pub use kv_cache_attention::{
-    decode_attention, decode_attention_workspace_bytes, kv_cache_attention, KvCacheAttentionArgs,
-    KvCacheDecodeMeta,
+    decode_attention, decode_attention_dynamic, decode_attention_dynamic_workspace_bytes,
+    decode_attention_workspace_bytes, kv_cache_attention, KvCacheAttentionArgs, KvCacheDecodeMeta,
 };
 pub use segmented_attention::{segmented_attention, SegmentedAttentionArgs};
 pub use softmax::softmax;

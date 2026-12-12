@@ -175,6 +175,7 @@ pub fn check_cuda(err: cudaError_t) -> std::result::Result<(), String> {
 // ── CUDA Graph API ────────────────────────────────────────────────────
 
 pub type cudaGraph_t = *mut c_void;
+pub type cudaGraphNode_t = *mut c_void;
 pub type cudaGraphExec_t = *mut c_void;
 
 extern "C" {
@@ -184,6 +185,12 @@ extern "C" {
         pErrorNode: *mut *mut c_void,
         pLogBuffer: *mut std::ffi::c_char,
         bufferSize: usize,
+    ) -> cudaError_t;
+
+    pub fn cudaGraphGetNodes(
+        graph: cudaGraph_t,
+        nodes: *mut cudaGraphNode_t,
+        numNodes: *mut usize,
     ) -> cudaError_t;
 
     pub fn cudaGraphLaunch(graphExec: cudaGraphExec_t, stream: cudaStream_t) -> cudaError_t;

@@ -26,6 +26,8 @@ from .gpt_sovits import GptSovitsPolicy
 from .gr00t import Gr00tPolicy
 from .pi05 import Pi05Policy
 from .pi0fast import Pi0FastPolicy
+from .qwen3_asr import Qwen3AsrPolicy
+from .qwen3_tts import Qwen3TtsBasePolicy
 from .qwen_drive import QwenDrivePolicy
 from .smolvla import SmolVlaPolicy
 from .walloss import WallossPolicy
@@ -38,6 +40,8 @@ __all__ = [
     "Pi05Policy",
     "Pi0FastPolicy",
     "Gr00tPolicy",
+    "Qwen3AsrPolicy",
+    "Qwen3TtsBasePolicy",
     "QwenDrivePolicy",
     "SmolVlaPolicy",
     "WallossPolicy",

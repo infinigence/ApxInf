@@ -19,8 +19,74 @@ pub fn to_cuda(tensor: &Tensor, device_id: usize) -> Result<Tensor> {
     Ok(buffer.into_tensor(tensor.shape().clone(), tensor.dtype()))
 }
 
+/// Transfer a CPU tensor to the context device on the context stream.
+///
+/// The copy completes on the context stream before this function returns,
+/// so the caller can immediately drop or reuse the host tensor.
+pub fn to_cuda_on(ctx: &crate::CudaContext, tensor: &Tensor) -> Result<Tensor> {
+    if tensor.device() != Device::Cpu {
+        return Err(Error::Other("tensor is already on GPU".into()));
+    }
+    let bytes = tensor
+        .storage()
+        .as_cpu()
+        .ok_or_else(|| Error::Other("expected CPU storage".into()))?;
+    let buffer = CudaBuffer::alloc(bytes.len(), ctx.device_id()).map_err(Error::Cuda)?;
+    buffer
+        .copy_from_host_on(bytes, ctx.stream())
+        .map_err(Error::Cuda)?;
+    Ok(buffer.into_tensor(tensor.shape().clone(), tensor.dtype()))
+}
+
+/// Device-wide barrier across every stream on the current device.
+///
+/// A context synchronize only drains the context's own non-blocking stream, so
+/// a host readback issued through a synchronous `cudaMemcpy` can still observe
+/// a buffer another stream is filling. Callers that submit work from more than
+/// one stream use this before the readback.
+pub fn synchronize_device() -> std::result::Result<(), String> {
+    unsafe { ffi::check_cuda(ffi::cudaDeviceSynchronize()) }
+}
+
+
 /// Copy a CPU tensor into shape-identical, stable-address CUDA storage.
 pub fn copy_cpu_to_cuda(source: &Tensor, destination: &Tensor) -> Result<()> {
+    let (device_id, bytes, destination_ptr) = fixed_copy_parts(source, destination)?;
+    copy_host_to_device(device_id, bytes, destination_ptr).map_err(Error::Cuda)
+}
+
+/// Copy a CPU tensor into shape-identical, stable-address CUDA storage,
+/// ordered on the context stream.
+///
+/// Use this instead of [`copy_cpu_to_cuda`] when kernels consuming the
+/// destination launch on the context's non-blocking stream: a legacy
+/// default-stream `cudaMemcpy` is not ordered against a non-blocking stream,
+/// so its DMA can still be in flight when the consumer starts. The copy here
+/// is enqueued on `ctx.stream()` and the call returns only after the stream
+/// has drained, so every later launch on the same stream observes it.
+pub fn copy_cpu_to_cuda_on(
+    ctx: &crate::CudaContext,
+    source: &Tensor,
+    destination: &Tensor,
+) -> Result<()> {
+    let (device_id, bytes, _) = fixed_copy_parts(source, destination)?;
+    if device_id != ctx.device_id() {
+        return Err(Error::Other(format!(
+            "fixed CUDA copy destination is on device {device_id}, stream targets device {}",
+            ctx.device_id()
+        )));
+    }
+    let destination = CudaBuffer::from_tensor(destination).map_err(Error::Cuda)?;
+    destination
+        .copy_from_host_on(bytes, ctx.stream())
+        .map_err(Error::Cuda)
+}
+
+/// Validation shared by the fixed-address host-to-device copies.
+fn fixed_copy_parts<'a>(
+    source: &'a Tensor,
+    destination: &Tensor,
+) -> Result<(usize, &'a [u8], usize)> {
     if source.device() != Device::Cpu {
         return Err(Error::Other("copy source must be a CPU tensor".into()));
     }
@@ -37,15 +103,16 @@ pub fn copy_cpu_to_cuda(source: &Tensor, destination: &Tensor) -> Result<()> {
             destination.dtype()
         )));
     }
-    let source = source
+    let bytes = source
         .storage()
         .as_cpu()
         .ok_or_else(|| Error::Other("expected CPU storage".into()))?;
-    let destination = destination
+    let destination_ptr = destination
         .storage()
         .as_gpu()
-        .ok_or_else(|| Error::Other("expected CUDA storage".into()))?;
-    copy_host_to_device(device_id, source, destination.ptr()).map_err(Error::Cuda)
+        .ok_or_else(|| Error::Other("expected CUDA storage".into()))?
+        .ptr();
+    Ok((device_id, bytes, destination_ptr))
 }
 
 /// Copy a shape-identical CUDA tensor into stable-address CUDA storage on the

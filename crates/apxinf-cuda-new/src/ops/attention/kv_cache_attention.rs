@@ -77,7 +77,9 @@ impl KvCacheDecodeMeta {
             .map_err(|_| invalid("query_start exceeds decode metadata limits"))?;
         self.storage
             .write_u32s(&[valid_key_tokens, query_start])
-            .map_err(apxinf_core::Error::Cuda)
+            .map_err(apxinf_core::Error::Cuda)?;
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        Ok(())
     }
 }
 
@@ -403,6 +405,84 @@ pub fn decode_attention(
             workspace_buffer.ptr(),
             workspace_bytes as i64,
             key_tokens as i64,
+            scale,
+            ctx.stream().handle(),
+        ))
+    }
+}
+
+/// Workspace required by the graph-safe dynamic-length FA2 decode path.
+pub fn decode_attention_dynamic_workspace_bytes() -> usize {
+    usize::try_from(unsafe { abi::apxinf_decode_attention_dynamic_workspace_bytes() })
+        .expect("FA2 dynamic decode workspace size must fit usize")
+}
+
+/// Enqueue the graph-safe single-token FA2 decode kernel for
+/// `[1, 1, 16, 128]` queries and `[1, capacity, 8, 128]` BF16 caches.
+///
+/// The valid length is read by the kernel from `seqused` at launch time, and
+/// the grid is fixed at `capacity`, so one captured launch serves every
+/// position up to `capacity`.
+pub fn decode_attention_dynamic(
+    ctx: &CudaContext,
+    query: &Tensor,
+    key_cache: &Tensor,
+    value_cache: &Tensor,
+    output: &Tensor,
+    workspace: &Tensor,
+    seqused: &KvCacheDecodeMeta,
+    scale: f32,
+) -> Result<()> {
+    let q_shape = [1, 1, 16, 128];
+    let q = tensor_storage(ctx, query, DType::BF16, &q_shape)?;
+    let out = tensor_storage(ctx, output, DType::BF16, &q_shape)?;
+    let k_shape = key_cache.shape().dims();
+    if k_shape.len() != 4 || k_shape[0] != 1 || k_shape[2] != 8 || k_shape[3] != 128 {
+        return Err(invalid(
+            "FA2 dynamic decode key cache must be [1, capacity, 8, 128]",
+        ));
+    }
+    if value_cache.shape().dims() != k_shape {
+        return Err(invalid("FA2 dynamic decode requires matching K/V caches"));
+    }
+    if k_shape[1] != seqused.capacity() {
+        return Err(invalid(format!(
+            "FA2 dynamic decode cache capacity {} does not match metadata {}",
+            k_shape[1],
+            seqused.capacity()
+        )));
+    }
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(invalid(
+            "FA2 dynamic decode scale must be finite and positive",
+        ));
+    }
+    let key = tensor_storage(ctx, key_cache, DType::BF16, k_shape)?;
+    let value = tensor_storage(ctx, value_cache, DType::BF16, k_shape)?;
+    let workspace_shape = workspace.shape().dims();
+    let workspace_buffer = tensor_storage(ctx, workspace, DType::F32, workspace_shape)?;
+    let workspace_bytes = workspace_shape.iter().try_fold(4usize, |bytes, dim| {
+        bytes
+            .checked_mul(*dim)
+            .ok_or_else(|| invalid("FA2 dynamic decode workspace size overflow"))
+    })?;
+    let required = decode_attention_dynamic_workspace_bytes();
+    if workspace_bytes < required {
+        return Err(invalid(format!(
+            "FA2 dynamic decode workspace has {workspace_bytes} bytes, need {required}"
+        )));
+    }
+    unsafe {
+        status::check(abi::apxinf_decode_attention_dynamic(
+            ctx.runtime(),
+            q.ptr(),
+            key.ptr(),
+            value.ptr(),
+            out.ptr(),
+            workspace_buffer.ptr(),
+            workspace_bytes as i64,
+            seqused.device_address() as *const std::ffi::c_void,
+            seqused.capacity() as i64,
             scale,
             ctx.stream().handle(),
         ))
