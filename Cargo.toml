@@ -5,6 +5,7 @@ members = [
     "crates/apxinf-cpu",
     "crates/apxinf-cuda-new",
     "crates/apxinf-hip",
+    "crates/apxinf-maca",
     "crates/apxinf-mlx",
     "crates/apxinf-coreml",
     "crates/apxinf-loader",

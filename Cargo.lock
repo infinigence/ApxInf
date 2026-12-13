@@ -178,6 +178,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "apxinf-maca"
+version = "0.1.0"
+dependencies = [
+ "apxinf-core",
+ "apxinf-cpu",
+]
+
+[[package]]
 name = "apxinf-mlx"
 version = "0.1.0"
 dependencies = [
