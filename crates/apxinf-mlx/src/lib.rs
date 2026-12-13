@@ -10,6 +10,10 @@ mod causal_conv;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 mod device_caps;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
+mod dflash_kernels;
+#[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
+pub use dflash_kernels::DFlashKernels;
+#[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 mod ffi;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 pub use array::DEFAULT_CACHE_LIMIT_BYTES;

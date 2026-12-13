@@ -235,9 +235,9 @@ impl FusedQsaDecode {
         }
     }
 
-    /// Fused Q/K RMSNorm + HalfSplitRope + transpose for single-token decode.
+    /// Fused Q/K RMSNorm + HalfSplitRope + transpose for 1..=16 token decode/verify.
     ///
-    /// Returns `(queries [1, QH, 1, D], keys [1, KH, 1, D])` BF16.
+    /// Returns `(queries [1, QH, M, D], keys [1, KH, M, D])` BF16.
     #[allow(clippy::too_many_arguments)]
     pub fn prep_qk(
         &self,
@@ -252,7 +252,9 @@ impl FusedQsaDecode {
         head_dim: usize,
         rotary_dim: usize,
     ) -> Result<(Array, Array)> {
+        let rows = pos_id.numel();
         if head_dim != 256
+            || !(1..=16).contains(&rows)
             || q_proj.dtype() != MlxDType::BF16
             || k_proj.dtype() != MlxDType::BF16
             || q_scale.shape() != [head_dim]
@@ -261,17 +263,16 @@ impl FusedQsaDecode {
             || k_scale.dtype() != MlxDType::F32
             || inv_freq.shape() != [rotary_dim / 2]
             || inv_freq.dtype() != MlxDType::F32
-            || pos_id.numel() != 1
             || pos_id.dtype() != MlxDType::I32
         {
             return Err(Error::Contract("prep_qk operands violate QSA decode contract"));
         }
-        let q_flat = q_proj.reshape(&[1, heads * 2 * head_dim])?;
-        let k_flat = k_proj.reshape(&[1, kv_heads * head_dim])?;
-        let pos_flat = pos_id.reshape(&[1])?;
-        // SAFETY: `(heads + kv_heads)` threadgroups of 64 threads each process one
-        // 256-dim head (`N_READS = 4`), writing contiguous `[1, QH, 1, 256]` and
-        // `[1, KH, 1, 256]` outputs.
+        let q_flat = q_proj.contiguous()?.reshape(&[rows, heads * 2 * head_dim])?;
+        let k_flat = k_proj.contiguous()?.reshape(&[rows, kv_heads * head_dim])?;
+        let pos_flat = pos_id.reshape(&[rows])?;
+        // SAFETY: `(heads + kv_heads) * rows` threadgroups of 64 threads each process one
+        // 256-dim head (`N_READS = 4`), writing contiguous `[1, QH, rows, 256]` and
+        // `[1, KH, rows, 256]` outputs.
         let mut out = unsafe {
             self.k_prep_qk.call(
                 &[
@@ -284,10 +285,10 @@ impl FusedQsaDecode {
                     inv_freq.clone(),
                 ],
                 &[
-                    (&[1, heads, 1, head_dim], MlxDType::BF16),
-                    (&[1, kv_heads, 1, head_dim], MlxDType::BF16),
+                    (&[1, heads, rows, head_dim], MlxDType::BF16),
+                    (&[1, kv_heads, rows, head_dim], MlxDType::BF16),
                 ],
-                [(heads + kv_heads) * 64, 1, 1],
+                [(heads + kv_heads) * 64, rows, 1],
                 [64, 1, 1],
                 &[
                     ("T", TemplateArg::DType(MlxDType::BF16)),
@@ -393,8 +394,9 @@ impl FusedQsaDecode {
         Ok(Some(mask))
     }
 
-    /// Exact 2-pass dense decode SDPA + fused BF16 `sigmoid(gate) * out` for
-    /// `1024 <= key_len < 16384`. Returns `Some([1, 1, H*D] BF16)` when eligible.
+    /// Exact 2-pass causal dense decode/verify SDPA + fused BF16
+    /// `sigmoid(gate) * out` for `1 <= rows <= 16` and `1024 <= key_len < 16384`.
+    /// Returns `Some([1, rows, H*D] BF16)` when eligible.
     pub fn dense_decode_sdpa_gate(
         &self,
         queries: &Array,
@@ -402,13 +404,14 @@ impl FusedQsaDecode {
         values: &Array,
         q_proj: &Array,
     ) -> Result<Option<Array>> {
-        let [1, qh, 1, d] = *queries.shape() else {
+        let [1, qh, rows, d] = *queries.shape() else {
             return Ok(None);
         };
         let [1, kh, key_len, kd] = *keys.shape() else {
             return Ok(None);
         };
-        if d != 256
+        if !(1..=16).contains(&rows)
+            || d != 256
             || kd != 256
             || values.shape() != keys.shape()
             || queries.dtype() != MlxDType::BF16
@@ -430,7 +433,8 @@ impl FusedQsaDecode {
         }
         let n_keys = Array::from_i32(&self.stream, &[1], &[key_len as i32])?;
         // SAFETY: `ensure_row_contiguous = false` reads sliced `keys`/`values` via
-        // MLX-provided strides within `N = key_len`, writing `qh * blocks` partials.
+        // MLX-provided strides within causal `N_r = key_len - rows + row + 1`,
+        // writing `rows * qh * blocks` partials.
         let mut p1 = unsafe {
             self.k_dense_p1.call(
                 &[
@@ -441,11 +445,11 @@ impl FusedQsaDecode {
                     self.sdpa_scale.clone(),
                 ],
                 &[
-                    (&[qh, blocks, d], MlxDType::BF16),
-                    (&[qh, blocks], MlxDType::F32),
-                    (&[qh, blocks], MlxDType::F32),
+                    (&[rows * qh, blocks, d], MlxDType::BF16),
+                    (&[rows * qh, blocks], MlxDType::F32),
+                    (&[rows * qh, blocks], MlxDType::F32),
                 ],
-                [32 * kh, gqa, blocks],
+                [32 * kh, gqa, blocks * rows],
                 [32, gqa, 1],
                 &[
                     ("T", TemplateArg::DType(MlxDType::BF16)),
@@ -458,14 +462,14 @@ impl FusedQsaDecode {
         let maxs = p1.pop().unwrap();
         let sums = p1.pop().unwrap();
         let partials = p1.pop().unwrap();
-        let q_flat = q_proj.reshape(&[qh * 2 * d])?;
-        // SAFETY: `qh` threadgroups of 1024 threads reduce `blocks` partitions and
+        let q_flat = q_proj.contiguous()?.reshape(&[rows * qh * 2 * d])?;
+        // SAFETY: `rows * qh` threadgroups of 1024 threads reduce `blocks` partitions and
         // multiply by `sigmoid(gate)` from `q_proj`.
         let out = unsafe {
             self.k_pass2_gate.call(
                 &[partials, sums, maxs, q_flat],
-                &[(&[1, 1, qh * d], MlxDType::BF16)],
-                [qh * 1024, 1, 1],
+                &[(&[1, rows, qh * d], MlxDType::BF16)],
+                [rows * qh * 1024, 1, 1],
                 [1024, 1, 1],
                 &[
                     ("T", TemplateArg::DType(MlxDType::BF16)),

@@ -322,6 +322,29 @@ inline bfloat16_t moe_exact_combine_row_bf16(
   const bfloat16_t sh = bfloat16_t(float(s) * float(shared_val));
   return bfloat16_t(float(acc) + float(sh));
 }
+inline bfloat16_t moe_exact_combine_m_bf16(
+    const device bfloat16_t* part_h,
+    int stride_n,
+    int top_k,
+    const device bfloat16_t* scores,
+    bfloat16_t shared_val,
+    bfloat16_t gate_val) {
+  bfloat16_t lane[8];
+  for (int l = 0; l < 8; ++l) {
+    lane[l] = bfloat16_t(0.0f);
+  }
+  for (int j = 0; j < top_k; ++j) {
+    const bfloat16_t p = bfloat16_t(float(part_h[size_t(j) * size_t(stride_n)]) * float(scores[j]));
+    lane[j % 8] = bfloat16_t(float(p) + float(lane[j % 8]));
+  }
+  bfloat16_t acc = lane[0];
+  for (int l = 1; l < 8; ++l) {
+    acc = bfloat16_t(float(lane[l]) + float(acc));
+  }
+  const bfloat16_t s = moe_exact_combine_gate_bf16(gate_val);
+  const bfloat16_t sh = bfloat16_t(float(s) * float(shared_val));
+  return bfloat16_t(float(acc) + float(sh));
+}
 #pragma clang fp contract(on)
 "#;
 
@@ -335,6 +358,10 @@ pub struct FusedMoeDecode {
     gate_up_swiglu_q4: MetalKernel,
     router_gate_up_swiglu_q4: MetalKernel,
     down_shared_w8_combine_q4: MetalKernel,
+    route_plan_m: MetalKernel,
+    slot_m4_gate_up_swiglu: MetalKernel,
+    slot_m4_down: MetalKernel,
+    shared_combine_m: MetalKernel,
 }
 
 impl FusedMoeDecode {
@@ -410,6 +437,66 @@ impl FusedMoeDecode {
             include_str!("../native/mxfp4_down_shared_w8_combine.metal"),
             MXFP8_MOE_HEADER,
         )?;
+        let route_plan_m = MetalKernel::new(
+            stream,
+            "apxinf_moe_route_plan_m",
+            &["proj"],
+            &[
+                "indices",
+                "scores",
+                "b_expert",
+                "b_count",
+                "b_rows",
+                "b_slots",
+                "num_buckets",
+            ],
+            include_str!("../native/moe_route_plan_m.metal"),
+            ROUTER_TOPK_HEADER,
+        )?;
+        let slot_m4_gate_up_swiglu = MetalKernel::new(
+            stream,
+            "apxinf_mxfp8_slot_m4_gate_up_swiglu",
+            &[
+                "x",
+                "w_gate",
+                "s_gate",
+                "w_up",
+                "s_up",
+                "b_expert",
+                "b_count",
+                "b_rows",
+                "b_slots",
+                "num_buckets",
+            ],
+            &["y"],
+            include_str!("../native/mxfp8_slot_m4_gate_up_swiglu.metal"),
+            MXFP8_MOE_HEADER,
+        )?;
+        let slot_m4_down = MetalKernel::new(
+            stream,
+            "apxinf_mxfp8_slot_m4_down",
+            &[
+                "x_act",
+                "w",
+                "scales",
+                "b_expert",
+                "b_count",
+                "b_rows",
+                "b_slots",
+                "num_buckets",
+            ],
+            &["part"],
+            include_str!("../native/mxfp8_slot_m4_down.metal"),
+            MXFP8_MOE_HEADER,
+        )?;
+        let shared_combine_m = MetalKernel::new(
+            stream,
+            "apxinf_mxfp8_shared_combine_m",
+            &["part", "scores", "proj", "w_sdown"],
+            &["out"],
+            include_str!("../native/mxfp8_shared_combine_m.metal"),
+            MXFP8_MOE_HEADER,
+        )?;
         Ok(Rc::new(Self {
             router_topk,
             gate_up_swiglu,
@@ -419,6 +506,10 @@ impl FusedMoeDecode {
             gate_up_swiglu_q4,
             router_gate_up_swiglu_q4,
             down_shared_w8_combine_q4,
+            route_plan_m,
+            slot_m4_gate_up_swiglu,
+            slot_m4_down,
+            shared_combine_m,
         }))
     }
 
@@ -1057,5 +1148,187 @@ impl FusedMoeDecode {
             )?
         };
         Ok(out.into_iter().next().unwrap())
+    }
+
+    /// Multi-row (`M in 1..=8`) bit-exact deduplicated MXFP8 MoE + BF16 shared expert combine.
+    ///
+    /// Executes 4 fused Metal launches:
+    ///   1. `route_plan_m`: bit-exact FP32 softmax + top-k + SIMD prefix-sum unique-expert buckets.
+    ///   2. `slot_m4_gate_up_swiglu`: loads each unique expert's gate+up MXFP8 weights ONCE.
+    ///   3. `slot_m4_down`: loads each unique expert's down MXFP8 weights ONCE.
+    ///   4. `shared_combine_m`: loads BF16 shared `down_proj` ONCE across `M_TILE` rows + exact combine.
+    #[allow(clippy::too_many_arguments)]
+    pub fn slot_m4_moe_bf16(
+        &self,
+        x: &Array,
+        logits: &Array,
+        proj: &Array,
+        w_gate: &Array,
+        s_gate: &Array,
+        w_up: &Array,
+        s_up: &Array,
+        w_down: &Array,
+        s_down: &Array,
+        w_sdown: &Array,
+        k: usize,
+        ni: usize,
+        ks: usize,
+        ne: usize,
+        top_k: usize,
+        s1: usize,
+        s2: usize,
+        gate_off: usize,
+    ) -> Result<Array> {
+        let shape = x.shape();
+        if shape.len() != 3 || shape[0] != 1 || shape[1] == 0 || shape[1] > 8 || shape[2] != k {
+            return Err(Error::Contract(
+                "slot_m4_moe_bf16 requires [1, M, K] BF16 input with 1 <= M <= 8",
+            ));
+        }
+        let m = shape[1];
+        let proj_stride = proj.shape().last().copied().unwrap_or(0);
+        if x.dtype() != MlxDType::BF16
+            || logits.dtype() != MlxDType::BF16
+            || proj.dtype() != MlxDType::BF16
+            || w_sdown.shape() != [k, ks]
+            || w_sdown.dtype() != MlxDType::BF16
+            || ne != 256
+            || top_k != 8
+            || k % 256 != 0
+            || ni % 16 != 0
+            || ks % 128 != 0
+        {
+            return Err(Error::Contract(
+                "slot_m4_moe_bf16 operands violate kernel geometry",
+            ));
+        }
+
+        let proj_c = proj.contiguous()?;
+        let max_b = m * top_k;
+
+        let mut plan = unsafe {
+            self.route_plan_m.call(
+                &[proj_c.clone()],
+                &[
+                    (&[m, top_k], MlxDType::U32),
+                    (&[m, top_k], MlxDType::BF16),
+                    (&[max_b], MlxDType::U32),
+                    (&[max_b], MlxDType::U32),
+                    (&[max_b, 4], MlxDType::U32),
+                    (&[max_b, 4], MlxDType::U32),
+                    (&[1], MlxDType::U32),
+                ],
+                [256, 1, 1],
+                [256, 1, 1],
+                &[
+                    ("M", TemplateArg::Int(m as i32)),
+                    ("NE", TemplateArg::Int(ne as i32)),
+                    ("TOPK", TemplateArg::Int(top_k as i32)),
+                    ("PROJ_STRIDE", TemplateArg::Int(proj_stride as i32)),
+                ],
+            )?
+        };
+        let num_buckets = plan.pop().unwrap();
+        let b_slots = plan.pop().unwrap();
+        let b_rows = plan.pop().unwrap();
+        let b_count = plan.pop().unwrap();
+        let b_expert = plan.pop().unwrap();
+        let scores = plan.pop().unwrap();
+        let _indices = plan.pop().unwrap();
+
+        let nsg_gu = 4usize;
+        let rps_gu = 2usize;
+        let y_tgs_gu = ni / (nsg_gu * rps_gu);
+        let x_act = unsafe {
+            self.slot_m4_gate_up_swiglu.call(
+                &[
+                    x.clone(),
+                    w_gate.clone(),
+                    s_gate.clone(),
+                    w_up.clone(),
+                    s_up.clone(),
+                    b_expert.clone(),
+                    b_count.clone(),
+                    b_rows.clone(),
+                    b_slots.clone(),
+                    num_buckets.clone(),
+                ],
+                &[(&[m, top_k, ni], MlxDType::BF16)],
+                [32, y_tgs_gu * nsg_gu, max_b],
+                [32, nsg_gu, 1],
+                &[
+                    ("K", TemplateArg::Int(k as i32)),
+                    ("NI", TemplateArg::Int(ni as i32)),
+                    ("NSG", TemplateArg::Int(nsg_gu as i32)),
+                    ("RPS", TemplateArg::Int(rps_gu as i32)),
+                    ("TOPK", TemplateArg::Int(top_k as i32)),
+                ],
+            )?
+        }
+        .into_iter()
+        .next()
+        .unwrap();
+
+        let nsg_dn = 4usize;
+        let rps_dn = 2usize;
+        let y_tgs_dn = k / (nsg_dn * rps_dn);
+        let part = unsafe {
+            self.slot_m4_down.call(
+                &[
+                    x_act,
+                    w_down.clone(),
+                    s_down.clone(),
+                    b_expert,
+                    b_count,
+                    b_rows,
+                    b_slots,
+                    num_buckets,
+                ],
+                &[(&[m, top_k, k], MlxDType::BF16)],
+                [32, y_tgs_dn * nsg_dn, max_b],
+                [32, nsg_dn, 1],
+                &[
+                    ("K", TemplateArg::Int(ni as i32)),
+                    ("N", TemplateArg::Int(k as i32)),
+                    ("NSG", TemplateArg::Int(nsg_dn as i32)),
+                    ("RPS", TemplateArg::Int(rps_dn as i32)),
+                    ("TOPK", TemplateArg::Int(top_k as i32)),
+                ],
+            )?
+        }
+        .into_iter()
+        .next()
+        .unwrap();
+
+        let nsg_sc = 4usize;
+        let rps_sc = 4usize;
+        let y_tgs_sc = k / (nsg_sc * rps_sc);
+        let m_tile = m.min(4);
+        let z_tiles = m.div_ceil(m_tile);
+        let out = unsafe {
+            self.shared_combine_m.call(
+                &[part, scores, proj_c, w_sdown.clone()],
+                &[(&[1, m, k], MlxDType::BF16)],
+                [32, y_tgs_sc * nsg_sc, z_tiles],
+                [32, nsg_sc, 1],
+                &[
+                    ("N", TemplateArg::Int(k as i32)),
+                    ("KS", TemplateArg::Int(ks as i32)),
+                    ("TOPK", TemplateArg::Int(top_k as i32)),
+                    ("NSG", TemplateArg::Int(nsg_sc as i32)),
+                    ("RPS", TemplateArg::Int(rps_sc as i32)),
+                    ("M_TOTAL", TemplateArg::Int(m as i32)),
+                    ("M_TILE", TemplateArg::Int(m_tile as i32)),
+                    ("S1", TemplateArg::Int(s1 as i32)),
+                    ("S2", TemplateArg::Int(s2 as i32)),
+                    ("GATE_OFF", TemplateArg::Int(gate_off as i32)),
+                    ("PROJ_STRIDE", TemplateArg::Int(proj_stride as i32)),
+                ],
+            )?
+        }
+        .into_iter()
+        .next()
+        .unwrap();
+        Ok(out)
     }
 }

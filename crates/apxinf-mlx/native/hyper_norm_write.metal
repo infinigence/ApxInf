@@ -17,14 +17,16 @@
     constexpr int N_READS = 4;
     constexpr int STREAM = 2048;
     const uint stream = threadgroup_position_in_grid.x;
+    const uint b_row = threadgroup_position_in_grid.y;
     const uint lid = thread_index_in_threadgroup;
     const uint simd_lane_id = thread_index_in_simdgroup;
     const uint simd_group_id = simdgroup_index_in_threadgroup;
     threadgroup float local_inv_rms[1];
     threadgroup float local_sums[SIMD_SIZE];
-    const size_t base = size_t(stream) * STREAM + size_t(lid) * N_READS;
-    const size_t bbase = size_t(lid) * N_READS;
-    const float gt = float(gate[stream]);
+    const size_t sbase = size_t(stream) * STREAM + size_t(lid) * N_READS;
+    const size_t base = size_t(b_row) * (4u * STREAM) + sbase;
+    const size_t bbase = size_t(b_row) * STREAM + size_t(lid) * N_READS;
+    const float gt = float(gate[size_t(b_row) * 4u + stream]);
     float values[N_READS];
     float acc = 0.0f;
 #pragma unroll
@@ -54,5 +56,5 @@
 #pragma unroll
     for (int i = 0; i < N_READS; ++i) {
         const float r = 1.0f * (values[i] * inv);
-        normed[base + i] = static_cast<T>(r * scale[base + i]);
+        normed[base + i] = static_cast<T>(r * scale[sbase + i]);
     }

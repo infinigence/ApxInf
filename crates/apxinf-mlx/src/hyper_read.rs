@@ -228,7 +228,8 @@ impl FusedHyperRead {
         weights: &HyperReadWeights<'_>,
     ) -> Result<(Array, Option<Array>)> {
         let stream_for = self.groups * self.width;
-        if written.shape() != [1, 1, stream_for]
+        let shape = written.shape();
+        if shape.len() != 3 || shape[0] != 1 || shape[1] == 0 || shape[1] > 16 || shape[2] != stream_for
             || written.dtype() != MlxDType::BF16
             || weights.norm.shape() != [stream_for]
             || weights.norm.dtype() != MlxDType::F32
@@ -244,80 +245,27 @@ impl FusedHyperRead {
                 "hyper read inputs or weights do not match kernel geometry/dtypes",
             ));
         }
+        let m = shape[1];
 
-        // SAFETY: `hyper_norm.metal` dispatches `groups` threadgroups of 512
-        // threads, reading `N_READS = 4` contiguous elements per thread from
-        // `x` and `scale` (both length `groups * width = 8192`) and writing
-        // `normed` of the same length. Guards above enforce all shapes/dtypes.
         let normed = unsafe {
             self.norm.call(
                 &[written.clone(), weights.norm.clone()],
-                &[(&[1, 1, stream_for], MlxDType::BF16)],
-                [self.groups * 512, 1, 1],
+                &[(&[1, m, stream_for], MlxDType::BF16)],
+                [self.groups * 512, m, 1],
                 [512, 1, 1],
                 &[("T", TemplateArg::DType(MlxDType::BF16))],
             )?
         };
         let normed = normed.into_iter().next().unwrap();
-
-        let inject_bound = weights.inject.unwrap_or(weights.down);
-        let rows = self.down_rows + if weights.inject.is_some() { self.groups } else { 0 };
-        let down_tgs = rows / 4; // TM = 4; down_rows == 256, groups == 4.
-        // SAFETY: `hyper_down_act.metal` dispatches `down_tgs` threadgroups of
-        // 256 threads (BN=8, SN=32, TN=4, TM=4). Threadgroups 0..64 read `down`
-        // rows 0..256 and write `a[0..256]`; when `inject` is present,
-        // threadgroup 64 reads `inject` rows 0..4 and writes `gate[0..4]`.
-        // When `inject` is absent, `rows == 256` so `inject_bound` is never
-        // dereferenced. Guards above enforce all shapes/dtypes.
-        let mut out = unsafe {
-            self.down_act.call(
-                &[normed.clone(), weights.down.clone(), inject_bound.clone()],
-                &[
-                    (&[1, 1, self.down_rows], MlxDType::BF16),
-                    (&[1, 1, self.groups], MlxDType::BF16),
-                ],
-                [down_tgs * 256, 1, 1],
-                [256, 1, 1],
-                &[
-                    ("T", TemplateArg::DType(MlxDType::BF16)),
-                    ("GROUPS", TemplateArg::Int(self.groups as i32)),
-                    ("DOWN_ROWS", TemplateArg::Int(self.down_rows as i32)),
-                    ("OUT_N", TemplateArg::Int(rows as i32)),
-                ],
-            )?
-        };
-        let gate = out.pop().unwrap();
-        let a = out.pop().unwrap();
-
-        let up_tgs = self.width / (8 * 2); // BM = 8, TM = 2 -> 16 cols/TG, 128 TGs.
-        // SAFETY: `hyper_up_mix.metal` dispatches `up_tgs` threadgroups of 256
-        // threads (BM=8 simdgroups, TM=2 cols/simdgroup), cooperatively staging
-        // `a[0..256]` into threadgroup memory, reading `up` `[8192, 256]` and
-        // `normed` `[8192]` inside bounds, and writing `mixed[0..2048]`. Guards
-        // above enforce all shapes/dtypes.
-        let mixed = unsafe {
-            self.up_mix.call(
-                &[a, weights.up.clone(), normed],
-                &[(&[1, 1, self.width], MlxDType::BF16)],
-                [up_tgs * 256, 1, 1],
-                [256, 1, 1],
-                &[
-                    ("T", TemplateArg::DType(MlxDType::BF16)),
-                    ("GROUPS", TemplateArg::Int(self.groups as i32)),
-                    ("WIDTH", TemplateArg::Int(self.width as i32)),
-                    ("LOWRANK", TemplateArg::Int(self.down_rows as i32)),
-                ],
-            )?
-        };
-        Ok((mixed.into_iter().next().unwrap(), weights.inject.map(|_| gate)))
+        self.call_body_bf16(&normed, m, weights)
     }
 
     /// Fused deferred residual write + hyper-connection read:
     /// `(hidden, branch, gate) -> (written, mixed, injection)`.
     ///
-    /// Eliminates the separate `hyper_write` dispatch and its `[1, 4, 2048]`
+    /// Eliminates the separate `hyper_write` dispatch and its `[1, M, 4, 2048]`
     /// round-trip by folding `written = hidden + branch * gate` into the
-    /// grouped RMSNorm launch with exact BF16 rounding.
+    /// grouped RMSNorm launch with exact BF16 rounding (for `M in 1..=16`).
     pub fn call_write(
         &self,
         hidden: &Array,
@@ -326,11 +274,12 @@ impl FusedHyperRead {
         weights: &HyperReadWeights<'_>,
     ) -> Result<(Array, Array, Option<Array>)> {
         let stream_for = self.groups * self.width;
-        if hidden.shape() != [1, 1, stream_for]
+        let shape = hidden.shape();
+        if shape.len() != 3 || shape[0] != 1 || shape[1] == 0 || shape[1] > 16 || shape[2] != stream_for
             || hidden.dtype() != MlxDType::BF16
-            || branch.shape() != [1, 1, self.width]
+            || branch.shape() != [1, shape[1], self.width]
             || branch.dtype() != MlxDType::BF16
-            || gate_in.shape() != [1, 1, self.groups]
+            || gate_in.shape() != [1, shape[1], self.groups]
             || gate_in.dtype() != MlxDType::BF16
             || weights.norm.shape() != [stream_for]
             || weights.norm.dtype() != MlxDType::F32
@@ -346,12 +295,8 @@ impl FusedHyperRead {
                 "hyper write+read inputs or weights do not match kernel geometry/dtypes",
             ));
         }
+        let m = shape[1];
 
-        // SAFETY: `hyper_norm_write.metal` dispatches `groups` threadgroups of
-        // 512 threads, reading `N_READS = 4` elements per thread from `x`
-        // (`[8192]`), `branch` (`[2048]`), `gate` (`[4]`), and `scale` (`[8192]`),
-        // and writing `written` and `normed` (`[8192]` each). Guards above enforce
-        // all shapes/dtypes.
         let mut nw = unsafe {
             self.norm_write.call(
                 &[
@@ -361,10 +306,10 @@ impl FusedHyperRead {
                     weights.norm.clone(),
                 ],
                 &[
-                    (&[1, 1, stream_for], MlxDType::BF16),
-                    (&[1, 1, stream_for], MlxDType::BF16),
+                    (&[1, m, stream_for], MlxDType::BF16),
+                    (&[1, m, stream_for], MlxDType::BF16),
                 ],
-                [self.groups * 512, 1, 1],
+                [self.groups * 512, m, 1],
                 [512, 1, 1],
                 &[("T", TemplateArg::DType(MlxDType::BF16))],
             )?
@@ -372,33 +317,37 @@ impl FusedHyperRead {
         let normed = nw.pop().unwrap();
         let written = nw.pop().unwrap();
 
-        let (mixed, inj) = self.call_body_bf16(&normed, weights)?;
+        let (mixed, inj) = self.call_body_bf16(&normed, m, weights)?;
         Ok((written, mixed, inj))
     }
 
     fn call_body_bf16(
         &self,
         normed: &Array,
+        m: usize,
         weights: &HyperReadWeights<'_>,
     ) -> Result<(Array, Option<Array>)> {
+        let m_tile = m.min(4);
+        let y_tiles = m.div_ceil(m_tile);
         let inject_bound = weights.inject.unwrap_or(weights.down);
         let rows = self.down_rows + if weights.inject.is_some() { self.groups } else { 0 };
         let down_tgs = rows / 4;
-        // SAFETY: same bounds as `call`.
         let mut out = unsafe {
             self.down_act.call(
                 &[normed.clone(), weights.down.clone(), inject_bound.clone()],
                 &[
-                    (&[1, 1, self.down_rows], MlxDType::BF16),
-                    (&[1, 1, self.groups], MlxDType::BF16),
+                    (&[1, m, self.down_rows], MlxDType::BF16),
+                    (&[1, m, self.groups], MlxDType::BF16),
                 ],
-                [down_tgs * 256, 1, 1],
+                [down_tgs * 256, y_tiles, 1],
                 [256, 1, 1],
                 &[
                     ("T", TemplateArg::DType(MlxDType::BF16)),
                     ("GROUPS", TemplateArg::Int(self.groups as i32)),
                     ("DOWN_ROWS", TemplateArg::Int(self.down_rows as i32)),
                     ("OUT_N", TemplateArg::Int(rows as i32)),
+                    ("M_TOTAL", TemplateArg::Int(m as i32)),
+                    ("M_TILE", TemplateArg::Int(m_tile as i32)),
                 ],
             )?
         };
@@ -406,18 +355,19 @@ impl FusedHyperRead {
         let a = out.pop().unwrap();
 
         let up_tgs = self.width / (8 * 2);
-        // SAFETY: same bounds as `call`.
         let mixed = unsafe {
             self.up_mix.call(
                 &[a, weights.up.clone(), normed.clone()],
-                &[(&[1, 1, self.width], MlxDType::BF16)],
-                [up_tgs * 256, 1, 1],
+                &[(&[1, m, self.width], MlxDType::BF16)],
+                [up_tgs * 256, y_tiles, 1],
                 [256, 1, 1],
                 &[
                     ("T", TemplateArg::DType(MlxDType::BF16)),
                     ("GROUPS", TemplateArg::Int(self.groups as i32)),
                     ("WIDTH", TemplateArg::Int(self.width as i32)),
                     ("LOWRANK", TemplateArg::Int(self.down_rows as i32)),
+                    ("M_TOTAL", TemplateArg::Int(m as i32)),
+                    ("M_TILE", TemplateArg::Int(m_tile as i32)),
                 ],
             )?
         };

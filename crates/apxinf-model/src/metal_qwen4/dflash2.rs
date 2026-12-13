@@ -1,13 +1,12 @@
 //! Native Metal/MLX DFlash2 speculative draft model for Qwen4-35B-A3B.
 //!
-//! Architecture & wiring locked by `devlocal/metal-qwen4/dflash2/DECISION.md`
-//! (SGLang `c19e9c7d` semantics):
 //! - Target conditioning taps from shifted layers `[20, 24, 28, 32, 36]` (`val + 1`).
 //! - Intra-block causal attention mask (`is_causal = true`) + sliding window 2048.
 //! - Shared `embed_tokens` and `lm_head` borrowed from the target `Qwen4Model`.
 //! - `CandidateSelector` top-16 greedy path walk executed on GPU in the same graph.
 
 use super::model::Qwen4Model;
+use super::weights::QuantizedLinear;
 use apxinf_core::{Error, Result};
 use apxinf_mlx::{load_safetensors, Array, MlxDType, Stream};
 use serde::Deserialize;
@@ -48,7 +47,7 @@ impl DFlash2Config {
             .map_err(|e| Error::Other(format!("cannot read DFlash2 config.json: {e}")))?;
         let cfg: Self = serde_json::from_str(&raw)
             .map_err(|e| Error::Other(format!("invalid DFlash2 config.json: {e}")))?;
-        if cfg.hidden_size % cfg.dflash_config.conv_group_size != 0 {
+        if cfg.dflash_config.conv_group_size == 0 || cfg.hidden_size % cfg.dflash_config.conv_group_size != 0 {
             return Err(Error::Other(
                 "DFlash2 hidden_size must be divisible by conv_group_size".into(),
             ));
@@ -85,9 +84,25 @@ struct DraftLayerWeights {
     mlp_conv_proj_t: Array,
     mlp_conv_base_in: Array,
     mlp_conv_base_out: Array,
-    gate_proj_t: Array,
-    up_proj_t: Array,
-    down_proj_t: Array,
+    mlp: DraftMlp,
+}
+
+enum DraftMlp {
+    Bf16([Array; 3]),
+    W4([QuantizedLinear; 3]),
+}
+
+impl DraftMlp {
+    fn forward(&self, input: &Array) -> Result<Array> {
+        match self {
+            Self::Bf16([gate, up, down]) => {
+                silu(&input.matmul(gate)?)?.mul(&input.matmul(up)?)?.matmul(down)
+            }
+            Self::W4([gate, up, down]) => {
+                down.call(&silu(&gate.call(input)?)?.mul(&up.call(input)?)?)
+            }
+        }
+    }
 }
 
 /// Verification strategy for DFlash2 speculative decoding.
@@ -124,6 +139,7 @@ pub struct DFlash2StepMetrics {
 }
 
 pub struct DFlash2Draft {
+    fast_selector: Option<std::rc::Rc<apxinf_mlx::DFlashKernels>>,
     stream: Stream,
     config: DFlash2Config,
     fc_t: Array,
@@ -197,7 +213,25 @@ fn grouped_dynamic_conv(
 
 impl DFlash2Draft {
     pub fn load(stream: Stream, draft_dir: &Path) -> Result<Self> {
+        Self::load_inner(stream, draft_dir, None)
+    }
+
+    pub fn load_w4(stream: Stream, draft_dir: &Path) -> Result<Self> {
+        let selector = apxinf_mlx::DFlashKernels::new(&stream)?;
+        Self::load_inner(stream, draft_dir, Some(selector))
+    }
+
+    fn load_inner(
+        stream: Stream,
+        draft_dir: &Path,
+        fast_selector: Option<std::rc::Rc<apxinf_mlx::DFlashKernels>>,
+    ) -> Result<Self> {
         let config = DFlash2Config::from_dir(draft_dir)?;
+        if fast_selector.is_some()
+            && (config.dflash_config.selector_top_k != 16 || config.dflash_config.selector_rank != 256)
+        {
+            return Err(Error::Other("W4 draft requires a top-16, rank-256 selector".into()));
+        }
         let st_path = draft_dir.join("model.safetensors");
         let mut raw = load_safetensors(&stream, &[st_path], |_| true)?;
         let taps = config.dflash_config.conv_kernel_size;
@@ -262,15 +296,21 @@ impl DFlash2Draft {
             let (mlp_conv_base_in, mlp_conv_base_out) =
                 split_base_kernel(&mlp_base, taps, num_groups, group_size)?;
 
-            let gate_proj_t = take_w(&mut raw, &format!("{lp}.mlp.gate_proj.weight"))?
-                .transpose(&[1, 0])?
-                .contiguous()?;
-            let up_proj_t = take_w(&mut raw, &format!("{lp}.mlp.up_proj.weight"))?
-                .transpose(&[1, 0])?
-                .contiguous()?;
-            let down_proj_t = take_w(&mut raw, &format!("{lp}.mlp.down_proj.weight"))?
-                .transpose(&[1, 0])?
-                .contiguous()?;
+            let gate = take_w(&mut raw, &format!("{lp}.mlp.gate_proj.weight"))?;
+            let up = take_w(&mut raw, &format!("{lp}.mlp.up_proj.weight"))?;
+            let down = take_w(&mut raw, &format!("{lp}.mlp.down_proj.weight"))?;
+            let mlp = if fast_selector.is_some() {
+                let pack = |weight: &Array| QuantizedLinear::from_bf16(&stream, weight, 64, 4);
+                DraftMlp::W4([pack(&gate)?, pack(&up)?, pack(&down)?])
+            } else {
+                let weights = [
+                    gate.transpose(&[1, 0])?.contiguous()?,
+                    up.transpose(&[1, 0])?.contiguous()?,
+                    down.transpose(&[1, 0])?.contiguous()?,
+                ];
+                to_eval.extend(weights.iter().cloned());
+                DraftMlp::Bf16(weights)
+            };
 
             to_eval.extend([
                 attn_conv_proj_t.clone(),
@@ -283,9 +323,6 @@ impl DFlash2Draft {
                 mlp_conv_proj_t.clone(),
                 mlp_conv_base_in.clone(),
                 mlp_conv_base_out.clone(),
-                gate_proj_t.clone(),
-                up_proj_t.clone(),
-                down_proj_t.clone(),
             ]);
 
             layers.push(DraftLayerWeights {
@@ -303,15 +340,14 @@ impl DFlash2Draft {
                 mlp_conv_proj_t,
                 mlp_conv_base_in,
                 mlp_conv_base_out,
-                gate_proj_t,
-                up_proj_t,
-                down_proj_t,
+                mlp,
             });
         }
 
         stream.eval(&to_eval)?;
         let kv_cache = vec![None; config.num_hidden_layers];
         Ok(Self {
+            fast_selector,
             stream,
             config,
             fc_t,
@@ -380,7 +416,11 @@ impl DFlash2Draft {
             to_eval.push(v_all.clone());
             self.kv_cache[i] = Some((k_all, v_all));
         }
-        self.stream.eval(&to_eval)?;
+        if self.fast_selector.is_some() && n <= 4 {
+            self.stream.async_eval(&to_eval)?;
+        } else {
+            self.stream.eval(&to_eval)?;
+        }
         Ok(())
     }
 
@@ -451,9 +491,9 @@ impl DFlash2Draft {
             Some(Array::from_bytes(
                 &self.stream,
                 &[1, 1, block_size, total_k],
-                MlxDType::Bool,
+                MlxDType::U8,
                 &bytes,
-            )?)
+            )?.cast(MlxDType::Bool)?)
         };
 
         let offset = Array::from_i32(&self.stream, &[], &[block_pos as i32])?;
@@ -539,9 +579,7 @@ impl DFlash2Draft {
                 num_groups,
                 group_size,
             )?;
-            let gate = x_mlp.matmul(&layer.gate_proj_t)?;
-            let up = x_mlp.matmul(&layer.up_proj_t)?;
-            let mlp_out = silu(&gate)?.mul(&up)?.matmul(&layer.down_proj_t)?;
+            let mlp_out = layer.mlp.forward(&x_mlp)?;
             let mlp_out = grouped_dynamic_conv(
                 &self.stream,
                 &mlp_out,
@@ -572,6 +610,14 @@ impl DFlash2Draft {
         let top_k = self.config.dflash_config.selector_top_k;
         let rank = self.config.dflash_config.selector_rank;
         let n_pred = block_size - 1;
+
+        if let Some(selector) = &self.fast_selector {
+            let projection = pred_h.matmul(&self.selector_hidden_proj_t)?.squeeze(&[0])?;
+            let selected = selector.select(&logits, &projection, &self.pred_codebook, &self.succ_codebook, anchor_id)?;
+            self.stream.eval(std::slice::from_ref(&selected))?;
+            return Ok(selected.to_bytes_ready()?.chunks_exact(4)
+                .map(|word| u32::from_ne_bytes(word.try_into().unwrap())).collect());
+        }
 
         let logits_f32 = logits.cast(MlxDType::F32)?;
         let part = logits_f32

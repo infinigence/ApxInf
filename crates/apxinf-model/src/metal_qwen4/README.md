@@ -14,6 +14,32 @@ Measured on Apple M5 Ultra (macOS unified memory, zero swap across all supported
 
 > **Why does `metal_qwen4` need ~42 GB even in 4-bit?** The checkpoint includes a **20.48 GB** host-resident Per-Layer Embedding (PLE) table (`[248320, 48, 256]` BF16) plus active device weights (`~38.3 GB` lossless, `~19.9 GB` in `q4_moe_q8_dense`, `~18.5 GB` in `q4_ultra`). Peak memory is therefore ~42 GB minimum; 32–36 GB Macs will page.
 
+## DFlash2 diagnostic (opt-in)
+
+Normal generation uses no draft. `DFlash2Draft::generate_greedy` verifies one
+position at a time. The `compare-b4` example instead measures experimental
+four-row verification against greedy output from the same loaded target.
+It compares the original BF16 draft with `DFlash2Draft::load_w4`, which packs
+the draft MLP at four bits per weight (groups of 64), uses a fused top-16
+selector and asynchronously submits small context updates. The target's
+precision is independent of the draft.
+
+```sh
+mkdir -p devlocal/qwen4-verify
+QWEN4_DENSE_QUANT=q4_ultra cargo run --release -p apxinf-model --features mlx \
+  --example qwen4_dflash2_probe -- compare-b4 "$MODEL" "$DRAFT" "$PROMPTS" \
+  e1k,e4k 128 6 devlocal/qwen4-verify/compare.json
+```
+
+Set `MODEL` and `DRAFT` to the target and DFlash2 checkpoint directories.
+`PROMPTS` is a JSON object keyed by window, each containing `prompt_ids`.
+Set `MLX_ROOT` and `DYLD_LIBRARY_PATH` as in the build instructions below.
+The example writes token IDs and decode timings, alternates arm order after
+warmup, and exits nonzero on any mismatch. Exclude iteration zero from timing.
+For Q4, agreement with the same preset does not imply lossless parity.
+The four-row path evaluates sparse attention one position at a time when the
+index budget is exceeded. Larger diagnostic sweeps are not qualified for serving.
+
 ## Recommended Commands by Hardware Tier
 
 Build once:

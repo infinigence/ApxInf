@@ -28,6 +28,7 @@ fn usage() -> ! {
          qwen4_dflash2_probe golden-check <model_dir> <draft_dir> <golden_dir>\n  \
          qwen4_dflash2_probe dflash2-bench <model_dir> <draft_dir> <prompt_ids.json> <window> <max_new> <rounds> <out_json>\n  \
          qwen4_dflash2_probe verify-diag <model_dir> <prompt_ids.json> <window> <out_json>\n  \
+         qwen4_dflash2_probe compare-b4 <model_dir> <draft_dir> <prompt_ids.json> <windows_csv> <max_new> <rounds> <out_json>\n  \
          qwen4_dflash2_probe dflash2-sweep <model_dir> <draft_dir> <prompt_ids.json> <window> <max_new> <rounds> <out_dir>"
     );
     std::process::exit(2);
@@ -1210,7 +1211,7 @@ fn run_dflash2_arm(
         "lane": quant_mode,
         "draft": "DFlash2",
         "verify_mode": mode_str,
-        "qualified": all_rounds_exact,
+        "qualified": all_rounds_exact && check_len == max_new && matches!(verify_mode, DFlash2VerifyMode::PerPositionExact),
         "block_size": block_size,
         "proposals_per_step": block_size - 1,
         "tap_layers": draft.config().shifted_tap_layers(),
@@ -1519,6 +1520,87 @@ fn cmd_dflash2_sweep(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
+fn cmd_compare_b4(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let [model, draft, prompts, windows, length, count, output] = args else {
+        usage();
+    };
+    let max_new = length.parse::<usize>()?;
+    let rounds = count.parse::<usize>()?;
+    if max_new < 2 || rounds == 0 || windows.split(',').any(str::is_empty) {
+        return Err("compare-b4 requires windows, max_new >= 2 and rounds >= 1".into());
+    }
+    let frozen: Value = serde_json::from_slice(&std::fs::read(prompts)?)?;
+    let stream = Stream::metal(0)?;
+    let model = Path::new(model);
+    let config = Config::from_json(&std::fs::read_to_string(model.join("config.json"))?)?;
+    let mut target = Qwen4Model::load(stream.clone(), model, config)?;
+    let mut original = DFlash2Draft::load(stream.clone(), Path::new(draft))?;
+    let mut optimized = DFlash2Draft::load_w4(stream, Path::new(draft))?;
+    let mut records = Vec::new();
+    let mut exact = true;
+    for window in windows.split(',') {
+        let input: Vec<u32> = serde_json::from_value(frozen[window]["prompt_ids"].clone())?;
+        let mut reference = Vec::new();
+        for iteration in 0..=rounds {
+            let mut arms = ["no_draft", "bf16", "w4"];
+            if iteration > 0 && iteration % 2 == 0 {
+                arms.reverse();
+            }
+            for arm in arms {
+                target.reset();
+                original.reset();
+                optimized.reset();
+                apxinf_mlx::clear_cache()?;
+                let (tokens, decode_ms, details) = if arm == "no_draft" {
+                    let mut generated = Vec::with_capacity(max_new);
+                    generated.push(target.step(&input)?);
+                    let started = Instant::now();
+                    for _ in 1..max_new {
+                        generated.push(target.step(&[*generated.last().unwrap()])?);
+                    }
+                    (generated, started.elapsed().as_secs_f64() * 1000., Value::Null)
+                } else {
+                    let proposal = if arm == "w4" { &mut optimized } else { &mut original };
+                    let run = proposal.generate_greedy_with_options(
+                        &mut target, &input, max_new, 4, DFlash2VerifyMode::BatchedDiagnostic,
+                    )?;
+                    let timings = serde_json::json!({
+                        "steps": run.steps, "accepted": run.accepted_proposals,
+                        "draft_ms": run.draft_ms, "draft_ctx_ms": run.draft_ctx_ms,
+                        "verify_ms": run.verify_ms, "rollback_ms": run.rollback_ms,
+                    });
+                    (run.generated_tokens, run.decode_wall_ms, timings)
+                };
+                if tokens.len() != max_new {
+                    return Err(format!("{arm} produced {} of {max_new} tokens", tokens.len()).into());
+                }
+                if iteration == 0 && arm == "no_draft" {
+                    reference = tokens.clone();
+                }
+                let (matched, first_diff, _) = diff_summary(&tokens, &reference);
+                exact &= matched == max_new;
+                let tps = (max_new - 1) as f64 * 1000. / decode_ms;
+                eprintln!("{window} {iteration} {arm}: {matched}/{max_new}, first={first_diff:?}, {tps:.2} tok/s");
+                records.push(serde_json::json!({
+                    "window": window, "iteration": iteration, "warmup": iteration == 0,
+                    "arm": arm, "matches": matched, "first_diff": first_diff, "tokens": tokens,
+                    "decode_ms": decode_ms, "tok_per_s": tps, "details": details,
+                }));
+            }
+        }
+    }
+    let report = serde_json::json!({
+        "lane": std::env::var("QWEN4_DENSE_QUANT").unwrap_or_else(|_| "lossless".into()),
+        "block_size": 4, "max_new": max_new, "rounds": rounds,
+        "all_rounds_exact": exact, "records": records,
+    });
+    std::fs::write(output, serde_json::to_vec_pretty(&report)?)?;
+    if !exact {
+        return Err("compare-b4: output differs from same-preset greedy decoding".into());
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
@@ -1530,6 +1612,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "golden-check" => cmd_golden_check(&args[1..]),
         "dflash2-bench" => cmd_dflash2_bench(&args[1..]),
         "verify-diag" => cmd_verify_diag(&args[1..]),
+        "compare-b4" => cmd_compare_b4(&args[1..]),
         "dflash2-sweep" => cmd_dflash2_sweep(&args[1..]),
         _ => usage(),
     }

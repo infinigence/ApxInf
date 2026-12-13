@@ -638,9 +638,47 @@ impl HyperRead {
         })
     }
 
+    fn verify(&self, hidden: &Array, pending: Option<(&Array, &Array)>) -> Result<(Array, Array, Option<Array>)> {
+        let rows = hidden.shape()[1];
+        if !(2..=4).contains(&rows) || matches!(self.weights.proj, HcProjWeights::Bf16 { .. }) {
+            if let Some((branch, gate)) = pending {
+                return self.write_and_read(hidden, branch, gate);
+            }
+            let (mixed, gate) = self.read(hidden)?;
+            return Ok((hidden.clone(), mixed, gate));
+        }
+        let mut written = Vec::with_capacity(rows);
+        let mut mixed = Vec::with_capacity(rows);
+        let mut gates = Vec::with_capacity(rows);
+        for row in 0..rows {
+            let input = hidden.slice_axis(1, row, row + 1)?.contiguous()?;
+            let (stream, value, injection) = if let Some((branch, gate)) = pending {
+                self.write_and_read(
+                    &input,
+                    &branch.slice_axis(1, row, row + 1)?.contiguous()?,
+                    &gate.slice_axis(1, row, row + 1)?.contiguous()?,
+                )?
+            } else {
+                let (value, injection) = self.read(&input)?;
+                (input, value, injection)
+            };
+            written.push(stream);
+            mixed.push(value);
+            gates.extend(injection);
+        }
+        let injection = if gates.is_empty() { None } else { Some(concat_rows(&gates)?) };
+        Ok((concat_rows(&written)?, concat_rows(&mixed)?, injection))
+    }
+
     /// `written -> (mixed, injection)`. The gate is absent on the final mixer.
     fn read(&self, written: &Array) -> Result<(Array, Option<Array>)> {
-        if written.shape().get(1).copied() != Some(1) || written.dtype() != MlxDType::BF16 {
+        let rows = written.shape().get(1).copied().unwrap_or(0);
+        let max_fused = if matches!(self.weights.proj, HcProjWeights::Bf16 { .. }) {
+            8
+        } else {
+            1
+        };
+        if rows == 0 || rows > max_fused || written.dtype() != MlxDType::BF16 {
             let normed = hyper_norm(written, &self.weights.norm, self.groups, self.width, self.eps)?;
             return hyper_mix(&self.weights, &normed, self.groups, self.width);
         }
@@ -659,15 +697,21 @@ impl HyperRead {
     /// `(hidden, branch, gate) -> (written, mixed, injection)`.
     ///
     /// Fuses the deferred residual write into the grouped RMSNorm kernel on
-    /// single-token BF16 decode steps and falls back to eager MLX ops for
-    /// multi-token prefill shapes.
+    /// single-token and multi-row (`1..=8`) BF16 decode/verify steps.
     fn write_and_read(
         &self,
         hidden: &Array,
         branch: &Array,
         gate: &Array,
     ) -> Result<(Array, Array, Option<Array>)> {
-        if hidden.shape().get(1).copied() != Some(1)
+        let rows = hidden.shape().get(1).copied().unwrap_or(0);
+        let max_fused = if matches!(self.weights.proj, HcProjWeights::Bf16 { .. }) {
+            8
+        } else {
+            1
+        };
+        if rows == 0
+            || rows > max_fused
             || hidden.dtype() != MlxDType::BF16
             || branch.dtype() != MlxDType::BF16
             || gate.dtype() != MlxDType::BF16
@@ -693,6 +737,21 @@ impl HyperRead {
             .ok_or_else(|| Error::Other("hyper write+read produced no written stream".into()))?;
         Ok((written, mixed, injection))
     }
+}
+
+fn concat_rows(rows: &[Array]) -> Result<Array> {
+    Ok(Array::concat(&rows.iter().collect::<Vec<_>>(), 1)?)
+}
+
+fn verify_projection(input: &Array, apply: impl Fn(&Array) -> Result<Array>) -> Result<Array> {
+    let rows = input.shape()[1];
+    if !(2..=4).contains(&rows) {
+        return apply(input);
+    }
+    let values = (0..rows)
+        .map(|row| apply(&input.slice_axis(1, row, row + 1)?.contiguous()?))
+        .collect::<Result<Vec<_>>>()?;
+    concat_rows(&values)
 }
 
 /// The compiled reads of one decoder layer's two sites.
@@ -778,57 +837,89 @@ impl ExpertRead {
             if a.len() != 1 {
                 return Err(Error::Other("expert read takes one stream".into()));
             }
-            if can_fuse_bf16 && a[0].dtype() == MlxDType::BF16 && a[0].shape() == [1, 1, k] {
+            if can_fuse_bf16
+                && a[0].dtype() == MlxDType::BF16
+                && a[0].shape().len() == 3
+                && a[0].shape()[0] == 1
+                && a[0].shape()[2] == k
+            {
+                let m = a[0].shape()[1];
                 if let (
                     ExpertInputProj::Bf16 { proj_all, .. },
                     DenseLinear::Bf16(shared_down),
                 ) = (&captured.input, &captured.shared_down)
                 {
-                    let proj = proj_all.call(&a[0])?;
-                    let logits = proj.slice_axis(2, 0, ne)?;
-                    let gate_in = proj.slice_axis(2, ne + 2 * ks, ne + 2 * ks + 1)?;
-                    let (x_act, indices, scores) = if fuse_router {
-                        if routed_q4 {
-                            fused.router_gather_gate_up_swiglu_q4(
-                                &a[0], &gate_wv, &gate_sv, &up_wv, &up_sv, &logits, k, ni, top_k,
-                                8, 2,
-                            )?
+                    if m == 1 {
+                        let proj = proj_all.call(&a[0])?;
+                        let logits = proj.slice_axis(2, 0, ne)?;
+                        let gate_in = proj.slice_axis(2, ne + 2 * ks, ne + 2 * ks + 1)?;
+                        let (x_act, indices, scores) = if fuse_router {
+                            if routed_q4 {
+                                fused.router_gather_gate_up_swiglu_q4(
+                                    &a[0], &gate_wv, &gate_sv, &up_wv, &up_sv, &logits, k, ni,
+                                    top_k, 8, 2,
+                                )?
+                            } else {
+                                fused.router_gather_gate_up_swiglu(
+                                    &a[0], &gate_wv, &gate_sv, &up_wv, &up_sv, &logits, k, ni,
+                                    top_k, 8, 2,
+                                )?
+                            }
                         } else {
-                            fused.router_gather_gate_up_swiglu(
-                                &a[0], &gate_wv, &gate_sv, &up_wv, &up_sv, &logits, k, ni, top_k,
-                                8, 2,
-                            )?
-                        }
-                    } else {
-                        let (indices, scores) = fused.router_softmax_topk(&logits, top_k)?;
-                        let x_act = fused.gather_gate_up_swiglu(
+                            let (indices, scores) = fused.router_softmax_topk(&logits, top_k)?;
+                            let x_act = fused.gather_gate_up_swiglu(
+                                &a[0],
+                                &gate_wv,
+                                &gate_sv,
+                                &up_wv,
+                                &up_sv,
+                                &indices,
+                                k,
+                                ni,
+                            )?;
+                            (x_act, indices, scores)
+                        };
+                        let out = fused.down_shared_combine(
+                            &x_act,
+                            &down_wv,
+                            &down_sv,
+                            &indices,
+                            &scores,
+                            &proj,
+                            &gate_in,
+                            &shared_down.weight,
+                            ni,
+                            ks,
+                            k,
+                            ne,
+                            ne + ks,
+                        )?;
+                        return Ok(vec![out]);
+                    } else if (2..=8).contains(&m) && !routed_q4 && ne == 256 && top_k == 8 {
+                        let proj = proj_all.call(&a[0])?;
+                        let logits = proj.slice_axis(2, 0, ne)?;
+                        let out = fused.slot_m4_moe_bf16(
                             &a[0],
+                            &logits,
+                            &proj,
                             &gate_wv,
                             &gate_sv,
                             &up_wv,
                             &up_sv,
-                            &indices,
+                            &down_wv,
+                            &down_sv,
+                            &shared_down.weight,
                             k,
                             ni,
+                            ks,
+                            ne,
+                            top_k,
+                            ne,
+                            ne + ks,
+                            ne + 2 * ks,
                         )?;
-                        (x_act, indices, scores)
-                    };
-                    let out = fused.down_shared_combine(
-                        &x_act,
-                        &down_wv,
-                        &down_sv,
-                        &indices,
-                        &scores,
-                        &proj,
-                        &gate_in,
-                        &shared_down.weight,
-                        ni,
-                        ks,
-                        k,
-                        ne,
-                        ne + ks,
-                    )?;
-                    return Ok(vec![out]);
+                        return Ok(vec![out]);
+                    }
                 }
             }
             if can_fuse_w8 && a[0].dtype() == MlxDType::BF16 && a[0].shape() == [1, 1, k] {
@@ -940,7 +1031,8 @@ impl ExpertRead {
     }
 
     fn read(&self, x: &Array) -> Result<Array> {
-        if x.shape().get(1).copied() != Some(1) {
+        let shape = x.shape();
+        if shape.len() != 3 || shape[0] != 1 || !(1..=8).contains(&shape[1]) {
             return expert_block(&self.block, x, self.top_k, self.normalize);
         }
         let mut out = self.call.call(std::slice::from_ref(x))?;
@@ -958,6 +1050,7 @@ impl ExpertRead {
 /// runs eagerly so one-off prompt shapes pay no trace compilation cost.
 struct GatedSeam {
     decode: Compiled,
+    verify_rows: Option<Compiled>,
     weights: Rc<GatedDelta>,
     recurrence: Rc<GatedDeltaRecurrence>,
     recurrence_prefill: Rc<GatedDeltaRecurrence>,
@@ -1077,6 +1170,70 @@ impl GatedSeam {
         config: Config,
     ) -> Result<Self> {
         let weights = Rc::new(weights.clone());
+        let verify_rows = if let Some(fused) = fused_gdn.clone() {
+            let w_v = Rc::clone(&weights);
+            let hk = config.text.linear_num_key_heads;
+            let hv = config.text.linear_num_value_heads;
+            let conv_dim = config.conv_dim();
+            let value_dim = config.value_dim();
+            let can_fuse_rows = match &weights.input {
+                GdnInputProj::Bf16 { qkv_z, .. } => {
+                    qkv_z.weight.shape()[0] == conv_dim + value_dim
+                }
+                GdnInputProj::QuantCat {
+                    conv_dim: c_dim,
+                    value_dim: v_dim,
+                    num_v_heads: nvh,
+                    ..
+                } => *c_dim == conv_dim && *v_dim == value_dim && *nvh == hv,
+            };
+            if can_fuse_rows {
+                Some(Compiled::new(stream, 5, move |a| {
+                    let (qkv_z_out, b_in, a_in) = match &w_v.input {
+                        GdnInputProj::Bf16 {
+                            qkv_z,
+                            b,
+                            a: a_w,
+                            ..
+                        } => (
+                            verify_projection(&a[0], |input| qkv_z.call(input))?,
+                            verify_projection(&a[0], |input| b.call(input))?,
+                            verify_projection(&a[0], |input| a_w.call(input))?,
+                        ),
+                        GdnInputProj::QuantCat { qkv_zba, .. } => {
+                            let all = verify_projection(&a[0], |input| qkv_zba.call(input))?;
+                            let s2 = conv_dim + value_dim;
+                            let s3 = s2 + hv;
+                            (
+                                all.clone(),
+                                all.slice_axis(2, s2, s3)?,
+                                all.slice_axis(2, s3, s3 + hv)?,
+                            )
+                        }
+                    };
+                    let (next_conv, conv_input, next_recurrent, row_states, gated) = fused
+                        .call_rows(
+                            &qkv_z_out,
+                            &b_in,
+                            &a_in,
+                            &a[1],
+                            &w_v.conv.weight,
+                            &w_v.a_log,
+                            &w_v.dt_bias,
+                            &a[2],
+                            &w_v.norm,
+                            hk,
+                            hv,
+                        )?;
+                    let out = verify_projection(&gated, |input| w_v.out.call(input))?;
+                    Ok(vec![out, next_conv, next_recurrent, conv_input, row_states])
+                })?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let decode = gated_compiled(
             stream,
             Rc::clone(&weights),
@@ -1087,12 +1244,48 @@ impl GatedSeam {
         )?;
         Ok(Self {
             decode,
+            verify_rows,
             weights,
             recurrence,
             recurrence_prefill,
             depthwise,
             config,
         })
+    }
+
+    fn call_rows_with_states(
+        &self,
+        x: &Array,
+        conv: &Array,
+        recurrent: &Array,
+        row_states_kernel: &GatedDeltaRowStates,
+    ) -> Result<(Array, Array, Array, Array, Array)> {
+        let tokens = x.shape()[1];
+        if (1..=16).contains(&tokens)
+            && x.dtype() == MlxDType::BF16
+            && conv.dtype() == MlxDType::BF16
+            && recurrent.dtype() == MlxDType::F32
+        {
+            if let Some(vr) = &self.verify_rows {
+                let mut out = vr.call(&[x.clone(), conv.clone(), recurrent.clone()])?;
+                let row_states = out.pop().unwrap();
+                let conv_input = out.pop().unwrap();
+                let next_recurrent = out.pop().unwrap();
+                let next_conv = out.pop().unwrap();
+                let out_arr = out.pop().unwrap();
+                return Ok((out_arr, next_conv, next_recurrent, conv_input, row_states));
+            }
+        }
+        gated_delta_with_states(
+            &self.weights,
+            row_states_kernel,
+            &self.depthwise,
+            x,
+            tokens,
+            conv,
+            recurrent,
+            &self.config,
+        )
     }
 
     /// `(x, conv state, recurrent state) -> (out, next conv, next recurrent)`.
@@ -1810,8 +2003,14 @@ impl Qwen4Model {
             let (all_mixed, taps, capture) = self.forward_rows_with_state(token_ids)?;
             self.position += tokens;
             self.cached_tokens.extend_from_slice(token_ids);
-            let logits = self.weights.lm_head.call(&all_mixed)?;
-            let preds_arr = logits.argmax(-1)?.cast(MlxDType::U32)?;
+            let used_screen = tokens <= 16 && self.lm_head_screen.is_some();
+            let preds_arr = if let (true, Some(screen)) = (tokens <= 16, self.lm_head_screen.as_ref()) {
+                self.lm_head_certified_calls += 1;
+                screen.argmax_certified_rows(&all_mixed)?
+            } else {
+                let logits = self.weights.lm_head.call(&all_mixed)?;
+                logits.argmax(-1)?.cast(MlxDType::I32)?
+            };
             // Evaluate predictions, taps, and live state together in one submit.
             let mut to_eval = Vec::with_capacity(self.state.len() * 2 + 4);
             to_eval.push(preds_arr.clone());
@@ -1845,10 +2044,22 @@ impl Qwen4Model {
             }
             self.stream.eval(&to_eval)?;
             let bytes = preds_arr.to_bytes_ready()?;
-            let preds = bytes
+            let mut preds_i32 = bytes
                 .chunks_exact(4)
-                .map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+                .map(|b| i32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
                 .collect::<Vec<_>>();
+            if used_screen && preds_i32.iter().any(|&id| id < 0) {
+                self.lm_head_certified_fallbacks += 1;
+                let logits = self.weights.lm_head.call(&all_mixed)?;
+                let full = logits.argmax(-1)?.cast(MlxDType::I32)?;
+                self.stream.eval(std::slice::from_ref(&full))?;
+                let fb_bytes = full.to_bytes_ready()?;
+                preds_i32 = fb_bytes
+                    .chunks_exact(4)
+                    .map(|b| i32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+                    .collect();
+            }
+            let preds = preds_i32.into_iter().map(|id| id as u32).collect::<Vec<_>>();
             Ok((preds, taps, capture))
         })();
         match result {
@@ -1993,6 +2204,7 @@ impl Qwen4Model {
         let mut next_ple = None;
         let mut gdn_capture = Vec::new();
         let mut ple_capture = None;
+        let mut async_flush = Vec::with_capacity(16);
         let capture_taps = !self.tap_layers.is_empty();
         let mut step_taps: Vec<Array> = if capture_taps {
             Vec::with_capacity(self.tap_layers.len())
@@ -2011,26 +2223,34 @@ impl Qwen4Model {
                 if let Some((branch, gate)) = pending.take() {
                     hidden = hyper_write(&hidden, &branch, &gate, groups, width)?;
                 }
-                let (added, ple_next, conv_history, history_ids) =
-                    self.per_layer_embedding_with_history(
-                        ple,
-                        &hidden,
-                        token_ids,
-                        previous_ple.take(),
-                    )?;
+                let (added, ple_next, conv_history, history_ids) = match previous_ple.take() {
+                    Some(mut history) if (2..=4).contains(&tokens) => {
+                        let mut conv = vec![history.conv.clone()];
+                        let mut ids = history.history.clone();
+                        let mut outputs = Vec::with_capacity(tokens);
+                        for (row, &token) in token_ids.iter().enumerate() {
+                            let input = hidden.slice_axis(1, row, row + 1)?.contiguous()?;
+                            let (output, next) = self.per_layer_embedding(ple, &input, &[token], Some(history))?;
+                            let length = next.conv.shape()[1];
+                            conv.push(next.conv.slice_axis(1, length - 1, length)?);
+                            outputs.push(output);
+                            ids.push(token as i64);
+                            history = next;
+                        }
+                        (concat_rows(&outputs)?, history, concat_rows(&conv)?, ids)
+                    }
+                    history => self.per_layer_embedding_with_history(ple, &hidden, token_ids, history)?,
+                };
                 hidden = hidden.add(&added)?;
+                async_flush.push(ple_next.conv.clone());
                 next_ple = Some(ple_next);
                 ple_capture = Some((conv_history, history_ids));
             }
 
-            let (mixed, injection) = if let Some((branch, gate)) = pending.take() {
-                let (written, m, inj) =
-                    self.hc[index].attn.write_and_read(&hidden, &branch, &gate)?;
-                hidden = written;
-                (m, inj)
-            } else {
-                self.hc[index].attn.read(&hidden)?
-            };
+            let (written, mixed, injection) = self.hc[index].attn.verify(
+                &hidden, pending.as_ref().map(|(branch, gate)| (branch, gate)),
+            )?;
+            hidden = written;
             let injection = injection.ok_or_else(|| {
                 Error::Other("attention hyper-connection must produce an injection gate".into())
             })?;
@@ -2048,17 +2268,28 @@ impl Qwen4Model {
                         return Err(Error::Other("layer state does not match its mixer".into()));
                     };
                     let (out, next_conv, next_recurrent, conv_input, row_states) =
-                        gated_delta_with_states(
-                            gdn_w,
-                            row_states_kernel,
-                            &self.depthwise,
-                            &mixed,
-                            tokens,
-                            &conv,
-                            &recurrent,
-                            &self.config,
-                        )?;
+                        if let Some(seam) = &self.gated[index] {
+                            seam.call_rows_with_states(
+                                &mixed,
+                                &conv,
+                                &recurrent,
+                                row_states_kernel,
+                            )?
+                        } else {
+                            gated_delta_with_states(
+                                gdn_w,
+                                row_states_kernel,
+                                &self.depthwise,
+                                &mixed,
+                                tokens,
+                                &conv,
+                                &recurrent,
+                                &self.config,
+                            )?
+                        };
                     gdn_capture.push((index, conv_input, row_states));
+                    async_flush.push(next_conv.clone());
+                    async_flush.push(next_recurrent.clone());
                     (
                         out,
                         LayerState::GatedDelta {
@@ -2067,20 +2298,43 @@ impl Qwen4Model {
                         },
                     )
                 }
-                Mixer::SparseAttention(a) => {
-                    self.sparse_attention(a, &mixed, tokens, state, false)?
+                Mixer::SparseAttention(attention) => {
+                    let sparse = (start_position + tokens) / t.indexer_compress_ratio > self.config.block_topk();
+                    if sparse && (2..=4).contains(&tokens) {
+                        let mut current = state;
+                        let mut outputs = Vec::with_capacity(tokens);
+                        for row in 0..tokens {
+                            let input = mixed.slice_axis(1, row, row + 1)?.contiguous()?;
+                            let (output, next) = self.sparse_attention(attention, &input, 1, current, false, false)?;
+                            outputs.push(output);
+                            current = next;
+                        }
+                        (concat_rows(&outputs)?, current)
+                    } else {
+                        self.sparse_attention(attention, &mixed, tokens, state, false, true)?
+                    }
                 }
             };
             next_state.push(next_layer_state);
 
             let (written, mixed, injection) =
-                self.hc[index].mlp.write_and_read(&hidden, &branch, &injection)?;
+                self.hc[index].mlp.verify(&hidden, Some((&branch, &injection)))?;
             let injection = injection.ok_or_else(|| {
                 Error::Other("MLP hyper-connection must produce an injection gate".into())
             })?;
-            let branch = self.experts[index].read(&mixed)?;
+            let branch = verify_projection(&mixed, |input| self.experts[index].read(input))?;
             pending = Some((branch, injection));
             hidden = written;
+
+            if index < EAGER_DISPATCH_WARMUP || index % EAGER_DISPATCH_EVERY == 0 {
+                async_flush.push(hidden.clone());
+                if let Some((ref br, ref gt)) = pending {
+                    async_flush.push(br.clone());
+                    async_flush.push(gt.clone());
+                }
+                self.stream.async_eval(&async_flush)?;
+                async_flush.clear();
+            }
         }
 
         self.state = next_state;
@@ -2100,12 +2354,9 @@ impl Qwen4Model {
             None
         };
 
-        let (mixed, _) = if let Some((branch, gate)) = pending.take() {
-            let (_written, m, _) = self.mixer_hc.write_and_read(&hidden, &branch, &gate)?;
-            (m, None)
-        } else {
-            self.mixer_hc.read(&hidden)?
-        };
+        let (_, mixed, _) = self.mixer_hc.verify(
+            &hidden, pending.as_ref().map(|(branch, gate)| (branch, gate)),
+        )?;
 
         Ok((
             mixed,
@@ -3102,7 +3353,7 @@ impl Qwen4Model {
                     let flush_gathered = tokens >= 2048
                         && self.position + tokens > 16384
                         && (need_last || index + 1 < self.weights.layers.len());
-                    self.sparse_attention(a, &mixed, tokens, state, flush_gathered)?
+                    self.sparse_attention(a, &mixed, tokens, state, flush_gathered, false)?
                 }
             };
             next_state.push(next_layer_state);
@@ -3559,6 +3810,7 @@ impl Qwen4Model {
         tokens: usize,
         state: LayerState,
         flush_gathered: bool,
+        verifying: bool,
     ) -> Result<(Array, LayerState)> {
         let t = &self.config.text;
         let heads = t.num_attention_heads;
@@ -3605,7 +3857,7 @@ impl Qwen4Model {
                 ..
             } => *qr == q_rows && *kr == k_rows && *vr == v_rows && *ir == idx_rows,
         };
-        let fused_decode = tokens == 1
+        let fused_decode = (1..=8).contains(&tokens)
             && x.dtype() == MlxDType::BF16
             && head_dim == 256
             && index_kv_heads == 1
@@ -3620,7 +3872,11 @@ impl Qwen4Model {
                 ..
             } => {
                 if fused_decode {
-                    let qkv_idx_out = qkv_idx.call(x)?;
+                    let qkv_idx_out = if verifying {
+                        verify_projection(x, |input| qkv_idx.call(input))?
+                    } else {
+                        qkv_idx.call(x)?
+                    };
                     let o1 = q_rows;
                     let o2 = o1 + k_rows;
                     let o3 = o2 + v_rows;
@@ -3636,7 +3892,11 @@ impl Qwen4Model {
                 }
             }
             QsaInputProj::QuantCat { qkv_idx, .. } => {
-                let qkv_idx_out = qkv_idx.call(x)?;
+                let qkv_idx_out = if verifying {
+                    verify_projection(x, |input| qkv_idx.call(input))?
+                } else {
+                    qkv_idx.call(x)?
+                };
                 let o1 = q_rows;
                 let o2 = o1 + k_rows;
                 let o3 = o2 + v_rows;
@@ -3651,7 +3911,8 @@ impl Qwen4Model {
         };
 
         let (q, k, v, pos_id_opt) = if fused_decode {
-            let pos_id = Array::from_i32(&self.stream, &[1], &[past_len as i32])?;
+            let pos_vec: Vec<i32> = (0..tokens).map(|i| (past_len + i) as i32).collect();
+            let pos_id = Array::from_i32(&self.stream, &[tokens], &pos_vec)?;
             let (q, k) = self.fused_qsa.prep_qk(
                 &q_projected,
                 &k_projected,
@@ -3664,7 +3925,12 @@ impl Qwen4Model {
                 head_dim,
                 self.config.rotary_dim(),
             )?;
-            let v = reshape_at("attn v", &v_projected, &[1, kv_heads, 1, head_dim])?;
+            let v = if tokens == 1 {
+                reshape_at("attn v", &v_projected, &[1, kv_heads, 1, head_dim])?
+            } else {
+                reshape_at("attn v", &v_projected, &[1, tokens, kv_heads, head_dim])?
+                    .transpose(&[0, 2, 1, 3])?
+            };
             (q, k, v, Some(pos_id))
         } else {
             let projected = reshape_at("attn q", &q_projected, &[1, tokens, heads, 2 * head_dim])?;
@@ -4095,7 +4361,11 @@ impl Qwen4Model {
             let gate = projected.slice_axis(3, head_dim, 2 * head_dim)?;
             output.mul(&gate.reshape(&[1, tokens, heads * head_dim])?.sigmoid()?)?
         };
-        let branch = weights.o.call(&gated)?;
+        let branch = if verifying {
+            verify_projection(&gated, |input| weights.o.call(input))?
+        } else {
+            weights.o.call(&gated)?
+        };
 
         Ok((
             branch,

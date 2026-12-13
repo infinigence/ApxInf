@@ -78,6 +78,7 @@ pub struct CertifiedLmHead {
     cap: usize,
     screen_bytes: usize,
     k_q8: MetalKernel,
+    k_xstats: MetalKernel,
     k_q6: MetalKernel,
     k_lstar: MetalKernel,
     k_select: MetalKernel,
@@ -216,10 +217,20 @@ impl CertifiedLmHead {
             true,
             false,
         )?;
+        let k_xstats = MetalKernel::with_options(
+            stream,
+            "apxinf_lmhead_screen_xstats",
+            &["x"],
+            &["xgsum", "xgl2", "xl1"],
+            include_str!("../native/lmhead_screen_xstats.metal"),
+            SCREEN_HEADER,
+            true,
+            false,
+        )?;
         let k_q6 = MetalKernel::with_options(
             stream,
             "apxinf_lmhead_screen_q6",
-            &["wq", "sc", "bi", "err", "x", "ca"],
+            &["wq", "sc", "bi", "err", "x", "ca", "xgsum", "xgl2", "xl1"],
             &["upper", "tgmax"],
             include_str!("../native/lmhead_screen_q6.metal"),
             SCREEN_HEADER,
@@ -282,6 +293,7 @@ impl CertifiedLmHead {
             cap,
             screen_bytes,
             k_q8,
+            k_xstats,
             k_q6,
             k_lstar,
             k_select,
@@ -305,18 +317,40 @@ impl CertifiedLmHead {
         x.matmul(&self.weight.transpose(&[1, 0])?)
     }
 
+    /// Quantized logits via the pre-packed Q6/Q8 affine screen tables `[wq, sc, bi]`
+    /// (zero extra weight allocation; useful for speculative drafters).
+    pub fn quantized_logits(&self, x: &Array) -> Result<Array> {
+        x.quantized_matmul(
+            &self.wq,
+            &self.sc,
+            &self.bi,
+            true,
+            self.group_size as i32,
+            self.bits,
+        )
+    }
+
     /// Certified exact greedy argmax for one `[1, H]` or `[1, 1, H]` BF16 row.
     ///
     /// Returns `[1]` I32: `>= 0` is the provably exact argmax token id; `-1`
     /// means the certificate did not hold and the caller must run `full_logits`.
     pub fn argmax_certified(&self, x: &Array) -> Result<Array> {
-        let rows = 1usize;
-        let x2 = match x.shape() {
-            [1, h] if *h == self.hidden => x.clone(),
-            [1, 1, h] if *h == self.hidden => x.reshape(&[1, self.hidden])?,
+        self.argmax_certified_rows(x)
+    }
+
+    /// Certified exact greedy argmax for `R in 1..=16` rows (`[R, H]` or `[1, R, H]`).
+    ///
+    /// Returns `[R]` I32: `>= 0` is the provably exact argmax token id for that row;
+    /// `-1` means the certificate did not hold and the caller must run `full_logits`.
+    pub fn argmax_certified_rows(&self, x: &Array) -> Result<Array> {
+        let (rows, x2) = match x.shape() {
+            [r, h] if *r >= 1 && *r <= 16 && *h == self.hidden => (*r, x.clone()),
+            [1, r, h] if *r >= 1 && *r <= 16 && *h == self.hidden => {
+                (*r, x.reshape(&[*r, self.hidden])?)
+            }
             _ => {
                 return Err(Error::Contract(
-                    "CertifiedLmHead::argmax_certified requires [1, H] or [1, 1, H] input",
+                    "CertifiedLmHead::argmax_certified_rows requires [R, H] or [1, R, H] with 1 <= R <= 16",
                 ))
             }
         };
@@ -326,9 +360,32 @@ impl CertifiedLmHead {
             x2.cast(MlxDType::BF16)?
         };
 
-        let per_tg = SCREEN_TM * SCREEN_BM;
+        let tm = if rows > 1 { 1usize } else { SCREEN_TM };
+        let per_tg = tm * SCREEN_BM;
         let ntg = self.vocab.div_ceil(per_tg);
         let mut q8_out = if self.bits == 6 {
+            let n_groups = self.hidden / self.group_size;
+            let nsg_stats = self.hidden / 256;
+            let mut xstats = unsafe {
+                self.k_xstats.call(
+                    &[x2.clone()],
+                    &[
+                        (&[rows, n_groups], MlxDType::F32),
+                        (&[rows, n_groups], MlxDType::F32),
+                        (&[rows], MlxDType::F32),
+                    ],
+                    [rows * nsg_stats * 32, 1, 1],
+                    [nsg_stats * 32, 1, 1],
+                    &[
+                        ("R", TemplateArg::Int(rows as i32)),
+                        ("H", TemplateArg::Int(self.hidden as i32)),
+                        ("GS", TemplateArg::Int(self.group_size as i32)),
+                    ],
+                )?
+            };
+            let xl1 = xstats.pop().unwrap();
+            let xgl2 = xstats.pop().unwrap();
+            let xgsum = xstats.pop().unwrap();
             unsafe {
                 self.k_q6.call(
                     &[
@@ -338,6 +395,9 @@ impl CertifiedLmHead {
                         self.err.clone(),
                         x2.clone(),
                         self.ca.clone(),
+                        xgsum,
+                        xgl2,
+                        xl1,
                     ],
                     &[
                         (&[rows, self.vocab], MlxDType::F32),
@@ -350,7 +410,7 @@ impl CertifiedLmHead {
                         ("H", TemplateArg::Int(self.hidden as i32)),
                         ("V", TemplateArg::Int(self.vocab as i32)),
                         ("VU", TemplateArg::Int(self.vocab as i32)),
-                        ("TM", TemplateArg::Int(SCREEN_TM as i32)),
+                        ("TM", TemplateArg::Int(tm as i32)),
                         ("BM", TemplateArg::Int(SCREEN_BM as i32)),
                         ("NTG", TemplateArg::Int(ntg as i32)),
                         ("GS", TemplateArg::Int(self.group_size as i32)),
@@ -379,7 +439,7 @@ impl CertifiedLmHead {
                         ("H", TemplateArg::Int(self.hidden as i32)),
                         ("V", TemplateArg::Int(self.vocab as i32)),
                         ("VU", TemplateArg::Int(self.vocab as i32)),
-                        ("TM", TemplateArg::Int(SCREEN_TM as i32)),
+                        ("TM", TemplateArg::Int(tm as i32)),
                         ("BM", TemplateArg::Int(SCREEN_BM as i32)),
                         ("NTG", TemplateArg::Int(ntg as i32)),
                     ],
