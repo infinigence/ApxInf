@@ -20,6 +20,8 @@ pub mod gr00t;
 pub mod hip_gr00t;
 #[cfg(feature = "hip")]
 pub mod hip_pi05;
+#[cfg(feature = "maca")]
+pub mod maca_pi05;
 pub mod image;
 pub mod vision_preprocess;
 pub mod llama;

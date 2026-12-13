@@ -60,6 +60,8 @@ Orin devices, and supports BF16, FP8 and INT8 precisions.
           </li>
           <li>AMD HIP/ROCm
           </li>
+          <li><a href="doc/maca-pi05.md">MetaX MXMACA (PI0.5 BF16)</a>
+          </li>
           <li>Apple Metal
           </li>
         </ul>

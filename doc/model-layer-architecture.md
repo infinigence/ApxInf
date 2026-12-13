@@ -339,7 +339,7 @@ rather than through `dyn Backend`, is a **port**. Ports follow one rule, whether
 or not another backend already implements the same family:
 
 1. **A port is a top-level module `<backend>_<family>/`** in `apxinf-model/src/`,
-   named by the `Device` it targets: `cuda_`, `hip_`, `metal_`, `cpu_`. For
+   named by the target `Device` (`cuda_`, `hip_`, `maca_`, `metal_`, `cpu_`). For
    example `metal_qwen3/` is the Metal port of Qwen3; a CUDA port of the same
    family would be `cuda_qwen3/`, beside it rather than inside it.
 2. **A port is self-contained.** It depends only on the core crates
@@ -385,6 +385,7 @@ renamed as part of unrelated work.
 | Qwen38 / `LlmTrait`, CUDA | `qwen38/`; native NVFP4/FP8 language model and BF16 vision tower, ordered independent attention spans for up to 16 still images; shared checkpoint input policy in `vision_preprocess.rs`, CUDA canonicalization in `vision_preprocess/cuda.rs`. `auto` uses CUDA for eligible RGB normalization; `cpu_preprocess` retains the CPU comparison path. See [scope and validation](qwen38-nvfp4.md). |
 | Qwen-Drive / `VlaRuntime` | Planning-only `model/`, `model_runner/`, `weights/`; one BF16 Blocks file; direct planning prepares the whole model and replays a captured graph, while variable-length reasoning stays eager with local GDN graphs. See [benchmark and runtime notes](qwen-drive-benchmark.md). |
 | WallOSS / `VlaRuntime` | `model/` (`WallossModel` + `ModelVariant` over BF16 and dynamic FP8, `blocks/`), `model_runner/` (`WallossModelRunner`, `prepare.rs`: explicit preparation policy/status, capture during preparation, one implicit plan replaced on shape change), `weights/`; per-request grids via `VlaMetadata::image_grid_thw` kept in the family's plan key; model-reported workspace backed by the config-only `workspace.rs` budget; rejected host requests preserve the cached plan; `check_walloss_module_boundaries.py`. See [WallOSS](walloss.md). |
+| PI0.5 on MXMACA / `VlaRuntime` | [`maca_pi05/`](../crates/apxinf-model/src/maca_pi05/) owns BF16 checkpoint packing, forward pass and prepared graph lifetime. [`apxinf-maca`](../crates/apxinf-maca/) owns streams, buffers, mcBLAS, mcFlashAttn and MACA kernels. See [build and checks](maca-pi05.md). |
 | GR00T / `VlaRuntime` | Existing `vla_runtime.rs`, `executor.rs`, precision runtime/executor files and private `backbone/`; not migrated to PI0.5's explicit preparation contract |
 | GR00T on HIP / `VlaRuntime` | `hip_gr00t/` in the PI0.5 layout (`model/`, `model_runner/`, `weights/`); `ModelVariant` dispatch over a `Blocks` seam, audited workspace requirements, `EmbodimentSource` outliving upload, execution-policy-driven capture with graph replay; `check_hip_gr00t_module_boundaries.py` applies the PI0.5 rule set. See [HIP port](hip-gr00t.md) |
 | Llama, Qwen3-VL / `LlmTrait` | Existing `general.rs` and family-specific state/decode graph paths; shared autoregressive generation remains in `LlmTrait`, not the VLA runner |

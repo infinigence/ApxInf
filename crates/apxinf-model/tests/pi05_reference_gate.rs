@@ -1,4 +1,4 @@
-//! CPU FP32 vs CUDA precision and eager vs graph regression, using pinned inputs.
+//! CPU FP32 vs CUDA or MACA, including eager vs graph regression on pinned inputs.
 //! See tests/pi05_reference/README.md. Measurement mode never reports a passing gate.
 use apxinf_core::{Device, Tensor};
 use apxinf_model::{
@@ -112,9 +112,9 @@ fn run(args: Vec<String>) -> Result<()> {
     if !["cpu", "bf16", "fp8_static", "int8_dynamic"].contains(&variant) {
         return Err("unsupported variant".into());
     }
-    #[cfg(not(feature = "cuda"))]
+    #[cfg(not(any(feature = "cuda", feature = "maca")))]
     if variant != "cpu" {
-        return Err("GPU comparison requires --features cuda,openblas".into());
+        return Err("GPU comparison requires the cuda or maca feature".into());
     }
     let mut measure = false;
     let mut calibration = None;
@@ -262,22 +262,28 @@ fn run(args: Vec<String>) -> Result<()> {
     report["tuning"] = serde_json::json!({"directory": tuning, "autotune": autotune});
     report["cpu_reference_sha256"] = serde_json::json!(digest(Path::new(&reference_path))?);
     let mut rows = Vec::new();
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "maca"))]
     let mut passed = true;
-    #[cfg(not(feature = "cuda"))]
+    #[cfg(not(any(feature = "cuda", feature = "maca")))]
     let passed = true;
     if variant == "cpu" {
         for (case, actions) in manifest.cases.iter().zip(&expected) {
             rows.push(serde_json::json!({"name":case.name, "actions": actions}));
         }
     } else {
-        #[cfg(not(feature = "cuda"))]
-        return Err("GPU comparison requires --features cuda,openblas".into());
-        #[cfg(feature = "cuda")]
+        #[cfg(not(any(feature = "cuda", feature = "maca")))]
+        return Err("GPU comparison requires the cuda or maca feature".into());
+        #[cfg(any(feature = "cuda", feature = "maca"))]
         {
             use apxinf_model::{ExecutionMode, ExecutionPolicy, PreparationStatus};
+            // Keep the existing CUDA regression lanes unchanged in combined builds.
+            #[cfg(feature = "cuda")]
+            let (device, to_cpu) = (Device::Cuda(0), apxinf_cuda_new::transfers::to_cpu);
+            #[cfg(all(feature = "maca", not(feature = "cuda")))]
+            let (device, to_cpu) = (Device::Maca(0), apxinf_maca::to_cpu);
+            report["device"] = serde_json::json!(device.to_string());
             let gpu = AutoModel::load_model(
-                Device::Cuda(0),
+                device,
                 checkpoint,
                 &LoadOptions {
                     model_name: Some("pi05".into()),
@@ -305,8 +311,7 @@ fn run(args: Vec<String>) -> Result<()> {
                 ) {
                     return Err("expected eager plan".into());
                 }
-                let a =
-                    apxinf_cuda_new::transfers::to_cpu(eager.run(&req)?.tensor())?.to_f32_vec()?;
+                let a = to_cpu(eager.run(&req)?.tensor())?.to_f32_vec()?;
                 drop(eager);
                 eprintln!("  preparing graph");
                 let graph = gpu.prepare_for(&req, ExecutionPolicy::RequireGraph)?;
@@ -319,10 +324,8 @@ fn run(args: Vec<String>) -> Result<()> {
                 ) {
                     return Err("expected captured graph".into());
                 }
-                let b =
-                    apxinf_cuda_new::transfers::to_cpu(graph.run(&req)?.tensor())?.to_f32_vec()?;
-                let repeat =
-                    apxinf_cuda_new::transfers::to_cpu(graph.run(&req)?.tensor())?.to_f32_vec()?;
+                let b = to_cpu(graph.run(&req)?.tensor())?.to_f32_vec()?;
+                let repeat = to_cpu(graph.run(&req)?.tensor())?.to_f32_vec()?;
                 let eager_cpu = metrics(&a, reference)?;
                 let graph_cpu = metrics(&b, reference)?;
                 let eager_graph = metrics(&b, &a)?;

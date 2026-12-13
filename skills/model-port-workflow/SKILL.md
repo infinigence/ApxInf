@@ -51,6 +51,8 @@ For PI0.5 these are `model/`, `model_runner/`, `weights/`, `load.rs` and the
 existing policy. `ModelVariant` is private precision dispatch; `LoadedModel`
 remains the common loader result. `StepModulation` names computed per-step
 scale/shift/gate tensors. Use current source symbols for unmigrated families.
+For a native BF16 accelerator port, [PI0.5 on MXMACA](../../doc/maca-pi05.md)
+shows how to check eager, captured and repeated outputs on the same inputs.
 A single-implementation model does not need a variant enum, generic Blocks or
 additional wrapper just to match PI0.5. Keep model and weights independent of
 runner/capture types; keep concrete precision dispatch out of the runner.
