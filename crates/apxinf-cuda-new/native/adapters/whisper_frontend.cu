@@ -28,15 +28,15 @@ int blocks_for(int64_t count) {
 // Reflect padding spans raw indices [-pad, n_samples - 1 + pad], and the
 // one-fold reflect mapping stays valid for any index inside that span when
 // pad < n_samples, so the whole geometry is admissible iff the last access
-// lands inside it. The comparison runs in 128-bit arithmetic: a geometry
-// whose range does not fit must fail the launch, not wrap into a plausible
-// index and turn a parameter error into a device fault.
+// lands inside it. The launch limits bound n_samples and pad, so the
+// padded endpoint fits in int64_t. Divide the remaining range by hop
+// before comparing to avoid overflowing the last frame's offset.
 bool frames_range_valid(int64_t n_samples, int64_t n_fft, int64_t hop,
                         int64_t pad, int64_t frames) {
-  const __int128 frame_offset = static_cast<__int128>(frames - 1) * hop;
-  const __int128 reach = frame_offset + n_fft - 1 - pad;
-  const __int128 limit = static_cast<__int128>(n_samples) - 1 + pad;
-  return frame_offset <= INT64_MAX && reach <= INT64_MAX && reach <= limit;
+  const int64_t last_padded_index = n_samples - 1 + pad;
+  const int64_t last_first_frame_index = n_fft - 1 - pad;
+  const int64_t remaining = last_padded_index - last_first_frame_index;
+  return remaining >= 0 && frames - 1 <= remaining / hop;
 }
 
 }  // namespace
