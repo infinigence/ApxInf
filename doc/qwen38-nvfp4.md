@@ -224,8 +224,11 @@ model accuracy.
 Multi-view_Reasoning validation scores **57/133 (42.86%)**, greedy,
 no thinking and `max_tokens=32`. A separate CPU/CUDA preprocessing comparison
 used `max_tokens=64`; all 133 predictions matched in that comparison.
-It is one complete subtask, not the overall BLINK score. The matched vLLM
-whole-model reference remains in progress. The
+It is one complete subtask, not the overall BLINK score. A newer 2026-12-14
+whole-model no-thinking control gives native **53/133 (39.85%)** and matched
+vLLM **55/133 (41.35%)**. Both favor A even after option meanings are swapped;
+this is not evidence of a native-only visual defect. Thinking-mode and longer
+GPQA-budget controls remain in progress. The
 [validation report](qwen38-multimodal-validation.md#whole-model-accuracy-and-community-references)
 records exact settings, completed-run identities and separately labeled community
 references; published scores with different budgets are not substituted for

@@ -411,8 +411,8 @@ logs under `devlocal/qwen27b-multi-image/`; raw tensors/traces expire after
 ## Whole-model accuracy and community references
 
 The native GPQA Diamond run completed on 2026-12-11: **96/198 (48.48%)**, all
-198 questions, thinking enabled with the checkpoint's xhigh template. Current
-runtime capacity is 8192 total prompt+output tokens, not 8192 output tokens.
+198 questions, thinking enabled with the checkpoint's xhigh template. That run's
+runtime capacity was 8192 total prompt+output tokens, not 8192 output tokens.
 All native rendered prompts/token IDs match Transformers; exact prompt lengths
 are 138–2841, leaving 5351–8054 output tokens per question. One repeat, serial
 requests, frozen per-item seeds from base seed 42, temperature 1.0, top_p 0.95,
@@ -435,18 +435,59 @@ Evaluated source: `cad9d757e5e88159977929f398b8da36dacf07f7`; binary SHA256:
 output budget, native prompt-token count and total usage were validated. The
 server exited cleanly and its pre-run clock settings were restored.
 
-Native BLINK Multi-view_Reasoning validation remains **57/133 (42.86%)** in
-both CPU/CUDA preprocessing arms, with zero invalid answers. That is one complete
-subtask, not the overall BLINK benchmark.
+The historical CPU/CUDA preprocessing BLINK controls remain **57/133 (42.86%)**
+with identical predictions. New whole-model controls completed on 2026-12-14
+use main `dd08b96d` plus the explicit context-capacity option, 73728 total
+capacity, the same pinned NVIDIA checkpoint bytes and original 266 JPEGs,
+BF16 KV / FP32 GDN state, no MTP, greedy/no-thinking/max_tokens=32.
+Actual rendered prompt IDs match the reference processor for all 133 examples.
+These are one complete subtask, not the overall BLINK benchmark.
 
-A matched **full visual+language model vLLM reference is in progress** on both
-tasks. It uses the same checkpoint bytes, original images, prompts, per-item
-budgets and final-answer rules. Native presence penalty includes prompt as well
-as generated tokens; the reference evaluation adapter matches that rule and
-stable top-k/top-p filtering rather than using vLLM's different default semantics.
-Original JPEG bytes match; decoder differences between runtimes are tracked
-separately from the earlier fixed-patch controls. No partial reference score is
-published.
+| Engine | Original correct | Original A / B / invalid | Swapped correct | Swapped A / B / invalid |
+|---|---:|---:|---:|---:|
+| ApxInf, Thor-1 / CUDA 13.0 | 53/133 (39.85%) | 124 / 8 / 1 | 72/133 (54.14%) | 130 / 2 / 1 |
+| vLLM full visual+language model, Thor-3 / CUDA 13.2 | 55/133 (41.35%) | 124 / 8 / 1 | 71/133 (53.38%) | 128 / 3 / 2 |
+
+Only the option meanings and gold labels are flipped in the swap arm; images,
+order and question text are retained. Gold labels change from A59/B74 to
+A74/B59, while both engines keep choosing A. The same semantic option is kept
+on only 10/133 native and 11/133 reference pairs. Swapped accuracy is a bias
+diagnostic, not an improvement. Original predictions agree on 121/133 items;
+4 are native-only correct and 6 reference-only correct (exact McNemar p=0.7539,
+not an equivalence test). The reference's complete no-thinking max_tokens=8192
+control retains every max_tokens=32 prediction: the short cap does not explain
+this baseline's A bias. Thinking-mode controls are still running.
+
+The immutable vLLM image digest is
+`4f8ede6850009b356bbc25ef0844dbde8fe2583d2b754968ce9776eb4b16e55b`.
+Startup logs confirm `FlashInferCutlassNvFp4LinearKernel` and
+`FlashInferFP8ScaledMMLinearKernel`, without a weight-only/emulated fallback.
+Native context-only binary SHA256 is
+`64e9e366e9ab11fdabf6e081c8ed65d07cb25c6c9134a708717bf5a57dffa4de`.
+The subsequent explicit-stream candidate
+`bbefb91a3cb6c442ef49faea3747da3e8dad9500338b97f1a9525d4f0d5c92d3`
+has identical content, predictions and usage in all 266 controls; it hardens
+stream ordering but is not a measured accuracy or performance gain.
+Original-arm sample SHA256 values are
+`e2cee14bc2d79ad6147f0d29711146493c71f72fd0f235239bf995fa8ed1a04e`
+(native context-only) and
+`01a2c3e695ed4d5cdf21f8ba7b4ee5981104865a34c42ec38d9ea96b786c4449`
+(vLLM). Raw answers, swapped arms, image/weight manifests and configuration
+hashes remain local acceptance evidence.
+
+Longer GPQA controls use the same 198 prompts, answer mapping, per-item seeds
+and final-answer rules with up to 65536 output tokens. Native presence penalty
+includes prompt as well as generated tokens; the full-model reference adapter
+matches that rule and stable top-k/top-p filtering rather than using vLLM's
+different defaults. Full GPQA reference and longer-budget scores are pending;
+partial runs are not published as benchmark results.
+
+Our frozen BLINK engine comparison requires strict A/B in finalized content.
+The authors' [official extraction code](https://github.com/zeyofu/BLINK_Benchmark/blob/529b0ba055416dea5df79d594e7f62a910d8a308/eval/test_benchmark.py)
+also aligns prose answers with GPT-3.5 when simple choice extraction is
+ambiguous. That protocol difference is retained when comparing to community
+scores; unfinished thoughts or a post-hoc extraction rule do not replace the
+frozen primary score.
 
 Community references (different protocols): [NVIDIA's model
 card](https://huggingface.co/nvidia/Qwen3.8-27B-NVFP4/blob/482ca0f3832238542f8f5295dde86b5f22711d80/README.md#evaluation)
