@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "../../include/apxinf_cuda/pointwise.h"
 #include "../../framework/runtime_internal.h"
 #include "../../kernels/custom/pointwise_ops.h"
@@ -299,11 +300,23 @@ cudaError_t launch(const apxinf_pointwise_spec_t& spec,
       kernels::geglu<T><<<grid, kDirectThreads, 0, stream>>>(
           input, output, rows, cols);
       break;
-    case APXINF_POINTWISE_SEMANTIC_BIAS_ACTIVATION:
+    case APXINF_POINTWISE_SEMANTIC_BIAS_ACTIVATION: {
+      const auto aligned = [](const void* pointer) {
+        return reinterpret_cast<uintptr_t>(pointer) % 16 == 0;
+      };
+      if (sizeof(T) == 2 && cols % 8 == 0 && aligned(input) && aligned(output) &&
+          (bias == nullptr || aligned(bias))) {
+        const int threads = std::min(kDirectThreads, ((cols / 8 + 31) / 32) * 32);
+        kernels::bias_activation_rows8<T><<<std::min(rows, 4096), threads, 0, stream>>>(
+            input, bias, output, rows, cols, static_cast<int>(spec.activation),
+            static_cast<int>(spec.bias_rounding), bindings.negative_slope);
+        break;
+      }
       kernels::bias_activation<T><<<grid, kDirectThreads, 0, stream>>>(
           input, bias, output, count, cols, static_cast<int>(spec.activation),
           static_cast<int>(spec.bias_rounding), bindings.negative_slope);
       break;
+    }
     case APXINF_POINTWISE_SEMANTIC_AFFINE:
       kernels::affine<T><<<grid, kDirectThreads, 0, stream>>>(
           input, bias, output, count, cols);
