@@ -317,6 +317,11 @@ enum Commands {
         #[arg(long, default_value_t = 1024)]
         max_output_tokens: usize,
 
+        /// Configured prompt + generation capacity (CUDA Qwen38 only).
+        /// Validated against checkpoint metadata; separate from HTTP limits.
+        #[arg(long)]
+        max_model_len: Option<usize>,
+
         /// Enable measured operator autotuning on recipe misses. Use only for
         /// an explicit warmup pass, then restart serving without this flag.
         #[arg(long)]
@@ -535,6 +540,7 @@ fn main() {
             max_body_bytes, max_image_bytes, max_image_dimension, max_decoded_pixels, log_timing,
             max_input_tokens,
             max_output_tokens,
+            max_model_len,
             autotune,
             tuning_dir,
         } => {
@@ -584,6 +590,7 @@ fn main() {
                 model_name,
                 model_variant,
                 text_weight_dtype,
+                max_model_len,
                 assets,
                 autotune,
                 tuning_path: tuning_dir,
@@ -776,6 +783,8 @@ mod device_tests {
             "32",
             "--max-output-tokens",
             "4",
+            "--max-model-len",
+            "73728",
             "--autotune",
             "--tuning-dir",
             "/recipes",
@@ -790,6 +799,7 @@ mod device_tests {
             queue_capacity,
             max_input_tokens,
             max_output_tokens,
+            max_model_len,
             autotune,
             tuning_dir,
             ..
@@ -807,6 +817,7 @@ mod device_tests {
             (2, 32, 4)
         );
         assert!(autotune);
+        assert_eq!(max_model_len, Some(73728));
         assert_eq!(tuning_dir, Some(std::path::PathBuf::from("/recipes")));
     }
 

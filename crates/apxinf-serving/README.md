@@ -29,6 +29,13 @@ and `--dtype auto|fp32|bf16` are forwarded to normal model loading. Sampling
 defaults come from the checkpoint's `generation_config.json`; explicit request
 settings override them.
 
+HTTP input/output limits do not provision a model's KV capacity. CUDA Qwen38
+accepts `--max-model-len N` to configure total prompt-plus-generation capacity,
+validated against the checkpoint before weight loading. Its existing default
+allocation remains unchanged; other model families reject this option. See the
+[Qwen38 guide](../../doc/qwen38-nvfp4.md#ordered-image-and-text-requests) for a
+65536-output-token configuration.
+
 OpenAI user content can be a string or an ordered array of text and image
 blocks. Assistant content remains text or nullable content with tool calls.
 

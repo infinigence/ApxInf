@@ -96,6 +96,9 @@ impl Qwen38 {
         let Device::Cuda(ordinal) = device else {
             return Err(Error::Other("qwen38 requires a CUDA device".into()));
         };
+        let capacity = kv_capacity.checked_next_power_of_two()
+            .filter(|_| kv_capacity > 0)
+            .ok_or_else(|| Error::Other("qwen38 KV capacity is zero or overflows allocation".into()))?;
         // The remaining kernel-path selectors are getenv() switches inside the
         // cuda-new native code. They are part of this model's validated
         // execution (the acceptance md5 was produced with exactly these), so
@@ -122,7 +125,6 @@ impl Qwen38 {
         // the backend keeps the sampler on the same stream and device.
         let backend: Arc<dyn Backend> = Arc::new(CudaNewBackend::from_context(ctx.clone()));
 
-        let capacity = kv_capacity.next_power_of_two();
         let gdn_states: Vec<model::GdnState> = (0..LAYERS - LAYERS / FULL_ATTENTION_INTERVAL)
             .map(|_| model::GdnState::new(&ctx))
             .collect();
@@ -148,7 +150,7 @@ impl Qwen38 {
             decode_phases: None,
             position: 0,
             rope_delta: 0,
-            kv_capacity: capacity,
+            kv_capacity,
         })
     }
 
@@ -158,8 +160,9 @@ impl Qwen38 {
         device: Device,
         allow_online_tune: bool,
         recipe_cache_dir: Option<String>,
+        max_model_len: Option<usize>,
     ) -> Result<Self> {
-        let capacity = config.max_seq_len.max(MIN_KV_CAPACITY);
+        let capacity = max_model_len.unwrap_or_else(|| config.max_seq_len.max(MIN_KV_CAPACITY));
         Self::new_with_recipe_options(
             weights,
             device,
