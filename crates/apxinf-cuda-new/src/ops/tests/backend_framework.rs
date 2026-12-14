@@ -114,8 +114,8 @@ fn gemm_contract_rejects_previous_spec_version() {
     let args = GemmArgs::new(&activation, &weight, &mut output);
     let mut normalized =
         super::contracts::normalize(&ctx, args, super::contracts::Semantic::Gemm, None).unwrap();
-    assert_eq!(normalized.spec.version, 9);
-    normalized.spec.version = 8;
+    assert_eq!(normalized.spec.version, 10);
+    normalized.spec.version = 9;
     let error = match super::execution::prepare(&ctx, normalized) {
         Ok(_) => panic!("previous GEMM spec must be rejected"),
         Err(error) => error,
