@@ -12,7 +12,7 @@
 
 use apxinf_core::{DType, Error, Result, Shape, Tensor};
 use apxinf_cuda_new::ops::{
-    self, ArgmaxArgs, AttentionArgs, GemmArgs, KvCacheDecodeMeta, NormArgs,
+    self, AttentionArgs, GemmArgs, KvCacheDecodeMeta, NormArgs,
 };
 use apxinf_cuda_new::transfers::copy_cuda_to_cuda;
 use apxinf_cuda_new::{CudaBuffer, CudaContext as Context};
@@ -724,14 +724,20 @@ impl Decoder {
 pub fn codec_argmax_from_logits(ctx: &Context, logits: &Tensor, allow_eos: bool) -> Result<i32> {
     const AUDIO_VOCAB: usize = 2048;
     const CODEC_EOS_ID: usize = 2150;
-    let host = apxinf_cuda_new::transfers::to_host_on(ctx, logits)?;
-    let slice = host.as_slice::<bf16>()?;
+    ctx.synchronize()
+        .map_err(|e| Error::Other(format!("sync: {e}")))?;
+    let buffer = CudaBuffer::from_tensor(logits).map_err(Error::Cuda)?;
+    let mut bytes = vec![0u8; logits.numel() * std::mem::size_of::<bf16>()];
+    buffer
+        .copy_to_host(&mut bytes)
+        .map_err(|e| Error::Other(format!("logits read: {e}")))?;
     let mut best_idx = 0usize;
     let mut best_val = f32::NEG_INFINITY;
-    for (idx, &val) in slice.iter().enumerate() {
+    for (idx, chunk) in bytes.chunks_exact(2).enumerate() {
         if idx >= AUDIO_VOCAB && !(allow_eos && idx == CODEC_EOS_ID) {
             continue;
         }
+        let val = bf16::from_le_bytes([chunk[0], chunk[1]]);
         let v = f32::from(val);
         if v > best_val {
             best_val = v;
