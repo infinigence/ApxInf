@@ -79,7 +79,8 @@ extern "C" apxinf_status_t apxinf_whisper_frames_launch(
   });
 }
 
-extern "C" apxinf_status_t apxinf_whisper_power_launch(
+template <bool Magnitude>
+static apxinf_status_t launch_spectrum(
     apxinf_runtime_t runtime, int64_t count,
     const apxinf_whisper_power_bindings_t* bindings) {
   return apxinf::framework::abi_boundary([&] {
@@ -95,10 +96,78 @@ extern "C" apxinf_status_t apxinf_whisper_power_launch(
     apxinf::framework::check_cuda(cudaSetDevice(runtime->device));
     const auto stream = static_cast<cudaStream_t>(bindings->stream);
     const int blocks = blocks_for(count);
-    kernels::power_kernel<<<blocks, kernels::kThreads, 0, stream>>>(
+    kernels::power_kernel<Magnitude><<<blocks, kernels::kThreads, 0, stream>>>(
         static_cast<const float*>(bindings->re),
         static_cast<const float*>(bindings->im),
         static_cast<float*>(bindings->power), count);
+    apxinf::framework::check_cuda(cudaGetLastError());
+  });
+}
+
+extern "C" apxinf_status_t apxinf_whisper_power_launch(
+    apxinf_runtime_t runtime, int64_t count,
+    const apxinf_whisper_power_bindings_t* bindings) {
+  return launch_spectrum<false>(runtime, count, bindings);
+}
+
+extern "C" apxinf_status_t apxinf_magnitude_spectrum_launch(
+    apxinf_runtime_t runtime, int64_t count,
+    const apxinf_whisper_power_bindings_t* bindings) {
+  return launch_spectrum<true>(runtime, count, bindings);
+}
+
+extern "C" apxinf_status_t apxinf_log_clamp_f32_launch(
+    apxinf_runtime_t runtime, int64_t count, float floor_value,
+    const apxinf_whisper_power_bindings_t* bindings) {
+  return apxinf::framework::abi_boundary([&] {
+    if (runtime == nullptr || bindings == nullptr || count < 0 ||
+        count > kMaxF32Elements || !std::isfinite(floor_value) || floor_value <= 0) {
+      throw apxinf::framework::Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                                       "invalid log-clamp arguments");
+    }
+    if (count == 0) return;
+    apxinf::framework::check_cuda(cudaSetDevice(runtime->device));
+    const auto stream = static_cast<cudaStream_t>(bindings->stream);
+    kernels::log_clamp_kernel<<<blocks_for(count), kernels::kThreads, 0, stream>>>(
+        static_cast<const float*>(bindings->re),
+        static_cast<float*>(bindings->power), count, floor_value);
+    apxinf::framework::check_cuda(cudaGetLastError());
+  });
+}
+
+extern "C" apxinf_status_t apxinf_tanh_bf16_launch(
+    apxinf_runtime_t runtime, int64_t count,
+    const apxinf_whisper_power_bindings_t* bindings) {
+  return apxinf::framework::abi_boundary([&] {
+    if (!runtime || !bindings || count <= 0 || count > kMaxF32Elements) {
+      throw apxinf::framework::Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                                       "invalid tanh geometry");
+    }
+    apxinf::framework::check_cuda(cudaSetDevice(runtime->device));
+    kernels::tanh_bf16_kernel<<<blocks_for(count), kernels::kThreads, 0,
+                              static_cast<cudaStream_t>(bindings->stream)>>>(
+        static_cast<const __nv_bfloat16*>(bindings->re),
+        static_cast<__nv_bfloat16*>(bindings->power), count);
+    apxinf::framework::check_cuda(cudaGetLastError());
+  });
+}
+
+extern "C" apxinf_status_t apxinf_temporal_statistics_bf16_launch(
+    apxinf_runtime_t runtime, int64_t rows, int64_t cols,
+    const apxinf_whisper_power_bindings_t* bindings) {
+  return apxinf::framework::abi_boundary([&] {
+    if (!runtime || !bindings || rows <= 0 || cols <= 0 || cols > INT_MAX ||
+        rows > kMaxF32Elements / cols) {
+      throw apxinf::framework::Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                                       "invalid temporal statistics geometry");
+    }
+    apxinf::framework::check_cuda(cudaSetDevice(runtime->device));
+    const auto blocks = static_cast<int>((cols + kernels::kThreads - 1) / kernels::kThreads);
+    kernels::temporal_statistics_bf16_kernel<<<blocks, kernels::kThreads, 0,
+                                             static_cast<cudaStream_t>(bindings->stream)>>>(
+        static_cast<const __nv_bfloat16*>(bindings->re),
+        static_cast<const __nv_bfloat16*>(bindings->im),
+        static_cast<__nv_bfloat16*>(bindings->power), rows, cols);
     apxinf::framework::check_cuda(cudaGetLastError());
   });
 }
