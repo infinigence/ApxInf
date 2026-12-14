@@ -194,16 +194,11 @@ impl BaseModel {
         session.prepare(prefix)?;
         body_session.prepare(body)?;
         ctx.synchronize().map_err(Error::Cuda)?;
-        let selector = view_i32(&buffers.state, 0, 1)?;
-        let mut empty_switches: Vec<(i32, Vec<fn() -> Result<()>>)> = Vec::new();
-        let graph = apxinf_cuda_new::capture_while_with_clamped_switches(
+        let graph = apxinf_cuda_new::capture_while(
             ctx,
             &predicate,
             || session.run(prefix),
             || body_session.run(body),
-            &selector,
-            &mut empty_switches,
-            workspace_bytes,
         )?;
         let (text_tokens, conditioning_tokens) = inputs.token_counts();
         Ok(PreparedGeneration {
