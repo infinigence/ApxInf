@@ -47,7 +47,8 @@ pub struct HipPi05Model {
     config: Arc<Config>,
     weights: HipPi05Weights,
     modulation: Vec<StepModulation>,
-    /// Owns the modulation tensors; never reset.
+    attention_scratch: Option<Tensor>,
+    /// Owns the modulation tensors and split-KV workspace; never reset.
     constants: HipArena,
 }
 
@@ -55,6 +56,7 @@ pub struct HipPi05Model {
 struct Ops<'a> {
     ctx: &'a HipContext,
     arena: &'a HipArena,
+    attention_scratch: Option<&'a Tensor>,
 }
 
 impl Ops<'_> {
@@ -101,11 +103,16 @@ impl Ops<'_> {
         out: &Tensor,
     ) -> Result<()> {
         let kernel = native::attention_kernel(self.ctx.caps().base_arch(), geometry);
-        let elements = native::attention_scratch_elements(geometry, kernel);
-        let scratch = (elements > 0)
-            .then(|| self.arena.tensor(vec![elements], DType::F32))
-            .transpose()?;
-        native::attention(self.ctx, q, k, v, geometry, kernel, scratch.as_ref(), out)
+        native::attention(
+            self.ctx,
+            q,
+            k,
+            v,
+            geometry,
+            kernel,
+            self.attention_scratch,
+            out,
+        )
     }
 
     /// Packed gate/up GEMM followed by GeGLU.
@@ -130,12 +137,26 @@ impl HipPi05Model {
                 "π0.5 HIP: weight depth does not match the config".into(),
             ));
         }
-        let constants = HipArena::new(&ctx, 64 << 20)?;
+        // Only the action expert can have short queries over a long KV cache.
+        // Its layers and flow steps run on the same stream, so one workspace
+        // for the longest supported prefix covers every call, including replay.
+        let prefix = config
+            .patch_rows()
+            .checked_add(config.max_token_len)
+            .ok_or(Error::Contract("pi05: prefix length overflow"))?;
+        let geometry = Self::action_attention(&config, prefix, config.action_horizon)?;
+        let kernel = native::attention_kernel(ctx.caps().base_arch(), &geometry);
+        let elements = native::attention_scratch_elements(&geometry, kernel);
+        let constants = HipArena::new(&ctx, (64 << 20) + elements * 4)?;
+        let attention_scratch = (elements > 0)
+            .then(|| constants.tensor(vec![elements], DType::F32))
+            .transpose()?;
         let mut model = Self {
             ctx,
             config,
             weights,
             modulation: Vec::new(),
+            attention_scratch,
             constants,
         };
         model.modulation = model.prepare_modulation()?;
@@ -155,7 +176,27 @@ impl HipPi05Model {
         Ops {
             ctx: &self.ctx,
             arena,
+            attention_scratch: self.attention_scratch.as_ref(),
         }
+    }
+
+    fn action_attention(
+        config: &Config,
+        prefix: usize,
+        tokens: usize,
+    ) -> Result<AttentionGeometry> {
+        let act = config.action_expert;
+        Ok(AttentionGeometry {
+            batch: 1,
+            q_tokens: tokens,
+            q_heads: act.num_heads,
+            kv_heads: act.num_kv_heads,
+            head_dim: act.head_dim,
+            kv_tokens: prefix
+                .checked_add(tokens)
+                .ok_or(Error::Contract("pi05: KV length overflow"))?,
+            causal_query_start: None,
+        })
     }
 
     /// Bytes of arena one inference over `token_count` prompt tokens uses,
@@ -206,49 +247,6 @@ impl HipPi05Model {
         }
         // Flow steps.
         let h = config.action_horizon;
-        // Attention scratch (split-KV partials, F32) for every attention call:
-        // 27 vision, 17 language (the last layer stops before attention), and
-        // one per action layer per flow step. Sized for the scratch-maximal
-        // kernel choice (gfx1151); other architectures use none of it.
-        let scratch = |g: AttentionGeometry| {
-            let elements =
-                native::attention_scratch_elements(&g, native::attention_kernel("gfx1151", &g));
-            if elements == 0 {
-                0
-            } else {
-                (elements * 4).next_multiple_of(256)
-            }
-        };
-        let vision_attention = AttentionGeometry {
-            batch: config.num_views,
-            q_tokens: config.patches_per_view(),
-            q_heads: config.vision_heads,
-            kv_heads: config.vision_heads,
-            head_dim: config.vision_head_dim,
-            kv_tokens: config.patches_per_view(),
-       causal_query_start: None,
-        };
-        let prefix_attention = AttentionGeometry {
-            batch: 1,
-            q_tokens: prefix,
-            q_heads: lang.num_heads,
-            kv_heads: lang.num_kv_heads,
-            head_dim: lang.head_dim,
-            kv_tokens: prefix,
-       causal_query_start: None,
-        };
-        let action_attention = AttentionGeometry {
-            batch: 1,
-            q_tokens: h,
-            q_heads: act.num_heads,
-            kv_heads: act.num_kv_heads,
-            head_dim: act.head_dim,
-            kv_tokens: prefix + h,
-       causal_query_start: None,
-        };
-        let attention_scratch = config.vision_depth * scratch(vision_attention)
-            + lang.depth.saturating_sub(1) * scratch(prefix_attention)
-            + config.num_flow_steps * act.depth * scratch(action_attention);
         for _ in 0..config.num_flow_steps {
             add(h * act.width);
             add(h * act.width);
@@ -279,7 +277,6 @@ impl HipPi05Model {
                 add(h * config.action_dim);
             }
         }
-        let total = total + attention_scratch;
         total + total / 8 + (32 << 20)
     }
 
@@ -690,15 +687,7 @@ impl HipPi05Model {
             &q,
             key,
             value,
-            &AttentionGeometry {
-                batch: 1,
-                q_tokens: tokens,
-                q_heads: act.num_heads,
-                kv_heads: act.num_kv_heads,
-                head_dim: act.head_dim,
-                kv_tokens: prefix_tokens + tokens,
-                causal_query_start: None,
-            },
+            &Self::action_attention(c, prefix_tokens, tokens)?,
             &attention,
         )?;
         let projected = ops.tensor(&[tokens, act.width])?;

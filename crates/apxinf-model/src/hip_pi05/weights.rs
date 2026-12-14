@@ -5,7 +5,7 @@
 //! path also uses, and every matrix keeps the row-major `[in, out]` the
 //! checkpoint reader produced.
 
-use apxinf_core::{Error, Result, Tensor};
+use apxinf_core::{DType, Error, Result, Tensor};
 use apxinf_hip::HipContext;
 use half::bf16;
 
@@ -167,12 +167,15 @@ fn linear(parts: &[&host::Linear], ctx: &HipContext) -> Result<Linear> {
     })
 }
 
-/// `[rows, a] ++ [rows, b] ++ … → [rows, a + b + …]`, in F32.
+/// Pack columns in F32. A single projection is already in the required layout.
 fn concat_columns(tensors: &[&Tensor]) -> Result<Tensor> {
     let rows = match tensors.first().map(|t| t.shape().dims()) {
         Some([rows, _]) => *rows,
         _ => return Err(Error::Other("π0.5 HIP: packing needs 2-D weights".into())),
     };
+    if let [tensor] = tensors {
+        return Ok((*tensor).clone());
+    }
     let mut widths = Vec::with_capacity(tensors.len());
     let mut sources = Vec::with_capacity(tensors.len());
     for tensor in tensors {
@@ -198,11 +201,22 @@ fn concat_columns(tensors: &[&Tensor]) -> Result<Tensor> {
 
 /// Round to BF16 on the host (round-to-nearest-even) and upload.
 fn bf16_to_device(tensor: &Tensor, ctx: &HipContext) -> Result<Tensor> {
-    let values: Vec<bf16> = tensor
-        .to_f32_vec()?
-        .into_iter()
-        .map(bf16::from_f32)
-        .collect();
+    if tensor.dtype() == DType::BF16 {
+        return ctx.to_device(tensor);
+    }
+    let values: Vec<_> = match tensor.dtype() {
+        DType::F32 => tensor
+            .as_f32()?
+            .iter()
+            .copied()
+            .map(bf16::from_f32)
+            .collect(),
+        _ => tensor
+            .to_f32_vec()?
+            .into_iter()
+            .map(bf16::from_f32)
+            .collect(),
+    };
     ctx.to_device(&Tensor::from_bf16(tensor.shape().dims().to_vec(), &values)?)
 }
 
