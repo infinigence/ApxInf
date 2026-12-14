@@ -194,12 +194,16 @@ impl BaseModel {
         session.prepare(prefix)?;
         body_session.prepare(body)?;
         ctx.synchronize().map_err(Error::Cuda)?;
-        let graph = CodecSwitchPlan::capture(
-            &self.codec,
-            &buffers,
-            workspace_bytes,
+        let selector = view_i32(&buffers.state, 0, 1)?;
+        let mut empty_switches: Vec<(i32, Vec<fn() -> Result<()>>)> = Vec::new();
+        let graph = apxinf_cuda_new::capture_while_with_clamped_switches(
+            ctx,
+            &predicate,
             || session.run(prefix),
-            Some((&predicate, || body_session.run(body))),
+            || body_session.run(body),
+            &selector,
+            &mut empty_switches,
+            workspace_bytes,
         )?;
         let (text_tokens, conditioning_tokens) = inputs.token_counts();
         Ok(PreparedGeneration {
@@ -593,7 +597,7 @@ impl CodecSwitchPlan {
 
 pub(super) struct PreparedGeneration {
     pub(super) spec: TtsRequestSpec,
-    graph: CodecSwitchPlan,
+    graph: apxinf_cuda_new::CapturedGraph,
     waveform: Tensor,
     inputs: PromptInputs,
     buffers: GenerationBuffers,
@@ -625,7 +629,8 @@ impl PreparedGeneration {
         self.inputs.publish(ctx, &words)?;
         let waveform = Tensor::from_f32(self.waveform.shape().clone(), request.reference_audio)?;
         transfers::copy_cpu_to_cuda_on(ctx, &waveform, &self.waveform)?;
-        self.graph.replay(&model.codec, &self.buffers)
+        self.graph.replay()?;
+        model.finish(&self.buffers, |chunk| model.codec.decode_device_codes(chunk))
     }
 }
 
