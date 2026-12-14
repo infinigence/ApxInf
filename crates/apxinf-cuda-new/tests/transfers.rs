@@ -3,6 +3,27 @@ use apxinf_cuda_new::{transfers, CudaBuffer, CudaContext};
 
 #[test]
 #[ignore = "requires CUDA; run under the board lease"]
+fn context_upload_uses_logical_extent_without_mutating_host_storage() {
+    let ctx = CudaContext::new(0).unwrap();
+    let bytes: Vec<u8> = (0..32).collect();
+    let source = unsafe {
+        Tensor::from_raw_parts_unchecked(
+            Shape::new(vec![4]), DType::BF16, Device::Cpu,
+            apxinf_core::Storage::Cpu(bytes.clone()),
+        )
+    };
+    let uploaded = transfers::to_cuda_on(&ctx, &source).unwrap();
+    let buffer = CudaBuffer::from_tensor(&uploaded).unwrap();
+    assert_eq!(buffer.len(), 8);
+    let mut actual = [0; 8];
+    buffer.copy_to_host(&mut actual).unwrap();
+    assert_eq!(actual, bytes[..8]);
+    assert_eq!(source.storage().as_cpu().unwrap(), bytes);
+    assert!(transfers::to_cuda_on(&ctx, &uploaded).is_err());
+}
+
+#[test]
+#[ignore = "requires CUDA; run under the board lease"]
 fn device_copy_uses_logical_extent_and_preserves_spare_storage() {
     let ctx = CudaContext::new(0).unwrap();
     let source = CudaBuffer::alloc(32, 0).unwrap();

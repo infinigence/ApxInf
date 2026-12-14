@@ -29,12 +29,12 @@ fn upload_u32(ctx: &CudaContext, values: &[u32]) -> Result<CudaBuffer> {
         .flat_map(|value| value.to_ne_bytes())
         .collect();
     let buffer = CudaBuffer::alloc(bytes.len().max(1), ctx.device_id()).map_err(Error::Cuda)?;
-    buffer.copy_from_host(&bytes).map_err(Error::Cuda)?;
+    buffer.copy_from_host_on(&bytes, ctx.stream()).map_err(Error::Cuda)?;
     Ok(buffer)
 }
 
 fn upload_i32(ctx: &CudaContext, dims: Vec<usize>, values: &[i32]) -> Result<Tensor> {
-    transfers::to_cuda(&Tensor::from_i32(dims, values)?, ctx.device_id())
+    transfers::to_cuda_on(ctx, &Tensor::from_i32(dims, values)?)
 }
 
 fn device_tensor(ctx: &CudaContext, dims: &[usize], dtype: DType) -> Result<Tensor> {
