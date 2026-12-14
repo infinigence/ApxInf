@@ -269,6 +269,7 @@ pub(crate) fn forward(
     pixel_values: &Tensor,
     grids: &[[u32; 3]],
 ) -> Result<Tensor> {
+    let _vision_range = crate::profiling::trace::range("qwen38/vision");
     let offsets = image_offsets(grids)?;
     if !scratch.matches_grids(grids)
         || pixel_values.shape().dims() != [*offsets.last().unwrap(), 1536]
