@@ -1,6 +1,6 @@
-//! AMD ROCm/HIP backend.
+//! HIP backend for AMD ROCm and Hygon DTK.
 //!
-//! This crate implements `apxinf_core::Backend` for AMD GPUs, beside
+//! This crate implements `apxinf_core::Backend` for HIP devices, beside
 //! `apxinf-cuda` and `apxinf-cuda-new` rather than sharing code with either.
 //! The two CUDA crates are mid-restructure; coupling to them now would mean
 //! building against a moving target, so this backend depends only on
@@ -36,8 +36,8 @@
 //! [`native`] is a second, separate surface for models written directly
 //! against HIP, the way pi05 is written against `apxinf-cuda-new`: operators
 //! that write into caller-provided tensors from a [`native::HipArena`], with no
-//! hidden synchronization, so an inference can later be captured as one HIP
-//! graph. PI0.5 runs on it (`apxinf_model::hip_pi05`).
+//! hidden synchronization. PI0.5 (`apxinf_model::hip_pi05`) captures a whole
+//! inference using [`graph::HipGraph`].
 
 mod ffi;
 pub mod graph;

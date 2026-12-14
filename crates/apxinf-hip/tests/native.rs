@@ -460,7 +460,9 @@ fn ck_attention_matches_the_apxinf_kernel_where_it_is_available() {
             "prefill over a cache (bottom-right)",
         ),
     ];
-    let mut served = 0usize;
+    // The vendored forward kernels only exist for gfx115*. Other targets
+    // must dispatch the native fallback and produce the same output.
+    let expect_ck = ctx.caps().base_arch().starts_with("gfx115");
     for (batch, q_tokens, kv_tokens, q_heads, kv_heads, head_dim, causal, name) in cases {
         let (q, _) = input(
             &ctx,
@@ -494,14 +496,16 @@ fn ck_attention_matches_the_apxinf_kernel_where_it_is_available() {
         let reference = arena.tensor(dims.clone(), DType::BF16).unwrap();
         let before = native::attention_counts();
         let out = arena.tensor(dims, DType::BF16).unwrap();
-        native::attention(&ctx, &q, &k, &v, &geometry, AttentionKernel::Ck, None, &out)
-            .unwrap();
+        native::attention(&ctx, &q, &k, &v, &geometry, AttentionKernel::Ck, None, &out).unwrap();
         let after = native::attention_counts();
-        if after.1 == before.1 {
-            eprintln!("  {name}: CK did not serve this geometry; skipping the comparison");
-            continue;
+        assert_eq!(
+            after.1 > before.1,
+            expect_ck,
+            "{name}: unexpected CK dispatch"
+        );
+        if !expect_ck {
+            assert!(after.0 > before.0, "{name}: missing native fallback");
         }
-        served += 1;
 
         // apxinf's kernel on the same inputs, for the comparison.
         native::attention_apxinf_for_test(&ctx, &q, &k, &v, &geometry, &reference).unwrap();
@@ -512,16 +516,6 @@ fn ck_attention_matches_the_apxinf_kernel_where_it_is_available() {
             &format!("CK attention {name} {batch}x{q_tokens}x{q_heads}h/{kv_heads}kvx{head_dim}"),
         );
     }
-    assert_eq!(
-        served,
-        cases.len(),
-        "CK served {served} of {} geometries. Every one of them has a vendored instance: \
-         the four non-causal ones (GQA included -- the kernel derives the kv head by \
-         dividing the q head index) and both causal alignments. A shortfall means an \
-         instance went missing from kernels/ck/generated, and the shapes it covered are \
-         silently back on the slow kernel",
-        cases.len()
-    );
 }
 
 /// A packed q/k/v projection must feed attention exactly the values the split
@@ -1329,6 +1323,20 @@ fn attention_matches_the_reference_for_every_pi05_shape() {
             },
             300,
         ),
+        // Partial 16-row query and key tiles, with padding between KV batches.
+        #[cfg(apxinf_hip_dtk_mma)]
+        (
+            AttentionGeometry {
+                batch: 2,
+                q_tokens: 3,
+                q_heads: 8,
+                kv_heads: 1,
+                head_dim: 256,
+                kv_tokens: 541,
+                causal_query_start: None,
+            },
+            548,
+        ),
     ];
     for (index, (g, rows)) in cases.iter().enumerate() {
         let (q, qh) = input(
@@ -1352,6 +1360,8 @@ fn attention_matches_the_reference_for_every_pi05_shape() {
         let want = attention_reference(&qh, &kh, &vh, g, *rows);
         // Every kernel that can run this shape, against the same F32 reference.
         let mut kernels = vec![AttentionKernel::Reference, AttentionKernel::Ck];
+        #[cfg(apxinf_hip_dtk_mma)]
+        kernels.push(AttentionKernel::Dtk);
         if g.head_dim == 256 {
             kernels.push(AttentionKernel::CkSplitKv { splits: 4 });
         }
@@ -1394,10 +1404,40 @@ fn attention_matches_the_reference_for_every_pi05_shape() {
         kv_tokens: 540,
         ..g
     };
+    for q_tokens in [0, usize::MAX] {
+        let invalid = AttentionGeometry { q_tokens, ..g };
+        assert!(native::attention(
+            &ctx,
+            &q,
+            &k,
+            &k,
+            &invalid,
+            AttentionKernel::Reference,
+            None,
+            &out
+        )
+        .is_err());
+    }
     assert!(
         native::attention(&ctx, &q, &k, &k, &g, split, None, &out).is_err(),
         "split-KV without scratch"
     );
+    #[cfg(apxinf_hip_dtk_mma)]
+    {
+        let needed = native::attention_scratch_elements(&g, AttentionKernel::Dtk);
+        let short = arena.tensor(vec![needed - 1], DType::F32).unwrap();
+        assert!(native::attention(
+            &ctx,
+            &q,
+            &k,
+            &k,
+            &g,
+            AttentionKernel::Dtk,
+            Some(&short),
+            &out
+        )
+        .is_err());
+    }
 }
 
 /// Forcing CK onto a geometry the vendored instances cannot resolve (head dim
@@ -1437,6 +1477,27 @@ fn default_attention_kernels_for_pi05() {
         kv_tokens,
         causal_query_start: None,
     };
+    #[cfg(apxinf_hip_dtk_mma)]
+    {
+        for shape in [
+            g(2, 256, 16, 16, 72, 256),
+            g(1, 522, 8, 1, 256, 522),
+            g(1, 10, 8, 1, 256, 532),
+        ] {
+            assert_eq!(
+                native::attention_kernel("gfx936", &shape),
+                AttentionKernel::Dtk
+            );
+            let masked = AttentionGeometry {
+                causal_query_start: Some(0),
+                ..shape
+            };
+            assert_eq!(
+                native::attention_kernel("gfx936", &masked),
+                AttentionKernel::Reference
+            );
+        }
+    }
     // Vision and prefix: CK flash-attention forward.
     assert_eq!(
         native::attention_kernel("gfx1151", &g(2, 256, 16, 16, 72, 256)),

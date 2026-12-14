@@ -1,8 +1,7 @@
-//! Attention, through Composable Kernel's FMHA where it applies and apxinf's
-//! own kernel everywhere else.
+//! Dense attention through CK on gfx11, DTK matrix instructions on Hygon BW,
+//! or the portable HIP kernel for other geometries and devices.
 //!
-//! Two providers, for the same reason the GEMM has two: measured on GR00T's
-//! four attention shapes, CK runs 6.9x to 17.3x faster than the kernel in
+//! On GR00T's four attention shapes, CK runs 6.9x to 17.3x faster than the kernel in
 //! `kernels/native_attention.hip`, which reaches under 3% of this device's
 //! measured compute ceiling because it launches one block per query row and
 //! computes Q.K with a scalar loop. Unlike the GEMM, there is no shape here
@@ -38,7 +37,7 @@ use super::{bf16_ptr, int, long, require_numel};
 use crate::ffi::{self, check, DTYPE_BF16};
 use crate::runtime::HipContext;
 
-/// Which provider served each attention call, as `(apxinf, CK)`.
+/// Which provider served each attention call, as `(apxinf including DTK, CK)`.
 ///
 /// The fallback is silent by design -- a causal call, or a build without the
 /// vendored CK, lands on apxinf's kernel and returns the right answer -- so
@@ -48,7 +47,7 @@ use crate::runtime::HipContext;
 /// most convincingly when CK never ran.
 static DISPATCHES: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 
-/// `(apxinf, CK)` attention dispatch counts since [`reset_attention_counts`].
+/// `(apxinf including DTK, CK)` attention dispatch counts since [`reset_attention_counts`].
 pub fn attention_counts() -> (usize, usize) {
     (
         DISPATCHES[0].load(Ordering::Relaxed),
@@ -79,8 +78,8 @@ pub fn attention_apxinf_for_test(
     launch_native(ctx, geometry, &bound, geometry.q_heads * geometry.head_dim)
 }
 
-/// Whether CK may be used at all, from `APXINF_HIP_ATTENTION`.
-fn ck_enabled() -> bool {
+/// Whether the architecture-specific kernels may be used.
+fn optimized_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         match std::env::var("APXINF_HIP_ATTENTION")
@@ -92,9 +91,7 @@ fn ck_enabled() -> bool {
             "apxinf" | "native" => false,
             "" | "ck" | "auto" => true,
             other => {
-                eprintln!(
-                    "apxinf-hip: APXINF_HIP_ATTENTION={other} is not ck or apxinf; using ck"
-                );
+                eprintln!("apxinf-hip: unknown APXINF_HIP_ATTENTION={other}; using auto");
                 true
             }
         }
@@ -127,6 +124,20 @@ pub enum AttentionKernel {
     /// CK split-KV forward: keys split across `splits` workgroups per query
     /// tile, then combined. Needs [`attention_scratch_elements`] F32 scratch.
     CkSplitKv { splits: usize },
+    /// DTK BF16 matrix instructions with optional key splits for short MQA.
+    #[cfg(apxinf_hip_dtk_mma)]
+    Dtk,
+}
+
+#[cfg(apxinf_hip_dtk_mma)]
+fn dtk_splits(g: &AttentionGeometry) -> usize {
+    // Each wave processes 16 keys at a time. Two tiles per split keep the
+    // action expert busy without allocating partials for the whole prefix.
+    if g.head_dim == 256 && g.q_tokens <= 50 && g.kv_tokens >= 256 {
+        g.kv_tokens.div_ceil(32).min(64)
+    } else {
+        1
+    }
 }
 
 /// Key splits for CK split-KV. 4 measured fastest for pi05's action expert
@@ -136,10 +147,10 @@ const SPLITKV_SPLITS: usize = 4;
 
 /// The default kernel for a geometry on a device.
 ///
-/// The vendored CK dispatchers gate on the device name at run time — the
-/// forward instances on `gfx115*`, split-KV on `gfx11*` — so any other
-/// architecture (CDNA, gfx12) gets apxinf's own kernel rather than a call
-/// that cannot resolve. `arch` is `HipDeviceCaps::base_arch()`.
+/// DTK on gfx936 covers unmasked vision MHA and language/action MQA.
+/// The vendored CK dispatchers cover forward on `gfx115*` and split-KV on
+/// `gfx11*`. Other devices use the portable kernel. `arch` is
+/// `HipDeviceCaps::base_arch()`.
 ///
 /// Within CK's architectures: CK covers head dims up to 256 in multiples of 8
 /// (head dim 72 runs on the padded 128 instances); the vendored split-KV
@@ -148,6 +159,13 @@ const SPLITKV_SPLITS: usize = 4;
 /// instances are unmasked, so a causal geometry takes the fused path instead.
 pub fn attention_kernel(arch: &str, geometry: &AttentionGeometry) -> AttentionKernel {
     let g = geometry;
+    #[cfg(apxinf_hip_dtk_mma)]
+    if arch == "gfx936"
+        && g.causal_query_start.is_none()
+        && ((g.head_dim == 72 && g.kv_heads == g.q_heads) || (g.head_dim == 256 && g.kv_heads == 1))
+    {
+        return AttentionKernel::Dtk;
+    }
     if g.head_dim > 256 || !g.head_dim.is_multiple_of(8) {
         return AttentionKernel::Reference;
     }
@@ -168,10 +186,18 @@ pub fn attention_kernel(arch: &str, geometry: &AttentionGeometry) -> AttentionKe
 }
 
 /// F32 scratch elements `kernel` needs for `geometry`: split-KV's partial
-/// log-sum-exps and outputs; zero for the other kernels. The log-sum-exp block
+/// log-sum-exps and outputs; zero for the other kernels. CK's log-sum-exp block
 /// is padded to 64 elements so the output block starts 256-byte aligned.
 pub fn attention_scratch_elements(geometry: &AttentionGeometry, kernel: AttentionKernel) -> usize {
     match kernel {
+        #[cfg(apxinf_hip_dtk_mma)]
+        AttentionKernel::Dtk if dtk_splits(geometry) > 1 => {
+            geometry.batch
+                * geometry.q_tokens
+                * geometry.q_heads
+                * dtk_splits(geometry)
+                * (1 + geometry.head_dim)
+        }
         AttentionKernel::CkSplitKv { splits } => {
             let rows = geometry.batch * geometry.q_heads * splits * geometry.q_tokens;
             rows.next_multiple_of(64) + rows * geometry.head_dim
@@ -201,11 +227,42 @@ pub fn attention(
     out: &Tensor,
 ) -> Result<()> {
     let bound = validate_and_bind(ctx, q, k, v, geometry, out)?;
-    if !ck_enabled() || kernel == AttentionKernel::Reference {
+    if !optimized_enabled() || kernel == AttentionKernel::Reference {
         return launch_native(ctx, geometry, &bound, geometry.q_heads * geometry.head_dim);
     }
     match kernel {
         AttentionKernel::Reference => unreachable!(),
+        #[cfg(apxinf_hip_dtk_mma)]
+        AttentionKernel::Dtk => {
+            if attention_kernel(ctx.caps().base_arch(), geometry) != kernel {
+                return launch_native(ctx, geometry, &bound, geometry.q_heads * geometry.head_dim);
+            }
+            let g = geometry;
+            let rows = g.q_tokens * (g.q_heads / g.kv_heads);
+            let needed = attention_scratch_elements(g, kernel);
+            let partial = split_scratch(ctx, scratch, needed)?;
+            DISPATCHES[0].fetch_add(1, Ordering::Relaxed);
+            // With one KV head all queries share a key window, so a
+            // [tokens, heads, d] tensor is also [tokens * heads, 1, d].
+            check("DTK attention", unsafe {
+                ffi::apxinf_hip_dtk_attention(
+                    bound.q,
+                    bound.k,
+                    bound.v,
+                    bound.out,
+                    int(g.batch)?,
+                    int(rows)?,
+                    int(g.kv_heads)?,
+                    int(g.head_dim)?,
+                    int(g.kv_tokens)?,
+                    long(bound.kv_batch_stride)?,
+                    int(dtk_splits(g))?,
+                    partial,
+                    1.0 / (g.head_dim as f32).sqrt(),
+                    ctx.stream(),
+                )
+            })
+        }
         AttentionKernel::Ck => {
             // With one KV head and no mask, the query heads are independent rows
             // over the same keys: [tokens, heads, d] is [tokens * heads, d] in
@@ -347,10 +404,21 @@ fn validate_and_bind(
         kv_tokens,
         ..
     } = *geometry;
-    if batch == 0 || kv_heads == 0 || q_heads % kv_heads != 0 || head_dim == 0 || kv_tokens == 0 {
+    if batch == 0
+        || q_tokens == 0
+        || q_heads == 0
+        || kv_heads == 0
+        || q_heads % kv_heads != 0
+        || head_dim == 0
+        || kv_tokens == 0
+    {
         return Err(Error::Contract("apxinf-hip attention: invalid geometry"));
     }
-    let q_elements = batch * q_tokens * q_heads * head_dim;
+    let q_elements = batch
+        .checked_mul(q_tokens)
+        .and_then(|n| n.checked_mul(q_heads))
+        .and_then(|n| n.checked_mul(head_dim))
+        .ok_or(Error::Contract("apxinf-hip attention: query size overflow"))?;
     for t in [q, out] {
         require_numel(t, q_elements, || {
             format!("[{batch}, {q_tokens}, {q_heads}, {head_dim}]")
@@ -501,6 +569,9 @@ fn launch_ck_splitkv(
     if geometry.causal_query_start.is_some() {
         return Ok(false);
     }
+    if splits == 0 {
+        return Err(Error::Contract("apxinf-hip attention: zero KV splits"));
+    }
     let AttentionGeometry {
         batch,
         q_tokens,
@@ -508,19 +579,8 @@ fn launch_ck_splitkv(
         head_dim,
         ..
     } = *geometry;
-    let needed = attention_scratch_elements(
-        geometry,
-        AttentionKernel::CkSplitKv { splits },
-    );
-    let scratch = scratch
-        .ok_or(Error::Contract("apxinf-hip attention: split-KV needs scratch"))?;
-    if scratch.dtype() != DType::F32 || scratch.numel() < needed {
-        return Err(Error::ShapeMismatch {
-            expected: format!("at least {needed} f32 scratch elements"),
-            got: format!("{} {}", scratch.shape(), scratch.dtype()),
-        });
-    }
-    let base = ctx.ptr(scratch)?;
+    let needed = attention_scratch_elements(geometry, AttentionKernel::CkSplitKv { splits });
+    let base = split_scratch(ctx, scratch, needed)?;
     // The log-sum-exp block is padded to 64 elements so the output block
     // starts 256-byte aligned.
     let lse_elements = (batch * q_heads * splits * q_tokens).next_multiple_of(64);
@@ -557,6 +617,22 @@ fn launch_ck_splitkv(
     Ok(true)
 }
 
+fn split_scratch(ctx: &HipContext, scratch: Option<&Tensor>, needed: usize) -> Result<*mut c_void> {
+    if needed == 0 {
+        return Ok(std::ptr::null_mut());
+    }
+    let scratch = scratch.ok_or(Error::Contract(
+        "apxinf-hip attention: split-KV needs scratch",
+    ))?;
+    if scratch.dtype() != DType::F32 || scratch.numel() < needed {
+        return Err(Error::ShapeMismatch {
+            expected: format!("at least {needed} f32 scratch elements"),
+            got: format!("{} {}", scratch.shape(), scratch.dtype()),
+        });
+    }
+    ctx.ptr(scratch)
+}
+
 /// The provider routing for the packed entry point: CK where a vendored
 /// instance covers the geometry, apxinf's kernel otherwise, with the
 /// dispatch counters on both paths.
@@ -569,7 +645,7 @@ fn dispatch_attention(
     bound: &Bound,
     q_token_stride: usize,
 ) -> Result<()> {
-    if ck_enabled() {
+    if optimized_enabled() {
         let query_start = match geometry.causal_query_start {
             None => -1,
             Some(start) => int(start)?,

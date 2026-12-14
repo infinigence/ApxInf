@@ -418,8 +418,9 @@ extern "C" int apxinf_hip_device_info(int device, char* arch, int arch_len, char
   *warp_size = prop.warpSize;
   *compute_units = prop.multiProcessorCount;
   *total_memory = static_cast<uint64_t>(prop.totalGlobalMem);
-  *memory_pools = prop.memoryPoolsSupported;
-  return 0;
+  // DTK exposes this capability as an attribute, but not in hipDeviceProp_t.
+  return static_cast<int>(
+      hipDeviceGetAttribute(memory_pools, hipDeviceAttributeMemoryPoolsSupported, device));
 }
 
 extern "C" int apxinf_hip_stream_create(void** stream) {
