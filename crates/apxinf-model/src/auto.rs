@@ -858,6 +858,10 @@ fn supports_model_variant(model_name: &str, device: Device) -> bool {
     matches!(
         family_name(model_name),
         "pi05"
+            | "qwen38"
+            | "qwen3_8"
+            | "qwen3_5"
+            | "qwen3_5_text"
             | "qwen_drive"
             | "d3"
             | "walloss"
@@ -886,6 +890,13 @@ fn supports_model_variant(model_name: &str, device: Device) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qwen38_preprocessing_variants_reach_the_family_loader() {
+        for name in ["qwen38", "qwen3_8", "qwen3_5", "qwen3_5_text"] {
+            assert!(supports_model_variant(name, Device::Cuda(0)), "{name}");
+        }
+    }
 
     #[cfg(not(feature = "mlx"))]
     #[test]

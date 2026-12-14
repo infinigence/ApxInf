@@ -64,13 +64,30 @@ pub fn copy_cuda_to_cuda(
             "fixed CUDA copy requires matching device, shape and dtype".into(),
         ));
     }
+    // Storage may include spare capacity beyond the tensor's logical extent.
+    let bytes = source
+        .shape()
+        .dims()
+        .iter()
+        .try_fold(source.dtype().size_in_bytes(), |bytes, &dim| {
+            bytes.checked_mul(dim)
+        })
+        .ok_or(Error::Contract("CUDA copy logical byte extent overflow"))?;
     let source = CudaBuffer::from_tensor(source).map_err(Error::Cuda)?;
     let destination = CudaBuffer::from_tensor(destination).map_err(Error::Cuda)?;
+    if source.len() < bytes || destination.len() < bytes {
+        return Err(Error::Contract(
+            "CUDA copy storage is smaller than its logical extent",
+        ));
+    }
+    if bytes == 0 {
+        return Ok(());
+    }
     unsafe {
         ffi::check_cuda(ffi::cudaMemcpyAsync(
             destination.ptr(),
             source.ptr(),
-            source.len(),
+            bytes,
             ffi::cudaMemcpyKind::cudaMemcpyDeviceToDevice,
             ctx.stream().handle(),
         ))

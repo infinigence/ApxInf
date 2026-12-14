@@ -207,6 +207,36 @@ __global__ void tanh_sigmoid_gate(const T* input, const T* secondary,
   }
 }
 
+// bias_activation for rows of whole 16-byte vectors: grid-stride over rows,
+// eight contiguous columns per thread, 32-bit column math. Each element is
+// computed by the same expression as bias_activation.
+template <class T>
+__global__ void bias_activation_rows8(const T* input, const T* bias, T* output,
+                                      int rows, int cols, int activation,
+                                      int round_bias, float negative_slope) {
+  const int vectors = cols / 8;
+  for (int row = blockIdx.x; row < rows; row += gridDim.x) {
+    const int64_t offset = static_cast<int64_t>(row) * cols;
+    for (int vector = threadIdx.x; vector < vectors; vector += blockDim.x) {
+      uint4 in_bits = reinterpret_cast<const uint4*>(input + offset)[vector];
+      uint4 bias_bits = {};
+      if (bias != nullptr) bias_bits = reinterpret_cast<const uint4*>(bias)[vector];
+      const T* in = reinterpret_cast<const T*>(&in_bits);
+      const T* b = reinterpret_cast<const T*>(&bias_bits);
+      uint4 out_bits;
+      T* out = reinterpret_cast<T*>(&out_bits);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        float value = to_float(in[i]);
+        if (bias != nullptr) value += to_float(b[i]);
+        if (round_bias != 0) value = to_float(from_float<T>(value));
+        out[i] = from_float<T>(apply_activation(value, activation, negative_slope));
+      }
+      reinterpret_cast<uint4*>(output + offset)[vector] = out_bits;
+    }
+  }
+}
+
 // One explicit-Euler flow-matching step: state + dt * velocity.
 template <class T>
 __global__ void euler_update(const T* state, const T* velocity, T* output,
