@@ -30,21 +30,33 @@ class FakeTokenizer:
 
 
 class FakeRunner:
-    """Returns a constant normalized chunk and records what it received."""
+    """Returns a constant normalized chunk and records what it received.
 
-    action_horizon = ACTION_HORIZON
+    Applies the binding's shape check on ``action_mask``: the native runner
+    refuses a mask that is not ``[action_horizon, action_dim]`` before any
+    HIP work.
+    """
+
     action_dim = MAX_ACTION_DIM
 
-    def __init__(self):
+    def __init__(self, action_horizon=ACTION_HORIZON):
+        self.action_horizon = action_horizon
         self.calls = 0
         self.last_patches = None
         self.last_tokens = None
+        self.last_action_mask = None
 
-    def _infer_patches(self, patches, tokens, **kwargs):
+    def _infer_patches(self, patches, tokens, action_mask=None, **kwargs):
+        if action_mask is not None:
+            expected = (self.action_horizon, self.action_dim)
+            got = tuple(np.asarray(action_mask).shape)
+            if got != expected:
+                raise ValueError(f"action_mask expected shape {expected}, got {got}")
+            self.last_action_mask = np.asarray(action_mask)
         self.calls += 1
         self.last_patches = np.asarray(patches)
         self.last_tokens = np.asarray(tokens)
-        return np.full((ACTION_HORIZON, MAX_ACTION_DIM), 0.25, dtype=np.float32)
+        return np.full((self.action_horizon, self.action_dim), 0.25, dtype=np.float32)
 
 
 def _checkpoint_dir(tmp_path: Path) -> Path:
@@ -108,6 +120,11 @@ def test_auto_policy_constructs_and_runs_the_observation_contract(tmp_path):
     assert runner.calls == 1
     assert out["actions"].shape == (ACTION_HORIZON, ACTION_DIM)
     assert out["normalized_actions"].shape == (ACTION_HORIZON, ACTION_DIM)
+    # The mask follows the runner's action shape, real columns only.
+    assert runner.last_action_mask.shape == (ACTION_HORIZON, MAX_ACTION_DIM)
+    assert runner.last_action_mask[0].tolist() == [1.0] * ACTION_DIM + [0.0] * (
+        MAX_ACTION_DIM - ACTION_DIM
+    )
     # The prompt's image spans became ids (BOS + text + 2 x (start + 196 + end)).
     assert runner.last_tokens.ndim == 1 and runner.last_tokens.size > 2 * 196
     # Patches are [views * 27*27, 3 * 14 * 14] BF16-domain floats.
@@ -131,3 +148,35 @@ def test_infer_rejects_a_non_mapping_and_missing_keys(tmp_path):
         assert "observation/image" in str(error)
     else:
         raise AssertionError("a missing observation key must be rejected")
+
+
+def test_action_mask_and_chunk_length_follow_a_horizon_override(tmp_path):
+    """A load-time `action_horizon` override reaches the native runner.
+
+    The tag's statistics still say 10 while the runner's action shape is
+    `[5, 32]`; a mask built from the statistics is refused on every call
+    (`action_mask expected shape [5,32], got [10,32]`).
+    """
+    root = _checkpoint_dir(tmp_path)
+    runner = FakeRunner(action_horizon=5)
+    policy = AutoPolicy.from_pretrained(
+        root,
+        device="hip:0",
+        action_horizon=5,  # what a caller passes; applied by the native loader
+        model_runner=runner,
+        tokenizer=FakeTokenizer(),
+    )
+
+    rng = np.random.default_rng(1)
+    observation = {
+        "observation/image": rng.uniform(0, 1, (64, 64, 3)).astype(np.float32),
+        "observation/wrist_image": rng.uniform(0, 1, (64, 64, 3)).astype(np.float32),
+        "observation/state": np.zeros(8, dtype=np.float32),
+        "prompt": "open the drawer",
+    }
+    out = policy.infer(observation)
+
+    assert runner.calls == 1
+    assert runner.last_action_mask.shape == (5, MAX_ACTION_DIM)
+    assert out["actions"].shape == (5, ACTION_DIM)
+    assert out["normalized_actions"].shape == (5, ACTION_DIM)

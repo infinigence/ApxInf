@@ -506,6 +506,21 @@ class MolmoAct2Policy:
 
     __call__ = infer
 
+    def _runner_action_shape(self) -> tuple:
+        """The runner's effective `(action_horizon, action_dim)`.
+
+        A caller can override the chunk length at load time
+        (`AutoPolicy.from_pretrained(..., action_horizon=5)`), and the native
+        loader applies it, so the runner's action shape is `[5, 32]` while the
+        tag's statistics still say 10. The mask and the returned chunk length
+        follow the runner: built from the statistics, the mask reaches the
+        binding as `[10, 32]` and every inference is refused
+        (`action_mask expected shape [5,32], got [10,32]`).
+        """
+        horizon = int(getattr(self.runner, "action_horizon", self.action_horizon))
+        width = int(getattr(self.runner, "action_dim", self.max_action_dim))
+        return horizon, width
+
     def predict(
         self,
         images: Sequence[np.ndarray],
@@ -525,7 +540,10 @@ class MolmoAct2Policy:
         kwargs = {}
         if noise is not None:
             kwargs["noise"] = np.ascontiguousarray(noise, dtype=np.float32)
-        mask = np.broadcast_to(self.action_mask, (self.action_horizon, self.max_action_dim))
+        horizon, width = self._runner_action_shape()
+        row = np.zeros(width, dtype=np.float32)
+        row[: min(self.action_dim, width)] = 1.0
+        mask = np.broadcast_to(row, (horizon, width))
         normalized = self.runner._infer_patches(
             np.ascontiguousarray(patches, dtype=np.float32),
             np.ascontiguousarray(tokens, dtype=np.uint32),
@@ -533,7 +551,7 @@ class MolmoAct2Policy:
             **kwargs,
         )
         normalized = np.asarray(normalized, dtype=np.float32)
-        horizon = min(self.action_horizon, normalized.shape[0])
+        horizon = min(horizon, normalized.shape[0])
         # The checkpoint's flow state is `max_action_dim` wide while the tag's
         # statistics cover only its real `action_dim`: unnormalizing the padded
         # columns would broadcast a (7,) scale against (32,) columns.
