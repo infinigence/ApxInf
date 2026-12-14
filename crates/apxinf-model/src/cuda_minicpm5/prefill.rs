@@ -40,6 +40,10 @@ const SWIGLU_PAIR_WIDTH: usize = 256;
 /// plain path.
 const FUSED_SWIGLU_TILE_M: usize = 256;
 
+fn workspace_capacity(seq: usize) -> usize {
+    seq.next_power_of_two().max(128)
+}
+
 fn fuse_swiglu(dtype: DType, seq: usize) -> bool {
     // `APXINF_MINICPM5_FUSED_SWIGLU=0` forces the plain path. It exists so the
     // two can be compared on identical inputs (golden A/B), and as the escape
@@ -156,7 +160,7 @@ impl PrefillWorkspace {
     }
 
     fn ensure(&mut self, device_id: usize, seq: usize, full_logits: bool) -> Result<()> {
-        let cap = seq.next_power_of_two().max(128);
+        let cap = workspace_capacity(seq);
         let cfg = self.cfg;
         let elem = cfg.dtype.size_in_bytes();
         let hidden = cfg.hidden_size;
@@ -230,6 +234,7 @@ impl PrefillWorkspace {
         if seq == 0 {
             return Err(Error::Other("prefill: empty token_ids".into()));
         }
+        super::config::validate_kv_capacity(start_pos as usize, seq, self.cfg.max_seq_len)?;
         let ctx = backend.context();
         self.ensure(ctx.device_id(), seq, false)?;
         let cache_len_preview = kv.seq_len();
@@ -478,7 +483,7 @@ impl PrefillWorkspace {
                 fused_residual_rms_norm(
                     ctx,
                     &x,
-                    self.attn_proj.as_ref().unwrap(),
+                    &attn_proj,
                     layer.ffn_norm_weight,
                     &ffn_norm,
                     seq,
@@ -568,7 +573,7 @@ impl PrefillWorkspace {
                     fused_residual_rms_norm(
                         ctx,
                         &x,
-                        self.mlp_out.as_ref().unwrap(),
+                        &mlp_out,
                         weights.layers[layer_idx + 1].attn_norm_weight,
                         &norm,
                         seq,
@@ -583,7 +588,7 @@ impl PrefillWorkspace {
                     fused_residual_rms_norm(
                         ctx,
                         &x,
-                        self.mlp_out.as_ref().unwrap(),
+                        &mlp_out,
                         weights.output_norm_weight,
                         &norm,
                         seq,
@@ -794,4 +799,37 @@ fn fused_residual_rms_norm(
             eps,
         },
     )
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::workspace_capacity;
+    use apxinf_core::DType;
+
+    #[test]
+    fn odd_prompt_lengths_need_a_strict_view() {
+        let hidden = 2048;
+        let elem = DType::BF16.size_in_bytes();
+        for seq in [127, 129, 513] {
+            let cap = workspace_capacity(seq);
+            assert_ne!(
+                cap,
+                seq,
+                "seq={seq} must round up so the full buffer is larger than the live rows"
+            );
+            assert_ne!(
+                seq * hidden * elem,
+                cap * hidden * elem,
+                "seq={seq}: fused RMS as_tensor would reject the unviewed buffer"
+            );
+        }
+        let long_cap = workspace_capacity(2048);
+        let short = 129;
+        assert!(long_cap > short);
+        assert_ne!(
+            short * hidden * elem,
+            long_cap * hidden * elem,
+            "a 2048-token workspace reused for 129 tokens still needs the seq-length view"
+        );
+    }
 }

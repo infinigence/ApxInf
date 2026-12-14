@@ -120,6 +120,57 @@ fn golden_eager_graph_prefill_match_c2() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires MiniCPM5-2B checkpoint and a CUDA GPU"]
+fn prefill_odd_lengths_and_workspace_reuse() -> Result<()> {
+    let checkpoint = PathBuf::from(
+        std::env::var_os("APXINF_MINICPM5_CHECKPOINT")
+            .expect("set APXINF_MINICPM5_CHECKPOINT to the MiniCPM5-2B directory"),
+    );
+    let backend = create_backend(Device::Cuda(0))?;
+    let mut model = load_native(&checkpoint, Device::Cuda(0), backend, &LoadOptions::default())?;
+    assert_eq!(
+        model.preparation_status().kv_capacity,
+        Some(super::CONTEXT_CAPACITY)
+    );
+    assert_eq!(model.sequence_capacity(), Some(super::CONTEXT_CAPACITY));
+
+    let overflow_prompt = vec![1u32; 65_536];
+    let overflow = model.generate_streaming(
+        LlmInput::text(&overflow_prompt),
+        512,
+        |_| {},
+        None,
+    );
+    let error = overflow.expect_err("65536+512 must be rejected before prefill");
+    assert!(
+        error.to_string().contains("runtime KV capacity is 65792"),
+        "{error}"
+    );
+
+    for n in [127, 129, 513] {
+        let ids: Vec<u32> = (0..n as u32).map(|i| i % 256).collect();
+        model.reset();
+        let prefill = model.prefill(LlmInput::text(&ids))?;
+        assert_eq!(prefill.shape().dims(), &[1, model.vocab_size()]);
+        model.reset();
+        let full = model.forward(&ids, 0)?;
+        assert_eq!(full.shape().dims(), &[n, model.vocab_size()]);
+    }
+
+    model.reset();
+    let long: Vec<u32> = (0..2048).map(|i| i as u32 % 256).collect();
+    let _ = model.prefill(LlmInput::text(&long))?;
+    model.reset();
+    let short: Vec<u32> = (0..129).map(|i| i as u32 % 256).collect();
+    let reused = model.prefill(LlmInput::text(&short))?;
+    assert_eq!(reused.shape().dims(), &[1, model.vocab_size()]);
+    model.reset();
+    let rows = model.last_hidden_rows(&short)?;
+    assert_eq!(rows.len(), 43);
+    Ok(())
+}
+
 fn greedy_256(model: &mut MiniCpm5, prompt: &[u32]) -> Result<Vec<u32>> {
     let (tokens, _) = model.generate_streaming(LlmInput::text(prompt), 256, |_| {}, None)?;
     Ok(tokens)

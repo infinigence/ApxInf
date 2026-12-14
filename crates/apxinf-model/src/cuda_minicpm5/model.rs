@@ -12,7 +12,7 @@ use super::decode_graph::{DecodeGraph, DecodeGraphConfig, DecodeGraphWeights, De
 use super::prefill::PrefillWorkspace;
 use super::weights::{LayerWeights, Weights};
 use crate::accelerator::downcast_cuda_new as cuda_backend;
-use crate::llm_trait::{LlmInput, LlmTrait};
+use crate::llm_trait::{LlmInput, LlmTrait, TextPreparationStatus};
 
 pub struct MiniCpm5 {
     config: Config,
@@ -97,6 +97,7 @@ impl MiniCpm5 {
         {
             return Err(Error::Contract("MiniCPM5 token id exceeds vocab"));
         }
+        self.config.admit_span(0, token_ids.len())?;
         let weights = Self::graph_weights(&self.weights);
         let cb = cuda_backend(&*self.backend)
             .ok_or_else(|| Error::Contract("MiniCPM5 CUDA requires the cuda-new backend"))?;
@@ -126,6 +127,7 @@ impl LlmTrait for MiniCpm5 {
         {
             return Err(Error::Contract("MiniCPM5 token id exceeds vocab"));
         }
+        self.config.admit_span(start_pos as usize, seq_len)?;
         if seq_len == 1 {
             let weights = Self::graph_weights(&self.weights);
             let cb = cuda_backend(&*self.backend)
@@ -157,11 +159,16 @@ impl LlmTrait for MiniCpm5 {
         {
             return Err(Error::Contract("MiniCPM5 token id exceeds vocab"));
         }
+        self.config.admit_span(0, input.token_ids.len())?;
         let weights = Self::graph_weights(&self.weights);
         let cb = cuda_backend(&*self.backend)
             .ok_or_else(|| Error::Contract("MiniCPM5 CUDA requires the cuda-new backend"))?;
         self.prefill
             .last_logits(cb, &weights, &mut *self.kv, input.token_ids, 0)
+    }
+
+    fn preparation_status(&self) -> TextPreparationStatus {
+        text_preparation_status(&self.config)
     }
 
     fn backend(&self) -> &dyn Backend {
@@ -189,6 +196,15 @@ impl LlmTrait for MiniCpm5 {
 
     fn vocab_size(&self) -> usize {
         self.config.vocab_size
+    }
+}
+
+fn text_preparation_status(config: &Config) -> TextPreparationStatus {
+    TextPreparationStatus {
+        implementation: "apxinf/minicpm5/cuda",
+        variant: Some("bf16"),
+        kv_capacity: Some(config.kv_capacity()),
+        ..Default::default()
     }
 }
 
@@ -298,4 +314,19 @@ fn transfer_weights(weights: &Weights, backend: &dyn Backend) -> Result<Weights>
         output_norm_weight: backend.to_device(&weights.output_norm_weight)?,
         output_weight: backend.to_device(&weights.output_weight)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::config::{official_config_json, Config, CONTEXT_CAPACITY};
+    use super::text_preparation_status;
+
+    #[test]
+    fn preparation_status_exposes_allocated_kv_capacity() {
+        let config = Config::from_json(&official_config_json()).unwrap();
+        let status = text_preparation_status(&config);
+        assert_eq!(status.kv_capacity, Some(CONTEXT_CAPACITY));
+        assert_eq!(status.implementation, "apxinf/minicpm5/cuda");
+        assert_eq!(status.variant, Some("bf16"));
+    }
 }

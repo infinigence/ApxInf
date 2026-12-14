@@ -904,6 +904,7 @@ impl DecodeGraph {
         token: u32,
         pos: u32,
     ) -> Result<Tensor> {
+        super::config::validate_kv_capacity(pos as usize, 1, self.config.max_seq_len)?;
         let ctx = backend.context();
         let bucket_kv_len = self.bucket_for(pos);
         let vocab = self.config.vocab_size;

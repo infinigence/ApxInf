@@ -42,6 +42,10 @@ impl Config {
         self.max_position_embeddings.min(CONTEXT_CAPACITY)
     }
 
+    pub fn admit_span(&self, start: usize, len: usize) -> Result<()> {
+        validate_kv_capacity(start, len, self.kv_capacity())
+    }
+
     pub fn from_json(raw: &str) -> Result<Self> {
         let value: serde_json::Value = serde_json::from_str(raw)
             .map_err(|e| Error::Other(format!("MiniCPM5 config: {e}")))?;
@@ -165,6 +169,18 @@ fn eos_ids_from(value: &serde_json::Value) -> Vec<u32> {
     }
 }
 
+pub(crate) fn validate_kv_capacity(start: usize, len: usize, capacity: usize) -> Result<()> {
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| Error::Other("MiniCPM5 sequence length overflow".into()))?;
+    if end > capacity {
+        return Err(Error::Other(format!(
+            "sequence {end} exceeds the KV capacity {capacity}"
+        )));
+    }
+    Ok(())
+}
+
 /// Official MiniCPM5-2B stores θ inside `rope_scaling` / `rope_parameters`
 /// with `rope_type=default`. Real scaling (YaRN factor, llama3, etc.) is rejected.
 fn scaling_is_unscaled(value: Option<&serde_json::Value>) -> bool {
@@ -182,28 +198,33 @@ fn scaling_is_unscaled(value: Option<&serde_json::Value>) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) fn official_config_json() -> String {
+    serde_json::json!({
+        "model_type": "llama",
+        "hidden_size": 2048,
+        "intermediate_size": 6144,
+        "num_hidden_layers": 42,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "head_dim": 128,
+        "vocab_size": 130560,
+        "max_position_embeddings": 131072,
+        "rms_norm_eps": 1e-6,
+        "tie_word_embeddings": false,
+        "hidden_act": "silu",
+        "eos_token_id": [1, 130073],
+        "rope_scaling": {"rope_theta": 5000000, "rope_type": "default"},
+        "rope_parameters": {"rope_theta": 5000000, "rope_type": "default"},
+    })
+    .to_string()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     fn official_json() -> String {
-        serde_json::json!({
-            "model_type": "llama",
-            "hidden_size": 2048,
-            "intermediate_size": 6144,
-            "num_hidden_layers": 42,
-            "num_attention_heads": 16,
-            "num_key_value_heads": 2,
-            "head_dim": 128,
-            "vocab_size": 130560,
-            "max_position_embeddings": 131072,
-            "rms_norm_eps": 1e-6,
-            "tie_word_embeddings": false,
-            "hidden_act": "silu",
-            "eos_token_id": [1, 130073],
-            "rope_scaling": {"rope_theta": 5000000, "rope_type": "default"},
-            "rope_parameters": {"rope_theta": 5000000, "rope_type": "default"},
-        })
-        .to_string()
+        official_config_json()
     }
 
     #[test]
@@ -214,6 +235,21 @@ mod tests {
         assert_eq!(config.kv_dim(), 256);
         assert_eq!(config.kv_capacity(), CONTEXT_CAPACITY);
         assert_eq!(config.eos_token_ids, EOS_TOKEN_IDS);
+    }
+
+    #[test]
+    fn kv_capacity_accepts_boundary_and_rejects_oversized() {
+        assert!(validate_kv_capacity(0, CONTEXT_CAPACITY, CONTEXT_CAPACITY).is_ok());
+        let error = validate_kv_capacity(0, CONTEXT_CAPACITY + 1, CONTEXT_CAPACITY).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("sequence 65793 exceeds the KV capacity 65792"));
+        assert!(validate_kv_capacity(CONTEXT_CAPACITY - 1, 1, CONTEXT_CAPACITY).is_ok());
+        assert!(validate_kv_capacity(CONTEXT_CAPACITY, 1, CONTEXT_CAPACITY).is_err());
+        assert!(validate_kv_capacity(usize::MAX, 1, usize::MAX).is_err());
+        let config = Config::from_json(&official_json()).unwrap();
+        assert!(config.admit_span(0, CONTEXT_CAPACITY).is_ok());
+        assert!(config.admit_span(0, CONTEXT_CAPACITY + 1).is_err());
     }
 
     #[test]
