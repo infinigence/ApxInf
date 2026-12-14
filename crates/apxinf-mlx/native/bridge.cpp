@@ -1,4 +1,7 @@
 #include "bridge.h"
+#include "mps_graph.h"
+#include <mlx/backend/metal/device.h>
+#include <mlx/primitives.h>
 #include <mlx/mlx.h>
 #include <mlx/compile.h>
 #include <mlx/fast.h>
@@ -13,6 +16,135 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <math.h>
+
+void apx_mlx_sincos_f32(float angle, float* sine, float* cosine) {
+    __sincosf(angle, sine, cosine);
+}
+
+void apx_mlx_sincos_f64(double angle, double* sine, double* cosine) {
+    __sincos(angle, sine, cosine);
+}
+
+namespace apxinf {
+namespace core = mlx::core;
+
+class MpsOperation final : public core::UnaryPrimitive {
+    std::unique_ptr<MpsPlan> plan;
+    core::Shape output_shape;
+    const char *label;
+
+public:
+    MpsOperation(core::Stream stream, std::unique_ptr<MpsPlan> operation,
+                 core::Shape shape, const char *name)
+        : UnaryPrimitive(stream), plan(std::move(operation)), output_shape(std::move(shape)), label(name) {}
+
+    const char *name() const override { return label; }
+    std::vector<core::Shape> output_shapes(const std::vector<core::array>&) override {
+        return {output_shape};
+    }
+    void eval_cpu(const std::vector<core::array>&, core::array&) override {
+        throw std::invalid_argument("MPSGraph requires Metal");
+    }
+    void eval_gpu(const std::vector<core::array> &inputs, core::array &output) override {
+        for (const auto &value : inputs) {
+            if (!value.flags().row_contiguous || value.offset() != 0 || value.nbytes() > value.buffer_size())
+                throw std::invalid_argument("MPSGraph expects dense buffers without offsets");
+        }
+        output.set_data(core::allocator::malloc(output.nbytes()));
+        auto &encoder = core::metal::get_command_encoder(stream());
+        for (size_t index = 0; index < inputs.size(); ++index)
+            encoder.set_input_array(inputs[index], static_cast<int>(index));
+        encoder.end_encoding();
+        plan->encode(encoder.get_command_buffer(), inputs[0].buffer().ptr(), inputs[1].buffer().ptr(),
+                     inputs.size() == 3 ? inputs[2].buffer().ptr() : nullptr, output.buffer().ptr());
+        encoder.set_output_array(output, 0);
+        encoder.end_encoding();
+    }
+};
+
+core::array conv1d(const std::vector<core::array> &inputs, int stride, int padding, int dilation,
+                   bool transpose, core::Stream stream) {
+    const auto &source = inputs.at(0);
+    const auto &weight = inputs.at(1);
+    if (source.ndim() != 3 || weight.ndim() != 3 || inputs.size() > 3 ||
+        source.dtype() != core::float32 || weight.dtype() != core::float32 ||
+        source.shape(2) != weight.shape(transpose ? 0 : 1) ||
+        stride <= 0 || padding < 0 || dilation <= 0 || (transpose && dilation != 1))
+        throw std::invalid_argument("invalid Metal Conv1D inputs");
+    const int outputs = weight.shape(transpose ? 1 : 0);
+    const int kernel = weight.shape(2);
+    const bool with_bias = inputs.size() == 3;
+    if (with_bias && (inputs[2].ndim() != 1 || inputs[2].shape(0) != outputs ||
+                      inputs[2].dtype() != core::float32))
+        throw std::invalid_argument("invalid Metal Conv1D bias");
+    const int64_t length = source.shape(1);
+    const int64_t extent = int64_t(kernel - 1) * dilation + 1;
+    const int64_t padded = length + 2LL * padding;
+    const int64_t result = transpose ? (length - 1) * stride + extent - 2LL * padding :
+        (padded - extent) / stride + 1;
+    if ((!transpose && padded < extent) || result < 1 || result > INT32_MAX ||
+        source.shape(0) < 1 || outputs < 1 || source.shape(0) > INT32_MAX / result / outputs)
+        throw std::invalid_argument("Metal Conv1D output extent out of range");
+    Conv1dSpec spec{source.shape(0), source.shape(1), source.shape(2), outputs,
+                    kernel, stride, padding, dilation, int(result), transpose, with_bias};
+    core::Shape shape{spec.batch, spec.result_length, outputs};
+    auto op = std::make_shared<MpsOperation>(stream, make_conv1d(spec), shape, "Conv1dF32");
+    return core::array(shape, core::float32, std::move(op), inputs);
+}
+
+core::array conv3d(const std::vector<core::array> &inputs, const Stride &stride, core::Stream stream) {
+    const auto &source = inputs.at(0);
+    const auto &weights = inputs.at(1);
+    const auto &bias = inputs.at(2);
+    if (source.ndim() != 5 || weights.ndim() != 5 || bias.ndim() != 1 ||
+        source.shape(4) != weights.shape(1) || weights.shape(0) != bias.shape(0) ||
+        source.dtype() != core::float32 || weights.dtype() != core::float32 || bias.dtype() != core::float32)
+        throw std::invalid_argument("expected NDHWC, OIDHW and bias in float32");
+    Volume input, filter, output;
+    std::copy_n(source.shape().begin(), 5, input.begin());
+    std::copy_n(weights.shape().begin(), 5, filter.begin());
+    output[0] = input[0];
+    output[4] = filter[0];
+    for (int axis = 0; axis < 3; ++axis) {
+        if (stride[axis] <= 0 || filter[axis+2] <= 0 || input[axis+1] < filter[axis+2])
+            throw std::invalid_argument("invalid Conv3D kernel or stride");
+        output[axis+1] = 1 + (input[axis+1] - filter[axis+2]) / stride[axis];
+    }
+    core::Shape shape(output.begin(), output.end());
+    auto op = std::make_shared<MpsOperation>(stream, make_conv3d(input, filter, output, stride), shape, "Conv3dF32");
+    return core::array(shape, core::float32, std::move(op), inputs);
+}
+
+core::array self_attention(const std::vector<core::array> &inputs, core::Stream stream) {
+    auto shape = inputs.at(0).shape();
+    auto dtype = inputs.at(0).dtype();
+    if (inputs.size() != 3 || shape.size() != 3 || (dtype != core::bfloat16 && dtype != core::float32))
+        throw std::invalid_argument("expected three rank-three BF16 or F32 operands");
+    for (const auto &operand : inputs) {
+        if (operand.shape() != shape || operand.dtype() != dtype)
+            throw std::invalid_argument("incompatible self-attention operands");
+    }
+    auto plan = make_attention(shape[0], shape[1], shape[2], dtype == core::bfloat16);
+    auto op = std::make_shared<MpsOperation>(stream, std::move(plan), shape, "SelfAttention");
+    return core::array(shape, dtype, std::move(op), inputs);
+}
+
+core::array linear(const std::vector<core::array> &inputs, core::Stream stream) {
+    const auto &source = inputs.at(0);
+    const auto &weight = inputs.at(1);
+    const auto dtype = source.dtype();
+    if (inputs.size() > 3 || source.ndim() != 2 || weight.ndim() != 2 ||
+        source.shape(1) != weight.shape(1) || (dtype != core::bfloat16 && dtype != core::float32) ||
+        weight.dtype() != dtype || (inputs.size() == 3 &&
+        (inputs[2].dtype() != dtype || inputs[2].ndim() != 1 || inputs[2].shape(0) != weight.shape(0))))
+        throw std::invalid_argument("invalid Metal linear inputs");
+    core::Shape shape{source.shape(0), weight.shape(0)};
+    auto plan = make_linear(shape[0], source.shape(1), shape[1], inputs.size() == 3, dtype == core::bfloat16);
+    auto op = std::make_shared<MpsOperation>(stream, std::move(plan), shape, "MpsLinear");
+    return core::array(shape, dtype, std::move(op), inputs);
+}
+}
 namespace mx = mlx::core;
 namespace {
 thread_local std::string last_error;
@@ -138,6 +270,10 @@ int apx_mlx_op(void* stream,int32_t op,const void* const* inputs,size_t count,co
  case 60:return mx::conv_transpose1d(a.at(0),a.at(1),i(0),i(1),i(2),i(3),i(4),s);
  case 61:return mx::random::split(a.at(0),2,s);
  case 62:return mx::random::categorical(a.at(0),i(0),a.at(1),s);
+ case 63:return apxinf::conv3d(a,{i(0),i(1),i(2)},s);
+ case 64:return apxinf::linear(a,s);
+ case 65:return apxinf::self_attention(a,s);
+ case 66:return apxinf::conv1d(a,i(0),i(1),i(2),i(3)!=0,s);
  default:throw std::invalid_argument("unknown MLX bridge operation");}}();
  *out=new A(std::move(result));CATCH}
 int apx_mlx_compile_new(apx_mlx_callback cb,void* ctx,size_t outputs,int32_t shapeless,void** out){TRY

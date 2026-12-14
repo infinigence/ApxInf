@@ -676,6 +676,98 @@ impl Array {
         }
         self.stream().op(53, &[self, weight], &p, &[])
     }
+    pub fn mps_self_attention_bf16(&self, key: &Self, value: &Self) -> Result<Self> {
+        self.mps_self_attention(key, value, MlxDType::BF16)
+    }
+
+    pub fn mps_self_attention_f32(&self, key: &Self, value: &Self) -> Result<Self> {
+        self.mps_self_attention(key, value, MlxDType::F32)
+    }
+
+    fn mps_self_attention(&self, key: &Self, value: &Self, dtype: MlxDType) -> Result<Self> {
+        if self.stream().metal_index().is_none()
+            || self.shape().len() != 3 || self.shape().contains(&0)
+            || self.numel() > i32::MAX as usize
+            || [self, key, value].iter().any(|array| array.shape() != self.shape() || array.dtype() != dtype)
+        {
+            return Err(error("expected matching [tokens, heads, width] Metal self-attention inputs"));
+        }
+        self.stream().op(65, &[self, key, value], &[], &[])
+    }
+
+    pub fn mps_linear_bf16(&self, weight: &Self, bias: Option<&Self>) -> Result<Self> {
+        self.mps_linear(weight, bias, MlxDType::BF16)
+    }
+
+    pub fn mps_linear_f32(&self, weight: &Self, bias: Option<&Self>) -> Result<Self> {
+        self.mps_linear(weight, bias, MlxDType::F32)
+    }
+
+    fn mps_linear(&self, weight: &Self, bias: Option<&Self>, dtype: MlxDType) -> Result<Self> {
+        let [rows, width] = *self.shape() else {
+            return Err(error("Metal projection expects a matrix"));
+        };
+        let [outputs, columns] = *weight.shape() else {
+            return Err(error("Metal projection expects an output-major weight matrix"));
+        };
+        if self.stream().metal_index().is_none()
+            || [rows, width, outputs].contains(&0)
+            || width != columns
+            || self.dtype() != dtype
+            || weight.dtype() != dtype
+            || bias.is_some_and(|array| array.dtype() != dtype || array.shape() != [outputs])
+            || rows > i32::MAX as usize / outputs
+        {
+            return Err(error("invalid Metal projection operands"));
+        }
+        match bias {
+            Some(offset) => self.stream().op(64, &[self, weight, offset], &[], &[]),
+            None => self.stream().op(64, &[self, weight], &[], &[]),
+        }
+    }
+
+    pub fn mps_conv1d_f32(
+        &self,
+        weight: &Self,
+        bias: Option<&Self>,
+        stride: usize,
+        padding: usize,
+        dilation: usize,
+        transpose: bool,
+    ) -> Result<Self> {
+        if self.stream().metal_index().is_none()
+            || [self, weight].iter().any(|array| {
+                array.dtype() != MlxDType::F32 || array.shape().len() != 3 || array.shape().contains(&0)
+            })
+        {
+            return Err(error("expected nonempty FP32 Metal Conv1D tensors"));
+        }
+        let params = dims(&[stride, padding, dilation, usize::from(transpose)])?;
+        match bias {
+            Some(offset) => self.stream().op(66, &[self, weight, offset], &params, &[]),
+            None => self.stream().op(66, &[self, weight], &params, &[]),
+        }
+    }
+
+    pub fn conv3d_f32(&self, weight: &Self, bias: &Self, stride: [usize; 3]) -> Result<Self> {
+        let [batch, depth, height, width, channels] = *self.shape() else {
+            return Err(error("Conv3D expects NDHWC input"));
+        };
+        let [outputs, inputs, kd, kh, kw] = *weight.shape() else {
+            return Err(error("Conv3D expects OIDHW weight"));
+        };
+        if self.stream().metal_index().is_none()
+            || [self, weight, bias].iter().any(|value| value.dtype() != MlxDType::F32 || value.shape().contains(&0))
+            || inputs != channels || bias.shape() != [outputs] || stride.contains(&0)
+            || depth < kd || height < kh || width < kw
+        {
+            return Err(error("invalid Metal Conv3D operands or stride"));
+        }
+        let result = [batch, 1+(depth-kd)/stride[0], 1+(height-kh)/stride[1], 1+(width-kw)/stride[2], outputs];
+        count(&result)?.checked_mul(4).ok_or_else(|| error("Conv3D byte count overflow"))?;
+        self.stream().op(63, &[self, weight, bias], &dims(&stride)?, &[])
+    }
+
     /// The MLX threefry PRNG key for `seed`, as `mx.random.key(seed)`.
     pub fn random_key(stream: &Stream, seed: u64) -> Result<Self> {
         stream.op(

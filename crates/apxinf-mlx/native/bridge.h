@@ -5,6 +5,8 @@
 extern "C" {
 #endif
 const char* apx_mlx_error(void);
+void apx_mlx_sincos_f32(float angle, float* sine, float* cosine);
+void apx_mlx_sincos_f64(double angle, double* sine, double* cosine);
 int apx_mlx_stream_new(int32_t gpu, int32_t index, void** out);
 void apx_mlx_stream_free(void* stream);
 int apx_mlx_default_cache_limit(size_t limit);

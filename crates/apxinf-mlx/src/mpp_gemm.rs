@@ -11,6 +11,64 @@ pub struct MppBf16GemmNt {
     kernel: MetalKernel,
 }
 
+pub struct MppBf16Projection(MetalKernel);
+
+impl MppBf16Projection {
+    pub fn new(stream: &Stream) -> Result<Self> {
+        if stream.metal_caps().map(|caps| caps.architecture.as_str()) != Some("applegpu_g17d") {
+            return Err(Error::Contract(
+                "dynamic BF16 projection requires applegpu_g17d",
+            ));
+        }
+        Ok(Self(MetalKernel::new(
+            stream,
+            "apxinf_dynamic_bf16_projection",
+            &["source", "weights"],
+            &["projected"],
+            include_str!("../native/dynamic_bf16_projection.metal"),
+            include_str!("../native/metal_tensor_mpp.h"),
+        )?))
+    }
+
+    pub fn call(&self, input: &Array, weight: &Array) -> Result<Array> {
+        let [rows, width] = *input.shape() else {
+            return Err(Error::Contract("projection input must be a matrix"));
+        };
+        let [outputs, columns] = *weight.shape() else {
+            return Err(Error::Contract("projection weights must be a matrix"));
+        };
+        if input.dtype() != MlxDType::BF16
+            || weight.dtype() != MlxDType::BF16
+            || columns != width
+            || [rows, width, outputs].contains(&0)
+            || width % 32 != 0
+            || outputs % 64 != 0
+            || input.numel() > i32::MAX as usize
+            || weight.numel() > i32::MAX as usize
+            || rows > i32::MAX as usize / outputs
+        {
+            return Err(Error::Contract("invalid dynamic BF16 projection geometry"));
+        }
+        let results = unsafe {
+            self.0.call(
+                &[input.clone(), weight.clone()],
+                &[(&[rows, outputs], MlxDType::BF16)],
+                [outputs / 64 * 128, rows.div_ceil(128), 1],
+                [128, 1, 1],
+                &[
+                    ("ROWS", TemplateArg::Int(rows as i32)),
+                    ("WIDTH", TemplateArg::Int(width as i32)),
+                    ("OUTPUTS", TemplateArg::Int(outputs as i32)),
+                ],
+            )?
+        };
+        results
+            .into_iter()
+            .next()
+            .ok_or(Error::Contract("missing dynamic BF16 projection"))
+    }
+}
+
 impl MppBf16GemmNt {
     pub fn new(stream: &Stream) -> Result<Self> {
         Ok(Self {

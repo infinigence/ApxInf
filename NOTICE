@@ -25,6 +25,10 @@ GEMMs, are adapted from EngineTailor (MIT), Copyright 2026 Haiyan Qin.
 The Qwen-Image MetalPerformancePrimitives BF16 GEMM kernel is adapted from
 EngineTailor (MIT), Copyright 2026 Haiyan Qin.
 
+The signed row quantization and Metal integer projections adapt portions of
+EngineTailor (MIT), Copyright 2026 Haiyan Qin, and h3.c (MIT),
+Copyright (c) 2026 Salvatore Sanfilippo.
+
 The metal_qwen3_tts cast boundaries and the SwiGLU GEMV kernels are adapted
 from EngineTailor (MIT), Copyright 2026 Haiyan Qin.
 

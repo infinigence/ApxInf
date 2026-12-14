@@ -1,0 +1,237 @@
+use super::schedule::DenoisingSchedule;
+use apxinf_core::{Error, Result};
+use apxinf_loader::safetensors::safetensors_files;
+use apxinf_mlx::fusions::{PackedInt8Rows, RowInt8, SiluF32};
+use apxinf_mlx::{load_safetensors, Array, MlxDType, Stream};
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+
+pub(super) const HIDDEN: usize = 5376;
+pub(super) const INNER: usize = 56 * 128;
+pub(super) const FFN: usize = 14336;
+pub(super) const BLOCKS: usize = 50;
+const TIME_WIDTH: usize = 2688;
+
+#[derive(Deserialize)]
+struct Geometry {
+    #[serde(rename = "_class_name")]
+    class: String,
+    num_layers: usize,
+    hidden_size: usize,
+    num_attention_heads: usize,
+    attention_head_dim: usize,
+    ffn_hidden_size: usize,
+}
+
+pub struct DitWeights {
+    stream: Stream,
+    shards: Vec<PathBuf>,
+    quantizer: RowInt8,
+}
+
+pub struct DitProjections {
+    pub qkv: PackedInt8Rows,
+    pub attention_out: PackedInt8Rows,
+    pub gate_up: PackedInt8Rows,
+    pub down: PackedInt8Rows,
+}
+
+pub(super) struct NormWeights {
+    pub attention: Array,
+    pub mlp: Array,
+    pub query: Array,
+    pub key: Array,
+}
+
+pub(super) struct PatchWeights {
+    pub video_in: [Array; 2],
+    pub audio_in: [Array; 2],
+    pub video_out: [Array; 2],
+    pub audio_out: [Array; 2],
+    pub final_gain: Array,
+}
+
+pub struct Modulation {
+    pub blocks: Vec<Array>,
+    pub output: Array,
+}
+
+impl DitWeights {
+    pub(super) fn norms(&self, block: usize) -> Result<NormWeights> {
+        let prefix = format!("blocks.{block}.");
+        let mut weights = load_safetensors(&self.stream, &self.shards, |name| {
+            name.starts_with(&prefix) && name.contains("norm")
+        })?;
+        let mut get = |suffix: &str, channels: usize| -> Result<Array> {
+            let name = format!("{prefix}{suffix}.weight");
+            let tensor = weights
+                .remove(&name)
+                .ok_or_else(|| Error::Other(format!("missing {name}")))?;
+            if tensor.shape() != [channels] || tensor.dtype() != MlxDType::BF16 {
+                return Err(Error::Other(format!("invalid BF16 vector {name}")));
+            }
+            Ok(tensor)
+        };
+        Ok(NormWeights {
+            attention: get("norm1", HIDDEN)?,
+            mlp: get("norm2", HIDDEN)?,
+            query: get("attn.q_norm", 128)?,
+            key: get("attn.k_norm", 128)?,
+        })
+    }
+
+    pub(super) fn patch_weights(&self) -> Result<PatchWeights> {
+        let key = "final_layer.norm.weight";
+        let mut tensors = load_safetensors(&self.stream, &self.shards, |name| name == key)?;
+        let final_gain = tensors
+            .remove(key)
+            .ok_or(Error::Contract("missing final DiT RMS gain"))?;
+        if final_gain.shape() != [HIDDEN] || final_gain.dtype() != MlxDType::BF16 {
+            return Err(Error::Contract("invalid final DiT RMS gain"));
+        }
+        let output = |prefix: &str, channels: usize| -> Result<[Array; 2]> {
+            let [weight, bias] = self.affine(prefix, channels, HIDDEN, MlxDType::F32)?;
+            Ok([weight.cast(MlxDType::BF16)?, bias.cast(MlxDType::BF16)?])
+        };
+        Ok(PatchWeights {
+            video_in: self.affine("video_patch_proj", HIDDEN, 96, MlxDType::F32)?,
+            audio_in: self.affine("audio_patch_proj", HIDDEN, 32, MlxDType::F32)?,
+            video_out: output("final_layer.video_out", 96)?,
+            audio_out: output("final_layer.audio_out", 32)?,
+            final_gain,
+        })
+    }
+
+    fn affine(
+        &self,
+        prefix: &str,
+        outputs: usize,
+        inputs: usize,
+        dtype: MlxDType,
+    ) -> Result<[Array; 2]> {
+        let weight_key = format!("{prefix}.weight");
+        let bias_key = format!("{prefix}.bias");
+        let mut params = load_safetensors(&self.stream, &self.shards, |key| {
+            key == weight_key || key == bias_key
+        })?;
+        let mut take = |key: &str, shape: &[usize]| -> Result<Array> {
+            let tensor = params
+                .remove(key)
+                .ok_or_else(|| Error::Other(format!("missing {key}")))?;
+            if tensor.shape() != shape || tensor.dtype() != dtype {
+                return Err(Error::Other(format!(
+                    "expected {dtype:?} {shape:?} for {key}"
+                )));
+            }
+            Ok(tensor)
+        };
+        Ok([
+            take(&weight_key, &[outputs, inputs])?,
+            take(&bias_key, &[outputs])?,
+        ])
+    }
+
+    pub fn rotary_frequencies(&self) -> Result<[f32; 16]> {
+        let mut tensors =
+            load_safetensors(&self.stream, &self.shards, |key| key == "rope.inv_freq")?;
+        let tensor = tensors
+            .remove("rope.inv_freq")
+            .ok_or(Error::Contract("missing RoPE frequencies"))?;
+        if tensor.shape() != [16] || tensor.dtype() != MlxDType::F32 {
+            return Err(Error::Contract("invalid DiT RoPE frequencies"));
+        }
+        tensor
+            .to_f32_vec()?
+            .try_into()
+            .map_err(|_| Error::Contract("invalid RoPE table size"))
+    }
+
+    fn timestep_embedding(&self, schedule: &DenoisingSchedule) -> Result<Array> {
+        let features = schedule.features(&self.stream)?;
+        let [input_weight, input_bias] =
+            self.affine("time_embedder.proj_in", HIDDEN, 256, MlxDType::F32)?;
+        let [output_weight, output_bias] =
+            self.affine("time_embedder.proj_out", TIME_WIDTH, HIDDEN, MlxDType::F32)?;
+        let silu = SiluF32::new(&self.stream)?;
+        let hidden = features.mps_linear_f32(&input_weight, Some(&input_bias))?;
+        let time = silu
+            .call(&hidden)?
+            .mps_linear_f32(&output_weight, Some(&output_bias))?
+            .cast(MlxDType::BF16)?
+            .cast(MlxDType::F32)?;
+        let embedding = silu.call(&time)?.cast(MlxDType::BF16)?;
+        embedding.eval()?;
+        Ok(embedding)
+    }
+
+    pub fn modulation(&self, schedule: &DenoisingSchedule) -> Result<Modulation> {
+        let time = self.timestep_embedding(schedule)?;
+        let rows = time.shape()[0];
+        let project = |prefix: &str, columns: usize| -> Result<Array> {
+            let [weight, bias] = self.affine(prefix, columns, TIME_WIDTH, MlxDType::BF16)?;
+            let result = time.mps_linear_bf16(&weight, Some(&bias))?;
+            result.eval()?;
+            Ok(result)
+        };
+        let mut blocks = Vec::with_capacity(BLOCKS);
+        for block in 0..BLOCKS {
+            let name = format!("blocks.{block}.adaln_proj.linear");
+            blocks.push(project(&name, 3 * 6 * HIDDEN)?.reshape(&[rows * 3, 6, HIDDEN])?);
+        }
+        let output =
+            project("final_layer.adaln_proj.linear", 2 * HIDDEN)?.reshape(&[rows, 2, HIDDEN])?;
+        Ok(Modulation { blocks, output })
+    }
+
+    pub fn open(stream: &Stream, partition: &Path) -> Result<Self> {
+        let directory = partition.join("transformer");
+        let config = directory.join("config.json");
+        let raw = std::fs::read(&config)
+            .map_err(|err| Error::Other(format!("{}: {err}", config.display())))?;
+        let geometry: Geometry = serde_json::from_slice(&raw)
+            .map_err(|err| Error::Other(format!("{}: {err}", config.display())))?;
+        if geometry.class != "MiniMaxH3DiTModel"
+            || geometry.num_layers != BLOCKS
+            || geometry.hidden_size != HIDDEN
+            || geometry.num_attention_heads != 56
+            || geometry.attention_head_dim != 128
+            || geometry.ffn_hidden_size != FFN
+        {
+            return Err(Error::Contract("unsupported MiniMax-H3 DiT geometry"));
+        }
+        Ok(Self {
+            stream: stream.clone(),
+            shards: safetensors_files(&directory).map_err(Error::Other)?,
+            quantizer: RowInt8::new(stream)?,
+        })
+    }
+
+    pub fn prepare_block(&self, block: usize) -> Result<DitProjections> {
+        if block >= BLOCKS {
+            return Err(Error::Contract("MiniMax-H3 DiT block out of range"));
+        }
+        let keys = ["attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"]
+            .map(|name| format!("blocks.{block}.{name}.weight"));
+        let mut tensors = load_safetensors(&self.stream, &self.shards, |name| {
+            keys.iter().any(|key| key == name)
+        })?;
+        let mut pack = |name: &str, shape: [usize; 2]| -> Result<PackedInt8Rows> {
+            let tensor = tensors
+                .remove(name)
+                .ok_or_else(|| Error::Other(format!("missing MiniMax-H3 weight {name}")))?;
+            if tensor.dtype() != MlxDType::BF16 || tensor.shape() != shape {
+                return Err(Error::Other(format!("expected BF16 {shape:?} for {name}")));
+            }
+            let packed = self.quantizer.pack(&tensor)?;
+            self.stream
+                .eval(&[packed.words().clone(), packed.scales().clone()])?;
+            Ok(packed)
+        };
+        Ok(DitProjections {
+            qkv: pack(&keys[0], [3 * INNER, HIDDEN])?,
+            attention_out: pack(&keys[1], [HIDDEN, INNER])?,
+            gate_up: pack(&keys[2], [2 * FFN, HIDDEN])?,
+            down: pack(&keys[3], [HIDDEN, FFN])?,
+        })
+    }
+}

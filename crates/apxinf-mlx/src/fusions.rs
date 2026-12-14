@@ -1,21 +1,185 @@
 //! Safe, shape-bound device fusions with explicit rounding contracts.
 pub use crate::ane_tiles::{AneTileHandoff, AneTileMerge};
+pub use crate::audio_fusions::{AliasFreeSnake, ChannelAffine, WeightNorm};
 pub use crate::causal_conv::CausalDepthwiseConv;
 pub use crate::gate_swiglu::F16GateSwiglu;
 pub use crate::gated_delta::{GatedDeltaLayout, GatedDeltaRecurrence};
 pub use crate::half_split_rope::HalfSplitRope;
 pub use crate::interleaved_qk_norm_rope::InterleavedQkNormRope;
 pub use crate::mpp_f16_gemm::{MppF16Gemm, SplitMppF16Gemm};
-pub use crate::mpp_gemm::MppBf16GemmNt;
+pub use crate::mpp_gemm::{MppBf16GemmNt, MppBf16Projection};
+pub use crate::modulated::{ModulatedRms, OrderedProjection};
+pub use crate::ordered_bf16::GroupedHeadNorm;
+pub use crate::ordered_f32::{ChannelResidual, GroupedRotaryF32, OrderedNormF32, PackedUnorm8, SerialLinearF32, SwiGluF32};
 pub use crate::mrope_rope::MropeHalfSplitRope;
+pub use crate::ordered_bf16::{Bf16Gelu, CausalGqa, OrderedLayerNorm, OrderedRmsNorm, SplitHeadNormRope, SplitQkvRope};
 pub use crate::q4_f16::{
     padded_rows, F16Gemm, PadRowsF16, Q4DecodeArithmetic, Q4RowDecodeF16, Q4TransposeDecode,
     SplitF16Gemm,
 };
 pub use crate::qk_norm_rope::QkNormRope;
+pub use crate::row_int8::{PackedInt8Rows, RowInt8};
 pub use crate::swiglu_gemv::{SwigluMlpGemv, SwigluWeights};
 use crate::{Array, MetalKernel, MlxDType, Stream, TemplateArg};
 use apxinf_core::{Error, Result};
+
+pub struct SiluF32(MetalKernel);
+
+impl SiluF32 {
+    pub fn new(stream: &Stream) -> Result<Self> {
+        Ok(Self(MetalKernel::new(
+            stream,
+            "apxinf_direct_silu_f32",
+            &["values"],
+            &["activated"],
+            include_str!("../native/direct_silu.metal"),
+            "",
+        )?))
+    }
+
+    pub fn call(&self, values: &Array) -> Result<Array> {
+        if values.dtype() != MlxDType::F32 || values.numel() == 0 || values.numel() > i32::MAX as usize {
+            return Err(Error::Contract("expected nonempty F32 SiLU input with i32 indexing"));
+        }
+        let outputs = unsafe {
+            self.0.call(
+                std::slice::from_ref(values),
+                &[(values.shape(), MlxDType::F32)],
+                [values.numel(), 1, 1],
+                [256, 1, 1],
+                &[],
+            )?
+        };
+        outputs.into_iter().next().ok_or(Error::Contract("missing SiLU result"))
+    }
+}
+
+pub struct ScaledAddF32(MetalKernel);
+
+impl ScaledAddF32 {
+    pub fn new(stream: &Stream) -> Result<Self> {
+        Ok(Self(MetalKernel::new(
+            stream,
+            "apxinf_scaled_add_f32",
+            &["base", "update", "scales"],
+            &["combined"],
+            include_str!("../native/scaled_add.metal"),
+            "",
+        )?))
+    }
+
+    pub fn call(&self, base: &Array, update: &Array, scales: &Array) -> Result<Array> {
+        if base.shape() != update.shape() || base.numel() == 0 || base.numel() > i32::MAX as usize
+            || base.dtype() != MlxDType::F32 || !matches!(update.dtype(), MlxDType::F32 | MlxDType::BF16)
+            || scales.dtype() != MlxDType::F32 || scales.shape() != [2]
+        {
+            return Err(Error::Contract("invalid scaled addition operands"));
+        }
+        let outputs = unsafe {
+            self.0.call(
+                &[base.clone(), update.clone(), scales.clone()],
+                &[(base.shape(), MlxDType::F32)],
+                [base.numel(), 1, 1],
+                [256, 1, 1],
+                &[],
+            )?
+        };
+        outputs.into_iter().next().ok_or(Error::Contract("missing scaled addition result"))
+    }
+}
+
+pub struct RampBlend {
+    kernel: MetalKernel,
+}
+
+impl RampBlend {
+    pub fn new(stream: &Stream) -> Result<Self> {
+        Ok(Self {
+            kernel: MetalKernel::new(
+                stream,
+                "apxinf_f32_ramp_blend",
+                &["earlier", "later", "weights"],
+                &["mixed"],
+                include_str!("../native/ramp_blend.metal"),
+                "",
+            )?,
+        })
+    }
+
+    pub fn call(&self, earlier: &Array, later: &Array, weights: &Array, axis: usize) -> Result<Array> {
+        let shape = earlier.shape();
+        if axis >= shape.len()
+            || shape != later.shape()
+            || weights.shape() != [shape[axis]]
+            || shape.contains(&0)
+            || earlier.numel() > i32::MAX as usize
+            || [earlier, later, weights].iter().any(|input| input.dtype() != MlxDType::F32)
+        {
+            return Err(Error::Contract("invalid F32 ramp blend geometry or dtype"));
+        }
+        let inner = shape[axis + 1..].iter().product::<usize>();
+        let outputs = unsafe {
+            self.kernel.call(
+                &[earlier.clone(), later.clone(), weights.clone()],
+                &[(shape, MlxDType::F32)],
+                [earlier.numel(), 1, 1],
+                [256, 1, 1],
+                &[
+                    ("INNER", TemplateArg::Int(inner as i32)),
+                    ("SPAN", TemplateArg::Int(shape[axis] as i32)),
+                ],
+            )?
+        };
+        outputs.into_iter().next().ok_or(Error::Contract("missing ramp blend output"))
+    }
+}
+
+pub struct SpatialGroupNormSilu {
+    kernel: MetalKernel,
+}
+
+impl SpatialGroupNormSilu {
+    pub fn new(stream: &Stream) -> Result<Self> {
+        Ok(Self {
+            kernel: MetalKernel::new(
+                stream,
+                "apxinf_spatial_group_norm_silu",
+                &["source", "weight", "bias"],
+                &["output"],
+                include_str!("../native/spatial_group_norm_silu.metal"),
+                "",
+            )?,
+        })
+    }
+
+    pub fn call(&self, source: &Array, weight: &Array, bias: &Array, groups: usize) -> Result<Array> {
+        let [batch, height, width, channels] = *source.shape() else {
+            return Err(Error::Contract("spatial group normalization needs NHWC input"));
+        };
+        if groups == 0 || channels % groups != 0 || source.shape().contains(&0)
+            || source.numel() > i32::MAX as usize
+            || batch * groups > i32::MAX as usize / 256
+            || weight.shape() != [channels] || bias.shape() != [channels]
+            || [source, weight, bias].iter().any(|array| array.dtype() != MlxDType::F32)
+        {
+            return Err(Error::Contract("invalid F32 spatial group normalization operands"));
+        }
+        let output = unsafe {
+            self.kernel.call(
+                &[source.clone(), weight.clone(), bias.clone()],
+                &[(source.shape(), MlxDType::F32)],
+                [batch * groups * 256, 1, 1],
+                [256, 1, 1],
+                &[
+                    ("GROUPS", TemplateArg::Int(groups as i32)),
+                    ("CHANNELS", TemplateArg::Int(channels as i32)),
+                    ("AREA", TemplateArg::Int((height * width) as i32)),
+                ],
+            )?
+        };
+        output.into_iter().next().ok_or(Error::Contract("missing spatial group normalization output"))
+    }
+}
 
 /// BF16 residual sum and RMSNorm with the normalized value rounded before
 /// BF16 weight multiplication. Returns both consumers in one owned allocation.

@@ -22,7 +22,7 @@ use crate::pi05::Pi05Config;
 use crate::profiling::GenerationProfile;
 use crate::registry;
 use crate::tts_trait::{GeneratedAudio, TtsRequest, TtsTrait};
-use crate::video::{GeneratedVideo, VideoRequest, VideoRuntime};
+use crate::video::{FrameConditionedVideo, GeneratedVideo, VideoRequest, VideoRuntime};
 use crate::vla::{Action, InferenceSpec, PreparedInference, VlaRequest, VlaRuntime};
 
 /// User-level precision policy. Hardware/tactic dispatch remains in kernels.
@@ -340,6 +340,13 @@ impl LoadedModel {
         self.video_mut()?.generate(request)
     }
 
+    pub fn generate_conditioned_video(
+        &mut self,
+        request: &FrameConditionedVideo<'_>,
+    ) -> Result<GeneratedVideo> {
+        self.video_mut()?.generate_conditioned(request)
+    }
+
     pub fn tts_mut(&mut self) -> Result<&mut dyn TtsTrait> {
         match self {
             Self::Tts(model) => Ok(&mut **model),
@@ -502,6 +509,10 @@ impl AutoModel {
         if crate::cuda_minimax_h3::is_package(model_dir) {
             return Ok("minimax-h3".to_owned());
         }
+        #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+        if crate::metal_minimax_h3::is_package(model_dir) {
+            return Ok("metal_minimax_h3".to_owned());
+        }
         let decision_path = model_dir.join("decision_config.json");
         if decision_path.is_file() {
             let raw = std::fs::read_to_string(&decision_path).map_err(|error| {
@@ -622,7 +633,7 @@ impl AutoModel {
         if matches!(
             model_name,
             "minimax-h3" | "minimax-h3-cuda" | "cuda_minimax_h3"
-        ) {
+        ) && !(model_name == "minimax-h3" && matches!(device, Device::Metal(_))) {
             #[cfg(feature = "cuda")]
             return crate::cuda_minimax_h3::load::load_with_cuda_new(path, device, options);
             #[cfg(not(feature = "cuda"))]
@@ -757,7 +768,9 @@ fn exact_recipe_directory(path: &Path) -> PathBuf {
 // Canonical Metal registration is explicit and independent of future backend
 // composition APIs. Preserve selectors used by the initial MLX preview.
 fn metal_registry_name(model_name: &str) -> String {
-    if model_name.starts_with("metal_") {
+    if model_name == "minimax-h3" {
+        "metal_minimax_h3".to_owned()
+    } else if model_name.starts_with("metal_") {
         model_name.to_owned()
     } else {
         format!(
