@@ -390,8 +390,11 @@ class MolmoAct2Policy:
         tactics: Optional[Path | str] = None,
         autotune: bool = False,
         execution: Optional[str] = None,
+        model_variant: Optional[str] = None,
         metadata: Optional[Mapping[str, Any]] = None,
     ) -> "MolmoAct2Policy":
+        if model_variant not in (None, "bf16"):
+            raise ValueError("MolmoAct2 supports only the bf16 model_variant")
         model_dir = Path(model_dir)
         if image_transform is None:
             _resize_backend()  # fail before any weight is loaded when the host resize is unavailable
@@ -421,6 +424,7 @@ class MolmoAct2Policy:
                 tactics=str(tactics) if tactics is not None else None,
                 autotune=bool(autotune),
                 execution=execution,
+                model_variant=model_variant,
             )
         if tokenizer is None:
             tokenizer = _Tokenizer(model_dir)

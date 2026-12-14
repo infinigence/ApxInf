@@ -56,7 +56,8 @@ pub struct LoadOptions {
     /// Legacy selection for model families not yet migrated to model_variant.
     pub precision: ModelPrecision,
     /// Execution policy for VLA runtimes that support choosing how to build
-    /// their implicit plans. `None` leaves the choice to the model family.
+    /// their implicit plans. `None` leaves the choice to the model family;
+    /// [`AutoModel::load_model`] rejects explicit policies on other runtimes.
     pub execution_policy: Option<ExecutionPolicy>,
     /// Optional text-model weight dtype. `None` preserves checkpoint dtype
     /// (except CPU backends, which currently require f32).
@@ -582,6 +583,12 @@ impl AutoModel {
             )));
         }
 
+        if options.execution_policy.is_some() && !supports_execution_policy(model_name, device) {
+            return Err(Error::Other(format!(
+                "model {model_name} does not support execution_policy on {device}"
+            )));
+        }
+
         if matches!(model_name, "pi05" | "pi05-cuda" | "pi05-hip") {
             if device == Device::Cpu && model_name == "pi05" {
                 let config = options.config.as_ref().map(cpu_pi05_config);
@@ -867,6 +874,16 @@ fn family_name(model_name: &str) -> &str {
 // Admission only: supported variant names and precision semantics are owned by
 // each family loader, not a second central implementation registry. A Metal
 // request reaches only a registered `metal_` factory, which parses its variant.
+/// Only admit an explicit policy for loaders that wire it into their implicit runner.
+fn supports_execution_policy(model_name: &str, device: Device) -> bool {
+    cfg!(feature = "cuda")
+        && matches!(device, Device::Cuda(_))
+        && matches!(
+            model_name,
+            "molmoact2" | "molmoact2-cuda" | "cuda_molmoact2" | "cosmos3-edge" | "cuda_cosmos3_edge"
+        )
+}
+
 fn supports_model_variant(model_name: &str, device: Device) -> bool {
     matches!(
         family_name(model_name),
@@ -924,6 +941,39 @@ mod tests {
                     "{family}/{variant}: {error}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn explicit_execution_policy_is_rejected_before_unsupported_load() {
+        for (name, device) in [
+            ("pi05", Device::Cpu),
+            ("pi05", Device::Cuda(0)),
+            ("pi05-cuda", Device::Cuda(0)),
+            ("pi05-hip", Device::Hip(0)),
+            ("molmoact2", Device::Cpu),
+            ("cosmos3-edge", Device::Metal(0)),
+        ] {
+            for policy in [ExecutionPolicy::Eager, ExecutionPolicy::PreferGraph, ExecutionPolicy::RequireGraph] {
+                let options = LoadOptions {
+                    model_name: Some(name.into()),
+                    execution_policy: Some(policy),
+                    ..LoadOptions::default()
+                };
+                let error = AutoModel::load_model(device, "checkpoint-must-not-be-opened", &options)
+                    .err()
+                    .expect("unsupported explicit execution policy must fail");
+                assert_eq!(error.to_string(), Error::Other(format!(
+                    "model {name} does not support execution_policy on {device}"
+                )).to_string());
+            }
+        }
+    }
+
+    #[test]
+    fn cuda_execution_policy_admission_matches_consuming_loaders() {
+        for name in ["molmoact2", "molmoact2-cuda", "cuda_molmoact2", "cosmos3-edge", "cuda_cosmos3_edge"] {
+            assert_eq!(supports_execution_policy(name, Device::Cuda(0)), cfg!(feature = "cuda"), "{name}");
         }
     }
 

@@ -4,7 +4,7 @@
 //! uint8 RGB + token ids
 //!   -> vision / pooling / connector / VLM prefill        (Bf16Blocks::encode, 36 layers of K/V)
 //!   -> context adapter (visible rows, shared K/V projections)   -> one (K, V) per expert block
-//!   -> action expert x `flow_steps` forward Euler steps  (Bf16Blocks::expert_flow)
+//!   -> action expert x `flow_steps` forward Euler steps  (MolmoAct2Model::flow)
 //!   -> normalized padded actions, BF16 [horizon, max_action_dim]
 //! ```
 //! The VLM context and the adapter output belong to one observation: [`MolmoAct2Model::encode`] runs
@@ -91,12 +91,20 @@ impl MolmoAct2Model {
         self.blocks.cast_f32_to_bf16(noise)
     }
 
-    /// The flow over the already encoded context.
+    /// Fixed forward Euler schedule over the already encoded context. Modulation row `step`
+    /// corresponds to `t_i = i / steps` in the cache built for this schedule.
     pub fn flow(&self, noise_bf16: &Tensor, context: &ExpertContext) -> Result<Tensor> {
         if context.layers.len() != self.cfg.expert.layers {
             return Err(Error::Other("MolmoAct2 flow: context does not have one entry per expert block".into()));
         }
-        self.blocks.expert_flow(noise_bf16, &self.cache, context)
+        let steps = self.cfg.expert.flow_steps;
+        let dt = (1.0f64 / steps as f64) as f32;
+        let mut trajectory = self.blocks.expert_initial_trajectory(noise_bf16, &self.cache)?;
+        for step in 0..steps {
+            let velocity = self.blocks.expert_step_velocity(&trajectory, step, &self.cache, context)?;
+            self.blocks.expert_euler_update(&mut trajectory, &velocity, dt)?;
+        }
+        Ok(trajectory)
     }
 
     /// Normalized padded actions as F32 into `out` (`[horizon, max_action_dim]`).

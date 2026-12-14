@@ -26,9 +26,10 @@ camera resize, see below).
 
 The registry keys are `molmoact2`, `molmoact2-cuda` and `cuda_molmoact2`. Central
 `model_variant` admission accepts all three spellings; the family loader owns what
-the variant means: `None`/`"bf16"` is the BF16 profile, anything else (and any
-other precision or `LoadOptions` override) is rejected by the loader before the
-device or any weight is touched. Which **checkpoint** is accepted is decided
+the variant means: omit it or pass `"bf16"` in Rust or through the Python
+`AutoPolicy` and generic CLI. The native loader rejects unsupported precision,
+architecture, weight-layout, calibration, asset, camera and D3 profile overrides
+before touching the device or weights. Which **checkpoint** is accepted is decided
 while `config.json` is parsed, also before any weight is read: a checkpoint with
 `model_type: molmoact2` must describe this profile (`add_action_expert`,
 `action_mode: both`, `state_format: discrete`, no depth reasoning or depth gate,
@@ -44,7 +45,9 @@ noise shape and finiteness) is validated per call, at inference time.
 ```python
 from apxinf.policies import AutoPolicy
 
-policy = AutoPolicy.from_pretrained("/path/to/MolmoAct2-LIBERO", device="cuda:0")  # needs apxinf[molmoact2]
+policy = AutoPolicy.from_pretrained(  # needs apxinf[molmoact2]
+    "/path/to/MolmoAct2-LIBERO", device="cuda:0", model_variant="bf16"
+)
 result = policy.infer({
     "observation.images.image": agentview_rgb,        # uint8 HWC (or CHW), any size
     "observation.images.wrist_image": wrist_rgb,
@@ -72,7 +75,8 @@ checkpoint and `torch`/`torchvision`; options `--execution`, `--tactics`,
 | --- | --- |
 | Resize to 378×378 (bilinear, no antialias), prompt text, state normalization and 256-bin discretization, tokenization, image-token expansion, BOS, post-processing | Python policy (`python/apxinf/apxinf/policies/impls/molmoact2.py`) |
 | uint8 upload, normalization and patchification on the GPU (`RgbToPatchesReciprocal`), vision encoder, pooling connector, VLM prefill | native family (`crates/apxinf-model/src/cuda_molmoact2/model/blocks/bf16.rs`) |
-| Context adapter (36 layers of K/V → per-block cross-attention K/V), action expert, ten Euler steps, publish | native family (`model/blocks/bf16.rs`, `model/mod.rs`) |
+| Ten-step forward Euler schedule and action publication | model orchestration (`model/mod.rs`) |
+| Context adapter (36 layers of K/V → per-block cross-attention K/V), action expert velocity, BF16 Euler scale and add | BF16 blocks (`model/blocks/bf16.rs`) |
 | Request validation, noise handling, plan cache, result ownership | `model_runner/{runner,prepare}.rs` |
 | Checkpoint config, loader options, host/device weights | `config.rs`, `load.rs`, `weights/{host,bf16}.rs` |
 
@@ -281,8 +285,8 @@ private development evidence and are **not** part of the repository; the
 repository carries the maintained tests in *Tests and commands*.
 
 The tolerances are **fixed engineering screens**, not derived error bounds. They
-are not derived from closed-loop sensitivity (never measured), do not bound inputs
-other than the three fixtures, and say nothing about task success.
+were not calibrated against closed-loop sensitivity, do not bound inputs beyond
+the three fixtures, and are not a measure of task success.
 
 1. **Exact (an oracle exists, no tolerance).** Prompt token ids against the
    official processor; the noise fed to the native run against the official
@@ -341,7 +345,7 @@ normalized max-abs 3.9e-3 to 7.8e-3 vs BF16 and 4.3e-3 to 5.3e-3 vs FP32).
 
 The detailed measurements above are historical: they predate removal of the
 acceptance entries, probes, progress logging and numerical taps. A separate
-Thor1 rerun built the review revision and exercised the public policy on all
+Thor1 rerun built `2461441` and exercised the public policy on all
 three frozen fixtures with untuned defaults. Both `require-graph` and prepared
 `eager` matched the official token IDs and resized pixels, and passed the final
 action screen against both references. The two modes produced bit-identical
@@ -350,8 +354,18 @@ error was 0.0078125 against BF16 and 0.0054943 against FP32 (limit 0.04);
 physical errors passed the per-dimension 2 % limits in all cases. This rerun did
 not repeat the internal Euler taps, tuned results, or raw eager comparisons
 above. The maintained checkpoint test below checks native execution behavior,
-not parity against the official reference. No closed-loop task success rate was
-measured for this PR.
+not parity against the official reference.
+
+### LIBERO-10 closed-loop coverage by revision
+
+- `6b91111`: Thor3, native BF16 `RequireGraph`, ten LIBERO-10 tasks with ten
+  initial states each. **93/100** episodes succeeded; seven reached the
+  520-action-step cap and none ended in an execution error.
+- `2461441`: the Thor1 Eager / RequireGraph fixed-input comparison above is
+  open-loop. No closed-loop result was measured for this revision; the 93/100
+  result must not be attributed to it or to later revisions.
+
+The single-suite run is not an official four-suite LIBERO reproduction.
 
 ### Performance
 
@@ -379,9 +393,9 @@ the checkpoint about 17–20 s.
 
 Raw eager takes 14.9–17.5 s per chunk untuned. It creates every native execution
 per call and is **not** an eager baseline; it is not divided into the graph figure.
-No official-implementation timing, roofline analysis or closed-loop measurement
-exists in this work. These are single-machine measurements on a shared Jetson
-Thor, not latency guarantees. A tuned run of the first fixture in an earlier
+No matched official-implementation timing or roofline analysis is provided.
+These are single-machine measurements on a shared Jetson Thor, not latency
+guarantees. A tuned run of the first fixture in an earlier
 measurement series had an unexplained slow phase (graph chunk median 335 ms) and
 is not a steady-state figure; a later series did not reproduce it, which does not
 explain it.
@@ -457,8 +471,9 @@ used to produce reference outputs only. See `NOTICE`. Weights are not distribute
 
 ## Limits
 
-* Closed-loop behaviour, task success rates and any error bound beyond the three
-  fixtures were not measured.
+* Closed-loop task success was measured only on `6b91111` for one suite (see
+  revision coverage above). The three fixed-input fixtures do not establish an
+  error bound beyond those inputs.
 * Results are for the fixed profile (original LIBERO checkpoint, BF16, batch 1, two
   cameras, one crop, horizon 10, ten flow steps) on one Jetson Thor with these
   driver and library versions. Bitwise equality of paths, builds and repeats is a

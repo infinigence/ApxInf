@@ -26,6 +26,15 @@ fn check_options(options: &LoadOptions) -> Result<()> {
             "MolmoAct2 does not accept architecture, weight, calibration, asset or camera overrides".into(),
         ));
     }
+    for (name, value) in [
+        ("weight_layout_budget_bytes", options.weight_layout_budget_bytes),
+        ("d3_text_profile_limit", options.d3_text_profile_limit),
+        ("d3_text_profile_token_budget", options.d3_text_profile_token_budget),
+    ] {
+        if value.is_some() {
+            return Err(Error::Other(format!("MolmoAct2 does not accept {name}")));
+        }
+    }
     Ok(())
 }
 
@@ -80,6 +89,32 @@ mod tests {
             let error = load_with_cuda_new(missing, Device::Cuda(0), &options).err().unwrap();
             let text = error.to_string();
             assert!(text.contains("MolmoAct2"), "{text}");
+        }
+    }
+
+    #[test]
+    fn explicit_layout_and_d3_budgets_fail_before_checkpoint_access() {
+        let missing = Path::new("/nonexistent-molmoact2-checkpoint");
+        assert!(check_options(&LoadOptions::default()).is_ok());
+        for value in [0, 1] {
+            let cases = [
+                (
+                    "weight_layout_budget_bytes",
+                    LoadOptions { weight_layout_budget_bytes: Some(value), ..Default::default() },
+                ),
+                (
+                    "d3_text_profile_limit",
+                    LoadOptions { d3_text_profile_limit: Some(value), ..Default::default() },
+                ),
+                (
+                    "d3_text_profile_token_budget",
+                    LoadOptions { d3_text_profile_token_budget: Some(value), ..Default::default() },
+                ),
+            ];
+            for (name, options) in cases {
+                let error = load_with_cuda_new(missing, Device::Cuda(0), &options).err().unwrap();
+                assert_eq!(error.to_string(), format!("MolmoAct2 does not accept {name}"));
+            }
         }
     }
 

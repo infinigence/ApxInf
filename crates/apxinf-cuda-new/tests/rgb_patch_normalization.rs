@@ -118,7 +118,7 @@ fn output(dtype: DType, rows: usize) -> Result<Tensor, String> {
 fn run_gather(ctx: &CudaContext, semantic: GatherSemantic, dtype: DType, nhwc: bool) -> Result<Vec<f32>, String> {
     let bytes = image(nhwc, 0);
     let input = CudaBuffer::alloc(bytes.len(), 0)?;
-    input.copy_from_host(&bytes)?;
+    input.copy_from_host_on(&bytes, ctx.stream())?;
     let mut out = output(dtype, ROWS)?;
     let mut args = GatherArgs::rgb_to_patches(
         &input,
@@ -213,7 +213,7 @@ fn reciprocal_is_replayed_from_a_captured_graph_with_updated_bytes() {
     let ctx = CudaContext::new(0).unwrap();
     let bytes = image(true, 0);
     let input = CudaBuffer::alloc(bytes.len(), 0).unwrap();
-    input.copy_from_host(&bytes).unwrap();
+    input.copy_from_host_on(&bytes, ctx.stream()).unwrap();
     let out = output(DType::BF16, ROWS).unwrap();
     let graph = capture(&ctx, || {
         let mut target = out.clone();
@@ -227,7 +227,7 @@ fn reciprocal_is_replayed_from_a_captured_graph_with_updated_bytes() {
     })
     .unwrap();
     for shift in [0u8, 1, 127, 200] {
-        input.copy_from_host(&image(true, shift)).unwrap();
+        input.copy_from_host_on(&image(true, shift), ctx.stream()).unwrap();
         graph.replay().unwrap();
         ctx.synchronize().unwrap();
         assert_bits_equal(&read(&out), &expected(Recipe::Reciprocal, DType::BF16, shift), &format!("replay with byte shift {shift}"));
@@ -239,7 +239,7 @@ fn reciprocal_rejects_bad_dtype_shape_and_geometry() {
     let ctx = CudaContext::new(0).unwrap();
     let bytes = image(true, 0);
     let input = CudaBuffer::alloc(bytes.len(), 0).unwrap();
-    input.copy_from_host(&bytes).unwrap();
+    input.copy_from_host_on(&bytes, ctx.stream()).unwrap();
     let geometry = GatherPatchGeometry { views: VIEWS, image_size: SIZE, patch_size: PATCH, nhwc: true };
     // integer output is not a normalized-pixel dtype
     let mut int_out = output(DType::I32, ROWS).unwrap();

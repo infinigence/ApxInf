@@ -183,7 +183,6 @@ mod expert {
 
     /// Checkpoint-only expert operands, built once.
     pub(in crate::cuda_molmoact2) struct ExpertCache {
-        steps: usize,
         rows: usize,
         blocks: Vec<BlockModulation>,
         /// `[steps * rows, hidden]`.
@@ -298,7 +297,6 @@ mod expert {
                 row[..valid_action_dims].fill(half::bf16::ONE);
             }
             Ok(ExpertCache {
-                steps,
                 rows,
                 blocks,
                 final_shift,
@@ -435,7 +433,7 @@ mod expert {
 
         /// Velocity `[rows, max_action_dim]` of the trajectory `[rows, max_action_dim]` at flow step `step`
         /// (before the padded-dimension mask).
-        pub fn expert_velocity(
+        fn expert_velocity(
             &self,
             trajectory: &Tensor,
             step: usize,
@@ -457,23 +455,34 @@ mod expert {
             self.linear(&h, &w.final_out)
         }
 
-        /// Forward Euler flow from the BF16 initial noise `[rows, max_action_dim]` (padded dimensions are
-        /// zeroed first): `t_i = i / steps`, `x <- bf16(x + bf16(dt * v))`, velocity masked on the padded
-        /// dimensions. Returns the normalized padded actions, BF16 `[rows, max_action_dim]`.
-        pub fn expert_flow(&self, noise: &Tensor, cache: &ExpertCache, context: &ExpertContext) -> Result<Tensor> {
+        /// Start the BF16 trajectory `[rows, max_action_dim]` with the padded noise dimensions zeroed.
+        pub fn expert_initial_trajectory(&self, noise: &Tensor, cache: &ExpertCache) -> Result<Tensor> {
             let ex = &self.cfg.expert;
             if noise.dtype() != DType::BF16 || noise.shape().dims() != [cache.rows, ex.max_action_dim] {
                 return Err(Error::Other(format!("MolmoAct2 flow: noise must be BF16 [{}, {}]", cache.rows, ex.max_action_dim)));
             }
-            let dt = (1.0f64 / cache.steps as f64) as f32;
-            let mut trajectory = self.mul(noise, &cache.action_mask)?;
-            for step in 0..cache.steps {
-                let velocity = self.mul(&self.expert_velocity(&trajectory, step, cache, context)?, &cache.action_mask)?;
-                let delta = self.bf(velocity.shape().dims())?;
-                elementwise_scale(&self.ctx, &velocity, &delta, dt)?;
-                trajectory = self.add(&trajectory, &delta)?;
-            }
-            Ok(trajectory)
+            self.mul(noise, &cache.action_mask)
+        }
+
+        /// Evaluate the BF16 expert at one modulation index and mask the padded velocity dimensions.
+        pub fn expert_step_velocity(
+            &self,
+            trajectory: &Tensor,
+            step: usize,
+            cache: &ExpertCache,
+            context: &ExpertContext,
+        ) -> Result<Tensor> {
+            self.mul(&self.expert_velocity(trajectory, step, cache, context)?, &cache.action_mask)
+        }
+
+        /// Apply `x <- bf16(x + bf16(dt * v))` with separate BF16 buffers for scale and add.
+        /// Replace the old trajectory handle while `delta` and `velocity` are still live, preserving
+        /// the order in which their arena storage is released.
+        pub fn expert_euler_update(&self, trajectory: &mut Tensor, velocity: &Tensor, dt: f32) -> Result<()> {
+            let delta = self.bf(velocity.shape().dims())?;
+            elementwise_scale(&self.ctx, velocity, &delta, dt)?;
+            *trajectory = self.add(trajectory, &delta)?;
+            Ok(())
         }
     }
 }

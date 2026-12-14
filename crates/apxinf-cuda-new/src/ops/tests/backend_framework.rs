@@ -580,10 +580,16 @@ fn gr00t_m41_fp8_down_projection_rejects_the_unvalidated_cutlass_bf16_candidate(
 #[test]
 fn cublas_survivor_runs_and_replays_after_peer_drop() {
     let ctx = CudaContext::new(0).unwrap();
-    let a = tensor(0, vec![2, 3], &[1.0, 2.0, -1.0, 0.0, 3.0, 1.0]);
-    let b = tensor(0, vec![3, 2], &[1.0, 2.0, 0.0, -1.0, 2.0, 1.0]);
-    let mut out = zeros_tensor(0, vec![2, 2], DType::BF16);
-    let mut peer_out = zeros_tensor(0, vec![2, 2], DType::BF16);
+    let upload = |shape: Vec<usize>, values: &[f32]| {
+        let bytes: Vec<_> = values.iter().flat_map(|&v| bf16::from_f32(v).to_bits().to_ne_bytes()).collect();
+        let buffer = CudaBuffer::alloc(bytes.len(), 0).unwrap();
+        buffer.copy_from_host_on(&bytes, ctx.stream()).unwrap();
+        buffer.as_tensor(Shape::new(shape), DType::BF16).unwrap()
+    };
+    let a = upload(vec![2, 3], &[1.0, 2.0, -1.0, 0.0, 3.0, 1.0]);
+    let b = upload(vec![3, 2], &[1.0, 2.0, 0.0, -1.0, 2.0, 1.0]);
+    let mut out = upload(vec![2, 2], &[0.0; 4]);
+    let mut peer_out = upload(vec![2, 2], &[0.0; 4]);
     let prepare = |output: &mut Tensor| {
         let mut args = GemmArgs::new(&a, &b, output);
         args.policy.online_tune = false;
@@ -604,7 +610,7 @@ fn cublas_survivor_runs_and_replays_after_peer_drop() {
     assert_eq!(values(&out), vec![-1.0, -1.0, 2.0, -2.0]);
     drop(survivor);
     let output = CudaBuffer::from_tensor(&out).unwrap();
-    output.copy_from_host(&vec![0; output.len()]).unwrap();
+    output.copy_from_host_on(&vec![0; output.len()], ctx.stream()).unwrap();
     graph.replay().unwrap();
     ctx.synchronize().unwrap();
     assert_eq!(values(&out), vec![-1.0, -1.0, 2.0, -2.0]);

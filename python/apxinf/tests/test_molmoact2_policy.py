@@ -429,7 +429,8 @@ def test_execution_mode_is_reported_by_the_runner_and_in_every_result():
 
 
 @pytest.mark.parametrize("execution", [None, "eager", "require-graph"])
-def test_from_pretrained_forwards_the_execution_policy_to_the_native_loader(monkeypatch, tmp_path, execution):
+@pytest.mark.parametrize("variant_args", [{}, {"model_variant": "bf16"}])
+def test_auto_policy_forwards_options_to_the_native_loader(monkeypatch, tmp_path, execution, variant_args):
     import sys
     import types
 
@@ -464,10 +465,17 @@ def test_from_pretrained_forwards_the_execution_policy_to_the_native_loader(monk
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "molmoact2"}))
     (tmp_path / "norm_stats.json").write_text(json.dumps(stats))
 
-    policy = MolmoAct2Policy.from_pretrained(tmp_path, image_transform=lambda image: image, execution=execution)
+    policy = AutoPolicy.from_pretrained(tmp_path, image_transform=lambda image: image, execution=execution, **variant_args)
     assert seen["name"] == "molmoact2" and seen["directory"] == tmp_path
-    assert seen["execution"] == execution  # forwarded verbatim; None leaves the native default (prefer-graph)
+    assert seen["execution"] == execution  # None leaves the native default (prefer-graph)
+    assert seen["model_variant"] == variant_args.get("model_variant")
     assert isinstance(policy, MolmoAct2Policy)
+
+
+def test_auto_policy_rejects_unsupported_molmoact2_variant_before_loading(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "molmoact2"}))
+    with pytest.raises(ValueError, match="only the bf16 model_variant"):
+        AutoPolicy.from_pretrained(tmp_path, model_variant="fp16")
 
 
 def test_prompt_depends_on_the_task_state_and_nothing_else():

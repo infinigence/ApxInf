@@ -10,6 +10,8 @@ use crate::cuda_molmoact2::config::MolmoAct2Config;
 use apxinf_core::{DType, Error, Result, Tensor};
 use std::{collections::BTreeMap, path::Path};
 
+const ROTARY_INV_FREQ: &str = "model.transformer.rotary_emb.inv_freq";
+
 pub(in crate::cuda_molmoact2) struct Linear {
     /// `[in, out]` BF16.
     pub weight: Tensor,
@@ -128,11 +130,19 @@ fn ingest(c: &mut Collected, name: &str, tensor: &Tensor, cfg: &MolmoAct2Config,
     if tensor.shape().dims().contains(&0) {
         return Err(bad(format!("{name}: empty tensor with shape {:?}", tensor.shape().dims())));
     }
-    if name == "model.transformer.rotary_emb.inv_freq" {
-        if tensor.dtype() != DType::F32 {
-            return Err(bad("rotary inv_freq must be FP32"));
+    if name == ROTARY_INV_FREQ {
+        let expected = [cfg.text.head_dim / 2];
+        if tensor.shape().dims() != expected {
+            return Err(bad(format!("{name}: expected shape {expected:?}, got {:?}", tensor.shape().dims())));
         }
-        c.inv_freq = Some(tensor.as_f32()?.to_vec());
+        if tensor.dtype() != DType::F32 {
+            return Err(bad(format!("{name}: expected FP32, got {}", tensor.dtype())));
+        }
+        let values = tensor.as_f32()?;
+        if values.iter().any(|v| !v.is_finite()) {
+            return Err(bad(format!("{name}: non-finite value")));
+        }
+        c.inv_freq = Some(values.to_vec());
         return Ok(());
     }
     let b = host::to_bf16(name, tensor)?;
@@ -202,9 +212,6 @@ impl Bf16Weights {
             Ok(())
         })?;
         let inv_freq = c.inv_freq.take().ok_or_else(|| bad("missing rotary inv_freq"))?;
-        if inv_freq.len() != cfg.text.head_dim / 2 {
-            return Err(bad("rotary inv_freq length does not match head_dim / 2"));
-        }
         let (v, a) = (&cfg.vit, &cfg.adapter);
         let t = &cfg.text;
 
@@ -336,13 +343,71 @@ mod tests {
         for dtype in [DType::BF16, DType::F32] {
             for shape in [vec![1, 0], vec![0, 1], vec![0]] {
                 let tensor = Tensor::from_raw(shape.clone().into(), dtype, apxinf_core::Device::Cpu, vec![]).unwrap();
-                let name = if shape.len() == 1 { "model.transformer.rotary_emb.inv_freq" } else { "linear.weight" };
+                let name = if shape.len() == 1 { ROTARY_INV_FREQ } else { "linear.weight" };
                 let mut collected = Collected { tensors: BTreeMap::new(), inv_freq: None };
                 let error = ingest(&mut collected, name, &tensor, &cfg, 0).unwrap_err();
                 assert_eq!(error.to_string(), format!("MolmoAct2 weights: {name}: empty tensor with shape {shape:?}"));
                 assert!(collected.tensors.is_empty() && collected.inv_freq.is_none());
             }
         }
+    }
+
+    #[test]
+    fn rotary_inv_freq_rejects_wrong_rank_or_length_on_host() {
+        let cfg = MolmoAct2Config::from_json(&libero_json()).unwrap();
+        let len = cfg.text.head_dim / 2;
+        for (shape, count) in [
+            (vec![], 1),
+            (vec![1, len], len),
+            (vec![len - 1], len - 1),
+            (vec![len + 1], len + 1),
+        ] {
+            let tensor = Tensor::from_f32(shape.clone(), &vec![1.0; count]).unwrap();
+            let mut collected = Collected { tensors: BTreeMap::new(), inv_freq: None };
+            let error = ingest(&mut collected, ROTARY_INV_FREQ, &tensor, &cfg, 0).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("MolmoAct2 weights: {ROTARY_INV_FREQ}: expected shape [{len}], got {shape:?}")
+            );
+            assert!(collected.inv_freq.is_none());
+        }
+    }
+
+    #[test]
+    fn rotary_inv_freq_rejects_non_fp32_and_non_finite_values_on_host() {
+        let cfg = MolmoAct2Config::from_json(&libero_json()).unwrap();
+        let len = cfg.text.head_dim / 2;
+        let mut collected = Collected { tensors: BTreeMap::new(), inv_freq: None };
+        let bf16 = Tensor::from_bf16(vec![len], &vec![half::bf16::ONE; len]).unwrap();
+        let error = ingest(&mut collected, ROTARY_INV_FREQ, &bf16, &cfg, 0).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("MolmoAct2 weights: {ROTARY_INV_FREQ}: expected FP32, got {}", DType::BF16)
+        );
+        assert!(collected.inv_freq.is_none());
+
+        let mut values = vec![1.0; len];
+        for bad_value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            values[len - 1] = bad_value;
+            let tensor = Tensor::from_f32(vec![len], &values).unwrap();
+            let error = ingest(&mut collected, ROTARY_INV_FREQ, &tensor, &cfg, 0).unwrap_err();
+            assert_eq!(error.to_string(), format!("MolmoAct2 weights: {ROTARY_INV_FREQ}: non-finite value"));
+            assert!(collected.inv_freq.is_none());
+        }
+    }
+
+    #[test]
+    fn rotary_inv_freq_preserves_finite_fp32_on_host() {
+        let cfg = MolmoAct2Config::from_json(&libero_json()).unwrap();
+        let len = cfg.text.head_dim / 2;
+        let mut values = vec![1.0 + f32::EPSILON; len];
+        values[0] = -0.0;
+        let tensor = Tensor::from_f32(vec![len], &values).unwrap();
+        let mut collected = Collected { tensors: BTreeMap::new(), inv_freq: None };
+        ingest(&mut collected, ROTARY_INV_FREQ, &tensor, &cfg, 0).unwrap();
+        let stored = collected.inv_freq.unwrap();
+        assert!(stored.iter().map(|v| v.to_bits()).eq(values.iter().map(|v| v.to_bits())));
+        assert!(collected.tensors.is_empty());
     }
 
     #[test]
