@@ -15,7 +15,7 @@ model-specific examples and historical evidence link back to it.
 | Gathering references and completing independent acceptance evidence | [Porting Workflow](porting-workflow.md) |
 | A required safe device operation is missing | [Adding New Kernels](adding-new-kernels.md) |
 | Designing the native MLX backend or migrating a qualified Mac model | [MLX Backend](mlx-backend.md) — ownership, supported selections and execution contracts |
-| Running PI0.5 on AMD (HIP), comparing it with CUDA, or extending it | [PI0.5 on HIP](hip-pi05.md) — layout, entry points, validation and status |
+| Running PI0.5 on AMD ROCm or Hygon DTK, comparing it with CUDA, or extending it | [PI0.5 on HIP](hip-pi05.md) — layout, entry points, validation and status |
 | Running GR00T on AMD (HIP), or extending that port | [GR00T on HIP](hip-gr00t.md) — layout, acceptance gate, known limits, fixture provenance |
 | Choosing, generating or shipping GEMM/attention tuning recipes | [Tuning Databases](../configs/tuning/README.md) — cache layout, recipe formats, the committed AMD exception and the git-ignored machine-local caches |
 | Running the PI0.5 FP32 reference on CPU | [PI0.5 CPU reference](pi05-cpu-reference.md) — build, input and execution contracts, numerical validation |
