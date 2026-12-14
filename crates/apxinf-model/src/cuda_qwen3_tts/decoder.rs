@@ -724,7 +724,7 @@ impl Decoder {
 pub fn codec_argmax_from_logits(ctx: &Context, logits: &Tensor, allow_eos: bool) -> Result<i32> {
     const AUDIO_VOCAB: usize = 2048;
     const CODEC_EOS_ID: usize = 2150;
-    let host = transfers::to_host_on(ctx, logits)?;
+    let host = apxinf_cuda_new::transfers::to_host_on(ctx, logits)?;
     let slice = host.as_slice::<bf16>()?;
     let mut best_idx = 0usize;
     let mut best_val = f32::NEG_INFINITY;
