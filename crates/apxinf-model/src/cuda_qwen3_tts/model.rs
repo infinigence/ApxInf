@@ -404,7 +404,7 @@ impl Qwen3TtsModel {
         weights.ensure_fully_uploaded()?;
         let captured = DecodeGraph::capture(&self.ctx, &mut weights, caches, ws, position, *attn)?;
         *graph = Some(captured);
-        id_to_host(&self.ctx, &ws.index)
+        super::decoder::codec_argmax_from_logits(&self.ctx, &ws.logits, true)
     }
 
     fn decode_step_eager(&self, x_host: &[bf16], position: usize) -> Result<i32> {
@@ -420,7 +420,7 @@ impl Qwen3TtsModel {
             .map_err(|e| Error::Other(format!("decode meta update: {e}")))?;
         let mut step = || {
             step_body(&self.ctx, &mut weights, caches, ws, position, *attn)?;
-            id_to_host(&self.ctx, &ws.index)
+            super::decoder::codec_argmax_from_logits(&self.ctx, &ws.logits, true)
         };
         match &self.decode_session {
             Some(session) if self.eager_prepared.get() => session.run(step),

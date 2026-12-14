@@ -577,13 +577,11 @@ impl Decoder {
             .map_err(|e| Error::Other(format!("inputs_embeds copy: {e}")))?;
 
         self.layers_staged(ctx, weights, caches, ws, stages.as_deref_mut())?;
-        // 末行 codec-head logits → argmax，全部写持久缓冲。
+        // 末行 codec-head logits，写持久缓冲。
         let last = view_rows(&ws.final_norm, tokens - 1, 1, TXT_HIDDEN)?;
         let codec_head = weights.get(ctx, "codec.head.w")?;
         gemm_into(ctx, weights, &last, &codec_head, &mut ws.logits)
             .map_err(|e| Error::Other(format!("codec head gemm: {e}")))?;
-        ops::argmax(ctx, ArgmaxArgs::new(&ws.logits, &ws.index))
-            .map_err(|e| Error::Other(format!("argmax: {e}")))?;
         if let Some(st) = stages.as_deref_mut() {
             st.logits = Some(deep_clone(ctx, &ws.logits)?);
         }
@@ -719,4 +717,26 @@ impl Decoder {
         }
         Ok(())
     }
+}
+
+/// Masked greedy argmax over codec logits `[1, CODEC_VOCAB]`: restricts
+/// selection to `0..2048` plus EOS `2150` when `allow_eos` is true.
+pub fn codec_argmax_from_logits(ctx: &Context, logits: &Tensor, allow_eos: bool) -> Result<i32> {
+    const AUDIO_VOCAB: usize = 2048;
+    const CODEC_EOS_ID: usize = 2150;
+    let host = transfers::to_host_on(ctx, logits)?;
+    let slice = host.as_slice::<bf16>()?;
+    let mut best_idx = 0usize;
+    let mut best_val = f32::NEG_INFINITY;
+    for (idx, &val) in slice.iter().enumerate() {
+        if idx >= AUDIO_VOCAB && !(allow_eos && idx == CODEC_EOS_ID) {
+            continue;
+        }
+        let v = f32::from(val);
+        if v > best_val {
+            best_val = v;
+            best_idx = idx;
+        }
+    }
+    Ok(best_idx as i32)
 }

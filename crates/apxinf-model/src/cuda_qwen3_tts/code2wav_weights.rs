@@ -158,12 +158,15 @@ impl Weights {
         if let Some(tensor) = self.device.get(key) {
             return Ok(tensor.clone());
         }
-        let host = self
-            .host
-            .remove(key)
-            .ok_or_else(|| Error::Other(format!("missing code2wav weight {key}")))?;
         let t_upload = Instant::now();
-        let device = transfers::to_cuda_on(ctx, &host)?;
+        let device = {
+            let host = self
+                .host
+                .get(key)
+                .ok_or_else(|| Error::Other(format!("missing code2wav weight {key}")))?;
+            transfers::to_cuda_on(ctx, host)?
+        };
+        self.host.remove(key);
         self.upload_elapsed += t_upload.elapsed();
         self.uploaded += 1;
         self.device.insert(key.to_owned(), device.clone());

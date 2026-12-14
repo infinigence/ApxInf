@@ -686,18 +686,21 @@ impl Weights {
         if let Some(tensor) = self.device.get(key) {
             return Ok(tensor.clone());
         }
-        let host = self
-            .host
-            .remove(key)
-            .ok_or_else(|| Error::Other(format!("missing qwen3-tts weight {key}")))?;
-        if host.dtype() != DTYPE {
-            return Err(Error::Other(format!(
-                "weight {key} has dtype {}, expected {DTYPE}",
-                host.dtype()
-            )));
-        }
         let t_upload = Instant::now();
-        let device = transfers::to_cuda_on(ctx, &host)?;
+        let device = {
+            let host = self
+                .host
+                .get(key)
+                .ok_or_else(|| Error::Other(format!("missing qwen3-tts weight {key}")))?;
+            if host.dtype() != DTYPE {
+                return Err(Error::Other(format!(
+                    "weight {key} has dtype {}, expected {DTYPE}",
+                    host.dtype()
+                )));
+            }
+            transfers::to_cuda_on(ctx, host)?
+        };
+        self.host.remove(key);
         self.upload_elapsed += t_upload.elapsed();
         self.uploaded += 1;
         self.device.insert(key.to_owned(), device.clone());

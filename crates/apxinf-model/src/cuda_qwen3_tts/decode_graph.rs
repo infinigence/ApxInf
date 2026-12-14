@@ -327,12 +327,10 @@ pub(crate) fn step_body(
 
     let norm_w = weights.get(ctx, "text.norm.w")?;
     rms_norm_into(ctx, &ws.hidden[cur], &norm_w, &mut ws.final_norm)?;
-    // Codec head logits + argmax into the workspace buffers.
+    // Codec head logits into the workspace buffer.
     let last = view_rows(&ws.final_norm, 0, 1, TXT_HIDDEN)?;
     let codec_head = weights.get(ctx, "codec.head.w")?; // [TXT_HIDDEN, CODEC_VOCAB]
     gemm_into(ctx, weights, &last, &codec_head, &mut ws.logits)?;
-    ops::argmax(ctx, ArgmaxArgs::new(&ws.logits, &ws.index))
-        .map_err(|e| Error::Other(format!("argmax: {e}")))?;
     Ok(())
 }
 
@@ -452,7 +450,7 @@ impl DecodeGraph {
         position: usize,
     ) -> Result<i32> {
         self.replay_at(ctx, ws, position)?;
-        id_to_host(ctx, &ws.index)
+        super::decoder::codec_argmax_from_logits(ctx, &ws.logits, true)
     }
 
     pub(crate) fn replay_at(
