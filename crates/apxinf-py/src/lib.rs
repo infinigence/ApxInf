@@ -46,7 +46,6 @@ use apxinf_model::tts_trait::{
     GptSovitsInputs, PreparedTts, Qwen3TtsBaseInputs, TtsCacheConfig, TtsExtension, TtsRequest,
     TtsRequestSpec, TtsSampling, TtsSpec,
 };
-use apxinf_model::asr_trait::{AsrRequest, AsrStopReason};
 use apxinf_model::{
     AutoModel, DecisionInput, DecisionOutput, DecisionSchema, ImageLayout, LoadOptions,
     LoadedModel, ModelPrecision, Observation, Pi05Config, SchemaDecisionAnswer, SyntheticWeights,
