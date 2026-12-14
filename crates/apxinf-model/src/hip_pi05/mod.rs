@@ -1,4 +1,4 @@
-//! π0.5 on AMD GPUs, written directly against HIP (`apxinf_hip::native`) the
+//! π0.5 on HIP devices, written directly against `apxinf_hip::native` the
 //! way `pi05/` is written against `apxinf-cuda-new`.
 //!
 //! A self-contained port: it owns its config ([`config`]), checkpoint reader
@@ -9,7 +9,7 @@
 //! `pi05::Pi05Config`) are converted by `AutoModel`, outside this module, and
 //! arrive here as this port's own [`Config`].
 //!
-//! BF16 only, eager for now; see [`runner`] for what graph capture needs.
+//! BF16 only. [`runner`] prepares eager or graph execution for a fixed shape.
 
 pub mod checkpoint;
 pub mod config;

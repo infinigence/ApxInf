@@ -1,4 +1,4 @@
-//! π0.5 on HIP against fixture inputs: accuracy against a reference, eager
+//! π0.5 on HIP against fixture inputs: accuracy against a reference, steady-state
 //! latency, and optionally every intermediate stage for comparison with CUDA.
 //!
 //! Inference goes through the same path AutoModel and Python use —
@@ -8,7 +8,7 @@
 //!
 //! ```text
 //! pi05_hip_bench <checkpoint> [--views N] [--action-horizon N] [--token-count T]
-//!     [--iterations N] [--image-input nhwc|patches]
+//!     [--iterations N] [--image-input nhwc|patches] [--execution auto|eager|graph]
 //!     [--images-u8 <raw>] [--token-ids-u32le <raw>] [--noise-bf16-u16le <raw>]
 //!     [--reference <json>] [--dump-stages <dir>]
 //! ```
@@ -26,7 +26,10 @@ use std::time::Instant;
 use apxinf_core::{DType, Tensor};
 use apxinf_hip::native::{self, HipArena, HipDeviceBytes};
 use apxinf_model::hip_pi05::{load_runner, Config, HipPi05Model};
-use apxinf_model::vla::{ImageLayout, Observation, VisionObservation, VlaRequest, VlaRuntime};
+use apxinf_model::vla::{
+    ExecutionMode, ExecutionPolicy, ImageLayout, Observation, PreparationStatus, VisionObservation,
+    VlaRequest, VlaRuntime,
+};
 use apxinf_model::LoadOptions;
 use fixtures::{
     latency_json, metrics, passes_bf16_gate, reference_actions, write_npy, AnyResult, Fixture,
@@ -47,11 +50,17 @@ fn main() -> AnyResult<()> {
             .cloned()
     };
     let usage = "usage: pi05_hip_bench <checkpoint> [--views N] [--action-horizon N] [--token-count T] \
-                 [--iterations N] [--image-input nhwc|patches] [--images-u8 <raw>] \
+                 [--iterations N] [--image-input nhwc|patches] [--execution auto|eager|graph] [--images-u8 <raw>] \
                  [--token-ids-u32le <raw>] [--noise-bf16-u16le <raw>] [--reference <json>] [--dump-stages <dir>]";
     let checkpoint = args.get(1).filter(|a| !a.starts_with("--")).ok_or(usage)?;
     let token_count: usize = flag("--token-count").map_or(Ok(10), |v| v.parse())?;
     let iterations: usize = flag("--iterations").map_or(Ok(30), |v| v.parse())?;
+    let policy = match flag("--execution").as_deref() {
+        None | Some("auto") => ExecutionPolicy::PreferGraph,
+        Some("graph") => ExecutionPolicy::RequireGraph,
+        Some("eager") => ExecutionPolicy::Eager,
+        Some(other) => return Err(format!("unknown --execution {other}").into()),
+    };
     let rgb = match flag("--image-input").as_deref() {
         None | Some("nhwc") => true,
         Some("patches") => false,
@@ -131,7 +140,16 @@ fn main() -> AnyResult<()> {
     };
     let request = VlaRequest::provided(&observation, &noise);
 
-    let prepared = runner.prepare(&observation.inference_spec())?;
+    let started = Instant::now();
+    let prepared = runner.prepare_for(&request, policy)?;
+    let prepare_ms = started.elapsed().as_secs_f64() * 1e3;
+    let PreparationStatus::Ready {
+        mode,
+        fallback_reason,
+    } = prepared.status()
+    else {
+        return Err("HIP plan is not ready".into());
+    };
     let started = Instant::now();
     let first = ctx.to_cpu(prepared.run(&request)?.tensor())?.to_f32_vec()?;
     let first_ms = started.elapsed().as_secs_f64() * 1e3;
@@ -172,7 +190,12 @@ fn main() -> AnyResult<()> {
             "passed": passed,
             "device": format!("{} ({})", ctx.caps().name, ctx.caps().arch),
             "model_variant": "bf16",
-            "execution": "eager",
+            "execution": match mode {
+                ExecutionMode::Graph => "graph",
+                ExecutionMode::Eager => "eager",
+            },
+            "fallback_reason": fallback_reason,
+            "prepare_ms": prepare_ms,
             "views": config.num_views,
             "action_horizon": config.action_horizon,
             "token_count": token_count,

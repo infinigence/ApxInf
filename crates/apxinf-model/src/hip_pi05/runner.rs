@@ -1,16 +1,15 @@
 //! π0.5 on HIP as a [`VlaRuntime`]: a prepared plan owns fixed device inputs
 //! and one activation arena, and each run refills the inputs and reuses both.
 //!
-//! Execution is eager for now. Inputs live at fixed addresses, every
-//! activation comes from the arena in a fixed order, and a run never
-//! synchronizes before its output is read — the preconditions for capturing a
-//! run as one HIP graph, which is the next milestone. Until then a request for
-//! a graph is refused rather than silently served eagerly.
+//! A graph records RGB conversion (when applicable), vision, the language
+//! prefix and every flow step. Uploads and noise generation stay outside so
+//! each replay consumes the current request.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use apxinf_core::{DType, Device, Error, NormalGenerator, Result, Tensor};
+use apxinf_hip::graph::HipGraph;
 use apxinf_hip::native::{self, HipArena, HipDeviceBytes};
 use half::bf16;
 
@@ -44,11 +43,13 @@ impl HipPi05Runner {
         self.model.config()
     }
 
-    fn build(&self, spec: &InferenceSpec, policy: ExecutionPolicy) -> Result<HipPi05Prepared> {
-        if policy == ExecutionPolicy::RequireGraph {
-            return Err(Error::UnsupportedOp("π0.5 HIP graph capture"));
-        }
-        HipPi05Prepared::new(Rc::clone(&self.model), *spec)
+    fn build(
+        &self,
+        spec: &InferenceSpec,
+        policy: ExecutionPolicy,
+        sample: Option<&VlaRequest<'_>>,
+    ) -> Result<HipPi05Prepared> {
+        HipPi05Prepared::new(Rc::clone(&self.model), *spec, policy, sample)
     }
 }
 
@@ -56,6 +57,9 @@ impl HipPi05Runner {
 /// generator that fills the noise buffer in place.
 pub struct HipPi05Prepared {
     spec: InferenceSpec,
+    // Retire the graph before the model, arena and inputs whose addresses it records.
+    graph: Option<(HipGraph, Tensor)>,
+    fallback_reason: Option<String>,
     model: Rc<HipPi05Model>,
     arena: HipArena,
     patches: Tensor,
@@ -66,7 +70,12 @@ pub struct HipPi05Prepared {
 }
 
 impl HipPi05Prepared {
-    fn new(model: Rc<HipPi05Model>, spec: InferenceSpec) -> Result<Self> {
+    fn new(
+        model: Rc<HipPi05Model>,
+        spec: InferenceSpec,
+        policy: ExecutionPolicy,
+        sample: Option<&VlaRequest<'_>>,
+    ) -> Result<Self> {
         spec.validate()?;
         let config = model.config();
         if spec.token_count > config.max_token_len {
@@ -85,8 +94,10 @@ impl HipPi05Prepared {
         let token_ids = HipDeviceBytes::new(ctx, spec.token_count * 4)?;
         let normal_generator = native::normal_generator(ctx, noise.clone())?;
         let arena = HipArena::new(ctx, HipPi05Model::arena_bytes(config, spec.token_count))?;
-        Ok(Self {
+        let mut plan = Self {
             spec,
+            graph: None,
+            fallback_reason: None,
             model,
             arena,
             patches,
@@ -94,7 +105,36 @@ impl HipPi05Prepared {
             token_ids,
             noise,
             normal_generator: RefCell::new(normal_generator),
-        })
+        };
+        if policy == ExecutionPolicy::Eager {
+            return Ok(plan);
+        }
+
+        // Prime BLAS outside capture. With a real request, the optional GEMM
+        // tuner sees its data. Shape-only preparation needs valid raw buffers.
+        if let Some(sample) = sample {
+            plan.bind_inputs(sample)?;
+        } else {
+            plan.token_ids.upload(&vec![0; plan.token_ids.len()])?;
+            if let Some(images) = &plan.images {
+                images.upload(&vec![0; images.len()])?;
+            }
+        }
+        plan.forward()?;
+        let ctx = plan.model.context();
+        ctx.synchronize()?;
+        // SAFETY: forward uses only plan-owned device buffers, fixed weights
+        // and the reset arena. It neither transfers nor synchronizes, and
+        // the plan keeps the captured output slot alive for every replay.
+        match unsafe { HipGraph::capture(ctx, || plan.forward()) } {
+            Ok(graph) => plan.graph = Some(graph),
+            Err(err) if policy == ExecutionPolicy::PreferGraph => {
+                ctx.stream_status()?;
+                plan.fallback_reason = Some(err.to_string());
+            }
+            Err(err) => return Err(err),
+        }
+        Ok(plan)
     }
 
     fn bind_inputs(&self, request: &VlaRequest<'_>) -> Result<()> {
@@ -133,6 +173,30 @@ impl HipPi05Prepared {
         }
         Ok(())
     }
+
+    fn forward(&self) -> Result<Tensor> {
+        let config = self.model.config();
+        let ctx = self.model.context();
+        self.arena.reset();
+        if let (Some(images), Some(layout)) = (&self.images, self.spec.image_layout) {
+            native::rgb_to_patches(
+                ctx,
+                images,
+                kernel_layout(layout),
+                config.num_views,
+                config.image_size,
+                config.patch_size,
+                &self.patches,
+            )?;
+        }
+        self.model.infer(
+            &self.arena,
+            &self.patches,
+            &self.token_ids,
+            self.spec.token_count,
+            &self.noise,
+        )
+    }
 }
 
 impl PreparedInference for HipPi05Prepared {
@@ -142,8 +206,12 @@ impl PreparedInference for HipPi05Prepared {
 
     fn status(&self) -> PreparationStatus {
         PreparationStatus::Ready {
-            mode: ExecutionMode::Eager,
-            fallback_reason: None,
+            mode: if self.graph.is_some() {
+                ExecutionMode::Graph
+            } else {
+                ExecutionMode::Eager
+            },
+            fallback_reason: self.fallback_reason.clone(),
         }
     }
 
@@ -159,28 +227,11 @@ impl PreparedInference for HipPi05Prepared {
             )));
         }
         self.bind_inputs(request)?;
-        let config = self.model.config();
-        let ctx = self.model.context();
-        self.arena.reset();
-        if let (Some(images), Some(layout)) = (&self.images, self.spec.image_layout) {
-            native::rgb_to_patches(
-                ctx,
-                images,
-                kernel_layout(layout),
-                config.num_views,
-                config.image_size,
-                config.patch_size,
-                &self.patches,
-            )?;
+        if let Some((graph, output)) = &self.graph {
+            graph.launch(self.model.context())?;
+            return Ok(Action::new(output.clone()));
         }
-        let actions = self.model.infer(
-            &self.arena,
-            &self.patches,
-            &self.token_ids,
-            self.spec.token_count,
-            &self.noise,
-        )?;
-        Ok(Action::new(actions))
+        self.forward().map(Action::new)
     }
 }
 
@@ -218,7 +269,8 @@ impl VlaRuntime for HipPi05Runner {
             Some(prepared) => prepared,
             None => {
                 self.clear_prepared()?;
-                let prepared = Rc::new(self.build(&spec, ExecutionPolicy::PreferGraph)?);
+                let prepared =
+                    Rc::new(self.build(&spec, ExecutionPolicy::PreferGraph, Some(request))?);
                 *self.prepared.borrow_mut() = Some((spec, Rc::clone(&prepared)));
                 prepared
             }
@@ -235,7 +287,7 @@ impl VlaRuntime for HipPi05Runner {
         spec: &InferenceSpec,
         policy: ExecutionPolicy,
     ) -> Result<Box<dyn PreparedInference>> {
-        Ok(Box::new(self.build(spec, policy)?))
+        Ok(Box::new(self.build(spec, policy, None)?))
     }
 
     fn prepare_for(
@@ -244,14 +296,15 @@ impl VlaRuntime for HipPi05Runner {
         policy: ExecutionPolicy,
     ) -> Result<Box<dyn PreparedInference>> {
         sample.observation.validate()?;
-        self.prepare_with_policy(&sample.observation.inference_spec(), policy)
+        let spec = sample.observation.inference_spec();
+        Ok(Box::new(self.build(&spec, policy, Some(sample))?))
     }
 
     fn execution_mode(&self) -> &'static str {
-        if self.prepared.borrow().is_some() {
-            "eager"
-        } else {
-            "unprepared"
+        match self.prepared.borrow().as_ref() {
+            Some((_, plan)) if plan.graph.is_some() => "graph",
+            Some(_) => "eager",
+            None => "unprepared",
         }
     }
 
@@ -310,4 +363,92 @@ fn host_bf16(tensor: &Tensor, shape: Vec<usize>, label: &str) -> Result<Tensor> 
         .map(bf16::from_f32)
         .collect();
     Tensor::from_bf16(shape, &values)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hip_pi05::{checkpoint::Checkpoint, config::GemmaConfig};
+    use crate::vla::Observation;
+    use apxinf_core::RngKey;
+    use apxinf_hip::HipContext;
+    use std::sync::Arc;
+
+    #[test]
+    #[ignore = "requires hip:0 with graph support"]
+    fn replay_reads_current_inputs_and_matches_eager() -> Result<()> {
+        let ctx = Arc::new(HipContext::new(0)?);
+        let gemma = GemmaConfig {
+            width: 64,
+            depth: 2,
+            mlp_dim: 128,
+            num_heads: 2,
+            num_kv_heads: 1,
+            head_dim: 32,
+        };
+        let config = Arc::new(Config {
+            num_views: 1,
+            image_size: 28,
+            vision_width: 64,
+            vision_mlp_dim: 128,
+            vision_depth: 1,
+            vision_heads: 1,
+            vision_head_dim: 64,
+            language: gemma,
+            action_expert: gemma,
+            vocab_size: 64,
+            action_horizon: 4,
+            num_flow_steps: 2,
+            ..Config::default()
+        });
+        let checkpoint = Checkpoint::synthetic(&config, 7)?;
+        let model = HipPi05Model::new(ctx.clone(), config.clone(), &checkpoint)?;
+        let runner = HipPi05Runner::new(Rc::new(model));
+        let mut obs = Observation {
+            vision: VisionObservation::RgbU8 {
+                bytes: vec![23; image_bytes(&config)],
+                layout: ImageLayout::Nhwc,
+            },
+            token_ids: vec![1, 2, 3],
+            state: None,
+            action_mask: None,
+        };
+        let spec = obs.inference_spec();
+        let eager = runner.build(&spec, ExecutionPolicy::Eager, None)?;
+        let replay = runner.build(&spec, ExecutionPolicy::RequireGraph, None)?;
+        assert!(replay.graph.as_ref().unwrap().0.nodes() > 0);
+        let check = |request: VlaRequest<'_>| -> Result<Vec<f32>> {
+            let run =
+                |plan: &HipPi05Prepared| ctx.to_cpu(plan.run(&request)?.tensor())?.to_f32_vec();
+            let result = run(&replay)?;
+            assert_eq!(result, run(&eager)?);
+            Ok(result)
+        };
+        let noise = Tensor::zeros(noise_shape(&config), DType::BF16);
+        let first = check(VlaRequest::provided(&obs, &noise))?;
+        if let VisionObservation::RgbU8 { bytes, .. } = &mut obs.vision {
+            bytes.fill(201);
+        }
+        let changed = check(VlaRequest::provided(&obs, &noise))?;
+        assert_ne!(changed, first);
+        obs.token_ids[1] = 9;
+        assert_ne!(check(VlaRequest::provided(&obs, &noise))?, changed);
+        let rng = RngKey::new(7, 0, 0);
+        let generated = check(VlaRequest::generated(&obs, rng))?;
+        assert_ne!(
+            generated,
+            check(VlaRequest::generated(&obs, RngKey::new(7, 0, 1)))?
+        );
+        assert_eq!(
+            runner.infer_host_f32(&VlaRequest::generated(&obs, rng))?,
+            generated
+        );
+        assert_eq!(runner.execution_mode(), "graph");
+        runner.clear_prepared()?;
+        assert_eq!(runner.execution_mode(), "unprepared");
+        assert_eq!(generated, check(VlaRequest::generated(&obs, rng))?);
+        obs.token_ids.push(4);
+        assert!(replay.run(&VlaRequest::generated(&obs, rng)).is_err());
+        Ok(())
+    }
 }
