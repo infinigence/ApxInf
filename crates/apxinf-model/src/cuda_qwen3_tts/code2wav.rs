@@ -27,8 +27,8 @@ use apxinf_cuda_new::ops::{
 use apxinf_cuda_new::{CudaBuffer, CudaContext as Context};
 
 use super::code2wav_config::*;
-use super::code2wav_dump::{read_f32, Tap};
-use super::code2wav_weights::{Weights, DTYPE};
+use super::code2wav_dump::{Tap, read_f32};
+use super::code2wav_weights::{DTYPE, Weights};
 use super::decoder::view_rows;
 
 fn alloc(ctx: &Context, dims: &[usize]) -> Result<Tensor> {
@@ -79,8 +79,7 @@ fn conv(
 ) -> Result<()> {
     let out_channels = out.shape().dims()[2];
     let mut args = Conv1dArgs::new(semantic, input, weight, out);
-    args.direct_channel_last =
-        matches!(semantic, Conv1dSemantic::Conv1d) || out_channels > 1;
+    args.direct_channel_last = matches!(semantic, Conv1dSemantic::Conv1d) || out_channels > 1;
     args.stride = stride;
     args.padding = padding;
     args.dilation = dilation;
@@ -114,18 +113,33 @@ fn causal_conv(
     input: &Tensor,
     weight: &Tensor,
     bias: Option<&Tensor>,
-    rows: usize,
-    in_channels: usize,
     out_channels: usize,
     dilation: usize,
     kernel: usize,
     groups: usize,
 ) -> Result<Tensor> {
     let padding = dilation * (kernel - 1);
-    let padded = rows + padding;
+    let padded = input.shape().dims()[0] + padding;
     let full = alloc(ctx, &[padded, out_channels])?;
+    causal_conv_into(ctx, input, weight, bias, dilation, padding, groups, &full)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn causal_conv_into(
+    ctx: &Context,
+    input: &Tensor,
+    weight: &Tensor,
+    bias: Option<&Tensor>,
+    dilation: usize,
+    padding: usize,
+    groups: usize,
+    full: &Tensor,
+) -> Result<Tensor> {
+    let dims = input.shape().dims();
+    let (rows, in_channels) = (dims[0], dims[1]);
+    let out_channels = full.shape().dims()[1];
     let source = input.reshape(Shape::new(vec![1, rows, in_channels]))?;
-    let mut destination = full.reshape(Shape::new(vec![1, padded, out_channels]))?;
+    let mut destination = full.reshape(Shape::new(vec![1, rows + padding, out_channels]))?;
     conv(
         ctx,
         Conv1dSemantic::Conv1d,
@@ -138,7 +152,7 @@ fn causal_conv(
         groups,
         &mut destination,
     )?;
-    view_rows(&full, 0, rows, out_channels)
+    view_rows(full, 0, rows, out_channels)
 }
 
 /// Transposed convolution upsampling `rows -> rows * stride` with the
@@ -234,9 +248,8 @@ fn snake_bias(
     beta: &Tensor,
     out: &Tensor,
 ) -> Result<()> {
-    ops::snake_beta_bias(ctx, input, bias, alpha, beta, out).map_err(|error| {
-        Error::Other(format!("code2wav snake beta bias: {error}"))
-    })
+    ops::snake_beta_bias(ctx, input, bias, alpha, beta, out)
+        .map_err(|error| Error::Other(format!("code2wav snake beta bias: {error}")))
 }
 
 fn add_bias_residual(
@@ -246,9 +259,8 @@ fn add_bias_residual(
     bias: &Tensor,
     out: &Tensor,
 ) -> Result<()> {
-    ops::add_bias_residual(ctx, residual, current, bias, out).map_err(|error| {
-        Error::Other(format!("code2wav add bias residual: {error}"))
-    })
+    ops::add_bias_residual(ctx, residual, current, bias, out)
+        .map_err(|error| Error::Other(format!("code2wav add bias residual: {error}")))
 }
 
 fn view(tensor: &Tensor, dims: &[usize]) -> Result<Tensor> {
@@ -315,8 +327,21 @@ pub struct Code2WavDecoder {
 
 impl Code2WavDecoder {
     pub fn load(directory: &Path, device_id: usize, autotune: bool) -> Result<Self> {
-        let ctx = Context::new_with_autotune(device_id, autotune).map_err(Error::Cuda)?;
+        let ctx = Arc::new(Context::new_with_autotune(device_id, autotune).map_err(Error::Cuda)?);
         let weights = Weights::load(directory)?;
+        Ok(Self::from_weights(ctx, weights))
+    }
+
+    pub(super) fn load_with_encoder(
+        directory: &Path,
+        ctx: Arc<Context>,
+    ) -> Result<(Self, super::mimi::MimiEncoder)> {
+        let (weights, encoder) =
+            Weights::load_with(directory, |raw| super::mimi::MimiEncoder::load(&ctx, raw))?;
+        Ok((Self::from_weights(ctx, weights), encoder))
+    }
+
+    fn from_weights(ctx: Arc<Context>, weights: Weights) -> Self {
         eprintln!(
             "[qwen3-tts] code2wav weights loaded: {} bytes in {} tensors ({} HF keys consumed, {} skipped)",
             weights.total_bytes(),
@@ -324,10 +349,10 @@ impl Code2WavDecoder {
             weights.consumed_keys(),
             weights.skipped_keys()
         );
-        Ok(Self {
-            ctx: Arc::new(ctx),
+        Self {
+            ctx,
             weights: RefCell::new(weights),
-        })
+        }
     }
 
     pub fn ctx(&self) -> &Context {
@@ -364,6 +389,17 @@ impl Code2WavDecoder {
     /// them, so the graph carries no H2D copy.
     pub fn upload_indices(&self, codes: &[i32], frames: usize) -> Result<DecodeIndices> {
         prepare_indices(&self.ctx, codes, frames)
+    }
+
+    pub(super) fn decode_device_codes(&self, codes: &Tensor) -> Result<Tensor> {
+        let &[frames, N_Q] = codes.shape().dims() else {
+            return Err(Error::Other(
+                "code2wav device codes must have shape [frames, 16]".into(),
+            ));
+        };
+        let indices = DecodeIndices::allocate_chunk(&self.ctx, frames)?;
+        indices.copy_frame_major(&self.ctx, codes)?;
+        self.decode_indices(&indices, frames)
     }
 
     /// Forward over already-uploaded indices; no host copy, capture-safe.
@@ -421,6 +457,37 @@ pub struct DecodeIndices {
 }
 
 impl DecodeIndices {
+    pub(super) fn allocate_chunk(ctx: &Context, frames: usize) -> Result<Self> {
+        if !(1..=CHUNK_SIZE + LEFT_CONTEXT).contains(&frames) {
+            return Err(Error::Other("invalid code2wav chunk frame count".into()));
+        }
+        let ids = ctx.allocate_output(Shape::new(vec![N_Q, frames]), DType::I32)?;
+        let positions: Vec<i32> = (0..frames as i32).collect();
+        let positions = upload_i32(ctx, &positions, &[frames])?;
+        Ok(Self { ids, positions })
+    }
+
+    pub(super) fn copy_frame_major(&self, ctx: &Context, codes: &Tensor) -> Result<()> {
+        let frames = self.positions.shape().numel();
+        if codes.shape().dims() != [frames, N_Q]
+            || codes.dtype() != DType::I32
+            || codes.device() != apxinf_core::Device::Cuda(ctx.device_id())
+        {
+            return Err(Error::Other(
+                "invalid code2wav device code shape or storage".into(),
+            ));
+        }
+        for group in 0..N_Q {
+            apxinf_cuda_new::transfers::read_i32_column(
+                ctx,
+                codes,
+                group,
+                &i32_row(&self.ids, group, frames)?,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Device ids buffer `[N_Q, frames]`, quantizer-major i32.
     ///
     /// Exposed so a caller that pre-captured a forward can rewrite the indices
@@ -555,8 +622,6 @@ fn forward_uploaded(
         &quantized,
         &weights.get(ctx, "pre_conv.w")?,
         Some(&weights.get(ctx, "pre_conv.b")?),
-        frames,
-        CODEBOOK_DIM,
         LATENT_DIM,
         1,
         3,
@@ -757,8 +822,6 @@ fn forward_uploaded(
             &upsampled,
             &weights.get(ctx, &format!("{prefix}.dw.w"))?,
             Some(&weights.get(ctx, &format!("{prefix}.dw.b"))?),
-            rows,
-            LATENT_DIM,
             LATENT_DIM,
             1,
             CONV_KERNEL,
@@ -822,8 +885,6 @@ fn forward_uploaded(
         &hidden,
         &weights.get(ctx, "dec0.w")?,
         Some(&weights.get(ctx, "dec0.b")?),
-        rows,
-        LATENT_DIM,
         DECODER_DIM,
         1,
         CONV_KERNEL,
@@ -835,6 +896,22 @@ fn forward_uploaded(
     }
 
     // ---- S6..S9: decoder blocks ------------------------------------------
+    let max_padding = RESIDUAL_DILATIONS.into_iter().max().unwrap_or(0) * (CONV_KERNEL - 1);
+    let mut block_rows = rows;
+    let mut activation_elements = 0;
+    let mut convolution_elements = 0;
+    for (index, rate) in UPSAMPLE_RATES.into_iter().enumerate() {
+        block_rows *= rate;
+        let channels = DECODER_DIM >> (index + 1);
+        activation_elements = activation_elements.max(block_rows * channels);
+        convolution_elements = convolution_elements.max((block_rows + max_padding) * channels);
+    }
+    // The kernels use one stream. Each convolution has finished reading the
+    // activation before the next one overwrites it; the two conv results have
+    // disjoint lifetimes too. Keep addresses stable across prepare and capture.
+    let activation_scratch = alloc(ctx, &[activation_elements])?;
+    let convolution_scratch = alloc(ctx, &[convolution_elements])?;
+    let residual_scratch = alloc(ctx, &[activation_elements])?;
     for block in 1..=UPSAMPLE_RATES.len() {
         let in_channels = DECODER_DIM >> (block - 1);
         let out_channels = DECODER_DIM >> block;
@@ -866,48 +943,46 @@ fn forward_uploaded(
         rows *= rate;
         capture!(tap, ctx, &format!("{source}.1.conv"), &current);
 
+        let activation = view_rows(&activation_scratch, 0, rows, out_channels)?;
+        let pointwise = view_rows(&convolution_scratch, 0, rows, out_channels)?;
+        let mut residual = view_rows(&residual_scratch, 0, rows, out_channels)?;
         for (slot, dilation) in RESIDUAL_DILATIONS.iter().enumerate() {
             let residual_prefix = format!("{prefix}.ru{slot}");
             let unit = format!("{source}.{}", 2 + slot);
-
-            let first_activation = alloc(ctx, &[rows, out_channels])?;
             snake(
                 ctx,
                 &current,
                 &weights.get(ctx, &format!("{residual_prefix}.a1.a"))?,
                 &weights.get(ctx, &format!("{residual_prefix}.a1.b"))?,
-                &first_activation,
+                &activation,
             )?;
-            capture!(tap, ctx, &format!("{unit}.act1"), &first_activation);
+            capture!(tap, ctx, &format!("{unit}.act1"), &activation);
 
             let c1_bias = weights.get(ctx, &format!("{residual_prefix}.c1.b"))?;
-            let dilated = causal_conv(
+            let padding = dilation * (CONV_KERNEL - 1);
+            let full = view_rows(&convolution_scratch, 0, rows + padding, out_channels)?;
+            let dilated = causal_conv_into(
                 ctx,
-                &first_activation,
+                &activation,
                 &weights.get(ctx, &format!("{residual_prefix}.c1.w"))?,
                 None,
-                rows,
-                out_channels,
-                out_channels,
                 *dilation,
-                CONV_KERNEL,
+                padding,
                 1,
+                &full,
             )?;
             capture!(tap, ctx, &format!("{unit}.conv1.conv"), &dilated);
-
-            let second_activation = alloc(ctx, &[rows, out_channels])?;
             snake_bias(
                 ctx,
                 &dilated,
                 &c1_bias,
                 &weights.get(ctx, &format!("{residual_prefix}.a2.a"))?,
                 &weights.get(ctx, &format!("{residual_prefix}.a2.b"))?,
-                &second_activation,
+                &activation,
             )?;
-            capture!(tap, ctx, &format!("{unit}.act2"), &second_activation);
+            capture!(tap, ctx, &format!("{unit}.act2"), &activation);
 
-            let mut pointwise = alloc(ctx, &[rows, out_channels])?;
-            let source_view = second_activation.reshape(Shape::new(vec![1, rows, out_channels]))?;
+            let source_view = activation.reshape(Shape::new(vec![1, rows, out_channels]))?;
             let mut destination = pointwise.reshape(Shape::new(vec![1, rows, out_channels]))?;
             let c2_bias = weights.get(ctx, &format!("{residual_prefix}.c2.b"))?;
             conv(
@@ -924,9 +999,9 @@ fn forward_uploaded(
             )?;
             capture!(tap, ctx, &format!("{unit}.conv2.conv"), &pointwise);
 
-            let residual = alloc(ctx, &[rows, out_channels])?;
             add_bias_residual(ctx, &pointwise, &current, &c2_bias, &residual)?;
-            current = residual;
+            capture!(tap, ctx, &format!("{unit}.residual"), &residual);
+            std::mem::swap(&mut current, &mut residual);
         }
         block_input = current;
         let stage = format!("s{}-decoder-{}", 5 + block, block);
@@ -955,8 +1030,6 @@ fn forward_uploaded(
         &tail,
         &weights.get(ctx, "dec6.w")?,
         Some(&weights.get(ctx, "dec6.b")?),
-        rows,
-        tail_channels,
         1,
         1,
         CONV_KERNEL,

@@ -41,8 +41,10 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
 use apxinf_core::{DType, Device, RngKey, Shape, Tensor};
+use apxinf_model::asr_trait::{AsrRequest, AsrStopReason};
 use apxinf_model::tts_trait::{
-    GptSovitsInputs, PreparedTts, TtsCacheConfig, TtsExtension, TtsRequest, TtsSampling, TtsSpec,
+    GptSovitsInputs, PreparedTts, Qwen3TtsBaseInputs, TtsCacheConfig, TtsExtension, TtsRequest,
+    TtsRequestSpec, TtsSampling, TtsSpec,
 };
 use apxinf_model::asr_trait::{AsrRequest, AsrStopReason};
 use apxinf_model::{
@@ -317,6 +319,34 @@ fn schema_answer_to_python<'py>(
     result.set_item("scores", scores)?;
     Ok(result)
 }
+fn qwen3_base_request<'a>(
+    text: &'a str,
+    reference_text: &'a str,
+    reference_audio_24k: &'a PyReadonlyArray1<'_, f32>,
+    language: &'a str,
+    max_seconds: f32,
+    repetition_penalty: f32,
+) -> PyResult<TtsRequest<'a>> {
+    let reference_audio_24k = reference_audio_24k.as_slice().map_err(|_| {
+        PyValueError::new_err("reference_audio_24k must be contiguous float32 [samples]")
+    })?;
+    Ok(TtsRequest {
+        text,
+        sampling: TtsSampling {
+            language: Some(language),
+            top_k: Some(1),
+            max_seconds: Some(max_seconds),
+            repetition_penalty: Some(repetition_penalty),
+            ..Default::default()
+        },
+        extension: TtsExtension::Qwen3TtsBase(Qwen3TtsBaseInputs {
+            reference_text,
+            reference_audio_24k,
+        }),
+        ..Default::default()
+    })
+}
+
 /// Python binding for a loaded GPT-SoVITS V5 tts runtime: the Python policy
 /// owns the text front-end and passes phone/BERT IDs and reference features
 /// through the tts contract's typed request extension.
@@ -324,6 +354,7 @@ fn schema_answer_to_python<'py>(
 pub struct SpeechRunner {
     model: LoadedModel,
     prepared: RefCell<Option<Box<dyn PreparedTts>>>,
+    prepared_request: Option<Box<dyn PreparedTts<TtsRequestSpec>>>,
     device: Device,
     model_path: PathBuf,
 }
@@ -364,6 +395,7 @@ impl SpeechRunner {
         Ok(Self {
             model,
             prepared: RefCell::new(None),
+            prepared_request: None,
             device,
             model_path,
         })
@@ -415,8 +447,9 @@ impl SpeechRunner {
         Ok(())
     }
 
-    fn clear_prepared(&self) {
+    fn clear_prepared(&mut self) {
         self.prepared.replace(None);
+        self.prepared_request = None;
     }
 
     /// Control conditioning reuse independently of CUDA Graph preparation.
@@ -682,6 +715,69 @@ impl SpeechRunner {
 
         // `valid_length` is kept for API stability; every returned sample is
         // valid, so it always equals `len(samples)`.
+        let valid_length = audio.samples.len();
+        let result = PyDict::new_bound(py);
+        result.set_item("samples", audio.samples.into_pyarray_bound(py))?;
+        result.set_item("sample_rate", audio.sample_rate)?;
+        result.set_item("valid_length", valid_length)?;
+        result.set_item("complete", audio.complete)?;
+        Ok(result.into())
+    }
+
+    #[pyo3(signature = (text, reference_text, reference_audio_24k, *, workspace_bytes, language="auto", max_seconds=30.0, repetition_penalty=1.05))]
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_qwen3_base(
+        &mut self,
+        text: &str,
+        reference_text: &str,
+        reference_audio_24k: PyReadonlyArray1<'_, f32>,
+        workspace_bytes: usize,
+        language: &str,
+        max_seconds: f32,
+        repetition_penalty: f32,
+    ) -> PyResult<()> {
+        let request = qwen3_base_request(
+            text,
+            reference_text,
+            &reference_audio_24k,
+            language,
+            max_seconds,
+            repetition_penalty,
+        )?;
+        let plan = self
+            .model
+            .tts_mut()
+            .map_err(runtime_err)?
+            .prepare_request(&request, workspace_bytes)
+            .map_err(runtime_err)?;
+        self.prepared_request = Some(plan);
+        Ok(())
+    }
+
+    #[pyo3(signature = (text, reference_text, reference_audio_24k, *, language="auto", max_seconds=30.0, repetition_penalty=1.05))]
+    fn synthesize_qwen3_base<'py>(
+        &mut self,
+        py: Python<'py>,
+        text: &str,
+        reference_text: &str,
+        reference_audio_24k: PyReadonlyArray1<'py, f32>,
+        language: &str,
+        max_seconds: f32,
+        repetition_penalty: f32,
+    ) -> PyResult<PyObject> {
+        let request = qwen3_base_request(
+            text,
+            reference_text,
+            &reference_audio_24k,
+            language,
+            max_seconds,
+            repetition_penalty,
+        )?;
+        let audio = match &self.prepared_request {
+            Some(plan) => plan.run(&request),
+            None => self.model.synthesize(&request),
+        }
+        .map_err(runtime_err)?;
         let valid_length = audio.samples.len();
         let result = PyDict::new_bound(py);
         result.set_item("samples", audio.samples.into_pyarray_bound(py))?;

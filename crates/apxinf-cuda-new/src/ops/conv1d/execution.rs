@@ -61,108 +61,134 @@ pub(super) fn execute(ctx: &CudaContext, normalized: Normalized) -> Result<()> {
         output: normalized.bindings.output as usize,
         stream: normalized.bindings.stream as usize,
     };
-    let execution =
-        if let Some(execution) = crate::workspace::lookup_execution::<_, Execution>(&key) {
-            // The preparation traversal moved these bindings into the cached
-            // execution, so their arena leases stay alive until the session
-            // ends. A capture-time cache hit creates fresh leases for the same
-            // addresses; release them at the same boundary or every later
-            // arena allocation diverges from the prepared address sequence.
-            if crate::workspace::is_capturing() {
-                for buffer in &normalized.storage {
-                    crate::workspace::retain_buffer(buffer);
-                }
-            }
-            execution
+    let execution = if let Some(execution) =
+        crate::workspace::lookup_execution::<_, Execution>(&key)
+    {
+        // The cached execution may own bindings from an earlier arena
+        // generation. Pin the current leases in both pinning preparation
+        // and capture so the allocator sees the same live ranges.
+        for buffer in &normalized.storage {
+            crate::workspace::retain_buffer(buffer);
+        }
+        execution
+    } else {
+        if !crate::workspace::may_prepare_native_resources() {
+            return Err(Error::Other(
+                "Conv1d execution cache miss; prepare the same bindings first".into(),
+            ));
+        }
+        let trace_memory = std::env::var_os("APXINF_CUDA_PROVIDER_MEMORY_SUMMARY").is_some();
+        let free = || {
+            trace_memory
+                .then(|| ctx.memory_info().ok().map(|(free, _)| free))
+                .flatten()
+        };
+        let before = free();
+        let mut raw = std::ptr::null_mut();
+        let limit = workspace_limit();
+        unsafe {
+            status::check(abi::apxinf_conv1d_prepare(
+                ctx.runtime(),
+                &normalized.spec,
+                &normalized.bindings,
+                limit,
+                u32::from(normalized.accumulation == super::contracts::Conv1dAccumulation::OrderedF32),
+                &mut raw,
+            ))?;
+        }
+        let after_native = free();
+        let summary = unsafe { abi::apxinf_conv1d_summary(raw) };
+        let text = if summary.is_null() {
+            "null".to_owned()
         } else {
-            if !crate::workspace::may_prepare_native_resources() {
-                return Err(Error::Other(
-                    "Conv1d execution cache miss; prepare the same bindings first".into(),
-                ));
-            }
-            let mut raw = std::ptr::null_mut();
-            let limit = workspace_limit();
+            unsafe { std::ffi::CStr::from_ptr(summary) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        let s = &normalized.spec;
+        if text.starts_with("direct.conv1d.v1") && !cfg!(test) {
+            let total = s.batch * s.out_length * s.out_channels;
+            let clamped = if total > 65_535_i64 * 256 {
+                " grid_clamped"
+            } else {
+                ""
+            };
+            eprintln!(
+                "[conv1d] warn: direct_simt_fallback in={}x{} out={}x{} k={} stride={} padding={} groups={} total={}{} limit={}",
+                s.in_length,
+                s.in_channels,
+                s.out_length,
+                s.out_channels,
+                s.kernel,
+                s.stride,
+                s.padding,
+                s.groups,
+                total,
+                clamped,
+                limit
+            );
+        }
+        if std::env::var_os("APXINF_CONV1D_SUMMARY").is_some() {
+            eprintln!(
+                "[conv1d] sem={} dtype={} in={}x{} out={}x{} k={} stride={} groups={} direct_cl={} align={}/{}/{}/{} :: {} limit={}",
+                if s.semantic == abi::SEMANTIC_CONV_TRANSPOSE1D {
+                    "conv_transpose1d"
+                } else {
+                    "conv1d"
+                },
+                match s.dtype {
+                    0 => "f32",
+                    1 => "f16",
+                    _ => "bf16",
+                },
+                s.in_length,
+                s.in_channels,
+                s.out_length,
+                s.out_channels,
+                s.kernel,
+                s.stride,
+                s.groups,
+                s.direct_channel_last,
+                s.input_alignment,
+                s.weight_alignment,
+                s.bias_alignment,
+                s.output_alignment,
+                text,
+                limit
+            );
+        }
+        if raw.is_null() {
+            return Err(Error::Other(
+                "Conv1d prepare returned null execution".into(),
+            ));
+        }
+        let mut execution = Execution {
+            raw,
+            stream: ctx.shared_stream(),
+            _storage: normalized.storage,
+        };
+        let bytes = unsafe { abi::apxinf_conv1d_scratch_bytes(raw) } as usize;
+        if let Some(scratch) = crate::workspace::provider_scratch(ctx, bytes)? {
             unsafe {
-                status::check(abi::apxinf_conv1d_prepare(
-                    ctx.runtime(),
-                    &normalized.spec,
-                    &normalized.bindings,
-                    limit,
-                    u32::from(
-                        normalized.accumulation == super::contracts::Conv1dAccumulation::OrderedF32,
-                    ),
-                    &mut raw,
+                status::check(abi::apxinf_conv1d_bind_scratch(
+                    raw,
+                    scratch.ptr(),
+                    scratch.len() as u64,
                 ))?;
             }
-            let summary = unsafe { abi::apxinf_conv1d_summary(raw) };
-            let text = if summary.is_null() {
-                "null".to_owned()
-            } else {
-                unsafe { std::ffi::CStr::from_ptr(summary) }
-                    .to_string_lossy()
-                    .into_owned()
-            };
-            let s = &normalized.spec;
-            if text.starts_with("direct.conv1d.v1") && !cfg!(test) {
-                let total = s.batch * s.out_length * s.out_channels;
-                let clamped = if total > 65_535_i64 * 256 {
-                    " grid_clamped"
-                } else {
-                    ""
-                };
-                eprintln!(
-                    "[conv1d] warn: direct_simt_fallback in={}x{} out={}x{} k={} stride={} padding={} groups={} total={}{} limit={}",
-                    s.in_length,
-                    s.in_channels,
-                    s.out_length,
-                    s.out_channels,
-                    s.kernel,
-                    s.stride,
-                    s.padding,
-                    s.groups,
-                    total,
-                    clamped,
-                    limit
-                );
-            }
-            if std::env::var_os("APXINF_CONV1D_SUMMARY").is_some() {
-                eprintln!(
-                    "[conv1d] sem={} dtype={} in={}x{} out={}x{} k={} stride={} groups={} direct_cl={} :: {} limit={}",
-                    if s.semantic == abi::SEMANTIC_CONV_TRANSPOSE1D {
-                        "conv_transpose1d"
-                    } else {
-                        "conv1d"
-                    },
-                    match s.dtype {
-                        0 => "f32",
-                        1 => "f16",
-                        _ => "bf16",
-                    },
-                    s.in_length,
-                    s.in_channels,
-                    s.out_length,
-                    s.out_channels,
-                    s.kernel,
-                    s.stride,
-                    s.groups,
-                    s.direct_channel_last,
-                    text,
-                    limit
-                );
-            }
-            if raw.is_null() {
-                return Err(Error::Other(
-                    "Conv1d prepare returned null execution".into(),
-                ));
-            }
-            let execution = Rc::new(Execution {
-                raw,
-                stream: ctx.shared_stream(),
-                _storage: normalized.storage,
-            });
-            crate::workspace::store_execution(key, execution.clone());
-            execution
-        };
+            execution._storage.push(scratch);
+        }
+        if let (Some(before), Some(after_native), Some(after_bind)) = (before, after_native, free())
+        {
+            eprintln!(
+                "[provider-memory] op=conv1d before={before} after_native={after_native} after_bind={after_bind} scratch={bytes} in_len={} in_channels={} out_channels={} kernel={} choice={text}",
+                s.in_length, s.in_channels, s.out_channels, s.kernel
+            );
+        }
+        let execution = Rc::new(execution);
+        crate::workspace::store_execution(key, execution.clone());
+        execution
+    };
     crate::workspace::use_execution(&execution)?;
     crate::workspace::validate_capture_target(ctx.device_id(), execution.stream.handle() as usize)?;
     execution.stream.set_current_device().map_err(Error::Cuda)?;

@@ -5,7 +5,7 @@
 //! layout) and converts on the host at load: every linear matrix is
 //! transposed to the apxinf `[in, out]` layout, and gate/up are fused into
 //! one `[hidden, 2 * inter]` matrix with gate columns first. The
-//! `text_projection` section and `speech_tokenizer/` are never read.
+//! `speech_tokenizer/` is loaded separately.
 //! Tensors upload lazily to the device on first `get`.
 
 use std::collections::HashMap;
@@ -13,7 +13,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use apxinf_core::{DType, Error, Result, Shape, Tensor};
-use apxinf_cuda_new::{transfers, CudaContext as Context};
+use apxinf_cuda_new::{CudaContext as Context, transfers};
 use half::bf16;
 
 use super::config::{
@@ -35,13 +35,16 @@ const QK_PACK_BYTES: usize =
 /// final norm + text_embedding + codec_embedding + codec_head + the 5
 /// code-predictor layers + its norm, input projection and 15 codebook tables
 /// / 15 heads. Measured from the checkpoint's safetensors header.
-const BASE_LOADED_BYTES: usize = 3_816_567_296;
+const TEXT_PROJECTION_BYTES: usize = 2 * (TXT_HIDDEN * TXT_HIDDEN + TXT_HIDDEN) * 2;
+const BASE_LOADED_BYTES: usize = 3_816_567_296 + TEXT_PROJECTION_BYTES;
 /// Consumed HF keys: 11 per talker layer plus the four non-layer tensors, 11
 /// per code-predictor layer plus its three non-layer tensors, and the 15
 /// codebook tables / 15 heads. gate/up count as two each even though they
 /// fuse into one host tensor. The fusion switches never change what is read
 /// from the checkpoint, only what is derived from it.
-const EXPECTED_CONSUMED_KEYS: usize = TXT_LAYERS * 11 + 4 + PRED_LAYERS * 11 + 3 + 2 * PRED_GROUPS;
+const TEXT_PROJECTION_KEYS: usize = 4;
+const EXPECTED_CONSUMED_KEYS: usize =
+    TXT_LAYERS * 11 + 4 + TEXT_PROJECTION_KEYS + PRED_LAYERS * 11 + 3 + 2 * PRED_GROUPS;
 
 /// Runtime fusion switches. Read from the environment exactly once, in
 /// `Weights::load`, and immutable afterwards: the captured decode launches
@@ -121,6 +124,7 @@ fn expected_loaded_bytes(switches: Switches) -> usize {
 fn expected_loaded_tensors(switches: Switches) -> usize {
     TXT_LAYERS * (10 + switches.qkv_pack as usize)
         + 4
+        + TEXT_PROJECTION_KEYS
         + PRED_LAYERS * (10 + switches.qk_pack as usize)
         + 3
         + 2 * PRED_GROUPS
@@ -129,6 +133,7 @@ fn expected_loaded_tensors(switches: Switches) -> usize {
 pub struct Weights {
     host: HashMap<String, Tensor>,
     device: HashMap<String, Tensor>,
+    pub(super) w8: super::w8::W8Weights,
     total_bytes: usize,
     consumed_keys: usize,
     skipped_keys: usize,
@@ -144,6 +149,13 @@ pub struct Weights {
 
 impl Weights {
     pub fn load(directory: &Path) -> Result<Self> {
+        Self::load_with(directory, |_| Ok(())).map(|(weights, ())| weights)
+    }
+
+    pub(super) fn load_with<T>(
+        directory: &Path,
+        load_companion: impl FnOnce(&HashMap<String, Tensor>) -> Result<T>,
+    ) -> Result<(Self, T)> {
         // 开关只在这里读一次：解析结果进不可变字段，后面的载入、断言、
         // 首行打印和 decode 调用点都只认这份快照。
         let switches = Switches::from_env();
@@ -152,6 +164,7 @@ impl Weights {
         let (tensors, _) = apxinf_loader::safetensors::load_native_path(&path)
             .map_err(|error| Error::Other(format!("load {}: {error}", path.display())))?;
         let read_elapsed = t_read.elapsed();
+        let companion = load_companion(&tensors)?;
 
         let t_convert = Instant::now();
         let mut host: HashMap<String, Tensor> = HashMap::new();
@@ -293,6 +306,17 @@ impl Weights {
             host.insert(key, tensor);
         }
         consumed_keys += 4;
+        for layer in 1..=2 {
+            let src = format!("talker.text_projection.linear_fc{layer}");
+            let dst = format!("text.projection.fc{layer}");
+            let weight = transpose(&tensors, &format!("{src}.weight"), TXT_HIDDEN, TXT_HIDDEN)?;
+            let bias = direct(&tensors, &format!("{src}.bias"), &[TXT_HIDDEN])?;
+            total_bytes += weight.size_in_bytes() + bias.size_in_bytes();
+            loaded_keys += 2;
+            consumed_keys += 2;
+            host.insert(format!("{dst}.w"), weight);
+            host.insert(format!("{dst}.b"), bias);
+        }
 
         // Code predictor: same per-layer layout as the talker at 1024 width,
         // plus its input projection, final norm, 15 codebook tables and 15
@@ -476,28 +500,36 @@ impl Weights {
         {
             return Err(Error::Other(format!(
                 "talker weight self-check failed: {loaded_keys} tensors / {consumed_keys} consumed HF keys / {total_bytes} bytes, expected {expected_tensors} tensors / {EXPECTED_CONSUMED_KEYS} consumed HF keys / {expected_bytes} bytes (switches qkv_pack={} qk_pack={} qk_norm_rope={} qk_rope_pair={})",
-                switches.qkv_pack as u8, switches.qk_pack as u8, switches.qk_norm_rope as u8,
+                switches.qkv_pack as u8,
+                switches.qk_pack as u8,
+                switches.qk_norm_rope as u8,
                 switches.qk_rope_pair as u8
             )));
         }
         // 每次运行都打：A/B 和逐位门靠这一行确认二进制实际走的是哪一臂。
         eprintln!(
             "[switches] qkv_pack={} qk_pack={} qk_norm_rope={} qk_rope_pair={} loaded_bytes={total_bytes} loaded_tensors={loaded_keys}",
-            switches.qkv_pack as u8, switches.qk_pack as u8, switches.qk_norm_rope as u8,
+            switches.qkv_pack as u8,
+            switches.qk_pack as u8,
+            switches.qk_norm_rope as u8,
             switches.qk_rope_pair as u8
         );
         let skipped_keys = tensors.len() - consumed_keys;
-        Ok(Self {
-            host,
-            device: HashMap::new(),
-            total_bytes,
-            consumed_keys,
-            skipped_keys,
-            tensor_keys: loaded_keys,
-            uploaded: 0,
-            upload_elapsed: Duration::ZERO,
-            switches,
-        })
+        Ok((
+            Self {
+                host,
+                device: HashMap::new(),
+                w8: Default::default(),
+                total_bytes,
+                consumed_keys,
+                skipped_keys,
+                tensor_keys: loaded_keys,
+                uploaded: 0,
+                upload_elapsed: Duration::ZERO,
+                switches,
+            },
+            companion,
+        ))
     }
 
     /// The construction-time fusion switches, immutable for the model's life.
@@ -636,7 +668,7 @@ impl Weights {
         let mut keys: Vec<String> = self.host.keys().cloned().collect();
         keys.sort();
         for key in keys {
-            if key.contains(".embed.") {
+            if key.contains(".embed.") || key.starts_with("text.projection.") {
                 continue;
             }
             let device = self.get(ctx, &key)?;
@@ -644,7 +676,7 @@ impl Weights {
             if dims.len() != 2 || dims[0] % 32 != 0 || dims[1] % 64 != 0 {
                 continue;
             }
-            super::w8::register(ctx, &device)?;
+            self.w8.register(ctx, &device)?;
         }
         Ok(())
     }
@@ -656,7 +688,7 @@ impl Weights {
         }
         let host = self
             .host
-            .get(key)
+            .remove(key)
             .ok_or_else(|| Error::Other(format!("missing qwen3-tts weight {key}")))?;
         if host.dtype() != DTYPE {
             return Err(Error::Other(format!(
@@ -665,10 +697,9 @@ impl Weights {
             )));
         }
         let t_upload = Instant::now();
-        let device = transfers::to_cuda_on(ctx, host)?;
+        let device = transfers::to_cuda_on(ctx, &host)?;
         self.upload_elapsed += t_upload.elapsed();
         self.uploaded += 1;
-        self.host.remove(key);
         self.device.insert(key.to_owned(), device.clone());
         Ok(device)
     }
@@ -786,13 +817,7 @@ fn fused_qkv(q: &Tensor, k: &Tensor, v: &Tensor, hidden: usize, kv: usize) -> Re
 /// columns first, then k: the code predictor's single-row projection layout,
 /// so the columns are copied in place and never transposed again. The q width
 /// is passed explicitly because it differs from `in_dim` here.
-fn fused_qk(
-    q: &Tensor,
-    k: &Tensor,
-    in_dim: usize,
-    q_out: usize,
-    kv: usize,
-) -> Result<Tensor> {
+fn fused_qk(q: &Tensor, k: &Tensor, in_dim: usize, q_out: usize, kv: usize) -> Result<Tensor> {
     if q.shape().dims() != [in_dim, q_out] {
         return Err(Error::Other(format!(
             "q_proj shape {:?}, expected [{in_dim}, {q_out}]",

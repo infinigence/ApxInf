@@ -41,7 +41,9 @@ pub fn qk_norm_rope(
 ) -> Result<()> {
     let dims = input.shape().dims().to_vec();
     if dims.len() != 2 {
-        return Err(invalid("qk_norm_rope expects a rank-2 [rows, head_dim] input"));
+        return Err(invalid(
+            "qk_norm_rope expects a rank-2 [rows, head_dim] input",
+        ));
     }
     let (rows, cols) = (dims[0], dims[1]);
     if heads == 0 || rows % heads != 0 || cols != head_dim {
@@ -145,8 +147,7 @@ pub fn qk_norm_rope_pair(
     if rotary_dim == 0 || rotary_dim > head_dim || rotary_dim % 2 != 0 {
         return Err(invalid("rotary width must be even and at most head_dim"));
     }
-    if q_output.shape().dims() != q_dims.as_slice()
-        || k_output.shape().dims() != k_dims.as_slice()
+    if q_output.shape().dims() != q_dims.as_slice() || k_output.shape().dims() != k_dims.as_slice()
     {
         return Err(invalid(
             "qk_norm_rope_pair outputs must each match their own input shape",
@@ -159,25 +160,47 @@ pub fn qk_norm_rope_pair(
     let q_output_buffer = tensor_storage(ctx, q_output, DType::BF16, q_rows * q_cols)?;
     let k_output_buffer = tensor_storage(ctx, k_output, DType::BF16, k_rows * k_cols)?;
     let position_buffer = tensor_storage(ctx, positions, DType::I32, tokens)?;
-    unsafe {
-        status::check(abi::apxinf_qk_norm_rope_pair(
-            q_buffer.ptr(),
-            k_buffer.ptr(),
-            q_weight_buffer.ptr(),
-            k_weight_buffer.ptr(),
-            position_buffer.ptr(),
-            q_output_buffer.ptr(),
-            k_output_buffer.ptr(),
-            tokens as i64,
-            q_heads as i64,
-            k_heads as i64,
-            head_dim as i64,
-            rotary_dim as i64,
-            theta,
-            eps,
-            ctx.stream().handle(),
-        ))
+    let overlaps = |a: &crate::CudaBuffer, b: &crate::CudaBuffer| {
+        let (a_ptr, b_ptr) = (a.ptr() as usize, b.ptr() as usize);
+        a_ptr < b_ptr.saturating_add(b.len()) && b_ptr < a_ptr.saturating_add(a.len())
+    };
+    for input in [
+        &q_buffer,
+        &k_buffer,
+        &q_weight_buffer,
+        &k_weight_buffer,
+        &position_buffer,
+    ] {
+        if overlaps(&q_output_buffer, input) || overlaps(&k_output_buffer, input) {
+            return Err(invalid("qk_norm_rope_pair output overlaps an input"));
+        }
     }
+    if overlaps(&q_output_buffer, &k_output_buffer) {
+        return Err(invalid("qk_norm_rope_pair outputs overlap"));
+    }
+    let stream = ctx.stream();
+    let launch_status = stream
+        .with_current_device(|| unsafe {
+            Ok(abi::apxinf_qk_norm_rope_pair(
+                q_buffer.ptr(),
+                k_buffer.ptr(),
+                q_weight_buffer.ptr(),
+                k_weight_buffer.ptr(),
+                position_buffer.ptr(),
+                q_output_buffer.ptr(),
+                k_output_buffer.ptr(),
+                tokens as i64,
+                q_heads as i64,
+                k_heads as i64,
+                head_dim as i64,
+                rotary_dim as i64,
+                theta,
+                eps,
+                stream.handle(),
+            ))
+        })
+        .map_err(Error::Cuda)?;
+    status::check(launch_status)
 }
 
 /// Append one BF16 row of `src` (any rank totalling `cols` elements) into the
@@ -195,7 +218,9 @@ pub fn cache_append_row(
 ) -> Result<()> {
     let cache_dims = cache.shape().dims().to_vec();
     if cache_dims.len() != 2 || cache_dims.contains(&0) {
-        return Err(invalid("cache append expects a rank-2 [capacity, cols] cache"));
+        return Err(invalid(
+            "cache append expects a rank-2 [capacity, cols] cache",
+        ));
     }
     let cols = cache_dims[1];
     let src_dims = src.shape().dims().to_vec();

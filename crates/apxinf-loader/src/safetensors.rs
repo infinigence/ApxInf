@@ -335,6 +335,7 @@ fn parse_dtype(s: &str) -> Option<DType> {
         "F16" => Some(DType::F16),
         "BF16" => Some(DType::BF16),
         "F8_E4M3" => Some(DType::F8E4M3),
+        "I32" => Some(DType::I32),
         // SafeTensors has no sub-byte float dtype, so quantizers that emit
         // packed FP4 store it as U8 with the trailing dimension halved.
         // `E2M1Pair` means exactly that -- one byte holding two E2M1 values --
@@ -368,6 +369,7 @@ mod tests {
                 DType::F16 => "F16",
                 DType::BF16 => "BF16",
                 DType::F8E4M3 => "F8_E4M3",
+                DType::I32 => "I32",
                 DType::E2M1Pair => "U8",
                 #[allow(unreachable_patterns)]
                 other => panic!("fixture does not support dtype {other}"),
@@ -477,6 +479,19 @@ mod tests {
         let data = tensors["w"].as_bf16().unwrap();
         assert!((data[0].to_f32() - 1.5).abs() < 1e-3);
         assert!((data[1].to_f32() - -2.25).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_load_native_preserves_i32() {
+        let codes = [0, 2047, -3, i32::MAX];
+        let data: Vec<u8> = codes.into_iter().flat_map(i32::to_le_bytes).collect();
+        let file_bytes = make_safetensors(&[("codes", DType::I32, &[2, 2], &data)]);
+        let mut tmp = NamedTempFile::new().unwrap();
+        tmp.write_all(&file_bytes).unwrap();
+
+        let (tensors, _) = load_native(tmp.path()).unwrap();
+        assert_eq!(tensors["codes"].shape().dims(), &[2, 2]);
+        assert_eq!(tensors["codes"].as_i32().unwrap(), &codes);
     }
 
     #[test]

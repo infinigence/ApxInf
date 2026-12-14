@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use apxinf_core::{Error, Result};
 
-use super::contracts::{invalid, Normalized};
+use super::contracts::{Normalized, invalid};
 use crate::ffi::abi::{gemm as abi, status};
 use crate::{CudaBuffer, CudaContext};
 
@@ -553,6 +553,13 @@ pub(crate) fn prepare(ctx: &CudaContext, normalized: Normalized) -> Result<Rc<Ex
             .as_ref()
             .map_or(std::ptr::null(), |path| path.as_ptr()),
     };
+    let trace_memory = std::env::var_os("APXINF_CUDA_PROVIDER_MEMORY_SUMMARY").is_some();
+    let free = || {
+        trace_memory
+            .then(|| ctx.memory_info().ok().map(|(free, _)| free))
+            .flatten()
+    };
+    let before = free();
     let (native, weight_lease) = if let Some(weight) = weight_guard.as_mut() {
         let (native, lease) = prepare_weight(
             ctx,
@@ -568,6 +575,7 @@ pub(crate) fn prepare(ctx: &CudaContext, normalized: Normalized) -> Result<Rc<Ex
         (prepare_native(ctx, &spec, &policy, &bindings, None)?, None)
     };
     drop(selected_storage);
+    let after_native = free();
     let scratch_bytes = unsafe { abi::apxinf_gemm_scratch_bytes(native.0) } as usize;
     if let Some(scratch) = crate::workspace::provider_scratch(ctx, scratch_bytes)? {
         // Rebind only after native prepare has quiesced its private scratch:
@@ -583,6 +591,12 @@ pub(crate) fn prepare(ctx: &CudaContext, normalized: Normalized) -> Result<Rc<Ex
         storage.push(scratch);
     }
     let raw = native.into_raw();
+    if let (Some(before), Some(after_native), Some(after_bind)) = (before, after_native, free()) {
+        eprintln!(
+            "[provider-memory] op=gemm before={before} after_native={after_native} after_bind={after_bind} scratch={scratch_bytes} m={} n={} k={}",
+            spec.m, spec.n, spec.k
+        );
+    }
     let key = ExecutionKey::new(ctx, spec, bindings, &options);
     #[cfg(test)]
     let summary = unsafe { CStr::from_ptr(abi::apxinf_gemm_summary(raw)) }

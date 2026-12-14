@@ -19,7 +19,7 @@ use apxinf_cuda_new::{CudaBuffer, CudaContext as Context};
 use half::bf16;
 
 use super::config::*;
-use super::weights::{Weights, DTYPE};
+use super::weights::{DTYPE, Weights};
 
 fn alloc(ctx: &Context, dims: &[usize]) -> Result<Tensor> {
     ctx.allocate_output(Shape::new(dims.to_vec()), DTYPE)
@@ -28,7 +28,13 @@ fn alloc(ctx: &Context, dims: &[usize]) -> Result<Tensor> {
 /// Gemm without bias, into a caller-provided output buffer. Reused outputs
 /// keep the a/output addresses step-invariant so the Execution cache hits;
 /// the buffer is assumed pre-shaped `[M, N]` by the caller.
-pub(crate) fn gemm_into(ctx: &Context, a: &Tensor, b: &Tensor, out: &mut Tensor) -> Result<()> {
+pub(crate) fn gemm_into(
+    ctx: &Context,
+    weights: &Weights,
+    a: &Tensor,
+    b: &Tensor,
+    out: &mut Tensor,
+) -> Result<()> {
     let a_dims = a.shape().dims().to_vec();
     let b_dims = b.shape().dims().to_vec();
     if a_dims.len() != 2 || b_dims.len() != 2 || a_dims[1] != b_dims[0] {
@@ -36,14 +42,19 @@ pub(crate) fn gemm_into(ctx: &Context, a: &Tensor, b: &Tensor, out: &mut Tensor)
             "qwen3-tts text gemm shape mismatch: a={a_dims:?} b={b_dims:?}"
         )));
     }
-    if a_dims[0] == 2 && row_gemv_rows2_enabled(a, b, out) && super::w8::find(b).is_none() {
+    let w8 = if a_dims[0] <= 2 {
+        weights.w8.find(b)
+    } else {
+        None
+    };
+    if a_dims[0] == 2 && row_gemv_rows2_enabled(a, b, out) && w8.is_none() {
         if ops::gemv_stream_pair(ctx, b, a, out, 1.0).is_ok() {
             return Ok(());
         }
     }
     if row_gemv_enabled(a, b, out) {
-        if let Some((weight, scale)) = super::w8::find(b) {
-            ops::gemv_stream_quantized(ctx, &weight, &scale, a, out, 1.0).map_err(|e| {
+        if let Some((weight, scale)) = w8 {
+            ops::gemv_stream_quantized(ctx, weight, scale, a, out, 1.0).map_err(|e| {
                 Error::Other(format!("text int8 gemv a={a_dims:?} b={b_dims:?}: {e}"))
             })?;
             return Ok(());
@@ -162,9 +173,8 @@ pub(crate) fn residual_add_norm_into(
 
 /// Device I32 `[1]` -> host value.
 pub(crate) fn id_to_host(ctx: &Context, tensor: &Tensor) -> Result<i32> {
-    let _ = ctx;
-    apxinf_cuda_new::transfers::synchronize_device()
-        .map_err(|e| Error::Other(format!("id read sync: {e}")))?;
+    ctx.synchronize()
+        .map_err(|e| Error::Other(format!("sync: {e}")))?;
     let buffer = CudaBuffer::from_tensor(tensor).map_err(Error::Cuda)?;
     let mut bytes = [0u8; 4];
     buffer
@@ -196,8 +206,10 @@ pub(crate) fn add_into(ctx: &Context, a: &Tensor, b: &Tensor, out: &mut Tensor) 
 /// persistent prefill workspace rewrites every buffer in place, so all stage
 /// captures taken from it go through here.
 pub(crate) fn deep_clone(ctx: &Context, tensor: &Tensor) -> Result<Tensor> {
-    let dims = tensor.shape().dims().to_vec();
-    let out = alloc(ctx, &dims)?;
+    let buffer = CudaBuffer::alloc(tensor.size_in_bytes(), ctx.device_id()).map_err(Error::Cuda)?;
+    let out = buffer
+        .as_tensor(tensor.shape().clone(), tensor.dtype())
+        .map_err(Error::Cuda)?;
     copy_cuda_to_cuda(ctx, tensor, &out).map_err(|e| Error::Other(format!("deep_clone: {e}")))?;
     Ok(out)
 }
@@ -459,8 +471,28 @@ pub(crate) struct PrefillWorkspace {
 }
 
 impl PrefillWorkspace {
+    pub(super) fn input_rows(input: &Tensor) -> Result<usize> {
+        let dims = input.shape().dims();
+        let [tokens, TXT_HIDDEN] = *dims else {
+            return Err(Error::Other(format!(
+                "inputs_embeds shape {dims:?}, expected [T, {TXT_HIDDEN}]"
+            )));
+        };
+        if !(1..KV_CAPACITY).contains(&tokens) {
+            return Err(Error::Other(format!(
+                "prefill row count {tokens} must be in 1..{KV_CAPACITY}"
+            )));
+        }
+        Ok(tokens)
+    }
+
+    /// Allocate before entering the execution session so the workspace can
+    /// survive resets of the session arena between invocations.
     pub fn alloc(ctx: &Context, tokens: usize) -> Result<Self> {
         let kv = TXT_KV_HEADS * TXT_HEAD_DIM;
+        let values: Vec<i32> = (0..tokens as i32).collect();
+        let positions =
+            apxinf_cuda_new::transfers::to_cuda_on(ctx, &Tensor::from_i32(vec![tokens], &values)?)?;
         Ok(Self {
             tokens,
             hidden: [
@@ -483,25 +515,8 @@ impl PrefillWorkspace {
             logits: alloc(ctx, &[1, CODEC_VOCAB])?,
             // I32（`alloc` 钉死 BF16）。
             index: ctx.allocate_output(Shape::new(vec![1]), DType::I32)?,
-            positions: ctx.allocate_output(Shape::new(vec![tokens]), DType::I32)?,
+            positions,
         })
-    }
-
-    /// host 重写 positions 缓冲为 `[kv_offset, kv_offset + tokens)`。
-    pub(crate) fn set_positions(&mut self, kv_offset: usize, tokens: usize) -> Result<()> {
-        if tokens != self.tokens {
-            return Err(Error::Other(format!(
-                "prefill positions len {tokens} does not match workspace signature {}",
-                self.tokens
-            )));
-        }
-        let values: Vec<i32> = (kv_offset as i32..(kv_offset + tokens) as i32).collect();
-        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let buffer = CudaBuffer::from_tensor(&self.positions).map_err(Error::Cuda)?;
-        buffer
-            .copy_from_host(&bytes)
-            .map_err(|e| Error::Other(format!("prefill positions upload: {e}")))?;
-        Ok(())
     }
 }
 
@@ -545,87 +560,47 @@ impl Decoder {
     /// Prefill external `inputs_embeds` `[T, TXT_HIDDEN]` (BF16, on device):
     /// copied into the workspace's hidden buffer, the 28 layers run with a
     /// causal mask, and the last row's codec-head logits are argmaxed.
-    /// Returns the first greedily-selected codec code.
-    ///
-    /// 所有中间量写入 `prefill_ws` 的持久缓冲——稳态（等长 embeds）下逐次
-    /// cudaMalloc 趋近 0，绑定地址在 relaxed session 的执行缓存里复现；
-    /// 签名（T）不匹配时 drop 重建。KV cache 写入逻辑不变。
+    /// Returns device views of the last hidden row and first greedy code.
+    /// The views are overwritten by the next prefill using this workspace.
     pub(crate) fn prefill(
         &self,
         ctx: &Context,
         weights: &mut Weights,
         caches: &mut KvCaches,
-        prefill_ws: &mut Option<PrefillWorkspace>,
+        ws: &mut PrefillWorkspace,
         inputs_embeds: &Tensor,
         mut stages: Option<&mut DecoderStages>,
-    ) -> Result<i32> {
-        let dims = inputs_embeds.shape().dims().to_vec();
-        if dims.len() != 2 || dims[1] != TXT_HIDDEN {
-            return Err(Error::Other(format!(
-                "inputs_embeds shape {dims:?}, expected [T, {TXT_HIDDEN}]"
-            )));
-        }
-        let tokens = dims[0];
-        if tokens + 1 > KV_CAPACITY {
-            return Err(Error::Other(format!(
-                "kv cache overflow: prefill {tokens} rows exceed capacity {KV_CAPACITY}"
-            )));
-        }
-
-        // 形状签名（embeds 长度 T）不匹配 → drop 重建；稳态等长则零重建、
-        // 地址不变。
-        if prefill_ws.as_ref().map_or(true, |w| w.tokens != tokens) {
-            *prefill_ws = Some(PrefillWorkspace::alloc(ctx, tokens)?);
-        }
-        let ws = prefill_ws.as_mut().expect("allocated above");
-
+    ) -> Result<(Tensor, Tensor)> {
+        let tokens = ws.tokens;
         let dest = view_rows(&ws.hidden[0], 0, tokens, TXT_HIDDEN)?;
         copy_cuda_to_cuda(ctx, inputs_embeds, &dest)
             .map_err(|e| Error::Other(format!("inputs_embeds copy: {e}")))?;
 
-        self.layers_staged(ctx, weights, caches, ws, 0, true, stages.as_deref_mut())?;
+        self.layers_staged(ctx, weights, caches, ws, stages.as_deref_mut())?;
         // 末行 codec-head logits → argmax，全部写持久缓冲。
-        let first = self.codec_logits_argmax_into(
-            ctx,
-            weights,
-            &ws.final_norm,
-            tokens - 1,
-            &mut ws.logits,
-            &ws.index,
-        )?;
+        let last = view_rows(&ws.final_norm, tokens - 1, 1, TXT_HIDDEN)?;
+        let codec_head = weights.get(ctx, "codec.head.w")?;
+        gemm_into(ctx, weights, &last, &codec_head, &mut ws.logits)
+            .map_err(|e| Error::Other(format!("codec head gemm: {e}")))?;
+        ops::argmax(ctx, ArgmaxArgs::new(&ws.logits, &ws.index))
+            .map_err(|e| Error::Other(format!("argmax: {e}")))?;
         if let Some(st) = stages.as_deref_mut() {
             st.logits = Some(deep_clone(ctx, &ws.logits)?);
         }
-        Ok(first)
+        Ok((last, ws.index.clone()))
     }
 
-    /// Run the 28 transformer layers over the persistent prefill workspace.
-    /// `kv_offset` is the cache row the new tokens start at; `causal` selects
-    /// the prefill attention mask. 入口把 `ws.positions` 重写为
-    /// `[kv_offset, kv_offset + T)`；hidden 在 `ws.hidden` 双缓冲里轮转
-    /// （纪律同 [`StepWorkspace`]）。KV cache 写入逻辑不变。
-    ///
-    /// `stages` 捕获路径：捕获一律 deep_clone（工作区缓冲会被原地改写，
-    /// 浅 clone 会跟着变）。本函数只被 prefill 调用（decode 走 step_body，
-    /// 不经过这里）。
-    pub(crate) fn layers_staged(
+    /// Run the causal prefill from cache row zero. The workspace owns the
+    /// immutable positions for this token count.
+    fn layers_staged(
         &self,
         ctx: &Context,
         weights: &mut Weights,
         caches: &mut KvCaches,
         ws: &mut PrefillWorkspace,
-        kv_offset: usize,
-        causal: bool,
         mut stages: Option<&mut DecoderStages>,
     ) -> Result<()> {
         let tokens = ws.tokens;
-        let kv_len = kv_offset + tokens;
-        if kv_len > KV_CAPACITY {
-            return Err(Error::Other(format!(
-                "kv cache overflow: {kv_len} rows exceed capacity {KV_CAPACITY}"
-            )));
-        }
-        ws.set_positions(kv_offset, tokens)?;
         let mut cur = 0usize;
         // 第 0 层的 input norm 单独跑一次；之后每层的 input norm 都并进上一层
         // MLP 后的残差加法（见循环尾），所以进入循环体时 `ws.normed` 已就绪。
@@ -641,9 +616,9 @@ impl Decoder {
             let qw = weights.get(ctx, &format!("{p}.self_attn.q.w"))?;
             let kw = weights.get(ctx, &format!("{p}.self_attn.k.w"))?;
             let vw = weights.get(ctx, &format!("{p}.self_attn.v.w"))?;
-            gemm_into(ctx, &ws.normed, &qw, &mut ws.q)?; // [T, 2048]
-            gemm_into(ctx, &ws.normed, &kw, &mut ws.k)?; // [T, 1024]
-            gemm_into(ctx, &ws.normed, &vw, &mut ws.v)?; // [T, 1024]
+            gemm_into(ctx, weights, &ws.normed, &qw, &mut ws.q)?; // [T, 2048]
+            gemm_into(ctx, weights, &ws.normed, &kw, &mut ws.k)?; // [T, 1024]
+            gemm_into(ctx, weights, &ws.normed, &vw, &mut ws.v)?; // [T, 1024]
 
             // Per-head q_norm / k_norm. Qwen3's RMSNorm multiplies the weight
             // directly, but `head_rms_norm` applies (1 + w), so the plain
@@ -663,43 +638,41 @@ impl Decoder {
                 ws.k_normed
                     .reshape(Shape::new(vec![tokens, TXT_KV_HEADS, TXT_HEAD_DIM]))?;
 
-            // Full-width rope on positions [kv_offset, kv_offset + T).
+            // Full-width rope on positions [0, T).
             ops::partial_rope(ctx, &q_heads, &ws.positions, TXT_HEAD_DIM, ROPE_THETA)
                 .map_err(|e| Error::Other(format!("layer {layer} q rope: {e}")))?;
             ops::partial_rope(ctx, &k_heads, &ws.positions, TXT_HEAD_DIM, ROPE_THETA)
                 .map_err(|e| Error::Other(format!("layer {layer} k rope: {e}")))?;
 
-            // Write K/V into the cache rows [kv_offset, kv_offset + T).
+            // Write K/V into the cache rows [0, T).
             let k_src = k_heads.reshape(Shape::new(vec![1, tokens, TXT_KV_HEADS, TXT_HEAD_DIM]))?;
             let v_src =
                 ws.v.reshape(Shape::new(vec![1, tokens, TXT_KV_HEADS, TXT_HEAD_DIM]))?;
-            let k_dst = caches.key_view(layer, kv_offset, tokens)?;
-            let v_dst = caches.value_view(layer, kv_offset, tokens)?;
+            let k_dst = caches.key_view(layer, 0, tokens)?;
+            let v_dst = caches.value_view(layer, 0, tokens)?;
             copy_cuda_to_cuda(ctx, &k_src, &k_dst)
                 .map_err(|e| Error::Other(format!("layer {layer} k cache write: {e}")))?;
             copy_cuda_to_cuda(ctx, &v_src, &v_dst)
                 .map_err(|e| Error::Other(format!("layer {layer} v cache write: {e}")))?;
 
             // Attention over the whole cached range —— out 写 ws.attn_out。
-            let k_cache = caches.key_view(layer, 0, kv_len)?;
-            let v_cache = caches.value_view(layer, 0, kv_len)?;
             let q_attn = q_heads.reshape(Shape::new(vec![1, tokens, TXT_HEADS, TXT_HEAD_DIM]))?;
             {
                 let mut out_heads =
                     ws.attn_out
                         .reshape(Shape::new(vec![1, tokens, TXT_HEADS, TXT_HEAD_DIM]))?;
-                let mut args = AttentionArgs::new(&q_attn, &k_cache, &v_cache, &mut out_heads);
-                if causal && tokens > 1 {
+                let mut args = AttentionArgs::new(&q_attn, &k_dst, &v_dst, &mut out_heads);
+                if tokens > 1 {
                     args = args.causal();
                 }
                 ops::attention(ctx, args).map_err(|e| {
                     Error::Other(format!(
-                        "layer {layer} text attention (kv_len {kv_len}): {e}"
+                        "layer {layer} text attention (kv_len {tokens}): {e}"
                     ))
                 })?;
             }
             let ow = weights.get(ctx, &format!("{p}.self_attn.o.w"))?;
-            gemm_into(ctx, &ws.attn_out, &ow, &mut ws.attn_proj)?;
+            gemm_into(ctx, weights, &ws.attn_out, &ow, &mut ws.attn_proj)?;
             let pln_w = weights.get(ctx, &format!("{p}.post_attention_layernorm.w"))?;
             residual_add_norm_into(
                 ctx,
@@ -715,10 +688,10 @@ impl Decoder {
             let residual2 = ws.hidden[cur].clone();
             let guw = weights.get(ctx, &format!("{p}.mlp.gate_up.w"))?;
             let dw = weights.get(ctx, &format!("{p}.mlp.down.w"))?;
-            gemm_into(ctx, &ws.normed2, &guw, &mut ws.fused)?; // [T, 12288]
+            gemm_into(ctx, weights, &ws.normed2, &guw, &mut ws.fused)?; // [T, 12288]
             ops::swiglu_into(ctx, &ws.fused, &ws.inner)
                 .map_err(|e| Error::Other(format!("layer {layer} swiglu: {e}")))?;
-            gemm_into(ctx, &ws.inner, &dw, &mut ws.outer)?;
+            gemm_into(ctx, weights, &ws.inner, &dw, &mut ws.outer)?;
             if layer + 1 < TXT_LAYERS {
                 let next_iln =
                     weights.get(ctx, &format!("text.layers.{}.input_layernorm.w", layer + 1))?;
@@ -745,43 +718,5 @@ impl Decoder {
             st.final_norm = Some(deep_clone(ctx, &ws.final_norm)?);
         }
         Ok(())
-    }
-
-    /// Row `row` of `final_hidden` -> codec-head logits + greedy argmax,
-    /// 全部写调用方提供的（工作区）缓冲。prefill 热路径与冒烟入口共用。
-    pub(crate) fn codec_logits_argmax_into(
-        &self,
-        ctx: &Context,
-        weights: &mut Weights,
-        final_hidden: &Tensor,
-        row: usize,
-        logits: &mut Tensor,
-        index: &Tensor,
-    ) -> Result<i32> {
-        let last = view_rows(final_hidden, row, 1, TXT_HIDDEN)?;
-        let codec_head = weights.get(ctx, "codec.head.w")?; // [TXT_HIDDEN, CODEC_VOCAB]
-        gemm_into(ctx, &last, &codec_head, logits)
-            .map_err(|e| Error::Other(format!("codec head gemm: {e}")))?;
-        let _ = index;
-        apxinf_cuda_new::transfers::synchronize_device()
-            .map_err(|e| Error::Other(format!("logits sync: {e}")))?;
-        let buffer = CudaBuffer::from_tensor(logits).map_err(Error::Cuda)?;
-        let mut bytes = vec![0u8; 3072 * 2];
-        buffer
-            .copy_to_host(&mut bytes)
-            .map_err(|e| Error::Other(format!("logits read: {e}")))?;
-        let mut best_id = 0i32;
-        let mut best_val = f32::NEG_INFINITY;
-        for (idx, chunk) in bytes.chunks_exact(2).enumerate() {
-            if idx >= 2048 && idx != 2150 {
-                continue;
-            }
-            let val = bf16::from_le_bytes([chunk[0], chunk[1]]).to_f32();
-            if val > best_val {
-                best_val = val;
-                best_id = idx as i32;
-            }
-        }
-        Ok(best_id)
     }
 }

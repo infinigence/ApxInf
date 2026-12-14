@@ -2,12 +2,50 @@
 #include "../../../kernels/custom/gemm.cuh"
 #include "../../../kernels/elementwise/broadcast_bf16_f32.cuh"
 
+#include <map>
+#include <tuple>
+
 namespace apxinf::gemm {
 namespace {
 
+struct CublasStreamHandle {
+  int device;
+  cublasHandle_t raw = nullptr;
+
+  explicit CublasStreamHandle(int device) : device(device) {}
+
+  ~CublasStreamHandle() {
+    if (raw == nullptr) return;
+    int previous;
+    if (cudaGetDevice(&previous) != cudaSuccess) return;
+    if (previous != device && cudaSetDevice(device) != cudaSuccess) return;
+    cublasDestroy(raw);
+    if (previous != device) cudaSetDevice(previous);
+  }
+};
+
+std::shared_ptr<CublasStreamHandle> acquire_handle(int device, void* stream,
+                                                  cublasMath_t math) {
+  using Key = std::tuple<int, uintptr_t, cublasMath_t>;
+  thread_local std::map<Key, std::weak_ptr<CublasStreamHandle>> handles;
+  for (auto it = handles.begin(); it != handles.end();) {
+    if (it->second.expired()) it = handles.erase(it);
+    else ++it;
+  }
+  const Key key{device, reinterpret_cast<uintptr_t>(stream), math};
+  if (auto found = handles.find(key); found != handles.end()) {
+    if (auto owner = found->second.lock()) return owner;
+  }
+  auto owner = std::make_shared<CublasStreamHandle>(device);
+  check_cublas(cublasCreate(&owner->raw));
+  check_cublas(cublasSetMathMode(owner->raw, math));
+  handles[key] = owner;
+  return owner;
+}
+
 struct CublasState {
   vendor::CommonResources common;
-  cublasHandle_t handle = nullptr;
+  std::shared_ptr<CublasStreamHandle> handle;
   void* workspace = nullptr;
   size_t workspace_bytes = 0;
   void* dequant_a = nullptr;
@@ -15,7 +53,6 @@ struct CublasState {
 
   ~CublasState() {
     release_resources();
-    if (handle != nullptr) cublasDestroy(handle);
   }
 
   void release_resources() noexcept {
@@ -110,11 +147,10 @@ void prepare_cublas(Execution& state) {
     state.scratch.allocate(&resources->dequant_a, a_bytes);
     state.scratch.allocate(&resources->dequant_b, b_bytes);
   }
-  check_cublas(cublasCreate(&resources->handle));
-  check_cublas(cublasSetMathMode(
-      resources->handle, uses_legacy_cublas_numerics(state.spec)
-                             ? CUBLAS_DEFAULT_MATH
-                             : CUBLAS_PEDANTIC_MATH));
+  resources->handle = acquire_handle(
+      state.device, state.bindings.stream,
+      uses_legacy_cublas_numerics(state.spec) ? CUBLAS_DEFAULT_MATH
+                                              : CUBLAS_PEDANTIC_MATH);
   resources->workspace_bytes = 4 * 1024 * 1024;
   state.scratch.allocate(&resources->workspace, resources->workspace_bytes);
   state.resource_bytes =
@@ -195,13 +231,14 @@ cudaError_t launch_cublas(Execution& state) {
       resources.common.unpack_a != nullptr
           ? data_type
           : input_cuda_dtype(compute_spec.a_dtype);
-  check_cublas(cublasSetStream(resources.handle, stream));
-  check_cublas(cublasSetWorkspace(resources.handle, resources.workspace,
+  const auto handle = resources.handle->raw;
+  check_cublas(cublasSetStream(handle, stream));
+  check_cublas(cublasSetWorkspace(handle, resources.workspace,
                                   resources.workspace_bytes));
   const bool output_major_weight =
       compute_spec.b_layout == APXINF_GEMM_LAYOUT_NK;
   check_cublas(cublasGemmEx(
-      resources.handle,
+      handle,
       output_major_weight ? CUBLAS_OP_T : CUBLAS_OP_N,
       CUBLAS_OP_N, compute_spec.n, compute_spec.m, compute_spec.k,
       alpha_pointer, weight,

@@ -1,66 +1,64 @@
-"""qwen3-tts base policy: 24 kHz mono voice-cloning TTS."""
-
-from __future__ import annotations
+"""Non-streaming Qwen3-TTS Base voice cloning (greedy profile)."""
 
 from pathlib import Path
-from typing import Any, Mapping, Optional, Union
 
 import numpy as np
 
 from ..registry import register_policy
 
-__all__ = ["Qwen3TtsBasePolicy"]
-
 
 @register_policy("qwen3_tts")
 class Qwen3TtsBasePolicy:
-    """Native BF16 Qwen3-TTS 1.7B-Base voice cloning policy."""
-
-    sample_rate: int = 24_000
-
-    def __init__(
-        self,
-        model_runner: Any,
-        *,
-        metadata: Optional[Mapping[str, Any]] = None,
-    ):
-        self._runner = model_runner
-        self.metadata = dict(metadata) if metadata is not None else {}
+    def __init__(self, model_runner):
+        self.model_runner = model_runner
+        self.sample_rate = int(model_runner.sample_rate)
+        self.metadata = {
+            "model_type": "qwen3_tts",
+            "sample_rate": self.sample_rate,
+            "sampling": "greedy",
+        }
 
     @classmethod
-    def from_pretrained(
-        cls,
-        model_dir: Union[str, Path],
-        *,
-        device: str = "cuda:0",
-        **kwargs: Any,
-    ) -> "Qwen3TtsBasePolicy":
+    def from_pretrained(cls, model_dir, *, device="cuda:0", precision="auto", autotune=False):
         from apxinf_py import SpeechRunner
 
-        runner = SpeechRunner.from_pretrained(
-            str(model_dir),
-            device=device,
-            model_name="cuda_qwen3_tts",
-            **kwargs,
-        )
-        return cls(runner, metadata={"model_dir": str(model_dir), "device": device})
+        return cls(SpeechRunner.from_pretrained(
+            Path(model_dir).resolve(), device=device, precision=precision,
+            model_name="qwen3_tts", autotune=autotune,
+        ))
 
-    def synthesize(
-        self,
-        text: str,
-        *,
-        ref_audio: Optional[np.ndarray] = None,
-        ref_text: Optional[str] = None,
-        seed: int = 0,
-        max_new_tokens: Optional[int] = None,
-    ) -> np.ndarray:
-        if not text or not text.strip():
-            raise ValueError("Qwen3TtsBasePolicy.synthesize requires non-empty text")
-        _ = (ref_audio, ref_text)
-        result = self._runner.synthesize(
-            text,
-            seed=seed,
-            max_new_tokens=max_new_tokens,
+    def _waveform(self, reference_audio):
+        if isinstance(reference_audio, (str, Path)):
+            try:
+                import librosa
+            except ImportError as exc:
+                raise ImportError(
+                    "Loading reference audio from a file requires librosa; "
+                    "alternatively pass 24 kHz mono samples."
+                ) from exc
+
+            reference_audio, _ = librosa.load(reference_audio, sr=self.sample_rate, mono=True)
+        waveform = np.asarray(reference_audio, dtype=np.float32)
+        if waveform.ndim != 1:
+            raise ValueError("reference_audio must be mono")
+        return np.ascontiguousarray(waveform)
+
+    def prepare(self, text, reference_audio, reference_text, *, workspace_bytes,
+                language="auto", max_seconds=30.0, repetition_penalty=1.05):
+        """Capture generation for requests with the same token and waveform shapes."""
+        return self.model_runner.prepare_qwen3_base(
+            text, reference_text, self._waveform(reference_audio),
+            workspace_bytes=workspace_bytes, language=language,
+            max_seconds=max_seconds, repetition_penalty=repetition_penalty,
         )
-        samples = result.get("samples", result) if isinstance(result, dict) else getattr(result, "samples", result)
-        return np.asarray(samples, dtype=np.float32)
+
+    def clear_prepared(self):
+        self.model_runner.clear_prepared()
+
+    def synthesize(self, text, reference_audio, reference_text, *, language="auto",
+                   max_seconds=30.0, repetition_penalty=1.05):
+        """Clone a reference voice. Pass a file path or normalized 24 kHz mono samples."""
+        return self.model_runner.synthesize_qwen3_base(
+            text, reference_text, self._waveform(reference_audio), language=language,
+            max_seconds=max_seconds, repetition_penalty=repetition_penalty,
+        )

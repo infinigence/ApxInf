@@ -21,7 +21,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use apxinf_core::{DType, Error, Result, Shape, Tensor};
-use apxinf_cuda_new::{transfers, CudaContext as Context};
+use apxinf_cuda_new::{CudaContext as Context, transfers};
 use half::bf16;
 
 use super::code2wav_config::*;
@@ -49,11 +49,19 @@ pub struct Weights {
 
 impl Weights {
     pub fn load(directory: &Path) -> Result<Self> {
+        Self::load_with(directory, |_| Ok(())).map(|(weights, ())| weights)
+    }
+
+    pub(super) fn load_with<T>(
+        directory: &Path,
+        load_companion: impl FnOnce(&HashMap<String, Tensor>) -> Result<T>,
+    ) -> Result<(Self, T)> {
         let path = directory.join("speech_tokenizer").join("model.safetensors");
         let t_read = Instant::now();
         let (tensors, _) = apxinf_loader::safetensors::load_native_path(&path)
             .map_err(|error| Error::Other(format!("load {}: {error}", path.display())))?;
         let read_elapsed = t_read.elapsed();
+        let companion = load_companion(&tensors)?;
 
         let t_convert = Instant::now();
         let mut builder = Builder::new(tensors);
@@ -94,16 +102,19 @@ impl Weights {
                 "code2wav weight self-check failed: {loaded_keys} tensors / {consumed_keys} consumed HF keys / {total_bytes} bytes, expected {EXPECTED_LOADED_TENSORS} tensors / {EXPECTED_CONSUMED_KEYS} consumed HF keys / {EXPECTED_LOADED_BYTES} bytes"
             )));
         }
-        Ok(Self {
-            host,
-            device: HashMap::new(),
-            total_bytes,
-            consumed_keys,
-            skipped_keys: SKIPPED_TAIL.len(),
-            tensor_keys: loaded_keys,
-            uploaded: 0,
-            upload_elapsed: Duration::ZERO,
-        })
+        Ok((
+            Self {
+                host,
+                device: HashMap::new(),
+                total_bytes,
+                consumed_keys,
+                skipped_keys: SKIPPED_TAIL.len(),
+                tensor_keys: loaded_keys,
+                uploaded: 0,
+                upload_elapsed: Duration::ZERO,
+            },
+            companion,
+        ))
     }
 
     pub fn total_bytes(&self) -> usize {
@@ -149,13 +160,12 @@ impl Weights {
         }
         let host = self
             .host
-            .get(key)
+            .remove(key)
             .ok_or_else(|| Error::Other(format!("missing code2wav weight {key}")))?;
         let t_upload = Instant::now();
-        let device = transfers::to_cuda_on(ctx, host)?;
+        let device = transfers::to_cuda_on(ctx, &host)?;
         self.upload_elapsed += t_upload.elapsed();
         self.uploaded += 1;
-        self.host.remove(key);
         self.device.insert(key.to_owned(), device.clone());
         Ok(device)
     }

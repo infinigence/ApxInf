@@ -381,13 +381,13 @@ runtime to `apxinf-cuda-new`; they are pending re-measurement.
 | Hardware | Precision | Latency | Throughput |
 |---|---|---:|---:|
 | RTX 4090 | BF16 | 39.95 ms | 25.0 Hz |
+
+
 ### Qwen3-TTS
 
-The CUDA preview runs Qwen3-TTS 1.7B-Base in BF16 using the Rust model API.
-The examples accept reference embeddings or codec codes and can render 24 kHz
-PCM.
-
-[Checkpoint layout, reference inputs and Rust examples](doc/qwen3-tts.md).
+The native CUDA runtime synthesizes 24 kHz mono speech with Qwen3-TTS
+1.7B Base from reference audio, its transcript and target text. See
+[Qwen3-TTS Base](doc/qwen3-tts.md) for the Rust and Python APIs and benchmark procedure.
 
 
 ## Port a new model with an agent

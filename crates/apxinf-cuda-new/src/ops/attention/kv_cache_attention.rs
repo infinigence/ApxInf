@@ -3,21 +3,59 @@ use std::rc::Rc;
 use apxinf_core::{DType, Result, Tensor};
 
 use super::contracts::{
-    alignment, dtype_code, invalid, range, required_bytes, tensor_storage, Normalized, Semantic,
+    Normalized, Semantic, alignment, dtype_code, invalid, range, required_bytes, tensor_storage,
 };
-use super::{execution, AttentionMask, AttentionNumerics, AttentionPolicy};
+use super::{AttentionMask, AttentionNumerics, AttentionPolicy, execution};
 use crate::ffi::abi::{attention as abi, status};
-use crate::{CudaBuffer, CudaContext, HostMappedBuffer};
+use crate::{CudaBuffer, CudaContext, HostMappedBuffer, transfers};
 
-/// Fixed-address runtime metadata for CUDA Graph-safe KV-cache decoding.
-///
-/// Allocate one instance with the model and reuse it for every decode step.
-/// The mapped device words contain `[valid_key_tokens, query_start]` and may
-/// be updated between graph replays without changing the captured pointer.
+/// Fixed-address `[valid_key_tokens, query_start]` for KV-cache decode.
 #[derive(Clone)]
 pub struct KvCacheDecodeMeta {
-    storage: Rc<HostMappedBuffer>,
+    storage: DecodeMetaStorage,
     key_capacity: usize,
+}
+
+#[derive(Clone)]
+enum DecodeMetaStorage {
+    Mapped(Rc<HostMappedBuffer>),
+    Device(CudaBuffer),
+}
+
+/// Immutable device table of causal single-token positions for a fixed capture.
+pub struct KvCacheDecodePositions {
+    rows: CudaBuffer,
+    key_capacity: usize,
+    start: usize,
+    end: usize,
+}
+
+impl KvCacheDecodePositions {
+    pub fn new(ctx: &CudaContext, key_capacity: usize, start: usize, end: usize) -> Result<Self> {
+        if start >= end || end > key_capacity || key_capacity > i32::MAX as usize {
+            return Err(invalid("fixed decode positions are outside KV capacity"));
+        }
+        let values: Vec<i32> = (start..end)
+            .flat_map(|position| [(position + 1) as i32, position as i32])
+            .collect();
+        let tensor = Tensor::from_i32(vec![end - start, 2], &values)?;
+        let device = transfers::to_cuda_on(ctx, &tensor)?;
+        Ok(Self {
+            rows: CudaBuffer::from_tensor(&device).map_err(apxinf_core::Error::Cuda)?,
+            key_capacity,
+            start,
+            end,
+        })
+    }
+
+    fn words(&self, position: usize) -> Result<CudaBuffer> {
+        if !(self.start..self.end).contains(&position) {
+            return Err(invalid("fixed decode position not in table"));
+        }
+        self.rows
+            .view((position - self.start) * 8, 8)
+            .map_err(apxinf_core::Error::Cuda)
+    }
 }
 
 impl KvCacheDecodeMeta {
@@ -26,15 +64,24 @@ impl KvCacheDecodeMeta {
     }
 
     pub(crate) fn device(&self) -> usize {
-        self.storage.address().device()
+        match &self.storage {
+            DecodeMetaStorage::Mapped(storage) => storage.address().device(),
+            DecodeMetaStorage::Device(storage) => storage.address().device(),
+        }
     }
 
     pub(crate) fn device_address(&self) -> *mut std::ffi::c_void {
-        self.storage.address().ptr()
+        match &self.storage {
+            DecodeMetaStorage::Mapped(storage) => storage.address().ptr(),
+            DecodeMetaStorage::Device(storage) => storage.address().ptr(),
+        }
     }
 
     pub(crate) fn retain(&self) {
-        crate::workspace::retain_resource(&self.storage);
+        match &self.storage {
+            DecodeMetaStorage::Mapped(storage) => crate::workspace::retain_resource(storage),
+            DecodeMetaStorage::Device(storage) => crate::workspace::retain_buffer(storage),
+        }
     }
 }
 
@@ -46,12 +93,80 @@ impl KvCacheDecodeMeta {
             ));
         }
         Ok(Self {
-            storage: Rc::new(
+            storage: DecodeMetaStorage::Mapped(Rc::new(
                 HostMappedBuffer::alloc(2 * std::mem::size_of::<u32>(), device)
                     .map_err(apxinf_core::Error::Cuda)?,
+            )),
+            key_capacity,
+        })
+    }
+
+    pub fn new_device(ctx: &CudaContext, key_capacity: usize) -> Result<Self> {
+        if key_capacity == 0 || key_capacity > i32::MAX as usize {
+            return Err(invalid("decode metadata capacity is outside native limits"));
+        }
+        let data = transfers::to_cuda_on(ctx, &Tensor::from_i32(vec![2], &[1, 0])?)?;
+        Ok(Self {
+            storage: DecodeMetaStorage::Device(
+                CudaBuffer::from_tensor(&data).map_err(apxinf_core::Error::Cuda)?,
             ),
             key_capacity,
         })
+    }
+
+    pub(crate) fn device_words(&self) -> Result<Tensor> {
+        let DecodeMetaStorage::Device(storage) = &self.storage else {
+            return Err(invalid(
+                "device decode words require device-resident metadata",
+            ));
+        };
+        storage
+            .as_tensor(vec![2].into(), DType::I32)
+            .map_err(apxinf_core::Error::Cuda)
+    }
+
+    /// Device I32 [1] alias of the query position used by RoPE and cache append.
+    pub fn device_position(&self) -> Result<Tensor> {
+        let words = self.device_words()?;
+        CudaBuffer::from_tensor(&words)
+            .map_err(apxinf_core::Error::Cuda)?
+            .view(4, 4)
+            .map_err(apxinf_core::Error::Cuda)?
+            .as_tensor(vec![1].into(), DType::I32)
+            .map_err(apxinf_core::Error::Cuda)
+    }
+
+    /// Publish both attention metadata and the RoPE/cache-append position on
+    /// the capture stream, without mutating host-mapped state.
+    pub fn publish_fixed(
+        &self,
+        ctx: &CudaContext,
+        table: &KvCacheDecodePositions,
+        position: usize,
+        rope_position: &Tensor,
+    ) -> Result<()> {
+        let DecodeMetaStorage::Device(destination) = &self.storage else {
+            return Err(invalid("fixed decode requires device-resident metadata"));
+        };
+        if self.key_capacity != table.key_capacity || self.device() != ctx.device_id() {
+            return Err(invalid("fixed decode table does not match metadata"));
+        }
+        let row = table.words(position)?;
+        let cuda = apxinf_core::Error::Cuda;
+        let source_position = row.view(4, 4).map_err(cuda)?;
+        let rope_buffer = CudaBuffer::from_tensor(rope_position).map_err(cuda)?;
+        let as_i32 = |buffer: &CudaBuffer, size| {
+            buffer
+                .as_tensor(vec![size].into(), DType::I32)
+                .map_err(cuda)
+        };
+        let words = as_i32(&row, 2)?;
+        let output = as_i32(destination, 2)?;
+        crate::workspace::retain_buffer(&row);
+        crate::workspace::retain_buffer(destination);
+        crate::workspace::retain_buffer(&rope_buffer);
+        transfers::copy_cuda_to_cuda(ctx, &as_i32(&source_position, 1)?, rope_position)?;
+        transfers::copy_cuda_to_cuda(ctx, &words, &output)
     }
 
     /// Publish the runtime length and query position for a later graph replay.
@@ -75,7 +190,12 @@ impl KvCacheDecodeMeta {
             .map_err(|_| invalid("valid_key_tokens exceeds decode metadata limits"))?;
         let query_start = u32::try_from(query_start)
             .map_err(|_| invalid("query_start exceeds decode metadata limits"))?;
-        self.storage
+        let DecodeMetaStorage::Mapped(storage) = &self.storage else {
+            return Err(invalid(
+                "device-resident metadata requires stream-ordered publication",
+            ));
+        };
+        storage
             .write_u32s(&[valid_key_tokens, query_start])
             .map_err(apxinf_core::Error::Cuda)?;
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
@@ -268,17 +388,21 @@ pub(crate) fn normalize(ctx: &CudaContext, args: KvCacheAttentionArgs<'_>) -> Re
         }
         // Validate everything before `update`: mutating the mapped words on an
         // error path could corrupt a replay in flight on the correct device.
-        let address = meta.storage.address();
-        if address.device() != ctx.device_id() {
+        if meta.device() != ctx.device_id() {
             return Err(invalid(format!(
                 "KV-cache decode metadata is on CUDA {}, but Attention targets CUDA {}",
-                address.device(),
+                meta.device(),
                 ctx.device_id()
             )));
         }
-        meta.update(args.valid_key_tokens, args.query_start)?;
-        resources.push(meta.storage.clone());
-        address.ptr().cast_const().cast()
+        match &meta.storage {
+            DecodeMetaStorage::Mapped(storage) => {
+                meta.update(args.valid_key_tokens, args.query_start)?;
+                resources.push(storage.clone());
+            }
+            DecodeMetaStorage::Device(storage) => resources.push(Rc::new(storage.clone())),
+        }
+        meta.device_address().cast_const().cast()
     } else {
         std::ptr::null()
     };
@@ -433,6 +557,11 @@ pub fn decode_attention_dynamic(
     seqused: &KvCacheDecodeMeta,
     scale: f32,
 ) -> Result<()> {
+    if seqused.device() != ctx.device_id() {
+        return Err(invalid(
+            "FA2 dynamic decode metadata is on the wrong CUDA device",
+        ));
+    }
     let q_shape = [1, 1, 16, 128];
     let q = tensor_storage(ctx, query, DType::BF16, &q_shape)?;
     let out = tensor_storage(ctx, output, DType::BF16, &q_shape)?;
@@ -472,19 +601,28 @@ pub fn decode_attention_dynamic(
             "FA2 dynamic decode workspace has {workspace_bytes} bytes, need {required}"
         )));
     }
-    unsafe {
-        status::check(abi::apxinf_decode_attention_dynamic(
-            ctx.runtime(),
-            q.ptr(),
-            key.ptr(),
-            value.ptr(),
-            out.ptr(),
-            workspace_buffer.ptr(),
-            workspace_bytes as i64,
-            seqused.device_address() as *const std::ffi::c_void,
-            seqused.capacity() as i64,
-            scale,
-            ctx.stream().handle(),
-        ))
+    let stream = ctx.stream();
+    crate::workspace::validate_capture_target(ctx.device_id(), stream.handle() as usize)?;
+    seqused.retain();
+    for buffer in [&q, &key, &value, &out, &workspace_buffer] {
+        crate::workspace::retain_buffer(buffer);
     }
+    let launch_status = stream
+        .with_current_device(|| unsafe {
+            Ok(abi::apxinf_decode_attention_dynamic(
+                ctx.runtime(),
+                q.ptr(),
+                key.ptr(),
+                value.ptr(),
+                out.ptr(),
+                workspace_buffer.ptr(),
+                workspace_bytes as i64,
+                seqused.device_address().cast_const(),
+                seqused.capacity() as i64,
+                scale,
+                stream.handle(),
+            ))
+        })
+        .map_err(apxinf_core::Error::Cuda)?;
+    status::check(launch_status)
 }

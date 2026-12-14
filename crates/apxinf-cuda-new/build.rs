@@ -465,6 +465,7 @@ fn main() {
         "recurrence.cu",
         "reduction.cu",
         "prefetch/l2_prefetch.cu",
+        "graph_switch.cu",
     ]
     .map(|source| adapters.join(source))
     .to_vec();

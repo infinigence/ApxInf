@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <chrono>
 #include <memory>
+#include <map>
 #include <string>
 #include <algorithm>
 #include <cmath>
@@ -196,6 +197,18 @@ cudaError_t launch(const apxinf_conv1d_spec_t& spec,
 #ifdef APXINF_CONV1D_CUDNN
 // Backend graph objects and bindings have the same lifetime as the prepared
 // convolution. Enqueue uses the finalized plan and never creates descriptors.
+struct CudnnStreamHandle {
+  explicit CudnnStreamHandle(int device) : device(device) {}
+  ~CudnnStreamHandle() {
+    if (handle) {
+      cudaSetDevice(device);
+      cudnnDestroy(handle);
+    }
+  }
+  int device;
+  cudnnHandle_t handle = nullptr;
+};
+
 struct CudnnBackendState {
   std::vector<cudnnBackendDescriptor_t> descriptors;
   cudnnBackendDescriptor_t plan = nullptr;
@@ -214,6 +227,14 @@ struct CudnnBackendState {
       throw;
     }
     return descriptor;
+  }
+
+  void remove(cudnnBackendDescriptor_t descriptor) {
+    const auto it = std::find(descriptors.begin(), descriptors.end(), descriptor);
+    if (it != descriptors.end()) {
+      cudnnBackendDestroyDescriptor(*it);
+      descriptors.erase(it);
+    }
   }
 
   ~CudnnBackendState() {
@@ -261,6 +282,7 @@ struct apxinf_conv1d_execution {
    * deterministic channel-last engine keeps the NCHW path instead (see
    * prepare_cudnn), so enqueue dispatches on this and not on the spec. */
   bool channel_last = false;
+  std::shared_ptr<CudnnStreamHandle> handle_owner;
   std::unique_ptr<CudnnBackendState> backend;
   cudnnHandle_t handle = nullptr;
   cudnnTensorDescriptor_t input_desc = nullptr;
@@ -278,6 +300,9 @@ struct apxinf_conv1d_execution {
   void* weight_krsc = nullptr;
   void* workspace = nullptr;
   size_t workspace_bytes = 0;
+  size_t input_ncl_bytes = 0;
+  size_t output_ncl_bytes = 0;
+  bool borrowed_scratch = false;
 #endif
   ~apxinf_conv1d_execution() {
     cudaSetDevice(device);
@@ -285,15 +310,16 @@ struct apxinf_conv1d_execution {
     if (output_temporal) cudaFree(output_temporal);
 #ifdef APXINF_CONV1D_CUDNN
     backend.reset();
-    if (workspace) cudaFree(workspace);
-    if (input_ncl) cudaFree(input_ncl);
-    if (output_ncl) cudaFree(output_ncl);
+    if (!borrowed_scratch) {
+      if (workspace) cudaFree(workspace);
+      if (input_ncl) cudaFree(input_ncl);
+      if (output_ncl) cudaFree(output_ncl);
+    }
     if (weight_krsc) cudaFree(weight_krsc);
     if (conv_desc) cudnnDestroyConvolutionDescriptor(conv_desc);
     if (filter_desc) cudnnDestroyFilterDescriptor(filter_desc);
     if (output_desc) cudnnDestroyTensorDescriptor(output_desc);
     if (input_desc) cudnnDestroyTensorDescriptor(input_desc);
-    if (handle) cudnnDestroy(handle);
 #endif
   }
 };
@@ -371,6 +397,24 @@ void check_cudnn(cudnnStatus_t status) {
   if (status != CUDNN_STATUS_SUCCESS) {
     throw Failure(APXINF_STATUS_PROVIDER_ERROR, cudnnGetErrorString(status));
   }
+}
+
+std::shared_ptr<CudnnStreamHandle> acquire_cudnn_handle(int device, cudaStream_t stream) {
+  using Key = std::pair<int, uintptr_t>;
+  thread_local std::map<Key, std::weak_ptr<CudnnStreamHandle>> handles;
+  const Key key{device, reinterpret_cast<uintptr_t>(stream)};
+  for (auto it = handles.begin(); it != handles.end();) {
+    if (it->second.expired()) it = handles.erase(it);
+    else ++it;
+  }
+  if (const auto it = handles.find(key); it != handles.end()) {
+    if (auto owner = it->second.lock()) return owner;
+  }
+  auto owner = std::make_shared<CudnnStreamHandle>(device);
+  check_cudnn(cudnnCreate(&owner->handle));
+  check_cudnn(cudnnSetStream(owner->handle, stream));
+  handles[key] = owner;
+  return owner;
 }
 
 bool verify_enabled() {
@@ -588,7 +632,7 @@ bool prepare_cudnn_backend(apxinf_conv1d_execution& e, uint64_t workspace_limit,
   // from the legacy convolution algorithms. Admit this geometry independently
   // of the caller; other convolutions retain the established legacy path.
   if (s.semantic != APXINF_CONV1D_SEMANTIC_CONV1D ||
-      s.in_channels != s.groups || s.out_channels != s.in_channels) return false;
+      (s.in_channels != s.groups || s.out_channels != s.in_channels)) return false;
   // This backend describes its tensors in the NCHW scratch layout, so it cannot
   // serve a caller that binds channel-last buffers directly.
   if (channel_last) return false;
@@ -597,7 +641,7 @@ bool prepare_cudnn_backend(apxinf_conv1d_execution& e, uint64_t workspace_limit,
                      s.dtype == APXINF_DTYPE_F16 ? CUDNN_DATA_HALF : CUDNN_DATA_BFLOAT16;
   const int64_t x_dims[] = {s.batch, s.in_channels, 1, s.in_length};
   const int64_t y_dims[] = {s.batch, s.out_channels, 1, s.out_length};
-  const int64_t w_dims[] = {s.out_channels, 1, 1, s.kernel};
+  const int64_t w_dims[] = {s.out_channels, s.in_channels / s.groups, 1, s.kernel};
   const auto x = backend_tensor(*state, dtype, 1, x_dims, 16);
   const auto w = backend_tensor(*state, dtype, 2, w_dims,
       std::min<int64_t>(16, s.weight_alignment));
@@ -1001,19 +1045,21 @@ bool prepare_cudnn_nhwc(apxinf_conv1d_execution& e, uint64_t workspace_limit,
   return true;
 }
 
-void bind_cudnn_backend(apxinf_conv1d_execution& e) {
+cudnnBackendDescriptor_t make_cudnn_pack(apxinf_conv1d_execution& e, void* input_ncl,
+                                         void* output_ncl, void* workspace) {
   auto& state = *e.backend;
-  state.pack = state.create(CUDNN_BACKEND_VARIANT_PACK_DESCRIPTOR);
+  auto pack = state.create(CUDNN_BACKEND_VARIANT_PACK_DESCRIPTOR);
   const int64_t ids[] = {1, 2, 3};
   // A graph route that serves the caller's buffers directly binds them (and the
   // prepare-time filter permutation); the NCHW scratch route binds its copies.
-  void* pointers[] = {e.channel_last ? const_cast<void*>(e.bindings.input) : e.input_ncl,
+  void* pointers[] = {e.channel_last ? const_cast<void*>(e.bindings.input) : input_ncl,
                       e.channel_last ? e.weight_krsc : const_cast<void*>(e.bindings.weight),
-                      e.channel_last ? const_cast<void*>(e.bindings.output) : e.output_ncl};
-  backend_set(state.pack, CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS, CUDNN_TYPE_INT64, 3, ids);
-  backend_set(state.pack, CUDNN_ATTR_VARIANT_PACK_DATA_POINTERS, CUDNN_TYPE_VOID_PTR, 3, pointers);
-  backend_set(state.pack, CUDNN_ATTR_VARIANT_PACK_WORKSPACE, CUDNN_TYPE_VOID_PTR, 1, &e.workspace);
-  check_cudnn(cudnnBackendFinalize(state.pack));
+                      e.channel_last ? const_cast<void*>(e.bindings.output) : output_ncl};
+  backend_set(pack, CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS, CUDNN_TYPE_INT64, 3, ids);
+  backend_set(pack, CUDNN_ATTR_VARIANT_PACK_DATA_POINTERS, CUDNN_TYPE_VOID_PTR, 3, pointers);
+  backend_set(pack, CUDNN_ATTR_VARIANT_PACK_WORKSPACE, CUDNN_TYPE_VOID_PTR, 1, &workspace);
+  check_cudnn(cudnnBackendFinalize(pack));
+  return pack;
 }
 
 void permute_filter(apxinf_conv1d_execution& e, uint64_t filter_elements) {
@@ -1212,8 +1258,8 @@ bool prepare_cudnn(apxinf_conv1d_execution& e, uint64_t workspace_limit,
       !s.direct_channel_last) return false;
   if (s.out_length > INT32_MAX || s.padding > INT32_MAX || s.stride > INT32_MAX ||
       s.dilation > INT32_MAX || s.groups > INT32_MAX) return false;
-  check_cudnn(cudnnCreate(&e.handle));
-  check_cudnn(cudnnSetStream(e.handle, static_cast<cudaStream_t>(e.bindings.stream)));
+  e.handle_owner = acquire_cudnn_handle(e.device, static_cast<cudaStream_t>(e.bindings.stream));
+  e.handle = e.handle_owner->handle;
   check_cudnn(cudnnCreateTensorDescriptor(&e.input_desc));
   check_cudnn(cudnnCreateTensorDescriptor(&e.output_desc));
   check_cudnn(cudnnCreateFilterDescriptor(&e.filter_desc));
@@ -1368,6 +1414,8 @@ bool prepare_cudnn(apxinf_conv1d_execution& e, uint64_t workspace_limit,
     // test is now the physics: no tensor-op engine, no channel-last route. The
     // NCHW enumeration is a different one, so retry without it.
     if (!channel_last || chosen_tensor_op) break;
+    apxinf::framework::check_cuda(cudaFree(e.weight_krsc));
+    e.weight_krsc = nullptr;
     channel_last = false;
     e.forward_algo = static_cast<cudnnConvolutionFwdAlgo_t>(0);
     e.backward_algo = static_cast<cudnnConvolutionBwdDataAlgo_t>(0);
@@ -1405,10 +1453,12 @@ bool prepare_cudnn(apxinf_conv1d_execution& e, uint64_t workspace_limit,
   } else {
     apxinf::framework::check_cuda(cudaMalloc(&e.input_ncl, input_bytes));
     apxinf::framework::check_cuda(cudaMalloc(&e.output_ncl, output_bytes));
+    e.input_ncl_bytes = input_bytes;
+    e.output_ncl_bytes = output_bytes;
   }
   if (e.workspace_bytes) apxinf::framework::check_cuda(cudaMalloc(&e.workspace, e.workspace_bytes));
   if (e.backend) {
-    bind_cudnn_backend(e);
+    e.backend->pack = make_cudnn_pack(e, e.input_ncl, e.output_ncl, e.workspace);
     // Some legal depthwise engines compile on their first execution. Materialize
     // that work on scratch tensors while prepare is outside capture; public
     // input/output tensors are not modified by this warmup.
@@ -1581,6 +1631,73 @@ extern "C" apxinf_status_t apxinf_conv1d_enqueue(apxinf_conv1d_execution_t execu
     }
 #endif
     apxinf::framework::check_cuda(launch(execution->spec, execution->bindings));
+  });
+}
+
+#ifdef APXINF_CONV1D_CUDNN
+namespace {
+constexpr uint64_t scratch_alignment = 256;
+uint64_t scratch_extent(uint64_t bytes) {
+  return (bytes + scratch_alignment - 1) & ~(scratch_alignment - 1);
+}
+}
+#endif
+
+extern "C" uint64_t apxinf_conv1d_scratch_bytes(apxinf_conv1d_execution_t e) {
+#ifdef APXINF_CONV1D_CUDNN
+  if (e && e->use_cudnn) {
+    if (e->input_ncl_bytes > UINT64_MAX - (scratch_alignment - 1) ||
+        e->output_ncl_bytes > UINT64_MAX - (scratch_alignment - 1)) return 0;
+    const auto input = scratch_extent(e->input_ncl_bytes);
+    const auto output = scratch_extent(e->output_ncl_bytes);
+    if (input > UINT64_MAX - output || input + output > UINT64_MAX - e->workspace_bytes) return 0;
+    return input + output + e->workspace_bytes;
+  }
+#else
+  (void)e;
+#endif
+  return 0;
+}
+
+extern "C" apxinf_status_t apxinf_conv1d_bind_scratch(
+    apxinf_conv1d_execution_t e, void* scratch, uint64_t capacity) {
+  return apxinf::framework::abi_boundary([&] {
+#ifdef APXINF_CONV1D_CUDNN
+    const auto bytes = apxinf_conv1d_scratch_bytes(e);
+    if (!bytes || !scratch || capacity < bytes || e->borrowed_scratch ||
+        uintptr_t(scratch) % scratch_alignment != 0) {
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "invalid Conv1d shared scratch");
+    }
+    apxinf::framework::check_cuda(cudaSetDevice(e->device));
+    auto* base = static_cast<char*>(scratch);
+    const auto output_offset = scratch_extent(e->input_ncl_bytes);
+    const auto workspace_offset = output_offset + scratch_extent(e->output_ncl_bytes);
+    void* input = e->input_ncl_bytes ? base : nullptr;
+    void* output = e->output_ncl_bytes ? base + output_offset : nullptr;
+    void* workspace = e->workspace_bytes ? base + workspace_offset : nullptr;
+    if (e->backend) {
+      const auto pack = make_cudnn_pack(*e, input, output, workspace);
+      e->backend->remove(e->backend->pack);
+      e->backend->pack = pack;
+    }
+    // Clear each owned pointer immediately so an error cannot double-free it.
+    auto release = [](void*& ptr) {
+      if (ptr) apxinf::framework::check_cuda(cudaFree(ptr));
+      ptr = nullptr;
+    };
+    release(e->input_ncl);
+    release(e->output_ncl);
+    release(e->workspace);
+    e->input_ncl = input;
+    e->output_ncl = output;
+    e->workspace = workspace;
+    e->borrowed_scratch = true;
+#else
+    (void)e;
+    (void)scratch;
+    (void)capacity;
+    throw Failure(APXINF_STATUS_UNSUPPORTED, "Conv1d shared scratch requires cuDNN");
+#endif
   });
 }
 

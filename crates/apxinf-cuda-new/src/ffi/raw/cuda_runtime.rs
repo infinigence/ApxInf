@@ -179,6 +179,34 @@ pub type cudaGraphNode_t = *mut c_void;
 pub type cudaGraphExec_t = *mut c_void;
 
 extern "C" {
+    pub fn cudaGraphCreate(graph: *mut cudaGraph_t, flags: u32) -> cudaError_t;
+    pub fn apxinf_graph_switch_handle(graph: cudaGraph_t, handle: *mut u64) -> cudaError_t;
+    pub fn apxinf_graph_capture_into(stream: cudaStream_t, graph: cudaGraph_t) -> cudaError_t;
+    pub fn apxinf_graph_switch_select(
+        stream: cudaStream_t,
+        handle: u64,
+        selector: *const i32,
+        first: i32,
+        last: i32,
+    ) -> cudaError_t;
+    pub fn apxinf_graph_switch_add(
+        graph: cudaGraph_t,
+        handle: u64,
+        count: u32,
+        bodies: *mut cudaGraph_t,
+    ) -> cudaError_t;
+
+    pub fn apxinf_graph_while_test(
+        stream: cudaStream_t,
+        handle: u64,
+        predicate: *const i32,
+    ) -> cudaError_t;
+    pub fn apxinf_graph_while_add(
+        graph: cudaGraph_t,
+        handle: u64,
+        body: *mut cudaGraph_t,
+    ) -> cudaError_t;
+
     pub fn cudaGraphInstantiate(
         pGraphExec: *mut cudaGraphExec_t,
         graph: cudaGraph_t,
