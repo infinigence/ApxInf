@@ -34,7 +34,7 @@ struct Case {
     token_ids: Vec<u32>,
     latent: Vec<f32>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Limits {
     min_cosine: f64,
@@ -42,7 +42,7 @@ struct Limits {
     max_abs: f64,
     eager_graph_max_abs: f64,
 }
-#[cfg(any(feature = "cuda", test))]
+#[cfg(any(feature = "cuda", feature = "maca", test))]
 impl Limits {
     fn accepts_reference(&self, metrics: &serde_json::Value) -> bool {
         metrics["cosine"].as_f64().unwrap() >= self.min_cosine
@@ -77,7 +77,7 @@ fn verify(path: &Path, expected: &str) -> Result<()> {
     }
     Ok(())
 }
-#[cfg(any(feature = "cuda", test))]
+#[cfg(any(feature = "cuda", feature = "maca", test))]
 fn metrics(actual: &[f32], expected: &[f32]) -> Result<serde_json::Value> {
     if actual.is_empty()
         || actual.len() != expected.len()
@@ -180,7 +180,9 @@ fn run(args: Vec<String>) -> Result<()> {
     if let Some(l) = limits {
         if !l.min_cosine.is_finite()
             || !(0.0..=1.0).contains(&l.min_cosine)
-            || [l.max_relative_l2, l.max_abs, l.eager_graph_max_abs]
+            || !l.eager_graph_max_abs.is_finite()
+            || l.eager_graph_max_abs < 0.
+            || [l.max_relative_l2, l.max_abs]
                 .iter()
                 .any(|x| !x.is_finite() || *x <= 0.)
         {
@@ -259,6 +261,10 @@ fn run(args: Vec<String>) -> Result<()> {
     )?;
     let mut report = serde_json::json!({"manifest_sha256": digest(manifest_path)?, "checkpoint_sha256": manifest.checkpoint_sha256,
         "variant": variant, "mode": if variant == "cpu" {"reference_only"} else if measure {"measurement_only"} else {"check"}, "cases": []});
+    report["input_sha256"] = serde_json::json!(reference.input_sha256);
+    if let Some(limits) = limits {
+        report["limits"] = serde_json::json!(limits);
+    }
     report["tuning"] = serde_json::json!({"directory": tuning, "autotune": autotune});
     report["cpu_reference_sha256"] = serde_json::json!(digest(Path::new(&reference_path))?);
     let mut rows = Vec::new();
@@ -328,11 +334,15 @@ fn run(args: Vec<String>) -> Result<()> {
                 let repeat = to_cpu(graph.run(&req)?.tensor())?.to_f32_vec()?;
                 let eager_cpu = metrics(&a, reference)?;
                 let graph_cpu = metrics(&b, reference)?;
+                let repeat_cpu = metrics(&repeat, reference)?;
                 let eager_graph = metrics(&b, &a)?;
-                let stable = b == repeat;
+                let stable = b
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .eq(repeat.iter().map(|x| x.to_bits()));
                 let accepted = limits.map(|l| {
                     stable
-                        && [&eager_cpu, &graph_cpu]
+                        && [&eager_cpu, &graph_cpu, &repeat_cpu]
                             .iter()
                             .all(|m| l.accepts_reference(m))
                         && eager_graph["cosine"].as_f64().unwrap() >= 0.999_999
@@ -340,7 +350,7 @@ fn run(args: Vec<String>) -> Result<()> {
                 });
                 passed &= accepted.unwrap_or(false);
                 rows.push(serde_json::json!({"name": case.name, "eager_vs_cpu":eager_cpu, "graph_vs_cpu":graph_cpu,
-                    "eager_vs_graph":eager_graph, "repeat_bitwise_equal":stable, "accepted":if measure {None} else {accepted}}));
+                    "repeat_vs_cpu":repeat_cpu, "eager_vs_graph":eager_graph, "repeat_bitwise_equal":stable, "accepted":if measure {None} else {accepted}}));
             }
         }
     }
@@ -357,12 +367,12 @@ fn run(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-/// External checkpoint and GPU execution are explicitly requested by run.py.
+/// See tests/pi05_reference/README.md for CUDA or doc/maca-pi05.md for C550.
 #[test]
-#[ignore = "requires external checkpoint; use tests/pi05_reference/run.py on Thor/Orin"]
+#[ignore = "requires external checkpoint and APXINF_PI05_GATE_ARGS"]
 fn full_checkpoint_reference() {
     let args = std::env::var("APXINF_PI05_GATE_ARGS")
-        .expect("use tests/pi05_reference/run.py to configure the full-checkpoint test");
+        .expect("set APXINF_PI05_GATE_ARGS as described in the device instructions");
     let args: Vec<String> = serde_json::from_str(&args).expect("JSON argument array");
     run(args).expect("full-checkpoint reference execution failed");
 }
