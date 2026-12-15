@@ -2,7 +2,8 @@
 //!
 //! In the fused kernels,
 //! `hidden` is the residual sum rounded to BF16 and `normalized` is computed
-//! from that stored value.
+//! from that stored value. Both outputs must be disjoint from one another
+//! and from the ranges read by the kernel.
 
 use apxinf_core::{Result, Tensor};
 
@@ -163,6 +164,16 @@ pub fn bias_residual_rms_norm(
         bf16_ptr(ctx, weight)?,
     );
     let (ph, pn) = (bf16_ptr(ctx, hidden)?, bf16_ptr(ctx, normalized)?);
+    let n = projection.numel();
+    disjoint_outputs(
+        &[span(ph, 0, n), span(pn, 0, n)],
+        &[
+            span(pp, 0, n),
+            span(pr, 0, n),
+            span(pb, 0, cols),
+            span(pw, 0, cols),
+        ],
+    )?;
     check("bias_residual_rms_norm", unsafe {
         ffi::apxinf_maca_native_bias_residual_rms_norm(
             pp,
@@ -202,6 +213,17 @@ pub fn bias_residual_layer_norm(
     let (pp, pr) = (bf16_ptr(ctx, projection)?, bf16_ptr(ctx, residual)?);
     let (pw, pnb) = (bf16_ptr(ctx, norm_weight)?, bf16_ptr(ctx, norm_bias)?);
     let (ph, pn) = (bf16_ptr(ctx, hidden)?, bf16_ptr(ctx, normalized)?);
+    let n = projection.numel();
+    disjoint_outputs(
+        &[span(ph, 0, n), span(pn, 0, n)],
+        &[
+            span(pp, 0, n),
+            span(pr, 0, n),
+            span(pb, 0, cols),
+            span(pw, 0, cols),
+            span(pnb, 0, cols),
+        ],
+    )?;
     check("bias_residual_layer_norm", unsafe {
         ffi::apxinf_maca_native_bias_residual_layer_norm(
             pp,
@@ -242,6 +264,16 @@ pub fn ada_gate_residual_rms_norm(
     let (pp, pr) = (bf16_ptr(ctx, projection)?, bf16_ptr(ctx, residual)?);
     let (pg, ps) = (bf16_ptr(ctx, gate_style)?, bf16_ptr(ctx, norm_style)?);
     let (ph, pn) = (bf16_ptr(ctx, hidden)?, bf16_ptr(ctx, normalized)?);
+    let n = projection.numel();
+    disjoint_outputs(
+        &[span(ph, 0, n), span(pn, 0, n)],
+        &[
+            span(pp, 0, n),
+            span(pr, 0, n),
+            span(pg, 2 * cols, cols),
+            span(ps, 0, 2 * cols),
+        ],
+    )?;
     check("ada_gate_residual_rms_norm", unsafe {
         ffi::apxinf_maca_native_ada_gate_residual_rms_norm(
             pp,
@@ -269,4 +301,48 @@ fn style_covers(style: &Tensor, elements: usize) -> Result<()> {
             got: style.shape().to_string(),
         })
     }
+}
+
+#[cfg(all(test, apxinf_maca_runtime))]
+#[test]
+fn fused_norm_checks_the_accessed_bf16_ranges() -> Result<()> {
+    use apxinf_core::{DType, Error};
+
+    let ctx = MacaContext::new(0)?;
+    let buffer = ctx.alloc(64)?;
+    ctx.stream.upload(buffer.ptr, &[0; 64])?;
+    let view = |start: usize, len| buffer.tensor(2 * start, (1, len).into(), DType::BF16);
+    let (x, r, b, w, nb) = (
+        view(0, 4)?,
+        view(4, 4)?,
+        view(8, 4)?,
+        view(12, 4)?,
+        view(16, 4)?,
+    );
+    // Gate reads [8, 12), scale and shift read [12, 20).
+    let (gate, style) = (view(0, 12)?, view(12, 12)?);
+    let run = |h: &Tensor, n: &Tensor| {
+        [
+            bias_residual_rms_norm(&ctx, &x, Some(&b), &r, &w, 1e-6, h, n),
+            bias_residual_layer_norm(&ctx, &x, Some(&b), &r, &w, &nb, 1e-6, h, n),
+            ada_gate_residual_rms_norm(&ctx, &x, &r, &gate, &style, 1e-6, h, n),
+        ]
+    };
+    let h = view(20, 4)?;
+    for start in [0, 1, 4, 5, 8, 9, 12, 20, 23] {
+        let overlap = view(start, 4)?;
+        for result in run(&h, &overlap).into_iter().chain(run(&overlap, &h)) {
+            assert!(matches!(
+                result,
+                Err(Error::Contract("apxinf-maca: overlapping operator buffers"))
+            ));
+        }
+    }
+    let [_, layer, adaptive] = run(&h, &nb);
+    assert!(layer.is_err() && adaptive.is_err());
+    // The unused style tail and the adjacent output are both valid.
+    for result in run(&h, &view(24, 4)?) {
+        result?;
+    }
+    ctx.synchronize()
 }
