@@ -1,0 +1,180 @@
+{
+  "schema_version": 1,
+  "name": "pi05-fp8-0df76aab-sm110-cuda13.2",
+  "source_commit": "0df76aab6f5e36ff16764caf81e80e478bb6a2fd",
+  "pr_url": "https://github.com/infinigence/ApxInf/pull/264",
+  "validation_date": "2026-12-15",
+  "compatibility": {
+    "gpu": "NVIDIA Thor",
+    "compute_capability": 110,
+    "sm_count": 20,
+    "l2_bytes": 33554432,
+    "cuda_toolkit": 13020,
+    "nvcc": "13.2.86",
+    "driver": "595.78",
+    "cuda_recipe_domain": 1302,
+    "driver_recipe_domain": 1302,
+    "cublaslt_version": 130401,
+    "gemm_build_id": "gemm-kb1-87ca92851e530c14ea41dd51ee9b1af3",
+    "gemm_spec_version": 9,
+    "gemm_recipe_schema": 11,
+    "attention_build_id": "attention-kb1-3faa8c4b9b46a9bb93f6603b3e1f7bbd",
+    "attention_spec_version": 6,
+    "attention_recipe_schema": 7
+  },
+  "model": {
+    "name": "pi05_libero_base",
+    "weight_sha256": "21b8711787c4a75861b02cff6aa81675a3a943d32b435a68262ac4461e476ba4",
+    "config_sha256": "4d59e79adda2b1467e00f4c76390d95bfe05e9f1eff5f4da08aa493d6fe08651",
+    "calibration_sha256": "a7d43c22847f421ea849af1a1c600f169d09fea1420a7d81fe4d12c1976c6f2d",
+    "calibration_data": {
+      "identity": "sha256:37ae015f783eec4c2124d25798f4344a39fe4456eb0836f43ea3f3d57fc1d3f3",
+      "kind": "representative",
+      "production": true,
+      "sample_count": 640
+    }
+  },
+  "workload": {
+    "views": 2,
+    "image_height": 224,
+    "image_width": 224,
+    "rgb": "NHWC uint8: (index*73+index/11+19)&255",
+    "token_count": 10,
+    "action_horizon": 10,
+    "action_dim": 32,
+    "flow_steps": 10,
+    "precision": "fp8_static",
+    "prefetch": "all defaults, no APXINF_PI05_L2PF/APXINF_L2PF overrides",
+    "boundary": "input RGB/token/noise update + graph replay + stream synchronize",
+    "warmup": 10,
+    "measurements_per_process": 50,
+    "independent_pairs": 3
+  },
+  "build": {
+    "validation_binary_sha256": "da7fc732299e0360f69dbfbd878506a89a9f4940c85bfafb6953d73fb615213c",
+    "command": [
+      "cargo",
+      "build",
+      "--locked",
+      "--offline",
+      "--release",
+      "-p",
+      "apxinf-model",
+      "--features",
+      "cuda",
+      "--example",
+      "pi05_bench"
+    ],
+    "environment": {
+      "APXINF_CUDA_ARCH": "sm_110a",
+      "APXINF_NVCC_PARALLELISM": "6",
+      "CARGO_BUILD_JOBS": "6"
+    },
+    "patch": "benchmark.patch",
+    "patch_scope": "explicit recipe directory, action bits, skip extra RGB graph-only measurements; Cosmos3 loader compile repair; no Pi05 production changes"
+  },
+  "search": {
+    "evaluations": 203,
+    "eligible_evaluations": 194,
+    "coordinates_visited": 14,
+    "available_coordinates": 17,
+    "available_options": 152,
+    "changed_files": 5,
+    "qualification": "bounded coordinate search, fixed RGB/T10/H10/10-step FP8 case; no proof of global optimum"
+  },
+  "summary": {
+    "pairs": [
+      {
+        "pair": 1,
+        "order": [
+          "original",
+          "best"
+        ],
+        "original_p50_ms": 39.240145999999996,
+        "best_p50_ms": 31.492872999999996,
+        "reduction_percent": 19.743231842205688
+      },
+      {
+        "pair": 2,
+        "order": [
+          "best",
+          "original"
+        ],
+        "original_p50_ms": 39.027542,
+        "best_p50_ms": 31.064011,
+        "reduction_percent": 20.40490021124055
+      },
+      {
+        "pair": 3,
+        "order": [
+          "original",
+          "best"
+        ],
+        "original_p50_ms": 39.070812000000004,
+        "best_p50_ms": 31.285908000000003,
+        "reduction_percent": 19.925114430690616
+      }
+    ],
+    "median_paired_reduction_percent": 19.925114430690616,
+    "original_median_run_p50_ms": 39.070812000000004,
+    "best_median_run_p50_ms": 31.285908000000003,
+    "best_off_single_p50_ms": 36.806773,
+    "original_off_single_p50_ms": 35.957604999999994,
+    "all_outputs_bitwise_equal": true,
+    "formal_warmup": 10,
+    "formal_iterations": 50,
+    "no_clock_or_pool_changes": true
+  },
+  "files": {
+    "README.md": "6a2b61e9bd41f27347e8a29cc421e00d755e73ccb82dc8d9259baaacb9b92119",
+    "benchmark.patch": "3b592d5ffd4ba7a633027bf95ab2ab03009706a6542dd7d581a2290cd678a98f",
+    "best/22a6e918486fbfc8.recipe": "d5761de6d4cddc15ed8e15b17a8d481ca21c824e337111b0a20236018c1994e5",
+    "best/27590867a66a397d.recipe": "a9caccd2a60b3fe0db6048a9983fbc684cdf0789e7a55e72dfd73e7e6b11eb59",
+    "best/360b465c2a3d254b.recipe": "46f248737c2efecbaa546bbf258950b781056074723a8db56fe3d66f72961493",
+    "best/3f9eeb4f8ee4ac97.recipe": "8bff69edaf734e8368198cb073f8998027ab2d01b4782b707f78df9dcecc771c",
+    "best/542fd2d4f1564c5.recipe": "a933276688aef06b3e5c80206ea9f3388c32c4ea44c3b4ab93d02141aeba2e8e",
+    "best/55b41b4d9d06d71.recipe": "3113536f43fd2d7b6ec67cde9e0286a9612682bc9ccdb28a5fada2bef44ae097",
+    "best/677a05fe3be5fd5a.recipe": "dc36d8a4504c766572abd8be839ca384f84d8e7e03ce3034e3abd6fa2492ca76",
+    "best/6c5a8cad37e5d2ae.recipe": "a1fcf8bf88a5d583d7ccb7af1a1d69f2561703941402abc35476e1687786e3aa",
+    "best/772ebb98e0c73fd2.recipe": "380ac70598f51fe469fbd8984aa1a40b66a9ec002b59f576235022ebced583b8",
+    "best/95ea519d76e0d290.recipe": "052189d652009e718e4a8cc0b9132f58b080b7431aa9f8df3940c2544b16c092",
+    "best/a143093ad5ed74b7.recipe": "455d5151a1ad91253231a208cfcc174dd3d3f9fc7e44e5da37824ab5b5fa104a",
+    "best/a9682e0c754716e8.recipe": "3e67f6a566d126d161a01e78c8673b59b8315f5cafcae6b5be154be8ba265979",
+    "best/b661ecaa04fa6a3d.recipe": "5b20c356b2a241c95cd71ae7cc4300c2b1a506b20b31de4ca01dc085dfb75d2e",
+    "best/b77bf64302fdb1b.recipe": "a375291a0243d0fc850faa62e9a463bb4dbc05b84a335c70e1c38f1bb615d9b3",
+    "best/b7cd9b226a832eea.recipe": "d057a4b54808000a4f63ce721d3ab5494801cd249b8f6895be4f97eb2e996b60",
+    "best/be4aa48648c0e25a.recipe": "1b4f803596a5c1e39176a176e5613bc35db77b285c6b270f02d1f22a4b21a676",
+    "best/c70e0d063e57a72a.recipe": "b09c59de2f32848b4317a74aa6a3bd56d6005a6da235eb0d02a822c5140d49a1",
+    "best/c7373006a0163012.recipe": "03f56a47da1b63ce2b07abbceac626715d433ae391836917b7dc6d01bdbf007d",
+    "best/f5aa404df1b7735b.recipe": "5383d1fa292b39164fad5ad53a8a3778bbae64bccaa83a9ce322957bfcf43bda",
+    "best/fd8f554335f8b98d.recipe": "c947a78cae8d21a333c6088fe6b1e4efee9ba12eceeb347c4ccb495a187bbaac",
+    "best/ff71ea78eeb87bb.recipe": "c0564ea98552b7a3cc1292cdacbf0521acfda5fd35c55bf573ac1d47abd356e1",
+    "inputs/calibration.json": "a7d43c22847f421ea849af1a1c600f169d09fea1420a7d81fe4d12c1976c6f2d",
+    "inputs/noise.bf16": "b14bd9cb9d01de58af1e4382479fc113243fdf609d6011a87cf3a33be996b125",
+    "inputs/tokens.u32le": "09f3b80ede8bc4fd37d7bfec0a06daa86b5c786ebc46b1f8f50c4a47a42fcee5",
+    "original/22a6e918486fbfc8.recipe": "36116aa14f4a16e9b3092b7334e07a366c66802140f1d69dd678c7550d6764e1",
+    "original/27590867a66a397d.recipe": "a9caccd2a60b3fe0db6048a9983fbc684cdf0789e7a55e72dfd73e7e6b11eb59",
+    "original/360b465c2a3d254b.recipe": "46f248737c2efecbaa546bbf258950b781056074723a8db56fe3d66f72961493",
+    "original/3f9eeb4f8ee4ac97.recipe": "8bff69edaf734e8368198cb073f8998027ab2d01b4782b707f78df9dcecc771c",
+    "original/542fd2d4f1564c5.recipe": "a933276688aef06b3e5c80206ea9f3388c32c4ea44c3b4ab93d02141aeba2e8e",
+    "original/55b41b4d9d06d71.recipe": "3113536f43fd2d7b6ec67cde9e0286a9612682bc9ccdb28a5fada2bef44ae097",
+    "original/677a05fe3be5fd5a.recipe": "dc36d8a4504c766572abd8be839ca384f84d8e7e03ce3034e3abd6fa2492ca76",
+    "original/6c5a8cad37e5d2ae.recipe": "a1fcf8bf88a5d583d7ccb7af1a1d69f2561703941402abc35476e1687786e3aa",
+    "original/772ebb98e0c73fd2.recipe": "380ac70598f51fe469fbd8984aa1a40b66a9ec002b59f576235022ebced583b8",
+    "original/95ea519d76e0d290.recipe": "052189d652009e718e4a8cc0b9132f58b080b7431aa9f8df3940c2544b16c092",
+    "original/a143093ad5ed74b7.recipe": "455d5151a1ad91253231a208cfcc174dd3d3f9fc7e44e5da37824ab5b5fa104a",
+    "original/a9682e0c754716e8.recipe": "3e67f6a566d126d161a01e78c8673b59b8315f5cafcae6b5be154be8ba265979",
+    "original/b661ecaa04fa6a3d.recipe": "d63afeb1886c8dcd8c185a75a3037882a2cd6c1881b9cc7db04ef817050f693c",
+    "original/b77bf64302fdb1b.recipe": "a375291a0243d0fc850faa62e9a463bb4dbc05b84a335c70e1c38f1bb615d9b3",
+    "original/b7cd9b226a832eea.recipe": "d057a4b54808000a4f63ce721d3ab5494801cd249b8f6895be4f97eb2e996b60",
+    "original/be4aa48648c0e25a.recipe": "a46ad2fe2dd279072075e4654d27b9b7bbfe6d8285cd8c8b7db983bc70b75425",
+    "original/c70e0d063e57a72a.recipe": "b09c59de2f32848b4317a74aa6a3bd56d6005a6da235eb0d02a822c5140d49a1",
+    "original/c7373006a0163012.recipe": "c84161da828721c07773b130b6a99c711fa8a7dbc67f412fd8ac4c30cae01856",
+    "original/f5aa404df1b7735b.recipe": "5383d1fa292b39164fad5ad53a8a3778bbae64bccaa83a9ce322957bfcf43bda",
+    "original/fd8f554335f8b98d.recipe": "c35eb8a4aa0abb7f67c8eb7b6c7a240689d01eab9cc9c6ed9174b938f3878dea",
+    "original/ff71ea78eeb87bb.recipe": "c0564ea98552b7a3cc1292cdacbf0521acfda5fd35c55bf573ac1d47abd356e1",
+    "recipe-changes.json": "b2c75d6a2285cd8d730bd24f3f2b3a5e28b0b3939ad8a650c02a25cde30f3a61",
+    "reproduce.py": "b90849728ac85349fe066522aaf61d5c11abd3e41b33a69e40699095fe223c9b",
+    "validation.json": "84ce60d3dbcb4af09a3fb69bbb6c09f29ed009f318397c9344bdd1ab56ab936e"
+  }
+}

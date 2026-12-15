@@ -1,0 +1,1573 @@
+{
+  "calibration_data": {
+    "identity": "sha256:37ae015f783eec4c2124d25798f4344a39fe4456eb0836f43ea3f3d57fc1d3f3",
+    "kind": "representative",
+    "production": true,
+    "sample_count": 640
+  },
+  "device": {
+    "host": "Linux-5.15.185-tegra-aarch64-with-glibc2.35",
+    "requested": "cuda:0"
+  },
+  "model": {
+    "checkpoint": "sha256:4921697db4ea79a782660308b5275f10224dc5ce1af031f950d42bcb423fb6a2",
+    "family": "pi05"
+  },
+  "observed_sites": [
+    "action.conditioning",
+    "action.final_norm",
+    "action.input",
+    "action.layers.0.attention_norm",
+    "action.layers.0.attention_output",
+    "action.layers.0.mlp_activation",
+    "action.layers.0.mlp_norm",
+    "action.layers.1.attention_norm",
+    "action.layers.1.attention_output",
+    "action.layers.1.mlp_activation",
+    "action.layers.1.mlp_norm",
+    "action.layers.10.attention_norm",
+    "action.layers.10.attention_output",
+    "action.layers.10.mlp_activation",
+    "action.layers.10.mlp_norm",
+    "action.layers.11.attention_norm",
+    "action.layers.11.attention_output",
+    "action.layers.11.mlp_activation",
+    "action.layers.11.mlp_norm",
+    "action.layers.12.attention_norm",
+    "action.layers.12.attention_output",
+    "action.layers.12.mlp_activation",
+    "action.layers.12.mlp_norm",
+    "action.layers.13.attention_norm",
+    "action.layers.13.attention_output",
+    "action.layers.13.mlp_activation",
+    "action.layers.13.mlp_norm",
+    "action.layers.14.attention_norm",
+    "action.layers.14.attention_output",
+    "action.layers.14.mlp_activation",
+    "action.layers.14.mlp_norm",
+    "action.layers.15.attention_norm",
+    "action.layers.15.attention_output",
+    "action.layers.15.mlp_activation",
+    "action.layers.15.mlp_norm",
+    "action.layers.16.attention_norm",
+    "action.layers.16.attention_output",
+    "action.layers.16.mlp_activation",
+    "action.layers.16.mlp_norm",
+    "action.layers.17.attention_norm",
+    "action.layers.17.attention_output",
+    "action.layers.17.mlp_activation",
+    "action.layers.17.mlp_norm",
+    "action.layers.2.attention_norm",
+    "action.layers.2.attention_output",
+    "action.layers.2.mlp_activation",
+    "action.layers.2.mlp_norm",
+    "action.layers.3.attention_norm",
+    "action.layers.3.attention_output",
+    "action.layers.3.mlp_activation",
+    "action.layers.3.mlp_norm",
+    "action.layers.4.attention_norm",
+    "action.layers.4.attention_output",
+    "action.layers.4.mlp_activation",
+    "action.layers.4.mlp_norm",
+    "action.layers.5.attention_norm",
+    "action.layers.5.attention_output",
+    "action.layers.5.mlp_activation",
+    "action.layers.5.mlp_norm",
+    "action.layers.6.attention_norm",
+    "action.layers.6.attention_output",
+    "action.layers.6.mlp_activation",
+    "action.layers.6.mlp_norm",
+    "action.layers.7.attention_norm",
+    "action.layers.7.attention_output",
+    "action.layers.7.mlp_activation",
+    "action.layers.7.mlp_norm",
+    "action.layers.8.attention_norm",
+    "action.layers.8.attention_output",
+    "action.layers.8.mlp_activation",
+    "action.layers.8.mlp_norm",
+    "action.layers.9.attention_norm",
+    "action.layers.9.attention_output",
+    "action.layers.9.mlp_activation",
+    "action.layers.9.mlp_norm",
+    "language.layers.0.attention_norm",
+    "language.layers.0.attention_output",
+    "language.layers.0.mlp_activation",
+    "language.layers.0.mlp_norm",
+    "language.layers.1.attention_norm",
+    "language.layers.1.attention_output",
+    "language.layers.1.mlp_activation",
+    "language.layers.1.mlp_norm",
+    "language.layers.10.attention_norm",
+    "language.layers.10.attention_output",
+    "language.layers.10.mlp_activation",
+    "language.layers.10.mlp_norm",
+    "language.layers.11.attention_norm",
+    "language.layers.11.attention_output",
+    "language.layers.11.mlp_activation",
+    "language.layers.11.mlp_norm",
+    "language.layers.12.attention_norm",
+    "language.layers.12.attention_output",
+    "language.layers.12.mlp_activation",
+    "language.layers.12.mlp_norm",
+    "language.layers.13.attention_norm",
+    "language.layers.13.attention_output",
+    "language.layers.13.mlp_activation",
+    "language.layers.13.mlp_norm",
+    "language.layers.14.attention_norm",
+    "language.layers.14.attention_output",
+    "language.layers.14.mlp_activation",
+    "language.layers.14.mlp_norm",
+    "language.layers.15.attention_norm",
+    "language.layers.15.attention_output",
+    "language.layers.15.mlp_activation",
+    "language.layers.15.mlp_norm",
+    "language.layers.16.attention_norm",
+    "language.layers.16.attention_output",
+    "language.layers.16.mlp_activation",
+    "language.layers.16.mlp_norm",
+    "language.layers.17.attention_norm",
+    "language.layers.2.attention_norm",
+    "language.layers.2.attention_output",
+    "language.layers.2.mlp_activation",
+    "language.layers.2.mlp_norm",
+    "language.layers.3.attention_norm",
+    "language.layers.3.attention_output",
+    "language.layers.3.mlp_activation",
+    "language.layers.3.mlp_norm",
+    "language.layers.4.attention_norm",
+    "language.layers.4.attention_output",
+    "language.layers.4.mlp_activation",
+    "language.layers.4.mlp_norm",
+    "language.layers.5.attention_norm",
+    "language.layers.5.attention_output",
+    "language.layers.5.mlp_activation",
+    "language.layers.5.mlp_norm",
+    "language.layers.6.attention_norm",
+    "language.layers.6.attention_output",
+    "language.layers.6.mlp_activation",
+    "language.layers.6.mlp_norm",
+    "language.layers.7.attention_norm",
+    "language.layers.7.attention_output",
+    "language.layers.7.mlp_activation",
+    "language.layers.7.mlp_norm",
+    "language.layers.8.attention_norm",
+    "language.layers.8.attention_output",
+    "language.layers.8.mlp_activation",
+    "language.layers.8.mlp_norm",
+    "language.layers.9.attention_norm",
+    "language.layers.9.attention_output",
+    "language.layers.9.mlp_activation",
+    "language.layers.9.mlp_norm",
+    "time.hidden",
+    "time.input",
+    "vision.layers.0.attention_norm",
+    "vision.layers.0.attention_output",
+    "vision.layers.0.mlp_activation",
+    "vision.layers.0.mlp_norm",
+    "vision.layers.1.attention_norm",
+    "vision.layers.1.attention_output",
+    "vision.layers.1.mlp_activation",
+    "vision.layers.1.mlp_norm",
+    "vision.layers.10.attention_norm",
+    "vision.layers.10.attention_output",
+    "vision.layers.10.mlp_activation",
+    "vision.layers.10.mlp_norm",
+    "vision.layers.11.attention_norm",
+    "vision.layers.11.attention_output",
+    "vision.layers.11.mlp_activation",
+    "vision.layers.11.mlp_norm",
+    "vision.layers.12.attention_norm",
+    "vision.layers.12.attention_output",
+    "vision.layers.12.mlp_activation",
+    "vision.layers.12.mlp_norm",
+    "vision.layers.13.attention_norm",
+    "vision.layers.13.attention_output",
+    "vision.layers.13.mlp_activation",
+    "vision.layers.13.mlp_norm",
+    "vision.layers.14.attention_norm",
+    "vision.layers.14.attention_output",
+    "vision.layers.14.mlp_activation",
+    "vision.layers.14.mlp_norm",
+    "vision.layers.15.attention_norm",
+    "vision.layers.15.attention_output",
+    "vision.layers.15.mlp_activation",
+    "vision.layers.15.mlp_norm",
+    "vision.layers.16.attention_norm",
+    "vision.layers.16.attention_output",
+    "vision.layers.16.mlp_activation",
+    "vision.layers.16.mlp_norm",
+    "vision.layers.17.attention_norm",
+    "vision.layers.17.attention_output",
+    "vision.layers.17.mlp_activation",
+    "vision.layers.17.mlp_norm",
+    "vision.layers.18.attention_norm",
+    "vision.layers.18.attention_output",
+    "vision.layers.18.mlp_activation",
+    "vision.layers.18.mlp_norm",
+    "vision.layers.19.attention_norm",
+    "vision.layers.19.attention_output",
+    "vision.layers.19.mlp_activation",
+    "vision.layers.19.mlp_norm",
+    "vision.layers.2.attention_norm",
+    "vision.layers.2.attention_output",
+    "vision.layers.2.mlp_activation",
+    "vision.layers.2.mlp_norm",
+    "vision.layers.20.attention_norm",
+    "vision.layers.20.attention_output",
+    "vision.layers.20.mlp_activation",
+    "vision.layers.20.mlp_norm",
+    "vision.layers.21.attention_norm",
+    "vision.layers.21.attention_output",
+    "vision.layers.21.mlp_activation",
+    "vision.layers.21.mlp_norm",
+    "vision.layers.22.attention_norm",
+    "vision.layers.22.attention_output",
+    "vision.layers.22.mlp_activation",
+    "vision.layers.22.mlp_norm",
+    "vision.layers.23.attention_norm",
+    "vision.layers.23.attention_output",
+    "vision.layers.23.mlp_activation",
+    "vision.layers.23.mlp_norm",
+    "vision.layers.24.attention_norm",
+    "vision.layers.24.attention_output",
+    "vision.layers.24.mlp_activation",
+    "vision.layers.24.mlp_norm",
+    "vision.layers.25.attention_norm",
+    "vision.layers.25.attention_output",
+    "vision.layers.25.mlp_activation",
+    "vision.layers.25.mlp_norm",
+    "vision.layers.26.attention_norm",
+    "vision.layers.26.attention_output",
+    "vision.layers.26.mlp_activation",
+    "vision.layers.26.mlp_norm",
+    "vision.layers.3.attention_norm",
+    "vision.layers.3.attention_output",
+    "vision.layers.3.mlp_activation",
+    "vision.layers.3.mlp_norm",
+    "vision.layers.4.attention_norm",
+    "vision.layers.4.attention_output",
+    "vision.layers.4.mlp_activation",
+    "vision.layers.4.mlp_norm",
+    "vision.layers.5.attention_norm",
+    "vision.layers.5.attention_output",
+    "vision.layers.5.mlp_activation",
+    "vision.layers.5.mlp_norm",
+    "vision.layers.6.attention_norm",
+    "vision.layers.6.attention_output",
+    "vision.layers.6.mlp_activation",
+    "vision.layers.6.mlp_norm",
+    "vision.layers.7.attention_norm",
+    "vision.layers.7.attention_output",
+    "vision.layers.7.mlp_activation",
+    "vision.layers.7.mlp_norm",
+    "vision.layers.8.attention_norm",
+    "vision.layers.8.attention_output",
+    "vision.layers.8.mlp_activation",
+    "vision.layers.8.mlp_norm",
+    "vision.layers.9.attention_norm",
+    "vision.layers.9.attention_output",
+    "vision.layers.9.mlp_activation",
+    "vision.layers.9.mlp_norm",
+    "vision.patch_input",
+    "vision.post_norm"
+  ],
+  "plan": {
+    "sites": [
+      "vision.patch_input",
+      "vision.layers.0.attention_norm",
+      "vision.layers.0.attention_output",
+      "vision.layers.0.mlp_norm",
+      "vision.layers.0.mlp_activation",
+      "vision.layers.1.attention_norm",
+      "vision.layers.1.attention_output",
+      "vision.layers.1.mlp_norm",
+      "vision.layers.1.mlp_activation",
+      "vision.layers.2.attention_norm",
+      "vision.layers.2.attention_output",
+      "vision.layers.2.mlp_norm",
+      "vision.layers.2.mlp_activation",
+      "vision.layers.3.attention_norm",
+      "vision.layers.3.attention_output",
+      "vision.layers.3.mlp_norm",
+      "vision.layers.3.mlp_activation",
+      "vision.layers.4.attention_norm",
+      "vision.layers.4.attention_output",
+      "vision.layers.4.mlp_norm",
+      "vision.layers.4.mlp_activation",
+      "vision.layers.5.attention_norm",
+      "vision.layers.5.attention_output",
+      "vision.layers.5.mlp_norm",
+      "vision.layers.5.mlp_activation",
+      "vision.layers.6.attention_norm",
+      "vision.layers.6.attention_output",
+      "vision.layers.6.mlp_norm",
+      "vision.layers.6.mlp_activation",
+      "vision.layers.7.attention_norm",
+      "vision.layers.7.attention_output",
+      "vision.layers.7.mlp_norm",
+      "vision.layers.7.mlp_activation",
+      "vision.layers.8.attention_norm",
+      "vision.layers.8.attention_output",
+      "vision.layers.8.mlp_norm",
+      "vision.layers.8.mlp_activation",
+      "vision.layers.9.attention_norm",
+      "vision.layers.9.attention_output",
+      "vision.layers.9.mlp_norm",
+      "vision.layers.9.mlp_activation",
+      "vision.layers.10.attention_norm",
+      "vision.layers.10.attention_output",
+      "vision.layers.10.mlp_norm",
+      "vision.layers.10.mlp_activation",
+      "vision.layers.11.attention_norm",
+      "vision.layers.11.attention_output",
+      "vision.layers.11.mlp_norm",
+      "vision.layers.11.mlp_activation",
+      "vision.layers.12.attention_norm",
+      "vision.layers.12.attention_output",
+      "vision.layers.12.mlp_norm",
+      "vision.layers.12.mlp_activation",
+      "vision.layers.13.attention_norm",
+      "vision.layers.13.attention_output",
+      "vision.layers.13.mlp_norm",
+      "vision.layers.13.mlp_activation",
+      "vision.layers.14.attention_norm",
+      "vision.layers.14.attention_output",
+      "vision.layers.14.mlp_norm",
+      "vision.layers.14.mlp_activation",
+      "vision.layers.15.attention_norm",
+      "vision.layers.15.attention_output",
+      "vision.layers.15.mlp_norm",
+      "vision.layers.15.mlp_activation",
+      "vision.layers.16.attention_norm",
+      "vision.layers.16.attention_output",
+      "vision.layers.16.mlp_norm",
+      "vision.layers.16.mlp_activation",
+      "vision.layers.17.attention_norm",
+      "vision.layers.17.attention_output",
+      "vision.layers.17.mlp_norm",
+      "vision.layers.17.mlp_activation",
+      "vision.layers.18.attention_norm",
+      "vision.layers.18.attention_output",
+      "vision.layers.18.mlp_norm",
+      "vision.layers.18.mlp_activation",
+      "vision.layers.19.attention_norm",
+      "vision.layers.19.attention_output",
+      "vision.layers.19.mlp_norm",
+      "vision.layers.19.mlp_activation",
+      "vision.layers.20.attention_norm",
+      "vision.layers.20.attention_output",
+      "vision.layers.20.mlp_norm",
+      "vision.layers.20.mlp_activation",
+      "vision.layers.21.attention_norm",
+      "vision.layers.21.attention_output",
+      "vision.layers.21.mlp_norm",
+      "vision.layers.21.mlp_activation",
+      "vision.layers.22.attention_norm",
+      "vision.layers.22.attention_output",
+      "vision.layers.22.mlp_norm",
+      "vision.layers.22.mlp_activation",
+      "vision.layers.23.attention_norm",
+      "vision.layers.23.attention_output",
+      "vision.layers.23.mlp_norm",
+      "vision.layers.23.mlp_activation",
+      "vision.layers.24.attention_norm",
+      "vision.layers.24.attention_output",
+      "vision.layers.24.mlp_norm",
+      "vision.layers.24.mlp_activation",
+      "vision.layers.25.attention_norm",
+      "vision.layers.25.attention_output",
+      "vision.layers.25.mlp_norm",
+      "vision.layers.25.mlp_activation",
+      "vision.layers.26.attention_norm",
+      "vision.layers.26.attention_output",
+      "vision.layers.26.mlp_norm",
+      "vision.layers.26.mlp_activation",
+      "vision.post_norm",
+      "language.layers.0.attention_norm",
+      "language.layers.0.attention_output",
+      "language.layers.0.mlp_norm",
+      "language.layers.0.mlp_activation",
+      "language.layers.1.attention_norm",
+      "language.layers.1.attention_output",
+      "language.layers.1.mlp_norm",
+      "language.layers.1.mlp_activation",
+      "language.layers.2.attention_norm",
+      "language.layers.2.attention_output",
+      "language.layers.2.mlp_norm",
+      "language.layers.2.mlp_activation",
+      "language.layers.3.attention_norm",
+      "language.layers.3.attention_output",
+      "language.layers.3.mlp_norm",
+      "language.layers.3.mlp_activation",
+      "language.layers.4.attention_norm",
+      "language.layers.4.attention_output",
+      "language.layers.4.mlp_norm",
+      "language.layers.4.mlp_activation",
+      "language.layers.5.attention_norm",
+      "language.layers.5.attention_output",
+      "language.layers.5.mlp_norm",
+      "language.layers.5.mlp_activation",
+      "language.layers.6.attention_norm",
+      "language.layers.6.attention_output",
+      "language.layers.6.mlp_norm",
+      "language.layers.6.mlp_activation",
+      "language.layers.7.attention_norm",
+      "language.layers.7.attention_output",
+      "language.layers.7.mlp_norm",
+      "language.layers.7.mlp_activation",
+      "language.layers.8.attention_norm",
+      "language.layers.8.attention_output",
+      "language.layers.8.mlp_norm",
+      "language.layers.8.mlp_activation",
+      "language.layers.9.attention_norm",
+      "language.layers.9.attention_output",
+      "language.layers.9.mlp_norm",
+      "language.layers.9.mlp_activation",
+      "language.layers.10.attention_norm",
+      "language.layers.10.attention_output",
+      "language.layers.10.mlp_norm",
+      "language.layers.10.mlp_activation",
+      "language.layers.11.attention_norm",
+      "language.layers.11.attention_output",
+      "language.layers.11.mlp_norm",
+      "language.layers.11.mlp_activation",
+      "language.layers.12.attention_norm",
+      "language.layers.12.attention_output",
+      "language.layers.12.mlp_norm",
+      "language.layers.12.mlp_activation",
+      "language.layers.13.attention_norm",
+      "language.layers.13.attention_output",
+      "language.layers.13.mlp_norm",
+      "language.layers.13.mlp_activation",
+      "language.layers.14.attention_norm",
+      "language.layers.14.attention_output",
+      "language.layers.14.mlp_norm",
+      "language.layers.14.mlp_activation",
+      "language.layers.15.attention_norm",
+      "language.layers.15.attention_output",
+      "language.layers.15.mlp_norm",
+      "language.layers.15.mlp_activation",
+      "language.layers.16.attention_norm",
+      "language.layers.16.attention_output",
+      "language.layers.16.mlp_norm",
+      "language.layers.16.mlp_activation",
+      "language.layers.17.attention_norm",
+      "action.input",
+      "time.input",
+      "time.hidden",
+      "action.conditioning",
+      "action.layers.0.attention_norm",
+      "action.layers.0.attention_output",
+      "action.layers.0.mlp_norm",
+      "action.layers.0.mlp_activation",
+      "action.layers.1.attention_norm",
+      "action.layers.1.attention_output",
+      "action.layers.1.mlp_norm",
+      "action.layers.1.mlp_activation",
+      "action.layers.2.attention_norm",
+      "action.layers.2.attention_output",
+      "action.layers.2.mlp_norm",
+      "action.layers.2.mlp_activation",
+      "action.layers.3.attention_norm",
+      "action.layers.3.attention_output",
+      "action.layers.3.mlp_norm",
+      "action.layers.3.mlp_activation",
+      "action.layers.4.attention_norm",
+      "action.layers.4.attention_output",
+      "action.layers.4.mlp_norm",
+      "action.layers.4.mlp_activation",
+      "action.layers.5.attention_norm",
+      "action.layers.5.attention_output",
+      "action.layers.5.mlp_norm",
+      "action.layers.5.mlp_activation",
+      "action.layers.6.attention_norm",
+      "action.layers.6.attention_output",
+      "action.layers.6.mlp_norm",
+      "action.layers.6.mlp_activation",
+      "action.layers.7.attention_norm",
+      "action.layers.7.attention_output",
+      "action.layers.7.mlp_norm",
+      "action.layers.7.mlp_activation",
+      "action.layers.8.attention_norm",
+      "action.layers.8.attention_output",
+      "action.layers.8.mlp_norm",
+      "action.layers.8.mlp_activation",
+      "action.layers.9.attention_norm",
+      "action.layers.9.attention_output",
+      "action.layers.9.mlp_norm",
+      "action.layers.9.mlp_activation",
+      "action.layers.10.attention_norm",
+      "action.layers.10.attention_output",
+      "action.layers.10.mlp_norm",
+      "action.layers.10.mlp_activation",
+      "action.layers.11.attention_norm",
+      "action.layers.11.attention_output",
+      "action.layers.11.mlp_norm",
+      "action.layers.11.mlp_activation",
+      "action.layers.12.attention_norm",
+      "action.layers.12.attention_output",
+      "action.layers.12.mlp_norm",
+      "action.layers.12.mlp_activation",
+      "action.layers.13.attention_norm",
+      "action.layers.13.attention_output",
+      "action.layers.13.mlp_norm",
+      "action.layers.13.mlp_activation",
+      "action.layers.14.attention_norm",
+      "action.layers.14.attention_output",
+      "action.layers.14.mlp_norm",
+      "action.layers.14.mlp_activation",
+      "action.layers.15.attention_norm",
+      "action.layers.15.attention_output",
+      "action.layers.15.mlp_norm",
+      "action.layers.15.mlp_activation",
+      "action.layers.16.attention_norm",
+      "action.layers.16.attention_output",
+      "action.layers.16.mlp_norm",
+      "action.layers.16.mlp_activation",
+      "action.layers.17.attention_norm",
+      "action.layers.17.attention_output",
+      "action.layers.17.mlp_norm",
+      "action.layers.17.mlp_activation",
+      "action.final_norm"
+    ]
+  },
+  "quantization": {
+    "format": "e4m3fn",
+    "margin": 1.1,
+    "scale_rule": "max(amax*margin/448,1e-8)",
+    "statistic": "absmax"
+  },
+  "scales": {
+    "action.conditioning": {
+      "amax": 4.1875,
+      "scale": 0.010281808035714286
+    },
+    "action.final_norm": {
+      "amax": 7.875,
+      "scale": 0.019335937500000004
+    },
+    "action.input": {
+      "amax": 4.5,
+      "scale": 0.011049107142857144
+    },
+    "action.layers.0.attention_norm": {
+      "amax": 1.6796875,
+      "scale": 0.004124232700892858
+    },
+    "action.layers.0.attention_output": {
+      "amax": 6.125,
+      "scale": 0.015039062500000002
+    },
+    "action.layers.0.mlp_activation": {
+      "amax": 71.5,
+      "scale": 0.17555803571428572
+    },
+    "action.layers.0.mlp_norm": {
+      "amax": 16.25,
+      "scale": 0.03989955357142857
+    },
+    "action.layers.1.attention_norm": {
+      "amax": 7.21875,
+      "scale": 0.017724609375000002
+    },
+    "action.layers.1.attention_output": {
+      "amax": 1.984375,
+      "scale": 0.004872349330357143
+    },
+    "action.layers.1.mlp_activation": {
+      "amax": 36.5,
+      "scale": 0.08962053571428573
+    },
+    "action.layers.1.mlp_norm": {
+      "amax": 6.71875,
+      "scale": 0.01649693080357143
+    },
+    "action.layers.10.attention_norm": {
+      "amax": 7.6875,
+      "scale": 0.018875558035714286
+    },
+    "action.layers.10.attention_output": {
+      "amax": 4.96875,
+      "scale": 0.01220005580357143
+    },
+    "action.layers.10.mlp_activation": {
+      "amax": 20.5,
+      "scale": 0.05033482142857143
+    },
+    "action.layers.10.mlp_norm": {
+      "amax": 5.25,
+      "scale": 0.012890625000000001
+    },
+    "action.layers.11.attention_norm": {
+      "amax": 16.875,
+      "scale": 0.04143415178571429
+    },
+    "action.layers.11.attention_output": {
+      "amax": 7.46875,
+      "scale": 0.01833844866071429
+    },
+    "action.layers.11.mlp_activation": {
+      "amax": 16.375,
+      "scale": 0.04020647321428572
+    },
+    "action.layers.11.mlp_norm": {
+      "amax": 4.15625,
+      "scale": 0.010205078125000001
+    },
+    "action.layers.12.attention_norm": {
+      "amax": 5.375,
+      "scale": 0.013197544642857145
+    },
+    "action.layers.12.attention_output": {
+      "amax": 11.625,
+      "scale": 0.02854352678571429
+    },
+    "action.layers.12.mlp_activation": {
+      "amax": 16.75,
+      "scale": 0.04112723214285714
+    },
+    "action.layers.12.mlp_norm": {
+      "amax": 4.0625,
+      "scale": 0.009974888392857142
+    },
+    "action.layers.13.attention_norm": {
+      "amax": 4.90625,
+      "scale": 0.012046595982142859
+    },
+    "action.layers.13.attention_output": {
+      "amax": 12.5625,
+      "scale": 0.03084542410714286
+    },
+    "action.layers.13.mlp_activation": {
+      "amax": 35.5,
+      "scale": 0.08716517857142858
+    },
+    "action.layers.13.mlp_norm": {
+      "amax": 4.34375,
+      "scale": 0.010665457589285715
+    },
+    "action.layers.14.attention_norm": {
+      "amax": 3.53125,
+      "scale": 0.008670479910714287
+    },
+    "action.layers.14.attention_output": {
+      "amax": 27.875,
+      "scale": 0.06844308035714286
+    },
+    "action.layers.14.mlp_activation": {
+      "amax": 56.75,
+      "scale": 0.13934151785714285
+    },
+    "action.layers.14.mlp_norm": {
+      "amax": 5.15625,
+      "scale": 0.012660435267857146
+    },
+    "action.layers.15.attention_norm": {
+      "amax": 6.78125,
+      "scale": 0.016650390625
+    },
+    "action.layers.15.attention_output": {
+      "amax": 12.75,
+      "scale": 0.03130580357142857
+    },
+    "action.layers.15.mlp_activation": {
+      "amax": 31.5,
+      "scale": 0.07734375000000002
+    },
+    "action.layers.15.mlp_norm": {
+      "amax": 6.3125,
+      "scale": 0.015499441964285715
+    },
+    "action.layers.16.attention_norm": {
+      "amax": 12.8125,
+      "scale": 0.031459263392857144
+    },
+    "action.layers.16.attention_output": {
+      "amax": 27.75,
+      "scale": 0.06813616071428572
+    },
+    "action.layers.16.mlp_activation": {
+      "amax": 74.0,
+      "scale": 0.1816964285714286
+    },
+    "action.layers.16.mlp_norm": {
+      "amax": 8.125,
+      "scale": 0.019949776785714284
+    },
+    "action.layers.17.attention_norm": {
+      "amax": 11.25,
+      "scale": 0.02762276785714286
+    },
+    "action.layers.17.attention_output": {
+      "amax": 15.125,
+      "scale": 0.03713727678571429
+    },
+    "action.layers.17.mlp_activation": {
+      "amax": 76.5,
+      "scale": 0.18783482142857144
+    },
+    "action.layers.17.mlp_norm": {
+      "amax": 19.375,
+      "scale": 0.047572544642857144
+    },
+    "action.layers.2.attention_norm": {
+      "amax": 6.875,
+      "scale": 0.01688058035714286
+    },
+    "action.layers.2.attention_output": {
+      "amax": 2.484375,
+      "scale": 0.006100027901785715
+    },
+    "action.layers.2.mlp_activation": {
+      "amax": 12.25,
+      "scale": 0.030078125000000004
+    },
+    "action.layers.2.mlp_norm": {
+      "amax": 7.0625,
+      "scale": 0.017340959821428574
+    },
+    "action.layers.3.attention_norm": {
+      "amax": 6.125,
+      "scale": 0.015039062500000002
+    },
+    "action.layers.3.attention_output": {
+      "amax": 3.8125,
+      "scale": 0.009361049107142859
+    },
+    "action.layers.3.mlp_activation": {
+      "amax": 10.8125,
+      "scale": 0.026548549107142858
+    },
+    "action.layers.3.mlp_norm": {
+      "amax": 4.59375,
+      "scale": 0.011279296875
+    },
+    "action.layers.4.attention_norm": {
+      "amax": 7.4375,
+      "scale": 0.01826171875
+    },
+    "action.layers.4.attention_output": {
+      "amax": 3.90625,
+      "scale": 0.009591238839285714
+    },
+    "action.layers.4.mlp_activation": {
+      "amax": 12.0625,
+      "scale": 0.029617745535714286
+    },
+    "action.layers.4.mlp_norm": {
+      "amax": 2.96875,
+      "scale": 0.007289341517857144
+    },
+    "action.layers.5.attention_norm": {
+      "amax": 8.4375,
+      "scale": 0.020717075892857144
+    },
+    "action.layers.5.attention_output": {
+      "amax": 3.671875,
+      "scale": 0.009015764508928572
+    },
+    "action.layers.5.mlp_activation": {
+      "amax": 20.375,
+      "scale": 0.05002790178571429
+    },
+    "action.layers.5.mlp_norm": {
+      "amax": 3.515625,
+      "scale": 0.008632114955357144
+    },
+    "action.layers.6.attention_norm": {
+      "amax": 4.5,
+      "scale": 0.011049107142857144
+    },
+    "action.layers.6.attention_output": {
+      "amax": 4.15625,
+      "scale": 0.010205078125000001
+    },
+    "action.layers.6.mlp_activation": {
+      "amax": 9.75,
+      "scale": 0.023939732142857145
+    },
+    "action.layers.6.mlp_norm": {
+      "amax": 2.734375,
+      "scale": 0.006713867187500001
+    },
+    "action.layers.7.attention_norm": {
+      "amax": 7.1875,
+      "scale": 0.017647879464285716
+    },
+    "action.layers.7.attention_output": {
+      "amax": 6.03125,
+      "scale": 0.014808872767857143
+    },
+    "action.layers.7.mlp_activation": {
+      "amax": 30.0,
+      "scale": 0.07366071428571429
+    },
+    "action.layers.7.mlp_norm": {
+      "amax": 3.8125,
+      "scale": 0.009361049107142859
+    },
+    "action.layers.8.attention_norm": {
+      "amax": 8.0,
+      "scale": 0.019642857142857146
+    },
+    "action.layers.8.attention_output": {
+      "amax": 5.25,
+      "scale": 0.012890625000000001
+    },
+    "action.layers.8.mlp_activation": {
+      "amax": 15.4375,
+      "scale": 0.03790457589285715
+    },
+    "action.layers.8.mlp_norm": {
+      "amax": 4.125,
+      "scale": 0.010128348214285715
+    },
+    "action.layers.9.attention_norm": {
+      "amax": 6.15625,
+      "scale": 0.015115792410714287
+    },
+    "action.layers.9.attention_output": {
+      "amax": 8.625,
+      "scale": 0.021177455357142858
+    },
+    "action.layers.9.mlp_activation": {
+      "amax": 13.5625,
+      "scale": 0.03330078125
+    },
+    "action.layers.9.mlp_norm": {
+      "amax": 4.625,
+      "scale": 0.011356026785714287
+    },
+    "language.layers.0.attention_norm": {
+      "amax": 34.5,
+      "scale": 0.08470982142857143
+    },
+    "language.layers.0.attention_output": {
+      "amax": 10.625,
+      "scale": 0.026088169642857147
+    },
+    "language.layers.0.mlp_activation": {
+      "amax": 384.0,
+      "scale": 0.942857142857143
+    },
+    "language.layers.0.mlp_norm": {
+      "amax": 44.5,
+      "scale": 0.10926339285714286
+    },
+    "language.layers.1.attention_norm": {
+      "amax": 44.5,
+      "scale": 0.10926339285714286
+    },
+    "language.layers.1.attention_output": {
+      "amax": 5.0625,
+      "scale": 0.012430245535714287
+    },
+    "language.layers.1.mlp_activation": {
+      "amax": 28.625,
+      "scale": 0.07028459821428572
+    },
+    "language.layers.1.mlp_norm": {
+      "amax": 44.5,
+      "scale": 0.10926339285714286
+    },
+    "language.layers.10.attention_norm": {
+      "amax": 43.75,
+      "scale": 0.10742187500000001
+    },
+    "language.layers.10.attention_output": {
+      "amax": 9.8125,
+      "scale": 0.024093191964285717
+    },
+    "language.layers.10.mlp_activation": {
+      "amax": 112.5,
+      "scale": 0.2762276785714286
+    },
+    "language.layers.10.mlp_norm": {
+      "amax": 43.75,
+      "scale": 0.10742187500000001
+    },
+    "language.layers.11.attention_norm": {
+      "amax": 43.5,
+      "scale": 0.10680803571428572
+    },
+    "language.layers.11.attention_output": {
+      "amax": 11.75,
+      "scale": 0.02885044642857143
+    },
+    "language.layers.11.mlp_activation": {
+      "amax": 110.5,
+      "scale": 0.27131696428571433
+    },
+    "language.layers.11.mlp_norm": {
+      "amax": 43.5,
+      "scale": 0.10680803571428572
+    },
+    "language.layers.12.attention_norm": {
+      "amax": 43.5,
+      "scale": 0.10680803571428572
+    },
+    "language.layers.12.attention_output": {
+      "amax": 17.5,
+      "scale": 0.04296875
+    },
+    "language.layers.12.mlp_activation": {
+      "amax": 120.5,
+      "scale": 0.29587053571428573
+    },
+    "language.layers.12.mlp_norm": {
+      "amax": 43.25,
+      "scale": 0.10619419642857143
+    },
+    "language.layers.13.attention_norm": {
+      "amax": 43.0,
+      "scale": 0.10558035714285716
+    },
+    "language.layers.13.attention_output": {
+      "amax": 13.3125,
+      "scale": 0.03268694196428572
+    },
+    "language.layers.13.mlp_activation": {
+      "amax": 336.0,
+      "scale": 0.8250000000000001
+    },
+    "language.layers.13.mlp_norm": {
+      "amax": 43.0,
+      "scale": 0.10558035714285716
+    },
+    "language.layers.14.attention_norm": {
+      "amax": 42.75,
+      "scale": 0.10496651785714287
+    },
+    "language.layers.14.attention_output": {
+      "amax": 27.125,
+      "scale": 0.0666015625
+    },
+    "language.layers.14.mlp_activation": {
+      "amax": 1080.0,
+      "scale": 2.6517857142857144
+    },
+    "language.layers.14.mlp_norm": {
+      "amax": 42.0,
+      "scale": 0.10312500000000001
+    },
+    "language.layers.15.attention_norm": {
+      "amax": 41.75,
+      "scale": 0.10251116071428572
+    },
+    "language.layers.15.attention_output": {
+      "amax": 25.875,
+      "scale": 0.06353236607142858
+    },
+    "language.layers.15.mlp_activation": {
+      "amax": 2480.0,
+      "scale": 6.089285714285714
+    },
+    "language.layers.15.mlp_norm": {
+      "amax": 41.5,
+      "scale": 0.10189732142857144
+    },
+    "language.layers.16.attention_norm": {
+      "amax": 41.0,
+      "scale": 0.10066964285714286
+    },
+    "language.layers.16.attention_output": {
+      "amax": 28.875,
+      "scale": 0.07089843750000001
+    },
+    "language.layers.16.mlp_activation": {
+      "amax": 13440.0,
+      "scale": 33.00000000000001
+    },
+    "language.layers.16.mlp_norm": {
+      "amax": 42.5,
+      "scale": 0.10435267857142859
+    },
+    "language.layers.17.attention_norm": {
+      "amax": 42.75,
+      "scale": 0.10496651785714287
+    },
+    "language.layers.2.attention_norm": {
+      "amax": 44.5,
+      "scale": 0.10926339285714286
+    },
+    "language.layers.2.attention_output": {
+      "amax": 7.46875,
+      "scale": 0.01833844866071429
+    },
+    "language.layers.2.mlp_activation": {
+      "amax": 44.25,
+      "scale": 0.10864955357142858
+    },
+    "language.layers.2.mlp_norm": {
+      "amax": 44.5,
+      "scale": 0.10926339285714286
+    },
+    "language.layers.3.attention_norm": {
+      "amax": 44.5,
+      "scale": 0.10926339285714286
+    },
+    "language.layers.3.attention_output": {
+      "amax": 6.0625,
+      "scale": 0.01488560267857143
+    },
+    "language.layers.3.mlp_activation": {
+      "amax": 51.25,
+      "scale": 0.12583705357142858
+    },
+    "language.layers.3.mlp_norm": {
+      "amax": 44.5,
+      "scale": 0.10926339285714286
+    },
+    "language.layers.4.attention_norm": {
+      "amax": 44.5,
+      "scale": 0.10926339285714286
+    },
+    "language.layers.4.attention_output": {
+      "amax": 5.71875,
+      "scale": 0.014041573660714287
+    },
+    "language.layers.4.mlp_activation": {
+      "amax": 62.75,
+      "scale": 0.15407366071428572
+    },
+    "language.layers.4.mlp_norm": {
+      "amax": 44.5,
+      "scale": 0.10926339285714286
+    },
+    "language.layers.5.attention_norm": {
+      "amax": 44.25,
+      "scale": 0.10864955357142858
+    },
+    "language.layers.5.attention_output": {
+      "amax": 6.78125,
+      "scale": 0.016650390625
+    },
+    "language.layers.5.mlp_activation": {
+      "amax": 111.5,
+      "scale": 0.27377232142857144
+    },
+    "language.layers.5.mlp_norm": {
+      "amax": 44.25,
+      "scale": 0.10864955357142858
+    },
+    "language.layers.6.attention_norm": {
+      "amax": 44.25,
+      "scale": 0.10864955357142858
+    },
+    "language.layers.6.attention_output": {
+      "amax": 7.5,
+      "scale": 0.018415178571428572
+    },
+    "language.layers.6.mlp_activation": {
+      "amax": 63.0,
+      "scale": 0.15468750000000003
+    },
+    "language.layers.6.mlp_norm": {
+      "amax": 44.25,
+      "scale": 0.10864955357142858
+    },
+    "language.layers.7.attention_norm": {
+      "amax": 44.0,
+      "scale": 0.1080357142857143
+    },
+    "language.layers.7.attention_output": {
+      "amax": 6.3125,
+      "scale": 0.015499441964285715
+    },
+    "language.layers.7.mlp_activation": {
+      "amax": 322.0,
+      "scale": 0.7906250000000001
+    },
+    "language.layers.7.mlp_norm": {
+      "amax": 44.0,
+      "scale": 0.1080357142857143
+    },
+    "language.layers.8.attention_norm": {
+      "amax": 44.0,
+      "scale": 0.1080357142857143
+    },
+    "language.layers.8.attention_output": {
+      "amax": 7.21875,
+      "scale": 0.017724609375000002
+    },
+    "language.layers.8.mlp_activation": {
+      "amax": 96.5,
+      "scale": 0.2369419642857143
+    },
+    "language.layers.8.mlp_norm": {
+      "amax": 44.0,
+      "scale": 0.1080357142857143
+    },
+    "language.layers.9.attention_norm": {
+      "amax": 43.75,
+      "scale": 0.10742187500000001
+    },
+    "language.layers.9.attention_output": {
+      "amax": 8.75,
+      "scale": 0.021484375
+    },
+    "language.layers.9.mlp_activation": {
+      "amax": 47.25,
+      "scale": 0.116015625
+    },
+    "language.layers.9.mlp_norm": {
+      "amax": 43.75,
+      "scale": 0.10742187500000001
+    },
+    "time.hidden": {
+      "amax": 4.90625,
+      "scale": 0.012046595982142859
+    },
+    "time.input": {
+      "amax": 1.0,
+      "scale": 0.0024553571428571432
+    },
+    "vision.layers.0.attention_norm": {
+      "amax": 11.75,
+      "scale": 0.02885044642857143
+    },
+    "vision.layers.0.attention_output": {
+      "amax": 3.921875,
+      "scale": 0.009629603794642857
+    },
+    "vision.layers.0.mlp_activation": {
+      "amax": 13.625,
+      "scale": 0.033454241071428574
+    },
+    "vision.layers.0.mlp_norm": {
+      "amax": 17.25,
+      "scale": 0.042354910714285716
+    },
+    "vision.layers.1.attention_norm": {
+      "amax": 9.6875,
+      "scale": 0.023786272321428572
+    },
+    "vision.layers.1.attention_output": {
+      "amax": 3.75,
+      "scale": 0.009207589285714286
+    },
+    "vision.layers.1.mlp_activation": {
+      "amax": 6.40625,
+      "scale": 0.015729631696428572
+    },
+    "vision.layers.1.mlp_norm": {
+      "amax": 21.75,
+      "scale": 0.05340401785714286
+    },
+    "vision.layers.10.attention_norm": {
+      "amax": 21.25,
+      "scale": 0.052176339285714295
+    },
+    "vision.layers.10.attention_output": {
+      "amax": 9.6875,
+      "scale": 0.023786272321428572
+    },
+    "vision.layers.10.mlp_activation": {
+      "amax": 10.8125,
+      "scale": 0.026548549107142858
+    },
+    "vision.layers.10.mlp_norm": {
+      "amax": 35.75,
+      "scale": 0.08777901785714286
+    },
+    "vision.layers.11.attention_norm": {
+      "amax": 19.625,
+      "scale": 0.048186383928571434
+    },
+    "vision.layers.11.attention_output": {
+      "amax": 7.75,
+      "scale": 0.01902901785714286
+    },
+    "vision.layers.11.mlp_activation": {
+      "amax": 10.125,
+      "scale": 0.024860491071428573
+    },
+    "vision.layers.11.mlp_norm": {
+      "amax": 47.25,
+      "scale": 0.116015625
+    },
+    "vision.layers.12.attention_norm": {
+      "amax": 20.75,
+      "scale": 0.05094866071428572
+    },
+    "vision.layers.12.attention_output": {
+      "amax": 8.6875,
+      "scale": 0.02133091517857143
+    },
+    "vision.layers.12.mlp_activation": {
+      "amax": 13.6875,
+      "scale": 0.03360770089285715
+    },
+    "vision.layers.12.mlp_norm": {
+      "amax": 26.25,
+      "scale": 0.06445312500000001
+    },
+    "vision.layers.13.attention_norm": {
+      "amax": 23.0,
+      "scale": 0.056473214285714286
+    },
+    "vision.layers.13.attention_output": {
+      "amax": 13.5,
+      "scale": 0.03314732142857143
+    },
+    "vision.layers.13.mlp_activation": {
+      "amax": 12.1875,
+      "scale": 0.02992466517857143
+    },
+    "vision.layers.13.mlp_norm": {
+      "amax": 75.0,
+      "scale": 0.18415178571428573
+    },
+    "vision.layers.14.attention_norm": {
+      "amax": 21.0,
+      "scale": 0.051562500000000004
+    },
+    "vision.layers.14.attention_output": {
+      "amax": 10.6875,
+      "scale": 0.026241629464285716
+    },
+    "vision.layers.14.mlp_activation": {
+      "amax": 17.375,
+      "scale": 0.04266183035714286
+    },
+    "vision.layers.14.mlp_norm": {
+      "amax": 73.5,
+      "scale": 0.18046875
+    },
+    "vision.layers.15.attention_norm": {
+      "amax": 22.25,
+      "scale": 0.05463169642857143
+    },
+    "vision.layers.15.attention_output": {
+      "amax": 10.625,
+      "scale": 0.026088169642857147
+    },
+    "vision.layers.15.mlp_activation": {
+      "amax": 35.25,
+      "scale": 0.0865513392857143
+    },
+    "vision.layers.15.mlp_norm": {
+      "amax": 29.0,
+      "scale": 0.07120535714285715
+    },
+    "vision.layers.16.attention_norm": {
+      "amax": 22.875,
+      "scale": 0.05616629464285715
+    },
+    "vision.layers.16.attention_output": {
+      "amax": 10.1875,
+      "scale": 0.025013950892857146
+    },
+    "vision.layers.16.mlp_activation": {
+      "amax": 26.5,
+      "scale": 0.06506696428571429
+    },
+    "vision.layers.16.mlp_norm": {
+      "amax": 40.75,
+      "scale": 0.10005580357142858
+    },
+    "vision.layers.17.attention_norm": {
+      "amax": 24.375,
+      "scale": 0.05984933035714286
+    },
+    "vision.layers.17.attention_output": {
+      "amax": 12.625,
+      "scale": 0.03099888392857143
+    },
+    "vision.layers.17.mlp_activation": {
+      "amax": 54.25,
+      "scale": 0.133203125
+    },
+    "vision.layers.17.mlp_norm": {
+      "amax": 60.5,
+      "scale": 0.14854910714285716
+    },
+    "vision.layers.18.attention_norm": {
+      "amax": 25.25,
+      "scale": 0.06199776785714286
+    },
+    "vision.layers.18.attention_output": {
+      "amax": 8.5625,
+      "scale": 0.02102399553571429
+    },
+    "vision.layers.18.mlp_activation": {
+      "amax": 28.75,
+      "scale": 0.07059151785714286
+    },
+    "vision.layers.18.mlp_norm": {
+      "amax": 65.5,
+      "scale": 0.16082589285714288
+    },
+    "vision.layers.19.attention_norm": {
+      "amax": 23.0,
+      "scale": 0.056473214285714286
+    },
+    "vision.layers.19.attention_output": {
+      "amax": 9.0,
+      "scale": 0.022098214285714287
+    },
+    "vision.layers.19.mlp_activation": {
+      "amax": 31.875,
+      "scale": 0.07826450892857142
+    },
+    "vision.layers.19.mlp_norm": {
+      "amax": 72.0,
+      "scale": 0.1767857142857143
+    },
+    "vision.layers.2.attention_norm": {
+      "amax": 11.625,
+      "scale": 0.02854352678571429
+    },
+    "vision.layers.2.attention_output": {
+      "amax": 5.125,
+      "scale": 0.012583705357142858
+    },
+    "vision.layers.2.mlp_activation": {
+      "amax": 9.0,
+      "scale": 0.022098214285714287
+    },
+    "vision.layers.2.mlp_norm": {
+      "amax": 27.375,
+      "scale": 0.0672154017857143
+    },
+    "vision.layers.20.attention_norm": {
+      "amax": 20.75,
+      "scale": 0.05094866071428572
+    },
+    "vision.layers.20.attention_output": {
+      "amax": 8.25,
+      "scale": 0.02025669642857143
+    },
+    "vision.layers.20.mlp_activation": {
+      "amax": 40.0,
+      "scale": 0.09821428571428571
+    },
+    "vision.layers.20.mlp_norm": {
+      "amax": 61.75,
+      "scale": 0.1516183035714286
+    },
+    "vision.layers.21.attention_norm": {
+      "amax": 21.0,
+      "scale": 0.051562500000000004
+    },
+    "vision.layers.21.attention_output": {
+      "amax": 9.5625,
+      "scale": 0.02347935267857143
+    },
+    "vision.layers.21.mlp_activation": {
+      "amax": 59.75,
+      "scale": 0.1467075892857143
+    },
+    "vision.layers.21.mlp_norm": {
+      "amax": 147.0,
+      "scale": 0.3609375
+    },
+    "vision.layers.22.attention_norm": {
+      "amax": 20.625,
+      "scale": 0.05064174107142858
+    },
+    "vision.layers.22.attention_output": {
+      "amax": 9.5625,
+      "scale": 0.02347935267857143
+    },
+    "vision.layers.22.mlp_activation": {
+      "amax": 75.5,
+      "scale": 0.1853794642857143
+    },
+    "vision.layers.22.mlp_norm": {
+      "amax": 117.0,
+      "scale": 0.2872767857142858
+    },
+    "vision.layers.23.attention_norm": {
+      "amax": 22.375,
+      "scale": 0.054938616071428574
+    },
+    "vision.layers.23.attention_output": {
+      "amax": 10.375,
+      "scale": 0.02547433035714286
+    },
+    "vision.layers.23.mlp_activation": {
+      "amax": 88.0,
+      "scale": 0.2160714285714286
+    },
+    "vision.layers.23.mlp_norm": {
+      "amax": 198.0,
+      "scale": 0.48616071428571433
+    },
+    "vision.layers.24.attention_norm": {
+      "amax": 25.625,
+      "scale": 0.06291852678571429
+    },
+    "vision.layers.24.attention_output": {
+      "amax": 10.5625,
+      "scale": 0.02593470982142857
+    },
+    "vision.layers.24.mlp_activation": {
+      "amax": 120.5,
+      "scale": 0.29587053571428573
+    },
+    "vision.layers.24.mlp_norm": {
+      "amax": 198.0,
+      "scale": 0.48616071428571433
+    },
+    "vision.layers.25.attention_norm": {
+      "amax": 32.75,
+      "scale": 0.08041294642857144
+    },
+    "vision.layers.25.attention_output": {
+      "amax": 10.5625,
+      "scale": 0.02593470982142857
+    },
+    "vision.layers.25.mlp_activation": {
+      "amax": 73.5,
+      "scale": 0.18046875
+    },
+    "vision.layers.25.mlp_norm": {
+      "amax": 164.0,
+      "scale": 0.40267857142857144
+    },
+    "vision.layers.26.attention_norm": {
+      "amax": 35.0,
+      "scale": 0.0859375
+    },
+    "vision.layers.26.attention_output": {
+      "amax": 7.3125,
+      "scale": 0.01795479910714286
+    },
+    "vision.layers.26.mlp_activation": {
+      "amax": 110.0,
+      "scale": 0.27008928571428575
+    },
+    "vision.layers.26.mlp_norm": {
+      "amax": 127.0,
+      "scale": 0.3118303571428572
+    },
+    "vision.layers.3.attention_norm": {
+      "amax": 15.4375,
+      "scale": 0.03790457589285715
+    },
+    "vision.layers.3.attention_output": {
+      "amax": 5.15625,
+      "scale": 0.012660435267857146
+    },
+    "vision.layers.3.mlp_activation": {
+      "amax": 8.5,
+      "scale": 0.020870535714285716
+    },
+    "vision.layers.3.mlp_norm": {
+      "amax": 13.25,
+      "scale": 0.032533482142857145
+    },
+    "vision.layers.4.attention_norm": {
+      "amax": 20.125,
+      "scale": 0.04941406250000001
+    },
+    "vision.layers.4.attention_output": {
+      "amax": 6.21875,
+      "scale": 0.015269252232142858
+    },
+    "vision.layers.4.mlp_activation": {
+      "amax": 6.6875,
+      "scale": 0.016420200892857142
+    },
+    "vision.layers.4.mlp_norm": {
+      "amax": 11.4375,
+      "scale": 0.028083147321428574
+    },
+    "vision.layers.5.attention_norm": {
+      "amax": 18.5,
+      "scale": 0.04542410714285715
+    },
+    "vision.layers.5.attention_output": {
+      "amax": 5.25,
+      "scale": 0.012890625000000001
+    },
+    "vision.layers.5.mlp_activation": {
+      "amax": 8.0625,
+      "scale": 0.019796316964285715
+    },
+    "vision.layers.5.mlp_norm": {
+      "amax": 12.4375,
+      "scale": 0.030538504464285715
+    },
+    "vision.layers.6.attention_norm": {
+      "amax": 22.375,
+      "scale": 0.054938616071428574
+    },
+    "vision.layers.6.attention_output": {
+      "amax": 6.15625,
+      "scale": 0.015115792410714287
+    },
+    "vision.layers.6.mlp_activation": {
+      "amax": 7.75,
+      "scale": 0.01902901785714286
+    },
+    "vision.layers.6.mlp_norm": {
+      "amax": 14.25,
+      "scale": 0.034988839285714286
+    },
+    "vision.layers.7.attention_norm": {
+      "amax": 28.25,
+      "scale": 0.0693638392857143
+    },
+    "vision.layers.7.attention_output": {
+      "amax": 6.4375,
+      "scale": 0.015806361607142858
+    },
+    "vision.layers.7.mlp_activation": {
+      "amax": 11.375,
+      "scale": 0.0279296875
+    },
+    "vision.layers.7.mlp_norm": {
+      "amax": 13.4375,
+      "scale": 0.03299386160714286
+    },
+    "vision.layers.8.attention_norm": {
+      "amax": 20.5,
+      "scale": 0.05033482142857143
+    },
+    "vision.layers.8.attention_output": {
+      "amax": 5.875,
+      "scale": 0.014425223214285715
+    },
+    "vision.layers.8.mlp_activation": {
+      "amax": 8.625,
+      "scale": 0.021177455357142858
+    },
+    "vision.layers.8.mlp_norm": {
+      "amax": 22.125,
+      "scale": 0.05432477678571429
+    },
+    "vision.layers.9.attention_norm": {
+      "amax": 22.0,
+      "scale": 0.05401785714285715
+    },
+    "vision.layers.9.attention_output": {
+      "amax": 7.25,
+      "scale": 0.01780133928571429
+    },
+    "vision.layers.9.mlp_activation": {
+      "amax": 10.125,
+      "scale": 0.024860491071428573
+    },
+    "vision.layers.9.mlp_norm": {
+      "amax": 25.25,
+      "scale": 0.06199776785714286
+    },
+    "vision.patch_input": {
+      "amax": 1.0,
+      "scale": 0.0024553571428571432
+    },
+    "vision.post_norm": {
+      "amax": 74.0,
+      "scale": 0.1816964285714286
+    }
+  },
+  "schema": "apxinf.pi05.fp8-calibration.v1",
+  "seed_policy": {
+    "algorithm": "numpy-pcg64-seed-sequence-v1",
+    "base_seed": 0,
+    "sample_sequence": "[base_seed,sample_index]"
+  },
+  "source_revision": "ab498b08773ac8e886dcf39eb2162616dc64752b"
+}

@@ -41,6 +41,10 @@ target-p92i/
 
 /configs/tuning/**/*.recipe
 /configs/tuning/**/*.recipe.*.tmp
+
+# Curated, immutable benchmark releases are maintained deliverables.
+!/configs/tuning/releases/pi05-fp8-0df76aab-sm110-cuda13.2/best/*.recipe
+!/configs/tuning/releases/pi05-fp8-0df76aab-sm110-cuda13.2/original/*.recipe
 # Crates write autotune recipes beside their own configs; they are measured
 # per device and never belong in the tree.
 /crates/*/configs/tuning/**/*.recipe
