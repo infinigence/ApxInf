@@ -1711,6 +1711,8 @@ __global__ void bias_residual_layer_norm_quant_f16_e4m3_warp(
   warp_row_layer_stats<V>(row, lane, vectors, cols, eps, mean, inverse_std);
   warp_row_store_layer<V>(row, norm_weight, norm_bias, mean, inverse_std,
                           inverse_scale, normalized + offset, lane, vectors);
+}
+
 struct alignas(16) NormBf16Pack8 {
   __nv_bfloat162 pairs[4];
 };
