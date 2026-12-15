@@ -1,9 +1,9 @@
 //! Standalone Qwen35 visual encoder benchmark. No language/HTTP timing.
 use apxinf_core::{DType, Device, Error, Result, Shape, Tensor};
-use apxinf_cuda_new::{transfers, CudaContext};
+use apxinf_cuda_new::{transfers, CudaBuffer, CudaContext};
 use apxinf_model::{
     bounded_cache::CacheLimits,
-    qwen35moe::{Qwen35VisionEncoder, VisionConfig},
+    cuda_qwen35moe::{Qwen35VisionEncoder, VisionConfig},
 };
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, path::Path, sync::Arc, time::Instant};
@@ -43,6 +43,16 @@ fn read(ctx: &Tensor) -> Result<Vec<u8>> {
         return Ok(ctx.storage().as_cpu().unwrap().to_vec());
     }
     Ok(transfers::to_cpu(ctx)?.storage().as_cpu().unwrap().to_vec())
+}
+fn upload(ctx: &CudaContext, host: &Tensor) -> Result<Tensor> {
+    let bytes = host.size_in_bytes();
+    let buffer = CudaBuffer::alloc(bytes, ctx.device_id()).map_err(Error::Cuda)?;
+    buffer
+        .copy_from_host_on(&host.storage().as_cpu().unwrap()[..bytes], ctx.stream())
+        .map_err(Error::Cuda)?;
+    buffer
+        .as_tensor(host.shape().clone(), host.dtype())
+        .map_err(Error::Cuda)
 }
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
@@ -132,7 +142,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let input_device = arg("--input-device", "cuda");
     assert!(["cpu", "cuda"].contains(&input_device.as_str()));
     let input = if input_device == "cuda" {
-        transfers::to_cuda(&cpu, 0)?
+        upload(&ctx, &cpu)?
     } else {
         cpu
     };
@@ -140,7 +150,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let seed = if mode == "partial" {
         let x = cpu_pixels(2)?;
         Some(if input_device == "cuda" {
-            transfers::to_cuda(&x, 0)?
+            upload(&ctx, &x)?
         } else {
             x
         })

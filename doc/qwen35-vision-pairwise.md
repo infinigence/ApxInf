@@ -1,5 +1,10 @@
 # Qwen35 ordered BF16 projection tiling
 
+Integration into PR280: these measurements remain bound to the baseline and
+binaries recorded below. The current PR contains later ownership/input-contract
+repairs and the `cuda_qwen35moe` family name; adding this optimization does not
+re-qualify the historical timings or establish combined/latest-head HTTP gains.
+
 Baseline: PR280 `59f4b0f901699721e536017d9ac425b411356cd8`.
 The change accelerates `PairwiseBf16Odd` GEMM-bias in the standalone
 Qwen35 vision encoder: patch projection, QKV, attention output projection,
@@ -144,7 +149,9 @@ Benchmark SHA256: Thor-3
 `4c1beaa11fbf3130def1c940e06ebc22c888bbd6a95bc6b627baa24f112a9b7c`
 (Rust 1.98.1). Each A/B uses its board's unchanged executable.
 
-The [encoder's inherited external-reference failure](qwen35-vision-encoder.md)
-(relativeL2=2.8481% on 12 patches versus the frozen 2% limit) remains unresolved.
-Native bitwise parity and component performance do not establish application
-quality or full 35B VLM end-to-end performance.
+The [historical CPU external-reference diagnostic](qwen35-vision-encoder.md)
+(relativeL2=2.8481% on 12 patches versus its 2% limit) remains failed. The
+current repaired component has a separately user-approved real-image acceptance
+protocol in that document; the historical measurements here do not pass or
+replace that protocol. Native bitwise parity and component performance do not
+establish application quality or full 35B VLM end-to-end performance.

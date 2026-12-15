@@ -1,5 +1,10 @@
 # Qwen27B BF16 vision epilogue — 2026-12-14
 
+Integration into PR280: these measurements remain bound to the baseline and
+binaries recorded below. The current PR contains later ownership/input-contract
+repairs and the `cuda_qwen35moe` family name; adding this optimization does not
+re-qualify the historical timings or establish combined/latest-head HTTP gains.
+
 The BF16 `GemmBiasGelu` vendor postprocessor now handles eight consecutive
 columns per thread with 16-byte loads/stores and one block per row. It keeps
 bias addition and GELU-tanh in FP32 until the final BF16 store. Eligibility is
