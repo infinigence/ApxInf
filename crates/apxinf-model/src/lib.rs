@@ -1,11 +1,11 @@
 //! LLM model architectures and abstractions.
 
 mod accelerator;
-pub mod bounded_cache;
 pub mod auto;
+pub mod bounded_cache;
 pub mod builtin;
-pub mod cuda_cosmos_policy;
 pub mod cuda_cosmos3_edge;
+pub mod cuda_cosmos_policy;
 #[cfg(feature = "cuda")]
 pub mod cuda_gpt_sovits;
 pub mod cuda_minimax_h3;
@@ -13,8 +13,8 @@ pub mod cuda_minimax_h3_image;
 #[cfg(feature = "cuda")]
 pub mod cuda_xvla;
 pub mod d3;
-pub mod decision;
 pub mod debug;
+pub mod decision;
 mod generation_config;
 pub mod gr00t;
 #[cfg(feature = "hip")]
@@ -22,7 +22,6 @@ pub mod hip_gr00t;
 #[cfg(feature = "hip")]
 pub mod hip_pi05;
 pub mod image;
-pub mod vision_preprocess;
 pub mod llama;
 pub mod llm_trait;
 #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
@@ -34,9 +33,9 @@ pub mod metal_minicpm5;
 #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
 pub mod metal_qwen3;
 #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
-pub mod metal_qwen_image;
-#[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
 pub mod metal_qwen3_tts;
+#[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+pub mod metal_qwen_image;
 #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
 mod mlx_decode;
 pub mod pi05;
@@ -51,6 +50,7 @@ pub mod registry;
 pub mod smolvla;
 pub mod tts_trait;
 pub mod video;
+pub mod vision_preprocess;
 pub mod vla;
 mod walloss;
 
@@ -60,19 +60,14 @@ pub use d3::{
     D3Config, D3DecisionConfig, D3PackageConfig, D3TextConfig, D3VisionConfig,
     D3_DEFAULT_TEXT_PROFILE_LIMIT, D3_DEFAULT_TEXT_PROFILE_TOKEN_BUDGET,
 };
+pub use debug::{DebugCapture, DebugConfig};
 pub use decision::{
     CodeDecisionRuntime, DecisionInput, DecisionModel, DecisionOutput, DecisionQuestion,
     DecisionRuntime, DecisionSchema, DecisionScore, SchemaDecisionAnswer, SchemaDecisionOutput,
     SchemaDecisionRuntime, SchemaDecisionScore,
 };
-pub use debug::{DebugCapture, DebugConfig};
-pub use image::{GeneratedImage, ImageRequest, ImageRuntime};
-pub use video::{GeneratedVideo, VideoRequest, VideoRuntime};
-pub use tts_trait::{
-    GeneratedAudio, GptSovitsInputs, PreparedTts, TtsCacheConfig, TtsCacheInfo, TtsContract,
-    TtsExtension, TtsRequest, TtsTrait, TtsSampling, TtsSpec, gpt_sovits_inputs,
-};
 pub use generation_config::{GenerationConfigSource, GenerationOptions, SamplingMode};
+pub use image::{GeneratedImage, ImageRequest, ImageRuntime};
 #[cfg(feature = "cuda")]
 pub use llama::{DecodeGraph, DecodeGraphConfig, DecodeGraphWeights, DecodeLayerWeights};
 pub use llama::{GeneralLlama, KVCache, LlamaModel, LlamaWeights, TransformerLayer};
@@ -88,6 +83,11 @@ pub use qwen_drive::QwenDriveConfig;
 #[cfg(feature = "cuda")]
 pub use qwen_drive::QwenDriveModelRunner;
 pub use registry::{get, list, register};
+pub use tts_trait::{
+    gpt_sovits_inputs, GeneratedAudio, GptSovitsInputs, PreparedTts, TtsCacheConfig, TtsCacheInfo,
+    TtsContract, TtsExtension, TtsRequest, TtsSampling, TtsSpec, TtsTrait,
+};
+pub use video::{GeneratedVideo, VideoRequest, VideoRuntime};
 pub use vla::{
     Action, ExecutionMode, ExecutionPolicy, ImageLayout, InferenceSpec, InitialLatent, Observation,
     PreparationStatus, PreparedInference, VisionObservation, VlaContract, VlaMetadata, VlaRequest,
@@ -96,3 +96,6 @@ pub use vla::{
 
 /// Self-contained FP32 CPU PI0.5 port.
 pub mod cpu_pi05;
+
+#[cfg(feature = "cuda")]
+pub mod cuda_qwen35moe;
