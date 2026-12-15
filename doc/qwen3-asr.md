@@ -18,7 +18,9 @@ The converter emits:
 
 - `weights.safetensors`: single BF16 checkpoint plus `frontend.mel_filter` (`F32 [201, 128]`),
   matching the `transformers` Slaney mel filterbank (`--whisper-frontend` is optional).
-- `config.json`: `model_type: "qwen3_asr"` and runtime metadata for `AutoModel` dispatch.
+- `config.json`: top-level `model_type: "qwen3_asr"` selects the `AutoModel` runtime; the
+  `apxinf` metadata block (`runtime`, `dtype`, `languages`, `task`, `max_audio_seconds`,
+  `sample_rate`) is informational and is not consumed by the loader.
 - Tokenizer and config assets copied from `--hf-dir` (`tokenizer.json`, `tokenizer_config.json`,
   `generation_config.json`, `processor_config.json`, `chat_template.jinja`, etc.) so
   `Qwen3AsrPolicy.from_pretrained` loads directly from the converted directory without needing
@@ -60,43 +62,52 @@ Every neural step executes on CUDA with zero CPU tensor roundtrips inside infere
      (`DecodeGraph`).
    - **Device-side token handoff**: the decode step ends with a graph-captured D2D copy of the
      greedy argmax (`ws.index -> ws.token`), and the first replay is seeded by a D2D copy from
-     prefill's argmax tensor (`prefill_ws.index`). The next-step input token id therefore stays on
-     device and is never uploaded from the host between replays.
+     prefill's argmax tensor (`prefill_ws.index`). In graph decode the next-step input token id
+     therefore stays on device and is never uploaded from the host between replays.
    - **Host-controlled EOS boundary**: `apxinf-cuda-new` exposes fixed-DAG CUDA Graph capture/launch
      only (`cudaGraphInstantiate`/`cudaGraphLaunch`; no conditional WHILE node), and ASR stops
      dynamically on EOS with variable output length, so the host replays `DecodeGraph` per token
-     and checks EOS. Per-step host traffic is exactly:
+     and checks EOS. Per-step host traffic in graph decode is exactly:
      1. **4-byte argmax readback**: `copy_to_host_on(ctx.stream())` (stream-ordered
         `cudaMemcpyAsync(D2H)` + `cudaStreamSynchronize` on the producing context stream) to read
         the greedy token id for the EOS/bounds check;
-     2. **4-byte position loop counter upload**: `set_position` writes the next loop position to
+     2. **4-byte position upload**: `set_position` writes the current decode step's position to
         `ws.positions` via `copy_from_host_on(ctx.stream())`;
-     3. **8-byte mapped attention metadata write**: `KvCacheDecodeMeta::update` writes
-        `[valid_key_tokens, query_start]` (two `u32`s) into host-mapped device memory.
+     3. **8-byte mapped attention metadata write**: `KvCacheDecodeMeta::update` writes the current
+        decode step's `[valid_key_tokens, query_start]` (two `u32`s) into host-mapped device
+        memory.
      The text tokenizer runs once on CPU after generation ends.
    - **Why not a single whole-loop CUDA Graph**: a graph spanning all decode steps would have to
-     unroll `max_new_tokens` (up to 512) steps because the captured DAG cannot branch on EOS;
-     that would execute speculative steps past EOS (violating the no-speculative-work rule and
-     hurting latency). All tensor computation stays on the GPU with zero CPU intermediate
-     roundtrips; only the stopping control above crosses the boundary. Relative to
-     `doc/model-execution-wiring.md` (`Accelerator port acceptance`), this is a scoped
-     host-controlled EOS stopping boundary analogous to the native Qwen3-TTS CustomVoice
-     precedent; maintainer confirmation for the ASR family is requested in PR #219.
+     unroll `max_new_tokens` steps because the captured DAG cannot branch on EOS; the default bound
+     is 512 (`MAX_NEW_TOKENS`) and the effective bound is clamped to the KV decode room. Unrolling
+     would execute speculative steps past EOS (violating the no-speculative-work rule and hurting
+     latency). All tensor computation stays on the GPU with zero CPU intermediate roundtrips; only
+     the stopping control above crosses the boundary.
+   - **Accepted scope (review, 2026-12-15)**: single-card on-device ASR may check EOS per token on
+     the host; a full-GPU generation loop is not a merge requirement; the text tokenizer may run on
+     CPU after generation; and token readback only waits on the runner stream that produced argmax
+     (`id_to_host` uses `copy_to_host_on(ctx.stream())`). This is a scoped host-controlled EOS
+     stopping boundary analogous to the CustomVoice precedent in `doc/model-execution-wiring.md`
+     (`Accelerator port acceptance`) and leaves GPU/CUDA requirements for other model families
+     unchanged.
    - **Measured per-step decode timing** (`APXINF_QWEN3ASR_TIMING=1`, debug `cargo test` build,
      47 decode replays producing the 48 output tokens of the 30 s speech fixture; `gpu_replay` is
-     CUDA-event GPU duration, `host_sync_overhead = wall - gpu_replay`):
-     - Thor1 (`sm_110`): E2E graph avg wall **22.35 ms/step**, `gpu_replay` **22.09 ms**,
-       `host_sync_overhead` **0.27 ms**; prepared 30 s avg **21.14 ms/step**, `gpu_replay`
-       **21.05 ms**, `host_sync_overhead` **0.09 ms**.
-     - Orin1 (`sm_87`): E2E graph avg wall **30.54 ms/step**, `gpu_replay` **28.73 ms**,
-       `host_sync_overhead` **1.80 ms**; prepared 30 s avg **30.09 ms/step**, `gpu_replay`
-       **28.80 ms**, `host_sync_overhead` **1.29 ms**.
+     CUDA-event GPU duration, `host_sync_overhead = wall - gpu_replay`; representative runs on
+     shared development boards):
+     - Thor1 (`sm_110`): E2E graph avg wall **21.06 ms/step**, `gpu_replay` **20.83 ms**,
+       `host_sync_overhead` **0.23 ms**; prepared 30 s avg **20.87 ms/step**, `gpu_replay`
+       **20.52 ms**, `host_sync_overhead` **0.35 ms**.
+     - Orin1 (`sm_87`): E2E graph avg wall **23.39 ms/step**, `gpu_replay` **23.13 ms**,
+       `host_sync_overhead` **0.26 ms**; prepared 30 s avg **23.32 ms/step**, `gpu_replay`
+       **23.08 ms**, `host_sync_overhead` **0.24 ms**.
      Host time in this debug build is an upper bound; the GPU replay dominates each step.
-   - Ad-hoc `AsrTrait::transcribe` (eager path, also `APXINF_QWEN3ASR_GRAPH=0`) caches stage
-     `ExecutionSession` instances by `(padded_samples, valid_frames)` for variable input lengths
-     and uses the captured `DecodeGraph` by default. The ad-hoc stage session retains only the
-     single most recent `(padded_samples, valid_frames)` profile: a request whose length maps to a
-     different key drops and re-prepares that session.
+   - Direct (`AsrTrait::transcribe`) execution runs the frontend/encoder/prefill stage in an ad-hoc
+     `ExecutionSession` cached by `(padded_samples, valid_frames)` and uses the captured
+     `DecodeGraph` by default. The ad-hoc stage session retains only the single most recent
+     `(padded_samples, valid_frames)` profile: a request whose length maps to a different key
+     drops and re-prepares that session. Setting `APXINF_QWEN3ASR_GRAPH=0` selects the eager
+     per-op decode fallback (`Decoder::decode_eager`), which uploads the 4-byte token id and
+     position per step; it is useful for parity/debugging, not for the graph capture gate.
 
 ## Python API
 
@@ -136,19 +147,23 @@ runner.clear_prepared()
   bound. `prompt_tokens` must equal the internally built prompt length for that audio length.
   To change the audio length, call `prepare` again (replaces the active plan) or
   `clear_prepared()`.
-- `max_new_tokens` is an upper bound: generation can stop early on EOS (or the decoder position
-  limit), as reported by `stopped_reason`.
-- Without an active prepared plan, eager `transcribe` accepts variable lengths; its ad-hoc
+- `max_new_tokens` defaults to `512` (`MAX_NEW_TOKENS`) and is clamped to the remaining KV decode
+  room (`KV_CAPACITY - prompt_tokens - 1`). It is an upper bound: generation can stop early on
+  EOS (or the decoder position limit), as reported by `stopped_reason`.
+- Without an active prepared plan, direct `transcribe` accepts variable lengths; its ad-hoc
   stage `ExecutionSession` keeps only the most recent `(padded_samples, valid_frames)` profile
   and replaces it when the audio length changes.
 
 ## Validation
 
 ```bash
+# Non-ignored comparator test (host-only, checks NaN/Inf rejection)
+cargo test -p apxinf-model --features cuda cuda_qwen3_asr::tests::
+
 # Rust + CUDA parity and fixed-shape prepare tests (on GPU host)
 APXINF_QWEN3ASR_CHECKPOINT=/path/to/Qwen3-ASR-1.7B-apxinf \
 APXINF_QWEN3ASR_FIXTURES=/path/to/fixtures \
-cargo test -p apxinf-model --features cuda cuda_qwen3_asr -- --ignored --nocapture
+cargo test -p apxinf-model --features cuda cuda_qwen3_asr::tests:: -- --ignored --nocapture
 
 # Python policy unit tests
 pytest python/apxinf/tests/test_qwen3_asr_policy.py

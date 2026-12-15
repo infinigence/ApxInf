@@ -70,7 +70,6 @@ struct StageSession {
 }
 
 pub struct Qwen3AsrModel {
-    ctx: Arc<Context>,
     frontend: Frontend,
     /// Lazy-upload weight store shared with any prepared plan so prepared CUDA
     /// Graphs keep all referenced weights alive even if `Qwen3AsrModel` drops.
@@ -93,6 +92,9 @@ pub struct Qwen3AsrModel {
     mel: RefCell<Tensor>,
     /// Frontend + audio tower + prefill session, see [`StageSession`].
     stage: RefCell<Option<StageSession>>,
+    /// Declared last so CUDA destroys graphs and buffers before the context
+    /// that owns their stream and device resources.
+    ctx: Arc<Context>,
 }
 
 /// Explicitly prepared fixed-shape plan (`AsrTrait::prepare`) holding a
@@ -146,7 +148,6 @@ impl Qwen3AsrModel {
             DTYPE,
         )?);
         Ok(Self {
-            ctx: Arc::new(ctx),
             frontend,
             weights: Rc::new(RefCell::new(weights)),
             wave_dev,
@@ -155,6 +156,7 @@ impl Qwen3AsrModel {
             encode_ws: RefCell::new(None),
             mel,
             stage: RefCell::new(None),
+            ctx: Arc::new(ctx),
         })
     }
 

@@ -29,10 +29,10 @@
 //!   [`KvCacheDecodeMeta`].
 //! * **Greedy token** — `ops::argmax` writes into the persistent `ws.index`
 //!   inside the graph; the host reads it back after each replay via the
-//!   stream-ordered `copy_to_host_on(ctx.stream())` (the single per-step
-//!   sync, which also orders the next step's metadata/position updates
-//!   against attention kernels still in flight) solely to check EOS and stop
-//!   bounds. Text tokenization runs once on CPU after generation ends.
+//!   stream-ordered `copy_to_host_on(ctx.stream())` (the runner-stream
+//!   readback sync, which also orders the next step's metadata/position
+//!   updates against attention kernels still in flight) solely to check EOS
+//!   and stop bounds. Text tokenization runs once on CPU after generation ends.
 //!
 //! Capture runs in `DecodeGraph::capture` via
 //! [`PreparedPhase::prepare_and_capture`]: the prepare traversal executes the
@@ -82,6 +82,9 @@ const PHASE_WORKSPACE_BYTES: usize = 4 * 1024 * 1024;
 /// the attention length come from device-side values, so one capture serves
 /// every transcription (bounded by `KV_CAPACITY`).
 pub(crate) struct DecodeState {
+    /// Captured decode graph; declared first so CUDA destroys the captured
+    /// exec before the caches/workspaces whose addresses its nodes reference.
+    graph: Option<DecodeGraph>,
     /// Full-capacity KV caches; prefill rewrites rows `[0, T)` each
     /// transcription (rows above `T` are stale but never read).
     pub(crate) caches: KvCaches,
@@ -94,16 +97,15 @@ pub(crate) struct DecodeState {
     /// entry point), then reused across transcriptions for the model's
     /// lifetime.
     pub(crate) prefill_ws: Option<PrefillWorkspace>,
-    graph: Option<DecodeGraph>,
 }
 
 impl DecodeState {
     pub(crate) fn alloc(ctx: &Context) -> Result<Self> {
         Ok(Self {
+            graph: None,
             caches: KvCaches::alloc(ctx)?,
             ws: StepWorkspace::alloc(ctx)?,
             prefill_ws: None,
-            graph: None,
         })
     }
 }
@@ -330,7 +332,7 @@ impl Decoder {
 
         let timing = std::env::var("APXINF_QWEN3ASR_TIMING").is_ok();
         let gpu_timer = if timing {
-            CudaEventTimer::new().ok()
+            CudaEventTimer::new_on(ctx.device_id()).ok()
         } else {
             None
         };

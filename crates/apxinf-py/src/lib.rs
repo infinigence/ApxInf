@@ -817,10 +817,10 @@ impl AsrRunner {
         Ok(())
     }
 
-    /// Drop any active prepared ASR plan and revert `transcribe` to the eager
-    /// path (variable audio lengths are again accepted, at the cost of
-    /// preparing the stage session). Also used to change audio length after
-    /// `prepare` without immediately preparing another plan.
+    /// Drop any active prepared ASR plan and revert `transcribe` to the direct
+    /// (non-prepared) path (variable audio lengths are again accepted, at the
+    /// cost of preparing the stage session). Also used to change audio length
+    /// after `prepare` without immediately preparing another plan.
     fn clear_prepared(&self) {
         self.prepared.replace(None);
     }
@@ -833,11 +833,11 @@ impl AsrRunner {
     /// Run one transcription request.
     ///
     /// * `waveform` — 1-D float32 numpy array, mono, already at the
-    ///   contract's sample rate (16 kHz). Eager calls accept non-empty inputs
-    ///   up to the contract window (shorter inputs are padded; longer or empty
-    ///   inputs are rejected). With an active `prepare`, the sample count must
-    ///   equal the prepared `audio_samples` exactly; a different length
-    ///   requires re-preparing or `clear_prepared()`.
+    ///   contract's sample rate (16 kHz). Direct (non-prepared) calls accept
+    ///   non-empty inputs up to the contract window (shorter inputs are padded;
+    ///   longer or empty inputs are rejected). With an active `prepare`, the
+    ///   sample count must equal the prepared `audio_samples` exactly; a
+    ///   different length requires re-preparing or `clear_prepared()`.
     /// * `language` — explicit language code (e.g. `"Chinese"`); required by
     ///   families without detection.
     /// * `task` — `"transcribe"` (default).

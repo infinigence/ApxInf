@@ -19,9 +19,12 @@ pub struct AsrContract {
     pub max_audio_samples: usize,
     /// Maximum decoder positions the model can address.
     pub max_decoder_positions: usize,
-    /// Whether the checkpoint is multilingual (accepts a language).
+    /// Whether the checkpoint family is multilingual (accepts a language
+    /// selector). A multilingual family may still expose only a subset of
+    /// accepted request languages; see [`Self::languages`].
     pub multilingual: bool,
     /// Language codes accepted by [`AsrRequest::language`], when known.
+    /// CUDA Qwen3-ASR v1 accepts `["Chinese"]` and has no auto-detection.
     pub languages: Vec<String>,
 }
 
@@ -38,11 +41,13 @@ pub struct AsrRequest<'a> {
     ///
     /// When a prepared plan is active, the length must match
     /// `AsrSpec::audio_samples` exactly; changing the length requires
-    /// re-preparing or clearing the prepared plan. Eager transcription accepts
-    /// variable lengths within the runtime contract.
+    /// re-preparing or clearing the prepared plan. Direct (`transcribe`)
+    /// execution accepts variable lengths within the runtime contract.
     pub waveform: &'a [f32],
-    /// Explicit language (e.g. `"zh"`). `None` performs language auto-detection
-    /// when the family supports it; families without detection reject it.
+    /// Explicit language understood by the family (for example `"Chinese"` for
+    /// CUDA Qwen3-ASR; see [`AsrContract::languages`]). `None` performs
+    /// language auto-detection when the family supports it; families without
+    /// detection reject it.
     pub language: Option<&'a str>,
     /// `"transcribe"` or `"translate"`; `None` defaults to transcribe.
     pub task: Option<&'a str>,
@@ -130,12 +135,13 @@ pub trait PreparedAsr {
 pub trait AsrTrait {
     fn contract(&self) -> AsrContract;
 
-    /// Eager transcription. Implementations keep all model computation on the
-    /// declared device after the waveform upload. Variable input lengths are
-    /// accepted within the runtime contract; CUDA Qwen3-ASR's ad-hoc stage
-    /// `ExecutionSession` retains only the single most recent
+    /// Direct (non-prepared) transcription. Implementations keep all model
+    /// computation on the declared device after the waveform upload. Variable
+    /// input lengths are accepted within the runtime contract; CUDA Qwen3-ASR's
+    /// ad-hoc stage `ExecutionSession` retains only the single most recent
     /// `(padded_samples, valid_frames)` profile, replacing it when the input
-    /// length changes.
+    /// length changes. CUDA Qwen3-ASR uses the captured `DecodeGraph` by
+    /// default; `APXINF_QWEN3ASR_GRAPH=0` selects the eager per-op fallback.
     fn transcribe(&self, request: &AsrRequest<'_>) -> Result<AsrTranscription>;
 
     /// Prepare a fixed profile. Implementations that have not adopted explicit

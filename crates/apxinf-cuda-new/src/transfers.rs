@@ -149,16 +149,17 @@ pub fn copy_cuda_to_cuda(
     if bytes == 0 {
         return Ok(());
     }
-    unsafe {
-        ffi::check_cuda(ffi::cudaMemcpyAsync(
-            destination.ptr(),
-            source.ptr(),
-            bytes,
-            ffi::cudaMemcpyKind::cudaMemcpyDeviceToDevice,
-            ctx.stream().handle(),
-        ))
+    ctx.stream()
+        .with_current_device(|| unsafe {
+            ffi::check_cuda(ffi::cudaMemcpyAsync(
+                destination.ptr(),
+                source.ptr(),
+                bytes,
+                ffi::cudaMemcpyKind::cudaMemcpyDeviceToDevice,
+                ctx.stream().handle(),
+            ))
+        })
         .map_err(Error::Cuda)
-    }
 }
 
 /// Transfer a CUDA tensor back to CPU.

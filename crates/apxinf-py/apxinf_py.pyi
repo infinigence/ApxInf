@@ -309,7 +309,7 @@ class AsrRunner:
         """
 
     def clear_prepared(self) -> None:
-        """Drop any active prepared plan and revert ``transcribe`` to eager mode."""
+        """Drop any active prepared plan and revert ``transcribe`` to direct (non-prepared) mode."""
 
     @property
     def is_prepared(self) -> bool: ...
