@@ -94,3 +94,7 @@ thresholds and fixtures stay unchanged. No result is available for that run yet.
 The27B HTTP measurement is documented independently in
 [qwen38-encoder-cache.md](qwen38-encoder-cache.md); it showed2.96% on its recorded
 source. Final's43.5% timing cannot be reused as a27B or35B result.
+
+The [ordered BF16 projection tiling report](qwen35-vision-pairwise.md) records
+source-bound component performance and reproduction commands; its numerical
+reference notes describe the earlier baseline.

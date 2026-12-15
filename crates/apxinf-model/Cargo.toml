@@ -126,3 +126,7 @@ required-features = ["cuda"]
 [[example]]
 name = "clef_decision_index"
 required-features = ["mlx"]
+
+[[example]]
+name = "qwen35_vision_bench"
+required-features = ["cuda"]

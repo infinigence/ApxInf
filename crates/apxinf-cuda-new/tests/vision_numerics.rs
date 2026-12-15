@@ -98,6 +98,72 @@ fn ordered_pairwise_dot_preserves_small_cancellation_in_graph() {
 }
 
 #[test]
+fn ordered_pairwise_projection_tiles_keep_cancellation_and_tails_in_graph() {
+    let ctx = CudaContext::new(0).unwrap();
+    let (n, k) = (1025, 1026);
+    // Each four-term group contributes exactly +/-2^-23 under the ordered
+    // pair contract, although an ordinary nearest-even sum loses the residual.
+    // The final two terms cancel; all 256 groups give +/-2^-15 before BF16.
+    let weights: Vec<f32> = (0..n)
+        .flat_map(|column| {
+            (0..k).map(move |index| {
+                let value = if index >= 1024 {
+                    if index == 1024 {
+                        1.
+                    } else {
+                        -1.
+                    }
+                } else {
+                    [1., 2f32.powi(-24), -1., 0.][index % 4]
+                };
+                if column % 2 == 0 {
+                    value
+                } else {
+                    -value
+                }
+            })
+        })
+        .collect();
+    let weight = device(&ctx, vec![n, k], &weights);
+    let bias = device(&ctx, vec![n], &vec![0.; n]);
+    // Small, medium and large dispatches, including partial M/N/K tiles.
+    for m in [1, 17, 129] {
+        let input = device(&ctx, vec![m, k], &vec![1.; m * k]);
+        let output = device(&ctx, vec![m, n], &vec![0.; m * n]);
+        let run = || {
+            let mut out = output.clone();
+            let mut gemm = ops::GemmArgs::new(&input, &weight, &mut out).with_output_major_weight();
+            gemm.policy.numerics = ops::GemmNumerics::PairwiseBf16Odd;
+            gemm.policy.allow_fallback = false;
+            ops::gemm_bias(&ctx, ops::GemmBiasArgs { gemm, bias: &bias })
+        };
+        let graph = PreparedPhase::prepare_and_capture(
+            &ctx,
+            ExecutionSession::with_capacity(1024 * 1024, 0).unwrap(),
+            run,
+        )
+        .unwrap();
+        for _ in 0..2 {
+            graph.replay().unwrap();
+        }
+        ctx.synchronize().unwrap();
+        let expected: Vec<_> = (0..m * n)
+            .map(|i| {
+                if i % n % 2 == 0 {
+                    2f32.powi(-15)
+                } else {
+                    -2f32.powi(-15)
+                }
+            })
+            .collect();
+        assert_eq!(read(&output), expected);
+        assert_eq!(read(&input), vec![1.; m * k]);
+    }
+    assert_eq!(read(&weight), weights);
+    assert_eq!(read(&bias), vec![0.; n]);
+}
+
+#[test]
 fn transpose_padding_and_welford_norm_keep_inputs_and_graph_storage() {
     let ctx = CudaContext::new(0).unwrap();
     let input = device(

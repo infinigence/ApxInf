@@ -1,5 +1,6 @@
 #include "../internal.h"
 #include "../../../kernels/custom/gemm_pairwise_bf16.cuh"
+#include <cstdlib>
 
 namespace apxinf::gemm {
 
@@ -24,6 +25,28 @@ void destroy_pairwise_bf16(Execution&) noexcept {}
 cudaError_t launch_pairwise_bf16(Execution& execution) {
   const auto& s = execution.spec;
   const auto& b = execution.bindings;
+  static const bool baseline = std::getenv("APXINF_PAIRWISE_BF16_BASELINE") != nullptr;
+  if (!baseline) {
+    const auto stream = static_cast<cudaStream_t>(b.stream);
+    const auto* a = static_cast<const __nv_bfloat16*>(b.a);
+    const auto* weight = static_cast<const __nv_bfloat16*>(b.b);
+    const auto* bias = static_cast<const __nv_bfloat16*>(b.bias);
+    auto* output = static_cast<__nv_bfloat16*>(b.output);
+    if (s.m >= 128 && s.n >= 1024 && s.k >= 1024) {
+      const unsigned blocks = unsigned(((s.m + 31) / 32) * ((s.n + 63) / 64));
+      kernels::pairwise_bf16_bias_tiled<4, 4><<<blocks, dim3(16, 8), 0, stream>>>(
+          a, weight, bias, output, int(s.m), int(s.n), int(s.k));
+    } else if (s.m >= 16 && s.n >= 1024 && s.k >= 1024) {
+      const unsigned blocks = unsigned(((s.m + 15) / 16) * ((s.n + 31) / 32));
+      kernels::pairwise_bf16_bias_tiled<2, 2><<<blocks, dim3(16, 8), 0, stream>>>(
+          a, weight, bias, output, int(s.m), int(s.n), int(s.k));
+    } else {
+      const unsigned blocks = unsigned(((s.m + 7) / 8) * ((s.n + 15) / 16));
+      kernels::pairwise_bf16_bias_tiled<1, 1><<<blocks, dim3(16, 8), 0, stream>>>(
+          a, weight, bias, output, int(s.m), int(s.n), int(s.k));
+    }
+    return cudaGetLastError();
+  }
   const unsigned blocks = unsigned(((s.m + 7) / 8) * ((s.n + 15) / 16));
   kernels::pairwise_bf16_bias<<<blocks, dim3(16, 8), 0, static_cast<cudaStream_t>(b.stream)>>>(
       static_cast<const __nv_bfloat16*>(b.a), static_cast<const __nv_bfloat16*>(b.b),
