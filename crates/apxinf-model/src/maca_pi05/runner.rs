@@ -16,6 +16,8 @@ use crate::vla::{
     PreparationStatus, PreparedInference, VisionObservation, VlaContract, VlaRequest, VlaRuntime,
 };
 
+mod prepare;
+
 pub struct MacaPi05Runner {
     model: Rc<MacaPi05Model>,
     /// The implicit plan `infer` keeps, for the most recent shape only: an
@@ -98,39 +100,6 @@ impl Drop for MacaPi05Prepared {
 }
 
 impl MacaPi05Prepared {
-    fn new(model: Rc<MacaPi05Model>, spec: InferenceSpec) -> Result<Self> {
-        spec.validate()?;
-        let config = model.config();
-        if spec.token_count > config.max_token_len {
-            return Err(Error::Other(format!(
-                "π0.5 token count {} exceeds maximum {}",
-                spec.token_count, config.max_token_len
-            )));
-        }
-        let ctx = model.context();
-        let patches = ctx.to_device(&Tensor::zeros(patch_shape(config), DType::BF16))?;
-        let noise = ctx.to_device(&Tensor::zeros(noise_shape(config), DType::BF16))?;
-        let images = spec
-            .image_layout
-            .map(|_| MacaDeviceBytes::new(ctx, image_bytes(config)))
-            .transpose()?;
-        let token_ids = MacaDeviceBytes::new(ctx, spec.token_count * 4)?;
-        let normal_generator = native::normal_generator(ctx, noise.clone())?;
-        let arena = MacaArena::new(ctx, MacaPi05Model::arena_bytes(config, spec.token_count))?;
-        Ok(Self {
-            graph: None,
-            fallback_reason: None,
-            spec,
-            model,
-            arena,
-            patches,
-            images,
-            token_ids,
-            noise,
-            normal_generator: RefCell::new(normal_generator),
-        })
-    }
-
     fn validate_request(config: &Config, request: &VlaRequest<'_>) -> Result<()> {
         let observation = request.observation;
         observation.validate()?;
