@@ -17,9 +17,11 @@ process startup to select it; leave the variable unset for the tiled path.
 Configuration 0, numerical policy and workspace requirements retain their
 meaning; both changed native inputs are covered by the GEMM build fingerprint.
 
-## Accepted 640-patch encoder result
+## Accepted encoder results
 
-2026-12-15, real BF16 visual weights, deterministic synthetic canonical CUDA BF16 patch tensors, one image with grid `[1,20,32]`, feature cache disabled,
+2026-12-15, real BF16 visual weights, deterministic synthetic canonical CUDA
+BF16 patch tensors. One image with grid `[1,20,32]` (640 patches) or
+`[1,44,80]` (3520), feature cache disabled,
 prepared CUDA Graph. Public `encode` wall time includes input hashing/readback,
 staging, output ownership copy and synchronization. It excludes checkpoint
 loading and generation of the input. There is no language generation or HTTP
@@ -31,14 +33,21 @@ compares its own baseline/candidate binary; results are not compared across
 boards. CUDA 13.2, SM110, MAXN, GPU GPC 1575MHz, EMC 4266MHz; clock policies are
 saved/restored inside the board lease.
 
-| Visual weights | Board | Original(ms) | Tiled(ms) | Latency reduction |
-| --- | --- | ---: | ---: | ---: |
-| Qwen3.6-35B-A3B-NVFP4 | Thor-3 | 5218.816 | 2575.445 | 50.6508% |
-| Qwen3.5-35B-A3B-NVFP4 | Thor-2 | 5218.960 | 2575.509 | 50.6509% |
+| Visual weights | Board | Patches | Original(ms) | Tiled(ms) | Latency reduction |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Qwen3.6-35B-A3B-NVFP4 | Thor-3 | 640 | 5218.816 | 2575.445 | 50.6508% |
+| Qwen3.6-35B-A3B-NVFP4 | Thor-3 | 3520 | 40936.565 | 26067.351 | 36.3226% |
+| Qwen3.5-35B-A3B-NVFP4 | Thor-2 | 640 | 5218.960 | 2575.509 | 50.6509% |
+| Qwen3.5-35B-A3B-NVFP4 | Thor-2 | 3520 | 40933.972 | 26067.446 | 36.3183% |
 
-Forward/reverse reductions are 50.6509%/50.6507% for 3.6 and
+For 640 patches, forward/reverse reductions are 50.6509%/50.6507% for 3.6 and
 50.6511%/50.6504% for 3.5. All outputs are bitwise equal, finite, inputs
 unchanged, and each measured call has one graph replay and no preparation.
+For 3520 patches, the forward/reverse reductions are 36.3232%/36.3212%
+for 3.6 and 36.3210%/36.3157% for 3.5. These are fresh PR280 component
+comparisons; historical `f44` timings and full-request percentages are not
+used as denominators.
+
 Timing disables online tuning, rejects any fallback, and checks recipe files
 before/after. Both hosts' frozen recipe union contains 72 files with digest
 `3bf505e13071cc2213be53ed32968047246f31e9067cd3c85ab4b0a38f47d412`.
@@ -48,6 +57,27 @@ tensors differ in content. The benchmark maps 3.5's legacy `qwen3_5_moe`
 vision metadata alias to `qwen3_5_moe_vision` in its caller-local config;
 constructor geometry, dtype and weight validation remain active. This does
 not add support for the 3.5 language checkpoint format.
+
+## Cache workloads
+
+Three images, each 640 patches with the same grids. Seeding is outside timing.
+
+| Visual weights | Cache mode | Hits/encodes per call | Original(ms) | Tiled(ms) | Latency reduction |
+| --- | --- | --- | ---: | ---: | ---: |
+| Qwen3.6 | partial | 2/1 | 5237.615 | 2594.216 | 50.4695% |
+| Qwen3.6 | full hit | 3/0 | 18.108 | 18.163 | -0.3037% |
+| Qwen3.5 | partial | 2/1 | 5237.353 | 2593.932 | 50.4725% |
+| Qwen3.5 | full hit | 3/0 | 18.111 | 18.276 | -0.9104% |
+
+Partial hits retain one prepared Graph replay per measured call. Full hits
+perform zero encodes/replays. Their measured differences are 0.055ms and
+0.165ms; order-dependent variation is visible and no GEMM runs in the timed
+calls. These controls are approximately flat and are not counted as speedups.
+The existing feature-cache reuse is not a new benefit of this change.
+
+For each checkpoint, partial and full-hit feature bytes are identical, and
+the single-image A output equals the A prefix of the three-image output.
+Control and candidate raw output files remain separate inodes.
 
 ## Correctness and attribution
 
@@ -99,7 +129,14 @@ input/output hashes, cache counters, graph replays and prepared profiles.
 The feature capsule is `devlocal/vision-hotspots/`; board artifacts are under
 `/home/wwxq/users/ChenxiHe231/work/pr280-vision-hotspots-20261215` on each host.
 Raw evidence is retained through 2027-01-14. The 640-patch accepted snapshots are
-`results/thor-{2,3}-accepted640.json` in the local capsule.
+`results/thor-{2,3}-final.json` in the local capsule.
+Kept executables are `bin/qwen35_vision_bench`, `bin/model-tests` and
+`bin/numerics-tests` on each board, with hashes in
+`results/retained-binaries.json`. Disposable Cargo targets were removed after
+checking task completion, process references and retained executable identity.
+Each host retains about 270MiB of source, recipes, binaries and raw evidence;
+no checkpoints were copied. Both clock policies were restored and leases
+released. Raw outputs are intentionally not deduplicated across A/B arms.
 
 Benchmark SHA256: Thor-3
 `ac488102538e86ffe7f49ba17b41a37322974f26655f4caf768e57e5bd5e0485`
