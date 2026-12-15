@@ -42,9 +42,28 @@ target-p92i/
 /configs/tuning/**/*.recipe
 /configs/tuning/**/*.recipe.*.tmp
 
-# Curated, immutable benchmark releases are maintained deliverables.
-!/configs/tuning/releases/pi05-fp8-0df76aab-sm110-cuda13.2/best/*.recipe
-!/configs/tuning/releases/pi05-fp8-0df76aab-sm110-cuda13.2/original/*.recipe
+# Validated exact-key defaults. Other generated CUDA recipes remain ignored.
+!/configs/tuning/nvidia/thor-sm110/cuda13.2-cublas13.4/1035e4c316d5c4fb.recipe
+!/configs/tuning/nvidia/thor-sm110/cuda13.2-cublas13.4/1483ac8c12ea277b.recipe
+!/configs/tuning/nvidia/thor-sm110/cuda13.2-cublas13.4/1dfef47ffcb0b83a.recipe
+!/configs/tuning/nvidia/thor-sm110/cuda13.2-cublas13.4/3f7c7b53ddfe617b.recipe
+!/configs/tuning/nvidia/thor-sm110/cuda13.2-cublas13.4/5bfa3b4962d908b5.recipe
+!/configs/tuning/nvidia/thor-sm110/cuda13.2-cublas13.4/677a05fe3be5fd5a.recipe
+!/configs/tuning/nvidia/thor-sm110/cuda13.2-cublas13.4/7e410b0dc0079811.recipe
+!/configs/tuning/nvidia/thor-sm110/cuda13.2-cublas13.4/831a9d207dd4fa7.recipe
+!/configs/tuning/nvidia/thor-sm110/cuda13.2-cublas13.4/897a56350229e6c.recipe
+!/configs/tuning/nvidia/thor-sm110/cuda13.2-cublas13.4/8b22e0d37b8174bc.recipe
+!/configs/tuning/nvidia/thor-sm110/cuda13.2-cublas13.4/967c353c0e6ca7b8.recipe
+!/configs/tuning/nvidia/thor-sm110/cuda13.2-cublas13.4/a143093ad5ed74b7.recipe
+!/configs/tuning/nvidia/thor-sm110/cuda13.2-cublas13.4/ab6a840d6479689c.recipe
+!/configs/tuning/nvidia/thor-sm110/cuda13.2-cublas13.4/b4ac32309b303df6.recipe
+!/configs/tuning/nvidia/thor-sm110/cuda13.2-cublas13.4/b5e0c1cdf227ce6d.recipe
+!/configs/tuning/nvidia/thor-sm110/cuda13.2-cublas13.4/b67680615e4f662a.recipe
+!/configs/tuning/nvidia/thor-sm110/cuda13.2-cublas13.4/d4354c1cedafaa30.recipe
+!/configs/tuning/nvidia/thor-sm110/cuda13.2-cublas13.4/eb6f97b4ba83eb5b.recipe
+!/configs/tuning/nvidia/thor-sm110/cuda13.2-cublas13.4/fa5feac24ff809d9.recipe
+!/configs/tuning/nvidia/thor-sm110/cuda13.2-cublas13.4/fa61f5bff06251a4.recipe
+!/configs/tuning/nvidia/thor-sm110/cuda13.2-cublas13.4/ff71ea78eeb87bb.recipe
 # Crates write autotune recipes beside their own configs; they are measured
 # per device and never belong in the tree.
 /crates/*/configs/tuning/**/*.recipe

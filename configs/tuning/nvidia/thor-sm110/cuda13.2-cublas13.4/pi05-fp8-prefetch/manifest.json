@@ -1,0 +1,142 @@
+{
+  "schema_version": 1,
+  "source_revision_provenance": "5f8f684f55b62afb460944ca4ff07548071a7415",
+  "compatibility": {
+    "gpu": "NVIDIA Thor",
+    "compute_capability": 110,
+    "sm_count": 20,
+    "l2_bytes": 33554432,
+    "cuda_toolkit": 13020,
+    "nvcc": "13.2.86",
+    "driver": "595.78",
+    "cuda_recipe_domain": 1302,
+    "driver_recipe_domain": 1302,
+    "cublaslt_version": 130401,
+    "gemm_build_id": "gemm-kb1-96f12edecc5ca2b97adb40b773a678f7",
+    "gemm_spec_version": 10,
+    "gemm_recipe_schema": 11,
+    "attention_build_id": "attention-kb1-3faa8c4b9b46a9bb93f6603b3e1f7bbd",
+    "attention_spec_version": 6,
+    "attention_recipe_schema": 7,
+    "nvcc_arch": "sm_110a",
+    "cutlass_arch": "sm_110a"
+  },
+  "workload": {
+    "views": 2,
+    "image_height": 224,
+    "image_width": 224,
+    "rgb": "NHWC uint8: (index*73+index/11+19)&255",
+    "token_count": 10,
+    "action_horizon": 10,
+    "action_dim": 32,
+    "flow_steps": 10,
+    "precision": "fp8_static",
+    "prefetch": "all defaults, no APXINF_PI05_L2PF/APXINF_L2PF overrides",
+    "boundary": "input RGB/token/noise update + graph replay + stream synchronize",
+    "warmup": 10,
+    "measurements_per_process": 50,
+    "independent_processes": 3
+  },
+  "model": {
+    "name": "pi05_libero_base",
+    "weight_sha256": "21b8711787c4a75861b02cff6aa81675a3a943d32b435a68262ac4461e476ba4",
+    "config_sha256": "4d59e79adda2b1467e00f4c76390d95bfe05e9f1eff5f4da08aa493d6fe08651",
+    "calibration_sha256": "a7d43c22847f421ea849af1a1c600f169d09fea1420a7d81fe4d12c1976c6f2d",
+    "calibration_data": {
+      "identity": "sha256:37ae015f783eec4c2124d25798f4344a39fe4456eb0836f43ea3f3d57fc1d3f3",
+      "kind": "representative",
+      "production": true,
+      "sample_count": 640
+    }
+  },
+  "dispatch_choices": [
+    "[apxinf-attention] sem=0 batch=1 q=522 kv=522 heads=8/1 d=256 | flash-attention-2-f16-e4m3-522 config=0 workspace=16704",
+    "[apxinf-attention] sem=0 batch=2 q=256 kv=256 heads=16/16 d=72 | flash-attention-2-packed-qkv config=0 workspace=32768",
+    "[apxinf-attention] sem=1 batch=1 q=10 kv=532 heads=8/1 d=256 | flash-attention-2-split-kv config=5 workspace=411520",
+    "[apxinf-gemm] sem=0 m=1 n=1024 k=1024 a=3 b=3 out=1 quant=1 alpha_unit=0 | cublasLt-native-fp8+custom-epilogue config=0 workspace=0",
+    "[apxinf-gemm] sem=0 m=1 n=3072 k=1024 a=3 b=3 out=1 quant=1 alpha_unit=0 | cublasLt-native-fp8+custom-epilogue config=4 workspace=0",
+    "[apxinf-gemm] sem=0 m=10 n=1024 k=2048 a=3 b=3 out=1 quant=1 alpha_unit=0 | cublasLt-native-fp8+custom-epilogue config=1 workspace=0",
+    "[apxinf-gemm] sem=0 m=10 n=1024 k=32 a=3 b=3 out=1 quant=1 alpha_unit=0 | cublasLt-native-fp8+custom-epilogue config=3 workspace=0",
+    "[apxinf-gemm] sem=0 m=10 n=1024 k=4096 a=3 b=3 out=1 quant=1 alpha_unit=0 | cublasLt-native-fp8+custom-epilogue config=1 workspace=0",
+    "[apxinf-gemm] sem=0 m=10 n=2560 k=1024 a=3 b=3 out=1 quant=1 alpha_unit=0 | cutlass-fp8 config=3 workspace=0",
+    "[apxinf-gemm] sem=0 m=10 n=32 k=1024 a=3 b=3 out=1 quant=1 alpha_unit=0 | cublasLt-native-fp8+custom-epilogue config=3 workspace=0",
+    "[apxinf-gemm] sem=0 m=10 n=8192 k=1024 a=3 b=3 out=1 quant=1 alpha_unit=0 | cublasLt-native-fp8+custom-epilogue config=7 workspace=0",
+    "[apxinf-gemm] sem=0 m=512 n=1152 k=1152 a=3 b=3 out=1 quant=1 alpha_unit=0 | cublasLt-native-fp8+custom-epilogue config=6 workspace=0",
+    "[apxinf-gemm] sem=0 m=512 n=1152 k=588 a=3 b=3 out=1 quant=1 alpha_unit=0 | cublasLt+custom-epilogue config=6 workspace=1956864",
+    "[apxinf-gemm] sem=0 m=512 n=2048 k=1152 a=3 b=3 out=1 quant=1 alpha_unit=0 | cublasLt-native-fp8+custom-epilogue config=0 workspace=0",
+    "[apxinf-gemm] sem=0 m=522 n=2048 k=2048 a=3 b=3 out=1 quant=1 alpha_unit=0 | cublasLt-native-fp8+custom-epilogue config=4 workspace=0",
+    "[apxinf-gemm] sem=0 m=522 n=2560 k=2048 a=3 b=3 out=1 quant=1 alpha_unit=0 | cublasLt-native-fp8+custom-epilogue config=0 workspace=0",
+    "[apxinf-gemm] sem=1 m=512 n=4304 k=1152 a=3 b=3 out=3 quant=1 alpha_unit=0 | cublasLt-native-fp8-gelu-bias config=0 workspace=4407300",
+    "[apxinf-gemm] sem=2 m=522 n=32768 k=2048 a=3 b=3 out=3 quant=1 alpha_unit=0 | cutlass-dual-geglu config=0 workspace=0",
+    "[apxinf-gemm] sem=3 m=512 n=3456 k=1152 a=3 b=3 out=1 quant=1 alpha_unit=0 | cublasLt-native-fp8-bias config=0 workspace=0",
+    "[apxinf-gemm] sem=4 m=512 n=1152 k=4304 a=3 b=3 out=1 quant=1 alpha_unit=0 | cublasLt-native-fp8-bias-residual config=5 workspace=0",
+    "[apxinf-gemm] sem=4 m=522 n=2048 k=16384 a=3 b=3 out=1 quant=1 alpha_unit=0 | cublasLt-native-fp8-bias-residual config=1 workspace=4096"
+  ],
+  "qualification": {
+    "status": "validated-current-main-default-cache",
+    "date": "2026-12-15",
+    "source_commit_provenance": "5f8f684f55b62afb460944ca4ff07548071a7415",
+    "benchmark_sha256": "760ec939c1d0c571152f9aacbb38bd6d24bb28f4b69fc7101eceb5995d1a5472",
+    "binary_sha256": "2bc2bdd6605ebd3fcd5f5367fc00334ba5a1733dc01c87dbe026d67e19a06f52",
+    "independent_processes": 3,
+    "warmup": 10,
+    "samples_per_process": 50,
+    "median_run_p50_ms": 31.125284999999998,
+    "all_outputs_match_frozen_reference": true,
+    "no_fallback_or_autotune": true,
+    "recipes_immutable": true,
+    "implicit_default_recipe_directory": true,
+    "clock_policy_unchanged": true,
+    "devfreq_policy": {
+      "gpu-gpc-0": {
+        "governor": "nvhost_podgov",
+        "min_freq": "1575000000",
+        "max_freq": "1575000000"
+      },
+      "8188050000.vic": {
+        "governor": "tegra_wmark",
+        "min_freq": "54000000",
+        "max_freq": "1107000000"
+      },
+      "gpu-nvd-0": {
+        "governor": "nvhost_podgov",
+        "min_freq": "1692000000",
+        "max_freq": "1692000000"
+      },
+      "bwmgr": {
+        "governor": "bpmp-bwmgr",
+        "min_freq": "4266000000",
+        "max_freq": "4266000000"
+      }
+    }
+  },
+  "sha256": {
+    "1035e4c316d5c4fb.recipe": "25a7193c0a6430226a09e4af782f4d61ca753e20e39548e6b3a60271deb19945",
+    "1483ac8c12ea277b.recipe": "bd07704608f33dc5977f4425031abd7c2873e4114eea7b54de72ddc7b7b89473",
+    "1dfef47ffcb0b83a.recipe": "8c028638ef8a908a893b1e9b038ce2ac1fe9edef67ab4e7b057f541b4b46df48",
+    "3f7c7b53ddfe617b.recipe": "a3b766296a41b40daac063818dc5945531497d873a19d4a5871565a5c49827ed",
+    "5bfa3b4962d908b5.recipe": "7c1da6c7650c162f9774b8735f09e8754f151f9f9b0d8539226b3b622299ff2d",
+    "677a05fe3be5fd5a.recipe": "dc36d8a4504c766572abd8be839ca384f84d8e7e03ce3034e3abd6fa2492ca76",
+    "7e410b0dc0079811.recipe": "5456e3499b6a00357ad55ac8f524d8fc9727f5fab3f0558fa454dd049e8c4c03",
+    "831a9d207dd4fa7.recipe": "5705efed10ca2636b79816bccea218e3711db7433c3c2fef288f33010a6d871b",
+    "897a56350229e6c.recipe": "ceaa7208b315215d4925c5edb8e8dad55268e5d09d0bd8cc257df083b8be1d95",
+    "8b22e0d37b8174bc.recipe": "9c86ec6b975fb2f3f5d71751e33baea24e720470ac382e928000724f6b3fe8c9",
+    "967c353c0e6ca7b8.recipe": "9c2f37b20deb261d53be5c1440b00cba6f08744f604b77b285337f5e613463cd",
+    "a143093ad5ed74b7.recipe": "455d5151a1ad91253231a208cfcc174dd3d3f9fc7e44e5da37824ab5b5fa104a",
+    "ab6a840d6479689c.recipe": "ce1b009976482f04e70f9128d04d4b23e6a2e77e854c7cf9669885bbc8b68457",
+    "b4ac32309b303df6.recipe": "ec60df20c3160098e7f5d895019d5f25d4fda0384cdee2a5039f9ee0efe07e40",
+    "b5e0c1cdf227ce6d.recipe": "8dfdb93eca52002ab188239d7fce0bca4134304b15419cb4ef10a7e693e28d77",
+    "b67680615e4f662a.recipe": "aa24c62a9359a577ec4e15b6f7f7b374fe1654f18c9aaf15184503f64ccf282d",
+    "d4354c1cedafaa30.recipe": "07c76cd1a763bf7fe9d8598f2ef0061361ed6e55178ac75559662415589882f8",
+    "eb6f97b4ba83eb5b.recipe": "1f18992bdc363453e60f9b24df8ef9c11ab2ee06a3dde6a7834ddbd41a60818f",
+    "fa5feac24ff809d9.recipe": "39d5b3f9c91ecd609825745df93ae67afa12530218c33a78ba2f0edb9dcbeaa6",
+    "fa61f5bff06251a4.recipe": "3ce1c37e1ebdbc390c5c70c729de795966949c53e6a043a357dd949157300577",
+    "ff71ea78eeb87bb.recipe": "c0564ea98552b7a3cc1292cdacbf0521acfda5fd35c55bf573ac1d47abd356e1",
+    "pi05-fp8-prefetch/calibration.json": "a7d43c22847f421ea849af1a1c600f169d09fea1420a7d81fe4d12c1976c6f2d",
+    "pi05-fp8-prefetch/noise.bf16": "b14bd9cb9d01de58af1e4382479fc113243fdf609d6011a87cf3a33be996b125",
+    "pi05-fp8-prefetch/tokens.u32le": "09f3b80ede8bc4fd37d7bfec0a06daa86b5c786ebc46b1f8f50c4a47a42fcee5"
+  },
+  "reference_action_sha256": "e2ca18511bc2b091f5b550ab91d3715c6bf8d8dc0348674e4a17ae6664b6bf42",
+  "reference_action_values": 320,
+  "rgb_sha256": "ccd815896b03b7243837358a2ec7e3af4f01e9dd2adc35be008b26c55a2b60e3"
+}

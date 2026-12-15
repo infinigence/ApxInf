@@ -40,18 +40,22 @@ overrides the default; an empty string disables disk persistence. Paths are
 relative to the process working directory unless explicitly absolute. Writes
 require a writable directory. Generated `.recipe` files are machine-local
 caches: `.gitignore` ignores `configs/tuning/**/*.recipe` on every vendor
-side. Committed exceptions are the AMD measured defaults (see below) and
-explicitly versioned benchmark releases, which are not shared runtime defaults.
+side. Committed exceptions are the AMD measured defaults (see below) and the
+explicitly listed, validated CUDA defaults described next.
 
-## Versioned model benchmark releases
+## Released CUDA defaults
 
-[PI0.5 FP8 with default weight prefetch on Thor SM110](releases/pi05-fp8-0df76aab-sm110-cuda13.2/README.md)
-publishes the exact recipes, calibration, fixed inputs, benchmark patch and
-paired measurements for PR #264 head `0df76aab` with CUDA 13.2/cuBLASLt 13.4.1.
-The measured median run P50 is 31.29 ms. These records use a separate, explicit
-recipe directory and are **not installed as shared runtime defaults**. Their
-Spec/build keys differ from merged main `5f8f684f`; consult the release's
-compatibility section before use.
+[PI0.5 FP8 with default weight prefetch on Thor SM110](nvidia/thor-sm110/cuda13.2-cublas13.4/pi05-fp8-prefetch/README.md)
+ships 21 measured exact-key records in the ordinary hardware/toolkit directory.
+With the documented GPU, libraries and build target, the existing loader uses
+them automatically. The release records a source revision for provenance only;
+it does not pin execution to that revision. Later unrelated commits continue
+to hit the recipes when the exact operator keys remain unchanged.
+
+All existing build/Spec/device/library/shape/policy invalidation and native
+restore validation remain unchanged. Other generated CUDA recipe files stay
+ignored by Git. The reproduction command builds the current checkout, uses
+fixed inputs and reports a failure if any operator falls back or tunes.
 
 ## AMD / HIP GEMM recipes
 
@@ -118,7 +122,7 @@ atomic rename; an interrupted tune can leave the temporary behind, which is
 why `*.recipe.*.tmp` is Git-ignored.
 
 On the CUDA side generated `.recipe` files stay ignored by Git, except for
-the explicitly scoped benchmark release above. Ordinary autotune caches
+the explicitly listed measured defaults above. Ordinary autotune caches
 remain local to one device/library/build compatibility domain. The AMD
 recipe ships as a measured runtime default: the versioned
 directory name, the `# measured-on` header check, and the per-tactic trial
