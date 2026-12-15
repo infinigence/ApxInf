@@ -56,7 +56,9 @@ pub mod video;
 pub mod vla;
 mod walloss;
 
-pub use asr_trait::{AsrContract, AsrRequest, AsrSpec, AsrStopReason, AsrTrait, AsrTranscription};
+pub use asr_trait::{
+    AsrContract, AsrRequest, AsrSpec, AsrStopReason, AsrTrait, AsrTranscription, PreparedAsr,
+};
 pub use auto::{AutoModel, LoadOptions, LoadedModel, ModelPrecision, SyntheticWeights};
 pub use builtin::register_builtin_models;
 pub use d3::{

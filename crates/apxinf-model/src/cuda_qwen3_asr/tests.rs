@@ -21,7 +21,7 @@ use super::model::encoder::{self, EncoderStages};
 use super::model::frontend::Frontend;
 use super::model::Qwen3AsrModel;
 use super::weights::{DTYPE, Weights};
-use crate::asr_trait::{AsrRequest, AsrTrait};
+use crate::asr_trait::{AsrRequest, AsrSpec, AsrTrait};
 
 fn env_dir(variable: &str) -> PathBuf {
     std::env::var(variable)
@@ -636,14 +636,12 @@ fn qwen3_asr_e2e_tokens_match_hf() {
         prompt_token_ids: &[],
         max_new_tokens: MAX_NEW_TOKENS,
     };
-    for samples in [0, HOP - 1] {
-        let short_request = AsrRequest {
-            waveform: &waveform[..samples],
-            ..request
-        };
-        let error = model.transcribe(&short_request).unwrap_err().to_string();
-        assert!(error.contains("needs at least 160"), "{error}");
-    }
+    let empty_request = AsrRequest {
+        waveform: &[],
+        ..request
+    };
+    let error = model.transcribe(&empty_request).unwrap_err().to_string();
+    assert!(error.contains("must not be empty"), "{error}");
     let result = model.transcribe(&request).unwrap();
 
     println!(
@@ -671,4 +669,144 @@ fn qwen3_asr_e2e_tokens_match_hf() {
         result.token_ids, hf_tail,
         "generated ids diverge from the HF reference after {matches} tokens"
     );
+}
+
+#[test]
+#[ignore]
+fn qwen3_asr_short_audio_padding_and_frontend_tail() {
+    let rt = runtime();
+    let waveform = load_waveform(&waveform_path()).unwrap();
+
+    // 160 samples -> min_length=8000 zero-padding -> 50 valid frames -> 7 audio tokens.
+    let mut padded_160 = vec![0.0f32; MIN_SAMPLES];
+    padded_160[..160].copy_from_slice(&waveform[..160]);
+    let host_160 = Tensor::from_f32(vec![MIN_SAMPLES], &padded_160).unwrap();
+    let dev_160 = apxinf_cuda_new::transfers::to_cuda(&host_160, rt.ctx.device_id()).unwrap();
+    let mel_160 = rt.frontend.run(&rt.ctx, &dev_160, valid_frames(160)).unwrap();
+    let mel_160_host = read_bf16(&rt.ctx, &mel_160).unwrap();
+    assert!(
+        mel_160_host[..50 * MEL_BINS].iter().all(|v| v.is_finite()),
+        "valid mel frames must be finite"
+    );
+    assert!(
+        mel_160_host[50 * MEL_BINS..].iter().all(|&v| v == 0.0),
+        "trailing padded mel frames after valid_frames=50 must be zero"
+    );
+
+    // 16000 samples (1s) -> valid_frames=100; last frame row 99 must be non-zero
+    // and rows 100..3000 must stay zero.
+    let host_1s = Tensor::from_f32(vec![16_000], &waveform[..16_000]).unwrap();
+    let dev_1s = apxinf_cuda_new::transfers::to_cuda(&host_1s, rt.ctx.device_id()).unwrap();
+    let mel_1s = rt.frontend.run(&rt.ctx, &dev_1s, valid_frames(16_000)).unwrap();
+    let mel_1s_host = read_bf16(&rt.ctx, &mel_1s).unwrap();
+    assert!(
+        mel_1s_host[99 * MEL_BINS..100 * MEL_BINS]
+            .iter()
+            .any(|&v| v != 0.0),
+        "last valid frame 99 should be populated"
+    );
+    assert!(
+        mel_1s_host[100 * MEL_BINS..].iter().all(|&v| v == 0.0),
+        "trailing padded mel frames after valid_frames=100 must be zero"
+    );
+
+    // Full short E2E calls for 160, 16000, 16100, and 16200 samples must succeed
+    // without shape mismatches across stage session transitions.
+    let model = Qwen3AsrModel::load(&checkpoint_dir(), 0, false).unwrap();
+    for len in [160usize, 8_000, 16_000, 16_100, 16_200, 16_000] {
+        let req = AsrRequest {
+            waveform: &waveform[..len],
+            language: Some("Chinese"),
+            task: None,
+            prompt_token_ids: &[],
+            max_new_tokens: 64,
+        };
+        let out = model.transcribe(&req).unwrap();
+        assert!(!out.token_ids.is_empty(), "empty output for len={len}");
+    }
+}
+
+#[test]
+#[ignore]
+fn qwen3_asr_prepare_replays_variable_inputs_and_validates_spec() {
+    let fixtures = fixtures_dir();
+    let ids_ref = Npy::load(&fixtures.join("generated_ids.npy")).unwrap();
+    let hf_tail: Vec<u32> = ids_ref.data.iter().map(|&v| v as u32).collect();
+    let waveform = load_waveform(&waveform_path()).unwrap();
+    let silence = vec![0.0f32; SAMPLES];
+
+    let model = Qwen3AsrModel::load(&checkpoint_dir(), 0, false).unwrap();
+
+    // Spec validation: mismatched prompt_tokens or invalid lengths fail loudly.
+    assert!(
+        model
+            .prepare(&AsrSpec {
+                audio_samples: SAMPLES,
+                prompt_tokens: 407,
+                max_new_tokens: MAX_NEW_TOKENS,
+            })
+            .is_err(),
+        "mismatched prompt_tokens must be rejected"
+    );
+
+    // Prepare full 30s profile, replay with speech and silence (variable values,
+    // fixed shape), verify speech == HF 48/48 and silence == eager transcribe.
+    let spec_30s = AsrSpec {
+        audio_samples: SAMPLES,
+        prompt_tokens: prompt_len(SAMPLES, "Chinese").unwrap(),
+        max_new_tokens: MAX_NEW_TOKENS,
+    };
+    let prepared_30s = model.prepare(&spec_30s).unwrap();
+    assert_eq!(prepared_30s.spec(), &spec_30s);
+
+    let speech_req = AsrRequest {
+        waveform: &waveform,
+        language: Some("Chinese"),
+        task: None,
+        prompt_token_ids: &[],
+        max_new_tokens: MAX_NEW_TOKENS,
+    };
+    let silence_req = AsrRequest {
+        waveform: &silence,
+        ..speech_req
+    };
+    let speech_out = prepared_30s.run(&speech_req).unwrap();
+    assert_eq!(speech_out.token_ids, hf_tail);
+
+    let silence_eager = model.transcribe(&silence_req).unwrap();
+    let silence_prepared = prepared_30s.run(&silence_req).unwrap();
+    assert_eq!(silence_prepared.token_ids, silence_eager.token_ids);
+    assert_ne!(speech_out.token_ids, silence_prepared.token_ids);
+
+    // Request shape / bound mismatches against the prepared profile must error.
+    let wrong_len_req = AsrRequest {
+        waveform: &waveform[..16_000],
+        ..speech_req
+    };
+    assert!(prepared_30s.run(&wrong_len_req).is_err());
+
+    let wrong_tokens_req = AsrRequest {
+        max_new_tokens: MAX_NEW_TOKENS + 1,
+        ..speech_req
+    };
+    assert!(prepared_30s.run(&wrong_tokens_req).is_err());
+
+    // Prepared 1s short-audio profile + verification that prepared survives dropping model.
+    let spec_1s = AsrSpec {
+        audio_samples: 16_000,
+        prompt_tokens: prompt_len(16_000, "Chinese").unwrap(),
+        max_new_tokens: 64,
+    };
+    let short_speech_req = AsrRequest {
+        waveform: &waveform[..16_000],
+        language: Some("Chinese"),
+        task: None,
+        prompt_token_ids: &[],
+        max_new_tokens: 64,
+    };
+    let short_eager = model.transcribe(&short_speech_req).unwrap();
+    let prepared_1s = model.prepare(&spec_1s).unwrap();
+    drop(model);
+    let short_prepared = prepared_1s.run(&short_speech_req).unwrap();
+    assert_eq!(short_prepared.token_ids, short_eager.token_ids);
 }

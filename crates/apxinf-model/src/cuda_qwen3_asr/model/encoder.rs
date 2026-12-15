@@ -10,11 +10,11 @@
 //! Every device-side intermediate of encode goes into [`EncodeWorkspace`]'s
 //! persistent buffers, reused across transcriptions: steady-state
 //! `cudaMalloc` counts drop to zero, and the bound addresses recur in the
-//! execution cache of the relaxed `ExecutionSession` on every transcription.
-//! The host-side valid-position packing logic is untouched; only the upload
-//! target changed to a persistent buffer.
+//! execution cache and captured CUDA Graphs. Chunk selection and sinusoidal
+//! positional embedding addition run entirely on the context stream via
+//! device row views and `ops::elementwise::add`, with zero CPU roundtrips.
 
-use apxinf_core::{DType, Error, Result, Shape, Tensor};
+use apxinf_core::{Error, Result, Shape, Tensor};
 use apxinf_cuda_new::ops::{
     self, AttentionArgs, Conv2dArgs, GemmArgs, GemmBiasArgs, NormArgs,
     PointwiseActivation, PointwiseArgs, PointwiseSemantic,
@@ -107,26 +107,6 @@ fn gelu_exact_into(ctx: &Context, input: &Tensor, out: &mut Tensor) -> Result<()
     Ok(())
 }
 
-fn read_bf16(ctx: &Context, tensor: &Tensor) -> Result<Vec<f32>> {
-    if tensor.dtype() != DType::BF16 {
-        return Err(Error::Other("encoder readback expects BF16".into()));
-    }
-    // Device-wide barrier: a legacy-default-stream memcpy has no ordering
-    // against the crate's non-blocking context stream (see tests.rs).
-    let _ = ctx;
-    apxinf_cuda_new::transfers::synchronize_device()
-        .map_err(|e| Error::Other(format!("readback sync: {e}")))?;
-    let mut bytes = vec![0u8; tensor.numel() * 2];
-    CudaBuffer::from_tensor(tensor)
-        .map_err(Error::Cuda)?
-        .copy_to_host(&mut bytes)
-        .map_err(|e| Error::Other(format!("readback: {e}")))?;
-    Ok(bytes
-        .chunks_exact(2)
-        .map(|c| half::bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
-        .collect())
-}
-
 /// Row-range view `[count, cols]` of a contiguous BF16 `[rows, cols]` tensor.
 fn view_rows(tensor: &Tensor, start: usize, count: usize, cols: usize) -> Result<Tensor> {
     let buffer = CudaBuffer::from_tensor(tensor).map_err(Error::Cuda)?;
@@ -160,9 +140,7 @@ fn add_into(ctx: &Context, a: &Tensor, b: &Tensor, out: &mut Tensor) -> Result<(
             b.shape().dims()
         )));
     }
-    copy_cuda_to_cuda(ctx, a, out).map_err(|e| Error::Other(format!("add copy: {e}")))?;
-    // add_into: accumulator += addend, in place.
-    ops::add_into(ctx, b, out).map_err(|e| Error::Other(format!("add: {e}")))?;
+    ops::elementwise::add(ctx, a, b, out).map_err(|e| Error::Other(format!("encoder add: {e}")))?;
     Ok(())
 }
 
@@ -446,34 +424,23 @@ pub fn encode(
         stages.conv_out = deep_clone(ctx, &ws.conv_out)?;
     }
 
-    // --- Host packing: select valid rows, add the sinusoidal embedding.
-    // (The host-side logic is unchanged: read back conv_out and pos_emb,
-    // assemble on the host.)
+    // --- Device packing: select valid rows per chunk and add sinusoidal
+    // positional embeddings in place into `ws.hidden[0]` on `ctx.stream()`
+    // (zero D2H/H2D roundtrips).
     let pos_emb = weights.get(ctx, "audio.pos_emb")?; // [13, 1024] BF16
-    let pos_host = read_bf16(ctx, &pos_emb)?;
-    let conv_host = read_bf16(ctx, &ws.conv_out)?; // [390, 1024] f32
-    let mut packed = Vec::with_capacity(n * ENC_DMODEL);
+    let mut dst_offset = 0usize;
     for (chunk, &len) in chunk_lens.iter().enumerate() {
-        for t in 0..len {
-            let src = (chunk * POST_CNN_TIME + t) * ENC_DMODEL;
-            let pos = t * ENC_DMODEL;
-            for c in 0..ENC_DMODEL {
-                packed.push(conv_host[src + c] + pos_host[pos + c]);
-            }
+        if len == 0 {
+            continue;
         }
+        let conv_slice = view_rows(&ws.conv_out, chunk * POST_CNN_TIME, len, ENC_DMODEL)?;
+        let pos_slice = view_rows(&pos_emb, 0, len, ENC_DMODEL)?;
+        let mut dst_slice = view_rows(&ws.hidden[0], dst_offset, len, ENC_DMODEL)?;
+        ops::elementwise::add(ctx, &conv_slice, &pos_slice, &mut dst_slice)
+            .map_err(|e| Error::Other(format!("encoder pack+pos add: {e}")))?;
+        dst_offset += len;
     }
-    // The upload target is now the persistent hidden[0] buffer (layer 0's
-    // input is the packed rows). The bytes are identical to the original
-    // upload_bf16's to_cuda copy; only the per-transcription device allocation
-    // is gone.
-    let bytes: Vec<u8> = packed
-        .iter()
-        .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
-        .collect();
-    CudaBuffer::from_tensor(&ws.hidden[0])
-        .map_err(Error::Cuda)?
-        .copy_from_host_on(&bytes, ctx.stream())
-        .map_err(|e| Error::Other(format!("packed upload: {e}")))?;
+    debug_assert_eq!(dst_offset, n);
     if let Some(stages) = stages.as_deref_mut() {
         stages.packed = deep_clone(ctx, &ws.hidden[0])?;
     }

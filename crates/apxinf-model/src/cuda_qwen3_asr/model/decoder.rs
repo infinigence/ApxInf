@@ -589,6 +589,64 @@ impl Decoder {
     /// recur in the execution cache; the caller drops and rebuilds the
     /// workspace when the signature T changes. The KV cache write path is
     /// unchanged.
+    /// Populate prefill host-owned input buffers (`ws.ids`, `ws.positions`)
+    /// before launching or replaying prefill kernels. Never call during CUDA
+    /// Graph capture.
+    pub(crate) fn prepare_prefill_inputs(
+        &self,
+        ctx: &Context,
+        ws: &mut PrefillWorkspace,
+        ids: &[i32],
+    ) -> Result<()> {
+        ws.set_ids(ctx, ids)?;
+        ws.set_positions(ctx, 0, ids.len())?;
+        Ok(())
+    }
+
+    /// Run device-only prefill kernels (embedding gather, audio splice, 28
+    /// layers, final norm, lm_head, argmax into `ws.index`), assuming `ws.ids`
+    /// and `ws.positions` were already populated by [`Self::prepare_prefill_inputs`].
+    /// Capturable in a CUDA Graph (no host synchronization, allocation, or H2D copy).
+    pub(crate) fn prefill_device(
+        &self,
+        ctx: &Context,
+        weights: &mut Weights,
+        caches: &mut KvCaches,
+        ws: &mut PrefillWorkspace,
+        audio_embeds: &Tensor,
+        audio_offset: usize,
+        n_audio: usize,
+    ) -> Result<()> {
+        let tokens = ws.tokens;
+        if audio_offset + n_audio > tokens {
+            return Err(Error::Other(format!(
+                "audio region [{audio_offset}, {audio_offset}+{n_audio}) overruns the prompt length {tokens}"
+            )));
+        }
+        if audio_embeds.shape().dims() != [n_audio, TXT_HIDDEN] {
+            return Err(Error::Other(format!(
+                "audio embeds shape {:?} does not match [{n_audio}, {TXT_HIDDEN}]",
+                audio_embeds.shape().dims()
+            )));
+        }
+        let table = weights.get(ctx, "text.embed.w")?;
+        ops::embedding_gather(ctx, &table, &ws.ids, &ws.hidden[0])
+            .map_err(|e| Error::Other("embedding_gather: ".to_owned() + &e.to_string()))?;
+        let dest = view_rows(&ws.hidden[0], audio_offset, n_audio, TXT_HIDDEN)?;
+        copy_cuda_to_cuda(ctx, audio_embeds, &dest)
+            .map_err(|e| Error::Other(format!("audio splice: {e}")))?;
+
+        self.layers_device(ctx, weights, caches, ws, 0, true, None)?;
+        self.logits_argmax_device(
+            ctx,
+            weights,
+            &ws.final_norm,
+            tokens - 1,
+            &mut ws.logits,
+            &ws.index,
+        )
+    }
+
     pub(crate) fn prefill(
         &self,
         ctx: &Context,
@@ -622,23 +680,9 @@ impl Decoder {
         }
         let ws = prefill_ws.as_mut().expect("allocated above");
 
-        self.embed_into(ctx, weights, ids, ws)?;
-        // Splice the projected audio embeddings over the placeholder rows.
-        let dest = view_rows(&ws.hidden[0], audio_offset, n_audio, TXT_HIDDEN)?;
-        copy_cuda_to_cuda(ctx, audio_embeds, &dest)
-            .map_err(|e| Error::Other(format!("audio splice: {e}")))?;
-
-        self.layers_staged(ctx, weights, caches, ws, 0, true, None)?;
-        // Last row -> logits -> argmax, all into persistent buffers (prefill
-        // computes logits for the last row's view only).
-        self.logits_argmax_into(
-            ctx,
-            weights,
-            &ws.final_norm,
-            tokens - 1,
-            &mut ws.logits,
-            &ws.index,
-        )
+        self.prepare_prefill_inputs(ctx, ws, ids)?;
+        self.prefill_device(ctx, weights, caches, ws, audio_embeds, audio_offset, n_audio)?;
+        id_to_host(ctx, &ws.index)
     }
 
     /// The embedding gather writes into the persistent `ws.hidden[0]`, and the
@@ -677,7 +721,7 @@ impl Decoder {
         ws: &mut PrefillWorkspace,
         kv_offset: usize,
         causal: bool,
-        mut stages: Option<&mut DecoderStages>,
+        stages: Option<&mut DecoderStages>,
     ) -> Result<()> {
         let tokens = ws.tokens;
         let kv_len = kv_offset + tokens;
@@ -687,6 +731,26 @@ impl Decoder {
             )));
         }
         ws.set_positions(ctx, kv_offset, tokens)?;
+        self.layers_device(ctx, weights, caches, ws, kv_offset, causal, stages)
+    }
+
+    pub(crate) fn layers_device(
+        &self,
+        ctx: &Context,
+        weights: &mut Weights,
+        caches: &mut KvCaches,
+        ws: &mut PrefillWorkspace,
+        kv_offset: usize,
+        causal: bool,
+        mut stages: Option<&mut DecoderStages>,
+    ) -> Result<()> {
+        let tokens = ws.tokens;
+        let kv_len = kv_offset + tokens;
+        if kv_len > KV_CAPACITY {
+            return Err(Error::Other(format!(
+                "kv cache overflow: {kv_len} rows exceed capacity {KV_CAPACITY}"
+            )));
+        }
         let mut cur = 0usize;
         for layer in 0..TXT_LAYERS {
             let p = format!("text.layers.{layer}");
@@ -867,9 +931,29 @@ impl Decoder {
         Ok(())
     }
 
+    /// Row `row` of `final_hidden` -> lm_head logits + greedy argmax on device,
+    /// without synchronizing or transferring `index` back to the host.
+    pub(crate) fn logits_argmax_device(
+        &self,
+        ctx: &Context,
+        weights: &mut Weights,
+        final_hidden: &Tensor,
+        row: usize,
+        logits: &mut Tensor,
+        index: &Tensor,
+    ) -> Result<()> {
+        let last = view_rows(final_hidden, row, 1, TXT_HIDDEN)?;
+        let lm_head = weights.get(ctx, "text.lm_head.w")?; // [2048, 151936]
+        gemm_into(ctx, &last, &lm_head, logits)
+            .map_err(|e| Error::Other(format!("lm_head gemm: {e}")))?;
+        ops::argmax(ctx, ArgmaxArgs::new(logits, index))
+            .map_err(|e| Error::Other(format!("argmax: {e}")))?;
+        Ok(())
+    }
+
     /// Row `row` of `final_hidden` -> lm_head logits + greedy argmax, both
-    /// written into caller-provided workspace buffers. Shared by the prefill
-    /// hot path and the parity tests.
+    /// written into caller-provided workspace buffers. Shared by the eager
+    /// prefill path and the parity tests.
     pub(crate) fn logits_argmax_into(
         &self,
         ctx: &Context,
@@ -879,12 +963,7 @@ impl Decoder {
         logits: &mut Tensor,
         index: &Tensor,
     ) -> Result<i32> {
-        let last = view_rows(final_hidden, row, 1, TXT_HIDDEN)?;
-        let lm_head = weights.get(ctx, "text.lm_head.w")?; // [2048, 151936]
-        gemm_into(ctx, &last, &lm_head, logits)
-            .map_err(|e| Error::Other(format!("lm_head gemm: {e}")))?;
-        ops::argmax(ctx, ArgmaxArgs::new(logits, index))
-            .map_err(|e| Error::Other(format!("argmax: {e}")))?;
+        self.logits_argmax_device(ctx, weights, final_hidden, row, logits, index)?;
         id_to_host(ctx, index)
     }
 }

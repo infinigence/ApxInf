@@ -173,19 +173,14 @@ impl DecodeGraph {
 }
 
 impl Decoder {
-    /// Greedy decode loop with the step captured as one CUDA Graph
-    /// (APXINF_QWEN3ASR_GRAPH=0 selects the eager [`Decoder::decode_eager`]
-    /// path instead). Prefill has already run into `state.caches`:
-    /// `first_token` is the token its argmax selected and `prompt_len` the
-    /// row the first step writes. Returns the generated ids (EOS included).
-    ///
-    /// The graph is captured once, on the first transcription that reaches
-    /// decode; every later transcription (any prompt length) replays it.
-    pub(crate) fn generate_graph(
+    /// Replay a pre-captured [`DecodeGraph`] from prefill's `first_token` and
+    /// `prompt_len` without touching [`Weights`] or capturing again. Shared
+    /// between [`Self::generate_graph`] and `Qwen3AsrPrepared::run`.
+    pub(crate) fn replay_graph(
         &self,
         ctx: &Context,
-        weights: &mut Weights,
-        state: &mut DecodeState,
+        graph: &DecodeGraph,
+        ws: &mut StepWorkspace,
         first_token: i32,
         prompt_len: usize,
         max_new_tokens: usize,
@@ -208,20 +203,10 @@ impl Decoder {
             return Ok(generated);
         }
 
-        // Split borrows: capture needs caches+ws+weights, replays need
-        // graph+ws.
-        let DecodeState { caches, ws, graph, .. } = state;
-        if graph.is_none() {
-            let captured =
-                DecodeGraph::capture(ctx, weights, caches, ws, first_token, prompt_len)?;
-            *graph = Some(captured);
-        }
-        let graph = graph.as_ref().expect("captured above");
-
-        // First decode step. For a freshly captured graph this replays the
+        // First decode step. When called right after capture this replays the
         // step the prepare traversal already ran — idempotent (same token,
-        // same cache row, same logits) — which keeps one code path for fresh
-        // captures and reused graphs.
+        // same cache row, same logits) — keeping one path across capture and
+        // prepared replay.
         let mut next = graph.step(ctx, ws, first_token, prompt_len)?;
         let mut position = prompt_len + 1;
         let timing = std::env::var("APXINF_QWEN3ASR_TIMING").is_ok();
@@ -252,6 +237,55 @@ impl Decoder {
                 );
             }
         }
+    }
+
+    /// Greedy decode loop with the step captured as one CUDA Graph
+    /// (APXINF_QWEN3ASR_GRAPH=0 selects the eager [`Decoder::decode_eager`]
+    /// path instead). Prefill has already run into `state.caches`:
+    /// `first_token` is the token its argmax selected and `prompt_len` the
+    /// row the first step writes. Returns the generated ids (EOS included).
+    ///
+    /// The graph is captured once, on the first transcription that reaches
+    /// decode; every later transcription (any prompt length) replays it.
+    pub(crate) fn generate_graph(
+        &self,
+        ctx: &Context,
+        weights: &mut Weights,
+        state: &mut DecodeState,
+        first_token: i32,
+        prompt_len: usize,
+        max_new_tokens: usize,
+        eos_tokens: &[u32],
+    ) -> Result<Vec<u32>> {
+        if prompt_len + 1 >= KV_CAPACITY {
+            return Err(Error::Other(format!(
+                "kv cache overflow: prompt {prompt_len} rows leave no decode room in capacity {KV_CAPACITY}"
+            )));
+        }
+        if eos_tokens.contains(&(first_token as u32)) || max_new_tokens <= 1 {
+            let mut generated = Vec::with_capacity(1);
+            generated.push(first_token as u32);
+            return Ok(generated);
+        }
+
+        // Split borrows: capture needs caches+ws+weights, replays need
+        // graph+ws.
+        let DecodeState { caches, ws, graph, .. } = state;
+        if graph.is_none() {
+            let captured =
+                DecodeGraph::capture(ctx, weights, caches, ws, first_token, prompt_len)?;
+            *graph = Some(captured);
+        }
+        let graph = graph.as_ref().expect("captured above");
+        self.replay_graph(
+            ctx,
+            graph,
+            ws,
+            first_token,
+            prompt_len,
+            max_new_tokens,
+            eos_tokens,
+        )
     }
 }
 

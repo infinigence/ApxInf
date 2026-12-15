@@ -277,5 +277,49 @@ class DecisionRunner:
     @property
     def model_path(self) -> str: ...
 
+class AsrRunner:
+    """A loaded ASR model handle exposing transcription and fixed-shape preparation."""
+
+    @staticmethod
+    def load(
+        model_path: str,
+        device: str = ...,
+        autotune: bool = ...,
+        tuning_dir: str | None = ...,
+    ) -> "AsrRunner": ...
+
+    def prepare(
+        self,
+        audio_samples: int,
+        prompt_tokens: int,
+        max_new_tokens: int = ...,
+    ) -> None: ...
+
+    def clear_prepared(self) -> None: ...
+
+    @property
+    def is_prepared(self) -> bool: ...
+
+    def transcribe(
+        self,
+        waveform: npt.NDArray[np.float32],
+        language: str,
+        task: str = ...,
+        max_new_tokens: int = ...,
+    ) -> dict: ...
+
+    @property
+    def sample_rate(self) -> int: ...
+    @property
+    def max_audio_samples(self) -> int: ...
+    @property
+    def max_decoder_positions(self) -> int: ...
+    @property
+    def languages(self) -> list[str]: ...
+    @property
+    def device(self) -> str: ...
+    @property
+    def model_path(self) -> str: ...
+
 # Exported by CUDA builds; shared fixed-profile geometry.
 QWEN_DRIVE_FIXED_SCENE_TOKENS: int

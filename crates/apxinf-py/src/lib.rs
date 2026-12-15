@@ -44,7 +44,7 @@ use apxinf_core::{DType, Device, RngKey, Shape, Tensor};
 use apxinf_model::tts_trait::{
     GptSovitsInputs, PreparedTts, TtsCacheConfig, TtsExtension, TtsRequest, TtsSampling, TtsSpec,
 };
-use apxinf_model::asr_trait::{AsrRequest, AsrStopReason};
+use apxinf_model::asr_trait::{AsrRequest, AsrSpec, AsrStopReason, PreparedAsr};
 use apxinf_model::{
     AutoModel, DecisionInput, DecisionOutput, DecisionSchema, ImageLayout, LoadOptions,
     LoadedModel, ModelPrecision, Observation, Pi05Config, SchemaDecisionAnswer, SyntheticWeights,
@@ -735,6 +735,7 @@ impl SpeechRunner {
 #[pyclass(unsendable)]
 pub struct AsrRunner {
     model: LoadedModel,
+    prepared: RefCell<Option<Box<dyn PreparedAsr>>>,
     device: Device,
     model_path: PathBuf,
 }
@@ -772,16 +773,50 @@ impl AsrRunner {
         })?;
         Ok(Self {
             model,
+            prepared: RefCell::new(None),
             device,
             model_path,
         })
     }
 
+    /// Capture fixed-shape CUDA graphs for `AsrSpec(audio_samples, prompt_tokens, max_new_tokens)`.
+    #[pyo3(signature = (audio_samples, prompt_tokens, max_new_tokens=512))]
+    fn prepare(
+        &self,
+        audio_samples: usize,
+        prompt_tokens: usize,
+        max_new_tokens: usize,
+    ) -> PyResult<()> {
+        let spec = AsrSpec {
+            audio_samples,
+            prompt_tokens,
+            max_new_tokens,
+        };
+        let prepared = self
+            .model
+            .asr()
+            .map_err(runtime_err)?
+            .prepare(&spec)
+            .map_err(runtime_err)?;
+        self.prepared.replace(Some(prepared));
+        Ok(())
+    }
+
+    /// Drop any active prepared ASR plan and revert `transcribe` to the eager path.
+    fn clear_prepared(&self) {
+        self.prepared.replace(None);
+    }
+
+    #[getter]
+    fn is_prepared(&self) -> bool {
+        self.prepared.borrow().is_some()
+    }
+
     /// Run one transcription request.
     ///
     /// * `waveform` — 1-D float32 numpy array, mono, already at the
-    ///   contract's sample rate (16 kHz). Shorter inputs are zero-padded to
-    ///   the 30 s window; longer inputs are rejected.
+    ///   contract's sample rate (16 kHz). Non-empty shorter inputs are padded;
+    ///   longer or empty inputs are rejected.
     /// * `language` — explicit language code (e.g. `"Chinese"`); required by
     ///   families without detection.
     /// * `task` — `"transcribe"` (default).
@@ -808,7 +843,6 @@ impl AsrRunner {
                 "apxinf_py.AsrRunner.transcribe: waveform must be a 1-D float32 contiguous array",
             )
         })?;
-        let asr = self.model.asr().map_err(runtime_err)?;
         let request = AsrRequest {
             waveform: wave,
             language: Some(language),
@@ -816,7 +850,13 @@ impl AsrRunner {
             prompt_token_ids: &[],
             max_new_tokens,
         };
-        let output = asr.transcribe(&request).map_err(runtime_err)?;
+        let output = if let Some(prepared) = self.prepared.borrow().as_ref() {
+            prepared.run(&request)
+        } else {
+            let asr = self.model.asr().map_err(runtime_err)?;
+            asr.transcribe(&request)
+        }
+        .map_err(runtime_err)?;
         let reason = match output.stopped_reason {
             AsrStopReason::Eos => "eos",
             AsrStopReason::MaxTokens => "max_tokens",
