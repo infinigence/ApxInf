@@ -99,7 +99,7 @@ constexpr int kPairColumns = 256;
 #define APXINF_DUAL_GEGLU_STAGE_COUNT 0
 #endif
 #ifndef APXINF_DUAL_GEGLU_WIDE_STAGE_COUNT
-#define APXINF_DUAL_GEGLU_WIDE_STAGE_COUNT 3
+#define APXINF_DUAL_GEGLU_WIDE_STAGE_COUNT 4
 #endif
 #ifndef APXINF_DUAL_GEGLU_EPI_M
 #define APXINF_DUAL_GEGLU_EPI_M 64
@@ -878,7 +878,10 @@ int production_dual_geglu(
     return -6;
   }
 
-  using Gemm = WidePairGemm<Shape<_128, _512, _128>, Shape<_2, _2, _1>>;
+  // One 2SM pair per cluster: Thor's GPCs fit only four 4-CTA clusters (16 of
+  // 20 SMs), while ten 2-CTA clusters occupy every SM. The fourth stage keeps
+  // the L2-bound B stream deeper in flight (about 160 KiB of shared memory).
+  using Gemm = WidePairGemm<Shape<_128, _512, _128>, Shape<_2, _1, _1>>;
   using Device = typename Gemm::Device;
   using Kernel = typename Gemm::Kernel;
   using StrideA = typename Kernel::StrideA;

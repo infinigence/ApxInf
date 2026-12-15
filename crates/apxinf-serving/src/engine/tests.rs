@@ -4,6 +4,30 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static FIXTURE_ID: AtomicUsize = AtomicUsize::new(0);
 
+#[test]
+fn image_device_failures_are_server_errors_while_invalid_input_stays_bad_request() {
+    use axum::{http::StatusCode, response::IntoResponse};
+    for error in [
+        apxinf_core::Error::Cuda("injected device failure".into()),
+        apxinf_core::Error::Io(std::io::Error::other("injected I/O failure")),
+        apxinf_core::Error::UnsupportedOp("image kernel"),
+    ] {
+        let error = image_preparation_error(error);
+        assert_eq!(error.error_type, "server_error");
+        assert!(error.param.is_none());
+        assert_eq!(
+            error.into_response().status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+    let error = image_preparation_error(apxinf_core::Error::Other(
+        "image exceeds prompt limit".into(),
+    ));
+    assert_eq!(error.error_type, "invalid_request_error");
+    assert_eq!(error.param.as_deref(), Some("messages"));
+    assert_eq!(error.into_response().status(), StatusCode::BAD_REQUEST);
+}
+
 /// A real, tiny CPU Llama checkpoint. Zero projections make greedy output
 /// deterministic, so these checks exercise loading/generation/detokenization
 /// without downloading weights or replacing the native model with a mock.
