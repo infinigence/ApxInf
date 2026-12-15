@@ -178,6 +178,32 @@ boundary — the buffer of half-denoised chunks must not survive into the next
 episode — and expect zero-delta chunks for the first `num_buffer_slots - 1`
 inferences while the buffer fills.
 
+### RLinf approximate RTC (pi05)
+
+An ordinary (non-streaming) pi05 policy accepts optional RLinf-style
+approximate RTC guidance through `rtc=`:
+
+```python
+result = policy.infer(
+    obs,
+    rtc={
+        "prev_remaining": previous["normalized_actions"][delay_steps:],  # [rows, 32]
+        "delay_steps": 3,
+        "guidance_clip": 5.0,  # default
+    },
+)
+```
+
+`prev_remaining` is the previous chunk's unexecuted suffix in the model's
+normalized action space (at most `action_horizon` rows) and is required;
+`delay_steps` is the number of leading rows constrained hard, and
+`guidance_clip` caps the per-step guidance scale. The guidance update runs
+inside the flow loop with no backward pass. The policy does not drive the async
+replanning schedule: the caller decides when to request a chunk and what delay
+to pass (see `scripts/eval_libero.py --rtc-mode emulated|async` for the RLinf
+min-exec-horizon/delay-buffer loop, and [PI0.5 on AMD](../../doc/hip-pi05.md)
+for commands and measurements). Streaming (FlashVLA) checkpoints reject `rtc=`.
+
 ### Cosmos Policy direct mode
 
 `AutoPolicy` recognizes prepared `cosmos-policy` assets. The supported BF16
