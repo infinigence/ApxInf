@@ -12,9 +12,14 @@ struct Conv1dSpec {
     bool transpose, with_bias;
 };
 
+struct MpsStatus;
+std::shared_ptr<MpsStatus> make_mps_status();
+void check_mps(const std::shared_ptr<MpsStatus> &status, bool drain);
+
 struct MpsPlan {
     virtual ~MpsPlan() = default;
-    virtual void encode(void *command, const void *input, const void *weight,
+    virtual void encode(std::shared_ptr<MpsStatus> status, void *command,
+                        const void *input, const void *weight,
                         const void *bias, const void *output) const = 0;
 };
 

@@ -27,6 +27,12 @@ pub struct DitWeights {
     stream: Stream,
     shards: Vec<PathBuf>,
     quantizer: RowInt8,
+    modulation: Option<(Vec<f32>, Modulation)>,
+}
+
+pub(super) struct Layer {
+    pub weights: DitProjections,
+    pub norms: NormWeights,
 }
 
 pub struct DitProjections {
@@ -57,29 +63,6 @@ pub struct Modulation {
 }
 
 impl DitWeights {
-    pub(super) fn norms(&self, block: usize) -> Result<NormWeights> {
-        let prefix = format!("blocks.{block}.");
-        let mut weights = load_safetensors(&self.stream, &self.shards, |name| {
-            name.starts_with(&prefix) && name.contains("norm")
-        })?;
-        let mut get = |suffix: &str, channels: usize| -> Result<Array> {
-            let name = format!("{prefix}{suffix}.weight");
-            let tensor = weights
-                .remove(&name)
-                .ok_or_else(|| Error::Other(format!("missing {name}")))?;
-            if tensor.shape() != [channels] || tensor.dtype() != MlxDType::BF16 {
-                return Err(Error::Other(format!("invalid BF16 vector {name}")));
-            }
-            Ok(tensor)
-        };
-        Ok(NormWeights {
-            attention: get("norm1", HIDDEN)?,
-            mlp: get("norm2", HIDDEN)?,
-            query: get("attn.q_norm", 128)?,
-            key: get("attn.k_norm", 128)?,
-        })
-    }
-
     pub(super) fn patch_weights(&self) -> Result<PatchWeights> {
         let key = "final_layer.norm.weight";
         let mut tensors = load_safetensors(&self.stream, &self.shards, |name| name == key)?;
@@ -164,7 +147,19 @@ impl DitWeights {
         Ok(embedding)
     }
 
-    pub fn modulation(&self, schedule: &DenoisingSchedule) -> Result<Modulation> {
+    pub(super) fn modulation(&mut self, schedule: &DenoisingSchedule) -> Result<&Modulation> {
+        if !self
+            .modulation
+            .as_ref()
+            .is_some_and(|(times, _)| times == schedule.times())
+        {
+            let table = self.build_modulation(schedule)?;
+            self.modulation = Some((schedule.times().to_vec(), table));
+        }
+        Ok(&self.modulation.as_ref().unwrap().1)
+    }
+
+    fn build_modulation(&self, schedule: &DenoisingSchedule) -> Result<Modulation> {
         let time = self.timestep_embedding(schedule)?;
         let rows = time.shape()[0];
         let project = |prefix: &str, columns: usize| -> Result<Array> {
@@ -203,35 +198,48 @@ impl DitWeights {
             stream: stream.clone(),
             shards: safetensors_files(&directory).map_err(Error::Other)?,
             quantizer: RowInt8::new(stream)?,
+            modulation: None,
         })
     }
 
-    pub fn prepare_block(&self, block: usize) -> Result<DitProjections> {
+    pub(super) fn prepare_block(&self, block: usize) -> Result<Layer> {
         if block >= BLOCKS {
             return Err(Error::Contract("MiniMax-H3 DiT block out of range"));
         }
-        let keys = ["attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"]
-            .map(|name| format!("blocks.{block}.{name}.weight"));
+        let prefix = format!("blocks.{block}.");
         let mut tensors = load_safetensors(&self.stream, &self.shards, |name| {
-            keys.iter().any(|key| key == name)
+            name.strip_prefix(&prefix).is_some_and(|suffix| {
+                suffix.ends_with(".weight") && !suffix.starts_with("adaln_proj.")
+            })
         })?;
-        let mut pack = |name: &str, shape: [usize; 2]| -> Result<PackedInt8Rows> {
+        let mut take = |suffix: &str, shape: &[usize]| -> Result<Array> {
+            let name = format!("{prefix}{suffix}.weight");
             let tensor = tensors
-                .remove(name)
+                .remove(&name)
                 .ok_or_else(|| Error::Other(format!("missing MiniMax-H3 weight {name}")))?;
             if tensor.dtype() != MlxDType::BF16 || tensor.shape() != shape {
                 return Err(Error::Other(format!("expected BF16 {shape:?} for {name}")));
             }
-            let packed = self.quantizer.pack(&tensor)?;
+            Ok(tensor)
+        };
+        let norms = NormWeights {
+            attention: take("norm1", &[HIDDEN])?,
+            mlp: take("norm2", &[HIDDEN])?,
+            query: take("attn.q_norm", &[128])?,
+            key: take("attn.k_norm", &[128])?,
+        };
+        let mut pack = |suffix: &str, shape: [usize; 2]| -> Result<PackedInt8Rows> {
+            let packed = self.quantizer.pack(&take(suffix, &shape)?)?;
             self.stream
                 .eval(&[packed.words().clone(), packed.scales().clone()])?;
             Ok(packed)
         };
-        Ok(DitProjections {
-            qkv: pack(&keys[0], [3 * INNER, HIDDEN])?,
-            attention_out: pack(&keys[1], [HIDDEN, INNER])?,
-            gate_up: pack(&keys[2], [2 * FFN, HIDDEN])?,
-            down: pack(&keys[3], [HIDDEN, FFN])?,
-        })
+        let weights = DitProjections {
+            qkv: pack("attn.qkv_proj", [3 * INNER, HIDDEN])?,
+            attention_out: pack("attn.out_proj", [HIDDEN, INNER])?,
+            gate_up: pack("mlp.fc1", [2 * FFN, HIDDEN])?,
+            down: pack("mlp.fc2", [HIDDEN, FFN])?,
+        };
+        Ok(Layer { weights, norms })
     }
 }

@@ -336,6 +336,10 @@ impl DenoisingSchedule {
         self.rows.len()
     }
 
+    pub(super) fn times(&self) -> &[f32] {
+        &self.times
+    }
+
     pub fn delta(&self, step: usize) -> Result<[f32; 2]> {
         if step >= self.steps() {
             return Err(Error::Contract("denoising step out of range"));

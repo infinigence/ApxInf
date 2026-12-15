@@ -1,18 +1,11 @@
 use super::model::BlockOps;
 use super::schedule::{DenoisingSchedule, EulerSampler, JointLayout, Latents};
-use super::weights::{
-    DitProjections, DitWeights, Modulation, NormWeights, PatchWeights, BLOCKS, HIDDEN,
-};
+use super::weights::{DitWeights, Layer, Modulation, PatchWeights, BLOCKS, HIDDEN};
 use crate::VideoRequest;
 use apxinf_core::{Error, Result};
 use apxinf_mlx::fusions::OrderedProjection;
 use apxinf_mlx::{Array, Compiled, MlxDType, Stream};
 use std::rc::Rc;
-
-struct Layer {
-    weights: DitProjections,
-    norms: NormWeights,
-}
 
 struct Step {
     indices: Array,
@@ -20,11 +13,11 @@ struct Step {
     audio: Array,
 }
 
-pub struct JointDenoiser {
+pub(super) struct JointDenoiser<'weights> {
     stream: Stream,
     layout: JointLayout,
     layers: Vec<Layer>,
-    modulation: Modulation,
+    modulation: &'weights Modulation,
     patches: PatchWeights,
     projection: OrderedProjection,
     ops: Rc<BlockOps>,
@@ -38,10 +31,10 @@ pub struct JointDenoiser {
     position: usize,
 }
 
-impl JointDenoiser {
+impl<'weights> JointDenoiser<'weights> {
     pub fn prepare(
         stream: &Stream,
-        weights: &DitWeights,
+        weights: &'weights mut DitWeights,
         request: &VideoRequest<'_>,
         text: &Array,
         tags: &[u8],
@@ -79,14 +72,10 @@ impl JointDenoiser {
                 audio: repeat(audio, layout.audio_rows())?,
             });
         }
+        let layers = (0..BLOCKS)
+            .map(|index| weights.prepare_block(index))
+            .collect::<Result<_>>()?;
         let modulation = weights.modulation(&schedule)?;
-        let mut layers = Vec::with_capacity(BLOCKS);
-        for index in 0..BLOCKS {
-            layers.push(Layer {
-                weights: weights.prepare_block(index)?,
-                norms: weights.norms(index)?,
-            });
-        }
         let ops = Rc::new(BlockOps::new(stream)?);
         let traced = ops.clone();
         let block = Compiled::new(stream, 1, move |inputs| Ok(vec![traced.forward(inputs)?]))?;
@@ -109,7 +98,7 @@ impl JointDenoiser {
         })
     }
 
-    pub fn predict(&mut self) -> Result<(Array, Latents)> {
+    fn predict(&mut self) -> Result<Latents> {
         let step = self
             .steps
             .get(self.position)
@@ -165,26 +154,20 @@ impl JointDenoiser {
         };
         let audio_start = self.layout.text_rows + self.layout.anchor_rows();
         let video_start = audio_start + self.layout.audio_rows();
-        let velocity = Latents {
+        Ok(Latents {
             video: head(video_start, &step.video, &self.patches.video_out)?,
             audio: head(audio_start, &step.audio, &self.patches.audio_out)?,
-        };
-        Ok((hidden, velocity))
-    }
-
-    pub fn advance(&mut self, velocity: &Latents) -> Result<()> {
-        let next = self.sampler.step(self.position, &self.sample, velocity)?;
-        self.stream
-            .eval(&[next.video.clone(), next.audio.clone()])?;
-        self.sample = next;
-        self.position += 1;
-        Ok(())
+        })
     }
 
     pub fn finish(mut self) -> Result<Latents> {
         while self.position < self.steps.len() {
-            let (_, velocity) = self.predict()?;
-            self.advance(&velocity)?;
+            let velocity = self.predict()?;
+            let next = self.sampler.step(self.position, &self.sample, &velocity)?;
+            self.stream
+                .eval(&[next.video.clone(), next.audio.clone()])?;
+            self.sample = next;
+            self.position += 1;
         }
         let latents = self.layout.unpack(&self.sample)?;
         self.stream

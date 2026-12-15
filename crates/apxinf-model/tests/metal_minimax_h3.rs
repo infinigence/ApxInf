@@ -1,6 +1,79 @@
 use apxinf_core::Error;
 use apxinf_model::{AutoModel, VideoRequest};
 
+#[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+#[test]
+#[ignore = "requires M5 Ultra, the FL2VA checkpoint and reference cases"]
+fn repeated_requests_match_reference_media() -> Result<(), Box<dyn std::error::Error>> {
+    use apxinf_core::Device;
+    use apxinf_model::LoadOptions;
+    use sha2::{Digest, Sha256};
+    use std::{env, fs, path::PathBuf};
+
+    #[derive(serde::Deserialize)]
+    struct Case {
+        prompt: String,
+        width: usize,
+        height: usize,
+        frames: usize,
+        first_rgb: Option<PathBuf>,
+        rgb_sha256: String,
+        pcm_sha256: String,
+    }
+
+    let model = env::var("APXINF_MINIMAX_H3_MODEL")?;
+    let fixtures = PathBuf::from(env::var("APXINF_MINIMAX_H3_FIXTURES")?);
+    let cases: Vec<Case> = serde_json::from_slice(&fs::read(fixtures.join("cases.json"))?)?;
+    assert!(cases.len() >= 2, "supply at least two reference requests");
+    let mut runtime = AutoModel::load_model(Device::Metal(0), model, &LoadOptions::default())?;
+    let mut retained = None;
+    for case in cases {
+        let request = VideoRequest {
+            prompt: &case.prompt,
+            width: case.width,
+            height: case.height,
+            frames: case.frames,
+            steps: 20,
+            seed: 42,
+        };
+        let output = if let Some(path) = case.first_rgb {
+            let first = fs::read(fixtures.join(path))?;
+            runtime.generate_conditioned_video(&request.with_first_frame(&first)?)?
+        } else {
+            runtime.generate_video(&request)?
+        };
+        assert_eq!(
+            (output.width, output.height, output.frames),
+            (case.width, case.height, case.frames)
+        );
+        assert_eq!(
+            (
+                output.frame_rate,
+                output.audio_sample_rate,
+                output.audio_channels
+            ),
+            (24, 32000, 2)
+        );
+        let verify = move |video: &apxinf_model::GeneratedVideo| {
+            let pcm: Vec<_> = video
+                .audio
+                .iter()
+                .flat_map(|sample| sample.to_le_bytes())
+                .collect();
+            assert_eq!(format!("{:x}", Sha256::digest(&video.rgb)), case.rgb_sha256);
+            assert_eq!(format!("{:x}", Sha256::digest(&pcm)), case.pcm_sha256);
+        };
+        verify(&output);
+        if retained.is_none() {
+            retained = Some((output, verify));
+        }
+    }
+    if let Some((first, verify)) = retained {
+        verify(&first);
+    }
+    Ok(())
+}
+
 #[test]
 fn frame_conditioning_checks_sizes_before_loading_weights() {
     let request = VideoRequest {

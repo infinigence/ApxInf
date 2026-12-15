@@ -1,7 +1,12 @@
-use super::{
-    AnchorEncoder, AudioDecoder, DitWeights, JointDenoiser, JointLayout, LanguageEncoder,
-    TokenRefiner, VideoDecoder, VisionEncoder,
-};
+use super::anchor::AnchorEncoder;
+use super::audio::AudioDecoder;
+use super::denoise::JointDenoiser;
+use super::language::{LanguageEncoder, VisionFeatures};
+use super::refiner::TokenRefiner;
+use super::schedule::JointLayout;
+use super::video::VideoDecoder;
+use super::vision::VisionEncoder;
+use super::weights::DitWeights;
 use crate::{
     FrameConditionedVideo, GeneratedVideo, LoadOptions, LoadedModel, ModelPrecision, VideoRequest,
     VideoRuntime,
@@ -113,7 +118,7 @@ impl Runtime {
     fn condition(
         &self,
         frames: Option<&FrameConditionedVideo<'_>>,
-    ) -> Result<(Vec<Array>, Vec<super::VisionFeatures>)> {
+    ) -> Result<(Vec<Array>, Vec<VisionFeatures>)> {
         let Some(request) = frames else {
             return Ok((Vec::new(), Vec::new()));
         };
@@ -129,7 +134,7 @@ impl Runtime {
     }
 
     fn run(
-        &self,
+        &mut self,
         request: &VideoRequest<'_>,
         frames: Option<&FrameConditionedVideo<'_>>,
     ) -> Result<GeneratedVideo> {
@@ -156,7 +161,7 @@ impl Runtime {
             refined.eval()?;
             JointDenoiser::prepare(
                 &self.stream,
-                &self.transformer,
+                &mut self.transformer,
                 request,
                 &refined,
                 &features.tags,

@@ -97,10 +97,6 @@ impl RowInt8 {
         Ok(PackedInt8Rows { words, scales })
     }
 
-    pub fn matmul_nt(&self, input: &PackedInt8Rows, weight: &PackedInt8Rows) -> Result<Array> {
-        self.project(input, weight, 1, MlxDType::BF16)
-    }
-
     pub fn linear(
         &self,
         values: &Array,
@@ -218,7 +214,9 @@ mod tests {
         let packed = quantizer.pack(&data.cast(MlxDType::BF16)?)?;
         assert_eq!(packed.words().to_bytes()?, [129, 254, 2, 127, 0, 0, 0, 0]);
         assert_eq!(packed.scales().to_f32_vec()?, [1., 1. / 127.]);
-        assert!(quantizer.matmul_nt(&packed, &packed).is_err());
+        assert!(quantizer
+            .linear(&data, &packed, 128, MlxDType::BF16)
+            .is_err());
         assert!(quantizer
             .pack(&Array::zeros(&stream, &[1, 3], MlxDType::BF16)?)
             .is_err());
@@ -241,7 +239,7 @@ mod tests {
         let packed_weight = quantizer.pack(&weight)?;
         for offset in [0, 19] {
             let input = matrix(offset)?;
-            let projection = quantizer.matmul_nt(&quantizer.pack(&input)?, &packed_weight)?;
+            let projection = quantizer.linear(&input, &packed_weight, 128, MlxDType::BF16)?;
             let expected = input
                 .cast(MlxDType::F32)?
                 .matmul(&weight.transpose(&[1, 0])?.cast(MlxDType::F32)?)?

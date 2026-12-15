@@ -35,7 +35,7 @@ pub mod metal_qwen3;
 #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
 pub mod metal_qwen_image;
 #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
-pub mod metal_minimax_h3;
+mod metal_minimax_h3;
 #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
 pub mod metal_qwen3_tts;
 #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]

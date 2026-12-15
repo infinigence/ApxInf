@@ -2,8 +2,39 @@
 #import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
 #include <stdexcept>
 #include <cmath>
+#include <mutex>
+#include <string>
 
 namespace apxinf {
+struct MpsStatus {
+    dispatch_group_t pending = dispatch_group_create();
+    std::mutex mutex;
+    NSError *failure = nil;
+
+    void record(NSError *error) {
+        if (!error) return;
+        std::lock_guard lock(mutex);
+        if (!failure) failure = error;
+    }
+};
+
+std::shared_ptr<MpsStatus> make_mps_status() {
+    return std::make_shared<MpsStatus>();
+}
+
+void check_mps(const std::shared_ptr<MpsStatus> &status, bool drain) {
+    if (!status) return;
+    if (drain) dispatch_group_wait(status->pending, DISPATCH_TIME_FOREVER);
+    std::lock_guard lock(status->mutex);
+    if (status->failure) {
+        @autoreleasepool {
+            auto message = status->failure.localizedDescription.UTF8String;
+            throw std::runtime_error(std::string("MPSGraph execution failed: ") +
+                                     (message ?: "unknown Metal error"));
+        }
+    }
+}
+
 namespace {
 MPSShape *shape(const Volume &dims) {
     return @[@(dims[0]), @(dims[1]), @(dims[2]), @(dims[3]), @(dims[4])];
@@ -109,7 +140,8 @@ public:
         if (!result) throw std::runtime_error("failed to construct Metal Conv3D");
     }
 
-    void encode(void *command, const void *input, const void *weights,
+    void encode(std::shared_ptr<MpsStatus> status, void *command,
+                const void *input, const void *weights,
                 const void *offset, const void *output) const override {
         @autoreleasepool {
             @try {
@@ -118,8 +150,10 @@ public:
                 if (!boundary) throw std::runtime_error("MPSGraph cannot allocate a GPU event");
                 [producer encodeSignalEvent:boundary value:1];
                 [producer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-                    if (completed.status == MTLCommandBufferStatusError && boundary.signaledValue < 1)
-                        boundary.signaledValue = 1;
+                    if (completed.status == MTLCommandBufferStatusError) {
+                        status->record(completed.error);
+                        if (boundary.signaledValue < 1) boundary.signaledValue = 1;
+                    }
                 }];
                 NSMutableDictionary *storage = [NSThread currentThread].threadDictionary;
                 NSString *key = @"apxinf.mlx.mpsGraphQueue";
@@ -138,15 +172,28 @@ public:
                 if (bias) feeds[bias] = binding(offset, bias_shape, dtype);
                 NSDictionary *results = @{result:binding(output, output_shape, dtype)};
                 NSArray *bindings = @[graph, feeds, results, buffer, boundary];
+                auto descriptor = [[MPSGraphExecutionDescriptor alloc] init];
+                descriptor.completionHandler = ^(MPSGraphTensorDataDictionary *, NSError *error) {
+                    status->record(error);
+                };
                 [graph encodeToCommandBuffer:buffer feeds:feeds targetOperations:nil
-                           resultsDictionary:results executionDescriptor:nil];
+                           resultsDictionary:results executionDescriptor:descriptor];
                 id<MTLCommandBuffer> tail = buffer.rootCommandBuffer;
                 [tail encodeSignalEvent:boundary value:2];
+                dispatch_group_enter(status->pending);
                 [tail addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-                    if (completed.status == MTLCommandBufferStatusError && boundary.signaledValue < 2)
-                        boundary.signaledValue = 2;
+                    if (completed.status == MTLCommandBufferStatusError) {
+                        status->record(completed.error);
+                        if (boundary.signaledValue < 2) boundary.signaledValue = 2;
+                    }
+                    dispatch_group_leave(status->pending);
                 }];
-                [tail commit];
+                @try {
+                    [tail commit];
+                } @catch (NSException *exception) {
+                    dispatch_group_leave(status->pending);
+                    @throw;
+                }
                 [producer encodeWaitForEvent:boundary value:2];
                 [producer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
                     (void)bindings.count;

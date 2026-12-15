@@ -34,6 +34,20 @@ fn volume_producer_consumer_rebinds_without_overwriting_retained_output() -> Res
 }
 
 #[test]
+fn async_graph_download_and_stream_drain_agree() -> Result<()> {
+    let stream = Stream::metal(0)?;
+    let input = Array::from_f32(&stream, &[2, 2], &[1., 2., 3., 4.])?;
+    let weight = Array::from_f32(&stream, &[1, 2], &[2., -1.])?;
+    let output = input.mps_linear_f32(&weight, None)?;
+    stream.async_eval(std::slice::from_ref(&output))?;
+    let expected = [0.0_f32, 2.0].map(f32::to_ne_bytes).concat();
+    assert_eq!(output.to_bytes_ready()?, expected);
+    stream.synchronize()?;
+    assert_eq!(output.to_bytes()?, expected);
+    Ok(())
+}
+
+#[test]
 fn volume_rejects_invalid_shapes_and_dtypes() -> Result<()> {
     let stream = Stream::metal(0)?;
     let matrix = Array::zeros(&stream, &[1, 1, 2, 2, 1], MlxDType::F32)?;

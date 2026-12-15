@@ -79,7 +79,28 @@ attention: every attention operation sees the full joint sequence. The
 50 blocks run at each of the 20 steps. Compilation covers repeated blocks,
 not a captured whole-request graph.
 
-The runtime releases denoising weights before decoding. The FP32 audio
+The runtime reads the projections and normalization weights together for each
+block. It retains only the most recent timestep modulation table across requests.
+Changing between text and frame conditioning changes the time grid and rebuilds
+the table. Packed block weights are released before decoding to bound memory.
+The FP32 audio
 decoder folds the stereo channels into the batch. The video decoder blends
 spatial tiles and five overlapping frames between temporal chunks. File
 encoding is outside the model.
+
+## Replay reference cases
+
+On M5 Ultra with the MLX SDK configured, set `APXINF_MINIMAX_H3_MODEL` to
+the checkpoint directory and `APXINF_MINIMAX_H3_FIXTURES` to a local directory
+with `cases.json`. Supply a JSON array of at least two independent reference
+cases. Each specifies `prompt`, `width`, `height`, `frames` (an exact supported
+count), `rgb_sha256` (all RGB24 frames in order) and `pcm_sha256` (interleaved
+little-endian float32 samples). Optional `first_rgb` names a raw RGB24 file
+relative to that directory. Use seed 42 and 20 steps for the references.
+Include a text request followed by two different conditioned requests to
+exercise both table replacement and reuse on the same model.
+
+```sh
+cargo test --locked -p apxinf-model --features mlx --test metal_minimax_h3 \
+  repeated_requests_match_reference_media -- --ignored --exact
+```
