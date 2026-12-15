@@ -120,7 +120,7 @@ not a port requirement.
 | --- | --- | --- |
 | Python policy (`<Family>Policy`) | Public observation → canonical native inputs → decoded actions; prompt, tokenizer, state/action normalization and output context | [Pi05Policy](../python/apxinf/apxinf/policies/impls/pi05.py) |
 | Native binding (`ModelRunner`) | NumPy/Rust conversion, public shape validation, default sampling keys, host result conversion; delegates family computation to `VlaRuntime` | [PyO3 ModelRunner](../crates/apxinf-py/src/lib.rs) |
-| Loading factory (`AutoModel`) and result (`LoadedModel`) | Resolve a registry entry, invoke its loader, return `Text`, `Vla`, `Decision`, `Image`, `Video` or `Tts`; these do not add another inference loop | [auto.rs](../crates/apxinf-model/src/auto.rs), [registry.rs](../crates/apxinf-model/src/registry.rs) |
+| Loading factory (`AutoModel`) and result (`LoadedModel`) | Resolve a registry entry, invoke its loader, return `Text`, `Vla`, `Decision`, `Image`, `Video`, `Tts` or `Asr`; these do not add another inference loop | [auto.rs](../crates/apxinf-model/src/auto.rs), [registry.rs](../crates/apxinf-model/src/registry.rs) |
 | `config.rs`, `load.rs` | Validate family config; select a supported implementation, materialize weights and fixed embeddings, construct the runner through its constructor | [load.rs](../crates/apxinf-model/src/pi05/load.rs) |
 | `model_runner/` (`<Family>ModelRunner`) | Implements `VlaRuntime`; validates requests, owns preparation policy, input/RNG binding, bounded cache and invalidation | [runner.rs](../crates/apxinf-model/src/pi05/model_runner/runner.rs) |
 | `model_runner/prepare.rs` and prepared inference | Query requirements, allocate stable inputs/output/workspace, warm up, capture and retain resources; compatible `run` executes without capture/autotune | [prepare.rs](../crates/apxinf-model/src/pi05/model_runner/prepare.rs) |
@@ -166,6 +166,13 @@ with their sample rate and channel count, and whether generation reached its end
 token. The family owns its random stream: the seed resets it per request. Each
 family documents its extension, voices and languages and rejects others before
 device work. Streaming output is not part of this contract.
+
+`AsrTrait` ([asr_trait.rs](../crates/apxinf-model/src/asr_trait.rs)) is the shared
+automatic speech recognition contract. A request carries the canonical 16 kHz mono
+`f32` waveform, explicit language, optional task and token bound; the result
+returns generated token ids and stop metadata (`AsrStopReason`), leaving tokenizer
+decoding to the Python policy layer (`Qwen3AsrPolicy`). Fixed-profile preparation
+uses `AsrTrait::prepare` with `AsrSpec` / `PreparedAsr`.
 
 The native binding and the family runner are existing language-boundary and
 execution owners. `apxinf.ModelRunner` re-exports `apxinf_py.ModelRunner`; there
@@ -388,6 +395,7 @@ renamed as part of unrelated work.
 | GR00T / `VlaRuntime` | Existing `vla_runtime.rs`, `executor.rs`, precision runtime/executor files and private `backbone/`; not migrated to PI0.5's explicit preparation contract |
 | GR00T on HIP / `VlaRuntime` | `hip_gr00t/` in the PI0.5 layout (`model/`, `model_runner/`, `weights/`); `ModelVariant` dispatch over a `Blocks` seam, audited workspace requirements, `EmbodimentSource` outliving upload, execution-policy-driven capture with graph replay; `check_hip_gr00t_module_boundaries.py` applies the PI0.5 rule set. See [HIP port](hip-gr00t.md) |
 | Llama, Qwen3-VL / `LlmTrait` | Existing `general.rs` and family-specific state/decode graph paths; shared autoregressive generation remains in `LlmTrait`, not the VLA runner |
+| Qwen3-ASR / `AsrTrait`, CUDA | Self-contained `cuda_qwen3_asr/{config,weights,model,model_runner}`; Qwen3-ASR-1.7B BF16 with GPU log-mel frontend (`frontend.rs` reusing `apxinf-cuda-new` `whisper_frontend` helpers), 3× Conv2D + 24-layer windowed audio tower (`encoder.rs`), and 28-layer Qwen3 decoder (`decoder.rs`, `decode_step.rs`) with `KV_CAPACITY = 1024`. Eager `transcribe` caches stage `ExecutionSession`s per `(padded_samples, valid_frames)` and runs the captured `DecodeGraph` per step; explicit `AsrTrait::prepare` (`Qwen3AsrPrepared`) captures both the full `frontend -> encoder -> prefill` stage (`PreparedPhase`) and single-step decode (`DecodeGraph`) as CUDA Graphs. Chinese (`task="transcribe"`) v1. See [Qwen3-ASR](qwen3-asr.md). |
 | Qwen3 / `LlmTrait`, MLX | Independent `metal_qwen3/{config,weights,model}.rs`; exact 0.6B geometry/total context 40960, request-sized KV/RoPE and 256-token decode attention buckets; `bf16-public`, `bf16-compiled` (local functions and decoder blocks), `mixed-w8` (scoped projections, packed tied table, local functions and Q/K Metal fusion). |
 | MiniCPM5 / `LlmTrait`, MLX | Independent `metal_minicpm5/` with `model.rs`, `math.rs`, `weights.rs` and `dspark.rs`; official 2B/ordinary total context 65792, admitting 65536 prompt tokens plus 256 output tokens; request-sized KV/RoPE and 512-token long prefill; DSpark total context 4096; `bf16-public`, `bf16-compiled` (whole decode step and packed residual/norm), explicit `dspark` (compiled draft chain plus target verification). |
 | Qwen3 / `LlmTrait`, MLX | Independent `metal_qwen3/{config,weights,model}.rs`; exact 0.6B geometry/context 2048; `bf16-public`, `bf16-compiled` (local functions and decoder blocks), `mixed-w8` (scoped projections, packed tied table, local functions and Q/K Metal fusion). |

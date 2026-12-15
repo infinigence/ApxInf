@@ -47,11 +47,19 @@ Every neural step executes on CUDA with zero CPU tensor roundtrips inside infere
    channel-permuted `conv_out` GEMM, on-device chunk packing with sinusoidal `audio.pos_emb` via
    `ops::elementwise::add`, 24 transformer encoder layers with windowed non-causal attention,
    `ln_post`, and 2-layer GELU multimodal projector.
-3. **Text Decoder + CUDA Graph Decode** (`cuda_qwen3_asr/model/decoder.rs`,
+3. **Text Decoder + CUDA Graph Capture** (`cuda_qwen3_asr/model/decoder.rs`,
    `cuda_qwen3_asr/model_runner/decode.rs`): 28-layer Qwen3 decoder with persistent KV cache
-   (`KV_CAPACITY = 1024`), captured per-step `DecodeGraph` replay, and fixed-shape
-   `AsrTrait::prepare` (`Qwen3AsrPrepared`), which captures both the stage phase (frontend +
-   encoder + prefill) and decode step as CUDA Graphs (`PreparedPhase` + `DecodeGraph`).
+   (`KV_CAPACITY = 1024`), per-step `DecodeGraph` replay, and fixed-shape `AsrTrait::prepare`
+   (`Qwen3AsrPrepared`):
+   - `AsrTrait::prepare` captures the entire `frontend -> encoder -> prefill` chain into one CUDA
+     Graph (`PreparedPhase` `stage_phase`) and captures the full 28-layer decode step (embedding
+     gather through `lm_head` + `argmax`) into a second CUDA Graph (`DecodeGraph`), replayed per
+     generated token until dynamic EOS stopping (since `apxinf-cuda-new` does not expose a CUDA
+     conditional WHILE graph node). Per-step host traffic during decode is limited to the 4-byte
+     token/position update and 4-byte argmax readback for the EOS check.
+   - Ad-hoc `AsrTrait::transcribe` caches stage `ExecutionSession` instances by `(padded_samples,
+     valid_frames)` for variable input lengths and uses the captured `DecodeGraph` by default
+     (`APXINF_QWEN3ASR_GRAPH=0` selects eager decode).
 
 ## Python API
 

@@ -693,21 +693,65 @@ fn qwen3_asr_short_audio_padding_and_frontend_tail() {
         "trailing padded mel frames after valid_frames=50 must be zero"
     );
 
-    // 16000 samples (1s) -> valid_frames=100; last frame row 99 must be non-zero
-    // and rows 100..3000 must stay zero.
+    // 16000 samples (1s) -> valid_frames=100; compare all 100 valid mel frames
+    // and specifically frame 99 against an exact reflect-padded STFT reference
+    // matching HuggingFace `Qwen3ASRFeatureExtractor(padding=True)`, on both
+    // the speech prefix and a 16000-sample synthetic waveform.
+    let mel_filter = rt
+        .weights
+        .host_clone("frontend.mel_filter")
+        .unwrap()
+        .to_f32_vec()
+        .unwrap();
+    let valid_1s = valid_frames(16_000);
+    assert_eq!(valid_1s, 100);
+
     let host_1s = Tensor::from_f32(vec![16_000], &waveform[..16_000]).unwrap();
     let dev_1s = apxinf_cuda_new::transfers::to_cuda(&host_1s, rt.ctx.device_id()).unwrap();
-    let mel_1s = rt.frontend.run(&rt.ctx, &dev_1s, valid_frames(16_000)).unwrap();
+    let mel_1s = rt.frontend.run(&rt.ctx, &dev_1s, valid_1s).unwrap();
     let mel_1s_host = read_bf16(&rt.ctx, &mel_1s).unwrap();
-    assert!(
-        mel_1s_host[99 * MEL_BINS..100 * MEL_BINS]
-            .iter()
-            .any(|&v| v != 0.0),
-        "last valid frame 99 should be populated"
+    let ref_speech_1s = reference_isolated_stft_log_mel(&waveform[..16_000], &mel_filter);
+    assert_close(
+        "speech_1s_mel_valid",
+        &mel_1s_host[..valid_1s * MEL_BINS],
+        &ref_speech_1s,
+        0.03,
+    );
+    assert_close(
+        "speech_1s_mel_frame99",
+        &mel_1s_host[99 * MEL_BINS..100 * MEL_BINS],
+        &ref_speech_1s[99 * MEL_BINS..100 * MEL_BINS],
+        0.03,
     );
     assert!(
         mel_1s_host[100 * MEL_BINS..].iter().all(|&v| v == 0.0),
         "trailing padded mel frames after valid_frames=100 must be zero"
+    );
+
+    let synth_1s: Vec<f32> = (0..16_000)
+        .map(|i| 0.5 * (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / SAMPLE_RATE as f32).sin())
+        .collect();
+    let host_synth_1s = Tensor::from_f32(vec![16_000], &synth_1s).unwrap();
+    let dev_synth_1s =
+        apxinf_cuda_new::transfers::to_cuda(&host_synth_1s, rt.ctx.device_id()).unwrap();
+    let mel_synth_1s = rt.frontend.run(&rt.ctx, &dev_synth_1s, valid_1s).unwrap();
+    let mel_synth_host = read_bf16(&rt.ctx, &mel_synth_1s).unwrap();
+    let ref_synth_1s = reference_isolated_stft_log_mel(&synth_1s, &mel_filter);
+    assert_close(
+        "synth_1s_mel_valid",
+        &mel_synth_host[..valid_1s * MEL_BINS],
+        &ref_synth_1s,
+        0.03,
+    );
+    assert_close(
+        "synth_1s_mel_frame99",
+        &mel_synth_host[99 * MEL_BINS..100 * MEL_BINS],
+        &ref_synth_1s[99 * MEL_BINS..100 * MEL_BINS],
+        0.03,
+    );
+    assert!(
+        mel_synth_host[100 * MEL_BINS..].iter().all(|&v| v == 0.0),
+        "trailing padded mel frames after synthetic valid_frames=100 must be zero"
     );
 
     // Full short E2E calls for 160, 16000, 16100, and 16200 samples must succeed
@@ -724,6 +768,80 @@ fn qwen3_asr_short_audio_padding_and_frontend_tail() {
         let out = model.transcribe(&req).unwrap();
         assert!(!out.token_ids.is_empty(), "empty output for len={len}");
     }
+}
+
+fn reflect_index(mut idx: isize, len: usize) -> usize {
+    let n = len as isize;
+    while idx < 0 || idx >= n {
+        if idx < 0 {
+            idx = -idx;
+        } else {
+            idx = 2 * n - 2 - idx;
+        }
+    }
+    idx as usize
+}
+
+/// Exact FP64 reflect-padded STFT + Whisper log-mel reference on an isolated
+/// waveform buffer (no extra trailing zeros appended past `waveform.len()`),
+/// matching `transformers.Qwen3ASRFeatureExtractor(padding=True)`.
+fn reference_isolated_stft_log_mel(waveform: &[f32], mel_filter: &[f32]) -> Vec<f32> {
+    const N_FFT: usize = 400;
+    const PAD: usize = 200;
+    const BINS: usize = 201;
+    let valid = waveform.len() / HOP;
+    assert_eq!(mel_filter.len(), BINS * MEL_BINS);
+
+    let hann: Vec<f64> = (0..N_FFT)
+        .map(|n| (std::f64::consts::PI * (n as f64) / N_FFT as f64).sin().powi(2))
+        .collect();
+    let mut cos_tbl = vec![0.0f64; BINS * N_FFT];
+    let mut sin_tbl = vec![0.0f64; BINS * N_FFT];
+    for b in 0..BINS {
+        for k in 0..N_FFT {
+            let angle = 2.0 * std::f64::consts::PI * (b as f64) * (k as f64) / (N_FFT as f64);
+            cos_tbl[b * N_FFT + k] = angle.cos();
+            sin_tbl[b * N_FFT + k] = angle.sin();
+        }
+    }
+
+    let mut log_spec = vec![0.0f64; valid * MEL_BINS];
+    let mut max_val = f64::NEG_INFINITY;
+    let mut windowed = [0.0f64; N_FFT];
+    let mut power = [0.0f64; BINS];
+
+    for f in 0..valid {
+        let base = (f * HOP) as isize - PAD as isize;
+        for k in 0..N_FFT {
+            let sample = waveform[reflect_index(base + k as isize, waveform.len())] as f64;
+            windowed[k] = sample * hann[k];
+        }
+        for b in 0..BINS {
+            let row = b * N_FFT;
+            let mut re = 0.0f64;
+            let mut im = 0.0f64;
+            for k in 0..N_FFT {
+                re += windowed[k] * cos_tbl[row + k];
+                im += windowed[k] * sin_tbl[row + k];
+            }
+            power[b] = re * re + im * im;
+        }
+        for m in 0..MEL_BINS {
+            let mut mel = 0.0f64;
+            for b in 0..BINS {
+                mel += power[b] * (mel_filter[b * MEL_BINS + m] as f64);
+            }
+            let l = mel.max(1e-10).log10();
+            max_val = max_val.max(l);
+            log_spec[f * MEL_BINS + m] = l;
+        }
+    }
+
+    let floor = max_val - 8.0;
+    log_spec
+        .into_iter()
+        .map(|v| ((v.max(floor) + 4.0) / 4.0) as f32)
+        .collect()
 }
 
 #[test]
