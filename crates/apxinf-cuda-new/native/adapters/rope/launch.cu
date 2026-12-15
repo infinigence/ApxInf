@@ -439,7 +439,7 @@ cudaError_t launch_split(const apxinf_rope_spec_t& spec,
         if (spec.rotary_convention == APXINF_ROPE_CONVENTION_HALF_SPLIT_AXIAL_STAGED_FP32) {
           return apxinf_axial_staged_fp32(qkv,bias,bindings.position,q,kv_k,kv_v,tokens,q_heads,head_dim,bindings.theta,stream);
         } else {
-        kernels::split_qkv_axial_rope<false><<<
+        kernels::split_qkv_axial_rope<<<
             tokens, 256, static_cast<size_t>(head_dim) * sizeof(float), stream>>>(
             qkv, bias, bindings.position, q, kv_k, kv_v, tokens, q_heads,
             head_dim, bindings.theta);

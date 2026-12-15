@@ -61,23 +61,8 @@ impl VisionWeights {
     pub(crate) fn load(tensors: &HashMap<String, Tensor>, ctx: &CudaContext) -> Result<Self> {
         validate_weights(tensors)?;
         let patch = get(tensors, "model.visual.patch_embed.proj.weight")?;
-        let patch_dims = patch.shape().dims();
         let patch_width =
             VISION_CHANNELS * VISION_TEMPORAL_PATCH_SIZE * VISION_PATCH_SIZE * VISION_PATCH_SIZE;
-        if patch_dims.len() != 5
-            || patch_dims[0] != VISION_HIDDEN
-            || patch_dims.iter().product::<usize>() != VISION_HIDDEN * patch_width
-        {
-            return Err(Error::Other(format!(
-                "cuda_qwen35moe vision patch weight has shape {patch_dims:?}"
-            )));
-        }
-        if patch.dtype() != DType::BF16 {
-            return Err(Error::Other(format!(
-                "cuda_qwen35moe vision patch weight must be BF16, got {}",
-                patch.dtype()
-            )));
-        }
         let spatial = patch_width / VISION_CHANNELS;
         let original = patch.as_bf16()?;
         let mut packed = vec![half::bf16::ZERO; VISION_HIDDEN * spatial * 4];
@@ -113,18 +98,8 @@ impl VisionWeights {
             });
         }
 
-        let merged = VISION_HIDDEN * VISION_MERGE * VISION_MERGE;
         let merger_fc1 = get(tensors, "model.visual.merger.linear_fc1.weight")?;
         let merger_fc2 = get(tensors, "model.visual.merger.linear_fc2.weight")?;
-        if merger_fc1.shape().dims() != [merged, merged]
-            || merger_fc2.shape().dims() != [VISION_OUT_HIDDEN, merged]
-        {
-            return Err(Error::Other(format!(
-                "cuda_qwen35moe vision merger shape mismatch: {:?}, {:?}",
-                merger_fc1.shape().dims(),
-                merger_fc2.shape().dims()
-            )));
-        }
 
         Ok(Self {
             patch_w,

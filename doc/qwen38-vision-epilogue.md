@@ -89,10 +89,13 @@ APXINF_GEMM_REPORT=1 APXINF_ATTENTION_REPORT=1 \
 APXINF_GEMM_BIAS_GELU_SCALAR=1 ./target/release/apxinf serve \
     --model <checkpoint> --model-name qwen38 --served-model-name qwen27b \
     --model-variant auto --device cuda:0 --port 18964 \
+    --encoder-cache-budget-bytes 0 \
     --max-input-tokens 8192 --max-output-tokens 16 \
     --tuning-dir <absolute-prepared-recipe-directory>
 ```
 
+Disable encoder caching during recipe preparation and both measured arms so
+repeated images still execute the vision tower after warmup.
 Remove `APXINF_GEMM_BIAS_GELU_SCALAR` for packed8. Keep the binary, images,
 prompt, precision and recipe files fixed. Check preparation reports contain
 only `source=recipe`/`source=memory-recipe`, and hash recipes before and after.

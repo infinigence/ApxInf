@@ -2,6 +2,7 @@ name: Benchmark API contracts
 on:
   pull_request:
     paths:
+      - 'benchmarks/**'
       - 'scripts/**'
       - 'python/apxinf/**'
       - 'crates/apxinf-py/**'

@@ -10,7 +10,7 @@ __device__ void combine_vector(Moments &a,const Moments b) {
   const float cd=__fmul_rn(c,delta), nd=__fmul_rn(float(a.n),delta);
   a.mean=__fadd_rn(a.mean,cd);a.m2=fmaf(nd,cd,m2);a.n=n;
 }
-__global__ void reference_norm_kernel(const __nv_bfloat16* x,const __nv_bfloat16* gamma,
+__global__ void welford4_layer_norm_kernel(const __nv_bfloat16* x,const __nv_bfloat16* gamma,
   const __nv_bfloat16* beta,__nv_bfloat16* out,int rows,int width,float eps) {
   const int row=blockIdx.x,lane=threadIdx.x;
   __shared__ float means[4],m2s[4],scale,bias;

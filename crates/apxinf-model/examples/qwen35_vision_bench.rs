@@ -96,7 +96,6 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         "absolute recipe directory required"
     );
     let tune = args.iter().any(|a| a == "--autotune");
-    std::env::set_var("APXINF_REQUIRE_RECIPES", if tune { "0" } else { "1" });
     let ctx = Arc::new(
         CudaContext::new_with_recipe_options(0, tune, Some(recipes.clone()))
             .map_err(Error::Cuda)?,

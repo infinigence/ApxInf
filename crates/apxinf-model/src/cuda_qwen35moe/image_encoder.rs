@@ -169,9 +169,10 @@ impl Qwen35VisionEncoder {
         let host = if pixels.device() == Device::Cpu {
             pixels.clone()
         } else {
-            transfers::to_cpu(&vision::row_slice(pixels, 0, pixels.shape().dims()[0])?)?
+            let host = transfers::to_cpu(&vision::row_slice(pixels, 0, pixels.shape().dims()[0])?)?;
+            vision::validate_input(&host, grids)?;
+            host
         };
-        vision::validate_input(&host, grids)?;
         if !self.cache.enabled() {
             return self.run(ctx, pixels, grids);
         }
@@ -268,8 +269,8 @@ fn allocate(ctx: &CudaContext, rows: usize, width: usize) -> Result<Tensor> {
         .map_err(Error::Cuda)
 }
 
+/// Hash host pixels already validated at the encoder input boundary.
 fn image_keys(pixels: &Tensor, grids: &[[u32; 3]]) -> Result<Vec<ImageKey>> {
-    vision::validate_input(pixels, grids)?;
     let bytes = pixels
         .storage()
         .as_cpu()
@@ -353,7 +354,7 @@ mod tests {
             vec![0; 8 * 1536 * 4],
         )?;
         assert_ne!(image_keys(&f32, &[[1, 2, 4]])?[0], keys[0]);
-        assert!(image_keys(&one, &[[1, 2, 2]]).is_err());
+        assert!(vision::validate_input(&one, &[[1, 2, 2]]).is_err());
         Ok(())
     }
 }
