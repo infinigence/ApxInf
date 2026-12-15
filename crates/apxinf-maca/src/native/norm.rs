@@ -66,6 +66,10 @@ pub fn layer_norm(
         bf16_ptr(ctx, bias)?,
         bf16_ptr(ctx, out)?,
     );
+    disjoint_outputs(
+        &[span(py, 0, out.numel())],
+        &[span(px, 0, x.numel()), span(pw, 0, cols), span(pb, 0, cols)],
+    )?;
     check("layer_norm", unsafe {
         ffi::apxinf_maca_native_layer_norm(
             px,
@@ -97,6 +101,10 @@ pub fn ada_rms_norm(
         bf16_ptr(ctx, style)?,
         bf16_ptr(ctx, out)?,
     );
+    disjoint_outputs(
+        &[span(py, 0, out.numel())],
+        &[span(px, 0, x.numel()), span(ps, 0, 2 * cols)],
+    )?;
     check("ada_rms_norm", unsafe {
         ffi::apxinf_maca_native_ada_rms_norm(
             px,
@@ -305,7 +313,7 @@ fn style_covers(style: &Tensor, elements: usize) -> Result<()> {
 
 #[cfg(all(test, apxinf_maca_runtime))]
 #[test]
-fn fused_norm_checks_the_accessed_bf16_ranges() -> Result<()> {
+fn norm_checks_the_accessed_bf16_ranges() -> Result<()> {
     use apxinf_core::{DType, Error};
 
     let ctx = MacaContext::new(0)?;
@@ -340,7 +348,15 @@ fn fused_norm_checks_the_accessed_bf16_ranges() -> Result<()> {
     }
     let [_, layer, adaptive] = run(&h, &nb);
     assert!(layer.is_err() && adaptive.is_err());
+    // A two-row output could overwrite the scale and shift shared by both rows.
+    let input = view(0, 8)?.reshape(vec![2, 4])?;
+    let params = view(12, 8)?.reshape(vec![2, 4])?;
+    assert!(ada_rms_norm(&ctx, &input, &params, 1e-6, &params).is_err());
+    assert!(ada_rms_norm(&ctx, &x, &style, 1e-6, &view(19, 4)?).is_err());
+    assert!(layer_norm(&ctx, &input, &w, &nb, 1e-6, &params).is_err());
+    assert!(layer_norm(&ctx, &x, &w, &nb, 1e-6, &view(19, 4)?).is_err());
     // The unused style tail and the adjacent output are both valid.
+    ada_rms_norm(&ctx, &x, &style, 1e-6, &h)?;
     for result in run(&h, &view(24, 4)?) {
         result?;
     }
