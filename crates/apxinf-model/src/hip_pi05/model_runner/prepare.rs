@@ -25,10 +25,11 @@ use apxinf_hip::native::{self, HipArena, HipDeviceBytes};
 use half::bf16;
 
 use super::super::config::Config;
-use super::super::model::{HipPi05Model, PrefixMask};
+use super::super::model::{HipPi05Model, PrefixMask, RtcApproxGuidance};
+use super::super::rtc_approx;
 use crate::vla::{
     Action, ExecutionMode, ExecutionPolicy, ImageLayout, InferenceSpec, InitialLatent,
-    PreparationStatus, PreparedInference, VisionObservation, VlaRequest,
+    PreparationStatus, PreparedInference, RtcApproxRequest, VisionObservation, VlaRequest,
 };
 
 /// One fixed-shape plan: device inputs at fixed addresses, the arena, the
@@ -60,6 +61,13 @@ pub struct HipPi05Prepared {
     replays: Cell<usize>,
     /// Streaming action decoding state, when the checkpoint asks for it.
     stream: Option<StreamState>,
+    /// RLinf approximate RTC buffers at fixed device addresses, plus a captured
+    /// HIP graph for the guided forward (no extra arena needed).
+    rtc_target: Tensor,
+    rtc_mask: Tensor,
+    rtc_guidance_scale: Tensor,
+    rtc_graph: RefCell<Option<(HipGraph, Tensor)>>,
+    rtc_replays: Cell<usize>,
 }
 
 /// The buffer of staggered chunks a streaming plan carries across inferences.
@@ -115,6 +123,12 @@ impl HipPi05Prepared {
         let initial_prefix = config.num_views * config.patches_per_view() + spec.token_count;
         action_pos_offset.upload_i32(&[i32::try_from(initial_prefix).unwrap_or(i32::MAX)])?;
         let normal_generator = native::normal_generator(ctx, noise.clone())?;
+        let rtc_target = ctx.to_device(&Tensor::zeros(noise_shape(config), DType::BF16))?;
+        let rtc_mask = ctx.to_device(&Tensor::zeros(vec![config.action_horizon], DType::BF16))?;
+        let rtc_guidance_scale = ctx.to_device(&Tensor::zeros(
+            vec![config.num_flow_steps],
+            DType::F32,
+        ))?;
         let arena = HipArena::new(ctx, HipPi05Model::arena_bytes(config, spec.token_count))?;
         let stream = if config.streaming() {
             let buffer = ctx.to_device(&Tensor::zeros(
@@ -145,6 +159,11 @@ impl HipPi05Prepared {
             fallback_reason: None,
             replays: Cell::new(0),
             stream,
+            rtc_target,
+            rtc_mask,
+            rtc_guidance_scale,
+            rtc_graph: RefCell::new(None),
+            rtc_replays: Cell::new(0),
         };
 
         // Warm up on the zero-initialized inputs, whatever the policy. The
@@ -177,6 +196,32 @@ impl HipPi05Prepared {
         prepared.fallback_reason = fallback_reason;
         if let Some(reason) = &prepared.fallback_reason {
             eprintln!("[apxinf] PI0.5 HIP graph capture unavailable, using eager: {reason}");
+        }
+        if !prepared.model.config().streaming()
+            && policy != ExecutionPolicy::Eager
+            && rtc_preload_enabled()
+        {
+            // Warm up and capture the RLinf-RTC graph up front so the first
+            // guided replan on a live robot never hits a cold-start latency
+            // spike. `APXINF_PI05_RTC_PRELOAD=0` skips this and leaves the
+            // first guided call to capture lazily.
+            prepared.model.context().synchronize()?;
+            prepared.arena.reset();
+            prepared.forward_rtc_approx()?;
+            match prepared.capture_rtc_approx() {
+                Ok((rtc_graph, rtc_output)) => {
+                    *prepared.rtc_graph.borrow_mut() = Some((rtc_graph, rtc_output));
+                }
+                Err(error) => {
+                    if policy == ExecutionPolicy::RequireGraph {
+                        return Err(error);
+                    }
+                    prepared.model.context().stream_status()?;
+                    eprintln!(
+                        "[apxinf] PI0.5 HIP RLinf-RTC graph capture unavailable, using eager: {error}"
+                    );
+                }
+            }
         }
         // Leave the plan as `new` found it: inputs zeroed, arena at zero, so
         // the first real run's uploads and replay start from the same state
@@ -319,11 +364,41 @@ impl HipPi05Prepared {
         Ok((graph, output))
     }
 
+    fn forward_rtc_approx(&self) -> Result<Tensor> {
+        self.model.infer_rtc_approx(
+            &self.arena,
+            &self.patches,
+            &self.token_ids,
+            self.spec.token_count,
+            &self.noise,
+            &RtcApproxGuidance {
+                target: &self.rtc_target,
+                mask: &self.rtc_mask,
+                guidance_scale: &self.rtc_guidance_scale,
+            },
+        )
+    }
+
+    fn capture_rtc_approx(&self) -> Result<(HipGraph, Tensor)> {
+        let ctx = self.model.context();
+        ctx.synchronize()?;
+        self.arena.reset();
+        let (graph, output) = unsafe { HipGraph::capture(ctx, || self.forward_rtc_approx()) }?;
+        Ok((graph, output))
+    }
+
     /// `(replays, graph nodes)`; `(0, 0)` when the plan runs eagerly.
     pub fn graph_usage(&self) -> (usize, usize) {
         (
             self.replays.get(),
             self.graph.borrow().as_ref().map_or(0, |(g, _)| g.nodes()),
+        )
+    }
+
+    pub fn rtc_graph_usage(&self) -> (usize, usize) {
+        (
+            self.rtc_replays.get(),
+            self.rtc_graph.borrow().as_ref().map_or(0, |(g, _)| g.nodes()),
         )
     }
 
@@ -482,6 +557,150 @@ impl PreparedInference for HipPi05Prepared {
         }
         let actions = self.forward()?;
         Ok(Action::new(actions))
+    }
+}
+
+impl HipPi05Prepared {
+    pub fn run_rtc_approx(
+        &self,
+        request: &VlaRequest<'_>,
+        rtc: &RtcApproxRequest<'_>,
+    ) -> Result<Action> {
+        let observation = request.observation;
+        observation.validate()?;
+        if self.stream.is_some() {
+            return Err(Error::Other(
+                "π0.5 RTC guidance applies to the ordinary flow loop, not streaming".into(),
+            ));
+        }
+        if !self.spec.matches(observation) {
+            return Err(Error::Other(format!(
+                "prepared π0.5 spec {:?} does not match observation {:?}",
+                self.spec,
+                observation.inference_spec()
+            )));
+        }
+        let config = self.model.config();
+        let ctx = self.model.context();
+        let dims = rtc.prev_remaining.shape().dims();
+        if dims.len() != 2
+            || dims[1] != config.action_dim
+            || dims[0] == 0
+            || dims[0] > config.action_horizon
+        {
+            return Err(Error::ShapeMismatch {
+                expected: format!("[1..={}, {}]", config.action_horizon, config.action_dim),
+                got: rtc.prev_remaining.shape().to_string(),
+            });
+        }
+        if rtc.prev_remaining.device() != Device::Cpu {
+            return Err(Error::Other(
+                "π0.5 RTC: prev_remaining must be a host tensor".into(),
+            ));
+        }
+        if !(rtc.guidance_clip.is_finite() && rtc.guidance_clip >= 0.0) {
+            return Err(Error::Other(format!(
+                "π0.5 RTC: guidance_clip must be non-negative and finite, got {}",
+                rtc.guidance_clip
+            )));
+        }
+
+        let prev_f32 = rtc.prev_remaining.to_f32_vec()?;
+        let (target, mask) = rtc_approx::build_rtc_target_and_mask(
+            &prev_f32,
+            dims[0],
+            config.action_horizon,
+            config.action_dim,
+            rtc.delay_steps,
+        );
+        let scales: Vec<f32> = (0..config.num_flow_steps)
+            .map(|step| {
+                rtc_approx::rlinf_guidance_scale(step, config.num_flow_steps, rtc.guidance_clip)
+            })
+            .collect();
+
+        native::upload(
+            ctx,
+            &Tensor::from_bf16(
+                noise_shape(config),
+                &target.iter().map(|&v| bf16::from_f32(v)).collect::<Vec<_>>(),
+            )?,
+            &self.rtc_target,
+        )?;
+        native::upload(
+            ctx,
+            &Tensor::from_bf16(
+                vec![config.action_horizon],
+                &mask.iter().map(|&v| bf16::from_f32(v)).collect::<Vec<_>>(),
+            )?,
+            &self.rtc_mask,
+        )?;
+        native::upload(
+            ctx,
+            &Tensor::from_f32(vec![config.num_flow_steps], &scales)?,
+            &self.rtc_guidance_scale,
+        )?;
+
+        self.bind_inputs(request)?;
+        self.arena.reset();
+        if let (Some(images), Some(layout)) = (&self.images, self.spec.image_layout) {
+            native::rgb_to_patches(
+                ctx,
+                images,
+                kernel_layout(layout),
+                config.num_views,
+                config.image_size,
+                config.patch_size,
+                &self.patches,
+            )?;
+        }
+        if let Some((graph, output)) = self.rtc_graph.borrow().as_ref() {
+            self.rtc_replays.set(self.rtc_replays.get() + 1);
+            graph.launch(ctx)?;
+            return Ok(Action::new(output.clone()));
+        }
+        if self.graph.borrow().is_some() {
+            // Lazy capture, reachable only when the eager preload is switched
+            // off: warm up, record, then replay once so the caller gets a
+            // result this request's inputs really produced.
+            self.forward_rtc_approx()?;
+            match self.capture_rtc_approx() {
+                Ok((graph, output)) => {
+                    *self.rtc_graph.borrow_mut() = Some((graph, output));
+                }
+                Err(error) => {
+                    self.model.context().stream_status()?;
+                    eprintln!(
+                        "[apxinf] PI0.5 HIP RLinf-RTC graph capture unavailable, using eager: {error}"
+                    );
+                }
+            }
+            if let Some((graph, output)) = self.rtc_graph.borrow().as_ref() {
+                self.arena.reset();
+                self.rtc_replays.set(self.rtc_replays.get() + 1);
+                graph.launch(ctx)?;
+                return Ok(Action::new(output.clone()));
+            }
+        }
+        self.arena.reset();
+        let actions = self.forward_rtc_approx()?;
+        Ok(Action::new(actions))
+    }
+}
+
+/// Whether a plan warms up and captures the RLinf-RTC graph while it is built.
+///
+/// On by default, so a live robot's first guided replan is already warm.
+/// `APXINF_PI05_RTC_PRELOAD=0` (also `false` / `off` / `no`) restores the lazy
+/// capture on the first guided call, which lets a plain π0.5 latency benchmark
+/// run in a process that never touches the RTC path.
+fn rtc_preload_enabled() -> bool {
+    match std::env::var("APXINF_PI05_RTC_PRELOAD") {
+        Ok(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        Err(_) => true,
     }
 }
 

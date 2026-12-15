@@ -7,4 +7,4 @@
 
 mod model;
 
-pub use model::{HipPi05Model, PrefixKvCache, PrefixMask};
+pub use model::{HipPi05Model, PrefixKvCache, PrefixMask, RtcApproxGuidance};
