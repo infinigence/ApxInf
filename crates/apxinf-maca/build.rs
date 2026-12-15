@@ -6,8 +6,22 @@ fn main() {
     println!("cargo:rerun-if-env-changed=APXINF_MACA_ARCH");
     println!("cargo:rerun-if-changed=kernels");
     let root = PathBuf::from(env::var_os("MACA_PATH").unwrap_or_else(|| "/opt/maca".into()));
-    let mxcc = root.join("mxgpu_llvm/bin/mxcc");
+    // Track the containing directory while an optional SDK file is absent.
+    let sdk = |name: &str| {
+        let path = root.join(name);
+        let watch = path
+            .ancestors()
+            .take_while(|p| *p != root)
+            .find(|p| p.exists())
+            .unwrap_or(&path);
+        println!("cargo:rerun-if-changed={}", watch.display());
+        path
+    };
+    let mxcc = sdk("mxgpu_llvm/bin/mxcc");
     if !mxcc.is_file() {
+        // A new SDK can contain an mxcc older than the stub (e.g. a symlink
+        // into an existing installation). Watch the install directory too.
+        println!("cargo:rerun-if-changed={}", root.display());
         println!(
             "cargo:warning=MXMACA SDK not found at {}. Building without device support.",
             root.display()
@@ -15,12 +29,23 @@ fn main() {
         return;
     }
     let arch = env::var("APXINF_MACA_ARCH").unwrap_or_else(|_| "native".into());
-    let flash = root.join("include/flash_attn/flash_attn.h").is_file()
-        && root.join("lib/libmcFlashAttn.so").is_file();
+    for name in [
+        "include/mcr",
+        "include/mcblas",
+        "include/common",
+        "lib/libmcblas.so",
+        "lib/libmccompiler.so",
+        "lib/libmcruntime.so",
+    ] {
+        sdk(name);
+    }
+    let flash =
+        sdk("include/flash_attn/flash_attn.h").is_file() && sdk("lib/libmcFlashAttn.so").is_file();
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let infer = root.join("include/mcflashinfer/activation.cuh").is_file()
-        && root.join("tools/cu-bridge/include/cuda_bf16.h").is_file()
-        && root.join("lib/libruntime_cu.so").is_file();
+    let infer = sdk("include/mcflashinfer/activation.cuh").is_file()
+        && sdk("tools/cu-bridge/include/cuda_bf16.h").is_file()
+        && sdk("tools/cu-bridge/include/cuda_runtime.h").is_file()
+        && sdk("lib/libruntime_cu.so").is_file();
     let mut ar = Command::new("ar");
     ar.arg("crs").arg(out.join("libapxinf_maca_native.a"));
     for name in ["runtime", "pi05"] {
