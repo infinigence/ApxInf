@@ -142,7 +142,10 @@ fn prefill_odd_lengths_and_workspace_reuse() -> Result<()> {
         |_| {},
         None,
     );
-    let error = overflow.expect_err("65536+512 must be rejected before prefill");
+    let error = match overflow {
+        Err(error) => error,
+        Ok(_) => panic!("65536+512 must be rejected before prefill"),
+    };
     assert!(
         error.to_string().contains("runtime KV capacity is 65792"),
         "{error}"
