@@ -41,6 +41,13 @@ pub struct PrefixKvCache {
 /// `action_pos_offset` holds `vision_rows + real_token_count` as one `i32`
 /// on the device. Both live at fixed addresses inside `HipPi05Prepared` and
 /// are updated in `bind_inputs` before replaying the captured graph.
+/// Device-side RLinf approximate RTC guidance buffers, allocated in the plan.
+pub struct RtcApproxGuidance<'a> {
+    pub target: &'a Tensor,
+    pub mask: &'a Tensor,
+    pub guidance_scale: &'a Tensor,
+}
+
 #[derive(Clone, Copy)]
 pub struct PrefixMask<'a> {
     pub gap_pair: &'a HipDeviceBytes,
@@ -680,13 +687,25 @@ impl HipPi05Model {
             .collect()
     }
 
-    /// One Euler step of flow `step` from `state` `[action_horizon, action_dim]`.
+    /// One Euler step of flow `step` from `state` `[action_horizon, action_dim]`,
+    /// optionally applying RLinf approximate RTC guidance.
     pub fn denoise_step(
         &self,
         arena: &HipArena,
         state: &Tensor,
         step: usize,
         prefix: &PrefixKvCache,
+    ) -> Result<Tensor> {
+        self.denoise_step_with_rtc_approx(arena, state, step, prefix, None)
+    }
+
+    pub fn denoise_step_with_rtc_approx(
+        &self,
+        arena: &HipArena,
+        state: &Tensor,
+        step: usize,
+        prefix: &PrefixKvCache,
+        rtc: Option<&RtcApproxGuidance<'_>>,
     ) -> Result<Tensor> {
         let ops = self.ops(arena);
         let c = &self.config;
@@ -725,7 +744,20 @@ impl HipPi05Model {
         let velocity = ops.linear(&normalized, &self.weights.action_out)?;
         let next = ops.tensor(state.shape().dims())?;
         let dt = -c.flow_start_time / c.num_flow_steps as f32;
-        native::euler_update(&self.ctx, state, &velocity, dt, &next)?;
+        match rtc {
+            Some(rtc) => native::rtc_approx_euler(
+                &self.ctx,
+                state,
+                &velocity,
+                rtc.target,
+                rtc.mask,
+                dt,
+                rtc.guidance_scale,
+                step,
+                &next,
+            )?,
+            None => native::euler_update(&self.ctx, state, &velocity, dt, &next)?,
+        }
         Ok(next)
     }
 
@@ -1118,6 +1150,31 @@ impl HipPi05Model {
         let mut state = noise.clone();
         for step in 0..self.config.num_flow_steps {
             state = self.denoise_step(arena, &state, step, &cache)?;
+        }
+        Ok(state)
+    }
+
+    pub fn infer_rtc_approx(
+        &self,
+        arena: &HipArena,
+        patches: &Tensor,
+        token_ids: &HipDeviceBytes,
+        token_count: usize,
+        noise: &Tensor,
+        rtc: &RtcApproxGuidance<'_>,
+    ) -> Result<Tensor> {
+        let c = &self.config;
+        if c.streaming() {
+            return Err(Error::Other(
+                "π0.5 RTC guidance applies to the ordinary flow loop, not streaming".into(),
+            ));
+        }
+        let vision = self.encode_vision(arena, patches)?;
+        let prefix = self.embed_prefix(arena, &vision, token_ids, token_count)?;
+        let cache = self.prefix_forward(arena, &prefix)?;
+        let mut state = noise.clone();
+        for step in 0..c.num_flow_steps {
+            state = self.denoise_step_with_rtc_approx(arena, &state, step, &cache, Some(rtc))?;
         }
         Ok(state)
     }

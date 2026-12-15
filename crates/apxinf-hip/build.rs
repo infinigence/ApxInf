@@ -41,6 +41,7 @@ const SOURCES: &[&str] = &[
     "folded_attention.hip",
     "prefix_attention.hip",
     "rope.hip",
+    "rtc_approx.hip",
 ];
 
 fn main() {

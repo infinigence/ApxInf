@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use apxinf_core::{Error, Result, Tensor};
 
-use super::{bf16_ptr, int, long, optional_ptr, require_numel, rows_cols, same_shape};
+use super::{bf16_ptr, f32_ptr, int, long, optional_ptr, require_numel, rows_cols, same_shape};
 use crate::ffi::{self, check};
 use crate::runtime::{HipBuffer, HipContext};
 
@@ -267,6 +267,54 @@ pub fn euler_update(
     );
     check("euler_update", unsafe {
         ffi::apxinf_hip_native_euler_update(ps, pv, py, long(state.numel())?, dt, ctx.stream())
+    })
+}
+
+/// RLinf-style approximate RTC Euler update:
+/// `x_mean = x + dt * v`, `y = x_mean + guidance_scale[step] * (target - x_mean) * mask[row]`.
+#[allow(clippy::too_many_arguments)]
+pub fn rtc_approx_euler(
+    ctx: &HipContext,
+    state: &Tensor,
+    velocity: &Tensor,
+    target: &Tensor,
+    mask: &Tensor,
+    dt: f32,
+    guidance_scale: &Tensor,
+    step: usize,
+    out: &Tensor,
+) -> Result<()> {
+    let (rows, cols) = rows_cols(state)?;
+    same_shape(state, velocity)?;
+    same_shape(state, target)?;
+    same_shape(state, out)?;
+    require_numel(mask, rows, || format!("[{rows}]"))?;
+    if guidance_scale.dtype() != apxinf_core::DType::F32 || step >= guidance_scale.numel() {
+        return Err(Error::Contract(
+            "apxinf-hip rtc_approx_euler: guidance_scale must be an F32 tensor with a row per step",
+        ));
+    }
+    let (px, pv, pt, pm, py) = (
+        bf16_ptr(ctx, state)?,
+        bf16_ptr(ctx, velocity)?,
+        bf16_ptr(ctx, target)?,
+        bf16_ptr(ctx, mask)?,
+        bf16_ptr(ctx, out)?,
+    );
+    let scale = (f32_ptr(ctx, guidance_scale)? as usize + step * std::mem::size_of::<f32>()) as *const c_void;
+    check("rtc_approx_euler", unsafe {
+        ffi::apxinf_hip_native_rtc_approx_euler(
+            px,
+            pv,
+            pt,
+            pm,
+            py,
+            long(rows)?,
+            long(cols)?,
+            dt,
+            scale,
+            ctx.stream(),
+        )
     })
 }
 

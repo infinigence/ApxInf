@@ -44,6 +44,9 @@ from __future__ import annotations
 
 import argparse
 import collections
+import concurrent.futures
+import dataclasses
+import gc
 import json
 import os
 import pathlib
@@ -53,6 +56,8 @@ import traceback
 from typing import Any, NamedTuple, Optional, Protocol, Tuple
 
 import numpy as np
+
+import libero_video
 
 if __package__:
     from .libero_observation import (
@@ -149,6 +154,8 @@ def completed_runs(
     *,
     max_steps: Optional[int] = None,
     replan_steps: Optional[int] = None,
+    mode: Optional[str] = None,
+    rtc_signature: Optional[str] = None,
 ) -> dict[LedgerKey, dict]:
     """Load the ``status == "completed"`` rows from a resumable ledger.
 
@@ -186,6 +193,16 @@ def completed_runs(
                     f"ledger replan_steps is {item_replan_steps!r}, requested "
                     f"{replan_steps!r} at line {line_number}"
                 )
+            if mode is not None and item.get("mode", "sync") != mode:
+                raise ValueError(
+                    f"ledger mode is {item.get('mode', 'sync')!r}, requested "
+                    f"{mode!r} at line {line_number}"
+                )
+            if rtc_signature is not None and item.get("rtc_signature") != rtc_signature:
+                raise ValueError(
+                    f"ledger RTC settings are {item.get('rtc_signature')!r}, requested "
+                    f"{rtc_signature!r} at line {line_number}"
+                )
             key: LedgerKey = (
                 str(item["suite"]),
                 int(item["task_id"]),
@@ -214,6 +231,8 @@ def write_summary(
     *,
     max_steps: int = MAX_STEPS,
     replan_steps: int = REPLAN_STEPS,
+    mode: str = "sync",
+    rtc: Optional[dict] = None,
 ) -> None:
     """Write the aggregate summary, grouped per-suite then per-task."""
     per_suite: dict[str, dict] = {}
@@ -251,6 +270,8 @@ def write_summary(
             "max_steps": max_steps,
             "replan_steps": replan_steps,
             "wait_steps": WAIT_STEPS,
+            "mode": mode,
+            "rtc": rtc,
         },
         "expected_runs": len(expected_keys),
         "completed_runs": len(rows),
@@ -482,20 +503,32 @@ class WebsocketBackend:
 
 
 class InProcessBackend:
-    """Build the policy in this process and call ``policy.infer`` directly.
+    """Build the policy in this process and call ``policy.infer`` directly."""
 
-    Model-agnostic: :func:`apxinf.AutoPolicy.from_pretrained` dispatches on the
-    checkpoint's ``config.json`` model type (overridable with ``--model-type``),
-    so a future ``GrootPolicy`` runs here with no change to this file.
-    """
-
-    def __init__(self, args: argparse.Namespace, keys: WireKeys) -> None:
-        # Lazy: importing apxinf pulls in the policy stack; websocket-only users
-        # never pay for it. Make ``import apxinf`` work from a source checkout.
+    def __init__(
+        self, args: argparse.Namespace, keys: WireKeys, *, threaded: bool = False
+    ) -> None:
         _add_apxinf_to_path()
         from apxinf import AutoPolicy
 
         self._keys = keys
+        self._executor = (
+            concurrent.futures.ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="apxinf-policy"
+            )
+            if threaded
+            else None
+        )
+        self._policy, self.metadata, self._is_gr00t = self._call(
+            self._build, args, keys, AutoPolicy
+        )
+
+    def _call(self, function, *arguments):
+        if self._executor is None:
+            return function(*arguments)
+        return self._executor.submit(function, *arguments).result()
+
+    def _build(self, args: argparse.Namespace, keys: WireKeys, auto_policy):
         options = {
             "checkpoint": args.checkpoint,
             "calibration": args.calibration,
@@ -512,32 +545,27 @@ class InProcessBackend:
         }
         from apxinf.policies.auto import _read_model_type
         model_type = args.model_type or _read_model_type(pathlib.Path(args.model_dir))
-        # Campaign precision is a numerical comparison category in the ledger.
-        # Every policy loads through a model-local implementation ID.
         selector = (
             {"model_variant": (
                 "fp8_dynamic" if model_type in ("walloss", "wall_oss_05", "wall-oss") and args.precision == "fp8"
                 else {"bf16": "bf16", "fp8": "fp8_static", "int8": "int8_dynamic"}[args.precision]
             )}
         )
-        self._policy = AutoPolicy.from_pretrained(
+        policy = auto_policy.from_pretrained(
             args.model_dir,
             model_type=args.model_type,
             device=args.device,
             **selector,
             action_dim=(args.action_dim or None),
-            # The same keys the websocket backend puts on the wire, so the two
-            # backends are comparable by construction: the policy layer holds no
-            # dataset's keys as a default, and a run that scored one dialect
-            # in-process and another over the wire would be meaningless.
             image_keys=keys.image_keys,
             state_key=keys.state_key,
             prompt_key=keys.prompt_key,
             metadata={"precision": args.precision, "policy": "libero"},
             **{name: value for name, value in options.items() if value is not None},
         )
-        self.metadata = dict(getattr(self._policy, "metadata", {}))
-        self._is_gr00t = self.metadata.get("model_type") == "gr00t"
+        metadata = dict(getattr(policy, "metadata", {}))
+        is_gr00t = metadata.get("model_type") == "gr00t"
+        return policy, metadata, is_gr00t
 
     def state_from_observation(self, observation):
         if self._is_gr00t:
@@ -545,10 +573,18 @@ class InProcessBackend:
         return libero_state(observation, finger_joints=state_finger_joints(self.metadata))
 
     def infer(
-        self, base, wrist, state, prompt, noise=None
+        self, base, wrist, state, prompt, noise=None, rtc=None
     ) -> Tuple[np.ndarray, np.ndarray, dict]:
+        return self._call(self._infer_impl, base, wrist, state, prompt, noise, rtc)
+
+    def infer_async(self, base, wrist, state, prompt, noise=None, rtc=None):
+        if self._executor is None:
+            raise RuntimeError("async inference requires threaded InProcessBackend")
+        return self._executor.submit(self._infer_impl, base, wrist, state, prompt, noise, rtc)
+
+    def _infer_impl(self, base, wrist, state, prompt, noise, rtc):
         result = self._policy.infer(
-            _observation(base, wrist, state, prompt, self._keys), noise=noise
+            _observation(base, wrist, state, prompt, self._keys), noise=noise, rtc=rtc
         )
         actions = np.asarray(result["actions"], dtype=np.float32)
         if self._is_gr00t:
@@ -562,23 +598,36 @@ class InProcessBackend:
             "server_processor_seconds": max(0.0, total_ms - model_ms) / 1000.0,
         }
 
-    def reset(self) -> None:
-        """Start a new episode: drop any state the policy carries across calls."""
+    def _reset_impl(self) -> None:
         reset = getattr(self._policy, "reset", None)
         if callable(reset):
             reset()
 
-    def close(self) -> None:
-        close = getattr(self._policy, "close", None)
+    def reset(self) -> None:
+        self._call(self._reset_impl)
+
+    def _close_impl(self) -> None:
+        policy, self._policy = self._policy, None
+        close = getattr(policy, "close", None)
         if callable(close):
             close()
+        del policy
+        gc.collect()
+
+    def close(self) -> None:
+        self._call(self._close_impl)
+        if self._executor is not None:
+            self._executor.shutdown(wait=True)
+            self._executor = None
 
 
 def build_backend(args: argparse.Namespace) -> Backend:
     keys = resolve_wire_keys(args)
     if args.backend == "websocket":
+        if getattr(args, "rtc_mode", None):
+            raise RuntimeError("RTC rollouts need --backend in-process")
         return WebsocketBackend(args.host, args.port, args.precision, keys)
-    return InProcessBackend(args, keys)
+    return InProcessBackend(args, keys, threaded=getattr(args, "rtc_mode", None) == "async")
 
 
 # --- rollout ------------------------------------------------------------------
@@ -599,6 +648,8 @@ def run_episode(
     replan_steps: int = REPLAN_STEPS,
     settle_gripper: float = -1.0,
     max_steps: int = MAX_STEPS,
+    video_path: Optional[pathlib.Path] = None,
+    video_fps: float = 20.0,
 ) -> dict:
     episode_started = time.perf_counter()
     env.reset()
@@ -611,6 +662,9 @@ def run_episode(
     dummy_action = [0.0] * 6 + [settle_gripper]
     for _ in range(WAIT_STEPS):
         observation, _, _, _ = env.step(dummy_action)
+
+    video = libero_video.EpisodeVideoRecorder(video_path, fps=video_fps)
+    video.add_observation(observation)
 
     action_plan: collections.deque[np.ndarray] = collections.deque()
     success = False
@@ -710,11 +764,13 @@ def run_episode(
 
         action = action_plan.popleft()
         observation, _, done, _ = env.step(action.tolist())
+        video.add_observation(observation)
         action_steps += 1
         if done:
             success = True
             break
 
+    video.close()
     return {
         "status": "completed",
         "suite": suite,
@@ -740,6 +796,300 @@ def run_episode(
         "seed": seed,
         "max_steps": max_steps,
         "replan_steps": replan_steps,
+    }
+
+
+# --- RLinf-style Real-Time Chunking (RTC) rollout ----------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class RtcConfig:
+    """RLinf RTC rollout configuration.
+
+    Mirrors RLinf's ``RTCEnvWorker`` + ``RTCMultiStepRolloutWorker``:
+    - After executing ``min_exec_horizon`` steps of the current chunk, launch the
+      next chunk inference asynchronously with ``prev_remaining = original[consumed:]``
+      and ``delay_steps = max(delay_buffer)`` (sliding window of size ``delay_buffer_size``).
+    - In ``emulated`` mode, the new chunk arrives after ``emulated_delay`` steps
+      (deterministic schedule for reproducible ablation).
+    - In ``async`` mode, inference runs on the policy's worker thread while the
+      main thread steps the env at ``control_hz``; optional ``chunk_pause_seconds``
+      or real wall-clock pacing measures real latency overlap.
+    """
+
+    mode: str
+    emulated_delay: int
+    control_hz: float
+    min_exec_horizon: int
+    initial_delay_steps: int
+    delay_buffer_size: int
+    guidance_clip: float
+    replan_steps: int
+    guidance_enabled: bool
+
+    @property
+    def label(self) -> str:
+        return f"rlinf-rtc-{self.mode}" if self.guidance_enabled else f"rlinf-async-{self.mode}"
+
+    def signature(self) -> str:
+        delay = (
+            f"d={self.emulated_delay}"
+            if self.mode == "emulated"
+            else f"hz={self.control_hz:g}"
+        )
+        return (
+            f"{self.label}:{delay},min_exec={self.min_exec_horizon},"
+            f"init_d={self.initial_delay_steps},buf={self.delay_buffer_size},"
+            f"clip={self.guidance_clip:g},replan={self.replan_steps},"
+            f"guided={int(self.guidance_enabled)}"
+        )
+
+    def describe(self) -> dict:
+        return {
+            "mode": self.mode,
+            "emulated_delay": self.emulated_delay,
+            "control_hz": self.control_hz,
+            "min_exec_horizon": self.min_exec_horizon,
+            "initial_delay_steps": self.initial_delay_steps,
+            "delay_buffer_size": self.delay_buffer_size,
+            "guidance_clip": self.guidance_clip,
+            "replan_steps": self.replan_steps,
+            "guidance_enabled": self.guidance_enabled,
+        }
+
+
+def rtc_config_from_args(args: argparse.Namespace) -> Optional[RtcConfig]:
+    if not getattr(args, "rtc_mode", None):
+        return None
+    return RtcConfig(
+        mode=args.rtc_mode,
+        emulated_delay=args.rtc_delay,
+        control_hz=args.control_hz,
+        min_exec_horizon=args.rtc_min_exec_horizon,
+        initial_delay_steps=args.rtc_initial_delay_steps,
+        delay_buffer_size=args.rtc_delay_buffer_size,
+        guidance_clip=args.rtc_guidance_clip,
+        replan_steps=args.replan_steps,
+        guidance_enabled=not args.rtc_no_guidance,
+    )
+
+
+def run_episode_rtc(
+    env,
+    initial_state: np.ndarray,
+    suite: str,
+    task_id: int,
+    trial_id: int,
+    prompt: str,
+    backend: Backend,
+    transport: str,
+    seed: int,
+    cfg: RtcConfig,
+    settle_gripper: float = -1.0,
+    max_steps: int = MAX_STEPS,
+    video_path: Optional[pathlib.Path] = None,
+    video_fps: float = 20.0,
+) -> dict:
+    """One episode following RLinf's ``RTCEnvWorker.evaluate`` loop."""
+    episode_started = time.perf_counter()
+    env.reset()
+    reset_backend = getattr(backend, "reset", None)
+    if callable(reset_backend):
+        reset_backend()
+    observation = env.set_init_state(initial_state)
+    dummy_action = [0.0] * 6 + [settle_gripper]
+    for _ in range(WAIT_STEPS):
+        observation, _, _, _ = env.step(dummy_action)
+
+    success = False
+    action_steps = 0
+    replans = 0
+    starved = 0
+    latencies: list = []
+    delays_predicted: list = []
+    delays_real: list = []
+    video = libero_video.EpisodeVideoRecorder(video_path, fps=video_fps)
+    video.add_observation(observation)
+    delay_buffer = collections.deque([cfg.initial_delay_steps], maxlen=cfg.delay_buffer_size)
+    model_seconds = 0.0
+    server_processor_seconds = 0.0
+    preprocess_seconds = 0.0
+    period = 1.0 / cfg.control_hz
+    next_tick: Optional[float] = None
+
+    def observe():
+        nonlocal preprocess_seconds
+        started = time.perf_counter()
+        images = libero_images(
+            observation["agentview_image"], observation["robot0_eye_in_hand_image"]
+        )
+        state = backend.state_from_observation(observation)
+        preprocess_seconds += time.perf_counter() - started
+        return images[0], images[1], state
+
+    def pace():
+        nonlocal next_tick
+        next_tick += period
+        remaining = next_tick - time.perf_counter()
+        if remaining > 0:
+            time.sleep(remaining)
+        else:
+            next_tick = time.perf_counter()
+
+    def account(timing):
+        nonlocal model_seconds, server_processor_seconds
+        model_seconds += float(timing.get("model_seconds", 0.0))
+        server_processor_seconds += float(timing.get("server_processor_seconds", 0.0))
+
+    # Bootstrap first chunk synchronously (matches RLinf RTCEnvWorker bootstrap).
+    b_base, b_wrist, b_state = observe()
+    b_started = time.perf_counter()
+    cur_actions, cur_norm, b_timing = backend.infer(b_base, b_wrist, b_state, prompt)
+    latencies.append(time.perf_counter() - b_started)
+    account(b_timing)
+    replans += 1
+    cur_idx = 0
+    cur_len = int(cur_actions.shape[0])
+
+    pending_emulated = None
+    steps_until_ready = 0
+    pending_future = None
+    launch_started = 0.0
+    request_start_step = 0
+
+    if cfg.mode == "async":
+        next_tick = time.perf_counter()
+
+    while action_steps < max_steps:
+        if cfg.mode == "emulated" and pending_emulated is not None and steps_until_ready <= 0:
+            actions, normalized, timing = pending_emulated
+            observed_delay = cfg.emulated_delay
+            delay_buffer.append(observed_delay)
+            delays_real.append(observed_delay)
+            cur_actions = actions
+            cur_norm = normalized
+            cur_len = int(cur_actions.shape[0])
+            cur_idx = observed_delay
+            account(timing)
+            pending_emulated = None
+        elif cfg.mode == "async" and pending_future is not None and pending_future.done():
+            actions, normalized, timing = pending_future.result()
+            latencies.append(time.perf_counter() - launch_started)
+            observed_delay = max(action_steps - request_start_step, 0)
+            delay_buffer.append(observed_delay)
+            delays_real.append(observed_delay)
+            cur_actions = actions
+            cur_norm = normalized
+            cur_len = int(cur_actions.shape[0])
+            cur_idx = observed_delay
+            account(timing)
+            pending_future = None
+
+        has_pending = (
+            pending_emulated is not None if cfg.mode == "emulated" else pending_future is not None
+        )
+        if not has_pending and cur_idx >= cfg.min_exec_horizon:
+            predicted_delay = (
+                cfg.emulated_delay if cfg.mode == "emulated" else int(max(delay_buffer))
+            )
+            delays_predicted.append(predicted_delay)
+            prev_remaining = cur_norm[cur_idx:] if cur_idx < cur_norm.shape[0] else None
+            rtc_kw = (
+                {
+                    "prev_remaining": np.ascontiguousarray(prev_remaining, dtype=np.float32),
+                    "delay_steps": int(predicted_delay),
+                    "guidance_clip": float(cfg.guidance_clip),
+                }
+                if (cfg.guidance_enabled and prev_remaining is not None and len(prev_remaining) > 0)
+                else None
+            )
+            base, wrist, state = observe()
+            request_start_step = action_steps
+            if cfg.mode == "emulated":
+                started = time.perf_counter()
+                pending_emulated = backend.infer(base, wrist, state, prompt, rtc=rtc_kw)
+                latencies.append(time.perf_counter() - started)
+                steps_until_ready = cfg.emulated_delay
+                replans += 1
+                if steps_until_ready <= 0:
+                    actions, normalized, timing = pending_emulated
+                    delay_buffer.append(0)
+                    delays_real.append(0)
+                    cur_actions = actions
+                    cur_norm = normalized
+                    cur_len = int(cur_actions.shape[0])
+                    cur_idx = 0
+                    account(timing)
+                    pending_emulated = None
+            else:
+                launch_started = time.perf_counter()
+                pending_future = backend.infer_async(base, wrist, state, prompt, rtc=rtc_kw)
+                replans += 1
+
+        if cur_idx >= cur_len:
+            # Chunk exhausted while next chunk is still in flight: hold robot (starved)
+            # or clamp if no request (should not happen).
+            starved += 1
+            action = cur_actions[cur_len - 1]
+        else:
+            action = cur_actions[cur_idx]
+
+        observation, _, done, _ = env.step(
+            action.tolist() if hasattr(action, "tolist") else action
+        )
+        video.add_observation(observation)
+        action_steps += 1
+        cur_idx += 1
+        if cfg.mode == "emulated" and pending_emulated is not None:
+            steps_until_ready -= 1
+        if done:
+            success = True
+            break
+        if cfg.mode == "async":
+            pace()
+
+    if pending_future is not None:
+        pending_future.result()
+
+    latency_ms = [value * 1000.0 for value in latencies]
+    video.close()
+    return {
+        "status": "completed",
+        "suite": suite,
+        "task_id": task_id,
+        "trial_id": trial_id,
+        "prompt": prompt,
+        "success": success,
+        "action_steps": action_steps,
+        "replans": replans,
+        "preprocess_seconds": preprocess_seconds,
+        "inference_seconds": float(sum(latencies)),
+        "model_seconds": model_seconds,
+        "server_processor_seconds": server_processor_seconds,
+        "websocket_transport_seconds": 0.0,
+        "elapsed_seconds": time.perf_counter() - episode_started,
+        "first_action_abs_checksum": None,
+        "warm_start": False,
+        "warm_start_alpha": None,
+        "warm_start_replans": 0,
+        "first_warm_noise_abs_checksum": None,
+        "transport": transport,
+        "image_input": "openpi_uint8_hwc",
+        "seed": seed,
+        "max_steps": max_steps,
+        "replan_steps": cfg.replan_steps,
+        "mode": cfg.label,
+        "rtc_signature": cfg.signature(),
+        "rtc": {
+            **cfg.describe(),
+            "action_horizon": int(cur_len),
+            "starved": starved,
+            "latency_ms_mean": (float(np.mean(latency_ms)) if latency_ms else None),
+            "latency_ms_max": (float(np.max(latency_ms)) if latency_ms else None),
+            "delay_predicted_last": (delays_predicted[-1] if delays_predicted else None),
+            "delay_real_mean": (float(np.mean(delays_real)) if delays_real else None),
+            "delay_real_max": (int(np.max(delays_real)) if delays_real else None),
+        },
     }
 
 
@@ -850,6 +1200,30 @@ def parse_args() -> argparse.Namespace:
         f"value; must be >= the {REPLAN_STEPS}-step replan stride)",
     )
     in_process.add_argument("--discrete-state", action="store_true", default=None)
+
+    rtc = parser.add_argument_group("real-time chunking (RLinf)")
+    rtc.add_argument(
+        "--rtc-mode", choices=("emulated", "async"), default=None,
+        help="run the RLinf-style RTC rollout; absent keeps the synchronous replan loop",
+    )
+    rtc.add_argument("--rtc-delay", type=int, default=3, help="emulated mode delay steps")
+    rtc.add_argument("--control-hz", type=float, default=20.0, help="async mode control frequency")
+    rtc.add_argument("--rtc-min-exec-horizon", type=int, default=2)
+    rtc.add_argument("--rtc-initial-delay-steps", type=int, default=1)
+    rtc.add_argument("--rtc-delay-buffer-size", type=int, default=8)
+    rtc.add_argument("--rtc-guidance-clip", type=float, default=5.0)
+    rtc.add_argument(
+        "--rtc-no-guidance", action="store_true",
+        help="run the same async/emulated loop without RTC guidance (ablation)",
+    )
+
+    parser.add_argument(
+        "--video-dir",
+        type=pathlib.Path,
+        default=None,
+        help="record one mp4 per finished episode (agentview | wrist) here",
+    )
+    parser.add_argument("--video-fps", type=float, default=20.0)
 
     warm = parser.add_argument_group("warm start")
     warm.add_argument(
@@ -967,26 +1341,33 @@ def main() -> None:
         for task_id in task_ids
         for trial_id in range(args.trials_per_task)
     }
+    rtc_cfg = rtc_config_from_args(args)
     ledger = completed_runs(
         args.results_jsonl,
         args.precision,
         max_steps=args.max_steps,
         replan_steps=args.replan_steps,
+        mode=rtc_cfg.label if rtc_cfg is not None else "sync",
+        rtc_signature=rtc_cfg.signature() if rtc_cfg is not None else None,
     )
     unexpected = set(ledger) - expected_keys
     if unexpected:
         raise ValueError(
             f"ledger contains runs outside requested scope: {sorted(unexpected)}"
         )
-    write_summary(
-        args.summary_json,
-        ledger,
-        expected_keys,
-        args.precision,
-        transport,
-        max_steps=args.max_steps,
-        replan_steps=args.replan_steps,
-    )
+    def summarize() -> None:
+        write_summary(
+            args.summary_json,
+            ledger,
+            expected_keys,
+            args.precision,
+            transport,
+            max_steps=args.max_steps,
+            replan_steps=args.replan_steps,
+            mode=rtc_cfg.label if rtc_cfg is not None else "sync",
+            rtc=rtc_cfg.describe() if rtc_cfg is not None else None,
+        )
+    summarize()
 
     backend = build_backend(args)
     print(f"backend={args.backend} metadata={backend.metadata}", flush=True)
@@ -1010,32 +1391,56 @@ def main() -> None:
                     for trial_id in pending:
                         for attempt in range(1, args.max_attempts + 1):
                             try:
-                                record = run_episode(
-                                    env,
-                                    initial_states[trial_id],
-                                    name,
-                                    task_id,
-                                    trial_id,
-                                    prompt,
-                                    backend,
-                                    transport,
-                                    args.seed,
-                                    args.warm_start,
-                                    args.warm_start_alpha,
-                                    args.replan_steps,
-                                    args.settle_gripper,
-                                    args.max_steps,
+                                episode_video = (
+                                    args.video_dir
+                                    / f"{name}__task{task_id}__trial{trial_id}"
+                                    f"__{'sync' if rtc_cfg is None else rtc_cfg.label}.mp4"
+                                    if args.video_dir is not None
+                                    else None
                                 )
+                                if rtc_cfg is None:
+                                    record = run_episode(
+                                        env,
+                                        initial_states[trial_id],
+                                        name,
+                                        task_id,
+                                        trial_id,
+                                        prompt,
+                                        backend,
+                                        transport,
+                                        args.seed,
+                                        args.warm_start,
+                                        args.warm_start_alpha,
+                                        args.replan_steps,
+                                        args.settle_gripper,
+                                        args.max_steps,
+                                        episode_video,
+                                        args.video_fps,
+                                    )
+                                else:
+                                    record = run_episode_rtc(
+                                        env,
+                                        initial_states[trial_id],
+                                        name,
+                                        task_id,
+                                        trial_id,
+                                        prompt,
+                                        backend,
+                                        transport,
+                                        args.seed,
+                                        rtc_cfg,
+                                        args.settle_gripper,
+                                        args.max_steps,
+                                        episode_video,
+                                        args.video_fps,
+                                    )
+                                if episode_video is not None:
+                                    record["video"] = str(episode_video)
                                 record["attempt"] = attempt
                                 record["precision"] = args.precision
                                 append_record(args.results_jsonl, record)
                                 ledger[(name, task_id, trial_id)] = record
-                                write_summary(
-                                    args.summary_json, ledger, expected_keys,
-                                    args.precision, transport,
-                                    max_steps=args.max_steps,
-                                    replan_steps=args.replan_steps,
-                                )
+                                summarize()
                                 print(
                                     f"{name} task={task_id} trial={trial_id} "
                                     f"success={record['success']} steps={record['action_steps']} "
@@ -1045,6 +1450,7 @@ def main() -> None:
                                 )
                                 break
                             except Exception as error:
+                                libero_video.close_all()
                                 failure = {
                                     "status": "technical_error",
                                     "suite": name,

@@ -25,7 +25,7 @@ use crate::registry;
 use crate::tts_trait::{GeneratedAudio, TtsRequest, TtsTrait};
 use crate::video::{GeneratedVideo, VideoRequest, VideoRuntime};
 use crate::vla::{
-    Action, ExecutionPolicy, InferenceSpec, PreparedInference, VlaRequest, VlaRuntime,
+    Action, ExecutionPolicy, InferenceSpec, PreparedInference, RtcApproxRequest, VlaRequest, VlaRuntime,
 };
 
 /// User-level precision policy. Hardware/tactic dispatch remains in kernels.
@@ -443,6 +443,15 @@ impl LoadedModel {
     /// callers that need host values without holding a backend handle.
     pub fn infer_host_f32(&self, request: &VlaRequest<'_>) -> Result<Vec<f32>> {
         self.vla()?.infer_host_f32(request)
+    }
+
+    /// Run a VLA inference with RLinf-style approximate RTC guidance.
+    pub fn infer_rtc_approx_host_f32(
+        &self,
+        request: &VlaRequest<'_>,
+        rtc: &RtcApproxRequest<'_>,
+    ) -> Result<Vec<f32>> {
+        self.vla()?.infer_rtc_approx_host_f32(request, rtc)
     }
 
     /// Run a VLA inference with optional model-local phase timings.

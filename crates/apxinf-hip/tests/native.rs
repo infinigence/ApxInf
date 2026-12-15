@@ -5252,3 +5252,45 @@ fn row_window_ada_gate_residual_matches_separate_tensors_exactly() {
         );
     }
 }
+
+
+#[test]
+fn rtc_approx_euler_matches_host_f32_formula() {
+    let ctx = ctx();
+    let arena = arena(&ctx);
+    let (rows, cols, steps) = (10usize, 32usize, 10usize);
+    let (state, state_h) = input(&ctx, &[rows, cols], 41, 1.0);
+    let (vel, vel_h) = input(&ctx, &[rows, cols], 42, 0.5);
+    let (target, target_h) = input(&ctx, &[rows, cols], 43, 1.0);
+    let mask_h: Vec<f32> = (0..rows)
+        .map(|r| if r < 2 { 1.0 } else if r < 5 { 0.3 } else { 0.0 })
+        .collect();
+    let mask_bf16: Vec<bf16> = mask_h.iter().map(|&v| bf16::from_f32(v)).collect();
+    let mask = ctx
+        .to_device(&Tensor::from_bf16(vec![rows], &mask_bf16).unwrap())
+        .unwrap();
+    let scales: Vec<f32> = (0..steps).map(|i| 5.0 / (i as f32 + 1.0)).collect();
+    let scale_dev = ctx
+        .to_device(&Tensor::from_f32(vec![steps], &scales).unwrap())
+        .unwrap();
+    let out = arena.tensor(vec![rows, cols], DType::BF16).unwrap();
+    let dt = -0.1f32;
+    let step = 2usize;
+
+    native::rtc_approx_euler(&ctx, &state, &vel, &target, &mask, dt, &scale_dev, step, &out)
+        .unwrap();
+    let got = host(&ctx, &out);
+
+    for r in 0..rows {
+        let m = bf16::from_f32(mask_h[r]).to_f32();
+        for c in 0..cols {
+            let idx = r * cols + c;
+            let x = bf16::from_f32(state_h[idx]).to_f32();
+            let v = bf16::from_f32(vel_h[idx]).to_f32();
+            let t = bf16::from_f32(target_h[idx]).to_f32();
+            let x_mean = x + dt * v;
+            let expected = bf16::from_f32(x_mean + scales[step] * (t - x_mean) * m).to_f32();
+            assert_eq!(got[idx].to_bits(), expected.to_bits(), "mismatch at ({r}, {c})");
+        }
+    }
+}

@@ -109,6 +109,19 @@ pub struct VlaMetadata<'a> {
     pub planning: Option<&'a PlanningOptions>,
 }
 
+/// RLinf-style approximate Real-Time Chunking guidance request.
+///
+/// The previous chunk's unexecuted suffix (`prev_remaining`, `[rows, action_dim]`)
+/// is matched over the overlap prefix with a hard mask on `[0, delay_steps)` and
+/// an exponential soft mask on `[delay_steps, overlap)`. Each denoising step pulls
+/// the Euler iterate directly toward the target without a backward VJP pass.
+#[derive(Clone, Copy, Debug)]
+pub struct RtcApproxRequest<'a> {
+    pub prev_remaining: &'a Tensor,
+    pub delay_steps: usize,
+    pub guidance_clip: f32,
+}
+
 /// Complete VLA request: an environment observation plus the model-generation
 /// input that is deliberately not part of the observation itself.
 #[derive(Clone, Copy, Debug)]
@@ -303,6 +316,27 @@ pub trait VlaRuntime {
     }
 
     fn infer(&self, request: &VlaRequest<'_>) -> Result<Action>;
+
+    /// Inference with RLinf-style approximate RTC guidance.
+    fn infer_rtc_approx(
+        &self,
+        _request: &VlaRequest<'_>,
+        _rtc: &RtcApproxRequest<'_>,
+    ) -> Result<Action> {
+        Err(Error::Other(
+            "RLinf-style RTC guidance is not supported by this runtime".into(),
+        ))
+    }
+
+    fn infer_rtc_approx_host_f32(
+        &self,
+        _request: &VlaRequest<'_>,
+        _rtc: &RtcApproxRequest<'_>,
+    ) -> Result<Vec<f32>> {
+        Err(Error::Other(
+            "RLinf-style RTC guidance is not supported by this runtime".into(),
+        ))
+    }
     fn prepare(&self, spec: &InferenceSpec) -> Result<Box<dyn PreparedInference>>;
 
     /// Prepare without tuning on placeholder data. Compatible runs do not

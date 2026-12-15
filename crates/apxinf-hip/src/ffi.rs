@@ -563,6 +563,18 @@ hip_abi! {
         dt: f32,
         stream: *mut c_void,
     );
+    fn apxinf_hip_native_rtc_approx_euler(
+        x: *const c_void,
+        v: *const c_void,
+        target: *const c_void,
+        mask: *const c_void,
+        y: *mut c_void,
+        rows: i64,
+        cols: i64,
+        dt: f32,
+        guidance_scale: *const c_void,
+        stream: *mut c_void,
+    );
     fn apxinf_hip_native_column_mask(
         x: *const c_void,
         mask: *const c_void,

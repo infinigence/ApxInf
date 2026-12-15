@@ -878,7 +878,13 @@ class Pi05Policy:
                 return rung
         return max_len
 
-    def infer(self, observation: Mapping[str, Any], *, noise: Optional[np.ndarray] = None) -> dict:
+    def infer(
+        self,
+        observation: Mapping[str, Any],
+        *,
+        noise: Optional[np.ndarray] = None,
+        rtc: Optional[Mapping[str, Any]] = None,
+    ) -> dict:
         """Run pre-pipeline -> model_runner -> post-pipeline on one raw observation dict.
 
         Returns ``actions`` (unnormalized ``float32`` ``[horizon, action_dim]``),
@@ -909,7 +915,22 @@ class Pi05Policy:
                 attention_mask = np.ones(real_len, dtype=np.uint8)
 
         model_started = time.perf_counter()
-        if attention_mask is not None:
+        if rtc is not None:
+            prev_remaining = np.ascontiguousarray(rtc["prev_remaining"], dtype=np.float32)
+            normalized = np.asarray(
+                self.model_runner.infer_rgb_rtc_approx(
+                    rgb,
+                    "nhwc",
+                    token_ids,
+                    prev_remaining,
+                    int(rtc["delay_steps"]),
+                    float(rtc.get("guidance_clip", 5.0)),
+                    noise=selected_noise,
+                    attention_mask=attention_mask,
+                ),
+                dtype=np.float32,
+            )
+        elif attention_mask is not None:
             normalized = np.asarray(
                 self.model_runner.infer_rgb(
                     rgb, "nhwc", token_ids, selected_noise, attention_mask=attention_mask

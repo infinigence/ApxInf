@@ -48,7 +48,7 @@ pub use attention::{
 pub use elementwise::{
     add_position, bias_activation, bias_gated_residual, column_mask, copy_columns, copy_row_range, copy_rows,
     copy_rows_strided, embedding,
-    euler_update, euler_update_masked, gather_rows, gather_rows_repeating,
+    euler_update, euler_update_masked, gather_rows, gather_rows_repeating, rtc_approx_euler,
     gather_rows_repeating_concat, gather_rows_repeating_concat_and_pool, gated_residual, gated_residual_at, geglu, geglu_transposed,
     rgb_to_patches,
     packed_silu_mul, pooled_query, scatter_rows, silu_mul,

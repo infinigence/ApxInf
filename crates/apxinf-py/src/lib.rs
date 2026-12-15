@@ -960,6 +960,19 @@ pub struct DecisionRunner {
     model_path: PathBuf,
 }
 
+/// Run `f` with the GIL released on this thread so other Python threads
+/// (e.g., an async rollout env loop) can run while HIP inference is in flight.
+fn without_gil<T>(py: Python<'_>, f: impl FnOnce() -> T) -> T {
+    struct Restore(*mut pyo3::ffi::PyThreadState);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            unsafe { pyo3::ffi::PyEval_RestoreThread(self.0) }
+        }
+    }
+    let _restore = Restore(unsafe { pyo3::ffi::PyEval_SaveThread() });
+    f()
+}
+
 #[pymethods]
 impl DecisionRunner {
     /// Load a decision model checkpoint.
@@ -1654,7 +1667,7 @@ impl ModelRunner {
             &latent,
             request_metadata(grids, attention_mask),
         );
-        let flat = self.model.infer_host_f32(&request).map_err(runtime_err)?;
+        let flat = without_gil(py, || self.model.infer_host_f32(&request)).map_err(runtime_err)?;
         self.action_array(py, flat)
     }
 
@@ -1672,7 +1685,7 @@ impl ModelRunner {
             rng,
             request_metadata(grids, attention_mask),
         );
-        let flat = self.model.infer_host_f32(&request).map_err(runtime_err)?;
+        let flat = without_gil(py, || self.model.infer_host_f32(&request)).map_err(runtime_err)?;
         self.action_array(py, flat)
     }
 
@@ -2355,6 +2368,87 @@ impl ModelRunner {
                 self.run_generated(py, observation, rng, grids.as_deref(), mask_vec.as_deref())
             }
         }
+    }
+
+    /// **L1** - `infer_rgb` with RLinf-style approximate RTC guidance.
+    #[pyo3(signature = (rgb_u8, layout, token_ids, prev_remaining, delay_steps, guidance_clip=5.0, noise=None, action_mask=None, state=None, image_grid_thw=None, attention_mask=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn infer_rgb_rtc_approx<'py>(
+        &self,
+        py: Python<'py>,
+        rgb_u8: PyReadonlyArrayDyn<'py, u8>,
+        layout: &str,
+        token_ids: PyReadonlyArray1<'py, u32>,
+        prev_remaining: PyReadonlyArray2<'py, f32>,
+        delay_steps: usize,
+        guidance_clip: f32,
+        noise: Option<PyReadonlyArrayDyn<'py, f32>>,
+        action_mask: Option<PyReadonlyArray2<'py, f32>>,
+        state: Option<PyReadonlyArray1<'py, f32>>,
+        image_grid_thw: Option<PyReadonlyArray2<'py, u32>>,
+        attention_mask: Option<PyReadonlyArray1<'py, u8>>,
+    ) -> PyResult<Bound<'py, PyArray2<f32>>> {
+        use apxinf_model::vla::RtcApproxRequest;
+        let (mut observation, grids) =
+            self.rgb_observation("infer_rgb_rtc_approx", rgb_u8, layout, token_ids, image_grid_thw)?;
+        let mask_vec = attention_mask
+            .map(|m| {
+                m.as_slice()
+                    .map_err(|_| PyValueError::new_err("apxinf_py.infer_rgb_rtc_approx: attention_mask must be C-contiguous uint8"))
+                    .map(|s| s.to_vec())
+            })
+            .transpose()?;
+        if let Some(ref m) = mask_vec {
+            if m.len() != observation.token_ids.len() {
+                return Err(PyValueError::new_err(format!(
+                    "apxinf_py.infer_rgb_rtc_approx: attention_mask length {} != token_ids length {}",
+                    m.len(),
+                    observation.token_ids.len()
+                )));
+            }
+        }
+        observation.action_mask = action_mask
+            .map(|value| self.action_mask_tensor(value))
+            .transpose()?;
+        if let Some(state) = state {
+            observation.state = Some(self.state_tensor(state)?);
+        }
+        let [horizon, action_dim] = self.action_shape();
+        let shape = prev_remaining.shape();
+        if shape[1] != action_dim || shape[0] == 0 || shape[0] > horizon {
+            return Err(PyValueError::new_err(format!(
+                "apxinf_py.infer_rgb_rtc_approx: prev_remaining must be [1..={horizon}, {action_dim}], got [{}, {}]",
+                shape[0], shape[1]
+            )));
+        }
+        let data = prev_remaining.as_slice().map_err(|_| {
+            PyValueError::new_err(
+                "apxinf_py.infer_rgb_rtc_approx: prev_remaining must be C-contiguous float32",
+            )
+        })?;
+        let previous = Tensor::from_f32(Shape::new(vec![shape[0], shape[1]]), data)
+            .map_err(runtime_err)?;
+        let rtc = RtcApproxRequest {
+            prev_remaining: &previous,
+            delay_steps,
+            guidance_clip,
+        };
+        let metadata = request_metadata(grids.as_deref(), mask_vec.as_deref());
+        let flat = match noise {
+            Some(noise) => {
+                let latent = self.noise_tensor(noise)?;
+                let request = VlaRequest::provided_with_metadata(&observation, &latent, metadata);
+                without_gil(py, || self.model.infer_rtc_approx_host_f32(&request, &rtc))
+                    .map_err(runtime_err)?
+            }
+            None => {
+                let rng = self.next_sampling_rng()?;
+                let request = VlaRequest::generated_with_metadata(&observation, rng, metadata);
+                without_gil(py, || self.model.infer_rtc_approx_host_f32(&request, &rtc))
+                    .map_err(runtime_err)?
+            }
+        };
+        self.action_array(py, flat)
     }
 
     /// **L1** raw-RGB inference for stateful, fixed-view VLA runtimes.
