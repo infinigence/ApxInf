@@ -35,7 +35,7 @@ There is no Python `AutoModel` binding or Python PI0.5 network class.
 | `llama/` | `GeneralLlama` in `general.rs`, family weights and decode graph; legacy `LlamaModel` remains in `model.rs` |
 | `qwen_drive/` | Planning VLA: `load.rs`, `model/mod.rs`, one `model/blocks/bf16.rs`, `model_runner/` execution state/local GDN graphs, and `weights/`; [scope and current limits](qwen-drive-benchmark.md) |
 | `qwen3vl/` | `GeneralQwen3VL` in `general.rs`, text/vision weights, vision computation and family-specific multimodal/decode state |
-| `cuda_qwen3_asr/` | Self-contained CUDA Qwen3-ASR-1.7B BF16 runtime (`AsrTrait`): `config.rs`, `weights.rs`, `model/{frontend,encoder,decoder,decode_step}`, `model_runner/{mod,decode}`; GPU-resident frontend through decoder prefill + `DecodeGraph` and `PreparedAsr` capture; [scope and validation](qwen3-asr.md) |
+| `cuda_qwen3_asr/` | Self-contained CUDA Qwen3-ASR-1.7B BF16 runtime (`AsrTrait`): `config.rs`, `weights.rs`, `model/{frontend,encoder,decoder,decode_step}`, `model_runner/{mod,decode}`; GPU-resident frontend through decoder prefill + `DecodeGraph` with device-side token handoff and host-controlled EOS boundary, plus `PreparedAsr` capture; [scope and validation](qwen3-asr.md) |
 
 New VLA code names forward computation `Model` and execution ownership
 `ModelRunner`. These are roles inside the family, not new shared base classes.

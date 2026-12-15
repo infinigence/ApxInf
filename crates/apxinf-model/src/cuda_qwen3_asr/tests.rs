@@ -177,9 +177,9 @@ fn read_bf16(ctx: &Context, tensor: &Tensor) -> Result<Vec<f32>> {
         .collect())
 }
 
-/// Print diff stats and assert max abs error below `tol`.
+/// Print diff stats and assert all values are finite with max abs error below
+/// `tol`.
 fn assert_close(label: &str, ours: &[f32], reference: &[f32], tol: f32) {
-    let (max_err, mean, max_at) = stats(ours, reference);
     assert_eq!(
         ours.len(),
         reference.len(),
@@ -187,11 +187,17 @@ fn assert_close(label: &str, ours: &[f32], reference: &[f32], tol: f32) {
         ours.len(),
         reference.len()
     );
+    for (name, values) in [("actual", ours), ("reference", reference)] {
+        if let Some((i, &value)) = values.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+            panic!("{label}: {name} value at [{i}] is not finite: {value}");
+        }
+    }
+    let (max_err, mean, max_at) = stats(ours, reference);
     println!(
         "{label}: max |err| = {max_err:.4} at [{max_at}], mean |err| = {mean:.5} (tol {tol})"
     );
     assert!(
-        max_err <= tol,
+        max_err.is_finite() && max_err <= tol,
         "{label}: max |err| {max_err:.4} at [{max_at}] exceeds tol {tol}"
     );
 }
@@ -203,6 +209,9 @@ fn stats(ours: &[f32], reference: &[f32]) -> (f32, f64, usize) {
     let mut max_at = 0usize;
     for (i, (a, b)) in ours.iter().zip(reference).enumerate() {
         let err = (a - b).abs();
+        if !err.is_finite() {
+            return (f32::INFINITY, f64::INFINITY, i);
+        }
         if err > max_err {
             max_err = err;
             max_at = i;
@@ -210,6 +219,42 @@ fn stats(ours: &[f32], reference: &[f32]) -> (f32, f64, usize) {
         sum_err += err as f64;
     }
     (max_err, sum_err / ours.len().max(1) as f64, max_at)
+}
+
+/// The comparator must reject NaN/Inf in either input instead of silently
+/// keeping `max_err == 0.0`.
+#[test]
+fn assert_close_rejects_non_finite_values() {
+    use std::panic::catch_unwind;
+    assert_close("finite", &[1.0, 2.0], &[1.0, 2.0], 1e-6);
+    assert!(
+        catch_unwind(|| assert_close("nan_actual", &[1.0, f32::NAN], &[1.0, 1.0], 1.0)).is_err(),
+        "NaN in actual values must fail the comparator"
+    );
+    assert!(
+        catch_unwind(|| assert_close("nan_reference", &[1.0, 1.0], &[1.0, f32::NAN], 1.0)).is_err(),
+        "NaN in reference values must fail the comparator"
+    );
+    assert!(
+        catch_unwind(|| assert_close(
+            "inf_actual",
+            &[1.0, f32::INFINITY],
+            &[1.0, 1.0],
+            1.0
+        ))
+        .is_err(),
+        "Inf in actual values must fail the comparator"
+    );
+    assert!(
+        catch_unwind(|| assert_close(
+            "inf_reference",
+            &[1.0, 1.0],
+            &[1.0, f32::NEG_INFINITY],
+            1.0
+        ))
+        .is_err(),
+        "Inf in reference values must fail the comparator"
+    );
 }
 
 /// 30 s speech fixture (`f32`, 16 kHz) inside the fixture directory.

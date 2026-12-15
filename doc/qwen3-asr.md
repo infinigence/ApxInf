@@ -33,7 +33,9 @@ The converter emits:
     tokens), matching Hugging Face `Qwen3ASRFeatureExtractor(padding=True)`.
 - **Language / Task**: v1 supports `language="Chinese"` and `task="transcribe"`.
 - **Prompt**: built internally (`<|im_start|>system...<|audio_start|>...<|audio_pad|>...<|asr_text|>`).
-  Requests to `AsrRunner` must pass an empty `prompt_token_ids`.
+  Rust `AsrRequest` callers must pass an empty `prompt_token_ids`; the Python
+  `AsrRunner.transcribe` binding has no `prompt_token_ids` parameter and passes
+  an empty slice internally.
 
 ## Execution Architecture & Lifecycle
 
@@ -48,18 +50,53 @@ Every neural step executes on CUDA with zero CPU tensor roundtrips inside infere
    `ops::elementwise::add`, 24 transformer encoder layers with windowed non-causal attention,
    `ln_post`, and 2-layer GELU multimodal projector.
 3. **Text Decoder + CUDA Graph Capture** (`cuda_qwen3_asr/model/decoder.rs`,
-   `cuda_qwen3_asr/model_runner/decode.rs`): 28-layer Qwen3 decoder with persistent KV cache
-   (`KV_CAPACITY = 1024`), per-step `DecodeGraph` replay, and fixed-shape `AsrTrait::prepare`
+   `cuda_qwen3_asr/model/decode_step.rs`, `cuda_qwen3_asr/model_runner/decode.rs`):
+   28-layer Qwen3 decoder with persistent KV cache (`KV_CAPACITY = 1024`),
+   per-step `DecodeGraph` replay, and fixed-shape `AsrTrait::prepare`
    (`Qwen3AsrPrepared`):
    - `AsrTrait::prepare` captures the entire `frontend -> encoder -> prefill` chain into one CUDA
      Graph (`PreparedPhase` `stage_phase`) and captures the full 28-layer decode step (embedding
-     gather through `lm_head` + `argmax`) into a second CUDA Graph (`DecodeGraph`), replayed per
-     generated token until dynamic EOS stopping (since `apxinf-cuda-new` does not expose a CUDA
-     conditional WHILE graph node). Per-step host traffic during decode is limited to the 4-byte
-     token/position update and 4-byte argmax readback for the EOS check.
-   - Ad-hoc `AsrTrait::transcribe` caches stage `ExecutionSession` instances by `(padded_samples,
-     valid_frames)` for variable input lengths and uses the captured `DecodeGraph` by default
-     (`APXINF_QWEN3ASR_GRAPH=0` selects eager decode).
+     gather through `lm_head` + `argmax` + device-side token handoff) into a second CUDA Graph
+     (`DecodeGraph`).
+   - **Device-side token handoff**: the decode step ends with a graph-captured D2D copy of the
+     greedy argmax (`ws.index -> ws.token`), and the first replay is seeded by a D2D copy from
+     prefill's argmax tensor (`prefill_ws.index`). The next-step input token id therefore stays on
+     device and is never uploaded from the host between replays.
+   - **Host-controlled EOS boundary**: `apxinf-cuda-new` exposes fixed-DAG CUDA Graph capture/launch
+     only (`cudaGraphInstantiate`/`cudaGraphLaunch`; no conditional WHILE node), and ASR stops
+     dynamically on EOS with variable output length, so the host replays `DecodeGraph` per token
+     and checks EOS. Per-step host traffic is exactly:
+     1. **4-byte argmax readback**: `copy_to_host_on(ctx.stream())` (stream-ordered
+        `cudaMemcpyAsync(D2H)` + `cudaStreamSynchronize` on the producing context stream) to read
+        the greedy token id for the EOS/bounds check;
+     2. **4-byte position loop counter upload**: `set_position` writes the next loop position to
+        `ws.positions` via `copy_from_host_on(ctx.stream())`;
+     3. **8-byte mapped attention metadata write**: `KvCacheDecodeMeta::update` writes
+        `[valid_key_tokens, query_start]` (two `u32`s) into host-mapped device memory.
+     The text tokenizer runs once on CPU after generation ends.
+   - **Why not a single whole-loop CUDA Graph**: a graph spanning all decode steps would have to
+     unroll `max_new_tokens` (up to 512) steps because the captured DAG cannot branch on EOS;
+     that would execute speculative steps past EOS (violating the no-speculative-work rule and
+     hurting latency). All tensor computation stays on the GPU with zero CPU intermediate
+     roundtrips; only the stopping control above crosses the boundary. Relative to
+     `doc/model-execution-wiring.md` (`Accelerator port acceptance`), this is a scoped
+     host-controlled EOS stopping boundary analogous to the native Qwen3-TTS CustomVoice
+     precedent; maintainer confirmation for the ASR family is requested in PR #219.
+   - **Measured per-step decode timing** (`APXINF_QWEN3ASR_TIMING=1`, debug `cargo test` build,
+     47 decode replays producing the 48 output tokens of the 30 s speech fixture; `gpu_replay` is
+     CUDA-event GPU duration, `host_sync_overhead = wall - gpu_replay`):
+     - Thor1 (`sm_110`): E2E graph avg wall **22.35 ms/step**, `gpu_replay` **22.09 ms**,
+       `host_sync_overhead` **0.27 ms**; prepared 30 s avg **21.14 ms/step**, `gpu_replay`
+       **21.05 ms**, `host_sync_overhead` **0.09 ms**.
+     - Orin1 (`sm_87`): E2E graph avg wall **30.54 ms/step**, `gpu_replay` **28.73 ms**,
+       `host_sync_overhead` **1.80 ms**; prepared 30 s avg **30.09 ms/step**, `gpu_replay`
+       **28.80 ms**, `host_sync_overhead` **1.29 ms**.
+     Host time in this debug build is an upper bound; the GPU replay dominates each step.
+   - Ad-hoc `AsrTrait::transcribe` (eager path, also `APXINF_QWEN3ASR_GRAPH=0`) caches stage
+     `ExecutionSession` instances by `(padded_samples, valid_frames)` for variable input lengths
+     and uses the captured `DecodeGraph` by default. The ad-hoc stage session retains only the
+     single most recent `(padded_samples, valid_frames)` profile: a request whose length maps to a
+     different key drops and re-prepares that session.
 
 ## Python API
 
@@ -87,6 +124,23 @@ runner.prepare(audio_samples=480_000, prompt_tokens=408, max_new_tokens=512)
 out = runner.transcribe(waveform_f32_16khz, language="Chinese")
 runner.clear_prepared()
 ```
+
+`AsrRunner` contract details:
+
+- `transcribe(waveform, language, task="transcribe", max_new_tokens=512)` has **no**
+  `prompt_token_ids` parameter; the binding fills an empty slice and Qwen3-ASR builds its
+  prompt internally.
+- `prepare(audio_samples, prompt_tokens, max_new_tokens=512)` captures fixed-shape graphs for
+  that exact profile. While a plan is prepared, `transcribe` requires
+  `waveform.len() == audio_samples` exactly and rejects `max_new_tokens` above the prepared
+  bound. `prompt_tokens` must equal the internally built prompt length for that audio length.
+  To change the audio length, call `prepare` again (replaces the active plan) or
+  `clear_prepared()`.
+- `max_new_tokens` is an upper bound: generation can stop early on EOS (or the decoder position
+  limit), as reported by `stopped_reason`.
+- Without an active prepared plan, eager `transcribe` accepts variable lengths; its ad-hoc
+  stage `ExecutionSession` keeps only the most recent `(padded_samples, valid_frames)` profile
+  and replaces it when the audio length changes.
 
 ## Validation
 

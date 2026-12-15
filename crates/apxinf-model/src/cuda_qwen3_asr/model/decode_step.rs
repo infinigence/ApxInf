@@ -4,6 +4,7 @@
 
 use apxinf_core::{Error, Result, Shape};
 use apxinf_cuda_new::ops::{self, ArgmaxArgs, KvCacheAttentionArgs};
+use apxinf_cuda_new::transfers::copy_cuda_to_cuda;
 use apxinf_cuda_new::CudaContext as Context;
 
 use crate::cuda_qwen3_asr::config::*;
@@ -13,8 +14,10 @@ use crate::cuda_qwen3_asr::model::decoder::{
 use crate::cuda_qwen3_asr::weights::Weights;
 
 /// One decode step, from the persistent token tensor to the argmax in
-/// `ws.index`. No host synchronization, no allocation, no H2D copy:
-/// everything position-dependent is read on the device.
+/// `ws.index`, followed by the device-to-device handoff of that argmax into
+/// `ws.token` for the next step. No host synchronization, no allocation, no
+/// H2D copy: everything position-dependent is read on the device, and the
+/// next input token id stays on device inside the captured graph.
 ///
 /// `position` (the cache row this step writes) is a host-side parameter used
 /// only to seed the attention spec and its prepare-time metadata write; the
@@ -218,5 +221,10 @@ pub(crate) fn step_body(
     gemm_weight_into(ctx, weights, &last, "text.lm_head.w", &mut ws.logits)?;
     ops::argmax(ctx, ArgmaxArgs::new(&ws.logits, &ws.index))
         .map_err(|e| Error::Other(format!("argmax: {e}")))?;
+    // Device-side handoff: the greedy argmax becomes the next step's input
+    // token inside the captured graph (graph-safe D2D copy on the context
+    // stream), so the host never uploads the token id between replays.
+    copy_cuda_to_cuda(ctx, &ws.index, &ws.token)
+        .map_err(|e| Error::Other(format!("token handoff: {e}")))?;
     Ok(())
 }

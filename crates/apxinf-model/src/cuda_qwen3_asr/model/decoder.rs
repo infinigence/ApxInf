@@ -109,20 +109,18 @@ pub(crate) fn add_rms_norm_into(
     Ok(())
 }
 
-/// Device I32 `[1]` -> host value.
+/// Device I32 `[1]` -> host value via a stream-ordered readback.
 ///
-/// The readback is preceded by a device-wide barrier: the context stream is
-/// non-blocking, so a legacy-default-stream `cudaMemcpy` after
-/// `ctx.synchronize()` has no ordering against it and can observe a stale
-/// value (the same hazard `tests.rs` documents for the mel readback).
+/// `copy_to_host_on` enqueues the 4-byte `cudaMemcpyAsync(D2H)` after all
+/// earlier work on `ctx.stream()` (so the producing argmax kernel establishes
+/// the completion dependency) and synchronizes that stream before returning.
+/// This avoids the device-wide barrier + legacy-default-stream `cudaMemcpy`
+/// hazard on multi-device hosts.
 pub(crate) fn id_to_host(ctx: &Context, tensor: &Tensor) -> Result<i32> {
-    let _ = ctx;
-    apxinf_cuda_new::transfers::synchronize_device()
-        .map_err(|e| Error::Other(format!("id read sync: {e}")))?;
     let buffer = CudaBuffer::from_tensor(tensor).map_err(Error::Cuda)?;
     let mut bytes = [0u8; 4];
     buffer
-        .copy_to_host(&mut bytes)
+        .copy_to_host_on(&mut bytes, ctx.stream())
         .map_err(|e| Error::Other(format!("id read: {e}")))?;
     Ok(i32::from_le_bytes(bytes))
 }
@@ -137,7 +135,7 @@ pub(crate) fn id_to_host(ctx: &Context, tensor: &Tensor) -> Result<i32> {
 /// no captured graph, no change to any numerical path. Both switches are
 /// cached in a `OnceLock`, so the disabled case costs two atomic loads per
 /// step.
-pub(crate) fn dump_logits_step(_ctx: &Context, ws: &StepWorkspace) -> Result<()> {
+pub(crate) fn dump_logits_step(ctx: &Context, ws: &StepWorkspace) -> Result<()> {
     use std::sync::OnceLock;
     static LOGITS_PATH: OnceLock<Option<String>> = OnceLock::new();
     let logits_path: Option<String> = LOGITS_PATH
@@ -150,17 +148,13 @@ pub(crate) fn dump_logits_step(_ctx: &Context, ws: &StepWorkspace) -> Result<()>
     if logits_path.is_none() && hidden_path.is_none() {
         return Ok(());
     }
-    // Device-wide barrier: the legacy memcpy below has no ordering against
-    // the crate's non-blocking context stream (see tests.rs).
-    apxinf_cuda_new::transfers::synchronize_device()
-        .map_err(|e| Error::Other(format!("dump sync: {e}")))?;
     use std::io::Write;
     if let Some(path) = logits_path {
         let buffer = CudaBuffer::from_tensor(&ws.logits).map_err(Error::Cuda)?;
         let n: usize = ws.logits.shape().dims().iter().product::<usize>() * 2;
         let mut bytes = vec![0u8; n];
         buffer
-            .copy_to_host(&mut bytes)
+            .copy_to_host_on(&mut bytes, ctx.stream())
             .map_err(|e| Error::Other(format!("logits read: {e}")))?;
         let mut f = std::fs::OpenOptions::new()
             .create(true)
@@ -175,7 +169,7 @@ pub(crate) fn dump_logits_step(_ctx: &Context, ws: &StepWorkspace) -> Result<()>
         let n: usize = ws.final_norm.shape().dims().iter().product::<usize>() * 2;
         let mut bytes = vec![0u8; n];
         buffer
-            .copy_to_host(&mut bytes)
+            .copy_to_host_on(&mut bytes, ctx.stream())
             .map_err(|e| Error::Other(format!("hidden read: {e}")))?;
         let mut f = std::fs::OpenOptions::new()
             .create(true)
@@ -314,8 +308,10 @@ pub(crate) struct StepWorkspace {
     /// Argmax index `[1]`, DType::I32.
     pub(crate) index: Tensor,
     /// Next token id `[1]` I32, persistent device tensor. The embedding
-    /// gather reads it directly, so a captured graph stays valid while the
-    /// host rewrites its contents between replays.
+    /// gather reads it directly. With a captured decode graph, the previous
+    /// step's argmax is copied into this buffer device-to-device inside the
+    /// graph (`ws.index -> ws.token`), and the first step is seeded by a
+    /// device-to-device copy from prefill's argmax tensor.
     pub(crate) token: Tensor,
     /// Current position `[1]` I32, persistent device tensor. Read by the
     /// RoPE kernels and by the KV-cache row scatter at kernel runtime.
@@ -354,8 +350,8 @@ impl StepWorkspace {
     }
 
     /// Rewrite the persistent token tensor from the host (4-byte H2D ordered
-    /// on the context stream; called between graph replays / eager steps,
-    /// never during capture).
+    /// on the context stream; used only to seed capture / the eager fallback,
+    /// never between graph replays).
     ///
     /// The upload must be ordered on the context stream, not the legacy
     /// default stream: graph replay and the eager launches run on the
@@ -368,6 +364,18 @@ impl StepWorkspace {
             .copy_from_host_on(&token.to_le_bytes(), ctx.stream())
             .map_err(|e| Error::Other(format!("token upload: {e}")))?;
         Ok(())
+    }
+
+    /// Copy a device I32 `[1]` token id into the persistent token tensor on
+    /// the context stream (graph-safe D2D, no host roundtrip). Used to seed
+    /// the first decode replay from prefill's argmax output.
+    pub(crate) fn set_token_device(
+        &mut self,
+        ctx: &Context,
+        source: &Tensor,
+    ) -> Result<()> {
+        copy_cuda_to_cuda(ctx, source, &self.token)
+            .map_err(|e| Error::Other(format!("token device copy: {e}")))
     }
 
     /// Rewrite the persistent position tensor from the host (same contract).

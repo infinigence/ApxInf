@@ -35,6 +35,11 @@ pub struct AsrContract {
 #[derive(Clone, Copy, Debug)]
 pub struct AsrRequest<'a> {
     /// Canonical mono waveform.
+    ///
+    /// When a prepared plan is active, the length must match
+    /// `AsrSpec::audio_samples` exactly; changing the length requires
+    /// re-preparing or clearing the prepared plan. Eager transcription accepts
+    /// variable lengths within the runtime contract.
     pub waveform: &'a [f32],
     /// Explicit language (e.g. `"zh"`). `None` performs language auto-detection
     /// when the family supports it; families without detection reject it.
@@ -43,8 +48,16 @@ pub struct AsrRequest<'a> {
     pub task: Option<&'a str>,
     /// Complete decoder prefix token ids, including the decoder start token,
     /// language and task tokens as applicable. The policy layer constructs it.
+    ///
+    /// The Python `AsrRunner.transcribe` binding does not expose this
+    /// parameter and always passes `&[]`. Families that build their prompt
+    /// internally (e.g. Qwen3-ASR) reject non-empty prompt ids.
     pub prompt_token_ids: &'a [u32],
     /// Upper bound on generated tokens (the prefix is not counted).
+    ///
+    /// Generation may stop earlier when the model emits EOS or reaches its
+    /// decoder position limit. A prepared plan also rejects values larger
+    /// than `AsrSpec::max_new_tokens`.
     pub max_new_tokens: usize,
 }
 
@@ -75,21 +88,37 @@ pub struct AsrTranscription {
 /// Fixed request profile for explicit preparation.
 ///
 /// Every field which changes allocation, kernel dispatch, or graph topology is
-/// part of the profile. Runtime values such as waveform samples and prompt
-/// token ids may change between replays within the prepared capacities.
+/// part of the profile. The prepared plan matches the profile's input shape
+/// exactly: CUDA Qwen3-ASR requires each replay's waveform length to equal
+/// `audio_samples` and rejects requests whose `max_new_tokens` exceeds the
+/// prepared bound (generation may still stop earlier on EOS). Runtime values
+/// (waveform samples) may change between replays; changing the audio length
+/// requires preparing a new plan or clearing the active prepared plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AsrSpec {
-    /// Waveform capacity; the Whisper family admits exactly its 30 s window.
+    /// Exact waveform sample count admitted by the prepared plan. CUDA
+    /// Qwen3-ASR matches this exactly; a different length is rejected.
     pub audio_samples: usize,
-    /// Prompt prefix length the prepared path admits.
+    /// Exact prompt prefix length admitted by the prepared plan. For families
+    /// that build the prompt internally (Qwen3-ASR) this must equal the prompt
+    /// length implied by `audio_samples`; Python callers do not supply prompt
+    /// token ids.
     pub prompt_tokens: usize,
-    /// Maximum generated tokens per replay (fixes decode loop trip counts).
+    /// Upper bound on generated tokens per replay. EOS or the decoder position
+    /// limit may stop generation earlier.
     pub max_new_tokens: usize,
 }
 
 /// A prepared, fixed-shape transcription plan.
 pub trait PreparedAsr {
     fn spec(&self) -> &AsrSpec;
+
+    /// Execute a request against the prepared profile.
+    ///
+    /// Requests that do not match the prepared shape (for example a different
+    /// waveform sample count or `max_new_tokens` above the prepared bound)
+    /// must fail explicitly. Generation may stop before `max_new_tokens` when
+    /// EOS is produced.
     fn run(&self, request: &AsrRequest<'_>) -> Result<AsrTranscription>;
 }
 
@@ -102,11 +131,17 @@ pub trait AsrTrait {
     fn contract(&self) -> AsrContract;
 
     /// Eager transcription. Implementations keep all model computation on the
-    /// declared device after the waveform upload.
+    /// declared device after the waveform upload. Variable input lengths are
+    /// accepted within the runtime contract; CUDA Qwen3-ASR's ad-hoc stage
+    /// `ExecutionSession` retains only the single most recent
+    /// `(padded_samples, valid_frames)` profile, replacing it when the input
+    /// length changes.
     fn transcribe(&self, request: &AsrRequest<'_>) -> Result<AsrTranscription>;
 
     /// Prepare a fixed profile. Implementations that have not adopted explicit
-    /// preparation fail clearly instead of pretending readiness.
+    /// preparation fail clearly instead of pretending readiness. A prepared
+    /// plan is tied to its exact `AsrSpec`; changing audio length requires
+    /// preparing a new plan or clearing the active plan.
     fn prepare(&self, _spec: &AsrSpec) -> Result<Box<dyn PreparedAsr>> {
         Err(apxinf_core::Error::Other(
             "explicit ASR preparation is not supported by this runtime".into(),

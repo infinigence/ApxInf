@@ -13,8 +13,12 @@
 //!   exactly the precondition capture needs; the per-head q/k norm outputs
 //!   move from fresh allocations into fixed `q_normed`/`k_normed` buffers.
 //! * **Token id and position as device values** — persistent `[1]` I32
-//!   tensors (`ws.token`, `ws.positions`) rewritten by 4-byte host copies
-//!   between replays; the embedding gather and both RoPE kernels read them
+//!   tensors (`ws.token`, `ws.positions`). The next input token id is handed
+//!   off entirely on device: [`step_body`] ends with a graph-captured D2D
+//!   copy from the argmax output `ws.index` into `ws.token`, and the first
+//!   replay is seeded by a D2D copy from prefill's argmax tensor. The host
+//!   only updates the 4-byte position loop counter (`ws.positions`) between
+//!   replays; the embedding gather and both RoPE kernels read these tensors
 //!   at kernel runtime.
 //! * **KV-cache row write** — `ops::cache_append_row` scatters one row at
 //!   the index read from device memory, replacing the host-offset
@@ -24,9 +28,11 @@
 //!   `[valid_key_tokens, query_start]` read from fixed-address
 //!   [`KvCacheDecodeMeta`].
 //! * **Greedy token** — `ops::argmax` writes into the persistent `ws.index`
-//!   inside the graph; the host reads it back after each replay (the single
-//!   per-step sync, which also orders the next step's metadata update
-//!   against attention kernels still in flight).
+//!   inside the graph; the host reads it back after each replay via the
+//!   stream-ordered `copy_to_host_on(ctx.stream())` (the single per-step
+//!   sync, which also orders the next step's metadata/position updates
+//!   against attention kernels still in flight) solely to check EOS and stop
+//!   bounds. Text tokenization runs once on CPU after generation ends.
 //!
 //! Capture runs in `DecodeGraph::capture` via
 //! [`PreparedPhase::prepare_and_capture`]: the prepare traversal executes the
@@ -37,7 +43,8 @@
 //! (nested sessions are rejected), so the model runs frontend + encoder +
 //! prefill under its relaxed session and only then captures.
 
-use apxinf_core::{Error, Result};
+use apxinf_core::{Error, Result, Tensor};
+use apxinf_cuda_new::profiler::CudaEventTimer;
 use apxinf_cuda_new::{CudaContext as Context, ExecutionSession, PreparedPhase};
 
 use crate::cuda_qwen3_asr::config::*;
@@ -109,6 +116,32 @@ pub(crate) struct DecodeGraph {
     phase: PreparedPhase,
 }
 
+/// Host-observed timing components of one replayed decode step (microseconds
+/// unless noted). Only collected when `APXINF_QWEN3ASR_TIMING` is set.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct StepTiming {
+    /// Mapped attention-metadata write + 4-byte position loop-counter upload.
+    pub(crate) publish_us: u64,
+    /// Host enqueue time of `PreparedPhase::replay()`.
+    pub(crate) launch_us: u64,
+    /// Stream-ordered 4-byte argmax readback (`copy_to_host_on` + stream
+    /// synchronize); includes waiting for the replay to complete.
+    pub(crate) readback_wait_us: u64,
+    /// GPU execution duration between CUDA events bracketing the replay.
+    pub(crate) gpu_ms: Option<f64>,
+}
+
+#[derive(Default)]
+struct ReplayTotals {
+    steps: usize,
+    wall_us: u64,
+    publish_us: u64,
+    launch_us: u64,
+    readback_wait_us: u64,
+    gpu_ms: f64,
+    gpu_samples: usize,
+}
+
 impl DecodeGraph {
     /// Capture the decode step for `first_token` writing cache row
     /// `first_position`.
@@ -147,40 +180,127 @@ impl DecodeGraph {
         Ok(Self { phase })
     }
 
-    /// Replay one decode step: `token` at cache row `position`, greedy next
-    /// token back on the host.
+    /// Replay one decode step at cache row `position`; returns the greedy next
+    /// token on the host (used only for the EOS / stop-bounds check).
     ///
-    /// The metadata update is safe against the previous replay: `step` is
-    /// only ever called after the previous step's `id_to_host` synchronized
-    /// the stream.
+    /// The next-step input token is already in `ws.token` on device: the
+    /// previous replay's argmax was copied device-to-device at the end of the
+    /// captured step (`decode_step::step_body`), and the first replay is
+    /// seeded from prefill's argmax tensor by [`Decoder::replay_graph`].
+    /// Per-step host traffic is therefore limited to:
+    ///
+    /// * an 8-byte write to the host-mapped attention metadata
+    ///   (`[valid_key_tokens, query_start]`),
+    /// * a 4-byte position loop-counter upload (`ws.positions`) on the
+    ///   context stream,
+    /// * a 4-byte stream-ordered argmax readback for the EOS check.
+    ///
+    /// The metadata/position updates are safe against the previous replay:
+    /// `step` is only ever called after the previous step's `id_to_host`
+    /// synchronized the context stream.
     pub(crate) fn step(
         &self,
         ctx: &Context,
         ws: &mut StepWorkspace,
-        token: i32,
         position: usize,
     ) -> Result<i32> {
+        self.step_inner(ctx, ws, position, false, None)
+            .map(|(next, _)| next)
+    }
+
+    /// [`Self::step`] with per-component timing (`publish` / `launch` /
+    /// `readback` host walls and optional CUDA-event GPU duration).
+    fn step_timed(
+        &self,
+        ctx: &Context,
+        ws: &mut StepWorkspace,
+        position: usize,
+        gpu_timer: Option<&CudaEventTimer>,
+    ) -> Result<(i32, StepTiming)> {
+        self.step_inner(ctx, ws, position, true, gpu_timer)
+    }
+
+    fn step_inner(
+        &self,
+        ctx: &Context,
+        ws: &mut StepWorkspace,
+        position: usize,
+        measure: bool,
+        gpu_timer: Option<&CudaEventTimer>,
+    ) -> Result<(i32, StepTiming)> {
+        let mut timing = StepTiming::default();
+        let t_publish = if measure {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         ws.decode_meta
             .update(position + 1, position)
             .map_err(|e| Error::Other(format!("decode meta update: {e}")))?;
-        ws.set_token(ctx, token)?;
         ws.set_position(ctx, position)?;
+        if let Some(t) = t_publish {
+            timing.publish_us = t.elapsed().as_micros() as u64;
+        }
+        let t_launch = if measure {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+        let mut gpu_event_started = false;
+        if let Some(timer) = gpu_timer {
+            if timer.start(ctx).is_ok() {
+                gpu_event_started = true;
+            }
+        }
         self.phase.replay()?;
+        if gpu_event_started {
+            if let Some(timer) = gpu_timer {
+                if timer.stop(ctx).is_err() {
+                    gpu_event_started = false;
+                }
+            }
+        }
+        if let Some(t) = t_launch {
+            timing.launch_us = t.elapsed().as_micros() as u64;
+        }
+        let t_readback = if measure {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         let next = id_to_host(ctx, &ws.index)?;
+        if let Some(t) = t_readback {
+            timing.readback_wait_us = t.elapsed().as_micros() as u64;
+        }
+        if gpu_event_started {
+            if let Some(timer) = gpu_timer {
+                if let Ok(ms) = timer.elapsed_ms() {
+                    timing.gpu_ms = Some(ms);
+                }
+            }
+        }
         crate::cuda_qwen3_asr::model::decoder::dump_logits_step(ctx, ws)?;
-        Ok(next)
+        Ok((next, timing))
     }
 }
 
 impl Decoder {
-    /// Replay a pre-captured [`DecodeGraph`] from prefill's `first_token` and
-    /// `prompt_len` without touching [`Weights`] or capturing again. Shared
-    /// between [`Self::generate_graph`] and `Qwen3AsrPrepared::run`.
+    /// Replay a pre-captured [`DecodeGraph`] from prefill's `first_token`
+    /// without touching [`Weights`] or capturing again. Shared between
+    /// [`Self::generate_graph`] and `Qwen3AsrPrepared::run`.
+    ///
+    /// `first_token_tensor` is the device I32 `[1]` argmax tensor produced by
+    /// prefill (holding the same value as `first_token`, which the caller read
+    /// on the host for the EOS / bounds check). It seeds `ws.token` via a
+    /// device-to-device copy on the context stream, so the first replay
+    /// consumes the token with no H2D token upload; later replays get their
+    /// token from the captured `ws.index -> ws.token` copy.
     pub(crate) fn replay_graph(
         &self,
         ctx: &Context,
         graph: &DecodeGraph,
         ws: &mut StepWorkspace,
+        first_token_tensor: &Tensor,
         first_token: i32,
         prompt_len: usize,
         max_new_tokens: usize,
@@ -203,39 +323,118 @@ impl Decoder {
             return Ok(generated);
         }
 
+        // Seed the first decode step's device token buffer from prefill's
+        // argmax tensor (graph-safe D2D on the context stream; the caller's
+        // stream-ordered `id_to_host` already completed the prefill stream).
+        ws.set_token_device(ctx, first_token_tensor)?;
+
+        let timing = std::env::var("APXINF_QWEN3ASR_TIMING").is_ok();
+        let gpu_timer = if timing {
+            CudaEventTimer::new().ok()
+        } else {
+            None
+        };
+        let mut totals = ReplayTotals::default();
+
         // First decode step. When called right after capture this replays the
         // step the prepare traversal already ran — idempotent (same token,
         // same cache row, same logits) — keeping one path across capture and
         // prepared replay.
-        let mut next = graph.step(ctx, ws, first_token, prompt_len)?;
+        let mut next = self.replay_step(
+            ctx,
+            graph,
+            ws,
+            prompt_len,
+            timing,
+            gpu_timer.as_ref(),
+            &mut totals,
+        )?;
         let mut position = prompt_len + 1;
-        let timing = std::env::var("APXINF_QWEN3ASR_TIMING").is_ok();
-        let mut steps: usize = 0;
-        let mut step_us: u128 = 0;
         loop {
             if eos_tokens.contains(&(next as u32)) {
                 generated.push(next as u32);
-                return Ok(generated);
+                break;
             }
             generated.push(next as u32);
             if generated.len() >= max_new_tokens {
-                return Ok(generated);
+                break;
             }
             if position + 1 >= KV_CAPACITY {
                 // Position cap: stop without consuming another row.
-                return Ok(generated);
+                break;
             }
-            let t_step = std::time::Instant::now();
-            next = graph.step(ctx, ws, next, position)?;
-            step_us += t_step.elapsed().as_micros();
-            steps += 1;
+            next = self.replay_step(
+                ctx,
+                graph,
+                ws,
+                position,
+                timing,
+                gpu_timer.as_ref(),
+                &mut totals,
+            )?;
             position += 1;
-            if timing && steps % 16 == 0 {
+        }
+        if timing && totals.steps > 0 {
+            let steps = totals.steps as f64;
+            let avg_wall = totals.wall_us as f64 / steps;
+            let avg_publish = totals.publish_us as f64 / steps;
+            let avg_launch = totals.launch_us as f64 / steps;
+            let avg_readback = totals.readback_wait_us as f64 / steps;
+            if totals.gpu_samples > 0 {
+                let avg_gpu = totals.gpu_ms * 1000.0 / totals.gpu_samples as f64;
                 eprintln!(
-                    "[qwen3-asr] decode replay {steps} cumulative={:?}",
-                    std::time::Duration::from_micros(step_us as u64)
+                    "[qwen3-asr] decode replay: steps={} total={:.3}ms avg={:.1}us/step gpu_replay={:.1}us/step host_sync_overhead={:.1}us/step (publish={:.1}us launch={:.1}us readback_sync={:.1}us)",
+                    totals.steps,
+                    totals.wall_us as f64 / 1000.0,
+                    avg_wall,
+                    avg_gpu,
+                    (avg_wall - avg_gpu).max(0.0),
+                    avg_publish,
+                    avg_launch,
+                    avg_readback,
+                );
+            } else {
+                eprintln!(
+                    "[qwen3-asr] decode replay: steps={} total={:.3}ms avg={:.1}us/step (publish={:.1}us launch={:.1}us readback_sync={:.1}us)",
+                    totals.steps,
+                    totals.wall_us as f64 / 1000.0,
+                    avg_wall,
+                    avg_publish,
+                    avg_launch,
+                    avg_readback,
                 );
             }
+        }
+        Ok(generated)
+    }
+
+    fn replay_step(
+        &self,
+        ctx: &Context,
+        graph: &DecodeGraph,
+        ws: &mut StepWorkspace,
+        position: usize,
+        timing: bool,
+        gpu_timer: Option<&CudaEventTimer>,
+        totals: &mut ReplayTotals,
+    ) -> Result<i32> {
+        if timing {
+            let t_step = std::time::Instant::now();
+            let (next, component) = graph.step_timed(ctx, ws, position, gpu_timer)?;
+            totals.wall_us += t_step.elapsed().as_micros() as u64;
+            totals.steps += 1;
+            totals.publish_us += component.publish_us;
+            totals.launch_us += component.launch_us;
+            totals.readback_wait_us += component.readback_wait_us;
+            if let Some(ms) = component.gpu_ms {
+                totals.gpu_ms += ms;
+                totals.gpu_samples += 1;
+            }
+            Ok(next)
+        } else {
+            let next = graph.step(ctx, ws, position)?;
+            totals.steps += 1;
+            Ok(next)
         }
     }
 
@@ -269,18 +468,28 @@ impl Decoder {
         }
 
         // Split borrows: capture needs caches+ws+weights, replays need
-        // graph+ws.
-        let DecodeState { caches, ws, graph, .. } = state;
+        // graph+ws+prefill's argmax tensor.
+        let DecodeState {
+            caches,
+            ws,
+            graph,
+            prefill_ws,
+        } = state;
         if graph.is_none() {
             let captured =
                 DecodeGraph::capture(ctx, weights, caches, ws, first_token, prompt_len)?;
             *graph = Some(captured);
         }
+        let first_token_tensor = &prefill_ws
+            .as_ref()
+            .ok_or_else(|| Error::Other("qwen3-asr prefill workspace missing".into()))?
+            .index;
         let graph = graph.as_ref().expect("captured above");
         self.replay_graph(
             ctx,
             graph,
             ws,
+            first_token_tensor,
             first_token,
             prompt_len,
             max_new_tokens,
@@ -343,11 +552,13 @@ impl Decoder {
         }
     }
 
-    /// One eager decode step: publish the token/position, run
+    /// One eager decode step: publish the token/position (4-byte H2D on the
+    /// context stream; eager is the explicit fallback, not the prepared
+    /// graph path), run
     /// [`crate::cuda_qwen3_asr::model::decode_step::step_body`], and read the
-    /// greedy next token back (the `id_to_host` sync is also what orders the
-    /// next step's `KvCacheDecodeMeta` update against kernels still in
-    /// flight).
+    /// greedy next token back (the stream-ordered `id_to_host` sync is also
+    /// what orders the next step's `KvCacheDecodeMeta` update against kernels
+    /// still in flight).
     fn step_fast(
         &self,
         ctx: &Context,

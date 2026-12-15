@@ -730,8 +730,10 @@ impl SpeechRunner {
 }
 /// ASR model runner (qwen3-asr, etc.). Loads via `AutoModel` and exposes
 /// `transcribe(waveform, language, task, max_new_tokens)` returning generated
-/// token ids plus stop metadata. Tokenizer loading and text decoding stay in
-/// the policy layer.
+/// token ids plus stop metadata, plus optional fixed-profile preparation via
+/// `prepare` / `clear_prepared`. There is no `prompt_token_ids` parameter:
+/// families that build their prompt internally receive an empty slice.
+/// Tokenizer loading and text decoding stay in the policy layer.
 #[pyclass(unsendable)]
 pub struct AsrRunner {
     model: LoadedModel,
@@ -780,6 +782,19 @@ impl AsrRunner {
     }
 
     /// Capture fixed-shape CUDA graphs for `AsrSpec(audio_samples, prompt_tokens, max_new_tokens)`.
+    ///
+    /// * `audio_samples` — exact waveform sample count that every `transcribe`
+    ///   call must supply while this prepared plan is active.
+    /// * `prompt_tokens` — exact prompt length for that audio length. For
+    ///   Qwen3-ASR the prompt is built internally from the audio length, so
+    ///   this must match the runtime's computed prompt length.
+    /// * `max_new_tokens` — upper bound on generated tokens; generation may
+    ///   stop earlier on EOS.
+    ///
+    /// The prepared plan replaces any previously prepared plan. A prepared
+    /// `transcribe` with a different waveform length (or a `max_new_tokens`
+    /// above this bound) is rejected; call `prepare` again or
+    /// `clear_prepared()` to change the audio length.
     #[pyo3(signature = (audio_samples, prompt_tokens, max_new_tokens=512))]
     fn prepare(
         &self,
@@ -802,7 +817,10 @@ impl AsrRunner {
         Ok(())
     }
 
-    /// Drop any active prepared ASR plan and revert `transcribe` to the eager path.
+    /// Drop any active prepared ASR plan and revert `transcribe` to the eager
+    /// path (variable audio lengths are again accepted, at the cost of
+    /// preparing the stage session). Also used to change audio length after
+    /// `prepare` without immediately preparing another plan.
     fn clear_prepared(&self) {
         self.prepared.replace(None);
     }
@@ -815,14 +833,22 @@ impl AsrRunner {
     /// Run one transcription request.
     ///
     /// * `waveform` — 1-D float32 numpy array, mono, already at the
-    ///   contract's sample rate (16 kHz). Non-empty shorter inputs are padded;
-    ///   longer or empty inputs are rejected.
+    ///   contract's sample rate (16 kHz). Eager calls accept non-empty inputs
+    ///   up to the contract window (shorter inputs are padded; longer or empty
+    ///   inputs are rejected). With an active `prepare`, the sample count must
+    ///   equal the prepared `audio_samples` exactly; a different length
+    ///   requires re-preparing or `clear_prepared()`.
     /// * `language` — explicit language code (e.g. `"Chinese"`); required by
     ///   families without detection.
     /// * `task` — `"transcribe"` (default).
     /// * `max_new_tokens` — upper bound on generated tokens (default 512, the
     ///   converted checkpoint's generation_config bound; clamped to the KV
-    ///   decode room).
+    ///   decode room). Generation may stop earlier on EOS or the decoder
+    ///   position limit; with an active `prepare`, values above the prepared
+    ///   bound are rejected.
+    ///
+    /// There is no `prompt_token_ids` parameter: the binding passes an empty
+    /// slice and families such as Qwen3-ASR build their prompt internally.
     ///
     /// Returns a dict with:
     /// * `token_ids` — list[int] of generated ids (prefix excluded, EOS

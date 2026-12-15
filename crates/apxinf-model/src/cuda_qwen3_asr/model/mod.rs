@@ -60,7 +60,9 @@ fn finish_transcription(generated: Vec<u32>, max_new_tokens: usize) -> AsrTransc
 /// Keyed by `(padded_samples, valid_frames)`: both together determine the
 /// frontend frame count, audio token count, prompt length, and encoder window
 /// layout. A repeated key replays prepared executions instead of re-preparing
-/// operators on every transcription.
+/// operators on every transcription. Only the single most recent profile is
+/// retained: a transcription whose length maps to a different key replaces
+/// (drops) the previous session's prepared executions.
 struct StageSession {
     padded_samples: usize,
     valid_frames: usize,
@@ -524,6 +526,7 @@ impl PreparedAsr for Qwen3AsrPrepared {
             &self.ctx,
             &self.decode_graph,
             &mut decode_ws,
+            &self.prefill_ws.index,
             first_token,
             self.spec.prompt_tokens,
             effective,
