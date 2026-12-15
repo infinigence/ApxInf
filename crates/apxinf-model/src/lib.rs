@@ -1,6 +1,7 @@
 //! LLM model architectures and abstractions.
 
 mod accelerator;
+pub mod bounded_cache;
 pub mod auto;
 pub mod builtin;
 pub mod cuda_cosmos_policy;

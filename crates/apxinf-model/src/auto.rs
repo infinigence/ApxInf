@@ -67,6 +67,9 @@ pub struct LoadOptions {
     /// Copies die with their last execution/graph; retired bases can transition
     /// in place. Some(0) fixes canonical without additional copies.
     pub weight_layout_budget_bytes: Option<usize>,
+    /// Qwen38 retained vision-encoder features. None uses 128 MiB / 64 entries;
+    /// Some(0) disables caching, including identity readback and hashing.
+    pub encoder_cache_budget_bytes: Option<usize>,
     /// Additional named model artifacts that are not embedded in the primary
     /// checkpoint. Model loaders must reject missing or unknown required
     /// assets instead of discovering them through process-global state.
@@ -232,11 +235,16 @@ impl LoadedModel {
     }
 
     pub fn prepare_images(
-        &self, tokens: &[u32], images: &[crate::vision_preprocess::DecodedImage], limit: usize,
+        &self,
+        tokens: &[u32],
+        images: &[crate::vision_preprocess::DecodedImage],
+        limit: usize,
     ) -> Result<crate::vision_preprocess::PreparedVision> {
         match self {
             Self::Text { model, .. } => model.prepare_images(tokens, images, limit),
-            _ => Err(Error::Other("decoded image generation needs a text runtime".into())),
+            _ => Err(Error::Other(
+                "decoded image generation needs a text runtime".into(),
+            )),
         }
     }
 
@@ -573,6 +581,18 @@ impl AutoModel {
             }
         };
 
+        if options.encoder_cache_budget_bytes.is_some()
+            && !(matches!(device, Device::Cuda(_))
+                && matches!(
+                    model_name,
+                    "qwen38" | "qwen3_8" | "qwen3_5" | "qwen3_5_text"
+                ))
+        {
+            return Err(Error::Other(format!(
+                "model {model_name} does not support encoder_cache_budget_bytes on {device:?}"
+            )));
+        }
+
         if options.model_variant.is_some() && !supports_model_variant(model_name, device) {
             return Err(Error::Other(format!(
                 "model {model_name} does not yet support model_variant"
@@ -636,7 +656,9 @@ impl AutoModel {
             #[cfg(feature = "cuda")]
             return crate::cuda_minimax_h3_image::load::load_with_cuda_new(path, device, options);
             #[cfg(not(feature = "cuda"))]
-            return Err(Error::Other("MiniMax-H3-Image requires CUDA support".into()));
+            return Err(Error::Other(
+                "MiniMax-H3-Image requires CUDA support".into(),
+            ));
         }
 
         register_builtin_models();
@@ -892,6 +914,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn encoder_cache_option_rejects_unsupported_families_and_devices() {
+        for (name, device) in [
+            ("llama", Device::Cuda(0)),
+            ("qwen38", Device::Cpu),
+            ("qwen38", Device::Metal(0)),
+        ] {
+            let options = LoadOptions {
+                model_name: Some(name.into()),
+                encoder_cache_budget_bytes: Some(0),
+                ..Default::default()
+            };
+            let error = AutoModel::load_model(device, "missing-checkpoint", &options)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                error.contains("does not support encoder_cache_budget_bytes"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn qwen38_preprocessing_variants_reach_the_family_loader() {
         for name in ["qwen38", "qwen3_8", "qwen3_5", "qwen3_5_text"] {
             assert!(supports_model_variant(name, Device::Cuda(0)), "{name}");
@@ -1137,11 +1182,7 @@ mod tests {
     #[test]
     fn gr00t_hip_resolves_from_config_json_through_the_registry() {
         let path = temporary_directory("gr00t-hip-routing");
-        std::fs::write(
-            path.join("config.json"),
-            r#"{"model_type": "Gr00tN1d7"}"#,
-        )
-        .unwrap();
+        std::fs::write(path.join("config.json"), r#"{"model_type": "Gr00tN1d7"}"#).unwrap();
         assert_eq!(
             AutoModel::detect_model_name(&path).unwrap(),
             "Gr00tN1d7",
