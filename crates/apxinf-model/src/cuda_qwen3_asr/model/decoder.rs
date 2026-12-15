@@ -647,47 +647,10 @@ impl Decoder {
         )
     }
 
-    pub(crate) fn prefill(
-        &self,
-        ctx: &Context,
-        weights: &mut Weights,
-        caches: &mut KvCaches,
-        prefill_ws: &mut Option<PrefillWorkspace>,
-        ids: &[i32],
-        audio_embeds: &Tensor,
-        audio_offset: usize,
-        n_audio: usize,
-    ) -> Result<i32> {
-        let tokens = ids.len();
-        if audio_offset + n_audio > tokens {
-            return Err(Error::Other(format!(
-                "audio region [{audio_offset}, {}+{n_audio}) overruns the prompt length {tokens}",
-                audio_offset
-            )));
-        }
-        if audio_embeds.shape().dims() != [n_audio, TXT_HIDDEN] {
-            return Err(Error::Other(format!(
-                "audio embeds shape {:?} does not match [{n_audio}, {TXT_HIDDEN}]",
-                audio_embeds.shape().dims()
-            )));
-        }
-
-        // A different shape signature (prompt length T) drops and rebuilds the
-        // workspace, which keeps any input up to 30 s correct; equal lengths
-        // rebuild nothing and keep every address.
-        if prefill_ws.as_ref().map_or(true, |w| w.tokens != tokens) {
-            *prefill_ws = Some(PrefillWorkspace::alloc(ctx, tokens)?);
-        }
-        let ws = prefill_ws.as_mut().expect("allocated above");
-
-        self.prepare_prefill_inputs(ctx, ws, ids)?;
-        self.prefill_device(ctx, weights, caches, ws, audio_embeds, audio_offset, n_audio)?;
-        id_to_host(ctx, &ws.index)
-    }
-
     /// The embedding gather writes into the persistent `ws.hidden[0]`, and the
     /// prompt ids are rewritten into the persistent `ws.ids` (no
     /// per-transcription allocation, stable gather input address).
+    #[cfg(test)]
     pub(crate) fn embed_into(
         &self,
         ctx: &Context,
@@ -713,6 +676,7 @@ impl Decoder {
     /// because workspace buffers are overwritten in place and a shallow clone
     /// would follow those writes. Only prefill calls this; the decode loops
     /// live in `model_runner::decode`.
+    #[cfg(test)]
     pub(crate) fn layers_staged(
         &self,
         ctx: &Context,
@@ -954,6 +918,7 @@ impl Decoder {
     /// Row `row` of `final_hidden` -> lm_head logits + greedy argmax, both
     /// written into caller-provided workspace buffers. Shared by the eager
     /// prefill path and the parity tests.
+    #[cfg(test)]
     pub(crate) fn logits_argmax_into(
         &self,
         ctx: &Context,

@@ -147,6 +147,7 @@ impl Frontend {
     /// Run the frontend on a device-resident F32 waveform (`[MIN_SAMPLES..=SAMPLES]`,
     /// padded to the effective HF length) with `valid_frames` leading mel frames
     /// computed and remaining rows of `[3000, 128]` BF16 zeroed on-device.
+    #[cfg(test)]
     pub fn run(&self, ctx: &Context, waveform: &Tensor, valid_frames: usize) -> Result<Tensor> {
         let mut out = ctx.allocate_output(Shape::new(vec![FRAMES, MEL_BINS]), DTYPE)?;
         let mut ws = FrontendWorkspace::alloc(ctx, valid_frames)?;
