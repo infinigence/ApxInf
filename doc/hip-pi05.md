@@ -95,6 +95,33 @@ python scripts/eval_libero.py --backend in-process --device hip:0 --precision bf
   --model-dir <flashvla-checkpoint> --action-horizon 10 ...
 ```
 
+An ordinary (non-streaming) pi05 checkpoint can run RLinf-style approximate
+RTC guidance. It adds no backward pass: each flow step pulls the Euler iterate
+toward the previous chunk's unexecuted suffix with a hard/soft mask and a
+clipped guidance scale. `scripts/eval_libero.py` implements the RLinf async
+scheduler in both deterministic and real-async modes:
+
+```sh
+# deterministic emulated delay (d = 3 steps)
+python scripts/eval_libero.py --backend in-process --device hip:0 --precision bf16 \
+  --model-dir <pi05-checkpoint> --norm-stats <checkpoint>/norm_stats.json \
+  --action-horizon 10 --rtc-mode emulated --rtc-delay 3 \
+  --rtc-min-exec-horizon 2 --rtc-guidance-clip 5.0
+
+# real asynchronous replanning at 20 Hz
+python scripts/eval_libero.py --backend in-process --device hip:0 --precision bf16 \
+  --model-dir <pi05-checkpoint> --norm-stats <checkpoint>/norm_stats.json \
+  --action-horizon 10 --rtc-mode async --control-hz 20 \
+  --rtc-min-exec-horizon 2 --rtc-initial-delay-steps 3 --rtc-guidance-clip 5.0
+```
+
+Add `--rtc-no-guidance` to run the same schedule without guidance (ablation),
+and `--video-dir <dir>` to record per-episode agent+wrist mp4s. RTC applies only
+to the non-streaming flow loop: a FlashVLA/streaming checkpoint rejects guided
+inference instead of silently ignoring it. `APXINF_PI05_RTC_PRELOAD=0` turns
+off the eager RTC graph capture at model load (default on) and falls back to
+capturing on the first guided call.
+
 `maturin develop --uv` is needed in a `uv` venv (no pip). The tokenizer crate
 builds `sentencepiece-sys` with cmake; `pip install cmake` into the venv if the
 host has none. ROCm 7.2's device linker on Ubuntu 26.04 needs the libxml2
@@ -460,6 +487,77 @@ Not done:
   forward). Overlapping inference with action execution is a separate concern
   and is not part of this change.
 
+## RLinf-style approximate RTC (2026-12-14)
+
+RLinf's RTC guidance (`rlinf/models/embodiment/openpi/sampling/rtc_guidance.py`)
+is training-free approximate real-time chunking: no backward VJP pass through
+the action expert. Each flow step pulls the Euler iterate toward the previous
+chunk's unexecuted suffix:
+
+```
+x_mean = x + dt * v
+y      = x_mean + guidance_scale * (target - x_mean) * mask[row]
+```
+
+The mask is `1` on `[0, min(delay_steps, overlap))` and decays exponentially
+(`c_i * expm1(c_i) / (e - 1)`) on `[delay_steps, overlap)`; `guidance_scale` is
+`min((1 - paper_tau) / max(paper_tau + 1e-4, 1e-4), guidance_clip)` with
+`paper_tau = step / num_flow_steps`. The async scheduler follows
+`rlinf/workers/env/rtc_env_worker.py`: replan when nothing is pending and the
+current chunk index reaches `min_exec_horizon` (default 2), and on arrival use
+`observed_delay` (the control steps actually elapsed during inference) as the
+new chunk index. `eval_libero.py` implements both deterministic
+`--rtc-mode emulated --rtc-delay d` and real 20 Hz `--rtc-mode async
+--control-hz f`.
+
+Execution (`kernels/rtc_approx.hip`, `hip_pi05/rtc_approx.rs`,
+`model_runner/prepare.rs`):
+
+- `rtc_approx_euler` computes the guided Euler update in one elementwise
+  kernel. `guidance_scale` is read from device memory, so one captured graph
+  replays without re-capturing when the clip changes. `target`, `mask` and the
+  per-step scale table live in fixed plan buffers; `clip = 0` is bit-identical
+  to unguided inference.
+- The RTC graph is captured eagerly during model load
+  (`APXINF_PI05_RTC_PRELOAD`, default on), moving the one-time capture cost
+  (~140 ms) off the first guided call; disabling it falls back to lazy capture
+  on that call. The unguided graph and its latency are untouched.
+- `HipPi05Model::denoise_step_with_rtc_approx` / `infer_rtc_approx` run the
+  ordinary ten-step flow loop with guidance. Streaming models reject RTC.
+- `Pi05Policy.infer(..., rtc={"prev_remaining", "delay_steps",
+  "guidance_clip"})` forwards to `ModelRunner.infer_rgb_rtc_approx`;
+  `prev_remaining` is the previous chunk's unexecuted suffix in the model's
+  normalized action space (`[rows, 32]`, `rows <= action_horizon`).
+- `--video-dir` with `scripts/libero_video.py` records agent+wrist side-by-side
+  mp4s through ffmpeg (inert when `--video-dir` is omitted).
+
+Results — LIBERO-Spatial, 100 episodes each (10 tasks x 10 trials), seed 7,
+H = 10, BF16, in-process `--device hip:0`:
+
+| configuration | success | robot-clock median (20 Hz) |
+|---|---:|---:|
+| sync replan (replan 5) | 100/100 | 7.94 s |
+| RTC emulated d = 3, min_exec 2 | 100/100 | 5.15 s |
+| RTC async 20 Hz | 100/100 | 5.08 s |
+| async, no guidance (ablation) | 99/100 | 5.20 s |
+
+Spatial is saturated at 100/100 for the sync baseline, so this table validates
+the async/emulated schedule rather than guidance accuracy; the real-async runs
+observed a mean delay of 3.00 steps and no starvation. Latency (T = 64, clean
+machine, graph replay): sync vs RTC model p50 H = 10 129.10 / 129.10 ms,
+H = 20 142.87 / 142.96 ms, H = 50 174.05 / 173.84 ms. Preload A/B (800 mixed
+iterations): no steady-state impact (sync-only p50 140.57 vs 140.65 ms; mixed
+RTC p50 140.57 vs 140.79 ms), while the first RTC call drops from 273.53 ms to
+134.04 ms with preload.
+
+Not done:
+
+- Not yet numerically aligned against the official PyTorch or RLinf reference.
+- The scheduler lives in `scripts/eval_libero.py`, not the policy; a real-robot
+  runner must drive the same `min_exec_horizon` / delay-buffer loop.
+- No real-robot environment/backend or WebSocket `rtc` support yet.
+- The earlier gradient-guidance (VJP) RTC path is not part of this change.
+
 ## Next
 
 The full LIBERO-10 regression above is the gate for the campaign's changes
@@ -473,3 +571,8 @@ anything below ~118 ms needs a precision (int8/quantization) project.
 FlashVLA streaming decode (above) is the one measured route below that ceiling
 — 96.8 ms at H = 10, T = 64 — on its own checkpoint, with a zero-delta cold
 start and no alignment against the official PyTorch reference yet.
+
+RLinf-style approximate RTC (above) is a separate inference-time guidance route
+for ordinary (non-streaming) pi05 checkpoints; it adds no measurable
+steady-state latency over the sync graph and moves inference blocking off the
+robot clock with the async scheduler.
