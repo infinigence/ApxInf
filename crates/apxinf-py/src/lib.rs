@@ -368,6 +368,7 @@ impl SpeechRunner {
         precision="auto",
         model_name="gpt_sovits",
         autotune=false,
+        tuning_dir=None,
     ))]
     fn from_pretrained(
         model_path: PathBuf,
@@ -375,12 +376,14 @@ impl SpeechRunner {
         precision: &str,
         model_name: &str,
         autotune: bool,
+        tuning_dir: Option<PathBuf>,
     ) -> PyResult<Self> {
         let device = parse_device(device)?;
         let options = LoadOptions {
             model_name: Some(model_name.to_owned()),
             precision: parse_precision(precision)?,
             autotune,
+            tuning_path: tuning_dir,
             ..LoadOptions::default()
         };
         let mut model =

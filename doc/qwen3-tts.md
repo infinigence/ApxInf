@@ -30,12 +30,15 @@ audio = model.synthesize(target_text, reference_audio, reference_text,
 On CUDA 13 or later, the Rust `prepare_request` and Python `prepare` methods
 take a fixed profile and an explicit workspace size. Reuse it with the same
 token counts, reference sample count, requested frame budget, and repetition
-penalty. Inputs may change within that profile. The prepared request replays
-one CUDA Graph for reference encoding, generation, and waveform decoding. The
-generation loop and selection of the exact codec tail length run on the device.
-The host reads the
-length, completion status, and PCM after replay. Python `clear_prepared()`
-switches back to eager execution.
+penalty. Inputs may change within that profile. The prepared request captures
+and replays one CUDA Graph for reference encoding (speaker and Mimi encoders),
+prompt construction, Talker prefill, and the device-controlled Talker and code
+predictor autoregressive loop (stopping on EOS or budget on the device). After
+graph replay, the host reads the exact valid frame count and completion status,
+and `code2wav` decodes the exact valid codec tail eagerly on the GPU in chunks
+(with left context) before returning 24 kHz mono PCM to the host. Separate
+preparation cost from steady-state replay cost when benchmarking. Python
+`clear_prepared()` switches back to eager execution.
 
 ## Regression tests
 

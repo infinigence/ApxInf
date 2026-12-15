@@ -164,18 +164,40 @@ impl Qwen3TtsModel {
     /// Load the stock HF checkpoint directory (`model.safetensors`; the
     /// talker subset is converted at load, `speech_tokenizer/` is not read).
     pub fn load(directory: &Path, device_id: usize, autotune: bool) -> Result<Self> {
-        let ctx = Context::new_with_autotune(device_id, autotune).map_err(Error::Cuda)?;
+        Self::load_with_recipe_options(directory, device_id, autotune, None)
+    }
+
+    /// Load with an explicit recipe cache directory.
+    pub fn load_with_recipe_options(
+        directory: &Path,
+        device_id: usize,
+        autotune: bool,
+        recipe_cache_dir: Option<String>,
+    ) -> Result<Self> {
+        let ctx = Context::new_with_recipe_options(device_id, autotune, recipe_cache_dir)
+            .map_err(Error::Cuda)?;
         let mut weights = Weights::load(directory)?;
         weights.register_w8(&ctx)?;
         Self::from_weights(ctx, weights)
     }
 
+    #[cfg(test)]
     pub(super) fn load_with_speaker(
         directory: &Path,
         device_id: usize,
         autotune: bool,
     ) -> Result<(Self, super::speaker::SpeakerEncoder)> {
-        let ctx = Context::new_with_autotune(device_id, autotune).map_err(Error::Cuda)?;
+        Self::load_with_speaker_and_recipe_options(directory, device_id, autotune, None)
+    }
+
+    pub(super) fn load_with_speaker_and_recipe_options(
+        directory: &Path,
+        device_id: usize,
+        autotune: bool,
+        recipe_cache_dir: Option<String>,
+    ) -> Result<(Self, super::speaker::SpeakerEncoder)> {
+        let ctx = Context::new_with_recipe_options(device_id, autotune, recipe_cache_dir)
+            .map_err(Error::Cuda)?;
         let (weights, speaker) = Weights::load_with(directory, |checkpoint| {
             super::speaker::SpeakerEncoder::from_weights(&ctx, checkpoint)
         })?;

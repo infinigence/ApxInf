@@ -45,7 +45,13 @@ pub(crate) fn load(
     let Device::Cuda(device_id) = device else {
         return Err(Error::UnsupportedDevice(device));
     };
-    let model = BaseModel::load(path, device_id, options.autotune)?;
+    let recipe = crate::auto::cuda_recipe_options(options)?;
+    let model = BaseModel::load_with_recipe_options(
+        path,
+        device_id,
+        recipe.online_tune,
+        recipe.cache_dir,
+    )?;
     Ok(LoadedModel::Tts(Box::new(BaseRuntime(Rc::new(model)))))
 }
 
@@ -99,21 +105,39 @@ fn base_request<'a>(request: &TtsRequest<'a>) -> Result<BaseRequest<'a>> {
             "Qwen3-TTS Base requires non-empty target and reference text".into(),
         ));
     }
-    let seconds = f64::from(sampling.max_seconds.unwrap_or(30.0));
-    let frames = (seconds * 12.5).floor();
-    if !frames.is_finite() || frames < 1.0 || frames > KV_CAPACITY as f64 {
-        return Err(Error::Other(
-            "Qwen3-TTS Base length limit is outside its codec frame profile".into(),
-        ));
-    }
+    let frame_budget = frame_budget_from_seconds(sampling.max_seconds.unwrap_or(30.0))?;
     Ok(BaseRequest {
         text: request.text,
         reference_text: inputs.reference_text,
         reference_audio: inputs.reference_audio_24k,
         language: sampling.language.unwrap_or("auto"),
-        frame_budget: frames as usize,
+        frame_budget,
         repetition_penalty: sampling.repetition_penalty.unwrap_or(1.05),
     })
+}
+
+fn frame_budget_from_seconds(seconds: f32) -> Result<usize> {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return Err(Error::Other(
+            "Qwen3-TTS Base length limit is outside its codec frame profile".into(),
+        ));
+    }
+    let scaled = f64::from(seconds) * 12.5;
+    let ceil = scaled.ceil();
+    // Exact 80 ms frame multiples (e.g. 0.08_f32, 0.16_f32, 0.24_f32, 81.92_f32) round
+    // slightly below the integer boundary in binary32; restore only when `seconds` is the
+    // exact binary32 representation of `ceil / 12.5`.
+    let frames = if ceil.is_finite() && ((ceil / 12.5) as f32) == seconds {
+        ceil
+    } else {
+        scaled.floor()
+    };
+    if !frames.is_finite() || frames < 1.0 || frames > KV_CAPACITY as f64 {
+        return Err(Error::Other(
+            "Qwen3-TTS Base length limit is outside its codec frame profile".into(),
+        ));
+    }
+    Ok(frames as usize)
 }
 
 #[cfg(test)]
@@ -138,5 +162,54 @@ mod tests {
         assert!(base_request(&request).is_ok());
         request.sampling.top_k = Some(2);
         assert!(base_request(&request).is_err());
+    }
+
+    #[test]
+    fn frame_budget_handles_exact_frame_boundaries_without_undercounting() {
+        assert_eq!(frame_budget_from_seconds(0.08).unwrap(), 1);
+        assert_eq!(frame_budget_from_seconds(0.16).unwrap(), 2);
+        assert_eq!(frame_budget_from_seconds(0.24).unwrap(), 3);
+        assert_eq!(frame_budget_from_seconds(0.48).unwrap(), 6);
+        assert_eq!(frame_budget_from_seconds(30.0).unwrap(), 375);
+        assert_eq!(frame_budget_from_seconds(81.92).unwrap(), KV_CAPACITY);
+
+        for frames in 1..=KV_CAPACITY {
+            let exact = (frames as f64 / 12.5) as f32;
+            assert_eq!(
+                frame_budget_from_seconds(exact).unwrap(),
+                frames,
+                "frames={frames} exact={exact}"
+            );
+        }
+
+        // Sub-boundary values stay below the next frame, including 1 ULP below.
+        assert!(frame_budget_from_seconds(0.079).is_err());
+        assert!(frame_budget_from_seconds(0.079_999_9).is_err());
+        assert!(frame_budget_from_seconds(f32::from_bits(0.08_f32.to_bits() - 1)).is_err());
+        assert_eq!(frame_budget_from_seconds(0.159).unwrap(), 1);
+        assert_eq!(frame_budget_from_seconds(0.159_999_9).unwrap(), 1);
+        assert_eq!(
+            frame_budget_from_seconds(f32::from_bits(0.16_f32.to_bits() - 1)).unwrap(),
+            1
+        );
+        assert_eq!(frame_budget_from_seconds(0.239).unwrap(), 2);
+        assert_eq!(
+            frame_budget_from_seconds(f32::from_bits(0.24_f32.to_bits() - 1)).unwrap(),
+            2
+        );
+
+        // Slightly above exact boundaries preserve floor behavior.
+        assert_eq!(frame_budget_from_seconds(0.0801).unwrap(), 1);
+        assert_eq!(frame_budget_from_seconds(0.1601).unwrap(), 2);
+        assert_eq!(frame_budget_from_seconds(0.2401).unwrap(), 3);
+        assert_eq!(frame_budget_from_seconds(81.93).unwrap(), KV_CAPACITY);
+
+        // Non-finite, non-positive, and over-capacity values are rejected.
+        for invalid in [0.0, -0.08, 82.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(
+                frame_budget_from_seconds(invalid).is_err(),
+                "expected Err for max_seconds={invalid}"
+            );
+        }
     }
 }

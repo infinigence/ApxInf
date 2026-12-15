@@ -5,7 +5,9 @@ use apxinf_core::{DType, Error, Result, Shape, Tensor};
 use apxinf_cuda_new::{CudaBuffer, CudaContext, ExecutionSession, ops::sampling, transfers};
 
 use super::code_predictor::view_i32;
-use super::code2wav::{Code2WavDecoder, DecodeIndices};
+use super::code2wav::Code2WavDecoder;
+#[cfg(test)]
+use super::code2wav::DecodeIndices;
 use super::code2wav_config::{CHUNK_SIZE, LEFT_CONTEXT};
 use super::code2wav_dump::read_f32;
 use super::config::{FRAME_CODES, KV_CAPACITY, PRED_VOCAB};
@@ -25,6 +27,7 @@ pub(super) struct BaseModel {
     prompt: BasePromptBuilder,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct BaseRequest<'a> {
     pub text: &'a str,
     pub reference_text: &'a str,
@@ -35,9 +38,24 @@ pub(super) struct BaseRequest<'a> {
 }
 
 impl BaseModel {
+    #[cfg(test)]
     pub(super) fn load(directory: &Path, device_id: usize, autotune: bool) -> Result<Self> {
+        Self::load_with_recipe_options(directory, device_id, autotune, None)
+    }
+
+    pub(super) fn load_with_recipe_options(
+        directory: &Path,
+        device_id: usize,
+        autotune: bool,
+        recipe_cache_dir: Option<String>,
+    ) -> Result<Self> {
         let prompt = BasePromptBuilder::load(directory)?;
-        let (talker, speaker) = Qwen3TtsModel::load_with_speaker(directory, device_id, autotune)?;
+        let (talker, speaker) = Qwen3TtsModel::load_with_speaker_and_recipe_options(
+            directory,
+            device_id,
+            autotune,
+            recipe_cache_dir,
+        )?;
         let (codec, encoder) =
             Code2WavDecoder::load_with_encoder(directory, talker.shared_context())?;
         Ok(Self {
@@ -47,6 +65,11 @@ impl BaseModel {
             codec,
             prompt,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn prompt_context(&self) -> &CudaContext {
+        self.talker.prompt_context()
     }
 
     fn validate(request: &BaseRequest<'_>) -> Result<()> {
@@ -69,6 +92,18 @@ impl BaseModel {
     }
 
     pub(super) fn generate(&self, request: BaseRequest<'_>) -> Result<GeneratedAudio> {
+        self.generate_inner(request).map(|(audio, _)| audio)
+    }
+
+    #[cfg(test)]
+    pub(super) fn generate_with_steps(
+        &self,
+        request: BaseRequest<'_>,
+    ) -> Result<(GeneratedAudio, usize)> {
+        self.generate_inner(request)
+    }
+
+    fn generate_inner(&self, request: BaseRequest<'_>) -> Result<(GeneratedAudio, usize)> {
         Self::validate(&request)?;
         let samples = request.reference_audio;
         let words = self
@@ -88,8 +123,10 @@ impl BaseModel {
             .build_device(&self.talker, &inputs, &speaker, &reference)?;
         let reference_frames = reference.shape().dims()[0];
         let buffers = GenerationBuffers::new(ctx, reference_frames, budget)?;
-        self.generate_codes(&reference, &prompt, &buffers, request.repetition_penalty)?;
-        self.finish(&buffers, |chunk| self.codec.decode_device_codes(chunk))
+        let executed_steps =
+            self.generate_codes(&reference, &prompt, &buffers, request.repetition_penalty)?;
+        let audio = self.finish(&buffers, |chunk| self.codec.decode_device_codes(chunk))?;
+        Ok((audio, executed_steps))
     }
 
     pub(super) fn capture_generation(
@@ -242,7 +279,7 @@ impl BaseModel {
         prompt: &BasePrompt,
         buffers: &GenerationBuffers,
         repetition_penalty: f32,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let ctx = self.talker.prompt_context();
         let prefill_rows = prompt.prefill.shape().dims()[0];
         let GenerationBuffers {
@@ -255,6 +292,7 @@ impl BaseModel {
         } = buffers;
         self.reset_generation(reference, buffers)?;
         let (mut hidden, mut logits) = self.talker.prefill_logits(&prompt.prefill)?;
+        let mut executed_steps = 0usize;
         for step in 0..*budget {
             sampling::greedy_audio(
                 ctx,
@@ -268,6 +306,10 @@ impl BaseModel {
                     repetition_penalty,
                 },
             )?;
+            if read_step_stopped(ctx, state)? {
+                break;
+            }
+            executed_steps += 1;
             let frame = self.talker.predictor_step_device(&hidden, token)?;
             transfers::copy_cuda_to_cuda(
                 ctx,
@@ -281,7 +323,7 @@ impl BaseModel {
                 (hidden, logits) = self.talker.decode_logits(&input, prefill_rows + step)?;
             }
         }
-        Ok(())
+        Ok(executed_steps)
     }
 
     fn finish(
@@ -325,18 +367,33 @@ impl BaseModel {
     }
 }
 
+fn read_generation_metadata(ctx: &CudaContext, state: &Tensor) -> Result<[i32; 2]> {
+    if state.dtype() != DType::I32 || state.shape().dims() != [2] {
+        return Err(Error::Other("invalid Qwen3-TTS output metadata".into()));
+    }
+    let mut bytes = [0u8; 8];
+    CudaBuffer::from_tensor(state)
+        .map_err(Error::Cuda)?
+        .copy_to_host_on(&mut bytes, ctx.stream())
+        .map_err(Error::Cuda)?;
+    let frames = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let stop = i32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    Ok([frames, stop])
+}
+
+fn read_step_stopped(ctx: &CudaContext, state: &Tensor) -> Result<bool> {
+    let [_, stop] = read_generation_metadata(ctx, state)?;
+    Ok(stop != 0)
+}
+
 fn read_generation_status(
     ctx: &CudaContext,
     state: &Tensor,
     budget: usize,
 ) -> Result<(usize, bool)> {
-    ctx.synchronize().map_err(Error::Cuda)?;
-    let metadata = transfers::to_cpu(state)?;
-    let [frames, stop] = metadata.as_i32()? else {
-        return Err(Error::Other("invalid Qwen3-TTS output metadata".into()));
-    };
-    let frames = usize::try_from(*frames).unwrap_or(0);
-    match *stop {
+    let [frames, stop] = read_generation_metadata(ctx, state)?;
+    let frames = usize::try_from(frames).unwrap_or(0);
+    match stop {
         0 if frames == budget => Ok((frames, false)),
         1 if (2..budget).contains(&frames) => Ok((frames, true)),
         _ => Err(Error::Other(
@@ -471,12 +528,17 @@ impl CodecPlan {
     }
 }
 
+/// Retained under tests to verify conditional CUDA Graph codec switches; the public
+/// `PreparedGeneration` path runs exact-length `code2wav` chunks eagerly after the
+/// captured Talker/predictor loop to bound preparation time and workspace memory.
+#[cfg(test)]
 struct CodecSwitchPlan {
     graph: apxinf_cuda_new::CapturedGraph,
     output: Tensor,
     _switches: Vec<(i32, Vec<CodecSwitchChunk>)>,
 }
 
+#[cfg(test)]
 struct CodecSwitchChunk {
     codes: Tensor,
     indices: DecodeIndices,
@@ -484,6 +546,7 @@ struct CodecSwitchChunk {
     destination: Tensor,
 }
 
+#[cfg(test)]
 impl CodecSwitchPlan {
     fn capture(
         codec: &Code2WavDecoder,
@@ -1095,6 +1158,168 @@ mod tests {
             failed_prefixes.is_empty(),
             "codec prefix mismatches (short, budget, nonzero/zero tail): {failed_prefixes:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA 13, a Base checkpoint and a real voice-clone fixture"]
+    fn base_eager_stops_promptly_after_eos_and_matches_prepared() -> Result<()> {
+        let env = |key| std::env::var(key).map_err(|e| Error::Other(format!("{key}: {e}")));
+        let checkpoint = env("APXINF_QWEN3TTS_CHECKPOINT")?;
+        let fixture = env("APXINF_QWEN3TTS_BASE_PROMPT_FIXTURE")?;
+        let (data, metadata) = apxinf_loader::safetensors::load_native_path(Path::new(&fixture))
+            .map_err(|e| Error::Other(format!("load Base fixture: {e}")))?;
+        let audio = data["waveform"].as_f32()?;
+        let model = BaseModel::load(Path::new(&checkpoint), 0, false)?;
+        let budget = 375usize;
+        let long_request = BaseRequest {
+            text: &metadata["text"],
+            reference_text: &metadata["reference_text"],
+            reference_audio: audio,
+            language: &metadata["language"],
+            frame_budget: budget,
+            repetition_penalty: 1.05,
+        };
+        let (eager_long, executed_steps) = model.generate_with_steps(long_request)?;
+        assert!(
+            eager_long.complete,
+            "expected fixture prompt to reach EOS within {budget} frames"
+        );
+        let valid_frames = eager_long.samples.len() / model.codec.samples(1);
+        assert_eq!(eager_long.samples.len(), model.codec.samples(valid_frames));
+        assert!(
+            valid_frames < 100 && valid_frames * 3 < budget,
+            "expected early EOS well below budget {budget}, got {valid_frames}"
+        );
+        assert_eq!(
+            executed_steps, valid_frames,
+            "eager loop executed {executed_steps} steps for {valid_frames} valid frames (budget {budget})"
+        );
+        let tight = model.generate(BaseRequest {
+            frame_budget: valid_frames + 2,
+            ..long_request
+        })?;
+        assert!(tight.complete);
+        assert_eq!(tight.samples.len(), eager_long.samples.len());
+        assert_eq!(first_difference(&tight.samples, &eager_long.samples), None);
+        let workspace_bytes = env("APXINF_QWEN3TTS_GRAPH_WORKSPACE_BYTES")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(1 << 30);
+        let prepared = model.capture_generation(&long_request, workspace_bytes)?;
+        let replayed = prepared.run(&model, long_request)?;
+        assert_eq!(replayed.complete, eager_long.complete);
+        assert_eq!(replayed.samples.len(), eager_long.samples.len());
+        assert_eq!(first_difference(&eager_long.samples, &replayed.samples), None);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA, a real Base checkpoint and a voice-clone fixture"]
+    fn base_auto_model_honors_explicit_tuning_path() -> Result<()> {
+        use crate::{
+            AutoModel, LoadOptions, Qwen3TtsBaseInputs, TtsExtension, TtsRequest, TtsSampling,
+        };
+
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn count_files(dir: &Path) -> Result<usize> {
+            let mut count = 0usize;
+            for entry in std::fs::read_dir(dir)
+                .map_err(|e| Error::Other(format!("read {}: {e}", dir.display())))?
+            {
+                let path = entry
+                    .map_err(|e| Error::Other(format!("read dir entry: {e}")))?
+                    .path();
+                if path.is_dir() {
+                    count += count_files(&path)?;
+                } else if path.is_file() {
+                    count += 1;
+                }
+            }
+            Ok(count)
+        }
+
+        let env = |key| std::env::var(key).map_err(|e| Error::Other(format!("{key}: {e}")));
+        let checkpoint = env("APXINF_QWEN3TTS_CHECKPOINT")?;
+        let fixture = env("APXINF_QWEN3TTS_BASE_PROMPT_FIXTURE")?;
+        let (data, metadata) = apxinf_loader::safetensors::load_native_path(Path::new(&fixture))
+            .map_err(|e| Error::Other(format!("load Base fixture: {e}")))?;
+        let waveform = data["waveform"].as_f32()?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "apxinf-qwen3-tts-tuning-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&temp_dir)
+            .map_err(|e| Error::Other(format!("create temp tuning dir: {e}")))?;
+        let _guard = TempDirGuard(temp_dir.clone());
+        let expected_cache = temp_dir.to_string_lossy().into_owned();
+
+        let direct = BaseModel::load_with_recipe_options(
+            Path::new(&checkpoint),
+            0,
+            false,
+            Some(expected_cache.clone()),
+        )?;
+        assert_eq!(direct.prompt_context().default_cache_dir(), expected_cache);
+        drop(direct);
+
+        let request = TtsRequest {
+            text: &metadata["text"],
+            sampling: TtsSampling {
+                top_k: Some(1),
+                max_seconds: Some(0.08),
+                language: Some(&metadata["language"]),
+                ..TtsSampling::default()
+            },
+            extension: TtsExtension::Qwen3TtsBase(Qwen3TtsBaseInputs {
+                reference_text: &metadata["reference_text"],
+                reference_audio_24k: waveform,
+            }),
+            ..TtsRequest::default()
+        };
+
+        assert_eq!(count_files(&temp_dir)?, 0);
+        let mut tuned_model = AutoModel::load_model(
+            apxinf_core::Device::Cuda(0),
+            &checkpoint,
+            &LoadOptions {
+                autotune: true,
+                tuning_path: Some(temp_dir.clone()),
+                ..LoadOptions::default()
+            },
+        )?;
+        let first = tuned_model.synthesize(&request)?;
+        assert_eq!(first.samples.len(), 1920);
+        assert!(!first.complete);
+        let written_recipes = count_files(&temp_dir)?;
+        assert!(
+            written_recipes > 0,
+            "expected explicit tuning_path {} to receive tuned recipes",
+            temp_dir.display()
+        );
+        drop(tuned_model);
+
+        let mut cached_model = AutoModel::load_model(
+            apxinf_core::Device::Cuda(0),
+            &checkpoint,
+            &LoadOptions {
+                autotune: false,
+                tuning_path: Some(temp_dir),
+                ..LoadOptions::default()
+            },
+        )?;
+        let second = cached_model.synthesize(&request)?;
+        assert_eq!(first, second);
         Ok(())
     }
 }

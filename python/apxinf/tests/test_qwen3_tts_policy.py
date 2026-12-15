@@ -48,3 +48,36 @@ def test_qwen3_base_policy_rejects_multichannel_array():
     policy = Qwen3TtsBasePolicy(Runner())
     with pytest.raises(ValueError, match="must be mono"):
         policy.synthesize("目标文本", np.zeros((2, 8)), "参考文本")
+
+
+def test_qwen3_base_policy_forwards_tuning_dir(monkeypatch, tmp_path):
+    calls = []
+
+    class FakeSpeechRunner:
+        @staticmethod
+        def from_pretrained(model_path, **kwargs):
+            calls.append((model_path, kwargs))
+            return Runner()
+
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "apxinf_py",
+        type("FakeModule", (), {"SpeechRunner": FakeSpeechRunner}),
+    )
+    tuning = tmp_path / "recipes"
+    policy = Qwen3TtsBasePolicy.from_pretrained(
+        tmp_path, device="cuda:0", precision="bf16", autotune=True, tuning_dir=tuning
+    )
+    assert policy.sample_rate == 24000
+    assert calls == [
+        (
+            tmp_path.resolve(),
+            {
+                "device": "cuda:0",
+                "precision": "bf16",
+                "model_name": "qwen3_tts",
+                "autotune": True,
+                "tuning_dir": str(tuning.resolve()),
+            },
+        )
+    ]

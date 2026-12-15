@@ -19,13 +19,26 @@ class Qwen3TtsBasePolicy:
         }
 
     @classmethod
-    def from_pretrained(cls, model_dir, *, device="cuda:0", precision="auto", autotune=False):
+    def from_pretrained(
+        cls,
+        model_dir,
+        *,
+        device="cuda:0",
+        precision="auto",
+        autotune=False,
+        tuning_dir=None,
+    ):
         from apxinf_py import SpeechRunner
 
-        return cls(SpeechRunner.from_pretrained(
-            Path(model_dir).resolve(), device=device, precision=precision,
-            model_name="qwen3_tts", autotune=autotune,
-        ))
+        runner_kwargs = {
+            "device": device,
+            "precision": precision,
+            "model_name": "qwen3_tts",
+            "autotune": autotune,
+        }
+        if tuning_dir is not None:
+            runner_kwargs["tuning_dir"] = str(Path(tuning_dir).resolve())
+        return cls(SpeechRunner.from_pretrained(Path(model_dir).resolve(), **runner_kwargs))
 
     def _waveform(self, reference_audio):
         if isinstance(reference_audio, (str, Path)):
@@ -45,7 +58,9 @@ class Qwen3TtsBasePolicy:
 
     def prepare(self, text, reference_audio, reference_text, *, workspace_bytes,
                 language="auto", max_seconds=30.0, repetition_penalty=1.05):
-        """Capture generation for requests with the same token and waveform shapes."""
+        """Capture reference encoding and the autoregressive generation loop for
+        requests with the same token and waveform shapes (code2wav decodes
+        eagerly in exact-length GPU chunks)."""
         return self.model_runner.prepare_qwen3_base(
             text, reference_text, self._waveform(reference_audio),
             workspace_bytes=workspace_bytes, language=language,
