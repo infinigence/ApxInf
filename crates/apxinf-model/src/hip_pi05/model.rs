@@ -21,7 +21,7 @@ use apxinf_hip::HipContext;
 use half::bf16;
 
 use super::checkpoint::Checkpoint;
-use super::config::{sinusoidal_time_embedding, Config};
+use super::config::{sinusoidal_time_embedding, Config, GemmaConfig};
 use super::weights::{ActionLayer, HipPi05Weights, LanguageLayer, Linear, VisionLayer};
 
 /// Per-layer K and V of the prefix, `[prefix + action_horizon, kv_heads, head_dim]`.
@@ -48,7 +48,7 @@ pub struct HipPi05Model {
     weights: HipPi05Weights,
     modulation: Vec<StepModulation>,
     attention_scratch: Option<Tensor>,
-    /// Owns the modulation tensors and split-KV workspace; never reset.
+    /// Owns the modulation tensors and attention workspace. Never reset.
     constants: HipArena,
 }
 
@@ -92,8 +92,7 @@ impl Ops<'_> {
         Ok(out)
     }
 
-    /// Attention with the default kernel for its geometry; split-KV scratch
-    /// comes from the arena, so its address is as fixed as any activation's.
+    /// All layers reuse the same attention workspace at a fixed address.
     fn attention(
         &self,
         q: &Tensor,
@@ -137,17 +136,32 @@ impl HipPi05Model {
                 "π0.5 HIP: weight depth does not match the config".into(),
             ));
         }
-        // Only the action expert can have short queries over a long KV cache.
-        // Its layers and flow steps run on the same stream, so one workspace
-        // for the longest supported prefix covers every call, including replay.
+        // DAS writes log-sum-exp for every query head, including vision and
+        // prefix. Split-KV needs partials for short queries. The three stages
+        // share a stream, so only the largest workspace is needed.
         let prefix = config
             .patch_rows()
             .checked_add(config.max_token_len)
             .ok_or(Error::Contract("pi05: prefix length overflow"))?;
-        let geometry = Self::action_attention(&config, prefix, config.action_horizon)?;
-        let kernel = native::attention_kernel(ctx.caps().base_arch(), &geometry);
-        let elements = native::attention_scratch_elements(&geometry, kernel);
-        let constants = HipArena::new(&ctx, (64 << 20) + elements * 4)?;
+        let elements = [
+            Self::vision_attention(&config, config.num_views),
+            Self::gemma_attention(config.language, 0, prefix)?,
+            Self::gemma_attention(config.action_expert, prefix, config.action_horizon)?,
+        ]
+        .iter()
+        .map(|g| {
+            native::attention_scratch_elements(
+                g,
+                native::attention_kernel(ctx.caps().base_arch(), g),
+            )
+        })
+        .max()
+        .unwrap_or(0);
+        let bytes = elements
+            .checked_mul(DType::F32.size_in_bytes())
+            .and_then(|n| n.checked_add(64 << 20))
+            .ok_or(Error::Contract("pi05: attention workspace overflow"))?;
+        let constants = HipArena::new(&ctx, bytes)?;
         let attention_scratch = (elements > 0)
             .then(|| constants.tensor(vec![elements], DType::F32))
             .transpose()?;
@@ -180,18 +194,29 @@ impl HipPi05Model {
         }
     }
 
-    fn action_attention(
-        config: &Config,
+    fn vision_attention(c: &Config, views: usize) -> AttentionGeometry {
+        AttentionGeometry {
+            batch: views,
+            q_tokens: c.patches_per_view(),
+            q_heads: c.vision_heads,
+            kv_heads: c.vision_heads,
+            head_dim: c.vision_head_dim,
+            kv_tokens: c.patches_per_view(),
+            causal_query_start: None,
+        }
+    }
+
+    fn gemma_attention(
+        gemma: GemmaConfig,
         prefix: usize,
         tokens: usize,
     ) -> Result<AttentionGeometry> {
-        let act = config.action_expert;
         Ok(AttentionGeometry {
             batch: 1,
             q_tokens: tokens,
-            q_heads: act.num_heads,
-            kv_heads: act.num_kv_heads,
-            head_dim: act.head_dim,
+            q_heads: gemma.num_heads,
+            kv_heads: gemma.num_kv_heads,
+            head_dim: gemma.head_dim,
             kv_tokens: prefix
                 .checked_add(tokens)
                 .ok_or(Error::Contract("pi05: KV length overflow"))?,
@@ -349,20 +374,11 @@ impl HipPi05Model {
         );
         native::split_qkv_bias(&self.ctx, &qkv, layer.qkv.bias.as_ref(), &q, &k, &v)?;
         let attention = ops.tensor(&[rows, width])?;
-        let per_view = c.patches_per_view();
         ops.attention(
             &q,
             &k,
             &v,
-            &AttentionGeometry {
-                batch: rows / per_view,
-                q_tokens: per_view,
-                q_heads: c.vision_heads,
-                kv_heads: c.vision_heads,
-                head_dim: c.vision_head_dim,
-                kv_tokens: per_view,
-                causal_query_start: None,
-            },
+            &Self::vision_attention(c, rows / c.patches_per_view()),
             &attention,
         )?;
         let projected = ops.tensor(&[rows, width])?;
@@ -497,15 +513,7 @@ impl HipPi05Model {
             &q,
             key,
             value,
-            &AttentionGeometry {
-                batch: 1,
-                q_tokens: tokens,
-                q_heads: lang.num_heads,
-                kv_heads: lang.num_kv_heads,
-                head_dim: lang.head_dim,
-                kv_tokens: tokens,
-                causal_query_start: None,
-            },
+            &Self::gemma_attention(lang, 0, tokens)?,
             &attention,
         )?;
         let projected = ops.tensor(&[tokens, lang.width])?;
@@ -687,7 +695,7 @@ impl HipPi05Model {
             &q,
             key,
             value,
-            &Self::action_attention(c, prefix_tokens, tokens)?,
+            &Self::gemma_attention(act, prefix_tokens, tokens)?,
             &attention,
         )?;
         let projected = ops.tensor(&[tokens, act.width])?;

@@ -1,4 +1,4 @@
-//! Dense attention through CK on gfx11, DTK matrix instructions on Hygon BW,
+//! Dense attention through CK on gfx11, OpenDAS or DTK on Hygon BW,
 //! or the portable HIP kernel for other geometries and devices.
 //!
 //! On GR00T's four attention shapes, CK runs 6.9x to 17.3x faster than the kernel in
@@ -16,7 +16,8 @@
 //! how tests compare them on the same inputs. Whatever the choice, a call the
 //! vendored instances cannot cover falls back at run time to apxinf's kernel,
 //! which covers every geometry, and `APXINF_HIP_ATTENTION=apxinf` forces that
-//! path outright for A/B measurement.
+//! path outright for A/B measurement. On BW with OpenDAS enabled, set
+//! `APXINF_HIP_ATTENTION=dtk` to compare the DTK MMA implementation.
 //!
 //! What CK cannot cover: the vendored forward instances take no mask and the
 //! two causal alignments of `causal_query_start` (offsets 0 and `kv - q`); an
@@ -37,17 +38,11 @@ use super::{bf16_ptr, int, long, require_numel};
 use crate::ffi::{self, check, DTYPE_BF16};
 use crate::runtime::HipContext;
 
-/// Which provider served each attention call, as `(apxinf including DTK, CK)`.
-///
-/// The fallback is silent by design -- a causal call, or a build without the
-/// vendored CK, lands on apxinf's kernel and returns the right answer -- so
-/// without a count an A/B that never reached CK is indistinguishable from one
-/// that found no speedup. The same reasoning as the GEMM's dispatch counters,
-/// and the same hazard: a test asserting "CK matches the reference" passes
-/// most convincingly when CK never ran.
+/// A fallback can pass a numerical check without exercising the vendor kernel.
 static DISPATCHES: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 
-/// `(apxinf including DTK, CK)` attention dispatch counts since [`reset_attention_counts`].
+/// `(apxinf including DTK MMA, CK or DAS)` since [`reset_attention_counts`].
+/// Graph replay launches no host dispatches.
 pub fn attention_counts() -> (usize, usize) {
     (
         DISPATCHES[0].load(Ordering::Relaxed),
@@ -78,21 +73,23 @@ pub fn attention_apxinf_for_test(
     launch_native(ctx, geometry, &bound, geometry.q_heads * geometry.head_dim)
 }
 
-/// Whether the architecture-specific kernels may be used.
-fn optimized_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
+/// Resolve once so workspace sizing and graph capture agree.
+fn attention_override() -> Option<AttentionKernel> {
+    static KERNEL: OnceLock<Option<AttentionKernel>> = OnceLock::new();
+    *KERNEL.get_or_init(|| {
         match std::env::var("APXINF_HIP_ATTENTION")
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase()
             .as_str()
         {
-            "apxinf" | "native" => false,
-            "" | "ck" | "auto" => true,
+            "apxinf" | "native" => Some(AttentionKernel::Reference),
+            #[cfg(apxinf_hip_dtk_mma)]
+            "dtk" => Some(AttentionKernel::Dtk),
+            "" | "ck" | "auto" => None,
             other => {
                 eprintln!("apxinf-hip: unknown APXINF_HIP_ATTENTION={other}; using auto");
-                true
+                None
             }
         }
     })
@@ -127,6 +124,16 @@ pub enum AttentionKernel {
     /// DTK BF16 matrix instructions with optional key splits for short MQA.
     #[cfg(apxinf_hip_dtk_mma)]
     Dtk,
+    /// OpenDAS dense BF16 attention. Needs one F32 log-sum-exp per query head.
+    #[cfg(apxinf_hip_das)]
+    Das,
+}
+
+#[cfg(apxinf_hip_dtk_mma)]
+fn dtk_supported(arch: &str, g: &AttentionGeometry) -> bool {
+    arch == "gfx936"
+        && g.causal_query_start.is_none()
+        && ((g.head_dim == 72 && g.kv_heads == g.q_heads) || (g.head_dim == 256 && g.kv_heads == 1))
 }
 
 #[cfg(apxinf_hip_dtk_mma)]
@@ -147,7 +154,8 @@ const SPLITKV_SPLITS: usize = 4;
 
 /// The default kernel for a geometry on a device.
 ///
-/// DTK on gfx936 covers unmasked vision MHA and language/action MQA.
+/// On gfx936 prefer the compiled OpenDAS specializations for unmasked
+/// vision MHA and language/action MQA. DTK MMA covers the other head counts.
 /// The vendored CK dispatchers cover forward on `gfx115*` and split-KV on
 /// `gfx11*`. Other devices use the portable kernel. `arch` is
 /// `HipDeviceCaps::base_arch()`.
@@ -160,10 +168,15 @@ const SPLITKV_SPLITS: usize = 4;
 pub fn attention_kernel(arch: &str, geometry: &AttentionGeometry) -> AttentionKernel {
     let g = geometry;
     #[cfg(apxinf_hip_dtk_mma)]
-    if arch == "gfx936"
-        && g.causal_query_start.is_none()
-        && ((g.head_dim == 72 && g.kv_heads == g.q_heads) || (g.head_dim == 256 && g.kv_heads == 1))
-    {
+    if dtk_supported(arch, g) {
+        #[cfg(apxinf_hip_das)]
+        if matches!(
+            (g.head_dim, g.q_heads, g.kv_heads),
+            (72, 16, 16) | (256, 8, 1)
+        ) && attention_override() != Some(AttentionKernel::Dtk)
+        {
+            return AttentionKernel::Das;
+        }
         return AttentionKernel::Dtk;
     }
     if g.head_dim > 256 || !g.head_dim.is_multiple_of(8) {
@@ -185,11 +198,16 @@ pub fn attention_kernel(arch: &str, geometry: &AttentionGeometry) -> AttentionKe
     AttentionKernel::Reference
 }
 
-/// F32 scratch elements `kernel` needs for `geometry`: split-KV's partial
-/// log-sum-exps and outputs; zero for the other kernels. CK's log-sum-exp block
+/// F32 scratch elements for DAS log-sum-exps or split-KV's partial
+/// log-sum-exps and outputs. CK's log-sum-exp block
 /// is padded to 64 elements so the output block starts 256-byte aligned.
 pub fn attention_scratch_elements(geometry: &AttentionGeometry, kernel: AttentionKernel) -> usize {
     match kernel {
+        #[cfg(apxinf_hip_das)]
+        AttentionKernel::Das => geometry
+            .batch
+            .saturating_mul(geometry.q_tokens)
+            .saturating_mul(geometry.q_heads),
         #[cfg(apxinf_hip_dtk_mma)]
         AttentionKernel::Dtk if dtk_splits(geometry) > 1 => {
             geometry.batch
@@ -227,20 +245,50 @@ pub fn attention(
     out: &Tensor,
 ) -> Result<()> {
     let bound = validate_and_bind(ctx, q, k, v, geometry, out)?;
-    if !optimized_enabled() || kernel == AttentionKernel::Reference {
+    if attention_override() == Some(AttentionKernel::Reference)
+        || kernel == AttentionKernel::Reference
+    {
         return launch_native(ctx, geometry, &bound, geometry.q_heads * geometry.head_dim);
     }
     match kernel {
         AttentionKernel::Reference => unreachable!(),
+        #[cfg(apxinf_hip_das)]
+        AttentionKernel::Das => {
+            if attention_kernel(ctx.caps().base_arch(), geometry) != kernel {
+                return launch_native(ctx, geometry, &bound, geometry.q_heads * geometry.head_dim);
+            }
+            let g = geometry;
+            let lse = attention_scratch(ctx, scratch, attention_scratch_elements(g, kernel))?;
+            check("OpenDAS Flash Attention", unsafe {
+                ffi::apxinf_hip_das_attention(
+                    bound.q,
+                    bound.k,
+                    bound.v,
+                    bound.out,
+                    int(g.batch)?,
+                    int(g.q_tokens)?,
+                    int(g.q_heads)?,
+                    int(g.kv_heads)?,
+                    int(g.head_dim)?,
+                    int(g.kv_tokens)?,
+                    long(bound.kv_batch_stride)?,
+                    lse,
+                    1.0 / (g.head_dim as f32).sqrt(),
+                    ctx.stream(),
+                )
+            })?;
+            DISPATCHES[1].fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
         #[cfg(apxinf_hip_dtk_mma)]
         AttentionKernel::Dtk => {
-            if attention_kernel(ctx.caps().base_arch(), geometry) != kernel {
+            if !dtk_supported(ctx.caps().base_arch(), geometry) {
                 return launch_native(ctx, geometry, &bound, geometry.q_heads * geometry.head_dim);
             }
             let g = geometry;
             let rows = g.q_tokens * (g.q_heads / g.kv_heads);
             let needed = attention_scratch_elements(g, kernel);
-            let partial = split_scratch(ctx, scratch, needed)?;
+            let partial = attention_scratch(ctx, scratch, needed)?;
             DISPATCHES[0].fetch_add(1, Ordering::Relaxed);
             // With one KV head all queries share a key window, so a
             // [tokens, heads, d] tensor is also [tokens * heads, 1, d].
@@ -580,7 +628,7 @@ fn launch_ck_splitkv(
         ..
     } = *geometry;
     let needed = attention_scratch_elements(geometry, AttentionKernel::CkSplitKv { splits });
-    let base = split_scratch(ctx, scratch, needed)?;
+    let base = attention_scratch(ctx, scratch, needed)?;
     // The log-sum-exp block is padded to 64 elements so the output block
     // starts 256-byte aligned.
     let lse_elements = (batch * q_heads * splits * q_tokens).next_multiple_of(64);
@@ -617,13 +665,15 @@ fn launch_ck_splitkv(
     Ok(true)
 }
 
-fn split_scratch(ctx: &HipContext, scratch: Option<&Tensor>, needed: usize) -> Result<*mut c_void> {
+fn attention_scratch(
+    ctx: &HipContext,
+    scratch: Option<&Tensor>,
+    needed: usize,
+) -> Result<*mut c_void> {
     if needed == 0 {
         return Ok(std::ptr::null_mut());
     }
-    let scratch = scratch.ok_or(Error::Contract(
-        "apxinf-hip attention: split-KV needs scratch",
-    ))?;
+    let scratch = scratch.ok_or(Error::Contract("apxinf-hip attention: missing F32 scratch"))?;
     if scratch.dtype() != DType::F32 || scratch.numel() < needed {
         return Err(Error::ShapeMismatch {
             expected: format!("at least {needed} f32 scratch elements"),
@@ -645,7 +695,7 @@ fn dispatch_attention(
     bound: &Bound,
     q_token_stride: usize,
 ) -> Result<()> {
-    if optimized_enabled() {
+    if attention_override() != Some(AttentionKernel::Reference) {
         let query_start = match geometry.causal_query_start {
             None => -1,
             Some(start) => int(start)?,

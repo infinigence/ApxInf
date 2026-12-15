@@ -1270,10 +1270,19 @@ fn attention_reference(
 fn attention_matches_the_reference_for_every_pi05_shape() {
     let ctx = ctx();
     let arena = arena(&ctx);
-    // (geometry, cache rows): vision MHA per view (d = 72, two views); a
-    // bidirectional MQA prefix (d = 256, 8:1); the action expert's 10 queries
-    // over the prefix plus its own rows, from a cache with spare rows; and a
-    // key count that is not a multiple of the 128-key tile.
+    let portable = std::env::var("APXINF_HIP_ATTENTION").is_ok_and(|s| {
+        s.trim().eq_ignore_ascii_case("apxinf") || s.trim().eq_ignore_ascii_case("native")
+    });
+    let mqa = |batch, q_tokens, kv_tokens| AttentionGeometry {
+        batch,
+        q_tokens,
+        q_heads: 8,
+        kv_heads: 1,
+        head_dim: 256,
+        kv_tokens,
+        causal_query_start: None,
+    };
+    // (geometry, cache rows). The cache may include unused action slots.
     let cases = [
         (
             AttentionGeometry {
@@ -1287,30 +1296,8 @@ fn attention_matches_the_reference_for_every_pi05_shape() {
             },
             256,
         ),
-        (
-            AttentionGeometry {
-                batch: 1,
-                q_tokens: 200,
-                q_heads: 8,
-                kv_heads: 1,
-                head_dim: 256,
-                kv_tokens: 200,
-                causal_query_start: None,
-            },
-            200,
-        ),
-        (
-            AttentionGeometry {
-                batch: 1,
-                q_tokens: 10,
-                q_heads: 8,
-                kv_heads: 1,
-                head_dim: 256,
-                kv_tokens: 532,
-                causal_query_start: None,
-            },
-            540,
-        ),
+        (mqa(1, 200, 200), 200),
+        (mqa(1, 10, 532), 540),
         (
             AttentionGeometry {
                 batch: 1,
@@ -1325,18 +1312,12 @@ fn attention_matches_the_reference_for_every_pi05_shape() {
         ),
         // Partial 16-row query and key tiles, with padding between KV batches.
         #[cfg(apxinf_hip_dtk_mma)]
-        (
-            AttentionGeometry {
-                batch: 2,
-                q_tokens: 3,
-                q_heads: 8,
-                kv_heads: 1,
-                head_dim: 256,
-                kv_tokens: 541,
-                causal_query_start: None,
-            },
-            548,
-        ),
+        (mqa(2, 3, 541), 548),
+        // A real prefix with spare action rows, then all 50 action queries.
+        #[cfg(apxinf_hip_das)]
+        (mqa(1, 533, 533), 583),
+        #[cfg(apxinf_hip_das)]
+        (mqa(1, 50, 583), 583),
     ];
     for (index, (g, rows)) in cases.iter().enumerate() {
         let (q, qh) = input(
@@ -1362,6 +1343,11 @@ fn attention_matches_the_reference_for_every_pi05_shape() {
         let mut kernels = vec![AttentionKernel::Reference, AttentionKernel::Ck];
         #[cfg(apxinf_hip_dtk_mma)]
         kernels.push(AttentionKernel::Dtk);
+        #[cfg(apxinf_hip_das)]
+        if !portable && native::attention_kernel(ctx.caps().base_arch(), g) == AttentionKernel::Das
+        {
+            kernels.push(AttentionKernel::Das);
+        }
         if g.head_dim == 256 {
             kernels.push(AttentionKernel::CkSplitKv { splits: 4 });
         }
@@ -1374,7 +1360,17 @@ fn attention_matches_the_reference_for_every_pi05_shape() {
                 .unwrap();
             let elements = native::attention_scratch_elements(g, kernel);
             let scratch = (elements > 0).then(|| arena.tensor(vec![elements], DType::F32).unwrap());
+            #[cfg(apxinf_hip_das)]
+            let vendor_before = native::attention_counts().1;
             native::attention(&ctx, &q, &k, &v, g, kernel, scratch.as_ref(), &out).unwrap();
+            #[cfg(apxinf_hip_das)]
+            if kernel == AttentionKernel::Das {
+                assert_eq!(elements, g.batch * g.q_heads * g.q_tokens);
+                assert!(
+                    native::attention_counts().1 > vendor_before,
+                    "DAS did not launch"
+                );
+            }
             assert_close(
                 &host(&ctx, &out),
                 &want,
@@ -1383,15 +1379,7 @@ fn attention_matches_the_reference_for_every_pi05_shape() {
             );
         }
     }
-    let g = AttentionGeometry {
-        batch: 1,
-        q_tokens: 10,
-        q_heads: 8,
-        kv_heads: 1,
-        head_dim: 256,
-        kv_tokens: 541,
-        causal_query_start: None,
-    };
+    let g = mqa(1, 10, 541);
     let (q, _) = input(&ctx, &[1, 10, 8, 256], 1, 1.0);
     let (k, _) = input(&ctx, &[540, 1, 256], 2, 1.0);
     let out = arena.tensor(vec![1, 10, 8, 256], DType::BF16).unwrap();
@@ -1418,25 +1406,21 @@ fn attention_matches_the_reference_for_every_pi05_shape() {
         )
         .is_err());
     }
-    assert!(
-        native::attention(&ctx, &q, &k, &k, &g, split, None, &out).is_err(),
-        "split-KV without scratch"
-    );
+    let result = native::attention(&ctx, &q, &k, &k, &g, split, None, &out);
+    if portable {
+        // The portable override bypasses split-KV and needs no workspace.
+        result.unwrap();
+        return;
+    }
+    assert!(result.is_err(), "split-KV without scratch");
     #[cfg(apxinf_hip_dtk_mma)]
     {
-        let needed = native::attention_scratch_elements(&g, AttentionKernel::Dtk);
+        let kernel = native::attention_kernel(ctx.caps().base_arch(), &g);
+        let needed = native::attention_scratch_elements(&g, kernel);
         let short = arena.tensor(vec![needed - 1], DType::F32).unwrap();
-        assert!(native::attention(
-            &ctx,
-            &q,
-            &k,
-            &k,
-            &g,
-            AttentionKernel::Dtk,
-            Some(&short),
-            &out
-        )
-        .is_err());
+        assert!(native::attention(&ctx, &q, &k, &k, &g, kernel, Some(&short), &out).is_err());
+        let wrong = arena.tensor(vec![needed], DType::BF16).unwrap();
+        assert!(native::attention(&ctx, &q, &k, &k, &g, kernel, Some(&wrong), &out).is_err());
     }
 }
 
@@ -1479,15 +1463,26 @@ fn default_attention_kernels_for_pi05() {
     };
     #[cfg(apxinf_hip_dtk_mma)]
     {
+        #[cfg(apxinf_hip_das)]
+        let expected = if std::env::var("APXINF_HIP_ATTENTION")
+            .is_ok_and(|s| s.trim().eq_ignore_ascii_case("dtk"))
+        {
+            AttentionKernel::Dtk
+        } else {
+            AttentionKernel::Das
+        };
+        #[cfg(not(apxinf_hip_das))]
+        let expected = AttentionKernel::Dtk;
+        assert_eq!(
+            native::attention_kernel("gfx936", &g(1, 10, 4, 1, 256, 532)),
+            AttentionKernel::Dtk
+        );
         for shape in [
             g(2, 256, 16, 16, 72, 256),
             g(1, 522, 8, 1, 256, 522),
             g(1, 10, 8, 1, 256, 532),
         ] {
-            assert_eq!(
-                native::attention_kernel("gfx936", &shape),
-                AttentionKernel::Dtk
-            );
+            assert_eq!(native::attention_kernel("gfx936", &shape), expected);
             let masked = AttentionGeometry {
                 causal_query_start: Some(0),
                 ..shape

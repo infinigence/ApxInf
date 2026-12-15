@@ -140,6 +140,7 @@ fn main() -> AnyResult<()> {
     };
     let request = VlaRequest::provided(&observation, &noise);
 
+    native::reset_attention_counts();
     let started = Instant::now();
     let prepared = runner.prepare_for(&request, policy)?;
     let prepare_ms = started.elapsed().as_secs_f64() * 1e3;
@@ -174,6 +175,9 @@ fn main() -> AnyResult<()> {
     let passed =
         reference.as_ref().is_none_or(passes_bf16_gate) && actions.iter().all(|v| v.is_finite());
 
+    // Count host dispatches during preparation and execution, excluding the
+    // optional stage dump. Replaying a captured graph adds no host calls.
+    let (local, vendor) = native::attention_counts();
     let stages = match flag("--dump-stages") {
         Some(dir) => Some(dump_stages(
             runner.model(),
@@ -195,6 +199,11 @@ fn main() -> AnyResult<()> {
                 ExecutionMode::Eager => "eager",
             },
             "fallback_reason": fallback_reason,
+            "attention_dispatches": {
+                "apxinf_or_dtk": local,
+                "das": if ctx.caps().base_arch() == "gfx936" { vendor } else { 0 },
+                "ck": if ctx.caps().base_arch() == "gfx936" { 0 } else { vendor },
+            },
             "prepare_ms": prepare_ms,
             "views": config.num_views,
             "action_horizon": config.action_horizon,

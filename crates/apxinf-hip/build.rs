@@ -25,6 +25,8 @@
 //! - `APXINF_HIP_ARCH` — target, e.g. `gfx1151` or `gfx936`. Defaults to the
 //!   first visible GPU. Required when building on a host whose
 //!   GPU differs from the deployment target, or that has no GPU.
+//! - `APXINF_HIP_DAS_ROOT` — optional OpenDAS flash-attention tree after
+//!   pure HIP code generation. Only used on DTK gfx936.
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -44,10 +46,13 @@ const SOURCES: &[&str] = &[
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(apxinf_hip_runtime)");
     println!("cargo:rustc-check-cfg=cfg(apxinf_hip_dtk_mma)");
+    println!("cargo:rustc-check-cfg=cfg(apxinf_hip_das)");
+    println!("cargo:rerun-if-env-changed=APXINF_HIP_DAS_ROOT");
     println!("cargo:rerun-if-env-changed=ROCM_PATH");
     println!("cargo:rerun-if-env-changed=APXINF_HIP_ARCH");
     println!("cargo:rerun-if-changed=kernels/common.h");
     println!("cargo:rerun-if-changed=kernels/dtk_attention.hip");
+    println!("cargo:rerun-if-changed=kernels/das_attention.hip");
     for source in SOURCES {
         println!("cargo:rerun-if-changed=kernels/{source}");
     }
@@ -107,9 +112,25 @@ fn main() {
     let has_ck = arch.starts_with("gfx11") && ck_generated.join("fmha_fwd_api.cpp").is_file();
 
     let mut sources = SOURCES.to_vec();
+    let mut das = None;
     if dtk && arch == "gfx936" && rocm.join("include/du_mma.h").is_file() {
         sources.push("dtk_attention.hip");
         println!("cargo:rustc-cfg=apxinf_hip_dtk_mma");
+        if let Some(root) = env::var_os("APXINF_HIP_DAS_ROOT").map(PathBuf::from) {
+            let generated = root.join("build-mha-hip/generated/flash_attn_cutlass");
+            let cutlass = root.join("csrc/cutlass/include");
+            assert!(
+                generated.join("src/flash_fwd_launch_template.h").is_file()
+                    && generated.join("src/flash_mha_runtime.h").is_file()
+                    && cutlass.join("cutlass/bfloat16.h").is_file(),
+                "APXINF_HIP_DAS_ROOT requires OpenDAS pure HIP sources and CUTLASS headers; see doc/hip-pi05.md"
+            );
+            println!("cargo:rerun-if-changed={}", generated.display());
+            println!("cargo:rerun-if-changed={}", cutlass.display());
+            das = Some((generated, cutlass));
+            sources.push("das_attention.hip");
+            println!("cargo:rustc-cfg=apxinf_hip_das");
+        }
     }
 
     let common = newest(&[kernels.join("common.h")]);
@@ -155,11 +176,16 @@ fn main() {
     }
 
     let compile = |unit: &Unit| {
-        if is_fresh(
-            &unit.object,
-            std::slice::from_ref(&unit.source),
-            unit.inputs_changed,
-        ) {
+        // Cargo tracks both external trees. Rebuild this one unit even when
+        // switching to a checkout whose files have older timestamps.
+        let is_das = unit.source.ends_with("das_attention.hip");
+        if !is_das
+            && is_fresh(
+                &unit.object,
+                std::slice::from_ref(&unit.source),
+                unit.inputs_changed,
+            )
+        {
             return;
         }
         let mut command = Command::new(&hipcc);
@@ -172,7 +198,32 @@ fn main() {
             .arg(format!("--offload-arch={arch}"))
             .arg(format!("-DAPXINF_HIP_HAS_BLASLT={}", blaslt as i32))
             .arg(format!("-DAPXINF_HIP_HAS_CK={}", has_ck as i32));
-        if unit.ck {
+        if is_das {
+            let (generated, cutlass) = das.as_ref().unwrap();
+            // Use the OpenDAS BF16 round-toward-zero conversion (type 1)
+            // and retain uneven-K checks for PI0.5's 72-column vision heads.
+            command.args([
+                "-std=c++17",
+                "-DNDEBUG",
+                "-DUSE_ROCM",
+                "-ffast-math",
+                "-mno-fma",
+                "-DDCU_ASM",
+                "-DFLASH_ATTENTION_BF16_TYPE=1",
+                "-DFLASHATTENTION_DISABLE_BACKWARD",
+                "-DFLASHATTENTION_DISABLE_DROPOUT",
+                "-DFLASHATTENTION_DISABLE_ALIBI",
+                "-DFLASHATTENTION_DISABLE_SOFTCAP",
+                "-DFLASHATTENTION_DISABLE_LOCAL",
+                "-DBWDSEPARATE",
+                "-DBF162FLOAT_USE_ASM",
+                "-mllvm",
+                "-enable-num-vgprs-512=true",
+            ]);
+            for path in [generated, &generated.join("src"), cutlass] {
+                command.arg("-I").arg(path);
+            }
+        } else if unit.ck {
             // CK's own CMake flags for its FMHA forward kernels (ROCm >= 6.2);
             // recorded in kernels/ck/VENDOR.md.
             command
