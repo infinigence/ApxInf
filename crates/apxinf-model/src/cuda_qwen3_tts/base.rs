@@ -690,6 +690,11 @@ impl PreparedGeneration {
         self.graph.replay()?;
         model.finish(&self.buffers, |chunk| model.codec.decode_device_codes(chunk))
     }
+
+    #[cfg(test)]
+    pub(super) fn graph_node_count(&self) -> Result<usize> {
+        self.graph.node_count()
+    }
 }
 
 #[cfg(test)]
@@ -767,13 +772,11 @@ mod tests {
             repetition_penalty: 1.05,
         };
         let original = request(audio);
-        let tokens = |text: &str| {
-            model
-                .prompt
-                .tokenize(text, original.reference_text, original.language)
+        let tokens = |text: &str, reference_text: &str| {
+            model.prompt.tokenize(text, reference_text, original.language)
         };
         let ctx = model.talker.prompt_context();
-        let original_counts = tokens(original.text)?.token_counts();
+        let original_counts = tokens(original.text, original.reference_text)?.token_counts();
         let mut alternate = None;
         for (offset, chr) in original.text.char_indices() {
             if !chr.is_alphanumeric() {
@@ -785,7 +788,7 @@ mod tests {
                 }
                 let mut text = original.text.to_owned();
                 text.replace_range(offset..offset + chr.len_utf8(), &replacement.to_string());
-                if tokens(&text)?.token_counts() != original_counts {
+                if tokens(&text, original.reference_text)?.token_counts() != original_counts {
                     continue;
                 }
                 alternate = Some(text);
@@ -797,11 +800,38 @@ mod tests {
         }
         let alternate =
             alternate.ok_or_else(|| Error::Other("no same-shape alternate fixture text".into()))?;
+        let mut alternate_ref = None;
+        for (offset, chr) in original.reference_text.char_indices() {
+            if !chr.is_alphanumeric() {
+                continue;
+            }
+            for replacement in ['风', '山', '海', '云', '水', '人', 'a', 'b', 'c'] {
+                if replacement == chr {
+                    continue;
+                }
+                let mut ref_text = original.reference_text.to_owned();
+                ref_text.replace_range(offset..offset + chr.len_utf8(), &replacement.to_string());
+                if tokens(original.text, &ref_text)?.token_counts() != original_counts {
+                    continue;
+                }
+                alternate_ref = Some(ref_text);
+                break;
+            }
+            if alternate_ref.is_some() {
+                break;
+            }
+        }
+        let alternate_ref = alternate_ref
+            .ok_or_else(|| Error::Other("no same-shape alternate reference_text".into()))?;
         let shorter = &audio[..audio.len() - 1];
         let eager_a = model.generate(request(audio))?;
         let eager_b = model.generate(request(&inverted))?;
         let eager_c = model.generate(BaseRequest {
             text: &alternate,
+            ..request(audio)
+        })?;
+        let eager_d = model.generate(BaseRequest {
+            reference_text: &alternate_ref,
             ..request(audio)
         })?;
         if budget > 1 {
@@ -814,22 +844,43 @@ mod tests {
                     || first_difference(&eager_a.samples, &eager_c.samples).is_some(),
                 "alternate text fixture must change the eager PCM"
             );
+            assert!(
+                eager_a.samples.len() != eager_d.samples.len()
+                    || first_difference(&eager_a.samples, &eager_d.samples).is_some(),
+                "alternate reference_text fixture must change the eager PCM"
+            );
         }
         let mut longer = original.text.to_owned();
         for _ in 0..32 {
-            if tokens(&longer)?.token_counts() != original_counts {
+            if tokens(&longer, original.reference_text)?.token_counts() != original_counts {
                 break;
             }
             longer.push_str(" 123 test");
         }
-        assert_ne!(tokens(&longer)?.token_counts(), original_counts);
+        assert_ne!(
+            tokens(&longer, original.reference_text)?.token_counts(),
+            original_counts
+        );
+        let mut longer_ref = original.reference_text.to_owned();
+        for _ in 0..32 {
+            if tokens(original.text, &longer_ref)?.token_counts() != original_counts {
+                break;
+            }
+            longer_ref.push_str(" 123 test");
+        }
+        assert_ne!(
+            tokens(original.text, &longer_ref)?.token_counts(),
+            original_counts
+        );
         let (free_before, total) = ctx.memory_info().map_err(Error::Cuda)?;
         let before = std::time::Instant::now();
         let prepared = model.capture_generation(&request(audio), 1 << 30)?;
         let prepare_ms = before.elapsed().as_secs_f64() * 1000.0;
+        let graph_nodes = prepared.graph_node_count()?;
+        assert!(graph_nodes > 0, "expected captured outer CUDA graph to contain nodes");
         let (free_after, _) = ctx.memory_info().map_err(Error::Cuda)?;
         println!(
-            "base_single_graph_prepare_ms={prepare_ms:.3} budget={budget} free_before={free_before} free_after={free_after} total={total}"
+            "base_single_graph_prepare_ms={prepare_ms:.3} budget={budget} graph_nodes={graph_nodes} free_before={free_before} free_after={free_after} total={total}"
         );
         match prepared.run(&model, request(shorter)) {
             Err(error) => assert!(error.to_string().contains("fixed generation profile")),
@@ -845,6 +896,16 @@ mod tests {
             Err(error) => assert!(error.to_string().contains("token counts")),
             Ok(_) => panic!("unequal token counts matched the fixed profile"),
         }
+        match prepared.run(
+            &model,
+            BaseRequest {
+                reference_text: &longer_ref,
+                ..request(audio)
+            },
+        ) {
+            Err(error) => assert!(error.to_string().contains("token counts")),
+            Ok(_) => panic!("unequal reference_text token counts matched the fixed profile"),
+        }
         for (label, input, expected) in [
             ("A", request(audio), &eager_a),
             ("B", request(&inverted), &eager_b),
@@ -855,6 +916,14 @@ mod tests {
                     ..request(audio)
                 },
                 &eager_c,
+            ),
+            (
+                "D",
+                BaseRequest {
+                    reference_text: &alternate_ref,
+                    ..request(audio)
+                },
+                &eager_d,
             ),
             ("A2", request(audio), &eager_a),
         ] {
@@ -1320,6 +1389,183 @@ mod tests {
         )?;
         let second = cached_model.synthesize(&request)?;
         assert_eq!(first, second);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA, a real Base checkpoint and a voice-clone fixture"]
+    fn base_fault_injection_preserves_model_and_prepared_state() -> Result<()> {
+        use crate::{
+            AutoModel, LoadOptions, Qwen3TtsBaseInputs, TtsExtension, TtsRequest, TtsSampling,
+        };
+
+        let env = |key| std::env::var(key).map_err(|e| Error::Other(format!("{key}: {e}")));
+        let checkpoint = env("APXINF_QWEN3TTS_CHECKPOINT")?;
+        let fixture = env("APXINF_QWEN3TTS_BASE_PROMPT_FIXTURE")?;
+        let workspace_bytes = env("APXINF_QWEN3TTS_GRAPH_WORKSPACE_BYTES")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(1 << 30);
+        let (data, metadata) = apxinf_loader::safetensors::load_native_path(Path::new(&fixture))
+            .map_err(|e| Error::Other(format!("load Base fixture: {e}")))?;
+        let waveform = data["waveform"].as_f32()?;
+
+        // Missing checkpoint path must fail cleanly before/without breaking valid loading.
+        assert!(
+            AutoModel::load_model(
+                apxinf_core::Device::Cuda(0),
+                Path::new("/nonexistent/apxinf-qwen3-tts-missing-checkpoint"),
+                &LoadOptions::default(),
+            )
+            .is_err()
+        );
+
+        let mut model = AutoModel::load_model(
+            apxinf_core::Device::Cuda(0),
+            &checkpoint,
+            &LoadOptions::default(),
+        )?;
+        let request = TtsRequest {
+            text: &metadata["text"],
+            sampling: TtsSampling {
+                top_k: Some(1),
+                max_seconds: Some(0.24),
+                language: Some(&metadata["language"]),
+                ..TtsSampling::default()
+            },
+            extension: TtsExtension::Qwen3TtsBase(Qwen3TtsBaseInputs {
+                reference_text: &metadata["reference_text"],
+                reference_audio_24k: waveform,
+            }),
+            ..TtsRequest::default()
+        };
+        let baseline = model.synthesize(&request)?;
+
+        // Undersized graph workspace during prepare_request must error cleanly and leave model intact.
+        assert!(model.tts_mut()?.prepare_request(&request, 1024).is_err());
+        assert_eq!(model.synthesize(&request)?, baseline);
+
+        // Eager fault injections: invalid sampling, text, language, and audio inputs.
+        let mut nan_wave = waveform.to_vec();
+        nan_wave[0] = f32::NAN;
+        let mut clipped_wave = waveform.to_vec();
+        clipped_wave[0] = 1.25;
+        let eager_faults = [
+            TtsRequest {
+                sampling: TtsSampling {
+                    top_k: Some(2),
+                    ..request.sampling
+                },
+                ..request
+            },
+            TtsRequest {
+                sampling: TtsSampling {
+                    max_seconds: Some(0.079),
+                    ..request.sampling
+                },
+                ..request
+            },
+            TtsRequest {
+                text: "   ",
+                ..request
+            },
+            TtsRequest {
+                extension: TtsExtension::Qwen3TtsBase(Qwen3TtsBaseInputs {
+                    reference_text: "  ",
+                    reference_audio_24k: waveform,
+                }),
+                ..request
+            },
+            TtsRequest {
+                sampling: TtsSampling {
+                    language: Some("klingon"),
+                    ..request.sampling
+                },
+                ..request
+            },
+            TtsRequest {
+                extension: TtsExtension::Qwen3TtsBase(Qwen3TtsBaseInputs {
+                    reference_text: &metadata["reference_text"],
+                    reference_audio_24k: &nan_wave,
+                }),
+                ..request
+            },
+            TtsRequest {
+                extension: TtsExtension::Qwen3TtsBase(Qwen3TtsBaseInputs {
+                    reference_text: &metadata["reference_text"],
+                    reference_audio_24k: &clipped_wave,
+                }),
+                ..request
+            },
+            TtsRequest {
+                extension: TtsExtension::Qwen3TtsBase(Qwen3TtsBaseInputs {
+                    reference_text: &metadata["reference_text"],
+                    reference_audio_24k: &waveform[..1279],
+                }),
+                ..request
+            },
+        ];
+        for fault in &eager_faults {
+            assert!(model.synthesize(fault).is_err());
+        }
+        assert_eq!(model.synthesize(&request)?, baseline);
+
+        // Varying only reference_text with different length works eagerly and does not pollute later requests.
+        let longer_ref = format!("{}。再重复一遍参考词。", metadata["reference_text"]);
+        let varied_ref = model.synthesize(&TtsRequest {
+            extension: TtsExtension::Qwen3TtsBase(Qwen3TtsBaseInputs {
+                reference_text: &longer_ref,
+                reference_audio_24k: waveform,
+            }),
+            ..request
+        })?;
+        assert_ne!(varied_ref.samples, baseline.samples);
+        assert_eq!(model.synthesize(&request)?, baseline);
+
+        // Prepare valid CUDA Graph plan and inject profile/token/parameter faults into plan.run().
+        let plan = model.tts_mut()?.prepare_request(&request, workspace_bytes)?;
+        assert_eq!(plan.run(&request)?, baseline);
+        let longer_text = format!("{}。再读一遍。", request.text);
+        let plan_faults = [
+            TtsRequest {
+                extension: TtsExtension::Qwen3TtsBase(Qwen3TtsBaseInputs {
+                    reference_text: &metadata["reference_text"],
+                    reference_audio_24k: &waveform[..waveform.len() - 1],
+                }),
+                ..request
+            },
+            TtsRequest {
+                sampling: TtsSampling {
+                    max_seconds: Some(0.16),
+                    ..request.sampling
+                },
+                ..request
+            },
+            TtsRequest {
+                sampling: TtsSampling {
+                    repetition_penalty: Some(1.15),
+                    ..request.sampling
+                },
+                ..request
+            },
+            TtsRequest {
+                text: &longer_text,
+                ..request
+            },
+            TtsRequest {
+                extension: TtsExtension::Qwen3TtsBase(Qwen3TtsBaseInputs {
+                    reference_text: &longer_ref,
+                    reference_audio_24k: waveform,
+                }),
+                ..request
+            },
+        ];
+        for fault in &plan_faults {
+            assert!(plan.run(fault).is_err());
+        }
+        assert_eq!(plan.run(&request)?, baseline);
+        assert_eq!(model.synthesize(&request)?, baseline);
+        println!("base_fault_injection_recovery=ok baseline_samples={}", baseline.samples.len());
         Ok(())
     }
 }
