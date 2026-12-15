@@ -34,6 +34,20 @@ pub struct VisionPositionArgs<'a> {
 }
 
 pub fn vision_position(ctx: &CudaContext, args: VisionPositionArgs<'_>) -> Result<()> {
+    vision_position_impl(ctx, args, false)
+}
+
+/// Bilinear position interpolation with separately rounded F32 tap weights,
+/// products, and left-to-right four-tap summation before BF16 output.
+pub fn vision_position_staged(ctx: &CudaContext, args: VisionPositionArgs<'_>) -> Result<()> {
+    vision_position_impl(ctx, args, true)
+}
+
+fn vision_position_impl(
+    ctx: &CudaContext,
+    args: VisionPositionArgs<'_>,
+    staged: bool,
+) -> Result<()> {
     let table_dims = args.table.shape().dims();
     if table_dims.len() != 2 {
         return Err(invalid("vision position table must be rank 2"));
@@ -79,8 +93,17 @@ pub fn vision_position(ctx: &CudaContext, args: VisionPositionArgs<'_>) -> Resul
         return Err(invalid("vision position tensor storage must not overlap"));
     }
     crate::workspace::validate_capture_target(ctx.device_id(), ctx.stream().handle() as usize)?;
+    ctx.stream().set_current_device().map_err(Error::Cuda)?;
+    for buffer in [&table, &embeddings, &position_ids] {
+        crate::workspace::retain_buffer(buffer);
+    }
+    let launch = if staged {
+        preprocess_abi::apxinf_preprocess_vision_position_staged_bf16
+    } else {
+        preprocess_abi::apxinf_preprocess_vision_position_bf16
+    };
     unsafe {
-        check_cuda(preprocess_abi::apxinf_preprocess_vision_position_bf16(
+        check_cuda(launch(
             table.ptr(),
             embeddings.ptr(),
             position_ids.ptr(),
@@ -206,5 +229,186 @@ pub fn flow_update(
             w.numel() as i64,
             ctx.stream().handle(),
         ))
+    }
+}
+
+/// Transpose contiguous BF16 `[batch, channels, spatial]` into
+/// `[batch, spatial, padded_channels]`, filling extra channels with zero.
+/// Caller retains output storage; input and output must not overlap.
+pub fn transpose_pad_channels(
+    ctx: &CudaContext,
+    input: &Tensor,
+    output: &mut Tensor,
+) -> Result<()> {
+    let x = input.shape().dims();
+    let y = output.shape().dims();
+    if x.len() != 3
+        || y.len() != 3
+        || x.contains(&0)
+        || y.contains(&0)
+        || x[0] != y[0]
+        || x[2] != y[1]
+        || x[1] > y[2]
+    {
+        return Err(invalid(
+            "transpose/pad requires [B,C,S] -> [B,S,Cp], Cp >= C",
+        ));
+    }
+    for &extent in x.iter().chain(y.iter()) {
+        i32::try_from(extent)
+            .map_err(|_| invalid("transpose/pad dimension exceeds native range"))?;
+    }
+    for dims in [x, y] {
+        dims.iter()
+            .try_fold(2usize, |size, &v| size.checked_mul(v))
+            .filter(|&size| size <= i64::MAX as usize)
+            .ok_or_else(|| invalid("transpose/pad size overflow"))?;
+    }
+    let a = tensor_storage(ctx, input, DType::BF16, x)?;
+    let b = tensor_storage(ctx, output, DType::BF16, y)?;
+    if storage_ranges_overlap(&a, &b) {
+        return Err(invalid("transpose/pad storage must not overlap"));
+    }
+    crate::workspace::validate_capture_target(ctx.device_id(), ctx.stream().handle() as usize)?;
+    ctx.stream().set_current_device().map_err(Error::Cuda)?;
+    crate::workspace::retain_buffer(&a);
+    crate::workspace::retain_buffer(&b);
+    unsafe {
+        check_cuda(
+            preprocess_abi::apxinf_preprocess_transpose_pad_channels_bf16(
+                a.ptr(),
+                b.ptr(),
+                x[0] as i32,
+                x[1] as i32,
+                x[2] as i32,
+                y[2] as i32,
+                ctx.stream().handle(),
+            ),
+        )
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+    use crate::{capture, transfers, CudaBuffer};
+    use std::sync::Arc;
+
+    #[test]
+    #[ignore = "requires two CUDA devices and board lease"]
+    fn vision_preprocessing_selects_its_context_device() {
+        let ctx = CudaContext::new(0).unwrap();
+        let host = Tensor::from_bf16(vec![1, 2, 2], &[half::bf16::ONE; 4]).unwrap();
+        let input_buffer = CudaBuffer::alloc(host.size_in_bytes(), 0).unwrap();
+        input_buffer
+            .copy_from_host_on(host.storage().as_cpu().unwrap(), ctx.stream())
+            .unwrap();
+        let input = input_buffer
+            .as_tensor(host.shape().clone(), host.dtype())
+            .unwrap();
+        let mut packed = CudaBuffer::alloc(16, 0)
+            .unwrap()
+            .as_tensor(Shape::new(vec![1, 2, 4]), DType::BF16)
+            .unwrap();
+        let table = CudaBuffer::from_tensor(&input)
+            .unwrap()
+            .as_tensor(Shape::new(vec![4, 1]), DType::BF16)
+            .unwrap();
+        let mut embeddings = CudaBuffer::alloc(8, 0)
+            .unwrap()
+            .as_tensor(Shape::new(vec![4, 1]), DType::BF16)
+            .unwrap();
+        let mut ids = CudaBuffer::alloc(32, 0)
+            .unwrap()
+            .as_tensor(Shape::new(vec![4, 2]), DType::I32)
+            .unwrap();
+        let Ok(other) = CudaContext::new(1) else {
+            return;
+        };
+        transpose_pad_channels(&ctx, &input, &mut packed).unwrap();
+        other.stream().set_current_device().unwrap();
+        vision_position_staged(
+            &ctx,
+            VisionPositionArgs {
+                table: &table,
+                embeddings: &mut embeddings,
+                position_ids: &mut ids,
+                height: 2,
+                width: 2,
+                merge_size: 2,
+            },
+        )
+        .unwrap();
+        ctx.synchronize().unwrap();
+        assert_eq!(
+            transfers::to_cpu(&embeddings)
+                .unwrap()
+                .to_f32_vec()
+                .unwrap(),
+            [1.; 4]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires CUDA and board lease"]
+    fn direct_vision_capture_retains_input_allocations() {
+        let ctx = CudaContext::new(0).unwrap();
+        let upload = |shape: Vec<usize>, values: &[f32]| {
+            let values: Vec<_> = values.iter().map(|&v| half::bf16::from_f32(v)).collect();
+            let host = Tensor::from_bf16(shape, &values).unwrap();
+            let buffer = CudaBuffer::alloc(host.size_in_bytes(), 0).unwrap();
+            buffer
+                .copy_from_host_on(host.storage().as_cpu().unwrap(), ctx.stream())
+                .unwrap();
+            buffer.as_tensor(host.shape().clone(), DType::BF16).unwrap()
+        };
+        let (graph, packed, embeddings, weak_input, weak_table) = {
+            let input = upload(vec![1, 2, 2], &[1., 2., 3., 4.]);
+            let table = upload(vec![4, 1], &[1.; 4]);
+            let packed = upload(vec![1, 2, 4], &[99.; 8]);
+            let embeddings = upload(vec![4, 1], &[99.; 4]);
+            let ids = CudaBuffer::alloc(4 * 2 * 4, 0)
+                .unwrap()
+                .as_tensor(Shape::new(vec![4, 2]), DType::I32)
+                .unwrap();
+            let input_buffer = CudaBuffer::from_tensor(&input).unwrap();
+            let table_buffer = CudaBuffer::from_tensor(&table).unwrap();
+            let weak_input = Arc::downgrade(input_buffer.allocation_owner());
+            let weak_table = Arc::downgrade(table_buffer.allocation_owner());
+            let graph = capture(&ctx, || {
+                transpose_pad_channels(&ctx, &input, &mut packed.clone())?;
+                vision_position_staged(
+                    &ctx,
+                    VisionPositionArgs {
+                        table: &table,
+                        embeddings: &mut embeddings.clone(),
+                        position_ids: &mut ids.clone(),
+                        height: 2,
+                        width: 2,
+                        merge_size: 2,
+                    },
+                )
+            })
+            .unwrap();
+            (graph, packed, embeddings, weak_input, weak_table)
+        };
+        assert!(weak_input.upgrade().is_some());
+        assert!(weak_table.upgrade().is_some());
+        graph.replay().unwrap();
+        ctx.synchronize().unwrap();
+        assert_eq!(
+            transfers::to_cpu(&packed).unwrap().to_f32_vec().unwrap(),
+            [1., 3., 0., 0., 2., 4., 0., 0.]
+        );
+        assert_eq!(
+            transfers::to_cpu(&embeddings)
+                .unwrap()
+                .to_f32_vec()
+                .unwrap(),
+            [1.; 4]
+        );
+        drop(graph);
+        assert!(weak_input.upgrade().is_none());
+        assert!(weak_table.upgrade().is_none());
     }
 }
