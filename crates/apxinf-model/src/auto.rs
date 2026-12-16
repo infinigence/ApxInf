@@ -541,6 +541,10 @@ impl AutoModel {
             .map_err(|error| Error::Other(format!("read {}: {error}", config_path.display())))?;
         let config: serde_json::Value = serde_json::from_str(&raw)
             .map_err(|error| Error::Other(format!("parse {}: {error}", config_path.display())))?;
+        #[cfg(feature = "cuda")]
+        if let Some(name) = crate::cuda_minicpm5::official_checkpoint_registry_name(&config) {
+            return Ok(name.to_owned());
+        }
         let model_type = config
             .get("model_type")
             .and_then(serde_json::Value::as_str)
@@ -1243,6 +1247,29 @@ mod tests {
         ));
         std::fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn official_minicpm5_config_is_not_detected_as_llama() {
+        let directory = temporary_directory("minicpm5-detection");
+        std::fs::write(
+            directory.join("config.json"),
+            crate::cuda_minicpm5::official_config_json(),
+        )
+        .unwrap();
+        assert_eq!(
+            AutoModel::detect_model_name(&directory).unwrap(),
+            "minicpm5"
+        );
+
+        std::fs::write(
+            directory.join("config.json"),
+            r#"{"model_type":"llama","hidden_size":4096,"num_hidden_layers":32}"#,
+        )
+        .unwrap();
+        assert_eq!(AutoModel::detect_model_name(&directory).unwrap(), "llama");
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

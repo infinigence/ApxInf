@@ -3,10 +3,10 @@
 This CUDA-specific module owns the MiniCPM5-2B architecture, packed QKV /
 gate-up weights, an eager prefill workspace, and a fixed-profile decode CUDA
 Graph. It lives in `cuda_minicpm5/` and must not import another family
-directory. Load through `AutoModel` with `model_name` `minicpm5`,
-`cuda_minicpm5`, or `minicpm5-cuda` and `Device::Cuda(0)`. The official
-checkpoint identifies itself as `llama`; explicit family selection prevents
-another Llama checkpoint from being admitted accidentally.
+directory. The official 2B checkpoint stores `model_type=llama`;
+`AutoModel::detect_model_name` maps that geometry to `minicpm5`. Explicit
+aliases `minicpm5` / `cuda_minicpm5` / `minicpm5-cuda` still work.
+Ordinary Llama checkpoints are unchanged.
 
 ## Module owners
 
@@ -78,7 +78,7 @@ the private golden npy. Wall-clock evidence for Orin and Thor stays in the
 private port workspace, not this tree.
 
 ```sh
-apxinf generate --model /path/to/MiniCPM5-2B --model-name minicpm5 \
+apxinf generate --model /path/to/MiniCPM5-2B \
   --device cuda --dtype bf16 --greedy --max-tokens 256 \
   --chat-options '{"enable_thinking":false}' --prompt 'Explain binary search.'
 

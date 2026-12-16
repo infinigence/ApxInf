@@ -1,8 +1,9 @@
 //! Native MiniCPM5-2B on CUDA (`apxinf-cuda-new`).
 //!
 //! Copied from `llama/{general,weights,decode_graph}.rs` and renamed. The
-//! official checkpoint identifies itself as `llama`; load through AutoModel
-//! with `--model-name minicpm5` (or `cuda_minicpm5` / `minicpm5-cuda`).
+//! official checkpoint identifies itself as `llama`. `AutoModel` maps that
+//! official 2B geometry to `minicpm5`; aliases `cuda_minicpm5` /
+//! `minicpm5-cuda` still work.
 mod backend;
 mod config;
 mod decode_graph;
@@ -12,6 +13,19 @@ mod weights;
 
 pub use config::{Config, CONTEXT_CAPACITY, EOS_TOKEN_IDS};
 pub use model::MiniCpm5;
+
+#[cfg(test)]
+pub(crate) use config::official_config_json;
+
+/// Registry name for the official MiniCPM5-2B checkpoint, which stores
+/// `model_type=llama`. Ordinary Llama configs return `None`.
+pub fn official_checkpoint_registry_name(config: &serde_json::Value) -> Option<&'static str> {
+    if Config::from_json(&config.to_string()).is_ok() {
+        Some("minicpm5")
+    } else {
+        None
+    }
+}
 
 use crate::{LoadOptions, LoadedModel, ModelPrecision};
 use apxinf_core::{Backend, DType, Device, Error, Result};
