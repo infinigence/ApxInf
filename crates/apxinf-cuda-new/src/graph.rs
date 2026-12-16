@@ -163,6 +163,40 @@ mod tests {
     }
 
     #[test]
+    fn mapped_graph_input_waits_for_prior_replay_before_reuse() {
+        let _guard = crate::CUDA_TEST_LOCK.lock().unwrap();
+        let ctx = CudaContext::new(0).unwrap();
+        let mapped = crate::HostMappedBuffer::alloc(4, ctx.device_id()).unwrap();
+        let dest = crate::CudaBuffer::alloc(4, ctx.device_id()).unwrap();
+        let copy = || unsafe {
+            ffi::check_cuda(ffi::cudaMemcpyAsync(
+                dest.ptr(),
+                mapped.address().ptr(),
+                4,
+                ffi::cudaMemcpyKind::cudaMemcpyDeviceToDevice,
+                ctx.stream().handle(),
+            ))
+            .map_err(Error::Cuda)
+        };
+        let graph = capture(&ctx, copy).unwrap();
+        mapped.write_u32(1).unwrap();
+        graph.replay().unwrap();
+        let consumed = crate::CudaEvent::new(ctx.device_id()).unwrap();
+        ctx.stream().record(&consumed).unwrap();
+        consumed.synchronize().unwrap();
+        let mut first = [0u8; 4];
+        dest.copy_to_host(&mut first).unwrap();
+        assert_eq!(u32::from_le_bytes(first), 1);
+
+        mapped.write_u32(2).unwrap();
+        graph.replay().unwrap();
+        ctx.synchronize().unwrap();
+        let mut second = [0u8; 4];
+        dest.copy_to_host(&mut second).unwrap();
+        assert_eq!(u32::from_le_bytes(second), 2);
+    }
+
+    #[test]
     fn captured_async_zero_replays() {
         let _guard = crate::CUDA_TEST_LOCK.lock().unwrap();
         let ctx = CudaContext::new(0).unwrap();

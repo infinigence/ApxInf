@@ -9,7 +9,7 @@
 use apxinf_core::{Backend as _, DType, Error, Graph, KvCache, Result, RopeKind, Shape, Tensor};
 
 use apxinf_cuda_new::{
-    ops, CublasTranspose, CudaBuffer, CudaContext, CudaKvCache as CudaKVCache,
+    ops, CublasTranspose, CudaBuffer, CudaContext, CudaEvent, CudaKvCache as CudaKVCache,
     CudaNewBackend as CudaBackend, HostMappedBuffer,
 };
 
@@ -789,6 +789,8 @@ pub struct DecodeGraph {
     // order inside this session.
     session: ops::ExecutionSession,
     prepared: bool,
+    /// Completes after the latest launch has read `token_buf` / `pos_buf`.
+    param_consumed: Option<CudaEvent>,
 }
 
 impl DecodeGraph {
@@ -803,7 +805,28 @@ impl DecodeGraph {
                 backend.device_id(),
             )?,
             prepared: false,
+            param_consumed: None,
         })
+    }
+
+    fn bind_controls(&mut self, token: u32, pos: u32) -> Result<()> {
+        if let Some(event) = &self.param_consumed {
+            event.synchronize().map_err(Error::Cuda)?;
+        }
+        write_u32_mapped(&self.workspace.token_buf, token);
+        write_u32_mapped(&self.workspace.pos_buf, pos);
+        Ok(())
+    }
+
+    fn publish_controls(&mut self, backend: &CudaBackend) -> Result<()> {
+        let ctx = backend.context();
+        if self.param_consumed.is_none() {
+            self.param_consumed =
+                Some(CudaEvent::new(ctx.device_id()).map_err(Error::Cuda)?);
+        }
+        ctx.stream()
+            .record(self.param_consumed.as_ref().unwrap())
+            .map_err(Error::Cuda)
     }
 
     /// Run one eager decode forward: the first one prepares (and tunes) the
@@ -905,6 +928,12 @@ impl DecodeGraph {
         pos: u32,
     ) -> Result<Tensor> {
         super::config::validate_kv_capacity(pos as usize, 1, self.config.max_seq_len)?;
+        if pos as usize != kv.seq_len() {
+            return Err(Error::Other(format!(
+                "MiniCPM5 start_pos {pos} does not match KV cursor {}",
+                kv.seq_len()
+            )));
+        }
         let ctx = backend.context();
         let bucket_kv_len = self.bucket_for(pos);
         let vocab = self.config.vocab_size;
@@ -914,10 +943,10 @@ impl DecodeGraph {
             .any(|b| b.bucket_kv_len == bucket_kv_len);
 
         if !have {
-            write_u32_mapped(&self.workspace.token_buf, token);
-            write_u32_mapped(&self.workspace.pos_buf, pos);
+            self.bind_controls(token, pos)?;
             self.forward_eager(ctx, weights, kv, bucket_kv_len)?;
             backend.synchronize()?;
+            self.publish_controls(backend)?;
             let logits = device_logits(&self.workspace, vocab)?;
 
             let graph = self.capture(backend, weights, kv, bucket_kv_len)?;
@@ -928,8 +957,7 @@ impl DecodeGraph {
             return Ok(logits);
         }
 
-        write_u32_mapped(&self.workspace.token_buf, token);
-        write_u32_mapped(&self.workspace.pos_buf, pos);
+        self.bind_controls(token, pos)?;
         // APXINF_NO_GRAPH: bypass graph replay and re-run the layer loop live.
         // Lets nsys see every per-token kernel (graph-replayed ops are
         // undercounted in the CUPTI activity trace). Profiling-only — do not
@@ -939,17 +967,24 @@ impl DecodeGraph {
             .unwrap_or(false)
         {
             self.forward_eager(ctx, weights, kv, bucket_kv_len)?;
+            self.publish_controls(backend)?;
             return device_logits(&self.workspace, vocab);
         }
-        let graph = &self
-            .buckets
-            .iter()
-            .find(|bucket| bucket.bucket_kv_len == bucket_kv_len)
-            .unwrap()
-            .graph;
-        graph.replay()?;
+        {
+            let graph = &self
+                .buckets
+                .iter()
+                .find(|bucket| bucket.bucket_kv_len == bucket_kv_len)
+                .unwrap()
+                .graph;
+            graph.replay()?;
+        }
+        self.publish_controls(backend)?;
         // Sampling is enqueued on this same CUDA stream. Its tiny D2H result
-        // is the only synchronization needed in the steady-state loop.
+        // is the only synchronization needed in the steady-state loop. Mapped
+        // token/position slots still wait on `param_consumed` before reuse, so
+        // a continuous forward without sampling cannot overwrite in-flight
+        // parameters.
         device_logits(&self.workspace, vocab)
     }
 }
