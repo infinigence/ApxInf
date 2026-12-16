@@ -125,7 +125,7 @@ impl TokenSampler for CudaTokenSampler {
             .flat_map(|count| count.to_ne_bytes())
             .collect();
         self.counts
-            .copy_from_host(&count_bytes)
+            .copy_from_host_on(&count_bytes, self.stream.as_ref())
             .map_err(Error::Cuda)?;
         self.params = Some(init.params.clone());
         self.sequence_len = init.prompt_token_ids.len();

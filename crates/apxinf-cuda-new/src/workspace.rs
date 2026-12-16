@@ -842,7 +842,9 @@ mod tests {
             .prepare(|| Ok(provider_scratch(&other, 500)?.unwrap()))
             .unwrap();
         assert_ne!(small.ptr(), separate.ptr());
-        small.copy_from_host(&vec![42; small.len()]).unwrap();
+        small
+            .copy_from_host_on(&vec![42; small.len()], ctx.stream())
+            .unwrap();
         // Exceed the current block's granularity to force it to grow.
         let large = second
             .prepare(|| Ok(provider_scratch(&ctx, PROVIDER_SCRATCH_GRANULARITY + 1)?.unwrap()))

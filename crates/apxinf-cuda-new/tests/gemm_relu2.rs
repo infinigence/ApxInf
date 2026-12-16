@@ -20,9 +20,11 @@ fn tensor(shape: Vec<usize>, values: &[bf16]) -> Tensor {
         .iter()
         .flat_map(|v| v.to_bits().to_ne_bytes())
         .collect();
-    let buffer = CudaBuffer::alloc(bytes.len(), 0).unwrap();
-    buffer.copy_from_host(&bytes).unwrap();
-    buffer.as_tensor(Shape::new(shape), DType::BF16).unwrap()
+    apxinf_cuda_new::transfers::to_cuda(
+        &Tensor::from_raw(Shape::new(shape), DType::BF16, apxinf_core::Device::Cpu, bytes).unwrap(),
+        0,
+    )
+    .unwrap()
 }
 
 fn bits(t: &Tensor) -> Vec<u8> {

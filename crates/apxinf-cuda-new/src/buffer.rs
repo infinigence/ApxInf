@@ -135,19 +135,6 @@ impl CudaBuffer {
         Ok(buf)
     }
 
-    /// Copy data from host to this device buffer.
-    pub fn copy_from_host(&self, src: &[u8]) -> Result<(), String> {
-        assert!(src.len() <= self.len, "source exceeds buffer size");
-        unsafe {
-            ffi::check_cuda(ffi::cudaMemcpy(
-                self.ptr,
-                src.as_ptr() as *const c_void,
-                src.len(),
-                ffi::cudaMemcpyKind::cudaMemcpyHostToDevice,
-            ))
-        }
-    }
-
     /// Copy host data after earlier work on `stream`, and do not return until
     /// the pageable host slice is no longer needed by CUDA.
     pub fn copy_from_host_on(&self, src: &[u8], stream: &crate::CudaStream) -> Result<(), String> {

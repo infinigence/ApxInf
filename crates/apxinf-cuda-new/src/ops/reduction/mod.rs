@@ -48,7 +48,8 @@ impl PreparedIndexedMean {
         }
         let map = CudaBuffer::alloc(indices.len() * 4, ctx.device_id()).map_err(Error::Cuda)?;
         let bytes: Vec<_> = indices.iter().flat_map(|i| i.to_ne_bytes()).collect();
-        map.copy_from_host(&bytes).map_err(Error::Cuda)?;
+        map.copy_from_host_on(&bytes, ctx.stream())
+            .map_err(Error::Cuda)?;
         let spec = abi::Spec {
             version: 1,
             reserved: 0,

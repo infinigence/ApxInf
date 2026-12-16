@@ -114,7 +114,7 @@ impl SmolVlaModelRunner {
         )
         .map_err(Error::Cuda)?;
         token_ids
-            .copy_from_host(&token_bytes)
+            .copy_from_host_on(&token_bytes, self.model.backend().context().stream())
             .map_err(Error::Cuda)?;
         let noise = self.noise(request.initial_latent)?;
         let (tensor, timing) = self
@@ -417,7 +417,9 @@ impl SmolVlaCapturedGraph {
                         "SmolVLA graph image layout does not match prepared input".into(),
                     ));
                 }
-                raw_images.copy_from_host(bytes).map_err(Error::Cuda)?;
+                raw_images
+                    .copy_from_host_on(bytes, self.model.backend().context().stream())
+                    .map_err(Error::Cuda)?;
             }
         }
         let token_bytes = observation
@@ -427,7 +429,7 @@ impl SmolVlaCapturedGraph {
             .collect::<Vec<_>>();
         self.inputs
             .token_ids
-            .copy_from_host(&token_bytes)
+            .copy_from_host_on(&token_bytes, self.model.backend().context().stream())
             .map_err(Error::Cuda)?;
         let state = self.model.prepare_state(observation)?;
         transfers::copy_cpu_to_cuda(&state, &self.inputs.state)?;

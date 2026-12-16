@@ -10,11 +10,12 @@ fn gather_vector_and_scalar_paths_preserve_bits_clamping_and_graph() {
             let values: Vec<u16> = (0..vocab * width).map(|i| (i * 37) as u16).collect();
             let table_buf = CudaBuffer::alloc(values.len() * 2 + offset, 0).unwrap();
             let view = table_buf.view(offset, values.len() * 2).unwrap();
-            view.copy_from_host(
+            view.copy_from_host_on(
                 &values
                     .iter()
                     .flat_map(|v| v.to_ne_bytes())
                     .collect::<Vec<_>>(),
+                ctx.stream(),
             )
             .unwrap();
             let table = view
@@ -33,7 +34,10 @@ fn gather_vector_and_scalar_paths_preserve_bits_clamping_and_graph() {
                 .collect();
             let idbuf = CudaBuffer::alloc(rows * 4, 0).unwrap();
             idbuf
-                .copy_from_host(&ids.iter().flat_map(|i| i.to_ne_bytes()).collect::<Vec<_>>())
+                .copy_from_host_on(
+                    &ids.iter().flat_map(|i| i.to_ne_bytes()).collect::<Vec<_>>(),
+                    ctx.stream(),
+                )
                 .unwrap();
             let indices = idbuf.as_tensor(Shape::new(vec![rows]), DType::I32).unwrap();
             let outbuf = CudaBuffer::alloc(rows * width * 2 + output_offset, 0).unwrap();

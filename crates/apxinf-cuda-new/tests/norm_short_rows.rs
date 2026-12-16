@@ -10,9 +10,11 @@ fn tensor(dtype: DType, shape: Vec<usize>, values: &[f32]) -> Tensor {
             _ => half::bf16::from_f32(v).to_bits().to_ne_bytes(),
         })
         .collect();
-    let buffer = CudaBuffer::alloc(bytes.len(), 0).unwrap();
-    buffer.copy_from_host(&bytes).unwrap();
-    buffer.as_tensor(Shape::new(shape), dtype).unwrap()
+    apxinf_cuda_new::transfers::to_cuda(
+        &Tensor::from_raw(Shape::new(shape), dtype, apxinf_core::Device::Cpu, bytes).unwrap(),
+        0,
+    )
+    .unwrap()
 }
 fn read(t: &Tensor) -> Vec<f32> {
     let mut bytes = vec![0; t.size_in_bytes()];

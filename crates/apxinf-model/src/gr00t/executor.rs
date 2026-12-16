@@ -304,7 +304,7 @@ impl Gr00tGraphInputs {
         let token_ids =
             DeviceBuffer::alloc(token_bytes.len(), backend.device_id()).map_err(Error::Cuda)?;
         token_ids
-            .copy_from_host(&token_bytes)
+            .copy_from_host_on(&token_bytes, backend.context().stream())
             .map_err(Error::Cuda)?;
         Ok(Self {
             pixel_values,
@@ -344,7 +344,7 @@ impl Gr00tGraphInputs {
             )));
         }
         self.token_ids
-            .copy_from_host(&token_bytes)
+            .copy_from_host_on(&token_bytes, backend.context().stream())
             .map_err(Error::Cuda)
     }
 }
@@ -755,7 +755,9 @@ impl<E: Gr00tPrecisionExecution> Gr00tExecutor<E> {
                 _ => DeviceBuffer::alloc(bytes.len(), self.backend.device_id())
                     .map_err(Error::Cuda)?,
             };
-            buffer.copy_from_host(&bytes).map_err(Error::Cuda)?;
+            buffer
+                .copy_from_host_on(&bytes, self.backend.context().stream())
+                .map_err(Error::Cuda)?;
             self.backbone_token_cache = Some((observation.token_ids.clone(), buffer));
         }
         let token_groups = build_backbone_token_groups(
@@ -1178,7 +1180,9 @@ impl<E: Gr00tPrecisionExecution> Gr00tExecutor<E> {
                     .collect::<Vec<_>>();
                 let buffer = DeviceBuffer::alloc(bytes.len(), self.backend.device_id())
                     .map_err(Error::Cuda)?;
-                buffer.copy_from_host(&bytes).map_err(Error::Cuda)?;
+                buffer
+                    .copy_from_host_on(&bytes, self.backend.context().stream())
+                    .map_err(Error::Cuda)?;
                 self.backbone_position_cache = Some((position_ids.clone(), buffer.clone()));
                 buffer
             }

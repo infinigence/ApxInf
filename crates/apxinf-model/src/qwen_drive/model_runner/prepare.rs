@@ -285,7 +285,7 @@ impl DirectPlan {
                 .as_ref()
                 .ok_or_else(|| Error::Other("qwen_drive RGB plan has no raw input".into()))?
                 .bytes
-                .copy_from_host(bytes)
+                .copy_from_host_on(bytes, ctx.stream())
                 .map_err(Error::Cuda)?,
         }
         let tokens: Vec<u8> = request
@@ -296,7 +296,7 @@ impl DirectPlan {
             .collect();
         self.inputs
             .tokens
-            .copy_from_host(&tokens)
+            .copy_from_host_on(&tokens, ctx.stream())
             .map_err(Error::Cuda)?;
         self.inputs
             .update_conditioning(self.model.config(), &valid.cond)?;
