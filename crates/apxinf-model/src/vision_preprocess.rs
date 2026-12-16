@@ -5,6 +5,11 @@ use apxinf_core::{DType, Error, Result, Tensor};
 use serde_json::Value;
 use std::path::Path;
 
+#[cfg(feature = "cuda")]
+mod cuda;
+#[cfg(feature = "cuda")]
+pub use cuda::CudaVisionPreprocessor;
+
 #[derive(Clone, Debug)]
 pub struct DecodedImage {
     pub rgb: Vec<u8>,
@@ -186,12 +191,12 @@ impl VisionContract {
         Ok(result)
     }
 
-    pub fn prepare(
+    pub(crate) fn plan(
         &self,
         tokens: &[u32],
         images: &[DecodedImage],
         max_prompt_tokens: usize,
-    ) -> Result<PreparedVision> {
+    ) -> Result<(Vec<u32>, Vec<[u32; 3]>)> {
         if images.is_empty() || images.len() > self.max_images {
             return Err(Error::Other(format!(
                 "request has {} images; model '{}' declares max_images={}",
@@ -201,6 +206,7 @@ impl VisionContract {
             )));
         }
         let mut counts = Vec::new();
+        let mut grids = Vec::new();
         for image in images {
             let (h, w) = smart_resize(
                 image.height,
@@ -209,6 +215,13 @@ impl VisionContract {
                 self.min_pixels,
                 self.max_pixels,
             )?;
+            grids.push([
+                1,
+                u32::try_from(h / self.patch_size)
+                    .map_err(|_| Error::Other("image grid overflow".into()))?,
+                u32::try_from(w / self.patch_size)
+                    .map_err(|_| Error::Other("image grid overflow".into()))?,
+            ]);
             counts.push(
                 (h / self.patch_size) * (w / self.patch_size)
                     / (self.spatial_merge_size * self.spatial_merge_size),
@@ -231,6 +244,18 @@ impl VisionContract {
         if expanded > max_prompt_tokens {
             return Err(Error::Other(format!("image-expanded prompt has {expanded} tokens, exceeding the admitted prompt limit {max_prompt_tokens}")));
         }
+        for image in images {
+            if image.width == 0
+                || image.height == 0
+                || image
+                    .width
+                    .checked_mul(image.height)
+                    .and_then(|n| n.checked_mul(3))
+                    != Some(image.rgb.len())
+            {
+                return Err(Error::Other("invalid decoded RGB image extent".into()));
+            }
+        }
         let mut output = Vec::with_capacity(expanded);
         let mut next = 0;
         for &id in tokens {
@@ -241,11 +266,19 @@ impl VisionContract {
                 output.push(id);
             }
         }
+        Ok((output, grids))
+    }
+
+    pub fn prepare(
+        &self,
+        tokens: &[u32],
+        images: &[DecodedImage],
+        max_prompt_tokens: usize,
+    ) -> Result<PreparedVision> {
+        let (output, grids) = self.plan(tokens, images, max_prompt_tokens)?;
         let mut values = Vec::new();
-        let mut grids = Vec::new();
         for image in images {
             let prepared = preprocess(self, &image.rgb, image.width, image.height)?;
-            grids.push(prepared.grid_thw);
             values.extend(prepared.pixel_values);
         }
         let features = 3 * self.temporal_patch_size * self.patch_size * self.patch_size;
@@ -345,7 +378,10 @@ fn aa_filter(value: f64) -> f64 {
 
 /// One axis's antialiased taps: `(input offset, int16 weights)` per output
 /// index plus the fixed-point precision the accumulation shifts by.
-pub(crate) fn axis_taps(input_size: usize, output_size: usize) -> Result<(Vec<(usize, Vec<i16>)>, u32)> {
+pub(crate) fn axis_taps(
+    input_size: usize,
+    output_size: usize,
+) -> Result<(Vec<(usize, Vec<i16>)>, u32)> {
     let scale = input_size as f64 / output_size as f64;
     let support = if scale >= 1.0 { 2.0 * scale } else { 2.0 };
     let max_interp = (support.ceil() as usize) * 2 + 1;

@@ -57,6 +57,7 @@ struct AppState {
     created: u64,
     media_limits: crate::media::MediaLimits,
     decode_slots: Arc<tokio::sync::Semaphore>,
+    decoded_images: Arc<std::sync::Mutex<crate::media::DecodedImageCache>>,
 }
 
 pub fn router(api: ApiConfig, worker: WorkerClient) -> Router {
@@ -74,6 +75,9 @@ pub fn router_with_limits(
         created: unix_seconds(),
         media_limits: limits,
         decode_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+        decoded_images: Arc::new(std::sync::Mutex::new(
+            crate::media::DecodedImageCache::default(),
+        )),
     };
     Router::new()
         .route("/health", get(health))
@@ -1159,9 +1163,10 @@ async fn decode_request_messages(
         .try_acquire_owned()
         .map_err(|_| ApiError::queue_full())?;
     let limits = state.media_limits;
+    let cache = state.decoded_images.clone();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        crate::media::decode_messages(messages, limits)
+        crate::media::decode_messages_cached(messages, limits, Some(&cache))
     })
     .await
     .map_err(|e| ApiError::internal(format!("image decoding failed: {e}")))?

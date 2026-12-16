@@ -44,6 +44,168 @@ struct QkvTensors {
     v: Tensor,
 }
 
+/// Streams the action expert's GEMM weights into L2 on a side branch.
+///
+/// Every denoising step reads each action-layer matrix once (311 MB, far
+/// more than L2), and the attention, RoPE and norm kernels between the GEMMs
+/// leave DRAM idle. The GEMMs of all steps form one sequence of groups
+/// (layer-major, four per layer, step after step). At the fork slots of the
+/// running layer the groups up to `lead` ahead are prefetched, and with
+/// `wait` a GEMM waits for the prefetch of its own group, so it reads L2
+/// while DRAM already streams the next weights. The sequence crosses step
+/// boundaries; the side branch joins after the last step. The group of a
+/// layer's QKV GEMM also carries the layer's prefix K/V cache and, within a
+/// step, its modulation vectors.
+#[derive(Clone, Copy)]
+struct ActionPrefetchConfig {
+    lead: usize,
+    slots: u32,
+    wait: bool,
+    extras: bool,
+}
+
+/// `None` disables the side branch (`APXINF_PI05_L2PF_LEAD=0`).
+fn action_prefetch_config() -> Option<ActionPrefetchConfig> {
+    static CONFIG: std::sync::OnceLock<Option<ActionPrefetchConfig>> = std::sync::OnceLock::new();
+    *CONFIG.get_or_init(|| {
+        let var = |name: &str| std::env::var(name).ok();
+        let flag = |name: &str, default: bool| var(name).map_or(default, |v| v != "0");
+        let lead = match var("APXINF_PI05_L2PF_LEAD") {
+            Some(value) => value.parse::<usize>().ok().filter(|lead| *lead > 0)?,
+            None => 3,
+        };
+        let slots = var("APXINF_PI05_L2PF_SLOTS").map_or(0b0101, |value| {
+            value
+                .split(',')
+                .filter_map(|slot| slot.trim().parse::<u32>().ok())
+                .fold(0, |mask, slot| mask | (1 << slot))
+        });
+        Some(ActionPrefetchConfig {
+            lead,
+            slots,
+            wait: flag("APXINF_PI05_L2PF_WAIT", true),
+            extras: flag("APXINF_PI05_L2PF_EXTRAS", true),
+        })
+    })
+}
+
+/// Prefetch of each prefix language layer's output projection during its
+/// attention (`APXINF_PI05_L2PF_LANG_O=0` disables; off with the action
+/// side branch).
+fn language_o_prefetch() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        action_prefetch_config().is_some()
+            && std::env::var("APXINF_PI05_L2PF_LANG_O").map_or(true, |v| v != "0")
+    })
+}
+
+/// Vision-layer prefetch (`APXINF_PI05_L2PF_VISION=0` disables; off with the
+/// action side branch). The attention (64 CTAs) and the fc1 GEMM (34 2SM
+/// pairs) need as many waves on 18 SMs as on 20, so the side branch takes
+/// two SMs next to them: during the attention it streams the output
+/// projection and fc1, during fc1 it streams fc2 and the next layer's QKV.
+fn vision_prefetch() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        action_prefetch_config().is_some()
+            && std::env::var("APXINF_PI05_L2PF_VISION").map_or(true, |v| v != "0")
+    })
+}
+
+/// Progress of the group sequence across the steps of one inference.
+#[derive(Default)]
+pub(in crate::pi05::model) struct ActionPrefetchState {
+    step: usize,
+    issued: usize,
+    tickets: std::collections::VecDeque<(usize, ops::L2PrefetchTicket)>,
+}
+
+struct ActionPrefetch<'a> {
+    config: ActionPrefetchConfig,
+    layers: &'a [Fp8StaticDeviceActionLayer],
+    prefix: &'a backbone::Fp8StaticPrefixKvCache,
+    modulation: &'a backbone::Fp8StaticStepModulation,
+    steps: usize,
+    state: std::sync::MutexGuard<'a, ActionPrefetchState>,
+}
+
+impl<'a> ActionPrefetch<'a> {
+    fn groups_per_step(&self) -> usize {
+        4 * self.layers.len()
+    }
+
+    fn group(&self, group: usize) -> Vec<&'a Tensor> {
+        let step = group / self.groups_per_step();
+        let layer = (group % self.groups_per_step()) / 4;
+        let weights = &self.layers[layer];
+        match group % 4 {
+            0 => {
+                let mut tensors = vec![&weights.qkv.weight];
+                if self.config.extras {
+                    tensors.extend([&self.prefix.keys[layer], &self.prefix.values[layer]]);
+                    if step == self.state.step {
+                        tensors.extend([
+                            &self.modulation.attention[layer],
+                            &self.modulation.mlp[layer],
+                        ]);
+                    }
+                }
+                tensors
+            }
+            1 => vec![&weights.output.weight],
+            2 => vec![&weights.gate_up.weight],
+            _ => vec![&weights.down.weight],
+        }
+    }
+
+    /// Fork the groups up to `lead` after `group` that are not issued yet.
+    fn issue(&mut self, ctx: &Context, group: usize) -> Result<()> {
+        let end = (group + self.config.lead + 1).min(self.steps * self.groups_per_step());
+        let start = self.state.issued.max(group);
+        if start >= end {
+            return Ok(());
+        }
+        let tensors = (start..end).flat_map(|g| self.group(g)).collect::<Vec<_>>();
+        let mut ticket = None;
+        for chunk in tensors.chunks(ops::L2_PREFETCH_MAX_REGIONS) {
+            ticket = Some(ops::l2_prefetch(ctx, chunk)?);
+        }
+        let ticket = ticket.expect("a prefetch group holds at least one tensor");
+        self.state.tickets.extend((start..end).map(|g| (g, ticket)));
+        self.state.issued = end;
+        Ok(())
+    }
+
+    /// Before GEMM `gemm` of this step (four per layer).
+    fn before_gemm(&mut self, ctx: &Context, gemm: usize) -> Result<()> {
+        let group = self.state.step * self.groups_per_step() + gemm;
+        if self.config.slots & (1 << (gemm % 4)) != 0 {
+            self.issue(ctx, group)?;
+        }
+        while let Some(&(issued, ticket)) = self.state.tickets.front() {
+            if issued > group {
+                break;
+            }
+            self.state.tickets.pop_front();
+            if issued == group && self.config.wait {
+                ops::l2_prefetch_wait(ctx, ticket)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// After the step's last kernel: join after the last step.
+    fn finish_step(mut self, ctx: &Context) -> Result<()> {
+        self.state.step += 1;
+        if self.state.step == self.steps {
+            *self.state = ActionPrefetchState::default();
+            ops::l2_prefetch_join(ctx)?;
+        }
+        Ok(())
+    }
+}
+
 fn output(ctx: &Context, shape: impl Into<Vec<usize>>, dtype: DType) -> Result<Tensor> {
     ctx.allocate_output(Shape::new(shape.into()), dtype)
 }
@@ -296,6 +458,19 @@ fn f16_vector_prefix(tensor: &Tensor, elements: usize) -> Result<Tensor> {
         .map_err(Error::Cuda)
 }
 
+/// View of the leading `shape` elements of `tensor`'s storage.
+fn leading_rows(tensor: &Tensor, shape: Vec<usize>) -> Result<Tensor> {
+    let bytes = shape
+        .iter()
+        .product::<usize>()
+        .checked_mul(tensor.dtype().size_in_bytes())
+        .ok_or_else(|| Error::Other("PI0.5 cache view size overflow".into()))?;
+    DeviceBuffer::from_tensor(tensor)
+        .and_then(|buffer| buffer.view(0, bytes))
+        .and_then(|buffer| buffer.as_tensor(Shape::new(shape), tensor.dtype()))
+        .map_err(Error::Cuda)
+}
+
 fn adaptive_rms_normalized_fp8(
     ctx: &Context,
     _policies: &Fp8L3Policies,
@@ -468,11 +643,21 @@ fn split_qkv(
     head_dim: usize,
     theta: f32,
     position_offset: usize,
+    kv_cache: Option<(&Tensor, &Tensor)>,
 ) -> Result<QkvTensors> {
     let tokens = qkv.shape().dims()[0];
     let mut q = output(ctx, vec![tokens, q_heads, head_dim], qkv.dtype())?;
-    let mut k = output(ctx, vec![tokens, kv_heads, head_dim], qkv.dtype())?;
-    let mut v = output(ctx, vec![tokens, kv_heads, head_dim], qkv.dtype())?;
+    let (mut k, mut v) = match kv_cache {
+        // K/V go straight into the leading rows of the caller's caches.
+        Some((key_cache, value_cache)) => (
+            leading_rows(key_cache, vec![tokens, kv_heads, head_dim])?,
+            leading_rows(value_cache, vec![tokens, kv_heads, head_dim])?,
+        ),
+        None => (
+            output(ctx, vec![tokens, kv_heads, head_dim], qkv.dtype())?,
+            output(ctx, vec![tokens, kv_heads, head_dim], qkv.dtype())?,
+        ),
+    };
     let args = ops::RopeArgs {
         semantic: ops::RopeSemantic::SplitQkvRope,
         qkv,
@@ -579,6 +764,7 @@ pub fn language_layer_fp8_static(
         position_offset,
         rms_eps,
         rope_theta,
+        None,
     )
 }
 
@@ -594,6 +780,7 @@ fn language_layer_fp8_static_with_policies(
     position_offset: usize,
     rms_eps: f32,
     rope_theta: f32,
+    kv_cache: Option<(&Tensor, &Tensor)>,
 ) -> Result<Fp8StaticLanguageLayerOutput> {
     let normalized = rms_normalized_fp8(
         ctx,
@@ -620,14 +807,28 @@ fn language_layer_fp8_static_with_policies(
         config.head_dim,
         rope_theta,
         position_offset,
+        kv_cache,
     )?;
     let tokens = input.shape().dims()[0];
+    let (key, value) = match kv_cache {
+        Some((key_cache, value_cache)) => (key_cache.clone(), value_cache.clone()),
+        None => (
+            qkv.k.reshape(vec![tokens, config.head_dim])?,
+            qkv.v.reshape(vec![tokens, config.head_dim])?,
+        ),
+    };
     if !compute_tail {
         return Ok(Fp8StaticLanguageLayerOutput {
             hidden: input.clone(),
-            key: qkv.k.reshape(vec![tokens, config.head_dim])?,
-            value: qkv.v.reshape(vec![tokens, config.head_dim])?,
+            key,
+            value,
         });
+    }
+    // The attention leaves DRAM idle for ~70 us and takes four waves on 18
+    // SMs as on 20, so the side branch streams the output projection's
+    // weights into L2 next to it.
+    if kv_cache.is_some() && language_o_prefetch() {
+        ops::l2_prefetch(ctx, &[&weights.output.weight])?;
     }
     // Preserve the validated legacy path: only the production T10 shape has
     // a fused F16-to-E4M3 FA2 epilogue. Other token lengths, including T21,
@@ -678,11 +879,7 @@ fn language_layer_fp8_static_with_policies(
         &weights.down,
         &hidden,
     )?;
-    Ok(Fp8StaticLanguageLayerOutput {
-        hidden,
-        key: qkv.k.reshape(vec![tokens, config.head_dim])?,
-        value: qkv.v.reshape(vec![tokens, config.head_dim])?,
-    })
+    Ok(Fp8StaticLanguageLayerOutput { hidden, key, value })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -720,6 +917,7 @@ pub fn action_layer_fp8_static(
         position_offset,
         rms_eps,
         rope_theta,
+        None,
     )
 }
 
@@ -741,7 +939,12 @@ fn action_layer_fp8_static_with_policies(
     position_offset: usize,
     rms_eps: f32,
     rope_theta: f32,
+    mut prefetch: Option<(&mut ActionPrefetch, usize)>,
 ) -> Result<Fp8StaticActionLayerOutput> {
+    let mut before_gemm = |slot: usize| match prefetch.as_mut() {
+        Some((prefetch, layer)) => prefetch.before_gemm(ctx, 4 * *layer + slot),
+        None => Ok(()),
+    };
     let normalized = match attention_normalized {
         Some(normalized) => normalized.clone(),
         None => adaptive_rms_normalized_fp8(
@@ -753,6 +956,7 @@ fn action_layer_fp8_static_with_policies(
             scales.attention_norm,
         )?,
     };
+    before_gemm(0)?;
     let qkv = fp8_gemm(
         ctx,
         policies,
@@ -791,6 +995,7 @@ fn action_layer_fp8_static_with_policies(
     ops::kv_cache_attention(ctx, attention_args)?;
     let attention = attention.reshape(vec![q_dims[0], config.num_heads * config.head_dim])?;
     let attention = fixed_quantize(ctx, policies, &attention, scales.attention_output)?;
+    before_gemm(1)?;
     let projected = fp8_gemm(
         ctx,
         policies,
@@ -808,6 +1013,7 @@ fn action_layer_fp8_static_with_policies(
         rms_eps,
         scales.mlp_norm,
     )?;
+    before_gemm(2)?;
     let activated = fp8_gemm_geglu(
         ctx,
         policies,
@@ -816,6 +1022,7 @@ fn action_layer_fp8_static_with_policies(
         &weights.gate_up,
         scales.mlp_activation,
     )?;
+    before_gemm(3)?;
     let projected = fp8_gemm(
         ctx,
         policies,
@@ -921,6 +1128,7 @@ pub fn vision_layer_fp8_static(
         heads,
         head_dim,
         layer_norm_eps,
+        None,
     )
 }
 
@@ -935,6 +1143,7 @@ fn vision_layer_fp8_static_with_policies(
     heads: usize,
     head_dim: usize,
     layer_norm_eps: f32,
+    prefetch: Option<Option<&Fp8StaticDeviceVisionBlock>>,
 ) -> Result<Tensor> {
     let normalized = layer_normalized_fp8(
         ctx,
@@ -969,6 +1178,9 @@ fn vision_layer_fp8_static_with_policies(
     };
     let tokens = input.shape().dims()[0];
     let views = tokens / patches_per_view;
+    if prefetch.is_some() {
+        ops::l2_prefetch(ctx, &[&weights.output.weight, &weights.fc1.weight])?;
+    }
     let attention = if use_packed_qkv {
         let qkv = qkv.reshape(vec![views, patches_per_view, 3, heads, head_dim])?;
         let mut attention = output(
@@ -1030,6 +1242,12 @@ fn vision_layer_fp8_static_with_policies(
         layer_norm_eps,
         scales.mlp_norm,
     )?;
+    if let Some(next) = prefetch {
+        match next {
+            Some(next) => ops::l2_prefetch(ctx, &[&weights.fc2.weight, &next.qkv.weight])?,
+            None => ops::l2_prefetch(ctx, &[&weights.fc2.weight])?,
+        };
+    }
     let activation = fp8_gemm_bias_gelu_quant(
         ctx,
         policies,
@@ -1235,8 +1453,8 @@ pub(in crate::pi05::model) mod backbone {
     }
 
     pub struct Fp8StaticStepModulation {
-        attention: Vec<Tensor>,
-        mlp: Vec<Tensor>,
+        pub(super) attention: Vec<Tensor>,
+        pub(super) mlp: Vec<Tensor>,
         final_norm: Tensor,
     }
     pub struct Fp8StaticBlocks {
@@ -1245,6 +1463,7 @@ pub(in crate::pi05::model) mod backbone {
         pub(in crate::pi05::model) weights: Arc<Fp8StaticWeights>,
         pub(in crate::pi05::model) scales: Arc<Fp8StaticActivationScales>,
         pub(in crate::pi05::model) policies: Fp8L3Policies,
+        pub(in crate::pi05::model) action_prefetch: std::sync::Mutex<ActionPrefetchState>,
     }
     impl Fp8StaticBlocks {
         pub(in crate::pi05) fn new(
@@ -1268,6 +1487,7 @@ pub(in crate::pi05::model) mod backbone {
                 weights,
                 scales,
                 policies,
+                action_prefetch: Default::default(),
             })
         }
 
@@ -1312,6 +1532,12 @@ pub(in crate::pi05::model) mod backbone {
         }
 
         pub fn prefix_forward(&self, prefix: &Tensor) -> Result<Fp8StaticPrefixKvCache> {
+            // A new inference starts its action prefetch sequence at step 0;
+            // the join after its last step also covers forks of an earlier
+            // inference that stopped early.
+            if let Ok(mut state) = self.action_prefetch.lock() {
+                *state = ActionPrefetchState::default();
+            }
             let mut hidden = prefix.clone();
             let mut keys = Vec::with_capacity(self.config.language.depth);
             let mut values = Vec::with_capacity(self.config.language.depth);
@@ -1322,7 +1548,15 @@ pub(in crate::pi05::model) mod backbone {
                 .zip(&self.scales.language_layers)
                 .enumerate()
             {
-                let output = language_layer_fp8_static_with_policies(
+                // The action steps append their K/V rows after the prefix
+                // and write them before attention reads them, so the cache
+                // rows past the prefix need no initialization.
+                let cache_rows = prefix.shape().dims()[0] + self.config.action_horizon;
+                let language = self.config.language;
+                let cache_shape = vec![cache_rows, language.num_kv_heads * language.head_dim];
+                let key_cache = output(self.ctx(), cache_shape.clone(), DType::F16)?;
+                let value_cache = output(self.ctx(), cache_shape, DType::F16)?;
+                let layer_output = language_layer_fp8_static_with_policies(
                     self.ctx(),
                     &self.policies,
                     self.config.language,
@@ -1333,11 +1567,14 @@ pub(in crate::pi05::model) mod backbone {
                     0,
                     self.config.rms_norm_eps,
                     self.config.rope_theta,
+                    Some((&key_cache, &value_cache)),
                 )?;
-                hidden = output.hidden;
-                let cache_rows = prefix.shape().dims()[0] + self.config.action_horizon;
-                keys.push(ops::reserve_prefix(self.ctx(), &output.key, cache_rows)?);
-                values.push(ops::reserve_prefix(self.ctx(), &output.value, cache_rows)?);
+                hidden = layer_output.hidden;
+                keys.push(layer_output.key);
+                values.push(layer_output.value);
+            }
+            if language_o_prefetch() {
+                ops::l2_prefetch_join(self.ctx())?;
             }
             Ok(Fp8StaticPrefixKvCache {
                 keys,
@@ -1469,6 +1706,25 @@ pub(in crate::pi05::model) mod backbone {
                     "π0.5 prefix KV/modulation depth mismatch".into(),
                 ));
             }
+            let mut prefetch = match action_prefetch_config() {
+                Some(config) => {
+                    let mut prefetch = ActionPrefetch {
+                        config,
+                        layers: &self.weights.action_layers,
+                        prefix,
+                        modulation,
+                        steps: self.config.num_flow_steps,
+                        state: self
+                            .action_prefetch
+                            .lock()
+                            .map_err(|_| Error::Other("π0.5 prefetch state poisoned".into()))?,
+                    };
+                    let first = prefetch.state.step * prefetch.groups_per_step();
+                    prefetch.issue(self.ctx(), first)?;
+                    Some(prefetch)
+                }
+                None => None,
+            };
             let state_fp8 =
                 fixed_quantize(self.ctx(), &self.policies, state, self.scales.action_input)?;
             let hidden = fp8_gemm(
@@ -1518,6 +1774,7 @@ pub(in crate::pi05::model) mod backbone {
                     prefix.tokens,
                     self.config.rms_norm_eps,
                     self.config.rope_theta,
+                    prefetch.as_mut().map(|prefetch| (prefetch, index)),
                 )?;
                 hidden = output.hidden;
                 attention_normalized = Some(output.next_normalized);
@@ -1548,6 +1805,9 @@ pub(in crate::pi05::model) mod backbone {
             args.secondary = Some(&velocity);
             args.dt = dt;
             ops::pointwise(self.ctx(), args)?;
+            if let Some(prefetch) = prefetch {
+                prefetch.finish_step(self.ctx())?;
+            }
             Ok(updated)
         }
 
@@ -1572,12 +1832,15 @@ pub(in crate::pi05::model) mod backbone {
                 self.config.patches_per_view(),
                 self.scales.vision_patch_input,
             )?;
-            for (layer, scale) in self
+            let prefetch = vision_prefetch();
+            for (index, (layer, scale)) in self
                 .weights
                 .vision_layers
                 .iter()
                 .zip(&self.scales.vision_layers)
+                .enumerate()
             {
+                let next = self.weights.vision_layers.get(index + 1);
                 hidden = vision_layer_fp8_static_with_policies(
                     self.ctx(),
                     &self.policies,
@@ -1588,7 +1851,11 @@ pub(in crate::pi05::model) mod backbone {
                     self.config.vision_heads,
                     self.config.vision_head_dim,
                     self.config.layer_norm_eps,
+                    prefetch.then_some(next),
                 )?;
+            }
+            if prefetch {
+                ops::l2_prefetch_join(self.ctx())?;
             }
             let hidden = layer_normalized_fp8(
                 self.ctx(),
