@@ -319,9 +319,51 @@ __global__ void fill_silu_bf16_lut_kernel() {
   kSiluBf16Lut[index] = silu_bf16_scalar(__bfloat162float(value));
 }
 
-// Fills the table and waits for it, once per process. The launch stream is
-// synchronized rather than merely ordered so a later launch on a different
-// stream cannot observe a partially written table.
+cudaError_t ensure_silu_bf16_lut(cudaStream_t stream);
+
+struct SiluLutDeviceState {
+  std::mutex mutex;
+  bool ready = false;
+  cudaError_t status = cudaSuccess;
+};
+
+SiluLutDeviceState& silu_lut_state(int device) {
+  static SiluLutDeviceState states[64];
+  if (device < 0 || device >= 64) {
+    static SiluLutDeviceState invalid;
+    return invalid;
+  }
+  return states[device];
+}
+
+// Fill only outside capture, and only mark the *current device* ready after
+// the fill has actually executed. A process-wide once_flag would stick after
+// a captured (never-run) fill, and would also share one flag across GPUs.
+cudaError_t ensure_ready_silu_bf16_lut(cudaStream_t stream) {
+  int device = 0;
+  if (const cudaError_t status = cudaGetDevice(&device); status != cudaSuccess) {
+    return status;
+  }
+  if (device < 0 || device >= 64) return cudaErrorInvalidDevice;
+  cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+  if (const cudaError_t status = cudaStreamIsCapturing(stream, &capture);
+      status != cudaSuccess) {
+    return status;
+  }
+  auto& state = silu_lut_state(device);
+  std::lock_guard<std::mutex> lock(state.mutex);
+  if (state.ready && state.status == cudaSuccess) return cudaSuccess;
+  if (capture != cudaStreamCaptureStatusNone) {
+    return cudaErrorIllegalState;
+  }
+  state.status = ensure_silu_bf16_lut(stream);
+  state.ready = state.status == cudaSuccess;
+  return state.status;
+}
+
+// Fills the table and waits for it. The launch stream is synchronized rather
+// than merely ordered so a later launch on a different stream cannot observe
+// a partially written table.
 cudaError_t ensure_silu_bf16_lut(cudaStream_t stream) {
   constexpr int kThreads = 256;
   constexpr int kBlocks = kSiluBf16LutSize / kThreads;
@@ -1384,13 +1426,12 @@ int production_dual_swiglu_bf16(
     // This epilogue reads `kSiluBf16Lut`. Fill it before the first launch; the
     // stored status makes a failed fill fail every later launch rather than
     // read an uninitialized table. `SwigluContract` above does not touch the
-    // table, so the qwen shapes never pay for it.
-    static std::once_flag lut_once;
-    static cudaError_t lut_status = cudaSuccess;
-    std::call_once(lut_once, [stream] {
-      lut_status = ensure_silu_bf16_lut(stream);
-    });
-    if (lut_status != cudaSuccess) return -7;
+    // table, so the qwen shapes never pay for it. Readiness is per device and
+    // is not marked during capture, so a discarded first capture can retry.
+    if (const cudaError_t lut_status = ensure_ready_silu_bf16_lut(stream);
+        lut_status != cudaSuccess) {
+      return -7;
+    }
     return launch_wide_pair<SwigluMiniCpm5Contract, Shape<_2, _1, _1>>(
         activation, interleaved_weight, output, m, n, k, full_n, stream);
   }
