@@ -1,0 +1,22 @@
+name: Verification CPU contracts
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cpu-contracts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Python verification dependencies
+        run: python3 -m pip install -e "python/apxinf[serving]" pytest sentencepiece
+      - name: Run CPU verification suite
+        run: python3 verification/run.py

@@ -1,0 +1,160 @@
+"""Negative and positive regression tests for verification gates."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_GATE = REPO_ROOT / "verification/checks/repo_contracts.py"
+PYI_GATE = REPO_ROOT / "verification/checks/pyo3_pyi_sync.py"
+
+
+def _seed_minimal_repo(root: Path) -> None:
+    """Create a valid minimal repo layout passing all repository verification gates."""
+    model_src = root / "crates/apxinf-model/src"
+    for family in ("alpha", "beta"):
+        fam_dir = model_src / family
+        fam_dir.mkdir(parents=True, exist_ok=True)
+        (fam_dir / "mod.rs").write_text("pub fn ok() {}\n", encoding="utf-8")
+
+    py_dir = root / "crates/apxinf-py/src"
+    py_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(REPO_ROOT / "crates/apxinf-py/src/lib.rs", py_dir / "lib.rs")
+    shutil.copy2(
+        REPO_ROOT / "crates/apxinf-py/apxinf_py.pyi",
+        root / "crates/apxinf-py/apxinf_py.pyi",
+    )
+
+
+class VerificationContractsTest(unittest.TestCase):
+    def test_real_repository_passes_all_gates(self) -> None:
+        for script in (PYI_GATE, REPO_GATE):
+            res = subprocess.run(
+                [sys.executable, str(script)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                res.returncode,
+                0,
+                f"{script.name} failed on real repo:\nstdout={res.stdout}\nstderr={res.stderr}",
+            )
+
+    def test_negative_legacy_copy_from_host_is_rejected_everywhere(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_minimal_repo(root)
+            (root / "crates/apxinf-model/src/alpha/runner.rs").write_text(
+                "pub fn upload(buf: &CudaBuffer, bytes: &[u8]) {\n"
+                "    buf.copy_from_host(bytes).unwrap();\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "crates/apxinf-model/src/alpha/weights").mkdir(parents=True, exist_ok=True)
+            (root / "crates/apxinf-model/src/alpha/weights/bf16.rs").write_text(
+                "pub fn load_w(buf: &CudaBuffer, bytes: &[u8]) {\n"
+                "    buf.copy_from_host(bytes).unwrap();\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "crates/apxinf-cuda-new/src").mkdir(parents=True, exist_ok=True)
+            (root / "crates/apxinf-cuda-new/src/buffer.rs").write_text(
+                "impl CudaBuffer {\n"
+                "    pub fn copy_from_host(&self, src: &[u8]) -> Result<(), String> { Ok(()) }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "crates/apxinf-cuda-new/tests").mkdir(parents=True, exist_ok=True)
+            (root / "crates/apxinf-cuda-new/tests/smoke.rs").write_text(
+                "#[test] fn t() { buf.copy_from_host(&[1]).unwrap(); }\n",
+                encoding="utf-8",
+            )
+            res = subprocess.run(
+                [sys.executable, str(REPO_GATE), "--root", str(root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("alpha/runner.rs", res.stderr)
+            self.assertIn("weights/bf16.rs", res.stderr)
+            self.assertIn("apxinf-cuda-new/src/buffer.rs", res.stderr)
+            self.assertIn("apxinf-cuda-new/tests/smoke.rs", res.stderr)
+
+    def test_negative_pyo3_pyi_drift_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_minimal_repo(root)
+            pyi_path = root / "crates/apxinf-py/apxinf_py.pyi"
+            original = pyi_path.read_text(encoding="utf-8")
+            mutated = original.replace("class SpeechRunner:", "class RenamedSpeechRunner:")
+            pyi_path.write_text(mutated, encoding="utf-8")
+            res_cls = subprocess.run(
+                [sys.executable, str(PYI_GATE), "--pyi", str(pyi_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_cls.returncode, 0)
+            self.assertIn("SpeechRunner", res_cls.stderr)
+
+            mutated_param = original.replace("weight_layout_budget_bytes: int | None = ...,\n", "")
+            pyi_path.write_text(mutated_param, encoding="utf-8")
+            res_param = subprocess.run(
+                [sys.executable, str(PYI_GATE), "--pyi", str(pyi_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_param.returncode, 0)
+            self.assertIn("ModelRunner.load", res_param.stderr)
+
+    def test_negative_model_layer_unsafe_and_ffi_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_minimal_repo(root)
+            (root / "crates/apxinf-model/src/alpha/model.rs").write_text(
+                "pub fn bad() {\n"
+                "    unsafe { std::ptr::null::<u8>().read(); }\n"
+                "    crate::ffi::launch();\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            res = subprocess.run(
+                [sys.executable, str(REPO_GATE), "--root", str(root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("unsafe", res.stderr)
+            self.assertIn("FFI", res.stderr)
+
+    def test_negative_cross_family_import_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_minimal_repo(root)
+            (root / "crates/apxinf-model/src/alpha/model.rs").write_text(
+                "use crate::beta::Helper;\n"
+                "pub fn call() -> Helper { Helper }\n",
+                encoding="utf-8",
+            )
+            res = subprocess.run(
+                [sys.executable, str(REPO_GATE), "--root", str(root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("cross-family", res.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
