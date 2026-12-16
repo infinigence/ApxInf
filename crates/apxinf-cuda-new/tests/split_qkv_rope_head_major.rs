@@ -140,3 +140,41 @@ fn long_context_positions_match_host_reference() {
 fn head_dim_64_and_wider_groups_match_host_reference() {
     check(8, 4, 64, 300);
 }
+
+#[test]
+fn append_rejects_cache_span_past_capacity() {
+    let ctx = CudaContext::new(0).unwrap();
+    let tokens = 8usize;
+    let max_seq = 16usize;
+    let fused = (16 + 2 * 2) * 128;
+    let qkv = upload_bf16(&ctx, &vec![0.0; tokens * fused], vec![tokens, fused]);
+    let mut q = upload_bf16(
+        &ctx,
+        &vec![SENTINEL; tokens * 16 * 128],
+        vec![tokens, 16, 128],
+    );
+    let cache_dims = vec![1, 2, max_seq, 128];
+    let mut key_cache = upload_bf16(&ctx, &vec![SENTINEL; 2 * max_seq * 128], cache_dims.clone());
+    let mut value_cache = upload_bf16(&ctx, &vec![SENTINEL; 2 * max_seq * 128], cache_dims);
+    let error = ops::rope::split_qkv_rope_append(
+        &ctx,
+        ops::rope::SplitQkvRopeAppendArgs {
+            qkv: &qkv,
+            q: &mut q,
+            key_cache: &mut key_cache,
+            value_cache: &mut value_cache,
+            q_heads: 16,
+            kv_heads: 2,
+            head_dim: 128,
+            max_seq_len: max_seq,
+            theta: 5.0e6,
+            position_offset: 0,
+            cache_offset: 12,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("append would overflow cache"),
+        "{error}"
+    );
+}

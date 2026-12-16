@@ -97,7 +97,8 @@ impl MiniCpm5 {
         {
             return Err(Error::Contract("MiniCPM5 token id exceeds vocab"));
         }
-        self.config.admit_span(0, token_ids.len())?;
+        self.config
+            .admit_cursor(0, token_ids.len(), self.kv.seq_len())?;
         let weights = Self::graph_weights(&self.weights);
         let cb = cuda_backend(&*self.backend)
             .ok_or_else(|| Error::Contract("MiniCPM5 CUDA requires the cuda-new backend"))?;
@@ -127,7 +128,8 @@ impl LlmTrait for MiniCpm5 {
         {
             return Err(Error::Contract("MiniCPM5 token id exceeds vocab"));
         }
-        self.config.admit_span(start_pos as usize, seq_len)?;
+        self.config
+            .admit_cursor(start_pos as usize, seq_len, self.kv.seq_len())?;
         if seq_len == 1 {
             let weights = Self::graph_weights(&self.weights);
             let cb = cuda_backend(&*self.backend)
@@ -159,7 +161,8 @@ impl LlmTrait for MiniCpm5 {
         {
             return Err(Error::Contract("MiniCPM5 token id exceeds vocab"));
         }
-        self.config.admit_span(0, input.token_ids.len())?;
+        self.config
+            .admit_cursor(0, input.token_ids.len(), self.kv.seq_len())?;
         let weights = Self::graph_weights(&self.weights);
         let cb = cuda_backend(&*self.backend)
             .ok_or_else(|| Error::Contract("MiniCPM5 CUDA requires the cuda-new backend"))?;

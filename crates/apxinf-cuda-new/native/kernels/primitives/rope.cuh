@@ -196,6 +196,7 @@ __global__ void rope_k_write_bf16_kernel(
     if (pair_idx >= head_dim / 2) return;
 
     uint32_t pos = *pos_ptr;
+    if (pos >= max_seq_len) return;
     float freq = 1.0f / powf(rope_theta, 2.0f * (float)pair_idx / (float)head_dim);
     float angle = (float)pos * freq;
     float cos_val = cosf(angle);
@@ -226,8 +227,10 @@ __global__ void rope_decode_qkv_cache_bf16_kernel(
     uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t head = blockIdx.y;
     uint32_t pos = *pos_ptr;
+    const bool cache_in_range = pos < max_seq_len;
 
     if (head >= n_heads + n_kv_heads) {
+        if (!cache_in_range) return;
         uint32_t h = head - n_heads - n_kv_heads;
         if (idx >= head_dim) return;
         v_cache[h * max_seq_len * head_dim + pos * head_dim + idx] = v_in[h * head_dim + idx];
@@ -250,6 +253,7 @@ __global__ void rope_decode_qkv_cache_bf16_kernel(
         src_base = head * head_dim;
         dst_base = src_base;
     } else {
+        if (!cache_in_range) return;
         uint32_t h = head - n_heads;
         src = k_in;
         dst = k_cache;
@@ -317,8 +321,11 @@ __global__ void split_qkv_rope_head_major_cache_bf16_vec8_kernel(
     const uint32_t kv_width = kv_heads * head_dim;
     const uint32_t fused_width = q_width + 2 * kv_width;
     const int64_t qkv_tok_base = static_cast<int64_t>(token) * fused_width;
-    const int64_t cache_tok_off =
-        (static_cast<int64_t>(cache_offset) + token) * head_dim;
+    const int64_t cache_slot =
+        static_cast<int64_t>(cache_offset) + static_cast<int64_t>(token);
+    const bool cache_in_range =
+        cache_slot >= 0 && cache_slot < static_cast<int64_t>(max_seq_len);
+    const int64_t cache_tok_off = cache_slot * head_dim;
     const int64_t head_stride = static_cast<int64_t>(max_seq_len) * head_dim;
 
     if (h_group < heads_per_step) {
@@ -353,7 +360,7 @@ __global__ void split_qkv_rope_head_major_cache_bf16_vec8_kernel(
         }
 
         const int64_t k_src_base = qkv_tok_base + q_width;
-        for (uint32_t h = h_group; h < kv_heads; h += heads_per_step) {
+        for (uint32_t h = h_group; cache_in_range && h < kv_heads; h += heads_per_step) {
             const int64_t src_off =
                 k_src_base + static_cast<int64_t>(h) * head_dim + v_idx * 8;
             const int64_t dst_off =
@@ -379,7 +386,8 @@ __global__ void split_qkv_rope_head_major_cache_bf16_vec8_kernel(
     const uint32_t vec_full = head_dim >> 3;
     const uint32_t total_v_vecs = kv_heads * vec_full;
     const int64_t v_src_base = qkv_tok_base + q_width + kv_width;
-    for (uint32_t task = lane; task < total_v_vecs; task += kThreadsPerTok) {
+    for (uint32_t task = lane; cache_in_range && task < total_v_vecs;
+         task += kThreadsPerTok) {
         const uint32_t h = task / vec_full;
         const uint32_t vv = task % vec_full;
         const RopeBf16Pack8 val = *reinterpret_cast<const RopeBf16Pack8*>(
@@ -415,6 +423,9 @@ __global__ void split_qkv_rope_head_major_cache_bf16_kernel(
 
     if (projection_head >= q_heads + kv_heads) {
         if (idx >= head_dim) return;
+        const int64_t cache_slot =
+            static_cast<int64_t>(cache_offset) + static_cast<int64_t>(token);
+        if (cache_slot < 0 || cache_slot >= static_cast<int64_t>(max_seq_len)) return;
         const uint32_t head = projection_head - q_heads - kv_heads;
         const uint32_t source =
             token * fused_width + q_width + kv_width + head * head_dim;
@@ -453,6 +464,9 @@ __global__ void split_qkv_rope_head_major_cache_bf16_kernel(
         q[destination + half + idx] =
             __float2bfloat16(second * cos_val + first * sin_val);
     } else {
+        const int64_t cache_slot =
+            static_cast<int64_t>(cache_offset) + static_cast<int64_t>(token);
+        if (cache_slot < 0 || cache_slot >= static_cast<int64_t>(max_seq_len)) return;
         const uint32_t head = projection_head - q_heads;
         const uint32_t source = token * fused_width + q_width + head * head_dim;
         float first = __bfloat162float(qkv[source + idx]);

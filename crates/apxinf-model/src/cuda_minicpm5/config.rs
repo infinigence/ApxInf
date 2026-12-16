@@ -46,6 +46,19 @@ impl Config {
         validate_kv_capacity(start, len, self.kv_capacity())
     }
 
+    /// Sequence admission plus the live KV cursor. Decode and prefill write
+    /// at `kv.seq_len()`; a mismatched `start_pos` would rotate at one index
+    /// and append at another, or skip row 0 on an empty cache.
+    pub fn admit_cursor(&self, start: usize, len: usize, kv_len: usize) -> Result<()> {
+        self.admit_span(start, len)?;
+        if start != kv_len {
+            return Err(Error::Other(format!(
+                "MiniCPM5 start_pos {start} does not match KV cursor {kv_len}"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn from_json(raw: &str) -> Result<Self> {
         let value: serde_json::Value = serde_json::from_str(raw)
             .map_err(|e| Error::Other(format!("MiniCPM5 config: {e}")))?;
@@ -250,6 +263,21 @@ mod tests {
         let config = Config::from_json(&official_json()).unwrap();
         assert!(config.admit_span(0, CONTEXT_CAPACITY).is_ok());
         assert!(config.admit_span(0, CONTEXT_CAPACITY + 1).is_err());
+    }
+
+    #[test]
+    fn kv_cursor_rejects_empty_cache_at_position_one_and_mismatched_start() {
+        let config = Config::from_json(&official_json()).unwrap();
+        let error = config.admit_cursor(1, 1, 0).unwrap_err();
+        assert!(
+            error.to_string().contains("does not match KV cursor 0"),
+            "{error}"
+        );
+        assert!(config.admit_cursor(0, 1, 0).is_ok());
+        assert!(config.admit_cursor(5, 1, 5).is_ok());
+        assert!(config.admit_cursor(5, 1, 4).is_err());
+        assert!(config.admit_cursor(0, CONTEXT_CAPACITY, 0).is_ok());
+        assert!(config.admit_cursor(0, CONTEXT_CAPACITY + 1, 0).is_err());
     }
 
     #[test]
