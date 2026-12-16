@@ -9,8 +9,13 @@ import urllib.request
 import unittest
 
 import numpy as np
-from openpi_client import websocket_client_policy
 import websockets.asyncio.server as websocket_server
+from websockets.sync.client import connect as sync_websocket_connect
+
+try:
+    from openpi_client import websocket_client_policy
+except ModuleNotFoundError:
+    websocket_client_policy = None
 
 
 REPOSITORY_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -21,6 +26,7 @@ os.environ["no_proxy"] = "127.0.0.1,localhost"
 from apxinf import Pi05Policy  # noqa: E402
 from apxinf.processors import PromptTokenizer, Unnormalizer  # noqa: E402
 from apxinf.serving import WebsocketPolicyServer  # noqa: E402
+from apxinf.serving.msgpack_numpy import packer, unpackb  # noqa: E402
 from apxinf.serving.websocket import health_check  # noqa: E402
 
 
@@ -135,6 +141,36 @@ class RunningServer:
         self._loop.close()
 
 
+class _NativeOpenpiWebsocketClient:
+    """Lightweight OpenPI wire client using ``websockets`` and ``apxinf`` msgpack."""
+
+    def __init__(self, host: str, port: int) -> None:
+        self._cm = sync_websocket_connect(
+            f"ws://{host}:{port}",
+            compression=None,
+            max_size=None,
+        )
+        self._ws = self._cm.__enter__()
+        try:
+            self._metadata = unpackb(self._ws.recv())
+        except BaseException:
+            self._cm.__exit__(None, None, None)
+            raise
+
+    def get_server_metadata(self) -> dict:
+        return self._metadata
+
+    def infer(self, observation: dict) -> dict:
+        self._ws.send(packer().pack(observation))
+        response = self._ws.recv()
+        if isinstance(response, str):
+            raise RuntimeError(f"Error in inference server:\n{response}")
+        return unpackb(response)
+
+    def close(self) -> None:
+        self._cm.__exit__(None, None, None)
+
+
 class WebsocketServerCompatibilityTest(unittest.TestCase):
     def setUp(self) -> None:
         self.policy = build_policy()
@@ -144,7 +180,7 @@ class WebsocketServerCompatibilityTest(unittest.TestCase):
         self.server.close()
         self.policy.close()
 
-    def test_official_openpi_client_round_trip_and_health(self) -> None:
+    def _assert_round_trip_and_health(self, client, close_fn) -> None:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open(
             f"http://127.0.0.1:{self.server.port}/healthz", timeout=5
@@ -152,9 +188,6 @@ class WebsocketServerCompatibilityTest(unittest.TestCase):
             self.assertEqual(response.status, 200)
             self.assertEqual(response.read(), b"OK\n")
 
-        client = websocket_client_policy.WebsocketClientPolicy(
-            "127.0.0.1", self.server.port
-        )
         metadata = client.get_server_metadata()
         # Policy metadata (model_type, shapes) merged with the server-injected tags.
         self.assertEqual(metadata["model_variant"], "int8_dynamic")
@@ -169,7 +202,7 @@ class WebsocketServerCompatibilityTest(unittest.TestCase):
             first = client.infer(observation)
             second = client.infer(observation)
         finally:
-            client._ws.close()
+            close_fn()
 
         expected = np.broadcast_to(np.arange(7) + 1, (10, 7))
         for response in (first, second):
@@ -196,6 +229,17 @@ class WebsocketServerCompatibilityTest(unittest.TestCase):
         self.assertFalse(
             np.array_equal(self.policy.model_runner.noises[0], self.policy.model_runner.noises[1])
         )
+
+    def test_openpi_wire_protocol_round_trip_and_health(self) -> None:
+        client = _NativeOpenpiWebsocketClient("127.0.0.1", self.server.port)
+        self._assert_round_trip_and_health(client, client.close)
+
+    @unittest.skipIf(websocket_client_policy is None, "openpi_client is not installed")
+    def test_official_openpi_client_round_trip_and_health(self) -> None:
+        client = websocket_client_policy.WebsocketClientPolicy(
+            "127.0.0.1", self.server.port
+        )
+        self._assert_round_trip_and_health(client, client._ws.close)
 
 
 if __name__ == "__main__":
