@@ -2486,7 +2486,7 @@ impl ModelRunner {
     }
 
     /// **L1** - `infer_rgb` with RLinf-style approximate RTC guidance.
-    #[pyo3(signature = (rgb_u8, layout, token_ids, prev_remaining, delay_steps, guidance_clip=5.0, noise=None, action_mask=None, state=None, image_grid_thw=None, attention_mask=None))]
+    #[pyo3(signature = (rgb_u8, layout, token_ids, prev_remaining, delay_steps, guidance_clip=1.0, noise=None, action_mask=None, state=None, image_grid_thw=None, attention_mask=None, execution_horizon=None))]
     #[allow(clippy::too_many_arguments)]
     fn infer_rgb_rtc_approx<'py>(
         &self,
@@ -2502,6 +2502,7 @@ impl ModelRunner {
         state: Option<PyReadonlyArray1<'py, f32>>,
         image_grid_thw: Option<PyReadonlyArray2<'py, u32>>,
         attention_mask: Option<PyReadonlyArray1<'py, u8>>,
+        execution_horizon: Option<usize>,
     ) -> PyResult<Bound<'py, PyArray2<f32>>> {
         use apxinf_model::vla::RtcApproxRequest;
         let (mut observation, grids) =
@@ -2547,6 +2548,7 @@ impl ModelRunner {
             prev_remaining: &previous,
             delay_steps,
             guidance_clip,
+            execution_horizon,
         };
         let metadata = request_metadata(grids.as_deref(), mask_vec.as_deref());
         let flat = match noise {

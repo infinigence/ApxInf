@@ -115,11 +115,14 @@ pub struct VlaMetadata<'a> {
 /// is matched over the overlap prefix with a hard mask on `[0, delay_steps)` and
 /// an exponential soft mask on `[delay_steps, overlap)`. Each denoising step pulls
 /// the Euler iterate directly toward the target without a backward VJP pass.
+/// `execution_horizon` optionally caps how many rows of `prev_remaining` take
+/// part in the overlap; `None` keeps every remaining row.
 #[derive(Clone, Copy, Debug)]
 pub struct RtcApproxRequest<'a> {
     pub prev_remaining: &'a Tensor,
     pub delay_steps: usize,
     pub guidance_clip: f32,
+    pub execution_horizon: Option<usize>,
 }
 
 /// Complete VLA request: an environment observation plus the model-generation

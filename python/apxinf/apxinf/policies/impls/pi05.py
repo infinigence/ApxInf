@@ -924,9 +924,10 @@ class Pi05Policy:
                     token_ids,
                     prev_remaining,
                     int(rtc["delay_steps"]),
-                    float(rtc.get("guidance_clip", 5.0)),
+                    float(rtc.get("guidance_clip", 1.0)),
                     noise=selected_noise,
                     attention_mask=attention_mask,
+                    execution_horizon=int(rtc.get("execution_horizon", 10)),
                 ),
                 dtype=np.float32,
             )

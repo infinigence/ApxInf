@@ -612,6 +612,7 @@ impl HipPi05Prepared {
             config.action_horizon,
             config.action_dim,
             rtc.delay_steps,
+            rtc.execution_horizon,
         );
         let scales: Vec<f32> = (0..config.num_flow_steps)
             .map(|step| {
