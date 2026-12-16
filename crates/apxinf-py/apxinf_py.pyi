@@ -13,6 +13,7 @@ class HfTokenizer:
     @staticmethod
     def from_file(path: str) -> "HfTokenizer": ...
     def encode(self, text: str) -> list[int]: ...
+    def encode_with_special_tokens(self, text: str, add_special_tokens: bool) -> list[int]: ...
     def decode(self, token_ids: list[int]) -> str: ...
     def add_tokens(self, tokens: list[str]) -> int: ...
     def token_to_id(self, token: str) -> int | None: ...
@@ -29,6 +30,79 @@ class SentencePieceTokenizer:
 class _PackedRgbU8:
     """Owned contiguous RGB storage consumed by one inference call."""
     ...
+
+class SpeechRunner:
+    """Loaded TTS runtime handle exposing fixed-shape preparation and synthesis."""
+
+    @staticmethod
+    def from_pretrained(
+        model_path: str,
+        device: str = ...,
+        precision: str = ...,
+        model_name: str = ...,
+        autotune: bool = ...,
+    ) -> "SpeechRunner": ...
+
+    def prepare(
+        self,
+        phone_count: int,
+        bert_token_count: int,
+        reference_phone_count: int,
+        reference_bert_token_count: int,
+        reference_audio_samples: int,
+        reference_frames: int,
+        reference_spec_frames: int,
+        target_frames: int,
+        sample_steps: int = ...,
+    ) -> None: ...
+
+    def clear_prepared(self) -> None: ...
+
+    def configure_cache(
+        self,
+        *,
+        prompt: bool = ...,
+        text: bool = ...,
+        max_text_entries: int = ...,
+    ) -> None: ...
+
+    def clear_cache(self, *, reset_stats: bool = ...) -> None: ...
+
+    def cache_info(self) -> dict[str, int | bool]: ...
+
+    @property
+    def is_prepared(self) -> bool: ...
+
+    def synthesize(
+        self,
+        phone_ids: npt.NDArray[np.uint32],
+        bert_token_ids: npt.NDArray[np.uint32],
+        word2ph: npt.NDArray[np.uint32],
+        reference_phone_ids: npt.NDArray[np.uint32],
+        reference_bert_token_ids: npt.NDArray[np.uint32],
+        reference_word2ph: npt.NDArray[np.uint32],
+        reference_audio_16k: npt.NDArray[np.float32],
+        reference_mel: npt.NDArray[np.float32],
+        reference_spec: npt.NDArray[np.float32],
+        *,
+        seed: int = ...,
+        top_k: int = ...,
+        top_p: float = ...,
+        temperature: float = ...,
+        repetition_penalty: float = ...,
+        sample_steps: int = ...,
+        cfg_rate: float = ...,
+        max_seconds: float = ...,
+        speed_factor: float = ...,
+    ) -> dict[str, object]: ...
+
+    @property
+    def sample_rate(self) -> int: ...
+    @property
+    def device(self) -> str: ...
+    @property
+    def model_path(self) -> str: ...
+    def __repr__(self) -> str: ...
 
 class ModelRunner:
     """A loaded VLA model handle exposing its bare-model inference contract."""
@@ -81,6 +155,25 @@ class ModelRunner:
         workspaces are excluded.
         """
         ...
+
+    @staticmethod
+    def random(
+        model: str,
+        device: str = ...,
+        model_variant: str = ...,
+        num_views: int = ...,
+        image_size: int = ...,
+        action_horizon: int = ...,
+        action_dim: int = ...,
+        num_flow_steps: int = ...,
+        flow_start_time: float = ...,
+        max_token_len: int = ...,
+        calibration: str | None = ...,
+        tactics: str | None = ...,
+        autotune: bool = ...,
+        seed: int = ...,
+        sampling_seed: int = ...,
+    ) -> "ModelRunner": ...
 
     def _infer_preprocessed(
         self,
@@ -192,10 +285,64 @@ class ModelRunner:
         stop_token: int | None = ...,
     ) -> dict[str, float]: ...
 
+    def _infer_patches_seeded(
+        self,
+        patches: npt.NDArray[np.float32],
+        token_ids: npt.NDArray[np.uint32],
+        seed: int,
+        sequence: int = ...,
+        draw: int = ...,
+    ) -> npt.NDArray[np.float32]: ...
+
+    def infer_rgb_state(
+        self,
+        rgb_u8: npt.NDArray[np.uint8],
+        layout: str,
+        token_ids: npt.NDArray[np.uint32],
+        state: npt.NDArray[np.float32],
+        embodiment_id: int,
+        noise: npt.NDArray[np.float32] | None = ...,
+    ) -> npt.NDArray[np.float32]: ...
+
+    def infer_rgb_profiled(
+        self,
+        rgb_u8: npt.NDArray[np.uint8],
+        layout: str,
+        token_ids: npt.NDArray[np.uint32],
+        noise: npt.NDArray[np.float32] | None = ...,
+        action_mask: npt.NDArray[np.float32] | None = ...,
+        state: npt.NDArray[np.float32] | None = ...,
+        image_grid_thw: npt.NDArray[np.uint32] | None = ...,
+    ) -> tuple[npt.NDArray[np.float32], dict[str, float]]: ...
+
+    def infer_action_tokens_rgb(
+        self,
+        rgb_u8: npt.NDArray[np.uint8],
+        layout: str,
+        token_ids: npt.NDArray[np.uint32],
+        stop_token: int | None = ...,
+        *,
+        max_new_tokens: int | None = ...,
+    ) -> npt.NDArray[np.uint32]: ...
+
+    def infer_rgb_seeded(
+        self,
+        rgb_u8: npt.NDArray[np.uint8],
+        layout: str,
+        token_ids: npt.NDArray[np.uint32],
+        seed: int,
+        sequence: int = ...,
+        draw: int = ...,
+    ) -> npt.NDArray[np.float32]: ...
+
+    def reset_sampling(self, seed: int | None = ...) -> None: ...
+
     def _calibration_plan(self) -> list[str]: ...
 
     @property
     def device(self) -> str: ...
+    @property
+    def model_variant(self) -> str | None: ...
     @property
     def action_dim(self) -> int: ...
     @property
@@ -212,6 +359,7 @@ class ModelRunner:
     def max_token_len(self) -> int: ...
     @property
     def accepts_rgb_u8(self) -> bool: ...
+    def __repr__(self) -> str: ...
 
 class DecisionRunner:
     """A loaded decision model handle for encoded-prompt or schema requests."""
@@ -276,6 +424,7 @@ class DecisionRunner:
     def device(self) -> str: ...
     @property
     def model_path(self) -> str: ...
+    def __repr__(self) -> str: ...
 
 # Exported by CUDA builds; shared fixed-profile geometry.
 QWEN_DRIVE_FIXED_SCENE_TOKENS: int
