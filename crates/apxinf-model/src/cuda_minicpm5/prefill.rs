@@ -117,7 +117,9 @@ impl PrefillWorkspace {
         start_pos: u32,
     ) -> Result<Tensor> {
         let seq = self.run_layers(backend, weights, kv, token_ids, start_pos, false, None)?;
-        self.apply_head(backend, weights, seq, false)
+        let logits = self.apply_head(backend, weights, seq, false)?;
+        kv.advance(seq);
+        Ok(logits)
     }
 
     pub fn full_logits(
@@ -129,7 +131,9 @@ impl PrefillWorkspace {
         start_pos: u32,
     ) -> Result<Tensor> {
         let seq = self.run_layers(backend, weights, kv, token_ids, start_pos, true, None)?;
-        self.apply_head(backend, weights, seq, true)
+        let logits = self.apply_head(backend, weights, seq, true)?;
+        kv.advance(seq);
+        Ok(logits)
     }
 
     pub fn last_hidden_rows(
@@ -155,7 +159,7 @@ impl PrefillWorkspace {
             true,
             Some(&mut hook),
         )?;
-        let _ = seq;
+        kv.advance(seq);
         Ok(rows)
     }
 
@@ -235,6 +239,12 @@ impl PrefillWorkspace {
             return Err(Error::Other("prefill: empty token_ids".into()));
         }
         super::config::validate_kv_capacity(start_pos as usize, seq, self.cfg.max_seq_len)?;
+        if start_pos as usize != kv.seq_len() {
+            return Err(Error::Other(format!(
+                "MiniCPM5 start_pos {start_pos} does not match KV cursor {}",
+                kv.seq_len()
+            )));
+        }
         let ctx = backend.context();
         self.ensure(ctx.device_id(), seq, false)?;
         let cache_len_preview = kv.seq_len();
@@ -262,9 +272,20 @@ impl PrefillWorkspace {
         if reuse {
             ops::with_session(&session, run)
         } else {
-            let out = ops::prepare_with_session(&session, run)?;
-            self.attn_session_key = Some(session_key);
-            Ok(out)
+            match ops::prepare_with_session(&session, run) {
+                Ok(out) => {
+                    self.attn_session_key = Some(session_key);
+                    Ok(out)
+                }
+                Err(error) => {
+                    self.attn_session_key = None;
+                    self.attn_session = Some(ExecutionSession::with_capacity(
+                        PREFILL_ATTN_SESSION_ARENA,
+                        ctx.device_id(),
+                    )?);
+                    Err(error)
+                }
+            }
         }
     }
 
@@ -641,7 +662,6 @@ impl PrefillWorkspace {
             }
         }
 
-        cache.advance(seq);
         Ok(seq)
     }
 
