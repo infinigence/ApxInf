@@ -54,8 +54,9 @@ to hit the recipes when the exact operator keys remain unchanged.
 
 All existing build/Spec/device/library/shape/policy invalidation and native
 restore validation remain unchanged. Other generated CUDA recipe files stay
-ignored by Git. The reproduction command builds the current checkout, uses
-fixed inputs and reports a failure if any operator falls back or tunes.
+ignored by Git. The existing `scripts/bench_pi05.py --autotune RECIPE_DIR`
+command reuses matching records from an explicit directory and tunes only
+misses. Bare `--autotune` retains the default directory behavior.
 
 ## AMD / HIP GEMM recipes
 

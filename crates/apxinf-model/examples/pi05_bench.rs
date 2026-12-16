@@ -15,7 +15,6 @@
 //! pi05_bench <checkpoint-or-index|random> --model-variant {bf16,fp8_static,int8_dynamic}
 //!     [--calibration <json|uniform:SCALE>]
 //!     [--autotune]
-//!     [--recipe-dir <directory>] [--input-update-only]
 //!     [--views N] [--image-size N] [--action-horizon N] [--action-dim N]
 //!     [--num-flow-steps N] [--max-token-len N]  (views/H also work with checkpoints)
 //!     [--token-count T] [--iterations N] [--seed N]
@@ -580,8 +579,6 @@ fn reference_actions(
 #[derive(Debug)]
 struct Args {
     autotune: bool,
-    recipe_dir: Option<String>,
-    input_update_only: bool,
     source: String,
     model_variant: BenchVariant,
     calibration: Option<String>,
@@ -616,8 +613,6 @@ impl Args {
         let mut model_variant: Option<BenchVariant> = None;
         let mut calibration = None;
         let mut autotune = false;
-        let mut recipe_dir = None;
-        let mut input_update_only = false;
         let mut views = None;
         let mut image_size = None;
         let mut action_horizon = None;
@@ -639,10 +634,6 @@ impl Args {
             let argument = raw[index].as_str();
             match argument {
                 "--autotune" => autotune = true,
-                "--recipe-dir" => {
-                    recipe_dir = Some(expect_value(raw, &mut index, "--recipe-dir")?)
-                }
-                "--input-update-only" => input_update_only = true,
                 "--model-variant" => {
                     model_variant = Some(BenchVariant::parse(&expect_value(
                         raw,
@@ -717,8 +708,6 @@ impl Args {
         }
         Ok(Self {
             autotune,
-            recipe_dir,
-            input_update_only,
             source,
             model_variant,
             calibration,
@@ -856,8 +845,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = Arc::new(config);
 
     let context = Arc::new(
-        CudaContext::new_with_recipe_options(0, args.autotune, args.recipe_dir.clone())
-            .map_err(std::io::Error::other)?,
+        CudaContext::new_with_autotune(0, args.autotune).map_err(std::io::Error::other)?,
     );
     eprintln!(
         "cuda-new: autotune={} recipe_cache={}",
@@ -973,9 +961,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             (Some(images), patches)
         }
     };
-    if args.input_update_only && raw_images.is_none() {
-        return Err("--input-update-only requires --image-input nhwc or nchw".into());
-    }
     let patches = to_device(&context, &patches_host)?;
     let noise_host = noise_fixture(args.noise_bf16_u16le.as_deref(), &config, io_dtype)?;
     let noise = to_device(&context, &noise_host)?;
@@ -1083,17 +1068,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut milliseconds = Vec::with_capacity(iterations);
-    let graph_only_iterations = if args.input_update_only { 0 } else { iterations };
-    for _ in 0..graph_only_iterations {
+    for _ in 0..iterations {
         let start = Instant::now();
         graph.replay_and_synchronize()?;
         milliseconds.push(start.elapsed().as_secs_f64() * 1e3);
     }
-    let graph_latency = if milliseconds.is_empty() {
-        serde_json::Value::Null
-    } else {
-        latency_json(milliseconds)
-    };
+    let graph_latency = latency_json(milliseconds);
     let update_plus_graph_latency = if let Some(images) = raw_images.as_ref() {
         let mut samples = Vec::with_capacity(iterations);
         for _ in 0..iterations {
@@ -1139,7 +1119,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "used_bytes": graph.workspace_used_bytes()
             },
             "output_abs_checksum": checksum,
-            "action_bits": output.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
             "integrity": {
                 "passed": eager_graph_passed && reference_passed,
                 "eager_vs_graph": eager_graph.as_json(),

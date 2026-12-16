@@ -1,106 +1,76 @@
-# PI0.5 FP8 recipes with default weight prefetch
+# Released PI0.5 FP8 recipes for Thor SM110
 
-The 21 `.recipe` files in the parent directory are committed defaults for
-two-view PI0.5 FP8, T=10, H=10, action dimension 32 and 10 flow steps. They are
-loaded by the existing native hardware/toolkit lookup. No recipe-directory
-override, historical checkout, patch or online autotuning is needed.
+The parent directory contains 21 exact-key recipes for two-view PI0.5 static
+FP8, T=10, H=10, action width 32 and 10 flow steps. Use the existing benchmark
+and model loader; no dedicated reproduction script is needed.
 
-On current main `5f8f684f` plus this PR's benchmark options, three fresh
-processes measured **31.07, 31.29 and 31.13 ms** P50 (median **31.13 ms**).
-Every run used 10 warmups and 50 samples, restored the default recipes without
-fallback/autotuning, preserved their hashes and matched the frozen output bits.
+## Normal build and benchmark
 
-## Build and run from a fresh checkout
+Follow the repository's [CUDA build instructions](../../../../../../README.md#build-apxinf).
+The supported environment is Thor SM110/20 SMs, CUDA 13.2/nvcc 13.2.86,
+cuBLASLt 13.4.1 and the ordinary automatically detected `sm_110` target
+(CUTLASS `sm_110a`). The tested driver was 595.78. Explicit `sm_110a` and
+multi-SM builds have different existing build fingerprints.
 
-Use a Thor SM110 with 20 SMs, CUDA toolkit 13.2/nvcc 13.2.86 and cuBLASLt 13.4.1.
-The validated build target is **`APXINF_CUDA_ARCH=sm_110a`**. Target spelling is
-part of the existing build fingerprint; automatic `sm_110` builds and multi-SM
-builds have different exact keys. These recipes are not claimed for those builds.
-The tested driver was 595.78 (recipe compatibility domain `1302`).
-During the current-main runs the existing board policy held GPC at 1575 MHz,
-NVD at 1692 MHz and memory at 4266 MHz. The experiment changed no frequency or
-page-pool settings. Different power/thermal policies can change absolute time.
-
-Prepare the existing `pi05_libero_base` checkpoint, then run from the checkout:
+Prepare the checkpoint's `calibration.json` through the normal FP8 calibration
+workflow, then add the recipe directory to the existing `--autotune` option:
 
 ```bash
-export PATH=/usr/local/cuda/bin:$HOME/.cargo/bin:$PATH
-python3 scripts/repro_pi05_fp8_recipes.py --model-dir /path/to/pi05_libero_base
+python scripts/bench_pi05.py --model-dir /path/to/pi05_libero_base \
+  --model-variant fp8_static --layer l1 --action-horizon 10 \
+  --warmup 10 --samples 50 \
+  --autotune configs/tuning/nvidia/thor-sm110/cuda13.2-cublas13.4
 ```
 
-This command selects `sm_110a` when no architecture override is set, builds the
-current checkout, and runs a fresh benchmark process. It uses the bundled
-calibration, fixed token/noise bytes and explicitly generated RGB bytes, default prefetch, 10 warmups and 50
-measurements. Outputs go under `devlocal/pi05-fp8-prefetch/`. On a shared board,
-acquire the site's GPU/build lock first.
+Matching records are restored first. Only missing or invalidated keys are
+tuned and saved; enabling autotune does not retune a valid hit. Bare
+`--autotune` continues to use the normal hardware/toolkit directory. With
+autotuning disabled, matching recipes remain reusable under the existing
+inference policy. Leave prefetch overrides unset to use model defaults.
 
-To reuse an already-built binary:
+## Verified measurements
 
-```bash
-python3 scripts/repro_pi05_fp8_recipes.py \
-  --model-dir /path/to/pi05_libero_base \
-  --binary target/release/examples/pi05_bench
-```
+On 2026-12-16, with 10 warmups and 50 measurements per process:
 
-`--verify-only` checks package hashes on CPU without compiling or running the
-model. Successful file verification alone does not establish runtime
-compatibility or performance. During execution the helper rejects fallback or
-autotuning, changed recipes, unexpected dispatch choices, eager/Graph failures,
-and action bits different from the frozen 320-value reference. It clears
-prefetch/debug benchmark overrides so the command always measures this case.
+| Entry point / boundary | P50 |
+|---|---:|
+| Existing `bench_pi05.py`, L1, command above | **31.44 ms** |
+| Native RGB input update + Graph replay + synchronization | **31.23 ms** |
 
-The same recipes are also available to ordinary model calls made from the
-checkout root with a compatible build and default recipe options. The helper
-does not copy, rename, import or synthesize any recipe at runtime.
+The Python command had autotuning enabled, but all requested operations came
+from recipe/memory-recipe hits: **zero actual tuning, zero fallback**, and all
+21 recipe file hashes remained unchanged. The native check also matched all
+320 frozen action values bit for bit and passed eager/Graph integrity.
 
-## Later code updates
+These are different input/timing boundaries. L1 includes binding and action
+readback costs; the native measurement excludes them. Neither is the complete
+L2 Python-policy or websocket latency. The experiment changed no frequency or
+page-pool settings; the existing clock policy is recorded in `validation.json`.
+On shared boards, acquire the site's GPU/build lock before compiling/running.
 
-The source revision in `manifest.json` records where measurements were made;
-it is **not** checked by the loader. The recipe key contains no Git revision.
-Subsequent commits continue to use these records when their exact keys match.
-For example, changing documentation, Python serving code or an unrelated model
-does not by itself change these operator build fingerprints.
+## Later updates and scope
 
-All existing invalidation rules remain in force: GEMM/Attention build
-fingerprints and schema/Spec versions, architecture, GPU capability/SM count,
-CUDA/cuBLAS versions, operation shape/dtypes/layout/scales and execution policy
-must match. An NVFP4 addition that changes the shared GEMM fingerprint still
-invalidates GEMM records. A mismatch follows the existing miss policy; the
-reproduction helper reports it instead of presenting fallback timing as a
-successful reproduction.
+The source revision in `manifest.json` is provenance, not a load gate. Recipe
+keys contain no Git commit. Later source updates keep restoring these records
+when the existing exact operator keys remain unchanged.
 
-No second compatibility key, build-ID override or automatic header rewriting
-is introduced. Restored records still pass native implementation/version,
-supports, alignment, workspace and prepare validation. Other generated recipe
-files remain Git-ignored; only the 21 listed records are shipped.
+All existing invalidation rules remain: operator build fingerprints and
+schema/Spec versions, architecture, GPU capability/SM count, CUDA/cuBLAS
+versions, operation shape/dtypes/layout/scales and execution policy must match.
+An NVFP4 addition that changes the shared GEMM fingerprint still invalidates
+GEMM records. `--autotune` tunes such misses instead of treating them as reuse.
+There is no second compatible key, build-ID override or runtime key rewriting.
+Native implementation/version/supports/alignment/workspace/prepare checks
+remain unchanged. Other generated recipes remain ignored by Git.
 
-Reusability and performance qualification are separate. A change to Pi0.5's
-prefetch or scheduling may leave operator keys unchanged while changing the
-best whole-model choices. Repeat the model measurement for such a change;
-continued recipe hits do not guarantee an unchanged millisecond result.
+Reusability does not guarantee unchanged whole-model timing after scheduling
+or power-policy changes. The selections came from a bounded model-level
+search and do not prove global optimality. Qualification covers the stated
+workload/environment, not LIBERO task success or every input/device.
 
-## Measurement scope
-
-See `validation.json` for independent runs and `manifest.json` for checkpoint,
-input and recipe identities. Timing is host wall time around RGB/token/noise
-input update + CUDA Graph replay + stream synchronization, including CUDA
-patchification. It excludes loading, quantization, preparation/capture,
-CPU image decode/resize, tokenization, Python policy work and action readback.
-
-The selections came from the bounded whole-model search for PR #264 and were
-qualified again on merged main. This is not a global-optimality claim. The
-historical PR-head experiment measured 39.07 → 31.29 ms with a 19.925% median
-paired reduction. Current-main qualification reports absolute latency only:
-an attempted migration of the original control choices failed the frozen
-output check, so its timing is excluded as an invalid performance baseline.
-No new current-main paired speedup is claimed. The calibration contains 640
-observations, different from the author's reported original 100. This fixed
-case does not establish cross-input/device performance or LIBERO task success.
-
-The calibration is retained byte for byte, including its original provenance
-metadata. The weight/config hashes in `manifest.json` identify the checkpoint
-actually loaded during this qualification.
-
-The previous historical `0df76aab` reproduction archive remains available in
-PR #294 commit `d19194d24f39de8b9e96766e300d1d572cc545a4`. It is not a runtime
-dependency of these defaults.
+`manifest.json` identifies checkpoint/calibration and recipe hashes;
+`validation.json` records the actual benchmark command, samples and boundaries.
+Normal inference uses the checkpoint's own calibration, not a bundled test
+input package. Earlier fixed-input native evidence, including explicit
+`sm_110a` measurements, is retained at PR #294 commit
+`804f25e15f359fcf6fd9ada51ebd8d6a5e56b86e`; it is not a runtime dependency.
