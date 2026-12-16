@@ -1,6 +1,7 @@
 //! RLinf-style approximate RTC guidance helpers for π0.5 (`rlinf/models/embodiment/openpi/sampling/rtc_guidance.py`).
 //!
 //! Computes `build_rtc_target_and_mask` and per-step `guidance_scale`:
+//! - `overlap = min(prev_rows, horizon, execution_horizon)`
 //! - `hard_end = min(delay_steps, overlap)` rows get weight `1.0`
 //! - remaining `[hard_end, overlap)` rows get exponential soft decay:
 //!   `c_i = (overlap - i) / max(overlap - hard_end + 1, 1)`
@@ -14,13 +15,20 @@ pub fn build_rtc_target_and_mask(
     horizon: usize,
     action_dim: usize,
     delay_steps: usize,
+    execution_horizon: Option<usize>,
 ) -> (Vec<f32>, Vec<f32>) {
     let mut target = vec![0.0f32; horizon * action_dim];
     let mut mask = vec![0.0f32; horizon];
     if prev_rows == 0 || horizon == 0 {
         return (target, mask);
     }
-    let overlap = prev_rows.min(horizon);
+    let mut overlap = prev_rows.min(horizon);
+    if let Some(limit) = execution_horizon {
+        overlap = overlap.min(limit);
+    }
+    if overlap == 0 {
+        return (target, mask);
+    }
     target[..overlap * action_dim].copy_from_slice(&prev_remaining[..overlap * action_dim]);
 
     let hard_end = delay_steps.min(overlap);
@@ -54,7 +62,7 @@ mod tests {
     #[test]
     fn target_and_mask_match_rlinf_formula() {
         let prev = vec![0.5f32; 5 * 4];
-        let (target, mask) = build_rtc_target_and_mask(&prev, 5, 10, 4, 2);
+        let (target, mask) = build_rtc_target_and_mask(&prev, 5, 10, 4, 2, None);
         assert_eq!(target.len(), 40);
         assert!(target[..20].iter().all(|&v| v == 0.5));
         assert!(target[20..].iter().all(|&v| v == 0.0));
@@ -64,6 +72,18 @@ mod tests {
         assert!((mask[3] - 0.1888).abs() < 1e-3, "mask[3]={}", mask[3]);
         assert!((mask[4] - 0.0413).abs() < 1e-3, "mask[4]={}", mask[4]);
         assert!(mask[5..].iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn execution_horizon_caps_overlap_and_zeroes_the_tail() {
+        let prev = vec![0.5f32; 8 * 4];
+        let (target, mask) = build_rtc_target_and_mask(&prev, 8, 10, 4, 3, Some(5));
+        assert_eq!(mask[..3], [1.0; 3]);
+        assert!((mask[3] - 0.3677).abs() < 2e-3, "mask[3]={}", mask[3]);
+        assert!((mask[4] - 0.0768).abs() < 2e-3, "mask[4]={}", mask[4]);
+        assert!(mask[5..].iter().all(|&v| v == 0.0));
+        assert!(target[..20].iter().all(|&v| v == 0.5));
+        assert!(target[20..].iter().all(|&v| v == 0.0));
     }
 
     #[test]

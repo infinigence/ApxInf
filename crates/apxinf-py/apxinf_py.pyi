@@ -190,6 +190,7 @@ class ModelRunner:
         state: npt.NDArray[np.float32] | None = ...,
         image_grid_thw: npt.NDArray[np.uint32] | None = ...,
         attention_mask: npt.NDArray[np.uint8] | None = ...,
+        execution_horizon: int | None = ...,
     ) -> npt.NDArray[np.float32]:
         """L1: ``infer_rgb`` with RLinf-style approximate RTC guidance."""
         ...

@@ -323,6 +323,23 @@ def _aggregate_timing(rows: list[dict]) -> dict:
         )
         for name, value in totals.items()
     }
+    episode_keys = (
+        "episode_time",
+        "step_total_time",
+        "wait_inference_time",
+        "env_reset_time",
+        "rtc_bootstrap_time",
+        "final_drain_time",
+        "residual",
+    )
+    episode_means = {
+        name: (
+            round(sum(float(row.get(name, 0.0)) for row in completed) / len(completed), 6)
+            if completed
+            else None
+        )
+        for name in episode_keys
+    }
     return {
         "episodes": len(completed),
         "total_inference_calls": total_replans,
@@ -331,6 +348,7 @@ def _aggregate_timing(rows: list[dict]) -> dict:
             name: (round(value, 4) if value is not None else None)
             for name, value in per_call_ms.items()
         },
+        "episode_timing": episode_means,
     }
 
 
@@ -650,8 +668,10 @@ def run_episode(
     max_steps: int = MAX_STEPS,
     video_path: Optional[pathlib.Path] = None,
     video_fps: float = 20.0,
+    control_hz: Optional[float] = None,
 ) -> dict:
     episode_started = time.perf_counter()
+    reset_started = time.perf_counter()
     env.reset()
     # A streaming policy's buffer of half-denoised chunks belongs to the
     # episode that produced it; a new episode starts from a cold one.
@@ -662,6 +682,11 @@ def run_episode(
     dummy_action = [0.0] * 6 + [settle_gripper]
     for _ in range(WAIT_STEPS):
         observation, _, _, _ = env.step(dummy_action)
+    env_reset_time = time.perf_counter() - reset_started
+    rtc_bootstrap_time = 0.0
+    wait_inference_time = 0.0
+    final_drain_time = 0.0
+    step_total_time = 0.0
 
     video = libero_video.EpisodeVideoRecorder(video_path, fps=video_fps)
     video.add_observation(observation)
@@ -688,6 +713,8 @@ def run_episode(
     warm_start_replans = 0
     warm_noise_checksum = None
     rng = np.random.default_rng(seed + 1_000_003 * task_id + 10_007 * trial_id)
+    period = (1.0 / control_hz) if control_hz else None
+    next_tick = time.perf_counter() if period is not None else None
 
     while action_steps < max_steps:
         if not action_plan:
@@ -721,6 +748,7 @@ def run_episode(
             )
             round_trip_seconds = time.perf_counter() - request_started
             inference_seconds += round_trip_seconds
+            wait_inference_time += round_trip_seconds
             # The action horizon is a checkpoint property (metadata ``action_horizon``),
             # not a fixed 10: the public OpenPI pi0.5 LIBERO config emits H=10, but the
             # native ``pi05_libero_base`` checkpoints emit H=50. The rollout only
@@ -763,13 +791,31 @@ def run_episode(
             replans += 1
 
         action = action_plan.popleft()
+        step_started = time.perf_counter()
         observation, _, done, _ = env.step(action.tolist())
         video.add_observation(observation)
         action_steps += 1
+        if period is not None and not done:
+            next_tick += period
+            remaining = next_tick - time.perf_counter()
+            if remaining > 0:
+                time.sleep(remaining)
+            else:
+                next_tick = time.perf_counter()
+        step_total_time += time.perf_counter() - step_started
         if done:
             success = True
             break
 
+    episode_time = time.perf_counter() - episode_started
+    residual = max(
+        0.0,
+        episode_time
+        - env_reset_time
+        - rtc_bootstrap_time
+        - wait_inference_time
+        - step_total_time,
+    )
     video.close()
     return {
         "status": "completed",
@@ -785,7 +831,14 @@ def run_episode(
         "model_seconds": model_seconds,
         "server_processor_seconds": server_processor_seconds,
         "websocket_transport_seconds": transport_seconds,
-        "elapsed_seconds": time.perf_counter() - episode_started,
+        "elapsed_seconds": episode_time,
+        "episode_time": episode_time,
+        "step_total_time": step_total_time,
+        "wait_inference_time": wait_inference_time,
+        "env_reset_time": env_reset_time,
+        "rtc_bootstrap_time": rtc_bootstrap_time,
+        "final_drain_time": final_drain_time,
+        "residual": residual,
         "first_action_abs_checksum": first_action_checksum,
         "warm_start": warm_start,
         "warm_start_alpha": warm_start_alpha if warm_start else None,
@@ -826,6 +879,7 @@ class RtcConfig:
     guidance_clip: float
     replan_steps: int
     guidance_enabled: bool
+    execution_horizon: int = 10
 
     @property
     def label(self) -> str:
@@ -841,7 +895,7 @@ class RtcConfig:
             f"{self.label}:{delay},min_exec={self.min_exec_horizon},"
             f"init_d={self.initial_delay_steps},buf={self.delay_buffer_size},"
             f"clip={self.guidance_clip:g},replan={self.replan_steps},"
-            f"guided={int(self.guidance_enabled)}"
+            f"horizon={self.execution_horizon},guided={int(self.guidance_enabled)}"
         )
 
     def describe(self) -> dict:
@@ -853,6 +907,7 @@ class RtcConfig:
             "initial_delay_steps": self.initial_delay_steps,
             "delay_buffer_size": self.delay_buffer_size,
             "guidance_clip": self.guidance_clip,
+            "execution_horizon": self.execution_horizon,
             "replan_steps": self.replan_steps,
             "guidance_enabled": self.guidance_enabled,
         }
@@ -871,6 +926,7 @@ def rtc_config_from_args(args: argparse.Namespace) -> Optional[RtcConfig]:
         guidance_clip=args.rtc_guidance_clip,
         replan_steps=args.replan_steps,
         guidance_enabled=not args.rtc_no_guidance,
+        execution_horizon=args.rtc_execution_horizon,
     )
 
 
@@ -892,6 +948,7 @@ def run_episode_rtc(
 ) -> dict:
     """One episode following RLinf's ``RTCEnvWorker.evaluate`` loop."""
     episode_started = time.perf_counter()
+    reset_started = time.perf_counter()
     env.reset()
     reset_backend = getattr(backend, "reset", None)
     if callable(reset_backend):
@@ -900,6 +957,11 @@ def run_episode_rtc(
     dummy_action = [0.0] * 6 + [settle_gripper]
     for _ in range(WAIT_STEPS):
         observation, _, _, _ = env.step(dummy_action)
+    env_reset_time = time.perf_counter() - reset_started
+    step_total_time = 0.0
+    wait_inference_time = 0.0
+    rtc_bootstrap_time = 0.0
+    final_drain_time = 0.0
 
     success = False
     action_steps = 0
@@ -942,9 +1004,11 @@ def run_episode_rtc(
         server_processor_seconds += float(timing.get("server_processor_seconds", 0.0))
 
     # Bootstrap first chunk synchronously (matches RLinf RTCEnvWorker bootstrap).
+    bootstrap_started = time.perf_counter()
     b_base, b_wrist, b_state = observe()
     b_started = time.perf_counter()
     cur_actions, cur_norm, b_timing = backend.infer(b_base, b_wrist, b_state, prompt)
+    rtc_bootstrap_time = time.perf_counter() - bootstrap_started
     latencies.append(time.perf_counter() - b_started)
     account(b_timing)
     replans += 1
@@ -973,7 +1037,9 @@ def run_episode_rtc(
             account(timing)
             pending_emulated = None
         elif cfg.mode == "async" and pending_future is not None and pending_future.done():
+            result_started = time.perf_counter()
             actions, normalized, timing = pending_future.result()
+            wait_inference_time += time.perf_counter() - result_started
             latencies.append(time.perf_counter() - launch_started)
             observed_delay = max(action_steps - request_start_step, 0)
             delay_buffer.append(observed_delay)
@@ -999,6 +1065,7 @@ def run_episode_rtc(
                     "prev_remaining": np.ascontiguousarray(prev_remaining, dtype=np.float32),
                     "delay_steps": int(predicted_delay),
                     "guidance_clip": float(cfg.guidance_clip),
+                    "execution_horizon": int(cfg.execution_horizon),
                 }
                 if (cfg.guidance_enabled and prev_remaining is not None and len(prev_remaining) > 0)
                 else None
@@ -1026,13 +1093,16 @@ def run_episode_rtc(
                 pending_future = backend.infer_async(base, wrist, state, prompt, rtc=rtc_kw)
                 replans += 1
 
+        step_started = time.perf_counter()
         if cur_idx >= cur_len:
             # Chunk exhausted while next chunk is still in flight: hold robot (starved)
             # or clamp if no request (should not happen).
             starved += 1
             action = cur_actions[cur_len - 1]
+            waiting_for_inference = True
         else:
             action = cur_actions[cur_idx]
+            waiting_for_inference = False
 
         observation, _, done, _ = env.step(
             action.tolist() if hasattr(action, "tolist") else action
@@ -1042,16 +1112,33 @@ def run_episode_rtc(
         cur_idx += 1
         if cfg.mode == "emulated" and pending_emulated is not None:
             steps_until_ready -= 1
+        if cfg.mode == "async" and not done:
+            pace()
+        slot_elapsed = time.perf_counter() - step_started
+        if waiting_for_inference:
+            wait_inference_time += slot_elapsed
+        else:
+            step_total_time += slot_elapsed
         if done:
             success = True
             break
-        if cfg.mode == "async":
-            pace()
 
     if pending_future is not None:
+        drain_started = time.perf_counter()
         pending_future.result()
+        final_drain_time = time.perf_counter() - drain_started
+        wait_inference_time += final_drain_time
 
     latency_ms = [value * 1000.0 for value in latencies]
+    episode_time = time.perf_counter() - episode_started
+    residual = max(
+        0.0,
+        episode_time
+        - env_reset_time
+        - rtc_bootstrap_time
+        - wait_inference_time
+        - step_total_time,
+    )
     video.close()
     return {
         "status": "completed",
@@ -1067,7 +1154,14 @@ def run_episode_rtc(
         "model_seconds": model_seconds,
         "server_processor_seconds": server_processor_seconds,
         "websocket_transport_seconds": 0.0,
-        "elapsed_seconds": time.perf_counter() - episode_started,
+        "elapsed_seconds": episode_time,
+        "episode_time": episode_time,
+        "step_total_time": step_total_time,
+        "wait_inference_time": wait_inference_time,
+        "env_reset_time": env_reset_time,
+        "rtc_bootstrap_time": rtc_bootstrap_time,
+        "final_drain_time": final_drain_time,
+        "residual": residual,
         "first_action_abs_checksum": None,
         "warm_start": False,
         "warm_start_alpha": None,
@@ -1211,7 +1305,11 @@ def parse_args() -> argparse.Namespace:
     rtc.add_argument("--rtc-min-exec-horizon", type=int, default=2)
     rtc.add_argument("--rtc-initial-delay-steps", type=int, default=1)
     rtc.add_argument("--rtc-delay-buffer-size", type=int, default=8)
-    rtc.add_argument("--rtc-guidance-clip", type=float, default=5.0)
+    rtc.add_argument("--rtc-guidance-clip", type=float, default=1.0)
+    rtc.add_argument(
+        "--rtc-execution-horizon", type=int, default=10,
+        help="rows of the previous chunk guided by RTC; limits the overlap tail",
+    )
     rtc.add_argument(
         "--rtc-no-guidance", action="store_true",
         help="run the same async/emulated loop without RTC guidance (ablation)",
@@ -1416,6 +1514,7 @@ def main() -> None:
                                         args.max_steps,
                                         episode_video,
                                         args.video_fps,
+                                        args.control_hz,
                                     )
                                 else:
                                     record = run_episode_rtc(

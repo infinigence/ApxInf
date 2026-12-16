@@ -106,13 +106,14 @@ scheduler in both deterministic and real-async modes:
 python scripts/eval_libero.py --backend in-process --device hip:0 --precision bf16 \
   --model-dir <pi05-checkpoint> --norm-stats <checkpoint>/norm_stats.json \
   --action-horizon 10 --rtc-mode emulated --rtc-delay 3 \
-  --rtc-min-exec-horizon 2 --rtc-guidance-clip 5.0
+  --rtc-min-exec-horizon 2 --rtc-guidance-clip 1.0 --rtc-execution-horizon 10
 
 # real asynchronous replanning at 20 Hz
 python scripts/eval_libero.py --backend in-process --device hip:0 --precision bf16 \
   --model-dir <pi05-checkpoint> --norm-stats <checkpoint>/norm_stats.json \
   --action-horizon 10 --rtc-mode async --control-hz 20 \
-  --rtc-min-exec-horizon 2 --rtc-initial-delay-steps 3 --rtc-guidance-clip 5.0
+  --rtc-min-exec-horizon 2 --rtc-initial-delay-steps 3 --rtc-guidance-clip 1.0 \
+  --rtc-execution-horizon 10
 ```
 
 Add `--rtc-no-guidance` to run the same schedule without guidance (ablation),
@@ -500,15 +501,22 @@ y      = x_mean + guidance_scale * (target - x_mean) * mask[row]
 ```
 
 The mask is `1` on `[0, min(delay_steps, overlap))` and decays exponentially
-(`c_i * expm1(c_i) / (e - 1)`) on `[delay_steps, overlap)`; `guidance_scale` is
+(`c_i * expm1(c_i) / (e - 1)`) on `[delay_steps, overlap)`, with
+`overlap = min(rows, action_horizon, execution_horizon)` (execution horizon
+default `10`; `None` keeps every remaining row). `guidance_scale` is
 `min((1 - paper_tau) / max(paper_tau + 1e-4, 1e-4), guidance_clip)` with
-`paper_tau = step / num_flow_steps`. The async scheduler follows
+`paper_tau = step / num_flow_steps`; the default clip is `1.0`, keeping the
+update a convex pull toward the target (with `clip = 5` and a long horizon the
+early-step scale extrapolates past the target and degraded LIBERO-10). The async scheduler follows
 `rlinf/workers/env/rtc_env_worker.py`: replan when nothing is pending and the
 current chunk index reaches `min_exec_horizon` (default 2), and on arrival use
 `observed_delay` (the control steps actually elapsed during inference) as the
 new chunk index. `eval_libero.py` implements both deterministic
 `--rtc-mode emulated --rtc-delay d` and real 20 Hz `--rtc-mode async
---control-hz f`.
+--control-hz f`; the synchronous baseline is paced at the same `--control-hz`
+so wall-clock comparisons include the same action-execution cadence. The
+ledger also records `episode_time`, `step_total_time`, `wait_inference_time`,
+`env_reset_time`, `rtc_bootstrap_time`, `final_drain_time` and `residual`.
 
 Execution (`kernels/rtc_approx.hip`, `hip_pi05/rtc_approx.rs`,
 `model_runner/prepare.rs`):
@@ -525,30 +533,41 @@ Execution (`kernels/rtc_approx.hip`, `hip_pi05/rtc_approx.rs`,
 - `HipPi05Model::denoise_step_with_rtc_approx` / `infer_rtc_approx` run the
   ordinary ten-step flow loop with guidance. Streaming models reject RTC.
 - `Pi05Policy.infer(..., rtc={"prev_remaining", "delay_steps",
-  "guidance_clip"})` forwards to `ModelRunner.infer_rgb_rtc_approx`;
-  `prev_remaining` is the previous chunk's unexecuted suffix in the model's
-  normalized action space (`[rows, 32]`, `rows <= action_horizon`).
+  "guidance_clip", "execution_horizon"})` forwards to
+  `ModelRunner.infer_rgb_rtc_approx`; `prev_remaining` is the previous chunk's
+  unexecuted suffix in the model's normalized action space (`[rows, action_dim]`,
+  `rows <= action_horizon`).
 - `--video-dir` with `scripts/libero_video.py` records agent+wrist side-by-side
   mp4s through ffmpeg (inert when `--video-dir` is omitted).
 
 Results — LIBERO-Spatial, 100 episodes each (10 tasks x 10 trials), seed 7,
-H = 10, BF16, in-process `--device hip:0`:
+H = 10, BF16, in-process `--device hip:0`, sync baseline paced at 20 Hz
+(2026-12-16):
 
-| configuration | success | robot-clock median (20 Hz) |
-|---|---:|---:|
-| sync replan (replan 5) | 100/100 | 7.94 s |
-| RTC emulated d = 3, min_exec 2 | 100/100 | 5.15 s |
-| RTC async 20 Hz | 100/100 | 5.08 s |
-| async, no guidance (ablation) | 99/100 | 5.20 s |
+| configuration | success | episode_time | step_total_time | wait_inference_time | env_reset_time | rtc_bootstrap_time | residual | model ms/call | mean delay |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| sync (replan 5) | 100/100 | 8.809 s | 4.521 s | 3.000 s | 1.264 s | 0 s | 0.024 s | 135.6 | — |
+| RTC async 20 Hz, `clip=1.0, execution_horizon=10` | 99/100 | 7.068 s | 5.310 s | 0.053 s | 1.477 s | 0.183 s | 0.044 s | 136.2 | 3.01 steps |
 
-Spatial is saturated at 100/100 for the sync baseline, so this table validates
-the async/emulated schedule rather than guidance accuracy; the real-async runs
-observed a mean delay of 3.00 steps and no starvation. Latency (T = 64, clean
-machine, graph replay): sync vs RTC model p50 H = 10 129.10 / 129.10 ms,
-H = 20 142.87 / 142.96 ms, H = 50 174.05 / 173.84 ms. Preload A/B (800 mixed
-iterations): no steady-state impact (sync-only p50 140.57 vs 140.65 ms; mixed
-RTC p50 140.57 vs 140.79 ms), while the first RTC call drops from 273.53 ms to
-134.04 ms with preload.
+`wait_inference_time` excludes the one-time `rtc_bootstrap_time`; of the
+0.053 s RTC value, 0.0529 s is the episode-end `final_drain_time` and only
+~0.00017 s is result retrieval inside the control loop. Earlier emulated
+sweeps on Spatial (d = 3) were 100/100 for sync and RTC (async without
+guidance 99/100); the real-async runs observed a mean delay of 3.01 steps and
+no starvation.
+
+On the harder LIBERO-10 suite (H = 20, 100 episodes), the original
+`clip = 5` + full-overlap default degraded guidance (emulated d4 78/100, d6
+59/100 vs sync 90/100, naive d6 86/100); with the `execution_horizon = 10`,
+`guidance_clip = 1.0` defaults, a seeded 12-episode subset (tasks 0/4/9,
+emulated delay 6) moved from 5/12 (old default) to 8/12, matching the naive
+8/12 baseline. Real-async (mean delay 3.6 steps) scored 84/100 in the timed
+run (85/100 in an earlier run) against the 90/100 sync baseline. Latency
+(T = 64, clean machine, graph replay): sync vs RTC model p50 H = 10 129.10 /
+129.10 ms, H = 20 142.87 / 142.96 ms, H = 50 174.05 / 173.84 ms. Preload A/B
+(800 mixed iterations): no steady-state impact (sync-only p50 140.57 vs
+140.65 ms; mixed RTC p50 140.57 vs 140.79 ms), while the first RTC call drops
+from 273.53 ms to 134.04 ms with preload.
 
 Not done:
 
