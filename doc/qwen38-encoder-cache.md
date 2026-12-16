@@ -43,6 +43,9 @@ disables caching, including identity hashing/readback. In-flight tensor handles
 remain valid after eviction. Language sequence reset preserves the cache; model
 unload drops it. These limits exclude weights, encoder scratch, preprocessing
 buffers and in-flight feature assembly; they are not a whole-device memory cap.
+An out-of-memory result while allocating an optional retained feature copy skips
+that admission and preserves the computed request result. Other CUDA errors
+continue to fail the request.
 
 Rust callers can use `Qwen38::{set_encoder_cache_limits, encoder_cache_info,
 clear_encoder_cache}`. Loading accepts `LoadOptions.encoder_cache_budget_bytes`;

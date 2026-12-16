@@ -102,13 +102,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     );
     let raw: serde_json::Value =
         serde_json::from_slice(&std::fs::read(Path::new(model).join("config.json"))?)?;
-    let mut config: VisionConfig = serde_json::from_value(raw["vision_config"].clone())?;
+    let config: VisionConfig = serde_json::from_value(raw["vision_config"].clone())?;
     let original_type = config.model_type.clone();
-    // The caller admits the legacy vision metadata alias only; all geometry,
-    // BF16 and weight checks remain in from_visual_tensors. No text is loaded.
-    if config.model_type == "qwen3_5_moe" {
-        config.model_type = "qwen3_5_moe_vision".into();
-    }
     let limits = CacheLimits {
         max_entries: match mode.as_str() {
             "uncached" => 0,

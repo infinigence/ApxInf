@@ -35,7 +35,10 @@ impl VisionConfig {
             || self.num_position_embeddings != VISION_POSITIONS
             || self.hidden_act != "gelu_pytorch_tanh"
             || self.dtype != "bfloat16"
-            || self.model_type != "qwen3_5_moe_vision"
+            || !matches!(
+                self.model_type.as_str(),
+                "qwen3_5_moe_vision" | "qwen3_5_moe"
+            )
             || !self.deepstack_visual_indexes.is_empty()
         {
             return Err(invalid("unsupported Qwen3.5 MoE vision configuration"));
@@ -116,5 +119,29 @@ mod tests {
         ] {
             assert!(image_patch_offsets(&grids).is_err());
         }
+    }
+
+    #[test]
+    fn accepts_both_checkpoint_vision_names_without_rewriting_config() {
+        // Original Qwen3.5 checkpoint vision metadata, including its legacy
+        // model_type. Deserialize and validate it without caller rewriting.
+        let raw35 = r#"{
+            "deepstack_visual_indexes": [], "depth": 27, "dtype": "bfloat16",
+            "hidden_act": "gelu_pytorch_tanh", "hidden_size": 1152,
+            "in_channels": 3, "initializer_range": 0.02, "intermediate_size": 4304,
+            "model_type": "qwen3_5_moe", "num_heads": 16,
+            "num_position_embeddings": 2304, "out_hidden_size": 2048,
+            "patch_size": 16, "spatial_merge_size": 2, "temporal_patch_size": 2
+        }"#;
+        let original35: VisionConfig = serde_json::from_str(raw35).unwrap();
+        assert_eq!(original35.model_type, "qwen3_5_moe");
+        for mut value in [original35, config()] {
+            assert!(value.validate().is_ok());
+            value.out_hidden_size = 5120;
+            assert!(value.validate().is_err());
+        }
+        let mut value = config();
+        value.model_type = "qwen3_5".into();
+        assert!(value.validate().is_err());
     }
 }

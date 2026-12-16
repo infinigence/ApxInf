@@ -10,6 +10,8 @@ the `model.visual.*` CPU tensor map and a shared CUDA context. It validates the
 27-block,1152-wide tower and2048-wide merger, then uploads visual weights once.
 This differs from Qwen27B's5120-wide features. Networks and payload validity stay
 family-local. Both families use `bounded_cache::BoundedLruCache` for policy.
+The public configuration validator accepts both checkpoint vision names,
+`qwen3_5_moe` and `qwen3_5_moe_vision`, with the same geometry and BF16 checks.
 
 Call `encode(pixels, grids)` with ordered canonical `[patches,1536]` BF16/F32
 inputs and1..16 still-image grids. On `[A,B] -> [A,B,C]`, cached A/B features are
@@ -28,6 +30,9 @@ stay uncached. Entry and byte pressure independently evict LRU values. Public
 outputs own separate storage: later calls, eviction, or user mutation cannot
 alter another result or poison cached features. Limits measure retained feature
 payload, not total process/device memory. Only one graph profile is retained.
+If allocation of an optional retained feature copy reports CUDA out-of-memory,
+admission is skipped and the already computed features remain usable. Other
+CUDA errors and allocation failures for required request outputs still propagate.
 
 The caller supplies checkpoint loading and preprocessing; this component does
 not add another runtime tokenizer/processor/Transformers dependency. Integration
@@ -65,8 +70,8 @@ A historical Transformers5.14.1/PyTorch2.13 CPU BF16 comparison, preserving FP32
 RoPE buffers, **fails** the frozen relativeL2<=2% / cosine>=.999 gate on the
 12-patch case: relativeL2=2.8481%, cosine=.999614. Exact Final parity shows this
 same discrepancy exists in the source implementation. That historical tensor check remains failed; it is not overwritten or treated
-as a model-quality pass. Larger external
-reference cases and application accuracy are not established. Diagnostic
+as a model-quality pass. The real-image GPU comparison below is also failed;
+application accuracy is not established. Diagnostic
 interventions and stage captures remain private evidence. No35B HTTP, end-to-end quality or performance gain is claimed. The measurements
 above are bound to the previous source; review repairs need their own GPU run.
 
@@ -89,7 +94,42 @@ The frozen input set has four BLINK Multi-view_Reasoning JPEGs (IDs1-1,1-2,
 10-1,100-1), a90-degree rotation of1-1 and a320x320 padded variant of100-1.
 Image hashes, processed input bytes and exact reference versions were frozen
 before GPU execution. Repaired source is bound by a new execution manifest;
-thresholds and fixtures stay unchanged. No result is available for that run yet.
+thresholds and fixtures stay unchanged.
+
+The retained `a3b66c5b` outputs fail the frozen elementwise GPU gate in all
+six cases, although cosine exceeds0.99 throughout:
+
+| Frozen case | Elements outside tolerance | Maximum absolute error |
+| --- | ---: | ---: |
+| image-0 | 12,636 / 614,400 | 0.625 |
+| image-1 | 18,847 / 614,400 | 1.421875 |
+| image-2 | 9,960 / 614,400 | 0.2734375 |
+| image-3 | 14,098 / 614,400 | 0.5234375 |
+| image-4 | 6,955 / 614,400 | 0.4140625 |
+| image-5 | 3,697 / 204,800 | 0.1640625 |
+
+These results were independently recomputed from the retained raw outputs on
+2026-12-16. The pinned GPU reference reproduces image-0 bit for bit in its
+original environment (PyTorch2.14.0+cu132 / Transformers5.25.1). This is an
+encoder-feature failure, independent of whether the language model is integrated.
+Native parity, cache/Graph parity and component timing do not waive this gate.
+The follow-up keeps the weights, six canonical inputs and tolerances fixed.
+The2026-12-16 follow-up to `f97591a8` reruns all six images on Thor-1
+(SM110/CUDA13.0.48). All six outputs are bitwise equal to the retained outputs,
+so the table above also describes the follow-up result. Visual weight bytes
+are verified against SHA256
+`db60a3abc2c3db4caefc5d1c101635cce96cb10b861cb52f18d1cea59e3acacc`;
+the frozen protocol SHA256 is
+`81cc832ced0218db5670f078edf08e3944ce9f72e1c64e157c766164e25b98ef`.
+
+Stage comparison on image-0 finds learned position embeddings bitwise equal.
+The first mismatch is the patch projection: 293,787 of1,382,400 BF16 elements
+differ, with maximum absolute error0.03125. A private diagnostic that rounds
+the convolution projection to BF16 before adding bias reduces that stage to
+244 differing elements, but the final encoder still has9,776 elements outside
+the frozen tolerance. This identifies a rounding boundary, not a complete fix.
+The diagnostic and alternative numerical-policy combinations are not enabled
+in the maintained component; the complete numerical cause remains unresolved.
 
 The27B HTTP measurement is documented independently in
 [qwen38-encoder-cache.md](qwen38-encoder-cache.md); it showed2.96% on its recorded

@@ -37,6 +37,8 @@ pub(crate) struct ImageEncoder {
     session: Option<(vision::VisionScratch, ops::ExecutionSession)>,
     cache: BoundedLruCache<ImageKey, Tensor>,
     encoded_images: u64,
+    #[cfg(test)]
+    pub(super) simulate_cache_copy_oom: bool,
 }
 
 impl ImageEncoder {
@@ -46,6 +48,8 @@ impl ImageEncoder {
             session: None,
             cache: BoundedLruCache::new(DEFAULT_ENCODER_CACHE_LIMITS),
             encoded_images: 0,
+            #[cfg(test)]
+            simulate_cache_copy_oom: false,
         }
     }
 
@@ -241,11 +245,24 @@ impl ImageEncoder {
 
     fn admit(&mut self, ctx: &CudaContext, key: ImageKey, source: &Tensor) -> Result<()> {
         let bytes = source.shape().numel() * source.dtype().size_in_bytes();
-        self.cache.insert_with(key, bytes, || {
-            let owned = allocate(ctx, source.shape().dims()[0], VISION_OUT_HIDDEN)?;
+        #[cfg(test)]
+        let simulate_oom = self.simulate_cache_copy_oom;
+        self.cache.try_insert_with(key, bytes, || {
+            #[cfg(test)]
+            if simulate_oom {
+                return Ok(None);
+            }
+            let Some(buffer) =
+                CudaBuffer::try_alloc(bytes, ctx.device_id()).map_err(Error::Cuda)?
+            else {
+                return Ok(None);
+            };
+            let owned = buffer
+                .as_tensor(source.shape().clone(), DType::BF16)
+                .map_err(Error::Cuda)?;
             transfers::copy_cuda_to_cuda(ctx, source, &owned)?;
             ctx.synchronize().map_err(Error::Cuda)?;
-            Ok::<_, Error>(owned)
+            Ok::<_, Error>(Some(owned))
         })?;
         Ok(())
     }
@@ -464,6 +481,47 @@ mod tests {
         assert_eq!(encoder.info().encoded_images, before + 2);
         encoder.clear(&ctx)?;
         assert_eq!(encoder.info().cache.bytes, 0);
+        // An optional cache-copy OOM must not discard already computed features.
+        encoder.set_limits(&ctx, DEFAULT_ENCODER_CACHE_LIMITS)?;
+        encoder.simulate_cache_copy_oom = true;
+        assert_eq!(
+            bytes(&encoder.encode(&ctx, &ab, &grids[..2])?)?,
+            ab_features
+        );
+        assert_eq!(encoder.info().cache.entries, 0);
+        encoder.simulate_cache_copy_oom = false;
+        encoder.encode(&ctx, &make_pixels(&[0])?, &grids[..1])?;
+        encoder.simulate_cache_copy_oom = true;
+        let before = encoder.info().encoded_images;
+        assert_eq!(
+            bytes(&encoder.encode(&ctx, &ab, &grids[..2])?)?,
+            ab_features
+        );
+        assert_eq!(encoder.info().encoded_images, before + 1);
+        assert_eq!(encoder.info().cache.entries, 1);
+        encoder.simulate_cache_copy_oom = false;
+        // Invalid inputs cannot publish a profile, and a transposed grid with
+        // the same per-image patch counts reuses the prepared allocation.
+        encoder.set_limits(
+            &ctx,
+            CacheLimits {
+                max_entries: 0,
+                max_bytes: 0,
+            },
+        )?;
+        encoder.drop_profile_for_test();
+        let rejected = Tensor::from_bf16(vec![4, 1536], &vec![half::bf16::ZERO; 4 * 1536])?;
+        assert!(encoder.encode(&ctx, &rejected, &grids[..2]).is_err());
+        assert!(encoder.profile_identity_for_test().is_none());
+        encoder.encode(&ctx, &ab, &grids[..2])?;
+        let identity = encoder.profile_identity_for_test().unwrap();
+        let transposed = [[1, 16, 16], [1, 24, 16]];
+        let replay = bytes(&encoder.encode(&ctx, &ab, &transposed)?)?;
+        assert_eq!(encoder.profile_identity_for_test(), Some(identity));
+        assert!(encoder.encode(&ctx, &rejected, &transposed).is_err());
+        assert_eq!(encoder.profile_identity_for_test(), Some(identity));
+        encoder.drop_profile_for_test();
+        assert_eq!(bytes(&encoder.encode(&ctx, &ab, &transposed)?)?, replay);
         eprintln!("encoder cache device regression passed; retained bytes for ABC={cached_bytes}");
         Ok(())
     }

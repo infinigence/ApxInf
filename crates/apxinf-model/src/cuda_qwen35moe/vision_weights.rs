@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use apxinf_core::{DType, Error, Result, Tensor};
-use apxinf_cuda_new::{transfers, CudaContext};
+use apxinf_cuda_new::CudaContext;
 
 use super::vision_config::*;
 
@@ -46,7 +46,21 @@ fn get<'a>(tensors: &'a HashMap<String, Tensor>, name: &str) -> Result<&'a Tenso
 }
 
 fn upload(ctx: &CudaContext, tensor: &Tensor) -> Result<Tensor> {
-    transfers::to_cuda(tensor, ctx.device_id())
+    let bytes = tensor
+        .storage()
+        .as_cpu()
+        .ok_or(Error::Contract("Qwen35 visual weights must be CPU tensors"))?;
+    let bytes = bytes
+        .get(..tensor.size_in_bytes())
+        .ok_or(Error::Contract("Qwen35 visual weight storage is too small"))?;
+    let buffer =
+        apxinf_cuda_new::CudaBuffer::alloc(bytes.len(), ctx.device_id()).map_err(Error::Cuda)?;
+    buffer
+        .copy_from_host_on(bytes, ctx.stream())
+        .map_err(Error::Cuda)?;
+    buffer
+        .as_tensor(tensor.shape().clone(), tensor.dtype())
+        .map_err(Error::Cuda)
 }
 
 fn upload_named(

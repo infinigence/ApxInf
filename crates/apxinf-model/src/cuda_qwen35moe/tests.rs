@@ -261,6 +261,19 @@ fn real_visual_encoder_cache_graph_and_output_ownership() -> Result<()> {
             std::fs::write(directory.join(format!("{name}.json")),serde_json::to_vec(&serde_json::json!({"grids":grids,"input_shape":[rows,1536],"output_shape":[rows/4,2048]})).unwrap()).unwrap();
         }
     }
+    encoder.clear_cache()?;
+    encoder.set_cache_limits(DEFAULT_ENCODER_CACHE_LIMITS)?;
+    encoder.simulate_cache_copy_oom = true;
+    assert_eq!(read(&encoder.encode(&ab, &grids[..2])?)?, first_bytes);
+    assert_eq!(encoder.cache_info().cache.entries, 0);
+    encoder.simulate_cache_copy_oom = false;
+    encoder.encode(&pixels(&[0])?, &grids[..1])?;
+    encoder.simulate_cache_copy_oom = true;
+    let before = encoder.cache_info().encoded_images;
+    assert_eq!(read(&encoder.encode(&ab, &grids[..2])?)?, first_bytes);
+    assert_eq!(encoder.cache_info().encoded_images, before + 1);
+    assert_eq!(encoder.cache_info().cache.entries, 1);
+    encoder.simulate_cache_copy_oom = false;
     drop(encoder);
     assert_eq!(
         read(&retained)?,

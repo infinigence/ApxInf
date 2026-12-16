@@ -79,6 +79,17 @@ impl<K: PartialEq, V> BoundedLruCache<K, V> {
         bytes: usize,
         create: impl FnOnce() -> Result<V, E>,
     ) -> Result<Option<&V>, E> {
+        self.try_insert_with(key, bytes, || create().map(Some))
+    }
+
+    /// Like `insert_with`, but permits an optional cache copy to be skipped
+    /// when its allocator reports out-of-memory. Other errors still propagate.
+    pub fn try_insert_with<E>(
+        &mut self,
+        key: K,
+        bytes: usize,
+        create: impl FnOnce() -> Result<Option<V>, E>,
+    ) -> Result<Option<&V>, E> {
         if !self.enabled() || bytes == 0 || bytes > self.limits.max_bytes {
             return Ok(None);
         }
@@ -91,7 +102,9 @@ impl<K: PartialEq, V> BoundedLruCache<K, V> {
         {
             self.evict_oldest();
         }
-        let value = create()?;
+        let Some(value) = create()? else {
+            return Ok(None);
+        };
         self.entries.push_front(Entry { key, value, bytes });
         self.info.bytes += bytes;
         self.info.entries = self.entries.len();
@@ -149,6 +162,29 @@ mod tests {
         assert_eq!(c.get(&"B"), None);
         assert_eq!(c.get(&"A"), Some(&1));
         assert_eq!(c.get(&"C"), Some(&3));
+    }
+
+    #[test]
+    fn optional_copy_oom_skips_admission_but_other_errors_propagate() {
+        let mut cache = BoundedLruCache::new(CacheLimits {
+            max_entries: 1,
+            max_bytes: 8,
+        });
+        put(&mut cache, "old", 4, 1);
+        assert!(cache
+            .try_insert_with("oom", 4, || Ok::<_, &str>(None))
+            .unwrap()
+            .is_none());
+        assert_eq!((cache.info().entries, cache.info().bytes), (0, 0));
+        assert_eq!(
+            cache
+                .try_insert_with("device-error", 4, || Err("device error"))
+                .unwrap_err(),
+            "device error"
+        );
+        assert_eq!((cache.info().entries, cache.info().bytes), (0, 0));
+        put(&mut cache, "retry", 4, 2);
+        assert_eq!(cache.get(&"retry"), Some(&2));
     }
     #[test]
     fn entry_budget_and_partial_hits_are_independent_of_payload_type() {

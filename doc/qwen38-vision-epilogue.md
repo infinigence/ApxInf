@@ -52,6 +52,14 @@ canaries, read-only input/bias, and CUDA Graph capture/replay pass. Real-weight
 visual intermediate tensors and shape files match bitwise for small and large
 image pairs. All measured HTTP response text and token usage match.
 
+The2026-12-16 follow-up also tests the shared BF16 `GemmBiasGelu` entry on
+Thor-1 at widths512/1152/4096/4304/4608, plus4097 columns and an unaligned bias
+view for the scalar fallbacks. The maintained `vision_epilogue` test checks
+against an independent dyadic-input/F64-dot GELU reference (at most one BF16
+ULP), output canaries, unchanged inputs/weights/bias and Graph replay. It
+covers representative bindings used outside Qwen27B; it does not establish
+whole-model accuracy or performance for those callers.
+
 Paired Nsight Systems traces of the large pair, after two warmups, show 54
 visual postprocessors per request: their combined GPU duration falls from
 40.684 to 13.268 ms. The visual NVTX interval falls from 217.910 to 191.556 ms.

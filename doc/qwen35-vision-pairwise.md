@@ -58,8 +58,8 @@ before/after. Both hosts' frozen recipe union contains 72 files with digest
 `3bf505e13071cc2213be53ed32968047246f31e9067cd3c85ab4b0a38f47d412`.
 
 The visual geometry is the same for the two checkpoints, but all 333 visual
-tensors differ in content. The benchmark maps 3.5's legacy `qwen3_5_moe`
-vision metadata alias to `qwen3_5_moe_vision` in its caller-local config;
+tensors differ in content. The public constructor accepts 3.5's legacy
+`qwen3_5_moe` vision name as well as `qwen3_5_moe_vision`;
 constructor geometry, dtype and weight validation remain active. This does
 not add support for the 3.5 language checkpoint format.
 

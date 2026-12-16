@@ -53,6 +53,8 @@ pub struct Qwen35VisionEncoder {
     graph_replays: u64,
     // Streams/handles outlive graph executions, weights and cached buffers.
     ctx: Arc<CudaContext>,
+    #[cfg(test)]
+    pub(super) simulate_cache_copy_oom: bool,
 }
 
 impl Qwen35VisionEncoder {
@@ -75,6 +77,8 @@ impl Qwen35VisionEncoder {
             encoded_images: 0,
             prepared_profiles: 0,
             graph_replays: 0,
+            #[cfg(test)]
+            simulate_cache_copy_oom: false,
         })
     }
 
@@ -252,11 +256,24 @@ impl Qwen35VisionEncoder {
 
     fn admit(&mut self, ctx: &CudaContext, key: ImageKey, source: &Tensor) -> Result<()> {
         let bytes = source.shape().numel() * source.dtype().size_in_bytes();
-        self.cache.insert_with(key, bytes, || {
-            let owned = allocate(ctx, source.shape().dims()[0], VISION_OUT_HIDDEN)?;
+        #[cfg(test)]
+        let simulate_oom = self.simulate_cache_copy_oom;
+        self.cache.try_insert_with(key, bytes, || {
+            #[cfg(test)]
+            if simulate_oom {
+                return Ok(None);
+            }
+            let Some(buffer) =
+                CudaBuffer::try_alloc(bytes, ctx.device_id()).map_err(Error::Cuda)?
+            else {
+                return Ok(None);
+            };
+            let owned = buffer
+                .as_tensor(source.shape().clone(), DType::BF16)
+                .map_err(Error::Cuda)?;
             transfers::copy_cuda_to_cuda(ctx, source, &owned)?;
             ctx.synchronize().map_err(Error::Cuda)?;
-            Ok::<_, Error>(owned)
+            Ok::<_, Error>(Some(owned))
         })?;
         Ok(())
     }

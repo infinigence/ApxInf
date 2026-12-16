@@ -88,7 +88,7 @@ impl CudaBuffer {
     /// `Ok(None)` for callers that have a working fallback. The runtime records
     /// the failed `cudaMalloc` as the last error; it is cleared so a later
     /// launch check does not misattribute it. Other failures are returned.
-    pub(crate) fn try_alloc(num_bytes: usize, device: usize) -> Result<Option<Self>, String> {
+    pub fn try_alloc(num_bytes: usize, device: usize) -> Result<Option<Self>, String> {
         unsafe {
             ffi::check_cuda(ffi::cudaSetDevice(device as i32))?;
         }
