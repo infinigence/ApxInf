@@ -69,6 +69,29 @@ impl ExecutionKey {
             cache_dir: policy.cache_dir.clone(),
         }
     }
+
+    /// True when this key and `other` describe the same native execution and
+    /// can only differ in the pooled operand addresses (`a`, `residual`,
+    /// `output`). Used by relaxed-session eviction: the older entry is bound
+    /// to pooled addresses that will not recur, so it can never hit again.
+    fn same_execution_shape(&self, other: &Self) -> bool {
+        self.spec == other.spec
+            && self.device == other.device
+            && self.b == other.b
+            && self.b_version == other.b_version
+            && self.b_is_immutable == other.b_is_immutable
+            && self.bias == other.bias
+            && self.a_scales == other.a_scales
+            && self.b_scales == other.b_scales
+            && self.a_block_scales == other.a_block_scales
+            && self.b_block_scales == other.b_block_scales
+            && self.stream == other.stream
+            && self.alpha == other.alpha
+            && self.output_scale == other.output_scale
+            && self.workspace_limit == other.workspace_limit
+            && self.graph_safe == other.graph_safe
+            && self.deterministic == other.deterministic
+    }
 }
 
 /// Rust ownership boundary for one native execution bound to fixed addresses.
@@ -528,8 +551,22 @@ pub(crate) fn prepare(ctx: &CudaContext, normalized: Normalized) -> Result<Rc<Ex
     }
     let key = ExecutionKey::new(ctx, spec, bindings, &options);
     if let Some(execution) = crate::workspace::lookup_execution(&key) {
+        crate::ops::pipeline_stats::record_gemm_hit();
         crate::workspace::use_execution(&execution)?;
         return Ok(execution);
+    }
+    crate::ops::pipeline_stats::record_gemm_miss();
+    // Relaxed sessions: the pooled operand addresses in this key will not
+    // recur on later traversals, so any cached entry with the same execution
+    // shape is permanently stale — it can never hit again while it pins a
+    // native workspace. Evict it now instead of letting one accumulate per
+    // traversal.
+    if crate::workspace::is_relaxed_session_active() {
+        let _ = crate::workspace::with_execution_cache::<ExecutionKey, Execution, ()>(|map| {
+            let retained = map.len();
+            map.retain(|k, _| !(k.same_execution_shape(&key) && *k != key));
+            crate::ops::pipeline_stats::record_gemm_evicted((retained - map.len()) as u64);
+        });
     }
     if !crate::workspace::may_prepare_native_resources() {
         return Err(invalid(

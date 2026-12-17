@@ -79,6 +79,20 @@ impl KvCacheDecodeMeta {
             .write_u32s(&[valid_key_tokens, query_start])
             .map_err(apxinf_core::Error::Cuda)
     }
+
+    /// Device address of the mapped `[valid_key_tokens, query_start]` words.
+    pub fn graph_words(&self) -> u64 {
+        self.storage.address().ptr() as usize as u64
+    }
+
+    /// Refresh the metadata ahead of a captured replay.
+    ///
+    /// The mapped words are read by the kernel in place, so this is exactly
+    /// [`Self::update`]; the graph path uses this name to state that no copy
+    /// is staged.
+    pub fn write_staging_graph(&self, valid_key_tokens: usize, query_start: usize) -> Result<()> {
+        self.update(valid_key_tokens, query_start)
+    }
 }
 
 /// Contiguous KV-cache attention.
@@ -100,6 +114,10 @@ pub struct KvCacheAttentionArgs<'a> {
     pub decode_meta: Option<KvCacheDecodeMeta>,
     pub valid_key_tokens: usize,
     pub query_start: usize,
+    /// Graph replay reads the dynamic words from the mapped metadata; the
+    /// native path reads them from the same place, so this only documents the
+    /// caller's intent and never branches normalize.
+    pub graph_meta: bool,
     pub mask: AttentionMask,
     pub scale: f32,
     pub numerics: AttentionNumerics,
@@ -125,6 +143,7 @@ impl<'a> KvCacheAttentionArgs<'a> {
             decode_meta: None,
             valid_key_tokens,
             query_start: valid_key_tokens.saturating_sub(query_tokens),
+            graph_meta: false,
             mask: AttentionMask::Causal,
             scale: 1.0 / (head_dim as f32).sqrt(),
             numerics: AttentionNumerics::Flexible,

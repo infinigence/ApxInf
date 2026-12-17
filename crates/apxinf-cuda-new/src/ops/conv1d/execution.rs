@@ -42,51 +42,75 @@ pub(super) fn execute(ctx: &CudaContext, normalized: Normalized) -> Result<()> {
         output: normalized.bindings.output as usize,
         stream: normalized.bindings.stream as usize,
     };
-    let execution =
-        if let Some(execution) = crate::workspace::lookup_execution::<_, Execution>(&key) {
-            // The preparation traversal moved these bindings into the cached
-            // execution, so their arena leases stay alive until the session
-            // ends. A capture-time cache hit creates fresh leases for the same
-            // addresses; release them at the same boundary or every later
-            // arena allocation diverges from the prepared address sequence.
-            if crate::workspace::is_capturing() {
-                for buffer in &normalized.storage {
-                    crate::workspace::retain_buffer(buffer);
-                }
+    let execution = if let Some(execution) =
+        crate::workspace::lookup_execution::<_, Execution>(&key)
+    {
+        // The preparation traversal moved these bindings into the cached
+        // execution, so their arena leases stay alive until the session
+        // ends. A capture-time cache hit creates fresh leases for the same
+        // addresses; release them at the same boundary or every later
+        // arena allocation diverges from the prepared address sequence.
+        if crate::workspace::is_capturing() {
+            for buffer in &normalized.storage {
+                crate::workspace::retain_buffer(buffer);
             }
-            execution
-        } else {
-            if !crate::workspace::may_prepare_native_resources() {
-                return Err(Error::Other(
-                    "Conv1d execution cache miss; prepare the same bindings first".into(),
-                ));
-            }
-            let mut raw = std::ptr::null_mut();
-            unsafe {
-                status::check(abi::apxinf_conv1d_prepare(
-                    ctx.runtime(),
-                    &normalized.spec,
-                    &normalized.bindings,
-                    WORKSPACE_LIMIT,
-                    u32::from(
-                        normalized.accumulation == super::contracts::Conv1dAccumulation::OrderedF32,
-                    ),
-                    &mut raw,
-                ))?;
-            }
-            if raw.is_null() {
-                return Err(Error::Other(
-                    "Conv1d prepare returned null execution".into(),
-                ));
-            }
-            let execution = Rc::new(Execution {
-                raw,
-                stream: ctx.shared_stream(),
-                _storage: normalized.storage,
+        }
+        execution
+    } else {
+        // Relaxed sessions: an entry matching on every non-address field
+        // but bound to different pooled addresses can never hit again,
+        // so drop it before preparing a fresh one.
+        if crate::workspace::is_relaxed_session_active() {
+            let _ = crate::workspace::with_execution_cache::<ExecutionKey, Execution, ()>(|map| {
+                map.retain(|k, _| {
+                    !(k.spec == key.spec
+                        && k.accumulation == key.accumulation
+                        && k.device == key.device
+                        && k.weight == key.weight
+                        && k.bias == key.bias
+                        && k.stream == key.stream
+                        && *k != key)
+                });
             });
-            crate::workspace::store_execution(key, execution.clone());
-            execution
+        }
+        if !crate::workspace::may_prepare_native_resources() {
+            return Err(Error::Other(
+                "Conv1d execution cache miss; prepare the same bindings first".into(),
+            ));
+        }
+        let mut raw = std::ptr::null_mut();
+        unsafe {
+            status::check(abi::apxinf_conv1d_prepare(
+                ctx.runtime(),
+                &normalized.spec,
+                &normalized.bindings,
+                WORKSPACE_LIMIT,
+                u32::from(
+                    normalized.accumulation == super::contracts::Conv1dAccumulation::OrderedF32,
+                ),
+                &mut raw,
+            ))?;
+        }
+        if raw.is_null() {
+            return Err(Error::Other(
+                "Conv1d prepare returned null execution".into(),
+            ));
+        }
+        // Relaxed sessions: do not retain operand storage on the cached
+        // execution (see gemm_execution.rs for the full rationale).
+        let storage = if crate::workspace::is_relaxed_session_active() {
+            Vec::new()
+        } else {
+            normalized.storage
         };
+        let execution = Rc::new(Execution {
+            raw,
+            stream: ctx.shared_stream(),
+            _storage: storage,
+        });
+        crate::workspace::store_execution(key, execution.clone());
+        execution
+    };
     crate::workspace::use_execution(&execution)?;
     crate::workspace::validate_capture_target(ctx.device_id(), execution.stream.handle() as usize)?;
     execution.stream.set_current_device().map_err(Error::Cuda)?;

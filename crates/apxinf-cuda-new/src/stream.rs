@@ -131,6 +131,24 @@ impl CudaEvent {
     pub fn device(&self) -> usize {
         self.device
     }
+
+    /// Record this event on `stream` so a later `synchronize` observes every
+    /// operation queued before it, without a device-wide sync.
+    pub fn record(&self, stream: &CudaStream) -> Result<(), String> {
+        if stream.device() != self.device {
+            return Err("event and stream device mismatch".into());
+        }
+        stream.set_current_device()?;
+        unsafe { ffi::check_cuda(ffi::cudaEventRecord(self.handle, stream.handle())) }
+    }
+
+    /// Block until this event has been recorded and its queued work completes.
+    pub fn synchronize(&self) -> Result<(), String> {
+        unsafe {
+            ffi::check_cuda(ffi::cudaSetDevice(self.device as i32))?;
+            ffi::check_cuda(ffi::cudaEventSynchronize(self.handle))
+        }
+    }
 }
 
 impl Drop for CudaEvent {

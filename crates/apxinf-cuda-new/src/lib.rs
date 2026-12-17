@@ -13,6 +13,7 @@ pub mod runtime;
 pub mod sampling;
 pub mod stream;
 pub mod transfers;
+mod whisper_frontend;
 mod workspace;
 
 #[cfg(test)]
@@ -23,7 +24,16 @@ pub use buffer::{CudaBuffer, CudaDeviceAddress, HostMappedBuffer, PinnedRegion};
 pub use context::CudaContext;
 pub use cublas::{CublasHandle, CublasTranspose};
 pub use device_caps::{CudaArchFamily, CudaDeviceCaps};
-pub use graph::{capture, CapturedGraph};
+pub use graph::{capture, device_meta, CapturedGraph, WhileGraph};
+pub use whisper_frontend::{
+    to_device_f32, whisper_add, whisper_add_layer_norm, whisper_argmax,
+    whisper_cross_attn_decode, whisper_cross_attn_decode_supported, whisper_cross_attn_reorder,
+    whisper_argmax_advance, whisper_decode_advance, whisper_embed_add,
+    whisper_embed_add_layer_norm, whisper_frames, whisper_gather, whisper_gather_into, whisper_gemv,
+    whisper_gemv_supported, whisper_graph_audit, whisper_log_mel, whisper_power, whisper_qkv_split,
+    whisper_qkv_split_into, whisper_qkv_split_scale_append_into, whisper_qkv_split_scale_into,
+    whisper_scale, whisper_while_graph_create,
+};
 pub use kv_cache::CudaKvCache;
 pub use ops::norm::norm;
 pub use ops::{

@@ -43,6 +43,9 @@ pub fn register_builtin_models() {
     registry::register("qwen3_5_text", load_qwen38);
 
     #[cfg(feature = "cuda")]
+    registry::register("whisper", crate::cuda_whisper::load::load);
+
+    #[cfg(feature = "cuda")]
     crate::walloss::register_builtin();
     #[cfg(feature = "cuda")]
     crate::pi0fast::register_builtin();
@@ -63,6 +66,8 @@ pub fn register_builtin_models() {
     crate::cuda_minimax_h3::register_builtin();
     #[cfg(feature = "cuda")]
     registry::register("gpt_sovits", crate::cuda_gpt_sovits::load::load);
+    #[cfg(feature = "cuda")]
+    registry::register("qwen3_asr", crate::cuda_qwen3_asr::load::load);
     #[cfg(feature = "cuda")]
     crate::cuda_xvla::register_builtin();
 }
