@@ -110,8 +110,28 @@ Review repairs now preserve main's logical-extent copy/canary, context-stream
 uploads, successful-only profile publication and per-image patch-count reuse.
 They admit valid CPU backing with spare capacity, and the HTTP tool rejects
 an enabled-but-too-small cache as an uncached baseline. The source has changed;
-prior GPU results are not relabelled as acceptance of the repaired head.
-Affected device/HTTP checks must be rerun under a free board lease.
+prior GPU results apply to the earlier revision.
+
+### Device-resident pixel data and HTTP regression (2026-12-17)
+
+On Thor-1, source `81b5df11` passed the real-weight encoder cache regression
+and ordinary, SSE and multi-turn HTTP comparisons with caching disabled and
+with two hits and one encoded image. Each pair produced identical response
+text, finish reason and token usage. The fixed 1024×768 images and greedy
+32-token requests were reused. Both arms used the same 161 frozen recipes
+(SHA256 `48ed6909342c6bf9ead27c4d47464085edf0cec04946f6bdaa521f45b181659f`).
+No recipe fallback appeared in the measured runs. The preset had two warmups
+and ten ordinary measurements per arm. The serve binary SHA256 is
+`a8d4bf9d7203e3705311d40ef856fa924ff02b50807598af7c7067674e6004c0`.
+
+| Metric (median) | Cache disabled | Two hits / one encoded image | Reduction |
+| --- | ---: | ---: | ---: |
+| Encoder phase | 231.649 ms | 81.016 ms | 65.03% |
+| Complete HTTP request | 3.223192 s | 3.073723 s | 4.64% |
+
+The HTTP figures compare cache modes on the same new binary. They include the
+digest lookup and GPU assembly for the measured request. Seeding the partial
+cache occurs before timing.
 
 ### Controlled partial-hit HTTP demo
 

@@ -158,6 +158,18 @@ reproduced the discrepancy in the pinned reference. The six-image result
 qualifies the tested GPU configuration and the frozen inputs. The 3,520-patch
 diagnostic, full-model quality and combined-head performance remain open.
 
+The device-side cache follow-up at `81b5df11` reproduced all six results on
+Thor-1 and passed an independent 3,520-patch real-image check bit for bit
+(1,802,240 BF16 feature elements, zero outside tolerance). This example uses
+the BLINK Multi-view_Reasoning image 1-1, fitted with RGB 127 padding to
+1280×704 and processed without further resizing. The canonical grid is
+`[1,44,80]`. The frozen processor and Transformers GPU reference used the
+same visual weights and original tolerances. The canonical BF16 pixel SHA256 is
+`81dbfd9b2dda3d195de12354bce067d76e97513697e6e0cc1800b80ae853541c`.
+The seven cases passed eager/Graph equality. The real-weight cache regression
+also passed CPU-to-CUDA key reuse, CUDA partial misses, input immutability
+and nonfinite input rejection with either cache setting.
+
 The27B HTTP measurement is documented independently in
 [qwen38-encoder-cache.md](qwen38-encoder-cache.md); it showed2.96% on its recorded
 source. Final's43.5% timing cannot be reused as a27B or35B result.
