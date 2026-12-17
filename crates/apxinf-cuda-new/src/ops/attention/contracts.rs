@@ -48,6 +48,7 @@ pub enum AttentionNumerics {
     #[default]
     Flexible = 0,
     Stable = 1,
+    UnfusedSoftmax = 2,
 }
 
 #[derive(Clone, Debug)]

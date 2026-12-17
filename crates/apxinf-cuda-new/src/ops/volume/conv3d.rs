@@ -56,6 +56,7 @@ struct Execution {
 /// prepare and capture.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ExecutionKey {
+    stable_implicit: bool,
     spec: abi::ConvSpec,
     device: usize,
     input: usize,
@@ -82,6 +83,19 @@ impl PreparedConv3d {
         ctx: &CudaContext,
         args: Conv3dArgs<'_>,
         selection: &Conv3dPolicy,
+    ) -> Result<Self> {
+        Self::with_numerics(ctx, args, selection, false)
+    }
+
+    pub fn stable_implicit(ctx: &CudaContext, args: Conv3dArgs<'_>) -> Result<Self> {
+        Self::with_numerics(ctx, args, &Conv3dPolicy::default(), true)
+    }
+
+    fn with_numerics(
+        ctx: &CudaContext,
+        args: Conv3dArgs<'_>,
+        selection: &Conv3dPolicy,
+        stable_implicit: bool,
     ) -> Result<Self> {
         let d = args.input.shape().dims();
         let w = args.weight.shape().dims();
@@ -179,10 +193,11 @@ impl PreparedConv3d {
             version: 1,
             online_tune: selection.online_tune as u32,
             allow_fallback: selection.allow_fallback as u32,
-            reserved: 0,
+            reserved: stable_implicit as u32,
             cache_dir: cache_dir.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
         };
         let key = ExecutionKey {
+            stable_implicit,
             spec,
             device: ctx.device_id(),
             input: input.ptr() as usize,
@@ -222,7 +237,10 @@ impl PreparedConv3d {
             // leases: a pooled output must be reusable after its producer is
             // dead, and pinning the lease would make prepare/capture bindings
             // asymmetric. Matches GEMM's `retained_for_execution`.
-            _storage: storage.iter().map(CudaBuffer::retained_for_execution).collect(),
+            _storage: storage
+                .iter()
+                .map(CudaBuffer::retained_for_execution)
+                .collect(),
             stream: ctx.shared_stream(),
         });
         crate::workspace::store_execution(key, Rc::clone(&execution));

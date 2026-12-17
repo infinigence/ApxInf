@@ -29,6 +29,7 @@ from .pi0fast import Pi0FastPolicy
 from .qwen_drive import QwenDrivePolicy
 from .smolvla import SmolVlaPolicy
 from .walloss import WallossPolicy
+from .rldx import RldxPolicy
 from .xvla import XvlaPolicy
 
 __all__ = [
@@ -41,5 +42,6 @@ __all__ = [
     "QwenDrivePolicy",
     "SmolVlaPolicy",
     "WallossPolicy",
+    "RldxPolicy",
     "XvlaPolicy",
 ]

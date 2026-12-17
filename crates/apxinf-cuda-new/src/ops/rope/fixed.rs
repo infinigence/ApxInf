@@ -663,11 +663,15 @@ pub fn apply_pair_table(
     }
     let (batch, time, heads, head_dim) = (dims[0], dims[1], dims[2], dims[3]);
     if batch == 0 || time == 0 || heads == 0 || head_dim == 0 || head_dim % 2 != 0 {
-        return Err(Error::Other("interleaved-table RoPE geometry is invalid".into()));
+        return Err(Error::Other(
+            "interleaved-table RoPE geometry is invalid".into(),
+        ));
     }
     let dtype = input.dtype();
     if !matches!(dtype, DType::F32 | DType::F16 | DType::BF16) {
-        return Err(Error::Other("interleaved-table RoPE does not support this dtype".into()));
+        return Err(Error::Other(
+            "interleaved-table RoPE does not support this dtype".into(),
+        ));
     }
     let elements = batch
         .checked_mul(time)
@@ -706,4 +710,79 @@ pub fn apply_pair_table(
         )
     };
     check_cuda(status)
+}
+
+#[doc = "Applies half-split RoPE to contiguous [batch,time,heads,dim] F32/BF16 input, writing BF16. Tables are F32 [time,dim]; entry 2*pair supplies each pair's coefficient. With round_products, each product rounds to BF16 before the F32 addition. Output storage must be disjoint from all inputs."]
+pub fn apply_half_split_table(
+    ctx: &CudaContext,
+    input: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    output: &Tensor,
+    round_products: bool,
+) -> Result<()> {
+    use super::contracts::{invalid, tensor_storage};
+    use crate::ffi::abi::rope as abi;
+
+    let dims = input.shape().dims();
+    if dims.len() != 4 || dims.contains(&0) || dims[3] % 2 != 0 {
+        return Err(invalid(
+            "half-split table RoPE requires nonempty [batch,time,heads,even_dim]",
+        ));
+    }
+    let elements = dims
+        .iter()
+        .try_fold(1usize, |size, &dim| size.checked_mul(dim))
+        .ok_or_else(|| invalid("half-split table RoPE size overflow"))?;
+    if elements > i64::MAX as usize
+        || output.shape().dims() != dims
+        || output.dtype() != DType::BF16
+        || !matches!(input.dtype(), DType::F32 | DType::BF16)
+        || cos.shape().dims() != [dims[1], dims[3]]
+        || sin.shape().dims() != [dims[1], dims[3]]
+    {
+        return Err(invalid("half-split table RoPE shape/dtype mismatch"));
+    }
+    let storage = vec![
+        tensor_storage(ctx, input, input.dtype(), elements)?,
+        tensor_storage(ctx, cos, DType::F32, dims[1] * dims[3])?,
+        tensor_storage(ctx, sin, DType::F32, dims[1] * dims[3])?,
+        tensor_storage(ctx, output, DType::BF16, elements)?,
+    ];
+    let output_start = storage[3].ptr() as usize;
+    let output_end = output_start
+        .checked_add(elements * 2)
+        .ok_or_else(|| invalid("half-split table RoPE address overflow"))?;
+    if storage[..3].iter().any(|buffer| {
+        let start = buffer.ptr() as usize;
+        start < output_end && output_start < start.saturating_add(buffer.len())
+    }) {
+        return Err(invalid(
+            "half-split table RoPE output must not alias inputs",
+        ));
+    }
+    crate::workspace::validate_capture_target(ctx.device_id(), ctx.stream().handle() as usize)?;
+    let retained = std::rc::Rc::new(
+        storage
+            .iter()
+            .map(crate::CudaBuffer::retained_for_execution)
+            .collect::<Vec<_>>(),
+    );
+    crate::workspace::retain_resource(&retained);
+    let status = unsafe {
+        abi::apxinf_rope_apply_half_split_table_bf16(
+            storage[0].ptr(),
+            storage[1].ptr(),
+            storage[2].ptr(),
+            storage[3].ptr(),
+            (dims[0] * dims[1]) as i64,
+            dims[1] as i64,
+            dims[2] as i64,
+            dims[3] as i64,
+            if input.dtype() == DType::F32 { 0 } else { 2 },
+            u32::from(round_products),
+            ctx.stream().handle(),
+        )
+    };
+    crate::ops::validation::check_cuda(status)
 }

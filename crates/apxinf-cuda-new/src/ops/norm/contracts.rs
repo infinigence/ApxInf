@@ -112,9 +112,11 @@ pub enum NormNumerics {
     /// the planning kernels. This is a numerical contract, not a provider
     /// request.
     StablePlanning,
-    /// Round LayerNorm, (1 + scale), their product, and shifted result to BF16;
+    /// Plain RMSNorm rounds the normalized value before its learned weight.
+    /// Grouped LayerNorm rounds LayerNorm, (1 + scale), their product, and shifted result to BF16;
     /// for a grouped gated residual, round the product before residual addition.
     StagedBf16,
+    StableLayer,
 }
 
 impl NormNumerics {
@@ -124,6 +126,7 @@ impl NormNumerics {
             Self::StableDecode => 1,
             Self::StablePlanning => 2,
             Self::StagedBf16 => 3,
+            Self::StableLayer => 4,
         }
     }
 }
@@ -394,6 +397,26 @@ pub(crate) fn normalize(ctx: &CudaContext, args: RawArgs<'_>) -> Result<Normaliz
     let cols_abi = i32::try_from(cols)
         .map_err(|_| invalid("Norm column count exceeds the CUDA kernel range"))?;
     let dtype = args.input.dtype();
+    let stable_layer = args.numerics == NormNumerics::StableLayer;
+    if stable_layer
+        && !(operation == Operation::Norm && statistic == Statistic::Layer
+            && affine == AffineKind::Weight && gate == GateKind::None
+            && matches!(dtype, DType::F32 | DType::BF16)
+            && !args.weight_offset && args.quantization == Quantization::None
+            && args.bias.is_none() && cols % 4 == 0)
+    {
+        return Err(invalid("stable LayerNorm requires plain F32/BF16 affine normalization and width divisible by four"));
+    }
+    let staged_rms = operation == Operation::Norm
+        && statistic == Statistic::Rms
+        && affine == AffineKind::Weight
+        && gate == GateKind::None
+        && dtype == DType::BF16
+        && !args.weight_offset
+        && args.quantization == Quantization::None
+        && args.bias.is_none()
+        && args.norm_bias.is_none()
+        && args.numerics == NormNumerics::StagedBf16;
     let (style_group_rows, style_parts, style_elements) = if args.grouped_style {
         let grouped_norm = operation == Operation::Norm
             && statistic == Statistic::Layer
@@ -452,11 +475,11 @@ pub(crate) fn normalize(ctx: &CudaContext, args: RawArgs<'_>) -> Result<Normaliz
         (rows / dims[0], dims[1], elements)
     } else {
         if args.shift_first
-            || args.numerics == NormNumerics::StagedBf16
+            || (args.numerics == NormNumerics::StagedBf16 && !staged_rms)
             || (statistic == Statistic::Layer && gate == GateKind::Style)
         {
             return Err(invalid(
-                "staged BF16 numerics requires grouped adaptive style",
+                "staged BF16 numerics requires grouped adaptive style or plain weighted RMSNorm",
             ));
         }
         (
@@ -489,7 +512,15 @@ pub(crate) fn normalize(ctx: &CudaContext, args: RawArgs<'_>) -> Result<Normaliz
             "StablePlanning numerics currently requires weight-offset affine",
         ));
     }
+    let f32_plain = operation == Operation::Norm
+        && matches!(statistic, Statistic::Layer | Statistic::Rms)
+        && affine == AffineKind::Weight
+        && gate == GateKind::None
+        && !args.weight_offset
+        && args.quantization == Quantization::None
+        && (args.numerics == NormNumerics::Flexible || stable_layer);
     if dtype == DType::F32
+        && !f32_plain
         && !(operation == Operation::Norm
             && statistic == Statistic::Rms
             && affine == AffineKind::Weight
@@ -499,7 +530,7 @@ pub(crate) fn normalize(ctx: &CudaContext, args: RawArgs<'_>) -> Result<Normaliz
             && args.numerics == NormNumerics::StableDecode)
     {
         return Err(invalid(
-            "F32 Norm is supported only for stable decode RMSNorm",
+            "F32 Norm requires stable decode RMSNorm or plain flexible RMS/LayerNorm",
         ));
     }
     if args.numerics == NormNumerics::StableDecode
@@ -940,6 +971,20 @@ pub(crate) fn normalize(ctx: &CudaContext, args: RawArgs<'_>) -> Result<Normaliz
                     return Err(invalid("channel outputs cannot overlap weight or bias"));
                 }
             }
+        }
+    }
+    if (dtype == DType::F32 && f32_plain) || staged_rms || stable_layer {
+        let element_bytes = dtype.size_in_bytes();
+        let bytes = count.checked_mul(element_bytes).ok_or_else(|| invalid("plain Norm size overflow"))?;
+        let output_start = normalized as usize;
+        let overlaps = |pointer: usize, length: usize| {
+            output_start < pointer.saturating_add(length) && pointer < output_start.saturating_add(bytes)
+        };
+        if (normalized != input_pointer.cast_mut() && overlaps(input_pointer as usize, bytes))
+            || overlaps(weight as usize, cols * element_bytes)
+            || overlaps(norm_bias as usize, cols * element_bytes)
+        {
+            return Err(invalid("plain Norm rejects partial activation or affine/output overlap"));
         }
     }
     let dtype_value = dtype_code(dtype)?;

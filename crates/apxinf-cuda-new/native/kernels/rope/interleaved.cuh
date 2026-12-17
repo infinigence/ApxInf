@@ -88,3 +88,48 @@ template cudaError_t launch_rope_apply_interleaved<__half>(
 template cudaError_t launch_rope_apply_interleaved<__nv_bfloat16>(
     const void*, const void*, const void*, void*, int64_t, int64_t, int64_t,
     int64_t, cudaStream_t);
+
+template <class Input>
+__global__ void rope_half_split_table_bf16_kernel(
+    const Input* input, const float* cos_values, const float* sin_values,
+    __nv_bfloat16* output, int64_t pairs, int64_t time, int64_t heads,
+    int64_t head_dim, bool round_products) {
+  const int64_t index = blockIdx.x * int64_t(blockDim.x) + threadIdx.x;
+  if (index >= pairs) return;
+  const int64_t pair = index % (head_dim / 2);
+  const int64_t row = index / (head_dim / 2);
+  const int64_t position = (row / heads) % time;
+  const int64_t first = row * head_dim + pair;
+  const int64_t second = first + head_dim / 2;
+  const float cosine = cos_values[position * head_dim + pair * 2];
+  const float sine = sin_values[position * head_dim + pair * 2];
+  const float left = rope_to_float(input[first]);
+  const float right = rope_to_float(input[second]);
+  float left_cos = __fmul_rn(left, cosine);
+  float right_sin = __fmul_rn(right, sine);
+  float right_cos = __fmul_rn(right, cosine);
+  float left_sin = __fmul_rn(left, sine);
+  if (round_products) {
+    left_cos = __bfloat162float(__float2bfloat16_rn(left_cos));
+    right_sin = __bfloat162float(__float2bfloat16_rn(right_sin));
+    right_cos = __bfloat162float(__float2bfloat16_rn(right_cos));
+    left_sin = __bfloat162float(__float2bfloat16_rn(left_sin));
+  }
+  output[first] = __float2bfloat16_rn(__fsub_rn(left_cos, right_sin));
+  output[second] = __float2bfloat16_rn(__fadd_rn(right_cos, left_sin));
+}
+
+template <class Input>
+cudaError_t launch_rope_half_split_table_bf16(
+    const void* input, const void* cos_values, const void* sin_values,
+    void* output, int64_t rows, int64_t time, int64_t heads,
+    int64_t head_dim, bool round_products, cudaStream_t stream) {
+  const int64_t pairs = rows * heads * (head_dim / 2);
+  const int64_t blocks = (pairs + 255) / 256;
+  if (blocks <= 0 || blocks > INT_MAX) return cudaErrorInvalidValue;
+  rope_half_split_table_bf16_kernel<Input><<<int(blocks), 256, 0, stream>>>(
+      static_cast<const Input*>(input), static_cast<const float*>(cos_values),
+      static_cast<const float*>(sin_values), static_cast<__nv_bfloat16*>(output),
+      pairs, time, heads, head_dim, round_products);
+  return cudaGetLastError();
+}

@@ -38,7 +38,7 @@ TuningKeys tuning_keys(const Spec& spec,
   // identity and the suffix captures the normalized operation and policy.
   // There is no compatible fallback key; a miss runs the full autotuner.
   const bool stable =
-      spec.numerics == APXINF_ATTENTION_NUMERICS_STABLE;
+      spec.numerics != APXINF_ATTENTION_NUMERICS_FLEXIBLE;
   std::ostringstream key;
   key << (stable ? "attention-recipe-v8|ns|" : "attention-recipe-v7|ns|")
       << APXINF_ATTENTION_BUILD_ID << '|'
