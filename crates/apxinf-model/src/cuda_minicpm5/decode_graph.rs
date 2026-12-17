@@ -19,6 +19,11 @@ use apxinf_cuda_new::{
 /// zeros, so row 0 is unchanged and weight traffic is identical.
 const AMPERE_GEMM_ROWS: usize = 8;
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_PUBLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 // ── Config + weight view types (model-level, not backend) ───────────────
 
 /// Model dimensions needed to build a decode workspace/graph.
@@ -284,12 +289,12 @@ fn write_u32_mapped(buf: &HostMappedBuffer, val: u32) {
         .expect("decode control buffer is allocated as one u32");
 }
 
-/// Borrow the fixed decode workspace's logits as a device tensor. The next
-/// decode overwrites the same allocation, so callers must sample it before
-/// advancing the model.
-fn device_logits(ws: &DecodeWorkspace, vocab: usize) -> Result<Tensor> {
+/// Copy workspace logits into a fresh tensor. The decode workspace is reused
+/// on the next call; `LlmTrait::forward` still returns an independently held
+/// result.
+fn device_logits(ctx: &CudaContext, ws: &DecodeWorkspace, vocab: usize) -> Result<Tensor> {
     ws.logits
-        .as_tensor(Shape::new(vec![1, vocab]), ws.dtype())
+        .to_owned_tensor(Shape::new(vec![1, vocab]), ws.dtype(), ctx.stream())
         .map_err(Error::Cuda)
 }
 
@@ -819,6 +824,10 @@ impl DecodeGraph {
     }
 
     fn publish_controls(&mut self, backend: &CudaBackend) -> Result<()> {
+        #[cfg(test)]
+        if FAIL_PUBLISH.with(|f| f.replace(false)) {
+            return Err(Error::Cuda("injected publish failure".into()));
+        }
         let ctx = backend.context();
         if self.param_consumed.is_none() {
             self.param_consumed =
@@ -827,6 +836,31 @@ impl DecodeGraph {
         ctx.stream()
             .record(self.param_consumed.as_ref().unwrap())
             .map_err(Error::Cuda)
+    }
+
+    /// After a launch that may have queued readers of mapped token/pos, record
+    /// the consume event. On any error, wait so a retry cannot overwrite
+    /// in-flight parameters.
+    fn settle_launch(&mut self, backend: &CudaBackend, launched: Result<()>) -> Result<()> {
+        match launched {
+            Ok(()) => match self.publish_controls(backend) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    let _ = backend.synchronize();
+                    Err(error)
+                }
+            },
+            Err(error) => {
+                if self.publish_controls(backend).is_ok() {
+                    if let Some(event) = &self.param_consumed {
+                        let _ = event.synchronize();
+                    }
+                } else {
+                    let _ = backend.synchronize();
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Run one eager decode forward: the first one prepares (and tunes) the
@@ -944,10 +978,10 @@ impl DecodeGraph {
 
         if !have {
             self.bind_controls(token, pos)?;
-            self.forward_eager(ctx, weights, kv, bucket_kv_len)?;
+            let eager = self.forward_eager(ctx, weights, kv, bucket_kv_len);
+            self.settle_launch(backend, eager)?;
             backend.synchronize()?;
-            self.publish_controls(backend)?;
-            let logits = device_logits(&self.workspace, vocab)?;
+            let logits = device_logits(ctx, &self.workspace, vocab)?;
 
             let graph = self.capture(backend, weights, kv, bucket_kv_len)?;
             self.buckets.push(BucketGraph {
@@ -962,29 +996,66 @@ impl DecodeGraph {
         // Lets nsys see every per-token kernel (graph-replayed ops are
         // undercounted in the CUPTI activity trace). Profiling-only — do not
         // use in production (loses the launch-overhead amortization).
-        if std::env::var("APXINF_NO_GRAPH")
+        let launched = if std::env::var("APXINF_NO_GRAPH")
             .map(|v| !v.is_empty())
             .unwrap_or(false)
         {
-            self.forward_eager(ctx, weights, kv, bucket_kv_len)?;
-            self.publish_controls(backend)?;
-            return device_logits(&self.workspace, vocab);
-        }
-        {
-            let graph = &self
-                .buckets
+            self.forward_eager(ctx, weights, kv, bucket_kv_len)
+        } else {
+            self.buckets
                 .iter()
                 .find(|bucket| bucket.bucket_kv_len == bucket_kv_len)
                 .unwrap()
-                .graph;
-            graph.replay()?;
-        }
-        self.publish_controls(backend)?;
+                .graph
+                .replay()
+        };
+        self.settle_launch(backend, launched)?;
         // Sampling is enqueued on this same CUDA stream. Its tiny D2H result
         // is the only synchronization needed in the steady-state loop. Mapped
         // token/position slots still wait on `param_consumed` before reuse, so
         // a continuous forward without sampling cannot overwrite in-flight
-        // parameters.
-        device_logits(&self.workspace, vocab)
+        // parameters. Logits are copied out so a kept Tensor survives the
+        // next decode.
+        device_logits(ctx, &self.workspace, vocab)
+    }
+}
+
+#[cfg(test)]
+mod control_tests {
+    use super::{DecodeGraph, DecodeGraphConfig, FAIL_PUBLISH};
+    use crate::accelerator::{create_backend, downcast_cuda_new};
+    use apxinf_core::{Device, DType, Error};
+
+    fn tiny_graph() -> (std::sync::Arc<dyn apxinf_core::Backend>, DecodeGraph) {
+        let backend = create_backend(Device::Cuda(0)).unwrap();
+        let cb = downcast_cuda_new(&*backend).expect("cuda-new");
+        let cfg = DecodeGraphConfig::llama_like(
+            1, 2, 1, 8, 16, 32, 8, 64, 10_000.0, 1e-5, DType::BF16,
+        );
+        let graph = DecodeGraph::new(cb, cfg).unwrap();
+        (backend, graph)
+    }
+
+    #[test]
+    fn launch_error_waits_before_mapped_reuse() {
+        let (backend, mut graph) = tiny_graph();
+        let cb = downcast_cuda_new(&*backend).unwrap();
+        graph.bind_controls(1, 0).unwrap();
+        let error = graph
+            .settle_launch(cb, Err(Error::Other("injected launch failure".into())))
+            .unwrap_err();
+        assert!(error.to_string().contains("injected launch failure"), "{error}");
+        graph.bind_controls(2, 1).unwrap();
+    }
+
+    #[test]
+    fn publish_failure_after_launch_still_synchronizes() {
+        let (backend, mut graph) = tiny_graph();
+        let cb = downcast_cuda_new(&*backend).unwrap();
+        graph.bind_controls(1, 0).unwrap();
+        FAIL_PUBLISH.with(|f| f.set(true));
+        let error = graph.settle_launch(cb, Ok(())).unwrap_err();
+        assert!(error.to_string().contains("injected publish failure"), "{error}");
+        graph.bind_controls(2, 1).unwrap();
     }
 }

@@ -776,6 +776,28 @@ impl DecodeGraph {
             .map_err(Error::Cuda)
     }
 
+    fn settle_launch(&mut self, backend: &CudaBackend, launched: Result<()>) -> Result<()> {
+        match launched {
+            Ok(()) => match self.publish_controls(backend) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    let _ = backend.synchronize();
+                    Err(error)
+                }
+            },
+            Err(error) => {
+                if self.publish_controls(backend).is_ok() {
+                    if let Some(event) = &self.param_consumed {
+                        let _ = event.synchronize();
+                    }
+                } else {
+                    let _ = backend.synchronize();
+                }
+                Err(error)
+            }
+        }
+    }
+
     fn bucket_for(&self, _pos: u32) -> usize {
         // Single bucket: the attention kernel loops to `valid_len` (read from
         // pos_ptr at replay time), so bucket_kv_len is just an upper bound.
@@ -857,16 +879,16 @@ impl DecodeGraph {
 
         if !have {
             self.bind_controls(token, pos)?;
-            decode_forward_capturable(
+            let eager = decode_forward_capturable(
                 ctx,
                 &self.workspace,
                 weights,
                 kv,
                 &self.config,
                 bucket_kv_len,
-            )?;
+            );
+            self.settle_launch(backend, eager)?;
             backend.synchronize()?;
-            self.publish_controls(backend)?;
             let logits = device_logits(&self.workspace, vocab)?;
 
             backend.begin_capture()?;
@@ -892,7 +914,7 @@ impl DecodeGraph {
         // Lets nsys see every per-token kernel (graph-replayed ops are
         // undercounted in the CUPTI activity trace). Profiling-only — do not
         // use in production (loses the launch-overhead amortization).
-        if std::env::var("APXINF_NO_GRAPH")
+        let launched = if std::env::var("APXINF_NO_GRAPH")
             .map(|v| !v.is_empty())
             .unwrap_or(false)
         {
@@ -903,20 +925,16 @@ impl DecodeGraph {
                 kv,
                 &self.config,
                 bucket_kv_len,
-            )?;
-            self.publish_controls(backend)?;
-            return device_logits(&self.workspace, vocab);
-        }
-        {
-            let graph = &self
-                .buckets
+            )
+        } else {
+            self.buckets
                 .iter()
                 .find(|bucket| bucket.bucket_kv_len == bucket_kv_len)
                 .unwrap()
-                .graph;
-            graph.replay()?;
-        }
-        self.publish_controls(backend)?;
+                .graph
+                .replay()
+        };
+        self.settle_launch(backend, launched)?;
         device_logits(&self.workspace, vocab)
     }
 }
