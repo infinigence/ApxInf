@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use apxinf_core::{DType, Device, Error, Result, Tensor};
 
 use crate::accelerator::create_backend_with_recipe_options;
+use crate::asr_trait::{AsrRequest, AsrTrait, AsrTranscription};
 use crate::builtin::register_builtin_models;
 use crate::decision::{
     CodeDecisionRuntime, DecisionInput, DecisionModel, DecisionOutput, DecisionSchema,
@@ -109,6 +110,7 @@ pub enum LoadedModel {
     Image(Box<dyn ImageRuntime>),
     Video(Box<dyn VideoRuntime>),
     Tts(Box<dyn TtsTrait>),
+    Asr(Box<dyn AsrTrait>),
 }
 
 impl LoadedModel {
@@ -127,6 +129,7 @@ impl LoadedModel {
             Self::Image(_) => Err(Error::Other("loaded model is image, not text".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not text".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not text".into())),
+            Self::Asr(_) => Err(Error::Other("loaded model is asr, not text".into())),
         }
     }
 
@@ -138,6 +141,7 @@ impl LoadedModel {
             Self::Image(_) => Err(Error::Other("loaded model is image, not VLA".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not VLA".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not VLA".into())),
+            Self::Asr(_) => Err(Error::Other("loaded model is asr, not VLA".into())),
         }
     }
 
@@ -149,6 +153,7 @@ impl LoadedModel {
             Self::Image(_) => Err(Error::Other("loaded model is image, not decision".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not decision".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not decision".into())),
+            Self::Asr(_) => Err(Error::Other("loaded model is asr, not decision".into())),
         }
     }
 
@@ -176,6 +181,7 @@ impl LoadedModel {
             Self::Image(_) => Err(Error::Other("loaded model is image, not decision".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not decision".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not decision".into())),
+            Self::Asr(_) => Err(Error::Other("loaded model is asr, not decision".into())),
         }
     }
 
@@ -187,6 +193,7 @@ impl LoadedModel {
             Self::Image(_) => Err(Error::Other("loaded model is image, not decision".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not decision".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not decision".into())),
+            Self::Asr(_) => Err(Error::Other("loaded model is asr, not decision".into())),
         }
     }
 
@@ -198,6 +205,7 @@ impl LoadedModel {
             Self::Image(_) => Err(Error::Other("loaded model is image, not decision".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not decision".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not decision".into())),
+            Self::Asr(_) => Err(Error::Other("loaded model is asr, not decision".into())),
         }
     }
 
@@ -213,6 +221,7 @@ impl LoadedModel {
             Self::Image(_) => Err(Error::Other("loaded model is image, not text".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not text".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not text".into())),
+            Self::Asr(_) => Err(Error::Other("loaded model is asr, not text".into())),
         }
     }
 
@@ -261,6 +270,9 @@ impl LoadedModel {
             Self::Tts(_) => Err(Error::Other(
                 "tts models do not use autoregressive generation defaults".into(),
             )),
+            Self::Asr(_) => Err(Error::Other(
+                "asr models do not use autoregressive generation defaults".into(),
+            )),
         }
     }
 
@@ -306,6 +318,7 @@ impl LoadedModel {
             Self::Image(_) => Err(Error::Other("loaded model is image, not text".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not text".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not text".into())),
+            Self::Asr(_) => Err(Error::Other("loaded model is asr, not text".into())),
         }
     }
 
@@ -317,6 +330,7 @@ impl LoadedModel {
             Self::Decision(_) => Err(Error::Other("loaded model is decision, not image".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not image".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not image".into())),
+            Self::Asr(_) => Err(Error::Other("loaded model is asr, not image".into())),
         }
     }
 
@@ -332,6 +346,7 @@ impl LoadedModel {
             Self::Decision(_) => Err(Error::Other("loaded model is decision, not video".into())),
             Self::Image(_) => Err(Error::Other("loaded model is image, not video".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not video".into())),
+            Self::Asr(_) => Err(Error::Other("loaded model is asr, not video".into())),
         }
     }
 
@@ -347,6 +362,7 @@ impl LoadedModel {
             Self::Decision(_) => Err(Error::Other("loaded model is decision, not tts".into())),
             Self::Image(_) => Err(Error::Other("loaded model is image, not tts".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not tts".into())),
+            Self::Asr(_) => Err(Error::Other("loaded model is asr, not tts".into())),
         }
     }
 
@@ -378,6 +394,22 @@ impl LoadedModel {
                 "loaded model does not support text generation".into(),
             )),
         }
+    }
+
+    pub fn asr(&self) -> Result<&dyn AsrTrait> {
+        match self {
+            Self::Asr(model) => Ok(&**model),
+            Self::Text { .. } => Err(Error::Other("loaded model is text, not asr".into())),
+            Self::Vla(_) => Err(Error::Other("loaded model is VLA, not asr".into())),
+            Self::Decision(_) => Err(Error::Other("loaded model is decision, not asr".into())),
+            Self::Image(_) => Err(Error::Other("loaded model is image, not asr".into())),
+            Self::Tts(_) => Err(Error::Other("loaded model is tts, not asr".into())),
+            Self::Video(_) => Err(Error::Other("loaded model is video, not asr".into())),
+        }
+    }
+
+    pub fn transcribe(&self, request: &AsrRequest<'_>) -> Result<AsrTranscription> {
+        self.asr()?.transcribe(request)
     }
 
     pub fn reset(&mut self) -> Result<()> {

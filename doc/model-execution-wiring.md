@@ -21,11 +21,19 @@ prepare static metadata, submit fixed control flow and receive results. CPU
 intermediate computation and D2H/H2D round trips remain private correctness
 scaffolds and must be replaced before port completion.
 
-For native Qwen3-TTS CustomVoice only, the requesting Metal maintainer accepted
+For native Qwen3-TTS CustomVoice, the requesting Metal maintainer accepted
 a one-Boolean EOS stopping boundary on 2026-10-19. Its exact scope and unchanged
 gates are defined in the [family decision](../crates/apxinf-model/src/metal_qwen3_tts/README.md#scoped-eos-control-boundary).
 This permits no codec-id/history readback, CPU tensor computation, arbitrary
 control exception or change to GPU/CUDA requirements for other families.
+
+For CUDA Qwen3-ASR, review accepted a scoped host-controlled EOS stopping
+boundary on 2026-12-15: single-card on-device ASR may check EOS per token on
+the host, a full-GPU generation loop is not a merge requirement, the text
+tokenizer may run on CPU after generation, and token readback only waits on
+the runner stream that produced argmax. Its exact traffic, scope and timing
+evidence are in the [Qwen3-ASR decision](qwen3-asr.md#execution-architecture--lifecycle).
+This leaves GPU/CUDA requirements for other families unchanged.
 
 A limited fixed-profile Clef GPU+ANE host-handoff exception is
 [proposed separately](coreml-ane.md#scoped-host-handoff-decision).
