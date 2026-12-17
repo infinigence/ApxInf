@@ -14,6 +14,10 @@ use super::backend::RuntimeBackend;
 pub(super) trait DeviceLinearWeights: Debug {
     type ReusableInput;
 
+    fn use_interleaved_rms() -> bool {
+        false
+    }
+
     fn forward(&self, input: &Tensor, backend: &RuntimeBackend) -> Result<Tensor>;
 
     fn bias(&self) -> Option<&Tensor>;
@@ -94,6 +98,12 @@ pub(super) trait DeviceLinearWeights: Debug {
         Err(Error::Other(
             "this GR00T precision does not accept reusable quantized input".into(),
         ))
+    }
+
+    /// Row-major `[K, N]` weight whose leading bytes the BF16 DiT window
+    /// prefetch warms in L2 ahead of this projection (None: not supported).
+    fn window_prefetch_weight(&self) -> Option<&Tensor> {
+        None
     }
 
     /// Return a private exact-shape FC2 projection + bias + residual fusion
