@@ -633,7 +633,7 @@ fn parse_device(spec: &str) -> Result<Device, String> {
     let (kind, index) = match normalized.split_once(':') {
         Some((kind, index)) => {
             let index = index.parse::<usize>().map_err(|_| {
-                format!("Invalid device index in '{spec}'; use cpu, cuda:N, hip:N, or metal:N")
+                format!("Invalid device index in '{spec}'; use cpu, cuda:N, dcu:N, or metal:N")
             })?;
             (kind, index)
         }
@@ -642,9 +642,10 @@ fn parse_device(spec: &str) -> Result<Device, String> {
     match kind {
         "cpu" if index == 0 => Ok(Device::Cpu),
         "cuda" | "gpu" => Ok(Device::Cuda(index)),
+        "dcu" => Ok(Device::Dcu(index)),
         "metal" | "mlx" => Ok(Device::Metal(index)),
         _ => Err(format!(
-            "Unknown device '{spec}'; use cpu, cuda:N, or metal:N (mlx:N is an alias)"
+            "Unknown device '{spec}'; use cpu, cuda:N, dcu:N, or metal:N (mlx:N is an alias)"
         )),
     }
 }
@@ -704,6 +705,8 @@ mod device_tests {
         assert_eq!(parse_device("cpu").unwrap(), Device::Cpu);
         assert_eq!(parse_device("gpu").unwrap(), Device::Cuda(0));
         assert_eq!(parse_device("cuda:2").unwrap(), Device::Cuda(2));
+        assert_eq!(parse_device("dcu:1").unwrap(), Device::Dcu(1));
+        assert!(parse_device("dcu:-1").is_err());
         assert_eq!(parse_device("metal").unwrap(), Device::Metal(0));
         assert_eq!(parse_device("MLX:1").unwrap(), Device::Metal(1));
     }
