@@ -81,7 +81,7 @@ fn transpose_2d(tensor: &Tensor) -> Result<Tensor> {
 }
 
 fn upload(ctx: &CudaContext, tensor: &Tensor) -> Result<Tensor> {
-    transfers::to_cuda(tensor, ctx.device_id())
+    transfers::to_cuda_on(ctx, tensor)
 }
 
 fn upload_named(

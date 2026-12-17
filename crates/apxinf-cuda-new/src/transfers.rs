@@ -19,6 +19,27 @@ pub fn to_cuda(tensor: &Tensor, device_id: usize) -> Result<Tensor> {
     Ok(buffer.into_tensor(tensor.shape().clone(), tensor.dtype()))
 }
 
+/// Transfer a CPU tensor on the context's consuming stream. The host storage
+/// may be released after return; only the logical tensor extent is copied.
+pub fn to_cuda_on(ctx: &crate::CudaContext, tensor: &Tensor) -> Result<Tensor> {
+    if tensor.device() != Device::Cpu {
+        return Err(Error::Other("tensor is already on GPU".into()));
+    }
+    let bytes = tensor.shape().dims().iter()
+        .try_fold(tensor.dtype().size_in_bytes(), |bytes, &dim| bytes.checked_mul(dim))
+        .ok_or(Error::Contract("CPU upload logical byte extent overflow"))?;
+    let source = tensor.storage().as_cpu()
+        .ok_or_else(|| Error::Other("expected CPU storage".into()))?;
+    if source.len() < bytes {
+        return Err(Error::Contract("CPU upload storage is smaller than its logical extent"));
+    }
+    let buffer = CudaBuffer::alloc(bytes.max(1), ctx.device_id()).map_err(Error::Cuda)?;
+    if bytes != 0 {
+        buffer.copy_from_host_on(&source[..bytes], ctx.stream()).map_err(Error::Cuda)?;
+    }
+    Ok(buffer.into_tensor(tensor.shape().clone(), tensor.dtype()))
+}
+
 /// Copy a CPU tensor into shape-identical, stable-address CUDA storage.
 pub fn copy_cpu_to_cuda(source: &Tensor, destination: &Tensor) -> Result<()> {
     if source.device() != Device::Cpu {

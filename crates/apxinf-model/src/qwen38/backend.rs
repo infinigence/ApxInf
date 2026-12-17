@@ -17,14 +17,14 @@ pub(crate) fn cpu_bytes(tensor: &Tensor) -> &[u8] {
 
 pub(crate) fn upload(ctx: &CudaContext, bytes: &[u8], dims: Vec<usize>, dtype: DType) -> Tensor {
     let buffer = CudaBuffer::alloc(bytes.len().max(1), ctx.device_id()).unwrap();
-    buffer.copy_from_host(bytes).unwrap();
+    buffer.copy_from_host_on(bytes, ctx.stream()).unwrap();
     buffer.as_tensor(Shape::new(dims), dtype).unwrap()
 }
 
 pub(crate) fn zeros(ctx: &CudaContext, dims: Vec<usize>, dtype: DType) -> Tensor {
     let bytes = dims.iter().product::<usize>() * dtype.size_in_bytes();
     let buffer = CudaBuffer::alloc(bytes.max(1), ctx.device_id()).unwrap();
-    buffer.copy_from_host(&vec![0u8; bytes.max(1)]).unwrap();
+    buffer.zero_async(ctx.stream()).unwrap();
     buffer.as_tensor(Shape::new(dims), dtype).unwrap()
 }
 
@@ -61,9 +61,36 @@ pub(crate) fn view(tensor: &Tensor, dims: Vec<usize>, dtype: DType) -> Tensor {
         .unwrap()
 }
 
-pub(crate) fn zero_tensor(tensor: &Tensor) {
-    // Device-side memset: reset_state clears ~427 MB (48 recurrent states +
-    // conv windows + KV caches), and a host staging copy of that size costs
-    // ~120 ms per generation on Thor.
-    CudaBuffer::from_tensor(tensor).unwrap().zero().unwrap();
+pub(crate) fn zero_tensor(ctx: &CudaContext, tensor: &Tensor) {
+    // CUDA's default-stream memset is asynchronous with respect to the host
+    // and is not ordered against this context's nonblocking compute stream.
+    CudaBuffer::from_tensor(tensor).unwrap().zero_async(ctx.stream()).unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires CUDA and the board lease"]
+    fn state_clear_is_captured_and_replays_after_dirty_uploads() {
+        let ctx = CudaContext::new(0).unwrap();
+        let tensor = zeros(&ctx, vec![64], DType::F32);
+        ctx.synchronize().unwrap();
+        // A default-stream clear would execute outside this graph (or reject
+        // capture); replay would then leave the subsequently dirtied state.
+        let graph = apxinf_cuda_new::capture(&ctx, || {
+            zero_tensor(&ctx, &tensor);
+            Ok(())
+        }).unwrap();
+        let buffer = CudaBuffer::from_tensor(&tensor).unwrap();
+        for byte in [0xA5u8, 0x3Fu8] {
+            buffer.copy_from_host_on(&[byte; 256], ctx.stream()).unwrap();
+            graph.replay().unwrap();
+            ctx.synchronize().unwrap();
+            let mut actual = [0xFF; 256];
+            buffer.copy_to_host(&mut actual).unwrap();
+            assert_eq!(actual, [0; 256]);
+        }
+    }
 }

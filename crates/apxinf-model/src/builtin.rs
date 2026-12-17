@@ -157,6 +157,16 @@ fn load_qwen38(
         Some(other) => return Err(Error::Other(format!("qwen38 unsupported model variant '{other}'; use auto or cpu_preprocess"))),
     };
     let model_dir = if path.is_dir() { path } else { path.parent().unwrap_or(Path::new(".")) };
+    // Resolve explicit context admission before reading multi-GB shards. The
+    // generic metadata parser currently misses nested VLM text configuration.
+    let capacity = options.max_model_len.map(|requested| {
+        let config_path = model_dir.join("config.json");
+        let raw = std::fs::read_to_string(&config_path)
+            .map_err(|error| Error::Other(format!("read {}: {error}", config_path.display())))?;
+        let config = serde_json::from_str(&raw)
+            .map_err(|error| Error::Other(format!("parse {}: {error}", config_path.display())))?;
+        qwen38_context_capacity(&config, requested)
+    }).transpose()?;
     let (tensors, metadata) = apxinf_loader::safetensors::load_native_path(path)
         .map_err(|error| Error::Other(format!("load {}: {error}", path.display())))?;
     let config = apxinf_loader::safetensors::config_from_metadata(&metadata);
@@ -175,8 +185,50 @@ fn load_qwen38(
         device,
         recipe.online_tune,
         recipe.cache_dir,
+        capacity,
     )?;
     model.set_cuda_image_preprocessing(cuda_images);
     if let Some(contract) = contract { model.set_vision_contract(contract); }
     Ok(LoadedModel::text(Box::new(model)))
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn qwen38_context_capacity(config: &serde_json::Value, requested: usize) -> Result<usize> {
+    if requested == 0 || requested.checked_next_power_of_two().is_none() {
+        return Err(Error::Other("qwen38 max_model_len is zero or overflows KV allocation".into()));
+    }
+    let declared = config.get("text_config")
+        .and_then(|text| text.get("max_position_embeddings"))
+        .or_else(|| config.get("max_position_embeddings"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|value| usize::try_from(value).ok())
+        .filter(|&value| value > 0)
+        .ok_or_else(|| Error::Other("qwen38 config.json lacks a positive max_position_embeddings".into()))?;
+    if requested > declared {
+        return Err(Error::Other(format!(
+            "qwen38 max_model_len={requested} exceeds checkpoint limit={declared}"
+        )));
+    }
+    Ok(requested)
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+
+    #[test]
+    fn qwen38_capacity_uses_nested_text_limit_and_checks_boundaries() {
+        let nested = serde_json::json!({"max_position_embeddings": 4096,
+            "text_config": {"max_position_embeddings": 262144}});
+        assert_eq!(qwen38_context_capacity(&nested, 73728).unwrap(), 73728);
+        assert_eq!(qwen38_context_capacity(&nested, 262144).unwrap(), 262144);
+        assert!(qwen38_context_capacity(&nested, 262145).is_err());
+        assert!(qwen38_context_capacity(&nested, 0).is_err());
+        assert!(qwen38_context_capacity(&nested, usize::MAX).is_err());
+        assert!(qwen38_context_capacity(&serde_json::json!({}), 8192).is_err());
+        assert!(qwen38_context_capacity(&serde_json::json!({"text_config": {
+            "max_position_embeddings": -1}}), 8192).is_err());
+        assert_eq!(qwen38_context_capacity(&serde_json::json!({
+            "max_position_embeddings": 16384}), 16384).unwrap(), 16384);
+    }
 }

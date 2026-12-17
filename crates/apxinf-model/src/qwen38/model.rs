@@ -1571,7 +1571,7 @@ pub(crate) fn prefill_step(
                         );
                         CudaBuffer::from_tensor(&reference)
                             .unwrap()
-                            .copy_from_host(&graph_tensor_bytes(&state.recurrent))
+                            .copy_from_host_on(&graph_tensor_bytes(&state.recurrent), ctx.stream())
                             .unwrap();
                         Some(reference)
                     } else {
@@ -1630,11 +1630,12 @@ pub(crate) fn prefill_step(
                     // kernel clamps its TMA descriptors per sequence.
                     CudaBuffer::from_tensor(cu)
                         .unwrap()
-                        .copy_from_host(
+                        .copy_from_host_on(
                             &[0i32, tokens as i32]
                                 .iter()
                                 .flat_map(|value| value.to_le_bytes())
                                 .collect::<Vec<u8>>(),
+                            ctx.stream(),
                         )
                         .unwrap();
 

@@ -333,10 +333,12 @@ BLINK Multi-view_Reasoning validation (133 questions, greedy/no-thinking/max_tok
 and GPQA Diamond (198 questions,
 thinking/xhigh, 8192 total prompt+output tokens). GPQA has 98 length-limited
 responses and 97 unfinished thinking spans; unfinished thinking scores zero.
-A matched vLLM whole-model reference is still in progress; no reference score is
-available yet. A separate CPU/CUDA preprocessing control used max_tokens=64 and
-had identical predictions on all 133 BLINK questions. See the validation report
-for exact budgets and scoring.
+A 2026-12-14 matched whole-model BLINK control gives ApxInf **53/133 (39.85%)**
+and vLLM **55/133 (41.35%)**, with a strong A-option bias in both engines that
+persists after swapping the option meanings. Thinking-mode and longer-budget
+GPQA controls remain in progress. The table retains the earlier frozen native
+runs; a separate CPU/CUDA preprocessing control used max_tokens=64 and matched
+all 133 predictions. See the validation report for artifact identities and scoring.
 
 | Hardware | Precision | Prefill / TTFT (ms) | Decode (tok/s) | BLINK multi-view val | GPQA Diamond (thinking) |
 |---|---|---:|---:|---:|---:|

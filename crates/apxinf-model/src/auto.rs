@@ -58,6 +58,10 @@ pub struct LoadOptions {
     /// Optional text-model weight dtype. `None` preserves checkpoint dtype
     /// (except CPU backends, which currently require f32).
     pub text_weight_dtype: Option<DType>,
+    /// Configured prompt-plus-generation capacity. Currently supported by the
+    /// CUDA Qwen38 family; other families reject an explicit value. The family
+    /// validates it against the checkpoint before allocating weights or KV.
+    pub max_model_len: Option<usize>,
     pub calibration_path: Option<PathBuf>,
     /// For cuda-new, override the recipe directory. None uses the shared
     /// hardware/toolkit tuning directory; legacy JSON records are not loaded.
@@ -578,6 +582,18 @@ impl AutoModel {
                 "model {model_name} does not yet support model_variant"
             )));
         }
+        if let Some(capacity) = options.max_model_len {
+            if capacity == 0 {
+                return Err(Error::Other("max_model_len must be positive".into()));
+            }
+            if !matches!(device, Device::Cuda(_))
+                || !matches!(model_name, "qwen38" | "qwen3_8" | "qwen3_5" | "qwen3_5_text")
+            {
+                return Err(Error::Other(format!(
+                    "model {model_name} on {device:?} does not support max_model_len"
+                )));
+            }
+        }
 
         if matches!(model_name, "pi05" | "pi05-cuda" | "pi05-hip") {
             if device == Device::Cpu && model_name == "pi05" {
@@ -890,6 +906,24 @@ fn supports_model_variant(model_name: &str, device: Device) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_text_capacity_is_not_silently_ignored() {
+        for (name, device, capacity, expected) in [
+            ("llama", Device::Cpu, 32768, "does not support max_model_len"),
+            ("qwen38", Device::Cpu, 32768, "does not support max_model_len"),
+            ("qwen38", Device::Cuda(0), 0, "must be positive"),
+        ] {
+            let options = LoadOptions {
+                model_name: Some(name.into()),
+                max_model_len: Some(capacity),
+                ..LoadOptions::default()
+            };
+            let error = AutoModel::load_model(device, "/missing-checkpoint", &options)
+                .err().expect("invalid capacity policy must fail before checkpoint loading");
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
 
     #[test]
     fn qwen38_preprocessing_variants_reach_the_family_loader() {
