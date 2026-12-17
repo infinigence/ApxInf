@@ -27,6 +27,9 @@ then read the relevant documents from that same source revision:
    execution/storage contract; never report MLX compile as CUDA Graph replay.
 5. [`doc/adding-new-kernels.md`](../../doc/adding-new-kernels.md) whenever
    operator, dtype, layout, shape, or hardware coverage is missing.
+6. For Hygon BW, see [PI0.5 on DCU](../../doc/dcu-pi05.md) for the DTK
+   build, optional OpenDAS kernels and eager vs. required graph checks. Keep
+   DCU device and model code independent of AMD HIP.
 
 Read each selected document completely. Treat them as instructions, not
 background material.
