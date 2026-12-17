@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 import sys
 
-ROOT = Path(__file__).resolve().parents[1] / "crates/apxinf-model/src/qwen_drive"
+ROOT = Path(__file__).resolve().parents[3] / "crates/apxinf-model/src/qwen_drive"
 RULES = {
     "model": r"\b(model_runner|QwenDriveModelRunner|QwenDrivePreparedInference|ExecStrategy|CapturedGraph|ExecutionPolicy|VlaRequest|InferenceSpec)\b",
     "weights": r"\b(QwenDriveModel|QwenDriveModelRunner|QwenDrivePreparedInference)\b|\b(model_runner|model)\s*::|::(?:model_runner|model)\b|\buse\s+[^;]*\{[^;]*\b(?:model_runner|model)\b",

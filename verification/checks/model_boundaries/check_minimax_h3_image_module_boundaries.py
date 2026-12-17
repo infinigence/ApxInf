@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Guard MiniMax-H3 (video and audio) ownership; numerical and device tests remain separate."""
+"""Guard MiniMax-H3-Image ownership; numerical and device tests remain separate."""
 from pathlib import Path
 import re
 import sys
 
-ROOT = Path(__file__).resolve().parents[1] / 'crates/apxinf-model/src/cuda_minimax_h3'
+ROOT = Path(__file__).resolve().parents[3] / 'crates/apxinf-model/src/cuda_minimax_h3_image'
 
 
 def production(path):
@@ -21,17 +21,16 @@ def production(path):
 def check(root):
     errors = []
     required = {'mod.rs', 'backend.rs', 'config.rs', 'load.rs', 'package.rs',
-                'model/mod.rs', 'model/host.rs', 'model/layout.rs', 'model/noise.rs', 'model/vae_host.rs',
-                'model/blocks/mod.rs', 'model/blocks/util.rs', 'model/blocks/int8.rs', 'model/blocks/refiner.rs',
-                'model/blocks/text.rs', 'model/blocks/vae.rs', 'model/blocks/audio_vae.rs', 'tests/mod.rs', 'tests/parity.rs',
-                'weights/mod.rs', 'weights/host.rs', 'weights/bf16.rs', 'weights/text.rs', 'weights/vae.rs', 'weights/audio_vae.rs',
-                'model_runner/mod.rs', 'model_runner/runner.rs', 'model_runner/prepare.rs', 'model_runner/video.rs',
-                'model_runner/audio.rs'}
+                'model/mod.rs', 'model/host.rs', 'model/noise.rs', 'model/vae_host.rs',
+                'model/blocks/mod.rs', 'model/blocks/util.rs', 'model/blocks/int8.rs',
+                'model/blocks/refiner.rs', 'model/blocks/text.rs', 'model/blocks/vae.rs', 'tests/mod.rs', 'tests/parity.rs',
+                'weights/mod.rs', 'weights/host.rs', 'weights/bf16.rs', 'weights/text.rs', 'weights/vae.rs',
+                'model_runner/mod.rs', 'model_runner/runner.rs', 'model_runner/prepare.rs'}
     actual = {str(p.relative_to(root)) for p in root.rglob('*.rs')}
     if actual != required:
         errors.append(f'family layout: missing={sorted(required-actual)}, unexpected={sorted(actual-required)}')
         return errors
-    execution = r'\b(ExecutionSession|CapturedGraph|PreparedPhase|VideoRuntime|VideoRequest|GeneratedVideo|LoadOptions)\b'
+    execution = r'\b(ExecutionSession|CapturedGraph|PreparedPhase|ImageRuntime|ImageRequest|GeneratedImage|LoadOptions)\b'
     for p in root.rglob('*.rs'):
         text = production(p)
         name = str(p.relative_to(root))
@@ -55,8 +54,8 @@ def check(root):
     host = production(root / 'weights/host.rs')
     if re.search(r'\b(backend|CudaBuffer|CudaContext|Device|upload)\b', host):
         errors.append('weights/host.rs: host storage must not own device representation')
-    for name in ['model_runner/runner.rs', 'model_runner/prepare.rs', 'model_runner/video.rs', 'model_runner/audio.rs']:
-        if re.search(r'\b(Int8Linear|DenseLinear|VvLinear|AudioConv|RepackedWeight|GemmArgs|AttentionArgs)\b', production(root / name)):
+    for name in ['model_runner/runner.rs', 'model_runner/prepare.rs']:
+        if re.search(r'\b(Int8Linear|DenseLinear|VaeLinear|RepackedWeight|GemmArgs|AttentionArgs)\b', production(root / name)):
             errors.append(f'{name}: the runner sequences stages through the blocks and never calls operators on weights')
     package = production(root / 'package.rs')
     if re.search(r'\bbackend\b|\bCuda', package):
@@ -69,4 +68,4 @@ if __name__ == '__main__':
     if errors:
         print('\n'.join(errors), file=sys.stderr)
         sys.exit(1)
-    print('MiniMax-H3 module ownership checks passed')
+    print('MiniMax-H3-Image module ownership checks passed')

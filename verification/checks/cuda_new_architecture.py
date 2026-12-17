@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 OPS_ROOT = REPO_ROOT / "crates/apxinf-cuda-new/src/ops"
 MODEL_ROOT = REPO_ROOT / "crates/apxinf-model/src"
 ADAPTER_ROOT = REPO_ROOT / "crates/apxinf-cuda-new/native/adapters"

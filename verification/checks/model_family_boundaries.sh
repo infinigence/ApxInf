@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 model_root="$repo_root/crates/apxinf-model/src"
 
 # These directories are documented top-level infrastructure rather than model
@@ -86,15 +86,15 @@ if ((violations)); then
     exit 1
 fi
 
-python3 "$repo_root/scripts/check_pi05_module_boundaries.py"
-python3 "$repo_root/scripts/check_qwen_drive_module_boundaries.py"
-python3 "$repo_root/scripts/check_walloss_module_boundaries.py"
-python3 "$repo_root/scripts/check_hip_gr00t_module_boundaries.py"
+python3 "$repo_root/verification/checks/model_boundaries/check_pi05_module_boundaries.py"
+python3 "$repo_root/verification/checks/model_boundaries/check_qwen_drive_module_boundaries.py"
+python3 "$repo_root/verification/checks/model_boundaries/check_walloss_module_boundaries.py"
+python3 "$repo_root/verification/checks/model_boundaries/check_hip_gr00t_module_boundaries.py"
 
-python3 "$repo_root/scripts/check_cosmos_policy_module_boundaries.py"
-python3 "$repo_root/scripts/check_minimax_h3_image_module_boundaries.py"
-python3 "$repo_root/scripts/check_minimax_h3_module_boundaries.py"
+python3 "$repo_root/verification/checks/model_boundaries/check_cosmos_policy_module_boundaries.py"
+python3 "$repo_root/verification/checks/model_boundaries/check_minimax_h3_image_module_boundaries.py"
+python3 "$repo_root/verification/checks/model_boundaries/check_minimax_h3_module_boundaries.py"
 
 echo 'model-family boundary checks passed'
 
-python3 "$repo_root/scripts/check_cosmos3_edge_module_boundaries.py"
+python3 "$repo_root/verification/checks/model_boundaries/check_cosmos3_edge_module_boundaries.py"

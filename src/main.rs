@@ -921,7 +921,7 @@ mod schema_decision_tests {
         SchemaDecisionOutput, SchemaDecisionRuntime, SchemaDecisionScore,
     };
 
-    const REQUEST: &str = include_str!("../tests/fixtures/decision/schema.json");
+    const REQUEST: &str = include_str!("../verification/fixtures/decision/schema.json");
 
     struct StubDecisionRuntime {
         output: Option<Result<SchemaDecisionOutput>>,
@@ -962,7 +962,7 @@ mod schema_decision_tests {
             "--request",
             concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/tests/fixtures/decision/schema.json"
+                "/verification/fixtures/decision/schema.json"
             ),
         ];
         args.extend_from_slice(extra);

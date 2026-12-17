@@ -4,7 +4,7 @@ import sys
 import threading
 import time
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python/apxinf/apxinf/serving"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "python/apxinf/apxinf/serving"))
 import audio_worker
 from audio_contracts import Ready, Speech, Terminal, ResourcesReleased
 

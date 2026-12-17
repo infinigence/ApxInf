@@ -329,7 +329,7 @@ the model interface and typed dispatch; precision-specific matches and concrete
 Blocks construction stay in the model construction/variant module. It allocates
 from model-reported requirements rather than encoding a second workspace-size
 formula. Config and resource descriptions are leaf data. PI0.5 enforces these
-directions with [check_pi05_module_boundaries.py](../scripts/check_pi05_module_boundaries.py).
+directions with [check_pi05_module_boundaries.py](../verification/checks/model_boundaries/check_pi05_module_boundaries.py).
 That guard checks PI0.5 only; a new family must enforce its own declared boundaries.
 
 ### Where backend-native model code lives
@@ -607,7 +607,7 @@ behavior, the commonality is not stable enough.
 - Prepared execution binds every allocation/dispatch-relevant shape.
 - Shared code is backed by repeated maintained use, not a forecast.
 
-Run `scripts/check_model_family_boundaries.sh` to reject direct Rust references
+Run `verification/checks/model_family_boundaries.sh` to reject direct Rust references
 from one model-family directory into another. The check complements review: it
 cannot determine why an existing family was modified. The
 `apxinf-model` integration test runs the same check during the normal Rust test

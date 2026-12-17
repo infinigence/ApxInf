@@ -11,7 +11,7 @@ import pytest
 
 @pytest.mark.parametrize("eager_requested", [False, True])
 def test_benchmark_checks_effective_mode_without_profile_flag(monkeypatch, tmp_path, eager_requested):
-    path = Path(__file__).resolve().parents[1] / "scripts/bench_walloss.py"
+    path = Path(__file__).resolve().parents[3] / "scripts/bench_walloss.py"
     spec = importlib.util.spec_from_file_location("bench_walloss_under_test", path)
     bench = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(bench)

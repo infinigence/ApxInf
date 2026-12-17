@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 import sys
 
-ROOT = Path(__file__).resolve().parents[1] / 'crates/apxinf-model/src/cuda_cosmos_policy'
+ROOT = Path(__file__).resolve().parents[3] / 'crates/apxinf-model/src/cuda_cosmos_policy'
 
 
 def production(path):

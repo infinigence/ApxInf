@@ -13,7 +13,7 @@ import tempfile
 import time
 import unittest
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "python/apxinf/apxinf/serving"))
 from audio_wav import encode_pcm16, inspect
 
@@ -49,7 +49,7 @@ class RunningService:
             "--allow-cpu-fixture", "--disable-pressure-check", "--fixture-delay-ms", str(delay)]
         env = dict(os.environ)
         if fault:
-            command += ["--worker", str(ROOT / "tests/audio_serving/fault_worker.py")]
+            command += ["--worker", str(ROOT / "verification/integration/audio_serving/fault_worker.py")]
             env["APXINF_AUDIO_TEST_FAULT"] = fault
         self.stderr = open(self.directory / "stderr.log", "wb")
         self.process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=self.stderr, text=True, env=env)

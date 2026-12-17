@@ -9,7 +9,7 @@ import types
 import unittest
 from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "python/apxinf/apxinf/serving"))
 import audio_provider
 from audio_contracts import AsrInput, AttemptKey, MediaGrant, TtsInput

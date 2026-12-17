@@ -3,7 +3,7 @@ from pathlib import Path
 import sys
 import unittest
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "python/apxinf/apxinf/serving"))
 from audio_contracts import AttemptKey, AttemptState, is_text, parse_frame, strict_json
 from audio_wav import inspect
@@ -11,7 +11,7 @@ from audio_wav import inspect
 
 class Conformance(unittest.TestCase):
     def test_shared_original_corpus(self):
-        corpus = json.loads((ROOT / "tests/fixtures/audio-serving/cases.json").read_text())
+        corpus = json.loads((ROOT / "verification/fixtures/audio-serving/cases.json").read_text())
         frames = {}
         for case in corpus["json"]:
             with self.subTest(case=case["name"]):

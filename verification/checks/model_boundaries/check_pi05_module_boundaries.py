@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 import sys
 
-ROOT = Path(__file__).resolve().parents[1] / "crates/apxinf-model/src/pi05"
+ROOT = Path(__file__).resolve().parents[3] / "crates/apxinf-model/src/pi05"
 RULES = {
     "model": r"\b(model_runner|Pi05ModelRunner|Pi05PreparedInference|ExecStrategy|CapturedGraph|ExecutionPolicy|VlaRequest|InferenceSpec)\b",
     "weights": r"\b(Pi05Model|ModelVariant|Pi05ModelRunner|Pi05PreparedInference)\b|\b(model_runner|model)\s*::|::(?:model_runner|model)\b|\buse\s+[^;]*\{[^;]*\b(?:model_runner|model)\b",

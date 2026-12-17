@@ -13,6 +13,8 @@ import unittest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REPO_GATE = REPO_ROOT / "verification/checks/repo_contracts.py"
 PYI_GATE = REPO_ROOT / "verification/checks/pyo3_pyi_sync.py"
+CUDA_ARCH_GATE = REPO_ROOT / "verification/checks/cuda_new_architecture.py"
+FAMILY_BOUNDARY_GATE = REPO_ROOT / "verification/checks/model_family_boundaries.sh"
 
 
 def _seed_minimal_repo(root: Path) -> None:
@@ -34,9 +36,15 @@ def _seed_minimal_repo(root: Path) -> None:
 
 class VerificationContractsTest(unittest.TestCase):
     def test_real_repository_passes_all_gates(self) -> None:
-        for script in (PYI_GATE, REPO_GATE):
+        gates = [
+            [sys.executable, str(PYI_GATE)],
+            [sys.executable, str(REPO_GATE)],
+            [sys.executable, str(CUDA_ARCH_GATE)],
+            ["bash", str(FAMILY_BOUNDARY_GATE)],
+        ]
+        for cmd in gates:
             res = subprocess.run(
-                [sys.executable, str(script)],
+                cmd,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -44,7 +52,7 @@ class VerificationContractsTest(unittest.TestCase):
             self.assertEqual(
                 res.returncode,
                 0,
-                f"{script.name} failed on real repo:\nstdout={res.stdout}\nstderr={res.stderr}",
+                f"{' '.join(cmd)} failed on real repo:\nstdout={res.stdout}\nstderr={res.stderr}",
             )
 
     def test_negative_legacy_copy_from_host_is_rejected_everywhere(self) -> None:

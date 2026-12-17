@@ -13,7 +13,7 @@ from scripts import calibrate_pi05, pi05_calibration_data
 
 class CalibratePi05Test(unittest.TestCase):
     def test_checkpoint_identity_matches_shared_cross_language_fixture(self):
-        fixture = pathlib.Path(__file__).parent / "fixtures" / "checkpoint_identity"
+        fixture = pathlib.Path(__file__).resolve().parents[2] / "fixtures" / "checkpoint_identity"
         expected = (fixture / "expected.sha256").read_text().strip()
 
         self.assertEqual(calibrate_pi05.checkpoint_identity(fixture), expected)
@@ -98,7 +98,7 @@ class CalibratePi05Test(unittest.TestCase):
         # State is 3 position + 3 axis-angle + 1 gripper. Both of these asserted
         # (224, 224, 3) and (8,) until aa82c96 moved the resize into the policy and
         # collapsed the mirrored gripper joints, and left the expectations behind;
-        # tests/test_libero_observation.py pins the same widths as literals.
+        # verification/integration/eval/test_libero_observation.py pins the same widths as literals.
         self.assertEqual(observations[0]["observation/image"].shape, (3, 4, 3))
         self.assertEqual(observations[0]["observation/wrist_image"].shape, (3, 4, 3))
         self.assertEqual(observations[0]["observation/state"].shape, (7,))

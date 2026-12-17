@@ -44,7 +44,7 @@ def fake_policy(*, state_width=8, sites=("multimodal_projector.input",)):
 
 class CalibratePi0FastTest(unittest.TestCase):
     def test_checkpoint_identity_matches_shared_cross_language_fixture(self):
-        fixture = pathlib.Path(__file__).parent / "fixtures" / "checkpoint_identity"
+        fixture = pathlib.Path(__file__).resolve().parents[2] / "fixtures" / "checkpoint_identity"
         expected = (fixture / "expected.sha256").read_text().strip()
 
         self.assertEqual(calibrate_pi0fast.checkpoint_identity(fixture), expected)

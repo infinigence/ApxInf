@@ -10,7 +10,7 @@ out of scope.
 The mechanically discovered `src/ops` public-item inventory is available with:
 
 ```bash
-python3 scripts/check_cuda_new_architecture.py --list
+python3 verification/checks/cuda_new_architecture.py --list
 ```
 
 CI runs the same checker without `--list`. It rejects new L3 names that expose dtype,
