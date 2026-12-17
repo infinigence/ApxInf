@@ -74,13 +74,10 @@ Make sure you have ApxInf built and installed, see [Build ApxInf](#build-apxinf)
 
 ### Native Apple Silicon text inference
 
-The optional `mlx` feature runs Qwen3-0.6B and MiniCPM5-2B through native Rust
-models and the MLX 0.32.3 C++/Metal runtime. Native model composition lives in
-`metal_qwen3` and `metal_minicpm5`, independent of the evolving multi-backend
-contract. It does not run a Python model.
-Qwen3 offers BF16 and mixed W8 selections; MiniCPM5 offers BF16 and an explicit
-DSpark drafter selection. Existing CUDA VLA families retain their own support
-scope.
+The optional `mlx` feature runs `metal_qwen3`, `metal_minicpm5`, and
+`metal_inkling2` (Inkling-2-Mini 26.4B looped MoE) through native Rust models
+and the MLX C++/Metal runtime, without running a Python model. Existing CUDA
+VLA families retain their own support scope.
 
 ```sh
 export MLX_ROOT=/path/to/mlx-0.32.3
@@ -93,9 +90,43 @@ cargo build --release --features mlx
   --chat-options '{"enable_thinking":false}' --prompt 'Explain gravity briefly.'
 ```
 
-See the [MLX architecture and supported profiles](doc/mlx-backend.md) and
-[native SDK setup](crates/apxinf-mlx/README.md) for build requirements,
-MiniCPM/DSpark commands and supported options.
+#### Inkling-2-Mini (`metal_inkling2`) memory footprint & Mac selection guide
+
+Measured on Apple M5 Ultra unified memory (`20.16 GB` checkpoint + `32 KiB/tok`
+SWA Ring-KV; zero swap across all tiers up to 320K):
+
+| Mode | Peak RSS (1K–16K) | Peak RSS (128K / 320K) | OpenCode Decode (M5 Ultra) | Fidelity | Recommended Mac RAM |
+| --- | ---: | ---: | ---: | --- | --- |
+| **Default-Lossless** (`BF16 + MTP`) | **19.57 GB** | **28.5 / 35.7 GB** | **195.8 tok/s** (`157–269 tok/s`) | 100% bit-exact | **36–48 GB+** (effortless up to 240K on 48 GB, 320K on 64–96 GB+) |
+| `APXINF_INKLING2_DENSE_QUANT=q8` | **18.93 GB** | **27.8 / 35.0 GB** | **204.3 tok/s** (up to `356 tok/s`) | High-fidelity opt-in | **36–48 GB** or **96 GB+** wanting peak single-stream speed |
+| `APXINF_INKLING2_DENSE_QUANT=q4` | **18.93 GB** | **27.8 / 35.0 GB** | **187.2 tok/s** (lowest `14.4–14.7 ms` cycle) | Opt-in Q4 dense | **36–48 GB** low-latency bursts |
+| `+ APXINF_INKLING2_KV_QUANT=q8` | **19.57 GB** | **26.5 / 31.9 GB** | ~195 tok/s | 100% token-exact @ 128K–320K | **48 GB Mac** running full **320K** context with zero swap |
+
+```sh
+# 36–48 GB Mac (e.g. M5 / M4 Pro 48 GB — bit-exact lossless 195.8 tok/s!):
+"$CARGO_TARGET_DIR/release/apxinf" generate \
+  --model /path/to/Inkling-2-Mini --model-name metal_inkling2 --device metal --greedy \
+  --max-tokens 512 --prompt 'Write a lock-free ring buffer in Rust.'
+
+# 48 GB Mac @ extreme 320K long context (31.9 GB peak, zero swap, 100% token-exact):
+APXINF_INKLING2_KV_QUANT=q8 "$CARGO_TARGET_DIR/release/apxinf" generate \
+  --model /path/to/Inkling-2-Mini --model-name metal_inkling2 --device metal --greedy \
+  --max-tokens 512 --prompt 'Summarize this repository architecture.'
+
+# 48 GB or 96 GB+ Mac wanting maximum single-stream speed (204.3 tok/s mean, up to 356 tok/s):
+APXINF_INKLING2_DENSE_QUANT=q8 "$CARGO_TARGET_DIR/release/apxinf" generate \
+  --model /path/to/Inkling-2-Mini --model-name metal_inkling2 --device metal --greedy \
+  --max-tokens 512 --prompt 'Write a lock-free ring buffer in Rust.'
+
+# 96 GB+ Mac serving multi-turn coding agents (lossless BF16 + prefix cache):
+APXINF_INKLING2_PREFIX_CACHE=1 "$CARGO_TARGET_DIR/release/apxinf" serve \
+  --model /path/to/Inkling-2-Mini --model-name metal_inkling2 --device metal
+```
+
+See the [MLX architecture and supported profiles](doc/mlx-backend.md),
+[`metal_inkling2` guide](crates/apxinf-model/src/metal_inkling2/README.md), and
+[native SDK setup](crates/apxinf-mlx/README.md) for build requirements and
+all runtime switches.
 
 ### Serve an LLM/VLM over HTTP
 

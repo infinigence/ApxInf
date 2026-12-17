@@ -167,6 +167,10 @@ impl TokenSampler for CpuTokenSampler {
         self.spec
     }
 
+    fn rng_key(&self) -> Option<RngKey> {
+        Some(self.rng)
+    }
+
     fn begin(&mut self, init: TokenSamplingInit<'_>) -> Result<()> {
         init.params.validate(self.spec.vocab_size)?;
         if init.prompt_token_ids.len() > self.spec.max_sequence_len {
