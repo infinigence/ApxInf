@@ -138,7 +138,9 @@ fn real_visual_encoder_cache_graph_and_output_ownership() -> Result<()> {
     let retained = encoder.encode(&pixels(&[0])?, &grids[..1])?;
     let retained_bytes = read(&retained)?;
     let abc = pixels(&[0, 1, 2])?;
-    let actual = read(&encoder.encode(&abc, &grids)?)?;
+    let gpu_abc = upload(&ctx, &abc)?;
+    let actual = read(&encoder.encode(&gpu_abc, &grids)?)?;
+    assert_eq!(read(&gpu_abc)?, abc.storage().as_cpu().unwrap());
     assert_eq!(
         encoder.cache_info().encoded_images,
         3,

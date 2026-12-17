@@ -5,11 +5,11 @@
 
 use apxinf_core::{DType, Device, Error, Result, Shape, Tensor};
 use apxinf_cuda_new::{ops, transfers, CudaBuffer, CudaContext};
-use sha2::{Digest, Sha256};
 
 use super::vision_config::VISION_OUT_HIDDEN;
 use super::{vision, vision_input::VisionConfig, vision_weights::VisionWeights};
 use crate::bounded_cache::{BoundedLruCache, CacheInfo, CacheLimits};
+use crate::cuda_encoder_cache::{self, ImageKey};
 use apxinf_cuda_new::PreparedPhase;
 use std::{collections::HashMap, sync::Arc};
 
@@ -18,13 +18,6 @@ pub const DEFAULT_ENCODER_CACHE_LIMITS: CacheLimits = CacheLimits {
     max_entries: 64,
     max_bytes: 128 * 1024 * 1024,
 };
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ImageKey {
-    grid: [u32; 3],
-    dtype: DType,
-    digest: [u8; 32],
-}
 
 /// Lifetime counters and current retained feature bytes; scratch and in-flight
 /// assembly buffers are excluded from the retained-cache budget.
@@ -166,22 +159,12 @@ impl Qwen35VisionEncoder {
                 "cuda_qwen35moe image pixels belong to a different CUDA device".into(),
             ));
         }
-        // Finite pixels are an input contract, independent of cache policy.
-        // CUDA input validation currently needs a synchronized logical readback;
-        // the enabled cache also uses these bytes for content identity.
-        ctx.synchronize().map_err(Error::Cuda)?;
-        let host = if pixels.device() == Device::Cpu {
-            pixels.clone()
-        } else {
-            let host = transfers::to_cpu(&vision::row_slice(pixels, 0, pixels.shape().dims()[0])?)?;
-            vision::validate_input(&host, grids)?;
-            host
-        };
         if !self.cache.enabled() {
+            cuda_encoder_cache::validate_cuda_pixels_finite(ctx, pixels)?;
             return self.run(ctx, pixels, grids);
         }
-        let keys = image_keys(&host, grids)?;
         let offsets = image_offsets(grids)?;
+        let keys = cuda_encoder_cache::image_keys(ctx, pixels, grids, &offsets, true)?;
         let mut features: Vec<Option<Tensor>> = keys
             .iter()
             .map(|key| self.cache.get(key).cloned())
@@ -203,25 +186,10 @@ impl Qwen35VisionEncoder {
             }
         }
         if !missing.is_empty() {
-            // Pack only unique missing images, in their original relative order.
-            // The host copy already used for hashing avoids another GPU readback.
-            let width_bytes = 1536 * pixels.dtype().size_in_bytes();
-            let source = host.storage().as_cpu().unwrap();
-            let mut packed = Vec::new();
-            let mut miss_grids = Vec::new();
-            for &i in &missing {
-                packed.extend_from_slice(
-                    &source[offsets[i] * width_bytes..offsets[i + 1] * width_bytes],
-                );
-                miss_grids.push(grids[i]);
-            }
+            let miss_grids: Vec<_> = missing.iter().map(|&i| grids[i]).collect();
             let miss_offsets = image_offsets(&miss_grids)?;
-            let packed = Tensor::from_raw(
-                Shape::new(vec![*miss_offsets.last().unwrap(), 1536]),
-                pixels.dtype(),
-                Device::Cpu,
-                packed,
-            )?;
+            let packed =
+                cuda_encoder_cache::pack_misses(ctx, pixels, &offsets, &missing, &miss_offsets)?;
             let output = self.run(ctx, &packed, &miss_grids)?;
             for (j, &i) in missing.iter().enumerate() {
                 let feature = vision::row_slice(
@@ -286,32 +254,14 @@ fn allocate(ctx: &CudaContext, rows: usize, width: usize) -> Result<Tensor> {
         .map_err(Error::Cuda)
 }
 
-/// Hash host pixels already validated at the encoder input boundary.
+#[cfg(test)]
 fn image_keys(pixels: &Tensor, grids: &[[u32; 3]]) -> Result<Vec<ImageKey>> {
-    let bytes = pixels
-        .storage()
-        .as_cpu()
-        .ok_or_else(|| Error::Other("image keys require host pixels".into()))?;
-    let offsets = image_offsets(grids)?;
-    let width = 1536 * pixels.dtype().size_in_bytes();
-    Ok(grids
-        .iter()
-        .enumerate()
-        .map(|(i, &grid)| {
-            let mut hash = Sha256::new();
-            hash.update(b"cuda_qwen35moe-processed-image-v1");
-            hash.update([pixels.dtype().size_in_bytes() as u8]);
-            for dim in grid {
-                hash.update(dim.to_le_bytes());
-            }
-            hash.update(&bytes[offsets[i] * width..offsets[i + 1] * width]);
-            ImageKey {
-                grid,
-                dtype: pixels.dtype(),
-                digest: hash.finalize().into(),
-            }
-        })
-        .collect())
+    vision::validate_input(pixels, grids)?;
+    Ok(cuda_encoder_cache::cpu_image_keys(
+        pixels,
+        grids,
+        &image_offsets(grids)?,
+    ))
 }
 
 fn image_offsets(grids: &[[u32; 3]]) -> Result<Vec<usize>> {

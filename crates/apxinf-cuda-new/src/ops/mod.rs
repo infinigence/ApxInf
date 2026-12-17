@@ -19,6 +19,7 @@ pub mod quantization;
 pub mod relative_attention;
 pub mod rope;
 pub mod sampling;
+pub mod tensor_metadata;
 pub(crate) mod validation;
 mod volume;
 

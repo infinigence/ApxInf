@@ -484,6 +484,7 @@ fn main() {
         "conv3d.cu",
         "recurrence.cu",
         "reduction.cu",
+        "tensor_metadata.cu",
         "prefetch/l2_prefetch.cu",
     ]
     .map(|source| adapters.join(source))

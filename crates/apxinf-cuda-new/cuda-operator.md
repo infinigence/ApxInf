@@ -893,3 +893,13 @@ and `vision_position_staged` preserve explicit FP32 position arithmetic.
 padding and nonoverlapping output. Existing default policies retain their
 contracts. See `tests/vision_numerics.rs` and `tests/segmented_staged_bf16.rs`
 for independent references, rejection and prepared Graph replay.
+
+
+## Tensor metadata for host decisions
+
+`tensor_metadata` optionally computes a SHA-256 tree digest for each of several
+contiguous byte ranges and checks BF16 or F32 values for NaN and infinity.
+The adapter uses the caller's context stream for all kernels and the metadata
+copy. Output is 32 bytes per requested digest and a single 4-byte status word
+when validation is requested. The input and digest scratch stay on CUDA.
+Call outside graph capture, at the boundary where the host consumes the result.

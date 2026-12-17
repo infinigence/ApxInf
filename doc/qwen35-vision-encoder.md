@@ -16,11 +16,14 @@ The public configuration validator accepts both checkpoint vision names,
 Call `encode(pixels, grids)` with ordered canonical `[patches,1536]` BF16/F32
 inputs and1..16 still-image grids. On `[A,B] -> [A,B,C]`, cached A/B features are
 reused and only C reaches the encoder. Partial misses are deduplicated and the
-result preserves request order. Keys hash actual processed pixel bytes, dtype
-and grid; each instance owns its checkpoint/device namespace. GPU inputs currently require a synchronized logical readback for finite-value
-validation, including when the cache is disabled; enabled caches also use it
-for identity. CPU spare backing outside the logical extent is ignored. The network traversal
-itself stays on GPU and runs through a fixed-profile CUDA Graph.
+result preserves request order. Keys combine a SHA-256 tree digest of actual
+processed pixels with dtype and grid. Each instance owns its checkpoint/device
+namespace. For GPU inputs, the stream checks logical pixels for NaN and infinity
+and computes digests when the cache is enabled. Only the finite-value status and
+any requested digests return to the host. Partial misses gather directly into
+CUDA storage. CPU inputs are validated over their logical extent and only the
+missing slices are uploaded on a partial hit. The tower runs through a
+fixed-profile CUDA Graph.
 
 Pass `DEFAULT_ENCODER_CACHE_LIMITS` for64 entries/128MiB, or explicit
 `CacheLimits`. `set_cache_limits`, `clear_cache` and `cache_info` expose current

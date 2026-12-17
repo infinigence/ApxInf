@@ -7,6 +7,8 @@ pub mod builtin;
 pub mod cuda_cosmos3_edge;
 pub mod cuda_cosmos_policy;
 #[cfg(feature = "cuda")]
+mod cuda_encoder_cache;
+#[cfg(feature = "cuda")]
 pub mod cuda_gpt_sovits;
 pub mod cuda_minimax_h3;
 pub mod cuda_minimax_h3_image;

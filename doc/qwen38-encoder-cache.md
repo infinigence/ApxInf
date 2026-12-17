@@ -16,12 +16,10 @@ feature cache. Each loaded instance is a checkpoint/device namespace. An entry
 stores an independently allocated BF16 encoder output, never a view into
 reusable vision scratch. Features have the checkpoint's 5120-wide output.
 
-Keys hash each image's **actual processed pixel bytes**, grid and dtype with
-SHA256. They do not use URLs or image positions. CPU inputs are hashed directly;
-CUDA preprocessing currently requires a synchronized pixel readback for content
-identity. That overhead must be included in any latency claim. If preprocessing
-changes an old image's pixels/resolution under a new global pixel budget, it
-correctly misses even though the source image is unchanged.
+Each cache key combines the image grid, dtype and a SHA-256 tree digest of
+the processed pixels. CPU and CUDA inputs produce the same keys. The GPU
+computes CUDA digests and returns only 32 bytes per image for host cache lookup.
+Changes in processed bytes or image geometry cause a miss.
 
 | Request | Encoder work, assuming all entries fit |
 | --- | --- |
@@ -30,7 +28,8 @@ correctly misses even though the source image is unchanged.
 | Then `[A, B, C]` | Encode only C; assemble A, B, C in request order |
 | Then `[C, A, C, B]` | Reuse and reorder features, including repeated C |
 
-A partial hit deduplicates equal missing images. A completely cold request
+A partial hit deduplicates equal missing images and packs them in CUDA storage.
+CPU inputs upload just the selected slices. A completely cold request
 preserves #226's existing packed traversal, including any duplicates. Media
 container decoding and model preprocessing still run; a feature hit skips the
 vision tower. Language prefill still runs: this cache is independent of KV.
@@ -82,7 +81,7 @@ checkpoint shards; it does not load the full language model.
 Report encoder images actually executed, cache hit/miss/eviction counts and
 retained bytes separately from HTTP latency and whole-device peak memory.
 Any HTTP claim needs the same binary, checkpoint, recipes, requests, preprocessing
-mode and generation settings, including readback/hash/assembly overhead.
+mode and generation settings, including digest lookup and feature assembly overhead.
 Final's Qwen35 cache timing results do not establish a Qwen27B speedup. Parent
 #226's remaining native/reference numerical-alignment limitation also applies;
 cache equivalence is a separate regression check.
