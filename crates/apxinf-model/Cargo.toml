@@ -11,6 +11,7 @@ apxinf-mlx = { path = "../apxinf-mlx", optional = true }
 apxinf-coreml = { path = "../apxinf-coreml", optional = true }
 apxinf-cuda-new = { path = "../apxinf-cuda-new", optional = true }
 apxinf-hip = { path = "../apxinf-hip", optional = true }
+apxinf-dcu = { path = "../apxinf-dcu", optional = true }
 apxinf-loader = { path = "../apxinf-loader" }
 apxinf-tokenizer = { path = "../apxinf-tokenizer", optional = true }
 thiserror = "1"
@@ -51,6 +52,7 @@ pi05-only = ["cuda"]
 # AMD ROCm/HIP inference, independent of both CUDA features: either, both or
 # neither can be enabled.
 hip = ["dep:apxinf-hip"]
+dcu = ["dep:apxinf-dcu"]
 
 [[example]]
 name = "pi05_bench"

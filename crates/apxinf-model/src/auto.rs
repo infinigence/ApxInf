@@ -643,7 +643,7 @@ impl AutoModel {
         let device_name = match device {
             Device::Cuda(_) => Some("cuda"),
             Device::Hip(_) => Some("hip"),
-            Device::Metal(_) | Device::Cpu => None,
+            Device::Dcu(_) | Device::Metal(_) | Device::Cpu => None,
         };
 
         let specific_name = device_name.map(|suffix| format!("{model_name}-{suffix}"));
