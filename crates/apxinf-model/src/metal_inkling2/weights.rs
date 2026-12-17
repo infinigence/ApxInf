@@ -5,6 +5,7 @@
 //! - Pre-sanitized `model.*` layout (e.g. `oQ4e-mtp`: affine Q8/g64 dense + NVFP4/affine Q4/g64 experts).
 
 use super::config::{Config, QuantSpec};
+use super::expert_store::{self, StreamedExperts};
 use apxinf_core::{Error, Result};
 use apxinf_mlx::{
     exact_gemv::{ExactGemvKernels, VerifyHeadScreen},
@@ -350,7 +351,12 @@ pub enum AttnLayoutWeights {
     },
 }
 
-/// Complete weights and prepared copies for one physical Inkling-2 layer (`0..24`).
+pub(super) enum LayerExperts {
+    Resident { w13: ExpertProjWeight, w2: ExpertProjWeight },
+    Streamed(Box<StreamedExperts>),
+}
+
+/// Complete weights and prepared copies for one physical Inkling-2 layer.
 pub struct LayerWeights {
     pub layer_idx: usize,
     pub sliding: bool,
@@ -390,11 +396,21 @@ pub struct LayerWeights {
     pub router_bias: Array,              // [E] F32
     pub top_k: usize,
     pub route_scale: f32,
-    pub w13: ExpertProjWeight,
-    pub w2: ExpertProjWeight,
+    pub(super) experts: LayerExperts,
 }
 
-/// Full loaded Inkling-2-Mini model weights on Metal.
+impl LayerWeights {
+    pub(super) fn resident_experts(&self) -> Result<(&ExpertProjWeight, &ExpertProjWeight)> {
+        match &self.experts {
+            LayerExperts::Resident { w13, w2 } => Ok((w13, w2)),
+            LayerExperts::Streamed(_) => Err(Error::Contract(
+                "compiled Inkling-2 execution requires resident experts",
+            )),
+        }
+    }
+}
+
+/// Text weights for either Inkling-2 execution mode on Metal.
 pub struct Inkling2Weights {
     pub embed: LinearWeight,
     pub embed_norm: Array,
@@ -906,6 +922,9 @@ pub fn build_verify_head_screen(
 
 impl Inkling2Weights {
     pub fn load(stream: &Stream, dir: &Path, config: &Config) -> Result<Self> {
+        if config.model_type == "inkling2" {
+            return Err(Error::Contract("refusing to load all Small experts into memory"));
+        }
         let shards = find_model_shards(dir)?;
         // Never load vision_tower / model.visual tensors during text-only loading.
         let raw = load_safetensors(stream, &shards, |name| {
@@ -913,12 +932,26 @@ impl Inkling2Weights {
         })?;
 
         let is_orig = raw.keys().any(|k| k.starts_with(ORIG_PREFIX));
-        let mut weights = if is_orig {
+        let weights = if is_orig {
             sanitize_original_weights(stream, config, raw)?
         } else {
             raw
         };
 
+        Self::prepare(stream, config, weights, None)
+    }
+
+    pub(super) fn load_streamed(stream: &Stream, dir: &Path, config: &Config) -> Result<Self> {
+        let (weights, experts) = expert_store::load(stream, dir, config)?;
+        Self::prepare(stream, config, weights, Some(experts.into_iter()))
+    }
+
+    fn prepare(
+        stream: &Stream,
+        config: &Config,
+        mut weights: HashMap<String, Array>,
+        mut streamed: Option<std::vec::IntoIter<StreamedExperts>>,
+    ) -> Result<Self> {
         let text = &config.text_config;
         let embed = take_linear(&mut weights, "model.embed", config)?;
         let embed_norm = pop(&mut weights, "model.embed_norm.weight")?;
@@ -1127,20 +1160,18 @@ impl Inkling2Weights {
                 None
             };
 
-            let w13 = take_expert_proj(
-                &mut weights,
-                &format!("{pre}mlp.experts.w13"),
-                config,
-                idx,
-                "w13",
-            )?;
-            let w2 = take_expert_proj(
-                &mut weights,
-                &format!("{pre}mlp.experts.w2"),
-                config,
-                idx,
-                "w2",
-            )?;
+            let experts = if let Some(layers) = &mut streamed {
+                let layer = layers.next().ok_or(Error::Contract("missing streamed layer"))?;
+                LayerExperts::Streamed(Box::new(layer))
+            } else {
+                let projection = |weights: &mut _, name: &str| {
+                    take_expert_proj(weights, &format!("{pre}mlp.experts.{name}"), config, idx, name)
+                };
+                LayerExperts::Resident {
+                    w13: projection(&mut weights, "w13")?,
+                    w2: projection(&mut weights, "w2")?,
+                }
+            };
 
             layers.push(Rc::new(LayerWeights {
                 layer_idx: idx,
@@ -1181,8 +1212,7 @@ impl Inkling2Weights {
                 router_bias,
                 top_k: text.num_experts_per_tok,
                 route_scale: text.route_scale,
-                w13,
-                w2,
+                experts,
             }));
         }
 

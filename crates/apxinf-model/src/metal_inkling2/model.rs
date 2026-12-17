@@ -11,7 +11,7 @@ use super::{
     config::Config,
     draft::{DSparkDraft, DraftSampling, DraftState},
     ngram::ngram_copy_proposal,
-    weights::{AttnLayoutWeights, Inkling2Weights, LayerWeights},
+    weights::{AttnLayoutWeights, Inkling2Weights, LayerExperts, LayerWeights},
     Variant,
 };
 use crate::{
@@ -1077,12 +1077,13 @@ fn layer_post_compiled_body(
         let rwt = layer.router_weight.transpose(&[1, 0])?;
         flat.cast(MlxDType::F32)?.matmul(&rwt)?
     };
+    let (w13, w2) = layer.resident_experts()?;
     let dedup = exact
         && length > 1
-        && MoeKernels::dedup_qmv_supported(layer.w13.mode, &layer.w13.weight, layer.w13.bits, &flat)
-        && MoeKernels::dedup_qmv_supported(layer.w2.mode, &layer.w2.weight, layer.w2.bits, &flat);
+        && MoeKernels::dedup_qmv_supported(w13.mode, &w13.weight, w13.bits, &flat)
+        && MoeKernels::dedup_qmv_supported(w2.mode, &w2.weight, w2.bits, &flat);
     let r2_epi = (dedup || (!exact && length == 1))
-        && MoeKernels::dedup_qmv_supported(layer.w13.mode, &layer.w13.weight, layer.w13.bits, &flat);
+        && MoeKernels::dedup_qmv_supported(w13.mode, &w13.weight, w13.bits, &flat);
 
     let use_slots = dedup_gpu > 0 && length >= slot_m4_min_rows() && r2_epi && dedup;
     let (inds, weights, plan_m4) = if use_slots {
@@ -1104,19 +1105,19 @@ fn layer_post_compiled_body(
     };
 
     let act = if let Some((ref plan, s_cap)) = plan_m4 {
-        let nv13 = layer.w13.mode == QuantMode::Nvfp4;
+        let nv13 = w13.mode == QuantMode::Nvfp4;
         kernels.moe.gather_qmv_swiglu_slot_m4(
             &flat,
-            &layer.w13.weight,
-            &layer.w13.scales,
+            &w13.weight,
+            &w13.scales,
             plan,
             s_cap,
             length,
             layer.top_k,
-            layer.w13.bits,
-            layer.w13.group_size,
+            w13.bits,
+            w13.group_size,
             if nv13 {
-                layer.w13.global_scale.as_ref()
+                w13.global_scale.as_ref()
             } else {
                 None
             },
@@ -1125,16 +1126,16 @@ fn layer_post_compiled_body(
             &consts.ucap,
         )?
     } else if r2_epi {
-        let nv13 = layer.w13.mode == QuantMode::Nvfp4;
+        let nv13 = w13.mode == QuantMode::Nvfp4;
         kernels.moe.gather_qmv_swiglu(
             &flat,
-            &layer.w13.weight,
-            &layer.w13.scales,
+            &w13.weight,
+            &w13.scales,
             &inds,
-            layer.w13.bits,
-            layer.w13.group_size,
+            w13.bits,
+            w13.group_size,
             if nv13 {
-                layer.w13.global_scale.as_ref()
+                w13.global_scale.as_ref()
             } else {
                 None
             },
@@ -1144,21 +1145,19 @@ fn layer_post_compiled_body(
         )?
     } else {
         let xe = flat.reshape(&[b * length, 1, 1, hidden])?;
-        let y13 = layer
-            .w13
-            .gather_qmm(&xe, Some(lhs13), &inds, false)?;
-        if layer.w13.mode == QuantMode::Nvfp4 {
+        let y13 = w13.gather_qmm(&xe, Some(lhs13), &inds, false)?;
+        if w13.mode == QuantMode::Nvfp4 {
             kernels.moe.moe_swiglu_scaled(
                 &y13,
                 &inds,
-                layer.w13.global_scale.as_ref(),
+                w13.global_scale.as_ref(),
                 Some(&consts.nvfp4_inv),
                 &consts.gcap,
                 &consts.ucap,
             )?
         } else {
             let two_i = *y13.shape().last().unwrap();
-            let s13 = layer.w13.post_scale(&inds, &consts.nvfp4_inv)?;
+            let s13 = w13.post_scale(&inds, &consts.nvfp4_inv)?;
             let y13 = if let Some(sc) = s13 {
                 let mut sc_sh = sc.shape().to_vec();
                 sc_sh.push(1);
@@ -1186,32 +1185,32 @@ fn layer_post_compiled_body(
         let act2 = act.reshape(&[b * length * layer.top_k, inter])?;
         kernels.moe.gather_qmv_slot_m4(
             &act2,
-            &layer.w2.weight,
-            &layer.w2.scales,
+            &w2.weight,
+            &w2.scales,
             plan,
             s_cap,
             length,
             layer.top_k,
-            layer.w2.bits,
-            layer.w2.group_size,
+            w2.bits,
+            w2.group_size,
         )?
     } else if dedup {
         let inter = *act.shape().last().unwrap();
         let act2 = act.reshape(&[b * length * layer.top_k, inter])?;
         kernels.moe.gather_qmv_dedup(
             &act2,
-            &layer.w2.weight,
-            &layer.w2.scales,
+            &w2.weight,
+            &w2.scales,
             &inds,
-            layer.w2.bits,
-            layer.w2.group_size,
+            w2.bits,
+            w2.group_size,
             true,
         )?
     } else {
-        layer.w2.gather_qmm(&act, Some(lhs2), &inds, false)?
+        w2.gather_qmm(&act, Some(lhs2), &inds, false)?
     };
 
-    let nv2 = layer.w2.mode == QuantMode::Nvfp4;
+    let nv2 = w2.mode == QuantMode::Nvfp4;
     let m = kernels
         .moe
         .moe_combine_rows(
@@ -1219,7 +1218,7 @@ fn layer_post_compiled_body(
             &weights,
             &inds,
             if nv2 {
-                layer.w2.global_scale.as_ref()
+                w2.global_scale.as_ref()
             } else {
                 None
             },
@@ -1269,16 +1268,8 @@ impl MetalInkling2 {
             return Err(Error::UnsupportedDevice(device));
         }
         let config = Config::from_json(&std::fs::read_to_string(dir.join("config.json"))?)?;
-        let variant = match variant_opt {
-            None | Some("auto") => {
-                if config.is_mlx_quantized() {
-                    Variant::Oq4eMtp
-                } else {
-                    Variant::Nvfp4Mixed
-                }
-            }
-            Some(other) => Variant::parse(Some(other))?,
-        };
+        let variant = Variant::resolve(&config, variant_opt)?;
+        let streamed = variant == Variant::Oq4eStream;
         let stream = backend.stream().clone();
         let parse_qbits = |var: &str| -> Option<i32> {
             let raw = std::env::var(var).ok()?;
@@ -1290,7 +1281,15 @@ impl MetalInkling2 {
         };
         let dense_quant = parse_qbits("APXINF_INKLING2_DENSE_QUANT");
         let head_quant = parse_qbits("APXINF_INKLING2_HEAD_QUANT");
-        let mut weights = Inkling2Weights::load(&stream, dir, &config)?;
+        let quant_global_q8 = std::env::var("APXINF_INKLING2_KV_QUANT")
+            .map(|v| v.eq_ignore_ascii_case("q8") || v == "8")
+            .unwrap_or(false);
+        variant.validate_quantization(dense_quant, head_quant, quant_global_q8)?;
+        let mut weights = if streamed {
+            Inkling2Weights::load_streamed(&stream, dir, &config)?
+        } else {
+            Inkling2Weights::load(&stream, dir, &config)?
+        };
         if dense_quant.is_some() || head_quant.is_some() {
             weights.quantize_dense_projections(&stream, dense_quant, head_quant)?;
         }
@@ -1316,9 +1315,6 @@ impl MetalInkling2 {
             .iter()
             .map(|l| if swa_ring { l.window } else { 0 })
             .collect();
-        let quant_global_q8 = std::env::var("APXINF_INKLING2_KV_QUANT")
-            .map(|v| v.eq_ignore_ascii_case("q8") || v == "8")
-            .unwrap_or(false);
         let cache = ModelCache::new_with_quant(
             &schedule,
             &n_kv_per_layer,
@@ -1328,7 +1324,11 @@ impl MetalInkling2 {
         );
         let core_start = config.text_config.loop_config.as_ref().map(|lc| lc.core_start);
 
-        let draft = DSparkDraft::load_if_present(&stream, dir, &config, &weights)?;
+        let draft = if streamed {
+            None
+        } else {
+            DSparkDraft::load_if_present(&stream, dir, &config, &weights)?
+        };
         let disable_mtp = std::env::var_os("APXINF_INKLING2_DISABLE_MTP")
             .is_some_and(|v| v == "1");
         let mtp_enabled = draft.is_some() && !disable_mtp;
@@ -1459,6 +1459,10 @@ impl MetalInkling2 {
             model.warm_verify_shapes(&warm_rows)?;
         }
         Ok(model)
+    }
+
+    fn is_streamed(&self) -> bool {
+        self.variant == Variant::Oq4eStream
     }
 
     pub fn config(&self) -> &Config {
@@ -2350,6 +2354,16 @@ impl MetalInkling2 {
             layer.top_k,
             layer.route_scale,
         )?;
+        // Local indices address both compact matrices and their matching
+        // global scales. Routing probabilities stay in token order.
+        let active;
+        let (w13, w2, inds) = match &layer.experts {
+            LayerExperts::Resident { w13, w2 } => (w13, w2, inds),
+            LayerExperts::Streamed(experts) => {
+                active = experts.gather(stream, &inds)?;
+                (&active.0, &active.1, active.2)
+            }
+        };
         let do_sort = inds.numel() >= 64;
         let (xe, idx, inv) = if do_sort {
             let flat_idx = inds.reshape(&[inds.numel()])?;
@@ -2365,14 +2379,14 @@ impl MetalInkling2 {
             (flat.reshape(&[b * length, 1, 1, hidden])?, inds.clone(), None)
         };
 
-        let y13 = layer.w13.gather_qmm(&xe, None, &idx, do_sort)?;
+        let y13 = w13.gather_qmm(&xe, None, &idx, do_sort)?;
         let act = if pf && do_sort {
-            let nv13 = layer.w13.mode == QuantMode::Nvfp4;
+            let nv13 = w13.mode == QuantMode::Nvfp4;
             self.kernels.moe.prefill_moe_swiglu_v4(
                 &y13,
                 &idx,
                 if nv13 {
-                    layer.w13.global_scale.as_ref()
+                    w13.global_scale.as_ref()
                 } else {
                     None
                 },
@@ -2381,7 +2395,7 @@ impl MetalInkling2 {
                 &self.consts.ucap,
             )?
         } else {
-            let y13 = if let Some(sc) = layer.w13.post_scale(&idx, &self.consts.nvfp4_inv)? {
+            let y13 = if let Some(sc) = w13.post_scale(&idx, &self.consts.nvfp4_inv)? {
                 let mut sc_sh = sc.shape().to_vec();
                 sc_sh.push(1);
                 sc_sh.push(1);
@@ -2404,9 +2418,9 @@ impl MetalInkling2 {
             softcapped_swiglu_eager(&g, &u, &self.consts.gcap, &self.consts.ucap)?
         };
 
-        let z = layer.w2.gather_qmm(&act, None, &idx, do_sort)?;
+        let z = w2.gather_qmm(&act, None, &idx, do_sort)?;
         let m_flat = if pf && do_sort {
-            let s2_opt = layer.w2.post_scale(&inds, &self.consts.nvfp4_inv)?;
+            let s2_opt = w2.post_scale(&inds, &self.consts.nvfp4_inv)?;
             self.kernels
                 .moe
                 .moe_combine_sorted(&z, inv.as_ref().unwrap(), &weights, s2_opt.as_ref())?
@@ -2417,7 +2431,7 @@ impl MetalInkling2 {
             } else {
                 z.reshape(&[b * length, layer.top_k, hidden])?
             };
-            let w_eff = if let Some(s2_p) = layer.w2.post_scale(&inds, &self.consts.nvfp4_inv)? {
+            let w_eff = if let Some(s2_p) = w2.post_scale(&inds, &self.consts.nvfp4_inv)? {
                 weights.mul(&s2_p)?
             } else {
                 weights
@@ -2450,6 +2464,11 @@ impl MetalInkling2 {
             } else {
                 win
             };
+            if slot == 3 && self.is_streamed() {
+                // Materialize both MoE consumers. The next routing read fences
+                // this stream before the next layer gathers its expert rows.
+                stream.async_eval(&[out_h.clone(), tail.clone()])?;
+            }
             visit_cache.conv[slot] = ConvSlotState::Array(tail);
         }
         visit_cache.verify_windows = None;
@@ -2480,12 +2499,10 @@ impl MetalInkling2 {
             .embed(tokens)?
             .fast_rms_norm(&self.weights.embed_norm, self.config.text_config.rms_norm_eps)?;
         let length = h.shape()[1];
-        let use_compiled_decode =
-            !exact_verify && length == 1 && self.cache.visits[0].kv.is_allocated();
-        let use_exact_verify = exact_verify
-            && length > 1
-            && length <= VERIFY_MAX_ROWS
-            && self.cache.visits[0].kv.is_allocated();
+        // Compiled resident blocks cannot capture host routing or file I/O.
+        let compiled = !self.is_streamed() && self.cache.visits[0].kv.is_allocated();
+        let use_compiled_decode = compiled && !exact_verify && length == 1;
+        let use_exact_verify = compiled && exact_verify && length > 1 && length <= VERIFY_MAX_ROWS;
         let split = if use_exact_verify || use_compiled_decode {
             self.v_split_visits
         } else {
@@ -2907,18 +2924,19 @@ impl MetalInkling2 {
                     let mut outs = Vec::with_capacity(layer_routed.len());
                     for (lidx, inds, wts) in &layer_routed {
                         let layer = &self.weights.layers[*lidx];
-                        let nv13 = layer.w13.mode == QuantMode::Nvfp4;
-                        let nv2 = layer.w2.mode == QuantMode::Nvfp4;
+                        let (w13, w2) = layer.resident_experts()?;
+                        let nv13 = w13.mode == QuantMode::Nvfp4;
+                        let nv2 = w2.mode == QuantMode::Nvfp4;
                         let (gs13, c13) = if nv13 {
                             (
-                                layer.w13.global_scale.as_ref(),
+                                w13.global_scale.as_ref(),
                                 Some(&self.consts.nvfp4_inv),
                             )
                         } else {
                             (None, None)
                         };
                         let (gs2, c2) = if nv2 {
-                            (layer.w2.global_scale.as_ref(), Some(&self.consts.nvfp4_inv))
+                            (w2.global_scale.as_ref(), Some(&self.consts.nvfp4_inv))
                         } else {
                             (None, None)
                         };
@@ -2931,14 +2949,14 @@ impl MetalInkling2 {
                             )?;
                             let act = self.kernels.moe.gather_qmv_swiglu_slot_m4(
                                 &xm,
-                                &layer.w13.weight,
-                                &layer.w13.scales,
+                                &w13.weight,
+                                &w13.scales,
                                 &plan,
                                 s_cap,
                                 r,
                                 layer.top_k,
-                                layer.w13.bits,
-                                layer.w13.group_size,
+                                w13.bits,
+                                w13.group_size,
                                 gs13,
                                 c13,
                                 &self.consts.gcap,
@@ -2948,23 +2966,23 @@ impl MetalInkling2 {
                             let act2 = act.reshape(&[r * layer.top_k, inter])?;
                             self.kernels.moe.gather_qmv_slot_m4(
                                 &act2,
-                                &layer.w2.weight,
-                                &layer.w2.scales,
+                                &w2.weight,
+                                &w2.scales,
                                 &plan,
                                 s_cap,
                                 r,
                                 layer.top_k,
-                                layer.w2.bits,
-                                layer.w2.group_size,
+                                w2.bits,
+                                w2.group_size,
                             )?
                         } else {
                             let act = self.kernels.moe.gather_qmv_swiglu(
                                 &xm,
-                                &layer.w13.weight,
-                                &layer.w13.scales,
+                                &w13.weight,
+                                &w13.scales,
                                 inds,
-                                layer.w13.bits,
-                                layer.w13.group_size,
+                                w13.bits,
+                                w13.group_size,
                                 gs13,
                                 c13,
                                 &self.consts.gcap,
@@ -2974,11 +2992,11 @@ impl MetalInkling2 {
                             let act2 = act.reshape(&[r * layer.top_k, inter])?;
                             self.kernels.moe.gather_qmv_dedup(
                                 &act2,
-                                &layer.w2.weight,
-                                &layer.w2.scales,
+                                &w2.weight,
+                                &w2.scales,
                                 inds,
-                                layer.w2.bits,
-                                layer.w2.group_size,
+                                w2.bits,
+                                w2.group_size,
                                 true,
                             )?
                         };
@@ -4083,8 +4101,8 @@ impl MetalInkling2 {
     /// Prefix reuse is opt-in (`APXINF_INKLING2_PREFIX_CACHE=1`). Checkpoints
     /// capture exact 48x4 short-conv states at prefill boundaries so restoring
     /// a cached prefix reproduces both KV and short-conv states exactly.
-    fn prefix_cache_enabled() -> bool {
-        std::env::var("APXINF_INKLING2_PREFIX_CACHE")
+    fn prefix_cache_enabled(&self) -> bool {
+        !self.is_streamed() && std::env::var("APXINF_INKLING2_PREFIX_CACHE")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false)
     }
@@ -4114,7 +4132,7 @@ impl MetalInkling2 {
     /// Find the highest exact `(pos, conv)` checkpoint whose prefix matches `tokens`.
     /// Always leaves at least 1 token in `tokens` to compute final prefill logits.
     fn best_prefix_checkpoint(&self, tokens: &[u32]) -> Option<usize> {
-        if !Self::prefix_cache_enabled()
+        if !self.prefix_cache_enabled()
             || self.cached_kv_valid == 0
             || self.cached_prompt_tokens.is_empty()
             || self.conv_checkpoints.is_empty()
@@ -4461,7 +4479,7 @@ impl LlmTrait for MetalInkling2 {
 
         // Prefix-cache: snap to the highest exact (KV + short-conv) checkpoint
         // matching `token_ids` so all 48x4 recurrent conv states are restored cleanly.
-        let pc_enabled = Self::prefix_cache_enabled();
+        let pc_enabled = self.prefix_cache_enabled();
         let reuse = if let Some(cp_idx) = self.best_prefix_checkpoint(token_ids) {
             let (cp_pos, cp_conv) = {
                 let cp = &self.conv_checkpoints[cp_idx];
@@ -4601,7 +4619,10 @@ impl LlmTrait for MetalInkling2 {
     }
 
     fn reset(&mut self) {
-        // Preserve KV cache for potential prefix reuse. The framework calls
+        if self.is_streamed() {
+            self.invalidate_cache();
+        }
+        // Resident models preserve KV for potential prefix reuse. The framework calls
         // reset() before every generation; we defer the actual cache clear
         // to prefill() where we can compare the new prompt against the cached
         // one and skip the common prefix.
@@ -4616,6 +4637,14 @@ impl LlmTrait for MetalInkling2 {
     }
 
     fn preparation_status(&self) -> TextPreparationStatus {
+        if self.is_streamed() {
+            return TextPreparationStatus {
+                implementation: "metal_inkling2",
+                variant: Some(self.variant.name()),
+                max_decode_rows: Some(1),
+                ..TextPreparationStatus::default()
+            };
+        }
         let mut scopes = vec![TextCompilationScope::DecoderBlock];
         if self.draft.is_some() {
             scopes.push(TextCompilationScope::DraftProposal);
@@ -4623,10 +4652,7 @@ impl LlmTrait for MetalInkling2 {
         TextPreparationStatus {
             state: TextPreparationState::Ready,
             implementation: "metal_inkling2",
-            variant: Some(match self.variant {
-                Variant::Nvfp4Mixed => "nvfp4-mixed",
-                Variant::Oq4eMtp => "oq4e-mtp",
-            }),
+            variant: Some(self.variant.name()),
             compiled_scopes: scopes,
             prepared_prompt_tokens: self.planned_tokens,
             prepared_sequence_lengths: vec![1, 2, 3],
@@ -4794,6 +4820,9 @@ impl MetalInkling2 {
         prompt_ids: &[u32],
         max_new_tokens: usize,
     ) -> Result<u32> {
+        if self.is_streamed() {
+            return Err(Error::Contract("oq4e-stream requires a single text request"));
+        }
         if prompt_ids.is_empty() {
             return Err(Error::Contract("prefill_batch_slot requires non-empty prompt"));
         }
@@ -4846,6 +4875,9 @@ impl MetalInkling2 {
         slots: &mut [BatchRequestState],
         tokens: &[u32],
     ) -> Result<Vec<u32>> {
+        if self.is_streamed() {
+            return Err(Error::Contract("oq4e-stream requires a single text request"));
+        }
         let batch = slots.len();
         if batch == 0 || batch != tokens.len() || batch > VERIFY_MAX_ROWS {
             return Err(Error::Contract(

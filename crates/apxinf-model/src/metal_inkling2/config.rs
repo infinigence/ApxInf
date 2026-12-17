@@ -89,6 +89,8 @@ pub struct LoopConfig {
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct TextConfig {
+    // Small only carries the family tag at the top level.
+    #[serde(default)]
     pub model_type: String,
     #[serde(default = "default_max_length")]
     pub model_max_length: usize,
