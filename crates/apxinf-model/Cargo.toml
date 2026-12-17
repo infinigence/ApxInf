@@ -7,6 +7,7 @@ license = "Apache-2.0"
 [dependencies]
 apxinf-core = { path = "../apxinf-core" }
 apxinf-cpu = { path = "../apxinf-cpu" }
+apxinf-ascend = { path = "../apxinf-ascend", optional = true }
 apxinf-mlx = { path = "../apxinf-mlx", optional = true }
 apxinf-coreml = { path = "../apxinf-coreml", optional = true }
 apxinf-cuda-new = { path = "../apxinf-cuda-new", optional = true }
@@ -51,6 +52,11 @@ pi05-only = ["cuda"]
 # AMD ROCm/HIP inference, independent of both CUDA features: either, both or
 # neither can be enabled.
 hip = ["dep:apxinf-hip"]
+# Huawei Ascend NPU inference through CANN/ACL, independent of the CUDA and HIP
+# features: any of them may be enabled together, and a process then holds
+# several backends at once.
+ascend = ["dep:apxinf-ascend"]
+ascend-910b-fusions = ["ascend", "apxinf-ascend/910b-fusions"]
 
 [[example]]
 name = "pi05_bench"
@@ -63,6 +69,10 @@ required-features = ["cuda"]
 [[example]]
 name = "pi05_hip_bench"
 required-features = ["hip"]
+
+[[example]]
+name = "pi05_ascend_bench"
+required-features = ["ascend"]
 
 [[example]]
 name = "gr00t_bench"
