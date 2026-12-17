@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::rc::Rc;
 
 use apxinf_core::{DType, Result, Tensor};
@@ -18,6 +19,11 @@ use crate::{CudaBuffer, CudaContext, HostMappedBuffer};
 pub struct KvCacheDecodeMeta {
     storage: Rc<HostMappedBuffer>,
     key_capacity: usize,
+    /// Most recently published `[valid_key_tokens, query_start]`. Shared by
+    /// clones so repeated updates with unchanged values (one per decoder layer
+    /// in the eager path) do not rewrite host-mapped words while a kernel may
+    /// still be reading them.
+    published: Rc<Cell<Option<(u32, u32)>>>,
 }
 
 impl KvCacheDecodeMeta {
@@ -51,6 +57,7 @@ impl KvCacheDecodeMeta {
                     .map_err(apxinf_core::Error::Cuda)?,
             ),
             key_capacity,
+            published: Rc::new(Cell::new(None)),
         })
     }
 
@@ -75,9 +82,15 @@ impl KvCacheDecodeMeta {
             .map_err(|_| invalid("valid_key_tokens exceeds decode metadata limits"))?;
         let query_start = u32::try_from(query_start)
             .map_err(|_| invalid("query_start exceeds decode metadata limits"))?;
+        let pair = (valid_key_tokens, query_start);
+        if self.published.get() == Some(pair) {
+            return Ok(());
+        }
         self.storage
             .write_u32s(&[valid_key_tokens, query_start])
-            .map_err(apxinf_core::Error::Cuda)
+            .map_err(apxinf_core::Error::Cuda)?;
+        self.published.set(Some(pair));
+        Ok(())
     }
 }
 
@@ -392,6 +405,9 @@ pub fn decode_attention(
         return Err(invalid(format!(
             "FA2 decode workspace has {workspace_bytes} bytes, need {required}"
         )));
+    }
+    if crate::workspace::is_measurement() {
+        return Ok(());
     }
     unsafe {
         status::check(abi::apxinf_decode_attention(

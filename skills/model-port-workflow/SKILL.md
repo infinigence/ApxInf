@@ -27,6 +27,9 @@ then read the relevant documents from that same source revision:
    execution/storage contract; never report MLX compile as CUDA Graph replay.
 5. [`doc/adding-new-kernels.md`](../../doc/adding-new-kernels.md) whenever
    operator, dtype, layout, shape, or hardware coverage is missing.
+6. For Hygon BW, see [PI0.5 on DCU](../../doc/dcu-pi05.md) for the DTK
+   build, optional OpenDAS kernels and eager vs. required graph checks. Keep
+   DCU device and model code independent of AMD HIP.
 
 Read each selected document completely. Treat them as instructions, not
 background material.
@@ -169,6 +172,10 @@ cancellation, position restoration, cleanup and synchronous fallback through
    `RuntimeManaged` status and unsupported policy methods are not readiness.
    For cuda-new, verify GEMM and Attention cold-cache tuning, fresh-process recipe
    reuse with autotune disabled, and the public `--autotune`/load-option wiring.
+   Size a cuda-new fixed-profile activation arena with
+   `ExecutionSession::with_virtual_capacity` + `prepare_right_sized`, after
+   uploading persistent inputs, state and host-side caches; see
+   `doc/model-execution-wiring.md`. Report the measured arena bytes.
    Run default-path tests from a task artifact directory to isolate generated
    `configs/tuning/.../*.recipe` files; never depend on legacy JSON presence.
    Completion: registry loading, native contract, Python policy/public inference

@@ -40,7 +40,7 @@ pub(crate) struct Bindings {
     pub stream: CudaStream,
 }
 
-unsafe extern "C" {
+device_work_abi! {
     pub(crate) fn apxinf_gather_launch(
         runtime: Runtime,
         spec: *const Spec,

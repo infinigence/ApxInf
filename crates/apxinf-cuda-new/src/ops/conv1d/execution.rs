@@ -42,6 +42,14 @@ pub(super) fn execute(ctx: &CudaContext, normalized: Normalized) -> Result<()> {
         output: normalized.bindings.output as usize,
         stream: normalized.bindings.stream as usize,
     };
+    if crate::workspace::is_measurement() {
+        // Mirror the prepare traversal, whose cached execution keeps these
+        // arena leases until the session ends; no native plan is created.
+        if crate::workspace::lookup_execution::<_, Vec<CudaBuffer>>(&key).is_none() {
+            crate::workspace::store_execution(key, Rc::new(normalized.storage));
+        }
+        return Ok(());
+    }
     let execution =
         if let Some(execution) = crate::workspace::lookup_execution::<_, Execution>(&key) {
             // The preparation traversal moved these bindings into the cached

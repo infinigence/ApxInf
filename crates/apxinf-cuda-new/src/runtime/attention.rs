@@ -403,6 +403,9 @@ pub fn softmax_into(
         &[("scores", scores, bytes), ("output", output, bytes)],
     )?;
     require_address(ctx, "attention softmax", "position", position, 4)?;
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
     check_cuda(unsafe {
         abi::apxinf_attention_fixed_decode_softmax_decode_f32(
             scores.ptr(),
@@ -459,6 +462,9 @@ pub fn flash_into(
         ],
     )?;
     require_address(ctx, "flash attention", "position", position, 4)?;
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
     check_cuda(unsafe {
         abi::apxinf_attention_fixed_decode_flash_attn_decode_bf16(
             query.ptr(),

@@ -1,6 +1,7 @@
 //! LLM model architectures and abstractions.
 
 mod accelerator;
+pub mod asr_trait;
 pub mod auto;
 pub mod builtin;
 pub mod cuda_cosmos_policy;
@@ -21,6 +22,8 @@ pub mod gr00t;
 pub mod hip_gr00t;
 #[cfg(feature = "hip")]
 pub mod hip_pi05;
+#[cfg(feature = "dcu")]
+pub mod dcu_pi05;
 pub mod image;
 pub mod vision_preprocess;
 pub mod llama;
@@ -43,6 +46,8 @@ pub mod pi05;
 pub mod pi0fast;
 pub mod profiling;
 #[cfg(feature = "cuda")]
+pub mod cuda_qwen3_asr;
+#[cfg(feature = "cuda")]
 pub mod qwen38;
 pub mod qwen3vl;
 pub mod qwen_drive;
@@ -54,6 +59,9 @@ pub mod video;
 pub mod vla;
 mod walloss;
 
+pub use asr_trait::{
+    AsrContract, AsrRequest, AsrSpec, AsrStopReason, AsrTrait, AsrTranscription, PreparedAsr,
+};
 pub use auto::{AutoModel, LoadOptions, LoadedModel, ModelPrecision, SyntheticWeights};
 pub use builtin::register_builtin_models;
 pub use d3::{
