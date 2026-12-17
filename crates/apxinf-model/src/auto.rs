@@ -581,6 +581,10 @@ impl AutoModel {
             .map_err(|error| Error::Other(format!("read {}: {error}", config_path.display())))?;
         let config: serde_json::Value = serde_json::from_str(&raw)
             .map_err(|error| Error::Other(format!("parse {}: {error}", config_path.display())))?;
+        #[cfg(feature = "cuda")]
+        if let Some(name) = crate::cuda_minicpm5::official_checkpoint_registry_name(&config) {
+            return Ok(name.to_owned());
+        }
         let model_type = config
             .get("model_type")
             .or_else(|| config.get("type").filter(|value| *value == "pi05"))
@@ -977,7 +981,13 @@ fn supports_model_variant(model_name: &str, device: Device) -> bool {
             | "minimax-h3"
             | "cuda_minimax_h3"
     ) || matches!(device, Device::Metal(_))
+        || (matches!(device, Device::Cuda(_))
+            && matches!(
+                model_name,
+                "minicpm5" | "cuda_minicpm5" | "minicpm5-cuda"
+            ))
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1149,7 +1159,6 @@ mod tests {
             "qwen3",
             "metal_qwen3",
             "qwen3-mlx",
-            "minicpm5",
             "metal_minicpm5",
             "minicpm5-mlx",
             "llama",
@@ -1161,6 +1170,11 @@ mod tests {
             assert!(supports_model_variant(name, Device::Metal(0)));
             assert!(!supports_model_variant(name, Device::Cpu));
             assert!(!supports_model_variant(name, Device::Cuda(0)));
+        }
+        for name in ["minicpm5", "cuda_minicpm5", "minicpm5-cuda"] {
+            assert!(supports_model_variant(name, Device::Metal(0)));
+            assert!(!supports_model_variant(name, Device::Cpu));
+            assert!(supports_model_variant(name, Device::Cuda(0)), "{name}");
         }
         assert!(supports_model_variant("pi05-cuda", Device::Cuda(0)));
         assert!(supports_model_variant("pi05-hip", Device::Hip(0)));
@@ -1285,6 +1299,17 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn minicpm5_cuda_is_registered_and_admits_bf16() {
+        register_builtin_models();
+        assert!(registry::get("cuda_minicpm5").is_some());
+        assert!(registry::get("minicpm5-cuda").is_some());
+        for name in ["minicpm5", "cuda_minicpm5", "minicpm5-cuda"] {
+            assert!(supports_model_variant(name, Device::Cuda(0)), "{name}");
+        }
+    }
+
     #[test]
     fn metal_names_resolve_without_double_prefixes() {
         for family in ["qwen3", "minicpm5"] {
@@ -1312,6 +1337,29 @@ mod tests {
         ));
         std::fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn official_minicpm5_config_is_not_detected_as_llama() {
+        let directory = temporary_directory("minicpm5-detection");
+        std::fs::write(
+            directory.join("config.json"),
+            crate::cuda_minicpm5::official_config_json(),
+        )
+        .unwrap();
+        assert_eq!(
+            AutoModel::detect_model_name(&directory).unwrap(),
+            "minicpm5"
+        );
+
+        std::fs::write(
+            directory.join("config.json"),
+            r#"{"model_type":"llama","hidden_size":4096,"num_hidden_layers":32}"#,
+        )
+        .unwrap();
+        assert_eq!(AutoModel::detect_model_name(&directory).unwrap(), "llama");
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

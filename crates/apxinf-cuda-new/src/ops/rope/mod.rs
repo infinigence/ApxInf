@@ -4,6 +4,7 @@ mod fixed;
 pub(crate) mod launch;
 mod multimodal;
 mod partial;
+mod prefill;
 mod qkv;
 mod rms_precomputed;
 mod rope;
@@ -13,6 +14,7 @@ pub use contracts::{RopeArgs, RopeSemantic};
 pub use decode::{
     decode_rope, decode_rotation, DecodeRopeArgs, DecodeRotationArgs, DecodeRotationPosition,
 };
+pub use prefill::{split_qkv_rope_append, SplitQkvRopeAppendArgs};
 pub use fixed::*;
 pub use multimodal::{
     multimodal_rope, split_qkv_axial_rope, split_qkv_mrope_cache, AxialRopeArgs, AxialRopeNumerics,
