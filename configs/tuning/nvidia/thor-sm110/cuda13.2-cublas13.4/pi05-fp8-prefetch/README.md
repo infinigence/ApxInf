@@ -13,20 +13,20 @@ cuBLASLt 13.4.1 and the ordinary automatically detected `sm_110` target
 multi-SM builds have different existing build fingerprints.
 
 Prepare the checkpoint's `calibration.json` through the normal FP8 calibration
-workflow, then add the recipe directory to the existing `--autotune` option:
+workflow, then run the benchmark from the repository root:
 
 ```bash
 python scripts/bench_pi05.py --model-dir /path/to/pi05_libero_base \
   --model-variant fp8_static --layer l1 --action-horizon 10 \
-  --warmup 10 --samples 50 \
-  --autotune configs/tuning/nvidia/thor-sm110/cuda13.2-cublas13.4
+  --warmup 10 --samples 50 --autotune
 ```
 
-Matching records are restored first. Only missing or invalidated keys are
-tuned and saved; enabling autotune does not retune a valid hit. Bare
-`--autotune` continues to use the normal hardware/toolkit directory. With
-autotuning disabled, matching recipes remain reusable under the existing
-inference policy. Leave prefetch overrides unset to use model defaults.
+Bare `--autotune` reads the default hardware/toolkit directory containing
+these recipes. Matching records are restored first, and only missing or
+invalidated keys are tuned and saved. Use `--autotune RECIPE_DIR` to read
+and write a different directory. With autotuning disabled, matching recipes
+remain reusable under the existing inference policy. Leave prefetch overrides
+unset to use model defaults.
 
 ## Verified measurements
 
@@ -34,13 +34,20 @@ On 2026-12-16, with 10 warmups and 50 measurements per process:
 
 | Entry point / boundary | P50 |
 |---|---:|
-| Existing `bench_pi05.py`, L1, command above | **31.44 ms** |
+| Existing `bench_pi05.py`, L1, explicit recipe directory | **31.44 ms** |
 | Native RGB input update + Graph replay + synchronization | **31.23 ms** |
 
 The Python command had autotuning enabled, but all requested operations came
 from recipe/memory-recipe hits: **zero actual tuning, zero fallback**, and all
 21 recipe file hashes remained unchanged. The native check also matched all
 320 frozen action values bit for bit and passed eager/Graph integrity.
+
+On 2026-12-17, bare `--autotune` measured **31.35 ms** L1 P50 and **31.90 ms**
+P95 with the same 10 warmups and 50 samples. The wheel was built from a fresh
+checkout using the top-level README. It previously measured 31.51 ms L1 P50
+with the release directory passed explicitly. The bare run recorded 21 disk
+recipe hits and 308 in-memory hits, with zero tuning or fallback and identical
+hashes for all 21 files before and after the run.
 
 These are different input/timing boundaries. L1 includes binding and action
 readback costs; the native measurement excludes them. Neither is the complete
