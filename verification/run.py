@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified entrypoint for ApxInf Verification checks."""
+"""Unified entrypoint for ApxInf verification checks."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import time
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-ALL_CATEGORIES = ("static", "self-tests", "python", "rust")
+ALL_CATEGORIES = ("static", "self-tests", "python", "rust", "audio")
 
 
 @dataclass(frozen=True)
@@ -23,9 +23,16 @@ class Check:
     cmd: tuple[str, ...]
     pythonpath: bool = False
     pyo3_abi_compat: bool = False
+    extra_env: tuple[tuple[str, str], ...] = ()
 
 
-def _python_env(base: dict[str, str], *, pythonpath: bool, pyo3_abi_compat: bool) -> dict[str, str]:
+def _python_env(
+    base: dict[str, str],
+    *,
+    pythonpath: bool,
+    pyo3_abi_compat: bool,
+    extra_env: tuple[tuple[str, str], ...] = (),
+) -> dict[str, str]:
     env = dict(base)
     if pythonpath:
         entries = [str(REPO_ROOT / "python/apxinf"), str(REPO_ROOT)]
@@ -47,12 +54,21 @@ def _python_env(base: dict[str, str], *, pythonpath: bool, pyo3_abi_compat: bool
                 major, minor = int(parts[0]), int(parts[1])
                 if (major, minor) >= (3, 13):
                     env["PYO3_USE_ABI3_FORWARD_COMPATIBILITY"] = "1"
+    for key, value in extra_env:
+        env.setdefault(key, value)
     return env
+
+
+def _audio_binary_path() -> Path:
+    target_root = Path(os.environ.get("CARGO_TARGET_DIR") or (REPO_ROOT / "target"))
+    if not target_root.is_absolute():
+        target_root = REPO_ROOT / target_root
+    return target_root / "debug" / "apxinf-audio-serve"
 
 
 def checks() -> list[Check]:
     py = sys.executable
-    return [
+    items: list[Check] = [
         Check(
             name="repo-contracts",
             category="static",
@@ -61,12 +77,12 @@ def checks() -> list[Check]:
         Check(
             name="cuda-new-architecture",
             category="static",
-            cmd=(py, str(REPO_ROOT / "scripts/check_cuda_new_architecture.py")),
+            cmd=(py, str(REPO_ROOT / "verification/checks/cuda_new_architecture.py")),
         ),
         Check(
             name="model-family-boundaries",
             category="static",
-            cmd=("bash", str(REPO_ROOT / "scripts/check_model_family_boundaries.sh")),
+            cmd=("bash", str(REPO_ROOT / "verification/checks/model_family_boundaries.sh")),
         ),
         Check(
             name="verification-self-tests",
@@ -90,20 +106,17 @@ def checks() -> list[Check]:
             pythonpath=True,
         ),
         Check(
-            name="root-python-tests",
+            name="verification-integration-tests",
             category="python",
             cmd=(
                 py,
                 "-m",
                 "pytest",
                 "-q",
-                "tests/test_calibrate_pi05.py",
-                "tests/test_calibrate_pi0fast.py",
-                "tests/test_calibration_framework.py",
-                "tests/test_eval_libero_norm_stats.py",
-                "tests/test_libero_observation.py",
-                "tests/test_validate_pi05_calibration.py",
-                "tests/test_pi05_openpi_websocket.py",
+                "verification/integration/benchmarks",
+                "verification/integration/calibration",
+                "verification/integration/eval",
+                "verification/integration/serving",
             ),
             pythonpath=True,
         ),
@@ -123,51 +136,196 @@ def checks() -> list[Check]:
             ),
         ),
         Check(
-            name="rust-public-entry-contracts",
-            category="rust",
-            cmd=("cargo", "test", "--locked", "-p", "apxinf-model", "--test", "public_entry_contracts"),
-        ),
-        Check(
-            name="rust-model-family-boundaries",
-            category="rust",
-            cmd=("cargo", "test", "--locked", "-p", "apxinf-model", "--test", "model_family_boundaries"),
-        ),
-        Check(
-            name="rust-cpu-pi05",
-            category="rust",
-            cmd=("cargo", "test", "--locked", "-p", "apxinf-model", "--test", "cpu_pi05"),
-        ),
-        Check(
-            name="rust-cuda-new-tests-check",
-            category="rust",
-            cmd=("cargo", "check", "--locked", "-p", "apxinf-cuda-new", "--tests"),
-        ),
-        Check(
-            name="rust-model-cuda-check",
-            category="rust",
+            name="pi05-reference-gate-tests",
+            category="python",
             cmd=(
-                "cargo",
-                "check",
-                "--locked",
+                py,
+                "-m",
+                "unittest",
+                "discover",
+                "-s",
+                "crates/apxinf-model/tests/pi05_reference",
                 "-p",
-                "apxinf-model",
-                "--features",
-                "cuda",
-                "--lib",
-                "--tests",
-                "--example",
-                "pi05_bench",
-                "--example",
-                "pi05_stage_dump",
+                "test_gate.py",
+                "-v",
             ),
         ),
         Check(
-            name="rust-apxinf-py-check",
+            name="pi05-reference-gate-policy",
+            category="python",
+            cmd=(py, "crates/apxinf-model/tests/pi05_reference/gate.py"),
+        ),
+        Check(
+            name="rust-fmt-serving",
             category="rust",
-            cmd=("cargo", "check", "--locked", "-p", "apxinf-py"),
-            pyo3_abi_compat=True,
+            cmd=("cargo", "fmt", "--package", "apxinf-serving", "--", "--check"),
+        ),
+        Check(
+            name="rust-core-and-cpu-libs",
+            category="rust",
+            cmd=("cargo", "test", "--locked", "-p", "apxinf-core", "-p", "apxinf-cpu", "-p", "apxinf-loader", "--lib"),
+        ),
+        Check(
+            name="rust-core-opaque-storage",
+            category="rust",
+            cmd=("cargo", "test", "--locked", "-p", "apxinf-core", "--features", "opaque-storage", "--test", "opaque_storage"),
+        ),
+        Check(
+            name="rust-tokenizer-lib",
+            category="rust",
+            cmd=("cargo", "test", "--locked", "-p", "apxinf-tokenizer", "--no-default-features", "--lib"),
+        ),
+        Check(
+            name="rust-tokenizer-json",
+            category="rust",
+            cmd=("cargo", "test", "--locked", "-p", "apxinf-tokenizer", "--features", "minijinja/json", "--lib"),
+        ),
+        Check(
+            name="rust-serving-contracts",
+            category="rust",
+            cmd=("cargo", "test", "--locked", "-p", "apxinf-serving", "--no-default-features"),
+        ),
+        Check(
+            name="rust-cli-server",
+            category="rust",
+            cmd=("cargo", "test", "--locked", "-p", "apxinf", "--features", "server", "--no-default-features"),
+        ),
+        Check(
+            name="rust-cli-default-check",
+            category="rust",
+            cmd=("cargo", "check", "--locked", "-p", "apxinf", "--no-default-features"),
+        ),
+        Check(
+            name="rust-model-lib-fast",
+            category="rust",
+            cmd=(
+                "cargo",
+                "test",
+                "--locked",
+                "-p",
+                "apxinf-model",
+                "--no-default-features",
+                "--lib",
+                "--",
+                "--skip",
+                "pi05::weights::host::tests::synthetic_weights_",
+            ),
+        ),
+        Check(
+            name="rust-model-integration",
+            category="rust",
+            cmd=(
+                "cargo",
+                "test",
+                "--locked",
+                "-p",
+                "apxinf-model",
+                "--no-default-features",
+                "--test",
+                "decision_api_compat",
+                "--test",
+                "unified_llm_input",
+                "--test",
+                "public_entry_contracts",
+                "--test",
+                "model_family_boundaries",
+                "--test",
+                "cpu_pi05",
+                "--test",
+                "pi05_reference_gate",
+            ),
+        ),
+        Check(
+            name="rust-model-vision-build",
+            category="rust",
+            cmd=("cargo", "test", "--locked", "-p", "apxinf-model", "--no-default-features", "--test", "vision_preprocessing", "--no-run"),
+        ),
+        Check(
+            name="rust-model-vision-offline",
+            category="rust",
+            cmd=("cargo", "test", "--offline", "--locked", "-p", "apxinf-model", "--no-default-features", "--test", "vision_preprocessing"),
         ),
     ]
+
+    if sys.platform != "darwin" or "MLX_ROOT" in os.environ:
+        items.extend(
+            [
+                Check(
+                    name="rust-mlx-feature-isolation",
+                    category="rust",
+                    cmd=("cargo", "check", "--locked", "--features", "mlx"),
+                ),
+                Check(
+                    name="rust-mlx-signpost-isolation",
+                    category="rust",
+                    cmd=("cargo", "check", "--locked", "--features", "mlx-signpost"),
+                ),
+            ]
+        )
+
+    items.extend(
+        [
+            Check(
+                name="rust-cuda-new-tests-check",
+                category="rust",
+                cmd=("cargo", "check", "--locked", "-p", "apxinf-cuda-new", "--tests"),
+            ),
+            Check(
+                name="rust-model-cuda-check",
+                category="rust",
+                cmd=(
+                    "cargo",
+                    "check",
+                    "--locked",
+                    "-p",
+                    "apxinf-model",
+                    "--features",
+                    "cuda",
+                    "--lib",
+                    "--tests",
+                    "--example",
+                    "pi05_bench",
+                    "--example",
+                    "pi05_stage_dump",
+                    "--example",
+                    "gr00t_bench",
+                ),
+            ),
+            Check(
+                name="rust-apxinf-py-check",
+                category="rust",
+                cmd=("cargo", "check", "--locked", "-p", "apxinf-py", "--tests"),
+                pyo3_abi_compat=True,
+            ),
+            Check(
+                name="rust-audio-serving",
+                category="audio",
+                cmd=("cargo", "test", "--locked", "-p", "apxinf-audio-serving"),
+            ),
+            Check(
+                name="rust-audio-serving-build",
+                category="audio",
+                cmd=("cargo", "build", "--locked", "-p", "apxinf-audio-serving", "--bin", "apxinf-audio-serve"),
+            ),
+            Check(
+                name="audio-serving-e2e",
+                category="audio",
+                cmd=(
+                    py,
+                    "-m",
+                    "unittest",
+                    "discover",
+                    "-s",
+                    "verification/integration/audio_serving",
+                    "-p",
+                    "test_*.py",
+                    "-v",
+                ),
+                extra_env=(("APXINF_AUDIO_BIN", str(_audio_binary_path())),),
+            ),
+        ]
+    )
+    return items
 
 
 def main() -> int:
@@ -191,6 +349,7 @@ def main() -> int:
             os.environ,
             pythonpath=check.pythonpath,
             pyo3_abi_compat=check.pyo3_abi_compat,
+            extra_env=check.extra_env,
         )
         proc = subprocess.run(check.cmd, cwd=REPO_ROOT, env=env, check=False)
         elapsed = time.perf_counter() - started
