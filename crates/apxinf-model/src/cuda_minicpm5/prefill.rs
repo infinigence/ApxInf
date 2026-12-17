@@ -12,7 +12,7 @@ use apxinf_core::{DType, Error, KvCache, Result, Shape, Tensor};
 
 use apxinf_cuda_new::{
     ops, CudaBuffer, CudaContext, CudaKvCache as CudaKVCache, CudaNewBackend as CudaBackend,
-    ExecutionSession,
+    CudaStream, ExecutionSession,
 };
 
 use super::decode_graph::{DecodeGraphConfig, DecodeGraphWeights};
@@ -42,6 +42,32 @@ const FUSED_SWIGLU_TILE_M: usize = 256;
 
 fn workspace_capacity(seq: usize) -> usize {
     seq.next_power_of_two().max(128)
+}
+
+#[cfg(test)]
+thread_local! {
+    static ALLOC_FAIL_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static ALLOC_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn counted_alloc(bytes: usize, device_id: usize, zero: bool) -> Result<CudaBuffer> {
+    #[cfg(test)]
+    {
+        let n = ALLOC_COUNT.with(|c| {
+            let n = c.get() + 1;
+            c.set(n);
+            n
+        });
+        if ALLOC_FAIL_AT.with(|f| f.get()) == Some(n) {
+            ALLOC_FAIL_AT.with(|f| f.set(None));
+            return Err(Error::Cuda("injected prefill alloc failure".into()));
+        }
+    }
+    if zero {
+        CudaBuffer::alloc_zeros(bytes, device_id).map_err(Error::Cuda)
+    } else {
+        CudaBuffer::alloc(bytes, device_id).map_err(Error::Cuda)
+    }
 }
 
 fn fuse_swiglu(dtype: DType, seq: usize) -> bool {
@@ -172,21 +198,21 @@ impl PrefillWorkspace {
         let kv = cfg.n_kv_heads * cfg.head_dim;
         let inter = cfg.intermediate_size;
         let fused_qkv = q_dim + 2 * kv;
-        let f = |n: usize| CudaBuffer::alloc_zeros(n * elem, device_id).map_err(Error::Cuda);
+        let zeros = |n: usize| counted_alloc(n * elem, device_id, true);
         if self.cap < cap {
-            self.tokens = Some(CudaBuffer::alloc(cap * 4, device_id).map_err(Error::Cuda)?);
-            self.x = Some(f(cap * hidden)?);
-            self.norm = Some(f(cap * hidden)?);
-            self.qkv = Some(f(cap * fused_qkv)?);
-            self.q = Some(f(cap * q_dim)?);
-            self.k = Some(f(cap * kv)?);
-            self.v = Some(f(cap * kv)?);
-            self.attn_proj = Some(f(cap * hidden)?);
-            self.ffn_norm = Some(f(cap * hidden)?);
-            self.gate_up = Some(f(cap * 2 * inter)?);
-            self.mlp_hidden = Some(f(cap * inter)?);
-            self.mlp_out = Some(f(cap * hidden)?);
-            self.logits = Some(f(cfg.vocab_size)?);
+            let tokens = counted_alloc(cap * 4, device_id, false)?;
+            let x = zeros(cap * hidden)?;
+            let norm = zeros(cap * hidden)?;
+            let qkv = zeros(cap * fused_qkv)?;
+            let q = zeros(cap * q_dim)?;
+            let k = zeros(cap * kv)?;
+            let v = zeros(cap * kv)?;
+            let attn_proj = zeros(cap * hidden)?;
+            let ffn_norm = zeros(cap * hidden)?;
+            let gate_up = zeros(cap * 2 * inter)?;
+            let mlp_hidden = zeros(cap * inter)?;
+            let mlp_out = zeros(cap * hidden)?;
+            let logits = zeros(cfg.vocab_size)?;
             let attn_elems = cap * q_dim;
             let needs_gather = !apxinf_cuda_new::FA2_DECODE
                 || cfg.dtype != DType::BF16
@@ -197,18 +223,38 @@ impl PrefillWorkspace {
             } else {
                 16
             };
-            self.attn_out = Some(f(attn_elems)?);
-            if self
+            let attn_out = zeros(attn_elems)?;
+            let gather = if self
                 .gather_k
                 .as_ref()
                 .map(CudaBuffer::len)
                 .unwrap_or(0)
                 < gather_elems * elem
             {
-                self.gather_k = Some(f(gather_elems)?);
-                self.gather_v = Some(f(gather_elems)?);
+                Some((zeros(gather_elems)?, zeros(gather_elems)?))
+            } else {
+                None
+            };
+            self.tokens = Some(tokens);
+            self.x = Some(x);
+            self.norm = Some(norm);
+            self.qkv = Some(qkv);
+            self.q = Some(q);
+            self.k = Some(k);
+            self.v = Some(v);
+            self.attn_proj = Some(attn_proj);
+            self.ffn_norm = Some(ffn_norm);
+            self.gate_up = Some(gate_up);
+            self.mlp_hidden = Some(mlp_hidden);
+            self.mlp_out = Some(mlp_out);
+            self.logits = Some(logits);
+            self.attn_out = Some(attn_out);
+            if let Some((gather_k, gather_v)) = gather {
+                self.gather_k = Some(gather_k);
+                self.gather_v = Some(gather_v);
             }
             self.cap = cap;
+            self.attn_session_key = None;
         }
         if self.attn_session.is_none() {
             self.attn_session =
@@ -218,7 +264,7 @@ impl PrefillWorkspace {
             let need = cap * cfg.vocab_size * elem;
             let have = self.logits_full.as_ref().map(CudaBuffer::len).unwrap_or(0);
             if have < need {
-                self.logits_full = Some(f(cap * cfg.vocab_size)?);
+                self.logits_full = Some(zeros(cap * cfg.vocab_size)?);
             }
         }
         Ok(())
@@ -703,13 +749,13 @@ impl PrefillWorkspace {
                 seq * vocab * elem,
             )?;
             ops::gemm::write(ctx, dtype, seq, vocab, hidden, 1.0, &norm, &ow, 0.0, &logits)?;
-            matrix(&logits, seq, vocab, dtype)
+            owned_matrix(&logits, seq, vocab, dtype, ctx.stream())
         } else {
             let last = view(&norm, (seq - 1) * hidden * elem, hidden * elem)?;
             let logits = self.logits.as_ref().unwrap();
             ops::gemm::write(ctx, dtype, 1, vocab, hidden, 1.0, &last, &ow, 0.0, logits)?;
             logits
-                .as_tensor(Shape::new(vec![1, vocab]), dtype)
+                .to_owned_tensor(Shape::new(vec![1, vocab]), dtype, ctx.stream())
                 .map_err(Error::Cuda)
         }
     }
@@ -722,6 +768,18 @@ fn view(buffer: &CudaBuffer, offset: usize, len: usize) -> Result<CudaBuffer> {
 fn matrix(buffer: &CudaBuffer, rows: usize, cols: usize, dtype: DType) -> Result<Tensor> {
     buffer
         .as_tensor(Shape::new(vec![rows, cols]), dtype)
+        .map_err(Error::Cuda)
+}
+
+fn owned_matrix(
+    buffer: &CudaBuffer,
+    rows: usize,
+    cols: usize,
+    dtype: DType,
+    stream: &CudaStream,
+) -> Result<Tensor> {
+    buffer
+        .to_owned_tensor(Shape::new(vec![rows, cols]), dtype, stream)
         .map_err(Error::Cuda)
 }
 
@@ -851,5 +909,35 @@ mod workspace_tests {
             long_cap * hidden * elem,
             "a 2048-token workspace reused for 129 tokens still needs the seq-length view"
         );
+    }
+
+    #[test]
+    fn grow_failure_keeps_previous_workspace_and_session_key() {
+        use super::{PrefillWorkspace, ALLOC_COUNT, ALLOC_FAIL_AT};
+        use crate::cuda_minicpm5::decode_graph::DecodeGraphConfig;
+        use apxinf_core::DType;
+
+        let ctx = apxinf_cuda_new::CudaContext::new(0).unwrap();
+        let cfg = DecodeGraphConfig::llama_like(
+            1, 2, 1, 8, 16, 32, 8, 64, 10_000.0, 1e-5, DType::BF16,
+        );
+        let mut ws = PrefillWorkspace::new(cfg);
+        ws.ensure(ctx.device_id(), 128, false).unwrap();
+        let x_len = ws.x.as_ref().unwrap().len();
+        ws.attn_session_key = Some((128, 128, 0, false));
+
+        ALLOC_COUNT.with(|c| c.set(0));
+        ALLOC_FAIL_AT.with(|f| f.set(Some(3)));
+        let error = ws.ensure(ctx.device_id(), 256, false).unwrap_err();
+        assert!(
+            error.to_string().contains("injected prefill alloc failure"),
+            "{error}"
+        );
+        assert_eq!(ws.cap, 128);
+        assert_eq!(ws.x.as_ref().unwrap().len(), x_len);
+        assert_eq!(ws.attn_session_key, Some((128, 128, 0, false)));
+        assert!(ws.ensure(ctx.device_id(), 128, false).is_ok());
+        assert_eq!(ws.cap, 128);
+        ALLOC_FAIL_AT.with(|f| f.set(None));
     }
 }
