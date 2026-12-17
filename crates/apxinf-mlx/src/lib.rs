@@ -24,7 +24,10 @@ mod quantized;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 pub use quantized::Quantized;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
-pub use array::DEFAULT_CACHE_LIMIT_BYTES;
+pub use array::{
+    file_rows::{FileRows, MetalFiles},
+    DEFAULT_CACHE_LIMIT_BYTES,
+};
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 pub use array::{
     clear_cache, load_safetensors, loaded_library_path, memory_stats, reset_peak_memory,

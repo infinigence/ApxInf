@@ -4,6 +4,7 @@ fn main() {
     println!("cargo:rerun-if-changed=native/bridge.cpp");
     println!("cargo:rerun-if-changed=native/bridge.h");
     println!("cargo:rerun-if-changed=native/signpost.c");
+    println!("cargo:rerun-if-changed=native/file_rows.m");
     if env::var_os("CARGO_FEATURE_SIGNPOST").is_some()
         && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
     {
@@ -104,6 +105,13 @@ fn main() {
         .include(root.join("include"))
         .flag("-fvisibility=hidden")
         .compile("apxinf_mlx_bridge");
+    cc::Build::new()
+        .file("native/file_rows.m")
+        .flag("-fobjc-arc")
+        .flag("-fvisibility=hidden")
+        .compile("apxinf_mlx_file_rows");
+    println!("cargo:rustc-link-lib=framework=Foundation");
+    println!("cargo:rustc-link-lib=framework=Metal");
     println!(
         "cargo:rustc-link-search=native={}",
         root.join("lib").display()

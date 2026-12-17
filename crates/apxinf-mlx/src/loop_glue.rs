@@ -97,7 +97,6 @@ if (D_IS_SIMD) {
 "#;
 
 const RMS_SOURCE: &str = r#"
-    constexpr int NR = 4;
     threadgroup float local_inv_mean[1];
     threadgroup float local_sums[32];
     const uint gid = threadgroup_position_in_grid.x;
@@ -685,7 +684,6 @@ const PREFILL_GATE_OUT_SOURCE: &str = r#"
 "#;
 
 const PREFILL_RESIDUAL_RMS_SOURCE: &str = r#"
-    constexpr int NR = 4;
     threadgroup float local_inv_mean[1];
     threadgroup float local_sums[32];
     const uint gid = threadgroup_position_in_grid.x;
@@ -754,6 +752,24 @@ fn promote_float(a: MlxDType, b: MlxDType) -> MlxDType {
 
 fn rms_tg(d: usize) -> usize {
     32 * d.div_ceil(4).div_ceil(32)
+}
+
+fn rms_nr_tg(d: usize) -> (i32, usize) {
+    // Keep vector reads aligned and stay within 1024 threads for D > 4096.
+    let nr = d.div_ceil(4096).max(1) * 4;
+    let tg = 32 * d.div_ceil(nr).div_ceil(32);
+    (nr as i32, tg)
+}
+
+#[test]
+fn rms_groups_fit_wide_hidden_states() {
+    assert_eq!(rms_nr_tg(2304), (4, 576));
+    assert_eq!(rms_nr_tg(4096), (4, 1024));
+    assert_eq!(rms_nr_tg(4608), (8, 576));
+    for d in [4097, 4608, 8192, 8193] {
+        let (nr, tg) = rms_nr_tg(d);
+        assert!(tg <= 1024 && tg % 32 == 0 && nr as usize * tg >= d);
+    }
 }
 
 /// Optional epilogue fused into decode/verify `conv_fused`.
@@ -883,7 +899,7 @@ impl LoopGlueKernels {
             };
         }
         let rows = x.numel() / d;
-        let tg = rms_tg(d);
+        let (nr, tg) = rms_nr_tg(d);
         let has_w = w.is_some();
         let mut tc = match (compute_dtype, w) {
             (Some(dt), _) => dt,
@@ -916,6 +932,7 @@ impl LoopGlueKernels {
                     ("TC", TemplateArg::DType(tc)),
                     ("TO", TemplateArg::DType(out_dtype)),
                     ("D", TemplateArg::Int(d as i32)),
+                    ("NR", TemplateArg::Int(nr)),
                     ("HAS_W", TemplateArg::Bool(has_w)),
                 ],
             )?
@@ -1397,7 +1414,7 @@ impl LoopGlueKernels {
         let shape = h.shape().to_vec();
         let d = *shape.last().unwrap();
         let rows = h.numel() / d;
-        let tg = rms_tg(d);
+        let (nr, tg) = rms_nr_tg(d);
         let kernel = self.prefill_residual_rms.get_or_init(|| {
             MetalKernel::new(
                 &self.stream,
@@ -1418,6 +1435,7 @@ impl LoopGlueKernels {
                 [tg, 1, 1],
                 &[
                     ("D", TemplateArg::Int(d as i32)),
+                    ("NR", TemplateArg::Int(nr)),
                     ("BOUNDARY", TemplateArg::Bool(boundary)),
                 ],
             )?

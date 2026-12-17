@@ -34,6 +34,31 @@ template<class T>A upload(const uint8_t* bytes,size_t len,mx::Shape sh,mx::Dtype
 extern "C" {
 const char* apx_mlx_error(void){return last_error.c_str();}
 const char* apx_mlx_version(void){return mx::version();}
+int apx_mlx_io_fail(const char* message) {
+    last_error = message ? message : "Metal I/O failed";
+    return -1;
+}
+int apx_mlx_io_alloc(const int32_t* dims, size_t rank, int32_t dt, size_t bytes,
+                     void** out, void** buffer) { TRY
+    auto sh = shape(dims, rank);
+    const auto type = dtype(dt);
+    size_t expected = mx::size_of(type);
+    for (auto d : sh) {
+        if (d <= 0 || expected > SIZE_MAX / size_t(d))
+            throw std::invalid_argument("invalid Metal I/O shape");
+        expected *= size_t(d);
+    }
+    // MLX 0.32.4 can suballocate tiny buffers. A foreign writer needs a
+    // whole, unoffset MTLBuffer. Only the row reader owns this allocation.
+    if (bytes != expected || bytes <= 256)
+        throw std::invalid_argument("invalid Metal I/O buffer size");
+    A array(mx::allocator::malloc(bytes), sh, type);
+    if (array.offset() || array.nbytes() != bytes || !array.buffer().ptr())
+        throw std::runtime_error("expected a whole MLX Metal buffer");
+    *buffer = array.buffer().ptr();
+    *out = new A(std::move(array));
+    CATCH
+}
 int apx_mlx_loaded_library_path(const char** out){TRY
  Dl_info image{};
  if(!dladdr(reinterpret_cast<const void*>(&mx::get_active_memory),&image)||!image.dli_fname)

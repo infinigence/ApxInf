@@ -1,3 +1,5 @@
+pub(crate) mod file_rows;
+
 use crate::{ffi, MetalDeviceCaps};
 use apxinf_core::{Error, Result};
 use std::{

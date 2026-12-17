@@ -18,6 +18,21 @@ int apx_mlx_clear_cache(void);
 int apx_mlx_device_info(int32_t index, const char** name, const char** architecture);
 int apx_mlx_set_memory_limit(size_t limit, size_t* previous);
 int apx_mlx_array_new(void* stream, const int32_t* shape, size_t rank, int32_t dtype, const uint8_t* bytes, size_t len, void** out);
+// Private file I/O ABI. Destination buffers are owned by unpublished MLX arrays.
+typedef struct {
+    size_t file, source_offset, dest_offset, bytes;
+    void *buffer;
+} ApxMlxRead;
+typedef struct {
+    const ApxMlxRead *reads;
+    size_t count;
+} ApxMlxBatch;
+int apx_mlx_io_fail(const char *message);
+int apx_mlx_files_open(const char *const *paths, size_t count, void **out);
+void apx_mlx_files_free(void *files);
+int apx_mlx_files_read(void *files, const ApxMlxBatch *batches, size_t count);
+int apx_mlx_io_alloc(const int32_t *dims, size_t rank, int32_t dt, size_t bytes,
+                     void **out, void **buffer);
 int apx_mlx_array_clone(const void* array, void** out);
 void apx_mlx_array_free(void* array);
 int apx_mlx_array_info(const void* array, int32_t* shape, size_t capacity, size_t* rank, int32_t* dtype);
