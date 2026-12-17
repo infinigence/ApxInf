@@ -174,6 +174,46 @@ fn prefill_odd_lengths_and_workspace_reuse() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires MiniCPM5-2B checkpoint and a CUDA GPU"]
+fn retained_decode_logits_stay_independent() -> Result<()> {
+    let checkpoint = PathBuf::from(
+        std::env::var_os("APXINF_MINICPM5_CHECKPOINT")
+            .expect("set APXINF_MINICPM5_CHECKPOINT to the MiniCPM5-2B directory"),
+    );
+    let backend = create_backend(Device::Cuda(0))?;
+    let mut model = load_native(&checkpoint, Device::Cuda(0), backend, &LoadOptions::default())?;
+    let prompt: Vec<u32> = (0..129).map(|i| i as u32 % 256).collect();
+    model.reset();
+    let _ = model.prefill(LlmInput::text(&prompt))?;
+    let first = model.forward(&[1], 129)?;
+    let second = model.forward(&[2], 130)?;
+    let first_held = last_row_f32(&model.backend().to_cpu(&first)?);
+    let second_held = last_row_f32(&model.backend().to_cpu(&second)?);
+    assert_ne!(
+        first_held, second_held,
+        "kept logits from two decode steps must remain distinct"
+    );
+
+    model.reset();
+    let _ = model.prefill(LlmInput::text(&prompt))?;
+    let first_ref = model.forward(&[1], 129)?;
+    let first_ref = last_row_f32(&model.backend().to_cpu(&first_ref)?);
+    let second_ref = model.forward(&[2], 130)?;
+    let second_ref = last_row_f32(&model.backend().to_cpu(&second_ref)?);
+    let (c1, l1) = cosine_rel_l2(&first_held, &first_ref);
+    let (c2, l2) = cosine_rel_l2(&second_held, &second_ref);
+    assert!(
+        c1 >= MIN_COSINE && l1 <= MAX_REL_L2,
+        "held first-step logits miss the immediately-copied reference: cosine={c1} relL2={l1}"
+    );
+    assert!(
+        c2 >= MIN_COSINE && l2 <= MAX_REL_L2,
+        "held second-step logits miss the immediately-copied reference: cosine={c2} relL2={l2}"
+    );
+    Ok(())
+}
+
 fn greedy_256(model: &mut MiniCpm5, prompt: &[u32]) -> Result<Vec<u32>> {
     let (tokens, _) = model.generate_streaming(LlmInput::text(prompt), 256, |_| {}, None)?;
     Ok(tokens)
