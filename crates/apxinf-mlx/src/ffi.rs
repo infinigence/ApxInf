@@ -4,6 +4,8 @@ pub type Callback =
     unsafe extern "C" fn(Handle, *const *const c_void, usize, *mut Handle, usize) -> i32;
 extern "C" {
     pub fn apx_mlx_error() -> *const c_char;
+    pub fn apx_mlx_sincos_f32(angle: f32, sine: *mut f32, cosine: *mut f32);
+    pub fn apx_mlx_sincos_f64(angle: f64, sine: *mut f64, cosine: *mut f64);
     pub fn apx_mlx_stream_new(gpu: i32, index: i32, out: *mut Handle) -> i32;
     pub fn apx_mlx_stream_free(stream: Handle);
     pub fn apx_mlx_default_cache_limit(limit: usize) -> i32;
@@ -41,7 +43,12 @@ extern "C" {
         bytes: *mut u8,
         len: usize,
     ) -> i32;
-    pub fn apx_mlx_array_read_ready(array: *const c_void, bytes: *mut u8, len: usize) -> i32;
+    pub fn apx_mlx_array_read_ready(
+        stream: Handle,
+        array: *const c_void,
+        bytes: *mut u8,
+        len: usize,
+    ) -> i32;
     pub fn apx_mlx_eval(stream: Handle, arrays: *const *const c_void, count: usize) -> i32;
     pub fn apx_mlx_async_eval(arrays: *const *const c_void, count: usize) -> i32;
     pub fn apx_mlx_op(

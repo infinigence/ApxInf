@@ -157,6 +157,14 @@ documents the sizes and frame counts it accepts, rejects values outside that ran
 before device work, and keeps encoding and muxing out of the request. Whether an
 accepted size fits in device memory is a separate limit that the family documents.
 
+For frame conditioning, pass a canvas-sized, row-major RGB8 slice to
+`VideoRequest::with_first_frame`, optionally add `with_last_frame`, and call
+`LoadedModel::generate_conditioned_video`. The application decodes and resizes
+the frames. The request borrows both slices; the runtime must not silently drop
+either one. Text-only backends reject the conditioned request by default.
+The [MiniMax-H3 Metal implementation](minimax-h3-metal.md) uses the original
+FL2VA partition and owns both the frame encoder and the audio/video decoders.
+
 `TtsTrait` ([tts_trait.rs](../crates/apxinf-model/src/tts_trait.rs)) is the shared
 text-to-speech contract. A request carries the text and seed, optional sampling
 knobs (voice, language, an optional style instruction, sampling and a length

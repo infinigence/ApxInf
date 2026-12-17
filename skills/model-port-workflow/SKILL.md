@@ -157,6 +157,10 @@ cancellation, position restoration, cleanup and synchronous fallback through
    implementations prove the seam. Run
    `scripts/check_model_family_boundaries.sh` before review.
 7. Follow `doc/adding-a-new-model.md#registration-and-public-integration`.
+   For joint video and audio generation, implement `VideoRuntime` and return
+   `LoadedModel::Video`. Keep text-only requests working and reject unsupported
+   frame inputs explicitly. Check both RGB frames and interleaved PCM through
+   the public loader. See `doc/minimax-h3-metal.md` for a native Metal example.
    Use `LlmTrait` and `LoadedModel::text` for LLM/VLM, or `VlaRuntime` on the
    family runner and `LoadedModel::Vla` for VLA. Wire Rust registration; for
    VLA, also wire Python policy discovery and reuse `apxinf.ModelRunner` / `apxinf_py.ModelRunner`

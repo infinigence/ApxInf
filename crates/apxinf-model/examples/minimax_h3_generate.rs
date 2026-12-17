@@ -22,10 +22,13 @@ struct Arguments {
     width: usize,
     height: usize,
     frames: usize,
-    steps: usize,
+    steps: Option<usize>,
     seed: u64,
     repeat: usize,
     device: usize,
+    metal: bool,
+    first_rgb: Option<PathBuf>,
+    last_rgb: Option<PathBuf>,
     autotune: bool,
     output: Option<PathBuf>,
 }
@@ -37,10 +40,13 @@ fn parse_arguments() -> Result<Arguments, String> {
         width: 768,
         height: 448,
         frames: 22,
-        steps: 4,
+        steps: None,
         seed: 42,
         repeat: 1,
         device: 0,
+        metal: false,
+        first_rgb: None,
+        last_rgb: None,
         autotune: true,
         output: None,
     };
@@ -57,7 +63,7 @@ fn parse_arguments() -> Result<Arguments, String> {
             "--width" => args.width = number("--width", value("--width")?)?,
             "--height" => args.height = number("--height", value("--height")?)?,
             "--frames" => args.frames = number("--frames", value("--frames")?)?,
-            "--steps" => args.steps = number("--steps", value("--steps")?)?,
+            "--steps" => args.steps = Some(number("--steps", value("--steps")?)?),
             "--seed" => {
                 args.seed = value("--seed")?
                     .parse()
@@ -65,6 +71,9 @@ fn parse_arguments() -> Result<Arguments, String> {
             }
             "--repeat" => args.repeat = number("--repeat", value("--repeat")?)?.max(1),
             "--device" => args.device = number("--device", value("--device")?)?,
+            "--metal" => args.metal = true,
+            "--first-rgb" => args.first_rgb = Some(value("--first-rgb")?.into()),
+            "--last-rgb" => args.last_rgb = Some(value("--last-rgb")?.into()),
             "--no-autotune" => args.autotune = false,
             "--output" => args.output = Some(PathBuf::from(value("--output")?)),
             other => return Err(format!("unknown argument `{other}`")),
@@ -72,6 +81,12 @@ fn parse_arguments() -> Result<Arguments, String> {
     }
     if args.package.as_os_str().is_empty() {
         return Err("--package <dir> is required".into());
+    }
+    if args.last_rgb.is_some() && args.first_rgb.is_none() {
+        return Err("--last-rgb requires --first-rgb".into());
+    }
+    if args.first_rgb.is_some() && !args.metal {
+        return Err("frame conditioning requires --metal".into());
     }
     if args.prompts.is_empty() {
         args.prompts
@@ -82,14 +97,21 @@ fn parse_arguments() -> Result<Arguments, String> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = parse_arguments().map_err(|e| {
-        format!("{e}\nusage: minimax_h3_generate --package DIR [--prompt TEXT (repeatable)] [--width W --height H] [--frames N] [--steps N] [--seed N] [--repeat N] [--output PREFIX]")
+        format!("{e}\nusage: minimax_h3_generate --package DIR [--metal] [--device INDEX] [--prompt TEXT (repeatable)] [--width W --height H] [--frames N] [--steps N] [--seed N] [--first-rgb FILE [--last-rgb FILE]] [--repeat N] [--output PREFIX]")
     })?;
+    let device = if args.metal {
+        Device::Metal(args.device)
+    } else {
+        Device::Cuda(args.device)
+    };
+    let first = args.first_rgb.as_ref().map(std::fs::read).transpose()?;
+    let last_frame = args.last_rgb.as_ref().map(std::fs::read).transpose()?;
     let options = LoadOptions {
-        autotune: args.autotune,
+        autotune: args.autotune && !args.metal,
         ..LoadOptions::default()
     };
     let started = Instant::now();
-    let mut model = AutoModel::load_model(Device::Cuda(args.device), &args.package, &options)?;
+    let mut model = AutoModel::load_model(device, &args.package, &options)?;
     println!("load {:.1} s", started.elapsed().as_secs_f64());
     let mut last = None;
     for repeat in 0..args.repeat {
@@ -100,10 +122,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             height: args.height,
             frames: args.frames,
             seed: args.seed,
-            steps: args.steps,
+            steps: args.steps.unwrap_or(if args.metal { 20 } else { 4 }),
         };
         let started = Instant::now();
-        let clip = model.generate_video(&request)?;
+        let clip = if let Some(rgb) = first.as_deref() {
+            let mut conditioned = request.with_first_frame(rgb)?;
+            if let Some(last_rgb) = last_frame.as_deref() {
+                conditioned = conditioned.with_last_frame(last_rgb)?;
+            }
+            model.generate_conditioned_video(&conditioned)?
+        } else {
+            model.generate_video(&request)?
+        };
         println!(
             "request {repeat}: {}x{} x {} frames + {:.2} s of {}-channel audio in {:.2} s",
             clip.width,

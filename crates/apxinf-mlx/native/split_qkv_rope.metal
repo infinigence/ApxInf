@@ -1,0 +1,13 @@
+    const uint index = thread_position_in_grid.x;
+    const uint row = index / WIDTH;
+    const uint dim = index % DIM;
+    const uint source = row * 3 * WIDTH + index % WIDTH;
+    const uint mate = dim < DIM / 2 ? source + DIM / 2 : source - DIM / 2;
+    const uint rotation = row * (DIM / 2) + dim % (DIM / 2);
+    const float real = float(cosine[rotation]);
+    const float imag = float(sine[rotation]);
+    const float query_pair = float(qkv[mate]) * imag;
+    const float key_pair = float(qkv[mate + WIDTH]) * imag;
+    query[index] = bfloat(float(qkv[source]) * real + (dim < DIM / 2 ? -query_pair : query_pair));
+    key[index] = bfloat(float(qkv[source + WIDTH]) * real + (dim < DIM / 2 ? -key_pair : key_pair));
+    value[index] = qkv[source + 2 * WIDTH];
