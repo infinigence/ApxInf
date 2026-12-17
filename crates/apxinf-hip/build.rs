@@ -1,8 +1,8 @@
-//! Compile the HIP device code when a ROCm or Hygon DTK toolchain is present.
+//! Compile the HIP device code when a ROCm toolchain is present.
 //!
-//! With HIP: every translation unit in [`SOURCES`], plus the target's attention
-//! kernels (vendored CK on gfx11, DTK MMA on gfx936 when available),
-//! is compiled by `hipcc` for one GPU architecture,
+//! With ROCm: every translation unit in [`SOURCES`], plus the Composable Kernel
+//! attention units (`ck_attention.hip` and `kernels/ck/generated/`, see
+//! `kernels/ck/VENDOR.md`), is compiled by `hipcc` for one GPU architecture,
 //! the objects are archived, the archive is linked with `amdhip64` and
 //! `hipblas`, and the `apxinf_hip_runtime` cfg is set. Units compile in
 //! parallel through a bounded pool, and a unit whose object is newer than
@@ -21,12 +21,10 @@
 //! link time on a machine that never meant to run HIP.
 //!
 //! Environment:
-//! - `ROCM_PATH` — HIP root, default `/opt/rocm`, then `/opt/dtk`.
-//! - `APXINF_HIP_ARCH` — target, e.g. `gfx1151` or `gfx936`. Defaults to the
-//!   first visible GPU. Required when building on a host whose
+//! - `ROCM_PATH` — ROCm root, default `/opt/rocm`.
+//! - `APXINF_HIP_ARCH` — target, e.g. `gfx1151`. Defaults to the first GPU
+//!   `rocm_agent_enumerator` reports. Required when building on a host whose
 //!   GPU differs from the deployment target, or that has no GPU.
-//! - `APXINF_HIP_DAS_ROOT` — optional OpenDAS flash-attention tree after
-//!   pure HIP code generation. Only used on DTK gfx936.
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -45,31 +43,16 @@ const SOURCES: &[&str] = &[
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(apxinf_hip_runtime)");
-    println!("cargo:rustc-check-cfg=cfg(apxinf_hip_dtk_mma)");
-    println!("cargo:rustc-check-cfg=cfg(apxinf_hip_das)");
-    println!("cargo:rerun-if-env-changed=APXINF_HIP_DAS_ROOT");
     println!("cargo:rerun-if-env-changed=ROCM_PATH");
     println!("cargo:rerun-if-env-changed=APXINF_HIP_ARCH");
     println!("cargo:rerun-if-changed=kernels/common.h");
-    println!("cargo:rerun-if-changed=kernels/dtk_attention.hip");
-    println!("cargo:rerun-if-changed=kernels/das_attention.hip");
     for source in SOURCES {
         println!("cargo:rerun-if-changed=kernels/{source}");
     }
     println!("cargo:rerun-if-changed=kernels/ck_attention.hip");
     println!("cargo:rerun-if-changed=kernels/ck");
 
-    let rocm = env::var_os("ROCM_PATH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            if !Path::new("/opt/rocm/bin/hipcc").is_file()
-                && Path::new("/opt/dtk/bin/hipcc").is_file()
-            {
-                "/opt/dtk".into()
-            } else {
-                "/opt/rocm".into()
-            }
-        });
+    let rocm = PathBuf::from(env::var("ROCM_PATH").unwrap_or_else(|_| "/opt/rocm".into()));
     let hipcc = rocm.join("bin/hipcc");
     if !hipcc.is_file() {
         println!(
@@ -80,9 +63,7 @@ fn main() {
         return;
     }
 
-    // DTK ships the HIP runtime as libgalaxyhip, with an amdhip64 symlink.
-    let dtk = rocm.join("lib/libgalaxyhip.so").is_file();
-    let arch = target_arch(&rocm, dtk);
+    let arch = target_arch(&rocm);
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let kernels = Path::new(&env::var("CARGO_MANIFEST_DIR").unwrap()).join("kernels");
     // Freshness alone would reuse objects across a toolchain change: an
@@ -108,33 +89,10 @@ fn main() {
     // Probed before anything is spawned: the always-compiled units need to
     // know whether `ck_attention.hip` will define the CK entry points or they
     // must carry stubs.
-    // Only gfx11 has matching instances in our generated CK dispatchers.
-    let has_ck = arch.starts_with("gfx11") && ck_generated.join("fmha_fwd_api.cpp").is_file();
-
-    let mut sources = SOURCES.to_vec();
-    let mut das = None;
-    if dtk && arch == "gfx936" && rocm.join("include/du_mma.h").is_file() {
-        sources.push("dtk_attention.hip");
-        println!("cargo:rustc-cfg=apxinf_hip_dtk_mma");
-        if let Some(root) = env::var_os("APXINF_HIP_DAS_ROOT").map(PathBuf::from) {
-            let generated = root.join("build-mha-hip/generated/flash_attn_cutlass");
-            let cutlass = root.join("csrc/cutlass/include");
-            assert!(
-                generated.join("src/flash_fwd_launch_template.h").is_file()
-                    && generated.join("src/flash_mha_runtime.h").is_file()
-                    && cutlass.join("cutlass/bfloat16.h").is_file(),
-                "APXINF_HIP_DAS_ROOT requires OpenDAS pure HIP sources and CUTLASS headers; see doc/hip-pi05.md"
-            );
-            println!("cargo:rerun-if-changed={}", generated.display());
-            println!("cargo:rerun-if-changed={}", cutlass.display());
-            das = Some((generated, cutlass));
-            sources.push("das_attention.hip");
-            println!("cargo:rustc-cfg=apxinf_hip_das");
-        }
-    }
+    let has_ck = ck_generated.join("fmha_fwd_api.cpp").is_file();
 
     let common = newest(&[kernels.join("common.h")]);
-    let mut units: Vec<Unit> = sources
+    let mut units: Vec<Unit> = SOURCES
         .iter()
         .map(|source| Unit {
             source: kernels.join(source),
@@ -168,62 +126,29 @@ fn main() {
                 inputs_changed: ck_inputs,
             });
         }
-    } else if arch.starts_with("gfx11") {
+    } else {
         println!(
-            "cargo:warning=apxinf-hip: no vendored CK at {}; using native attention",
+            "cargo:warning=apxinf-hip: no vendored CK at {}; attention uses apxinf's \
+             own kernel only",
             ck.display()
         );
     }
 
     let compile = |unit: &Unit| {
-        // Cargo tracks both external trees. Rebuild this one unit even when
-        // switching to a checkout whose files have older timestamps.
-        let is_das = unit.source.ends_with("das_attention.hip");
-        if !is_das
-            && is_fresh(
-                &unit.object,
-                std::slice::from_ref(&unit.source),
-                unit.inputs_changed,
-            )
-        {
+        if is_fresh(
+            &unit.object,
+            std::slice::from_ref(&unit.source),
+            unit.inputs_changed,
+        ) {
             return;
         }
         let mut command = Command::new(&hipcc);
-        if dtk {
-            // DTK 26.04 requires opt-in for hipDataType GEMMs and sync shuffles.
-            command.args(["-DHIPBLAS_V2", "-DHIP_ENABLE_WARP_SYNC_BUILTINS"]);
-        }
         command
             .args(["-c", "-O3", "-fPIC"])
             .arg(format!("--offload-arch={arch}"))
             .arg(format!("-DAPXINF_HIP_HAS_BLASLT={}", blaslt as i32))
             .arg(format!("-DAPXINF_HIP_HAS_CK={}", has_ck as i32));
-        if is_das {
-            let (generated, cutlass) = das.as_ref().unwrap();
-            // Use the OpenDAS BF16 round-toward-zero conversion (type 1)
-            // and retain uneven-K checks for PI0.5's 72-column vision heads.
-            command.args([
-                "-std=c++17",
-                "-DNDEBUG",
-                "-DUSE_ROCM",
-                "-ffast-math",
-                "-mno-fma",
-                "-DDCU_ASM",
-                "-DFLASH_ATTENTION_BF16_TYPE=1",
-                "-DFLASHATTENTION_DISABLE_BACKWARD",
-                "-DFLASHATTENTION_DISABLE_DROPOUT",
-                "-DFLASHATTENTION_DISABLE_ALIBI",
-                "-DFLASHATTENTION_DISABLE_SOFTCAP",
-                "-DFLASHATTENTION_DISABLE_LOCAL",
-                "-DBWDSEPARATE",
-                "-DBF162FLOAT_USE_ASM",
-                "-mllvm",
-                "-enable-num-vgprs-512=true",
-            ]);
-            for path in [generated, &generated.join("src"), cutlass] {
-                command.arg("-I").arg(path);
-            }
-        } else if unit.ck {
+        if unit.ck {
             // CK's own CMake flags for its FMHA forward kernels (ROCm >= 6.2);
             // recorded in kernels/ck/VENDOR.md.
             command
@@ -324,7 +249,7 @@ fn main() {
     println!("cargo:warning=apxinf-hip: HIP kernels built for {arch}");
 }
 
-fn target_arch(rocm: &Path, dtk: bool) -> String {
+fn target_arch(rocm: &Path) -> String {
     if let Ok(arch) = env::var("APXINF_HIP_ARCH") {
         let arch = arch.trim().to_string();
         assert!(
@@ -333,21 +258,14 @@ fn target_arch(rocm: &Path, dtk: bool) -> String {
         );
         return arch;
     }
-    // DTK's rocm_agent_enumerator lists all SDK targets, even on a single BW.
-    let probe = if dtk {
-        "llvm/bin/amdgpu-arch"
-    } else {
-        "bin/rocm_agent_enumerator"
-    };
-    Command::new(rocm.join(probe))
+    // gfx000 is the CPU agent.
+    Command::new(rocm.join("bin/rocm_agent_enumerator"))
         .output()
         .ok()
-        .filter(|output| output.status.success())
         .and_then(|output| {
             String::from_utf8_lossy(&output.stdout)
                 .lines()
                 .map(str::trim)
-                .map(|line| line.split(':').next().unwrap_or_default())
                 .find(|line| line.starts_with("gfx") && *line != "gfx000")
                 .map(str::to_string)
         })

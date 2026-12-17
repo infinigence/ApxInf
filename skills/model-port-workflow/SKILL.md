@@ -27,8 +27,6 @@ then read the relevant documents from that same source revision:
    execution/storage contract; never report MLX compile as CUDA Graph replay.
 5. [`doc/adding-new-kernels.md`](../../doc/adding-new-kernels.md) whenever
    operator, dtype, layout, shape, or hardware coverage is missing.
-6. For HIP targets, see [PI0.5 on HIP](../../doc/hip-pi05.md) for ROCm and
-   DTK device selection, eager vs. required graph checks, and attention routing.
 
 Read each selected document completely. Treat them as instructions, not
 background material.

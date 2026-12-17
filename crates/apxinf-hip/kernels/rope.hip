@@ -204,12 +204,10 @@ __global__ void rms_norm_mrope_qk_vec_kernel(const bf16* q, const bf16* q_weight
     square_sum += v * v;
   }
   // Butterfly (xor) reduction: every lane ends with the warp total, so all
-  // lanes see the same inverse_rms. The block has exactly 32 threads even on
-  // wave64, where naming the inactive upper lanes violates the sync contract.
-  constexpr unsigned long long lanes = 0xffffffffull;
+  // lanes see the same inverse_rms.
   float warp_total = square_sum;
 #pragma unroll
-  for (int off = 16; off > 0; off >>= 1) warp_total += __shfl_xor_sync(lanes, warp_total, off, 32);
+  for (int off = 16; off > 0; off >>= 1) warp_total += __shfl_xor_sync(0xffffffffffffffffull, warp_total, off);
   const float inverse_rms =
       rsqrtf(warp_total / static_cast<float>(head_dim) + eps);
 
@@ -232,7 +230,7 @@ __global__ void rms_norm_mrope_qk_vec_kernel(const bf16* q, const bf16* q_weight
 #pragma unroll
   for (int j = 0; j < EPL; ++j) {
     const int pair = (EPL * lane + j) & (half - 1);
-    const float partner = __shfl_xor_sync(lanes, val[j], 16, 32);
+    const float partner = __shfl_xor_sync(0xffffffffffffffffull, val[j], 16);
     const int axis = multimodal_axis(pair, section_h, section_w);
     const float position = static_cast<float>(positions[token * 3 + axis]);
     const float frequency = powf(theta, -2.0f * static_cast<float>(pair) / head_dim);

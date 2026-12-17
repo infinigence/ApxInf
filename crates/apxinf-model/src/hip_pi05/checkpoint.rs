@@ -469,13 +469,9 @@ fn transpose(tensor: &Tensor) -> Result<Tensor> {
     let (rows, cols) = (dims[0], dims[1]);
     fn flip<T: Copy + Default>(src: &[T], rows: usize, cols: usize) -> Vec<T> {
         let mut dst = vec![T::default(); src.len()];
-        // Write adjacent values together. Striding by a full projection width
-        // on every store thrashes the cache for the 2048 x 16384 MLP weights.
-        for top in (0..rows).step_by(8) {
+        for r in 0..rows {
             for c in 0..cols {
-                for r in top..rows.min(top + 8) {
-                    dst[c * rows + r] = src[r * cols + c];
-                }
+                dst[c * rows + r] = src[r * cols + c];
             }
         }
         dst
@@ -583,13 +579,6 @@ mod tests {
         assert_eq!(flipped.dtype(), DType::BF16);
         assert_eq!(flipped.shape().dims(), &[3, 2]);
         assert_eq!(flipped.to_f32_vec().unwrap(), vec![1., 4., 2., 5., 3., 6.]);
-
-        // A full block and a tail.
-        let values: Vec<_> = (0..33).map(|i| i as f32).collect();
-        let t = Tensor::from_f32(vec![11, 3], &values).unwrap();
-        let flipped = transpose(&t).unwrap();
-        assert_eq!(flipped.as_f32().unwrap()[19], 25.);
-        assert_eq!(transpose(&flipped).unwrap().as_f32().unwrap(), values);
     }
 
     #[test]

@@ -21,7 +21,7 @@ use apxinf_hip::HipContext;
 use half::bf16;
 
 use super::checkpoint::Checkpoint;
-use super::config::{sinusoidal_time_embedding, Config, GemmaConfig};
+use super::config::{sinusoidal_time_embedding, Config};
 use super::weights::{ActionLayer, HipPi05Weights, LanguageLayer, Linear, VisionLayer};
 
 /// Per-layer K and V of the prefix, `[prefix + action_horizon, kv_heads, head_dim]`.
@@ -47,8 +47,7 @@ pub struct HipPi05Model {
     config: Arc<Config>,
     weights: HipPi05Weights,
     modulation: Vec<StepModulation>,
-    attention_scratch: Option<Tensor>,
-    /// Owns the modulation tensors and attention workspace. Never reset.
+    /// Owns the modulation tensors; never reset.
     constants: HipArena,
 }
 
@@ -56,7 +55,6 @@ pub struct HipPi05Model {
 struct Ops<'a> {
     ctx: &'a HipContext,
     arena: &'a HipArena,
-    attention_scratch: Option<&'a Tensor>,
 }
 
 impl Ops<'_> {
@@ -92,7 +90,8 @@ impl Ops<'_> {
         Ok(out)
     }
 
-    /// All layers reuse the same attention workspace at a fixed address.
+    /// Attention with the default kernel for its geometry; split-KV scratch
+    /// comes from the arena, so its address is as fixed as any activation's.
     fn attention(
         &self,
         q: &Tensor,
@@ -102,16 +101,11 @@ impl Ops<'_> {
         out: &Tensor,
     ) -> Result<()> {
         let kernel = native::attention_kernel(self.ctx.caps().base_arch(), geometry);
-        native::attention(
-            self.ctx,
-            q,
-            k,
-            v,
-            geometry,
-            kernel,
-            self.attention_scratch,
-            out,
-        )
+        let elements = native::attention_scratch_elements(geometry, kernel);
+        let scratch = (elements > 0)
+            .then(|| self.arena.tensor(vec![elements], DType::F32))
+            .transpose()?;
+        native::attention(self.ctx, q, k, v, geometry, kernel, scratch.as_ref(), out)
     }
 
     /// Packed gate/up GEMM followed by GeGLU.
@@ -136,41 +130,12 @@ impl HipPi05Model {
                 "π0.5 HIP: weight depth does not match the config".into(),
             ));
         }
-        // DAS writes log-sum-exp for every query head, including vision and
-        // prefix. Split-KV needs partials for short queries. The three stages
-        // share a stream, so only the largest workspace is needed.
-        let prefix = config
-            .patch_rows()
-            .checked_add(config.max_token_len)
-            .ok_or(Error::Contract("pi05: prefix length overflow"))?;
-        let elements = [
-            Self::vision_attention(&config, config.num_views),
-            Self::gemma_attention(config.language, 0, prefix)?,
-            Self::gemma_attention(config.action_expert, prefix, config.action_horizon)?,
-        ]
-        .iter()
-        .map(|g| {
-            native::attention_scratch_elements(
-                g,
-                native::attention_kernel(ctx.caps().base_arch(), g),
-            )
-        })
-        .max()
-        .unwrap_or(0);
-        let bytes = elements
-            .checked_mul(DType::F32.size_in_bytes())
-            .and_then(|n| n.checked_add(64 << 20))
-            .ok_or(Error::Contract("pi05: attention workspace overflow"))?;
-        let constants = HipArena::new(&ctx, bytes)?;
-        let attention_scratch = (elements > 0)
-            .then(|| constants.tensor(vec![elements], DType::F32))
-            .transpose()?;
+        let constants = HipArena::new(&ctx, 64 << 20)?;
         let mut model = Self {
             ctx,
             config,
             weights,
             modulation: Vec::new(),
-            attention_scratch,
             constants,
         };
         model.modulation = model.prepare_modulation()?;
@@ -190,38 +155,7 @@ impl HipPi05Model {
         Ops {
             ctx: &self.ctx,
             arena,
-            attention_scratch: self.attention_scratch.as_ref(),
         }
-    }
-
-    fn vision_attention(c: &Config, views: usize) -> AttentionGeometry {
-        AttentionGeometry {
-            batch: views,
-            q_tokens: c.patches_per_view(),
-            q_heads: c.vision_heads,
-            kv_heads: c.vision_heads,
-            head_dim: c.vision_head_dim,
-            kv_tokens: c.patches_per_view(),
-            causal_query_start: None,
-        }
-    }
-
-    fn gemma_attention(
-        gemma: GemmaConfig,
-        prefix: usize,
-        tokens: usize,
-    ) -> Result<AttentionGeometry> {
-        Ok(AttentionGeometry {
-            batch: 1,
-            q_tokens: tokens,
-            q_heads: gemma.num_heads,
-            kv_heads: gemma.num_kv_heads,
-            head_dim: gemma.head_dim,
-            kv_tokens: prefix
-                .checked_add(tokens)
-                .ok_or(Error::Contract("pi05: KV length overflow"))?,
-            causal_query_start: None,
-        })
     }
 
     /// Bytes of arena one inference over `token_count` prompt tokens uses,
@@ -272,6 +206,49 @@ impl HipPi05Model {
         }
         // Flow steps.
         let h = config.action_horizon;
+        // Attention scratch (split-KV partials, F32) for every attention call:
+        // 27 vision, 17 language (the last layer stops before attention), and
+        // one per action layer per flow step. Sized for the scratch-maximal
+        // kernel choice (gfx1151); other architectures use none of it.
+        let scratch = |g: AttentionGeometry| {
+            let elements =
+                native::attention_scratch_elements(&g, native::attention_kernel("gfx1151", &g));
+            if elements == 0 {
+                0
+            } else {
+                (elements * 4).next_multiple_of(256)
+            }
+        };
+        let vision_attention = AttentionGeometry {
+            batch: config.num_views,
+            q_tokens: config.patches_per_view(),
+            q_heads: config.vision_heads,
+            kv_heads: config.vision_heads,
+            head_dim: config.vision_head_dim,
+            kv_tokens: config.patches_per_view(),
+       causal_query_start: None,
+        };
+        let prefix_attention = AttentionGeometry {
+            batch: 1,
+            q_tokens: prefix,
+            q_heads: lang.num_heads,
+            kv_heads: lang.num_kv_heads,
+            head_dim: lang.head_dim,
+            kv_tokens: prefix,
+       causal_query_start: None,
+        };
+        let action_attention = AttentionGeometry {
+            batch: 1,
+            q_tokens: h,
+            q_heads: act.num_heads,
+            kv_heads: act.num_kv_heads,
+            head_dim: act.head_dim,
+            kv_tokens: prefix + h,
+       causal_query_start: None,
+        };
+        let attention_scratch = config.vision_depth * scratch(vision_attention)
+            + lang.depth.saturating_sub(1) * scratch(prefix_attention)
+            + config.num_flow_steps * act.depth * scratch(action_attention);
         for _ in 0..config.num_flow_steps {
             add(h * act.width);
             add(h * act.width);
@@ -302,6 +279,7 @@ impl HipPi05Model {
                 add(h * config.action_dim);
             }
         }
+        let total = total + attention_scratch;
         total + total / 8 + (32 << 20)
     }
 
@@ -374,11 +352,20 @@ impl HipPi05Model {
         );
         native::split_qkv_bias(&self.ctx, &qkv, layer.qkv.bias.as_ref(), &q, &k, &v)?;
         let attention = ops.tensor(&[rows, width])?;
+        let per_view = c.patches_per_view();
         ops.attention(
             &q,
             &k,
             &v,
-            &Self::vision_attention(c, rows / c.patches_per_view()),
+            &AttentionGeometry {
+                batch: rows / per_view,
+                q_tokens: per_view,
+                q_heads: c.vision_heads,
+                kv_heads: c.vision_heads,
+                head_dim: c.vision_head_dim,
+                kv_tokens: per_view,
+                causal_query_start: None,
+            },
             &attention,
         )?;
         let projected = ops.tensor(&[rows, width])?;
@@ -513,7 +500,15 @@ impl HipPi05Model {
             &q,
             key,
             value,
-            &Self::gemma_attention(lang, 0, tokens)?,
+            &AttentionGeometry {
+                batch: 1,
+                q_tokens: tokens,
+                q_heads: lang.num_heads,
+                kv_heads: lang.num_kv_heads,
+                head_dim: lang.head_dim,
+                kv_tokens: tokens,
+                causal_query_start: None,
+            },
             &attention,
         )?;
         let projected = ops.tensor(&[tokens, lang.width])?;
@@ -695,7 +690,15 @@ impl HipPi05Model {
             &q,
             key,
             value,
-            &Self::gemma_attention(act, prefix_tokens, tokens)?,
+            &AttentionGeometry {
+                batch: 1,
+                q_tokens: tokens,
+                q_heads: act.num_heads,
+                kv_heads: act.num_kv_heads,
+                head_dim: act.head_dim,
+                kv_tokens: prefix_tokens + tokens,
+                causal_query_start: None,
+            },
             &attention,
         )?;
         let projected = ops.tensor(&[tokens, act.width])?;

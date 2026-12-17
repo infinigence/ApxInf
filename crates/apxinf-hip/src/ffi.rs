@@ -524,46 +524,6 @@ hip_abi! {
     );
 }
 
-#[cfg(apxinf_hip_das)]
-hip_abi! {
-    fn apxinf_hip_das_attention(
-        q: *const c_void,
-        k: *const c_void,
-        v: *const c_void,
-        out: *mut c_void,
-        batch: i32,
-        queries: i32,
-        heads: i32,
-        kv_heads: i32,
-        dim: i32,
-        keys: i32,
-        kv_batch_stride: i64,
-        lse: *mut c_void,
-        scale: f32,
-        stream: *mut c_void,
-    );
-}
-
-#[cfg(apxinf_hip_dtk_mma)]
-hip_abi! {
-    fn apxinf_hip_dtk_attention(
-        q: *const c_void,
-        k: *const c_void,
-        v: *const c_void,
-        out: *mut c_void,
-        batch: i32,
-        queries: i32,
-        heads: i32,
-        dim: i32,
-        keys: i32,
-        kv_batch_stride: i64,
-        splits: i32,
-        partial: *mut c_void,
-        scale: f32,
-        stream: *mut c_void,
-    );
-}
-
 /// Turn a shim status into a `Result`, naming the operation that failed.
 pub(crate) fn check(op: &str, status: i32) -> Result<()> {
     if status == 0 {
