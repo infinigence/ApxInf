@@ -140,10 +140,11 @@ fn parse_device(spec: &str) -> PyResult<Device> {
     match kind {
         "cuda" => Ok(Device::Cuda(index)),
         "hip" => Ok(Device::Hip(index)),
+        "dcu" => Ok(Device::Dcu(index)),
         "metal" | "mlx" => Ok(Device::Metal(index)),
         "cpu" => Ok(Device::Cpu),
         other => Err(PyValueError::new_err(format!(
-            "apxinf_py.load: unknown device `{other}` (expected cuda|hip|metal|mlx|cpu)"
+            "apxinf_py.load: unknown device `{other}` (expected cuda|hip|dcu|metal|mlx|cpu)"
         ))),
     }
 }
@@ -1480,7 +1481,7 @@ impl ModelRunner {
     ///
     /// * `model` — model name, e.g. `"pi05"`.
     /// * `path` — checkpoint directory or index file.
-    /// * `device` — `cuda:N` (default), `metal:N` (`mlx:N` alias), or `cpu`.
+    /// * `device` — `cuda:N` (default), `hip:N`, `dcu:N`, `metal:N` (`mlx:N` alias), or `cpu`.
     ///   The selected family and compiled features must support that backend.
     /// * `model_variant` — family-owned implementation selection for every VLA policy;
     ///   PI0.5 CPU accepts auto/fp32_reference.
@@ -1597,7 +1598,7 @@ impl ModelRunner {
     /// parameters, letting one call sweep 2/3-view, image size, horizon, etc.
     ///
     /// * `model` — model name, e.g. `"pi05"`.
-    /// * `device` — `cuda:N` (default), `metal:N` (`mlx:N` alias), or `cpu`.
+    /// * `device` — `cuda:N` (default), `hip:N`, `dcu:N`, `metal:N` (`mlx:N` alias), or `cpu`.
     ///   The selected family and compiled features must support that backend.
     /// * `model_variant` — CUDA: `bf16` (default), `fp8_static`, or `int8_dynamic`;
     ///   CPU: explicitly select `auto` or `fp32_reference`.
@@ -2775,6 +2776,9 @@ mod tests {
         assert!(matches!(parse_device("cuda").unwrap(), Device::Cuda(0)));
         assert!(matches!(parse_device("hip").unwrap(), Device::Hip(0)));
         assert!(matches!(parse_device("hip:2").unwrap(), Device::Hip(2)));
+        assert_eq!(parse_device("dcu").unwrap(), Device::Dcu(0));
+        assert_eq!(parse_device("dcu:2").unwrap(), Device::Dcu(2));
+        assert!(parse_device("dcu:-1").is_err());
         assert!(matches!(parse_device("cuda:1").unwrap(), Device::Cuda(1)));
         assert!(matches!(parse_device("cpu").unwrap(), Device::Cpu));
         assert_eq!(parse_device("metal").unwrap(), Device::Metal(0));

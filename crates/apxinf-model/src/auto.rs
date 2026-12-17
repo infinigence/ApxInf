@@ -45,8 +45,7 @@ pub struct SyntheticWeights {
 /// Optional loading policy for models that have calibrated or tuned variants.
 #[derive(Clone, Debug, Default)]
 pub struct LoadOptions {
-    /// Registry name override. `None` detects the model from
-    /// `config.json:model_type`.
+    /// Registry name override. None uses AutoModel::detect_model_name.
     pub model_name: Option<String>,
     /// Model-local compute implementation identifier. PI0.5 accepts
     /// auto, bf16, fp8_static and int8_dynamic on CUDA; auto/fp32_reference on CPU.
@@ -480,7 +479,7 @@ impl LoadedModel {
 pub struct AutoModel;
 
 impl AutoModel {
-    /// Read a Hugging Face `model_type` and return its registry name.
+    /// Detect the registry name from package metadata, including LeRobot PI0.5.
     pub fn detect_model_name(path: impl AsRef<Path>) -> Result<String> {
         let path = path.as_ref();
         let model_dir = if path.is_dir() {
@@ -543,6 +542,7 @@ impl AutoModel {
             .map_err(|error| Error::Other(format!("parse {}: {error}", config_path.display())))?;
         let model_type = config
             .get("model_type")
+            .or_else(|| config.get("type").filter(|value| *value == "pi05"))
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| {
                 Error::Other(format!(
@@ -555,8 +555,8 @@ impl AutoModel {
 
     /// Load any supported model through one entry point.
     ///
-    /// By default, the registry name is detected from
-    /// `config.json:model_type`. Set [`LoadOptions::model_name`] only when a
+    /// By default, [`Self::detect_model_name`] selects the registry name.
+    /// Set [`LoadOptions::model_name`] only when a
     /// checkpoint needs an explicit registry-name override.
     pub fn load_model(
         device: Device,
@@ -577,6 +577,21 @@ impl AutoModel {
             return Err(Error::Other(format!(
                 "model {model_name} does not yet support model_variant"
             )));
+        }
+
+        if matches!(device, Device::Dcu(_)) || model_name == "pi05-dcu" {
+            if !matches!(device, Device::Dcu(_)) || !matches!(model_name, "pi05" | "pi05-dcu") {
+                return Err(Error::UnsupportedDevice(device));
+            }
+            #[cfg(feature = "dcu")]
+            {
+                let config = options.config.as_ref().map(dcu_pi05_config);
+                return crate::dcu_pi05::load(path, device, options, config);
+            }
+            #[cfg(not(feature = "dcu"))]
+            return Err(Error::Other(
+                "DCU support not compiled in; enable the dcu feature".into(),
+            ));
         }
 
         if matches!(model_name, "pi05" | "pi05-cuda" | "pi05-hip") {
@@ -842,8 +857,43 @@ fn hip_pi05_config(frontend: &crate::pi05::Pi05Config) -> crate::hip_pi05::Confi
     }
 }
 
+#[cfg(feature = "dcu")]
+fn dcu_pi05_config(frontend: &crate::pi05::Pi05Config) -> crate::dcu_pi05::Config {
+    let gemma = |g: &crate::pi05::GemmaVariantConfig| crate::dcu_pi05::config::GemmaConfig {
+        width: g.width,
+        depth: g.depth,
+        mlp_dim: g.mlp_dim,
+        num_heads: g.num_heads,
+        num_kv_heads: g.num_kv_heads,
+        head_dim: g.head_dim,
+    };
+    crate::dcu_pi05::Config {
+        action_dim: frontend.action_dim,
+        action_horizon: frontend.action_horizon,
+        max_token_len: frontend.max_token_len,
+        num_flow_steps: frontend.num_flow_steps,
+        flow_start_time: frontend.flow_start_time,
+        num_views: frontend.num_views,
+        image_size: frontend.image_size,
+        patch_size: frontend.patch_size,
+        vision_width: frontend.vision_width,
+        vision_depth: frontend.vision_depth,
+        vision_mlp_dim: frontend.vision_mlp_dim,
+        vision_heads: frontend.vision_heads,
+        vision_head_dim: frontend.vision_head_dim,
+        vocab_size: frontend.vocab_size,
+        rms_norm_eps: frontend.rms_norm_eps,
+        layer_norm_eps: frontend.layer_norm_eps,
+        rope_theta: frontend.rope_theta,
+        time_min_period: frontend.time_min_period,
+        time_max_period: frontend.time_max_period,
+        language: gemma(&frontend.language),
+        action_expert: gemma(&frontend.action_expert),
+    }
+}
+
 fn family_name(model_name: &str) -> &str {
-    for suffix in ["-cuda", "-hip", "-cpu", "-mlx"] {
+    for suffix in ["-cuda", "-hip", "-dcu", "-cpu", "-mlx"] {
         if let Some(stem) = model_name.strip_suffix(suffix) {
             return stem;
         }
@@ -1221,6 +1271,42 @@ mod tests {
         ));
         std::fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn dcu_pi05_routing_is_distinct_from_hip() {
+        let dir = temporary_directory("dcu-pi05");
+        let config = dir.join("config.json");
+        std::fs::write(&config, r#"{"type":"pi05"}"#).unwrap();
+        assert_eq!(AutoModel::detect_model_name(&dir).unwrap(), "pi05");
+        std::fs::write(&config, r#"{"type":"pi05","model_type":"qwen3_5"}"#).unwrap();
+        assert_eq!(AutoModel::detect_model_name(&dir).unwrap(), "qwen3_5");
+        for (device, name) in [
+            (Device::Dcu(0), "pi05-hip"),
+            (Device::Dcu(0), "pi05-cuda"),
+            (Device::Dcu(0), "gr00t"),
+            (Device::Hip(0), "pi05-dcu"),
+        ] {
+            let options = LoadOptions {
+                model_name: Some(name.into()),
+                ..Default::default()
+            };
+            assert!(matches!(AutoModel::load_model(device, &dir, &options),
+                Err(Error::UnsupportedDevice(d)) if d == device));
+        }
+        #[cfg(not(feature = "dcu"))]
+        for name in ["pi05", "pi05-dcu"] {
+            let options = LoadOptions {
+                model_name: Some(name.into()),
+                model_variant: Some("bf16".into()),
+                ..Default::default()
+            };
+            assert!(
+                matches!(AutoModel::load_model(Device::Dcu(0), &dir, &options),
+                Err(Error::Other(message)) if message.contains("enable the dcu feature"))
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

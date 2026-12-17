@@ -67,6 +67,10 @@ name = "pi05_hip_bench"
 required-features = ["hip"]
 
 [[example]]
+name = "pi05_dcu_bench"
+required-features = ["dcu"]
+
+[[example]]
 name = "gr00t_bench"
 required-features = ["cuda"]
 
