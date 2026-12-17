@@ -5,6 +5,7 @@ members = [
     "crates/apxinf-cpu",
     "crates/apxinf-cuda-new",
     "crates/apxinf-hip",
+    "crates/apxinf-dcu",
     "crates/apxinf-mlx",
     "crates/apxinf-coreml",
     "crates/apxinf-loader",
@@ -46,6 +47,8 @@ cuda-new = ["cuda", "apxinf-model/cuda-new"]
 # AMD ROCm/HIP inference. Independent of `cuda`: both may be enabled, and
 # a process can then hold a CUDA and a HIP backend at once.
 hip = ["dep:apxinf-hip", "apxinf-model/hip"]
+# Hygon BW uses its own DTK backend.
+dcu = ["apxinf-model/dcu"]
 # Optional CPU GEMM acceleration. Requires an installed OpenBLAS library.
 # May be combined with GPU features; OpenBLAS only affects the CPU backend.
 openblas = ["apxinf-cpu/openblas"]

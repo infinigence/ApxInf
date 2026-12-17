@@ -154,6 +154,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "apxinf-dcu"
+version = "0.1.0"
+dependencies = [
+ "apxinf-core",
+ "apxinf-cpu",
+ "half",
+]
+
+[[package]]
 name = "apxinf-hip"
 version = "0.1.0"
 dependencies = [
@@ -195,6 +204,7 @@ dependencies = [
  "apxinf-coreml",
  "apxinf-cpu",
  "apxinf-cuda-new",
+ "apxinf-dcu",
  "apxinf-hip",
  "apxinf-loader",
  "apxinf-mlx",
