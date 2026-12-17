@@ -13,6 +13,11 @@ use super::runner::{
     PIXEL_H, PIXEL_W,
 };
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_CAPTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn tensor(ctx: &CudaContext, shape: Vec<usize>, dtype: DType) -> Result<Tensor> {
     let bytes = shape.iter().product::<usize>() * dtype.size_in_bytes();
     CudaBuffer::alloc(bytes, ctx.device_id())
@@ -152,7 +157,9 @@ impl ModelRunner {
         let inputs = Inputs::allocate(&self.ctx, prompt_tokens)?;
         // Single cached prompt: the text table already matches the input buffer.
         crate::cuda_cosmos3_edge::backend::transfers::copy_cuda_to_cuda(
-            &self.ctx, prompt, &inputs.text,
+            &self.ctx,
+            prompt,
+            &inputs.text,
         )?;
         let mut gemm = self.gemm.clone();
         let mut attention = self.attention.clone();
@@ -225,6 +232,10 @@ impl ModelRunner {
                 ..
             } = &mut state;
             match crate::cuda_cosmos3_edge::backend::capture(&self.ctx, || {
+                #[cfg(test)]
+                if FAIL_NEXT_CAPTURE.with(|flag| flag.replace(false)) {
+                    return Err(Error::Other("injected Cosmos3-Edge capture failure".into()));
+                }
                 session.run(|| model.forward(gemm, attention))
             }) {
                 Ok(graph) => {
@@ -250,7 +261,7 @@ impl ModelRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auto::{AutoModel, LoadOptions, LoadedModel};
+    use crate::auto::{AutoModel, LoadOptions, LoadedModel, SyntheticWeights};
     use crate::cuda_cosmos3_edge::model_runner::runner::{ACTION_SHAPE, PIXEL_H, PIXEL_W};
     use apxinf_core::Device;
     use std::path::{Path, PathBuf};
@@ -273,6 +284,102 @@ mod tests {
             .chunks_exact(4)
             .map(|b| f32::from_ne_bytes(b.try_into().unwrap()))
             .collect())
+    }
+
+    fn with_capture_failure<T>(run: impl FnOnce() -> Result<T>) -> Result<T> {
+        FAIL_NEXT_CAPTURE.with(|flag| flag.set(true));
+        let result = run();
+        assert!(
+            !FAIL_NEXT_CAPTURE.with(|flag| flag.replace(false)),
+            "did not reach capture"
+        );
+        result
+    }
+
+    #[test]
+    #[ignore = "requires CUDA and memory for the synthetic Cosmos3-Edge DROID profile"]
+    fn cosmos3_edge_load_execution_policy_controls_preparation_and_inference() -> Result<()> {
+        let observation = Observation {
+            vision: VisionObservation::RgbU8 {
+                bytes: vec![127; PIXEL_FRAMES * PIXEL_H * PIXEL_W * 3],
+                layout: ImageLayout::Nhwc,
+            },
+            token_ids: vec![0],
+            state: None,
+            action_mask: None,
+        };
+        let noise = Tensor::zeros(LATENT_SHAPE.to_vec(), DType::F32);
+        let request = VlaRequest::provided(&observation, &noise);
+        let spec = observation.inference_spec();
+
+        for (name, policy, expected_mode, expected_name) in [
+            ("cosmos3-edge", None, ExecutionMode::Graph, "graph"),
+            (
+                "cuda_cosmos3_edge",
+                Some(ExecutionPolicy::Eager),
+                ExecutionMode::Eager,
+                "eager",
+            ),
+            (
+                "cosmos3-edge",
+                Some(ExecutionPolicy::PreferGraph),
+                ExecutionMode::Graph,
+                "graph",
+            ),
+            (
+                "cosmos3-edge",
+                Some(ExecutionPolicy::RequireGraph),
+                ExecutionMode::Graph,
+                "graph",
+            ),
+        ] {
+            let options = LoadOptions {
+                model_name: Some(name.into()),
+                execution_policy: policy,
+                synthetic: Some(SyntheticWeights { seed: 233 }),
+                ..Default::default()
+            };
+            let loaded = AutoModel::load_model(Device::Cuda(0), "synthetic", &options)?;
+            let runner = loaded.vla()?;
+            let prepared = runner.prepare(&spec)?;
+            assert!(
+                matches!(prepared.status(), PreparationStatus::Ready {
+                mode, fallback_reason: None,
+            } if mode == expected_mode),
+                "{policy:?}: {:?}",
+                prepared.status()
+            );
+            drop(prepared);
+            assert_eq!(runner.execution_mode(), "unprepared");
+            runner.infer(&request)?;
+            assert_eq!(runner.execution_mode(), expected_name, "{policy:?}");
+            runner.clear_prepared()?;
+
+            match policy {
+                Some(ExecutionPolicy::Eager) => (),
+                None | Some(ExecutionPolicy::PreferGraph) => {
+                    let fallback = with_capture_failure(|| runner.prepare(&spec))?;
+                    assert!(matches!(fallback.status(), PreparationStatus::Ready {
+                        mode: ExecutionMode::Eager, fallback_reason: Some(reason),
+                    } if reason.contains("injected Cosmos3-Edge capture failure")));
+                    drop(fallback);
+                    with_capture_failure(|| runner.infer(&request))?;
+                    assert_eq!(runner.execution_mode(), "eager");
+                }
+                Some(ExecutionPolicy::RequireGraph) => {
+                    let error = with_capture_failure(|| runner.infer(&request))
+                        .err()
+                        .expect("RequireGraph must not fall back");
+                    assert!(error
+                        .to_string()
+                        .contains("injected Cosmos3-Edge capture failure"));
+                    assert_eq!(runner.execution_mode(), "unprepared");
+                    runner.infer(&request)?;
+                    assert_eq!(runner.execution_mode(), "graph");
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Pinned independent FP32 reference, full-graph parity, rebinding and ownership.

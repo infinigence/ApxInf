@@ -111,7 +111,8 @@ fn expected(recipe: Recipe, dtype: DType, shift: u8) -> Vec<f32> {
 }
 
 fn output(dtype: DType, rows: usize) -> Result<Tensor, String> {
-    let buffer = CudaBuffer::alloc_zeros(rows * COLS * dtype.size_in_bytes(), 0)?;
+    // Gather writes every element on its own stream; no default-stream memset.
+    let buffer = CudaBuffer::alloc(rows * COLS * dtype.size_in_bytes(), 0)?;
     buffer.as_tensor(Shape::new(vec![rows, COLS]), dtype)
 }
 

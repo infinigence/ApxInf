@@ -356,14 +356,20 @@ not repeat the internal Euler taps, tuned results, or raw eager comparisons
 above. The maintained checkpoint test below checks native execution behavior,
 not parity against the official reference.
 
+The [independent Thor1 review of merge candidate `2674c04`](https://github.com/infinigence/ApxInf/pull/233#issuecomment-7793360652)
+rebuilt the Python CUDA extension and passed all three frozen fixtures in
+`RequireGraph` and prepared `Eager` against the frozen references. The two modes
+produced byte-identical action arrays. This is fixed-input evidence for
+`2674c04`, not a CUDA result for subsequent review fixes or a GitHub CI pass.
+
 ### LIBERO-10 closed-loop coverage by revision
 
-- `6b91111`: Thor3, native BF16 `RequireGraph`, ten LIBERO-10 tasks with ten
-  initial states each. **93/100** episodes succeeded; seven reached the
-  520-action-step cap and none ended in an execution error.
-- `2461441`: the Thor1 Eager / RequireGraph fixed-input comparison above is
-  open-loop. No closed-loop result was measured for this revision; the 93/100
-  result must not be attributed to it or to later revisions.
+- `6b9111157aa7f025e9d992aa5ce0895ba8bd7194`: Thor3, native BF16 `RequireGraph`,
+  ten LIBERO-10 tasks with ten initial states each. **93/100** episodes succeeded;
+  seven reached the 520-action-step cap and none ended in an execution error.
+- `2461441` and `2674c04`: the Thor1 Eager / RequireGraph fixed-input comparisons
+  above are open-loop. The 93/100 result does not apply to either revision or
+  to subsequent review fixes.
 
 The single-suite run is not an official four-suite LIBERO reproduction.
 
