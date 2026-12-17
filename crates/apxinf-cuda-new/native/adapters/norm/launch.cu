@@ -479,18 +479,43 @@ cudaError_t launch_quantized_f16(const apxinf_norm_spec_t& spec,
   const float inverse_scale = 1.0f / bindings.output_scale;
   auto stream = static_cast<cudaStream_t>(bindings.stream);
 
+  // Rows of whole 16-byte vectors use the warp-per-row kernels, which are
+  // bitwise equal to the generic kThreads-per-row ones.
+  static_assert(kThreads == 256, "warp_row kernels replay a 256-thread tree");
+  auto aligned16 = [](const void* pointer) {
+    return reinterpret_cast<uintptr_t>(pointer) % 16 == 0;
+  };
+  const bool warp_rows =
+      cols % 8 == 0 && cols <= 8 * 32 * kernels::warp_row::kVectors &&
+      aligned16(input) && aligned16(weight) && aligned16(normalized) &&
+      (bias == nullptr || aligned16(bias)) &&
+      (residual == nullptr || aligned16(residual)) &&
+      (hidden == nullptr || aligned16(hidden)) &&
+      (norm_bias == nullptr || aligned16(norm_bias));
+  constexpr int kRowsPerBlock = kernels::warp_row::kRowsPerBlock;
+  const int warp_blocks = (rows + kRowsPerBlock - 1) / kRowsPerBlock;
+  const int lane_vectors = (cols + 255) / 256;
+#define APXINF_NORM_CACHED(kernel, ...)                                      \
+  if (warp_rows && lane_vectors <= 5) {                                      \
+    kernels::kernel##_warp<5>                                                \
+        <<<warp_blocks, 32 * kRowsPerBlock, 0, stream>>>(__VA_ARGS__);        \
+  } else if (warp_rows) {                                                    \
+    kernels::kernel##_warp<8>                                                \
+        <<<warp_blocks, 32 * kRowsPerBlock, 0, stream>>>(__VA_ARGS__);        \
+  } else {                                                                   \
+    kernels::kernel<<<rows, kThreads, 0, stream>>>(__VA_ARGS__);              \
+  }
   if (is_contract(spec, APXINF_NORM_OPERATION_NORM,
                   APXINF_NORM_STATISTIC_RMS, APXINF_NORM_AFFINE_WEIGHT,
                   APXINF_NORM_GATE_NONE)) {
-    kernels::rms_norm_quant_f16_e4m3<<<rows, kThreads, 0, stream>>>(
-        input, weight, normalized, rows, cols, bindings.eps, inverse_scale);
+    APXINF_NORM_CACHED(rms_norm_quant_f16_e4m3, input, weight, normalized,
+                       rows, cols, bindings.eps, inverse_scale)
   } else if (is_contract(spec, APXINF_NORM_OPERATION_NORM,
                          APXINF_NORM_STATISTIC_LAYER,
                          APXINF_NORM_AFFINE_WEIGHT,
                          APXINF_NORM_GATE_NONE)) {
-    kernels::layer_norm_quant_f16_e4m3<<<rows, kThreads, 0, stream>>>(
-        input, weight, norm_bias, normalized, rows, cols, bindings.eps,
-        inverse_scale);
+    APXINF_NORM_CACHED(layer_norm_quant_f16_e4m3, input, weight, norm_bias,
+                       normalized, rows, cols, bindings.eps, inverse_scale)
   } else if (is_contract(spec, APXINF_NORM_OPERATION_NORM,
                          APXINF_NORM_STATISTIC_RMS,
                          APXINF_NORM_AFFINE_ADAPTIVE,
@@ -502,18 +527,16 @@ cudaError_t launch_quantized_f16(const apxinf_norm_spec_t& spec,
                          APXINF_NORM_STATISTIC_RMS,
                          APXINF_NORM_AFFINE_WEIGHT,
                          APXINF_NORM_GATE_NONE)) {
-    kernels::bias_residual_rms_norm_quant_f16_e4m3
-        <<<rows, kThreads, 0, stream>>>(
-            input, bias, residual, weight, hidden, normalized, rows, cols,
-            bindings.eps, inverse_scale);
+    APXINF_NORM_CACHED(bias_residual_rms_norm_quant_f16_e4m3, input, bias,
+                       residual, weight, hidden, normalized, rows, cols,
+                       bindings.eps, inverse_scale)
   } else if (is_contract(spec, APXINF_NORM_OPERATION_FUSED_ADD_NORM,
                          APXINF_NORM_STATISTIC_LAYER,
                          APXINF_NORM_AFFINE_WEIGHT,
                          APXINF_NORM_GATE_NONE)) {
-    kernels::bias_residual_layer_norm_quant_f16_e4m3
-        <<<rows, kThreads, 0, stream>>>(
-            input, bias, residual, weight, norm_bias, hidden, normalized, rows,
-            cols, bindings.eps, inverse_scale);
+    APXINF_NORM_CACHED(bias_residual_layer_norm_quant_f16_e4m3, input, bias,
+                       residual, weight, norm_bias, hidden, normalized, rows,
+                       cols, bindings.eps, inverse_scale)
   } else if (is_contract(spec, APXINF_NORM_OPERATION_FUSED_ADD_NORM,
                          APXINF_NORM_STATISTIC_RMS,
                          APXINF_NORM_AFFINE_ADAPTIVE,
@@ -536,6 +559,7 @@ cudaError_t launch_quantized_f16(const apxinf_norm_spec_t& spec,
   } else {
     return cudaErrorInvalidValue;
   }
+#undef APXINF_NORM_CACHED
   return cudaGetLastError();
 }
 

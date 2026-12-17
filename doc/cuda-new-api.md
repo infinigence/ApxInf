@@ -541,6 +541,25 @@ Geometry fields must fit a positive `i32` (larger values are rejected). Every de
 formed in 64-bit arithmetic inside the kernels, so all admitted shapes — `replicate_pad` up to
 `i32::MAX`, `t * stride` or `j + crop_left` past `i32::MAX` — are served exactly.
 
+### 4.10 `ops::` L2 weight prefetch side branch (`prefetch.rs`)
+
+```rust
+ops::l2_prefetch(ctx, &[&Tensor]) -> Result<L2PrefetchTicket>  // at most L2_PREFETCH_MAX_REGIONS tensors
+ops::l2_prefetch_wait(ctx, ticket) -> Result<()>   // context stream waits for one fork (last 64 forks)
+ops::l2_prefetch_join(ctx) -> Result<()>           // context stream waits for every fork
+```
+
+A fork records the context stream and, once the work enqueued so far completes, reads the
+tensors' bytes into L2 on a per-device side stream (one 32-bit load per 32-byte sector:
+the prefetch hint instructions leave almost nothing resident on Thor). The context stream does
+not wait for side work until `l2_prefetch_join`; a graph capture must join every fork before
+it ends. The branch only reads, so it changes timing and never results. Side kernels share SMs
+with the main chain: few large CTAs (default 2 × 1024 threads; `APXINF_L2PF_CTAS`,
+`APXINF_L2PF_THREADS`) interfere least. PI0.5 FP8 streams the action-expert GEMM weights (plus the layer's prefix K/V and
+modulation) three GEMMs ahead, forking at the QKV and gate/up GEMMs of each layer, letting each
+GEMM wait for its own prefetch and continuing across denoise steps; it joins after the last step
+(`APXINF_PI05_L2PF_LEAD` / `_SLOTS` / `_WAIT` / `_EXTRAS` for experiments, `LEAD=0` disables).
+
 ---
 
 ## 5. Sessions and Graph Capture
@@ -550,12 +569,18 @@ Concepts and the two-pass mechanism are in design doc §5. The interface:
 ```rust
 // session: handle cache + operator order + workspace arena
 ExecutionSession::with_capacity(capacity_bytes, device) -> Result<Self>
+ExecutionSession::with_virtual_capacity(capacity_bytes) -> Result<Self>   // no device memory
 ExecutionSession::new(workspace: GraphWorkspace) -> Self
 session.workspace() -> &GraphWorkspace
 
 GraphWorkspace::new(capacity_bytes, device) -> Result<Self>
+GraphWorkspace::new_virtual(capacity_bytes) -> Result<Self>  // synthetic addresses, measurement only
 ws.allocate(bytes, device) -> Result<CudaBuffer>
-ws.capacity() / ws.used()
+ws.capacity() / ws.used() / ws.is_virtual()
+
+// fixed-profile sizing: measure on the virtual arena, allocate the measured
+// peak once, then run `operation` again on the real arena
+session.prepare_right_sized(device, |session| prepare_with_session(session, forward))
 
 // the two passes
 ops::prepare_with_session(&session, || forward())   // prepare pass: may allocate/tune, records order
@@ -580,6 +605,12 @@ Usage constraints (violations are loud errors, never silent):
   `HostMappedBuffer` metadata).
 - `with_session` / `replay()` are asynchronous submissions; the caller invokes
   `ctx.synchronize()` at the outer boundary.
+- A virtual arena is valid only for the measurement prepare inside
+  `prepare_right_sized`; `with_session` and capture reject it. The measurement
+  submits no device work, rejects device allocation, readback and host uploads
+  into real device memory, and skips device-side fills. After sizing, every
+  traversal must reproduce the measured allocation sizes, order and count.
+  See [model execution wiring](model-execution-wiring.md).
 
 ---
 
@@ -604,6 +635,7 @@ let ctx = CudaContext::new(0)?;
 ops::gemm(&ctx, GemmArgs::new(&a, &b, &mut out))?;
 
 // graph one phase: prepare once + capture once, then replay every step
+// (a fixed-profile runner sizes the arena with `prepare_right_sized` first)
 let phase = PreparedPhase::prepare_and_capture(
     &ctx,
     ExecutionSession::with_capacity(64 << 20, ctx.device_id())?,

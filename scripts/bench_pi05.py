@@ -167,8 +167,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--tactics", type=pathlib.Path, help=argparse.SUPPRESS)
     p.add_argument(
         "--autotune",
-        action="store_true",
-        help="tune missing exact GEMM tactics from the benchmark workload and persist them",
+        nargs="?",
+        const=True,
+        default=False,
+        type=pathlib.Path,
+        metavar="RECIPE_DIR",
+        help="reuse matching recipes and tune misses; optionally read/write RECIPE_DIR",
     )
 
     # Architecture overrides — synthetic shapes. `--action-horizon` is the one
@@ -200,7 +204,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--warmup", type=int, default=10)
     p.add_argument("--samples", type=int, default=30)
     p.add_argument("--out", type=pathlib.Path)
-    return p.parse_args()
+    args = p.parse_args()
+    if isinstance(args.autotune, pathlib.Path):
+        if args.tactics is not None:
+            p.error("use either --autotune RECIPE_DIR or --tactics, not both")
+        args.tactics = args.autotune.resolve()
+        args.autotune = True
+    return args
 
 
 def _run_in_process(handle, policy, layers, observation, rgb, token_ids, noise, patches, warmup, samples, rgb_inputs=None):

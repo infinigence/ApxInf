@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "../../include/apxinf_cuda/gather.h"
 #include "../../framework/runtime_internal.h"
 #include "../../kernels/custom/gather.cuh"
@@ -172,12 +173,20 @@ cudaError_t launch(const apxinf_gather_spec_t& spec,
           static_cast<int>(spec.vocab_size));
       break;
     case APXINF_GATHER_SEMANTIC_BIAS_POSITION:
-      kernels::bias_position<T><<<grid, kThreads, 0, stream>>>(
-          input, bias, position, output, count, cols,
-          static_cast<int>(spec.tokens_per_view));
+    {
+      const auto aligned = [](const void* pointer) {
+        return reinterpret_cast<uintptr_t>(pointer) % 16 == 0;
+      };
+      const bool vectorized = sizeof(T) == 2 && cols % 8 == 0 && aligned(input) &&
+                              aligned(position) && aligned(output) &&
+                              (bias == nullptr || aligned(bias));
+      kernels::bias_position_rows<T><<<std::min(rows, 4096), kThreads, 0, stream>>>(
+          input, bias, position, output, rows, cols,
+          static_cast<int>(spec.tokens_per_view), vectorized);
+    }
       break;
     case APXINF_GATHER_SEMANTIC_RGB_TO_PATCHES_STAGED:
-    case APXINF_GATHER_SEMANTIC_RGB_TO_PATCHES: {
+    {
       const auto* images = static_cast<const uint8_t*>(bindings.input);
       if (spec.nhwc != 0) {
         kernels::rgb_u8_to_patches<T, true><<<grid, kThreads, 0, stream>>>(
@@ -191,6 +200,26 @@ cudaError_t launch(const apxinf_gather_spec_t& spec,
             static_cast<int>(spec.image_size),
             static_cast<int>(spec.patch_size),
             spec.semantic == APXINF_GATHER_SEMANTIC_RGB_TO_PATCHES_STAGED);
+      }
+      break;
+    }
+    case APXINF_GATHER_SEMANTIC_RGB_TO_PATCHES: {
+      const auto* images = static_cast<const uint8_t*>(bindings.input);
+      const int per_side = static_cast<int>(spec.image_size / spec.patch_size);
+      const int patch_blocks =
+          std::min(static_cast<int>(spec.views) * per_side * per_side, 65535);
+      if (spec.nhwc != 0) {
+        kernels::rgb_u8_to_patches_per_patch<T, true>
+            <<<patch_blocks, kThreads, 0, stream>>>(
+                images, output, static_cast<int>(spec.views),
+                static_cast<int>(spec.image_size),
+                static_cast<int>(spec.patch_size));
+      } else {
+        kernels::rgb_u8_to_patches_per_patch<T, false>
+            <<<patch_blocks, kThreads, 0, stream>>>(
+                images, output, static_cast<int>(spec.views),
+                static_cast<int>(spec.image_size),
+                static_cast<int>(spec.patch_size));
       }
       break;
     }
