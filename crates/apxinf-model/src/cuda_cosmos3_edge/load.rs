@@ -69,7 +69,6 @@ pub(crate) fn load_with_cuda_new(
         gemm,
         attention,
         config.num_inference_steps,
-        crate::vla::ExecutionPolicy::PreferGraph,
     ))))
 }
 pub(super) fn load_registered(
