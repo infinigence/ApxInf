@@ -44,7 +44,7 @@ pub(crate) struct Bindings {
     pub output_scale: f32,
 }
 
-unsafe extern "C" {
+device_work_abi! {
     pub(crate) fn apxinf_pointwise_launch(
         runtime: Runtime,
         spec: *const Spec,
