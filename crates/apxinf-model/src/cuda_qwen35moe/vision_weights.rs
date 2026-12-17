@@ -25,9 +25,15 @@ pub(crate) struct VisionBlockWeights {
     pub(crate) fc2_b: Tensor,
 }
 
+pub(crate) enum PatchProjection {
+    /// Checkpoint order [Cout, Cin, depth, height, width].
+    Convolution { weight: Tensor, frequencies: Tensor },
+    /// Spatial-major patch projection, with channels padded to four.
+    OrderedGemm(Tensor),
+}
+
 pub(crate) struct VisionWeights {
-    /// Conv3d in spatial-major order with channels padded to four, `[hidden, 2048]`.
-    pub(crate) patch_w: Tensor,
+    pub(crate) patch: PatchProjection,
     pub(crate) patch_b: Tensor,
     pub(crate) pos_embed: Tensor,
     pub(crate) blocks: Vec<VisionBlockWeights>,
@@ -75,23 +81,36 @@ impl VisionWeights {
     pub(crate) fn load(tensors: &HashMap<String, Tensor>, ctx: &CudaContext) -> Result<Self> {
         validate_weights(tensors)?;
         let patch = get(tensors, "model.visual.patch_embed.proj.weight")?;
-        let patch_width =
-            VISION_CHANNELS * VISION_TEMPORAL_PATCH_SIZE * VISION_PATCH_SIZE * VISION_PATCH_SIZE;
-        let spatial = patch_width / VISION_CHANNELS;
-        let original = patch.as_bf16()?;
-        let mut packed = vec![half::bf16::ZERO; VISION_HIDDEN * spatial * 4];
-        for row in 0..VISION_HIDDEN {
-            for position in 0..spatial {
-                for channel in 0..VISION_CHANNELS {
-                    packed[(row * spatial + position) * 4 + channel] =
-                        original[(row * VISION_CHANNELS + channel) * spatial + position];
+        let patch = if apxinf_cuda_new::ops::patch_conv3d_available(ctx) {
+            let half = VISION_HEAD_DIM / 2;
+            let frequencies: Vec<f32> = (0..half / 2)
+                .map(|i| 1.0 / 10_000.0f32.powf((2 * i) as f32 / half as f32))
+                .collect();
+            PatchProjection::Convolution {
+                weight: upload(ctx, patch)?,
+                frequencies: upload(ctx, &Tensor::from_f32(vec![half / 2], &frequencies)?)?,
+            }
+        } else {
+            let patch_width = VISION_CHANNELS
+                * VISION_TEMPORAL_PATCH_SIZE
+                * VISION_PATCH_SIZE
+                * VISION_PATCH_SIZE;
+            let spatial = patch_width / VISION_CHANNELS;
+            let original = patch.as_bf16()?;
+            let mut packed = vec![half::bf16::ZERO; VISION_HIDDEN * spatial * 4];
+            for row in 0..VISION_HIDDEN {
+                for position in 0..spatial {
+                    for channel in 0..VISION_CHANNELS {
+                        packed[(row * spatial + position) * 4 + channel] =
+                            original[(row * VISION_CHANNELS + channel) * spatial + position];
+                    }
                 }
             }
-        }
-        let patch_w = upload(
-            ctx,
-            &Tensor::from_bf16(vec![VISION_HIDDEN, spatial * 4], &packed)?,
-        )?;
+            PatchProjection::OrderedGemm(upload(
+                ctx,
+                &Tensor::from_bf16(vec![VISION_HIDDEN, spatial * 4], &packed)?,
+            )?)
+        };
 
         let mut blocks = Vec::with_capacity(VISION_DEPTH);
         for index in 0..VISION_DEPTH {
@@ -116,7 +135,7 @@ impl VisionWeights {
         let merger_fc2 = get(tensors, "model.visual.merger.linear_fc2.weight")?;
 
         Ok(Self {
-            patch_w,
+            patch,
             patch_b: upload_named(ctx, tensors, "model.visual.patch_embed.proj.bias")?,
             pos_embed: upload_named(ctx, tensors, "model.visual.pos_embed.weight")?,
             blocks,

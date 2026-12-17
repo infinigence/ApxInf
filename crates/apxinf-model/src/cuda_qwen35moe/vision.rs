@@ -13,12 +13,11 @@ use apxinf_core::{DType, Device, Error, Result, Shape, Tensor};
 use apxinf_cuda_new::{ops, transfers, CudaBuffer, CudaContext};
 
 use super::vision_config::*;
-use super::vision_weights::VisionWeights;
+use super::vision_weights::{PatchProjection, VisionWeights};
 
 struct PreparedVision {
     grids: Vec<[u32; 3]>,
     offsets: Vec<u32>,
-    total_patches: usize,
 }
 
 fn upload_u32(ctx: &CudaContext, values: &[u32]) -> Result<CudaBuffer> {
@@ -94,25 +93,60 @@ pub(crate) fn traverse(
     if scratch.grids != plan.grids {
         return Err(Error::Other("Qwen35 vision profile/grid mismatch".into()));
     }
-    for (index, &[_, height, width]) in plan.grids.iter().enumerate() {
-        let start = plan.offsets[index] as usize;
-        let patches = (plan.offsets[index + 1] - plan.offsets[index]) as usize;
-        let mut positions = row_slice(&scratch.pos_embeds, start, patches)?;
-        let mut ids = row_slice(&scratch.pos_ids, start, patches)?;
-        ops::vision_position_staged(
+    if scratch.attention.is_some() {
+        for (index, &[_, height, width]) in plan.grids.iter().enumerate() {
+            let start = plan.offsets[index] as usize;
+            let count = (plan.offsets[index + 1] - plan.offsets[index]) as usize;
+            position(ctx, weights, scratch, 0, count, height, width)?;
+            forward_device(
+                weights,
+                ctx,
+                scratch,
+                &row_slice(&scratch.pixels, start, count)?,
+                &[],
+                Some(&scratch.patch_convolutions[index]),
+                &row_slice(&scratch.merger_out, start / 4, count / 4)?,
+            )?;
+        }
+    } else {
+        for (index, &[_, height, width]) in plan.grids.iter().enumerate() {
+            let start = plan.offsets[index] as usize;
+            let count = (plan.offsets[index + 1] - plan.offsets[index]) as usize;
+            position(ctx, weights, scratch, start, count, height, width)?;
+        }
+        forward_device(
+            weights,
             ctx,
-            ops::VisionPositionArgs {
-                table: &weights.pos_embed,
-                embeddings: &mut positions,
-                position_ids: &mut ids,
-                height: height as usize,
-                width: width as usize,
-                merge_size: VISION_MERGE,
-            },
+            scratch,
+            &scratch.pixels,
+            &plan.offsets,
+            None,
+            &scratch.merger_out,
         )?;
     }
-    forward_device(weights, ctx, scratch, &scratch.pixels, &plan)?;
     Ok(())
+}
+
+fn position(
+    ctx: &CudaContext,
+    weights: &VisionWeights,
+    scratch: &VisionScratch,
+    start: usize,
+    count: usize,
+    height: u32,
+    width: u32,
+) -> Result<()> {
+    ops::vision_position_staged(
+        ctx,
+        ops::VisionPositionArgs {
+            table: &weights.pos_embed,
+            embeddings: &mut row_slice(&scratch.pos_embeds, start, count)?,
+            position_ids: &mut row_slice(&scratch.pos_ids, start, count)?,
+            height: height as usize,
+            width: width as usize,
+            merge_size: VISION_MERGE,
+        },
+    )
 }
 
 pub(crate) fn stage(ctx: &CudaContext, scratch: &VisionScratch, pixels: &Tensor) -> Result<()> {
@@ -154,7 +188,6 @@ fn prepare(pixel_values: &Tensor, grid_thw: &[[u32; 3]]) -> Result<PreparedVisio
     Ok(PreparedVision {
         grids: grid_thw.to_vec(),
         offsets,
-        total_patches,
     })
 }
 
@@ -168,11 +201,12 @@ fn prepare(pixel_values: &Tensor, grid_thw: &[[u32; 3]]) -> Result<PreparedVisio
 /// the scratch, which is what lets the session's GEMM/Attention execution
 /// cache hit on a repeated grid -- `ExecutionKey` includes binding pointers.
 pub(crate) struct VisionScratch {
-    patches: usize,
     grids: Vec<[u32; 3]>,
     offsets: CudaBuffer,
     pixels: Tensor,
-    packed_pixels: Tensor,
+    packed_pixels: Option<Tensor>,
+    patch_convolutions: Vec<ops::PreparedConv3d>,
+    attention: Option<ops::PreparedBf16Attention>,
     pos_embeds: Tensor,
     pos_ids: Tensor,
     x: [Tensor; 2],
@@ -196,7 +230,11 @@ impl VisionScratch {
         self.grids == grids
     }
 
-    pub(crate) fn new(ctx: &CudaContext, grids: &[[u32; 3]]) -> Result<Self> {
+    pub(crate) fn new(
+        ctx: &CudaContext,
+        grids: &[[u32; 3]],
+        weights: &VisionWeights,
+    ) -> Result<Self> {
         let offsets = super::vision_input::image_patch_offsets(grids)?;
         let patches = *offsets.last().unwrap() as usize;
         let factor = VISION_MERGE * VISION_MERGE;
@@ -206,11 +244,22 @@ impl VisionScratch {
             )));
         }
         let merged = patches / factor;
-        let rows = [patches, VISION_HIDDEN];
-        let heads = [patches, VISION_HEADS, VISION_HEAD_DIM];
+        let gpu_math = matches!(&weights.patch, PatchProjection::Convolution { .. });
+        // Every image uses its own logical shape to keep cache results
+        // invariant to request packing. All images reuse one tower workspace.
+        let work_rows = if gpu_math {
+            offsets
+                .windows(2)
+                .map(|p| (p[1] - p[0]) as usize)
+                .max()
+                .unwrap()
+        } else {
+            patches
+        };
+        let rows = [work_rows, VISION_HIDDEN];
+        let work_merged = work_rows / factor;
         let bf16 = DType::BF16;
-        Ok(Self {
-            patches,
+        let mut scratch = Self {
             grids: grids.to_vec(),
             offsets: upload_u32(ctx, &offsets)?,
             pixels: device_tensor(
@@ -224,35 +273,73 @@ impl VisionScratch {
                 ],
                 bf16,
             )?,
-            packed_pixels: device_tensor(
-                ctx,
-                &[
-                    patches,
-                    VISION_TEMPORAL_PATCH_SIZE * VISION_PATCH_SIZE * VISION_PATCH_SIZE * 4,
-                ],
-                bf16,
-            )?,
+            packed_pixels: if gpu_math {
+                None
+            } else {
+                Some(device_tensor(
+                    ctx,
+                    &[
+                        patches,
+                        VISION_TEMPORAL_PATCH_SIZE * VISION_PATCH_SIZE * VISION_PATCH_SIZE * 4,
+                    ],
+                    bf16,
+                )?)
+            },
+            patch_convolutions: Vec::new(),
+            attention: None,
             pos_embeds: device_tensor(ctx, &rows, bf16)?,
-            pos_ids: device_tensor(ctx, &[patches, 2], DType::I32)?,
+            pos_ids: device_tensor(ctx, &[work_rows, 2], DType::I32)?,
             x: [
                 device_tensor(ctx, &rows, bf16)?,
                 device_tensor(ctx, &rows, bf16)?,
             ],
             normed: device_tensor(ctx, &rows, bf16)?,
-            qkv: device_tensor(ctx, &[patches, 3 * VISION_HIDDEN], bf16)?,
-            query: device_tensor(ctx, &heads, bf16)?,
-            key: device_tensor(ctx, &heads, bf16)?,
-            value: device_tensor(ctx, &heads, bf16)?,
-            // Dense Attention wants a leading batch axis; the rows are identical.
-            attn: device_tensor(ctx, &[1, patches, VISION_HEADS, VISION_HEAD_DIM], bf16)?,
+            qkv: device_tensor(ctx, &[work_rows, 3 * VISION_HIDDEN], bf16)?,
+            query: device_tensor(ctx, &rows, bf16)?,
+            key: device_tensor(ctx, &rows, bf16)?,
+            value: device_tensor(ctx, &rows, bf16)?,
+            attn: device_tensor(ctx, &rows, bf16)?,
             projected: device_tensor(ctx, &rows, bf16)?,
-            mlp_projected: device_tensor(ctx, &[patches, VISION_INTERMEDIATE], bf16)?,
-            mlp_hidden: device_tensor(ctx, &[patches, VISION_INTERMEDIATE], bf16)?,
+            mlp_projected: device_tensor(ctx, &[work_rows, VISION_INTERMEDIATE], bf16)?,
+            mlp_hidden: device_tensor(ctx, &[work_rows, VISION_INTERMEDIATE], bf16)?,
             mlp_out: device_tensor(ctx, &rows, bf16)?,
-            merger_hidden: device_tensor(ctx, &[merged, VISION_HIDDEN * factor], bf16)?,
-            merger_activated: device_tensor(ctx, &[merged, VISION_HIDDEN * factor], bf16)?,
+            merger_hidden: device_tensor(ctx, &[work_merged, VISION_HIDDEN * factor], bf16)?,
+            merger_activated: device_tensor(ctx, &[work_merged, VISION_HIDDEN * factor], bf16)?,
             merger_out: device_tensor(ctx, &[merged, VISION_OUT_HIDDEN], bf16)?,
-        })
+        };
+        if let PatchProjection::Convolution { weight, .. } = &weights.patch {
+            // Convolution and attention run on the same stream and can share
+            // the vendor workspace. The largest-image tiles are reused.
+            let workspace =
+                CudaBuffer::alloc(64 * 1024 * 1024, ctx.device_id()).map_err(Error::Cuda)?;
+            scratch.attention = Some(ops::PreparedBf16Attention::new(
+                ctx,
+                work_rows,
+                VISION_HEADS,
+                VISION_HEAD_DIM,
+                &workspace,
+            )?);
+            for offsets in offsets.windows(2) {
+                let start = offsets[0] as usize;
+                let count = (offsets[1] - offsets[0]) as usize;
+                let input = row_slice(&scratch.pixels, start, count)?.reshape(vec![
+                    count,
+                    VISION_CHANNELS,
+                    VISION_TEMPORAL_PATCH_SIZE,
+                    VISION_PATCH_SIZE,
+                    VISION_PATCH_SIZE,
+                ])?;
+                let projection = row_slice(&scratch.projected, 0, count)?;
+                scratch.patch_convolutions.push(ops::prepare_patch_conv3d(
+                    ctx,
+                    &input,
+                    weight,
+                    &projection,
+                    &workspace,
+                )?);
+            }
+        }
+        Ok(scratch)
     }
 }
 
@@ -262,6 +349,7 @@ fn gemm_bias_into(
     weight: &Tensor,
     bias: &Tensor,
     out: &mut Tensor,
+    numerics: ops::GemmNumerics,
 ) -> Result<()> {
     let input_dims = input.shape().dims();
     let weight_dims = weight.shape().dims();
@@ -271,9 +359,7 @@ fn gemm_bias_into(
         ));
     }
     let mut gemm = ops::GemmArgs::new(input, weight, out).with_output_major_weight();
-    gemm.policy.numerics = ops::GemmNumerics::PairwiseBf16Odd;
-    // The numerical contract admits only ordered-pair arithmetic; preparation
-    // needs an exact recipe or a context that explicitly permits autotuning.
+    gemm.policy.numerics = numerics;
     ops::gemm_bias(ctx, ops::GemmBiasArgs { gemm, bias })
 }
 
@@ -284,9 +370,10 @@ fn layer_norm_into(
     bias: &Tensor,
     out: &mut Tensor,
     eps: f32,
+    numerics: ops::NormNumerics,
 ) -> Result<()> {
     let mut args = ops::NormArgs::layer(input, weight, bias, out, eps);
-    args.numerics = ops::NormNumerics::Welford4F32;
+    args.numerics = numerics;
     ops::norm::norm(ctx, args)
 }
 
@@ -300,10 +387,11 @@ fn bias_residual_layer_norm_into(
     hidden: &mut Tensor,
     normalized: &mut Tensor,
     eps: f32,
+    numerics: ops::NormNumerics,
 ) -> Result<()> {
     ops::copy_tensor(ctx, input, hidden)?;
     ops::add_into(ctx, residual, hidden)?;
-    layer_norm_into(ctx, hidden, weight, norm_bias, normalized, eps)
+    layer_norm_into(ctx, hidden, weight, norm_bias, normalized, eps, numerics)
 }
 
 fn forward_device(
@@ -311,52 +399,60 @@ fn forward_device(
     ctx: &CudaContext,
     scratch: &VisionScratch,
     pixel_values: &Tensor,
-    prepared: &PreparedVision,
-) -> Result<Tensor> {
+    offsets: &[u32],
+    patch_convolution: Option<&ops::PreparedConv3d>,
+    merger_out: &Tensor,
+) -> Result<()> {
     let eps = 1e-6f32;
-    let patches = prepared.total_patches;
+    let patches = pixel_values.shape().dims()[0];
     let factor = VISION_MERGE * VISION_MERGE;
-    if scratch.patches != patches {
-        return Err(Error::Other(format!(
-            "cuda_qwen35moe vision scratch holds {} patches but this request has {patches}",
-            scratch.patches
-        )));
-    }
-    let Some(first) = weights.blocks.first() else {
-        return Err(Error::Other(
-            "cuda_qwen35moe vision tower has no blocks".into(),
-        ));
+    let gpu_math = patch_convolution.is_some();
+    let norm_numerics = if gpu_math {
+        ops::NormNumerics::WarpWelfordF32
+    } else {
+        ops::NormNumerics::Welford4F32
     };
+    let gemm_numerics = if gpu_math {
+        ops::GemmNumerics::Default
+    } else {
+        ops::GemmNumerics::PairwiseBf16Odd
+    };
+    let first = &weights.blocks[0];
+    let mut current = row_slice(&scratch.x[0], 0, patches)?;
+    let mut spare = row_slice(&scratch.x[1], 0, patches)?;
+    let mut normed = row_slice(&scratch.normed, 0, patches)?;
+    let mut qkv = row_slice(&scratch.qkv, 0, patches)?;
+    let heads = vec![patches, VISION_HEADS, VISION_HEAD_DIM];
+    let mut query = row_slice(&scratch.query, 0, patches)?.reshape(heads.clone())?;
+    let mut key = row_slice(&scratch.key, 0, patches)?.reshape(heads.clone())?;
+    let mut value = row_slice(&scratch.value, 0, patches)?.reshape(heads.clone())?;
+    let mut attention_out = row_slice(&scratch.attn, 0, patches)?.reshape(heads)?;
+    let mut projected = row_slice(&scratch.projected, 0, patches)?;
+    let mut mlp_projected = row_slice(&scratch.mlp_projected, 0, patches)?;
+    let mut mlp_hidden = row_slice(&scratch.mlp_hidden, 0, patches)?;
+    let mut mlp_out = row_slice(&scratch.mlp_out, 0, patches)?;
+    let positions = row_slice(&scratch.pos_ids, 0, patches)?;
 
-    // Cloning a Tensor copies its shape and an Arc handle, not device memory,
-    // so these alias the scratch buffers at stable addresses. Cloning avoids
-    // borrowing several fields of `scratch` mutably at once.
-    let mut current = scratch.x[0].clone();
-    let mut spare = scratch.x[1].clone();
-    let mut normed = scratch.normed.clone();
-    let mut qkv = scratch.qkv.clone();
-    let mut query = scratch.query.clone();
-    let mut key = scratch.key.clone();
-    let mut value = scratch.value.clone();
-    let attn = scratch.attn.clone();
-    let mut projected = scratch.projected.clone();
-    let mut mlp_projected = scratch.mlp_projected.clone();
-    let mut mlp_hidden = scratch.mlp_hidden.clone();
-    let mut mlp_out = scratch.mlp_out.clone();
+    if let Some(convolution) = patch_convolution {
+        convolution.enqueue()?;
+        ops::elementwise_add_bias(ctx, &projected, &weights.patch_b, &current)?;
+    } else if let PatchProjection::OrderedGemm(weight) = &weights.patch {
+        let spatial = VISION_TEMPORAL_PATCH_SIZE * VISION_PATCH_SIZE * VISION_PATCH_SIZE;
+        let input = pixel_values.reshape(vec![patches, VISION_CHANNELS, spatial])?;
+        let packed = scratch.packed_pixels.as_ref().unwrap();
+        let mut packed_3d = packed.reshape(vec![patches, spatial, 4])?;
+        ops::transpose_pad_channels(ctx, &input, &mut packed_3d)?;
+        gemm_bias_into(
+            ctx,
+            packed,
+            weight,
+            &weights.patch_b,
+            &mut current,
+            gemm_numerics,
+        )?;
+    }
 
-    let spatial = VISION_TEMPORAL_PATCH_SIZE * VISION_PATCH_SIZE * VISION_PATCH_SIZE;
-    let input_3d = pixel_values.reshape(vec![patches, VISION_CHANNELS, spatial])?;
-    let mut packed_3d = scratch.packed_pixels.reshape(vec![patches, spatial, 4])?;
-    ops::transpose_pad_channels(ctx, &input_3d, &mut packed_3d)?;
-    gemm_bias_into(
-        ctx,
-        &scratch.packed_pixels,
-        &weights.patch_w,
-        &weights.patch_b,
-        &mut current,
-    )?;
-
-    ops::add_into(ctx, &scratch.pos_embeds, &current)?;
+    ops::add_into(ctx, &row_slice(&scratch.pos_embeds, 0, patches)?, &current)?;
 
     layer_norm_into(
         ctx,
@@ -365,45 +461,63 @@ fn forward_device(
         &first.norm1_b,
         &mut normed,
         eps,
+        norm_numerics,
     )?;
 
     for (block_index, block) in weights.blocks.iter().enumerate() {
-        gemm_bias_into(ctx, &normed, &block.qkv_w, &block.qkv_b, &mut qkv)?;
-
-        ops::split_qkv_axial_rope(
+        gemm_bias_into(
             ctx,
-            ops::AxialRopeArgs {
-                qkv: &qkv,
-                bias: None,
-                positions: &scratch.pos_ids,
-                query: &mut query,
-                key: &mut key,
-                value: &mut value,
-                theta: 10_000.0,
-                numerics: ops::AxialRopeNumerics::StagedFp32,
-            },
+            &normed,
+            &block.qkv_w,
+            &block.qkv_b,
+            &mut qkv,
+            gemm_numerics,
         )?;
 
-        let mut attention_out = attn.reshape(vec![patches, VISION_HEADS, VISION_HEAD_DIM])?;
-        let offsets = &prepared.offsets;
-        let mut attention = ops::SegmentedAttentionArgs::new(
-            &query,
-            &key,
-            &value,
-            &mut attention_out,
-            &scratch.offsets,
-            offsets,
-        );
-        attention.numerics = ops::AttentionNumerics::StagedBf16;
-        attention.scale = (VISION_HEAD_DIM as f64).powf(-0.5) as f32;
-        ops::segmented_attention(ctx, attention)?;
+        let rotary = ops::AxialRopeArgs {
+            qkv: &qkv,
+            bias: None,
+            positions: &positions,
+            query: &mut query,
+            key: &mut key,
+            value: &mut value,
+            theta: 10_000.0,
+            numerics: ops::AxialRopeNumerics::StagedFp32,
+        };
+        let scale = (VISION_HEAD_DIM as f64).powf(-0.5) as f32;
+        if let PatchProjection::Convolution { frequencies, .. } = &weights.patch {
+            ops::split_qkv_axial_rope_with_frequencies(ctx, rotary, frequencies)?;
+            scratch.attention.as_ref().unwrap().enqueue(
+                ctx,
+                &query,
+                &key,
+                &qkv,
+                2 * VISION_HIDDEN,
+                &attention_out,
+                scale,
+            )?;
+        } else {
+            ops::split_qkv_axial_rope(ctx, rotary)?;
+            let mut attention = ops::SegmentedAttentionArgs::new(
+                &query,
+                &key,
+                &value,
+                &mut attention_out,
+                &scratch.offsets,
+                offsets,
+            );
+            attention.numerics = ops::AttentionNumerics::StagedBf16;
+            attention.scale = scale;
+            ops::segmented_attention(ctx, attention)?;
+        }
 
         gemm_bias_into(
             ctx,
-            &attn.reshape(vec![patches, VISION_HIDDEN])?,
+            &attention_out.reshape(vec![patches, VISION_HIDDEN])?,
             &block.proj_w,
             &block.proj_b,
             &mut projected,
+            gemm_numerics,
         )?;
 
         // Writes `spare`, reads `current`: the residual add cannot target its
@@ -418,23 +532,42 @@ fn forward_device(
             &mut spare,
             &mut normed,
             eps,
+            norm_numerics,
         )?;
         std::mem::swap(&mut current, &mut spare);
 
         // HF Linear rounds the biased projection to BF16 before GELU.
         // GEMM_BIAS_GELU rounds the unbiased projection first; keep the model's
         // explicit boundary instead of changing the activation's input.
-        gemm_bias_into(ctx, &normed, &block.fc1_w, &block.fc1_b, &mut mlp_projected)?;
+        gemm_bias_into(
+            ctx,
+            &normed,
+            &block.fc1_w,
+            &block.fc1_b,
+            &mut mlp_projected,
+            gemm_numerics,
+        )?;
 
         let mut gelu = ops::PointwiseArgs::new(
             ops::PointwiseSemantic::BiasActivation,
             &mlp_projected,
             &mut mlp_hidden,
         );
-        gelu.activation = ops::PointwiseActivation::GeluTanhExp2;
+        gelu.activation = if gpu_math {
+            ops::PointwiseActivation::Gelu
+        } else {
+            ops::PointwiseActivation::GeluTanhExp2
+        };
         ops::pointwise(ctx, gelu)?;
 
-        gemm_bias_into(ctx, &mlp_hidden, &block.fc2_w, &block.fc2_b, &mut mlp_out)?;
+        gemm_bias_into(
+            ctx,
+            &mlp_hidden,
+            &block.fc2_w,
+            &block.fc2_b,
+            &mut mlp_out,
+            gemm_numerics,
+        )?;
 
         // The fused norm for the next block, or the merger's own norm after
         // the last one, so no separate LayerNorm pass is needed.
@@ -452,21 +585,23 @@ fn forward_device(
             &mut spare,
             &mut normed,
             eps,
+            norm_numerics,
         )?;
         std::mem::swap(&mut current, &mut spare);
     }
 
     let merged = normed.reshape(vec![patches / factor, VISION_HIDDEN * factor])?;
 
-    let mut merger_hidden = scratch.merger_hidden.clone();
-    let mut merger_activated = scratch.merger_activated.clone();
-    let mut merger_out = scratch.merger_out.clone();
+    let mut merger_hidden = row_slice(&scratch.merger_hidden, 0, patches / factor)?;
+    let mut merger_activated = row_slice(&scratch.merger_activated, 0, patches / factor)?;
+    let mut merger_out = merger_out.clone();
     gemm_bias_into(
         ctx,
         &merged,
         &weights.merger_fc1_w,
         &weights.merger_fc1_b,
         &mut merger_hidden,
+        gemm_numerics,
     )?;
     let mut activation = ops::PointwiseArgs::new(
         ops::PointwiseSemantic::BiasActivation,
@@ -481,9 +616,10 @@ fn forward_device(
         &weights.merger_fc2_w,
         &weights.merger_fc2_b,
         &mut merger_out,
+        gemm_numerics,
     )?;
 
-    Ok(merger_out)
+    Ok(())
 }
 
 /// Validate the input representation before allocation or visual weight upload.

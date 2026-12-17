@@ -37,10 +37,20 @@ CUDA errors and allocation failures for required request outputs still propagate
 The caller supplies checkpoint loading and preprocessing; this component does
 not add another runtime tokenizer/processor/Transformers dependency. Integration
 into the future35B language loader can share its context and visual tensor map.
-Its explicit numerical policies require prepared recipes or caller-enabled
-online tuning, and never fall back to different arithmetic. Preparation occurs
-before capture. On later same-grid misses, new pixels are staged into stable
-addresses before graph replay.
+The ordered GEMM path uses explicit numerical policies and requires prepared
+recipes or caller-enabled online tuning. Preparation occurs before capture. On
+later same-grid misses, new pixels are staged into stable addresses before graph
+replay.
+
+On supported SM110 systems with the cuDNN Graph provider, the visual patch
+projection uses the checkpoint's NCDHW layout and rounds the convolution to
+BF16 before bias. Transformer blocks use the GPU Welford reduction, FP32 axial
+rotary frequencies, BF16-staged materialized attention, and the GPU linear
+and GELU paths. Each image executes with its own logical extent inside the
+request Graph, sharing the tower scratch with the other images. This keeps
+feature bytes independent of whether an image is encoded alone or in a packed
+miss batch. Systems without the patch provider retain the ordered GEMM path.
+Its historical measurements and feature discrepancies are documented below.
 
 ## Validation and limits
 
@@ -69,11 +79,9 @@ unchanged between its recorded revisions and Final `baf87baf`.
 A historical Transformers5.14.1/PyTorch2.13 CPU BF16 comparison, preserving FP32
 RoPE buffers, **fails** the frozen relativeL2<=2% / cosine>=.999 gate on the
 12-patch case: relativeL2=2.8481%, cosine=.999614. Exact Final parity shows this
-same discrepancy exists in the source implementation. That historical tensor check remains failed; it is not overwritten or treated
-as a model-quality pass. The real-image GPU comparison below is also failed;
-application accuracy is not established. Diagnostic
-interventions and stage captures remain private evidence. No35B HTTP, end-to-end quality or performance gain is claimed. The measurements
-above are bound to the previous source; review repairs need their own GPU run.
+same discrepancy exists in the source implementation. This result and the
+Final parity measurements apply to the earlier ordered GEMM path. The current
+standalone GPU component is evaluated with the frozen real-image inputs below.
 
 ## Frozen component acceptance (2026-12-14)
 
@@ -127,9 +135,25 @@ The first mismatch is the patch projection: 293,787 of1,382,400 BF16 elements
 differ, with maximum absolute error0.03125. A private diagnostic that rounds
 the convolution projection to BF16 before adding bias reduces that stage to
 244 differing elements, but the final encoder still has9,776 elements outside
-the frozen tolerance. This identifies a rounding boundary, not a complete fix.
-The diagnostic and alternative numerical-policy combinations are not enabled
-in the maintained component; the complete numerical cause remains unresolved.
+the frozen tolerance. Aligning the patch projection and the subsequent GPU
+rounding and reductions together resolves the frozen six-image mismatch.
+
+On 2026-12-17 the maintained CUDA component passed all six frozen images on
+Thor-1 (SM110/CUDA 13.0.48/cuDNN 9.12), with the same visual weights, canonical
+pixels, reference outputs and tolerances. Runs with tuning disabled and enabled
+produced identical features. Five images were bitwise equal to the reference.
+The rotated image (image-4) had a maximum absolute error of 0.00048828125 and
+cosine greater than 0.999999999. No elements exceeded the tolerance. All six
+passed the shape, finite-value and eager/Graph checks. The cache controls
+passed partial hits, reordering, duplicates and eviction/recompute. The
+maintained real-weight ownership and Graph regression also passed.
+
+A separate 3,520-patch synthetic input passed eager/Graph and cache controls
+but exceeded the same elementwise tolerance on 2,059 of 1,802,240 elements
+(maximum absolute error 0.1328125, cosine 0.99917552). LayerNorm substitution
+reproduced the discrepancy in the pinned reference. The six-image result
+qualifies the tested GPU configuration and the frozen inputs. The 3,520-patch
+diagnostic, full-model quality and combined-head performance remain open.
 
 The27B HTTP measurement is documented independently in
 [qwen38-encoder-cache.md](qwen38-encoder-cache.md); it showed2.96% on its recorded

@@ -117,6 +117,8 @@ pub enum NormNumerics {
     StagedBf16,
     /// Four-lane Welford cascade, F32 moments and fused affine, BF16 output.
     Welford4F32,
+    /// Four consecutive values per lane and a four-warp FP32 Welford reduction.
+    WarpWelfordF32,
 }
 
 impl NormNumerics {
@@ -127,6 +129,7 @@ impl NormNumerics {
             Self::StablePlanning => 2,
             Self::StagedBf16 => 3,
             Self::Welford4F32 => 4,
+            Self::WarpWelfordF32 => 5,
         }
     }
 }
@@ -505,19 +508,27 @@ pub(crate) fn normalize(ctx: &CudaContext, args: RawArgs<'_>) -> Result<Normaliz
             "F32 Norm is supported only for stable decode RMSNorm",
         ));
     }
-    if args.numerics == NormNumerics::Welford4F32
-        && (operation != Operation::Norm
-            || statistic != Statistic::Layer
-            || affine != AffineKind::Weight
-            || gate != GateKind::None
-            || args.quantization != Quantization::None
-            || args.input.dtype() != DType::BF16
-            || args.weight_offset
-            || args.bias.is_some()
-            || cols % 8 != 0
-            || cols > 32768)
+    if matches!(
+        args.numerics,
+        NormNumerics::Welford4F32 | NormNumerics::WarpWelfordF32
+    ) && (operation != Operation::Norm
+        || statistic != Statistic::Layer
+        || affine != AffineKind::Weight
+        || gate != GateKind::None
+        || args.quantization != Quantization::None
+        || args.input.dtype() != DType::BF16
+        || args.weight_offset
+        || args.bias.is_some()
+        || cols
+            % (if args.numerics == NormNumerics::Welford4F32 {
+                8
+            } else {
+                4
+            })
+            != 0
+        || cols > 32768)
     {
-        return Err(invalid("Welford4F32 requires plain unquantized BF16 weighted LayerNorm, width divisible by 8 and at most 32768"));
+        return Err(invalid("Welford numerics require plain unquantized BF16 weighted LayerNorm with compatible width at most 32768"));
     }
     if args.numerics == NormNumerics::StableDecode
         && !((operation == Operation::Norm

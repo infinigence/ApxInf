@@ -234,6 +234,15 @@ oracle at E256/top8/M1/H2048/I512, W4A16 expert/shared/combine and graph replay.
 GPU tests print geometry and maximum absolute errors. All native dimensions and
 route counts fit signed 32-bit indexing; buffer spans are bounds/alias checked.
 
+### Materialized BF16 self-attention
+
+`PreparedBf16Attention` rounds QK logits and scaled logits to BF16, reduces
+softmax in F32, rounds probabilities to BF16, then projects P × V to BF16.
+Query-row tiling bounds its scratch without splitting reductions. Q and K
+are token-major. V may be a column range of a wider token-major matrix.
+Preparation binds one stream and a caller-owned BLAS workspace. The execution
+retains the workspace and reusable tiles during Graph capture.
+
 ## Shared Attention Contract
 
 Attention computes `softmax(mask(scale * (Q @ K^T))) @ V`. Q/K/V have the same dtype, and `scale` is finite and positive with a default of `1/sqrt(head_dim)`. Dense and KV-cache support MHA, GQA, and MQA and require `query_heads % kv_heads == 0`.
@@ -518,6 +527,13 @@ allocates scratch before capture. Enqueue is asynchronous and allocation-free;
 captured graphs retain the execution and storage. No recipes are persisted.
 Aligned channel counts divisible by eight use128-bit input/history transfers
 with checked32-bit indices; other materialization layouts keep the scalar path.
+
+`prepare_patch_conv3d` binds independent BF16 NCDHW volumes and
+`[Cout,Cin,D,H,W]` filters covering each entire volume. The convolution
+writes `[N,Cout]` before bias. It prepares a deterministic backend execution
+on supported SM110/cuDNN systems, with caller-owned workspace. Availability
+is exposed by `patch_conv3d_available`. Its exact execution has no engine
+autotuning or numerical fallback after selection.
 
 <!-- l3-operator:Unfold3d -->
 ### Unfold3d

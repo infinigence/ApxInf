@@ -77,3 +77,16 @@ unsafe extern "C" {
     pub(crate) fn apxinf_conv3d_destroy(execution: *mut c_void);
     pub(crate) fn apxinf_conv3d_summary(execution: *mut c_void) -> *const std::ffi::c_char;
 }
+
+unsafe extern "C" {
+    pub(crate) fn apxinf_patch_conv3d_available(runtime: Runtime) -> u32;
+    pub(crate) fn apxinf_patch_conv3d_prepare(
+        runtime: Runtime,
+        shape: *const i32,
+        output_channels: i32,
+        bindings: *const ConvBindings,
+        workspace: *mut c_void,
+        workspace_bytes: u64,
+        execution: *mut *mut c_void,
+    ) -> i32;
+}

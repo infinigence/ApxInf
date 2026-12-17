@@ -4,17 +4,25 @@ namespace {
 #include "../../vendor/sleef/sleefinline_cuda.h"
 using apxinf::numerics::add_round_odd;
 __global__ void rope_kernel(const __nv_bfloat16*qkv,const int*positions,__nv_bfloat16*q,__nv_bfloat16*k,
-    __nv_bfloat16*v,const __nv_bfloat16*bias,int heads,int dim,float theta) {
+    __nv_bfloat16*v,const __nv_bfloat16*bias,int heads,int dim,float theta,const float* frequencies) {
   const int token=blockIdx.x,half=dim/2,quarter=dim/4;
   const int64_t projection=int64_t(heads)*dim;
   extern __shared__ float trig[];
   float*c=trig,*s=trig+half;
   for(int slot=threadIdx.x;slot<half;slot+=blockDim.x) {
     int pair=slot%quarter,axis=slot/quarter;
-    float exponent=__fdiv_rn(float(2*pair),float(half));
-    float power=Sleef_powf1_u10cuda(theta,exponent);
-    float frequency=__fdiv_rn(1.f,power),angle=__fmul_rn(float(positions[int64_t(token)*2+axis]),frequency);
-    c[slot]=Sleef_cosf1_u10cuda(angle);s[slot]=Sleef_sinf1_u10cuda(angle);
+    float position=float(positions[int64_t(token)*2+axis]);
+    if (frequencies) {
+      float angle=__fmul_rn(position,frequencies[pair]);
+      c[slot]=cosf(angle);
+      s[slot]=sinf(angle);
+    } else {
+      float exponent=__fdiv_rn(float(2*pair),float(half));
+      float power=Sleef_powf1_u10cuda(theta,exponent);
+      float angle=__fmul_rn(position,__fdiv_rn(1.f,power));
+      c[slot]=Sleef_cosf1_u10cuda(angle);
+      s[slot]=Sleef_sinf1_u10cuda(angle);
+    }
   }
   __syncthreads();
   for(int64_t item=threadIdx.x;item<2*int64_t(heads)*half;item+=blockDim.x) {

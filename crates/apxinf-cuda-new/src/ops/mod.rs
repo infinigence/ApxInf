@@ -101,16 +101,20 @@ pub use rope::{
     execute_fractional_mrope as rope_apply_fractional_mrope,
     execute_fractional_mrope_into as rope_apply_fractional_mrope_into,
     execute_mrope as rope_apply_mrope, multimodal_rope, partial_rope, rms_norm_apply_precomputed,
-    rope, rotary_dim, split_grouped_qkv, split_qkv_axial_rope, split_qkv_cache,
-    split_qkv_mrope_cache, AxialRopeArgs, AxialRopeNumerics, DecodeRopeArgs, DecodeRotationArgs,
-    DecodeRotationPosition, GroupedQkvRopeArgs, MropeCacheArgs, MultimodalRopeArgs,
-    QkvCacheRopeArgs, RopeArgs, RopeSemantic,
+    rope, rotary_dim, split_grouped_qkv, split_qkv_axial_rope,
+    split_qkv_axial_rope_with_frequencies, split_qkv_cache, split_qkv_mrope_cache, AxialRopeArgs,
+    AxialRopeNumerics, DecodeRopeArgs, DecodeRotationArgs, DecodeRotationPosition,
+    GroupedQkvRopeArgs, MropeCacheArgs, MultimodalRopeArgs, QkvCacheRopeArgs, RopeArgs,
+    RopeSemantic,
 };
 pub use sampling::{
     argmax, exponential_race_sample, ArgmaxArgs, ExponentialRaceArgs, EXPONENTIAL_RACE_MAX_TOP_K,
     EXPONENTIAL_RACE_MAX_VOCAB,
 };
-pub use volume::{rgb_patch2x2, Conv3dArgs, Conv3dPolicy, PreparedConv3d, Unfold3dGeometry};
+pub use volume::{
+    patch_conv3d_available, prepare_patch_conv3d, rgb_patch2x2, Conv3dArgs, Conv3dPolicy,
+    PreparedConv3d, Unfold3dGeometry,
+};
 
 /// Run a fixed-shape forward pass that may tune and create native executions.
 pub fn prepare_with_session<T>(
@@ -170,3 +174,5 @@ pub use moe::{
 };
 
 pub use moe::{combine_reference as routed_moe_combine_reference, route_topk_reference};
+
+pub use attention::PreparedBf16Attention;

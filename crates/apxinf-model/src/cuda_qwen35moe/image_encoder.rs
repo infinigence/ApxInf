@@ -122,7 +122,7 @@ impl Qwen35VisionEncoder {
         if !reuse {
             ctx.synchronize().map_err(Error::Cuda)?;
             self.session = None;
-            let scratch = vision::VisionScratch::new(ctx, grids)?;
+            let scratch = vision::VisionScratch::new(ctx, grids, &self.weights)?;
             vision::stage(ctx, &scratch, &pixels)?;
             let session = ops::ExecutionSession::with_capacity(SESSION_ARENA, ctx.device_id())?;
             let phase = PreparedPhase::prepare_and_capture(ctx, session, || {

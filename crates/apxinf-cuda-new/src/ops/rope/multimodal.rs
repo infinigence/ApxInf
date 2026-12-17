@@ -355,6 +355,38 @@ fn normalize_multimodal(ctx: &CudaContext, args: MultimodalRopeArgs<'_>) -> Resu
     })
 }
 
+/// Axial QKV split using a device F32 inverse-frequency vector, one value
+/// per quarter-head position. The FP32 products and sums round separately.
+pub fn split_qkv_axial_rope_with_frequencies(
+    ctx: &CudaContext,
+    args: AxialRopeArgs<'_>,
+    frequencies: &Tensor,
+) -> Result<()> {
+    if args.numerics != AxialRopeNumerics::StagedFp32 {
+        return Err(invalid(
+            "inverse-frequency axial RoPE requires staged FP32 numerics",
+        ));
+    }
+    let mut normalized = normalize_axial(ctx, args)?;
+    let count = normalized.spec.head_dim as usize / 4;
+    if frequencies.shape().dims() != [count] {
+        return Err(invalid(
+            "axial RoPE requires one frequency per quarter-head position",
+        ));
+    }
+    let frequencies = tensor_storage(ctx, frequencies, DType::F32, count)?;
+    normalized.spec.rotary_convention = abi::CONVENTION_HALF_SPLIT_AXIAL_FREQUENCIES;
+    normalized.bindings.rotation_table = frequencies.ptr();
+    for buffer in normalized
+        .storage
+        .iter()
+        .chain(std::iter::once(&frequencies))
+    {
+        crate::workspace::retain_buffer(buffer);
+    }
+    launch::execute(ctx, normalized)
+}
+
 pub fn split_qkv_axial_rope(ctx: &CudaContext, args: AxialRopeArgs<'_>) -> Result<()> {
     launch::execute(ctx, normalize_axial(ctx, args)?)
 }
