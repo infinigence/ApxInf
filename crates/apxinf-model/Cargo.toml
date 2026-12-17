@@ -126,3 +126,7 @@ required-features = ["cuda"]
 [[example]]
 name = "clef_decision_index"
 required-features = ["mlx"]
+
+[[example]]
+name = "inkling2_stream_run"
+required-features = ["mlx"]

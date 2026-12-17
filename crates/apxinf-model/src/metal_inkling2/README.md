@@ -1,4 +1,86 @@
-# `metal_inkling2` — Native Inkling-2-Mini on Apple Metal
+# Inkling-2 on Apple Metal
+
+## Inkling-2-Small with disk streaming
+
+**Experimental, pending device validation.** `oq4e-stream` is an explicit
+text-only variant for the converted `Inkling-2-Small-oQ4e` layout. With
+`model_type=inkling2`, omitting the variant or choosing `auto` fails before
+weight loading. Mini keeps its resident path and its own defaults.
+For Small, leave `APXINF_INKLING2_DENSE_QUANT`, `APXINF_INKLING2_HEAD_QUANT`
+and `APXINF_INKLING2_KV_QUANT` unset. Requests to requantize these weights
+or use Q8 KV fail before the first weight read.
+
+### Inspect a local checkpoint
+
+On Apple Silicon, use the pinned MLX 0.32.4 C++ SDK. Set `MODEL` to a
+local directory containing `config.json`, the tokenizer and chat template,
+`model.safetensors.index.json` and the unmodified main shards. Keep the files
+unchanged while a model is open. The example uses the checkpoint template
+with reasoning effort set to `none` and requests a direct text answer.
+
+```sh
+export MLX_ROOT=/path/to/mlx-0.32.4
+export DYLD_LIBRARY_PATH="$MLX_ROOT/lib"
+export MODEL=/path/to/Inkling-2-Small-oQ4e
+export CARGO_TARGET_DIR=devlocal/inkling2-small-storage/cargo
+cargo build --locked --release -p apxinf-model --features mlx --example inkling2_stream_run
+example="$CARGO_TARGET_DIR/release/examples/inkling2_stream_run"
+"$example" --inspect "$MODEL"
+```
+
+`--inspect` checks configuration, tensor names, shapes, data types, byte
+ranges and tokenization. It reads the index and shard headers without
+creating a Metal stream or reading tensor payloads. The 49-shard layout
+contains 7,178,004,480 bytes of resident text tensors and 330,225,942,528
+bytes of routed expert rows. These counts exclude vision and draft weights.
+They do not predict peak process memory.
+
+### Run a short example
+
+Run only on a monitored machine with memory and storage headroom. A long
+prefill can select every expert in a layer. The runtime does not enforce a
+system memory or swap limit. Stop if memory pressure or swap grows.
+
+```sh
+"$example" --run "$MODEL" 'Write a detailed essay about the history of the Roman Empire.'
+```
+
+This runs one greedy request with at most 128 input tokens and 32 output
+tokens. The example prints the answer, token IDs and time to first token
+after loading. Decode rate uses the intervals between successive token
+callbacks. There is no rate for fewer than two tokens. In Rust, use
+`AutoModel::load_model` on `Device::Metal(0)` with
+`LoadOptions.model_variant = Some("oq4e-stream".into())`. The example uses
+the shared `LoadedModel::generate_streaming` entry.
+
+### What runs on the device
+
+* The non-looped text backbone has 48 layers. Attention, routing, global
+  scales, embeddings and the output head remain resident. The first 40
+  layers use NVFP4 expert rows with group size 16. The last eight use affine
+  Q4 rows with group size 64 and per-group biases.
+* Each layer routes eight of 384 experts per token. The host downloads the
+  selected indices, sorts and deduplicates them across the current input
+  rows, and reads only those rows from both projections. Metal I/O fills
+  fresh MLX arrays in groups of at most eight commands and 64 loads per
+  command. A failed read aborts the step. There is no resident fallback.
+* The engine gathers global scales in the same order as the selected experts
+  and remaps the indices to preserve token order and routing probabilities.
+  The existing Metal operations run both projections. The output and final
+  convolution state are evaluated before moving on to the next selection.
+* One full decode step selects about 6.41 GiB of logical expert data. Actual
+  physical reads depend on the system cache. No application expert cache is
+  retained across steps.
+
+Host routing is a synchronization point. This variant reports runtime-managed
+preparation with no compiled block or decode-step profile. It skips MTP,
+prefix reuse and batched decoding. Images, long contexts, repeated requests,
+sampling and serving are outside this example's validation scope. Before
+promotion, compare real answers and logits against a trusted reference and
+check time to first token, decode intervals, process and allocator peaks,
+swap and repeated requests on the intended Mac.
+
+## Inkling-2-Mini with resident weights
 
 Native Rust/MLX implementation of `thinkingmachines/Inkling-2-Mini` (`inkling2_loop`),
 following [Adding a New Model](../../../../doc/adding-a-new-model.md) and
@@ -56,7 +138,7 @@ APXINF_INKLING2_PREFIX_CACHE=1 ./target/release/apxinf serve \
   --model /path/to/Inkling-2-Mini --model-name metal_inkling2 --device metal
 ```
 
-## Runtime Switches
+## Mini runtime switches
 - `APXINF_INKLING2_MTP=0|1` (default `1`): enable or disable the 3-layer MTP speculative draft/verify loop.
 - `APXINF_INKLING2_MTP_DEPTH=<n>` (default `7`): override MTP draft depth (`APXINF_INKLING2_ADAPTIVE=1` adjusts dynamically).
 - `APXINF_INKLING2_DENSE_QUANT=bf16|q8|q4` (default `bf16`): opt-in affine group-64 quantization of dense attention projections.

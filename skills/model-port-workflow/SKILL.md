@@ -130,6 +130,10 @@ cancellation, position restoration, cleanup and synchronous fallback through
    against the reference; action output shape alone does not define the latent.
    For MLX, record local, decoder-block and whole-step compile scopes separately;
    identify explicit dynamic state, prepared shapes and bounded lazy outputs.
+   For streamed weights, document the host routing barrier and distinguish
+   logical expert bytes from physical reads. Check index remapping, completion
+   before array reuse and failure paths. Header inspection alone cannot qualify
+   a device or a compiled scope.
    Inspect the safe array/fusion seam in `apxinf-mlx`; keep raw FFI and unsafe
    custom kernels there, without a universal model/runtime wrapper. Use
    `metal_<family>` for native Metal composition and registration. The evolving

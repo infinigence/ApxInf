@@ -80,7 +80,7 @@ and the MLX C++/Metal runtime, without running a Python model. Existing CUDA
 VLA families retain their own support scope.
 
 ```sh
-export MLX_ROOT=/path/to/mlx-0.32.3
+export MLX_ROOT=/path/to/mlx-0.32.4
 export DYLD_LIBRARY_PATH="$MLX_ROOT/lib"
 export CARGO_TARGET_DIR=devlocal/apxinf-mlx/cargo-target
 cargo build --release --features mlx
@@ -89,6 +89,10 @@ cargo build --release --features mlx
   --model-variant bf16-compiled --greedy --max-tokens 160 \
   --chat-options '{"enable_thinking":false}' --prompt 'Explain gravity briefly.'
 ```
+
+For Inkling-2-Small oQ4e, see the [experimental disk streaming example](crates/apxinf-model/src/metal_inkling2/README.md#inkling-2-small-with-disk-streaming).
+It requires an explicit `oq4e-stream` selection. Device validation is pending.
+The following memory and speed figures apply to Mini only.
 
 #### Inkling-2-Mini (`metal_inkling2`) memory footprint & Mac selection guide
 
