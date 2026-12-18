@@ -1,3 +1,29 @@
+/// Declares native entry points that submit device work or create
+/// pointer-bound native executions.
+///
+/// Each Rust binding refuses to run while an activation-measurement traversal
+/// is active: the arena then holds synthetic addresses, so a missed operator
+/// guard must fail loudly here instead of handing such an address to a kernel.
+/// Size and scratch queries, destructors and runtime metadata stay in plain
+/// `extern "C"` blocks.
+macro_rules! device_work_abi {
+    ($(
+        $(#[$attr:meta])*
+        $vis:vis fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?;
+    )*) => {$(
+        $(#[$attr])*
+        #[inline]
+        $vis unsafe fn $name($($arg: $ty),*) $(-> $ret)? {
+            unsafe extern "C" {
+                $(#[$attr])*
+                fn $name($($arg: $ty),*) $(-> $ret)?;
+            }
+            crate::workspace::forbid_device_work_during_measurement(stringify!($name));
+            unsafe { $name($($arg),*) }
+        }
+    )*};
+}
+
 pub(crate) mod activation;
 pub(crate) mod attention;
 pub(crate) mod cache;

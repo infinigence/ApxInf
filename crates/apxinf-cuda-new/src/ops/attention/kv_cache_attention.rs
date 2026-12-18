@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::rc::Rc;
 
 use apxinf_core::{DType, Result, Tensor};
@@ -14,6 +15,11 @@ use crate::{CudaBuffer, CudaContext, HostMappedBuffer, transfers};
 pub struct KvCacheDecodeMeta {
     storage: DecodeMetaStorage,
     key_capacity: usize,
+    /// Most recently published `[valid_key_tokens, query_start]`. Shared by
+    /// clones so repeated updates with unchanged values (one per decoder layer
+    /// in the eager path) do not rewrite host-mapped words while a kernel may
+    /// still be reading them.
+    published: Rc<Cell<Option<(u32, u32)>>>,
 }
 
 #[derive(Clone)]
@@ -98,6 +104,7 @@ impl KvCacheDecodeMeta {
                     .map_err(apxinf_core::Error::Cuda)?,
             )),
             key_capacity,
+            published: Rc::new(Cell::new(None)),
         })
     }
 
@@ -111,6 +118,7 @@ impl KvCacheDecodeMeta {
                 CudaBuffer::from_tensor(&data).map_err(apxinf_core::Error::Cuda)?,
             ),
             key_capacity,
+            published: Rc::new(Cell::new(None)),
         })
     }
 
@@ -195,10 +203,14 @@ impl KvCacheDecodeMeta {
                 "device-resident metadata requires stream-ordered publication",
             ));
         };
+        let pair = (valid_key_tokens, query_start);
+        if self.published.get() == Some(pair) {
+            return Ok(());
+        }
         storage
             .write_u32s(&[valid_key_tokens, query_start])
             .map_err(apxinf_core::Error::Cuda)?;
-        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        self.published.set(Some(pair));
         Ok(())
     }
 }
@@ -519,6 +531,9 @@ pub fn decode_attention(
             "FA2 decode workspace has {workspace_bytes} bytes, need {required}"
         )));
     }
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
     unsafe {
         status::check(abi::apxinf_decode_attention(
             ctx.runtime(),
@@ -600,6 +615,9 @@ pub fn decode_attention_dynamic(
         return Err(invalid(format!(
             "FA2 dynamic decode workspace has {workspace_bytes} bytes, need {required}"
         )));
+    }
+    if crate::workspace::is_measurement() {
+        return Ok(());
     }
     let stream = ctx.stream();
     crate::workspace::validate_capture_target(ctx.device_id(), stream.handle() as usize)?;

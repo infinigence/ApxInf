@@ -21,7 +21,7 @@ use super::model::encoder::{self, EncoderStages};
 use super::model::frontend::Frontend;
 use super::model::Qwen3AsrModel;
 use super::weights::{DTYPE, Weights};
-use crate::asr_trait::{AsrRequest, AsrTrait};
+use crate::asr_trait::{AsrRequest, AsrSpec, AsrTrait};
 
 fn env_dir(variable: &str) -> PathBuf {
     std::env::var(variable)
@@ -177,9 +177,9 @@ fn read_bf16(ctx: &Context, tensor: &Tensor) -> Result<Vec<f32>> {
         .collect())
 }
 
-/// Print diff stats and assert max abs error below `tol`.
+/// Print diff stats and assert all values are finite with max abs error below
+/// `tol`.
 fn assert_close(label: &str, ours: &[f32], reference: &[f32], tol: f32) {
-    let (max_err, mean, max_at) = stats(ours, reference);
     assert_eq!(
         ours.len(),
         reference.len(),
@@ -187,11 +187,17 @@ fn assert_close(label: &str, ours: &[f32], reference: &[f32], tol: f32) {
         ours.len(),
         reference.len()
     );
+    for (name, values) in [("actual", ours), ("reference", reference)] {
+        if let Some((i, &value)) = values.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+            panic!("{label}: {name} value at [{i}] is not finite: {value}");
+        }
+    }
+    let (max_err, mean, max_at) = stats(ours, reference);
     println!(
         "{label}: max |err| = {max_err:.4} at [{max_at}], mean |err| = {mean:.5} (tol {tol})"
     );
     assert!(
-        max_err <= tol,
+        max_err.is_finite() && max_err <= tol,
         "{label}: max |err| {max_err:.4} at [{max_at}] exceeds tol {tol}"
     );
 }
@@ -203,6 +209,9 @@ fn stats(ours: &[f32], reference: &[f32]) -> (f32, f64, usize) {
     let mut max_at = 0usize;
     for (i, (a, b)) in ours.iter().zip(reference).enumerate() {
         let err = (a - b).abs();
+        if !err.is_finite() {
+            return (f32::INFINITY, f64::INFINITY, i);
+        }
         if err > max_err {
             max_err = err;
             max_at = i;
@@ -210,6 +219,42 @@ fn stats(ours: &[f32], reference: &[f32]) -> (f32, f64, usize) {
         sum_err += err as f64;
     }
     (max_err, sum_err / ours.len().max(1) as f64, max_at)
+}
+
+/// The comparator must reject NaN/Inf in either input instead of silently
+/// keeping `max_err == 0.0`.
+#[test]
+fn assert_close_rejects_non_finite_values() {
+    use std::panic::catch_unwind;
+    assert_close("finite", &[1.0, 2.0], &[1.0, 2.0], 1e-6);
+    assert!(
+        catch_unwind(|| assert_close("nan_actual", &[1.0, f32::NAN], &[1.0, 1.0], 1.0)).is_err(),
+        "NaN in actual values must fail the comparator"
+    );
+    assert!(
+        catch_unwind(|| assert_close("nan_reference", &[1.0, 1.0], &[1.0, f32::NAN], 1.0)).is_err(),
+        "NaN in reference values must fail the comparator"
+    );
+    assert!(
+        catch_unwind(|| assert_close(
+            "inf_actual",
+            &[1.0, f32::INFINITY],
+            &[1.0, 1.0],
+            1.0
+        ))
+        .is_err(),
+        "Inf in actual values must fail the comparator"
+    );
+    assert!(
+        catch_unwind(|| assert_close(
+            "inf_reference",
+            &[1.0, 1.0],
+            &[1.0, f32::NEG_INFINITY],
+            1.0
+        ))
+        .is_err(),
+        "Inf in reference values must fail the comparator"
+    );
 }
 
 /// 30 s speech fixture (`f32`, 16 kHz) inside the fixture directory.
@@ -636,14 +681,12 @@ fn qwen3_asr_e2e_tokens_match_hf() {
         prompt_token_ids: &[],
         max_new_tokens: MAX_NEW_TOKENS,
     };
-    for samples in [0, HOP - 1] {
-        let short_request = AsrRequest {
-            waveform: &waveform[..samples],
-            ..request
-        };
-        let error = model.transcribe(&short_request).unwrap_err().to_string();
-        assert!(error.contains("needs at least 160"), "{error}");
-    }
+    let empty_request = AsrRequest {
+        waveform: &[],
+        ..request
+    };
+    let error = model.transcribe(&empty_request).unwrap_err().to_string();
+    assert!(error.contains("must not be empty"), "{error}");
     let result = model.transcribe(&request).unwrap();
 
     println!(
@@ -671,4 +714,262 @@ fn qwen3_asr_e2e_tokens_match_hf() {
         result.token_ids, hf_tail,
         "generated ids diverge from the HF reference after {matches} tokens"
     );
+}
+
+#[test]
+#[ignore]
+fn qwen3_asr_short_audio_padding_and_frontend_tail() {
+    let rt = runtime();
+    let waveform = load_waveform(&waveform_path()).unwrap();
+
+    // 160 samples -> min_length=8000 zero-padding -> 50 valid frames -> 7 audio tokens.
+    let mut padded_160 = vec![0.0f32; MIN_SAMPLES];
+    padded_160[..160].copy_from_slice(&waveform[..160]);
+    let host_160 = Tensor::from_f32(vec![MIN_SAMPLES], &padded_160).unwrap();
+    let dev_160 = apxinf_cuda_new::transfers::to_cuda(&host_160, rt.ctx.device_id()).unwrap();
+    let mel_160 = rt.frontend.run(&rt.ctx, &dev_160, valid_frames(160)).unwrap();
+    let mel_160_host = read_bf16(&rt.ctx, &mel_160).unwrap();
+    assert!(
+        mel_160_host[..50 * MEL_BINS].iter().all(|v| v.is_finite()),
+        "valid mel frames must be finite"
+    );
+    assert!(
+        mel_160_host[50 * MEL_BINS..].iter().all(|&v| v == 0.0),
+        "trailing padded mel frames after valid_frames=50 must be zero"
+    );
+
+    // 16000 samples (1s) -> valid_frames=100; compare all 100 valid mel frames
+    // and specifically frame 99 against an exact reflect-padded STFT reference
+    // matching HuggingFace `Qwen3ASRFeatureExtractor(padding=True)`, on both
+    // the speech prefix and a 16000-sample synthetic waveform.
+    let mel_filter = rt
+        .weights
+        .host_clone("frontend.mel_filter")
+        .unwrap()
+        .to_f32_vec()
+        .unwrap();
+    let valid_1s = valid_frames(16_000);
+    assert_eq!(valid_1s, 100);
+
+    let host_1s = Tensor::from_f32(vec![16_000], &waveform[..16_000]).unwrap();
+    let dev_1s = apxinf_cuda_new::transfers::to_cuda(&host_1s, rt.ctx.device_id()).unwrap();
+    let mel_1s = rt.frontend.run(&rt.ctx, &dev_1s, valid_1s).unwrap();
+    let mel_1s_host = read_bf16(&rt.ctx, &mel_1s).unwrap();
+    let ref_speech_1s = reference_isolated_stft_log_mel(&waveform[..16_000], &mel_filter);
+    assert_close(
+        "speech_1s_mel_valid",
+        &mel_1s_host[..valid_1s * MEL_BINS],
+        &ref_speech_1s,
+        0.03,
+    );
+    assert_close(
+        "speech_1s_mel_frame99",
+        &mel_1s_host[99 * MEL_BINS..100 * MEL_BINS],
+        &ref_speech_1s[99 * MEL_BINS..100 * MEL_BINS],
+        0.03,
+    );
+    assert!(
+        mel_1s_host[100 * MEL_BINS..].iter().all(|&v| v == 0.0),
+        "trailing padded mel frames after valid_frames=100 must be zero"
+    );
+
+    let synth_1s: Vec<f32> = (0..16_000)
+        .map(|i| 0.5 * (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / SAMPLE_RATE as f32).sin())
+        .collect();
+    let host_synth_1s = Tensor::from_f32(vec![16_000], &synth_1s).unwrap();
+    let dev_synth_1s =
+        apxinf_cuda_new::transfers::to_cuda(&host_synth_1s, rt.ctx.device_id()).unwrap();
+    let mel_synth_1s = rt.frontend.run(&rt.ctx, &dev_synth_1s, valid_1s).unwrap();
+    let mel_synth_host = read_bf16(&rt.ctx, &mel_synth_1s).unwrap();
+    let ref_synth_1s = reference_isolated_stft_log_mel(&synth_1s, &mel_filter);
+    assert_close(
+        "synth_1s_mel_valid",
+        &mel_synth_host[..valid_1s * MEL_BINS],
+        &ref_synth_1s,
+        0.03,
+    );
+    assert_close(
+        "synth_1s_mel_frame99",
+        &mel_synth_host[99 * MEL_BINS..100 * MEL_BINS],
+        &ref_synth_1s[99 * MEL_BINS..100 * MEL_BINS],
+        0.03,
+    );
+    assert!(
+        mel_synth_host[100 * MEL_BINS..].iter().all(|&v| v == 0.0),
+        "trailing padded mel frames after synthetic valid_frames=100 must be zero"
+    );
+
+    // Full short E2E calls for 160, 16000, 16100, and 16200 samples must succeed
+    // without shape mismatches across stage session transitions.
+    let model = Qwen3AsrModel::load(&checkpoint_dir(), 0, false).unwrap();
+    for len in [160usize, 8_000, 16_000, 16_100, 16_200, 16_000] {
+        let req = AsrRequest {
+            waveform: &waveform[..len],
+            language: Some("Chinese"),
+            task: None,
+            prompt_token_ids: &[],
+            max_new_tokens: 64,
+        };
+        let out = model.transcribe(&req).unwrap();
+        assert!(!out.token_ids.is_empty(), "empty output for len={len}");
+    }
+}
+
+fn reflect_index(mut idx: isize, len: usize) -> usize {
+    let n = len as isize;
+    while idx < 0 || idx >= n {
+        if idx < 0 {
+            idx = -idx;
+        } else {
+            idx = 2 * n - 2 - idx;
+        }
+    }
+    idx as usize
+}
+
+/// Exact FP64 reflect-padded STFT + Whisper log-mel reference on an isolated
+/// waveform buffer (no extra trailing zeros appended past `waveform.len()`),
+/// matching `transformers.Qwen3ASRFeatureExtractor(padding=True)`.
+fn reference_isolated_stft_log_mel(waveform: &[f32], mel_filter: &[f32]) -> Vec<f32> {
+    const N_FFT: usize = 400;
+    const PAD: usize = 200;
+    const BINS: usize = 201;
+    let valid = waveform.len() / HOP;
+    assert_eq!(mel_filter.len(), BINS * MEL_BINS);
+
+    let hann: Vec<f64> = (0..N_FFT)
+        .map(|n| (std::f64::consts::PI * (n as f64) / N_FFT as f64).sin().powi(2))
+        .collect();
+    let mut cos_tbl = vec![0.0f64; BINS * N_FFT];
+    let mut sin_tbl = vec![0.0f64; BINS * N_FFT];
+    for b in 0..BINS {
+        for k in 0..N_FFT {
+            let angle = 2.0 * std::f64::consts::PI * (b as f64) * (k as f64) / (N_FFT as f64);
+            cos_tbl[b * N_FFT + k] = angle.cos();
+            sin_tbl[b * N_FFT + k] = angle.sin();
+        }
+    }
+
+    let mut log_spec = vec![0.0f64; valid * MEL_BINS];
+    let mut max_val = f64::NEG_INFINITY;
+    let mut windowed = [0.0f64; N_FFT];
+    let mut power = [0.0f64; BINS];
+
+    for f in 0..valid {
+        let base = (f * HOP) as isize - PAD as isize;
+        for k in 0..N_FFT {
+            let sample = waveform[reflect_index(base + k as isize, waveform.len())] as f64;
+            windowed[k] = sample * hann[k];
+        }
+        for b in 0..BINS {
+            let row = b * N_FFT;
+            let mut re = 0.0f64;
+            let mut im = 0.0f64;
+            for k in 0..N_FFT {
+                re += windowed[k] * cos_tbl[row + k];
+                im += windowed[k] * sin_tbl[row + k];
+            }
+            power[b] = re * re + im * im;
+        }
+        for m in 0..MEL_BINS {
+            let mut mel = 0.0f64;
+            for b in 0..BINS {
+                mel += power[b] * (mel_filter[b * MEL_BINS + m] as f64);
+            }
+            let l = mel.max(1e-10).log10();
+            max_val = max_val.max(l);
+            log_spec[f * MEL_BINS + m] = l;
+        }
+    }
+
+    let floor = max_val - 8.0;
+    log_spec
+        .into_iter()
+        .map(|v| ((v.max(floor) + 4.0) / 4.0) as f32)
+        .collect()
+}
+
+#[test]
+#[ignore]
+fn qwen3_asr_prepare_replays_variable_inputs_and_validates_spec() {
+    let fixtures = fixtures_dir();
+    let ids_ref = Npy::load(&fixtures.join("generated_ids.npy")).unwrap();
+    let hf_tail: Vec<u32> = ids_ref.data.iter().map(|&v| v as u32).collect();
+    let waveform = load_waveform(&waveform_path()).unwrap();
+    let silence = vec![0.0f32; SAMPLES];
+
+    let model = Qwen3AsrModel::load(&checkpoint_dir(), 0, false).unwrap();
+
+    // Spec validation: mismatched prompt_tokens or invalid lengths fail loudly.
+    assert!(
+        model
+            .prepare(&AsrSpec {
+                audio_samples: SAMPLES,
+                prompt_tokens: 407,
+                max_new_tokens: MAX_NEW_TOKENS,
+            })
+            .is_err(),
+        "mismatched prompt_tokens must be rejected"
+    );
+
+    // Prepare full 30s profile, replay with speech and silence (variable values,
+    // fixed shape), verify speech == HF 48/48 and silence == eager transcribe.
+    let spec_30s = AsrSpec {
+        audio_samples: SAMPLES,
+        prompt_tokens: prompt_len(SAMPLES, "Chinese").unwrap(),
+        max_new_tokens: MAX_NEW_TOKENS,
+    };
+    let prepared_30s = model.prepare(&spec_30s).unwrap();
+    assert_eq!(prepared_30s.spec(), &spec_30s);
+
+    let speech_req = AsrRequest {
+        waveform: &waveform,
+        language: Some("Chinese"),
+        task: None,
+        prompt_token_ids: &[],
+        max_new_tokens: MAX_NEW_TOKENS,
+    };
+    let silence_req = AsrRequest {
+        waveform: &silence,
+        ..speech_req
+    };
+    let speech_out = prepared_30s.run(&speech_req).unwrap();
+    assert_eq!(speech_out.token_ids, hf_tail);
+
+    let silence_eager = model.transcribe(&silence_req).unwrap();
+    let silence_prepared = prepared_30s.run(&silence_req).unwrap();
+    assert_eq!(silence_prepared.token_ids, silence_eager.token_ids);
+    assert_ne!(speech_out.token_ids, silence_prepared.token_ids);
+
+    // Request shape / bound mismatches against the prepared profile must error.
+    let wrong_len_req = AsrRequest {
+        waveform: &waveform[..16_000],
+        ..speech_req
+    };
+    assert!(prepared_30s.run(&wrong_len_req).is_err());
+
+    let wrong_tokens_req = AsrRequest {
+        max_new_tokens: MAX_NEW_TOKENS + 1,
+        ..speech_req
+    };
+    assert!(prepared_30s.run(&wrong_tokens_req).is_err());
+
+    // Prepared 1s short-audio profile + verification that prepared survives dropping model.
+    let spec_1s = AsrSpec {
+        audio_samples: 16_000,
+        prompt_tokens: prompt_len(16_000, "Chinese").unwrap(),
+        max_new_tokens: 64,
+    };
+    let short_speech_req = AsrRequest {
+        waveform: &waveform[..16_000],
+        language: Some("Chinese"),
+        task: None,
+        prompt_token_ids: &[],
+        max_new_tokens: 64,
+    };
+    let short_eager = model.transcribe(&short_speech_req).unwrap();
+    let prepared_1s = model.prepare(&spec_1s).unwrap();
+    drop(model);
+    let short_prepared = prepared_1s.run(&short_speech_req).unwrap();
+    assert_eq!(short_prepared.token_ids, short_eager.token_ids);
 }

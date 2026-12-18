@@ -109,20 +109,18 @@ pub(crate) fn add_rms_norm_into(
     Ok(())
 }
 
-/// Device I32 `[1]` -> host value.
+/// Device I32 `[1]` -> host value via a stream-ordered readback.
 ///
-/// The readback is preceded by a device-wide barrier: the context stream is
-/// non-blocking, so a legacy-default-stream `cudaMemcpy` after
-/// `ctx.synchronize()` has no ordering against it and can observe a stale
-/// value (the same hazard `tests.rs` documents for the mel readback).
+/// `copy_to_host_on` enqueues the 4-byte `cudaMemcpyAsync(D2H)` after all
+/// earlier work on `ctx.stream()` (so the producing argmax kernel establishes
+/// the completion dependency) and synchronizes that stream before returning.
+/// This avoids the device-wide barrier + legacy-default-stream `cudaMemcpy`
+/// hazard on multi-device hosts.
 pub(crate) fn id_to_host(ctx: &Context, tensor: &Tensor) -> Result<i32> {
-    let _ = ctx;
-    apxinf_cuda_new::transfers::synchronize_device()
-        .map_err(|e| Error::Other(format!("id read sync: {e}")))?;
     let buffer = CudaBuffer::from_tensor(tensor).map_err(Error::Cuda)?;
     let mut bytes = [0u8; 4];
     buffer
-        .copy_to_host(&mut bytes)
+        .copy_to_host_on(&mut bytes, ctx.stream())
         .map_err(|e| Error::Other(format!("id read: {e}")))?;
     Ok(i32::from_le_bytes(bytes))
 }
@@ -137,7 +135,7 @@ pub(crate) fn id_to_host(ctx: &Context, tensor: &Tensor) -> Result<i32> {
 /// no captured graph, no change to any numerical path. Both switches are
 /// cached in a `OnceLock`, so the disabled case costs two atomic loads per
 /// step.
-pub(crate) fn dump_logits_step(_ctx: &Context, ws: &StepWorkspace) -> Result<()> {
+pub(crate) fn dump_logits_step(ctx: &Context, ws: &StepWorkspace) -> Result<()> {
     use std::sync::OnceLock;
     static LOGITS_PATH: OnceLock<Option<String>> = OnceLock::new();
     let logits_path: Option<String> = LOGITS_PATH
@@ -150,17 +148,13 @@ pub(crate) fn dump_logits_step(_ctx: &Context, ws: &StepWorkspace) -> Result<()>
     if logits_path.is_none() && hidden_path.is_none() {
         return Ok(());
     }
-    // Device-wide barrier: the legacy memcpy below has no ordering against
-    // the crate's non-blocking context stream (see tests.rs).
-    apxinf_cuda_new::transfers::synchronize_device()
-        .map_err(|e| Error::Other(format!("dump sync: {e}")))?;
     use std::io::Write;
     if let Some(path) = logits_path {
         let buffer = CudaBuffer::from_tensor(&ws.logits).map_err(Error::Cuda)?;
         let n: usize = ws.logits.shape().dims().iter().product::<usize>() * 2;
         let mut bytes = vec![0u8; n];
         buffer
-            .copy_to_host(&mut bytes)
+            .copy_to_host_on(&mut bytes, ctx.stream())
             .map_err(|e| Error::Other(format!("logits read: {e}")))?;
         let mut f = std::fs::OpenOptions::new()
             .create(true)
@@ -175,7 +169,7 @@ pub(crate) fn dump_logits_step(_ctx: &Context, ws: &StepWorkspace) -> Result<()>
         let n: usize = ws.final_norm.shape().dims().iter().product::<usize>() * 2;
         let mut bytes = vec![0u8; n];
         buffer
-            .copy_to_host(&mut bytes)
+            .copy_to_host_on(&mut bytes, ctx.stream())
             .map_err(|e| Error::Other(format!("hidden read: {e}")))?;
         let mut f = std::fs::OpenOptions::new()
             .create(true)
@@ -314,8 +308,10 @@ pub(crate) struct StepWorkspace {
     /// Argmax index `[1]`, DType::I32.
     pub(crate) index: Tensor,
     /// Next token id `[1]` I32, persistent device tensor. The embedding
-    /// gather reads it directly, so a captured graph stays valid while the
-    /// host rewrites its contents between replays.
+    /// gather reads it directly. With a captured decode graph, the previous
+    /// step's argmax is copied into this buffer device-to-device inside the
+    /// graph (`ws.index -> ws.token`), and the first step is seeded by a
+    /// device-to-device copy from prefill's argmax tensor.
     pub(crate) token: Tensor,
     /// Current position `[1]` I32, persistent device tensor. Read by the
     /// RoPE kernels and by the KV-cache row scatter at kernel runtime.
@@ -354,8 +350,8 @@ impl StepWorkspace {
     }
 
     /// Rewrite the persistent token tensor from the host (4-byte H2D ordered
-    /// on the context stream; called between graph replays / eager steps,
-    /// never during capture).
+    /// on the context stream; used only to seed capture / the eager fallback,
+    /// never between graph replays).
     ///
     /// The upload must be ordered on the context stream, not the legacy
     /// default stream: graph replay and the eager launches run on the
@@ -368,6 +364,18 @@ impl StepWorkspace {
             .copy_from_host_on(&token.to_le_bytes(), ctx.stream())
             .map_err(|e| Error::Other(format!("token upload: {e}")))?;
         Ok(())
+    }
+
+    /// Copy a device I32 `[1]` token id into the persistent token tensor on
+    /// the context stream (graph-safe D2D, no host roundtrip). Used to seed
+    /// the first decode replay from prefill's argmax output.
+    pub(crate) fn set_token_device(
+        &mut self,
+        ctx: &Context,
+        source: &Tensor,
+    ) -> Result<()> {
+        copy_cuda_to_cuda(ctx, source, &self.token)
+            .map_err(|e| Error::Other(format!("token device copy: {e}")))
     }
 
     /// Rewrite the persistent position tensor from the host (same contract).
@@ -589,22 +597,38 @@ impl Decoder {
     /// recur in the execution cache; the caller drops and rebuilds the
     /// workspace when the signature T changes. The KV cache write path is
     /// unchanged.
-    pub(crate) fn prefill(
+    /// Populate prefill host-owned input buffers (`ws.ids`, `ws.positions`)
+    /// before launching or replaying prefill kernels. Never call during CUDA
+    /// Graph capture.
+    pub(crate) fn prepare_prefill_inputs(
+        &self,
+        ctx: &Context,
+        ws: &mut PrefillWorkspace,
+        ids: &[i32],
+    ) -> Result<()> {
+        ws.set_ids(ctx, ids)?;
+        ws.set_positions(ctx, 0, ids.len())?;
+        Ok(())
+    }
+
+    /// Run device-only prefill kernels (embedding gather, audio splice, 28
+    /// layers, final norm, lm_head, argmax into `ws.index`), assuming `ws.ids`
+    /// and `ws.positions` were already populated by [`Self::prepare_prefill_inputs`].
+    /// Capturable in a CUDA Graph (no host synchronization, allocation, or H2D copy).
+    pub(crate) fn prefill_device(
         &self,
         ctx: &Context,
         weights: &mut Weights,
         caches: &mut KvCaches,
-        prefill_ws: &mut Option<PrefillWorkspace>,
-        ids: &[i32],
+        ws: &mut PrefillWorkspace,
         audio_embeds: &Tensor,
         audio_offset: usize,
         n_audio: usize,
-    ) -> Result<i32> {
-        let tokens = ids.len();
+    ) -> Result<()> {
+        let tokens = ws.tokens;
         if audio_offset + n_audio > tokens {
             return Err(Error::Other(format!(
-                "audio region [{audio_offset}, {}+{n_audio}) overruns the prompt length {tokens}",
-                audio_offset
+                "audio region [{audio_offset}, {audio_offset}+{n_audio}) overruns the prompt length {tokens}"
             )));
         }
         if audio_embeds.shape().dims() != [n_audio, TXT_HIDDEN] {
@@ -613,25 +637,15 @@ impl Decoder {
                 audio_embeds.shape().dims()
             )));
         }
-
-        // A different shape signature (prompt length T) drops and rebuilds the
-        // workspace, which keeps any input up to 30 s correct; equal lengths
-        // rebuild nothing and keep every address.
-        if prefill_ws.as_ref().map_or(true, |w| w.tokens != tokens) {
-            *prefill_ws = Some(PrefillWorkspace::alloc(ctx, tokens)?);
-        }
-        let ws = prefill_ws.as_mut().expect("allocated above");
-
-        self.embed_into(ctx, weights, ids, ws)?;
-        // Splice the projected audio embeddings over the placeholder rows.
+        let table = weights.get(ctx, "text.embed.w")?;
+        ops::embedding_gather(ctx, &table, &ws.ids, &ws.hidden[0])
+            .map_err(|e| Error::Other("embedding_gather: ".to_owned() + &e.to_string()))?;
         let dest = view_rows(&ws.hidden[0], audio_offset, n_audio, TXT_HIDDEN)?;
         copy_cuda_to_cuda(ctx, audio_embeds, &dest)
             .map_err(|e| Error::Other(format!("audio splice: {e}")))?;
 
-        self.layers_staged(ctx, weights, caches, ws, 0, true, None)?;
-        // Last row -> logits -> argmax, all into persistent buffers (prefill
-        // computes logits for the last row's view only).
-        self.logits_argmax_into(
+        self.layers_device(ctx, weights, caches, ws, 0, true, None)?;
+        self.logits_argmax_device(
             ctx,
             weights,
             &ws.final_norm,
@@ -644,6 +658,7 @@ impl Decoder {
     /// The embedding gather writes into the persistent `ws.hidden[0]`, and the
     /// prompt ids are rewritten into the persistent `ws.ids` (no
     /// per-transcription allocation, stable gather input address).
+    #[cfg(test)]
     pub(crate) fn embed_into(
         &self,
         ctx: &Context,
@@ -669,7 +684,29 @@ impl Decoder {
     /// because workspace buffers are overwritten in place and a shallow clone
     /// would follow those writes. Only prefill calls this; the decode loops
     /// live in `model_runner::decode`.
+    #[cfg(test)]
     pub(crate) fn layers_staged(
+        &self,
+        ctx: &Context,
+        weights: &mut Weights,
+        caches: &mut KvCaches,
+        ws: &mut PrefillWorkspace,
+        kv_offset: usize,
+        causal: bool,
+        stages: Option<&mut DecoderStages>,
+    ) -> Result<()> {
+        let tokens = ws.tokens;
+        let kv_len = kv_offset + tokens;
+        if kv_len > KV_CAPACITY {
+            return Err(Error::Other(format!(
+                "kv cache overflow: {kv_len} rows exceed capacity {KV_CAPACITY}"
+            )));
+        }
+        ws.set_positions(ctx, kv_offset, tokens)?;
+        self.layers_device(ctx, weights, caches, ws, kv_offset, causal, stages)
+    }
+
+    pub(crate) fn layers_device(
         &self,
         ctx: &Context,
         weights: &mut Weights,
@@ -686,7 +723,6 @@ impl Decoder {
                 "kv cache overflow: {kv_len} rows exceed capacity {KV_CAPACITY}"
             )));
         }
-        ws.set_positions(ctx, kv_offset, tokens)?;
         let mut cur = 0usize;
         for layer in 0..TXT_LAYERS {
             let p = format!("text.layers.{layer}");
@@ -867,9 +903,30 @@ impl Decoder {
         Ok(())
     }
 
+    /// Row `row` of `final_hidden` -> lm_head logits + greedy argmax on device,
+    /// without synchronizing or transferring `index` back to the host.
+    pub(crate) fn logits_argmax_device(
+        &self,
+        ctx: &Context,
+        weights: &mut Weights,
+        final_hidden: &Tensor,
+        row: usize,
+        logits: &mut Tensor,
+        index: &Tensor,
+    ) -> Result<()> {
+        let last = view_rows(final_hidden, row, 1, TXT_HIDDEN)?;
+        let lm_head = weights.get(ctx, "text.lm_head.w")?; // [2048, 151936]
+        gemm_into(ctx, &last, &lm_head, logits)
+            .map_err(|e| Error::Other(format!("lm_head gemm: {e}")))?;
+        ops::argmax(ctx, ArgmaxArgs::new(logits, index))
+            .map_err(|e| Error::Other(format!("argmax: {e}")))?;
+        Ok(())
+    }
+
     /// Row `row` of `final_hidden` -> lm_head logits + greedy argmax, both
-    /// written into caller-provided workspace buffers. Shared by the prefill
-    /// hot path and the parity tests.
+    /// written into caller-provided workspace buffers. Shared by the eager
+    /// prefill path and the parity tests.
+    #[cfg(test)]
     pub(crate) fn logits_argmax_into(
         &self,
         ctx: &Context,
@@ -879,12 +936,7 @@ impl Decoder {
         logits: &mut Tensor,
         index: &Tensor,
     ) -> Result<i32> {
-        let last = view_rows(final_hidden, row, 1, TXT_HIDDEN)?;
-        let lm_head = weights.get(ctx, "text.lm_head.w")?; // [2048, 151936]
-        gemm_into(ctx, &last, &lm_head, logits)
-            .map_err(|e| Error::Other(format!("lm_head gemm: {e}")))?;
-        ops::argmax(ctx, ArgmaxArgs::new(logits, index))
-            .map_err(|e| Error::Other(format!("argmax: {e}")))?;
+        self.logits_argmax_device(ctx, weights, final_hidden, row, logits, index)?;
         id_to_host(ctx, index)
     }
 }

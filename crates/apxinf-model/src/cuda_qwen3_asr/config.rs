@@ -1,7 +1,10 @@
 //! qwen3-asr-1.7B: fixed checkpoint geometry (validated at load by shapes).
 
-/// Audio sample rate (Hz).
+/// Sample rate (Hz).
 pub const SAMPLE_RATE: u32 = 16_000;
+/// Minimum waveform sample count before HF `Qwen3ASRFeatureExtractor`
+/// stops zero-padding (`min_length = 8000`, 0.5 s at 16 kHz).
+pub const MIN_SAMPLES: usize = 8_000;
 /// One 30 s window of canonical input.
 pub const SAMPLES: usize = 480_000;
 /// Mel bins (also the conv H axis input size).
@@ -90,19 +93,56 @@ pub fn prompt_suffix(language: &str) -> Option<Vec<u32>> {
     }
 }
 
+/// Effective waveform length seen by the STFT after HF
+/// `Qwen3ASRFeatureExtractor` (`min_length = 8000`) zero-padding.
+///
+/// Non-empty waveforms shorter than `MIN_SAMPLES` are zero-padded up to
+/// `MIN_SAMPLES`; empty (`0`) inputs stay `0` and are rejected by the
+/// runtime.
+pub fn padded_samples(samples: usize) -> usize {
+    if samples == 0 {
+        0
+    } else {
+        samples.max(MIN_SAMPLES).min(SAMPLES)
+    }
+}
+
 /// Mel frames the reference marks valid for `samples` waveform values.
 ///
-/// The reference centers the waveform with `n_fft / 2` zeros on both sides,
-/// takes `1 + samples / hop` frames, drops the trailing one, and marks every
-/// frame of that list valid (`input_features_mask` sums to the frame count):
-/// the valid frames are `floor(samples / hop)` -- 16000 samples -> 100 frames,
-/// 16100 -> 100, 16200 -> 101, 480000 -> 3000. Computing `samples / hop + 1`
-/// adds one spurious frame on every hop multiple, which turns into an extra
-/// audio token whenever that frame is the only frame of a chunk (1 s audio:
-/// 14 tokens instead of 13); `ceil(samples / hop)` adds one on every
-/// non-multiple (16100 samples: 101 frames where the reference has 100).
+/// The reference first zero-pads non-empty inputs shorter than `MIN_SAMPLES`
+/// (`min_length = 8000`) to `8000`, centers the padded waveform with
+/// `n_fft / 2` reflected samples on both sides, takes `1 + padded / hop`
+/// frames, drops the trailing one, and marks every frame of that list valid
+/// (`input_features_mask` sums to the frame count): e.g. `1..=8000 -> 50`
+/// frames (`7` audio tokens), `16000 -> 100` (`13` tokens), `16100 -> 100`,
+/// `16200 -> 101`, `480000 -> 3000` (`390` tokens).
 pub fn valid_frames(samples: usize) -> usize {
-    (samples / HOP).min(FRAMES)
+    if samples == 0 {
+        return 0;
+    }
+    (padded_samples(samples) / HOP).min(FRAMES)
+}
+
+/// Total packed post-CNN audio tokens across all chunks for `valid_frames`.
+pub fn post_cnn_token_count(valid_frames: usize) -> usize {
+    (0..N_CHUNKS)
+        .map(|i| {
+            let chunk = valid_frames
+                .saturating_sub(i * CHUNK_FRAMES)
+                .min(CHUNK_FRAMES);
+            post_cnn_len(chunk)
+        })
+        .sum()
+}
+
+/// Complete chat-template prompt length for `samples` waveform values and `language`.
+pub fn prompt_len(samples: usize, language: &str) -> Option<usize> {
+    if samples == 0 || samples > SAMPLES {
+        return None;
+    }
+    let suffix = prompt_suffix(language)?;
+    let n_audio = post_cnn_token_count(valid_frames(samples));
+    Some(prompt_prefix().len() + n_audio + suffix.len())
 }
 
 /// Post-conv length of one chunk with `frames` valid mel frames, applying
@@ -147,14 +187,17 @@ mod tests {
 
     #[test]
     fn valid_frames_matches_the_reference_mask() {
-        // Sample -> mel frames: the reference's `[..., :-1]` truncated frame
-        // list, which its `input_features_mask` marks valid in full.
+        // Sample -> mel frames: after `min_length = 8000` zero-padding,
+        // `padded_samples / 160` matches HF `input_features_mask.sum()`.
         for (samples, frames) in [
             (0, 0),
-            (1, 0),
-            (159, 0),
-            (160, 1),
-            (161, 1),
+            (1, 50),
+            (159, 50),
+            (160, 50),
+            (161, 50),
+            (7_999, 50),
+            (8_000, 50),
+            (8_160, 51),
             (16_000, 100),
             (16_100, 100),
             (16_200, 101),
@@ -166,23 +209,23 @@ mod tests {
     }
 
     #[test]
+    fn short_audio_prompt_len_matches_hf() {
+        // 160 samples -> min_length=8000 -> 50 valid frames -> post_cnn_len(50)=7 ->
+        // 9 prefix + 7 audio + 9 Chinese suffix = 25 prompt tokens.
+        assert_eq!(padded_samples(160), 8_000);
+        assert_eq!(valid_frames(160), 50);
+        assert_eq!(post_cnn_token_count(50), 7);
+        assert_eq!(prompt_len(160, "Chinese"), Some(25));
+        assert_eq!(prompt_len(0, "Chinese"), None);
+        assert_eq!(prompt_len(SAMPLES, "Chinese"), Some(408));
+    }
+
+    #[test]
     fn one_second_audio_yields_one_chunk_of_thirteen_tokens() {
-        // Audio tokens = sum of post-conv lengths over the 100-frame chunks.
-        fn tokens(frames: usize) -> usize {
-            (0..N_CHUNKS)
-                .map(|i| {
-                    let chunk = frames
-                        .saturating_sub(i * CHUNK_FRAMES)
-                        .min(CHUNK_FRAMES);
-                    post_cnn_len(chunk)
-                })
-                .sum()
-        }
         // 1 s = 100 valid frames: a single chunk, 100 -> 50 -> 25 -> 13.
-        assert_eq!(tokens(valid_frames(16_000)), 13);
-        // 101 frames (the old `n / hop + 1`) fork into a 100-frame chunk plus
-        // a single-frame chunk: 13 + 1 = 14 tokens.
-        assert_eq!(tokens(101), 14);
+        assert_eq!(post_cnn_token_count(valid_frames(16_000)), 13);
+        // 101 frames fork into a 100-frame chunk plus a 1-frame chunk: 13 + 1 = 14.
+        assert_eq!(post_cnn_token_count(101), 14);
     }
 
     #[test]

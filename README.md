@@ -60,6 +60,7 @@ Orin devices, and supports BF16, FP8 and INT8 precisions.
           </li>
           <li>AMD HIP/ROCm
           </li>
+          <li><a href="doc/dcu-pi05.md">Hygon BW (DCU), PI0.5 BF16</a></li>
           <li>Apple Metal
           </li>
         </ul>
@@ -149,6 +150,23 @@ python scripts/bench_pi05.py --random-weights --model-variant fp8_static --layer
 
 Reported latency is P50 over 30 samples after 10 warm-up iterations
 (`--warmup` / `--samples`).
+
+To use the released Thor SM110 FP8 recipes, run the benchmark from the
+repository root with a calibrated checkpoint:
+
+```bash
+python scripts/bench_pi05.py --model-dir <path-to-model> \
+  --model-variant fp8_static --layer l1 --action-horizon 10 \
+  --warmup 10 --samples 50 --autotune
+```
+
+Prepare the checkpoint's `calibration.json` through the normal
+[FP8 calibration workflow](doc/pi05-fp8-calibration.md). The released records
+target the ordinary automatically detected SM110 build, CUDA 13.2 and cuBLASLt
+13.4.1; see [recipe compatibility and measurements](configs/tuning/nvidia/thor-sm110/cuda13.2-cublas13.4/pi05-fp8-prefetch/README.md).
+`--autotune` reuses matching records in the default hardware/toolkit directory
+and tunes only missing or invalidated records. Pass `--autotune RECIPE_DIR`
+to read and write a different directory.
 
 ### Run a policy through Python API
 

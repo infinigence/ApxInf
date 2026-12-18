@@ -20,7 +20,21 @@ from ..registry import register_policy
 __all__ = ["Qwen3AsrPolicy"]
 
 
+def _has_tokenizer_files(tokenizer_dir: Path) -> bool:
+    return (tokenizer_dir / "tokenizer.json").is_file() or (
+        (tokenizer_dir / "vocab.json").is_file()
+        and (tokenizer_dir / "merges.txt").is_file()
+    )
+
+
 def _load_tokenizer(tokenizer_dir: Path):
+    if not _has_tokenizer_files(tokenizer_dir):
+        raise FileNotFoundError(
+            f"Qwen3AsrPolicy requires tokenizer files (tokenizer.json or "
+            f"vocab.json + merges.txt) in {tokenizer_dir}; re-convert the "
+            f"checkpoint with scripts/convert_qwen3asr_weights.py or pass "
+            f"tokenizer_dir= pointing at the Hugging Face directory"
+        )
     try:
         from transformers import AutoTokenizer
     except ImportError as exc:  # pragma: no cover - environment guard
@@ -28,7 +42,16 @@ def _load_tokenizer(tokenizer_dir: Path):
             "Qwen3AsrPolicy requires transformers (AutoTokenizer) for "
             "text decoding"
         ) from exc
-    return AutoTokenizer.from_pretrained(str(tokenizer_dir))
+    tokenizer = AutoTokenizer.from_pretrained(str(tokenizer_dir))
+    vocab_size = getattr(tokenizer, "vocab_size", None)
+    if vocab_size is None:
+        vocab_size = len(tokenizer)
+    if int(vocab_size) < 1000:
+        raise ValueError(
+            f"loaded tokenizer from {tokenizer_dir} has vocab_size={vocab_size}; "
+            f"pass tokenizer_dir= pointing at a valid Qwen3-ASR tokenizer directory"
+        )
+    return tokenizer
 
 
 @register_policy("qwen3_asr")
@@ -109,13 +132,8 @@ class Qwen3AsrPolicy:
         "stopped_reason": str, "valid_tokens": int}``.
         """
         values = np.asarray(waveform, dtype=np.float32).reshape(-1)
-        min_samples = self.sample_rate // 100
-        if values.size < min_samples:
-            raise ValueError(
-                f"waveform has {values.size} samples; qwen3-asr needs at least "
-                f"{min_samples} to fill one 10 ms log-mel hop at "
-                f"{self.sample_rate} Hz"
-            )
+        if values.size == 0:
+            raise ValueError("waveform must not be empty")
         if values.size > self.max_audio_samples:
             raise ValueError(
                 f"waveform has {values.size} samples; qwen3-asr accepts at "

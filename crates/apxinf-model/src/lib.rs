@@ -21,6 +21,8 @@ pub mod gr00t;
 pub mod hip_gr00t;
 #[cfg(feature = "hip")]
 pub mod hip_pi05;
+#[cfg(feature = "dcu")]
+pub mod dcu_pi05;
 pub mod image;
 pub mod vision_preprocess;
 pub mod llama;
@@ -58,7 +60,9 @@ pub mod video;
 pub mod vla;
 mod walloss;
 
-pub use asr_trait::{AsrContract, AsrRequest, AsrSpec, AsrStopReason, AsrTrait, AsrTranscription};
+pub use asr_trait::{
+    AsrContract, AsrRequest, AsrSpec, AsrStopReason, AsrTrait, AsrTranscription, PreparedAsr,
+};
 pub use auto::{AutoModel, LoadOptions, LoadedModel, ModelPrecision, SyntheticWeights};
 pub use builtin::register_builtin_models;
 pub use d3::{
