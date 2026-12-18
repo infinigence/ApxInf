@@ -138,11 +138,11 @@ impl VisionGeometry {
     #[cfg(feature = "cuda")]
     pub fn upload(&self, context: &Context) -> Result<DeviceVisionGeometry> {
         Ok(DeviceVisionGeometry {
-            patch_order: upload_u32(context.device_id(), &self.patch_order)?,
-            position_ids: upload_u32(context.device_id(), &self.position_ids)?,
-            window_offsets: upload_u32(context.device_id(), &self.window_offsets)?,
-            full_offsets: upload_u32(context.device_id(), &self.full_offsets)?,
-            reverse_indices: upload_u32(context.device_id(), &self.reverse_indices)?,
+            patch_order: upload_u32(context, &self.patch_order)?,
+            position_ids: upload_u32(context, &self.position_ids)?,
+            window_offsets: upload_u32(context, &self.window_offsets)?,
+            full_offsets: upload_u32(context, &self.full_offsets)?,
+            reverse_indices: upload_u32(context, &self.reverse_indices)?,
             window_segments: self.window_offsets.len() - 1,
             full_segments: self.full_offsets.len() - 1,
             max_window_tokens: self.max_window_tokens,
@@ -172,13 +172,15 @@ pub struct DeviceVisionGeometry {
 
 /// Upload `u32` values into a new device buffer of exactly their byte size.
 #[cfg(feature = "cuda")]
-pub(super) fn upload_u32(device_id: usize, values: &[u32]) -> Result<DeviceBuffer> {
+pub(super) fn upload_u32(ctx: &Context, values: &[u32]) -> Result<DeviceBuffer> {
     let bytes = values
         .iter()
         .flat_map(|value| value.to_ne_bytes())
         .collect::<Vec<_>>();
-    let buffer = DeviceBuffer::alloc_zeros(bytes.len(), device_id).map_err(Error::Cuda)?;
-    buffer.copy_from_host(&bytes).map_err(Error::Cuda)?;
+    let buffer = DeviceBuffer::alloc_zeros(bytes.len(), ctx.device_id()).map_err(Error::Cuda)?;
+    buffer
+        .copy_from_host_on(&bytes, ctx.stream())
+        .map_err(Error::Cuda)?;
     Ok(buffer)
 }
 

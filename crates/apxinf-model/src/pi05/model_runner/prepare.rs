@@ -56,7 +56,9 @@ impl CapturedGraph {
             .iter()
             .flat_map(|value| value.to_ne_bytes())
             .collect::<Vec<_>>();
-        self.token_ids.copy_from_host(&bytes).map_err(Error::Cuda)
+        self.token_ids
+            .copy_from_host_on(&bytes, self.backend.stream())
+            .map_err(Error::Cuda)
     }
 
     pub fn update_inputs(&self, patches: &Tensor, token_ids: &[u32], noise: &Tensor) -> Result<()> {
@@ -115,7 +117,9 @@ impl CapturedGraph {
             )));
         }
         backend::synchronize(&self.backend)?;
-        raw_images.copy_from_host(images).map_err(Error::Cuda)?;
+        raw_images
+            .copy_from_host_on(images, self.backend.stream())
+            .map_err(Error::Cuda)?;
         self.update_tokens(token_ids)
     }
 

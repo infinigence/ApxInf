@@ -415,14 +415,14 @@ impl LlmTrait for Qwen38 {
         self.ensure_graphs();
         for (offset, &token) in token_ids.iter().enumerate() {
             let position = start + offset;
-            model_runner::set_token(&self.scratch, token as i32);
+            model_runner::set_token(&self.ctx, &self.scratch, token as i32);
             let mrope_position = position as i64 + self.rope_delta;
             if mrope_position < 0 || mrope_position > u32::MAX as i64 {
                 return Err(Error::Other(format!(
                     "qwen38 mRoPE position {mrope_position} is out of range"
                 )));
             }
-            model_runner::set_mrope_position(&self.scratch, [mrope_position as u32; 3]);
+            model_runner::set_mrope_position(&self.ctx, &self.scratch, [mrope_position as u32; 3]);
             model_runner::decode_step_with_phases(
                 &self.ctx,
                 &self.model,

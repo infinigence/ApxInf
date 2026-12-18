@@ -2738,7 +2738,7 @@ mod tests {
             SchemaDecisionScore,
         };
 
-        const REQUEST: &str = include_str!("../../../tests/fixtures/decision/schema.json");
+        const REQUEST: &str = include_str!("../../../verification/fixtures/decision/schema.json");
 
         struct StubCodeRuntime {
             output: Option<apxinf_core::Result<DecisionOutput>>,

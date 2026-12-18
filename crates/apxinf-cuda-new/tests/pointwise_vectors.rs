@@ -12,10 +12,15 @@ fn tensor(v: &[f32], offset: usize) -> Tensor {
         .iter()
         .flat_map(|&x| bf16::from_f32(x).to_bits().to_ne_bytes())
         .collect();
-    buffer.copy_from_host(&bytes).unwrap();
-    buffer
+    let t = buffer
         .as_tensor(Shape::new(vec![1, v.len()]), DType::BF16)
-        .unwrap()
+        .unwrap();
+    apxinf_cuda_new::transfers::copy_cpu_to_cuda(
+        &Tensor::from_raw(t.shape().clone(), DType::BF16, apxinf_core::Device::Cpu, bytes).unwrap(),
+        &t,
+    )
+    .unwrap();
+    t
 }
 fn bits(t: &Tensor) -> Vec<u16> {
     let mut v = vec![0; t.size_in_bytes()];

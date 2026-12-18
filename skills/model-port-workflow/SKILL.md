@@ -158,7 +158,7 @@ cancellation, position restoration, cleanup and synchronous fallback through
    or modify another model-family directory for the new architecture. Defer
    shared extraction to a separate review after repeated maintained
    implementations prove the seam. Run
-   `scripts/check_model_family_boundaries.sh` before review.
+   `verification/checks/model_family_boundaries.sh` before review.
 7. Follow `doc/adding-a-new-model.md#registration-and-public-integration`.
    Use `LlmTrait` and `LoadedModel::text` for LLM/VLM, or `VlaRuntime` on the
    family runner and `LoadedModel::Vla` for VLA. Wire Rust registration; for

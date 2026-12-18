@@ -18,9 +18,11 @@ fn bf16_tensor(device: usize, shape: Vec<usize>, values: &[f32]) -> Tensor {
         .map(|&value| bf16::from_f32(value).to_bits())
         .collect();
     let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_ne_bytes()).collect();
-    let buffer = CudaBuffer::alloc(bytes.len(), device).unwrap();
-    buffer.copy_from_host(&bytes).unwrap();
-    buffer.as_tensor(Shape::new(shape), DType::BF16).unwrap()
+    apxinf_cuda_new::transfers::to_cuda(
+        &Tensor::from_raw(Shape::new(shape), DType::BF16, apxinf_core::Device::Cpu, bytes).unwrap(),
+        device,
+    )
+    .unwrap()
 }
 
 fn values(tensor: &Tensor) -> Vec<f32> {
@@ -66,7 +68,7 @@ fn same_public_l3_forward_prepares_captures_and_replays() {
     let sentinel: Vec<u8> = (0..8)
         .flat_map(|_| bf16::from_f32(-123.0).to_bits().to_ne_bytes())
         .collect();
-    observed.copy_from_host(&sentinel).unwrap();
+    observed.copy_from_host_on(&sentinel, ctx.stream()).unwrap();
     graph.replay().unwrap();
     ctx.synchronize().unwrap();
 
@@ -97,7 +99,7 @@ fn prepared_phase_runs_the_same_forward_for_prepare_and_capture() {
     let sentinel: Vec<u8> = (0..8)
         .flat_map(|_| bf16::from_f32(-123.0).to_bits().to_ne_bytes())
         .collect();
-    observed.copy_from_host(&sentinel).unwrap();
+    observed.copy_from_host_on(&sentinel, ctx.stream()).unwrap();
     phase.replay().unwrap();
     ctx.synchronize().unwrap();
 

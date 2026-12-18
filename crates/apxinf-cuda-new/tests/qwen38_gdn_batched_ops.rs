@@ -23,7 +23,7 @@ fn upload_bf16(ctx: &CudaContext, values: &[f32], dims: Vec<usize>) -> Tensor {
         .flat_map(|value| half::bf16::from_f32(*value).to_bits().to_le_bytes())
         .collect();
     let buffer = CudaBuffer::alloc(bytes.len(), ctx.device_id()).unwrap();
-    buffer.copy_from_host(&bytes).unwrap();
+    buffer.copy_from_host_on(&bytes, ctx.stream()).unwrap();
     buffer.as_tensor(Shape::new(dims), DType::BF16).unwrap()
 }
 
@@ -33,14 +33,16 @@ fn upload_f32(ctx: &CudaContext, values: &[f32], dims: Vec<usize>) -> Tensor {
         .flat_map(|value| value.to_le_bytes())
         .collect();
     let buffer = CudaBuffer::alloc(bytes.len(), ctx.device_id()).unwrap();
-    buffer.copy_from_host(&bytes).unwrap();
+    buffer.copy_from_host_on(&bytes, ctx.stream()).unwrap();
     buffer.as_tensor(Shape::new(dims), DType::F32).unwrap()
 }
 
 fn zeros(ctx: &CudaContext, dims: Vec<usize>, dtype: DType) -> Tensor {
     let bytes = dims.iter().product::<usize>() * dtype.size_in_bytes();
     let buffer = CudaBuffer::alloc(bytes, ctx.device_id()).unwrap();
-    buffer.copy_from_host(&vec![0u8; bytes]).unwrap();
+    buffer
+        .copy_from_host_on(&vec![0u8; bytes], ctx.stream())
+        .unwrap();
     buffer.as_tensor(Shape::new(dims), dtype).unwrap()
 }
 
@@ -115,7 +117,7 @@ fn fused_conv_prepare_matches_separate_and_continues_decode() {
                     let output = zeros(&ctx, tensor.shape().dims().to_vec(), tensor.dtype());
                     let buffer = CudaBuffer::from_tensor(&output).unwrap();
                     buffer
-                        .copy_from_host(&vec![0xaa + index as u8; buffer.len()])
+                        .copy_from_host_on(&vec![0xaa + index as u8; buffer.len()], ctx.stream())
                         .unwrap();
                     output
                 })
@@ -222,7 +224,7 @@ fn fused_fp16_gated_norm_matches_explicit_bf16_conversion() {
             })
             .collect();
         let buffer = CudaBuffer::alloc(bytes.len(), ctx.device_id()).unwrap();
-        buffer.copy_from_host(&bytes).unwrap();
+        buffer.copy_from_host_on(&bytes, ctx.stream()).unwrap();
         let input = buffer
             .as_tensor(Shape::new(dims.clone()), DType::F16)
             .unwrap();
@@ -235,11 +237,11 @@ fn fused_fp16_gated_norm_matches_explicit_bf16_conversion() {
         let actual = zeros(&ctx, dims, DType::BF16);
         CudaBuffer::from_tensor(&expected)
             .unwrap()
-            .copy_from_host(&vec![0xaa; count * 2])
+            .copy_from_host_on(&vec![0xaa; count * 2], ctx.stream())
             .unwrap();
         CudaBuffer::from_tensor(&actual)
             .unwrap()
-            .copy_from_host(&vec![0x55; count * 2])
+            .copy_from_host_on(&vec![0x55; count * 2], ctx.stream())
             .unwrap();
         ops::quantization::cast(&ctx, &input, &wide).unwrap();
         ops::gdn_gated_norm(
@@ -321,10 +323,13 @@ fn preserved_warp_prepare_matches_four_warp_reduction() {
             for output in outputs {
                 let storage = CudaBuffer::from_tensor(output).unwrap();
                 storage
-                    .copy_from_host(&vec![
-                        if variant == "0" { 0xaa } else { 0x55 };
-                        storage.len()
-                    ])
+                    .copy_from_host_on(
+                        &vec![
+                            if variant == "0" { 0xaa } else { 0x55 };
+                            storage.len()
+                        ],
+                        ctx.stream(),
+                    )
                     .unwrap();
             }
             ops::gdn_prepare_prefill(

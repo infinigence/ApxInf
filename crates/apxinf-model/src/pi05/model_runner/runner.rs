@@ -131,7 +131,8 @@ impl Pi05PreparedInference {
                             bytes.len()
                         )));
                     }
-                    raw.copy_from_host(bytes).map_err(Error::Cuda)?;
+                    raw.copy_from_host_on(bytes, self.backend.stream())
+                        .map_err(Error::Cuda)?;
                     None
                 }
             },
@@ -157,7 +158,7 @@ impl Pi05PreparedInference {
                 self.normal_generator.borrow_mut().generate(rng)?;
             }
         }
-        copy_token_ids(&inputs.token_ids, &observation.token_ids)?;
+        copy_token_ids(&self.backend, &inputs.token_ids, &observation.token_ids)?;
         Ok(())
     }
 
@@ -661,12 +662,14 @@ fn validate_image_bytes(config: &Pi05Config, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn copy_token_ids(buffer: &DeviceBuffer, token_ids: &[u32]) -> Result<()> {
+fn copy_token_ids(ctx: &Context, buffer: &DeviceBuffer, token_ids: &[u32]) -> Result<()> {
     let bytes = token_ids
         .iter()
         .flat_map(|value| value.to_ne_bytes())
         .collect::<Vec<_>>();
-    buffer.copy_from_host(&bytes).map_err(Error::Cuda)
+    buffer
+        .copy_from_host_on(&bytes, ctx.stream())
+        .map_err(Error::Cuda)
 }
 
 fn normalize_tensor(

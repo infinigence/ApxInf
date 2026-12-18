@@ -82,11 +82,11 @@ fn restore_gdn_state(ctx: &CudaContext, state: &GdnState, saved: &(Vec<u8>, Vec<
     ctx.synchronize().unwrap();
     CudaBuffer::from_tensor(&state.recurrent)
         .unwrap()
-        .copy_from_host(&saved.0)
+        .copy_from_host_on(&saved.0, ctx.stream())
         .unwrap();
     CudaBuffer::from_tensor(&state.conv_window)
         .unwrap()
-        .copy_from_host(&saved.1)
+        .copy_from_host_on(&saved.1, ctx.stream())
         .unwrap();
     ctx.synchronize().unwrap();
 }
@@ -289,7 +289,10 @@ fn verify_gdn_graphs(
                         .to_bits().to_le_bytes()
                 })
                 .collect::<Vec<_>>();
-            CudaBuffer::from_tensor(&scratch.hidden).unwrap().copy_from_host(&hidden).unwrap();
+            CudaBuffer::from_tensor(&scratch.hidden)
+                .unwrap()
+                .copy_from_host_on(&hidden, ctx.stream())
+                .unwrap();
             ctx.synchronize().unwrap();
             let initial_state = graph_tensor_bytes(&state.recurrent);
             let initial_conv = graph_tensor_bytes(&state.conv_window);
@@ -306,9 +309,18 @@ fn verify_gdn_graphs(
             assert!(expected_state.chunks_exact(4).all(|bytes| {
                 f32::from_le_bytes(bytes.try_into().unwrap()).is_finite()
             }), "nonfinite state at layer {layer_index}, step {step}");
-            CudaBuffer::from_tensor(&scratch.hidden).unwrap().copy_from_host(&hidden).unwrap();
-            CudaBuffer::from_tensor(&state.recurrent).unwrap().copy_from_host(&initial_state).unwrap();
-            CudaBuffer::from_tensor(&state.conv_window).unwrap().copy_from_host(&initial_conv).unwrap();
+            CudaBuffer::from_tensor(&scratch.hidden)
+                .unwrap()
+                .copy_from_host_on(&hidden, ctx.stream())
+                .unwrap();
+            CudaBuffer::from_tensor(&state.recurrent)
+                .unwrap()
+                .copy_from_host_on(&initial_state, ctx.stream())
+                .unwrap();
+            CudaBuffer::from_tensor(&state.conv_window)
+                .unwrap()
+                .copy_from_host_on(&initial_conv, ctx.stream())
+                .unwrap();
             graph.replay().unwrap();
             ctx.synchronize().unwrap();
             for (name, expected, tensor) in [
@@ -361,7 +373,6 @@ pub(crate) fn write_tokens_with_positions(
     ids: &[u32],
     positions: &[[u32; 3]],
 ) {
-    let _ = ctx;
     assert_eq!(ids.len(), positions.len(), "one mRoPE position per token");
     let mut raw = Vec::with_capacity(ids.len() * 4);
     for &id in ids {
@@ -369,7 +380,7 @@ pub(crate) fn write_tokens_with_positions(
     }
     CudaBuffer::from_tensor(&prefill.tokens)
         .unwrap()
-        .copy_from_host(&raw)
+        .copy_from_host_on(&raw, ctx.stream())
         .unwrap();
     let mut position_bytes = Vec::with_capacity(ids.len() * 3 * 4);
     for position in positions {
@@ -379,32 +390,32 @@ pub(crate) fn write_tokens_with_positions(
     }
     CudaBuffer::from_tensor(&prefill.positions)
         .unwrap()
-        .copy_from_host(&position_bytes)
+        .copy_from_host_on(&position_bytes, ctx.stream())
         .unwrap();
 }
 
 // --- host-side token/position IO and state reset (from the harness's test
 // section; the model wrapper drives these) -------------------------------
 
-pub(crate) fn set_token(scratch: &Scratch, id: i32) {
+pub(crate) fn set_token(ctx: &CudaContext, scratch: &Scratch, id: i32) {
     CudaBuffer::from_tensor(&scratch.token)
         .unwrap()
-        .copy_from_host(&id.to_le_bytes())
+        .copy_from_host_on(&id.to_le_bytes(), ctx.stream())
         .unwrap();
 }
 
-pub(crate) fn set_position(scratch: &Scratch, pos: usize) {
-    set_mrope_position(scratch, [pos as u32; 3]);
+pub(crate) fn set_position(ctx: &CudaContext, scratch: &Scratch, pos: usize) {
+    set_mrope_position(ctx, scratch, [pos as u32; 3]);
 }
 
-pub(crate) fn set_mrope_position(scratch: &Scratch, position: [u32; 3]) {
+pub(crate) fn set_mrope_position(ctx: &CudaContext, scratch: &Scratch, position: [u32; 3]) {
     let bytes: Vec<u8> = position
         .into_iter()
         .flat_map(|axis| (axis as i32).to_le_bytes())
         .collect();
     CudaBuffer::from_tensor(&scratch.positions)
         .unwrap()
-        .copy_from_host(&bytes)
+        .copy_from_host_on(&bytes, ctx.stream())
         .unwrap();
 }
 
@@ -426,7 +437,7 @@ mod tests {
     use super::super::weights;
 
     /// Fill a device tensor with a finite, layer-dependent pattern.
-    fn fill_f32(tensor: &apxinf_core::Tensor, seed: usize) {
+    fn fill_f32(ctx: &CudaContext, tensor: &apxinf_core::Tensor, seed: usize) {
         let count = tensor.shape().numel();
         let mut raw = Vec::with_capacity(count * 4);
         for index in 0..count {
@@ -435,17 +446,23 @@ mod tests {
             let value = (((index * 31 + seed * 17) % 2003) as f32 / 2003.0) - 0.5;
             raw.extend_from_slice(&value.to_le_bytes());
         }
-        CudaBuffer::from_tensor(tensor).unwrap().copy_from_host(&raw).unwrap();
+        CudaBuffer::from_tensor(tensor)
+            .unwrap()
+            .copy_from_host_on(&raw, ctx.stream())
+            .unwrap();
     }
 
-    fn fill_bf16(tensor: &apxinf_core::Tensor, seed: usize) {
+    fn fill_bf16(ctx: &CudaContext, tensor: &apxinf_core::Tensor, seed: usize) {
         let count = tensor.shape().numel();
         let mut raw = Vec::with_capacity(count * 2);
         for index in 0..count {
             let value = (((index * 17 + seed * 23) % 101) as f32 / 50.0) - 1.0;
             raw.extend_from_slice(&half::bf16::from_f32(value).to_bits().to_le_bytes());
         }
-        CudaBuffer::from_tensor(tensor).unwrap().copy_from_host(&raw).unwrap();
+        CudaBuffer::from_tensor(tensor)
+            .unwrap()
+            .copy_from_host_on(&raw, ctx.stream())
+            .unwrap();
     }
 
     /// Graph capture must leave GDN state exactly as it found it.
@@ -482,10 +499,10 @@ mod tests {
         let mut states: Vec<GdnState> = (0..gdn_layers).map(|_| GdnState::new(&ctx)).collect();
 
         for (index, state) in states.iter().enumerate() {
-            fill_f32(&state.recurrent, index + 1);
-            fill_f32(&state.conv_window, index + 7);
+            fill_f32(&ctx, &state.recurrent, index + 1);
+            fill_f32(&ctx, &state.conv_window, index + 7);
         }
-        fill_bf16(&scratch.hidden, 3);
+        fill_bf16(&ctx, &scratch.hidden, 3);
         ctx.synchronize().unwrap();
 
         let expected: Vec<(Vec<u8>, Vec<u8>)> = states

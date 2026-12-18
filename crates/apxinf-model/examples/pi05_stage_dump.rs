@@ -116,7 +116,7 @@ fn main() -> AnyResult<()> {
     let token_ids = CudaBuffer::alloc_zeros(id_bytes.len(), context.device_id())
         .map_err(std::io::Error::other)?;
     token_ids
-        .copy_from_host(&id_bytes)
+        .copy_from_host_on(&id_bytes, context.stream())
         .map_err(std::io::Error::other)?;
     let time_embeddings = upload_time_embeddings_bf16(&config, &context)?;
 

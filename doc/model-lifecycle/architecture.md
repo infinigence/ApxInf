@@ -518,7 +518,7 @@ model 去操作这些字段。新增量化/融合实现主要改 Blocks 与相�
 供仓库诊断/benchmark 使用，不新增转发对象。目录层级服务职责封装，不要求每个文件
 都有独立公共类型。未使用全面 `pub(crate)` 放开字段来迁就移动。
 
-`scripts/check_model_family_boundaries.sh` 同时执行
+`verification/checks/model_family_boundaries.sh` 同时执行
 `check_pi05_module_boundaries.py`：检查 model 不依赖 model_runner/ModelRunner/执行策略，
 weights 不依赖 model/model_runner，model_runner 不依赖具体 Blocks 或 match
 ModelVariant 变体，load 不直接构造 ModelRunner 字段。Rust 隐私检查进一步限制访问。
