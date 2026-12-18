@@ -3,60 +3,85 @@
 #include "../../../kernels/elementwise/broadcast_bf16_f32.cuh"
 
 #include <map>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <tuple>
 
 namespace apxinf::gemm {
 namespace {
 
-struct CublasStreamHandle {
-  int device;
-  cublasHandle_t raw = nullptr;
+// Serving executions share one cuBLAS handle and workspace for the same
+// (device, stream, thread, math mode). A handle is a heavyweight object (on
+// Thor each one cost on the order of 60 MB of device memory, measured with the
+// MolmoAct2 whole-model prepare of ~3000 executions). The math mode is fixed
+// per handle when it is created (never changed afterwards, in particular not
+// while a CUDA graph is being captured: toggling it per launch made capture
+// fail with cuBLAS status 14), so legacy and pedantic executions use two
+// separate shared handles. Stream and workspace are applied again at every
+// launch below. Rust Execution is thread-confined (!Send and !Sync); native
+// callers must also prepare, enqueue and destroy on the same host thread.
+// GPU ordering on the bound stream protects reuse of scratch, not host setters.
+constexpr size_t kCublasWorkspaceBytes = 4 * 1024 * 1024;
 
-  explicit CublasStreamHandle(int device) : device(device) {}
-
-  ~CublasStreamHandle() {
-    if (raw == nullptr) return;
-    int previous;
-    if (cudaGetDevice(&previous) != cudaSuccess) return;
-    if (previous != device && cudaSetDevice(device) != cudaSuccess) return;
-    cublasDestroy(raw);
-    if (previous != device) cudaSetDevice(previous);
+struct SharedHandle {
+  cublasHandle_t handle = nullptr;
+  void* workspace = nullptr;
+  SharedHandle() = default;
+  SharedHandle(const SharedHandle&) = delete;
+  SharedHandle& operator=(const SharedHandle&) = delete;
+  ~SharedHandle() {
+    if (handle != nullptr) cublasDestroy(handle);
+    if (workspace != nullptr) cudaFree(workspace);
   }
 };
 
-std::shared_ptr<CublasStreamHandle> acquire_handle(int device, void* stream,
-                                                  cublasMath_t math) {
-  using Key = std::tuple<int, uintptr_t, cublasMath_t>;
-  thread_local std::map<Key, std::weak_ptr<CublasStreamHandle>> handles;
-  for (auto it = handles.begin(); it != handles.end();) {
-    if (it->second.expired()) it = handles.erase(it);
-    else ++it;
+std::shared_ptr<SharedHandle> create_handle(bool legacy_math) {
+  auto created = std::make_shared<SharedHandle>();
+  check_cublas(cublasCreate(&created->handle));
+  check_cublas(cublasSetMathMode(
+      created->handle, legacy_math ? CUBLAS_DEFAULT_MATH : CUBLAS_PEDANTIC_MATH));
+  check_cuda(cudaMalloc(&created->workspace, kCublasWorkspaceBytes));
+  return created;
+}
+
+std::shared_ptr<SharedHandle> acquire_shared_handle(int device,
+                                                    cudaStream_t stream,
+                                                    bool legacy_math) {
+  static std::mutex mutex;
+  // The registry does not own handles. Graph replay does not call cuBLAS
+  // on the host; safe Rust graphs retain the executions that own device scratch.
+  static std::map<std::tuple<int, void*, std::thread::id, bool>,
+                  std::weak_ptr<SharedHandle>>
+      registry;
+  std::lock_guard<std::mutex> lock(mutex);
+  for (auto it = registry.begin(); it != registry.end();) {
+    it = it->second.expired() ? registry.erase(it) : std::next(it);
   }
-  const Key key{device, reinterpret_cast<uintptr_t>(stream), math};
-  if (auto found = handles.find(key); found != handles.end()) {
-    if (auto owner = found->second.lock()) return owner;
+  const auto key = std::make_tuple(device, static_cast<void*>(stream),
+                                   std::this_thread::get_id(), legacy_math);
+  if (const auto found = registry.find(key); found != registry.end()) {
+    if (auto existing = found->second.lock()) return existing;
   }
-  auto owner = std::make_shared<CublasStreamHandle>(device);
-  check_cublas(cublasCreate(&owner->raw));
-  check_cublas(cublasSetMathMode(owner->raw, math));
-  handles[key] = owner;
-  return owner;
+  auto created = create_handle(legacy_math);
+  registry[key] = created;
+  return created;
 }
 
 struct CublasState {
   vendor::CommonResources common;
-  std::shared_ptr<CublasStreamHandle> handle;
-  void* workspace = nullptr;
-  size_t workspace_bytes = 0;
+  std::shared_ptr<SharedHandle> shared;
+  cublasHandle_t handle = nullptr;  // borrowed from `shared`
   void* dequant_a = nullptr;
   void* dequant_b = nullptr;
 
   ~CublasState() {
     release_resources();
+    handle = nullptr;  // `shared` destroys the handle with its last user
   }
 
   void release_resources() noexcept {
-    workspace = nullptr;
+    // Execution::scratch owns these buffers (or borrows the session pool).
     dequant_a = nullptr;
     dequant_b = nullptr;
     common.release();
@@ -132,7 +157,7 @@ size_t dequantization_resource_requirements(const Spec& spec) {
 size_t cublas_resource_requirements(const Spec& spec) {
   return dequantization_resource_requirements(spec) +
          vendor::common_resource_requirements(cublas_compute_spec(spec), false) +
-         4 * 1024 * 1024;
+         kCublasWorkspaceBytes;
 }
 
 void prepare_cublas(Execution& state) {
@@ -147,14 +172,20 @@ void prepare_cublas(Execution& state) {
     state.scratch.allocate(&resources->dequant_a, a_bytes);
     state.scratch.allocate(&resources->dequant_b, b_bytes);
   }
-  resources->handle = acquire_handle(
-      state.device, state.bindings.stream,
-      uses_legacy_cublas_numerics(state.spec) ? CUBLAS_DEFAULT_MATH
-                                              : CUBLAS_PEDANTIC_MATH);
-  resources->workspace_bytes = 4 * 1024 * 1024;
-  state.scratch.allocate(&resources->workspace, resources->workspace_bytes);
+  const bool legacy_math = uses_legacy_cublas_numerics(state.spec);
+  // Keep the library workspace with the handle: a peer may be destroyed while
+  // this handle still has its last workspace binding. Only the projection,
+  // unpack and dequantization buffers above participate in the session pool.
+  // Trials use a private handle and workspace, never serving state.
+  resources->shared = state.candidate_trial
+      ? create_handle(legacy_math)
+      : acquire_shared_handle(state.device,
+                              static_cast<cudaStream_t>(state.bindings.stream),
+                              legacy_math);
+  resources->handle = resources->shared->handle;
+  // Charge the same per-execution budget even when physical scratch is shared.
   state.resource_bytes =
-      resources->common.resource_bytes + resources->workspace_bytes +
+      resources->common.resource_bytes + kCublasWorkspaceBytes +
       dequantization_resource_requirements(state.spec);
   state.provider_state = resources.release();
 }
@@ -231,14 +262,15 @@ cudaError_t launch_cublas(Execution& state) {
       resources.common.unpack_a != nullptr
           ? data_type
           : input_cuda_dtype(compute_spec.a_dtype);
-  const auto handle = resources.handle->raw;
-  check_cublas(cublasSetStream(handle, stream));
-  check_cublas(cublasSetWorkspace(handle, resources.workspace,
-                                  resources.workspace_bytes));
+  check_cublas(cublasSetStream(resources.handle, stream));
+  // SetStream resets the binding. Bind handle-owned scratch, which remains
+  // alive even when the execution that last enqueued is destroyed.
+  check_cublas(cublasSetWorkspace(resources.handle, resources.shared->workspace,
+                                  kCublasWorkspaceBytes));
   const bool output_major_weight =
       compute_spec.b_layout == APXINF_GEMM_LAYOUT_NK;
   check_cublas(cublasGemmEx(
-      handle,
+      resources.handle,
       output_major_weight ? CUBLAS_OP_T : CUBLAS_OP_N,
       CUBLAS_OP_N, compute_spec.n, compute_spec.m, compute_spec.k,
       alpha_pointer, weight,
