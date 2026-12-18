@@ -1079,9 +1079,12 @@ impl DecisionRunner {
     }
 }
 
-fn grid_metadata(grids: Option<&[[u32; 3]]>) -> VlaMetadata<'_> {
+fn request_metadata<'a>(
+    grids: Option<&'a [[u32; 3]]>,
+    attention_mask: Option<&'a [u8]>,
+) -> VlaMetadata<'a> {
     VlaMetadata {
-        attention_mask: None,
+        attention_mask,
         image_grid_thw: grids,
         embodiment_id: None,
         planning: None,
@@ -1644,9 +1647,13 @@ impl ModelRunner {
         observation: Observation,
         latent: Tensor,
         grids: Option<&[[u32; 3]]>,
+        attention_mask: Option<&[u8]>,
     ) -> PyResult<Bound<'py, PyArray2<f32>>> {
-        let request =
-            VlaRequest::provided_with_metadata(&observation, &latent, grid_metadata(grids));
+        let request = VlaRequest::provided_with_metadata(
+            &observation,
+            &latent,
+            request_metadata(grids, attention_mask),
+        );
         let flat = self.model.infer_host_f32(&request).map_err(runtime_err)?;
         self.action_array(py, flat)
     }
@@ -1658,8 +1665,13 @@ impl ModelRunner {
         observation: Observation,
         rng: RngKey,
         grids: Option<&[[u32; 3]]>,
+        attention_mask: Option<&[u8]>,
     ) -> PyResult<Bound<'py, PyArray2<f32>>> {
-        let request = VlaRequest::generated_with_metadata(&observation, rng, grid_metadata(grids));
+        let request = VlaRequest::generated_with_metadata(
+            &observation,
+            rng,
+            request_metadata(grids, attention_mask),
+        );
         let flat = self.model.infer_host_f32(&request).map_err(runtime_err)?;
         self.action_array(py, flat)
     }
@@ -1670,9 +1682,13 @@ impl ModelRunner {
         observation: Observation,
         latent: Tensor,
         grids: Option<&[[u32; 3]]>,
+        attention_mask: Option<&[u8]>,
     ) -> PyResult<(Bound<'py, PyArray2<f32>>, BTreeMap<String, f64>)> {
-        let request =
-            VlaRequest::provided_with_metadata(&observation, &latent, grid_metadata(grids));
+        let request = VlaRequest::provided_with_metadata(
+            &observation,
+            &latent,
+            request_metadata(grids, attention_mask),
+        );
         let (flat, profile) = self
             .model
             .infer_host_f32_profiled(&request)
@@ -1687,8 +1703,13 @@ impl ModelRunner {
         observation: Observation,
         rng: RngKey,
         grids: Option<&[[u32; 3]]>,
+        attention_mask: Option<&[u8]>,
     ) -> PyResult<(Bound<'py, PyArray2<f32>>, BTreeMap<String, f64>)> {
-        let request = VlaRequest::generated_with_metadata(&observation, rng, grid_metadata(grids));
+        let request = VlaRequest::generated_with_metadata(
+            &observation,
+            rng,
+            request_metadata(grids, attention_mask),
+        );
         let (flat, profile) = self
             .model
             .infer_host_f32_profiled(&request)
@@ -1796,6 +1817,8 @@ impl ModelRunner {
             assets: assets.unwrap_or_default(),
             autotune,
             num_views,
+            num_flow_steps,
+            action_horizon,
             config,
             ..LoadOptions::default()
         };
@@ -1973,9 +1996,9 @@ impl ModelRunner {
         match noise {
             Some(noise) => {
                 let noise_tensor = self.noise_tensor(noise)?;
-                self.run_provided(py, observation, noise_tensor, None)
+                self.run_provided(py, observation, noise_tensor, None, None)
             }
-            None => self.run_generated(py, observation, self.next_sampling_rng()?, None),
+            None => self.run_generated(py, observation, self.next_sampling_rng()?, None, None),
         }
     }
 
@@ -2267,7 +2290,7 @@ impl ModelRunner {
             state: None,
             action_mask: None,
         };
-        self.run_generated(py, observation, RngKey::new(seed, sequence, draw), None)
+        self.run_generated(py, observation, RngKey::new(seed, sequence, draw), None, None)
     }
 
     /// **L1** - infer from resized RGB `uint8` images; the selected Rust runtime
@@ -2284,7 +2307,7 @@ impl ModelRunner {
     ///   `grid_h * patch_size x grid_w * patch_size`.
     ///
     /// Returns the normalized-domain action, `float32` `[action_horizon, action_dim]`.
-    #[pyo3(signature = (rgb_u8, layout, token_ids, noise=None, action_mask=None, state=None, image_grid_thw=None))]
+    #[pyo3(signature = (rgb_u8, layout, token_ids, noise=None, action_mask=None, state=None, image_grid_thw=None, attention_mask=None))]
     #[allow(clippy::too_many_arguments)]
     fn infer_rgb<'py>(
         &self,
@@ -2296,9 +2319,26 @@ impl ModelRunner {
         action_mask: Option<PyReadonlyArray2<'py, f32>>,
         state: Option<PyReadonlyArray1<'py, f32>>,
         image_grid_thw: Option<PyReadonlyArray2<'py, u32>>,
+        attention_mask: Option<PyReadonlyArray1<'py, u8>>,
     ) -> PyResult<Bound<'py, PyArray2<f32>>> {
         let (mut observation, grids) =
             self.rgb_observation("infer_rgb", rgb_u8, layout, token_ids, image_grid_thw)?;
+        let mask_vec = attention_mask
+            .map(|m| {
+                m.as_slice()
+                    .map_err(|_| PyValueError::new_err("apxinf_py.infer_rgb: attention_mask must be C-contiguous uint8"))
+                    .map(|s| s.to_vec())
+            })
+            .transpose()?;
+        if let Some(ref m) = mask_vec {
+            if m.len() != observation.token_ids.len() {
+                return Err(PyValueError::new_err(format!(
+                    "apxinf_py.infer_rgb: attention_mask length {} != token_ids length {}",
+                    m.len(),
+                    observation.token_ids.len()
+                )));
+            }
+        }
         observation.action_mask = action_mask
             .map(|value| self.action_mask_tensor(value))
             .transpose()?;
@@ -2308,11 +2348,11 @@ impl ModelRunner {
         match noise {
             Some(noise) => {
                 let noise_tensor = self.noise_tensor(noise)?;
-                self.run_provided(py, observation, noise_tensor, grids.as_deref())
+                self.run_provided(py, observation, noise_tensor, grids.as_deref(), mask_vec.as_deref())
             }
             None => {
                 let rng = self.next_sampling_rng()?;
-                self.run_generated(py, observation, rng, grids.as_deref())
+                self.run_generated(py, observation, rng, grids.as_deref(), mask_vec.as_deref())
             }
         }
     }
@@ -2413,7 +2453,7 @@ impl ModelRunner {
 
     /// Diagnostic variant of [`ModelRunner::infer_rgb`] with model-local phase
     /// timings. Currently only SmolVLA implements the profile.
-    #[pyo3(name = "infer_rgb_profiled", signature = (rgb_u8, layout, token_ids, noise=None, action_mask=None, state=None, image_grid_thw=None))]
+    #[pyo3(name = "infer_rgb_profiled", signature = (rgb_u8, layout, token_ids, noise=None, action_mask=None, state=None, image_grid_thw=None, attention_mask=None))]
     #[allow(clippy::too_many_arguments)]
     fn infer_rgb_profiled<'py>(
         &self,
@@ -2425,6 +2465,7 @@ impl ModelRunner {
         action_mask: Option<PyReadonlyArray2<'py, f32>>,
         state: Option<PyReadonlyArray1<'py, f32>>,
         image_grid_thw: Option<PyReadonlyArray2<'py, u32>>,
+        attention_mask: Option<PyReadonlyArray1<'py, u8>>,
     ) -> PyResult<(Bound<'py, PyArray2<f32>>, BTreeMap<String, f64>)> {
         let (mut observation, grids) = self.rgb_observation(
             "infer_rgb_profiled",
@@ -2433,6 +2474,22 @@ impl ModelRunner {
             token_ids,
             image_grid_thw,
         )?;
+        let mask_vec = attention_mask
+            .map(|m| {
+                m.as_slice()
+                    .map_err(|_| PyValueError::new_err("apxinf_py.infer_rgb_profiled: attention_mask must be C-contiguous uint8"))
+                    .map(|s| s.to_vec())
+            })
+            .transpose()?;
+        if let Some(ref m) = mask_vec {
+            if m.len() != observation.token_ids.len() {
+                return Err(PyValueError::new_err(format!(
+                    "apxinf_py.infer_rgb_profiled: attention_mask length {} != token_ids length {}",
+                    m.len(),
+                    observation.token_ids.len()
+                )));
+            }
+        }
         observation.action_mask = action_mask
             .map(|value| self.action_mask_tensor(value))
             .transpose()?;
@@ -2442,11 +2499,11 @@ impl ModelRunner {
         match noise {
             Some(noise) => {
                 let noise_tensor = self.noise_tensor(noise)?;
-                self.run_profiled_provided(py, observation, noise_tensor, grids.as_deref())
+                self.run_profiled_provided(py, observation, noise_tensor, grids.as_deref(), mask_vec.as_deref())
             }
             None => {
                 let rng = self.next_sampling_rng()?;
-                self.run_profiled_generated(py, observation, rng, grids.as_deref())
+                self.run_profiled_generated(py, observation, rng, grids.as_deref(), mask_vec.as_deref())
             }
         }
     }
@@ -2589,7 +2646,7 @@ impl ModelRunner {
     ) -> PyResult<Bound<'py, PyArray2<f32>>> {
         let (observation, _) =
             self.rgb_observation("infer_rgb_seeded", rgb_u8, layout, token_ids, None)?;
-        self.run_generated(py, observation, RngKey::new(seed, sequence, draw), None)
+        self.run_generated(py, observation, RngKey::new(seed, sequence, draw), None, None)
     }
 
     /// Reset the implicit device-side sampling stream used when `noise=None`.
@@ -2600,6 +2657,26 @@ impl ModelRunner {
             self.sampling_seed.set(seed);
         }
         self.sampling_draw.set(0);
+    }
+
+    /// Drop the state the runtime carries across inferences, so the next one
+    /// starts from the beginning. A streaming checkpoint keeps a buffer of
+    /// half-denoised action chunks alive between calls, which must not survive
+    /// an episode boundary; a runtime that carries nothing does nothing.
+    #[pyo3(signature = (seed=0, sequence=0, draw=0))]
+    fn reset_state(&self, seed: u64, sequence: u64, draw: u64) -> PyResult<()> {
+        self.model
+            .vla()
+            .map_err(runtime_err)?
+            .reset_state(RngKey::new(seed, sequence, draw))
+            .map_err(runtime_err)
+    }
+
+    /// `(slots, step)` for a streaming checkpoint, `None` otherwise: the run
+    /// that just finished was a cold start exactly when `step < slots`.
+    #[getter]
+    fn stream_state(&self) -> PyResult<Option<(usize, usize)>> {
+        Ok(self.model.vla().map_err(runtime_err)?.stream_state())
     }
 
     /// Device string, e.g. `"cuda:0"`.

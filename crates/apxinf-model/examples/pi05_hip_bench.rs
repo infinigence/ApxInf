@@ -25,7 +25,7 @@ mod fixtures;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use apxinf_core::{DType, Tensor};
+use apxinf_core::{DType, RngKey, Tensor};
 use apxinf_hip::native::{self, HipArena, HipDeviceBytes};
 use apxinf_model::hip_pi05::{load_runner, Config, HipPi05Model};
 use apxinf_model::vla::{
@@ -145,6 +145,13 @@ fn main() -> AnyResult<()> {
     // the core-clock state within a day), so each iteration runs the graph
     // replay and the eager forward back to back in the same window.
     let eager = runner.prepare_plan(&observation.inference_spec(), ExecutionPolicy::Eager)?;
+    // A streaming plan carries a buffer across inferences, so the extra run
+    // above leaves the graph plan one step ahead of the eager one, and the
+    // bit-identity check below would compare two different chunks. Put both
+    // back at a cold start so they advance in lockstep.
+    if config.streaming() {
+        prepared.reset_state(RngKey::new(0, 0, 0))?;
+    }
     let mut samples = Vec::with_capacity(iterations);
     let mut eager_samples = Vec::with_capacity(iterations);
     let mut actions = first.clone();
@@ -166,7 +173,14 @@ fn main() -> AnyResult<()> {
         graph_vs_eager_bit_identical &=
             same_f32_bits(&actions, &eager_actions);
     }
-    let repeat = metrics(&actions, &first)?;
+    // A streaming plan's first inference is a cold start that emits zeros by
+    // contract, so every later chunk scores cosine 0 against it. Say nothing
+    // rather than report a number that reads like a failure.
+    let repeat = if config.streaming() {
+        None
+    } else {
+        Some(metrics(&actions, &first)?)
+    };
 
     let (replays, nodes) = prepared.graph_usage();
     if nodes > 0 {
@@ -212,6 +226,8 @@ fn main() -> AnyResult<()> {
             "graph_nodes": nodes,
             "graph_replays": replays,
             "graph_vs_eager_bit_identical": graph_vs_eager_bit_identical,
+            "streaming": config.streaming(),
+            "buffer_rows": config.buffer_rows(),
             "views": config.num_views,
             "action_horizon": config.action_horizon,
             "token_count": token_count,
