@@ -187,6 +187,15 @@ cargo test --release --features cuda -p apxinf-model --lib \
   cosmos3_edge_reference_and_preparation_lifetime -- --ignored --nocapture --test-threads=1
 ```
 
+The CUDA execution-policy regression needs no checkpoint. It loads synthetic
+weights through `AutoModel`, checks `prepare` and first `infer`, and injects a
+capture failure to distinguish default `PreferGraph` fallback from a
+`RequireGraph` error. Run `cosmos3_edge_load_execution_policy_controls_preparation_and_inference`
+in the same Rust test target with `--ignored`. To check the Python binding with
+converted weights, set `APXINF_COSMOS3_ASSETS` and run
+`pytest python/apxinf/tests/test_cosmos3_edge_policy.py -k native_load_honors_execution_policy`
+against a CUDA-enabled extension.
+
 Fixtures contain canonical `rgb.u8`, packed `noise.f32` and independent
 `actions.f32`. Offline reference scripts, source/asset hashes, captures, rejected
 experiments and complete logs stay in Git-ignored `devlocal/`. Historical native
