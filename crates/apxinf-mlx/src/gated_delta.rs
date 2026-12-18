@@ -53,6 +53,16 @@ pub struct GatedDeltaRecurrence {
     layout: GatedDeltaLayout,
 }
 
+/// Gated delta-rule recurrence that also returns the state after every row.
+///
+/// Same arithmetic, grid and lane mapping as [`GatedDeltaRecurrence`] in the
+/// four-values layout; each row's state is written to `row_states[t]` so a
+/// partial speculative acceptance can select row `keep_rows - 1` in O(1)
+/// instead of re-running kept rows.
+pub struct GatedDeltaRowStates {
+    kernel: MetalKernel,
+}
+
 /// How a SIMD group splits the key reduction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GatedDeltaLayout {
@@ -63,6 +73,110 @@ pub enum GatedDeltaLayout {
     /// keys, reduced over eight lanes by `simd_shuffle_xor`, with the next
     /// step's operands loaded ahead. Requires `Dv` a multiple of 32.
     EightLanes,
+    /// Sixteen value rows per 128-thread threadgroup (8 lanes per row, each
+    /// lane holding strided `float4` channels `4*(seg + 8*i)` for `Dk == 128`)
+    /// with `float2` FMA accumulation and `simd_shuffle_xor(4, 2, 1)` reduction.
+    Pipelined16,
+}
+
+impl GatedDeltaRowStates {
+    pub fn new(stream: &Stream) -> Result<Self> {
+        Ok(Self {
+            kernel: MetalKernel::new(
+                stream,
+                "apxinf_gated_delta_row_states",
+                &["q", "k", "v", "g", "beta", "state", "length"],
+                &["y", "next_state", "row_states"],
+                include_str!("../native/gated_delta_row_states.metal"),
+                "",
+            )?,
+        })
+    }
+
+    /// Returns `(y, final_state, row_states)` where `row_states` is FP32 `[L, Hv, Dv, Dk]`.
+    pub fn call(
+        &self,
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        g: &Array,
+        beta: &Array,
+        state: &Array,
+    ) -> Result<(Array, Array, Array)> {
+        let [1, length, hk, dk] = *q.shape() else {
+            return Err(Error::Contract("gated delta q must be [1, L, Hk, Dk]"));
+        };
+        let [1, vl, hv, dv] = *v.shape() else {
+            return Err(Error::Contract("gated delta v must be [1, L, Hv, Dv]"));
+        };
+        if length == 0
+            || k.shape() != q.shape()
+            || vl != length
+            || g.shape() != [1, length, hv]
+            || beta.shape() != g.shape()
+            || state.shape() != [1, hv, dv, dk]
+            || [q, k, v, beta].iter().any(|a| a.dtype() != MlxDType::BF16)
+            || [g, state].iter().any(|a| a.dtype() != MlxDType::F32)
+            || dk == 0
+            || dk % 32 != 0
+            || dv == 0
+            || dv % 16 != 0
+            || hk == 0
+            || hv % hk != 0
+            || [length, dk, dv, hk, hv]
+                .iter()
+                .any(|&n| i32::try_from(n).is_err())
+        {
+            return Err(Error::Contract(
+                "gated delta row states require BF16 q/k/v/beta, FP32 g/state, one batch, \
+                 Dk a multiple of 32, Dv a multiple of 16 and Hv a multiple of Hk",
+            ));
+        }
+        check_index_extents(length, hk, hv, dk, dv)?;
+        [length, hv, dv, dk]
+            .into_iter()
+            .try_fold(1usize, |acc, d| acc.checked_mul(d))
+            .and_then(|n| n.checked_sub(1))
+            .filter(|&last| last <= u32::MAX as usize)
+            .ok_or(Error::Contract("gated delta row_states index exceeds u32"))?;
+
+        let steps = Array::from_i32(q.stream(), &[], &[length as i32])?;
+        let grid = [32, dv / 4, hv];
+        let threadgroup = [32, 4, 1];
+        let row_states_shape = [length, hv, dv, dk];
+        // SAFETY: grid, threadgroup, and u32 extents match the guarded shapes.
+        let mut out = unsafe {
+            self.kernel.call(
+                &[
+                    q.clone(),
+                    k.clone(),
+                    v.clone(),
+                    g.clone(),
+                    beta.clone(),
+                    state.clone(),
+                    steps,
+                ],
+                &[
+                    (v.shape(), MlxDType::BF16),
+                    (state.shape(), MlxDType::F32),
+                    (&row_states_shape, MlxDType::F32),
+                ],
+                grid,
+                threadgroup,
+                &[
+                    ("InT", TemplateArg::DType(MlxDType::BF16)),
+                    ("Dk", TemplateArg::Int(dk as i32)),
+                    ("Dv", TemplateArg::Int(dv as i32)),
+                    ("Hk", TemplateArg::Int(hk as i32)),
+                    ("Hv", TemplateArg::Int(hv as i32)),
+                ],
+            )?
+        };
+        let row_states = out.pop().unwrap();
+        let next_state = out.pop().unwrap();
+        let y = out.pop().unwrap();
+        Ok((y, next_state, row_states))
+    }
 }
 
 impl GatedDeltaRecurrence {
@@ -79,6 +193,10 @@ impl GatedDeltaRecurrence {
             GatedDeltaLayout::EightLanes => (
                 "apxinf_gated_delta_eight_lanes",
                 include_str!("../native/gated_delta_eight_lanes.metal"),
+            ),
+            GatedDeltaLayout::Pipelined16 => (
+                "apxinf_gated_delta_pipelined_16",
+                include_str!("../native/gated_delta_pipelined_16.metal"),
             ),
         };
         Ok(Self {
@@ -119,6 +237,7 @@ impl GatedDeltaRecurrence {
             || [g, state].iter().any(|a| a.dtype() != MlxDType::F32)
             || dk == 0
             || dk % 32 != 0
+            || (self.layout == GatedDeltaLayout::Pipelined16 && dk != 128)
             || dv == 0
             || dv % self.value_rows_per_threadgroup() != 0
             || hk == 0
@@ -129,24 +248,18 @@ impl GatedDeltaRecurrence {
         {
             return Err(Error::Contract(
                 "gated delta requires BF16 q/k/v/beta, FP32 g/state, one batch, \
-                 Dk a multiple of 32, Dv a multiple of 16 (32 for eight lanes) \
+                 Dk a multiple of 32 (128 for pipelined), Dv a multiple of 16 (32 for eight lanes) \
                  and Hv a multiple of Hk",
             ));
         }
         check_index_extents(length, hk, hv, dk, dv)?;
         let steps = Array::from_i32(q.stream(), &[], &[length as i32])?;
         let rows = self.value_rows_per_group();
-        // SAFETY: grid z enumerates the Hv value heads, y the Dv / rows value
-        // groups and x the 32 lanes. Four values: each lane holds Dk / 32 state
-        // columns and lane 0 writes the group's four y values. Eight lanes:
-        // lane `l` holds Dk / 8 columns of rows `2 (l / 8)` and `2 (l / 8) + 1`,
-        // reads keys and queries as BF16 pairs from an even offset (Dk / 8 is
-        // even), and lanes with `l % 8 == 0` write their two y values; the
-        // lookahead reads step `min(t + 1, L - 1)`. Every q/k/v/g/beta read is
-        // at `(t * H + head) * D + i` with t < L, head < H and i < D from the
-        // guarded shapes, and `hv / (Hv / Hk)` is a valid key head because Hv
-        // is a multiple of Hk. Each state element is written by one lane.
-        // `length` is a scalar equal to L.
+        let (grid, threadgroup) = match self.layout {
+            GatedDeltaLayout::Pipelined16 => ([128 * (dv / 16), hv, 1], [128, 1, 1]),
+            _ => ([32, dv / rows, hv], [32, 4, 1]),
+        };
+        // SAFETY: grid and threadgroup bounds match the guarded shapes.
         let mut out = unsafe {
             self.kernel.call(
                 &[
@@ -159,8 +272,8 @@ impl GatedDeltaRecurrence {
                     steps,
                 ],
                 &[(v.shape(), MlxDType::BF16), (state.shape(), MlxDType::F32)],
-                [32, dv / rows, hv],
-                [32, 4, 1],
+                grid,
+                threadgroup,
                 &[
                     ("InT", TemplateArg::DType(MlxDType::BF16)),
                     ("Dk", TemplateArg::Int(dk as i32)),
@@ -178,6 +291,7 @@ impl GatedDeltaRecurrence {
         match self.layout {
             GatedDeltaLayout::FourValues => 4,
             GatedDeltaLayout::EightLanes => 8,
+            GatedDeltaLayout::Pipelined16 => 4,
         }
     }
 
