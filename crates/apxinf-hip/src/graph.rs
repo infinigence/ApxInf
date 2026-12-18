@@ -62,6 +62,16 @@ thread_local! {
     static CAPTURING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Whether the calling thread is between `hipStreamBeginCapture` and
+/// `hipStreamEndCapture`. Host-side uploads (synchronous `hipMemcpyAsync` +
+/// stream sync) are illegal inside a capture; callers that only need to
+/// refresh a device-resident table whose contents the replay re-derives can
+/// skip the upload while capturing — the captured kernels read the values the
+/// eager pre-capture forward already wrote.
+pub(crate) fn is_capturing() -> bool {
+    CAPTURING.with(std::cell::Cell::get)
+}
+
 /// Take the capture lock for a device allocation, or refuse.
 ///
 /// `hipMalloc` fails device-wide while a capture is open (900). When another
