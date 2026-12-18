@@ -1,6 +1,6 @@
 //! A LeRobot/OpenPI π0.5 SafeTensors checkpoint, read into host tensors.
 //!
-//! Owned by `hip_pi05` (the CUDA implementation has its own reader in
+//! Owned by `dcu_pi05` (the CUDA implementation has its own reader in
 //! `pi05/weights/host.rs`). Checkpoints store Hugging Face `[out, in]`
 //! projections; every matrix is transposed here to the row-major `[in, out]`
 //! the GEMMs consume, and Gemma's learned RMSNorm offsets become `1 + w`.
@@ -17,7 +17,7 @@ use std::path::Path;
 use apxinf_core::{DType, Error, Result, Tensor};
 use half::bf16;
 
-use super::config::{Config, GemmaConfig};
+use crate::dcu_pi05::config::{Config, GemmaConfig};
 
 const ROOT: &str = "paligemma_with_expert";
 
@@ -469,9 +469,13 @@ fn transpose(tensor: &Tensor) -> Result<Tensor> {
     let (rows, cols) = (dims[0], dims[1]);
     fn flip<T: Copy + Default>(src: &[T], rows: usize, cols: usize) -> Vec<T> {
         let mut dst = vec![T::default(); src.len()];
-        for r in 0..rows {
+        // Write adjacent values together. Striding by a full projection width
+        // on every store thrashes the cache for the 2048 x 16384 MLP weights.
+        for top in (0..rows).step_by(8) {
             for c in 0..cols {
-                dst[c * rows + r] = src[r * cols + c];
+                for r in top..rows.min(top + 8) {
+                    dst[c * rows + r] = src[r * cols + c];
+                }
             }
         }
         dst
@@ -482,7 +486,7 @@ fn transpose(tensor: &Tensor) -> Result<Tensor> {
         DType::F16 => Tensor::from_f16(shape, &flip(tensor.as_f16()?, rows, cols)),
         DType::BF16 => Tensor::from_bf16(shape, &flip(tensor.as_bf16()?, rows, cols)),
         dtype => Err(Error::Other(format!(
-            "π0.5 on HIP reads F32/F16/BF16 checkpoints, got {dtype}"
+            "π0.5 on DCU reads F32/F16/BF16 checkpoints, got {dtype}"
         ))),
     }
 }
@@ -579,6 +583,13 @@ mod tests {
         assert_eq!(flipped.dtype(), DType::BF16);
         assert_eq!(flipped.shape().dims(), &[3, 2]);
         assert_eq!(flipped.to_f32_vec().unwrap(), vec![1., 4., 2., 5., 3., 6.]);
+
+        // A full block and a tail.
+        let values: Vec<_> = (0..33).map(|i| i as f32).collect();
+        let t = Tensor::from_f32(vec![11, 3], &values).unwrap();
+        let flipped = transpose(&t).unwrap();
+        assert_eq!(flipped.as_f32().unwrap()[19], 25.);
+        assert_eq!(transpose(&flipped).unwrap().as_f32().unwrap(), values);
     }
 
     #[test]

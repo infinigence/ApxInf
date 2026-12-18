@@ -285,6 +285,16 @@ graph.replay()?;
 
 `graph_safe=true` means only that the prepared enqueue can be captured. Allocation, algorithm selection, and long-lived state initialization must complete in `prepare()`.
 
+Activation measurement (`ExecutionSession::prepare_right_sized`) runs one
+prepare traversal on a virtual arena before the real one. Every operator must
+allocate its outputs exactly as it would on the real arena and then return
+before any native call when `workspace::is_measurement()` is true; prepared
+operators return a placeholder and create no native execution. Declare new
+native entry points that submit device work or create pointer-bound
+executions in a `device_work_abi!` block; it panics if reached during
+measurement. Keep size queries, destructors and runtime metadata in plain
+`extern "C"` blocks. Add the operator to a measured model test.
+
 ## 8. Unified Acceptance
 
 | Acceptance Item | Reuse | Extension | New Candidate/Provider | New Semantic |

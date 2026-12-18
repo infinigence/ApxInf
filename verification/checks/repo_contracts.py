@@ -27,12 +27,10 @@ SHARED_MODEL_DIRS = frozenset({"profiling", "vla"})
 ALLOWED_MODEL_UNSAFE_FILES = frozenset(
     {
         "accelerator.rs",
-        "gr00t/assets.rs",
-        "hip_gr00t/assets.rs",
+        "dcu_pi05/model_runner/prepare.rs",
         "hip_gr00t/model_runner/prepare.rs",
+        "hip_pi05/model_runner/prepare.rs",
         "metal_clef/ane.rs",
-        "pi05/weights/fp8_static_calibration.rs",
-        "pi0fast/fp8_calibration.rs",
     }
 )
 

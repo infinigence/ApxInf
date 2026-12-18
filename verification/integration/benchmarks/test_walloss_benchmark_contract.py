@@ -60,17 +60,25 @@ def checkpoint(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize('variant,precision', [('bf16', 'bf16'), ('fp8_dynamic', 'fp8')])
 @pytest.mark.parametrize('layer', ['l1', 'l2', 'l1,l2'])
-def test_documented_benchmark_real_policy_dispatch(checkpoint, monkeypatch, variant, precision, layer):
+@pytest.mark.parametrize('recipe_directory', [False, True])
+def test_documented_benchmark_real_policy_dispatch(checkpoint, monkeypatch, variant, precision, layer, recipe_directory):
     path, calls = checkpoint
     output = path / 'report.json'
+    selected = path / ('recipes' if recipe_directory else 'tactics.json')
+    tune_args = ['--autotune', str(selected)] if recipe_directory else ['--autotune', '--tactics', str(selected)]
     monkeypatch.setattr(sys, 'argv', ['bench_pi05.py', '--model-dir', str(path),
                         '--model-variant', variant, '--layer', layer, '--warmup', '0',
-                        '--samples', '1', '--out', str(output), '--autotune',
-                        '--tactics', str(path / 'tactics.json')])
+                        '--samples', '1', '--out', str(output), *tune_args])
     load_script('bench_pi05').main()
-    assert calls[0] == ('load', variant, True, str(path / 'tactics.json'))
+    assert calls[0] == ('load', variant, True, str(selected))
     assert sum(call[0] == 'infer' for call in calls) == len(layer.split(','))
     assert json.loads(output.read_text())['layers'] == layer.split(',')
+
+
+def test_pi05_autotune_directory_rejects_conflicting_override(monkeypatch):
+    monkeypatch.setattr(sys, 'argv', ['bench_pi05.py', '--autotune', 'recipes', '--tactics', 'other'])
+    with pytest.raises(SystemExit):
+        load_script('bench_pi05').parse_args()
 
 
 def test_variant_rejects_legacy_precision(checkpoint):
