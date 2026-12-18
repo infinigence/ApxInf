@@ -380,6 +380,28 @@ __global__ void rms_norm(const T* input, const T* weight, T* output, int rows,
   }
 }
 
+// Non-affine RMS with a separate BF16 round after each modulation operation.
+static __global__ void rms_modulate_768_bf16(const __nv_bfloat16* input,
+    const __nv_bfloat16* scale, const __nv_bfloat16* shift, __nv_bfloat16* output,
+    float eps) {
+  constexpr int cols = 768;
+  __shared__ float scratch[32];
+  const int base = blockIdx.x * cols;
+  float square_sum = 0.0f;
+  for (int col = threadIdx.x; col < cols; col += blockDim.x) {
+    const float value = to_float(input[base + col]);
+    square_sum += value * value;
+  }
+  const float inverse_rms =
+      rsqrtf(block_sum_parallel_unsafe(square_sum, scratch) / cols + eps);
+  for (int col = threadIdx.x; col < cols; col += blockDim.x) {
+    const int i = base + col;
+    const auto unit = __float2bfloat16_rn(to_float(input[i]) * inverse_rms);
+    const auto scaled = __float2bfloat16_rn(__fmul_rn(to_float(unit), to_float(scale[i])));
+    output[i] = __float2bfloat16_rn(__fadd_rn(to_float(scaled), to_float(shift[i])));
+  }
+}
+
 // Eight independent rows per CTA. Keep the four 32-element partial sums
 // and their combination in the same order as the 256-thread RMS kernel.
 // Eight BF16 values per lane; preserve the scalar 128-column reduction tree.
@@ -421,6 +443,56 @@ template<int V> __global__ void rms_norm_128_packed(const __nv_bfloat16* input,c
  for(int q=0;q<4;++q){PlainRmsPack<V> out;
   #pragma unroll
   for(int j=0;j<V;++j)out.x[j]=__float2bfloat16(y[q][j]);
+  *reinterpret_cast<PlainRmsPack<V>*>(output+row*128+q*32+lane*V)=out;
+ }
+}
+
+template<int V> __global__ void staged_rms_rope_128(const __nv_bfloat16* input,const __nv_bfloat16* weight,__nv_bfloat16* output,int rows,float eps,
+    const __nv_bfloat16* cos,const __nv_bfloat16* sin){
+ constexpr int W=32/V;
+ const int64_t row=int64_t(blockIdx.x)*(256/W)+threadIdx.x/W;
+ const int lane=threadIdx.x%W;
+ const unsigned mask=__ballot_sync(0xffffffff,row<rows);
+ if(row>=rows)return;
+ float x[4][V],p[4][V],y[4][V];
+ #pragma unroll
+ for(int q=0;q<4;++q){
+  auto a=*reinterpret_cast<const PlainRmsPack<V>*>(input+row*128+q*32+lane*V);
+  #pragma unroll
+  for(int j=0;j<V;++j){x[q][j]=__bfloat162float(a.x[j]);p[q][j]=x[q][j]*x[q][j];}
+  #pragma unroll
+  for(int off=W/2;off>0;off/=2){
+   #pragma unroll
+   for(int j=0;j<V;++j)p[q][j]+=__shfl_down_sync(mask,p[q][j],off,W);
+  }
+  #pragma unroll
+  for(int off=V/2;off>0;off/=2){
+   #pragma unroll
+   for(int j=0;j<V-off;++j)p[q][j]+=p[q][j+off];
+  }
+ }
+ float sum=__fadd_rn(__fadd_rn(p[0][0],p[2][0]),__fadd_rn(p[1][0],p[3][0]));
+ sum=__shfl_sync(mask,sum,0,W);
+ const float inv=rsqrtf(sum/128+eps);
+ #pragma unroll
+ for(int q=0;q<4;++q){
+  auto w=*reinterpret_cast<const PlainRmsPack<V>*>(weight+q*32+lane*V);
+  #pragma unroll
+  for(int j=0;j<V;++j){
+   const float unit=__bfloat162float(__float2bfloat16_rn(x[q][j]*inv));
+   y[q][j]=__bfloat162float(__float2bfloat16_rn(unit*__bfloat162float(w.x[j])));
+  }
+ }
+ #pragma unroll
+ for(int q=0;q<4;++q){PlainRmsPack<V> out;
+   const auto c=*reinterpret_cast<const PlainRmsPack<V>*>(cos+row*128+q*32+lane*V);
+  const auto s=*reinterpret_cast<const PlainRmsPack<V>*>(sin+row*128+q*32+lane*V);
+ #pragma unroll
+  for(int j=0;j<V;++j){
+   const auto a=__float2bfloat16_rn(y[q][j]*__bfloat162float(c.x[j]));
+   const auto b=__float2bfloat16_rn(y[q^2][j]*__bfloat162float(s.x[j]));
+   out.x[j]=__float2bfloat16_rn(__fadd_rn(__bfloat162float(a),__bfloat162float(b)));
+  }
   *reinterpret_cast<PlainRmsPack<V>*>(output+row*128+q*32+lane*V)=out;
  }
 }
@@ -975,6 +1047,50 @@ __global__ void bias_residual_layer_norm(const T* projection,
         (to_float(hidden[index]) - mean) * inverse_std *
             to_float(norm_weight[col]) +
         to_float(norm_bias[col]));
+  }
+}
+
+// Keep the rounded residual in registers through both LayerNorm reductions.
+__global__ void residual_layer_norm_1152_bf16(
+    const __nv_bfloat16* projection, const __nv_bfloat16* residual,
+    const __nv_bfloat16* weight, const __nv_bfloat16* bias,
+    __nv_bfloat16* hidden, __nv_bfloat16* normalized, float eps) {
+  constexpr int cols = 1152;
+  constexpr int threads = 256;
+  constexpr int entries = (cols + threads - 1) / threads;
+  __shared__ float scratch[32];
+  const int64_t base = static_cast<int64_t>(blockIdx.x) * cols;
+  float values[entries];
+  float sum = 0.0f;
+#pragma unroll
+  for (int i = 0; i < entries; ++i) {
+    const int col = threadIdx.x + threads * i;
+    if (col < cols) {
+      const auto rounded = from_float<__nv_bfloat16>(
+          to_float(projection[base + col]) + to_float(residual[base + col]));
+      hidden[base + col] = rounded;
+      values[i] = to_float(rounded);
+      sum += values[i];
+    }
+  }
+  const float mean = block_sum_parallel_unsafe(sum, scratch) / cols;
+  float variance = 0.0f;
+#pragma unroll
+  for (int i = 0; i < entries; ++i) {
+    if (threadIdx.x + threads * i < cols) {
+      const float centered = values[i] - mean;
+      variance += centered * centered;
+    }
+  }
+  __syncthreads();
+  const float inverse_std = rsqrtf(block_sum_parallel_unsafe(variance, scratch) / cols + eps);
+#pragma unroll
+  for (int i = 0; i < entries; ++i) {
+    const int col = threadIdx.x + threads * i;
+    if (col < cols) {
+      normalized[base + col] = from_float<__nv_bfloat16>(
+          (values[i] - mean) * inverse_std * to_float(weight[col]) + to_float(bias[col]));
+    }
   }
 }
 

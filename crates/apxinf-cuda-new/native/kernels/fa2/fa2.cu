@@ -11,6 +11,13 @@
 
 #include "flash_attn/flash.h"
 #include "flash_attn/namespace_config.h"
+#include "short_kv_bf16.cuh"
+#include "short_self_rms_rope_bf16.cuh"
+#include "cross_rms_bf16.cuh"
+#if defined(APXINF_SEGMENTED_ATTENTION_SM110)
+#include "packed_bf16_attention72.cuh"
+#include "grouped_prefill_bf16.cuh"
+#endif
 
 namespace FLASH_NAMESPACE {
 
@@ -78,7 +85,227 @@ void fill_params(FLASH_NAMESPACE::Flash_fwd_params& params, bool is_bf16,
   params.num_splits = 1;
 }
 
+bool aligned(const void* p) { return p && (reinterpret_cast<std::uintptr_t>(p) & 15) == 0; }
+
 }  // namespace
+
+namespace apxinf::cuda_new::cutlass_ops::detail {
+
+using ShortSelfTraits = ::Flash_fwd_kernel_traits<96, 16, 16, 1, false, false, cutlass::bfloat16_t>;
+
+__global__ void self_rope96(__grid_constant__ const FLASH_NAMESPACE::Flash_fwd_params params,
+                            const void* cos, const void* sin, float eps) {
+    FLASH_NAMESPACE::short_self_rms_rope_body<ShortSelfTraits, false, false, false,
+        false, false, true, false, false>(params, 0, blockIdx.z, 0, cos, sin, eps);
+}
+
+}  // namespace apxinf::cuda_new::cutlass_ops::detail
+
+extern "C" cudaError_t apxinf_fa2_bf16_short_self_rms_rope(
+    const void* q, const void* k, const void* v, const void* cos, const void* sin,
+    void* output, void* lse, float scale, float eps, cudaStream_t stream) {
+    if (!stream || !aligned(q) || !aligned(k) || !aligned(v) || !aligned(cos) ||
+        !aligned(sin) || !aligned(output) || !aligned(lse)) {
+        return cudaErrorInvalidValue;
+    }
+    namespace detail = apxinf::cuda_new::cutlass_ops::detail;
+    using detail::ShortSelfTraits;
+    static_assert(ShortSelfTraits::kSmemSize == 9216 && ShortSelfTraits::kNThreads == 32);
+    FLASH_NAMESPACE::Flash_fwd_params p{};
+    fill_params(p, true, q, k, v, output, lse, 1, 10, 10, 8, 8, 96, scale);
+    detail::self_rope96<<<dim3(1, 1, 8), 320, ShortSelfTraits::kSmemSize, stream>>>(p, cos, sin, eps);
+    return cudaGetLastError();
+}
+
+namespace apxinf::cuda_new::cutlass_ops::detail {
+
+using CrossRmsTraits = ::Flash_fwd_kernel_traits<96, 16, 64, 1, false, false, cutlass::bfloat16_t>;
+constexpr int kCrossRmsSharedBytes = CrossRmsTraits::kSmemSize + 2 * 64 * 96 * 2 + 2 * 16 * 64 * sizeof(float);
+static_assert(CrossRmsTraits::kNThreads == 32 && kCrossRmsSharedBytes == 60416);
+
+__global__ void cross_rms96(__grid_constant__ const FLASH_NAMESPACE::Flash_fwd_params params,
+                            float eps, const void* unit) {
+    FLASH_NAMESPACE::cross_rms_body<CrossRmsTraits, false, false, false,
+        false, false, true, false, false>(params, 0, blockIdx.z, 0, eps, unit);
+}
+
+}  // namespace apxinf::cuda_new::cutlass_ops::detail
+
+extern "C" cudaError_t apxinf_fa2_prepare_cross_rms(int device, int* supported) {
+    namespace detail = apxinf::cuda_new::cutlass_ops::detail;
+    *supported = 0;
+    int limit = 0;
+    auto status = cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+    if (status != cudaSuccess || limit < detail::kCrossRmsSharedBytes) return status;
+    status = cudaFuncSetAttribute(detail::cross_rms96, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                  detail::kCrossRmsSharedBytes);
+    if (status == cudaSuccess) *supported = 1;
+    return status;
+}
+
+extern "C" cudaError_t apxinf_fa2_cross_rms(
+    const void* q, const void* k, const void* v, const void* unit, void* output,
+    void* lse, int key_rows, float scale, float eps, cudaStream_t stream) {
+    if ((key_rows != 495 && key_rows != 487 && key_rows != 485) || !stream ||
+        !aligned(q) || !aligned(k) || !aligned(v) || !aligned(unit) || !aligned(output) || !aligned(lse)) {
+        return cudaErrorInvalidValue;
+    }
+    namespace detail = apxinf::cuda_new::cutlass_ops::detail;
+    FLASH_NAMESPACE::Flash_fwd_params params{};
+    fill_params(params, true, q, k, v, output, lse, 1, 10, key_rows, 8, 8, 96, scale);
+    detail::cross_rms96<<<dim3(1, 1, 8), 384, detail::kCrossRmsSharedBytes, stream>>>(params, eps, unit);
+    return cudaGetLastError();
+}
+
+#if defined(APXINF_SEGMENTED_ATTENTION_SM110)
+namespace apxinf::cuda_new::cutlass_ops::detail {
+using PackedAttention72Traits = ::Flash_fwd_kernel_traits<96, 128, 64, 4, false, false, cutlass::bfloat16_t>;
+using PackedAttention72Mma = cute::TiledMMA<cute::MMA_Atom<cute::SM80_16x8x16_F32BF16BF16F32_TN>,
+    cute::Layout<cute::Shape<cute::_4, cute::_1, cute::_1>>, cute::Tile<cute::_64, cute::_16, cute::_16>>;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+static_assert(std::is_same_v<PackedAttention72Mma, PackedAttention72Traits::TiledMma>);
+#endif
+static_assert(PackedAttention72Traits::kSmemSize == 49152 && PackedAttention72Traits::kNThreads == 128);
+
+__global__ void packed_attention72(__grid_constant__ const FLASH_NAMESPACE::Flash_fwd_params params) {
+    FLASH_NAMESPACE::packed_bf16_attention72_body<PackedAttention72Traits, false, false, false,
+        false, false, false, false, false>(params, blockIdx.y, blockIdx.z, blockIdx.x);
+}
+}  // namespace apxinf::cuda_new::cutlass_ops::detail
+
+extern "C" cudaError_t apxinf_fa2_prepare_packed_bf16_attention72(int device, int* supported) {
+    namespace detail = apxinf::cuda_new::cutlass_ops::detail;
+    *supported = 0;
+    int limit = 0;
+    auto status = cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+    constexpr int kSharedBytes = detail::PackedAttention72Traits::kSmemSize;
+    if (status != cudaSuccess || limit < kSharedBytes) return status;
+    status = cudaFuncSetAttribute(detail::packed_attention72, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                  kSharedBytes);
+    if (status == cudaSuccess) *supported = 1;
+    return status;
+}
+
+extern "C" cudaError_t apxinf_fa2_packed_bf16_attention72(
+    const void* packed, void* output, void* lse, float scale, cudaStream_t stream) {
+    if (!stream || !aligned(packed) || !aligned(output) || !aligned(lse)) return cudaErrorInvalidValue;
+    namespace detail = apxinf::cuda_new::cutlass_ops::detail;
+    constexpr int kTokens = 729, kHeads = 16, kHeadDim = 72;
+    constexpr int kPlaneBytes = kHeads * kHeadDim * sizeof(cutlass::bfloat16_t);
+    const auto* q = static_cast<const char*>(packed);
+    FLASH_NAMESPACE::Flash_fwd_params params{};
+    fill_params(params, true, q, q + kPlaneBytes, q + 2 * kPlaneBytes, output, lse,
+                2, kTokens, kTokens, kHeads, kHeads, kHeadDim, scale);
+    params.q_row_stride *= 3;
+    params.k_row_stride *= 3;
+    params.v_row_stride *= 3;
+    params.q_batch_stride *= 3;
+    params.k_batch_stride *= 3;
+    params.v_batch_stride *= 3;
+    using Traits = detail::PackedAttention72Traits;
+    detail::packed_attention72<<<dim3((kTokens + 127) / 128, 2, kHeads), Traits::kNThreads,
+                                 Traits::kSmemSize, stream>>>(params);
+    return cudaGetLastError();
+}
+
+namespace apxinf::cuda_new::cutlass_ops::detail {
+using GroupedPrefillTraits = ::Flash_fwd_kernel_traits<128, 64, 64, 4, false, false, cutlass::bfloat16_t>;
+struct GroupedPrefillParams { FLASH_NAMESPACE::Flash_fwd_params segments[4]; };
+static_assert(sizeof(GroupedPrefillParams) <= 4096 && GroupedPrefillTraits::kSmemSize == 49152);
+
+constexpr int kPackedKvRows = 400;
+constexpr int kKvRowVectors = 8 * 128 * sizeof(cutlass::bfloat16_t) / sizeof(uint4);
+
+__global__ void gather_grouped_prefill_kv(
+    const uint4* k, const uint4* v, uint4* packed_k, uint4* packed_v) {
+    const int row = blockIdx.x;
+    // The first image's keys skip the middle causal segment at rows 202..205.
+    const int source_row = row + (row >= 202 ? 3 : 0);
+    const int source = source_row * kKvRowVectors + threadIdx.x;
+    const int target = row * kKvRowVectors + threadIdx.x;
+    packed_k[target] = k[source];
+    packed_v[target] = v[source];
+}
+
+__global__ void grouped_prefill_bf16(__grid_constant__ const GroupedPrefillParams params) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const unsigned tile = blockIdx.x;
+    const int head = blockIdx.z;
+    if (tile == 0 || tile >= 9) {
+        FLASH_NAMESPACE::prefill_grouped_rowblock<GroupedPrefillTraits, false, true, false,
+            false, false, true, false, false>(params.segments[tile == 0 ? 0 : 3], head, tile == 0 ? 0 : tile - 9);
+    } else {
+        const auto& segment = params.segments[tile < 5 ? 1 : 2];
+        const unsigned row_tile = (tile - 1) % 4;
+        if (row_tile == 3) {
+            // The last six rows fold four query heads sharing one KV head into one CTA.
+            if (head % 4 == 0) {
+                FLASH_NAMESPACE::prefill_grouped_rowblock<GroupedPrefillTraits, false, false, false,
+                    false, false, true, false, false, true>(segment, head, row_tile);
+            }
+        } else {
+            FLASH_NAMESPACE::prefill_grouped_rowblock<GroupedPrefillTraits, false, false, false,
+                false, false, true, false, false>(segment, head, row_tile);
+        }
+    }
+#endif
+}
+}  // namespace apxinf::cuda_new::cutlass_ops::detail
+
+extern "C" cudaError_t apxinf_fa2_prepare_grouped_prefill(int device, int* supported) {
+    using namespace apxinf::cuda_new::cutlass_ops::detail;
+    if (!supported) return cudaErrorInvalidValue;
+    *supported = 0;
+    int shared = 0;
+    auto status = cudaDeviceGetAttribute(&shared, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+    if (status != cudaSuccess || shared < GroupedPrefillTraits::kSmemSize) return status;
+    status = cudaFuncSetAttribute(grouped_prefill_bf16, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                  GroupedPrefillTraits::kSmemSize);
+    *supported = status == cudaSuccess;
+    return status;
+}
+
+extern "C" cudaError_t apxinf_fa2_gather_grouped_prefill_kv(
+    const void* k, const void* v, void* packed_k, void* packed_v, cudaStream_t stream) {
+    using namespace apxinf::cuda_new::cutlass_ops::detail;
+    if (!stream || !aligned(k) || !aligned(v) || !aligned(packed_k) || !aligned(packed_v)) {
+        return cudaErrorInvalidValue;
+    }
+    gather_grouped_prefill_kv<<<kPackedKvRows, kKvRowVectors, 0, stream>>>(
+        static_cast<const uint4*>(k), static_cast<const uint4*>(v),
+        static_cast<uint4*>(packed_k), static_cast<uint4*>(packed_v));
+    return cudaGetLastError();
+}
+
+extern "C" cudaError_t apxinf_fa2_grouped_prefill(
+    const void* q, const void* k, const void* v, const void* packed_k, const void* packed_v,
+    void* out, void* lse, int tokens, float scale, cudaStream_t stream) {
+    using namespace apxinf::cuda_new::cutlass_ops::detail;
+    if (!stream || !aligned(q) || !aligned(k) || !aligned(v) || !aligned(packed_k) ||
+        !aligned(packed_v) || !aligned(out) || !aligned(lse) ||
+        (tokens != 487 && tokens != 489 && tokens != 497)) return cudaErrorInvalidValue;
+
+    constexpr int kRowBytes = 32 * 128 * sizeof(cutlass::bfloat16_t);
+    const int starts[] = {0, 4, 205, 403};
+    const int queries[] = {4, 198, 198, tokens - 403};
+    const int keys[] = {4, 400, 403, tokens};
+    GroupedPrefillParams params{};
+    auto* lse_row = static_cast<float*>(lse);
+    for (int i = 0; i < 4; ++i) {
+        auto& segment = params.segments[i];
+        fill_params(segment, true, static_cast<const char*>(q) + starts[i] * kRowBytes,
+                    i == 1 ? packed_k : k, i == 1 ? packed_v : v,
+                    static_cast<char*>(out) + starts[i] * kRowBytes, lse_row,
+                    1, queries[i], keys[i], 32, 8, 128, scale);
+        segment.is_causal = i == 0 || i == 3;
+        if (segment.is_causal) segment.window_size_right = 0;
+        lse_row += queries[i] * 32;
+    }
+    grouped_prefill_bf16<<<dim3(11, 1, 32), GroupedPrefillTraits::kNThreads,
+                           GroupedPrefillTraits::kSmemSize, stream>>>(params);
+    return cudaGetLastError();
+}
+#endif
 
 namespace apxinf::cuda_new::cutlass_ops {
 
@@ -235,6 +462,21 @@ int fa2_splitkv(
     return static_cast<int>(cudaErrorInvalidValue);
   }
   return static_cast<int>(cudaSuccess);
+}
+
+int fa2_bf16_short_kv(const void* q, const void* k, const void* v,
+                       void* output, void* softmax_lse, int batch,
+                       float softmax_scale, cudaStream_t stream) {
+  // Grid Y is limited to 65535. Head and row strides are multiples of two
+  // BF16 values; the provider registry checks the base binding alignment.
+  if (batch <= 0 || batch > 65535) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  FLASH_NAMESPACE::Flash_fwd_params params;
+  fill_params(params, true, q, k, v, output, softmax_lse, batch, 1, 4,
+              16, 16, 72, softmax_scale);
+  detail::short_kv_bf16<<<dim3(1, batch, 4), 128, 0, stream>>>(params);
+  return static_cast<int>(cudaGetLastError());
 }
 
 int fa2_bf16(

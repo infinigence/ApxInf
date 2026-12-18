@@ -106,7 +106,8 @@ size_t common_requirement(const Spec& spec, bool native_fp8) {
 void prepare_cublaslt_impl(Execution& state, bool native_fp8,
                            bool direct_fp8_gelu, bool split_geglu = false,
                            bool native_fp4 = false,
-                           bool native_f16_bias = false) {
+                           bool native_f16_bias = false,
+                           bool wide_bf16_bias = false) {
   auto resources = std::make_unique<CublasLtState>();
   const auto& spec = state.spec;
   resources->native_fp4 = native_fp4;
@@ -293,11 +294,13 @@ void prepare_cublaslt_impl(Execution& state, bool native_fp8,
     // not the larger allocation the shape would allow, is what selects the
     // matching split-K recipe for an FP16 bias linear.
     const size_t torch_workspace_preference = static_cast<size_t>(1024) * 1024;
-    const size_t workspace_limit =
-        resources->native_f16_bias &&
-                available_workspace > torch_workspace_preference
-            ? torch_workspace_preference
-            : available_workspace;
+    size_t workspace_limit = available_workspace;
+    if (wide_bf16_bias) {
+      workspace_limit = 0;
+    } else if (resources->native_f16_bias &&
+               workspace_limit > torch_workspace_preference) {
+      workspace_limit = torch_workspace_preference;
+    }
     cublasStatus_t status = cublasLtMatmulPreferenceSetAttribute(
         preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
         &workspace_limit, sizeof(workspace_limit));
@@ -305,7 +308,7 @@ void prepare_cublaslt_impl(Execution& state, bool native_fp8,
       cublasLtMatmulPreferenceDestroy(preference);
       check_cublas(status);
     }
-    if (resources->native_f16_bias) {
+    if (resources->native_f16_bias || wide_bf16_bias) {
       // The heuristic sees no operand pointers, so advertise the fixed
       // 256-byte contract the recipe is defined on instead of deriving it
       // from an address. A/B are reversed for the column-major vendor view of
@@ -341,6 +344,20 @@ void prepare_cublaslt_impl(Execution& state, bool native_fp8,
     resources->algorithm = candidates[heuristic_rank].algo;
     resources->has_algorithm = true;
     resources->workspace_bytes = candidates[heuristic_rank].workspaceSize;
+    if (wide_bf16_bias) {
+      int split_k = 0;
+      int reduction = 0;
+      check_cublas(cublasLtMatmulAlgoConfigGetAttribute(
+          &resources->algorithm, CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
+          &split_k, sizeof(split_k), nullptr));
+      check_cublas(cublasLtMatmulAlgoConfigGetAttribute(
+          &resources->algorithm, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
+          &reduction, sizeof(reduction), nullptr));
+      if (resources->workspace_bytes != 0 || split_k > 1 || reduction != 0) {
+        throw Failure(APXINF_STATUS_UNSUPPORTED,
+                      "cuBLASLt wide BF16 bias requires a zero-workspace, unsplit algorithm");
+      }
+    }
   }
 
   if (custom_option) {
@@ -455,6 +472,10 @@ void prepare_cublaslt_f16_bias(Execution& state) {
   // Fused epilogue needs no projection buffer: the matmul writes the caller's
   // F16 output directly.
   prepare_cublaslt_impl(state, false, false, false, false, true);
+}
+
+void prepare_cublaslt_wide_bf16_bias(Execution& state) {
+  prepare_cublaslt_impl(state, false, false, false, false, false, true);
 }
 
 void prepare_cublaslt_native_fp8(Execution& state) {

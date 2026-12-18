@@ -46,6 +46,69 @@ std::string default_cache_directory(const cudaDeviceProp& properties) {
 }
 }
 
+// The unversioned CUDA 12 entry points do not accept typed edge data.
+extern "C" cudaError_t apxinf_capture_completion_node(cudaStream_t stream,
+    unsigned long long* capture_id, cudaGraphNode_t* node) {
+  *node = nullptr;
+#if CUDART_VERSION >= 13000
+  cudaStreamCaptureStatus status;
+  const cudaGraphNode_t* dependencies = nullptr;
+  const cudaGraphEdgeData* edges = nullptr;
+  size_t count = 0;
+  const auto rc = cudaStreamGetCaptureInfo(stream, &status, capture_id, nullptr,
+                                           &dependencies, &edges, &count);
+  if (rc != cudaSuccess) return rc;
+  if (status == cudaStreamCaptureStatusActive && count == 1) {
+    *node = dependencies[0];
+  }
+#else
+  (void)stream;
+  (void)capture_id;
+#endif
+  return cudaSuccess;
+}
+
+extern "C" cudaError_t apxinf_graph_join_projection_norms(cudaGraph_t graph,
+    const cudaGraphNode_t* nodes) {
+#if CUDART_VERSION >= 13000
+  const auto q = nodes[0], k = nodes[1], v = nodes[2];
+  const auto q_norm = nodes[3], k_norm = nodes[4];
+  cudaGraphNode_t consumer = nullptr;
+  auto only_edge = [](cudaGraphNode_t node, bool dependent, cudaGraphNode_t* peer) {
+    auto get = dependent ? cudaGraphNodeGetDependentNodes : cudaGraphNodeGetDependencies;
+    size_t count = 0;
+    auto rc = get(node, nullptr, nullptr, &count);
+    if (rc != cudaSuccess) return rc;
+    if (count != 1) return cudaErrorInvalidValue;
+    cudaGraphEdgeData edge{};
+    rc = get(node, peer, &edge, &count);
+    if (rc != cudaSuccess) return rc;
+    if (count != 1 || edge.type || edge.from_port || edge.to_port) return cudaErrorInvalidValue;
+    return cudaSuccess;
+  };
+  cudaGraphNode_t predecessor = nullptr;
+  auto rc = only_edge(q_norm, false, &predecessor);
+  if (rc != cudaSuccess) return rc;
+  if (predecessor != v) return cudaErrorInvalidValue;
+  rc = only_edge(k_norm, false, &predecessor);
+  if (rc != cudaSuccess) return rc;
+  if (predecessor != q_norm) return cudaErrorInvalidValue;
+  rc = only_edge(k_norm, true, &consumer);
+  if (rc != cudaSuccess) return rc;
+  const cudaGraphNode_t removed_from[]{v, q_norm};
+  const cudaGraphNode_t removed_to[]{q_norm, k_norm};
+  rc = cudaGraphRemoveDependencies(graph, removed_from, removed_to, nullptr, 2);
+  if (rc != cudaSuccess) return rc;
+  const cudaGraphNode_t added_from[]{q, k, v, q_norm};
+  const cudaGraphNode_t added_to[]{q_norm, k_norm, consumer, consumer};
+  return cudaGraphAddDependencies(graph, added_from, added_to, nullptr, 4);
+#else
+  (void)graph;
+  (void)nodes;
+  return cudaErrorNotSupported;
+#endif
+}
+
 namespace apxinf::framework {
 
 void set_last_error(const std::string& message) { last_error = message; }

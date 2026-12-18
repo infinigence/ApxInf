@@ -36,6 +36,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Callable, List, Mapping, Optional, Sequence, Tuple
 
@@ -286,6 +287,7 @@ class _Tokenizer:
         self._tokenizer = apxinf_py.HfTokenizer.from_file(str(path))
         config_path = model_dir / "tokenizer_config.json"
         config = json.loads(config_path.read_text()) if config_path.is_file() else {}
+        self._image_prefix = None
         resolved = {}
         for role in ("bos_token", "eos_token", "pad_token"):
             token = config.get(role)
@@ -295,8 +297,28 @@ class _Tokenizer:
         if self.bos_id is None:
             raise ValueError("MolmoAct2 tokenizer config names no BOS/EOS token")
 
+        # The published LIBERO tokenizer has a raw, non-stripping added token
+        # at the start of the user message and no postprocessor across that cut.
+        # Other exports may tokenize the split differently and use the full prompt.
+        try:
+            if (
+                sha256(path.read_bytes()).hexdigest() == "d5395aefc9b1b7f0385d8c86a2f1775e5af81bdfbf9f2d97827ea37921d9f862"
+                and sha256(config_path.read_bytes()).hexdigest() == "0ffb85ef66d5b354f53a341ff01edc5137c324981bf37928b86bcdee2b265415"
+            ):
+                images = expand_image_tokens(f"Image 1{_IMAGE_PROMPT}Image 2{_IMAGE_PROMPT}", 14)
+                self._image_prefix = (images, tuple(self.encode(images)))
+        except OSError:
+            pass  # Prefix certification is optional when the files cannot be re-read.
+
     def encode(self, text: str) -> List[int]:
         return list(self._tokenizer.encode_with_special_tokens(text, True))
+
+    def encode_prompt(self, text: str) -> List[int]:
+        if self._image_prefix is not None:
+            images, image_ids = self._image_prefix
+            if text.startswith(images + "<|im_start|>user\nThe task is to "):
+                return [*image_ids, *self.encode(text[len(images):])]
+        return self.encode(text)
 
 
 @register_policy("molmoact2")
@@ -337,6 +359,7 @@ class MolmoAct2Policy:
         self.state_key = state_key
         self.prompt_key = prompt_key
         self.image_transform = image_transform
+        self._resize_pair = None
         if image_layout not in (None, "hwc", "chw"):
             raise ValueError("MolmoAct2 image_layout must be 'hwc', 'chw', or None (auto)")
         self.image_layout = image_layout
@@ -396,8 +419,9 @@ class MolmoAct2Policy:
         if model_variant not in (None, "bf16"):
             raise ValueError("MolmoAct2 supports only the bf16 model_variant")
         model_dir = Path(model_dir)
+        resize_pair = None
         if image_transform is None:
-            _resize_backend()  # fail before any weight is loaded when the host resize is unavailable
+            torch, torchvision = _resize_backend()
         config = json.loads((model_dir / "config.json").read_text())
         check_checkpoint_config(config)
         stats = json.loads((model_dir / "norm_stats.json").read_text())
@@ -416,6 +440,10 @@ class MolmoAct2Policy:
                 import apxinf_py
             except ImportError as error:
                 raise ImportError("MolmoAct2Policy requires the native apxinf-py package") from error
+            # Native SIMD rounding is validated on this AArch64 Torch build.
+            if (image_transform is None and torch.__version__ == "2.10.0+cu130"
+                    and torchvision.__version__ == "0.25.0+cu130"):
+                resize_pair = getattr(apxinf_py, "_resize_libero_camera_pair", None)
             model_runner = apxinf_py.ModelRunner.load(
                 "molmoact2",
                 model_dir,
@@ -429,7 +457,7 @@ class MolmoAct2Policy:
         if tokenizer is None:
             tokenizer = _Tokenizer(model_dir)
         keys = tuple(image_keys) if image_keys is not None else tuple(tag.get("camera_keys") or ())
-        return cls(
+        policy = cls(
             model_runner,
             tokenizer=tokenizer,
             state_normalizer=state_normalizer,
@@ -445,6 +473,8 @@ class MolmoAct2Policy:
             image_layout=image_layout,
             metadata=metadata,
         )
+        policy._resize_pair = resize_pair
+        return policy
 
     # ------------------------------------------------------------------ inference
 
@@ -552,8 +582,10 @@ class MolmoAct2Policy:
         return expand_image_tokens(text, self.tokens_per_side)
 
     def _token_ids(self, prompt, raw_state: np.ndarray) -> np.ndarray:
-        ids = insert_bos(self.tokenizer.encode(self.prompt_text(prompt, raw_state)), int(self.tokenizer.bos_id))
-        return np.asarray(ids, dtype=np.uint32)
+        text = self.prompt_text(prompt, raw_state)
+        tokenizer = self.tokenizer
+        ids = tokenizer.encode_prompt(text) if type(tokenizer) is _Tokenizer else tokenizer.encode(text)
+        return np.asarray(insert_bos(ids, int(tokenizer.bos_id)), dtype=np.uint32)
 
     def _rgb(self, observation: Mapping[str, Any]) -> np.ndarray:
         frames = []
@@ -576,7 +608,7 @@ class MolmoAct2Policy:
             if layout == "chw":
                 image = np.ascontiguousarray(image.transpose(1, 2, 0))
             if self.image_transform is None:
-                frame = resize_bilinear_u8(image, self.image_size)
+                frame = image
             else:
                 # a caller-supplied resize replaces the default (the default is already the official one)
                 frame = np.asarray(self.image_transform(image))
@@ -586,6 +618,11 @@ class MolmoAct2Policy:
                         f"got {frame.dtype} {frame.shape}"
                     )
             frames.append(frame)
+        if self.image_transform is None:
+            if (self._resize_pair is not None and self.image_size == 378 and len(frames) == 2
+                    and all(frame.shape == (256, 256, 3) for frame in frames)):
+                return self._resize_pair(*(np.ascontiguousarray(frame) for frame in frames))
+            frames = [resize_bilinear_u8(frame, self.image_size) for frame in frames]
         return np.ascontiguousarray(np.stack(frames))
 
     def _noise(self, noise: Optional[np.ndarray]) -> Optional[np.ndarray]:

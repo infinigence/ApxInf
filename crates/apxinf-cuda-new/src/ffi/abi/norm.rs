@@ -125,3 +125,32 @@ mod fixed_launchers {
     }
 }
 pub(crate) use fixed_launchers::*;
+
+use crate::ffi::raw::cuda_runtime as raw;
+
+#[cfg(apxinf_segmented_attention_sm110)]
+device_work_abi! {
+    pub(crate) fn apxinf_indexed_context_rms(
+        key: *const c_void,
+        value: *const c_void,
+        rows: *const c_void,
+        key_out: *mut c_void,
+        value_out: *mut c_void,
+        tokens: i32,
+        count: i32,
+        eps: f32,
+        head_eps: f32,
+        stream: raw::cudaStream_t,
+    ) -> raw::cudaError_t;
+}
+
+device_work_abi! {
+    pub(crate) fn apxinf_norm_rms_modulate_10x768_bf16(
+        input: *const c_void,
+        scale: *const c_void,
+        shift: *const c_void,
+        output: *mut c_void,
+        eps: f32,
+        stream: raw::cudaStream_t,
+    ) -> raw::cudaError_t;
+}

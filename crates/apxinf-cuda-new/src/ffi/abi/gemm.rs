@@ -219,3 +219,120 @@ device_work_abi! {
         expected_output_len: u64,
     ) -> i32;
 }
+
+#[cfg(apxinf_segmented_attention_sm110)]
+pub(crate) mod specialized {
+    use crate::ffi::raw::cuda_runtime as raw;
+    use std::ffi::c_void;
+
+
+    device_work_abi! {
+        pub(crate) fn apxinf_packed_qkv_sm110(
+            input: *const c_void,
+            weight: *const c_void,
+            bias: *const c_void,
+            q: *mut c_void,
+            k: *mut c_void,
+            v: *mut c_void,
+            stream: raw::cudaStream_t,
+        ) -> raw::cudaError_t;
+        pub(crate) fn apxinf_fa2_bf16_short_self_rms_rope(
+            q: *const c_void,
+            k: *const c_void,
+            v: *const c_void,
+            cos: *const c_void,
+            sin: *const c_void,
+            output: *mut c_void,
+            lse: *mut c_void,
+            scale: f32,
+            eps: f32,
+            stream: raw::cudaStream_t,
+        ) -> raw::cudaError_t;
+        pub(crate) fn apxinf_gated_rms_modulated_sm110(
+            branch: *const c_void,
+            residual: *const c_void,
+            gate_style: *const c_void,
+            scale: *const c_void,
+            shift: *const c_void,
+            hidden: *mut c_void,
+            modulated: *mut c_void,
+            eps: f32,
+            stream: raw::cudaStream_t,
+        ) -> raw::cudaError_t;
+        pub(crate) fn apxinf_packed_swiglu_fill_sm110(
+            lut: *mut c_void,
+            stream: raw::cudaStream_t,
+        ) -> raw::cudaError_t;
+        pub(crate) fn apxinf_packed_swiglu_m10_k768_n3072_sm110(
+            input: *const c_void,
+            gate_up: *const c_void,
+            down: *const c_void,
+            lut: *const c_void,
+            gate_bias: *const c_void,
+            up_bias: *const c_void,
+            down_bias: *const c_void,
+            product: *mut c_void,
+            partial: *mut c_void,
+            residual: *const c_void,
+            gate_style: *const c_void,
+            scale: *const c_void,
+            shift: *const c_void,
+            hidden: *mut c_void,
+            modulated: *mut c_void,
+            eps: f32,
+            stream: raw::cudaStream_t,
+        ) -> raw::cudaError_t;
+        pub(crate) fn apxinf_planar_swiglu_prepare_lut(table: *mut u16, stream: raw::cudaStream_t) -> i32;
+        pub(crate) fn apxinf_planar_swiglu_residual_rms(
+            a: *const c_void,
+            b: *const c_void,
+            weight: *const c_void,
+            residual: *mut c_void,
+            normalized: *mut c_void,
+            rows: i32,
+            eps: f32,
+            stream: raw::cudaStream_t,
+        ) -> i32;
+        pub(crate) fn apxinf_planar_swiglu_pair(
+            input: *const c_void,
+            weight: *const c_void,
+            planar: *mut c_void,
+            rows: i32,
+            stream: raw::cudaStream_t,
+            table: *const u16,
+        ) -> i32;
+        pub(crate) fn apxinf_planar_swiglu_down_prepare(
+            rows: i32,
+            planar: *const c_void,
+            weight: *const c_void,
+            output: *mut c_void,
+            stream: raw::cudaStream_t,
+            plan: *mut *mut c_void,
+        ) -> i32;
+        pub(crate) fn apxinf_planar_swiglu_down_enqueue(plan: *mut c_void, stream: raw::cudaStream_t) -> i32;
+        pub(crate) fn apxinf_planar_swiglu_unpack(
+            pair: *const u16,
+            down: *const u16,
+            gate: *mut u16,
+            up: *mut u16,
+            dense_down: *mut u16,
+            stream: raw::cudaStream_t,
+        ) -> raw::cudaError_t;
+        pub(crate) fn apxinf_rounded_bias_gelu_prepare_table(table: *mut u16, stream: raw::cudaStream_t) -> i32;
+        pub(crate) fn apxinf_rounded_bias_gelu_prepare(
+            input: *const c_void,
+            weight: *const c_void,
+            bias: *const c_void,
+            output: *mut c_void,
+            table: *const u16,
+            stream: raw::cudaStream_t,
+            plan: *mut *mut c_void,
+        ) -> i32;
+        pub(crate) fn apxinf_rounded_bias_gelu_enqueue(plan: *mut c_void, stream: raw::cudaStream_t) -> i32;
+    }
+
+    unsafe extern "C" {
+        pub(crate) fn apxinf_planar_swiglu_down_destroy(plan: *mut c_void);
+        pub(crate) fn apxinf_rounded_bias_gelu_destroy(plan: *mut c_void);
+    }
+}

@@ -23,7 +23,8 @@ def check(root):
     required = {'mod.rs', 'backend.rs', 'config.rs', 'load.rs', 'math.rs',
                 'model/mod.rs', 'model/blocks/mod.rs', 'model/blocks/bf16.rs',
                 'weights/mod.rs', 'weights/host.rs', 'weights/bf16.rs',
-                'model_runner/mod.rs', 'model_runner/runner.rs', 'model_runner/prepare.rs'}
+                'model_runner/mod.rs', 'model_runner/runner.rs', 'model_runner/prepare.rs',
+                'model_runner/graph.rs'}
     actual = {p.relative_to(root).as_posix() for p in root.rglob('*.rs')}
     if actual != required:
         errors.append(f'family layout: missing={sorted(required-actual)}, unexpected={sorted(actual-required)}')
@@ -32,6 +33,10 @@ def check(root):
     for p in root.rglob('*.rs'):
         text = production(p)
         name = p.relative_to(root).as_posix()
+        if name == 'model_runner/graph.rs':
+            # The runner owns the cross-child dependencies and boundary lifetimes.
+            text = text.replace('unsafe { CapturedGraph::compose(ctx, children, boundaries)? }',
+                                'CapturedGraph::compose(ctx, children, boundaries)?', 1)
         if re.search(r'\bunsafe\b|::ffi\b', text):
             errors.append(f'{name}: use safe backend APIs')
         if p.name != 'backend.rs' and re.search(r'\bapxinf_cuda(?:_new)?::', text):

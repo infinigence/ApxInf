@@ -218,3 +218,50 @@ mod fixed_launchers {
     }
 }
 pub(crate) use fixed_launchers::*;
+
+use crate::ffi::raw::cuda_runtime as raw;
+
+#[cfg(apxinf_segmented_attention_sm110)]
+device_work_abi! {
+    pub(crate) fn apxinf_fa2_prepare_grouped_prefill(device: i32, supported: *mut i32) -> raw::cudaError_t;
+    pub(crate) fn apxinf_fa2_gather_grouped_prefill_kv(
+        k: *const c_void,
+        v: *const c_void,
+        packed_k: *mut c_void,
+        packed_v: *mut c_void,
+        stream: raw::cudaStream_t,
+    ) -> raw::cudaError_t;
+    pub(crate) fn apxinf_fa2_grouped_prefill(
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        packed_k: *const c_void,
+        packed_v: *const c_void,
+        out: *mut c_void,
+        lse: *mut c_void,
+        tokens: i32,
+        scale: f32,
+        stream: raw::cudaStream_t,
+    ) -> raw::cudaError_t;
+    pub(crate) fn apxinf_fa2_prepare_packed_bf16_attention72(device: i32, supported: *mut i32) -> raw::cudaError_t;
+    pub(crate) fn apxinf_fa2_packed_bf16_attention72(
+        packed: *const c_void,
+        output: *mut c_void,
+        lse: *mut c_void,
+        scale: f32,
+        stream: raw::cudaStream_t,
+    ) -> raw::cudaError_t;
+    pub(crate) fn apxinf_fa2_prepare_cross_rms(device: i32, supported: *mut i32) -> raw::cudaError_t;
+    pub(crate) fn apxinf_fa2_cross_rms(
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        unit: *const c_void,
+        output: *mut c_void,
+        lse: *mut c_void,
+        key_rows: i32,
+        scale: f32,
+        eps: f32,
+        stream: raw::cudaStream_t,
+    ) -> raw::cudaError_t;
+}

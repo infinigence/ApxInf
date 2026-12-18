@@ -121,6 +121,7 @@ void destroy_cublas_f16(Execution& execution) noexcept;
 size_t fa2_resource_requirements(const Spec& spec, int configuration);
 void prepare_fa2(Execution& execution);
 cudaError_t launch_fa2(Execution& execution);
+cudaError_t launch_fa2_short_kv(Execution& execution);
 void destroy_fa2(Execution& execution) noexcept;
 size_t fa2_splitkv_resource_requirements(const Spec& spec,
                                          int configuration);

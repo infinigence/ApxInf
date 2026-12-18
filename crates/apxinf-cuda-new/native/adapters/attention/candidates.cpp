@@ -183,6 +183,17 @@ bool supports_fa2(const Spec& spec) {
            splitkv_shape_supported(spec) && stable_split_count(spec) > 1);
 }
 
+bool supports_fa2_short_kv(const Spec& spec) {
+  return spec.semantic == APXINF_ATTENTION_SEMANTIC_DENSE &&
+         spec.qkv_layout == APXINF_ATTENTION_QKV_LAYOUT_SEPARATE &&
+         spec.dtype == APXINF_DTYPE_BF16 && spec.output_dtype == spec.dtype &&
+         spec.mask == APXINF_ATTENTION_MASK_NONE &&
+         spec.batch > 0 && spec.batch <= 65535 && spec.query_tokens == 1 &&
+         spec.key_tokens == 4 && spec.query_heads == 16 && spec.kv_heads == 16 &&
+         spec.head_dim == 72 && spec.scale_is_default != 0 &&
+         spec.numerics == APXINF_ATTENTION_NUMERICS_FLEXIBLE;
+}
+
 bool supports_fa2_segmented(const Spec& spec) {
   return spec.semantic == APXINF_ATTENTION_SEMANTIC_SEGMENTED &&
          spec.qkv_layout == APXINF_ATTENTION_QKV_LAYOUT_SEPARATE &&
@@ -370,6 +381,10 @@ const ImplementationRegistry& registry(uint32_t semantic) {
        supports_fa2_splitkv, fa2_alignment,
        fa2_splitkv_resource_requirements, splitkv_configurations,
        prepare_fa2_splitkv, launch_fa2_splitkv, destroy_fa2_splitkv},
+      {kProviderFa2, 6, 1, "flash-attention-2-short-kv",
+       apxinf::gemm::kDeviceFeatureFixedSm110, true, true, false,
+       supports_fa2_short_kv, fa2_alignment, fa2_resource_requirements,
+       one_configuration, prepare_fa2, launch_fa2_short_kv, destroy_fa2},
       {kProviderFa2, 1, 1, "flash-attention-2",
        apxinf::gemm::kDeviceFeatureFa2, true, true, false, supports_fa2,
        fa2_alignment, fa2_resource_requirements, one_configuration,

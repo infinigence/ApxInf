@@ -52,6 +52,13 @@ class Scratch {
     if (bytes) add(slot, *slot, bytes);
   }
 
+  // Include a provider-owned default in runner storage when an execution is rebound.
+  // The provider keeps ownership of the default allocation in both cases.
+  template <class T>
+  void rebind_borrowed(T** slot, size_t bytes) {
+    if (bytes) add(slot, nullptr, bytes);
+  }
+
   size_t bytes() const noexcept { return bytes_; }
 
   // Rebinds each slice into the runner's `buffer` and frees any private

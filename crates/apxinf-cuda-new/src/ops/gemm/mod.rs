@@ -11,7 +11,15 @@ mod gemm_swiglu;
 mod gemv;
 pub(crate) mod nvfp4_scales;
 mod observer;
+#[cfg(any(apxinf_segmented_attention_sm110, test))]
+mod packed_bf16_layout;
+pub mod packed_qkv;
+pub mod packed_swiglu;
+mod planar_swiglu;
+mod rounded_bias_gelu;
+pub use rounded_bias_gelu::RoundedBiasGelu;
 mod weight;
+pub use planar_swiglu::{PlanarSwiGlu, PlanarSwiGluWeights};
 pub use weight::{OutputMajorSlot, RepackedWeight};
 
 pub use contracts::{

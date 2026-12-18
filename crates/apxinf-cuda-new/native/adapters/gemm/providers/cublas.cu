@@ -72,6 +72,7 @@ struct CublasState {
   vendor::CommonResources common;
   std::shared_ptr<SharedHandle> shared;
   cublasHandle_t handle = nullptr;  // borrowed from `shared`
+  void* workspace = nullptr;       // shared default or the current session's slice
   void* dequant_a = nullptr;
   void* dequant_b = nullptr;
 
@@ -173,16 +174,18 @@ void prepare_cublas(Execution& state) {
     state.scratch.allocate(&resources->dequant_b, b_bytes);
   }
   const bool legacy_math = uses_legacy_cublas_numerics(state.spec);
-  // Keep the library workspace with the handle: a peer may be destroyed while
-  // this handle still has its last workspace binding. Only the projection,
-  // unpack and dequantization buffers above participate in the session pool.
-  // Trials use a private handle and workspace, never serving state.
+  // The handle owns default scratch for calls without an execution session.
+  // Trials use a private handle and workspace.
   resources->shared = state.candidate_trial
       ? create_handle(legacy_math)
       : acquire_shared_handle(state.device,
                               static_cast<cudaStream_t>(state.bindings.stream),
                               legacy_math);
   resources->handle = resources->shared->handle;
+  resources->workspace = resources->shared->workspace;
+  // A graph can overlap children captured on the same stream. Use a per-session
+  // slice for serving executions so their captured GEMMs cannot share this scratch.
+  state.scratch.rebind_borrowed(&resources->workspace, kCublasWorkspaceBytes);
   // Charge the same per-execution budget even when physical scratch is shared.
   state.resource_bytes =
       resources->common.resource_bytes + kCublasWorkspaceBytes +
@@ -263,13 +266,12 @@ cudaError_t launch_cublas(Execution& state) {
           ? data_type
           : input_cuda_dtype(compute_spec.a_dtype);
   check_cublas(cublasSetStream(resources.handle, stream));
-  // SetStream resets the binding. Bind handle-owned scratch, which remains
-  // alive even when the execution that last enqueued is destroyed.
-  check_cublas(cublasSetWorkspace(resources.handle, resources.shared->workspace,
+  // SetStream resets the binding. The execution retains its workspace during capture.
+  check_cublas(cublasSetWorkspace(resources.handle, resources.workspace,
                                   kCublasWorkspaceBytes));
   const bool output_major_weight =
       compute_spec.b_layout == APXINF_GEMM_LAYOUT_NK;
-  check_cublas(cublasGemmEx(
+  const auto gemm_status = cublasGemmEx(
       resources.handle,
       output_major_weight ? CUBLAS_OP_T : CUBLAS_OP_N,
       CUBLAS_OP_N, compute_spec.n, compute_spec.m, compute_spec.k,
@@ -283,7 +285,14 @@ cudaError_t launch_cublas(Execution& state) {
       output_major_weight &&
               compute_spec.quantization == APXINF_GEMM_QUANT_W8A8_ROW_CHANNEL
           ? CUBLAS_GEMM_DEFAULT_TENSOR_OP
-          : CUBLAS_GEMM_DEFAULT));
+          : CUBLAS_GEMM_DEFAULT);
+  // Keep the handle's default binding independent of the session's lifetime.
+  const auto reset_status = resources.workspace == resources.shared->workspace
+      ? CUBLAS_STATUS_SUCCESS
+      : cublasSetWorkspace(resources.handle, resources.shared->workspace,
+                           kCublasWorkspaceBytes);
+  check_cublas(gemm_status);
+  check_cublas(reset_status);
   auto postprocess_bindings = bindings;
   if (checkpoint_bias) postprocess_bindings.bias = nullptr;
   return vendor::launch_postprocess(compute_spec, resources.common,

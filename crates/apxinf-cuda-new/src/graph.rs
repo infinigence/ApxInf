@@ -8,14 +8,124 @@ use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::rc::Rc;
 use std::sync::Arc;
 
+/// One node at the capture frontier of a CUDA stream. The next launch can
+/// depend on this node's ordinary completion, independent of its launch hint.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct CaptureCompletion {
+    capture_id: std::ffi::c_ulonglong,
+    node: ffi::cudaGraphNode_t,
+}
+
+impl CaptureCompletion {
+    /// Returns a checkpoint only when the stream capture has a single frontier node.
+    pub fn current(ctx: &CudaContext) -> Result<Option<Self>> {
+        if !crate::workspace::is_capturing() {
+            return Ok(None);
+        }
+        let stream = ctx.stream();
+        crate::workspace::validate_capture_target(ctx.device_id(), stream.handle() as usize)?;
+        let mut capture_id = 0;
+        let mut node = std::ptr::null_mut();
+        stream.with_current_device(|| unsafe {
+            ffi::check_cuda(ffi::apxinf_capture_completion_node(
+                stream.handle(), &mut capture_id, &mut node,
+            ))
+        }).map_err(Error::Cuda)?;
+        Ok((!node.is_null()).then_some(Self { capture_id, node }))
+    }
+
+    /// Record a projected Q/K normalization site for unsafe graph composition.
+    /// Capturing or replaying this child on its own keeps the stream order.
+    pub fn record_projection_norm_join(
+        ctx: &CudaContext, projections: [Self; 3], norms: [Self; 2],
+    ) -> Result<()> {
+        let nodes = [projections[0], projections[1], projections[2], norms[0], norms[1]];
+        if Self::current(ctx)? != Some(norms[1]) || nodes.iter().enumerate().any(|(i, node)| {
+            node.capture_id != norms[1].capture_id || nodes[..i].contains(node)
+        }) {
+            return Ok(());
+        }
+        PROJECTION_NORM_JOINS.with(|joins| joins.borrow_mut().push(nodes.map(|node| node.node)));
+        Ok(())
+    }
+}
+
+type ProjectionNormJoin = [ffi::cudaGraphNode_t; 5];
+thread_local! {
+    static PROJECTION_NORM_JOINS: std::cell::RefCell<Vec<ProjectionNormJoin>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_projection_norm_joins() -> Vec<ProjectionNormJoin> {
+    PROJECTION_NORM_JOINS.with(|joins| std::mem::take(&mut *joins.borrow_mut()))
+}
+
 pub struct CapturedGraph {
     exec: ffi::cudaGraphExec_t,
     graph: ffi::cudaGraph_t,
     stream: Arc<crate::CudaStream>,
     _resources: Vec<Rc<dyn Any>>,
+    projection_norm_joins: Vec<ProjectionNormJoin>,
 }
 
 impl CapturedGraph {
+    /// Instantiate a parent from child graphs in dependency order. Dependencies are
+    /// indices of earlier children. The parent retains each child's captured resources.
+    ///
+    /// # Safety
+    /// `children` must order all accesses to storage shared by their CUDA operations.
+    /// Resources that the children do not own must remain live until replay completes.
+    /// At each recorded projection/normalization join, the norm nodes must read
+    /// only their own projection and immutable inputs, write distinct live
+    /// outputs, and use no scratch shared with one another or the projections.
+    /// The caller must drain pending work before composing or dropping the parent.
+    pub unsafe fn compose(
+        ctx: &CudaContext,
+        children: Vec<(Self, Vec<usize>)>,
+        boundaries: Rc<dyn Any>,
+    ) -> Result<Self> {
+        let stream = ctx.shared_stream();
+        if children.is_empty() || crate::workspace::is_capturing() {
+            return Err(Error::Other("parent graph requires children outside capture".into()));
+        }
+        for (index, (child, dependencies)) in children.iter().enumerate() {
+            if !Arc::ptr_eq(&stream, &child.stream) || dependencies.iter().any(|&dep| dep >= index) {
+                return Err(Error::Other("invalid child graph stream or dependency".into()));
+            }
+        }
+
+        let (graph, exec) = stream.with_current_device(|| unsafe {
+            let mut graph = std::ptr::null_mut();
+            ffi::check_cuda(ffi::cudaGraphCreate(&mut graph, 0))?;
+            let result = (|| {
+                let mut nodes = Vec::with_capacity(children.len());
+                for (child, dependencies) in &children {
+                    let dependencies: Vec<_> = dependencies.iter().map(|&i| nodes[i]).collect();
+                    let mut node = std::ptr::null_mut();
+                    for join in &child.projection_norm_joins {
+                        ffi::check_cuda(ffi::apxinf_graph_join_projection_norms(
+                            child.graph, join.as_ptr(),
+                        ))?;
+                    }
+                    ffi::check_cuda(ffi::cudaGraphAddChildGraphNode(
+                        &mut node, graph, dependencies.as_ptr(), dependencies.len(), child.graph,
+                    ))?;
+                    nodes.push(node);
+                }
+                instantiate(graph)
+            })();
+            if result.is_err() {
+                let _ = ffi::cudaGraphDestroy(graph);
+            }
+            result.map(|exec| (graph, exec))
+        }).map_err(Error::Cuda)?;
+        let children: Vec<_> = children.into_iter().map(|(child, _)| child).collect();
+        Ok(Self {
+            exec, graph, stream, _resources: vec![Rc::new(children), boundaries],
+            projection_norm_joins: Vec::new(),
+        })
+    }
+
     pub fn replay(&self) -> Result<()> {
         self.stream
             .with_current_device(|| unsafe {
@@ -59,32 +169,30 @@ pub(crate) fn end(ctx: &CudaContext) -> std::result::Result<CapturedGraph, Strin
     let end_status = device_status
         .and_then(|_| unsafe { ffi::check_cuda(ffi::cudaStreamEndCapture(stream, &mut graph)) });
     let retained = crate::workspace::end_capture_retention();
+    let projection_norm_joins = take_projection_norm_joins();
     if end_status.is_err() {
         clear_capture_error();
     }
     end_status?;
-    let mut exec: ffi::cudaGraphExec_t = std::ptr::null_mut();
-    let status = unsafe {
-        ffi::cudaGraphInstantiate(
-            &mut exec,
-            graph,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if let Err(error) = ffi::check_cuda(status) {
-        unsafe {
-            let _ = ffi::cudaGraphDestroy(graph);
+    match instantiate(graph) {
+        Ok(exec) => Ok(CapturedGraph {
+            exec, graph, stream: ctx.shared_stream(), _resources: retained, projection_norm_joins,
+        }),
+        Err(error) => {
+            unsafe { let _ = ffi::cudaGraphDestroy(graph); }
+            Err(error)
         }
-        return Err(error);
     }
-    Ok(CapturedGraph {
-        exec,
-        graph,
-        stream: ctx.shared_stream(),
-        _resources: retained,
-    })
+}
+
+fn instantiate(graph: ffi::cudaGraph_t) -> std::result::Result<ffi::cudaGraphExec_t, String> {
+    let mut exec = std::ptr::null_mut();
+    unsafe {
+        ffi::check_cuda(ffi::cudaGraphInstantiate(
+            &mut exec, graph, std::ptr::null_mut(), std::ptr::null_mut(), 0,
+        ))?;
+    }
+    Ok(exec)
 }
 
 /// Discard a failed or unwinding capture without instantiating its graph.
@@ -98,6 +206,7 @@ pub(crate) fn abort(ctx: &CudaContext) {
         }
     }
     let _ = crate::workspace::end_capture_retention();
+    let _ = take_projection_norm_joins();
     clear_capture_error();
 }
 

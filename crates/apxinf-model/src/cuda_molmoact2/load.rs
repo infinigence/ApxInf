@@ -50,7 +50,7 @@ pub(crate) fn load_with_cuda_new(path: &Path, device: Device, options: &LoadOpti
     config.check_libero_stats_file(&dir.join("norm_stats.json"))?;
     let recipe = cuda_recipe_options(options)?;
     let ctx = Rc::new(CudaContext::new_with_autotune(device, options.autotune).map_err(Error::Cuda)?);
-    let weights = Rc::new(Bf16Weights::load(dir, &config, device)?);
+    let weights = Rc::new(Bf16Weights::load(dir, &config, &ctx)?);
     let gemm = GemmPolicy { online_tune: recipe.online_tune, cache_dir: recipe.cache_dir.clone(), ..Default::default() };
     let attention = AttentionPolicy { online_tune: recipe.online_tune, cache_dir: recipe.cache_dir, ..Default::default() };
     // `infer` builds and caches a prepared plan: with a captured graph by default (`PreferGraph`, like PI0.5), or a

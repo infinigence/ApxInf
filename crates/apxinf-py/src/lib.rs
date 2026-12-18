@@ -2695,8 +2695,13 @@ impl ModelRunner {
     }
 }
 
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+mod rgb_resize;
+
 #[pymodule]
 fn apxinf_py(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    module.add_function(wrap_pyfunction!(rgb_resize::_resize_libero_camera_pair, module)?)?;
     #[cfg(feature = "cuda")]
     module.add(
         "QWEN_DRIVE_FIXED_SCENE_TOKENS",

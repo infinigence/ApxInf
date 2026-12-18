@@ -401,6 +401,14 @@ std::unique_ptr<Execution> fallback(
     }
   }
 
+  if (spec.semantic == APXINF_GEMM_SEMANTIC_GEMM_BIAS &&
+      spec.m == 1458 && spec.n == 3456 && spec.k == 1152) {
+    if (auto execution = prepare_first_supported(
+            false, kProviderCublasLt, "cublasLt-wide-bf16-bias-zero-workspace")) {
+      return execution;
+    }
+  }
+
   const bool prefer_cutlass =
       spec.quantization == APXINF_GEMM_QUANT_FP8_ROW_CHANNEL ||
       spec.quantization == APXINF_GEMM_QUANT_NVFP4_BLOCK;

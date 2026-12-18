@@ -18,22 +18,25 @@
 //!   expresses exactly that (`((float(v) * float(1/255)) * 2) - 1` in FP32, one BF16 rounding); the
 //!   plain `RgbToPatches` (true FP32 division) differs from it only at byte value 127.
 use crate::cuda_molmoact2::backend::ops::{
+    attention::{GroupedBf16Prefill, ShortCrossAttention}, norm::{indexed_context_rms, supports_indexed_context},
     concat_rows, elementwise_activation, elementwise_add, elementwise_mul, embedding_gather, gemm, gemm_bias,
-    AttentionNumerics, ElementwiseActivation, GemmArgs, GemmBiasArgs, GemmPolicy, WeightVersion,
+    gemm::PlanarSwiGlu,
+    norm::{fused_add_norm, Affine, BiasOrder, FusedAddNormArgs, NormKind, NormNumerics},
+    pointwise::silu_mul, AttentionNumerics, ElementwiseActivation, GemmArgs, GemmBiasArgs, GemmPolicy, WeightVersion,
 };
 use crate::cuda_molmoact2::backend::{
     attention, gather, norm, AttentionArgs, AttentionMask, AttentionPolicy,
-    CudaBuffer, CudaContext, GatherArgs, GatherPatchGeometry, GatherSemantic, NormArgs,
+    CaptureCompletion, CudaBuffer, CudaContext, GatherArgs, GatherPatchGeometry, GatherSemantic, NormArgs,
 };
 use crate::cuda_molmoact2::config::MolmoAct2Config;
+use crate::cuda_molmoact2::model::VlmState;
 use crate::cuda_molmoact2::math::{
     half_swap_ids, plan_prefill_segments, rope_operands_per_head, rope_table, two_view_layout, AttentionSegment,
     PoolingMaps, SegmentKind, TokenLayout, NUM_VIEWS,
 };
-use crate::cuda_molmoact2::weights::{upload, Bf16Weights, LayerNorm, Linear};
+use crate::cuda_molmoact2::weights::{upload, Bf16Weights, DenseVlmMlp, LayerNorm, Linear, VitQkv, VlmMlp};
 use apxinf_core::{DType, Error, Result, Shape, Tensor};
-use std::ops::Range;
-use std::rc::Rc;
+use std::{cell::RefCell, collections::BTreeSet, ops::Range, rc::Rc};
 
 /// Which attention stream a per-head Q/K operation works on.
 #[derive(Clone, Copy)]
@@ -61,6 +64,10 @@ pub(in crate::cuda_molmoact2) struct Prepared {
     pub layout: TokenLayout,
     pub maps: PoolingMaps,
     pub plan: Vec<AttentionSegment>,
+    planar_vlm_blocks: usize,
+    grouped_prefill: bool,
+    /// Canonical weights for the packed layers of an unsupported profile, held for graph lifetime.
+    dense_vlm_fallback: Option<Rc<Vec<Option<DenseVlmMlp>>>>,
     token_ids: Tensor,
     /// `[tokens]` zeros: gather ids that broadcast a one-row table to every position.
     zero_ids: Tensor,
@@ -81,6 +88,19 @@ pub(in crate::cuda_molmoact2) struct Prepared {
     /// Some positions are invalid (padding): their attention output rows are never produced by a
     /// segment, so they are zeroed instead of left undefined (see `prefill`).
     has_padding: bool,
+}
+
+impl Prepared {
+    pub(in crate::cuda_molmoact2::model) fn supports_segmented_graph(&self) -> bool {
+        self.grouped_prefill
+    }
+
+    #[cfg(test)]
+    pub fn vlm_ffn_selection(&self) -> (usize, usize) {
+        let unpacked = self.dense_vlm_fallback.as_ref()
+            .map_or(0, |layers| layers.iter().flatten().count());
+        (self.planar_vlm_blocks, unpacked)
+    }
 }
 
 /// Host-side result of analysing one request's prompt tokens ([`Bf16Blocks::analyze`]).
@@ -127,6 +147,9 @@ pub(in crate::cuda_molmoact2) struct Bf16Blocks {
     gemm: GemmPolicy,
     attention: AttentionPolicy,
     numerics: AttentionNumerics,
+    short_cross: Option<ShortCrossAttention>,
+    grouped_prefill: Option<GroupedBf16Prefill>,
+    reported_prefill_routes: RefCell<BTreeSet<(usize, bool)>>,
     /// All-ones weights for the unit-weight RMSNorm of the two-step composition (hidden / head width).
     ones_hidden: Tensor,
     ones_head: Tensor,
@@ -150,15 +173,19 @@ mod expert {
     //!   and the sum rounded to BF16, which is the same arithmetic as the VLM's composed rotation;
     //! * cross-attention has no RoPE; the context path is `context_{k,v}_proj`, `context_norm`, head reshape,
     //!   and (keys only) the block's cross `k_norm`, in that order;
-    //! * the cross-attention mask is realised by gathering the visible context rows *before* the projection,
-    //!   which is the same set of keys as the official additive mask (masked probabilities are exactly zero).
+    //! * the cross-attention mask is realised by gathering visible context rows, either before the
+    //!   projection or from its BF16 result during indexed normalization. The visible set matches the
+    //!   official additive mask.
     //!
     //! Timestep conditioning and per-step modulation depend only on the checkpoint, so they are computed
     //! once ([`ExpertCache`]) like the official modulation cache; the VLM context and the per-request
     //! projection are rebuilt for every observation.
     use super::*;
-    use crate::cuda_molmoact2::backend::ops::elementwise_scale;
-    use crate::cuda_molmoact2::backend::{quantization, QuantizationArgs, QuantizationSemantic};
+    use crate::cuda_molmoact2::backend::ops::{elementwise_scale, ResidualGate};
+    use crate::cuda_molmoact2::backend::{
+        quantization, residual_add, BiasOrder, NormNumerics, QuantizationArgs,
+        QuantizationSemantic, ResidualAddArgs,
+    };
     use crate::cuda_molmoact2::math::{
         block_modulation_ids, encoder_attention_mask, expert_inv_freq, final_modulation_ids, timestep_embedding,
     };
@@ -173,12 +200,12 @@ mod expert {
         ids: Tensor,
     }
 
-    /// `(shift, 1 + scale, gate)` of one block, each `[steps * 3 * rows, hidden]` BF16. Row
-    /// `(step * 3 + stage) * rows + r`, stages self / cross / MLP, repeats the modulation vector per row.
+    /// Shift and `1 + scale` expanded per action row for the separate modulation math.
+    /// The gated residual reads the unexpanded `[steps * 3, 3, hidden]` (shift, scale, gate) table.
     struct BlockModulation {
         shift: Tensor,
         one_plus_scale: Tensor,
-        gate: Tensor,
+        style: Tensor,
     }
 
     /// Checkpoint-only expert operands, built once.
@@ -200,6 +227,22 @@ mod expert {
     /// values `[1, rows, heads, head_dim]` over the visible VLM rows.
     pub(in crate::cuda_molmoact2) struct ExpertContext {
         pub layers: Vec<(Tensor, Tensor)>,
+        indexed: bool,
+    }
+
+    impl ExpertContext {
+        pub fn with_capacity(layers: usize) -> Self {
+            Self { layers: Vec::with_capacity(layers), indexed: false }
+        }
+
+        pub fn append(&mut self, other: Self) -> Result<()> {
+            if !self.layers.is_empty() && self.indexed != other.indexed {
+                return Err(Error::Other("MolmoAct2 graph: expert groups disagree on context layout".into()));
+            }
+            self.indexed = other.indexed;
+            self.layers.extend(other.layers);
+            Ok(())
+        }
     }
 
     impl Bf16Blocks {
@@ -235,8 +278,23 @@ mod expert {
         }
 
         /// Residual with a gated branch: `bf16(x + bf16(gate * branch))`.
-        fn gated_residual(&self, x: &Tensor, branch: &Tensor, gate: &Tensor) -> Result<Tensor> {
-            self.add(x, &self.mul(branch, gate)?)
+        fn gated_residual(&self, x: &Tensor, branch: &Tensor, style: &Tensor) -> Result<Tensor> {
+            let hidden = self.bf(x.shape().dims())?;
+            residual_add(
+                &self.ctx,
+                ResidualAddArgs {
+                    input: branch,
+                    bias: None,
+                    residual: x,
+                    gate: Some(ResidualGate::GroupedStyle {
+                        style,
+                        numerics: NormNumerics::StagedBf16,
+                    }),
+                    hidden: &hidden,
+                    bias_order: BiasOrder::SingleRound,
+                },
+            )?;
+            Ok(hidden)
         }
 
         pub fn cast_f32_to_bf16(&self, x: &Tensor) -> Result<Tensor> {
@@ -270,16 +328,17 @@ mod expert {
             let act = self.activate(&conditioning, ElementwiseActivation::Silu)?;
 
             let ones_blocks = self.ones(&[steps * 3 * rows, h])?;
-            let ids: Vec<Tensor> = (0..3).map(|k| self.upload_i32(&block_modulation_ids(steps, rows, k))).collect::<Result<_>>()?;
+            let shift_ids = self.upload_i32(&block_modulation_ids(steps, rows, 0))?;
+            let scale_ids = self.upload_i32(&block_modulation_ids(steps, rows, 1))?;
             let mut blocks = Vec::with_capacity(w.blocks.len());
             for blk in &w.blocks {
                 // [steps, 9 * hidden] -> rows (step * 9 + stage * 3 + kind) of width hidden.
                 let table = self.linear(&act, &blk.modulation)?.reshape(dims(&[steps * 9, h]))?;
                 let n = steps * 3 * rows;
-                let shift = self.gather_rows(&table, &ids[0], n)?;
-                let scale = self.gather_rows(&table, &ids[1], n)?;
-                let gate = self.gather_rows(&table, &ids[2], n)?;
-                blocks.push(BlockModulation { shift, one_plus_scale: self.add(&scale, &ones_blocks)?, gate });
+                let shift = self.gather_rows(&table, &shift_ids, n)?;
+                let scale = self.gather_rows(&table, &scale_ids, n)?;
+                let style = table.reshape(dims(&[steps * 3, 3, h]))?;
+                blocks.push(BlockModulation { shift, one_plus_scale: self.add(&scale, &ones_blocks)?, style });
             }
             let final_table = self.linear(&act, &w.final_modulation)?.reshape(dims(&[steps * 2, h]))?;
             let n = steps * rows;
@@ -338,11 +397,20 @@ mod expert {
         /// One layer of the context adapter: gather the visible rows of the VLM cache `[tokens, kv_heads,
         /// head_dim]` -> shared `context_{k,v}_proj` (no bias) -> `context_norm` -> head reshape -> (keys
         /// only) the block's cross `k_norm`. Returns `[1, rows, heads, head_dim]` tensors.
-        pub fn expert_context_layer(&self, kv: &LayerKv, rows: &ContextRows) -> Result<(Tensor, Tensor)> {
+        fn expert_context_layer(&self, kv: &LayerKv, rows: &ContextRows, indexed: bool) -> Result<(Tensor, Tensor)> {
             let ex = &self.cfg.expert;
             let w = &self.weights.expert;
             let kv_width = self.cfg.text.kv_heads * self.cfg.text.head_dim;
             let tokens = kv.key.shape().dims()[0];
+            if indexed {
+                let projected_key = self.linear(&kv.key.reshape(dims(&[tokens, kv_width]))?, &w.context_k)?;
+                let projected_value = self.linear(&kv.value.reshape(dims(&[tokens, kv_width]))?, &w.context_v)?;
+                let (key, value) = indexed_context_rms(
+                    &self.ctx, &projected_key, &projected_value, &rows.ids, EXPERT_NORM_EPS, ex.qk_norm_eps,
+                )?;
+                let shape = [1, rows.count, ex.heads, ex.head_dim];
+                return Ok((key.reshape(dims(&shape))?, value.reshape(dims(&shape))?));
+            }
             let project = |t: &Tensor, proj: &Linear, key_norm: bool| -> Result<Tensor> {
                 let visible = self.gather_rows(&t.reshape(dims(&[tokens, kv_width]))?, &rows.ids, rows.count)?;
                 let normed = self.expert_rms(&self.linear(&visible, proj)?, EXPERT_NORM_EPS)?;
@@ -358,11 +426,18 @@ mod expert {
             if kv.len() != self.weights.expert.blocks.len() {
                 return Err(Error::Other(format!("MolmoAct2 expert: {} K/V layers for {} blocks", kv.len(), self.weights.expert.blocks.len())));
             }
+            self.expert_context_range(kv, rows)
+        }
+
+        pub(in crate::cuda_molmoact2::model) fn expert_context_range(&self, kv: &[LayerKv], rows: &ContextRows) -> Result<ExpertContext> {
+            let indexed = self.short_cross.is_some() && kv.first().is_some_and(|layer| {
+                supports_indexed_context(&self.ctx, layer.key.shape().dims()[0], rows.count)
+            });
             let mut layers = Vec::with_capacity(kv.len());
             for layer in kv {
-                layers.push(self.expert_context_layer(layer, rows)?);
+                layers.push(self.expert_context_layer(layer, rows, indexed)?);
             }
-            Ok(ExpertContext { layers })
+            Ok(ExpertContext { layers, indexed })
         }
 
         // ---------------------------------------------------------------- velocity network
@@ -384,15 +459,48 @@ mod expert {
             self.rows_view(table, (step * 3 + stage) * cache.rows, cache.rows, &[cache.rows, self.cfg.expert.hidden])
         }
 
-        /// One expert block at flow step `step` on action rows `x [rows, hidden]`.
-        pub fn expert_block(
+        fn residual_style(&self, m: &BlockModulation, step: usize, stage: usize) -> Result<Tensor> {
+            self.rows_view(&m.style, step * 3 + stage, 1, &[1, 3, self.cfg.expert.hidden])
+        }
+
+        /// Modulation at a block's input, or at the final projection after the last block.
+        fn expert_input_modulation(&self, index: usize, step: usize, cache: &ExpertCache) -> Result<(Tensor, Tensor)> {
+            if let Some(block) = cache.blocks.get(index) {
+                Ok((self.stage_rows(&block.one_plus_scale, step, 0, cache)?,
+                    self.stage_rows(&block.shift, step, 0, cache)?))
+            } else {
+                let rows = cache.rows;
+                let shape = [rows, self.cfg.expert.hidden];
+                Ok((self.rows_view(&cache.final_one_plus_scale, step * rows, rows, &shape)?,
+                    self.rows_view(&cache.final_shift, step * rows, rows, &shape)?))
+            }
+        }
+
+        fn expert_rms_modulate(&self, x: &Tensor, scale: &Tensor, shift: &Tensor) -> Result<Tensor> {
+            use crate::cuda_molmoact2::backend::ops::norm::{rms_modulate, supports_rms_modulation};
+            if supports_rms_modulation(&self.ctx, x) {
+                return rms_modulate(&self.ctx, x, scale, shift, EXPERT_NORM_EPS);
+            }
+            self.modulate(&self.expert_rms(x, EXPERT_NORM_EPS)?, scale, shift)
+        }
+
+        /// A prepared time-only modulation vector repeats across every action row.
+        fn compact_expert_modulation(&self, scale: &Tensor, shift: &Tensor) -> Result<(Tensor, Tensor)> {
+            let shape = [1, self.cfg.expert.hidden];
+            Ok((self.rows_view(scale, 0, 1, &shape)?, self.rows_view(shift, 0, 1, &shape)?))
+        }
+
+        /// Return the residual and, for a packed FFN, the next projection's modulated input.
+        fn expert_block(
             &self,
             index: usize,
             x: &Tensor,
             step: usize,
             cache: &ExpertCache,
             context: &(Tensor, Tensor),
-        ) -> Result<Tensor> {
+            short_cross: Option<&ShortCrossAttention>,
+            prepared_input: Option<Tensor>,
+        ) -> Result<(Tensor, Option<Tensor>)> {
             let ex = &self.cfg.expert;
             let blk = &self.weights.expert.blocks[index];
             let m = &cache.blocks[index];
@@ -404,31 +512,81 @@ mod expert {
             };
             let per_head = |t: &Tensor| -> Result<Tensor> { t.reshape(dims(&[rows * heads, hd])) };
 
+            use crate::cuda_molmoact2::{
+                backend::ops::gemm::packed_swiglu::ResidualRmsModulation,
+                weights::ExpertMlp,
+            };
+            let residual_modulation = |residual: &Tensor, branch: &Tensor, stage: usize| -> Result<(Tensor, Tensor)> {
+                let style = self.residual_style(m, step, stage)?;
+                let scale = self.stage_rows(&m.one_plus_scale, step, stage + 1, cache)?;
+                let shift = self.stage_rows(&m.shift, step, stage + 1, cache)?;
+                if matches!(&blk.mlp, ExpertMlp::Packed { .. }) {
+                    let (scale, shift) = self.compact_expert_modulation(&scale, &shift)?;
+                    return ResidualRmsModulation {
+                        residual, gate_style: &style, scale: &scale, shift: &shift, eps: EXPERT_NORM_EPS,
+                    }.run(&self.ctx, branch);
+                }
+                let hidden = self.gated_residual(residual, branch, &style)?;
+                let norm = self.expert_rms(&hidden, EXPERT_NORM_EPS)?;
+                let input = self.modulate(&norm, &scale, &shift)?;
+                Ok((hidden, input))
+            };
+
             // self-attention: Q/K non-affine norm, RoPE, no mask, no causal.
-            let n = self.expert_rms(x, EXPERT_NORM_EPS)?;
-            let h = self.modulate(&n, &self.stage_rows(&m.one_plus_scale, step, 0, cache)?, &self.stage_rows(&m.shift, step, 0, cache)?)?;
-            let q = self.expert_rms(&per_head(&self.linear(&h, &blk.self_q)?)?, ex.qk_norm_eps)?;
-            let k = self.expert_rms(&per_head(&self.linear(&h, &blk.self_k)?)?, ex.qk_norm_eps)?;
-            let v = self.linear(&h, &blk.self_v)?;
-            let q = self.expert_rope(&q, cache)?.reshape(dims(&[1, rows, heads, hd]))?;
-            let k = self.expert_rope(&k, cache)?.reshape(dims(&[1, rows, heads, hd]))?;
-            let attn = attention(&q, &k, &v.reshape(dims(&[1, rows, heads, hd]))?)?;
-            let x1 = self.gated_residual(x, &self.linear(&attn, &blk.self_out)?, &self.stage_rows(&m.gate, step, 0, cache)?)?;
+            let h = match prepared_input {
+                Some(h) => h,
+                None => {
+                    let (scale, shift) = self.expert_input_modulation(index, step, cache)?;
+                    self.expert_rms_modulate(x, &scale, &shift)?
+                }
+            };
+            use crate::cuda_molmoact2::weights::ExpertQkv;
+            let attn = match &blk.self_qkv {
+                ExpertQkv::Packed { weight, bias } => weight.run(
+                    &self.ctx, &h, bias, &cache.rope_cos, &cache.rope_sin, ex.qk_norm_eps,
+                )?,
+                ExpertQkv::Dense { q, k, v } => {
+                    let q = self.expert_rms(&per_head(&self.linear(&h, q)?)?, ex.qk_norm_eps)?;
+                    let k = self.expert_rms(&per_head(&self.linear(&h, k)?)?, ex.qk_norm_eps)?;
+                    let v = self.linear(&h, v)?;
+                    let q = self.expert_rope(&q, cache)?.reshape(dims(&[1, rows, heads, hd]))?;
+                    let k = self.expert_rope(&k, cache)?.reshape(dims(&[1, rows, heads, hd]))?;
+                    attention(&q, &k, &v.reshape(dims(&[1, rows, heads, hd]))?)?
+                }
+            };
+            let (x1, h) = residual_modulation(x, &self.linear(&attn, &blk.self_out)?, 0)?;
 
             // cross-attention over this layer's context; the queries are normalised, the keys already are.
-            let n = self.expert_rms(&x1, EXPERT_NORM_EPS)?;
-            let h = self.modulate(&n, &self.stage_rows(&m.one_plus_scale, step, 1, cache)?, &self.stage_rows(&m.shift, step, 1, cache)?)?;
-            let q = self.expert_rms(&per_head(&self.linear(&h, &blk.cross_q)?)?, ex.qk_norm_eps)?;
-            let attn = attention(&q.reshape(dims(&[1, rows, heads, hd]))?, &context.0, &context.1)?;
-            let x2 = self.gated_residual(&x1, &self.linear(&attn, &blk.cross_out)?, &self.stage_rows(&m.gate, step, 1, cache)?)?;
+            let q = self.linear(&h, &blk.cross_q)?;
+            let attn = if let Some(op) = short_cross {
+                op.run(&self.ctx, &q, &context.0, &context.1, &self.ones_expert_head, ex.qk_norm_eps)?
+            } else {
+                let q = self.expert_rms(&per_head(&q)?, ex.qk_norm_eps)?;
+                attention(&q.reshape(dims(&[1, rows, heads, hd]))?, &context.0, &context.1)?
+            };
+            let (x2, h) = residual_modulation(&x1, &self.linear(&attn, &blk.cross_out)?, 1)?;
 
             // MLP: down(silu(gate(h)) * up(h)).
-            let n = self.expert_rms(&x2, EXPERT_NORM_EPS)?;
-            let h = self.modulate(&n, &self.stage_rows(&m.one_plus_scale, step, 2, cache)?, &self.stage_rows(&m.shift, step, 2, cache)?)?;
-            let g = self.activate(&self.linear(&h, &blk.gate)?, ElementwiseActivation::Silu)?;
-            let u = self.linear(&h, &blk.up)?;
-            let mlp = self.linear(&self.mul(&g, &u)?, &blk.down)?;
-            self.gated_residual(&x2, &mlp, &self.stage_rows(&m.gate, step, 2, cache)?)
+            let style = self.residual_style(m, step, 2)?;
+            match &blk.mlp {
+                ExpertMlp::Dense { gate, up, down } => {
+                    let gate = self.linear(&h, gate)?;
+                    let up = self.linear(&h, up)?;
+                    let mlp = self.linear(&silu_mul(&self.ctx, &gate, &up)?, down)?;
+                    Ok((self.gated_residual(&x2, &mlp, &style)?, None))
+                }
+                ExpertMlp::Packed { weights, bias: [gate, up, down] } => {
+                    let op = self.weights.expert.packed_mlp.as_ref().ok_or_else(|| {
+                        Error::Other("packed Expert weights are missing their activation table".into())
+                    })?;
+                    let (scale, shift) = self.expert_input_modulation(index + 1, step, cache)?;
+                    let (scale, shift) = self.compact_expert_modulation(&scale, &shift)?;
+                    let (hidden, input) = op.run(&self.ctx, &h, weights, [gate, up, down], ResidualRmsModulation {
+                        residual: &x2, gate_style: &style, scale: &scale, shift: &shift, eps: EXPERT_NORM_EPS,
+                    })?;
+                    Ok((hidden, Some(input)))
+                }
+            }
         }
 
         /// Velocity `[rows, max_action_dim]` of the trajectory `[rows, max_action_dim]` at flow step `step`
@@ -440,18 +598,42 @@ mod expert {
             cache: &ExpertCache,
             context: &ExpertContext,
         ) -> Result<Tensor> {
-            let w = &self.weights.expert;
-            let mut x = self.linear(trajectory, &w.action_embed)?;
-            for (i, ctx_layer) in context.layers.iter().enumerate() {
-                x = self.expert_block(i, &x, step, cache, ctx_layer)?;
+            let hidden = self.expert_embed(trajectory)?;
+            let (hidden, modulation) = self.expert_velocity_range(hidden, None, 0, step, cache, context)?;
+            self.expert_finish_velocity(&hidden, modulation, step, cache)
+        }
+
+        pub(in crate::cuda_molmoact2::model) fn expert_embed(&self, trajectory: &Tensor) -> Result<Tensor> {
+            self.linear(trajectory, &self.weights.expert.action_embed)
+        }
+
+        pub(in crate::cuda_molmoact2::model) fn expert_velocity_range(
+            &self,
+            mut x: Tensor,
+            mut prepared_input: Option<Tensor>,
+            first: usize,
+            step: usize,
+            cache: &ExpertCache,
+            context: &ExpertContext,
+        ) -> Result<(Tensor, Option<Tensor>)> {
+            let short_cross = self.short_cross.as_ref().filter(|_| context.indexed);
+            for (offset, ctx_layer) in context.layers.iter().enumerate() {
+                (x, prepared_input) = self.expert_block(first + offset, &x, step, cache, ctx_layer, short_cross, prepared_input)?;
             }
-            let n = self.expert_rms(&x, EXPERT_NORM_EPS)?;
-            let rows = cache.rows;
-            let h = self.modulate(
-                &n,
-                &self.rows_view(&cache.final_one_plus_scale, step * rows, rows, &[rows, self.cfg.expert.hidden])?,
-                &self.rows_view(&cache.final_shift, step * rows, rows, &[rows, self.cfg.expert.hidden])?,
-            )?;
+            Ok((x, prepared_input))
+        }
+
+        pub(in crate::cuda_molmoact2::model) fn expert_finish_velocity(
+            &self, x: &Tensor, prepared_input: Option<Tensor>, step: usize, cache: &ExpertCache,
+        ) -> Result<Tensor> {
+            let w = &self.weights.expert;
+            let h = match prepared_input {
+                Some(h) => h,
+                None => {
+                    let (scale, shift) = self.expert_input_modulation(w.blocks.len(), step, cache)?;
+                    self.expert_rms_modulate(x, &scale, &shift)?
+                }
+            };
             self.linear(&h, &w.final_out)
         }
 
@@ -464,7 +646,7 @@ mod expert {
             self.mul(noise, &cache.action_mask)
         }
 
-        /// Evaluate the BF16 expert at one modulation index and mask the padded velocity dimensions.
+        /// Evaluate the BF16 expert at one modulation index.
         pub fn expert_step_velocity(
             &self,
             trajectory: &Tensor,
@@ -472,17 +654,15 @@ mod expert {
             cache: &ExpertCache,
             context: &ExpertContext,
         ) -> Result<Tensor> {
-            self.mul(&self.expert_velocity(trajectory, step, cache, context)?, &cache.action_mask)
+            self.expert_velocity(trajectory, step, cache, context)
         }
 
-        /// Apply `x <- bf16(x + bf16(dt * v))` with separate BF16 buffers for scale and add.
-        /// Replace the old trajectory handle while `delta` and `velocity` are still live, preserving
-        /// the order in which their arena storage is released.
-        pub fn expert_euler_update(&self, trajectory: &mut Tensor, velocity: &Tensor, dt: f32) -> Result<()> {
+        /// Mask padded velocity, then apply `x <- bf16(x + bf16(dt * v))` with separate BF16 buffers.
+        pub fn expert_euler_update(&self, trajectory: &Tensor, velocity: &Tensor, cache: &ExpertCache, dt: f32) -> Result<Tensor> {
+            let velocity = self.mul(velocity, &cache.action_mask)?;
             let delta = self.bf(velocity.shape().dims())?;
-            elementwise_scale(&self.ctx, velocity, &delta, dt)?;
-            *trajectory = self.add(trajectory, &delta)?;
-            Ok(())
+            elementwise_scale(&self.ctx, &velocity, &delta, dt)?;
+            self.add(trajectory, &delta)
         }
     }
 }
@@ -494,6 +674,48 @@ fn io<T>(r: std::result::Result<T, String>) -> Result<T> {
 
 fn dims(d: &[usize]) -> Shape {
     Shape::new(d.to_vec())
+}
+
+fn uses_grouped_prefill(plan: &[AttentionSegment], tokens: usize) -> bool {
+    if !GroupedBf16Prefill::supports_tokens(tokens) {
+        return false;
+    }
+    let [prefix, first, middle, second, suffix] = plan else { return false };
+    let causal = |segment: &AttentionSegment, queries: Range<usize>, keys: usize| {
+        segment.kind == SegmentKind::Causal && segment.queries == queries
+            && matches!(segment.key_ranges.as_slice(), [range] if *range == (0..keys))
+    };
+    causal(prefix, 0..4, 4)
+        && first.kind == SegmentKind::Full && first.queries == (4..202)
+        && first.key_ranges == [0..202, 205..403]
+        && causal(middle, 202..205, 205)
+        && second.kind == SegmentKind::Full && second.queries == (205..403)
+        && matches!(second.key_ranges.as_slice(), [range] if *range == (0..403))
+        && causal(suffix, 403..tokens, tokens)
+}
+
+#[cfg(test)]
+mod grouped_prefill_tests {
+    use super::{plan_prefill_segments, uses_grouped_prefill};
+
+    #[test]
+    fn grouped_prefill_requires_the_signed_mask_layout() {
+        for tokens in [423, 487, 489, 497] {
+            let mut images = vec![false; tokens];
+            images[4..202].fill(true);
+            images[205..403].fill(true);
+            let mut valid = vec![true; tokens];
+            let plan = plan_prefill_segments(&images, &valid).unwrap();
+            assert_eq!(uses_grouped_prefill(&plan, tokens), tokens != 423);
+            valid[204] = false;
+            let padded = plan_prefill_segments(&images, &valid).unwrap();
+            assert!(!uses_grouped_prefill(&padded, tokens));
+            valid[204] = true;
+            images[202] = true;
+            let shifted = plan_prefill_segments(&images, &valid).unwrap();
+            assert!(!uses_grouped_prefill(&shifted, tokens));
+        }
+    }
 }
 
 impl Bf16Blocks {
@@ -508,6 +730,23 @@ impl Bf16Blocks {
         let ones = |n: usize| upload(&Tensor::from_bf16(vec![n], &vec![half::bf16::ONE; n])?, ctx.device_id());
         let (ones_hidden, ones_head) = (ones(cfg.text.hidden)?, ones(cfg.text.head_dim)?);
         let (ones_expert_hidden, ones_expert_head) = (ones(cfg.expert.hidden)?, ones(cfg.expert.head_dim)?);
+        let ex = &cfg.expert;
+        let kv_width = cfg.text.kv_heads * cfg.text.head_dim;
+        let short_cross = if numerics == AttentionNumerics::Flexible
+            && (ex.max_action_horizon, ex.hidden, ex.heads, ex.head_dim, kv_width) == (10, 768, 8, 96, 1024)
+        {
+            ShortCrossAttention::try_new(&ctx)?
+        } else {
+            None
+        };
+        let text = &cfg.text;
+        let grouped_prefill = if numerics == AttentionNumerics::Flexible
+            && (text.heads, text.kv_heads, text.head_dim) == (32, 8, 128)
+        {
+            GroupedBf16Prefill::try_new(&ctx)?
+        } else {
+            None
+        };
         Ok(Self {
             ctx,
             weights,
@@ -515,6 +754,9 @@ impl Bf16Blocks {
             gemm,
             attention,
             numerics,
+            short_cross,
+            grouped_prefill,
+            reported_prefill_routes: RefCell::new(BTreeSet::new()),
             ones_hidden,
             ones_head,
             ones_expert_hidden,
@@ -594,11 +836,24 @@ impl Bf16Blocks {
                 swap_ids: upload(&Tensor::from_i32(vec![rows * 2], &half_swap_ids(rows))?, device)?,
             })
         };
+        let packed = self.weights.planar_vlm_blocks();
+        let planar_vlm_blocks = if PlanarSwiGlu::supports_rows(tokens) { packed } else { 0 };
+        let dense_vlm_fallback = if packed > 0 && planar_vlm_blocks == 0 {
+            Some(self.weights.dense_vlm_fallback(&self.ctx)?)
+        } else {
+            None
+        };
+        let grouped_prefill = self.grouped_prefill.is_some()
+            && valid.iter().all(|&value| value)
+            && uses_grouped_prefill(&plan, tokens);
         Ok(Prepared {
             tokens,
             layout,
             maps,
             plan,
+            planar_vlm_blocks,
+            grouped_prefill,
+            dense_vlm_fallback,
             token_ids: upload(&Tensor::from_i32(vec![tokens], &ids)?, device)?,
             zero_ids: upload(&Tensor::from_i32(vec![tokens], &vec![0i32; tokens])?, device)?,
             merge_ids: upload(&Tensor::from_i32(vec![tokens], &merge)?, device)?,
@@ -610,6 +865,21 @@ impl Bf16Blocks {
             zero_text_row: zeros(1, self.cfg.text.hidden)?,
             has_padding: valid.iter().any(|&v| !v),
         })
+    }
+
+    pub fn report_vlm_ffn(&self, prep: &Prepared) {
+        let planar = prep.planar_vlm_blocks;
+        if (planar > 0 || prep.grouped_prefill)
+            && self.reported_prefill_routes.borrow_mut().insert((prep.tokens, prep.grouped_prefill))
+        {
+            let layers = self.weights.blocks.len().saturating_sub(1);
+            if planar > 0 {
+                eprintln!("MolmoAct2 planar VLM FFN blocks: {planar}/{layers} (rows={})", prep.tokens);
+            }
+            if prep.grouped_prefill {
+                eprintln!("MolmoAct2 grouped VLM attention blocks: {layers}/{layers} (rows={})", prep.tokens);
+            }
+        }
     }
 
     /// Rewrite the token-dependent contents of a prepared profile in place (token ids and visible context
@@ -725,10 +995,66 @@ impl Bf16Blocks {
         self.add(&p1, &p2)?.reshape(dims(&[prep.tokens, ops.heads, t.head_dim]))
     }
 
+    fn staged_qk_norm_rope(
+        &self, x: &Tensor, w: &Tensor, which: Qk, prep: &Prepared,
+    ) -> Result<Option<Tensor>> {
+        if self.ctx.caps().sm != 110 || self.cfg.text.head_dim != 128 {
+            return Ok(None);
+        }
+        let ops = &prep.qk[which as usize];
+        let flat = x.reshape(dims(&[prep.tokens * ops.heads, 128]))?;
+        let out = self.bf(flat.shape().dims())?;
+        if crate::cuda_molmoact2::backend::ops::rope::staged_rms_rope_128(
+            &self.ctx, &flat, w, &ops.cos, &ops.sin, self.cfg.text.eps, &out,
+        )? {
+            return Ok(Some(out.reshape(x.shape().clone())?));
+        }
+        Ok(None)
+    }
+
     /// Per-head Q/K norm followed by RoPE, preserving the official BF16 roundings.
     fn qk_norm_rope(&self, x: &Tensor, w: &Tensor, which: Qk, prep: &Prepared) -> Result<Tensor> {
+        if let Some(out) = self.staged_qk_norm_rope(x, w, which, prep)? {
+            return Ok(out);
+        }
         let n = self.qk_norm(x, w, which, prep)?;
         self.qk_rope(&n, which, prep)
+    }
+
+    fn prefill_qk_norm_rope(
+        &self,
+        q: (&Tensor, &Tensor),
+        k: (&Tensor, &Tensor),
+        projections: [Option<CaptureCompletion>; 3],
+        prep: &Prepared,
+    ) -> Result<(Tensor, Tensor)> {
+        let ordered = || Ok((
+            self.qk_norm_rope(q.0, q.1, Qk::Query, prep)?,
+            self.qk_norm_rope(k.0, k.1, Qk::Key, prep)?,
+        ));
+        let [Some(q_done), Some(k_done), Some(v_done)] = projections else {
+            return ordered();
+        };
+        if q_done == k_done || q_done == v_done || k_done == v_done {
+            return ordered();
+        }
+        // Record only the single-kernel staged path. Each norm reads its own
+        // live projection and immutable weights/tables, and writes a distinct
+        // live output without using arena or provider scratch.
+        let Some(q_out) = self.staged_qk_norm_rope(q.0, q.1, Qk::Query, prep)? else {
+            return ordered();
+        };
+        let q_norm_done = CaptureCompletion::current(&self.ctx)?;
+        let Some(k_out) = self.staged_qk_norm_rope(k.0, k.1, Qk::Key, prep)? else {
+            let n = self.qk_norm(k.0, k.1, Qk::Key, prep)?;
+            return Ok((q_out, self.qk_rope(&n, Qk::Key, prep)?));
+        };
+        if let (Some(q_norm_done), Some(k_norm_done)) = (q_norm_done, CaptureCompletion::current(&self.ctx)?) {
+            CaptureCompletion::record_projection_norm_join(
+                &self.ctx, [q_done, k_done, v_done], [q_norm_done, k_norm_done],
+            )?;
+        }
+        Ok((q_out, k_out))
     }
 
     fn gather_rows(&self, table: &Tensor, ids: &Tensor, rows: usize) -> Result<Tensor> {
@@ -801,6 +1127,26 @@ impl Bf16Blocks {
         Ok(patches)
     }
 
+    fn vision_residual_norm(&self, residual: &Tensor, delta: &Tensor, norm: &LayerNorm, eps: f32) -> Result<(Tensor, Tensor)> {
+        let hidden = self.bf(residual.shape().dims())?;
+        let normalized = self.bf(residual.shape().dims())?;
+        fused_add_norm(&self.ctx, FusedAddNormArgs {
+            input: delta,
+            bias: None,
+            residual,
+            gate: None,
+            hidden: &hidden,
+            normalized: Some(&normalized),
+            kind: NormKind::Layer,
+            affine: Affine::Weight { weight: &norm.weight, bias: Some(&norm.bias), offset: false },
+            quantized: None,
+            numerics: NormNumerics::Flexible,
+            bias_order: BiasOrder::SingleRound,
+            eps,
+        })?;
+        Ok((hidden, normalized))
+    }
+
     /// Returns the two selected ViT block outputs `[views * patches, hidden]` in concatenation order.
     fn vision(&self, rgb: &CudaBuffer) -> Result<Vec<Tensor>> {
         let patches = self.patchify(rgb)?;
@@ -819,22 +1165,55 @@ impl Bf16Blocks {
             gather(&self.ctx, g)?;
         }
         let mut selected: Vec<Option<Tensor>> = vec![None; self.cfg.adapter.vit_layers.len()];
+        let fuse_residuals = self.ctx.caps().sm == 110 && (rows, v.hidden) == (1458, 1152);
+        let mut next_attention_input = None;
         for (i, blk) in w.vit.iter().enumerate() {
-            let n1 = self.layer_norm(&x, &blk.attention_norm, v.eps)?;
-            let q = self.linear(&n1, &blk.wq)?;
-            let k = self.linear(&n1, &blk.wk)?;
-            let vv = self.linear(&n1, &blk.wv)?;
-            let shape = [NUM_VIEWS, side * side, v.heads, v.head_dim];
-            let (q, k, vv) = (q.reshape(dims(&shape))?, k.reshape(dims(&shape))?, vv.reshape(dims(&shape))?);
-            let mut a = self.bf(&shape)?;
-            self.dense_attention(&q, &k, &vv, &mut a, false)?;
+            let n1 = match next_attention_input.take() {
+                Some(input) => input,
+                None => self.layer_norm(&x, &blk.attention_norm, v.eps)?,
+            };
+            let a = match &blk.qkv {
+                VitQkv::Packed(qkv) => {
+                    let attention = w.vit_packed_attention.as_ref().ok_or_else(|| {
+                        Error::Other("MolmoAct2 ViT: missing packed attention operator".into())
+                    })?;
+                    attention.run(&self.ctx, &self.linear(&n1, qkv)?)?
+                }
+                VitQkv::Separate([q, k, value]) => {
+                    let shape = [NUM_VIEWS, side * side, v.heads, v.head_dim];
+                    let q = self.linear(&n1, q)?.reshape(dims(&shape))?;
+                    let k = self.linear(&n1, k)?.reshape(dims(&shape))?;
+                    let value = self.linear(&n1, value)?.reshape(dims(&shape))?;
+                    let mut output = self.bf(&shape)?;
+                    self.dense_attention(&q, &k, &value, &mut output, false)?;
+                    output
+                }
+            };
             let o = self.linear(&a.reshape(dims(&[rows, v.hidden]))?, &blk.wo)?;
-            let x1 = self.add(&x, &o)?;
-            let n2 = self.layer_norm(&x1, &blk.ffn_norm, v.eps)?;
-            let h = self.linear(&n2, &blk.w1)?;
-            let h = self.activate(&h, ElementwiseActivation::GeluTanh)?;
+            let (x1, n2) = if fuse_residuals {
+                self.vision_residual_norm(&x, &o, &blk.ffn_norm, v.eps)?
+            } else {
+                let residual = self.add(&x, &o)?;
+                let normalized = self.layer_norm(&residual, &blk.ffn_norm, v.eps)?;
+                (residual, normalized)
+            };
+            let h = if let Some(up_gelu) = &w.vit_up_gelu {
+                let bias = blk.w1.bias.as_ref().ok_or_else(|| {
+                    Error::Other("MolmoAct2 ViT: missing FFN-up bias".into())
+                })?;
+                up_gelu.run(&self.ctx, &n2, &blk.w1.weight, bias)?
+            } else {
+                let h = self.linear(&n2, &blk.w1)?;
+                self.activate(&h, ElementwiseActivation::GeluTanh)?
+            };
             let m = self.linear(&h, &blk.w2)?;
-            x = self.add(&x1, &m)?;
+            if let Some(next) = w.vit.get(i + 1).filter(|_| fuse_residuals) {
+                let (residual, normalized) = self.vision_residual_norm(&x1, &m, &next.attention_norm, v.eps)?;
+                x = residual;
+                next_attention_input = Some(normalized);
+            } else {
+                x = self.add(&x1, &m)?;
+            }
             for (slot, &layer) in self.cfg.adapter.vit_layers.iter().enumerate() {
                 if layer == i {
                     selected[slot] = Some(x.clone());
@@ -883,11 +1262,9 @@ impl Bf16Blocks {
         self.dense_attention(&q4, &k4, &v4, &mut att, false)?;
         let pooled = self.linear(&att.reshape(dims(&[rows, a.hidden]))?, &w.pooling.wo)?;
         // Projector: w2(silu(w1 x) * w3 x), each step rounded to BF16 like torch.
-        let g = self.activate(&self.linear(&pooled, &w.projector.w1)?, ElementwiseActivation::Silu)?;
-        let u = self.linear(&pooled, &w.projector.w3)?;
-        let gu = self.bf(g.shape().dims())?;
-        elementwise_mul(&self.ctx, &g, &u, &gu)?;
-        self.linear(&gu, &w.projector.w2)
+        let gate = self.linear(&pooled, &w.projector.w1)?;
+        let up = self.linear(&pooled, &w.projector.w3)?;
+        self.linear(&silu_mul(&self.ctx, &gate, &up)?, &w.projector.w2)
     }
 
     // ---------------------------------------------------------------- embeddings
@@ -905,7 +1282,7 @@ impl Bf16Blocks {
 
     fn prefill_attention(&self, q: &Tensor, k: &Tensor, v: &Tensor, prep: &Prepared, out: &Tensor) -> Result<()> {
         let t = &self.cfg.text;
-        for seg in &prep.plan {
+        let run_segment = |seg: &AttentionSegment| -> Result<()> {
             let tq = seg.queries.len();
             let qv = self.rows_view(q, seg.queries.start, tq, &[1, tq, t.heads, t.head_dim])?;
             let ks = self.gather_ranges(k, &seg.key_ranges)?;
@@ -914,23 +1291,51 @@ impl Bf16Blocks {
             let ks = ks.reshape(dims(&[1, tk, t.kv_heads, t.head_dim]))?;
             let vs = vs.reshape(dims(&[1, tk, t.kv_heads, t.head_dim]))?;
             let mut o = self.rows_view(out, seg.queries.start, tq, &[1, tq, t.heads, t.head_dim])?;
-            self.dense_attention(&qv, &ks, &vs, &mut o, seg.kind == SegmentKind::Causal)?;
+            self.dense_attention(&qv, &ks, &vs, &mut o, seg.kind == SegmentKind::Causal)
+        };
+        if let Some(op) = self.grouped_prefill.as_ref().filter(|_| prep.grouped_prefill) {
+            // The three middle rows and the four grouped output ranges are disjoint.
+            return op.run_with_middle(&self.ctx, [q, k, v], out, || run_segment(&prep.plan[2]));
         }
-        Ok(())
+        prep.plan.iter().try_for_each(run_segment)
     }
 
-    fn prefill(&self, mut x: Tensor, prep: &Prepared) -> Result<Vec<LayerKv>> {
+    pub(in crate::cuda_molmoact2::model) fn prefill_range(
+        &self,
+        mut state: VlmState,
+        prep: &Prepared,
+        layers: Range<usize>,
+    ) -> Result<(VlmState, Vec<LayerKv>)> {
         let t = &self.cfg.text;
         let tokens = prep.tokens;
-        let mut kv = Vec::with_capacity(t.layers);
-        for blk in &self.weights.blocks {
-            let h = self.rms(&x, &blk.attn_norm, t.eps, prep)?;
+        let mut kv = Vec::with_capacity(layers.len());
+        let (last, preceding) = self.weights.blocks.split_last().ok_or_else(|| {
+            Error::Other("MolmoAct2 prefill: missing final VLM block".into())
+        })?;
+        let include_last = layers.end == self.weights.blocks.len();
+        for i in layers.start..layers.end.min(preceding.len()) {
+            let blk = &preceding[i];
+            let x = state.residual;
+            let h = match state.normalized.take() {
+                Some(normalized) => normalized,
+                None => self.rms(&x, &blk.attn_norm, t.eps, prep)?,
+            };
+            let completion = || {
+                if prep.grouped_prefill {
+                    CaptureCompletion::current(&self.ctx)
+                } else {
+                    Ok(None)
+                }
+            };
             let q = self.linear(&h, &blk.q)?.reshape(dims(&[tokens, t.heads, t.head_dim]))?;
+            let q_done = completion()?;
             let k = self.linear(&h, &blk.k)?.reshape(dims(&[tokens, t.kv_heads, t.head_dim]))?;
+            let k_done = completion()?;
             let v = self.linear(&h, &blk.v)?.reshape(dims(&[tokens, t.kv_heads, t.head_dim]))?;
-            // Per-head Q/K RMSNorm (weighted) and half-split RoPE of the official BF16 table.
-            let q_out = self.qk_norm_rope(&q, &blk.q_norm, Qk::Query, prep)?;
-            let k_out = self.qk_norm_rope(&k, &blk.k_norm, Qk::Key, prep)?;
+            let v_done = completion()?;
+            let (q_out, k_out) = self.prefill_qk_norm_rope(
+                (&q, &blk.q_norm), (&k, &blk.k_norm), [q_done, k_done, v_done], prep,
+            )?;
             let attn = self.bf(&[tokens, t.heads, t.head_dim])?;
             if prep.has_padding {
                 // Invalid positions are not queries of any segment; define their attention output as
@@ -941,25 +1346,75 @@ impl Bf16Blocks {
             }
             self.prefill_attention(&q_out, &k_out, &v, prep, &attn)?;
             let o = self.linear(&attn.reshape(dims(&[tokens, t.heads * t.head_dim]))?, &blk.attn_out)?;
-            let x1 = self.add(&x, &o)?;
-            let n = self.rms(&x1, &blk.ff_norm, t.eps, prep)?;
-            let gate = self.activate(&self.linear(&n, &blk.gate)?, ElementwiseActivation::Silu)?;
-            let up = self.linear(&n, &blk.up)?;
-            let gu = self.bf(gate.shape().dims())?;
-            elementwise_mul(&self.ctx, &gate, &up, &gu)?;
-            let m = self.linear(&gu, &blk.down)?;
-            x = self.add(&x1, &m)?;
+            let separate = || -> Result<_> {
+                let residual = self.add(&x, &o)?;
+                let normalized = self.rms(&residual, &blk.ff_norm, t.eps, prep)?;
+                Ok((residual, normalized))
+            };
+            let dense = |weights: &DenseVlmMlp| -> Result<_> {
+                let (residual, n) = separate()?;
+                let gate = self.linear(&n, &weights.gate)?;
+                let up = self.linear(&n, &weights.up)?;
+                Ok((residual, self.linear(&silu_mul(&self.ctx, &gate, &up)?, &weights.down)?))
+            };
+            let next = &self.weights.blocks[i + 1];
+            state = match &blk.mlp {
+                VlmMlp::Dense(weights) => {
+                    let (residual, down) = dense(weights)?;
+                    VlmState::from_residual(self.add(&residual, &down)?)
+                }
+                VlmMlp::Planar(weights) if prep.planar_vlm_blocks > 0 => {
+                    let op = self.weights.vlm_planar.as_ref().ok_or_else(|| {
+                        Error::Other("MolmoAct2 VLM: missing planar SwiGLU operator".into())
+                    })?;
+                    if t.eps == 1.0e-6 {
+                        let (residual, down) = op.run_residual_rms(&self.ctx, &x, &o, &blk.ff_norm, t.eps, weights)?;
+                        // The next block needs both the rounded residual and its attention input.
+                        // The segmented graph carries both across the same VLM child edge.
+                        let (residual, normalized) = op.residual_rms(&self.ctx, &residual, &down, &next.attn_norm, t.eps)?;
+                        VlmState { residual, normalized: Some(normalized) }
+                    } else {
+                        let (residual, n) = separate()?;
+                        let down = op.run(&self.ctx, &n, weights)?;
+                        VlmState::from_residual(self.add(&residual, &down)?)
+                    }
+                }
+                VlmMlp::Planar(_) => {
+                    let weights = prep.dense_vlm_fallback.as_ref()
+                        .and_then(|fallback| fallback[i].as_ref()).ok_or_else(|| {
+                            Error::Other("MolmoAct2 VLM: missing dense fallback for packed SwiGLU".into())
+                        })?;
+                    let (residual, down) = dense(weights)?;
+                    VlmState::from_residual(self.add(&residual, &down)?)
+                }
+            };
             kv.push(LayerKv { key: k_out, value: v });
         }
-        // The final norm of the language model is not applied: only the K/V cache is consumed.
-        Ok(kv)
+        if include_last {
+            // The action expert consumes the final block's K/V, formed before attention and the MLP.
+            let h = match state.normalized.take() {
+                Some(normalized) => normalized,
+                None => self.rms(&state.residual, &last.attn_norm, t.eps, prep)?,
+            };
+            let k = self.linear(&h, &last.k)?.reshape(dims(&[tokens, t.kv_heads, t.head_dim]))?;
+            let v = self.linear(&h, &last.v)?.reshape(dims(&[tokens, t.kv_heads, t.head_dim]))?;
+            let key = self.qk_norm_rope(&k, &last.k_norm, Qk::Key, prep)?;
+            kv.push(LayerKv { key, value: v });
+        }
+        Ok((state, kv))
+    }
+
+    pub(in crate::cuda_molmoact2::model) fn encode_prefix(&self, rgb: &CudaBuffer, prep: &Prepared) -> Result<Tensor> {
+        let selected = self.vision(rgb)?;
+        let connector = self.connector(&selected, prep)?;
+        self.embed(&connector, prep)
     }
 
     /// Vision encoder -> pooling connector -> embedding merge -> 36-layer prefill.
     pub fn encode(&self, rgb: &CudaBuffer, prep: &Prepared) -> Result<Vec<LayerKv>> {
-        let selected = self.vision(rgb)?;
-        let connector = self.connector(&selected, prep)?;
-        let x = self.embed(&connector, prep)?;
-        self.prefill(x, prep)
+        let x = self.encode_prefix(rgb, prep)?;
+        let state = VlmState::from_residual(x);
+        let (_, kv) = self.prefill_range(state, prep, 0..self.weights.blocks.len())?;
+        Ok(kv)
     }
 }
