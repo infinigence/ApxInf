@@ -10,8 +10,8 @@ pub mod embedding;
 pub mod gather;
 pub mod gdn;
 pub mod gemm;
-pub mod norm;
 pub mod moe;
+pub mod norm;
 pub mod pillow_bicubic;
 pub mod pointwise;
 pub mod prefetch;
@@ -22,6 +22,7 @@ pub mod quantization;
 pub mod relative_attention;
 pub mod rope;
 pub mod sampling;
+pub mod tensor_metadata;
 pub(crate) mod validation;
 mod volume;
 pub mod whisper_frontend;
@@ -48,6 +49,11 @@ pub use attention::{
     AttentionPolicy, KvCacheAttentionArgs, KvCacheDecodeMeta, SegmentedAttentionArgs,
 };
 pub use cache::core::{append as cache_append, concat_rows, copy_tensor, reserve_prefix};
+pub use cache::write_kv_cache_token;
+pub use conv1d::vocoder::{
+    conv1d as vocoder_conv1d, conv_transpose1d, snake_beta, Conv1dArgs as VocoderConv1dArgs,
+    Conv1dPadding, ConvTranspose1dArgs, SnakeBetaArgs,
+};
 pub use conv1d::{conv1d, Conv1dAccumulation, Conv1dArgs, Conv1dSemantic};
 pub use conv2d::{conv2d, Conv2dArgs};
 pub use elementwise::add_into;
@@ -55,6 +61,8 @@ pub use elementwise::core::{
     activation as elementwise_activation, add as elementwise_add, add_bias as elementwise_add_bias,
     mul as elementwise_mul, scale as elementwise_scale, ElementwiseActivation,
 };
+pub use elementwise::{argmax_rows, fill_zero, mean_rows};
+pub use embedding::sinusoidal_embedding_table;
 pub use gather::{
     embedding_gather, gather, EmbeddingScale, GatherArgs, GatherSemantic,
     PatchGeometry as GatherPatchGeometry,
@@ -68,11 +76,10 @@ pub use gdn::{
 };
 pub use gemm::{
     gemm, gemm_bias, gemm_bias_gelu, gemm_bias_residual, gemm_geglu, gemm_gelu_exact,
-    gemm_relu_squared, gemm_swiglu,
-    gemv, gemv_bias, pack_swiglu_weight_host, BlockQuantizedSwiGluArgs, GemmArgs, GemmBiasArgs,
-    GemmBiasGeluArgs, GemmBiasResidualArgs, GemmGegluArgs, GemmNumerics, GemmPolicy,
-    GemmQuantization, GemmSwiGluArgs, GemmWeightLayout, GemvArgs, GemvBiasArgs, GemvBlockScales,
-    OutputMajorSlot, RepackedWeight, WeightVersion,
+    gemm_relu_squared, gemm_swiglu, gemv, gemv_bias, pack_swiglu_weight_host,
+    BlockQuantizedSwiGluArgs, GemmArgs, GemmBiasArgs, GemmBiasGeluArgs, GemmBiasResidualArgs,
+    GemmGegluArgs, GemmNumerics, GemmPolicy, GemmQuantization, GemmSwiGluArgs, GemmWeightLayout,
+    GemvArgs, GemvBiasArgs, GemvBlockScales, OutputMajorSlot, RepackedWeight, WeightVersion,
 };
 pub use norm::{
     channel_l2_norm, channel_l2_norm_silu, fused_add_channel_l2_norm_silu, fused_add_norm, norm,
@@ -85,7 +92,9 @@ pub use pointwise::{
 pub use prefetch::{
     l2_prefetch, l2_prefetch_join, l2_prefetch_wait, L2PrefetchTicket, L2_PREFETCH_MAX_REGIONS,
 };
-pub use preprocess::{vision_position, VisionPositionArgs};
+pub use preprocess::{
+    transpose_pad_channels, vision_position, vision_position_staged, VisionPositionArgs,
+};
 pub use quantization::{
     block_quantize, block_scale_buffer_bytes, pack_block_scales, quantization, quantize_per_tensor,
     BlockQuantizationArgs, BlockQuantizationSemantic, PackBlockScalesArgs, QuantizationArgs,
@@ -98,21 +107,20 @@ pub use rope::{
     execute_fractional_mrope as rope_apply_fractional_mrope,
     execute_fractional_mrope_into as rope_apply_fractional_mrope_into,
     execute_mrope as rope_apply_mrope, multimodal_rope, partial_rope, rms_norm_apply_precomputed,
-    rope, rotary_dim, split_grouped_qkv, split_qkv_axial_rope, split_qkv_cache,
-    split_qkv_mrope_cache, AxialRopeArgs, AxialRopeNumerics, DecodeRopeArgs, DecodeRotationArgs,
-    DecodeRotationPosition, GroupedQkvRopeArgs, MropeCacheArgs, MultimodalRopeArgs,
-    QkvCacheRopeArgs, RopeArgs, RopeSemantic,
+    rope, rotary_dim, split_grouped_qkv, split_qkv_axial_rope,
+    split_qkv_axial_rope_with_frequencies, split_qkv_cache, split_qkv_mrope_cache, AxialRopeArgs,
+    AxialRopeNumerics, DecodeRopeArgs, DecodeRotationArgs, DecodeRotationPosition,
+    GroupedQkvRopeArgs, MropeCacheArgs, MultimodalRopeArgs, QkvCacheRopeArgs, RopeArgs,
+    RopeSemantic,
 };
-pub use conv1d::vocoder::{
-    conv1d as vocoder_conv1d, conv_transpose1d, snake_beta, Conv1dArgs as VocoderConv1dArgs,
-    Conv1dPadding, ConvTranspose1dArgs, SnakeBetaArgs,
+pub use sampling::{
+    argmax, exponential_race_sample, ArgmaxArgs, ExponentialRaceArgs, EXPONENTIAL_RACE_MAX_TOP_K,
+    EXPONENTIAL_RACE_MAX_VOCAB,
 };
-pub use volume::{rgb_patch2x2, Conv3dArgs, Conv3dPolicy, PreparedConv3d, Unfold3dGeometry};
-pub use sampling::{argmax, exponential_race_sample, ArgmaxArgs, ExponentialRaceArgs,
-    EXPONENTIAL_RACE_MAX_TOP_K, EXPONENTIAL_RACE_MAX_VOCAB};
-pub use cache::write_kv_cache_token;
-pub use elementwise::{argmax_rows, fill_zero, mean_rows};
-pub use embedding::sinusoidal_embedding_table;
+pub use volume::{
+    patch_conv3d_available, prepare_patch_conv3d, rgb_patch2x2, Conv3dArgs, Conv3dPolicy,
+    PreparedConv3d, Unfold3dGeometry,
+};
 
 /// Run a fixed-shape forward pass that may tune and create native executions.
 pub fn prepare_with_session<T>(
@@ -165,6 +173,12 @@ pub use recurrence::{F64RecurrenceState, PreparedRecurrence, RecurrenceCoefficie
 mod reduction;
 pub use reduction::PreparedIndexedMean;
 
-pub use moe::{routed_moe_route,routed_moe_route_topk,routed_moe_combine,routed_moe_add_shared,routed_moe_quantized_experts,Nvfp4ExpertProjection,RoutedMoeRouteArgs,RoutedMoeRouteTopkArgs,RoutedMoeCombineArgs,RoutedMoeAddSharedArgs,RoutedMoeNvfp4ExpertsArgs,RoutedMoeConfig};
+pub use moe::{
+    routed_moe_add_shared, routed_moe_combine, routed_moe_quantized_experts, routed_moe_route,
+    routed_moe_route_topk, Nvfp4ExpertProjection, RoutedMoeAddSharedArgs, RoutedMoeCombineArgs,
+    RoutedMoeConfig, RoutedMoeNvfp4ExpertsArgs, RoutedMoeRouteArgs, RoutedMoeRouteTopkArgs,
+};
 
-pub use moe::{route_topk_reference,combine_reference as routed_moe_combine_reference};
+pub use moe::{combine_reference as routed_moe_combine_reference, route_topk_reference};
+
+pub use attention::PreparedBf16Attention;

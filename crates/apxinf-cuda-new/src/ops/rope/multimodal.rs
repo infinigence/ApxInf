@@ -23,6 +23,9 @@ pub enum AxialRopeNumerics {
     Flexible,
     /// Round biased Q/K inputs to BF16 before applying the rotation.
     RoundedInput,
+    /// Reciprocal positive-power frequencies and separately rounded FP32
+    /// rotation products/sums, followed by the BF16 output boundary.
+    StagedFp32,
 }
 
 pub struct AxialRopeArgs<'a> {
@@ -110,6 +113,7 @@ fn normalize_axial(ctx: &CudaContext, args: AxialRopeArgs<'_>) -> Result<Normali
     let (semantic, convention) = match args.numerics {
         AxialRopeNumerics::Flexible => (3, abi::CONVENTION_HALF_SPLIT_AXIAL),
         AxialRopeNumerics::RoundedInput => (5, abi::CONVENTION_HALF_SPLIT_AXIAL_ROUNDED_INPUT),
+        AxialRopeNumerics::StagedFp32 => (3, abi::CONVENTION_HALF_SPLIT_AXIAL_STAGED_FP32),
     };
     let spec = abi::Spec {
         version: abi::SPEC_VERSION,
@@ -349,6 +353,38 @@ fn normalize_multimodal(ctx: &CudaContext, args: MultimodalRopeArgs<'_>) -> Resu
         bindings,
         storage: vec![data, positions],
     })
+}
+
+/// Axial QKV split using a device F32 inverse-frequency vector, one value
+/// per quarter-head position. The FP32 products and sums round separately.
+pub fn split_qkv_axial_rope_with_frequencies(
+    ctx: &CudaContext,
+    args: AxialRopeArgs<'_>,
+    frequencies: &Tensor,
+) -> Result<()> {
+    if args.numerics != AxialRopeNumerics::StagedFp32 {
+        return Err(invalid(
+            "inverse-frequency axial RoPE requires staged FP32 numerics",
+        ));
+    }
+    let mut normalized = normalize_axial(ctx, args)?;
+    let count = normalized.spec.head_dim as usize / 4;
+    if frequencies.shape().dims() != [count] {
+        return Err(invalid(
+            "axial RoPE requires one frequency per quarter-head position",
+        ));
+    }
+    let frequencies = tensor_storage(ctx, frequencies, DType::F32, count)?;
+    normalized.spec.rotary_convention = abi::CONVENTION_HALF_SPLIT_AXIAL_FREQUENCIES;
+    normalized.bindings.rotation_table = frequencies.ptr();
+    for buffer in normalized
+        .storage
+        .iter()
+        .chain(std::iter::once(&frequencies))
+    {
+        crate::workspace::retain_buffer(buffer);
+    }
+    launch::execute(ctx, normalized)
 }
 
 pub fn split_qkv_axial_rope(ctx: &CudaContext, args: AxialRopeArgs<'_>) -> Result<()> {

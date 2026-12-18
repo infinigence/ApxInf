@@ -15,6 +15,14 @@ void apxinf_unfold3d_destroy(void* execution);
 #ifdef __cplusplus
 extern "C" {
 #endif
+/* Independent NCDHW volumes, each convolved to one BF16 row with its
+ * full-volume kernel. Bias belongs after the convolution output rounding. */
+uint32_t apxinf_patch_conv3d_available(apxinf_runtime_t runtime);
+apxinf_status_t apxinf_patch_conv3d_prepare(
+    apxinf_runtime_t runtime, const int32_t* shape, int32_t output_channels,
+    const apxinf_conv3d_bindings_t* bindings,
+    void* workspace, uint64_t workspace_bytes, void** execution);
+
 apxinf_status_t apxinf_conv3d_prepare(apxinf_runtime_t runtime,
     const apxinf_conv3d_spec_t* spec, const apxinf_conv3d_policy_t* policy,
     const apxinf_conv3d_bindings_t* bindings, void** execution);

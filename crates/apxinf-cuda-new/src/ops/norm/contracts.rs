@@ -115,6 +115,10 @@ pub enum NormNumerics {
     /// Round LayerNorm, (1 + scale), their product, and shifted result to BF16;
     /// for a grouped gated residual, round the product before residual addition.
     StagedBf16,
+    /// Four-lane Welford cascade, F32 moments and fused affine, BF16 output.
+    Welford4F32,
+    /// Four consecutive values per lane and a four-warp FP32 Welford reduction.
+    WarpWelfordF32,
 }
 
 impl NormNumerics {
@@ -124,6 +128,8 @@ impl NormNumerics {
             Self::StableDecode => 1,
             Self::StablePlanning => 2,
             Self::StagedBf16 => 3,
+            Self::Welford4F32 => 4,
+            Self::WarpWelfordF32 => 5,
         }
     }
 }
@@ -502,6 +508,28 @@ pub(crate) fn normalize(ctx: &CudaContext, args: RawArgs<'_>) -> Result<Normaliz
             "F32 Norm is supported only for stable decode RMSNorm",
         ));
     }
+    if matches!(
+        args.numerics,
+        NormNumerics::Welford4F32 | NormNumerics::WarpWelfordF32
+    ) && (operation != Operation::Norm
+        || statistic != Statistic::Layer
+        || affine != AffineKind::Weight
+        || gate != GateKind::None
+        || args.quantization != Quantization::None
+        || args.input.dtype() != DType::BF16
+        || args.weight_offset
+        || args.bias.is_some()
+        || cols
+            % (if args.numerics == NormNumerics::Welford4F32 {
+                8
+            } else {
+                4
+            })
+            != 0
+        || cols > 32768)
+    {
+        return Err(invalid("Welford numerics require plain unquantized BF16 weighted LayerNorm with compatible width at most 32768"));
+    }
     if args.numerics == NormNumerics::StableDecode
         && !((operation == Operation::Norm
             && statistic == Statistic::Rms
@@ -519,9 +547,7 @@ pub(crate) fn normalize(ctx: &CudaContext, args: RawArgs<'_>) -> Result<Normaliz
             "StableDecode numerics supports plain RMSNorm or unbiased BF16 residual RMSNorm only",
         ));
     }
-    if args.bias_order == BiasOrder::BiasThenResidual
-        && dtype != DType::BF16
-        && dtype != DType::F16
+    if args.bias_order == BiasOrder::BiasThenResidual && dtype != DType::BF16 && dtype != DType::F16
     {
         return Err(invalid(
             "BiasThenResidual order is F16/BF16-only because its intermediate rounding is part of the contract",

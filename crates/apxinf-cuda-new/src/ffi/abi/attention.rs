@@ -218,3 +218,29 @@ mod fixed_launchers {
     }
 }
 pub(crate) use fixed_launchers::*;
+
+unsafe extern "C" {
+    pub(crate) fn apxinf_materialized_bf16_attention_prepare(
+        runtime: super::types::Runtime,
+        stream: super::types::CudaStream,
+        workspace: *mut std::ffi::c_void,
+        bytes: usize,
+        execution: *mut *mut std::ffi::c_void,
+    ) -> i32;
+    pub(crate) fn apxinf_materialized_bf16_attention_destroy(execution: *mut std::ffi::c_void);
+    pub(crate) fn apxinf_materialized_bf16_attention_enqueue(
+        execution: *mut std::ffi::c_void,
+        q: *const std::ffi::c_void,
+        k: *const std::ffi::c_void,
+        v: *const std::ffi::c_void,
+        output: *mut std::ffi::c_void,
+        scores: *mut std::ffi::c_void,
+        probabilities: *mut std::ffi::c_void,
+        weighted: *mut std::ffi::c_void,
+        tokens: i32,
+        heads: i32,
+        dim: i32,
+        value_stride: i32,
+        scale: f32,
+    ) -> i32;
+}
