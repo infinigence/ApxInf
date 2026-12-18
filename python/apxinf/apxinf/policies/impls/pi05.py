@@ -98,7 +98,7 @@ from ...processors.transforms import (
 )
 from ..registry import register_policy
 
-__all__ = ["Pi05Policy"]
+__all__ = ["Pi05Policy", "Pi05FlashVlaPolicy"]
 
 _LOGGER = logging.getLogger("apxinf.policies.pi05")
 
@@ -175,6 +175,31 @@ def _normalization_metadata(plan) -> Mapping[str, str]:
 class Pi05Policy:
     """Compose a pre pipeline + a bare model + a post pipeline into one call."""
 
+    #: What this policy reports as its model type. A subclass that changes the
+    #: decoding schedule overrides it, so a run ledger keyed on
+    #: ``metadata["model_type"]`` cannot conflate the two.
+    model_type = "pi05"
+    #: Whether to right-pad `token_ids` with an explicit `attention_mask`, in the
+    #: shape of official `TokenizerProcessorStep(padding="max_length")`, so
+    #: discretized-state prompts never change shape and rebuild the HIP graph.
+    pad_tokens = False
+    #: Lengths `pad_tokens` pads to, smallest first; `max_token_len` is appended
+    #: so the ladder always ends at the tokenizer's own cap. The plan cache is
+    #: keyed on the padded length, so a ladder with few rungs is what keeps the
+    #: graph from being rebuilt: one rung per prompt-length class, not one per
+    #: prompt.
+    #:
+    #: The official reference pads every prompt to `tokenizer_max_length` (200)
+    #: because that is the only length its `torch.compile` + CUDA-graph capture
+    #: sees. Padding shorter is numerically identical here and cheaper: the mask
+    #: makes padding keys invisible to attention (`att_2d` is ANDed with
+    #: `pad[q] & pad[k]` in `build_attention_mask_and_position_ids`) and
+    #: `position_ids = cumsum(pad_masks) - 1` gives padding tokens no RoPE
+    #: position, so a padded row contributes nothing but arithmetic. Every
+    #: linear layer still runs on the padded rows, which is why the rung sits
+    #: just above the longest real prompt rather than at the cap.
+    pad_buckets: Sequence[int] = (64, 128)
+
     def __init__(
         self,
         model_runner: ModelRunnerProtocol,
@@ -238,7 +263,7 @@ class Pi05Policy:
     ) -> dict:
         """Return metadata derived from the policy's active model and pipelines."""
         return {
-            "model_type": "pi05",
+            "model_type": self.model_type,
             "action_horizon": model_runner.action_horizon,
             "action_dim": self.action_dim_out,
             "model_action_dim": model_runner.action_dim,
@@ -838,7 +863,28 @@ class Pi05Policy:
         )
         return self.calibrate_observation(observation, noise=noise)
 
-    def infer(self, observation: Mapping[str, Any], *, noise: Optional[np.ndarray] = None) -> dict:
+    def _pad_length(self, real_len: int, max_len: int) -> int:
+        """The rung to pad `real_len` tokens to: the smallest one that fits.
+
+        `max_len` is appended so a prompt longer than every declared rung still
+        pads to the tokenizer's cap rather than being truncated. A prompt that
+        already reaches its rung is returned unchanged, which is what makes the
+        caller's `real_len < pad_len` test the only place padding happens.
+        """
+        rungs = sorted({int(b) for b in self.pad_buckets if 0 < int(b) < max_len})
+        rungs.append(max_len)
+        for rung in rungs:
+            if real_len <= rung:
+                return rung
+        return max_len
+
+    def infer(
+        self,
+        observation: Mapping[str, Any],
+        *,
+        noise: Optional[np.ndarray] = None,
+        rtc: Optional[Mapping[str, Any]] = None,
+    ) -> dict:
         """Run pre-pipeline -> model_runner -> post-pipeline on one raw observation dict.
 
         Returns ``actions`` (unnormalized ``float32`` ``[horizon, action_dim]``),
@@ -854,11 +900,51 @@ class Pi05Policy:
         rgb, token_ids, selected_noise, data = self._model_inputs(observation, noise)
 
         # model: the policy's own middle step (not a pipeline stage)
+        attention_mask = None
+        if self.pad_tokens:
+            real_len = len(token_ids)
+            max_len = int(getattr(self.model_runner, "max_token_len", real_len))
+            pad_len = self._pad_length(real_len, max_len)
+            if real_len < pad_len:
+                padded_ids = np.zeros(pad_len, dtype=np.uint32)
+                padded_ids[:real_len] = token_ids
+                attention_mask = np.zeros(pad_len, dtype=np.uint8)
+                attention_mask[:real_len] = 1
+                token_ids = padded_ids
+            else:
+                attention_mask = np.ones(real_len, dtype=np.uint8)
+
         model_started = time.perf_counter()
-        normalized = np.asarray(
-            self.model_runner.infer_rgb(rgb, "nhwc", token_ids, selected_noise), dtype=np.float32
-        )
+        if rtc is not None:
+            prev_remaining = np.ascontiguousarray(rtc["prev_remaining"], dtype=np.float32)
+            normalized = np.asarray(
+                self.model_runner.infer_rgb_rtc_approx(
+                    rgb,
+                    "nhwc",
+                    token_ids,
+                    prev_remaining,
+                    int(rtc["delay_steps"]),
+                    float(rtc.get("guidance_clip", 1.0)),
+                    noise=selected_noise,
+                    attention_mask=attention_mask,
+                    execution_horizon=int(rtc.get("execution_horizon", 10)),
+                ),
+                dtype=np.float32,
+            )
+        elif attention_mask is not None:
+            normalized = np.asarray(
+                self.model_runner.infer_rgb(
+                    rgb, "nhwc", token_ids, selected_noise, attention_mask=attention_mask
+                ),
+                dtype=np.float32,
+            )
+        else:
+            normalized = np.asarray(
+                self.model_runner.infer_rgb(rgb, "nhwc", token_ids, selected_noise),
+                dtype=np.float32,
+            )
         model_ms = (time.perf_counter() - model_started) * 1000.0
+        normalized = self._streaming_cold_start(normalized)
 
         expected = (self.model_runner.action_horizon, self.model_runner.action_dim)
         if normalized.shape != expected:
@@ -896,6 +982,70 @@ class Pi05Policy:
     def action_horizon(self) -> int:
         """Number of actions in one predicted chunk."""
         return self.model_runner.action_horizon
+
+    def reset(self) -> None:
+        """Start a new episode: drop any state the model carries across calls.
+
+        A streaming checkpoint keeps a buffer of half-denoised action chunks
+        alive between inferences, so the first chunk of a new episode would
+        otherwise be denoised out of the previous episode's leftovers. A model
+        that carries nothing across calls has nothing to drop.
+        """
+        reset = getattr(self.model_runner, "reset_state", None)
+        if callable(reset):
+            reset()
+
+    def _streaming_cold_start(self, normalized: np.ndarray) -> np.ndarray:
+        """Substitute the cold-start chunk while a streaming buffer is filling.
+
+        The engine emits zeros for the first ``slots - 1`` inferences of an
+        episode, because no chunk has finished denoising yet. Ask the runtime
+        which step just ran rather than counting here, so a plan rebuilt
+        underneath the policy cannot leave the two out of step.
+        """
+        # `stream_state` is a PyO3 property, so this is the value itself — a
+        # `(slots, step)` tuple, or None for a model that keeps no such state.
+        current = getattr(self.model_runner, "stream_state", None)
+        if current is None:
+            return normalized
+        slots, step = current
+        if step >= slots:
+            return normalized
+        return self._cold_start_normalized(normalized)
+
+    def _cold_start_normalized(self, normalized: np.ndarray) -> np.ndarray:
+        """The normalized chunk whose unnormalized form is exactly zero.
+
+        The reference implementation's ``zero_delta`` cold start sends a zero
+        delta in the deployable domain. The unnormalizer is affine per
+        dimension, so that value is ``-offset / slope`` in normalized space.
+        Solving it by probing the real unnormalizer at 0 and 1 keeps this right
+        for either normalization mode and for whatever ``eps`` the checkpoint
+        declares, without reaching into the step's internals.
+        """
+        step = self._find_step(self.output_pipeline, "unnormalize")
+        unnormalizer = getattr(step, "unnormalizer", None)
+        if unnormalizer is None:
+            raise ValueError(
+                "a streaming checkpoint needs an 'unnormalize' step in its output "
+                "pipeline: the cold-start chunk is defined in the deployable domain "
+                "and has to be mapped back into the normalized one"
+            )
+        width = int(unnormalizer.width)
+        if width > normalized.shape[-1]:
+            raise ValueError(
+                f"unnormalizer width {width} exceeds the model's action width "
+                f"{normalized.shape[-1]}"
+            )
+        probe = np.zeros((2, width), dtype=np.float32)
+        probe[1] = 1.0
+        mapped = np.asarray(unnormalizer(probe), dtype=np.float64)
+        offset, slope = mapped[0], mapped[1] - mapped[0]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            zero_delta = np.where(np.abs(slope) > 1e-12, -offset / slope, 0.0)
+        cold = np.zeros_like(normalized)
+        cold[:, :width] = zero_delta.astype(normalized.dtype, copy=False)
+        return cold
 
     def close(self) -> None:
         close = getattr(self.model_runner, "close", None)
@@ -955,6 +1105,41 @@ class Pi05Policy:
             "Pi05Policy: cannot infer action_dim from output_pipeline "
             f"{output_pipeline.names}; pass action_dim= explicitly"
         )
+
+
+@register_policy("pi05-flashvla")
+class Pi05FlashVlaPolicy(Pi05Policy):
+    """π0.5 with FlashVLA streaming action decoding.
+
+    The model keeps a buffer of ``num_buffer_slots`` staggered, half-denoised
+    action chunks and advances all of them in one forward pass, emitting one
+    finished chunk per inference instead of running the flow loop ten times.
+    Everything else — the pre/post pipelines, the prompt, the normalization —
+    is :class:`Pi05Policy`\'s.
+
+    Two things differ from a plain π0.5 checkpoint:
+
+    * ``discrete_state`` defaults to on, because the FlashVLA LIBERO checkpoint
+      declares ``state_cond: false`` and feeds proprioception through the
+      prompt. An explicit ``discrete_state=`` still wins.
+    * The first ``num_buffer_slots - 1`` inferences of an episode return no
+      chunk at all. :meth:`Pi05Policy.infer` substitutes a zero delta for
+      them, and :meth:`Pi05Policy.reset` has to be called at every episode
+      boundary or the buffer carries the previous episode\'s denoising state
+      into the next one.
+    """
+
+    model_type = "pi05-flashvla"
+    pad_tokens = True
+
+    @classmethod
+    def from_pretrained(cls, model_dir, **kwargs):
+        # `model_name` is what AutoModel routes on, and `AutoPolicy` does not
+        # pass it: without this the FlashVLA checkpoint would load as a plain
+        # pi05 and run the ten-step loop under a FlashVLA name.
+        kwargs.setdefault("model_name", "pi05-flashvla")
+        kwargs.setdefault("discrete_state", True)
+        return super().from_pretrained(model_dir, **kwargs)
 
 
 def _default_image_keys(num_views: int) -> Tuple[str, ...]:

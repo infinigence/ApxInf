@@ -25,7 +25,7 @@ use crate::registry;
 use crate::tts_trait::{GeneratedAudio, TtsRequest, TtsTrait};
 use crate::video::{GeneratedVideo, VideoRequest, VideoRuntime};
 use crate::vla::{
-    Action, ExecutionPolicy, InferenceSpec, PreparedInference, VlaRequest, VlaRuntime,
+    Action, ExecutionPolicy, InferenceSpec, PreparedInference, RtcApproxRequest, VlaRequest, VlaRuntime,
 };
 
 /// User-level precision policy. Hardware/tactic dispatch remains in kernels.
@@ -93,6 +93,15 @@ pub struct LoadOptions {
     pub d3_text_profile_token_budget: Option<usize>,
     /// Serve fewer camera views than the checkpoint declares.
     pub num_views: Option<usize>,
+    /// Flow-matching denoising step count, overriding the checkpoint's
+    /// schedule. `None` keeps the checkpoint's own value. Families loaded
+    /// through the registry read this field directly; PI0.5 applies the same
+    /// knob through its frontend `config`.
+    pub num_flow_steps: Option<usize>,
+    /// Action chunk length, overriding the checkpoint's horizon. `None`
+    /// keeps the checkpoint's own value; the family validates the result
+    /// against its own limits.
+    pub action_horizon: Option<usize>,
     /// Explicit architecture config, overriding any on-disk `config.json`.
     pub config: Option<Pi05Config>,
     /// When set, load deterministic random weights instead of a checkpoint.
@@ -436,6 +445,15 @@ impl LoadedModel {
         self.vla()?.infer_host_f32(request)
     }
 
+    /// Run a VLA inference with RLinf-style approximate RTC guidance.
+    pub fn infer_rtc_approx_host_f32(
+        &self,
+        request: &VlaRequest<'_>,
+        rtc: &RtcApproxRequest<'_>,
+    ) -> Result<Vec<f32>> {
+        self.vla()?.infer_rtc_approx_host_f32(request, rtc)
+    }
+
     /// Run a VLA inference with optional model-local phase timings.
     pub fn infer_host_f32_profiled(
         &self,
@@ -581,16 +599,24 @@ impl AutoModel {
             .map_err(|error| Error::Other(format!("read {}: {error}", config_path.display())))?;
         let config: serde_json::Value = serde_json::from_str(&raw)
             .map_err(|error| Error::Other(format!("parse {}: {error}", config_path.display())))?;
-        let model_type = config
-            .get("model_type")
-            .or_else(|| config.get("type").filter(|value| *value == "pi05"))
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| {
-                Error::Other(format!(
-                    "{} does not contain a string model_type",
-                    config_path.display()
-                ))
-            })?;
+        let model_type = match config.get("model_type").and_then(serde_json::Value::as_str) {
+            Some(name) => name,
+            // FlashVLA checkpoints are LeRobot policy exports: they name
+            // themselves under `type` and carry no `model_type`. Only these
+            // two spellings are read here, so no other checkpoint's `type`
+            // field — a layer type, a dtype — starts being mistaken for a
+            // registry name.
+            None => match config.get("type").and_then(serde_json::Value::as_str) {
+                Some("pi05") => "pi05",
+                Some("pi05-flashvla") => "pi05-flashvla",
+                _ => {
+                    return Err(Error::Other(format!(
+                        "{} does not contain a string model_type",
+                        config_path.display()
+                    )))
+                }
+            },
+        };
         Ok(model_type.to_owned())
     }
 
@@ -632,6 +658,25 @@ impl AutoModel {
             #[cfg(not(feature = "dcu"))]
             return Err(Error::Other(
                 "DCU support not compiled in; enable the dcu feature".into(),
+            ));
+        }
+
+        if model_name == "pi05-flashvla" {
+            // Streaming action decoding lives only in the HIP port. Loading it
+            // anywhere else would silently run the ten-step loop instead, so
+            // say so rather than return answers from a different model.
+            //
+            // The config comes from the checkpoint's own config.json, not from
+            // `hip_pi05_config`: the portable frontend has no streaming fields,
+            // so converting through it would drop `num_buffer_slots` and run
+            // the ten-step loop under a FlashVLA name.
+            #[cfg(feature = "hip")]
+            if matches!(device, Device::Hip(_)) {
+                return crate::hip_pi05::load(path, device, options, None);
+            }
+            return Err(Error::Other(
+                "pi05-flashvla requires HIP: streaming action decoding is implemented only there"
+                    .into(),
             ));
         }
 
@@ -895,6 +940,11 @@ fn hip_pi05_config(frontend: &crate::pi05::Pi05Config) -> crate::hip_pi05::Confi
         time_max_period: frontend.time_max_period,
         language: gemma(&frontend.language),
         action_expert: gemma(&frontend.action_expert),
+        // The portable frontend cannot express streaming, so a config built
+        // through here is the ten-step loop. A FlashVLA checkpoint reaches
+        // `load` with `None` instead, which reads its own config.json.
+        num_buffer_slots: None,
+        cold_start_mode: "zero_delta".to_string(),
     }
 }
 
@@ -934,7 +984,7 @@ fn dcu_pi05_config(frontend: &crate::pi05::Pi05Config) -> crate::dcu_pi05::Confi
 }
 
 fn family_name(model_name: &str) -> &str {
-    for suffix in ["-cuda", "-hip", "-dcu", "-cpu", "-mlx"] {
+    for suffix in ["-cuda", "-hip", "-dcu", "-cpu", "-mlx", "-flashvla"] {
         if let Some(stem) = model_name.strip_suffix(suffix) {
             return stem;
         }
