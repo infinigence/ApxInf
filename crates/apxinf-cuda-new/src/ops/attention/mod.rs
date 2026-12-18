@@ -11,13 +11,14 @@ pub use contracts::{
     AttentionArgs, AttentionInput, AttentionMask, AttentionNumerics, AttentionPolicy,
 };
 pub use gates::{
-    apply_output_gate, split_query_and_gate, OutputGateArgs, OutputGateNumerics, OutputGateSource,
+    OutputGateArgs, OutputGateNumerics, OutputGateSource, apply_output_gate, split_query_and_gate,
 };
 pub use kv_cache_attention::{
-    decode_attention, decode_attention_workspace_bytes, kv_cache_attention, KvCacheAttentionArgs,
-    KvCacheDecodeMeta,
+    KvCacheAttentionArgs, KvCacheDecodeMeta, KvCacheDecodePositions, decode_attention,
+    decode_attention_dynamic, decode_attention_dynamic_workspace_bytes,
+    decode_attention_workspace_bytes, kv_cache_attention,
 };
-pub use segmented_attention::{segmented_attention, SegmentedAttentionArgs};
+pub use segmented_attention::{SegmentedAttentionArgs, segmented_attention};
 pub use softmax::softmax;
 
 #[cfg(test)]

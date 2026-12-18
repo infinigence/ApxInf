@@ -49,6 +49,8 @@ pub mod profiling;
 pub mod cuda_qwen3_asr;
 #[cfg(feature = "cuda")]
 pub mod qwen38;
+#[cfg(feature = "cuda")]
+pub mod cuda_qwen3_tts;
 pub mod qwen3vl;
 pub mod qwen_drive;
 pub mod registry;
@@ -77,8 +79,9 @@ pub use debug::{DebugCapture, DebugConfig};
 pub use image::{GeneratedImage, ImageRequest, ImageRuntime};
 pub use video::{GeneratedVideo, VideoRequest, VideoRuntime};
 pub use tts_trait::{
-    GeneratedAudio, GptSovitsInputs, PreparedTts, TtsCacheConfig, TtsCacheInfo, TtsContract,
-    TtsExtension, TtsRequest, TtsTrait, TtsSampling, TtsSpec, gpt_sovits_inputs,
+    GeneratedAudio, GptSovitsInputs, PreparedTts, Qwen3TtsBaseInputs, TtsCacheConfig, TtsCacheInfo,
+    TtsContract, TtsExtension, TtsRequest, TtsRequestSpec, TtsTrait, TtsSampling, TtsSpec,
+    gpt_sovits_inputs,
 };
 pub use generation_config::{GenerationConfigSource, GenerationOptions, SamplingMode};
 #[cfg(feature = "cuda")]

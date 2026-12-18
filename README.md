@@ -401,6 +401,13 @@ runtime to `apxinf-cuda-new`; they are pending re-measurement.
 | RTX 4090 | BF16 | 39.95 ms | 25.0 Hz |
 
 
+### Qwen3-TTS
+
+The native CUDA runtime synthesizes 24 kHz mono speech with Qwen3-TTS
+1.7B Base from reference audio, its transcript and target text. See
+[Qwen3-TTS Base](doc/qwen3-tts.md) for the Rust and Python APIs and benchmark procedure.
+
+
 ## Port a new model with an agent
 
 `skills/model-port-workflow` drives the whole sequence.

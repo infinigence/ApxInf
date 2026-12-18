@@ -3,9 +3,14 @@
 #include "../../kernels/custom/conv1d.cuh"
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <chrono>
 #include <memory>
+#include <map>
 #include <string>
 #include <algorithm>
+#include <cmath>
 #include <vector>
 #ifdef APXINF_CONV1D_CUDNN
 #include <cudnn.h>
@@ -19,6 +24,20 @@ namespace kernels = apxinf::conv1d::kernels;
 
 constexpr int kConvThreads = 256;
 constexpr int kMaxBlocks = 65535;
+
+bool dump_candidates() {
+  static const bool enabled = std::getenv("APXINF_CONV1D_CANDIDATES") != nullptr;
+  return enabled;
+}
+
+void print_spec(const apxinf_conv1d_spec_t& s, const char* tag) {
+  std::fprintf(stderr,
+      "[cand] %s sem=%d in=%lldx%lld out=%lldx%lld k=%lld s=%lld p=%lld d=%lld g=%lld n=%lld\n",
+      tag, int(s.semantic), (long long)s.in_length, (long long)s.in_channels,
+      (long long)s.out_length, (long long)s.out_channels, (long long)s.kernel,
+      (long long)s.stride, (long long)s.padding, (long long)s.dilation,
+      (long long)s.groups, (long long)s.batch);
+}
 
 bool valid_alignment(uint32_t alignment) {
   return alignment <= 256 && alignment != 0 &&
@@ -178,6 +197,18 @@ cudaError_t launch(const apxinf_conv1d_spec_t& spec,
 #ifdef APXINF_CONV1D_CUDNN
 // Backend graph objects and bindings have the same lifetime as the prepared
 // convolution. Enqueue uses the finalized plan and never creates descriptors.
+struct CudnnStreamHandle {
+  explicit CudnnStreamHandle(int device) : device(device) {}
+  ~CudnnStreamHandle() {
+    if (handle) {
+      cudaSetDevice(device);
+      cudnnDestroy(handle);
+    }
+  }
+  int device;
+  cudnnHandle_t handle = nullptr;
+};
+
 struct CudnnBackendState {
   std::vector<cudnnBackendDescriptor_t> descriptors;
   cudnnBackendDescriptor_t plan = nullptr;
@@ -196,6 +227,14 @@ struct CudnnBackendState {
       throw;
     }
     return descriptor;
+  }
+
+  void remove(cudnnBackendDescriptor_t descriptor) {
+    const auto it = std::find(descriptors.begin(), descriptors.end(), descriptor);
+    if (it != descriptors.end()) {
+      cudnnBackendDestroyDescriptor(*it);
+      descriptors.erase(it);
+    }
   }
 
   ~CudnnBackendState() {
@@ -243,6 +282,7 @@ struct apxinf_conv1d_execution {
    * deterministic channel-last engine keeps the NCHW path instead (see
    * prepare_cudnn), so enqueue dispatches on this and not on the spec. */
   bool channel_last = false;
+  std::shared_ptr<CudnnStreamHandle> handle_owner;
   std::unique_ptr<CudnnBackendState> backend;
   cudnnHandle_t handle = nullptr;
   cudnnTensorDescriptor_t input_desc = nullptr;
@@ -260,6 +300,9 @@ struct apxinf_conv1d_execution {
   void* weight_krsc = nullptr;
   void* workspace = nullptr;
   size_t workspace_bytes = 0;
+  size_t input_ncl_bytes = 0;
+  size_t output_ncl_bytes = 0;
+  bool borrowed_scratch = false;
 #endif
   ~apxinf_conv1d_execution() {
     cudaSetDevice(device);
@@ -267,15 +310,16 @@ struct apxinf_conv1d_execution {
     if (output_temporal) cudaFree(output_temporal);
 #ifdef APXINF_CONV1D_CUDNN
     backend.reset();
-    if (workspace) cudaFree(workspace);
-    if (input_ncl) cudaFree(input_ncl);
-    if (output_ncl) cudaFree(output_ncl);
+    if (!borrowed_scratch) {
+      if (workspace) cudaFree(workspace);
+      if (input_ncl) cudaFree(input_ncl);
+      if (output_ncl) cudaFree(output_ncl);
+    }
     if (weight_krsc) cudaFree(weight_krsc);
     if (conv_desc) cudnnDestroyConvolutionDescriptor(conv_desc);
     if (filter_desc) cudnnDestroyFilterDescriptor(filter_desc);
     if (output_desc) cudnnDestroyTensorDescriptor(output_desc);
     if (input_desc) cudnnDestroyTensorDescriptor(input_desc);
-    if (handle) cudnnDestroy(handle);
 #endif
   }
 };
@@ -355,6 +399,191 @@ void check_cudnn(cudnnStatus_t status) {
   }
 }
 
+std::shared_ptr<CudnnStreamHandle> acquire_cudnn_handle(int device, cudaStream_t stream) {
+  using Key = std::pair<int, uintptr_t>;
+  thread_local std::map<Key, std::weak_ptr<CudnnStreamHandle>> handles;
+  const Key key{device, reinterpret_cast<uintptr_t>(stream)};
+  for (auto it = handles.begin(); it != handles.end();) {
+    if (it->second.expired()) it = handles.erase(it);
+    else ++it;
+  }
+  if (const auto it = handles.find(key); it != handles.end()) {
+    if (auto owner = it->second.lock()) return owner;
+  }
+  auto owner = std::make_shared<CudnnStreamHandle>(device);
+  check_cudnn(cudnnCreate(&owner->handle));
+  check_cudnn(cudnnSetStream(owner->handle, stream));
+  handles[key] = owner;
+  return owner;
+}
+
+bool verify_enabled() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("APXINF_CONV1D_VERIFY");
+    return value != nullptr && std::string(value) == "1";
+  }();
+  return enabled;
+}
+
+/* Bounds of the prepare-time numeric gate. Codec outputs span four orders of
+ * magnitude (0.68 to 5.0e4), so an absolute-only bound cannot serve them: at
+ * 5e4 a single bf16 ulp is already 128. Each bound therefore carries a relative
+ * term scaled by the reference plus an absolute floor that keeps near-zero
+ * outputs checkable. 2% leaves a correct engine 2.5 ulp of headroom, while the
+ * misplaced-engine failure is O(1) relative and still rejected. */
+constexpr double kVerifyMaxAbs = 2e-2;
+constexpr double kVerifyMaxRel = 2e-2;
+constexpr double kVerifyRmsAbs = 1e-3;
+constexpr double kVerifyRmsRel = 2e-2;
+/* A prepare-time cap on how many candidates of one conv are executed and
+ * compared; the canonical order decides which ones are reached. */
+constexpr int kVerifyAttempts = 8;
+
+/* The gate runs once per new process and binding: one baseline capture plus one
+ * host round-trip per candidate, all in double on the CPU. Its cost is recorded
+ * as verify_ms in the summary so a later round can size kVerifyAttempts (or a
+ * per-shape recipe cache) from measurement instead of a guess. */
+struct GateClock {
+  std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+  double milliseconds() const {
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    return std::chrono::duration<double, std::milli>(elapsed).count();
+  }
+};
+
+std::string format_ms(double milliseconds) {
+  char text[32];
+  std::snprintf(text, sizeof(text), "%.1f", milliseconds);
+  return text;
+}
+
+double host_value(float value) { return double(value); }
+double host_value(__half value) { return double(__half2float(value)); }
+double host_value(__nv_bfloat16 value) { return double(__bfloat162float(value)); }
+
+struct VerifyStats {
+  double max_abs = 0.0;
+  double rms = 0.0;
+  double reference_max = 0.0;
+  double reference_rms = 0.0;
+  bool ok = false;
+};
+
+/* The direct baseline kernel of each semantic: one thread per output element of
+ * the caller's [batch, out_length, out_channels] channel-last tensor, float
+ * accumulation and a single rounding to the caller's dtype. Zero fill outside
+ * the input boundary. A transposed convolution dispatches to its own kernel,
+ * whose parameter list is identical. */
+template <class T>
+void launch_reference(const apxinf_conv1d_execution& e, void* reference) {
+  const auto& s = e.spec;
+  const int64_t total = s.batch * s.out_length * s.out_channels;
+  const int grid = blocks_for(total);
+  const auto stream = static_cast<cudaStream_t>(e.bindings.stream);
+  if (s.semantic == APXINF_CONV1D_SEMANTIC_CONV1D) {
+    kernels::conv1d_forward<T><<<grid, kConvThreads, 0, stream>>>(
+        static_cast<const T*>(e.bindings.input),
+        static_cast<const T*>(e.bindings.weight), nullptr,
+        static_cast<T*>(reference), s.batch, s.in_length, s.in_channels,
+        s.out_channels, s.kernel, s.stride, s.padding, s.dilation, s.groups,
+        s.out_length);
+  } else {
+    kernels::conv_transpose1d_forward<T><<<grid, kConvThreads, 0, stream>>>(
+        static_cast<const T*>(e.bindings.input),
+        static_cast<const T*>(e.bindings.weight), nullptr,
+        static_cast<T*>(reference), s.batch, s.in_length, s.in_channels,
+        s.out_channels, s.kernel, s.stride, s.padding, s.dilation, s.groups,
+        s.out_length);
+  }
+}
+
+/* The baseline depends only on the caller's input, never on the candidate, so a
+ * prepare captures it once into host doubles; each probe then pays one device
+ * copy of its own output instead of a fresh baseline run and two copies. */
+template <class T>
+void capture_reference(const apxinf_conv1d_execution& e, void* device,
+                       std::vector<double>* reference) {
+  const auto& s = e.spec;
+  const size_t elements =
+      size_t(s.batch) * size_t(s.out_length) * size_t(s.out_channels);
+  std::vector<T> host(elements);
+  launch_reference<T>(e, device);
+  apxinf::framework::check_cuda(cudaGetLastError());
+  apxinf::framework::check_cuda(
+      cudaStreamSynchronize(static_cast<cudaStream_t>(e.bindings.stream)));
+  apxinf::framework::check_cuda(
+      cudaMemcpy(host.data(), device, elements * sizeof(T), cudaMemcpyDeviceToHost));
+  reference->resize(elements);
+  for (size_t i = 0; i < elements; ++i) (*reference)[i] = host_value(host[i]);
+}
+
+void build_reference(const apxinf_conv1d_execution& e,
+                     std::vector<double>* reference) {
+  const auto& s = e.spec;
+  const size_t element_bytes = s.dtype == APXINF_DTYPE_F32 ? 4 : 2;
+  const size_t elements =
+      size_t(s.batch) * size_t(s.out_length) * size_t(s.out_channels);
+  void* device = nullptr;
+  apxinf::framework::check_cuda(cudaMalloc(&device, elements * element_bytes));
+  try {
+    switch (s.dtype) {
+      case APXINF_DTYPE_F32: capture_reference<float>(e, device, reference); break;
+      case APXINF_DTYPE_F16: capture_reference<__half>(e, device, reference); break;
+      case APXINF_DTYPE_BF16:
+        capture_reference<__nv_bfloat16>(e, device, reference);
+        break;
+      default:
+        throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "unsupported Conv1d dtype");
+    }
+  } catch (...) {
+    cudaFree(device);
+    throw;
+  }
+  apxinf::framework::check_cuda(cudaFree(device));
+}
+
+template <class T>
+VerifyStats compare_reference(const apxinf_conv1d_execution& e,
+                              const std::vector<double>& reference) {
+  const size_t elements = reference.size();
+  std::vector<T> actual(elements);
+  apxinf::framework::check_cuda(
+      cudaMemcpy(actual.data(), e.bindings.output, elements * sizeof(T),
+                 cudaMemcpyDeviceToHost));
+  VerifyStats stats;
+  double sum_squares = 0.0;
+  double reference_squares = 0.0;
+  for (size_t i = 0; i < elements; ++i) {
+    const double want = reference[i];
+    const double got = host_value(actual[i]);
+    const double delta = want - got;
+    stats.reference_max = std::max(stats.reference_max, std::fabs(want));
+    stats.max_abs = std::max(stats.max_abs, std::fabs(delta));
+    sum_squares += delta * delta;
+    reference_squares += want * want;
+  }
+  stats.rms = std::sqrt(sum_squares / double(elements));
+  stats.reference_rms = std::sqrt(reference_squares / double(elements));
+  stats.ok = stats.max_abs <= kVerifyMaxAbs + kVerifyMaxRel * stats.reference_max &&
+             stats.rms <= kVerifyRmsAbs + kVerifyRmsRel * stats.reference_rms;
+  return stats;
+}
+
+/* Compares what a conv1d candidate just wrote to the caller's output against the
+ * baseline captured for this prepare. Both operands are channel-last
+ * [batch, length, channels] and cover the whole padded output, so every position
+ * is compared in place and no layout transform is involved. */
+VerifyStats verify_caller_output(const apxinf_conv1d_execution& e,
+                                 const std::vector<double>& reference) {
+  switch (e.spec.dtype) {
+    case APXINF_DTYPE_F32: return compare_reference<float>(e, reference);
+    case APXINF_DTYPE_F16: return compare_reference<__half>(e, reference);
+    case APXINF_DTYPE_BF16: return compare_reference<__nv_bfloat16>(e, reference);
+    default:
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "unsupported Conv1d dtype");
+  }
+}
+
 
 void backend_set(cudnnBackendDescriptor_t descriptor,
                  cudnnBackendAttributeName_t name,
@@ -380,6 +609,22 @@ cudnnBackendDescriptor_t backend_tensor(CudnnBackendState& state,
   return descriptor;
 }
 
+cudnnBackendDescriptor_t backend_tensor_strided(CudnnBackendState& state,
+    cudnnDataType_t dtype, int64_t id, const int64_t (&dims)[4],
+    const int64_t (&strides)[4]) {
+  const auto descriptor = state.create(CUDNN_BACKEND_TENSOR_DESCRIPTOR);
+  const int64_t alignment = 16;
+  const bool is_virtual = false;
+  backend_set(descriptor, CUDNN_ATTR_TENSOR_DATA_TYPE, CUDNN_TYPE_DATA_TYPE, 1, &dtype);
+  backend_set(descriptor, CUDNN_ATTR_TENSOR_DIMENSIONS, CUDNN_TYPE_INT64, 4, dims);
+  backend_set(descriptor, CUDNN_ATTR_TENSOR_STRIDES, CUDNN_TYPE_INT64, 4, strides);
+  backend_set(descriptor, CUDNN_ATTR_TENSOR_UNIQUE_ID, CUDNN_TYPE_INT64, 1, &id);
+  backend_set(descriptor, CUDNN_ATTR_TENSOR_BYTE_ALIGNMENT, CUDNN_TYPE_INT64, 1, &alignment);
+  backend_set(descriptor, CUDNN_ATTR_TENSOR_IS_VIRTUAL, CUDNN_TYPE_BOOLEAN, 1, &is_virtual);
+  check_cudnn(cudnnBackendFinalize(descriptor));
+  return descriptor;
+}
+
 bool prepare_cudnn_backend(apxinf_conv1d_execution& e, uint64_t workspace_limit,
                            bool channel_last) {
   const auto& s = e.spec;
@@ -387,7 +632,7 @@ bool prepare_cudnn_backend(apxinf_conv1d_execution& e, uint64_t workspace_limit,
   // from the legacy convolution algorithms. Admit this geometry independently
   // of the caller; other convolutions retain the established legacy path.
   if (s.semantic != APXINF_CONV1D_SEMANTIC_CONV1D ||
-      s.in_channels != s.groups || s.out_channels != s.in_channels) return false;
+      (s.in_channels != s.groups || s.out_channels != s.in_channels)) return false;
   // This backend describes its tensors in the NCHW scratch layout, so it cannot
   // serve a caller that binds channel-last buffers directly.
   if (channel_last) return false;
@@ -396,7 +641,7 @@ bool prepare_cudnn_backend(apxinf_conv1d_execution& e, uint64_t workspace_limit,
                      s.dtype == APXINF_DTYPE_F16 ? CUDNN_DATA_HALF : CUDNN_DATA_BFLOAT16;
   const int64_t x_dims[] = {s.batch, s.in_channels, 1, s.in_length};
   const int64_t y_dims[] = {s.batch, s.out_channels, 1, s.out_length};
-  const int64_t w_dims[] = {s.out_channels, 1, 1, s.kernel};
+  const int64_t w_dims[] = {s.out_channels, s.in_channels / s.groups, 1, s.kernel};
   const auto x = backend_tensor(*state, dtype, 1, x_dims, 16);
   const auto w = backend_tensor(*state, dtype, 2, w_dims,
       std::min<int64_t>(16, s.weight_alignment));
@@ -492,15 +737,329 @@ bool prepare_cudnn_backend(apxinf_conv1d_execution& e, uint64_t workspace_limit,
   return false;
 }
 
-void bind_cudnn_backend(apxinf_conv1d_execution& e) {
+
+bool admissible(const cudnnBackendDescriptor_t engine, uint32_t dtype,
+                bool* tensor_core = nullptr) {
+  if (tensor_core) *tensor_core = false;
+  cudnnBackendNumericalNote_t notes[CUDNN_NUMERICAL_NOTE_TYPE_COUNT]{};
+  int64_t note_count = 0;
+  if (cudnnBackendGetAttribute(engine, CUDNN_ATTR_ENGINE_NUMERICAL_NOTE,
+      CUDNN_TYPE_NUMERICAL_NOTE, CUDNN_NUMERICAL_NOTE_TYPE_COUNT,
+      &note_count, notes) != CUDNN_STATUS_SUCCESS) return false;
+  for (int64_t i = 0; i < note_count; ++i) {
+    switch (notes[i]) {
+      case CUDNN_NUMERICAL_NOTE_NONDETERMINISTIC:
+      case CUDNN_NUMERICAL_NOTE_DOWN_CONVERT_INPUTS:
+      case CUDNN_NUMERICAL_NOTE_REDUCED_PRECISION_REDUCTION:
+      case CUDNN_NUMERICAL_NOTE_WINOGRAD:
+      case CUDNN_NUMERICAL_NOTE_WINOGRAD_TILE_4x4:
+      case CUDNN_NUMERICAL_NOTE_WINOGRAD_TILE_6x6:
+      case CUDNN_NUMERICAL_NOTE_WINOGRAD_TILE_13x13:
+      case CUDNN_NUMERICAL_NOTE_FFT:
+        return false;
+      case CUDNN_NUMERICAL_NOTE_TENSOR_CORE:
+        if (tensor_core) *tensor_core = true;
+        if (dtype == APXINF_DTYPE_F32) return false;
+        break;
+      default:
+        break;
+    }
+  }
+  cudnnBackendBehaviorNote_t behaviors[CUDNN_BEHAVIOR_NOTE_TYPE_COUNT]{};
+  int64_t behavior_count = 0;
+  if (cudnnBackendGetAttribute(engine, CUDNN_ATTR_ENGINE_BEHAVIOR_NOTE,
+      CUDNN_TYPE_BEHAVIOR_NOTE, CUDNN_BEHAVIOR_NOTE_TYPE_COUNT,
+      &behavior_count, behaviors) != CUDNN_STATUS_SUCCESS) return false;
+  for (int64_t i = 0; i < behavior_count; ++i) {
+    if (behaviors[i] == CUDNN_BEHAVIOR_NOTE_REQUIRES_FILTER_INT8x32_REORDER ||
+        behaviors[i] == CUDNN_BEHAVIOR_NOTE_REQUIRES_BIAS_INT8x32_REORDER) return false;
+  }
+  return true;
+}
+
+// The legacy v7 enumeration ranks one implicit-GEMM plan for every dilated
+// channel-last geometry on this device -- 4 to 5 times slower than the frontend
+// engines the graph API reaches, which also keep FP32 accumulation. The graph
+// route binds the caller's [batch, length, channels] buffers in place, so the
+// filter permutation is the only transform left to prepare (see prepare_cudnn).
+bool prepare_cudnn_nhwc(apxinf_conv1d_execution& e, uint64_t workspace_limit,
+                        bool* tensor_op, const std::vector<double>* reference,
+                        double* verify_ms) {
+  const auto& s = e.spec;
+  if (tensor_op) *tensor_op = false;
+  if (s.semantic != APXINF_CONV1D_SEMANTIC_CONV1D) return false;
+  if (s.groups <= 0 || s.in_channels % s.groups != 0 || s.out_channels % s.groups != 0) {
+    return false;
+  }
+  auto state = std::make_unique<CudnnBackendState>();
+  const auto dtype = s.dtype == APXINF_DTYPE_F32 ? CUDNN_DATA_FLOAT :
+                     s.dtype == APXINF_DTYPE_F16 ? CUDNN_DATA_HALF : CUDNN_DATA_BFLOAT16;
+  const int64_t in_per_group = s.in_channels / s.groups;
+  /* Two encodings of the same channel-last memory: (N,C,1,L) with NHWC strides,
+   * and (N,1,L,C) packed. The engine set cudnn offers depends on how the tensor
+   * is described, so both are enumerated. */
+  const int64_t x_a_dims[] = {s.batch, s.in_channels, 1, s.in_length};
+  const int64_t x_a_strides[] = {s.in_length * s.in_channels, 1,
+                                 s.in_length * s.in_channels, s.in_channels};
+  const int64_t x_b_dims[] = {s.batch, 1, s.in_length, s.in_channels};
+  const int64_t x_b_strides[] = {s.in_length * s.in_channels,
+                                 s.in_length * s.in_channels, s.in_channels, 1};
+  const int64_t y_a_dims[] = {s.batch, s.out_channels, 1, s.out_length};
+  const int64_t y_a_strides[] = {s.out_length * s.out_channels, 1,
+                                 s.out_length * s.out_channels, s.out_channels};
+  const int64_t y_b_dims[] = {s.batch, 1, s.out_length, s.out_channels};
+  const int64_t y_b_strides[] = {s.out_length * s.out_channels,
+                                 s.out_length * s.out_channels, s.out_channels, 1};
+  const int64_t w_a_dims[] = {s.out_channels, in_per_group, 1, s.kernel};
+  const int64_t w_a_strides[] = {s.kernel * in_per_group, 1, s.kernel * in_per_group, in_per_group};
+  const int64_t w_b_dims[] = {s.out_channels, 1, s.kernel, in_per_group};
+  const int64_t w_b_strides[] = {s.kernel * in_per_group, s.kernel * in_per_group,
+                                 in_per_group, 1};
+  struct Choice {
+    cudnnBackendDescriptor_t plan;
+    int64_t engine;
+    size_t bytes;
+    int layout;
+    int heur;
+    bool tensor_op;
+  };
+  std::vector<Choice> choices;
+  const cudnnBackendHeurMode_t modes[] = {CUDNN_HEUR_MODE_A, CUDNN_HEUR_MODE_B,
+                                          CUDNN_HEUR_MODE_INSTANT, CUDNN_HEUR_MODE_FALLBACK};
+  for (int layout = 0; layout < 2; ++layout) {
+    if (dump_candidates()) {
+      std::fprintf(stderr, "[nhwc] attempting layout=%d\n", layout);
+    }
+    try {
+    const auto x = backend_tensor_strided(*state, dtype, 1,
+        layout ? x_b_dims : x_a_dims, layout ? x_b_strides : x_a_strides);
+    const auto w = backend_tensor_strided(*state, dtype, 2,
+        layout ? w_b_dims : w_a_dims, layout ? w_b_strides : w_a_strides);
+    const auto y = backend_tensor_strided(*state, dtype, 3,
+        layout ? y_b_dims : y_a_dims, layout ? y_b_strides : y_a_strides);
+    const auto convolution = state->create(CUDNN_BACKEND_CONVOLUTION_DESCRIPTOR);
+    const auto compute = CUDNN_DATA_FLOAT;
+    const auto mode = CUDNN_CROSS_CORRELATION;
+    const int64_t spatial_dims = 2;
+    const int64_t dilation[] = {1, s.dilation};
+    const int64_t stride[] = {1, s.stride};
+    const int64_t padding[] = {0, s.padding};
+    backend_set(convolution, CUDNN_ATTR_CONVOLUTION_COMP_TYPE, CUDNN_TYPE_DATA_TYPE, 1, &compute);
+    backend_set(convolution, CUDNN_ATTR_CONVOLUTION_CONV_MODE, CUDNN_TYPE_CONVOLUTION_MODE, 1, &mode);
+    backend_set(convolution, CUDNN_ATTR_CONVOLUTION_SPATIAL_DIMS, CUDNN_TYPE_INT64, 1, &spatial_dims);
+    backend_set(convolution, CUDNN_ATTR_CONVOLUTION_DILATIONS, CUDNN_TYPE_INT64, 2, dilation);
+    backend_set(convolution, CUDNN_ATTR_CONVOLUTION_FILTER_STRIDES, CUDNN_TYPE_INT64, 2, stride);
+    backend_set(convolution, CUDNN_ATTR_CONVOLUTION_PRE_PADDINGS, CUDNN_TYPE_INT64, 2, padding);
+    backend_set(convolution, CUDNN_ATTR_CONVOLUTION_POST_PADDINGS, CUDNN_TYPE_INT64, 2, padding);
+    check_cudnn(cudnnBackendFinalize(convolution));
+    const auto operation = state->create(CUDNN_BACKEND_OPERATION_CONVOLUTION_FORWARD_DESCRIPTOR);
+    const float alpha = 1.0f, beta = 0.0f;
+    backend_set(operation, CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_ALPHA, CUDNN_TYPE_FLOAT, 1, &alpha);
+    backend_set(operation, CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_BETA, CUDNN_TYPE_FLOAT, 1, &beta);
+    backend_set(operation, CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_X, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &x);
+    backend_set(operation, CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_W, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &w);
+    backend_set(operation, CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_Y, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &y);
+    backend_set(operation, CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_CONV_DESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &convolution);
+    check_cudnn(cudnnBackendFinalize(operation));
+    const auto graph = state->create(CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR);
+    backend_set(graph, CUDNN_ATTR_OPERATIONGRAPH_HANDLE, CUDNN_TYPE_HANDLE, 1, &e.handle);
+    backend_set(graph, CUDNN_ATTR_OPERATIONGRAPH_OPS, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &operation);
+    check_cudnn(cudnnBackendFinalize(graph));
+    for (const auto heuristic_mode : modes) {
+      const auto heuristics = state->create(CUDNN_BACKEND_ENGINEHEUR_DESCRIPTOR);
+      backend_set(heuristics, CUDNN_ATTR_ENGINEHEUR_MODE, CUDNN_TYPE_HEUR_MODE, 1, &heuristic_mode);
+      backend_set(heuristics, CUDNN_ATTR_ENGINEHEUR_OPERATION_GRAPH, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &graph);
+      if (cudnnBackendFinalize(heuristics) != CUDNN_STATUS_SUCCESS) continue;
+      int64_t count = 0;
+      if (cudnnBackendGetAttribute(heuristics, CUDNN_ATTR_ENGINEHEUR_RESULTS,
+          CUDNN_TYPE_BACKEND_DESCRIPTOR, 0, &count, nullptr) != CUDNN_STATUS_SUCCESS) continue;
+      if (count <= 0 || count > 256) continue;
+      std::vector<cudnnBackendDescriptor_t> configurations;
+      for (int64_t i = 0; i < count; ++i) {
+        configurations.push_back(state->create(CUDNN_BACKEND_ENGINECFG_DESCRIPTOR));
+      }
+      if (cudnnBackendGetAttribute(heuristics, CUDNN_ATTR_ENGINEHEUR_RESULTS,
+          CUDNN_TYPE_BACKEND_DESCRIPTOR, count, &count, configurations.data()) != CUDNN_STATUS_SUCCESS) {
+        continue;
+      }
+      int64_t admitted = 0;
+      for (const auto configuration : configurations) {
+        auto engine = state->create(CUDNN_BACKEND_ENGINE_DESCRIPTOR);
+        int64_t returned = 0;
+        if (cudnnBackendGetAttribute(configuration, CUDNN_ATTR_ENGINECFG_ENGINE,
+            CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &returned, &engine) != CUDNN_STATUS_SUCCESS) continue;
+        bool plan_tensor_core = false;
+        const bool ok = admissible(engine, s.dtype, &plan_tensor_core);
+        int64_t engine_index = -1;
+        if (cudnnBackendGetAttribute(engine, CUDNN_ATTR_ENGINE_GLOBAL_INDEX,
+            CUDNN_TYPE_INT64, 1, &returned, &engine_index) != CUDNN_STATUS_SUCCESS) continue;
+        int64_t bytes = 0;
+        cudnnBackendDescriptor_t plan = nullptr;
+        if (ok) {
+          plan = state->create(CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR);
+          backend_set(plan, CUDNN_ATTR_EXECUTION_PLAN_HANDLE, CUDNN_TYPE_HANDLE, 1, &e.handle);
+          backend_set(plan, CUDNN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG,
+              CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &configuration);
+          if (cudnnBackendFinalize(plan) != CUDNN_STATUS_SUCCESS) continue;
+          if (cudnnBackendGetAttribute(plan, CUDNN_ATTR_EXECUTION_PLAN_WORKSPACE_SIZE,
+              CUDNN_TYPE_INT64, 1, &returned, &bytes) != CUDNN_STATUS_SUCCESS ||
+              bytes < 0 || uint64_t(bytes) > workspace_limit) continue;
+        }
+        if (dump_candidates()) {
+          std::fprintf(stderr, "[nhwc] layout=%d heur=%d engine=%lld ok=%d bytes=%lld\n",
+              layout, int(heuristic_mode), (long long)engine_index, ok ? 1 : 0, (long long)bytes);
+        }
+        if (!ok) continue;
+        ++admitted;
+        choices.push_back({plan, engine_index, size_t(bytes), layout,
+                           int(heuristic_mode), plan_tensor_core});
+        if (choices.size() >= 64) break;
+      }
+      if (dump_candidates()) {
+        std::fprintf(stderr, "[nhwc] layout=%d heur=%d total=%lld admitted=%lld\n",
+            layout, int(heuristic_mode), (long long)count, (long long)admitted);
+      }
+    }
+    } catch (const Failure& error) {
+      if (error.status != APXINF_STATUS_PROVIDER_ERROR) throw;
+      if (dump_candidates()) {
+        std::fprintf(stderr, "[nhwc] layout=%d rejected by frontend\n", layout);
+      }
+      apxinf::framework::check_cuda(cudaGetLastError());
+    }
+  }
+  if (choices.empty()) return false;
+  /* The enumeration order is not stable across runs, and wall-clock is not a
+   * correctness oracle: order the set canonically, try at most kVerifyAttempts
+   * of it, keep only what reproduced the direct baseline, and take the first
+   * survivor of that order. Nothing about the choice depends on how fast a
+   * candidate happened to run, so the selection is a function of the shape
+   * alone. The filter pointer is a same-sized stand-in: only the access pattern
+   * decides.
+   *
+   * Tensor-op plans lead the order because the attempt cap runs before the
+   * tensor-op filter: a set whose first eight canonical choices were all SIMT
+   * would otherwise fall to the NCHW route without ever probing the engine it
+   * wanted. */
+  std::sort(choices.begin(), choices.end(), [](const Choice& a, const Choice& b) {
+    if (a.tensor_op != b.tensor_op) return a.tensor_op;
+    if (a.layout != b.layout) return a.layout < b.layout;
+    if (a.heur != b.heur) return a.heur < b.heur;
+    return a.engine < b.engine;
+  });
+  size_t widest = 0;
+  for (const auto& choice : choices) widest = std::max(widest, choice.bytes);
+  void* probe = nullptr;
+  if (widest) apxinf::framework::check_cuda(cudaMalloc(&probe, widest));
+  cudnnBackendDescriptor_t pack = nullptr;
+  const auto stream = static_cast<cudaStream_t>(e.bindings.stream);
+  std::vector<const Choice*> verified;
+  size_t tried = 0;
+  size_t rejected = 0;
+  const Choice* best = nullptr;
+  try {
+    check_cudnn(cudnnBackendCreateDescriptor(CUDNN_BACKEND_VARIANT_PACK_DESCRIPTOR, &pack));
+    const int64_t ids[] = {1, 2, 3};
+    // The filter descriptor of this route describes the permuted [K, 1, kernel,
+    // C] order, so the probe binds the prepare-time permutation, exactly like
+    // the pack enqueue later executes.
+    void* pointers[] = {const_cast<void*>(e.bindings.input),
+                        e.weight_krsc,
+                        const_cast<void*>(e.bindings.output)};
+    backend_set(pack, CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS, CUDNN_TYPE_INT64, 3, ids);
+    backend_set(pack, CUDNN_ATTR_VARIANT_PACK_DATA_POINTERS, CUDNN_TYPE_VOID_PTR, 3, pointers);
+    backend_set(pack, CUDNN_ATTR_VARIANT_PACK_WORKSPACE, CUDNN_TYPE_VOID_PTR, 1, &probe);
+    check_cudnn(cudnnBackendFinalize(pack));
+    for (const auto& choice : choices) {
+      if (tried >= kVerifyAttempts) break;
+      ++tried;
+      const auto exec_status = cudnnBackendExecute(e.handle, choice.plan, pack);
+      if (exec_status != CUDNN_STATUS_SUCCESS) {
+        if (dump_candidates()) {
+          std::fprintf(stderr, "[nhwc] exec failed layout=%d heur=%d engine=%lld status=%d %s\n",
+              choice.layout, choice.heur, (long long)choice.engine, int(exec_status),
+              cudnnGetErrorString(exec_status));
+        }
+        apxinf::framework::check_cuda(cudaGetLastError());
+        continue;
+      }
+      if (reference != nullptr) {
+        GateClock gate;
+        apxinf::framework::check_cuda(cudaStreamSynchronize(stream));
+        const VerifyStats stats = verify_caller_output(e, *reference);
+        *verify_ms += gate.milliseconds();
+        if (dump_candidates()) {
+          std::fprintf(stderr,
+              "[nhwc] verify layout=%d heur=%d engine=%lld ref_max=%.6g ref_rms=%.6g max=%.6g rms=%.6g ok=%d\n",
+              choice.layout, choice.heur, (long long)choice.engine,
+              stats.reference_max, stats.reference_rms, stats.max_abs, stats.rms,
+              stats.ok ? 1 : 0);
+        }
+        if (!stats.ok) {
+          ++rejected;
+          continue;
+        }
+      }
+      verified.push_back(&choice);
+    }
+    const auto is_tensor_op = [](const Choice* choice) { return choice->tensor_op; };
+    /* A channel-last set served only by SIMT engines is 1-2 orders of magnitude
+     * slower than the NCHW tensor-core set plus two layout transforms; such a
+     * shape keeps the NCHW route (see prepare_cudnn). */
+    if (std::none_of(verified.begin(), verified.end(), is_tensor_op)) {
+      if (dump_candidates()) {
+        std::fprintf(stderr, "[nhwc] no tensor-op candidate survived\n");
+      }
+    } else {
+      verified.erase(std::remove_if(verified.begin(), verified.end(),
+          [&](const Choice* choice) { return !is_tensor_op(choice); }), verified.end());
+      // The first survivor of the canonical order, not the fastest one: two
+      // engines can both pass the numeric gate and still round differently, so
+      // any run-time measurement would reintroduce the cross-run drift this
+      // gate exists to remove.
+      best = verified.front();
+      // Leave the caller's buffer holding the winning engine's result instead
+      // of the last probed candidate's, matching the v7 route, and materialize
+      // that plan before replay.
+      check_cudnn(cudnnBackendExecute(e.handle, best->plan, pack));
+    }
+  } catch (...) {
+    if (pack) cudnnBackendDestroyDescriptor(pack);
+    if (probe) cudaFree(probe);
+    throw;
+  }
+  if (pack) cudnnBackendDestroyDescriptor(pack);
+  if (probe) apxinf::framework::check_cuda(cudaFree(probe));
+  if (best == nullptr) return false;
+  if (tensor_op) *tensor_op = true;
+  state->plan = best->plan;
+  e.workspace_bytes = best->bytes;
+  e.summary = "cudnn.conv1d.graph.v3.nhwc.engine=" + std::to_string(best->engine) +
+              ".layout=" + std::to_string(best->layout) +
+              ".heur=" + std::to_string(best->heur) +
+              ".verify_tried=" + std::to_string(tried) +
+              ".verify_rejected=" + std::to_string(rejected) +
+              ".verify_ms=" + format_ms(*verify_ms);
+  if (reference == nullptr) e.summary += ".verify=off";
+  e.backend = std::move(state);
+  return true;
+}
+
+cudnnBackendDescriptor_t make_cudnn_pack(apxinf_conv1d_execution& e, void* input_ncl,
+                                         void* output_ncl, void* workspace) {
   auto& state = *e.backend;
-  state.pack = state.create(CUDNN_BACKEND_VARIANT_PACK_DESCRIPTOR);
+  auto pack = state.create(CUDNN_BACKEND_VARIANT_PACK_DESCRIPTOR);
   const int64_t ids[] = {1, 2, 3};
-  void* pointers[] = {e.input_ncl, const_cast<void*>(e.bindings.weight), e.output_ncl};
-  backend_set(state.pack, CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS, CUDNN_TYPE_INT64, 3, ids);
-  backend_set(state.pack, CUDNN_ATTR_VARIANT_PACK_DATA_POINTERS, CUDNN_TYPE_VOID_PTR, 3, pointers);
-  backend_set(state.pack, CUDNN_ATTR_VARIANT_PACK_WORKSPACE, CUDNN_TYPE_VOID_PTR, 1, &e.workspace);
-  check_cudnn(cudnnBackendFinalize(state.pack));
+  // A graph route that serves the caller's buffers directly binds them (and the
+  // prepare-time filter permutation); the NCHW scratch route binds its copies.
+  void* pointers[] = {e.channel_last ? const_cast<void*>(e.bindings.input) : input_ncl,
+                      e.channel_last ? e.weight_krsc : const_cast<void*>(e.bindings.weight),
+                      e.channel_last ? const_cast<void*>(e.bindings.output) : output_ncl};
+  backend_set(pack, CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS, CUDNN_TYPE_INT64, 3, ids);
+  backend_set(pack, CUDNN_ATTR_VARIANT_PACK_DATA_POINTERS, CUDNN_TYPE_VOID_PTR, 3, pointers);
+  backend_set(pack, CUDNN_ATTR_VARIANT_PACK_WORKSPACE, CUDNN_TYPE_VOID_PTR, 1, &workspace);
+  check_cudnn(cudnnBackendFinalize(pack));
+  return pack;
 }
 
 void permute_filter(apxinf_conv1d_execution& e, uint64_t filter_elements) {
@@ -522,12 +1081,14 @@ void permute_filter(apxinf_conv1d_execution& e, uint64_t filter_elements) {
           static_cast<const __half*>(source), static_cast<__half*>(e.weight_krsc),
           out_channels, in_channels, s.kernel);
       break;
-    default:
+    case APXINF_DTYPE_BF16:
       kernels::permute_filter_krsc<__nv_bfloat16><<<blocks, kConvThreads, 0, stream>>>(
           static_cast<const __nv_bfloat16*>(source),
           static_cast<__nv_bfloat16*>(e.weight_krsc),
           out_channels, in_channels, s.kernel);
       break;
+    default:
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "unsupported Conv1d dtype");
   }
   apxinf::framework::check_cuda(cudaGetLastError());
 }
@@ -555,9 +1116,13 @@ struct ConvCandidate {
 // dropped before choosing and before timing -- which is also the universe the
 // plain NCHW path always used, so nothing that worked before is lost. A shape
 // whose every admissible candidate is SIMT keeps them.
+bool tensor_op_math(cudnnMathType_t math) {
+  return math == CUDNN_TENSOR_OP_MATH || math == CUDNN_TENSOR_OP_MATH_ALLOW_CONVERSION;
+}
+
 std::vector<ConvCandidate> prefer_tensor_op(std::vector<ConvCandidate> in) {
   const auto is_tensor_op = [](const ConvCandidate& c) {
-    return c.math == CUDNN_TENSOR_OP_MATH || c.math == CUDNN_TENSOR_OP_MATH_ALLOW_CONVERSION;
+    return tensor_op_math(c.math);
   };
   if (!std::any_of(in.begin(), in.end(), is_tensor_op)) return in;
   in.erase(std::remove_if(in.begin(), in.end(),
@@ -567,13 +1132,23 @@ std::vector<ConvCandidate> prefer_tensor_op(std::vector<ConvCandidate> in) {
 
 // The v7 ranking is an estimate. On long channel-last sequences it puts the
 // legacy direct engine first (measured 537 ms per call on the stage-4 16->16
-// geometry, against ~2 ms for the tensor-core engines), so an admissible set is
-// timed on the real bindings and the fastest is kept. Prepare is not capture
-// safe, the launch uses beta = 0 and no bias, and every execution overwrites the
-// output buffer, so this probe does not change any observable result.
-void measure_candidates(apxinf_conv1d_execution& e,
-                        const std::vector<ConvCandidate>& candidates,
-                        void* workspace) {
+// geometry, against ~2 ms for the tensor-core engines), and the ranking is not
+// stable across runs, so the admissible set is ordered canonically, at most
+// kVerifyAttempts candidates are executed on the real bindings and compared with
+// the direct baseline, and the first tensor-op survivor of that order is kept.
+// Nothing is timed: two engines can both pass the gate and still round
+// differently, so a run-time ranking would reintroduce the cross-run drift this
+// gate exists to remove. Prepare is not capture safe, the launch uses beta = 0
+// and no bias, and every execution overwrites the output buffer, so this probe
+// does not change any observable result.
+//
+// Returns false when nothing verified or no verified candidate uses tensor-op
+// math: the caller then keeps the NCHW route.
+bool measure_candidates(apxinf_conv1d_execution& e,
+                        const std::vector<ConvCandidate>& input,
+                        void* workspace, const std::vector<double>* reference,
+                        double* verify_ms) {
+  if (dump_candidates()) print_spec(e.spec, "measure");
   const float alpha = 1.0f, beta = 0.0f;
   const auto stream = static_cast<cudaStream_t>(e.bindings.stream);
   const auto launch = [&](const ConvCandidate& candidate) {
@@ -590,44 +1165,68 @@ void measure_candidates(apxinf_conv1d_execution& e,
           workspace, candidate.bytes, &beta, e.output_desc, e.bindings.output));
     }
   };
-  cudaEvent_t begin{}, end{};
-  apxinf::framework::check_cuda(cudaEventCreate(&begin));
-  apxinf::framework::check_cuda(cudaEventCreate(&end));
-  const ConvCandidate* best = nullptr;
-  float best_ms = 0.0f;
-  try {
-    for (const auto& candidate : candidates) {
-      // The v7 list advertises algorithms this device can compile a plan for but
-      // not execute; an unusable candidate is dropped instead of failing prepare.
-      try {
-        launch(candidate);  // engine compilation and lazy workspace happen here
-        apxinf::framework::check_cuda(cudaEventRecord(begin, stream));
-        launch(candidate);
-        apxinf::framework::check_cuda(cudaEventRecord(end, stream));
-        apxinf::framework::check_cuda(cudaEventSynchronize(end));
-      } catch (const Failure& error) {
-        if (error.status != APXINF_STATUS_PROVIDER_ERROR) throw;
-        apxinf::framework::check_cuda(cudaGetLastError());
+  std::vector<ConvCandidate> candidates = input;
+  std::sort(candidates.begin(), candidates.end(),
+      [](const ConvCandidate& a, const ConvCandidate& b) {
+        if (a.algo != b.algo) return a.algo < b.algo;
+        if (a.math != b.math) return a.math < b.math;
+        return a.bytes < b.bytes;
+      });
+  std::vector<const ConvCandidate*> verified;
+  size_t tried = 0;
+  size_t rejected = 0;
+  for (const auto& candidate : candidates) {
+    if (tried >= kVerifyAttempts) break;
+    ++tried;
+    // The v7 list advertises algorithms this device can compile a plan for but
+    // not execute; an unusable candidate is dropped instead of failing prepare.
+    try {
+      launch(candidate);  // engine compilation and lazy workspace happen here
+      apxinf::framework::check_cuda(cudaStreamSynchronize(stream));
+    } catch (const Failure& error) {
+      if (error.status != APXINF_STATUS_PROVIDER_ERROR) throw;
+      apxinf::framework::check_cuda(cudaGetLastError());
+      continue;
+    }
+    // The gate is only meaningful where the provider descriptors cover the
+    // caller's own channel-last buffers; the NCHW route stages them through
+    // layout transforms, so a straight comparison there would reject every
+    // candidate. Such a route keeps the canonical order without the gate.
+    if (reference != nullptr && e.channel_last) {
+      GateClock gate;
+      const VerifyStats stats = verify_caller_output(e, *reference);
+      *verify_ms += gate.milliseconds();
+      if (dump_candidates()) {
+        std::fprintf(stderr,
+            "[cand]   verify algo=%d math=%d bytes=%lld ref_max=%.6g ref_rms=%.6g max=%.6g rms=%.6g ok=%d\n",
+            candidate.algo, int(candidate.math), (long long)candidate.bytes,
+            stats.reference_max, stats.reference_rms, stats.max_abs, stats.rms,
+            stats.ok ? 1 : 0);
+      }
+      if (!stats.ok) {
+        ++rejected;
         continue;
       }
-      float elapsed = 0.0f;
-      apxinf::framework::check_cuda(cudaEventElapsedTime(&elapsed, begin, end));
-      if (best == nullptr || elapsed < best_ms) {
-        best = &candidate;
-        best_ms = elapsed;
-      }
     }
-  } catch (...) {
-    cudaEventDestroy(begin);
-    cudaEventDestroy(end);
-    throw;
+    verified.push_back(&candidate);
   }
-  apxinf::framework::check_cuda(cudaEventDestroy(begin));
-  apxinf::framework::check_cuda(cudaEventDestroy(end));
-  if (best == nullptr) {
-    throw Failure(APXINF_STATUS_PROVIDER_ERROR,
-                  "no admissible convolution algorithm executes on this device");
+  const auto is_tensor_op = [](const ConvCandidate* candidate) {
+    return tensor_op_math(candidate->math);
+  };
+  if (std::none_of(verified.begin(), verified.end(), is_tensor_op)) {
+    if (dump_candidates()) {
+      std::fprintf(stderr, "[cand]   no verified tensor-op candidate rejected=%lld\n",
+          (long long)rejected);
+    }
+    return false;
   }
+  verified.erase(std::remove_if(verified.begin(), verified.end(),
+      [&](const ConvCandidate* candidate) {
+        return !is_tensor_op(candidate);
+      }), verified.end());
+  // The first survivor of the canonical order, not the fastest one (see
+  // prepare_cudnn_nhwc).
+  const ConvCandidate* best = verified.front();
   check_cudnn(cudnnSetConvolutionMathType(e.conv_desc, best->math));
   if (best->transpose) {
     e.backward_algo = static_cast<cudnnConvolutionBwdDataAlgo_t>(best->algo);
@@ -635,18 +1234,32 @@ void measure_candidates(apxinf_conv1d_execution& e,
     e.forward_algo = static_cast<cudnnConvolutionFwdAlgo_t>(best->algo);
   }
   e.workspace_bytes = best->bytes;
-  e.summary += ".measured";
+  // Leave the caller's buffer holding the chosen engine's result rather than
+  // the last probed candidate's, and materialize that plan before replay.
+  launch(*best);
+  const char* tag = best->transpose ? "cudnn.conv_transpose1d.v1.algo="
+                                    : "cudnn.conv1d.v1.algo=";
+  e.summary = std::string(tag) + std::to_string(best->algo) +
+              ".verify_tried=" + std::to_string(tried) +
+              ".verify_rejected=" + std::to_string(rejected) +
+              ".verify_ms=" + format_ms(*verify_ms);
+  if (reference == nullptr) e.summary += ".verify=off";
+  else if (!e.channel_last) e.summary += ".verify=nchw-skip";
+  return true;
 }
 
-bool prepare_cudnn(apxinf_conv1d_execution& e, uint64_t workspace_limit) {
+bool prepare_cudnn(apxinf_conv1d_execution& e, uint64_t workspace_limit,
+                   bool allow_channel_last = true) {
   const auto& s = e.spec;
-  // A single output channel is bandwidth-bound: layout conversion costs
-  // more than the short dot products (vocoder conv_post measured on SM87).
-  if (s.semantic == APXINF_CONV1D_SEMANTIC_CONV1D && s.out_channels == 1) return false;
+  // A single output channel the caller asks for in NCHW is bandwidth-bound: the
+  // layout conversion costs more than the short dot products. A channel-last
+  // request keeps the buffers in place and is served by the graph route below.
+  if (s.semantic == APXINF_CONV1D_SEMANTIC_CONV1D && s.out_channels == 1 &&
+      !s.direct_channel_last) return false;
   if (s.out_length > INT32_MAX || s.padding > INT32_MAX || s.stride > INT32_MAX ||
       s.dilation > INT32_MAX || s.groups > INT32_MAX) return false;
-  check_cudnn(cudnnCreate(&e.handle));
-  check_cudnn(cudnnSetStream(e.handle, static_cast<cudaStream_t>(e.bindings.stream)));
+  e.handle_owner = acquire_cudnn_handle(e.device, static_cast<cudaStream_t>(e.bindings.stream));
+  e.handle = e.handle_owner->handle;
   check_cudnn(cudnnCreateTensorDescriptor(&e.input_desc));
   check_cudnn(cudnnCreateTensorDescriptor(&e.output_desc));
   check_cudnn(cudnnCreateFilterDescriptor(&e.filter_desc));
@@ -663,7 +1276,35 @@ bool prepare_cudnn(apxinf_conv1d_execution& e, uint64_t workspace_limit) {
   check_cudnn(cudnnSetConvolutionGroupCount(e.conv_desc, int(s.groups)));
   check_cudnn(cudnnSetConvolutionMathType(e.conv_desc,
       s.dtype == APXINF_DTYPE_F32 ? CUDNN_FMA_MATH : CUDNN_TENSOR_OP_MATH));
-  bool channel_last = s.direct_channel_last != 0;
+  bool channel_last = allow_channel_last && s.direct_channel_last != 0;
+  bool chosen_tensor_op = false;
+  // One baseline capture per prepare: it depends only on the caller's input, so
+  // every probe compares against it instead of rebuilding it per candidate.
+  double verify_ms = 0.0;
+  std::vector<double> reference;
+  if (allow_channel_last && s.direct_channel_last != 0 && verify_enabled()) {
+    GateClock gate;
+    build_reference(e, &reference);
+    verify_ms += gate.milliseconds();
+  }
+  const std::vector<double>* verify_reference =
+      reference.empty() ? nullptr : &reference;
+  const size_t element_bytes = s.dtype == APXINF_DTYPE_F32 ? 4 : 2;
+  // The channel-last filter descriptor describes the provider's [K, 1, kernel,
+  // C] order, and every probe that binds the caller's buffers must bind that
+  // same permutation: the graph route verifies engines during enumeration, so
+  // the permutation happens before the first engine is tried rather than after
+  // the choice, where it used to leave the graph probe reading model-order
+  // weights as if they were permuted.
+  if (channel_last) {
+    const uint64_t filter_elements = uint64_t(transpose ? s.in_channels : s.out_channels) *
+        ((transpose ? s.out_channels : s.in_channels) / s.groups) * s.kernel;
+    if (filter_elements > SIZE_MAX / element_bytes) {
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "Conv1d filter size overflow");
+    }
+    apxinf::framework::check_cuda(cudaMalloc(&e.weight_krsc, filter_elements * element_bytes));
+    permute_filter(e, filter_elements);
+  }
   bool found = false;
   int returned = 0;
   std::vector<ConvCandidate> candidates;
@@ -692,16 +1333,36 @@ bool prepare_cudnn(apxinf_conv1d_execution& e, uint64_t workspace_limit) {
     } catch (const Failure& error) {
       if (error.status != APXINF_STATUS_PROVIDER_ERROR) throw;
     }
-    // Whether the provider offered a real choice before the tensor-core
-    // preference was applied; the channel-last fallback below keys on it.
-    bool enough = false;
+    bool backend_nhwc = false;
+    bool backend_tensor_op = false;
+    // The v7 enumeration ranks dilated filters with a single implicit gemm plan
+    // and refuses a single output channel outright; the graph engines serve both
+    // and bind the caller's buffers in place.
+    const bool graph_route = s.dilation > 1 || (s.out_channels == 1 && s.groups == 1);
+    if (!found && channel_last && !transpose && graph_route) {
+      try {
+        backend_nhwc = prepare_cudnn_nhwc(e, workspace_limit, &backend_tensor_op,
+                                          verify_reference, &verify_ms);
+      } catch (const Failure& error) {
+        if (error.status != APXINF_STATUS_PROVIDER_ERROR) throw;
+      }
+      if (backend_nhwc) chosen_tensor_op = backend_tensor_op;
+      found = backend_nhwc;
+    }
     if (!found && !transpose) {
       cudnnConvolutionFwdAlgoPerf_t perf[CUDNN_CONVOLUTION_FWD_ALGO_COUNT]{};
       const auto status = cudnnGetConvolutionForwardAlgorithm_v7(e.handle,
           e.input_desc, e.filter_desc, e.conv_desc, e.output_desc,
           CUDNN_CONVOLUTION_FWD_ALGO_COUNT, &returned, perf);
       if (status != CUDNN_STATUS_SUCCESS) return false;
+      if (dump_candidates()) print_spec(s, "raw");
       for (int i = 0; i < returned; ++i) {
+        if (dump_candidates()) {
+          std::fprintf(stderr,
+              "[cand]   raw i=%d status=%d det=%d math=%d mem=%lld time=%.3f algo=%d\n",
+              i, int(perf[i].status), int(perf[i].determinism), int(perf[i].mathType),
+              (long long)perf[i].memory, (double)perf[i].time, int(perf[i].algo));
+        }
         if (perf[i].status != CUDNN_STATUS_SUCCESS || perf[i].determinism != CUDNN_DETERMINISTIC ||
             perf[i].memory > workspace_limit) continue;
         size_t bytes = 0;
@@ -710,9 +1371,9 @@ bool prepare_cudnn(apxinf_conv1d_execution& e, uint64_t workspace_limit) {
             bytes > workspace_limit) continue;
         candidates.push_back({false, int(perf[i].algo), perf[i].mathType, bytes});
       }
-      enough = candidates.size() > 1;
       candidates = prefer_tensor_op(std::move(candidates));
       if (!candidates.empty()) {
+        chosen_tensor_op = tensor_op_math(candidates.front().math);
         e.forward_algo = static_cast<cudnnConvolutionFwdAlgo_t>(candidates.front().algo);
         e.workspace_bytes = candidates.front().bytes;
         check_cudnn(cudnnSetConvolutionMathType(e.conv_desc, candidates.front().math));
@@ -734,9 +1395,9 @@ bool prepare_cudnn(apxinf_conv1d_execution& e, uint64_t workspace_limit) {
             bytes > workspace_limit) continue;
         candidates.push_back({true, int(perf[i].algo), perf[i].mathType, bytes});
       }
-      enough = candidates.size() > 1;
       candidates = prefer_tensor_op(std::move(candidates));
       if (!candidates.empty()) {
+        chosen_tensor_op = tensor_op_math(candidates.front().math);
         e.backward_algo = static_cast<cudnnConvolutionBwdDataAlgo_t>(candidates.front().algo);
         e.workspace_bytes = candidates.front().bytes;
         check_cudnn(cudnnSetConvolutionMathType(e.conv_desc, candidates.front().math));
@@ -745,62 +1406,66 @@ bool prepare_cudnn(apxinf_conv1d_execution& e, uint64_t workspace_limit) {
       }
     }
     if (!found) return false;
-    // A channel-last shape the provider serves with a single deterministic
-    // engine leaves nothing to choose or measure -- and that one engine is the
-    // legacy direct kernel, which the v7 estimate ranks first: 537 ms per call
-    // on the 128-channel k=11 dilation=5 geometry, against ~0.3 ms for the
-    // tensor-core engines. Such a shape keeps the NCHW path instead: two
-    // transposes (~0.3 ms) over an engine set already tuned before this layout
-    // existed. The NCHW enumeration is a different one, so retry without it.
-    if (!channel_last || enough) break;
+    // A channel-last set served only by SIMT engines is 1-2 orders of magnitude
+    // slower than the tensor-core engines the NCHW enumeration reaches: 537 ms
+    // per call against ~0.3 ms on the 128-channel k=11 dilation=5 geometry,
+    // against two transposes at ~0.3 ms. The fallback used to key on "more than
+    // one candidate", which kept a set where two SIMT engines are enough; the
+    // test is now the physics: no tensor-op engine, no channel-last route. The
+    // NCHW enumeration is a different one, so retry without it.
+    if (!channel_last || chosen_tensor_op) break;
+    apxinf::framework::check_cuda(cudaFree(e.weight_krsc));
+    e.weight_krsc = nullptr;
     channel_last = false;
     e.forward_algo = static_cast<cudnnConvolutionFwdAlgo_t>(0);
     e.backward_algo = static_cast<cudnnConvolutionBwdDataAlgo_t>(0);
     e.summary = "direct.conv1d.v1";
   }
   e.channel_last = channel_last;
-  const size_t element_bytes = s.dtype == APXINF_DTYPE_F32 ? 4 : 2;
   const uint64_t input_bytes = uint64_t(s.batch) * s.in_length * s.in_channels * element_bytes;
   const uint64_t output_bytes = uint64_t(s.batch) * s.out_length * s.out_channels * element_bytes;
   if (input_bytes > SIZE_MAX || output_bytes > SIZE_MAX) {
     throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "Conv1d transform size overflow");
   }
   if (channel_last) {
-    // No layout scratch is needed; the one prepare-time transform left is the
-    // filter permutation into the channel-last order.
-    const uint64_t filter_elements = uint64_t(transpose ? s.in_channels : s.out_channels) *
-        ((transpose ? s.out_channels : s.in_channels) / s.groups) * s.kernel;
-    if (filter_elements > SIZE_MAX / element_bytes) {
-      throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "Conv1d filter size overflow");
-    }
-    apxinf::framework::check_cuda(cudaMalloc(&e.weight_krsc, filter_elements * element_bytes));
-    permute_filter(e, filter_elements);
-    // A single admissible candidate needs no probe; several are timed.
-    if (candidates.size() > 1) {
+    // No layout scratch is needed: the filter permutation was already written
+    // before enumeration, because the graph probe needs it too.
+    // The v7 route verifies and picks here; the graph route above verified its
+    // candidates where they were enumerated. An empty set means the graph route
+    // served it already.
+    if (!candidates.empty()) {
       size_t widest = 0;
       for (const auto& candidate : candidates) widest = std::max(widest, candidate.bytes);
       void* probe = nullptr;
       if (widest) apxinf::framework::check_cuda(cudaMalloc(&probe, widest));
+      bool usable = false;
       try {
-        measure_candidates(e, candidates, probe);
+        usable = measure_candidates(e, candidates, probe, verify_reference, &verify_ms);
       } catch (...) {
         if (probe) cudaFree(probe);
         throw;
       }
       if (probe) apxinf::framework::check_cuda(cudaFree(probe));
+      // Nothing reproduced the baseline: report the shape as unserved so the
+      // caller retries it on the NCHW route.
+      if (!usable) return false;
     }
   } else {
     apxinf::framework::check_cuda(cudaMalloc(&e.input_ncl, input_bytes));
     apxinf::framework::check_cuda(cudaMalloc(&e.output_ncl, output_bytes));
+    e.input_ncl_bytes = input_bytes;
+    e.output_ncl_bytes = output_bytes;
   }
   if (e.workspace_bytes) apxinf::framework::check_cuda(cudaMalloc(&e.workspace, e.workspace_bytes));
   if (e.backend) {
-    bind_cudnn_backend(e);
+    e.backend->pack = make_cudnn_pack(e, e.input_ncl, e.output_ncl, e.workspace);
     // Some legal depthwise engines compile on their first execution. Materialize
     // that work on scratch tensors while prepare is outside capture; public
     // input/output tensors are not modified by this warmup.
     const auto stream = static_cast<cudaStream_t>(e.bindings.stream);
-    apxinf::framework::check_cuda(cudaMemsetAsync(e.input_ncl, 0, input_bytes, stream));
+    if (e.input_ncl) {
+      apxinf::framework::check_cuda(cudaMemsetAsync(e.input_ncl, 0, input_bytes, stream));
+    }
     check_cudnn(cudnnBackendExecute(e.handle, e.backend->plan, e.backend->pack));
     apxinf::framework::check_cuda(cudaStreamSynchronize(stream));
   }
@@ -820,6 +1485,10 @@ void enqueue_cudnn(apxinf_conv1d_execution& e) {
   const auto& b = e.bindings;
   const auto stream = static_cast<cudaStream_t>(b.stream);
   const float alpha = 1.0f, beta = 0.0f;
+  if (e.channel_last && e.backend) {
+    check_cudnn(cudnnBackendExecute(e.handle, e.backend->plan, e.backend->pack));
+    return;
+  }
   if (e.channel_last) {
     // The provider reads and writes the caller's buffers in place; the filter is
     // the prepare-time permutation, and the bias-free result is final.
@@ -896,6 +1565,21 @@ extern "C" apxinf_status_t apxinf_conv1d_prepare(
       } catch (const Failure& error) {
         if (error.status != APXINF_STATUS_PROVIDER_ERROR) throw;
       }
+      if (!prepared && spec->direct_channel_last != 0) {
+        // No channel-last engine both executed and reproduced the baseline. The
+        // NCHW route stages the same caller buffers through the layout
+        // transforms, so the request is still served without binding them.
+        // Destroy the partially constructed channel-last execution first.
+        result = std::make_unique<apxinf_conv1d_execution>();
+        result->spec = *spec;
+        result->bindings = *bindings;
+        result->device = runtime->device;
+        try {
+          prepared = prepare_cudnn(*result, workspace_limit, false);
+        } catch (const Failure& error) {
+          if (error.status != APXINF_STATUS_PROVIDER_ERROR) throw;
+        }
+      }
       if (!prepared) {
         // The direct layout has no baseline to fall back to: the channel-last
         // kernel applies the bias itself and expects the provider's geometry.
@@ -903,6 +1587,9 @@ extern "C" apxinf_status_t apxinf_conv1d_prepare(
           throw Failure(APXINF_STATUS_UNSUPPORTED,
                         "direct channel-last layout requires the convolution provider");
         }
+        // A silent drop to the scalar kernel is only visible in logs; name it so
+        // the next occurrence is caught instead of showing up as a slowdown.
+        std::fprintf(stderr, "[conv1d] provider rejected, scalar fallback\n");
         // Provider rejection leaves the validated baseline available. Destroy
         // partially constructed handles/layouts before installing the fallback.
         result = std::make_unique<apxinf_conv1d_execution>();
@@ -944,6 +1631,73 @@ extern "C" apxinf_status_t apxinf_conv1d_enqueue(apxinf_conv1d_execution_t execu
     }
 #endif
     apxinf::framework::check_cuda(launch(execution->spec, execution->bindings));
+  });
+}
+
+#ifdef APXINF_CONV1D_CUDNN
+namespace {
+constexpr uint64_t scratch_alignment = 256;
+uint64_t scratch_extent(uint64_t bytes) {
+  return (bytes + scratch_alignment - 1) & ~(scratch_alignment - 1);
+}
+}
+#endif
+
+extern "C" uint64_t apxinf_conv1d_scratch_bytes(apxinf_conv1d_execution_t e) {
+#ifdef APXINF_CONV1D_CUDNN
+  if (e && e->use_cudnn) {
+    if (e->input_ncl_bytes > UINT64_MAX - (scratch_alignment - 1) ||
+        e->output_ncl_bytes > UINT64_MAX - (scratch_alignment - 1)) return 0;
+    const auto input = scratch_extent(e->input_ncl_bytes);
+    const auto output = scratch_extent(e->output_ncl_bytes);
+    if (input > UINT64_MAX - output || input + output > UINT64_MAX - e->workspace_bytes) return 0;
+    return input + output + e->workspace_bytes;
+  }
+#else
+  (void)e;
+#endif
+  return 0;
+}
+
+extern "C" apxinf_status_t apxinf_conv1d_bind_scratch(
+    apxinf_conv1d_execution_t e, void* scratch, uint64_t capacity) {
+  return apxinf::framework::abi_boundary([&] {
+#ifdef APXINF_CONV1D_CUDNN
+    const auto bytes = apxinf_conv1d_scratch_bytes(e);
+    if (!bytes || !scratch || capacity < bytes || e->borrowed_scratch ||
+        uintptr_t(scratch) % scratch_alignment != 0) {
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "invalid Conv1d shared scratch");
+    }
+    apxinf::framework::check_cuda(cudaSetDevice(e->device));
+    auto* base = static_cast<char*>(scratch);
+    const auto output_offset = scratch_extent(e->input_ncl_bytes);
+    const auto workspace_offset = output_offset + scratch_extent(e->output_ncl_bytes);
+    void* input = e->input_ncl_bytes ? base : nullptr;
+    void* output = e->output_ncl_bytes ? base + output_offset : nullptr;
+    void* workspace = e->workspace_bytes ? base + workspace_offset : nullptr;
+    if (e->backend) {
+      const auto pack = make_cudnn_pack(*e, input, output, workspace);
+      e->backend->remove(e->backend->pack);
+      e->backend->pack = pack;
+    }
+    // Clear each owned pointer immediately so an error cannot double-free it.
+    auto release = [](void*& ptr) {
+      if (ptr) apxinf::framework::check_cuda(cudaFree(ptr));
+      ptr = nullptr;
+    };
+    release(e->input_ncl);
+    release(e->output_ncl);
+    release(e->workspace);
+    e->input_ncl = input;
+    e->output_ncl = output;
+    e->workspace = workspace;
+    e->borrowed_scratch = true;
+#else
+    (void)e;
+    (void)scratch;
+    (void)capacity;
+    throw Failure(APXINF_STATUS_UNSUPPORTED, "Conv1d shared scratch requires cuDNN");
+#endif
   });
 }
 
