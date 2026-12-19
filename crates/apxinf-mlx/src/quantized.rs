@@ -1,9 +1,8 @@
-//! Affine-quantized decode copy of a projection (`[out, in]` packing, one-row lane).
+//! Affine-quantized decode copy of a projection in checkpoint layout.
 use crate::Array;
-use apxinf_core::Result;
+use apxinf_core::{Error, Result};
 
-/// Group size of the affine decode copies.
-pub const GROUP: i32 = 64;
+const GROUP: i32 = 64;
 
 #[derive(Clone)]
 pub struct Quantized {
@@ -11,34 +10,34 @@ pub struct Quantized {
     scales: Array,
     biases: Array,
     bits: i32,
-    out: usize,
     input: usize,
 }
 
 impl Quantized {
-    /// Builds the decode copy from the checkpoint-layout `[out, in]` weight.
+    /// Build a lazy copy. Callers can evaluate multiple copies together via `arrays`.
     pub fn new(hf_weight: &Array, bits: i32) -> Result<Self> {
-        let shape = hf_weight.shape().to_vec();
+        let [out, input] = *hf_weight.shape() else {
+            return Err(Error::Contract("decode weight must have shape [out, in]"));
+        };
+        if out == 0 || input == 0 || input % GROUP as usize != 0 {
+            return Err(Error::Contract(
+                "decode weight must be nonempty with input width divisible by 64",
+            ));
+        }
         let [packed, scales, biases] = hf_weight.quantize(GROUP, bits)?;
-        hf_weight
-            .stream()
-            .eval(&[packed.clone(), scales.clone(), biases.clone()])?;
         Ok(Self {
             packed,
             scales,
             biases,
             bits,
-            out: shape[0],
-            input: shape[1],
+            input,
         })
     }
 
-    /// `[rows, in]` BF16/BF32 input → `[rows, out]`, one row per call.
+    /// Project the last dimension using the transposed packed weight.
     pub fn project(&self, x: &Array) -> Result<Array> {
         if x.shape().last() != Some(&self.input) {
-            return Err(apxinf_core::Error::Contract(
-                "quantized projection input width mismatch".into(),
-            ));
+            return Err(Error::Contract("quantized projection input width mismatch"));
         }
         x.quantized_matmul(
             &self.packed,
@@ -54,8 +53,8 @@ impl Quantized {
         self.bits
     }
 
-    pub fn arrays(&self) -> Vec<Array> {
-        vec![
+    pub fn arrays(&self) -> [Array; 3] {
+        [
             self.packed.clone(),
             self.scales.clone(),
             self.biases.clone(),

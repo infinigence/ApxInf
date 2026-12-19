@@ -81,19 +81,24 @@ measured +1.66% over the parity path (eight utterances, p = 0.013) with
 identical codes and waveforms. `reference` keeps the parity path's composed
 SwiGLU everywhere.
 
-Opt-in decode copies: `APXINF_TTS_W8_PREDICTOR` and `APXINF_TTS_W8_TALKER` add
-affine group-64 copies of the code predictor and the talker. A value of `1`
-selects 8 bits, `4`, `6` or `8` selects that width, and unset or `0` leaves the
-family on the BF16 path. A copy is used only for a one-row input, so prefill
-and every multi-row call stay BF16, and all copies are evaluated once at load
-instead of lazily per projection. The copies are lossy: on Apple M4 the same
-English text with voice `serena` produced 12.72 s of audio with BF16, 12.96 s
-with the predictor copy and 12.56 s with both, so the decoded token stream
-changes. RTF measured 0.99 for BF16, 0.97 to 0.93 with the predictor copy and
-0.73 with both, and load time rose from about 1.5 s to 1.9 s. Both switches are
-off by default.
+The optional `APXINF_TTS_W8_PREDICTOR` and `APXINF_TTS_W8_TALKER` switches
+independently enable affine group-64 decode copies. Set either to `1` for
+8 bits or to `4`, `6` or `8` for that width. Unset, `0` and unrecognized
+values leave that component on BF16. Only a single input row uses a copy.
+Multi-row inputs use the original weights.
 
-Verification status: CPU tests cover configuration admission, voices,
-languages and dialects. Codes and waveforms against the reference, repeated
-requests, memory and latency are measured on Apple M4 and reported in the PR;
-other devices are listed as supported only after the same checks pass there.
+With predictor fusion, only the 20 attention projections get copies. Fused
+SwiGLU reads its BF16 weights directly. The unfused predictor uses 35 copies
+and the talker uses 196 when enabled. Load evaluates all enabled copies
+together in one stream call.
+
+Quantization is lossy. In the original M4 experiment, the same English text
+with voice `serena` produced 12.72 s of audio with BF16, 12.96 s with the
+predictor at 8 bits and 12.56 s with both at 8 bits. The PR records the
+timings from that experiment, which predates the load-time changes.
+
+CPU tests cover configuration admission, voices, languages, dialects,
+decode switches and single-row selection. Native tests cover projection
+selection, batched evaluation and parity with dequantized matmul. Device
+qualification still requires reference codes and waveforms, repeated
+requests, memory and latency checks on the target hardware.
