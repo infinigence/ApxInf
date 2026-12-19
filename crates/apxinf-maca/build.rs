@@ -6,6 +6,25 @@ fn main() {
     println!("cargo:rerun-if-env-changed=APXINF_MACA_ARCH");
     println!("cargo:rerun-if-changed=kernels");
     let root = PathBuf::from(env::var_os("MACA_PATH").unwrap_or_else(|| "/opt/maca".into()));
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let mxcc = root.join("mxgpu_llvm/bin/mxcc");
+    if !mxcc.is_file() {
+        // Moving a pre-extracted SDK changes the existing parent's mtime,
+        // but the SDK and mxcc can both be older than the stub.
+        // A missing marker requests a retry if watching the parent would
+        // make Cargo scan the entire filesystem.
+        let watch = root
+            .ancestors()
+            .find(|p| p.parent().is_some() && p.is_dir())
+            .map_or_else(|| out.join("missing-sdk"), PathBuf::from);
+        println!("cargo:rerun-if-changed={}", watch.display());
+        println!(
+            "cargo:warning=MXMACA SDK not found at {}. Building without device support.",
+            root.display()
+        );
+        return;
+    }
+    println!("cargo:rerun-if-changed={}", mxcc.display());
     // Track the containing directory while an optional SDK file is absent.
     let sdk = |name: &str| {
         let path = root.join(name);
@@ -17,17 +36,6 @@ fn main() {
         println!("cargo:rerun-if-changed={}", watch.display());
         path
     };
-    let mxcc = sdk("mxgpu_llvm/bin/mxcc");
-    if !mxcc.is_file() {
-        // A new SDK can contain an mxcc older than the stub (e.g. a symlink
-        // into an existing installation). Watch the install directory too.
-        println!("cargo:rerun-if-changed={}", root.display());
-        println!(
-            "cargo:warning=MXMACA SDK not found at {}. Building without device support.",
-            root.display()
-        );
-        return;
-    }
     let arch = env::var("APXINF_MACA_ARCH").unwrap_or_else(|_| "native".into());
     for name in [
         "include/mcr",
@@ -41,7 +49,6 @@ fn main() {
     }
     let flash =
         sdk("include/flash_attn/flash_attn.h").is_file() && sdk("lib/libmcFlashAttn.so").is_file();
-    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let infer = sdk("include/mcflashinfer/activation.cuh").is_file()
         && sdk("tools/cu-bridge/include/cuda_bf16.h").is_file()
         && sdk("tools/cu-bridge/include/cuda_runtime.h").is_file()

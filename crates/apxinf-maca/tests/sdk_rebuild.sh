@@ -30,3 +30,18 @@ if grep -q 'APXINF_MC_FLASH_ATTN' "$MACA_PATH/invocations"; then exit 1; fi
 touch "$MACA_PATH/lib/libmcFlashAttn.so"
 check
 grep -q 'APXINF_MC_FLASH_ATTN' "$MACA_PATH/invocations"
+
+# Build with no installation root, then move in a pre-extracted SDK.
+mkdir "$work/opt"
+export MACA_PATH="$work/opt/maca"
+: > "$work/sdk/invocations"
+find "$work/sdk" -exec touch -t 200001010000 {} +
+check
+mv "$work/sdk" "$MACA_PATH"
+check
+grep -q 'kernels/pi05.maca' "$MACA_PATH/invocations"
+
+# An unchanged SDK must not recompile the kernels on the next build.
+: > "$MACA_PATH/invocations"
+check
+test ! -s "$MACA_PATH/invocations"
