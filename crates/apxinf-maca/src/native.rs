@@ -1,4 +1,7 @@
 //! BF16 PI0.5 operators. The caller supplies all outputs on the same stream.
+//! [`bias_activation`], [`bias_residual`], [`add_position`] and [`euler_update`]
+//! allow exact in-place writes. Shifted overlaps and writes into a bias or
+//! position table shared by multiple rows or views are rejected.
 
 mod elementwise;
 mod norm;
@@ -239,14 +242,28 @@ fn span(ptr: *const c_void, offset: usize, elements: usize) -> Range<usize> {
     start..start + elements * 2
 }
 
+fn disjoint(a: &Range<usize>, b: &Range<usize>) -> Result<()> {
+    if a.start < b.end && b.start < a.end {
+        return Err(Error::Contract("apxinf-maca: overlapping operator buffers"));
+    }
+    Ok(())
+}
+
 fn disjoint_outputs(outputs: &[Range<usize>], inputs: &[Range<usize>]) -> Result<()> {
     for (i, out) in outputs.iter().enumerate() {
-        if inputs
-            .iter()
-            .chain(&outputs[..i])
-            .any(|other| out.start < other.end && other.start < out.end)
-        {
-            return Err(Error::Contract("apxinf-maca: overlapping operator buffers"));
+        for other in inputs.iter().chain(&outputs[..i]) {
+            disjoint(out, other)?;
+        }
+    }
+    Ok(())
+}
+
+// Each thread reads its own element before writing it. Broadcast operands
+// span fewer elements than the output, even when their addresses match.
+fn pointwise_output(out: Range<usize>, inputs: &[Range<usize>]) -> Result<()> {
+    for input in inputs {
+        if input != &out {
+            disjoint(&out, input)?;
         }
     }
     Ok(())
@@ -320,4 +337,69 @@ fn int(value: usize) -> Result<i32> {
 
 fn long(value: usize) -> Result<i64> {
     i64::try_from(value).map_err(|_| Error::Contract("apxinf-maca native: extent exceeds i64"))
+}
+
+#[cfg(all(test, apxinf_maca_runtime))]
+#[test]
+fn pointwise_ops_allow_only_exact_in_place_writes() -> Result<()> {
+    use crate::to_cpu;
+
+    let ctx = MacaContext::new(0)?;
+    let buffer = ctx.alloc(40)?;
+    let view = |start: usize, rows| buffer.tensor(2 * start, (rows, 2).into(), DType::BF16);
+    let (x, r, bias, out) = (view(4, 2)?, view(8, 2)?, view(12, 1)?, view(14, 2)?);
+    let mut values = [1.0f32; 20];
+    values[12..14].fill(3.0);
+    let bytes: Vec<_> = values
+        .iter()
+        .flat_map(|v| ((v.to_bits() >> 16) as u16).to_ne_bytes())
+        .collect();
+    ctx.stream.upload(buffer.ptr, &bytes)?;
+
+    #[track_caller]
+    fn rejected(result: Result<()>) {
+        assert!(matches!(
+            result,
+            Err(Error::Contract("apxinf-maca: overlapping operator buffers"))
+        ));
+    }
+
+    // The two rows share the bias and the two views share a position row.
+    for start in [12, 13] {
+        let y = view(start, 2)?;
+        rejected(bias_residual(&ctx, &x, Some(&bias), &r, &y));
+        rejected(bias_activation(&ctx, &x, Some(&bias), Activation::None, &y));
+        rejected(add_position(&ctx, &x, Some(&bias), &r, 2, &y));
+        rejected(add_position(&ctx, &x, None, &bias, 1, &y));
+    }
+    // Two tokens per view. Only the last element of the repeated table overlaps.
+    let views = view(0, 4)?;
+    rejected(add_position(&ctx, &views, None, &r, 2, &view(11, 4)?));
+
+    // Overlap just one BF16 element of x, in either direction.
+    for start in [1, 7] {
+        let y = view(start, 2)?;
+        rejected(bias_activation(&ctx, &x, None, Activation::None, &y));
+        rejected(euler_update(&ctx, &y, &x, 1.0, &y));
+        for (a, b) in [(&x, &out), (&out, &x)] {
+            rejected(bias_residual(&ctx, a, None, b, &y));
+            rejected(add_position(&ctx, a, None, b, 2, &y));
+            rejected(euler_update(&ctx, a, b, 1.0, &y));
+        }
+    }
+
+    // Adjacent ranges, exact in-place writes and non-repeating parameters.
+    bias_residual(&ctx, &x, Some(&bias), &r, &out)?;
+    assert_eq!(to_cpu(&out)?.to_f32_vec()?, [5.; 4]);
+    bias_residual(&ctx, &x, Some(&bias), &r, &r)?;
+    assert_eq!(to_cpu(&r)?.to_f32_vec()?, [5.; 4]);
+    bias_activation(&ctx, &x, Some(&bias), Activation::None, &x)?;
+    assert_eq!(to_cpu(&x)?.to_f32_vec()?, [4.; 4]);
+    add_position(&ctx, &x, None, &r, 2, &r)?;
+    assert_eq!(to_cpu(&r)?.to_f32_vec()?, [9.; 4]);
+    euler_update(&ctx, &r, &x, -0.5, &r)?;
+    assert_eq!(to_cpu(&r)?.to_f32_vec()?, [7.; 4]);
+    bias_activation(&ctx, &bias, Some(&bias), Activation::None, &bias)?;
+    assert_eq!(to_cpu(&bias)?.to_f32_vec()?, [6.; 2]);
+    Ok(())
 }

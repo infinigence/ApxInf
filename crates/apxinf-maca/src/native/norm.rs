@@ -8,7 +8,8 @@
 use apxinf_core::{Result, Tensor};
 
 use super::{
-    bf16_ptr, disjoint_outputs, int, long, optional_ptr, require_numel, rows_cols, same_shape, span,
+    bf16_ptr, disjoint_outputs, int, long, optional_ptr, pointwise_output, require_numel,
+    rows_cols, same_shape, span,
 };
 use crate::ffi::{self, check, DTYPE_BF16};
 use crate::MacaContext;
@@ -135,6 +136,11 @@ pub fn bias_residual(
         bf16_ptr(ctx, residual)?,
         bf16_ptr(ctx, hidden)?,
     );
+    let n = hidden.numel();
+    pointwise_output(
+        span(ph, 0, n),
+        &[span(pp, 0, n), span(pb, 0, cols), span(pr, 0, n)],
+    )?;
     check("bias_residual", unsafe {
         ffi::apxinf_maca_native_bias_residual(
             pp,

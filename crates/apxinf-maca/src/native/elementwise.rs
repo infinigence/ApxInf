@@ -5,7 +5,8 @@ use std::sync::Arc;
 use apxinf_core::{Error, Result, Tensor};
 
 use super::{
-    bf16_ptr, disjoint_outputs, int, long, optional_ptr, require_numel, rows_cols, same_shape, span,
+    bf16_ptr, disjoint_outputs, int, long, optional_ptr, pointwise_output, require_numel,
+    rows_cols, same_shape, span,
 };
 use crate::ffi::{self, check};
 use crate::{Buffer, MacaContext};
@@ -71,6 +72,8 @@ pub fn bias_activation(
     same_shape(x, out)?;
     let pb = optional_ptr(ctx, bias, cols)?;
     let (px, py) = (bf16_ptr(ctx, x)?, bf16_ptr(ctx, out)?);
+    let n = out.numel();
+    pointwise_output(span(py, 0, n), &[span(px, 0, n), span(pb, 0, cols)])?;
     check("bias_activation", unsafe {
         ffi::apxinf_maca_native_bias_activation(
             px,
@@ -117,8 +120,10 @@ pub fn euler_update(
         bf16_ptr(ctx, velocity)?,
         bf16_ptr(ctx, out)?,
     );
+    let n = out.numel();
+    pointwise_output(span(py, 0, n), &[span(ps, 0, n), span(pv, 0, n)])?;
     check("euler_update", unsafe {
-        ffi::apxinf_maca_native_euler_update(ps, pv, py, long(state.numel())?, dt, ctx.stream()?)
+        ffi::apxinf_maca_native_euler_update(ps, pv, py, long(n)?, dt, ctx.stream()?)
     })
 }
 
@@ -197,6 +202,15 @@ pub fn add_position(
         bf16_ptr(ctx, position)?,
         bf16_ptr(ctx, out)?,
     );
+    let n = out.numel();
+    pointwise_output(
+        span(py, 0, n),
+        &[
+            span(pp, 0, n),
+            span(pb, 0, cols),
+            span(ppos, 0, position.numel()),
+        ],
+    )?;
     check("add_position", unsafe {
         ffi::apxinf_maca_native_add_position(
             pp,
