@@ -81,7 +81,24 @@ measured +1.66% over the parity path (eight utterances, p = 0.013) with
 identical codes and waveforms. `reference` keeps the parity path's composed
 SwiGLU everywhere.
 
-Verification status: CPU tests cover configuration admission, voices,
-languages and dialects. Codes and waveforms against the reference, repeated
-requests, memory and latency are measured on Apple M4 and reported in the PR;
-other devices are listed as supported only after the same checks pass there.
+The optional `APXINF_TTS_W8_PREDICTOR` and `APXINF_TTS_W8_TALKER` switches
+independently enable affine group-64 decode copies. Set either to `1` for
+8 bits or to `4`, `6` or `8` for that width. Unset, `0` and unrecognized
+values leave that component on BF16. Only a single input row uses a copy.
+Multi-row inputs use the original weights.
+
+With predictor fusion, only the 20 attention projections get copies. Fused
+SwiGLU reads its BF16 weights directly. The unfused predictor uses 35 copies
+and the talker uses 196 when enabled. Load evaluates all enabled copies
+together in one stream call.
+
+Quantization is lossy. In the original M4 experiment, the same English text
+with voice `serena` produced 12.72 s of audio with BF16, 12.96 s with the
+predictor at 8 bits and 12.56 s with both at 8 bits. The PR records the
+timings from that experiment, which predates the load-time changes.
+
+CPU tests cover configuration admission, voices, languages, dialects,
+decode switches and single-row selection. Native tests cover projection
+selection, batched evaluation and parity with dequantized matmul. Device
+qualification still requires reference codes and waveforms, repeated
+requests, memory and latency checks on the target hardware.

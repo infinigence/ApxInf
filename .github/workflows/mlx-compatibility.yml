@@ -26,5 +26,6 @@ jobs:
       - run: cargo test --locked -p apxinf-core --features opaque-storage --test opaque_storage
       - run: cargo test --locked -p apxinf-core -p apxinf-cpu --lib
       - run: cargo test --locked -p apxinf-model --test cpu_pi05
+      - run: cargo test --locked -p apxinf-model --test qwen3_tts_decode
       - run: cargo test --locked -p apxinf-tokenizer --lib
       - run: cargo test --locked -p apxinf-tokenizer --features minijinja/json --lib
