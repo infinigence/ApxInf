@@ -126,18 +126,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let first = prepared.run(&request)?;
-    let host = apxinf_cuda_new::transfers::to_cpu(first.tensor())?.to_f32_vec()?;
-    // [50, 64] padded -> [50, 55]
-    let mut actions = Vec::with_capacity(50 * 55);
-    for row in 0..50 {
-        actions.extend_from_slice(&host[row * 64..row * 64 + 55]);
-    }
-    assert!(actions.iter().all(|v| v.is_finite()), "non-finite action");
-    assert!(
-        host.chunks_exact(64)
-            .all(|row| row[55..].iter().all(|v| *v == 0.0 || v.abs() < 1e-2)),
-        "padding columns are not ~0"
+    assert_eq!(
+        first.tensor().shape().dims(),
+        [50, 55],
+        "public action must match the [50, 55] contract"
     );
+    let actions = apxinf_cuda_new::transfers::to_cpu(first.tensor())?.to_f32_vec()?;
+    assert_eq!(actions.len(), 50 * 55);
+    assert!(actions.iter().all(|v| v.is_finite()), "non-finite action");
 
     let s = compare(&actions, &reference);
     println!(

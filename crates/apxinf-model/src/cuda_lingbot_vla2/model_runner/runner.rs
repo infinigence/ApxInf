@@ -195,7 +195,7 @@ impl LingbotVla2ModelRunner {
                 Some(o) => o,
                 None => {
                     // Eager plans re-run the model per request; allocate a stable output to copy into.
-                    self.device_tensor(vec![ACTION_HORIZON, PADDED_DIM], DType::BF16)?
+                    self.device_tensor(vec![ACTION_HORIZON, ACTION_DIM], DType::BF16)?
                 }
             };
             return Ok(Plan {
@@ -319,14 +319,9 @@ impl LingbotVla2ModelRunner {
         Ok(Action::new(plan.output.clone()))
     }
 
-    /// `[50, 64]` BF16 device output -> `[50, 55]` f32 host values.
+    /// `[50, 55]` BF16 device output -> `[50, 55]` f32 host values.
     fn download(&self, action: &Action) -> Result<Vec<f32>> {
-        let host = self.backend.to_cpu(action.tensor())?.to_f32_vec()?;
-        let mut out = Vec::with_capacity(ACTION_HORIZON * ACTION_DIM);
-        for row in 0..ACTION_HORIZON {
-            out.extend_from_slice(&host[row * PADDED_DIM..row * PADDED_DIM + ACTION_DIM]);
-        }
-        Ok(out)
+        self.backend.to_cpu(action.tensor())?.to_f32_vec()
     }
 
     fn ensure_plan(&self, prompt_tokens: usize) -> Result<()> {

@@ -123,7 +123,8 @@ fn build_prefix(
     Ok(prefix)
 }
 
-/// Full request: returns the normalised action chunk `[50, 64]` BF16 (columns >= 55 are zero).
+/// Full request: returns the normalised action chunk `[50, 55]` BF16. The expert runs on 64 padded
+/// columns; the padding is cut here so the public action matches `VlaContract::action_shape`.
 pub(crate) fn infer(
     ctx: &Context,
     w: &LingbotWeights,
@@ -181,5 +182,5 @@ pub(crate) fn infer(
             next = alloc(ctx, x.shape().dims(), DType::BF16)?;
         }
     }
-    Ok(x)
+    ops::quantization::slice_columns(ctx, &x, ACTION_DIM)
 }
