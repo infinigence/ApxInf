@@ -51,14 +51,14 @@ impl Checkpoint {
             if bytes.len() < 8 {
                 return Err(invalid(format!("{} is truncated", path.display())));
             }
-            let header_len = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
-            let header: serde_json::Value = serde_json::from_slice(
-                bytes
-                    .get(8..8 + header_len)
-                    .ok_or_else(|| invalid(format!("{} header is truncated", path.display())))?,
-            )
-            .map_err(|e| invalid(format!("{} header: {e}", path.display())))?;
-            let data_start = 8 + header_len;
+            let header_len = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+            let data_start = usize::try_from(header_len)
+                .ok()
+                .and_then(|len| len.checked_add(8))
+                .filter(|end| *end <= bytes.len())
+                .ok_or_else(|| invalid(format!("{} header is truncated", path.display())))?;
+            let header: serde_json::Value = serde_json::from_slice(&bytes[8..data_start])
+                .map_err(|e| invalid(format!("{} header: {e}", path.display())))?;
             for (name, meta) in header.as_object().into_iter().flatten() {
                 if name == "__metadata__" {
                     continue;
@@ -69,31 +69,46 @@ impl Checkpoint {
                         meta["dtype"]
                     )));
                 }
-                let shape: Vec<usize> = meta["shape"]
+                let shape = meta["shape"]
                     .as_array()
                     .ok_or_else(|| invalid(format!("{name}: missing shape")))?
                     .iter()
-                    .map(|v| v.as_u64().unwrap_or(0) as usize)
-                    .collect();
-                let offsets = meta["data_offsets"]
-                    .as_array()
-                    .ok_or_else(|| invalid(format!("{name}: missing data_offsets")))?;
-                let (s, e) = (
-                    offsets[0].as_u64().unwrap_or(0) as usize,
-                    offsets[1].as_u64().unwrap_or(0) as usize,
-                );
-                if data_start + e > bytes.len() || e - s != shape.iter().product::<usize>() * 4 {
+                    .map(|v| v.as_u64().and_then(|dim| usize::try_from(dim).ok()))
+                    .collect::<Option<Vec<usize>>>()
+                    .ok_or_else(|| invalid(format!("{name}: shape must hold unsigned integers")))?;
+                let offset = |value: &serde_json::Value| {
+                    value.as_u64().and_then(|v| usize::try_from(v).ok())
+                };
+                let (s, e) = match meta["data_offsets"].as_array().map(Vec::as_slice) {
+                    Some([start, end]) => offset(start).zip(offset(end)),
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "{name}: data_offsets must be [start, end] unsigned integers"
+                    ))
+                })?;
+                let expected_bytes = shape
+                    .iter()
+                    .try_fold(4usize, |acc, dim| acc.checked_mul(*dim));
+                let range = data_start
+                    .checked_add(s)
+                    .zip(data_start.checked_add(e))
+                    .filter(|(start, end)| {
+                        start <= end && *end <= bytes.len() && expected_bytes == Some(end - start)
+                    });
+                let Some((start, end)) = range else {
                     return Err(invalid(format!(
                         "{name}: byte range does not match its shape"
                     )));
-                }
+                };
                 tensors.insert(
                     name.clone(),
                     TensorInfo {
                         shape,
                         shard,
-                        start: data_start + s,
-                        end: data_start + e,
+                        start,
+                        end,
                     },
                 );
             }
@@ -215,6 +230,71 @@ mod tests {
         assert_eq!(ck.bf16("y", &[4]).unwrap()[1], bf16::from_f32(-1.0));
         assert!(ck.f32("x", &[3, 2]).is_err());
         assert!(ck.f32("missing", &[1]).is_err());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Write a shard whose header is given verbatim, followed by `data_len` zero bytes.
+    fn write_raw_shard(dir: &Path, header: &serde_json::Value, data_len: usize) {
+        let header = serde_json::to_vec(header).unwrap();
+        let mut out = (header.len() as u64).to_le_bytes().to_vec();
+        out.extend_from_slice(&header);
+        out.extend(std::iter::repeat_n(0u8, data_len));
+        std::fs::write(dir.join("bad.safetensors"), out).unwrap();
+    }
+
+    #[test]
+    fn malformed_data_offsets_return_errors_instead_of_panicking() {
+        let cases = [
+            serde_json::json!([]),
+            serde_json::json!([0]),
+            serde_json::json!([0, 4, 8]),
+            serde_json::json!(["0", "4"]),
+            serde_json::json!([-1, 4]),
+            serde_json::json!([4, 0]),
+            serde_json::json!([0, 8]),
+            serde_json::json!([u64::MAX - 3, u64::MAX]),
+        ];
+        for (index, offsets) in cases.iter().enumerate() {
+            let dir = std::env::temp_dir()
+                .join(format!("lingbot_ckpt_bad_{}_{index}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let header = serde_json::json!({
+                "x": {"dtype": "F32", "shape": [1], "data_offsets": offsets}
+            });
+            write_raw_shard(&dir, &header, 4);
+            assert!(
+                Checkpoint::open(&dir).is_err(),
+                "data_offsets {offsets} must be rejected"
+            );
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    #[test]
+    fn malformed_shape_and_header_length_return_errors() {
+        let dir = std::env::temp_dir().join(format!("lingbot_ckpt_shape_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for shape in [
+            serde_json::json!([-1]),
+            serde_json::json!(["1"]),
+            serde_json::json!([u64::MAX, 2]),
+        ] {
+            let header = serde_json::json!({
+                "x": {"dtype": "F32", "shape": shape, "data_offsets": [0, 4]}
+            });
+            write_raw_shard(&dir, &header, 4);
+            assert!(
+                Checkpoint::open(&dir).is_err(),
+                "shape {shape} must be rejected"
+            );
+        }
+        // A header length larger than the file, including one that overflows when 8 is added.
+        for header_len in [1u64 << 40, u64::MAX] {
+            let mut bytes = header_len.to_le_bytes().to_vec();
+            bytes.extend_from_slice(b"{}");
+            std::fs::write(dir.join("bad.safetensors"), bytes).unwrap();
+            assert!(Checkpoint::open(&dir).is_err());
+        }
         std::fs::remove_dir_all(dir).ok();
     }
 }
