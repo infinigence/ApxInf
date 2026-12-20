@@ -89,5 +89,6 @@ ignored `devlocal/<feat-name>/` according to [AGENTS.md](../AGENTS.md).
 - [GR00T N1.7](gr00t-n1.7.md)
 - [MiniMax-H3-Image (INT8 ConvRot, CUDA)](minimax-h3-image.md)
 - [MiniMax-H3 video and audio (INT8 ConvRot, CUDA)](minimax-h3.md)
+- [LingBot-VLA 2.0](lingbot-vla2.md)
 - [Python API and policies](../python/apxinf/README.md)
 - [Native binding](../crates/apxinf-py/README.md)

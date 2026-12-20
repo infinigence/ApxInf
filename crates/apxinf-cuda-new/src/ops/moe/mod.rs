@@ -3,6 +3,7 @@
 mod contracts;
 mod cuda_contracts;
 mod execution;
+mod fixed_bf16;
 mod launch;
 mod reference;
 pub use contracts::{
@@ -16,6 +17,7 @@ pub use execution::{
     routed_moe_add_shared, routed_moe_combine, routed_moe_quantized_experts, routed_moe_route,
     routed_moe_route_topk,
 };
+pub use fixed_bf16::{moe_route, moe_swiglu_scaled};
 pub use reference::{combine_reference, route_topk_reference};
 pub const DOC_IDS: &[&str] = &[
     "RoutedMoeRoute",

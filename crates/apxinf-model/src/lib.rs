@@ -13,6 +13,8 @@ pub mod cuda_minimax_h3_image;
 pub mod cuda_molmoact2;
 #[cfg(feature = "cuda")]
 pub mod cuda_xvla;
+#[cfg(feature = "cuda")]
+pub mod cuda_lingbot_vla2;
 pub mod d3;
 pub mod decision;
 pub mod debug;

@@ -994,6 +994,7 @@ fn supports_model_variant(model_name: &str, device: Device) -> bool {
             | "gr00t-hip"
             | "gr00t_n1_7-hip"
             | "cosmos-policy"
+            | "lingbot_vla2"
             | "cuda_cosmos_policy"
             | "minimax-h3-image"
             | "cuda_minimax_h3_image"
