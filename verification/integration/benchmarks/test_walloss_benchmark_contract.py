@@ -51,7 +51,7 @@ def checkpoint(tmp_path, monkeypatch):
             return (np.zeros((2, 336, 448, 3), np.uint8), np.arange(400, dtype=np.uint32),
                     np.ones((10, 26), np.float32))
 
-    monkeypatch.setitem(sys.modules, 'apxinf_py', SimpleNamespace(ModelRunner=Runner))
+    monkeypatch.setitem(sys.modules, 'apxinf_py', SimpleNamespace(ActionRunner=Runner))
     monkeypatch.setattr(walloss, '_checkpoint_state_bins', lambda _: 256)
     monkeypatch.setattr(walloss, '_load_normalizer', lambda *a: (np.zeros(26), np.ones(26)))
     monkeypatch.setattr(walloss, '_WallossProcessor', lambda *a, **kw: Processor())
@@ -118,8 +118,9 @@ def test_rgb_keyword_contract_matches_native_binding(checkpoint):
     # Read the actual PyO3 declaration so changing native keyword names breaks CI,
     # even if a test runner's Python signature accidentally remains permissive.
     binding = (ROOT / 'crates/apxinf-py/src/lib.rs').read_text()
-    declaration = binding[:binding.index("    fn infer_rgb<'py>")]
-    args = re.findall(r'#\[pyo3\(signature = \(([^\n]*)\)\)\]', declaration)[-1]
+    declaration = binding[:binding.index("    fn infer<'py>")]
+    args = re.findall(r'#\[pyo3\(signature = \((.*?)\)\)\]', declaration, flags=re.S)[-1]
+    args = re.sub(r'\bfalse\b', 'False', re.sub(r'\btrue\b', 'True', args))
     namespace = {}
     exec(compile(ast.parse(f'def native({args}): pass'), '<native signature>', 'exec'), namespace)
     inspect.signature(namespace['native']).bind(**inputs)
