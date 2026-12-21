@@ -212,6 +212,151 @@ class VerificationContractsTest(unittest.TestCase):
             self.assertIn("unsafe", res.stderr)
             self.assertIn("FFI", res.stderr)
 
+    def test_negative_cfg_test_raw_string_and_lexical_boundaries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_minimal_repo(root)
+            (root / "crates/apxinf-model/src/alpha/model.rs").write_text(
+                "#[cfg(test)]\n"
+                'const FIXTURE: &str = r#"""#;\n'
+                "pub unsafe fn production() {}\n"
+                'const END: &str = "";\n',
+                encoding="utf-8",
+            )
+            res = subprocess.run(
+                [sys.executable, str(REPO_GATE), "--root", str(root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("alpha/model.rs:3", res.stderr)
+            self.assertIn("unsafe", res.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_minimal_repo(root)
+            (root / "crates/apxinf-model/src/alpha/model.rs").write_text(
+                "#[cfg(test)]\n"
+                'const A: &[u8] = br#"""#;\n'
+                "#[cfg(test)]\n"
+                'const B: &str = r"\\";\n'
+                "#[cfg(test)]\n"
+                "const C: char = '\"';\n"
+                "#[cfg(test)]\n"
+                "const D: char = '{';\n"
+                "#[cfg(test)]\n"
+                "const E: u8 = b';';\n"
+                "#[cfg(test)]\n"
+                "mod tests {\n"
+                '    const S1: &str = r#""{"#;\n'
+                '    const S2: &str = r#""}"#;\n'
+                "    fn t() { unsafe {} }\n"
+                "}\n"
+                "#[cfg(test)]\n"
+                "fn helper() -> [u8; 4] { unsafe { [0; 4] } }\n"
+                "#[cfg(test)]\n"
+                "use backend::{ffi, Context};\n"
+                "struct Plan {\n"
+                "    live: usize,\n"
+                "    #[cfg(test)]\n"
+                "    pub(super) probe_bytes: usize,\n"
+                "}\n"
+                "impl Plan {\n"
+                "    pub unsafe fn prod_in_impl() {}\n"
+                "}\n"
+                "pub unsafe fn prod_after_all() {}\n",
+                encoding="utf-8",
+            )
+            res = subprocess.run(
+                [sys.executable, str(REPO_GATE), "--root", str(root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertNotIn("alpha/model.rs:15", res.stderr)
+            self.assertNotIn("alpha/model.rs:18", res.stderr)
+            self.assertNotIn("alpha/model.rs:20", res.stderr)
+            self.assertIn("alpha/model.rs:27", res.stderr)
+            self.assertIn("alpha/model.rs:29", res.stderr)
+            self.assertIn("unsafe", res.stderr)
+
+    def test_pyo3_pathbuf_input_mapping_accepts_pathlike_and_rejects_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_minimal_repo(root)
+            pyi_path = root / "crates/apxinf-py/apxinf_py.pyi"
+            original = pyi_path.read_text(encoding="utf-8")
+
+            for mutated in (
+                original,
+                original.replace(
+                    "    def from_pretrained(\n        model_path: str | os.PathLike[str],",
+                    "    def from_pretrained(\n        model_path: os.PathLike[str] | str,",
+                ),
+                "from typing import Union\n"
+                + original.replace(
+                    "    def from_pretrained(\n        model_path: str | os.PathLike[str],",
+                    "    def from_pretrained(\n        model_path: Union[str, os.PathLike[str]],",
+                ),
+            ):
+                pyi_path.write_text(mutated, encoding="utf-8")
+                res = subprocess.run(
+                    [sys.executable, str(PYI_GATE), "--pyi", str(pyi_path)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    res.returncode,
+                    0,
+                    f"expected valid PathBuf stub to pass:\nstdout={res.stdout}\nstderr={res.stderr}",
+                )
+
+            for bad_ann in (
+                "str",
+                "int",
+                "str | int",
+                "str | os.PathLike[int]",
+                "os.PathLike[str]",
+            ):
+                mutated = original.replace(
+                    "    def from_pretrained(\n        model_path: str | os.PathLike[str],",
+                    f"    def from_pretrained(\n        model_path: {bad_ann},",
+                )
+                self.assertNotEqual(mutated, original)
+                pyi_path.write_text(mutated, encoding="utf-8")
+                res = subprocess.run(
+                    [sys.executable, str(PYI_GATE), "--pyi", str(pyi_path)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(res.returncode, 0, f"expected rejection for {bad_ann}")
+                self.assertIn("SpeechRunner.from_pretrained", res.stderr)
+                self.assertIn("parameter `model_path` type drift", res.stderr)
+
+            mutated_device = original.replace(
+                "    def from_pretrained(\n"
+                "        model_path: str | os.PathLike[str],\n"
+                "        device: str = ...,",
+                "    def from_pretrained(\n"
+                "        model_path: str | os.PathLike[str],\n"
+                "        device: str | os.PathLike[str] = ...,",
+            )
+            self.assertNotEqual(mutated_device, original)
+            pyi_path.write_text(mutated_device, encoding="utf-8")
+            res = subprocess.run(
+                [sys.executable, str(PYI_GATE), "--pyi", str(pyi_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("SpeechRunner.from_pretrained", res.stderr)
+            self.assertIn("parameter `device` type drift", res.stderr)
+
     def test_negative_cross_family_import_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

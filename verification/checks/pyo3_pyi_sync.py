@@ -6,9 +6,10 @@ Checks:
   module functions, and constants.
 - Parameter names, order, default presence, and all Python parameter kinds
   (positional-only `/`, positional-or-keyword, `*args`, keyword-only `*`, `**kwargs`).
-- High-confidence parameter and return type annotations (primitives, `Option<T>`,
-  `Vec<T>`/`&[T]`, `BTreeMap`/`HashMap`/`PyDict`, tuples, NumPy `ndarray` dtypes,
-  and exported `#[pyclass]` types).
+- High-confidence parameter and return type annotations (primitives, `PathBuf`/`Path`
+  inputs as `str | os.PathLike[str]`, `Option<T>`, `Vec<T>`/`&[T]`,
+  `BTreeMap`/`HashMap`/`PyDict`, tuples, NumPy `ndarray` dtypes, and exported
+  `#[pyclass]` types).
 
 Dynamic boundary:
 - Rust `PyObject`, `PyAny`, `PyList`, and unrecognized opaque Rust types normalize
@@ -80,120 +81,487 @@ class ModuleSurface:
     constants: set[str] = field(default_factory=set)
 
 
+def _is_ident_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
+def _is_ident_start(ch: str) -> bool:
+    return ch.isalpha() or ch == "_"
+
+
+def _scan_rust_comment(text: str, i: int) -> int | None:
+    """Return index past a Rust line or nested block comment starting at `i`."""
+    n = len(text)
+    if i + 1 >= n or text[i] != "/":
+        return None
+    nxt = text[i + 1]
+    if nxt == "/":
+        j = i + 2
+        while j < n and text[j] != "\n":
+            j += 1
+        return j
+    if nxt == "*":
+        depth = 1
+        j = i + 2
+        while j < n and depth > 0:
+            if j + 1 < n and text[j] == "/" and text[j + 1] == "*":
+                depth += 1
+                j += 2
+            elif j + 1 < n and text[j] == "*" and text[j + 1] == "/":
+                depth -= 1
+                j += 2
+            else:
+                j += 1
+        return j
+    return None
+
+
+def _scan_rust_string_literal(text: str, i: int) -> int | None:
+    """Return index past a Rust normal, byte, C, or raw string literal starting at `i`."""
+    n = len(text)
+    if i >= n:
+        return None
+    ch = text[i]
+    if ch == '"':
+        j = i + 1
+        while j < n:
+            if text[j] == "\\":
+                j += 2
+            elif text[j] == '"':
+                return j + 1
+            else:
+                j += 1
+        return n
+
+    at_word_start = i == 0 or not _is_ident_char(text[i - 1])
+    if not at_word_start:
+        return None
+
+    # Raw string literals: r"...", r#"..."#, br#"..."#, cr#"..."#
+    prefix_len = 0
+    if ch == "r":
+        prefix_len = 1
+    elif ch in ("b", "c") and i + 1 < n and text[i + 1] == "r":
+        prefix_len = 2
+    if prefix_len:
+        j = i + prefix_len
+        hashes = 0
+        while j < n and text[j] == "#":
+            hashes += 1
+            j += 1
+        if j < n and text[j] == '"':
+            j += 1
+            closing_hashes = "#" * hashes
+            while j < n:
+                if text[j] == '"' and text[j + 1 : j + 1 + hashes] == closing_hashes:
+                    return j + 1 + hashes
+                j += 1
+            return n
+        return None
+
+    # Byte / C string literals: b"...", c"..."
+    if ch in ("b", "c") and i + 1 < n and text[i + 1] == '"':
+        j = i + 2
+        while j < n:
+            if text[j] == "\\":
+                j += 2
+            elif text[j] == '"':
+                return j + 1
+            else:
+                j += 1
+        return n
+
+    return None
+
+
+def _scan_rust_char_literal(text: str, i: int) -> int | None:
+    """Return index past a Rust char or byte-char literal starting at `i`."""
+    n = len(text)
+    if i >= n:
+        return None
+    if text[i] == "'":
+        q = i
+    elif (
+        text[i] == "b"
+        and i + 1 < n
+        and text[i + 1] == "'"
+        and (i == 0 or not _is_ident_char(text[i - 1]))
+    ):
+        q = i + 1
+    else:
+        return None
+
+    if q + 1 >= n:
+        return None
+    if text[q + 1] == "\\":
+        if q + 2 >= n:
+            return None
+        esc = text[q + 2]
+        if esc == "u" and q + 3 < n and text[q + 3] == "{":
+            j = q + 4
+            hex_digits: list[str] = []
+            while j < n and text[j] != "}":
+                c = text[j]
+                if c == "_":
+                    j += 1
+                    continue
+                if c in "0123456789abcdefABCDEF":
+                    hex_digits.append(c)
+                    j += 1
+                    continue
+                return None
+            if (
+                j < n
+                and text[j] == "}"
+                and 1 <= len(hex_digits) <= 6
+                and int("".join(hex_digits), 16) <= 0x10FFFF
+                and j + 1 < n
+                and text[j + 1] == "'"
+            ):
+                return j + 2
+            return None
+        if esc == "x":
+            if (
+                q + 5 < n
+                and text[q + 3] in "0123456789abcdefABCDEF"
+                and text[q + 4] in "0123456789abcdefABCDEF"
+                and text[q + 5] == "'"
+            ):
+                return q + 6
+            return None
+        if esc in ("n", "r", "t", "\\", "0", "'", '"'):
+            if q + 3 < n and text[q + 3] == "'":
+                return q + 4
+            return None
+        return None
+
+    if text[q + 1] not in ("'", "\\", "\n", "\r") and q + 2 < n and text[q + 2] == "'":
+        return q + 3
+    return None
+
+
+def _scan_rust_literal(text: str, i: int) -> int | None:
+    str_end = _scan_rust_string_literal(text, i)
+    if str_end is not None:
+        return str_end
+    return _scan_rust_char_literal(text, i)
+
+
+def _skip_ws_and_comments(text: str, i: int) -> int:
+    n = len(text)
+    while i < n:
+        if text[i].isspace():
+            i += 1
+            continue
+        comment_end = _scan_rust_comment(text, i)
+        if comment_end is not None:
+            i = comment_end
+            continue
+        break
+    return i
+
+
+def _read_ident(text: str, i: int) -> tuple[str | None, int]:
+    n = len(text)
+    if i >= n:
+        return None, i
+    if text[i : i + 2] == "r#" and i + 2 < n and _is_ident_start(text[i + 2]):
+        j = i + 3
+        while j < n and _is_ident_char(text[j]):
+            j += 1
+        return text[i:j], j
+    if _is_ident_start(text[i]):
+        j = i + 1
+        while j < n and _is_ident_char(text[j]):
+            j += 1
+        return text[i:j], j
+    return None, i
+
+
+def _try_match_generic_angles(text: str, open_idx: int) -> int | None:
+    """Match balanced `<...>` generic arguments, aborting on expression-only tokens."""
+    n = len(text)
+    if open_idx >= n or text[open_idx] != "<":
+        return None
+    depth = 1
+    j = open_idx + 1
+    while j < n:
+        comment_end = _scan_rust_comment(text, j)
+        if comment_end is not None:
+            j = comment_end
+            continue
+        lit_end = _scan_rust_literal(text, j)
+        if lit_end is not None:
+            j = lit_end
+            continue
+        ch = text[j]
+        if ch == "(":
+            try:
+                j = find_matching_delim(text, j, "(", ")") + 1
+            except ValueError:
+                return None
+            continue
+        if ch == "[":
+            try:
+                j = find_matching_delim(text, j, "[", "]") + 1
+            except ValueError:
+                return None
+            continue
+        if j + 1 < n and text[j : j + 2] == "::":
+            j += 2
+            continue
+        if j + 1 < n and text[j : j + 2] == "->":
+            j += 2
+            continue
+        if ch in (";", "{", "}", "=", ":"):
+            return None
+        if ch == "<":
+            depth += 1
+        elif ch == ">":
+            depth -= 1
+            if depth == 0:
+                return j
+        j += 1
+    return None
+
+
+def _scan_rust_item_end(text: str, start: int) -> int:
+    """Return end index (exclusive) of a Rust item, field, macro call, or statement."""
+    n = len(text)
+    p = _skip_ws_and_comments(text, start)
+    mode: str | None = None
+    item_kw: str | None = None
+
+    while p < n:
+        tok, nxt = _read_ident(text, p)
+        if tok == "pub":
+            p = _skip_ws_and_comments(text, nxt)
+            if p < n and text[p] == "(":
+                p = _skip_ws_and_comments(text, find_matching_delim(text, p, "(", ")") + 1)
+            continue
+        if tok in ("default", "unsafe", "async"):
+            p = _skip_ws_and_comments(text, nxt)
+            continue
+        if tok == "extern":
+            after = _skip_ws_and_comments(text, nxt)
+            abi_end = _scan_rust_string_literal(text, after)
+            if abi_end is not None:
+                p = _skip_ws_and_comments(text, abi_end)
+                continue
+            next_tok, _ = _read_ident(text, after)
+            if next_tok == "crate":
+                mode = "semi"
+                item_kw = "extern crate"
+            else:
+                mode = "block_or_semi"
+                item_kw = "extern"
+            break
+        if tok == "const":
+            after = _skip_ws_and_comments(text, nxt)
+            if after < n and text[after] == "{":
+                mode = "block_or_semi"
+                item_kw = "const"
+                p = after
+                break
+            next_tok, _ = _read_ident(text, after)
+            if next_tok in ("fn", "unsafe", "extern", "async"):
+                p = after
+                continue
+            mode = "semi"
+            item_kw = "const"
+            break
+        if tok in ("use", "static", "type", "let"):
+            mode = "semi"
+            item_kw = tok
+            break
+        if tok in (
+            "fn",
+            "mod",
+            "struct",
+            "enum",
+            "union",
+            "trait",
+            "impl",
+            "macro_rules",
+            "if",
+            "while",
+            "for",
+            "loop",
+            "match",
+        ):
+            mode = "block_or_semi"
+            item_kw = tok
+            break
+        if p < n and text[p] == "{":
+            mode = "block_or_semi"
+            item_kw = "{"
+            break
+        break
+
+    if mode == "semi":
+        j = p
+        while j < n:
+            comment_end = _scan_rust_comment(text, j)
+            if comment_end is not None:
+                j = comment_end
+                continue
+            lit_end = _scan_rust_literal(text, j)
+            if lit_end is not None:
+                j = lit_end
+                continue
+            ch = text[j]
+            if ch == "(":
+                j = find_matching_delim(text, j, "(", ")") + 1
+                continue
+            if ch == "[":
+                j = find_matching_delim(text, j, "[", "]") + 1
+                continue
+            if ch == "{":
+                j = find_matching_delim(text, j, "{", "}") + 1
+                continue
+            if ch == ";":
+                return j + 1
+            j += 1
+        return n
+
+    if mode == "block_or_semi":
+        j = p
+        while j < n:
+            comment_end = _scan_rust_comment(text, j)
+            if comment_end is not None:
+                j = comment_end
+                continue
+            lit_end = _scan_rust_literal(text, j)
+            if lit_end is not None:
+                j = lit_end
+                continue
+            ch = text[j]
+            if ch == "(":
+                j = find_matching_delim(text, j, "(", ")") + 1
+                continue
+            if ch == "[":
+                j = find_matching_delim(text, j, "[", "]") + 1
+                continue
+            if ch == ";":
+                return j + 1
+            if ch == "{":
+                j = find_matching_delim(text, j, "{", "}") + 1
+                if item_kw == "if":
+                    after = _skip_ws_and_comments(text, j)
+                    else_tok, else_end = _read_ident(text, after)
+                    if else_tok == "else":
+                        after_else = _skip_ws_and_comments(text, else_end)
+                        if after_else < n and text[after_else] == "{":
+                            return find_matching_delim(text, after_else, "{", "}") + 1
+                        next_tok, _ = _read_ident(text, after_else)
+                        if next_tok == "if":
+                            j = after_else
+                            continue
+                return j
+            j += 1
+        return n
+
+    # Mode 3: macro invocations, struct/enum fields, struct literal fields, expression statements.
+    q = p
+    if text[q : q + 2] == "::":
+        q = _skip_ws_and_comments(text, q + 2)
+    seg, q = _read_ident(text, q)
+    if seg is not None:
+        while True:
+            after_seg = _skip_ws_and_comments(text, q)
+            if text[after_seg : after_seg + 2] == "::":
+                q = _skip_ws_and_comments(text, after_seg + 2)
+                seg, q = _read_ident(text, q)
+                if seg is None:
+                    break
+                continue
+            if after_seg < n and text[after_seg] == "!" and (
+                after_seg + 1 >= n or text[after_seg + 1] != "="
+            ):
+                after_bang = _skip_ws_and_comments(text, after_seg + 1)
+                if after_bang < n and text[after_bang] == "{":
+                    return find_matching_delim(text, after_bang, "{", "}") + 1
+                if after_bang < n and text[after_bang] in ("(", "["):
+                    close_ch = ")" if text[after_bang] == "(" else "]"
+                    end = find_matching_delim(text, after_bang, text[after_bang], close_ch) + 1
+                    tail = _skip_ws_and_comments(text, end)
+                    if tail < n and text[tail] in (";", ","):
+                        return tail + 1
+                    return end
+            break
+
+    j = p
+    while j < n:
+        comment_end = _scan_rust_comment(text, j)
+        if comment_end is not None:
+            j = comment_end
+            continue
+        lit_end = _scan_rust_literal(text, j)
+        if lit_end is not None:
+            j = lit_end
+            continue
+        ch = text[j]
+        if ch == "(":
+            j = find_matching_delim(text, j, "(", ")") + 1
+            continue
+        if ch == "[":
+            j = find_matching_delim(text, j, "[", "]") + 1
+            continue
+        if ch == "{":
+            j = find_matching_delim(text, j, "{", "}") + 1
+            continue
+        if ch == "<":
+            angle_end = _try_match_generic_angles(text, j)
+            if angle_end is not None:
+                j = angle_end + 1
+                continue
+        if ch in (";", ","):
+            return j + 1
+        if ch in ("}", ")", "]"):
+            return j
+        j += 1
+    return n
+
+
 def strip_rust_comments(text: str) -> str:
     """Replace Rust line and nested block comments with spaces while keeping string literals."""
     out: list[str] = []
     i = 0
     n = len(text)
     while i < n:
-        ch = text[i]
-        # Line comment
-        if ch == "/" and i + 1 < n and text[i + 1] == "/":
-            out.append("  ")
-            i += 2
-            while i < n and text[i] != "\n":
-                out.append(" ")
-                i += 1
+        comment_end = _scan_rust_comment(text, i)
+        if comment_end is not None:
+            out.append("".join("\n" if c == "\n" else " " for c in text[i:comment_end]))
+            i = comment_end
             continue
-        # Nested block comment
-        if ch == "/" and i + 1 < n and text[i + 1] == "*":
-            depth = 1
-            out.append("  ")
-            i += 2
-            while i < n and depth > 0:
-                if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
-                    depth += 1
-                    out.append("  ")
-                    i += 2
-                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
-                    depth -= 1
-                    out.append("  ")
-                    i += 2
-                elif text[i] == "\n":
-                    out.append("\n")
-                    i += 1
-                else:
-                    out.append(" ")
-                    i += 1
+        lit_end = _scan_rust_literal(text, i)
+        if lit_end is not None:
+            out.append(text[i:lit_end])
+            i = lit_end
             continue
-        # Raw string literal `r"..."`, `r#"..."#`, `br"..."`
-        if ch in ("r", "b") and (
-            (ch == "r" and i + 1 < n and text[i + 1] in ('"', "#"))
-            or (ch == "b" and i + 2 < n and text[i + 1] == "r" and text[i + 2] in ('"', "#"))
-        ):
-            j = i + (2 if ch == "b" else 1)
-            hashes = 0
-            while j < n and text[j] == "#":
-                hashes += 1
-                j += 1
-            if j < n and text[j] == '"':
-                j += 1
-                while j < n:
-                    if text[j] == '"' and text[j + 1 : j + 1 + hashes] == "#" * hashes:
-                        j += 1 + hashes
-                        break
-                    j += 1
-                out.append(text[i:j])
-                i = j
-                continue
-        # Standard string literal `"..."` / `b"..."`
-        if ch == '"' or (ch == "b" and i + 1 < n and text[i + 1] == '"'):
-            j = i + (2 if ch == "b" else 1)
-            while j < n:
-                if text[j] == "\\":
-                    j += 2
-                elif text[j] == '"':
-                    j += 1
-                    break
-                else:
-                    j += 1
-            out.append(text[i:j])
-            i = j
-            continue
-        # Char literal (distinguish `'x'` / `'\''` from lifetimes `'py`)
-        if ch == "'":
-            if i + 2 < n and text[i + 1] == "\\":
-                end = text.find("'", i + 3)
-                if end != -1 and end - i <= 8:
-                    out.append(text[i : end + 1])
-                    i = end + 1
-                    continue
-            elif i + 2 < n and text[i + 2] == "'":
-                out.append(text[i : i + 3])
-                i += 3
-                continue
-        out.append(ch)
+        out.append(text[i])
         i += 1
     return "".join(out)
 
 
 def find_matching_delim(text: str, open_idx: int, open_ch: str, close_ch: str) -> int:
-    """Return index of matching closing delimiter (skipping strings/chars)."""
+    """Return index of matching closing delimiter (skipping comments and literals)."""
     depth = 0
     i = open_idx
     n = len(text)
     while i < n:
-        ch = text[i]
-        if ch == '"':
-            i += 1
-            while i < n:
-                if text[i] == "\\":
-                    i += 2
-                elif text[i] == '"':
-                    i += 1
-                    break
-                else:
-                    i += 1
+        comment_end = _scan_rust_comment(text, i)
+        if comment_end is not None:
+            i = comment_end
             continue
-        if ch == "'":
-            if i + 2 < n and text[i + 1] == "\\":
-                end = text.find("'", i + 3)
-                if end != -1 and end - i <= 8:
-                    i = end + 1
-                    continue
-            elif i + 2 < n and text[i + 2] == "'":
-                i += 3
-                continue
+        lit_end = _scan_rust_literal(text, i)
+        if lit_end is not None:
+            i = lit_end
+            continue
+        ch = text[i]
+        if close_ch == ">" and ch == ">" and i > 0 and text[i - 1] in ("-", "="):
+            i += 1
+            continue
         if ch == open_ch:
             depth += 1
         elif ch == close_ch:
@@ -205,27 +573,24 @@ def find_matching_delim(text: str, open_idx: int, open_ch: str, close_ch: str) -
 
 
 def split_top_level(text: str, sep: str = ",") -> list[str]:
-    """Split by `sep` outside quotes and nested `()[]{}<>`."""
+    """Split by `sep` outside comments, literals, and nested `()[]{}<>`."""
     parts: list[str] = []
     buf: list[str] = []
     depth_paren = depth_brack = depth_brace = depth_angle = 0
     i = 0
     n = len(text)
     while i < n:
-        ch = text[i]
-        if ch == '"':
-            j = i + 1
-            while j < n:
-                if text[j] == "\\":
-                    j += 2
-                elif text[j] == '"':
-                    j += 1
-                    break
-                else:
-                    j += 1
-            buf.append(text[i:j])
-            i = j
+        comment_end = _scan_rust_comment(text, i)
+        if comment_end is not None:
+            buf.append(text[i:comment_end])
+            i = comment_end
             continue
+        lit_end = _scan_rust_literal(text, i)
+        if lit_end is not None:
+            buf.append(text[i:lit_end])
+            i = lit_end
+            continue
+        ch = text[i]
         if ch == "(":
             depth_paren += 1
         elif ch == ")":
@@ -310,47 +675,14 @@ def strip_cfg_test_items(text: str) -> str:
     n = len(text)
     i = 0
     while i < n:
-        ch = text[i]
-        # Skip raw strings, normal strings, and char literals so embedded `#[cfg(test)]` is ignored.
-        if ch in ("r", "b") and (
-            (ch == "r" and i + 1 < n and text[i + 1] in ('"', "#"))
-            or (ch == "b" and i + 2 < n and text[i + 1] == "r" and text[i + 2] in ('"', "#"))
-        ):
-            j = i + (2 if ch == "b" else 1)
-            hashes = 0
-            while j < n and text[j] == "#":
-                hashes += 1
-                j += 1
-            if j < n and text[j] == '"':
-                j += 1
-                while j < n:
-                    if text[j] == '"' and text[j + 1 : j + 1 + hashes] == "#" * hashes:
-                        j += 1 + hashes
-                        break
-                    j += 1
-                i = j
-                continue
-        if ch == '"' or (ch == "b" and i + 1 < n and text[i + 1] == '"'):
-            j = i + (2 if ch == "b" else 1)
-            while j < n:
-                if text[j] == "\\":
-                    j += 2
-                elif text[j] == '"':
-                    j += 1
-                    break
-                else:
-                    j += 1
-            i = j
+        comment_end = _scan_rust_comment(text, i)
+        if comment_end is not None:
+            i = comment_end
             continue
-        if ch == "'":
-            if i + 2 < n and text[i + 1] == "\\":
-                end = text.find("'", i + 3)
-                if end != -1 and end - i <= 8:
-                    i = end + 1
-                    continue
-            elif i + 2 < n and text[i + 2] == "'":
-                i += 3
-                continue
+        lit_end = _scan_rust_literal(text, i)
+        if lit_end is not None:
+            i = lit_end
+            continue
 
         if text[i : i + 2] == "#[":
             attr_end = find_matching_delim(text, i + 1, "[", "]")
@@ -363,33 +695,11 @@ def strip_cfg_test_items(text: str) -> str:
                     inner = attr[cfg_m.end() : close_paren]
                     if _eval_cfg_without_test(inner) is False:
                         start = i
-                        j = attr_end + 1
-                        while j < n:
-                            while j < n and text[j].isspace():
-                                j += 1
-                            if text[j : j + 2] == "#[":
-                                j = find_matching_delim(text, j + 1, "[", "]") + 1
-                                continue
-                            break
-                        while j < n:
-                            if text[j] == '"':
-                                j += 1
-                                while j < n:
-                                    if text[j] == "\\":
-                                        j += 2
-                                    elif text[j] == '"':
-                                        j += 1
-                                        break
-                                    else:
-                                        j += 1
-                                continue
-                            if text[j] == ";":
-                                j += 1
-                                break
-                            if text[j] == "{":
-                                j = find_matching_delim(text, j, "{", "}") + 1
-                                break
-                            j += 1
+                        j = _skip_ws_and_comments(text, attr_end + 1)
+                        while j < n and text[j : j + 2] == "#[":
+                            j = find_matching_delim(text, j + 1, "[", "]") + 1
+                            j = _skip_ws_and_comments(text, j)
+                        j = _scan_rust_item_end(text, j)
                         for k in range(start, j):
                             if chars[k] != "\n":
                                 chars[k] = " "
@@ -525,8 +835,10 @@ def normalize_rust_type(
         return ("any",)
 
     short = s.rsplit("::", 1)[-1]
-    if short in ("str", "String", "PathBuf", "Path"):
+    if short in ("str", "String"):
         return ("prim", "str")
+    if short in ("PathBuf", "Path"):
+        return ("path",)
     if short == "bool":
         return ("prim", "bool")
     if short in _RUST_INTS:
@@ -872,6 +1184,21 @@ def parse_rust_module(rs_path: Path) -> ModuleSurface:
     return surface
 
 
+def _normalize_union_members(members: list[TypeSpec]) -> TypeSpec:
+    unique = frozenset(members)
+    none_spec = ("prim", "None")
+    non_none = frozenset(m for m in unique if m != none_spec)
+    if not non_none:
+        return none_spec
+    if none_spec in unique:
+        if len(non_none) == 1:
+            return ("opt", next(iter(non_none)))
+        return ("opt", ("union", non_none))
+    if len(non_none) == 1:
+        return next(iter(non_none))
+    return ("union", non_none)
+
+
 def normalize_pyi_type(node: ast.expr | None) -> TypeSpec | None:
     if node is None:
         return None
@@ -912,11 +1239,7 @@ def normalize_pyi_type(node: ast.expr | None) -> TypeSpec | None:
                     members.append(t)
 
         collect(node)
-        none_spec = ("prim", "None")
-        non_none = [m for m in members if m != none_spec]
-        if len(members) == 2 and len(non_none) == 1:
-            return ("opt", non_none[0])
-        return ("union", frozenset(members))
+        return _normalize_union_members(members)
     if isinstance(node, ast.Subscript):
         base = node.value
         base_name = base.attr if isinstance(base, ast.Attribute) else (base.id if isinstance(base, ast.Name) else "")
@@ -925,12 +1248,11 @@ def normalize_pyi_type(node: ast.expr | None) -> TypeSpec | None:
             inner = normalize_pyi_type(slc)
             return ("opt", inner) if inner is not None else ("any",)
         if base_name == "Union" and isinstance(slc, ast.Tuple):
-            members = [normalize_pyi_type(e) for e in slc.elts]
-            none_spec = ("prim", "None")
-            non_none = [m for m in members if m is not None and m != none_spec]
-            if len(members) == 2 and len(non_none) == 1:
-                return ("opt", non_none[0])
-            return ("union", frozenset(m for m in members if m is not None))
+            members = [m for m in (normalize_pyi_type(e) for e in slc.elts) if m is not None]
+            return _normalize_union_members(members)
+        if base_name == "PathLike":
+            inner = normalize_pyi_type(slc)
+            return ("pathlike", inner) if inner is not None else ("pathlike", ("any",))
         if base_name in ("list", "Sequence"):
             inner = normalize_pyi_type(slc)
             return ("list", inner) if inner is not None else ("list", ("any",))
@@ -1076,49 +1398,70 @@ def parse_pyi_module(pyi_path: Path) -> ModuleSurface:
     return surface
 
 
-def format_type(spec: TypeSpec | None) -> str:
+_PYI_PATH_INPUT: TypeSpec = ("union", frozenset({("prim", "str"), ("pathlike", ("prim", "str"))}))
+
+
+def format_type(spec: TypeSpec | None, *, is_return: bool = False) -> str:
     if spec is None:
         return "<missing>"
     tag = spec[0]
     if tag == "prim":
         return spec[1]
+    if tag == "path":
+        return "Path" if is_return else "str | os.PathLike[str]"
+    if tag == "pathlike":
+        return f"os.PathLike[{format_type(spec[1])}]"
     if tag == "any":
         return "Any"
     if tag == "dict_any":
         return "dict"
     if tag == "opt":
-        return f"{format_type(spec[1])} | None"
+        return f"{format_type(spec[1], is_return=is_return)} | None"
     if tag == "list":
-        return f"list[{format_type(spec[1])}]"
+        return f"list[{format_type(spec[1], is_return=is_return)}]"
     if tag == "dict":
-        return f"dict[{format_type(spec[1])}, {format_type(spec[2])}]"
+        return (
+            f"dict[{format_type(spec[1], is_return=is_return)}, "
+            f"{format_type(spec[2], is_return=is_return)}]"
+        )
     if tag == "tuple":
-        return "tuple[" + ", ".join(format_type(e) for e in spec[1]) + "]"
+        return "tuple[" + ", ".join(format_type(e, is_return=is_return) for e in spec[1]) + "]"
     if tag == "ndarray":
         return f"NDArray[{spec[1]}]"
     if tag == "class":
         return spec[1]
     if tag == "union":
-        return " | ".join(sorted(format_type(m) for m in spec[1]))
+        return " | ".join(sorted(format_type(m, is_return=is_return) for m in spec[1]))
     return str(spec)
 
 
-def types_compatible(rs_t: TypeSpec | None, pyi_t: TypeSpec | None) -> bool:
+def types_compatible(
+    rs_t: TypeSpec | None,
+    pyi_t: TypeSpec | None,
+    *,
+    is_return: bool = False,
+) -> bool:
     if rs_t is None or rs_t == ("any",):
         return True
     if pyi_t is None:
         return False
+    if rs_t == ("path",):
+        if is_return:
+            return pyi_t == ("class", "Path")
+        return pyi_t == _PYI_PATH_INPUT
     if rs_t == ("dict_any",):
         return pyi_t == ("dict_any",) or pyi_t[0] == "dict"
     if rs_t[0] != pyi_t[0]:
         return False
     if rs_t[0] in ("opt", "list"):
-        return types_compatible(rs_t[1], pyi_t[1])
+        return types_compatible(rs_t[1], pyi_t[1], is_return=is_return)
     if rs_t[0] == "dict":
-        return types_compatible(rs_t[1], pyi_t[1]) and types_compatible(rs_t[2], pyi_t[2])
+        return types_compatible(rs_t[1], pyi_t[1], is_return=is_return) and types_compatible(
+            rs_t[2], pyi_t[2], is_return=is_return
+        )
     if rs_t[0] == "tuple":
         return len(rs_t[1]) == len(pyi_t[1]) and all(
-            types_compatible(a, b) for a, b in zip(rs_t[1], pyi_t[1])
+            types_compatible(a, b, is_return=is_return) for a, b in zip(rs_t[1], pyi_t[1])
         )
     return rs_t == pyi_t
 
@@ -1164,18 +1507,20 @@ def compare_callables(scope: str, rs_spec: CallableSpec, pyi_spec: CallableSpec)
             for rp, pp in zip(rs_spec.params, pyi_spec.params):
                 if rp.kind in ("var_pos", "var_kw"):
                     continue
-                if not types_compatible(rp.type_spec, pp.type_spec):
+                if not types_compatible(rp.type_spec, pp.type_spec, is_return=False):
                     errors.append(
                         f"{scope}: parameter `{rp.name}` type drift "
-                        f"(Rust={format_type(rp.type_spec)}, pyi={format_type(pp.type_spec)})"
+                        f"(Rust={format_type(rp.type_spec, is_return=False)}, "
+                        f"pyi={format_type(pp.type_spec, is_return=False)})"
                     )
 
     if not scope.endswith(".__init__") and not types_compatible(
-        rs_spec.return_type, pyi_spec.return_type
+        rs_spec.return_type, pyi_spec.return_type, is_return=True
     ):
         errors.append(
             f"{scope}: return type drift "
-            f"(Rust={format_type(rs_spec.return_type)}, pyi={format_type(pyi_spec.return_type)})"
+            f"(Rust={format_type(rs_spec.return_type, is_return=True)}, "
+            f"pyi={format_type(pyi_spec.return_type, is_return=True)})"
         )
     return errors
 

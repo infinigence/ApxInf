@@ -13,6 +13,9 @@ if str(CHECKS_DIR) not in sys.path:
     sys.path.insert(0, str(CHECKS_DIR))
 
 from pyo3_pyi_sync import (  # noqa: E402
+    _scan_rust_char_literal,
+    _scan_rust_comment,
+    _scan_rust_string_literal,
     check_sync as check_pyo3_pyi_sync,
     strip_cfg_test_items,
     strip_rust_comments,
@@ -36,47 +39,28 @@ ALLOWED_MODEL_UNSAFE_FILES = frozenset(
 
 
 def strip_rust_strings(text: str) -> str:
-    """Replace Rust string literals with empty quotes while preserving line numbers."""
+    """Replace Rust string and char literals with empty quotes while preserving line numbers."""
     out: list[str] = []
     i = 0
     n = len(text)
     while i < n:
-        ch = text[i]
-        if ch in ("r", "b") and (
-            (ch == "r" and i + 1 < n and text[i + 1] in ('"', "#"))
-            or (ch == "b" and i + 2 < n and text[i + 1] == "r" and text[i + 2] in ('"', "#"))
-        ):
-            j = i + (2 if ch == "b" else 1)
-            hashes = 0
-            while j < n and text[j] == "#":
-                hashes += 1
-                j += 1
-            if j < n and text[j] == '"':
-                j += 1
-                while j < n:
-                    if text[j] == '"' and text[j + 1 : j + 1 + hashes] == "#" * hashes:
-                        j += 1 + hashes
-                        break
-                    j += 1
-                newlines = text[i:j].count("\n")
-                out.append('""' + ("\n" * newlines))
-                i = j
-                continue
-        if ch == '"' or (ch == "b" and i + 1 < n and text[i + 1] == '"'):
-            j = i + (2 if ch == "b" else 1)
-            while j < n:
-                if text[j] == "\\":
-                    j += 2
-                elif text[j] == '"':
-                    j += 1
-                    break
-                else:
-                    j += 1
-            newlines = text[i:j].count("\n")
-            out.append('""' + ("\n" * newlines))
-            i = j
+        comment_end = _scan_rust_comment(text, i)
+        if comment_end is not None:
+            out.append(text[i:comment_end])
+            i = comment_end
             continue
-        out.append(ch)
+        str_end = _scan_rust_string_literal(text, i)
+        if str_end is not None:
+            newlines = text[i:str_end].count("\n")
+            out.append('""' + ("\n" * newlines))
+            i = str_end
+            continue
+        char_end = _scan_rust_char_literal(text, i)
+        if char_end is not None:
+            out.append("''")
+            i = char_end
+            continue
+        out.append(text[i])
         i += 1
     return "".join(out)
 

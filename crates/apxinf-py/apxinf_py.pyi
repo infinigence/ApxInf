@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 import numpy.typing as npt
 
@@ -11,7 +13,7 @@ class HfTokenizer:
     """Rust-backed Hugging Face ``tokenizer.json`` runtime."""
 
     @staticmethod
-    def from_file(path: str) -> "HfTokenizer": ...
+    def from_file(path: str | os.PathLike[str]) -> "HfTokenizer": ...
     def encode(self, text: str) -> list[int]: ...
     def encode_with_special_tokens(self, text: str, add_special_tokens: bool) -> list[int]: ...
     def decode(self, token_ids: list[int]) -> str: ...
@@ -24,7 +26,7 @@ class SentencePieceTokenizer:
     """Native SentencePiece ``.model`` runtime."""
 
     @staticmethod
-    def from_file(path: str) -> "SentencePieceTokenizer": ...
+    def from_file(path: str | os.PathLike[str]) -> "SentencePieceTokenizer": ...
     def encode(self, text: str, add_bos: bool = ...) -> list[int]: ...
 
 class _PackedRgbU8:
@@ -36,7 +38,7 @@ class SpeechRunner:
 
     @staticmethod
     def from_pretrained(
-        model_path: str,
+        model_path: str | os.PathLike[str],
         device: str = ...,
         precision: str = ...,
         model_name: str = ...,
@@ -120,11 +122,11 @@ class ModelRunner:
     @staticmethod
     def load(
         model: str,
-        path: str,
+        path: str | os.PathLike[str],
         device: str = ...,
         precision: str = ...,
-        calibration: str | None = ...,
-        tactics: str | None = ...,
+        calibration: str | os.PathLike[str] | None = ...,
+        tactics: str | os.PathLike[str] | None = ...,
         autotune: bool = ...,
         config_json: str | None = ...,
         action_horizon: int | None = ...,
@@ -132,7 +134,7 @@ class ModelRunner:
         num_flow_steps: int | None = ...,
         flow_start_time: float | None = ...,
         sampling_seed: int = ...,
-        assets: dict[str, str] | None = ...,
+        assets: dict[str, str | os.PathLike[str]] | None = ...,
         model_variant: str | None = ...,
         weight_layout_budget_bytes: int | None = ...,
         execution: str | None = ...,
@@ -178,7 +180,7 @@ class ModelRunner:
         flow_start_time: float = ...,
         max_token_len: int = ...,
         calibration: str | None = ...,
-        tactics: str | None = ...,
+        tactics: str | os.PathLike[str] | None = ...,
         autotune: bool = ...,
         seed: int = ...,
         sampling_seed: int = ...,
@@ -375,10 +377,10 @@ class DecisionRunner:
 
     @staticmethod
     def load(
-        model_path: str,
+        model_path: str | os.PathLike[str],
         device: str = ...,
         autotune: bool = ...,
-        tuning_dir: str | None = ...,
+        tuning_dir: str | os.PathLike[str] | None = ...,
     ) -> "DecisionRunner":
         """Load a decision model checkpoint.
 
@@ -444,10 +446,10 @@ class AsrRunner:
 
     @staticmethod
     def load(
-        model_path: str,
+        model_path: str | os.PathLike[str],
         device: str = ...,
         autotune: bool = ...,
-        tuning_dir: str | None = ...,
+        tuning_dir: str | os.PathLike[str] | None = ...,
     ) -> "AsrRunner": ...
 
     def prepare(

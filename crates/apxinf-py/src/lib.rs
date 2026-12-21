@@ -3077,4 +3077,43 @@ mod tests {
         let part = &[1u8][..];
         assert!(PackedRgbU8::from_slices(&vec![part; 65_536]).is_err());
     }
+
+    #[test]
+    fn speech_runner_from_pretrained_accepts_str_and_pathlike_and_rejects_non_path() {
+        use pyo3::exceptions::PyTypeError;
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let cls = py.get_type_bound::<SpeechRunner>();
+            let pathlib = py.import_bound("pathlib").unwrap();
+            let missing_str = "/nonexistent/apxinf-speech-checkpoint";
+            let missing_path = pathlib.call_method1("Path", (missing_str,)).unwrap();
+
+            let ns = PyDict::new_bound(py);
+            py.run_bound(
+                "class CustomPath:\n    def __init__(self, value):\n        self._value = value\n    def __fspath__(self):\n        return self._value\ncustom_path = CustomPath('/nonexistent/apxinf-speech-checkpoint')\n",
+                None,
+                Some(&ns),
+            )
+            .unwrap();
+            let custom_path = ns.get_item("custom_path").unwrap().unwrap();
+
+            let kwargs = PyDict::new_bound(py);
+            kwargs.set_item("device", "cpu").unwrap();
+            for arg in [
+                missing_str.into_py(py),
+                missing_path.into_py(py),
+                custom_path.into_py(py),
+            ] {
+                let err = cls
+                    .call_method("from_pretrained", (arg,), Some(&kwargs))
+                    .unwrap_err();
+                assert!(err.is_instance_of::<PyRuntimeError>(py), "{err}");
+            }
+
+            let err = cls
+                .call_method("from_pretrained", (123i64,), Some(&kwargs))
+                .unwrap_err();
+            assert!(err.is_instance_of::<PyTypeError>(py), "{err}");
+        });
+    }
 }
