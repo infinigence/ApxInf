@@ -416,7 +416,7 @@ mod tests {
             ..Default::default()
         };
         let loaded = AutoModel::load_model(Device::Cuda(0), &root, &options)?;
-        let LoadedModel::Vla(runner) = loaded else {
+        let LoadedModel::Action(runner) = loaded else {
             panic!("expected VLA")
         };
         assert_eq!(runner.contract().action_shape, ACTION_SHAPE);
