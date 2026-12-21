@@ -12,7 +12,7 @@ use crate::llm_trait::{LlmCapabilities, LlmInput, LlmTrait};
 
 use super::config::{
     CHUNK, CONV_WIDTH, FULL_ATTENTION_INTERVAL, GDN_HEAD_DIM, GDN_V_HEADS, HEAD_DIM, KV_HEADS,
-    LAYERS, MIN_KV_CAPACITY, QKV_WIDTH, VOCAB,
+    LAYERS, QKV_WIDTH, VOCAB,
 };
 use super::vision_weights::VisionWeights;
 use super::{backend, model, model_runner, vision, weights};
@@ -96,6 +96,10 @@ impl Qwen38 {
         let Device::Cuda(ordinal) = device else {
             return Err(Error::Other("qwen38 requires a CUDA device".into()));
         };
+        let capacity = kv_capacity
+            .checked_next_power_of_two()
+            .filter(|_| kv_capacity > 0)
+            .ok_or_else(|| Error::Other("invalid qwen38 KV allocation capacity".into()))?;
         // The remaining kernel-path selectors are getenv() switches inside the
         // cuda-new native code. They are part of this model's validated
         // execution (the acceptance md5 was produced with exactly these), so
@@ -122,7 +126,6 @@ impl Qwen38 {
         // the backend keeps the sampler on the same stream and device.
         let backend: Arc<dyn Backend> = Arc::new(CudaNewBackend::from_context(ctx.clone()));
 
-        let capacity = kv_capacity.next_power_of_two();
         let gdn_states: Vec<model::GdnState> = (0..LAYERS - LAYERS / FULL_ATTENTION_INTERVAL)
             .map(|_| model::GdnState::new(&ctx))
             .collect();
@@ -148,25 +151,8 @@ impl Qwen38 {
             decode_phases: None,
             position: 0,
             rope_delta: 0,
-            kv_capacity: capacity,
+            kv_capacity,
         })
-    }
-
-    pub(crate) fn load_with_recipe_options(
-        config: ModelConfig,
-        weights: HashMap<String, Tensor>,
-        device: Device,
-        allow_online_tune: bool,
-        recipe_cache_dir: Option<String>,
-    ) -> Result<Self> {
-        let capacity = config.max_seq_len.max(MIN_KV_CAPACITY);
-        Self::new_with_recipe_options(
-            weights,
-            device,
-            capacity,
-            allow_online_tune,
-            recipe_cache_dir,
-        )
     }
 
     fn ensure_graphs(&mut self) {
@@ -389,7 +375,9 @@ impl Qwen38 {
 
 impl LlmTrait for Qwen38 {
     fn load(config: ModelConfig, weights: HashMap<String, Tensor>, device: Device) -> Result<Self> {
-        let capacity = config.max_seq_len.max(MIN_KV_CAPACITY);
+        let capacity = config
+            .max_seq_len
+            .min(crate::llm_trait::DEFAULT_KV_CACHE_CAPACITY);
         Self::new(weights, device, capacity)
     }
 

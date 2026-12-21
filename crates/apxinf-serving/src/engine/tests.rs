@@ -257,17 +257,39 @@ fn incremental_decode_holds_incomplete_multibyte_fallback_tokens() {
 #[test]
 fn kv_capacity_rejects_overflow_and_next_request_still_works() {
     let checkpoint = Checkpoint::new();
-    let mut engine = checkpoint.engine(4096);
-    let mut over = request();
-    // Fixture template adds user/assistant markers: 123 + 2 + 4 > 128.
-    over.messages[0].content = Some(json!(vec!["world"; 123].join(" ")));
-    let error = engine.complete(over).unwrap_err();
-    assert_eq!(error.status, axum::http::StatusCode::BAD_REQUEST);
-    assert!(error.message.contains("KV capacity=128"));
-    let mut exact = request();
-    exact.messages[0].content = Some(json!(vec!["world"; 122].join(" ")));
-    assert_eq!(engine.complete(exact).unwrap().prompt_tokens, 124);
-    assert_eq!(engine.complete(request()).unwrap().completion_tokens, 4);
+    for (requested, capacity) in [(None, 128), (Some(32), 32)] {
+        let mut engine = ApxInfChatEngine::load(ApxInfEngineConfig {
+            model_path: checkpoint.0.clone(),
+            device: Device::Cpu,
+            load_options: LoadOptions {
+                max_kv_cache_capacity: requested,
+                ..LoadOptions::default()
+            },
+            default_max_tokens: 4,
+            max_input_tokens: 4096,
+        })
+        .unwrap();
+        assert_eq!(engine.model.sequence_capacity(), Some(capacity));
+        let mut over = request();
+        // The prompt includes two template tokens and reserves four more.
+        over.messages[0].content = Some(json!(vec!["world"; capacity - 5].join(" ")));
+        let error = engine.complete(over).unwrap_err();
+        assert_eq!(error.status, axum::http::StatusCode::BAD_REQUEST);
+        assert!(error.message.contains(&format!("KV capacity={capacity}")));
+        let mut exact = request();
+        exact.messages[0].content = Some(json!(vec!["world"; capacity - 6].join(" ")));
+        assert_eq!(engine.complete(exact).unwrap().prompt_tokens, capacity - 4);
+        assert_eq!(engine.complete(request()).unwrap().completion_tokens, 4);
+    }
+
+    let config_path = checkpoint.0.join("config.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    config["max_position_embeddings"] = json!(8192);
+    std::fs::write(config_path, config.to_string()).unwrap();
+    assert_eq!(
+        checkpoint.engine(4096).model.sequence_capacity(),
+        Some(4096)
+    );
 }
 
 #[test]

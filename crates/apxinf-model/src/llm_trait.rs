@@ -16,6 +16,8 @@ use serde::Serialize;
 use crate::generation_config::{GenerationOptions, ResolvedGenerationOptions};
 use crate::profiling::GenerationProfile;
 
+pub(crate) const DEFAULT_KV_CACHE_CAPACITY: usize = 4096;
+
 /// Processor output for one or more images in a generation prompt.
 ///
 /// `pixel_values` is deliberately borrowed: creating a text-only request does

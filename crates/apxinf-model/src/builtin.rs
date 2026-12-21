@@ -8,6 +8,7 @@ use apxinf_core::{Backend, DType, Device, Error, Result, Tensor};
 
 use crate::auto::{LoadOptions, LoadedModel};
 use crate::llama::{GeneralLlama, LlamaWeights};
+use crate::llm_trait::DEFAULT_KV_CACHE_CAPACITY;
 use crate::qwen3vl::{GeneralQwen3VL, Qwen3VLConfig};
 use crate::registry;
 
@@ -76,8 +77,7 @@ fn load_llama(
     backend: Arc<dyn Backend>,
     options: &LoadOptions,
 ) -> Result<LoadedModel> {
-    let (mut tensors, metadata) = apxinf_loader::safetensors::load_native_path(path)
-        .map_err(|error| Error::Other(format!("load {}: {error}", path.display())))?;
+    let (mut tensors, metadata, kv_capacity) = load_fixed_kv_checkpoint(path, options)?;
     if let Some(dtype) = options.text_weight_dtype {
         if !matches!(dtype, DType::F32 | DType::BF16) {
             return Err(Error::Other(format!(
@@ -88,7 +88,8 @@ fn load_llama(
     if matches!(device, Device::Cpu) || options.text_weight_dtype == Some(DType::F32) {
         upcast_bf16_weights(&mut tensors)?;
     }
-    let config = apxinf_loader::safetensors::config_from_metadata(&metadata);
+    let mut config = apxinf_loader::safetensors::config_from_metadata(&metadata);
+    config.max_seq_len = kv_capacity;
     let weights = LlamaWeights::from_map(&config, tensors)?;
     Ok(LoadedModel::text(Box::new(GeneralLlama::new(
         config, weights, backend,
@@ -99,7 +100,7 @@ fn load_qwen3vl(
     path: &Path,
     _device: Device,
     backend: Arc<dyn Backend>,
-    _options: &LoadOptions,
+    options: &LoadOptions,
 ) -> Result<LoadedModel> {
     let model_dir = if path.is_dir() {
         path
@@ -107,10 +108,15 @@ fn load_qwen3vl(
         path.parent().unwrap_or_else(|| Path::new("."))
     };
     let config = Qwen3VLConfig::from_json_file(&model_dir.join("config.json"))?;
+    let kv_capacity = resolve_kv_capacity(
+        options.max_kv_cache_capacity,
+        Some(config.text.max_position_embeddings),
+    )?;
     let contract = crate::vision_preprocess::VisionContract::from_dir(model_dir, "qwen3vl", 1, DType::BF16)?;
     let (tensors, _) = apxinf_loader::safetensors::load_native_path(path)
         .map_err(|error| Error::Other(format!("load {}: {error}", path.display())))?;
-    let mut model = GeneralQwen3VL::from_weights_with_backend(config, tensors, backend)?;
+    let mut model =
+        GeneralQwen3VL::from_weights_with_backend(config, tensors, backend, kv_capacity)?;
     model.set_vision_contract(contract);
     Ok(LoadedModel::text(Box::new(model)))
 }
@@ -161,9 +167,7 @@ fn load_qwen38(
         Some(other) => return Err(Error::Other(format!("qwen38 unsupported model variant '{other}'; use auto or cpu_preprocess"))),
     };
     let model_dir = if path.is_dir() { path } else { path.parent().unwrap_or(Path::new(".")) };
-    let (tensors, metadata) = apxinf_loader::safetensors::load_native_path(path)
-        .map_err(|error| Error::Other(format!("load {}: {error}", path.display())))?;
-    let config = apxinf_loader::safetensors::config_from_metadata(&metadata);
+    let (tensors, _, kv_capacity) = load_fixed_kv_checkpoint(path, options)?;
     let recipe = crate::auto::cuda_recipe_options(options)?;
     let contract = if tensors.contains_key("model.visual.patch_embed.proj.weight") {
         let contract = crate::vision_preprocess::VisionContract::from_dir(model_dir, "qwen38", 16, DType::BF16)?;
@@ -173,14 +177,82 @@ fn load_qwen38(
         }
         Some(contract)
     } else { None };
-    let mut model = crate::qwen38::Qwen38::load_with_recipe_options(
-        config,
+    let mut model = crate::qwen38::Qwen38::new_with_recipe_options(
         tensors,
         device,
+        kv_capacity,
         recipe.online_tune,
         recipe.cache_dir,
     )?;
     model.set_cuda_image_preprocessing(cuda_images);
     if let Some(contract) = contract { model.set_vision_contract(contract); }
     Ok(LoadedModel::text(Box::new(model)))
+}
+
+fn resolve_kv_capacity(requested: Option<usize>, declared: Option<usize>) -> Result<usize> {
+    let limit = declared.unwrap_or(i32::MAX as usize).min(i32::MAX as usize);
+    let capacity = requested.unwrap_or_else(|| DEFAULT_KV_CACHE_CAPACITY.min(limit));
+    if capacity == 0 || capacity > limit {
+        return Err(Error::Other(format!(
+            "max_kv_cache_capacity must be in 1..={limit}, got {capacity}"
+        )));
+    }
+    Ok(capacity)
+}
+
+fn config_context_limit(config: &serde_json::Value) -> Result<Option<usize>> {
+    config
+        .get("text_config")
+        .and_then(|text| text.get("max_position_embeddings"))
+        .or_else(|| config.get("max_position_embeddings"))
+        .map(|limit| {
+            limit
+                .as_u64()
+                .and_then(|value| usize::try_from(value).ok())
+                .filter(|&value| value > 0)
+                .ok_or_else(|| Error::Other("invalid max_position_embeddings".into()))
+        })
+        .transpose()
+}
+
+/// Validate a declared capacity before reading weight shards. Older exports
+/// may carry the limit only in their Safetensors metadata.
+fn load_fixed_kv_checkpoint(
+    path: &Path,
+    options: &LoadOptions,
+) -> Result<(HashMap<String, Tensor>, HashMap<String, String>, usize)> {
+    let directory = if path.is_dir() {
+        path
+    } else {
+        path.parent().unwrap_or_else(|| Path::new("."))
+    };
+    let config_path = directory.join("config.json");
+    let declared = match std::fs::read_to_string(&config_path) {
+        Ok(raw) => {
+            let config = serde_json::from_str(&raw)
+                .map_err(|error| Error::Other(format!("parse {}: {error}", config_path.display())))?;
+            config_context_limit(&config)?
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(Error::Other(format!("read {}: {error}", config_path.display())));
+        }
+    };
+    let capacity = declared
+        .map(|limit| resolve_kv_capacity(options.max_kv_cache_capacity, Some(limit)))
+        .transpose()?;
+    let (tensors, metadata) = apxinf_loader::safetensors::load_native_path(path)
+        .map_err(|error| Error::Other(format!("load {}: {error}", path.display())))?;
+    let capacity = match capacity {
+        Some(capacity) => capacity,
+        None => {
+            let embedded = metadata
+                .get("config")
+                .and_then(|raw| serde_json::from_str(raw).ok());
+            let declared = embedded.as_ref().map(config_context_limit).transpose()?.flatten()
+                .or_else(|| metadata.get("max_position_embeddings").and_then(|raw| raw.parse().ok()));
+            resolve_kv_capacity(options.max_kv_cache_capacity, declared)?
+        }
+    };
+    Ok((tensors, metadata, capacity))
 }

@@ -13,7 +13,8 @@ cargo build --release --features server,cuda
 ./target/release/apxinf serve \
   --model /path/to/checkpoint --device cuda:0 \
   --served-model-name local-model \
-  --max-input-tokens 4096 --max-output-tokens 1024
+  --max-input-tokens 6144 --max-output-tokens 2048 \
+  --max-kv-cache-capacity 8192
 ```
 
 For CPU text models use `--features server` and `--device cpu`. For native
@@ -28,6 +29,17 @@ The checkpoint must contain `tokenizer.json` and a chat template supported by
 and `--dtype auto|fp32|bf16` are forwarded to normal model loading. Sampling
 defaults come from the checkpoint's `generation_config.json`; explicit request
 settings override them.
+
+For CPU/CUDA Llama, Qwen3-VL, and CUDA Qwen38, `--max-kv-cache-capacity`
+sets the total prompt and generation capacity at model load. The default is
+4096 tokens, capped by a smaller checkpoint limit. Explicit values must be
+positive and within the checkpoint limit when it is declared. Qwen38 may pad
+its physical allocation while enforcing the configured token limit.
+
+`--max-input-tokens` limits the rendered prompt, including expanded image
+tokens, and defaults to 4096.
+The request's effective generation budget counts toward the KV limit.
+Over-capacity requests fail before prefill.
 
 OpenAI user content can be a string or an ordered array of text and image
 blocks. Assistant content remains text or nullable content with tool calls.
