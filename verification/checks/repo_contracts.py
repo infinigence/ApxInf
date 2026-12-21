@@ -23,6 +23,11 @@ from rust_scan import (  # noqa: E402
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SHARED_MODEL_DIRS = frozenset({"profiling", "vla"})
 
+# Production L1 ActionRunner surface ratchet: keep it strictly narrowed to its
+# 4 operational members (+ __repr__). Diagnostics/calibration belong on their
+# dedicated internal classes (_ActionDiagnostics / _Calibrator).
+ACTION_RUNNER_ALLOWED_MEMBERS = frozenset({"load", "contract", "prepare", "infer", "__repr__"})
+
 # Existing unsafe sites in `crates/apxinf-model/src` (shrinking allowlist only).
 # New entries must not be added; unsafe FFI/platform code belongs in backend crates.
 ALLOWED_MODEL_UNSAFE_FILES = frozenset(
@@ -175,6 +180,16 @@ def check_repo(repo_root: Path) -> tuple[bool, list[str], dict[str, str]]:
         ok_pyi, pyi_errors, rs_surface = check_pyo3_pyi_sync(rs_path, pyi_path)
         if not ok_pyi:
             errors.extend(f"PyO3/.pyi sync: {err}" for err in pyi_errors)
+        action_runner = rs_surface.classes.get("ActionRunner")
+        if action_runner is not None:
+            extra_members = sorted(set(action_runner.members) - ACTION_RUNNER_ALLOWED_MEMBERS)
+            if extra_members:
+                errors.append(
+                    "ActionRunner surface ratchet exceeded: unexpected member(s) "
+                    f"{extra_members}; keep production ActionRunner narrowed to "
+                    f"{sorted(ACTION_RUNNER_ALLOWED_MEMBERS)} and place calibration/"
+                    "diagnostics on `_Calibrator` or `_ActionDiagnostics`"
+                )
         pyi_summary = (
             f"{len(rs_surface.classes)} classes, "
             f"{sum(len(c.members) for c in rs_surface.classes.values())} members"

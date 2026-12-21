@@ -417,4 +417,203 @@ mod tests {
             ]
         );
     }
+
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+            z ^ (z >> 31)
+        }
+
+        fn gen_range(&mut self, upper: usize) -> usize {
+            (self.next_u64() as usize) % upper
+        }
+
+        fn random_spec(&mut self, max_token_len: usize) -> InferenceSpec {
+            let token_count = match self.gen_range(8) {
+                0 => 0,                  // invalid: zero tokens
+                1 => max_token_len + 1,  // invalid: exceeds max_token_len
+                2 => max_token_len + 17, // invalid: far over limit
+                _ => 1 + self.gen_range(max_token_len),
+            };
+            let image_layout = match self.gen_range(3) {
+                0 => None,
+                1 => Some(ImageLayout::Nhwc),
+                _ => Some(ImageLayout::Nchw),
+            };
+            InferenceSpec {
+                token_count,
+                image_layout,
+            }
+        }
+
+        fn random_policy(&mut self) -> ExecutionPolicy {
+            match self.gen_range(3) {
+                0 => ExecutionPolicy::Eager,
+                1 => ExecutionPolicy::PreferGraph,
+                _ => ExecutionPolicy::RequireGraph,
+            }
+        }
+
+        fn random_event(&mut self, max_token_len: usize) -> PrepareEvent {
+            match self.gen_range(10) {
+                0..=2 => PrepareEvent::Prepare {
+                    spec: self.random_spec(max_token_len),
+                    policy: self.random_policy(),
+                },
+                3..=5 => PrepareEvent::Run {
+                    spec: self.random_spec(max_token_len),
+                },
+                6 => PrepareEvent::CaptureSucceeded,
+                7 => PrepareEvent::CaptureFailed {
+                    reason: format!("synthetic capture failure #{}", self.gen_range(100)),
+                },
+                8 => PrepareEvent::Invalidate,
+                _ => PrepareEvent::Clear,
+            }
+        }
+    }
+
+    #[test]
+    fn stateful_pbt_100k_random_sequences_preserve_all_invariants() {
+        const SEQUENCES: u64 = 2_000;
+        const STEPS_PER_SEQ: usize = 50;
+        const MAX_TOKEN_LEN: usize = 32;
+
+        let mut total_steps = 0usize;
+        for seed in 0..SEQUENCES {
+            let mut rng = SplitMix64(seed.wrapping_add(0xA5A5_5A5A_1234_5678));
+            let mut sm = PrepareStateMachine::new(Some(MAX_TOKEN_LEN));
+            let mut live_plans: i32 = 0;
+            let mut last_generation: u64 = 0;
+
+            for step_idx in 0..STEPS_PER_SEQ {
+                let prev_state = sm.state().clone();
+                let had_live_plan = prev_state.has_live_plan();
+                let event = rng.random_event(MAX_TOKEN_LEN);
+                let effects = sm.apply(event.clone());
+                let next_state = sm.state().clone();
+                total_steps += 1;
+
+                // Apply resource-accounting oracle to verify live plan count is always 0 or 1.
+                for effect in &effects {
+                    match effect {
+                        PrepareEffect::DropPreviousPlan => live_plans -= 1,
+                        PrepareEffect::AllocateBuffers(_) => live_plans += 1,
+                        _ => {}
+                    }
+                    assert!(
+                        live_plans == 0 || live_plans == 1,
+                        "seed={seed} step={step_idx} event={event:?}: live_plans={live_plans} (2x leak or double-drop!)"
+                    );
+                }
+                assert_eq!(
+                    live_plans == 1,
+                    next_state.has_live_plan(),
+                    "seed={seed} step={step_idx} event={event:?}: oracle live_plans={live_plans} disagrees with state={next_state:?}"
+                );
+
+                // Invariant 1: RequireGraph capture failure NEVER degrades to Eager.
+                if matches!(
+                    (&prev_state, &event),
+                    (
+                        PrepareState::Capturing {
+                            policy: ExecutionPolicy::RequireGraph,
+                            ..
+                        },
+                        PrepareEvent::CaptureFailed { .. }
+                    )
+                ) {
+                    assert!(
+                        !effects
+                            .iter()
+                            .any(|e| matches!(e, PrepareEffect::FallbackEager { .. })),
+                        "seed={seed} step={step_idx}: RequireGraph emitted FallbackEager!"
+                    );
+                    assert!(
+                        !matches!(
+                            next_state,
+                            PrepareState::Ready {
+                                mode: ExecutionMode::Eager,
+                                ..
+                            }
+                        ),
+                        "seed={seed} step={step_idx}: RequireGraph degraded to Ready(Eager)!"
+                    );
+                    assert!(
+                        effects.iter().any(|e| matches!(e, PrepareEffect::Reject(_))),
+                        "seed={seed} step={step_idx}: RequireGraph failure must emit Reject!"
+                    );
+                }
+
+                // Invariant 2: Replacing a live plan ALWAYS drops before allocating.
+                let alloc_pos = effects
+                    .iter()
+                    .position(|e| matches!(e, PrepareEffect::AllocateBuffers(_)));
+                if let Some(alloc_idx) = alloc_pos {
+                    if had_live_plan {
+                        let drop_idx = effects
+                            .iter()
+                            .position(|e| matches!(e, PrepareEffect::DropPreviousPlan))
+                            .expect("replacing live plan must emit DropPreviousPlan");
+                        assert!(
+                            drop_idx < alloc_idx,
+                            "seed={seed} step={step_idx}: DropPreviousPlan ({drop_idx}) must precede AllocateBuffers ({alloc_idx})"
+                        );
+                    }
+                    // Generation strictly advances on every new allocation.
+                    let current_gen = match next_state {
+                        PrepareState::Ready { generation, .. }
+                        | PrepareState::Capturing { generation, .. } => generation,
+                        _ => panic!("AllocateBuffers must land in Ready or Capturing"),
+                    };
+                    assert!(current_gen > last_generation);
+                    last_generation = current_gen;
+                }
+
+                // Invariant 3: Rejecting an invalid spec preserves cached Ready plan untouched.
+                let invalid_spec = match &event {
+                    PrepareEvent::Prepare { spec, .. } | PrepareEvent::Run { spec } => {
+                        spec.token_count == 0 || spec.token_count > MAX_TOKEN_LEN
+                    }
+                    _ => false,
+                };
+                if invalid_spec {
+                    assert!(
+                        matches!(effects.as_slice(), [PrepareEffect::Reject(_)]),
+                        "seed={seed} step={step_idx}: invalid spec must only emit Reject, got {effects:?}"
+                    );
+                    assert_eq!(
+                        next_state, prev_state,
+                        "seed={seed} step={step_idx}: invalid spec mutated cached state!"
+                    );
+                }
+
+                // Invariant 4: ExecutePlan only fires for matching Ready spec and generation.
+                for effect in &effects {
+                    if let PrepareEffect::ExecutePlan(gen_id) = effect {
+                        let PrepareEvent::Run { spec: req_spec } = &event else {
+                            panic!("ExecutePlan emitted outside Run event");
+                        };
+                        match &next_state {
+                            PrepareState::Ready {
+                                spec: cached_spec,
+                                generation,
+                                ..
+                            } => {
+                                assert_eq!(cached_spec, req_spec);
+                                assert_eq!(generation, gen_id);
+                            }
+                            other => panic!("ExecutePlan emitted in non-Ready state {other:?}"),
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(total_steps, (SEQUENCES as usize) * STEPS_PER_SEQ);
+    }
 }

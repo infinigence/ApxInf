@@ -206,6 +206,27 @@ class PublicEntryContractsTest(unittest.TestCase):
                             _unknown_contract_option=True,
                         )
 
+    def test_action_runner_surface_is_narrow_four_members(self) -> None:
+        tree = ast.parse(PYI_PATH.read_text(encoding="utf-8"))
+        classes = {
+            node.name: {
+                item.name
+                for item in node.body
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+            for node in tree.body
+            if isinstance(node, ast.ClassDef)
+        }
+        self.assertIn("ActionRunner", classes)
+        self.assertNotIn("ModelRunner", classes)
+        self.assertEqual(
+            classes["ActionRunner"],
+            {"load", "contract", "prepare", "infer", "__repr__"},
+        )
+        self.assertIn("ActionContract", classes)
+        self.assertIn("_Calibrator", classes)
+        self.assertIn("_ActionDiagnostics", classes)
+
     def test_auto_policy_rejects_unknown_model_type_and_forwards_rejection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(KeyError):
