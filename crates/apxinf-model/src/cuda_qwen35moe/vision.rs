@@ -201,6 +201,7 @@ fn prepare(pixel_values: &Tensor, grid_thw: &[[u32; 3]]) -> Result<PreparedVisio
 /// the scratch, which is what lets the session's GEMM/Attention execution
 /// cache hit on a repeated grid -- `ExecutionKey` includes binding pointers.
 pub(crate) struct VisionScratch {
+    pub(super) direct: bool,
     grids: Vec<[u32; 3]>,
     offsets: CudaBuffer,
     pixels: Tensor,
@@ -234,6 +235,7 @@ impl VisionScratch {
         ctx: &CudaContext,
         grids: &[[u32; 3]],
         weights: &VisionWeights,
+        destination: Option<&Tensor>,
     ) -> Result<Self> {
         let offsets = super::vision_input::image_patch_offsets(grids)?;
         let patches = *offsets.last().unwrap() as usize;
@@ -260,6 +262,7 @@ impl VisionScratch {
         let work_merged = work_rows / factor;
         let bf16 = DType::BF16;
         let mut scratch = Self {
+            direct: destination.is_some(),
             grids: grids.to_vec(),
             offsets: upload_u32(ctx, &offsets)?,
             pixels: device_tensor(
@@ -305,20 +308,16 @@ impl VisionScratch {
             mlp_out: device_tensor(ctx, &rows, bf16)?,
             merger_hidden: device_tensor(ctx, &[work_merged, VISION_HIDDEN * factor], bf16)?,
             merger_activated: device_tensor(ctx, &[work_merged, VISION_HIDDEN * factor], bf16)?,
-            merger_out: device_tensor(ctx, &[merged, VISION_OUT_HIDDEN], bf16)?,
+            merger_out: match destination {
+                Some(out) => out.clone(),
+                None => device_tensor(ctx, &[merged, VISION_OUT_HIDDEN], bf16)?,
+            },
         };
         if let PatchProjection::Convolution { weight, .. } = &weights.patch {
             // Convolution and attention run on the same stream and can share
             // the vendor workspace. The largest-image tiles are reused.
-            let workspace =
-                CudaBuffer::alloc(64 * 1024 * 1024, ctx.device_id()).map_err(Error::Cuda)?;
-            scratch.attention = Some(ops::PreparedBf16Attention::new(
-                ctx,
-                work_rows,
-                VISION_HEADS,
-                VISION_HEAD_DIM,
-                &workspace,
-            )?);
+            let mut plans = Vec::with_capacity(grids.len());
+            let mut workspace_bytes = 64 * 1024 * 1024; // Attention workspace floor.
             for offsets in offsets.windows(2) {
                 let start = offsets[0] as usize;
                 let count = (offsets[1] - offsets[0]) as usize;
@@ -330,13 +329,21 @@ impl VisionScratch {
                     VISION_PATCH_SIZE,
                 ])?;
                 let projection = row_slice(&scratch.projected, 0, count)?;
-                scratch.patch_convolutions.push(ops::prepare_patch_conv3d(
-                    ctx,
-                    &input,
-                    weight,
-                    &projection,
-                    &workspace,
-                )?);
+                let plan = ops::prepare_patch_conv3d(ctx, &input, weight, &projection)?;
+                workspace_bytes = workspace_bytes.max(plan.workspace_bytes());
+                plans.push(plan);
+            }
+            let workspace =
+                CudaBuffer::alloc(workspace_bytes, ctx.device_id()).map_err(Error::Cuda)?;
+            scratch.attention = Some(ops::PreparedBf16Attention::new(
+                ctx,
+                work_rows,
+                VISION_HEADS,
+                VISION_HEAD_DIM,
+                &workspace,
+            )?);
+            for plan in plans {
+                scratch.patch_convolutions.push(plan.bind(&workspace)?);
             }
         }
         Ok(scratch)

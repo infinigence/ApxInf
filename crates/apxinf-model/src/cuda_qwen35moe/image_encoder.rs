@@ -3,7 +3,9 @@
 //! Checkpoint/device identity is implicit in this loaded instance. Keys describe
 //! canonical pixels, not URLs: preprocessing changes must cause a miss.
 
-use apxinf_core::{DType, Device, Error, Result, Shape, Tensor};
+#[cfg(test)]
+use apxinf_core::Shape;
+use apxinf_core::{DType, Device, Error, Result, Tensor};
 use apxinf_cuda_new::{ops, transfers, CudaBuffer, CudaContext};
 
 use super::vision_config::VISION_OUT_HIDDEN;
@@ -19,7 +21,7 @@ pub const DEFAULT_ENCODER_CACHE_LIMITS: CacheLimits = CacheLimits {
     max_bytes: 128 * 1024 * 1024,
 };
 
-/// Lifetime counters and current retained feature bytes; scratch and in-flight
+/// Lifetime counters and current retained feature bytes; scratch and reusable
 /// assembly buffers are excluded from the retained-cache budget.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EncoderCacheInfo {
@@ -36,9 +38,10 @@ struct VisionProfile {
 }
 
 /// A standalone visual component; this does not register a35B language model.
-/// Public outputs own their storage and can outlive later calls or eviction.
+/// The encoder owns one reusable output allocation, separate from the cache.
 pub struct Qwen35VisionEncoder {
     session: Option<VisionProfile>,
+    output: cuda_encoder_cache::EncoderOutput,
     cache: BoundedLruCache<ImageKey, Tensor>,
     weights: VisionWeights,
     encoded_images: u64,
@@ -66,6 +69,7 @@ impl Qwen35VisionEncoder {
             ctx,
             weights,
             session: None,
+            output: Default::default(),
             cache: BoundedLruCache::new(limits),
             encoded_images: 0,
             prepared_profiles: 0,
@@ -106,16 +110,21 @@ impl Qwen35VisionEncoder {
         &self.weights
     }
 
-    fn run(&mut self, ctx: &CudaContext, pixels: &Tensor, grids: &[[u32; 3]]) -> Result<Tensor> {
+    fn run(
+        &mut self,
+        ctx: &CudaContext,
+        pixels: &Tensor,
+        grids: &[[u32; 3]],
+        destination: Option<&Tensor>,
+    ) -> Result<Tensor> {
         let pixels = vision::upload_pixels(ctx, pixels)?;
-        let reuse = self
-            .session
-            .as_ref()
-            .is_some_and(|profile| profile.scratch.matches_grids(grids));
+        let reuse = self.session.as_ref().is_some_and(|profile| {
+            profile.scratch.matches_grids(grids) && profile.scratch.direct == destination.is_some()
+        });
         if !reuse {
             ctx.synchronize().map_err(Error::Cuda)?;
             self.session = None;
-            let scratch = vision::VisionScratch::new(ctx, grids, &self.weights)?;
+            let scratch = vision::VisionScratch::new(ctx, grids, &self.weights, destination)?;
             vision::stage(ctx, &scratch, &pixels)?;
             let session = ops::ExecutionSession::with_capacity(SESSION_ARENA, ctx.device_id())?;
             let phase = PreparedPhase::prepare_and_capture(ctx, session, || {
@@ -137,14 +146,13 @@ impl Qwen35VisionEncoder {
     }
 
     /// Encode ordered canonical BF16/F32 patches, reusing old image features.
-    /// Public outputs never alias the cache or reusable graph scratch.
-    pub fn encode(&mut self, pixels: &Tensor, grids: &[[u32; 3]]) -> Result<Tensor> {
+    /// The next encode can overwrite this view. Finish using it first, including
+    /// work on other streams. To keep a result, copy its data before the next
+    /// call. Cloning a GPU Tensor only shares its storage.
+    pub fn encode(&mut self, pixels: &Tensor, grids: &[[u32; 3]]) -> Result<&Tensor> {
         let ctx = self.ctx.clone();
-        let features = self.encode_inner(&ctx, pixels, grids)?;
-        let output = allocate(&ctx, features.shape().dims()[0], VISION_OUT_HIDDEN)?;
-        transfers::copy_cuda_to_cuda(&ctx, &features, &output)?;
-        ctx.synchronize().map_err(Error::Cuda)?;
-        Ok(output)
+        self.encode_inner(&ctx, pixels, grids)?;
+        Ok(self.output.get())
     }
 
     fn encode_inner(
@@ -152,18 +160,28 @@ impl Qwen35VisionEncoder {
         ctx: &CudaContext,
         pixels: &Tensor,
         grids: &[[u32; 3]],
-    ) -> Result<Tensor> {
+    ) -> Result<()> {
         vision::validate_input(pixels, grids)?;
         if pixels.device() != Device::Cpu && pixels.device() != Device::Cuda(ctx.device_id()) {
             return Err(Error::Other(
                 "cuda_qwen35moe image pixels belong to a different CUDA device".into(),
             ));
         }
+        let offsets = image_offsets(grids)?;
+        let rows = *offsets.last().unwrap() / 4;
+        // A full-batch profile binds the output address. Retire it before growth.
+        if self.output.needs_growth(rows, VISION_OUT_HIDDEN)
+            && self.session.as_ref().is_some_and(|p| p.scratch.direct)
+        {
+            ctx.synchronize().map_err(Error::Cuda)?;
+            self.session = None;
+        }
+        let result = self.output.reserve(ctx, rows, VISION_OUT_HIDDEN)?;
         if !self.cache.enabled() {
             cuda_encoder_cache::validate_cuda_pixels_finite(ctx, pixels)?;
-            return self.run(ctx, pixels, grids);
+            self.run(ctx, pixels, grids, Some(&result))?;
+            return Ok(());
         }
-        let offsets = image_offsets(grids)?;
         let keys = cuda_encoder_cache::image_keys(ctx, pixels, grids, &offsets, true)?;
         let mut features: Vec<Option<Tensor>> = keys
             .iter()
@@ -171,13 +189,13 @@ impl Qwen35VisionEncoder {
             .collect();
         if features.iter().all(Option::is_none) {
             // Preserve the parent's packed traversal on a cold request.
-            let output = self.run(ctx, pixels, grids)?;
+            let output = self.run(ctx, pixels, grids, Some(&result))?;
             for (i, key) in keys.into_iter().enumerate() {
                 let feature =
                     vision::row_slice(&output, offsets[i] / 4, (offsets[i + 1] - offsets[i]) / 4)?;
                 self.admit(ctx, key, &feature)?;
             }
-            return Ok(output);
+            return Ok(());
         }
         let mut missing = Vec::new();
         for i in 0..keys.len() {
@@ -190,7 +208,7 @@ impl Qwen35VisionEncoder {
             let miss_offsets = image_offsets(&miss_grids)?;
             let packed =
                 cuda_encoder_cache::pack_misses(ctx, pixels, &offsets, &missing, &miss_offsets)?;
-            let output = self.run(ctx, &packed, &miss_grids)?;
+            let output = self.run(ctx, &packed, &miss_grids, None)?;
             for (j, &i) in missing.iter().enumerate() {
                 let feature = vision::row_slice(
                     &output,
@@ -205,21 +223,17 @@ impl Qwen35VisionEncoder {
                 self.admit(ctx, keys[i].clone(), &feature)?;
             }
         }
-        if features.len() == 1 {
-            return Ok(features[0].take().unwrap());
-        }
-        let output = allocate(ctx, *offsets.last().unwrap() / 4, VISION_OUT_HIDDEN)?;
         for (i, feature) in features.iter().enumerate() {
             transfers::copy_cuda_to_cuda(
                 ctx,
                 feature.as_ref().unwrap(),
-                &vision::row_slice(&output, offsets[i] / 4, (offsets[i + 1] - offsets[i]) / 4)?,
+                &vision::row_slice(&result, offsets[i] / 4, (offsets[i + 1] - offsets[i]) / 4)?,
             )?;
         }
         // Hit handles remain alive through assembly, including entries evicted
         // while admitting misses; never expose a dangling view into old scratch.
         ctx.synchronize().map_err(Error::Cuda)?;
-        Ok(output)
+        Ok(())
     }
 
     fn admit(&mut self, ctx: &CudaContext, key: ImageKey, source: &Tensor) -> Result<()> {
@@ -245,13 +259,6 @@ impl Qwen35VisionEncoder {
         })?;
         Ok(())
     }
-}
-
-fn allocate(ctx: &CudaContext, rows: usize, width: usize) -> Result<Tensor> {
-    CudaBuffer::alloc(rows * width * 2, ctx.device_id())
-        .map_err(Error::Cuda)?
-        .as_tensor(Shape::new(vec![rows, width]), DType::BF16)
-        .map_err(Error::Cuda)
 }
 
 #[cfg(test)]

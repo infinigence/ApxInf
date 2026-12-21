@@ -24,6 +24,8 @@ meaning; both changed native inputs are covered by the GEMM build fingerprint.
 
 ## Accepted encoder results
 
+These historical results predate the borrowed-output API.
+
 2026-12-15, real BF16 visual weights, deterministic synthetic canonical CUDA
 BF16 patch tensors. One image with grid `[1,20,32]` (640 patches) or
 `[1,44,80]` (3520), feature cache disabled,

@@ -5,6 +5,54 @@ use apxinf_cuda_new::ops::tensor_metadata::{tensor_metadata, SHA256_TREE_CHUNK_B
 use apxinf_cuda_new::{CudaBuffer, CudaContext};
 use sha2::{Digest, Sha256};
 
+/// One high-water allocation per encoder. The visible tensor is always
+/// limited to the current request, even after a larger batch.
+#[derive(Default)]
+pub(crate) struct EncoderOutput {
+    storage: Option<CudaBuffer>,
+    view: Option<Tensor>,
+}
+
+impl EncoderOutput {
+    pub(crate) fn needs_growth(&self, rows: usize, width: usize) -> bool {
+        self.storage
+            .as_ref()
+            .is_none_or(|b| b.len() / 2 / width < rows)
+    }
+
+    pub(crate) fn reserve(
+        &mut self,
+        ctx: &CudaContext,
+        rows: usize,
+        width: usize,
+    ) -> Result<Tensor> {
+        let bytes = rows
+            .checked_mul(width)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| Error::Other("vision output size overflow".into()))?;
+        if self.needs_growth(rows, width) {
+            self.view = None;
+            self.storage = None;
+            self.storage = Some(CudaBuffer::alloc(bytes, ctx.device_id()).map_err(Error::Cuda)?);
+        }
+        let view = self
+            .storage
+            .as_ref()
+            .unwrap()
+            .view(0, bytes)
+            .map_err(Error::Cuda)?
+            .as_tensor(Shape::new(vec![rows, width]), DType::BF16)
+            .map_err(Error::Cuda)?;
+        Ok(self.view.insert(view).clone())
+    }
+
+    pub(crate) fn get(&self) -> &Tensor {
+        self.view
+            .as_ref()
+            .expect("successful encode reserved output")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ImageKey {
     grid: [u32; 3],

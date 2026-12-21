@@ -285,6 +285,45 @@ pub fn patch_conv3d_available(ctx: &CudaContext) -> bool {
     unsafe { abi::apxinf_patch_conv3d_available(ctx.runtime()) != 0 }
 }
 
+/// A planned convolution cannot be enqueued until its shared scratch is bound.
+pub struct PatchConv3dPlan {
+    execution: Execution,
+    workspace_bytes: usize,
+}
+
+impl PatchConv3dPlan {
+    pub fn workspace_bytes(&self) -> usize {
+        self.workspace_bytes
+    }
+
+    pub fn bind(mut self, workspace: &CudaBuffer) -> Result<PreparedConv3d> {
+        if !crate::workspace::may_prepare_native_resources() {
+            return Err(invalid("patch Conv3d binding during capture"));
+        }
+        let start = workspace.ptr() as usize;
+        if workspace.device() != self.execution._storage[0].device()
+            || workspace.len() < self.workspace_bytes.max(1)
+            || start % 16 != 0
+            || self.execution._storage.iter().any(|b| {
+                let other = b.ptr() as usize;
+                start < other.saturating_add(b.len())
+                    && other < start.saturating_add(workspace.len())
+            })
+        {
+            return Err(invalid("invalid patch Conv3d workspace"));
+        }
+        unsafe {
+            status::check(abi::apxinf_patch_conv3d_bind(
+                self.execution.raw.unwrap().as_ptr(),
+                workspace.ptr(),
+                workspace.len() as u64,
+            ))?;
+        }
+        self.execution._storage.push(workspace.clone());
+        Ok(PreparedConv3d(Rc::new(self.execution)))
+    }
+}
+
 /// Prepare independent BF16 NCDHW volumes with a full-volume convolution.
 /// The weight is [Cout,Cin,D,H,W], the output is [N,Cout], and the bias
 /// can be added after enqueue so it sees the rounded BF16 convolution.
@@ -294,8 +333,7 @@ pub fn prepare_patch_conv3d(
     input: &Tensor,
     weight: &Tensor,
     output: &Tensor,
-    workspace: &CudaBuffer,
-) -> Result<PreparedConv3d> {
+) -> Result<PatchConv3dPlan> {
     if !crate::workspace::may_prepare_native_resources() {
         return Err(invalid("patch Conv3d preparation during capture"));
     }
@@ -315,11 +353,8 @@ pub fn prepare_patch_conv3d(
     let input = tensor_storage(ctx, input, DType::BF16, x)?;
     let weight = tensor_storage(ctx, weight, DType::BF16, w)?;
     let output = tensor_storage(ctx, output, DType::BF16, &[x[0], w[0]])?;
-    let storage = [input, weight, output, workspace.clone()];
-    if workspace.device() != ctx.device_id()
-        || workspace.len() == 0
-        || storage.iter().any(|b| b.ptr() as usize % 16 != 0)
-    {
+    let storage = [input, weight, output];
+    if storage.iter().any(|b| b.ptr() as usize % 16 != 0) {
         return Err(invalid(
             "patch Conv3d requires aligned bindings on the context device",
         ));
@@ -350,6 +385,7 @@ pub fn prepare_patch_conv3d(
         },
         weight: storage[1].ptr(),
     };
+    let mut bytes = 0;
     let mut raw = std::ptr::null_mut();
     unsafe {
         status::check(abi::apxinf_patch_conv3d_prepare(
@@ -357,14 +393,18 @@ pub fn prepare_patch_conv3d(
             shape.as_ptr(),
             extent(w[0])?,
             &bindings,
-            workspace.ptr(),
-            workspace.len() as u64,
+            &mut bytes,
             &mut raw,
         ))?;
     }
-    Ok(PreparedConv3d(Rc::new(Execution {
+    let execution = Execution {
         raw: Some(NonNull::new(raw).ok_or_else(|| invalid("null patch Conv3d execution"))?),
         _storage: storage.to_vec(),
         stream: ctx.shared_stream(),
-    })))
+    };
+    Ok(PatchConv3dPlan {
+        execution,
+        workspace_bytes: usize::try_from(bytes)
+            .map_err(|_| invalid("patch workspace exceeds usize"))?,
+    })
 }

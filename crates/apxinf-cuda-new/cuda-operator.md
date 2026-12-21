@@ -531,7 +531,8 @@ with checked32-bit indices; other materialization layouts keep the scalar path.
 `prepare_patch_conv3d` binds independent BF16 NCDHW volumes and
 `[Cout,Cin,D,H,W]` filters covering each entire volume. The convolution
 writes `[N,Cout]` before bias. It prepares a deterministic backend execution
-on supported SM110/cuDNN systems, with caller-owned workspace. Availability
+on supported SM110/cuDNN systems. Query `workspace_bytes()` on the plan,
+then call `bind` with caller-owned workspace before capture. Availability
 is exposed by `patch_conv3d_available`. Its exact execution has no engine
 autotuning or numerical fallback after selection.
 

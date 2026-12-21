@@ -3,7 +3,9 @@
 //! Checkpoint/device identity is implicit in this loaded instance. Keys describe
 //! canonical pixels, not URLs: preprocessing changes must cause a miss.
 
-use apxinf_core::{DType, Device, Error, Result, Shape, Tensor};
+#[cfg(test)]
+use apxinf_core::Shape;
+use apxinf_core::{DType, Device, Error, Result, Tensor};
 use apxinf_cuda_new::{ops, transfers, CudaBuffer, CudaContext};
 
 use super::config::VISION_OUT_HIDDEN;
@@ -17,7 +19,7 @@ pub const DEFAULT_ENCODER_CACHE_LIMITS: CacheLimits = CacheLimits {
     max_bytes: 128 * 1024 * 1024,
 };
 
-/// Lifetime counters and current retained feature bytes; scratch and in-flight
+/// Lifetime counters and current retained feature bytes; scratch and reusable
 /// assembly buffers are excluded from the retained-cache budget.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EncoderCacheInfo {
@@ -28,6 +30,7 @@ pub struct EncoderCacheInfo {
 pub(crate) struct ImageEncoder {
     weights: VisionWeights,
     session: Option<(vision::VisionScratch, ops::ExecutionSession)>,
+    output: cuda_encoder_cache::EncoderOutput,
     cache: BoundedLruCache<ImageKey, Tensor>,
     encoded_images: u64,
     #[cfg(test)]
@@ -39,6 +42,7 @@ impl ImageEncoder {
         Self {
             weights,
             session: None,
+            output: Default::default(),
             cache: BoundedLruCache::new(DEFAULT_ENCODER_CACHE_LIMITS),
             encoded_images: 0,
             #[cfg(test)]
@@ -65,16 +69,22 @@ impl ImageEncoder {
         Ok(())
     }
 
-    fn run(&mut self, ctx: &CudaContext, pixels: &Tensor, grids: &[[u32; 3]]) -> Result<Tensor> {
+    fn run(
+        &mut self,
+        ctx: &CudaContext,
+        pixels: &Tensor,
+        grids: &[[u32; 3]],
+        destination: Option<&Tensor>,
+    ) -> Result<Tensor> {
         let pixels = vision::upload_pixels(ctx, pixels)?;
         let reuse = self
             .session
             .as_ref()
-            .is_some_and(|(s, _)| s.matches_grids(grids));
+            .is_some_and(|(s, _)| s.matches_grids(grids) && s.direct == destination.is_some());
         let result = if !reuse {
             ctx.synchronize().map_err(Error::Cuda)?;
             self.session = None;
-            let scratch = vision::VisionScratch::new(ctx, grids)?;
+            let scratch = vision::VisionScratch::with_output(ctx, grids, destination)?;
             let session = ops::ExecutionSession::with_capacity(SESSION_ARENA, ctx.device_id())?;
             let result = vision::forward(
                 &self.weights,
@@ -109,12 +119,13 @@ impl ImageEncoder {
         self.session = None;
     }
 
+    /// Consume the borrowed features before the next encode.
     pub(crate) fn encode(
         &mut self,
         ctx: &CudaContext,
         pixels: &Tensor,
         grids: &[[u32; 3]],
-    ) -> Result<Tensor> {
+    ) -> Result<&Tensor> {
         let before = self.info();
         let started = std::time::Instant::now();
         let result = self.encode_inner(ctx, pixels, grids);
@@ -135,7 +146,8 @@ impl ImageEncoder {
                 })
             );
         }
-        result
+        result?;
+        Ok(self.output.get())
     }
 
     fn encode_inner(
@@ -143,17 +155,27 @@ impl ImageEncoder {
         ctx: &CudaContext,
         pixels: &Tensor,
         grids: &[[u32; 3]],
-    ) -> Result<Tensor> {
+    ) -> Result<()> {
         vision::validate_input(pixels, grids)?;
         if pixels.device() != Device::Cpu && pixels.device() != Device::Cuda(ctx.device_id()) {
             return Err(Error::Other(
                 "qwen38 image pixels belong to a different CUDA device".into(),
             ));
         }
-        if !self.cache.enabled() {
-            return self.run(ctx, pixels, grids);
-        }
         let offsets = vision::image_offsets(grids)?;
+        let rows = *offsets.last().unwrap() / 4;
+        // A full-batch profile binds the output address. Retire it before growth.
+        if self.output.needs_growth(rows, VISION_OUT_HIDDEN)
+            && self.session.as_ref().is_some_and(|(s, _)| s.direct)
+        {
+            ctx.synchronize().map_err(Error::Cuda)?;
+            self.session = None;
+        }
+        let result = self.output.reserve(ctx, rows, VISION_OUT_HIDDEN)?;
+        if !self.cache.enabled() {
+            self.run(ctx, pixels, grids, Some(&result))?;
+            return Ok(());
+        }
         let keys = cuda_encoder_cache::image_keys(ctx, pixels, grids, &offsets, false)?;
         let mut features: Vec<Option<Tensor>> = keys
             .iter()
@@ -161,13 +183,13 @@ impl ImageEncoder {
             .collect();
         if features.iter().all(Option::is_none) {
             // Preserve the parent's packed traversal on a cold request.
-            let output = self.run(ctx, pixels, grids)?;
+            let output = self.run(ctx, pixels, grids, Some(&result))?;
             for (i, key) in keys.into_iter().enumerate() {
                 let feature =
                     vision::row_slice(&output, offsets[i] / 4, (offsets[i + 1] - offsets[i]) / 4)?;
                 self.admit(ctx, key, &feature)?;
             }
-            return Ok(output);
+            return Ok(());
         }
         let mut missing = Vec::new();
         for i in 0..keys.len() {
@@ -180,7 +202,7 @@ impl ImageEncoder {
             let miss_offsets = vision::image_offsets(&miss_grids)?;
             let packed =
                 cuda_encoder_cache::pack_misses(ctx, pixels, &offsets, &missing, &miss_offsets)?;
-            let output = self.run(ctx, &packed, &miss_grids)?;
+            let output = self.run(ctx, &packed, &miss_grids, None)?;
             for (j, &i) in missing.iter().enumerate() {
                 let feature = vision::row_slice(
                     &output,
@@ -195,21 +217,17 @@ impl ImageEncoder {
                 self.admit(ctx, keys[i].clone(), &feature)?;
             }
         }
-        if features.len() == 1 {
-            return Ok(features[0].take().unwrap());
-        }
-        let output = allocate(ctx, *offsets.last().unwrap() / 4, VISION_OUT_HIDDEN)?;
         for (i, feature) in features.iter().enumerate() {
             transfers::copy_cuda_to_cuda(
                 ctx,
                 feature.as_ref().unwrap(),
-                &vision::row_slice(&output, offsets[i] / 4, (offsets[i + 1] - offsets[i]) / 4)?,
+                &vision::row_slice(&result, offsets[i] / 4, (offsets[i + 1] - offsets[i]) / 4)?,
             )?;
         }
         // Hit handles remain alive through assembly, including entries evicted
         // while admitting misses; never expose a dangling view into old scratch.
         ctx.synchronize().map_err(Error::Cuda)?;
-        Ok(output)
+        Ok(())
     }
 
     fn admit(&mut self, ctx: &CudaContext, key: ImageKey, source: &Tensor) -> Result<()> {
@@ -235,13 +253,6 @@ impl ImageEncoder {
         })?;
         Ok(())
     }
-}
-
-fn allocate(ctx: &CudaContext, rows: usize, width: usize) -> Result<Tensor> {
-    CudaBuffer::alloc(rows * width * 2, ctx.device_id())
-        .map_err(Error::Cuda)?
-        .as_tensor(Shape::new(vec![rows, width]), DType::BF16)
-        .map_err(Error::Cuda)
 }
 
 #[cfg(test)]
@@ -341,8 +352,9 @@ mod tests {
         let ab = make_pixels(&[0, 1])?;
         let original = ab.storage().as_cpu().unwrap().to_vec();
         let first = encoder.encode(&ctx, &ab, &grids[..2])?;
-        let ab_features = bytes(&first)?;
-        let values = transfers::to_cpu(&first)?.to_f32_vec()?;
+        let output_ptr = first.storage().as_gpu().unwrap().ptr();
+        let ab_features = bytes(first)?;
+        let values = transfers::to_cpu(first)?.to_f32_vec()?;
         assert!(values.iter().all(|value| value.is_finite()));
         assert!(values.iter().any(|value| *value != 0.0));
         assert_eq!(encoder.info().encoded_images, 2);
@@ -350,17 +362,26 @@ mod tests {
         // Request-owned GPU inputs and all-hit replay, without invoking vision.
         let gpu_ab = transfers::to_cuda(&ab, 0)?;
         assert_eq!(
-            bytes(&encoder.encode(&ctx, &gpu_ab, &grids[..2])?)?,
+            bytes(encoder.encode(&ctx, &gpu_ab, &grids[..2])?)?,
             ab_features
         );
         assert_eq!(encoder.info().encoded_images, 2);
         assert_eq!(ab.storage().as_cpu().unwrap(), original);
         assert_eq!(bytes(&gpu_ab)?, original);
         let retained = encoder.encode(&ctx, &make_pixels(&[0])?, &grids[..1])?;
+        assert_eq!(retained.storage().as_gpu().unwrap().ptr(), output_ptr);
+        let snapshot =
+            apxinf_cuda_new::CudaBuffer::alloc(retained.size_in_bytes(), ctx.device_id())
+                .map_err(Error::Cuda)?
+                .as_tensor(retained.shape().clone(), DType::BF16)
+                .map_err(Error::Cuda)?;
+        transfers::copy_cuda_to_cuda(&ctx, retained, &snapshot)?;
+        ctx.synchronize().map_err(Error::Cuda)?;
+        let retained = snapshot;
         let retained_bytes = bytes(&retained)?;
         let abc = make_pixels(&[0, 1, 2])?;
         let gpu_abc = transfers::to_cuda(&abc, 0)?;
-        let actual = bytes(&encoder.encode(&ctx, &gpu_abc, &grids)?)?;
+        let actual = bytes(encoder.encode(&ctx, &gpu_abc, &grids)?)?;
         assert_eq!(bytes(&gpu_abc)?, abc.storage().as_cpu().unwrap());
         assert_eq!(
             encoder.info().encoded_images,
@@ -379,7 +400,7 @@ mod tests {
             },
         )?;
         assert_eq!(encoder.info().cache.bytes, 0);
-        let baseline = bytes(&encoder.encode(&ctx, &abc, &grids)?)?;
+        let baseline = bytes(encoder.encode(&ctx, &abc, &grids)?)?;
         assert_eq!(
             actual, baseline,
             "partial reuse must match uncached native features bit for bit"
@@ -387,7 +408,7 @@ mod tests {
         assert_eq!(
             bytes(&retained)?,
             retained_bytes,
-            "eviction must not invalidate in-flight handles"
+            "caller copy must survive reuse and eviction"
         );
         encoder.set_limits(
             &ctx,
@@ -400,8 +421,7 @@ mod tests {
         let reordered = [2, 0, 2, 1];
         let reordered_grids: Vec<_> = reordered.iter().map(|&i| grids[i]).collect();
         let before = encoder.info().encoded_images;
-        let repeated =
-            bytes(&encoder.encode(&ctx, &make_pixels(&reordered)?, &reordered_grids)?)?;
+        let repeated = bytes(encoder.encode(&ctx, &make_pixels(&reordered)?, &reordered_grids)?)?;
         assert_eq!(
             encoder.info().encoded_images,
             before + 1,
@@ -417,7 +437,7 @@ mod tests {
         )?;
         assert_eq!(
             repeated,
-            bytes(&encoder.encode(&ctx, &make_pixels(&reordered)?, &reordered_grids)?)?
+            bytes(encoder.encode(&ctx, &make_pixels(&reordered)?, &reordered_grids)?)?
         );
         // Oversized payloads remain uncached and take the original path again.
         encoder.set_limits(
@@ -437,19 +457,13 @@ mod tests {
         // An optional cache-copy OOM must not discard already computed features.
         encoder.set_limits(&ctx, DEFAULT_ENCODER_CACHE_LIMITS)?;
         encoder.simulate_cache_copy_oom = true;
-        assert_eq!(
-            bytes(&encoder.encode(&ctx, &ab, &grids[..2])?)?,
-            ab_features
-        );
+        assert_eq!(bytes(encoder.encode(&ctx, &ab, &grids[..2])?)?, ab_features);
         assert_eq!(encoder.info().cache.entries, 0);
         encoder.simulate_cache_copy_oom = false;
         encoder.encode(&ctx, &make_pixels(&[0])?, &grids[..1])?;
         encoder.simulate_cache_copy_oom = true;
         let before = encoder.info().encoded_images;
-        assert_eq!(
-            bytes(&encoder.encode(&ctx, &ab, &grids[..2])?)?,
-            ab_features
-        );
+        assert_eq!(bytes(encoder.encode(&ctx, &ab, &grids[..2])?)?, ab_features);
         assert_eq!(encoder.info().encoded_images, before + 1);
         assert_eq!(encoder.info().cache.entries, 1);
         encoder.simulate_cache_copy_oom = false;
@@ -469,12 +483,12 @@ mod tests {
         encoder.encode(&ctx, &ab, &grids[..2])?;
         let identity = encoder.profile_identity_for_test().unwrap();
         let transposed = [[1, 16, 16], [1, 24, 16]];
-        let replay = bytes(&encoder.encode(&ctx, &ab, &transposed)?)?;
+        let replay = bytes(encoder.encode(&ctx, &ab, &transposed)?)?;
         assert_eq!(encoder.profile_identity_for_test(), Some(identity));
         assert!(encoder.encode(&ctx, &rejected, &transposed).is_err());
         assert_eq!(encoder.profile_identity_for_test(), Some(identity));
         encoder.drop_profile_for_test();
-        assert_eq!(bytes(&encoder.encode(&ctx, &ab, &transposed)?)?, replay);
+        assert_eq!(bytes(encoder.encode(&ctx, &ab, &transposed)?)?, replay);
         eprintln!("encoder cache device regression passed; retained bytes for ABC={cached_bytes}");
         Ok(())
     }

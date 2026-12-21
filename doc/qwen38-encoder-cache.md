@@ -34,6 +34,13 @@ preserves #226's existing packed traversal, including any duplicates. Media
 container decoding and model preprocessing still run; a feature hit skips the
 vision tower. Language prefill still runs: this cache is independent of KV.
 
+The encoder reserves its output before optional cache writes. It grows this
+buffer on demand and lends the current rows to language prefill. Cold and
+cache-disabled requests project directly into the appropriate output rows.
+Hits and partial misses copy features into request order, including a single
+hit. Callers needing a snapshot must copy the data before the next encode.
+The output allocation survives changes to the shape-specific scratch.
+
 ## Capacity and controls
 
 The default is **64 images / 128 MiB of retained BF16 features**. LRU evicts
@@ -41,7 +48,7 @@ until both limits fit. An oversized image is returned uncached. Any zero limit
 disables caching, including identity hashing/readback. In-flight tensor handles
 remain valid after eviction. Language sequence reset preserves the cache; model
 unload drops it. These limits exclude weights, encoder scratch, preprocessing
-buffers and in-flight feature assembly; they are not a whole-device memory cap.
+buffers and reusable output storage; they are not a whole-device memory cap.
 An out-of-memory result while allocating an optional retained feature copy skips
 that admission and preserves the computed request result. Other CUDA errors
 continue to fail the request.

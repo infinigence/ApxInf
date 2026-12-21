@@ -11,7 +11,8 @@ mod execution;
 
 pub use contracts::Unfold3dGeometry;
 pub use conv3d::{
-    patch_conv3d_available, prepare_patch_conv3d, Conv3dArgs, Conv3dPolicy, PreparedConv3d,
+    patch_conv3d_available, prepare_patch_conv3d, Conv3dArgs, Conv3dPolicy, PatchConv3dPlan,
+    PreparedConv3d,
 };
 // `Conv3d` owns the only production path to this lowering. The bare unfold
 // wrapper exists for contract tests only, so it is not part of the public or

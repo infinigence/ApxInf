@@ -21,7 +21,9 @@ uint32_t apxinf_patch_conv3d_available(apxinf_runtime_t runtime);
 apxinf_status_t apxinf_patch_conv3d_prepare(
     apxinf_runtime_t runtime, const int32_t* shape, int32_t output_channels,
     const apxinf_conv3d_bindings_t* bindings,
-    void* workspace, uint64_t workspace_bytes, void** execution);
+    uint64_t* workspace_bytes, void** execution);
+apxinf_status_t apxinf_patch_conv3d_bind(
+    void* execution, void* workspace, uint64_t workspace_bytes);
 
 apxinf_status_t apxinf_conv3d_prepare(apxinf_runtime_t runtime,
     const apxinf_conv3d_spec_t* spec, const apxinf_conv3d_policy_t* policy,

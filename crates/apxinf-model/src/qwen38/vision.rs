@@ -142,10 +142,11 @@ pub(crate) fn upload_pixels(ctx: &CudaContext, pixels: &Tensor) -> Result<Tensor
 /// Sessions bind each image's stable scratch and preserve the native single
 /// image arithmetic, weight layout and 5120-wide output projection.
 pub(crate) struct VisionScratch {
+    pub(super) direct: bool,
     patch_offsets: Vec<usize>,
     images: Vec<SingleVisionScratch>,
     pixels: Tensor,
-    output: Option<Tensor>,
+    output: Tensor,
 }
 impl VisionScratch {
     pub(crate) fn matches_grids(&self, grids: &[[u32; 3]]) -> bool {
@@ -153,23 +154,35 @@ impl VisionScratch {
         // or Attention keys. Preserve every independent image's patch count.
         image_offsets(grids).is_ok_and(|offsets| offsets == self.patch_offsets)
     }
+    #[cfg(test)]
     pub(crate) fn new(ctx: &CudaContext, grids: &[[u32; 3]]) -> Result<Self> {
+        Self::with_output(ctx, grids, None)
+    }
+
+    pub(super) fn with_output(
+        ctx: &CudaContext,
+        grids: &[[u32; 3]],
+        destination: Option<&Tensor>,
+    ) -> Result<Self> {
         let offsets = image_offsets(grids)?;
-        let images = grids
-            .iter()
-            .map(|&[_, h, w]| SingleVisionScratch::new(ctx, h as usize * w as usize))
-            .collect::<Result<Vec<_>>>()?;
-        let output = if grids.len() > 1 {
-            Some(device_tensor(
+        let output = match destination {
+            Some(out) => out.clone(),
+            None => device_tensor(
                 ctx,
                 &[*offsets.last().unwrap() / 4, VISION_OUT_HIDDEN],
                 DType::BF16,
-            )?)
-        } else {
-            None
+            )?,
         };
+        let images = offsets
+            .windows(2)
+            .map(|pair| {
+                let count = pair[1] - pair[0];
+                SingleVisionScratch::new(ctx, count, row_slice(&output, pair[0] / 4, count / 4)?)
+            })
+            .collect::<Result<Vec<_>>>()?;
         let pixels = device_tensor(ctx, &[*offsets.last().unwrap(), 1536], DType::BF16)?;
         Ok(Self {
+            direct: destination.is_some(),
             patch_offsets: offsets,
             images,
             pixels,
@@ -283,21 +296,12 @@ pub(crate) fn forward(
     transfers::copy_cuda_to_cuda(ctx, pixel_values, &scratch.pixels)?;
     let pixel_values = &scratch.pixels;
     let run = || {
-        if grids.len() == 1 {
-            return forward_single(weights, ctx, &scratch.images[0], pixel_values, grids);
-        }
-        let output = scratch.output.as_ref().unwrap();
         for (i, grid) in grids.iter().enumerate() {
             let count = offsets[i + 1] - offsets[i];
             let pixels = row_slice(pixel_values, offsets[i], count)?;
-            let features = forward_single(weights, ctx, &scratch.images[i], &pixels, &[*grid])?;
-            transfers::copy_cuda_to_cuda(
-                ctx,
-                &features,
-                &row_slice(output, offsets[i] / 4, count / 4)?,
-            )?;
+            forward_single(weights, ctx, &scratch.images[i], &pixels, &[*grid])?;
         }
-        Ok(output.clone())
+        Ok(scratch.output.clone())
     };
     let output = if prepared {
         ops::with_session(session, run)?
@@ -432,7 +436,7 @@ impl SingleVisionScratch {
         self.patches
     }
 
-    pub(crate) fn new(ctx: &CudaContext, patches: usize) -> Result<Self> {
+    fn new(ctx: &CudaContext, patches: usize, merger_out: Tensor) -> Result<Self> {
         let factor = VISION_MERGE * VISION_MERGE;
         if patches == 0 || patches % factor != 0 {
             return Err(Error::Other(format!(
@@ -463,7 +467,7 @@ impl SingleVisionScratch {
             mlp_out: device_tensor(ctx, &rows, bf16)?,
             merger_hidden: device_tensor(ctx, &[merged, VISION_HIDDEN * factor], bf16)?,
             merger_activated: device_tensor(ctx, &[merged, VISION_HIDDEN * factor], bf16)?,
-            merger_out: device_tensor(ctx, &[merged, VISION_OUT_HIDDEN], bf16)?,
+            merger_out,
         })
     }
 }

@@ -345,7 +345,7 @@ impl Qwen38 {
             let positions = vision::rope_positions(token_ids, grid_thw)?;
             let visual = encoder.encode(&self.ctx, pixel_values, grid_thw)?;
             let embeddings =
-                vision::embed_and_replace(&self.ctx, &self.model.embedding, token_ids, &visual)?;
+                vision::embed_and_replace(&self.ctx, &self.model.embedding, token_ids, visual)?;
             let max_position = positions
                 .iter()
                 .flat_map(|position| position.iter())

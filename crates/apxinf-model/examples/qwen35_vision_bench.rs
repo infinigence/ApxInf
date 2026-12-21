@@ -170,6 +170,9 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             encoder.encode(&input, &grids)?
         };
         let ms = started.elapsed().as_secs_f64() * 1000.;
+        if index + 1 == warmup + repeat {
+            last = Some(transfers::to_cpu(output)?);
+        }
         let after = encoder.cache_info();
         let hits = after.cache.hits - before.cache.hits;
         let encoded = after.encoded_images - before.encoded_images;
@@ -195,22 +198,18 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             "{}",
             serde_json::json!({"kind":"sample","index":index,"warmup":index<warmup,"wall_ms":ms,"hits":hits,"encoded_images":encoded,"new_profiles":after.prepared_profiles-before.prepared_profiles,"graph_replays":after.graph_replays-before.graph_replays})
         );
-        last = Some(output);
     }
     assert_eq!(read(&input)?, original, "input modified");
     let output = last.unwrap();
-    assert!(transfers::to_cpu(&output)?
-        .to_f32_vec()?
-        .iter()
-        .all(|v| v.is_finite()));
-    let bytes = read(&output)?;
-    let sha = Sha256::digest(&bytes)
+    assert!(output.to_f32_vec()?.iter().all(|v| v.is_finite()));
+    let bytes = output.storage().as_cpu().unwrap();
+    let sha = Sha256::digest(bytes)
         .iter()
         .map(|x| format!("{x:02x}"))
         .collect::<String>();
     let file = arg("--output", "");
     if !file.is_empty() {
-        std::fs::write(&file, &bytes)?;
+        std::fs::write(&file, bytes)?;
     }
     println!(
         "{}",

@@ -14,7 +14,7 @@ The public configuration validator accepts both checkpoint vision names,
 `qwen3_5_moe` and `qwen3_5_moe_vision`, with the same geometry and BF16 checks.
 
 Call `encode(pixels, grids)` with ordered canonical `[patches,1536]` BF16/F32
-inputs and1..16 still-image grids. On `[A,B] -> [A,B,C]`, cached A/B features are
+inputs and 1..16 still-image grids. On `[A,B] -> [A,B,C]`, cached A/B features are
 reused and only C reaches the encoder. Partial misses are deduplicated and the
 result preserves request order. Keys combine a SHA-256 tree digest of actual
 processed pixels with dtype and grid. Each instance owns its checkpoint/device
@@ -25,14 +25,24 @@ CUDA storage. CPU inputs are validated over their logical extent and only the
 missing slices are uploaded on a partial hit. The tower runs through a
 fixed-profile CUDA Graph.
 
-Pass `DEFAULT_ENCODER_CACHE_LIMITS` for64 entries/128MiB, or explicit
+Pass `DEFAULT_ENCODER_CACHE_LIMITS` for 64 entries / 128 MiB, or explicit
 `CacheLimits`. `set_cache_limits`, `clear_cache` and `cache_info` expose current
 retained bytes and lifetime hit/miss/eviction, encoded-image, prepared-profile
 and graph-replay counters. Either zero limit disables caching; oversized entries
-stay uncached. Entry and byte pressure independently evict LRU values. Public
-outputs own separate storage: later calls, eviction, or user mutation cannot
-alter another result or poison cached features. Limits measure retained feature
-payload, not total process/device memory. Only one graph profile is retained.
+stay uncached. Entry and byte pressure independently evict LRU values. Limits
+count retained features only. The graph profile and output are separate.
+
+`encode` returns a borrowed `&Tensor`. Finish all consumers, including other
+streams, before calling it again. To keep a snapshot, copy the data, for
+example with `transfers::to_cpu(encoder.encode(&pixels, &grids)?)?`.
+Cloning the tensor shares its GPU storage and does not preserve the values.
+
+The encoder reserves the output before cache admission, grows it only for
+larger requests and exposes just the current rows. Full batches write directly
+to this allocation. On partial hits the graph writes missing features to its
+own scratch, then the encoder assembles the requested rows into the output.
+The single retained graph profile is rebuilt when its bindings change.
+
 If allocation of an optional retained feature copy reports CUDA out-of-memory,
 admission is skipped and the already computed features remain usable. Other
 CUDA errors and allocation failures for required request outputs still propagate.
@@ -40,14 +50,18 @@ CUDA errors and allocation failures for required request outputs still propagate
 The caller supplies checkpoint loading and preprocessing; this component does
 not add another runtime tokenizer/processor/Transformers dependency. Integration
 into the future35B language loader can share its context and visual tensor map.
-The ordered GEMM path uses explicit numerical policies and requires prepared
-recipes or caller-enabled online tuning. Preparation occurs before capture. On
+The ordered GEMM path uses explicit numerical policies. With fallback enabled,
+a missing recipe can select a candidate within the requested numerical mode
+even when online tuning is disabled. Reproducible performance comparisons
+require frozen recipes, no tuning and no fallback. Preparation precedes capture. On
 later same-grid misses, new pixels are staged into stable addresses before graph
 replay.
 
 On supported SM110 systems with the cuDNN Graph provider, the visual patch
 projection uses the checkpoint's NCDHW layout and rounds the convolution to
-BF16 before bias. Transformer blocks use the GPU Welford reduction, FP32 axial
+BF16 before bias. Before capture, each image plan reports its required
+workspace. Convolution and attention share the larger of the maximum plan
+requirement and the 64 MiB attention budget on one stream. Transformer blocks use the GPU Welford reduction, FP32 axial
 rotary frequencies, BF16-staged materialized attention, and the GPU linear
 and GELU paths. Each image executes with its own logical extent inside the
 request Graph, sharing the tower scratch with the other images. This keeps
@@ -57,11 +71,19 @@ Its historical measurements and feature discrepancies are documented below.
 
 ## Validation and limits
 
+On 2026-12-21, the borrowed-output implementation on Thor-1 passed the six
+frozen cases and the real 3,520-patch case under the original thresholds.
+All seven outputs matched the previous native run byte for byte. A separate
+cache-disabled public call with zero BF16 input `[8192,1536]` and grid
+`[1,64,128]` returned finite `[2048,2048]` features, identical on graph replay.
+This wide case checks workspace capacity and replay only.
+
 The maintained ignored test uses an existing real checkpoint, reading only
 visual tensors. It covers cache on/off bitwise parity, only-C encoding,
 CPU/CUDA input immutability, result mutation isolation, graph/eager parity,
 changed-input graph replay, profile replacement, duplicate/order assembly,
-entry/byte eviction, disabled/oversized budgets and live outputs after eviction.
+entry/byte eviction, disabled/oversized budgets, output address reuse and
+caller copies after eviction.
 
 ```bash
 cargo test --release -p apxinf-model --features cuda --lib cuda_qwen35moe::

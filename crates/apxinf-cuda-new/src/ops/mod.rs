@@ -119,7 +119,7 @@ pub use sampling::{
 };
 pub use volume::{
     patch_conv3d_available, prepare_patch_conv3d, rgb_patch2x2, Conv3dArgs, Conv3dPolicy,
-    PreparedConv3d, Unfold3dGeometry,
+    PatchConv3dPlan, PreparedConv3d, Unfold3dGeometry,
 };
 
 /// Run a fixed-shape forward pass that may tune and create native executions.
