@@ -57,7 +57,7 @@ impl D3Runtime for LegacyRuntime {
 fn kind(model: &LoadedModel) -> &'static str {
     match model {
         LoadedModel::Text { .. } => "text",
-        LoadedModel::Vla(_) => "vla",
+        LoadedModel::Action(_) => "action",
         LoadedModel::Decision(_) => "decision",
         LoadedModel::Image(_) => "image",
         LoadedModel::Video(_) => "video",
