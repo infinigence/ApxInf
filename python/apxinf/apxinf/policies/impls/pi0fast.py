@@ -53,6 +53,7 @@ from ...calibration import CalibrationContext, CalibrationPlan
 from ...processors import ImageStack, ParseImage, Pipeline, ResizeWithPadNoAntialias
 from ...processors.tokenize import discretize_state
 from ...processors.transforms import OBSERVATION, PROMPT, RGB, lookup_key
+from .._runner import runner_calibrator, runner_contract, runner_infer
 from ..base import VIEW_SLOTS
 from ..registry import register_policy
 
@@ -546,7 +547,7 @@ class Pi0FastPolicy:
             import apxinf_py
 
             path = str(checkpoint) if checkpoint is not None else str(model_dir / "model.safetensors")
-            model = apxinf_py.ModelRunner.load(
+            model = apxinf_py.ActionRunner.load(
                 "pi0_fast-cuda", path, device=device, model_variant=model_variant,
                 sampling_seed=int(seed), autotune=bool(autotune),
                 **({"tactics": str(tactics)} if tactics is not None else {}),
@@ -739,9 +740,14 @@ class Pi0FastPolicy:
         # returns the identical chunk while skipping ~90% of the autoregressive
         # steps (the terminator lands at token 12-30 of 256 on LIBERO frames).
         tokens = np.asarray(
-            self.model.infer_action_tokens_rgb(
-                rgb, "nhwc", token_ids, stop_token=int(self.tokenizer.pipe_token_id)
-            ),
+            runner_infer(
+                self.model,
+                rgb,
+                "nhwc",
+                token_ids,
+                return_action_tokens=True,
+                stop_token=int(self.tokenizer.pipe_token_id),
+            )["action_tokens"],
             dtype=np.uint32,
         )
         model_ms = (time.perf_counter() - model_started) * 1000.0
@@ -782,7 +788,8 @@ class Pi0FastPolicy:
 
     def calibration_plan(self) -> CalibrationPlan:
         """Return the stable sites selected by the native FP8 execution plan."""
-        native_plan = getattr(self.model, "_calibration_plan", None)
+        calibrator = runner_calibrator(self.model)
+        native_plan = getattr(calibrator, "calibration_plan", None)
         if not callable(native_plan):
             raise RuntimeError("the loaded model does not expose an FP8 calibration plan")
         return CalibrationPlan.runtime_validated_sites(
@@ -816,7 +823,8 @@ class Pi0FastPolicy:
         token_ids = self._prompt_ids(observation, prompt)
         data = self.input_pipeline({OBSERVATION: observation, PROMPT: prompt})
         rgb = data[RGB]
-        collect = getattr(self.model, "_calibrate_tokens_rgb", None)
+        calibrator = runner_calibrator(self.model)
+        collect = getattr(calibrator, "calibrate_tokens_rgb", None)
         if not callable(collect):
             raise RuntimeError("the loaded model does not support π0-FAST calibration")
         return collect(rgb, "nhwc", token_ids, stop_token=int(self.tokenizer.pipe_token_id))

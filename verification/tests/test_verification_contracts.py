@@ -124,7 +124,7 @@ class VerificationContractsTest(unittest.TestCase):
                 check=False,
             )
             self.assertNotEqual(res_param.returncode, 0)
-            self.assertIn("ModelRunner.load", res_param.stderr)
+            self.assertIn("ActionRunner.load", res_param.stderr)
 
             for mutated, expected_msg in (
                 (

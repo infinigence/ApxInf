@@ -48,7 +48,7 @@ def test_prepared_directory_loads_without_backbone(tmp_path, monkeypatch, model_
         return _FakeModel()
 
     monkeypatch.setattr(_NvidiaProcessorAdapter, "load", load_processor)
-    monkeypatch.setitem(sys.modules, "apxinf_py", SimpleNamespace(ModelRunner=SimpleNamespace(load=load_native)))
+    monkeypatch.setitem(sys.modules, "apxinf_py", SimpleNamespace(ActionRunner=SimpleNamespace(load=load_native)))
     calibration = model / "calibration.json"
     calibration.write_text(json.dumps({"model": {"checkpoint": identity}}))
     kwargs = {"calibration": calibration} if model_variant == "fp8_static" else {}
@@ -221,7 +221,7 @@ def test_int8_precision_name_is_accepted(tmp_path, monkeypatch):
     monkeypatch.setitem(
         __import__("sys").modules,
         "apxinf_py",
-        SimpleNamespace(ModelRunner=Native),
+        SimpleNamespace(ActionRunner=Native),
     )
     policy = Gr00tPolicy.from_pretrained(
         tmp_path, backbone=tmp_path, model_variant="int8_dynamic", action_dim=3
