@@ -200,8 +200,10 @@ impl GraphWorkspace {
             state.layout_cursor += 1;
             start
         } else {
-            take_free_block(&mut state.free_blocks, extent).ok_or_else(|| Error::Other(format!(
-                "static inference workspace exhausted: need {} contiguous bytes, capacity is {} bytes", extent.max(bytes), self.capacity)))?
+            take_free_block(&mut state.free_blocks, extent).ok_or(Error::WorkspaceExhausted {
+                required: extent,
+                capacity: self.capacity(),
+            })?
         };
         state.allocations.push((bytes, start));
         state.active_allocations = state

@@ -93,6 +93,7 @@ python3 "$repo_root/verification/checks/model_boundaries/check_hip_gr00t_module_
 
 python3 "$repo_root/verification/checks/model_boundaries/check_cosmos_policy_module_boundaries.py"
 python3 "$repo_root/verification/checks/model_boundaries/check_minimax_h3_image_module_boundaries.py"
+python3 "$repo_root/verification/checks/model_boundaries/check_molmoact2_module_boundaries.py"
 python3 "$repo_root/verification/checks/model_boundaries/check_minimax_h3_module_boundaries.py"
 
 echo 'model-family boundary checks passed'

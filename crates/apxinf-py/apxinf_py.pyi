@@ -108,6 +108,11 @@ class ModelRunner:
     """A loaded VLA model handle exposing its bare-model inference contract."""
 
     @property
+    def execution_mode(self) -> str:
+        """Current implicit execution mode reported by the runtime."""
+        ...
+
+    @property
     def initial_latent_shape(self) -> list[int]:
         """Complete noise geometry declared by the runtime, including batch if required."""
         ...
@@ -130,6 +135,7 @@ class ModelRunner:
         assets: dict[str, str] | None = ...,
         model_variant: str | None = ...,
         weight_layout_budget_bytes: int | None = ...,
+        execution: str | None = ...,
     ) -> "ModelRunner":
         """Load a checkpoint through the unified ``AutoModel`` frontend.
 
@@ -153,6 +159,9 @@ class ModelRunner:
         retired bases may change layout in place. ``0`` uses canonical layouts.
         Temporary buffers and execution
         workspaces are excluded.
+        ``execution`` selects an implicit plan policy for supported CUDA VLA
+        runtimes. Omit it for the model default; unsupported combinations raise
+        an error rather than ignoring an explicit request.
         """
         ...
 
