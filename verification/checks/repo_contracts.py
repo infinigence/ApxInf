@@ -144,11 +144,24 @@ def check_model_unsafe_and_ffi(model_root: Path) -> list[str]:
         if is_test_source(rel):
             continue
         prod = production_rust_source(path)
+        reported_ffi: set[int] = set()
         for match in re.finditer(r"::ffi\b", prod):
             line_no = prod[: match.start()].count("\n") + 1
+            reported_ffi.add(line_no)
             errors.append(
                 f"model-layer FFI bypass in {rel}:{line_no}: keep FFI behind backend crates"
             )
+        # Also catch grouped / multi-line imports such as `use backend::{ffi, Context};`.
+        for match in re.finditer(r"\buse\b[^;]*;", prod):
+            item = match.group(0)
+            for inner in re.finditer(r"(?:\buse\s+|::|\{|,)\s*ffi\b", item):
+                line_no = prod[: match.start() + inner.end() - 3].count("\n") + 1
+                if line_no in reported_ffi:
+                    continue
+                reported_ffi.add(line_no)
+                errors.append(
+                    f"model-layer FFI import in {rel}:{line_no}: keep FFI behind backend crates"
+                )
         if rel not in ALLOWED_MODEL_UNSAFE_FILES:
             for match in re.finditer(r"\bunsafe\b", prod):
                 line_no = prod[: match.start()].count("\n") + 1

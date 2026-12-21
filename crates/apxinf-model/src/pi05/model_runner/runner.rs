@@ -371,8 +371,9 @@ impl Pi05ModelRunner {
             &Tensor::zeros(noise_shape(&self.config), dtype),
         )?;
         let normal_generator = backend::create_normal_generator(&self.backend, noise.clone())?;
-        let token_ids = DeviceBuffer::alloc_zeros(spec.token_count * 4, cuda.device_id())
-            .map_err(Error::Cuda)?;
+        let token_ids =
+            DeviceBuffer::alloc_zeros_async(spec.token_count * 4, cuda.device_id(), cuda.stream())
+                .map_err(Error::Cuda)?;
         Ok(PreparedBuffers {
             patches,
             noise,
@@ -428,7 +429,13 @@ impl Pi05ModelRunner {
         let raw_images = spec
             .image_layout
             .is_some()
-            .then(|| DeviceBuffer::alloc_zeros(image_bytes(&self.config), cuda.device_id()))
+            .then(|| {
+                DeviceBuffer::alloc_zeros_async(
+                    image_bytes(&self.config),
+                    cuda.device_id(),
+                    cuda.stream(),
+                )
+            })
             .transpose()
             .map_err(Error::Cuda)?;
         let inputs = self.prepare_eager_inputs(spec, patches, noise, token_ids, raw_images)?;
@@ -488,8 +495,12 @@ impl Pi05ModelRunner {
             None => {
                 let raw_images = if raw_rgb {
                     Some(
-                        DeviceBuffer::alloc_zeros(image_bytes(&self.config), cuda.device_id())
-                            .map_err(Error::Cuda)?,
+                        DeviceBuffer::alloc_zeros_async(
+                            image_bytes(&self.config),
+                            cuda.device_id(),
+                            cuda.stream(),
+                        )
+                        .map_err(Error::Cuda)?,
                     )
                 } else {
                     None

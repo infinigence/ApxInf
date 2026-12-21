@@ -177,10 +177,14 @@ impl CudaBuffer {
         device: usize,
         stream: &crate::CudaStream,
     ) -> Result<Self, String> {
-        let buf = Self::alloc(num_bytes, device)?;
-        unsafe {
-            ffi::check_cuda(ffi::cudaMemsetAsync(buf.ptr, 0, num_bytes, stream.handle()))?;
+        if stream.device() != device {
+            return Err(format!(
+                "CUDA buffer is on device {device}, but zero stream targets device {}",
+                stream.device()
+            ));
         }
+        let buf = Self::alloc(num_bytes, device)?;
+        buf.zero_async(stream)?;
         Ok(buf)
     }
 

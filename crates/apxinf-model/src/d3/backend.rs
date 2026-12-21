@@ -24,7 +24,7 @@ pub(crate) fn zeros(
     let shape = shape.into();
     let bytes = shape.iter().product::<usize>() * dtype.size_in_bytes();
     let buffer = CudaBuffer::alloc(bytes.max(1), ctx.device_id()).map_err(Error::Cuda)?;
-    buffer.zero().map_err(Error::Cuda)?;
+    buffer.zero_async(ctx.stream()).map_err(Error::Cuda)?;
     buffer
         .as_tensor(Shape::new(shape), dtype)
         .map_err(Error::Cuda)

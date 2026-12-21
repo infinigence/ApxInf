@@ -177,7 +177,7 @@ pub(super) fn upload_u32(ctx: &Context, values: &[u32]) -> Result<DeviceBuffer> 
         .iter()
         .flat_map(|value| value.to_ne_bytes())
         .collect::<Vec<_>>();
-    let buffer = DeviceBuffer::alloc_zeros(bytes.len(), ctx.device_id()).map_err(Error::Cuda)?;
+    let buffer = DeviceBuffer::alloc(bytes.len(), ctx.device_id()).map_err(Error::Cuda)?;
     buffer
         .copy_from_host_on(&bytes, ctx.stream())
         .map_err(Error::Cuda)?;

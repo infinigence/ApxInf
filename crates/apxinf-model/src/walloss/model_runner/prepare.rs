@@ -134,7 +134,12 @@ impl WallossPreparedInference {
                 let bytes = rgb_bytes(config, &shape)
                     .ok_or_else(|| Error::Other("walloss RGB byte count overflows".into()))?;
                 WallossDeviceVision::RgbU8 {
-                    raw_images: DeviceBuffer::alloc_zeros(bytes, device).map_err(Error::Cuda)?,
+                    raw_images: DeviceBuffer::alloc_zeros_async(
+                        bytes,
+                        device,
+                        backend.context().stream(),
+                    )
+                    .map_err(Error::Cuda)?,
                     layout,
                 }
             }

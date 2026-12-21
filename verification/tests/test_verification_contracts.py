@@ -124,6 +124,55 @@ class VerificationContractsTest(unittest.TestCase):
             self.assertNotEqual(res_param.returncode, 0)
             self.assertIn("ModelRunner.load", res_param.stderr)
 
+            for mutated, expected_msg in (
+                (
+                    original.replace(
+                        "def encode(self, text: str) -> list[int]: ...",
+                        "def encode(self, text: str, /) -> list[int]: ...",
+                    ),
+                    "signature drift",
+                ),
+                (
+                    original.replace(
+                        "def encode(self, text: str) -> list[int]: ...",
+                        "def encode(self, text: str, *extra: object) -> list[int]: ...",
+                    ),
+                    "signature drift",
+                ),
+                (
+                    original.replace(
+                        "def encode(self, text: str) -> list[int]: ...",
+                        "def encode(self, text: str, **extra: object) -> list[int]: ...",
+                    ),
+                    "signature drift",
+                ),
+                (
+                    original.replace(
+                        "def encode(self, text: str) -> list[int]: ...",
+                        "def encode(self, text: int) -> list[int]: ...",
+                    ),
+                    "parameter `text` type drift",
+                ),
+                (
+                    original.replace(
+                        "def encode(self, text: str) -> list[int]: ...",
+                        "def encode(self, text: str) -> str: ...",
+                    ),
+                    "return type drift",
+                ),
+            ):
+                self.assertNotEqual(mutated, original)
+                pyi_path.write_text(mutated, encoding="utf-8")
+                res = subprocess.run(
+                    [sys.executable, str(PYI_GATE), "--pyi", str(pyi_path)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(res.returncode, 0, f"expected failure for {expected_msg}")
+                self.assertIn("HfTokenizer.encode", res.stderr)
+                self.assertIn(expected_msg, res.stderr)
+
     def test_negative_model_layer_unsafe_and_ffi_are_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -132,7 +181,18 @@ class VerificationContractsTest(unittest.TestCase):
                 "pub fn bad() {\n"
                 "    unsafe { std::ptr::null::<u8>().read(); }\n"
                 "    crate::ffi::launch();\n"
-                "}\n",
+                "}\n"
+                "#[cfg(not(test))]\n"
+                "pub unsafe fn bad_not_test() {}\n"
+                "#[cfg(any(test, feature = \"cuda\"))]\n"
+                "pub unsafe fn bad_any_cfg() {}\n"
+                "#[cfg(all(test, feature = \"cuda\"))]\n"
+                "fn ok_cfg_all_test() { unsafe {} }\n"
+                "use backend::{ffi, Context};\n"
+                "use backend::{\n"
+                "    Other,\n"
+                "    ffi,\n"
+                "};\n",
                 encoding="utf-8",
             )
             res = subprocess.run(
@@ -142,6 +202,13 @@ class VerificationContractsTest(unittest.TestCase):
                 check=False,
             )
             self.assertNotEqual(res.returncode, 0)
+            self.assertIn("alpha/model.rs:2", res.stderr)
+            self.assertIn("alpha/model.rs:3", res.stderr)
+            self.assertIn("alpha/model.rs:6", res.stderr)
+            self.assertIn("alpha/model.rs:8", res.stderr)
+            self.assertNotIn("alpha/model.rs:10", res.stderr)
+            self.assertIn("alpha/model.rs:11", res.stderr)
+            self.assertIn("alpha/model.rs:14", res.stderr)
             self.assertIn("unsafe", res.stderr)
             self.assertIn("FFI", res.stderr)
 

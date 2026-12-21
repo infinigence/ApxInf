@@ -31,7 +31,7 @@ bash verification/checks/model_family_boundaries.sh
 ## What Is Checked
 
 1. **Static & Architecture Contracts (`--only static`)**
-   - [repo_contracts.py](checks/repo_contracts.py): cross-family isolation in `crates/apxinf-model/src/`, zero new `unsafe` or `::ffi` bypasses in the model layer, zero legacy Stream-0 `copy_from_host` definitions or calls across `crates/`, and exact PyO3-to-`.pyi` stub synchronization via [pyo3_pyi_sync.py](checks/pyo3_pyi_sync.py).
+   - [repo_contracts.py](checks/repo_contracts.py): cross-family isolation in `crates/apxinf-model/src/`, zero new `unsafe` or `::ffi` / grouped `ffi` imports in the model layer (preserving `#[cfg(not(test))]` and `#[cfg(any(test, ...))]` production code), zero legacy Stream-0 `copy_from_host` definitions or calls across `crates/`, and PyO3-to-`.pyi` synchronization via [pyo3_pyi_sync.py](checks/pyo3_pyi_sync.py) (exports, parameter names/order/defaults/kinds including `/`, `*args`, `*`, `**kwargs`, and high-confidence parameter/return types; dynamic `PyObject`/`PyAny`/`PyList` and unmapped opaque types remain unchecked).
    - [cuda_new_architecture.py](checks/cuda_new_architecture.py): `apxinf-cuda-new` physical-operator layering and adapter rules.
    - [model_family_boundaries.sh](checks/model_family_boundaries.sh) and [model_boundaries/](checks/model_boundaries/): per-family module dependency rules.
 2. **Gate Self-Tests (`--only self-tests`)**

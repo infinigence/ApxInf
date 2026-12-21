@@ -282,8 +282,12 @@ impl<B: PrepareBlocks> CaptureBuilder<'_, B> {
             .and_then(|n| n.checked_mul(self.config.image_size))
             .and_then(|n| n.checked_mul(self.config.image_size))
             .ok_or_else(|| Error::Other("PI0.5 raw image size overflow".into()))?;
-        let raw_images = CudaBuffer::alloc_zeros(raw_image_bytes, self.ctx().device_id())
-            .map_err(Error::Cuda)?;
+        let raw_images = CudaBuffer::alloc_zeros_async(
+            raw_image_bytes,
+            self.ctx().device_id(),
+            self.ctx().stream(),
+        )
+        .map_err(Error::Cuda)?;
         let patch_rows = self.config.num_views * self.config.patches_per_view();
         let patch_width = 3 * self.config.patch_size * self.config.patch_size;
         let patches = backend::to_device(

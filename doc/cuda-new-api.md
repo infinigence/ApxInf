@@ -88,15 +88,37 @@ stream.device() -> usize
 ```rust
 CudaBuffer::alloc(num_bytes, device) -> Result<Self, String>
 CudaBuffer::alloc_zeros(num_bytes, device) -> Result<Self, String>
-CudaBuffer::alloc_zeros_async(...) -> Result<Self, String>
-buf.copy_from_host(src: &[u8]) / buf.copy_to_host(dst: &mut [u8])
-buf.zero()
+CudaBuffer::alloc_zeros_async(num_bytes, device, stream: &CudaStream) -> Result<Self, String>
+buf.copy_from_host_on(src: &[u8], stream: &CudaStream) -> Result<(), String>
+buf.copy_to_host(dst: &mut [u8]) / buf.copy_to_host_on(dst: &mut [u8], stream: &CudaStream)
+buf.zero() / buf.zero_async(stream: &CudaStream)
 buf.len() / buf.is_empty() / buf.device()
 buf.address() -> CudaDeviceAddress
 buf.view(byte_offset, len) -> Result<Self, String>        // zero-copy slice
 CudaBuffer::from_tensor(&Tensor) -> Result<Self, String>  // borrows the Tensor's storage
 buf.as_tensor(shape, dtype) -> Result<Tensor, String>
 ```
+
+**Stream ordering and `copy_from_host` removal (breaking change):**
+`CudaBuffer::copy_from_host` was removed because legacy default-stream (Stream 0)
+`cudaMemcpy` does not order against ApxInf's `CUDA_STREAM_NON_BLOCKING` context
+stream. Existing callers must migrate to stream-explicit APIs:
+
+- Stream-ordered buffer upload: `buf.copy_from_host_on(bytes, ctx.stream())`
+  (checks `stream.device() == buf.device()` and drains `stream` before returning
+  so pageable host slices can be dropped immediately).
+- Whole-tensor upload: `transfers::to_cuda` (one-time init),
+  `transfers::to_cuda_on(ctx, tensor)`, or
+  `transfers::copy_cpu_to_cuda_on(ctx, src, dst)`.
+- Zero initialization vs. subsequent uploads/reads: never pair default-stream
+  `alloc_zeros` or `zero()` with `copy_from_host_on(..., ctx.stream())` or
+  kernels launched on `ctx.stream()`—waiting on `ctx.stream()` does not drain
+  Stream 0, so a delayed default-stream memset can overwrite uploaded data. Use
+  `alloc` when the upload overwrites the whole buffer, or
+  `alloc_zeros_async(len, device, ctx.stream())` / `zero_async(ctx.stream())`
+  when zero initialization must be ordered before same-stream writes or reads.
+- Readback: use `copy_to_host_on(dst, ctx.stream())` for stream-ordered reads
+  (or synchronize the producing stream/device before `copy_to_host`).
 
 ### 2.3a Copy streams, events and streamed weights
 

@@ -280,8 +280,8 @@ fn verify_gdn_graphs(
         let state = &mut states[state_index];
         state_index += 1;
         let graph = &phases[layer_index];
-        zero_tensor(&state.recurrent);
-        zero_tensor(&state.conv_window);
+        zero_tensor(ctx, &state.recurrent);
+        zero_tensor(ctx, &state.conv_window);
         for step in 0..3 {
             let hidden = (0..HIDDEN)
                 .flat_map(|index| {
@@ -421,12 +421,12 @@ pub(crate) fn set_mrope_position(ctx: &CudaContext, scratch: &Scratch, position:
 
 pub(crate) fn reset_state(ctx: &CudaContext, gdn_states: &mut [GdnState], kv_caches: &mut [KvCache]) {
     for s in gdn_states.iter() {
-        zero_tensor(&s.recurrent);
-        zero_tensor(&s.conv_window);
+        zero_tensor(ctx, &s.recurrent);
+        zero_tensor(ctx, &s.conv_window);
     }
     for c in kv_caches.iter() {
-        zero_tensor(&c.keys);
-        zero_tensor(&c.values);
+        zero_tensor(ctx, &c.keys);
+        zero_tensor(ctx, &c.values);
     }
     ctx.synchronize().unwrap();
 }

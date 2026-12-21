@@ -63,9 +63,12 @@ pub(crate) fn view(tensor: &Tensor, dims: Vec<usize>, dtype: DType) -> Tensor {
         .unwrap()
 }
 
-pub(crate) fn zero_tensor(tensor: &Tensor) {
-    // Device-side memset: reset_state clears ~427 MB (48 recurrent states +
-    // conv windows + KV caches), and a host staging copy of that size costs
-    // ~120 ms per generation on Thor.
-    CudaBuffer::from_tensor(tensor).unwrap().zero().unwrap();
+pub(crate) fn zero_tensor(ctx: &CudaContext, tensor: &Tensor) {
+    // Device-side memset on the context stream: reset_state clears ~427 MB
+    // (48 recurrent states + conv windows + KV caches), and a host staging copy
+    // of that size costs ~120 ms per generation on Thor.
+    CudaBuffer::from_tensor(tensor)
+        .unwrap()
+        .zero_async(ctx.stream())
+        .unwrap();
 }
