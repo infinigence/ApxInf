@@ -1,5 +1,8 @@
 //! Model-neutral interfaces for vision-language-action and world-action (VLA/WAM) runtimes.
 
+pub mod prepare_state;
+pub use prepare_state::{PrepareEffect, PrepareEvent, PrepareState, PrepareStateMachine};
+
 use std::collections::BTreeMap;
 
 use apxinf_core::{Error, Result, RngKey, Tensor};
