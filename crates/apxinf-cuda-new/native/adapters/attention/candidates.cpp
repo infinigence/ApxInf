@@ -139,7 +139,8 @@ int stable_split_count(const Spec& spec) {
   const uint64_t execution_slots =
       static_cast<uint64_t>(sm_count) * 2;
   if (key_tiles == 0 || execution_slots == 0 ||
-      base_jobs * 5 >= execution_slots * 4) {
+      static_cast<__int128>(base_jobs) * 5 >=
+          static_cast<__int128>(execution_slots) * 4) {
     return 1;
   }
   const uint64_t limit = std::min<uint64_t>(
@@ -150,8 +151,9 @@ int stable_split_count(const Spec& spec) {
            (key_tiles + splits - 2) / (splits - 1);
   };
   const auto utilization = [base_jobs, execution_slots](uint64_t splits) {
-    const double waves = static_cast<double>(base_jobs * splits) /
-                         static_cast<double>(execution_slots);
+    const double waves = static_cast<double>(
+        static_cast<__int128>(base_jobs) * static_cast<__int128>(splits)) /
+        static_cast<double>(execution_slots);
     return waves / std::ceil(waves);
   };
   double peak = 0.0;
@@ -205,9 +207,14 @@ bool supports_fa2_packed_qkv(const Spec& spec) {
   return spec.semantic == APXINF_ATTENTION_SEMANTIC_DENSE &&
          spec.qkv_layout == APXINF_ATTENTION_QKV_LAYOUT_PACKED_TOKEN &&
          spec.dtype == APXINF_DTYPE_F16 &&
-         spec.output_dtype == APXINF_DTYPE_F16 && spec.query_tokens == 256 &&
-         spec.query_heads == 16 && spec.kv_heads == 16 &&
-         spec.head_dim == 72 &&
+         spec.output_dtype == APXINF_DTYPE_F16 &&
+         spec.mask == APXINF_ATTENTION_MASK_NONE &&
+         spec.batch >= 1 &&
+         spec.query_tokens > 0 && spec.query_tokens <= 4096 &&
+         spec.query_heads > 0 && spec.query_heads == spec.kv_heads &&
+         spec.head_dim >= 8 && spec.head_dim <= 256 &&
+         spec.query_heads <= 8192 / spec.head_dim &&
+         fa2_head_dim_supported(spec) &&
          spec.numerics == APXINF_ATTENTION_NUMERICS_FLEXIBLE;
 }
 
@@ -362,7 +369,7 @@ const ImplementationRegistry& registry(uint32_t semantic) {
 #endif
 #if defined(APXINF_ATTENTION_FA2)
       {kProviderFa2, 4, 1, "flash-attention-2-packed-qkv",
-       apxinf::gemm::kDeviceFeatureCutlassSm100, true, true, true,
+       apxinf::gemm::kDeviceFeatureFa2, true, true, true,
        supports_fa2_packed_qkv, fa2_alignment, fa2_resource_requirements,
        one_configuration, prepare_fa2, launch_fa2, destroy_fa2},
 #if defined(APXINF_ATTENTION_FA2_E4M3)
@@ -508,6 +515,20 @@ std::unique_ptr<Execution> prepare(
     const Implementation& implementation, int configuration, const Spec& spec,
     const apxinf_attention_policy_t& policy,
     const apxinf_attention_bindings_t& bindings, int device) {
+  int previous_device = 0;
+  const cudaError_t queried = cudaGetDevice(&previous_device);
+  const bool restore_device = queried == cudaSuccess && previous_device != device;
+  struct DeviceRestore {
+    bool restore;
+    int previous;
+    ~DeviceRestore() {
+      if (restore) cudaSetDevice(previous);
+    }
+  } restore{restore_device, previous_device};
+  if (queried != cudaSuccess) {
+    check_cuda(queried);
+  }
+  check_cuda(cudaSetDevice(device));
   std::string reason;
   if (!supports_device(implementation, device, &reason)) {
     throw Failure(APXINF_STATUS_UNSUPPORTED, reason);

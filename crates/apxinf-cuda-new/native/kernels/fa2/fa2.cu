@@ -188,6 +188,8 @@ int fa2_packed_qkv(const void* q, const void* k, const void* v, void* output,
   params.v_batch_stride = packed_batch_stride;
   if (head_dim <= 96) {
     FLASH_NAMESPACE::run_mha_fwd_<Element, 96, false>(params, stream);
+  } else if (head_dim <= 128) {
+    FLASH_NAMESPACE::run_mha_fwd_<Element, 128, false>(params, stream);
   } else {
     FLASH_NAMESPACE::run_mha_fwd_<Element, 256, false>(params, stream);
   }

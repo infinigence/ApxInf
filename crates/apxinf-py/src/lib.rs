@@ -895,35 +895,42 @@ impl AsrRunner {
     /// Capture fixed-shape CUDA graphs for `AsrSpec(audio_samples, prompt_tokens, max_new_tokens)`.
     ///
     /// * `audio_samples` — exact waveform sample count that every `transcribe`
-    ///   call must supply while this prepared plan is active.
+    ///   call must supply while this prepared plan is active (`1..=480000` for
+    ///   Qwen3-ASR and Whisper). Whisper zero-pads each prepared replay into
+    ///   its canonical 480000-sample window; Qwen3-ASR pads non-empty input
+    ///   only up to `max(audio_samples, 8000)` and derives valid frames and
+    ///   prompt length from `audio_samples`.
     /// * `prompt_tokens` — exact prompt length for that audio length. For
     ///   Qwen3-ASR the prompt is built internally from the audio length, so
-    ///   this must match the runtime's computed prompt length.
+    ///   this must match the runtime's computed prompt length. Whisper builds a
+    ///   fixed 4-token prefix (`[SOT, language, task, notimestamps]`), so pass
+    ///   `4`.
     /// * `max_new_tokens` — upper bound on generated tokens; generation may
-    ///   stop earlier on EOS.
+    ///   stop earlier on EOS or the decoder position limit. When omitted
+    ///   (`None`), the family's default budget is used (`444` for Whisper,
+    ///   `512` for Qwen3-ASR). Passing an explicit value above the family limit
+    ///   (for example `512` or `445` for Whisper) is rejected.
     ///
     /// The prepared plan replaces any previously prepared plan. A prepared
-    /// `transcribe` with a different waveform length (or a `max_new_tokens`
-    /// above this bound) is rejected; call `prepare` again or
-    /// `clear_prepared()` to change the audio length.
-    #[pyo3(signature = (audio_samples, prompt_tokens, max_new_tokens=512))]
+    /// `transcribe` with a different waveform length (or an explicit
+    /// `max_new_tokens` above this bound) is rejected; call `prepare` again or
+    /// `clear_prepared()` to change the audio length. A plan is reused
+    /// sequentially on one thread.
+    #[pyo3(signature = (audio_samples, prompt_tokens, max_new_tokens=None))]
     fn prepare(
         &self,
         audio_samples: usize,
         prompt_tokens: usize,
-        max_new_tokens: usize,
+        max_new_tokens: Option<usize>,
     ) -> PyResult<()> {
+        let asr = self.model.asr().map_err(runtime_err)?;
+        let resolved_max = max_new_tokens.unwrap_or_else(|| asr.contract().default_max_new_tokens);
         let spec = AsrSpec {
             audio_samples,
             prompt_tokens,
-            max_new_tokens,
+            max_new_tokens: resolved_max,
         };
-        let prepared = self
-            .model
-            .asr()
-            .map_err(runtime_err)?
-            .prepare(&spec)
-            .map_err(runtime_err)?;
+        let prepared = asr.prepare(&spec).map_err(runtime_err)?;
         self.prepared.replace(Some(prepared));
         Ok(())
     }
@@ -944,52 +951,77 @@ impl AsrRunner {
     /// Run one transcription request.
     ///
     /// * `waveform` — 1-D float32 numpy array, mono, already at the
-    ///   contract's sample rate (16 kHz). Direct (non-prepared) calls accept
-    ///   non-empty inputs up to the contract window (shorter inputs are padded;
-    ///   longer or empty inputs are rejected). With an active `prepare`, the
-    ///   sample count must equal the prepared `audio_samples` exactly; a
-    ///   different length requires re-preparing or `clear_prepared()`.
-    /// * `language` — explicit language code (e.g. `"Chinese"`); required by
-    ///   families without detection.
-    /// * `task` — `"transcribe"` (default).
-    /// * `max_new_tokens` — upper bound on generated tokens (default 512, the
-    ///   converted checkpoint's generation_config bound; clamped to the KV
-    ///   decode room). Generation may stop earlier on EOS or the decoder
-    ///   position limit; with an active `prepare`, values above the prepared
-    ///   bound are rejected.
+    ///   contract's sample rate (16 kHz), with finite samples. Direct
+    ///   (non-prepared) calls accept non-empty inputs up to the contract window
+    ///   (shorter inputs are padded; longer, empty, or non-finite inputs are
+    ///   rejected). With an active `prepare`, the sample count must equal the
+    ///   prepared `audio_samples` exactly; a different length requires
+    ///   re-preparing or `clear_prepared()`.
+    /// * `language` — explicit language code; required by families without
+    ///   detection. Family-specific spellings are listed by `languages` (for
+    ///   example bare codes such as `"zh"`/`"en"` for Whisper, or `"Chinese"`
+    ///   for Qwen3-ASR).
+    /// * `task` — `"transcribe"` (default). Both Whisper large-v3-turbo and
+    ///   Qwen3-ASR support `"transcribe"` only; `"translate"` is rejected.
+    /// * `max_new_tokens` — upper bound on generated tokens. When omitted
+    ///   (`None`), direct calls use the family default (`444` for Whisper,
+    ///   `512` for Qwen3-ASR) and prepared calls use
+    ///   `min(default_max_new_tokens, prepared.max_new_tokens)`. Explicit
+    ///   values are passed through unchanged (so values above a prepared bound
+    ///   are rejected). Generation may stop earlier on EOS or the decoder
+    ///   position limit; Whisper has 448 decoder positions (at most 444
+    ///   generated tokens after its 4-token prefix) and reports
+    ///   `position_cap` when that limit binds.
     ///
     /// There is no `prompt_token_ids` parameter: the binding passes an empty
-    /// slice and families such as Qwen3-ASR build their prompt internally.
+    /// slice and families such as Qwen3-ASR and Whisper build their prompt
+    /// internally.
     ///
     /// Returns a dict with:
     /// * `token_ids` — list[int] of generated ids (prefix excluded, EOS
     ///   included when produced).
     /// * `stopped_reason` — `"eos"`, `"max_tokens"`, or `"position_cap"`.
     /// * `valid_tokens` — number of generated tokens.
-    #[pyo3(signature = (waveform, language, task="transcribe", max_new_tokens=512))]
+    #[pyo3(signature = (waveform, language, task="transcribe", max_new_tokens=None))]
     fn transcribe(
         &self,
         py: Python<'_>,
         waveform: PyReadonlyArray1<'_, f32>,
         language: &str,
         task: &str,
-        max_new_tokens: usize,
+        max_new_tokens: Option<usize>,
     ) -> PyResult<PyObject> {
         let wave = waveform.as_slice().map_err(|_| {
             PyValueError::new_err(
                 "apxinf_py.AsrRunner.transcribe: waveform must be a 1-D float32 contiguous array",
             )
         })?;
-        let request = AsrRequest {
-            waveform: wave,
-            language: Some(language),
-            task: Some(task),
-            prompt_token_ids: &[],
-            max_new_tokens,
-        };
+        let default_budget = self
+            .model
+            .asr()
+            .map_err(runtime_err)?
+            .contract()
+            .default_max_new_tokens;
         let output = if let Some(prepared) = self.prepared.borrow().as_ref() {
+            let resolved_max =
+                max_new_tokens.unwrap_or_else(|| default_budget.min(prepared.spec().max_new_tokens));
+            let request = AsrRequest {
+                waveform: wave,
+                language: Some(language),
+                task: Some(task),
+                prompt_token_ids: &[],
+                max_new_tokens: resolved_max,
+            };
             prepared.run(&request)
         } else {
+            let resolved_max = max_new_tokens.unwrap_or(default_budget);
+            let request = AsrRequest {
+                waveform: wave,
+                language: Some(language),
+                task: Some(task),
+                prompt_token_ids: &[],
+                max_new_tokens: resolved_max,
+            };
             let asr = self.model.asr().map_err(runtime_err)?;
             asr.transcribe(&request)
         }
@@ -1004,6 +1036,30 @@ impl AsrRunner {
         result.set_item("stopped_reason", reason)?;
         result.set_item("valid_tokens", output.valid_tokens)?;
         Ok(result.into())
+    }
+
+    /// Canonical model family identifier (e.g. `"whisper"`, `"qwen3_asr"`).
+    #[getter]
+    fn model_type(&self) -> PyResult<String> {
+        Ok(self.model.asr().map_err(runtime_err)?.contract().model_type)
+    }
+
+    /// Decoder vocabulary size.
+    #[getter]
+    fn vocab_size(&self) -> PyResult<usize> {
+        Ok(self.model.asr().map_err(runtime_err)?.contract().vocab_size)
+    }
+
+    /// Family default `max_new_tokens` budget when omitted (`444` for Whisper,
+    /// `512` for Qwen3-ASR).
+    #[getter]
+    fn default_max_new_tokens(&self) -> PyResult<usize> {
+        Ok(self
+            .model
+            .asr()
+            .map_err(runtime_err)?
+            .contract()
+            .default_max_new_tokens)
     }
 
     /// Sample rate the runtime's canonical waveform input uses (16 kHz).

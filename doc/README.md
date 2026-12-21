@@ -25,6 +25,7 @@ model-specific examples and historical evidence link back to it.
 | Converting, running or measuring GPT-SoVITS V5 speech synthesis | [GPT-SoVITS V5](gpt-sovits-v5.md) — checkpoint conversion, `TtsTrait` wiring, precision gate and audio-quality acceptance |
 | Converting, preparing or running Qwen3-ASR CUDA speech recognition | [Qwen3-ASR](qwen3-asr.md) — checkpoint conversion, `AsrTrait`/`PreparedAsr` wiring, short-audio contract and parity gates |
 | Running the Qwen3-TTS BF16 preview | [Qwen3-TTS](qwen3-tts.md) — checkpoint layout, reference inputs and Rust examples |
+| Running Whisper large-v3-turbo CUDA speech recognition | [Whisper](whisper.md) — F16 checkpoint layout, `AsrTrait`/`PreparedAsr` wiring, tokenizer requirement, audio/language contract and parity gates |
 | Profiling a Metal model with Instruments | [MLX Backend](mlx-backend.md#profiling-with-instruments) — the `mlx-signpost` feature, recording and cost |
 
 PI0.5 currently separates `model/`, `model_runner/` and `weights/`. Its

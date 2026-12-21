@@ -5,6 +5,17 @@ use apxinf_core::{DType, Device, Error, Result, Shape, Storage, Tensor};
 use crate::CudaBuffer;
 use crate::ffi;
 
+fn logical_bytes(tensor: &Tensor) -> Result<usize> {
+    tensor
+        .shape()
+        .dims()
+        .iter()
+        .try_fold(tensor.dtype().size_in_bytes(), |bytes, &dim| {
+            bytes.checked_mul(dim)
+        })
+        .ok_or(Error::Contract("CUDA tensor logical byte extent overflow"))
+}
+
 /// Transfer a CPU tensor to a CUDA device.
 pub fn to_cuda(tensor: &Tensor, device_id: usize) -> Result<Tensor> {
     if tensor.device() != Device::Cpu {
@@ -14,8 +25,15 @@ pub fn to_cuda(tensor: &Tensor, device_id: usize) -> Result<Tensor> {
         .storage()
         .as_cpu()
         .ok_or_else(|| Error::Other("expected CPU storage".into()))?;
-    let buffer = CudaBuffer::alloc(bytes.len(), device_id).map_err(Error::Cuda)?;
-    copy_host_to_device(device_id, bytes, buffer.ptr() as usize).map_err(Error::Cuda)?;
+    let logical = logical_bytes(tensor)?;
+    if bytes.len() < logical {
+        return Err(Error::Contract(
+            "CPU tensor storage is smaller than its logical extent",
+        ));
+    }
+    let buffer = CudaBuffer::alloc(logical, device_id).map_err(Error::Cuda)?;
+    copy_host_to_device(device_id, &bytes[..logical], buffer.ptr() as usize)
+        .map_err(Error::Cuda)?;
     Ok(buffer.into_tensor(tensor.shape().clone(), tensor.dtype()))
 }
 
@@ -31,9 +49,15 @@ pub fn to_cuda_on(ctx: &crate::CudaContext, tensor: &Tensor) -> Result<Tensor> {
         .storage()
         .as_cpu()
         .ok_or_else(|| Error::Other("expected CPU storage".into()))?;
-    let buffer = CudaBuffer::alloc(bytes.len(), ctx.device_id()).map_err(Error::Cuda)?;
+    let logical = logical_bytes(tensor)?;
+    if bytes.len() < logical {
+        return Err(Error::Contract(
+            "CPU tensor storage is smaller than its logical extent",
+        ));
+    }
+    let buffer = CudaBuffer::alloc(logical, ctx.device_id()).map_err(Error::Cuda)?;
     buffer
-        .copy_from_host_on(bytes, ctx.stream())
+        .copy_from_host_on(&bytes[..logical], ctx.stream())
         .map_err(Error::Cuda)?;
     Ok(buffer.into_tensor(tensor.shape().clone(), tensor.dtype()))
 }
@@ -106,12 +130,23 @@ fn fixed_copy_parts<'a>(
         .storage()
         .as_cpu()
         .ok_or_else(|| Error::Other("expected CPU storage".into()))?;
-    let destination_ptr = destination
+    let logical = logical_bytes(source)?;
+    if bytes.len() < logical {
+        return Err(Error::Contract(
+            "CPU tensor storage is smaller than its logical extent",
+        ));
+    }
+    let destination_storage = destination
         .storage()
         .as_gpu()
-        .ok_or_else(|| Error::Other("expected CUDA storage".into()))?
-        .ptr();
-    Ok((device_id, bytes, destination_ptr))
+        .ok_or_else(|| Error::Other("expected CUDA storage".into()))?;
+    if logical_bytes(destination)? != logical || destination_storage.len() < logical {
+        return Err(Error::Contract(
+            "CUDA destination storage is smaller than the logical copy extent",
+        ));
+    }
+    let destination_ptr = destination_storage.ptr();
+    Ok((device_id, &bytes[..logical], destination_ptr))
 }
 
 /// Copy a shape-identical CUDA tensor into stable-address CUDA storage on the
@@ -168,15 +203,21 @@ pub fn copy_cuda_to_cuda(
 
 /// Transfer a CUDA tensor back to CPU.
 pub fn to_cpu(tensor: &Tensor) -> Result<Tensor> {
+    let bytes = logical_bytes(tensor)?;
     let handle = match tensor.storage() {
         Storage::Gpu { handle, .. } => handle,
         _ => return Err(Error::Other("tensor is not on GPU".into())),
     };
+    if handle.len() < bytes {
+        return Err(Error::Contract(
+            "CUDA tensor storage is smaller than its logical extent",
+        ));
+    }
     let device_id = match tensor.device() {
         Device::Cuda(device_id) => device_id,
         device => return Err(Error::UnsupportedDevice(device)),
     };
-    let bytes = copy_device_to_host(device_id, handle.ptr(), handle.len()).map_err(Error::Cuda)?;
+    let bytes = copy_device_to_host(device_id, handle.ptr(), bytes).map_err(Error::Cuda)?;
     Tensor::from_raw(tensor.shape().clone(), tensor.dtype(), Device::Cpu, bytes)
 }
 
@@ -358,23 +399,24 @@ pub(crate) fn copy_tensor_2d_to_buffer(
     if crate::workspace::is_measurement() {
         return Ok(());
     }
-    unsafe {
-        ffi::check_cuda(ffi::cudaMemcpy2DAsync(
-            destination
-                .ptr()
-                .cast::<u8>()
-                .add(destination_offset)
-                .cast(),
-            destination_pitch,
-            source.ptr() as *const std::ffi::c_void,
-            source_pitch,
-            width,
-            rows,
-            ffi::cudaMemcpyKind::cudaMemcpyDeviceToDevice,
-            ctx.stream().handle(),
-        ))
+    ctx.stream()
+        .with_current_device(|| unsafe {
+            ffi::check_cuda(ffi::cudaMemcpy2DAsync(
+                destination
+                    .ptr()
+                    .cast::<u8>()
+                    .add(destination_offset)
+                    .cast(),
+                destination_pitch,
+                source.ptr() as *const std::ffi::c_void,
+                source_pitch,
+                width,
+                rows,
+                ffi::cudaMemcpyKind::cudaMemcpyDeviceToDevice,
+                ctx.stream().handle(),
+            ))
+        })
         .map_err(Error::Cuda)
-    }
 }
 
 pub(crate) fn copy_host_to_device(
@@ -388,13 +430,18 @@ pub(crate) fn copy_host_to_device(
         return Ok(());
     }
     unsafe {
-        ffi::check_cuda(ffi::cudaSetDevice(device))?;
-        ffi::check_cuda(ffi::cudaMemcpy(
+        let mut previous = 0i32;
+        ffi::check_cuda(ffi::cudaGetDevice(&mut previous))?;
+        let switched = previous != device;
+        if switched { ffi::check_cuda(ffi::cudaSetDevice(device))?; }
+        let result = ffi::check_cuda(ffi::cudaMemcpy(
             destination as *mut std::ffi::c_void,
             source.as_ptr().cast(),
             source.len(),
             ffi::cudaMemcpyKind::cudaMemcpyHostToDevice,
-        ))
+        ));
+        if switched { let _ = ffi::cudaSetDevice(previous); }
+        result
     }
 }
 
@@ -410,14 +457,112 @@ pub(crate) fn copy_device_to_host(
         return Err("readback during activation measurement".into());
     }
     unsafe {
-        ffi::check_cuda(ffi::cudaSetDevice(device))?;
-        ffi::check_cuda(ffi::cudaDeviceSynchronize())?;
-        ffi::check_cuda(ffi::cudaMemcpy(
-            destination.as_mut_ptr().cast(),
-            source as *const std::ffi::c_void,
-            len,
-            ffi::cudaMemcpyKind::cudaMemcpyDeviceToHost,
-        ))?;
+        let mut previous = 0i32;
+        ffi::check_cuda(ffi::cudaGetDevice(&mut previous))?;
+        let switched = previous != device;
+        if switched { ffi::check_cuda(ffi::cudaSetDevice(device))?; }
+        let result = (|| -> std::result::Result<(), String> {
+            ffi::check_cuda(ffi::cudaDeviceSynchronize())?;
+            ffi::check_cuda(ffi::cudaMemcpy(
+                destination.as_mut_ptr().cast(),
+                source as *const std::ffi::c_void,
+                len,
+                ffi::cudaMemcpyKind::cudaMemcpyDeviceToHost,
+            ))
+        })();
+        if switched { let _ = ffi::cudaSetDevice(previous); }
+        result?;
     }
     Ok(destination)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cpu_tensor_with_bytes(shape: Shape, dtype: DType, bytes: Vec<u8>) -> Tensor {
+        Tensor::from_raw_parts(shape, dtype, Device::Cpu, Storage::cpu_from_bytes(bytes))
+    }
+
+    #[test]
+    fn upload_and_copy_reject_undersized_cpu_storage_and_overflow() {
+        let _guard = crate::CUDA_TEST_LOCK.lock().unwrap();
+        let ctx = crate::CudaContext::new(0).unwrap();
+        let short = cpu_tensor_with_bytes(Shape::new(vec![4]), DType::F32, vec![0u8; 8]);
+        let dst = ctx
+            .allocate_output(Shape::new(vec![4]), DType::F32)
+            .unwrap();
+
+        for (name, res) in [
+            ("to_cuda", to_cuda(&short, ctx.device_id()).map(|_| ())),
+            ("to_cuda_on", to_cuda_on(&ctx, &short).map(|_| ())),
+            ("copy_cpu_to_cuda", copy_cpu_to_cuda(&short, &dst)),
+            ("copy_cpu_to_cuda_on", copy_cpu_to_cuda_on(&ctx, &short, &dst)),
+        ] {
+            let err = res.expect_err(&format!("{name} must reject undersized CPU storage"));
+            assert!(
+                matches!(err, Error::Contract(msg) if msg.contains("smaller than its logical extent")),
+                "{name}: unexpected error {err:?}"
+            );
+        }
+
+        let overflow = cpu_tensor_with_bytes(Shape::new(vec![usize::MAX, 2]), DType::F32, vec![]);
+        for (name, res) in [
+            ("to_cuda", to_cuda(&overflow, ctx.device_id())),
+            ("to_cuda_on", to_cuda_on(&ctx, &overflow)),
+        ] {
+            let err = res.expect_err(&format!("{name} must reject byte extent overflow"));
+            assert!(
+                matches!(err, Error::Contract(msg) if msg.contains("overflow")),
+                "{name}: unexpected error {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn upload_trims_padded_cpu_storage_and_to_cpu_checks_gpu_extent() {
+        let _guard = crate::CUDA_TEST_LOCK.lock().unwrap();
+        let ctx = crate::CudaContext::new(0).unwrap();
+        let payload: Vec<u8> = (0u8..16).collect();
+        let mut padded = payload.clone();
+        padded.extend_from_slice(&[0xaa; 12]);
+        let src = cpu_tensor_with_bytes(Shape::new(vec![4]), DType::F32, padded);
+
+        let gpu_sync = to_cuda(&src, ctx.device_id()).unwrap();
+        assert_eq!(CudaBuffer::from_tensor(&gpu_sync).unwrap().len(), 16);
+        assert_eq!(to_cpu(&gpu_sync).unwrap().storage().as_cpu().unwrap(), &payload);
+
+        let gpu_stream = to_cuda_on(&ctx, &src).unwrap();
+        assert_eq!(CudaBuffer::from_tensor(&gpu_stream).unwrap().len(), 16);
+        assert_eq!(
+            to_cpu(&gpu_stream).unwrap().storage().as_cpu().unwrap(),
+            &payload
+        );
+
+        let dst = ctx
+            .allocate_output(Shape::new(vec![4]), DType::F32)
+            .unwrap();
+        copy_cpu_to_cuda_on(&ctx, &src, &dst).unwrap();
+        assert_eq!(to_cpu(&dst).unwrap().storage().as_cpu().unwrap(), &payload);
+
+        // Wrap an 8-byte CUDA allocation as a logical 16-byte tensor.
+        let small_buf = CudaBuffer::alloc(8, ctx.device_id()).unwrap();
+        let short_gpu = Tensor::from_raw_parts(
+            Shape::new(vec![4]),
+            DType::F32,
+            Device::Cuda(ctx.device_id()),
+            small_buf.into_tensor(Shape::new(vec![2]), DType::F32).storage().clone(),
+        );
+        let err = copy_cpu_to_cuda_on(&ctx, &src, &short_gpu)
+            .expect_err("copy_cpu_to_cuda_on must reject undersized CUDA destination");
+        assert!(
+            matches!(err, Error::Contract(msg) if msg.contains("smaller than the logical copy extent")),
+            "unexpected error {err:?}"
+        );
+        let err = to_cpu(&short_gpu).expect_err("to_cpu must reject undersized CUDA storage");
+        assert!(
+            matches!(err, Error::Contract(msg) if msg.contains("smaller than its logical extent")),
+            "unexpected error {err:?}"
+        );
+    }
 }

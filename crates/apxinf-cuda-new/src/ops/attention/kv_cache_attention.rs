@@ -177,12 +177,7 @@ impl KvCacheDecodeMeta {
         transfers::copy_cuda_to_cuda(ctx, &words, &output)
     }
 
-    /// Publish the runtime length and query position for a later graph replay.
-    ///
-    /// The caller must ensure that all earlier CUDA work reading this metadata
-    /// has completed before updating it. In particular, synchronize or wait on
-    /// the previous replay before reusing one metadata allocation.
-    pub fn update(&self, valid_key_tokens: usize, query_start: usize) -> Result<()> {
+    fn validated_pair(&self, valid_key_tokens: usize, query_start: usize) -> Result<(u32, u32)> {
         if valid_key_tokens == 0 || query_start >= valid_key_tokens {
             return Err(invalid(
                 "decode metadata requires 0 <= query_start < valid_key_tokens",
@@ -198,20 +193,56 @@ impl KvCacheDecodeMeta {
             .map_err(|_| invalid("valid_key_tokens exceeds decode metadata limits"))?;
         let query_start = u32::try_from(query_start)
             .map_err(|_| invalid("query_start exceeds decode metadata limits"))?;
+        Ok((valid_key_tokens, query_start))
+    }
+
+    fn write_pair(&self, pair: (u32, u32)) -> Result<()> {
         let DecodeMetaStorage::Mapped(storage) = &self.storage else {
             return Err(invalid(
                 "device-resident metadata requires stream-ordered publication",
             ));
         };
-        let pair = (valid_key_tokens, query_start);
-        if self.published.get() == Some(pair) {
-            return Ok(());
-        }
         storage
-            .write_u32s(&[valid_key_tokens, query_start])
+            .write_u32s(&[pair.0, pair.1])
             .map_err(apxinf_core::Error::Cuda)?;
         self.published.set(Some(pair));
         Ok(())
+    }
+
+    /// Publish the runtime length and query position for a later graph replay.
+    ///
+    /// The caller must ensure that all earlier CUDA work reading this metadata
+    /// has completed before updating it. In particular, synchronize or wait on
+    /// the previous replay before reusing one metadata allocation.
+    pub fn update(&self, valid_key_tokens: usize, query_start: usize) -> Result<()> {
+        let pair = self.validated_pair(valid_key_tokens, query_start)?;
+        if self.published.get() == Some(pair) {
+            return Ok(());
+        }
+        self.write_pair(pair)
+    }
+
+    /// Publish the runtime length and query position unconditionally.
+    ///
+    /// Unlike [`Self::update`], this rewrites the mapped words even when the
+    /// last host-published pair is unchanged. A device-side advance kernel can
+    /// overwrite the mapped words directly and bypass the host memoization, so
+    /// a host re-seed after such a kernel must use this method. The caller must
+    /// ensure earlier CUDA work reading the metadata has completed, as for
+    /// [`Self::update`].
+    pub fn force_update(&self, valid_key_tokens: usize, query_start: usize) -> Result<()> {
+        let pair = self.validated_pair(valid_key_tokens, query_start)?;
+        self.write_pair(pair)
+    }
+
+    /// Refresh the metadata ahead of a captured replay.
+    ///
+    /// The mapped words are read by the kernel in place, so this writes them
+    /// unconditionally through [`Self::force_update`]: a device-side advance
+    /// kernel may have changed them since the last host publication, and the
+    /// caller has synchronized the previous replay before staging the next one.
+    pub fn write_staging_graph(&self, valid_key_tokens: usize, query_start: usize) -> Result<()> {
+        self.force_update(valid_key_tokens, query_start)
     }
 }
 
@@ -234,6 +265,10 @@ pub struct KvCacheAttentionArgs<'a> {
     pub decode_meta: Option<KvCacheDecodeMeta>,
     pub valid_key_tokens: usize,
     pub query_start: usize,
+    /// Graph replay reads the dynamic words from the mapped metadata; the
+    /// native path reads them from the same place, so this only documents the
+    /// caller's intent and never branches normalize.
+    pub graph_meta: bool,
     pub mask: AttentionMask,
     pub scale: f32,
     pub numerics: AttentionNumerics,
@@ -259,6 +294,7 @@ impl<'a> KvCacheAttentionArgs<'a> {
             decode_meta: None,
             valid_key_tokens,
             query_start: valid_key_tokens.saturating_sub(query_tokens),
+            graph_meta: false,
             mask: AttentionMask::Causal,
             scale: 1.0 / (head_dim as f32).sqrt(),
             numerics: AttentionNumerics::Flexible,
@@ -412,7 +448,9 @@ pub(crate) fn normalize(ctx: &CudaContext, args: KvCacheAttentionArgs<'_>) -> Re
         }
         match &meta.storage {
             DecodeMetaStorage::Mapped(storage) => {
-                meta.update(args.valid_key_tokens, args.query_start)?;
+                if !crate::graph::device_meta() {
+                    meta.update(args.valid_key_tokens, args.query_start)?;
+                }
                 resources.push(storage.clone());
             }
             DecodeMetaStorage::Device(storage) => resources.push(Rc::new(storage.clone())),
@@ -646,4 +684,42 @@ pub fn decode_attention_dynamic(
         })
         .map_err(apxinf_core::Error::Cuda)?;
     status::check(launch_status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DecodeMetaStorage, KvCacheDecodeMeta};
+    use crate::CudaContext;
+
+    #[test]
+    fn force_update_rewrites_device_mutated_decode_meta() {
+        let _guard = crate::CUDA_TEST_LOCK.lock().unwrap();
+        let ctx = CudaContext::new(0).unwrap();
+        let meta = KvCacheDecodeMeta::new(ctx.device_id(), 16).unwrap();
+        let DecodeMetaStorage::Mapped(storage) = &meta.storage else {
+            panic!("expected mapped metadata");
+        };
+        meta.update(5, 4).unwrap();
+        assert_eq!(storage.read_u32(0).unwrap(), 5);
+        assert_eq!(storage.read_u32(1).unwrap(), 4);
+
+        // A device-side advance kernel writes the mapped words directly,
+        // bypassing the host publication memoization.
+        storage.write_u32s(&[7, 6]).unwrap();
+        meta.update(5, 4).unwrap();
+        assert_eq!(storage.read_u32(0).unwrap(), 7);
+
+        meta.force_update(5, 4).unwrap();
+        assert_eq!(storage.read_u32(0).unwrap(), 5);
+        assert_eq!(storage.read_u32(1).unwrap(), 4);
+
+        storage.write_u32s(&[9, 8]).unwrap();
+        meta.write_staging_graph(5, 4).unwrap();
+        assert_eq!(storage.read_u32(0).unwrap(), 5);
+        assert_eq!(storage.read_u32(1).unwrap(), 4);
+
+        assert!(meta.force_update(4, 4).is_err());
+        assert_eq!(storage.read_u32(0).unwrap(), 5);
+        assert_eq!(storage.read_u32(1).unwrap(), 4);
+    }
 }

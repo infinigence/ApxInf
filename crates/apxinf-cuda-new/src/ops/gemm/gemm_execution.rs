@@ -11,21 +11,27 @@ use super::contracts::{Normalized, invalid};
 use crate::ffi::abi::{gemm as abi, status};
 use crate::{CudaBuffer, CudaContext};
 
+/// Everything that decides *what* native execution gets prepared: the
+/// shape, the dtypes, the numerics policy, and the addresses of the operands
+/// that are **not** pooled (weights, scales, bias). Two keys with equal
+/// `Shape` are interchangeable as far as the prepared plan goes.
+///
+/// This split exists so that relaxed-session eviction cannot silently become
+/// unsound (review §8 R9): `same_execution_shape` is exactly `shape == shape`,
+/// so any field added to the key must be classified as shape or pooled —
+/// there is no way to forget it in a hand-written comparison.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct ExecutionKey {
+pub(super) struct Shape {
     spec: abi::Spec,
     device: usize,
-    a: usize,
     b: usize,
     b_version: u64,
     b_is_immutable: u32,
     bias: usize,
-    residual: usize,
     a_scales: usize,
     b_scales: usize,
     a_block_scales: usize,
     b_block_scales: usize,
-    output: usize,
     stream: usize,
     alpha: u32,
     output_scale: u32,
@@ -37,6 +43,22 @@ struct ExecutionKey {
     cache_dir: Option<String>,
 }
 
+/// Operand addresses that come out of a pooled arena. During a relaxed
+/// session these never recur across traversals, which is why an entry that
+/// matches on `Shape` alone can be dropped.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct Pooled {
+    a: usize,
+    residual: usize,
+    output: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct ExecutionKey {
+    shape: Shape,
+    pooled: Pooled,
+}
+
 impl ExecutionKey {
     fn new(
         ctx: &CudaContext,
@@ -45,29 +67,41 @@ impl ExecutionKey {
         policy: &super::contracts::GemmPolicy,
     ) -> Self {
         Self {
-            spec,
-            device: ctx.device_id(),
-            a: bindings.a as usize,
-            b: bindings.b as usize,
-            b_version: bindings.b_version,
-            b_is_immutable: bindings.b_is_immutable,
-            bias: bindings.bias as usize,
-            residual: bindings.residual as usize,
-            a_scales: bindings.a_scales as usize,
-            b_scales: bindings.b_scales as usize,
-            a_block_scales: bindings.a_block_scales as usize,
-            b_block_scales: bindings.b_block_scales as usize,
-            output: bindings.output as usize,
-            stream: bindings.stream as usize,
-            alpha: bindings.alpha.to_bits(),
-            output_scale: bindings.output_scale.to_bits(),
-            workspace_limit: policy.workspace_limit as u64,
-            graph_safe: policy.graph_safe,
-            deterministic: policy.deterministic,
-            online_tune: policy.online_tune,
-            allow_fallback: policy.allow_fallback,
-            cache_dir: policy.cache_dir.clone(),
+            shape: Shape {
+                spec,
+                device: ctx.device_id(),
+                b: bindings.b as usize,
+                b_version: bindings.b_version,
+                b_is_immutable: bindings.b_is_immutable,
+                bias: bindings.bias as usize,
+                a_scales: bindings.a_scales as usize,
+                b_scales: bindings.b_scales as usize,
+                a_block_scales: bindings.a_block_scales as usize,
+                b_block_scales: bindings.b_block_scales as usize,
+                stream: bindings.stream as usize,
+                alpha: bindings.alpha.to_bits(),
+                output_scale: bindings.output_scale.to_bits(),
+                workspace_limit: policy.workspace_limit as u64,
+                graph_safe: policy.graph_safe,
+                deterministic: policy.deterministic,
+                online_tune: policy.online_tune,
+                allow_fallback: policy.allow_fallback,
+                cache_dir: policy.cache_dir.clone(),
+            },
+            pooled: Pooled {
+                a: bindings.a as usize,
+                residual: bindings.residual as usize,
+                output: bindings.output as usize,
+            },
         }
+    }
+
+    /// True when this key and `other` describe the same native execution and
+    /// can only differ in the pooled operand addresses (`a`, `residual`,
+    /// `output`). Used by relaxed-session eviction: the older entry is bound
+    /// to pooled addresses that will not recur, so it can never hit again.
+    fn same_execution_shape(&self, other: &Self) -> bool {
+        self.shape == other.shape
     }
 }
 
@@ -528,8 +562,22 @@ pub(crate) fn prepare(ctx: &CudaContext, normalized: Normalized) -> Result<Rc<Ex
     }
     let key = ExecutionKey::new(ctx, spec, bindings, &options);
     if let Some(execution) = crate::workspace::lookup_execution(&key) {
+        crate::ops::pipeline_stats::record_gemm_hit();
         crate::workspace::use_execution(&execution)?;
         return Ok(execution);
+    }
+    crate::ops::pipeline_stats::record_gemm_miss();
+    // Relaxed sessions: the pooled operand addresses in this key will not
+    // recur on later traversals, so any cached entry with the same execution
+    // shape is permanently stale — it can never hit again while it pins a
+    // native workspace. Evict it now instead of letting one accumulate per
+    // traversal.
+    if crate::workspace::is_relaxed_session_active() {
+        let _ = crate::workspace::with_execution_cache::<ExecutionKey, Execution, ()>(|map| {
+            let retained = map.len();
+            map.retain(|k, _| !(k.same_execution_shape(&key) && *k != key));
+            crate::ops::pipeline_stats::record_gemm_evicted((retained - map.len()) as u64);
+        });
     }
     if !crate::workspace::may_prepare_native_resources() {
         return Err(invalid(
@@ -576,6 +624,20 @@ pub(crate) fn prepare(ctx: &CudaContext, normalized: Normalized) -> Result<Rc<Ex
     };
     drop(selected_storage);
     let after_native = free();
+    // Relaxed sessions: do not retain operand storage on the cached
+    // execution (key hits imply identical buffers at identical addresses;
+    // retention would pin pool blocks and starve the cache). Strict/capture
+    // sessions keep it. Provider scratch is still retained because the native
+    // execution writes into it.
+    let relaxed = crate::workspace::is_relaxed_session_active();
+    let mut retained_storage: Vec<CudaBuffer> = if relaxed {
+        Vec::new()
+    } else {
+        storage
+            .iter()
+            .map(CudaBuffer::retained_for_execution)
+            .collect()
+    };
     let scratch_bytes = unsafe { abi::apxinf_gemm_scratch_bytes(native.0) } as usize;
     if let Some(scratch) = crate::workspace::provider_scratch(ctx, scratch_bytes)? {
         // Rebind only after native prepare has quiesced its private scratch:
@@ -588,7 +650,11 @@ pub(crate) fn prepare(ctx: &CudaContext, normalized: Normalized) -> Result<Rc<Ex
                 scratch.len() as u64,
             ))?;
         }
-        storage.push(scratch);
+        if relaxed {
+            retained_storage.push(scratch);
+        } else {
+            retained_storage.push(scratch.retained_for_execution());
+        }
     }
     let raw = native.into_raw();
     if let (Some(before), Some(after_native), Some(after_bind)) = (before, after_native, free()) {
@@ -607,10 +673,7 @@ pub(crate) fn prepare(ctx: &CudaContext, normalized: Normalized) -> Result<Rc<Ex
     let execution = Rc::new(Execution {
         raw,
         stream: ctx.shared_stream(),
-        _storage: storage
-            .iter()
-            .map(CudaBuffer::retained_for_execution)
-            .collect(),
+        _storage: retained_storage,
         _weight_lease: weight_lease,
         #[cfg(test)]
         summary,
@@ -760,3 +823,7 @@ pub(crate) fn validate_candidates(
         ))
     }
 }
+
+#[cfg(test)]
+#[path = "relaxed_eviction_tests.rs"]
+mod relaxed_eviction_tests;
