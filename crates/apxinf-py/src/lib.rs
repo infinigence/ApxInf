@@ -3314,7 +3314,7 @@ mod tests {
         use pyo3::exceptions::PyTypeError;
         pyo3::prepare_freethreaded_python();
         Python::with_gil(|py| {
-            let cls = py.get_type_bound::<ModelRunner>();
+            let cls = py.get_type_bound::<ActionRunner>();
             let pathlib = py.import_bound("pathlib").unwrap();
             let types_mod = py.import_bound("types").unwrap();
             let path_obj = pathlib.call_method1("Path", ("/tmp/norm.json",)).unwrap();

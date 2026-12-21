@@ -917,7 +917,7 @@ mod device_tests {
         };
         let error = run_generate_image(
             &"/missing-qwen-image-checkpoint".into(),
-            Some("qwen_image"),
+            Some("llama"),
             Some("reference"),
             Device::Cpu,
             &request,
@@ -925,7 +925,7 @@ mod device_tests {
         )
         .unwrap_err();
         assert!(
-            error.contains("model qwen_image does not yet support model_variant"),
+            error.contains("model llama does not yet support model_variant"),
             "{error}"
         );
     }
