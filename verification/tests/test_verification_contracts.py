@@ -432,6 +432,9 @@ class VerificationContractsTest(unittest.TestCase):
                 "    || { unsafe {} };\n"
                 "    #[cfg(test)]\n"
                 "    my_macro! {}\n"
+                "    |x: i32| { unsafe { x } };\n"
+                "    #[cfg(test)]\n"
+                "    my_macro! {}\n"
                 "    ..unsafe { 6 };\n"
                 "}\n",
                 encoding="utf-8",
@@ -443,7 +446,7 @@ class VerificationContractsTest(unittest.TestCase):
                 check=False,
             )
             self.assertNotEqual(res.returncode, 0)
-            for line_no in (4, 7, 10, 13, 16, 19, 22):
+            for line_no in (4, 7, 10, 13, 16, 19, 22, 25):
                 self.assertIn(f"alpha/model.rs:{line_no}", res.stderr)
             self.assertIn("unsafe", res.stderr)
 
@@ -473,6 +476,98 @@ class VerificationContractsTest(unittest.TestCase):
                 0,
                 f"unexpected false positive on #[cfg(test)] postfix chain:\n{res.stderr}",
             )
+
+    def test_cfg_test_match_arm_macro_patterns_and_boundaries(self) -> None:
+        # 1. Positive: #[cfg(test)] match arms with brace-macro patterns pass cleanly.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_minimal_repo(root)
+            (root / "crates/apxinf-model/src/alpha/model.rs").write_text(
+                "pub fn ok_match_arms(x: i32, cond: bool) -> i32 {\n"
+                "    match x {\n"
+                "        #[cfg(test)]\n"
+                "        pattern! {} => unsafe { 1 },\n"
+                "        #[cfg(test)]\n"
+                "        pattern! {} | 3 => unsafe { 2 },\n"
+                "        #[cfg(test)]\n"
+                "        pattern! {} if cond => { unsafe { 3 } }\n"
+                "        _ => 0,\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            res = subprocess.run(
+                [sys.executable, str(REPO_GATE), "--root", str(root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                res.returncode,
+                0,
+                f"unexpected false positive on #[cfg(test)] match arms:\n{res.stderr}",
+            )
+
+        # 2. Negative: removing #[cfg(test)] reports both unsafe match arms.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_minimal_repo(root)
+            (root / "crates/apxinf-model/src/alpha/model.rs").write_text(
+                "pub fn bad_match_arms(x: i32) -> i32 {\n"
+                "    match x {\n"
+                "        pattern! {} => unsafe { 1 },\n"
+                "        pattern! {} | 3 => unsafe { 2 },\n"
+                "        _ => 0,\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            res = subprocess.run(
+                [sys.executable, str(REPO_GATE), "--root", str(root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("alpha/model.rs:3", res.stderr)
+            self.assertIn("alpha/model.rs:4", res.stderr)
+            self.assertIn("unsafe", res.stderr)
+
+        # 3. Mixed: test-only arm without comma does not hide next production arm,
+        # and statement position inside an arm block still catches deref assignment.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_minimal_repo(root)
+            (root / "crates/apxinf-model/src/alpha/model.rs").write_text(
+                "pub fn mixed_arms(x: i32, out: &mut i32) -> i32 {\n"
+                "    match x {\n"
+                "        #[cfg(test)]\n"
+                "        pattern! {} | 3 => { unsafe { 1 } }\n"
+                "        _ => unsafe { 2 },\n"
+                "    }\n"
+                "}\n"
+                "pub fn stmt_inside_arm_block(x: i32, out: &mut i32) {\n"
+                "    match x {\n"
+                "        _ => {\n"
+                "            #[cfg(test)]\n"
+                "            my_macro! {}\n"
+                "            *out = unsafe { 42 };\n"
+                "        }\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            res = subprocess.run(
+                [sys.executable, str(REPO_GATE), "--root", str(root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertNotIn("alpha/model.rs:4", res.stderr)
+            self.assertIn("alpha/model.rs:5", res.stderr)
+            self.assertIn("alpha/model.rs:13", res.stderr)
+            self.assertIn("unsafe", res.stderr)
 
     def test_pyo3_pathbuf_input_mapping_accepts_pathlike_and_rejects_drift(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

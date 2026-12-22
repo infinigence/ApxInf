@@ -349,6 +349,281 @@ def _starts_postfix_chain(text: str, pos: int) -> bool:
     return False
 
 
+def _find_match_arms_brace(text: str, after_match: int) -> int | None:
+    """Return index of the `{` opening a `match` expression's arms, or None."""
+    n = len(text)
+    k = after_match
+    have_scrutinee = False
+    while k < n:
+        if text[k].isspace():
+            k += 1
+            continue
+        comment_end = _scan_rust_comment(text, k)
+        if comment_end is not None:
+            k = comment_end
+            continue
+        lit_end = _scan_rust_literal(text, k)
+        if lit_end is not None:
+            have_scrutinee = True
+            k = lit_end
+            continue
+        ch = text[k]
+        if ch in (";", ")", "]", "}"):
+            return None
+        if ch == "(":
+            try:
+                k = find_matching_delim(text, k, "(", ")") + 1
+            except ValueError:
+                return None
+            have_scrutinee = True
+            continue
+        if ch == "[":
+            try:
+                k = find_matching_delim(text, k, "[", "]") + 1
+            except ValueError:
+                return None
+            have_scrutinee = True
+            continue
+        if ch == "{":
+            if have_scrutinee:
+                return k
+            try:
+                k = find_matching_delim(text, k, "{", "}") + 1
+            except ValueError:
+                return None
+            have_scrutinee = True
+            continue
+        if ch.isdigit():
+            k += 1
+            while k < n and _is_ident_char(text[k]):
+                k += 1
+            have_scrutinee = True
+            continue
+        if not have_scrutinee:
+            blk_end = _skip_rust_block_expr(text, k)
+            if blk_end is not None:
+                have_scrutinee = True
+                k = blk_end
+                continue
+        tok, nxt = _read_ident(text, k)
+        if tok is not None:
+            if tok in ("mut", "ref", "box", "in", "as"):
+                have_scrutinee = False
+                k = nxt
+                continue
+            after_tok = _skip_ws_and_comments(text, nxt)
+            if (
+                after_tok < n
+                and text[after_tok] == "!"
+                and text[after_tok : after_tok + 2] != "!="
+            ):
+                after_bang = _skip_ws_and_comments(text, after_tok + 1)
+                if after_bang < n and text[after_bang] in ("{", "(", "["):
+                    close_ch = (
+                        "}"
+                        if text[after_bang] == "{"
+                        else (")" if text[after_bang] == "(" else "]")
+                    )
+                    try:
+                        k = find_matching_delim(text, after_bang, text[after_bang], close_ch) + 1
+                    except ValueError:
+                        return None
+                    have_scrutinee = True
+                    continue
+            have_scrutinee = True
+            k = nxt
+            continue
+        if ch == "?":
+            have_scrutinee = True
+            k += 1
+            continue
+        have_scrutinee = False
+        k += 1
+    return None
+
+
+def _skip_rust_block_expr(text: str, start: int) -> int | None:
+    """Return end index past a Rust `ExpressionWithBlock` starting at `start`, or None."""
+    n = len(text)
+    k = _skip_ws_and_comments(text, start)
+    if k < n and text[k] == "'" and _scan_rust_char_literal(text, k) is None:
+        lbl, lbl_end = _read_ident(text, k + 1)
+        if lbl is not None:
+            after_lbl = _skip_ws_and_comments(text, lbl_end)
+            if (
+                after_lbl < n
+                and text[after_lbl] == ":"
+                and text[after_lbl : after_lbl + 2] != "::"
+            ):
+                k = _skip_ws_and_comments(text, after_lbl + 1)
+    if k >= n:
+        return None
+    if text[k] == "{":
+        try:
+            return find_matching_delim(text, k, "{", "}") + 1
+        except ValueError:
+            return None
+    tok, nxt = _read_ident(text, k)
+    if tok in ("unsafe", "const"):
+        after = _skip_ws_and_comments(text, nxt)
+        if after < n and text[after] == "{":
+            try:
+                return find_matching_delim(text, after, "{", "}") + 1
+            except ValueError:
+                return None
+        return None
+    if tok == "async":
+        after = _skip_ws_and_comments(text, nxt)
+        maybe_move, move_end = _read_ident(text, after)
+        if maybe_move == "move":
+            after = _skip_ws_and_comments(text, move_end)
+        if after < n and text[after] == "{":
+            try:
+                return find_matching_delim(text, after, "{", "}") + 1
+            except ValueError:
+                return None
+        return None
+    if tok == "match":
+        brace_pos = _find_match_arms_brace(text, nxt)
+        if brace_pos is not None:
+            try:
+                return find_matching_delim(text, brace_pos, "{", "}") + 1
+            except ValueError:
+                return None
+        return None
+    if tok in ("if", "while", "for", "loop"):
+        j = nxt
+        while j < n:
+            comment_end = _scan_rust_comment(text, j)
+            if comment_end is not None:
+                j = comment_end
+                continue
+            lit_end = _scan_rust_literal(text, j)
+            if lit_end is not None:
+                j = lit_end
+                continue
+            ch = text[j]
+            if ch == "(":
+                try:
+                    j = find_matching_delim(text, j, "(", ")") + 1
+                except ValueError:
+                    return None
+                continue
+            if ch == "[":
+                try:
+                    j = find_matching_delim(text, j, "[", "]") + 1
+                except ValueError:
+                    return None
+                continue
+            if ch == ";":
+                return None
+            if ch == "{":
+                try:
+                    j = find_matching_delim(text, j, "{", "}") + 1
+                except ValueError:
+                    return None
+                if tok == "if":
+                    after = _skip_ws_and_comments(text, j)
+                    else_tok, else_end = _read_ident(text, after)
+                    if else_tok == "else":
+                        after_else = _skip_ws_and_comments(text, else_end)
+                        if after_else < n and text[after_else] == "{":
+                            try:
+                                j = find_matching_delim(text, after_else, "{", "}") + 1
+                            except ValueError:
+                                return None
+                        else:
+                            next_tok, _ = _read_ident(text, after_else)
+                            if next_tok == "if":
+                                j = after_else
+                                continue
+                return j
+            j += 1
+        return None
+    return None
+
+
+def _scan_rust_match_arm_end(text: str, start: int) -> int:
+    """Return end index (exclusive) of a Rust `match` arm starting at `start`."""
+    n = len(text)
+    j = _skip_ws_and_comments(text, start)
+    # Phase 1: pattern and optional `if` guard through top-level `=>`.
+    while j < n:
+        comment_end = _scan_rust_comment(text, j)
+        if comment_end is not None:
+            j = comment_end
+            continue
+        lit_end = _scan_rust_literal(text, j)
+        if lit_end is not None:
+            j = lit_end
+            continue
+        ch = text[j]
+        if ch == "(":
+            j = find_matching_delim(text, j, "(", ")") + 1
+            continue
+        if ch == "[":
+            j = find_matching_delim(text, j, "[", "]") + 1
+            continue
+        if ch == "{":
+            j = find_matching_delim(text, j, "{", "}") + 1
+            continue
+        if ch == "}":
+            return j
+        if text[j : j + 2] == "=>":
+            j += 2
+            break
+        j += 1
+
+    # Skip whitespace, comments, and outer attributes on the arm RHS expression.
+    rhs = _skip_ws_and_comments(text, j)
+    while rhs < n and text[rhs : rhs + 2] == "#[":
+        rhs = find_matching_delim(text, rhs + 1, "[", "]") + 1
+        rhs = _skip_ws_and_comments(text, rhs)
+
+    # Phase 2: RHS expression.
+    blk_end = _skip_rust_block_expr(text, rhs)
+    if blk_end is not None:
+        tail = _skip_ws_and_comments(text, blk_end)
+        if tail < n and text[tail] == ",":
+            return tail + 1
+        if not _starts_postfix_chain(text, tail):
+            return blk_end
+        j = tail
+    else:
+        j = rhs
+
+    while j < n:
+        comment_end = _scan_rust_comment(text, j)
+        if comment_end is not None:
+            j = comment_end
+            continue
+        lit_end = _scan_rust_literal(text, j)
+        if lit_end is not None:
+            j = lit_end
+            continue
+        ch = text[j]
+        if ch == "(":
+            j = find_matching_delim(text, j, "(", ")") + 1
+            continue
+        if ch == "[":
+            j = find_matching_delim(text, j, "[", "]") + 1
+            continue
+        if ch == "{":
+            j = find_matching_delim(text, j, "{", "}") + 1
+            continue
+        if ch == "<":
+            angle_end = _try_match_generic_angles(text, j)
+            if angle_end is not None:
+                j = angle_end + 1
+                continue
+        if ch == ",":
+            return j + 1
+        if ch == "}":
+            return j
+        j += 1
+    return n
+
+
 def _scan_rust_item_end(text: str, start: int) -> int:
     """Return end index (exclusive) of a Rust item, field, macro call, or statement."""
     n = len(text)
@@ -725,10 +1000,14 @@ def strip_cfg_test_items(text: str) -> str:
     """Remove items strictly gated on `test` (`#[cfg(test)]`, `#[cfg(all(test, ...))]`).
 
     Items guarded by `#[cfg(not(test))]`, `#[cfg(any(test, ...))]`, etc. are preserved.
+    Tracks `match`-arm braces so `#[cfg(test)]` macro patterns like `pattern! {} => ...`
+    or `pattern! {} | 3 => ...` strip the full arm without affecting statement-position macros.
     """
     chars = list(text)
     n = len(text)
     i = 0
+    delim_stack: list[str] = []
+    match_arm_braces: set[int] = set()
     while i < n:
         comment_end = _scan_rust_comment(text, i)
         if comment_end is not None:
@@ -754,7 +1033,10 @@ def strip_cfg_test_items(text: str) -> str:
                         while j < n and text[j : j + 2] == "#[":
                             j = find_matching_delim(text, j + 1, "[", "]") + 1
                             j = _skip_ws_and_comments(text, j)
-                        j = _scan_rust_item_end(text, j)
+                        if delim_stack and delim_stack[-1] == "match":
+                            j = _scan_rust_match_arm_end(text, j)
+                        else:
+                            j = _scan_rust_item_end(text, j)
                         for k in range(start, j):
                             if chars[k] != "\n":
                                 chars[k] = " "
@@ -762,6 +1044,39 @@ def strip_cfg_test_items(text: str) -> str:
                         continue
             i = attr_end + 1
             continue
+
+        ch = text[i]
+        if (
+            ch == "m"
+            and text[i : i + 5] == "match"
+            and (i == 0 or not _is_ident_char(text[i - 1]))
+            and (i + 5 >= n or not _is_ident_char(text[i + 5]))
+            and not (i >= 2 and text[i - 2 : i] == "r#")
+        ):
+            prev = i - 1
+            while prev >= 0 and text[prev].isspace():
+                prev -= 1
+            is_path_or_method = prev >= 0 and (
+                text[prev] == "." or (prev >= 1 and text[prev - 1 : prev + 1] == "::")
+            )
+            if not is_path_or_method:
+                brace_pos = _find_match_arms_brace(text, i + 5)
+                if brace_pos is not None:
+                    match_arm_braces.add(brace_pos)
+            i += 5
+            continue
+
+        if ch in ("(", "["):
+            delim_stack.append(ch)
+        elif ch == "{":
+            if i in match_arm_braces:
+                match_arm_braces.remove(i)
+                delim_stack.append("match")
+            else:
+                delim_stack.append("{")
+        elif ch in (")", "]", "}"):
+            if delim_stack:
+                delim_stack.pop()
         i += 1
     return "".join(chars)
 
