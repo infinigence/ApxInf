@@ -1,5 +1,7 @@
 //! Compile-time accelerator seam for model implementations.
 
+#![allow(unsafe_code)]
+
 use std::sync::Arc;
 
 #[cfg(not(all(

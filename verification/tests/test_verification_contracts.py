@@ -188,8 +188,13 @@ class VerificationContractsTest(unittest.TestCase):
                 "pub unsafe fn bad_not_test() {}\n"
                 "#[cfg(any(test, feature = \"cuda\"))]\n"
                 "pub unsafe fn bad_any_cfg() {}\n"
+                "#[cfg(not(test))]\n"
+                "mod prod_mod { pub unsafe fn bad_in_mod() {} }\n"
                 "#[cfg(all(test, feature = \"cuda\"))]\n"
-                "fn ok_cfg_all_test() { unsafe {} }\n"
+                "mod cuda_tests {\n"
+                '    const RAW: &str = r#""}"#;\n'
+                "    fn ok_cfg_all_test() { unsafe {} }\n"
+                "}\n"
                 "use backend::{ffi, Context};\n"
                 "use backend::{\n"
                 "    Other,\n"
@@ -204,17 +209,16 @@ class VerificationContractsTest(unittest.TestCase):
                 check=False,
             )
             self.assertNotEqual(res.returncode, 0)
-            self.assertIn("alpha/model.rs:2", res.stderr)
-            self.assertIn("alpha/model.rs:3", res.stderr)
-            self.assertIn("alpha/model.rs:6", res.stderr)
-            self.assertIn("alpha/model.rs:8", res.stderr)
-            self.assertNotIn("alpha/model.rs:10", res.stderr)
-            self.assertIn("alpha/model.rs:11", res.stderr)
-            self.assertIn("alpha/model.rs:14", res.stderr)
+            for line_no in (2, 3, 6, 8, 10, 16, 19):
+                self.assertIn(f"alpha/model.rs:{line_no}", res.stderr)
+            self.assertNotIn("alpha/model.rs:14", res.stderr)
             self.assertIn("unsafe", res.stderr)
             self.assertIn("FFI", res.stderr)
+            self.assertIn("#[cfg(test)] mod tests", res.stderr)
 
-    def test_negative_cfg_test_raw_string_and_lexical_boundaries(self) -> None:
+    def test_cfg_test_module_boundary_and_inline_unsafe_contract(self) -> None:
+        # 1. Production violations after raw strings, weak keywords, brace macros, and
+        #    `#[cfg(test)] mod tests` (with balanced raw-string/char braces) are all caught.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _seed_minimal_repo(root)
@@ -222,84 +226,28 @@ class VerificationContractsTest(unittest.TestCase):
                 "#[cfg(test)]\n"
                 'const FIXTURE: &str = r#"""#;\n'
                 "pub unsafe fn production() {}\n"
-                'const END: &str = "";\n',
-                encoding="utf-8",
-            )
-            res = subprocess.run(
-                [sys.executable, str(REPO_GATE), "--root", str(root)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertNotEqual(res.returncode, 0)
-            self.assertIn("alpha/model.rs:3", res.stderr)
-            self.assertIn("unsafe", res.stderr)
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _seed_minimal_repo(root)
-            (root / "crates/apxinf-model/src/alpha/model.rs").write_text(
-                "#[cfg(test)]\n"
-                'const A: &[u8] = br#"""#;\n'
-                "#[cfg(test)]\n"
-                'const B: &str = r"\\";\n'
-                "#[cfg(test)]\n"
-                "const C: char = '\"';\n"
-                "#[cfg(test)]\n"
-                "const D: char = '{';\n"
-                "#[cfg(test)]\n"
-                "const E: u8 = b';';\n"
-                "#[cfg(test)]\n"
-                "mod tests {\n"
-                '    const S1: &str = r#""{"#;\n'
-                '    const S2: &str = r#""}"#;\n'
-                "    fn t() { unsafe {} }\n"
-                "}\n"
-                "#[cfg(test)]\n"
-                "fn helper() -> [u8; 4] { unsafe { [0; 4] } }\n"
-                "#[cfg(test)]\n"
-                "use backend::{ffi, Context};\n"
-                "struct Plan {\n"
-                "    live: usize,\n"
-                "    #[cfg(test)]\n"
-                "    pub(super) probe_bytes: usize,\n"
-                "}\n"
-                "impl Plan {\n"
-                "    pub unsafe fn prod_in_impl() {}\n"
-                "}\n"
-                "pub unsafe fn prod_after_all() {}\n",
-                encoding="utf-8",
-            )
-            res = subprocess.run(
-                [sys.executable, str(REPO_GATE), "--root", str(root)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertNotEqual(res.returncode, 0)
-            self.assertNotIn("alpha/model.rs:15", res.stderr)
-            self.assertNotIn("alpha/model.rs:18", res.stderr)
-            self.assertNotIn("alpha/model.rs:20", res.stderr)
-            self.assertIn("alpha/model.rs:27", res.stderr)
-            self.assertIn("alpha/model.rs:29", res.stderr)
-            self.assertIn("unsafe", res.stderr)
-
-    def test_negative_cfg_test_weak_keywords_and_chained_macros(self) -> None:
-        # Subcase A: weak keywords as struct field names must not swallow following production code.
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _seed_minimal_repo(root)
-            (root / "crates/apxinf-model/src/alpha/model.rs").write_text(
+                'const END: &str = "";\n'
                 "struct Metrics {\n"
                 "    #[cfg(test)]\n"
                 "    pub union: usize,\n"
-                "    #[cfg(test)]\n"
-                "    pub default: usize,\n"
-                "    #[cfg(test)]\n"
-                "    pub macro_rules: usize,\n"
                 "    live: usize,\n"
                 "}\n"
-                "pub unsafe fn prod_after_weak_keyword_fields() {}\n",
+                "pub unsafe fn prod_after_union() {}\n"
+                "pub fn f(out: &mut i32) {\n"
+                "    #[cfg(test)]\n"
+                "    my_macro! {}\n"
+                "    *out = unsafe { 42 };\n"
+                "}\n"
+                "#[cfg(test)]\n"
+                "#[allow(dead_code)]\n"
+                "mod tests {\n"
+                '    const S1: &str = r#""{"#;\n'
+                '    const S2: &str = r#""}"#;\n'
+                "    const C1: char = '{';\n"
+                "    const C2: char = '}';\n"
+                "    fn t() { unsafe {} }\n"
+                "}\n"
+                "pub unsafe fn prod_after_mod() {}\n",
                 encoding="utf-8",
             )
             res = subprocess.run(
@@ -309,66 +257,27 @@ class VerificationContractsTest(unittest.TestCase):
                 check=False,
             )
             self.assertNotEqual(res.returncode, 0)
-            self.assertIn("alpha/model.rs:10", res.stderr)
+            for line_no in (3, 10, 14, 25):
+                self.assertIn(f"alpha/model.rs:{line_no}", res.stderr)
+            self.assertNotIn("alpha/model.rs:23", res.stderr)
             self.assertIn("unsafe", res.stderr)
 
-        # Subcase B: real `#[cfg(test)] union ...` item is still skipped without hiding production fn.
+        # 2. Inline `#[cfg(test)]` `unsafe` outside `mod` blocks is intentionally rejected
+        #    with actionable guidance to move it into `#[cfg(test)] mod tests { ... }`.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _seed_minimal_repo(root)
             (root / "crates/apxinf-model/src/alpha/model.rs").write_text(
                 "#[cfg(test)]\n"
-                "union TestUnion { a: u32, b: f32 }\n"
-                "pub unsafe fn prod_after_test_union() {}\n",
-                encoding="utf-8",
-            )
-            res = subprocess.run(
-                [sys.executable, str(REPO_GATE), "--root", str(root)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertNotEqual(res.returncode, 0)
-            self.assertNotIn("alpha/model.rs:2", res.stderr)
-            self.assertIn("alpha/model.rs:3", res.stderr)
-            self.assertIn("unsafe", res.stderr)
-
-        # Subcase C: chained macro calls under #[cfg(test)] must not trigger false positives.
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _seed_minimal_repo(root)
-            (root / "crates/apxinf-model/src/alpha/model.rs").write_text(
-                "pub fn ok() {\n"
+                "fn inline_test() { unsafe {} }\n"
+                "pub fn g(x: i32) -> i32 {\n"
                 "    #[cfg(test)]\n"
                 "    vec![1u8].push(unsafe { 0u8 });\n"
-                "    #[cfg(test)]\n"
-                '    format!("a").push_str(unsafe { "b" });\n'
-                "    #[cfg(test)]\n"
-                "    my_macro! { 1 }.consume(unsafe { 2 });\n"
-                "}\n",
-                encoding="utf-8",
-            )
-            res = subprocess.run(
-                [sys.executable, str(REPO_GATE), "--root", str(root)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(
-                res.returncode,
-                0,
-                f"unexpected false positive on chained #[cfg(test)] macro:\n{res.stderr}",
-            )
-
-        # Subcase D: production statement immediately after a chained #[cfg(test)] macro is still caught.
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _seed_minimal_repo(root)
-            (root / "crates/apxinf-model/src/alpha/model.rs").write_text(
-                "pub fn mixed() {\n"
-                "    #[cfg(test)]\n"
-                "    vec![1u8].push(unsafe { 0u8 });\n"
-                "    unsafe { let _ = 1; }\n"
+                "    match x {\n"
+                "        #[cfg(test)]\n"
+                "        pattern! {} => unsafe { 1 },\n"
+                "        _ => 0,\n"
+                "    }\n"
                 "}\n",
                 encoding="utf-8",
             )
@@ -379,195 +288,9 @@ class VerificationContractsTest(unittest.TestCase):
                 check=False,
             )
             self.assertNotEqual(res.returncode, 0)
-            self.assertNotIn("alpha/model.rs:3", res.stderr)
-            self.assertIn("alpha/model.rs:4", res.stderr)
-            self.assertIn("unsafe", res.stderr)
-
-    def test_negative_cfg_test_brace_macro_followed_by_deref_and_prefix_statements(self) -> None:
-        # 1. Exact P2 reproducer: deref assignment after `#[cfg(test)] my_macro! {}`.
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _seed_minimal_repo(root)
-            (root / "crates/apxinf-model/src/alpha/model.rs").write_text(
-                "pub fn prod_after_brace_macro(out: &mut i32) {\n"
-                "    #[cfg(test)]\n"
-                "    my_macro! {}\n"
-                "    *out = unsafe { 42 };\n"
-                "}\n",
-                encoding="utf-8",
-            )
-            res = subprocess.run(
-                [sys.executable, str(REPO_GATE), "--root", str(root)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertNotEqual(res.returncode, 0)
-            self.assertIn("alpha/model.rs:4", res.stderr)
-            self.assertIn("unsafe", res.stderr)
-
-        # 2. Other valid Rust statement starters after `}` must not be swallowed.
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _seed_minimal_repo(root)
-            (root / "crates/apxinf-model/src/alpha/model.rs").write_text(
-                "pub fn prefix_statements(cond: bool, out: &mut i32) {\n"
-                "    #[cfg(test)]\n"
-                "    if cond {}\n"
-                "    *out = unsafe { 1 };\n"
-                "    #[cfg(test)]\n"
-                "    my_macro! {}\n"
-                "    (unsafe { 2 }, 0);\n"
-                "    #[cfg(test)]\n"
-                "    my_macro! {}\n"
-                "    [unsafe { 3 }];\n"
-                "    #[cfg(test)]\n"
-                "    my_macro! {}\n"
-                "    &unsafe { 4 };\n"
-                "    #[cfg(test)]\n"
-                "    my_macro! {}\n"
-                "    -unsafe { 5 };\n"
-                "    #[cfg(test)]\n"
-                "    my_macro! {}\n"
-                "    || { unsafe {} };\n"
-                "    #[cfg(test)]\n"
-                "    my_macro! {}\n"
-                "    |x: i32| { unsafe { x } };\n"
-                "    #[cfg(test)]\n"
-                "    my_macro! {}\n"
-                "    ..unsafe { 6 };\n"
-                "}\n",
-                encoding="utf-8",
-            )
-            res = subprocess.run(
-                [sys.executable, str(REPO_GATE), "--root", str(root)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertNotEqual(res.returncode, 0)
-            for line_no in (4, 7, 10, 13, 16, 19, 22, 25):
+            for line_no in (2, 5, 8):
                 self.assertIn(f"alpha/model.rs:{line_no}", res.stderr)
-            self.assertIn("unsafe", res.stderr)
-
-        # 3. True postfix chains (`.` and `?`) under `#[cfg(test)]` still pass cleanly.
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _seed_minimal_repo(root)
-            (root / "crates/apxinf-model/src/alpha/model.rs").write_text(
-                "pub fn ok_postfix_chains() {\n"
-                "    #[cfg(test)]\n"
-                "    my_macro! { 1 }.consume(unsafe { 2 });\n"
-                "    #[cfg(test)]\n"
-                "    my_macro! { Some(1) }?.consume(unsafe { 2 });\n"
-                "    #[cfg(test)]\n"
-                "    if true { 1 } else { 2 }.consume(unsafe { 3 });\n"
-                "}\n",
-                encoding="utf-8",
-            )
-            res = subprocess.run(
-                [sys.executable, str(REPO_GATE), "--root", str(root)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(
-                res.returncode,
-                0,
-                f"unexpected false positive on #[cfg(test)] postfix chain:\n{res.stderr}",
-            )
-
-    def test_cfg_test_match_arm_macro_patterns_and_boundaries(self) -> None:
-        # 1. Positive: #[cfg(test)] match arms with brace-macro patterns pass cleanly.
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _seed_minimal_repo(root)
-            (root / "crates/apxinf-model/src/alpha/model.rs").write_text(
-                "pub fn ok_match_arms(x: i32, cond: bool) -> i32 {\n"
-                "    match x {\n"
-                "        #[cfg(test)]\n"
-                "        pattern! {} => unsafe { 1 },\n"
-                "        #[cfg(test)]\n"
-                "        pattern! {} | 3 => unsafe { 2 },\n"
-                "        #[cfg(test)]\n"
-                "        pattern! {} if cond => { unsafe { 3 } }\n"
-                "        _ => 0,\n"
-                "    }\n"
-                "}\n",
-                encoding="utf-8",
-            )
-            res = subprocess.run(
-                [sys.executable, str(REPO_GATE), "--root", str(root)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(
-                res.returncode,
-                0,
-                f"unexpected false positive on #[cfg(test)] match arms:\n{res.stderr}",
-            )
-
-        # 2. Negative: removing #[cfg(test)] reports both unsafe match arms.
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _seed_minimal_repo(root)
-            (root / "crates/apxinf-model/src/alpha/model.rs").write_text(
-                "pub fn bad_match_arms(x: i32) -> i32 {\n"
-                "    match x {\n"
-                "        pattern! {} => unsafe { 1 },\n"
-                "        pattern! {} | 3 => unsafe { 2 },\n"
-                "        _ => 0,\n"
-                "    }\n"
-                "}\n",
-                encoding="utf-8",
-            )
-            res = subprocess.run(
-                [sys.executable, str(REPO_GATE), "--root", str(root)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertNotEqual(res.returncode, 0)
-            self.assertIn("alpha/model.rs:3", res.stderr)
-            self.assertIn("alpha/model.rs:4", res.stderr)
-            self.assertIn("unsafe", res.stderr)
-
-        # 3. Mixed: test-only arm without comma does not hide next production arm,
-        # and statement position inside an arm block still catches deref assignment.
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _seed_minimal_repo(root)
-            (root / "crates/apxinf-model/src/alpha/model.rs").write_text(
-                "pub fn mixed_arms(x: i32, out: &mut i32) -> i32 {\n"
-                "    match x {\n"
-                "        #[cfg(test)]\n"
-                "        pattern! {} | 3 => { unsafe { 1 } }\n"
-                "        _ => unsafe { 2 },\n"
-                "    }\n"
-                "}\n"
-                "pub fn stmt_inside_arm_block(x: i32, out: &mut i32) {\n"
-                "    match x {\n"
-                "        _ => {\n"
-                "            #[cfg(test)]\n"
-                "            my_macro! {}\n"
-                "            *out = unsafe { 42 };\n"
-                "        }\n"
-                "    }\n"
-                "}\n",
-                encoding="utf-8",
-            )
-            res = subprocess.run(
-                [sys.executable, str(REPO_GATE), "--root", str(root)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertNotEqual(res.returncode, 0)
-            self.assertNotIn("alpha/model.rs:4", res.stderr)
-            self.assertIn("alpha/model.rs:5", res.stderr)
-            self.assertIn("alpha/model.rs:13", res.stderr)
-            self.assertIn("unsafe", res.stderr)
+            self.assertIn("#[cfg(test)] mod tests", res.stderr)
 
     def test_pyo3_pathbuf_input_mapping_accepts_pathlike_and_rejects_drift(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

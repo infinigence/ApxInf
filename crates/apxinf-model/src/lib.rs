@@ -1,5 +1,7 @@
 //! LLM model architectures and abstractions.
 
+#![cfg_attr(not(test), deny(unsafe_code))]
+
 mod accelerator;
 pub mod asr_trait;
 pub mod auto;

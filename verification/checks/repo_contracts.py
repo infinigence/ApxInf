@@ -12,13 +12,11 @@ CHECKS_DIR = Path(__file__).resolve().parent
 if str(CHECKS_DIR) not in sys.path:
     sys.path.insert(0, str(CHECKS_DIR))
 
-from pyo3_pyi_sync import (  # noqa: E402
-    _scan_rust_char_literal,
-    _scan_rust_comment,
-    _scan_rust_string_literal,
-    check_sync as check_pyo3_pyi_sync,
-    strip_cfg_test_items,
+from pyo3_pyi_sync import check_sync as check_pyo3_pyi_sync  # noqa: E402
+from rust_scan import (  # noqa: E402
+    strip_cfg_test_modules,
     strip_rust_comments,
+    strip_rust_strings,
 )
 
 
@@ -38,38 +36,11 @@ ALLOWED_MODEL_UNSAFE_FILES = frozenset(
 )
 
 
-def strip_rust_strings(text: str) -> str:
-    """Replace Rust string and char literals with empty quotes while preserving line numbers."""
-    out: list[str] = []
-    i = 0
-    n = len(text)
-    while i < n:
-        comment_end = _scan_rust_comment(text, i)
-        if comment_end is not None:
-            out.append(text[i:comment_end])
-            i = comment_end
-            continue
-        str_end = _scan_rust_string_literal(text, i)
-        if str_end is not None:
-            newlines = text[i:str_end].count("\n")
-            out.append('""' + ("\n" * newlines))
-            i = str_end
-            continue
-        char_end = _scan_rust_char_literal(text, i)
-        if char_end is not None:
-            out.append("''")
-            i = char_end
-            continue
-        out.append(text[i])
-        i += 1
-    return "".join(out)
-
-
 def production_rust_source(path: Path) -> str:
-    """Return Rust source with comments, string literals, and `#[cfg(test)]` items stripped."""
+    """Return Rust source with comments, string literals, and `#[cfg(test)] mod` blocks stripped."""
     raw = path.read_text(encoding="utf-8", errors="replace")
     no_comments = strip_rust_comments(raw)
-    no_tests = strip_cfg_test_items(no_comments)
+    no_tests = strip_cfg_test_modules(no_comments)
     return strip_rust_strings(no_tests)
 
 
@@ -133,7 +104,8 @@ def check_model_unsafe_and_ffi(model_root: Path) -> list[str]:
             line_no = prod[: match.start()].count("\n") + 1
             reported_ffi.add(line_no)
             errors.append(
-                f"model-layer FFI bypass in {rel}:{line_no}: keep FFI behind backend crates"
+                f"model-layer FFI bypass in {rel}:{line_no}: keep FFI behind backend crates "
+                "(put test-only code in `#[cfg(test)] mod tests { ... }` or `tests/`)"
             )
         # Also catch grouped / multi-line imports such as `use backend::{ffi, Context};`.
         for match in re.finditer(r"\buse\b[^;]*;", prod):
@@ -144,13 +116,15 @@ def check_model_unsafe_and_ffi(model_root: Path) -> list[str]:
                     continue
                 reported_ffi.add(line_no)
                 errors.append(
-                    f"model-layer FFI import in {rel}:{line_no}: keep FFI behind backend crates"
+                    f"model-layer FFI import in {rel}:{line_no}: keep FFI behind backend crates "
+                    "(put test-only code in `#[cfg(test)] mod tests { ... }` or `tests/`)"
                 )
         if rel not in ALLOWED_MODEL_UNSAFE_FILES:
             for match in re.finditer(r"\bunsafe\b", prod):
                 line_no = prod[: match.start()].count("\n") + 1
                 errors.append(
-                    f"forbidden `unsafe` in model layer {rel}:{line_no}: use safe backend abstractions"
+                    f"forbidden `unsafe` in model layer {rel}:{line_no}: use safe backend abstractions "
+                    "(put test-only `unsafe` in `#[cfg(test)] mod tests { ... }` or `tests/`)"
                 )
     return errors
 
