@@ -35,7 +35,9 @@ sets the total prompt and generation capacity at model load. The default is
 4096 tokens, capped by a smaller checkpoint limit. Explicit values must be
 positive and within the checkpoint limit when it is declared. All three models
 preallocate exactly that many KV token slots, including for capacities that
-are not powers of two.
+are not powers of two. The standalone `apxinf generate` command accepts the
+same `--max-kv-cache-capacity` option. Its `--max-tokens` option limits only
+the number of new tokens.
 
 `--max-input-tokens` limits the rendered prompt, including expanded image
 tokens, and defaults to 4096.

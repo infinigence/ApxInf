@@ -219,7 +219,7 @@ measured results.
 ## Limitations
 
 - Batch 1, text and up to 16 still images. Prompt and generation share the KV
-  capacity fixed at load. Serving defaults to 4096 tokens and supports
+  capacity fixed at load. Both `generate` and `serve` default to 4096 tokens and support
   `--max-kv-cache-capacity` to select a different capacity.
 - Video is not supported. Visual execution uses one prepared dense-attention
   traversal per image, rather than a fused variable-length multi-image kernel.

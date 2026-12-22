@@ -63,6 +63,11 @@ enum Commands {
         #[arg(long)]
         max_tokens: Option<usize>,
 
+        /// Prompt plus generation capacity for Llama, Qwen3-VL and CUDA Qwen38
+        /// (default: 4096 or the smaller checkpoint limit).
+        #[arg(long)]
+        max_kv_cache_capacity: Option<usize>,
+
         /// Explicitly enable random categorical sampling.
         #[arg(long, conflicts_with = "greedy")]
         sample: bool,
@@ -350,6 +355,7 @@ fn main() {
             prompt,
             image,
             max_tokens,
+            max_kv_cache_capacity,
             sample,
             greedy,
             temperature,
@@ -385,6 +391,7 @@ fn main() {
                 &prompt,
                 image.as_ref(),
                 max_tokens,
+                max_kv_cache_capacity,
                 !no_eos_stop,
                 system.as_deref(),
                 device,
@@ -734,6 +741,29 @@ mod device_tests {
             "metal:0:1",
         ] {
             assert!(parse_device(spec).is_err(), "accepted {spec}");
+        }
+    }
+
+    #[test]
+    fn generate_distinguishes_kv_capacity_from_output_limit() {
+        for capacity in [None, Some(8192)] {
+            let mut args = vec![
+                "apxinf", "generate", "--model", "/checkpoint", "--prompt", "hello",
+                "--max-tokens", "4100",
+            ];
+            if capacity.is_some() {
+                args.extend(["--max-kv-cache-capacity", "8192"]);
+            }
+            let Commands::Generate {
+                max_kv_cache_capacity,
+                max_tokens,
+                ..
+            } = Cli::try_parse_from(args).unwrap().command
+            else {
+                panic!("expected generate command");
+            };
+            assert_eq!(max_kv_cache_capacity, capacity);
+            assert_eq!(max_tokens, Some(4100));
         }
     }
 
@@ -1205,6 +1235,7 @@ fn run_generate(
     prompt: &str,
     image_path: Option<&PathBuf>,
     max_tokens: Option<usize>,
+    max_kv_cache_capacity: Option<usize>,
     eos_stop: bool,
     system_prompt: Option<&str>,
     device: Device,
@@ -1224,6 +1255,9 @@ fn run_generate(
     println!("apxinf — LLM/VLM inference engine");
     println!();
 
+    if max_kv_cache_capacity == Some(0) {
+        return Err("--max-kv-cache-capacity must be positive".into());
+    }
     let mut asset_map = std::collections::BTreeMap::new();
     for (name, path) in assets {
         if asset_map.insert(name.clone(), path.clone()).is_some() {
@@ -1310,6 +1344,7 @@ fn run_generate(
         model_name: Some(model_name.clone()),
         model_variant: model_variant.map(str::to_owned),
         assets: asset_map,
+        max_kv_cache_capacity,
         text_weight_dtype,
         generation_config: GenerationConfigSource::from_cli_value(generation_config),
         generation_overrides,
