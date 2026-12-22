@@ -383,6 +383,97 @@ class VerificationContractsTest(unittest.TestCase):
             self.assertIn("alpha/model.rs:4", res.stderr)
             self.assertIn("unsafe", res.stderr)
 
+    def test_negative_cfg_test_brace_macro_followed_by_deref_and_prefix_statements(self) -> None:
+        # 1. Exact P2 reproducer: deref assignment after `#[cfg(test)] my_macro! {}`.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_minimal_repo(root)
+            (root / "crates/apxinf-model/src/alpha/model.rs").write_text(
+                "pub fn prod_after_brace_macro(out: &mut i32) {\n"
+                "    #[cfg(test)]\n"
+                "    my_macro! {}\n"
+                "    *out = unsafe { 42 };\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            res = subprocess.run(
+                [sys.executable, str(REPO_GATE), "--root", str(root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("alpha/model.rs:4", res.stderr)
+            self.assertIn("unsafe", res.stderr)
+
+        # 2. Other valid Rust statement starters after `}` must not be swallowed.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_minimal_repo(root)
+            (root / "crates/apxinf-model/src/alpha/model.rs").write_text(
+                "pub fn prefix_statements(cond: bool, out: &mut i32) {\n"
+                "    #[cfg(test)]\n"
+                "    if cond {}\n"
+                "    *out = unsafe { 1 };\n"
+                "    #[cfg(test)]\n"
+                "    my_macro! {}\n"
+                "    (unsafe { 2 }, 0);\n"
+                "    #[cfg(test)]\n"
+                "    my_macro! {}\n"
+                "    [unsafe { 3 }];\n"
+                "    #[cfg(test)]\n"
+                "    my_macro! {}\n"
+                "    &unsafe { 4 };\n"
+                "    #[cfg(test)]\n"
+                "    my_macro! {}\n"
+                "    -unsafe { 5 };\n"
+                "    #[cfg(test)]\n"
+                "    my_macro! {}\n"
+                "    || { unsafe {} };\n"
+                "    #[cfg(test)]\n"
+                "    my_macro! {}\n"
+                "    ..unsafe { 6 };\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            res = subprocess.run(
+                [sys.executable, str(REPO_GATE), "--root", str(root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            for line_no in (4, 7, 10, 13, 16, 19, 22):
+                self.assertIn(f"alpha/model.rs:{line_no}", res.stderr)
+            self.assertIn("unsafe", res.stderr)
+
+        # 3. True postfix chains (`.` and `?`) under `#[cfg(test)]` still pass cleanly.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_minimal_repo(root)
+            (root / "crates/apxinf-model/src/alpha/model.rs").write_text(
+                "pub fn ok_postfix_chains() {\n"
+                "    #[cfg(test)]\n"
+                "    my_macro! { 1 }.consume(unsafe { 2 });\n"
+                "    #[cfg(test)]\n"
+                "    my_macro! { Some(1) }?.consume(unsafe { 2 });\n"
+                "    #[cfg(test)]\n"
+                "    if true { 1 } else { 2 }.consume(unsafe { 3 });\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            res = subprocess.run(
+                [sys.executable, str(REPO_GATE), "--root", str(root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                res.returncode,
+                0,
+                f"unexpected false positive on #[cfg(test)] postfix chain:\n{res.stderr}",
+            )
+
     def test_pyo3_pathbuf_input_mapping_accepts_pathlike_and_rejects_drift(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

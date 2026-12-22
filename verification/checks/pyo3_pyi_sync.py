@@ -332,17 +332,21 @@ _RUST_DEFAULT_FOLLOWERS = frozenset({"fn", "const", "type", "unsafe", "async", "
 _RUST_EXPR_CONTINUATION_KEYWORDS = frozenset({"as", "in", "where"})
 
 
-def _starts_expr_continuation(text: str, pos: int) -> bool:
-    """Return True if `pos` (already past whitespace/comments) continues an expression."""
+def _starts_postfix_chain(text: str, pos: int) -> bool:
+    """Return True if `pos` starts a Rust postfix continuation after `}` (`.` or `?`).
+
+    In Rust statement grammar, a block expression or brace-delimited macro ending in `}`
+    terminates the statement unless followed by `.` (field/method/`.await`, not `..`) or `?`.
+    Tokens like `*`, `-`, `&`, `(`, `[`, `|`, `<`, or `..` begin a new independent statement.
+    """
     if pos >= len(text):
         return False
     ch = text[pos]
-    if ch == "!":
-        return pos + 1 < len(text) and text[pos + 1] == "="
-    if ch in ".?[(+-*/%&|^=<>":
+    if ch == "?":
         return True
-    tok, _ = _read_ident(text, pos)
-    return tok == "as"
+    if ch == ".":
+        return text[pos : pos + 2] != ".."
+    return False
 
 
 def _scan_rust_item_end(text: str, start: int) -> int:
@@ -503,7 +507,7 @@ def _scan_rust_item_end(text: str, start: int) -> int:
                     tail = _skip_ws_and_comments(text, j)
                     if tail < n and text[tail] == ";":
                         return tail + 1
-                    if _starts_expr_continuation(text, tail):
+                    if _starts_postfix_chain(text, tail):
                         scan_from = j
                         break
                 return j
@@ -535,7 +539,7 @@ def _scan_rust_item_end(text: str, start: int) -> int:
                         tail = _skip_ws_and_comments(text, end)
                         if tail < n and text[tail] in (";", ","):
                             return tail + 1
-                        if _starts_expr_continuation(text, tail):
+                        if _starts_postfix_chain(text, tail):
                             scan_from = end
                         else:
                             return end
