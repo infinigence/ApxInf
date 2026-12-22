@@ -37,10 +37,11 @@ streams, before calling it again. To keep a snapshot, copy the data, for
 example with `transfers::to_cpu(encoder.encode(&pixels, &grids)?)?`.
 Cloning the tensor shares its GPU storage and does not preserve the values.
 
-The encoder reserves the output before cache admission, grows it only for
-larger requests and exposes just the current rows. Full batches write directly
-to this allocation. On partial hits the graph writes missing features to its
-own scratch, then the encoder assembles the requested rows into the output.
+The encoder checks input finiteness before growing the output or retiring
+a captured graph. It reserves the output before cache admission and exposes
+just the current rows. Full batches write directly to this allocation. On
+partial hits the graph writes missing features to its own scratch, then the
+encoder assembles the requested rows into the output.
 The single retained graph profile is rebuilt when its bindings change.
 
 If allocation of an optional retained feature copy reports CUDA out-of-memory,
@@ -61,17 +62,21 @@ On supported SM110 systems with the cuDNN Graph provider, the visual patch
 projection uses the checkpoint's NCDHW layout and rounds the convolution to
 BF16 before bias. Before capture, each image plan reports its required
 workspace. Convolution and attention share the larger of the maximum plan
-requirement and the 64 MiB attention budget on one stream. Transformer blocks use the GPU Welford reduction, FP32 axial
-rotary frequencies, BF16-staged materialized attention, and the GPU linear
-and GELU paths. Each image executes with its own logical extent inside the
-request Graph, sharing the tower scratch with the other images. This keeps
+requirement and the 64 MiB attention budget on one stream. Transformer blocks
+use the GPU Welford reduction, FP32 axial rotary frequencies, BF16-staged
+materialized attention, and the GPU linear and GELU paths.
+
+Axial rotation writes Q and K only. Attention reads V directly
+from the packed QKV projection. The ordered path retains a separate V tensor
+for segmented attention. Each image runs at its own logical shape in the
+request graph, sharing the tower scratch with the other images. This keeps
 feature bytes independent of whether an image is encoded alone or in a packed
 miss batch. Systems without the patch provider retain the ordered GEMM path.
 Its historical measurements and feature discrepancies are documented below.
 
 ## Validation and limits
 
-On 2026-12-21, the borrowed-output implementation on Thor-1 passed the six
+On 2026-12-22, the Q/K-only implementation on Thor-1 passed the six
 frozen cases and the real 3,520-patch case under the original thresholds.
 All seven outputs matched the previous native run byte for byte. A separate
 cache-disabled public call with zero BF16 input `[8192,1536]` and grid
@@ -82,8 +87,8 @@ The maintained ignored test uses an existing real checkpoint, reading only
 visual tensors. It covers cache on/off bitwise parity, only-C encoding,
 CPU/CUDA input immutability, result mutation isolation, graph/eager parity,
 changed-input graph replay, profile replacement, duplicate/order assembly,
-entry/byte eviction, disabled/oversized budgets, output address reuse and
-caller copies after eviction.
+entry/byte eviction, disabled/oversized budgets, output and graph reuse after
+rejecting a larger non-finite input, and caller copies after eviction.
 
 ```bash
 cargo test --release -p apxinf-model --features cuda --lib cuda_qwen35moe::

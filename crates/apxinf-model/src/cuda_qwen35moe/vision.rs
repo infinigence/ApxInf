@@ -215,7 +215,7 @@ pub(crate) struct VisionScratch {
     qkv: Tensor,
     query: Tensor,
     key: Tensor,
-    value: Tensor,
+    value: Option<Tensor>,
     attn: Tensor,
     projected: Tensor,
     mlp_projected: Tensor,
@@ -300,7 +300,11 @@ impl VisionScratch {
             qkv: device_tensor(ctx, &[work_rows, 3 * VISION_HIDDEN], bf16)?,
             query: device_tensor(ctx, &rows, bf16)?,
             key: device_tensor(ctx, &rows, bf16)?,
-            value: device_tensor(ctx, &rows, bf16)?,
+            value: if gpu_math {
+                None
+            } else {
+                Some(device_tensor(ctx, &rows, bf16)?)
+            },
             attn: device_tensor(ctx, &rows, bf16)?,
             projected: device_tensor(ctx, &rows, bf16)?,
             mlp_projected: device_tensor(ctx, &[work_rows, VISION_INTERMEDIATE], bf16)?,
@@ -432,7 +436,11 @@ fn forward_device(
     let heads = vec![patches, VISION_HEADS, VISION_HEAD_DIM];
     let mut query = row_slice(&scratch.query, 0, patches)?.reshape(heads.clone())?;
     let mut key = row_slice(&scratch.key, 0, patches)?.reshape(heads.clone())?;
-    let mut value = row_slice(&scratch.value, 0, patches)?.reshape(heads.clone())?;
+    let mut value = scratch
+        .value
+        .as_ref()
+        .map(|v| row_slice(v, 0, patches)?.reshape(heads.clone()))
+        .transpose()?;
     let mut attention_out = row_slice(&scratch.attn, 0, patches)?.reshape(heads)?;
     let mut projected = row_slice(&scratch.projected, 0, patches)?;
     let mut mlp_projected = row_slice(&scratch.mlp_projected, 0, patches)?;
@@ -481,19 +489,17 @@ fn forward_device(
             gemm_numerics,
         )?;
 
-        let rotary = ops::AxialRopeArgs {
-            qkv: &qkv,
-            bias: None,
-            positions: &positions,
-            query: &mut query,
-            key: &mut key,
-            value: &mut value,
-            theta: 10_000.0,
-            numerics: ops::AxialRopeNumerics::StagedFp32,
-        };
         let scale = (VISION_HEAD_DIM as f64).powf(-0.5) as f32;
         if let PatchProjection::Convolution { frequencies, .. } = &weights.patch {
-            ops::split_qkv_axial_rope_with_frequencies(ctx, rotary, frequencies)?;
+            // cuDNN consumes V directly from the packed projection.
+            ops::split_qk_axial_rope_with_frequencies(
+                ctx,
+                &qkv,
+                &positions,
+                &mut query,
+                &mut key,
+                frequencies,
+            )?;
             scratch.attention.as_ref().unwrap().enqueue(
                 ctx,
                 &query,
@@ -504,11 +510,22 @@ fn forward_device(
                 scale,
             )?;
         } else {
+            let value = value.as_mut().unwrap();
+            let rotary = ops::AxialRopeArgs {
+                qkv: &qkv,
+                bias: None,
+                positions: &positions,
+                query: &mut query,
+                key: &mut key,
+                value,
+                theta: 10_000.0,
+                numerics: ops::AxialRopeNumerics::StagedFp32,
+            };
             ops::split_qkv_axial_rope(ctx, rotary)?;
             let mut attention = ops::SegmentedAttentionArgs::new(
                 &query,
                 &key,
-                &value,
+                value,
                 &mut attention_out,
                 &scratch.offsets,
                 offsets,

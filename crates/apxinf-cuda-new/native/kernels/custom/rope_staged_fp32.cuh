@@ -36,6 +36,7 @@ __global__ void rope_kernel(const __nv_bfloat16*qkv,const int*positions,__nv_bfl
     dst[pair]=__float2bfloat16(__fsub_rn(__fmul_rn(a,c[pair]),__fmul_rn(b,s[pair])));
     dst[half+pair]=__float2bfloat16(__fadd_rn(__fmul_rn(a,s[pair]),__fmul_rn(b,c[pair])));
   }
+  if (!v) return;
   for(int64_t i=threadIdx.x;i<projection;i+=blockDim.x){
     const auto a=qkv[token*3*projection+2*projection+i];
     v[token*projection+i]=bias?__float2bfloat16(__fadd_rn(__bfloat162float(a),__bfloat162float(bias[2*projection+i]))):a;

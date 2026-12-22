@@ -314,6 +314,22 @@ fn staged_axial_rope_matches_independent_rotation_and_preserves_values() {
     phase.replay().unwrap();
     ctx.synchronize().unwrap();
     let outputs = [read(&q), read(&k), read(&v)];
+    let frequencies: Vec<f32> = (0..18).map(|i| 10_000f32.powf(-(i as f32) / 18.)).collect();
+    let frequencies =
+        transfers::to_cuda_on(&ctx, &Tensor::from_f32(vec![18], &frequencies).unwrap()).unwrap();
+    let mut q_only = device(&ctx, vec![4, 1, 72], &vec![0.; 4 * 72]);
+    let mut k_only = device(&ctx, vec![4, 1, 72], &vec![0.; 4 * 72]);
+    ops::split_qk_axial_rope_with_frequencies(
+        &ctx,
+        &qkv,
+        &positions,
+        &mut q_only,
+        &mut k_only,
+        &frequencies,
+    )
+    .unwrap();
+    ctx.synchronize().unwrap();
+    let packed = [read(&q_only), read(&k_only)];
     for token in 0..4 {
         for channel in 0..72 {
             assert_eq!(
@@ -336,6 +352,7 @@ fn staged_axial_rope_matches_independent_rotation_and_preserves_values() {
                     // One BF16 rounding step at magnitude below2; this covers
                     // the independent f64-vs-staged-f32 trigonometric rounding.
                     assert!((actual[token * 72 + index] - want as f32).abs() <= 1. / 128.);
+                    assert!((packed[part][token * 72 + index] - want as f32).abs() <= 1. / 128.);
                 }
             }
         }

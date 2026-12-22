@@ -169,6 +169,15 @@ impl Qwen35VisionEncoder {
         }
         let offsets = image_offsets(grids)?;
         let rows = *offsets.last().unwrap() / 4;
+        // Reject non-finite device inputs before changing the output or its graph.
+        let keys = if self.cache.enabled() {
+            Some(cuda_encoder_cache::image_keys(
+                ctx, pixels, grids, &offsets, true,
+            )?)
+        } else {
+            cuda_encoder_cache::validate_cuda_pixels_finite(ctx, pixels)?;
+            None
+        };
         // A full-batch profile binds the output address. Retire it before growth.
         if self.output.needs_growth(rows, VISION_OUT_HIDDEN)
             && self.session.as_ref().is_some_and(|p| p.scratch.direct)
@@ -177,12 +186,10 @@ impl Qwen35VisionEncoder {
             self.session = None;
         }
         let result = self.output.reserve(ctx, rows, VISION_OUT_HIDDEN)?;
-        if !self.cache.enabled() {
-            cuda_encoder_cache::validate_cuda_pixels_finite(ctx, pixels)?;
+        let Some(keys) = keys else {
             self.run(ctx, pixels, grids, Some(&result))?;
             return Ok(());
-        }
-        let keys = cuda_encoder_cache::image_keys(ctx, pixels, grids, &offsets, true)?;
+        };
         let mut features: Vec<Option<Tensor>> = keys
             .iter()
             .map(|key| self.cache.get(key).cloned())

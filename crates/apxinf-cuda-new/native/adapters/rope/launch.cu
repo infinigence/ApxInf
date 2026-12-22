@@ -291,9 +291,13 @@ void validate_bindings(const apxinf_rope_spec_t& spec,
   const bool partial_mrope =
       spec.semantic == APXINF_ROPE_SEMANTIC_PARTIAL_MROPE;
   const bool single_tensor = spec.semantic == APXINF_ROPE_SEMANTIC_APPLY;
+  const bool packed_v =
+      spec.semantic == APXINF_ROPE_SEMANTIC_SPLIT_QKV_AXIAL &&
+      spec.rotary_convention == APXINF_ROPE_CONVENTION_HALF_SPLIT_AXIAL_FREQUENCIES &&
+      !spec.has_bias;
   if ((!partial_mrope && !single_tensor &&
        (bindings.qkv == nullptr || bindings.q == nullptr ||
-        bindings.k == nullptr || bindings.v == nullptr)) ||
+        bindings.k == nullptr || (!packed_v && bindings.v == nullptr))) ||
       (partial_mrope && bindings.q == nullptr) ||
       (single_tensor && (bindings.qkv == nullptr || bindings.q == nullptr))) {
     throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "missing RoPE binding");

@@ -15,7 +15,7 @@ pub use decode::{
 };
 pub use fixed::*;
 pub use multimodal::{
-    multimodal_rope, split_qkv_axial_rope, split_qkv_axial_rope_with_frequencies,
+    multimodal_rope, split_qk_axial_rope_with_frequencies, split_qkv_axial_rope,
     split_qkv_mrope_cache, AxialRopeArgs, AxialRopeNumerics, MropeCacheArgs, MultimodalRopeArgs,
 };
 pub use partial::{partial_rope, rotary_dim};

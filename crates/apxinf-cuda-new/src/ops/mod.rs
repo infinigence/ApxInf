@@ -107,11 +107,10 @@ pub use rope::{
     execute_fractional_mrope as rope_apply_fractional_mrope,
     execute_fractional_mrope_into as rope_apply_fractional_mrope_into,
     execute_mrope as rope_apply_mrope, multimodal_rope, partial_rope, rms_norm_apply_precomputed,
-    rope, rotary_dim, split_grouped_qkv, split_qkv_axial_rope,
-    split_qkv_axial_rope_with_frequencies, split_qkv_cache, split_qkv_mrope_cache, AxialRopeArgs,
-    AxialRopeNumerics, DecodeRopeArgs, DecodeRotationArgs, DecodeRotationPosition,
-    GroupedQkvRopeArgs, MropeCacheArgs, MultimodalRopeArgs, QkvCacheRopeArgs, RopeArgs,
-    RopeSemantic,
+    rope, rotary_dim, split_grouped_qkv, split_qk_axial_rope_with_frequencies,
+    split_qkv_axial_rope, split_qkv_cache, split_qkv_mrope_cache, AxialRopeArgs, AxialRopeNumerics,
+    DecodeRopeArgs, DecodeRotationArgs, DecodeRotationPosition, GroupedQkvRopeArgs, MropeCacheArgs,
+    MultimodalRopeArgs, QkvCacheRopeArgs, RopeArgs, RopeSemantic,
 };
 pub use sampling::{
     argmax, exponential_race_sample, ArgmaxArgs, ExponentialRaceArgs, EXPONENTIAL_RACE_MAX_TOP_K,

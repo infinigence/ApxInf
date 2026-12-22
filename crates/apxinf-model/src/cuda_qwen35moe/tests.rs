@@ -86,32 +86,6 @@ fn real_visual_encoder_cache_graph_and_output_ownership() -> Result<()> {
             Tensor::from_bf16(vec![values.len() / 1536, 1536], &values)
         };
     let ab = pixels(&[0, 1])?;
-    // Both CPU and CUDA reject non-finite logical pixels before encoder work,
-    // whether cache admission is enabled or disabled.
-    for limits in [
-        DEFAULT_ENCODER_CACHE_LIMITS,
-        CacheLimits {
-            max_entries: 0,
-            max_bytes: 0,
-        },
-    ] {
-        encoder.set_cache_limits(limits)?;
-        let mut bad_values = ab.as_bf16()?.to_vec();
-        bad_values[0] = half::bf16::NAN;
-        let bad = Tensor::from_bf16(ab.shape().clone(), &bad_values)?;
-        assert!(encoder.encode(&bad, &grids[..2]).is_err());
-        let buffer =
-            apxinf_cuda_new::CudaBuffer::alloc(bad.size_in_bytes(), 0).map_err(Error::Cuda)?;
-        buffer
-            .copy_from_host_on(bad.storage().as_cpu().unwrap(), ctx.stream())
-            .map_err(Error::Cuda)?;
-        let bad_gpu = buffer
-            .as_tensor(bad.shape().clone(), bad.dtype())
-            .map_err(Error::Cuda)?;
-        assert!(encoder.encode(&bad_gpu, &grids[..2]).is_err());
-        assert_eq!(encoder.cache_info().encoded_images, 0);
-    }
-    encoder.set_cache_limits(DEFAULT_ENCODER_CACHE_LIMITS)?;
     let initial = ab.storage().as_cpu().unwrap().to_vec();
     let first = encoder.encode(&ab, &grids[..2])?;
     let output_ptr = first.storage().as_gpu().unwrap().ptr();
@@ -192,6 +166,40 @@ fn real_visual_encoder_cache_graph_and_output_ownership() -> Result<()> {
     );
     assert_eq!(encoder.cache_info().graph_replays, before.graph_replays + 1);
     assert_eq!(read(&retained)?, retained_bytes);
+    // A larger rejected input must leave the direct output and graph reusable.
+    let output_ptr = encoder
+        .encode(&abc, &grids)?
+        .storage()
+        .as_gpu()
+        .unwrap()
+        .ptr();
+    let mut bad_values = pixels(&[2, 2])?.as_bf16()?.to_vec();
+    bad_values[0] = half::bf16::NAN;
+    let bad = Tensor::from_bf16(vec![32, 1536], &bad_values)?;
+    let bad_gpu = upload(&ctx, &bad)?;
+    for limits in [
+        DEFAULT_ENCODER_CACHE_LIMITS,
+        CacheLimits {
+            max_entries: 0,
+            max_bytes: 0,
+        },
+    ] {
+        encoder.set_cache_limits(limits)?;
+        encoder.clear_cache()?;
+        let before = encoder.cache_info();
+        for invalid in [&bad, &bad_gpu] {
+            assert!(encoder.encode(invalid, &[grids[2], grids[2]]).is_err());
+            assert_eq!(encoder.cache_info().encoded_images, before.encoded_images);
+        }
+        let retry = encoder.encode(&abc, &grids)?;
+        assert_eq!(retry.storage().as_gpu().unwrap().ptr(), output_ptr);
+        assert_eq!(read(retry)?, actual);
+        assert_eq!(
+            encoder.cache_info().prepared_profiles,
+            before.prepared_profiles
+        );
+        assert_eq!(encoder.cache_info().graph_replays, before.graph_replays + 1);
+    }
     encoder.set_cache_limits(CacheLimits {
         max_entries: 2,
         max_bytes: 128 * 1024 * 1024,
