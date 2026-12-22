@@ -3,6 +3,7 @@
 mod accelerator;
 pub mod asr_trait;
 pub mod auto;
+pub mod cuda_qwen36_scalar;
 pub mod builtin;
 pub mod cuda_cosmos_policy;
 pub mod cuda_cosmos3_edge;
