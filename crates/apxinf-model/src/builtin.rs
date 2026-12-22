@@ -68,6 +68,8 @@ pub fn register_builtin_models() {
     #[cfg(feature = "cuda")]
     crate::cuda_xvla::register_builtin();
     #[cfg(feature = "cuda")]
+    crate::cuda_molmoact2::register_builtin();
+    #[cfg(feature = "cuda")]
     registry::register("cuda_minicpm5", crate::cuda_minicpm5::load);
     #[cfg(feature = "cuda")]
     registry::register("minicpm5-cuda", crate::cuda_minicpm5::load);

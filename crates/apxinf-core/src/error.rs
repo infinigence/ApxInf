@@ -46,6 +46,10 @@ pub enum Error {
     #[error("CUDA error: {0}")]
     Cuda(String),
 
+    /// An existing workspace cannot fit a slice; distinct from device allocation failure.
+    #[error("static inference workspace exhausted: need {required} contiguous bytes, capacity is {capacity} bytes")]
+    WorkspaceExhausted { required: usize, capacity: usize },
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 

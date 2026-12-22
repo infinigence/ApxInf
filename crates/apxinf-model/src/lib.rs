@@ -12,6 +12,7 @@ pub mod cuda_gpt_sovits;
 pub mod cuda_minicpm5;
 pub mod cuda_minimax_h3;
 pub mod cuda_minimax_h3_image;
+pub mod cuda_molmoact2;
 #[cfg(feature = "cuda")]
 pub mod cuda_xvla;
 pub mod d3;

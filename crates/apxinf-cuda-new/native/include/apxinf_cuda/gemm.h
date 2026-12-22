@@ -16,7 +16,11 @@ apxinf_status_t apxinf_gemm_nvfp4_gemv(
 
 typedef struct apxinf_gemm_execution* apxinf_gemm_execution_t;
 
-/* weight_layout is model-owned state for an initially unprepared B (layout 0).
+/* Prepare, enqueue and destroy an execution on the same host thread. Keep
+   execution resources alive until pending work and dependent graph replay
+   finish; graphs using shared scratch must replay on the bound stream.
+
+   weight_layout is model-owned state for an initially unprepared B (layout 0).
    Prepare selects a kernel, packs through a local temporary, and writes back
    before returning an execution. On writeback failure it becomes INVALID.
    Canonical callers use layout 4 and may pass nullptr; their B is never changed. */

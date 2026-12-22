@@ -161,42 +161,73 @@ fn read_index(index_path: &Path) -> Result<(SafetensorsIndex, BTreeSet<String>),
 pub fn load_native_sharded(
     index_path: &Path,
 ) -> Result<(HashMap<String, Tensor>, HashMap<String, String>), String> {
-    let (index, shards) = read_index(index_path)?;
-    let parent = index_path.parent().unwrap_or_else(|| Path::new("."));
-    let mut tensors = HashMap::with_capacity(index.weight_map.len());
+    let mut tensors = HashMap::new();
     let mut metadata = HashMap::new();
-
-    for shard in shards {
-        let (shard_tensors, shard_metadata) = load_native(&parent.join(&shard))?;
+    visit_indexed_shards(index_path, false, &|e| e, |shard_tensors, shard_metadata| {
+        tensors.extend(shard_tensors);
         metadata.extend(shard_metadata);
-        for (name, tensor) in shard_tensors {
-            let Some(expected_shard) = index.weight_map.get(&name) else {
-                continue;
-            };
-            if expected_shard != &shard {
-                return Err(format!(
-                    "tensor `{name}` was found in `{shard}`, index assigns it to `{expected_shard}`"
-                ));
-            }
-            if tensors.insert(name.clone(), tensor).is_some() {
-                return Err(format!("duplicate indexed tensor `{name}`"));
-            }
-        }
-    }
-    let missing = index
-        .weight_map
-        .keys()
-        .filter(|name| !tensors.contains_key(*name))
-        .take(8)
-        .cloned()
-        .collect::<Vec<_>>();
-    if !missing.is_empty() {
-        return Err(format!(
-            "SafeTensors shards are missing indexed tensors: {}",
-            missing.join(", ")
-        ));
-    }
+        Ok(())
+    })?;
     Ok((tensors, metadata))
+}
+
+type TensorMap = HashMap<String, Tensor>;
+type Metadata = HashMap<String, String>;
+
+/// Visit native tensors one shard at a time. An index is authoritative: reject
+/// unindexed tensors, tensors in the wrong shard, and missing indexed tensors.
+/// The visitor may consume a shard before an error is found in a later shard.
+pub fn visit_native_shards<E>(
+    path: &Path,
+    format_error: impl Fn(String) -> E,
+    mut visit: impl FnMut(TensorMap) -> Result<(), E>,
+) -> Result<(), E> {
+    let resolved = resolve_checkpoint(path).map_err(&format_error)?;
+    if is_index(&resolved) {
+        visit_indexed_shards(&resolved, true, &format_error, |tensors, _| visit(tensors))
+    } else {
+        let (tensors, _) = load_native(&resolved)
+            .map_err(|e| format_error(format!("load {}: {e}", resolved.display())))?;
+        visit(tensors)
+    }
+}
+
+fn visit_indexed_shards<E>(
+    index_path: &Path,
+    strict: bool,
+    format_error: &impl Fn(String) -> E,
+    mut visit: impl FnMut(TensorMap, Metadata) -> Result<(), E>,
+) -> Result<(), E> {
+    let (index, shards) = read_index(index_path).map_err(format_error)?;
+    let parent = index_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut seen = std::collections::HashSet::with_capacity(index.weight_map.len());
+    for shard in shards {
+        let path = parent.join(&shard);
+        let (mut tensors, metadata) = load_native(&path)
+            .map_err(|e| format_error(format!("load {}: {e}", path.display())))?;
+        if !strict {
+            tensors.retain(|name, _| index.weight_map.contains_key(name));
+        }
+        for name in tensors.keys() {
+            let (indexed_name, expected_shard) = index.weight_map.get_key_value(name)
+                .ok_or_else(|| format_error(format!("unindexed tensor `{name}` in `{shard}`")))?;
+            if expected_shard != &shard {
+                return Err(format_error(format!(
+                    "tensor `{name}` was found in `{shard}`, index assigns it to `{expected_shard}`"
+                )));
+            }
+            seen.insert(indexed_name);
+        }
+        visit(tensors, metadata)?;
+    }
+    let missing = index.weight_map.keys().filter(|name| !seen.contains(name))
+        .take(8).cloned().collect::<Vec<_>>();
+    if !missing.is_empty() {
+        return Err(format_error(format!(
+            "SafeTensors shards are missing indexed tensors: {}", missing.join(", ")
+        )));
+    }
+    Ok(())
 }
 
 fn load_impl(
@@ -551,6 +582,38 @@ mod tests {
                 directory.path().join("model-00002-of-00002.safetensors"),
             ]
         );
+    }
+
+    #[test]
+    fn test_visit_native_shards_enforces_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.safetensors");
+        let b = dir.path().join("b.safetensors");
+        let index = dir.path().join("model.safetensors.index.json");
+        let write_index = |map: &str| std::fs::write(&index, format!(r#"{{"weight_map":{map}}}"#)).unwrap();
+        let weight_a = ("a", DType::F32, &[1][..], &[0, 0, 0, 0][..]);
+        let weight_b = ("b", DType::F32, &[1][..], &[0, 0, 0, 0][..]);
+        std::fs::write(&a, make_safetensors(&[weight_a])).unwrap();
+        write_index(r#"{"a":"a.safetensors","b":"b.safetensors"}"#);
+        let visit = || {
+            let mut visited = Vec::new();
+            visit_native_shards(dir.path(), |e| e, |tensors| {
+                assert_eq!(tensors.len(), 1);
+                visited.extend(tensors.into_keys());
+                Ok(())
+            })?;
+            Ok::<_, String>(visited)
+        };
+        std::fs::write(&b, make_safetensors(&[weight_b])).unwrap();
+        assert_eq!(visit().unwrap(), ["a", "b"]);
+        std::fs::write(&b, make_safetensors(&[weight_a, weight_b])).unwrap();
+        assert!(visit().unwrap_err().contains("index assigns it to `a.safetensors`"));
+        write_index(r#"{"b":"b.safetensors"}"#);
+        assert!(visit().unwrap_err().contains("unindexed tensor `a`"));
+        assert_eq!(load_native_path(dir.path()).unwrap().0.len(), 1);
+        std::fs::write(&b, make_safetensors(&[weight_b])).unwrap();
+        write_index(r#"{"a":"a.safetensors","b":"b.safetensors","missing":"b.safetensors"}"#);
+        assert!(visit().unwrap_err().contains("missing indexed tensors: missing"));
     }
 
     #[test]

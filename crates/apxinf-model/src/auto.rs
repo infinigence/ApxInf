@@ -57,6 +57,10 @@ pub struct LoadOptions {
     pub model_variant: Option<String>,
     /// Legacy selection for model families not yet migrated to model_variant.
     pub precision: ModelPrecision,
+    /// Execution policy for VLA runtimes that support choosing how to build
+    /// their implicit plans. `None` leaves the choice to the model family;
+    /// [`AutoModel::load_model`] rejects explicit policies on other runtimes.
+    pub execution_policy: Option<ExecutionPolicy>,
     /// Optional text-model weight dtype. `None` preserves checkpoint dtype
     /// (except CPU backends, which currently require f32).
     pub text_weight_dtype: Option<DType>,
@@ -77,13 +81,6 @@ pub struct LoadOptions {
     /// on recipe misses during preparation or first execution. When false,
     /// missing records resolve once to a safe inference fallback.
     pub autotune: bool,
-    /// Execution-policy override for the loader that reads it. Today that is
-    /// the Cosmos3-Edge loader only (`cuda_cosmos3_edge/load.rs`), which
-    /// defaults to `PreferGraph`; `None` keeps that default. Every other
-    /// loader ignores this field and applies its own default policy, so a
-    /// caller that needs a specific policy for another family passes it per
-    /// plan through `VlaRuntime::prepare_with_policy` / `prepare_for`.
-    pub execution_policy: Option<ExecutionPolicy>,
     /// Maximum number of fixed-length d3 text profiles retained in memory
     /// (CUDA Graphs on CUDA, compiled MLX callables on Metal). `None` uses the
     /// d3 runtime's safe default.
@@ -624,6 +621,12 @@ impl AutoModel {
             )));
         }
 
+        if options.execution_policy.is_some() && !supports_execution_policy(model_name, device) {
+            return Err(Error::Other(format!(
+                "model {model_name} does not support execution_policy on {device}"
+            )));
+        }
+
         if matches!(device, Device::Dcu(_)) || model_name == "pi05-dcu" {
             if !matches!(device, Device::Dcu(_)) || !matches!(model_name, "pi05" | "pi05-dcu") {
                 return Err(Error::UnsupportedDevice(device));
@@ -697,6 +700,16 @@ impl AutoModel {
             return crate::cuda_minimax_h3_image::load::load_with_cuda_new(path, device, options);
             #[cfg(not(feature = "cuda"))]
             return Err(Error::Other("MiniMax-H3-Image requires CUDA support".into()));
+        }
+
+        if matches!(
+            model_name,
+            "molmoact2" | "molmoact2-cuda" | "cuda_molmoact2"
+        ) {
+            #[cfg(feature = "cuda")]
+            return crate::cuda_molmoact2::load::load_with_cuda_new(path, device, options);
+            #[cfg(not(feature = "cuda"))]
+            return Err(Error::Other("MolmoAct2 requires CUDA support".into()));
         }
 
         register_builtin_models();
@@ -949,6 +962,16 @@ fn family_name(model_name: &str) -> &str {
 // Admission only: supported variant names and precision semantics are owned by
 // each family loader, not a second central implementation registry. A Metal
 // request reaches only a registered `metal_` factory, which parses its variant.
+/// Only admit an explicit policy for loaders that wire it into their implicit runner.
+fn supports_execution_policy(model_name: &str, device: Device) -> bool {
+    cfg!(feature = "cuda")
+        && matches!(device, Device::Cuda(_))
+        && matches!(
+            model_name,
+            "molmoact2" | "molmoact2-cuda" | "cuda_molmoact2" | "cosmos3-edge" | "cuda_cosmos3_edge"
+        )
+}
+
 fn supports_model_variant(model_name: &str, device: Device) -> bool {
     matches!(
         family_name(model_name),
@@ -978,6 +1001,8 @@ fn supports_model_variant(model_name: &str, device: Device) -> bool {
             | "cuda_cosmos_policy"
             | "minimax-h3-image"
             | "cuda_minimax_h3_image"
+            | "molmoact2"
+            | "cuda_molmoact2"
             | "minimax-h3"
             | "cuda_minimax_h3"
     ) || matches!(device, Device::Metal(_))
@@ -1021,6 +1046,41 @@ mod tests {
                     "{family}/{variant}: {error}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn explicit_execution_policy_is_rejected_before_unsupported_load() {
+        for (name, device) in [
+            ("pi05", Device::Cpu),
+            ("pi05", Device::Cuda(0)),
+            ("pi05-cuda", Device::Cuda(0)),
+            ("pi05-hip", Device::Hip(0)),
+            ("pi05", Device::Dcu(0)),
+            ("pi05-dcu", Device::Dcu(0)),
+            ("molmoact2", Device::Cpu),
+            ("cosmos3-edge", Device::Metal(0)),
+        ] {
+            for policy in [ExecutionPolicy::Eager, ExecutionPolicy::PreferGraph, ExecutionPolicy::RequireGraph] {
+                let options = LoadOptions {
+                    model_name: Some(name.into()),
+                    execution_policy: Some(policy),
+                    ..LoadOptions::default()
+                };
+                let error = AutoModel::load_model(device, "checkpoint-must-not-be-opened", &options)
+                    .err()
+                    .expect("unsupported explicit execution policy must fail");
+                assert_eq!(error.to_string(), Error::Other(format!(
+                    "model {name} does not support execution_policy on {device}"
+                )).to_string());
+            }
+        }
+    }
+
+    #[test]
+    fn cuda_execution_policy_admission_matches_consuming_loaders() {
+        for name in ["molmoact2", "molmoact2-cuda", "cuda_molmoact2", "cosmos3-edge", "cuda_cosmos3_edge"] {
+            assert_eq!(supports_execution_policy(name, Device::Cuda(0)), cfg!(feature = "cuda"), "{name}");
         }
     }
 
@@ -1206,6 +1266,36 @@ mod tests {
     fn cosmos_policy_admits_every_spelling_of_its_family() {
         for name in ["cosmos-policy", "cosmos-policy-cuda", "cuda_cosmos_policy"] {
             assert!(supports_model_variant(name, Device::Cuda(0)), "{name}");
+        }
+    }
+
+    /// MolmoAct2 answers under every spelling of its family, and an explicit `model_variant` passes the
+    /// central admission and reaches the family loader, which alone decides what it accepts: `bf16` goes on
+    /// to read the checkpoint config (missing in the empty directory), another variant is rejected by the
+    /// loader with its own message, never by the central check.
+    #[test]
+    fn molmoact2_admits_every_spelling_and_leaves_the_variant_to_its_loader() {
+        for name in ["molmoact2", "molmoact2-cuda", "cuda_molmoact2"] {
+            assert!(supports_model_variant(name, Device::Cuda(0)), "{name}");
+            let path = temporary_directory("molmoact2-admission");
+            for (variant, family_error) in [("bf16", "MolmoAct2 config:"), ("fp16", "only the BF16 profile")] {
+                let options = LoadOptions {
+                    model_name: Some(name.into()),
+                    model_variant: Some(variant.into()),
+                    ..LoadOptions::default()
+                };
+                let error = match AutoModel::load_model(Device::Cuda(0), &path, &options) {
+                    Ok(_) => panic!("an empty directory cannot load as MolmoAct2"),
+                    Err(error) => error.to_string(),
+                };
+                assert!(
+                    !error.contains("does not yet support model_variant"),
+                    "model_name={name} model_variant={variant} was rejected before the family loader: {error}"
+                );
+                let expected = if cfg!(feature = "cuda") { family_error } else { "requires CUDA support" };
+                assert!(error.contains(expected), "model_name={name} model_variant={variant}: {error}");
+            }
+            std::fs::remove_dir_all(path).unwrap();
         }
     }
 
