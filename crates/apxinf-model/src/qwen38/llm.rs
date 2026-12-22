@@ -96,10 +96,9 @@ impl Qwen38 {
         let Device::Cuda(ordinal) = device else {
             return Err(Error::Other("qwen38 requires a CUDA device".into()));
         };
-        let capacity = kv_capacity
-            .checked_next_power_of_two()
-            .filter(|_| kv_capacity > 0)
-            .ok_or_else(|| Error::Other("invalid qwen38 KV allocation capacity".into()))?;
+        if kv_capacity == 0 {
+            return Err(Error::Other("invalid qwen38 KV allocation capacity".into()));
+        }
         // The remaining kernel-path selectors are getenv() switches inside the
         // cuda-new native code. They are part of this model's validated
         // execution (the acceptance md5 was produced with exactly these), so
@@ -130,7 +129,7 @@ impl Qwen38 {
             .map(|_| model::GdnState::new(&ctx))
             .collect();
         let kv_caches: Vec<model::KvCache> = (0..LAYERS / FULL_ATTENTION_INTERVAL)
-            .map(|_| model::KvCache::new(&ctx, capacity))
+            .map(|_| model::KvCache::new(&ctx, kv_capacity))
             .collect();
         let scratch = model::Scratch::new(&ctx);
 

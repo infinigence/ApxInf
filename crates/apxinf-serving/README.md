@@ -33,8 +33,9 @@ settings override them.
 For CPU/CUDA Llama, Qwen3-VL, and CUDA Qwen38, `--max-kv-cache-capacity`
 sets the total prompt and generation capacity at model load. The default is
 4096 tokens, capped by a smaller checkpoint limit. Explicit values must be
-positive and within the checkpoint limit when it is declared. Qwen38 may pad
-its physical allocation while enforcing the configured token limit.
+positive and within the checkpoint limit when it is declared. All three models
+preallocate exactly that many KV token slots, including for capacities that
+are not powers of two.
 
 `--max-input-tokens` limits the rendered prompt, including expanded image
 tokens, and defaults to 4096.
