@@ -143,7 +143,12 @@ cache occurs before timing.
 ### Controlled partial-hit HTTP demo
 
 `benchmarks/serving/encoder_cache_http.py` accepts three fixed JPEG/PNG files,
-a running server URL, the server log and a frozen recipe directory. Enable
+a running server URL, the server log and a frozen recipe directory. Start a
+fresh server per arm with a new, dedicated log capturing stderr from startup.
+Set `APXINF_GEMM_REPORT=1` and `APXINF_ATTENTION_REPORT=1` and disable online
+tuning. The benchmark records selection counts in `recipe_sources`. Missing
+reports, fallback, or any source other than `recipe` and `memory-recipe` cause
+a nonzero exit without latency medians. Keep tuning logs separate. Enable
 `APXINF_QWEN38_ENCODER_CACHE_REPORT=1` on the server to record actual encoded
 image counts, hit/miss/eviction counts, retained bytes and encoder elapsed wall
 time (including hashing/readback/copy overhead).

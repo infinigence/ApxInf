@@ -8,10 +8,12 @@ Start the same binary separately with frozen recipes and no online autotuning.
 """
 import argparse
 import base64
+from collections import Counter
 import hashlib
 import json
 import mimetypes
 from pathlib import Path
+import re
 import statistics
 import time
 import urllib.request
@@ -28,6 +30,28 @@ def recipe_identity(directory):
         digest.update(str(path.relative_to(directory)).encode())
         digest.update(path.read_bytes())
     return {'records': len(files), 'sha256': digest.hexdigest()}
+
+
+def recipe_sources(log):
+    # Preparation can precede the first HTTP request. Graph replays need not
+    # emit another selection, so inspect the entire dedicated server log.
+    counts = {'gemm': Counter(), 'attention': Counter()}
+    with log.open() as source:
+        for line in source:
+            match = re.search(r'\[apxinf-(gemm|attention)\]', line)
+            if match:
+                selection = re.search(r'\bsource=(\S+)', line)
+                counts[match[1]][selection[1] if selection else 'unknown'] += 1
+    return counts
+
+
+def check_recipe_sources(counts):
+    for operator, sources in counts.items():
+        if not sources:
+            raise RuntimeError(f'no {operator} selections; enable APXINF_{operator.upper()}_REPORT=1')
+        unexpected = set(sources) - {'recipe', 'memory-recipe'}
+        if unexpected:
+            raise RuntimeError(f'{operator} used non-frozen sources: {sorted(unexpected)}')
 
 
 class Workload:
@@ -155,13 +179,16 @@ def run(args):
     measured = [r for r in report['requests'] if not r['warmup']]
     if any(r['signature'] != ordinary['signature'] for r in measured):
         raise RuntimeError('greedy result or token counts changed across repeats')
-    report['http_median_seconds'] = statistics.median(r['seconds'] for r in measured)
-    report['encoder_median_ms'] = statistics.median(r['encoder']['elapsed_ms'] for r in measured)
     report['recipes_after'] = recipe_identity(args.recipes)
     report['recipes_unchanged'] = before == report['recipes_after']
+    report['recipe_sources'] = recipe_sources(args.server_log)
     save()
     if not report['recipes_unchanged']:
         raise RuntimeError('recipe set changed during normal inference')
+    check_recipe_sources(report['recipe_sources'])
+    report['http_median_seconds'] = statistics.median(r['seconds'] for r in measured)
+    report['encoder_median_ms'] = statistics.median(r['encoder']['elapsed_ms'] for r in measured)
+    save()
     return report
 
 
