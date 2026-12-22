@@ -46,8 +46,15 @@ fn workspace_capacity(seq: usize) -> usize {
 
 #[cfg(test)]
 thread_local! {
-    static ALLOC_FAIL_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-    static ALLOC_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static ALLOC_FAIL_AT: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+    pub(crate) static ALLOC_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn inject_real_prefill_oom_at(n: usize) {
+    ALLOC_COUNT.with(|c| c.set(0));
+    ALLOC_FAIL_AT.with(|f| f.set(Some(n)));
 }
 
 fn counted_alloc(bytes: usize, device_id: usize, zero: bool) -> Result<CudaBuffer> {
@@ -60,7 +67,10 @@ fn counted_alloc(bytes: usize, device_id: usize, zero: bool) -> Result<CudaBuffe
         });
         if ALLOC_FAIL_AT.with(|f| f.get()) == Some(n) {
             ALLOC_FAIL_AT.with(|f| f.set(None));
-            return Err(Error::Cuda("injected prefill alloc failure".into()));
+            // Real cudaMalloc OOM (error 2), not a synthetic Err. The sticky
+            // last-error must be cleared by `CudaBuffer::alloc` or the next
+            // embedding launch check reports this failure as its own.
+            return CudaBuffer::alloc(1usize << 40, device_id).map_err(Error::Cuda);
         }
     }
     if zero {
@@ -929,8 +939,9 @@ mod workspace_tests {
         ALLOC_COUNT.with(|c| c.set(0));
         ALLOC_FAIL_AT.with(|f| f.set(Some(3)));
         let error = ws.ensure(ctx.device_id(), 256, false).unwrap_err();
+        let message = error.to_string();
         assert!(
-            error.to_string().contains("injected prefill alloc failure"),
+            message.contains("CUDA error 2") || message.to_lowercase().contains("memory"),
             "{error}"
         );
         assert_eq!(ws.cap, 128);
