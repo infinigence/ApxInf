@@ -115,14 +115,14 @@ enum Commands {
         #[arg(long)]
         system: Option<String>,
 
-        /// Device to run inference on (cpu, cuda[:N], or metal[:N]; mlx is an alias)
+        /// Device to run inference on (cpu, cuda[:N], dcu[:N], metal[:N], or htp)
         #[arg(short, long, default_value = "cpu")]
         device: String,
 
         /// Weight dtype ("fp32" or "bf16"). On CUDA, "bf16" halves weight-
-        /// bandwidth and enables the bf16 fast path. Ignored on CPU.
-        #[arg(long, default_value = "fp32")]
-        dtype: String,
+        /// bandwidth and enables the bf16 fast path. Omit on HTP.
+        #[arg(long)]
+        dtype: Option<String>,
     },
 
     /// Run a decision model and print scored codes
@@ -387,7 +387,7 @@ fn main() {
                 !no_eos_stop,
                 system.as_deref(),
                 device,
-                &dtype,
+                dtype.as_deref(),
                 sample,
                 greedy,
                 temperature,
@@ -659,8 +659,9 @@ fn parse_device(spec: &str) -> Result<Device, String> {
         "cuda" | "gpu" => Ok(Device::Cuda(index)),
         "dcu" => Ok(Device::Dcu(index)),
         "metal" | "mlx" => Ok(Device::Metal(index)),
+        "htp" if index == 0 => Ok(Device::Htp),
         _ => Err(format!(
-            "Unknown device '{spec}'; use cpu, cuda:N, dcu:N, or metal:N (mlx:N is an alias)"
+            "Unknown device '{spec}'; use cpu, cuda:N, dcu:N, metal:N (mlx:N is an alias), or htp"
         )),
     }
 }
@@ -1220,7 +1221,7 @@ fn run_generate(
     eos_stop: bool,
     system_prompt: Option<&str>,
     device: Device,
-    dtype: &str,
+    dtype: Option<&str>,
     sample: bool,
     greedy: bool,
     temperature: Option<f32>,
@@ -1252,6 +1253,26 @@ fn run_generate(
         || template_options
             .as_ref()
             .is_some_and(|options| options.contains_key("tools")));
+    let htp = device == Device::Htp;
+    if htp {
+        if !cfg!(all(
+            feature = "android-htp",
+            target_os = "android",
+            target_arch = "aarch64"
+        )) {
+            return Err("HTP requires an Android arm64 build with --features android-htp".into());
+        }
+        if model_name_override != Some("minicpm5")
+            || model_dir.extension().and_then(|s| s.to_str()) != Some("gguf")
+        {
+            return Err(
+                "HTP requires --model-name minicpm5 and a MiniCPM5 Q4_K_M .gguf file".into(),
+            );
+        }
+        if dtype.is_some() {
+            return Err("omit --dtype for HTP; the GGUF supplies the packed weight types".into());
+        }
+    }
     let model_name = match model_name_override {
         Some(name) => name.to_owned(),
         None => AutoModel::detect_model_name(model_dir)
@@ -1266,7 +1287,12 @@ fn run_generate(
         return Err(format!("Model `{model_name}` does not support image input"));
     }
 
-    let tokenizer_path = model_dir.join("tokenizer.json");
+    let tokenizer_root = if htp {
+        model_dir.parent().unwrap_or_else(|| std::path::Path::new("."))
+    } else {
+        model_dir.as_path()
+    };
+    let tokenizer_path = tokenizer_root.join("tokenizer.json");
     println!("Loading tokenizer from {:?}...", tokenizer_path);
     let tok = Tokenizer::from_file(&tokenizer_path)
         .map_err(|error| format!("Failed to load tokenizer: {error}"))?;
@@ -1299,18 +1325,31 @@ fn run_generate(
             .map_err(|error| format!("Invalid processor output: {error}"))?;
         (tokens, Some((pixels, vec![grid])))
     } else {
-        let tokens = encode_prompt(&tok, prompt, system_prompt, template_options.as_ref())
-            .map_err(|error| format!("Failed to encode prompt: {error}"))?;
+        let tokens = if htp {
+            encode_minicpm5_prompt(&tok, prompt, system_prompt, template_options.as_ref())?
+        } else {
+            encode_prompt(&tok, prompt, system_prompt, template_options.as_ref())
+                .map_err(|error| format!("Failed to encode prompt: {error}"))?
+        };
         (tokens, None)
     };
 
-    let text_weight_dtype = match dtype.to_ascii_lowercase().as_str() {
-        "fp32" | "f32" => Some(DType::F32),
-        "bf16" => Some(DType::BF16),
-        other => {
-            return Err(format!(
-                "Unsupported text weight dtype `{other}`; use fp32 or bf16"
-            ))
+    let dtype_label = if htp {
+        "checkpoint-native"
+    } else {
+        dtype.unwrap_or("fp32")
+    };
+    let text_weight_dtype = if htp {
+        None
+    } else {
+        match dtype_label.to_ascii_lowercase().as_str() {
+            "fp32" | "f32" => Some(DType::F32),
+            "bf16" => Some(DType::BF16),
+            other => {
+                return Err(format!(
+                    "Unsupported text weight dtype `{other}`; use fp32 or bf16"
+                ))
+            }
         }
     };
     let generation_overrides = override_generation_config
@@ -1329,7 +1368,7 @@ fn run_generate(
     };
 
     println!(
-        "Loading {model_name} from {:?}... (dtype: {dtype})",
+        "Loading {model_name} from {:?}... (dtype: {dtype_label}, device: {device})",
         model_dir
     );
     let mut model = AutoModel::load_model(device, model_dir, &options)
@@ -1677,6 +1716,37 @@ fn run_decide(
         );
     }
     Ok(())
+}
+
+fn encode_minicpm5_prompt(
+    tokenizer: &Tokenizer,
+    prompt: &str,
+    system: Option<&str>,
+    options: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Result<Vec<u32>, String> {
+    if !tokenizer.has_chat_template() {
+        return Err(
+            "MiniCPM5 HTP CLI requires the official chat_template.jinja beside tokenizer.json"
+                .into(),
+        );
+    }
+    let mut messages = Vec::new();
+    if let Some(system) = system {
+        messages.push(ChatMessage::system(system));
+    }
+    messages.push(ChatMessage::user(prompt));
+    let empty = serde_json::Map::new();
+    let rendered = tokenizer
+        .apply_chat_template_with_options(&messages, options.unwrap_or(&empty))
+        .map_err(|error| format!("MiniCPM5 chat template: {error}"))?;
+    // The template includes BOS; do not run the HF BOS postprocessor again.
+    let ids = tokenizer
+        .encode_with_special_tokens(&rendered, false)
+        .map_err(|error| format!("MiniCPM5 tokenizer: {error}"))?;
+    if ids.first() != Some(&0) || ids.get(1) == Some(&0) {
+        return Err("MiniCPM5 chat template must emit one leading BOS (ID 0)".into());
+    }
+    Ok(ids)
 }
 
 fn encode_prompt(

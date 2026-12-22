@@ -1,0 +1,413 @@
+//! Optional on-device contract test. Run the Android test executable with the
+//! v79 skeleton discoverable and APXINF_MINICPM5_GGUF pointing to the model.
+#![cfg(all(
+    feature = "android-htp",
+    target_os = "android",
+    target_arch = "aarch64"
+))]
+
+use apxinf_core::Device;
+use apxinf_htp::{MAX_BATCH, WIDE_BATCH};
+use apxinf_model::{AutoModel, LlmInput, LoadOptions};
+
+const CHUNK: usize = MAX_BATCH;
+
+const TOKENS: [u32; 4] = [0, 29, 70, 1024];
+
+fn logits_fingerprint(rows: &[f32]) -> u64 {
+    rows.iter()
+        .flat_map(|x| x.to_le_bytes())
+        .fold(0xcbf29ce484222325u64, |h, byte| {
+            (h ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+        })
+}
+
+fn print_fingerprint(rows: &[f32]) {
+    println!("HTP_PUBLIC_LOGITS_FNV={:016x}", logits_fingerprint(rows));
+}
+
+fn rel_l2_cosine(actual: &[f32], reference: &[f32]) -> (f64, f64) {
+    assert_eq!(actual.len(), reference.len());
+    let (mut diff2, mut a2, mut r2, mut dot) = (0f64, 0f64, 0f64, 0f64);
+    for (&a, &r) in actual.iter().zip(reference) {
+        let (a, r) = (f64::from(a), f64::from(r));
+        diff2 += (a - r) * (a - r);
+        a2 += a * a;
+        r2 += r * r;
+        dot += a * r;
+    }
+    let rel = (diff2 / r2.max(f64::MIN_POSITIVE)).sqrt();
+    let cos = dot / (a2.sqrt() * r2.sqrt()).max(f64::MIN_POSITIVE);
+    (rel, cos)
+}
+
+fn assert_batch_single_close(actual: &[f32], reference: &[f32], tag: &str) {
+    assert!(actual.iter().all(|x| x.is_finite()));
+    let (rel, cos) = rel_l2_cosine(actual, reference);
+    assert!(rel <= 0.15, "{tag}: rel_l2={rel}");
+    assert!(cos >= 0.990, "{tag}: cosine={cos}");
+    println!("HTP_BATCH_TOLERANCE_PASS {tag} rel_l2={rel:.6} cos={cos:.8}");
+}
+
+#[test]
+#[ignore = "requires a v79 Android phone and official MiniCPM5-2B Q4_K_M GGUF"]
+fn minicpm5_native_htp_worker_fingerprint() -> Result<(), Box<dyn std::error::Error>> {
+    let path = std::env::var_os("APXINF_MINICPM5_GGUF").expect("set APXINF_MINICPM5_GGUF");
+    let options = LoadOptions {
+        model_name: Some("minicpm5".into()),
+        ..Default::default()
+    };
+    let mut loaded = AutoModel::load_model(Device::Htp, &path, &options)?;
+    let model = loaded.text_mut()?;
+    let logits = model.forward(&TOKENS, 0)?;
+    let rows = logits.as_f32()?;
+    assert_eq!(rows.len(), TOKENS.len() * model.vocab_size());
+    assert!(rows.iter().all(|x| x.is_finite()) && rows.iter().any(|&x| x != 0.0));
+    print_fingerprint(rows);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a v79 Android phone and official MiniCPM5-2B Q4_K_M GGUF"]
+fn minicpm5_native_htp_length_contracts() -> Result<(), Box<dyn std::error::Error>> {
+    let path = std::env::var_os("APXINF_MINICPM5_GGUF").expect("set APXINF_MINICPM5_GGUF");
+    let options = LoadOptions {
+        model_name: Some("minicpm5".into()),
+        ..Default::default()
+    };
+    let mut loaded = AutoModel::load_model(Device::Htp, &path, &options)?;
+    let model = loaded.text_mut()?;
+    let vocab = model.vocab_size();
+    for len in [27usize, 33, 64, 128] {
+        let ids: Vec<u32> = (0..len).map(|i| ((i * 37 + 29) % 1024) as u32).collect();
+        model.reset();
+        let full = model.forward(&ids, 0)?;
+        let full_rows = full.as_f32()?;
+        assert_eq!(full_rows.len(), len * vocab);
+        assert!(full_rows.iter().all(|x| x.is_finite()) && full_rows.iter().any(|&x| x != 0.0));
+        let full_last = &full_rows[(len - 1) * vocab..];
+        model.reset();
+        let prefilled = model.prefill(LlmInput::text(&ids))?;
+        assert_eq!(prefilled.as_f32()?, full_last, "prefill len={len}");
+        model.reset();
+        let prefix = model.prefill(LlmInput::text(&ids[..len - 1]))?;
+        assert!(prefix.as_f32()?.iter().all(|x| x.is_finite()));
+        let decoded = model.forward(&ids[len - 1..], (len - 1) as u32)?;
+        let decoded_row = decoded.as_f32()?;
+        if len % CHUNK == 1 {
+            // The last token runs the single-token path in both calls.
+            assert_eq!(decoded_row, full_last, "prefix+decode len={len}");
+        } else {
+            // Batch projections use int8-quantized activations, so the
+            // single-token last step is checked with the Gate2 tolerance.
+            assert_batch_single_close(decoded_row, full_last, &format!("len={len}"));
+        }
+        println!(
+            "HTP_LENGTH_LOGITS_FNV len={len} full={:016x} prefill={:016x} prefix={:016x} decode={:016x}",
+            logits_fingerprint(full_rows),
+            logits_fingerprint(prefilled.as_f32()?),
+            logits_fingerprint(prefix.as_f32()?),
+            logits_fingerprint(decoded_row),
+        );
+        println!("HTP_LENGTH_CONTRACT_PASS len={len}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a v79 Android phone and official MiniCPM5-2B Q4_K_M GGUF"]
+fn minicpm5_native_htp_forward_reset_prefill() -> Result<(), Box<dyn std::error::Error>> {
+    let path = std::env::var_os("APXINF_MINICPM5_GGUF").expect("set APXINF_MINICPM5_GGUF");
+    let options = LoadOptions {
+        model_name: Some("minicpm5".into()),
+        ..Default::default()
+    };
+    let mut loaded = AutoModel::load_model(Device::Htp, &path, &options)?;
+    assert_eq!(
+        loaded.generation_defaults()?.eos_token_ids,
+        Some(vec![1, 130073])
+    );
+    // A second graph in the same process must fail without affecting the first.
+    let err = AutoModel::load_model(Device::Htp, &path, &options)
+        .err()
+        .expect("second live HTP session unexpectedly opened");
+    assert!(err.to_string().contains("one HTP graph"));
+    let model = loaded.text_mut()?;
+    assert_eq!(model.sequence_capacity(), Some(512));
+    assert_eq!(model.backend().device(), Device::Cpu); // sampling only
+    let vocab = model.vocab_size();
+    let tokens = TOKENS;
+    assert!(model.forward(&[vocab as u32], 0).is_err());
+    assert!(model.forward(&tokens, 1).is_err());
+    let full = model.forward(&tokens, 0)?;
+    assert_eq!(full.device(), Device::Cpu);
+    let rows = full.as_f32()?;
+    assert_eq!(rows.len(), tokens.len() * vocab);
+    print_fingerprint(rows);
+    let last = rows.rchunks_exact(vocab).next().unwrap();
+    assert!(last.iter().any(|&x| x != 0.0));
+    model.reset();
+    for (pos, &id) in tokens.iter().enumerate() {
+        let row = model.forward(&[id], pos as u32)?;
+        let got = row.as_f32()?;
+        assert!(got.iter().all(|x| x.is_finite()));
+        let expected = &rows[pos * vocab..(pos + 1) * vocab];
+        // Batched projections use int8-quantized activations; keep the
+        // pre-registered batch-vs-single Gate2 tolerance per row.
+        let (rel, cos) = rel_l2_cosine(got, expected);
+        assert!(rel <= 0.15, "decode pos={pos}: rel_l2={rel}");
+        assert!(cos >= 0.990, "decode pos={pos}: cosine={cos}");
+        println!("HTP_DECODE_TOLERANCE_PASS pos={pos} rel_l2={rel:.6} cos={cos:.8}");
+    }
+    model.reset();
+    let suffix = model.prefill(LlmInput::text(&tokens))?;
+    assert_eq!(suffix.as_f32()?, last);
+
+    // Cross the 64-token RPC boundary through both public API paths. Rejected
+    // requests must be validated in full before any prefix advances the KV.
+    model.reset();
+    let mut chunked_tokens = vec![29; 65];
+    chunked_tokens[..tokens.len()].copy_from_slice(&tokens);
+    let mut invalid_tail = chunked_tokens.clone();
+    invalid_tail[64] = vocab as u32;
+    assert!(model.forward(&invalid_tail, 0).is_err());
+    assert!(model.prefill(LlmInput::text(&invalid_tail)).is_err());
+    assert!(model.forward(&vec![29; 513], 0).is_err());
+    assert!(model.prefill(LlmInput::text(&vec![29; 513])).is_err());
+    let chunked = model.forward(&chunked_tokens, 0)?;
+    let chunked_rows = chunked.as_f32()?;
+    assert_eq!(chunked_rows.len(), chunked_tokens.len() * vocab);
+    assert!(chunked_rows.iter().all(|x| x.is_finite()));
+    assert_eq!(&chunked_rows[..rows.len()], rows);
+    let chunked_last = &chunked_rows[CHUNK * vocab..];
+    model.reset();
+    let chunked_suffix = model.prefill(LlmInput::text(&chunked_tokens))?;
+    assert_eq!(chunked_suffix.as_f32()?, chunked_last);
+    // The earlier tensors remain caller-owned after resets and later RPCs.
+    assert_eq!(suffix.as_f32()?, last);
+    println!("HTP_PUBLIC_STATE_PASS: reset, ownership, admission, 65-token forward/prefill");
+    drop(loaded);
+    drop(AutoModel::load_model(Device::Htp, &path, &options)?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a v79 Android phone, official MiniCPM5-2B Q4_K_M GGUF, and tokenizer assets"]
+fn minicpm5_native_htp_ppl_512() -> Result<(), Box<dyn std::error::Error>> {
+    let path = std::env::var_os("APXINF_MINICPM5_GGUF").expect("set APXINF_MINICPM5_GGUF");
+    let tokenizer_path = std::env::var_os("APXINF_MINICPM5_TOKENIZER")
+        .expect("set APXINF_MINICPM5_TOKENIZER to tokenizer.json");
+    let text_path = std::env::var_os("APXINF_MINICPM5_PPL_TEXT")
+        .expect("set APXINF_MINICPM5_PPL_TEXT to a UTF-8 text file");
+    let text = std::fs::read_to_string(&text_path)?;
+    let tokenizer = apxinf_tokenizer::Tokenizer::from_file(&tokenizer_path)?;
+    let mut corpus = text.clone();
+    while tokenizer.encode_with_special_tokens(&corpus, true)?.len() < 512 {
+        corpus.push_str("\n\n");
+        corpus.push_str(&text);
+    }
+    let mut tokens = tokenizer.encode_with_special_tokens(&corpus, true)?;
+    assert!(
+        tokens.len() >= 512,
+        "PPL corpus tokenized to {} < 512",
+        tokens.len()
+    );
+    tokens.truncate(512);
+
+    let options = LoadOptions {
+        model_name: Some("minicpm5".into()),
+        ..Default::default()
+    };
+    let mut loaded = AutoModel::load_model(Device::Htp, &path, &options)?;
+    let model = loaded.text_mut()?;
+    let vocab = model.vocab_size();
+    let mut nll = 0f64;
+    let mut scored = 0usize;
+    let mut top1 = 0usize;
+    let single = std::env::var_os("APXINF_MINICPM5_PPL_SINGLE").is_some();
+    let half = std::env::var_os("APXINF_MINICPM5_PPL_HALF").is_some();
+    let mut score_row = |pos: usize, row: &[f32]| {
+        if half && !(256..511).contains(&pos) {
+            return;
+        }
+        let (argmax, max) = row.iter().enumerate().fold(
+            (0usize, f32::NEG_INFINITY),
+            |(best, best_v), (idx, &v)| {
+                if v > best_v {
+                    (idx, v)
+                } else {
+                    (best, best_v)
+                }
+            },
+        );
+        let sum: f64 = row.iter().map(|&x| f64::from(x - max).exp()).sum();
+        let logz = f64::from(max) + sum.ln();
+        let target = tokens[pos + 1] as usize;
+        assert!(target < vocab);
+        let logp = f64::from(row[target]) - logz;
+        assert!(logp <= 1e-5, "pos={pos}: positive logprob {logp}");
+        nll -= logp;
+        if argmax == target {
+            top1 += 1;
+        }
+        scored += 1;
+    };
+    if single {
+        for pos in 0..511 {
+            let logits = model.forward(&tokens[pos..pos + 1], pos as u32)?;
+            let rows = logits.as_f32()?;
+            assert_eq!(rows.len(), vocab);
+            assert!(rows.iter().all(|x| x.is_finite()));
+            score_row(pos, rows);
+        }
+    } else {
+        for start in (0..512).step_by(CHUNK) {
+            let logits = model.forward(&tokens[start..start + CHUNK], start as u32)?;
+            let rows = logits.as_f32()?;
+            assert_eq!(rows.len(), CHUNK * vocab);
+            assert!(rows.iter().all(|x| x.is_finite()));
+            for i in 0..CHUNK {
+                let pos = start + i;
+                if pos + 1 >= 512 {
+                    break;
+                }
+                score_row(pos, &rows[i * vocab..(i + 1) * vocab]);
+            }
+        }
+    }
+    assert_eq!(scored, if half { 255 } else { 511 });
+    let mean_nll = nll / scored as f64;
+    let ppl = mean_nll.exp();
+    println!(
+        "HTP_PPL512_PASS tokens=512 scored={scored} mode={} half={} nll={nll:.6} mean_nll={mean_nll:.6} ppl={ppl:.6} top1={top1}/{scored} first={:?}",
+        if single { "single" } else { "batch64" },
+        half,
+        &tokens[..8]
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a v79 Android phone, official MiniCPM5-2B Q4_K_M GGUF, and tokenizer assets"]
+fn minicpm5_native_htp_ppl_corpus() -> Result<(), Box<dyn std::error::Error>> {
+    // Multi-domain 512-context NLL over documents separated by a "====="
+    // line (optional leading "# name" line). Every next-token position of
+    // each document's first 512 tokens (pos 0..510) is scored with the
+    // production forward path and logged as HTP_PPL_POS, so paired runs
+    // (e.g. APXINF_HTP_HMX_GQA=0 vs 1) can be compared position by position.
+    // No quality threshold is embedded here; the gate is judged offline
+    // against the pre-registered paired delta-NLL bounds.
+    let path = std::env::var_os("APXINF_MINICPM5_GGUF").expect("set APXINF_MINICPM5_GGUF");
+    let tokenizer_path = std::env::var_os("APXINF_MINICPM5_TOKENIZER")
+        .expect("set APXINF_MINICPM5_TOKENIZER to tokenizer.json");
+    let text_path = std::env::var_os("APXINF_MINICPM5_PPL_TEXT")
+        .expect("set APXINF_MINICPM5_PPL_TEXT to a UTF-8 corpus file");
+    let text = std::fs::read_to_string(&text_path)?;
+    let tokenizer = apxinf_tokenizer::Tokenizer::from_file(&tokenizer_path)?;
+
+    let mut docs: Vec<(String, Vec<u32>)> = Vec::new();
+    let mut name = String::new();
+    let mut body = String::new();
+    let mut flush = |name: &mut String, body: &mut String, docs: &mut Vec<(String, String)>| {
+        let trimmed = body.trim();
+        if !trimmed.is_empty() {
+            let label = if name.is_empty() { format!("doc{}", docs.len()) } else { name.clone() };
+            docs.push((label, trimmed.to_string()));
+        }
+        name.clear();
+        body.clear();
+    };
+    let mut raw_docs: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        if line.trim() == "=====" {
+            flush(&mut name, &mut body, &mut raw_docs);
+        } else if body.trim().is_empty() && name.is_empty()
+            && line.starts_with("# ")
+            && line[2..].trim().split_whitespace().count() == 1
+        {
+            name = line[2..].trim().to_string();
+        } else {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    flush(&mut name, &mut body, &mut raw_docs);
+    assert!(!raw_docs.is_empty(), "corpus file has no documents");
+    for (label, doc) in &raw_docs {
+        let mut tokens = tokenizer.encode_with_special_tokens(doc, true)?;
+        assert!(tokens.len() >= 128, "doc {label} tokenized to {} < 128", tokens.len());
+        if tokens.len() > 512 {
+            tokens.truncate(512);
+        }
+        docs.push((label.clone(), tokens));
+    }
+
+    let options = LoadOptions {
+        model_name: Some("minicpm5".into()),
+        ..Default::default()
+    };
+    let mut loaded = AutoModel::load_model(Device::Htp, &path, &options)?;
+    let model = loaded.text_mut()?;
+    let vocab = model.vocab_size();
+    let mut total_nll = 0f64;
+    let mut total_n = 0usize;
+    for (label, tokens) in &docs {
+        model.reset();
+        let mut nll = 0f64;
+        let mut n = 0usize;
+        let mut top1 = 0usize;
+        for start in (0..tokens.len()).step_by(CHUNK) {
+            let end = (start + CHUNK).min(tokens.len());
+            let count = end - start;
+            let logits = model.forward(&tokens[start..end], start as u32)?;
+            let rows = logits.as_f32()?;
+            assert_eq!(rows.len(), count * vocab);
+            assert!(rows.iter().all(|x| x.is_finite()));
+            for i in 0..count {
+                let pos = start + i;
+                if pos + 1 >= tokens.len() {
+                    break;
+                }
+                let row = &rows[i * vocab..(i + 1) * vocab];
+                let (argmax, max) = row.iter().enumerate().fold(
+                    (0usize, f32::NEG_INFINITY),
+                    |(best, best_v), (idx, &v)| {
+                        if v > best_v {
+                            (idx, v)
+                        } else {
+                            (best, best_v)
+                        }
+                    },
+                );
+                let sum: f64 = row.iter().map(|&x| f64::from(x - max).exp()).sum();
+                let logz = f64::from(max) + sum.ln();
+                let target = tokens[pos + 1] as usize;
+                let logp = f64::from(row[target]) - logz;
+                assert!(logp <= 1e-5, "doc={label} pos={pos}: positive logprob {logp}");
+                let ln = -logp;
+                nll += ln;
+                let hit = argmax == target;
+                if hit {
+                    top1 += 1;
+                }
+                n += 1;
+                println!("HTP_PPL_POS name={label} pos={pos} nll={ln:.8} top1={}", u8::from(hit));
+            }
+        }
+        assert_eq!(n, tokens.len() - 1);
+        println!(
+            "HTP_PPL_SEG name={label} scored={n} nll={nll:.6} mean_nll={:.6} ppl={:.6} top1={top1}/{n}",
+            nll / n as f64,
+            (nll / n as f64).exp()
+        );
+        total_nll += nll;
+        total_n += n;
+    }
+    let mean = total_nll / total_n as f64;
+    println!(
+        "HTP_PPL_CORPUS docs={} scored={total_n} nll={total_nll:.6} mean_nll={mean:.6} ppl={:.6}",
+        docs.len(),
+        mean.exp()
+    );
+    Ok(())
+}

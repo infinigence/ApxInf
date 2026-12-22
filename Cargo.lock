@@ -172,6 +172,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "apxinf-htp"
+version = "0.1.0"
+dependencies = [
+ "apxinf-core",
+]
+
+[[package]]
 name = "apxinf-loader"
 version = "0.1.0"
 dependencies = [
@@ -214,6 +221,7 @@ dependencies = [
  "apxinf-cuda-new",
  "apxinf-dcu",
  "apxinf-hip",
+ "apxinf-htp",
  "apxinf-loader",
  "apxinf-maca",
  "apxinf-mlx",

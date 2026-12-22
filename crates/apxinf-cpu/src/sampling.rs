@@ -208,15 +208,65 @@ impl TokenSampler for CpuTokenSampler {
         }
         let mut next_rng = self.rng;
         next_rng.advance()?;
-        let row = self.adjusted_row(logits)?;
         let params = self.params.as_ref().expect("sampler initialized");
-        let sample = match params.selection {
-            TokenSelection::Greedy => self.greedy(&row, params.return_logprob)?,
+        let default_penalties = params.penalties == TokenPenalties::default();
+        if logits.vocab_size() != self.spec.vocab_size {
+            return Err(Error::Other(format!(
+                "sampler vocabulary is {}, logits vocabulary is {}",
+                self.spec.vocab_size,
+                logits.vocab_size()
+            )));
+        }
+        if logits.tensor().device() != Device::Cpu {
+            return Err(Error::DeviceMismatch {
+                expected: Device::Cpu,
+                got: logits.tensor().device(),
+            });
+        }
+        enum Work {
+            Greedy,
+            Random {
+                temperature: f32,
+                top_k: Option<usize>,
+                top_p: f32,
+            },
+        }
+        let work = match params.selection {
+            TokenSelection::Greedy => Work::Greedy,
             TokenSelection::Random {
                 temperature,
                 top_k,
                 top_p,
-            } => self.random(&row, temperature, top_k, top_p, params.return_logprob)?,
+            } => Work::Random {
+                temperature,
+                top_k,
+                top_p,
+            },
+        };
+        let start = logits.row_offset();
+        let direct = if default_penalties {
+            logits.tensor().as_f32().ok().and_then(|data| {
+                let slice = &data[start..start + self.spec.vocab_size];
+                slice.iter().all(|value| value.is_finite()).then_some(slice)
+            })
+        } else {
+            None
+        };
+        let adjusted;
+        let slice: &[f32] = match direct {
+            Some(slice) => slice,
+            None => {
+                adjusted = self.adjusted_row(logits)?;
+                &adjusted
+            }
+        };
+        let sample = match work {
+            Work::Greedy => self.greedy(slice, params.return_logprob)?,
+            Work::Random {
+                temperature,
+                top_k,
+                top_p,
+            } => self.random(slice, temperature, top_k, top_p, params.return_logprob)?,
         };
         self.counts[sample.token_id as usize] = self.counts[sample.token_id as usize]
             .checked_add(1)

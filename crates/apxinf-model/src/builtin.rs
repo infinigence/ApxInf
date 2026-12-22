@@ -14,6 +14,8 @@ use crate::registry;
 /// Register every implementation shipped in this crate. Re-registering is
 /// harmless and keeps `AutoModel::load_model` self-contained for users.
 pub fn register_builtin_models() {
+    #[cfg(all(feature = "android-htp", target_os = "android", target_arch = "aarch64"))]
+    registry::register("htp_minicpm5", crate::htp_minicpm5::factory);
     #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
     registry::register("metal_clef", crate::metal_clef::load);
     #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]

@@ -633,6 +633,9 @@ impl AutoModel {
         options: &LoadOptions,
     ) -> Result<LoadedModel> {
         let path = path.as_ref();
+        if device == Device::Htp {
+            return Self::load_htp(path, options);
+        }
         let detected_model_name;
         let model_name = match options.model_name.as_deref() {
             Some(model_name) => model_name,
@@ -767,6 +770,7 @@ impl AutoModel {
             Device::Cuda(_) => Some("cuda"),
             Device::Hip(_) => Some("hip"),
             Device::Dcu(_) | Device::Maca(_) | Device::Metal(_) | Device::Cpu => None,
+            Device::Htp => return Err(Error::UnsupportedDevice(device)),
         };
 
         let specific_name = device_name.map(|suffix| format!("{model_name}-{suffix}"));
@@ -794,21 +798,53 @@ impl AutoModel {
         };
         #[cfg(not(feature = "cuda"))]
         let backend = create_backend_with_recipe_options(device, options.autotune, None)?;
-        let mut loaded = factory(path, device, backend, options)?;
-        if let LoadedModel::Text {
-            generation_defaults,
-            ..
-        } = &mut loaded
-        {
-            let model_defaults = load_generation_options(path, &options.generation_config)?;
-            let defaults = model_defaults.overlay(&options.generation_overrides);
-            // Reject malformed model/deployment values at load time rather
-            // than waiting for the first generation request.
-            defaults.resolve()?;
-            *generation_defaults = defaults;
-        }
-        Ok(loaded)
+        let loaded = factory(path, device, backend, options)?;
+        finish_text_load(loaded, path, options)
     }
+
+    #[cfg(all(feature = "android-htp", target_os = "android", target_arch = "aarch64"))]
+    fn load_htp(path: &Path, options: &LoadOptions) -> Result<LoadedModel> {
+        if options.encoder_cache_budget_bytes.is_some() || options.execution_policy.is_some() {
+            return Err(Error::Contract(
+                "HTP does not support encoder_cache_budget_bytes or execution_policy",
+            ));
+        }
+        if options.model_name.as_deref() != Some("minicpm5") {
+            return Err(Error::Contract("HTP requires explicit model_name=minicpm5"));
+        }
+        register_builtin_models();
+        let factory = registry::get("htp_minicpm5").ok_or(Error::UnsupportedDevice(Device::Htp))?;
+        // CPU owns only the returned logits and sampler, never the graph.
+        let host = std::sync::Arc::new(apxinf_cpu::CpuBackend);
+        finish_text_load(factory(path, Device::Htp, host, options)?, path, options)
+    }
+
+    #[cfg(not(all(feature = "android-htp", target_os = "android", target_arch = "aarch64")))]
+    fn load_htp(_: &Path, _: &LoadOptions) -> Result<LoadedModel> {
+        Err(Error::UnsupportedDevice(Device::Htp))
+    }
+}
+
+fn finish_text_load(
+    mut loaded: LoadedModel,
+    path: &Path,
+    options: &LoadOptions,
+) -> Result<LoadedModel> {
+    if let LoadedModel::Text {
+        generation_defaults,
+        ..
+    } = &mut loaded
+    {
+        let model_defaults = load_generation_options(path, &options.generation_config)?;
+        let defaults = std::mem::take(generation_defaults)
+            .overlay(&model_defaults)
+            .overlay(&options.generation_overrides);
+        // Reject malformed model/deployment values at load time rather
+        // than waiting for the first generation request.
+        defaults.resolve()?;
+        *generation_defaults = defaults;
+    }
+    Ok(loaded)
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -1091,6 +1127,23 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn htp_never_resolves_a_cpu_or_cuda_family() {
+        for family in [None, Some("llama"), Some("pi05"), Some("htp_minicpm5")] {
+            let options = LoadOptions {
+                model_name: family.map(str::to_owned),
+                ..Default::default()
+            };
+            let error = AutoModel::load_model(Device::Htp, "no-checkpoint", &options)
+                .err()
+                .expect("HTP must reject this request before opening a checkpoint");
+            assert!(matches!(
+                error,
+                Error::UnsupportedDevice(Device::Htp) | Error::Contract(_)
+            ));
+        }
     }
 
     #[cfg(not(feature = "mlx"))]
