@@ -22,6 +22,17 @@ const AMPERE_GEMM_ROWS: usize = 8;
 #[cfg(test)]
 thread_local! {
     static FAIL_PUBLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static FAIL_AFTER_EMBEDDING: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    static TOKEN_SNAPSHOT: std::cell::RefCell<Option<CudaBuffer>> =
+        const { std::cell::RefCell::new(None) };
+    static STREAM_DELAY: std::cell::RefCell<Option<CudaBuffer>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn inject_fail_after_embedding() {
+    FAIL_AFTER_EMBEDDING.with(|f| f.set(true));
 }
 
 // ── Config + weight view types (model-level, not backend) ───────────────
@@ -340,6 +351,20 @@ fn decode_forward_capturable(
         hidden,
         1,
     )?;
+    #[cfg(test)]
+    if FAIL_AFTER_EMBEDDING.with(|f| f.replace(false)) {
+        // Keep a later mapped-token reader queued behind a long memset so a
+        // premature host overwrite would be visible to that reader.
+        if let Some(delay) = STREAM_DELAY.with(|slot| slot.borrow().clone()) {
+            delay.zero_async(ctx.stream()).map_err(Error::Cuda)?;
+        }
+        if let Some(snapshot) = TOKEN_SNAPSHOT.with(|slot| slot.borrow().clone()) {
+            ws.token_buf
+                .copy_u32_to_device_on(&snapshot, ctx.stream())
+                .map_err(Error::Cuda)?;
+        }
+        return Err(Error::Cuda("injected post-embedding failure".into()));
+    }
 
     // Layer 0 pre-attention norm (standalone — subsequent layers' norms are
     // fused into the previous layer's post-FFN rms_norm_add).
@@ -940,7 +965,8 @@ impl DecodeGraph {
             // fresh cache (overwritten by prefill) or a bit-identical rewrite
             // of the last decoded token's row.
             if !warmed {
-                self.forward_eager(ctx, weights, kv, bkl)?;
+                let eager = self.forward_eager(ctx, weights, kv, bkl);
+                self.settle_launch(backend, eager)?;
                 backend.synchronize()?;
                 warmed = true;
             }
@@ -1057,5 +1083,78 @@ mod control_tests {
         let error = graph.settle_launch(cb, Ok(())).unwrap_err();
         assert!(error.to_string().contains("injected publish failure"), "{error}");
         graph.bind_controls(2, 1).unwrap();
+    }
+
+    #[test]
+    fn cold_prewarm_failure_keeps_mapped_token_for_queued_reader() {
+        use super::{
+            inject_fail_after_embedding, DecodeGraphWeights, DecodeLayerWeights, STREAM_DELAY,
+            TOKEN_SNAPSHOT,
+        };
+        use apxinf_core::{Backend as _, Tensor};
+        use apxinf_cuda_new::CudaBuffer;
+
+        let (backend, mut graph) = tiny_graph();
+        let cb = downcast_cuda_new(&*backend).unwrap();
+        let upload = |shape: Vec<usize>| {
+            backend
+                .to_device(&Tensor::zeros(shape, DType::BF16))
+                .unwrap()
+        };
+        let embed = upload(vec![64, 16]);
+        let hidden = upload(vec![16]);
+        let wq = upload(vec![16, 16]);
+        let wk = upload(vec![16, 8]);
+        let wv = upload(vec![16, 8]);
+        let wo = upload(vec![16, 16]);
+        let wg = upload(vec![16, 32]);
+        let wu = upload(vec![16, 32]);
+        let wd = upload(vec![32, 16]);
+        let out_w = upload(vec![16, 64]);
+        let weights = DecodeGraphWeights {
+            token_embedding: &embed,
+            layers: vec![DecodeLayerWeights {
+                attn_norm_weight: &hidden,
+                wq: &wq,
+                wk: &wk,
+                wv: &wv,
+                wo: &wo,
+                ffn_norm_weight: &hidden,
+                w_gate: &wg,
+                w_up: &wu,
+                w_down: &wd,
+                q_norm_weight: None,
+                k_norm_weight: None,
+                qkv_packed: None,
+                gate_up_packed: None,
+                gate_up_fused: None,
+            }],
+            output_norm_weight: &hidden,
+            output_weight: &out_w,
+        };
+        let mut kv = backend.create_kv_cache(1, 1, 8, 64);
+        let delay = CudaBuffer::alloc(64 * 1024 * 1024, cb.device_id()).unwrap();
+        let snapshot = CudaBuffer::alloc(4, cb.device_id()).unwrap();
+        STREAM_DELAY.with(|slot| *slot.borrow_mut() = Some(delay));
+        TOKEN_SNAPSHOT.with(|slot| *slot.borrow_mut() = Some(snapshot.clone()));
+
+        graph.bind_controls(0, 0).unwrap();
+        inject_fail_after_embedding();
+        let error = graph.prewarm(cb, &weights, &mut *kv, 0).unwrap_err();
+        assert!(
+            error.to_string().contains("injected post-embedding failure"),
+            "{error}"
+        );
+        graph.bind_controls(7, 0).unwrap();
+        cb.synchronize().unwrap();
+        let mut bytes = [0u8; 4];
+        snapshot.copy_to_host(&mut bytes).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(bytes),
+            0,
+            "queued reader must still observe the prewarm token"
+        );
+        STREAM_DELAY.with(|slot| *slot.borrow_mut() = None);
+        TOKEN_SNAPSHOT.with(|slot| *slot.borrow_mut() = None);
     }
 }

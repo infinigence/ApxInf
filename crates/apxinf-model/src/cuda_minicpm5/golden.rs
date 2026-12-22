@@ -214,6 +214,76 @@ fn retained_decode_logits_stay_independent() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires MiniCPM5-2B checkpoint and a CUDA GPU"]
+fn prefill_oom_first_retry_matches_reference() -> Result<()> {
+    let checkpoint = PathBuf::from(
+        std::env::var_os("APXINF_MINICPM5_CHECKPOINT")
+            .expect("set APXINF_MINICPM5_CHECKPOINT to the MiniCPM5-2B directory"),
+    );
+    let backend = create_backend(Device::Cuda(0))?;
+    let mut model = load_native(&checkpoint, Device::Cuda(0), backend, &LoadOptions::default())?;
+    let prompt_a: Vec<u32> = (0..129).map(|i| i as u32 % 256).collect();
+    let prompt_b: Vec<u32> = (0..257).map(|i| i as u32 % 256).collect();
+
+    model.reset();
+    let reference = model.prefill(LlmInput::text(&prompt_a))?;
+    let reference = last_row_f32(&model.backend().to_cpu(&reference)?);
+
+    model.reset();
+    super::prefill::inject_real_prefill_oom_at(3);
+    let error = model.prefill(LlmInput::text(&prompt_b)).unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("CUDA error 2") || message.to_lowercase().contains("memory"),
+        "{error}"
+    );
+
+    model.reset();
+    let retry = model.prefill(LlmInput::text(&prompt_a))?;
+    let retry = last_row_f32(&model.backend().to_cpu(&retry)?);
+    let (cosine, rel_l2) = cosine_rel_l2(&retry, &reference);
+    assert!(
+        cosine >= MIN_COSINE && rel_l2 <= MAX_REL_L2,
+        "first retry after OOM miss reference: cosine={cosine} relL2={rel_l2}"
+    );
+    let step = model.forward(&[1], 129)?;
+    assert_eq!(step.shape().dims(), &[1, 130560]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires MiniCPM5-2B checkpoint and a CUDA GPU"]
+fn cold_prewarm_failure_then_forward_keeps_prior_token() -> Result<()> {
+    let checkpoint = PathBuf::from(
+        std::env::var_os("APXINF_MINICPM5_CHECKPOINT")
+            .expect("set APXINF_MINICPM5_CHECKPOINT to the MiniCPM5-2B directory"),
+    );
+    let backend = create_backend(Device::Cuda(0))?;
+    let mut model = load_native(&checkpoint, Device::Cuda(0), backend, &LoadOptions::default())?;
+    let prompt: Vec<u32> = (0..129).map(|i| i as u32 % 256).collect();
+    model.reset();
+    let _ = model.prefill(LlmInput::text(&prompt))?;
+
+    super::decode_graph::inject_fail_after_embedding();
+    model.prewarm_decode(129, 1);
+    let logits = model.forward(&[7], 129)?;
+    assert_eq!(logits.shape().dims(), &[1, 130560]);
+    let held = last_row_f32(&model.backend().to_cpu(&logits)?);
+
+    model.reset();
+    let _ = model.prefill(LlmInput::text(&prompt))?;
+    model.prewarm_decode(129, 1);
+    let reference = model.forward(&[7], 129)?;
+    let reference = last_row_f32(&model.backend().to_cpu(&reference)?);
+    let (cosine, rel_l2) = cosine_rel_l2(&held, &reference);
+    assert!(
+        cosine >= MIN_COSINE && rel_l2 <= MAX_REL_L2,
+        "forward after failed prewarm diverged: cosine={cosine} relL2={rel_l2}"
+    );
+    Ok(())
+}
+
 fn greedy_256(model: &mut MiniCpm5, prompt: &[u32]) -> Result<Vec<u32>> {
     let (tokens, _) = model.generate_streaming(LlmInput::text(prompt), 256, |_| {}, None)?;
     Ok(tokens)

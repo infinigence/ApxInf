@@ -838,7 +838,9 @@ impl DecodeGraph {
             // fresh cache (overwritten by prefill) or a bit-identical rewrite
             // of the last decoded token's row.
             if !warmed {
-                decode_forward_capturable(ctx, &self.workspace, weights, kv, &self.config, bkl)?;
+                let eager =
+                    decode_forward_capturable(ctx, &self.workspace, weights, kv, &self.config, bkl);
+                self.settle_launch(backend, eager)?;
                 backend.synchronize()?;
                 warmed = true;
             }
