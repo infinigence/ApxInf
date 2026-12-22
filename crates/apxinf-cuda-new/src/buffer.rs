@@ -81,8 +81,13 @@ impl CudaBuffer {
             ffi::check_cuda(ffi::cudaSetDevice(device as i32))?;
         }
         let mut ptr: *mut c_void = std::ptr::null_mut();
-        unsafe {
-            ffi::check_cuda(ffi::cudaMalloc(&mut ptr, num_bytes))?;
+        let status = unsafe { ffi::cudaMalloc(&mut ptr, num_bytes) };
+        if status != ffi::CUDA_SUCCESS {
+            // cudaMalloc reports the failure in its return code and also leaves
+            // it as the runtime last error. Callers that surface the Err must
+            // not leak that sticky error into the next launch check.
+            let _ = unsafe { ffi::cudaGetLastError() };
+            ffi::check_cuda(status)?;
         }
         Ok(Self::from_allocation(ptr, num_bytes, device))
     }
@@ -103,6 +108,9 @@ impl CudaBuffer {
         if status == ffi::CUDA_ERROR_MEMORY_ALLOCATION {
             let _ = unsafe { ffi::cudaGetLastError() };
             return Ok(None);
+        }
+        if status != ffi::CUDA_SUCCESS {
+            let _ = unsafe { ffi::cudaGetLastError() };
         }
         ffi::check_cuda(status)?;
         Ok(Some(Self::from_allocation(ptr, num_bytes, device)))
@@ -773,6 +781,29 @@ impl HostMappedBuffer {
         self.write_u32s(&[value])
     }
 
+    /// Device-side copy of the first mapped `u32` into `dst`, ordered on `stream`.
+    pub fn copy_u32_to_device_on(
+        &self,
+        dst: &CudaBuffer,
+        stream: &crate::CudaStream,
+    ) -> Result<(), String> {
+        if self.len < 4 || dst.len() < 4 {
+            return Err("mapped u32 copy needs 4-byte source and destination".into());
+        }
+        if stream.device() != self.device || dst.device() != self.device {
+            return Err("mapped u32 copy device mismatch".into());
+        }
+        stream.with_current_device(|| unsafe {
+            ffi::check_cuda(ffi::cudaMemcpyAsync(
+                dst.ptr(),
+                self.device_ptr,
+                4,
+                ffi::cudaMemcpyKind::cudaMemcpyDeviceToDevice,
+                stream.handle(),
+            ))
+        })
+    }
+
     pub fn write_u32s(&self, values: &[u32]) -> Result<(), String> {
         let bytes = values
             .len()
@@ -872,6 +903,23 @@ mod tests {
             .unwrap();
         assert_eq!(i32::from_le_bytes(kept_bytes), 1);
         assert_eq!(i32::from_le_bytes(aliased_bytes), 2);
+    }
+
+    #[test]
+    fn failed_alloc_leaves_no_pending_error() {
+        let _guard = crate::CUDA_TEST_LOCK.lock().unwrap();
+        let _ = unsafe { ffi::cudaGetLastError() };
+        let error = match CudaBuffer::alloc(1usize << 40, 0) {
+            Ok(_) => panic!("1TiB cudaMalloc unexpectedly succeeded"),
+            Err(error) => error,
+        };
+        assert!(
+            error.contains("CUDA error 2") || error.to_lowercase().contains("memory"),
+            "{error}"
+        );
+        assert_eq!(unsafe { ffi::cudaPeekAtLastError() }, ffi::CUDA_SUCCESS);
+        let recovered = CudaBuffer::alloc(4096, 0).expect("allocator usable after OOM");
+        assert_eq!(recovered.len(), 4096);
     }
 
     #[test]
