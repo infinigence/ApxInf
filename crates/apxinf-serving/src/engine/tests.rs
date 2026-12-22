@@ -147,7 +147,7 @@ fn request() -> EngineRequest {
         tool_choice: ToolChoice::None,
         chat_template_kwargs: Map::new(),
         enable_thinking: false,
-        max_tokens: 4,
+        max_tokens: Some(4),
         temperature: Some(0.0),
         top_k: None,
         top_p: None,
@@ -415,6 +415,11 @@ fn native_pixels_contract_expansion_and_second_turn_alignment() {
     assert_eq!(plain.text, streamed);
     assert_eq!(seen.load(Ordering::Relaxed), 2);
     assert!(engine.prompt_token_cache.is_empty());
+    engine.default_max_tokens = 2048;
+    r.max_tokens = None;
+    let auto = engine.complete(r.clone()).unwrap();
+    assert_eq!(auto.prompt_tokens, plain.prompt_tokens);
+    assert_eq!(auto.completion_tokens, 128 - auto.prompt_tokens);
     r.images.push(r.images[0].clone());
     let e = engine.complete(r).unwrap_err();
     assert!(e.message.contains("max_images=1"));
@@ -435,7 +440,7 @@ async fn overflowing_http_request_does_not_revoke_worker_readiness() {
             model_path: path,
             device: Device::Cpu,
             load_options: LoadOptions::default(),
-            default_max_tokens: 50,
+            default_max_tokens: 64,
             max_input_tokens: 4096,
         })
         .map(|m| Box::new(m) as Box<dyn ChatEngine>)
@@ -450,7 +455,7 @@ async fn overflowing_http_request_does_not_revoke_worker_readiness() {
     let app = crate::router(
         crate::ApiConfig {
             served_model_name: "tiny".into(),
-            max_output_tokens: 50,
+            max_output_tokens: 64,
         },
         worker.clone(),
     );
@@ -466,6 +471,40 @@ async fn overflowing_http_request_does_not_revoke_worker_readiness() {
     let bytes = to_bytes(bad.into_body(), 4096).await.unwrap();
     assert!(String::from_utf8_lossy(&bytes).contains("KV capacity=128"));
     assert!(worker.ready());
+    // The template adds two tokens. Explicit budgets are never clamped.
+    for (words, budget, expected) in [
+        (1, None, 64),
+        (102, None, 24),
+        (125, None, 1),
+        (126, None, 0),
+        (102, Some(24), 24),
+        (102, Some(25), 0),
+        (1, Some(65), 0),
+        (1, Some(0), 0),
+    ] {
+        let mut body = json!({"model":"tiny","messages":[{"role":"user","content":vec!["world"; words].join(" ")}]});
+        if let Some(limit) = budget {
+            body["max_completion_tokens"] = json!(limit);
+        }
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        if expected == 0 {
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        } else {
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), 16384).await.unwrap();
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value["usage"]["completion_tokens"], expected);
+        }
+    }
     let good = app.oneshot(request("world".into(), 1)).await.unwrap();
     assert_eq!(good.status(), StatusCode::OK);
     assert!(worker.ready());

@@ -314,7 +314,7 @@ enum Commands {
         max_input_tokens: usize,
 
         /// Maximum generated tokens accepted per request
-        #[arg(long, default_value_t = 1024)]
+        #[arg(long, default_value_t = 2048)]
         max_output_tokens: usize,
 
         /// Prompt plus generation capacity for Llama, Qwen3-VL and CUDA Qwen38
@@ -764,6 +764,19 @@ mod device_tests {
         };
         assert_eq!(model_name.as_deref(), Some("minicpm5"));
         assert_eq!(model_variant.as_deref(), Some("bf16-compiled"));
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn serving_default_output_limit() {
+        let cli = Cli::try_parse_from(["apxinf", "serve", "--model", "/checkpoint"]).unwrap();
+        let Commands::Serve {
+            max_output_tokens, ..
+        } = cli.command
+        else {
+            panic!("expected serve command");
+        };
+        assert_eq!(max_output_tokens, 2048);
     }
 
     #[cfg(feature = "server")]

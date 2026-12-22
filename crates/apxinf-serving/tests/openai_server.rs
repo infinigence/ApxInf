@@ -667,7 +667,7 @@ fn empty_engine_request() -> EngineRequest {
         tool_choice: ToolChoice::None,
         chat_template_kwargs: serde_json::Map::new(),
         enable_thinking: false,
-        max_tokens: 1,
+        max_tokens: Some(1),
         temperature: None,
         top_k: None,
         top_p: None,

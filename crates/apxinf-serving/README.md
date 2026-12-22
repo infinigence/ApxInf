@@ -79,8 +79,10 @@ curl http://127.0.0.1:8000/v1/messages \
 
 OpenAI requests support `max_tokens` or `max_completion_tokens`, `temperature`,
 `top_k`, `top_p`, frequency/presence penalties, `seed`, `enable_thinking` and
-`chat_template_kwargs`. If no output limit is supplied, the server uses the
-smaller of 50 tokens and the deployment limit. Only one completion (`n=1`) is
+`chat_template_kwargs`. If neither output field is supplied, the server uses the
+smaller of `--max-output-tokens` (default 2048) and the KV slots remaining
+after rendering the prompt and expanding images. At least one slot must remain.
+Explicit budgets must fit both limits and are never silently shortened. Only one completion (`n=1`) is
 supported. Stop strings, wire log probabilities and non-text response formats
 are rejected. Prompt and output token limits must be positive; prompts over the
 configured limit are rejected before generation. Unknown model aliases fail
