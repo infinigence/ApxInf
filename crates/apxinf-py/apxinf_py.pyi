@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import os
+from typing import TypeVar, overload
 
 import numpy as np
 import numpy.typing as npt
 
 __version__: str
+
+_PathT = TypeVar("_PathT", bound=str | os.PathLike[str])
 
 class HfTokenizer:
     """Rust-backed Hugging Face ``tokenizer.json`` runtime."""
@@ -119,6 +122,7 @@ class ModelRunner:
         """Complete noise geometry declared by the runtime, including batch if required."""
         ...
 
+    @overload
     @staticmethod
     def load(
         model: str,
@@ -166,6 +170,28 @@ class ModelRunner:
         an error rather than ignoring an explicit request.
         """
         ...
+
+    @overload
+    @staticmethod
+    def load(
+        model: str,
+        path: str | os.PathLike[str],
+        device: str = ...,
+        precision: str = ...,
+        calibration: str | os.PathLike[str] | None = ...,
+        tactics: str | os.PathLike[str] | None = ...,
+        autotune: bool = ...,
+        config_json: str | None = ...,
+        action_horizon: int | None = ...,
+        num_views: int | None = ...,
+        num_flow_steps: int | None = ...,
+        flow_start_time: float | None = ...,
+        sampling_seed: int = ...,
+        assets: dict[str, _PathT] | None = ...,
+        model_variant: str | None = ...,
+        weight_layout_budget_bytes: int | None = ...,
+        execution: str | None = ...,
+    ) -> "ModelRunner": ...
 
     @staticmethod
     def random(

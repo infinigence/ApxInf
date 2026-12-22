@@ -3,13 +3,14 @@
 
 Checks:
 - Exported classes, class members (methods/staticmethods/classmethods/properties),
-  module functions, and constants.
+  module functions, and constants, including sync/async matching and per-`@overload`
+  validation (order-independent).
 - Parameter names, order, default presence, and all Python parameter kinds
   (positional-only `/`, positional-or-keyword, `*args`, keyword-only `*`, `**kwargs`).
 - High-confidence parameter and return type annotations (primitives, `PathBuf`/`Path`
-  inputs as `str | os.PathLike[str]`, `Option<T>`, `Vec<T>`/`&[T]`,
-  `BTreeMap`/`HashMap`/`PyDict`, tuples, NumPy `ndarray` dtypes, and exported
-  `#[pyclass]` types).
+  inputs as `str | os.PathLike[str]`, bounded `TypeVar` inputs, `Option<T>`,
+  `Vec<T>`/`&[T]`, `BTreeMap`/`HashMap`/`PyDict`, tuples, NumPy `ndarray` dtypes,
+  and exported `#[pyclass]` types).
 
 Dynamic boundary:
 - Rust `PyObject`, `PyAny`, `PyList`, and unrecognized opaque Rust types normalize
@@ -66,18 +67,20 @@ class CallableSpec:
     kind: str  # "method" | "staticmethod" | "classmethod" | "property" | "function"
     params: tuple[ParamSpec, ...] = ()
     return_type: TypeSpec | None = None
+    is_async: bool = False
+    is_overload: bool = False
 
 
 @dataclass
 class ClassSpec:
     name: str
-    members: dict[str, CallableSpec] = field(default_factory=dict)
+    members: dict[str, list[CallableSpec]] = field(default_factory=dict)
 
 
 @dataclass
 class ModuleSurface:
     classes: dict[str, ClassSpec] = field(default_factory=dict)
-    functions: dict[str, CallableSpec] = field(default_factory=dict)
+    functions: dict[str, list[CallableSpec]] = field(default_factory=dict)
     constants: set[str] = field(default_factory=set)
 
 
@@ -325,6 +328,23 @@ def _try_match_generic_angles(text: str, open_idx: int) -> int | None:
     return None
 
 
+_RUST_DEFAULT_FOLLOWERS = frozenset({"fn", "const", "type", "unsafe", "async", "extern"})
+_RUST_EXPR_CONTINUATION_KEYWORDS = frozenset({"as", "in", "where"})
+
+
+def _starts_expr_continuation(text: str, pos: int) -> bool:
+    """Return True if `pos` (already past whitespace/comments) continues an expression."""
+    if pos >= len(text):
+        return False
+    ch = text[pos]
+    if ch == "!":
+        return pos + 1 < len(text) and text[pos + 1] == "="
+    if ch in ".?[(+-*/%&|^=<>":
+        return True
+    tok, _ = _read_ident(text, pos)
+    return tok == "as"
+
+
 def _scan_rust_item_end(text: str, start: int) -> int:
     """Return end index (exclusive) of a Rust item, field, macro call, or statement."""
     n = len(text)
@@ -339,7 +359,14 @@ def _scan_rust_item_end(text: str, start: int) -> int:
             if p < n and text[p] == "(":
                 p = _skip_ws_and_comments(text, find_matching_delim(text, p, "(", ")") + 1)
             continue
-        if tok in ("default", "unsafe", "async"):
+        if tok == "default":
+            after = _skip_ws_and_comments(text, nxt)
+            next_tok, _ = _read_ident(text, after)
+            if next_tok in _RUST_DEFAULT_FOLLOWERS:
+                p = after
+                continue
+            break
+        if tok in ("unsafe", "async"):
             p = _skip_ws_and_comments(text, nxt)
             continue
         if tok == "extern":
@@ -374,15 +401,28 @@ def _scan_rust_item_end(text: str, start: int) -> int:
             mode = "semi"
             item_kw = tok
             break
+        if tok == "union":
+            after = _skip_ws_and_comments(text, nxt)
+            next_tok, _ = _read_ident(text, after)
+            if next_tok is not None and next_tok not in _RUST_EXPR_CONTINUATION_KEYWORDS:
+                mode = "block_or_semi"
+                item_kw = tok
+            break
+        if tok == "macro_rules":
+            after = _skip_ws_and_comments(text, nxt)
+            if after < n and text[after] == "!":
+                name_tok, _ = _read_ident(text, _skip_ws_and_comments(text, after + 1))
+                if name_tok is not None:
+                    mode = "block_or_semi"
+                    item_kw = tok
+            break
         if tok in (
             "fn",
             "mod",
             "struct",
             "enum",
-            "union",
             "trait",
             "impl",
-            "macro_rules",
             "if",
             "while",
             "for",
@@ -424,6 +464,7 @@ def _scan_rust_item_end(text: str, start: int) -> int:
             j += 1
         return n
 
+    scan_from: int | None = None
     if mode == "block_or_semi":
         j = p
         while j < n:
@@ -452,45 +493,55 @@ def _scan_rust_item_end(text: str, start: int) -> int:
                     if else_tok == "else":
                         after_else = _skip_ws_and_comments(text, else_end)
                         if after_else < n and text[after_else] == "{":
-                            return find_matching_delim(text, after_else, "{", "}") + 1
-                        next_tok, _ = _read_ident(text, after_else)
-                        if next_tok == "if":
-                            j = after_else
-                            continue
+                            j = find_matching_delim(text, after_else, "{", "}") + 1
+                        else:
+                            next_tok, _ = _read_ident(text, after_else)
+                            if next_tok == "if":
+                                j = after_else
+                                continue
+                if item_kw in ("if", "while", "for", "loop", "match", "{", "const"):
+                    tail = _skip_ws_and_comments(text, j)
+                    if tail < n and text[tail] == ";":
+                        return tail + 1
+                    if _starts_expr_continuation(text, tail):
+                        scan_from = j
+                        break
                 return j
             j += 1
-        return n
+        if scan_from is None:
+            return n
 
     # Mode 3: macro invocations, struct/enum fields, struct literal fields, expression statements.
-    q = p
-    if text[q : q + 2] == "::":
-        q = _skip_ws_and_comments(text, q + 2)
-    seg, q = _read_ident(text, q)
-    if seg is not None:
-        while True:
-            after_seg = _skip_ws_and_comments(text, q)
-            if text[after_seg : after_seg + 2] == "::":
-                q = _skip_ws_and_comments(text, after_seg + 2)
-                seg, q = _read_ident(text, q)
-                if seg is None:
-                    break
-                continue
-            if after_seg < n and text[after_seg] == "!" and (
-                after_seg + 1 >= n or text[after_seg + 1] != "="
-            ):
-                after_bang = _skip_ws_and_comments(text, after_seg + 1)
-                if after_bang < n and text[after_bang] == "{":
-                    return find_matching_delim(text, after_bang, "{", "}") + 1
-                if after_bang < n and text[after_bang] in ("(", "["):
-                    close_ch = ")" if text[after_bang] == "(" else "]"
-                    end = find_matching_delim(text, after_bang, text[after_bang], close_ch) + 1
-                    tail = _skip_ws_and_comments(text, end)
-                    if tail < n and text[tail] in (";", ","):
-                        return tail + 1
-                    return end
-            break
+    if scan_from is None:
+        q = p
+        if text[q : q + 2] == "::":
+            q = _skip_ws_and_comments(text, q + 2)
+        seg, q = _read_ident(text, q)
+        if seg is not None:
+            while True:
+                after_seg = _skip_ws_and_comments(text, q)
+                if text[after_seg : after_seg + 2] == "::":
+                    q = _skip_ws_and_comments(text, after_seg + 2)
+                    seg, q = _read_ident(text, q)
+                    if seg is None:
+                        break
+                    continue
+                if after_seg < n and text[after_seg] == "!" and (
+                    after_seg + 1 >= n or text[after_seg + 1] != "="
+                ):
+                    after_bang = _skip_ws_and_comments(text, after_seg + 1)
+                    if after_bang < n and text[after_bang] == "{":
+                        end = find_matching_delim(text, after_bang, "{", "}") + 1
+                        tail = _skip_ws_and_comments(text, end)
+                        if tail < n and text[tail] in (";", ","):
+                            return tail + 1
+                        if _starts_expr_continuation(text, tail):
+                            scan_from = end
+                        else:
+                            return end
+                break
 
-    j = p
+    j = p if scan_from is None else scan_from
     while j < n:
         comment_end = _scan_rust_comment(text, j)
         if comment_end is not None:
@@ -958,15 +1009,16 @@ def parse_rust_fn_params(
     return tuple(params)
 
 
-def parse_fn_header(text: str, pos: int) -> tuple[str, str, str | None, int]:
+def parse_fn_header(text: str, pos: int) -> tuple[str, str, str | None, bool, int]:
     """Parse `fn name<...>(params) [-> ret] ... { ... }` starting at `pos`."""
     fn_m = re.match(
-        r"(?:pub(?:\([^)]*\))?\s+)?(?:async\s+|unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\b",
+        r"(?:pub(?:\([^)]*\))?\s+)?((?:(?:async|unsafe|const)\s+)*)fn\s+([A-Za-z_][A-Za-z0-9_]*)\b",
         text[pos:],
     )
     if not fn_m:
         raise ValueError(f"expected `fn` at offset {pos}: {text[pos:pos+60]!r}")
-    fn_name = fn_m.group(1)
+    is_async = bool(re.search(r"\basync\b", fn_m.group(1)))
+    fn_name = fn_m.group(2)
     cursor = pos + fn_m.end()
     while cursor < len(text) and text[cursor].isspace():
         cursor += 1
@@ -992,7 +1044,7 @@ def parse_fn_header(text: str, pos: int) -> tuple[str, str, str | None, int]:
         next_pos = body_end + 1
     else:
         next_pos = cursor + 1
-    return fn_name, fn_params, ret_type, next_pos
+    return fn_name, fn_params, ret_type, is_async, next_pos
 
 
 def parse_rust_module(rs_path: Path) -> ModuleSurface:
@@ -1077,8 +1129,11 @@ def parse_rust_module(rs_path: Path) -> ModuleSurface:
                 if j >= len(body):
                     break
                 m_attrs, m_pos = read_attributes(body, j)
-                if re.match(r"(?:pub(?:\([^)]*\))?\s+)?(?:async\s+|unsafe\s+)?fn\s+", body[m_pos:]):
-                    fn_name, fn_params, ret_raw, j = parse_fn_header(body, m_pos)
+                if re.match(
+                    r"(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|unsafe|const)\s+)*fn\s+",
+                    body[m_pos:],
+                ):
+                    fn_name, fn_params, ret_raw, is_async, j = parse_fn_header(body, m_pos)
                     override_name, sig_inner = parse_pyo3_attr(m_attrs)
                     is_getter = any(a.strip().startswith("getter") for a in m_attrs)
                     is_static = any(a.strip() == "staticmethod" for a in m_attrs)
@@ -1095,8 +1150,13 @@ def parse_rust_module(rs_path: Path) -> ModuleSurface:
                             )
                             if gm:
                                 py_name = gm.group(1)
-                        cls_spec.members[py_name] = CallableSpec(
-                            name=py_name, kind="property", return_type=ret_spec
+                        cls_spec.members.setdefault(py_name, []).append(
+                            CallableSpec(
+                                name=py_name,
+                                kind="property",
+                                return_type=ret_spec,
+                                is_async=is_async,
+                            )
                         )
                     else:
                         kind = (
@@ -1119,8 +1179,14 @@ def parse_rust_module(rs_path: Path) -> ModuleSurface:
                                 class_map=rust_to_py_class,
                             )
                         )
-                        cls_spec.members[py_name] = CallableSpec(
-                            name=py_name, kind=kind, params=params, return_type=ret_spec
+                        cls_spec.members.setdefault(py_name, []).append(
+                            CallableSpec(
+                                name=py_name,
+                                kind=kind,
+                                params=params,
+                                return_type=ret_spec,
+                                is_async=is_async,
+                            )
                         )
                 else:
                     semi = body.find(";", m_pos)
@@ -1135,8 +1201,11 @@ def parse_rust_module(rs_path: Path) -> ModuleSurface:
             continue
 
         if has_pyfunction:
-            if re.match(r"(?:pub(?:\([^)]*\))?\s+)?(?:async\s+|unsafe\s+)?fn\s+", clean[pos:]):
-                fn_name, fn_params, ret_raw, i = parse_fn_header(clean, pos)
+            if re.match(
+                r"(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|unsafe|const)\s+)*fn\s+",
+                clean[pos:],
+            ):
+                fn_name, fn_params, ret_raw, is_async, i = parse_fn_header(clean, pos)
                 override_name, sig_inner = parse_pyo3_attr(attrs)
                 py_name = override_name or fn_name
                 _, param_types = parse_rust_param_types(fn_params, class_map=rust_to_py_class)
@@ -1147,7 +1216,11 @@ def parse_rust_module(rs_path: Path) -> ModuleSurface:
                 )
                 ret_spec = normalize_rust_type(ret_raw, class_map=rust_to_py_class)
                 rust_fn_to_spec[fn_name] = CallableSpec(
-                    name=py_name, kind="function", params=params, return_type=ret_spec
+                    name=py_name,
+                    kind="function",
+                    params=params,
+                    return_type=ret_spec,
+                    is_async=is_async,
                 )
                 continue
 
@@ -1179,7 +1252,7 @@ def parse_rust_module(rs_path: Path) -> ModuleSurface:
     for fn_name in exported_functions:
         if fn_name in rust_fn_to_spec:
             spec = rust_fn_to_spec[fn_name]
-            surface.functions[spec.name] = spec
+            surface.functions.setdefault(spec.name, []).append(spec)
 
     return surface
 
@@ -1199,7 +1272,39 @@ def _normalize_union_members(members: list[TypeSpec]) -> TypeSpec:
     return ("union", non_none)
 
 
-def normalize_pyi_type(node: ast.expr | None) -> TypeSpec | None:
+def _extract_typevar(
+    node: ast.Assign,
+    typevars: dict[str, TypeSpec],
+) -> tuple[str, TypeSpec] | None:
+    if len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
+        return None
+    if not isinstance(node.value, ast.Call):
+        return None
+    fn = node.value.func
+    fn_name = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+    if fn_name != "TypeVar":
+        return None
+    tvar_name = node.targets[0].id
+    for kw in node.value.keywords:
+        if kw.arg == "bound":
+            bound_spec = normalize_pyi_type(kw.value, typevars=typevars) or ("any",)
+            return tvar_name, ("tvar_bound", bound_spec)
+    if len(node.value.args) > 1:
+        constraints = [
+            m
+            for m in (normalize_pyi_type(arg, typevars=typevars) for arg in node.value.args[1:])
+            if m is not None
+        ]
+        if constraints:
+            return tvar_name, ("tvar_bound", _normalize_union_members(constraints))
+    return tvar_name, ("tvar_unbounded",)
+
+
+def normalize_pyi_type(
+    node: ast.expr | None,
+    *,
+    typevars: dict[str, TypeSpec] | None = None,
+) -> TypeSpec | None:
     if node is None:
         return None
     if isinstance(node, ast.Constant):
@@ -1210,9 +1315,11 @@ def normalize_pyi_type(node: ast.expr | None) -> TypeSpec | None:
                 parsed = ast.parse(node.value, mode="eval").body
             except SyntaxError:
                 return ("class", node.value)
-            return normalize_pyi_type(parsed)
+            return normalize_pyi_type(parsed, typevars=typevars)
         return ("any",)
     if isinstance(node, ast.Name):
+        if typevars and node.id in typevars:
+            return typevars[node.id]
         if node.id in ("str", "bool", "int", "float", "None"):
             return ("prim", node.id)
         if node.id == "dict":
@@ -1234,7 +1341,7 @@ def normalize_pyi_type(node: ast.expr | None) -> TypeSpec | None:
                 collect(expr.left)
                 collect(expr.right)
             else:
-                t = normalize_pyi_type(expr)
+                t = normalize_pyi_type(expr, typevars=typevars)
                 if t is not None:
                     members.append(t)
 
@@ -1245,25 +1352,36 @@ def normalize_pyi_type(node: ast.expr | None) -> TypeSpec | None:
         base_name = base.attr if isinstance(base, ast.Attribute) else (base.id if isinstance(base, ast.Name) else "")
         slc = node.slice
         if base_name == "Optional":
-            inner = normalize_pyi_type(slc)
+            inner = normalize_pyi_type(slc, typevars=typevars)
             return ("opt", inner) if inner is not None else ("any",)
         if base_name == "Union" and isinstance(slc, ast.Tuple):
-            members = [m for m in (normalize_pyi_type(e) for e in slc.elts) if m is not None]
+            members = [
+                m
+                for m in (normalize_pyi_type(e, typevars=typevars) for e in slc.elts)
+                if m is not None
+            ]
             return _normalize_union_members(members)
         if base_name == "PathLike":
-            inner = normalize_pyi_type(slc)
+            inner = normalize_pyi_type(slc, typevars=typevars)
             return ("pathlike", inner) if inner is not None else ("pathlike", ("any",))
         if base_name in ("list", "Sequence"):
-            inner = normalize_pyi_type(slc)
+            inner = normalize_pyi_type(slc, typevars=typevars)
             return ("list", inner) if inner is not None else ("list", ("any",))
         if base_name == "dict" and isinstance(slc, ast.Tuple) and len(slc.elts) == 2:
-            kt = normalize_pyi_type(slc.elts[0]) or ("any",)
-            vt = normalize_pyi_type(slc.elts[1]) or ("any",)
+            kt = normalize_pyi_type(slc.elts[0], typevars=typevars) or ("any",)
+            vt = normalize_pyi_type(slc.elts[1], typevars=typevars) or ("any",)
             return ("dict", kt, vt)
+        if base_name == "Mapping" and isinstance(slc, ast.Tuple) and len(slc.elts) == 2:
+            kt = normalize_pyi_type(slc.elts[0], typevars=typevars) or ("any",)
+            vt = normalize_pyi_type(slc.elts[1], typevars=typevars) or ("any",)
+            return ("mapping", kt, vt)
         if base_name == "tuple":
             if isinstance(slc, ast.Tuple):
-                return ("tuple", tuple(normalize_pyi_type(e) or ("any",) for e in slc.elts))
-            return ("tuple", (normalize_pyi_type(slc) or ("any",),))
+                return (
+                    "tuple",
+                    tuple(normalize_pyi_type(e, typevars=typevars) or ("any",) for e in slc.elts),
+                )
+            return ("tuple", (normalize_pyi_type(slc, typevars=typevars) or ("any",),))
         if base_name == "NDArray":
             if isinstance(slc, ast.Attribute):
                 return ("ndarray", slc.attr)
@@ -1273,7 +1391,12 @@ def normalize_pyi_type(node: ast.expr | None) -> TypeSpec | None:
     return ("any",)
 
 
-def parse_pyi_args(args: ast.arguments, kind: str) -> tuple[ParamSpec, ...]:
+def parse_pyi_args(
+    args: ast.arguments,
+    kind: str,
+    *,
+    typevars: dict[str, TypeSpec] | None = None,
+) -> tuple[ParamSpec, ...]:
     params: list[ParamSpec] = []
     posonly = list(args.posonlyargs)
     regular = list(args.args)
@@ -1296,7 +1419,7 @@ def parse_pyi_args(args: ast.arguments, kind: str) -> tuple[ParamSpec, ...]:
                 name=arg.arg,
                 kind="pos_only",
                 has_default=idx >= first_default_idx,
-                type_spec=normalize_pyi_type(arg.annotation),
+                type_spec=normalize_pyi_type(arg.annotation, typevars=typevars),
             )
         )
     offset = len(posonly)
@@ -1309,7 +1432,7 @@ def parse_pyi_args(args: ast.arguments, kind: str) -> tuple[ParamSpec, ...]:
                 name=arg.arg,
                 kind="pos_or_kw",
                 has_default=abs_idx >= first_default_idx,
-                type_spec=normalize_pyi_type(arg.annotation),
+                type_spec=normalize_pyi_type(arg.annotation, typevars=typevars),
             )
         )
     if args.vararg is not None:
@@ -1318,7 +1441,7 @@ def parse_pyi_args(args: ast.arguments, kind: str) -> tuple[ParamSpec, ...]:
                 name=args.vararg.arg,
                 kind="var_pos",
                 has_default=False,
-                type_spec=normalize_pyi_type(args.vararg.annotation),
+                type_spec=normalize_pyi_type(args.vararg.annotation, typevars=typevars),
             )
         )
     for arg, default in zip(args.kwonlyargs, args.kw_defaults):
@@ -1327,7 +1450,7 @@ def parse_pyi_args(args: ast.arguments, kind: str) -> tuple[ParamSpec, ...]:
                 name=arg.arg,
                 kind="kw_only",
                 has_default=default is not None,
-                type_spec=normalize_pyi_type(arg.annotation),
+                type_spec=normalize_pyi_type(arg.annotation, typevars=typevars),
             )
         )
     if args.kwarg is not None:
@@ -1336,7 +1459,7 @@ def parse_pyi_args(args: ast.arguments, kind: str) -> tuple[ParamSpec, ...]:
                 name=args.kwarg.arg,
                 kind="var_kw",
                 has_default=False,
-                type_spec=normalize_pyi_type(args.kwarg.annotation),
+                type_spec=normalize_pyi_type(args.kwarg.annotation, typevars=typevars),
             )
         )
     return tuple(params)
@@ -1345,6 +1468,7 @@ def parse_pyi_args(args: ast.arguments, kind: str) -> tuple[ParamSpec, ...]:
 def parse_pyi_module(pyi_path: Path) -> ModuleSurface:
     tree = ast.parse(pyi_path.read_text(encoding="utf-8"), filename=str(pyi_path))
     surface = ModuleSurface()
+    typevars: dict[str, TypeSpec] = {}
     for node in tree.body:
         if isinstance(node, ast.ClassDef):
             cls_spec = ClassSpec(name=node.name)
@@ -1355,43 +1479,72 @@ def parse_pyi_module(pyi_path: Path) -> ModuleSurface:
                     dec.id if isinstance(dec, ast.Name) else ast.unparse(dec)
                     for dec in item.decorator_list
                 }
-                ret_spec = normalize_pyi_type(item.returns)
+                if any(d.endswith((".setter", ".deleter")) for d in decorators):
+                    continue
+                is_async = isinstance(item, ast.AsyncFunctionDef)
+                is_overload = any(d == "overload" or d.endswith(".overload") for d in decorators)
+                ret_spec = normalize_pyi_type(item.returns, typevars=typevars)
                 if "property" in decorators:
-                    cls_spec.members[item.name] = CallableSpec(
-                        name=item.name, kind="property", return_type=ret_spec
+                    spec = CallableSpec(
+                        name=item.name,
+                        kind="property",
+                        return_type=ret_spec,
+                        is_async=is_async,
+                        is_overload=is_overload,
                     )
                 elif "staticmethod" in decorators:
-                    cls_spec.members[item.name] = CallableSpec(
+                    spec = CallableSpec(
                         name=item.name,
                         kind="staticmethod",
-                        params=parse_pyi_args(item.args, "staticmethod"),
+                        params=parse_pyi_args(item.args, "staticmethod", typevars=typevars),
                         return_type=ret_spec,
+                        is_async=is_async,
+                        is_overload=is_overload,
                     )
                 elif "classmethod" in decorators:
-                    cls_spec.members[item.name] = CallableSpec(
+                    spec = CallableSpec(
                         name=item.name,
                         kind="classmethod",
-                        params=parse_pyi_args(item.args, "classmethod"),
+                        params=parse_pyi_args(item.args, "classmethod", typevars=typevars),
                         return_type=ret_spec,
+                        is_async=is_async,
+                        is_overload=is_overload,
                     )
                 else:
-                    cls_spec.members[item.name] = CallableSpec(
+                    spec = CallableSpec(
                         name=item.name,
                         kind="method",
-                        params=parse_pyi_args(item.args, "method"),
+                        params=parse_pyi_args(item.args, "method", typevars=typevars),
                         return_type=ret_spec,
+                        is_async=is_async,
+                        is_overload=is_overload,
                     )
+                cls_spec.members.setdefault(item.name, []).append(spec)
             surface.classes[node.name] = cls_spec
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            surface.functions[node.name] = CallableSpec(
-                name=node.name,
-                kind="function",
-                params=parse_pyi_args(node.args, "function"),
-                return_type=normalize_pyi_type(node.returns),
+            decorators = {
+                dec.id if isinstance(dec, ast.Name) else ast.unparse(dec)
+                for dec in node.decorator_list
+            }
+            is_async = isinstance(node, ast.AsyncFunctionDef)
+            is_overload = any(d == "overload" or d.endswith(".overload") for d in decorators)
+            surface.functions.setdefault(node.name, []).append(
+                CallableSpec(
+                    name=node.name,
+                    kind="function",
+                    params=parse_pyi_args(node.args, "function", typevars=typevars),
+                    return_type=normalize_pyi_type(node.returns, typevars=typevars),
+                    is_async=is_async,
+                    is_overload=is_overload,
+                )
             )
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
             surface.constants.add(node.target.id)
         elif isinstance(node, ast.Assign):
+            tvar = _extract_typevar(node, typevars)
+            if tvar is not None:
+                typevars[tvar[0]] = tvar[1]
+                continue
             for target in node.targets:
                 if isinstance(target, ast.Name):
                     surface.constants.add(target.id)
@@ -1424,6 +1577,15 @@ def format_type(spec: TypeSpec | None, *, is_return: bool = False) -> str:
             f"dict[{format_type(spec[1], is_return=is_return)}, "
             f"{format_type(spec[2], is_return=is_return)}]"
         )
+    if tag == "mapping":
+        return (
+            f"Mapping[{format_type(spec[1], is_return=is_return)}, "
+            f"{format_type(spec[2], is_return=is_return)}]"
+        )
+    if tag == "tvar_bound":
+        return f"TypeVar(bound={format_type(spec[1], is_return=is_return)})"
+    if tag == "tvar_unbounded":
+        return "TypeVar(<unbounded>)"
     if tag == "tuple":
         return "tuple[" + ", ".join(format_type(e, is_return=is_return) for e in spec[1]) + "]"
     if tag == "ndarray":
@@ -1445,6 +1607,8 @@ def types_compatible(
         return True
     if pyi_t is None:
         return False
+    if not is_return and pyi_t[0] == "tvar_bound":
+        return types_compatible(rs_t, pyi_t[1], is_return=False)
     if rs_t == ("path",):
         if is_return:
             return pyi_t == ("class", "Path")
@@ -1495,6 +1659,12 @@ def compare_callables(scope: str, rs_spec: CallableSpec, pyi_spec: CallableSpec)
     if rs_spec.kind != pyi_spec.kind:
         errors.append(f"{scope}: kind mismatch (Rust={rs_spec.kind}, pyi={pyi_spec.kind})")
         return errors
+    if rs_spec.is_async != pyi_spec.is_async:
+        errors.append(
+            f"{scope}: async mismatch "
+            f"(Rust={'async' if rs_spec.is_async else 'sync'} {rs_spec.kind}, "
+            f"pyi={'async' if pyi_spec.is_async else 'sync'} {pyi_spec.kind})"
+        )
 
     if rs_spec.kind != "property":
         rs_shape = tuple((p.name, p.kind, p.has_default) for p in rs_spec.params)
@@ -1525,6 +1695,29 @@ def compare_callables(scope: str, rs_spec: CallableSpec, pyi_spec: CallableSpec)
     return errors
 
 
+def compare_callable_variants(
+    scope: str,
+    rs_specs: list[CallableSpec],
+    pyi_specs: list[CallableSpec],
+) -> list[str]:
+    errors: list[str] = []
+    rs_spec = rs_specs[0]
+    if len(pyi_specs) == 1:
+        if pyi_specs[0].is_overload:
+            errors.append(
+                f"{scope}: single @overload declaration in .pyi without companion overloads"
+            )
+        errors.extend(compare_callables(scope, rs_spec, pyi_specs[0]))
+        return errors
+    if not all(spec.is_overload for spec in pyi_specs):
+        errors.append(
+            f"{scope}: duplicate declarations in .pyi (all variants must be decorated with @overload)"
+        )
+    for idx, pyi_spec in enumerate(pyi_specs, 1):
+        errors.extend(compare_callables(f"{scope} (overload #{idx})", rs_spec, pyi_spec))
+    return errors
+
+
 def compare_surfaces(rs: ModuleSurface, pyi: ModuleSurface) -> list[str]:
     errors: list[str] = []
 
@@ -1539,7 +1732,7 @@ def compare_surfaces(rs: ModuleSurface, pyi: ModuleSurface) -> list[str]:
         errors.append(f"module function in .pyi not exported by Rust: {extra_fn}")
     for shared_fn in sorted(set(rs.functions) & set(pyi.functions)):
         errors.extend(
-            compare_callables(shared_fn, rs.functions[shared_fn], pyi.functions[shared_fn])
+            compare_callable_variants(shared_fn, rs.functions[shared_fn], pyi.functions[shared_fn])
         )
 
     for missing_cls in sorted(set(rs.classes) - set(pyi.classes)):
@@ -1556,7 +1749,7 @@ def compare_surfaces(rs: ModuleSurface, pyi: ModuleSurface) -> list[str]:
             errors.append(f"{cls_name}.{extra_m}: present in .pyi but missing from Rust")
         for member in sorted(set(rs_members) & set(pyi_members)):
             errors.extend(
-                compare_callables(
+                compare_callable_variants(
                     f"{cls_name}.{member}",
                     rs_members[member],
                     pyi_members[member],
