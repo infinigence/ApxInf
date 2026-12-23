@@ -7,6 +7,6 @@ mod pointwise;
 
 pub use contracts::{PointwiseActivation, PointwiseArgs, PointwiseSemantic};
 pub use elementwise::swiglu_into;
-pub use exact::gelu_exact;
+pub use exact::{elu, gelu_exact};
 pub use fixed::*;
 pub use pointwise::pointwise;

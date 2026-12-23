@@ -6,6 +6,10 @@ Run it directly on Thor/Orin over SSH, or let a registered GitHub Actions runner
 execute the same command. Direct execution does **not** require GitHub runner
 registration or a device address in the repository.
 
+On MetaX C550, follow the [MACA instructions](../../../../doc/maca-pi05.md#full-checkpoint-reference-on-c550)
+to run the Rust test with `maca,openblas` on the same frozen inputs. The
+`run.py` wrapper below selects CUDA and its board-specific recipes.
+
 ## Test layout and portable checks
 
 - `../pi05_reference_gate.rs`: Cargo integration test; three portable metric/input
