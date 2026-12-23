@@ -107,6 +107,14 @@ unsafe extern "C" {
 }
 
 device_work_abi! {
+    pub(crate) fn apxinf_attention_gate_quantize(
+        data: *const c_void,
+        gate: *const c_void,
+        output: *mut c_void,
+        count: i64,
+        input_scale: f32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn apxinf_attention_gate_launch(
         runtime: Runtime,
         spec: *const GateSpec,

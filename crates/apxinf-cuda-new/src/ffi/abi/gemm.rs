@@ -129,6 +129,46 @@ device_work_abi! {
         alpha: f32,
         stream: CudaStream,
     ) -> i32;
+    pub(crate) fn apxinf_gemm_fp8_gemv_residual(
+        weight: *const c_void,
+        activation: *const c_void,
+        output: *mut c_void,
+        residual: *const c_void,
+        n: i64,
+        k: i64,
+        alpha: f32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn apxinf_gemm_fp8_gemv_multi(
+        weights: *const *const c_void,
+        activation: *const c_void,
+        outputs: *const *mut c_void,
+        ns: *const i64,
+        alphas: *const f32,
+        segments: i64,
+        k: i64,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn apxinf_gemm_nvfp4_unpack_activation(
+        packed: *const c_void,
+        scales: *const c_void,
+        act_i8: *mut c_void,
+        act_scales: *mut c_void,
+        k: i64,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn apxinf_gemm_nvfp4_gemv_i8(
+        weight: *const c_void,
+        weight_scales: *const c_void,
+        act_i8: *const c_void,
+        act_scales: *const c_void,
+        output: *mut c_void,
+        residual: *const c_void,
+        n: i64,
+        k: i64,
+        alpha: f32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn apxinf_gemm_i8_gemv(
         weight: *const c_void,
         weight_scale: *const c_void,

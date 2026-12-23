@@ -205,7 +205,7 @@ pub(crate) fn capture_decode_phases(
     let before_free = free_memory_if_reporting(ctx);
     let mut phases = Vec::with_capacity(model.layers.len());
     let mut gdn_index = 0usize;
-    for layer in &model.layers {
+    for (layer_index, layer) in model.layers.iter().enumerate() {
         let phase = match layer {
             Layer::Attention(attention) => PreparedPhase::prepare_and_capture(
                 ctx,
@@ -236,7 +236,7 @@ pub(crate) fn capture_decode_phases(
                     ops::ExecutionSession::with_capacity(PHASE_WORKSPACE, ctx.device_id())
                         .unwrap(),
                     || {
-                        gdn_decode_layer(ctx, gdn, scratch, state);
+                        gdn_decode_layer(ctx, gdn, scratch, state, layer_index > 0);
                         nvfp4_mlp(ctx, &gdn.gate_up, &gdn.down, &gdn.post_norm, scratch);
                         Ok(())
                     },
@@ -293,7 +293,7 @@ fn verify_gdn_graphs(
             ctx.synchronize().unwrap();
             let initial_state = graph_tensor_bytes(&state.recurrent);
             let initial_conv = graph_tensor_bytes(&state.conv_window);
-            gdn_decode_layer(ctx, gdn, scratch, state);
+            gdn_decode_layer(ctx, gdn, scratch, state, layer_index > 0);
             nvfp4_mlp(ctx, &gdn.gate_up, &gdn.down, &gdn.post_norm, scratch);
             ctx.synchronize().unwrap();
             let expected_hidden = graph_tensor_bytes(&scratch.hidden);

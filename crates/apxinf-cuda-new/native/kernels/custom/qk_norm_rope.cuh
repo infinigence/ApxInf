@@ -167,6 +167,131 @@ __global__ void qk_norm_rope_pair_kernel(
   }
 }
 
+/* Fused decode query stage for zero-centered (1 + weight) per-head RMSNorm:
+ * split the fused [tokens, heads, 2 * head_dim] projection into query and
+ * gate, normalize the query half with (1 + weight), then apply partial rope
+ * in place on the query half. head_dim must be 256 (one thread per column).
+ * Matches split_query_and_gate + weight-offset head norm + partial rope bit
+ * for bit: 256-thread warp partials, thread-0 sequential total. */
+__global__ void split_q_norm_rope_offset_kernel(
+    const __nv_bfloat16* __restrict__ fused,
+    const __nv_bfloat16* __restrict__ weight,
+    const int32_t* __restrict__ positions, __nv_bfloat16* __restrict__ query,
+    __nv_bfloat16* __restrict__ gate, int tokens, int heads, int head_dim,
+    int rotary_dim, float theta, float epsilon) {
+  const int head = blockIdx.x;
+  const int token = blockIdx.y;
+  if (token >= tokens || head >= heads) return;
+  const long long fused_base =
+      ((long long)token * heads + head) * 2 * head_dim;
+  const long long out_base = ((long long)token * heads + head) * head_dim;
+  __shared__ float partial[8];
+  __shared__ __nv_bfloat16 normed[256];
+
+  const int col = threadIdx.x;
+  gate[out_base + col] = fused[fused_base + head_dim + col];
+  const float x = __bfloat162float(fused[fused_base + col]);
+  float sum = x * x;
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    sum += __shfl_down_sync(0xFFFFFFFFu, sum, offset);
+  }
+  const int warp = threadIdx.x >> 5;
+  if ((threadIdx.x & 31) == 0) partial[warp] = sum;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const int warps = (blockDim.x + 31) / 32;
+    float total = 0.0f;
+    for (int index = 0; index < warps; ++index) total += partial[index];
+    partial[0] = total;
+  }
+  __syncthreads();
+  const float scale = rsqrtf(partial[0] / static_cast<float>(head_dim) + epsilon);
+  const __nv_bfloat16 normed_bf =
+      __float2bfloat16(x * scale * (1.0f + __bfloat162float(weight[col])));
+  normed[col] = normed_bf;
+  __syncthreads();
+
+  const int half = rotary_dim / 2;
+  if (col < rotary_dim) {
+    const float position = static_cast<float>(positions[token]);
+    const int pair_index = col < half ? col : col - half;
+    const float inverse_frequency =
+        __powf(theta, -2.0f * static_cast<float>(pair_index) /
+                          static_cast<float>(rotary_dim));
+    const float angle = position * inverse_frequency;
+    float sine;
+    float cosine;
+    __sincosf(angle, &sine, &cosine);
+    const float low = __bfloat162float(normed[pair_index]);
+    const float high = __bfloat162float(normed[pair_index + half]);
+    if (col < half) {
+      query[out_base + col] = __float2bfloat16(low * cosine - high * sine);
+    } else {
+      query[out_base + col] = __float2bfloat16(high * cosine + low * sine);
+    }
+  } else {
+    query[out_base + col] = normed_bf;
+  }
+}
+
+/* Fused decode key stage: zero-centered (1 + weight) per-head RMSNorm plus
+ * partial rope in place over `[rows, head_dim]` (head_dim 256). */
+__global__ void k_norm_rope_offset_kernel(
+    __nv_bfloat16* __restrict__ data,
+    const __nv_bfloat16* __restrict__ weight,
+    const int32_t* __restrict__ positions, int rows, int head_dim,
+    int rotary_dim, float theta, float epsilon) {
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  const long long base = (long long)row * head_dim;
+  __shared__ float partial[8];
+  __shared__ __nv_bfloat16 normed[256];
+
+  const int col = threadIdx.x;
+  const float x = __bfloat162float(data[base + col]);
+  float sum = x * x;
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    sum += __shfl_down_sync(0xFFFFFFFFu, sum, offset);
+  }
+  const int warp = threadIdx.x >> 5;
+  if ((threadIdx.x & 31) == 0) partial[warp] = sum;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const int warps = (blockDim.x + 31) / 32;
+    float total = 0.0f;
+    for (int index = 0; index < warps; ++index) total += partial[index];
+    partial[0] = total;
+  }
+  __syncthreads();
+  const float scale = rsqrtf(partial[0] / static_cast<float>(head_dim) + epsilon);
+  const __nv_bfloat16 normed_bf =
+      __float2bfloat16(x * scale * (1.0f + __bfloat162float(weight[col])));
+  normed[col] = normed_bf;
+  __syncthreads();
+
+  const int half = rotary_dim / 2;
+  if (col < rotary_dim) {
+    const float position = static_cast<float>(positions[0]);
+    const int pair_index = col < half ? col : col - half;
+    const float inverse_frequency =
+        __powf(theta, -2.0f * static_cast<float>(pair_index) /
+                          static_cast<float>(rotary_dim));
+    const float angle = position * inverse_frequency;
+    float sine;
+    float cosine;
+    __sincosf(angle, &sine, &cosine);
+    const float low = __bfloat162float(normed[pair_index]);
+    const float high = __bfloat162float(normed[pair_index + half]);
+    if (col < half) {
+      data[base + col] = __float2bfloat16(low * cosine - high * sine);
+    } else {
+      data[base + col] = __float2bfloat16(high * cosine + low * sine);
+    }
+  } else {
+    data[base + col] = normed_bf;
+  }
+}
+
 /* Scatter one `row_elems`-wide BF16 row of `src` into the row-major `cache`
  * [capacity, row_elems] at the row index read from position[0].
  *

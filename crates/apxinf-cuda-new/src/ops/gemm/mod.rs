@@ -28,7 +28,9 @@ pub use gemm_swiglu::{
     gemm_swiglu, pack_swiglu_weight_host, BlockQuantizedSwiGluArgs, GemmSwiGluArgs,
 };
 pub use gemv::{
-    gemv, gemv_bias, gemv_stream, gemv_stream_pair, gemv_stream_quantized, GemvArgs, GemvBiasArgs,
+    gemv, gemv_bias, gemv_multi, gemv_residual, gemv_stream, gemv_stream_pair,
+    gemv_stream_quantized, gemv_unpacked_block_scaled, unpack_block_scaled_activation,
+    GemvArgs, GemvBiasArgs, GemvTarget,
     GemvBlockScales,
 };
 pub use observer::{install_gemm_observer, GemmActivationObserver, GemmObserverGuard};

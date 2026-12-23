@@ -441,12 +441,28 @@ bool supports_cutlass_nvfp4(const Spec& spec) {
 
 void cutlass_nvfp4_configurations(const Spec& spec, std::vector<int>& configs) {
   const int tactics = apxinf::cuda_new::cutlass_ops::nvfp4_gemm_tactic_count();
-  for (int tactic = 0; tactic < tactics; ++tactic) {
-    if (apxinf::cuda_new::cutlass_ops::nvfp4_gemm_tactic_supported(
-            tactic, static_cast<int>(spec.m), static_cast<int>(spec.n),
-            static_cast<int>(spec.k), static_cast<int>(spec.sf_vec_size))) {
-      configs.push_back(tactic);
+  auto supported = [&](int tactic) {
+    return apxinf::cuda_new::cutlass_ops::nvfp4_gemm_tactic_supported(
+        tactic, static_cast<int>(spec.m), static_cast<int>(spec.n),
+        static_cast<int>(spec.k), static_cast<int>(spec.sf_vec_size));
+  };
+  // Single-row decode shapes use the end-to-end validated tactic rather than
+  // the isolated autotuner: at M=1 the candidate timings are within noise of
+  // each other and online tuning was observed to drift between tactics
+  // 0..4 across identical runs, costing up to ~0.25 ms per token. The
+  // validated choices are the ones that measured fastest in full-decode
+  // paired runs (down: 256x128x256 cluster 2x1, tactic 0; gate_up/lm_head:
+  // 128x128x256 cluster 2x1, tactic 1).
+  if (spec.m == 1) {
+    int preferred = 1;
+    if (spec.n == 5120 && spec.k == 17408) preferred = 0;
+    if (supported(preferred)) {
+      configs.push_back(preferred);
+      return;
     }
+  }
+  for (int tactic = 0; tactic < tactics; ++tactic) {
+    if (supported(tactic)) configs.push_back(tactic);
   }
 }
 #endif

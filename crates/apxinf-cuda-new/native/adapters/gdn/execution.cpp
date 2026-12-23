@@ -334,3 +334,46 @@ extern "C" int64_t apxinf_gdn_prefill_workspace_bytes(int64_t v_heads,
                                       static_cast<int>(v_heads),
                                       static_cast<int>(num_seqs)));
 }
+
+extern "C" apxinf_status_t apxinf_gdn_causal_conv_l2norm_step(
+    void* window, const void* input, const void* weight, void* output,
+    int64_t channels, int64_t l2_heads, float epsilon,
+    apxinf_cuda_stream_t stream) {
+  return abi_boundary([&] {
+    if (window == nullptr || input == nullptr || weight == nullptr ||
+        output == nullptr || channels <= 0 || channels > INT32_MAX ||
+        l2_heads < 0 || l2_heads > channels / 128)
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                    "invalid fused GDN conv step arguments");
+    if (!(epsilon > 0.0f) || !std::isfinite(epsilon))
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                    "invalid fused GDN conv step epsilon");
+    check(apxinf::cuda_new::gdn_ops::gdn_causal_conv_l2norm_step(
+              window, input, weight, output, static_cast<int>(channels),
+              static_cast<int>(l2_heads), epsilon,
+              static_cast<cudaStream_t>(stream)),
+          "fused GDN conv step");
+  });
+}
+
+extern "C" apxinf_status_t apxinf_gdn_recurrent_decay_step(
+    void* state, const void* q, const void* k, const void* v, const void* a,
+    const void* b, const void* a_log, const void* dt_bias, void* output,
+    int64_t v_heads, int64_t k_heads, int64_t v_dim, int64_t k_dim,
+    apxinf_cuda_stream_t stream) {
+  return abi_boundary([&] {
+    if (state == nullptr || q == nullptr || k == nullptr || v == nullptr ||
+        a == nullptr || b == nullptr || a_log == nullptr || dt_bias == nullptr ||
+        output == nullptr || v_heads <= 0 || k_heads <= 0 || v_dim <= 0 ||
+        v_heads > INT32_MAX || k_heads > INT32_MAX || v_dim > INT32_MAX ||
+        k_dim != 128 || v_heads % k_heads != 0)
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                    "invalid fused GDN recurrent step arguments");
+    check(apxinf::cuda_new::gdn_ops::gdn_recurrent_decay_step(
+              state, q, k, v, a, b, a_log, dt_bias, output,
+              static_cast<int>(v_heads), static_cast<int>(k_heads),
+              static_cast<int>(v_dim), static_cast<int>(k_dim),
+              static_cast<cudaStream_t>(stream)),
+          "fused GDN recurrent step");
+  });
+}

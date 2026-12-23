@@ -124,4 +124,17 @@ int gdn_chunk_scan(const void* q, const void* k, const void* v, const void* g,
                    int num_chunks, int q_row_stride, int k_row_stride,
                    int v_row_stride, cudaStream_t stream);
 
+
+// Fused decode helpers: conv step + L2 norm of q/k heads; recurrent step with
+// decay/beta folded in.
+int gdn_causal_conv_l2norm_step(void* window, const void* input,
+                                const void* weight, void* output, int channels,
+                                int l2_heads, float epsilon,
+                                cudaStream_t stream);
+int gdn_recurrent_decay_step(void* state, const void* q, const void* k,
+                             const void* v, const void* a, const void* b,
+                             const void* a_log, const void* dt_bias,
+                             void* output, int v_heads, int k_heads, int v_dim,
+                             int k_dim, cudaStream_t stream);
+
 }  // namespace apxinf::cuda_new::gdn_ops

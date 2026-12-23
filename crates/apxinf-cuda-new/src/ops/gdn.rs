@@ -1580,3 +1580,115 @@ pub fn gdn_conv_prepare(
     bindings.epsilon = epsilon;
     launch(ctx, &spec, &bindings)
 }
+
+/// Fused single-token causal convolution step, SiLU, and L2 normalization of
+/// the first `l2_heads` 128-channel heads.
+///
+/// Bit-identical to [`gdn_causal_conv_step`] followed by
+/// [`gdn_l2_normalize_heads`] on those heads; the remaining heads pass through
+/// convolved only.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_causal_conv_l2norm_step(
+    ctx: &CudaContext,
+    window: &Tensor,
+    input: &Tensor,
+    weight: &Tensor,
+    output: &Tensor,
+    l2_heads: usize,
+    epsilon: f32,
+) -> Result<()> {
+    let window_dims = window.shape().dims().to_vec();
+    if window_dims.len() != 2 || window_dims[1] != 4 {
+        return Err(invalid("GDN conv window must be [channels, 4]"));
+    }
+    let channels = window_dims[0];
+    if channels == 0 || channels % 128 != 0 || l2_heads > channels / 128 {
+        return Err(invalid(
+            "fused GDN conv step requires channels a positive multiple of 128",
+        ));
+    }
+    if !(epsilon > 0.0) || !epsilon.is_finite() {
+        return Err(invalid("fused GDN conv step requires finite positive epsilon"));
+    }
+    let window_buffer = tensor_storage(ctx, window, DType::F32, &window_dims)?;
+    let input_buffer = tensor_storage(ctx, input, DType::BF16, &[channels])?;
+    let weight_buffer = tensor_storage(ctx, weight, DType::BF16, &window_dims)?;
+    let output_buffer = tensor_storage(ctx, output, DType::BF16, &[channels])?;
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
+    unsafe {
+        status::check(abi::apxinf_gdn_causal_conv_l2norm_step(
+            window_buffer.ptr(),
+            input_buffer.ptr(),
+            weight_buffer.ptr(),
+            output_buffer.ptr(),
+            channels as i64,
+            l2_heads as i64,
+            epsilon,
+            ctx.stream().handle(),
+        ))
+    }
+}
+
+/// One recurrent step with the decay and beta gate folded in.
+///
+/// Bit-identical to [`gdn_decay_and_beta`] followed by [`gdn_recurrent_step`]:
+/// `a`/`b` are the BF16 per-head gate inputs, `a_log` and `dt_bias` the BF16
+/// per-head parameters, and `state` is `[v_heads, v_dim, k_dim]` F32 updated
+/// in place.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_recurrent_decay_step(
+    ctx: &CudaContext,
+    state: &Tensor,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    a: &Tensor,
+    b: &Tensor,
+    a_log: &Tensor,
+    dt_bias: &Tensor,
+    output: &Tensor,
+    k_heads: usize,
+) -> Result<()> {
+    let state_dims = state.shape().dims().to_vec();
+    if state_dims.len() != 3 {
+        return Err(invalid("GDN state must be [v_heads, v_dim, k_dim]"));
+    }
+    let (v_heads, v_dim, k_dim) = (state_dims[0], state_dims[1], state_dims[2]);
+    if k_heads == 0 || v_heads % k_heads != 0 || k_dim != 128 {
+        return Err(invalid(
+            "fused GDN recurrent step requires k_dim 128 and value heads a multiple of key heads",
+        ));
+    }
+    let state_buffer = tensor_storage(ctx, state, DType::F32, &state_dims)?;
+    let q_buffer = tensor_storage(ctx, q, DType::BF16, &[k_heads, k_dim])?;
+    let k_buffer = tensor_storage(ctx, k, DType::BF16, &[k_heads, k_dim])?;
+    let v_buffer = tensor_storage(ctx, v, DType::BF16, &[v_heads, v_dim])?;
+    let a_buffer = tensor_storage(ctx, a, DType::BF16, &[v_heads])?;
+    let b_buffer = tensor_storage(ctx, b, DType::BF16, &[v_heads])?;
+    let a_log_buffer = tensor_storage(ctx, a_log, DType::BF16, &[v_heads])?;
+    let dt_bias_buffer = tensor_storage(ctx, dt_bias, DType::BF16, &[v_heads])?;
+    let output_buffer = tensor_storage(ctx, output, DType::BF16, &[v_heads, v_dim])?;
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
+    unsafe {
+        status::check(abi::apxinf_gdn_recurrent_decay_step(
+            state_buffer.ptr(),
+            q_buffer.ptr(),
+            k_buffer.ptr(),
+            v_buffer.ptr(),
+            a_buffer.ptr(),
+            b_buffer.ptr(),
+            a_log_buffer.ptr(),
+            dt_bias_buffer.ptr(),
+            output_buffer.ptr(),
+            v_heads as i64,
+            k_heads as i64,
+            v_dim as i64,
+            k_dim as i64,
+            ctx.stream().handle(),
+        ))
+    }
+}

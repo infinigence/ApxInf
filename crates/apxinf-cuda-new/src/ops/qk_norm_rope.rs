@@ -248,3 +248,117 @@ pub fn cache_append_row(
         .map_err(Error::Cuda)?;
     status::check(launch_status)
 }
+
+/// Fused decode query stage for zero-centered `(1 + weight)` per-head RMSNorm:
+/// split a fused `[tokens, heads, 2 * head_dim]` projection into query and
+/// gate, normalize the query half, then apply partial rope to it.
+///
+/// Bit-identical to `split_query_and_gate`, weight-offset head RMSNorm, and
+/// `partial_rope` run in sequence. `head_dim` must be 256.
+#[allow(clippy::too_many_arguments)]
+pub fn split_q_norm_rope_offset(
+    ctx: &CudaContext,
+    fused: &Tensor,
+    weight: &Tensor,
+    query: &mut Tensor,
+    gate: &mut Tensor,
+    positions: &Tensor,
+    heads: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+    theta: f32,
+    eps: f32,
+) -> Result<()> {
+    let dims = fused.shape().dims().to_vec();
+    if dims.len() != 3 || dims[1] != heads || dims[2] != 2 * head_dim {
+        return Err(invalid(
+            "split_q_norm_rope_offset expects [tokens, heads, 2 * head_dim]",
+        ));
+    }
+    let tokens = dims[0];
+    if tokens == 0 || heads == 0 || head_dim != 256 {
+        return Err(invalid(
+            "split_q_norm_rope_offset requires nonempty tokens and head_dim 256",
+        ));
+    }
+    if rotary_dim == 0 || rotary_dim > head_dim || rotary_dim % 2 != 0 {
+        return Err(invalid("rotary width must be even and at most head_dim"));
+    }
+    let out_dims = vec![tokens, heads, head_dim];
+    if query.shape().dims() != out_dims.as_slice() || gate.shape().dims() != out_dims.as_slice()
+    {
+        return Err(invalid(
+            "split_q_norm_rope_offset outputs must be [tokens, heads, head_dim]",
+        ));
+    }
+    let fused_buffer = tensor_storage(ctx, fused, DType::BF16, tokens * heads * 2 * head_dim)?;
+    let weight_buffer = tensor_storage(ctx, weight, DType::BF16, head_dim)?;
+    let query_buffer = tensor_storage(ctx, query, DType::BF16, tokens * heads * head_dim)?;
+    let gate_buffer = tensor_storage(ctx, gate, DType::BF16, tokens * heads * head_dim)?;
+    let position_buffer = tensor_storage(ctx, positions, DType::I32, tokens)?;
+    let stream = ctx.stream();
+    let launch_status = stream
+        .with_current_device(|| unsafe {
+            Ok(abi::apxinf_qk_norm_rope_split_offset(
+                fused_buffer.ptr(),
+                weight_buffer.ptr(),
+                position_buffer.ptr(),
+                query_buffer.ptr(),
+                gate_buffer.ptr(),
+                tokens as i64,
+                heads as i64,
+                head_dim as i64,
+                rotary_dim as i64,
+                theta,
+                eps,
+                stream.handle(),
+            ))
+        })
+        .map_err(Error::Cuda)?;
+    status::check(launch_status)
+}
+
+/// Fused decode key stage: zero-centered `(1 + weight)` per-head RMSNorm plus
+/// partial rope in place over `[rows, head_dim]`, with `head_dim == 256` and
+/// the position read from `positions[0]`.
+#[allow(clippy::too_many_arguments)]
+pub fn k_norm_rope_offset(
+    ctx: &CudaContext,
+    data: &mut Tensor,
+    weight: &Tensor,
+    positions: &Tensor,
+    rows: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+    theta: f32,
+    eps: f32,
+) -> Result<()> {
+    if rows == 0 || head_dim != 256 {
+        return Err(invalid(
+            "k_norm_rope_offset requires nonempty rows and head_dim 256",
+        ));
+    }
+    if rotary_dim == 0 || rotary_dim > head_dim || rotary_dim % 2 != 0 {
+        return Err(invalid("rotary width must be even and at most head_dim"));
+    }
+    let data_buffer = tensor_storage(ctx, data, DType::BF16, rows * head_dim)?;
+    let weight_buffer = tensor_storage(ctx, weight, DType::BF16, head_dim)?;
+    let position_buffer = tensor_storage(ctx, positions, DType::I32, 1)?;
+    let stream = ctx.stream();
+    let launch_status = stream
+        .with_current_device(|| unsafe {
+            Ok(abi::apxinf_qk_norm_rope_k_offset(
+                data_buffer.ptr(),
+                weight_buffer.ptr(),
+                position_buffer.ptr(),
+                rows as i64,
+                head_dim as i64,
+                rotary_dim as i64,
+                theta,
+                eps,
+                stream.handle(),
+            ))
+        })
+        .map_err(Error::Cuda)?;
+    status::check(launch_status)
+}

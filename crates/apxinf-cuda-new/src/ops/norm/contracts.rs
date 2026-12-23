@@ -325,7 +325,7 @@ fn alignment_of(pointer: usize) -> u32 {
     alignment as u32
 }
 
-fn tensor_storage(
+pub(crate) fn tensor_storage(
     ctx: &CudaContext,
     tensor: &Tensor,
     dtype: DType,

@@ -331,3 +331,241 @@ fn gemv_block_quantized(
         ))
     }
 }
+
+/// Single-token projection with a residual sum folded into the epilogue:
+/// `output[n] = bf16(residual[n] + bf16(alpha * sum_k weight[n,k] * a[k]))`.
+/// `residual` and `output` may alias.
+pub fn gemv_residual(
+    ctx: &CudaContext,
+    weight: &Tensor,
+    activation: &Tensor,
+    output: &Tensor,
+    residual: &Tensor,
+    alpha: f32,
+) -> Result<()> {
+    let weight_dims = weight.shape().dims().to_vec();
+    if weight_dims.len() != 2 {
+        return Err(invalid("GEMV residual weight must be [N, K]"));
+    }
+    let (n, k) = (weight_dims[0], weight_dims[1]);
+    let weight_buffer = tensor_storage(ctx, weight, DType::F8E4M3, &weight_dims)?;
+    let activation_dims = activation.shape().dims().to_vec();
+    if activation_dims.iter().product::<usize>() != k {
+        return Err(invalid("GEMV residual activation must hold K elements"));
+    }
+    let activation_buffer = tensor_storage(ctx, activation, DType::F8E4M3, &activation_dims)?;
+    let output_dims = output.shape().dims().to_vec();
+    if output_dims.iter().product::<usize>() != n {
+        return Err(invalid("GEMV residual output must hold N elements"));
+    }
+    let output_buffer = tensor_storage(ctx, output, DType::BF16, &output_dims)?;
+    let residual_buffer = tensor_storage(ctx, residual, DType::BF16, &output_dims)?;
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
+    unsafe {
+        status::check(abi::apxinf_gemm_fp8_gemv_residual(
+            weight_buffer.ptr(),
+            activation_buffer.ptr(),
+            output_buffer.ptr(),
+            residual_buffer.ptr(),
+            n as i64,
+            k as i64,
+            alpha,
+            ctx.stream().handle(),
+        ))
+    }
+}
+
+/// One target of [`gemv_multi`]: an `[n, k]` weight and its BF16 `[n]` output.
+pub struct GemvTarget<'a> {
+    pub weight: &'a Tensor,
+    pub output: &'a Tensor,
+    pub alpha: f32,
+}
+
+/// Up to four unit-scale projections sharing one activation in a single
+/// launch. Each segment's row arithmetic matches [`gemv`].
+pub fn gemv_multi(
+    ctx: &CudaContext,
+    activation: &Tensor,
+    targets: &[GemvTarget<'_>],
+) -> Result<()> {
+    if targets.is_empty() || targets.len() > 4 {
+        return Err(invalid("multi GEMV takes one to four targets"));
+    }
+    let act_dims = activation.shape().dims().to_vec();
+    let k = act_dims.iter().product::<usize>();
+    if k == 0 || k % 16 != 0 {
+        return Err(invalid(
+            "multi GEMV activation must hold a positive multiple of 16",
+        ));
+    }
+    let activation_buffer = tensor_storage(ctx, activation, DType::F8E4M3, &act_dims)?;
+    let mut weight_buffers = Vec::with_capacity(targets.len());
+    let mut output_buffers = Vec::with_capacity(targets.len());
+    let mut ns = [0i64; 4];
+    let mut alphas = [0.0f32; 4];
+    for (index, target) in targets.iter().enumerate() {
+        let weight_dims = target.weight.shape().dims().to_vec();
+        if weight_dims.len() != 2 || weight_dims[1] != k {
+            return Err(invalid("multi GEMV weight must be [n, k]"));
+        }
+        let n = weight_dims[0];
+        if n == 0 {
+            return Err(invalid("multi GEMV weight needs positive n"));
+        }
+        let output_dims = target.output.shape().dims().to_vec();
+        if output_dims.iter().product::<usize>() != n {
+            return Err(invalid("multi GEMV output must hold n elements"));
+        }
+        weight_buffers.push(tensor_storage(ctx, target.weight, DType::F8E4M3, &weight_dims)?);
+        output_buffers.push(tensor_storage(ctx, target.output, DType::BF16, &output_dims)?);
+        ns[index] = n as i64;
+        alphas[index] = target.alpha;
+    }
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
+    let mut weight_ptrs = [std::ptr::null::<std::ffi::c_void>(); 4];
+    let mut output_ptrs = [std::ptr::null_mut::<std::ffi::c_void>(); 4];
+    for index in 0..targets.len() {
+        weight_ptrs[index] = weight_buffers[index].ptr();
+        output_ptrs[index] = output_buffers[index].ptr();
+    }
+    unsafe {
+        status::check(abi::apxinf_gemm_fp8_gemv_multi(
+            weight_ptrs.as_ptr(),
+            activation_buffer.ptr(),
+            output_ptrs.as_ptr(),
+            ns.as_ptr(),
+            alphas.as_ptr(),
+            targets.len() as i64,
+            k as i64,
+            ctx.stream().handle(),
+        ))
+    }
+}
+
+/// Unpack a block-scaled activation into int8 values (`2 * value`) plus F32
+/// block scales, the operands [`gemv_unpacked_block_scaled`] streams.
+pub fn unpack_block_scaled_activation(
+    ctx: &CudaContext,
+    packed: &Tensor,
+    scales: &Tensor,
+    values: &Tensor,
+    unpacked_scales: &Tensor,
+) -> Result<()> {
+    let packed_dims = packed.shape().dims().to_vec();
+    let k = packed_dims.iter().product::<usize>() * 2;
+    if k == 0 || k % 32 != 0 {
+        return Err(invalid(
+            "block-scaled activation unpack requires K a positive multiple of 32",
+        ));
+    }
+    let packed_buffer = tensor_storage(ctx, packed, DType::E2M1Pair, &packed_dims)?;
+    let scale_dims = scales.shape().dims().to_vec();
+    let scale_buffer = tensor_storage(ctx, scales, DType::F8E4M3, &scale_dims)?;
+    if scale_buffer.len() < k / 16 {
+        return Err(invalid("block-scaled activation scales hold too few entries"));
+    }
+    let i8_dims = values.shape().dims().to_vec();
+    let i8_buffer = tensor_storage(ctx, values, DType::I8, &i8_dims)?;
+    if i8_buffer.len() < k {
+        return Err(invalid("block-scaled int8 activation buffer is too small"));
+    }
+    let f32_dims = unpacked_scales.shape().dims().to_vec();
+    let f32_buffer = tensor_storage(ctx, unpacked_scales, DType::F32, &f32_dims)?;
+    if f32_buffer.len() < k / 16 * 4 {
+        return Err(invalid("block-scaled F32 activation scale buffer is too small"));
+    }
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
+    unsafe {
+        status::check(abi::apxinf_gemm_nvfp4_unpack_activation(
+            packed_buffer.ptr(),
+            scale_buffer.ptr(),
+            i8_buffer.ptr(),
+            f32_buffer.ptr(),
+            k as i64,
+            ctx.stream().handle(),
+        ))
+    }
+}
+
+/// Single-token block-quantized projection over a pre-unpacked activation.
+///
+/// `weight` is `[N, K/2]` packed pairs with plain row-major `[N, K/16]`
+/// scales. With `residual`, computes `out = bf16(bf16(alpha * y) + residual)`
+/// in the same rounding as the separate add.
+#[allow(clippy::too_many_arguments)]
+pub fn gemv_unpacked_block_scaled(
+    ctx: &CudaContext,
+    weight: &Tensor,
+    weight_scales: &Tensor,
+    activation_values: &Tensor,
+    activation_scales: &Tensor,
+    output: &Tensor,
+    residual: Option<&Tensor>,
+    alpha: f32,
+) -> Result<()> {
+    let weight_dims = weight.shape().dims().to_vec();
+    if weight_dims.len() != 2 {
+        return Err(invalid("block-scaled GEMV weight must be [N, K/2]"));
+    }
+    let (n, k) = (weight_dims[0], weight_dims[1] * 2);
+    let weight_buffer = tensor_storage(ctx, weight, DType::E2M1Pair, &weight_dims)?;
+    let weight_scale_dims = weight_scales.shape().dims().to_vec();
+    let weight_scale_buffer =
+        tensor_storage(ctx, weight_scales, DType::F8E4M3, &weight_scale_dims)?;
+    if weight_scale_buffer.len() < n * k / 16 {
+        return Err(invalid("block-scaled GEMV weight scales must hold N*K/16 entries"));
+    }
+    let i8_dims = activation_values.shape().dims().to_vec();
+    let i8_buffer = tensor_storage(ctx, activation_values, DType::I8, &i8_dims)?;
+    if i8_buffer.len() < k {
+        return Err(invalid("block-scaled GEMV int8 activation is too small"));
+    }
+    let scale_dims = activation_scales.shape().dims().to_vec();
+    let scale_buffer = tensor_storage(ctx, activation_scales, DType::F32, &scale_dims)?;
+    if scale_buffer.len() < k / 16 * 4 {
+        return Err(invalid("block-scaled GEMV F32 activation scales are too small"));
+    }
+    let output_dims = output.shape().dims().to_vec();
+    if output_dims.iter().product::<usize>() != n {
+        return Err(invalid("block-scaled GEMV output must hold N elements"));
+    }
+    let output_buffer = tensor_storage(ctx, output, DType::BF16, &output_dims)?;
+    let residual_buffer = match residual {
+        Some(tensor) => {
+            let dims = tensor.shape().dims().to_vec();
+            let buffer = tensor_storage(ctx, tensor, DType::BF16, &dims)?;
+            if buffer.len() < n {
+                return Err(invalid("block-scaled GEMV residual is too small"));
+            }
+            Some(buffer)
+        }
+        None => None,
+    };
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
+    let residual_ptr = residual_buffer
+        .as_ref()
+        .map_or(std::ptr::null_mut(), |buffer| buffer.ptr());
+    unsafe {
+        status::check(abi::apxinf_gemm_nvfp4_gemv_i8(
+            weight_buffer.ptr(),
+            weight_scale_buffer.ptr(),
+            i8_buffer.ptr(),
+            scale_buffer.ptr(),
+            output_buffer.ptr(),
+            residual_ptr,
+            n as i64,
+            k as i64,
+            alpha,
+            ctx.stream().handle(),
+        ))
+    }
+}

@@ -1,6 +1,8 @@
 #include "internal.h"
 #include "../../kernels/custom/attention_gates.h"
 
+#include <cmath>
+
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -140,5 +142,22 @@ extern "C" apxinf_status_t apxinf_attention_gate_launch(
     check(apxinf::cuda_new::attention::apply_output_gate(
               bindings->output, bindings->input, spec->elements, stream),
           "attention output gate");
+  });
+}
+
+extern "C" apxinf_status_t apxinf_attention_gate_quantize(
+    const void* data, const void* gate, void* output, int64_t count,
+    float input_scale, apxinf_cuda_stream_t stream) {
+  return abi_boundary([&] {
+    if (data == nullptr || gate == nullptr || output == nullptr || count <= 0)
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                    "invalid attention gate quantize arguments");
+    if (!(input_scale > 0.0f) || !std::isfinite(input_scale))
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                    "invalid attention gate quantize scale");
+    check(apxinf::cuda_new::attention::gate_quantize(
+              data, gate, output, count, input_scale,
+              static_cast<cudaStream_t>(stream)),
+          "attention gate quantize");
   });
 }

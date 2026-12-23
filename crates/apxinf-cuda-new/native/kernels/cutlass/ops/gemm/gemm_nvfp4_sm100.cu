@@ -332,17 +332,20 @@ __global__ void quantize_activation_kernel(
 // Quantize one block of `sf_vec` already-computed activation values into the
 // packed operand and its block scale. Shared by every producer so the scale
 // convention cannot drift between them.
+template <int kV>
 __device__ __forceinline__ void emit_nvfp4_block(
-    const float* values, int sf_vec, float input_scale, uint8_t* out,
+    const float* values, float input_scale, uint8_t* out,
     uint8_t& scale_code) {
   float amax = 0.0f;
-  for (int offset = 0; offset < sf_vec; ++offset) {
+#pragma unroll
+  for (int offset = 0; offset < kV; ++offset) {
     amax = fmaxf(amax, fabsf(values[offset]));
   }
   scale_code = quantize_e4m3_nonnegative(amax / 6.0f / input_scale);
   const float effective = dequantize_e4m3_nonnegative(scale_code) * input_scale;
   const float inverse = effective > 0.0f ? 1.0f / effective : 0.0f;
-  for (int offset = 0; offset < sf_vec; offset += 2) {
+#pragma unroll
+  for (int offset = 0; offset < kV; offset += 2) {
     out[offset / 2] = static_cast<uint8_t>(
         quantize_e2m1(values[offset] * inverse) |
         (quantize_e2m1(values[offset + 1] * inverse) << 4));
@@ -375,7 +378,7 @@ __global__ void quantize_activation_vector_kernel(
   }
   unsigned long long output;
   uint8_t code;
-  emit_nvfp4_block(values, 16, input_scale,
+  emit_nvfp4_block<16>(values, input_scale,
                    reinterpret_cast<uint8_t*>(&output), code);
   reinterpret_cast<unsigned long long*>(packed)[index] = output;
   store_block_scale(scales, layout, row_major, row, block, 16, k_blocks, code);
@@ -415,16 +418,17 @@ __global__ void quantize_rms_norm_kernel(
   __syncthreads();
   const float norm = rsqrtf(shared[0] / static_cast<float>(k) + epsilon);
 
-  float values[32];
+  float values[16];
   for (int block = threadIdx.x; block < k_blocks; block += blockDim.x) {
-    const long long offset = base + (long long)block * sf_vec;
-    for (int index = 0; index < sf_vec; ++index) {
+    const long long offset = base + (long long)block * 16;
+#pragma unroll
+    for (int index = 0; index < 16; ++index) {
       values[index] = __bfloat162float(src[offset + index]) * norm *
-                      (1.0f + __bfloat162float(norm_weight[block * sf_vec + index]));
+                      (1.0f + __bfloat162float(norm_weight[block * 16 + index]));
     }
     uint8_t code;
-    emit_nvfp4_block(values, sf_vec, input_scale, packed + offset / 2, code);
-    store_block_scale(scales, layout, row_major, row, block, sf_vec, k_blocks,
+    emit_nvfp4_block<16>(values, input_scale, packed + offset / 2, code);
+    store_block_scale(scales, layout, row_major, row, block, 16, k_blocks,
                       code);
   }
 }
@@ -443,11 +447,12 @@ __global__ void quantize_swiglu_kernel(const __nv_bfloat16* __restrict__ src,
   if (index >= total) return;
   const int row = static_cast<int>(index / k_blocks);
   const int block = static_cast<int>(index % k_blocks);
-  const long long gate_base = (long long)row * 2 * k + (long long)block * sf_vec;
+  const long long gate_base = (long long)row * 2 * k + (long long)block * 16;
   const long long up_base = gate_base + k;
 
-  float values[32];
-  for (int offset = 0; offset < sf_vec; ++offset) {
+  float values[16];
+#pragma unroll
+  for (int offset = 0; offset < 16; ++offset) {
     const float gate = __bfloat162float(src[gate_base + offset]);
     const float up = __bfloat162float(src[up_base + offset]);
     // Match the unfused reference semantics bf16(bf16(silu(gate)) * up): the
@@ -458,10 +463,10 @@ __global__ void quantize_swiglu_kernel(const __nv_bfloat16* __restrict__ src,
     values[offset] = __bfloat162float(__float2bfloat16(activated * up));
   }
   uint8_t code;
-  emit_nvfp4_block(values, sf_vec, input_scale,
-                   packed + ((long long)row * k + (long long)block * sf_vec) / 2,
+  emit_nvfp4_block<16>(values, input_scale,
+                   packed + ((long long)row * k + (long long)block * 16) / 2,
                    code);
-  store_block_scale(scales, layout, row_major, row, block, sf_vec, k_blocks,
+  store_block_scale(scales, layout, row_major, row, block, 16, k_blocks,
                     code);
 }
 
@@ -499,7 +504,7 @@ __global__ void quantize_swiglu_vector_kernel(
   }
   unsigned long long output;
   uint8_t code;
-  emit_nvfp4_block(values, 16, input_scale, reinterpret_cast<uint8_t*>(&output), code);
+  emit_nvfp4_block<16>(values, input_scale, reinterpret_cast<uint8_t*>(&output), code);
   reinterpret_cast<unsigned long long*>(packed)[index] = output;
   store_block_scale(scales, layout, row_major, row, block, 16, blocks_per_row, code);
 }
@@ -635,7 +640,7 @@ int nvfp4_quantize_activation(const void* src_bf16, void* dst_packed,
                            ? (size_t)rows * k_blocks
                            : cute::cosize(layout);
   // Padding entries must read as zero rather than as stale data.
-  if (cudaMemsetAsync(dst_scales, 0, bytes, stream) != cudaSuccess) return -20;
+  if (rows != 1 && cudaMemsetAsync(dst_scales, 0, bytes, stream) != cudaSuccess) return -20;
   const long long total = (long long)rows * k_blocks;
   const int threads = 256;
   const long long blocks = (total + threads - 1) / threads;
@@ -676,7 +681,7 @@ int nvfp4_quantize_rms_norm(const void* src_bf16, const void* norm_weight,
   const size_t scale_bytes = row_major_scales
                                  ? (size_t)rows * k_blocks
                                  : cute::cosize(layout);
-  if (cudaMemsetAsync(dst_scales, 0, scale_bytes, stream) != cudaSuccess) {
+  if (rows != 1 && cudaMemsetAsync(dst_scales, 0, scale_bytes, stream) != cudaSuccess) {
     return -20;
   }
   const int threads = k_blocks >= 256 ? 256 : ((k_blocks + 31) / 32) * 32;
@@ -702,11 +707,11 @@ int nvfp4_quantize_swiglu(const void* src_bf16, void* dst_packed,
   const size_t scale_bytes = row_major_scales
                                  ? (size_t)rows * k_blocks
                                  : cute::cosize(layout);
-  if (cudaMemsetAsync(dst_scales, 0, scale_bytes, stream) != cudaSuccess) {
+  if (rows != 1 && cudaMemsetAsync(dst_scales, 0, scale_bytes, stream) != cudaSuccess) {
     return -20;
   }
   const long long total = (long long)rows * k_blocks;
-  const int threads = 256;
+  const int threads = rows == 1 ? 64 : 256;
   const long long blocks = (total + threads - 1) / threads;
   const char* vector_flag = std::getenv("APXINF_QWEN38_VECTOR_ELEMENTWISE");
   if (vector_flag != nullptr && std::strcmp(vector_flag, "1") == 0 &&
