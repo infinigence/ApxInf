@@ -584,7 +584,9 @@ impl Qwen35Decoder {
             hidden_selection,
         )?;
         let session_capacity = if phase == DecoderPhase::Prefill
-            && (self.thor_dynamic_fp8_decode || self.storage == DType::F16)
+            && (self.thor_dynamic_fp8_decode
+                || self.thor_bf16_decode_graphs
+                || self.storage == DType::F16)
             && tokens > ops::QWEN35_MTP_DRAFT_STEPS + 1
             && ExecutionSession::can_start()
         {

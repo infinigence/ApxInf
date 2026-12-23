@@ -290,7 +290,10 @@ impl FullAttentionBackend for Qwen35Fp8AttentionBackend {
     fn prefill_execution_session_capacity(&self) -> Option<usize> {
         // Long prefill owns its GDN/attention tensors outside the arena, and
         // projection sessions below are restricted to decode/four-row verify.
-        ((self.kv_cache_dtype == Qwen35KvCacheDType::Fp8Dynamic || self.storage == DType::F16)
+        ((matches!(
+            self.kv_cache_dtype,
+            Qwen35KvCacheDType::Bf16 | Qwen35KvCacheDType::Fp8Dynamic
+        ) || self.storage == DType::F16)
             && self.image_positions.is_none())
         .then_some(DECODE_PROJECTION_WORKSPACE)
     }
