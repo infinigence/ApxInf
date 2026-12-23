@@ -156,6 +156,10 @@ capture uses the same VLM blocks, context adapter and Euler arithmetic in child 
   corresponding VLM groups complete. Other profiles and failed segmented captures
   use whole-model capture. If whole-model capture fails, `PreferGraph` uses
   prepared eager and reports the reason.
+* On SM110, ordinary token counts without a planar SwiGLU specialization reuse
+  one layer of dense BF16 scratch for the packed VLM weights (142.5 MiB per plan
+  for LIBERO), rather than keeping dense copies of every layer. Unpack and GEMMs
+  are ordered on the same stream in prepared eager or whole-model graph replay.
 * A plan is built from a sample request. Its sizing probe starts at 256 MiB and
   retries up to 3 GiB only on arena slice exhaustion, not on CUDA allocation or
   execution errors. The stream is drained before a failed probe is discarded.

@@ -18,7 +18,7 @@ use crate::cuda_molmoact2::backend::{
 };
 use crate::cuda_molmoact2::config::MolmoAct2Config;
 use apxinf_core::{DType, Error, Result, Tensor};
-use std::{cell::RefCell, collections::BTreeMap, path::Path, rc::{Rc, Weak}};
+use std::{collections::BTreeMap, path::Path};
 
 const ROTARY_INV_FREQ: &str = "model.transformer.rotary_emb.inv_freq";
 
@@ -141,8 +141,6 @@ pub(in crate::cuda_molmoact2) struct Bf16Weights {
     pub wte: Tensor,
     pub blocks: Vec<LmBlock>,
     pub vlm_planar: Option<PlanarSwiGlu>,
-    /// Only live dense requests/plans own the unpacked layouts; planar-only requests never allocate them.
-    dense_vlm_fallback: RefCell<Weak<Vec<Option<DenseVlmMlp>>>>,
     pub expert: Expert,
     /// FP32 `inv_freq` buffer of the checkpoint (the official RoPE source).
     pub inv_freq: Vec<f32>,
@@ -334,21 +332,6 @@ fn load_vlm_mlp(
 }
 
 impl Bf16Weights {
-    /// Canonical copies of the packed layers, only when a dense profile needs them. Existing plans
-    /// share the same allocations; the last plan to drop frees them, without rewriting packed bytes.
-    pub fn dense_vlm_fallback(&self, ctx: &CudaContext) -> Result<Rc<Vec<Option<DenseVlmMlp>>>> {
-        if let Some(dense) = self.dense_vlm_fallback.borrow().upgrade() {
-            return Ok(dense);
-        }
-        let dense: Result<Vec<_>> = self.blocks.iter().map(|block| match &block.mlp {
-            VlmMlp::Dense(_) => Ok(None),
-            VlmMlp::Planar(weights) => Ok(Some(DenseVlmMlp::from_weights(weights.unpack_dense(ctx)?))),
-        }).collect();
-        let dense = Rc::new(dense?);
-        *self.dense_vlm_fallback.borrow_mut() = Rc::downgrade(&dense);
-        Ok(dense)
-    }
-
     pub fn planar_vlm_blocks(&self) -> usize {
         self.blocks.iter().filter(|block| matches!(&block.mlp, VlmMlp::Planar(_))).count()
     }
@@ -575,7 +558,6 @@ impl Bf16Weights {
             wte,
             blocks,
             vlm_planar,
-            dense_vlm_fallback: RefCell::new(Weak::new()),
             expert,
             inv_freq,
         })

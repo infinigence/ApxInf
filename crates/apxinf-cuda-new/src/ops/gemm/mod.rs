@@ -19,7 +19,7 @@ mod planar_swiglu;
 mod rounded_bias_gelu;
 pub use rounded_bias_gelu::RoundedBiasGelu;
 mod weight;
-pub use planar_swiglu::{PlanarSwiGlu, PlanarSwiGluWeights};
+pub use planar_swiglu::{PlanarSwiGlu, PlanarSwiGluDenseScratch, PlanarSwiGluWeights};
 pub use weight::{OutputMajorSlot, RepackedWeight};
 
 pub use contracts::{

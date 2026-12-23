@@ -476,6 +476,8 @@ mod tests {
 
             let ids_a = prompt(&cfg, 24, 0, false);
             assert!(!PlanarSwiGlu::supports_rows(ids_a.len()), "this profile must exercise the dense fallback");
+            let scratch_bytes = if packed_vlm == 0 { 0 } else { 3 * 2560 * 9728 * 2 };
+            assert_eq!(ids_a.len(), 423, "pin the ordinary-length LIBERO regression");
             let a = Input::new(&cfg, 1, &ids_a, 1);
             let ids_c = prompt(&cfg, 30, 0, false); // another token structure
             let c = Input::new(&cfg, 1, &ids_c, 1);
@@ -493,7 +495,7 @@ mod tests {
             eprintln!("MolmoAct2 eager probe bytes={}, first infer including preparation={:?}", plan.probe_bytes, first_infer.elapsed());
             assert_eq!(plan.probe_bytes, 256 << 20);
             assert!(!plan.is_graph());
-            assert_eq!(plan.vlm_ffn_selection(), (0, packed_vlm), "prepared eager uses dense fallback for all packed layers");
+            assert_eq!(plan.vlm_ffn_selection(), (0, scratch_bytes), "prepared eager reserves at most one layer of dense scratch");
             assert_eq!(mode(&*plan), (ExecutionMode::Eager, None));
             assert_eq!(bytes(&runner.infer(&a.request())?), raw_a);
             assert!(Rc::ptr_eq(&plan, &runner.implicit_plan().unwrap()), "the same structure reuses the plan");
@@ -571,10 +573,10 @@ mod tests {
             eprintln!("MolmoAct2 graph probe bytes={}, preparation={:?}", graph.probe_bytes, started.elapsed());
             assert_eq!(graph.probe_bytes, 256 << 20);
             assert_eq!(mode(&graph), (ExecutionMode::Graph, None));
-            assert_eq!(graph.vlm_ffn_selection(), (0, packed_vlm), "graph uses dense fallback for all packed layers");
+            assert_eq!(graph.vlm_ffn_selection(), (0, scratch_bytes), "graph reserves at most one layer of dense scratch");
             assert_eq!(bytes(&graph.run(&a.request())?), raw_a, "graph equals raw eager");
             assert_eq!(bytes(&graph.run(&a.request())?), raw_a, "replays repeat");
-            eprintln!("MolmoAct2 dense VLM FFN fallback: rows={}, unpacked blocks={packed_vlm}, eager/graph parity", ids_a.len());
+            eprintln!("MolmoAct2 dense VLM FFN fallback: rows={}, scratch bytes={scratch_bytes}, eager/graph parity", ids_a.len());
             assert_eq!(graph.recovery_waits.get(), 0);
             graph.fail_after_enqueue.set(true);
             let error = graph.run(&all_changed.request()).err().expect("injected graph failure");

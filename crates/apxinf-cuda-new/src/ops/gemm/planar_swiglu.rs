@@ -78,46 +78,126 @@ impl PlanarSwiGluWeights {
             Ok(None)
         }
     }
+}
 
-    /// Materialize dense [input, output] BF16 matrices for an unsupported row count.
-    /// Call during request preparation, before binding the dense GEMMs.
-    pub fn unpack_dense(&self, ctx: &CudaContext) -> Result<[Tensor; 3]> {
+/// Stream-bound canonical gate/up/down workspace for one packed layer at a time.
+/// The dense projections consume this storage before the next layer overwrites it.
+pub struct PlanarSwiGluDenseScratch {
+    #[cfg(apxinf_segmented_attention_sm110)]
+    stream: std::sync::Arc<crate::CudaStream>,
+    #[cfg(apxinf_segmented_attention_sm110)]
+    weights: [Tensor; 3],
+}
+
+impl PlanarSwiGluDenseScratch {
+    pub fn new(ctx: &CudaContext) -> Result<Self> {
         #[cfg(apxinf_segmented_attention_sm110)]
         {
-            if workspace::is_capturing() || self.pair.device() != ctx.device_id() {
+            if !PlanarSwiGlu::supports_device(ctx) || workspace::is_capturing() {
                 return Err(Error::Other(
-                    "planar SwiGLU fallback must be prepared on the weights' device".into(),
+                    "planar SwiGLU scratch requires preparation on the supported device".into(),
                 ));
             }
-            let allocate =
-                || CudaBuffer::alloc(HIDDEN * INNER * 2, ctx.device_id()).map_err(Error::Cuda);
-            let (gate, up, down) = (allocate()?, allocate()?, allocate()?);
-            let stream = ctx.stream();
-            let enqueue = stream
-                .with_current_device(|| unsafe {
-                    raw::check_cuda(abi::apxinf_planar_swiglu_unpack(
-                        self.pair.ptr().cast(),
-                        self.down.ptr().cast(),
-                        gate.ptr().cast(),
-                        up.ptr().cast(),
-                        down.ptr().cast(),
-                        stream.handle(),
-                    ))
-                })
-                .map_err(Error::Cuda);
-            // The paired unpack may have enqueued work before a down-launch error.
-            let complete = ctx.synchronize().map_err(Error::Cuda);
-            enqueue?;
-            complete?;
-            Ok([
-                gate.into_tensor(Shape::new(vec![HIDDEN, INNER]), DType::BF16),
-                up.into_tensor(Shape::new(vec![HIDDEN, INNER]), DType::BF16),
-                down.into_tensor(Shape::new(vec![INNER, HIDDEN]), DType::BF16),
-            ])
+            let allocate = |shape| {
+                CudaBuffer::alloc(HIDDEN * INNER * 2, ctx.device_id())
+                    .map(|buffer| buffer.into_tensor(Shape::new(shape), DType::BF16))
+                    .map_err(Error::Cuda)
+            };
+            Ok(Self {
+                stream: ctx.shared_stream(),
+                weights: [
+                    allocate(vec![HIDDEN, INNER])?,
+                    allocate(vec![HIDDEN, INNER])?,
+                    allocate(vec![INNER, HIDDEN])?,
+                ],
+            })
         }
         #[cfg(not(apxinf_segmented_attention_sm110))]
         {
             let _ = ctx;
+            Err(Error::Other(
+                "planar SwiGLU is unavailable for this build".into(),
+            ))
+        }
+    }
+
+    /// Device bytes reserved for the reusable dense matrices (not GEMM workspace).
+    pub fn bytes(&self) -> usize {
+        #[cfg(apxinf_segmented_attention_sm110)]
+        {
+            3 * HIDDEN * INNER * 2
+        }
+        #[cfg(not(apxinf_segmented_attention_sm110))]
+        {
+            0
+        }
+    }
+
+    /// Unpack this layer and enqueue the original BF16 gate, up, SiLU product, and down
+    /// operations in stream order. Scratch weights are mutable, so never cache a transformed copy.
+    pub fn run(
+        &self,
+        ctx: &CudaContext,
+        input: &Tensor,
+        packed: &PlanarSwiGluWeights,
+        policy: &super::GemmPolicy,
+    ) -> Result<Tensor> {
+        #[cfg(apxinf_segmented_attention_sm110)]
+        {
+            let &[rows, HIDDEN] = input.shape().dims() else {
+                return Err(Error::Other(
+                    "dense SwiGLU requires a [rows,2560] input".into(),
+                ));
+            };
+            let stream = ctx.stream();
+            if !std::ptr::eq(stream, self.stream.as_ref())
+                || packed.pair.device() != ctx.device_id()
+                || input.device() != Device::Cuda(ctx.device_id())
+                || input.dtype() != DType::BF16
+            {
+                return Err(Error::Other(
+                    "dense SwiGLU requires BF16 input and the scratch stream/device".into(),
+                ));
+            }
+            workspace::validate_capture_target(ctx.device_id(), stream.handle() as usize)?;
+            let [wg, wu, wd] = &self.weights;
+            if !workspace::is_measurement() {
+                let buffer = |t| CudaBuffer::from_tensor(t).map_err(Error::Cuda);
+                let [gate, up, down] = [buffer(wg)?, buffer(wu)?, buffer(wd)?];
+                for b in [&packed.pair, &packed.down, &gate, &up, &down] {
+                    workspace::retain_buffer(&b.retained_for_execution());
+                }
+                stream
+                    .with_current_device(|| unsafe {
+                        raw::check_cuda(abi::apxinf_planar_swiglu_unpack(
+                            packed.pair.ptr().cast(),
+                            packed.down.ptr().cast(),
+                            gate.ptr().cast(),
+                            up.ptr().cast(),
+                            down.ptr().cast(),
+                            stream.handle(),
+                        ))
+                    })
+                    .map_err(Error::Cuda)?;
+            }
+            let linear = |x: &Tensor, weight: &Tensor| -> Result<Tensor> {
+                let mut out = ctx.allocate_output(
+                    Shape::new(vec![rows, weight.shape().dims()[1]]),
+                    DType::BF16,
+                )?;
+                let mut args = super::GemmArgs::new(x, weight, &mut out);
+                args.policy = policy.clone();
+                super::gemm(ctx, args)?;
+                Ok(out)
+            };
+            let gate = linear(input, wg)?;
+            let up = linear(input, wu)?;
+            let product = crate::ops::pointwise::silu_mul(ctx, &gate, &up)?;
+            linear(&product, wd)
+        }
+        #[cfg(not(apxinf_segmented_attention_sm110))]
+        {
+            let _ = (ctx, input, packed, policy);
             Err(Error::Other(
                 "planar SwiGLU is unavailable for this build".into(),
             ))

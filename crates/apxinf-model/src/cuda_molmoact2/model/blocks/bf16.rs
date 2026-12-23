@@ -20,7 +20,7 @@
 use crate::cuda_molmoact2::backend::ops::{
     attention::{GroupedBf16Prefill, ShortCrossAttention}, norm::{indexed_context_rms, supports_indexed_context},
     concat_rows, elementwise_activation, elementwise_add, elementwise_mul, embedding_gather, gemm, gemm_bias,
-    gemm::PlanarSwiGlu,
+    gemm::{PlanarSwiGlu, PlanarSwiGluDenseScratch},
     norm::{fused_add_norm, Affine, BiasOrder, FusedAddNormArgs, NormKind, NormNumerics},
     pointwise::silu_mul, AttentionNumerics, ElementwiseActivation, GemmArgs, GemmBiasArgs, GemmPolicy, WeightVersion,
 };
@@ -66,8 +66,8 @@ pub(in crate::cuda_molmoact2) struct Prepared {
     pub plan: Vec<AttentionSegment>,
     planar_vlm_blocks: usize,
     grouped_prefill: bool,
-    /// Canonical weights for the packed layers of an unsupported profile, held for graph lifetime.
-    dense_vlm_fallback: Option<Rc<Vec<Option<DenseVlmMlp>>>>,
+    /// Single stream-ordered layer workspace, not a second copy of the model weights.
+    dense_vlm_fallback: Option<PlanarSwiGluDenseScratch>,
     token_ids: Tensor,
     /// `[tokens]` zeros: gather ids that broadcast a one-row table to every position.
     zero_ids: Tensor,
@@ -92,14 +92,15 @@ pub(in crate::cuda_molmoact2) struct Prepared {
 
 impl Prepared {
     pub(in crate::cuda_molmoact2::model) fn supports_segmented_graph(&self) -> bool {
-        self.grouped_prefill
+        // The unpack workspace is bound to the whole-model stream.
+        self.grouped_prefill && self.dense_vlm_fallback.is_none()
     }
 
     #[cfg(test)]
     pub fn vlm_ffn_selection(&self) -> (usize, usize) {
-        let unpacked = self.dense_vlm_fallback.as_ref()
-            .map_or(0, |layers| layers.iter().flatten().count());
-        (self.planar_vlm_blocks, unpacked)
+        let scratch_bytes = self.dense_vlm_fallback.as_ref()
+            .map_or(0, PlanarSwiGluDenseScratch::bytes);
+        (self.planar_vlm_blocks, scratch_bytes)
     }
 }
 
@@ -839,7 +840,7 @@ impl Bf16Blocks {
         let packed = self.weights.planar_vlm_blocks();
         let planar_vlm_blocks = if PlanarSwiGlu::supports_rows(tokens) { packed } else { 0 };
         let dense_vlm_fallback = if packed > 0 && planar_vlm_blocks == 0 {
-            Some(self.weights.dense_vlm_fallback(&self.ctx)?)
+            Some(PlanarSwiGluDenseScratch::new(&self.ctx)?)
         } else {
             None
         };
@@ -869,12 +870,15 @@ impl Bf16Blocks {
 
     pub fn report_vlm_ffn(&self, prep: &Prepared) {
         let planar = prep.planar_vlm_blocks;
-        if (planar > 0 || prep.grouped_prefill)
+        if (planar > 0 || prep.grouped_prefill || prep.dense_vlm_fallback.is_some())
             && self.reported_prefill_routes.borrow_mut().insert((prep.tokens, prep.grouped_prefill))
         {
             let layers = self.weights.blocks.len().saturating_sub(1);
             if planar > 0 {
                 eprintln!("MolmoAct2 planar VLM FFN blocks: {planar}/{layers} (rows={})", prep.tokens);
+            }
+            if let Some(scratch) = &prep.dense_vlm_fallback {
+                eprintln!("MolmoAct2 dense VLM FFN fallback: rows={}, scratch bytes={}", prep.tokens, scratch.bytes());
             }
             if prep.grouped_prefill {
                 eprintln!("MolmoAct2 grouped VLM attention blocks: {layers}/{layers} (rows={})", prep.tokens);
@@ -1379,12 +1383,12 @@ impl Bf16Blocks {
                         VlmState::from_residual(self.add(&residual, &down)?)
                     }
                 }
-                VlmMlp::Planar(_) => {
-                    let weights = prep.dense_vlm_fallback.as_ref()
-                        .and_then(|fallback| fallback[i].as_ref()).ok_or_else(|| {
-                            Error::Other("MolmoAct2 VLM: missing dense fallback for packed SwiGLU".into())
-                        })?;
-                    let (residual, down) = dense(weights)?;
+                VlmMlp::Planar(weights) => {
+                    let scratch = prep.dense_vlm_fallback.as_ref().ok_or_else(|| {
+                        Error::Other("MolmoAct2 VLM: missing scratch for packed SwiGLU fallback".into())
+                    })?;
+                    let (residual, n) = separate()?;
+                    let down = scratch.run(&self.ctx, &n, weights, &self.gemm)?;
                     VlmState::from_residual(self.add(&residual, &down)?)
                 }
             };
