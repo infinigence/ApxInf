@@ -56,6 +56,22 @@ apxinf_status_t apxinf_whisper_power_launch(
     apxinf_runtime_t runtime, int64_t count,
     const apxinf_whisper_power_bindings_t* bindings);
 
+apxinf_status_t apxinf_magnitude_spectrum_launch(
+    apxinf_runtime_t runtime, int64_t count,
+    const apxinf_whisper_power_bindings_t* bindings);
+
+apxinf_status_t apxinf_log_clamp_f32_launch(
+    apxinf_runtime_t runtime, int64_t count, float floor_value,
+    const apxinf_whisper_power_bindings_t* bindings);
+
+apxinf_status_t apxinf_tanh_bf16_launch(
+    apxinf_runtime_t runtime, int64_t count,
+    const apxinf_whisper_power_bindings_t* bindings);
+
+apxinf_status_t apxinf_temporal_statistics_bf16_launch(
+    apxinf_runtime_t runtime, int64_t rows, int64_t cols,
+    const apxinf_whisper_power_bindings_t* bindings);
+
 apxinf_status_t apxinf_whisper_log_mel_launch(
     apxinf_runtime_t runtime, int64_t rows, int64_t cols,
     const apxinf_whisper_log_mel_bindings_t* bindings);
