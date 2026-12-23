@@ -31,6 +31,7 @@ ALLOWED_MODEL_UNSAFE_FILES = frozenset(
         "dcu_pi05/model_runner/prepare.rs",
         "hip_gr00t/model_runner/prepare.rs",
         "hip_pi05/model_runner/prepare.rs",
+        "maca_pi05/runner.rs",
         "metal_clef/ane.rs",
     }
 )

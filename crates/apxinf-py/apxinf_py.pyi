@@ -46,6 +46,7 @@ class SpeechRunner:
         precision: str = ...,
         model_name: str = ...,
         autotune: bool = ...,
+        tuning_dir: str | os.PathLike[str] | None = ...,
     ) -> "SpeechRunner": ...
 
     def prepare(
@@ -99,6 +100,29 @@ class SpeechRunner:
         cfg_rate: float = ...,
         max_seconds: float = ...,
         speed_factor: float = ...,
+    ) -> dict[str, object]: ...
+
+    def prepare_qwen3_base(
+        self,
+        text: str,
+        reference_text: str,
+        reference_audio_24k: npt.NDArray[np.float32],
+        *,
+        workspace_bytes: int,
+        language: str = ...,
+        max_seconds: float = ...,
+        repetition_penalty: float = ...,
+    ) -> None: ...
+
+    def synthesize_qwen3_base(
+        self,
+        text: str,
+        reference_text: str,
+        reference_audio_24k: npt.NDArray[np.float32],
+        *,
+        language: str = ...,
+        max_seconds: float = ...,
+        repetition_penalty: float = ...,
     ) -> dict[str, object]: ...
 
     @property
