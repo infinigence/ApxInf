@@ -363,6 +363,114 @@ fn preserved_warp_prepare_matches_four_warp_reduction() {
     }
 }
 
+#[test]
+#[ignore = "requires a GPU; run with --test-threads=1"]
+fn parallel_and_warp_prepare_variants_match_baseline() {
+    let ctx = CudaContext::new(0).unwrap();
+    let key_heads = 16;
+    let value_heads = 48;
+    let dim = 128;
+    let row_width = (2 * key_heads + value_heads) * dim;
+    let previous = std::env::var_os("APXINF_GDN_PREPARE_PARALLEL");
+    let make_outputs = |tokens: usize| {
+        [
+            zeros(&ctx, vec![tokens, key_heads, dim], DType::F16),
+            zeros(&ctx, vec![tokens, key_heads, dim], DType::F16),
+            zeros(&ctx, vec![tokens, value_heads, dim], DType::F16),
+            zeros(&ctx, vec![tokens, value_heads], DType::F32),
+        ]
+    };
+    let read_f16 = |tensor: &Tensor| -> Vec<f32> {
+        let storage = CudaBuffer::from_tensor(tensor).unwrap();
+        let mut bytes = vec![0u8; storage.len()];
+        storage.copy_to_host(&mut bytes).unwrap();
+        bytes
+            .chunks_exact(2)
+            .map(|c| half::f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
+            .collect()
+    };
+    let read_bytes = |tensor: &Tensor| -> Vec<u8> {
+        let storage = CudaBuffer::from_tensor(tensor).unwrap();
+        let mut bytes = vec![0u8; storage.len()];
+        storage.copy_to_host(&mut bytes).unwrap();
+        bytes
+    };
+
+    for tokens in [1, 4, 65] {
+        let mut values: Vec<f32> = (0..tokens * row_width)
+            .map(|index| ((index * 7919 + 37) % 65536) as f32 / 4096.0 - 8.0)
+            .collect();
+        // Make head 0 of token 0 non-zero only on lane 0 (dim 0) and lane 1 (dim 1)
+        // so any missing warp broadcast from lane 0 diverges dramatically on lane 1.
+        for d in 0..dim {
+            values[d] = 0.0;
+        }
+        values[0] = 4.0;
+        values[1] = 0.25;
+
+        let fused = upload_bf16(&ctx, &values, vec![tokens, row_width]);
+        let decay = upload_f32(
+            &ctx,
+            &vec![-0.5; tokens * value_heads],
+            vec![tokens, value_heads],
+        );
+        let baseline = make_outputs(tokens);
+        let var1 = make_outputs(tokens);
+        let var2 = make_outputs(tokens);
+
+        for (variant, outputs) in [("0", &baseline), ("1", &var1), ("2", &var2)] {
+            std::env::set_var("APXINF_GDN_PREPARE_PARALLEL", variant);
+            ops::gdn_prepare_prefill(
+                &ctx,
+                &fused,
+                &outputs[0],
+                &outputs[1],
+                &outputs[2],
+                &decay,
+                &outputs[3],
+                tokens,
+                row_width,
+                key_heads,
+                value_heads,
+                dim,
+                1e-6,
+            )
+            .unwrap();
+        }
+        ctx.synchronize().unwrap();
+
+        for (variant, candidate) in [("1", &var1), ("2", &var2)] {
+            for (tensor_idx, name) in [(0, "q_out"), (1, "k_out")] {
+                let expected = read_f16(&baseline[tensor_idx]);
+                let actual = read_f16(&candidate[tensor_idx]);
+                let max_diff = expected
+                    .iter()
+                    .zip(actual.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_diff <= 1e-3,
+                    "variant={variant} {name} tokens={tokens}: max_abs_diff={max_diff}"
+                );
+            }
+            assert_eq!(
+                read_bytes(&baseline[2]),
+                read_bytes(&candidate[2]),
+                "variant={variant} v_out tokens={tokens}"
+            );
+            assert_eq!(
+                read_bytes(&baseline[3]),
+                read_bytes(&candidate[3]),
+                "variant={variant} alpha tokens={tokens}"
+            );
+        }
+    }
+    match previous {
+        Some(value) => std::env::set_var("APXINF_GDN_PREPARE_PARALLEL", value),
+        None => std::env::remove_var("APXINF_GDN_PREPARE_PARALLEL"),
+    }
+}
+
 const CHANNELS: usize = 10240;
 const CONV_WIDTH: usize = 4;
 
