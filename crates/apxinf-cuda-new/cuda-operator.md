@@ -160,7 +160,7 @@ construction) consumed tens of gigabytes. The cuBLASLt handle and the attention 
 | Output | BF16 `Y=[M,N]` |
 | Mathematical semantic | rounded `SiLU(A@B_gate) * (A@B_up)` for each 256-column pair |
 | Constraints | `2N` is divisible by 512; scales are unit; provider padding is private and never changes the output shape |
-| Candidates | cuBLAS fallback, cuBLASLt, and fixed SM110 CUTLASS at M3387/N9216/K2560 |
+| Candidates | cuBLAS fallback; cuBLASLt; SM110 CUTLASS `cutlass-bf16-swiglu-sm110` (`GateUpInterleaved256`) for Qwen-Drive `M=3387`, logical `N=9216`, `K=2560`, and for MiniCPM5-2B tile-aligned `M` (multiple of 256), logical `N=6144`, `K=2048`. MiniCPM5 rasters M tiles along M at every prefill length. SM87 has no CUTLASS SwiGLU candidate; cublasLt may accept short interleaved `M`, otherwise the MiniCPM5 caller sticky-falls back to packed `gate_up` + `silu_mul`. |
 
 ## Shared Convolution Contract
 
@@ -253,6 +253,15 @@ oracle at E256/top8/M1/H2048/I512, W4A16 expert/shared/combine and graph replay.
 GPU tests print geometry and maximum absolute errors. All native dimensions and
 route counts fit signed 32-bit indexing; buffer spans are bounds/alias checked.
 
+### Materialized BF16 self-attention
+
+`PreparedBf16Attention` rounds QK logits and scaled logits to BF16, reduces
+softmax in F32, rounds probabilities to BF16, then projects P × V to BF16.
+Query-row tiling bounds its scratch without splitting reductions. Q and K
+are token-major. V may be a column range of a wider token-major matrix.
+Preparation binds one stream and a caller-owned BLAS workspace. The execution
+retains the workspace and reusable tiles during Graph capture.
+
 ## Shared Attention Contract
 
 Attention computes `softmax(mask(scale * (Q @ K^T))) @ V`. Q/K/V have the same dtype, and `scale` is finite and positive with a default of `1/sqrt(head_dim)`. Dense and KV-cache support MHA, GQA, and MQA and require `query_heads % kv_heads == 0`.
@@ -297,6 +306,15 @@ is retained. Provider selection stays inside the native registry and autotuner;
 models do not select CUTLASS. The real-shape all-candidate reference test covers
 non-default scale, nonuniform scores, uniform scores and graph capture/replay.
 
+Causal BF16 prefill can read a head-major KV cache `[Hkv, capacity, D]` through
+the runtime helper `apxinf_prefill_head_major_attention` (not a new L3
+semantic). On `sm_87`, FA2 `fa2_bf16_causal_head_major` uses cache strides and
+skips the token-major gather. On `sm_110`, `head_dim=128` and `Tq=Tk`, CUTLASS
+FMHA `apxinf_attention_d128_causal_head_major_sm110` is preferred (`Tq<Tk` and
+other head sizes keep FA2; `APXINF_PREFILL_FMHA_SM110=0` forces FA2). Both
+paths require 16-byte bindings. `tests/prefill_head_major_fa2.rs` covers the
+FA2 geometry.
+
 <!-- l3-operator:kv_cache_attention -->
 ### `kv_cache_attention`
 
@@ -310,6 +328,12 @@ non-default scale, nonuniform scores, uniform scores and graph capture/replay.
 | hd32 decode fast path | Under Flexible numerics only, the custom provider dispatches a fused single-token kernel for batch=1, single-token causal decode, `head_dim=32`, capacity `<=4096` and 16-byte-aligned q/k/v bindings. The kernel's tree-ordered FP32 softmax and value reductions are not bit-identical to the sequential reference path; the accuracy contract and the re-validation instruction live in `attention.cuh`. Misaligned bindings, larger capacities, Stable numerics, non-decode shapes and other head dims keep the sequential path, and Stable numerics leaves dynamic decode with no registered candidate |
 | Graph/tuning identity | For dynamic decode, `key_tokens` in the Spec equals fixed `key_capacity`; exact valid length and query position live only in `decode_meta`, so one execution and graph cover all positions within capacity |
 | Reference test | `kv_cache_attention_all_candidates_match_reference`; hd32 fast-path precision, boundaries and dispatch guards are in `ops::tests::hd32_decode` |
+
+Single-token BF16 GQA decode can also use the allocation-free runtime helper
+`runtime::attention::flash_split_into`: the KV range is split across blocks and
+one block serves a whole GQA group. Workspace bytes come from
+`flash_split_workspace_bytes`. This is a decode-graph launcher, not an L3
+candidate. `tests/flash_split_decode.rs` covers the kernel.
 
 <!-- l3-operator:segmented_attention -->
 ### `segmented_attention`
@@ -417,6 +441,17 @@ geometry and are not tuned for large batches.
 | Output | `out=[rows,cols]` |
 | Mathematical semantic | per-column LayerNorm over rows, `out = gamma_c * (x - mean_c) * rsqrt(var_c + eps) + beta_c` |
 | Reference test | model-level: the official-capture CFM operator isolation compares every intermediate |
+
+### `split_qkv_rope_head_major_cache` (rope family)
+
+| Item | Contract |
+| --- | --- |
+| Rust API | `ops::rope::split_qkv_rope_append(ctx, SplitQkvRopeAppendArgs)` (ABI `SPLIT_QKV_ROPE_HEAD_MAJOR_CACHE`) |
+| Inputs | packed BF16 QKV `[tokens, q_heads*D + 2*kv_heads*D]`; K/V caches `[kv_heads, capacity, D]` |
+| Output | Q `[tokens, q_heads, D]`; K/V appended at `cache_offset` in the head-major caches |
+| Mathematical semantic | split packed QKV, NeoX-rotate Q and K from `position_offset`, copy V; write K/V with token stride `D` and head stride `capacity*D` |
+| Constraints | even `head_dim`; `q_heads % kv_heads == 0`; 16-byte bindings; `cache_offset + tokens <= capacity` |
+| Reference test | `tests/split_qkv_rope_head_major.rs` |
 
 ### `rope_apply` (rope family, interleaved table)
 
@@ -537,6 +572,14 @@ allocates scratch before capture. Enqueue is asynchronous and allocation-free;
 captured graphs retain the execution and storage. No recipes are persisted.
 Aligned channel counts divisible by eight use128-bit input/history transfers
 with checked32-bit indices; other materialization layouts keep the scalar path.
+
+`prepare_patch_conv3d` binds independent BF16 NCDHW volumes and
+`[Cout,Cin,D,H,W]` filters covering each entire volume. The convolution
+writes `[N,Cout]` before bias. It prepares a deterministic backend execution
+on supported SM110/cuDNN systems. Query `workspace_bytes()` on the plan,
+then call `bind` with caller-owned workspace before capture. Availability
+is exposed by `patch_conv3d_available`. Its exact execution has no engine
+autotuning or numerical fallback after selection.
 
 <!-- l3-operator:Unfold3d -->
 ### Unfold3d
@@ -896,3 +939,29 @@ channels as `(color, patch-x, patch-y)` and preserves FP32 division by 127.5,
 FP32 subtraction of one, and a single final BF16 rounding. Input/output storage
 must be on the context device and cannot overlap. The deterministic CUDA
 launch needs no workspace or tuning and retains storage during Graph capture.
+
+## Explicit vision numerical policies
+
+`GemmNumerics::PairwiseBf16Odd` admits only unit-scale NK BF16 GEMM+bias
+with even K, ordered BF16 pair products and round-to-odd F32 pair/accumulator
+updates. Its baseline has no workspace. `NormNumerics::Welford4F32` selects
+plain BF16 weighted LayerNorm with four-lane FP32 Welford accumulation, widths
+divisible by eight and at most32768. `PointwiseActivation::GeluTanhExp2`
+provides unbiased BF16 tanh GELU with staged FP32 exp2 arithmetic (ABI value11).
+`AttentionNumerics::StagedBf16` admits segmented BF16 self-attention with
+explicit QK, scaling, probability and output boundaries. `AxialRopeNumerics::StagedFp32`
+and `vision_position_staged` preserve explicit FP32 position arithmetic.
+`transpose_pad_channels` transforms BF16 `[B,C,S]` to `[B,S,Cp]`, with zero
+padding and nonoverlapping output. Existing default policies retain their
+contracts. See `tests/vision_numerics.rs` and `tests/segmented_staged_bf16.rs`
+for independent references, rejection and prepared Graph replay.
+
+
+## Tensor metadata for host decisions
+
+`tensor_metadata` optionally computes a SHA-256 tree digest for each of several
+contiguous byte ranges and checks BF16 or F32 values for NaN and infinity.
+The adapter uses the caller's context stream for all kernels and the metadata
+copy. Output is 32 bytes per requested digest and a single 4-byte status word
+when validation is requested. The input and digest scratch stay on CUDA.
+Call outside graph capture, at the boundary where the host consumes the result.

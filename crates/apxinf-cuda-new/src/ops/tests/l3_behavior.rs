@@ -1026,6 +1026,45 @@ fn decode_rope_uses_tensor_bindings_and_head_major_multihead_cache() {
 }
 
 #[test]
+fn decode_rope_skips_cache_write_past_capacity() {
+    let ctx = CudaContext::new(0).unwrap();
+    let position_bytes = 3_u32.to_ne_bytes();
+    let position_tensor = bytes_tensor(0, vec![1], DType::I32, &position_bytes);
+    let position = crate::CudaBuffer::from_tensor(&position_tensor)
+        .unwrap()
+        .address();
+    let query = tensor(0, vec![1, 1, 2, 4], &[1.0; 8]);
+    let key = tensor(0, vec![1, 1, 2, 4], &[2.0; 8]);
+    let value = tensor(0, vec![1, 1, 2, 4], &[3.0; 8]);
+    let mut query_out = zeros_tensor(0, vec![1, 1, 2, 4], DType::BF16);
+    let mut key_cache = zeros_tensor(0, vec![1, 2, 3, 4], DType::BF16);
+    let mut value_cache = zeros_tensor(0, vec![1, 2, 3, 4], DType::BF16);
+    decode_rope(
+        &ctx,
+        DecodeRopeArgs::new(
+            &query,
+            &key,
+            &value,
+            &mut query_out,
+            &mut key_cache,
+            &mut value_cache,
+            position,
+            10_000.0,
+        ),
+    )
+    .unwrap();
+    ctx.synchronize().unwrap();
+    assert!(
+        values(&key_cache).iter().all(|&value| value == 0.0),
+        "K cache must stay empty when pos >= capacity"
+    );
+    assert!(
+        values(&value_cache).iter().all(|&value| value == 0.0),
+        "V cache must stay empty when pos >= capacity"
+    );
+}
+
+#[test]
 fn vision_position_fuses_interpolation_merge_order_ids_and_graph_replay() {
     use apxinf_core::DType;
 

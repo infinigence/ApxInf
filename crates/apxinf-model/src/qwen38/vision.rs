@@ -144,10 +144,11 @@ pub(crate) fn upload_pixels(ctx: &CudaContext, pixels: &Tensor) -> Result<Tensor
 /// Sessions bind each image's stable scratch and preserve the native single
 /// image arithmetic, weight layout and 5120-wide output projection.
 pub(crate) struct VisionScratch {
+    pub(super) direct: bool,
     patch_offsets: Vec<usize>,
     images: Vec<SingleVisionScratch>,
     pixels: Tensor,
-    output: Option<Tensor>,
+    output: Tensor,
 }
 impl VisionScratch {
     pub(crate) fn matches_grids(&self, grids: &[[u32; 3]]) -> bool {
@@ -155,23 +156,35 @@ impl VisionScratch {
         // or Attention keys. Preserve every independent image's patch count.
         image_offsets(grids).is_ok_and(|offsets| offsets == self.patch_offsets)
     }
+    #[cfg(test)]
     pub(crate) fn new(ctx: &CudaContext, grids: &[[u32; 3]]) -> Result<Self> {
+        Self::with_output(ctx, grids, None)
+    }
+
+    pub(super) fn with_output(
+        ctx: &CudaContext,
+        grids: &[[u32; 3]],
+        destination: Option<&Tensor>,
+    ) -> Result<Self> {
         let offsets = image_offsets(grids)?;
-        let images = grids
-            .iter()
-            .map(|&[_, h, w]| SingleVisionScratch::new(ctx, h as usize * w as usize))
-            .collect::<Result<Vec<_>>>()?;
-        let output = if grids.len() > 1 {
-            Some(device_tensor(
+        let output = match destination {
+            Some(out) => out.clone(),
+            None => device_tensor(
                 ctx,
                 &[*offsets.last().unwrap() / 4, VISION_OUT_HIDDEN],
                 DType::BF16,
-            )?)
-        } else {
-            None
+            )?,
         };
+        let images = offsets
+            .windows(2)
+            .map(|pair| {
+                let count = pair[1] - pair[0];
+                SingleVisionScratch::new(ctx, count, row_slice(&output, pair[0] / 4, count / 4)?)
+            })
+            .collect::<Result<Vec<_>>>()?;
         let pixels = device_tensor(ctx, &[*offsets.last().unwrap(), 1536], DType::BF16)?;
         Ok(Self {
+            direct: destination.is_some(),
             patch_offsets: offsets,
             images,
             pixels,
@@ -193,7 +206,7 @@ pub(crate) fn validate_pixels(pixel_values: &Tensor, grids: &[[u32; 3]]) -> Resu
     Ok(())
 }
 
-fn image_offsets(grids: &[[u32; 3]]) -> Result<Vec<usize>> {
+pub(crate) fn image_offsets(grids: &[[u32; 3]]) -> Result<Vec<usize>> {
     if grids.is_empty() || grids.len() > 16 {
         return Err(Error::Other("qwen38 requires 1..=16 still images".into()));
     }
@@ -216,7 +229,7 @@ fn image_offsets(grids: &[[u32; 3]]) -> Result<Vec<usize>> {
     Ok(offsets)
 }
 
-fn row_slice(tensor: &Tensor, start: usize, count: usize) -> Result<Tensor> {
+pub(crate) fn row_slice(tensor: &Tensor, start: usize, count: usize) -> Result<Tensor> {
     let width = tensor.shape().dims()[1];
     let bytes = width * tensor.dtype().size_in_bytes();
     CudaBuffer::from_tensor(tensor)
@@ -225,6 +238,41 @@ fn row_slice(tensor: &Tensor, start: usize, count: usize) -> Result<Tensor> {
         .map_err(Error::Cuda)?
         .as_tensor(Shape::new(vec![count, width]), tensor.dtype())
         .map_err(Error::Cuda)
+}
+
+/// Validate the complete packed input before cache lookup or device work.
+pub(crate) fn validate_input(pixels: &Tensor, grids: &[[u32; 3]]) -> Result<()> {
+    let patches = *image_offsets(grids)?.last().unwrap();
+    if pixels.shape().dims() != [patches, 1536]
+        || !matches!(pixels.dtype(), DType::BF16 | DType::F32)
+    {
+        return Err(Error::Other(
+            "qwen38 packed pixels must be BF16/F32 [patches,1536] matching grids".into(),
+        ));
+    }
+    let bytes = patches
+        .checked_mul(1536)
+        .and_then(|n| n.checked_mul(pixels.dtype().size_in_bytes()))
+        .ok_or_else(|| Error::Other("qwen38 packed pixel bytes overflow".into()))?;
+    if pixels.device() == Device::Cpu {
+        if !matches!(pixels.storage(), apxinf_core::Storage::Cpu(data) if data.len()>=bytes) {
+            return Err(Error::Other("qwen38 CPU pixel storage mismatch".into()));
+        }
+    } else if matches!(pixels.device(), Device::Cuda(_)) {
+        let buffer = CudaBuffer::from_tensor(pixels).map_err(Error::Cuda)?;
+        if buffer.len() < bytes
+            || (buffer.address().device()
+                != match pixels.device() {
+                    Device::Cuda(id) => id,
+                    _ => unreachable!(),
+                })
+        {
+            return Err(Error::Other("qwen38 CUDA pixel storage mismatch".into()));
+        }
+    } else {
+        return Err(Error::UnsupportedDevice(pixels.device()));
+    }
+    Ok(())
 }
 
 pub(crate) fn forward(
@@ -236,6 +284,7 @@ pub(crate) fn forward(
     pixel_values: &Tensor,
     grids: &[[u32; 3]],
 ) -> Result<Tensor> {
+    let _vision_range = crate::profiling::trace::range("qwen38/vision");
     let offsets = image_offsets(grids)?;
     if !scratch.matches_grids(grids)
         || pixel_values.shape().dims() != [*offsets.last().unwrap(), 1536]
@@ -249,21 +298,12 @@ pub(crate) fn forward(
     transfers::copy_cuda_to_cuda(ctx, pixel_values, &scratch.pixels)?;
     let pixel_values = &scratch.pixels;
     let run = || {
-        if grids.len() == 1 {
-            return forward_single(weights, ctx, &scratch.images[0], pixel_values, grids);
-        }
-        let output = scratch.output.as_ref().unwrap();
         for (i, grid) in grids.iter().enumerate() {
             let count = offsets[i + 1] - offsets[i];
             let pixels = row_slice(pixel_values, offsets[i], count)?;
-            let features = forward_single(weights, ctx, &scratch.images[i], &pixels, &[*grid])?;
-            transfers::copy_cuda_to_cuda(
-                ctx,
-                &features,
-                &row_slice(output, offsets[i] / 4, count / 4)?,
-            )?;
+            forward_single(weights, ctx, &scratch.images[i], &pixels, &[*grid])?;
         }
-        Ok(output.clone())
+        Ok(scratch.output.clone())
     };
     let output = if prepared {
         ops::with_session(session, run)?
@@ -398,7 +438,7 @@ impl SingleVisionScratch {
         self.patches
     }
 
-    pub(crate) fn new(ctx: &CudaContext, patches: usize) -> Result<Self> {
+    fn new(ctx: &CudaContext, patches: usize, merger_out: Tensor) -> Result<Self> {
         let factor = VISION_MERGE * VISION_MERGE;
         if patches == 0 || patches % factor != 0 {
             return Err(Error::Other(format!(
@@ -429,7 +469,7 @@ impl SingleVisionScratch {
             mlp_out: device_tensor(ctx, &rows, bf16)?,
             merger_hidden: device_tensor(ctx, &[merged, VISION_HIDDEN * factor], bf16)?,
             merger_activated: device_tensor(ctx, &[merged, VISION_HIDDEN * factor], bf16)?,
-            merger_out: device_tensor(ctx, &[merged, VISION_OUT_HIDDEN], bf16)?,
+            merger_out,
         })
     }
 }
@@ -795,6 +835,42 @@ pub(crate) fn rope_positions(token_ids: &[u32], grid_thw: &[[u32; 3]]) -> Result
     Ok(positions)
 }
 
+/// Visual-only checkpoint reader shared by ignored device regressions.
+#[cfg(test)]
+pub(crate) fn test_weights(ctx: &CudaContext) -> Result<VisionWeights> {
+    use apxinf_loader::{safetensors, MappedFile};
+    use std::collections::HashMap;
+    let checkpoint = std::path::PathBuf::from(std::env::var("APXINF_QWEN38_MODEL").unwrap());
+    let mut tensors = HashMap::new();
+    // Read only the visual tensors from existing shards, never a full host
+    // copy of the language weights or a second checkpoint on disk.
+    for file in safetensors::safetensors_files(&checkpoint).map_err(Error::Other)? {
+        let mapped = MappedFile::open(&file).map_err(Error::Other)?;
+        let raw = mapped.as_ref();
+        let header_len = u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;
+        let header: serde_json::Value = serde_json::from_slice(&raw[8..8 + header_len]).unwrap();
+        for (name, meta) in header.as_object().unwrap() {
+            if !name.starts_with("model.visual.") {
+                continue;
+            }
+            assert_eq!(meta["dtype"], "BF16");
+            let shape: Vec<usize> = serde_json::from_value(meta["shape"].clone()).unwrap();
+            let begin = 8 + header_len + meta["data_offsets"][0].as_u64().unwrap() as usize;
+            let end = 8 + header_len + meta["data_offsets"][1].as_u64().unwrap() as usize;
+            tensors.insert(
+                name.clone(),
+                Tensor::from_raw(
+                    Shape::new(shape),
+                    DType::BF16,
+                    Device::Cpu,
+                    raw[begin..end].to_vec(),
+                )?,
+            );
+        }
+    }
+    VisionWeights::load(&tensors, ctx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -814,40 +890,9 @@ mod tests {
     #[test]
     #[ignore = "requires CUDA, the real 27B checkpoint and prepared recipes"]
     fn packed_images_equal_independent_prepared_visual_encoding() -> Result<()> {
-        use apxinf_loader::{safetensors, MappedFile};
-        use std::collections::HashMap;
         let checkpoint = std::path::PathBuf::from(std::env::var("APXINF_QWEN38_MODEL").unwrap());
-        let mut tensors = HashMap::new();
-        // Read only the visual tensors from existing shards, never a full host
-        // copy of the language weights or a second checkpoint on disk.
-        for file in safetensors::safetensors_files(&checkpoint).map_err(Error::Other)? {
-            let mapped = MappedFile::open(&file).map_err(Error::Other)?;
-            let raw = mapped.as_ref();
-            let header_len = u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;
-            let header: serde_json::Value =
-                serde_json::from_slice(&raw[8..8 + header_len]).unwrap();
-            for (name, meta) in header.as_object().unwrap() {
-                if !name.starts_with("model.visual.") {
-                    continue;
-                }
-                assert_eq!(meta["dtype"], "BF16");
-                let shape: Vec<usize> = serde_json::from_value(meta["shape"].clone()).unwrap();
-                let begin = 8 + header_len + meta["data_offsets"][0].as_u64().unwrap() as usize;
-                let end = 8 + header_len + meta["data_offsets"][1].as_u64().unwrap() as usize;
-                tensors.insert(
-                    name.clone(),
-                    Tensor::from_raw(
-                        Shape::new(shape),
-                        DType::BF16,
-                        Device::Cpu,
-                        raw[begin..end].to_vec(),
-                    )?,
-                );
-            }
-        }
         let ctx = CudaContext::new(0).map_err(Error::Cuda)?;
-        let weights = VisionWeights::load(&tensors, &ctx)?;
-        drop(tensors);
+        let weights = test_weights(&ctx)?;
         let mut cases = Vec::new();
         for grids in [vec![[1, 16, 16], [1, 16, 24]], vec![[1, 2, 2], [1, 2, 4]]] {
             let count = *image_offsets(&grids)?.last().unwrap();
