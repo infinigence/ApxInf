@@ -1,14 +1,18 @@
 #include "internal.h"
+#include "../../framework/strict_recipe.h"
 
 #ifdef APXINF_GEMM_CUTLASS
 #include "../../kernels/cutlass/ops/gemm/gemm_bf16_sm100.h"
 #include "../../kernels/cutlass/ops/gemm/gemm_nvfp4_sm100.h"
 #endif
 
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 
 namespace {
@@ -39,11 +43,11 @@ void validate_spec(const apxinf::gemm::Spec& spec) {
       spec.accumulation_dtype > APXINF_DTYPE_I32 ||
       spec.output_dtype > APXINF_DTYPE_E4M3 ||
       spec.quantization > APXINF_GEMM_QUANT_BLOCK_SCALED_WEIGHT ||
-      spec.numerics > APXINF_GEMM_NUMERICS_LEGACY_CUBLAS || spec.m <= 0 ||
+      spec.numerics > APXINF_GEMM_NUMERICS_PAIRWISE_BF16_ODD || spec.m <= 0 ||
       spec.n <= 0 || spec.k <= 0 || spec.m > INT32_MAX ||
       spec.n > INT32_MAX || spec.k > INT32_MAX ||
       spec.alpha_is_unit > 1 || spec.output_scale_is_unit > 1 ||
-      spec.b_is_immutable > 1 || spec.b_layout > 4) {
+      spec.b_is_immutable > 1 || (spec.b_layout > 6 || spec.b_layout == APXINF_GEMM_LAYOUT_INVALID)) {
     throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "invalid GEMM Spec");
   }
   if (spec.semantic == APXINF_GEMM_SEMANTIC_GEMM_GELU_EXACT &&
@@ -61,6 +65,10 @@ void validate_spec(const apxinf::gemm::Spec& spec) {
         spec.b_layout != APXINF_GEMM_LAYOUT_NK) ||
        !spec.alpha_is_unit || !spec.output_scale_is_unit || spec.bias_alignment || spec.residual_alignment)) {
     throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "invalid staged relu2 GEMM contract");
+  }
+  if (spec.b_layout == APXINF_GEMM_LAYOUT_NVFP4_N128_K64 &&
+      spec.quantization != APXINF_GEMM_QUANT_BLOCK_SCALED_WEIGHT) {
+    throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "tiled NVFP4 layout requires weight-only GEMM");
   }
   if ((spec.b_layout == 2 &&
        (spec.n % 512 != 0 ||
@@ -124,6 +132,10 @@ void validate_spec(const apxinf::gemm::Spec& spec) {
     throw Failure(APXINF_STATUS_UNSUPPORTED,
                   "floating-point GEMM requires F32 accumulation");
   }
+  if (spec.numerics == APXINF_GEMM_NUMERICS_PAIRWISE_BF16_ODD &&
+      !apxinf::gemm::supports_pairwise_bf16_bias(spec)) {
+    throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "invalid pairwise BF16 GEMM contract");
+  }
   if (spec.numerics == APXINF_GEMM_NUMERICS_LEGACY_CUBLAS &&
       (spec.semantic != APXINF_GEMM_SEMANTIC_GEMM ||
        spec.quantization != APXINF_GEMM_QUANT_NONE ||
@@ -165,9 +177,10 @@ void validate_spec(const apxinf::gemm::Spec& spec) {
                     "NVFP4 K must be a multiple of the block size");
     }
   } else if (spec.quantization == APXINF_GEMM_QUANT_BLOCK_SCALED_WEIGHT) {
-    if (spec.a_dtype != APXINF_DTYPE_BF16 || spec.b_dtype != APXINF_DTYPE_E2M1_PAIR ||
-        spec.output_dtype != APXINF_DTYPE_BF16 || spec.accumulation_dtype != APXINF_DTYPE_F32 ||
-        spec.semantic != APXINF_GEMM_SEMANTIC_GEMM || spec.b_layout != APXINF_GEMM_LAYOUT_NK ||
+    if ((spec.a_dtype != APXINF_DTYPE_BF16 && spec.a_dtype != APXINF_DTYPE_F16) || spec.b_dtype != APXINF_DTYPE_E2M1_PAIR ||
+        spec.output_dtype != spec.a_dtype || spec.accumulation_dtype != APXINF_DTYPE_F32 ||
+        spec.semantic != APXINF_GEMM_SEMANTIC_GEMM ||
+        (spec.b_layout != APXINF_GEMM_LAYOUT_NK && spec.b_layout != APXINF_GEMM_LAYOUT_NVFP4_N128_K64) ||
         spec.sf_vec_size != 16 || spec.k % 16 != 0 ||
         spec.a_scales_alignment != 0 || spec.a_block_scales_alignment != 0) {
       throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "invalid weight-only block GEMM contract");
@@ -322,6 +335,127 @@ const apxinf::gemm::Implementation* find_implementation(const Recipe& recipe,
     }
   }
   return nullptr;
+}
+
+// Exact recipes retain precedence. On a serving miss, only the M field may
+// vary: the rest of the key still pins the build, hardware, dtypes, geometry,
+// alignment and execution policy. The donor file is re-read through the normal
+// hash/key validation before its configuration is tried on the actual M.
+bool range_family(const std::string& key, std::string& family, int64_t& m) {
+  if (key.rfind("gemm-recipe-v11|", 0) != 0) return false;
+  const auto op = key.find("|op|");
+  if (op == std::string::npos) return false;
+  auto cursor = op + 4;
+  for (int field = 0; field != 2; ++field) {
+    cursor = key.find('|', cursor);
+    if (cursor == std::string::npos) return false;
+    ++cursor;
+  }
+  const auto end = key.find('|', cursor);
+  if (end == std::string::npos || end == cursor) return false;
+  const auto parsed = std::from_chars(key.data() + cursor, key.data() + end, m);
+  if (parsed.ec != std::errc{} || parsed.ptr != key.data() + end || m <= 0)
+    return false;
+  family = key.substr(0, cursor) + key.substr(end);
+  return true;
+}
+
+bool parse_recipe(const std::string& serialized, Recipe& recipe) {
+  std::istringstream input(serialized);
+  if (!(input >> recipe.provider_id >> recipe.implementation_id >>
+        recipe.implementation_version >> recipe.configuration))
+    return false;
+  input >> std::ws;
+  return input.eof();
+}
+
+void index_range_recipes(apxinf_runtime* runtime, const std::string& directory) {
+  if (directory.empty() || runtime->gemm_range_recipes.count(directory) != 0)
+    return;
+  std::error_code error;
+  if (!std::filesystem::is_directory(directory, error) || error) return;
+  auto& index = runtime->gemm_range_recipes[directory];
+  const auto add_key = [&index](std::string donor_key) {
+    std::string family;
+    int64_t donor_m = 0;
+    if (range_family(donor_key, family, donor_m))
+      index[family].emplace_back(donor_m, std::move(donor_key));
+  };
+  // Bundles may ship a sequential index so the first unusual prompt does not
+  // have to open thousands of tiny files. Each chosen key is still validated
+  // against its hashed recipe file before use.
+  std::ifstream manifest(directory + "/gemm-range-index-v1.txt");
+  if (manifest) {
+    std::string donor_key;
+    while (std::getline(manifest, donor_key)) add_key(std::move(donor_key));
+    return;
+  }
+  std::filesystem::directory_iterator files(directory, error);
+  if (error) return;
+  for (auto it = files; it != std::filesystem::directory_iterator{};
+       it.increment(error)) {
+    if (error) break;
+    const auto& file = *it;
+    if (!file.is_regular_file(error) || error ||
+        file.path().extension() != ".recipe") {
+      error.clear();
+      continue;
+    }
+    std::ifstream input(file.path());
+    std::string donor_key;
+    if (std::getline(input, donor_key)) add_key(std::move(donor_key));
+  }
+}
+
+bool try_range_recipe(apxinf_runtime* runtime, const std::string& directory,
+                      const std::string& key, const apxinf::gemm::Spec& spec,
+                      const apxinf_gemm_policy_t& policy,
+                      const apxinf_gemm_bindings_t& bindings, Recipe& selected,
+                      std::unique_ptr<Execution>& execution,
+                      std::string& source) {
+  std::string family;
+  int64_t requested_m = 0;
+  if (!range_family(key, family, requested_m)) return false;
+  index_range_recipes(runtime, directory);
+  const auto directory_it = runtime->gemm_range_recipes.find(directory);
+  if (directory_it == runtime->gemm_range_recipes.end()) return false;
+  const auto family_it = directory_it->second.find(family);
+  if (family_it == directory_it->second.end()) return false;
+
+  std::vector<std::pair<int64_t, std::string>> donors = family_it->second;
+  std::sort(donors.begin(), donors.end(), [requested_m](const auto& a,
+                                                       const auto& b) {
+    const auto da = std::llabs(a.first - requested_m);
+    const auto db = std::llabs(b.first - requested_m);
+    return da == db ? a.first < b.first : da < db;
+  });
+  const auto limit = std::max<int64_t>(256, requested_m / 8);
+  size_t attempts = 0;
+  for (const auto& [donor_m, donor_key] : donors) {
+    if (donor_m == requested_m ||
+        std::llabs(donor_m - requested_m) > limit || attempts++ >= 16)
+      continue;
+    const std::string serialized = apxinf::gemm::read_recipe(directory, donor_key);
+    Recipe candidate{};
+    if (!parse_recipe(serialized, candidate)) continue;
+    const auto* implementation =
+        find_implementation(candidate, spec, runtime->device);
+    if (implementation == nullptr) continue;
+    try {
+      execution = apxinf::gemm::prepare(*implementation,
+                                        candidate.configuration, spec, policy,
+                                        bindings, runtime->device);
+    } catch (const Failure&) {
+      execution.reset();
+      cudaGetLastError();
+    }
+    if (execution != nullptr) {
+      selected = candidate;
+      source = "range-recipe:M=" + std::to_string(donor_m);
+      return true;
+    }
+  }
+  return false;
 }
 
 std::unique_ptr<Execution> fallback(
@@ -481,14 +615,7 @@ extern "C" apxinf_status_t apxinf_gemm_prepare(
     } else {
       const std::string serialized = apxinf::gemm::read_recipe(
           cache_dir, key);
-      std::istringstream input(serialized);
-    recipe_found = static_cast<bool>(
-        input >> recipe.provider_id >> recipe.implementation_id >>
-        recipe.implementation_version >> recipe.configuration);
-    if (recipe_found) {
-      input >> std::ws;
-      recipe_found = input.eof();
-    }
+      recipe_found = parse_recipe(serialized, recipe);
     }
 
     // Bind the selected layout, but do not modify model bytes until selection
@@ -529,8 +656,72 @@ extern "C" apxinf_status_t apxinf_gemm_prepare(
       }
     }
 
+    for (const auto* compatible_key : {&keys.parent_key, &keys.legacy_key}) {
+      if (execution != nullptr || compatible_key->empty()) continue;
+      Recipe compatible{};
+      if (parse_recipe(apxinf::gemm::read_recipe(cache_dir, *compatible_key),
+                       compatible)) {
+        if (const auto* implementation =
+                find_implementation(compatible, normalized_spec,
+                                    runtime->device)) {
+          try {
+            execution = apxinf::gemm::prepare(
+                *implementation, compatible.configuration, normalized_spec,
+                *policy, *bindings, runtime->device);
+          } catch (const Failure&) {
+            execution.reset();
+            cudaGetLastError();
+          }
+          if (execution != nullptr) {
+            recipe = compatible;
+            source = "compatible-exact-recipe";
+            runtime->gemm_recipes[key] = recipe;
+          }
+        }
+      }
+    }
+
+    // Serving lengths vary independently of the GEMM's weight/precision
+    // contract. Plain BF16 projections/router and block-scaled NVFP4 shared
+    // experts may reuse an M-neighbor just like FP8 projections. Keep other
+    // numerics and fused/other quantization paths out of this extension.
+    const bool plain_range_contract =
+        weight_layout == nullptr &&
+        normalized_spec.semantic == APXINF_GEMM_SEMANTIC_GEMM &&
+        normalized_spec.numerics == APXINF_GEMM_NUMERICS_DEFAULT &&
+        normalized_spec.accumulation_dtype == APXINF_DTYPE_F32 &&
+        ((normalized_spec.quantization == APXINF_GEMM_QUANT_NONE &&
+          normalized_spec.a_dtype == APXINF_DTYPE_BF16 &&
+          normalized_spec.b_dtype == APXINF_DTYPE_BF16 &&
+          normalized_spec.output_dtype == APXINF_DTYPE_BF16) ||
+         (normalized_spec.quantization == APXINF_GEMM_QUANT_NVFP4_BLOCK &&
+          normalized_spec.output_dtype == APXINF_DTYPE_BF16 &&
+          normalized_spec.sf_vec_size == 16));
     bool persist_recipe = false;
+    if (execution == nullptr && !apxinf::framework::require_recipes() &&
+        !runtime->allow_online_tune && policy->allow_fallback &&
+        (normalized_spec.quantization == APXINF_GEMM_QUANT_FP8_UNIT_SCALE ||
+         plain_range_contract)) {
+      // A borrowed configuration is not an exact recipe. Recheck the cache
+      // on the next prepare so a newly installed exact recipe keeps priority,
+      // and a later strict request cannot consume the borrowed configuration.
+      for (const auto* range_key : {&key, &keys.parent_key, &keys.legacy_key}) {
+        if (execution != nullptr) break;
+        if (!range_key->empty()) {
+          try_range_recipe(runtime, cache_dir, *range_key, normalized_spec,
+                           *policy, *bindings, recipe, execution, source);
+        }
+      }
+    }
     if (execution == nullptr) {
+      if (apxinf::framework::require_recipes()) {
+        throw Failure(APXINF_STATUS_CACHE_MISS,
+                      "strict recipe mode: GEMM recipe missing or not restorable: "
+                      "M=" + std::to_string(normalized_spec.m) +
+                      " N=" + std::to_string(normalized_spec.n) +
+                      " K=" + std::to_string(normalized_spec.k) +
+                      " key=" + key + " cache_dir=" + cache_dir);
+      }
       if (runtime->allow_online_tune && policy->online_tune) {
         const Recipe tuned_recipe = apxinf::gemm::tune(
             normalized_spec, *policy, *bindings, runtime->device,
@@ -561,7 +752,11 @@ extern "C" apxinf_status_t apxinf_gemm_prepare(
         source = "fallback";
       } else {
         throw Failure(APXINF_STATUS_CACHE_MISS,
-                      "GEMM recipe miss and tuning/fallback are disabled");
+                      "GEMM recipe miss and tuning/fallback are disabled: "
+                      "M=" + std::to_string(normalized_spec.m) +
+                      " N=" + std::to_string(normalized_spec.n) +
+                      " K=" + std::to_string(normalized_spec.k) +
+                      " key=" + key + " cache_dir=" + cache_dir);
       }
 
       if (!persist_recipe) {

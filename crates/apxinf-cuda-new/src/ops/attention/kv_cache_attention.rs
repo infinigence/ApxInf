@@ -61,6 +61,15 @@ impl KvCacheDecodeMeta {
         })
     }
 
+    pub(crate) fn binding(&self, ctx: &CudaContext, capacity: usize) -> Result<*const i32> {
+        if self.key_capacity != capacity || self.storage.address().device() != ctx.device_id() {
+            return Err(invalid(
+                "decode metadata device/capacity differs from KV cache",
+            ));
+        }
+        Ok(self.storage.address().ptr().cast_const().cast())
+    }
+
     /// Publish the runtime length and query position for a later graph replay.
     ///
     /// The caller must ensure that all earlier CUDA work reading this metadata
@@ -224,6 +233,9 @@ pub(crate) fn normalize(ctx: &CudaContext, args: KvCacheAttentionArgs<'_>) -> Re
         || !matches!(args.query.dtype(), DType::F16 | DType::BF16)
     {
         return Err(invalid("invalid KV-cache Attention contract"));
+    }
+    if args.numerics == AttentionNumerics::StagedBf16 {
+        return Err(invalid("staged BF16 numerics require segmented Attention"));
     }
     if !args.scale.is_finite() || args.scale <= 0.0 {
         return Err(invalid(

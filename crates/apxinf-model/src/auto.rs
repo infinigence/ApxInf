@@ -48,6 +48,8 @@ pub struct SyntheticWeights {
 /// Optional loading policy for models that have calibrated or tuned variants.
 #[derive(Clone, Debug, Default)]
 pub struct LoadOptions {
+    /// Exact prompt plus output budget for scalar text inference.
+    pub max_kv_cache_capacity: Option<usize>,
     /// Registry name override. None uses AutoModel::detect_model_name.
     pub model_name: Option<String>,
     /// Model-local compute implementation identifier. PI0.5 accepts
@@ -611,6 +613,15 @@ impl AutoModel {
             }
         };
 
+        if options.max_kv_cache_capacity.is_some()
+            && !(matches!(device, Device::Cuda(_))
+                && matches!(family_name(model_name), "qwen3_5_moe" | "qwen3_5_moe_text"))
+        {
+            return Err(Error::Other(format!(
+                "model {model_name} does not support max_kv_cache_capacity on {device}"
+            )));
+        }
+
         if options.model_variant.is_some() && !supports_model_variant(model_name, device) {
             return Err(Error::Other(format!(
                 "model {model_name} does not yet support model_variant"
@@ -972,7 +983,7 @@ fn supports_model_variant(model_name: &str, device: Device) -> bool {
     matches!(
         family_name(model_name),
         "pi05"
-            | "qwen38"
+            | "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen38"
             | "qwen3_8"
             | "qwen3_5"
             | "qwen3_5_text"

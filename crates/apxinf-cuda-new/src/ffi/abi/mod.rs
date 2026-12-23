@@ -35,6 +35,10 @@ pub(crate) mod embedding;
 pub(crate) mod gather;
 pub(crate) mod gdn;
 pub(crate) mod gemm;
+pub(crate) mod mlp;
+pub(crate) mod model;
+
+pub(crate) mod attn;
 pub(crate) mod norm;
 pub(crate) mod pointwise;
 pub(crate) mod prefetch;
@@ -42,6 +46,8 @@ pub(crate) mod preprocess;
 pub(crate) mod qk_norm_rope;
 pub(crate) mod quantization;
 pub(crate) mod relative_attention;
+pub(crate) mod qwen35_attention;
+pub(crate) mod qwen35_mtp;
 pub(crate) mod rope;
 pub(crate) mod runtime;
 pub(crate) mod sampling;
@@ -56,3 +62,4 @@ pub(crate) mod recurrence;
 pub(crate) mod reduction;
 
 pub(crate) mod moe;
+pub(crate) mod graph_capture;

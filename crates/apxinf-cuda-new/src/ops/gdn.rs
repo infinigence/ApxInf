@@ -786,6 +786,250 @@ pub struct GdnGatedNormArgs<'a> {
     pub epsilon: f32,
 }
 
+/// Advance a short verifier sequence while materializing every recurrent
+/// rollback checkpoint. All tensors are sequence-major.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_recurrent_verify(
+    ctx: &CudaContext,
+    state: &Tensor,
+    fused_qkv: &Tensor,
+    decay: &Tensor,
+    beta: &Tensor,
+    output: &Tensor,
+    checkpoints: &Tensor,
+    tokens: usize,
+    v_heads: usize,
+    k_heads: usize,
+    offsets: [usize; 3],
+    row_width: usize,
+) -> Result<()> {
+    let storage = super::mlp::storage_dtype(fused_qkv)?;
+    let state_dims = state.shape().dims().to_vec();
+    if state_dims.len() != 3 {
+        return Err(invalid("GDN state must be [v_heads, v_dim, k_dim]"));
+    }
+    let (state_heads, v_dim, k_dim) = (state_dims[0], state_dims[1], state_dims[2]);
+    if tokens == 0 || k_heads == 0 || state_heads != v_heads || v_heads % k_heads != 0 {
+        return Err(invalid("invalid GDN verifier recurrence geometry"));
+    }
+    let [q_offset, k_offset, v_offset] = offsets;
+    let key_width = k_heads
+        .checked_mul(k_dim)
+        .ok_or_else(|| invalid("GDN verifier key width overflow"))?;
+    let value_width = v_heads
+        .checked_mul(v_dim)
+        .ok_or_else(|| invalid("GDN verifier value width overflow"))?;
+    if [
+        (q_offset, key_width),
+        (k_offset, key_width),
+        (v_offset, value_width),
+    ]
+    .iter()
+    .any(|&(offset, width)| offset.checked_add(width).is_none_or(|end| end > row_width))
+    {
+        return Err(invalid("GDN verifier QKV offsets run past the fused row"));
+    }
+    let state_buffer = tensor_storage(ctx, state, DType::F32, &state_dims)?;
+    let fused_buffer = tensor_storage(ctx, fused_qkv, storage, &[tokens, row_width])?;
+    let decay_buffer = tensor_storage(ctx, decay, DType::F32, &[tokens, v_heads])?;
+    let beta_buffer = tensor_storage(ctx, beta, DType::F32, &[tokens, v_heads])?;
+    let output_buffer = tensor_storage(ctx, output, storage, &[tokens, v_heads, v_dim])?;
+    let checkpoints_buffer = tensor_storage(
+        ctx,
+        checkpoints,
+        DType::F32,
+        &[tokens, v_heads, v_dim, k_dim],
+    )?;
+    let base = fused_buffer.ptr() as *const u8;
+    let element = storage.size_in_bytes();
+    unsafe {
+        status::check((if storage == DType::F16 {
+            abi::apxinf_gdn_recurrent_verify_storage_f16
+        } else {
+            abi::apxinf_gdn_recurrent_verify
+        })(
+            state_buffer.ptr(),
+            base.add(q_offset * element).cast(),
+            base.add(k_offset * element).cast(),
+            base.add(v_offset * element).cast(),
+            decay_buffer.ptr(),
+            beta_buffer.ptr(),
+            output_buffer.ptr(),
+            checkpoints_buffer.ptr(),
+            tokens as i64,
+            v_heads as i64,
+            k_heads as i64,
+            v_dim as i64,
+            k_dim as i64,
+            row_width as i64,
+            row_width as i64,
+            row_width as i64,
+            ctx.stream().handle(),
+        ))
+    }
+}
+
+pub(crate) fn validate_verify_storage_alignment(
+    state: &Tensor,
+    checkpoints: &Tensor,
+) -> Result<()> {
+    for tensor in [state, checkpoints] {
+        let buffer = CudaBuffer::from_tensor(tensor).map_err(Error::Cuda)?;
+        if buffer.ptr() as usize % 16 != 0 {
+            return Err(invalid(
+                "GDN verifier state/checkpoints require16-byte alignment",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_verify_source(
+    ctx: &CudaContext,
+    source: &Tensor,
+    state: &Tensor,
+    written: &[&Tensor],
+) -> Result<()> {
+    let src = tensor_storage(ctx, source, DType::F32, state.shape().dims())?;
+    let start = src.ptr() as usize;
+    if start % 16 != 0 {
+        return Err(invalid("GDN verifier source requires16-byte alignment"));
+    }
+    let end = start
+        .checked_add(
+            source
+                .numel()
+                .checked_mul(4)
+                .ok_or_else(|| invalid("GDN source size overflow"))?,
+        )
+        .ok_or_else(|| invalid("GDN source range overflow"))?;
+    for tensor in written {
+        let buffer = CudaBuffer::from_tensor(tensor).map_err(Error::Cuda)?;
+        let lo = buffer.ptr() as usize;
+        let hi = lo
+            .checked_add(
+                tensor
+                    .numel()
+                    .checked_mul(tensor.dtype().size_in_bytes())
+                    .ok_or_else(|| invalid("GDN destination size overflow"))?,
+            )
+            .ok_or_else(|| invalid("GDN destination range overflow"))?;
+        if start < hi && lo < end {
+            return Err(invalid("GDN verifier source overlaps writable storage"));
+        }
+    }
+    Ok(())
+}
+
+/// Verify from readonly committed state, writing only the first T-1 checkpoints.
+/// The final recurrent state is always written to `state`; the last checkpoint
+/// row is intentionally untouched. Source and every destination must be disjoint.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_recurrent_verify_from_source(
+    ctx: &CudaContext,
+    state: &Tensor,
+    fused_qkv: &Tensor,
+    decay: &Tensor,
+    beta: &Tensor,
+    output: &Tensor,
+    checkpoints: &Tensor,
+    tokens: usize,
+    v_heads: usize,
+    k_heads: usize,
+    offsets: [usize; 3],
+    row_width: usize,
+    source: &Tensor,
+) -> Result<()> {
+    let storage = super::mlp::storage_dtype(fused_qkv)?;
+    let state_dims = state.shape().dims().to_vec();
+    if state_dims.len() != 3 {
+        return Err(invalid("GDN state must be [v_heads, v_dim, k_dim]"));
+    }
+    let (state_heads, v_dim, k_dim) = (state_dims[0], state_dims[1], state_dims[2]);
+    if tokens == 0 || k_heads == 0 || state_heads != v_heads || v_heads % k_heads != 0 {
+        return Err(invalid("invalid GDN verifier recurrence geometry"));
+    }
+    let [q_offset, k_offset, v_offset] = offsets;
+    let key_width = k_heads
+        .checked_mul(k_dim)
+        .ok_or_else(|| invalid("GDN verifier key width overflow"))?;
+    let value_width = v_heads
+        .checked_mul(v_dim)
+        .ok_or_else(|| invalid("GDN verifier value width overflow"))?;
+    if [
+        (q_offset, key_width),
+        (k_offset, key_width),
+        (v_offset, value_width),
+    ]
+    .iter()
+    .any(|&(offset, width)| offset.checked_add(width).is_none_or(|end| end > row_width))
+    {
+        return Err(invalid("GDN verifier QKV offsets run past the fused row"));
+    }
+    let state_buffer = tensor_storage(ctx, state, DType::F32, &state_dims)?;
+    let fused_buffer = tensor_storage(ctx, fused_qkv, storage, &[tokens, row_width])?;
+    let decay_buffer = tensor_storage(ctx, decay, DType::F32, &[tokens, v_heads])?;
+    let beta_buffer = tensor_storage(ctx, beta, DType::F32, &[tokens, v_heads])?;
+    let output_buffer = tensor_storage(ctx, output, storage, &[tokens, v_heads, v_dim])?;
+    let checkpoints_buffer = tensor_storage(
+        ctx,
+        checkpoints,
+        DType::F32,
+        &[tokens, v_heads, v_dim, k_dim],
+    )?;
+    if tokens > 8
+        || k_dim != 128
+        || v_heads
+            .checked_mul(v_dim)
+            .is_none_or(|n| n > i32::MAX as usize)
+    {
+        return Err(invalid("unsupported GDN verifier storage-policy geometry"));
+    }
+    validate_verify_storage_alignment(state, checkpoints)?;
+    validate_verify_source(ctx, source, state, &[state, output, checkpoints])?;
+    let source_buffer = tensor_storage(ctx, source, DType::F32, &state_dims)?;
+    if crate::workspace::is_capturing() {
+        let buffers = vec![
+            state_buffer.retained_for_execution(),
+            fused_buffer.retained_for_execution(),
+            decay_buffer.retained_for_execution(),
+            beta_buffer.retained_for_execution(),
+            output_buffer.retained_for_execution(),
+            checkpoints_buffer.retained_for_execution(),
+            source_buffer.retained_for_execution(),
+        ];
+        crate::workspace::retain_resource(&std::rc::Rc::new(buffers));
+    }
+    let base = fused_buffer.ptr() as *const u8;
+    let element = storage.size_in_bytes();
+    unsafe {
+        status::check((if storage == DType::F16 {
+            abi::apxinf_gdn_recurrent_verify_from_source_storage_f16
+        } else {
+            abi::apxinf_gdn_recurrent_verify_from_source
+        })(
+            state_buffer.ptr(),
+            source_buffer.ptr().cast_const(),
+            base.add(q_offset * element).cast(),
+            base.add(k_offset * element).cast(),
+            base.add(v_offset * element).cast(),
+            decay_buffer.ptr(),
+            beta_buffer.ptr(),
+            output_buffer.ptr(),
+            checkpoints_buffer.ptr(),
+            tokens as i64,
+            v_heads as i64,
+            k_heads as i64,
+            v_dim as i64,
+            k_dim as i64,
+            row_width as i64,
+            row_width as i64,
+            row_width as i64,
+            ctx.stream().handle(),
+        ))
+    }
+}
+
 /// Per-head RMSNorm followed by the swish output gate.
 pub fn gdn_gated_norm(ctx: &CudaContext, args: GdnGatedNormArgs<'_>) -> Result<()> {
     match (args.input.shape().dims().len(), args.gate, args.quantized) {
@@ -989,6 +1233,50 @@ pub fn gdn_causal_conv_step(
     launch(ctx, &spec, &bindings)
 }
 
+/// Advance the recurrent convolution over verifier rows in one launch and
+/// retain the post-row windows required for partial acceptance.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_causal_conv_verify(
+    ctx: &CudaContext,
+    window: &Tensor,
+    input: &Tensor,
+    weight: &Tensor,
+    output: &Tensor,
+    checkpoints: &Tensor,
+    tokens: usize,
+) -> Result<()> {
+    let window_dims = window.shape().dims().to_vec();
+    if window_dims.len() != 2 || tokens == 0 {
+        return Err(invalid(
+            "GDN verifier conv requires [channels, width] state",
+        ));
+    }
+    let (channels, kernel_width) = (window_dims[0], window_dims[1]);
+    let window_buffer = tensor_storage(ctx, window, DType::F32, &window_dims)?;
+    let input_buffer = tensor_storage(ctx, input, DType::BF16, &[tokens, channels])?;
+    let weight_buffer = tensor_storage(ctx, weight, DType::BF16, &window_dims)?;
+    let output_buffer = tensor_storage(ctx, output, DType::BF16, &[tokens, channels])?;
+    let checkpoints_buffer = tensor_storage(
+        ctx,
+        checkpoints,
+        DType::F32,
+        &[tokens, channels, kernel_width],
+    )?;
+    unsafe {
+        status::check(abi::apxinf_gdn_causal_conv_verify(
+            window_buffer.ptr(),
+            input_buffer.ptr(),
+            weight_buffer.ptr(),
+            output_buffer.ptr(),
+            checkpoints_buffer.ptr(),
+            tokens as i64,
+            channels as i64,
+            kernel_width as i64,
+            ctx.stream().handle(),
+        ))
+    }
+}
+
 /// Causal depthwise conv1d over a whole prompt, then SiLU.
 ///
 /// `input`/`output` are `[tokens, channels]` BF16 and `weight` is
@@ -1145,6 +1433,38 @@ pub fn gdn_l2_normalize_heads(ctx: &CudaContext, data: &Tensor, epsilon: f32) ->
     bindings.output = buffer.ptr();
     bindings.epsilon = epsilon;
     launch(ctx, &spec, &bindings)
+}
+
+/// Sequence-axis L2 normalization for `[tokens, heads, head_dim]` BF16 data.
+pub fn gdn_l2_normalize_heads_seq(
+    ctx: &CudaContext,
+    data: &Tensor,
+    tokens: usize,
+    heads: usize,
+    head_dim: usize,
+    row_stride: usize,
+    offset: usize,
+    epsilon: f32,
+) -> Result<()> {
+    let dims = data.shape().dims().to_vec();
+    if dims != [tokens, row_stride] || offset + heads * head_dim > row_stride {
+        return Err(invalid(
+            "GDN sequence normalization geometry exceeds its fused rows",
+        ));
+    }
+    let buffer = tensor_storage(ctx, data, DType::BF16, &dims)?;
+    let pointer = unsafe { (buffer.ptr() as *mut u8).add(offset * DType::BF16.size_in_bytes()) };
+    unsafe {
+        status::check(abi::apxinf_gdn_l2_normalize_heads_seq(
+            pointer.cast(),
+            tokens as i64,
+            heads as i64,
+            head_dim as i64,
+            row_stride as i64,
+            epsilon,
+            ctx.stream().handle(),
+        ))
+    }
 }
 
 fn gdn_decay_and_beta_step(ctx: &CudaContext, args: &GdnDecayAndBetaArgs<'_>) -> Result<()> {

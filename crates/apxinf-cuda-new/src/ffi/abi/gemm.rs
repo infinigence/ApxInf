@@ -219,3 +219,41 @@ device_work_abi! {
         expected_output_len: u64,
     ) -> i32;
 }
+
+device_work_abi! {
+    pub(crate) fn apxinf_gemm_nvfp4_quantize_activation_storage_f16(
+        source_bf16: *const c_void,
+        destination_packed: *mut c_void,
+        destination_scales: *mut c_void,
+        rows: i64,
+        k: i64,
+        sf_vec_size: u32,
+        input_scale: f32,
+        row_major_scales: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn apxinf_gemm_nvfp4_quantize_rms_norm_storage_f16(
+        source_bf16: *const c_void,
+        norm_weight: *const c_void,
+        destination_packed: *mut c_void,
+        destination_scales: *mut c_void,
+        rows: i64,
+        k: i64,
+        sf_vec_size: u32,
+        epsilon: f32,
+        input_scale: f32,
+        row_major_scales: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn apxinf_gemm_nvfp4_quantize_swiglu_storage_f16(
+        source_bf16: *const c_void,
+        destination_packed: *mut c_void,
+        destination_scales: *mut c_void,
+        rows: i64,
+        k: i64,
+        sf_vec_size: u32,
+        input_scale: f32,
+        row_major_scales: i32,
+        stream: CudaStream,
+    ) -> i32;
+}

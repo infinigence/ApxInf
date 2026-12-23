@@ -33,6 +33,7 @@ pub(crate) const CONVENTION_HALF_SPLIT: u32 = 1;
 pub(crate) const CONVENTION_HALF_SPLIT_AXIAL: u32 = 2;
 pub(crate) const CONVENTION_HALF_SPLIT_INTERLEAVED_AXES: u32 = 3;
 pub(crate) const CONVENTION_HALF_SPLIT_AXIAL_ROUNDED_INPUT: u32 = 4;
+pub(crate) const CONVENTION_HALF_SPLIT_AXIAL_STAGED_FP32: u32 = 5;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -263,5 +264,18 @@ device_work_abi! {
         runtime: Runtime,
         spec: *const RmsPrecomputedSpec,
         bindings: *const RmsPrecomputedBindings,
+    ) -> i32;
+}
+
+device_work_abi! {
+    pub(crate) fn apxinf_rope_partial_f16(
+        data: *mut c_void,
+        positions: *const c_void,
+        tokens: i64,
+        heads: i64,
+        head_dim: i64,
+        rotary_dim: i64,
+        theta: f32,
+        stream: CudaStream,
     ) -> i32;
 }

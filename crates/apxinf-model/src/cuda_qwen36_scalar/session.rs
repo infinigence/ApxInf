@@ -1,0 +1,193 @@
+//! Single-sequence scalar execution. A failed device step invalidates the
+//! active sequence. A fresh prefill resets all recurrent and attention state.
+use super::architecture::MixerKind;
+use super::decoder::{
+    DecoderOutput, DecoderPhase, DecoderScratch, FullAttentionBackend, HiddenSelection,
+    LogitsSelection, Qwen35DecodePhase, Qwen35Decoder,
+};
+use super::device_weights::{DeviceMixerWeights, Qwen35DeviceWeights};
+use super::forward::GdnState;
+use apxinf_core::{Error, Result};
+use apxinf_cuda_new::CudaContext;
+
+pub struct Qwen35Session<B: FullAttentionBackend> {
+    committed_decode_phases: Option<Vec<Qwen35DecodePhase>>,
+    decode_scratch: DecoderScratch,
+    attention: B,
+    committed_gdn: Vec<GdnState>,
+    committed_attention: Vec<B::Cache>,
+    capacity: usize,
+    position: usize,
+}
+
+impl<B: FullAttentionBackend> Qwen35Session<B> {
+    pub fn new(
+        ctx: &CudaContext,
+        decoder: &Qwen35Decoder,
+        weights: &Qwen35DeviceWeights,
+        mut attention: B,
+        capacity: usize,
+    ) -> Result<Self> {
+        decoder.validate_weights(weights)?;
+        let architecture = decoder.architecture();
+        if capacity == 0 || capacity > architecture.max_position_embeddings {
+            return Err(invalid(format!(
+                "Qwen3.5 session capacity must be in 1..={}, got {capacity}",
+                architecture.max_position_embeddings
+            )));
+        }
+        let mut committed_gdn = Vec::with_capacity(architecture.gdn_layers().count());
+        let mut committed_attention =
+            Vec::with_capacity(architecture.full_attention_layers().count());
+        for (layer, resident) in architecture.layers.iter().zip(&weights.layers) {
+            match (&layer.mixer, &resident.mixer) {
+                (MixerKind::Gdn(_), DeviceMixerWeights::Gdn(_)) => {
+                    committed_gdn.push(GdnState::with_storage(ctx, weights.embedding.dtype())?);
+                }
+                (
+                    MixerKind::FullAttention(geometry),
+                    DeviceMixerWeights::FullAttention(full_attention),
+                ) => {
+                    let scales = full_attention.kv_cache_scales;
+                    let committed =
+                        attention.allocate_cache(ctx, layer.index, *geometry, capacity, scales)?;
+                    committed_attention.push(committed);
+                }
+                _ => {
+                    return Err(invalid(format!(
+                        "Qwen3.5 layer {} mixer changed after validation",
+                        layer.index
+                    )));
+                }
+            }
+        }
+
+        let mut session = Self {
+            attention,
+            committed_gdn,
+            committed_attention,
+            decode_scratch: decoder.allocate_decode_scratch(ctx)?,
+            committed_decode_phases: None,
+            capacity,
+            position: 0,
+        };
+        let cuda_graphs = decoder.thor_dynamic_fp8_decode()
+            || decoder.thor_bf16_decode_graphs()
+            || std::env::var("APXINF_QWEN35_CUDA_GRAPHS").as_deref() == Ok("1");
+        if cuda_graphs {
+            session.committed_decode_phases = Some(decoder.capture_decode_phases(
+                ctx,
+                weights,
+                &session.committed_gdn,
+                &mut session.decode_scratch,
+            )?);
+        }
+        session.reset(ctx)?;
+        Ok(session)
+    }
+
+    pub fn position(&self) -> usize {
+        self.position
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn reset(&mut self, ctx: &CudaContext) -> Result<()> {
+        self.position = 0;
+        for state in &self.committed_gdn {
+            state.reset(ctx)?;
+        }
+        for cache in &mut self.committed_attention {
+            self.attention.reset_cache(ctx, cache)?;
+        }
+        ctx.synchronize().map_err(Error::Cuda)
+    }
+
+    pub fn prefill(
+        &mut self,
+        ctx: &CudaContext,
+        decoder: &Qwen35Decoder,
+        weights: &Qwen35DeviceWeights,
+        tokens: &[u32],
+        append: bool,
+        all: bool,
+    ) -> Result<DecoderOutput> {
+        let start = if append { self.position } else { 0 };
+        self.validate_capacity(start, tokens.len())?;
+        if !append {
+            self.reset(ctx)?;
+        }
+        self.position = 0;
+        let output = decoder.run(
+            ctx,
+            weights,
+            &mut self.attention,
+            &mut self.committed_attention,
+            &self.committed_gdn,
+            tokens,
+            start,
+            DecoderPhase::Prefill,
+            if all {
+                LogitsSelection::All
+            } else {
+                LogitsSelection::Last
+            },
+            if all {
+                HiddenSelection::All
+            } else {
+                HiddenSelection::Last
+            },
+        )?;
+        ctx.synchronize().map_err(Error::Cuda)?;
+        self.position = output.end_position;
+        Ok(output)
+    }
+
+    pub fn decode(
+        &mut self,
+        ctx: &CudaContext,
+        decoder: &Qwen35Decoder,
+        weights: &Qwen35DeviceWeights,
+        token: u32,
+    ) -> Result<DecoderOutput> {
+        let start = self.position;
+        if start == 0 {
+            return Err(invalid("decode requires a committed prompt"));
+        }
+        self.validate_capacity(start, 1)?;
+        self.position = 0;
+        let output = decoder.run_decode_reusing(
+            ctx,
+            weights,
+            &mut self.attention,
+            &mut self.committed_attention,
+            &self.committed_gdn,
+            &[token],
+            start,
+            &mut self.decode_scratch,
+            self.committed_decode_phases.as_deref(),
+        )?;
+        ctx.synchronize().map_err(Error::Cuda)?;
+        self.position = output.end_position;
+        Ok(output)
+    }
+
+    fn validate_capacity(&self, start: usize, rows: usize) -> Result<()> {
+        let end = start
+            .checked_add(rows)
+            .ok_or_else(|| invalid("Qwen3.5 session position overflow"))?;
+        if rows == 0 || end > self.capacity {
+            return Err(invalid(format!(
+                "Qwen3.5 session range [{start}, {end}) exceeds capacity {}",
+                self.capacity
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn invalid(message: impl Into<String>) -> Error {
+    Error::Other(message.into())
+}

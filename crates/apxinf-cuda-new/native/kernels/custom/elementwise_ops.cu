@@ -131,7 +131,8 @@ __global__ void bias_position_f32_bf16_kernel(
 }
 
 // Ported bit-identically from the legacy selection kernel: the packed
-// (value, index) max keeps the higher index on ties.
+// (value, index) max keeps the higher index among the 256 lane winners.
+// Each lane itself keeps its first equal maximum.
 __global__ void argmax_remap_bf16_kernel(const __nv_bfloat16* __restrict__ logits,
                                          unsigned int n,
                                          const unsigned int* __restrict__ remap,
@@ -170,6 +171,49 @@ __global__ void argmax_remap_bf16_kernel(const __nv_bfloat16* __restrict__ logit
     }
     if (lane == 0) *out = remap[(unsigned int)value];  // low 32 bits = index
   }
+}
+
+namespace remap_parallel {
+constexpr unsigned kLogicalThreads=256, kChunk=8192;
+__device__ __forceinline__ unsigned long long pack(float value,unsigned index){
+ unsigned bits=__float_as_uint(value);
+ unsigned ordered=(bits&0x80000000u)?~bits:(bits|0x80000000u);
+ return (static_cast<unsigned long long>(ordered)<<32)|index;
+}
+__global__ void partial_kernel(const __nv_bfloat16* __restrict__ input,unsigned n,uint2* __restrict__ scratch){
+ unsigned tid=threadIdx.x,begin=blockIdx.x*kChunk,end=min(n,begin+kChunk);
+ float best=-INFINITY;unsigned index=0;
+ for(unsigned i=begin+tid;i<end;i+=kLogicalThreads){
+  float v=__bfloat162float(input[i]);
+  if(v>best){best=v;index=i;}
+ }
+ scratch[blockIdx.x*kLogicalThreads+tid]=make_uint2(__float_as_uint(best),index);
+}
+__global__ void finish_kernel(const uint2* __restrict__ scratch,unsigned chunks,const unsigned* __restrict__ remap,unsigned* __restrict__ output){
+ unsigned tid=threadIdx.x;float best=-INFINITY;unsigned index=0;
+ // Ascending chunks preserve each legacy logical lane's first maximum,
+ // including the sign of an equal zero; NaNs never become lane winners.
+ for(unsigned c=0;c<chunks;c++){
+  uint2 p=scratch[c*kLogicalThreads+tid];float v=__uint_as_float(p.x);
+  if(v>best){best=v;index=p.y;}
+ }
+ unsigned long long winner=pack(best,index);
+ for(int d=16;d>0;d>>=1){auto other=__shfl_xor_sync(0xffffffff,winner,d);if(other>winner)winner=other;}
+ __shared__ unsigned long long warp_best[8];
+ unsigned lane=tid&31,warp=tid>>5;
+ if(lane==0)warp_best[warp]=winner;
+ __syncthreads();
+ if(warp==0){
+  unsigned long long v=lane<8?warp_best[lane]:0;
+  for(int d=16;d>0;d>>=1)v=max(v,__shfl_xor_sync(0xffffffff,v,d));
+  if(lane==0)*output=remap[static_cast<unsigned>(v)];
+ }
+}
+inline void launch(const void* input,unsigned n,const void* remap,void* output,void* scratch,cudaStream_t stream){
+ unsigned chunks=(n+kChunk-1)/kChunk;
+ partial_kernel<<<chunks,256,0,stream>>>(static_cast<const __nv_bfloat16*>(input),n,static_cast<uint2*>(scratch));
+ finish_kernel<<<1,256,0,stream>>>(static_cast<const uint2*>(scratch),chunks,static_cast<const unsigned*>(remap),static_cast<unsigned*>(output));
+}
 }
 
 long long block_count(long long work, long long per_thread) {
@@ -296,6 +340,12 @@ int argmax_remap_bf16(const void* logits, unsigned int n, const void* remap,
       static_cast<const __nv_bfloat16*>(logits), n,
       static_cast<const unsigned int*>(remap),
       static_cast<unsigned int*>(out));
+  return cudaGetLastError() == cudaSuccess ? 0 : -2;
+}
+
+int argmax_remap_workspace_bf16(const void* logits, unsigned int n,
+    const void* remap, void* out, void* workspace, cudaStream_t stream) {
+  remap_parallel::launch(logits, n, remap, out, workspace, stream);
   return cudaGetLastError() == cudaSuccess ? 0 : -2;
 }
 

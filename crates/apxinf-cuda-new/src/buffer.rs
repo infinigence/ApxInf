@@ -8,7 +8,7 @@ use apxinf_core::{DType, Device, Shape, Tensor};
 
 use crate::ffi;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CudaDeviceAddress {
     ptr: *mut c_void,
     len: usize,
@@ -354,6 +354,11 @@ impl CudaBuffer {
             ))?;
         }
         Ok(())
+    }
+
+    /// Fill the entire allocation on the given stream.
+    pub fn fill_async(&self, value: u8, stream: &crate::CudaStream) -> Result<(), String> {
+        self.memset_async(i32::from(value), self.len(), stream)
     }
 
     /// Fill the first `num_bytes` with `value` on `stream`.

@@ -257,6 +257,16 @@ int fa2_bf16_causal(
       query_heads, kv_heads, head_dim, softmax_scale, stream);
 }
 
+int fa2_f16_causal(
+    const void* q, const void* k, const void* v, void* output,
+    void* softmax_lse, int batch, int query_tokens, int key_tokens,
+    int query_heads, int kv_heads, int head_dim, float softmax_scale,
+    cudaStream_t stream) {
+  return fa2_causal<cutlass::half_t>(
+      q, k, v, output, softmax_lse, batch, query_tokens, key_tokens,
+      query_heads, kv_heads, head_dim, softmax_scale, stream);
+}
+
 int fa2_bf16_splitkv(
     const void* q, const void* k, const void* v, void* output,
     void* softmax_lse, void* softmax_lse_accum, void* o_accum, int batch,

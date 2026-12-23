@@ -12,6 +12,13 @@ apxinf_status_t apxinf_attention_gate_launch(
 
 typedef struct apxinf_attention_execution* apxinf_attention_execution_t;
 
+// Read-only metadata query: no device allocation, launch, tuning or disk writes.
+// Returns false unless this grouped descriptor preserves its actual M1 recipe.
+apxinf_status_t apxinf_attention_scalar_rows_compatible(
+    apxinf_runtime_t runtime, const apxinf_attention_spec_t* spec,
+    const apxinf_attention_policy_t* policy,
+    const apxinf_attention_bindings_t* bindings, uint32_t* compatible);
+
 apxinf_status_t apxinf_attention_prepare(
     apxinf_runtime_t runtime, const apxinf_attention_spec_t* spec,
     const apxinf_attention_policy_t* policy,

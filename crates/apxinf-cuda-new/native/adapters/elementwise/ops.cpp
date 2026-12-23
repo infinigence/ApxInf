@@ -161,3 +161,46 @@ extern "C" apxinf_status_t apxinf_elementwise_argmax_remap_bf16(
           "argmax-remap");
   });
 }
+
+namespace {
+uint64_t remap_workspace_bytes(apxinf_runtime_t runtime, uint32_t n) {
+#if CUDART_VERSION >= 13020
+  if (n < 65536 || n > 262144) return 0;
+  thread_local int device = -1;
+  thread_local bool qualified = false;
+  if (device != runtime->device) {
+    cudaDeviceProp p{};
+    apxinf::framework::check_cuda(cudaGetDeviceProperties(&p, runtime->device));
+    qualified = p.major == 11 && p.minor == 0 && p.multiProcessorCount == 20;
+    device = runtime->device;
+  }
+  if (qualified) return ((uint64_t(n) + 8191) / 8192) * 256 * 8;
+#endif
+  return 0;
+}
+}
+extern "C" apxinf_status_t apxinf_elementwise_argmax_remap_workspace_size(
+    apxinf_runtime_t runtime, uint32_t n, uint64_t* bytes) {
+  return abi_boundary([&] {
+    if (runtime == nullptr || bytes == nullptr || n == 0)
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "invalid remapped argmax workspace query");
+    *bytes = remap_workspace_bytes(runtime, n);
+  });
+}
+extern "C" apxinf_status_t apxinf_elementwise_argmax_remap_with_workspace_bf16(
+    apxinf_runtime_t runtime, const void* logits, uint32_t n, const void* remap,
+    void* out, void* workspace, uint64_t bytes, apxinf_cuda_stream_t stream) {
+  return abi_boundary([&] {
+    if (runtime == nullptr || logits == nullptr || remap == nullptr || out == nullptr || n == 0)
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "invalid prepared remapped argmax bindings");
+    const uint64_t required = remap_workspace_bytes(runtime, n);
+    if (required != 0 && workspace != nullptr && bytes >= required &&
+        reinterpret_cast<uintptr_t>(workspace) % 8 == 0) {
+      check(apxinf::cuda_new::elementwise_ops::argmax_remap_workspace_bf16(
+          logits, n, remap, out, workspace, static_cast<cudaStream_t>(stream)), "prepared remapped argmax");
+    } else {
+      check(apxinf::cuda_new::elementwise_ops::argmax_remap_bf16(
+          logits, n, remap, out, static_cast<cudaStream_t>(stream)), "remapped argmax fallback");
+    }
+  });
+}
