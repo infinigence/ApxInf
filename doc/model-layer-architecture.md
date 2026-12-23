@@ -404,6 +404,7 @@ renamed as part of unrelated work.
 | Qwen3-TTS Base / `TtsTrait`, CUDA | `cuda_qwen3_tts/`; `load.rs` owns the shared request adapter and prepared plan, `base.rs` composes the reference encoders, Talker, predictor and codec. BF16 greedy with eager synthesis and CUDA 13+ prepared profiles (single CUDA Graph for reference encoding and the autoregressive loop, followed by eager exact-tail `code2wav`). See [Qwen3-TTS Base](qwen3-tts.md). |
 | Qwen3 / `LlmTrait`, MLX | Independent `metal_qwen3/{config,weights,model}.rs`; exact 0.6B geometry/total context 40960, request-sized KV/RoPE and 256-token decode attention buckets; `bf16-public`, `bf16-compiled` (local functions and decoder blocks), `mixed-w8` (scoped projections, packed tied table, local functions and Q/K Metal fusion). |
 | MiniCPM5 / `LlmTrait`, MLX | Independent `metal_minicpm5/` with `model.rs`, `math.rs`, `weights.rs` and `dspark.rs`; official 2B/ordinary total context 65792, admitting 65536 prompt tokens plus 256 output tokens; request-sized KV/RoPE and 512-token long prefill; DSpark total context 4096; `bf16-public`, `bf16-compiled` (whole decode step and packed residual/norm), explicit `dspark` (compiled draft chain plus target verification). |
+| MiniCPM5 / `LlmTrait`, CUDA | Independent `cuda_minicpm5/` with `config.rs`, `weights.rs`, `model.rs`, `prefill.rs` and `decode_graph.rs`; official 2B BF16, nested RoPE θ=5e6, Q width `n_heads*head_dim`, last-row generation `prefill`. Decode is a fixed-profile CUDA Graph (`flash_split` GQA attention, M=8 GEMM pad). Prefill is eager: fused RoPE+head-major KV append, FA2 on `sm_87` and CUTLASS FMHA d128 on `sm_110` (`Tq=Tk`), fused SwiGLU on tile-aligned M with packed `silu_mul` fallback. Total context 65792. Official 2B `model_type=llama` is detected as `minicpm5`; aliases `cuda_minicpm5` / `minicpm5-cuda` remain. See its [README](../crates/apxinf-model/src/cuda_minicpm5/README.md). |
 | Qwen3 / `LlmTrait`, MLX | Independent `metal_qwen3/{config,weights,model}.rs`; exact 0.6B geometry/context 2048; `bf16-public`, `bf16-compiled` (local functions and decoder blocks), `mixed-w8` (scoped projections, packed tied table, local functions and Q/K Metal fusion). |
 | MiniCPM5 / `LlmTrait`, MLX | Independent `metal_minicpm5/` with `model.rs`, `math.rs`, `weights.rs` and `dspark.rs`; official 2B/context 4096; `bf16-public`, `bf16-compiled` (whole decode step and packed residual/norm), explicit `dspark` (compiled draft chain plus target verification). |
 | Clef Flash / `SchemaDecisionRuntime`, MLX | Independent `metal_clef/{config,encode,weights,model}.rs`; affine Q4 Qwen3.5 hybrid backbone and BF16 joint schema head, up to 16384 tokens. `auto` (default) selects the composition qualified on the device: on `applegpu_g13s`, optimized GPU kernels (gate GEMM with SwiGLU epilogue, wm1/wn2 split projections, causal convolution and eight-lane recurrence), which passed quality and paired latency gates there; elsewhere the reference. With `coreml`, explicit `gpu-ane-columns` selects 6656 GPU columns and 5632 ANE INT8 columns per MLP in 512-token tiles; this is not device-qualified by the GPU path's evidence. `reference` is the stock MLX-VLM composition. The decision CLI owns its 1 GiB process cache limit; loading the library model leaves the caller's limit unchanged. All compositions prepare the local shapeless decay/beta callable at load for lengths 1, 2 and 16384; this is not whole-backbone/head or Core ML preparation. |
@@ -435,11 +436,11 @@ Metal model composition is performance-first and independent of the provisional
 cross-backend design. With the `mlx` feature, Metal selection resolves the
 registered `metal_<family>` factory: `metal_qwen3`, `metal_minicpm5`,
 `metal_clef` and `metal_d3`.
-Qwen3 checkpoint detection uses `model_type=qwen3`; MiniCPM5 requires explicit
-family selection because its official metadata says `llama`; a `d3-code-readout-v1`
-package detects as `d3` and resolves to `metal_d3` on Metal while keeping the
-CUDA loader for non-Metal devices. Unsupported families fail instead of silently
-moving work to CPU. See the
+Qwen3 checkpoint detection uses `model_type=qwen3`. Official MiniCPM5-2B is
+detected from its 2B geometry even though `model_type=llama`; explicit aliases
+remain valid. A `d3-code-readout-v1` package detects as `d3` and resolves to
+`metal_d3` on Metal while keeping the CUDA loader for non-Metal devices.
+Unsupported families fail instead of silently moving work to CPU. See the
 [implemented MLX selection table](mlx-backend.md#implemented-text-selections)
 for profiles, compilation scopes and CLI options.
 

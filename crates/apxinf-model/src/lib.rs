@@ -11,6 +11,8 @@ pub mod cuda_cosmos3_edge;
 mod cuda_encoder_cache;
 #[cfg(feature = "cuda")]
 pub mod cuda_gpt_sovits;
+#[cfg(feature = "cuda")]
+pub mod cuda_minicpm5;
 pub mod cuda_minimax_h3;
 pub mod cuda_minimax_h3_image;
 pub mod cuda_molmoact2;

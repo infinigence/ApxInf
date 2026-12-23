@@ -28,7 +28,7 @@ enum Commands {
         #[arg(short, long)]
         model: PathBuf,
 
-        /// Explicit registry family (e.g. minicpm5 when checkpoint model_type is llama)
+        /// Explicit registry family. Official MiniCPM5-2B is auto-detected; this override remains for aliases.
         #[arg(long)]
         model_name: Option<String>,
 

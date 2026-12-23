@@ -110,9 +110,9 @@ pub use rope::{
     execute_fractional_mrope_into as rope_apply_fractional_mrope_into,
     execute_mrope as rope_apply_mrope, multimodal_rope, partial_rope, rms_norm_apply_precomputed,
     rope, rotary_dim, split_grouped_qkv, split_qk_axial_rope_with_frequencies,
-    split_qkv_axial_rope, split_qkv_cache, split_qkv_mrope_cache, AxialRopeArgs, AxialRopeNumerics,
-    DecodeRopeArgs, DecodeRotationArgs, DecodeRotationPosition, GroupedQkvRopeArgs, MropeCacheArgs,
-    MultimodalRopeArgs, QkvCacheRopeArgs, RopeArgs, RopeSemantic,
+    split_qkv_axial_rope, split_qkv_cache, split_qkv_mrope_cache, split_qkv_rope_append,
+    AxialRopeArgs, AxialRopeNumerics, DecodeRopeArgs, DecodeRotationArgs, DecodeRotationPosition,
+    GroupedQkvRopeArgs, MropeCacheArgs, MultimodalRopeArgs, QkvCacheRopeArgs, RopeArgs, RopeSemantic,
 };
 pub use conv1d::vocoder::{
     conv1d as vocoder_conv1d, conv_transpose1d, snake_beta, Conv1dArgs as VocoderConv1dArgs,
