@@ -638,6 +638,21 @@ impl AutoModel {
             ));
         }
 
+        if matches!(device, Device::Maca(_)) {
+            if model_name != "pi05" {
+                return Err(Error::UnsupportedDevice(device));
+            }
+            #[cfg(feature = "maca")]
+            {
+                let config = options.config.as_ref().map(maca_pi05_config);
+                return crate::maca_pi05::load(path, device, options, config);
+            }
+            #[cfg(not(feature = "maca"))]
+            return Err(Error::Other(
+                "MACA support not compiled in; enable the maca feature".into(),
+            ));
+        }
+
         if matches!(model_name, "pi05" | "pi05-cuda" | "pi05-hip") {
             if device == Device::Cpu && model_name == "pi05" {
                 let config = options.config.as_ref().map(cpu_pi05_config);
@@ -654,7 +669,7 @@ impl AutoModel {
 
             #[cfg(not(feature = "cuda"))]
             return Err(Error::Other(
-                "PI0.5 requires CPU, CUDA or HIP support".into(),
+                "PI0.5 requires CPU, CUDA, HIP, DCU or MACA support".into(),
             ));
         }
 
@@ -712,7 +727,7 @@ impl AutoModel {
         let device_name = match device {
             Device::Cuda(_) => Some("cuda"),
             Device::Hip(_) => Some("hip"),
-            Device::Dcu(_) | Device::Metal(_) | Device::Cpu => None,
+            Device::Dcu(_) | Device::Maca(_) | Device::Metal(_) | Device::Cpu => None,
         };
 
         let specific_name = device_name.map(|suffix| format!("{model_name}-{suffix}"));
@@ -922,6 +937,41 @@ fn dcu_pi05_config(frontend: &crate::pi05::Pi05Config) -> crate::dcu_pi05::Confi
         head_dim: g.head_dim,
     };
     crate::dcu_pi05::Config {
+        action_dim: frontend.action_dim,
+        action_horizon: frontend.action_horizon,
+        max_token_len: frontend.max_token_len,
+        num_flow_steps: frontend.num_flow_steps,
+        flow_start_time: frontend.flow_start_time,
+        num_views: frontend.num_views,
+        image_size: frontend.image_size,
+        patch_size: frontend.patch_size,
+        vision_width: frontend.vision_width,
+        vision_depth: frontend.vision_depth,
+        vision_mlp_dim: frontend.vision_mlp_dim,
+        vision_heads: frontend.vision_heads,
+        vision_head_dim: frontend.vision_head_dim,
+        vocab_size: frontend.vocab_size,
+        rms_norm_eps: frontend.rms_norm_eps,
+        layer_norm_eps: frontend.layer_norm_eps,
+        rope_theta: frontend.rope_theta,
+        time_min_period: frontend.time_min_period,
+        time_max_period: frontend.time_max_period,
+        language: gemma(&frontend.language),
+        action_expert: gemma(&frontend.action_expert),
+    }
+}
+
+#[cfg(feature = "maca")]
+fn maca_pi05_config(frontend: &crate::pi05::Pi05Config) -> crate::maca_pi05::Config {
+    let gemma = |g: &crate::pi05::GemmaVariantConfig| crate::maca_pi05::config::GemmaConfig {
+        width: g.width,
+        depth: g.depth,
+        mlp_dim: g.mlp_dim,
+        num_heads: g.num_heads,
+        num_kv_heads: g.num_kv_heads,
+        head_dim: g.head_dim,
+    };
+    crate::maca_pi05::Config {
         action_dim: frontend.action_dim,
         action_horizon: frontend.action_horizon,
         max_token_len: frontend.max_token_len,
@@ -1405,7 +1455,7 @@ mod tests {
     }
 
     #[test]
-    fn dcu_pi05_routing_is_distinct_from_hip() {
+    fn pi05_backend_names_do_not_cross_devices() {
         let dir = temporary_directory("dcu-pi05");
         let config = dir.join("config.json");
         std::fs::write(&config, r#"{"type":"pi05"}"#).unwrap();
@@ -1417,6 +1467,9 @@ mod tests {
             (Device::Dcu(0), "pi05-cuda"),
             (Device::Dcu(0), "gr00t"),
             (Device::Hip(0), "pi05-dcu"),
+            (Device::Maca(0), "pi05-dcu"),
+            (Device::Maca(0), "pi05-hip"),
+            (Device::Maca(0), "gr00t"),
         ] {
             let options = LoadOptions {
                 model_name: Some(name.into()),
