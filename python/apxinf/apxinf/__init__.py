@@ -71,6 +71,7 @@ from .policies import (
     Pi0FastPolicy,
     Policy,
     Qwen3AsrPolicy,
+    Qwen3TtsBasePolicy,
     WallossPolicy,
 )
 from .processors import (
@@ -95,6 +96,7 @@ __all__ = [
     "Pi0FastPolicy",
     "Gr00tPolicy",
     "Qwen3AsrPolicy",
+    "Qwen3TtsBasePolicy",
     "WallossPolicy",
     "AutoPolicy",
     "Cosmos3EdgePolicy",

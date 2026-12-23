@@ -23,7 +23,11 @@ pub use buffer::{CudaBuffer, CudaDeviceAddress, HostMappedBuffer, PinnedRegion};
 pub use context::CudaContext;
 pub use cublas::{CublasHandle, CublasTranspose};
 pub use device_caps::{CudaArchFamily, CudaDeviceCaps};
-pub use graph::{capture, CapturedGraph};
+pub use graph::{
+    capture, capture_clamped_switches_with_workspace, capture_switch,
+    capture_switch_with_workspace, capture_while, capture_while_with_clamped_switches,
+    CapturedGraph,
+};
 pub use kv_cache::CudaKvCache;
 pub use ops::norm::norm;
 pub use ops::{
@@ -31,6 +35,7 @@ pub use ops::{
     fused_add_channel_l2_norm_silu, fused_add_norm, gather, kv_cache_attention, multimodal_rope,
     pointwise, quantization, reserve_prefix, residual_add, rope, segmented_attention,
     split_grouped_qkv, split_qkv_axial_rope, split_qkv_cache, split_qkv_mrope_cache,
+    split_qkv_rope_append,
     vision_position, Affine, ArgmaxArgs, AttentionArgs, AttentionInput, AttentionMask,
     AttentionPolicy, AxialRopeArgs, AxialRopeNumerics, BiasOrder, ChannelL2NormArgs,
     DecodeRopeArgs, DecodeRotationArgs, DecodeRotationPosition, EmbeddingScale, ExecutionSession,

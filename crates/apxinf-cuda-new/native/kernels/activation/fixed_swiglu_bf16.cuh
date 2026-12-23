@@ -23,6 +23,16 @@ __global__ void gelu_exact_bf16_kernel(
   }
 }
 
+__global__ void elu_bf16_kernel(
+    const __nv_bfloat16* input, __nv_bfloat16* output, int64_t count) {
+  int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+  for (; index < count; index += stride) {
+    const float x = __bfloat162float(input[index]);
+    output[index] = __float2bfloat16(x < 0.0f ? expm1f(x) : x);
+  }
+}
+
 template <bool RoundSilu = false>
 __global__ void swiglu_bf16_kernel(
     const __nv_bfloat16* gate_up, __nv_bfloat16* output,

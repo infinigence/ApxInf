@@ -10,7 +10,7 @@ use apxinf_core::{DType, Device, Error, Result, Tensor};
 
 use crate::ffi::abi::status;
 use crate::ffi::abi::whisper_frontend as abi;
-use crate::{transfers, CudaContext as Context};
+use crate::{CudaContext as Context, transfers};
 
 fn geometry_overflow() -> Error {
     Error::Other("log-mel frontend geometry exceeds the supported range".into())
@@ -75,7 +75,11 @@ pub fn frames(
             "frames output has {out_count} elements, expected {expected}"
         )));
     }
-    for (tensor, label) in [(waveform, "waveform"), (hann, "hann"), (frames_out, "frames")] {
+    for (tensor, label) in [
+        (waveform, "waveform"),
+        (hann, "hann"),
+        (frames_out, "frames"),
+    ] {
         if tensor.dtype() != DType::F32 {
             return Err(Error::Other(format!(
                 "frames {label} must be F32, got {:?}",
@@ -110,6 +114,21 @@ pub fn frames(
 
 /// `power[i] = re[i]^2 + im[i]^2` over `count` F32 elements.
 pub fn power(ctx: &Context, re: &Tensor, im: &Tensor, power: &mut Tensor) -> Result<()> {
+    spectrum(ctx, re, im, power, false)
+}
+
+/// `out[i] = sqrt(re[i]^2 + im[i]^2 + 1e-9)` over F32 elements.
+pub fn magnitude(ctx: &Context, re: &Tensor, im: &Tensor, out: &mut Tensor) -> Result<()> {
+    spectrum(ctx, re, im, out, true)
+}
+
+fn spectrum(
+    ctx: &Context,
+    re: &Tensor,
+    im: &Tensor,
+    power: &mut Tensor,
+    magnitude: bool,
+) -> Result<()> {
     let count = elements(re)?;
     let im_count = elements(im)?;
     let out_count = elements(power)?;
@@ -133,9 +152,99 @@ pub fn power(ctx: &Context, re: &Tensor, im: &Tensor, power: &mut Tensor) -> Res
         stream: ctx.stream().handle(),
     };
     unsafe {
-        status::check(abi::apxinf_whisper_power_launch(
+        let count = abi_size(count)?;
+        status::check(if magnitude {
+            abi::apxinf_magnitude_spectrum_launch(ctx.runtime(), count, &bindings)
+        } else {
+            abi::apxinf_whisper_power_launch(ctx.runtime(), count, &bindings)
+        })
+    }
+}
+
+/// Write `ln(max(input, floor))` to an equally shaped F32 tensor.
+pub fn log_clamp(ctx: &Context, input: &Tensor, out: &mut Tensor, floor: f32) -> Result<()> {
+    if input.shape() != out.shape()
+        || input.dtype() != DType::F32
+        || out.dtype() != DType::F32
+        || !floor.is_finite()
+        || floor <= 0.0
+    {
+        return Err(Error::Other("invalid log-clamp tensor or floor".into()));
+    }
+    let count = elements(input)?;
+    let bindings = abi::PowerBindings {
+        re: tensor_ptr(input, ctx, count, "log-clamp input")?,
+        im: std::ptr::null(),
+        power: tensor_ptr(out, ctx, count, "log-clamp output")?,
+        stream: ctx.stream().handle(),
+    };
+    unsafe {
+        status::check(abi::apxinf_log_clamp_f32_launch(
             ctx.runtime(),
             abi_size(count)?,
+            floor,
+            &bindings,
+        ))
+    }
+}
+
+/// Compute tanh elementwise on a BF16 tensor.
+pub fn tanh(ctx: &Context, input: &Tensor, out: &Tensor) -> Result<()> {
+    if input.shape() != out.shape() || input.dtype() != DType::BF16 || out.dtype() != DType::BF16 {
+        return Err(Error::Other("invalid BF16 tanh tensors".into()));
+    }
+    let count = elements(input)?;
+    let bindings = abi::PowerBindings {
+        re: tensor_ptr(input, ctx, count, "tanh input")?,
+        im: std::ptr::null(),
+        power: tensor_ptr(out, ctx, count, "tanh output")?,
+        stream: ctx.stream().handle(),
+    };
+    unsafe {
+        status::check(abi::apxinf_tanh_bf16_launch(
+            ctx.runtime(),
+            abi_size(count)?,
+            &bindings,
+        ))
+    }
+}
+
+/// Reduce a BF16 [time, channels] matrix to concatenated means and standard
+/// deviations. With logits, use a separate softmax over time for each channel.
+pub fn temporal_statistics(
+    ctx: &Context,
+    input: &Tensor,
+    logits: Option<&Tensor>,
+    out: &Tensor,
+) -> Result<()> {
+    let &[rows, cols] = input.shape().dims() else {
+        return Err(Error::Other("temporal statistics require a matrix".into()));
+    };
+    let width = cols.checked_mul(2).ok_or_else(geometry_overflow)?;
+    if rows == 0
+        || cols == 0
+        || input.dtype() != DType::BF16
+        || out.dtype() != DType::BF16
+        || out.shape().dims() != [1, width]
+        || logits.is_some_and(|l| l.shape() != input.shape() || l.dtype() != DType::BF16)
+    {
+        return Err(Error::Other("invalid temporal-statistics tensors".into()));
+    }
+    let count = elements(input)?;
+    let bindings = abi::PowerBindings {
+        re: tensor_ptr(input, ctx, count, "statistics input")?,
+        im: logits
+            .map(|l| tensor_ptr(l, ctx, count, "statistics logits"))
+            .transpose()?
+            .unwrap_or(std::ptr::null_mut()),
+        power: tensor_ptr(out, ctx, width, "statistics output")?,
+        stream: ctx.stream().handle(),
+    };
+    unsafe {
+        status::check(abi::apxinf_temporal_statistics_bf16_launch(
+            ctx.runtime(),
+            abi_size(rows)?,
+            abi_size(cols)?,
             &bindings,
         ))
     }

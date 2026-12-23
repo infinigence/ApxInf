@@ -196,6 +196,11 @@ std::unique_ptr<CandidateTrial> prepare_trial(
 
 using ImplementationRegistry = apxinf::framework::Registry<Implementation>;
 const ImplementationRegistry& registry(uint32_t semantic);
+bool supports_pairwise_bf16_bias(const Spec&);
+size_t pairwise_bf16_resource_requirements(const Spec&);
+void prepare_pairwise_bf16(Execution&);
+void destroy_pairwise_bf16(Execution&) noexcept;
+cudaError_t launch_pairwise_bf16(Execution&);
 void prepare_weight_only(Execution& execution);
 cudaError_t launch_weight_only(Execution& execution);
 void destroy_weight_only(Execution& execution) noexcept;
@@ -222,6 +227,12 @@ void prepare_cutlass_fp8_gemm(Execution& execution);
 void prepare_cutlass_w8a8(Execution& execution);
 void prepare_cutlass_geglu(Execution& execution);
 void prepare_cutlass_geglu_sm89(Execution& execution);
+// M tile shared by the BF16 SwiGLU dual-GEMM contracts
+// (gemm_bf16_geglu_interleaved_sm100.cu :: SwigluContract::kTileM and
+// ::SwigluMiniCpm5Contract::kTileM). A problem whose M is a multiple of it is
+// written in place by the epilogue, so it needs neither a padded staging
+// buffer nor the device-to-device copy that follows one.
+inline constexpr int64_t kCutlassBf16SwiGluTileM = 256;
 void prepare_cutlass_bf16_swiglu(Execution& execution);
 size_t cutlass_fp8_resource_requirements(const Spec& spec);
 size_t cutlass_w8a8_resource_requirements(const Spec& spec);

@@ -27,6 +27,7 @@ macro_rules! device_work_abi {
 pub(crate) mod activation;
 pub(crate) mod attention;
 pub(crate) mod cache;
+pub(crate) mod code2wav;
 pub(crate) mod conv;
 pub(crate) mod conv1d;
 pub(crate) mod conv2d;
@@ -46,6 +47,7 @@ pub(crate) mod rope;
 pub(crate) mod runtime;
 pub(crate) mod sampling;
 pub(crate) mod status;
+pub(crate) mod tensor_metadata;
 pub(crate) mod types;
 pub(crate) mod volume;
 
