@@ -7,6 +7,7 @@
 // power (re^2 + im^2) and the log-mel transform (clamp 1e-10, log10, floor
 // global_max - 8, (x+4)/4, cast f16) with the global max reduced on device.
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -17,6 +18,7 @@ namespace apxinf::whisper_frontend::kernels {
 
 constexpr int kThreads = 256;
 
+template <bool Magnitude = false>
 __global__ void power_kernel(const float* re, const float* im, float* out,
                              int64_t count) {
   // Grid-stride: the launch grid is capped at 4096 blocks, so a flat
@@ -27,7 +29,8 @@ __global__ void power_kernel(const float* re, const float* im, float* out,
   while (index < count) {
     const float r = re[index];
     const float i = im[index];
-    out[index] = r * r + i * i;
+    const float power = r * r + i * i;
+    out[index] = Magnitude ? sqrtf(power + 1e-9f) : power;
     index += stride;
   }
 }
@@ -82,6 +85,63 @@ __global__ void log_mel_kernel(const float* spec, float* global_max_out,
     out_f16[index] = __float2half(value);
     index += gridDim.x * static_cast<int64_t>(blockDim.x);
   }
+}
+
+__global__ void log_clamp_kernel(const float* input, float* out, int64_t count,
+                                 float floor_value) {
+  const int64_t stride = gridDim.x * static_cast<int64_t>(blockDim.x);
+  for (int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x;
+       i < count; i += stride) {
+    const float value = input[i];
+    out[i] = logf(value < floor_value ? floor_value : value);
+  }
+}
+
+__global__ void tanh_bf16_kernel(const __nv_bfloat16* input, __nv_bfloat16* out,
+                                 int64_t count) {
+  const int64_t stride = gridDim.x * static_cast<int64_t>(blockDim.x);
+  for (int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x;
+       i < count; i += stride) {
+    out[i] = __float2bfloat16(tanhf(__bfloat162float(input[i])));
+  }
+}
+
+__global__ void temporal_statistics_bf16_kernel(
+    const __nv_bfloat16* input, const __nv_bfloat16* logits,
+    __nv_bfloat16* out, int64_t rows, int64_t cols) {
+  const int64_t col = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x;
+  if (col >= cols) return;
+  float maximum = -INFINITY;
+  float denominator = static_cast<float>(rows);
+  if (logits) {
+    for (int64_t t = 0; t < rows; ++t) {
+      maximum = fmaxf(maximum, __bfloat162float(logits[t * cols + col]));
+    }
+    denominator = 0.0f;
+    for (int64_t t = 0; t < rows; ++t) {
+      denominator += expf(__bfloat162float(logits[t * cols + col]) - maximum);
+    }
+  }
+  const auto round = [](float x) { return __bfloat162float(__float2bfloat16(x)); };
+  const float uniform = round(1.0f / round(static_cast<float>(rows)));
+  float mean = 0.0f;
+  for (int64_t t = 0; t < rows; ++t) {
+    const int64_t index = t * cols + col;
+    const float w = logits ? round(expf(__bfloat162float(logits[index]) - maximum) / denominator)
+                           : uniform;
+    mean += round(w * __bfloat162float(input[index]));
+  }
+  mean = round(mean);
+  float variance = 0.0f;
+  for (int64_t t = 0; t < rows; ++t) {
+    const int64_t index = t * cols + col;
+    const float w = logits ? round(expf(__bfloat162float(logits[index]) - maximum) / denominator)
+                           : uniform;
+    const float delta = round(__bfloat162float(input[index]) - mean);
+    variance += round(w * round(delta * delta));
+  }
+  out[col] = __float2bfloat16(mean);
+  out[cols + col] = __float2bfloat16(sqrtf(fmaxf(round(variance), round(1e-12f))));
 }
 
 __device__ int64_t reflect_index(int64_t index, int64_t length) {

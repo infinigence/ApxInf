@@ -35,6 +35,8 @@ pub enum Device {
     Hip(usize),
     /// Hygon DCU, addressed through DTK independently of AMD HIP.
     Dcu(usize),
+    /// A MetaX GPU addressed through MXMACA.
+    Maca(usize),
     Metal(usize),
 }
 
@@ -42,7 +44,7 @@ impl Device {
     pub fn is_gpu(&self) -> bool {
         matches!(
             self,
-            Device::Cuda(_) | Device::Hip(_) | Device::Dcu(_) | Device::Metal(_)
+            Device::Cuda(_) | Device::Hip(_) | Device::Dcu(_) | Device::Maca(_) | Device::Metal(_)
         )
     }
 }
@@ -54,6 +56,7 @@ impl std::fmt::Display for Device {
             Device::Cuda(id) => write!(f, "cuda:{id}"),
             Device::Hip(id) => write!(f, "hip:{id}"),
             Device::Dcu(id) => write!(f, "dcu:{id}"),
+            Device::Maca(id) => write!(f, "maca:{id}"),
             Device::Metal(id) => write!(f, "metal:{id}"),
         }
     }

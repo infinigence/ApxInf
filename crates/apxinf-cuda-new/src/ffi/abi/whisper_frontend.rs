@@ -44,6 +44,32 @@ unsafe extern "C" {
         bindings: *const PowerBindings,
     ) -> i32;
 
+    pub(crate) fn apxinf_magnitude_spectrum_launch(
+        runtime: Runtime,
+        count: i64,
+        bindings: *const PowerBindings,
+    ) -> i32;
+
+    pub(crate) fn apxinf_log_clamp_f32_launch(
+        runtime: Runtime,
+        count: i64,
+        floor_value: f32,
+        bindings: *const PowerBindings,
+    ) -> i32;
+
+    pub(crate) fn apxinf_tanh_bf16_launch(
+        runtime: Runtime,
+        count: i64,
+        bindings: *const PowerBindings,
+    ) -> i32;
+
+    pub(crate) fn apxinf_temporal_statistics_bf16_launch(
+        runtime: Runtime,
+        rows: i64,
+        cols: i64,
+        bindings: *const PowerBindings,
+    ) -> i32;
+
     pub(crate) fn apxinf_whisper_log_mel_launch(
         runtime: Runtime,
         rows: i64,
