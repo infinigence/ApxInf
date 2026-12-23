@@ -37,7 +37,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 default = []
 openblas = ["apxinf-cpu/openblas"]
 # Full NVIDIA CUDA inference on the apxinf-cuda-new runtime.
-cuda = ["dep:apxinf-cuda-new", "dep:apxinf-tokenizer"]
+cuda = ["dep:apxinf-cuda-new", "dep:apxinf-tokenizer", "dep:sha2"]
 mlx = ["dep:apxinf-mlx", "apxinf-mlx/native", "dep:sha2", "dep:apxinf-tokenizer"]
 # Core ML (Apple Neural Engine) stages in Metal families; implies `mlx`.
 coreml = ["mlx", "dep:apxinf-coreml", "apxinf-coreml/native"]
@@ -138,3 +138,7 @@ required-features = ["cuda"]
 [[example]]
 name = "clef_decision_index"
 required-features = ["mlx"]
+
+[[example]]
+name = "qwen35_vision_bench"
+required-features = ["cuda"]

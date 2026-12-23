@@ -32,6 +32,8 @@ extern "C" cudaError_t apxinf_rope_half_split_f16(
     uint32_t seq_len, float rope_theta, uint32_t pos_offset,
     cudaStream_t stream);
 
+cudaError_t apxinf_axial_staged_fp32(const void*,const void*,const void*,void*,void*,void*,int,int,int,float,const float*,cudaStream_t);
+
 namespace {
 
 #include "../../kernels/primitives/cache.cuh"
@@ -84,8 +86,9 @@ bool valid_contract_fields(const apxinf_rope_spec_t& spec) {
       return spec.layout == APXINF_ROPE_LAYOUT_PACKED_QKV &&
              spec.cache_write == APXINF_ROPE_CACHE_WRITE_TOKEN_MAJOR &&
              spec.rotation_source == APXINF_ROPE_ROTATION_AXIAL_IDS &&
-             spec.rotary_convention ==
-                 APXINF_ROPE_CONVENTION_HALF_SPLIT_AXIAL;
+             (spec.rotary_convention == APXINF_ROPE_CONVENTION_HALF_SPLIT_AXIAL ||
+              spec.rotary_convention == APXINF_ROPE_CONVENTION_HALF_SPLIT_AXIAL_STAGED_FP32 ||
+              spec.rotary_convention == APXINF_ROPE_CONVENTION_HALF_SPLIT_AXIAL_FREQUENCIES);
     case APXINF_ROPE_SEMANTIC_PARTIAL_MROPE:
       return spec.layout == APXINF_ROPE_LAYOUT_IN_PLACE &&
              spec.cache_write == APXINF_ROPE_CACHE_WRITE_NONE &&
@@ -264,9 +267,13 @@ void validate_bindings(const apxinf_rope_spec_t& spec,
   const bool partial_mrope =
       spec.semantic == APXINF_ROPE_SEMANTIC_PARTIAL_MROPE;
   const bool single_tensor = spec.semantic == APXINF_ROPE_SEMANTIC_APPLY;
+  const bool packed_v =
+      spec.semantic == APXINF_ROPE_SEMANTIC_SPLIT_QKV_AXIAL &&
+      spec.rotary_convention == APXINF_ROPE_CONVENTION_HALF_SPLIT_AXIAL_FREQUENCIES &&
+      !spec.has_bias;
   if ((!partial_mrope && !single_tensor &&
        (bindings.qkv == nullptr || bindings.q == nullptr ||
-        bindings.k == nullptr || bindings.v == nullptr)) ||
+        bindings.k == nullptr || (!packed_v && bindings.v == nullptr))) ||
       (partial_mrope && bindings.q == nullptr) ||
       (single_tensor && (bindings.qkv == nullptr || bindings.q == nullptr))) {
     throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "missing RoPE binding");
@@ -302,7 +309,8 @@ void validate_bindings(const apxinf_rope_spec_t& spec,
       spec.rotation_source == APXINF_ROPE_ROTATION_MULTIMODAL_IDS ||
       spec.rotation_source == APXINF_ROPE_ROTATION_MULTIMODAL_F32_IDS;
   if ((uses_position_binding != (bindings.position != nullptr)) ||
-      (precomputed != (bindings.rotation_table != nullptr))) {
+      ((precomputed || spec.rotary_convention == APXINF_ROPE_CONVENTION_HALF_SPLIT_AXIAL_FREQUENCIES) !=
+       (bindings.rotation_table != nullptr))) {
     throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
                   "RoPE rotation bindings disagree with Spec");
   }
@@ -417,10 +425,16 @@ cudaError_t launch_split(const apxinf_rope_spec_t& spec,
       break;
     case APXINF_ROPE_SEMANTIC_SPLIT_QKV_AXIAL:
       if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+        if (spec.rotary_convention == APXINF_ROPE_CONVENTION_HALF_SPLIT_AXIAL_STAGED_FP32 ||
+            spec.rotary_convention == APXINF_ROPE_CONVENTION_HALF_SPLIT_AXIAL_FREQUENCIES) {
+          return apxinf_axial_staged_fp32(qkv,bias,bindings.position,q,kv_k,kv_v,tokens,q_heads,
+              head_dim,bindings.theta,static_cast<const float*>(bindings.rotation_table),stream);
+        } else {
         kernels::split_qkv_axial_rope<<<
             tokens, 256, static_cast<size_t>(head_dim) * sizeof(float), stream>>>(
             qkv, bias, bindings.position, q, kv_k, kv_v, tokens, q_heads,
             head_dim, bindings.theta);
+        }
       } else {
         return cudaErrorInvalidValue;
       }
