@@ -275,7 +275,7 @@ void validate_spec(const apxinf_rope_spec_t& spec) {
         static_cast<uint64_t>(spec.section_h) + spec.section_w ==
             spec.head_dim / 2;
     if (spec.has_bias != 0 || spec.q_heads != spec.kv_heads ||
-        spec.cache_capacity != 0 ||
+        spec.q_heads > 65535 || spec.cache_capacity != 0 ||
         (!one_dimensional && !multimodal && !axial && !precomputed)) {
       throw Failure(APXINF_STATUS_UNSUPPORTED,
                     "unsupported standalone RoPE Spec");
@@ -533,8 +533,10 @@ cudaError_t launch_decode(const apxinf_rope_spec_t& spec,
 cudaError_t launch_apply(const apxinf_rope_spec_t& spec,
                          const apxinf_rope_bindings_t& bindings) {
   const dim3 block(kDecodeThreads, 1, 1);
-  const dim3 grid((spec.head_dim / 2 + kDecodeThreads - 1) / kDecodeThreads,
-                  spec.q_heads, static_cast<uint32_t>(spec.tokens));
+  // Place `tokens` on grid.x (limit 2^31 - 1) instead of grid.z (limit 65,535)
+  // so long-context inputs (>65,535 tokens) do not fail CUDA launch validation.
+  const dim3 grid(static_cast<uint32_t>(spec.tokens), spec.q_heads,
+                  (spec.head_dim / 2 + kDecodeThreads - 1) / kDecodeThreads);
   auto stream = static_cast<cudaStream_t>(bindings.stream);
   if (spec.rotation_source == APXINF_ROPE_ROTATION_PRECOMPUTED_TABLE) {
     const int64_t pairs = spec.tokens * spec.q_heads * (spec.head_dim / 2);
