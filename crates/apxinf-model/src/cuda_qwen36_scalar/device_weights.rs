@@ -18,7 +18,7 @@ use super::execution::{Qwen35ExecutionOptions, Qwen35MoeActivation};
 
 use super::runtime_weights::{
     AttentionWeights, DenseLinearWeights, GdnWeights, MixerWeights, Nvfp4LinearWeights,
-    Qwen35LayerWeights, Qwen35RuntimeWeights, RoutedMoeWeights, StaticFp8LinearWeights,
+    Qwen35LayerWeights, RoutedMoeWeights, StaticFp8LinearWeights,
 };
 
 const NVFP4_BLOCK_SIZE: usize = 16;
@@ -182,57 +182,54 @@ pub struct Qwen35DeviceWeights {
     pub lm_head: DeviceNvfp4Linear,
 }
 
-/// Validate, transform, and upload the complete target text weight tree.
-///
-/// This operation intentionally consumes the host tree so individual source
-/// tensors can be released after their device representation is materialized.
-/// It does not catch CUDA OOM: the caller receives the original allocation
-/// error, which is important on DRIVE guests with a restricted GPU carveout.
-pub fn upload_qwen35_device_weights(
-    ctx: &CudaContext,
-    config: &Qwen35MoeConfig,
-    host: Qwen35RuntimeWeights<Tensor>,
-) -> Result<Qwen35DeviceWeights> {
-    upload_qwen35_device_weights_with_options(ctx, config, host, Qwen35ExecutionOptions::default())
-}
+use super::loader::{load_qwen35_layer, load_qwen35_mtp, ManifestAccess, Qwen35SafetensorsLoader};
+use std::path::Path;
 
-pub fn upload_qwen35_device_weights_with_options(
+pub fn load_qwen35_device_weights_from_path_with_options(
     ctx: &CudaContext,
     config: &Qwen35MoeConfig,
-    host: Qwen35RuntimeWeights<Tensor>,
+    path: &Path,
     execution: Qwen35ExecutionOptions,
 ) -> Result<Qwen35DeviceWeights> {
-    host.validate_against(config)?;
     let architecture = Qwen35MoeArchitecture::from_config(config)?;
+    let mut loader = Qwen35SafetensorsLoader::open(config, path)?;
 
-    let Qwen35RuntimeWeights {
-        embedding,
-        layers,
-        final_norm,
-        lm_head,
-        mtp: _,
-    } = host;
-    if layers.len() != architecture.layers.len() {
-        return Err(invalid("Qwen3.5 device upload layer count mismatch"));
-    }
+    let embedding = upload_unchanged(
+        ctx,
+        loader.take("model.language_model.embed_tokens.weight")?,
+    )?;
+    let final_norm = upload_unchanged(ctx, loader.take("model.language_model.norm.weight")?)?;
+    let lm_head = upload_nvfp4(
+        ctx,
+        super::loader::load_nvfp4_linear_for_device(
+            &mut loader,
+            "lm_head",
+            architecture.hidden_size,
+            architecture.vocab_size,
+        )?,
+        "lm_head",
+    )?;
 
-    let embedding = upload_unchanged(ctx, embedding)?;
-    let final_norm = upload_unchanged(ctx, final_norm)?;
-    let lm_head = upload_nvfp4(ctx, lm_head, "lm_head")?;
-
-    let mut device_layers = Vec::with_capacity(layers.len());
-    for (weights, layer) in layers.into_iter().zip(&architecture.layers) {
-        device_layers.push(upload_layer(
+    let mut layers = Vec::with_capacity(architecture.layers.len());
+    for layer in &architecture.layers {
+        let host_layer = load_qwen35_layer(&mut loader, layer, architecture.hidden_size)?;
+        layers.push(upload_layer(
             ctx,
-            weights,
+            host_layer,
             layer.mixer,
             execution.moe_activation,
         )?);
     }
-
+    // Consume the auxiliary manifest without retaining draft weights on device.
+    drop(load_qwen35_mtp(
+        &mut loader,
+        &architecture,
+        architecture.hidden_size,
+    )?);
+    loader.finish()?;
     Ok(Qwen35DeviceWeights {
         embedding,
-        layers: device_layers,
+        layers,
         final_norm,
         lm_head,
     })

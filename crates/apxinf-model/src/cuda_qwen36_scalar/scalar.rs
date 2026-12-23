@@ -2,9 +2,8 @@ use super::{
     attention_backend::Qwen35Fp8AttentionBackend,
     config::Qwen35MoeConfig,
     decoder::Qwen35Decoder,
-    device_weights::{upload_qwen35_device_weights_with_options, Qwen35DeviceWeights},
+    device_weights::{load_qwen35_device_weights_from_path_with_options, Qwen35DeviceWeights},
     execution::{Qwen35ExecutionOptions, Qwen35KvCacheDType},
-    loader::load_qwen35_runtime_weights,
     session::Qwen35Session,
 };
 use crate::{LlmInput, LlmTrait, LoadOptions, LoadedModel};
@@ -70,10 +69,8 @@ impl Scalar {
         let ctx =
             CudaContext::new_with_recipe_options(ordinal, recipe.online_tune, recipe.cache_dir)
                 .map_err(Error::Cuda)?;
-        let (tensors, _) =
-            apxinf_loader::safetensors::load_native_path(path).map_err(Error::Other)?;
-        let host = load_qwen35_runtime_weights(&config, tensors)?;
-        let weights = upload_qwen35_device_weights_with_options(&ctx, &config, host, execution)?;
+        let weights =
+            load_qwen35_device_weights_from_path_with_options(&ctx, &config, path, execution)?;
         let dynamic = execution.uses_thor_dynamic_fp8_decode(ordinal, capacity);
         let decoder = Qwen35Decoder::with_execution(&config, dynamic)?.with_bf16_decode_graphs(
             execution.uses_thor_bf16_decode_graphs(ordinal, ctx.caps().sm, capacity),

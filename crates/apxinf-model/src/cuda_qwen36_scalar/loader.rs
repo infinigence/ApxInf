@@ -61,6 +61,129 @@ struct ManifestLoader {
     remaining_specs: HashMap<String, WeightSpec>,
 }
 
+#[cfg(feature = "cuda")]
+mod streaming {
+    use super::*;
+    use apxinf_loader::safetensors::NativeSafetensorsReader;
+    use std::{collections::HashSet, path::Path};
+
+    pub(crate) struct Qwen35SafetensorsLoader {
+        reader: NativeSafetensorsReader,
+        remaining_specs: HashMap<String, WeightSpec>,
+        expected_payload_bytes: usize,
+    }
+
+    impl Qwen35SafetensorsLoader {
+        /// Parse and validate the complete text/MTP manifest without copying any
+        /// payload bytes. Vision entries are accepted by name but never loaded.
+        pub(crate) fn open(config: &Qwen35MoeConfig, path: &Path) -> Result<Self> {
+            let reader = NativeSafetensorsReader::open_path(path)
+                .map_err(|error| invalid(format!("open {}: {error}", path.display())))?;
+            let specs = expected_text_and_mtp_weights(config)?;
+            let expected_names = specs
+                .iter()
+                .map(|spec| spec.name.as_str())
+                .collect::<HashSet<_>>();
+            let mut unexpected = reader
+                .tensor_names()
+                .filter(|name| !expected_names.contains(name) && !is_visual_weight(name))
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            unexpected.sort();
+            if !unexpected.is_empty() {
+                unexpected.truncate(8);
+                return Err(invalid(format!(
+                    "unexpected Qwen3.5 checkpoint tensors before streaming load: {}",
+                    unexpected.join(", ")
+                )));
+            }
+            let mut expected_payload_bytes = 0usize;
+            for spec in &specs {
+                let metadata = reader
+                    .tensor_metadata(&spec.name)
+                    .ok_or_else(|| invalid(format!("missing Qwen3.5 tensor `{}`", spec.name)))?;
+                let expected_dtype = checkpoint_dtype(spec.dtype);
+                if metadata.dtype != expected_dtype {
+                    return Err(invalid(format!(
+                        "Qwen3.5 tensor `{}` dtype mismatch: expected {}, got {}",
+                        spec.name, expected_dtype, metadata.dtype
+                    )));
+                }
+                if metadata.shape != spec.shape.as_slice() {
+                    return Err(invalid(format!(
+                        "Qwen3.5 tensor `{}` shape mismatch: expected {:?}, got {:?}",
+                        spec.name, spec.shape, metadata.shape
+                    )));
+                }
+                expected_payload_bytes = expected_payload_bytes
+                    .checked_add(metadata.byte_len)
+                    .ok_or_else(|| invalid("Qwen3.5 manifest payload byte count overflow"))?;
+            }
+            let capacity = specs.len();
+            let remaining_specs = specs
+                .into_iter()
+                .map(|spec| (spec.name.clone(), spec))
+                .collect::<HashMap<_, _>>();
+            if remaining_specs.len() != capacity {
+                return Err(invalid("Qwen3.5 weight manifest contains duplicate names"));
+            }
+            Ok(Self {
+                reader,
+                remaining_specs,
+                expected_payload_bytes,
+            })
+        }
+
+        pub(crate) fn finish(self) -> Result<usize> {
+            if !self.remaining_specs.is_empty() {
+                let mut names = self.remaining_specs.into_keys().collect::<Vec<_>>();
+                names.sort();
+                names.truncate(8);
+                return Err(invalid(format!(
+                    "Qwen3.5 streaming loader did not consume manifest tensors: {}",
+                    names.join(", ")
+                )));
+            }
+            let copied = self.reader.payload_bytes_copied();
+            if copied != self.expected_payload_bytes {
+                return Err(invalid(format!(
+                    "Qwen3.5 streaming loader copied {copied} payload bytes, expected {}",
+                    self.expected_payload_bytes
+                )));
+            }
+            Ok(copied)
+        }
+    }
+
+    impl ManifestAccess for Qwen35SafetensorsLoader {
+        fn take(&mut self, name: &str) -> Result<Tensor> {
+            let spec = self.remaining_specs.remove(name).ok_or_else(|| {
+            invalid(format!(
+                "Qwen3.5 streaming loader requested tensor `{name}` outside or twice from the manifest"
+            ))
+        })?;
+            let tensor = self
+                .reader
+                .load_tensor(name)
+                .map_err(|error| invalid(format!("load Qwen3.5 tensor `{name}`: {error}")))?;
+            validate_tensor(&tensor, &spec)?;
+            Ok(tensor)
+        }
+
+        fn scalar(&mut self, name: &str) -> Result<f32> {
+            let tensor = self.take(name)?;
+            tensor
+                .as_f32()?
+                .first()
+                .copied()
+                .ok_or_else(|| invalid(format!("Qwen3.5 scalar `{name}` is empty")))
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+pub(super) use streaming::Qwen35SafetensorsLoader;
+
 pub(super) trait ManifestAccess {
     fn take(&mut self, name: &str) -> Result<Tensor>;
     fn scalar(&mut self, name: &str) -> Result<f32>;
