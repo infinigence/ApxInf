@@ -88,9 +88,7 @@ unsafe extern "C" {
     #[cfg(test)]
     pub(crate) fn apxinf_gemm_summary(execution: Execution) -> *const c_char;
     #[cfg(test)]
-    #[cfg(test)]
     pub(crate) fn apxinf_gemm_execution_weight_prepack_count(execution: Execution) -> u64;
-
     #[cfg(test)]
     pub(crate) fn apxinf_gemm_test_seed_recipe(
         spec: *const Spec,
@@ -104,8 +102,36 @@ unsafe extern "C" {
 }
 
 device_work_abi! {
+    pub(crate) fn apxinf_gemm_bf16_gemv(
+        weight: *const c_void,
+        activation: *const c_void,
+        output: *mut c_void,
+        n: i64,
+        k: i64,
+        alpha: f32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn apxinf_gemm_bf16_gemv2(
+        weight: *const c_void,
+        activation: *const c_void,
+        output: *mut c_void,
+        n: i64,
+        k: i64,
+        alpha: f32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn apxinf_gemm_fp8_gemv(
         weight: *const c_void,
+        activation: *const c_void,
+        output: *mut c_void,
+        n: i64,
+        k: i64,
+        alpha: f32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn apxinf_gemm_i8_gemv(
+        weight: *const c_void,
+        weight_scale: *const c_void,
         activation: *const c_void,
         output: *mut c_void,
         n: i64,
