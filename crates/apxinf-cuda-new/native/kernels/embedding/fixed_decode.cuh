@@ -11,8 +11,8 @@ __global__ void embedding_f32_kernel(
     const float* table, const uint32_t* ids, float* output,
     uint32_t embed_dim, uint32_t seq_len)
 {
-    uint32_t dim_idx = blockIdx.x * blockDim.x + threadIdx.x;
-    uint32_t seq_idx = blockIdx.y;
+    uint32_t seq_idx = blockIdx.x;
+    uint32_t dim_idx = blockIdx.y * blockDim.x + threadIdx.x;
     if (dim_idx >= embed_dim || seq_idx >= seq_len) return;
 
     uint32_t token_id = ids[seq_idx];
@@ -23,8 +23,8 @@ __global__ void embedding_bf16_kernel(
     const __nv_bfloat16* table, const uint32_t* ids, __nv_bfloat16* output,
     uint32_t embed_dim, uint32_t seq_len)
 {
-    uint32_t dim_idx = blockIdx.x * blockDim.x + threadIdx.x;
-    uint32_t seq_idx = blockIdx.y;
+    uint32_t seq_idx = blockIdx.x;
+    uint32_t dim_idx = blockIdx.y * blockDim.x + threadIdx.x;
     if (dim_idx >= embed_dim || seq_idx >= seq_len) return;
 
     uint32_t token_id = ids[seq_idx];
