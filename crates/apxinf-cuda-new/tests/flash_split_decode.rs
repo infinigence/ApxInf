@@ -4,13 +4,13 @@ use half::bf16;
 const HEADS: usize = 16;
 const MAX_SEQ: usize = 2304;
 
-fn upload(values: &[f32]) -> CudaBuffer {
+fn upload(ctx: &CudaContext, values: &[f32]) -> CudaBuffer {
     let bytes: Vec<u8> = values
         .iter()
         .flat_map(|value| bf16::from_f32(*value).to_bits().to_le_bytes())
         .collect();
-    let buffer = CudaBuffer::alloc(bytes.len(), 0).unwrap();
-    buffer.copy_from_host(&bytes).unwrap();
+    let buffer = CudaBuffer::alloc(bytes.len(), ctx.device_id()).unwrap();
+    buffer.copy_from_host_on(&bytes, ctx.stream()).unwrap();
     buffer
 }
 
@@ -91,11 +91,11 @@ fn split_kv_flash_decode_matches_fp64_reference_and_replays_across_positions() {
         let query_host = data(HEADS * head_dim);
         let key_host = data(kv_heads * MAX_SEQ * head_dim);
         let value_host = data(kv_heads * MAX_SEQ * head_dim);
-        let query = upload(&query_host);
-        let keys = upload(&key_host);
-        let values = upload(&value_host);
-        let split_out = upload(&vec![f32::NAN; HEADS * head_dim]);
-        let legacy_out = upload(&vec![f32::NAN; HEADS * head_dim]);
+        let query = upload(&ctx, &query_host);
+        let keys = upload(&ctx, &key_host);
+        let values = upload(&ctx, &value_host);
+        let split_out = upload(&ctx, &vec![f32::NAN; HEADS * head_dim]);
+        let legacy_out = upload(&ctx, &vec![f32::NAN; HEADS * head_dim]);
         let workspace = CudaBuffer::alloc_zeros(
             attention::flash_split_workspace_bytes(kv_heads, head_dim),
             0,

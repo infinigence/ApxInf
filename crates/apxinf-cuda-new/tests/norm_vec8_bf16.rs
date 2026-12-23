@@ -3,13 +3,13 @@ use apxinf_core::{DType, Shape, Tensor};
 use apxinf_cuda_new::{ops, CudaBuffer, CudaContext};
 use half::bf16;
 
-fn make_bf16(shape: Vec<usize>, values: &[f32]) -> Tensor {
+fn make_bf16(ctx: &CudaContext, shape: Vec<usize>, values: &[f32]) -> Tensor {
     let bytes: Vec<u8> = values
         .iter()
         .flat_map(|&v| bf16::from_f32(v).to_bits().to_ne_bytes())
         .collect();
-    let buf = CudaBuffer::alloc(bytes.len(), 0).unwrap();
-    buf.copy_from_host(&bytes).unwrap();
+    let buf = CudaBuffer::alloc(bytes.len(), ctx.device_id()).unwrap();
+    buf.copy_from_host_on(&bytes, ctx.stream()).unwrap();
     buf.as_tensor(Shape::new(shape), DType::BF16).unwrap()
 }
 
@@ -40,14 +40,14 @@ fn bf16_vec8_norm_and_fused_add_norm_match_cpu_reference() {
             .map(|c| 0.5 + ((c * 17 % 97) as f32) / 97.0)
             .collect();
 
-        let proj = make_bf16(vec![rows, cols], &proj_vals);
-        let res = make_bf16(vec![rows, cols], &res_vals);
-        let res_alias = make_bf16(vec![rows, cols], &res_vals);
-        let res_add = make_bf16(vec![rows, cols], &res_vals);
-        let weight = make_bf16(vec![cols], &w_vals);
+        let proj = make_bf16(&ctx, vec![rows, cols], &proj_vals);
+        let res = make_bf16(&ctx, vec![rows, cols], &res_vals);
+        let res_alias = make_bf16(&ctx, vec![rows, cols], &res_vals);
+        let res_add = make_bf16(&ctx, vec![rows, cols], &res_vals);
+        let weight = make_bf16(&ctx, vec![cols], &w_vals);
 
-        let plain_out = make_bf16(vec![rows, cols], &vec![0.0; rows * cols]);
-        let fused_out = make_bf16(vec![rows, cols], &vec![0.0; rows * cols]);
+        let plain_out = make_bf16(&ctx, vec![rows, cols], &vec![0.0; rows * cols]);
+        let fused_out = make_bf16(&ctx, vec![rows, cols], &vec![0.0; rows * cols]);
 
         ops::norm::norm(&ctx, ops::NormArgs::rms(&proj, &weight, &plain_out, eps)).unwrap();
         ops::residual_add(

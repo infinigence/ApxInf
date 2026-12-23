@@ -866,7 +866,7 @@ mod tests {
         let _guard = crate::CUDA_TEST_LOCK.lock().unwrap();
         let ctx = crate::CudaContext::new(0).unwrap();
         let source = CudaBuffer::alloc(4, ctx.device_id()).unwrap();
-        source.copy_from_host(&1i32.to_le_bytes()).unwrap();
+        source.copy_from_host_on(&1i32.to_le_bytes(), ctx.stream()).unwrap();
         let kept = source
             .to_owned_tensor(
                 Shape::new(vec![1]),
@@ -874,7 +874,7 @@ mod tests {
                 ctx.stream(),
             )
             .unwrap();
-        source.copy_from_host(&2i32.to_le_bytes()).unwrap();
+        source.copy_from_host_on(&2i32.to_le_bytes(), ctx.stream()).unwrap();
         let aliased = source
             .as_tensor(Shape::new(vec![1]), DType::I32)
             .unwrap();
