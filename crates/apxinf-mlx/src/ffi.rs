@@ -42,7 +42,13 @@ extern "C" {
         len: usize,
     ) -> i32;
     pub fn apx_mlx_array_read_ready(array: *const c_void, bytes: *mut u8, len: usize) -> i32;
+    pub fn apx_mlx_array_offset0_view(
+        stream: Handle,
+        array: *const c_void,
+        out: *mut Handle,
+    ) -> i32;
     pub fn apx_mlx_eval(stream: Handle, arrays: *const *const c_void, count: usize) -> i32;
+    pub fn apx_mlx_eval_nosync(arrays: *const *const c_void, count: usize) -> i32;
     pub fn apx_mlx_async_eval(arrays: *const *const c_void, count: usize) -> i32;
     pub fn apx_mlx_op(
         stream: Handle,
@@ -75,6 +81,7 @@ extern "C" {
         input: *const c_void,
         group: i32,
         bits: i32,
+        mode: i32,
         outputs: *mut Handle,
     ) -> i32;
     pub fn apx_mlx_safetensors_load(
@@ -89,6 +96,7 @@ extern "C" {
         array: *mut Handle,
     ) -> i32;
     pub fn apx_mlx_safetensors_free(loaded: Handle);
+    #[allow(dead_code)]
     pub fn apx_mlx_metal_new(
         name: *const c_char,
         source: *const c_char,
@@ -99,7 +107,20 @@ extern "C" {
         output_count: usize,
         out: *mut Handle,
     ) -> i32;
+    pub fn apx_mlx_metal_new_ext(
+        name: *const c_char,
+        source: *const c_char,
+        header: *const c_char,
+        inputs: *const *const c_char,
+        input_count: usize,
+        outputs: *const *const c_char,
+        output_count: usize,
+        ensure_row_contiguous: i32,
+        atomic_outputs: i32,
+        out: *mut Handle,
+    ) -> i32;
     pub fn apx_mlx_metal_free(kernel: Handle);
+    #[allow(dead_code)]
     pub fn apx_mlx_metal_call(
         stream: Handle,
         kernel: Handle,
@@ -115,6 +136,25 @@ extern "C" {
         template_kinds: *const i32,
         template_values: *const i32,
         template_count: usize,
+        outputs: *mut Handle,
+    ) -> i32;
+    pub fn apx_mlx_metal_call_init(
+        stream: Handle,
+        kernel: Handle,
+        inputs: *const *const c_void,
+        input_count: usize,
+        shapes: *const i32,
+        ranks: *const usize,
+        dtypes: *const i32,
+        output_count: usize,
+        grid: *const i32,
+        group: *const i32,
+        template_names: *const *const c_char,
+        template_kinds: *const i32,
+        template_values: *const i32,
+        template_count: usize,
+        has_init: i32,
+        init_value: f32,
         outputs: *mut Handle,
     ) -> i32;
 }

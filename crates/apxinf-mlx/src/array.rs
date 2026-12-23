@@ -91,12 +91,17 @@ pub enum MlxDType {
     I32 = 3,
     U32 = 4,
     Bool = 5,
+    /// Shared-exponent scale bytes and other byte-wide checkpoint tensors.
+    U8 = 6,
+    /// Wide index arithmetic, including n-gram hash products.
+    I64 = 7,
 }
 impl MlxDType {
     pub fn size_in_bytes(self) -> usize {
         match self {
             Self::F16 | Self::BF16 => 2,
-            Self::Bool => 1,
+            Self::Bool | Self::U8 => 1,
+            Self::I64 => 8,
             _ => 4,
         }
     }
@@ -108,9 +113,21 @@ impl MlxDType {
             3 => Ok(Self::I32),
             4 => Ok(Self::U32),
             5 => Ok(Self::Bool),
+            6 => Ok(Self::U8),
+            7 => Ok(Self::I64),
             _ => Err(error("invalid native dtype")),
         }
     }
+}
+
+/// Weight quantization layout understood by the bridge's quantized ops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuantMode {
+    Affine = 0,
+    /// 8-bit weights with one shared e8m0 exponent per group.
+    Mxfp8 = 1,
+    Mxfp4 = 2,
+    Nvfp4 = 3,
 }
 
 fn metal_caps(index: i32) -> Result<MetalDeviceCaps> {
@@ -203,6 +220,11 @@ impl Stream {
         let p = self.inputs(arrays.iter())?;
         self.record(|c| c.eval_calls = c.eval_calls.saturating_add(1));
         check(unsafe { ffi::apx_mlx_eval(self.raw(), p.as_ptr(), p.len()) })
+    }
+    pub fn eval_nosync(&self, arrays: &[Array]) -> Result<()> {
+        let p = self.inputs(arrays.iter())?;
+        self.record(|c| c.eval_calls = c.eval_calls.saturating_add(1));
+        check(unsafe { ffi::apx_mlx_eval_nosync(p.as_ptr(), p.len()) })
     }
     /// Enqueues evaluation of `arrays` and returns without waiting, so host
     /// work (such as a Neural Engine prediction) overlaps the device. A later
@@ -318,6 +340,13 @@ impl Array {
     pub fn stream(&self) -> &Stream {
         &self.0.stream
     }
+    pub fn offset0_first_slice(&self) -> Result<Self> {
+        let mut out = std::ptr::null_mut();
+        check(unsafe {
+            ffi::apx_mlx_array_offset0_view(self.stream().raw(), self.raw(), &mut out)
+        })?;
+        unsafe { Self::own(self.stream().clone(), out) }
+    }
     pub fn shape(&self) -> &[usize] {
         &self.0.shape
     }
@@ -428,6 +457,33 @@ impl Array {
         }
         let bytes = self.cast(MlxDType::U32)?.to_bytes()?;
         Ok(u32::from_ne_bytes(bytes.try_into().unwrap()))
+    }
+    pub fn to_u32_scalar_ready(&self) -> Result<u32> {
+        if self.numel() != 1 {
+            return Err(error("scalar read requires one element"));
+        }
+        if self.dtype() == MlxDType::U32 {
+            let bytes = self.to_bytes_ready()?;
+            return Ok(u32::from_ne_bytes(bytes.try_into().unwrap()));
+        }
+        self.to_u32_scalar()
+    }
+    pub fn to_i32_scalar(&self) -> Result<i32> {
+        if self.numel() != 1 {
+            return Err(error("scalar read requires one element"));
+        }
+        let bytes = self.cast(MlxDType::I32)?.to_bytes()?;
+        Ok(i32::from_ne_bytes(bytes.try_into().unwrap()))
+    }
+    pub fn to_i32_scalar_ready(&self) -> Result<i32> {
+        if self.numel() != 1 {
+            return Err(error("scalar read requires one element"));
+        }
+        if self.dtype() == MlxDType::I32 {
+            let bytes = self.to_bytes_ready()?;
+            return Ok(i32::from_ne_bytes(bytes.try_into().unwrap()));
+        }
+        self.to_i32_scalar()
     }
     pub fn cast(&self, dtype: MlxDType) -> Result<Self> {
         self.stream().op(0, &[self], &[dtype as i32], &[])
@@ -566,6 +622,91 @@ impl Array {
     }
     pub fn slice_update(&self, update: &Self, index: &Self, axes: &[i32]) -> Result<Self> {
         self.stream().op(20, &[self, update, index], axes, &[])
+    }
+    /// Running maximum along `axis`, inclusive by default.
+    pub fn cummax(&self, axis: i32, reverse: bool, inclusive: bool) -> Result<Self> {
+        self.stream()
+            .op(65, &[self], &[axis, reverse as i32, inclusive as i32], &[])
+    }
+    /// Running sum along `axis`, inclusive by default.
+    pub fn cumsum(&self, axis: i32, reverse: bool, inclusive: bool) -> Result<Self> {
+        self.stream()
+            .op(66, &[self], &[axis, reverse as i32, inclusive as i32], &[])
+    }
+    /// Elementwise bitwise exclusive-or; both operands must be integers.
+    pub fn bitwise_xor(&self, other: &Self) -> Result<Self> {
+        self.stream().op(67, &[self, other], &[], &[])
+    }
+    /// Elementwise remainder with the sign of the divisor.
+    pub fn remainder(&self, other: &Self) -> Result<Self> {
+        self.stream().op(68, &[self, other], &[], &[])
+    }
+    pub fn floor_divide(&self, other: &Self) -> Result<Self> {
+        self.stream().op(69, &[self, other], &[], &[])
+    }
+    /// Insert size-1 axes at every position in `axes`.
+    pub fn expand_dims(&self, axes: &[i32]) -> Result<Self> {
+        self.stream().op(70, &[self], axes, &[])
+    }
+    /// Repeat the whole array once per entry in `reps`, as `mx.tile` does.
+    pub fn tile(&self, reps: &[usize]) -> Result<Self> {
+        let reps: Vec<i32> = reps
+            .iter()
+            .map(|&r| i32::try_from(r).map_err(|_| error("tile repeat exceeds i32")))
+            .collect::<Result<_>>()?;
+        self.stream().op(71, &[self], &reps, &[])
+    }
+    pub fn sign(&self) -> Result<Self> {
+        self.stream().op(72, &[self], &[], &[])
+    }
+    pub fn square(&self) -> Result<Self> {
+        self.stream().op(73, &[self], &[], &[])
+    }
+    /// Decode E4M3 float8 bytes held in a `uint8` array.
+    pub fn from_fp8(&self, dtype: MlxDType) -> Result<Self> {
+        self.stream().op(74, &[self], &[dtype as i32], &[])
+    }
+    /// Repeat each element `repeats` times along `axis`.
+    pub fn repeat_axis(&self, repeats: usize, axis: i32) -> Result<Self> {
+        self.stream().op(
+            75,
+            &[self],
+            &[
+                i32::try_from(repeats).map_err(|_| error("repeat count exceeds i32"))?,
+                axis,
+            ],
+            &[],
+        )
+    }
+    /// Gather `indices` along `axis`, matching the index array's rank.
+    pub fn take_along_axis(&self, indices: &Self, axis: i32) -> Result<Self> {
+        self.stream().op(77, &[self, indices], &[axis], &[])
+    }
+    /// Drop every size-1 axis named in `axes`.
+    pub fn squeeze(&self, axes: &[i32]) -> Result<Self> {
+        self.stream().op(78, &[self], axes, &[])
+    }
+    /// Constant array of `shape` filled with `value`, in `dtype`.
+    pub fn full(stream: &Stream, shape: &[usize], value: &Self, dtype: MlxDType) -> Result<Self> {
+        let mut ints = vec![dtype as i32];
+        ints.extend(dims(shape)?);
+        stream.op(79, &[value], &ints, &[])
+    }
+    /// Elementwise `a > b`.
+    pub fn greater(&self, other: &Self) -> Result<Self> {
+        self.stream().op(81, &[self, other], &[], &[])
+    }
+    /// Elementwise `a >= b`.
+    pub fn greater_equal(&self, other: &Self) -> Result<Self> {
+        self.stream().op(82, &[self, other], &[], &[])
+    }
+    /// Elementwise `a < b`.
+    pub fn less(&self, other: &Self) -> Result<Self> {
+        self.stream().op(83, &[self, other], &[], &[])
+    }
+    /// Elementwise logical conjunction.
+    pub fn logical_and(&self, other: &Self) -> Result<Self> {
+        self.stream().op(84, &[self, other], &[], &[])
     }
     pub fn argmax(&self, axis: i32) -> Result<Self> {
         self.stream().op(21, &[self], &[axis], &[])
@@ -718,6 +859,10 @@ impl Array {
         let kth = i32::try_from(kth).map_err(|_| error("argpartition kth exceeds i32"))?;
         self.stream().op(57, &[self], &[kth, axis], &[])
     }
+    /// MLX `argsort`: indices that sort `self` ascending along `axis`.
+    pub fn argsort(&self, axis: i32) -> Result<Self> {
+        self.stream().op(86, &[self], &[axis], &[])
+    }
     /// Write values at checked host indices with the given shape along `axis`.
     /// Negative indices count from the end. Invalid indices fail before upload.
     /// Arbitrary device index arrays are not accepted: MLX does not bound their writes.
@@ -769,6 +914,31 @@ impl Array {
         let masked = Self::scalar(self.stream(), f32::NEG_INFINITY, self.dtype())?;
         self.stream()
             .op(58, &[self, &indices, &masked], &[normalized as i32], &[])
+    }
+    /// Return a boolean mask marking the largest `count` elements along `axis`.
+    /// Ties follow MLX `argpartition(width - count, axis)[..., width - count:]`.
+    /// Generated indices stay on the device.
+    pub fn top_k_bool_mask(&self, count: usize, axis: i32) -> Result<Self> {
+        let normalized = normalize_axis(axis, self.shape().len())?;
+        let width = self.shape()[normalized];
+        if count == 0 || count > width {
+            return Err(error(
+                "top_k_bool_mask count must be between 1 and the axis length",
+            ));
+        }
+        if !matches!(self.dtype(), MlxDType::F32 | MlxDType::F16 | MlxDType::BF16) {
+            return Err(error("top_k_bool_mask requires floating-point values"));
+        }
+        let yes = Self::scalar(self.stream(), 1.0, MlxDType::Bool)?;
+        if count == width {
+            return Self::full(self.stream(), self.shape(), &yes, MlxDType::Bool);
+        }
+        let kth = width - count;
+        let order = self.argpartition(kth, normalized as i32)?;
+        let indices = order.slice_axis(normalized, kth, width)?;
+        let zeros = Self::zeros(self.stream(), self.shape(), MlxDType::Bool)?;
+        self.stream()
+            .op(58, &[&zeros, &indices, &yes], &[normalized as i32], &[])
     }
     /// MLX constant `pad` with zeros: `low[d]` and `high[d]` elements before
     /// and after axis `d`.
@@ -880,6 +1050,12 @@ impl Array {
         self.stream().op(32, &[&source], &p, &[])
     }
     pub fn quantize(&self, group_size: i32, bits: i32) -> Result<[Self; 3]> {
+        self.quantize_mode(group_size, bits, QuantMode::Affine)
+    }
+    /// Quantize along the last axis in an explicit layout. Shared-exponent
+    /// layouts carry no biases, so their third output repeats the scales and
+    /// must not be retained as a bias.
+    pub fn quantize_mode(&self, group_size: i32, bits: i32, mode: QuantMode) -> Result<[Self; 3]> {
         let mut out = [std::ptr::null_mut(); 3];
         check(unsafe {
             ffi::apx_mlx_quantize(
@@ -887,6 +1063,7 @@ impl Array {
                 self.raw(),
                 group_size,
                 bits,
+                mode as i32,
                 out.as_mut_ptr(),
             )
         })?;
@@ -905,7 +1082,7 @@ impl Array {
         self.stream().op(
             31,
             &[self, weight, scales, biases],
-            &[transpose as i32, group_size, bits],
+            &[transpose as i32, group_size, bits, QuantMode::Affine as i32],
             &[],
         )
     }
@@ -918,8 +1095,96 @@ impl Array {
         group_size: i32,
         bits: i32,
     ) -> Result<Self> {
-        self.stream()
-            .op(39, &[self, scales, biases], &[group_size, bits], &[])
+        self.stream().op(
+            39,
+            &[self, scales, biases],
+            &[group_size, bits, QuantMode::Affine as i32],
+            &[],
+        )
+    }
+    /// Quantized matmul in an explicit weight layout, with an optional bias.
+    /// Shared-exponent layouts such as [`QuantMode::Mxfp8`] carry no biases.
+    pub fn quantized_matmul_mode(
+        &self,
+        weight: &Self,
+        scales: &Self,
+        biases: Option<&Self>,
+        transpose: bool,
+        group_size: i32,
+        bits: i32,
+        mode: QuantMode,
+    ) -> Result<Self> {
+        let mut operands = vec![self, weight, scales];
+        if let Some(bias) = biases {
+            operands.push(bias);
+        }
+        self.stream().op(
+            31,
+            &operands,
+            &[transpose as i32, group_size, bits, mode as i32],
+            &[],
+        )
+    }
+    /// Dequantize packed weights in an explicit layout, with an optional bias.
+    pub fn dequantize_mode(
+        &self,
+        scales: &Self,
+        biases: Option<&Self>,
+        group_size: i32,
+        bits: i32,
+        mode: QuantMode,
+    ) -> Result<Self> {
+        let mut operands = vec![self, scales];
+        if let Some(bias) = biases {
+            operands.push(bias);
+        }
+        self.stream().op(
+            39,
+            &operands,
+            &[group_size, bits, mode as i32],
+            &[],
+        )
+    }
+    /// Per-expert quantized matmul: `rhs_indices` selects one weight matrix
+    /// per row of the receiver's leading dimensions, as routed experts do.
+    /// `lhs_indices` selects activation rows and is usually absent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gather_qmm(
+        &self,
+        weight: &Self,
+        scales: &Self,
+        biases: Option<&Self>,
+        lhs_indices: Option<&Self>,
+        rhs_indices: &Self,
+        transpose: bool,
+        group_size: i32,
+        bits: i32,
+        mode: QuantMode,
+        sorted_indices: bool,
+    ) -> Result<Self> {
+        let mut operands = vec![self, weight, scales];
+        if let Some(bias) = biases {
+            operands.push(bias);
+        }
+        if let Some(lhs) = lhs_indices {
+            operands.push(lhs);
+        }
+        operands.push(rhs_indices);
+        self.stream().op(
+            63,
+            &operands,
+            &[
+                transpose as i32,
+                group_size,
+                bits,
+                biases.is_some() as i32,
+                lhs_indices.is_some() as i32,
+                true as i32,
+                mode as i32,
+                sorted_indices as i32,
+            ],
+            &[],
+        )
     }
 }
 fn own_many(stream: &Stream, raw: &mut [ffi::Handle]) -> Result<Vec<Array>> {
@@ -1174,6 +1439,19 @@ impl MetalKernel {
         source: &str,
         header: &str,
     ) -> Result<Self> {
+        Self::with_options(stream, name, inputs, outputs, source, header, true, false)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_options(
+        stream: &Stream,
+        name: &str,
+        inputs: &[&str],
+        outputs: &[&str],
+        source: &str,
+        header: &str,
+        ensure_row_contiguous: bool,
+        atomic_outputs: bool,
+    ) -> Result<Self> {
         if stream.metal_index().is_none() {
             return Err(error("custom Metal kernels require a Metal stream"));
         }
@@ -1187,7 +1465,7 @@ impl MetalKernel {
         let op: Vec<_> = outs.iter().map(|s| s.as_ptr()).collect();
         let mut raw = std::ptr::null_mut();
         check(unsafe {
-            ffi::apx_mlx_metal_new(
+            ffi::apx_mlx_metal_new_ext(
                 name.as_ptr(),
                 source.as_ptr(),
                 header.as_ptr(),
@@ -1195,6 +1473,8 @@ impl MetalKernel {
                 ip.len(),
                 op.as_ptr(),
                 op.len(),
+                ensure_row_contiguous as i32,
+                atomic_outputs as i32,
                 &mut raw,
             )
         })?;
@@ -1217,6 +1497,19 @@ impl MetalKernel {
         grid: [usize; 3],
         threadgroup: [usize; 3],
         templates: &[(&str, TemplateArg)],
+    ) -> Result<Vec<Array>> {
+        self.call_with_init(inputs, output_specs, grid, threadgroup, templates, None)
+    }
+    /// # Safety
+    /// Same safety invariants as [`call`](Self::call).
+    pub unsafe fn call_with_init(
+        &self,
+        inputs: &[Array],
+        output_specs: &[(&[usize], MlxDType)],
+        grid: [usize; 3],
+        threadgroup: [usize; 3],
+        templates: &[(&str, TemplateArg)],
+        init_value: Option<f32>,
     ) -> Result<Vec<Array>> {
         if inputs.len() != self.input_count || output_specs.len() != self.output_count {
             return Err(error("Metal kernel arity mismatch"));
@@ -1250,7 +1543,11 @@ impl MetalKernel {
             })
             .unzip();
         let mut out = vec![std::ptr::null_mut(); self.output_count];
-        check(ffi::apx_mlx_metal_call(
+        let (has_init, iv) = match init_value {
+            Some(v) => (1, v),
+            None => (0, 0.0f32),
+        };
+        check(ffi::apx_mlx_metal_call_init(
             self.stream.raw(),
             self.raw.as_ptr(),
             p.as_ptr(),
@@ -1265,6 +1562,8 @@ impl MetalKernel {
             kinds.as_ptr(),
             values.as_ptr(),
             templates.len(),
+            has_init,
+            iv,
             out.as_mut_ptr(),
         ))?;
         own_many(&self.stream, &mut out)

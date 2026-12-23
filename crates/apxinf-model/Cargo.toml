@@ -134,3 +134,7 @@ required-features = ["cuda"]
 [[example]]
 name = "clef_decision_index"
 required-features = ["mlx"]
+
+[[example]]
+name = "qwen4_dflash2_probe"
+required-features = ["mlx"]

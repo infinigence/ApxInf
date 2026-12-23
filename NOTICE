@@ -28,6 +28,11 @@ EngineTailor (MIT), Copyright 2026 Haiyan Qin.
 The metal_qwen3_tts cast boundaries and the SwiGLU GEMV kernels are adapted
 from EngineTailor (MIT), Copyright 2026 Haiyan Qin.
 
+The metal_qwen4 hybrid MoE model and fused Metal decode kernels (hyper-connection
+read/norm-write, MXFP8 routed MoE, certified lm_head screen, gated-delta
+recurrence, and sparse attention decode) are adapted from EngineTailor (MIT),
+Copyright 2026 Haiyan Qin.
+
 The gated delta recurrence and the half-split rotary embedding kernel adapt
 MLX-VLM 0.7.4, revision 00093678a1f6bd513212d94778ffc381d6d731bf.
 Copyright (c) 2025 Prince Canuma. MIT License.
