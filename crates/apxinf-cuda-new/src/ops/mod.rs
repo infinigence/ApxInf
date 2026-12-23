@@ -2,6 +2,7 @@
 
 pub mod attention;
 pub mod cache;
+pub mod code2wav;
 pub mod conv;
 pub mod conv1d;
 pub mod conv2d;
@@ -17,7 +18,7 @@ pub mod pointwise;
 pub mod prefetch;
 pub mod preprocess;
 pub mod qk_norm_rope;
-pub use qk_norm_rope::{cache_append_row, qk_norm_rope};
+pub use qk_norm_rope::{cache_append_row, qk_norm_rope, qk_norm_rope_pair};
 pub mod quantization;
 pub mod relative_attention;
 pub mod rope;
@@ -43,11 +44,17 @@ pub use attention::{
     apply_output_gate, split_query_and_gate, OutputGateArgs, OutputGateNumerics, OutputGateSource,
 };
 pub use attention::{
-    attention, decode_attention, decode_attention_workspace_bytes, kv_cache_attention,
-    segmented_attention, AttentionArgs, AttentionInput, AttentionMask, AttentionNumerics,
-    AttentionPolicy, KvCacheAttentionArgs, KvCacheDecodeMeta, SegmentedAttentionArgs,
+    attention, decode_attention, decode_attention_dynamic,
+    decode_attention_dynamic_workspace_bytes, decode_attention_workspace_bytes,
+    kv_cache_attention, segmented_attention, AttentionArgs, AttentionInput, AttentionMask,
+    AttentionNumerics, AttentionPolicy, KvCacheAttentionArgs, KvCacheDecodeMeta,
+    SegmentedAttentionArgs,
 };
 pub use cache::core::{append as cache_append, concat_rows, copy_tensor, reserve_prefix};
+pub use code2wav::{
+    add_bias_residual, channel_scale, clamp, rms_norm_hf, snake_beta as codec_snake_beta,
+    snake_beta_bias, window_attention,
+};
 pub use conv1d::{conv1d, Conv1dAccumulation, Conv1dArgs, Conv1dSemantic};
 pub use conv2d::{conv2d, Conv2dArgs};
 pub use elementwise::add_into;
@@ -69,7 +76,8 @@ pub use gdn::{
 pub use gemm::{
     gemm, gemm_bias, gemm_bias_gelu, gemm_bias_residual, gemm_geglu, gemm_gelu_exact,
     gemm_relu_squared, gemm_swiglu,
-    gemv, gemv_bias, pack_swiglu_weight_host, BlockQuantizedSwiGluArgs, GemmArgs, GemmBiasArgs,
+    gemv, gemv_bias, gemv_stream, gemv_stream_pair, gemv_stream_quantized,
+    pack_swiglu_weight_host, BlockQuantizedSwiGluArgs, GemmArgs, GemmBiasArgs,
     GemmBiasGeluArgs, GemmBiasResidualArgs, GemmGegluArgs, GemmNumerics, GemmPolicy,
     GemmQuantization, GemmSwiGluArgs, GemmWeightLayout, GemvArgs, GemvBiasArgs, GemvBlockScales,
     OutputMajorSlot, RepackedWeight, WeightVersion,

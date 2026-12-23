@@ -400,6 +400,14 @@ def test_real_model_layering(model_dir):
     recomputed = unnormalizer(np.ascontiguousarray(l1[:, :LIBERO_DIM]))
     np.testing.assert_allclose(result["actions"], recomputed, rtol=0.0, atol=2e-3)
 
+    # The MACA port is BF16-only and has no static FP8 calibration sites.
+    if policy.model_runner.device.startswith("maca:"):
+        with pytest.raises(RuntimeError, match="activation calibration is not supported"):
+            policy.calibration_plan()
+        with pytest.raises(RuntimeError, match="activation calibration is not supported"):
+            policy.calibrate_observation(obs, noise=noise)
+        return
+
     # The real Observation seam reaches the native BF16 collector and must
     # cover exactly the stable sites declared by the FP8 execution plan.
     records = policy.calibrate_observation(obs, noise=noise)

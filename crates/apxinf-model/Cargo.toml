@@ -12,6 +12,7 @@ apxinf-coreml = { path = "../apxinf-coreml", optional = true }
 apxinf-cuda-new = { path = "../apxinf-cuda-new", optional = true }
 apxinf-hip = { path = "../apxinf-hip", optional = true }
 apxinf-dcu = { path = "../apxinf-dcu", optional = true }
+apxinf-maca = { path = "../apxinf-maca", optional = true }
 apxinf-loader = { path = "../apxinf-loader" }
 apxinf-tokenizer = { path = "../apxinf-tokenizer", optional = true }
 thiserror = "1"
@@ -53,6 +54,7 @@ pi05-only = ["cuda"]
 # neither can be enabled.
 hip = ["dep:apxinf-hip"]
 dcu = ["dep:apxinf-dcu"]
+maca = ["dep:apxinf-maca"]
 
 [[example]]
 name = "pi05_bench"

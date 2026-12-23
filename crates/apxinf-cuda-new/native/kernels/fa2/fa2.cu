@@ -15,6 +15,7 @@
 namespace FLASH_NAMESPACE {
 
 void run_decode_splitkv_bf16_hdim256(Flash_fwd_params& params, cudaStream_t stream);
+void run_decode_splitkv_bf16_hdim128(Flash_fwd_params& params, cudaStream_t stream);
 
 template <typename Element, int HeadDim, bool IsCausal>
 void run_mha_fwd_(Flash_fwd_params& params, cudaStream_t stream);
@@ -111,6 +112,26 @@ int fa2_bf16_decode_splitkv(const void* q, const void* k, const void* v,
   params.softmax_lseaccum_ptr = static_cast<float*>(workspace) + 24;
   params.oaccum_ptr = static_cast<float*>(workspace) + 24 + 5 * 24;
   FLASH_NAMESPACE::run_decode_splitkv_bf16_hdim256(params, stream);
+  return static_cast<int>(cudaSuccess);
+}
+
+int fa2_bf16_decode_splitkv_dynamic(const void* q, const void* k, const void* v,
+                                   void* output, void* workspace,
+                                   const void* seqused_device, int key_capacity,
+                                   float softmax_scale, cudaStream_t stream) {
+  if (q == nullptr || k == nullptr || v == nullptr || output == nullptr ||
+      workspace == nullptr || seqused_device == nullptr ||
+      key_capacity <= 0) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  FLASH_NAMESPACE::Flash_fwd_params params;
+  fill_params(params, true, q, k, v, output, workspace, 1, 1, key_capacity,
+              16, 8, 128, softmax_scale);
+  params.seqused_k = const_cast<int*>(static_cast<const int*>(seqused_device));
+  params.num_splits = 5;
+  params.softmax_lseaccum_ptr = static_cast<float*>(workspace) + 16;
+  params.oaccum_ptr = static_cast<float*>(workspace) + 16 + 5 * 16;
+  FLASH_NAMESPACE::run_decode_splitkv_bf16_hdim128(params, stream);
   return static_cast<int>(cudaSuccess);
 }
 

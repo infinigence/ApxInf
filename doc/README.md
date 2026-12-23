@@ -17,12 +17,14 @@ model-specific examples and historical evidence link back to it.
 | Designing the native MLX backend or migrating a qualified Mac model | [MLX Backend](mlx-backend.md) — ownership, supported selections and execution contracts |
 | Running PI0.5 on AMD (HIP), comparing it with CUDA, or extending it | [PI0.5 on HIP](hip-pi05.md) — layout, entry points, validation and status |
 | Running PI0.5 on Hygon BW | [PI0.5 on DCU](dcu-pi05.md) — DTK, optional OpenDAS Flash Attention, validation and LIBERO-10 |
+| Running PI0.5 on a MetaX C550 | [PI0.5 on MXMACA](maca-pi05.md) — build, native attention, graph replay and tests |
 | Running GR00T on AMD (HIP), or extending that port | [GR00T on HIP](hip-gr00t.md) — layout, acceptance gate, known limits, fixture provenance |
 | Choosing, generating or shipping GEMM/attention tuning recipes | [Tuning Databases](../configs/tuning/README.md) — cache layout, recipe formats, the committed AMD exception and the git-ignored machine-local caches |
 | Running the PI0.5 FP32 reference on CPU | [PI0.5 CPU reference](pi05-cpu-reference.md) — build, input and execution contracts, numerical validation |
 | Proposing Apple Neural Engine execution through Core ML | [Core ML and ANE](coreml-ane.md) — proposal under upstream review |
 | Converting, running or measuring GPT-SoVITS V5 speech synthesis | [GPT-SoVITS V5](gpt-sovits-v5.md) — checkpoint conversion, `TtsTrait` wiring, precision gate and audio-quality acceptance |
 | Converting, preparing or running Qwen3-ASR CUDA speech recognition | [Qwen3-ASR](qwen3-asr.md) — checkpoint conversion, `AsrTrait`/`PreparedAsr` wiring, short-audio contract and parity gates |
+| Running the Qwen3-TTS BF16 preview | [Qwen3-TTS](qwen3-tts.md) — checkpoint layout, reference inputs and Rust examples |
 | Profiling a Metal model with Instruments | [MLX Backend](mlx-backend.md#profiling-with-instruments) — the `mlx-signpost` feature, recording and cost |
 
 PI0.5 currently separates `model/`, `model_runner/` and `weights/`. Its
