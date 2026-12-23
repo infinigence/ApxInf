@@ -6,17 +6,17 @@
 
 enum { APX_PROBE=0, APX_GATHER=1, APX_RMS=2, APX_LINEAR=3, APX_ROPE_CACHE=4,
        APX_GQA=5, APX_ADD=6, APX_SWIGLU=7, APX_LINEAR_ROWS=8 };
-enum { APX_NO_LOGITS=3 };
+enum { APX_NO_LOGITS=3, APX_ARGMAX_LOGITS=4, APX_PROF_READ=5 };
 enum { APX_PLAN_MAGIC=0x41505850, APX_RESULT_MAGIC=0x41505847, APX_ABI=2,
        APX_MAX_ACT=32, APX_MAX_WEIGHT=512, APX_MAX_OP=1024, APX_MAX_SHARD=64,
        APX_MAX_HVX_WORKERS=6, APX_WORKER_SHIFT=8, APX_HMX_DISABLE_SHIFT=16,
        APX_GQA_DISABLE_SHIFT=17,
        APX_FUSE_UP_ENABLE_SHIFT=19,
        APX_FUSE_GATE_UP_ENABLE_SHIFT=20,
+       APX_W8A8_DISABLE_SHIFT=21,
        /* Full-logits requests keep the 64-token cap; last-row prefill may
-        * carry up to 128 tokens so each projection reads/dequantizes its
-        * weight tiles once for four 32-token HMX tiles. */
-       APX_MAX_BATCH=64, APX_MAX_WIDE_BATCH=128 };
+        * carry up to 256 tokens so long prompts share a single weight pass. */
+       APX_MAX_BATCH=64, APX_MAX_WIDE_BATCH=256 };
 struct apx_weight { uint32_t cols, rows, type, size; const uint8_t *data; };
 struct apx_act { uint32_t n; float *data; };
 struct apx_inst { uint32_t code, a,b,c,d,e,f,g; };
@@ -32,10 +32,13 @@ struct apx_plan {
     uint32_t batch_stride, batch_tokens;
     /* Bits mark SwiGLU instructions whose Up input can stay in VTCM. */
     uint32_t fused_glu[APX_MAX_OP / 32];
-    uint8_t ready, has_linear_rows, batch_failed, allow_fused_up, allow_fused_gate_up;
+    uint8_t ready, has_linear_rows, batch_failed, allow_fused_up, allow_fused_gate_up, allow_w8a8;
 };
 int apx_plan_create(struct apx_plan *p, const uint8_t *blob, size_t len);
 void apx_plan_free(struct apx_plan *p);
 int apx_graph_eval(struct apx_plan *p, const uint32_t *ids, unsigned n,
                    unsigned all_rows, void *out);
+#ifdef __hexagon__
+extern uint64_t apx_prof[18];
+#endif
 #endif

@@ -11,4 +11,8 @@ void d3_gqa_lane_decode(float *out, const float *q, const uint16_t *k, const uin
                         float *scratch, unsigned hq, unsigned hk, unsigned d,
                         unsigned visible, unsigned lane, unsigned lanes);
 
+__attribute__((visibility("hidden")))
+void d3_gqa_split_merge(float *out, unsigned hq, unsigned hk, unsigned d,
+                        unsigned visible, unsigned lanes);
+
 #endif

@@ -32,6 +32,7 @@ AEEResult apxgraph_close(remote_handle64 h){
         shard[i].data=NULL;
     }
     if(err)return err;
+    apx_hvx_pool_shutdown();
     apx_plan_free(&graph);
     apx_platform_shutdown();
     live=0;return 0;
@@ -81,10 +82,15 @@ AEEResult apxgraph_run(remote_handle64 h,const unsigned char *req,int n,unsigned
         const uint32_t v=shard[count].data[pos];
         memcpy(out+32,&v,4);reply(out,mode,start,HAP_perf_get_time_us());return 0;
     }
-    if((mode>1&&mode!=APX_NO_LOGITS)||!requested||requested>APX_MAX_HVX_WORKERS||!graph.workspace||!count||
-       count>(mode==1?APX_MAX_BATCH:APX_MAX_WIDE_BATCH)||
+    if(mode==APX_PROF_READ){
+        if(requested||n!=16||nr!=32+(int)sizeof(apx_prof))return 2;
+        memcpy(out+32,apx_prof,sizeof(apx_prof));
+        reply(out,mode,0,0);return 0;
+    }
+    if((mode>1&&mode!=APX_NO_LOGITS&&mode!=APX_ARGMAX_LOGITS)||!requested||requested>APX_MAX_HVX_WORKERS||!graph.workspace||!count||
+       count>(mode==1?APX_MAX_BATCH:(mode==APX_ARGMAX_LOGITS?1u:APX_MAX_WIDE_BATCH))||
        pos!=graph.pos||n!=16+(int)(4*count)||
-       nr!=32+(int)(4*graph.vocab*(mode==1?count:(mode==0?1:0))))return 3;
+       nr!=32+(mode==APX_ARGMAX_LOGITS?4:(int)(4*graph.vocab*(mode==1?count:(mode==0?1:0)))))return 3;
     uint32_t ids[APX_MAX_WIDE_BATCH];memcpy(ids,req+16,4*count);
     int rc=qurt_hvx_lock(QURT_HVX_MODE_128B);
     if(rc)return rc;
@@ -92,6 +98,9 @@ AEEResult apxgraph_run(remote_handle64 h,const unsigned char *req,int n,unsigned
     unsigned active=1;
     if(graph.has_linear_rows)rc=apx_hvx_pool_begin(requested,allow_hmx,allow_gqa,&active);
     if(!rc){
+        const int allow_w8a8=allow_hmx&&(((wire>>APX_W8A8_DISABLE_SHIFT)&1u)==0);
+        graph.allow_w8a8=(uint8_t)allow_w8a8;
+        apx_hvx_pool_set_w8a8(allow_w8a8);
         graph.allow_fused_gate_up=allow_hmx&&((wire>>APX_FUSE_GATE_UP_ENABLE_SHIFT)&1u);
         graph.allow_fused_up=allow_hmx&&
             (graph.allow_fused_gate_up||((wire>>APX_FUSE_UP_ENABLE_SHIFT)&1u));

@@ -74,6 +74,17 @@ APX_HMX_HIDDEN int apx_hmx_submit(const uint8_t *act, const uint8_t *wbuf, void 
                                   unsigned k_tiles, unsigned c0, unsigned ncols,
                                   unsigned halves, unsigned act_half_bytes,
                                   unsigned out_half_bytes);
+struct apx_hmx_w8a8_plan;
+APX_HMX_HIDDEN int apx_hmx_w8a8_submit(const uint8_t *act_vtcm,
+                                       const uint8_t *wbuf,
+                                       const uint8_t *bias_vtcm,
+                                       uint8_t *out_vtcm,
+                                       const struct apx_hmx_w8a8_plan *p,
+                                       unsigned pair0, unsigned npairs_chunk);
+APX_HMX_HIDDEN int apx_hmx_gqa_submit_qk_all(uint8_t *vt,
+                                             const struct apx_hmx_gqa_plan *gp);
+APX_HMX_HIDDEN int apx_hmx_gqa_submit_pv_all(uint8_t *vt,
+                                             const struct apx_hmx_gqa_plan *gp);
 APX_HMX_HIDDEN int apx_hmx_wait(void);
 APX_HMX_HIDDEN void apx_hmx_write_bias(void *vtcm_base);
 /* HVX lane ranges over flat unit indices. */
@@ -111,6 +122,19 @@ APX_HMX_HIDDEN void apx_hmx_gqa_out_range(const uint8_t *vt,
                                           float *out, unsigned kh,
                                           unsigned half, unsigned u0,
                                           unsigned u1);
+APX_HMX_HIDDEN int apx_hmx_gqa_wide_plan(unsigned hq, unsigned hk, unsigned d,
+                                         unsigned pos0, unsigned tokens,
+                                         unsigned x_stride, unsigned out_stride,
+                                         size_t vtcm_cap, unsigned lanes,
+                                         struct apx_hmx_gqa_plan *p);
+APX_HMX_HIDDEN void apx_hmx_gqa_soft_wide_range(uint8_t *vt,
+                                                const struct apx_hmx_gqa_plan *p,
+                                                unsigned lane, unsigned u0,
+                                                unsigned u1);
+APX_HMX_HIDDEN void apx_hmx_gqa_out_wide_range(const uint8_t *vt,
+                                               const struct apx_hmx_gqa_plan *p,
+                                               float *out, unsigned u0,
+                                               unsigned u1);
 #else
 /* Host build isolation: HMX/HVX code is cDSP-only; these stubs keep the
  * portable host tests linkable if the module is compiled there. */

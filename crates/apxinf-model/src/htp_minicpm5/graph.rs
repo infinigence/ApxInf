@@ -40,10 +40,12 @@ pub(super) fn load(path: &Path) -> io::Result<(std::fs::File, Graph)> {
     checkpoint.require_f32("llama.attention.layer_norm_rms_epsilon", 1e-6)?;
     let quant_gate = std::env::var("APXINF_HTP_QUANT_GATE").as_deref() == Ok("1");
     let use_tile = std::env::var("APXINF_HTP_TILE").as_deref() != Ok("0");
+    let use_repack = use_tile && std::env::var("APXINF_HTP_REPACK").as_deref() != Ok("0");
+    let tile_layout: u8 = if use_repack { 5 } else { 4 };
     let mut weights = Vec::new();
     let last_c1 = std::cell::Cell::new(false);
     let mut w = |name: &str, d, n, types: &[u32], layout: u8| -> io::Result<u32> {
-        let layout = if layout == 4 && !use_tile { 3 } else { layout };
+        let layout = if layout == 4 && !use_tile { 3 } else if layout == 4 && use_repack { 5 } else { layout };
         let i = weights.len() as u32;
         let w = checkpoint.weight(name, d, n, types)?;
         let kind = match w.kind {
@@ -59,6 +61,7 @@ pub(super) fn load(path: &Path) -> io::Result<(std::fs::File, Graph)> {
         };
         let q4k_c1 = (layout == 1 || layout == 3) && kind == WeightKind::Q4K;
         let tile = layout == 4 && matches!(kind, WeightKind::Q4K | WeightKind::Q6K);
+        let compact = layout == 5 && matches!(kind, WeightKind::Q4K | WeightKind::Q6K);
         last_c1.set(q4k_c1);
         weights.push(WeightSpan {
             offset: w.offset,
@@ -69,6 +72,7 @@ pub(super) fn load(path: &Path) -> io::Result<(std::fs::File, Graph)> {
             q4k_c1,
             q4k_hdr: layout == 2 && kind == WeightKind::Q4K,
             tile,
+            compact,
         });
         Ok(i)
     };
@@ -97,7 +101,18 @@ pub(super) fn load(path: &Path) -> io::Result<(std::fs::File, Graph)> {
         let up = w("ffn_up", D, F, &[Q4_K], q_layout)?;
         let down = w("ffn_down", F, D, &[Q4_K, Q6_K], q_layout)?;
         let down_c1 = last_c1.get();
-        let (q_op, k_op, v_op, o_op, gate_op, up_op, down_op, head_op) = if use_tile {
+        let (q_op, k_op, v_op, o_op, gate_op, up_op, down_op, head_op) = if tile_layout == 5 {
+            (
+                Op::LinearRowsCompact(2, 1, q),
+                Op::LinearRowsCompact(3, 1, k),
+                Op::LinearRowsCompact(4, 1, v),
+                Op::LinearRowsCompact(6, 5, o),
+                Op::LinearRowsCompact(7, 1, gate),
+                Op::LinearRowsCompact(8, 1, up),
+                Op::LinearRowsCompact(9, 7, down),
+                Op::LinearRowsCompact(11, 10, head),
+            )
+        } else if use_tile {
             (
                 Op::LinearRowsTile(2, 1, q),
                 Op::LinearRowsTile(3, 1, k),
@@ -164,7 +179,9 @@ pub(super) fn load(path: &Path) -> io::Result<(std::fs::File, Graph)> {
     }
     // Output suffix is dispatched only for requested positions.
     let suffix = tape.len() as u32;
-    let head_op = if use_tile {
+    let head_op = if tile_layout == 5 {
+        Op::LinearRowsCompact(11, 10, head)
+    } else if use_tile {
         Op::LinearRowsTile(11, 10, head)
     } else {
         Op::LinearRows(11, 10, head)

@@ -4,6 +4,8 @@
 #include <math.h>
 #ifdef __hexagon__
 #include "hvx_pool.h"
+#include <HAP_perf.h>
+uint64_t apx_prof[18];
 #endif
 
 static uint32_t word(const uint8_t *q,unsigned i){ uint32_t x;memcpy(&x,q+4*i,4);return x; }
@@ -18,6 +20,12 @@ static int tile_weight_size(const struct apx_weight *w){
     const size_t bytes=apx_tile_span_bytes(w->type,w->cols,w->rows);
     return bytes&&bytes==w->size;
 }
+static int compact_weight_size(const struct apx_weight *w){
+    const size_t span=apx_compact_span_bytes(w->type,w->cols,w->rows);
+    const size_t tot=apx_compact_total_bytes(w->type,w->cols,w->rows);
+    return (span&&span==w->size)||(tot&&tot==w->size);
+}
+static int is_tile_layout(unsigned d){return d==4u||d==5u;}
 static int validate(const struct apx_plan *p,const struct apx_inst *i){
     const struct apx_weight *w=wt(p,i->c);
     switch(i->code){
@@ -36,6 +44,8 @@ static int validate(const struct apx_plan *p,const struct apx_inst *i){
         if(i->d==3)return w->type==APX_Q4_K&&weight_size(w,apx_row_bytes(w->type,w->cols));
         if(i->d==4)return (w->type==APX_Q4_K||w->type==APX_Q6_K)&&w->cols<=6144u&&
                          w->cols%256u==0&&tile_weight_size(w);
+        if(i->d==5)return (w->type==APX_Q4_K||w->type==APX_Q6_K)&&w->cols<=6144u&&
+                         compact_weight_size(w);
         return 0;
     case APX_ROPE_CACHE:return heads(p,i->e,i->f,i->g)&&act(p,i->a,i->e*i->g)&&act(p,i->b,p->kv)&&act(p,i->c,p->kv)&&i->d<p->caches;
     case APX_GQA:return heads(p,i->d,i->e,i->f)&&act(p,i->a,i->d*i->f)&&act(p,i->b,i->d*i->f)&&i->c<p->caches&&i->a!=i->b;
@@ -54,8 +64,8 @@ static void plan_fused_glu(struct apx_plan *p) {
         if (op->code == APX_SWIGLU && j >= 2u && j < p->suffix &&
             op->a != op->b && op->c == 6144u && !(live & (UINT32_C(1) << op->b))) {
             const struct apx_inst *gate = op - 2, *up = op - 1;
-            if (gate->code == APX_LINEAR_ROWS && gate->d == 4 && gate->a == op->a &&
-                up->code == APX_LINEAR_ROWS && up->d == 4 && up->a == op->b &&
+            if (gate->code == APX_LINEAR_ROWS && is_tile_layout(gate->d) && gate->a == op->a &&
+                up->code == APX_LINEAR_ROWS && up->d == gate->d && up->a == op->b &&
                 gate->b == up->b) {
                 const struct apx_weight *gw = wt(p, gate->c), *uw = wt(p, up->c);
                 if (gw->type == APX_Q4_K && uw->type == APX_Q4_K &&
@@ -79,6 +89,7 @@ static void plan_fused_glu(struct apx_plan *p) {
         }
     }
 }
+static void batch_prepare(struct apx_plan *p,unsigned need);
 void apx_plan_free(struct apx_plan *p){
     free(p->workspace);free(p->kc_alloc);free(p->vc_alloc);free(p->batch_alloc);memset(p,0,sizeof *p);
 }
@@ -108,7 +119,7 @@ int apx_plan_create(struct apx_plan *p,const uint8_t *b,size_t len){
         if(!size_ok&&w->type==APX_Q4_K)
             size_ok=weight_size(w,apx_row_bytes_hdr(w->type,w->cols));
         if(!size_ok&&(w->type==APX_Q4_K||w->type==APX_Q6_K))
-            size_ok=tile_weight_size(w);
+            size_ok=tile_weight_size(w)||compact_weight_size(w);
         if(!size_ok)return 6;
     }
     // Validate per-token initialization. Even when the output suffix is
@@ -183,6 +194,19 @@ int apx_plan_create(struct apx_plan *p,const uint8_t *b,size_t len){
             p->cs[off]=cosf(j*f);p->sn[off]=sinf(j*f);
         }
     }
+#ifdef __hexagon__
+    if(p->suffix&&p->batch_stride&&p->capacity>=2u){
+        const unsigned pre=p->capacity<APX_MAX_WIDE_BATCH
+                               ?p->capacity
+                               :APX_MAX_WIDE_BATCH;
+        batch_prepare(p,pre);
+        if(p->batch){
+            const size_t nbytes=(size_t)p->batch_tokens*p->batch_stride*sizeof(float);
+            volatile uint8_t *bp=(volatile uint8_t *)p->batch;
+            for(size_t off=0;off<nbytes;off+=4096u) bp[off]=0u;
+        }
+    }
+#endif
     return 0;
 }
 
@@ -227,6 +251,8 @@ static inline __attribute__((always_inline)) void eval(struct apx_plan *p,const 
             apx_linear_c1(a,p->a[i->b].data,w->data,w->cols,0,w->rows,w->type);
         else if(i->d==4)
             apx_linear_tile_host(a,p->a[i->b].data,w->data,w->cols,w->type,0,w->rows);
+        else if(i->d==5)
+            apx_linear_compact_host(a,p->a[i->b].data,w->data,w->cols,w->type,0,w->rows);
         else apx_linear(a,p->a[i->b].data,w->data,w->cols,0,w->rows,w->type);
 #endif
         break;
@@ -250,21 +276,27 @@ static inline __attribute__((always_inline)) void eval(struct apx_plan *p,const 
     case APX_SWIGLU:apx_swiglu(a,p->a[i->b].data,i->c);break;
     }
 }
+static inline unsigned bstride(const struct apx_plan *p,unsigned s){
+    return (p->a[s].n+31u)&~31u;
+}
 static float *bslot(const struct apx_plan *p,unsigned s,unsigned t){
-    return p->batch+(size_t)t*p->batch_stride+p->batch_off[s];
+    return p->batch+(size_t)p->batch_tokens*p->batch_off[s]+(size_t)t*bstride(p,s);
 }
 static void eval_batch(struct apx_plan *p,const struct apx_inst *i,const uint32_t *ids,
                        unsigned nt,unsigned pos0){
     const struct apx_weight *w;
 #ifdef __hexagon__
     if(i->code!=APX_LINEAR_ROWS)apx_hvx_pool_pack_reset();
+    const uint64_t _pt0=HAP_perf_get_time_us();
+    const uint64_t _w8b=apx_prof[2]+apx_prof[3]+apx_prof[4];
+    const uint64_t _w8c=apx_prof[11];
 #endif
     switch(i->code){
     case APX_GATHER:
         w=wt(p,i->b);
 #ifdef __hexagon__
         if(nt>1){
-            apx_hvx_gather_batch(bslot(p,i->a,0),w->data,w->cols,w->type,ids,nt,p->batch_stride);
+            apx_hvx_gather_batch(bslot(p,i->a,0),w->data,w->cols,w->type,ids,nt,bstride(p,i->a));
             break;
         }
 #endif
@@ -276,7 +308,7 @@ static void eval_batch(struct apx_plan *p,const struct apx_inst *i,const uint32_
 #ifdef __hexagon__
         if(nt>1){
             apx_hvx_rms_batch(bslot(p,i->a,0),bslot(p,i->b,0),(const float *)w->data,i->d,p->eps,
-                              nt,p->batch_stride,p->batch_stride);
+                              nt,bstride(p,i->b),bstride(p,i->a));
             break;
         }
 #endif
@@ -288,18 +320,18 @@ static void eval_batch(struct apx_plan *p,const struct apx_inst *i,const uint32_
 #ifdef __hexagon__
         if(p->has_linear_rows&&w->rows>=32u*APX_MAX_HVX_WORKERS&&w->rows%32u==0){
             apx_hvx_linear_rows_batch(bslot(p,i->a,0),bslot(p,i->b,0),w->data,w->cols,w->rows,w->type,
-                                      nt,p->batch_stride,p->batch_stride,0);
+                                      nt,bstride(p,i->b),bstride(p,i->a),0);
             break;
         }
 #endif
         apx_linear_batch(bslot(p,i->a,0),bslot(p,i->b,0),w->data,w->cols,0,w->rows,w->type,
-                         nt,p->batch_stride,p->batch_stride);
+                         nt,bstride(p,i->b),bstride(p,i->a));
         break;
     case APX_LINEAR_ROWS:
         w=wt(p,i->c);
 #ifdef __hexagon__
         apx_hvx_linear_rows_batch(bslot(p,i->a,0),bslot(p,i->b,0),w->data,w->cols,w->rows,w->type,
-                                  nt,p->batch_stride,p->batch_stride,i->d);
+                                  nt,bstride(p,i->b),bstride(p,i->a),i->d);
 #else
         if(i->d==2){
             for(unsigned j=0;j<nt;j++){
@@ -314,13 +346,16 @@ static void eval_batch(struct apx_plan *p,const struct apx_inst *i,const uint32_
                 apx_linear_q8_c1(bslot(p,i->a,j),pk,w->data,w->cols,0,w->rows);
             }
         }else if(i->d==1) apx_linear_c1_batch(bslot(p,i->a,0),bslot(p,i->b,0),w->data,w->cols,0,w->rows,w->type,
-                                     nt,p->batch_stride,p->batch_stride);
+                                     nt,bstride(p,i->b),bstride(p,i->a));
         else if(i->d==4){
             for(unsigned j=0;j<nt;j++)
                 apx_linear_tile_host(bslot(p,i->a,j),bslot(p,i->b,j),w->data,w->cols,w->type,0,w->rows);
+        }else if(i->d==5){
+            for(unsigned j=0;j<nt;j++)
+                apx_linear_compact_host(bslot(p,i->a,j),bslot(p,i->b,j),w->data,w->cols,w->type,0,w->rows);
         }
         else apx_linear_batch(bslot(p,i->a,0),bslot(p,i->b,0),w->data,w->cols,0,w->rows,w->type,
-                              nt,p->batch_stride,p->batch_stride);
+                              nt,bstride(p,i->b),bstride(p,i->a));
 #endif
         break;
     case APX_ROPE_CACHE:
@@ -330,7 +365,7 @@ static void eval_batch(struct apx_plan *p,const struct apx_inst *i,const uint32_
             apx_hvx_rope_batch(bslot(p,i->a,0),bslot(p,i->b,0),bslot(p,i->c,0),
                                p->cs,p->sn,nt,pos0,i->e,i->f,i->g,p->head/2,
                                p->kc+layeroff,p->vc+layeroff,p->kv,
-                               p->batch_stride,p->batch_stride,p->batch_stride);
+                               bstride(p,i->a),bstride(p,i->b),bstride(p,i->c));
             break;
         }
 #endif
@@ -349,15 +384,8 @@ static void eval_batch(struct apx_plan *p,const struct apx_inst *i,const uint32_
             apx_hvx_gqa_decode(bslot(p,i->a,0),bslot(p,i->b,0),p->kc+off,p->vc+off,
                                i->d,i->e,i->f,pos0+1);
         else{
-            // The tiled GQA kernel handles up to 64 query rows.  A wider
-            // layer batch runs the same projections once, then processes its
-            // query rows in contiguous <=64-row sub-blocks with absolute
-            // positions (each sub-block sees the full causal KV prefix).
-            for(unsigned q0=0;q0<nt;q0+=64u){
-                const unsigned qn=nt-q0>64u?64u:nt-q0;
-                apx_hvx_gqa_batch(bslot(p,i->a,q0),bslot(p,i->b,q0),p->kc+off,p->vc+off,
-                                  i->d,i->e,i->f,pos0+q0,qn,p->batch_stride,p->batch_stride);
-            }
+            apx_hvx_gqa_batch(bslot(p,i->a,0),bslot(p,i->b,0),p->kc+off,p->vc+off,
+                              i->d,i->e,i->f,pos0,nt,bstride(p,i->b),bstride(p,i->a));
         }
 #else
         for(unsigned j=0;j<nt;j++)
@@ -369,7 +397,7 @@ static void eval_batch(struct apx_plan *p,const struct apx_inst *i,const uint32_
     case APX_ADD:
 #ifdef __hexagon__
         if(nt>1){
-            apx_hvx_add_batch(bslot(p,i->a,0),bslot(p,i->b,0),i->c,nt,p->batch_stride);
+            apx_hvx_add_batch(bslot(p,i->a,0),bslot(p,i->b,0),i->c,nt,bstride(p,i->a));
             break;
         }
 #endif
@@ -378,19 +406,41 @@ static void eval_batch(struct apx_plan *p,const struct apx_inst *i,const uint32_
     case APX_SWIGLU:
 #ifdef __hexagon__
         if(nt>1){
-            apx_hvx_swiglu_batch(bslot(p,i->a,0),bslot(p,i->b,0),i->c,nt,p->batch_stride);
+            apx_hvx_swiglu_batch(bslot(p,i->a,0),bslot(p,i->b,0),i->c,nt,bstride(p,i->a));
             break;
         }
 #endif
         for(unsigned j=0;j<nt;j++)apx_swiglu(bslot(p,i->a,j),bslot(p,i->b,j),i->c);
         break;
     }
+#ifdef __hexagon__
+    {
+        const uint64_t _dt=HAP_perf_get_time_us()-_pt0;
+        switch(i->code){
+        case APX_GATHER: apx_prof[0]+=_dt; break;
+        case APX_RMS: apx_prof[1]+=_dt; break;
+        case APX_LINEAR: apx_prof[5]+=_dt; break;
+        case APX_LINEAR_ROWS:
+            if(apx_prof[11]>_w8c){
+                const uint64_t _w8d=(apx_prof[2]+apx_prof[3]+apx_prof[4])-_w8b;
+                if(_dt>_w8d)apx_prof[5]+=_dt-_w8d;
+            }else{
+                apx_prof[5]+=_dt;
+            }
+            break;
+        case APX_ROPE_CACHE: apx_prof[6]+=_dt; break;
+        case APX_GQA: apx_prof[7]+=_dt; break;
+        case APX_SWIGLU: apx_prof[8]+=_dt; break;
+        case APX_ADD: apx_prof[9]+=_dt; break;
+        default: break;
+        }
+    }
+#endif
 }
 static void batch_load_token(struct apx_plan *p,unsigned t){
     for(unsigned s=0;s<p->na;s++)
         if(p->batch_off[s]!=0xffffffffu)
-            memcpy(p->a[s].data,p->batch+(size_t)t*p->batch_stride+p->batch_off[s],
-                   (size_t)p->a[s].n*sizeof(float));
+            memcpy(p->a[s].data,bslot(p,s,t),(size_t)p->a[s].n*sizeof(float));
 }
 static void batch_prepare(struct apx_plan *p,unsigned need){
     if(!p->suffix||!p->batch_stride)return;
@@ -400,7 +450,7 @@ static void batch_prepare(struct apx_plan *p,unsigned need){
     // Bounded heap growth for a 128-token batch (12.25 MiB of prefix slots)
     // so a wide prefill performs one weight pass instead of re-reading all
     // weights in two 64-token sub-batches. Full-logits requests stay <=64.
-    const size_t limit=14u*1024u*1024u;
+    const size_t limit=28u*1024u*1024u;
     size_t cap=limit/per;
     if(cap>APX_MAX_WIDE_BATCH)cap=APX_MAX_WIDE_BATCH;
     if(cap<2u)return;
@@ -419,21 +469,8 @@ static void batch_prepare(struct apx_plan *p,unsigned need){
     p->batch_tokens=tokens;
 }
 #if defined(__hexagon__) || defined(APX_R16_MATCH_TEST)
-/* The prospective O consumes the only live version of GQA's FP32 result.
- * Scan its uses through scalar suffix and exported output until a full write. */
-static int r16_match(const struct apx_plan *p, unsigned i) {
-    if (i+1u>=p->suffix || i+1u>=p->no) return 0;
-    const struct apx_inst *g=&p->op[i], *o=g+1;
-    if (g->code!=APX_GQA || g->d!=16u || g->e!=2u || g->f!=128u ||
-        p->head!=128u || p->kv!=256u || o->code!=APX_LINEAR_ROWS ||
-        o->d!=4u || o->b!=g->a || o->a==g->a)
-        return 0;
-    const struct apx_weight *ow=wt(p,o->c);
-    if (!ow || !ow->data || ow->type!=APX_Q4_K || ow->cols!=2048u ||
-        ow->rows!=2048u || !tile_weight_size(ow))
-        return 0;
-    const unsigned slot=g->a;
-    for (unsigned j=i+2u;j<p->no;++j) {
+static int slot_dead_after(const struct apx_plan *p, unsigned after_idx, unsigned slot) {
+    for (unsigned j=after_idx+1u;j<p->no;++j) {
         const struct apx_inst *op=&p->op[j];
         switch (op->code) {
         case APX_GATHER: break;
@@ -453,6 +490,21 @@ static int r16_match(const struct apx_plan *p, unsigned i) {
     return slot!=p->output;
 }
 #ifdef APX_R16_MATCH_TEST
+/* The prospective O consumes the only live version of GQA's FP32 result.
+ * Scan its uses through scalar suffix and exported output until a full write. */
+static int r16_match(const struct apx_plan *p, unsigned i) {
+    if (i+1u>=p->suffix || i+1u>=p->no) return 0;
+    const struct apx_inst *g=&p->op[i], *o=g+1;
+    if (g->code!=APX_GQA || g->d!=16u || g->e!=2u || g->f!=128u ||
+        p->head!=128u || p->kv!=256u || o->code!=APX_LINEAR_ROWS ||
+        o->d!=4u || o->b!=g->a || o->a==g->a)
+        return 0;
+    const struct apx_weight *ow=wt(p,o->c);
+    if (!ow || !ow->data || ow->type!=APX_Q4_K || ow->cols!=2048u ||
+        ow->rows!=2048u || !tile_weight_size(ow))
+        return 0;
+    return slot_dead_after(p, i+1u, g->a);
+}
 int r16_match_test(const struct apx_plan *p, unsigned i) { return r16_match(p,i); }
 #endif
 #endif
@@ -468,26 +520,88 @@ static unsigned cache_prefix_end(const struct apx_plan *p){
 
 static __attribute__((noinline)) int graph_eval_batch(struct apx_plan *p,const uint32_t *ids,
                                                       unsigned n,unsigned all,void *out){
+#ifdef __hexagon__
+    memset(apx_prof,0,sizeof apx_prof);
+#endif
     const unsigned prefix=all==APX_NO_LOGITS?cache_prefix_end(p):p->suffix;
     const unsigned start=p->pos;
     uint8_t *dst=out;
     for(unsigned off=0;off<n;){
         unsigned b=n-off;
         if(b>p->batch_tokens)b=p->batch_tokens;
+        if(!p->allow_w8a8&&b>128u)b=128u;
         for(unsigned i=0;i<prefix;i++){
 #ifdef __hexagon__
-            if (n==128u && b==128u && start==0u && off==0u && r16_match(p,i)) {
-                const struct apx_inst *g=&p->op[i], *o=g+1;
-                const unsigned c=g->c*p->capacity*p->kv;
-                const int r=apx_hvx_gqa_o_128(bslot(p,g->a,0),bslot(p,g->b,0),p->kc+c,p->vc+c,
-                    bslot(p,o->a,0),wt(p,o->c)->data,p->batch_stride);
-                if (r) {
-                    if (r==1) ++i;
+            if (p->allow_w8a8 && b > 1u && i + 1u < prefix &&
+                p->op[i].code == APX_RMS && p->op[i].d == 2048u) {
+                const struct apx_inst *rms = &p->op[i];
+                unsigned last_lin = i;
+                while (last_lin + 1u < prefix) {
+                    const struct apx_inst *op = &p->op[last_lin + 1u];
+                    if (op->code != APX_LINEAR_ROWS || !is_tile_layout(op->d) ||
+                        op->b != rms->a || op->a == rms->a) break;
+                    const struct apx_weight *lw = wt(p, op->c);
+                    if (!lw || lw->cols != 2048u || !lw->rows ||
+                        (lw->rows % 64u) || lw->rows > 6144u ||
+                        (lw->type != APX_Q4_K && lw->type != APX_Q6_K)) break;
+                    ++last_lin;
+                }
+                if (last_lin > i && slot_dead_after(p, last_lin, rms->a)) {
+                    if (!apx_hmx_w8a8_rms_pack(bslot(p, rms->a, 0),
+                                               bslot(p, rms->b, 0),
+                                               (const float *)wt(p, rms->c)->data,
+                                               2048u, p->eps, b,
+                                               bstride(p, rms->b),
+                                               bstride(p, rms->a))) {
+                        continue;
+                    }
+                }
+            }
+            if (p->allow_w8a8 && b > 1u && i + 1u < prefix &&
+                p->op[i].code == APX_LINEAR_ROWS && is_tile_layout(p->op[i].d) &&
+                p->op[i + 1u].code == APX_ADD) {
+                const struct apx_inst *lin = &p->op[i], *add = &p->op[i + 1u];
+                const struct apx_weight *lw = wt(p, lin->c);
+                if (lw && add->b == lin->a && add->a != lin->a &&
+                    add->c == lw->rows && slot_dead_after(p, i + 1u, lin->a)) {
+                    if (!apx_hmx_w8a8_linear_add(bslot(p, add->a, 0),
+                                                 bslot(p, lin->b, 0),
+                                                 lw->data, lw->cols, lw->rows,
+                                                 lw->type, b,
+                                                 bstride(p, lin->b),
+                                                 bstride(p, add->a), lin->d)) {
+                        apx_hvx_pool_pack_reset();
+                        ++i;
+                        continue;
+                    }
+                }
+            }
+            if (p->allow_w8a8 && p->allow_fused_gate_up && b > 1u && i + 2u < prefix &&
+                (p->fused_glu[(i + 2u) / 32u] & (UINT32_C(1) << ((i + 2u) % 32u)))) {
+                const struct apx_inst *gate = &p->op[i], *up = gate + 1;
+                int handoff = 0;
+                if (i + 3u < prefix) {
+                    const struct apx_inst *down = &p->op[i + 3u];
+                    const struct apx_weight *dw = wt(p, down->c);
+                    if (down->code == APX_LINEAR_ROWS && is_tile_layout(down->d) &&
+                        down->b == gate->a && down->a != gate->a && dw &&
+                        (dw->type == APX_Q4_K || dw->type == APX_Q6_K) &&
+                        dw->cols == 6144u && dw->rows == 2048u)
+                        handoff = 1;
+                }
+                const int write_fp32 = !(handoff && slot_dead_after(p, i + 3u, gate->a));
+                if (!apx_hmx_w8a8_gate_up_swiglu(bslot(p, gate->a, 0), bslot(p, gate->b, 0),
+                                                 wt(p, gate->c)->data, wt(p, up->c)->data,
+                                                 b, bstride(p, gate->b), bstride(p, gate->a),
+                                                 handoff, write_fp32, gate->d)) {
+                    i += 2u;
                     continue;
                 }
             }
-            if (p->allow_fused_gate_up && b > 1u && i + 2u < prefix &&
+            if (!p->allow_w8a8 && p->allow_fused_gate_up && b > 1u && i + 2u < prefix &&
+                p->op[i].d == 4u &&
                 (p->fused_glu[(i + 2u) / 32u] & (UINT32_C(1) << ((i + 2u) % 32u)))) {
+                const uint64_t _ft0=HAP_perf_get_time_us();
                 const struct apx_inst *gate = &p->op[i], *up = gate + 1;
                 int handoff = 0;
                 if (i + 3u < prefix) {
@@ -501,7 +615,8 @@ static __attribute__((noinline)) int graph_eval_batch(struct apx_plan *p,const u
                 }
                 if (!apx_hmx_gate_up_swiglu(bslot(p, gate->a, 0), bslot(p, gate->b, 0),
                                             wt(p, gate->c)->data, wt(p, up->c)->data,
-                                            b, p->batch_stride, handoff)) {
+                                            b, bstride(p, gate->b), bstride(p, gate->a), handoff)) {
+                    apx_prof[5]+=HAP_perf_get_time_us()-_ft0;
                     apx_hvx_pool_pack_reset();
                     if (handoff) apx_hvx_pool_handoff_arm();
                     i += 2u;
@@ -511,11 +626,14 @@ static __attribute__((noinline)) int graph_eval_batch(struct apx_plan *p,const u
                 // then try the existing single-output fusion at Up.
             }
             const unsigned glu = i + 1u;
-            if (p->allow_fused_up && b > 1u && glu < prefix &&
+            if (!p->allow_w8a8 && p->allow_fused_up && b > 1u && glu < prefix &&
+                p->op[i].d == 4u &&
                 (p->fused_glu[glu / 32u] & (UINT32_C(1) << (glu % 32u)))) {
+                const uint64_t _ft0=HAP_perf_get_time_us();
                 const struct apx_inst *up = &p->op[i];
                 if (!apx_hmx_up_swiglu(bslot(p, p->op[glu].a, 0), bslot(p, up->b, 0),
-                                      wt(p, up->c)->data, b, p->batch_stride)) {
+                                      wt(p, up->c)->data, b, bstride(p, up->b), bstride(p, p->op[glu].a))) {
+                    apx_prof[5]+=HAP_perf_get_time_us()-_ft0;
                     apx_hvx_pool_pack_reset();
                     ++i;
                     continue;
@@ -524,6 +642,9 @@ static __attribute__((noinline)) int graph_eval_batch(struct apx_plan *p,const u
 #endif
             eval_batch(p,&p->op[i],ids+off,b,start+off);
         }
+#ifdef __hexagon__
+        const uint64_t _st0=HAP_perf_get_time_us();
+#endif
         for(unsigned j=0;j<b;j++){
             const unsigned idx=off+j;
             if(all!=APX_NO_LOGITS&&(all||idx+1==n)){
@@ -532,15 +653,19 @@ static __attribute__((noinline)) int graph_eval_batch(struct apx_plan *p,const u
                 size_t bytes=4u*p->vocab;memcpy(dst,p->a[p->output].data,bytes);dst+=bytes;
             }
         }
+#ifdef __hexagon__
+        apx_prof[10]+=HAP_perf_get_time_us()-_st0;
+#endif
         off+=b;
     }
     p->pos+=n;
     return 0;
 }
 int apx_graph_eval(struct apx_plan *p,const uint32_t *ids,unsigned n,unsigned all,void *out){
-    if(!p->workspace||!n||(all>1&&all!=APX_NO_LOGITS)||p->pos>p->capacity||n>p->capacity-p->pos)return 1;
+    if(!p->workspace||!n||(all>1&&all!=APX_NO_LOGITS&&all!=APX_ARGMAX_LOGITS)||p->pos>p->capacity||n>p->capacity-p->pos)return 1;
     for(unsigned j=0;j<n;j++)if(ids[j]>=p->vocab)return 2;
     if(!p->ready){for(unsigned i=0;i<p->nw;i++)if(!p->w[i].data)return 3;p->ready=1;}
+    if(all==APX_ARGMAX_LOGITS&&n!=1)return 1;
     if(n>1){batch_prepare(p,n);if(p->batch_tokens)return graph_eval_batch(p,ids,n,all,out);}
     const unsigned prefix=all==APX_NO_LOGITS?cache_prefix_end(p):p->suffix;
     uint8_t *dst=out;
@@ -550,13 +675,13 @@ int apx_graph_eval(struct apx_plan *p,const uint32_t *ids,unsigned n,unsigned al
 #ifdef __hexagon__
             const struct apx_inst *op0=&p->op[i];
             unsigned cnt=0;
-            if(op0->code==APX_LINEAR_ROWS&&op0->d==4){
+            if(op0->code==APX_LINEAR_ROWS&&is_tile_layout(op0->d)){
                 const struct apx_weight *w0=wt(p,op0->c);
                 if(w0&&w0->data&&(w0->type==APX_Q4_K||w0->type==APX_Q6_K)){
                     cnt=1;
                     while(cnt<APX_TILE_MULTI_MAX&&i+cnt<limit){
                         const struct apx_inst *op=&p->op[i+cnt];
-                        if(op->code!=APX_LINEAR_ROWS||op->d!=4||op->b!=op0->b)break;
+                        if(op->code!=APX_LINEAR_ROWS||op->d!=op0->d||op->b!=op0->b)break;
                         const struct apx_weight *w=wt(p,op->c);
                         if(!w||!w->data||w->cols!=w0->cols||
                            (w->type!=APX_Q4_K&&w->type!=APX_Q6_K))break;
@@ -574,7 +699,7 @@ int apx_graph_eval(struct apx_plan *p,const uint32_t *ids,unsigned n,unsigned al
                     const struct apx_inst *op=&p->op[i+k];
                     const struct apx_weight *w=wt(p,op->c);
                     specs[k]=(struct apx_tile_spec){p->a[op->a].data,w->data,
-                                                    w->cols,w->rows,w->type};
+                                                    w->cols,w->rows,w->type,op->d};
                 }
                 apx_hvx_linear_rows_tile_multi(p->a[op0->b].data,specs,cnt);
                 i+=cnt;
@@ -584,7 +709,23 @@ int apx_graph_eval(struct apx_plan *p,const uint32_t *ids,unsigned n,unsigned al
             eval(p,&p->op[i],ids[j],p->pos+j);
             i++;
         }
-        if(limit==p->no){size_t bytes=4u*p->vocab;memcpy(dst,p->a[p->output].data,bytes);dst+=bytes;}
+        if(limit==p->no){
+            if(all==APX_ARGMAX_LOGITS){
+                const float *v=p->a[p->output].data;
+                uint32_t best=0;
+                float best_val=v[0];
+                for(unsigned k=0;k<p->vocab;k++){
+                    uint32_t bits;
+                    memcpy(&bits,&v[k],4);
+                    if((bits&0x7f800000u)==0x7f800000u)return 5;
+                    if(v[k]>best_val){best_val=v[k];best=k;}
+                }
+                memcpy(dst,&best,4);
+                dst+=4;
+            }else{
+                size_t bytes=4u*p->vocab;memcpy(dst,p->a[p->output].data,bytes);dst+=bytes;
+            }
+        }
     }
     p->pos+=n;
     return 0;

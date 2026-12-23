@@ -1,9 +1,11 @@
 //! FastRPC session, shared mappings and synchronization.
 use crate::{
     plan::{
-        f16_value, q4_min, q4_scale, tile_bytes, tile_convert_chunk, tile_span_bytes, ABI,
-        FUSE_GATE_UP_ENABLE_SHIFT, FUSE_UP_ENABLE_SHIFT, GQA_DISABLE_SHIFT, HMX_DISABLE_SHIFT,
-        MAX_HVX_WORKERS, NO_LOGITS, WORKER_SHIFT,
+        compact_convert_chunk, compact_span_bytes, compact_tile_bytes, compact_total_bytes,
+        compute_w8a8_meta_pair, f16_value, q4_min, q4_scale, tile_bytes, tile_convert_chunk,
+        tile_span_bytes, w8a8_meta_bytes, ABI, ARGMAX_LOGITS, FUSE_GATE_UP_ENABLE_SHIFT,
+        FUSE_UP_ENABLE_SHIFT, GQA_DISABLE_SHIFT, HMX_DISABLE_SHIFT, MAX_HVX_WORKERS, NO_LOGITS,
+        PROF_READ, W8A8_DISABLE_SHIFT, WORKER_SHIFT,
     },
     Graph, WeightKind, WeightSpan, MAX_BATCH, WIDE_BATCH,
 };
@@ -11,8 +13,9 @@ use apxinf_core::{DType, Error, Result, Tensor};
 use std::{
     ffi::{c_char, c_void, CString},
     fs::File,
-    io::{Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom, Write},
     marker::PhantomData,
+    path::Path,
     ptr::NonNull,
     rc::Rc,
     sync::atomic::{AtomicBool, Ordering},
@@ -42,7 +45,10 @@ fn status(name: &str, rc: i32) -> Result<()> {
     }
 }
 fn stored_bytes(span: &WeightSpan) -> Result<usize> {
-    if span.tile {
+    if span.compact {
+        compact_total_bytes(span.kind, span.cols, span.rows)
+            .ok_or(Error::Contract("HTP compact weight size"))
+    } else if span.tile {
         tile_span_bytes(span.kind, span.cols, span.rows)
             .ok_or(Error::Contract("HTP tile weight size"))
     } else if span.q4k_hdr {
@@ -54,6 +60,95 @@ fn stored_bytes(span: &WeightSpan) -> Result<usize> {
     } else {
         Ok(span.bytes as usize)
     }
+}
+fn decode_bytes(span: &WeightSpan) -> Result<usize> {
+    if span.compact {
+        compact_span_bytes(span.kind, span.cols, span.rows)
+            .ok_or(Error::Contract("HTP compact decode size"))
+    } else {
+        stored_bytes(span)
+    }
+}
+const CACHE_MAGIC: &[u8; 8] = b"APXHTP01";
+const CACHE_VERSION: u32 = 2;
+const CACHE_HEADER_BYTES: usize = 4096;
+
+fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
+
+fn gguf_edge_hash(file: &mut File, len: u64) -> Result<u64> {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let take = (len as usize).min(65536);
+    let mut buf = vec![0u8; take];
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut buf)?;
+    h = fnv1a_update(h, &buf);
+    if len > 65536 {
+        file.seek(SeekFrom::Start(len - 65536))?;
+        file.read_exact(&mut buf)?;
+        h = fnv1a_update(h, &buf);
+    }
+    Ok(h)
+}
+
+fn open_valid_cache(
+    path: &Path,
+    gguf_size: u64,
+    gguf_hash: u64,
+    expected_shards: &[u32],
+) -> Option<File> {
+    let mut f = File::open(path).ok()?;
+    let mut hdr = [0u8; CACHE_HEADER_BYTES];
+    f.read_exact(&mut hdr).ok()?;
+    if &hdr[0..8] != CACHE_MAGIC {
+        return None;
+    }
+    let ver = u32::from_le_bytes(hdr[8..12].try_into().ok()?);
+    let sz = u64::from_le_bytes(hdr[16..24].try_into().ok()?);
+    let h = u64::from_le_bytes(hdr[24..32].try_into().ok()?);
+    let ns = u32::from_le_bytes(hdr[32..36].try_into().ok()?) as usize;
+    if ver != CACHE_VERSION || sz != gguf_size || h != gguf_hash || ns != expected_shards.len() {
+        return None;
+    }
+    let mut expected_file_len = CACHE_HEADER_BYTES as u64;
+    for (i, &want) in expected_shards.iter().enumerate() {
+        let got = u32::from_le_bytes(hdr[56 + 4 * i..60 + 4 * i].try_into().ok()?);
+        if got != want {
+            return None;
+        }
+        expected_file_len += u64::from(want);
+    }
+    let actual_len = f.metadata().ok()?.len();
+    if actual_len != expected_file_len {
+        return None;
+    }
+    Some(f)
+}
+
+fn encode_cache_header(
+    gguf_size: u64,
+    gguf_hash: u64,
+    total_resident: u64,
+    total_decode: u64,
+    shard_sizes: &[u32],
+) -> [u8; CACHE_HEADER_BYTES] {
+    let mut hdr = [0u8; CACHE_HEADER_BYTES];
+    hdr[0..8].copy_from_slice(CACHE_MAGIC);
+    hdr[8..12].copy_from_slice(&CACHE_VERSION.to_le_bytes());
+    hdr[16..24].copy_from_slice(&gguf_size.to_le_bytes());
+    hdr[24..32].copy_from_slice(&gguf_hash.to_le_bytes());
+    hdr[32..36].copy_from_slice(&(shard_sizes.len() as u32).to_le_bytes());
+    hdr[40..48].copy_from_slice(&total_resident.to_le_bytes());
+    hdr[48..56].copy_from_slice(&total_decode.to_le_bytes());
+    for (i, &s) in shard_sizes.iter().enumerate() {
+        hdr[56 + 4 * i..60 + 4 * i].copy_from_slice(&s.to_le_bytes());
+    }
+    hdr
 }
 struct Shared {
     p: NonNull<c_void>,
@@ -123,7 +218,9 @@ pub struct Runtime {
     hmx_gqa_enabled: bool,
     fuse_up_enabled: bool,
     fuse_gate_up_enabled: bool,
+    w8a8_enabled: bool,
     trace: bool,
+    prof: bool,
     _thread: PhantomData<Rc<()>>,
 }
 #[derive(Debug)]
@@ -176,12 +273,19 @@ impl Runtime {
             },
         };
         let fuse_gate_up_enabled = match std::env::var_os("APXINF_HTP_FUSE_GATE_UP").as_deref() {
-            None => false,
+            None => true,
             Some(value) if value == "0" => false,
             Some(value) if value == "1" => true,
             Some(_) => return Err(Error::Contract("APXINF_HTP_FUSE_GATE_UP must be 0 or 1")),
         };
+        let w8a8_enabled = match std::env::var_os("APXINF_HTP_W8A8").as_deref() {
+            None => true,
+            Some(value) if value == "0" => false,
+            Some(value) if value == "1" => true,
+            Some(_) => return Err(Error::Contract("APXINF_HTP_W8A8 must be 0 or 1")),
+        };
         let trace = std::env::var_os("APXINF_HTP_TRACE").as_deref() == Some("1".as_ref());
+        let prof = std::env::var_os("APXINF_HTP_PROF").as_deref() == Some("1".as_ref());
         let mut h = 0;
         if LIVE.swap(true, Ordering::AcqRel) {
             return Err(Error::Contract("one HTP graph may be loaded per process"));
@@ -203,7 +307,9 @@ impl Runtime {
             hmx_gqa_enabled,
             fuse_up_enabled,
             fuse_gate_up_enabled,
+            w8a8_enabled,
             trace,
+            prof,
             _thread: PhantomData,
         })
     }
@@ -233,20 +339,35 @@ impl Runtime {
     }
     /// Load a graph onto the cDSP. Weight spans are streamed directly into
     /// shared mappings; no ordinary host tensor backing is created.
-    pub fn load(mut file: File, graph: &Graph, module: &str) -> Result<Self> {
-        let blob = graph.encode(file.metadata()?.len())?;
+    pub fn load(file: File, graph: &Graph, module: &str) -> Result<Self> {
+        Self::load_with_cache(file, graph, module, None)
+    }
+    /// Load a graph with an optional `.apxhtp` repack disk cache.
+    pub fn load_with_cache(
+        mut file: File,
+        graph: &Graph,
+        module: &str,
+        cache_path: Option<&Path>,
+    ) -> Result<Self> {
+        let t_load = Instant::now();
+        let file_len = file.metadata()?.len();
+        let blob = graph.encode(file_len)?;
         let mut r = Self::open(module, graph.capacity, graph.vocab)?;
         status("DSP prepare", unsafe {
             apx_prepare(r.h, blob.as_ptr(), blob.len() as i32)
         })?;
+        let mut batches: Vec<(Vec<(usize, WeightSpan, usize)>, usize)> = Vec::new();
         let mut batch = Vec::new();
-        let mut bytes = 0;
+        let mut bytes = 0usize;
+        let mut total_resident = 0u64;
+        let mut total_decode = 0u64;
         for (i, &span) in graph.weights.iter().enumerate() {
             let offset = align(bytes, 128);
             let span_len = stored_bytes(&span)?;
+            total_resident += span_len as u64;
+            total_decode += decode_bytes(&span)? as u64;
             if !batch.is_empty() && offset + span_len > 64 * 1024 * 1024 {
-                r.upload(&mut file, &batch, bytes)?;
-                batch.clear();
+                batches.push((std::mem::take(&mut batch), align(bytes, 16384)));
                 bytes = 0;
             }
             let offset = align(bytes, 128);
@@ -254,17 +375,124 @@ impl Runtime {
             batch.push((i, span, offset));
         }
         if !batch.is_empty() {
-            r.upload(&mut file, &batch, bytes)?;
+            batches.push((batch, align(bytes, 16384)));
+        }
+        let shard_sizes: Vec<u32> = batches.iter().map(|(_, n)| *n as u32).collect();
+        let has_compact = graph.weights.iter().any(|w| w.compact);
+        let cache_file = if has_compact { cache_path } else { None };
+        let gguf_hash = if cache_file.is_some() {
+            Some(gguf_edge_hash(&mut file, file_len)?)
+        } else {
+            None
+        };
+        let mut warm = match (cache_file, gguf_hash) {
+            (Some(p), Some(h)) if shard_sizes.len() <= 64 => {
+                open_valid_cache(p, file_len, h, &shard_sizes)
+            }
+            _ => None,
+        };
+        let cache_state = if warm.is_some() {
+            "hit"
+        } else if cache_file.is_some() {
+            "miss"
+        } else {
+            "off"
+        };
+        if let Some(ref mut cf) = warm {
+            for (batch, n) in &batches {
+                r.upload_from_cache(cf, batch, *n)?;
+            }
+        } else {
+            let mut tmp_writer = match (cache_file, gguf_hash) {
+                (Some(p), Some(h)) if shard_sizes.len() <= 64 => {
+                    let tmp = p.with_extension("apxhtp.tmp");
+                    match File::create(&tmp) {
+                        Ok(mut f) => {
+                            let hdr = encode_cache_header(
+                                file_len,
+                                h,
+                                total_resident,
+                                total_decode,
+                                &shard_sizes,
+                            );
+                            if f.write_all(&hdr).is_ok() {
+                                Some((tmp, f))
+                            } else {
+                                let _ = std::fs::remove_file(&tmp);
+                                None
+                            }
+                        }
+                        Err(_) => None,
+                    }
+                }
+                _ => None,
+            };
+            for (batch, n) in &batches {
+                let mut dump = tmp_writer.as_mut().map(|(_, f)| f);
+                r.upload(&mut file, batch, *n, dump.as_deref_mut())?;
+            }
+            if let (Some((tmp, mut f)), Some(dest)) = (tmp_writer, cache_file) {
+                if f.flush().is_ok() && f.sync_data().is_ok() {
+                    drop(f);
+                    if let Err(e) = std::fs::rename(&tmp, dest) {
+                        eprintln!("HTP cache rename failed: {e}");
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                } else {
+                    drop(f);
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+        }
+        if r.trace {
+            let layout_name = if has_compact { "layout5" } else { "layout4" };
+            eprintln!(
+                "HTP_LOAD layout={layout_name} cache={cache_state} load_ms={:.1} resident_bytes={total_resident} decode_bytes={total_decode}",
+                t_load.elapsed().as_secs_f64() * 1000.0,
+            );
         }
         Ok(r)
+    }
+    fn upload_from_cache(
+        &mut self,
+        cf: &mut File,
+        batch: &[(usize, WeightSpan, usize)],
+        n: usize,
+    ) -> Result<()> {
+        let mut b = Shared::new(n)?;
+        let mut sentinels = Vec::with_capacity(batch.len() * 2);
+        b.init(|dst| {
+            cf.read_exact(dst)?;
+            for &(_, span, offset) in batch {
+                let span_len = stored_bytes(&span)?;
+                let w = &dst[offset..offset + span_len];
+                sentinels.push((offset, w[0]));
+                sentinels.push((offset + w.len() - 1, w[w.len() - 1]));
+            }
+            Ok(())
+        })?;
+        let idx = self.attach(b)?;
+        for &(off, value) in [sentinels.first().unwrap(), sentinels.last().unwrap()] {
+            if self.probe_byte(idx, off)? != value {
+                return Err(Error::Other(format!(
+                    "shard {idx} cache verification mismatch at {off}"
+                )));
+            }
+        }
+        for &(i, _, off) in batch {
+            status("DSP weight bind", unsafe {
+                apx_bind(self.h, i as i32, idx as i32, off as i32)
+            })?;
+        }
+        Ok(())
     }
     fn upload(
         &mut self,
         file: &mut File,
         batch: &[(usize, WeightSpan, usize)],
         n: usize,
+        cache_out: Option<&mut File>,
     ) -> Result<()> {
-        let n = align(n, 16384);
         let mut b = Shared::new(n)?;
         let mut sentinels = Vec::new();
         b.init(|dst| {
@@ -272,7 +500,92 @@ impl Runtime {
                 file.seek(SeekFrom::Start(span.offset))?;
                 let span_len = stored_bytes(&span)?;
                 let w = &mut dst[offset..offset + span_len];
-                if span.tile {
+                if span.compact {
+                    let raw_rb = match span.kind {
+                        WeightKind::Q4K => (span.cols / 256) as usize * 144,
+                        WeightKind::Q6K => (span.cols / 256) as usize * 210,
+                        WeightKind::F32 => return Err(Error::Contract("invalid compact weight kind")),
+                    };
+                    let tb = compact_tile_bytes(span.kind, span.cols)
+                        .ok_or(Error::Contract("invalid compact tile geometry"))?;
+                    let n_tiles = (span.rows / 32) as usize;
+                    let data_bytes = n_tiles * tb;
+                    let meta_bytes = w8a8_meta_bytes(span.kind, span.cols, span.rows);
+                    let mut raw = vec![0u8; span.rows as usize * raw_rb];
+                    file.read_exact(&mut raw)?;
+                    let (w_tiles, w_meta) = w.split_at_mut(data_bytes);
+                    let n_threads = std::thread::available_parallelism()
+                        .map(|n| n.get().min(8))
+                        .unwrap_or(4);
+                    if meta_bytes > 0 {
+                        let ng = (span.cols / 2048) as usize;
+                        let n_pairs = (span.rows / 64) as usize;
+                        let pair_meta_bytes = ng * crate::plan::W8A8_META_PAIR_BYTES;
+                        let pairs_per_chunk = (n_pairs + n_threads - 1) / n_threads;
+                        let raw_ref = &raw;
+                        std::thread::scope(|s| {
+                            let mut t_rest = w_tiles;
+                            let mut m_rest = w_meta;
+                            let mut p0 = 0usize;
+                            while p0 < n_pairs {
+                                let np = (n_pairs - p0).min(pairs_per_chunk);
+                                let (t_slice, tr) = t_rest.split_at_mut(np * 2 * tb);
+                                let (m_slice, mr) = m_rest.split_at_mut(np * pair_meta_bytes);
+                                t_rest = tr;
+                                m_rest = mr;
+                                let r0 = p0 * 64;
+                                s.spawn(move || {
+                                    for lp in 0..np {
+                                        let src64 = &raw_ref[(r0 + lp * 64) * raw_rb..(r0 + (lp + 1) * 64) * raw_rb];
+                                        compact_convert_chunk(
+                                            span.kind,
+                                            span.cols,
+                                            &src64[..32 * raw_rb],
+                                            &mut t_slice[lp * 2 * tb..(lp * 2 + 1) * tb],
+                                        );
+                                        compact_convert_chunk(
+                                            span.kind,
+                                            span.cols,
+                                            &src64[32 * raw_rb..],
+                                            &mut t_slice[(lp * 2 + 1) * tb..(lp + 1) * 2 * tb],
+                                        );
+                                        compute_w8a8_meta_pair(
+                                            span.kind,
+                                            span.cols,
+                                            src64,
+                                            &mut m_slice[lp * pair_meta_bytes..(lp + 1) * pair_meta_bytes],
+                                        );
+                                    }
+                                });
+                                p0 += np;
+                            }
+                        });
+                    } else {
+                        let tiles_per_chunk = (n_tiles + n_threads - 1) / n_threads;
+                        let raw_ref = &raw;
+                        std::thread::scope(|s| {
+                            let mut t_rest = w_tiles;
+                            let mut ti = 0usize;
+                            while ti < n_tiles {
+                                let nt = (n_tiles - ti).min(tiles_per_chunk);
+                                let (t_slice, tr) = t_rest.split_at_mut(nt * tb);
+                                t_rest = tr;
+                                s.spawn(move || {
+                                    for j in 0..nt {
+                                        let src32 = &raw_ref[(ti + j) * 32 * raw_rb..(ti + j + 1) * 32 * raw_rb];
+                                        compact_convert_chunk(
+                                            span.kind,
+                                            span.cols,
+                                            src32,
+                                            &mut t_slice[j * tb..(j + 1) * tb],
+                                        );
+                                    }
+                                });
+                                ti += nt;
+                            }
+                        });
+                    }
+                } else if span.tile {
                     let (raw_rb, tb) = match span.kind {
                         WeightKind::Q4K => ((span.cols / 256) as usize * 144, tile_bytes(span.kind, span.cols).unwrap()),
                         WeightKind::Q6K => ((span.cols / 256) as usize * 210, tile_bytes(span.kind, span.cols).unwrap()),
@@ -356,6 +669,9 @@ impl Runtime {
                 sentinels.push((offset, w[0]));
                 sentinels.push((offset + w.len() - 1, w[w.len() - 1]));
             }
+            if let Some(out) = cache_out {
+                out.write_all(dst)?;
+            }
             Ok(())
         })?;
         let idx = self.attach(b)?;
@@ -407,7 +723,8 @@ impl Runtime {
             | (u32::from(!self.hmx_enabled) << HMX_DISABLE_SHIFT)
             | (u32::from(!self.hmx_gqa_enabled) << GQA_DISABLE_SHIFT)
             | (u32::from(self.fuse_up_enabled) << FUSE_UP_ENABLE_SHIFT)
-            | (u32::from(self.fuse_gate_up_enabled) << FUSE_GATE_UP_ENABLE_SHIFT);
+            | (u32::from(self.fuse_gate_up_enabled) << FUSE_GATE_UP_ENABLE_SHIFT)
+            | (u32::from(!self.w8a8_enabled) << W8A8_DISABLE_SHIFT);
         let mut req = words(&[ABI, wire, count, self.pos]);
         req.extend(words(ids));
         let rows = if all { ids.len() } else { 1 };
@@ -434,8 +751,8 @@ impl Runtime {
         let out = {
             let bytes = &self.response[32..];
             let all_finite = bytes.chunks_exact(4).all(|b| {
-                let x = f32::from_le_bytes(b.try_into().unwrap());
-                x.is_finite()
+                let bits = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                (bits & 0x7f80_0000) != 0x7f80_0000
             });
             if !all_finite {
                 return Err(Error::Contract("non-finite DSP output"));
@@ -468,6 +785,9 @@ impl Runtime {
                 self.pos, self.hvx_workers,
             );
         }
+        if self.prof && count > 1 {
+            self.dump_prof(count);
+        }
         self.pos += count;
         self.poisoned = false;
         Ok((
@@ -499,7 +819,8 @@ impl Runtime {
             | (u32::from(!self.hmx_enabled) << HMX_DISABLE_SHIFT)
             | (u32::from(!self.hmx_gqa_enabled) << GQA_DISABLE_SHIFT)
             | (u32::from(self.fuse_up_enabled) << FUSE_UP_ENABLE_SHIFT)
-            | (u32::from(self.fuse_gate_up_enabled) << FUSE_GATE_UP_ENABLE_SHIFT);
+            | (u32::from(self.fuse_gate_up_enabled) << FUSE_GATE_UP_ENABLE_SHIFT)
+            | (u32::from(!self.w8a8_enabled) << W8A8_DISABLE_SHIFT);
         let mut req = words(&[ABI, wire, count, self.pos]);
         req.extend(words(ids));
         if self.response.len() != 32 {
@@ -524,6 +845,9 @@ impl Runtime {
                 self.pos, self.hvx_workers,
             );
         }
+        if self.prof && count > 1 {
+            self.dump_prof(count);
+        }
         self.pos += count;
         self.poisoned = false;
         Ok(Timing {
@@ -531,6 +855,93 @@ impl Runtime {
             rpc_ms,
             hvx_workers,
         })
+    }
+    /// Evaluate a single decode token and return its greedy argmax token ID
+    /// directly from the cDSP (4-byte payload instead of 522 KB logits).
+    pub fn forward_argmax(&mut self, id: u32) -> Result<(u32, Timing)> {
+        if self.h == 0 || self.poisoned || self.pos >= self.capacity || id >= self.vocab {
+            return Err(Error::Contract("invalid DSP argmax request"));
+        }
+        let mode = ARGMAX_LOGITS;
+        let wire = mode
+            | (self.hvx_workers << WORKER_SHIFT)
+            | (u32::from(!self.hmx_enabled) << HMX_DISABLE_SHIFT)
+            | (u32::from(!self.hmx_gqa_enabled) << GQA_DISABLE_SHIFT)
+            | (u32::from(self.fuse_up_enabled) << FUSE_UP_ENABLE_SHIFT)
+            | (u32::from(self.fuse_gate_up_enabled) << FUSE_GATE_UP_ENABLE_SHIFT)
+            | (u32::from(!self.w8a8_enabled) << W8A8_DISABLE_SHIFT);
+        let req = words(&[ABI, wire, 1, self.pos, id]);
+        if self.response.len() != 36 {
+            self.response.resize(36, 0);
+        }
+        let start = Instant::now();
+        self.poisoned = true;
+        let rc = unsafe {
+            apx_run(
+                self.h,
+                req.as_ptr(),
+                req.len() as i32,
+                self.response.as_mut_ptr(),
+                36,
+            )
+        };
+        if rc == 5 {
+            return Err(Error::Contract("non-finite DSP output"));
+        }
+        status("DSP graph run", rc)?;
+        let rpc_ms = start.elapsed().as_secs_f64() * 1000.;
+        let (dsp_us, hvx_workers) = timing(&self.response, mode, self.hvx_workers)?;
+        let token = u32::from_le_bytes(self.response[32..36].try_into().unwrap());
+        if self.trace {
+            eprintln!(
+                "HTP_TRACE pos={} tokens=1 workers={hvx_workers}/{} dsp_us={dsp_us} rpc_ms={rpc_ms:.3} mode=argmax",
+                self.pos, self.hvx_workers,
+            );
+        }
+        self.pos += 1;
+        self.poisoned = false;
+        Ok((
+            token,
+            Timing {
+                dsp_us,
+                rpc_ms,
+                hvx_workers,
+            },
+        ))
+    }
+    fn dump_prof(&self, tokens: u32) {
+        let req = words(&[ABI, PROF_READ, 0, 0]);
+        let mut out = [0u8; 176];
+        let rc = unsafe {
+            apx_run(
+                self.h,
+                req.as_ptr(),
+                req.len() as i32,
+                out.as_mut_ptr(),
+                out.len() as i32,
+            )
+        };
+        if rc != 0 {
+            eprintln!("HTP_PROF read failed rc=0x{:08x}", rc as u32);
+            return;
+        }
+        let u = |i: usize| -> u64 {
+            let off = 32 + i * 8;
+            u64::from_le_bytes(out[off..off + 8].try_into().unwrap())
+        };
+        let ms = |i: usize| u(i) as f64 / 1000.0;
+        let tot: u64 = (0..11).map(u).sum();
+        eprintln!(
+            "HTP_PROF tok={tokens} w8a8={} sum={:.2}ms gather={:.2} rms={:.2} w8_pack={:.2} w8_pipe={:.2} w8_out={:.2} lin_other={:.2} rope={:.2} gqa={:.2} swiglu={:.2} add={:.2} suffix={:.2} w8_calls={}",
+            u32::from(self.w8a8_enabled),
+            tot as f64 / 1000.0,
+            ms(0), ms(1), ms(2), ms(3), ms(4), ms(5), ms(6), ms(7), ms(8), ms(9), ms(10),
+            u(11),
+        );
+        eprintln!(
+            "HTP_PROF_W8 tok={tokens} dma0={:.2} dma_ovl={:.2} hvx_self={:.2} hvx_wait={:.2} hmx_ovl={:.2} hmx_drain={:.2}",
+            ms(12), ms(13), ms(14), ms(15), ms(16), ms(17),
+        );
     }
     pub fn shutdown(&mut self) -> Result<()> {
         if self.h != 0 {

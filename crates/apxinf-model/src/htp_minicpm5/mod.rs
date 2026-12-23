@@ -2,12 +2,18 @@
 mod gguf;
 mod graph;
 
-use apxinf_core::{Backend, DType, Device, Error, Result, Tensor};
+use apxinf_core::{
+    Backend, DType, Device, Error, NextTokenLogits, Result, Tensor, TokenPenalties, TokenSampler,
+    TokenSelection, TokenSamplingParams,
+};
 use apxinf_htp::{Runtime, WIDE_BATCH};
 use apxinf_loader::ModelConfig;
 use std::{collections::HashMap, path::Path, sync::Arc};
 
-use crate::{LlmInput, LlmTrait, LoadOptions, LoadedModel, ModelPrecision};
+use crate::{
+    llm_trait::{SyncTokenSequence, TokenSequence},
+    GeneratedToken, LlmInput, LlmTrait, LoadOptions, LoadedModel, ModelPrecision,
+};
 use graph::{CAP, MAX_BATCH, VOCAB};
 
 pub(crate) fn factory(
@@ -40,7 +46,22 @@ pub(crate) fn factory(
         ));
     }
     let (file, graph) = graph::load(path)?;
-    let runtime = Runtime::load(file, &graph, "libapxgraph_skel.so")?;
+    let has_compact = graph.weights.iter().any(|w| w.compact);
+    let cache_path = if !has_compact {
+        None
+    } else {
+        match std::env::var_os("APXINF_HTP_CACHE") {
+            Some(v) if v == "0" => None,
+            Some(v) if !v.is_empty() => Some(std::path::PathBuf::from(v)),
+            _ => Some(std::path::PathBuf::from(format!("{}.apxhtp", path.display()))),
+        }
+    };
+    let runtime = Runtime::load_with_cache(
+        file,
+        &graph,
+        "libapxgraph_skel.so",
+        cache_path.as_deref(),
+    )?;
     Ok(LoadedModel::Text {
         model: Box::new(Model {
             runtime,
@@ -105,20 +126,8 @@ impl LlmTrait for Model {
         }
         self.validate(input.token_ids, 0)?;
         let ids = input.token_ids;
-        let wide = ids.len() % WIDE_BATCH == 0;
-        let width = if wide { WIDE_BATCH } else { MAX_BATCH };
-        // Keep the established width of the final, logits-producing chunk.
-        let last_start = (ids.len() - 1) / width * width;
-        let (mut prefix, last) = ids.split_at(last_start);
-        if !wide && !prefix.is_empty() {
-            // Keep the narrow first chunk: a wide call at position zero
-            // selects a different fused GQA/output-projection path.
-            let (first, rest) = prefix.split_at(MAX_BATCH);
-            self.runtime.forward_prefix(first)?;
-            prefix = rest;
-        }
-        // Interior cache-only chunks can share a weight pass without changing
-        // the native graph's 64-row attention blocks or absolute positions.
+        let last_start = (ids.len() - 1) / WIDE_BATCH * WIDE_BATCH;
+        let (prefix, last) = ids.split_at(last_start);
         for chunk in prefix.chunks(WIDE_BATCH) {
             self.runtime.forward_prefix(chunk)?;
         }
@@ -141,5 +150,67 @@ impl LlmTrait for Model {
 
     fn vocab_size(&self) -> usize {
         VOCAB as usize
+    }
+
+    fn token_sequence<'a>(
+        &'a mut self,
+        first: Tensor,
+        sampler: Box<dyn TokenSampler>,
+        params: &TokenSamplingParams,
+        prompt_end: u32,
+    ) -> Result<Box<dyn TokenSequence + 'a>> {
+        if matches!(params.selection, TokenSelection::Greedy)
+            && params.penalties == TokenPenalties::default()
+            && !params.return_logprob
+        {
+            Ok(Box::new(HtpGreedyTokenSequence {
+                model: self,
+                first: Some(first),
+                sampler,
+                previous: None,
+                position: prompt_end,
+            }))
+        } else {
+            Ok(Box::new(SyncTokenSequence::new(
+                self, first, sampler, prompt_end,
+            )))
+        }
+    }
+}
+
+struct HtpGreedyTokenSequence<'a> {
+    model: &'a mut Model,
+    first: Option<Tensor>,
+    sampler: Box<dyn TokenSampler>,
+    previous: Option<GeneratedToken>,
+    position: u32,
+}
+
+impl TokenSequence for HtpGreedyTokenSequence<'_> {
+    fn next(&mut self, _lookahead: bool) -> Result<GeneratedToken> {
+        let token = if let Some(first) = self.first.take() {
+            let sample = self
+                .sampler
+                .sample(NextTokenLogits::last(&first, VOCAB as usize)?)?;
+            GeneratedToken {
+                token_id: sample.token_id,
+                logprob: sample.logprob,
+            }
+        } else {
+            let prev_id = self.previous.unwrap().token_id;
+            self.model.validate(&[prev_id], self.position)?;
+            let (token_id, _) = self.model.runtime.forward_argmax(prev_id)?;
+            self.position += 1;
+            GeneratedToken {
+                token_id,
+                logprob: None,
+            }
+        };
+        self.previous = Some(token);
+        Ok(token)
+    }
+
+    fn finish(self: Box<Self>, _published: usize) -> Result<()> {
+        Ok(())
     }
 }

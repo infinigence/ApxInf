@@ -2,11 +2,16 @@
 #include "graph.h"
 #include "hvx_pool.h"
 #include "hmx_prefill.h"
+#include "hmx_w8a8.h"
 #include "gqa_decode_d3.h"
 #include "platform.h"
 #include <qurt_thread.h>
 #include <qurt_sem.h>
 #include <qurt_hvx.h>
+#include <HAP_perf.h>
+#if defined(__hexagon__)
+#include <hexagon_protos.h>
+#endif
 
 #define WORKER_STACK (32u * 1024u)
 #define ROW_ALIGNMENT 32u // 128-byte boundaries for F32 outputs
@@ -18,7 +23,11 @@ enum { JOB_LINEAR = 0, JOB_GQA_DECODE = 1, JOB_GQA_BATCH = 2, JOB_SWIGLU_BATCH =
        JOB_TILE_MULTI = 12, JOB_GQA_PREP = 13, JOB_GQA_COMP = 14,
        JOB_HMX_GQA_PREP = 15, JOB_HMX_GQA_SOFT = 16, JOB_HMX_GQA_OUT = 17,
        JOB_HMX_GQA_OLD = 18,
-       JOB_HMX_UP_SWIGLU = 22, JOB_HMX_GATE_UP_SWIGLU = 23 };
+       JOB_HMX_UP_SWIGLU = 22, JOB_HMX_GATE_UP_SWIGLU = 23,
+       JOB_HMX_W8A8_PACK = 24, JOB_HMX_W8A8_RESCALE = 25,
+       JOB_HMX_W8A8_OUT = 26, JOB_HMX_W8A8_GU_SWIGLU = 27,
+       JOB_HMX_GQA_SOFT_WIDE = 28, JOB_HMX_GQA_OUT_WIDE = 29,
+       JOB_HMX_W8A8_RMS_PACK = 30 };
 enum hmx_epilogue { HMX_STORE_F32, HMX_UP_SWIGLU, HMX_GATE_UP_SWIGLU };
 struct r16_stage {
     uint8_t *act;
@@ -49,15 +58,22 @@ struct job {
     unsigned q_stride, k_stride, v_stride;
     unsigned act_half_bytes;
     const struct apx_hmx_gqa_plan *gplan;
+    const struct apx_hmx_w8a8_plan *w8p;
+    const struct apx_hmx_w8a8_gu_plan *w8gu;
+    int w8_write_fp32;
+    uint8_t *w8_dst, *w8_bias;
+    const uint8_t *w8_meta;
+    float *w8_dw;
     unsigned gkh, ghalf;
 };
 struct worker {
     qurt_thread_t tid;
     qurt_sem_t next, done;
     struct job job;
-    int lock, stop, err;
+    int lock, stop, park, err;
 };
 static struct worker workers[APX_MAX_HVX_WORKERS - 1];
+static unsigned pool_alive;
 static _Alignas(128) uint8_t stacks[APX_MAX_HVX_WORKERS - 1][WORKER_STACK];
 // Packed Q8 activations for the Q4_K header layout. Batch calls use up to 32
 // tokens of at most 2048 columns (8 blocks each).
@@ -73,7 +89,7 @@ static int pack_cache_valid;
 // Tile kernels keep broadcast activation packs in VTCM. Adjacent projections
 // sharing one activation vector reuse them until any other tape op runs.
 static const float *tile_cache_x;
-static unsigned tile_cache_cols, tile_cache_tokens, tile_cache_x_stride;
+static unsigned tile_cache_cols, tile_cache_tokens, tile_cache_x_stride, tile_cache_layout;
 static int tile_cache_valid;
 // HMX prefill activation cache lives in the lower VTCM region; the tile path
 // and HMX path invalidate each other because both reuse offset 0.
@@ -92,7 +108,11 @@ static unsigned hmx_pend_tokens, hmx_pend_x_stride;
 static unsigned hmx_pend_act_off, hmx_pend_out_off;
 static int hmx_enabled = 1;
 static int hmx_gqa_enabled = 1;
+static int hmx_w8a8_enabled = 1;
 static int hmx_unavailable;
+static const float *w8_cache_x;
+static unsigned w8_cache_cols, w8_cache_tokens, w8_cache_x_stride;
+static int w8_cache_valid;
 static uint8_t *tile_vtcm;
 static size_t tile_vtcm_bytes;
 static struct apx_tile_spec tile_multi_specs[APX_TILE_MULTI_MAX];
@@ -102,7 +122,11 @@ void apx_hvx_pool_pack_reset(void) {
     pack_cache_valid = 0;
     tile_cache_valid = 0;
     hmx_cache_valid = 0;
+    w8_cache_valid = 0;
     hmx_handoff_valid = 0;
+}
+void apx_hvx_pool_set_w8a8(int allow_w8a8) {
+    hmx_w8a8_enabled = allow_w8a8 != 0;
 }
 void apx_hvx_pool_handoff_arm(void) {
     hmx_handoff_x = hmx_pend_x;
@@ -126,17 +150,22 @@ static uint8_t *tile_lane_slot(unsigned lane) {
 static void worker_main(void *arg) {
     struct worker *w = arg;
     const unsigned lane = (unsigned)(w - workers) + 1u;
-    w->lock = qurt_hvx_try_lock(QURT_HVX_MODE_128B);
-    qurt_sem_up(&w->done);
-    if (w->lock) {
-        qurt_thread_exit(0); // No context was acquired to release.
-        return;
-    }
     for (;;) {
-        qurt_sem_down(&w->next);
-        if (w->stop) break;
-        const struct job j = w->job;
-        w->err = 0;
+        w->lock = qurt_hvx_try_lock(QURT_HVX_MODE_128B);
+        qurt_sem_up(&w->done);
+        if (w->lock) {
+            qurt_sem_down(&w->next);
+            if (w->stop) {
+                qurt_thread_exit(0);
+                return;
+            }
+            continue;
+        }
+        for (;;) {
+            qurt_sem_down(&w->next);
+            if (w->stop || w->park) break;
+            const struct job j = w->job;
+            w->err = 0;
         if (j.kind == JOB_HMX_GQA_PREP) {
             apx_hmx_gqa_prep_range((uint8_t *)(uintptr_t)j.actv, j.gplan,
                                    j.x, j.k, j.v, j.first, j.end);
@@ -154,6 +183,13 @@ static void worker_main(void *arg) {
                 apx_hmx_gqa_out_range(j.actv, j.gplan, j.out, j.gkh, j.ghalf,
                                       j.first, j.end);
             __asm__ volatile("syncht" ::: "memory");
+        } else if (j.kind == JOB_HMX_GQA_SOFT_WIDE) {
+            apx_hmx_gqa_soft_wide_range((uint8_t *)(uintptr_t)j.actv, j.gplan,
+                                        lane, j.first, j.end);
+            __asm__ volatile("syncht" ::: "memory");
+        } else if (j.kind == JOB_HMX_GQA_OUT_WIDE) {
+            apx_hmx_gqa_out_wide_range(j.actv, j.gplan, j.out, j.first, j.end);
+            __asm__ volatile("syncht" ::: "memory");
         } else if (j.kind == JOB_HMX_GQA_OLD) {
             apx_gqa_old_pair_lane(j.out, j.x, j.k, j.v, gqa_scratch[lane],
                                   j.hq, j.hk, j.pos0, j.tokens, j.x_stride,
@@ -167,6 +203,31 @@ static void worker_main(void *arg) {
             else
                 apx_hmx_pack_range(j.x, j.cols, act, j.tokens, j.x_stride,
                                    j.first, j.end);
+            __asm__ volatile("syncht" ::: "memory");
+        } else if (j.kind == JOB_HMX_W8A8_PACK) {
+            apx_hmx_w8a8_pack_act_range(j.x, j.cols, j.tokens, j.x_stride,
+                                        j.w8_dst, j.w8_dw, j.gkh,
+                                        j.first, j.end);
+            __asm__ volatile("syncht" ::: "memory");
+        } else if (j.kind == JOB_HMX_W8A8_RESCALE) {
+            apx_hmx_w8a8_rescale_range(j.actv, j.w8_dst, j.w8_dw, j.w8_bias,
+                                       j.w8_meta, j.w8p, j.gkh, j.ghalf,
+                                       j.first, j.end);
+            __asm__ volatile("syncht" ::: "memory");
+        } else if (j.kind == JOB_HMX_W8A8_OUT) {
+            apx_hmx_w8a8_out_range(j.out, j.out_stride, j.actv,
+                                   (const float *)j.w, (const float *)j.w8_dw,
+                                   j.w8p, j.first, j.end, j.w8_write_fp32);
+            __asm__ volatile("syncht" ::: "memory");
+        } else if (j.kind == JOB_HMX_W8A8_RMS_PACK) {
+            apx_hmx_w8a8_rms_pack_range(j.x, j.w, j.cols, j.eps, j.tokens,
+                                        j.x_stride, j.w8_dst, j.w8_dw,
+                                        j.gkh, j.first, j.end);
+            __asm__ volatile("syncht" ::: "memory");
+        } else if (j.kind == JOB_HMX_W8A8_GU_SWIGLU) {
+            apx_hmx_w8a8_gu_swiglu_pack_range(j.out, j.out_stride, j.w8_write_fp32,
+                                              (uint8_t *)(uintptr_t)j.actv, j.w8gu,
+                                              lane, j.first, j.end);
             __asm__ volatile("syncht" ::: "memory");
         } else if (j.kind == JOB_HMX_DEQ) {
             uint8_t *dst = (uint8_t *)(uintptr_t)j.actv;
@@ -188,6 +249,7 @@ static void worker_main(void *arg) {
         } else if (j.kind == JOB_GQA_DECODE) {
             d3_gqa_lane_decode(j.out, j.x, j.k, j.v, gqa_scratch[lane],
                                j.hq, j.hk, j.d, j.visible, lane, lanes);
+            __asm__ volatile("syncht" ::: "memory");
         } else if (j.kind == JOB_GQA_BATCH) {
             apx_gqa_lane_batch(j.out, j.x, j.k, j.v, gqa_scratch[lane],
                                j.hq, j.hk, j.d, j.pos0, j.tokens,
@@ -230,17 +292,26 @@ static void worker_main(void *arg) {
             const unsigned u1 = (unsigned)(((uint64_t)total * (lane + 1u)) / lanes);
             apx_tile_pack_vtcm_flat(j.x, j.cols, (void *)(uintptr_t)j.actv,
                                     (size_t)j.act_stride,
-                                    j.tokens, j.x_stride, u0, u1);
-        } else if (j.layout == 4) {
+                                    j.tokens, j.x_stride, u0, u1, j.layout);
+        } else if (j.layout == 4 || j.layout == 5) {
             if (j.tokens == 1)
-                w->err = apx_tile_linear_vtcm(j.out, j.actv, j.weights, j.cols,
+                w->err = (j.layout == 5)
+                    ? apx_compact_linear_vtcm(j.out, j.actv, j.weights, j.cols,
                                               j.type, j.first, j.end,
-                                              j.tile_slot, j.lane);
+                                              j.tile_slot, j.lane)
+                    : apx_tile_linear_vtcm(j.out, j.actv, j.weights, j.cols,
+                                           j.type, j.first, j.end,
+                                           j.tile_slot, j.lane);
             else
-                w->err = apx_tile_linear_vtcm_batch(
-                    j.out, j.actv, (uint32_t)j.act_stride, j.weights, j.cols,
-                    j.type, j.first, j.end, j.tokens, j.out_stride,
-                    j.tile_slot, j.lane);
+                w->err = (j.layout == 5)
+                    ? apx_compact_linear_vtcm_batch(
+                          j.out, j.actv, (uint32_t)j.act_stride, j.weights, j.cols,
+                          j.type, j.first, j.end, j.tokens, j.out_stride,
+                          j.tile_slot, j.lane)
+                    : apx_tile_linear_vtcm_batch(
+                          j.out, j.actv, (uint32_t)j.act_stride, j.weights, j.cols,
+                          j.type, j.first, j.end, j.tokens, j.out_stride,
+                          j.tile_slot, j.lane);
         } else if (j.tokens == 1) {
             if (j.layout == 2)
                 apx_linear_q8_hdr(j.out, j.pack, j.weights, j.cols, j.first, j.end);
@@ -264,8 +335,20 @@ static void worker_main(void *arg) {
                              j.tokens, j.x_stride, j.out_stride);
         }
         qurt_sem_up(&w->done);
+        }
+        const int ul = qurt_hvx_unlock();
+        w->lock = ul;
+        if (w->stop) {
+            qurt_thread_exit(ul);
+            return;
+        }
+        qurt_sem_up(&w->done);
+        qurt_sem_down(&w->next);
+        if (w->stop) {
+            qurt_thread_exit(ul);
+            return;
+        }
     }
-    qurt_thread_exit(qurt_hvx_unlock());
 }
 
 static void destroy_semaphores(struct worker *w) {
@@ -285,20 +368,48 @@ static int reap(struct worker *w) {
     return exit_status;
 }
 
-int apx_hvx_pool_end(void) {
+void apx_hvx_pool_shutdown(void) {
     const int hrc = apx_hmx_worker_stop();
     if (hrc && !broken) broken = hrc;
-    for (unsigned i = 0; i + 1 < lanes; ++i) {
+    for (unsigned i = 0; i < pool_alive; ++i) {
         workers[i].stop = 1;
+        workers[i].park = 0;
         qurt_sem_up(&workers[i].next);
     }
-    for (unsigned i = 0; i + 1 < lanes; ++i) (void)reap(&workers[i]);
+    for (unsigned i = 0; i < pool_alive; ++i) (void)reap(&workers[i]);
+    pool_alive = 0;
     lanes = 1;
     pack_cache_valid = 0;
     tile_cache_valid = 0;
     hmx_cache_valid = 0;
+    w8_cache_valid = 0;
     hmx_handoff_valid = 0;
     hmx_unavailable = 0;
+}
+
+int apx_hvx_pool_end(void) {
+    const int hrc = apx_hmx_worker_stop();
+    if (hrc && !broken) broken = hrc;
+    if (broken) {
+        apx_hvx_pool_shutdown();
+        return broken;
+    }
+    for (unsigned i = 0; i + 1 < lanes; ++i) {
+        workers[i].park = 1;
+        qurt_sem_up(&workers[i].next);
+    }
+    for (unsigned i = 0; i + 1 < lanes; ++i) {
+        qurt_sem_down(&workers[i].done);
+        if (workers[i].lock && !broken) broken = workers[i].lock;
+    }
+    lanes = 1;
+    pack_cache_valid = 0;
+    tile_cache_valid = 0;
+    hmx_cache_valid = 0;
+    w8_cache_valid = 0;
+    hmx_handoff_valid = 0;
+    hmx_unavailable = 0;
+    if (broken) apx_hvx_pool_shutdown();
     return broken;
 }
 
@@ -318,6 +429,7 @@ int apx_hvx_pool_begin(unsigned requested, int allow_hmx, int allow_gqa,
     hmx_gqa_enabled = allow_gqa != 0;
     hmx_unavailable = 0;
     hmx_cache_valid = 0;
+    w8_cache_valid = 0;
     hmx_handoff_valid = 0;
     if (requested == 1) {
         *active = 1;
@@ -325,10 +437,39 @@ int apx_hvx_pool_begin(unsigned requested, int allow_hmx, int allow_gqa,
         tile_cache_valid = 0;
         return 0;
     }
+    const unsigned want = requested - 1u;
+    if (pool_alive == want) {
+        for (unsigned i = 0; i < pool_alive; ++i) {
+            workers[i].park = 0;
+            qurt_sem_up(&workers[i].next);
+        }
+        unsigned ok = 1u;
+        for (unsigned i = 0; i < pool_alive; ++i) {
+            qurt_sem_down(&workers[i].done);
+            if (workers[i].lock) {
+                apx_hvx_pool_shutdown();
+                ok = 0u;
+                break;
+            }
+            ++ok;
+        }
+        if (ok == requested) {
+            lanes = ok;
+            *active = lanes;
+            pack_cache_valid = 0;
+            tile_cache_valid = 0;
+            hmx_cache_valid = 0;
+            w8_cache_valid = 0;
+            return 0;
+        }
+    } else if (pool_alive > 0) {
+        apx_hvx_pool_shutdown();
+    }
     const int priority = qurt_thread_get_priority(qurt_thread_get_id());
-    for (unsigned i = 0; i + 1 < requested; ++i) {
+    for (unsigned i = 0; i < want; ++i) {
         struct worker *w = &workers[i];
         w->stop = 0;
+        w->park = 0;
         // QuRT's default initialization is one, not zero. Empty rendezvous
         // prevent a worker from picking up an unpublished job, or the caller
         // from consuming an output row before the worker has written it.
@@ -348,15 +489,22 @@ int apx_hvx_pool_begin(unsigned requested, int allow_hmx, int allow_gqa,
         }
         qurt_sem_down(&w->done);
         if (w->lock) {
-            if (reap(w)) return apx_hvx_pool_end();
+            w->stop = 1;
+            qurt_sem_up(&w->next);
+            if (reap(w)) {
+                apx_hvx_pool_shutdown();
+                return broken;
+            }
             break;
         }
+        ++pool_alive;
         ++lanes;
     }
     *active = lanes;
     pack_cache_valid = 0;
     tile_cache_valid = 0;
     hmx_cache_valid = 0;
+    w8_cache_valid = 0;
     return 0;
 }
 
@@ -366,12 +514,13 @@ static unsigned row_boundary(unsigned rows, unsigned lane) {
 
 static void tile_pack_parallel(const float *x, unsigned cols, uint8_t *base,
                                size_t act_stride, unsigned tokens,
-                               unsigned x_stride) {
+                               unsigned x_stride, unsigned layout) {
     hmx_cache_valid = 0;
+    w8_cache_valid = 0;
     const unsigned total = tokens * (cols / 32u);
     if (lanes <= 1) {
         apx_tile_pack_vtcm_flat(x, cols, base, act_stride, tokens, x_stride,
-                                0, total);
+                                0, total, layout);
         return;
     }
     for (unsigned i = 1; i < lanes; ++i) {
@@ -380,11 +529,11 @@ static void tile_pack_parallel(const float *x, unsigned cols, uint8_t *base,
         w->job = (struct job){
             .kind = JOB_TILE_PACK, .x = x, .cols = cols, .actv = base,
             .act_stride = (unsigned)act_stride, .tokens = tokens,
-            .x_stride = x_stride};
+            .x_stride = x_stride, .layout = layout};
         qurt_sem_up(&w->next);
     }
     const unsigned u1 = (unsigned)(((uint64_t)total) / lanes);
-    apx_tile_pack_vtcm_flat(x, cols, base, act_stride, tokens, x_stride, 0, u1);
+    apx_tile_pack_vtcm_flat(x, cols, base, act_stride, tokens, x_stride, 0, u1, layout);
     for (unsigned i = 1; i < lanes; ++i) {
         qurt_sem_down(&workers[i - 1].done);
         const int werr = workers[i - 1].err;
@@ -393,25 +542,27 @@ static void tile_pack_parallel(const float *x, unsigned cols, uint8_t *base,
 }
 
 static int tile_prepare_act(const float *x, unsigned cols, unsigned tokens,
-                            unsigned x_stride) {
+                            unsigned x_stride, unsigned layout) {
     const size_t ab = apx_tile_act_bytes(cols);
     if (!ab) return -1;
     if (tile_cache_valid && tile_cache_x == x && tile_cache_cols == cols &&
-        tile_cache_tokens == tokens && tile_cache_x_stride == x_stride)
+        tile_cache_tokens == tokens && tile_cache_x_stride == x_stride &&
+        tile_cache_layout == layout)
         return 0;
     if ((size_t)tokens * ab > tile_vtcm_capacity()) return 1;
-    tile_pack_parallel(x, cols, tile_vtcm, ab, tokens, x_stride);
+    tile_pack_parallel(x, cols, tile_vtcm, ab, tokens, x_stride, layout);
     tile_cache_x = x;
     tile_cache_cols = cols;
     tile_cache_tokens = tokens;
     tile_cache_x_stride = x_stride;
+    tile_cache_layout = layout;
     tile_cache_valid = 1;
     return 0;
 }
 
 static void tile_dispatch(float *out, const uint8_t *weights, unsigned cols,
                           unsigned rows, unsigned type, unsigned tokens,
-                          unsigned out_stride) {
+                          unsigned out_stride, unsigned layout) {
     const unsigned ab = (unsigned)apx_tile_act_bytes(cols);
     for (unsigned i = 1; i < lanes; ++i) {
         struct worker *w = &workers[i - 1];
@@ -420,18 +571,25 @@ static void tile_dispatch(float *out, const uint8_t *weights, unsigned cols,
             .kind = JOB_LINEAR, .out = out, .weights = weights, .cols = cols,
             .first = row_boundary(rows, i), .end = row_boundary(rows, i + 1),
             .type = type, .tokens = tokens, .x_stride = 0,
-            .out_stride = out_stride, .layout = 4, .actv = tile_vtcm,
+            .out_stride = out_stride, .layout = layout, .actv = tile_vtcm,
             .act_stride = ab, .tile_slot = tile_lane_slot(i), .lane = i};
         qurt_sem_up(&w->next);
     }
     int rc;
     if (tokens == 1)
-        rc = apx_tile_linear_vtcm(out, tile_vtcm, weights, cols, type, 0,
-                                  row_boundary(rows, 1), tile_lane_slot(0), 0);
+        rc = (layout == 5)
+            ? apx_compact_linear_vtcm(out, tile_vtcm, weights, cols, type, 0,
+                                      row_boundary(rows, 1), tile_lane_slot(0), 0)
+            : apx_tile_linear_vtcm(out, tile_vtcm, weights, cols, type, 0,
+                                   row_boundary(rows, 1), tile_lane_slot(0), 0);
     else
-        rc = apx_tile_linear_vtcm_batch(out, tile_vtcm, ab, weights, cols, type,
-                                        0, row_boundary(rows, 1), tokens,
-                                        out_stride, tile_lane_slot(0), 0);
+        rc = (layout == 5)
+            ? apx_compact_linear_vtcm_batch(out, tile_vtcm, ab, weights, cols, type,
+                                            0, row_boundary(rows, 1), tokens,
+                                            out_stride, tile_lane_slot(0), 0)
+            : apx_tile_linear_vtcm_batch(out, tile_vtcm, ab, weights, cols, type,
+                                         0, row_boundary(rows, 1), tokens,
+                                         out_stride, tile_lane_slot(0), 0);
     if (rc && !broken) broken = rc;
     for (unsigned i = 1; i < lanes; ++i) {
         qurt_sem_down(&workers[i - 1].done);
@@ -441,13 +599,14 @@ static void tile_dispatch(float *out, const uint8_t *weights, unsigned cols,
 }
 
 static void tile_linear_rows(float *out, const float *x, const uint8_t *weights,
-                             unsigned cols, unsigned rows, unsigned type) {
-    const int rc = tile_prepare_act(x, cols, 1, 0);
+                             unsigned cols, unsigned rows, unsigned type,
+                             unsigned layout) {
+    const int rc = tile_prepare_act(x, cols, 1, 0, layout);
     if (rc) {
         if (!broken) broken = -1;
         return;
     }
-    tile_dispatch(out, weights, cols, rows, type, 1, 0);
+    tile_dispatch(out, weights, cols, rows, type, 1, 0, layout);
 }
 
 static unsigned tile_multi_boundary(unsigned lane, const unsigned *tiles,
@@ -479,7 +638,9 @@ static int tile_multi_lane(unsigned lane) {
     unsigned long long total_tiles = 0, total_bytes = 0;
     for (unsigned s = 0; s < count; ++s) {
         if (tile_multi_specs[s].cols != cols) return -1;
-        tb[s] = (unsigned)apx_tile_bytes(tile_multi_specs[s].type, cols);
+        tb[s] = (unsigned)((tile_multi_specs[s].layout == 5u)
+            ? apx_compact_tile_bytes(tile_multi_specs[s].type, cols)
+            : apx_tile_bytes(tile_multi_specs[s].type, cols));
         if (!tb[s]) return -1;
         tiles[s] = tile_multi_specs[s].rows / APX_TILE_ROWS;
         total_tiles += tiles[s];
@@ -498,10 +659,15 @@ static int tile_multi_lane(unsigned lane) {
         const unsigned b = g1 < s1 ? g1 : s1;
         if (a >= b) continue;
         const struct apx_tile_spec *sp = &tile_multi_specs[s];
-        rc = apx_tile_linear_vtcm(sp->out, tile_vtcm, sp->weights, cols,
-                                  sp->type, (a - s0) * APX_TILE_ROWS,
-                                  (b - s0) * APX_TILE_ROWS,
-                                  tile_lane_slot(lane), lane);
+        rc = (sp->layout == 5u)
+            ? apx_compact_linear_vtcm(sp->out, tile_vtcm, sp->weights, cols,
+                                      sp->type, (a - s0) * APX_TILE_ROWS,
+                                      (b - s0) * APX_TILE_ROWS,
+                                      tile_lane_slot(lane), lane)
+            : apx_tile_linear_vtcm(sp->out, tile_vtcm, sp->weights, cols,
+                                   sp->type, (a - s0) * APX_TILE_ROWS,
+                                   (b - s0) * APX_TILE_ROWS,
+                                   tile_lane_slot(lane), lane);
     }
     return rc;
 }
@@ -514,7 +680,7 @@ void apx_hvx_linear_rows_tile_multi(const float *x,
     const unsigned cols = specs[0].cols;
     for (unsigned s = 1; s < count; ++s)
         if (specs[s].cols != cols) return;
-    const int rc = tile_prepare_act(x, cols, 1, 0);
+    const int rc = tile_prepare_act(x, cols, 1, 0, specs[0].layout);
     if (rc) {
         if (!broken) broken = -1;
         return;
@@ -535,6 +701,16 @@ void apx_hvx_linear_rows_tile_multi(const float *x,
         const int werr = workers[i - 1].err;
         if (werr && !broken) broken = werr;
     }
+}
+
+static inline void hvx_l2fetch_meta(const uint8_t *meta, unsigned pair0,
+                                    unsigned np, unsigned n_groups) {
+    if (!meta || !np) return;
+    const uint8_t *p = meta + (size_t)pair0 * n_groups * APX_W8A8_META_PAIR_BYTES;
+    const unsigned h = np * n_groups;
+    const uint64_t ctrl = Q6_P_combine_RR((int)APX_W8A8_META_PAIR_BYTES,
+        Q6_R_combine_RlRl((int)APX_W8A8_META_PAIR_BYTES, (int)h));
+    Q6_l2fetch_AP((void *)(uintptr_t)p, ctrl);
 }
 
 static unsigned hmx_lane_unit(unsigned total, unsigned lane) {
@@ -737,6 +913,7 @@ static int hmx_prepare_linear(const float *x, unsigned tokens, unsigned x_stride
         }
     }
     tile_cache_valid = 0;
+    w8_cache_valid = 0;
     if (!(hmx_cache_valid && hmx_cache_x == x && hmx_cache_cols == p->cols &&
           hmx_cache_tokens == tokens && hmx_cache_x_stride == x_stride &&
           hmx_cache_act_off == p->act_off)) {
@@ -764,7 +941,8 @@ static int hmx_try_linear(float *out, const float *x, const uint8_t *weights,
     if (cols != 2048u && cols != 6144u) return -1;
     if (type != APX_Q4_K && type != APX_Q6_K) return -1;
     if (!rows || (rows % 32u) || rows > 6144u) return -1;
-    if ((((uintptr_t)out | (uintptr_t)x | (uintptr_t)weights | (uintptr_t)tile_vtcm) & 127u) ||
+    if ((((uintptr_t)out | (uintptr_t)x | (uintptr_t)weights) & 127u) ||
+        ((uintptr_t)tile_vtcm & 2047u) ||
         ((x_stride | out_stride) & 31u)) return -1;
     handoff = handoff && epilogue == HMX_STORE_F32 && cols == 6144u && rows == 2048u &&
               tokens == hmx_handoff_tokens && x == hmx_handoff_x &&
@@ -807,23 +985,24 @@ static int hmx_try_linear(float *out, const float *x, const uint8_t *weights,
 }
 
 int apx_hmx_up_swiglu(float *gate, const float *x, const uint8_t *weights,
-                       unsigned tokens, unsigned stride) {
+                       unsigned tokens, unsigned x_stride, unsigned out_stride) {
     return hmx_try_linear(gate, x, weights, 2048u, 6144u, APX_Q4_K,
-                          tokens, stride, stride, HMX_UP_SWIGLU);
+                          tokens, x_stride, out_stride, HMX_UP_SWIGLU);
 }
 
 int apx_hmx_gate_up_swiglu(float *out, const float *x, const uint8_t *gate,
-                            const uint8_t *up, unsigned tokens, unsigned stride,
-                            int handoff) {
+                            const uint8_t *up, unsigned tokens,
+                            unsigned x_stride, unsigned out_stride, int handoff) {
     if (!hmx_enabled || hmx_unavailable) return -1;
     if (!gate || !up || !tile_vtcm ||
         (((uintptr_t)out | (uintptr_t)x | (uintptr_t)gate |
-          (uintptr_t)up | (uintptr_t)tile_vtcm) & 127u) || (stride & 31u))
+          (uintptr_t)up | (uintptr_t)tile_vtcm) & 127u) ||
+        ((x_stride | out_stride) & 31u))
         return -1;
     struct apx_hmx_plan p;
     size_t gate_off;
     if (apx_hmx_gate_up_plan(tile_vtcm_bytes, tokens, &p, &gate_off) ||
-        hmx_prepare_linear(x, tokens, stride, &p)) return -1;
+        hmx_prepare_linear(x, tokens, x_stride, &p)) return -1;
     uint8_t *gate_tiles = tile_vtcm + gate_off;
     // Share the weight pipeline, but publish FP32 only after both passes succeed.
     if (hmx_pipe_exec(gate, &p, gate_tiles, up, tile_vtcm + p.out_off)) {
@@ -833,12 +1012,455 @@ int apx_hmx_gate_up_swiglu(float *out, const float *x, const uint8_t *gate,
     if (handoff) {
         hmx_pend_x = out;
         hmx_pend_tokens = tokens;
-        hmx_pend_x_stride = stride;
+        hmx_pend_x_stride = out_stride;
         hmx_pend_act_off = p.out_off;
         hmx_pend_out_off = p.act_off;
     }
-    hmx_out_parallel(out, stride, tokens, &p, HMX_GATE_UP_SWIGLU, gate_tiles,
+    hmx_out_parallel(out, out_stride, tokens, &p, HMX_GATE_UP_SWIGLU, gate_tiles,
                      handoff);
+    return 0;
+}
+
+static int hmx_w8a8_try_linear(float *out, const float *x, const uint8_t *weights,
+                               unsigned cols, unsigned rows, unsigned type,
+                               unsigned tokens, unsigned x_stride, unsigned out_stride,
+                               int add_inplace, unsigned layout) {
+    if (!hmx_w8a8_enabled || !hmx_enabled || hmx_unavailable) return -1;
+    if (layout != 4u && layout != 5u) return -1;
+    if (tokens < 2u || tokens > 256u) return -1;
+    if (cols != 2048u && cols != 6144u) return -1;
+    if (type != APX_Q4_K && type != APX_Q6_K) return -1;
+    if (!rows || (rows % 64u) || rows > 6144u) return -1;
+    if ((((uintptr_t)out | (uintptr_t)x | (uintptr_t)weights) & 127u) ||
+        ((uintptr_t)tile_vtcm & 2047u) ||
+        ((x_stride | out_stride) & 31u)) return -1;
+
+    struct apx_hmx_w8a8_plan p;
+    if (apx_hmx_w8a8_plan_compute(cols, rows, type, tile_vtcm_bytes, tokens, layout, &p))
+        return -1;
+    if (!apx_hmx_worker_started()) {
+        if (apx_hmx_worker_start(tile_vtcm)) {
+            hmx_unavailable = 1;
+            return -1;
+        }
+    }
+    tile_cache_valid = 0;
+    hmx_cache_valid = 0;
+    uint8_t *act_vtcm = tile_vtcm + p.act_off;
+    float *da_vtcm = (float *)(tile_vtcm + p.da_off);
+    uint8_t *out_vtcm = tile_vtcm + p.out_off;
+    float *dw_vtcm = (float *)(tile_vtcm + p.dw_off);
+    uint8_t *bias_vtcm = tile_vtcm + p.bias_off;
+
+    if (!(w8_cache_valid && w8_cache_x == x && w8_cache_cols == cols &&
+          w8_cache_tokens == tokens && w8_cache_x_stride == x_stride)) {
+        const uint64_t _w8p0 = HAP_perf_get_time_us();
+        const unsigned total = p.n_row_tiles_64 * p.n_groups * 16u;
+        for (unsigned i = 1; i < lanes; ++i) {
+            struct worker *w = &workers[i - 1];
+            w->err = 0;
+            w->job = (struct job){
+                .kind = JOB_HMX_W8A8_PACK, .x = x, .cols = cols,
+                .tokens = tokens, .x_stride = x_stride,
+                .w8_dst = act_vtcm, .w8_dw = da_vtcm, .gkh = p.n_row_tiles_64,
+                .first = hmx_lane_unit(total, i),
+                .end = hmx_lane_unit(total, i + 1)};
+            qurt_sem_up(&w->next);
+        }
+        apx_hmx_w8a8_pack_act_range(x, cols, tokens, x_stride, act_vtcm, da_vtcm,
+                                    p.n_row_tiles_64, 0, hmx_lane_unit(total, 1));
+        __asm__ volatile("syncht" ::: "memory");
+        hmx_wait_hvx_workers();
+        apx_prof[2] += HAP_perf_get_time_us() - _w8p0;
+        w8_cache_x = x;
+        w8_cache_cols = cols;
+        w8_cache_tokens = tokens;
+        w8_cache_x_stride = x_stride;
+        w8_cache_valid = 1;
+    }
+
+    const uint64_t _w8m0 = HAP_perf_get_time_us();
+    uint8_t *wbuf[2] = {tile_vtcm + p.wbuf_off[0], tile_vtcm + p.wbuf_off[1]};
+    uint8_t *cbuf[2] = {tile_vtcm + p.cbuf_off[0], tile_vtcm + p.cbuf_off[1]};
+    const uint8_t *w8_meta = (layout == 5u)
+        ? (weights + (size_t)p.ncol * p.chunk_weight_stride)
+        : NULL;
+    const unsigned npairs = p.npairs, chunk = p.chunk_pairs, nc = p.n_chunks;
+    const uint32_t pair_src_stride = 2u * p.chunk_weight_stride;
+    unsigned pair0 = 0, np0 = npairs < chunk ? npairs : chunk;
+    unsigned prev_pair0 = 0, prev_np = 0;
+
+    if (apx_hmx_dma_start(cbuf[0], weights, np0 * pair_src_stride)) {
+        w8_cache_valid = 0;
+        return -1;
+    }
+    hvx_l2fetch_meta(w8_meta, 0, np0, p.n_groups);
+    int err = 0, pending_hvx = 0, pending_hmx = 0;
+    for (unsigned i = 0; i < nc; ++i) {
+        const uint64_t _td0 = HAP_perf_get_time_us();
+        if (apx_hmx_dma_wait()) { err = -2; break; }
+        apx_prof[i == 0u ? 12u : 13u] += HAP_perf_get_time_us() - _td0;
+        if (i >= 2u) {
+            pending_hmx = 0;
+            const uint64_t _tm0 = HAP_perf_get_time_us();
+            if (apx_hmx_wait()) { err = -3; break; }
+            apx_prof[16] += HAP_perf_get_time_us() - _tm0;
+        }
+        if (i >= 1u) {
+            const uint64_t _tw0 = HAP_perf_get_time_us();
+            hmx_wait_hvx_workers();
+            apx_prof[15] += HAP_perf_get_time_us() - _tw0;
+            pending_hvx = 0;
+            if (apx_hmx_w8a8_submit(act_vtcm, wbuf[(i - 1u) & 1u], bias_vtcm,
+                                    out_vtcm, &p, prev_pair0, prev_np)) {
+                err = -4; break;
+            }
+            pending_hmx = 1;
+        }
+        prev_pair0 = pair0;
+        prev_np = np0;
+        if (i + 1u < nc) {
+            pair0 += np0;
+            np0 = npairs - pair0;
+            if (np0 > chunk) np0 = chunk;
+            if (apx_hmx_dma_start(cbuf[(i + 1u) & 1u],
+                                  weights + (uint64_t)pair0 * pair_src_stride,
+                                  np0 * pair_src_stride)) {
+                err = -5; break;
+            }
+            hvx_l2fetch_meta(w8_meta, pair0, np0, p.n_groups);
+        }
+        const uint64_t _th0 = HAP_perf_get_time_us();
+        const unsigned rtot = 2u * prev_np * p.n_groups;
+        for (unsigned lane = 1; lane < lanes; ++lane) {
+            struct worker *w = &workers[lane - 1];
+            w->err = 0;
+            w->job = (struct job){
+                .kind = JOB_HMX_W8A8_RESCALE, .actv = cbuf[i & 1u],
+                .w8_dst = wbuf[i & 1u], .w8_dw = dw_vtcm, .w8_bias = bias_vtcm,
+                .w8_meta = w8_meta, .w8p = &p, .gkh = prev_pair0, .ghalf = prev_np,
+                .first = hmx_lane_unit(rtot, lane),
+                .end = hmx_lane_unit(rtot, lane + 1)};
+            qurt_sem_up(&w->next);
+        }
+        apx_hmx_w8a8_rescale_range(cbuf[i & 1u], wbuf[i & 1u], dw_vtcm, bias_vtcm,
+                                   w8_meta, &p, prev_pair0, prev_np, 0, hmx_lane_unit(rtot, 1));
+        __asm__ volatile("syncht" ::: "memory");
+        apx_prof[14] += HAP_perf_get_time_us() - _th0;
+        pending_hvx = 1;
+    }
+    if (!err) {
+        if (pending_hvx) {
+            pending_hvx = 0;
+            const uint64_t _tw0 = HAP_perf_get_time_us();
+            hmx_wait_hvx_workers();
+            apx_prof[15] += HAP_perf_get_time_us() - _tw0;
+        }
+        if (pending_hmx) {
+            pending_hmx = 0;
+            const uint64_t _tm0 = HAP_perf_get_time_us();
+            if (apx_hmx_wait()) err = -6;
+            apx_prof[16] += HAP_perf_get_time_us() - _tm0;
+        }
+        if (!err) {
+            const uint64_t _tf0 = HAP_perf_get_time_us();
+            if (apx_hmx_w8a8_submit(act_vtcm, wbuf[(nc - 1u) & 1u], bias_vtcm,
+                                    out_vtcm, &p, prev_pair0, prev_np))
+                err = -7;
+            else if (apx_hmx_wait())
+                err = -8;
+            apx_prof[17] += HAP_perf_get_time_us() - _tf0;
+        }
+    }
+    if (err) {
+        if (pending_hmx) (void)apx_hmx_wait();
+        if (pending_hvx) hmx_wait_hvx_workers();
+        w8_cache_valid = 0;
+        return err;
+    }
+    apx_prof[3] += HAP_perf_get_time_us() - _w8m0;
+    const uint64_t _w8o0 = HAP_perf_get_time_us();
+    const unsigned otot = apx_hmx_w8a8_out_units(&p);
+    for (unsigned lane = 1; lane < lanes; ++lane) {
+        struct worker *w = &workers[lane - 1];
+        w->err = 0;
+        w->job = (struct job){
+            .kind = JOB_HMX_W8A8_OUT, .out = out, .out_stride = out_stride,
+            .actv = out_vtcm, .w = da_vtcm, .w8_dw = dw_vtcm, .w8p = &p,
+            .w8_write_fp32 = add_inplace,
+            .first = hmx_lane_unit(otot, lane),
+            .end = hmx_lane_unit(otot, lane + 1)};
+        qurt_sem_up(&w->next);
+    }
+    apx_hmx_w8a8_out_range(out, out_stride, out_vtcm, da_vtcm, dw_vtcm,
+                           &p, 0, hmx_lane_unit(otot, 1), add_inplace);
+    __asm__ volatile("syncht" ::: "memory");
+    hmx_wait_hvx_workers();
+    apx_prof[4] += HAP_perf_get_time_us() - _w8o0;
+    apx_prof[11]++;
+    return 0;
+}
+
+int apx_hmx_w8a8_rms_pack(const float *norm_key, const float *x,
+                          const float *w_rms, unsigned cols, float eps,
+                          unsigned tokens, unsigned x_stride,
+                          unsigned norm_stride) {
+    if (!hmx_w8a8_enabled || !hmx_enabled || hmx_unavailable) return -1;
+    if (cols != 2048u || tokens < 2u || tokens > 256u) return -1;
+    if (!norm_key || !x || !w_rms || !tile_vtcm) return -1;
+    if ((((uintptr_t)x) & 127u) || ((uintptr_t)tile_vtcm & 2047u) ||
+        (x_stride & 31u) || (norm_stride & 31u)) return -1;
+
+    const unsigned n_rt = (tokens + 63u) / 64u;
+    const unsigned da_off = n_rt * 64u * APX_W8A8_ACT_TILE_BYTES;
+    if ((size_t)da_off + (size_t)n_rt * 64u * sizeof(float) > tile_vtcm_bytes)
+        return -1;
+    tile_cache_valid = 0;
+    hmx_cache_valid = 0;
+    w8_cache_valid = 0;
+    hmx_handoff_valid = 0;
+
+    const uint64_t _rt0 = HAP_perf_get_time_us();
+    uint8_t *act_vtcm = tile_vtcm;
+    float *da_vtcm = (float *)(tile_vtcm + da_off);
+    const unsigned total = n_rt * 16u;
+    for (unsigned i = 1; i < lanes; ++i) {
+        struct worker *w = &workers[i - 1];
+        w->err = 0;
+        w->job = (struct job){
+            .kind = JOB_HMX_W8A8_RMS_PACK, .x = x, .w = w_rms, .cols = cols,
+            .eps = eps, .tokens = tokens, .x_stride = x_stride,
+            .w8_dst = act_vtcm, .w8_dw = da_vtcm, .gkh = n_rt,
+            .first = hmx_lane_unit(total, i),
+            .end = hmx_lane_unit(total, i + 1)};
+        qurt_sem_up(&w->next);
+    }
+    apx_hmx_w8a8_rms_pack_range(x, w_rms, cols, eps, tokens, x_stride,
+                                act_vtcm, da_vtcm, n_rt, 0u,
+                                hmx_lane_unit(total, 1));
+    __asm__ volatile("syncht" ::: "memory");
+    hmx_wait_hvx_workers();
+    apx_prof[1] += HAP_perf_get_time_us() - _rt0;
+
+    w8_cache_x = norm_key;
+    w8_cache_cols = 2048u;
+    w8_cache_tokens = tokens;
+    w8_cache_x_stride = norm_stride;
+    w8_cache_valid = 1;
+    return 0;
+}
+
+int apx_hmx_w8a8_linear_add(float *dst_add, const float *x,
+                            const uint8_t *weights, unsigned cols,
+                            unsigned rows, unsigned type, unsigned tokens,
+                            unsigned x_stride, unsigned out_stride,
+                            unsigned layout) {
+    return hmx_w8a8_try_linear(dst_add, x, weights, cols, rows, type, tokens,
+                               x_stride, out_stride, 1, layout);
+}
+
+int apx_hmx_w8a8_gate_up_swiglu(float *out, const float *x, const uint8_t *gate,
+                                const uint8_t *up, unsigned tokens,
+                                unsigned x_stride, unsigned out_stride,
+                                int handoff, int write_fp32, unsigned layout) {
+    if (!hmx_w8a8_enabled || !hmx_enabled || hmx_unavailable) return -1;
+    if (layout != 4u && layout != 5u) return -1;
+    if (tokens < 2u || tokens > 256u) return -1;
+    if (!out || !x || !gate || !up || !tile_vtcm) return -1;
+    if ((((uintptr_t)out | (uintptr_t)x | (uintptr_t)gate | (uintptr_t)up) & 127u) ||
+        ((uintptr_t)tile_vtcm & 2047u) ||
+        ((x_stride | out_stride) & 31u)) return -1;
+
+    struct apx_hmx_w8a8_gu_plan gu;
+    if (apx_hmx_w8a8_gu_plan_compute(tile_vtcm_bytes, tokens, lanes, layout, &gu))
+        return -1;
+    if (!apx_hmx_worker_started()) {
+        if (apx_hmx_worker_start(tile_vtcm)) {
+            hmx_unavailable = 1;
+            return -1;
+        }
+    }
+    const int act_hit = (w8_cache_valid && w8_cache_x == x &&
+                         w8_cache_cols == 2048u &&
+                         w8_cache_tokens == tokens &&
+                         w8_cache_x_stride == x_stride);
+    tile_cache_valid = 0;
+    hmx_cache_valid = 0;
+    w8_cache_valid = 0;
+    hmx_handoff_valid = 0;
+
+    uint8_t *act_in = tile_vtcm + gu.act_in_off;
+    float *da_in = (float *)(tile_vtcm + gu.da_in_off);
+    uint8_t *bias_vtcm = tile_vtcm + gu.base.bias_off;
+    uint8_t *gate_out = tile_vtcm + gu.gate_out_off;
+    uint8_t *up_out = tile_vtcm + gu.up_out_off;
+    float *dw_gate = (float *)(tile_vtcm + gu.dw_gate_off);
+    float *dw_up = (float *)(tile_vtcm + gu.dw_up_off);
+
+    if (act_hit) {
+        memcpy(da_in, tile_vtcm + gu.act_in_bytes,
+               gu.base.n_row_tiles_64 * 64u * sizeof(float));
+    } else {
+        const uint64_t _w8p0 = HAP_perf_get_time_us();
+        const unsigned total = gu.base.n_row_tiles_64 * 16u;
+        for (unsigned i = 1; i < lanes; ++i) {
+            struct worker *w = &workers[i - 1];
+            w->err = 0;
+            w->job = (struct job){
+                .kind = JOB_HMX_W8A8_PACK, .x = x, .cols = 2048u,
+                .tokens = tokens, .x_stride = x_stride,
+                .w8_dst = act_in, .w8_dw = da_in, .gkh = gu.base.n_row_tiles_64,
+                .first = hmx_lane_unit(total, i),
+                .end = hmx_lane_unit(total, i + 1)};
+            qurt_sem_up(&w->next);
+        }
+        apx_hmx_w8a8_pack_act_range(x, 2048u, tokens, x_stride, act_in, da_in,
+                                    gu.base.n_row_tiles_64, 0, hmx_lane_unit(total, 1));
+        __asm__ volatile("syncht" ::: "memory");
+        hmx_wait_hvx_workers();
+        apx_prof[2] += HAP_perf_get_time_us() - _w8p0;
+    }
+
+    const uint64_t _w8m0 = HAP_perf_get_time_us();
+    uint8_t *wbuf[2] = {tile_vtcm + gu.base.wbuf_off[0], tile_vtcm + gu.base.wbuf_off[1]};
+    uint8_t *cbuf[2] = {tile_vtcm + gu.base.cbuf_off[0], tile_vtcm + gu.base.cbuf_off[1]};
+    const unsigned npairs = gu.base.npairs, chunk = gu.base.chunk_pairs;
+    const unsigned nc = 2u * gu.base.n_chunks;
+    const uint32_t pair_src_stride = 2u * gu.base.chunk_weight_stride;
+    unsigned cur_pair0 = 0, cur_np = npairs < chunk ? npairs : chunk;
+    unsigned prev_pair0 = 0, prev_np = 0;
+    const size_t meta_off = (size_t)gu.base.ncol * gu.base.chunk_weight_stride;
+    const uint8_t *cur_meta = (layout == 5u) ? (gate + meta_off) : NULL;
+    const uint8_t *up_meta = (layout == 5u) ? (up + meta_off) : NULL;
+    const uint8_t *cur_wt = gate;
+    float *cur_dw = dw_gate;
+    uint8_t *cur_out = gate_out, *prev_out = gate_out;
+
+    if (apx_hmx_dma_start(cbuf[0], cur_wt, cur_np * pair_src_stride))
+        return -1;
+    hvx_l2fetch_meta(cur_meta, cur_pair0, cur_np, 1u);
+    int err = 0, pending_hvx = 0, pending_hmx = 0;
+    for (unsigned i = 0; i < nc; ++i) {
+        const uint64_t _td0 = HAP_perf_get_time_us();
+        if (apx_hmx_dma_wait()) { err = -2; break; }
+        apx_prof[i == 0u ? 12u : 13u] += HAP_perf_get_time_us() - _td0;
+        if (i >= 2u) {
+            pending_hmx = 0;
+            const uint64_t _tm0 = HAP_perf_get_time_us();
+            if (apx_hmx_wait()) { err = -3; break; }
+            apx_prof[16] += HAP_perf_get_time_us() - _tm0;
+        }
+        if (i >= 1u) {
+            const uint64_t _tw0 = HAP_perf_get_time_us();
+            hmx_wait_hvx_workers();
+            apx_prof[15] += HAP_perf_get_time_us() - _tw0;
+            pending_hvx = 0;
+            if (apx_hmx_w8a8_submit(act_in, wbuf[(i - 1u) & 1u], bias_vtcm,
+                                    prev_out, &gu.base, prev_pair0, prev_np)) {
+                err = -4; break;
+            }
+            pending_hmx = 1;
+        }
+        const unsigned res_pair0 = cur_pair0;
+        const unsigned res_np = cur_np;
+        float *res_dw = cur_dw;
+        const uint8_t *res_meta = cur_meta;
+        prev_pair0 = cur_pair0;
+        prev_np = cur_np;
+        prev_out = cur_out;
+        if (i + 1u < nc) {
+            cur_pair0 += cur_np;
+            if (cur_pair0 == npairs) {
+                cur_pair0 = 0;
+                cur_wt = up;
+                cur_meta = up_meta;
+                cur_dw = dw_up;
+                cur_out = up_out;
+            }
+            cur_np = npairs - cur_pair0;
+            if (cur_np > chunk) cur_np = chunk;
+            if (apx_hmx_dma_start(cbuf[(i + 1u) & 1u],
+                                  cur_wt + (uint64_t)cur_pair0 * pair_src_stride,
+                                  cur_np * pair_src_stride)) {
+                err = -5; break;
+            }
+            hvx_l2fetch_meta(cur_meta, cur_pair0, cur_np, 1u);
+        }
+        const uint64_t _th0 = HAP_perf_get_time_us();
+        const unsigned rtot = 2u * res_np;
+        for (unsigned lane = 1; lane < lanes; ++lane) {
+            struct worker *w = &workers[lane - 1];
+            w->err = 0;
+            w->job = (struct job){
+                .kind = JOB_HMX_W8A8_RESCALE, .actv = cbuf[i & 1u],
+                .w8_dst = wbuf[i & 1u], .w8_dw = res_dw, .w8_bias = bias_vtcm,
+                .w8_meta = res_meta, .w8p = &gu.base, .gkh = res_pair0, .ghalf = res_np,
+                .first = hmx_lane_unit(rtot, lane),
+                .end = hmx_lane_unit(rtot, lane + 1)};
+            qurt_sem_up(&w->next);
+        }
+        apx_hmx_w8a8_rescale_range(cbuf[i & 1u], wbuf[i & 1u], res_dw, bias_vtcm,
+                                   res_meta, &gu.base, res_pair0, res_np, 0, hmx_lane_unit(rtot, 1));
+        __asm__ volatile("syncht" ::: "memory");
+        apx_prof[14] += HAP_perf_get_time_us() - _th0;
+        pending_hvx = 1;
+    }
+    if (!err) {
+        if (pending_hvx) {
+            pending_hvx = 0;
+            const uint64_t _tw0 = HAP_perf_get_time_us();
+            hmx_wait_hvx_workers();
+            apx_prof[15] += HAP_perf_get_time_us() - _tw0;
+        }
+        if (pending_hmx) {
+            pending_hmx = 0;
+            const uint64_t _tm0 = HAP_perf_get_time_us();
+            if (apx_hmx_wait()) err = -6;
+            apx_prof[16] += HAP_perf_get_time_us() - _tm0;
+        }
+        if (!err) {
+            const uint64_t _tf0 = HAP_perf_get_time_us();
+            if (apx_hmx_w8a8_submit(act_in, wbuf[(nc - 1u) & 1u], bias_vtcm,
+                                    prev_out, &gu.base, prev_pair0, prev_np))
+                err = -7;
+            else if (apx_hmx_wait())
+                err = -8;
+            apx_prof[17] += HAP_perf_get_time_us() - _tf0;
+        }
+    }
+    if (err) {
+        if (pending_hmx) (void)apx_hmx_wait();
+        if (pending_hvx) hmx_wait_hvx_workers();
+        return err;
+    }
+    apx_prof[3] += HAP_perf_get_time_us() - _w8m0;
+
+    const uint64_t _w8g0 = HAP_perf_get_time_us();
+    const unsigned gtot = gu.base.n_row_tiles_64 * 3u * 16u;
+    for (unsigned lane = 1; lane < lanes; ++lane) {
+        struct worker *w = &workers[lane - 1];
+        w->err = 0;
+        w->job = (struct job){
+            .kind = JOB_HMX_W8A8_GU_SWIGLU, .out = out, .out_stride = out_stride,
+            .actv = tile_vtcm, .w8gu = &gu, .w8_write_fp32 = write_fp32,
+            .first = hmx_lane_unit(gtot, lane),
+            .end = hmx_lane_unit(gtot, lane + 1)};
+        qurt_sem_up(&w->next);
+    }
+    apx_hmx_w8a8_gu_swiglu_pack_range(out, out_stride, write_fp32, tile_vtcm,
+                                      &gu, 0u, 0u, hmx_lane_unit(gtot, 1));
+    __asm__ volatile("syncht" ::: "memory");
+    hmx_wait_hvx_workers();
+    apx_prof[8] += HAP_perf_get_time_us() - _w8g0;
+    apx_prof[11] += 2u;
+
+    if (handoff) {
+        w8_cache_x = out;
+        w8_cache_cols = 6144u;
+        w8_cache_tokens = tokens;
+        w8_cache_x_stride = out_stride;
+        w8_cache_valid = 1;
+    }
     return 0;
 }
 
@@ -846,14 +1468,18 @@ static void tile_linear_rows_batch(float *out, const float *x,
                                    const uint8_t *weights, unsigned cols,
                                    unsigned rows, unsigned type, unsigned tokens,
                                    unsigned x_stride, unsigned out_stride,
-                                   int skip_hmx) {
+                                   int skip_hmx, unsigned layout) {
     if (!tokens) return;
     if (tokens == 1) {
-        tile_linear_rows(out, x, weights, cols, rows, type);
+        tile_linear_rows(out, x, weights, cols, rows, type, layout);
         return;
     }
-    if (!skip_hmx && hmx_try_linear(out, x, weights, cols, rows, type, tokens,
-                                    x_stride, out_stride, HMX_STORE_F32) == 0)
+    if (!skip_hmx && hmx_w8a8_try_linear(out, x, weights, cols, rows, type, tokens,
+                                         x_stride, out_stride, 0, layout) == 0)
+        return;
+    if (layout == 4u && !skip_hmx &&
+        hmx_try_linear(out, x, weights, cols, rows, type, tokens,
+                       x_stride, out_stride, HMX_STORE_F32) == 0)
         return;
     const size_t ab = apx_tile_act_bytes(cols);
     if (!ab) {
@@ -867,11 +1493,11 @@ static void tile_linear_rows_batch(float *out, const float *x,
         return;
     }
     if ((size_t)tokens <= max_tokens) {
-        if (tile_prepare_act(x, cols, tokens, x_stride)) {
+        if (tile_prepare_act(x, cols, tokens, x_stride, layout)) {
             if (!broken) broken = -1;
             return;
         }
-        tile_dispatch(out, weights, cols, rows, type, tokens, out_stride);
+        tile_dispatch(out, weights, cols, rows, type, tokens, out_stride, layout);
         return;
     }
     tile_cache_valid = 0;
@@ -880,17 +1506,17 @@ static void tile_linear_rows_batch(float *out, const float *x,
                                  ? (tokens - t0)
                                  : (unsigned)max_tokens;
         tile_pack_parallel(x + (size_t)t0 * x_stride, cols, tile_vtcm, ab, cnt,
-                           x_stride);
+                           x_stride, layout);
         tile_dispatch(out + (size_t)t0 * out_stride, weights, cols, rows, type,
-                      cnt, out_stride);
+                      cnt, out_stride, layout);
         if (broken) break;
     }
 }
 
 void apx_hvx_linear_rows(float *out, const float *x, const uint8_t *weights,
                          unsigned cols, unsigned rows, unsigned type, unsigned layout) {
-    if (layout == 4) {
-        tile_linear_rows(out, x, weights, cols, rows, type);
+    if (layout == 4 || layout == 5) {
+        tile_linear_rows(out, x, weights, cols, rows, type, layout);
         return;
     }
     tile_cache_valid = 0;
@@ -930,9 +1556,9 @@ void apx_hvx_linear_rows_batch(float *out, const float *x, const uint8_t *weight
                                unsigned cols, unsigned rows, unsigned type,
                                unsigned tokens, unsigned x_stride, unsigned out_stride,
                                unsigned layout) {
-    if (layout == 4) {
+    if (layout == 4 || layout == 5) {
         tile_linear_rows_batch(out, x, weights, cols, rows, type, tokens, x_stride,
-                               out_stride, 0);
+                               out_stride, 0, layout);
         return;
     }
     if (tokens > 32u) {
@@ -1010,7 +1636,9 @@ void apx_hvx_gqa_decode(float *out, const float *q, const uint16_t *k, const uin
         qurt_sem_up(&w->next);
     }
     d3_gqa_lane_decode(out, q, k, v, gqa_scratch[0], hq, hk, d, visible, 0, lanes);
+    __asm__ volatile("syncht" ::: "memory");
     for (unsigned i = 1; i < lanes; ++i) qurt_sem_down(&workers[i - 1].done);
+    d3_gqa_split_merge(out, hq, hk, d, visible, lanes);
 }
 
 void apx_hvx_rms_batch(float *out, const float *x, const float *w, unsigned n,
@@ -1228,10 +1856,98 @@ static int gqa_batch_fast_ok(const float *out, const float *q, const uint16_t *k
     return 1;
 }
 
+static int hmx_gqa_wide_try(float *out, const float *q, const uint16_t *k,
+                            const uint16_t *v, unsigned hq, unsigned hk, unsigned d,
+                            unsigned pos0, unsigned tokens, unsigned x_stride,
+                            unsigned out_stride) {
+    hmx_handoff_valid = 0;
+    if (!hmx_gqa_enabled || !hmx_enabled || hmx_unavailable) return 0;
+    if (!tile_vtcm || ((uintptr_t)tile_vtcm & 2047u)) return 0;
+    if ((((uintptr_t)out | (uintptr_t)q | (uintptr_t)k | (uintptr_t)v) & 127u)) return 0;
+    struct apx_hmx_gqa_plan gp;
+    if (apx_hmx_gqa_wide_plan(hq, hk, d, pos0, tokens, x_stride, out_stride,
+                              tile_vtcm_bytes, lanes, &gp))
+        return 0;
+    if (!apx_hmx_worker_started()) {
+        if (apx_hmx_worker_start(tile_vtcm)) {
+            hmx_unavailable = 1;
+            return 0;
+        }
+    }
+    uint8_t *vt = tile_vtcm;
+    const unsigned tp = gp.prep_units;
+    for (unsigned i = 1; i < lanes; ++i) {
+        struct worker *w = &workers[i - 1];
+        w->err = 0;
+        w->job = (struct job){.kind = JOB_HMX_GQA_PREP, .x = q, .k = k, .v = v,
+                              .actv = vt, .gplan = &gp,
+                              .first = hmx_lane_unit(tp, i),
+                              .end = hmx_lane_unit(tp, i + 1)};
+        qurt_sem_up(&w->next);
+    }
+    apx_hmx_gqa_prep_range(vt, &gp, q, k, v, 0, hmx_lane_unit(tp, 1));
+    apx_hmx_write_bias(vt);
+    __asm__ volatile("syncht" ::: "memory");
+    if (!hmg_join()) return 0;
+    if (apx_hmx_gqa_submit_qk_all(vt, &gp) || apx_hmx_wait()) {
+        hmx_unavailable = 1;
+        return 0;
+    }
+    __asm__ volatile("syncht" ::: "memory");
+    const unsigned ts = gp.soft_units;
+    for (unsigned i = 1; i < lanes; ++i) {
+        struct worker *w = &workers[i - 1];
+        w->err = 0;
+        w->job = (struct job){.kind = JOB_HMX_GQA_SOFT_WIDE, .actv = vt,
+                              .gplan = &gp,
+                              .first = hmx_lane_unit(ts, i),
+                              .end = hmx_lane_unit(ts, i + 1)};
+        qurt_sem_up(&w->next);
+    }
+    apx_hmx_gqa_soft_wide_range(vt, &gp, 0u, 0u, hmx_lane_unit(ts, 1));
+    __asm__ volatile("syncht" ::: "memory");
+    if (!hmg_join()) return 0;
+    if (apx_hmx_gqa_submit_pv_all(vt, &gp) || apx_hmx_wait()) {
+        hmx_unavailable = 1;
+        return 0;
+    }
+    __asm__ volatile("syncht" ::: "memory");
+    const unsigned to = gp.out_units;
+    for (unsigned i = 1; i < lanes; ++i) {
+        struct worker *w = &workers[i - 1];
+        w->err = 0;
+        w->job = (struct job){.kind = JOB_HMX_GQA_OUT_WIDE, .actv = vt,
+                              .gplan = &gp, .out = out,
+                              .first = hmx_lane_unit(to, i),
+                              .end = hmx_lane_unit(to, i + 1)};
+        qurt_sem_up(&w->next);
+    }
+    apx_hmx_gqa_out_wide_range(vt, &gp, out, 0u, hmx_lane_unit(to, 1));
+    __asm__ volatile("syncht" ::: "memory");
+    if (!hmg_join()) return 0;
+    return 1;
+}
+
 static void gqa_batch_impl(float *out, const float *q, const uint16_t *k, const uint16_t *v,
                            unsigned hq, unsigned hk, unsigned d, unsigned pos0,
                            unsigned tokens, unsigned x_stride, unsigned out_stride,
                            int skip_hmx) {
+    if (!skip_hmx && tokens >= 2u && tokens <= 256u) {
+        pack_cache_valid = 0;
+        tile_cache_valid = 0;
+        hmx_cache_valid = 0;
+        w8_cache_valid = 0;
+        if (hmx_gqa_wide_try(out, q, k, v, hq, hk, d, pos0, tokens, x_stride, out_stride))
+            return;
+    }
+    if (tokens > 64u) {
+        for (unsigned q0 = 0; q0 < tokens; q0 += 64u) {
+            const unsigned qn = tokens - q0 > 64u ? 64u : tokens - q0;
+            gqa_batch_impl(out + (size_t)q0 * out_stride, q + (size_t)q0 * x_stride,
+                           k, v, hq, hk, d, pos0 + q0, qn, x_stride, out_stride, skip_hmx);
+        }
+        return;
+    }
     struct apx_gqa_batch_geom g;
     if (gqa_batch_fast_ok(out, q, k, v, hq, hk, d, pos0, tokens, x_stride,
                           out_stride, &g)) {
@@ -1239,6 +1955,7 @@ static void gqa_batch_impl(float *out, const float *q, const uint16_t *k, const 
         pack_cache_valid = 0;
         tile_cache_valid = 0;
         hmx_cache_valid = 0;
+        w8_cache_valid = 0;
         if (!skip_hmx && hmx_gqa_try(out, q, k, v, hq, hk, d, pos0, tokens,
                                      x_stride, out_stride, NULL))
             return;
@@ -1313,7 +2030,7 @@ int apx_hvx_gqa_o_128(float *attn, const float *q, const uint16_t *k,
                       unsigned stride) {
     if (lanes!=6u || broken || !hmx_enabled || !hmx_gqa_enabled ||
         hmx_unavailable || !tile_vtcm || tile_vtcm_bytes!=(8u<<20) ||
-        stride!=25088u || !weights || !attn || !out || !q || !k || !v ||
+        stride!=2048u || !weights || !attn || !out || !q || !k || !v ||
         (((uintptr_t)tile_vtcm|(uintptr_t)weights|(uintptr_t)out)&127u))
         return 0;
 
@@ -1371,7 +2088,7 @@ int apx_hvx_gqa_o_128(float *attn, const float *q, const uint16_t *k,
         r16_restore_blocks(attn,stride,&s,2);
         /* Original O would now take the tile fallback once, not retry HMX. */
         tile_linear_rows_batch(out,attn,weights,2048u,2048u,APX_Q4_K,128u,
-                               stride,stride,1);
+                               stride,stride,1,4u);
     } else {
         hmx_out_parallel(out,stride,128u,&o,HMX_STORE_F32,NULL,0);
     }

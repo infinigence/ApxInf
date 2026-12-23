@@ -11,6 +11,12 @@ size_t apx_row_bytes_hdr(unsigned type, unsigned columns);
 enum { APX_TILE_ROWS = 32 };
 #define APX_TILE_Q4_GROUP_BYTES 640u
 #define APX_TILE_Q6_GROUP_BYTES 896u
+// v0.4 HTP-native zero-bloat compact 32-row tile layout (layout 5) +
+// optional offline W8A8 metadata trailer (never read during decode).
+#define APX_COMPACT_Q4_SB_BYTES 4608u      /* 32x256 Q4_K = 36 x 128B (0% bloat) */
+#define APX_COMPACT_Q6_PAIR_BYTES 13440u   /* 32x512 Q6_K = 105 x 128B (0% bloat) */
+#define APX_COMPACT_Q6_SB_BYTES 6656u      /* 52 x 128B per 32x256 Q6_K half */
+#define APX_W8A8_META_PAIR_BYTES 1536u     /* 12 x 128B per (pair, g) */
 #define APX_TILE_VTCM_GROUP_VECS 12u
 #define APX_TILE_VTCM_ACT_BYTES (6144u / 32u * APX_TILE_VTCM_GROUP_VECS * 128u)
 // One slot per worker holds two double-buffer halves; each half is large
@@ -21,10 +27,18 @@ enum { APX_TILE_ROWS = 32 };
 size_t apx_tile_bytes(unsigned type, unsigned cols);
 size_t apx_tile_span_bytes(unsigned type, unsigned cols, unsigned rows);
 size_t apx_tile_act_bytes(unsigned cols);
+size_t apx_compact_tile_bytes(unsigned type, unsigned cols);
+size_t apx_compact_span_bytes(unsigned type, unsigned cols, unsigned rows);
+int apx_w8a8_has_meta(unsigned cols, unsigned rows);
+size_t apx_w8a8_meta_bytes(unsigned type, unsigned cols, unsigned rows);
+size_t apx_compact_total_bytes(unsigned type, unsigned cols, unsigned rows);
 #if !defined(APX_HVX)
 void apx_tile_convert_rows(const uint8_t *src, uint8_t *dst, unsigned type, unsigned cols);
 void apx_linear_tile_host(float *out, const float *x, const uint8_t *w, unsigned cols,
                           unsigned type, unsigned first_row, unsigned end_row);
+void apx_compact_convert_rows(const uint8_t *src, uint8_t *dst, unsigned type, unsigned cols);
+void apx_linear_compact_host(float *out, const float *x, const uint8_t *w, unsigned cols,
+                             unsigned type, unsigned first_row, unsigned end_row);
 #endif
 #if defined(APX_HVX)
 // VTCM broadcast activation pack and VTCM+UDMA double-buffered tile kernel
@@ -36,7 +50,8 @@ void apx_tile_pack_vtcm(const float *x, unsigned cols, void *vtcm_dst);
 __attribute__((visibility("hidden")))
 void apx_tile_pack_vtcm_flat(const float *x, unsigned cols, void *vtcm_base,
                              size_t act_stride, unsigned tokens,
-                             unsigned x_stride, unsigned unit0, unsigned unit1);
+                             unsigned x_stride, unsigned unit0, unsigned unit1,
+                             unsigned layout);
 __attribute__((visibility("hidden")))
 int apx_tile_linear_vtcm(float *out, const uint8_t *actv, const uint8_t *w,
                          unsigned cols, unsigned type, unsigned first, unsigned end,
@@ -46,6 +61,15 @@ int apx_tile_linear_vtcm_batch(float *out, const uint8_t *actv, uint32_t act_str
                                const uint8_t *w, unsigned cols, unsigned type,
                                unsigned first, unsigned end, unsigned tokens,
                                unsigned out_stride, void *vtcm_slot, unsigned lane);
+__attribute__((visibility("hidden")))
+int apx_compact_linear_vtcm(float *out, const uint8_t *actv, const uint8_t *w,
+                            unsigned cols, unsigned type, unsigned first, unsigned end,
+                            void *vtcm_slot, unsigned lane);
+__attribute__((visibility("hidden")))
+int apx_compact_linear_vtcm_batch(float *out, const uint8_t *actv, uint32_t act_stride,
+                                  const uint8_t *w, unsigned cols, unsigned type,
+                                  unsigned first, unsigned end, unsigned tokens,
+                                  unsigned out_stride, void *vtcm_slot, unsigned lane);
 #endif
 // Packed per-32 int8 activation block spanning one 256-element K block.
 #define APX_Q8_MAX_BLOCKS 128u

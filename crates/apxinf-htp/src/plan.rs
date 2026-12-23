@@ -5,15 +5,18 @@ pub const MAX_BATCH: usize = 64;
 /// Widest single-request batch for last-row prefill requests: one graph pass
 /// over 128 tokens lets each projection read and dequantize its weights once
 /// for four 32-token HMX tiles. Full-logits `forward` keeps `MAX_BATCH`.
-pub const WIDE_BATCH: usize = 128;
+pub const WIDE_BATCH: usize = 256;
 pub(crate) const ABI: u32 = 2;
 pub(crate) const NO_LOGITS: u32 = 3;
+pub(crate) const ARGMAX_LOGITS: u32 = 4;
+pub(crate) const PROF_READ: u32 = 5;
 pub(crate) const MAX_HVX_WORKERS: u32 = 6;
 pub(crate) const WORKER_SHIFT: u32 = 8;
 pub(crate) const HMX_DISABLE_SHIFT: u32 = 16;
 pub(crate) const GQA_DISABLE_SHIFT: u32 = 17;
 pub(crate) const FUSE_UP_ENABLE_SHIFT: u32 = 19;
 pub(crate) const FUSE_GATE_UP_ENABLE_SHIFT: u32 = 20;
+pub(crate) const W8A8_DISABLE_SHIFT: u32 = 21;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -41,6 +44,9 @@ pub struct WeightSpan {
     /// Q4_K/Q6_K rows stored as compact 32-row tiles for the HVX VTCM/UDMA
     /// kernel (layout 4). The stored size differs from the GGUF byte size.
     pub tile: bool,
+    /// Q4_K/Q6_K rows stored in zero-bloat HTP-native layout 5 (with pre-
+    /// transposed Q6 qh and optional offline W8A8 metadata trailer).
+    pub compact: bool,
 }
 
 /// Activation references index `slots`; weight references index `weights`.
@@ -63,6 +69,9 @@ pub enum Op {
     /// Compact 32-row tile rows in VTCM+UDMA double-buffered layout; the
     /// referenced weight span must set `tile`.
     LinearRowsTile(u32, u32, u32),
+    /// Zero-bloat HTP-native layout 5 tile rows (+ optional W8A8 metadata
+    /// trailer); the referenced weight span must set `compact`.
+    LinearRowsCompact(u32, u32, u32),
     RopeCache {
         q: u32,
         k: u32,
@@ -87,6 +96,275 @@ pub enum Op {
 pub(crate) const TILE_ROWS: u32 = 32;
 pub(crate) const TILE_Q4_GROUP_BYTES: usize = 640;
 pub(crate) const TILE_Q6_GROUP_BYTES: usize = 896;
+pub(crate) const COMPACT_Q4_SB_BYTES: usize = 4608;
+pub(crate) const COMPACT_Q6_PAIR_BYTES: usize = 13440;
+pub(crate) const COMPACT_Q6_SB_BYTES: usize = 6656;
+pub(crate) const W8A8_META_PAIR_BYTES: usize = 1536;
+
+pub(crate) fn compact_tile_bytes(kind: WeightKind, cols: u32) -> Option<usize> {
+    if cols == 0 {
+        return None;
+    }
+    match kind {
+        WeightKind::Q4K if cols % 256 == 0 => Some((cols / 256) as usize * COMPACT_Q4_SB_BYTES),
+        WeightKind::Q6K if cols % 512 == 0 => Some((cols / 512) as usize * COMPACT_Q6_PAIR_BYTES),
+        _ => None,
+    }
+}
+
+pub(crate) fn compact_span_bytes(kind: WeightKind, cols: u32, rows: u32) -> Option<usize> {
+    if rows == 0 || rows % TILE_ROWS != 0 {
+        return None;
+    }
+    compact_tile_bytes(kind, cols)?.checked_mul((rows / TILE_ROWS) as usize)
+}
+
+pub(crate) fn w8a8_has_meta(cols: u32, rows: u32) -> bool {
+    (cols == 2048 || cols == 6144) && rows > 0 && rows % 64 == 0 && rows <= 6144
+}
+
+pub(crate) fn w8a8_meta_bytes(kind: WeightKind, cols: u32, rows: u32) -> usize {
+    if !matches!(kind, WeightKind::Q4K | WeightKind::Q6K) || !w8a8_has_meta(cols, rows) {
+        return 0;
+    }
+    (rows / 64) as usize * (cols / 2048) as usize * W8A8_META_PAIR_BYTES
+}
+
+pub(crate) fn compact_total_bytes(kind: WeightKind, cols: u32, rows: u32) -> Option<usize> {
+    compact_span_bytes(kind, cols, rows)?.checked_add(w8a8_meta_bytes(kind, cols, rows))
+}
+
+#[inline]
+fn compact_q6_transpose_high(mut x: u32) -> u32 {
+    let mut t = (x ^ (x >> 6)) & 0x00cc_00cc;
+    x ^= t ^ (t << 6);
+    t = (x ^ (x >> 12)) & 0x0000_f0f0;
+    x ^ t ^ (t << 12)
+}
+
+/// Convert 32 raw GGUF rows into one zero-bloat HTP-native layout 5 tile.
+pub(crate) fn compact_convert_chunk(kind: WeightKind, cols: u32, src: &[u8], dst: &mut [u8]) {
+    const TT_K: [usize; 4] = [0, 2, 1, 3];
+    let nb = (cols / 256) as usize;
+    match kind {
+        WeightKind::F32 => {}
+        WeightKind::Q4K => {
+            let raw_rb = nb * 144;
+            debug_assert_eq!(src.len(), 32 * raw_rb);
+            debug_assert_eq!(dst.len(), nb * COMPACT_Q4_SB_BYTES);
+            for b in 0..nb {
+                let sb = &mut dst[b * COMPACT_Q4_SB_BYTES..(b + 1) * COMPACT_Q4_SB_BYTES];
+                for r in 0..32 {
+                    let blk = &src[r * raw_rb + b * 144..r * raw_rb + (b + 1) * 144];
+                    sb[4 * r..4 * r + 4].copy_from_slice(&blk[0..4]);
+                    sb[128 + 4 * r..128 + 4 * r + 4].copy_from_slice(&blk[4..8]);
+                    sb[256 + 4 * r..256 + 4 * r + 4].copy_from_slice(&blk[8..12]);
+                    sb[384 + 4 * r..384 + 4 * r + 4].copy_from_slice(&blk[12..16]);
+                    for gb in 0..8 {
+                        let code_base = 16 + (gb >> 1) * 32;
+                        let shift = 4 * (gb & 1);
+                        let gdst = &mut sb[512 + gb * 512..512 + (gb + 1) * 512];
+                        for j in 0..4 {
+                            let mut word = 0u32;
+                            for tt in 0..4 {
+                                let i = 8 * j + 2 * TT_K[tt];
+                                let q0 = u32::from((blk[code_base + i] >> shift) & 15);
+                                let q1 = u32::from((blk[code_base + i + 1] >> shift) & 15);
+                                word |= (q0 | (q1 << 4)) << (8 * tt);
+                            }
+                            gdst[j * 128 + 4 * r..j * 128 + 4 * r + 4]
+                                .copy_from_slice(&word.to_le_bytes());
+                        }
+                    }
+                }
+            }
+        }
+        WeightKind::Q6K => {
+            let np = (cols / 512) as usize;
+            let raw_rb = nb * 210;
+            debug_assert_eq!(src.len(), 32 * raw_rb);
+            debug_assert_eq!(dst.len(), np * COMPACT_Q6_PAIR_BYTES);
+            for pr in 0..np {
+                let pd = &mut dst[pr * COMPACT_Q6_PAIR_BYTES..(pr + 1) * COMPACT_Q6_PAIR_BYTES];
+                for r in 0..32 {
+                    let blk0 = &src[r * raw_rb + (2 * pr) * 210..r * raw_rb + (2 * pr + 1) * 210];
+                    let blk1 = &src[r * raw_rb + (2 * pr + 1) * 210..r * raw_rb + (2 * pr + 2) * 210];
+                    pd[4 * r..4 * r + 2].copy_from_slice(&blk0[208..210]);
+                    pd[4 * r + 2..4 * r + 4].copy_from_slice(&blk1[208..210]);
+                }
+                for s in 0..2 {
+                    let b = 2 * pr + s;
+                    let sd = &mut pd[128 + s * COMPACT_Q6_SB_BYTES..128 + (s + 1) * COMPACT_Q6_SB_BYTES];
+                    for r in 0..32 {
+                        let blk = &src[r * raw_rb + b * 210..r * raw_rb + (b + 1) * 210];
+                        for k in 0..4 {
+                            sd[k * 128 + 4 * r..k * 128 + 4 * r + 4]
+                                .copy_from_slice(&blk[192 + 4 * k..192 + 4 * k + 4]);
+                        }
+                        for gb in 0..8 {
+                            for h in 0..2 {
+                                let sbase = 512 + (2 * gb + h) * 384;
+                                let mut hb = [0u8; 4];
+                                for cj in 0..2 {
+                                    let j = 2 * h + cj;
+                                    let mut lowword = 0u32;
+                                    let mut be = 0u8;
+                                    let mut bo = 0u8;
+                                    for tt in 0..4 {
+                                        let i0 = 8 * j + 2 * TT_K[tt];
+                                        let u0 = q6_orig_u(blk, gb, i0);
+                                        let u1 = q6_orig_u(blk, gb, i0 + 1);
+                                        let low = (u0 & 15) | ((u1 & 15) << 4);
+                                        lowword |= u32::from(low) << (8 * tt);
+                                        be |= ((u0 >> 4) & 3) << (2 * tt);
+                                        bo |= ((u1 >> 4) & 3) << (2 * tt);
+                                    }
+                                    let off = sbase + cj * 128 + 4 * r;
+                                    sd[off..off + 4].copy_from_slice(&lowword.to_le_bytes());
+                                    hb[2 * cj] = be;
+                                    hb[2 * cj + 1] = bo;
+                                }
+                                let hword = compact_q6_transpose_high(u32::from_le_bytes(hb));
+                                let off = sbase + 256 + 4 * r;
+                                sd[off..off + 4].copy_from_slice(&hword.to_le_bytes());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Precompute offline W8A8 metadata (`sc`, `dw`, 4-bank `bias`) for one 64-row
+/// pair across all `ng = cols / 2048` K-groups, matching DSP `w8_qf_to_i32_rnd`
+/// ties-to-even rounding and shift/bias construction.
+pub(crate) fn compute_w8a8_meta_pair(kind: WeightKind, cols: u32, src64: &[u8], dst: &mut [u8]) {
+    let ng = (cols / 2048) as usize;
+    let nb = (cols / 256) as usize;
+    debug_assert_eq!(dst.len(), ng * W8A8_META_PAIR_BYTES);
+    match kind {
+        WeightKind::Q4K => {
+            let raw_rb = nb * 144;
+            for g in 0..ng {
+                let mp = &mut dst[g * W8A8_META_PAIR_BYTES..(g + 1) * W8A8_META_PAIR_BYTES];
+                for side in 0..2 {
+                    for r in 0..32 {
+                        let row_base = (side * 32 + r) * raw_rb;
+                        let mut wmax = 0.0f32;
+                        for b_local in 0..8 {
+                            let blk = &src64[row_base + (g * 8 + b_local) * 144..row_base + (g * 8 + b_local + 1) * 144];
+                            let d = f16_value(u16::from_le_bytes([blk[0], blk[1]]));
+                            let dm = f16_value(u16::from_le_bytes([blk[2], blk[3]]));
+                            let sbytes = &blk[4..16];
+                            for gb in 0..8 {
+                                let sf = d * f32::from(q4_scale(sbytes, gb));
+                                let mn = dm * f32::from(q4_min(sbytes, gb));
+                                let e0 = mn.abs();
+                                let e1 = (15.0f32 * sf - mn).abs();
+                                if e0 > wmax { wmax = e0; }
+                                if e1 > wmax { wmax = e1; }
+                            }
+                        }
+                        let sc = if wmax > 1e-30f32 { 8128.0f32 / wmax } else { 0.0f32 };
+                        let mut sum_w = 0i32;
+                        let mut l1_w = 0i32;
+                        for b_local in 0..8 {
+                            let blk = &src64[row_base + (g * 8 + b_local) * 144..row_base + (g * 8 + b_local + 1) * 144];
+                            let d = f16_value(u16::from_le_bytes([blk[0], blk[1]]));
+                            let dm = f16_value(u16::from_le_bytes([blk[2], blk[3]]));
+                            let d_sc = d * sc;
+                            let neg_m_sc = (-dm) * sc;
+                            let sbytes = &blk[4..16];
+                            for gb in 0..8 {
+                                let alpha = (d_sc * f32::from(q4_scale(sbytes, gb))).round_ties_even() as i32;
+                                let beta = (neg_m_sc * f32::from(q4_min(sbytes, gb))).round_ties_even() as i32;
+                                let code_base = 16 + (gb >> 1) * 32;
+                                let shift = 4 * (gb & 1);
+                                for i in 0..32 {
+                                    let q = i32::from((blk[code_base + i] >> shift) & 15);
+                                    let w = ((beta + alpha * q + 32) >> 6).clamp(-128, 127);
+                                    sum_w += w;
+                                    l1_w += w.abs();
+                                }
+                            }
+                        }
+                        let max_mag = (l1_w as u32) << 7;
+                        let p = if max_mag != 0 { (17 - max_mag.leading_zeros() as i32).max(0) } else { 0 };
+                        let rnd = (1i32 << p) >> 1;
+                        let ib = (32768i32 << p) + rnd - (sum_w << 7);
+                        let dw = wmax * (1.0f32 / 127.0f32) * ((1u32 << p) as f32);
+                        let exp_hi = ((16 - p) << 10) as u32;
+                        let exp_lo = ((24 - p) << 10) as u32;
+                        let r4 = 4 * r;
+                        mp[side * 128 + r4..side * 128 + r4 + 4].copy_from_slice(&sc.to_le_bytes());
+                        mp[256 + side * 128 + r4..256 + side * 128 + r4 + 4].copy_from_slice(&dw.to_le_bytes());
+                        let b0 = 512 + side * 512;
+                        mp[b0 + r4..b0 + r4 + 4].copy_from_slice(&exp_hi.to_le_bytes());
+                        mp[b0 + 128 + r4..b0 + 128 + r4 + 4].copy_from_slice(&ib.to_le_bytes());
+                        mp[b0 + 256 + r4..b0 + 256 + r4 + 4].copy_from_slice(&exp_lo.to_le_bytes());
+                        mp[b0 + 384 + r4..b0 + 384 + r4 + 4].copy_from_slice(&ib.to_le_bytes());
+                    }
+                }
+            }
+        }
+        WeightKind::Q6K => {
+            let raw_rb = nb * 210;
+            for g in 0..ng {
+                let mp = &mut dst[g * W8A8_META_PAIR_BYTES..(g + 1) * W8A8_META_PAIR_BYTES];
+                for side in 0..2 {
+                    for r in 0..32 {
+                        let row_base = (side * 32 + r) * raw_rb;
+                        let mut wmax = 0.0f32;
+                        for b_local in 0..8 {
+                            let blk = &src64[row_base + (g * 8 + b_local) * 210..row_base + (g * 8 + b_local + 1) * 210];
+                            let d = f16_value(u16::from_le_bytes([blk[208], blk[209]]));
+                            for idx in 0..16 {
+                                let sf = (d * f32::from(blk[192 + idx] as i8)).abs();
+                                if sf > wmax { wmax = sf; }
+                            }
+                        }
+                        let sc_q = if wmax > 1e-30f32 { 1016.0f32 / wmax } else { 0.0f32 };
+                        let mut sum_w = 0i32;
+                        let mut l1_w = 0i32;
+                        for b_local in 0..8 {
+                            let blk = &src64[row_base + (g * 8 + b_local) * 210..row_base + (g * 8 + b_local + 1) * 210];
+                            let d = f16_value(u16::from_le_bytes([blk[208], blk[209]]));
+                            let d_sc = d * sc_q;
+                            for gb in 0..8 {
+                                for h in 0..2 {
+                                    let mh = (d_sc * f32::from(blk[192 + 2 * gb + h] as i8)).round_ties_even() as i32;
+                                    for tt in 0..16 {
+                                        let u = i32::from(q6_orig_u(blk, gb, 16 * h + tt)) - 32;
+                                        let w = ((mh * u + 128) >> 8).clamp(-128, 127);
+                                        sum_w += w;
+                                        l1_w += w.abs();
+                                    }
+                                }
+                            }
+                        }
+                        let max_mag = (l1_w as u32) << 7;
+                        let p = if max_mag != 0 { (17 - max_mag.leading_zeros() as i32).max(0) } else { 0 };
+                        let rnd = (1i32 << p) >> 1;
+                        let ib = (32768i32 << p) + rnd - (sum_w << 7);
+                        let dw = wmax * (32.0f32 / 127.0f32) * ((1u32 << p) as f32);
+                        let exp_hi = ((16 - p) << 10) as u32;
+                        let exp_lo = ((24 - p) << 10) as u32;
+                        let r4 = 4 * r;
+                        mp[side * 128 + r4..side * 128 + r4 + 4].copy_from_slice(&sc_q.to_le_bytes());
+                        mp[256 + side * 128 + r4..256 + side * 128 + r4 + 4].copy_from_slice(&dw.to_le_bytes());
+                        let b0 = 512 + side * 512;
+                        mp[b0 + r4..b0 + r4 + 4].copy_from_slice(&exp_hi.to_le_bytes());
+                        mp[b0 + 128 + r4..b0 + 128 + r4 + 4].copy_from_slice(&ib.to_le_bytes());
+                        mp[b0 + 256 + r4..b0 + 256 + r4 + 4].copy_from_slice(&exp_lo.to_le_bytes());
+                        mp[b0 + 384 + r4..b0 + 384 + r4 + 4].copy_from_slice(&ib.to_le_bytes());
+                    }
+                }
+            }
+        }
+        WeightKind::F32 => {}
+    }
+}
 
 pub(crate) fn tile_bytes(kind: WeightKind, cols: u32) -> Option<usize> {
     if cols == 0 || cols % 256 != 0 {
@@ -343,7 +621,12 @@ impl Graph {
                 _ => return Err(invalid),
             };
             let hdr_row = (u64::from(w.cols / 256) * 152 + 127) & !127u64;
-            let stored = if w.tile {
+            let stored = if w.compact {
+                let n = compact_total_bytes(w.kind, w.cols, w.rows)
+                    .filter(|&n| n <= i32::MAX as usize - 16383)
+                    .ok_or(Error::Contract("HTP graph exceeds the tape ABI bounds"))?;
+                n as u32
+            } else if w.tile {
                 let n = tile_span_bytes(w.kind, w.cols, w.rows)
                     .filter(|&n| n <= i32::MAX as usize - 16383)
                     .ok_or(Error::Contract("HTP graph exceeds the tape ABI bounds"))?;
@@ -358,10 +641,11 @@ impl Graph {
             };
             if !(1..=32768).contains(&w.cols)
                 || !(1..=262144).contains(&w.rows)
-                || (w.tile && w.cols > 6144)
+                || ((w.tile || w.compact) && w.cols > 6144)
                 || ((w.q4k_c1 || w.q4k_hdr) && (w.kind != WeightKind::Q4K || w.cols % 256 != 0))
                 || (w.q4k_c1 && w.q4k_hdr)
-                || (w.tile && (w.q4k_c1 || w.q4k_hdr))
+                || (w.tile && (w.q4k_c1 || w.q4k_hdr || w.compact))
+                || (w.compact && (w.q4k_c1 || w.q4k_hdr))
                 || row * u64::from(w.rows) != u64::from(w.bytes)
                 || w.bytes > i32::MAX as u32 - 16383
                 || !w
@@ -430,11 +714,19 @@ impl Graph {
                 }
                 LinearRowsTile(a, b, w) => {
                     if self.weights.get(w as usize).is_none_or(|span| {
-                        !span.tile || span.q4k_c1 || span.q4k_hdr || span.cols > 6144
+                        !span.tile || span.compact || span.q4k_c1 || span.q4k_hdr || span.cols > 6144
                     }) {
                         return Err(invalid);
                     }
                     [8, a, b, weight(w)?, 4, 0, 0, 0]
+                }
+                LinearRowsCompact(a, b, w) => {
+                    if self.weights.get(w as usize).is_none_or(|span| {
+                        !span.compact || span.tile || span.q4k_c1 || span.q4k_hdr || span.cols > 6144
+                    }) {
+                        return Err(invalid);
+                    }
+                    [8, a, b, weight(w)?, 5, 0, 0, 0]
                 }
             });
         }

@@ -1,6 +1,7 @@
 #include "ops.h"
 #include "graph.h"
 #include "hmx_prefill.h"
+#include "hmx_w8a8.h"
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
@@ -252,7 +253,7 @@ static void graph_batch_test(const uint8_t *q4){
     pb.pos=ps.pos=0;
     float untouched[3*256],sentinel[3*256];
     memset(untouched,0x5a,sizeof untouched);memcpy(sentinel,untouched,sizeof sentinel);
-    for(unsigned j=0;j<3;j++)memcpy(pb.batch+j*pb.batch_stride+pb.batch_off[5],sentinel,256*sizeof(float));
+    for(unsigned j=0;j<3;j++)memcpy(pb.batch+(size_t)pb.batch_tokens*pb.batch_off[5]+(size_t)j*((pb.a[5].n+31u)&~31u),sentinel,256*sizeof(float));
     // Rewinding pos does not clear KV. Poison each target with the opposite
     // bits so a skipped or partial write cannot pass on stale reference data.
     for(unsigned j=0;j<3*32;j++){
@@ -260,7 +261,7 @@ static void graph_batch_test(const uint8_t *q4){
     }
     assert(!apx_graph_eval(&pb,ids,3,APX_NO_LOGITS,untouched));
     assert(pb.pos==3&&!memcmp(untouched,sentinel,sizeof untouched));
-    for(unsigned j=0;j<3;j++)assert(!memcmp(pb.batch+j*pb.batch_stride+pb.batch_off[5],sentinel,256*sizeof(float)));
+    for(unsigned j=0;j<3;j++)assert(!memcmp(pb.batch+(size_t)pb.batch_tokens*pb.batch_off[5]+(size_t)j*((pb.a[5].n+31u)&~31u),sentinel,256*sizeof(float)));
     assert(!memcmp(pb.kc,kc,sizeof kc)&&!memcmp(pb.vc,vc,sizeof vc));
     assert(!apx_graph_eval(&ps,ids,3,1,seq));
     assert(!apx_graph_eval(&pb,&one,1,1,bat));
@@ -810,6 +811,122 @@ static void q8_c1_test(const uint8_t *q4){
     assert(!memcmp(gout,gref,128*sizeof(float)));
     apx_plan_free(&p);
 }
+static void hmx_w8a8_plan_and_ref_test(const uint8_t *q4, const uint8_t *q6) {
+    const size_t vtcm = 8u * 1024u * 1024u;
+    const unsigned toks[] = { 2u, 27u, 64u, 85u, 128u, 213u, 256u };
+    struct { unsigned c, r, t; } shapes[] = {
+        { 2048u, 256u,  APX_Q4_K },
+        { 2048u, 256u,  APX_Q6_K },
+        { 2048u, 2048u, APX_Q4_K },
+        { 2048u, 6144u, APX_Q4_K },
+        { 6144u, 2048u, APX_Q4_K },
+        { 6144u, 2048u, APX_Q6_K },
+    };
+        for (unsigned s = 0; s < sizeof(shapes) / sizeof(shapes[0]); ++s) {
+        for (unsigned ti = 0; ti < sizeof(toks) / sizeof(toks[0]); ++ti) {
+            for (unsigned lay = 4u; lay <= 5u; ++lay) {
+                struct apx_hmx_w8a8_plan p;
+                int rc = apx_hmx_w8a8_plan_compute(shapes[s].c, shapes[s].r, shapes[s].t,
+                                                   vtcm, toks[ti], lay, &p);
+                assert(rc == 0);
+                assert((p.act_off & 2047u) == 0);
+                assert((p.out_off & 2047u) == 0);
+                assert((p.bias_off & 255u) == 0);
+                assert((p.wbuf_off[0] & 2047u) == 0);
+                assert((p.wbuf_off[1] & 2047u) == 0);
+                const unsigned W = p.chunk_pairs * p.n_k_tiles * APX_W8A8_WT_PAIR_BYTES;
+                const unsigned C = p.chunk_pairs * 2u * p.chunk_weight_stride;
+                assert(p.cbuf_off[1] + C <= vtcm);
+                assert(p.wbuf_off[0] + W == p.wbuf_off[1]);
+                if (lay == 5u)
+                    assert(p.chunk_weight_stride == apx_compact_tile_bytes(shapes[s].t, shapes[s].c));
+            }
+        }
+    }
+    for (unsigned ti = 0; ti < sizeof(toks) / sizeof(toks[0]); ++ti) {
+        for (unsigned lay = 4u; lay <= 5u; ++lay) {
+            struct apx_hmx_w8a8_gu_plan gu;
+            struct apx_hmx_w8a8_plan dp;
+            assert(apx_hmx_w8a8_gu_plan_compute(vtcm, toks[ti], 6u, lay, &gu) == 0);
+            assert(apx_hmx_w8a8_plan_compute(6144u, 2048u, APX_Q4_K, vtcm, toks[ti], lay, &dp) == 0);
+            assert(gu.act_down_off == dp.act_off && gu.da_down_off == dp.da_off);
+            assert((gu.gate_out_off & 2047u) == 0 && (gu.up_out_off & 2047u) == 0);
+            assert(gu.glu_tmp_off + gu.glu_tmp_bytes <= gu.da_in_off);
+            assert(gu.gate_out_off + gu.out_bytes == gu.up_out_off);
+            assert(gu.up_out_off + gu.out_bytes <= vtcm);
+            const unsigned W = gu.base.chunk_pairs * gu.base.n_k_tiles * APX_W8A8_WT_PAIR_BYTES;
+            const unsigned C = gu.base.chunk_pairs * 2u * gu.base.chunk_weight_stride;
+            assert(gu.base.wbuf_off[0] + W == gu.base.wbuf_off[1]);
+            assert(gu.base.cbuf_off[1] + C <= gu.da_in_off);
+            if (lay == 5u)
+                assert(gu.base.chunk_weight_stride == apx_compact_tile_bytes(APX_Q4_K, 2048u));
+        }
+    }
+    /* Reference accuracy check: W8A8 vs FP32 layout4 tile dot product. */
+    enum { C = 2048, R = 64, NB = C / 256 };
+    static uint8_t raw4[R * NB * 144], tile4[2 * (C / 32) * APX_TILE_Q4_GROUP_BYTES];
+    static uint8_t raw6[R * NB * 210], tile6[2 * (C / 32) * APX_TILE_Q6_GROUP_BYTES];
+    static float x[2 * C], y_w8[2 * R], y_ref[2 * R];
+    for (unsigned r = 0; r < R; ++r) {
+        for (unsigned b = 0; b < NB; ++b) {
+            memcpy(raw4 + (r * NB + b) * 144, q4, 144);
+            memcpy(raw6 + (r * NB + b) * 210, q6, 210);
+            for (unsigned j = 16; j < 144; ++j) raw4[(r * NB + b) * 144 + j] ^= (uint8_t)(r * 17 + b * 31 + j);
+            for (unsigned j = 0; j < 192; ++j) raw6[(r * NB + b) * 210 + j] ^= (uint8_t)(r * 13 + b * 29 + j);
+        }
+    }
+    for (unsigned i = 0; i < 2 * C; ++i) x[i] = (float)((int)(i * 7 % 29) - 14) / 32.0f;
+    for (unsigned t = 0; t < 2; ++t) {
+        apx_tile_convert_rows(raw4 + t * 32 * NB * 144, tile4 + t * (C / 32) * APX_TILE_Q4_GROUP_BYTES, APX_Q4_K, C);
+        apx_tile_convert_rows(raw6 + t * 32 * NB * 210, tile6 + t * (C / 32) * APX_TILE_Q6_GROUP_BYTES, APX_Q6_K, C);
+    }
+    for (unsigned ty = APX_Q4_K; ty <= APX_Q6_K; ty += 2) {
+        const uint8_t *w = (ty == APX_Q4_K) ? tile4 : tile6;
+        assert(apx_hmx_w8a8_ref_linear(y_w8, x, w, C, R, ty, 2, C, R) == 0);
+        for (unsigned tok = 0; tok < 2; ++tok)
+            apx_linear_tile_host(y_ref + tok * R, x + tok * C, w, C, ty, 0, R);
+        double dot = 0, a2 = 0, b2 = 0;
+        for (unsigned i = 0; i < 2 * R; ++i) {
+            dot += (double)y_w8[i] * y_ref[i];
+            a2 += (double)y_w8[i] * y_w8[i];
+            b2 += (double)y_ref[i] * y_ref[i];
+        }
+        double cos = dot / sqrt(a2 * b2);
+        assert(cos >= 0.998);
+        printf("w8a8_ref type=%u cos=%.6f\n", ty, cos);
+    }
+    /* layout5 zero-bloat compact tile test: Q4_K (cols=2048) & Q6_K (cols=512, 2048). */
+    assert(apx_compact_tile_bytes(APX_Q4_K, 2048u) == 8u * 4608u);
+    assert(apx_compact_tile_bytes(APX_Q6_K, 512u) == 13440u);
+    assert(apx_compact_tile_bytes(APX_Q6_K, 2048u) == 4u * 13440u);
+    assert(apx_compact_span_bytes(APX_Q4_K, 2048u, 64u) == 64u * 8u * 144u);
+    assert(apx_compact_span_bytes(APX_Q6_K, 2048u, 64u) == 64u * 8u * 210u);
+    assert(apx_w8a8_meta_bytes(APX_Q4_K, 2048u, 64u) == APX_W8A8_META_PAIR_BYTES);
+    assert(apx_w8a8_meta_bytes(APX_Q6_K, 2048u, 130560u) == 0u);
+    static uint8_t comp4[2 * 8 * APX_COMPACT_Q4_SB_BYTES];
+    static uint8_t comp6[2 * 4 * APX_COMPACT_Q6_PAIR_BYTES];
+    static float y_c[R], y_raw[R];
+    for (unsigned t = 0; t < 2; ++t) {
+        apx_compact_convert_rows(raw4 + t * 32 * NB * 144, comp4 + t * 8 * APX_COMPACT_Q4_SB_BYTES, APX_Q4_K, C);
+        apx_compact_convert_rows(raw6 + t * 32 * NB * 210, comp6 + t * 4 * APX_COMPACT_Q6_PAIR_BYTES, APX_Q6_K, C);
+    }
+    apx_linear_compact_host(y_c, x, comp4, C, APX_Q4_K, 0, R);
+    apx_linear(y_raw, x, raw4, C, 0, R, APX_Q4_K);
+    for (unsigned i = 0; i < R; ++i) assert(fabsf(y_c[i] - y_raw[i]) <= 1e-4f * (1.0f + fabsf(y_raw[i])));
+    apx_linear_compact_host(y_c, x, comp6, C, APX_Q6_K, 0, R);
+    apx_linear(y_raw, x, raw6, C, 0, R, APX_Q6_K);
+    for (unsigned i = 0; i < R; ++i) assert(fabsf(y_c[i] - y_raw[i]) <= 1e-4f * (1.0f + fabsf(y_raw[i])));
+    static uint8_t raw6_512[32 * 2 * 210], comp6_512[APX_COMPACT_Q6_PAIR_BYTES];
+    for (unsigned r = 0; r < 32; ++r)
+        for (unsigned b = 0; b < 2; ++b)
+            memcpy(raw6_512 + (r * 2 + b) * 210, raw6 + (r * NB + b) * 210, 210);
+    apx_compact_convert_rows(raw6_512, comp6_512, APX_Q6_K, 512u);
+    apx_linear_compact_host(y_c, x, comp6_512, 512u, APX_Q6_K, 0, 32u);
+    apx_linear(y_raw, x, raw6_512, 512u, 0, 32u, APX_Q6_K);
+    for (unsigned i = 0; i < 32u; ++i) assert(fabsf(y_c[i] - y_raw[i]) <= 1e-4f * (1.0f + fabsf(y_raw[i])));
+    puts("layout5_compact_ok: Q4_K(2048) Q6_K(512,2048) 0% bloat exact");
+}
+
 int main(void){
     for(unsigned i=0;i<65536;i++)if(((i>>10)&31)!=31)assert(apx_f16_bits(apx_f16_value((uint16_t)i))==i);
     assert(apx_f16_bits(ldexpf(1.0f,-25))==0);
@@ -841,6 +958,7 @@ int main(void){
     hmx_plan_wide_test();
     hmx_gate_up_plan_test();
     hmx_down_handoff_plan_test();
+    hmx_w8a8_plan_and_ref_test(q4, q6);
     puts("HOST_OPS_PASS: binary16, Q4_K/Q6_K rows and dots, causal GQA, C1/Q8/tile layouts, SwiGLU tolerance, graph ABI, row-parallel and multi-token batch tape");
     return 0;
 }
