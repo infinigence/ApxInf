@@ -32,7 +32,7 @@ pub(crate) struct Bindings {
     pub stream: CudaStream,
 }
 
-unsafe extern "C" {
+device_work_abi! {
     pub(crate) fn apxinf_relative_attention_launch(
         runtime: Runtime,
         spec: *const Spec,

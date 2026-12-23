@@ -1,5 +1,18 @@
 #include "../../kernels/activation/fixed_swiglu_bf16.cuh"
 
+extern "C" cudaError_t apxinf_activation_elu_bf16(
+    const void* input, void* output, int64_t count, cudaStream_t stream) {
+  if (input == nullptr || output == nullptr || count <= 0) {
+    return cudaErrorInvalidValue;
+  }
+  const int64_t tiles = (count - 1) / 256 + 1;
+  const int blocks = static_cast<int>(tiles > 1024 ? 1024 : tiles);
+  elu_bf16_kernel<<<blocks, 256, 0, stream>>>(
+      static_cast<const __nv_bfloat16*>(input),
+      static_cast<__nv_bfloat16*>(output), count);
+  return cudaGetLastError();
+}
+
 extern "C" cudaError_t apxinf_activation_gelu_exact_bf16(
     const void* input, void* output, int64_t count, cudaStream_t stream) {
   if (input == nullptr || output == nullptr || count <= 0) {

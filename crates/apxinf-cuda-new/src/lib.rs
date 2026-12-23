@@ -23,7 +23,11 @@ pub use buffer::{CudaBuffer, CudaDeviceAddress, HostMappedBuffer, PinnedRegion};
 pub use context::CudaContext;
 pub use cublas::{CublasHandle, CublasTranspose};
 pub use device_caps::{CudaArchFamily, CudaDeviceCaps};
-pub use graph::{capture, CapturedGraph};
+pub use graph::{
+    capture, capture_clamped_switches_with_workspace, capture_switch,
+    capture_switch_with_workspace, capture_while, capture_while_with_clamped_switches,
+    CapturedGraph,
+};
 pub use kv_cache::CudaKvCache;
 pub use ops::norm::norm;
 pub use ops::{

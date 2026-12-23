@@ -5,6 +5,7 @@ use std::sync::Arc;
 #[cfg(not(all(
     feature = "cuda",
     feature = "hip",
+    feature = "dcu",
     feature = "mlx",
     target_os = "macos",
     target_arch = "aarch64"
@@ -23,6 +24,8 @@ pub(crate) fn create_backend_with_recipe_options(
 ) -> Result<Arc<dyn Backend>> {
     match device {
         Device::Cpu => Ok(Arc::new(apxinf_cpu::CpuBackend)),
+        // MACA has a native PI0.5 runtime, no portable text backend.
+        Device::Maca(_) => Err(apxinf_core::Error::UnsupportedDevice(device)),
         #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
         Device::Metal(id) => Ok(Arc::new(apxinf_mlx::MlxBackend::new(id)?)),
         #[cfg(not(all(feature = "mlx", target_os = "macos", target_arch = "aarch64")))]
@@ -39,6 +42,12 @@ pub(crate) fn create_backend_with_recipe_options(
         Device::Hip(id) => hip::create(id),
         #[cfg(not(feature = "hip"))]
         Device::Hip(_) => Err(Error::Other("HIP support not compiled in".into())),
+        #[cfg(feature = "dcu")]
+        Device::Dcu(id) => Ok(Arc::new(apxinf_dcu::DcuBackend::new(id)?)),
+        #[cfg(not(feature = "dcu"))]
+        Device::Dcu(_) => Err(Error::Other(
+            "DCU support not compiled in; enable the dcu feature".into(),
+        )),
     }
 }
 

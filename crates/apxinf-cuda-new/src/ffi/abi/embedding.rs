@@ -2,7 +2,7 @@ use std::ffi::c_void;
 
 use crate::ffi::raw::cuda_runtime::{cudaError_t, cudaStream_t};
 
-unsafe extern "C" {
+device_work_abi! {
     pub(crate) fn apxinf_embedding_fixed_decode_lookup_f32(
         table: *const c_void,
         ids: *const c_void,
@@ -26,7 +26,7 @@ mod fixed_launchers {
 
     use crate::ffi::raw::cuda_runtime::{cudaError_t, cudaStream_t};
 
-    unsafe extern "C" {
+    device_work_abi! {
         pub(crate) fn apxinf_embedding_sinusoidal_embedding_bf16(
             positions: *const c_void,
             output: *mut c_void,

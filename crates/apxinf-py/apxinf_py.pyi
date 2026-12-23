@@ -34,6 +34,11 @@ class ModelRunner:
     """A loaded VLA model handle exposing its bare-model inference contract."""
 
     @property
+    def execution_mode(self) -> str:
+        """Current implicit execution mode reported by the runtime."""
+        ...
+
+    @property
     def initial_latent_shape(self) -> list[int]:
         """Complete noise geometry declared by the runtime, including batch if required."""
         ...
@@ -56,6 +61,7 @@ class ModelRunner:
         assets: dict[str, str] | None = ...,
         model_variant: str | None = ...,
         weight_layout_budget_bytes: int | None = ...,
+        execution: str | None = ...,
     ) -> "ModelRunner":
         """Load a checkpoint through the unified ``AutoModel`` frontend.
 
@@ -79,6 +85,9 @@ class ModelRunner:
         retired bases may change layout in place. ``0`` uses canonical layouts.
         Temporary buffers and execution
         workspaces are excluded.
+        ``execution`` selects an implicit plan policy for supported CUDA VLA
+        runtimes. Omit it for the model default; unsupported combinations raise
+        an error rather than ignoring an explicit request.
         """
         ...
 
@@ -272,6 +281,72 @@ class DecisionRunner:
     def num_codes(self) -> int:
         """Total number of codes."""
         ...
+    @property
+    def device(self) -> str: ...
+    @property
+    def model_path(self) -> str: ...
+
+class AsrRunner:
+    """A loaded ASR model handle exposing transcription and fixed-shape preparation.
+
+    ``transcribe`` takes no ``prompt_token_ids`` parameter: the binding passes an
+    empty slice and families such as Qwen3-ASR build their prompt internally.
+    """
+
+    @staticmethod
+    def load(
+        model_path: str,
+        device: str = ...,
+        autotune: bool = ...,
+        tuning_dir: str | None = ...,
+    ) -> "AsrRunner": ...
+
+    def prepare(
+        self,
+        audio_samples: int,
+        prompt_tokens: int,
+        max_new_tokens: int = ...,
+    ) -> None:
+        """Capture fixed-shape CUDA graphs for the exact profile.
+
+        ``audio_samples`` must equal the sample count of every ``transcribe``
+        waveform while this plan is active; ``prompt_tokens`` must equal the
+        internally built prompt length for that audio length. ``max_new_tokens``
+        is an upper bound (EOS may stop earlier). Re-preparing replaces the
+        active plan; to transcribe a different audio length, call ``prepare``
+        again or ``clear_prepared()``.
+        """
+
+    def clear_prepared(self) -> None:
+        """Drop any active prepared plan and revert ``transcribe`` to direct (non-prepared) mode."""
+
+    @property
+    def is_prepared(self) -> bool: ...
+
+    def transcribe(
+        self,
+        waveform: npt.NDArray[np.float32],
+        language: str,
+        task: str = ...,
+        max_new_tokens: int = ...,
+    ) -> dict:
+        """Run one transcription request.
+
+        With an active prepared plan, ``waveform`` must contain exactly the
+        prepared ``audio_samples`` samples and ``max_new_tokens`` must not
+        exceed the prepared bound. ``max_new_tokens`` is an upper bound:
+        generation may stop early on EOS or the decoder position limit.
+        Returns ``{token_ids, stopped_reason, valid_tokens}``.
+        """
+
+    @property
+    def sample_rate(self) -> int: ...
+    @property
+    def max_audio_samples(self) -> int: ...
+    @property
+    def max_decoder_positions(self) -> int: ...
+    @property
+    def languages(self) -> list[str]: ...
     @property
     def device(self) -> str: ...
     @property

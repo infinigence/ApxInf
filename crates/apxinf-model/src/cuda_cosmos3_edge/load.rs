@@ -69,6 +69,7 @@ pub(crate) fn load_with_cuda_new(
         gemm,
         attention,
         config.num_inference_steps,
+        options.execution_policy,
     ))))
 }
 pub(super) fn load_registered(

@@ -1,12 +1,14 @@
-//! π0.5 weights on a HIP device, in BF16.
+//! π0.5 weights on a MACA device, in BF16.
 //!
 //! Built from this port's [`Checkpoint`]: Q/K/V and gate/up are concatenated
 //! along the output dimension so each stays one GEMM, the packing the CUDA BF16
 //! path also uses, and every matrix keeps the row-major `[in, out]` the
 //! checkpoint reader produced.
 
-use apxinf_core::{Error, Result, Tensor};
-use apxinf_hip::HipContext;
+use std::ops::Range;
+
+use apxinf_core::{DType, Device, Error, Result, Tensor};
+use apxinf_maca::MacaContext;
 use half::bf16;
 
 use super::checkpoint::{self as host, Checkpoint};
@@ -51,7 +53,7 @@ pub struct ActionLayer {
     pub down: Linear,
 }
 
-pub struct HipPi05Weights {
+pub struct MacaPi05Weights {
     pub patch_embedding: Linear,
     pub position_embedding: Tensor,
     pub vision_layers: Vec<VisionLayer>,
@@ -67,8 +69,8 @@ pub struct HipPi05Weights {
     pub time_mlp_out: Linear,
 }
 
-impl HipPi05Weights {
-    pub fn from_checkpoint(checkpoint: &Checkpoint, ctx: &HipContext) -> Result<Self> {
+impl MacaPi05Weights {
+    pub fn from_checkpoint(checkpoint: &Checkpoint, ctx: &MacaContext) -> Result<Self> {
         let c = checkpoint;
         Ok(Self {
             patch_embedding: linear(&[&c.patch_embedding], ctx)?,
@@ -100,7 +102,7 @@ impl HipPi05Weights {
     }
 }
 
-fn vision_layer(layer: &host::VisionBlock, ctx: &HipContext) -> Result<VisionLayer> {
+fn vision_layer(layer: &host::VisionBlock, ctx: &MacaContext) -> Result<VisionLayer> {
     Ok(VisionLayer {
         norm1: layer_norm(&layer.norm1, ctx)?,
         qkv: linear(&[&layer.q, &layer.k, &layer.v], ctx)?,
@@ -111,7 +113,7 @@ fn vision_layer(layer: &host::VisionBlock, ctx: &HipContext) -> Result<VisionLay
     })
 }
 
-fn language_layer(layer: &host::LanguageLayer, ctx: &HipContext) -> Result<LanguageLayer> {
+fn language_layer(layer: &host::LanguageLayer, ctx: &MacaContext) -> Result<LanguageLayer> {
     let attention = &layer.attention;
     Ok(LanguageLayer {
         input_norm_scale: bf16_to_device(&layer.input_norm_scale, ctx)?,
@@ -123,7 +125,7 @@ fn language_layer(layer: &host::LanguageLayer, ctx: &HipContext) -> Result<Langu
     })
 }
 
-fn action_layer(layer: &host::ActionLayer, ctx: &HipContext) -> Result<ActionLayer> {
+fn action_layer(layer: &host::ActionLayer, ctx: &MacaContext) -> Result<ActionLayer> {
     let attention = &layer.attention;
     Ok(ActionLayer {
         input_modulation: linear(&[&layer.input_modulation], ctx)?,
@@ -135,7 +137,7 @@ fn action_layer(layer: &host::ActionLayer, ctx: &HipContext) -> Result<ActionLay
     })
 }
 
-fn layer_norm(norm: &host::LayerNorm, ctx: &HipContext) -> Result<LayerNorm> {
+fn layer_norm(norm: &host::LayerNorm, ctx: &MacaContext) -> Result<LayerNorm> {
     Ok(LayerNorm {
         weight: bf16_to_device(&norm.weight, ctx)?,
         bias: bf16_to_device(&norm.bias, ctx)?,
@@ -143,81 +145,126 @@ fn layer_norm(norm: &host::LayerNorm, ctx: &HipContext) -> Result<LayerNorm> {
 }
 
 /// Pack projections along the output dimension; biases follow the same order.
-fn linear(parts: &[&host::Linear], ctx: &HipContext) -> Result<Linear> {
+fn linear(parts: &[&host::Linear], ctx: &MacaContext) -> Result<Linear> {
+    if let [part] = parts {
+        return Ok(Linear {
+            weight: bf16_to_device(&part.weight, ctx)?,
+            bias: part
+                .bias
+                .as_ref()
+                .map(|b| bf16_to_device(b, ctx))
+                .transpose()?,
+        });
+    }
     let weight = concat_columns(&parts.iter().map(|part| &part.weight).collect::<Vec<_>>())?;
     let bias = if parts.iter().all(|part| part.bias.is_none()) {
         None
     } else if parts.iter().all(|part| part.bias.is_some()) {
-        let mut values = Vec::new();
+        let width = weight.shape().dims()[1];
+        let mut bytes = Vec::with_capacity(width * 2);
         for part in parts {
-            values.extend(part.bias.as_ref().unwrap().to_f32_vec()?);
+            let bias = part.bias.as_ref().unwrap();
+            append_bf16(&mut bytes, bias, 0..bias.numel())?;
         }
-        Some(bf16_to_device(
-            &Tensor::from_f32(vec![values.len()], &values)?,
-            ctx,
-        )?)
+        let bias = Tensor::from_raw(vec![width].into(), DType::BF16, Device::Cpu, bytes)?;
+        Some(ctx.to_device(&bias)?)
     } else {
         return Err(Error::Other(
-            "π0.5 HIP: cannot pack projections with mixed bias presence".into(),
+            "π0.5 MACA: cannot pack projections with mixed bias presence".into(),
         ));
     };
     Ok(Linear {
-        weight: bf16_to_device(&weight, ctx)?,
+        weight: ctx.to_device(&weight)?,
         bias,
     })
 }
 
-/// `[rows, a] ++ [rows, b] ++ … → [rows, a + b + …]`, in F32.
+/// Write each Q/K/V or gate/up row directly into its final BF16 allocation.
 fn concat_columns(tensors: &[&Tensor]) -> Result<Tensor> {
     let rows = match tensors.first().map(|t| t.shape().dims()) {
         Some([rows, _]) => *rows,
-        _ => return Err(Error::Other("π0.5 HIP: packing needs 2-D weights".into())),
+        _ => return Err(Error::Other("π0.5 MACA: packing needs 2-D weights".into())),
     };
-    let mut widths = Vec::with_capacity(tensors.len());
-    let mut sources = Vec::with_capacity(tensors.len());
+    let mut total = 0usize;
     for tensor in tensors {
         match tensor.shape().dims() {
-            [r, width] if *r == rows => widths.push(*width),
+            [r, width] if *r == rows => {
+                total = total
+                    .checked_add(*width)
+                    .ok_or(Error::Contract("packed projection width overflow"))?;
+            }
             _ => {
                 return Err(Error::Other(
-                    "π0.5 HIP: packed projections differ in input width".into(),
+                    "π0.5 MACA: packed projections differ in input width".into(),
                 ))
             }
         }
-        sources.push(tensor.to_f32_vec()?);
     }
-    let total: usize = widths.iter().sum();
-    let mut out = Vec::with_capacity(rows * total);
+    let bytes = total
+        .checked_mul(2)
+        .and_then(|stride| rows.checked_mul(stride))
+        .ok_or(Error::Contract("packed BF16 weight size overflow"))?;
+    let mut out = Vec::with_capacity(bytes);
     for row in 0..rows {
-        for (source, &width) in sources.iter().zip(&widths) {
-            out.extend_from_slice(&source[row * width..(row + 1) * width]);
+        for tensor in tensors {
+            let width = tensor.shape().dims()[1];
+            append_bf16(&mut out, tensor, row * width..(row + 1) * width)?;
         }
     }
-    Tensor::from_f32(vec![rows, total], &out)
+    Tensor::from_raw(vec![rows, total].into(), DType::BF16, Device::Cpu, out)
+}
+
+fn append_bf16(out: &mut Vec<u8>, tensor: &Tensor, range: Range<usize>) -> Result<()> {
+    let encode = |value| bf16::from_f32(value).to_bits().to_ne_bytes();
+    match tensor.dtype() {
+        DType::BF16 => {
+            let src = tensor
+                .storage()
+                .as_cpu()
+                .ok_or(Error::UnsupportedDevice(tensor.device()))?;
+            out.extend_from_slice(&src[range.start * 2..range.end * 2]);
+        }
+        DType::F32 => out.extend(tensor.as_f32()?[range].iter().copied().flat_map(encode)),
+        DType::F16 => out.extend(
+            tensor.as_f16()?[range]
+                .iter()
+                .flat_map(|x| encode(x.to_f32())),
+        ),
+        dtype => {
+            return Err(Error::Other(format!(
+                "π0.5 MACA: cannot pack {dtype} weights"
+            )))
+        }
+    }
+    Ok(())
 }
 
 /// Round to BF16 on the host (round-to-nearest-even) and upload.
-fn bf16_to_device(tensor: &Tensor, ctx: &HipContext) -> Result<Tensor> {
-    let values: Vec<bf16> = tensor
-        .to_f32_vec()?
-        .into_iter()
-        .map(bf16::from_f32)
-        .collect();
-    ctx.to_device(&Tensor::from_bf16(tensor.shape().dims().to_vec(), &values)?)
+fn bf16_to_device(tensor: &Tensor, ctx: &MacaContext) -> Result<Tensor> {
+    if tensor.dtype() == DType::BF16 {
+        return ctx.to_device(tensor);
+    }
+    let mut bytes = Vec::with_capacity(tensor.numel() * 2);
+    append_bf16(&mut bytes, tensor, 0..tensor.numel())?;
+    ctx.to_device(&Tensor::from_raw(
+        tensor.shape().clone(),
+        DType::BF16,
+        Device::Cpu,
+        bytes,
+    )?)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn packs_projections_column_wise() {
-        let q = Tensor::from_f32(vec![2, 2], &[1., 2., 3., 4.]).unwrap();
-        let k = Tensor::from_f32(vec![2, 1], &[5., 6.]).unwrap();
-        let packed = concat_columns(&[&q, &k]).unwrap();
-        assert_eq!(packed.shape().dims(), &[2, 3]);
-        assert_eq!(packed.to_f32_vec().unwrap(), vec![1., 2., 5., 3., 4., 6.]);
-        let tall = Tensor::from_f32(vec![3, 1], &[0.; 3]).unwrap();
-        assert!(concat_columns(&[&q, &tall]).is_err());
-    }
+#[test]
+fn packed_columns_match_rowwise_bf16_rounding() -> Result<()> {
+    let q = Tensor::from_f32(vec![2, 2], &[1.00390625, 1.01171875, 4.003, -5.01])?;
+    let k = Tensor::from_bf16(vec![2, 1], &[bf16::from_f32(2.), bf16::from_f32(6.)])?;
+    let v = Tensor::from_f16(
+        vec![2, 1],
+        &[half::f16::from_f32(3.), half::f16::from_f32(7.)],
+    )?;
+    let packed = concat_columns(&[&q, &k, &v])?;
+    let expected = [1.00390625, 1.01171875, 2., 3., 4.003, -5.01, 6., 7.].map(bf16::from_f32);
+    assert_eq!(packed.shape().dims(), [2, 4]);
+    assert_eq!(packed.as_bf16()?, expected);
+    Ok(())
 }
