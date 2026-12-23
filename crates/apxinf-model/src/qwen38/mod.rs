@@ -28,6 +28,8 @@ mod model;
 #[cfg(feature = "cuda")]
 mod model_runner;
 #[cfg(feature = "cuda")]
+mod prefetch;
+#[cfg(feature = "cuda")]
 mod vision;
 #[cfg(feature = "cuda")]
 mod vision_weights;

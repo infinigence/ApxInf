@@ -99,7 +99,9 @@ pub use pointwise::{
     pointwise, swiglu_into, PointwiseActivation, PointwiseArgs, PointwiseSemantic,
 };
 pub use prefetch::{
-    l2_prefetch, l2_prefetch_join, l2_prefetch_wait, L2PrefetchTicket, L2_PREFETCH_MAX_REGIONS,
+    l2_prefetch, l2_prefetch_join, l2_prefetch_ranges, l2_prefetch_ranges_untracked,
+    l2_prefetch_wait, L2PrefetchTicket,
+    L2_PREFETCH_MAX_REGIONS,
 };
 pub use preprocess::{vision_position, VisionPositionArgs};
 pub use quantization::{

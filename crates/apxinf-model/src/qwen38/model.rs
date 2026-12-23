@@ -11,6 +11,7 @@ use apxinf_cuda_new::{ops, CudaBuffer, CudaContext, PreparedPhase};
 
 use super::backend::{graph_tensor_bytes, prefix, view, zeros};
 use super::config::*;
+use super::prefetch;
 use super::weights::{Fp8Weight, GdnLayer, Layer, Model, Nvfp4Weight};
 
 /// Per-token working buffers, sized for one token of decode.
@@ -592,6 +593,12 @@ pub(crate) fn decode_step_inner(
                 let cache = &mut kv_caches[attention_index];
                 attention_index += 1;
 
+                let pf = prefetch::config();
+                prefetch::issue(
+                    ctx,
+                    pf.bytes_top_attn,
+                    &[&attention.q.weight, &attention.k.weight, &attention.v.weight],
+                );
                 let residual = if layer_index > 0 {
                     Some(&scratch.mlp_out)
                 } else {
@@ -681,6 +688,8 @@ pub(crate) fn decode_step_inner(
                         );
                     }
                 }
+
+                prefetch::issue(ctx, pf.bytes_mid_attn, &[&attention.o.weight]);
 
                 let fused_heads = view(
                     &scratch.qkv_fused,
@@ -774,6 +783,16 @@ pub(crate) fn decode_step_inner(
                 )
                 .unwrap();
 
+                prefetch::issue(
+                    ctx,
+                    pf.bytes_gate_attn,
+                    &[&attention.gate_up.packed, &attention.gate_up.scales],
+                );
+                prefetch::issue(
+                    ctx,
+                    pf.bytes_down_attn,
+                    &[&attention.down.packed, &attention.down.scales],
+                );
                 if let Some(phases) = decode_phases {
                     phases[layer_index].replay().unwrap();
                 } else {
@@ -789,6 +808,23 @@ pub(crate) fn decode_step_inner(
             Layer::Gdn(gdn) => {
                 let state_index = gdn_index;
                 gdn_index += 1;
+                let pf = prefetch::config();
+                prefetch::issue(ctx, pf.bytes_top_gdn, &[&gdn.qkv.weight, &gdn.z.weight]);
+                prefetch::issue(
+                    ctx,
+                    pf.bytes_mid_gdn,
+                    &[&gdn.in_proj_ab, &gdn.out.weight],
+                );
+                prefetch::issue(
+                    ctx,
+                    pf.bytes_gate_gdn,
+                    &[&gdn.gate_up.packed, &gdn.gate_up.scales],
+                );
+                prefetch::issue(
+                    ctx,
+                    pf.bytes_down_gdn,
+                    &[&gdn.down.packed, &gdn.down.scales],
+                );
                 // One graph covers the whole layer: a GDN layer is
                 // position-independent -- its history lives in the recurrent
                 // state, not in a view sized by the current position -- so the
@@ -828,6 +864,11 @@ pub(crate) fn decode_step_inner(
         );
     }
 
+    prefetch::issue(
+        ctx,
+        prefetch::config().bytes_lm,
+        &[&model.lm_head.packed, &model.lm_head.scales],
+    );
     ops::rms_norm_add_quantize(
         ctx,
         &scratch.hidden,
@@ -870,6 +911,7 @@ pub(crate) fn decode_step_inner(
         ops::ArgmaxArgs::new(&scratch.logits, &scratch.next_token),
     )
     .unwrap();
+    prefetch::join(ctx);
 }
 
 /// Dump per-layer hidden states for a single-token decode (token id 100,
