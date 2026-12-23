@@ -35,6 +35,10 @@ struct Checkpoint(PathBuf);
 
 impl Checkpoint {
     fn new() -> Self {
+        Self::with_context(128)
+    }
+
+    fn with_context(limit: usize) -> Self {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../devlocal/serving-contracts")
             .join(format!(
@@ -47,7 +51,7 @@ impl Checkpoint {
             "model_type":"llama", "hidden_size":8, "intermediate_size":16,
             "num_hidden_layers":1, "num_attention_heads":2,
             "num_key_value_heads":1, "vocab_size":8,
-            "max_position_embeddings":128, "rms_norm_eps":0.00001
+            "max_position_embeddings":limit, "rms_norm_eps":0.00001
         });
         std::fs::write(path.join("config.json"), config.to_string()).unwrap();
         let mut header = Map::new();
@@ -147,6 +151,7 @@ fn request() -> EngineRequest {
         tool_choice: ToolChoice::None,
         chat_template_kwargs: Map::new(),
         enable_thinking: false,
+        api_max_output_tokens: 2048,
         max_tokens: Some(4),
         temperature: Some(0.0),
         top_k: None,
@@ -252,6 +257,68 @@ fn incremental_decode_holds_incomplete_multibyte_fallback_tokens() {
     assert_eq!(decoder.push(2).unwrap(), None);
     assert_eq!(decoder.push(3).unwrap(), Some("你".into()));
     assert_eq!(decoder.finish("你!").unwrap(), Some("!".into()));
+}
+
+#[test]
+fn standalone_llama_uses_embedded_limit_despite_neighboring_config() {
+    let checkpoint = Checkpoint::new();
+    let path = checkpoint.0.join("model.safetensors");
+    let config = checkpoint.0.join("config.json");
+    let mut options = LoadOptions {
+        model_name: Some("llama".into()),
+        ..LoadOptions::default()
+    };
+    for adjacent in [
+        "{",
+        r#"{"max_position_embeddings":4}"#,
+        r#"{"max_position_embeddings":8192}"#,
+    ] {
+        std::fs::write(&config, adjacent).unwrap();
+        let mut model = AutoModel::load_model(Device::Cpu, &path, &options).unwrap();
+        assert_eq!(model.sequence_capacity(), Some(128));
+        model.forward(&[1, 1], 0).unwrap();
+    }
+    options.max_kv_cache_capacity = Some(129);
+    assert!(AutoModel::load_model(Device::Cpu, &path, &options).is_err());
+    // With a directory as input, its config is authoritative.
+    let model = AutoModel::load_model(Device::Cpu, &checkpoint.0, &options).unwrap();
+    assert_eq!(model.sequence_capacity(), Some(129));
+}
+
+fn check_forward_capacity(device: Device) {
+    let checkpoint = Checkpoint::with_context(8192);
+    let mut model = AutoModel::load_model(device, &checkpoint.0, &LoadOptions::default()).unwrap();
+    assert_eq!(model.sequence_capacity(), Some(4096));
+    assert!(model.forward(&[1; 4097], 0).is_err());
+    model.forward(&[1, 1], 0).unwrap();
+    // The cursor must survive rejected appends, even if start_pos understates it.
+    assert!(model.forward(&[1; 4095], 2).is_err());
+    assert!(model.forward(&[1; 4095], 0).is_err());
+    assert!(model.forward(&[1], 4096).is_err());
+    model.forward(&[1], 2).unwrap();
+
+    let opts = LoadOptions {
+        max_kv_cache_capacity: Some(33),
+        ..LoadOptions::default()
+    };
+    let mut model = AutoModel::load_model(device, &checkpoint.0, &opts).unwrap();
+    model.forward(&[1; 32], 0).unwrap();
+    assert!(model.forward(&[1, 1], 32).is_err());
+    model.forward(&[1], 32).unwrap();
+    assert!(model.forward(&[1], 33).is_err());
+    model.reset().unwrap();
+    model.forward(&[1, 1], 0).unwrap();
+}
+
+#[test]
+fn cpu_forward_capacity() {
+    check_forward_capacity(Device::Cpu);
+}
+
+#[test]
+#[ignore = "requires CUDA and apxinf-model/cuda"]
+fn cuda_forward_capacity() {
+    check_forward_capacity(Device::Cuda(0));
 }
 
 #[test]
@@ -452,13 +519,16 @@ async fn overflowing_http_request_does_not_revoke_worker_readiness() {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert!(worker.ready());
-    let app = crate::router(
-        crate::ApiConfig {
-            served_model_name: "tiny".into(),
-            max_output_tokens: 64,
-        },
-        worker.clone(),
-    );
+    let router = |max_output_tokens| {
+        crate::router(
+            crate::ApiConfig {
+                served_model_name: "tiny".into(),
+                max_output_tokens,
+            },
+            worker.clone(),
+        )
+    };
+    let app = router(64);
     let request = |text: String, max_tokens: usize| {
         Request::post("/v1/chat/completions").header("content-type","application/json").body(Body::from(json!({"model":"tiny","messages":[{"role":"user","content":text}],"max_tokens":max_tokens}).to_string())).unwrap()
     };
@@ -472,22 +542,26 @@ async fn overflowing_http_request_does_not_revoke_worker_readiness() {
     assert!(String::from_utf8_lossy(&bytes).contains("KV capacity=128"));
     assert!(worker.ready());
     // The template adds two tokens. Explicit budgets are never clamped.
-    for (words, budget, expected) in [
-        (1, None, 64),
-        (102, None, 24),
-        (125, None, 1),
-        (126, None, 0),
-        (102, Some(24), 24),
-        (102, Some(25), 0),
-        (1, Some(65), 0),
-        (1, Some(0), 0),
+    for (api_limit, words, budget, expected) in [
+        (4, 1, None, 4),
+        (4, 1, Some(5), 0),
+        (4, 124, None, 2),
+        (96, 1, None, 64),
+        (96, 1, Some(65), 0),
+        (64, 1, None, 64),
+        (64, 102, None, 24),
+        (64, 125, None, 1),
+        (64, 126, None, 0),
+        (64, 102, Some(24), 24),
+        (64, 102, Some(25), 0),
+        (64, 1, Some(65), 0),
+        (64, 1, Some(0), 0),
     ] {
         let mut body = json!({"model":"tiny","messages":[{"role":"user","content":vec!["world"; words].join(" ")}]});
         if let Some(limit) = budget {
             body["max_completion_tokens"] = json!(limit);
         }
-        let response = app
-            .clone()
+        let response = router(api_limit)
             .oneshot(
                 Request::post("/v1/chat/completions")
                     .header("content-type", "application/json")

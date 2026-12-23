@@ -220,6 +220,7 @@ async fn chat_completions(
         .is_some_and(|options| options.include_usage);
     let parallel_tool_calls = request.parallel_tool_calls;
     let engine_request = EngineRequest {
+        api_max_output_tokens: state.api.max_output_tokens,
         messages: request.messages,
         images,
         tools: request.tools,
@@ -324,6 +325,7 @@ async fn messages(
     let parallel_tool_calls = openai_request.parallel_tool_calls;
     let stream = openai_request.stream;
     let engine_request = EngineRequest {
+        api_max_output_tokens: state.api.max_output_tokens,
         messages: openai_request.messages,
         images,
         tools: openai_request.tools,

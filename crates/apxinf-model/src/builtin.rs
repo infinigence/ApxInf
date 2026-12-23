@@ -251,43 +251,68 @@ fn config_context_limit(config: &serde_json::Value) -> Result<Option<usize>> {
         .transpose()
 }
 
-/// Validate a declared capacity before reading weight shards. Older exports
-/// may carry the limit only in their Safetensors metadata.
+fn checkpoint_context_limit(directory: &Path) -> Result<Option<usize>> {
+    let path = directory.join("config.json");
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => {
+            let config = serde_json::from_str(&raw)
+                .map_err(|error| Error::Other(format!("parse {}: {error}", path.display())))?;
+            config_context_limit(&config)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(Error::Other(format!("read {}: {error}", path.display()))),
+    }
+}
+
+fn embedded_context_limit(metadata: &HashMap<String, String>) -> Result<Option<usize>> {
+    if let Some(config) = metadata
+        .get("config")
+        .and_then(|raw| serde_json::from_str(raw).ok())
+    {
+        if let Some(limit) = config_context_limit(&config)? {
+            return Ok(Some(limit));
+        }
+    }
+    metadata
+        .get("max_position_embeddings")
+        .map(|raw| {
+            raw.parse()
+                .map_err(|_| Error::Other("invalid max_position_embeddings".into()))
+        })
+        .transpose()
+}
+
 fn load_fixed_kv_checkpoint(
     path: &Path,
     options: &LoadOptions,
 ) -> Result<(HashMap<String, Tensor>, HashMap<String, String>, usize)> {
-    let directory = if path.is_dir() {
+    // A directory or shard index identifies a checkpoint package. Validate its
+    // config before reading the weights. A standalone file owns its metadata.
+    let is_dir = path.is_dir();
+    let directory = if is_dir {
         path
     } else {
-        path.parent().unwrap_or_else(|| Path::new("."))
+        path.parent().unwrap_or(Path::new("."))
     };
-    let config_path = directory.join("config.json");
-    let declared = match std::fs::read_to_string(&config_path) {
-        Ok(raw) => {
-            let config = serde_json::from_str(&raw)
-                .map_err(|error| Error::Other(format!("parse {}: {error}", config_path.display())))?;
-            config_context_limit(&config)?
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(Error::Other(format!("read {}: {error}", config_path.display())));
-        }
+    let standalone = !is_dir && path.extension().is_none_or(|ext| ext != "json");
+    let requested = options.max_kv_cache_capacity;
+    let package_capacity = if standalone {
+        None
+    } else {
+        checkpoint_context_limit(directory)?
+            .map(|limit| resolve_kv_capacity(requested, Some(limit)))
+            .transpose()?
     };
-    let capacity = declared
-        .map(|limit| resolve_kv_capacity(options.max_kv_cache_capacity, Some(limit)))
-        .transpose()?;
     let (tensors, metadata) = apxinf_loader::safetensors::load_native_path(path)
         .map_err(|error| Error::Other(format!("load {}: {error}", path.display())))?;
-    let capacity = match capacity {
+    let capacity = match package_capacity {
         Some(capacity) => capacity,
         None => {
-            let embedded = metadata
-                .get("config")
-                .and_then(|raw| serde_json::from_str(raw).ok());
-            let declared = embedded.as_ref().map(config_context_limit).transpose()?.flatten()
-                .or_else(|| metadata.get("max_position_embeddings").and_then(|raw| raw.parse().ok()));
-            resolve_kv_capacity(options.max_kv_cache_capacity, declared)?
+            let limit = match embedded_context_limit(&metadata)? {
+                None if standalone => checkpoint_context_limit(directory)?,
+                limit => limit,
+            };
+            resolve_kv_capacity(requested, limit)?
         }
     };
     Ok((tensors, metadata, capacity))

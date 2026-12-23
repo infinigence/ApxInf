@@ -8,7 +8,7 @@ use apxinf_core::{Backend, DType, Device, Error, Result, Shape, Tensor};
 use apxinf_cuda_new::{ops, CudaBuffer, CudaContext, CudaNewBackend, PreparedPhase};
 use apxinf_loader::ModelConfig;
 
-use crate::llm_trait::{LlmCapabilities, LlmInput, LlmTrait};
+use crate::llm_trait::{validate_kv_capacity, LlmCapabilities, LlmInput, LlmTrait};
 
 use super::config::{
     CHUNK, CONV_WIDTH, FULL_ATTENTION_INTERVAL, GDN_HEAD_DIM, GDN_V_HEADS, HEAD_DIM, KV_HEADS,
@@ -464,18 +464,6 @@ impl LlmTrait for Qwen38 {
     fn vocab_size(&self) -> usize {
         VOCAB
     }
-}
-
-fn validate_kv_capacity(start: usize, len: usize, capacity: usize) -> Result<()> {
-    let end = start
-        .checked_add(len)
-        .ok_or_else(|| Error::Other("qwen38 sequence length overflow".into()))?;
-    if end > capacity {
-        return Err(Error::Other(format!(
-            "sequence {end} exceeds the KV capacity {capacity} fixed at load"
-        )));
-    }
-    Ok(())
 }
 
 // Constructors the wrapper needs for state it owns per generation session.

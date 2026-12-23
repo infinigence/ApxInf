@@ -39,10 +39,19 @@ are not powers of two. The standalone `apxinf generate` command accepts the
 same `--max-kv-cache-capacity` option. Its `--max-tokens` option limits only
 the number of new tokens.
 
+For Llama and Qwen38, a checkpoint directory or shard index uses the limit
+in `config.json` first, then SafeTensors metadata. A standalone weights file
+uses its embedded limit first, falling back to the adjacent `config.json`
+only if that limit is absent. Pass the model family explicitly when the
+file has no usable configuration for model detection.
+
 `--max-input-tokens` limits the rendered prompt, including expanded image
 tokens, and defaults to 4096.
 The request's effective generation budget counts toward the KV limit.
-Over-capacity requests fail before prefill.
+Over-capacity requests fail before prefill. When configuring the Rust server
+directly, the smaller of `ApiConfig.max_output_tokens` and
+`ApxInfEngineConfig.default_max_tokens` is the effective output limit. The CLI
+sets both from `--max-output-tokens`.
 
 OpenAI user content can be a string or an ordered array of text and image
 blocks. Assistant content remains text or nullable content with tool calls.

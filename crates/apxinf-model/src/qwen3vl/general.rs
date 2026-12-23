@@ -241,6 +241,7 @@ impl GeneralQwen3VL {
         if seq_len == 0 {
             return Err(Error::Other("prefill: empty token_ids".into()));
         }
+        crate::llm_trait::validate_kv_capacity(self.kv.seq_len(), seq_len, self.kv_capacity)?;
         if grid_thw.is_empty() {
             return Err(Error::Other(
                 "Qwen3-VL image input requires at least one grid_thw entry".into(),
@@ -443,6 +444,12 @@ impl LlmTrait for GeneralQwen3VL {
         if seq_len == 0 {
             return Err(Error::Other("forward: empty token_ids".into()));
         }
+        // Eager appends use the live cursor, while graph decode also takes start_pos.
+        crate::llm_trait::validate_kv_capacity(
+            self.kv.seq_len().max(start_pos as usize),
+            seq_len,
+            self.kv_capacity,
+        )?;
 
         let _decode_range = crate::profiling::trace::range(if seq_len == 1 { "decode" } else { "prefill" });
 

@@ -25,6 +25,8 @@ pub struct EngineRequest {
     pub enable_thinking: bool,
     /// None uses the remaining KV capacity up to the server output limit.
     pub max_tokens: Option<usize>,
+    /// The HTTP limit also applies when the client omits max_tokens.
+    pub api_max_output_tokens: usize,
     pub temperature: Option<f32>,
     pub top_k: Option<i64>,
     pub top_p: Option<f32>,
@@ -224,13 +226,11 @@ impl ChatEngine for ApxInfChatEngine {
             );
         }
         // Reserve only one output slot until image expansion determines the prompt length.
+        let output_limit = request.api_max_output_tokens.min(self.default_max_tokens);
         let reserved = request.max_tokens.unwrap_or(1);
-        if reserved == 0 || reserved > self.default_max_tokens {
+        if reserved == 0 || reserved > output_limit {
             return Err(ApiError::invalid(
-                format!(
-                    "requested output tokens must be in 1..={}",
-                    self.default_max_tokens
-                ),
+                format!("requested output tokens must be in 1..={output_limit}"),
                 Some("max_tokens".into()),
             ));
         }
@@ -312,7 +312,7 @@ impl ChatEngine for ApxInfChatEngine {
         }
         let max_tokens = request
             .max_tokens
-            .unwrap_or_else(|| remaining.min(self.default_max_tokens));
+            .unwrap_or_else(|| remaining.min(output_limit));
         if prompt_tokens.is_empty() {
             return Err(ApiError::invalid(
                 "chat template produced an empty prompt",
