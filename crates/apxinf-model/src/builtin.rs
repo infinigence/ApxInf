@@ -9,11 +9,118 @@ use apxinf_core::{Backend, DType, Device, Error, Result, Tensor};
 use crate::auto::{LoadOptions, LoadedModel};
 use crate::llama::{GeneralLlama, LlamaWeights};
 use crate::qwen3vl::{GeneralQwen3VL, Qwen3VLConfig};
-use crate::registry;
+use crate::registry::{self, DeviceKind};
 
 /// Register every implementation shipped in this crate. Re-registering is
 /// harmless and keeps `AutoModel::load_model` self-contained for users.
 pub fn register_builtin_models() {
+    registry::register_backend(DeviceKind::Cpu, |device, allow_online_tune, recipe_cache_dir| {
+        crate::accelerator::create_backend_with_recipe_options(
+            device,
+            allow_online_tune,
+            recipe_cache_dir,
+        )
+    });
+    #[cfg(feature = "cuda")]
+    registry::register_backend(DeviceKind::Cuda, |device, allow_online_tune, recipe_cache_dir| {
+        crate::accelerator::create_backend_with_recipe_options(
+            device,
+            allow_online_tune,
+            recipe_cache_dir,
+        )
+    });
+    #[cfg(feature = "hip")]
+    registry::register_backend(DeviceKind::Hip, |device, allow_online_tune, recipe_cache_dir| {
+        crate::accelerator::create_backend_with_recipe_options(
+            device,
+            allow_online_tune,
+            recipe_cache_dir,
+        )
+    });
+    #[cfg(feature = "dcu")]
+    registry::register_backend(DeviceKind::Dcu, |device, allow_online_tune, recipe_cache_dir| {
+        crate::accelerator::create_backend_with_recipe_options(
+            device,
+            allow_online_tune,
+            recipe_cache_dir,
+        )
+    });
+    #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+    registry::register_backend(DeviceKind::Metal, |device, allow_online_tune, recipe_cache_dir| {
+        crate::accelerator::create_backend_with_recipe_options(
+            device,
+            allow_online_tune,
+            recipe_cache_dir,
+        )
+    });
+
+    registry::register_package_detector("minimax-h3-image", |model_dir| {
+        Ok(crate::cuda_minimax_h3_image::is_package(model_dir)
+            .then(|| "minimax-h3-image".to_owned()))
+    });
+    registry::register_package_detector("minimax-h3", |model_dir| {
+        Ok(crate::cuda_minimax_h3::is_package(model_dir).then(|| "minimax-h3".to_owned()))
+    });
+    #[cfg(feature = "cuda")]
+    registry::register_config_detector(
+        "minicpm5",
+        crate::cuda_minicpm5::official_checkpoint_registry_name,
+    );
+
+    #[cfg(feature = "cuda")]
+    for name in [
+        "molmoact2",
+        "molmoact2-cuda",
+        "cuda_molmoact2",
+        "cosmos3-edge",
+        "cuda_cosmos3_edge",
+    ] {
+        registry::register_execution_policy_support(DeviceKind::Cuda, name);
+    }
+
+    // Direct device-native loaders (bypassing create_backend).
+    registry::register_direct(DeviceKind::Cpu, "pi05", |path, _device, options| {
+        let config = options.config.as_ref().map(crate::auto::cpu_pi05_config);
+        crate::cpu_pi05::load(path, options, config)
+    });
+    registry::register_direct(DeviceKind::Dcu, "pi05", load_dcu_pi05);
+    registry::register_direct(DeviceKind::Dcu, "pi05-dcu", load_dcu_pi05);
+    registry::register_direct(DeviceKind::Maca, "pi05", load_maca_pi05);
+    registry::register_direct(DeviceKind::Hip, "pi05", load_hip_pi05);
+    registry::register_direct(DeviceKind::Hip, "pi05-hip", load_hip_pi05);
+    for name in ["pi05", "pi05-cuda"] {
+        registry::register_direct(DeviceKind::Cuda, name, load_cuda_pi05);
+    }
+    for name in ["d3", "d3-cuda"] {
+        registry::register_direct(DeviceKind::Cuda, name, load_cuda_d3);
+    }
+    registry::register_direct(DeviceKind::Cpu, "d3", load_cuda_d3);
+    registry::register_direct(DeviceKind::Hip, "d3", load_cuda_d3);
+    for name in ["cosmos-policy", "cosmos-policy-cuda", "cuda_cosmos_policy"] {
+        registry::register_direct(DeviceKind::Cuda, name, load_cosmos_policy);
+        registry::register_direct(DeviceKind::Cpu, name, load_cosmos_policy);
+        registry::register_direct(DeviceKind::Hip, name, load_cosmos_policy);
+    }
+    for name in ["minimax-h3", "minimax-h3-cuda", "cuda_minimax_h3"] {
+        registry::register_direct(DeviceKind::Cuda, name, load_minimax_h3);
+        registry::register_direct(DeviceKind::Cpu, name, load_minimax_h3);
+        registry::register_direct(DeviceKind::Hip, name, load_minimax_h3);
+    }
+    for name in [
+        "minimax-h3-image",
+        "minimax-h3-image-cuda",
+        "cuda_minimax_h3_image",
+    ] {
+        registry::register_direct(DeviceKind::Cuda, name, load_minimax_h3_image);
+        registry::register_direct(DeviceKind::Cpu, name, load_minimax_h3_image);
+        registry::register_direct(DeviceKind::Hip, name, load_minimax_h3_image);
+    }
+    for name in ["molmoact2", "molmoact2-cuda", "cuda_molmoact2"] {
+        registry::register_direct(DeviceKind::Cuda, name, load_molmoact2);
+        registry::register_direct(DeviceKind::Cpu, name, load_molmoact2);
+        registry::register_direct(DeviceKind::Hip, name, load_molmoact2);
+    }
+
     #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
     registry::register("metal_clef", crate::metal_clef::load);
     #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
@@ -231,4 +338,129 @@ fn load_qwen38(
         model.set_vision_contract(contract);
     }
     Ok(LoadedModel::text(Box::new(model)))
+}
+
+fn load_dcu_pi05(path: &Path, device: Device, options: &LoadOptions) -> Result<LoadedModel> {
+    #[cfg(feature = "dcu")]
+    {
+        let config = options.config.as_ref().map(crate::auto::dcu_pi05_config);
+        crate::dcu_pi05::load(path, device, options, config)
+    }
+    #[cfg(not(feature = "dcu"))]
+    {
+        let _ = (path, device, options);
+        Err(Error::Other(
+            "DCU support not compiled in; enable the dcu feature".into(),
+        ))
+    }
+}
+
+fn load_maca_pi05(path: &Path, device: Device, options: &LoadOptions) -> Result<LoadedModel> {
+    #[cfg(feature = "maca")]
+    {
+        let config = options.config.as_ref().map(crate::auto::maca_pi05_config);
+        crate::maca_pi05::load(path, device, options, config)
+    }
+    #[cfg(not(feature = "maca"))]
+    {
+        let _ = (path, device, options);
+        Err(Error::Other(
+            "MACA support not compiled in; enable the maca feature".into(),
+        ))
+    }
+}
+
+fn load_hip_pi05(path: &Path, device: Device, options: &LoadOptions) -> Result<LoadedModel> {
+    #[cfg(feature = "hip")]
+    {
+        let config = options.config.as_ref().map(crate::auto::hip_pi05_config);
+        crate::hip_pi05::load(path, device, options, config)
+    }
+    #[cfg(not(feature = "hip"))]
+    {
+        let _ = (path, device, options);
+        Err(Error::Other(
+            "PI0.5 requires CPU, CUDA, HIP, DCU or MACA support".into(),
+        ))
+    }
+}
+
+fn load_cuda_pi05(path: &Path, device: Device, options: &LoadOptions) -> Result<LoadedModel> {
+    #[cfg(feature = "cuda")]
+    {
+        crate::pi05::load_with_cuda_new(path, device, options)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (path, device, options);
+        Err(Error::Other(
+            "PI0.5 requires CPU, CUDA, HIP, DCU or MACA support".into(),
+        ))
+    }
+}
+
+fn load_cuda_d3(path: &Path, device: Device, options: &LoadOptions) -> Result<LoadedModel> {
+    #[cfg(feature = "cuda")]
+    {
+        crate::d3::load::load_with_cuda_new(path, device, options)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (path, device, options);
+        Err(Error::Other("d3-mini requires CUDA support".into()))
+    }
+}
+
+fn load_cosmos_policy(path: &Path, device: Device, options: &LoadOptions) -> Result<LoadedModel> {
+    #[cfg(feature = "cuda")]
+    {
+        crate::cuda_cosmos_policy::load::load_with_cuda_new(path, device, options)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (path, device, options);
+        Err(Error::Other("Cosmos Policy requires CUDA support".into()))
+    }
+}
+
+fn load_minimax_h3(path: &Path, device: Device, options: &LoadOptions) -> Result<LoadedModel> {
+    #[cfg(feature = "cuda")]
+    {
+        crate::cuda_minimax_h3::load::load_with_cuda_new(path, device, options)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (path, device, options);
+        Err(Error::Other("MiniMax-H3 requires CUDA support".into()))
+    }
+}
+
+fn load_minimax_h3_image(
+    path: &Path,
+    device: Device,
+    options: &LoadOptions,
+) -> Result<LoadedModel> {
+    #[cfg(feature = "cuda")]
+    {
+        crate::cuda_minimax_h3_image::load::load_with_cuda_new(path, device, options)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (path, device, options);
+        Err(Error::Other(
+            "MiniMax-H3-Image requires CUDA support".into(),
+        ))
+    }
+}
+
+fn load_molmoact2(path: &Path, device: Device, options: &LoadOptions) -> Result<LoadedModel> {
+    #[cfg(feature = "cuda")]
+    {
+        crate::cuda_molmoact2::load::load_with_cuda_new(path, device, options)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (path, device, options);
+        Err(Error::Other("MolmoAct2 requires CUDA support".into()))
+    }
 }

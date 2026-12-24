@@ -3,9 +3,9 @@
 #![cfg_attr(not(test), deny(unsafe_code))]
 
 mod accelerator;
-pub mod asr_trait;
+pub use apxinf_model_api::asr_trait;
 pub mod auto;
-pub mod bounded_cache;
+pub use apxinf_model_api::bounded_cache;
 pub mod builtin;
 pub mod cuda_cosmos_policy;
 pub mod cuda_cosmos3_edge;
@@ -21,9 +21,9 @@ pub mod cuda_molmoact2;
 #[cfg(feature = "cuda")]
 pub mod cuda_xvla;
 pub mod d3;
-pub mod decision;
-pub mod debug;
-mod generation_config;
+pub use apxinf_model_api::decision;
+pub use apxinf_model_api::debug;
+pub use apxinf_model_api::generation_config;
 pub mod gr00t;
 #[cfg(feature = "hip")]
 pub mod hip_gr00t;
@@ -33,10 +33,10 @@ pub mod hip_pi05;
 pub mod dcu_pi05;
 #[cfg(feature = "maca")]
 pub mod maca_pi05;
-pub mod image;
+pub use apxinf_model_api::image;
 pub mod vision_preprocess;
 pub mod llama;
-pub mod llm_trait;
+pub use apxinf_model_api::llm_trait;
 #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
 pub mod metal_clef;
 #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
@@ -64,12 +64,12 @@ pub mod cuda_qwen3_tts;
 pub mod cuda_qwen35moe;
 pub mod qwen3vl;
 pub mod qwen_drive;
-pub mod registry;
+pub use apxinf_model_api::registry;
 #[cfg(feature = "cuda")]
 pub mod smolvla;
-pub mod tts_trait;
-pub mod video;
-pub mod vla;
+pub use apxinf_model_api::tts_trait;
+pub use apxinf_model_api::video;
+pub use apxinf_model_api::vla;
 mod walloss;
 
 pub use asr_trait::{

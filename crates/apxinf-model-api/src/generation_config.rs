@@ -36,7 +36,7 @@ pub struct GenerationOptions {
 /// Complete, normalized execution settings. This is deliberately crate-local:
 /// callers submit [`GenerationOptions`], while the runtime consumes this type.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ResolvedGenerationOptions {
+pub struct ResolvedGenerationOptions {
     pub max_new_tokens: usize,
     pub eos_token_ids: Vec<u32>,
     pub sampling: TokenSamplingParams,
@@ -132,7 +132,7 @@ impl GenerationOptions {
         Ok(config.into_options())
     }
 
-    pub(crate) fn resolve(&self) -> Result<ResolvedGenerationOptions> {
+    pub fn resolve(&self) -> Result<ResolvedGenerationOptions> {
         let complete = Self::apxinf_defaults().overlay(self);
         let max_new_tokens = complete.max_new_tokens.expect("framework default");
         let eos_token_ids = complete.eos_token_ids.expect("framework default");
@@ -223,7 +223,7 @@ impl GenerationConfigSource {
     }
 }
 
-pub(crate) fn load_generation_options(
+pub fn load_generation_options(
     model_path: &Path,
     source: &GenerationConfigSource,
 ) -> Result<GenerationOptions> {

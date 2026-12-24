@@ -191,7 +191,7 @@ pub trait TokenSequence {
     }
 }
 
-pub(crate) struct SyncTokenSequence<'a, M: LlmTrait + ?Sized> {
+pub struct SyncTokenSequence<'a, M: LlmTrait + ?Sized> {
     model: &'a mut M,
     sampler: Box<dyn TokenSampler>,
     first: Option<Tensor>,
@@ -200,7 +200,7 @@ pub(crate) struct SyncTokenSequence<'a, M: LlmTrait + ?Sized> {
 }
 
 impl<'a, M: LlmTrait + ?Sized> SyncTokenSequence<'a, M> {
-    pub(crate) fn new(
+    pub fn new(
         model: &'a mut M,
         first: Tensor,
         sampler: Box<dyn TokenSampler>,

@@ -217,6 +217,7 @@ dependencies = [
  "apxinf-loader",
  "apxinf-maca",
  "apxinf-mlx",
+ "apxinf-model-api",
  "apxinf-tokenizer",
  "flate2",
  "half",
@@ -226,6 +227,20 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "apxinf-model-api"
+version = "0.1.0"
+dependencies = [
+ "apxinf-core",
+ "apxinf-loader",
+ "half",
+ "once_cell",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror 1.0.69",
 ]

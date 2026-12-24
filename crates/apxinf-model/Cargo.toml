@@ -6,6 +6,7 @@ license = "Apache-2.0"
 
 [dependencies]
 apxinf-core = { path = "../apxinf-core" }
+apxinf-model-api = { path = "../apxinf-model-api" }
 apxinf-cpu = { path = "../apxinf-cpu" }
 apxinf-mlx = { path = "../apxinf-mlx", optional = true }
 apxinf-coreml = { path = "../apxinf-coreml", optional = true }

@@ -10,6 +10,7 @@ members = [
     "crates/apxinf-mlx",
     "crates/apxinf-coreml",
     "crates/apxinf-loader",
+    "crates/apxinf-model-api",
     "crates/apxinf-model",
     "crates/apxinf-serving",
     "crates/apxinf-tokenizer",
