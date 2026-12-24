@@ -50,8 +50,16 @@ enum Commands {
         keep_special_tokens: bool,
 
         /// Input prompt (treated as user message in chat mode, or raw text if no chat template)
-        #[arg(short, long)]
-        prompt: String,
+        #[arg(short, long, required_unless_present = "prompt_file")]
+        prompt: Option<String>,
+
+        /// Read input prompt from a UTF-8 file (avoids shell/ARG_MAX limits for long prompts)
+        #[arg(long, conflicts_with = "prompt")]
+        prompt_file: Option<PathBuf>,
+
+        /// Override runtime KV context capacity (supported on backends like MiniCPM5 HTP)
+        #[arg(long)]
+        max_context: Option<usize>,
 
         /// Path to an image file (for Qwen3-VL/Qwen3.5 multimodal). When set, the
         /// image is preprocessed by a Python helper and fed alongside the
@@ -347,6 +355,8 @@ fn main() {
             chat_options,
             keep_special_tokens,
             prompt,
+            prompt_file,
+            max_context,
             image,
             max_tokens,
             sample,
@@ -372,6 +382,20 @@ fn main() {
                     std::process::exit(1);
                 }
             };
+            let prompt_text = match (prompt, prompt_file) {
+                (Some(text), None) => text,
+                (None, Some(path)) => match std::fs::read_to_string(&path) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        eprintln!("Failed to read --prompt-file {:?}: {error}", path);
+                        std::process::exit(1);
+                    }
+                },
+                _ => {
+                    eprintln!("Provide exactly one of --prompt or --prompt-file");
+                    std::process::exit(1);
+                }
+            };
             // Report a failed generation through the exit status; a CLI that
             // printed an error and still exited 0 reads as success to any caller.
             if let Err(error) = run_generate(
@@ -381,7 +405,8 @@ fn main() {
                 &asset,
                 chat_options.as_deref(),
                 keep_special_tokens,
-                &prompt,
+                &prompt_text,
+                max_context,
                 image.as_ref(),
                 max_tokens,
                 !no_eos_stop,
@@ -1216,6 +1241,7 @@ fn run_generate(
     chat_options: Option<&str>,
     keep_special_tokens: bool,
     prompt: &str,
+    max_context: Option<usize>,
     image_path: Option<&PathBuf>,
     max_tokens: Option<usize>,
     eos_stop: bool,
@@ -1364,6 +1390,7 @@ fn run_generate(
         text_weight_dtype,
         generation_config: GenerationConfigSource::from_cli_value(generation_config),
         generation_overrides,
+        max_context,
         ..LoadOptions::default()
     };
 

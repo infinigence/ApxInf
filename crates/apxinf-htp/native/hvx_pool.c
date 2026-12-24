@@ -27,7 +27,15 @@ enum { JOB_LINEAR = 0, JOB_GQA_DECODE = 1, JOB_GQA_BATCH = 2, JOB_SWIGLU_BATCH =
        JOB_HMX_W8A8_PACK = 24, JOB_HMX_W8A8_RESCALE = 25,
        JOB_HMX_W8A8_OUT = 26, JOB_HMX_W8A8_GU_SWIGLU = 27,
        JOB_HMX_GQA_SOFT_WIDE = 28, JOB_HMX_GQA_OUT_WIDE = 29,
-       JOB_HMX_W8A8_RMS_PACK = 30 };
+       JOB_HMX_W8A8_RMS_PACK = 30, JOB_VTCM_COPY = 31,
+       JOB_HMX_GQA_PREP_KH = 32, JOB_HMX_GQA_SOFT_WIDE_KH = 33,
+       JOB_HMX_GQA_OUT_WIDE_KH = 34, JOB_HMX_GQA_W8PACK_KH0 = 35,
+       JOB_HMX_GQA_W8PACK_KH1 = 36, JOB_HMX_W8A8_OUT_ADD_RMS_PACK = 37,
+       JOB_ARGMAX = 38,
+       JOB_HMX_FLASH_PREP_Q = 39, JOB_HMX_FLASH_PREP_K = 40,
+       JOB_HMX_FLASH_PREP_V = 41, JOB_HMX_FLASH_SOFT = 42,
+       JOB_HMX_FLASH_OACC = 43, JOB_HMX_FLASH_OUT = 44,
+       JOB_HMX_FLASH_DEC_SOFT = 45, JOB_HMX_FLASH_DEC_OACC = 46 };
 enum hmx_epilogue { HMX_STORE_F32, HMX_UP_SWIGLU, HMX_GATE_UP_SWIGLU };
 struct r16_stage {
     uint8_t *act;
@@ -58,6 +66,9 @@ struct job {
     unsigned q_stride, k_stride, v_stride;
     unsigned act_half_bytes;
     const struct apx_hmx_gqa_plan *gplan;
+    const struct apx_hmx_flash_plan *fplan;
+    const struct apx_hmx_flash_wave *fwave;
+    unsigned fraw_idx;
     const struct apx_hmx_w8a8_plan *w8p;
     const struct apx_hmx_w8a8_gu_plan *w8gu;
     int w8_write_fp32;
@@ -80,6 +91,9 @@ static _Alignas(128) uint8_t stacks[APX_MAX_HVX_WORKERS - 1][WORKER_STACK];
 static _Alignas(128) struct apx_q8_block q8_pack_buf[32 * 8];
 // Per-lane GQA score scratch: 2*ceil(visible/32)*32 floats for visible<=2048.
 static _Alignas(128) float gqa_scratch[APX_MAX_HVX_WORKERS][4096];
+static uint32_t argmax_idx[APX_MAX_HVX_WORKERS];
+static float argmax_val[APX_MAX_HVX_WORKERS];
+static int argmax_rc[APX_MAX_HVX_WORKERS];
 static unsigned lanes = 1;
 // Adjacent projections sharing one activation vector (q/k, gate/up) reuse the
 // packed Q8 blocks until any other tape op runs or a batch overwrites them.
@@ -112,6 +126,7 @@ static int hmx_w8a8_enabled = 1;
 static int hmx_unavailable;
 static const float *w8_cache_x;
 static unsigned w8_cache_cols, w8_cache_tokens, w8_cache_x_stride;
+static unsigned w8_cache_act_off, w8_cache_da_off;
 static int w8_cache_valid;
 static uint8_t *tile_vtcm;
 static size_t tile_vtcm_bytes;
@@ -190,6 +205,48 @@ static void worker_main(void *arg) {
         } else if (j.kind == JOB_HMX_GQA_OUT_WIDE) {
             apx_hmx_gqa_out_wide_range(j.actv, j.gplan, j.out, j.first, j.end);
             __asm__ volatile("syncht" ::: "memory");
+        } else if (j.kind == JOB_HMX_GQA_PREP_KH) {
+            apx_hmx_gqa_prep_kh_range((uint8_t *)(uintptr_t)j.actv, j.gplan,
+                                      j.x, j.k, j.v, j.gkh, j.first, j.end);
+            __asm__ volatile("syncht" ::: "memory");
+        } else if (j.kind == JOB_HMX_GQA_SOFT_WIDE_KH) {
+            apx_hmx_gqa_soft_wide_kh_range((uint8_t *)(uintptr_t)j.actv, j.gplan,
+                                           j.gkh, lane, j.first, j.end);
+            __asm__ volatile("syncht" ::: "memory");
+        } else if (j.kind == JOB_HMX_GQA_OUT_WIDE_KH) {
+            apx_hmx_gqa_out_wide_kh_range(j.actv, j.gplan, j.out, j.gkh, j.first, j.end);
+            __asm__ volatile("syncht" ::: "memory");
+        } else if (j.kind == JOB_HMX_GQA_W8PACK_KH0) {
+            apx_hmx_gqa_out_w8pack_kh0_range((uint8_t *)(uintptr_t)j.actv, j.gplan, lane, lanes);
+            __asm__ volatile("syncht" ::: "memory");
+        } else if (j.kind == JOB_HMX_GQA_W8PACK_KH1) {
+            apx_hmx_gqa_out_w8pack_kh1_range((uint8_t *)(uintptr_t)j.actv, j.gplan, lane, lanes);
+            __asm__ volatile("syncht" ::: "memory");
+        } else if (j.kind == JOB_HMX_FLASH_PREP_Q) {
+            apx_hmx_flash_prep_q_range((uint8_t *)(uintptr_t)j.actv, j.fplan, j.x, j.first, j.end);
+            __asm__ volatile("syncht" ::: "memory");
+        } else if (j.kind == JOB_HMX_FLASH_PREP_K) {
+            apx_hmx_flash_prep_k_range((uint8_t *)(uintptr_t)j.actv, j.fplan, j.fraw_idx, j.visible, j.first, j.end);
+            __asm__ volatile("syncht" ::: "memory");
+        } else if (j.kind == JOB_HMX_FLASH_PREP_V) {
+            apx_hmx_flash_prep_v_range((uint8_t *)(uintptr_t)j.actv, j.fplan, j.fraw_idx, j.visible, j.first, j.end);
+            __asm__ volatile("syncht" ::: "memory");
+        } else if (j.kind == JOB_HMX_FLASH_SOFT) {
+            apx_hmx_flash_soft_range((uint8_t *)(uintptr_t)j.actv, j.fplan, j.fwave, lane, j.first, j.end);
+            __asm__ volatile("syncht" ::: "memory");
+        } else if (j.kind == JOB_HMX_FLASH_OACC) {
+            apx_hmx_flash_oacc_range((uint8_t *)(uintptr_t)j.actv, j.fplan, j.fwave, j.first, j.end);
+            __asm__ volatile("syncht" ::: "memory");
+        } else if (j.kind == JOB_HMX_FLASH_OUT) {
+            apx_hmx_flash_out_range(j.actv, j.fplan, j.out, j.first, j.end);
+            __asm__ volatile("syncht" ::: "memory");
+        } else if (j.kind == JOB_HMX_FLASH_DEC_SOFT) {
+            apx_hmx_flash_dec_soft_range((uint8_t *)(uintptr_t)j.actv, j.fplan, j.visible, lane, j.first, j.end);
+            __asm__ volatile("syncht" ::: "memory");
+        } else if (j.kind == JOB_HMX_FLASH_DEC_OACC) {
+            apx_hmx_flash_out_w8pack_range((uint8_t *)(uintptr_t)j.actv, j.fplan,
+                                           j.w8_dst, j.w8_dw, j.tokens, lane, lanes);
+            __asm__ volatile("syncht" ::: "memory");
         } else if (j.kind == JOB_HMX_GQA_OLD) {
             apx_gqa_old_pair_lane(j.out, j.x, j.k, j.v, gqa_scratch[lane],
                                   j.hq, j.hk, j.pos0, j.tokens, j.x_stride,
@@ -206,8 +263,7 @@ static void worker_main(void *arg) {
             __asm__ volatile("syncht" ::: "memory");
         } else if (j.kind == JOB_HMX_W8A8_PACK) {
             apx_hmx_w8a8_pack_act_range(j.x, j.cols, j.tokens, j.x_stride,
-                                        j.w8_dst, j.w8_dw, j.gkh,
-                                        j.first, j.end);
+                                        j.w8_dst, j.w8_dw, j.gkh, lane, lanes);
             __asm__ volatile("syncht" ::: "memory");
         } else if (j.kind == JOB_HMX_W8A8_RESCALE) {
             apx_hmx_w8a8_rescale_range(j.actv, j.w8_dst, j.w8_dw, j.w8_bias,
@@ -219,16 +275,27 @@ static void worker_main(void *arg) {
                                    (const float *)j.w, (const float *)j.w8_dw,
                                    j.w8p, j.first, j.end, j.w8_write_fp32);
             __asm__ volatile("syncht" ::: "memory");
+        } else if (j.kind == JOB_HMX_W8A8_OUT_ADD_RMS_PACK) {
+            apx_hmx_w8a8_out_add_rms_pack_range(j.out, j.out_stride, j.w8_dst,
+                                                j.w8p, j.w, j.eps,
+                                                j.gkh, j.ghalf, lane, lanes);
+            __asm__ volatile("syncht" ::: "memory");
         } else if (j.kind == JOB_HMX_W8A8_RMS_PACK) {
             apx_hmx_w8a8_rms_pack_range(j.x, j.w, j.cols, j.eps, j.tokens,
                                         j.x_stride, j.w8_dst, j.w8_dw,
-                                        j.gkh, j.first, j.end);
+                                        j.gkh, lane, lanes);
             __asm__ volatile("syncht" ::: "memory");
         } else if (j.kind == JOB_HMX_W8A8_GU_SWIGLU) {
             apx_hmx_w8a8_gu_swiglu_pack_range(j.out, j.out_stride, j.w8_write_fp32,
                                               (uint8_t *)(uintptr_t)j.actv, j.w8gu,
-                                              lane, j.first, j.end);
+                                              lane, lanes, j.gkh);
             __asm__ volatile("syncht" ::: "memory");
+        } else if (j.kind == JOB_VTCM_COPY) {
+            apx_hmx_w8a8_copy_vtcm_range(j.w8_dst, j.actv, j.first, j.end);
+            __asm__ volatile("syncht" ::: "memory");
+        } else if (j.kind == JOB_ARGMAX) {
+            argmax_rc[lane] = apx_argmax_f32_range(j.x, j.first, j.end,
+                                                   &argmax_idx[lane], &argmax_val[lane]);
         } else if (j.kind == JOB_HMX_DEQ) {
             uint8_t *dst = (uint8_t *)(uintptr_t)j.actv;
             apx_hmx_deq_range(j.weights, dst, j.type, j.first, j.end);
@@ -283,7 +350,7 @@ static void worker_main(void *arg) {
             apx_rope_lane_batch(j.q, j.kb, j.vb, j.cos, j.sin, j.tokens,
                                 j.pos0, j.qh, j.kh, j.d, j.head_half,
                                 j.kc, j.vc, j.kv, j.q_stride, j.k_stride,
-                                j.v_stride, lane, lanes);
+                                j.v_stride, lane, lanes, j.w8_write_fp32);
         } else if (j.kind == JOB_TILE_MULTI) {
             w->err = tile_multi_lane(lane);
         } else if (j.kind == JOB_TILE_PACK) {
@@ -1021,10 +1088,12 @@ int apx_hmx_gate_up_swiglu(float *out, const float *x, const uint8_t *gate,
     return 0;
 }
 
-static int hmx_w8a8_try_linear(float *out, const float *x, const uint8_t *weights,
-                               unsigned cols, unsigned rows, unsigned type,
-                               unsigned tokens, unsigned x_stride, unsigned out_stride,
-                               int add_inplace, unsigned layout) {
+static int hmx_w8a8_try_linear_ex(float *out, const float *x, const uint8_t *weights,
+                                  unsigned cols, unsigned rows, unsigned type,
+                                  unsigned tokens, unsigned x_stride, unsigned out_stride,
+                                  int add_inplace, unsigned layout,
+                                  const float *norm_key, const float *w_rms,
+                                  float eps, unsigned norm_stride, int for_gu) {
     if (!hmx_w8a8_enabled || !hmx_enabled || hmx_unavailable) return -1;
     if (layout != 4u && layout != 5u) return -1;
     if (tokens < 2u || tokens > 256u) return -1;
@@ -1038,6 +1107,12 @@ static int hmx_w8a8_try_linear(float *out, const float *x, const uint8_t *weight
     struct apx_hmx_w8a8_plan p;
     if (apx_hmx_w8a8_plan_compute(cols, rows, type, tile_vtcm_bytes, tokens, layout, &p))
         return -1;
+    if (norm_key) {
+        if (!add_inplace || rows != 2048u || (p.n_groups != 1u && p.n_groups != 3u) ||
+            !w_rms || (norm_stride & 31u) != 0u ||
+            (size_t)p.wbuf_off[0] + (size_t)lanes * 32896u > tile_vtcm_bytes)
+            return -1;
+    }
     if (!apx_hmx_worker_started()) {
         if (apx_hmx_worker_start(tile_vtcm)) {
             hmx_unavailable = 1;
@@ -1053,22 +1128,20 @@ static int hmx_w8a8_try_linear(float *out, const float *x, const uint8_t *weight
     uint8_t *bias_vtcm = tile_vtcm + p.bias_off;
 
     if (!(w8_cache_valid && w8_cache_x == x && w8_cache_cols == cols &&
-          w8_cache_tokens == tokens && w8_cache_x_stride == x_stride)) {
+          w8_cache_tokens == tokens && w8_cache_x_stride == x_stride &&
+          w8_cache_act_off == p.act_off && w8_cache_da_off == p.da_off)) {
         const uint64_t _w8p0 = HAP_perf_get_time_us();
-        const unsigned total = p.n_row_tiles_64 * p.n_groups * 16u;
         for (unsigned i = 1; i < lanes; ++i) {
             struct worker *w = &workers[i - 1];
             w->err = 0;
             w->job = (struct job){
                 .kind = JOB_HMX_W8A8_PACK, .x = x, .cols = cols,
                 .tokens = tokens, .x_stride = x_stride,
-                .w8_dst = act_vtcm, .w8_dw = da_vtcm, .gkh = p.n_row_tiles_64,
-                .first = hmx_lane_unit(total, i),
-                .end = hmx_lane_unit(total, i + 1)};
+                .w8_dst = act_vtcm, .w8_dw = da_vtcm, .gkh = p.n_row_tiles_64};
             qurt_sem_up(&w->next);
         }
         apx_hmx_w8a8_pack_act_range(x, cols, tokens, x_stride, act_vtcm, da_vtcm,
-                                    p.n_row_tiles_64, 0, hmx_lane_unit(total, 1));
+                                    p.n_row_tiles_64, 0u, lanes);
         __asm__ volatile("syncht" ::: "memory");
         hmx_wait_hvx_workers();
         apx_prof[2] += HAP_perf_get_time_us() - _w8p0;
@@ -1076,6 +1149,8 @@ static int hmx_w8a8_try_linear(float *out, const float *x, const uint8_t *weight
         w8_cache_cols = cols;
         w8_cache_tokens = tokens;
         w8_cache_x_stride = x_stride;
+        w8_cache_act_off = p.act_off;
+        w8_cache_da_off = p.da_off;
         w8_cache_valid = 1;
     }
 
@@ -1180,25 +1255,72 @@ static int hmx_w8a8_try_linear(float *out, const float *x, const uint8_t *weight
     }
     apx_prof[3] += HAP_perf_get_time_us() - _w8m0;
     const uint64_t _w8o0 = HAP_perf_get_time_us();
-    const unsigned otot = apx_hmx_w8a8_out_units(&p);
-    for (unsigned lane = 1; lane < lanes; ++lane) {
-        struct worker *w = &workers[lane - 1];
-        w->err = 0;
-        w->job = (struct job){
-            .kind = JOB_HMX_W8A8_OUT, .out = out, .out_stride = out_stride,
-            .actv = out_vtcm, .w = da_vtcm, .w8_dw = dw_vtcm, .w8p = &p,
-            .w8_write_fp32 = add_inplace,
-            .first = hmx_lane_unit(otot, lane),
-            .end = hmx_lane_unit(otot, lane + 1)};
-        qurt_sem_up(&w->next);
+    if (norm_key) {
+        hmx_handoff_valid = 0;
+        unsigned act_dst_off = 0u;
+        unsigned da_dst_off = p.n_row_tiles_64 * 64u * APX_W8A8_ACT_TILE_BYTES;
+        if (for_gu && p.n_row_tiles_64 >= 3u) {
+            struct apx_hmx_w8a8_gu_plan gu;
+            const unsigned lt_end = p.wbuf_off[0] + lanes * 32896u;
+            if (!apx_hmx_w8a8_gu_plan_compute(tile_vtcm_bytes, tokens, lanes, layout, &gu) &&
+                gu.streamed_groups == 3u &&
+                gu.da_in_off >= lt_end &&
+                gu.act_in_off >= gu.da_in_off + gu.da_in_bytes) {
+                act_dst_off = gu.act_in_off;
+                da_dst_off = gu.da_in_off;
+            }
+        }
+        for (unsigned lane = 1; lane < lanes; ++lane) {
+            struct worker *w = &workers[lane - 1];
+            w->err = 0;
+            w->job = (struct job){
+                .kind = JOB_HMX_W8A8_OUT_ADD_RMS_PACK, .out = out,
+                .out_stride = out_stride, .w8_dst = tile_vtcm, .w8p = &p,
+                .w = w_rms, .eps = eps, .gkh = act_dst_off, .ghalf = da_dst_off};
+            qurt_sem_up(&w->next);
+        }
+        apx_hmx_w8a8_out_add_rms_pack_range(out, out_stride, tile_vtcm, &p,
+                                            w_rms, eps, act_dst_off, da_dst_off,
+                                            0u, lanes);
+        __asm__ volatile("syncht" ::: "memory");
+        hmx_wait_hvx_workers();
+        w8_cache_x = norm_key;
+        w8_cache_cols = 2048u;
+        w8_cache_tokens = tokens;
+        w8_cache_x_stride = norm_stride;
+        w8_cache_act_off = act_dst_off;
+        w8_cache_da_off = da_dst_off;
+        w8_cache_valid = 1;
+    } else {
+        const unsigned otot = apx_hmx_w8a8_out_units(&p);
+        for (unsigned lane = 1; lane < lanes; ++lane) {
+            struct worker *w = &workers[lane - 1];
+            w->err = 0;
+            w->job = (struct job){
+                .kind = JOB_HMX_W8A8_OUT, .out = out, .out_stride = out_stride,
+                .actv = out_vtcm, .w = da_vtcm, .w8_dw = dw_vtcm, .w8p = &p,
+                .w8_write_fp32 = add_inplace,
+                .first = hmx_lane_unit(otot, lane),
+                .end = hmx_lane_unit(otot, lane + 1)};
+            qurt_sem_up(&w->next);
+        }
+        apx_hmx_w8a8_out_range(out, out_stride, out_vtcm, da_vtcm, dw_vtcm,
+                               &p, 0, hmx_lane_unit(otot, 1), add_inplace);
+        __asm__ volatile("syncht" ::: "memory");
+        hmx_wait_hvx_workers();
     }
-    apx_hmx_w8a8_out_range(out, out_stride, out_vtcm, da_vtcm, dw_vtcm,
-                           &p, 0, hmx_lane_unit(otot, 1), add_inplace);
-    __asm__ volatile("syncht" ::: "memory");
-    hmx_wait_hvx_workers();
     apx_prof[4] += HAP_perf_get_time_us() - _w8o0;
     apx_prof[11]++;
     return 0;
+}
+
+static int hmx_w8a8_try_linear(float *out, const float *x, const uint8_t *weights,
+                               unsigned cols, unsigned rows, unsigned type,
+                               unsigned tokens, unsigned x_stride, unsigned out_stride,
+                               int add_inplace, unsigned layout) {
+    return hmx_w8a8_try_linear_ex(out, x, weights, cols, rows, type, tokens,
+                                  x_stride, out_stride, add_inplace, layout,
+                                  NULL, NULL, 0.0f, 0u, 0);
 }
 
 int apx_hmx_w8a8_rms_pack(const float *norm_key, const float *x,
@@ -1223,21 +1345,17 @@ int apx_hmx_w8a8_rms_pack(const float *norm_key, const float *x,
     const uint64_t _rt0 = HAP_perf_get_time_us();
     uint8_t *act_vtcm = tile_vtcm;
     float *da_vtcm = (float *)(tile_vtcm + da_off);
-    const unsigned total = n_rt * 16u;
     for (unsigned i = 1; i < lanes; ++i) {
         struct worker *w = &workers[i - 1];
         w->err = 0;
         w->job = (struct job){
             .kind = JOB_HMX_W8A8_RMS_PACK, .x = x, .w = w_rms, .cols = cols,
             .eps = eps, .tokens = tokens, .x_stride = x_stride,
-            .w8_dst = act_vtcm, .w8_dw = da_vtcm, .gkh = n_rt,
-            .first = hmx_lane_unit(total, i),
-            .end = hmx_lane_unit(total, i + 1)};
+            .w8_dst = act_vtcm, .w8_dw = da_vtcm, .gkh = n_rt};
         qurt_sem_up(&w->next);
     }
     apx_hmx_w8a8_rms_pack_range(x, w_rms, cols, eps, tokens, x_stride,
-                                act_vtcm, da_vtcm, n_rt, 0u,
-                                hmx_lane_unit(total, 1));
+                                act_vtcm, da_vtcm, n_rt, 0u, lanes);
     __asm__ volatile("syncht" ::: "memory");
     hmx_wait_hvx_workers();
     apx_prof[1] += HAP_perf_get_time_us() - _rt0;
@@ -1246,6 +1364,8 @@ int apx_hmx_w8a8_rms_pack(const float *norm_key, const float *x,
     w8_cache_cols = 2048u;
     w8_cache_tokens = tokens;
     w8_cache_x_stride = norm_stride;
+    w8_cache_act_off = 0u;
+    w8_cache_da_off = da_off;
     w8_cache_valid = 1;
     return 0;
 }
@@ -1257,6 +1377,19 @@ int apx_hmx_w8a8_linear_add(float *dst_add, const float *x,
                             unsigned layout) {
     return hmx_w8a8_try_linear(dst_add, x, weights, cols, rows, type, tokens,
                                x_stride, out_stride, 1, layout);
+}
+
+int apx_hmx_w8a8_linear_add_rms_pack(float *dst_add, const float *x,
+                                     const uint8_t *weights, unsigned cols,
+                                     unsigned rows, unsigned type,
+                                     unsigned tokens, unsigned x_stride,
+                                     unsigned out_stride, unsigned layout,
+                                     const float *norm_key, const float *w_rms,
+                                     float eps, unsigned norm_stride,
+                                     int for_gu) {
+    return hmx_w8a8_try_linear_ex(dst_add, x, weights, cols, rows, type, tokens,
+                                  x_stride, out_stride, 1, layout,
+                                  norm_key, w_rms, eps, norm_stride, for_gu);
 }
 
 int apx_hmx_w8a8_gate_up_swiglu(float *out, const float *x, const uint8_t *gate,
@@ -1298,160 +1431,184 @@ int apx_hmx_w8a8_gate_up_swiglu(float *out, const float *x, const uint8_t *gate,
     float *dw_up = (float *)(tile_vtcm + gu.dw_up_off);
 
     if (act_hit) {
-        memcpy(da_in, tile_vtcm + gu.act_in_bytes,
-               gu.base.n_row_tiles_64 * 64u * sizeof(float));
+        if (w8_cache_act_off != gu.act_in_off || w8_cache_da_off != gu.da_in_off) {
+            if (w8_cache_da_off != gu.da_in_off) {
+                memcpy(da_in, tile_vtcm + w8_cache_da_off,
+                       gu.base.n_row_tiles_64 * 64u * sizeof(float));
+            }
+            if (w8_cache_act_off != gu.act_in_off) {
+                const unsigned nvec = gu.act_in_bytes / 128u;
+                const uint8_t *act_src = tile_vtcm + w8_cache_act_off;
+                for (unsigned i = 1; i < lanes; ++i) {
+                    struct worker *w = &workers[i - 1];
+                    w->err = 0;
+                    w->job = (struct job){
+                        .kind = JOB_VTCM_COPY, .actv = act_src, .w8_dst = act_in,
+                        .first = hmx_lane_unit(nvec, i),
+                        .end = hmx_lane_unit(nvec, i + 1)};
+                    qurt_sem_up(&w->next);
+                }
+                apx_hmx_w8a8_copy_vtcm_range(act_in, act_src, 0u, hmx_lane_unit(nvec, 1));
+                __asm__ volatile("syncht" ::: "memory");
+                hmx_wait_hvx_workers();
+            }
+        }
     } else {
         const uint64_t _w8p0 = HAP_perf_get_time_us();
-        const unsigned total = gu.base.n_row_tiles_64 * 16u;
         for (unsigned i = 1; i < lanes; ++i) {
             struct worker *w = &workers[i - 1];
             w->err = 0;
             w->job = (struct job){
                 .kind = JOB_HMX_W8A8_PACK, .x = x, .cols = 2048u,
                 .tokens = tokens, .x_stride = x_stride,
-                .w8_dst = act_in, .w8_dw = da_in, .gkh = gu.base.n_row_tiles_64,
-                .first = hmx_lane_unit(total, i),
-                .end = hmx_lane_unit(total, i + 1)};
+                .w8_dst = act_in, .w8_dw = da_in, .gkh = gu.base.n_row_tiles_64};
             qurt_sem_up(&w->next);
         }
         apx_hmx_w8a8_pack_act_range(x, 2048u, tokens, x_stride, act_in, da_in,
-                                    gu.base.n_row_tiles_64, 0, hmx_lane_unit(total, 1));
+                                    gu.base.n_row_tiles_64, 0u, lanes);
         __asm__ volatile("syncht" ::: "memory");
         hmx_wait_hvx_workers();
         apx_prof[2] += HAP_perf_get_time_us() - _w8p0;
     }
 
-    const uint64_t _w8m0 = HAP_perf_get_time_us();
     uint8_t *wbuf[2] = {tile_vtcm + gu.base.wbuf_off[0], tile_vtcm + gu.base.wbuf_off[1]};
     uint8_t *cbuf[2] = {tile_vtcm + gu.base.cbuf_off[0], tile_vtcm + gu.base.cbuf_off[1]};
     const unsigned npairs = gu.base.npairs, chunk = gu.base.chunk_pairs;
     const unsigned nc = 2u * gu.base.n_chunks;
+    const unsigned n_grp = gu.streamed_groups == 3u ? 3u : 1u;
     const uint32_t pair_src_stride = 2u * gu.base.chunk_weight_stride;
-    unsigned cur_pair0 = 0, cur_np = npairs < chunk ? npairs : chunk;
-    unsigned prev_pair0 = 0, prev_np = 0;
-    const size_t meta_off = (size_t)gu.base.ncol * gu.base.chunk_weight_stride;
-    const uint8_t *cur_meta = (layout == 5u) ? (gate + meta_off) : NULL;
-    const uint8_t *up_meta = (layout == 5u) ? (up + meta_off) : NULL;
-    const uint8_t *cur_wt = gate;
-    float *cur_dw = dw_gate;
-    uint8_t *cur_out = gate_out, *prev_out = gate_out;
+    const size_t meta_off = (size_t)(n_grp * gu.base.ncol) * gu.base.chunk_weight_stride;
+    const uint8_t *gate_meta_base = (layout == 5u) ? (gate + meta_off) : NULL;
+    const uint8_t *up_meta_base = (layout == 5u) ? (up + meta_off) : NULL;
 
-    if (apx_hmx_dma_start(cbuf[0], cur_wt, cur_np * pair_src_stride))
-        return -1;
-    hvx_l2fetch_meta(cur_meta, cur_pair0, cur_np, 1u);
-    int err = 0, pending_hvx = 0, pending_hmx = 0;
-    for (unsigned i = 0; i < nc; ++i) {
-        const uint64_t _td0 = HAP_perf_get_time_us();
-        if (apx_hmx_dma_wait()) { err = -2; break; }
-        apx_prof[i == 0u ? 12u : 13u] += HAP_perf_get_time_us() - _td0;
-        if (i >= 2u) {
-            pending_hmx = 0;
-            const uint64_t _tm0 = HAP_perf_get_time_us();
-            if (apx_hmx_wait()) { err = -3; break; }
-            apx_prof[16] += HAP_perf_get_time_us() - _tm0;
-        }
-        if (i >= 1u) {
-            const uint64_t _tw0 = HAP_perf_get_time_us();
-            hmx_wait_hvx_workers();
-            apx_prof[15] += HAP_perf_get_time_us() - _tw0;
-            pending_hvx = 0;
-            if (apx_hmx_w8a8_submit(act_in, wbuf[(i - 1u) & 1u], bias_vtcm,
-                                    prev_out, &gu.base, prev_pair0, prev_np)) {
-                err = -4; break;
+    for (unsigned g_down = 0; g_down < n_grp; ++g_down) {
+        const uint64_t _w8m0 = HAP_perf_get_time_us();
+        const unsigned pair_off = g_down * npairs;
+        const uint8_t *gate_g = gate + (size_t)pair_off * pair_src_stride;
+        const uint8_t *up_g = up + (size_t)pair_off * pair_src_stride;
+        const uint8_t *cur_meta = gate_meta_base ? (gate_meta_base + (size_t)pair_off * APX_W8A8_META_PAIR_BYTES) : NULL;
+        const uint8_t *up_meta = up_meta_base ? (up_meta_base + (size_t)pair_off * APX_W8A8_META_PAIR_BYTES) : NULL;
+        unsigned cur_pair0 = 0, cur_np = npairs < chunk ? npairs : chunk;
+        unsigned prev_pair0 = 0, prev_np = 0;
+        const uint8_t *cur_wt = gate_g;
+        float *cur_dw = dw_gate;
+        uint8_t *cur_out = gate_out, *prev_out = gate_out;
+
+        if (apx_hmx_dma_start(cbuf[0], cur_wt, cur_np * pair_src_stride))
+            return -1;
+        hvx_l2fetch_meta(cur_meta, cur_pair0, cur_np, 1u);
+        int err = 0, pending_hvx = 0, pending_hmx = 0;
+        for (unsigned i = 0; i < nc; ++i) {
+            const uint64_t _td0 = HAP_perf_get_time_us();
+            if (apx_hmx_dma_wait()) { err = -2; break; }
+            apx_prof[i == 0u ? 12u : 13u] += HAP_perf_get_time_us() - _td0;
+            if (i >= 2u) {
+                pending_hmx = 0;
+                const uint64_t _tm0 = HAP_perf_get_time_us();
+                if (apx_hmx_wait()) { err = -3; break; }
+                apx_prof[16] += HAP_perf_get_time_us() - _tm0;
             }
-            pending_hmx = 1;
-        }
-        const unsigned res_pair0 = cur_pair0;
-        const unsigned res_np = cur_np;
-        float *res_dw = cur_dw;
-        const uint8_t *res_meta = cur_meta;
-        prev_pair0 = cur_pair0;
-        prev_np = cur_np;
-        prev_out = cur_out;
-        if (i + 1u < nc) {
-            cur_pair0 += cur_np;
-            if (cur_pair0 == npairs) {
-                cur_pair0 = 0;
-                cur_wt = up;
-                cur_meta = up_meta;
-                cur_dw = dw_up;
-                cur_out = up_out;
+            if (i >= 1u) {
+                const uint64_t _tw0 = HAP_perf_get_time_us();
+                hmx_wait_hvx_workers();
+                apx_prof[15] += HAP_perf_get_time_us() - _tw0;
+                pending_hvx = 0;
+                if (apx_hmx_w8a8_submit(act_in, wbuf[(i - 1u) & 1u], bias_vtcm,
+                                        prev_out, &gu.base, prev_pair0, prev_np)) {
+                    err = -4; break;
+                }
+                pending_hmx = 1;
             }
-            cur_np = npairs - cur_pair0;
-            if (cur_np > chunk) cur_np = chunk;
-            if (apx_hmx_dma_start(cbuf[(i + 1u) & 1u],
-                                  cur_wt + (uint64_t)cur_pair0 * pair_src_stride,
-                                  cur_np * pair_src_stride)) {
-                err = -5; break;
+            const unsigned res_pair0 = cur_pair0;
+            const unsigned res_np = cur_np;
+            float *res_dw = cur_dw;
+            const uint8_t *res_meta = cur_meta;
+            prev_pair0 = cur_pair0;
+            prev_np = cur_np;
+            prev_out = cur_out;
+            if (i + 1u < nc) {
+                cur_pair0 += cur_np;
+                if (cur_pair0 == npairs) {
+                    cur_pair0 = 0;
+                    cur_wt = up_g;
+                    cur_meta = up_meta;
+                    cur_dw = dw_up;
+                    cur_out = up_out;
+                }
+                cur_np = npairs - cur_pair0;
+                if (cur_np > chunk) cur_np = chunk;
+                if (apx_hmx_dma_start(cbuf[(i + 1u) & 1u],
+                                      cur_wt + (uint64_t)cur_pair0 * pair_src_stride,
+                                      cur_np * pair_src_stride)) {
+                    err = -5; break;
+                }
+                hvx_l2fetch_meta(cur_meta, cur_pair0, cur_np, 1u);
             }
-            hvx_l2fetch_meta(cur_meta, cur_pair0, cur_np, 1u);
+            const uint64_t _th0 = HAP_perf_get_time_us();
+            const unsigned rtot = 2u * res_np;
+            for (unsigned lane = 1; lane < lanes; ++lane) {
+                struct worker *w = &workers[lane - 1];
+                w->err = 0;
+                w->job = (struct job){
+                    .kind = JOB_HMX_W8A8_RESCALE, .actv = cbuf[i & 1u],
+                    .w8_dst = wbuf[i & 1u], .w8_dw = res_dw, .w8_bias = bias_vtcm,
+                    .w8_meta = res_meta, .w8p = &gu.base, .gkh = res_pair0, .ghalf = res_np,
+                    .first = hmx_lane_unit(rtot, lane),
+                    .end = hmx_lane_unit(rtot, lane + 1)};
+                qurt_sem_up(&w->next);
+            }
+            apx_hmx_w8a8_rescale_range(cbuf[i & 1u], wbuf[i & 1u], res_dw, bias_vtcm,
+                                       res_meta, &gu.base, res_pair0, res_np, 0, hmx_lane_unit(rtot, 1));
+            __asm__ volatile("syncht" ::: "memory");
+            apx_prof[14] += HAP_perf_get_time_us() - _th0;
+            pending_hvx = 1;
         }
-        const uint64_t _th0 = HAP_perf_get_time_us();
-        const unsigned rtot = 2u * res_np;
+        if (!err) {
+            if (pending_hvx) {
+                pending_hvx = 0;
+                const uint64_t _tw0 = HAP_perf_get_time_us();
+                hmx_wait_hvx_workers();
+                apx_prof[15] += HAP_perf_get_time_us() - _tw0;
+            }
+            if (pending_hmx) {
+                pending_hmx = 0;
+                const uint64_t _tm0 = HAP_perf_get_time_us();
+                if (apx_hmx_wait()) err = -6;
+                apx_prof[16] += HAP_perf_get_time_us() - _tm0;
+            }
+            if (!err) {
+                const uint64_t _tf0 = HAP_perf_get_time_us();
+                if (apx_hmx_w8a8_submit(act_in, wbuf[(nc - 1u) & 1u], bias_vtcm,
+                                        prev_out, &gu.base, prev_pair0, prev_np))
+                    err = -7;
+                else if (apx_hmx_wait())
+                    err = -8;
+                apx_prof[17] += HAP_perf_get_time_us() - _tf0;
+            }
+        }
+        if (err) {
+            if (pending_hmx) (void)apx_hmx_wait();
+            if (pending_hvx) hmx_wait_hvx_workers();
+            return err;
+        }
+        apx_prof[3] += HAP_perf_get_time_us() - _w8m0;
+
+        const uint64_t _w8g0 = HAP_perf_get_time_us();
         for (unsigned lane = 1; lane < lanes; ++lane) {
             struct worker *w = &workers[lane - 1];
             w->err = 0;
             w->job = (struct job){
-                .kind = JOB_HMX_W8A8_RESCALE, .actv = cbuf[i & 1u],
-                .w8_dst = wbuf[i & 1u], .w8_dw = res_dw, .w8_bias = bias_vtcm,
-                .w8_meta = res_meta, .w8p = &gu.base, .gkh = res_pair0, .ghalf = res_np,
-                .first = hmx_lane_unit(rtot, lane),
-                .end = hmx_lane_unit(rtot, lane + 1)};
+                .kind = JOB_HMX_W8A8_GU_SWIGLU, .out = out, .out_stride = out_stride,
+                .actv = tile_vtcm, .w8gu = &gu, .w8_write_fp32 = write_fp32,
+                .gkh = g_down};
             qurt_sem_up(&w->next);
         }
-        apx_hmx_w8a8_rescale_range(cbuf[i & 1u], wbuf[i & 1u], res_dw, bias_vtcm,
-                                   res_meta, &gu.base, res_pair0, res_np, 0, hmx_lane_unit(rtot, 1));
+        apx_hmx_w8a8_gu_swiglu_pack_range(out, out_stride, write_fp32, tile_vtcm,
+                                          &gu, 0u, lanes, g_down);
         __asm__ volatile("syncht" ::: "memory");
-        apx_prof[14] += HAP_perf_get_time_us() - _th0;
-        pending_hvx = 1;
+        hmx_wait_hvx_workers();
+        apx_prof[8] += HAP_perf_get_time_us() - _w8g0;
     }
-    if (!err) {
-        if (pending_hvx) {
-            pending_hvx = 0;
-            const uint64_t _tw0 = HAP_perf_get_time_us();
-            hmx_wait_hvx_workers();
-            apx_prof[15] += HAP_perf_get_time_us() - _tw0;
-        }
-        if (pending_hmx) {
-            pending_hmx = 0;
-            const uint64_t _tm0 = HAP_perf_get_time_us();
-            if (apx_hmx_wait()) err = -6;
-            apx_prof[16] += HAP_perf_get_time_us() - _tm0;
-        }
-        if (!err) {
-            const uint64_t _tf0 = HAP_perf_get_time_us();
-            if (apx_hmx_w8a8_submit(act_in, wbuf[(nc - 1u) & 1u], bias_vtcm,
-                                    prev_out, &gu.base, prev_pair0, prev_np))
-                err = -7;
-            else if (apx_hmx_wait())
-                err = -8;
-            apx_prof[17] += HAP_perf_get_time_us() - _tf0;
-        }
-    }
-    if (err) {
-        if (pending_hmx) (void)apx_hmx_wait();
-        if (pending_hvx) hmx_wait_hvx_workers();
-        return err;
-    }
-    apx_prof[3] += HAP_perf_get_time_us() - _w8m0;
-
-    const uint64_t _w8g0 = HAP_perf_get_time_us();
-    const unsigned gtot = gu.base.n_row_tiles_64 * 3u * 16u;
-    for (unsigned lane = 1; lane < lanes; ++lane) {
-        struct worker *w = &workers[lane - 1];
-        w->err = 0;
-        w->job = (struct job){
-            .kind = JOB_HMX_W8A8_GU_SWIGLU, .out = out, .out_stride = out_stride,
-            .actv = tile_vtcm, .w8gu = &gu, .w8_write_fp32 = write_fp32,
-            .first = hmx_lane_unit(gtot, lane),
-            .end = hmx_lane_unit(gtot, lane + 1)};
-        qurt_sem_up(&w->next);
-    }
-    apx_hmx_w8a8_gu_swiglu_pack_range(out, out_stride, write_fp32, tile_vtcm,
-                                      &gu, 0u, 0u, hmx_lane_unit(gtot, 1));
-    __asm__ volatile("syncht" ::: "memory");
-    hmx_wait_hvx_workers();
-    apx_prof[8] += HAP_perf_get_time_us() - _w8g0;
     apx_prof[11] += 2u;
 
     if (handoff) {
@@ -1459,6 +1616,8 @@ int apx_hmx_w8a8_gate_up_swiglu(float *out, const float *x, const uint8_t *gate,
         w8_cache_cols = 6144u;
         w8_cache_tokens = tokens;
         w8_cache_x_stride = out_stride;
+        w8_cache_act_off = gu.act_down_off;
+        w8_cache_da_off = gu.da_down_off;
         w8_cache_valid = 1;
     }
     return 0;
@@ -1627,8 +1786,14 @@ void apx_hvx_swiglu_batch(float *gate, const float *up, unsigned n,
     for (unsigned i = 1; i < lanes; ++i) qurt_sem_down(&workers[i - 1].done);
 }
 
+static int hmx_gqa_flash_decode_try(float *out, const float *q, const uint16_t *k,
+                                    const uint16_t *v, unsigned hq, unsigned hk,
+                                    unsigned d, unsigned visible);
+
 void apx_hvx_gqa_decode(float *out, const float *q, const uint16_t *k, const uint16_t *v,
                         unsigned hq, unsigned hk, unsigned d, unsigned visible) {
+    if (visible > 512u && hmx_gqa_flash_decode_try(out, q, k, v, hq, hk, d, visible))
+        return;
     for (unsigned i = 1; i < lanes; ++i) {
         struct worker *w = &workers[i - 1];
         w->job = (struct job){.kind=JOB_GQA_DECODE, .out=out, .x=q, .k=k, .v=v,
@@ -1689,7 +1854,8 @@ void apx_hvx_rope_batch(float *q, float *k, const float *v, const float *cos,
                         const float *sin, unsigned tokens, unsigned pos0,
                         unsigned qh, unsigned kh, unsigned d, unsigned head_half,
                         uint16_t *kc, uint16_t *vc, unsigned kv,
-                        unsigned q_stride, unsigned k_stride, unsigned v_stride) {
+                        unsigned q_stride, unsigned k_stride, unsigned v_stride,
+                        int write_k) {
     for (unsigned i = 1; i < lanes; ++i) {
         struct worker *wk = &workers[i - 1];
         wk->job = (struct job){.kind=JOB_ROPE_BATCH, .q=q, .kb=k, .vb=v,
@@ -1697,12 +1863,49 @@ void apx_hvx_rope_batch(float *q, float *k, const float *v, const float *cos,
                                .qh=qh, .kh=kh, .d=d, .head_half=head_half,
                                .kc=kc, .vc=vc, .kv=kv,
                                .q_stride=q_stride, .k_stride=k_stride,
-                               .v_stride=v_stride};
+                               .v_stride=v_stride, .w8_write_fp32=write_k};
         qurt_sem_up(&wk->next);
     }
     apx_rope_lane_batch(q, k, v, cos, sin, tokens, pos0, qh, kh, d, head_half,
-                        kc, vc, kv, q_stride, k_stride, v_stride, 0, lanes);
+                        kc, vc, kv, q_stride, k_stride, v_stride, 0, lanes, write_k);
     for (unsigned i = 1; i < lanes; ++i) qurt_sem_down(&workers[i - 1].done);
+}
+
+int apx_hvx_argmax_f32(const float *x, unsigned n, uint32_t *out_idx) {
+    if (!x || !n || !out_idx) return 1;
+    if (lanes <= 1u || n < 1024u) {
+        float val = 0.0f;
+        return apx_argmax_f32_range(x, 0u, n, out_idx, &val);
+    }
+    const unsigned chunk = (((n + lanes - 1u) / lanes) + 31u) & ~31u;
+    unsigned active = 0u;
+    for (unsigned i = 1u; i < lanes; ++i) {
+        const unsigned s = i * chunk;
+        if (s >= n) break;
+        const unsigned e = (s + chunk < n) ? (s + chunk) : n;
+        struct worker *wk = &workers[i - 1u];
+        wk->job = (struct job){.kind = JOB_ARGMAX, .x = x, .first = s, .end = e};
+        qurt_sem_up(&wk->next);
+        active = i;
+    }
+    const unsigned e0 = (chunk < n) ? chunk : n;
+    argmax_rc[0] = apx_argmax_f32_range(x, 0u, e0, &argmax_idx[0], &argmax_val[0]);
+    for (unsigned i = 1u; i <= active; ++i) qurt_sem_down(&workers[i - 1u].done);
+    int rc = argmax_rc[0];
+    for (unsigned i = 1u; i <= active; ++i)
+        if (argmax_rc[i]) rc = argmax_rc[i];
+    if (rc) return rc;
+    uint32_t best_i = argmax_idx[0];
+    float best_v = argmax_val[0];
+    for (unsigned i = 1u; i <= active; ++i) {
+        if (argmax_val[i] > best_v ||
+            (argmax_val[i] == best_v && argmax_idx[i] < best_i)) {
+            best_v = argmax_val[i];
+            best_i = argmax_idx[i];
+        }
+    }
+    *out_idx = best_i;
+    return 0;
 }
 
 
@@ -1859,7 +2062,7 @@ static int gqa_batch_fast_ok(const float *out, const float *q, const uint16_t *k
 static int hmx_gqa_wide_try(float *out, const float *q, const uint16_t *k,
                             const uint16_t *v, unsigned hq, unsigned hk, unsigned d,
                             unsigned pos0, unsigned tokens, unsigned x_stride,
-                            unsigned out_stride) {
+                            unsigned out_stride, int w8_handoff) {
     hmx_handoff_valid = 0;
     if (!hmx_gqa_enabled || !hmx_enabled || hmx_unavailable) return 0;
     if (!tile_vtcm || ((uintptr_t)tile_vtcm & 2047u)) return 0;
@@ -1868,6 +2071,13 @@ static int hmx_gqa_wide_try(float *out, const float *q, const uint16_t *k,
     if (apx_hmx_gqa_wide_plan(hq, hk, d, pos0, tokens, x_stride, out_stride,
                               tile_vtcm_bytes, lanes, &gp))
         return 0;
+    if (w8_handoff) {
+        const unsigned n_rt = (tokens + 63u) >> 6u;
+        const size_t need = (size_t)n_rt * 64u * 2048u + (size_t)n_rt * 64u * sizeof(float);
+        if (hq != 16u || hk != 2u || d != 128u || !hmx_w8a8_enabled ||
+            gp.o_off < need || (size_t)gp.lanes * gp.nblk * 256u < (size_t)n_rt * 64u * sizeof(float))
+            return 0;
+    }
     if (!apx_hmx_worker_started()) {
         if (apx_hmx_worker_start(tile_vtcm)) {
             hmx_unavailable = 1;
@@ -1875,6 +2085,135 @@ static int hmx_gqa_wide_try(float *out, const float *q, const uint16_t *k,
         }
     }
     uint8_t *vt = tile_vtcm;
+    if (hk == 2u) {
+        const unsigned tp_kh = 2u * gp.nblk + gp.group * gp.nh;
+        const unsigned ts_kh = gp.nh * gp.group * 16u;
+        /* 1. HVX prep(kh=0) + bias */
+        for (unsigned i = 1; i < lanes; ++i) {
+            struct worker *w = &workers[i - 1];
+            w->err = 0;
+            w->job = (struct job){.kind = JOB_HMX_GQA_PREP_KH, .x = q, .k = k, .v = v,
+                                  .actv = vt, .gplan = &gp, .gkh = 0u,
+                                  .first = hmx_lane_unit(tp_kh, i),
+                                  .end = hmx_lane_unit(tp_kh, i + 1)};
+            qurt_sem_up(&w->next);
+        }
+        apx_hmx_gqa_prep_kh_range(vt, &gp, q, k, v, 0u, 0u, hmx_lane_unit(tp_kh, 1));
+        apx_hmx_write_bias(vt);
+        __asm__ volatile("syncht" ::: "memory");
+        if (!hmg_join()) return 0;
+
+        /* 2. HMX qk(kh=0) || HVX prep(kh=1) */
+        if (apx_hmx_gqa_submit_qk_kh(vt, &gp, 0u)) { hmx_unavailable = 1; return 0; }
+        for (unsigned i = 1; i < lanes; ++i) {
+            struct worker *w = &workers[i - 1];
+            w->err = 0;
+            w->job = (struct job){.kind = JOB_HMX_GQA_PREP_KH, .x = q, .k = k, .v = v,
+                                  .actv = vt, .gplan = &gp, .gkh = 1u,
+                                  .first = hmx_lane_unit(tp_kh, i),
+                                  .end = hmx_lane_unit(tp_kh, i + 1)};
+            qurt_sem_up(&w->next);
+        }
+        apx_hmx_gqa_prep_kh_range(vt, &gp, q, k, v, 1u, 0u, hmx_lane_unit(tp_kh, 1));
+        __asm__ volatile("syncht" ::: "memory");
+        if (!hmg_join() || apx_hmx_wait()) { hmx_unavailable = 1; return 0; }
+        __asm__ volatile("syncht" ::: "memory");
+
+        /* 3. HMX qk(kh=1) || HVX soft(kh=0) */
+        if (apx_hmx_gqa_submit_qk_kh(vt, &gp, 1u)) { hmx_unavailable = 1; return 0; }
+        for (unsigned i = 1; i < lanes; ++i) {
+            struct worker *w = &workers[i - 1];
+            w->err = 0;
+            w->job = (struct job){.kind = JOB_HMX_GQA_SOFT_WIDE_KH, .actv = vt,
+                                  .gplan = &gp, .gkh = 0u,
+                                  .first = hmx_lane_unit(ts_kh, i),
+                                  .end = hmx_lane_unit(ts_kh, i + 1)};
+            qurt_sem_up(&w->next);
+        }
+        apx_hmx_gqa_soft_wide_kh_range(vt, &gp, 0u, 0u, 0u, hmx_lane_unit(ts_kh, 1));
+        __asm__ volatile("syncht" ::: "memory");
+        if (!hmg_join() || apx_hmx_wait()) { hmx_unavailable = 1; return 0; }
+        __asm__ volatile("syncht" ::: "memory");
+
+        /* 4. HMX pv(kh=0) || HVX soft(kh=1) */
+        if (apx_hmx_gqa_submit_pv_kh(vt, &gp, 0u)) { hmx_unavailable = 1; return 0; }
+        for (unsigned i = 1; i < lanes; ++i) {
+            struct worker *w = &workers[i - 1];
+            w->err = 0;
+            w->job = (struct job){.kind = JOB_HMX_GQA_SOFT_WIDE_KH, .actv = vt,
+                                  .gplan = &gp, .gkh = 1u,
+                                  .first = hmx_lane_unit(ts_kh, i),
+                                  .end = hmx_lane_unit(ts_kh, i + 1)};
+            qurt_sem_up(&w->next);
+        }
+        apx_hmx_gqa_soft_wide_kh_range(vt, &gp, 1u, 0u, 0u, hmx_lane_unit(ts_kh, 1));
+        __asm__ volatile("syncht" ::: "memory");
+        if (!hmg_join() || apx_hmx_wait()) { hmx_unavailable = 1; return 0; }
+        __asm__ volatile("syncht" ::: "memory");
+
+        /* 5. HMX pv(kh=1) || HVX out(kh=0) or w8pack_pass1(kh=0) */
+        if (apx_hmx_gqa_submit_pv_kh(vt, &gp, 1u)) { hmx_unavailable = 1; return 0; }
+        if (w8_handoff) {
+            for (unsigned i = 1; i < lanes; ++i) {
+                struct worker *w = &workers[i - 1];
+                w->err = 0;
+                w->job = (struct job){.kind = JOB_HMX_GQA_W8PACK_KH0, .actv = vt,
+                                      .gplan = &gp};
+                qurt_sem_up(&w->next);
+            }
+            apx_hmx_gqa_out_w8pack_kh0_range(vt, &gp, 0u, lanes);
+        } else {
+            for (unsigned i = 1; i < lanes; ++i) {
+                struct worker *w = &workers[i - 1];
+                w->err = 0;
+                w->job = (struct job){.kind = JOB_HMX_GQA_OUT_WIDE_KH, .actv = vt,
+                                      .gplan = &gp, .out = out, .gkh = 0u,
+                                      .first = hmx_lane_unit(ts_kh, i),
+                                      .end = hmx_lane_unit(ts_kh, i + 1)};
+                qurt_sem_up(&w->next);
+            }
+            apx_hmx_gqa_out_wide_kh_range(vt, &gp, out, 0u, 0u, hmx_lane_unit(ts_kh, 1));
+        }
+        __asm__ volatile("syncht" ::: "memory");
+        if (!hmg_join() || apx_hmx_wait()) { hmx_unavailable = 1; return 0; }
+        __asm__ volatile("syncht" ::: "memory");
+
+        /* 6. HVX out(kh=1) or w8pack_pass1(kh=1)+pass2(kh=0,1) */
+        if (w8_handoff) {
+            for (unsigned i = 1; i < lanes; ++i) {
+                struct worker *w = &workers[i - 1];
+                w->err = 0;
+                w->job = (struct job){.kind = JOB_HMX_GQA_W8PACK_KH1, .actv = vt,
+                                      .gplan = &gp};
+                qurt_sem_up(&w->next);
+            }
+            apx_hmx_gqa_out_w8pack_kh1_range(vt, &gp, 0u, lanes);
+        } else {
+            for (unsigned i = 1; i < lanes; ++i) {
+                struct worker *w = &workers[i - 1];
+                w->err = 0;
+                w->job = (struct job){.kind = JOB_HMX_GQA_OUT_WIDE_KH, .actv = vt,
+                                      .gplan = &gp, .out = out, .gkh = 1u,
+                                      .first = hmx_lane_unit(ts_kh, i),
+                                      .end = hmx_lane_unit(ts_kh, i + 1)};
+                qurt_sem_up(&w->next);
+            }
+            apx_hmx_gqa_out_wide_kh_range(vt, &gp, out, 1u, 0u, hmx_lane_unit(ts_kh, 1));
+        }
+        __asm__ volatile("syncht" ::: "memory");
+        if (!hmg_join()) return 0;
+        if (w8_handoff) {
+            const unsigned n_rt = (tokens + 63u) >> 6u;
+            w8_cache_x = out;
+            w8_cache_cols = 2048u;
+            w8_cache_tokens = tokens;
+            w8_cache_x_stride = out_stride;
+            w8_cache_act_off = 0u;
+            w8_cache_da_off = n_rt * 64u * 2048u;
+            w8_cache_valid = 1;
+        }
+        return 1;
+    }
     const unsigned tp = gp.prep_units;
     for (unsigned i = 1; i < lanes; ++i) {
         struct worker *w = &workers[i - 1];
@@ -1928,6 +2267,521 @@ static int hmx_gqa_wide_try(float *out, const float *q, const uint16_t *k,
     return 1;
 }
 
+static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
+                             const uint16_t *v, unsigned hq, unsigned hk,
+                             unsigned d, unsigned pos0, unsigned tokens,
+                             unsigned x_stride, unsigned out_stride,
+                             int w8_handoff) {
+    hmx_handoff_valid = 0;
+    if (!hmx_gqa_enabled || !hmx_enabled || hmx_unavailable) return 0;
+    if (hq != 16u || hk != 2u || d != 128u || tokens < 2u || tokens > 256u) return 0;
+    if (!tile_vtcm || ((uintptr_t)tile_vtcm & 2047u)) return 0;
+    if ((((uintptr_t)out | (uintptr_t)q | (uintptr_t)k | (uintptr_t)v) & 127u)) return 0;
+    if (w8_handoff && !hmx_w8a8_enabled) return 0;
+    struct apx_hmx_flash_plan fp;
+    if (apx_hmx_flash_plan(hq, hk, d, pos0, tokens, x_stride, out_stride,
+                           tile_vtcm_bytes, lanes, &fp))
+        return 0;
+    if (!apx_hmx_worker_started()) {
+        if (apx_hmx_worker_start(tile_vtcm)) {
+            hmx_unavailable = 1;
+            return 0;
+        }
+    }
+    uint8_t *vt = tile_vtcm;
+    const unsigned b_kv = fp.b_kv;
+    const unsigned maxvis = fp.maxvis;
+    const unsigned n_blocks = (maxvis + b_kv - 1u) / b_kv;
+    const unsigned klen0 = maxvis < b_kv ? maxvis : b_kv;
+
+    /* Stage 18: prep_q (+ chained UDMA b=0 launch) */
+    uint64_t _ft0 = HAP_perf_get_time_us();
+    int dma_inflight = 0;
+    if (apx_hmx_dma_start_pair(vt + fp.raw_k_off[0], k, klen0 * 512u,
+                               vt + fp.raw_v_off[0], v, klen0 * 512u))
+        return 0;
+    dma_inflight = 1;
+    const unsigned tq = 16u * fp.nh;
+    for (unsigned i = 1; i < lanes; ++i) {
+        struct worker *w = &workers[i - 1];
+        w->err = 0;
+        w->job = (struct job){.kind = JOB_HMX_FLASH_PREP_Q, .x = q, .actv = vt,
+                              .fplan = &fp, .first = hmx_lane_unit(tq, i),
+                              .end = hmx_lane_unit(tq, i + 1)};
+        qurt_sem_up(&w->next);
+    }
+    apx_hmx_flash_prep_q_range(vt, &fp, q, 0u, hmx_lane_unit(tq, 1));
+    memset(vt + fp.l_off, 0, fp.ml_bytes);
+    apx_hmx_write_bias(vt);
+    __asm__ volatile("syncht" ::: "memory");
+    if (!hmg_join()) {
+        if (dma_inflight) (void)apx_hmx_dma_wait();
+        return 0;
+    }
+    apx_prof[18] += HAP_perf_get_time_us() - _ft0;
+
+    for (unsigned b = 0; b < n_blocks; ++b) {
+        const unsigned k0 = b * b_kv;
+        const unsigned klen = (maxvis - k0 < b_kv) ? (maxvis - k0) : b_kv;
+        const unsigned k_nblk = (klen + 31u) >> 5u;
+        const unsigned tkv = 2u * k_nblk;
+
+        /* Stage 19: dmwait(b) for single-buffered raw_k[0]/raw_v[0] */
+        _ft0 = HAP_perf_get_time_us();
+        if (dma_inflight) {
+            (void)apx_hmx_dma_wait();
+            dma_inflight = 0;
+        }
+        apx_prof[19] += HAP_perf_get_time_us() - _ft0;
+
+        /* Collect causally active (kh, sub_half) waves for this KV block. */
+        struct apx_hmx_flash_wave waves[4];
+        unsigned na = 0u;
+        for (unsigned kh = 0; kh < 2u; ++kh) {
+            for (unsigned h0 = 0; h0 < fp.nh; h0 += APX_HMX_FLASH_SUB_NH) {
+                const unsigned nh_w = (fp.nh - h0 < APX_HMX_FLASH_SUB_NH)
+                                          ? (fp.nh - h0)
+                                          : APX_HMX_FLASH_SUB_NH;
+                unsigned vis_end = pos0 + (h0 + nh_w) * 32u;
+                if (vis_end > maxvis) vis_end = maxvis;
+                if (vis_end <= k0) continue;
+                const unsigned vis_in = (vis_end - k0 < klen) ? (vis_end - k0) : klen;
+                waves[na] = (struct apx_hmx_flash_wave){
+                    .kh = kh, .h0 = h0, .nh_w = nh_w, .buf = na & 1u,
+                    .wave_nblk = (vis_in + 31u) >> 5u, .k0 = k0, .klen = klen,
+                    .o_off = fp.o_off[0],
+                };
+                ++na;
+            }
+        }
+        if (!na) {
+            if (b + 1u < n_blocks) {
+                const unsigned nk0 = (b + 1u) * b_kv;
+                const unsigned nklen = (maxvis - nk0 < b_kv) ? (maxvis - nk0) : b_kv;
+                if (apx_hmx_dma_start_pair(vt + fp.raw_k_off[0],
+                                           (const uint8_t *)k + (size_t)nk0 * 512u,
+                                           nklen * 512u,
+                                           vt + fp.raw_v_off[0],
+                                           (const uint8_t *)v + (size_t)nk0 * 512u,
+                                           nklen * 512u))
+                    return 0;
+                dma_inflight = 1;
+            }
+            continue;
+        }
+
+        /* Stage 20: HVX prep_k(0) */
+        _ft0 = HAP_perf_get_time_us();
+        for (unsigned i = 1; i < lanes; ++i) {
+            struct worker *w = &workers[i - 1];
+            w->err = 0;
+            w->job = (struct job){.kind = JOB_HMX_FLASH_PREP_K, .actv = vt,
+                                  .fplan = &fp, .fraw_idx = 0u, .visible = klen,
+                                  .first = hmx_lane_unit(tkv, i),
+                                  .end = hmx_lane_unit(tkv, i + 1)};
+            qurt_sem_up(&w->next);
+        }
+        apx_hmx_flash_prep_k_range(vt, &fp, 0u, klen, 0u, hmx_lane_unit(tkv, 1));
+        __asm__ volatile("syncht" ::: "memory");
+        if (!hmg_join()) {
+            if (dma_inflight) (void)apx_hmx_dma_wait();
+            return 0;
+        }
+        apx_prof[20] += HAP_perf_get_time_us() - _ft0;
+
+        /* Stage 21: HMX QK(0) || HVX prep_v(0) */
+        _ft0 = HAP_perf_get_time_us();
+        if (apx_hmx_flash_submit_qk(vt, &fp, &waves[0])) {
+            hmx_unavailable = 1;
+            if (dma_inflight) (void)apx_hmx_dma_wait();
+            return 0;
+        }
+        for (unsigned i = 1; i < lanes; ++i) {
+            struct worker *w = &workers[i - 1];
+            w->err = 0;
+            w->job = (struct job){.kind = JOB_HMX_FLASH_PREP_V, .actv = vt,
+                                  .fplan = &fp, .fraw_idx = 0u, .visible = klen,
+                                  .first = hmx_lane_unit(tkv, i),
+                                  .end = hmx_lane_unit(tkv, i + 1)};
+            qurt_sem_up(&w->next);
+        }
+        apx_hmx_flash_prep_v_range(vt, &fp, 0u, klen, 0u, hmx_lane_unit(tkv, 1));
+        __asm__ volatile("syncht" ::: "memory");
+        if (!hmg_join() || apx_hmx_wait()) {
+            hmx_unavailable = 1;
+            if (dma_inflight) (void)apx_hmx_dma_wait();
+            return 0;
+        }
+        __asm__ volatile("syncht" ::: "memory");
+        apx_prof[21] += HAP_perf_get_time_us() - _ft0;
+
+        /* raw_k[0] and raw_v[0] are now dead for block b: prefetch block b+1 */
+        if (b + 1u < n_blocks) {
+            const unsigned nk0 = (b + 1u) * b_kv;
+            const unsigned nklen = (maxvis - nk0 < b_kv) ? (maxvis - nk0) : b_kv;
+            if (apx_hmx_dma_start_pair(vt + fp.raw_k_off[0],
+                                       (const uint8_t *)k + (size_t)nk0 * 512u,
+                                       nklen * 512u,
+                                       vt + fp.raw_v_off[0],
+                                       (const uint8_t *)v + (size_t)nk0 * 512u,
+                                       nklen * 512u))
+                return 0;
+            dma_inflight = 1;
+        }
+
+        if (na >= 2u)
+            waves[na - 1u].o_off = fp.sp_off[waves[na - 2u].buf];
+
+        if (na == 1u) {
+            /* Stage 22: SOFT(0) -> PV(0) */
+            _ft0 = HAP_perf_get_time_us();
+            const unsigned ts0 = waves[0].nh_w * 128u;
+            for (unsigned i = 1; i < lanes; ++i) {
+                struct worker *w = &workers[i - 1];
+                w->err = 0;
+                w->job = (struct job){.kind = JOB_HMX_FLASH_SOFT, .actv = vt,
+                                      .fplan = &fp, .fwave = &waves[0],
+                                      .first = hmx_lane_unit(ts0, i),
+                                      .end = hmx_lane_unit(ts0, i + 1)};
+                qurt_sem_up(&w->next);
+            }
+            apx_hmx_flash_soft_range(vt, &fp, &waves[0], 0u, 0u, hmx_lane_unit(ts0, 1));
+            __asm__ volatile("syncht" ::: "memory");
+            if (!hmg_join()) {
+                if (dma_inflight) (void)apx_hmx_dma_wait();
+                return 0;
+            }
+            if (apx_hmx_flash_submit_pv(vt, &fp, &waves[0]) || apx_hmx_wait()) {
+                hmx_unavailable = 1;
+                if (dma_inflight) (void)apx_hmx_dma_wait();
+                return 0;
+            }
+            __asm__ volatile("syncht" ::: "memory");
+            apx_prof[22] += HAP_perf_get_time_us() - _ft0;
+
+            /* Stage 23: OACC(0) */
+            _ft0 = HAP_perf_get_time_us();
+            const unsigned to0 = waves[0].nh_w * 128u;
+            for (unsigned i = 1; i < lanes; ++i) {
+                struct worker *w = &workers[i - 1];
+                w->err = 0;
+                w->job = (struct job){.kind = JOB_HMX_FLASH_OACC, .actv = vt,
+                                      .fplan = &fp, .fwave = &waves[0],
+                                      .first = hmx_lane_unit(to0, i),
+                                      .end = hmx_lane_unit(to0, i + 1)};
+                qurt_sem_up(&w->next);
+            }
+            apx_hmx_flash_oacc_range(vt, &fp, &waves[0], 0u, hmx_lane_unit(to0, 1));
+            __asm__ volatile("syncht" ::: "memory");
+            if (!hmg_join()) {
+                if (dma_inflight) (void)apx_hmx_dma_wait();
+                return 0;
+            }
+            apx_prof[23] += HAP_perf_get_time_us() - _ft0;
+        } else {
+            /* Stage 22 (pre): QK(1) || SOFT(0) */
+            _ft0 = HAP_perf_get_time_us();
+            if (apx_hmx_flash_submit_qk(vt, &fp, &waves[1])) {
+                hmx_unavailable = 1;
+                if (dma_inflight) (void)apx_hmx_dma_wait();
+                return 0;
+            }
+            const unsigned ts0 = waves[0].nh_w * 128u;
+            for (unsigned i = 1; i < lanes; ++i) {
+                struct worker *w = &workers[i - 1];
+                w->err = 0;
+                w->job = (struct job){.kind = JOB_HMX_FLASH_SOFT, .actv = vt,
+                                      .fplan = &fp, .fwave = &waves[0],
+                                      .first = hmx_lane_unit(ts0, i),
+                                      .end = hmx_lane_unit(ts0, i + 1)};
+                qurt_sem_up(&w->next);
+            }
+            apx_hmx_flash_soft_range(vt, &fp, &waves[0], 0u, 0u, hmx_lane_unit(ts0, 1));
+            __asm__ volatile("syncht" ::: "memory");
+            if (!hmg_join() || apx_hmx_wait()) {
+                hmx_unavailable = 1;
+                if (dma_inflight) (void)apx_hmx_dma_wait();
+                return 0;
+            }
+            __asm__ volatile("syncht" ::: "memory");
+            apx_prof[22] += HAP_perf_get_time_us() - _ft0;
+
+            for (unsigned wi = 0; wi + 1u < na; ++wi) {
+                /* Stage 22: PV(wi) || SOFT(wi+1) */
+                _ft0 = HAP_perf_get_time_us();
+                if (apx_hmx_flash_submit_pv(vt, &fp, &waves[wi])) {
+                    hmx_unavailable = 1;
+                    if (dma_inflight) (void)apx_hmx_dma_wait();
+                    return 0;
+                }
+                const unsigned ts = waves[wi + 1u].nh_w * 128u;
+                for (unsigned i = 1; i < lanes; ++i) {
+                    struct worker *w = &workers[i - 1];
+                    w->err = 0;
+                    w->job = (struct job){.kind = JOB_HMX_FLASH_SOFT, .actv = vt,
+                                          .fplan = &fp, .fwave = &waves[wi + 1u],
+                                          .first = hmx_lane_unit(ts, i),
+                                          .end = hmx_lane_unit(ts, i + 1)};
+                    qurt_sem_up(&w->next);
+                }
+                apx_hmx_flash_soft_range(vt, &fp, &waves[wi + 1u], 0u, 0u, hmx_lane_unit(ts, 1));
+                __asm__ volatile("syncht" ::: "memory");
+                if (!hmg_join() || apx_hmx_wait()) {
+                    hmx_unavailable = 1;
+                    if (dma_inflight) (void)apx_hmx_dma_wait();
+                    return 0;
+                }
+                __asm__ volatile("syncht" ::: "memory");
+                apx_prof[22] += HAP_perf_get_time_us() - _ft0;
+
+                /* Stage 23: QK(wi+2) || OACC(wi), or PV(na-1) || OACC(na-2) */
+                _ft0 = HAP_perf_get_time_us();
+                if (wi + 2u < na) {
+                    if (apx_hmx_flash_submit_qk(vt, &fp, &waves[wi + 2u])) {
+                        hmx_unavailable = 1;
+                        if (dma_inflight) (void)apx_hmx_dma_wait();
+                        return 0;
+                    }
+                } else {
+                    if (apx_hmx_flash_submit_pv(vt, &fp, &waves[na - 1u])) {
+                        hmx_unavailable = 1;
+                        if (dma_inflight) (void)apx_hmx_dma_wait();
+                        return 0;
+                    }
+                }
+                const unsigned to = waves[wi].nh_w * 128u;
+                for (unsigned i = 1; i < lanes; ++i) {
+                    struct worker *w = &workers[i - 1];
+                    w->err = 0;
+                    w->job = (struct job){.kind = JOB_HMX_FLASH_OACC, .actv = vt,
+                                          .fplan = &fp, .fwave = &waves[wi],
+                                          .first = hmx_lane_unit(to, i),
+                                          .end = hmx_lane_unit(to, i + 1)};
+                    qurt_sem_up(&w->next);
+                }
+                apx_hmx_flash_oacc_range(vt, &fp, &waves[wi], 0u, hmx_lane_unit(to, 1));
+                __asm__ volatile("syncht" ::: "memory");
+                if (!hmg_join() || apx_hmx_wait()) {
+                    hmx_unavailable = 1;
+                    if (dma_inflight) (void)apx_hmx_dma_wait();
+                    return 0;
+                }
+                __asm__ volatile("syncht" ::: "memory");
+                apx_prof[23] += HAP_perf_get_time_us() - _ft0;
+            }
+
+            /* Stage 23 (tail): OACC(na-1) reading from waves[na-1].o_off */
+            _ft0 = HAP_perf_get_time_us();
+            const unsigned to_last = waves[na - 1u].nh_w * 128u;
+            for (unsigned i = 1; i < lanes; ++i) {
+                struct worker *w = &workers[i - 1];
+                w->err = 0;
+                w->job = (struct job){.kind = JOB_HMX_FLASH_OACC, .actv = vt,
+                                      .fplan = &fp, .fwave = &waves[na - 1u],
+                                      .first = hmx_lane_unit(to_last, i),
+                                      .end = hmx_lane_unit(to_last, i + 1)};
+                qurt_sem_up(&w->next);
+            }
+            apx_hmx_flash_oacc_range(vt, &fp, &waves[na - 1u], 0u, hmx_lane_unit(to_last, 1));
+            __asm__ volatile("syncht" ::: "memory");
+            if (!hmg_join()) {
+                if (dma_inflight) (void)apx_hmx_dma_wait();
+                return 0;
+            }
+            apx_prof[23] += HAP_perf_get_time_us() - _ft0;
+        }
+    }
+    if (dma_inflight) (void)apx_hmx_dma_wait();
+
+    /* Epilogue (added to stage 18: prep_q + epilogue) */
+    _ft0 = HAP_perf_get_time_us();
+    if (w8_handoff) {
+        const unsigned n_rt = (tokens + 63u) >> 6u;
+        uint8_t *act_dst = vt;
+        float *da_dst = (float *)(vt + (size_t)n_rt * 64u * 2048u);
+        for (unsigned i = 1; i < lanes; ++i) {
+            struct worker *w = &workers[i - 1];
+            w->err = 0;
+            w->job = (struct job){.kind = JOB_HMX_FLASH_DEC_OACC, .actv = vt,
+                                  .fplan = &fp, .w8_dst = act_dst,
+                                  .w8_dw = da_dst, .tokens = tokens};
+            qurt_sem_up(&w->next);
+        }
+        apx_hmx_flash_out_w8pack_range(vt, &fp, act_dst, da_dst, tokens, 0u, lanes);
+        __asm__ volatile("syncht" ::: "memory");
+        if (!hmg_join()) return 0;
+        w8_cache_x = out;
+        w8_cache_cols = 2048u;
+        w8_cache_tokens = tokens;
+        w8_cache_x_stride = out_stride;
+        w8_cache_act_off = 0u;
+        w8_cache_da_off = n_rt * 64u * 2048u;
+        w8_cache_valid = 1;
+    } else {
+        const unsigned tout = 2u * fp.nh * 128u;
+        for (unsigned i = 1; i < lanes; ++i) {
+            struct worker *w = &workers[i - 1];
+            w->err = 0;
+            w->job = (struct job){.kind = JOB_HMX_FLASH_OUT, .actv = vt,
+                                  .fplan = &fp, .out = out,
+                                  .first = hmx_lane_unit(tout, i),
+                                  .end = hmx_lane_unit(tout, i + 1)};
+            qurt_sem_up(&w->next);
+        }
+        apx_hmx_flash_out_range(vt, &fp, out, 0u, hmx_lane_unit(tout, 1));
+        __asm__ volatile("syncht" ::: "memory");
+        if (!hmg_join()) return 0;
+    }
+    apx_prof[18] += HAP_perf_get_time_us() - _ft0;
+    return 1;
+}
+
+static int hmx_gqa_flash_decode_try(float *out, const float *q, const uint16_t *k,
+                                    const uint16_t *v, unsigned hq, unsigned hk,
+                                    unsigned d, unsigned visible) {
+    if (!hmx_gqa_enabled || !hmx_enabled || hmx_unavailable) return 0;
+    if (!tile_vtcm || ((uintptr_t)tile_vtcm & 2047u)) return 0;
+    if ((((uintptr_t)out | (uintptr_t)q | (uintptr_t)k | (uintptr_t)v) & 127u)) return 0;
+    struct apx_hmx_flash_plan fp;
+    if (apx_hmx_flash_decode_plan(hq, hk, d, visible, tile_vtcm_bytes, lanes, &fp))
+        return 0;
+    pack_cache_valid = 0;
+    tile_cache_valid = 0;
+    hmx_cache_valid = 0;
+    w8_cache_valid = 0;
+    hmx_handoff_valid = 0;
+    if (!apx_hmx_worker_started()) {
+        if (apx_hmx_worker_start(tile_vtcm)) {
+            hmx_unavailable = 1;
+            return 0;
+        }
+    }
+    uint8_t *vt = tile_vtcm;
+    const unsigned b_kv = fp.b_kv;
+    const unsigned n_blocks = (visible + b_kv - 1u) / b_kv;
+    const unsigned klen0 = visible < b_kv ? visible : b_kv;
+    int dma_inflight = 0;
+    if (apx_hmx_dma_start_pair(vt + fp.raw_k_off[0], k, klen0 * 512u,
+                               vt + fp.raw_v_off[0], v, klen0 * 512u))
+        return 0;
+    dma_inflight = 1;
+    apx_hmx_flash_dec_prep_q(vt, &fp, q);
+    memset(vt + fp.l_off, 0, fp.ml_bytes);
+    apx_hmx_write_bias(vt);
+    __asm__ volatile("syncht" ::: "memory");
+
+    for (unsigned b = 0; b < n_blocks; ++b) {
+        const unsigned cur = b & 1u;
+        const unsigned k0 = b * b_kv;
+        const unsigned klen = (visible - k0 < b_kv) ? (visible - k0) : b_kv;
+        const unsigned k_nblk = (klen + 31u) >> 5u;
+        const unsigned tkv = 2u * k_nblk;
+
+        if (dma_inflight) {
+            (void)apx_hmx_dma_wait();
+            dma_inflight = 0;
+        }
+        /* Prefetch NEXT block (K+V chained!) while HVX/HMX run current block! */
+        if (b + 1u < n_blocks) {
+            const unsigned nk0 = (b + 1u) * b_kv;
+            const unsigned nklen = (visible - nk0 < b_kv) ? (visible - nk0) : b_kv;
+            if (apx_hmx_dma_start_pair(vt + fp.raw_k_off[cur ^ 1u],
+                                       (const uint8_t *)k + (size_t)nk0 * 512u,
+                                       nklen * 512u,
+                                       vt + fp.raw_v_off[cur ^ 1u],
+                                       (const uint8_t *)v + (size_t)nk0 * 512u,
+                                       nklen * 512u))
+                return 0;
+            dma_inflight = 1;
+        }
+
+        for (unsigned i = 1; i < lanes; ++i) {
+            struct worker *w = &workers[i - 1];
+            w->err = 0;
+            w->job = (struct job){.kind = JOB_HMX_FLASH_PREP_K, .actv = vt,
+                                  .fplan = &fp, .fraw_idx = cur, .visible = klen,
+                                  .first = hmx_lane_unit(tkv, i),
+                                  .end = hmx_lane_unit(tkv, i + 1)};
+            qurt_sem_up(&w->next);
+        }
+        apx_hmx_flash_prep_k_range(vt, &fp, cur, klen, 0u, hmx_lane_unit(tkv, 1));
+        __asm__ volatile("syncht" ::: "memory");
+        if (!hmg_join()) {
+            if (dma_inflight) (void)apx_hmx_dma_wait();
+            return 0;
+        }
+
+        if (apx_hmx_flash_dec_submit_qk(vt, &fp, k_nblk)) {
+            hmx_unavailable = 1;
+            if (dma_inflight) (void)apx_hmx_dma_wait();
+            return 0;
+        }
+        for (unsigned i = 1; i < lanes; ++i) {
+            struct worker *w = &workers[i - 1];
+            w->err = 0;
+            w->job = (struct job){.kind = JOB_HMX_FLASH_PREP_V, .actv = vt,
+                                  .fplan = &fp, .fraw_idx = cur, .visible = klen,
+                                  .first = hmx_lane_unit(tkv, i),
+                                  .end = hmx_lane_unit(tkv, i + 1)};
+            qurt_sem_up(&w->next);
+        }
+        apx_hmx_flash_prep_v_range(vt, &fp, cur, klen, 0u, hmx_lane_unit(tkv, 1));
+        __asm__ volatile("syncht" ::: "memory");
+        if (!hmg_join() || apx_hmx_wait()) {
+            hmx_unavailable = 1;
+            if (dma_inflight) (void)apx_hmx_dma_wait();
+            return 0;
+        }
+        __asm__ volatile("syncht" ::: "memory");
+
+        for (unsigned i = 1; i < lanes; ++i) {
+            struct worker *w = &workers[i - 1];
+            w->err = 0;
+            w->job = (struct job){.kind = JOB_HMX_FLASH_DEC_SOFT, .actv = vt,
+                                  .fplan = &fp, .visible = klen,
+                                  .first = hmx_lane_unit(8u, i),
+                                  .end = hmx_lane_unit(8u, i + 1)};
+            qurt_sem_up(&w->next);
+        }
+        apx_hmx_flash_dec_soft_range(vt, &fp, klen, 0u, 0u, hmx_lane_unit(8u, 1));
+        __asm__ volatile("syncht" ::: "memory");
+        if (!hmg_join()) {
+            if (dma_inflight) (void)apx_hmx_dma_wait();
+            return 0;
+        }
+
+        if (apx_hmx_flash_dec_submit_pv(vt, &fp, k_nblk) || apx_hmx_wait()) {
+            hmx_unavailable = 1;
+            if (dma_inflight) (void)apx_hmx_dma_wait();
+            return 0;
+        }
+        __asm__ volatile("syncht" ::: "memory");
+
+        apx_hmx_flash_dec_oacc(vt, &fp);
+    }
+    if (dma_inflight) (void)apx_hmx_dma_wait();
+    apx_hmx_flash_dec_out(vt, &fp, out);
+    __asm__ volatile("syncht" ::: "memory");
+    return 1;
+}
+
+int apx_hmx_gqa_wide_w8pack(float *out, const float *q, const uint16_t *k,
+                            const uint16_t *v, unsigned hq, unsigned hk,
+                            unsigned d, unsigned pos0, unsigned tokens,
+                            unsigned x_stride, unsigned out_stride) {
+    pack_cache_valid = 0;
+    tile_cache_valid = 0;
+    hmx_cache_valid = 0;
+    w8_cache_valid = 0;
+    if (pos0 + tokens > 512u && hq == 16u && hk == 2u && d == 128u && hmx_w8a8_enabled) {
+        if (hmx_gqa_flash_try(out, q, k, v, hq, hk, d, pos0, tokens,
+                              x_stride, out_stride, 1))
+            return 0;
+    }
+    return hmx_gqa_wide_try(out, q, k, v, hq, hk, d, pos0, tokens,
+                            x_stride, out_stride, 1) ? 0 : -1;
+}
+
 static void gqa_batch_impl(float *out, const float *q, const uint16_t *k, const uint16_t *v,
                            unsigned hq, unsigned hk, unsigned d, unsigned pos0,
                            unsigned tokens, unsigned x_stride, unsigned out_stride,
@@ -1937,8 +2791,12 @@ static void gqa_batch_impl(float *out, const float *q, const uint16_t *k, const 
         tile_cache_valid = 0;
         hmx_cache_valid = 0;
         w8_cache_valid = 0;
-        if (hmx_gqa_wide_try(out, q, k, v, hq, hk, d, pos0, tokens, x_stride, out_stride))
+        if (pos0 + tokens > 512u && hq == 16u && hk == 2u && d == 128u) {
+            if (hmx_gqa_flash_try(out, q, k, v, hq, hk, d, pos0, tokens, x_stride, out_stride, 0))
+                return;
+        } else if (hmx_gqa_wide_try(out, q, k, v, hq, hk, d, pos0, tokens, x_stride, out_stride, 0)) {
             return;
+        }
     }
     if (tokens > 64u) {
         for (unsigned q0 = 0; q0 < tokens; q0 += 64u) {

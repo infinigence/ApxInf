@@ -5,6 +5,7 @@
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static void put16(uint8_t *dst, uint16_t v) { dst[0]=(uint8_t)v;dst[1]=(uint8_t)(v>>8); }
@@ -851,13 +852,22 @@ static void hmx_w8a8_plan_and_ref_test(const uint8_t *q4, const uint8_t *q6) {
             assert(apx_hmx_w8a8_plan_compute(6144u, 2048u, APX_Q4_K, vtcm, toks[ti], lay, &dp) == 0);
             assert(gu.act_down_off == dp.act_off && gu.da_down_off == dp.da_off);
             assert((gu.gate_out_off & 2047u) == 0 && (gu.up_out_off & 2047u) == 0);
-            assert(gu.glu_tmp_off + gu.glu_tmp_bytes <= gu.da_in_off);
             assert(gu.gate_out_off + gu.out_bytes == gu.up_out_off);
             assert(gu.up_out_off + gu.out_bytes <= vtcm);
             const unsigned W = gu.base.chunk_pairs * gu.base.n_k_tiles * APX_W8A8_WT_PAIR_BYTES;
             const unsigned C = gu.base.chunk_pairs * 2u * gu.base.chunk_weight_stride;
             assert(gu.base.wbuf_off[0] + W == gu.base.wbuf_off[1]);
-            assert(gu.base.cbuf_off[1] + C <= gu.da_in_off);
+            if (gu.streamed_groups == 3u) {
+                assert(gu.glu_tmp_off + gu.glu_tmp_bytes <= gu.base.bias_off);
+                assert(gu.base.cbuf_off[1] + C <= gu.base.bias_off);
+                assert(gu.base.bias_off + gu.base.bias_bytes <= gu.da_in_off);
+                assert(gu.up_out_off + gu.out_bytes <= gu.act_in_off);
+                assert(gu.act_in_off + gu.act_in_bytes <= vtcm);
+                assert(gu.base.chunk_pairs >= 3u);
+            } else {
+                assert(gu.glu_tmp_off + gu.glu_tmp_bytes <= gu.da_in_off);
+                assert(gu.base.cbuf_off[1] + C <= gu.da_in_off);
+            }
             if (lay == 5u)
                 assert(gu.base.chunk_weight_stride == apx_compact_tile_bytes(APX_Q4_K, 2048u));
         }
@@ -927,6 +937,146 @@ static void hmx_w8a8_plan_and_ref_test(const uint8_t *q4, const uint8_t *q6) {
     puts("layout5_compact_ok: Q4_K(2048) Q6_K(512,2048) 0% bloat exact");
 }
 
+static void argmax_test(void) {
+    static _Alignas(128) float buf[130560];
+    uint32_t idx = 0;
+    float val = 0.0f;
+    // Normal max + lowest-index tie-break across vector boundary
+    for (unsigned i = 0; i < 130560; ++i) buf[i] = -100.0f + (float)(i % 97);
+    buf[70000] = 42.5f;
+    buf[90000] = 42.5f;
+    assert(apx_argmax_f32_range(buf, 0, 130560, &idx, &val) == 0);
+    assert(idx == 70000 && val == 42.5f);
+    // Non-zero start offset
+    assert(apx_argmax_f32_range(buf, 70001, 130560, &idx, &val) == 0);
+    assert(idx == 90000 && val == 42.5f);
+    // All-negative values
+    for (unsigned i = 0; i < 65; ++i) buf[i] = -100.0f - (float)i;
+    buf[33] = -2.5f;
+    buf[64] = -2.5f;
+    assert(apx_argmax_f32_range(buf, 0, 65, &idx, &val) == 0);
+    assert(idx == 33 && val == -2.5f);
+    // Tail lengths: 1, 31, 32, 33
+    const unsigned lens[] = {1, 31, 32, 33};
+    for (unsigned li = 0; li < 4; ++li) {
+        const unsigned n = lens[li];
+        for (unsigned i = 0; i < n; ++i) buf[i] = (float)i - 5.0f;
+        assert(apx_argmax_f32_range(buf, 0, n, &idx, &val) == 0);
+        assert(idx == n - 1 && val == (float)(n - 1) - 5.0f);
+    }
+    // NaN / +Inf / -Inf must return 5
+    const uint32_t bad_bits[] = {0x7fc00000u, 0x7f800000u, 0xff800000u};
+    for (unsigned bi = 0; bi < 3; ++bi) {
+        for (unsigned i = 0; i < 65; ++i) buf[i] = (float)i;
+        memcpy(&buf[31], &bad_bits[bi], 4);
+        assert(apx_argmax_f32_range(buf, 0, 65, &idx, &val) == 5);
+        for (unsigned i = 0; i < 65; ++i) buf[i] = (float)i;
+        memcpy(&buf[64], &bad_bits[bi], 4);
+        assert(apx_argmax_f32_range(buf, 0, 65, &idx, &val) == 5);
+        for (unsigned i = 0; i < 65; ++i) buf[i] = (float)i;
+        memcpy(&buf[0], &bad_bits[bi], 4);
+        assert(apx_argmax_f32_range(buf, 0, 65, &idx, &val) == 5);
+    }
+}
+
+static void longctx_rope_and_gqa_test(void) {
+    /* Verify window-relative RoPE indexing (pos0=500) + double trig at pos=65536. */
+    const unsigned head = 128u, half = 64u, qh = 4u, kh = 2u, kv = kh * head;
+    const unsigned nt = 3u, pos0 = 500u;
+    const float theta = 5000000.0f;
+    float cs[nt * half], sn[nt * half];
+    for (unsigned t = 0; t < nt; ++t) {
+        for (unsigned i = 0; i < half; ++i) {
+            double f = pow((double)theta, -2.0 * (double)i / (double)head);
+            double ang = (double)(pos0 + t) * f;
+            cs[t * half + i] = (float)cos(ang);
+            sn[t * half + i] = (float)sin(ang);
+        }
+    }
+    float q[nt * qh * head], k[nt * kv], v[nt * kv], q_ref[nt * qh * head];
+    uint16_t *kc = calloc((size_t)(pos0 + nt) * kv, sizeof(uint16_t));
+    uint16_t *vc = calloc((size_t)(pos0 + nt) * kv, sizeof(uint16_t));
+    assert(kc && vc);
+    for (unsigned i = 0; i < nt * qh * head; ++i) q[i] = sinf((float)i * 0.13f);
+    memcpy(q_ref, q, sizeof q);
+    for (unsigned i = 0; i < nt * kv; ++i) { k[i] = cosf((float)i * 0.17f); v[i] = sinf((float)i * 0.07f); }
+    apx_rope_lane_batch(q, k, v, cs, sn, nt, pos0, qh, kh, head, half, kc, vc, kv,
+                        qh * head, kv, kv, 0, 1, 1);
+    for (unsigned t = 0; t < nt; ++t) {
+        for (unsigned h = 0; h < qh; ++h) {
+            for (unsigned i = 0; i < half; ++i) {
+                float e = q_ref[t * qh * head + h * head + 2 * i];
+                float o = q_ref[t * qh * head + h * head + 2 * i + 1];
+                float c = cs[t * half + i], s = sn[t * half + i];
+                float ne = e * c - o * s, no = e * s + o * c;
+                assert(fabsf(q[t * qh * head + h * head + 2 * i] - ne) < 1e-6f);
+                assert(fabsf(q[t * qh * head + h * head + 2 * i + 1] - no) < 1e-6f);
+            }
+        }
+    }
+    free(kc); free(vc);
+    /* Verify pos=65536 double-precision RoPE table trig stays unit-norm. */
+    for (unsigned i = 0; i < half; ++i) {
+        double f = pow((double)theta, -2.0 * (double)i / (double)head);
+        double ang = 65536.0 * f;
+        float c = (float)cos(ang), s = (float)sin(ang);
+        assert(fabsf(c * c + s * s - 1.0f) < 1e-5f);
+    }
+    /* Verify chunked online softmax matches naive FP32 attention at visible=2500. */
+    const unsigned vis = 2500u;
+    float *qq = calloc(qh * head, sizeof(float));
+    uint16_t *k_all = calloc((size_t)vis * kv, sizeof(uint16_t));
+    uint16_t *v_all = calloc((size_t)vis * kv, sizeof(uint16_t));
+    float *sc = calloc(vis, sizeof(float));
+    float *out_ref = calloc(qh * head, sizeof(float));
+    float *out_chunk = calloc(qh * head, sizeof(float));
+    assert(qq && k_all && v_all && sc && out_ref && out_chunk);
+    for (unsigned i = 0; i < qh * head; ++i) qq[i] = 0.25f * sinf((float)i * 0.31f);
+    for (size_t i = 0; i < (size_t)vis * kv; ++i) {
+        k_all[i] = apx_f16_bits(0.15f * cosf((float)(i % 997) * 0.11f));
+        v_all[i] = apx_f16_bits(0.15f * sinf((float)(i % 991) * 0.09f));
+    }
+    apx_gqa(out_ref, qq, k_all, v_all, sc, qh, kh, head, vis);
+    const float inv_sq = 1.0f / sqrtf((float)head);
+    for (unsigned h = 0; h < qh; ++h) {
+        const unsigned kh_i = h / (qh / kh);
+        float m = -1e30f, l = 0.0f;
+        float acc[128] = {0};
+        for (unsigned off = 0; off < vis; off += 512u) {
+            const unsigned clen = (vis - off > 512u) ? 512u : (vis - off);
+            float cm = -1e30f;
+            float csc[512];
+            for (unsigned t = 0; t < clen; ++t) {
+                float dot = 0.0f;
+                const uint16_t *kp = k_all + (size_t)(off + t) * kv + kh_i * head;
+                for (unsigned c = 0; c < head; ++c) dot += qq[h * head + c] * apx_f16_value(kp[c]);
+                csc[t] = dot;
+                if (dot > cm) cm = dot;
+            }
+            float cs_sum = 0.0f, cacc[128] = {0};
+            for (unsigned t = 0; t < clen; ++t) {
+                float w = expf((csc[t] - cm) * inv_sq);
+                cs_sum += w;
+                const uint16_t *vp = v_all + (size_t)(off + t) * kv + kh_i * head;
+                for (unsigned c = 0; c < head; ++c) cacc[c] += w * apx_f16_value(vp[c]);
+            }
+            float nm = m > cm ? m : cm;
+            float a = expf((m - nm) * inv_sq), b = expf((cm - nm) * inv_sq);
+            m = nm; l = a * l + b * cs_sum;
+            for (unsigned c = 0; c < head; ++c) acc[c] = a * acc[c] + b * cacc[c];
+        }
+        for (unsigned c = 0; c < head; ++c) out_chunk[h * head + c] = acc[c] / l;
+    }
+    double num = 0.0, den = 0.0;
+    for (unsigned i = 0; i < qh * head; ++i) {
+        double d = (double)out_chunk[i] - (double)out_ref[i];
+        num += d * d;
+        den += (double)out_ref[i] * (double)out_ref[i];
+    }
+    assert(sqrt(num / (den + 1e-30)) < 1e-4);
+    free(qq); free(k_all); free(v_all); free(sc); free(out_ref); free(out_chunk);
+}
+
 int main(void){
     for(unsigned i=0;i<65536;i++)if(((i>>10)&31)!=31)assert(apx_f16_bits(apx_f16_value((uint16_t)i))==i);
     assert(apx_f16_bits(ldexpf(1.0f,-25))==0);
@@ -953,12 +1103,14 @@ int main(void){
     q8_hdr_test(q4);
     q8_c1_test(q4);
     swiglu_test();
+    argmax_test();
     graph_batch_test(q4);
     graph_wide_batch_test(q4);
     hmx_plan_wide_test();
     hmx_gate_up_plan_test();
     hmx_down_handoff_plan_test();
     hmx_w8a8_plan_and_ref_test(q4, q6);
+    longctx_rope_and_gqa_test();
     puts("HOST_OPS_PASS: binary16, Q4_K/Q6_K rows and dots, causal GQA, C1/Q8/tile layouts, SwiGLU tolerance, graph ABI, row-parallel and multi-token batch tape");
     return 0;
 }

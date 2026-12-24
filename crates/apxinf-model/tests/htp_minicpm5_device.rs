@@ -411,3 +411,142 @@ fn minicpm5_native_htp_ppl_corpus() -> Result<(), Box<dyn std::error::Error>> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a v79 Android phone, official MiniCPM5-2B Q4_K_M GGUF, and tokenizer assets"]
+fn minicpm5_native_htp_prefix_cache_equivalence() -> Result<(), Box<dyn std::error::Error>> {
+    use apxinf_model::LlmTrait;
+
+    let path = std::env::var_os("APXINF_MINICPM5_GGUF").expect("set APXINF_MINICPM5_GGUF");
+    let tokenizer_path = std::env::var_os("APXINF_MINICPM5_TOKENIZER")
+        .expect("set APXINF_MINICPM5_TOKENIZER to tokenizer.json");
+    let prefix_len: usize = std::env::var("APXINF_HTP_PREFIX_LEN")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(512);
+    let suffix_len: usize = std::env::var("APXINF_HTP_SUFFIX_LEN")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(64);
+    let gen_tokens: usize = std::env::var("APXINF_HTP_PREFIX_GEN")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(16);
+    let ctx: usize = std::env::var("APXINF_HTP_MAX_CTX")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| (prefix_len + suffix_len + gen_tokens + 256).max(4096));
+
+    let tokenizer = apxinf_tokenizer::Tokenizer::from_file(&tokenizer_path)?;
+    let unit = "the quick brown fox jumps over the lazy dog ";
+    let mut base_text = String::new();
+    while tokenizer.encode_with_special_tokens(&base_text, true)?.len() < prefix_len + 16 {
+        base_text.push_str(unit);
+    }
+    let mut prefix = tokenizer.encode_with_special_tokens(&base_text, true)?;
+    prefix.truncate(prefix_len);
+
+    let make_suffix = |lead: &str, filler: &str| -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+        let mut s = lead.to_string();
+        while tokenizer.encode_with_special_tokens(&s, false)?.len() < suffix_len {
+            s.push(' ');
+            s.push_str(filler);
+        }
+        let mut ids = tokenizer.encode_with_special_tokens(&s, false)?;
+        ids.truncate(suffix_len);
+        Ok(ids)
+    };
+    let suffix_a = make_suffix(
+        "Please summarize the key points above in one sentence.",
+        "Keep it concise and factual.",
+    )?;
+    let suffix_b = make_suffix(
+        "What animals are mentioned in the text above? Answer briefly.",
+        "List each animal once.",
+    )?;
+    let suffix_t2 = make_suffix(
+        "Now explain why those two animals appear together in English typing practice.",
+        "Answer in one short paragraph.",
+    )?;
+
+    let mut prompt_a = prefix.clone();
+    prompt_a.extend_from_slice(&suffix_a);
+    let mut prompt_b = prefix.clone();
+    prompt_b.extend_from_slice(&suffix_b);
+
+    let options = LoadOptions {
+        model_name: Some("minicpm5".into()),
+        max_context: Some(ctx),
+        ..Default::default()
+    };
+    let mut loaded = AutoModel::load_model(Device::Htp, &path, &options)?;
+    let model = loaded.text_mut()?;
+    let unrelated: [u32; 4] = [29, 70, 1024, 55];
+
+    // 1. Shared-prefix cold vs warm exact equivalence & TTFT speedup.
+    let _ = model.generate_streaming_dyn(LlmInput::text(&unrelated), 1, &mut |_| {}, Some(1))?;
+    let (cold_tokens, cold_prof) =
+        model.generate_streaming_dyn(LlmInput::text(&prompt_b), gen_tokens, &mut |_| {}, Some(1))?;
+
+    let _ = model.generate_streaming_dyn(LlmInput::text(&prompt_a), 4, &mut |_| {}, Some(1))?;
+    let (warm_tokens, warm_prof) =
+        model.generate_streaming_dyn(LlmInput::text(&prompt_b), gen_tokens, &mut |_| {}, Some(1))?;
+
+    assert_eq!(
+        warm_tokens, cold_tokens,
+        "prefix-cache greedy mismatch: prefix={prefix_len} suffix={suffix_len}"
+    );
+    let cold_ttft = cold_prof.ttft_ms().unwrap_or(0.0);
+    let warm_ttft = warm_prof.ttft_ms().unwrap_or(0.0);
+    let cold_tpot = cold_prof.tpot_ms().unwrap_or(0.0);
+    let warm_tpot = warm_prof.tpot_ms().unwrap_or(0.0);
+    let shared_speedup = cold_ttft / warm_ttft.max(0.01);
+    println!(
+        "HTP_PREFIX_SHARED_PASS prefix={prefix_len} suffix={suffix_len} ctx={ctx} \
+         cold_ttft_ms={cold_ttft:.2} warm_ttft_ms={warm_ttft:.2} speedup={shared_speedup:.2}x \
+         cold_tpot_ms={cold_tpot:.2} warm_tpot_ms={warm_tpot:.2} tokens={warm_tokens:?}"
+    );
+
+    // 2. Multi-turn conversation continuity: prompt_b -> reply1 -> turn2.
+    let (reply1, _) =
+        model.generate_streaming_dyn(LlmInput::text(&prompt_b), 8, &mut |_| {}, Some(1))?;
+    let mut turn2_prompt = prompt_b.clone();
+    turn2_prompt.extend_from_slice(&reply1);
+    turn2_prompt.extend_from_slice(&suffix_t2);
+
+    let (warm_t2, warm_t2_prof) =
+        model.generate_streaming_dyn(LlmInput::text(&turn2_prompt), 8, &mut |_| {}, Some(1))?;
+
+    let _ = model.generate_streaming_dyn(LlmInput::text(&unrelated), 1, &mut |_| {}, Some(1))?;
+    let (cold_t2, cold_t2_prof) =
+        model.generate_streaming_dyn(LlmInput::text(&turn2_prompt), 8, &mut |_| {}, Some(1))?;
+
+    let exact_match = warm_t2 == cold_t2;
+    if !exact_match {
+        // Warm turn2 retains single-token FP16/HVX KV for reply1 while cold turn2
+        // recomputes reply1 in batch W8A8; verify final-row logits closely match.
+        let _ = model.generate_streaming_dyn(LlmInput::text(&prompt_b), 8, &mut |_| {}, Some(1))?;
+        let warm_logits = model.prefill(LlmInput::text(&turn2_prompt))?;
+        let _ = model.generate_streaming_dyn(LlmInput::text(&unrelated), 1, &mut |_| {}, Some(1))?;
+        let cold_logits = model.prefill(LlmInput::text(&turn2_prompt))?;
+        let (rel, cos) = rel_l2_cosine(warm_logits.as_f32()?, cold_logits.as_f32()?);
+        assert!(
+            cos >= 0.995,
+            "multi-turn logits diverged: rel_l2={rel:.6} cos={cos:.8} warm={warm_t2:?} cold={cold_t2:?}"
+        );
+        println!(
+            "HTP_PREFIX_MULTITURN_LOGITS_PASS rel_l2={rel:.6} cos={cos:.8} \
+             warm={warm_t2:?} cold={cold_t2:?}"
+        );
+    }
+    let cold_t2_ttft = cold_t2_prof.ttft_ms().unwrap_or(0.0);
+    let warm_t2_ttft = warm_t2_prof.ttft_ms().unwrap_or(0.0);
+    let mt_speedup = cold_t2_ttft / warm_t2_ttft.max(0.01);
+    println!(
+        "HTP_PREFIX_MULTITURN_PASS turn1_len={} turn2_len={} \
+         cold_ttft_ms={cold_t2_ttft:.2} warm_ttft_ms={warm_t2_ttft:.2} speedup={mt_speedup:.2}x exact_match={exact_match}",
+        prompt_b.len() + reply1.len(),
+        turn2_prompt.len(),
+    );
+    Ok(())
+}

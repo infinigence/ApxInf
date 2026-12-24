@@ -156,7 +156,7 @@ void apx_rope_lane_batch(float *q, float *k, const float *v, const float *cos,
                          unsigned qh, unsigned kh, unsigned d, unsigned head_half,
                          uint16_t *kc, uint16_t *vc, unsigned kv,
                          unsigned q_stride, unsigned k_stride, unsigned v_stride,
-                         unsigned lane, unsigned lanes);
+                         unsigned lane, unsigned lanes, int write_k);
 // Q/out [hq,d], K/V [position,hkv,d], stable trailing-query causal attention.
 // On the HVX fast path (d=128) scores needs 2*ceil(visible/32)*32 floats
 // (128-byte aligned) when visible>128; smaller visible uses a stack buffer.
@@ -205,4 +205,6 @@ void apx_gqa_batch_comp_lane(const uint8_t *vt, float *out, float *scratch,
                              unsigned hq, unsigned hk, unsigned d, unsigned pos0,
                              unsigned tokens, unsigned x_stride, unsigned out_stride,
                              unsigned lane, unsigned lanes);
+int apx_argmax_f32_range(const float *x, unsigned start, unsigned end,
+                         uint32_t *out_idx, float *out_val);
 #endif

@@ -99,6 +99,8 @@ pub struct LoadOptions {
     pub synthetic: Option<SyntheticWeights>,
     /// Uniform FP8 activation scale, replacing a calibration file (synthetic use).
     pub uniform_fp8_scale: Option<f32>,
+    /// Optional runtime KV context capacity override (e.g. MiniCPM5 HTP `1..=131072`).
+    pub max_context: Option<usize>,
     /// Source for autoregressive text/VLM generation defaults.
     pub generation_config: GenerationConfigSource,
     /// Deployment-level settings applied over model defaults and under each

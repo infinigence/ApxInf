@@ -60,6 +60,29 @@ struct apx_hmx_gqa_plan {
     unsigned prep_units, soft_units, out_units;
 };
 
+/* VTCM-tiled UDMA-overlapped HMX FlashAttention-2 / FlashDecoding geometry. */
+enum {
+    APX_HMX_FLASH_PREFILL_BKV = 768u,
+    APX_HMX_FLASH_PREFILL_BNBLK = 24u,
+    APX_HMX_FLASH_SUB_NH = 4u,
+    APX_HMX_FLASH_DEC_BKV = 1024u,
+    APX_HMX_FLASH_DEC_BNBLK = 32u,
+};
+struct apx_hmx_flash_plan {
+    unsigned hq, hk, d, pos0, tokens, x_stride, out_stride;
+    unsigned maxvis, nh, sub_nh, group, lanes;
+    unsigned b_kv, b_nblk;
+    unsigned q_off, k_off, v_off;
+    unsigned sp_off[2], o_off[2];
+    unsigned oacc_off;
+    unsigned raw_k_off[2], raw_v_off[2];
+    unsigned m_off, l_off, a_off, b_off;
+    unsigned ml_bytes, sm_off;
+};
+struct apx_hmx_flash_wave {
+    unsigned kh, h0, nh_w, buf, wave_nblk, k0, klen, o_off;
+};
+
 #if defined(__hexagon__) && __HEXAGON_ARCH__ == 79
 #define APX_HMX_HIDDEN __attribute__((visibility("hidden")))
 APX_HMX_HIDDEN int apx_hmx_plan(unsigned cols, unsigned rows, unsigned type,
@@ -85,6 +108,12 @@ APX_HMX_HIDDEN int apx_hmx_gqa_submit_qk_all(uint8_t *vt,
                                              const struct apx_hmx_gqa_plan *gp);
 APX_HMX_HIDDEN int apx_hmx_gqa_submit_pv_all(uint8_t *vt,
                                              const struct apx_hmx_gqa_plan *gp);
+APX_HMX_HIDDEN int apx_hmx_gqa_submit_qk_kh(uint8_t *vt,
+                                            const struct apx_hmx_gqa_plan *gp,
+                                            unsigned kh);
+APX_HMX_HIDDEN int apx_hmx_gqa_submit_pv_kh(uint8_t *vt,
+                                            const struct apx_hmx_gqa_plan *gp,
+                                            unsigned kh);
 APX_HMX_HIDDEN int apx_hmx_wait(void);
 APX_HMX_HIDDEN void apx_hmx_write_bias(void *vtcm_base);
 /* HVX lane ranges over flat unit indices. */
@@ -101,6 +130,8 @@ APX_HMX_HIDDEN void apx_hmx_out_range(float *out, unsigned out_stride,
                                       const uint8_t *out_vtcm, unsigned rows,
                                       unsigned tokens, unsigned unit0, unsigned unit1);
 APX_HMX_HIDDEN int apx_hmx_dma_start(void *dst, const void *src, unsigned bytes);
+APX_HMX_HIDDEN int apx_hmx_dma_start_pair(void *dst0, const void *src0, unsigned bytes0,
+                                          void *dst1, const void *src1, unsigned bytes1);
 APX_HMX_HIDDEN uint32_t apx_hmx_dma_wait(void);
 APX_HMX_HIDDEN int apx_hmx_gqa_plan(unsigned hq, unsigned hk, unsigned d,
                                     unsigned pos0, unsigned tokens,
@@ -127,14 +158,102 @@ APX_HMX_HIDDEN int apx_hmx_gqa_wide_plan(unsigned hq, unsigned hk, unsigned d,
                                          unsigned x_stride, unsigned out_stride,
                                          size_t vtcm_cap, unsigned lanes,
                                          struct apx_hmx_gqa_plan *p);
+APX_HMX_HIDDEN void apx_hmx_gqa_prep_kh_range(uint8_t *vt,
+                                               const struct apx_hmx_gqa_plan *p,
+                                               const float *q, const uint16_t *k,
+                                               const uint16_t *v, unsigned kh,
+                                               unsigned u0, unsigned u1);
 APX_HMX_HIDDEN void apx_hmx_gqa_soft_wide_range(uint8_t *vt,
                                                 const struct apx_hmx_gqa_plan *p,
                                                 unsigned lane, unsigned u0,
                                                 unsigned u1);
+APX_HMX_HIDDEN void apx_hmx_gqa_soft_wide_kh_range(uint8_t *vt,
+                                                   const struct apx_hmx_gqa_plan *p,
+                                                   unsigned kh, unsigned lane,
+                                                   unsigned u0, unsigned u1);
 APX_HMX_HIDDEN void apx_hmx_gqa_out_wide_range(const uint8_t *vt,
                                                const struct apx_hmx_gqa_plan *p,
                                                float *out, unsigned u0,
                                                unsigned u1);
+APX_HMX_HIDDEN void apx_hmx_gqa_out_wide_kh_range(const uint8_t *vt,
+                                                  const struct apx_hmx_gqa_plan *p,
+                                                  float *out, unsigned kh,
+                                                  unsigned u0, unsigned u1);
+APX_HMX_HIDDEN void apx_hmx_gqa_out_w8pack_kh0_range(uint8_t *vt,
+                                                     const struct apx_hmx_gqa_plan *p,
+                                                     unsigned lane, unsigned nlanes);
+APX_HMX_HIDDEN void apx_hmx_gqa_out_w8pack_kh1_range(uint8_t *vt,
+                                                     const struct apx_hmx_gqa_plan *p,
+                                                     unsigned lane, unsigned nlanes);
+APX_HMX_HIDDEN void apx_hmx_gqa_out_w8pack_range(uint8_t *vt,
+                                                 const struct apx_hmx_gqa_plan *p,
+                                                 unsigned lane, unsigned nlanes);
+/* FlashAttention-2 prefill (tokens 2..128 q_tile, pos0+tokens > 512) & FlashDecoding (tokens=1, visible > 512). */
+APX_HMX_HIDDEN int apx_hmx_flash_plan(unsigned hq, unsigned hk, unsigned d,
+                                      unsigned pos0, unsigned tokens,
+                                      unsigned x_stride, unsigned out_stride,
+                                      size_t vtcm_cap, unsigned lanes,
+                                      struct apx_hmx_flash_plan *p);
+APX_HMX_HIDDEN int apx_hmx_flash_decode_plan(unsigned hq, unsigned hk, unsigned d,
+                                             unsigned visible, size_t vtcm_cap,
+                                             unsigned lanes,
+                                             struct apx_hmx_flash_plan *p);
+APX_HMX_HIDDEN int apx_hmx_flash_submit_qk(uint8_t *vt,
+                                           const struct apx_hmx_flash_plan *fp,
+                                           const struct apx_hmx_flash_wave *fw);
+APX_HMX_HIDDEN int apx_hmx_flash_submit_pv(uint8_t *vt,
+                                           const struct apx_hmx_flash_plan *fp,
+                                           const struct apx_hmx_flash_wave *fw);
+APX_HMX_HIDDEN int apx_hmx_flash_dec_submit_qk(uint8_t *vt,
+                                               const struct apx_hmx_flash_plan *fp,
+                                               unsigned k_nblk);
+APX_HMX_HIDDEN int apx_hmx_flash_dec_submit_pv(uint8_t *vt,
+                                               const struct apx_hmx_flash_plan *fp,
+                                               unsigned k_nblk);
+APX_HMX_HIDDEN void apx_hmx_flash_prep_q_range(uint8_t *vt,
+                                               const struct apx_hmx_flash_plan *p,
+                                               const float *q, unsigned u0,
+                                               unsigned u1);
+APX_HMX_HIDDEN void apx_hmx_flash_prep_k_range(uint8_t *vt,
+                                               const struct apx_hmx_flash_plan *p,
+                                               unsigned raw_idx, unsigned klen,
+                                               unsigned u0, unsigned u1);
+APX_HMX_HIDDEN void apx_hmx_flash_prep_v_range(uint8_t *vt,
+                                               const struct apx_hmx_flash_plan *p,
+                                               unsigned raw_v_idx, unsigned klen,
+                                               unsigned u0, unsigned u1);
+APX_HMX_HIDDEN void apx_hmx_flash_soft_range(uint8_t *vt,
+                                             const struct apx_hmx_flash_plan *p,
+                                             const struct apx_hmx_flash_wave *w,
+                                             unsigned lane, unsigned u0,
+                                             unsigned u1);
+APX_HMX_HIDDEN void apx_hmx_flash_oacc_range(uint8_t *vt,
+                                             const struct apx_hmx_flash_plan *p,
+                                             const struct apx_hmx_flash_wave *w,
+                                             unsigned u0, unsigned u1);
+APX_HMX_HIDDEN void apx_hmx_flash_out_range(const uint8_t *vt,
+                                            const struct apx_hmx_flash_plan *p,
+                                            float *out, unsigned u0,
+                                            unsigned u1);
+APX_HMX_HIDDEN void apx_hmx_flash_out_w8pack_range(uint8_t *vt,
+                                                   const struct apx_hmx_flash_plan *p,
+                                                   uint8_t *act_dst,
+                                                   float *da_dst,
+                                                   unsigned q_tokens,
+                                                   unsigned lane,
+                                                   unsigned nlanes);
+APX_HMX_HIDDEN void apx_hmx_flash_dec_prep_q(uint8_t *vt,
+                                             const struct apx_hmx_flash_plan *p,
+                                             const float *q);
+APX_HMX_HIDDEN void apx_hmx_flash_dec_soft_range(uint8_t *vt,
+                                                 const struct apx_hmx_flash_plan *p,
+                                                 unsigned klen, unsigned lane,
+                                                 unsigned u0, unsigned u1);
+APX_HMX_HIDDEN void apx_hmx_flash_dec_oacc(uint8_t *vt,
+                                           const struct apx_hmx_flash_plan *p);
+APX_HMX_HIDDEN void apx_hmx_flash_dec_out(const uint8_t *vt,
+                                          const struct apx_hmx_flash_plan *p,
+                                          float *out);
 #else
 /* Host build isolation: HMX/HVX code is cDSP-only; these stubs keep the
  * portable host tests linkable if the module is compiled there. */

@@ -5,6 +5,7 @@ use std::{collections::BTreeSet, io, path::Path};
 
 pub const VOCAB: u32 = 130560;
 pub const CAP: u32 = 512;
+pub const MAX_CAP: u32 = 131_072;
 /// Maximum prompt tokens evaluated per full-logits HTP `forward` RPC
 /// (matches `apxinf_htp::MAX_BATCH` and the native service's 64-token
 /// full-logits cap). Last-row `prefill` may use `apxinf_htp::WIDE_BATCH`
@@ -20,7 +21,7 @@ const KV: u32 = HEAD * KH;
 const ACT: u32 = 12;
 const BUFFER_SIZES: [u32; ACT as usize] = [D, D, D, KV, KV, D, D, F, F, D, D, VOCAB];
 
-pub(super) fn load(path: &Path) -> io::Result<(std::fs::File, Graph)> {
+pub(super) fn load(path: &Path, capacity: u32) -> io::Result<(std::fs::File, Graph)> {
     let checkpoint = Checkpoint::open(path)?;
     checkpoint.require_text("general.architecture", "llama")?;
     for (k, v) in [
@@ -206,7 +207,7 @@ pub(super) fn load(path: &Path) -> io::Result<(std::fs::File, Graph)> {
             output_suffix: suffix as usize,
             output: 11,
             vocab: VOCAB,
-            capacity: CAP,
+            capacity,
             caches: L,
             kv_width: KV,
             head_dim: HEAD,

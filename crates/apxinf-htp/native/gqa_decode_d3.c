@@ -17,8 +17,6 @@
 #include <hvx_hexagon_protos.h>
 #include "gqa_decode_d3.h"
 
-typedef uint32_t u32v __attribute__((vector_size(128)));
-
 #define D3_SECTION __attribute__((section(".apx_gqa_d3")))
 
 extern __attribute__((visibility("hidden")))
@@ -26,7 +24,6 @@ void apx_gqa_lane_decode(float *out, const float *q, const uint16_t *k, const ui
                          float *scratch, unsigned hq, unsigned hk, unsigned d,
                          unsigned visible, unsigned lane, unsigned lanes);
 
-static inline u32v d3_vu(HVX_Vector v) { u32v r; __builtin_memcpy(&r,&v,128); return r; }
 static inline HVX_Vector d3_loadu128(const void *p) {
     HVX_Vector v;
     __builtin_memcpy(&v,p,128);
@@ -37,18 +34,6 @@ static inline HVX_Vector d3_hv_sf_to_qf(HVX_Vector sf,HVX_Vector z) {
 }
 static inline HVX_Vector d3_hv_qf_add(HVX_Vector a,HVX_Vector b) {
     return Q6_Vqf32_vadd_Vqf32Vqf32(a,b);
-}
-static inline HVX_Vector d3_hv_sf_add(HVX_Vector a,HVX_Vector b) {
-    return Q6_Vsf_vadd_VsfVsf(a,b);
-}
-static inline HVX_Vector d3_hv_sf_sub(HVX_Vector a,HVX_Vector b) {
-    return Q6_Vsf_vsub_VsfVsf(a,b);
-}
-static inline HVX_Vector d3_hv_sf_mul(HVX_Vector a,HVX_Vector b) {
-    return Q6_Vsf_vmpy_VsfVsf(a,b);
-}
-static inline HVX_Vector d3_hv_from_u32v(u32v v) {
-    HVX_Vector r; __builtin_memcpy(&r,&v,128); return r;
 }
 static inline HVX_Vector d3_loadv_aligned(const float *p) {
     HVX_Vector v; __builtin_memcpy(&v,__builtin_assume_aligned(p,128),128); return v;
@@ -61,33 +46,45 @@ static inline HVX_Vector d3_hv_qf_horiz_sum(HVX_Vector d) {
     d=d3_hv_qf_add(d,Q6_V_vror_VR(d,4));
     return d;
 }
-static inline HVX_Vector d3_hv_exp_poly_sf(HVX_Vector r) {
-    HVX_Vector p=Q6_V_vsplat_R((int)0x3ab60b61u);
-    p=d3_hv_sf_add(d3_hv_sf_mul(p,r),Q6_V_vsplat_R((int)0x3c088889u));
-    p=d3_hv_sf_add(d3_hv_sf_mul(p,r),Q6_V_vsplat_R((int)0x3d2aaaabu));
-    p=d3_hv_sf_add(d3_hv_sf_mul(p,r),Q6_V_vsplat_R((int)0x3e2aaaabu));
-    p=d3_hv_sf_add(d3_hv_sf_mul(p,r),Q6_V_vsplat_R((int)0x3f000000u));
-    p=d3_hv_sf_add(d3_hv_sf_mul(p,r),Q6_V_vsplat_R((int)0x3f800000u));
-    p=d3_hv_sf_add(d3_hv_sf_mul(p,r),Q6_V_vsplat_R((int)0x3f800000u));
-    return p;
+static inline float d3_rcp_f(float s) {
+    uint32_t bits;
+    __builtin_memcpy(&bits, &s, 4);
+    bits = 0x7ef311c3u - bits;
+    float y;
+    __builtin_memcpy(&y, &bits, 4);
+    y = y * (2.0f - s * y);
+    y = y * (2.0f - s * y);
+    y = y * (2.0f - s * y);
+    return y;
+}
+static inline HVX_Vector d3_exp_w4_sf(
+    HVX_Vector s, HVX_Vector max_sf, HVX_Vector scale_qf, HVX_Vector log2e_sf,
+    HVX_Vector magic_sf, HVX_Vector ln2_sf, HVX_Vector neg80_sf,
+    HVX_Vector c4_sf, HVX_Vector c3_sf, HVX_Vector c2_sf, HVX_Vector one_sf,
+    HVX_Vector zero) {
+    const HVX_Vector d = Q6_Vsf_vfmax_VsfVsf(
+        Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(
+            Q6_Vqf32_vsub_VsfVsf(s, max_sf), scale_qf)),
+        neg80_sf);
+    const HVX_Vector y_qf = Q6_Vqf32_vmpy_VsfVsf(d, log2e_sf);
+    const HVX_Vector z = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(y_qf, magic_sf));
+    const HVX_Vector nf = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(z, magic_sf));
+    const HVX_Vector r = Q6_Vqf32_vsub_Vqf32Vqf32(
+        Q6_Vqf32_vadd_VsfVsf(d, zero), Q6_Vqf32_vmpy_VsfVsf(nf, ln2_sf));
+    const HVX_Vector r_sf = Q6_Vsf_equals_Vqf32(r);
+    HVX_Vector p = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(r_sf, c4_sf), c3_sf);
+    p = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(p, r), c2_sf);
+    p = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(p, r), one_sf);
+    p = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(p, r), one_sf);
+    return Q6_Vw_vadd_VwVw(Q6_Vsf_equals_Vqf32(p), Q6_Vw_vasl_VwR(z, 23));
 }
 static inline void d3_gqa_deint_pair(HVX_Vector a,HVX_Vector b,HVX_Vector *e,HVX_Vector *o) {
-    HVX_VectorPair p=Q6_W_vdeal_VVR(b,a,64);
-    HVX_Vector lo=Q6_V_lo_W(p), hi=Q6_V_hi_W(p);
-    p=Q6_W_vdeal_VVR(hi,lo,32); lo=Q6_V_lo_W(p); hi=Q6_V_hi_W(p);
-    p=Q6_W_vdeal_VVR(hi,lo,16); lo=Q6_V_lo_W(p); hi=Q6_V_hi_W(p);
-    p=Q6_W_vdeal_VVR(hi,lo,8); lo=Q6_V_lo_W(p); hi=Q6_V_hi_W(p);
-    p=Q6_W_vdeal_VVR(hi,lo,4); lo=Q6_V_lo_W(p); hi=Q6_V_hi_W(p);
-    *e=lo; *o=hi;
+    const HVX_VectorPair p=Q6_W_vdeal_VVR(b,a,-4);
+    *e=Q6_V_lo_W(p); *o=Q6_V_hi_W(p);
 }
 static inline void d3_gqa_reint_pair(HVX_Vector e,HVX_Vector o,HVX_Vector *a,HVX_Vector *b) {
-    HVX_VectorPair p=Q6_W_vdeal_VVR(o,e,4);
-    HVX_Vector lo=Q6_V_lo_W(p), hi=Q6_V_hi_W(p);
-    p=Q6_W_vdeal_VVR(hi,lo,8); lo=Q6_V_lo_W(p); hi=Q6_V_hi_W(p);
-    p=Q6_W_vdeal_VVR(hi,lo,16); lo=Q6_V_lo_W(p); hi=Q6_V_hi_W(p);
-    p=Q6_W_vdeal_VVR(hi,lo,32); lo=Q6_V_lo_W(p); hi=Q6_V_hi_W(p);
-    p=Q6_W_vdeal_VVR(hi,lo,64); lo=Q6_V_lo_W(p); hi=Q6_V_hi_W(p);
-    *a=lo; *b=hi;
+    const HVX_VectorPair p=Q6_W_vshuff_VVR(o,e,-4);
+    *a=Q6_V_lo_W(p); *b=Q6_V_hi_W(p);
 }
 static inline HVX_Vector d3_gqa_qf_add(HVX_Vector a,HVX_Vector b) {
     return Q6_Vqf32_vadd_Vqf32Vqf32(a,b);
@@ -155,34 +152,29 @@ static __attribute__((noinline)) D3_SECTION float d3_gqa_softmax_q(float *sc,uns
     const float mx=d3_gqa_vec_hmax(sc,stride);
     int32_t mxbits; __builtin_memcpy(&mxbits,&mx,4);
     const HVX_Vector max_sf=Q6_V_vsplat_R((int)mxbits);
-    const float scale=1.0f/sqrtf(128.0f);
+    const float scale=0.08838834764831845f;
     int32_t scbits; __builtin_memcpy(&scbits,&scale,4);
-    const HVX_Vector scale_sf=Q6_V_vsplat_R((int)scbits);
+    const HVX_Vector scale_qf=Q6_Vqf32_vadd_VsfVsf(Q6_V_vsplat_R((int)scbits),zero);
     const HVX_Vector log2e_sf=Q6_V_vsplat_R((int)0x3fb8aa3bu);
     const HVX_Vector magic_sf=Q6_V_vsplat_R((int)0x4b400000u);
-    const HVX_Vector hi_sf=Q6_V_vsplat_R((int)0x3f317200u);
-    const HVX_Vector lo_sf=Q6_V_vsplat_R((int)0x35bfbe8eu);
-    const HVX_Vector neg80_sf=Q6_V_vsplat_R((int)0xC2A00000u);
-    const HVX_Vector bias127=Q6_V_vsplat_R(127);
+    const HVX_Vector ln2_sf=Q6_V_vsplat_R((int)0x3f317218u);
+    const HVX_Vector neg80_sf=Q6_V_vsplat_R((int)0xc2a00000u);
+    const HVX_Vector c4_sf=Q6_V_vsplat_R((int)0x3d2aaaabu);
+    const HVX_Vector c3_sf=Q6_V_vsplat_R((int)0x3e2aaaabu);
+    const HVX_Vector c2_sf=Q6_V_vsplat_R((int)0x3f000000u);
+    const HVX_Vector one_sf=Q6_V_vsplat_R((int)0x3f800000u);
     HVX_Vector sum_q=Q6_Vqf32_vadd_VsfVsf(zero,zero);
     for (unsigned off=0;off<stride;off+=32) {
         const HVX_Vector s=d3_loadv_aligned(sc+off);
-        const HVX_Vector d=Q6_Vsf_vfmax_VsfVsf(
-            d3_hv_sf_mul(d3_hv_sf_sub(s,max_sf),scale_sf),neg80_sf);
-        const HVX_Vector y=d3_hv_sf_mul(d,log2e_sf);
-        const HVX_Vector z=d3_hv_sf_add(y,magic_sf);
-        const HVX_Vector nf=d3_hv_sf_sub(z,magic_sf);
-        HVX_Vector r=d3_hv_sf_sub(d,d3_hv_sf_mul(nf,hi_sf));
-        r=d3_hv_sf_sub(r,d3_hv_sf_mul(nf,lo_sf));
-        const HVX_Vector p=d3_hv_exp_poly_sf(r);
-        const u32v sb=(d3_vu(z)+d3_vu(bias127))<<23;
-        const HVX_Vector w_sf=d3_hv_sf_mul(p,d3_hv_from_u32v(sb));
+        const HVX_Vector w_sf=d3_exp_w4_sf(
+            s,max_sf,scale_qf,log2e_sf,magic_sf,ln2_sf,
+            neg80_sf,c4_sf,c3_sf,c2_sf,one_sf,zero);
         const HVX_Vector w_q=d3_hv_sf_to_qf(w_sf,zero);
         sum_q=d3_hv_qf_add(sum_q,w_q);
         __builtin_memcpy(__builtin_assume_aligned(sc+off,128),&w_q,128);
     }
     const HVX_Vector sum_sf=Q6_Vsf_equals_Vqf32(d3_hv_qf_horiz_sum(sum_q));
-    return 1.0f/d3_gqa_sf_lane0(sum_sf);
+    return d3_rcp_f(d3_gqa_sf_lane0(sum_sf));
 }
 // Split pass helpers keep each loop's live HVX set below 32 registers so the
 // qf32 accumulators stay in registers without conversions or spills.
@@ -361,13 +353,13 @@ static void d3_apx_gqa_tile3(float *out,const float *q,const uint16_t *kp,const 
 enum { D3_SPLIT_MAX_LEN = 704, D3_SPLITS = 3 };
 static _Alignas(128) float d3_split_sc[6][8][D3_SPLIT_MAX_LEN];
 static _Alignas(128) float d3_split_out[6][8][128];
+static _Alignas(128) float d3_chunk_out[6][8][128];
 static _Alignas(128) float d3_split_max[6][32];
 static _Alignas(128) float d3_split_sum[6][32];
 
 static inline int d3_gqa_split_eligible(unsigned hq, unsigned hk, unsigned d,
                                         unsigned visible, unsigned lanes) {
-    return d == 128u && hq == 16u && hk == 2u && lanes == 6u &&
-           visible >= 24u && visible <= 2048u;
+    return d == 128u && hq == 16u && hk == 2u && lanes == 6u && visible >= 24u;
 }
 
 static inline float d3_scalar_expf(float x) {
@@ -406,28 +398,23 @@ static __attribute__((noinline)) D3_SECTION float d3_gqa_softmax_split_q(
     *out_max = mx;
     int32_t mxbits; __builtin_memcpy(&mxbits, &mx, 4);
     const HVX_Vector max_sf = Q6_V_vsplat_R((int)mxbits);
-    const float scale = 1.0f / sqrtf(128.0f);
+    const float scale = 0.08838834764831845f;
     int32_t scbits; __builtin_memcpy(&scbits, &scale, 4);
-    const HVX_Vector scale_sf = Q6_V_vsplat_R((int)scbits);
+    const HVX_Vector scale_qf = Q6_Vqf32_vadd_VsfVsf(Q6_V_vsplat_R((int)scbits), zero);
     const HVX_Vector log2e_sf = Q6_V_vsplat_R((int)0x3fb8aa3bu);
     const HVX_Vector magic_sf = Q6_V_vsplat_R((int)0x4b400000u);
-    const HVX_Vector hi_sf = Q6_V_vsplat_R((int)0x3f317200u);
-    const HVX_Vector lo_sf = Q6_V_vsplat_R((int)0x35bfbe8eu);
-    const HVX_Vector neg80_sf = Q6_V_vsplat_R((int)0xC2A00000u);
-    const HVX_Vector bias127 = Q6_V_vsplat_R(127);
+    const HVX_Vector ln2_sf = Q6_V_vsplat_R((int)0x3f317218u);
+    const HVX_Vector neg80_sf = Q6_V_vsplat_R((int)0xc2a00000u);
+    const HVX_Vector c4_sf = Q6_V_vsplat_R((int)0x3d2aaaabu);
+    const HVX_Vector c3_sf = Q6_V_vsplat_R((int)0x3e2aaaabu);
+    const HVX_Vector c2_sf = Q6_V_vsplat_R((int)0x3f000000u);
+    const HVX_Vector one_sf = Q6_V_vsplat_R((int)0x3f800000u);
     HVX_Vector sum_q = Q6_Vqf32_vadd_VsfVsf(zero, zero);
     for (unsigned off = 0; off < sp; off += 32u) {
         const HVX_Vector s = d3_loadv_aligned(sc + off);
-        const HVX_Vector d = Q6_Vsf_vfmax_VsfVsf(
-            d3_hv_sf_mul(d3_hv_sf_sub(s, max_sf), scale_sf), neg80_sf);
-        const HVX_Vector y = d3_hv_sf_mul(d, log2e_sf);
-        const HVX_Vector z = d3_hv_sf_add(y, magic_sf);
-        const HVX_Vector nf = d3_hv_sf_sub(z, magic_sf);
-        HVX_Vector r = d3_hv_sf_sub(d, d3_hv_sf_mul(nf, hi_sf));
-        r = d3_hv_sf_sub(r, d3_hv_sf_mul(nf, lo_sf));
-        const HVX_Vector p = d3_hv_exp_poly_sf(r);
-        const u32v sb = (d3_vu(z) + d3_vu(bias127)) << 23;
-        const HVX_Vector w_sf = d3_hv_sf_mul(p, d3_hv_from_u32v(sb));
+        const HVX_Vector w_sf = d3_exp_w4_sf(
+            s, max_sf, scale_qf, log2e_sf, magic_sf, ln2_sf,
+            neg80_sf, c4_sf, c3_sf, c2_sf, one_sf, zero);
         const HVX_Vector w_q = d3_hv_sf_to_qf(w_sf, zero);
         sum_q = d3_hv_qf_add(sum_q, w_q);
         __builtin_memcpy(__builtin_assume_aligned(sc + off, 128), &w_q, 128);
@@ -439,6 +426,14 @@ static __attribute__((noinline)) D3_SECTION float d3_gqa_softmax_split_q(
 static inline void d3_l2fetch(const void *p, uint32_t width, uint32_t stride, uint32_t height) {
     const uint64_t ctrl = Q6_P_combine_RR((int)stride, Q6_R_combine_RlRl((int)width, (int)height));
     Q6_l2fetch_AP((void *)(uintptr_t)p, ctrl);
+}
+
+static inline void d3_l2fetch_strips(const uint16_t *p, unsigned stride_elems, unsigned len) {
+    const uint32_t stride_bytes = stride_elems * 2u;
+    for (unsigned off = 0; off < len; off += 128u) {
+        const unsigned h = (len - off > 128u) ? 128u : (len - off);
+        d3_l2fetch(p + (size_t)off * stride_elems, 256u, stride_bytes, h);
+    }
 }
 
 static __attribute__((noinline)) D3_SECTION void d3_gqa_p1_4_hf(
@@ -579,7 +574,7 @@ void d3_gqa_split_merge(float *out, unsigned hq, unsigned hk, unsigned d,
             const float denom = a0 * d3_split_sum[l0 + 0u][h] +
                                 a1 * d3_split_sum[l0 + 1u][h] +
                                 a2 * d3_split_sum[l0 + 2u][h];
-            const float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+            const float inv = (denom > 0.0f) ? d3_rcp_f(denom) : 0.0f;
             const float w0 = a0 * inv, w1 = a1 * inv, w2 = a2 * inv;
             int32_t b0, b1, b2;
             __builtin_memcpy(&b0, &w0, 4);
@@ -618,17 +613,74 @@ void d3_gqa_lane_decode(float *out,const float *q,const uint16_t *k,const uint16
         const uint16_t *kp = k + kv * d;
         const uint16_t *vp = v + kv * d;
         const float *qb = q + (size_t)(kv * 8u) * d;
-        d3_l2fetch(kp + (size_t)p0 * stride, 256u, stride * 2u, len);
-        d3_gqa_p1_4_hf(qb, kp, stride, p0, len, lane, 0u);
-        d3_gqa_p1_4_hf(qb + 4u * 128u, kp, stride, p0, len, lane, 4u);
-        d3_l2fetch(vp + (size_t)p0 * stride, 256u, stride * 2u, len);
-        for (unsigned h = 0; h < 8u; ++h) {
-            d3_split_sum[lane][h] = d3_gqa_softmax_split_q(
-                d3_split_sc[lane][h], len, sp, &d3_split_max[lane][h]);
+        if (len <= D3_SPLIT_MAX_LEN) {
+            d3_l2fetch_strips(kp + (size_t)p0 * stride, stride, len);
+            d3_gqa_p1_4_hf(qb, kp, stride, p0, len, lane, 0u);
+            d3_gqa_p1_4_hf(qb + 4u * 128u, kp, stride, p0, len, lane, 4u);
+            d3_l2fetch_strips(vp + (size_t)p0 * stride, stride, len);
+            for (unsigned h = 0; h < 8u; ++h) {
+                d3_split_sum[lane][h] = d3_gqa_softmax_split_q(
+                    d3_split_sc[lane][h], len, sp, &d3_split_max[lane][h]);
+            }
+            d3_gqa_p2_3(d3_split_out[lane][0], vp, stride, p0, len, lane, 0u);
+            d3_gqa_p2_3(d3_split_out[lane][3], vp, stride, p0, len, lane, 3u);
+            d3_gqa_p2_2(d3_split_out[lane][6], vp, stride, p0, len, lane, 6u);
+            return;
         }
-        d3_gqa_p2_3(d3_split_out[lane][0], vp, stride, p0, len, lane, 0u);
-        d3_gqa_p2_3(d3_split_out[lane][3], vp, stride, p0, len, lane, 3u);
-        d3_gqa_p2_2(d3_split_out[lane][6], vp, stride, p0, len, lane, 6u);
+        const float scale = 0.08838834764831845f;
+        float m_acc[8], l_acc[8];
+        for (unsigned off = 0; off < len; off += 512u) {
+            const unsigned clen = (len - off > 512u) ? 512u : (len - off);
+            const unsigned csp = (clen + 31u) & ~31u;
+            const unsigned cp0 = p0 + off;
+            d3_l2fetch_strips(kp + (size_t)cp0 * stride, stride, clen);
+            d3_gqa_p1_4_hf(qb, kp, stride, cp0, clen, lane, 0u);
+            d3_gqa_p1_4_hf(qb + 4u * 128u, kp, stride, cp0, clen, lane, 4u);
+            d3_l2fetch_strips(vp + (size_t)cp0 * stride, stride, clen);
+            float c_max[8], c_sum[8];
+            for (unsigned h = 0; h < 8u; ++h) {
+                c_sum[h] = d3_gqa_softmax_split_q(
+                    d3_split_sc[lane][h], clen, csp, &c_max[h]);
+            }
+            if (off == 0u) {
+                d3_gqa_p2_3(d3_split_out[lane][0], vp, stride, cp0, clen, lane, 0u);
+                d3_gqa_p2_3(d3_split_out[lane][3], vp, stride, cp0, clen, lane, 3u);
+                d3_gqa_p2_2(d3_split_out[lane][6], vp, stride, cp0, clen, lane, 6u);
+                for (unsigned h = 0; h < 8u; ++h) {
+                    m_acc[h] = c_max[h];
+                    l_acc[h] = c_sum[h];
+                }
+            } else {
+                d3_gqa_p2_3(d3_chunk_out[lane][0], vp, stride, cp0, clen, lane, 0u);
+                d3_gqa_p2_3(d3_chunk_out[lane][3], vp, stride, cp0, clen, lane, 3u);
+                d3_gqa_p2_2(d3_chunk_out[lane][6], vp, stride, cp0, clen, lane, 6u);
+                for (unsigned h = 0; h < 8u; ++h) {
+                    const float mn = (m_acc[h] > c_max[h]) ? m_acc[h] : c_max[h];
+                    const float a = d3_scalar_expf((m_acc[h] - mn) * scale);
+                    const float b = d3_scalar_expf((c_max[h] - mn) * scale);
+                    m_acc[h] = mn;
+                    l_acc[h] = a * l_acc[h] + b * c_sum[h];
+                    int32_t abits, bbits;
+                    __builtin_memcpy(&abits, &a, 4);
+                    __builtin_memcpy(&bbits, &b, 4);
+                    const HVX_Vector va = Q6_V_vsplat_R((int)abits);
+                    const HVX_Vector vb = Q6_V_vsplat_R((int)bbits);
+                    float *acc_o = d3_split_out[lane][h];
+                    const float *cur_o = d3_chunk_out[lane][h];
+                    for (unsigned c = 0; c < 128u; c += 32u) {
+                        const HVX_Vector acc = d3_gqa_qf_add(
+                            Q6_Vqf32_vmpy_VsfVsf(d3_loadv_aligned(acc_o + c), va),
+                            Q6_Vqf32_vmpy_VsfVsf(d3_loadv_aligned(cur_o + c), vb));
+                        const HVX_Vector sf = Q6_Vsf_equals_Vqf32(acc);
+                        __builtin_memcpy(acc_o + c, &sf, 128);
+                    }
+                }
+            }
+        }
+        for (unsigned h = 0; h < 8u; ++h) {
+            d3_split_max[lane][h] = m_acc[h];
+            d3_split_sum[lane][h] = l_acc[h];
+        }
         return;
     }
     if (d==128u && visible && hk && hq%hk==0) {

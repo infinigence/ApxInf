@@ -49,6 +49,7 @@ struct apx_hmx_w8a8_plan {
 struct apx_hmx_w8a8_gu_plan {
     struct apx_hmx_w8a8_plan base;
     unsigned lanes;
+    unsigned streamed_groups;
     unsigned act_in_off, act_in_bytes;
     unsigned act_down_off, act_down_bytes;
     unsigned da_down_off, da_down_bytes;
@@ -83,12 +84,12 @@ int apx_hmx_w8a8_ref_linear(float *out, const float *x, const uint8_t *w_layout4
 APX_W8A8_HIDDEN void apx_hmx_w8a8_pack_act_range(
     const float *x, unsigned cols, unsigned tokens, unsigned x_stride,
     uint8_t *act_vtcm, float *da_vtcm, unsigned n_row_tiles_64,
-    unsigned unit0, unsigned unit1);
+    unsigned lane, unsigned nlanes);
 
 APX_W8A8_HIDDEN void apx_hmx_w8a8_rms_pack_range(
     const float *x, const float *w_rms, unsigned cols, float eps,
     unsigned tokens, unsigned x_stride, uint8_t *act_vtcm, float *da_vtcm,
-    unsigned n_row_tiles_64, unsigned unit0, unsigned unit1);
+    unsigned n_row_tiles_64, unsigned lane, unsigned nlanes);
 
 APX_W8A8_HIDDEN void apx_hmx_w8a8_rescale_range(
     const uint8_t *src_cbuf, uint8_t *dst_wbuf, float *dw_vtcm, uint8_t *bias_vtcm,
@@ -108,8 +109,16 @@ APX_W8A8_HIDDEN void apx_hmx_w8a8_run_chunk(
 
 APX_W8A8_HIDDEN void apx_hmx_w8a8_gu_swiglu_pack_range(
     float *out_fp32, unsigned out_stride, int write_fp32, uint8_t *vtcm,
-    const struct apx_hmx_w8a8_gu_plan *gu, unsigned lane,
-    unsigned unit0, unsigned unit1);
+    const struct apx_hmx_w8a8_gu_plan *gu, unsigned lane, unsigned nlanes,
+    unsigned g_only);
+
+APX_W8A8_HIDDEN void apx_hmx_w8a8_copy_vtcm_range(
+    uint8_t *dst, const uint8_t *src, unsigned u0, unsigned u1);
+
+APX_W8A8_HIDDEN void apx_hmx_w8a8_out_add_rms_pack_range(
+    float *out, unsigned out_stride, uint8_t *vtcm,
+    const struct apx_hmx_w8a8_plan *p, const float *w_rms, float eps,
+    unsigned act_dst_off, unsigned da_dst_off, unsigned lane, unsigned nlanes);
 
 #endif
 

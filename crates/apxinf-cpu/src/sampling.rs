@@ -41,7 +41,7 @@ impl CpuTokenSampler {
         spec.validate()?;
         Ok(Self {
             spec,
-            counts: vec![0; spec.vocab_size],
+            counts: Vec::new(),
             sequence_len: 0,
             params: None,
             rng: RngKey::default(),
@@ -65,6 +65,12 @@ impl CpuTokenSampler {
         let data = logits.tensor().to_f32_vec()?;
         let start = logits.row_offset();
         let penalties = self.params.as_ref().expect("sampler initialized").penalties;
+        if penalties == TokenPenalties::default() {
+            return Ok(data[start..start + self.spec.vocab_size]
+                .iter()
+                .map(|&value| adjusted_logit(value, 0, penalties))
+                .collect());
+        }
         Ok(data[start..start + self.spec.vocab_size]
             .iter()
             .zip(&self.counts)
@@ -176,17 +182,29 @@ impl TokenSampler for CpuTokenSampler {
                 self.spec.max_sequence_len
             )));
         }
-        self.counts.fill(0);
-        for &token_id in init.prompt_token_ids {
-            let count = self.counts.get_mut(token_id as usize).ok_or_else(|| {
-                Error::Other(format!(
-                    "prompt token {token_id} is outside vocabulary {}",
-                    self.spec.vocab_size
-                ))
-            })?;
-            *count = count
-                .checked_add(1)
-                .ok_or_else(|| Error::Other("token occurrence count overflow".into()))?;
+        if init.params.penalties == TokenPenalties::default() {
+            for &token_id in init.prompt_token_ids {
+                if token_id as usize >= self.spec.vocab_size {
+                    return Err(Error::Other(format!(
+                        "prompt token {token_id} is outside vocabulary {}",
+                        self.spec.vocab_size
+                    )));
+                }
+            }
+        } else {
+            self.counts.resize(self.spec.vocab_size, 0);
+            self.counts.fill(0);
+            for &token_id in init.prompt_token_ids {
+                let count = self.counts.get_mut(token_id as usize).ok_or_else(|| {
+                    Error::Other(format!(
+                        "prompt token {token_id} is outside vocabulary {}",
+                        self.spec.vocab_size
+                    ))
+                })?;
+                *count = count
+                    .checked_add(1)
+                    .ok_or_else(|| Error::Other("token occurrence count overflow".into()))?;
+            }
         }
         self.sequence_len = init.prompt_token_ids.len();
         self.params = Some(init.params.clone());
@@ -268,9 +286,11 @@ impl TokenSampler for CpuTokenSampler {
                 top_p,
             } => self.random(slice, temperature, top_k, top_p, params.return_logprob)?,
         };
-        self.counts[sample.token_id as usize] = self.counts[sample.token_id as usize]
-            .checked_add(1)
-            .ok_or_else(|| Error::Other("token occurrence count overflow".into()))?;
+        if !default_penalties {
+            self.counts[sample.token_id as usize] = self.counts[sample.token_id as usize]
+                .checked_add(1)
+                .ok_or_else(|| Error::Other("token occurrence count overflow".into()))?;
+        }
         self.sequence_len += 1;
         self.rng = next_rng;
         Ok(sample)

@@ -10,6 +10,12 @@ pub(crate) const ABI: u32 = 2;
 pub(crate) const NO_LOGITS: u32 = 3;
 pub(crate) const ARGMAX_LOGITS: u32 = 4;
 pub(crate) const PROF_READ: u32 = 5;
+pub(crate) const KV_BIND: u32 = 6;
+pub(crate) const SET_POS: u32 = 7;
+pub(crate) const SHARD_DETACH: u32 = 8;
+pub(crate) const MAX_SHARD: usize = 256;
+pub(crate) const KV_SHARD_BASE: usize = 64;
+pub(crate) const MAX_CTX: u32 = 131_072;
 pub(crate) const MAX_HVX_WORKERS: u32 = 6;
 pub(crate) const WORKER_SHIFT: u32 = 8;
 pub(crate) const HMX_DISABLE_SHIFT: u32 = 16;
@@ -17,6 +23,7 @@ pub(crate) const GQA_DISABLE_SHIFT: u32 = 17;
 pub(crate) const FUSE_UP_ENABLE_SHIFT: u32 = 19;
 pub(crate) const FUSE_GATE_UP_ENABLE_SHIFT: u32 = 20;
 pub(crate) const W8A8_DISABLE_SHIFT: u32 = 21;
+pub(crate) const WINDOW_SHIFT: u32 = 22;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -576,7 +583,7 @@ impl Graph {
             || self.output_suffix >= no
             || self.slots.get(self.output as usize) != Some(&self.vocab)
             || !(1..=262144).contains(&self.vocab)
-            || !(1..=2048).contains(&self.capacity)
+            || !(1..=MAX_CTX).contains(&self.capacity)
             || !(1..=64).contains(&self.caches)
             || !(1..=1024).contains(&self.kv_width)
             || !(2..=256).contains(&self.head_dim)

@@ -5,7 +5,8 @@
 #ifdef __hexagon__
 #include "hvx_pool.h"
 #include <HAP_perf.h>
-uint64_t apx_prof[18];
+#include <qurt_memory.h>
+uint64_t apx_prof[24];
 #endif
 
 static uint32_t word(const uint8_t *q,unsigned i){ uint32_t x;memcpy(&x,q+4*i,4);return x; }
@@ -89,6 +90,11 @@ static void plan_fused_glu(struct apx_plan *p) {
         }
     }
 }
+static inline unsigned bstride_n(unsigned n){
+    unsigned st=(n+31u)&~31u;
+    if(st>=1024u&&(st&511u)==0u)st+=32u;
+    return st;
+}
 static void batch_prepare(struct apx_plan *p,unsigned need);
 void apx_plan_free(struct apx_plan *p){
     free(p->workspace);free(p->kc_alloc);free(p->vc_alloc);free(p->batch_alloc);memset(p,0,sizeof *p);
@@ -99,7 +105,7 @@ int apx_plan_create(struct apx_plan *p,const uint8_t *b,size_t len){
     p->output=word(b,6);p->vocab=word(b,7);p->capacity=word(b,8);p->caches=word(b,9);
     p->kv=word(b,10);p->head=word(b,11);p->eps=real(word(b,12));float theta=real(word(b,13));
     if(!p->na||p->na>APX_MAX_ACT||!p->nw||p->nw>APX_MAX_WEIGHT||!p->no||p->no>APX_MAX_OP||p->suffix>=p->no||
-       !p->vocab||p->vocab>262144||!p->capacity||p->capacity>2048||!p->caches||p->caches>64||
+       !p->vocab||p->vocab>262144||!p->capacity||p->capacity>APX_MAX_CTX||!p->caches||p->caches>64||
        !p->head||p->head>256||p->head%2||!p->kv||p->kv>1024||
        !isfinite(p->eps)||p->eps<=0||!isfinite(theta)||theta<1||len!=4u*(14u+p->na+4u*p->nw+8u*p->no))return 2;
     b+=56;size_t activations=0;
@@ -152,16 +158,31 @@ int apx_plan_create(struct apx_plan *p,const uint8_t *b,size_t len){
     if(!initialized[p->output])return 9;
     plan_fused_glu(p);
     size_t ncache=(size_t)p->capacity*p->kv*p->caches;
-    if(ncache>16u*1024u*1024u)return 7;
-    const unsigned table=p->capacity*(p->head/2);
+#ifdef __hexagon__
+    p->kv_external = (p->capacity > 512u) ? 1u : 0u;
+    const unsigned score_floats = 0u;
+#else
+    p->kv_external = 0u;
+    const unsigned score_floats = 2u*((p->capacity+31u)&~31u);
+#endif
+    if(!p->kv_external && ncache>16u*1024u*1024u)return 7;
+    const unsigned rope_win = p->capacity < APX_MAX_WIDE_BATCH ? p->capacity : APX_MAX_WIDE_BATCH;
+    const unsigned table=rope_win*(p->head/2);
     const unsigned table_stride=(table+31u)&~31u;
-    const unsigned score_floats=2u*((p->capacity+31u)&~31u);
     p->workspace=calloc(activations+score_floats+2u*table_stride+32u,sizeof(float));
-    p->kc_alloc=calloc(ncache+64u,sizeof(uint16_t));
-    p->vc_alloc=calloc(ncache+64u,sizeof(uint16_t));
-    if(!p->workspace||!p->kc_alloc||!p->vc_alloc){apx_plan_free(p);return 8;}
-    p->kc=(uint16_t *)(((uintptr_t)p->kc_alloc+127u)&~(uintptr_t)127u);
-    p->vc=(uint16_t *)(((uintptr_t)p->vc_alloc+127u)&~(uintptr_t)127u);
+    if(!p->workspace){apx_plan_free(p);return 8;}
+    if(!p->kv_external){
+        p->kc_alloc=calloc(ncache+64u,sizeof(uint16_t));
+        p->vc_alloc=calloc(ncache+64u,sizeof(uint16_t));
+        if(!p->kc_alloc||!p->vc_alloc){apx_plan_free(p);return 8;}
+        p->kc=(uint16_t *)(((uintptr_t)p->kc_alloc+127u)&~(uintptr_t)127u);
+        p->vc=(uint16_t *)(((uintptr_t)p->vc_alloc+127u)&~(uintptr_t)127u);
+        for(unsigned l=0;l<p->caches;l++){
+            const size_t loff=(size_t)l*p->capacity*p->kv;
+            p->k_layer[l]=p->kc+loff;
+            p->v_layer[l]=p->vc+loff;
+        }
+    }
     // Multi-token prefill keeps one copy of each prefix activation slot per
     // token so projections can decode each packed weight block once. The
     // single-token decode path keeps using the original slots and kernels.
@@ -181,19 +202,21 @@ int apx_plan_create(struct apx_plan *p,const uint8_t *b,size_t len){
     uint32_t off=0;
     for(unsigned i=0;i<p->na;i++){
         if(!used[i]){p->batch_off[i]=0xffffffffu;continue;}
-        p->batch_off[i]=off;off+=(p->a[i].n+31u)&~31u;
+        p->batch_off[i]=off;off+=bstride_n(p->a[i].n);
     }
     p->batch_stride=off;
     float *x=(float *)(((uintptr_t)p->workspace+127u)&~(uintptr_t)127u);
     for(unsigned i=0;i<p->na;i++){p->a[i].data=x;x+=(p->a[i].n+31u)&~31u;}
     p->scores=x;p->cs=x+score_floats;p->sn=p->cs+table_stride;
     for(unsigned i=0;i<p->head/2;i++){
-        const float f=powf(theta,-(float)(2*i)/(float)p->head);
-        for(unsigned j=0;j<p->capacity;j++){
-            size_t off=j*(p->head/2)+i;
-            p->cs[off]=cosf(j*f);p->sn[off]=sinf(j*f);
-        }
+        const double inv=pow((double)theta,-2.0*(double)i/(double)p->head);
+        p->rope_inv_freq[i]=inv;
+        p->rope_inv_freq_f[i]=powf(theta,-(float)(2u*i)/(float)p->head);
+        p->rope_step_c[i]=(float)cos(inv);
+        p->rope_step_s[i]=(float)sin(inv);
     }
+    p->rope_pos0=0xffffffffu;
+    p->rope_len=0u;
 #ifdef __hexagon__
     if(p->suffix&&p->batch_stride&&p->capacity>=2u){
         const unsigned pre=p->capacity<APX_MAX_WIDE_BATCH
@@ -208,6 +231,86 @@ int apx_plan_create(struct apx_plan *p,const uint8_t *b,size_t len){
     }
 #endif
     return 0;
+}
+
+static void fill_rope_window(struct apx_plan *p, unsigned pos0, unsigned nt) {
+    if (p->rope_pos0 == pos0 && p->rope_len >= nt) return;
+    const unsigned half = p->head / 2u;
+    if (pos0 >= 512u && nt > 1u) {
+        for (unsigned t0 = 0; t0 < nt; t0 += 64u) {
+            const unsigned t1 = (t0 + 64u < nt) ? (t0 + 64u) : nt;
+            const double base_pos = (double)(pos0 + t0);
+            for (unsigned i = 0; i < half; ++i) {
+                const double ang0 = base_pos * p->rope_inv_freq[i];
+                float c = (float)cos(ang0);
+                float s = (float)sin(ang0);
+                const float dc = p->rope_step_c[i];
+                const float ds = p->rope_step_s[i];
+                p->cs[(size_t)t0 * half + i] = c;
+                p->sn[(size_t)t0 * half + i] = s;
+                for (unsigned t = t0 + 1u; t < t1; ++t) {
+                    const float nc = c * dc - s * ds;
+                    const float ns = s * dc + c * ds;
+                    c = nc;
+                    s = ns;
+                    p->cs[(size_t)t * half + i] = c;
+                    p->sn[(size_t)t * half + i] = s;
+                }
+            }
+        }
+        p->rope_pos0 = pos0;
+        p->rope_len = nt;
+        return;
+    }
+    for (unsigned t = 0; t < nt; ++t) {
+        const unsigned abs_pos = pos0 + t;
+        float *cp = p->cs + (size_t)t * half;
+        float *sp = p->sn + (size_t)t * half;
+        if (abs_pos < 512u) {
+            const float posf = (float)abs_pos;
+            for (unsigned i = 0; i < half; ++i) {
+                const float ang = posf * p->rope_inv_freq_f[i];
+                cp[i] = cosf(ang);
+                sp[i] = sinf(ang);
+            }
+        } else {
+            const double pos = (double)abs_pos;
+            for (unsigned i = 0; i < half; ++i) {
+                const double ang = pos * p->rope_inv_freq[i];
+                cp[i] = (float)cos(ang);
+                sp[i] = (float)sin(ang);
+            }
+        }
+    }
+    p->rope_pos0 = pos0;
+    p->rope_len = nt;
+}
+
+static inline void flush_kv_window(struct apx_plan *p, unsigned layer_begin,
+                                   unsigned layer_end, unsigned pos0, unsigned n) {
+#ifdef __hexagon__
+    const size_t row_bytes = (size_t)p->kv * sizeof(uint16_t);
+    const size_t off = (size_t)pos0 * row_bytes;
+    const size_t len = (size_t)n * row_bytes;
+    for (unsigned l = layer_begin; l < layer_end; ++l) {
+        uint16_t *kp = p->k_layer[l];
+        uint16_t *vp = p->v_layer[l];
+        if (kp) {
+            const uintptr_t a0 = ((uintptr_t)kp + off) & ~(uintptr_t)63u;
+            const uintptr_t a1 = (((uintptr_t)kp + off + len) + 63u) & ~(uintptr_t)63u;
+            qurt_mem_cache_clean((qurt_addr_t)a0, (qurt_size_t)(a1 - a0),
+                                 QURT_MEM_CACHE_FLUSH, QURT_MEM_DCACHE);
+        }
+        if (vp) {
+            const uintptr_t a0 = ((uintptr_t)vp + off) & ~(uintptr_t)63u;
+            const uintptr_t a1 = (((uintptr_t)vp + off + len) + 63u) & ~(uintptr_t)63u;
+            qurt_mem_cache_clean((qurt_addr_t)a0, (qurt_size_t)(a1 - a0),
+                                 QURT_MEM_CACHE_FLUSH, QURT_MEM_DCACHE);
+        }
+    }
+#else
+    (void)p; (void)layer_begin; (void)layer_end; (void)pos0; (void)n;
+#endif
 }
 
 static inline __attribute__((always_inline)) void eval(struct apx_plan *p,const struct apx_inst *i,unsigned id,unsigned pos){
@@ -258,17 +361,16 @@ static inline __attribute__((always_inline)) void eval(struct apx_plan *p,const 
         break;
     case APX_ROPE_CACHE:{
         float *k=p->a[i->b].data,*v=p->a[i->c].data;
-        const unsigned r=pos*(p->head/2);
-        const unsigned j=(i->d*p->capacity+pos)*p->kv;
-        apx_rope_kv(a,k,v,p->cs+r,p->sn+r,i->e,i->f,i->g,p->kc+j,p->vc+j);
+        const size_t j=(size_t)pos*p->kv;
+        apx_rope_kv(a,k,v,p->cs,p->sn,i->e,i->f,i->g,p->k_layer[i->d]+j,p->v_layer[i->d]+j);
+        if(p->kv_external)flush_kv_window(p,i->d,i->d+1u,pos,1u);
         break;
     }
     case APX_GQA:{
-        const unsigned j=i->c*p->capacity*p->kv;
 #ifdef __hexagon__
-        apx_hvx_gqa_decode(a,p->a[i->b].data,p->kc+j,p->vc+j,i->d,i->e,i->f,pos+1);
+        apx_hvx_gqa_decode(a,p->a[i->b].data,p->k_layer[i->c],p->v_layer[i->c],i->d,i->e,i->f,pos+1);
 #else
-        apx_gqa(a,p->a[i->b].data,p->kc+j,p->vc+j,p->scores,i->d,i->e,i->f,pos+1);
+        apx_gqa(a,p->a[i->b].data,p->k_layer[i->c],p->v_layer[i->c],p->scores,i->d,i->e,i->f,pos+1);
 #endif
         break;
     }
@@ -277,7 +379,7 @@ static inline __attribute__((always_inline)) void eval(struct apx_plan *p,const 
     }
 }
 static inline unsigned bstride(const struct apx_plan *p,unsigned s){
-    return (p->a[s].n+31u)&~31u;
+    return bstride_n(p->a[s].n);
 }
 static float *bslot(const struct apx_plan *p,unsigned s,unsigned t){
     return p->batch+(size_t)p->batch_tokens*p->batch_off[s]+(size_t)t*bstride(p,s);
@@ -361,35 +463,35 @@ static void eval_batch(struct apx_plan *p,const struct apx_inst *i,const uint32_
     case APX_ROPE_CACHE:
 #ifdef __hexagon__
         if(nt>1){
-            const unsigned layeroff=i->d*p->capacity*p->kv;
             apx_hvx_rope_batch(bslot(p,i->a,0),bslot(p,i->b,0),bslot(p,i->c,0),
                                p->cs,p->sn,nt,pos0,i->e,i->f,i->g,p->head/2,
-                               p->kc+layeroff,p->vc+layeroff,p->kv,
-                               bstride(p,i->a),bstride(p,i->b),bstride(p,i->c));
+                               p->k_layer[i->d],p->v_layer[i->d],p->kv,
+                               bstride(p,i->a),bstride(p,i->b),bstride(p,i->c),1);
+            if(p->kv_external)flush_kv_window(p,i->d,i->d+1u,pos0,nt);
             break;
         }
 #endif
         for(unsigned j=0;j<nt;j++){
             const unsigned pos=pos0+j;
             float *q=bslot(p,i->a,j),*k=bslot(p,i->b,j),*v=bslot(p,i->c,j);
-            const unsigned r=pos*(p->head/2);
-            const unsigned off=(i->d*p->capacity+pos)*p->kv;
-            apx_rope_kv(q,k,v,p->cs+r,p->sn+r,i->e,i->f,i->g,p->kc+off,p->vc+off);
+            const unsigned r=j*(p->head/2);
+            const size_t off=(size_t)pos*p->kv;
+            apx_rope_kv(q,k,v,p->cs+r,p->sn+r,i->e,i->f,i->g,p->k_layer[i->d]+off,p->v_layer[i->d]+off);
         }
+        if(p->kv_external)flush_kv_window(p,i->d,i->d+1u,pos0,nt);
         break;
     case APX_GQA:{
-        const unsigned off=i->c*p->capacity*p->kv;
 #ifdef __hexagon__
         if(nt==1)
-            apx_hvx_gqa_decode(bslot(p,i->a,0),bslot(p,i->b,0),p->kc+off,p->vc+off,
+            apx_hvx_gqa_decode(bslot(p,i->a,0),bslot(p,i->b,0),p->k_layer[i->c],p->v_layer[i->c],
                                i->d,i->e,i->f,pos0+1);
         else{
-            apx_hvx_gqa_batch(bslot(p,i->a,0),bslot(p,i->b,0),p->kc+off,p->vc+off,
+            apx_hvx_gqa_batch(bslot(p,i->a,0),bslot(p,i->b,0),p->k_layer[i->c],p->v_layer[i->c],
                               i->d,i->e,i->f,pos0,nt,bstride(p,i->b),bstride(p,i->a));
         }
 #else
         for(unsigned j=0;j<nt;j++)
-            apx_gqa(bslot(p,i->a,j),bslot(p,i->b,j),p->kc+off,p->vc+off,p->scores,
+            apx_gqa(bslot(p,i->a,j),bslot(p,i->b,j),p->k_layer[i->c],p->v_layer[i->c],p->scores,
                     i->d,i->e,i->f,pos0+j+1);
 #endif
         break;
@@ -518,20 +620,77 @@ static unsigned cache_prefix_end(const struct apx_plan *p){
     return p->suffix;
 }
 
-static __attribute__((noinline)) int graph_eval_batch(struct apx_plan *p,const uint32_t *ids,
-                                                      unsigned n,unsigned all,void *out){
+static int argmax_output(const struct apx_plan *p, uint8_t *dst) {
+    uint32_t best = 0;
 #ifdef __hexagon__
-    memset(apx_prof,0,sizeof apx_prof);
+    if (apx_hvx_argmax_f32(p->a[p->output].data, p->vocab, &best)) return 5;
+#else
+    const float *v = p->a[p->output].data;
+    float best_val = v[0];
+    for (unsigned k = 0; k < p->vocab; k++) {
+        uint32_t bits;
+        memcpy(&bits, &v[k], 4);
+        if ((bits & 0x7f800000u) == 0x7f800000u) return 5;
+        if (v[k] > best_val) { best_val = v[k]; best = k; }
+    }
 #endif
-    const unsigned prefix=all==APX_NO_LOGITS?cache_prefix_end(p):p->suffix;
+    memcpy(dst, &best, 4);
+    return 0;
+}
+
+static __attribute__((noinline)) int graph_eval_batch(struct apx_plan *p,const uint32_t *ids,
+                                                      unsigned n,unsigned all,void *out,
+                                                      unsigned op_begin,unsigned op_end,
+                                                      unsigned layer_begin,unsigned layer_end,
+                                                      unsigned is_last,unsigned window_mode){
+#ifdef __hexagon__
+    if(op_begin==0u)memset(apx_prof,0,sizeof apx_prof);
+#endif
+    if(window_mode&&n>p->batch_tokens)return 1;
+    const unsigned full_prefix=all==APX_NO_LOGITS?cache_prefix_end(p):p->suffix;
+    unsigned prefix=is_last?full_prefix:op_end;
+    if(is_last&&prefix<op_begin)prefix=op_begin;
     const unsigned start=p->pos;
     uint8_t *dst=out;
     for(unsigned off=0;off<n;){
         unsigned b=n-off;
         if(b>p->batch_tokens)b=p->batch_tokens;
         if(!p->allow_w8a8&&b>128u)b=128u;
-        for(unsigned i=0;i<prefix;i++){
+        fill_rope_window(p,start+off,b);
+        for(unsigned i=op_begin;i<prefix;i++){
 #ifdef __hexagon__
+            if (p->allow_w8a8 && b > 1u && p->op[i].code == APX_ROPE_CACHE) {
+                const struct apx_inst *rc = &p->op[i];
+                const int write_k = !slot_dead_after(p, i, rc->b);
+                if (!write_k) {
+                    const uint64_t _rt0 = HAP_perf_get_time_us();
+                    apx_hvx_rope_batch(bslot(p, rc->a, 0), bslot(p, rc->b, 0), bslot(p, rc->c, 0),
+                                       p->cs, p->sn, b, start + off, rc->e, rc->f, rc->g, p->head / 2,
+                                       p->k_layer[rc->d], p->v_layer[rc->d], p->kv,
+                                       bstride(p, rc->a), bstride(p, rc->b), bstride(p, rc->c), 0);
+                    if (p->kv_external) flush_kv_window(p, rc->d, rc->d + 1u, start + off, b);
+                    apx_prof[6] += HAP_perf_get_time_us() - _rt0;
+                    continue;
+                }
+            }
+            if (p->allow_w8a8 && b > 1u && i + 1u < prefix &&
+                p->op[i].code == APX_GQA) {
+                const struct apx_inst *g = &p->op[i], *o = &p->op[i + 1u];
+                const struct apx_weight *ow = (o->code == APX_LINEAR_ROWS) ? wt(p, o->c) : NULL;
+                if (ow && is_tile_layout(o->d) && o->b == g->a && o->a != g->a &&
+                    ow->cols == 2048u && ow->rows && (ow->rows % 64u) == 0u &&
+                    ow->rows <= 6144u && (ow->type == APX_Q4_K || ow->type == APX_Q6_K) &&
+                    slot_dead_after(p, i + 1u, g->a)) {
+                    const uint64_t _gt0 = HAP_perf_get_time_us();
+                    if (!apx_hmx_gqa_wide_w8pack(bslot(p, g->a, 0), bslot(p, g->b, 0),
+                                                 p->k_layer[g->c], p->v_layer[g->c],
+                                                 g->d, g->e, g->f, start + off, b,
+                                                 bstride(p, g->b), bstride(p, g->a))) {
+                        apx_prof[7] += HAP_perf_get_time_us() - _gt0;
+                        continue;
+                    }
+                }
+            }
             if (p->allow_w8a8 && b > 1u && i + 1u < prefix &&
                 p->op[i].code == APX_RMS && p->op[i].d == 2048u) {
                 const struct apx_inst *rms = &p->op[i];
@@ -564,6 +723,44 @@ static __attribute__((noinline)) int graph_eval_batch(struct apx_plan *p,const u
                 const struct apx_weight *lw = wt(p, lin->c);
                 if (lw && add->b == lin->a && add->a != lin->a &&
                     add->c == lw->rows && slot_dead_after(p, i + 1u, lin->a)) {
+                    if (lw->rows == 2048u && i + 2u < prefix &&
+                        p->op[i + 2u].code == APX_RMS &&
+                        p->op[i + 2u].b == add->a &&
+                        p->op[i + 2u].a != add->a &&
+                        p->op[i + 2u].d == 2048u) {
+                        const struct apx_inst *rms = &p->op[i + 2u];
+                        unsigned last_lin = i + 2u;
+                        while (last_lin + 1u < prefix) {
+                            const struct apx_inst *op = &p->op[last_lin + 1u];
+                            if (op->code != APX_LINEAR_ROWS || !is_tile_layout(op->d) ||
+                                op->b != rms->a || op->a == rms->a) break;
+                            const struct apx_weight *cw = wt(p, op->c);
+                            if (!cw || cw->cols != 2048u || !cw->rows ||
+                                (cw->rows % 64u) || cw->rows > 6144u ||
+                                (cw->type != APX_Q4_K && cw->type != APX_Q6_K)) break;
+                            ++last_lin;
+                        }
+                        if (last_lin > i + 2u && slot_dead_after(p, last_lin, rms->a)) {
+                            const int for_gu = (p->allow_fused_gate_up && i + 5u < prefix &&
+                                                (p->fused_glu[(i + 5u) / 32u] & (UINT32_C(1) << ((i + 5u) % 32u))) &&
+                                                p->op[i + 3u].b == rms->a && p->op[i + 4u].b == rms->a);
+                            if (!apx_hmx_w8a8_linear_add_rms_pack(
+                                    bslot(p, add->a, 0),
+                                    bslot(p, lin->b, 0),
+                                    lw->data, lw->cols, lw->rows,
+                                    lw->type, b,
+                                    bstride(p, lin->b),
+                                    bstride(p, add->a), lin->d,
+                                    bslot(p, rms->a, 0),
+                                    (const float *)wt(p, rms->c)->data,
+                                    p->eps,
+                                    bstride(p, rms->a),
+                                    for_gu)) {
+                                i += 2u;
+                                continue;
+                            }
+                        }
+                    }
                     if (!apx_hmx_w8a8_linear_add(bslot(p, add->a, 0),
                                                  bslot(p, lin->b, 0),
                                                  lw->data, lw->cols, lw->rows,
@@ -642,36 +839,58 @@ static __attribute__((noinline)) int graph_eval_batch(struct apx_plan *p,const u
 #endif
             eval_batch(p,&p->op[i],ids+off,b,start+off);
         }
+        if(is_last){
 #ifdef __hexagon__
-        const uint64_t _st0=HAP_perf_get_time_us();
+            const uint64_t _st0=HAP_perf_get_time_us();
 #endif
-        for(unsigned j=0;j<b;j++){
-            const unsigned idx=off+j;
-            if(all!=APX_NO_LOGITS&&(all||idx+1==n)){
-                batch_load_token(p,j);
-                for(unsigned i=p->suffix;i<p->no;i++)eval(p,&p->op[i],ids[idx],start+idx);
-                size_t bytes=4u*p->vocab;memcpy(dst,p->a[p->output].data,bytes);dst+=bytes;
+            for(unsigned j=0;j<b;j++){
+                const unsigned idx=off+j;
+                if(all!=APX_NO_LOGITS&&(all==1u||idx+1==n)){
+                    batch_load_token(p,j);
+                    for(unsigned i=p->suffix;i<p->no;i++)eval(p,&p->op[i],ids[idx],start+idx);
+                    if(all==APX_ARGMAX_LOGITS){
+                        if(argmax_output(p,dst))return 5;
+                        dst+=4;
+                    }else{
+                        size_t bytes=4u*p->vocab;memcpy(dst,p->a[p->output].data,bytes);dst+=bytes;
+                    }
+                }
             }
-        }
 #ifdef __hexagon__
-        apx_prof[10]+=HAP_perf_get_time_us()-_st0;
+            apx_prof[10]+=HAP_perf_get_time_us()-_st0;
 #endif
+        }
         off+=b;
     }
-    p->pos+=n;
+    if(window_mode)flush_kv_window(p,layer_begin,layer_end,start,n);
+    if(is_last)p->pos+=n;
     return 0;
 }
-int apx_graph_eval(struct apx_plan *p,const uint32_t *ids,unsigned n,unsigned all,void *out){
+int apx_graph_eval_window(struct apx_plan *p,const uint32_t *ids,unsigned n,unsigned all,void *out,
+                          unsigned op_begin,unsigned op_end,unsigned layer_begin,unsigned layer_end,
+                          unsigned is_last,unsigned window_mode){
     if(!p->workspace||!n||(all>1&&all!=APX_NO_LOGITS&&all!=APX_ARGMAX_LOGITS)||p->pos>p->capacity||n>p->capacity-p->pos)return 1;
+    if(layer_end>p->caches||layer_begin>=layer_end||op_begin>=op_end||op_end>p->no)return 1;
     for(unsigned j=0;j<n;j++)if(ids[j]>=p->vocab)return 2;
-    if(!p->ready){for(unsigned i=0;i<p->nw;i++)if(!p->w[i].data)return 3;p->ready=1;}
-    if(all==APX_ARGMAX_LOGITS&&n!=1)return 1;
-    if(n>1){batch_prepare(p,n);if(p->batch_tokens)return graph_eval_batch(p,ids,n,all,out);}
+    if(!p->ready){
+        for(unsigned i=0;i<p->nw;i++)if(!p->w[i].data)return 3;
+        p->ready=1;
+    }
+    for(unsigned l=layer_begin;l<layer_end;l++)
+        if(!p->k_layer[l]||!p->v_layer[l])return 3;
+    if(n>1){
+        batch_prepare(p,n);
+        if(p->batch_tokens)
+            return graph_eval_batch(p,ids,n,all,out,op_begin,op_end,layer_begin,layer_end,is_last,window_mode);
+        if(window_mode)return 1;
+    }
     const unsigned prefix=all==APX_NO_LOGITS?cache_prefix_end(p):p->suffix;
     uint8_t *dst=out;
     for(unsigned j=0;j<n;j++){
-        const unsigned limit=all==APX_NO_LOGITS?prefix:(all||j+1==n?p->no:prefix);
-        for(unsigned i=0;i<limit;){
+        fill_rope_window(p,p->pos+j,1u);
+        unsigned limit=is_last?(all==APX_NO_LOGITS?prefix:(all==1u||j+1==n?p->no:prefix)):op_end;
+        if(is_last&&limit<op_begin)limit=op_begin;
+        for(unsigned i=op_begin;i<limit;){
 #ifdef __hexagon__
             const struct apx_inst *op0=&p->op[i];
             unsigned cnt=0;
@@ -709,24 +928,19 @@ int apx_graph_eval(struct apx_plan *p,const uint32_t *ids,unsigned n,unsigned al
             eval(p,&p->op[i],ids[j],p->pos+j);
             i++;
         }
-        if(limit==p->no){
+        if(is_last&&limit==p->no){
             if(all==APX_ARGMAX_LOGITS){
-                const float *v=p->a[p->output].data;
-                uint32_t best=0;
-                float best_val=v[0];
-                for(unsigned k=0;k<p->vocab;k++){
-                    uint32_t bits;
-                    memcpy(&bits,&v[k],4);
-                    if((bits&0x7f800000u)==0x7f800000u)return 5;
-                    if(v[k]>best_val){best_val=v[k];best=k;}
-                }
-                memcpy(dst,&best,4);
+                if(argmax_output(p,dst))return 5;
                 dst+=4;
             }else{
                 size_t bytes=4u*p->vocab;memcpy(dst,p->a[p->output].data,bytes);dst+=bytes;
             }
         }
     }
-    p->pos+=n;
+    if(window_mode)flush_kv_window(p,layer_begin,layer_end,p->pos,n);
+    if(is_last)p->pos+=n;
     return 0;
+}
+int apx_graph_eval(struct apx_plan *p,const uint32_t *ids,unsigned n,unsigned all,void *out){
+    return apx_graph_eval_window(p,ids,n,all,out,0u,p->no,0u,p->caches,1u,0u);
 }

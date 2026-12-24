@@ -64,6 +64,15 @@ int apx_hmx_w8a8_linear_add(float *dst_add, const float *x,
                             unsigned x_stride, unsigned out_stride,
                             unsigned layout);
 __attribute__((visibility("hidden")))
+int apx_hmx_w8a8_linear_add_rms_pack(float *dst_add, const float *x,
+                                     const uint8_t *weights, unsigned cols,
+                                     unsigned rows, unsigned type,
+                                     unsigned tokens, unsigned x_stride,
+                                     unsigned out_stride, unsigned layout,
+                                     const float *norm_key, const float *w_rms,
+                                     float eps, unsigned norm_stride,
+                                     int for_gu);
+__attribute__((visibility("hidden")))
 int apx_hmx_w8a8_gate_up_swiglu(float *out, const float *x, const uint8_t *gate,
                                 const uint8_t *up, unsigned tokens,
                                 unsigned x_stride, unsigned out_stride,
@@ -87,7 +96,8 @@ void apx_hvx_rope_batch(float *q, float *k, const float *v, const float *cos,
                         const float *sin, unsigned tokens, unsigned pos0,
                         unsigned qh, unsigned kh, unsigned d, unsigned head_half,
                         uint16_t *kc, uint16_t *vc, unsigned kv,
-                        unsigned q_stride, unsigned k_stride, unsigned v_stride);
+                        unsigned q_stride, unsigned k_stride, unsigned v_stride,
+                        int write_k);
 __attribute__((visibility("hidden")))
 void apx_hvx_gqa_decode(float *out, const float *q, const uint16_t *k, const uint16_t *v,
                         unsigned hq, unsigned hk, unsigned d, unsigned visible);
@@ -99,4 +109,10 @@ void apx_hvx_gqa_batch(float *out, const float *q, const uint16_t *k, const uint
 __attribute__((visibility("hidden"))) int apx_hvx_gqa_o_128(
     float *, const float *, const uint16_t *, const uint16_t *, float *,
     const uint8_t *, unsigned);
+__attribute__((visibility("hidden"))) int apx_hmx_gqa_wide_w8pack(
+    float *out, const float *q, const uint16_t *k, const uint16_t *v,
+    unsigned hq, unsigned hk, unsigned d, unsigned pos0, unsigned tokens,
+    unsigned x_stride, unsigned out_stride);
+__attribute__((visibility("hidden"))) int apx_hvx_argmax_f32(
+    const float *x, unsigned n, uint32_t *out_idx);
 #endif

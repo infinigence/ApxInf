@@ -4,8 +4,9 @@ use crate::{
         compact_convert_chunk, compact_span_bytes, compact_tile_bytes, compact_total_bytes,
         compute_w8a8_meta_pair, f16_value, q4_min, q4_scale, tile_bytes, tile_convert_chunk,
         tile_span_bytes, w8a8_meta_bytes, ABI, ARGMAX_LOGITS, FUSE_GATE_UP_ENABLE_SHIFT,
-        FUSE_UP_ENABLE_SHIFT, GQA_DISABLE_SHIFT, HMX_DISABLE_SHIFT, MAX_HVX_WORKERS, NO_LOGITS,
-        PROF_READ, W8A8_DISABLE_SHIFT, WORKER_SHIFT,
+        FUSE_UP_ENABLE_SHIFT, GQA_DISABLE_SHIFT, HMX_DISABLE_SHIFT, KV_BIND, KV_SHARD_BASE,
+        MAX_HVX_WORKERS, MAX_SHARD, NO_LOGITS, PROF_READ, SET_POS, SHARD_DETACH,
+        W8A8_DISABLE_SHIFT, WINDOW_SHIFT, WORKER_SHIFT,
     },
     Graph, WeightKind, WeightSpan, MAX_BATCH, WIDE_BATCH,
 };
@@ -182,10 +183,23 @@ impl Shared {
         result.and(sync)
     }
     fn map(&mut self) -> Result<()> {
+        if self.mapped {
+            return Ok(());
+        }
         status("fastrpc_mmap", unsafe {
             apx_map(self.fd, self.p.as_ptr(), self.len)
         })?;
         self.mapped = true;
+        Ok(())
+    }
+    fn unmap(&mut self) -> Result<()> {
+        if !self.mapped {
+            return Ok(());
+        }
+        status("fastrpc_munmap", unsafe {
+            apx_unmap(self.fd, self.p.as_ptr(), self.len)
+        })?;
+        self.mapped = false;
         Ok(())
     }
 }
@@ -201,6 +215,16 @@ impl Drop for Shared {
     }
 }
 
+struct KvWindow {
+    layer_begin: u32,
+    layer_end: u32,
+    op_begin: u32,
+    op_end: u32,
+    pinned: bool,
+    shards: Vec<(usize, Shared)>,
+    bindings: Vec<(u32, usize, u32, usize, u32)>,
+}
+
 // The DSP skeleton owns a single graph. Prevent concurrent opens even when
 // independent callers construct their thread-affine runtimes on different threads.
 static LIVE: AtomicBool = AtomicBool::new(false);
@@ -208,6 +232,9 @@ static LIVE: AtomicBool = AtomicBool::new(false);
 pub struct Runtime {
     h: u64,
     device: Vec<Shared>,
+    kv_pinned_shards: Vec<(usize, Shared)>,
+    kv_windows: Vec<KvWindow>,
+    active_kv_window: Option<usize>,
     pos: u32,
     capacity: u32,
     vocab: u32,
@@ -297,6 +324,9 @@ impl Runtime {
         Ok(Self {
             h,
             device: Vec::new(),
+            kv_pinned_shards: Vec::new(),
+            kv_windows: Vec::new(),
+            active_kv_window: None,
             pos: 0,
             capacity,
             vocab,
@@ -315,8 +345,8 @@ impl Runtime {
     }
     fn attach(&mut self, mut b: Shared) -> Result<usize> {
         let idx = self.device.len();
-        if idx >= 64 {
-            return Err(Error::Contract("too many checkpoints shards"));
+        if idx >= KV_SHARD_BASE {
+            return Err(Error::Contract("too many checkpoint shards"));
         }
         b.map()
             .map_err(|e| Error::Other(format!("shard {idx} [{} bytes] {e}", b.len)))?;
@@ -444,14 +474,110 @@ impl Runtime {
                 }
             }
         }
+        let (mut pinned_shards, pinned_bindings, kv_windows) = build_kv_windows(graph)?;
+        let kv_count = kv_windows.len();
+        let pinned_layers = kv_windows
+            .first()
+            .filter(|w| w.pinned)
+            .map(|w| w.layer_end)
+            .unwrap_or(0);
+        if !pinned_shards.is_empty() {
+            let h = r.h;
+            for (idx, shard) in pinned_shards.iter_mut() {
+                shard
+                    .map()
+                    .map_err(|e| Error::Other(format!("pinned KV shard {idx} [{} bytes] {e}", shard.len)))?;
+                status(&format!("pinned KV shard {idx} attach"), unsafe {
+                    apx_attach(h, *idx as i32, shard.fd, shard.len)
+                })?;
+            }
+            for &(layer, k_shard, k_off, v_shard, v_off) in &pinned_bindings {
+                let req = words(&[
+                    ABI,
+                    KV_BIND,
+                    layer,
+                    0,
+                    k_shard as u32,
+                    k_off,
+                    v_shard as u32,
+                    v_off,
+                ]);
+                let mut out = [0u8; 32];
+                status("pinned KV bind", unsafe {
+                    apx_run(h, req.as_ptr(), req.len() as i32, out.as_mut_ptr(), 32)
+                })?;
+            }
+            r.kv_pinned_shards = pinned_shards;
+        }
+        r.kv_windows = kv_windows;
+        if let Some(first_swap) = r.kv_windows.iter().position(|w| !w.pinned) {
+            r.activate_kv_window(first_swap)?;
+        }
         if r.trace {
             let layout_name = if has_compact { "layout5" } else { "layout4" };
+            let kv_mode = if kv_count == 0 {
+                "internal"
+            } else if kv_count == 1 {
+                "static-dmabuf"
+            } else if pinned_layers > 0 {
+                "partial-pin-dmabuf"
+            } else {
+                "windowed-dmabuf"
+            };
             eprintln!(
-                "HTP_LOAD layout={layout_name} cache={cache_state} load_ms={:.1} resident_bytes={total_resident} decode_bytes={total_decode}",
+                "HTP_LOAD layout={layout_name} cache={cache_state} ctx={} kv_mode={kv_mode} kv_windows={kv_count} pinned_layers={pinned_layers} load_ms={:.1} resident_bytes={total_resident} decode_bytes={total_decode}",
+                graph.capacity,
                 t_load.elapsed().as_secs_f64() * 1000.0,
             );
         }
         Ok(r)
+    }
+    fn activate_kv_window(&mut self, target: usize) -> Result<()> {
+        if self.kv_windows[target].pinned {
+            return Ok(());
+        }
+        if self.active_kv_window == Some(target) {
+            return Ok(());
+        }
+        if let Some(cur) = self.active_kv_window {
+            let h = self.h;
+            for (idx, shard) in self.kv_windows[cur].shards.iter_mut() {
+                let req = words(&[ABI, SHARD_DETACH, *idx as u32, 0]);
+                let mut out = [0u8; 32];
+                status("KV shard detach", unsafe {
+                    apx_run(h, req.as_ptr(), req.len() as i32, out.as_mut_ptr(), 32)
+                })?;
+                shard.unmap()?;
+            }
+            self.active_kv_window = None;
+        }
+        let h = self.h;
+        for (idx, shard) in self.kv_windows[target].shards.iter_mut() {
+            shard
+                .map()
+                .map_err(|e| Error::Other(format!("KV shard {idx} [{} bytes] {e}", shard.len)))?;
+            status(&format!("KV shard {idx} attach"), unsafe {
+                apx_attach(h, *idx as i32, shard.fd, shard.len)
+            })?;
+        }
+        for &(layer, k_shard, k_off, v_shard, v_off) in &self.kv_windows[target].bindings {
+            let req = words(&[
+                ABI,
+                KV_BIND,
+                layer,
+                0,
+                k_shard as u32,
+                k_off,
+                v_shard as u32,
+                v_off,
+            ]);
+            let mut out = [0u8; 32];
+            status("KV bind", unsafe {
+                apx_run(h, req.as_ptr(), req.len() as i32, out.as_mut_ptr(), 32)
+            })?;
+        }
+        self.active_kv_window = Some(target);
+        Ok(())
     }
     fn upload_from_cache(
         &mut self,
@@ -694,6 +820,9 @@ impl Runtime {
         if self.poisoned || self.h == 0 {
             return Err(Error::Contract("cannot reset a failed runtime"));
         }
+        if self.pos == 0 {
+            return Ok(());
+        }
         self.poisoned = true;
         status("DSP reset", unsafe { apx_reset(self.h) })?;
         self.poisoned = false;
@@ -702,6 +831,42 @@ impl Runtime {
     }
     pub fn pos(&self) -> u32 {
         self.pos
+    }
+    pub fn capacity(&self) -> u32 {
+        self.capacity
+    }
+    /// Rewind KV position to any prefix length `new_pos <= pos` in O(1).
+    pub fn truncate(&mut self, new_pos: u32) -> Result<()> {
+        if self.poisoned || self.h == 0 {
+            return Err(Error::Contract("cannot truncate a failed runtime"));
+        }
+        if new_pos > self.pos {
+            return Err(Error::Contract("cannot truncate past current position"));
+        }
+        if new_pos == self.pos {
+            return Ok(());
+        }
+        if new_pos == 0 {
+            return self.reset();
+        }
+        let req = words(&[ABI, SET_POS, new_pos, 0]);
+        let mut out = [0u8; 32];
+        self.poisoned = true;
+        status("DSP set_pos", unsafe {
+            apx_run(self.h, req.as_ptr(), req.len() as i32, out.as_mut_ptr(), 32)
+        })?;
+        self.poisoned = false;
+        self.pos = new_pos;
+        Ok(())
+    }
+    fn base_wire(&self, mode: u32, windowed: bool) -> u32 {
+        mode | (self.hvx_workers << WORKER_SHIFT)
+            | (u32::from(!self.hmx_enabled) << HMX_DISABLE_SHIFT)
+            | (u32::from(!self.hmx_gqa_enabled) << GQA_DISABLE_SHIFT)
+            | (u32::from(self.fuse_up_enabled) << FUSE_UP_ENABLE_SHIFT)
+            | (u32::from(self.fuse_gate_up_enabled) << FUSE_GATE_UP_ENABLE_SHIFT)
+            | (u32::from(!self.w8a8_enabled) << W8A8_DISABLE_SHIFT)
+            | (u32::from(windowed) << WINDOW_SHIFT)
     }
     pub fn forward(&mut self, ids: &[u32], all: bool) -> Result<(Tensor, Timing)> {
         // Full-logits responses keep the 64-row transport cap; last-row
@@ -718,33 +883,81 @@ impl Runtime {
         }
         let count = ids.len() as u32;
         let mode = u32::from(all);
-        let wire = mode
-            | (self.hvx_workers << WORKER_SHIFT)
-            | (u32::from(!self.hmx_enabled) << HMX_DISABLE_SHIFT)
-            | (u32::from(!self.hmx_gqa_enabled) << GQA_DISABLE_SHIFT)
-            | (u32::from(self.fuse_up_enabled) << FUSE_UP_ENABLE_SHIFT)
-            | (u32::from(self.fuse_gate_up_enabled) << FUSE_GATE_UP_ENABLE_SHIFT)
-            | (u32::from(!self.w8a8_enabled) << W8A8_DISABLE_SHIFT);
-        let mut req = words(&[ABI, wire, count, self.pos]);
-        req.extend(words(ids));
         let rows = if all { ids.len() } else { 1 };
         let nbytes = 32 + 4 * self.vocab as usize * rows;
-        if self.response.len() != nbytes {
-            self.response.resize(nbytes, 0);
-        }
         let start = Instant::now();
+        let mut total_dsp_us = 0u64;
+        let mut last_workers = self.hvx_workers;
+        let mut swap_ms = 0.0f64;
+        let n_win = self.kv_windows.len();
         self.poisoned = true;
-        status("DSP graph run", unsafe {
-            apx_run(
-                self.h,
-                req.as_ptr(),
-                req.len() as i32,
-                self.response.as_mut_ptr(),
-                self.response.len() as i32,
-            )
-        })?;
+        if n_win <= 1 {
+            let wire = self.base_wire(mode, false);
+            let mut req = words(&[ABI, wire, count, self.pos]);
+            req.extend(words(ids));
+            if self.response.len() != nbytes {
+                self.response.resize(nbytes, 0);
+            }
+            status("DSP graph run", unsafe {
+                apx_run(
+                    self.h,
+                    req.as_ptr(),
+                    req.len() as i32,
+                    self.response.as_mut_ptr(),
+                    self.response.len() as i32,
+                )
+            })?;
+            let (d, w) = timing(&self.response, mode, self.hvx_workers)?;
+            total_dsp_us = d;
+            last_workers = w;
+        } else {
+            let wire = self.base_wire(mode, true);
+            let pos = self.pos;
+            let mut ack = [0u8; 32];
+            for wi in 0..n_win {
+                let ts = Instant::now();
+                self.activate_kv_window(wi)?;
+                swap_ms += ts.elapsed().as_secs_f64() * 1000.0;
+                let w = &self.kv_windows[wi];
+                let is_last = wi + 1 == n_win;
+                let lef = w.layer_end | if is_last { 0x8000_0000 } else { 0 };
+                let mut req = words(&[ABI, wire, count, pos]);
+                req.extend(words(ids));
+                req.extend(words(&[w.op_begin, w.op_end, w.layer_begin, lef]));
+                if is_last {
+                    if self.response.len() != nbytes {
+                        self.response.resize(nbytes, 0);
+                    }
+                    status("DSP graph run", unsafe {
+                        apx_run(
+                            self.h,
+                            req.as_ptr(),
+                            req.len() as i32,
+                            self.response.as_mut_ptr(),
+                            self.response.len() as i32,
+                        )
+                    })?;
+                    let (d, wk) = timing(&self.response, mode, self.hvx_workers)?;
+                    total_dsp_us += d;
+                    last_workers = wk;
+                } else {
+                    status("DSP graph window", unsafe {
+                        apx_run(
+                            self.h,
+                            req.as_ptr(),
+                            req.len() as i32,
+                            ack.as_mut_ptr(),
+                            32,
+                        )
+                    })?;
+                    let (d, wk) = timing(&ack, mode, self.hvx_workers)?;
+                    total_dsp_us += d;
+                    last_workers = wk;
+                }
+            }
+        }
         let rpc_ms = start.elapsed().as_secs_f64() * 1000.;
-        let (dsp_us, hvx_workers) = timing(&self.response, mode, self.hvx_workers)?;
+        let (dsp_us, hvx_workers) = (total_dsp_us, last_workers);
         // DSP logits are native little-endian F32; the ABI response buffer
         // already has the exact Tensor layout, so reuse it instead of a copy.
         #[cfg(target_endian = "little")]
@@ -780,10 +993,17 @@ impl Runtime {
             out
         };
         if self.trace {
-            eprintln!(
-                "HTP_TRACE pos={} tokens={count} workers={hvx_workers}/{} dsp_us={dsp_us} rpc_ms={rpc_ms:.3}",
-                self.pos, self.hvx_workers,
-            );
+            if n_win > 1 {
+                eprintln!(
+                    "HTP_TRACE pos={} tokens={count} workers={hvx_workers}/{} dsp_us={dsp_us} rpc_ms={rpc_ms:.3} swap_ms={swap_ms:.3}",
+                    self.pos, self.hvx_workers,
+                );
+            } else {
+                eprintln!(
+                    "HTP_TRACE pos={} tokens={count} workers={hvx_workers}/{} dsp_us={dsp_us} rpc_ms={rpc_ms:.3}",
+                    self.pos, self.hvx_workers,
+                );
+            }
         }
         if self.prof && count > 1 {
             self.dump_prof(count);
@@ -814,36 +1034,72 @@ impl Runtime {
         }
         let count = ids.len() as u32;
         let mode = NO_LOGITS;
-        let wire = mode
-            | (self.hvx_workers << WORKER_SHIFT)
-            | (u32::from(!self.hmx_enabled) << HMX_DISABLE_SHIFT)
-            | (u32::from(!self.hmx_gqa_enabled) << GQA_DISABLE_SHIFT)
-            | (u32::from(self.fuse_up_enabled) << FUSE_UP_ENABLE_SHIFT)
-            | (u32::from(self.fuse_gate_up_enabled) << FUSE_GATE_UP_ENABLE_SHIFT)
-            | (u32::from(!self.w8a8_enabled) << W8A8_DISABLE_SHIFT);
-        let mut req = words(&[ABI, wire, count, self.pos]);
-        req.extend(words(ids));
+        let start = Instant::now();
+        let mut total_dsp_us = 0u64;
+        let mut last_workers = self.hvx_workers;
+        let mut swap_ms = 0.0f64;
+        let n_win = self.kv_windows.len();
         if self.response.len() != 32 {
             self.response.resize(32, 0);
         }
-        let start = Instant::now();
         self.poisoned = true;
-        status("DSP graph run", unsafe {
-            apx_run(
-                self.h,
-                req.as_ptr(),
-                req.len() as i32,
-                self.response.as_mut_ptr(),
-                self.response.len() as i32,
-            )
-        })?;
+        if n_win <= 1 {
+            let wire = self.base_wire(mode, false);
+            let mut req = words(&[ABI, wire, count, self.pos]);
+            req.extend(words(ids));
+            status("DSP graph run", unsafe {
+                apx_run(
+                    self.h,
+                    req.as_ptr(),
+                    req.len() as i32,
+                    self.response.as_mut_ptr(),
+                    self.response.len() as i32,
+                )
+            })?;
+            let (d, w) = timing(&self.response, mode, self.hvx_workers)?;
+            total_dsp_us = d;
+            last_workers = w;
+        } else {
+            let wire = self.base_wire(mode, true);
+            let pos = self.pos;
+            for wi in 0..n_win {
+                let ts = Instant::now();
+                self.activate_kv_window(wi)?;
+                swap_ms += ts.elapsed().as_secs_f64() * 1000.0;
+                let w = &self.kv_windows[wi];
+                let is_last = wi + 1 == n_win;
+                let lef = w.layer_end | if is_last { 0x8000_0000 } else { 0 };
+                let mut req = words(&[ABI, wire, count, pos]);
+                req.extend(words(ids));
+                req.extend(words(&[w.op_begin, w.op_end, w.layer_begin, lef]));
+                status("DSP graph window", unsafe {
+                    apx_run(
+                        self.h,
+                        req.as_ptr(),
+                        req.len() as i32,
+                        self.response.as_mut_ptr(),
+                        32,
+                    )
+                })?;
+                let (d, wk) = timing(&self.response, mode, self.hvx_workers)?;
+                total_dsp_us += d;
+                last_workers = wk;
+            }
+        }
         let rpc_ms = start.elapsed().as_secs_f64() * 1000.;
-        let (dsp_us, hvx_workers) = timing(&self.response, mode, self.hvx_workers)?;
+        let (dsp_us, hvx_workers) = (total_dsp_us, last_workers);
         if self.trace {
-            eprintln!(
-                "HTP_TRACE pos={} tokens={count} workers={hvx_workers}/{} dsp_us={dsp_us} rpc_ms={rpc_ms:.3}",
-                self.pos, self.hvx_workers,
-            );
+            if n_win > 1 {
+                eprintln!(
+                    "HTP_TRACE pos={} tokens={count} workers={hvx_workers}/{} dsp_us={dsp_us} rpc_ms={rpc_ms:.3} swap_ms={swap_ms:.3}",
+                    self.pos, self.hvx_workers,
+                );
+            } else {
+                eprintln!(
+                    "HTP_TRACE pos={} tokens={count} workers={hvx_workers}/{} dsp_us={dsp_us} rpc_ms={rpc_ms:.3}",
+                    self.pos, self.hvx_workers,
+                );
+            }
         }
         if self.prof && count > 1 {
             self.dump_prof(count);
@@ -859,46 +1115,118 @@ impl Runtime {
     /// Evaluate a single decode token and return its greedy argmax token ID
     /// directly from the cDSP (4-byte payload instead of 522 KB logits).
     pub fn forward_argmax(&mut self, id: u32) -> Result<(u32, Timing)> {
-        if self.h == 0 || self.poisoned || self.pos >= self.capacity || id >= self.vocab {
+        self.forward_argmax_batch(&[id])
+    }
+    /// Evaluate a batch of tokens (up to `WIDE_BATCH`) and return the greedy
+    /// argmax token ID of the final row directly from the cDSP (4-byte payload).
+    pub fn forward_argmax_batch(&mut self, ids: &[u32]) -> Result<(u32, Timing)> {
+        if self.h == 0
+            || self.poisoned
+            || ids.is_empty()
+            || ids.len() > WIDE_BATCH
+            || ids.len() > (self.capacity - self.pos) as usize
+            || ids.iter().any(|&i| i >= self.vocab)
+        {
             return Err(Error::Contract("invalid DSP argmax request"));
         }
+        let count = ids.len() as u32;
         let mode = ARGMAX_LOGITS;
-        let wire = mode
-            | (self.hvx_workers << WORKER_SHIFT)
-            | (u32::from(!self.hmx_enabled) << HMX_DISABLE_SHIFT)
-            | (u32::from(!self.hmx_gqa_enabled) << GQA_DISABLE_SHIFT)
-            | (u32::from(self.fuse_up_enabled) << FUSE_UP_ENABLE_SHIFT)
-            | (u32::from(self.fuse_gate_up_enabled) << FUSE_GATE_UP_ENABLE_SHIFT)
-            | (u32::from(!self.w8a8_enabled) << W8A8_DISABLE_SHIFT);
-        let req = words(&[ABI, wire, 1, self.pos, id]);
         if self.response.len() != 36 {
             self.response.resize(36, 0);
         }
         let start = Instant::now();
+        let mut total_dsp_us = 0u64;
+        let mut last_workers = self.hvx_workers;
+        let mut swap_ms = 0.0f64;
+        let n_win = self.kv_windows.len();
         self.poisoned = true;
-        let rc = unsafe {
-            apx_run(
-                self.h,
-                req.as_ptr(),
-                req.len() as i32,
-                self.response.as_mut_ptr(),
-                36,
-            )
-        };
-        if rc == 5 {
-            return Err(Error::Contract("non-finite DSP output"));
+        if n_win <= 1 {
+            let wire = self.base_wire(mode, false);
+            let mut req = words(&[ABI, wire, count, self.pos]);
+            req.extend(words(ids));
+            let rc = unsafe {
+                apx_run(
+                    self.h,
+                    req.as_ptr(),
+                    req.len() as i32,
+                    self.response.as_mut_ptr(),
+                    36,
+                )
+            };
+            if rc == 5 {
+                return Err(Error::Contract("non-finite DSP output"));
+            }
+            status("DSP graph run", rc)?;
+            let (d, w) = timing(&self.response, mode, self.hvx_workers)?;
+            total_dsp_us = d;
+            last_workers = w;
+        } else {
+            let wire = self.base_wire(mode, true);
+            let pos = self.pos;
+            let mut ack = [0u8; 32];
+            for wi in 0..n_win {
+                let ts = Instant::now();
+                self.activate_kv_window(wi)?;
+                swap_ms += ts.elapsed().as_secs_f64() * 1000.0;
+                let w = &self.kv_windows[wi];
+                let is_last = wi + 1 == n_win;
+                let lef = w.layer_end | if is_last { 0x8000_0000 } else { 0 };
+                let mut req = words(&[ABI, wire, count, pos]);
+                req.extend(words(ids));
+                req.extend(words(&[w.op_begin, w.op_end, w.layer_begin, lef]));
+                if is_last {
+                    let rc = unsafe {
+                        apx_run(
+                            self.h,
+                            req.as_ptr(),
+                            req.len() as i32,
+                            self.response.as_mut_ptr(),
+                            36,
+                        )
+                    };
+                    if rc == 5 {
+                        return Err(Error::Contract("non-finite DSP output"));
+                    }
+                    status("DSP graph run", rc)?;
+                    let (d, wk) = timing(&self.response, mode, self.hvx_workers)?;
+                    total_dsp_us = total_dsp_us + d;
+                    last_workers = wk;
+                } else {
+                    status("DSP graph window", unsafe {
+                        apx_run(
+                            self.h,
+                            req.as_ptr(),
+                            req.len() as i32,
+                            ack.as_mut_ptr(),
+                            32,
+                        )
+                    })?;
+                    let (d, wk) = timing(&ack, mode, self.hvx_workers)?;
+                    total_dsp_us += d;
+                    last_workers = wk;
+                }
+            }
         }
-        status("DSP graph run", rc)?;
         let rpc_ms = start.elapsed().as_secs_f64() * 1000.;
-        let (dsp_us, hvx_workers) = timing(&self.response, mode, self.hvx_workers)?;
+        let (dsp_us, hvx_workers) = (total_dsp_us, last_workers);
         let token = u32::from_le_bytes(self.response[32..36].try_into().unwrap());
         if self.trace {
-            eprintln!(
-                "HTP_TRACE pos={} tokens=1 workers={hvx_workers}/{} dsp_us={dsp_us} rpc_ms={rpc_ms:.3} mode=argmax",
-                self.pos, self.hvx_workers,
-            );
+            if n_win > 1 {
+                eprintln!(
+                    "HTP_TRACE pos={} tokens={count} workers={hvx_workers}/{} dsp_us={dsp_us} rpc_ms={rpc_ms:.3} swap_ms={swap_ms:.3} mode=argmax",
+                    self.pos, self.hvx_workers,
+                );
+            } else {
+                eprintln!(
+                    "HTP_TRACE pos={} tokens={count} workers={hvx_workers}/{} dsp_us={dsp_us} rpc_ms={rpc_ms:.3} mode=argmax",
+                    self.pos, self.hvx_workers,
+                );
+            }
         }
-        self.pos += 1;
+        if self.prof && count > 1 {
+            self.dump_prof(count);
+        }
+        self.pos += count;
         self.poisoned = false;
         Ok((
             token,
@@ -911,7 +1239,7 @@ impl Runtime {
     }
     fn dump_prof(&self, tokens: u32) {
         let req = words(&[ABI, PROF_READ, 0, 0]);
-        let mut out = [0u8; 176];
+        let mut out = [0u8; 224];
         let rc = unsafe {
             apx_run(
                 self.h,
@@ -942,11 +1270,28 @@ impl Runtime {
             "HTP_PROF_W8 tok={tokens} dma0={:.2} dma_ovl={:.2} hvx_self={:.2} hvx_wait={:.2} hmx_ovl={:.2} hmx_drain={:.2}",
             ms(12), ms(13), ms(14), ms(15), ms(16), ms(17),
         );
+        if (18..24).any(|i| u(i) > 0) {
+            eprintln!(
+                "HTP_PROF_FLASH tok={tokens} prep_q={:.2} dma_wait={:.2} prep_k={:.2} qk0_pv={:.2} soft_pipe={:.2} oacc_out={:.2}",
+                ms(18), ms(19), ms(20), ms(21), ms(22), ms(23),
+            );
+        }
     }
     pub fn shutdown(&mut self) -> Result<()> {
         if self.h != 0 {
             status("DSP close", unsafe { apx_close(self.h) })?;
             self.h = 0;
+            self.active_kv_window = None;
+            for w in &mut self.kv_windows {
+                for (_, shard) in &mut w.shards {
+                    let _ = shard.unmap();
+                }
+            }
+            self.kv_windows.clear();
+            for (_, shard) in &mut self.kv_pinned_shards {
+                let _ = shard.unmap();
+            }
+            self.kv_pinned_shards.clear();
             self.device.clear();
             LIVE.store(false, Ordering::Release);
         }
@@ -957,9 +1302,188 @@ impl Drop for Runtime {
     fn drop(&mut self) {
         if let Err(e) = self.shutdown() {
             eprintln!("{e}; retaining mapped resources until process teardown");
+            std::mem::forget(std::mem::take(&mut self.kv_windows));
+            std::mem::forget(std::mem::take(&mut self.kv_pinned_shards));
             std::mem::forget(std::mem::take(&mut self.device));
         }
     }
+}
+type KvPlan = (Vec<(usize, Shared)>, Vec<(u32, usize, u32, usize, u32)>, Vec<KvWindow>);
+fn alloc_layer_range(
+    sl0: usize,
+    sl1: usize,
+    per_layer_total: usize,
+    layer_kv_bytes: usize,
+    layers_per_shard: usize,
+    next_shard_idx: &mut usize,
+) -> Result<(Vec<(usize, Shared)>, Vec<(u32, usize, u32, usize, u32)>)> {
+    let mut shards = Vec::new();
+    let mut bindings = Vec::new();
+    let mut sl = sl0;
+    while sl < sl1 {
+        let sr = (sl + layers_per_shard).min(sl1);
+        let n_l = sr - sl;
+        let shard_bytes = align(n_l * per_layer_total, 16384);
+        if *next_shard_idx >= MAX_SHARD {
+            return Err(Error::Contract("exceeded APX_MAX_SHARD for KV cache"));
+        }
+        let shard = Shared::new(shard_bytes)?;
+        let idx = *next_shard_idx;
+        *next_shard_idx += 1;
+        for i in 0..n_l {
+            let k_off = (i * per_layer_total) as u32;
+            let v_off = k_off + layer_kv_bytes as u32;
+            bindings.push(((sl + i) as u32, idx, k_off, idx, v_off));
+        }
+        shards.push((idx, shard));
+        sl = sr;
+    }
+    Ok((shards, bindings))
+}
+fn build_kv_windows(graph: &Graph) -> Result<KvPlan> {
+    if graph.capacity <= 512 {
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
+    }
+    let layers = graph.caches as usize;
+    let layer_kv_bytes = align(
+        (graph.capacity as usize)
+            .checked_mul(graph.kv_width as usize)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or(Error::Contract("KV cache size overflow"))?,
+        128,
+    );
+    let per_layer_total = layer_kv_bytes
+        .checked_mul(2)
+        .ok_or(Error::Contract("KV cache size overflow"))?;
+    let total_kv = layers
+        .checked_mul(per_layer_total)
+        .ok_or(Error::Contract("KV cache size overflow"))?;
+    const STATIC_KV_BUDGET: usize = 2048 * 1024 * 1024;
+    const PIN_BUDGET: usize = 1792 * 1024 * 1024;
+    const SWAP_VA_CAP: usize = 2304 * 1024 * 1024;
+    const MAX_KV_SHARD: usize = 256 * 1024 * 1024;
+    if per_layer_total > MAX_KV_SHARD {
+        return Err(Error::Contract("single-layer KV exceeds 256 MiB shard cap"));
+    }
+    let layers_per_shard = (MAX_KV_SHARD / per_layer_total).max(1);
+
+    let mut layer_start = vec![0usize; layers];
+    let mut rope_ops = vec![0usize; layers];
+    for (idx, op) in graph.ops.iter().take(graph.output_suffix).enumerate() {
+        if let crate::Op::RopeCache { layer, .. } = *op {
+            let l = layer as usize;
+            if l >= layers {
+                return Err(Error::Contract("KV layer index out of bounds"));
+            }
+            rope_ops[l] = idx;
+        }
+    }
+    layer_start[0] = 0;
+    for l in 1..layers {
+        let s = rope_ops[l]
+            .checked_sub(4)
+            .ok_or(Error::Contract("unexpected op tape before RopeCache"))?;
+        if s <= rope_ops[l - 1] {
+            return Err(Error::Contract("overlapping layer op ranges"));
+        }
+        layer_start[l] = s;
+    }
+
+    let mut next_shard_idx = KV_SHARD_BASE;
+    if total_kv <= STATIC_KV_BUDGET {
+        let (shards, bindings) = alloc_layer_range(
+            0,
+            layers,
+            per_layer_total,
+            layer_kv_bytes,
+            layers_per_shard,
+            &mut next_shard_idx,
+        )?;
+        let win = KvWindow {
+            layer_begin: 0,
+            layer_end: layers as u32,
+            op_begin: 0,
+            op_end: graph.output_suffix as u32,
+            pinned: false,
+            shards,
+            bindings,
+        };
+        return Ok((Vec::new(), Vec::new(), vec![win]));
+    }
+
+    // Partial pinning: keep early layers permanently mapped in cDSP VA and
+    // rotate only the remaining tail layers in balanced swap windows.
+    // 64K (64 MiB/L): 28 pinned (1792 MiB) + 2x7 swap (448 MiB) -> 3746 MiB peak.
+    // 128K (128 MiB/L): 10 pinned (1280 MiB) + 4x8 swap (1024 MiB) -> 3810 MiB peak.
+    let max_pin = (PIN_BUDGET / per_layer_total).min(layers.saturating_sub(1));
+    let pinned_layers = if total_kv > 4096 * 1024 * 1024 {
+        (1280 * 1024 * 1024 / per_layer_total).min(max_pin)
+    } else {
+        max_pin
+    };
+    let rem_layers = layers - pinned_layers;
+    let swap_budget = SWAP_VA_CAP
+        .saturating_sub(pinned_layers * per_layer_total)
+        .max(per_layer_total);
+    let max_swap = (swap_budget / per_layer_total).max(1);
+    let n_swap = (rem_layers + max_swap - 1) / max_swap;
+    let base_swap = rem_layers / n_swap;
+    let extra = rem_layers % n_swap;
+
+    let mut windows = Vec::with_capacity(usize::from(pinned_layers > 0) + n_swap);
+    let mut pinned_shards = Vec::new();
+    let mut pinned_bindings = Vec::new();
+    if pinned_layers > 0 {
+        let (ps, pb) = alloc_layer_range(
+            0,
+            pinned_layers,
+            per_layer_total,
+            layer_kv_bytes,
+            layers_per_shard,
+            &mut next_shard_idx,
+        )?;
+        pinned_shards = ps;
+        pinned_bindings = pb;
+        windows.push(KvWindow {
+            layer_begin: 0,
+            layer_end: pinned_layers as u32,
+            op_begin: layer_start[0] as u32,
+            op_end: layer_start[pinned_layers] as u32,
+            pinned: true,
+            shards: Vec::new(),
+            bindings: Vec::new(),
+        });
+    }
+    let mut l0 = pinned_layers;
+    for wi in 0..n_swap {
+        let take = base_swap + usize::from(wi < extra);
+        let l1 = l0 + take;
+        let op_begin = layer_start[l0] as u32;
+        let op_end = if l1 < layers {
+            layer_start[l1] as u32
+        } else {
+            graph.output_suffix as u32
+        };
+        let (shards, bindings) = alloc_layer_range(
+            l0,
+            l1,
+            per_layer_total,
+            layer_kv_bytes,
+            layers_per_shard,
+            &mut next_shard_idx,
+        )?;
+        windows.push(KvWindow {
+            layer_begin: l0 as u32,
+            layer_end: l1 as u32,
+            op_begin,
+            op_end,
+            pinned: false,
+            shards,
+            bindings,
+        });
+        l0 = l1;
+    }
+    Ok((pinned_shards, pinned_bindings, windows))
 }
 fn align(n: usize, to: usize) -> usize {
     (n + to - 1) & !(to - 1)
