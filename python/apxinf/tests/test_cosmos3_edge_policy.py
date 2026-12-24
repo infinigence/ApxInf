@@ -71,18 +71,18 @@ def test_native_load_honors_execution_policy(model, options, expected_mode):
     assets = os.environ.get("APXINF_COSMOS3_ASSETS")
     if not assets:
         pytest.skip("requires CUDA and converted Cosmos3-Edge DROID assets")
-    from apxinf_py import ModelRunner
+    from apxinf_py import ActionRunner
 
-    runner = ModelRunner.load(model, assets, **options)
-    assert runner.execution_mode == "unprepared"
+    runner = ActionRunner.load(model, assets, **options)
+    assert runner.contract().execution_mode == "unprepared"
     rgb = np.full((544, 736, 3), 127, dtype=np.uint8)
     tokens = np.array([0], dtype=np.uint32)
-    noise = np.zeros(runner.initial_latent_shape, dtype=np.float32)
+    noise = np.zeros(runner.contract().initial_latent_shape, dtype=np.float32)
     grid = np.array([[1, 544, 736]], dtype=np.uint32)
-    actions = runner.infer_rgb(rgb, "nhwc", tokens, noise, image_grid_thw=grid)
+    actions = runner.infer(rgb, "nhwc", tokens, noise=noise, image_grid_thw=grid)["actions"]
     assert actions.shape == (16, 10)
     assert np.isfinite(actions).all()
-    assert runner.execution_mode == expected_mode
+    assert runner.contract().execution_mode == expected_mode
 
 
 def test_public_rgb_and_complete_joint_noise(observation):
@@ -180,7 +180,7 @@ def test_auto_policy_and_lazy_native_loading(prepared, monkeypatch):
         return runner
 
     monkeypatch.setitem(sys.modules, "apxinf_py", SimpleNamespace(
-        ModelRunner=SimpleNamespace(load=load)))
+        ActionRunner=SimpleNamespace(load=load)))
     loaded = AutoPolicy.from_pretrained(prepared, image_key="camera", autotune=True)
     assert loaded.image_key == "camera"
     assert calls == [(("cosmos3-edge", str(prepared)), {"device": "cuda:0", "autotune": True})]

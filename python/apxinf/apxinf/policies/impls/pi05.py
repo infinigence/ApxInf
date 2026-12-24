@@ -68,6 +68,7 @@ from ...checkpoints.descriptor import (
     NormalizationPlan,
     TransformSpec,
 )
+from .._runner import runner_calibrator, runner_contract, runner_infer
 from ..base import CANONICAL_STATE_KEY, VIEW_SLOTS, ModelRunnerProtocol
 from ...processors import (
     GaussianNoise,
@@ -484,7 +485,7 @@ class Pi05Policy:
                 allow_missing=bool(autotune),
             )
             config_json = layout.config_json_text() if layout is not None else None
-            model_runner = apxinf_py.ModelRunner.load(
+            model_runner = apxinf_py.ActionRunner.load(
                 model_name,
                 ckpt,
                 device=device,
@@ -508,15 +509,15 @@ class Pi05Policy:
             raise ValueError(
                 "weight_layout_budget_bytes must be set when constructing the supplied model_runner"
             )
-        elif action_horizon is not None and int(action_horizon) != int(model_runner.action_horizon):
+        elif action_horizon is not None and int(action_horizon) != int(runner_contract(model_runner).action_horizon):
             # A pre-built model carries its own horizon; silently ignoring the
             # override here would hand back a policy that disagrees with the flag.
             raise ValueError(
                 f"Pi05Policy.from_pretrained: action_horizon={action_horizon} conflicts "
-                f"with the supplied model's horizon {model_runner.action_horizon}; pass the "
+                f"with the supplied model's horizon {runner_contract(model_runner).action_horizon}; pass the "
                 f"override to the model constructor instead"
             )
-        elif num_views is not None and num_views != model_runner.num_views:
+        elif num_views is not None and num_views != runner_contract(model_runner).num_views:
             # An already-loaded handle has its view count baked in; silently
             # ignoring the argument would serve a different shape than requested.
             raise ValueError(
@@ -808,14 +809,16 @@ class Pi05Policy:
         rgb, token_ids, selected_noise, _ = self._model_inputs(observation, noise)
         if selected_noise is None:
             raise ValueError("calibration requires an explicit deterministic noise tensor")
-        calibrate = getattr(self.model_runner, "_calibrate_rgb", None)
+        calibrator = runner_calibrator(self.model_runner)
+        calibrate = getattr(calibrator, "calibrate_rgb", None)
         if not callable(calibrate):
             raise RuntimeError("the loaded model does not support PI0.5 calibration")
         return calibrate(rgb, "nhwc", token_ids, selected_noise)
 
     def calibration_plan(self) -> CalibrationPlan:
         """Return the stable sites selected by the native FP8 execution plan."""
-        native_plan = getattr(self.model_runner, "_calibration_plan", None)
+        calibrator = runner_calibrator(self.model_runner)
+        native_plan = getattr(calibrator, "calibration_plan", None)
         if not callable(native_plan):
             raise RuntimeError("the loaded model does not expose an FP8 calibration plan")
         return CalibrationPlan.runtime_validated_sites(
@@ -829,11 +832,12 @@ class Pi05Policy:
         self, observation: Mapping[str, Any], context: CalibrationContext
     ) -> Mapping[str, float]:
         """Implement the common runner seam using normal PI0.5 preprocessing."""
+        contract = runner_contract(self.model_runner)
         rng = np.random.default_rng(
             np.random.SeedSequence([context.seed, context.sample_index])
         )
         noise = np.ascontiguousarray(
-            rng.standard_normal((self.model_runner.action_horizon, self.model_runner.action_dim)),
+            rng.standard_normal((contract.action_horizon, contract.action_dim)),
             dtype=np.float32,
         )
         return self.calibrate_observation(observation, noise=noise)
@@ -856,11 +860,13 @@ class Pi05Policy:
         # model: the policy's own middle step (not a pipeline stage)
         model_started = time.perf_counter()
         normalized = np.asarray(
-            self.model_runner.infer_rgb(rgb, "nhwc", token_ids, selected_noise), dtype=np.float32
+            runner_infer(self.model_runner, rgb, "nhwc", token_ids, noise=selected_noise)["actions"],
+            dtype=np.float32,
         )
         model_ms = (time.perf_counter() - model_started) * 1000.0
 
-        expected = (self.model_runner.action_horizon, self.model_runner.action_dim)
+        contract = runner_contract(self.model_runner)
+        expected = (contract.action_horizon, contract.action_dim)
         if normalized.shape != expected:
             raise ValueError(f"model returned action shape {normalized.shape}, expected {expected}")
         if not np.isfinite(normalized).all():

@@ -43,7 +43,7 @@ fn load_registered(
         .ok_or_else(|| {
             Error::Other(format!("GR00T on HIP was given a non-HIP backend for {device}"))
         })?;
-    Ok(LoadedModel::Vla(Box::new(load_runner(
+    Ok(LoadedModel::Action(Box::new(load_runner(
         path,
         Arc::clone(hip.context()),
         options,

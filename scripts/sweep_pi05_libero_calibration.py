@@ -111,7 +111,7 @@ def main() -> None:
         started = time.perf_counter()
         # Feed f32 patches/noise: the runtime normalizes them to the same FP16 the
         # old stdio server received, so scores match the legacy sweep.
-        model = apxinf_py.ModelRunner.load(
+        model = apxinf_py.ActionRunner.load(
             "pi05",
             str(args.checkpoint),
             device=args.device,
@@ -119,13 +119,14 @@ def main() -> None:
             calibration=str(calibration),
             tactics=str(args.tactics),
         )
+        diag = apxinf_py._ActionDiagnostics(model)
         comparisons = []
         try:
             for path, patches, tokens, noise, reference in fixtures:
-                # L0 is intentionally private (ModelRunner._infer_patches); see the
+                # L0 is intentionally private (_ActionDiagnostics.infer_patches); see the
                 # module docstring for why this internal script depends on it.
                 actual = np.asarray(
-                    model._infer_patches(
+                    diag.infer_patches(
                         patches.astype(np.float32), tokens, noise.astype(np.float32)
                     ),
                     dtype=np.float32,

@@ -47,9 +47,15 @@ fn load_registered(
     path: &Path,
     _device: Device,
     backend: Arc<dyn Backend>,
-    _options: &LoadOptions,
+    options: &LoadOptions,
 ) -> Result<LoadedModel> {
-    Ok(LoadedModel::Vla(Box::new(load_runtime(path, backend)?)))
+    if options.model_variant.is_some() {
+        return Err(Error::Other(
+            "model xvla does not yet support model_variant".into(),
+        ));
+    }
+    options.reject_family_overrides("xvla")?;
+    Ok(LoadedModel::Action(Box::new(load_runtime(path, backend)?)))
 }
 
 fn load_runtime(path: &Path, backend: Arc<dyn Backend>) -> Result<XvlaRuntime> {

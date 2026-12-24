@@ -168,16 +168,19 @@ def main() -> None:
     # Check the effective runtime mode, not just the requested CLI flag.
     # Profiling exposes graph_ms only when a captured graph was replayed.
     # Run this outside the latency samples even when --profile was omitted.
+    from apxinf.policies._runner import runner_contract, runner_infer
+
     rgb, token_ids, action_mask = policy.processor(observation)
     views, height, width = rgb.shape[:3]
-    patch = int(policy.model_runner.patch_size)
+    patch = int(runner_contract(policy.model_runner).patch_size)
     grid = np.full((views, 3), (1, height // patch, width // patch), np.uint32)
     samples = []
     for _ in range(args.iterations if args.profile else 1):
-        _, phases = policy.model_runner.infer_rgb_profiled(
+        phases = runner_infer(
+            policy.model_runner,
             rgb, "nhwc", token_ids, noise=noise, action_mask=action_mask,
-            image_grid_thw=grid,
-        )
+            image_grid_thw=grid, profile=True,
+        )["profile"]
         samples.append(phases)
     actual_mode = "graph" if "graph_ms" in samples[0] else "eager"
     expected_mode = "eager" if args.eager else "graph"

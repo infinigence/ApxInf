@@ -124,7 +124,7 @@ class VerificationContractsTest(unittest.TestCase):
                 check=False,
             )
             self.assertNotEqual(res_param.returncode, 0)
-            self.assertIn("ModelRunner.load", res_param.stderr)
+            self.assertIn("ActionRunner.load", res_param.stderr)
 
             for mutated, expected_msg in (
                 (
@@ -472,11 +472,11 @@ class VerificationContractsTest(unittest.TestCase):
             self.assertIn("HfTokenizer.encode", res.stderr)
             self.assertIn("single @overload", res.stderr)
 
-            # 6. Swapping valid ModelRunner.load @overload order must still pass pyo3_pyi_sync.py.
+            # 6. Swapping valid ActionRunner.load @overload order must still pass pyo3_pyi_sync.py.
             marker = "    @overload\n    @staticmethod\n    def load(\n"
             first_idx = original.index(marker)
             second_idx = original.index(marker, first_idx + len(marker))
-            end_marker = '    ) -> "ModelRunner": ...\n'
+            end_marker = '    ) -> "ActionRunner": ...\n'
             end_idx = original.index(end_marker, second_idx) + len(end_marker)
             swapped = (
                 original[:first_idx]
@@ -553,7 +553,7 @@ class VerificationContractsTest(unittest.TestCase):
                     check=False,
                 )
                 self.assertNotEqual(res.returncode, 0, f"expected rejection for {expected}")
-                self.assertIn("ModelRunner.load", res.stderr)
+                self.assertIn("ActionRunner.load", res.stderr)
                 self.assertIn(expected, res.stderr)
 
             if importlib.util.find_spec("mypy") is not None:
@@ -571,13 +571,13 @@ class VerificationContractsTest(unittest.TestCase):
                     'pathlike_assets: dict[str, os.PathLike[str]] = {"norm": Path("/tmp/norm.json")}\n'
                     'mixed_assets: dict[str, str | Path] = {"a": "/tmp/a", "b": Path("/tmp/b")}\n'
                     'mixed_pathlike: dict[str, str | os.PathLike[str]] = {"a": "/tmp/a", "b": Path("/tmp/b")}\n'
-                    'apxinf_py.ModelRunner.load("pi05", "/tmp/m", assets=str_assets)\n'
-                    'apxinf_py.ModelRunner.load("pi05", Path("/tmp/m"), assets=path_assets)\n'
-                    'apxinf_py.ModelRunner.load("pi05", "/tmp/m", assets=pathlike_assets)\n'
-                    'apxinf_py.ModelRunner.load("pi05", "/tmp/m", assets=mixed_assets)\n'
-                    'apxinf_py.ModelRunner.load("pi05", "/tmp/m", assets=mixed_pathlike)\n'
-                    'apxinf_py.ModelRunner.load("pi05", "/tmp/m", assets={"a": "/tmp/a", "b": Path("/tmp/b")})\n'
-                    'apxinf_py.ModelRunner.load("pi05", "/tmp/m", assets=None)\n',
+                    'apxinf_py.ActionRunner.load("pi05", "/tmp/m", assets=str_assets)\n'
+                    'apxinf_py.ActionRunner.load("pi05", Path("/tmp/m"), assets=path_assets)\n'
+                    'apxinf_py.ActionRunner.load("pi05", "/tmp/m", assets=pathlike_assets)\n'
+                    'apxinf_py.ActionRunner.load("pi05", "/tmp/m", assets=mixed_assets)\n'
+                    'apxinf_py.ActionRunner.load("pi05", "/tmp/m", assets=mixed_pathlike)\n'
+                    'apxinf_py.ActionRunner.load("pi05", "/tmp/m", assets={"a": "/tmp/a", "b": Path("/tmp/b")})\n'
+                    'apxinf_py.ActionRunner.load("pi05", "/tmp/m", assets=None)\n',
                     encoding="utf-8",
                 )
                 bad_py = mypy_dir / "bad.py"
@@ -586,16 +586,16 @@ class VerificationContractsTest(unittest.TestCase):
                     "from types import MappingProxyType\n"
                     "import apxinf_py\n\n"
                     'm: Mapping[str, str] = MappingProxyType({"k": "/tmp/a"})\n'
-                    'apxinf_py.ModelRunner.load("pi05", "/tmp/m", assets=m)\n'
+                    'apxinf_py.ActionRunner.load("pi05", "/tmp/m", assets=m)\n'
                     'b1: dict[str, int] = {"k": 1}\n'
-                    'apxinf_py.ModelRunner.load("pi05", "/tmp/m", assets=b1)\n'
+                    'apxinf_py.ActionRunner.load("pi05", "/tmp/m", assets=b1)\n'
                     'b2: dict[int, str] = {1: "/tmp/a"}\n'
-                    'apxinf_py.ModelRunner.load("pi05", "/tmp/m", assets=b2)\n'
+                    'apxinf_py.ActionRunner.load("pi05", "/tmp/m", assets=b2)\n'
                     'b3: dict[str, bytes] = {"k": b"/tmp/a"}\n'
-                    'apxinf_py.ModelRunner.load("pi05", "/tmp/m", assets=b3)\n'
+                    'apxinf_py.ActionRunner.load("pi05", "/tmp/m", assets=b3)\n'
                     'b4: dict[str, str | int] = {"k": 1}\n'
-                    'apxinf_py.ModelRunner.load("pi05", "/tmp/m", assets=b4)\n'
-                    'apxinf_py.ModelRunner.load("pi05", "/tmp/m", assets={"k": 1})\n',
+                    'apxinf_py.ActionRunner.load("pi05", "/tmp/m", assets=b4)\n'
+                    'apxinf_py.ActionRunner.load("pi05", "/tmp/m", assets={"k": 1})\n',
                     encoding="utf-8",
                 )
                 env = dict(os.environ)
@@ -660,6 +660,37 @@ class VerificationContractsTest(unittest.TestCase):
             )
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("cross-family", res.stderr)
+
+
+    def test_negative_action_runner_surface_bloat_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_minimal_repo(root)
+            rs_path = root / "crates/apxinf-py/src/lib.rs"
+            pyi_path = root / "crates/apxinf-py/apxinf_py.pyi"
+            rs_path.write_text(
+                rs_path.read_text(encoding="utf-8").replace(
+                    "    fn __repr__(&self) -> String {\n        let [horizon, dim]",
+                    "    fn debug_backdoor(&self) -> usize { 0 }\n\n    fn __repr__(&self) -> String {\n        let [horizon, dim]",
+                ),
+                encoding="utf-8",
+            )
+            pyi_path.write_text(
+                pyi_path.read_text(encoding="utf-8").replace(
+                    "    def __repr__(self) -> str: ...\n\nclass _Calibrator:",
+                    "    def debug_backdoor(self) -> int: ...\n    def __repr__(self) -> str: ...\n\nclass _Calibrator:",
+                ),
+                encoding="utf-8",
+            )
+            res = subprocess.run(
+                [sys.executable, str(REPO_GATE), "--root", str(root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("ActionRunner surface ratchet exceeded", res.stderr)
+            self.assertIn("debug_backdoor", res.stderr)
 
 
 if __name__ == "__main__":

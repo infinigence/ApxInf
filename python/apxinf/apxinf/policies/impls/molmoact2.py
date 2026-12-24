@@ -42,6 +42,7 @@ from typing import Any, Callable, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 
 from ...processors.transforms import has_key, lookup_key
+from .._runner import runner_contract, runner_infer
 from ..registry import register_policy
 
 __all__ = ["MolmoAct2Policy"]
@@ -416,7 +417,7 @@ class MolmoAct2Policy:
                 import apxinf_py
             except ImportError as error:
                 raise ImportError("MolmoAct2Policy requires the native apxinf-py package") from error
-            model_runner = apxinf_py.ModelRunner.load(
+            model_runner = apxinf_py.ActionRunner.load(
                 "molmoact2",
                 model_dir,
                 device=device,
@@ -467,10 +468,11 @@ class MolmoAct2Policy:
         prepared = time.perf_counter()
 
         normalized = np.asarray(
-            self.model_runner.infer_rgb(rgb, "nhwc", token_ids, selected_noise), dtype=np.float32
+            runner_infer(self.model_runner, rgb, "nhwc", token_ids, noise=selected_noise)["actions"],
+            dtype=np.float32,
         )
         model_done = time.perf_counter()
-        width = int(self.model_runner.action_dim)
+        width = int(runner_contract(self.model_runner).action_dim)
         if normalized.shape != (self._horizon, width):
             raise ValueError(f"MolmoAct2 runner returned {normalized.shape}, expected {(self._horizon, width)}")
         if not np.isfinite(normalized).all():
@@ -514,7 +516,7 @@ class MolmoAct2Policy:
         """What the native runner executes right now: ``"unprepared"`` (graph runner before its first call),
         ``"graph"`` (the captured whole-model CUDA graph) or ``"eager"`` (prepared eager: ``execution="eager"``, or the
         fallback of ``"prefer-graph"``; never the unprepared raw path)."""
-        mode = getattr(self.model_runner, "execution_mode", None)
+        mode = getattr(runner_contract(self.model_runner), "execution_mode", None)
         return str(mode() if callable(mode) else mode) if mode is not None else "unknown"
 
     @property

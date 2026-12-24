@@ -49,7 +49,7 @@ def test_public_variant_reaches_native_unchanged(tmp_path, monkeypatch, family, 
         captured.update(kwargs)
         raise ReachedNative
 
-    monkeypatch.setitem(sys.modules, 'apxinf_py', SimpleNamespace(ModelRunner=SimpleNamespace(load=load)))
+    monkeypatch.setitem(sys.modules, 'apxinf_py', SimpleNamespace(ActionRunner=SimpleNamespace(load=load)))
     options = {'calibration': tmp_path / 'calibration.json'} if family == 'gr00t' and variant == 'fp8_static' else {}
     with pytest.raises(ReachedNative):
         AutoPolicy.from_pretrained(tmp_path, model_variant=variant, **options)

@@ -116,8 +116,11 @@ __all__ = [
     "CANONICAL_STATE_KEY",
     "CANONICAL_PROMPT_KEY",
     # bindings (lazy)
+    "ActionRunner",
+    "ActionContract",
     "ModelRunner",
     "SpeechRunner",
+    "AsrRunner",
     # processor steps
     "ProcessorStep",
     "Pipeline",
@@ -133,13 +136,27 @@ __version__ = "0.1.0"
 
 
 def __getattr__(name: str):
-    # Re-export the compiled binding's ModelRunner under the single ``apxinf`` facade,
+    # Re-export compiled binding handles under the single ``apxinf`` facade,
     # lazily — so ``import apxinf`` (processor / offline use) never imports
-    # ``apxinf_py`` / touches CUDA. Only ``apxinf.ModelRunner`` access pulls it in.
-    if name == "ModelRunner":
-        from apxinf_py import ModelRunner
+    # ``apxinf_py`` / touches CUDA.
+    if name == "ActionRunner":
+        from apxinf_py import ActionRunner
 
-        return ModelRunner
+        return ActionRunner
+    if name == "ActionContract":
+        from apxinf_py import ActionContract
+
+        return ActionContract
+    if name == "ModelRunner":
+        import warnings
+        from apxinf_py import ActionRunner
+
+        warnings.warn(
+            "apxinf.ModelRunner is deprecated; use apxinf.ActionRunner instead",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return ActionRunner
     if name == "SpeechRunner":
         from apxinf_py import SpeechRunner
 

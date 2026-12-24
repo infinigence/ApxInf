@@ -105,7 +105,7 @@ def test_autopolicy_loads_shared_runner_with_required_planner_asset(config, tmp_
     def load(*args, **kwargs):
         calls.append((args, kwargs))
         return Runner()
-    monkeypatch.setitem(apxinf.__dict__, "ModelRunner", SimpleNamespace(load=load))
+    monkeypatch.setitem(apxinf.__dict__, "ActionRunner", SimpleNamespace(load=load))
     monkeypatch.setattr(qwen_drive, "_Tokenizer", Tokenizer)
     p = AutoPolicy.from_pretrained(tmp_path, planner=tmp_path / "rl", num_steps=6)
     assert isinstance(p, QwenDrivePolicy)
@@ -120,7 +120,7 @@ def test_omitted_steps_fall_back_to_the_checkpoint_default(config, tmp_path, mon
     # Without num_steps the config value has to reach the native call, not a
     # hardcoded default on either side of the binding.
     (tmp_path / "config.json").write_text(json.dumps(config))
-    monkeypatch.setitem(apxinf.__dict__, "ModelRunner", SimpleNamespace(load=lambda *a, **k: Runner()))
+    monkeypatch.setitem(apxinf.__dict__, "ActionRunner", SimpleNamespace(load=lambda *a, **k: Runner()))
     monkeypatch.setattr(qwen_drive, "_Tokenizer", Tokenizer)
     p = AutoPolicy.from_pretrained(tmp_path, planner=tmp_path / "rl")
     assert p.num_steps == config["num_inference_steps"]
@@ -154,8 +154,8 @@ def test_invalid_steps_and_noise_fail_before_execution(config):
 
 def test_native_planning_uses_shared_runner():
     native = pytest.importorskip("apxinf_py")
-    assert hasattr(native.ModelRunner, "_infer_preprocessed")
-    assert not hasattr(native.ModelRunner, "_infer_planning")
+    assert hasattr(native._ActionDiagnostics, "infer_preprocessed")
+    assert not hasattr(native.ActionRunner, "_infer_planning")
     assert not hasattr(native, "QwenDriveModel")
 
 
@@ -234,7 +234,7 @@ def _check_raw_resize_fallback(config, monkeypatch, dimension=None, limit=None):
 
 def test_native_rgb_pack_rejects_invalid_inputs():
     native = pytest.importorskip("apxinf_py")
-    pack = native.ModelRunner._pack_rgb_u8_frames
+    pack = native._ActionDiagnostics.pack_rgb_u8_frames
     for frames in ([], [np.zeros(3, np.float32)], [np.zeros((1, 3), np.uint8)],
                    [np.arange(6, dtype=np.uint8)[::2]], [np.zeros(0, np.uint8)],
                    [np.zeros(1, np.uint8)] * 65536):

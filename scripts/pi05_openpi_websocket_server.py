@@ -297,7 +297,7 @@ def main() -> None:
             action_horizon,
             args.token_count,
         )
-        handle = apxinf_py.ModelRunner.random(
+        handle = apxinf_py._ActionDiagnostics.random(
             model=(args.model_type or "pi05"),
             device=args.device,
             model_variant=args.model_variant,

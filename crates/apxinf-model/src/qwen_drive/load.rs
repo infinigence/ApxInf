@@ -67,5 +67,5 @@ pub(crate) fn load_registered(
     let backbone = BackboneDeviceWeights::from_maps(&config, vlm, &*backend)?;
     let planner = ExpertDeviceWeights::from_weights(&config, expert, &*backend)?;
     let model = QwenDriveModel::new(config, cuda, backbone, planner);
-    Ok(LoadedModel::Vla(Box::new(QwenDriveModelRunner::new(model))))
+    Ok(LoadedModel::Action(Box::new(QwenDriveModelRunner::new(model))))
 }
