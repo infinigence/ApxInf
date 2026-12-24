@@ -97,6 +97,81 @@ apx_hmx_f16_tile_nobias:
 }
 .size apx_hmx_f16_tile_nobias, .-apx_hmx_f16_tile_nobias
 
+/* v79 HMX fp16 tile matmul for 33..64 K-tiles (splits 16-bit mxmem range).
+ *   void apx_hmx_f16_tile2_nobias(const void *act, const void *wt,
+ *                                 uint32_t ctrl2, void *out);
+ * Hexagon C calling convention: R0=act, R1=wt, R2=ctrl2, R3=out.
+ */
+.p2align 4,,15
+.global apx_hmx_f16_tile2_nobias
+.hidden apx_hmx_f16_tile2_nobias
+.type apx_hmx_f16_tile2_nobias, @function
+apx_hmx_f16_tile2_nobias:
+{
+    R4 = ##0xFFFF
+    R5 = #0
+    mxclracc.hf
+}
+{
+    activation.hf = mxmem(R0, R4):deep
+    weight.hf = mxmem(R1, R4)
+}
+{
+    R0 = add(R0, ##65536)
+    R1 = add(R1, ##65536)
+}
+{
+    activation.hf = mxmem(R0, R2):deep
+    weight.hf = mxmem(R1, R2)
+}
+{
+    mxmem(R3, R5):after.hf = acc
+}
+{
+    jumpr R31
+}
+.size apx_hmx_f16_tile2_nobias, .-apx_hmx_f16_tile2_nobias
+
+/* Tight hardware loop for QK^T (K=4 tiles = 8192 B per key block).
+ *   void apx_hmx_f16_qk_row(const void *qa_g, const void *kw,
+ *                           void *sp_g, uint32_t hl_nblk);
+ * Requires hl_nblk > 0.
+ */
+.p2align 4,,15
+.global apx_hmx_f16_qk_row
+.hidden apx_hmx_f16_qk_row
+.type apx_hmx_f16_qk_row, @function
+apx_hmx_f16_qk_row:
+{
+    R4 = ##8191
+    R5 = #0
+    R6 = #8192
+    R7 = #2048
+}
+{
+    loop0(.Lqk_row_loop, R3)
+}
+.falign
+.Lqk_row_loop:
+{
+    mxclracc.hf
+}
+{
+    activation.hf = mxmem(R0, R4):deep
+    weight.hf = mxmem(R1, R4)
+}
+{
+    mxmem(R2, R5):after.hf = acc
+}
+{
+    R1 = add(R1, R6)
+    R2 = add(R2, R7)
+}:endloop0
+{
+    jumpr R31
+}
+.size apx_hmx_f16_qk_row, .-apx_hmx_f16_qk_row
+
 .p2align 4,,15
 .global apx_hmx_f16_store
 .hidden apx_hmx_f16_store

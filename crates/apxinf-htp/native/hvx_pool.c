@@ -2405,7 +2405,7 @@ static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
         apx_prof[19] += HAP_perf_get_time_us() - _ft0;
 
         /* Collect causally active (kh, sub_half) waves for this KV block. */
-        struct apx_hmx_flash_wave waves[4];
+        struct apx_hmx_flash_wave waves[8];
         unsigned na = 0u;
         for (unsigned kh = 0; kh < 2u; ++kh) {
             for (unsigned h0 = 0; h0 < fp.nh; h0 += APX_HMX_FLASH_SUB_NH) {
@@ -2419,7 +2419,7 @@ static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
                 waves[na] = (struct apx_hmx_flash_wave){
                     .kh = kh, .h0 = h0, .nh_w = nh_w, .buf = na & 1u,
                     .wave_nblk = (vis_in + 31u) >> 5u, .k0 = k0, .klen = klen,
-                    .o_off = fp.o_off[0],
+                    .o_off = fp.o_off[na & 1u],
                 };
                 ++na;
             }
@@ -2499,9 +2499,6 @@ static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
             dma_inflight = 1;
         }
 
-        if (na >= 2u)
-            waves[na - 1u].o_off = fp.sp_off[waves[na - 2u].buf];
-
         if (na == 1u) {
             /* Stage 22: SOFT(0) -> PV(0) */
             _ft0 = HAP_perf_get_time_us();
@@ -2577,12 +2574,35 @@ static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
             apx_prof[22] += HAP_perf_get_time_us() - _ft0;
 
             for (unsigned wi = 0; wi + 1u < na; ++wi) {
-                /* Stage 22: PV(wi) || SOFT(wi+1) */
+                /* Fused steady-state: HMX PV(wi)+QK(wi+2) || HVX OACC(wi-1)+SOFT(wi+1).
+                 * Disjoint double-buffers: sp[wi&1], o[wi&1] owned by HMX;
+                 * o[(wi-1)&1] read by OACC(wi-1), sp[(wi+1)&1] owned by SOFT(wi+1). */
                 _ft0 = HAP_perf_get_time_us();
-                if (apx_hmx_flash_submit_pv(vt, &fp, &waves[wi])) {
+                const struct apx_hmx_flash_wave *fw_qk =
+                    (wi + 2u < na) ? &waves[wi + 2u] : NULL;
+                if (apx_hmx_flash_submit_pv_qk(vt, &fp, &waves[wi], fw_qk)) {
                     hmx_unavailable = 1;
                     if (dma_inflight) (void)apx_hmx_dma_wait();
                     return 0;
+                }
+                if (wi > 0u) {
+                    const unsigned to = waves[wi - 1u].nh_w * 128u;
+                    for (unsigned i = 1; i < lanes; ++i) {
+                        struct worker *w = &workers[i - 1];
+                        w->err = 0;
+                        w->job = (struct job){.kind = JOB_HMX_FLASH_OACC, .actv = vt,
+                                              .fplan = &fp, .fwave = &waves[wi - 1u],
+                                              .first = hmx_lane_unit(to, i),
+                                              .end = hmx_lane_unit(to, i + 1)};
+                        pool_wake_worker(w);
+                    }
+                    apx_hmx_flash_oacc_range(vt, &fp, &waves[wi - 1u], 0u, hmx_lane_unit(to, 1));
+                    __asm__ volatile("syncht" ::: "memory");
+                    if (!hmg_join()) {
+                        (void)apx_hmx_wait();
+                        if (dma_inflight) (void)apx_hmx_dma_wait();
+                        return 0;
+                    }
                 }
                 const unsigned ts = waves[wi + 1u].nh_w * 128u;
                 for (unsigned i = 1; i < lanes; ++i) {
@@ -2603,45 +2623,34 @@ static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
                 }
                 __asm__ volatile("syncht" ::: "memory");
                 apx_prof[22] += HAP_perf_get_time_us() - _ft0;
-
-                /* Stage 23: QK(wi+2) || OACC(wi), or PV(na-1) || OACC(na-2) */
-                _ft0 = HAP_perf_get_time_us();
-                if (wi + 2u < na) {
-                    if (apx_hmx_flash_submit_qk(vt, &fp, &waves[wi + 2u])) {
-                        hmx_unavailable = 1;
-                        if (dma_inflight) (void)apx_hmx_dma_wait();
-                        return 0;
-                    }
-                } else {
-                    if (apx_hmx_flash_submit_pv(vt, &fp, &waves[na - 1u])) {
-                        hmx_unavailable = 1;
-                        if (dma_inflight) (void)apx_hmx_dma_wait();
-                        return 0;
-                    }
-                }
-                const unsigned to = waves[wi].nh_w * 128u;
-                for (unsigned i = 1; i < lanes; ++i) {
-                    struct worker *w = &workers[i - 1];
-                    w->err = 0;
-                    w->job = (struct job){.kind = JOB_HMX_FLASH_OACC, .actv = vt,
-                                          .fplan = &fp, .fwave = &waves[wi],
-                                          .first = hmx_lane_unit(to, i),
-                                          .end = hmx_lane_unit(to, i + 1)};
-                    pool_wake_worker(w);
-                }
-                apx_hmx_flash_oacc_range(vt, &fp, &waves[wi], 0u, hmx_lane_unit(to, 1));
-                __asm__ volatile("syncht" ::: "memory");
-                if (!hmg_join() || apx_hmx_wait()) {
-                    hmx_unavailable = 1;
-                    if (dma_inflight) (void)apx_hmx_dma_wait();
-                    return 0;
-                }
-                __asm__ volatile("syncht" ::: "memory");
-                apx_prof[23] += HAP_perf_get_time_us() - _ft0;
             }
 
-            /* Stage 23 (tail): OACC(na-1) reading from waves[na-1].o_off */
+            /* Epilogue: HMX PV(na-1) || HVX OACC(na-2), then HVX OACC(na-1). */
             _ft0 = HAP_perf_get_time_us();
+            if (apx_hmx_flash_submit_pv(vt, &fp, &waves[na - 1u])) {
+                hmx_unavailable = 1;
+                if (dma_inflight) (void)apx_hmx_dma_wait();
+                return 0;
+            }
+            const unsigned to_prev = waves[na - 2u].nh_w * 128u;
+            for (unsigned i = 1; i < lanes; ++i) {
+                struct worker *w = &workers[i - 1];
+                w->err = 0;
+                w->job = (struct job){.kind = JOB_HMX_FLASH_OACC, .actv = vt,
+                                      .fplan = &fp, .fwave = &waves[na - 2u],
+                                      .first = hmx_lane_unit(to_prev, i),
+                                      .end = hmx_lane_unit(to_prev, i + 1)};
+                pool_wake_worker(w);
+            }
+            apx_hmx_flash_oacc_range(vt, &fp, &waves[na - 2u], 0u, hmx_lane_unit(to_prev, 1));
+            __asm__ volatile("syncht" ::: "memory");
+            if (!hmg_join() || apx_hmx_wait()) {
+                hmx_unavailable = 1;
+                if (dma_inflight) (void)apx_hmx_dma_wait();
+                return 0;
+            }
+            __asm__ volatile("syncht" ::: "memory");
+
             const unsigned to_last = waves[na - 1u].nh_w * 128u;
             for (unsigned i = 1; i < lanes; ++i) {
                 struct worker *w = &workers[i - 1];

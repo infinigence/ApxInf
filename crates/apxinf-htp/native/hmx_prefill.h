@@ -62,9 +62,9 @@ struct apx_hmx_gqa_plan {
 
 /* VTCM-tiled UDMA-overlapped HMX FlashAttention-2 / FlashDecoding geometry. */
 enum {
-    APX_HMX_FLASH_PREFILL_BKV = 768u,
-    APX_HMX_FLASH_PREFILL_BNBLK = 24u,
-    APX_HMX_FLASH_SUB_NH = 4u,
+    APX_HMX_FLASH_PREFILL_BKV = 1408u,
+    APX_HMX_FLASH_PREFILL_BNBLK = 44u,
+    APX_HMX_FLASH_SUB_NH = 2u,
     APX_HMX_FLASH_DEC_BKV = 1024u,
     APX_HMX_FLASH_DEC_BNBLK = 32u,
 };
@@ -204,6 +204,10 @@ APX_HMX_HIDDEN int apx_hmx_flash_submit_qk(uint8_t *vt,
 APX_HMX_HIDDEN int apx_hmx_flash_submit_pv(uint8_t *vt,
                                            const struct apx_hmx_flash_plan *fp,
                                            const struct apx_hmx_flash_wave *fw);
+APX_HMX_HIDDEN int apx_hmx_flash_submit_pv_qk(uint8_t *vt,
+                                              const struct apx_hmx_flash_plan *fp,
+                                              const struct apx_hmx_flash_wave *fw_pv,
+                                              const struct apx_hmx_flash_wave *fw_qk);
 APX_HMX_HIDDEN int apx_hmx_flash_dec_submit_qk(uint8_t *vt,
                                                const struct apx_hmx_flash_plan *fp,
                                                unsigned k_nblk);

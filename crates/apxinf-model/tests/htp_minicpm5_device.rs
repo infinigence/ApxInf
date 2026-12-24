@@ -365,17 +365,23 @@ fn minicpm5_native_htp_ppl_corpus() -> Result<(), Box<dyn std::error::Error>> {
     }
     flush(&mut name, &mut body, &mut raw_docs);
     assert!(!raw_docs.is_empty(), "corpus file has no documents");
+    let max_len = std::env::var("APXINF_MINICPM5_PPL_MAX_LEN")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(512);
     for (label, doc) in &raw_docs {
         let mut tokens = tokenizer.encode_with_special_tokens(doc, true)?;
         assert!(tokens.len() >= 128, "doc {label} tokenized to {} < 128", tokens.len());
-        if tokens.len() > 512 {
-            tokens.truncate(512);
+        if tokens.len() > max_len {
+            tokens.truncate(max_len);
         }
         docs.push((label.clone(), tokens));
     }
 
     let options = LoadOptions {
         model_name: Some("minicpm5".into()),
+        max_context: if max_len > 512 { Some(max_len.next_power_of_two()) } else { None },
         ..Default::default()
     };
     let mut loaded = AutoModel::load_model(Device::Htp, &path, &options)?;
