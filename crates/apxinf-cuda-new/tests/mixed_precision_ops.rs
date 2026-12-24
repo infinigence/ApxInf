@@ -3,18 +3,18 @@ use apxinf_core::{DType, Shape, Tensor};
 use apxinf_cuda_new::*;
 use half::bf16;
 fn f32_tensor(values: &[f32]) -> Tensor {
-    let buffer = CudaBuffer::alloc(values.len() * 4, 0).unwrap();
-    buffer
-        .copy_from_host(
-            &values
-                .iter()
-                .flat_map(|v| v.to_ne_bytes())
-                .collect::<Vec<_>>(),
+    let bytes: Vec<_> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    transfers::to_cuda(
+        &Tensor::from_raw(
+            Shape::new(vec![1, values.len()]),
+            DType::F32,
+            apxinf_core::Device::Cpu,
+            bytes,
         )
-        .unwrap();
-    buffer
-        .as_tensor(Shape::new(vec![1, values.len()]), DType::F32)
-        .unwrap()
+        .unwrap(),
+        0,
+    )
+    .unwrap()
 }
 fn read(t: &Tensor) -> Vec<f32> {
     let mut b = vec![0; t.size_in_bytes()];
@@ -33,15 +33,15 @@ fn read(t: &Tensor) -> Vec<f32> {
     }
 }
 fn bf_tensor(shape: Vec<usize>, values: &[f32]) -> Tensor {
-    let b = CudaBuffer::alloc(values.len() * 2, 0).unwrap();
-    b.copy_from_host(
-        &values
-            .iter()
-            .flat_map(|v| bf16::from_f32(*v).to_bits().to_ne_bytes())
-            .collect::<Vec<_>>(),
+    let bytes: Vec<_> = values
+        .iter()
+        .flat_map(|v| bf16::from_f32(*v).to_bits().to_ne_bytes())
+        .collect();
+    transfers::to_cuda(
+        &Tensor::from_raw(Shape::new(shape), DType::BF16, apxinf_core::Device::Cpu, bytes).unwrap(),
+        0,
     )
-    .unwrap();
-    b.as_tensor(Shape::new(shape), DType::BF16).unwrap()
+    .unwrap()
 }
 #[test]
 fn recurrence_preserves_f64_state_and_graph_ownership() {
@@ -116,7 +116,7 @@ fn staged_rgb_preserves_every_byte_rounding_boundary() {
     let ctx = CudaContext::new(0).unwrap();
     let bytes: Vec<u8> = (0..16 * 16 * 3).map(|i| (i % 256) as u8).collect();
     let input = CudaBuffer::alloc(bytes.len(), 0).unwrap();
-    input.copy_from_host(&bytes).unwrap();
+    input.copy_from_host_on(&bytes, ctx.stream()).unwrap();
     let mut out = bf_tensor(vec![256, 3], &vec![0.; 768]);
     let mut args = GatherArgs::rgb_to_patches(
         &input,

@@ -10,9 +10,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use apxinf_core::storage::GpuStorageHandle;
-use apxinf_core::{DType, Error, Result, Shape, Storage, Tensor};
-use apxinf_cuda_new::{CudaContext as Context, ExecutionSession, ops, transfers};
+use apxinf_core::{DType, Error, Result, Shape, Tensor};
+use apxinf_cuda_new::{CudaBuffer, CudaContext as Context, ExecutionSession, ops, transfers};
 use half::bf16;
 
 use super::code_predictor::{PredictorGraph, PredictorState, predictor_body, predictor_margins};
@@ -895,23 +894,14 @@ fn prefix_view(tensor: &Tensor, bytes: usize) -> Result<Tensor> {
             "dram warm view: {bytes} bytes not 16-byte aligned"
         )));
     }
-    let Storage::Gpu { device, handle } = tensor.storage() else {
-        return Err(Error::Other("dram warm view: tensor is not on CUDA".into()));
-    };
-    let device = *device;
-    // SAFETY: 视图起点是原句柄的基址，长度只到 `bytes`（≤ 原 len）；
-    // owner 原样克隆，原分配活到最后一个句柄释放，与视图同寿命。
-    let view =
-        unsafe { GpuStorageHandle::from_raw_parts(handle.ptr(), bytes, handle.owner().cloned()) };
-    Ok(Tensor::from_raw_parts(
-        Shape::new(vec![bytes / 2]),
-        DType::BF16,
-        device,
-        Storage::Gpu {
-            device,
-            handle: view,
-        },
-    ))
+    let buffer = CudaBuffer::from_tensor(tensor).map_err(|err| {
+        Error::Other(format!("dram warm view: tensor is not on CUDA ({err})"))
+    })?;
+    buffer
+        .view(0, bytes)
+        .map_err(Error::Cuda)?
+        .as_tensor(Shape::new(vec![bytes / 2]), DType::BF16)
+        .map_err(Error::Cuda)
 }
 
 /// 首帧预捕获的一次性代价拆账，`prewarm_first_frame` 的返回值。

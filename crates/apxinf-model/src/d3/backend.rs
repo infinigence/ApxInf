@@ -8,7 +8,9 @@ pub(crate) fn upload(ctx: &CudaContext, tensor: &Tensor) -> Result<Tensor> {
         return Err(Error::Other("d3 upload expects a CPU tensor".into()));
     };
     let buffer = CudaBuffer::alloc(bytes.len().max(1), ctx.device_id()).map_err(Error::Cuda)?;
-    buffer.copy_from_host(bytes).map_err(Error::Cuda)?;
+    buffer
+        .copy_from_host_on(bytes, ctx.stream())
+        .map_err(Error::Cuda)?;
     buffer
         .as_tensor(Shape::new(tensor.shape().dims().to_vec()), tensor.dtype())
         .map_err(Error::Cuda)
@@ -22,7 +24,7 @@ pub(crate) fn zeros(
     let shape = shape.into();
     let bytes = shape.iter().product::<usize>() * dtype.size_in_bytes();
     let buffer = CudaBuffer::alloc(bytes.max(1), ctx.device_id()).map_err(Error::Cuda)?;
-    buffer.zero().map_err(Error::Cuda)?;
+    buffer.zero_async(ctx.stream()).map_err(Error::Cuda)?;
     buffer
         .as_tensor(Shape::new(shape), dtype)
         .map_err(Error::Cuda)
@@ -60,14 +62,13 @@ pub(crate) fn view_at(
 }
 
 pub(crate) fn copy_i32(ctx: &CudaContext, tensor: &Tensor, values: &[i32]) -> Result<()> {
-    let _ = ctx;
     let bytes = values
         .iter()
         .flat_map(|value| value.to_le_bytes())
         .collect::<Vec<_>>();
     CudaBuffer::from_tensor(tensor)
         .map_err(Error::Cuda)?
-        .copy_from_host(&bytes)
+        .copy_from_host_on(&bytes, ctx.stream())
         .map_err(Error::Cuda)
 }
 

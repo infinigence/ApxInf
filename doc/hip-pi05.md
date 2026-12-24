@@ -27,7 +27,7 @@ device as well as everything below it:
 The copies are deliberate: a change made for the CUDA implementation (its FP8
 schedule, say) cannot alter HIP's results, and the reverse. Agreement between
 the two comes from passing the same accuracy fixtures, not from shared code, and
-`scripts/check_model_family_boundaries.sh` enforces that neither imports the
+`verification/checks/model_family_boundaries.sh` enforces that neither imports the
 other. Frontend overrides arrive in `LoadOptions::config`, typed as
 `pi05::Pi05Config` (Python passes view/horizon overrides through it); `AutoModel`
 converts that into `hip_pi05::Config` before calling the port, so the conversion

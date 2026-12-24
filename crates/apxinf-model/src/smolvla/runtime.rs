@@ -114,7 +114,7 @@ impl SmolVlaModelRunner {
         )
         .map_err(Error::Cuda)?;
         token_ids
-            .copy_from_host(&token_bytes)
+            .copy_from_host_on(&token_bytes, self.model.backend().context().stream())
             .map_err(Error::Cuda)?;
         let noise = self.noise(request.initial_latent)?;
         let (tensor, timing) = self
@@ -266,7 +266,14 @@ impl SmolVlaCapturedGraph {
 
         let raw_images = match spec.image_layout {
             Some(_) => {
-                Some(DeviceBuffer::alloc_zeros(image_bytes, device_id).map_err(Error::Cuda)?)
+                Some(
+                    DeviceBuffer::alloc_zeros_async(
+                        image_bytes,
+                        device_id,
+                        backend.context().stream(),
+                    )
+                    .map_err(Error::Cuda)?,
+                )
             }
             None => None,
         };
@@ -285,7 +292,9 @@ impl SmolVlaCapturedGraph {
             ],
             model.dtype(),
         ))?;
-        let token_ids = DeviceBuffer::alloc_zeros(token_bytes, device_id).map_err(Error::Cuda)?;
+        let token_ids =
+            DeviceBuffer::alloc_zeros_async(token_bytes, device_id, backend.context().stream())
+                .map_err(Error::Cuda)?;
         let normal_generator = backend.create_normal_generator(noise.clone())?;
         let time_embeddings = model.time_embeddings()?;
         let layout = spec.image_layout.unwrap_or(ImageLayout::Nhwc);
@@ -417,7 +426,9 @@ impl SmolVlaCapturedGraph {
                         "SmolVLA graph image layout does not match prepared input".into(),
                     ));
                 }
-                raw_images.copy_from_host(bytes).map_err(Error::Cuda)?;
+                raw_images
+                    .copy_from_host_on(bytes, self.model.backend().context().stream())
+                    .map_err(Error::Cuda)?;
             }
         }
         let token_bytes = observation
@@ -427,7 +438,7 @@ impl SmolVlaCapturedGraph {
             .collect::<Vec<_>>();
         self.inputs
             .token_ids
-            .copy_from_host(&token_bytes)
+            .copy_from_host_on(&token_bytes, self.model.backend().context().stream())
             .map_err(Error::Cuda)?;
         let state = self.model.prepare_state(observation)?;
         transfers::copy_cpu_to_cuda(&state, &self.inputs.state)?;

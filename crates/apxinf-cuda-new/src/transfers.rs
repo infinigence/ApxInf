@@ -15,7 +15,7 @@ pub fn to_cuda(tensor: &Tensor, device_id: usize) -> Result<Tensor> {
         .as_cpu()
         .ok_or_else(|| Error::Other("expected CPU storage".into()))?;
     let buffer = CudaBuffer::alloc(bytes.len(), device_id).map_err(Error::Cuda)?;
-    buffer.copy_from_host(bytes).map_err(Error::Cuda)?;
+    copy_host_to_device(device_id, bytes, buffer.ptr() as usize).map_err(Error::Cuda)?;
     Ok(buffer.into_tensor(tensor.shape().clone(), tensor.dtype()))
 }
 

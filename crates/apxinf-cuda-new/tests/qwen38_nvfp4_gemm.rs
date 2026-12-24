@@ -58,7 +58,9 @@ fn upload(ctx: &CudaContext, host: &Tensor) -> Tensor {
         _ => panic!("expected a CPU tensor"),
     };
     let buffer = CudaBuffer::alloc(bytes, ctx.device_id()).unwrap();
-    buffer.copy_from_host(&cpu[..bytes]).unwrap();
+    buffer
+        .copy_from_host_on(&cpu[..bytes], ctx.stream())
+        .unwrap();
     buffer
         .as_tensor(Shape::new(host.shape().dims().to_vec()), host.dtype())
         .unwrap()

@@ -6,7 +6,7 @@ fn upload(ctx: &CudaContext, values: &[f32], dims: Vec<usize>) -> Tensor {
         half::bf16::from_f32(*value).to_bits().to_le_bytes()
     }).collect();
     let buffer = CudaBuffer::alloc(bytes.len(), ctx.device_id()).unwrap();
-    buffer.copy_from_host(&bytes).unwrap();
+    buffer.copy_from_host_on(&bytes, ctx.stream()).unwrap();
     buffer.as_tensor(Shape::new(dims), DType::BF16).unwrap()
 }
 

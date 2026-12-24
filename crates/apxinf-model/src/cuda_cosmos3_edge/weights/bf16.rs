@@ -6,7 +6,7 @@
 use super::host::Store;
 use std::path::Path;
 
-use crate::cuda_cosmos3_edge::backend::CudaBuffer;
+use crate::cuda_cosmos3_edge::backend::transfers;
 use apxinf_core::{Device, Error, Result, Shape, Tensor};
 
 const WIDTH: usize = 2048;
@@ -317,15 +317,7 @@ pub(in crate::cuda_cosmos3_edge) fn upload(tensor: &Tensor, device: usize) -> Re
     if tensor.device() != Device::Cpu {
         return Err(Error::Other("Cosmos3 upload requires host weights".into()));
     }
-    let buffer = CudaBuffer::alloc(tensor.size_in_bytes(), device).map_err(Error::Cuda)?;
-    let bytes = tensor
-        .storage()
-        .as_cpu()
-        .ok_or_else(|| Error::Other("missing host weight storage".into()))?;
-    buffer.copy_from_host(bytes).map_err(Error::Cuda)?;
-    buffer
-        .as_tensor(tensor.shape().clone(), tensor.dtype())
-        .map_err(Error::Cuda)
+    transfers::to_cuda(tensor, device)
 }
 
 fn pack_conv(tensor: &Tensor) -> Result<Tensor> {

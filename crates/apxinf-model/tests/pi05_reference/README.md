@@ -149,7 +149,7 @@ verified accuracy improvements; do not lower them or substitute easier inputs.
 
 The [GPU workflow](../../../../.github/workflows/pi05-reference-gpu.yml) only has
 `workflow_dispatch`; opening or updating a PR does **not** start GPU jobs.
-The [portable workflow](../../../../.github/workflows/pi05-reference.yml) runs
+The [portable workflow](../../../../.github/workflows/ci-cpu.yml) runs
 CPU tests and the monotonic-policy check automatically for PRs.
 
 For GPU dispatch, an administrator must first:

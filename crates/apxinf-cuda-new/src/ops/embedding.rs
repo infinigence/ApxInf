@@ -270,10 +270,10 @@ mod tests {
             })
             .collect();
         let table = CudaBuffer::alloc(table_host.len(), 0).unwrap();
-        table.copy_from_host(&table_host).unwrap();
+        table.copy_from_host_on(&table_host, ctx.stream()).unwrap();
         let ids_host: Vec<u8> = (0..SEQ).flat_map(|_| 1u32.to_ne_bytes()).collect();
         let ids = CudaBuffer::alloc(ids_host.len(), 0).unwrap();
-        ids.copy_from_host(&ids_host).unwrap();
+        ids.copy_from_host_on(&ids_host, ctx.stream()).unwrap();
         let output = CudaBuffer::alloc_zeros(SEQ * DIM * 2, 0).unwrap();
         lookup_into(
             &ctx,

@@ -3,7 +3,7 @@
 use super::host::Store;
 use std::path::Path;
 
-use crate::cuda_cosmos_policy::backend::CudaBuffer;
+use crate::cuda_cosmos_policy::backend::transfers;
 use apxinf_core::{Device, Error, Result, Shape, Tensor};
 
 pub(in crate::cuda_cosmos_policy) struct Linear {
@@ -258,15 +258,7 @@ pub(in crate::cuda_cosmos_policy) fn upload(tensor: &Tensor, device: usize) -> R
             "Cosmos Policy upload requires host weights".into(),
         ));
     }
-    let buffer = CudaBuffer::alloc(tensor.size_in_bytes(), device).map_err(Error::Cuda)?;
-    let bytes = tensor
-        .storage()
-        .as_cpu()
-        .ok_or_else(|| Error::Other("missing host weight storage".into()))?;
-    buffer.copy_from_host(bytes).map_err(Error::Cuda)?;
-    buffer
-        .as_tensor(tensor.shape().clone(), tensor.dtype())
-        .map_err(Error::Cuda)
+    transfers::to_cuda(tensor, device)
 }
 
 fn pack_conv(tensor: &Tensor) -> Result<Tensor> {

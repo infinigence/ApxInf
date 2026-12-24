@@ -200,7 +200,7 @@ with `APXINF_WALLOSS_NO_GRAPH=1` to exercise graph and eager operation.
 The benchmark also checks effective execution mode via the profiled public
 entry point, even without `--profile`. It rejects a graph-labelled run that
 actually fell back to eager. This extra validation runs outside timed samples;
-`tests/test_bench_walloss.py` covers the CLI behavior without requiring a GPU.
+`verification/integration/benchmarks/test_bench_walloss.py` covers the CLI behavior without requiring a GPU.
 
 Follow-up verification on Jetson AGX Thor (sm_110, CUDA 13.2):
 

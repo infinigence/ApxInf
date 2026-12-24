@@ -131,7 +131,8 @@ impl Pi05PreparedInference {
                             bytes.len()
                         )));
                     }
-                    raw.copy_from_host(bytes).map_err(Error::Cuda)?;
+                    raw.copy_from_host_on(bytes, self.backend.stream())
+                        .map_err(Error::Cuda)?;
                     None
                 }
             },
@@ -157,7 +158,7 @@ impl Pi05PreparedInference {
                 self.normal_generator.borrow_mut().generate(rng)?;
             }
         }
-        copy_token_ids(&inputs.token_ids, &observation.token_ids)?;
+        copy_token_ids(&self.backend, &inputs.token_ids, &observation.token_ids)?;
         Ok(())
     }
 
@@ -370,8 +371,9 @@ impl Pi05ModelRunner {
             &Tensor::zeros(noise_shape(&self.config), dtype),
         )?;
         let normal_generator = backend::create_normal_generator(&self.backend, noise.clone())?;
-        let token_ids = DeviceBuffer::alloc_zeros(spec.token_count * 4, cuda.device_id())
-            .map_err(Error::Cuda)?;
+        let token_ids =
+            DeviceBuffer::alloc_zeros_async(spec.token_count * 4, cuda.device_id(), cuda.stream())
+                .map_err(Error::Cuda)?;
         Ok(PreparedBuffers {
             patches,
             noise,
@@ -427,7 +429,13 @@ impl Pi05ModelRunner {
         let raw_images = spec
             .image_layout
             .is_some()
-            .then(|| DeviceBuffer::alloc_zeros(image_bytes(&self.config), cuda.device_id()))
+            .then(|| {
+                DeviceBuffer::alloc_zeros_async(
+                    image_bytes(&self.config),
+                    cuda.device_id(),
+                    cuda.stream(),
+                )
+            })
             .transpose()
             .map_err(Error::Cuda)?;
         let inputs = self.prepare_eager_inputs(spec, patches, noise, token_ids, raw_images)?;
@@ -487,8 +495,12 @@ impl Pi05ModelRunner {
             None => {
                 let raw_images = if raw_rgb {
                     Some(
-                        DeviceBuffer::alloc_zeros(image_bytes(&self.config), cuda.device_id())
-                            .map_err(Error::Cuda)?,
+                        DeviceBuffer::alloc_zeros_async(
+                            image_bytes(&self.config),
+                            cuda.device_id(),
+                            cuda.stream(),
+                        )
+                        .map_err(Error::Cuda)?,
                     )
                 } else {
                     None
@@ -661,12 +673,14 @@ fn validate_image_bytes(config: &Pi05Config, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn copy_token_ids(buffer: &DeviceBuffer, token_ids: &[u32]) -> Result<()> {
+fn copy_token_ids(ctx: &Context, buffer: &DeviceBuffer, token_ids: &[u32]) -> Result<()> {
     let bytes = token_ids
         .iter()
         .flat_map(|value| value.to_ne_bytes())
         .collect::<Vec<_>>();
-    buffer.copy_from_host(&bytes).map_err(Error::Cuda)
+    buffer
+        .copy_from_host_on(&bytes, ctx.stream())
+        .map_err(Error::Cuda)
 }
 
 fn normalize_tensor(

@@ -330,7 +330,7 @@ impl RowTable {
             rows: rows.len(),
             input_rows,
         };
-        table.update_rows(rows)?;
+        table.update_rows(ctx, rows)?;
         Ok(table)
     }
 
@@ -339,7 +339,7 @@ impl RowTable {
     }
 
     /// Rewrite the table for a new instruction, outside any capture.
-    pub(crate) fn update_rows(&self, rows: &[u32]) -> Result<()> {
+    pub(crate) fn update_rows(&self, ctx: &Context, rows: &[u32]) -> Result<()> {
         if rows.len() != self.rows {
             return Err(Error::Other(format!(
                 "X-VLA row table expects {} indices, got {}",
@@ -349,7 +349,9 @@ impl RowTable {
         }
         check_bounds(rows, self.input_rows)?;
         let bytes: Vec<u8> = rows.iter().flat_map(|row| row.to_ne_bytes()).collect();
-        self.indices.copy_from_host(&bytes).map_err(Error::Cuda)
+        self.indices
+            .copy_from_host_on(&bytes, ctx.stream())
+            .map_err(Error::Cuda)
     }
 
     /// Gather this table's rows out of a BF16 matrix with `input_rows` rows.
