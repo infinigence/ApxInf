@@ -31,7 +31,7 @@ fn repeated_expert_tensor(
         buffer
             .view(expert * one_expert.len(), one_expert.len())
             .unwrap()
-            .copy_from_host(one_expert)
+            .copy_from_host_on(one_expert, ctx.stream())
             .unwrap();
     }
     buffer.as_tensor(Shape::new(shape), dtype).unwrap()

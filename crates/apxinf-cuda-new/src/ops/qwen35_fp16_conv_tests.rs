@@ -30,7 +30,7 @@ impl Guarded {
         initial[GUARD..GUARD + payload.len()].copy_from_slice(&payload);
         let buffer = CudaBuffer::alloc(initial.len(), ctx.device_id()).unwrap();
         ctx.synchronize().unwrap();
-        buffer.copy_from_host(&initial).unwrap();
+        buffer.copy_from_host_on(&initial, ctx.stream()).unwrap();
         let whole = buffer
             .as_tensor(Shape::new(vec![initial.len()]), DType::I8)
             .unwrap();
@@ -51,7 +51,7 @@ impl Guarded {
         ctx.synchronize().unwrap();
         CudaBuffer::from_tensor(&self.view)
             .unwrap()
-            .copy_from_host(payload)
+            .copy_from_host_on(payload, ctx.stream())
             .unwrap();
     }
 

@@ -62,7 +62,7 @@ pub mod qwen38;
 #[cfg(feature = "cuda")]
 pub mod cuda_qwen3_tts;
 #[cfg(feature = "cuda")]
-pub mod cuda_qwen35moe;
+pub use cuda_qwen36_scalar::vision as cuda_qwen35moe;
 pub mod qwen3vl;
 pub mod qwen_drive;
 pub mod registry;

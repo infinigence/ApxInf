@@ -24,3 +24,5 @@ mod session;
 pub(crate) use scalar::load;
 #[cfg(feature = "cuda")]
 mod vision_input;
+#[cfg(feature = "cuda")]
+pub mod vision;

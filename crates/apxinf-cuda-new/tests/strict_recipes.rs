@@ -14,7 +14,7 @@ fn tensor(ctx: &CudaContext, shape: Vec<usize>, one: bool) -> Tensor {
         vec![0; n * 2]
     };
     let buffer = CudaBuffer::alloc(n * 2, ctx.device_id()).unwrap();
-    buffer.copy_from_host(&values).unwrap();
+    buffer.copy_from_host_on(&values, ctx.stream()).unwrap();
     buffer.as_tensor(Shape::new(shape), DType::BF16).unwrap()
 }
 

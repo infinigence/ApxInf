@@ -205,7 +205,7 @@ fn nvfp4_range_recipe_signed_scales_graph_and_64k() {
         let before = [read(&a), read(&a_scales), read(&b), read(&bs)];
         let backing = crate::CudaBuffer::alloc(m * n * 2 + 64, 0).unwrap();
         let initial = vec![0xA5; m * n * 2 + 64];
-        backing.copy_from_host(&initial).unwrap();
+        backing.copy_from_host_on(&initial, ctx.stream()).unwrap();
         let mut out = backing
             .view(32, m * n * 2)
             .unwrap()

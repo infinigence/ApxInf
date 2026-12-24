@@ -12,7 +12,7 @@ use apxinf_cuda_new::{transfers, CudaBuffer, CudaContext};
 use apxinf_loader::ModelConfig;
 use std::{cell::RefCell, collections::HashMap, path::Path, sync::Arc};
 
-use crate::cuda_qwen35moe::{self as vision, Qwen35VisionEncoder};
+use super::vision::{self, Qwen35VisionEncoder};
 struct Scalar {
     session: Qwen35Session<Qwen35Fp8AttentionBackend>,
     decoder: Qwen35Decoder,

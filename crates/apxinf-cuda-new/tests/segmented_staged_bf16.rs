@@ -275,11 +275,12 @@ fn staged_parallel_softmax_keeps_graph_guards_and_images_independent() {
     let offsets = [0u32, 64, 192];
     let buffer = CudaBuffer::alloc(12, ctx.device_id()).unwrap();
     buffer
-        .copy_from_host(
+        .copy_from_host_on(
             &offsets
                 .iter()
                 .flat_map(|x| x.to_le_bytes())
                 .collect::<Vec<_>>(),
+            ctx.stream(),
         )
         .unwrap();
     let phase = PreparedPhase::prepare_and_capture(

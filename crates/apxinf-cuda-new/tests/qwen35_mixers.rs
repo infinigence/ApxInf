@@ -27,14 +27,14 @@ fn upload_bf16(ctx: &CudaContext, values: &[f32], shape: Vec<usize>) -> Tensor {
         .flat_map(|value| half::bf16::from_f32(*value).to_bits().to_le_bytes())
         .collect();
     let buffer = CudaBuffer::alloc(bytes.len(), ctx.device_id()).unwrap();
-    buffer.copy_from_host(&bytes).unwrap();
+    buffer.copy_from_host_on(&bytes, ctx.stream()).unwrap();
     buffer.as_tensor(Shape::new(shape), DType::BF16).unwrap()
 }
 
 fn upload_f32(ctx: &CudaContext, values: &[f32], shape: Vec<usize>) -> Tensor {
     let bytes: Vec<u8> = values.iter().flat_map(|value| value.to_le_bytes()).collect();
     let buffer = CudaBuffer::alloc(bytes.len(), ctx.device_id()).unwrap();
-    buffer.copy_from_host(&bytes).unwrap();
+    buffer.copy_from_host_on(&bytes, ctx.stream()).unwrap();
     buffer.as_tensor(Shape::new(shape), DType::F32).unwrap()
 }
 

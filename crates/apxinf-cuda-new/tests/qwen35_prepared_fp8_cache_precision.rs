@@ -13,7 +13,7 @@ const PAGE: usize = 128;
 
 fn upload(ctx: &CudaContext, bytes: &[u8], shape: Vec<usize>, dtype: DType) -> Tensor {
     let buffer = CudaBuffer::alloc(bytes.len(), ctx.device_id()).unwrap();
-    buffer.copy_from_host(bytes).unwrap();
+    buffer.copy_from_host_on(bytes, ctx.stream()).unwrap();
     buffer.as_tensor(Shape::new(shape), dtype).unwrap()
 }
 

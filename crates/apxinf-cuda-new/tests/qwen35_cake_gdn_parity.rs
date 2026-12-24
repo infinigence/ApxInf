@@ -29,7 +29,7 @@ const CHUNK: usize = ops::QWEN35_GDN_SCAN_CHUNK;
 
 fn upload(ctx: &CudaContext, bytes: &[u8], dims: Vec<usize>, dtype: DType) -> Tensor {
     let buffer = CudaBuffer::alloc(bytes.len(), ctx.device_id()).unwrap();
-    buffer.copy_from_host(bytes).unwrap();
+    buffer.copy_from_host_on(bytes, ctx.stream()).unwrap();
     buffer.as_tensor(Shape::new(dims), dtype).unwrap()
 }
 

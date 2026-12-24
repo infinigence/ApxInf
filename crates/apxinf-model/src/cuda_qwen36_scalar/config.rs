@@ -66,7 +66,7 @@ pub struct Qwen35MoeConfig {
     pub model_type: String,
     pub tie_word_embeddings: bool,
     #[cfg(feature = "cuda")]
-    pub vision_config: Option<crate::cuda_qwen35moe::VisionConfig>,
+    pub vision_config: Option<super::vision::VisionConfig>,
     pub text_config: Qwen35MoeTextConfig,
     pub quantization_config: ModelOptNvfp4Config,
 }

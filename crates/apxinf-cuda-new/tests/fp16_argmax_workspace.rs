@@ -93,11 +93,12 @@ fn fp16_argmax_workspace_exact_semantics_and_graph() -> Result<()> {
                 let values = fixture(n, mode);
                 CudaBuffer::from_tensor(&logits)
                     .map_err(Error::Cuda)?
-                    .copy_from_host(
+                    .copy_from_host_on(
                         &values
                             .iter()
                             .flat_map(|v| v.to_bits().to_ne_bytes())
                             .collect::<Vec<_>>(),
+                        ctx.stream(),
                     )
                     .map_err(Error::Cuda)?;
                 let mut args = ops::ArgmaxArgs::new(&logits, &baseline);

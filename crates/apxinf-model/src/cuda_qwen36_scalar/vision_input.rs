@@ -3,7 +3,7 @@ pub(crate) struct ImagePositions {
     pub prompt: Vec<[u32; 3]>,
     pub delta: i64,
 }
-use crate::cuda_qwen35moe::{image_patch_offsets, IMAGE_TOKEN_ID};
+use super::vision::{image_patch_offsets, IMAGE_TOKEN_ID};
 impl ImagePositions {
     pub fn new(tokens: &[u32], grids: &[[u32; 3]]) -> Result<Self> {
         image_patch_offsets(grids)?;
