@@ -101,11 +101,32 @@ APX_W8A8_HIDDEN void apx_hmx_w8a8_rescale_q4_sb_range(
     const uint8_t *w8_meta, const struct apx_hmx_w8a8_plan *p, unsigned pair0,
     unsigned npairs_chunk, unsigned sb0, unsigned sb1);
 
+enum {
+    APX_W8_EPI_NONE = 0,
+    APX_W8_EPI_V_KV_FP16 = 1,
+    APX_W8_EPI_K_ROPE_FP16 = 2,
+    APX_W8_EPI_Q_ROPE_F32 = 3,
+    APX_W8_EPI_Q_ROPE_TILE = 4
+};
+struct apx_hmx_w8a8_qkv_epi {
+    int mode;
+    uint16_t *kv_dst;
+    const float *cs;
+    const float *sn;
+    unsigned kv_stride;
+};
+
 APX_W8A8_HIDDEN void apx_hmx_w8a8_out_range(
     float *out, unsigned out_stride, const uint8_t *out_vtcm,
     const float *da_vtcm, const float *dw_vtcm,
     const struct apx_hmx_w8a8_plan *p, unsigned unit0, unsigned unit1,
     int add_inplace);
+
+APX_W8A8_HIDDEN void apx_hmx_w8a8_out_qkv_range(
+    float *out, unsigned out_stride, const uint8_t *out_vtcm,
+    const float *da_vtcm, const float *dw_vtcm,
+    const struct apx_hmx_w8a8_plan *p, unsigned unit0, unsigned unit1,
+    const struct apx_hmx_w8a8_qkv_epi *epi);
 
 APX_W8A8_HIDDEN void apx_hmx_w8a8_run_chunk(
     const uint8_t *act_vtcm, const uint8_t *wbuf, const uint8_t *bias_vtcm,

@@ -157,6 +157,7 @@ int apx_plan_create(struct apx_plan *p,const uint8_t *b,size_t len){
     }
     if(!initialized[p->output])return 9;
     plan_fused_glu(p);
+    p->kv_alloc_cap = p->capacity;
     size_t ncache=(size_t)p->capacity*p->kv*p->caches;
 #ifdef __hexagon__
     p->kv_external = (p->capacity > 512u) ? 1u : 0u;
@@ -389,7 +390,7 @@ static void eval_batch(struct apx_plan *p,const struct apx_inst *i,const uint32_
     const struct apx_weight *w;
 #ifdef __hexagon__
     if(i->code!=APX_LINEAR_ROWS)apx_hvx_pool_pack_reset();
-    const uint64_t _pt0=HAP_perf_get_time_us();
+    const uint64_t _pt0=HAP_perf_get_qtimer_count();
     const uint64_t _w8b=apx_prof[2]+apx_prof[3]+apx_prof[4];
     const uint64_t _w8c=apx_prof[11];
 #endif
@@ -517,7 +518,7 @@ static void eval_batch(struct apx_plan *p,const struct apx_inst *i,const uint32_
     }
 #ifdef __hexagon__
     {
-        const uint64_t _dt=HAP_perf_get_time_us()-_pt0;
+        const uint64_t _dt=HAP_perf_get_qtimer_count()-_pt0;
         switch(i->code){
         case APX_GATHER: apx_prof[0]+=_dt; break;
         case APX_RMS: apx_prof[1]+=_dt; break;
@@ -658,19 +659,124 @@ static __attribute__((noinline)) int graph_eval_batch(struct apx_plan *p,const u
         if(b>p->batch_tokens)b=p->batch_tokens;
         if(!p->allow_w8a8&&b>128u)b=128u;
         fill_rope_window(p,start+off,b);
+#ifdef __hexagon__
+        int q_fused_layer = -1, k_fused_layer = -1, v_fused_layer = -1;
+        int q_prepacked_layer = -1;
+#endif
         for(unsigned i=op_begin;i<prefix;i++){
 #ifdef __hexagon__
+            /* In APX_NO_LOGITS chunks ending at the final APX_ROPE_CACHE, Q is never read
+             * by any subsequent APX_GQA; skip computing the dead Q linear projection. */
+            if (is_last && all == APX_NO_LOGITS && prefix == full_prefix &&
+                p->op[i].code == APX_LINEAR_ROWS && prefix > 0u &&
+                p->op[prefix - 1u].code == APX_ROPE_CACHE &&
+                p->op[prefix - 1u].a == p->op[i].a) {
+                int dead_q = 1;
+                for (unsigned j = i + 1u; j < prefix - 1u; ++j) {
+                    const struct apx_inst *oj = &p->op[j];
+                    if (oj->code == APX_GATHER) continue;
+                    if (oj->code == APX_ROPE_CACHE) {
+                        if (oj->a == p->op[i].a || oj->b == p->op[i].a || oj->c == p->op[i].a) { dead_q = 0; break; }
+                    } else if (oj->code == APX_ADD || oj->code == APX_SWIGLU) {
+                        if (oj->a == p->op[i].a || oj->b == p->op[i].a) { dead_q = 0; break; }
+                    } else {
+                        if (oj->b == p->op[i].a) { dead_q = 0; break; }
+                    }
+                    if (oj->a == p->op[i].a) break;
+                }
+                if (dead_q) continue;
+            }
+            if (p->allow_w8a8 && b > 1u && p->head == 128u && p->kv == 256u &&
+                p->op[i].code == APX_LINEAR_ROWS && is_tile_layout(p->op[i].d)) {
+                const struct apx_inst *lin = &p->op[i];
+                const struct apx_weight *lw = wt(p, lin->c);
+                if (lw && lw->cols == 2048u && (lw->type == APX_Q4_K || lw->type == APX_Q6_K) &&
+                    (lw->rows == 256u || lw->rows == 2048u)) {
+                    unsigned rc_idx = prefix;
+                    for (unsigned j = i + 1u; j < prefix && j <= i + 3u; ++j) {
+                        const struct apx_inst *oj = &p->op[j];
+                        if (oj->code == APX_ROPE_CACHE) { rc_idx = j; break; }
+                        if (oj->code == APX_GATHER) continue;
+                        if (oj->a == lin->a || oj->b == lin->a) break;
+                        if ((oj->code == APX_ADD || oj->code == APX_SWIGLU) && oj->a == lin->a) break;
+                    }
+                    if (rc_idx < prefix) {
+                        const struct apx_inst *rc = &p->op[rc_idx];
+                        if (rc->e == 16u && rc->f == 2u && rc->g == 128u &&
+                            p->k_layer[rc->d] && p->v_layer[rc->d]) {
+                            int mode = 0;
+                            uint16_t *kv_dst = NULL;
+                            const float *cs_p = NULL, *sn_p = NULL;
+                            if (lw->rows == 256u && lin->a == rc->c &&
+                                slot_dead_after(p, rc_idx, rc->c)) {
+                                mode = 1; /* APX_W8_EPI_V_KV_FP16 */
+                                kv_dst = p->v_layer[rc->d] + (size_t)(start + off) * p->kv;
+                            } else if (lw->rows == 256u && lin->a == rc->b &&
+                                       slot_dead_after(p, rc_idx, rc->b)) {
+                                mode = 2; /* APX_W8_EPI_K_ROPE_FP16 */
+                                kv_dst = p->k_layer[rc->d] + (size_t)(start + off) * p->kv;
+                                cs_p = p->cs;
+                                sn_p = p->sn;
+                            } else if (lw->rows == 2048u && lin->a == rc->a &&
+                                       rc_idx + 2u < prefix &&
+                                       p->op[rc_idx + 1u].code == APX_GQA &&
+                                       p->op[rc_idx + 1u].b == rc->a &&
+                                       p->op[rc_idx + 1u].c == rc->d &&
+                                       slot_dead_after(p, rc_idx + 1u, rc->a)) {
+                                const struct apx_inst *g = &p->op[rc_idx + 1u];
+                                const struct apx_inst *o = &p->op[rc_idx + 2u];
+                                const struct apx_weight *ow = (o->code == APX_LINEAR_ROWS) ? wt(p, o->c) : NULL;
+                                const int w8p_ok = (ow && is_tile_layout(o->d) && o->b == g->a &&
+                                                    o->a != g->a && ow->cols == 2048u &&
+                                                    ow->rows && (ow->rows % 64u) == 0u &&
+                                                    ow->rows <= 6144u &&
+                                                    (ow->type == APX_Q4_K || ow->type == APX_Q6_K) &&
+                                                    slot_dead_after(p, rc_idx + 2u, g->a));
+                                if (w8p_ok && (start + off + b > 512u) && b <= 256u) {
+                                    mode = 4; /* APX_W8_EPI_Q_ROPE_TILE */
+                                } else {
+                                    mode = 3; /* APX_W8_EPI_Q_ROPE_F32 */
+                                }
+                                cs_p = p->cs;
+                                sn_p = p->sn;
+                            }
+                            if (mode) {
+                                if (!apx_hmx_w8a8_linear_qkv(
+                                        bslot(p, lin->a, 0), bslot(p, lin->b, 0),
+                                        lw->data, lw->cols, lw->rows, lw->type,
+                                        b, bstride(p, lin->b), bstride(p, lin->a),
+                                        lin->d, mode, kv_dst, cs_p, sn_p, p->kv)) {
+                                    if (mode == 1) v_fused_layer = (int)rc->d;
+                                    else if (mode == 2) k_fused_layer = (int)rc->d;
+                                    else if (mode == 3) { q_fused_layer = (int)rc->d; q_prepacked_layer = -1; }
+                                    else if (mode == 4) { q_fused_layer = (int)rc->d; q_prepacked_layer = (int)rc->d; }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if (p->allow_w8a8 && b > 1u && p->op[i].code == APX_ROPE_CACHE) {
                 const struct apx_inst *rc = &p->op[i];
+                const int q_ok = (q_fused_layer == (int)rc->d) ||
+                                 (is_last && all == APX_NO_LOGITS && i + 1u == prefix);
+                if (q_ok && k_fused_layer == (int)rc->d && v_fused_layer == (int)rc->d) {
+                    if (p->kv_external) flush_kv_window(p, rc->d, rc->d + 1u, start + off, b);
+                    q_fused_layer = k_fused_layer = v_fused_layer = -1;
+                    continue;
+                }
+                q_fused_layer = k_fused_layer = v_fused_layer = -1;
+                q_prepacked_layer = -1;
                 const int write_k = !slot_dead_after(p, i, rc->b);
                 if (!write_k) {
-                    const uint64_t _rt0 = HAP_perf_get_time_us();
+                    const uint64_t _rt0 = HAP_perf_get_qtimer_count();
                     apx_hvx_rope_batch(bslot(p, rc->a, 0), bslot(p, rc->b, 0), bslot(p, rc->c, 0),
                                        p->cs, p->sn, b, start + off, rc->e, rc->f, rc->g, p->head / 2,
                                        p->k_layer[rc->d], p->v_layer[rc->d], p->kv,
                                        bstride(p, rc->a), bstride(p, rc->b), bstride(p, rc->c), 0);
                     if (p->kv_external) flush_kv_window(p, rc->d, rc->d + 1u, start + off, b);
-                    apx_prof[6] += HAP_perf_get_time_us() - _rt0;
+                    apx_prof[6] += HAP_perf_get_qtimer_count() - _rt0;
                     continue;
                 }
             }
@@ -682,12 +788,14 @@ static __attribute__((noinline)) int graph_eval_batch(struct apx_plan *p,const u
                     ow->cols == 2048u && ow->rows && (ow->rows % 64u) == 0u &&
                     ow->rows <= 6144u && (ow->type == APX_Q4_K || ow->type == APX_Q6_K) &&
                     slot_dead_after(p, i + 1u, g->a)) {
-                    const uint64_t _gt0 = HAP_perf_get_time_us();
-                    if (!apx_hmx_gqa_wide_w8pack(bslot(p, g->a, 0), bslot(p, g->b, 0),
-                                                 p->k_layer[g->c], p->v_layer[g->c],
-                                                 g->d, g->e, g->f, start + off, b,
-                                                 bstride(p, g->b), bstride(p, g->a))) {
-                        apx_prof[7] += HAP_perf_get_time_us() - _gt0;
+                    const int q_pre = (q_prepacked_layer == (int)g->c);
+                    q_prepacked_layer = -1;
+                    const uint64_t _gt0 = HAP_perf_get_qtimer_count();
+                    if (!apx_hmx_gqa_wide_w8pack_ex(bslot(p, g->a, 0), bslot(p, g->b, 0),
+                                                    p->k_layer[g->c], p->v_layer[g->c],
+                                                    g->d, g->e, g->f, start + off, b,
+                                                    bstride(p, g->b), bstride(p, g->a), q_pre)) {
+                        apx_prof[7] += HAP_perf_get_qtimer_count() - _gt0;
                         continue;
                     }
                 }
@@ -799,7 +907,7 @@ static __attribute__((noinline)) int graph_eval_batch(struct apx_plan *p,const u
             if (!p->allow_w8a8 && p->allow_fused_gate_up && b > 1u && i + 2u < prefix &&
                 p->op[i].d == 4u &&
                 (p->fused_glu[(i + 2u) / 32u] & (UINT32_C(1) << ((i + 2u) % 32u)))) {
-                const uint64_t _ft0=HAP_perf_get_time_us();
+                const uint64_t _ft0=HAP_perf_get_qtimer_count();
                 const struct apx_inst *gate = &p->op[i], *up = gate + 1;
                 int handoff = 0;
                 if (i + 3u < prefix) {
@@ -814,7 +922,7 @@ static __attribute__((noinline)) int graph_eval_batch(struct apx_plan *p,const u
                 if (!apx_hmx_gate_up_swiglu(bslot(p, gate->a, 0), bslot(p, gate->b, 0),
                                             wt(p, gate->c)->data, wt(p, up->c)->data,
                                             b, bstride(p, gate->b), bstride(p, gate->a), handoff)) {
-                    apx_prof[5]+=HAP_perf_get_time_us()-_ft0;
+                    apx_prof[5]+=HAP_perf_get_qtimer_count()-_ft0;
                     apx_hvx_pool_pack_reset();
                     if (handoff) apx_hvx_pool_handoff_arm();
                     i += 2u;
@@ -827,11 +935,11 @@ static __attribute__((noinline)) int graph_eval_batch(struct apx_plan *p,const u
             if (!p->allow_w8a8 && p->allow_fused_up && b > 1u && glu < prefix &&
                 p->op[i].d == 4u &&
                 (p->fused_glu[glu / 32u] & (UINT32_C(1) << (glu % 32u)))) {
-                const uint64_t _ft0=HAP_perf_get_time_us();
+                const uint64_t _ft0=HAP_perf_get_qtimer_count();
                 const struct apx_inst *up = &p->op[i];
                 if (!apx_hmx_up_swiglu(bslot(p, p->op[glu].a, 0), bslot(p, up->b, 0),
                                       wt(p, up->c)->data, b, bstride(p, up->b), bstride(p, p->op[glu].a))) {
-                    apx_prof[5]+=HAP_perf_get_time_us()-_ft0;
+                    apx_prof[5]+=HAP_perf_get_qtimer_count()-_ft0;
                     apx_hvx_pool_pack_reset();
                     ++i;
                     continue;
@@ -842,7 +950,7 @@ static __attribute__((noinline)) int graph_eval_batch(struct apx_plan *p,const u
         }
         if(is_last){
 #ifdef __hexagon__
-            const uint64_t _st0=HAP_perf_get_time_us();
+            const uint64_t _st0=HAP_perf_get_qtimer_count();
 #endif
             for(unsigned j=0;j<b;j++){
                 const unsigned idx=off+j;
@@ -858,7 +966,7 @@ static __attribute__((noinline)) int graph_eval_batch(struct apx_plan *p,const u
                 }
             }
 #ifdef __hexagon__
-            apx_prof[10]+=HAP_perf_get_time_us()-_st0;
+            apx_prof[10]+=HAP_perf_get_qtimer_count()-_st0;
 #endif
         }
         off+=b;

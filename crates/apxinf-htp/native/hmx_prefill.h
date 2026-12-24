@@ -221,10 +221,12 @@ APX_HMX_HIDDEN void apx_hmx_flash_prep_q_range(uint8_t *vt,
 APX_HMX_HIDDEN void apx_hmx_flash_prep_k_range(uint8_t *vt,
                                                const struct apx_hmx_flash_plan *p,
                                                unsigned raw_idx, unsigned klen,
+                                               unsigned kh_sel,
                                                unsigned u0, unsigned u1);
 APX_HMX_HIDDEN void apx_hmx_flash_prep_v_range(uint8_t *vt,
                                                const struct apx_hmx_flash_plan *p,
                                                unsigned raw_v_idx, unsigned klen,
+                                               unsigned kh_sel,
                                                unsigned u0, unsigned u1);
 APX_HMX_HIDDEN void apx_hmx_flash_soft_range(uint8_t *vt,
                                              const struct apx_hmx_flash_plan *p,
@@ -253,8 +255,9 @@ APX_HMX_HIDDEN void apx_hmx_flash_dec_soft_range(uint8_t *vt,
                                                  const struct apx_hmx_flash_plan *p,
                                                  unsigned klen, unsigned lane,
                                                  unsigned u0, unsigned u1);
-APX_HMX_HIDDEN void apx_hmx_flash_dec_oacc(uint8_t *vt,
-                                           const struct apx_hmx_flash_plan *p);
+APX_HMX_HIDDEN void apx_hmx_flash_dec_oacc_range(uint8_t *vt,
+                                                 const struct apx_hmx_flash_plan *p,
+                                                 unsigned u0, unsigned u1);
 APX_HMX_HIDDEN void apx_hmx_flash_dec_out(const uint8_t *vt,
                                           const struct apx_hmx_flash_plan *p,
                                           float *out);

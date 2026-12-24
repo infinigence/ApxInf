@@ -110,8 +110,14 @@ static inline int q6_value(const uint8_t *b,unsigned g,unsigned i) {
     const unsigned high=b[128+32*(g/4)+i];
     return (int)(((low>>(4*((g%4)/2)))&15u)|(((high>>(2*(g%4)))&3u)<<4))-32;
 }
+#if defined(APX_HVX)
+static void apx_row_f32_hvx(float *out, const uint8_t *p, unsigned n, unsigned type);
+#endif
 void apx_row_f32(float *out,const uint8_t *p,unsigned n,unsigned type) {
     if (type==APX_F32) { memcpy(out,p,(size_t)n*4); return; }
+#if defined(APX_HVX)
+    if (type==APX_Q4_K || type==APX_Q6_K) { apx_row_f32_hvx(out, p, n, type); return; }
+#endif
     for (unsigned k=0;k<n;k+=256) {
         if (type==APX_Q4_K) {
             const float d=hread(p), m=hread(p+2);
@@ -574,6 +580,89 @@ static inline HVX_Vector loadu128(const void *p) {
     return v;
 }
 static inline f32v loadf(const float *p) { f32v v; __builtin_memcpy(&v,__builtin_assume_aligned(p,128),128); return v; }
+static inline void storeu128(void *p, HVX_Vector v) { __builtin_memcpy(p, &v, 128); }
+static void apx_row_f32_hvx(float *out, const uint8_t *p, unsigned n, unsigned type) {
+    const HVX_Vector m0f = Q6_Vb_vsplat_R(0x0f);
+    if (type == APX_Q4_K) {
+        for (unsigned k = 0; k < n; k += 256u) {
+            const float d = hread(p), m = hread(p + 2);
+            const HVX_Vector raw = loadu128(p + 16);
+            const HVX_VectorPair lo_h = Q6_Wuh_vunpack_Vub(Q6_V_vand_VV(raw, m0f));
+            const HVX_VectorPair hi_h = Q6_Wuh_vunpack_Vub(Q6_Vub_vlsr_VubR(raw, 4));
+            const HVX_VectorPair lo_w0 = Q6_Wuw_vunpack_Vuh(Q6_V_lo_W(lo_h));
+            const HVX_VectorPair lo_w1 = Q6_Wuw_vunpack_Vuh(Q6_V_hi_W(lo_h));
+            const HVX_VectorPair hi_w0 = Q6_Wuw_vunpack_Vuh(Q6_V_lo_W(hi_h));
+            const HVX_VectorPair hi_w1 = Q6_Wuw_vunpack_Vuh(Q6_V_hi_W(hi_h));
+            const HVX_Vector qv[8] = {
+                Q6_V_lo_W(lo_w0), Q6_V_lo_W(hi_w0), Q6_V_hi_W(lo_w0), Q6_V_hi_W(hi_w0),
+                Q6_V_lo_W(lo_w1), Q6_V_lo_W(hi_w1), Q6_V_hi_W(lo_w1), Q6_V_hi_W(hi_w1),
+            };
+            float *dst = out + k;
+            for (unsigned g = 0; g < 8u; ++g) {
+                const float a = d * q4_scale(p + 4, g);
+                const float z = m * q4_min(p + 4, g);
+                int ab, zb;
+                __builtin_memcpy(&ab, &a, 4);
+                __builtin_memcpy(&zb, &z, 4);
+                const HVX_Vector va = Q6_V_vsplat_R(ab);
+                const HVX_Vector vz = Q6_V_vsplat_R(zb);
+                storeu128(dst + g * 32u,
+                          Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_Vqf32Vsf(
+                              Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(qv[g]), va), vz)));
+            }
+            p += 144;
+        }
+    } else {
+        const HVX_Vector m03 = Q6_Vb_vsplat_R(0x03);
+        const HVX_Vector v32 = Q6_V_vsplat_R(32);
+        for (unsigned k = 0; k < n; k += 256u) {
+            const float d = hread(p + 208);
+            const HVX_Vector ql = loadu128(p);
+            const HVX_VectorPair ql_lo_h = Q6_Wuh_vunpack_Vub(Q6_V_vand_VV(ql, m0f));
+            const HVX_VectorPair ql_hi_h = Q6_Wuh_vunpack_Vub(Q6_Vub_vlsr_VubR(ql, 4));
+            const HVX_Vector qh_raw = (k + 256u < n) ? loadu128(p + 128) : ({
+                _Alignas(128) uint8_t tmp[128];
+                memcpy(tmp, p + 128, 64);
+                memset(tmp + 64, 0, 64);
+                loadu128(tmp);
+            });
+            const HVX_VectorPair qh0_h = Q6_Wuh_vunpack_Vub(Q6_V_vand_VV(qh_raw, m03));
+            const HVX_VectorPair qh1_h = Q6_Wuh_vunpack_Vub(Q6_V_vand_VV(Q6_Vub_vlsr_VubR(qh_raw, 2), m03));
+            const HVX_VectorPair qh2_h = Q6_Wuh_vunpack_Vub(Q6_V_vand_VV(Q6_Vub_vlsr_VubR(qh_raw, 4), m03));
+            const HVX_VectorPair qh3_h = Q6_Wuh_vunpack_Vub(Q6_Vub_vlsr_VubR(qh_raw, 6));
+            const HVX_VectorPair qlo_w0 = Q6_Wuw_vunpack_Vuh(Q6_V_lo_W(ql_lo_h));
+            const HVX_VectorPair qlo_w1 = Q6_Wuw_vunpack_Vuh(Q6_V_hi_W(ql_lo_h));
+            const HVX_VectorPair qhi_w0 = Q6_Wuw_vunpack_Vuh(Q6_V_lo_W(ql_hi_h));
+            const HVX_VectorPair qhi_w1 = Q6_Wuw_vunpack_Vuh(Q6_V_hi_W(ql_hi_h));
+            const HVX_VectorPair h0 = Q6_Wuw_vunpack_Vuh(Q6_V_lo_W(qh0_h));
+            const HVX_VectorPair h1 = Q6_Wuw_vunpack_Vuh(Q6_V_lo_W(qh1_h));
+            const HVX_VectorPair h2 = Q6_Wuw_vunpack_Vuh(Q6_V_lo_W(qh2_h));
+            const HVX_VectorPair h3 = Q6_Wuw_vunpack_Vuh(Q6_V_lo_W(qh3_h));
+            const HVX_Vector lv[8] = {
+                Q6_V_lo_W(qlo_w0), Q6_V_hi_W(qlo_w0), Q6_V_lo_W(qhi_w0), Q6_V_hi_W(qhi_w0),
+                Q6_V_lo_W(qlo_w1), Q6_V_hi_W(qlo_w1), Q6_V_lo_W(qhi_w1), Q6_V_hi_W(qhi_w1),
+            };
+            const HVX_Vector hv[8] = {
+                Q6_V_lo_W(h0), Q6_V_lo_W(h1), Q6_V_lo_W(h2), Q6_V_lo_W(h3),
+                Q6_V_hi_W(h0), Q6_V_hi_W(h1), Q6_V_hi_W(h2), Q6_V_hi_W(h3),
+            };
+            float *dst = out + k;
+            for (unsigned g = 0; g < 8u; ++g) {
+                const HVX_Vector q = Q6_Vw_vsub_VwVw(
+                    Q6_V_vor_VV(lv[g], Q6_Vw_vasl_VwR(hv[g], 4)), v32);
+                const float a = d * (float)(int8_t)p[192 + 2u * g];
+                const float b = d * (float)(int8_t)p[193 + 2u * g];
+                int ab, bb;
+                __builtin_memcpy(&ab, &a, 4);
+                __builtin_memcpy(&bb, &b, 4);
+                const HVX_Vector vsc = Q6_V_valign_VVR(Q6_V_vsplat_R(bb), Q6_V_vsplat_R(ab), 64);
+                storeu128(dst + g * 32u,
+                          Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(q), vsc)));
+            }
+            p += 210;
+        }
+    }
+}
 static inline HVX_Vector hv_sf_to_qf(HVX_Vector sf,HVX_Vector z) {
     return Q6_Vqf32_vadd_VsfVsf(sf,z);
 }
@@ -2740,6 +2829,7 @@ void apx_gqa_lane_decode(float *out,const float *q,const uint16_t *k,const uint1
         return;
     }
     const unsigned group=hq/hk, stride=hk*d;
+    const int chunked = visible > 1024u;
     unsigned tile=0;
     for (unsigned kv=0;kv<hk;kv++) {
         const uint16_t *kp=k+kv*d, *vp=v+kv*d;
@@ -2748,13 +2838,19 @@ void apx_gqa_lane_decode(float *out,const float *q,const uint16_t *k,const uint1
         for (;t+2<=group;t+=2) {
             if ((tile++ % lanes)==lane) {
                 const unsigned h=base+t;
-                apx_gqa_tile2(out+(size_t)h*d,q+(size_t)h*d,kp,vp,stride,visible,scratch);
+                if (chunked)
+                    apx_gqa_tile2_chunked(out+(size_t)h*d,q+(size_t)h*d,kp,vp,stride,visible,scratch);
+                else
+                    apx_gqa_tile2(out+(size_t)h*d,q+(size_t)h*d,kp,vp,stride,visible,scratch);
             }
         }
         for (;t<group;t++) {
             if ((tile++ % lanes)==lane) {
                 const unsigned h=base+t;
-                apx_gqa_tile1(out+(size_t)h*d,q+(size_t)h*d,kp,vp,stride,visible,scratch);
+                if (chunked)
+                    apx_gqa_tile1_chunked(out+(size_t)h*d,q+(size_t)h*d,kp,vp,stride,visible,scratch);
+                else
+                    apx_gqa_tile1(out+(size_t)h*d,q+(size_t)h*d,kp,vp,stride,visible,scratch);
             }
         }
     }

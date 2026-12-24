@@ -109,6 +109,18 @@ void apx_hvx_gqa_batch(float *out, const float *q, const uint16_t *k, const uint
 __attribute__((visibility("hidden"))) int apx_hvx_gqa_o_128(
     float *, const float *, const uint16_t *, const uint16_t *, float *,
     const uint8_t *, unsigned);
+__attribute__((visibility("hidden")))
+int apx_hmx_w8a8_linear_qkv(float *out, const float *x, const uint8_t *weights,
+                            unsigned cols, unsigned rows, unsigned type,
+                            unsigned tokens, unsigned x_stride, unsigned out_stride,
+                            unsigned layout, int mode, uint16_t *kv_dst,
+                            const float *cs, const float *sn, unsigned kv_stride);
+__attribute__((visibility("hidden")))
+int apx_hmx_gqa_wide_w8pack_ex(float *out, const float *q, const uint16_t *k,
+                               const uint16_t *v, unsigned hq, unsigned hk,
+                               unsigned d, unsigned pos0, unsigned tokens,
+                               unsigned x_stride, unsigned out_stride,
+                               int q_prepacked);
 __attribute__((visibility("hidden"))) int apx_hmx_gqa_wide_w8pack(
     float *out, const float *q, const uint16_t *k, const uint16_t *v,
     unsigned hq, unsigned hk, unsigned d, unsigned pos0, unsigned tokens,

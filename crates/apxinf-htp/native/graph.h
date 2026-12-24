@@ -8,7 +8,8 @@ enum { APX_PROBE=0, APX_GATHER=1, APX_RMS=2, APX_LINEAR=3, APX_ROPE_CACHE=4,
        APX_GQA=5, APX_ADD=6, APX_SWIGLU=7, APX_LINEAR_ROWS=8 };
 enum { APX_NO_LOGITS=3, APX_ARGMAX_LOGITS=4, APX_PROF_READ=5,
        APX_KV_BIND=6, APX_SET_POS=7, APX_SHARD_DETACH=8,
-       APX_KV_BIND_BATCH=9, APX_SHARD_DETACH_BATCH=10 };
+       APX_KV_BIND_BATCH=9, APX_SHARD_DETACH_BATCH=10,
+       APX_SET_KV_CAP=11 };
 enum { APX_PLAN_MAGIC=0x41505850, APX_RESULT_MAGIC=0x41505847, APX_ABI=2,
        APX_MAX_ACT=32, APX_MAX_WEIGHT=512, APX_MAX_OP=1024, APX_MAX_SHARD=256,
        APX_KV_SHARD_BASE=64,
@@ -25,7 +26,7 @@ struct apx_weight { uint32_t cols, rows, type, size; const uint8_t *data; };
 struct apx_act { uint32_t n; float *data; };
 struct apx_inst { uint32_t code, a,b,c,d,e,f,g; };
 struct apx_plan {
-    unsigned na,nw,no,suffix,output,vocab,capacity,caches,kv,head,pos;
+    unsigned na,nw,no,suffix,output,vocab,capacity,kv_alloc_cap,caches,kv,head,pos;
     float eps;
     struct apx_act a[APX_MAX_ACT];
     struct apx_weight w[APX_MAX_WEIGHT];

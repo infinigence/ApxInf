@@ -17,6 +17,7 @@ pub(crate) const SET_POS: u32 = 7;
 pub(crate) const SHARD_DETACH: u32 = 8;
 pub(crate) const KV_BIND_BATCH: u32 = 9;
 pub(crate) const SHARD_DETACH_BATCH: u32 = 10;
+pub(crate) const SET_KV_CAP: u32 = 11;
 pub(crate) const MAX_SHARD: usize = 256;
 pub(crate) const KV_SHARD_BASE: usize = 64;
 pub(crate) const MAX_CTX: u32 = 131_072;

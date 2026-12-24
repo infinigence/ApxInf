@@ -287,13 +287,13 @@ impl LlmTrait for Model {
         params: &TokenSamplingParams,
         prompt_end: u32,
     ) -> Result<Box<dyn TokenSequence + 'a>> {
+        if input.image.is_some() {
+            return Err(Error::Contract("MiniCPM5 HTP is text-only"));
+        }
         if matches!(params.selection, TokenSelection::Greedy)
             && params.penalties == TokenPenalties::default()
             && !params.return_logprob
         {
-            if input.image.is_some() {
-                return Err(Error::Contract("MiniCPM5 HTP is text-only"));
-            }
             let suffix = self.prepare_prefill_suffix(input.token_ids, 1)?;
             let last_start = (suffix.len() - 1) / WIDE_BATCH * WIDE_BATCH;
             let (prefix, last) = suffix.split_at(last_start);

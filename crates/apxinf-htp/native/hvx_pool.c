@@ -36,7 +36,8 @@ enum { JOB_LINEAR = 0, JOB_GQA_DECODE = 1, JOB_GQA_BATCH = 2, JOB_SWIGLU_BATCH =
        JOB_HMX_FLASH_PREP_V = 41, JOB_HMX_FLASH_SOFT = 42,
        JOB_HMX_FLASH_OACC = 43, JOB_HMX_FLASH_OUT = 44,
        JOB_HMX_FLASH_DEC_SOFT = 45, JOB_HMX_FLASH_DEC_OACC = 46,
-       JOB_HMX_W8A8_RESCALE_SB = 47 };
+       JOB_HMX_W8A8_RESCALE_SB = 47, JOB_HMX_FLASH_OACC_SOFT = 48,
+       JOB_HMX_W8A8_OUT_QKV = 49, JOB_HMX_FLASH_DEC_OACC_PAR = 50 };
 enum hmx_epilogue { HMX_STORE_F32, HMX_UP_SWIGLU, HMX_GATE_UP_SWIGLU };
 struct r16_stage {
     uint8_t *act;
@@ -69,9 +70,11 @@ struct job {
     const struct apx_hmx_gqa_plan *gplan;
     const struct apx_hmx_flash_plan *fplan;
     const struct apx_hmx_flash_wave *fwave;
+    const struct apx_hmx_flash_wave *fwave2;
     unsigned fraw_idx;
     const struct apx_hmx_w8a8_plan *w8p;
     const struct apx_hmx_w8a8_gu_plan *w8gu;
+    const struct apx_hmx_w8a8_qkv_epi *w8epi;
     int w8_write_fp32;
     uint8_t *w8_dst, *w8_bias;
     const uint8_t *w8_meta;
@@ -82,11 +85,13 @@ struct worker {
     qurt_thread_t tid;
     qurt_sem_t next, done;
     struct job job;
-    int lock, stop, park, err, active_spin;
+    int lock, stop, park, err, active_spin, use_pool_job;
+    unsigned j_first, j_end;
     uint32_t host_gen;
     _Alignas(128) uint32_t go_gen;
     _Alignas(128) uint32_t done_gen;
 };
+static struct job pool_job;
 static inline void pool_wake_worker(struct worker *w) {
     __atomic_store_n(&w->go_gen, ++w->host_gen, __ATOMIC_RELEASE);
 }
@@ -110,6 +115,38 @@ static uint32_t argmax_idx[APX_MAX_HVX_WORKERS];
 static float argmax_val[APX_MAX_HVX_WORKERS];
 static int argmax_rc[APX_MAX_HVX_WORKERS];
 static unsigned lanes = 1;
+static inline void pool_wake_shared_range(unsigned total) {
+    unsigned q, r;
+    if (__builtin_expect(lanes == 6u, 1)) {
+        q = (unsigned)(((uint64_t)total * 0x2aaaaaabULL) >> 32);
+        r = total - 6u * q;
+    } else {
+        q = total / lanes;
+        r = total % lanes;
+    }
+    unsigned cur = q + (r ? 1u : 0u);
+    for (unsigned i = 1; i < lanes; ++i) {
+        struct worker *w = &workers[i - 1];
+        const unsigned cnt = q + (i < r ? 1u : 0u);
+        w->err = 0;
+        w->use_pool_job = 1;
+        w->j_first = cur;
+        w->j_end = cur + cnt;
+        cur += cnt;
+        pool_wake_worker(w);
+    }
+}
+static inline unsigned pool_lane0_end(unsigned total) {
+    unsigned q, r;
+    if (__builtin_expect(lanes == 6u, 1)) {
+        q = (unsigned)(((uint64_t)total * 0x2aaaaaabULL) >> 32);
+        r = total - 6u * q;
+    } else {
+        q = total / lanes;
+        r = total % lanes;
+    }
+    return q + (r ? 1u : 0u);
+}
 // Adjacent projections sharing one activation vector (q/k, gate/up) reuse the
 // packed Q8 blocks until any other tape op runs or a batch overwrites them.
 static const float *pack_cache_x;
@@ -204,7 +241,9 @@ static void worker_main(void *arg) {
             }
             gen = g;
             if (w->stop || w->park) break;
-            const struct job j = w->job;
+            struct job j = w->use_pool_job ? pool_job : w->job;
+            if (w->use_pool_job) { j.first = w->j_first; j.end = w->j_end; }
+            w->use_pool_job = 0;
             w->err = 0;
         if (j.kind == JOB_HMX_GQA_PREP) {
             apx_hmx_gqa_prep_range((uint8_t *)(uintptr_t)j.actv, j.gplan,
@@ -251,10 +290,10 @@ static void worker_main(void *arg) {
             apx_hmx_flash_prep_q_range((uint8_t *)(uintptr_t)j.actv, j.fplan, j.x, j.first, j.end);
             __asm__ volatile("syncht" ::: "memory");
         } else if (j.kind == JOB_HMX_FLASH_PREP_K) {
-            apx_hmx_flash_prep_k_range((uint8_t *)(uintptr_t)j.actv, j.fplan, j.fraw_idx, j.visible, j.first, j.end);
+            apx_hmx_flash_prep_k_range((uint8_t *)(uintptr_t)j.actv, j.fplan, j.fraw_idx, j.visible, j.gkh, j.first, j.end);
             __asm__ volatile("syncht" ::: "memory");
         } else if (j.kind == JOB_HMX_FLASH_PREP_V) {
-            apx_hmx_flash_prep_v_range((uint8_t *)(uintptr_t)j.actv, j.fplan, j.fraw_idx, j.visible, j.first, j.end);
+            apx_hmx_flash_prep_v_range((uint8_t *)(uintptr_t)j.actv, j.fplan, j.fraw_idx, j.visible, j.gkh, j.first, j.end);
             __asm__ volatile("syncht" ::: "memory");
         } else if (j.kind == JOB_HMX_FLASH_SOFT) {
             apx_hmx_flash_soft_range((uint8_t *)(uintptr_t)j.actv, j.fplan, j.fwave, lane, j.first, j.end);
@@ -262,11 +301,18 @@ static void worker_main(void *arg) {
         } else if (j.kind == JOB_HMX_FLASH_OACC) {
             apx_hmx_flash_oacc_range((uint8_t *)(uintptr_t)j.actv, j.fplan, j.fwave, j.first, j.end);
             __asm__ volatile("syncht" ::: "memory");
+        } else if (j.kind == JOB_HMX_FLASH_OACC_SOFT) {
+            apx_hmx_flash_oacc_range((uint8_t *)(uintptr_t)j.actv, j.fplan, j.fwave, j.first, j.end);
+            apx_hmx_flash_soft_range((uint8_t *)(uintptr_t)j.actv, j.fplan, j.fwave2, lane, j.first, j.end);
+            __asm__ volatile("syncht" ::: "memory");
         } else if (j.kind == JOB_HMX_FLASH_OUT) {
             apx_hmx_flash_out_range(j.actv, j.fplan, j.out, j.first, j.end);
             __asm__ volatile("syncht" ::: "memory");
         } else if (j.kind == JOB_HMX_FLASH_DEC_SOFT) {
             apx_hmx_flash_dec_soft_range((uint8_t *)(uintptr_t)j.actv, j.fplan, j.visible, lane, j.first, j.end);
+            __asm__ volatile("syncht" ::: "memory");
+        } else if (j.kind == JOB_HMX_FLASH_DEC_OACC_PAR) {
+            apx_hmx_flash_dec_oacc_range((uint8_t *)(uintptr_t)j.actv, j.fplan, j.first, j.end);
             __asm__ volatile("syncht" ::: "memory");
         } else if (j.kind == JOB_HMX_FLASH_DEC_OACC) {
             apx_hmx_flash_out_w8pack_range((uint8_t *)(uintptr_t)j.actv, j.fplan,
@@ -304,6 +350,11 @@ static void worker_main(void *arg) {
             apx_hmx_w8a8_out_range(j.out, j.out_stride, j.actv,
                                    (const float *)j.w, (const float *)j.w8_dw,
                                    j.w8p, j.first, j.end, j.w8_write_fp32);
+            __asm__ volatile("syncht" ::: "memory");
+        } else if (j.kind == JOB_HMX_W8A8_OUT_QKV) {
+            apx_hmx_w8a8_out_qkv_range(j.out, j.out_stride, j.actv,
+                                       (const float *)j.w, (const float *)j.w8_dw,
+                                       j.w8p, j.first, j.end, j.w8epi);
             __asm__ volatile("syncht" ::: "memory");
         } else if (j.kind == JOB_HMX_W8A8_OUT_ADD_RMS_PACK) {
             apx_hmx_w8a8_out_add_rms_pack_range(j.out, j.out_stride, j.w8_dst,
@@ -373,9 +424,15 @@ static void worker_main(void *arg) {
                                lane, lanes);
         } else if (j.kind == JOB_GATHER_BATCH) {
             const size_t rb = apx_row_bytes(j.type, j.cols);
-            for (unsigned t = lane; t < j.tokens; t += lanes)
+            for (unsigned t = lane; t < j.tokens; t += lanes) {
+                if (t + lanes < j.tokens) {
+                    const uint8_t *np = j.weights + (size_t)j.ids[t + lanes] * rb;
+                    Q6_l2fetch_AP((void *)(uintptr_t)np,
+                                  (uint64_t)Q6_R_combine_RlRl((int)rb, 1));
+                }
                 apx_row_f32(j.out + (size_t)t * j.out_stride,
                             j.weights + (size_t)j.ids[t] * rb, j.cols, j.type);
+            }
         } else if (j.kind == JOB_ROPE_BATCH) {
             apx_rope_lane_batch(j.q, j.kb, j.vb, j.cos, j.sin, j.tokens,
                                 j.pos0, j.qh, j.kh, j.d, j.head_half,
@@ -390,6 +447,7 @@ static void worker_main(void *arg) {
             apx_tile_pack_vtcm_flat(j.x, j.cols, (void *)(uintptr_t)j.actv,
                                     (size_t)j.act_stride,
                                     j.tokens, j.x_stride, u0, u1, j.layout);
+            __asm__ volatile("syncht" ::: "memory");
         } else if (j.layout == 4 || j.layout == 5) {
             if (j.tokens == 1)
                 w->err = (j.layout == 5)
@@ -547,14 +605,15 @@ int apx_hvx_pool_begin(unsigned requested, int allow_hmx, int allow_gqa,
             qurt_sem_up(&workers[i].next);
         }
         unsigned ok = 1u;
+        int failed = 0;
         for (unsigned i = 0; i < pool_alive; ++i) {
             qurt_sem_down(&workers[i].done);
-            if (workers[i].lock) {
-                apx_hvx_pool_shutdown();
-                ok = 0u;
-                break;
-            }
-            ++ok;
+            if (workers[i].lock) failed = 1;
+            else ++ok;
+        }
+        if (failed) {
+            apx_hvx_pool_shutdown();
+            ok = 0u;
         }
         if (ok == requested) {
             lanes = ok;
@@ -637,6 +696,7 @@ static void tile_pack_parallel(const float *x, unsigned cols, uint8_t *base,
     }
     const unsigned u1 = (unsigned)(((uint64_t)total) / lanes);
     apx_tile_pack_vtcm_flat(x, cols, base, act_stride, tokens, x_stride, 0, u1, layout);
+    __asm__ volatile("syncht" ::: "memory");
     for (unsigned i = 1; i < lanes; ++i) {
         pool_wait_worker(&workers[i - 1]);
         const int werr = workers[i - 1].err;
@@ -816,7 +876,11 @@ static inline void hvx_l2fetch_meta(const uint8_t *meta, unsigned pair0,
     Q6_l2fetch_AP((void *)(uintptr_t)p, ctrl);
 }
 
-static unsigned hmx_lane_unit(unsigned total, unsigned lane) {
+static inline unsigned hmx_lane_unit(unsigned total, unsigned lane) {
+    if (__builtin_expect(lanes == 6u, 1)) {
+        const unsigned p = total * lane;
+        return (unsigned)(((uint64_t)p * 0x2aaaaaabULL) >> 32);
+    }
     return (unsigned)(((uint64_t)total * lane) / lanes);
 }
 
@@ -1129,7 +1193,8 @@ static int hmx_w8a8_try_linear_ex(float *out, const float *x, const uint8_t *wei
                                   unsigned tokens, unsigned x_stride, unsigned out_stride,
                                   int add_inplace, unsigned layout,
                                   const float *norm_key, const float *w_rms,
-                                  float eps, unsigned norm_stride, int for_gu) {
+                                  float eps, unsigned norm_stride, int for_gu,
+                                  const struct apx_hmx_w8a8_qkv_epi *qkv_epi) {
     if (!hmx_w8a8_enabled || !hmx_enabled || hmx_unavailable) return -1;
     if (layout != 4u && layout != 5u) return -1;
     if (tokens < 2u || tokens > 256u) return -1;
@@ -1149,6 +1214,24 @@ static int hmx_w8a8_try_linear_ex(float *out, const float *x, const uint8_t *wei
             (size_t)p.wbuf_off[0] + (size_t)lanes * 32896u > tile_vtcm_bytes)
             return -1;
     }
+    if (qkv_epi && qkv_epi->mode != APX_W8_EPI_NONE) {
+        if (norm_key || add_inplace || p.n_groups != 1u) return -1;
+        const int m = qkv_epi->mode;
+        if (m == APX_W8_EPI_V_KV_FP16 || m == APX_W8_EPI_K_ROPE_FP16) {
+            if (rows != 256u || !qkv_epi->kv_dst || ((uintptr_t)qkv_epi->kv_dst & 127u) ||
+                qkv_epi->kv_stride != 256u)
+                return -1;
+        } else if (m == APX_W8_EPI_Q_ROPE_F32 || m == APX_W8_EPI_Q_ROPE_TILE) {
+            if (rows != 2048u || out_stride < 2048u) return -1;
+        } else {
+            return -1;
+        }
+        if (m != APX_W8_EPI_V_KV_FP16) {
+            if (!qkv_epi->cs || !qkv_epi->sn ||
+                (((uintptr_t)qkv_epi->cs | (uintptr_t)qkv_epi->sn) & 127u))
+                return -1;
+        }
+    }
     if (!apx_hmx_worker_started()) {
         if (apx_hmx_worker_start(tile_vtcm)) {
             hmx_unavailable = 1;
@@ -1166,21 +1249,21 @@ static int hmx_w8a8_try_linear_ex(float *out, const float *x, const uint8_t *wei
     if (!(w8_cache_valid && w8_cache_x == x && w8_cache_cols == cols &&
           w8_cache_tokens == tokens && w8_cache_x_stride == x_stride &&
           w8_cache_act_off == p.act_off && w8_cache_da_off == p.da_off)) {
-        const uint64_t _w8p0 = HAP_perf_get_time_us();
-        for (unsigned i = 1; i < lanes; ++i) {
-            struct worker *w = &workers[i - 1];
-            w->err = 0;
-            w->job = (struct job){
-                .kind = JOB_HMX_W8A8_PACK, .x = x, .cols = cols,
-                .tokens = tokens, .x_stride = x_stride,
-                .w8_dst = act_vtcm, .w8_dw = da_vtcm, .gkh = p.n_row_tiles_64};
-            pool_wake_worker(w);
-        }
+        const uint64_t _w8p0 = HAP_perf_get_qtimer_count();
+        pool_job.kind = JOB_HMX_W8A8_PACK;
+        pool_job.x = x;
+        pool_job.cols = cols;
+        pool_job.tokens = tokens;
+        pool_job.x_stride = x_stride;
+        pool_job.w8_dst = act_vtcm;
+        pool_job.w8_dw = da_vtcm;
+        pool_job.gkh = p.n_row_tiles_64;
+        pool_wake_shared_range(0u);
         apx_hmx_w8a8_pack_act_range(x, cols, tokens, x_stride, act_vtcm, da_vtcm,
                                     p.n_row_tiles_64, 0u, lanes);
         __asm__ volatile("syncht" ::: "memory");
         hmx_wait_hvx_workers();
-        apx_prof[2] += HAP_perf_get_time_us() - _w8p0;
+        apx_prof[2] += HAP_perf_get_qtimer_count() - _w8p0;
         w8_cache_x = x;
         w8_cache_cols = cols;
         w8_cache_tokens = tokens;
@@ -1190,15 +1273,16 @@ static int hmx_w8a8_try_linear_ex(float *out, const float *x, const uint8_t *wei
         w8_cache_valid = 1;
     }
 
-    const uint64_t _w8m0 = HAP_perf_get_time_us();
+    const uint64_t _w8m0 = HAP_perf_get_qtimer_count();
     uint8_t *wbuf[2] = {tile_vtcm + p.wbuf_off[0], tile_vtcm + p.wbuf_off[1]};
     uint8_t *cbuf[2] = {tile_vtcm + p.cbuf_off[0], tile_vtcm + p.cbuf_off[1]};
     const uint8_t *w8_meta = (layout == 5u)
         ? (weights + (size_t)p.ncol * p.chunk_weight_stride)
         : NULL;
-    const unsigned npairs = p.npairs, chunk = p.chunk_pairs, nc = p.n_chunks;
+    const unsigned npairs = p.npairs, chunk = p.chunk_pairs;
     const uint32_t pair_src_stride = 2u * p.chunk_weight_stride;
     unsigned pair0 = 0, np0 = npairs < chunk ? npairs : chunk;
+    if (p.n_groups == 1u && npairs > 6u && chunk > 3u) np0 = 3u;
     unsigned prev_pair0 = 0, prev_np = 0;
 
     if (apx_hmx_dma_start(cbuf[0], weights, np0 * pair_src_stride)) {
@@ -1207,20 +1291,21 @@ static int hmx_w8a8_try_linear_ex(float *out, const float *x, const uint8_t *wei
     }
     hvx_l2fetch_meta(w8_meta, 0, np0, p.n_groups);
     int err = 0, pending_hvx = 0, pending_hmx = 0;
-    for (unsigned i = 0; i < nc; ++i) {
-        const uint64_t _td0 = HAP_perf_get_time_us();
+    unsigned last_i = 0u;
+    for (unsigned i = 0; ; ++i) {
+        const uint64_t _td0 = HAP_perf_get_qtimer_count();
         if (apx_hmx_dma_wait()) { err = -2; break; }
-        apx_prof[i == 0u ? 12u : 13u] += HAP_perf_get_time_us() - _td0;
+        apx_prof[i == 0u ? 12u : 13u] += HAP_perf_get_qtimer_count() - _td0;
         if (i >= 2u) {
             pending_hmx = 0;
-            const uint64_t _tm0 = HAP_perf_get_time_us();
+            const uint64_t _tm0 = HAP_perf_get_qtimer_count();
             if (apx_hmx_wait()) { err = -3; break; }
-            apx_prof[16] += HAP_perf_get_time_us() - _tm0;
+            apx_prof[16] += HAP_perf_get_qtimer_count() - _tm0;
         }
         if (i >= 1u) {
-            const uint64_t _tw0 = HAP_perf_get_time_us();
+            const uint64_t _tw0 = HAP_perf_get_qtimer_count();
             hmx_wait_hvx_workers();
-            apx_prof[15] += HAP_perf_get_time_us() - _tw0;
+            apx_prof[15] += HAP_perf_get_qtimer_count() - _tw0;
             pending_hvx = 0;
             if (apx_hmx_w8a8_submit(act_vtcm, wbuf[(i - 1u) & 1u], bias_vtcm,
                                     out_vtcm, &p, prev_pair0, prev_np)) {
@@ -1230,7 +1315,9 @@ static int hmx_w8a8_try_linear_ex(float *out, const float *x, const uint8_t *wei
         }
         prev_pair0 = pair0;
         prev_np = np0;
-        if (i + 1u < nc) {
+        last_i = i;
+        const int has_next = (pair0 + np0 < npairs);
+        if (has_next) {
             pair0 += np0;
             np0 = npairs - pair0;
             if (np0 > chunk) np0 = chunk;
@@ -1241,63 +1328,54 @@ static int hmx_w8a8_try_linear_ex(float *out, const float *x, const uint8_t *wei
             }
             hvx_l2fetch_meta(w8_meta, pair0, np0, p.n_groups);
         }
-        const uint64_t _th0 = HAP_perf_get_time_us();
+        const uint64_t _th0 = HAP_perf_get_qtimer_count();
         const unsigned rtot = 2u * prev_np * p.n_groups;
+        pool_job.actv = cbuf[i & 1u];
+        pool_job.w8_dst = wbuf[i & 1u];
+        pool_job.w8_dw = dw_vtcm;
+        pool_job.w8_bias = bias_vtcm;
+        pool_job.w8_meta = w8_meta;
+        pool_job.w8p = &p;
+        pool_job.gkh = prev_pair0;
+        pool_job.ghalf = prev_np;
         if (p.layout == 5u && p.type == APX_Q4_K && rtot < lanes) {
             const unsigned sbtn = rtot * 8u;
-            for (unsigned lane = 1; lane < lanes; ++lane) {
-                struct worker *w = &workers[lane - 1];
-                w->err = 0;
-                w->job = (struct job){
-                    .kind = JOB_HMX_W8A8_RESCALE_SB, .actv = cbuf[i & 1u],
-                    .w8_dst = wbuf[i & 1u], .w8_dw = dw_vtcm, .w8_bias = bias_vtcm,
-                    .w8_meta = w8_meta, .w8p = &p, .gkh = prev_pair0, .ghalf = prev_np,
-                    .first = hmx_lane_unit(sbtn, lane),
-                    .end = hmx_lane_unit(sbtn, lane + 1)};
-                pool_wake_worker(w);
-            }
+            pool_job.kind = JOB_HMX_W8A8_RESCALE_SB;
+            pool_wake_shared_range(sbtn);
             apx_hmx_w8a8_rescale_q4_sb_range(cbuf[i & 1u], wbuf[i & 1u], dw_vtcm, bias_vtcm,
-                                             w8_meta, &p, prev_pair0, prev_np, 0, hmx_lane_unit(sbtn, 1));
+                                             w8_meta, &p, prev_pair0, prev_np, 0, pool_lane0_end(sbtn));
         } else {
-            for (unsigned lane = 1; lane < lanes; ++lane) {
-                struct worker *w = &workers[lane - 1];
-                w->err = 0;
-                w->job = (struct job){
-                    .kind = JOB_HMX_W8A8_RESCALE, .actv = cbuf[i & 1u],
-                    .w8_dst = wbuf[i & 1u], .w8_dw = dw_vtcm, .w8_bias = bias_vtcm,
-                    .w8_meta = w8_meta, .w8p = &p, .gkh = prev_pair0, .ghalf = prev_np,
-                    .first = hmx_lane_unit(rtot, lane),
-                    .end = hmx_lane_unit(rtot, lane + 1)};
-                pool_wake_worker(w);
-            }
+            pool_job.kind = JOB_HMX_W8A8_RESCALE;
+            pool_wake_shared_range(rtot);
             apx_hmx_w8a8_rescale_range(cbuf[i & 1u], wbuf[i & 1u], dw_vtcm, bias_vtcm,
-                                       w8_meta, &p, prev_pair0, prev_np, 0, hmx_lane_unit(rtot, 1));
+                                       w8_meta, &p, prev_pair0, prev_np, 0, pool_lane0_end(rtot));
         }
         __asm__ volatile("syncht" ::: "memory");
-        apx_prof[14] += HAP_perf_get_time_us() - _th0;
+        apx_prof[14] += HAP_perf_get_qtimer_count() - _th0;
         pending_hvx = 1;
+        if (!has_next) break;
     }
     if (!err) {
         if (pending_hvx) {
             pending_hvx = 0;
-            const uint64_t _tw0 = HAP_perf_get_time_us();
+            const uint64_t _tw0 = HAP_perf_get_qtimer_count();
             hmx_wait_hvx_workers();
-            apx_prof[15] += HAP_perf_get_time_us() - _tw0;
+            apx_prof[15] += HAP_perf_get_qtimer_count() - _tw0;
         }
         if (pending_hmx) {
             pending_hmx = 0;
-            const uint64_t _tm0 = HAP_perf_get_time_us();
+            const uint64_t _tm0 = HAP_perf_get_qtimer_count();
             if (apx_hmx_wait()) err = -6;
-            apx_prof[16] += HAP_perf_get_time_us() - _tm0;
+            apx_prof[16] += HAP_perf_get_qtimer_count() - _tm0;
         }
         if (!err) {
-            const uint64_t _tf0 = HAP_perf_get_time_us();
-            if (apx_hmx_w8a8_submit(act_vtcm, wbuf[(nc - 1u) & 1u], bias_vtcm,
+            const uint64_t _tf0 = HAP_perf_get_qtimer_count();
+            if (apx_hmx_w8a8_submit(act_vtcm, wbuf[last_i & 1u], bias_vtcm,
                                     out_vtcm, &p, prev_pair0, prev_np))
                 err = -7;
             else if (apx_hmx_wait())
                 err = -8;
-            apx_prof[17] += HAP_perf_get_time_us() - _tf0;
+            apx_prof[17] += HAP_perf_get_qtimer_count() - _tf0;
         }
     }
     if (err) {
@@ -1306,8 +1384,8 @@ static int hmx_w8a8_try_linear_ex(float *out, const float *x, const uint8_t *wei
         w8_cache_valid = 0;
         return err;
     }
-    apx_prof[3] += HAP_perf_get_time_us() - _w8m0;
-    const uint64_t _w8o0 = HAP_perf_get_time_us();
+    apx_prof[3] += HAP_perf_get_qtimer_count() - _w8m0;
+    const uint64_t _w8o0 = HAP_perf_get_qtimer_count();
     if (norm_key) {
         hmx_handoff_valid = 0;
         unsigned act_dst_off = 0u;
@@ -1323,15 +1401,16 @@ static int hmx_w8a8_try_linear_ex(float *out, const float *x, const uint8_t *wei
                 da_dst_off = gu.da_in_off;
             }
         }
-        for (unsigned lane = 1; lane < lanes; ++lane) {
-            struct worker *w = &workers[lane - 1];
-            w->err = 0;
-            w->job = (struct job){
-                .kind = JOB_HMX_W8A8_OUT_ADD_RMS_PACK, .out = out,
-                .out_stride = out_stride, .w8_dst = tile_vtcm, .w8p = &p,
-                .w = w_rms, .eps = eps, .gkh = act_dst_off, .ghalf = da_dst_off};
-            pool_wake_worker(w);
-        }
+        pool_job.kind = JOB_HMX_W8A8_OUT_ADD_RMS_PACK;
+        pool_job.out = out;
+        pool_job.out_stride = out_stride;
+        pool_job.w8_dst = tile_vtcm;
+        pool_job.w8p = &p;
+        pool_job.w = w_rms;
+        pool_job.eps = eps;
+        pool_job.gkh = act_dst_off;
+        pool_job.ghalf = da_dst_off;
+        pool_wake_shared_range(0u);
         apx_hmx_w8a8_out_add_rms_pack_range(out, out_stride, tile_vtcm, &p,
                                             w_rms, eps, act_dst_off, da_dst_off,
                                             0u, lanes);
@@ -1344,25 +1423,38 @@ static int hmx_w8a8_try_linear_ex(float *out, const float *x, const uint8_t *wei
         w8_cache_act_off = act_dst_off;
         w8_cache_da_off = da_dst_off;
         w8_cache_valid = 1;
+    } else if (qkv_epi && qkv_epi->mode != APX_W8_EPI_NONE) {
+        const unsigned otot = apx_hmx_w8a8_out_units(&p);
+        pool_job.kind = JOB_HMX_W8A8_OUT_QKV;
+        pool_job.out = out;
+        pool_job.out_stride = out_stride;
+        pool_job.actv = out_vtcm;
+        pool_job.w = da_vtcm;
+        pool_job.w8_dw = dw_vtcm;
+        pool_job.w8p = &p;
+        pool_job.w8epi = qkv_epi;
+        pool_wake_shared_range(otot);
+        apx_hmx_w8a8_out_qkv_range(out, out_stride, out_vtcm, da_vtcm, dw_vtcm,
+                                   &p, 0, pool_lane0_end(otot), qkv_epi);
+        __asm__ volatile("syncht" ::: "memory");
+        hmx_wait_hvx_workers();
     } else {
         const unsigned otot = apx_hmx_w8a8_out_units(&p);
-        for (unsigned lane = 1; lane < lanes; ++lane) {
-            struct worker *w = &workers[lane - 1];
-            w->err = 0;
-            w->job = (struct job){
-                .kind = JOB_HMX_W8A8_OUT, .out = out, .out_stride = out_stride,
-                .actv = out_vtcm, .w = da_vtcm, .w8_dw = dw_vtcm, .w8p = &p,
-                .w8_write_fp32 = add_inplace,
-                .first = hmx_lane_unit(otot, lane),
-                .end = hmx_lane_unit(otot, lane + 1)};
-            pool_wake_worker(w);
-        }
+        pool_job.kind = JOB_HMX_W8A8_OUT;
+        pool_job.out = out;
+        pool_job.out_stride = out_stride;
+        pool_job.actv = out_vtcm;
+        pool_job.w = da_vtcm;
+        pool_job.w8_dw = dw_vtcm;
+        pool_job.w8p = &p;
+        pool_job.w8_write_fp32 = add_inplace;
+        pool_wake_shared_range(otot);
         apx_hmx_w8a8_out_range(out, out_stride, out_vtcm, da_vtcm, dw_vtcm,
-                               &p, 0, hmx_lane_unit(otot, 1), add_inplace);
+                               &p, 0, pool_lane0_end(otot), add_inplace);
         __asm__ volatile("syncht" ::: "memory");
         hmx_wait_hvx_workers();
     }
-    apx_prof[4] += HAP_perf_get_time_us() - _w8o0;
+    apx_prof[4] += HAP_perf_get_qtimer_count() - _w8o0;
     apx_prof[11]++;
     return 0;
 }
@@ -1373,7 +1465,20 @@ static int hmx_w8a8_try_linear(float *out, const float *x, const uint8_t *weight
                                int add_inplace, unsigned layout) {
     return hmx_w8a8_try_linear_ex(out, x, weights, cols, rows, type, tokens,
                                   x_stride, out_stride, add_inplace, layout,
-                                  NULL, NULL, 0.0f, 0u, 0);
+                                  NULL, NULL, 0.0f, 0u, 0, NULL);
+}
+
+int apx_hmx_w8a8_linear_qkv(float *out, const float *x, const uint8_t *weights,
+                            unsigned cols, unsigned rows, unsigned type,
+                            unsigned tokens, unsigned x_stride, unsigned out_stride,
+                            unsigned layout, int mode, uint16_t *kv_dst,
+                            const float *cs, const float *sn, unsigned kv_stride) {
+    const struct apx_hmx_w8a8_qkv_epi epi = {
+        .mode = mode, .kv_dst = kv_dst, .cs = cs, .sn = sn, .kv_stride = kv_stride
+    };
+    return hmx_w8a8_try_linear_ex(out, x, weights, cols, rows, type, tokens,
+                                  x_stride, out_stride, 0, layout,
+                                  NULL, NULL, 0.0f, 0u, 0, &epi);
 }
 
 int apx_hmx_w8a8_rms_pack(const float *norm_key, const float *x,
@@ -1390,28 +1495,36 @@ int apx_hmx_w8a8_rms_pack(const float *norm_key, const float *x,
     const unsigned da_off = n_rt * 64u * APX_W8A8_ACT_TILE_BYTES;
     if ((size_t)da_off + (size_t)n_rt * 64u * sizeof(float) > tile_vtcm_bytes)
         return -1;
+    if (!apx_hmx_worker_started()) {
+        if (apx_hmx_worker_start(tile_vtcm)) {
+            hmx_unavailable = 1;
+            return -1;
+        }
+    }
     tile_cache_valid = 0;
     hmx_cache_valid = 0;
     w8_cache_valid = 0;
     hmx_handoff_valid = 0;
 
-    const uint64_t _rt0 = HAP_perf_get_time_us();
+    const uint64_t _rt0 = HAP_perf_get_qtimer_count();
     uint8_t *act_vtcm = tile_vtcm;
     float *da_vtcm = (float *)(tile_vtcm + da_off);
-    for (unsigned i = 1; i < lanes; ++i) {
-        struct worker *w = &workers[i - 1];
-        w->err = 0;
-        w->job = (struct job){
-            .kind = JOB_HMX_W8A8_RMS_PACK, .x = x, .w = w_rms, .cols = cols,
-            .eps = eps, .tokens = tokens, .x_stride = x_stride,
-            .w8_dst = act_vtcm, .w8_dw = da_vtcm, .gkh = n_rt};
-        pool_wake_worker(w);
-    }
+    pool_job.kind = JOB_HMX_W8A8_RMS_PACK;
+    pool_job.x = x;
+    pool_job.w = w_rms;
+    pool_job.cols = cols;
+    pool_job.eps = eps;
+    pool_job.tokens = tokens;
+    pool_job.x_stride = x_stride;
+    pool_job.w8_dst = act_vtcm;
+    pool_job.w8_dw = da_vtcm;
+    pool_job.gkh = n_rt;
+    pool_wake_shared_range(0u);
     apx_hmx_w8a8_rms_pack_range(x, w_rms, cols, eps, tokens, x_stride,
                                 act_vtcm, da_vtcm, n_rt, 0u, lanes);
     __asm__ volatile("syncht" ::: "memory");
     hmx_wait_hvx_workers();
-    apx_prof[1] += HAP_perf_get_time_us() - _rt0;
+    apx_prof[1] += HAP_perf_get_qtimer_count() - _rt0;
 
     w8_cache_x = norm_key;
     w8_cache_cols = 2048u;
@@ -1442,7 +1555,7 @@ int apx_hmx_w8a8_linear_add_rms_pack(float *dst_add, const float *x,
                                      int for_gu) {
     return hmx_w8a8_try_linear_ex(dst_add, x, weights, cols, rows, type, tokens,
                                   x_stride, out_stride, 1, layout,
-                                  norm_key, w_rms, eps, norm_stride, for_gu);
+                                  norm_key, w_rms, eps, norm_stride, for_gu, NULL);
 }
 
 int apx_hmx_w8a8_gate_up_swiglu(float *out, const float *x, const uint8_t *gate,
@@ -1507,7 +1620,7 @@ int apx_hmx_w8a8_gate_up_swiglu(float *out, const float *x, const uint8_t *gate,
             }
         }
     } else {
-        const uint64_t _w8p0 = HAP_perf_get_time_us();
+        const uint64_t _w8p0 = HAP_perf_get_qtimer_count();
         for (unsigned i = 1; i < lanes; ++i) {
             struct worker *w = &workers[i - 1];
             w->err = 0;
@@ -1521,50 +1634,57 @@ int apx_hmx_w8a8_gate_up_swiglu(float *out, const float *x, const uint8_t *gate,
                                     gu.base.n_row_tiles_64, 0u, lanes);
         __asm__ volatile("syncht" ::: "memory");
         hmx_wait_hvx_workers();
-        apx_prof[2] += HAP_perf_get_time_us() - _w8p0;
+        apx_prof[2] += HAP_perf_get_qtimer_count() - _w8p0;
     }
 
     uint8_t *wbuf[2] = {tile_vtcm + gu.base.wbuf_off[0], tile_vtcm + gu.base.wbuf_off[1]};
     uint8_t *cbuf[2] = {tile_vtcm + gu.base.cbuf_off[0], tile_vtcm + gu.base.cbuf_off[1]};
     const unsigned npairs = gu.base.npairs, chunk = gu.base.chunk_pairs;
-    const unsigned nc = 2u * gu.base.n_chunks;
     const unsigned n_grp = gu.streamed_groups == 3u ? 3u : 1u;
     const uint32_t pair_src_stride = 2u * gu.base.chunk_weight_stride;
     const size_t meta_off = (size_t)(n_grp * gu.base.ncol) * gu.base.chunk_weight_stride;
     const uint8_t *gate_meta_base = (layout == 5u) ? (gate + meta_off) : NULL;
     const uint8_t *up_meta_base = (layout == 5u) ? (up + meta_off) : NULL;
 
+    int dma_prefetched = 0;
+    unsigned pref_np = 0u;
     for (unsigned g_down = 0; g_down < n_grp; ++g_down) {
-        const uint64_t _w8m0 = HAP_perf_get_time_us();
+        const uint64_t _w8m0 = HAP_perf_get_qtimer_count();
         const unsigned pair_off = g_down * npairs;
         const uint8_t *gate_g = gate + (size_t)pair_off * pair_src_stride;
         const uint8_t *up_g = up + (size_t)pair_off * pair_src_stride;
         const uint8_t *cur_meta = gate_meta_base ? (gate_meta_base + (size_t)pair_off * APX_W8A8_META_PAIR_BYTES) : NULL;
         const uint8_t *up_meta = up_meta_base ? (up_meta_base + (size_t)pair_off * APX_W8A8_META_PAIR_BYTES) : NULL;
-        unsigned cur_pair0 = 0, cur_np = npairs < chunk ? npairs : chunk;
+        unsigned cur_pair0 = 0, cur_np = dma_prefetched ? pref_np : (npairs < chunk ? npairs : chunk);
+        if (!dma_prefetched && g_down == 0u && npairs > 6u && chunk > 3u) cur_np = 3u;
         unsigned prev_pair0 = 0, prev_np = 0;
         const uint8_t *cur_wt = gate_g;
         float *cur_dw = dw_gate;
         uint8_t *cur_out = gate_out, *prev_out = gate_out;
+        int cur_is_up = 0;
 
-        if (apx_hmx_dma_start(cbuf[0], cur_wt, cur_np * pair_src_stride))
-            return -1;
-        hvx_l2fetch_meta(cur_meta, cur_pair0, cur_np, 1u);
+        if (!dma_prefetched) {
+            if (apx_hmx_dma_start(cbuf[0], cur_wt, cur_np * pair_src_stride))
+                return -1;
+            hvx_l2fetch_meta(cur_meta, cur_pair0, cur_np, 1u);
+        }
+        dma_prefetched = 0;
         int err = 0, pending_hvx = 0, pending_hmx = 0;
-        for (unsigned i = 0; i < nc; ++i) {
-            const uint64_t _td0 = HAP_perf_get_time_us();
+        unsigned last_i = 0u;
+        for (unsigned i = 0; ; ++i) {
+            const uint64_t _td0 = HAP_perf_get_qtimer_count();
             if (apx_hmx_dma_wait()) { err = -2; break; }
-            apx_prof[i == 0u ? 12u : 13u] += HAP_perf_get_time_us() - _td0;
+            apx_prof[i == 0u ? 12u : 13u] += HAP_perf_get_qtimer_count() - _td0;
             if (i >= 2u) {
                 pending_hmx = 0;
-                const uint64_t _tm0 = HAP_perf_get_time_us();
+                const uint64_t _tm0 = HAP_perf_get_qtimer_count();
                 if (apx_hmx_wait()) { err = -3; break; }
-                apx_prof[16] += HAP_perf_get_time_us() - _tm0;
+                apx_prof[16] += HAP_perf_get_qtimer_count() - _tm0;
             }
             if (i >= 1u) {
-                const uint64_t _tw0 = HAP_perf_get_time_us();
+                const uint64_t _tw0 = HAP_perf_get_qtimer_count();
                 hmx_wait_hvx_workers();
-                apx_prof[15] += HAP_perf_get_time_us() - _tw0;
+                apx_prof[15] += HAP_perf_get_qtimer_count() - _tw0;
                 pending_hvx = 0;
                 if (apx_hmx_w8a8_submit(act_in, wbuf[(i - 1u) & 1u], bias_vtcm,
                                         prev_out, &gu.base, prev_pair0, prev_np)) {
@@ -1579,10 +1699,13 @@ int apx_hmx_w8a8_gate_up_swiglu(float *out, const float *x, const uint8_t *gate,
             prev_pair0 = cur_pair0;
             prev_np = cur_np;
             prev_out = cur_out;
-            if (i + 1u < nc) {
+            last_i = i;
+            const int has_next = !(cur_is_up && cur_pair0 + cur_np >= npairs);
+            if (has_next) {
                 cur_pair0 += cur_np;
                 if (cur_pair0 == npairs) {
                     cur_pair0 = 0;
+                    cur_is_up = 1;
                     cur_wt = up_g;
                     cur_meta = up_meta;
                     cur_dw = dw_up;
@@ -1597,63 +1720,54 @@ int apx_hmx_w8a8_gate_up_swiglu(float *out, const float *x, const uint8_t *gate,
                 }
                 hvx_l2fetch_meta(cur_meta, cur_pair0, cur_np, 1u);
             }
-            const uint64_t _th0 = HAP_perf_get_time_us();
+            const uint64_t _th0 = HAP_perf_get_qtimer_count();
             const unsigned rtot = 2u * res_np;
+            pool_job.actv = cbuf[i & 1u];
+            pool_job.w8_dst = wbuf[i & 1u];
+            pool_job.w8_dw = res_dw;
+            pool_job.w8_bias = bias_vtcm;
+            pool_job.w8_meta = res_meta;
+            pool_job.w8p = &gu.base;
+            pool_job.gkh = res_pair0;
+            pool_job.ghalf = res_np;
             if (gu.base.layout == 5u && gu.base.type == APX_Q4_K && rtot < lanes) {
                 const unsigned sbtn = rtot * 8u;
-                for (unsigned lane = 1; lane < lanes; ++lane) {
-                    struct worker *w = &workers[lane - 1];
-                    w->err = 0;
-                    w->job = (struct job){
-                        .kind = JOB_HMX_W8A8_RESCALE_SB, .actv = cbuf[i & 1u],
-                        .w8_dst = wbuf[i & 1u], .w8_dw = res_dw, .w8_bias = bias_vtcm,
-                        .w8_meta = res_meta, .w8p = &gu.base, .gkh = res_pair0, .ghalf = res_np,
-                        .first = hmx_lane_unit(sbtn, lane),
-                        .end = hmx_lane_unit(sbtn, lane + 1)};
-                    pool_wake_worker(w);
-                }
+                pool_job.kind = JOB_HMX_W8A8_RESCALE_SB;
+                pool_wake_shared_range(sbtn);
                 apx_hmx_w8a8_rescale_q4_sb_range(cbuf[i & 1u], wbuf[i & 1u], res_dw, bias_vtcm,
-                                                 res_meta, &gu.base, res_pair0, res_np, 0, hmx_lane_unit(sbtn, 1));
+                                                 res_meta, &gu.base, res_pair0, res_np, 0, pool_lane0_end(sbtn));
             } else {
-                for (unsigned lane = 1; lane < lanes; ++lane) {
-                    struct worker *w = &workers[lane - 1];
-                    w->err = 0;
-                    w->job = (struct job){
-                        .kind = JOB_HMX_W8A8_RESCALE, .actv = cbuf[i & 1u],
-                        .w8_dst = wbuf[i & 1u], .w8_dw = res_dw, .w8_bias = bias_vtcm,
-                        .w8_meta = res_meta, .w8p = &gu.base, .gkh = res_pair0, .ghalf = res_np,
-                        .first = hmx_lane_unit(rtot, lane),
-                        .end = hmx_lane_unit(rtot, lane + 1)};
-                    pool_wake_worker(w);
-                }
+                pool_job.kind = JOB_HMX_W8A8_RESCALE;
+                pool_wake_shared_range(rtot);
                 apx_hmx_w8a8_rescale_range(cbuf[i & 1u], wbuf[i & 1u], res_dw, bias_vtcm,
-                                           res_meta, &gu.base, res_pair0, res_np, 0, hmx_lane_unit(rtot, 1));
+                                           res_meta, &gu.base, res_pair0, res_np, 0, pool_lane0_end(rtot));
             }
             __asm__ volatile("syncht" ::: "memory");
-            apx_prof[14] += HAP_perf_get_time_us() - _th0;
+            apx_prof[14] += HAP_perf_get_qtimer_count() - _th0;
             pending_hvx = 1;
+            if (!has_next) break;
         }
         if (!err) {
             if (pending_hvx) {
                 pending_hvx = 0;
-                const uint64_t _tw0 = HAP_perf_get_time_us();
+                const uint64_t _tw0 = HAP_perf_get_qtimer_count();
                 hmx_wait_hvx_workers();
-                apx_prof[15] += HAP_perf_get_time_us() - _tw0;
+                apx_prof[15] += HAP_perf_get_qtimer_count() - _tw0;
             }
             if (pending_hmx) {
                 pending_hmx = 0;
-                const uint64_t _tm0 = HAP_perf_get_time_us();
+                const uint64_t _tm0 = HAP_perf_get_qtimer_count();
                 if (apx_hmx_wait()) err = -6;
-                apx_prof[16] += HAP_perf_get_time_us() - _tm0;
+                apx_prof[16] += HAP_perf_get_qtimer_count() - _tm0;
             }
             if (!err) {
-                const uint64_t _tf0 = HAP_perf_get_time_us();
-                if (apx_hmx_w8a8_submit(act_in, wbuf[(nc - 1u) & 1u], bias_vtcm,
+                const uint64_t _tf0 = HAP_perf_get_qtimer_count();
+                if (apx_hmx_w8a8_submit(act_in, wbuf[last_i & 1u], bias_vtcm,
                                         prev_out, &gu.base, prev_pair0, prev_np))
                     err = -7;
                 else if (apx_hmx_wait())
                     err = -8;
-                apx_prof[17] += HAP_perf_get_time_us() - _tf0;
+                apx_prof[17] += HAP_perf_get_qtimer_count() - _tf0;
             }
         }
         if (err) {
@@ -1661,23 +1775,34 @@ int apx_hmx_w8a8_gate_up_swiglu(float *out, const float *x, const uint8_t *gate,
             if (pending_hvx) hmx_wait_hvx_workers();
             return err;
         }
-        apx_prof[3] += HAP_perf_get_time_us() - _w8m0;
+        apx_prof[3] += HAP_perf_get_qtimer_count() - _w8m0;
 
-        const uint64_t _w8g0 = HAP_perf_get_time_us();
-        for (unsigned lane = 1; lane < lanes; ++lane) {
-            struct worker *w = &workers[lane - 1];
-            w->err = 0;
-            w->job = (struct job){
-                .kind = JOB_HMX_W8A8_GU_SWIGLU, .out = out, .out_stride = out_stride,
-                .actv = tile_vtcm, .w8gu = &gu, .w8_write_fp32 = write_fp32,
-                .gkh = g_down};
-            pool_wake_worker(w);
+        /* Overlap dma0 of next g_down's gate behind the ~3ms SwiGLU epilogue! */
+        if (g_down + 1u < n_grp) {
+            const unsigned next_off = (g_down + 1u) * npairs;
+            const uint8_t *next_gate = gate + (size_t)next_off * pair_src_stride;
+            const uint8_t *next_meta = gate_meta_base ? (gate_meta_base + (size_t)next_off * APX_W8A8_META_PAIR_BYTES) : NULL;
+            pref_np = (npairs > 6u && chunk > 3u) ? 3u : (npairs < chunk ? npairs : chunk);
+            if (!apx_hmx_dma_start(cbuf[0], next_gate, pref_np * pair_src_stride)) {
+                hvx_l2fetch_meta(next_meta, 0u, pref_np, 1u);
+                dma_prefetched = 1;
+            }
         }
+
+        const uint64_t _w8g0 = HAP_perf_get_qtimer_count();
+        pool_job.kind = JOB_HMX_W8A8_GU_SWIGLU;
+        pool_job.out = out;
+        pool_job.out_stride = out_stride;
+        pool_job.actv = tile_vtcm;
+        pool_job.w8gu = &gu;
+        pool_job.w8_write_fp32 = write_fp32;
+        pool_job.gkh = g_down;
+        pool_wake_shared_range(0u);
         apx_hmx_w8a8_gu_swiglu_pack_range(out, out_stride, write_fp32, tile_vtcm,
                                           &gu, 0u, lanes, g_down);
         __asm__ volatile("syncht" ::: "memory");
         hmx_wait_hvx_workers();
-        apx_prof[8] += HAP_perf_get_time_us() - _w8g0;
+        apx_prof[8] += HAP_perf_get_qtimer_count() - _w8g0;
     }
     apx_prof[11] += 2u;
 
@@ -2186,7 +2311,11 @@ static int hmx_gqa_wide_try(float *out, const float *q, const uint16_t *k,
         }
         apx_hmx_gqa_prep_kh_range(vt, &gp, q, k, v, 1u, 0u, hmx_lane_unit(tp_kh, 1));
         __asm__ volatile("syncht" ::: "memory");
-        if (!hmg_join() || apx_hmx_wait()) { hmx_unavailable = 1; return 0; }
+        {
+            const int hj = hmg_join();
+            const int hw = apx_hmx_wait();
+            if (!hj || hw) { hmx_unavailable = 1; return 0; }
+        }
         __asm__ volatile("syncht" ::: "memory");
 
         /* 3. HMX qk(kh=1) || HVX soft(kh=0) */
@@ -2202,7 +2331,11 @@ static int hmx_gqa_wide_try(float *out, const float *q, const uint16_t *k,
         }
         apx_hmx_gqa_soft_wide_kh_range(vt, &gp, 0u, 0u, 0u, hmx_lane_unit(ts_kh, 1));
         __asm__ volatile("syncht" ::: "memory");
-        if (!hmg_join() || apx_hmx_wait()) { hmx_unavailable = 1; return 0; }
+        {
+            const int hj = hmg_join();
+            const int hw = apx_hmx_wait();
+            if (!hj || hw) { hmx_unavailable = 1; return 0; }
+        }
         __asm__ volatile("syncht" ::: "memory");
 
         /* 4. HMX pv(kh=0) || HVX soft(kh=1) */
@@ -2218,7 +2351,11 @@ static int hmx_gqa_wide_try(float *out, const float *q, const uint16_t *k,
         }
         apx_hmx_gqa_soft_wide_kh_range(vt, &gp, 1u, 0u, 0u, hmx_lane_unit(ts_kh, 1));
         __asm__ volatile("syncht" ::: "memory");
-        if (!hmg_join() || apx_hmx_wait()) { hmx_unavailable = 1; return 0; }
+        {
+            const int hj = hmg_join();
+            const int hw = apx_hmx_wait();
+            if (!hj || hw) { hmx_unavailable = 1; return 0; }
+        }
         __asm__ volatile("syncht" ::: "memory");
 
         /* 5. HMX pv(kh=1) || HVX out(kh=0) or w8pack_pass1(kh=0) */
@@ -2245,7 +2382,11 @@ static int hmx_gqa_wide_try(float *out, const float *q, const uint16_t *k,
             apx_hmx_gqa_out_wide_kh_range(vt, &gp, out, 0u, 0u, hmx_lane_unit(ts_kh, 1));
         }
         __asm__ volatile("syncht" ::: "memory");
-        if (!hmg_join() || apx_hmx_wait()) { hmx_unavailable = 1; return 0; }
+        {
+            const int hj = hmg_join();
+            const int hw = apx_hmx_wait();
+            if (!hj || hw) { hmx_unavailable = 1; return 0; }
+        }
         __asm__ volatile("syncht" ::: "memory");
 
         /* 6. HVX out(kh=1) or w8pack_pass1(kh=1)+pass2(kh=0,1) */
@@ -2337,11 +2478,94 @@ static int hmx_gqa_wide_try(float *out, const float *q, const uint16_t *k,
     return 1;
 }
 
+static inline void flash_fill_full_wave(struct apx_hmx_flash_wave *w,
+                                        const struct apx_hmx_flash_plan *fp,
+                                        unsigned gw, unsigned n_sub, unsigned na_full) {
+    const unsigned b = gw / na_full;
+    const unsigned wi = gw - b * na_full;
+    const unsigned kh = (wi >= n_sub) ? 1u : 0u;
+    const unsigned si = (wi >= n_sub) ? (wi - n_sub) : wi;
+    const unsigned h0 = si * APX_HMX_FLASH_SUB_NH;
+    const unsigned nh_w = (fp->nh - h0 < APX_HMX_FLASH_SUB_NH)
+                              ? (fp->nh - h0) : APX_HMX_FLASH_SUB_NH;
+    *w = (struct apx_hmx_flash_wave){
+        .kh = kh, .h0 = h0, .nh_w = nh_w, .buf = gw & 1u,
+        .wave_nblk = fp->b_nblk, .k0 = b * fp->b_kv, .klen = fp->b_kv,
+        .o_off = fp->o_off[gw & 1u],
+    };
+}
+
+static int flash_run_prep_k(uint8_t *vt, const struct apx_hmx_flash_plan *fp,
+                            unsigned raw_idx, unsigned klen, unsigned kh_sel) {
+    const unsigned k_nblk = (klen + 31u) >> 5u;
+    const unsigned tkv = (kh_sel < 2u) ? k_nblk : (2u * k_nblk);
+    pool_job = (struct job){.kind = JOB_HMX_FLASH_PREP_K, .actv = vt,
+                            .fplan = fp, .fraw_idx = raw_idx,
+                            .visible = klen, .gkh = kh_sel};
+    pool_wake_shared_range(tkv);
+    apx_hmx_flash_prep_k_range(vt, fp, raw_idx, klen, kh_sel, 0u, pool_lane0_end(tkv));
+    __asm__ volatile("syncht" ::: "memory");
+    return hmg_join();
+}
+
+static int flash_run_prep_v(uint8_t *vt, const struct apx_hmx_flash_plan *fp,
+                            unsigned raw_idx, unsigned klen, unsigned kh_sel) {
+    const unsigned k_nblk = (klen + 31u) >> 5u;
+    const unsigned tkv = (kh_sel < 2u) ? k_nblk : (2u * k_nblk);
+    pool_job = (struct job){.kind = JOB_HMX_FLASH_PREP_V, .actv = vt,
+                            .fplan = fp, .fraw_idx = raw_idx,
+                            .visible = klen, .gkh = kh_sel};
+    pool_wake_shared_range(tkv);
+    apx_hmx_flash_prep_v_range(vt, fp, raw_idx, klen, kh_sel, 0u, pool_lane0_end(tkv));
+    __asm__ volatile("syncht" ::: "memory");
+    return hmg_join();
+}
+
+static int flash_run_soft(uint8_t *vt, const struct apx_hmx_flash_plan *fp,
+                          const struct apx_hmx_flash_wave *fw) {
+    const unsigned ts = fw->nh_w * 128u;
+    pool_job = (struct job){.kind = JOB_HMX_FLASH_SOFT, .actv = vt,
+                            .fplan = fp, .fwave = fw};
+    pool_wake_shared_range(ts);
+    apx_hmx_flash_soft_range(vt, fp, fw, 0u, 0u, pool_lane0_end(ts));
+    __asm__ volatile("syncht" ::: "memory");
+    return hmg_join();
+}
+
+static int flash_run_oacc(uint8_t *vt, const struct apx_hmx_flash_plan *fp,
+                          const struct apx_hmx_flash_wave *fw) {
+    const unsigned to = fw->nh_w * 128u;
+    pool_job = (struct job){.kind = JOB_HMX_FLASH_OACC, .actv = vt,
+                            .fplan = fp, .fwave = fw};
+    pool_wake_shared_range(to);
+    apx_hmx_flash_oacc_range(vt, fp, fw, 0u, pool_lane0_end(to));
+    __asm__ volatile("syncht" ::: "memory");
+    return hmg_join();
+}
+
+static int flash_run_oacc_soft(uint8_t *vt, const struct apx_hmx_flash_plan *fp,
+                               const struct apx_hmx_flash_wave *fw_oacc,
+                               const struct apx_hmx_flash_wave *fw_soft) {
+    if (fw_oacc->nh_w != fw_soft->nh_w) {
+        if (!flash_run_oacc(vt, fp, fw_oacc)) return 0;
+        return flash_run_soft(vt, fp, fw_soft);
+    }
+    const unsigned t = fw_oacc->nh_w * 128u;
+    const unsigned e0 = pool_lane0_end(t);
+    pool_job = (struct job){.kind = JOB_HMX_FLASH_OACC_SOFT, .actv = vt,
+                            .fplan = fp, .fwave = fw_oacc, .fwave2 = fw_soft};
+    pool_wake_shared_range(t);
+    apx_hmx_flash_oacc_range(vt, fp, fw_oacc, 0u, e0);
+    apx_hmx_flash_soft_range(vt, fp, fw_soft, 0u, 0u, e0);
+    __asm__ volatile("syncht" ::: "memory");
+    return hmg_join();
+}
+
 static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
                              const uint16_t *v, unsigned hq, unsigned hk,
                              unsigned d, unsigned pos0, unsigned tokens,
                              unsigned x_stride, unsigned out_stride,
-                             int w8_handoff) {
+                             int w8_handoff, int q_prepacked) {
     hmx_handoff_valid = 0;
     if (!hmx_gqa_enabled || !hmx_enabled || hmx_unavailable) return 0;
     if (hq != 16u || hk != 2u || d != 128u || tokens < 2u || tokens > 256u) return 0;
@@ -2365,22 +2589,24 @@ static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
     const unsigned klen0 = maxvis < b_kv ? maxvis : b_kv;
 
     /* Stage 18: prep_q (+ chained UDMA b=0 launch) */
-    uint64_t _ft0 = HAP_perf_get_time_us();
+    uint64_t _ft0 = HAP_perf_get_qtimer_count();
     int dma_inflight = 0;
     if (apx_hmx_dma_start_pair(vt + fp.raw_k_off[0], k, klen0 * 512u,
                                vt + fp.raw_v_off[0], v, klen0 * 512u))
         return 0;
     dma_inflight = 1;
-    const unsigned tq = 16u * fp.nh;
-    for (unsigned i = 1; i < lanes; ++i) {
-        struct worker *w = &workers[i - 1];
-        w->err = 0;
-        w->job = (struct job){.kind = JOB_HMX_FLASH_PREP_Q, .x = q, .actv = vt,
-                              .fplan = &fp, .first = hmx_lane_unit(tq, i),
-                              .end = hmx_lane_unit(tq, i + 1)};
-        pool_wake_worker(w);
+    if (q_prepacked) {
+        const unsigned nvec = (2u * fp.nh * 8u * 8192u) / 128u;
+        pool_job = (struct job){.kind = JOB_VTCM_COPY, .actv = (const uint8_t *)q,
+                                .w8_dst = vt + fp.q_off};
+        pool_wake_shared_range(nvec);
+        apx_hmx_w8a8_copy_vtcm_range(vt + fp.q_off, (const uint8_t *)q, 0u, pool_lane0_end(nvec));
+    } else {
+        const unsigned tq = 16u * fp.nh;
+        pool_job = (struct job){.kind = JOB_HMX_FLASH_PREP_Q, .x = q, .actv = vt, .fplan = &fp};
+        pool_wake_shared_range(tq);
+        apx_hmx_flash_prep_q_range(vt, &fp, q, 0u, pool_lane0_end(tq));
     }
-    apx_hmx_flash_prep_q_range(vt, &fp, q, 0u, hmx_lane_unit(tq, 1));
     memset(vt + fp.l_off, 0, fp.ml_bytes);
     apx_hmx_write_bias(vt);
     __asm__ volatile("syncht" ::: "memory");
@@ -2388,21 +2614,196 @@ static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
         if (dma_inflight) (void)apx_hmx_dma_wait();
         return 0;
     }
-    apx_prof[18] += HAP_perf_get_time_us() - _ft0;
+    apx_prof[18] += HAP_perf_get_qtimer_count() - _ft0;
 
-    for (unsigned b = 0; b < n_blocks; ++b) {
+    unsigned b_start = 0u;
+    const unsigned n_full = pos0 / b_kv;
+    const unsigned n_sub = (fp.nh + APX_HMX_FLASH_SUB_NH - 1u) / APX_HMX_FLASH_SUB_NH;
+    const unsigned na_full = 2u * n_sub;
+    if (n_full >= 2u && n_sub >= 2u && (fp.nh % APX_HMX_FLASH_SUB_NH) == 0u) {
+        const unsigned total_full_waves = n_full * na_full;
+        struct apx_hmx_flash_wave ring[4];
+        flash_fill_full_wave(&ring[0], &fp, 0u, n_sub, na_full);
+        flash_fill_full_wave(&ring[1], &fp, 1u, n_sub, na_full);
+        flash_fill_full_wave(&ring[2], &fp, 2u, n_sub, na_full);
+
+        /* Prologue b=0: dmwait(0) -> prep_k(0,2) -> QK(0)||prep_v(0,2) -> dma(1) -> QK(1)||SOFT(0) */
+        _ft0 = HAP_perf_get_qtimer_count();
+        if (dma_inflight) {
+            const int derr = apx_hmx_dma_wait();
+            dma_inflight = 0;
+            if (derr) return 0;
+        }
+        apx_prof[19] += HAP_perf_get_qtimer_count() - _ft0;
+
+        _ft0 = HAP_perf_get_qtimer_count();
+        if (!flash_run_prep_k(vt, &fp, 0u, b_kv, 2u)) return 0;
+        apx_prof[20] += HAP_perf_get_qtimer_count() - _ft0;
+
+        _ft0 = HAP_perf_get_qtimer_count();
+        if (apx_hmx_flash_submit_qk(vt, &fp, &ring[0])) {
+            hmx_unavailable = 1;
+            return 0;
+        }
+        {
+            const int hj = flash_run_prep_v(vt, &fp, 0u, b_kv, 2u);
+            const int hw = apx_hmx_wait();
+            if (!hj || hw) { hmx_unavailable = 1; return 0; }
+        }
+        __asm__ volatile("syncht" ::: "memory");
+        apx_prof[21] += HAP_perf_get_qtimer_count() - _ft0;
+
+        if (apx_hmx_dma_start_pair(vt + fp.raw_k_off[0],
+                                   (const uint8_t *)k + (size_t)b_kv * 512u,
+                                   b_kv * 512u,
+                                   vt + fp.raw_v_off[0],
+                                   (const uint8_t *)v + (size_t)b_kv * 512u,
+                                   b_kv * 512u))
+            return 0;
+        dma_inflight = 1;
+
+        _ft0 = HAP_perf_get_qtimer_count();
+        if (apx_hmx_flash_submit_qk(vt, &fp, &ring[1])) {
+            hmx_unavailable = 1;
+            if (dma_inflight) (void)apx_hmx_dma_wait();
+            return 0;
+        }
+        {
+            const int hj = flash_run_soft(vt, &fp, &ring[0]);
+            const int hw = apx_hmx_wait();
+            if (!hj || hw) {
+                hmx_unavailable = 1;
+                if (dma_inflight) (void)apx_hmx_dma_wait();
+                return 0;
+            }
+        }
+        __asm__ volatile("syncht" ::: "memory");
+        apx_prof[22] += HAP_perf_get_qtimer_count() - _ft0;
+
+        /* Continuous across-block ring steady state:
+         * HMX PV(gw)+QK(gw+2) || HVX OACC(gw-1)+SOFT(gw+1) + half-slice prep(b+1). */
+        for (unsigned gw = 0u; gw + 1u < total_full_waves; ++gw) {
+            const unsigned b = gw / na_full;
+            const unsigned wi = gw - b * na_full;
+            const struct apx_hmx_flash_wave *fw_qk = NULL;
+            if (gw + 2u < total_full_waves) {
+                flash_fill_full_wave(&ring[(gw + 2u) & 3u], &fp, gw + 2u, n_sub, na_full);
+                fw_qk = &ring[(gw + 2u) & 3u];
+            }
+            _ft0 = HAP_perf_get_qtimer_count();
+            if (apx_hmx_flash_submit_pv_qk(vt, &fp, &ring[gw & 3u], fw_qk)) {
+                hmx_unavailable = 1;
+                if (dma_inflight) (void)apx_hmx_dma_wait();
+                return 0;
+            }
+            int hj;
+            if (gw == 0u)
+                hj = flash_run_soft(vt, &fp, &ring[1]);
+            else
+                hj = flash_run_oacc_soft(vt, &fp, &ring[(gw - 1u) & 3u], &ring[(gw + 1u) & 3u]);
+            if (!hj) {
+                (void)apx_hmx_wait();
+                if (dma_inflight) (void)apx_hmx_dma_wait();
+                return 0;
+            }
+            /* Overlap next block's half-slice K/V prep behind in-flight HMX work. */
+            if (b >= 1u && wi == 0u) {
+                if (!flash_run_prep_v(vt, &fp, 0u, b_kv, 1u)) {
+                    (void)apx_hmx_wait();
+                    if (dma_inflight) (void)apx_hmx_dma_wait();
+                    return 0;
+                }
+                if (b + 1u < n_blocks) {
+                    const unsigned nk0 = (b + 1u) * b_kv;
+                    const unsigned nklen = (maxvis - nk0 < b_kv) ? (maxvis - nk0) : b_kv;
+                    if (apx_hmx_dma_start_pair(vt + fp.raw_k_off[0],
+                                               (const uint8_t *)k + (size_t)nk0 * 512u,
+                                               nklen * 512u,
+                                               vt + fp.raw_v_off[0],
+                                               (const uint8_t *)v + (size_t)nk0 * 512u,
+                                               nklen * 512u)) {
+                        (void)apx_hmx_wait();
+                        return 0;
+                    }
+                    dma_inflight = 1;
+                }
+            }
+            if (b + 1u < n_full) {
+                if (wi == n_sub - 1u) {
+                    if (dma_inflight) {
+                        const int derr = apx_hmx_dma_wait();
+                        dma_inflight = 0;
+                        if (derr) { (void)apx_hmx_wait(); return 0; }
+                    }
+                    if (!flash_run_prep_k(vt, &fp, 0u, b_kv, 0u)) {
+                        (void)apx_hmx_wait();
+                        return 0;
+                    }
+                }
+                if (wi == n_sub) {
+                    if (!flash_run_prep_v(vt, &fp, 0u, b_kv, 0u)) {
+                        (void)apx_hmx_wait();
+                        if (dma_inflight) (void)apx_hmx_dma_wait();
+                        return 0;
+                    }
+                }
+                if (wi == na_full - 2u) {
+                    if (!flash_run_prep_k(vt, &fp, 0u, b_kv, 1u)) {
+                        (void)apx_hmx_wait();
+                        if (dma_inflight) (void)apx_hmx_dma_wait();
+                        return 0;
+                    }
+                }
+            }
+            if (apx_hmx_wait()) {
+                hmx_unavailable = 1;
+                if (dma_inflight) (void)apx_hmx_dma_wait();
+                return 0;
+            }
+            __asm__ volatile("syncht" ::: "memory");
+            apx_prof[22] += HAP_perf_get_qtimer_count() - _ft0;
+        }
+
+        /* Drain last wave: HMX PV(last) || HVX OACC(last-1), then HVX OACC(last). */
+        const unsigned last = total_full_waves - 1u;
+        _ft0 = HAP_perf_get_qtimer_count();
+        if (apx_hmx_flash_submit_pv(vt, &fp, &ring[last & 3u])) {
+            hmx_unavailable = 1;
+            if (dma_inflight) (void)apx_hmx_dma_wait();
+            return 0;
+        }
+        {
+            const int hj = flash_run_oacc(vt, &fp, &ring[(last - 1u) & 3u]);
+            const int hw = apx_hmx_wait();
+            if (!hj || hw) {
+                hmx_unavailable = 1;
+                if (dma_inflight) (void)apx_hmx_dma_wait();
+                return 0;
+            }
+        }
+        __asm__ volatile("syncht" ::: "memory");
+        if (!flash_run_oacc(vt, &fp, &ring[last & 3u])) {
+            if (dma_inflight) (void)apx_hmx_dma_wait();
+            return 0;
+        }
+        apx_prof[23] += HAP_perf_get_qtimer_count() - _ft0;
+        b_start = n_full;
+    }
+
+    for (unsigned b = b_start; b < n_blocks; ++b) {
         const unsigned k0 = b * b_kv;
         const unsigned klen = (maxvis - k0 < b_kv) ? (maxvis - k0) : b_kv;
         const unsigned k_nblk = (klen + 31u) >> 5u;
         const unsigned tkv = 2u * k_nblk;
 
         /* Stage 19: dmwait(b) for single-buffered raw_k[0]/raw_v[0] */
-        _ft0 = HAP_perf_get_time_us();
+        _ft0 = HAP_perf_get_qtimer_count();
         if (dma_inflight) {
-            (void)apx_hmx_dma_wait();
+            const int derr = apx_hmx_dma_wait();
             dma_inflight = 0;
+            if (derr) return 0;
         }
-        apx_prof[19] += HAP_perf_get_time_us() - _ft0;
+        apx_prof[19] += HAP_perf_get_qtimer_count() - _ft0;
 
         /* Collect causally active (kh, sub_half) waves for this KV block. */
         struct apx_hmx_flash_wave waves[8];
@@ -2441,49 +2842,32 @@ static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
         }
 
         /* Stage 20: HVX prep_k(0) */
-        _ft0 = HAP_perf_get_time_us();
-        for (unsigned i = 1; i < lanes; ++i) {
-            struct worker *w = &workers[i - 1];
-            w->err = 0;
-            w->job = (struct job){.kind = JOB_HMX_FLASH_PREP_K, .actv = vt,
-                                  .fplan = &fp, .fraw_idx = 0u, .visible = klen,
-                                  .first = hmx_lane_unit(tkv, i),
-                                  .end = hmx_lane_unit(tkv, i + 1)};
-            pool_wake_worker(w);
-        }
-        apx_hmx_flash_prep_k_range(vt, &fp, 0u, klen, 0u, hmx_lane_unit(tkv, 1));
-        __asm__ volatile("syncht" ::: "memory");
-        if (!hmg_join()) {
+        _ft0 = HAP_perf_get_qtimer_count();
+        (void)tkv;
+        if (!flash_run_prep_k(vt, &fp, 0u, klen, 2u)) {
             if (dma_inflight) (void)apx_hmx_dma_wait();
             return 0;
         }
-        apx_prof[20] += HAP_perf_get_time_us() - _ft0;
+        apx_prof[20] += HAP_perf_get_qtimer_count() - _ft0;
 
         /* Stage 21: HMX QK(0) || HVX prep_v(0) */
-        _ft0 = HAP_perf_get_time_us();
+        _ft0 = HAP_perf_get_qtimer_count();
         if (apx_hmx_flash_submit_qk(vt, &fp, &waves[0])) {
             hmx_unavailable = 1;
             if (dma_inflight) (void)apx_hmx_dma_wait();
             return 0;
         }
-        for (unsigned i = 1; i < lanes; ++i) {
-            struct worker *w = &workers[i - 1];
-            w->err = 0;
-            w->job = (struct job){.kind = JOB_HMX_FLASH_PREP_V, .actv = vt,
-                                  .fplan = &fp, .fraw_idx = 0u, .visible = klen,
-                                  .first = hmx_lane_unit(tkv, i),
-                                  .end = hmx_lane_unit(tkv, i + 1)};
-            pool_wake_worker(w);
-        }
-        apx_hmx_flash_prep_v_range(vt, &fp, 0u, klen, 0u, hmx_lane_unit(tkv, 1));
-        __asm__ volatile("syncht" ::: "memory");
-        if (!hmg_join() || apx_hmx_wait()) {
-            hmx_unavailable = 1;
-            if (dma_inflight) (void)apx_hmx_dma_wait();
-            return 0;
+        {
+            const int hj = flash_run_prep_v(vt, &fp, 0u, klen, 2u);
+            const int hw = apx_hmx_wait();
+            if (!hj || hw) {
+                hmx_unavailable = 1;
+                if (dma_inflight) (void)apx_hmx_dma_wait();
+                return 0;
+            }
         }
         __asm__ volatile("syncht" ::: "memory");
-        apx_prof[21] += HAP_perf_get_time_us() - _ft0;
+        apx_prof[21] += HAP_perf_get_qtimer_count() - _ft0;
 
         /* raw_k[0] and raw_v[0] are now dead for block b: prefetch block b+1 */
         if (b + 1u < n_blocks) {
@@ -2501,20 +2885,8 @@ static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
 
         if (na == 1u) {
             /* Stage 22: SOFT(0) -> PV(0) */
-            _ft0 = HAP_perf_get_time_us();
-            const unsigned ts0 = waves[0].nh_w * 128u;
-            for (unsigned i = 1; i < lanes; ++i) {
-                struct worker *w = &workers[i - 1];
-                w->err = 0;
-                w->job = (struct job){.kind = JOB_HMX_FLASH_SOFT, .actv = vt,
-                                      .fplan = &fp, .fwave = &waves[0],
-                                      .first = hmx_lane_unit(ts0, i),
-                                      .end = hmx_lane_unit(ts0, i + 1)};
-                pool_wake_worker(w);
-            }
-            apx_hmx_flash_soft_range(vt, &fp, &waves[0], 0u, 0u, hmx_lane_unit(ts0, 1));
-            __asm__ volatile("syncht" ::: "memory");
-            if (!hmg_join()) {
+            _ft0 = HAP_perf_get_qtimer_count();
+            if (!flash_run_soft(vt, &fp, &waves[0])) {
                 if (dma_inflight) (void)apx_hmx_dma_wait();
                 return 0;
             }
@@ -2524,60 +2896,37 @@ static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
                 return 0;
             }
             __asm__ volatile("syncht" ::: "memory");
-            apx_prof[22] += HAP_perf_get_time_us() - _ft0;
+            apx_prof[22] += HAP_perf_get_qtimer_count() - _ft0;
 
             /* Stage 23: OACC(0) */
-            _ft0 = HAP_perf_get_time_us();
-            const unsigned to0 = waves[0].nh_w * 128u;
-            for (unsigned i = 1; i < lanes; ++i) {
-                struct worker *w = &workers[i - 1];
-                w->err = 0;
-                w->job = (struct job){.kind = JOB_HMX_FLASH_OACC, .actv = vt,
-                                      .fplan = &fp, .fwave = &waves[0],
-                                      .first = hmx_lane_unit(to0, i),
-                                      .end = hmx_lane_unit(to0, i + 1)};
-                pool_wake_worker(w);
-            }
-            apx_hmx_flash_oacc_range(vt, &fp, &waves[0], 0u, hmx_lane_unit(to0, 1));
-            __asm__ volatile("syncht" ::: "memory");
-            if (!hmg_join()) {
+            _ft0 = HAP_perf_get_qtimer_count();
+            if (!flash_run_oacc(vt, &fp, &waves[0])) {
                 if (dma_inflight) (void)apx_hmx_dma_wait();
                 return 0;
             }
-            apx_prof[23] += HAP_perf_get_time_us() - _ft0;
+            apx_prof[23] += HAP_perf_get_qtimer_count() - _ft0;
         } else {
             /* Stage 22 (pre): QK(1) || SOFT(0) */
-            _ft0 = HAP_perf_get_time_us();
+            _ft0 = HAP_perf_get_qtimer_count();
             if (apx_hmx_flash_submit_qk(vt, &fp, &waves[1])) {
                 hmx_unavailable = 1;
                 if (dma_inflight) (void)apx_hmx_dma_wait();
                 return 0;
             }
-            const unsigned ts0 = waves[0].nh_w * 128u;
-            for (unsigned i = 1; i < lanes; ++i) {
-                struct worker *w = &workers[i - 1];
-                w->err = 0;
-                w->job = (struct job){.kind = JOB_HMX_FLASH_SOFT, .actv = vt,
-                                      .fplan = &fp, .fwave = &waves[0],
-                                      .first = hmx_lane_unit(ts0, i),
-                                      .end = hmx_lane_unit(ts0, i + 1)};
-                pool_wake_worker(w);
-            }
-            apx_hmx_flash_soft_range(vt, &fp, &waves[0], 0u, 0u, hmx_lane_unit(ts0, 1));
-            __asm__ volatile("syncht" ::: "memory");
-            if (!hmg_join() || apx_hmx_wait()) {
-                hmx_unavailable = 1;
-                if (dma_inflight) (void)apx_hmx_dma_wait();
-                return 0;
+            {
+                const int hj = flash_run_soft(vt, &fp, &waves[0]);
+                const int hw = apx_hmx_wait();
+                if (!hj || hw) {
+                    hmx_unavailable = 1;
+                    if (dma_inflight) (void)apx_hmx_dma_wait();
+                    return 0;
+                }
             }
             __asm__ volatile("syncht" ::: "memory");
-            apx_prof[22] += HAP_perf_get_time_us() - _ft0;
+            apx_prof[22] += HAP_perf_get_qtimer_count() - _ft0;
 
             for (unsigned wi = 0; wi + 1u < na; ++wi) {
-                /* Fused steady-state: HMX PV(wi)+QK(wi+2) || HVX OACC(wi-1)+SOFT(wi+1).
-                 * Disjoint double-buffers: sp[wi&1], o[wi&1] owned by HMX;
-                 * o[(wi-1)&1] read by OACC(wi-1), sp[(wi+1)&1] owned by SOFT(wi+1). */
-                _ft0 = HAP_perf_get_time_us();
+                _ft0 = HAP_perf_get_qtimer_count();
                 const struct apx_hmx_flash_wave *fw_qk =
                     (wi + 2u < na) ? &waves[wi + 2u] : NULL;
                 if (apx_hmx_flash_submit_pv_qk(vt, &fp, &waves[wi], fw_qk)) {
@@ -2585,95 +2934,50 @@ static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
                     if (dma_inflight) (void)apx_hmx_dma_wait();
                     return 0;
                 }
-                if (wi > 0u) {
-                    const unsigned to = waves[wi - 1u].nh_w * 128u;
-                    for (unsigned i = 1; i < lanes; ++i) {
-                        struct worker *w = &workers[i - 1];
-                        w->err = 0;
-                        w->job = (struct job){.kind = JOB_HMX_FLASH_OACC, .actv = vt,
-                                              .fplan = &fp, .fwave = &waves[wi - 1u],
-                                              .first = hmx_lane_unit(to, i),
-                                              .end = hmx_lane_unit(to, i + 1)};
-                        pool_wake_worker(w);
-                    }
-                    apx_hmx_flash_oacc_range(vt, &fp, &waves[wi - 1u], 0u, hmx_lane_unit(to, 1));
-                    __asm__ volatile("syncht" ::: "memory");
-                    if (!hmg_join()) {
-                        (void)apx_hmx_wait();
-                        if (dma_inflight) (void)apx_hmx_dma_wait();
-                        return 0;
-                    }
-                }
-                const unsigned ts = waves[wi + 1u].nh_w * 128u;
-                for (unsigned i = 1; i < lanes; ++i) {
-                    struct worker *w = &workers[i - 1];
-                    w->err = 0;
-                    w->job = (struct job){.kind = JOB_HMX_FLASH_SOFT, .actv = vt,
-                                          .fplan = &fp, .fwave = &waves[wi + 1u],
-                                          .first = hmx_lane_unit(ts, i),
-                                          .end = hmx_lane_unit(ts, i + 1)};
-                    pool_wake_worker(w);
-                }
-                apx_hmx_flash_soft_range(vt, &fp, &waves[wi + 1u], 0u, 0u, hmx_lane_unit(ts, 1));
-                __asm__ volatile("syncht" ::: "memory");
-                if (!hmg_join() || apx_hmx_wait()) {
+                int hj;
+                if (wi > 0u)
+                    hj = flash_run_oacc_soft(vt, &fp, &waves[wi - 1u], &waves[wi + 1u]);
+                else
+                    hj = flash_run_soft(vt, &fp, &waves[wi + 1u]);
+                const int hw = apx_hmx_wait();
+                if (!hj || hw) {
                     hmx_unavailable = 1;
                     if (dma_inflight) (void)apx_hmx_dma_wait();
                     return 0;
                 }
                 __asm__ volatile("syncht" ::: "memory");
-                apx_prof[22] += HAP_perf_get_time_us() - _ft0;
+                apx_prof[22] += HAP_perf_get_qtimer_count() - _ft0;
             }
 
             /* Epilogue: HMX PV(na-1) || HVX OACC(na-2), then HVX OACC(na-1). */
-            _ft0 = HAP_perf_get_time_us();
+            _ft0 = HAP_perf_get_qtimer_count();
             if (apx_hmx_flash_submit_pv(vt, &fp, &waves[na - 1u])) {
                 hmx_unavailable = 1;
                 if (dma_inflight) (void)apx_hmx_dma_wait();
                 return 0;
             }
-            const unsigned to_prev = waves[na - 2u].nh_w * 128u;
-            for (unsigned i = 1; i < lanes; ++i) {
-                struct worker *w = &workers[i - 1];
-                w->err = 0;
-                w->job = (struct job){.kind = JOB_HMX_FLASH_OACC, .actv = vt,
-                                      .fplan = &fp, .fwave = &waves[na - 2u],
-                                      .first = hmx_lane_unit(to_prev, i),
-                                      .end = hmx_lane_unit(to_prev, i + 1)};
-                pool_wake_worker(w);
-            }
-            apx_hmx_flash_oacc_range(vt, &fp, &waves[na - 2u], 0u, hmx_lane_unit(to_prev, 1));
-            __asm__ volatile("syncht" ::: "memory");
-            if (!hmg_join() || apx_hmx_wait()) {
-                hmx_unavailable = 1;
-                if (dma_inflight) (void)apx_hmx_dma_wait();
-                return 0;
+            {
+                const int hj = flash_run_oacc(vt, &fp, &waves[na - 2u]);
+                const int hw = apx_hmx_wait();
+                if (!hj || hw) {
+                    hmx_unavailable = 1;
+                    if (dma_inflight) (void)apx_hmx_dma_wait();
+                    return 0;
+                }
             }
             __asm__ volatile("syncht" ::: "memory");
 
-            const unsigned to_last = waves[na - 1u].nh_w * 128u;
-            for (unsigned i = 1; i < lanes; ++i) {
-                struct worker *w = &workers[i - 1];
-                w->err = 0;
-                w->job = (struct job){.kind = JOB_HMX_FLASH_OACC, .actv = vt,
-                                      .fplan = &fp, .fwave = &waves[na - 1u],
-                                      .first = hmx_lane_unit(to_last, i),
-                                      .end = hmx_lane_unit(to_last, i + 1)};
-                pool_wake_worker(w);
-            }
-            apx_hmx_flash_oacc_range(vt, &fp, &waves[na - 1u], 0u, hmx_lane_unit(to_last, 1));
-            __asm__ volatile("syncht" ::: "memory");
-            if (!hmg_join()) {
+            if (!flash_run_oacc(vt, &fp, &waves[na - 1u])) {
                 if (dma_inflight) (void)apx_hmx_dma_wait();
                 return 0;
             }
-            apx_prof[23] += HAP_perf_get_time_us() - _ft0;
+            apx_prof[23] += HAP_perf_get_qtimer_count() - _ft0;
         }
     }
-    if (dma_inflight) (void)apx_hmx_dma_wait();
+    if (dma_inflight && apx_hmx_dma_wait()) return 0;
 
     /* Epilogue (added to stage 18: prep_q + epilogue) */
-    _ft0 = HAP_perf_get_time_us();
+    _ft0 = HAP_perf_get_qtimer_count();
     if (w8_handoff) {
         const unsigned n_rt = (tokens + 63u) >> 6u;
         uint8_t *act_dst = vt;
@@ -2711,7 +3015,7 @@ static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
         __asm__ volatile("syncht" ::: "memory");
         if (!hmg_join()) return 0;
     }
-    apx_prof[18] += HAP_perf_get_time_us() - _ft0;
+    apx_prof[18] += HAP_perf_get_qtimer_count() - _ft0;
     return 1;
 }
 
@@ -2757,8 +3061,9 @@ static int hmx_gqa_flash_decode_try(float *out, const float *q, const uint16_t *
         const unsigned tkv = 2u * k_nblk;
 
         if (dma_inflight) {
-            (void)apx_hmx_dma_wait();
+            const int derr = apx_hmx_dma_wait();
             dma_inflight = 0;
+            if (derr) return 0;
         }
         /* Prefetch NEXT block (K+V chained!) while HVX/HMX run current block! */
         if (b + 1u < n_blocks) {
@@ -2774,18 +3079,8 @@ static int hmx_gqa_flash_decode_try(float *out, const float *q, const uint16_t *
             dma_inflight = 1;
         }
 
-        for (unsigned i = 1; i < lanes; ++i) {
-            struct worker *w = &workers[i - 1];
-            w->err = 0;
-            w->job = (struct job){.kind = JOB_HMX_FLASH_PREP_K, .actv = vt,
-                                  .fplan = &fp, .fraw_idx = cur, .visible = klen,
-                                  .first = hmx_lane_unit(tkv, i),
-                                  .end = hmx_lane_unit(tkv, i + 1)};
-            pool_wake_worker(w);
-        }
-        apx_hmx_flash_prep_k_range(vt, &fp, cur, klen, 0u, hmx_lane_unit(tkv, 1));
-        __asm__ volatile("syncht" ::: "memory");
-        if (!hmg_join()) {
+        (void)tkv;
+        if (!flash_run_prep_k(vt, &fp, cur, klen, 2u)) {
             if (dma_inflight) (void)apx_hmx_dma_wait();
             return 0;
         }
@@ -2795,21 +3090,14 @@ static int hmx_gqa_flash_decode_try(float *out, const float *q, const uint16_t *
             if (dma_inflight) (void)apx_hmx_dma_wait();
             return 0;
         }
-        for (unsigned i = 1; i < lanes; ++i) {
-            struct worker *w = &workers[i - 1];
-            w->err = 0;
-            w->job = (struct job){.kind = JOB_HMX_FLASH_PREP_V, .actv = vt,
-                                  .fplan = &fp, .fraw_idx = cur, .visible = klen,
-                                  .first = hmx_lane_unit(tkv, i),
-                                  .end = hmx_lane_unit(tkv, i + 1)};
-            pool_wake_worker(w);
-        }
-        apx_hmx_flash_prep_v_range(vt, &fp, cur, klen, 0u, hmx_lane_unit(tkv, 1));
-        __asm__ volatile("syncht" ::: "memory");
-        if (!hmg_join() || apx_hmx_wait()) {
-            hmx_unavailable = 1;
-            if (dma_inflight) (void)apx_hmx_dma_wait();
-            return 0;
+        {
+            const int hj = flash_run_prep_v(vt, &fp, cur, klen, 2u);
+            const int hw = apx_hmx_wait();
+            if (!hj || hw) {
+                hmx_unavailable = 1;
+                if (dma_inflight) (void)apx_hmx_dma_wait();
+                return 0;
+            }
         }
         __asm__ volatile("syncht" ::: "memory");
 
@@ -2836,29 +3124,45 @@ static int hmx_gqa_flash_decode_try(float *out, const float *q, const uint16_t *
         }
         __asm__ volatile("syncht" ::: "memory");
 
-        apx_hmx_flash_dec_oacc(vt, &fp);
+        pool_job = (struct job){.kind = JOB_HMX_FLASH_DEC_OACC_PAR, .actv = vt, .fplan = &fp};
+        pool_wake_shared_range(8u);
+        apx_hmx_flash_dec_oacc_range(vt, &fp, 0u, pool_lane0_end(8u));
+        __asm__ volatile("syncht" ::: "memory");
+        if (!hmg_join()) {
+            if (dma_inflight) (void)apx_hmx_dma_wait();
+            return 0;
+        }
     }
-    if (dma_inflight) (void)apx_hmx_dma_wait();
+    if (dma_inflight && apx_hmx_dma_wait()) return 0;
     apx_hmx_flash_dec_out(vt, &fp, out);
     __asm__ volatile("syncht" ::: "memory");
     return 1;
 }
 
-int apx_hmx_gqa_wide_w8pack(float *out, const float *q, const uint16_t *k,
-                            const uint16_t *v, unsigned hq, unsigned hk,
-                            unsigned d, unsigned pos0, unsigned tokens,
-                            unsigned x_stride, unsigned out_stride) {
+int apx_hmx_gqa_wide_w8pack_ex(float *out, const float *q, const uint16_t *k,
+                               const uint16_t *v, unsigned hq, unsigned hk,
+                               unsigned d, unsigned pos0, unsigned tokens,
+                               unsigned x_stride, unsigned out_stride,
+                               int q_prepacked) {
     pack_cache_valid = 0;
     tile_cache_valid = 0;
     hmx_cache_valid = 0;
     w8_cache_valid = 0;
     if (pos0 + tokens > 512u && hq == 16u && hk == 2u && d == 128u && hmx_w8a8_enabled) {
         if (hmx_gqa_flash_try(out, q, k, v, hq, hk, d, pos0, tokens,
-                              x_stride, out_stride, 1))
+                              x_stride, out_stride, 1, q_prepacked))
             return 0;
     }
-    return hmx_gqa_wide_try(out, q, k, v, hq, hk, d, pos0, tokens,
-                            x_stride, out_stride, 1) ? 0 : -1;
+    return q_prepacked ? -1 : (hmx_gqa_wide_try(out, q, k, v, hq, hk, d, pos0, tokens,
+                                                x_stride, out_stride, 1) ? 0 : -1);
+}
+
+int apx_hmx_gqa_wide_w8pack(float *out, const float *q, const uint16_t *k,
+                            const uint16_t *v, unsigned hq, unsigned hk,
+                            unsigned d, unsigned pos0, unsigned tokens,
+                            unsigned x_stride, unsigned out_stride) {
+    return apx_hmx_gqa_wide_w8pack_ex(out, q, k, v, hq, hk, d, pos0, tokens,
+                                      x_stride, out_stride, 0);
 }
 
 static void gqa_batch_impl(float *out, const float *q, const uint16_t *k, const uint16_t *v,
@@ -2871,7 +3175,7 @@ static void gqa_batch_impl(float *out, const float *q, const uint16_t *k, const 
         hmx_cache_valid = 0;
         w8_cache_valid = 0;
         if (pos0 + tokens > 512u && hq == 16u && hk == 2u && d == 128u) {
-            if (hmx_gqa_flash_try(out, q, k, v, hq, hk, d, pos0, tokens, x_stride, out_stride, 0))
+            if (hmx_gqa_flash_try(out, q, k, v, hq, hk, d, pos0, tokens, x_stride, out_stride, 0, 0))
                 return;
         } else if (hmx_gqa_wide_try(out, q, k, v, hq, hk, d, pos0, tokens, x_stride, out_stride, 0)) {
             return;

@@ -5,8 +5,9 @@ use crate::{
         compute_w8a8_meta_pair, f16_value, q4_min, q4_scale, tile_bytes, tile_convert_chunk,
         tile_span_bytes, w8a8_meta_bytes, ABI, ARGMAX_LOGITS, FUSE_GATE_UP_ENABLE_SHIFT,
         FUSE_UP_ENABLE_SHIFT, GQA_DISABLE_SHIFT, HMX_DISABLE_SHIFT, KV_BIND_BATCH,
-        KV_SHARD_BASE, MAX_HVX_WORKERS, MAX_SHARD, NO_LOGITS, PROF_READ, SET_POS,
-        SHARD_DETACH_BATCH, W8A8_DISABLE_SHIFT, WINDOW_SHIFT, WORKER_SHIFT,
+        KV_SHARD_BASE, MAX_HVX_WORKERS, MAX_SHARD, NO_LOGITS,
+        PROF_READ, SET_KV_CAP, SET_POS, SHARD_DETACH_BATCH, W8A8_DISABLE_SHIFT,
+        WINDOW_SHIFT, WORKER_SHIFT,
     },
     Graph, WeightKind, WeightSpan, MAX_BATCH, WIDE_BATCH,
 };
@@ -369,7 +370,14 @@ pub struct Runtime {
     h: u64,
     device: Vec<Shared>,
     kv_pinned_shards: Vec<(usize, Shared)>,
+    kv_pinned_bindings: Vec<(u32, usize, u32, usize, u32)>,
     kv_windows: Vec<KvWindow>,
+    kv_layer_start: Vec<u32>,
+    kv_caches: u32,
+    kv_width: u32,
+    kv_output_suffix: u32,
+    kv_uncached: bool,
+    kv_alloc_cap: u32,
     swap_seq: Vec<usize>,
     active_kv_window: Option<usize>,
     swapper: Option<AsyncSwapper>,
@@ -465,7 +473,14 @@ impl Runtime {
             h,
             device: Vec::new(),
             kv_pinned_shards: Vec::new(),
+            kv_pinned_bindings: Vec::new(),
             kv_windows: Vec::new(),
+            kv_layer_start: Vec::new(),
+            kv_caches: 0,
+            kv_width: 0,
+            kv_output_suffix: 0,
+            kv_uncached: false,
+            kv_alloc_cap: capacity,
             swap_seq: Vec::new(),
             active_kv_window: None,
             swapper: None,
@@ -633,8 +648,32 @@ impl Runtime {
         }
         let kv_uncached =
             std::env::var_os("APXINF_HTP_KV_UNCACHED").as_deref() == Some("1".as_ref());
-        let (mut pinned_shards, pinned_bindings, kv_windows) =
-            build_kv_windows(graph, kv_uncached, r.async_swap)?;
+        let kv_eager =
+            std::env::var_os("APXINF_HTP_KV_EAGER").as_deref() == Some("1".as_ref());
+        let initial_kv_cap = if !kv_eager && graph.capacity > 32768 {
+            32768u32
+        } else {
+            graph.capacity
+        };
+        let layer_start = compute_kv_layer_start(graph)?;
+        r.kv_caches = graph.caches;
+        r.kv_width = graph.kv_width;
+        r.kv_output_suffix = graph.output_suffix as u32;
+        r.kv_uncached = kv_uncached;
+        r.kv_layer_start = layer_start;
+        r.kv_alloc_cap = initial_kv_cap;
+        if initial_kv_cap != graph.capacity {
+            r.set_dsp_kv_cap(initial_kv_cap)?;
+        }
+        let (pinned_shards, pinned_bindings, kv_windows) = build_kv_windows_from_meta(
+            r.kv_caches,
+            r.kv_width,
+            r.kv_output_suffix,
+            &r.kv_layer_start,
+            initial_kv_cap,
+            kv_uncached,
+            r.async_swap,
+        )?;
         let kv_count = kv_windows.len();
         let pinned_layers = kv_windows
             .first()
@@ -643,7 +682,8 @@ impl Runtime {
             .unwrap_or(0);
         if !pinned_shards.is_empty() {
             let h = r.h;
-            for (idx, shard) in pinned_shards.iter_mut() {
+            r.kv_pinned_shards = pinned_shards;
+            for (idx, shard) in r.kv_pinned_shards.iter_mut() {
                 shard
                     .map()
                     .map_err(|e| Error::Other(format!("pinned KV shard {idx} [{} bytes] {e}", shard.len)))?;
@@ -652,7 +692,7 @@ impl Runtime {
                 })?;
             }
             bind_kv_batch(h, &pinned_bindings, "pinned KV bind")?;
-            r.kv_pinned_shards = pinned_shards;
+            r.kv_pinned_bindings = pinned_bindings;
         }
         r.swap_seq = kv_windows
             .iter()
@@ -692,6 +732,174 @@ impl Runtime {
             );
         }
         Ok(r)
+    }
+    fn set_dsp_kv_cap(&self, cap: u32) -> Result<()> {
+        let req = words(&[ABI, SET_KV_CAP, cap, 0]);
+        let mut out = [0u8; 32];
+        status("DSP set_kv_cap", unsafe {
+            apx_run(self.h, req.as_ptr(), req.len() as i32, out.as_mut_ptr(), 32)
+        })
+    }
+    fn ensure_kv_capacity(&mut self, needed: u32) -> Result<()> {
+        if needed <= self.kv_alloc_cap || self.capacity <= 512 {
+            return Ok(());
+        }
+        let new_cap = if needed <= 65536 { 65536u32 } else { 131072u32 }.min(self.capacity);
+        let copy_bytes = (self.pos as usize)
+            .checked_mul(self.kv_width as usize)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or(Error::Contract("KV copy size overflow"))?;
+        let (mut new_pinned_shards, new_pinned_bindings, mut new_windows) =
+            build_kv_windows_from_meta(
+                self.kv_caches,
+                self.kv_width,
+                self.kv_output_suffix,
+                &self.kv_layer_start,
+                new_cap,
+                self.kv_uncached,
+                self.async_swap,
+            )?;
+        // Copy existing `pos` tokens per layer before detaching old shards.
+        if copy_bytes > 0 {
+            let find_ptr = |shards: &[(usize, Shared)], idx: usize| -> Option<(*const u8, i32)> {
+                shards.iter().find(|(i, _)| *i == idx).map(|(_, s)| (s.p.as_ptr().cast::<u8>() as *const u8, s.fd))
+            };
+            let old_lookup = |idx: usize| -> Option<(*const u8, i32)> {
+                if let Some(p) = find_ptr(&self.kv_pinned_shards, idx) {
+                    return Some(p);
+                }
+                for w in &self.kv_windows {
+                    if let Some(p) = find_ptr(&w.shards, idx) {
+                        return Some(p);
+                    }
+                }
+                None
+            };
+            let mut all_old: Vec<(u32, usize, u32, usize, u32)> = self.kv_pinned_bindings.clone();
+            for w in &self.kv_windows {
+                all_old.extend_from_slice(&w.bindings);
+            }
+            let mut all_new: Vec<(u32, usize, u32, usize, u32)> = new_pinned_bindings.clone();
+            for w in &new_windows {
+                all_new.extend_from_slice(&w.bindings);
+            }
+            for (_, s) in &mut new_pinned_shards {
+                status("KV grow sync start", unsafe { apx_sync(s.fd, 0) })?;
+            }
+            for w in &mut new_windows {
+                for (_, s) in &mut w.shards {
+                    status("KV grow sync start", unsafe { apx_sync(s.fd, 0) })?;
+                }
+            }
+            let mut new_lookup_mut = |idx: usize| -> Option<(*mut u8, i32)> {
+                if let Some((_, s)) = new_pinned_shards.iter_mut().find(|(i, _)| *i == idx) {
+                    return Some((s.p.as_ptr().cast::<u8>(), s.fd));
+                }
+                for w in &mut new_windows {
+                    if let Some((_, s)) = w.shards.iter_mut().find(|(i, _)| *i == idx) {
+                        return Some((s.p.as_ptr().cast::<u8>(), s.fd));
+                    }
+                }
+                None
+            };
+            for &(layer, ok_sh, ok_off, ov_sh, ov_off) in &all_old {
+                let &(_, nk_sh, nk_off, nv_sh, nv_off) = all_new
+                    .iter()
+                    .find(|(l, ..)| *l == layer)
+                    .ok_or(Error::Contract("missing layer binding during KV grow"))?;
+                let (ok_p, _) = old_lookup(ok_sh).ok_or(Error::Contract("missing old K shard"))?;
+                let (ov_p, _) = old_lookup(ov_sh).ok_or(Error::Contract("missing old V shard"))?;
+                let (nk_p, _) = new_lookup_mut(nk_sh).ok_or(Error::Contract("missing new K shard"))?;
+                let (nv_p, _) = new_lookup_mut(nv_sh).ok_or(Error::Contract("missing new V shard"))?;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(ok_p.add(ok_off as usize), nk_p.add(nk_off as usize), copy_bytes);
+                    std::ptr::copy_nonoverlapping(ov_p.add(ov_off as usize), nv_p.add(nv_off as usize), copy_bytes);
+                }
+            }
+            drop(new_lookup_mut);
+            for (_, s) in &mut new_pinned_shards {
+                status("KV grow sync end", unsafe { apx_sync(s.fd, 1) })?;
+            }
+            for w in &mut new_windows {
+                for (_, s) in &mut w.shards {
+                    status("KV grow sync end", unsafe { apx_sync(s.fd, 1) })?;
+                }
+            }
+        }
+        // Stop old swapper and detach/drop old shards cleanly.
+        if let Some(mut sw) = self.swapper.take() {
+            let _ = sw.wait(&mut self.kv_windows);
+            sw.stop();
+        }
+        let mut detach_ids = Vec::new();
+        for &(idx, _) in &self.kv_pinned_shards {
+            detach_ids.push(idx as u32);
+        }
+        if let Some(cur) = self.active_kv_window.take() {
+            for &(idx, _) in &self.kv_windows[cur].shards {
+                detach_ids.push(idx as u32);
+            }
+        }
+        if !detach_ids.is_empty() {
+            let mut req = Vec::with_capacity(4 + detach_ids.len());
+            req.push(ABI);
+            req.push(SHARD_DETACH_BATCH);
+            req.push(detach_ids.len() as u32);
+            req.push(0);
+            req.extend(detach_ids);
+            let req_bytes = words(&req);
+            let mut out = [0u8; 32];
+            status("KV grow detach old", unsafe {
+                apx_run(self.h, req_bytes.as_ptr(), req_bytes.len() as i32, out.as_mut_ptr(), 32)
+            })?;
+        }
+        for w in &mut self.kv_windows {
+            for (_, s) in &mut w.shards {
+                let _ = s.unmap();
+            }
+        }
+        self.kv_windows.clear();
+        for (_, s) in &mut self.kv_pinned_shards {
+            let _ = s.unmap();
+        }
+        self.kv_pinned_shards.clear();
+        self.kv_pinned_bindings.clear();
+        // Update DSP kv_alloc_cap and install new shards/windows.
+        self.set_dsp_kv_cap(new_cap)?;
+        self.kv_alloc_cap = new_cap;
+        if !new_pinned_shards.is_empty() {
+            let h = self.h;
+            self.kv_pinned_shards = new_pinned_shards;
+            for (idx, shard) in self.kv_pinned_shards.iter_mut() {
+                shard
+                    .map()
+                    .map_err(|e| Error::Other(format!("grown pinned KV shard {idx} [{} bytes] {e}", shard.len)))?;
+                status(&format!("grown pinned KV shard {idx} attach"), unsafe {
+                    apx_attach(h, *idx as i32, shard.fd, shard.len)
+                })?;
+            }
+            bind_kv_batch(h, &new_pinned_bindings, "grown pinned KV bind")?;
+            self.kv_pinned_bindings = new_pinned_bindings;
+        }
+        self.swap_seq = new_windows
+            .iter()
+            .enumerate()
+            .filter_map(|(wi, w)| (!w.pinned).then_some(wi))
+            .collect();
+        self.kv_windows = new_windows;
+        if self.swap_seq.len() > 1 {
+            unsafe { apx_pin_prime_cores() };
+            if self.async_swap {
+                self.swapper = Some(AsyncSwapper::spawn()?);
+            }
+        }
+        if let Some(&first_swap) = self.swap_seq.first() {
+            self.activate_kv_window(first_swap)?;
+        }
+        if self.trace {
+            eprintln!("HTP_KV_GROW pos={} new_cap={new_cap} windows={}", self.pos, self.kv_windows.len());
+        }
+        Ok(())
     }
     fn detach_kv_window(&mut self, wi: usize) -> Result<()> {
         let mut req = Vec::with_capacity(4 + self.kv_windows[wi].shards.len());
@@ -1118,6 +1326,7 @@ impl Runtime {
             return Err(Error::Contract("invalid DSP forward request"));
         }
         let count = ids.len() as u32;
+        self.ensure_kv_capacity(self.pos + count)?;
         let mode = u32::from(all);
         let rows = if all { ids.len() } else { 1 };
         let nbytes = 32 + 4 * self.vocab as usize * rows;
@@ -1288,6 +1497,7 @@ impl Runtime {
             return Err(Error::Contract("invalid DSP prefix request"));
         }
         let count = ids.len() as u32;
+        self.ensure_kv_capacity(self.pos + count)?;
         let mode = NO_LOGITS;
         let start = Instant::now();
         let mut total_dsp_us = 0u64;
@@ -1399,6 +1609,7 @@ impl Runtime {
             return Err(Error::Contract("invalid DSP argmax request"));
         }
         let count = ids.len() as u32;
+        self.ensure_kv_capacity(self.pos + count)?;
         let mode = ARGMAX_LOGITS;
         if self.response.len() != 36 {
             self.response.resize(36, 0);
@@ -1662,14 +1873,50 @@ fn alloc_layer_range(
     }
     Ok((shards, bindings))
 }
-fn build_kv_windows(graph: &Graph, uncached: bool, async_swap: bool) -> Result<KvPlan> {
+fn compute_kv_layer_start(graph: &Graph) -> Result<Vec<u32>> {
     if graph.capacity <= 512 {
-        return Ok((Vec::new(), Vec::new(), Vec::new()));
+        return Ok(Vec::new());
     }
     let layers = graph.caches as usize;
+    let mut layer_start = vec![0u32; layers];
+    let mut rope_ops = vec![0usize; layers];
+    for (idx, op) in graph.ops.iter().take(graph.output_suffix).enumerate() {
+        if let crate::Op::RopeCache { layer, .. } = *op {
+            let l = layer as usize;
+            if l >= layers {
+                return Err(Error::Contract("KV layer index out of bounds"));
+            }
+            rope_ops[l] = idx;
+        }
+    }
+    layer_start[0] = 0;
+    for l in 1..layers {
+        let s = rope_ops[l]
+            .checked_sub(4)
+            .ok_or(Error::Contract("unexpected op tape before RopeCache"))?;
+        if s <= rope_ops[l - 1] {
+            return Err(Error::Contract("overlapping layer op ranges"));
+        }
+        layer_start[l] = s as u32;
+    }
+    Ok(layer_start)
+}
+fn build_kv_windows_from_meta(
+    caches: u32,
+    kv_width: u32,
+    output_suffix: u32,
+    layer_start: &[u32],
+    alloc_cap: u32,
+    uncached: bool,
+    async_swap: bool,
+) -> Result<KvPlan> {
+    if alloc_cap <= 512 || layer_start.is_empty() {
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
+    }
+    let layers = caches as usize;
     let layer_kv_bytes = align(
-        (graph.capacity as usize)
-            .checked_mul(graph.kv_width as usize)
+        (alloc_cap as usize)
+            .checked_mul(kv_width as usize)
             .and_then(|n| n.checked_mul(2))
             .ok_or(Error::Contract("KV cache size overflow"))?,
         128,
@@ -1689,28 +1936,6 @@ fn build_kv_windows(graph: &Graph, uncached: bool, async_swap: bool) -> Result<K
     }
     let layers_per_shard = (MAX_KV_SHARD / per_layer_total).max(1);
 
-    let mut layer_start = vec![0usize; layers];
-    let mut rope_ops = vec![0usize; layers];
-    for (idx, op) in graph.ops.iter().take(graph.output_suffix).enumerate() {
-        if let crate::Op::RopeCache { layer, .. } = *op {
-            let l = layer as usize;
-            if l >= layers {
-                return Err(Error::Contract("KV layer index out of bounds"));
-            }
-            rope_ops[l] = idx;
-        }
-    }
-    layer_start[0] = 0;
-    for l in 1..layers {
-        let s = rope_ops[l]
-            .checked_sub(4)
-            .ok_or(Error::Contract("unexpected op tape before RopeCache"))?;
-        if s <= rope_ops[l - 1] {
-            return Err(Error::Contract("overlapping layer op ranges"));
-        }
-        layer_start[l] = s;
-    }
-
     let mut next_shard_idx = KV_SHARD_BASE;
     if total_kv <= STATIC_KV_BUDGET {
         let (shards, bindings) = alloc_layer_range(
@@ -1726,7 +1951,7 @@ fn build_kv_windows(graph: &Graph, uncached: bool, async_swap: bool) -> Result<K
             layer_begin: 0,
             layer_end: layers as u32,
             op_begin: 0,
-            op_end: graph.output_suffix as u32,
+            op_end: output_suffix,
             pinned: false,
             shards,
             bindings,
@@ -1804,9 +2029,9 @@ fn build_kv_windows(graph: &Graph, uncached: bool, async_swap: bool) -> Result<K
         let l1 = l0 + take;
         let op_begin = layer_start[l0] as u32;
         let op_end = if l1 < layers {
-            layer_start[l1] as u32
+            layer_start[l1]
         } else {
-            graph.output_suffix as u32
+            output_suffix
         };
         let (shards, bindings) = alloc_layer_range(
             l0,

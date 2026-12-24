@@ -102,7 +102,10 @@ AEEResult apxgraph_run(remote_handle64 h,const unsigned char *req,int n,unsigned
     }
     if(mode==APX_PROF_READ){
         if(requested||n!=16||nr!=32+(int)sizeof(apx_prof))return 2;
-        memcpy(out+32,apx_prof,sizeof(apx_prof));
+        uint64_t prof_us[24];
+        for(unsigned i=0;i<24u;i++)
+            prof_us[i]=(i==11u)?apx_prof[i]:HAP_perf_qtimer_count_to_us(apx_prof[i]);
+        memcpy(out+32,prof_us,sizeof(prof_us));
         reply(out,mode,0,0);return 0;
     }
     if(mode==APX_KV_BIND){
@@ -112,11 +115,16 @@ AEEResult apxgraph_run(remote_handle64 h,const unsigned char *req,int n,unsigned
         if(k_shard<APX_KV_SHARD_BASE||k_shard>=APX_MAX_SHARD||!shard[k_shard].data||
            v_shard<APX_KV_SHARD_BASE||v_shard>=APX_MAX_SHARD||!shard[v_shard].data||
            (k_off&127u)||(v_off&127u))return 2;
-        const size_t layer_bytes=(size_t)graph.capacity*graph.kv*sizeof(uint16_t);
+        const size_t layer_bytes=(size_t)graph.kv_alloc_cap*graph.kv*sizeof(uint16_t);
         if((size_t)k_off>shard[k_shard].bytes||layer_bytes>shard[k_shard].bytes-(size_t)k_off||
            (size_t)v_off>shard[v_shard].bytes||layer_bytes>shard[v_shard].bytes-(size_t)v_off)return 2;
         graph.k_layer[count]=(uint16_t *)(uintptr_t)(shard[k_shard].data+k_off);
         graph.v_layer[count]=(uint16_t *)(uintptr_t)(shard[v_shard].data+v_off);
+        reply(out,mode,0,0);return 0;
+    }
+    if(mode==APX_SET_KV_CAP){
+        if(requested||n!=16||nr!=32||!graph.workspace||!count||count>graph.capacity||count<graph.pos)return 2;
+        graph.kv_alloc_cap=count;
         reply(out,mode,0,0);return 0;
     }
     if(mode==APX_SET_POS){
@@ -134,7 +142,7 @@ AEEResult apxgraph_run(remote_handle64 h,const unsigned char *req,int n,unsigned
     }
     if(mode==APX_KV_BIND_BATCH){
         if(requested||nr!=32||!graph.workspace||!count||count>graph.caches||n!=16+(int)(20*count))return 2;
-        const size_t layer_bytes=(size_t)graph.capacity*graph.kv*sizeof(uint16_t);
+        const size_t layer_bytes=(size_t)graph.kv_alloc_cap*graph.kv*sizeof(uint16_t);
         for(unsigned i=0;i<count;i++){
             const int off=16+(int)(20*i);
             const unsigned layer=word(req+off);
@@ -145,6 +153,12 @@ AEEResult apxgraph_run(remote_handle64 h,const unsigned char *req,int n,unsigned
                (k_off&127u)||(v_off&127u))return 2;
             if((size_t)k_off>shard[k_shard].bytes||layer_bytes>shard[k_shard].bytes-(size_t)k_off||
                (size_t)v_off>shard[v_shard].bytes||layer_bytes>shard[v_shard].bytes-(size_t)v_off)return 2;
+        }
+        for(unsigned i=0;i<count;i++){
+            const int off=16+(int)(20*i);
+            const unsigned layer=word(req+off);
+            const unsigned k_shard=word(req+off+4), k_off=word(req+off+8);
+            const unsigned v_shard=word(req+off+12), v_off=word(req+off+16);
             graph.k_layer[layer]=(uint16_t *)(uintptr_t)(shard[k_shard].data+k_off);
             graph.v_layer[layer]=(uint16_t *)(uintptr_t)(shard[v_shard].data+v_off);
         }
@@ -152,9 +166,14 @@ AEEResult apxgraph_run(remote_handle64 h,const unsigned char *req,int n,unsigned
     }
     if(mode==APX_SHARD_DETACH_BATCH){
         if(requested||nr!=32||!count||count>APX_MAX_SHARD||n!=16+(int)(4*count))return 2;
+        uint8_t seen[APX_MAX_SHARD]={0};
         for(unsigned i=0;i<count;i++){
             const unsigned idx=word(req+16+(int)(4*i));
-            if(idx<APX_KV_SHARD_BASE||idx>=APX_MAX_SHARD||!shard[idx].data)return 2;
+            if(idx<APX_KV_SHARD_BASE||idx>=APX_MAX_SHARD||!shard[idx].data||seen[idx])return 2;
+            seen[idx]=1;
+        }
+        for(unsigned i=0;i<count;i++){
+            const unsigned idx=word(req+16+(int)(4*i));
             clear_kv_ptr_in_shard(shard[idx].data,shard[idx].bytes);
             int rc=HAP_mmap_put(shard[idx].fd);
             if(rc)return rc;
