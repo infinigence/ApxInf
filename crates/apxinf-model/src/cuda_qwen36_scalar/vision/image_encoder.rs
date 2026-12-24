@@ -63,31 +63,6 @@ impl Qwen35VisionEncoder {
         limits: CacheLimits,
     ) -> Result<Self> {
         let convolution = apxinf_cuda_new::ops::patch_conv3d_available(&ctx);
-        Self::build(ctx, config, tensors, limits, convolution)
-    }
-
-    /// The scalar decoder requires ordered BF16 projection, staged attention
-    /// and Welford4 normalization together to preserve greedy token identity.
-    pub(crate) fn for_scalar(
-        ctx: Arc<CudaContext>,
-        config: &VisionConfig,
-        tensors: &HashMap<String, Tensor>,
-        budget: usize,
-    ) -> Result<Self> {
-        let limits = CacheLimits {
-            max_bytes: budget,
-            ..DEFAULT_ENCODER_CACHE_LIMITS
-        };
-        Self::build(ctx, config, tensors, limits, false)
-    }
-
-    fn build(
-        ctx: Arc<CudaContext>,
-        config: &VisionConfig,
-        tensors: &HashMap<String, Tensor>,
-        limits: CacheLimits,
-        convolution: bool,
-    ) -> Result<Self> {
         config.validate()?;
         let weights = VisionWeights::load(tensors, &ctx, convolution)?;
         ctx.synchronize().map_err(Error::Cuda)?;

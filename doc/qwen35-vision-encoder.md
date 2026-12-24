@@ -2,8 +2,16 @@
 
 This component migrates the Final vision tower, with model-owned BF16 visual
 weights, canonical pixels, CUDA Graph preparation/replay and a bounded per-image
-feature cache. It is a standalone Rust visual component; it does **not** register
-35B-A3B language generation, chat serving, KV reuse or MTP.
+feature cache. The scalar NVFP4 decoder loads this same encoder on the first
+image request. Both entry points use `Qwen35VisionEncoder::from_visual_tensors`.
+When patch convolution is available, they select Conv3D, the default GEMM
+policy, warp normalization and prepared BF16 attention together. Other devices
+retain the ordered BF16 path. The two paths can produce different greedy tokens
+because their floating-point reductions differ.
+
+Scalar generation disables image feature reuse by default. Set
+`LoadOptions::encoder_cache_budget_bytes` to a positive budget to enable reuse
+on the loaded model. Standalone callers supply their own cache limits.
 
 `cuda_qwen35moe::Qwen35VisionEncoder` accepts a validated checkpoint `VisionConfig`,
 the `model.visual.*` CPU tensor map and a shared CUDA context. It validates the

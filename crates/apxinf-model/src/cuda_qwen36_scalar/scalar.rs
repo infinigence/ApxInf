@@ -119,11 +119,14 @@ impl Scalar {
                 let tensor = reader.load_tensor(&name).map_err(Error::Other)?;
                 tensors.insert(name, tensor);
             }
-            self.encoder = Some(Qwen35VisionEncoder::for_scalar(
+            self.encoder = Some(Qwen35VisionEncoder::from_visual_tensors(
                 self.ctx.clone(),
                 config,
                 &tensors,
-                self.encoder_budget,
+                crate::bounded_cache::CacheLimits {
+                    max_bytes: self.encoder_budget,
+                    ..vision::DEFAULT_ENCODER_CACHE_LIMITS
+                },
             )?);
         }
         Ok(self.encoder.as_mut().expect("encoder initialized"))
