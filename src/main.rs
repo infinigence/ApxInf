@@ -28,7 +28,7 @@ enum Commands {
         #[arg(short, long)]
         model: PathBuf,
 
-        /// Explicit registry family (e.g. minicpm5 when checkpoint model_type is llama)
+        /// Explicit registry family. Official MiniCPM5-2B is auto-detected; this override remains for aliases.
         #[arg(long)]
         model_name: Option<String>,
 
@@ -278,6 +278,10 @@ enum Commands {
         /// Family-local implementation variant
         #[arg(long)]
         model_variant: Option<String>,
+
+        /// Qwen38 retained encoder feature budget in bytes; 0 disables reuse
+        #[arg(long)]
+        encoder_cache_budget_bytes: Option<usize>,
 
         /// Auxiliary checkpoint asset as NAME=PATH
         #[arg(long, value_parser = parse_asset)]
@@ -544,6 +548,7 @@ fn main() {
             model,
             model_name,
             model_variant,
+            encoder_cache_budget_bytes,
             asset,
             served_model_name,
             host,
@@ -551,7 +556,11 @@ fn main() {
             device,
             dtype,
             queue_capacity,
-            max_body_bytes, max_image_bytes, max_image_dimension, max_decoded_pixels, log_timing,
+            max_body_bytes,
+            max_image_bytes,
+            max_image_dimension,
+            max_decoded_pixels,
+            log_timing,
             max_input_tokens,
             max_output_tokens,
             autotune,
@@ -602,6 +611,7 @@ fn main() {
             let load_options = LoadOptions {
                 model_name,
                 model_variant,
+                encoder_cache_budget_bytes,
                 text_weight_dtype,
                 assets,
                 autotune,
@@ -612,7 +622,12 @@ fn main() {
                 host,
                 port,
                 queue_capacity,
-                media_limits:apxinf_serving::MediaLimits { body_bytes:max_body_bytes,image_bytes:max_image_bytes,image_dimension:max_image_dimension,decoded_pixels:max_decoded_pixels },
+                media_limits: apxinf_serving::MediaLimits {
+                    body_bytes: max_body_bytes,
+                    image_bytes: max_image_bytes,
+                    image_dimension: max_image_dimension,
+                    decoded_pixels: max_decoded_pixels,
+                },
                 log_timing,
                 api: apxinf_serving::ApiConfig {
                     served_model_name: alias,
@@ -718,6 +733,28 @@ mod device_tests {
     use super::{parse_device, run_generate_image, Cli, Commands, ImageRequest};
     use apxinf_core::Device;
     use clap::Parser;
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn serve_accepts_zero_encoder_feature_budget() {
+        let cli = Cli::try_parse_from([
+            "apxinf",
+            "serve",
+            "--model",
+            "unused",
+            "--encoder-cache-budget-bytes",
+            "0",
+        ])
+        .unwrap();
+        let Commands::Serve {
+            encoder_cache_budget_bytes,
+            ..
+        } = cli.command
+        else {
+            panic!("expected serve")
+        };
+        assert_eq!(encoder_cache_budget_bytes, Some(0));
+    }
 
     #[test]
     fn parses_explicit_accelerator_devices() {
@@ -845,7 +882,10 @@ mod device_tests {
         assert_eq!(device, "cpu");
         assert_eq!(model_name.as_deref(), Some("llama"));
         assert_eq!(model_variant.as_deref(), Some("reference"));
-        assert_eq!(asset, vec![("aux".into(), std::path::PathBuf::from("/asset"))]);
+        assert_eq!(
+            asset,
+            vec![("aux".into(), std::path::PathBuf::from("/asset"))]
+        );
         assert_eq!(served_model_name.as_deref(), Some("local"));
         assert_eq!(
             (queue_capacity, max_input_tokens, max_output_tokens),

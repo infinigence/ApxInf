@@ -142,48 +142,6 @@ __global__ void attention_scores_tiled_384(
   }
 }
 
-// The dynamic FP16 draft cache has only a single query. Assigning one thread
-// to an entire head serializes millions of scalar operations at long contexts.
-// Tile independent keys, transpose coalesced loads through shared memory, and
-// retain each dot product's original dimension order. Runtime metadata remains
-// a device input, including the causal query position inside a longer cache.
-__global__ void attention_scores_dynamic_f16_256(
-    const __half* query, const __half* key, float* scores,
-    int key_tokens, int query_heads, int kv_heads,
-    bool causal, int query_start, const uint32_t* decode_meta, float scale) {
-  __shared__ __half tile[128][33];
-  __shared__ float query_tile[32];
-  const int head = blockIdx.y;
-  const int kv_head = head / (query_heads / kv_heads);
-  const int begin = blockIdx.x * 128;
-  const int token = begin + threadIdx.x;
-  const int valid = runtime_valid_keys(
-      key_tokens, causal, query_start, 0, decode_meta);
-  float dot = 0.0f;
-  for (int dimension = 0; dimension < 256; dimension += 32) {
-    if (threadIdx.x < 32) {
-      query_tile[threadIdx.x] = __half2float(
-          query[int64_t(head) * 256 + dimension + threadIdx.x]);
-    }
-    for (int index = threadIdx.x; index < 128 * 32; index += 128) {
-      const int row = index / 32, column = index % 32;
-      tile[row][column] = begin + row < valid
-          ? key[(int64_t(begin + row) * kv_heads + kv_head) * 256 +
-                dimension + column]
-          : __float2half(0.0f);
-    }
-    __syncthreads();
-    for (int column = 0; column < 32; ++column) {
-      dot += query_tile[column] * __half2float(tile[threadIdx.x][column]);
-    }
-    __syncthreads();
-  }
-  if (token < key_tokens) {
-    scores[int64_t(head) * key_tokens + token] =
-        token < valid ? dot * scale : -CUDART_INF_F;
-  }
-}
-
 // Keep the reference's serial max/exp/sum order after parallel score generation.
 __global__ void attention_softmax_serial(float* probabilities, int rows, int keys) {
   const int64_t row = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -593,20 +551,6 @@ cudaError_t launch_attention(const void* query, const void* key,
     attention_softmax_serial<<<static_cast<unsigned>((rows + threads - 1) / threads),
                                threads, 0, stream>>>(
         probabilities, static_cast<int>(rows), key_tokens);
-  } else if (std::is_same<T, __half>::value && batch == 1 &&
-             query_tokens == 1 && head_dim == 256 &&
-             query_heads == 16 && kv_heads == 2 && causal &&
-             decode_meta != nullptr && key_tokens >= 128) {
-    attention_scores_dynamic_f16_256<<<dim3(key_tiles, query_heads),
-                                       threads, 0, stream>>>(
-        static_cast<const __half*>(query), static_cast<const __half*>(key),
-        probabilities, key_tokens, query_heads, kv_heads,
-        causal, query_start, decode_meta, scale);
-    const auto score_status = cudaGetLastError();
-    if (score_status != cudaSuccess) return score_status;
-    attention_softmax_serial<<<static_cast<unsigned>((rows + threads - 1) / threads),
-                               threads, 0, stream>>>(
-        probabilities, static_cast<int>(rows), key_tokens);
   } else {
   attention_scores_softmax<T><<<
       static_cast<unsigned>((rows + threads - 1) / threads), threads, 0,
@@ -630,7 +574,7 @@ cudaError_t launch_attention(const void* query, const void* key,
 // One CUDA block computes one (segment, query, head) output row. This is the
 // shape-general L0 fallback for the segmented L3 semantic; offsets remain a
 // device input and all segments are processed by one launch.
-template <class T, bool StagedBf16 = false>
+template <class T>
 __global__ void segmented_attention_kernel(
     const T* query, const T* key, const T* value, const uint32_t* offsets,
     T* output, int total_tokens, int segments, int max_segment_tokens,
@@ -659,12 +603,7 @@ __global__ void segmented_attention_kernel(
     for (int dimension = 0; dimension < head_dim; ++dimension) {
       dot += to_float(q[dimension]) * to_float(k[dimension]);
     }
-    if constexpr (StagedBf16) {
-      dot = to_float(from_float<T>(dot));
-      scores[key_token] = to_float(from_float<T>(dot * scale));
-    } else {
-      scores[key_token] = dot * scale;
-    }
+    scores[key_token] = dot * scale;
   }
   __syncthreads();
   if (threadIdx.x == 0) {
@@ -678,7 +617,7 @@ __global__ void segmented_attention_kernel(
     }
     for (int key_token = 0; key_token < tokens; ++key_token) {
       const float probability = scores[key_token] / sum;
-      scores[key_token] = StagedBf16 ? to_float(from_float<T>(probability)) : probability;
+      scores[key_token] = probability;
     }
   }
   __syncthreads();
@@ -695,14 +634,14 @@ __global__ void segmented_attention_kernel(
   }
 }
 
-template <class T, bool StagedBf16 = false>
+template <class T>
 cudaError_t launch_segmented_attention(
     const void* query, const void* key, const void* value,
     const void* offsets, void* output, int segments, int max_segment_tokens,
     int total_tokens, int heads, int head_dim, float scale,
     cudaStream_t stream) {
   constexpr int threads = 128;
-  segmented_attention_kernel<T, StagedBf16><<<
+  segmented_attention_kernel<T><<<
       dim3(max_segment_tokens, heads, segments), threads,
       static_cast<size_t>(max_segment_tokens) * sizeof(float), stream>>>(
       static_cast<const T*>(query), static_cast<const T*>(key),

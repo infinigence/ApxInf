@@ -1,9 +1,9 @@
 //! Safe CUDA tensor transfers and bounds-checked device copy primitives.
 
-use apxinf_core::{Device, Error, Result, Storage, Tensor};
+use apxinf_core::{DType, Device, Error, Result, Shape, Storage, Tensor};
 
-use crate::ffi;
 use crate::CudaBuffer;
+use crate::ffi;
 
 /// Transfer a CPU tensor to a CUDA device.
 pub fn to_cuda(tensor: &Tensor, device_id: usize) -> Result<Tensor> {
@@ -233,14 +233,18 @@ pub fn copy_cuda_to_cuda(
     if bytes == 0 || crate::workspace::is_measurement() {
         return Ok(());
     }
-    ctx.stream()
+    let stream = ctx.stream();
+    crate::workspace::validate_capture_target(ctx.device_id(), stream.handle() as usize)?;
+    crate::workspace::retain_buffer(&source);
+    crate::workspace::retain_buffer(&destination);
+    stream
         .with_current_device(|| unsafe {
             ffi::check_cuda(ffi::cudaMemcpyAsync(
                 destination.ptr(),
                 source.ptr(),
                 bytes,
                 ffi::cudaMemcpyKind::cudaMemcpyDeviceToDevice,
-                ctx.stream().handle(),
+                stream.handle(),
             ))
         })
         .map_err(Error::Cuda)
@@ -318,6 +322,119 @@ pub fn to_cpu(tensor: &Tensor) -> Result<Tensor> {
     Tensor::from_raw(tensor.shape().clone(), tensor.dtype(), Device::Cpu, bytes)
 }
 
+/// Copy a contiguous column range of an on-device row-major BF16 matrix.
+pub fn narrow_columns_bf16(
+    ctx: &crate::CudaContext,
+    source: &Tensor,
+    start: usize,
+    width: usize,
+) -> Result<Tensor> {
+    let &[rows, columns] = source.shape().dims() else {
+        return Err(Error::Other("column range requires a matrix".into()));
+    };
+    if source.dtype() != DType::BF16
+        || source.device() != Device::Cuda(ctx.device_id())
+        || rows == 0
+        || width == 0
+        || start.checked_add(width).is_none_or(|end| end > columns)
+    {
+        return Err(Error::Other("invalid BF16 column range".into()));
+    }
+    let overflow = || Error::Other("BF16 column range size overflow".into());
+    let pitch = columns.checked_mul(2).ok_or_else(overflow)?;
+    let width_bytes = width.checked_mul(2).ok_or_else(overflow)?;
+    let offset = start.checked_mul(2).ok_or_else(overflow)?;
+    let source_bytes = rows.checked_mul(pitch).ok_or_else(overflow)?;
+    rows.checked_mul(width_bytes).ok_or_else(overflow)?;
+    let src = CudaBuffer::from_tensor(source).map_err(Error::Cuda)?;
+    if src.len() < source_bytes {
+        return Err(Error::Other(
+            "column range source storage is too small".into(),
+        ));
+    }
+    let output = ctx.allocate_output(Shape::new(vec![rows, width]), DType::BF16)?;
+    let dst = CudaBuffer::from_tensor(&output).map_err(Error::Cuda)?;
+    unsafe {
+        ffi::check_cuda(ffi::cudaMemcpy2DAsync(
+            dst.ptr(),
+            width_bytes,
+            src.ptr().cast::<u8>().add(offset).cast(),
+            pitch,
+            width_bytes,
+            rows,
+            ffi::cudaMemcpyKind::cudaMemcpyDeviceToDevice,
+            ctx.stream().handle(),
+        ))
+        .map_err(Error::Cuda)?;
+    }
+    Ok(output)
+}
+
+/// Copy a vector of I32 indices into one column of an I32 matrix on the same stream.
+pub fn copy_i32_column(
+    ctx: &crate::CudaContext,
+    source: &Tensor,
+    destination: &Tensor,
+    column: usize,
+) -> Result<()> {
+    let &[rows, columns] = destination.shape().dims() else {
+        return Err(Error::Other(
+            "I32 column destination must be a matrix".into(),
+        ));
+    };
+    if source.shape().dims() != [rows]
+        || source.dtype() != DType::I32
+        || destination.dtype() != DType::I32
+        || column >= columns
+        || rows == 0
+    {
+        return Err(Error::Other("invalid I32 column copy".into()));
+    }
+    let bytes = DType::I32.size_in_bytes();
+    let pitch = columns
+        .checked_mul(bytes)
+        .ok_or_else(|| Error::Other("I32 column pitch overflow".into()))?;
+    let dst = CudaBuffer::from_tensor(destination).map_err(Error::Cuda)?;
+    copy_tensor_2d_to_buffer(ctx, source, &dst, column * bytes, pitch, bytes, bytes, rows)
+}
+
+/// Copy an I32 matrix column into a contiguous vector on the context stream.
+pub fn read_i32_column(
+    ctx: &crate::CudaContext,
+    source: &Tensor,
+    column: usize,
+    destination: &Tensor,
+) -> Result<()> {
+    let &[rows, columns] = source.shape().dims() else {
+        return Err(Error::Other("I32 column source must be a matrix".into()));
+    };
+    if destination.shape().dims() != [rows]
+        || source.dtype() != DType::I32
+        || destination.dtype() != DType::I32
+        || column >= columns
+        || rows == 0
+    {
+        return Err(Error::Other("invalid I32 column read".into()));
+    }
+    let bytes = DType::I32.size_in_bytes();
+    let pitch = columns
+        .checked_mul(bytes)
+        .ok_or_else(|| Error::Other("I32 column pitch overflow".into()))?;
+    let offset = column * bytes;
+    let src = CudaBuffer::from_tensor(source).map_err(Error::Cuda)?;
+    let remaining = src
+        .len()
+        .checked_sub(offset)
+        .ok_or_else(|| Error::Other("I32 column offset exceeds source storage".into()))?;
+    let src = src
+        .view(offset, remaining)
+        .map_err(Error::Cuda)?
+        .as_tensor(Shape::new(vec![remaining / bytes]), DType::I32)
+        .map_err(Error::Cuda)?;
+    let dst = CudaBuffer::from_tensor(destination).map_err(Error::Cuda)?;
+    copy_tensor_2d_to_buffer(ctx, &src, &dst, 0, bytes, pitch, bytes, rows)
+}
+
 /// Copy `rows` strided runs of `width` device bytes from a CUDA tensor into a
 /// device buffer at `destination_offset`, using `source_pitch` and
 /// `destination_pitch` as the run strides.
@@ -356,8 +473,9 @@ pub(crate) fn copy_tensor_2d_to_buffer(
         .storage()
         .as_gpu()
         .ok_or_else(|| Error::Other("expected CUDA source tensor".into()))?;
-    let source_required = rows
+    let source_required = (rows - 1)
         .checked_mul(source_pitch)
+        .and_then(|offset| offset.checked_add(width))
         .ok_or_else(|| Error::Other("2D CUDA source size overflow".into()))?;
     if source_required > source.len() {
         return Err(Error::Other(format!(

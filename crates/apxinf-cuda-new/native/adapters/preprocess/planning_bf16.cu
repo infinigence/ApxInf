@@ -4,6 +4,7 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 
@@ -85,5 +86,17 @@ extern "C" cudaError_t apxinf_preprocess_vision_position_staged_bf16(
       static_cast<__nv_bfloat16*>(embeddings),
       static_cast<int32_t*>(position_ids), source_side, height, width, hidden,
       merge_size);
+  return cudaGetLastError();
+}
+
+extern "C" cudaError_t apxinf_preprocess_transpose_pad_channels_bf16(const void* input,void* output,
+    int batches,int channels,int spatial,int padded,cudaStream_t stream) {
+  if(!input||!output||batches<=0||channels<=0||spatial<=0||padded<channels ||
+      int64_t(batches)*channels>INT64_MAX/spatial || int64_t(batches)*padded>INT64_MAX/spatial)
+    return cudaErrorInvalidValue;
+  const int64_t count=int64_t(batches)*spatial*padded;
+  const int blocks=int(std::min<int64_t>(4096,(count+255)/256));
+  transpose_pad_channels_kernel<<<blocks,256,0,stream>>>((const __nv_bfloat16*)input,
+      (__nv_bfloat16*)output,channels,spatial,padded,count);
   return cudaGetLastError();
 }

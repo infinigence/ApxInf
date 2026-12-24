@@ -79,7 +79,7 @@ mod streaming {
         pub(crate) fn open(config: &Qwen35MoeConfig, path: &Path) -> Result<Self> {
             let reader = NativeSafetensorsReader::open_path(path)
                 .map_err(|error| invalid(format!("open {}: {error}", path.display())))?;
-            let specs = expected_text_and_mtp_weights(config)?;
+            let mut specs = expected_text_and_mtp_weights(config)?;
             let expected_names = specs
                 .iter()
                 .map(|spec| spec.name.as_str())
@@ -115,10 +115,15 @@ mod streaming {
                         spec.name, spec.shape, metadata.shape
                     )));
                 }
+                // Scalar generation validates draft metadata but never reads its payload.
+                if spec.name.starts_with("mtp.") {
+                    continue;
+                }
                 expected_payload_bytes = expected_payload_bytes
                     .checked_add(metadata.byte_len)
                     .ok_or_else(|| invalid("Qwen3.5 manifest payload byte count overflow"))?;
             }
+            specs.retain(|spec| !spec.name.starts_with("mtp."));
             let capacity = specs.len();
             let remaining_specs = specs
                 .into_iter()

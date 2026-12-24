@@ -3,12 +3,17 @@
 mod accelerator;
 pub mod asr_trait;
 pub mod auto;
+pub mod bounded_cache;
 pub mod cuda_qwen36_scalar;
 pub mod builtin;
 pub mod cuda_cosmos_policy;
 pub mod cuda_cosmos3_edge;
 #[cfg(feature = "cuda")]
+mod cuda_encoder_cache;
+#[cfg(feature = "cuda")]
 pub mod cuda_gpt_sovits;
+#[cfg(feature = "cuda")]
+pub mod cuda_minicpm5;
 pub mod cuda_minimax_h3;
 pub mod cuda_minimax_h3_image;
 pub mod cuda_molmoact2;
@@ -25,6 +30,8 @@ pub mod hip_gr00t;
 pub mod hip_pi05;
 #[cfg(feature = "dcu")]
 pub mod dcu_pi05;
+#[cfg(feature = "maca")]
+pub mod maca_pi05;
 pub mod image;
 pub mod vision_preprocess;
 pub mod llama;
@@ -50,6 +57,10 @@ pub mod profiling;
 pub mod cuda_qwen3_asr;
 #[cfg(feature = "cuda")]
 pub mod qwen38;
+#[cfg(feature = "cuda")]
+pub mod cuda_qwen3_tts;
+#[cfg(feature = "cuda")]
+pub mod cuda_qwen35moe;
 pub mod qwen3vl;
 pub mod qwen_drive;
 pub mod registry;
@@ -78,8 +89,9 @@ pub use debug::{DebugCapture, DebugConfig};
 pub use image::{GeneratedImage, ImageRequest, ImageRuntime};
 pub use video::{GeneratedVideo, VideoRequest, VideoRuntime};
 pub use tts_trait::{
-    GeneratedAudio, GptSovitsInputs, PreparedTts, TtsCacheConfig, TtsCacheInfo, TtsContract,
-    TtsExtension, TtsRequest, TtsTrait, TtsSampling, TtsSpec, gpt_sovits_inputs,
+    GeneratedAudio, GptSovitsInputs, PreparedTts, Qwen3TtsBaseInputs, TtsCacheConfig, TtsCacheInfo,
+    TtsContract, TtsExtension, TtsRequest, TtsRequestSpec, TtsTrait, TtsSampling, TtsSpec,
+    gpt_sovits_inputs,
 };
 pub use generation_config::{GenerationConfigSource, GenerationOptions, SamplingMode};
 #[cfg(feature = "cuda")]

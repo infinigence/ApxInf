@@ -12,9 +12,9 @@ __global__ void llmdec_kv_cache_append_f32_kernel(
     uint32_t n_kv_heads, uint32_t head_dim, uint32_t max_seq_len,
     uint32_t seq_len, uint32_t append_len)
 {
-    uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t s = blockIdx.x;
     uint32_t h = blockIdx.y;
-    uint32_t s = blockIdx.z;
+    uint32_t d = blockIdx.z * blockDim.x + threadIdx.x;
     if (d >= head_dim || h >= n_kv_heads || s >= append_len) return;
     uint32_t src_idx = s * n_kv_heads * head_dim + h * head_dim + d;
     uint32_t dst_idx = h * max_seq_len * head_dim + (seq_len + s) * head_dim + d;
@@ -26,9 +26,9 @@ __global__ void llmdec_kv_cache_append_bf16_kernel(
     uint32_t n_kv_heads, uint32_t head_dim, uint32_t max_seq_len,
     uint32_t seq_len, uint32_t append_len)
 {
-    uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t s = blockIdx.x;
     uint32_t h = blockIdx.y;
-    uint32_t s = blockIdx.z;
+    uint32_t d = blockIdx.z * blockDim.x + threadIdx.x;
     if (d >= head_dim || h >= n_kv_heads || s >= append_len) return;
     uint32_t src_idx = s * n_kv_heads * head_dim + h * head_dim + d;
     uint32_t dst_idx = h * max_seq_len * head_dim + (seq_len + s) * head_dim + d;
@@ -45,6 +45,7 @@ __global__ void llmdec_kv_cache_append_decode_f32_kernel(
     if (d >= head_dim || h >= n_kv_heads) return;
 
     uint32_t pos = *pos_ptr;
+    if (pos >= max_seq_len) return;
     uint32_t src_idx = h * head_dim + d;
     uint32_t dst_idx = h * max_seq_len * head_dim + pos * head_dim + d;
     cache[dst_idx] = new_data[src_idx];
@@ -60,6 +61,7 @@ __global__ void llmdec_kv_cache_append_decode_bf16_kernel(
     if (d >= head_dim || h >= n_kv_heads) return;
 
     uint32_t pos = *pos_ptr;
+    if (pos >= max_seq_len) return;
     uint32_t src_idx = h * head_dim + d;
     uint32_t dst_idx = h * max_seq_len * head_dim + pos * head_dim + d;
     cache[dst_idx] = new_data[src_idx];

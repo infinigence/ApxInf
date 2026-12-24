@@ -36,3 +36,4 @@ cuda = ["apxinf-model/cuda"]
 # pi05 runtime. Builds without ROCm too; loading then reports why it cannot.
 hip = ["apxinf-model/hip"]
 dcu = ["apxinf-model/dcu"]
+maca = ["apxinf-model/maca"]

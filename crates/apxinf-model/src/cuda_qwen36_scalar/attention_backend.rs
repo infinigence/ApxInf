@@ -232,16 +232,16 @@ impl Qwen35Fp8AttentionBackend {
         phase: DecoderPhase,
     ) -> Result<&mut AttentionScratch> {
         let dynamic_decode = self.kv_cache_dtype == Qwen35KvCacheDType::Fp8Dynamic
-            && tokens <= ops::QWEN35_MTP_DRAFT_STEPS + 1;
+            && tokens <= super::MAX_BATCH_ROWS;
         let key = (ctx.device_id(), tokens, cache_capacity, dynamic_decode);
         if !self.scratch.contains_key(&key) {
             // Prefill lengths differ on almost every AIOS request. Each profile
             // owns full-capacity dequant buffers, so retaining one per length
             // grew device memory by ~140 MB per request until CUDA OOM. Keep
             // the fixed decode/verify profiles and at most one prefill profile.
-            if tokens > ops::QWEN35_MTP_DRAFT_STEPS + 1 {
+            if tokens > super::MAX_BATCH_ROWS {
                 self.scratch
-                    .retain(|existing, _| existing.1 <= ops::QWEN35_MTP_DRAFT_STEPS + 1);
+                    .retain(|existing, _| existing.1 <= super::MAX_BATCH_ROWS);
             }
             let profile = AttentionScratch::with_storage(
                 ctx,
@@ -269,7 +269,7 @@ impl Qwen35Fp8AttentionBackend {
         scalar_projection_order: bool,
     ) -> Result<Option<Rc<PreparedExecution>>> {
         let fixed_profile = phase == DecoderPhase::Decode
-            || (phase == DecoderPhase::Prefill && tokens == ops::QWEN35_MTP_DRAFT_STEPS + 1);
+            || (phase == DecoderPhase::Prefill && tokens == super::MAX_BATCH_ROWS);
         if !fixed_profile || !persistent_bindings {
             return Ok(None);
         }
@@ -501,7 +501,7 @@ impl FullAttentionBackend for Qwen35Fp8AttentionBackend {
         } else {
             scratch.ensure_text_positions(ctx, request.start_position)?;
         }
-        let profile_attention = tokens == ops::QWEN35_MTP_DRAFT_STEPS + 1
+        let profile_attention = tokens == super::MAX_BATCH_ROWS
             && std::env::var_os("APXINF_QWEN35_ATTENTION_TIMING").is_some();
         if profile_attention {
             ctx.synchronize().map_err(Error::Cuda)?;
@@ -546,7 +546,7 @@ impl FullAttentionBackend for Qwen35Fp8AttentionBackend {
         // using FA2 below; launching one score grid per prompt row would be
         // wasteful for prefill.
         if cache.dtype == Qwen35KvCacheDType::Fp8
-            && tokens <= ops::QWEN35_MTP_DRAFT_STEPS + 1
+            && tokens <= super::MAX_BATCH_ROWS
             && std::env::var("APXINF_QWEN35_FP8_DIRECT_ATTENTION").as_deref() != Ok("0")
         {
             let scales = cache.scales.ok_or_else(|| {
@@ -1317,7 +1317,7 @@ fn run_dynamic_fp8_attention(
     )?;
 
     let valid = request.start_position + tokens;
-    if tokens <= ops::QWEN35_MTP_DRAFT_STEPS + 1 {
+    if tokens <= super::MAX_BATCH_ROWS {
         ops::qwen35_dynamic_decode_attention_with_numerics(
             ctx,
             valid,
@@ -1489,7 +1489,7 @@ impl AttentionScratch {
         // valid text row removes the synchronous pageable H2D upload from each
         // round; the dynamic attention mixer consumes the selected view eagerly.
         let position_table = if cache_dtype == Qwen35KvCacheDType::Fp8Dynamic
-            && tokens <= ops::QWEN35_MTP_DRAFT_STEPS + 1
+            && tokens <= super::MAX_BATCH_ROWS
             && cache_capacity >= tokens
         {
             let starts = cache_capacity
@@ -1522,7 +1522,7 @@ impl AttentionScratch {
         // touches its score/split scratch. Do not reserve O(tokens * capacity)
         // dead storage for a 4K+ prefill profile (over 1 GiB at 4K/5K).
         let fp8_direct_tokens = if cache_dtype == Qwen35KvCacheDType::Fp8
-            && tokens <= ops::QWEN35_MTP_DRAFT_STEPS + 1
+            && tokens <= super::MAX_BATCH_ROWS
         {
             tokens
         } else {
@@ -1535,7 +1535,7 @@ impl AttentionScratch {
         ];
         let (fp8_key_bf16, fp8_value_bf16) = if cache_dtype == Qwen35KvCacheDType::Fp8
             || (cache_dtype == Qwen35KvCacheDType::Fp8Dynamic
-                && tokens > ops::QWEN35_MTP_DRAFT_STEPS + 1)
+                && tokens > super::MAX_BATCH_ROWS)
         {
             (
                 Some(zeros(ctx, fp8_cache_shape.clone(), storage)?),
@@ -1547,7 +1547,7 @@ impl AttentionScratch {
         let (dynamic_partial_max, dynamic_partial_sum, dynamic_partial_output) = if (cache_dtype
             == Qwen35KvCacheDType::Fp8Dynamic
             || (cache_dtype == Qwen35KvCacheDType::Fp16 && storage == DType::F16))
-            && tokens <= ops::QWEN35_MTP_DRAFT_STEPS + 1
+            && tokens <= super::MAX_BATCH_ROWS
         {
             let max_splits = ops::qwen35_dynamic_decode_max_splits(physical_cache_capacity)?;
             let stats_shape = vec![tokens * ops::QWEN35_ATTENTION_Q_HEADS, max_splits];

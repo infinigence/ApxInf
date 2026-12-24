@@ -67,9 +67,17 @@ pub struct MultimodalRopeArgs<'a> {
     pub theta: f32,
 }
 
-fn normalize_axial(ctx: &CudaContext, args: AxialRopeArgs<'_>) -> Result<Normalized> {
-    let qkv_dims = args.qkv.shape().dims();
-    let output_dims = args.query.shape().dims();
+fn normalize_axial(
+    ctx: &CudaContext,
+    qkv: &Tensor,
+    bias: Option<&Tensor>,
+    positions: &Tensor,
+    (query, key, value): (&mut Tensor, &mut Tensor, Option<&mut Tensor>),
+    theta: f32,
+    numerics: AxialRopeNumerics,
+) -> Result<Normalized> {
+    let qkv_dims = qkv.shape().dims();
+    let output_dims = query.shape().dims();
     if qkv_dims.len() != 2 || output_dims.len() != 3 {
         return Err(invalid(
             "axial RoPE expects rank-2 packed input and rank-3 outputs",
@@ -85,10 +93,12 @@ fn normalize_axial(ctx: &CudaContext, args: AxialRopeArgs<'_>) -> Result<Normali
         || head_dim > 256
         || head_dim % 4 != 0
         || qkv_dims != [tokens, 3 * projection]
-        || args.key.shape().dims() != output_dims
-        || args.value.shape().dims() != output_dims
-        || args.positions.shape().dims() != [tokens, 2]
-        || !(args.theta.is_finite() && args.theta > 0.0)
+        || key.shape().dims() != output_dims
+        || value
+            .as_ref()
+            .is_some_and(|v| v.shape().dims() != output_dims)
+        || positions.shape().dims() != [tokens, 2]
+        || !(theta.is_finite() && theta > 0.0)
     {
         return Err(invalid("axial RoPE shape or scalar mismatch"));
     }
@@ -96,21 +106,22 @@ fn normalize_axial(ctx: &CudaContext, args: AxialRopeArgs<'_>) -> Result<Normali
         i32::try_from(value).map_err(|_| invalid("axial RoPE dimension exceeds native limits"))?;
     }
 
-    let qkv = tensor_storage(ctx, args.qkv, DType::BF16, tokens * 3 * projection)?;
-    let bias = args
-        .bias
+    let qkv = tensor_storage(ctx, qkv, DType::BF16, tokens * 3 * projection)?;
+    let bias = bias
         .map(|tensor| tensor_storage(ctx, tensor, DType::BF16, 3 * projection))
         .transpose()?;
-    let positions = tensor_storage(ctx, args.positions, DType::I32, tokens * 2)?;
-    let query = tensor_storage(ctx, args.query, DType::BF16, tokens * projection)?;
-    let key = tensor_storage(ctx, args.key, DType::BF16, tokens * projection)?;
-    let value = tensor_storage(ctx, args.value, DType::BF16, tokens * projection)?;
+    let positions = tensor_storage(ctx, positions, DType::I32, tokens * 2)?;
+    let query = tensor_storage(ctx, query, DType::BF16, tokens * projection)?;
+    let key = tensor_storage(ctx, key, DType::BF16, tokens * projection)?;
+    let value = value
+        .map(|v| tensor_storage(ctx, v, DType::BF16, tokens * projection))
+        .transpose()?;
 
     let bias_ptr = bias
         .as_ref()
         .map(|buffer| buffer.ptr().cast_const())
         .unwrap_or(std::ptr::null());
-    let (semantic, convention) = match args.numerics {
+    let (semantic, convention) = match numerics {
         AxialRopeNumerics::Flexible => (3, abi::CONVENTION_HALF_SPLIT_AXIAL),
         AxialRopeNumerics::RoundedInput => (5, abi::CONVENTION_HALF_SPLIT_AXIAL_ROUNDED_INPUT),
         AxialRopeNumerics::StagedFp32 => (3, abi::CONVENTION_HALF_SPLIT_AXIAL_STAGED_FP32),
@@ -144,17 +155,18 @@ fn normalize_axial(ctx: &CudaContext, args: AxialRopeArgs<'_>) -> Result<Normali
         bias: bias_ptr,
         q: query.ptr(),
         k: key.ptr(),
-        v: value.ptr(),
+        v: value.as_ref().map_or(std::ptr::null_mut(), |v| v.ptr()),
         key_input: std::ptr::null(),
         value_input: std::ptr::null(),
         position: positions.ptr().cast::<u32>(),
         rotation_table: std::ptr::null(),
         stream: ctx.stream().handle(),
-        theta: args.theta,
+        theta,
         position_offset: 0,
         kv_output_offset: 0,
     };
-    let mut storage = vec![qkv, positions, query, key, value];
+    let mut storage = vec![qkv, positions, query, key];
+    storage.extend(value);
     if let Some(bias) = bias {
         storage.push(bias);
     }
@@ -356,8 +368,56 @@ fn normalize_multimodal(ctx: &CudaContext, args: MultimodalRopeArgs<'_>) -> Resu
     })
 }
 
+/// Rotate Q/K with staged FP32 math and device inverse frequencies.
+/// V remains in the packed, already biased QKV for strided attention.
+pub fn split_qk_axial_rope_with_frequencies(
+    ctx: &CudaContext,
+    qkv: &Tensor,
+    positions: &Tensor,
+    query: &mut Tensor,
+    key: &mut Tensor,
+    frequencies: &Tensor,
+) -> Result<()> {
+    // The supplied frequencies replace theta.
+    let mut normalized = normalize_axial(
+        ctx,
+        qkv,
+        None,
+        positions,
+        (query, key, None),
+        1.0,
+        AxialRopeNumerics::StagedFp32,
+    )?;
+    let count = normalized.spec.head_dim as usize / 4;
+    if frequencies.shape().dims() != [count] {
+        return Err(invalid(
+            "axial RoPE requires one frequency per quarter-head position",
+        ));
+    }
+    let frequencies = tensor_storage(ctx, frequencies, DType::F32, count)?;
+    normalized.spec.rotary_convention = abi::CONVENTION_HALF_SPLIT_AXIAL_FREQUENCIES;
+    normalized.bindings.rotation_table = frequencies.ptr();
+    for buffer in normalized
+        .storage
+        .iter()
+        .chain(std::iter::once(&frequencies))
+    {
+        crate::workspace::retain_buffer(buffer);
+    }
+    launch::execute(ctx, normalized)
+}
+
 pub fn split_qkv_axial_rope(ctx: &CudaContext, args: AxialRopeArgs<'_>) -> Result<()> {
-    launch::execute(ctx, normalize_axial(ctx, args)?)
+    let normalized = normalize_axial(
+        ctx,
+        args.qkv,
+        args.bias,
+        args.positions,
+        (args.query, args.key, Some(args.value)),
+        args.theta,
+        args.numerics,
+    )?;
+    launch::execute(ctx, normalized)
 }
 
 pub fn split_qkv_mrope_cache(ctx: &CudaContext, args: MropeCacheArgs<'_>) -> Result<()> {

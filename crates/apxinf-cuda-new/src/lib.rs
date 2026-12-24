@@ -24,22 +24,26 @@ pub use buffer::{CudaBuffer, CudaDeviceAddress, HostMappedBuffer, PinnedRegion};
 pub use context::CudaContext;
 pub use cublas::{CublasHandle, CublasTranspose};
 pub use device_caps::{CudaArchFamily, CudaDeviceCaps};
-pub use graph::{capture, CapturedGraph};
+pub use graph::{
+    capture, capture_clamped_switches_with_workspace, capture_switch,
+    capture_switch_with_workspace, capture_while, capture_while_with_clamped_switches,
+    CapturedGraph,
+};
 pub use graph_fork::capture_independent;
 pub use kv_cache::CudaKvCache;
 pub use ops::norm::norm;
 pub use ops::{
     attention, channel_l2_norm, channel_l2_norm_silu, concat_rows, decode_cache_element,
     decode_rope, decode_rotation, encode_cache_element, fused_add_channel_l2_norm_silu,
-    fused_add_norm, fused_routed_moe, fused_routed_moe_concurrent, fused_routed_moe_available, fused_routed_moe_workspace_size,
-    gather, kv_cache_attention, multimodal_rope, pointwise, prepare_expert_fc1,
-    prepare_expert_scales, quantization, qwen35_attention_reference, qwen35_attention_static_cache,
-    qwen35_mtp_moe, qwen35_mtp_moe_reference, rescale_expert_weights, reserve_prefix, residual_add,
-    rope, route_topk_reference, routed_moe_add_shared, routed_moe_combine,
-    routed_moe_combine_reference, routed_moe_quantized_experts, routed_moe_route,
-    routed_moe_route_topk, segmented_attention, small_routed_moe, small_routed_moe_available,
-    small_routed_moe_workspace_size, split_grouped_qkv, split_qkv_axial_rope, split_qkv_cache,
-    split_qkv_mrope_cache, vision_position, Affine, ArgmaxArgs, AttentionArgs, AttentionInput,
+    fused_add_norm, fused_routed_moe, fused_routed_moe_available, fused_routed_moe_concurrent,
+    fused_routed_moe_workspace_size, gather, kv_cache_attention, multimodal_rope, pointwise,
+    prepare_expert_fc1, prepare_expert_scales, quantization, qwen35_attention_reference,
+    qwen35_attention_static_cache, rescale_expert_weights, reserve_prefix, residual_add, rope,
+    route_topk_reference, routed_moe_add_shared, routed_moe_combine, routed_moe_combine_reference,
+    routed_moe_quantized_experts, routed_moe_route, routed_moe_route_topk, segmented_attention,
+    small_routed_moe, small_routed_moe_available, small_routed_moe_workspace_size,
+    split_grouped_qkv, split_qkv_axial_rope, split_qkv_cache, split_qkv_mrope_cache,
+    split_qkv_rope_append, vision_position, Affine, ArgmaxArgs, AttentionArgs, AttentionInput,
     AttentionMask, AttentionPolicy, AxialRopeArgs, AxialRopeNumerics, BiasOrder, ChannelL2NormArgs,
     DecodeRopeArgs, DecodeRotationArgs, DecodeRotationPosition, EdgeBf16DecodeMoeArgs,
     EdgeBf16DecodeMoeWeights, EdgeNvfp4MoeArgs, EdgeNvfp4MoeWeights, EmbeddingScale,
@@ -49,16 +53,13 @@ pub use ops::{
     Nvfp4ExpertProjection, PointwiseActivation, PointwiseArgs, PointwiseSemantic, QkvCacheRopeArgs,
     QuantOut, QuantizationArgs, QuantizationSemantic, Qwen35AttentionReferenceArgs,
     Qwen35AttentionReferenceOutput, Qwen35AttentionScratch, Qwen35Fp8AttentionArgs,
-    Qwen35Fp8KvCache, Qwen35KvCacheScales, Qwen35MtpMoeArgs, Qwen35MtpMoeScratch,
-    Qwen35MtpMoeState, Qwen35MtpMoeWeights, Qwen35MtpReferenceOutput, Qwen35MtpReferenceWeights,
-    ResidualAddArgs, RopeArgs, RopeSemantic, RoutePlan, RoutedMoeAddSharedArgs,
-    RoutedMoeCombineArgs, RoutedMoeConfig, RoutedMoeNvfp4ExpertsArgs, RoutedMoeRouteArgs,
-    RoutedMoeRouteTopkArgs, RoutedMoeSemantic, SegmentedAttentionArgs, SharedExpertOutput,
-    VisionPositionArgs, FP8_E4M3_MAX_FINITE, QWEN35_ATTENTION_HEAD_DIM, QWEN35_ATTENTION_KV_HEADS,
-    QWEN35_ATTENTION_KV_WIDTH, QWEN35_ATTENTION_Q_HEADS, QWEN35_ATTENTION_Q_PROJECTION_WIDTH,
-    QWEN35_ATTENTION_RMS_EPSILON, QWEN35_ATTENTION_ROTARY_DIM, QWEN35_KV_CACHE_BLOCK_TOKENS,
-    QWEN35_MTP_DRAFT_STEPS, QWEN35_MTP_EXPERTS, QWEN35_MTP_HIDDEN, QWEN35_MTP_INTERMEDIATE,
-    QWEN35_MTP_LAYERS, QWEN35_MTP_TOP_K, QWEN35_MTP_VOCAB_SIZE,
+    Qwen35Fp8KvCache, Qwen35KvCacheScales, ResidualAddArgs, RopeArgs, RopeSemantic, RoutePlan,
+    RoutedMoeAddSharedArgs, RoutedMoeCombineArgs, RoutedMoeConfig, RoutedMoeNvfp4ExpertsArgs,
+    RoutedMoeRouteArgs, RoutedMoeRouteTopkArgs, RoutedMoeSemantic, SegmentedAttentionArgs,
+    SharedExpertOutput, VisionPositionArgs, FP8_E4M3_MAX_FINITE, QWEN35_ATTENTION_HEAD_DIM,
+    QWEN35_ATTENTION_KV_HEADS, QWEN35_ATTENTION_KV_WIDTH, QWEN35_ATTENTION_Q_HEADS,
+    QWEN35_ATTENTION_Q_PROJECTION_WIDTH, QWEN35_ATTENTION_RMS_EPSILON, QWEN35_ATTENTION_ROTARY_DIM,
+    QWEN35_KV_CACHE_BLOCK_TOKENS,
 };
 pub use phase::PreparedPhase;
 pub use stream::{CudaEvent, CudaStream};

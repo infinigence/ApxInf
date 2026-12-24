@@ -111,3 +111,12 @@ __global__ void vision_position_kernel(
         __float2bfloat16(value);
   }
 }
+
+__global__ void transpose_pad_channels_kernel(const __nv_bfloat16* input,__nv_bfloat16* output,
+    int channels,int spatial,int padded,int64_t count) {
+  for(int64_t i=int64_t(blockIdx.x)*blockDim.x+threadIdx.x;i<count;i+=int64_t(gridDim.x)*blockDim.x) {
+    const int channel=i%padded,position=(i/padded)%spatial;
+    const int64_t batch=i/(int64_t(padded)*spatial);
+    output[i]=channel<channels?input[(batch*channels+channel)*spatial+position]:__float2bfloat16(0.f);
+  }
+}

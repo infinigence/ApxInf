@@ -182,7 +182,7 @@ pub struct Qwen35DeviceWeights {
     pub lm_head: DeviceNvfp4Linear,
 }
 
-use super::loader::{load_qwen35_layer, load_qwen35_mtp, ManifestAccess, Qwen35SafetensorsLoader};
+use super::loader::{load_qwen35_layer, ManifestAccess, Qwen35SafetensorsLoader};
 use std::path::Path;
 
 pub fn load_qwen35_device_weights_from_path_with_options(
@@ -220,12 +220,6 @@ pub fn load_qwen35_device_weights_from_path_with_options(
             execution.moe_activation,
         )?);
     }
-    // Consume the auxiliary manifest without retaining draft weights on device.
-    drop(load_qwen35_mtp(
-        &mut loader,
-        &architecture,
-        architecture.hidden_size,
-    )?);
     loader.finish()?;
     Ok(Qwen35DeviceWeights {
         embedding,

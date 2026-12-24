@@ -159,6 +159,13 @@ impl LlmTrait for GeneralLlama {
             return Err(Error::Other("forward: empty token_ids".into()));
         }
 
+        if start_pos as usize != self.kv.seq_len() {
+            return Err(Error::Other(format!(
+                "llama start_pos {start_pos} does not match KV cursor {}",
+                self.kv.seq_len()
+            )));
+        }
+
         // Decode fast path: seq_len==1 with an allocation-free decode
         // workspace + CUDA Graph capture (CUDA only). Falls back to the
         // op-by-op `dyn Backend` path on CPU.

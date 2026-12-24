@@ -2,6 +2,7 @@ name: Benchmark API contracts
 on:
   pull_request:
     paths:
+      - 'benchmarks/**'
       - 'scripts/**'
       - 'python/apxinf/**'
       - 'crates/apxinf-py/**'
@@ -27,6 +28,7 @@ jobs:
           tests/test_walloss_benchmark_contract.py
           tests/test_bench_walloss.py
           tests/test_model_benchmarks.py
+          tests/test_encoder_cache_http.py
           python/apxinf/tests/test_walloss_policy.py
           python/apxinf/tests/test_policy_layering.py
           python/apxinf/tests/test_model_variant_contract.py

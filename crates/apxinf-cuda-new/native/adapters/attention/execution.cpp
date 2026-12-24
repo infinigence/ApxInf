@@ -11,13 +11,31 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <string>
 
 #if defined(APXINF_ATTENTION_FA2)
 namespace apxinf::cuda_new::cutlass_ops {
 int fa2_bf16_decode_splitkv(const void* q, const void* k, const void* v,
                            void* output, void* workspace, int key_tokens,
                            float softmax_scale, cudaStream_t stream);
+int fa2_bf16_causal_head_major(
+    const void* q, const void* k_cache, const void* v_cache, void* output,
+    void* softmax_lse, int batch, int query_tokens, int key_tokens,
+    int key_capacity, int query_heads, int kv_heads, int head_dim,
+    float softmax_scale, cudaStream_t stream);
+int fa2_bf16_decode_splitkv_dynamic(const void* q, const void* k, const void* v,
+                                    void* output, void* workspace,
+                                    const void* seqused_device,
+                                    int key_capacity, float softmax_scale,
+                                    cudaStream_t stream);
 }
+#endif
+
+#if defined(APXINF_SEGMENTED_ATTENTION_SM110)
+extern "C" int apxinf_attention_d128_causal_head_major_sm110(
+    const void* q, const void* k_cache, const void* v_cache, void* output,
+    int query_tokens, int key_tokens, int key_capacity, int query_heads,
+    int kv_heads, float scale, cudaStream_t stream);
 #endif
 
 namespace {
@@ -912,6 +930,11 @@ extern "C" apxinf_status_t apxinf_attention_test_validate_candidates(
   });
 }
 
+extern "C" int64_t apxinf_decode_attention_dynamic_workspace_bytes(void) {
+  // softmax_lse + five split accumulators for 16 heads x (lse + 128 values).
+  return static_cast<int64_t>((16 + 5 * 16 * (1 + 128)) * sizeof(float));
+}
+
 extern "C" int64_t apxinf_decode_attention_workspace_bytes(void) {
   // softmax_lse + five split accumulators for 24 heads x (lse + 256 values).
   return static_cast<int64_t>((24 + 5 * 24 * (1 + 256)) * sizeof(float));
@@ -945,6 +968,81 @@ extern "C" apxinf_status_t apxinf_decode_attention(
   });
 }
 
+extern "C" apxinf_status_t apxinf_prefill_head_major_attention(
+    apxinf_runtime_t runtime, const void* query, const void* key_cache,
+    const void* value_cache, void* output, void* softmax_lse,
+    int64_t lse_bytes, int64_t query_tokens, int64_t key_tokens,
+    int64_t key_capacity, int64_t query_heads, int64_t kv_heads,
+    int64_t head_dim, float scale, apxinf_cuda_stream_t stream) {
+  return apxinf::attention::abi_boundary([&] {
+    if (runtime == nullptr || query == nullptr || key_cache == nullptr ||
+        value_cache == nullptr || output == nullptr || softmax_lse == nullptr ||
+        query_tokens <= 0 || query_tokens > INT32_MAX ||
+        key_tokens < query_tokens || key_tokens > key_capacity ||
+        key_capacity > INT32_MAX || query_heads <= 0 ||
+        query_heads > INT32_MAX || kv_heads <= 0 ||
+        query_heads % kv_heads != 0 || head_dim <= 0 || head_dim > 256 ||
+        head_dim % 8 != 0 || !std::isfinite(scale) || scale <= 0.0F ||
+        stream == nullptr ||
+        reinterpret_cast<uintptr_t>(query) % 16 != 0 ||
+        reinterpret_cast<uintptr_t>(key_cache) % 16 != 0 ||
+        reinterpret_cast<uintptr_t>(value_cache) % 16 != 0 ||
+        reinterpret_cast<uintptr_t>(output) % 16 != 0 ||
+        reinterpret_cast<uintptr_t>(softmax_lse) % alignof(float) != 0) {
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                    "invalid head-major FA2 prefill arguments");
+    }
+    const int64_t required_lse =
+        query_heads * query_tokens * static_cast<int64_t>(sizeof(float));
+    if (lse_bytes < required_lse) {
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                    "head-major FA2 prefill LSE buffer too small");
+    }
+#if defined(APXINF_SEGMENTED_ATTENTION_SM110)
+    // Thor (SM110): full causal d128 prefill runs the CUTLASS SM100 FMHA,
+    // reading the same head-major cache through TMA strides. Other devices in
+    // a multi-arch build, partial prefills (query_tokens < key_tokens) and
+    // other head sizes keep the FA2 path below. APXINF_PREFILL_FMHA_SM110=0
+    // forces FA2 for A/B.
+    const char* fmha_env = std::getenv("APXINF_PREFILL_FMHA_SM110");
+    if (runtime->compute_major == 11 && runtime->compute_minor == 0 &&
+        head_dim == 128 && query_tokens == key_tokens &&
+        !(fmha_env != nullptr && fmha_env[0] == '0')) {
+      apxinf::attention::check_cuda(cudaSetDevice(runtime->device));
+      const int rc = apxinf_attention_d128_causal_head_major_sm110(
+          query, key_cache, value_cache, output,
+          static_cast<int>(query_tokens), static_cast<int>(key_tokens),
+          static_cast<int>(key_capacity), static_cast<int>(query_heads),
+          static_cast<int>(kv_heads), scale,
+          static_cast<cudaStream_t>(stream));
+      if (rc == 0) {
+        apxinf::attention::check_cuda(cudaGetLastError());
+        return;
+      }
+      if (rc != -1) {
+        throw Failure(APXINF_STATUS_PROVIDER_ERROR,
+                      "SM110 d128 head-major FMHA failed with status " +
+                          std::to_string(rc));
+      }
+      // rc == -1: CUTLASS rejected the geometry; FA2 below covers it.
+    }
+#endif
+#if defined(APXINF_ATTENTION_FA2)
+    apxinf::attention::check_cuda(cudaSetDevice(runtime->device));
+    apxinf::attention::check_cuda(static_cast<cudaError_t>(
+        apxinf::cuda_new::cutlass_ops::fa2_bf16_causal_head_major(
+            query, key_cache, value_cache, output, softmax_lse, 1,
+            static_cast<int>(query_tokens), static_cast<int>(key_tokens),
+            static_cast<int>(key_capacity), static_cast<int>(query_heads),
+            static_cast<int>(kv_heads), static_cast<int>(head_dim), scale,
+            static_cast<cudaStream_t>(stream))));
+#else
+    throw Failure(APXINF_STATUS_UNSUPPORTED,
+                  "head-major FA2 prefill is not compiled");
+#endif
+  });
+}
+
 extern "C" uint64_t apxinf_attention_scratch_bytes(apxinf_attention_execution_t handle) {
   return handle == nullptr ? 0 : handle->state->scratch.bytes();
 }
@@ -956,5 +1054,34 @@ extern "C" apxinf_status_t apxinf_attention_bind_scratch(
                                        "null scratch execution");
     }
     handle->state->scratch.bind(buffer, bytes);
+  });
+}
+
+extern "C" apxinf_status_t apxinf_decode_attention_dynamic(
+    apxinf_runtime_t runtime, const void* query, const void* key_cache,
+    const void* value_cache, void* output, void* workspace,
+    int64_t workspace_bytes, const void* seqused_device, int64_t key_capacity,
+    float scale, apxinf_cuda_stream_t stream) {
+  return apxinf::attention::abi_boundary([&] {
+    if (runtime == nullptr || query == nullptr || key_cache == nullptr ||
+        value_cache == nullptr || output == nullptr || workspace == nullptr ||
+        seqused_device == nullptr ||
+        workspace_bytes < apxinf_decode_attention_dynamic_workspace_bytes() ||
+        key_capacity <= 0 || key_capacity > INT32_MAX ||
+        !std::isfinite(scale) || scale <= 0.0F || stream == nullptr) {
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                    "invalid dynamic FA2 decode arguments");
+    }
+#if defined(APXINF_ATTENTION_FA2)
+    apxinf::attention::check_cuda(cudaSetDevice(runtime->device));
+    apxinf::attention::check_cuda(static_cast<cudaError_t>(
+        apxinf::cuda_new::cutlass_ops::fa2_bf16_decode_splitkv_dynamic(
+            query, key_cache, value_cache, output, workspace, seqused_device,
+            static_cast<int>(key_capacity), scale,
+            static_cast<cudaStream_t>(stream))));
+#else
+    throw Failure(APXINF_STATUS_UNSUPPORTED,
+                  "dynamic FA2 decode is not compiled");
+#endif
   });
 }

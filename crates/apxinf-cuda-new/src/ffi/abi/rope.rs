@@ -8,6 +8,7 @@ pub(crate) const SPEC_VERSION: u32 = 6;
 
 pub(crate) const SEMANTIC_SPLIT_QKV_MROPE_CACHE: u32 = 6;
 pub(crate) const SEMANTIC_APPLY: u32 = 7;
+pub(crate) const SEMANTIC_SPLIT_QKV_ROPE_HEAD_MAJOR_CACHE: u32 = 8;
 
 pub(crate) const LAYOUT_PACKED_QKV: u32 = 0;
 pub(crate) const LAYOUT_SEPARATE_QKV: u32 = 1;
@@ -34,6 +35,7 @@ pub(crate) const CONVENTION_HALF_SPLIT_AXIAL: u32 = 2;
 pub(crate) const CONVENTION_HALF_SPLIT_INTERLEAVED_AXES: u32 = 3;
 pub(crate) const CONVENTION_HALF_SPLIT_AXIAL_ROUNDED_INPUT: u32 = 4;
 pub(crate) const CONVENTION_HALF_SPLIT_AXIAL_STAGED_FP32: u32 = 5;
+pub(crate) const CONVENTION_HALF_SPLIT_AXIAL_FREQUENCIES: u32 = 6;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

@@ -1,10 +1,22 @@
 #pragma once
 
 #include "attention_types.h"
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* Prepared self-attention with explicit BF16 stages around FP32 softmax.
+ * Callers retain workspace and tile buffers until the stream has consumed them. */
+apxinf_status_t apxinf_materialized_bf16_attention_prepare(
+    apxinf_runtime_t runtime, void* stream, void* workspace, size_t bytes,
+    void** execution);
+void apxinf_materialized_bf16_attention_destroy(void* execution);
+apxinf_status_t apxinf_materialized_bf16_attention_enqueue(
+    void* execution, const void* q, const void* k, const void* v, void* output,
+    void* scores, void* probabilities, void* weighted, int tokens, int heads,
+    int dim, int value_stride, float scale);
 
 apxinf_status_t apxinf_attention_gate_launch(
     apxinf_runtime_t runtime, const apxinf_attention_gate_spec_t* spec,
@@ -46,6 +58,15 @@ apxinf_status_t apxinf_decode_attention(
     const void* value_cache, void* output, void* workspace,
     int64_t workspace_bytes, int64_t key_tokens, float scale,
     apxinf_cuda_stream_t stream);
+
+// Direct causal BF16 FA2 prefill over head-major `[1, kv_heads, key_capacity,
+// head_dim]` caches without gathering K/V into token-major scratch.
+apxinf_status_t apxinf_prefill_head_major_attention(
+    apxinf_runtime_t runtime, const void* query, const void* key_cache,
+    const void* value_cache, void* output, void* softmax_lse,
+    int64_t lse_bytes, int64_t query_tokens, int64_t key_tokens,
+    int64_t key_capacity, int64_t query_heads, int64_t kv_heads,
+    int64_t head_dim, float scale, apxinf_cuda_stream_t stream);
 
 #ifdef __cplusplus
 }

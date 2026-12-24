@@ -1212,7 +1212,7 @@ pub fn qwen35_suffix_fmha(
     }
     let query_tokens = query.shape().dims().get(1).copied().unwrap_or(0);
     let key_tokens = key.shape().dims().get(1).copied().unwrap_or(0);
-    if query_tokens <= super::qwen35_mtp::QWEN35_MTP_DRAFT_STEPS + 1
+    if query_tokens <= 4
         || key_tokens < query_tokens
         || key_tokens > 262_144
     {

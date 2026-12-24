@@ -587,7 +587,7 @@ impl Qwen35Decoder {
             && (self.thor_dynamic_fp8_decode
                 || self.thor_bf16_decode_graphs
                 || self.storage == DType::F16)
-            && tokens > ops::QWEN35_MTP_DRAFT_STEPS + 1
+            && tokens > super::MAX_BATCH_ROWS
             && ExecutionSession::can_start()
         {
             attention.prefill_execution_session_capacity()
