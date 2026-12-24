@@ -14,11 +14,14 @@ keys.
 
 ## Start with a separate model directory
 
-Every model implementation starts in its own directory:
+Every model implementation starts in its own directory inside its backend model crate:
 
 ```text
-crates/apxinf-model/src/<model>/
+crates/apxinf-models-<backend>/src/<model>/
 ```
+
+See [Adding a New Backend](adding-a-new-backend.md) when introducing a new
+hardware backend crate.
 
 A new implementation that directly composes one backend's native APIs uses
 `<backend>_<family>/`, for example `cuda_cosmos_policy/`. Preserve existing
@@ -33,8 +36,11 @@ schedule. Keep runtime validation/cache and preparation/resource ownership in
 maintenance need; subnetwork count alone does not require extra files or traits.
 
 Do not add the new architecture to `llama/`, `qwen3vl/`, or `pi05/`, even when
-most code looks similar. Register the new directory from `lib.rs` and
-`builtin.rs`; keep model detection in the existing registry/`AutoModel` path.
+most code looks similar. Export the new directory from
+`crates/apxinf-models-<backend>/src/lib.rs` and register it inside that crate's
+`register()` function (invoked by `crates/apxinf-model/src/builtin.rs` when the
+facade feature is enabled); keep model detection in the `apxinf-model-api`
+registry/`AutoModel` path.
 
 The first correct implementation should be self-contained. Copying substantial
 code from the closest model is preferable to inventing a shared abstraction
@@ -87,11 +93,11 @@ A small model commonly starts with:
 Add files such as `vision.rs`, `vision_weights.rs`, or `decode_graph.rs` only
 when the architecture requires them.
 
-The native [Qwen3](../crates/apxinf-model/src/metal_qwen3/README.md) and
-[MiniCPM5](../crates/apxinf-model/src/metal_minicpm5/README.md) MLX families use their
+The native [Qwen3](../crates/apxinf-models-mlx/src/metal_qwen3/README.md) and
+[MiniCPM5](../crates/apxinf-models-mlx/src/metal_minicpm5/README.md) MLX families use their
 own `config`, `weights` and `model` modules, plus family-specific math/state
 files. The CUDA MiniCPM5 port is a separate
-[`cuda_minicpm5/`](../crates/apxinf-model/src/cuda_minicpm5/README.md) directory
+[`cuda_minicpm5/`](../crates/apxinf-models-cuda/src/cuda_minicpm5/README.md) directory
 with the same ownership split (`config` / `weights` / `model`, plus `prefill`
 and `decode_graph`). Official 2B detection and `--model-name minicpm5`
 both select CUDA MiniCPM5; do not load a MiniCPM5 checkpoint as Llama.
@@ -133,7 +139,7 @@ or workspace inside `pi05/`.
 
 SmolVLA is the current compact BF16-default example of that split (with an
 optional FP16 GEMM variant for Xavier tensor cores):
-`crates/apxinf-model/src/smolvla/` owns the SigLIP/VLM/expert forward path and
+`crates/apxinf-models-cuda/src/smolvla/` owns the SigLIP/VLM/expert forward path and
 flow schedule; `python/apxinf/apxinf/policies/impls/smolvla.py` owns the native
 HF tokenizer, state/action normalization, two-camera resize-with-padding, and
 action unnormalization. Its maintained latency and LIBERO entry points are
@@ -305,9 +311,13 @@ is the executable reference; new-family support needs its own evidence.
 
 Complete these steps in the new family's own code and the existing registries:
 
-1. Export the family module from `crates/apxinf-model/src/lib.rs`. Implement a
-   `registry::ModelFactory` loader and wire its registration through
-   `builtin::register_builtin_models`, with the correct feature gate and names.
+1. Export the family module from `crates/apxinf-models-<backend>/src/lib.rs`.
+   Implement a `apxinf_model_api::registry::ModelFactory` (or
+   `DirectModelFactory`) loader and register it from that crate's `register()`
+   function (called by `crates/apxinf-model/src/builtin.rs` behind the matching
+   facade feature gate). Add a per-family `doc/models/<slug>.md` metadata file
+   and run `python3 scripts/generate_model_coverage.py` instead of editing a
+   central table.
    `AutoModel::load_model` resolves `LoadOptions.model_name` or checkpoint
    metadata; test both explicit selection and the supported detection path.
    For Metal, the current `mlx` feature registers `metal_qwen3`,
@@ -331,7 +341,7 @@ Complete these steps in the new family's own code and the existing registries:
    metadata. Keep family config parsing in the loader. Check the
    [current option limits](model-layer-architecture.md#current-coverage-and-port-decisions)
    before adopting `model_variant` or binding config overrides.
-4. Reuse the generic native `ModelRunner` binding. Add a
+4. Reuse the generic native `ActionRunner` binding (legacy alias `ModelRunner`). Add a
    `python/apxinf/apxinf/policies/impls/<family>.py` policy implementing the
    policy contract, register it with `register_policy`, and import it from
    `policies/__init__.py`. `AutoPolicy` must discover it by supported metadata
@@ -344,8 +354,8 @@ Complete these steps in the new family's own code and the existing registries:
    executable alone is not public integration.
 
 ```text
-AutoPolicy → <Family>Policy → apxinf.ModelRunner (= apxinf_py.ModelRunner)
-  → Rust AutoModel → registry loader → LoadedModel::Vla(<Family>ModelRunner)
+AutoPolicy → <Family>Policy → apxinf.ActionRunner (= apxinf_py.ActionRunner; legacy alias ModelRunner)
+  → Rust AutoModel (apxinf-model-api) → registry loader (apxinf-models-<backend>) → LoadedModel::Vla(<Family>ModelRunner)
   → <Family>Model / Blocks → safe backend operations
 ```
 

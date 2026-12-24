@@ -1,10 +1,12 @@
 # apxinf-model Layer Architecture
 
-This document defines ownership and dependency rules for
-`crates/apxinf-model/`. Read it when adding a model, adding a precision path, or
-changing model execution topology. For model-instance, session and request lifetimes,
-stage contracts and their source ownership, see
-[Model Lifecycle and Contracts](model-lifecycle.md).
+This document defines ownership and dependency rules for the model layer:
+zero-GPU contracts in `crates/apxinf-model-api/`, backend-isolated model crates
+`crates/apxinf-models-{cpu,cuda,hip,dcu,maca,mlx}/`, and the thin
+backward-compatible facade `crates/apxinf-model/`. Read it when adding a model,
+adding a precision path, or changing model execution topology. For
+model-instance, session and request lifetimes, stage contracts and their source
+ownership, see [Model Lifecycle and Contracts](model-lifecycle.md).
 
 ## Responsibility
 
@@ -27,12 +29,18 @@ Policy / application adapter
   prompt/token construction, policy normalization and action postprocessing
                          |
                          v
-apxinf-model
+apxinf-model (thin compatibility facade: auto/builtin re-exports)
+                         |
+                         v
+apxinf-models-{cpu,cuda,hip,dcu,maca,mlx}
   declared tensor/RGB input, checkpoint-fixed tensor canonicalization,
   architecture, weights, schedules and execution orchestration
                          |
                          v
-apxinf-cpu / apxinf-cuda-new / apxinf-hip / apxinf-dcu / apxinf-mlx
+apxinf-model-api (zero-GPU contracts, traits, registry, PrepareStateMachine)
+                         |
+                         v
+apxinf-cpu / apxinf-cuda-new / apxinf-hip / apxinf-dcu / apxinf-maca / apxinf-mlx
   model-neutral operators, kernel APIs
                          |
                          v
@@ -119,17 +127,20 @@ not a port requirement.
 | Owner / name | Inputs and output; responsibility | PI0.5 or shared source |
 | --- | --- | --- |
 | Python policy (`<Family>Policy`) | Public observation → canonical native inputs → decoded actions; prompt, tokenizer, state/action normalization and output context | [Pi05Policy](../python/apxinf/apxinf/policies/impls/pi05.py) |
-| Native binding (`ModelRunner`) | NumPy/Rust conversion, public shape validation, default sampling keys, host result conversion; delegates family computation to `VlaRuntime` | [PyO3 ModelRunner](../crates/apxinf-py/src/lib.rs) |
-| Loading factory (`AutoModel`) and result (`LoadedModel`) | Resolve a registry entry, invoke its loader, return `Text`, `Vla`, `Decision`, `Image`, `Video`, `Tts` or `Asr`; these do not add another inference loop | [auto.rs](../crates/apxinf-model/src/auto.rs), [registry.rs](../crates/apxinf-model/src/registry.rs) |
-| `config.rs`, `load.rs` | Validate family config; select a supported implementation, materialize weights and fixed embeddings, construct the runner through its constructor | [load.rs](../crates/apxinf-model/src/pi05/load.rs) |
-| `model_runner/` (`<Family>ModelRunner`) | Implements `VlaRuntime`; validates requests, owns preparation policy, input/RNG binding, bounded cache and invalidation | [runner.rs](../crates/apxinf-model/src/pi05/model_runner/runner.rs) |
-| `model_runner/prepare.rs` and prepared inference | Query requirements, allocate stable inputs/output/workspace, warm up, capture and retain resources; compatible `run` executes without capture/autotune | [prepare.rs](../crates/apxinf-model/src/pi05/model_runner/prepare.rs) |
-| `model/` (`<Family>Model<B>`) | Canonical tensors → model-domain result; shared forward order, modality connections and fixed flow schedule | [model/mod.rs](../crates/apxinf-model/src/pi05/model/mod.rs) |
-| `model/model.rs` (`ModelVariant`) | Private dispatch among constructed precision-specific models and fixed time embeddings; does not own graph/cache policy | [model.rs](../crates/apxinf-model/src/pi05/model/model.rs) |
-| `model/blocks/` (`Blocks`, `PrepareBlocks`) | Backbone/layer composition, physical intermediate representations and precision-specific fusion; reports workspace needs without allocating the graph workspace | [blocks/mod.rs](../crates/apxinf-model/src/pi05/model/blocks/mod.rs) |
-| `weights/` | Checkpoint mapping, model-local packing, device weight trees and fixed calibration scales; fixed weight operations stay with their physical representation | [weights/mod.rs](../crates/apxinf-model/src/pi05/weights/mod.rs) |
-| `backend.rs` | Concentrates imports/type aliases for safe CUDA resources and operations; it is not an execution engine or provider abstraction | [backend.rs](../crates/apxinf-model/src/pi05/backend.rs) |
-| `math.rs` (when needed) | CUDA-independent helpers/reference semantics; PI0.5 loading uses its time embedding, while prompt/Euler helpers are CPU references | [math.rs](../crates/apxinf-model/src/pi05/math.rs) |
+| Native binding (`ActionRunner`, legacy alias `ModelRunner`) | NumPy/Rust conversion, public shape validation, default sampling keys, host result conversion; delegates family computation to `ActionRuntime` (`VlaRuntime` alias); PyO3 bindings are split by modality in `crates/apxinf-py/src/{action,speech,asr,decision,tokenizer}.rs` | [PyO3 ActionRunner](../crates/apxinf-py/src/action.rs) |
+| Loading factory (`AutoModel`) and result (`LoadedModel`) | Resolve a registry entry, invoke its loader, return `Text`, `Vla`, `Decision`, `Image`, `Video`, `Tts` or `Asr`; these do not add another inference loop | [auto.rs](../crates/apxinf-model-api/src/auto.rs), [registry.rs](../crates/apxinf-model-api/src/registry.rs) |
+| `config.rs`, `load.rs` | Validate family config; select a supported implementation, materialize weights and fixed embeddings, construct the runner through its constructor | [load.rs](../crates/apxinf-models-cuda/src/pi05/load.rs) |
+| `model_runner/` (`<Family>ModelRunner`) | Implements `ActionRuntime` (alias `VlaRuntime`); validates requests, owns preparation policy, input/RNG binding, bounded cache and invalidation | [runner.rs](../crates/apxinf-models-cuda/src/pi05/model_runner/runner.rs) |
+| `model_runner/prepare.rs` and prepared inference | Query requirements, allocate stable inputs/output/workspace, warm up, capture and retain resources; compatible `run` executes without capture/autotune | [prepare.rs](../crates/apxinf-models-cuda/src/pi05/model_runner/prepare.rs) |
+| `model/` (`<Family>Model<B>`) | Canonical tensors → model-domain result; shared forward order, modality connections and fixed flow schedule | [model/mod.rs](../crates/apxinf-models-cuda/src/pi05/model/mod.rs) |
+| `model/model.rs` (`ModelVariant`) | Private dispatch among constructed precision-specific models and fixed time embeddings; does not own graph/cache policy | [model.rs](../crates/apxinf-models-cuda/src/pi05/model/model.rs) |
+| `model/blocks/` (`Blocks`, `PrepareBlocks`) | Backbone/layer composition, physical intermediate representations and precision-specific fusion; reports workspace needs without allocating the graph workspace | [blocks/mod.rs](../crates/apxinf-models-cuda/src/pi05/model/blocks/mod.rs) |
+| `weights/` | Checkpoint mapping, model-local packing, device weight trees and fixed calibration scales; fixed weight operations stay with their physical representation | [weights/mod.rs](../crates/apxinf-models-cuda/src/pi05/weights/mod.rs) |
+| `backend.rs` | Concentrates imports/type aliases for safe CUDA resources and operations; it is not an execution engine or provider abstraction | [backend.rs](../crates/apxinf-models-cuda/src/pi05/backend.rs) |
+| `math.rs` (when needed) | CUDA-independent helpers/reference semantics; PI0.5 loading uses its time embedding, while prompt/Euler helpers are CPU references | [math.rs](../crates/apxinf-models-cuda/src/pi05/math.rs) |
+| `apxinf-model-api` | Zero-GPU contracts (`ActionRuntime`, `LlmTrait`, `ImageRuntime`, `VideoRuntime`, `TtsTrait`, `AsrTrait`, `Decision*`), `AutoModel`/`registry`, `PrepareStateMachine`, and pure CPU helpers | [Model API crate](../crates/apxinf-model-api/src/lib.rs) |
+| `apxinf-models-*` | Backend-isolated model implementations (`cpu`, `cuda`, `hip`, `dcu`, `maca`, `mlx`); no cross-backend dependencies or dependency on `apxinf-model` | [Adding a New Backend](adding-a-new-backend.md) |
+| `apxinf-model` | Thin backward-compatible facade re-exporting `apxinf-model-api` and enabled `apxinf-models-*` crates | [Model facade](../crates/apxinf-model/src/lib.rs) |
 | `apxinf-core` | Tensor/storage data and backend, KV cache and sampling contracts; no concrete CPU operators or BLAS linking | [Core crate](../crates/apxinf-core/src/lib.rs) |
 | `apxinf-cpu` | Synchronous CPU operators, concrete KV storage and sampling; owns optional OpenBLAS calls and linking | [CPU crate](../crates/apxinf-cpu/README.md) |
 | `apxinf-cuda-new` | Model-neutral operations, dispatch, allocation and CUDA Graph mechanisms; kernel implementations and vendor calls remain behind safe APIs | [CUDA crate](../crates/apxinf-cuda-new/src/lib.rs) |
@@ -143,13 +154,13 @@ does not need a precision-dispatch enum. `StepModulation` is computed per-step
 scale/shift/gate data, distinct from learned modulation weights. Keep model
 semantics such as `prefix` and `denoise`; flow steps are not token decode steps.
 
-`ImageRuntime` ([image.rs](../crates/apxinf-model/src/image.rs)) is the shared
+`ImageRuntime` ([image.rs](../crates/apxinf-model-api/src/image.rs)) is the shared
 text-to-image contract. A request carries the prompt, size, seed and step count;
 the result is caller-owned row-major RGB8. Each family documents the sizes and
 step counts it supports, rejects others before device work, and keeps guidance,
 scheduler and file encoding out of the request.
 
-`VideoRuntime` ([video.rs](../crates/apxinf-model/src/video.rs)) is the
+`VideoRuntime` ([video.rs](../crates/apxinf-model-api/src/video.rs)) is the
 text-to-video-and-audio counterpart. A request carries the prompt, canvas size,
 frame count, seed and step count; the result is caller-owned row-major RGB8 frames
 plus interleaved `f32` audio with its sample rate and channel count. A family
@@ -157,7 +168,7 @@ documents the sizes and frame counts it accepts, rejects values outside that ran
 before device work, and keeps encoding and muxing out of the request. Whether an
 accepted size fits in device memory is a separate limit that the family documents.
 
-`TtsTrait` ([tts_trait.rs](../crates/apxinf-model/src/tts_trait.rs)) is the shared
+`TtsTrait` ([tts_trait.rs](../crates/apxinf-model-api/src/tts_trait.rs)) is the shared
 text-to-speech contract. A request carries the text and seed, optional sampling
 knobs (voice, language, an optional style instruction, sampling and a length
 limit; unset knobs fall back to the family's own defaults) and one typed
@@ -167,7 +178,7 @@ token. The family owns its random stream: the seed resets it per request. Each
 family documents its extension, voices and languages and rejects others before
 device work. Streaming output is not part of this contract.
 
-`AsrTrait` ([asr_trait.rs](../crates/apxinf-model/src/asr_trait.rs)) is the shared
+`AsrTrait` ([asr_trait.rs](../crates/apxinf-model-api/src/asr_trait.rs)) is the shared
 automatic speech recognition contract. A request carries the canonical 16 kHz mono
 `f32` waveform, explicit language, optional task and token bound; the result
 returns generated token ids and stop metadata (`AsrStopReason`), leaving tokenizer
@@ -345,7 +356,7 @@ A model written directly against one backend's native API (cuda-new, MLX, HIP),
 rather than through `dyn Backend`, is a **port**. Ports follow one rule, whether
 or not another backend already implements the same family:
 
-1. **A port is a top-level module `<backend>_<family>/`** in `apxinf-model/src/`,
+1. **A port is a top-level module `<backend>_<family>/`** in its backend model crate `crates/apxinf-models-<backend>/src/`,
    named by the target `Device` (`cuda_`, `hip_`, `dcu_`, `maca_`, `metal_`, `cpu_`). For
    example `metal_qwen3/` is the Metal port of Qwen3; a CUDA port of the same
    family would be `cuda_qwen3/`, beside it rather than inside it.
@@ -380,35 +391,17 @@ renamed as part of unrelated work.
 
 ### Current coverage and port decisions
 
-| Family / contract | Current organization and limits |
-| --- | --- |
-| PI0.5 / `VlaRuntime` | CUDA: `model/`, `model_runner/`, `weights/`; explicit preparation policy/status, stale-plan checks and retained-resource tests; `model_variant` selects `auto`, `bf16`, `fp8_static`, `int8_dynamic` |
-| PI0.5 CPU / `VlaRuntime` | Independent `cpu_pi05/{config,weights,model,runner,load}.rs`; concrete `CpuPi05Model` and `CpuPi05Runner`, FP32 eager reference. See [CPU contract](pi05-cpu-reference.md). |
-| PI0.5 / `VlaRuntime`, HIP | Independent `hip_pi05/` (`config.rs`, `math.rs`, `load.rs`, `model/`, `model_runner/`, `weights/`); BF16 only, `model_variant` `auto`/`bf16`; explicit preparation policy with warmup-then-capture and graph replay verified bit-identical to eager. See [HIP port](hip-pi05.md). |
-| Cosmos Policy / `VlaRuntime` | `cuda_cosmos_policy/`; single `model/blocks/bf16.rs` behind `Bf16Blocks`, `weights/{host,bf16}`, and `model_runner/{runner,prepare}`; BF16 LIBERO direct profile, full joint action/future-state/image/value denoising, FP64 solver state and family-owned fixed-profile preparation. [Scope and validation status](cosmos-policy.md) |
-| Cosmos3-Edge / `VlaRuntime` | Self-contained `cuda_cosmos3_edge/{model/blocks,model_runner,weights}`; fixed BF16 DROID domain-8 profile, one canonical 544×736 RGB view and cached 126-token prompt, four-step joint UniPC denoising, whole-model Graph. [Scope and measurements](cosmos3-edge.md). |
-| MolmoAct2 / `VlaRuntime` | `cuda_molmoact2/`; `MolmoAct2Model::flow` in `model/mod.rs` owns the fixed forward Euler schedule (step count, size and order); `model/blocks/bf16.rs` owns the context adapter, expert velocity, masking and separately rounded BF16 scale/add with their buffers. Host-only `math.rs`, `weights/{host,bf16}`, `model_runner/{runner,prepare}`; BF16 LIBERO continuous-action profile (two 378×378 views, state in prompt tokens, `[10,32]` normalized actions), one whole-model CUDA Graph by default (`PreferGraph`; `RequireGraph` fails instead of falling back) or prepared eager (`ExecutionPolicy::Eager`: the same traversal enqueued from the host on reused executions, no capture), accepted only after the config confirms the action-expert profile; central `model_variant` admission accepts `bf16` and the family loader owns its meaning. [Scope and validation status](molmoact2.md) |
-| MiniMax-H3-Image / `ImageRuntime` | `cuda_minimax_h3_image/`; `model/blocks/{int8,text,vae,refiner}`, `weights/{host,bf16,text,vae}`, and `model_runner/{runner,prepare}`; INT8 ConvRot DiT with graph-captured six-step PDD denoise, Qwen3-VL text encoder streamed by DMA from the page-locked checkpoint, and tiled ViT VAE decode. [Scope and validation status](minimax-h3-image.md) |
-| MiniMax-H3 / `VideoRuntime` | `cuda_minimax_h3/`; `model/blocks/{int8,text,vae,audio_vae,refiner}`, `weights/{host,bf16,text,vae,audio_vae}`, and `model_runner/{runner,prepare,video,audio}`; INT8 ConvRot DiT over a packed text/audio/video sequence with a graph-captured denoise, the Qwen3-VL text encoder streamed by DMA from the page-locked checkpoint, a ViT video VAE decoder streamed block by block and a BigVGAN audio decoder on the cuda-new FP32 `conv1d` vocoder operators; text-to-video-and-audio only. [Scope and validation status](minimax-h3.md) |
-| SmolVLA / `VlaRuntime` | `smolvla/`; native BF16 default with optional FP16 tensor-core GEMMs over a BF16 residual stream, two resized RGB views, native HF tokenizer in the Python policy, eager preparation and a 10-step flow schedule |
-| Qwen38 / `LlmTrait`, CUDA | `qwen38/`; native NVFP4/FP8 language model and BF16 vision tower, ordered independent attention spans for up to 16 still images; shared checkpoint input policy in `vision_preprocess.rs`, CUDA canonicalization in `vision_preprocess/cuda.rs`. `auto` uses CUDA for eligible RGB normalization; `cpu_preprocess` retains the CPU comparison path. See [scope and validation](qwen38-nvfp4.md). |
-| Qwen3.5/3.6-35B-A3B visual component, CUDA | `cuda_qwen35moe/`; standalone BF16 vision weights/math, fixed-profile CUDA Graph and2048-wide image features. Uses the shared boundedLRU policy; no35B language/serving registration. Native Final parity passes; external CPU reference alignment remains failed. See [component scope](qwen35-vision-encoder.md). |
-| Qwen-Drive / `VlaRuntime` | Planning-only `model/`, `model_runner/`, `weights/`; one BF16 Blocks file; direct planning prepares the whole model and replays a captured graph, while variable-length reasoning stays eager with local GDN graphs. See [benchmark and runtime notes](qwen-drive-benchmark.md). |
-| WallOSS / `VlaRuntime` | `model/` (`WallossModel` + `ModelVariant` over BF16 and dynamic FP8, `blocks/`), `model_runner/` (`WallossModelRunner`, `prepare.rs`: explicit preparation policy/status, capture during preparation, one implicit plan replaced on shape change), `weights/`; per-request grids via `VlaMetadata::image_grid_thw` kept in the family's plan key; model-reported workspace backed by the config-only `workspace.rs` budget; rejected host requests preserve the cached plan; `check_walloss_module_boundaries.py`. See [WallOSS](walloss.md). |
-| PI0.5 on DCU / `VlaRuntime` | `dcu_pi05/` owns the checkpoint, BF16 weights, model blocks and prepared runner. `apxinf-dcu` owns DTK buffers, graph capture and attention selection on Hygon BW. See [PI0.5 on DCU](dcu-pi05.md). |
-| PI0.5 on MXMACA / `VlaRuntime` | In [`maca_pi05/`](../crates/apxinf-model/src/maca_pi05/), `model.rs` sequences vision, prefix KV and flow steps. `model/blocks/bf16.rs` implements the layers. `runner/prepare.rs` sizes and allocates fixed buffers and `runner.rs` owns capture and replay. [`apxinf-maca`](../crates/apxinf-maca/) owns streams, buffers, mcBLAS, mcFlashAttn and MACA kernels. See [build and checks](maca-pi05.md). |
-| GR00T / `VlaRuntime` | Existing `vla_runtime.rs`, `executor.rs`, precision runtime/executor files and private `backbone/`; not migrated to PI0.5's explicit preparation contract |
-| GR00T on HIP / `VlaRuntime` | `hip_gr00t/` in the PI0.5 layout (`model/`, `model_runner/`, `weights/`); `ModelVariant` dispatch over a `Blocks` seam, audited workspace requirements, `EmbodimentSource` outliving upload, execution-policy-driven capture with graph replay; `check_hip_gr00t_module_boundaries.py` applies the PI0.5 rule set. See [HIP port](hip-gr00t.md) |
-| Llama, Qwen3-VL / `LlmTrait` | Existing `general.rs` and family-specific state/decode graph paths; shared autoregressive generation remains in `LlmTrait`, not the VLA runner |
-| Qwen3-ASR / `AsrTrait`, CUDA | Self-contained `cuda_qwen3_asr/{config,weights,model,model_runner}`; Qwen3-ASR-1.7B BF16 with GPU log-mel frontend (`frontend.rs` reusing `apxinf-cuda-new` `whisper_frontend` helpers), 3× Conv2D + 24-layer windowed audio tower (`encoder.rs`), and 28-layer Qwen3 decoder (`decoder.rs`, `decode_step.rs`) with `KV_CAPACITY = 1024`. Eager `transcribe` caches only the most recent stage `ExecutionSession` per `(padded_samples, valid_frames)` and runs the captured `DecodeGraph` per step; explicit `AsrTrait::prepare` (`Qwen3AsrPrepared`) captures both the full `frontend -> encoder -> prefill` stage (`PreparedPhase`) and single-step decode (`DecodeGraph`) as CUDA Graphs. Decode hands off the next token ID on device (`ws.index -> ws.token` D2D inside the captured step; first token D2D from prefill's argmax); the host only reads the 4-byte argmax via stream-ordered `copy_to_host_on` for EOS stopping and writes the 4-byte position loop counter plus 8-byte mapped attention metadata per step (see accepted scoped host EOS boundary in [Qwen3-ASR](qwen3-asr.md)). Chinese (`task="transcribe"`) v1. See [Qwen3-ASR](qwen3-asr.md). |
-| Qwen3-TTS Base / `TtsTrait`, CUDA | `cuda_qwen3_tts/`; `load.rs` owns the shared request adapter and prepared plan, `base.rs` composes the reference encoders, Talker, predictor and codec. BF16 greedy with eager synthesis and CUDA 13+ prepared profiles (single CUDA Graph for reference encoding and the autoregressive loop, followed by eager exact-tail `code2wav`). See [Qwen3-TTS Base](qwen3-tts.md). |
-| Qwen3 / `LlmTrait`, MLX | Independent `metal_qwen3/{config,weights,model}.rs`; exact 0.6B geometry/total context 40960, request-sized KV/RoPE and 256-token decode attention buckets; `bf16-public`, `bf16-compiled` (local functions and decoder blocks), `mixed-w8` (scoped projections, packed tied table, local functions and Q/K Metal fusion). |
-| MiniCPM5 / `LlmTrait`, MLX | Independent `metal_minicpm5/` with `model.rs`, `math.rs`, `weights.rs` and `dspark.rs`; official 2B/ordinary total context 65792, admitting 65536 prompt tokens plus 256 output tokens; request-sized KV/RoPE and 512-token long prefill; DSpark total context 4096; `bf16-public`, `bf16-compiled` (whole decode step and packed residual/norm), explicit `dspark` (compiled draft chain plus target verification). |
-| MiniCPM5 / `LlmTrait`, CUDA | Independent `cuda_minicpm5/` with `config.rs`, `weights.rs`, `model.rs`, `prefill.rs` and `decode_graph.rs`; official 2B BF16, nested RoPE θ=5e6, Q width `n_heads*head_dim`, last-row generation `prefill`. Decode is a fixed-profile CUDA Graph (`flash_split` GQA attention, M=8 GEMM pad). Prefill is eager: fused RoPE+head-major KV append, FA2 on `sm_87` and CUTLASS FMHA d128 on `sm_110` (`Tq=Tk`), fused SwiGLU on tile-aligned M with packed `silu_mul` fallback. Total context 65792. Official 2B `model_type=llama` is detected as `minicpm5`; aliases `cuda_minicpm5` / `minicpm5-cuda` remain. See its [README](../crates/apxinf-model/src/cuda_minicpm5/README.md). |
-| Qwen3 / `LlmTrait`, MLX | Independent `metal_qwen3/{config,weights,model}.rs`; exact 0.6B geometry/context 2048; `bf16-public`, `bf16-compiled` (local functions and decoder blocks), `mixed-w8` (scoped projections, packed tied table, local functions and Q/K Metal fusion). |
-| MiniCPM5 / `LlmTrait`, MLX | Independent `metal_minicpm5/` with `model.rs`, `math.rs`, `weights.rs` and `dspark.rs`; official 2B/context 4096; `bf16-public`, `bf16-compiled` (whole decode step and packed residual/norm), explicit `dspark` (compiled draft chain plus target verification). |
-| Clef Flash / `SchemaDecisionRuntime`, MLX | Independent `metal_clef/{config,encode,weights,model}.rs`; affine Q4 Qwen3.5 hybrid backbone and BF16 joint schema head, up to 16384 tokens. `auto` (default) selects the composition qualified on the device: on `applegpu_g13s`, optimized GPU kernels (gate GEMM with SwiGLU epilogue, wm1/wn2 split projections, causal convolution and eight-lane recurrence), which passed quality and paired latency gates there; elsewhere the reference. With `coreml`, explicit `gpu-ane-columns` selects 6656 GPU columns and 5632 ANE INT8 columns per MLP in 512-token tiles; this is not device-qualified by the GPU path's evidence. `reference` is the stock MLX-VLM composition. The decision CLI owns its 1 GiB process cache limit; loading the library model leaves the caller's limit unchanged. All compositions prepare the local shapeless decay/beta callable at load for lengths 1, 2 and 16384; this is not whole-backbone/head or Core ML preparation. |
-| d3 / `CodeDecisionRuntime`, MLX | Independent `metal_d3/{config,weights,model,profiles,vision,preprocess}.rs`; d3-lite geometry only (18 GatedDeltaNet + 6 non-causal full attention, FP32 255-code readout), no decode or KV cache, plus the `visual.*` tower and multimodal wiring for one still image; `bf16` (also `auto`). Whole-request `Compiled` profiles per prompt length (and image-token count), bounded and evicted under `d3_text_profile_limit`/`d3_text_profile_token_budget`. Registered as `metal_d3`; `capabilities() == VISION`. Video and multi-image requests are not wired. See its [README](../crates/apxinf-model/src/metal_d3/README.md). |
+Per-family coverage entries now live in individual metadata files under
+[`doc/models/`](models/README.md) so parallel model PRs never contend on one
+shared table. Add or update only your own `doc/models/<slug>.md` file and
+regenerate the index with:
+
+```bash
+python3 scripts/generate_model_coverage.py
+```
+
+See the generated index at [Model Coverage and Port Decisions](models/README.md).
+CI enforces consistency with `python3 scripts/generate_model_coverage.py --check`.
 
 New VLA code should use `Model` for forward computation and `ModelRunner` for
 execution ownership. Existing family symbols remain their actual names until
