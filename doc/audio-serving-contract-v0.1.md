@@ -243,7 +243,7 @@ PCM samples never enter JSONL.
 
 ## A0 verification gate
 
-Rust and Python consume `tests/fixtures/audio-serving/cases.json`.
+Rust and Python consume `verification/fixtures/audio-serving/cases.json`.
 The original corpus contains raw JSON, WAV bytes, and attempt event sequences.
 Both implementations must pass the same corpus before runtime implementation.
 Runtime tests must additionally exercise the actual CLI, TCP API, and worker pipes.

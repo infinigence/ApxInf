@@ -18,7 +18,7 @@ if not MODEL:
     )
 
 # Load reference pixel_values + grid_thw from the Phase 0 dump.
-ref = np.load("tests/qwen3vl_reference/qwen3vl_image.npz")
+ref = np.load("verification/golden/qwen3vl_reference/qwen3vl_image.npz")
 pixel_values = torch.from_numpy(ref["image_pixel_values"]).to(torch.bfloat16).cuda()
 grid_thw = torch.from_numpy(ref["image_grid_thw"]).cuda()
 print("pixel_values:", pixel_values.shape, pixel_values.dtype)

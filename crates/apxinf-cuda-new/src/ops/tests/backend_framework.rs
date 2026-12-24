@@ -179,7 +179,7 @@ pub(super) fn tensor(device: usize, shape: Vec<usize>, values: &[f32]) -> Tensor
         )
     };
     let buffer = CudaBuffer::alloc(bytes.len(), device).unwrap();
-    buffer.copy_from_host(bytes).unwrap();
+    crate::transfers::copy_host_to_device(device, bytes, buffer.ptr() as usize).unwrap();
     buffer.as_tensor(Shape::new(shape), DType::BF16).unwrap()
 }
 
@@ -192,7 +192,7 @@ pub(super) fn f16_tensor(device: usize, shape: Vec<usize>, values: &[f32]) -> Te
         )
     };
     let buffer = CudaBuffer::alloc(bytes.len(), device).unwrap();
-    buffer.copy_from_host(bytes).unwrap();
+    crate::transfers::copy_host_to_device(device, bytes, buffer.ptr() as usize).unwrap();
     buffer.as_tensor(Shape::new(shape), DType::F16).unwrap()
 }
 
@@ -215,7 +215,7 @@ pub(super) fn f32_tensor(device: usize, shape: Vec<usize>, values: &[f32]) -> Te
 pub(super) fn zeros_tensor(device: usize, shape: Vec<usize>, dtype: DType) -> Tensor {
     let bytes = vec![0; shape.iter().product::<usize>() * dtype.size_in_bytes()];
     let buffer = CudaBuffer::alloc(bytes.len(), device).unwrap();
-    buffer.copy_from_host(&bytes).unwrap();
+    crate::transfers::copy_host_to_device(device, &bytes, buffer.ptr() as usize).unwrap();
     buffer.as_tensor(Shape::new(shape), dtype).unwrap()
 }
 
@@ -225,7 +225,7 @@ pub(super) fn bytes_tensor(device: usize, shape: Vec<usize>, dtype: DType, bytes
         shape.iter().product::<usize>() * dtype.size_in_bytes()
     );
     let buffer = CudaBuffer::alloc(bytes.len(), device).unwrap();
-    buffer.copy_from_host(bytes).unwrap();
+    crate::transfers::copy_host_to_device(device, bytes, buffer.ptr() as usize).unwrap();
     buffer.as_tensor(Shape::new(shape), dtype).unwrap()
 }
 
@@ -235,7 +235,7 @@ pub(super) fn scales(device: usize, values: &[f32]) -> Tensor {
         .flat_map(|value| value.to_ne_bytes())
         .collect();
     let buffer = CudaBuffer::alloc(bytes.len(), device).unwrap();
-    buffer.copy_from_host(&bytes).unwrap();
+    crate::transfers::copy_host_to_device(device, &bytes, buffer.ptr() as usize).unwrap();
     buffer
         .as_tensor(Shape::new(vec![values.len()]), DType::F32)
         .unwrap()
@@ -672,7 +672,7 @@ fn gpu_e2e_graph_replay_overwrites_sentinel_and_matches_numeric_result() {
     let sentinel: Vec<u8> = (0..m * n)
         .flat_map(|_| bf16::from_f32(-123.0).to_bits().to_ne_bytes())
         .collect();
-    observed.copy_from_host(&sentinel).unwrap();
+    observed.copy_from_host_on(&sentinel, ctx.stream()).unwrap();
     assert!(values(&out).iter().all(|&value| value == -123.0));
 
     graph.replay().unwrap();
@@ -1501,7 +1501,7 @@ fn tuning_isolated_from_user_buffers_and_replay_results() {
         initial.extend_from_slice(&sentinel_word);
     }
     initial.extend_from_slice(&guard_word);
-    backing.copy_from_host(&initial).unwrap();
+    backing.copy_from_host_on(&initial, ctx.stream()).unwrap();
 
     let mut out = backing
         .view(2, output_bytes)
@@ -2061,7 +2061,7 @@ fn bf16_plain_gemm_recipe_resource_and_lifetime(configuration: i32) {
         .collect();
     CudaBuffer::from_tensor(&a)
         .unwrap()
-        .copy_from_host(&changed)
+        .copy_from_host_on(&changed, ctx.stream())
         .unwrap();
     drop(execution);
     drop(a);
@@ -3689,7 +3689,7 @@ fn shared_scratch_oom_keeps_private_scratch_and_enqueues() {
     let zeros = vec![0; CudaBuffer::from_tensor(&output).unwrap().len()];
     CudaBuffer::from_tensor(&output)
         .unwrap()
-        .copy_from_host(&zeros)
+        .copy_from_host_on(&zeros, ctx.stream())
         .unwrap();
     graph.replay().unwrap();
     ctx.synchronize().unwrap();

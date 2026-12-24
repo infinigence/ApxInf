@@ -43,14 +43,16 @@ fn cpu_bytes(tensor: &Tensor) -> &[u8] {
 
 fn upload_bytes(ctx: &CudaContext, bytes: &[u8], dims: Vec<usize>, dtype: DType) -> Tensor {
     let buffer = CudaBuffer::alloc(bytes.len(), ctx.device_id()).unwrap();
-    buffer.copy_from_host(bytes).unwrap();
+    buffer.copy_from_host_on(bytes, ctx.stream()).unwrap();
     buffer.as_tensor(Shape::new(dims), dtype).unwrap()
 }
 
 fn device_zeros(ctx: &CudaContext, dims: Vec<usize>, dtype: DType) -> Tensor {
     let bytes = dims.iter().product::<usize>() * dtype.size_in_bytes();
     let buffer = CudaBuffer::alloc(bytes, ctx.device_id()).unwrap();
-    buffer.copy_from_host(&vec![0u8; bytes]).unwrap();
+    buffer
+        .copy_from_host_on(&vec![0u8; bytes], ctx.stream())
+        .unwrap();
     buffer.as_tensor(Shape::new(dims), dtype).unwrap()
 }
 

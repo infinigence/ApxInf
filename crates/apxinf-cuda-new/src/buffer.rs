@@ -185,27 +185,15 @@ impl CudaBuffer {
         device: usize,
         stream: &crate::CudaStream,
     ) -> Result<Self, String> {
+        if stream.device() != device {
+            return Err(format!(
+                "CUDA buffer is on device {device}, but zero stream targets device {}",
+                stream.device()
+            ));
+        }
         let buf = Self::alloc(num_bytes, device)?;
-        unsafe {
-            ffi::check_cuda(ffi::cudaMemsetAsync(buf.ptr, 0, num_bytes, stream.handle()))?;
-        }
+        buf.zero_async(stream)?;
         Ok(buf)
-    }
-
-    /// Copy data from host to this device buffer.
-    pub fn copy_from_host(&self, src: &[u8]) -> Result<(), String> {
-        if self.skip_host_upload_during_measurement()? {
-            return Ok(());
-        }
-        assert!(src.len() <= self.len, "source exceeds buffer size");
-        unsafe {
-            ffi::check_cuda(ffi::cudaMemcpy(
-                self.ptr,
-                src.as_ptr() as *const c_void,
-                src.len(),
-                ffi::cudaMemcpyKind::cudaMemcpyHostToDevice,
-            ))
-        }
     }
 
     /// Copy host data after earlier work on `stream`, and do not return until
@@ -883,7 +871,7 @@ mod tests {
         let _guard = crate::CUDA_TEST_LOCK.lock().unwrap();
         let ctx = crate::CudaContext::new(0).unwrap();
         let source = CudaBuffer::alloc(4, ctx.device_id()).unwrap();
-        source.copy_from_host(&1i32.to_le_bytes()).unwrap();
+        source.copy_from_host_on(&1i32.to_le_bytes(), ctx.stream()).unwrap();
         let kept = source
             .to_owned_tensor(
                 Shape::new(vec![1]),
@@ -891,7 +879,7 @@ mod tests {
                 ctx.stream(),
             )
             .unwrap();
-        source.copy_from_host(&2i32.to_le_bytes()).unwrap();
+        source.copy_from_host_on(&2i32.to_le_bytes(), ctx.stream()).unwrap();
         let aliased = source
             .as_tensor(Shape::new(vec![1]), DType::I32)
             .unwrap();

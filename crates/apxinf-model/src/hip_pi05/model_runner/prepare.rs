@@ -14,6 +14,8 @@
 //! read host memory the caller rebuilds per request, which a captured copy
 //! would replay from a dangling pointer.
 
+#![allow(unsafe_code)]
+
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 

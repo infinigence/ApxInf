@@ -932,7 +932,7 @@ mod tests {
     #[test]
     fn checkpoint_identity_matches_shared_cross_language_fixture() {
         let fixture =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/checkpoint_identity");
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../verification/fixtures/checkpoint_identity");
         let expected = std::fs::read_to_string(fixture.join("expected.sha256"))
             .unwrap()
             .trim()

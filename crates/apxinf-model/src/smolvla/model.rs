@@ -568,7 +568,8 @@ impl SmolVlaModel {
                     )));
                 }
                 let raw = DeviceBuffer::alloc(expected, ctx.device_id()).map_err(Error::Cuda)?;
-                raw.copy_from_host(bytes).map_err(Error::Cuda)?;
+                raw.copy_from_host_on(bytes, ctx.stream())
+                    .map_err(Error::Cuda)?;
                 let patches = self.backend.to_device(&Tensor::zeros(
                     vec![
                         self.config.num_views * self.config.patches_per_view(),

@@ -9,6 +9,8 @@
 //! then captures; by the time `run` is called nothing is left but the input
 //! upload and the replay.
 
+#![allow(unsafe_code)]
+
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 

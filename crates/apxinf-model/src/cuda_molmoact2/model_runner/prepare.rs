@@ -44,7 +44,7 @@ fn alloc_tensor(ctx: &CudaContext, shape: Vec<usize>, dtype: DType) -> Result<Te
 
 fn alloc_zeroed_tensor(ctx: &CudaContext, shape: Vec<usize>, dtype: DType) -> Result<Tensor> {
     let bytes = shape.iter().product::<usize>() * dtype.size_in_bytes();
-    CudaBuffer::alloc_zeros(bytes, ctx.device_id())
+    CudaBuffer::alloc_zeros_async(bytes, ctx.device_id(), ctx.stream())
         .map_err(Error::Cuda)?
         .as_tensor(Shape::new(shape), dtype)
         .map_err(Error::Cuda)

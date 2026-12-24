@@ -26,7 +26,7 @@ fn main() {
 
     // Load reference data from the Phase 0 .npz dump.
     // We need: tokens, image_pixel_values, image_grid_thw, greedy_tokens (for comparison).
-    let ref_npz = "tests/qwen3vl_reference/qwen3vl_image.npz";
+    let ref_npz = "verification/golden/qwen3vl_reference/qwen3vl_image.npz";
     let (tokens, pv_data, pv_shape, grid, expected_greedy) = load_ref(ref_npz);
     eprintln!(
         "prompt tokens ({}): {:?}",
