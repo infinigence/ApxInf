@@ -10,6 +10,7 @@ model-specific examples and historical evidence link back to it.
 | Choosing names, module owners, dependency direction or checking family support | [Model Layer Architecture](model-layer-architecture.md#current-module-names-and-responsibilities) |
 | Locating shared contracts and family implementations | [Model Organization](model-organization.md) |
 | Implementing loading, a VLA runner/policy or LLM/VLM registration | [Adding a New Model](adding-a-new-model.md) |
+| Adding a new hardware backend crate and isolated model crate | [Adding a New Backend](adding-a-new-backend.md) |
 | Assigning asset, prepared-profile and request lifetimes | [Model Lifecycle and Contracts](model-lifecycle.md) |
 | Mapping model computation to device operations and required capture | [Model Execution Wiring](model-execution-wiring.md) |
 | Gathering references and completing independent acceptance evidence | [Porting Workflow](porting-workflow.md) |
@@ -44,7 +45,7 @@ Qwen3.8-27B-NVFP4 is a text LLM behind `LlmTrait` with the same
 
 MiniCPM5-2B BF16 on CUDA is a text LLM behind `LlmTrait` in
 `cuda_minicpm5/` (eager prefill, decode CUDA Graph). Load with
-`--model-name minicpm5 --device cuda`. [Family README](../crates/apxinf-model/src/cuda_minicpm5/README.md).
+`--model-name minicpm5 --device cuda`. [Family README](../crates/apxinf-models-cuda/src/cuda_minicpm5/README.md).
 
 GPT-SoVITS V5 is a TTS model behind `TtsTrait`, the single contract shared by
 every TTS family (Qwen3-TTS uses it too), with its phone/BERT/reference inputs

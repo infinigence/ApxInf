@@ -1,0 +1,17 @@
+# Red Line 1: Public contracts & language boundaries
+/crates/apxinf-core/                                 @wong-1994
+/crates/apxinf-model-api/                            @wong-1994
+/crates/apxinf-py/apxinf_py.pyi                      @wong-1994
+
+# Red Line 2: Verification gates, golden baselines & CI workflows
+/verification/checks/                                @wong-1994
+/verification/golden/                                @wong-1994
+/crates/apxinf-model/tests/pi05_reference/           @wong-1994
+/.github/workflows/                                  @wong-1994
+/.github/CODEOWNERS                                  @wong-1994
+
+# Red Line 3: Backend FFI & unsafe memory/stream/graph primitives
+/crates/*/src/ffi/                                   @wong-1994
+/crates/apxinf-cuda-new/src/buffer.rs                @wong-1994
+/crates/apxinf-cuda-new/src/context.rs               @wong-1994
+/crates/apxinf-cuda-new/src/graph.rs                 @wong-1994

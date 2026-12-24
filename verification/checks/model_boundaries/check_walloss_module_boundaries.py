@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 import sys
 
-ROOT = Path(__file__).resolve().parents[3] / "crates/apxinf-model/src/walloss"
+ROOT = Path(__file__).resolve().parents[3] / "crates/apxinf-models-cuda/src/walloss"
 RULES = {
     "model": r"\b(model_runner|WallossModelRunner|WallossPreparedInference|CapturedGraph|ExecutionPolicy|VlaRequest|InferenceSpec)\b",
     "weights": r"\b(WallossModel|ModelVariant|WallossModelRunner|WallossPreparedInference)\b|\b(model_runner|model)\s*::|::(?:model_runner|model)\b|\buse\s+[^;]*\{[^;]*\b(?:model_runner|model)\b",
