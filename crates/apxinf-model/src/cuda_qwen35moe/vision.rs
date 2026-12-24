@@ -685,3 +685,47 @@ pub(crate) fn validate_input(pixels: &Tensor, grids: &[[u32; 3]]) -> Result<()> 
     }
     Ok(())
 }
+
+use super::IMAGE_TOKEN_ID;
+fn upload_i32(ctx: &CudaContext, dims: Vec<usize>, values: &[i32]) -> Result<Tensor> {
+    transfers::to_cuda(&Tensor::from_i32(dims, values)?, ctx.device_id())
+}
+pub(crate) fn embed_and_replace(
+    ctx: &CudaContext,
+    embedding_table: &Tensor,
+    token_ids: &[u32],
+    visual: &Tensor,
+) -> Result<Tensor> {
+    let ids: Vec<i32> = token_ids.iter().map(|&value| value as i32).collect();
+    let ids = upload_i32(ctx, vec![token_ids.len()], &ids)?;
+    let hidden = embedding_table.shape().dims()[1];
+    let base = device_tensor(ctx, &[token_ids.len(), hidden], DType::BF16)?;
+    ops::embedding_gather(ctx, embedding_table, &ids, &base)?;
+    let mut ordinal = 0u32;
+    let row_map: Vec<u32> = token_ids
+        .iter()
+        .map(|&token| {
+            if token == IMAGE_TOKEN_ID {
+                let current = ordinal;
+                ordinal += 1;
+                current
+            } else {
+                u32::MAX
+            }
+        })
+        .collect();
+    if ordinal as usize != visual.shape().dims()[0] {
+        return Err(Error::Other(format!(
+            "qwen35moe image token count {} does not match {} visual rows",
+            ordinal,
+            visual.shape().dims()[0]
+        )));
+    }
+    let row_map = upload_u32(ctx, &row_map)?;
+    let mut output = device_tensor(ctx, &[token_ids.len(), hidden], DType::BF16)?;
+    let mut gather = ops::GatherArgs::new(ops::GatherSemantic::ReplaceRows, &base, &mut output);
+    gather.replacement = Some(visual);
+    gather.row_map = Some(&row_map);
+    ops::gather(ctx, gather)?;
+    Ok(output)
+}

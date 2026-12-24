@@ -1,4 +1,4 @@
-//! Qwen3.6-35B-A3B mixed-precision checkpoint and scalar text runtime.
+//! Qwen3.6-35B-A3B mixed-precision checkpoint and scalar text and image runtime.
 pub mod architecture;
 #[cfg(feature = "cuda")]
 mod attention_backend;

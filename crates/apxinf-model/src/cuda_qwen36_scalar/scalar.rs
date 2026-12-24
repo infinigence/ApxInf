@@ -12,6 +12,7 @@ use apxinf_cuda_new::{transfers, CudaBuffer, CudaContext};
 use apxinf_loader::ModelConfig;
 use std::{cell::RefCell, collections::HashMap, path::Path, sync::Arc};
 
+use crate::cuda_qwen35moe::{self as vision, Qwen35VisionEncoder};
 struct Scalar {
     session: Qwen35Session<Qwen35Fp8AttentionBackend>,
     decoder: Qwen35Decoder,
@@ -20,7 +21,11 @@ struct Scalar {
     vocab_size: usize,
     reset_error: Option<String>,
     decode_logits_cache: RefCell<Option<(usize, Tensor)>>,
-    ctx: CudaContext,
+    checkpoint: std::path::PathBuf,
+    vision_config: Option<vision::VisionConfig>,
+    encoder: Option<Qwen35VisionEncoder>,
+    encoder_budget: usize,
+    ctx: Arc<CudaContext>,
 }
 
 pub(crate) fn load(
@@ -78,16 +83,50 @@ impl Scalar {
         let attention = Qwen35Fp8AttentionBackend::with_kv_cache(&config, kv_cache, None)?;
         let session = Qwen35Session::new(&ctx, &decoder, &weights, attention, capacity)?;
         ctx.synchronize().map_err(Error::Cuda)?;
+        let vision_config = config.vision_config;
         Ok(Scalar {
+            checkpoint: path.to_owned(),
+            vision_config,
+            encoder: None,
+            encoder_budget: options.encoder_cache_budget_bytes.unwrap_or(0),
             session,
             decoder,
             weights,
             backend,
-            ctx,
+            ctx: Arc::new(ctx),
             vocab_size: config.text_config.vocab_size,
             reset_error: None,
             decode_logits_cache: RefCell::new(None),
         })
+    }
+    // Keep the vision tower off the device for text-only requests.
+    fn ensure_encoder(&mut self) -> Result<&mut Qwen35VisionEncoder> {
+        if self.encoder.is_none() {
+            let config = self
+                .vision_config
+                .as_ref()
+                .ok_or_else(|| Error::Contract("checkpoint has no vision_config".into()))?;
+            let mut reader =
+                apxinf_loader::safetensors::NativeSafetensorsReader::open_path(&self.checkpoint)
+                    .map_err(Error::Other)?;
+            let names: Vec<_> = reader
+                .tensor_names()
+                .filter(|n| n.starts_with("model.visual."))
+                .map(str::to_owned)
+                .collect();
+            let mut tensors = HashMap::new();
+            for name in names {
+                let tensor = reader.load_tensor(&name).map_err(Error::Other)?;
+                tensors.insert(name, tensor);
+            }
+            self.encoder = Some(Qwen35VisionEncoder::for_scalar(
+                self.ctx.clone(),
+                config,
+                &tensors,
+                self.encoder_budget,
+            )?);
+        }
+        Ok(self.encoder.as_mut().expect("encoder initialized"))
     }
     fn allocate_decode_logits(&self, rows: usize) -> Result<Tensor> {
         // Every row is fully overwritten by copy_decode_logits_row before any
@@ -193,6 +232,7 @@ impl LlmTrait for Scalar {
         }
 
         if start == 0 {
+            self.session.clear_image_positions();
             return Ok(self
                 .session
                 .prefill(
@@ -231,9 +271,41 @@ impl LlmTrait for Scalar {
         if let Some(message) = self.reset_error.take() {
             return Err(Error::Other(message));
         }
-        if input.image.is_some() || input.token_ids.is_empty() {
-            return Err(Error::Contract("expected non-empty text tokens".into()));
+        let ids = input.token_ids;
+        if ids.is_empty()
+            || ids.len() > self.session.capacity()
+            || ids.iter().any(|&id| id as usize >= self.vocab_size)
+        {
+            return Err(Error::Contract(
+                "invalid token IDs or KV capacity exceeded".into(),
+            ));
         }
+        if let Some(image) = input.image {
+            let positions = super::vision_input::ImagePositions::new(ids, image.grid_thw)?;
+            // Reject invalid input before paying for the first weight upload.
+            // A loaded encoder already checks the pixels on every encode.
+            if self.encoder.is_none() {
+                vision::validate_input(image.pixel_values, image.grid_thw)?;
+            }
+            let features = self
+                .ensure_encoder()?
+                .encode(image.pixel_values, image.grid_thw)?
+                .clone();
+            let embeddings =
+                vision::embed_and_replace(&self.ctx, &self.weights.embedding, ids, &features)?;
+            return Ok(self
+                .session
+                .prefill_image(
+                    &self.ctx,
+                    &self.decoder,
+                    &self.weights,
+                    ids,
+                    &embeddings,
+                    positions,
+                )?
+                .logits);
+        }
+        self.session.clear_image_positions();
         let out = self.session.prefill(
             &self.ctx,
             &self.decoder,
@@ -245,7 +317,15 @@ impl LlmTrait for Scalar {
         self.ctx.synchronize().map_err(Error::Cuda)?;
         Ok(out.logits)
     }
+    fn capabilities(&self) -> crate::LlmCapabilities {
+        if self.vision_config.is_some() {
+            crate::LlmCapabilities::VISION
+        } else {
+            crate::LlmCapabilities::TEXT_ONLY
+        }
+    }
     fn reset(&mut self) {
+        self.session.clear_image_positions();
         self.reset_error = self.session.reset(&self.ctx).err().map(|e| e.to_string());
     }
     fn vocab_size(&self) -> usize {
@@ -346,6 +426,116 @@ mod tests {
                 "{}",
                 json!({"warmup":i<warm,"prefill_ms":prefill,"decode_ms":decode,"tokens":tokens})
             );
+        }
+        Ok(())
+    }
+
+    // CASE.json contains [input_ids, image_grid_thw]. CASE.bin contains
+    // the matching flattened HF pixel_values in little-endian float32.
+    // Keep tuning in a separate process. Each timed run forces fresh vision
+    // computation while retaining its prepared graph and decoder storage.
+    #[test]
+    #[ignore = "requires Thor, QWEN36_CHECKPOINT, KV, CASE, OUTPUT and RECIPES"]
+    fn multimodal_acceptance() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use crate::ImageInput;
+
+        use std::fs;
+        let path = env::var("QWEN36_CHECKPOINT")?;
+        let kv = env::var("KV")?;
+        let tune = env::var_os("TUNE").is_some();
+        let dir = env::var("RECIPES")?;
+        let base = env::var("CASE")?;
+        let (ids, grids): (Vec<u32>, Vec<[u32; 3]>) =
+            serde_json::from_slice(&fs::read(format!("{base}.json"))?)?;
+        let data = fs::read(format!("{base}.bin"))?;
+        assert_eq!(data.len() % (1536 * 4), 0);
+        let values: Vec<_> = data
+            .chunks_exact(4)
+            .map(|x| f32::from_le_bytes(x.try_into().unwrap()))
+            .collect();
+        let pixels = apxinf_core::Tensor::from_f32(vec![values.len() / 1536, 1536], &values)?;
+        let n: usize = env::var("OUTPUT")?.parse()?;
+        assert!(n >= 2);
+        let mut model = Scalar::open(
+            Path::new(&path),
+            Device::Cuda(0),
+            Arc::new(apxinf_cpu::CpuBackend),
+            &LoadOptions {
+                max_kv_cache_capacity: Some(4096),
+                model_variant: Some(kv),
+                autotune: tune,
+                tuning_path: Some(dir.into()),
+                ..Default::default()
+            },
+        )?;
+        assert!(model.capabilities().image);
+        let mut canonical = None;
+        for i in 0..if tune { 1 } else { 12 } {
+            model.reset();
+            let t = Instant::now();
+            let logits =
+                model.prefill(LlmInput::with_image(&ids, ImageInput::new(&pixels, &grids)))?;
+            let host = apxinf_cuda_new::transfers::to_cpu(&logits)?.to_f32_vec()?;
+            let tt = t.elapsed().as_secs_f64() * 1000.;
+            assert!(host.iter().all(|x| x.is_finite()));
+            let first = host
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(&a.0)))
+                .unwrap()
+                .0 as u32;
+            let start = Instant::now();
+            let ctx = &model.ctx;
+            let next = CudaBuffer::alloc_zeros_async(4, ctx.device_id(), ctx.stream())
+                .map_err(Error::Cuda)?
+                .as_tensor(Shape::new(vec![1]), DType::I32)
+                .map_err(Error::Cuda)?;
+            let mut tokens = Vec::with_capacity(n);
+            tokens.push(first);
+            while tokens.len() < n {
+                let step = model.session.decode(
+                    ctx,
+                    &model.decoder,
+                    &model.weights,
+                    *tokens.last().unwrap(),
+                )?;
+                step.enqueue_greedy_token_ids(ctx, &next, 0)?;
+                ctx.synchronize().map_err(Error::Cuda)?;
+                tokens.push(transfers::to_cpu(&next)?.as_i32()?[0] as u32);
+            }
+            let ms = start.elapsed().as_secs_f64() * 1000. / (n - 1) as f64;
+            let hash = host
+                .iter()
+                .fold(0u64, |a, b| a.wrapping_mul(16777619) ^ b.to_bits() as u64);
+            assert_eq!(&tokens, canonical.get_or_insert_with(|| tokens.clone()));
+            println!(
+                "ROW {}",
+                serde_json::json!({"i":i,"tt":tt,"ms":ms,"hash":hash,"tokens":tokens})
+            );
+            assert_eq!(
+                model.encoder.as_ref().unwrap().cache_info().encoded_images,
+                (i + 1) * grids.len() as u64
+            );
+            if i == 11 {
+                // Check opt-in reuse outside the timed, uncached comparison.
+                model
+                    .encoder
+                    .as_mut()
+                    .unwrap()
+                    .set_cache_limits(vision::DEFAULT_ENCODER_CACHE_LIMITS)?;
+                model.reset();
+                let cold =
+                    model.prefill(LlmInput::with_image(&ids, ImageInput::new(&pixels, &grids)))?;
+                assert_eq!(host, transfers::to_cpu(&cold)?.to_f32_vec()?);
+                model.reset();
+                let again =
+                    model.prefill(LlmInput::with_image(&ids, ImageInput::new(&pixels, &grids)))?;
+                assert_eq!(host, transfers::to_cpu(&again)?.to_f32_vec()?);
+                assert_eq!(
+                    model.encoder.as_ref().unwrap().cache_info().cache.hits,
+                    grids.len() as u64
+                );
+            }
         }
         Ok(())
     }

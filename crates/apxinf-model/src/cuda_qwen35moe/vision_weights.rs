@@ -78,10 +78,14 @@ fn upload_named(
 }
 
 impl VisionWeights {
-    pub(crate) fn load(tensors: &HashMap<String, Tensor>, ctx: &CudaContext) -> Result<Self> {
+    pub(crate) fn load(
+        tensors: &HashMap<String, Tensor>,
+        ctx: &CudaContext,
+        convolution: bool,
+    ) -> Result<Self> {
         validate_weights(tensors)?;
         let patch = get(tensors, "model.visual.patch_embed.proj.weight")?;
-        let patch = if apxinf_cuda_new::ops::patch_conv3d_available(ctx) {
+        let patch = if convolution {
             let half = VISION_HEAD_DIM / 2;
             let frequencies: Vec<f32> = (0..half / 2)
                 .map(|i| 1.0 / 10_000.0f32.powf((2 * i) as f32 / half as f32))

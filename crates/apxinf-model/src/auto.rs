@@ -76,6 +76,8 @@ pub struct LoadOptions {
     /// in place. Some(0) fixes canonical without additional copies.
     pub weight_layout_budget_bytes: Option<usize>,
     /// Qwen38 retained vision-encoder features. None uses 128 MiB / 64 entries;
+    /// Qwen3.6-35B defaults to no feature reuse. Set a positive budget to
+    /// retain features for repeated requests (up to 64 entries).
     /// Some(0) disables caching, including identity readback and hashing.
     pub encoder_cache_budget_bytes: Option<usize>,
     /// Additional named model artifacts that are not embedded in the primary
@@ -637,8 +639,13 @@ impl AutoModel {
         if options.encoder_cache_budget_bytes.is_some()
             && !(matches!(device, Device::Cuda(_))
                 && matches!(
-                    model_name,
-                    "qwen38" | "qwen3_8" | "qwen3_5" | "qwen3_5_text"
+                    family_name(model_name),
+                    "qwen38"
+                        | "qwen3_8"
+                        | "qwen3_5"
+                        | "qwen3_5_text"
+                        | "qwen3_5_moe"
+                        | "qwen3_5_moe_text"
                 ))
         {
             return Err(Error::Other(format!(

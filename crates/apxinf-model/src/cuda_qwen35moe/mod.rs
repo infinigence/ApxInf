@@ -6,6 +6,9 @@
 //! chat serving, KV reuse or MTP is registered by this component.
 mod image_encoder;
 mod vision;
+pub(crate) use vision::{embed_and_replace, validate_input};
+pub(crate) use vision_input::image_patch_offsets;
+pub(crate) const IMAGE_TOKEN_ID: u32 = 248056;
 mod vision_config;
 mod vision_input;
 mod vision_weights;

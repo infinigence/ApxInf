@@ -191,3 +191,42 @@ impl<B: FullAttentionBackend> Qwen35Session<B> {
 fn invalid(message: impl Into<String>) -> Error {
     Error::Other(message.into())
 }
+
+impl Qwen35Session<super::attention_backend::Qwen35Fp8AttentionBackend> {
+    pub(super) fn clear_image_positions(&mut self) {
+        self.attention.set_image_positions(None);
+    }
+    pub(super) fn prefill_image(
+        &mut self,
+        ctx: &CudaContext,
+        decoder: &Qwen35Decoder,
+        weights: &Qwen35DeviceWeights,
+        tokens: &[u32],
+        embeddings: &apxinf_core::Tensor,
+        positions: super::vision_input::ImagePositions,
+    ) -> Result<DecoderOutput> {
+        self.validate_capacity(0, tokens.len())?;
+        self.reset(ctx)?;
+        self.attention
+            .set_image_positions(Some(std::rc::Rc::new(positions)));
+        let result = decoder.run_image_prefill(
+            ctx,
+            weights,
+            &mut self.attention,
+            &mut self.committed_attention,
+            &self.committed_gdn,
+            tokens,
+            embeddings,
+            0,
+            HiddenSelection::Last,
+        );
+        let sync = ctx.synchronize().map_err(Error::Cuda);
+        if result.is_err() || sync.is_err() {
+            self.clear_image_positions();
+        }
+        let output = result?;
+        sync?;
+        self.position = output.end_position;
+        Ok(output)
+    }
+}

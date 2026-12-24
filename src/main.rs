@@ -1308,7 +1308,7 @@ fn run_generate(
     if image_path.is_some()
         && !matches!(
             model_name.as_str(),
-            "qwen3_vl" | "qwen3vl" | "qwen38" | "qwen3_8" | "qwen3_5" | "qwen3_5_text"
+            "qwen3_vl" | "qwen3vl" | "qwen38" | "qwen3_8" | "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe"
         )
     {
         return Err(format!("Model `{model_name}` does not support image input"));
