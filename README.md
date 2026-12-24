@@ -62,6 +62,7 @@ Orin devices, and supports BF16, FP8 and INT8 precisions.
           </li>
           <li><a href="doc/dcu-pi05.md">Hygon BW (DCU), PI0.5 BF16</a></li>
           <li><a href="doc/maca-pi05.md">MetaX C550 (MXMACA), PI0.5 BF16</a></li>
+          <li><a href="doc/iluvatar-pi05.md">Iluvatar BI-V150 (COREX), PI0.5 BF16</a></li>
           <li>Apple Metal
           </li>
         </ul>

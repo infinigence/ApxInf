@@ -13,6 +13,7 @@ apxinf-cuda-new = { path = "../apxinf-cuda-new", optional = true }
 apxinf-hip = { path = "../apxinf-hip", optional = true }
 apxinf-dcu = { path = "../apxinf-dcu", optional = true }
 apxinf-maca = { path = "../apxinf-maca", optional = true }
+apxinf-iluvatar = { path = "../apxinf-iluvatar", optional = true }
 apxinf-loader = { path = "../apxinf-loader" }
 apxinf-tokenizer = { path = "../apxinf-tokenizer", optional = true }
 thiserror = "1"
@@ -55,6 +56,7 @@ pi05-only = ["cuda"]
 hip = ["dep:apxinf-hip"]
 dcu = ["dep:apxinf-dcu"]
 maca = ["dep:apxinf-maca"]
+iluvatar = ["dep:apxinf-iluvatar"]
 
 [[example]]
 name = "pi05_bench"

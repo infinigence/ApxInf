@@ -28,6 +28,8 @@ pub mod hip_pi05;
 pub mod dcu_pi05;
 #[cfg(feature = "maca")]
 pub mod maca_pi05;
+#[cfg(feature = "iluvatar")]
+pub mod iluvatar_pi05;
 pub mod image;
 pub mod vision_preprocess;
 pub mod llama;

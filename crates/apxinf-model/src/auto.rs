@@ -657,6 +657,23 @@ impl AutoModel {
             ));
         }
 
+        if matches!(device, Device::Iluvatar(_)) || model_name == "pi05-iluvatar" {
+            if !matches!(device, Device::Iluvatar(_))
+                || !matches!(model_name, "pi05" | "pi05-iluvatar")
+            {
+                return Err(Error::UnsupportedDevice(device));
+            }
+            #[cfg(feature = "iluvatar")]
+            {
+                let config = options.config.as_ref().map(iluvatar_pi05_config);
+                return crate::iluvatar_pi05::load(path, device, options, config);
+            }
+            #[cfg(not(feature = "iluvatar"))]
+            return Err(Error::Other(
+                "Iluvatar support not compiled in; enable the iluvatar feature".into(),
+            ));
+        }
+
         if matches!(model_name, "pi05" | "pi05-cuda" | "pi05-hip") {
             if device == Device::Cpu && model_name == "pi05" {
                 let config = options.config.as_ref().map(cpu_pi05_config);
@@ -673,7 +690,7 @@ impl AutoModel {
 
             #[cfg(not(feature = "cuda"))]
             return Err(Error::Other(
-                "PI0.5 requires CPU, CUDA, HIP, DCU or MACA support".into(),
+                "PI0.5 requires CPU, CUDA, HIP, DCU, MACA or Iluvatar support".into(),
             ));
         }
 
@@ -731,7 +748,11 @@ impl AutoModel {
         let device_name = match device {
             Device::Cuda(_) => Some("cuda"),
             Device::Hip(_) => Some("hip"),
-            Device::Dcu(_) | Device::Maca(_) | Device::Metal(_) | Device::Cpu => None,
+            Device::Dcu(_)
+            | Device::Maca(_)
+            | Device::Iluvatar(_)
+            | Device::Metal(_)
+            | Device::Cpu => None,
         };
 
         let specific_name = device_name.map(|suffix| format!("{model_name}-{suffix}"));
@@ -1000,8 +1021,43 @@ fn maca_pi05_config(frontend: &crate::pi05::Pi05Config) -> crate::maca_pi05::Con
     }
 }
 
+#[cfg(feature = "iluvatar")]
+fn iluvatar_pi05_config(frontend: &crate::pi05::Pi05Config) -> crate::iluvatar_pi05::Config {
+    let gemma = |g: &crate::pi05::GemmaVariantConfig| crate::iluvatar_pi05::config::GemmaConfig {
+        width: g.width,
+        depth: g.depth,
+        mlp_dim: g.mlp_dim,
+        num_heads: g.num_heads,
+        num_kv_heads: g.num_kv_heads,
+        head_dim: g.head_dim,
+    };
+    crate::iluvatar_pi05::Config {
+        action_dim: frontend.action_dim,
+        action_horizon: frontend.action_horizon,
+        max_token_len: frontend.max_token_len,
+        num_flow_steps: frontend.num_flow_steps,
+        flow_start_time: frontend.flow_start_time,
+        num_views: frontend.num_views,
+        image_size: frontend.image_size,
+        patch_size: frontend.patch_size,
+        vision_width: frontend.vision_width,
+        vision_depth: frontend.vision_depth,
+        vision_mlp_dim: frontend.vision_mlp_dim,
+        vision_heads: frontend.vision_heads,
+        vision_head_dim: frontend.vision_head_dim,
+        vocab_size: frontend.vocab_size,
+        rms_norm_eps: frontend.rms_norm_eps,
+        layer_norm_eps: frontend.layer_norm_eps,
+        rope_theta: frontend.rope_theta,
+        time_min_period: frontend.time_min_period,
+        time_max_period: frontend.time_max_period,
+        language: gemma(&frontend.language),
+        action_expert: gemma(&frontend.action_expert),
+    }
+}
+
 fn family_name(model_name: &str) -> &str {
-    for suffix in ["-cuda", "-hip", "-dcu", "-cpu", "-mlx"] {
+    for suffix in ["-cuda", "-hip", "-dcu", "-maca", "-iluvatar", "-cpu", "-mlx"] {
         if let Some(stem) = model_name.strip_suffix(suffix) {
             return stem;
         }
@@ -1108,6 +1164,8 @@ mod tests {
             ("pi05-hip", Device::Hip(0)),
             ("pi05", Device::Dcu(0)),
             ("pi05-dcu", Device::Dcu(0)),
+            ("pi05", Device::Iluvatar(0)),
+            ("pi05-iluvatar", Device::Iluvatar(0)),
             ("molmoact2", Device::Cpu),
             ("cosmos3-edge", Device::Metal(0)),
         ] {
@@ -1518,6 +1576,12 @@ mod tests {
             (Device::Maca(0), "pi05-dcu"),
             (Device::Maca(0), "pi05-hip"),
             (Device::Maca(0), "gr00t"),
+            (Device::Iluvatar(0), "pi05-dcu"),
+            (Device::Iluvatar(0), "pi05-hip"),
+            (Device::Iluvatar(0), "pi05-cuda"),
+            (Device::Iluvatar(0), "gr00t"),
+            (Device::Hip(0), "pi05-iluvatar"),
+            (Device::Maca(0), "pi05-iluvatar"),
         ] {
             let options = LoadOptions {
                 model_name: Some(name.into()),
@@ -1536,6 +1600,18 @@ mod tests {
             assert!(
                 matches!(AutoModel::load_model(Device::Dcu(0), &dir, &options),
                 Err(Error::Other(message)) if message.contains("enable the dcu feature"))
+            );
+        }
+        #[cfg(not(feature = "iluvatar"))]
+        for name in ["pi05", "pi05-iluvatar"] {
+            let options = LoadOptions {
+                model_name: Some(name.into()),
+                model_variant: Some("bf16".into()),
+                ..Default::default()
+            };
+            assert!(
+                matches!(AutoModel::load_model(Device::Iluvatar(0), &dir, &options),
+                Err(Error::Other(message)) if message.contains("enable the iluvatar feature"))
             );
         }
         std::fs::remove_dir_all(dir).unwrap();

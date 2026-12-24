@@ -400,8 +400,8 @@ def test_real_model_layering(model_dir):
     recomputed = unnormalizer(np.ascontiguousarray(l1[:, :LIBERO_DIM]))
     np.testing.assert_allclose(result["actions"], recomputed, rtol=0.0, atol=2e-3)
 
-    # The MACA port is BF16-only and has no static FP8 calibration sites.
-    if policy.model_runner.device.startswith("maca:"):
+    # The MACA and Iluvatar ports are BF16-only and have no static FP8 calibration sites.
+    if policy.model_runner.device.startswith(("maca:", "iluvatar:")):
         with pytest.raises(RuntimeError, match="activation calibration is not supported"):
             policy.calibration_plan()
         with pytest.raises(RuntimeError, match="activation calibration is not supported"):
