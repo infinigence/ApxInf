@@ -18,7 +18,6 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
-from .._runner import reset_runner_sampling, runner_contract, runner_infer
 from ..registry import register_policy
 
 __all__ = ["XvlaPolicy"]
@@ -220,7 +219,7 @@ class XvlaPolicy:
         if model_runner is None:
             import apxinf_py
 
-            model_runner = apxinf_py.ActionRunner.load(
+            model_runner = apxinf_py.ModelRunner.load(
                 "xvla",
                 str(checkpoint) if checkpoint is not None else str(model_dir),
                 device=device,
@@ -237,7 +236,9 @@ class XvlaPolicy:
             )
         elif not callable(processor):
             raise TypeError("processor must be callable")
-        reset_runner_sampling(model_runner, int(seed))
+        reset = getattr(model_runner, "reset_sampling", None)
+        if callable(reset):
+            reset(int(seed))
         return cls(model_runner, processor, domain_id=domain_id, metadata=metadata)
 
     def infer(self, observation: Mapping[str, Any], *, noise=None) -> dict:
@@ -249,15 +250,14 @@ class XvlaPolicy:
             if noise is not None
             else {}
         )
-        actions = runner_infer(
-            self.model_runner,
+        actions = self.model_runner.infer_rgb_state(
             rgb,
             "nhwc",
             token_ids,
-            state=state,
-            embodiment_id=self.domain_id,
+            state,
+            self.domain_id,
             **inference_kwargs,
-        )["actions"]
+        )
         model_ms = (time.perf_counter() - model_started) * 1000
         actions = np.ascontiguousarray(actions, dtype=np.float32)
         return {

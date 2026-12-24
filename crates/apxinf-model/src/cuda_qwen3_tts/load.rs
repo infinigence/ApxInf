@@ -34,12 +34,6 @@ pub(crate) fn load(
     _backend: Arc<dyn Backend>,
     options: &LoadOptions,
 ) -> Result<LoadedModel> {
-    if options.model_variant.is_some() {
-        return Err(Error::Other(
-            "model qwen3_tts does not yet support model_variant".into(),
-        ));
-    }
-    options.reject_family_overrides("qwen3_tts")?;
     if !matches!(
         options.precision,
         ModelPrecision::Auto | ModelPrecision::Bf16

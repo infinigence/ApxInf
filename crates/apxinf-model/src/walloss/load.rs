@@ -40,7 +40,7 @@ pub(crate) fn load_registered(
     if !matches!(device, Device::Cuda(_)) {
         return Err(Error::Other("walloss is only registered for CUDA".into()));
     }
-    Ok(LoadedModel::Action(Box::new(load_model_runner(
+    Ok(LoadedModel::Vla(Box::new(load_model_runner(
         path, backend, options,
     )?)))
 }

@@ -109,4 +109,4 @@ def test_model_reexport_matches_binding():
     apxinf_py = pytest.importorskip("apxinf_py")
     import apxinf
 
-    assert apxinf.ActionRunner is apxinf_py.ActionRunner
+    assert apxinf.ModelRunner is apxinf_py.ModelRunner

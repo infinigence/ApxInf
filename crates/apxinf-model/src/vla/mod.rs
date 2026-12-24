@@ -1,7 +1,4 @@
-//! Model-neutral interfaces for vision-language-action and world-action (VLA/WAM) runtimes.
-
-pub mod prepare_state;
-pub use prepare_state::{PrepareEffect, PrepareEvent, PrepareState, PrepareStateMachine};
+//! Model-neutral interfaces for vision-language-action runtimes.
 
 use std::collections::BTreeMap;
 
@@ -105,34 +102,28 @@ pub struct RawRgbResizeFrame {
 /// these fields validates it explicitly; other runtimes ignore the empty
 /// default.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct ActionMetadata<'a> {
+pub struct VlaMetadata<'a> {
     pub attention_mask: Option<&'a [u8]>,
     pub image_grid_thw: Option<&'a [[u32; 3]]>,
     pub embodiment_id: Option<usize>,
     pub planning: Option<&'a PlanningOptions>,
 }
 
-/// Transition alias for [`ActionMetadata`].
-pub type VlaMetadata<'a> = ActionMetadata<'a>;
-
-/// Complete action-model request: an environment observation plus the
-/// model-generation input that is deliberately not part of the observation itself.
+/// Complete VLA request: an environment observation plus the model-generation
+/// input that is deliberately not part of the observation itself.
 #[derive(Clone, Copy, Debug)]
-pub struct ActionRequest<'a> {
+pub struct VlaRequest<'a> {
     pub observation: &'a Observation,
     pub initial_latent: InitialLatent<'a>,
-    pub metadata: ActionMetadata<'a>,
+    pub metadata: VlaMetadata<'a>,
 }
 
-/// Transition alias for [`ActionRequest`].
-pub type VlaRequest<'a> = ActionRequest<'a>;
-
-impl<'a> ActionRequest<'a> {
+impl<'a> VlaRequest<'a> {
     pub const fn generated(observation: &'a Observation, rng: RngKey) -> Self {
         Self {
             observation,
             initial_latent: InitialLatent::Generate { rng },
-            metadata: ActionMetadata {
+            metadata: VlaMetadata {
                 attention_mask: None,
                 image_grid_thw: None,
                 embodiment_id: None,
@@ -145,7 +136,7 @@ impl<'a> ActionRequest<'a> {
         Self {
             observation,
             initial_latent: InitialLatent::Provided(latent),
-            metadata: ActionMetadata {
+            metadata: VlaMetadata {
                 attention_mask: None,
                 image_grid_thw: None,
                 embodiment_id: None,
@@ -157,7 +148,7 @@ impl<'a> ActionRequest<'a> {
     pub const fn generated_with_metadata(
         observation: &'a Observation,
         rng: RngKey,
-        metadata: ActionMetadata<'a>,
+        metadata: VlaMetadata<'a>,
     ) -> Self {
         Self {
             observation,
@@ -169,7 +160,7 @@ impl<'a> ActionRequest<'a> {
     pub const fn provided_with_metadata(
         observation: &'a Observation,
         latent: &'a Tensor,
-        metadata: ActionMetadata<'a>,
+        metadata: VlaMetadata<'a>,
     ) -> Self {
         Self {
             observation,
@@ -264,15 +255,15 @@ pub trait PreparedInference {
         PreparationStatus::RuntimeManaged
     }
 
-    fn run(&self, request: &ActionRequest<'_>) -> Result<Action>;
+    fn run(&self, request: &VlaRequest<'_>) -> Result<Action>;
 }
 
-/// Fixed public shape contract of a loaded VLA/WAM action runtime.
+/// Fixed public shape contract of a loaded VLA runtime.
 ///
 /// Frontends use this to validate host inputs without parsing a concrete
 /// model family's checkpoint config or repeating model-name switches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ActionContract {
+pub struct VlaContract {
     pub action_shape: [usize; 2],
     pub patch_shape: [usize; 2],
     pub max_token_len: usize,
@@ -282,21 +273,18 @@ pub struct ActionContract {
     pub accepts_rgb_u8: bool,
 }
 
-/// Transition alias for [`ActionContract`].
-pub type VlaContract = ActionContract;
-
-/// Unified VLA/WAM action runtime interface.
+/// Unified VLA runtime interface.
 ///
-/// The boxed return keeps this trait object-safe so `LoadedModel::Action` can
+/// The boxed return keeps this trait object-safe so `LoadedModel::Vla` can
 /// directly hold heterogeneous model runtimes.
-pub trait ActionRuntime {
+pub trait VlaRuntime {
     /// Resolved model-local implementation ID, when supported by the family.
     fn model_variant(&self) -> Option<&'static str> {
         None
     }
 
     /// Fixed input/output capabilities of this loaded checkpoint.
-    fn contract(&self) -> ActionContract;
+    fn contract(&self) -> VlaContract;
 
     /// Native action tensor shape produced by this loaded checkpoint.
     fn action_shape(&self) -> [usize; 2] {
@@ -314,7 +302,7 @@ pub trait ActionRuntime {
         self.action_shape().to_vec()
     }
 
-    fn infer(&self, request: &ActionRequest<'_>) -> Result<Action>;
+    fn infer(&self, request: &VlaRequest<'_>) -> Result<Action>;
     fn prepare(&self, spec: &InferenceSpec) -> Result<Box<dyn PreparedInference>>;
 
     /// Prepare without tuning on placeholder data. Compatible runs do not
@@ -325,7 +313,7 @@ pub trait ActionRuntime {
         _policy: ExecutionPolicy,
     ) -> Result<Box<dyn PreparedInference>> {
         Err(Error::Other(
-            "explicit action preparation policy is not supported".into(),
+            "explicit VLA preparation policy is not supported".into(),
         ))
     }
 
@@ -333,18 +321,18 @@ pub trait ActionRuntime {
     /// sample is not retained as semantic request state.
     fn prepare_for(
         &self,
-        _sample: &ActionRequest<'_>,
+        _sample: &VlaRequest<'_>,
         _policy: ExecutionPolicy,
     ) -> Result<Box<dyn PreparedInference>> {
         Err(Error::Other(
-            "real-input action preparation is not supported".into(),
+            "real-input VLA preparation is not supported".into(),
         ))
     }
 
     /// Evict implicit cached plans. Explicitly owned plans remain alive.
     /// This is not a request/RNG reset.
     fn clear_prepared(&self) -> Result<()> {
-        Err(Error::Other("action plan eviction is not supported".into()))
+        Err(Error::Other("VLA plan eviction is not supported".into()))
     }
 
     /// Current execution path for diagnostics and benchmarks. Implementations
@@ -354,31 +342,56 @@ pub trait ActionRuntime {
     }
 
     /// Run inference and copy the resulting action to host as `f32`.
-    fn infer_host_f32(&self, request: &ActionRequest<'_>) -> Result<Vec<f32>>;
+    ///
+    /// [`infer`](Self::infer) returns an [`Action`] whose tensor lives on the
+    /// runtime device. Consumers that need host values (servers writing actions
+    /// back, benches checking outputs) would otherwise have to hold a backend
+    /// handle and transfer it themselves — reaching around the abstraction.
+    /// This convenience performs the device→host copy inside the runtime, which
+    /// already owns the backend.
+    fn infer_host_f32(&self, request: &VlaRequest<'_>) -> Result<Vec<f32>>;
 
     /// Run inference, return host actions, and report model-local phase timings.
+    ///
+    /// This is diagnostic-only and optional; unsupported families return an
+    /// explicit error rather than degrading to a misleading total-only profile.
     fn infer_host_f32_profiled(
         &self,
-        _request: &ActionRequest<'_>,
+        _request: &VlaRequest<'_>,
     ) -> Result<(Vec<f32>, BTreeMap<String, f64>)> {
         Err(Error::Other(
-            "this action runtime does not expose phase profiling".into(),
+            "this VLA runtime does not expose phase profiling".into(),
         ))
     }
 
     /// Discrete action-token output shape for autoregressive token VLAs.
+    ///
+    /// A runtime whose deployable output is a token sequence (π0-FAST) returns
+    /// `Some([1, max_action_tokens])`; continuous-action runtimes keep `None`
+    /// and use [`contract`](Self::contract) alone.
     fn action_token_shape(&self) -> Option<[usize; 2]> {
         None
     }
 
     /// Run inference and return the raw action token ids as `[1, steps]` `f32`.
+    ///
+    /// Integral values are exact in `f32` well beyond any model vocabulary.
+    /// Token detokenization (FAST BPE + DCT) is action postprocessing and stays
+    /// in the Python policy layer.
+    ///
+    /// `stop_token` ends an autoregressive decode early: the runtime emits the
+    /// id, stops, and returns the shorter stream (π0-FAST's FAST stream ends at
+    /// the `|` terminator after ~10% of `max_action_tokens`, and its detokenizer
+    /// truncates there anyway). It rides this token-only entry point rather than
+    /// [`Observation`] so a continuous-action family never carries — or has to
+    /// spell out — a control knob that only token decoding reads.
     fn infer_action_tokens(
         &self,
-        _request: &ActionRequest<'_>,
+        _request: &VlaRequest<'_>,
         _stop_token: Option<u32>,
     ) -> Result<Tensor> {
         Err(Error::Other(
-            "this action runtime does not produce discrete action tokens".into(),
+            "this VLA runtime does not produce discrete action tokens".into(),
         ))
     }
 
@@ -386,29 +399,35 @@ pub trait ActionRuntime {
     /// With no stop token, a supporting runtime emits exactly `max_new_tokens` ids.
     fn infer_action_tokens_with_limit(
         &self,
-        request: &ActionRequest<'_>,
+        request: &VlaRequest<'_>,
         stop_token: Option<u32>,
         max_new_tokens: Option<usize>,
     ) -> Result<Tensor> {
         if max_new_tokens.is_some() {
             return Err(Error::Other(
-                "this action runtime does not support a token limit".into(),
+                "this VLA runtime does not support a token limit".into(),
             ));
         }
         self.infer_action_tokens(request, stop_token)
     }
 
     /// Collect named BF16 activation maxima for an FP8 calibration profile.
-    fn calibration_amax(&self, _request: &ActionRequest<'_>) -> Result<BTreeMap<String, f32>> {
+    fn calibration_amax(&self, _request: &VlaRequest<'_>) -> Result<BTreeMap<String, f32>> {
         Err(Error::Other(
-            "activation calibration is not supported by this action runtime".into(),
+            "activation calibration is not supported by this VLA runtime".into(),
         ))
     }
 
     /// Same capture, but a token decoder may end it at ``stop_token``.
+    ///
+    /// A calibration profile has to describe the activations deployment
+    /// actually quantizes. A token decoder that free-runs past its terminator
+    /// records activations from a token stream inference never produces, and a
+    /// maximum taken over them can be orders of magnitude above the real range.
+    /// Continuous-action families have no token stream and keep the default.
     fn calibration_amax_stop(
         &self,
-        request: &ActionRequest<'_>,
+        request: &VlaRequest<'_>,
         _stop_token: Option<u32>,
     ) -> Result<BTreeMap<String, f32>> {
         self.calibration_amax(request)
@@ -417,13 +436,10 @@ pub trait ActionRuntime {
     /// Stable logical sites required by this runtime's calibration profile.
     fn calibration_plan(&self) -> Result<Vec<String>> {
         Err(Error::Other(
-            "activation calibration is not supported by this action runtime".into(),
+            "activation calibration is not supported by this VLA runtime".into(),
         ))
     }
 }
-
-/// Transition alias for [`ActionRuntime`].
-pub use ActionRuntime as VlaRuntime;
 
 #[cfg(test)]
 mod tests {

@@ -447,7 +447,7 @@ def test_auto_policy_forwards_options_to_the_native_loader(monkeypatch, tmp_path
             seen.update(kwargs, name=name, directory=Path(directory))
             return Loaded()
 
-    monkeypatch.setitem(sys.modules, "apxinf_py", types.SimpleNamespace(ActionRunner=ModelRunner))
+    monkeypatch.setitem(sys.modules, "apxinf_py", types.SimpleNamespace(ModelRunner=ModelRunner))
     monkeypatch.setattr(module, "check_checkpoint_config", lambda config: None)
     monkeypatch.setattr(module, "_Tokenizer", lambda directory: FakeTokenizer())
     stats = {

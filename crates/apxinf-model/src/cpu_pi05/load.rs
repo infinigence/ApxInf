@@ -73,8 +73,7 @@ pub(crate) fn load(
         None => Weights::from_safetensors(&config, path)?,
     };
     let model = Rc::new(CpuPi05Model::new(config.clone(), weights)?);
-    options.reject_family_overrides("pi05")?;
-    Ok(LoadedModel::Action(Box::new(CpuPi05Runner::new(
+    Ok(LoadedModel::Vla(Box::new(CpuPi05Runner::new(
         config, model,
     )?)))
 }

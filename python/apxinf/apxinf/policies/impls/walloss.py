@@ -17,7 +17,6 @@ import numpy as np
 from PIL import Image
 
 from ...checkpoints import load_torch_state_file
-from .._runner import reset_runner_sampling, runner_contract, runner_diagnostics, runner_infer
 from ..registry import register_policy
 
 __all__ = ["WallossPolicy"]
@@ -578,7 +577,7 @@ class WallossPolicy:
                 if checkpoint is not None
                 else str(model_dir / "model.safetensors")
             )
-            model_runner = apxinf_py.ActionRunner.load(
+            model_runner = apxinf_py.ModelRunner.load(
                 "walloss",
                 ckpt,
                 device=device,
@@ -630,7 +629,9 @@ class WallossPolicy:
         }
         if metadata:
             processor_metadata.update(metadata)
-        reset_runner_sampling(model_runner, int(seed))
+        reset = getattr(model_runner, "reset_sampling", None)
+        if callable(reset):
+            reset(int(seed))
         return cls(
             model_runner,
             processor,
@@ -650,7 +651,7 @@ class WallossPolicy:
             raise ValueError("prepare_rgb_inputs requires the built-in RGB processor")
         vision, token_ids, action_mask = self.processor(observation)
         views, height, width = vision.shape[:3]
-        patch = int(runner_contract(self.model_runner).patch_size)
+        patch = int(self.model_runner.patch_size)
         return dict(
             rgb_u8=vision, layout="nhwc", token_ids=token_ids,
             noise=None if noise is None else np.ascontiguousarray(noise, dtype=np.float32),
@@ -664,11 +665,11 @@ class WallossPolicy:
             inputs = self.prepare_rgb_inputs(observation, noise=noise)
             token_ids = inputs["token_ids"]
             model_started = time.perf_counter()
-            normalized = runner_infer(self.model_runner, **inputs)["actions"]
+            normalized = self.model_runner.infer_rgb(**inputs)
         else:
             vision, token_ids, action_mask = self.processor(observation)
             model_started = time.perf_counter()
-            normalized = runner_diagnostics(self.model_runner).infer_patches(
+            normalized = self.model_runner._infer_patches(
                 vision, token_ids,
                 noise=None if noise is None else np.ascontiguousarray(noise, dtype=np.float32),
                 action_mask=action_mask,

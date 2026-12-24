@@ -16,12 +16,6 @@ pub fn load(
     _backend: Arc<dyn Backend>,
     options: &LoadOptions,
 ) -> Result<LoadedModel> {
-    if options.model_variant.is_some() {
-        return Err(Error::Other(
-            "model gpt_sovits does not yet support model_variant".into(),
-        ));
-    }
-    options.reject_family_overrides("gpt_sovits")?;
     if options.precision != ModelPrecision::Auto {
         return Err(Error::Other(
             "gpt_sovits v5 requires an FP16 converted checkpoint; use precision=auto".into(),

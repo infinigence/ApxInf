@@ -63,7 +63,7 @@ pub(crate) fn load_with_cuda_new(
         cache_dir: recipe.cache_dir,
         ..Default::default()
     };
-    Ok(LoadedModel::Action(Box::new(ModelRunner::new(
+    Ok(LoadedModel::Vla(Box::new(ModelRunner::new(
         ctx,
         weights,
         gemm,

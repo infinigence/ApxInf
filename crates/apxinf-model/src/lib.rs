@@ -111,10 +111,9 @@ pub use qwen_drive::QwenDriveConfig;
 pub use qwen_drive::QwenDriveModelRunner;
 pub use registry::{get, list, register};
 pub use vla::{
-    Action, ActionContract, ActionMetadata, ActionRequest, ActionRuntime, ExecutionMode,
-    ExecutionPolicy, ImageLayout, InferenceSpec, InitialLatent, Observation, PreparationStatus,
-    PrepareEffect, PrepareEvent, PrepareState, PrepareStateMachine, PreparedInference,
-    VisionObservation, VlaContract, VlaMetadata, VlaRequest, VlaRuntime,
+    Action, ExecutionMode, ExecutionPolicy, ImageLayout, InferenceSpec, InitialLatent, Observation,
+    PreparationStatus, PreparedInference, VisionObservation, VlaContract, VlaMetadata, VlaRequest,
+    VlaRuntime,
 };
 
 /// Self-contained FP32 CPU PI0.5 port.

@@ -295,7 +295,7 @@ pub(super) fn load_registered(
         )?),
         ModelPrecision::Auto => unreachable!("automatic precision was resolved"),
     };
-    Ok(LoadedModel::Action(runtime))
+    Ok(LoadedModel::Vla(runtime))
 }
 
 fn resolve_precision(requested: ModelPrecision, sm: u32) -> Result<ModelPrecision> {

@@ -490,7 +490,7 @@ mod tests {
             &LoadOptions::default(),
         )
         .unwrap();
-        let LoadedModel::Action(runner) = loaded else {
+        let LoadedModel::Vla(runner) = loaded else {
             panic!("VLA required")
         };
         let observations = [&original, &images, &text, &state, &original, &original];

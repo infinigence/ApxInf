@@ -17,7 +17,6 @@ import numpy as np
 from PIL import Image
 
 from ...processors.transforms import lookup_key
-from .._runner import runner_contract, runner_infer
 from ..base import StateConditionedModelRunnerProtocol
 from ..registry import register_policy
 
@@ -156,10 +155,9 @@ class CosmosPolicy:
             raise ValueError("Cosmos Policy requires wrist and primary image keys in that order")
         if not tasks or any(not isinstance(task, str) or not task for task in tasks) or len(set(tasks)) != len(tasks):
             raise ValueError("Cosmos Policy task table must contain unique nonempty strings")
-        contract = runner_contract(model_runner)
-        if (contract.action_horizon, contract.action_dim, contract.num_views, contract.image_size) != (16, 7, 2, 224):
+        if (model_runner.action_horizon, model_runner.action_dim, model_runner.num_views, model_runner.image_size) != (16, 7, 2, 224):
             raise ValueError("Cosmos Policy runner does not match the LIBERO direct profile")
-        if tuple(contract.initial_latent_shape) != _LATENT_SHAPE:
+        if tuple(model_runner.initial_latent_shape) != _LATENT_SHAPE:
             raise ValueError("Cosmos Policy requires the complete joint latent noise shape")
         self.model_runner: StateConditionedModelRunnerProtocol | None = model_runner
         self._tasks = {task: index for index, task in enumerate(tasks)}
@@ -204,7 +202,7 @@ class CosmosPolicy:
         stats = json.loads((root / "libero_dataset_statistics.json").read_text())
         if model_runner is None:
             import apxinf_py
-            model_runner = apxinf_py.ActionRunner.load("cosmos-policy", str(root), device=device, **load_options)
+            model_runner = apxinf_py.ModelRunner.load("cosmos-policy", str(root), device=device, **load_options)
         elif load_options:
             raise ValueError("load options cannot be applied to an injected model_runner")
         return cls(model_runner, tasks=tasks, dataset_stats=stats, state_key=state_key,
@@ -244,11 +242,7 @@ class CosmosPolicy:
             if selected_noise.shape != _LATENT_SHAPE or not np.isfinite(selected_noise).all():
                 raise ValueError(f"Cosmos Policy noise must be finite with shape {_LATENT_SHAPE}")
         model_started = time.perf_counter()
-        normalized = np.array(
-            runner_infer(self.model_runner, rgb, "nhwc", token_ids, noise=selected_noise, state=state)["actions"],
-            dtype=np.float32,
-            copy=True,
-        )
+        normalized = np.array(self.model_runner.infer_rgb(rgb, "nhwc", token_ids, selected_noise, state=state), dtype=np.float32, copy=True)
         model_ms = (time.perf_counter() - model_started) * 1000
         if normalized.shape != (16, 7) or not np.isfinite(normalized).all():
             raise ValueError("Cosmos Policy runtime returned invalid actions")
