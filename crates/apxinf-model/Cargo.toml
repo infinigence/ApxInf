@@ -7,6 +7,11 @@ license = "Apache-2.0"
 [dependencies]
 apxinf-core = { path = "../apxinf-core" }
 apxinf-model-api = { path = "../apxinf-model-api" }
+apxinf-models-cpu = { path = "../apxinf-models-cpu" }
+apxinf-models-hip = { path = "../apxinf-models-hip", optional = true }
+apxinf-models-dcu = { path = "../apxinf-models-dcu", optional = true }
+apxinf-models-maca = { path = "../apxinf-models-maca", optional = true }
+apxinf-models-mlx = { path = "../apxinf-models-mlx", optional = true }
 apxinf-cpu = { path = "../apxinf-cpu" }
 apxinf-mlx = { path = "../apxinf-mlx", optional = true }
 apxinf-coreml = { path = "../apxinf-coreml", optional = true }
@@ -36,14 +41,14 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 
 [features]
 default = []
-openblas = ["apxinf-cpu/openblas"]
+openblas = ["apxinf-cpu/openblas", "apxinf-models-cpu/openblas"]
 # Full NVIDIA CUDA inference on the apxinf-cuda-new runtime.
-cuda = ["dep:apxinf-cuda-new", "dep:apxinf-tokenizer", "dep:sha2"]
-mlx = ["dep:apxinf-mlx", "apxinf-mlx/native", "dep:sha2", "dep:apxinf-tokenizer"]
+cuda = ["dep:apxinf-cuda-new", "dep:apxinf-tokenizer", "dep:sha2", "apxinf-models-cpu/cuda"]
+mlx = ["dep:apxinf-mlx", "apxinf-mlx/native", "dep:apxinf-models-mlx", "apxinf-models-mlx/native", "dep:sha2", "dep:apxinf-tokenizer"]
 # Core ML (Apple Neural Engine) stages in Metal families; implies `mlx`.
-coreml = ["mlx", "dep:apxinf-coreml", "apxinf-coreml/native"]
+coreml = ["mlx", "dep:apxinf-coreml", "apxinf-coreml/native", "apxinf-models-mlx/coreml"]
 # `mlx-signpost` adds os_signpost trace ranges for Instruments.
-mlx-signpost = ["mlx", "apxinf-mlx/signpost"]
+mlx-signpost = ["mlx", "apxinf-mlx/signpost", "apxinf-models-mlx/signpost"]
 # Deprecated alias of `cuda`, kept so existing build commands keep working.
 # It no longer gates anything: `cuda` already pulls in `apxinf-cuda-new`, and
 # the model code that used to hide behind this flag now follows `cuda`.
@@ -53,9 +58,9 @@ cuda-new = ["cuda"]
 pi05-only = ["cuda"]
 # AMD ROCm/HIP inference, independent of both CUDA features: either, both or
 # neither can be enabled.
-hip = ["dep:apxinf-hip"]
-dcu = ["dep:apxinf-dcu"]
-maca = ["dep:apxinf-maca"]
+hip = ["dep:apxinf-hip", "dep:apxinf-models-hip"]
+dcu = ["dep:apxinf-dcu", "dep:apxinf-models-dcu"]
+maca = ["dep:apxinf-maca", "dep:apxinf-models-maca"]
 
 [[example]]
 name = "pi05_bench"

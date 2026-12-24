@@ -26,31 +26,19 @@ pub use apxinf_model_api::debug;
 pub use apxinf_model_api::generation_config;
 pub mod gr00t;
 #[cfg(feature = "hip")]
-pub mod hip_gr00t;
-#[cfg(feature = "hip")]
-pub mod hip_pi05;
+pub use apxinf_models_hip::{hip_gr00t, hip_pi05};
 #[cfg(feature = "dcu")]
-pub mod dcu_pi05;
+pub use apxinf_models_dcu::dcu_pi05;
 #[cfg(feature = "maca")]
-pub mod maca_pi05;
+pub use apxinf_models_maca::maca_pi05;
 pub use apxinf_model_api::image;
 pub mod vision_preprocess;
-pub mod llama;
+pub use apxinf_models_cpu::{cpu_pi05, llama, qwen3vl};
 pub use apxinf_model_api::llm_trait;
 #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
-pub mod metal_clef;
-#[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
-pub mod metal_d3;
-#[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
-pub mod metal_minicpm5;
-#[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
-pub mod metal_qwen3;
-#[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
-pub mod metal_qwen_image;
-#[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
-pub mod metal_qwen3_tts;
-#[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
-mod mlx_decode;
+pub use apxinf_models_mlx::{
+    metal_clef, metal_d3, metal_minicpm5, metal_qwen3, metal_qwen3_tts, metal_qwen_image,
+};
 pub mod pi05;
 pub mod pi0fast;
 pub mod profiling;
@@ -62,7 +50,6 @@ pub mod qwen38;
 pub mod cuda_qwen3_tts;
 #[cfg(feature = "cuda")]
 pub mod cuda_qwen35moe;
-pub mod qwen3vl;
 pub mod qwen_drive;
 pub use apxinf_model_api::registry;
 #[cfg(feature = "cuda")]
@@ -116,6 +103,3 @@ pub use vla::{
     PrepareEffect, PrepareEvent, PrepareState, PrepareStateMachine, PreparedInference,
     VisionObservation, VlaContract, VlaMetadata, VlaRequest, VlaRuntime,
 };
-
-/// Self-contained FP32 CPU PI0.5 port.
-pub mod cpu_pi05;
