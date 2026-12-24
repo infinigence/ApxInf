@@ -359,3 +359,75 @@ fn staged_axial_rope_matches_independent_rotation_and_preserves_values() {
     }
     assert_eq!(read(&qkv), values);
 }
+
+#[test]
+fn ordered_pairwise_flushes_products_and_handles_overflow_and_nan() {
+    let ctx = CudaContext::new(0).unwrap();
+    let tiny = 2f32.powi(-133); // Smallest positive BF16 subnormal.
+    let normal = 2f32.powi(-126);
+    let max = half::bf16::MAX.to_f32();
+    let input = device(
+        &ctx,
+        vec![2, 4],
+        &[1., 1., 1., 1., normal, normal, normal, normal],
+    );
+    let weights = device(
+        &ctx,
+        vec![6, 4],
+        &[
+            tiny,
+            tiny,
+            0.,
+            0.,
+            0.5,
+            0.5,
+            0.,
+            0.,
+            max,
+            max,
+            0.,
+            0.,
+            -max,
+            -max,
+            0.,
+            0.,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.,
+            0.,
+            normal,
+            -normal,
+            0.,
+            0.,
+        ],
+    );
+    let bias = device(&ctx, vec![6], &[0.; 6]);
+    let mut output = device(&ctx, vec![2, 6], &[42.; 12]);
+    let mut gemm = ops::GemmArgs::new(&input, &weights, &mut output).with_output_major_weight();
+    gemm.policy.numerics = ops::GemmNumerics::PairwiseBf16Odd;
+    gemm.policy.allow_fallback = false;
+    ops::gemm_bias(&ctx, ops::GemmBiasArgs { gemm, bias: &bias }).unwrap();
+    ctx.synchronize().unwrap();
+    let actual = read(&output);
+    let expected = [
+        0.,
+        1.,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        0.,
+        0.,
+        0.,
+        7.96875,
+        -7.96875,
+        f32::NAN,
+        0.,
+    ];
+    for (actual, expected) in actual.into_iter().zip(expected) {
+        if expected.is_nan() {
+            assert!(actual.is_nan());
+        } else {
+            assert_eq!(actual.to_bits(), expected.to_bits());
+        }
+    }
+}

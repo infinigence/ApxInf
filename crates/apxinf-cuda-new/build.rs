@@ -678,6 +678,7 @@ fn main() {
         "attention/gates.cpp",
         "attention/providers/custom.cu",
         "attention/staged_bf16.cu",
+        "attention/staged_tiled_bf16.cu",
         "attention/materialized_bf16.cu",
         "attention/providers/wide_bf16.cu",
         "elementwise/ops.cpp",
@@ -1097,6 +1098,7 @@ fn main() {
             Some(
                 "welford4.cu"
                     | "staged_bf16.cu"
+                    | "staged_tiled_bf16.cu"
                     | "staged_fp32.cu"
                     | "gelu_tanh_exp2.cu"
             )
