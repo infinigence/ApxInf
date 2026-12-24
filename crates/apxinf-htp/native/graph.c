@@ -996,6 +996,10 @@ int apx_graph_eval_window(struct apx_plan *p,const uint32_t *ids,unsigned n,unsi
     const unsigned prefix=all==APX_NO_LOGITS?cache_prefix_end(p):p->suffix;
     uint8_t *dst=out;
     for(unsigned j=0;j<n;j++){
+#ifdef __hexagon__
+        if(__builtin_expect(p->prof_decode,0)&&j==0u&&op_begin==0u)
+            memset(apx_prof,0,sizeof(apx_prof));
+#endif
         fill_rope_window(p,p->pos+j,1u);
         unsigned limit=is_last?(all==APX_NO_LOGITS?prefix:(all==1u||j+1==n?p->no:prefix)):op_end;
         if(is_last&&limit<op_begin)limit=op_begin;
@@ -1029,8 +1033,41 @@ int apx_graph_eval_window(struct apx_plan *p,const uint32_t *ids,unsigned n,unsi
                     specs[k]=(struct apx_tile_spec){p->a[op->a].data,w->data,
                                                     w->cols,w->rows,w->type,op->d};
                 }
-                apx_hvx_linear_rows_tile_multi(p->a[op0->b].data,specs,cnt);
+                if(__builtin_expect(p->prof_decode,0)){
+                    const uint64_t _t0=HAP_perf_get_qtimer_count();
+                    apx_hvx_linear_rows_tile_multi(p->a[op0->b].data,specs,cnt);
+                    const uint64_t _dt=HAP_perf_get_qtimer_count()-_t0;
+                    apx_prof[cnt==3u?2u:(cnt==2u?4u:5u)]+=_dt;
+                }else{
+                    apx_hvx_linear_rows_tile_multi(p->a[op0->b].data,specs,cnt);
+                }
                 i+=cnt;
+                continue;
+            }
+            if(__builtin_expect(p->prof_decode,0)){
+                const uint64_t _t0=HAP_perf_get_qtimer_count();
+                eval(p,&p->op[i],ids[j],p->pos+j);
+                const uint64_t _dt=HAP_perf_get_qtimer_count()-_t0;
+                if(i>=p->suffix){
+                    apx_prof[10]+=_dt;
+                }else{
+                    switch(p->op[i].code){
+                    case APX_GATHER: apx_prof[0]+=_dt; break;
+                    case APX_RMS: apx_prof[1]+=_dt; break;
+                    case APX_LINEAR:
+                    case APX_LINEAR_ROWS: {
+                        const struct apx_weight *pw=wt(p,p->op[i].c);
+                        apx_prof[(pw&&pw->cols>2048u)?5u:3u]+=_dt;
+                        break;
+                    }
+                    case APX_ROPE_CACHE: apx_prof[6]+=_dt; break;
+                    case APX_GQA: apx_prof[7]+=_dt; break;
+                    case APX_SWIGLU: apx_prof[8]+=_dt; break;
+                    case APX_ADD: apx_prof[9]+=_dt; break;
+                    default: break;
+                    }
+                }
+                i++;
                 continue;
             }
 #endif
@@ -1038,12 +1075,19 @@ int apx_graph_eval_window(struct apx_plan *p,const uint32_t *ids,unsigned n,unsi
             i++;
         }
         if(is_last&&limit==p->no){
+#ifdef __hexagon__
+            const uint64_t _at0=__builtin_expect(p->prof_decode,0)?HAP_perf_get_qtimer_count():0u;
+#endif
             if(all==APX_ARGMAX_LOGITS){
                 if(argmax_output(p,dst))return 5;
                 dst+=4;
             }else{
                 size_t bytes=4u*p->vocab;memcpy(dst,p->a[p->output].data,bytes);dst+=bytes;
             }
+#ifdef __hexagon__
+            if(__builtin_expect(p->prof_decode,0))
+                apx_prof[10]+=HAP_perf_get_qtimer_count()-_at0;
+#endif
         }
     }
     /* Per-layer APX_ROPE_CACHE already flushes newly written K/V rows. */

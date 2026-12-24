@@ -6,7 +6,7 @@ use crate::{
         tile_span_bytes, w8a8_meta_bytes, ABI, ARGMAX_LOGITS, FUSE_GATE_UP_ENABLE_SHIFT,
         FUSE_UP_ENABLE_SHIFT, GQA_DISABLE_SHIFT, HMX_DISABLE_SHIFT, KV_BIND_BATCH,
         KV_SHARD_BASE, MAX_HVX_WORKERS, MAX_SHARD, NO_LOGITS,
-        PROF_READ, SET_KV_CAP, SET_POS, SHARD_DETACH_BATCH, W8A8_DISABLE_SHIFT,
+        PROF_READ, PROF_SHIFT, SET_KV_CAP, SET_POS, SHARD_DETACH_BATCH, W8A8_DISABLE_SHIFT,
         WINDOW_SHIFT, WORKER_SHIFT,
     },
     Graph, WeightKind, WeightSpan, MAX_BATCH, WIDE_BATCH,
@@ -1311,6 +1311,7 @@ impl Runtime {
             | (u32::from(self.fuse_gate_up_enabled) << FUSE_GATE_UP_ENABLE_SHIFT)
             | (u32::from(!self.w8a8_enabled) << W8A8_DISABLE_SHIFT)
             | (u32::from(windowed) << WINDOW_SHIFT)
+            | (u32::from(self.prof) << PROF_SHIFT)
     }
     pub fn forward(&mut self, ids: &[u32], all: bool) -> Result<(Tensor, Timing)> {
         // Full-logits responses keep the 64-row transport cap; last-row
@@ -1469,7 +1470,7 @@ impl Runtime {
                 );
             }
         }
-        if self.prof && count > 1 {
+        if self.prof {
             self.dump_prof(count);
         }
         self.pos += count;
@@ -1580,7 +1581,7 @@ impl Runtime {
                 );
             }
         }
-        if self.prof && count > 1 {
+        if self.prof {
             self.dump_prof(count);
         }
         self.pos += count;
@@ -1721,7 +1722,7 @@ impl Runtime {
                 );
             }
         }
-        if self.prof && count > 1 {
+        if self.prof {
             self.dump_prof(count);
         }
         self.pos += count;
@@ -1757,6 +1758,14 @@ impl Runtime {
         };
         let ms = |i: usize| u(i) as f64 / 1000.0;
         let tot: u64 = (0..11).map(u).sum();
+        if tokens == 1 {
+            eprintln!(
+                "HTP_PROF_DEC tok=1 sum={:.2}ms gather={:.2} rms={:.2} qkv={:.2} attn_o={:.2} ffn_gu={:.2} ffn_down={:.2} rope={:.2} gqa={:.2} swiglu={:.2} add={:.2} lm_head={:.2}",
+                tot as f64 / 1000.0,
+                ms(0), ms(1), ms(2), ms(3), ms(4), ms(5), ms(6), ms(7), ms(8), ms(9), ms(10),
+            );
+            return;
+        }
         eprintln!(
             "HTP_PROF tok={tokens} w8a8={} sum={:.2}ms gather={:.2} rms={:.2} w8_pack={:.2} w8_pipe={:.2} w8_out={:.2} lin_other={:.2} rope={:.2} gqa={:.2} swiglu={:.2} add={:.2} suffix={:.2} w8_calls={}",
             u32::from(self.w8a8_enabled),

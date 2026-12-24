@@ -19,6 +19,7 @@ enum { APX_PLAN_MAGIC=0x41505850, APX_RESULT_MAGIC=0x41505847, APX_ABI=2,
        APX_FUSE_GATE_UP_ENABLE_SHIFT=20,
        APX_W8A8_DISABLE_SHIFT=21,
        APX_WINDOW_SHIFT=22,
+       APX_PROF_SHIFT=25,
        /* Full-logits requests keep the 64-token cap; last-row prefill may
         * carry up to 256 tokens so long prompts share a single weight pass. */
        APX_MAX_BATCH=64, APX_MAX_WIDE_BATCH=256, APX_MAX_CTX=131072 };
@@ -43,7 +44,7 @@ struct apx_plan {
     uint32_t batch_stride, batch_tokens;
     /* Bits mark SwiGLU instructions whose Up input can stay in VTCM. */
     uint32_t fused_glu[APX_MAX_OP / 32];
-    uint8_t ready, has_linear_rows, batch_failed, allow_fused_up, allow_fused_gate_up, allow_w8a8, kv_external;
+    uint8_t ready, has_linear_rows, batch_failed, allow_fused_up, allow_fused_gate_up, allow_w8a8, kv_external, prof_decode;
 };
 int apx_plan_create(struct apx_plan *p, const uint8_t *blob, size_t len);
 void apx_plan_free(struct apx_plan *p);

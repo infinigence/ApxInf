@@ -29,6 +29,7 @@ pub(crate) const FUSE_UP_ENABLE_SHIFT: u32 = 19;
 pub(crate) const FUSE_GATE_UP_ENABLE_SHIFT: u32 = 20;
 pub(crate) const W8A8_DISABLE_SHIFT: u32 = 21;
 pub(crate) const WINDOW_SHIFT: u32 = 22;
+pub(crate) const PROF_SHIFT: u32 = 25;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]

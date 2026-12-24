@@ -211,6 +211,7 @@ AEEResult apxgraph_run(remote_handle64 h,const unsigned char *req,int n,unsigned
         graph.allow_fused_gate_up=allow_hmx&&((wire>>APX_FUSE_GATE_UP_ENABLE_SHIFT)&1u);
         graph.allow_fused_up=allow_hmx&&
             (graph.allow_fused_gate_up||((wire>>APX_FUSE_UP_ENABLE_SHIFT)&1u));
+        graph.prof_decode=(uint8_t)(((wire>>APX_PROF_SHIFT)&1u)!=0);
         rc=apx_graph_eval_window(&graph,ids,count,eff_mode,nr>32?out+32:NULL,
                                  op_begin,op_end,layer_begin,layer_end,is_last,window_mode);
         if(graph.has_linear_rows){
