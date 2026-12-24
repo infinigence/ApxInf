@@ -139,6 +139,7 @@ impl<B: FullAttentionBackend> Qwen35Session<B> {
             } else {
                 HiddenSelection::Last
             },
+            None,
         )?;
         ctx.synchronize().map_err(Error::Cuda)?;
         self.position = output.end_position;
@@ -209,16 +210,18 @@ impl Qwen35Session<super::attention_backend::Qwen35Fp8AttentionBackend> {
         self.reset(ctx)?;
         self.attention
             .set_image_positions(Some(std::rc::Rc::new(positions)));
-        let result = decoder.run_image_prefill(
+        let result = decoder.run(
             ctx,
             weights,
             &mut self.attention,
             &mut self.committed_attention,
             &self.committed_gdn,
             tokens,
-            embeddings,
             0,
+            DecoderPhase::Prefill,
+            LogitsSelection::Last,
             HiddenSelection::Last,
+            Some(embeddings),
         );
         let sync = ctx.synchronize().map_err(Error::Cuda);
         if result.is_err() || sync.is_err() {

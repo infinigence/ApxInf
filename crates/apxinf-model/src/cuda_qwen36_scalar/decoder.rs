@@ -559,6 +559,7 @@ impl Qwen35Decoder {
         phase: DecoderPhase,
         logits_selection: LogitsSelection,
         hidden_selection: HiddenSelection,
+        embeddings: Option<&Tensor>,
     ) -> Result<DecoderOutput> {
         self.validate_weights(weights)?;
         self.validate_call(
@@ -595,14 +596,14 @@ impl Qwen35Decoder {
             None
         };
         let mut run = || {
-            self.run_validated(
+            scratch.write_token_ids(ctx, token_ids)?;
+            self.run_after_token_ids(
                 ctx,
                 weights,
                 attention,
                 attention_caches,
                 gdn_states,
                 None,
-                token_ids,
                 start_position,
                 phase,
                 logits_selection,
@@ -610,6 +611,7 @@ impl Qwen35Decoder {
                 &mut scratch,
                 None,
                 None,
+                embeddings,
             )
         };
         // Short decode/verifier profiles already own their prepared phases.
@@ -641,59 +643,6 @@ impl Qwen35Decoder {
         } else {
             run()
         }
-    }
-
-    /// Prefill the target with text embeddings whose image rows were replaced on CUDA.
-    pub(super) fn run_image_prefill<B: FullAttentionBackend>(
-        &self,
-        ctx: &CudaContext,
-        weights: &Qwen35DeviceWeights,
-        attention: &mut B,
-        caches: &mut [B::Cache],
-        states: &[GdnState],
-        token_ids: &[u32],
-        embeddings: &Tensor,
-        start_position: usize,
-        hidden_selection: HiddenSelection,
-    ) -> Result<DecoderOutput> {
-        self.validate_weights(weights)?;
-        self.validate_call(
-            caches.len(),
-            states.len(),
-            token_ids,
-            start_position,
-            DecoderPhase::Prefill,
-        )?;
-        let moe = self.architecture.layers[0].moe;
-        let mut scratch = DecoderScratch::new(
-            ctx,
-            self.storage,
-            token_ids.len(),
-            self.architecture.hidden_size,
-            self.architecture.vocab_size,
-            moe.experts,
-            moe.experts_per_token,
-            moe.expert_intermediate_size,
-            LogitsSelection::Last,
-            hidden_selection,
-        )?;
-        scratch.write_token_ids(ctx, token_ids)?;
-        self.run_after_token_ids(
-            ctx,
-            weights,
-            attention,
-            caches,
-            states,
-            None,
-            start_position,
-            DecoderPhase::Prefill,
-            LogitsSelection::Last,
-            hidden_selection,
-            &mut scratch,
-            None,
-            None,
-            Some(embeddings),
-        )
     }
 
     /// Allocate the one-row scratch bank reused by ordinary session decode.
