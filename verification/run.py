@@ -233,6 +233,8 @@ def checks() -> list[Check]:
                 "cpu_pi05",
                 "--test",
                 "pi05_reference_gate",
+                "--test",
+                "qwen3_tts_decode",
             ),
         ),
         Check(
