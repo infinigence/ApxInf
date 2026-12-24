@@ -165,7 +165,7 @@ def check_no_legacy_copy_from_host(crates_root: Path) -> list[str]:
 def check_repo(repo_root: Path) -> tuple[bool, list[str], dict[str, str]]:
     crates_root = repo_root / "crates"
     model_root = crates_root / "apxinf-model/src"
-    rs_path = crates_root / "apxinf-py/src/lib.rs"
+    rs_path = crates_root / "apxinf-py/src"
     pyi_path = crates_root / "apxinf-py/apxinf_py.pyi"
 
     errors: list[str] = []
@@ -173,7 +173,7 @@ def check_repo(repo_root: Path) -> tuple[bool, list[str], dict[str, str]]:
     errors.extend(check_model_unsafe_and_ffi(model_root))
     errors.extend(check_no_legacy_copy_from_host(crates_root))
 
-    if not rs_path.is_file() or not pyi_path.is_file():
+    if not rs_path.exists() or not pyi_path.is_file():
         errors.append(f"missing PyO3/stub files under {crates_root / 'apxinf-py'}")
         pyi_summary = "missing"
     else:

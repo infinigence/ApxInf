@@ -117,7 +117,7 @@ def test_rgb_keyword_contract_matches_native_binding(checkpoint):
     inputs = policy.prepare_rgb_inputs(observation, noise=np.zeros((10, 26)))
     # Read the actual PyO3 declaration so changing native keyword names breaks CI,
     # even if a test runner's Python signature accidentally remains permissive.
-    binding = (ROOT / 'crates/apxinf-py/src/lib.rs').read_text()
+    binding = (ROOT / 'crates/apxinf-py/src/action.rs').read_text()
     declaration = binding[:binding.index("    fn infer<'py>")]
     args = re.findall(r'#\[pyo3\(signature = \((.*?)\)\)\]', declaration, flags=re.S)[-1]
     args = re.sub(r'\bfalse\b', 'False', re.sub(r'\btrue\b', 'True', args))

@@ -29,7 +29,8 @@ def _seed_minimal_repo(root: Path) -> None:
 
     py_dir = root / "crates/apxinf-py/src"
     py_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(REPO_ROOT / "crates/apxinf-py/src/lib.rs", py_dir / "lib.rs")
+    for src_file in sorted((REPO_ROOT / "crates/apxinf-py/src").glob("*.rs")):
+        shutil.copy2(src_file, py_dir / src_file.name)
     shutil.copy2(
         REPO_ROOT / "crates/apxinf-py/apxinf_py.pyi",
         root / "crates/apxinf-py/apxinf_py.pyi",
@@ -666,7 +667,7 @@ class VerificationContractsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _seed_minimal_repo(root)
-            rs_path = root / "crates/apxinf-py/src/lib.rs"
+            rs_path = root / "crates/apxinf-py/src/action.rs"
             pyi_path = root / "crates/apxinf-py/apxinf_py.pyi"
             rs_path.write_text(
                 rs_path.read_text(encoding="utf-8").replace(

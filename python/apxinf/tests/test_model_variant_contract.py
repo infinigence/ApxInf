@@ -33,7 +33,9 @@ def test_public_variant_reaches_native_unchanged(tmp_path, monkeypatch, family, 
                         SimpleNamespace(action_dim=7, action_horizon=16))
     # Use the actual native signature, not a **kwargs mock that hides API drift.
     root = Path(__file__).resolve().parents[3]
-    source = (root / 'crates/apxinf-py/src/lib.rs').read_text()
+    source = "\n".join(
+        p.read_text() for p in sorted((root / 'crates/apxinf-py/src').glob('*.rs'))
+    )
     args = next(args for args in re.findall(r'#\[pyo3\(signature = \(([^\n]*)\)\)\]', source)
                 if args.startswith('model, path,'))
     namespace = {}
