@@ -10,9 +10,13 @@ pub(crate) const ABI: u32 = 2;
 pub(crate) const NO_LOGITS: u32 = 3;
 pub(crate) const ARGMAX_LOGITS: u32 = 4;
 pub(crate) const PROF_READ: u32 = 5;
+#[allow(dead_code)]
 pub(crate) const KV_BIND: u32 = 6;
 pub(crate) const SET_POS: u32 = 7;
+#[allow(dead_code)]
 pub(crate) const SHARD_DETACH: u32 = 8;
+pub(crate) const KV_BIND_BATCH: u32 = 9;
+pub(crate) const SHARD_DETACH_BATCH: u32 = 10;
 pub(crate) const MAX_SHARD: usize = 256;
 pub(crate) const KV_SHARD_BASE: usize = 64;
 pub(crate) const MAX_CTX: u32 = 131_072;

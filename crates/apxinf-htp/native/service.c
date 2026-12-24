@@ -132,6 +132,36 @@ AEEResult apxgraph_run(remote_handle64 h,const unsigned char *req,int n,unsigned
         shard[count].data=NULL;shard[count].bytes=0;shard[count].fd=-1;
         reply(out,mode,0,0);return 0;
     }
+    if(mode==APX_KV_BIND_BATCH){
+        if(requested||nr!=32||!graph.workspace||!count||count>graph.caches||n!=16+(int)(20*count))return 2;
+        const size_t layer_bytes=(size_t)graph.capacity*graph.kv*sizeof(uint16_t);
+        for(unsigned i=0;i<count;i++){
+            const int off=16+(int)(20*i);
+            const unsigned layer=word(req+off);
+            const unsigned k_shard=word(req+off+4), k_off=word(req+off+8);
+            const unsigned v_shard=word(req+off+12), v_off=word(req+off+16);
+            if(layer>=graph.caches||k_shard<APX_KV_SHARD_BASE||k_shard>=APX_MAX_SHARD||!shard[k_shard].data||
+               v_shard<APX_KV_SHARD_BASE||v_shard>=APX_MAX_SHARD||!shard[v_shard].data||
+               (k_off&127u)||(v_off&127u))return 2;
+            if((size_t)k_off>shard[k_shard].bytes||layer_bytes>shard[k_shard].bytes-(size_t)k_off||
+               (size_t)v_off>shard[v_shard].bytes||layer_bytes>shard[v_shard].bytes-(size_t)v_off)return 2;
+            graph.k_layer[layer]=(uint16_t *)(uintptr_t)(shard[k_shard].data+k_off);
+            graph.v_layer[layer]=(uint16_t *)(uintptr_t)(shard[v_shard].data+v_off);
+        }
+        reply(out,mode,0,0);return 0;
+    }
+    if(mode==APX_SHARD_DETACH_BATCH){
+        if(requested||nr!=32||!count||count>APX_MAX_SHARD||n!=16+(int)(4*count))return 2;
+        for(unsigned i=0;i<count;i++){
+            const unsigned idx=word(req+16+(int)(4*i));
+            if(idx<APX_KV_SHARD_BASE||idx>=APX_MAX_SHARD||!shard[idx].data)return 2;
+            clear_kv_ptr_in_shard(shard[idx].data,shard[idx].bytes);
+            int rc=HAP_mmap_put(shard[idx].fd);
+            if(rc)return rc;
+            shard[idx].data=NULL;shard[idx].bytes=0;shard[idx].fd=-1;
+        }
+        reply(out,mode,0,0);return 0;
+    }
     const int extra = window_mode ? 16 : 0;
     if((mode>1&&mode!=APX_NO_LOGITS&&mode!=APX_ARGMAX_LOGITS)||!requested||requested>APX_MAX_HVX_WORKERS||!graph.workspace||!count||
        count>(mode==1?APX_MAX_BATCH:APX_MAX_WIDE_BATCH)||

@@ -96,6 +96,11 @@ APX_W8A8_HIDDEN void apx_hmx_w8a8_rescale_range(
     const uint8_t *w8_meta, const struct apx_hmx_w8a8_plan *p, unsigned pair0,
     unsigned npairs_chunk, unsigned unit0, unsigned unit1);
 
+APX_W8A8_HIDDEN void apx_hmx_w8a8_rescale_q4_sb_range(
+    const uint8_t *src_cbuf, uint8_t *dst_wbuf, float *dw_vtcm, uint8_t *bias_vtcm,
+    const uint8_t *w8_meta, const struct apx_hmx_w8a8_plan *p, unsigned pair0,
+    unsigned npairs_chunk, unsigned sb0, unsigned sb1);
+
 APX_W8A8_HIDDEN void apx_hmx_w8a8_out_range(
     float *out, unsigned out_stride, const uint8_t *out_vtcm,
     const float *da_vtcm, const float *dw_vtcm,

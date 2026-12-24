@@ -35,7 +35,8 @@ enum { JOB_LINEAR = 0, JOB_GQA_DECODE = 1, JOB_GQA_BATCH = 2, JOB_SWIGLU_BATCH =
        JOB_HMX_FLASH_PREP_Q = 39, JOB_HMX_FLASH_PREP_K = 40,
        JOB_HMX_FLASH_PREP_V = 41, JOB_HMX_FLASH_SOFT = 42,
        JOB_HMX_FLASH_OACC = 43, JOB_HMX_FLASH_OUT = 44,
-       JOB_HMX_FLASH_DEC_SOFT = 45, JOB_HMX_FLASH_DEC_OACC = 46 };
+       JOB_HMX_FLASH_DEC_SOFT = 45, JOB_HMX_FLASH_DEC_OACC = 46,
+       JOB_HMX_W8A8_RESCALE_SB = 47 };
 enum hmx_epilogue { HMX_STORE_F32, HMX_UP_SWIGLU, HMX_GATE_UP_SWIGLU };
 struct r16_stage {
     uint8_t *act;
@@ -81,8 +82,22 @@ struct worker {
     qurt_thread_t tid;
     qurt_sem_t next, done;
     struct job job;
-    int lock, stop, park, err;
+    int lock, stop, park, err, active_spin;
+    uint32_t host_gen;
+    _Alignas(128) uint32_t go_gen;
+    _Alignas(128) uint32_t done_gen;
 };
+static inline void pool_wake_worker(struct worker *w) {
+    __atomic_store_n(&w->go_gen, ++w->host_gen, __ATOMIC_RELEASE);
+}
+static inline void pool_wait_worker(struct worker *w) {
+    const uint32_t want = w->host_gen;
+    while (__atomic_load_n(&w->done_gen, __ATOMIC_ACQUIRE) != want) {
+#if defined(__hexagon__)
+        __asm__ volatile("pause(#16)" ::: "memory");
+#endif
+    }
+}
 static struct worker workers[APX_MAX_HVX_WORKERS - 1];
 static unsigned pool_alive;
 static _Alignas(128) uint8_t stacks[APX_MAX_HVX_WORKERS - 1][WORKER_STACK];
@@ -167,8 +182,9 @@ static void worker_main(void *arg) {
     const unsigned lane = (unsigned)(w - workers) + 1u;
     for (;;) {
         w->lock = qurt_hvx_try_lock(QURT_HVX_MODE_128B);
-        qurt_sem_up(&w->done);
         if (w->lock) {
+            w->active_spin = 0;
+            qurt_sem_up(&w->done);
             qurt_sem_down(&w->next);
             if (w->stop) {
                 qurt_thread_exit(0);
@@ -176,8 +192,17 @@ static void worker_main(void *arg) {
             }
             continue;
         }
+        uint32_t gen = __atomic_load_n(&w->go_gen, __ATOMIC_RELAXED);
+        w->active_spin = 1;
+        qurt_sem_up(&w->done);
         for (;;) {
-            qurt_sem_down(&w->next);
+            uint32_t g;
+            while ((g = __atomic_load_n(&w->go_gen, __ATOMIC_ACQUIRE)) == gen) {
+#if defined(__hexagon__)
+                __asm__ volatile("pause(#16)" ::: "memory");
+#endif
+            }
+            gen = g;
             if (w->stop || w->park) break;
             const struct job j = w->job;
             w->err = 0;
@@ -269,6 +294,11 @@ static void worker_main(void *arg) {
             apx_hmx_w8a8_rescale_range(j.actv, j.w8_dst, j.w8_dw, j.w8_bias,
                                        j.w8_meta, j.w8p, j.gkh, j.ghalf,
                                        j.first, j.end);
+            __asm__ volatile("syncht" ::: "memory");
+        } else if (j.kind == JOB_HMX_W8A8_RESCALE_SB) {
+            apx_hmx_w8a8_rescale_q4_sb_range(j.actv, j.w8_dst, j.w8_dw, j.w8_bias,
+                                             j.w8_meta, j.w8p, j.gkh, j.ghalf,
+                                             j.first, j.end);
             __asm__ volatile("syncht" ::: "memory");
         } else if (j.kind == JOB_HMX_W8A8_OUT) {
             apx_hmx_w8a8_out_range(j.out, j.out_stride, j.actv,
@@ -401,10 +431,12 @@ static void worker_main(void *arg) {
             apx_linear_batch(j.out, j.x, j.weights, j.cols, j.first, j.end, j.type,
                              j.tokens, j.x_stride, j.out_stride);
         }
-        qurt_sem_up(&w->done);
+        __atomic_store_n(&w->done_gen, gen, __ATOMIC_RELEASE);
         }
+        w->active_spin = 0;
         const int ul = qurt_hvx_unlock();
         w->lock = ul;
+        __atomic_store_n(&w->done_gen, gen, __ATOMIC_RELEASE);
         if (w->stop) {
             qurt_thread_exit(ul);
             return;
@@ -441,7 +473,10 @@ void apx_hvx_pool_shutdown(void) {
     for (unsigned i = 0; i < pool_alive; ++i) {
         workers[i].stop = 1;
         workers[i].park = 0;
-        qurt_sem_up(&workers[i].next);
+        if (workers[i].active_spin)
+            pool_wake_worker(&workers[i]);
+        else
+            qurt_sem_up(&workers[i].next);
     }
     for (unsigned i = 0; i < pool_alive; ++i) (void)reap(&workers[i]);
     pool_alive = 0;
@@ -463,9 +498,10 @@ int apx_hvx_pool_end(void) {
     }
     for (unsigned i = 0; i + 1 < lanes; ++i) {
         workers[i].park = 1;
-        qurt_sem_up(&workers[i].next);
+        pool_wake_worker(&workers[i]);
     }
     for (unsigned i = 0; i + 1 < lanes; ++i) {
+        pool_wait_worker(&workers[i]);
         qurt_sem_down(&workers[i].done);
         if (workers[i].lock && !broken) broken = workers[i].lock;
     }
@@ -597,12 +633,12 @@ static void tile_pack_parallel(const float *x, unsigned cols, uint8_t *base,
             .kind = JOB_TILE_PACK, .x = x, .cols = cols, .actv = base,
             .act_stride = (unsigned)act_stride, .tokens = tokens,
             .x_stride = x_stride, .layout = layout};
-        qurt_sem_up(&w->next);
+        pool_wake_worker(w);
     }
     const unsigned u1 = (unsigned)(((uint64_t)total) / lanes);
     apx_tile_pack_vtcm_flat(x, cols, base, act_stride, tokens, x_stride, 0, u1, layout);
     for (unsigned i = 1; i < lanes; ++i) {
-        qurt_sem_down(&workers[i - 1].done);
+        pool_wait_worker(&workers[i - 1]);
         const int werr = workers[i - 1].err;
         if (werr && !broken) broken = werr;
     }
@@ -640,7 +676,7 @@ static void tile_dispatch(float *out, const uint8_t *weights, unsigned cols,
             .type = type, .tokens = tokens, .x_stride = 0,
             .out_stride = out_stride, .layout = layout, .actv = tile_vtcm,
             .act_stride = ab, .tile_slot = tile_lane_slot(i), .lane = i};
-        qurt_sem_up(&w->next);
+        pool_wake_worker(w);
     }
     int rc;
     if (tokens == 1)
@@ -659,7 +695,7 @@ static void tile_dispatch(float *out, const uint8_t *weights, unsigned cols,
                                          out_stride, tile_lane_slot(0), 0);
     if (rc && !broken) broken = rc;
     for (unsigned i = 1; i < lanes; ++i) {
-        qurt_sem_down(&workers[i - 1].done);
+        pool_wait_worker(&workers[i - 1]);
         const int werr = workers[i - 1].err;
         if (werr && !broken) broken = werr;
     }
@@ -759,12 +795,12 @@ void apx_hvx_linear_rows_tile_multi(const float *x,
         struct worker *w = &workers[i - 1];
         w->err = 0;
         w->job = (struct job){.kind = JOB_TILE_MULTI, .lane = i};
-        qurt_sem_up(&w->next);
+        pool_wake_worker(w);
     }
     int mrc = tile_multi_lane(0);
     if (mrc && !broken) broken = mrc;
     for (unsigned i = 1; i < lanes; ++i) {
-        qurt_sem_down(&workers[i - 1].done);
+        pool_wait_worker(&workers[i - 1]);
         const int werr = workers[i - 1].err;
         if (werr && !broken) broken = werr;
     }
@@ -786,7 +822,7 @@ static unsigned hmx_lane_unit(unsigned total, unsigned lane) {
 
 static void hmx_wait_hvx_workers(void) {
     for (unsigned i = 1; i < lanes; ++i)
-        qurt_sem_down(&workers[i - 1].done);
+        pool_wait_worker(&workers[i - 1]);
 }
 
 static void hmx_pack_parallel(const float *x, unsigned cols, unsigned tokens,
@@ -811,7 +847,7 @@ static void hmx_pack_parallel(const float *x, unsigned cols, unsigned tokens,
             .tokens = tokens, .x_stride = x_stride,
             .act_half_bytes = p->act_half_bytes,
             .first = hmx_lane_unit(total, i), .end = hmx_lane_unit(total, i + 1)};
-        qurt_sem_up(&w->next);
+        pool_wake_worker(w);
     }
     if (tokens > 32u)
         apx_hmx_pack_wide_range(x, cols, act, p->act_half_bytes, tokens,
@@ -836,7 +872,7 @@ static void hmx_deq_launch(const uint8_t *src, uint8_t *dst, unsigned type,
                 .kind = JOB_HMX_DEQ, .weights = src, .actv = dst, .type = type,
                 .first = hmx_lane_unit(total, i),
                 .end = hmx_lane_unit(total, i + 1)};
-            qurt_sem_up(&w->next);
+            pool_wake_worker(w);
         }
     }
     apx_hmx_deq_range(src, dst, type, 0, hmx_lane_unit(total, 1));
@@ -860,7 +896,7 @@ static void hmx_out_parallel(float *out, unsigned stride, unsigned tokens,
             .out_stride = stride, .actv = obuf, .cols = p->rows, .tokens = tokens,
             .pack_act = (unsigned)pack_act,
             .first = hmx_lane_unit(total, i), .end = hmx_lane_unit(total, i + 1)};
-        qurt_sem_up(&w->next);
+        pool_wake_worker(w);
     }
     const unsigned end = hmx_lane_unit(total, 1);
     if (epilogue == HMX_GATE_UP_SWIGLU)
@@ -1138,7 +1174,7 @@ static int hmx_w8a8_try_linear_ex(float *out, const float *x, const uint8_t *wei
                 .kind = JOB_HMX_W8A8_PACK, .x = x, .cols = cols,
                 .tokens = tokens, .x_stride = x_stride,
                 .w8_dst = act_vtcm, .w8_dw = da_vtcm, .gkh = p.n_row_tiles_64};
-            qurt_sem_up(&w->next);
+            pool_wake_worker(w);
         }
         apx_hmx_w8a8_pack_act_range(x, cols, tokens, x_stride, act_vtcm, da_vtcm,
                                     p.n_row_tiles_64, 0u, lanes);
@@ -1207,19 +1243,36 @@ static int hmx_w8a8_try_linear_ex(float *out, const float *x, const uint8_t *wei
         }
         const uint64_t _th0 = HAP_perf_get_time_us();
         const unsigned rtot = 2u * prev_np * p.n_groups;
-        for (unsigned lane = 1; lane < lanes; ++lane) {
-            struct worker *w = &workers[lane - 1];
-            w->err = 0;
-            w->job = (struct job){
-                .kind = JOB_HMX_W8A8_RESCALE, .actv = cbuf[i & 1u],
-                .w8_dst = wbuf[i & 1u], .w8_dw = dw_vtcm, .w8_bias = bias_vtcm,
-                .w8_meta = w8_meta, .w8p = &p, .gkh = prev_pair0, .ghalf = prev_np,
-                .first = hmx_lane_unit(rtot, lane),
-                .end = hmx_lane_unit(rtot, lane + 1)};
-            qurt_sem_up(&w->next);
+        if (p.layout == 5u && p.type == APX_Q4_K && rtot < lanes) {
+            const unsigned sbtn = rtot * 8u;
+            for (unsigned lane = 1; lane < lanes; ++lane) {
+                struct worker *w = &workers[lane - 1];
+                w->err = 0;
+                w->job = (struct job){
+                    .kind = JOB_HMX_W8A8_RESCALE_SB, .actv = cbuf[i & 1u],
+                    .w8_dst = wbuf[i & 1u], .w8_dw = dw_vtcm, .w8_bias = bias_vtcm,
+                    .w8_meta = w8_meta, .w8p = &p, .gkh = prev_pair0, .ghalf = prev_np,
+                    .first = hmx_lane_unit(sbtn, lane),
+                    .end = hmx_lane_unit(sbtn, lane + 1)};
+                pool_wake_worker(w);
+            }
+            apx_hmx_w8a8_rescale_q4_sb_range(cbuf[i & 1u], wbuf[i & 1u], dw_vtcm, bias_vtcm,
+                                             w8_meta, &p, prev_pair0, prev_np, 0, hmx_lane_unit(sbtn, 1));
+        } else {
+            for (unsigned lane = 1; lane < lanes; ++lane) {
+                struct worker *w = &workers[lane - 1];
+                w->err = 0;
+                w->job = (struct job){
+                    .kind = JOB_HMX_W8A8_RESCALE, .actv = cbuf[i & 1u],
+                    .w8_dst = wbuf[i & 1u], .w8_dw = dw_vtcm, .w8_bias = bias_vtcm,
+                    .w8_meta = w8_meta, .w8p = &p, .gkh = prev_pair0, .ghalf = prev_np,
+                    .first = hmx_lane_unit(rtot, lane),
+                    .end = hmx_lane_unit(rtot, lane + 1)};
+                pool_wake_worker(w);
+            }
+            apx_hmx_w8a8_rescale_range(cbuf[i & 1u], wbuf[i & 1u], dw_vtcm, bias_vtcm,
+                                       w8_meta, &p, prev_pair0, prev_np, 0, hmx_lane_unit(rtot, 1));
         }
-        apx_hmx_w8a8_rescale_range(cbuf[i & 1u], wbuf[i & 1u], dw_vtcm, bias_vtcm,
-                                   w8_meta, &p, prev_pair0, prev_np, 0, hmx_lane_unit(rtot, 1));
         __asm__ volatile("syncht" ::: "memory");
         apx_prof[14] += HAP_perf_get_time_us() - _th0;
         pending_hvx = 1;
@@ -1277,7 +1330,7 @@ static int hmx_w8a8_try_linear_ex(float *out, const float *x, const uint8_t *wei
                 .kind = JOB_HMX_W8A8_OUT_ADD_RMS_PACK, .out = out,
                 .out_stride = out_stride, .w8_dst = tile_vtcm, .w8p = &p,
                 .w = w_rms, .eps = eps, .gkh = act_dst_off, .ghalf = da_dst_off};
-            qurt_sem_up(&w->next);
+            pool_wake_worker(w);
         }
         apx_hmx_w8a8_out_add_rms_pack_range(out, out_stride, tile_vtcm, &p,
                                             w_rms, eps, act_dst_off, da_dst_off,
@@ -1302,7 +1355,7 @@ static int hmx_w8a8_try_linear_ex(float *out, const float *x, const uint8_t *wei
                 .w8_write_fp32 = add_inplace,
                 .first = hmx_lane_unit(otot, lane),
                 .end = hmx_lane_unit(otot, lane + 1)};
-            qurt_sem_up(&w->next);
+            pool_wake_worker(w);
         }
         apx_hmx_w8a8_out_range(out, out_stride, out_vtcm, da_vtcm, dw_vtcm,
                                &p, 0, hmx_lane_unit(otot, 1), add_inplace);
@@ -1352,7 +1405,7 @@ int apx_hmx_w8a8_rms_pack(const float *norm_key, const float *x,
             .kind = JOB_HMX_W8A8_RMS_PACK, .x = x, .w = w_rms, .cols = cols,
             .eps = eps, .tokens = tokens, .x_stride = x_stride,
             .w8_dst = act_vtcm, .w8_dw = da_vtcm, .gkh = n_rt};
-        qurt_sem_up(&w->next);
+        pool_wake_worker(w);
     }
     apx_hmx_w8a8_rms_pack_range(x, w_rms, cols, eps, tokens, x_stride,
                                 act_vtcm, da_vtcm, n_rt, 0u, lanes);
@@ -1446,7 +1499,7 @@ int apx_hmx_w8a8_gate_up_swiglu(float *out, const float *x, const uint8_t *gate,
                         .kind = JOB_VTCM_COPY, .actv = act_src, .w8_dst = act_in,
                         .first = hmx_lane_unit(nvec, i),
                         .end = hmx_lane_unit(nvec, i + 1)};
-                    qurt_sem_up(&w->next);
+                    pool_wake_worker(w);
                 }
                 apx_hmx_w8a8_copy_vtcm_range(act_in, act_src, 0u, hmx_lane_unit(nvec, 1));
                 __asm__ volatile("syncht" ::: "memory");
@@ -1462,7 +1515,7 @@ int apx_hmx_w8a8_gate_up_swiglu(float *out, const float *x, const uint8_t *gate,
                 .kind = JOB_HMX_W8A8_PACK, .x = x, .cols = 2048u,
                 .tokens = tokens, .x_stride = x_stride,
                 .w8_dst = act_in, .w8_dw = da_in, .gkh = gu.base.n_row_tiles_64};
-            qurt_sem_up(&w->next);
+            pool_wake_worker(w);
         }
         apx_hmx_w8a8_pack_act_range(x, 2048u, tokens, x_stride, act_in, da_in,
                                     gu.base.n_row_tiles_64, 0u, lanes);
@@ -1546,19 +1599,36 @@ int apx_hmx_w8a8_gate_up_swiglu(float *out, const float *x, const uint8_t *gate,
             }
             const uint64_t _th0 = HAP_perf_get_time_us();
             const unsigned rtot = 2u * res_np;
-            for (unsigned lane = 1; lane < lanes; ++lane) {
-                struct worker *w = &workers[lane - 1];
-                w->err = 0;
-                w->job = (struct job){
-                    .kind = JOB_HMX_W8A8_RESCALE, .actv = cbuf[i & 1u],
-                    .w8_dst = wbuf[i & 1u], .w8_dw = res_dw, .w8_bias = bias_vtcm,
-                    .w8_meta = res_meta, .w8p = &gu.base, .gkh = res_pair0, .ghalf = res_np,
-                    .first = hmx_lane_unit(rtot, lane),
-                    .end = hmx_lane_unit(rtot, lane + 1)};
-                qurt_sem_up(&w->next);
+            if (gu.base.layout == 5u && gu.base.type == APX_Q4_K && rtot < lanes) {
+                const unsigned sbtn = rtot * 8u;
+                for (unsigned lane = 1; lane < lanes; ++lane) {
+                    struct worker *w = &workers[lane - 1];
+                    w->err = 0;
+                    w->job = (struct job){
+                        .kind = JOB_HMX_W8A8_RESCALE_SB, .actv = cbuf[i & 1u],
+                        .w8_dst = wbuf[i & 1u], .w8_dw = res_dw, .w8_bias = bias_vtcm,
+                        .w8_meta = res_meta, .w8p = &gu.base, .gkh = res_pair0, .ghalf = res_np,
+                        .first = hmx_lane_unit(sbtn, lane),
+                        .end = hmx_lane_unit(sbtn, lane + 1)};
+                    pool_wake_worker(w);
+                }
+                apx_hmx_w8a8_rescale_q4_sb_range(cbuf[i & 1u], wbuf[i & 1u], res_dw, bias_vtcm,
+                                                 res_meta, &gu.base, res_pair0, res_np, 0, hmx_lane_unit(sbtn, 1));
+            } else {
+                for (unsigned lane = 1; lane < lanes; ++lane) {
+                    struct worker *w = &workers[lane - 1];
+                    w->err = 0;
+                    w->job = (struct job){
+                        .kind = JOB_HMX_W8A8_RESCALE, .actv = cbuf[i & 1u],
+                        .w8_dst = wbuf[i & 1u], .w8_dw = res_dw, .w8_bias = bias_vtcm,
+                        .w8_meta = res_meta, .w8p = &gu.base, .gkh = res_pair0, .ghalf = res_np,
+                        .first = hmx_lane_unit(rtot, lane),
+                        .end = hmx_lane_unit(rtot, lane + 1)};
+                    pool_wake_worker(w);
+                }
+                apx_hmx_w8a8_rescale_range(cbuf[i & 1u], wbuf[i & 1u], res_dw, bias_vtcm,
+                                           res_meta, &gu.base, res_pair0, res_np, 0, hmx_lane_unit(rtot, 1));
             }
-            apx_hmx_w8a8_rescale_range(cbuf[i & 1u], wbuf[i & 1u], res_dw, bias_vtcm,
-                                       res_meta, &gu.base, res_pair0, res_np, 0, hmx_lane_unit(rtot, 1));
             __asm__ volatile("syncht" ::: "memory");
             apx_prof[14] += HAP_perf_get_time_us() - _th0;
             pending_hvx = 1;
@@ -1601,7 +1671,7 @@ int apx_hmx_w8a8_gate_up_swiglu(float *out, const float *x, const uint8_t *gate,
                 .kind = JOB_HMX_W8A8_GU_SWIGLU, .out = out, .out_stride = out_stride,
                 .actv = tile_vtcm, .w8gu = &gu, .w8_write_fp32 = write_fp32,
                 .gkh = g_down};
-            qurt_sem_up(&w->next);
+            pool_wake_worker(w);
         }
         apx_hmx_w8a8_gu_swiglu_pack_range(out, out_stride, write_fp32, tile_vtcm,
                                           &gu, 0u, lanes, g_down);
@@ -1698,7 +1768,7 @@ void apx_hvx_linear_rows(float *out, const float *x, const uint8_t *weights,
                               .end=row_boundary(rows, i + 1), .type=type,
                               .tokens=1, .x_stride=0, .out_stride=0, .layout=layout,
                               .pack=q8_pack_buf};
-        qurt_sem_up(&w->next);
+        pool_wake_worker(w);
     }
     if (layout==2)
         apx_linear_q8_hdr(out, q8_pack_buf, weights, cols, 0, row_boundary(rows, 1));
@@ -1708,7 +1778,7 @@ void apx_hvx_linear_rows(float *out, const float *x, const uint8_t *weights,
         apx_linear_c1(out, x, weights, cols, 0, row_boundary(rows, 1), type);
     else
         apx_linear(out, x, weights, cols, 0, row_boundary(rows, 1), type);
-    for (unsigned i = 1; i < lanes; ++i) qurt_sem_down(&workers[i - 1].done);
+    for (unsigned i = 1; i < lanes; ++i) pool_wait_worker(&workers[i - 1]);
 }
 
 void apx_hvx_linear_rows_batch(float *out, const float *x, const uint8_t *weights,
@@ -1755,7 +1825,7 @@ void apx_hvx_linear_rows_batch(float *out, const float *x, const uint8_t *weight
                               .tokens=tokens, .x_stride=x_stride, .out_stride=out_stride,
                               .layout=layout, .prepacked=(unsigned)q4k_packed,
                               .pack=q8_pack_buf};
-        qurt_sem_up(&w->next);
+        pool_wake_worker(w);
     }
     if (layout==2)
         apx_linear_q8_hdr_batch(out, q8_pack_buf, weights, cols, 0, row_boundary(rows, 1),
@@ -1771,7 +1841,7 @@ void apx_hvx_linear_rows_batch(float *out, const float *x, const uint8_t *weight
     else
         apx_linear_batch(out, x, weights, cols, 0, row_boundary(rows, 1), type,
                          tokens, x_stride, out_stride);
-    for (unsigned i = 1; i < lanes; ++i) qurt_sem_down(&workers[i - 1].done);
+    for (unsigned i = 1; i < lanes; ++i) pool_wait_worker(&workers[i - 1]);
 }
 
 void apx_hvx_swiglu_batch(float *gate, const float *up, unsigned n,
@@ -1780,10 +1850,10 @@ void apx_hvx_swiglu_batch(float *gate, const float *up, unsigned n,
         struct worker *w = &workers[i - 1];
         w->job = (struct job){.kind=JOB_SWIGLU_BATCH, .out=gate, .x=up, .d=n,
                               .tokens=tokens, .x_stride=stride, .out_stride=stride};
-        qurt_sem_up(&w->next);
+        pool_wake_worker(w);
     }
     apx_swiglu_lane_batch(gate, up, n, tokens, stride, 0, lanes);
-    for (unsigned i = 1; i < lanes; ++i) qurt_sem_down(&workers[i - 1].done);
+    for (unsigned i = 1; i < lanes; ++i) pool_wait_worker(&workers[i - 1]);
 }
 
 static int hmx_gqa_flash_decode_try(float *out, const float *q, const uint16_t *k,
@@ -1798,11 +1868,11 @@ void apx_hvx_gqa_decode(float *out, const float *q, const uint16_t *k, const uin
         struct worker *w = &workers[i - 1];
         w->job = (struct job){.kind=JOB_GQA_DECODE, .out=out, .x=q, .k=k, .v=v,
                               .hq=hq, .hk=hk, .d=d, .visible=visible};
-        qurt_sem_up(&w->next);
+        pool_wake_worker(w);
     }
     d3_gqa_lane_decode(out, q, k, v, gqa_scratch[0], hq, hk, d, visible, 0, lanes);
     __asm__ volatile("syncht" ::: "memory");
-    for (unsigned i = 1; i < lanes; ++i) qurt_sem_down(&workers[i - 1].done);
+    for (unsigned i = 1; i < lanes; ++i) pool_wait_worker(&workers[i - 1]);
     d3_gqa_split_merge(out, hq, hk, d, visible, lanes);
 }
 
@@ -1814,11 +1884,11 @@ void apx_hvx_rms_batch(float *out, const float *x, const float *w, unsigned n,
         wk->job = (struct job){.kind=JOB_RMS_BATCH, .out=out, .x=x, .w=w,
                                .d=n, .eps=eps, .tokens=tokens,
                                .x_stride=x_stride, .out_stride=out_stride};
-        qurt_sem_up(&wk->next);
+        pool_wake_worker(wk);
     }
     for (unsigned t = 0; t < tokens; t += lanes)
         apx_rms(out + (size_t)t * out_stride, x + (size_t)t * x_stride, w, n, eps);
-    for (unsigned i = 1; i < lanes; ++i) qurt_sem_down(&workers[i - 1].done);
+    for (unsigned i = 1; i < lanes; ++i) pool_wait_worker(&workers[i - 1]);
 }
 
 void apx_hvx_add_batch(float *dst, const float *src, unsigned n,
@@ -1827,10 +1897,10 @@ void apx_hvx_add_batch(float *dst, const float *src, unsigned n,
         struct worker *wk = &workers[i - 1];
         wk->job = (struct job){.kind=JOB_ADD_BATCH, .out=dst, .x=src, .d=n,
                                .tokens=tokens, .x_stride=stride, .out_stride=stride};
-        qurt_sem_up(&wk->next);
+        pool_wake_worker(wk);
     }
     apx_add_lane_batch(dst, src, n, tokens, stride, 0, lanes);
-    for (unsigned i = 1; i < lanes; ++i) qurt_sem_down(&workers[i - 1].done);
+    for (unsigned i = 1; i < lanes; ++i) pool_wait_worker(&workers[i - 1]);
 }
 
 void apx_hvx_gather_batch(float *out, const uint8_t *weights, unsigned cols,
@@ -1842,12 +1912,12 @@ void apx_hvx_gather_batch(float *out, const uint8_t *weights, unsigned cols,
         wk->job = (struct job){.kind=JOB_GATHER_BATCH, .out=out, .weights=weights,
                                .cols=cols, .type=type, .ids=ids, .tokens=tokens,
                                .out_stride=out_stride};
-        qurt_sem_up(&wk->next);
+        pool_wake_worker(wk);
     }
     for (unsigned t = 0; t < tokens; t += lanes)
         apx_row_f32(out + (size_t)t * out_stride,
                     weights + (size_t)ids[t] * rb, cols, type);
-    for (unsigned i = 1; i < lanes; ++i) qurt_sem_down(&workers[i - 1].done);
+    for (unsigned i = 1; i < lanes; ++i) pool_wait_worker(&workers[i - 1]);
 }
 
 void apx_hvx_rope_batch(float *q, float *k, const float *v, const float *cos,
@@ -1864,11 +1934,11 @@ void apx_hvx_rope_batch(float *q, float *k, const float *v, const float *cos,
                                .kc=kc, .vc=vc, .kv=kv,
                                .q_stride=q_stride, .k_stride=k_stride,
                                .v_stride=v_stride, .w8_write_fp32=write_k};
-        qurt_sem_up(&wk->next);
+        pool_wake_worker(wk);
     }
     apx_rope_lane_batch(q, k, v, cos, sin, tokens, pos0, qh, kh, d, head_half,
                         kc, vc, kv, q_stride, k_stride, v_stride, 0, lanes, write_k);
-    for (unsigned i = 1; i < lanes; ++i) qurt_sem_down(&workers[i - 1].done);
+    for (unsigned i = 1; i < lanes; ++i) pool_wait_worker(&workers[i - 1]);
 }
 
 int apx_hvx_argmax_f32(const float *x, unsigned n, uint32_t *out_idx) {
@@ -1885,12 +1955,12 @@ int apx_hvx_argmax_f32(const float *x, unsigned n, uint32_t *out_idx) {
         const unsigned e = (s + chunk < n) ? (s + chunk) : n;
         struct worker *wk = &workers[i - 1u];
         wk->job = (struct job){.kind = JOB_ARGMAX, .x = x, .first = s, .end = e};
-        qurt_sem_up(&wk->next);
+        pool_wake_worker(wk);
         active = i;
     }
     const unsigned e0 = (chunk < n) ? chunk : n;
     argmax_rc[0] = apx_argmax_f32_range(x, 0u, e0, &argmax_idx[0], &argmax_val[0]);
-    for (unsigned i = 1u; i <= active; ++i) qurt_sem_down(&workers[i - 1u].done);
+    for (unsigned i = 1u; i <= active; ++i) pool_wait_worker(&workers[i - 1u]);
     int rc = argmax_rc[0];
     for (unsigned i = 1u; i <= active; ++i)
         if (argmax_rc[i]) rc = argmax_rc[i];
@@ -1912,7 +1982,7 @@ int apx_hvx_argmax_f32(const float *x, unsigned n, uint32_t *out_idx) {
 static int hmg_join(void) {
     int ok = 1;
     for (unsigned i = 1; i < lanes; ++i) {
-        qurt_sem_down(&workers[i - 1].done);
+        pool_wait_worker(&workers[i - 1]);
         const int werr = workers[i - 1].err;
         if (werr) {
             if (!broken) broken = werr;
@@ -1948,7 +2018,7 @@ static int hmx_gqa_try(float *out, const float *q, const uint16_t *k,
                               .actv = vt, .gplan = &gp,
                               .first = hmx_lane_unit(tp, i),
                               .end = hmx_lane_unit(tp, i + 1)};
-        qurt_sem_up(&w->next);
+        pool_wake_worker(w);
     }
     apx_hmx_gqa_prep_range(vt, &gp, q, k, v, 0, hmx_lane_unit(tp, 1));
     __asm__ volatile("syncht" ::: "memory");
@@ -1983,7 +2053,7 @@ static int hmx_gqa_try(float *out, const float *q, const uint16_t *k,
                                       .gplan = &gp, .gkh = kh, .ghalf = half,
                                       .first = hmx_lane_unit(ts, i),
                                       .end = hmx_lane_unit(ts, i + 1)};
-                qurt_sem_up(&w->next);
+                pool_wake_worker(w);
             }
             apx_hmx_gqa_soft_range(vt, &gp, kh, half, 0, 0,
                                    hmx_lane_unit(ts, 1));
@@ -2005,7 +2075,7 @@ static int hmx_gqa_try(float *out, const float *q, const uint16_t *k,
                                       .ghalf = half, .tile_slot = stage,
                                       .first = hmx_lane_unit(to, i),
                                       .end = hmx_lane_unit(to, i + 1)};
-                qurt_sem_up(&w->next);
+                pool_wake_worker(w);
             }
             if (stage)
                 stage->flags[0] |= r16_stage_copy_range(ob, stage->act,
@@ -2030,7 +2100,7 @@ static int hmx_gqa_try(float *out, const float *q, const uint16_t *k,
                                       .out_stride = out_stride,
                                       .first = hmx_lane_unit(tell, i),
                                       .end = hmx_lane_unit(tell, i + 1)};
-                qurt_sem_up(&w->next);
+                pool_wake_worker(w);
             }
             apx_gqa_old_pair_lane(out, q, k, v, gqa_scratch[0], hq, hk, pos0,
                                   tokens, x_stride, out_stride, 0, lanes);
@@ -2096,7 +2166,7 @@ static int hmx_gqa_wide_try(float *out, const float *q, const uint16_t *k,
                                   .actv = vt, .gplan = &gp, .gkh = 0u,
                                   .first = hmx_lane_unit(tp_kh, i),
                                   .end = hmx_lane_unit(tp_kh, i + 1)};
-            qurt_sem_up(&w->next);
+            pool_wake_worker(w);
         }
         apx_hmx_gqa_prep_kh_range(vt, &gp, q, k, v, 0u, 0u, hmx_lane_unit(tp_kh, 1));
         apx_hmx_write_bias(vt);
@@ -2112,7 +2182,7 @@ static int hmx_gqa_wide_try(float *out, const float *q, const uint16_t *k,
                                   .actv = vt, .gplan = &gp, .gkh = 1u,
                                   .first = hmx_lane_unit(tp_kh, i),
                                   .end = hmx_lane_unit(tp_kh, i + 1)};
-            qurt_sem_up(&w->next);
+            pool_wake_worker(w);
         }
         apx_hmx_gqa_prep_kh_range(vt, &gp, q, k, v, 1u, 0u, hmx_lane_unit(tp_kh, 1));
         __asm__ volatile("syncht" ::: "memory");
@@ -2128,7 +2198,7 @@ static int hmx_gqa_wide_try(float *out, const float *q, const uint16_t *k,
                                   .gplan = &gp, .gkh = 0u,
                                   .first = hmx_lane_unit(ts_kh, i),
                                   .end = hmx_lane_unit(ts_kh, i + 1)};
-            qurt_sem_up(&w->next);
+            pool_wake_worker(w);
         }
         apx_hmx_gqa_soft_wide_kh_range(vt, &gp, 0u, 0u, 0u, hmx_lane_unit(ts_kh, 1));
         __asm__ volatile("syncht" ::: "memory");
@@ -2144,7 +2214,7 @@ static int hmx_gqa_wide_try(float *out, const float *q, const uint16_t *k,
                                   .gplan = &gp, .gkh = 1u,
                                   .first = hmx_lane_unit(ts_kh, i),
                                   .end = hmx_lane_unit(ts_kh, i + 1)};
-            qurt_sem_up(&w->next);
+            pool_wake_worker(w);
         }
         apx_hmx_gqa_soft_wide_kh_range(vt, &gp, 1u, 0u, 0u, hmx_lane_unit(ts_kh, 1));
         __asm__ volatile("syncht" ::: "memory");
@@ -2159,7 +2229,7 @@ static int hmx_gqa_wide_try(float *out, const float *q, const uint16_t *k,
                 w->err = 0;
                 w->job = (struct job){.kind = JOB_HMX_GQA_W8PACK_KH0, .actv = vt,
                                       .gplan = &gp};
-                qurt_sem_up(&w->next);
+                pool_wake_worker(w);
             }
             apx_hmx_gqa_out_w8pack_kh0_range(vt, &gp, 0u, lanes);
         } else {
@@ -2170,7 +2240,7 @@ static int hmx_gqa_wide_try(float *out, const float *q, const uint16_t *k,
                                       .gplan = &gp, .out = out, .gkh = 0u,
                                       .first = hmx_lane_unit(ts_kh, i),
                                       .end = hmx_lane_unit(ts_kh, i + 1)};
-                qurt_sem_up(&w->next);
+                pool_wake_worker(w);
             }
             apx_hmx_gqa_out_wide_kh_range(vt, &gp, out, 0u, 0u, hmx_lane_unit(ts_kh, 1));
         }
@@ -2185,7 +2255,7 @@ static int hmx_gqa_wide_try(float *out, const float *q, const uint16_t *k,
                 w->err = 0;
                 w->job = (struct job){.kind = JOB_HMX_GQA_W8PACK_KH1, .actv = vt,
                                       .gplan = &gp};
-                qurt_sem_up(&w->next);
+                pool_wake_worker(w);
             }
             apx_hmx_gqa_out_w8pack_kh1_range(vt, &gp, 0u, lanes);
         } else {
@@ -2196,7 +2266,7 @@ static int hmx_gqa_wide_try(float *out, const float *q, const uint16_t *k,
                                       .gplan = &gp, .out = out, .gkh = 1u,
                                       .first = hmx_lane_unit(ts_kh, i),
                                       .end = hmx_lane_unit(ts_kh, i + 1)};
-                qurt_sem_up(&w->next);
+                pool_wake_worker(w);
             }
             apx_hmx_gqa_out_wide_kh_range(vt, &gp, out, 1u, 0u, hmx_lane_unit(ts_kh, 1));
         }
@@ -2222,7 +2292,7 @@ static int hmx_gqa_wide_try(float *out, const float *q, const uint16_t *k,
                               .actv = vt, .gplan = &gp,
                               .first = hmx_lane_unit(tp, i),
                               .end = hmx_lane_unit(tp, i + 1)};
-        qurt_sem_up(&w->next);
+        pool_wake_worker(w);
     }
     apx_hmx_gqa_prep_range(vt, &gp, q, k, v, 0, hmx_lane_unit(tp, 1));
     apx_hmx_write_bias(vt);
@@ -2241,7 +2311,7 @@ static int hmx_gqa_wide_try(float *out, const float *q, const uint16_t *k,
                               .gplan = &gp,
                               .first = hmx_lane_unit(ts, i),
                               .end = hmx_lane_unit(ts, i + 1)};
-        qurt_sem_up(&w->next);
+        pool_wake_worker(w);
     }
     apx_hmx_gqa_soft_wide_range(vt, &gp, 0u, 0u, hmx_lane_unit(ts, 1));
     __asm__ volatile("syncht" ::: "memory");
@@ -2259,7 +2329,7 @@ static int hmx_gqa_wide_try(float *out, const float *q, const uint16_t *k,
                               .gplan = &gp, .out = out,
                               .first = hmx_lane_unit(to, i),
                               .end = hmx_lane_unit(to, i + 1)};
-        qurt_sem_up(&w->next);
+        pool_wake_worker(w);
     }
     apx_hmx_gqa_out_wide_range(vt, &gp, out, 0u, hmx_lane_unit(to, 1));
     __asm__ volatile("syncht" ::: "memory");
@@ -2308,7 +2378,7 @@ static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
         w->job = (struct job){.kind = JOB_HMX_FLASH_PREP_Q, .x = q, .actv = vt,
                               .fplan = &fp, .first = hmx_lane_unit(tq, i),
                               .end = hmx_lane_unit(tq, i + 1)};
-        qurt_sem_up(&w->next);
+        pool_wake_worker(w);
     }
     apx_hmx_flash_prep_q_range(vt, &fp, q, 0u, hmx_lane_unit(tq, 1));
     memset(vt + fp.l_off, 0, fp.ml_bytes);
@@ -2379,7 +2449,7 @@ static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
                                   .fplan = &fp, .fraw_idx = 0u, .visible = klen,
                                   .first = hmx_lane_unit(tkv, i),
                                   .end = hmx_lane_unit(tkv, i + 1)};
-            qurt_sem_up(&w->next);
+            pool_wake_worker(w);
         }
         apx_hmx_flash_prep_k_range(vt, &fp, 0u, klen, 0u, hmx_lane_unit(tkv, 1));
         __asm__ volatile("syncht" ::: "memory");
@@ -2403,7 +2473,7 @@ static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
                                   .fplan = &fp, .fraw_idx = 0u, .visible = klen,
                                   .first = hmx_lane_unit(tkv, i),
                                   .end = hmx_lane_unit(tkv, i + 1)};
-            qurt_sem_up(&w->next);
+            pool_wake_worker(w);
         }
         apx_hmx_flash_prep_v_range(vt, &fp, 0u, klen, 0u, hmx_lane_unit(tkv, 1));
         __asm__ volatile("syncht" ::: "memory");
@@ -2443,7 +2513,7 @@ static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
                                       .fplan = &fp, .fwave = &waves[0],
                                       .first = hmx_lane_unit(ts0, i),
                                       .end = hmx_lane_unit(ts0, i + 1)};
-                qurt_sem_up(&w->next);
+                pool_wake_worker(w);
             }
             apx_hmx_flash_soft_range(vt, &fp, &waves[0], 0u, 0u, hmx_lane_unit(ts0, 1));
             __asm__ volatile("syncht" ::: "memory");
@@ -2469,7 +2539,7 @@ static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
                                       .fplan = &fp, .fwave = &waves[0],
                                       .first = hmx_lane_unit(to0, i),
                                       .end = hmx_lane_unit(to0, i + 1)};
-                qurt_sem_up(&w->next);
+                pool_wake_worker(w);
             }
             apx_hmx_flash_oacc_range(vt, &fp, &waves[0], 0u, hmx_lane_unit(to0, 1));
             __asm__ volatile("syncht" ::: "memory");
@@ -2494,7 +2564,7 @@ static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
                                       .fplan = &fp, .fwave = &waves[0],
                                       .first = hmx_lane_unit(ts0, i),
                                       .end = hmx_lane_unit(ts0, i + 1)};
-                qurt_sem_up(&w->next);
+                pool_wake_worker(w);
             }
             apx_hmx_flash_soft_range(vt, &fp, &waves[0], 0u, 0u, hmx_lane_unit(ts0, 1));
             __asm__ volatile("syncht" ::: "memory");
@@ -2522,7 +2592,7 @@ static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
                                           .fplan = &fp, .fwave = &waves[wi + 1u],
                                           .first = hmx_lane_unit(ts, i),
                                           .end = hmx_lane_unit(ts, i + 1)};
-                    qurt_sem_up(&w->next);
+                    pool_wake_worker(w);
                 }
                 apx_hmx_flash_soft_range(vt, &fp, &waves[wi + 1u], 0u, 0u, hmx_lane_unit(ts, 1));
                 __asm__ volatile("syncht" ::: "memory");
@@ -2557,7 +2627,7 @@ static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
                                           .fplan = &fp, .fwave = &waves[wi],
                                           .first = hmx_lane_unit(to, i),
                                           .end = hmx_lane_unit(to, i + 1)};
-                    qurt_sem_up(&w->next);
+                    pool_wake_worker(w);
                 }
                 apx_hmx_flash_oacc_range(vt, &fp, &waves[wi], 0u, hmx_lane_unit(to, 1));
                 __asm__ volatile("syncht" ::: "memory");
@@ -2580,7 +2650,7 @@ static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
                                       .fplan = &fp, .fwave = &waves[na - 1u],
                                       .first = hmx_lane_unit(to_last, i),
                                       .end = hmx_lane_unit(to_last, i + 1)};
-                qurt_sem_up(&w->next);
+                pool_wake_worker(w);
             }
             apx_hmx_flash_oacc_range(vt, &fp, &waves[na - 1u], 0u, hmx_lane_unit(to_last, 1));
             __asm__ volatile("syncht" ::: "memory");
@@ -2605,7 +2675,7 @@ static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
             w->job = (struct job){.kind = JOB_HMX_FLASH_DEC_OACC, .actv = vt,
                                   .fplan = &fp, .w8_dst = act_dst,
                                   .w8_dw = da_dst, .tokens = tokens};
-            qurt_sem_up(&w->next);
+            pool_wake_worker(w);
         }
         apx_hmx_flash_out_w8pack_range(vt, &fp, act_dst, da_dst, tokens, 0u, lanes);
         __asm__ volatile("syncht" ::: "memory");
@@ -2626,7 +2696,7 @@ static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
                                   .fplan = &fp, .out = out,
                                   .first = hmx_lane_unit(tout, i),
                                   .end = hmx_lane_unit(tout, i + 1)};
-            qurt_sem_up(&w->next);
+            pool_wake_worker(w);
         }
         apx_hmx_flash_out_range(vt, &fp, out, 0u, hmx_lane_unit(tout, 1));
         __asm__ volatile("syncht" ::: "memory");
@@ -2702,7 +2772,7 @@ static int hmx_gqa_flash_decode_try(float *out, const float *q, const uint16_t *
                                   .fplan = &fp, .fraw_idx = cur, .visible = klen,
                                   .first = hmx_lane_unit(tkv, i),
                                   .end = hmx_lane_unit(tkv, i + 1)};
-            qurt_sem_up(&w->next);
+            pool_wake_worker(w);
         }
         apx_hmx_flash_prep_k_range(vt, &fp, cur, klen, 0u, hmx_lane_unit(tkv, 1));
         __asm__ volatile("syncht" ::: "memory");
@@ -2723,7 +2793,7 @@ static int hmx_gqa_flash_decode_try(float *out, const float *q, const uint16_t *
                                   .fplan = &fp, .fraw_idx = cur, .visible = klen,
                                   .first = hmx_lane_unit(tkv, i),
                                   .end = hmx_lane_unit(tkv, i + 1)};
-            qurt_sem_up(&w->next);
+            pool_wake_worker(w);
         }
         apx_hmx_flash_prep_v_range(vt, &fp, cur, klen, 0u, hmx_lane_unit(tkv, 1));
         __asm__ volatile("syncht" ::: "memory");
@@ -2741,7 +2811,7 @@ static int hmx_gqa_flash_decode_try(float *out, const float *q, const uint16_t *
                                   .fplan = &fp, .visible = klen,
                                   .first = hmx_lane_unit(8u, i),
                                   .end = hmx_lane_unit(8u, i + 1)};
-            qurt_sem_up(&w->next);
+            pool_wake_worker(w);
         }
         apx_hmx_flash_dec_soft_range(vt, &fp, klen, 0u, 0u, hmx_lane_unit(8u, 1));
         __asm__ volatile("syncht" ::: "memory");
@@ -2824,13 +2894,13 @@ static void gqa_batch_impl(float *out, const float *q, const uint16_t *k, const 
                                   .hq = hq, .hk = hk, .d = d, .pos0 = pos0,
                                   .tokens = tokens, .x_stride = x_stride,
                                   .actv = vt, .first = i, .end = lanes};
-            qurt_sem_up(&w->next);
+            pool_wake_worker(w);
         }
         apx_gqa_batch_prep_lane(vt, q, k, v, hq, hk, d, pos0, tokens, x_stride,
                                 0, lanes);
         __asm__ volatile("syncht" ::: "memory");
         for (unsigned i = 1; i < lanes; ++i) {
-            qurt_sem_down(&workers[i - 1].done);
+            pool_wait_worker(&workers[i - 1]);
             const int werr = workers[i - 1].err;
             if (werr && !broken) broken = werr;
         }
@@ -2843,12 +2913,12 @@ static void gqa_batch_impl(float *out, const float *q, const uint16_t *k, const 
                                   .tokens = tokens, .x_stride = x_stride,
                                   .out_stride = out_stride,
                                   .first = i, .end = lanes};
-            qurt_sem_up(&w->next);
+            pool_wake_worker(w);
         }
         apx_gqa_batch_comp_lane(vt, out, gqa_scratch[0], q, k, v, hq, hk, d, pos0,
                                 tokens, x_stride, out_stride, 0, lanes);
         for (unsigned i = 1; i < lanes; ++i) {
-            qurt_sem_down(&workers[i - 1].done);
+            pool_wait_worker(&workers[i - 1]);
             const int werr = workers[i - 1].err;
             if (werr && !broken) broken = werr;
         }
@@ -2859,11 +2929,11 @@ static void gqa_batch_impl(float *out, const float *q, const uint16_t *k, const 
         w->job = (struct job){.kind=JOB_GQA_BATCH, .out=out, .x=q, .k=k, .v=v,
                               .hq=hq, .hk=hk, .d=d, .pos0=pos0, .tokens=tokens,
                               .x_stride=x_stride, .out_stride=out_stride};
-        qurt_sem_up(&w->next);
+        pool_wake_worker(w);
     }
     apx_gqa_lane_batch(out, q, k, v, gqa_scratch[0], hq, hk, d, pos0, tokens,
                        x_stride, out_stride, 0, lanes);
-    for (unsigned i = 1; i < lanes; ++i) qurt_sem_down(&workers[i - 1].done);
+    for (unsigned i = 1; i < lanes; ++i) pool_wait_worker(&workers[i - 1]);
 }
 
 void apx_hvx_gqa_batch(float *out, const float *q, const uint16_t *k, const uint16_t *v,

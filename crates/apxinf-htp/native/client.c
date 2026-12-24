@@ -1,11 +1,14 @@
+#define _GNU_SOURCE
 #include "apxgraph.h"
 #include <linux/dma-buf.h>
 #include <sys/ioctl.h>
 #include <rpcmem.h>
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 // FastRPC waits let the host CPU drop into deep idle; waking it back adds
@@ -72,6 +75,35 @@ int apx_close(uint64_t h){
     return rc;
 }
 void *apx_alloc(int len){return rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM,RPCMEM_DEFAULT_FLAGS,len);}
+void *apx_alloc_uncached(int len){return rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM,RPCMEM_FLAG_UNCACHED,len);}
+void apx_pin_prime_cores(void){
+    long freqs[16];
+    int ncpu=0;
+    long max_f=0;
+    for(int c=0;c<16;c++){
+        char path[96];
+        snprintf(path,sizeof path,"/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq",c);
+        FILE *fp=fopen(path,"r");
+        if(!fp){freqs[c]=0;continue;}
+        long f=0;
+        if(fscanf(fp,"%ld",&f)==1&&f>0){
+            freqs[c]=f;
+            if(f>max_f)max_f=f;
+            ncpu=c+1;
+        }else{
+            freqs[c]=0;
+        }
+        fclose(fp);
+    }
+    if(max_f<=0||ncpu<=0)return;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    int added=0;
+    for(int c=0;c<ncpu;c++){
+        if(freqs[c]>=max_f){CPU_SET(c,&set);added++;}
+    }
+    if(added>0)(void)sched_setaffinity(0,sizeof set,&set);
+}
 void apx_free(void *p){rpcmem_free(p);}
 int apx_fd(void *p){return rpcmem_to_fd(p);}
 int apx_sync(int fd,int end){

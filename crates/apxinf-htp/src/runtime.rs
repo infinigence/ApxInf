@@ -4,9 +4,9 @@ use crate::{
         compact_convert_chunk, compact_span_bytes, compact_tile_bytes, compact_total_bytes,
         compute_w8a8_meta_pair, f16_value, q4_min, q4_scale, tile_bytes, tile_convert_chunk,
         tile_span_bytes, w8a8_meta_bytes, ABI, ARGMAX_LOGITS, FUSE_GATE_UP_ENABLE_SHIFT,
-        FUSE_UP_ENABLE_SHIFT, GQA_DISABLE_SHIFT, HMX_DISABLE_SHIFT, KV_BIND, KV_SHARD_BASE,
-        MAX_HVX_WORKERS, MAX_SHARD, NO_LOGITS, PROF_READ, SET_POS, SHARD_DETACH,
-        W8A8_DISABLE_SHIFT, WINDOW_SHIFT, WORKER_SHIFT,
+        FUSE_UP_ENABLE_SHIFT, GQA_DISABLE_SHIFT, HMX_DISABLE_SHIFT, KV_BIND_BATCH,
+        KV_SHARD_BASE, MAX_HVX_WORKERS, MAX_SHARD, NO_LOGITS, PROF_READ, SET_POS,
+        SHARD_DETACH_BATCH, W8A8_DISABLE_SHIFT, WINDOW_SHIFT, WORKER_SHIFT,
     },
     Graph, WeightKind, WeightSpan, MAX_BATCH, WIDE_BATCH,
 };
@@ -19,7 +19,11 @@ use std::{
     path::Path,
     ptr::NonNull,
     rc::Rc,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread::{self, JoinHandle},
     time::Instant,
 };
 
@@ -27,6 +31,8 @@ extern "C" {
     fn apx_open(module: *const c_char, out: *mut u64) -> i32;
     fn apx_close(h: u64) -> i32;
     fn apx_alloc(n: i32) -> *mut c_void;
+    fn apx_alloc_uncached(n: i32) -> *mut c_void;
+    fn apx_pin_prime_cores();
     fn apx_free(p: *mut c_void);
     fn apx_fd(p: *mut c_void) -> i32;
     fn apx_sync(fd: i32, end: i32) -> i32;
@@ -159,8 +165,21 @@ struct Shared {
 }
 impl Shared {
     fn new(n: usize) -> Result<Self> {
+        Self::new_inner(n, false)
+    }
+    fn new_uncached(n: usize) -> Result<Self> {
+        Self::new_inner(n, true)
+    }
+    fn new_inner(n: usize, uncached: bool) -> Result<Self> {
         let len = i32::try_from(n).map_err(|_| Error::Contract("HTP allocation exceeds ABI"))?;
-        let p = NonNull::new(unsafe { apx_alloc(len) })
+        let raw = unsafe {
+            if uncached {
+                apx_alloc_uncached(len)
+            } else {
+                apx_alloc(len)
+            }
+        };
+        let p = NonNull::new(raw)
             .ok_or_else(|| Error::Other(format!("rpcmem allocation failed ({len} bytes)")))?;
         let s = Self {
             p,
@@ -215,6 +234,123 @@ impl Drop for Shared {
     }
 }
 
+struct SwapShardRef {
+    wi: usize,
+    si: usize,
+    fd: i32,
+    ptr: usize,
+    len: i32,
+}
+enum SwapCmd {
+    Work {
+        unmap: Vec<SwapShardRef>,
+        map: Vec<SwapShardRef>,
+    },
+    Stop,
+}
+struct SwapDone {
+    unmapped: Vec<(usize, usize)>,
+    mapped: Vec<(usize, usize)>,
+    err: Option<String>,
+}
+struct AsyncSwapper {
+    tx: mpsc::Sender<SwapCmd>,
+    rx: mpsc::Receiver<SwapDone>,
+    join: Option<JoinHandle<()>>,
+    in_flight: bool,
+}
+impl AsyncSwapper {
+    fn spawn() -> Result<Self> {
+        let (tx, cmd_rx) = mpsc::channel::<SwapCmd>();
+        let (done_tx, rx) = mpsc::channel::<SwapDone>();
+        let join = thread::Builder::new()
+            .name("htp-kv-swap".into())
+            .spawn(move || {
+                unsafe { apx_pin_prime_cores() };
+                while let Ok(cmd) = cmd_rx.recv() {
+                    match cmd {
+                        SwapCmd::Stop => break,
+                        SwapCmd::Work { unmap, map } => {
+                            let mut err = None;
+                            let mut unmapped = Vec::with_capacity(unmap.len());
+                            let mut mapped = Vec::with_capacity(map.len());
+                            for s in unmap {
+                                let rc = unsafe { apx_unmap(s.fd, s.ptr as *mut c_void, s.len) };
+                                if rc != 0 {
+                                    err = Some(format!("async fastrpc_munmap: 0x{:08x}", rc as u32));
+                                    break;
+                                }
+                                unmapped.push((s.wi, s.si));
+                            }
+                            if err.is_none() {
+                                for s in map {
+                                    let rc = unsafe { apx_map(s.fd, s.ptr as *mut c_void, s.len) };
+                                    if rc != 0 {
+                                        err = Some(format!(
+                                            "async fastrpc_mmap [{} bytes]: 0x{:08x}",
+                                            s.len, rc as u32
+                                        ));
+                                        break;
+                                    }
+                                    mapped.push((s.wi, s.si));
+                                }
+                            }
+                            if done_tx.send(SwapDone { unmapped, mapped, err }).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+            .map_err(|e| Error::Other(format!("spawn htp-kv-swap failed: {e}")))?;
+        Ok(Self {
+            tx,
+            rx,
+            join: Some(join),
+            in_flight: false,
+        })
+    }
+    fn submit(&mut self, unmap: Vec<SwapShardRef>, map: Vec<SwapShardRef>) -> Result<()> {
+        debug_assert!(!self.in_flight);
+        self.tx
+            .send(SwapCmd::Work { unmap, map })
+            .map_err(|_| Error::Other("htp-kv-swap thread exited".into()))?;
+        self.in_flight = true;
+        Ok(())
+    }
+    fn wait(&mut self, windows: &mut [KvWindow]) -> Result<()> {
+        if !self.in_flight {
+            return Ok(());
+        }
+        let done = self
+            .rx
+            .recv()
+            .map_err(|_| Error::Other("htp-kv-swap thread failed".into()))?;
+        self.in_flight = false;
+        for (wi, si) in done.unmapped {
+            windows[wi].shards[si].1.mapped = false;
+        }
+        for (wi, si) in done.mapped {
+            windows[wi].shards[si].1.mapped = true;
+        }
+        if let Some(e) = done.err {
+            return Err(Error::Other(e));
+        }
+        Ok(())
+    }
+    fn stop(&mut self) {
+        let _ = self.tx.send(SwapCmd::Stop);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+impl Drop for AsyncSwapper {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 struct KvWindow {
     layer_begin: u32,
     layer_end: u32,
@@ -234,7 +370,10 @@ pub struct Runtime {
     device: Vec<Shared>,
     kv_pinned_shards: Vec<(usize, Shared)>,
     kv_windows: Vec<KvWindow>,
+    swap_seq: Vec<usize>,
     active_kv_window: Option<usize>,
+    swapper: Option<AsyncSwapper>,
+    async_swap: bool,
     pos: u32,
     capacity: u32,
     vocab: u32,
@@ -313,6 +452,7 @@ impl Runtime {
         };
         let trace = std::env::var_os("APXINF_HTP_TRACE").as_deref() == Some("1".as_ref());
         let prof = std::env::var_os("APXINF_HTP_PROF").as_deref() == Some("1".as_ref());
+        let async_swap = std::env::var_os("APXINF_HTP_ASYNC_SWAP").as_deref() != Some("0".as_ref());
         let mut h = 0;
         if LIVE.swap(true, Ordering::AcqRel) {
             return Err(Error::Contract("one HTP graph may be loaded per process"));
@@ -326,7 +466,10 @@ impl Runtime {
             device: Vec::new(),
             kv_pinned_shards: Vec::new(),
             kv_windows: Vec::new(),
+            swap_seq: Vec::new(),
             active_kv_window: None,
+            swapper: None,
+            async_swap,
             pos: 0,
             capacity,
             vocab,
@@ -391,11 +534,25 @@ impl Runtime {
         let mut bytes = 0usize;
         let mut total_resident = 0u64;
         let mut total_decode = 0u64;
+        let mut gather_weights = vec![false; graph.weights.len()];
+        for op in &graph.ops {
+            if let crate::Op::Gather(_, w) = *op {
+                if let Some(slot) = gather_weights.get_mut(w as usize) {
+                    *slot = true;
+                }
+            }
+        }
         for (i, &span) in graph.weights.iter().enumerate() {
             let offset = align(bytes, 128);
             let span_len = stored_bytes(&span)?;
             total_resident += span_len as u64;
-            total_decode += decode_bytes(&span)? as u64;
+            let dec = decode_bytes(&span)? as u64;
+            if gather_weights[i] && span.rows > 0 {
+                // Decode reads a single embedding row per token, not the whole table.
+                total_decode += dec / span.rows as u64;
+            } else {
+                total_decode += dec;
+            }
             if !batch.is_empty() && offset + span_len > 64 * 1024 * 1024 {
                 batches.push((std::mem::take(&mut batch), align(bytes, 16384)));
                 bytes = 0;
@@ -474,7 +631,10 @@ impl Runtime {
                 }
             }
         }
-        let (mut pinned_shards, pinned_bindings, kv_windows) = build_kv_windows(graph)?;
+        let kv_uncached =
+            std::env::var_os("APXINF_HTP_KV_UNCACHED").as_deref() == Some("1".as_ref());
+        let (mut pinned_shards, pinned_bindings, kv_windows) =
+            build_kv_windows(graph, kv_uncached, r.async_swap)?;
         let kv_count = kv_windows.len();
         let pinned_layers = kv_windows
             .first()
@@ -491,26 +651,22 @@ impl Runtime {
                     apx_attach(h, *idx as i32, shard.fd, shard.len)
                 })?;
             }
-            for &(layer, k_shard, k_off, v_shard, v_off) in &pinned_bindings {
-                let req = words(&[
-                    ABI,
-                    KV_BIND,
-                    layer,
-                    0,
-                    k_shard as u32,
-                    k_off,
-                    v_shard as u32,
-                    v_off,
-                ]);
-                let mut out = [0u8; 32];
-                status("pinned KV bind", unsafe {
-                    apx_run(h, req.as_ptr(), req.len() as i32, out.as_mut_ptr(), 32)
-                })?;
-            }
+            bind_kv_batch(h, &pinned_bindings, "pinned KV bind")?;
             r.kv_pinned_shards = pinned_shards;
         }
+        r.swap_seq = kv_windows
+            .iter()
+            .enumerate()
+            .filter_map(|(wi, w)| (!w.pinned).then_some(wi))
+            .collect();
         r.kv_windows = kv_windows;
-        if let Some(first_swap) = r.kv_windows.iter().position(|w| !w.pinned) {
+        if r.swap_seq.len() > 1 {
+            unsafe { apx_pin_prime_cores() };
+            if r.async_swap {
+                r.swapper = Some(AsyncSwapper::spawn()?);
+            }
+        }
+        if let Some(&first_swap) = r.swap_seq.first() {
             r.activate_kv_window(first_swap)?;
         }
         if r.trace {
@@ -520,64 +676,144 @@ impl Runtime {
             } else if kv_count == 1 {
                 "static-dmabuf"
             } else if pinned_layers > 0 {
-                "partial-pin-dmabuf"
+                if r.async_swap {
+                    "partial-pin-async-dmabuf"
+                } else {
+                    "partial-pin-dmabuf"
+                }
             } else {
                 "windowed-dmabuf"
             };
             eprintln!(
-                "HTP_LOAD layout={layout_name} cache={cache_state} ctx={} kv_mode={kv_mode} kv_windows={kv_count} pinned_layers={pinned_layers} load_ms={:.1} resident_bytes={total_resident} decode_bytes={total_decode}",
+                "HTP_LOAD layout={layout_name} cache={cache_state} ctx={} kv_mode={kv_mode} kv_windows={kv_count} pinned_layers={pinned_layers} kv_uncached={} load_ms={:.1} resident_bytes={total_resident} decode_bytes={total_decode}",
                 graph.capacity,
+                u8::from(kv_uncached),
                 t_load.elapsed().as_secs_f64() * 1000.0,
             );
         }
         Ok(r)
     }
-    fn activate_kv_window(&mut self, target: usize) -> Result<()> {
-        if self.kv_windows[target].pinned {
-            return Ok(());
+    fn detach_kv_window(&mut self, wi: usize) -> Result<()> {
+        let mut req = Vec::with_capacity(4 + self.kv_windows[wi].shards.len());
+        req.push(ABI);
+        req.push(SHARD_DETACH_BATCH);
+        req.push(self.kv_windows[wi].shards.len() as u32);
+        req.push(0);
+        for &(idx, _) in &self.kv_windows[wi].shards {
+            req.push(idx as u32);
         }
-        if self.active_kv_window == Some(target) {
-            return Ok(());
-        }
-        if let Some(cur) = self.active_kv_window {
-            let h = self.h;
-            for (idx, shard) in self.kv_windows[cur].shards.iter_mut() {
-                let req = words(&[ABI, SHARD_DETACH, *idx as u32, 0]);
-                let mut out = [0u8; 32];
-                status("KV shard detach", unsafe {
-                    apx_run(h, req.as_ptr(), req.len() as i32, out.as_mut_ptr(), 32)
-                })?;
-                shard.unmap()?;
-            }
+        let req_bytes = words(&req);
+        let mut out = [0u8; 32];
+        status("KV shard detach batch", unsafe {
+            apx_run(
+                self.h,
+                req_bytes.as_ptr(),
+                req_bytes.len() as i32,
+                out.as_mut_ptr(),
+                32,
+            )
+        })?;
+        if self.active_kv_window == Some(wi) {
             self.active_kv_window = None;
         }
+        Ok(())
+    }
+    fn attach_bind_kv_window(&mut self, wi: usize) -> Result<()> {
         let h = self.h;
-        for (idx, shard) in self.kv_windows[target].shards.iter_mut() {
-            shard
-                .map()
-                .map_err(|e| Error::Other(format!("KV shard {idx} [{} bytes] {e}", shard.len)))?;
+        for (idx, shard) in &self.kv_windows[wi].shards {
+            debug_assert!(shard.mapped);
             status(&format!("KV shard {idx} attach"), unsafe {
                 apx_attach(h, *idx as i32, shard.fd, shard.len)
             })?;
         }
-        for &(layer, k_shard, k_off, v_shard, v_off) in &self.kv_windows[target].bindings {
-            let req = words(&[
-                ABI,
-                KV_BIND,
-                layer,
-                0,
-                k_shard as u32,
-                k_off,
-                v_shard as u32,
-                v_off,
-            ]);
-            let mut out = [0u8; 32];
-            status("KV bind", unsafe {
-                apx_run(h, req.as_ptr(), req.len() as i32, out.as_mut_ptr(), 32)
-            })?;
-        }
-        self.active_kv_window = Some(target);
+        bind_kv_batch(h, &self.kv_windows[wi].bindings, "KV bind batch")?;
+        self.active_kv_window = Some(wi);
         Ok(())
+    }
+    fn wait_swapper(&mut self) -> Result<()> {
+        if let Some(sw) = self.swapper.as_mut() {
+            sw.wait(&mut self.kv_windows)?;
+        }
+        Ok(())
+    }
+    fn prepare_async_prefetch(&mut self, cur_wi: usize) -> Result<()> {
+        if self.swap_seq.len() <= 1 || self.swapper.is_none() {
+            return Ok(());
+        }
+        let next_swap = if self.kv_windows[cur_wi].pinned {
+            self.swap_seq[0]
+        } else {
+            let pos = self
+                .swap_seq
+                .iter()
+                .position(|&x| x == cur_wi)
+                .unwrap_or(0);
+            self.swap_seq[(pos + 1) % self.swap_seq.len()]
+        };
+        if self.kv_windows[cur_wi].pinned {
+            if let Some(attached) = self.active_kv_window {
+                if attached != next_swap {
+                    self.detach_kv_window(attached)?;
+                }
+            }
+        }
+        let mut unmap = Vec::new();
+        for &wi in &self.swap_seq {
+            if wi != cur_wi && wi != next_swap && Some(wi) != self.active_kv_window {
+                for (si, &(_, ref s)) in self.kv_windows[wi].shards.iter().enumerate() {
+                    if s.mapped {
+                        unmap.push(SwapShardRef {
+                            wi,
+                            si,
+                            fd: s.fd,
+                            ptr: s.p.as_ptr() as usize,
+                            len: s.len,
+                        });
+                    }
+                }
+            }
+        }
+        let mut map = Vec::new();
+        for (si, &(_, ref s)) in self.kv_windows[next_swap].shards.iter().enumerate() {
+            if !s.mapped {
+                map.push(SwapShardRef {
+                    wi: next_swap,
+                    si,
+                    fd: s.fd,
+                    ptr: s.p.as_ptr() as usize,
+                    len: s.len,
+                });
+            }
+        }
+        if !unmap.is_empty() || !map.is_empty() {
+            if let Some(sw) = self.swapper.as_mut() {
+                sw.submit(unmap, map)?;
+            }
+        }
+        Ok(())
+    }
+    fn activate_kv_window(&mut self, target: usize) -> Result<()> {
+        if self.kv_windows[target].pinned {
+            return Ok(());
+        }
+        self.wait_swapper()?;
+        if self.active_kv_window == Some(target) {
+            return Ok(());
+        }
+        if let Some(cur) = self.active_kv_window {
+            self.detach_kv_window(cur)?;
+            for (_, shard) in self.kv_windows[cur].shards.iter_mut() {
+                shard.unmap()?;
+            }
+        }
+        for (idx, shard) in self.kv_windows[target].shards.iter_mut() {
+            if !shard.mapped {
+                shard
+                    .map()
+                    .map_err(|e| Error::Other(format!("KV shard {idx} [{} bytes] {e}", shard.len)))?;
+            }
+        }
+        self.attach_bind_kv_window(target)
     }
     fn upload_from_cache(
         &mut self,
@@ -917,9 +1153,13 @@ impl Runtime {
             for wi in 0..n_win {
                 let ts = Instant::now();
                 self.activate_kv_window(wi)?;
+                if self.async_swap && self.swapper.is_some() {
+                    self.prepare_async_prefetch(wi)?;
+                }
                 swap_ms += ts.elapsed().as_secs_f64() * 1000.0;
                 let w = &self.kv_windows[wi];
                 let is_last = wi + 1 == n_win;
+                let is_pinned = w.pinned;
                 let lef = w.layer_end | if is_last { 0x8000_0000 } else { 0 };
                 let mut req = words(&[ABI, wire, count, pos]);
                 req.extend(words(ids));
@@ -928,7 +1168,7 @@ impl Runtime {
                     if self.response.len() != nbytes {
                         self.response.resize(nbytes, 0);
                     }
-                    status("DSP graph run", unsafe {
+                    let rc = unsafe {
                         apx_run(
                             self.h,
                             req.as_ptr(),
@@ -936,12 +1176,17 @@ impl Runtime {
                             self.response.as_mut_ptr(),
                             self.response.len() as i32,
                         )
-                    })?;
+                    };
+                    let ts2 = Instant::now();
+                    let sw_res = self.wait_swapper();
+                    swap_ms += ts2.elapsed().as_secs_f64() * 1000.0;
+                    status("DSP graph run", rc)?;
+                    sw_res?;
                     let (d, wk) = timing(&self.response, mode, self.hvx_workers)?;
                     total_dsp_us += d;
                     last_workers = wk;
                 } else {
-                    status("DSP graph window", unsafe {
+                    let rc = unsafe {
                         apx_run(
                             self.h,
                             req.as_ptr(),
@@ -949,7 +1194,17 @@ impl Runtime {
                             ack.as_mut_ptr(),
                             32,
                         )
-                    })?;
+                    };
+                    let ts2 = Instant::now();
+                    let sw_res = self.wait_swapper();
+                    swap_ms += ts2.elapsed().as_secs_f64() * 1000.0;
+                    status("DSP graph window", rc)?;
+                    sw_res?;
+                    if self.async_swap && self.swapper.is_some() && !is_pinned {
+                        let ts3 = Instant::now();
+                        self.detach_kv_window(wi)?;
+                        swap_ms += ts3.elapsed().as_secs_f64() * 1000.0;
+                    }
                     let (d, wk) = timing(&ack, mode, self.hvx_workers)?;
                     total_dsp_us += d;
                     last_workers = wk;
@@ -1065,14 +1320,18 @@ impl Runtime {
             for wi in 0..n_win {
                 let ts = Instant::now();
                 self.activate_kv_window(wi)?;
+                if self.async_swap && self.swapper.is_some() {
+                    self.prepare_async_prefetch(wi)?;
+                }
                 swap_ms += ts.elapsed().as_secs_f64() * 1000.0;
                 let w = &self.kv_windows[wi];
                 let is_last = wi + 1 == n_win;
+                let is_pinned = w.pinned;
                 let lef = w.layer_end | if is_last { 0x8000_0000 } else { 0 };
                 let mut req = words(&[ABI, wire, count, pos]);
                 req.extend(words(ids));
                 req.extend(words(&[w.op_begin, w.op_end, w.layer_begin, lef]));
-                status("DSP graph window", unsafe {
+                let rc = unsafe {
                     apx_run(
                         self.h,
                         req.as_ptr(),
@@ -1080,7 +1339,17 @@ impl Runtime {
                         self.response.as_mut_ptr(),
                         32,
                     )
-                })?;
+                };
+                let ts2 = Instant::now();
+                let sw_res = self.wait_swapper();
+                swap_ms += ts2.elapsed().as_secs_f64() * 1000.0;
+                status("DSP graph window", rc)?;
+                sw_res?;
+                if !is_last && self.async_swap && self.swapper.is_some() && !is_pinned {
+                    let ts3 = Instant::now();
+                    self.detach_kv_window(wi)?;
+                    swap_ms += ts3.elapsed().as_secs_f64() * 1000.0;
+                }
                 let (d, wk) = timing(&self.response, mode, self.hvx_workers)?;
                 total_dsp_us += d;
                 last_workers = wk;
@@ -1167,9 +1436,13 @@ impl Runtime {
             for wi in 0..n_win {
                 let ts = Instant::now();
                 self.activate_kv_window(wi)?;
+                if self.async_swap && self.swapper.is_some() {
+                    self.prepare_async_prefetch(wi)?;
+                }
                 swap_ms += ts.elapsed().as_secs_f64() * 1000.0;
                 let w = &self.kv_windows[wi];
                 let is_last = wi + 1 == n_win;
+                let is_pinned = w.pinned;
                 let lef = w.layer_end | if is_last { 0x8000_0000 } else { 0 };
                 let mut req = words(&[ABI, wire, count, pos]);
                 req.extend(words(ids));
@@ -1184,15 +1457,19 @@ impl Runtime {
                             36,
                         )
                     };
+                    let ts2 = Instant::now();
+                    let sw_res = self.wait_swapper();
+                    swap_ms += ts2.elapsed().as_secs_f64() * 1000.0;
                     if rc == 5 {
                         return Err(Error::Contract("non-finite DSP output"));
                     }
                     status("DSP graph run", rc)?;
+                    sw_res?;
                     let (d, wk) = timing(&self.response, mode, self.hvx_workers)?;
                     total_dsp_us = total_dsp_us + d;
                     last_workers = wk;
                 } else {
-                    status("DSP graph window", unsafe {
+                    let rc = unsafe {
                         apx_run(
                             self.h,
                             req.as_ptr(),
@@ -1200,7 +1477,17 @@ impl Runtime {
                             ack.as_mut_ptr(),
                             32,
                         )
-                    })?;
+                    };
+                    let ts2 = Instant::now();
+                    let sw_res = self.wait_swapper();
+                    swap_ms += ts2.elapsed().as_secs_f64() * 1000.0;
+                    status("DSP graph window", rc)?;
+                    sw_res?;
+                    if self.async_swap && self.swapper.is_some() && !is_pinned {
+                        let ts3 = Instant::now();
+                        self.detach_kv_window(wi)?;
+                        swap_ms += ts3.elapsed().as_secs_f64() * 1000.0;
+                    }
                     let (d, wk) = timing(&ack, mode, self.hvx_workers)?;
                     total_dsp_us += d;
                     last_workers = wk;
@@ -1278,6 +1565,10 @@ impl Runtime {
         }
     }
     pub fn shutdown(&mut self) -> Result<()> {
+        if let Some(mut sw) = self.swapper.take() {
+            let _ = sw.wait(&mut self.kv_windows);
+            sw.stop();
+        }
         if self.h != 0 {
             status("DSP close", unsafe { apx_close(self.h) })?;
             self.h = 0;
@@ -1308,6 +1599,32 @@ impl Drop for Runtime {
         }
     }
 }
+fn bind_kv_batch(
+    h: u64,
+    bindings: &[(u32, usize, u32, usize, u32)],
+    label: &str,
+) -> Result<()> {
+    if bindings.is_empty() {
+        return Ok(());
+    }
+    let mut req = Vec::with_capacity(4 + bindings.len() * 5);
+    req.push(ABI);
+    req.push(KV_BIND_BATCH);
+    req.push(bindings.len() as u32);
+    req.push(0);
+    for &(layer, k_shard, k_off, v_shard, v_off) in bindings {
+        req.push(layer);
+        req.push(k_shard as u32);
+        req.push(k_off);
+        req.push(v_shard as u32);
+        req.push(v_off);
+    }
+    let req_bytes = words(&req);
+    let mut out = [0u8; 32];
+    status(label, unsafe {
+        apx_run(h, req_bytes.as_ptr(), req_bytes.len() as i32, out.as_mut_ptr(), 32)
+    })
+}
 type KvPlan = (Vec<(usize, Shared)>, Vec<(u32, usize, u32, usize, u32)>, Vec<KvWindow>);
 fn alloc_layer_range(
     sl0: usize,
@@ -1316,6 +1633,7 @@ fn alloc_layer_range(
     layer_kv_bytes: usize,
     layers_per_shard: usize,
     next_shard_idx: &mut usize,
+    uncached: bool,
 ) -> Result<(Vec<(usize, Shared)>, Vec<(u32, usize, u32, usize, u32)>)> {
     let mut shards = Vec::new();
     let mut bindings = Vec::new();
@@ -1327,7 +1645,11 @@ fn alloc_layer_range(
         if *next_shard_idx >= MAX_SHARD {
             return Err(Error::Contract("exceeded APX_MAX_SHARD for KV cache"));
         }
-        let shard = Shared::new(shard_bytes)?;
+        let shard = if uncached {
+            Shared::new_uncached(shard_bytes)?
+        } else {
+            Shared::new(shard_bytes)?
+        };
         let idx = *next_shard_idx;
         *next_shard_idx += 1;
         for i in 0..n_l {
@@ -1340,7 +1662,7 @@ fn alloc_layer_range(
     }
     Ok((shards, bindings))
 }
-fn build_kv_windows(graph: &Graph) -> Result<KvPlan> {
+fn build_kv_windows(graph: &Graph, uncached: bool, async_swap: bool) -> Result<KvPlan> {
     if graph.capacity <= 512 {
         return Ok((Vec::new(), Vec::new(), Vec::new()));
     }
@@ -1398,6 +1720,7 @@ fn build_kv_windows(graph: &Graph) -> Result<KvPlan> {
             layer_kv_bytes,
             layers_per_shard,
             &mut next_shard_idx,
+            uncached,
         )?;
         let win = KvWindow {
             layer_begin: 0,
@@ -1412,21 +1735,35 @@ fn build_kv_windows(graph: &Graph) -> Result<KvPlan> {
     }
 
     // Partial pinning: keep early layers permanently mapped in cDSP VA and
-    // rotate only the remaining tail layers in balanced swap windows.
-    // 64K (64 MiB/L): 28 pinned (1792 MiB) + 2x7 swap (448 MiB) -> 3746 MiB peak.
-    // 128K (128 MiB/L): 10 pinned (1280 MiB) + 4x8 swap (1024 MiB) -> 3810 MiB peak.
+    // rotate only the remaining tail layers in swap windows.
+    // With async ping-pong double-buffering (strictly <= 35L on 64K / 18L on 128K):
+    //   64K (64 MiB/L): 28 pinned (1792 MiB) + 4 single-shard windows [3,4,3,4] -> peak 35L (2240 MiB).
+    //   128K (128 MiB/L): 10 pinned (1280 MiB) + 8 windows [4L each] -> peak 18L (2304 MiB).
     let max_pin = (PIN_BUDGET / per_layer_total).min(layers.saturating_sub(1));
-    let pinned_layers = if total_kv > 4096 * 1024 * 1024 {
+    let default_pin = if total_kv > 4096 * 1024 * 1024 {
         (1280 * 1024 * 1024 / per_layer_total).min(max_pin)
     } else {
         max_pin
+    };
+    let pinned_layers = match std::env::var_os("APXINF_HTP_PIN_LAYERS")
+        .and_then(|v| v.to_str().and_then(|s| s.parse::<usize>().ok()))
+    {
+        Some(n) => n.min(layers.saturating_sub(1)),
+        None => default_pin,
     };
     let rem_layers = layers - pinned_layers;
     let swap_budget = SWAP_VA_CAP
         .saturating_sub(pinned_layers * per_layer_total)
         .max(per_layer_total);
     let max_swap = (swap_budget / per_layer_total).max(1);
-    let n_swap = (rem_layers + max_swap - 1) / max_swap;
+    let n_swap = if async_swap {
+        // Two swap windows may be mapped concurrently during ping-pong overlap.
+        let half = (max_swap / 2).max(1);
+        let min_win = if total_kv > 4096 * 1024 * 1024 { 8 } else { 4 };
+        ((rem_layers + half - 1) / half).max(min_win).min(rem_layers)
+    } else {
+        (rem_layers + max_swap - 1) / max_swap
+    };
     let base_swap = rem_layers / n_swap;
     let extra = rem_layers % n_swap;
 
@@ -1441,6 +1778,7 @@ fn build_kv_windows(graph: &Graph) -> Result<KvPlan> {
             layer_kv_bytes,
             layers_per_shard,
             &mut next_shard_idx,
+            uncached,
         )?;
         pinned_shards = ps;
         pinned_bindings = pb;
@@ -1456,7 +1794,13 @@ fn build_kv_windows(graph: &Graph) -> Result<KvPlan> {
     }
     let mut l0 = pinned_layers;
     for wi in 0..n_swap {
-        let take = base_swap + usize::from(wi < extra);
+        let take = if extra > 0 && extra * 2 <= n_swap {
+            // Interleave extra layers across non-adjacent windows so ping-pong
+            // overlap pairs stay balanced (e.g. [4,3,4,3] -> max pair 7L, not 8L).
+            base_swap + usize::from(wi % 2 == 0 && (wi / 2) < extra)
+        } else {
+            base_swap + usize::from(wi < extra)
+        };
         let l1 = l0 + take;
         let op_begin = layer_start[l0] as u32;
         let op_end = if l1 < layers {
@@ -1471,6 +1815,7 @@ fn build_kv_windows(graph: &Graph) -> Result<KvPlan> {
             layer_kv_bytes,
             layers_per_shard,
             &mut next_shard_idx,
+            uncached,
         )?;
         windows.push(KvWindow {
             layer_begin: l0 as u32,

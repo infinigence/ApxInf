@@ -3549,10 +3549,18 @@ void apx_tile_pack_vtcm_flat(const float *x,unsigned cols,void *vtcm_base,
     const unsigned G=cols/32u;
     const unsigned total=tokens*G;
     if(unit1>total) unit1=total;
+    if(unit0>=unit1) return;
+    if(tokens==1u){
+        for(unsigned u=unit0;u<unit1;u++){
+            tile_pack_group(x,(uint8_t *)vtcm_base,u,layout);
+        }
+        return;
+    }
+    unsigned t=unit0/G,g=unit0-t*G;
     for(unsigned u=unit0;u<unit1;u++){
-        const unsigned t=u/G,g=u-t*G;
         tile_pack_group(x+(size_t)t*x_stride,
                         (uint8_t *)vtcm_base+(size_t)t*act_stride,g,layout);
+        if(++g==G){g=0u;++t;}
     }
 }
 

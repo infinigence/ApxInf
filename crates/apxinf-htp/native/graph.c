@@ -649,6 +649,7 @@ static __attribute__((noinline)) int graph_eval_batch(struct apx_plan *p,const u
     if(window_mode&&n>p->batch_tokens)return 1;
     const unsigned full_prefix=all==APX_NO_LOGITS?cache_prefix_end(p):p->suffix;
     unsigned prefix=is_last?full_prefix:op_end;
+    (void)layer_begin;(void)layer_end;
     if(is_last&&prefix<op_begin)prefix=op_begin;
     const unsigned start=p->pos;
     uint8_t *dst=out;
@@ -862,7 +863,7 @@ static __attribute__((noinline)) int graph_eval_batch(struct apx_plan *p,const u
         }
         off+=b;
     }
-    if(window_mode)flush_kv_window(p,layer_begin,layer_end,start,n);
+    /* Per-layer APX_ROPE_CACHE already flushes newly written K/V rows. */
     if(is_last)p->pos+=n;
     return 0;
 }
@@ -937,7 +938,7 @@ int apx_graph_eval_window(struct apx_plan *p,const uint32_t *ids,unsigned n,unsi
             }
         }
     }
-    if(window_mode)flush_kv_window(p,layer_begin,layer_end,p->pos,n);
+    /* Per-layer APX_ROPE_CACHE already flushes newly written K/V rows. */
     if(is_last)p->pos+=n;
     return 0;
 }
