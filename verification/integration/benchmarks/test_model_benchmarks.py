@@ -100,7 +100,7 @@ def test_pi0fast_forwards_tactics_and_autotune_to_native(tmp_path, monkeypatch):
         def load(*args, **kwargs):
             captured.update(kwargs)
             raise Loaded()
-    monkeypatch.setitem(sys.modules, 'apxinf_py', SimpleNamespace(ActionRunner=Native))
+    monkeypatch.setitem(sys.modules, 'apxinf_py', SimpleNamespace(ModelRunner=Native))
     with pytest.raises(Loaded):
         Pi0FastPolicy.from_pretrained(tmp_path, tactics=tmp_path/'tactics.json', autotune=True,
                                      calibration=tmp_path/'calibration.json')

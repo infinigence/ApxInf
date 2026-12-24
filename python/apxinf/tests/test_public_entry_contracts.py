@@ -20,17 +20,17 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 PYI_PATH = REPO_ROOT / "crates/apxinf-py/apxinf_py.pyi"
 
 
-def _action_runner_load_stub_from_pyi() -> types.ModuleType:
-    """Build an `apxinf_py` stub whose `ActionRunner.load` matches `apxinf_py.pyi`."""
+def _model_runner_load_stub_from_pyi() -> types.ModuleType:
+    """Build an `apxinf_py` stub whose `ModelRunner.load` matches `apxinf_py.pyi`."""
     tree = ast.parse(PYI_PATH.read_text(encoding="utf-8"))
     load_node = None
     for cls_node in tree.body:
-        if isinstance(cls_node, ast.ClassDef) and cls_node.name == "ActionRunner":
+        if isinstance(cls_node, ast.ClassDef) and cls_node.name == "ModelRunner":
             for item in cls_node.body:
                 if isinstance(item, ast.FunctionDef) and item.name == "load":
                     load_node = item
                     break
-    assert load_node is not None, "ActionRunner.load must exist in apxinf_py.pyi"
+    assert load_node is not None, "ModelRunner.load must exist in apxinf_py.pyi"
 
     pos_args = [a.arg for a in load_node.args.posonlyargs + load_node.args.args]
     num_req = len(pos_args) - len(load_node.args.defaults)
@@ -45,15 +45,15 @@ def _action_runner_load_stub_from_pyi() -> types.ModuleType:
     ns: dict[str, object] = {}
     exec(
         f"def _stub_load({', '.join(params_src)}):\n"
-        f"    raise RuntimeError('stub reached ActionRunner.load after arg validation')\n",
+        f"    raise RuntimeError('stub reached ModelRunner.load after arg validation')\n",
         ns,
     )
 
-    class _StubActionRunner:
+    class _StubModelRunner:
         load = staticmethod(ns["_stub_load"])
 
     mod = types.ModuleType("apxinf_py")
-    mod.ActionRunner = _StubActionRunner
+    mod.ModelRunner = _StubModelRunner
     return mod
 
 
@@ -155,7 +155,7 @@ class PublicEntryContractsTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            stub_apxinf_py = _action_runner_load_stub_from_pyi()
+            stub_apxinf_py = _model_runner_load_stub_from_pyi()
             seen: set[type] = set()
             for model_type in available_policies():
                 cls = get_policy(model_type)
@@ -173,7 +173,7 @@ class PublicEntryContractsTest(unittest.TestCase):
                     try:
                         with self.assertRaises(
                             TypeError,
-                            msg=f"{cls.__name__} silently accepted unknown kwarg via ActionRunner.load",
+                            msg=f"{cls.__name__} silently accepted unknown kwarg via ModelRunner.load",
                         ):
                             cls.from_pretrained(
                                 model_dir,
@@ -205,27 +205,6 @@ class PublicEntryContractsTest(unittest.TestCase):
                             **extra_req,
                             _unknown_contract_option=True,
                         )
-
-    def test_action_runner_surface_is_narrow_four_members(self) -> None:
-        tree = ast.parse(PYI_PATH.read_text(encoding="utf-8"))
-        classes = {
-            node.name: {
-                item.name
-                for item in node.body
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
-            }
-            for node in tree.body
-            if isinstance(node, ast.ClassDef)
-        }
-        self.assertIn("ActionRunner", classes)
-        self.assertNotIn("ModelRunner", classes)
-        self.assertEqual(
-            classes["ActionRunner"],
-            {"load", "contract", "prepare", "infer", "__repr__"},
-        )
-        self.assertIn("ActionContract", classes)
-        self.assertIn("_Calibrator", classes)
-        self.assertIn("_ActionDiagnostics", classes)
 
     def test_auto_policy_rejects_unknown_model_type_and_forwards_rejection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

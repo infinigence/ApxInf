@@ -179,7 +179,7 @@ fn the_libero_fixture_matches_the_nvidia_reference_within_the_release_gate() {
     // own a context; the acceptance path is the registered one.
     let loaded = AutoModel::load_model(Device::Hip(0), &checkpoint, &LoadOptions::default())
         .expect("load GR00T through AutoModel");
-    let LoadedModel::Action(runner) = loaded else {
+    let LoadedModel::Vla(runner) = loaded else {
         panic!("GR00T must load as a VLA model");
     };
 

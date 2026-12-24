@@ -19,7 +19,7 @@ pub(crate) fn load_with_cuda_new(
         return Err(Error::Other("PI0.5 requires CUDA".into()));
     };
     let context = Arc::new(backend::Context::new(device_id).map_err(Error::Cuda)?);
-    Ok(LoadedModel::Action(Box::new(load_model_runner(
+    Ok(LoadedModel::Vla(Box::new(load_model_runner(
         path, context, options,
     )?)))
 }

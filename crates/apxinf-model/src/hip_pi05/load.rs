@@ -23,7 +23,7 @@ pub(crate) fn load(
         return Err(Error::Other("π0.5 HIP loader requires a HIP device".into()));
     };
     let ctx = Arc::new(HipContext::new(device_id)?);
-    Ok(LoadedModel::Action(Box::new(load_runner(
+    Ok(LoadedModel::Vla(Box::new(load_runner(
         path, ctx, options, config,
     )?)))
 }

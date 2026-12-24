@@ -83,12 +83,6 @@ fn load_llama(
     backend: Arc<dyn Backend>,
     options: &LoadOptions,
 ) -> Result<LoadedModel> {
-    if options.model_variant.is_some() {
-        return Err(Error::Other(
-            "model llama does not yet support model_variant".into(),
-        ));
-    }
-    options.reject_family_overrides("llama")?;
     let (mut tensors, metadata) = apxinf_loader::safetensors::load_native_path(path)
         .map_err(|error| Error::Other(format!("load {}: {error}", path.display())))?;
     if let Some(dtype) = options.text_weight_dtype {
@@ -112,14 +106,8 @@ fn load_qwen3vl(
     path: &Path,
     _device: Device,
     backend: Arc<dyn Backend>,
-    options: &LoadOptions,
+    _options: &LoadOptions,
 ) -> Result<LoadedModel> {
-    if options.model_variant.is_some() {
-        return Err(Error::Other(
-            "model qwen3vl does not yet support model_variant".into(),
-        ));
-    }
-    options.reject_family_overrides("qwen3vl")?;
     let model_dir = if path.is_dir() {
         path
     } else {
