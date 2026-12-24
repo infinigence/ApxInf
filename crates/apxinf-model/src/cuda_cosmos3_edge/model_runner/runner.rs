@@ -93,7 +93,7 @@ impl ModelRunner {
         gemm: GemmPolicy,
         attention: AttentionPolicy,
         num_inference_steps: usize,
-        execution_policy: ExecutionPolicy,
+        execution_policy: Option<ExecutionPolicy>,
     ) -> Self {
         Self {
             ctx,
@@ -101,7 +101,7 @@ impl ModelRunner {
             gemm,
             attention,
             num_inference_steps,
-            execution_policy,
+            execution_policy: execution_policy.unwrap_or(ExecutionPolicy::PreferGraph),
             implicit: RefCell::new(None),
         }
     }
@@ -139,9 +139,6 @@ impl VlaRuntime for ModelRunner {
         plan.run(request)
     }
     fn prepare(&self, spec: &InferenceSpec) -> Result<Box<dyn PreparedInference>> {
-        // Honor the policy the model was loaded with, exactly like `infer`.
-        // Hard-coding `PreferGraph` here would silently override an `eager` or
-        // `require_graph` request.
         self.prepare_with_policy(spec, self.execution_policy)
     }
     fn prepare_with_policy(
