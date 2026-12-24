@@ -12,6 +12,7 @@ members = [
     "crates/apxinf-loader",
     "crates/apxinf-model-api",
     "crates/apxinf-models-cpu",
+    "crates/apxinf-models-cuda",
     "crates/apxinf-models-hip",
     "crates/apxinf-models-dcu",
     "crates/apxinf-models-maca",

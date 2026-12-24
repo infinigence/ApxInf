@@ -219,6 +219,7 @@ dependencies = [
  "apxinf-mlx",
  "apxinf-model-api",
  "apxinf-models-cpu",
+ "apxinf-models-cuda",
  "apxinf-models-dcu",
  "apxinf-models-hip",
  "apxinf-models-maca",
@@ -227,13 +228,11 @@ dependencies = [
  "flate2",
  "half",
  "image",
- "once_cell",
  "prost",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
- "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -263,6 +262,27 @@ dependencies = [
  "once_cell",
  "serde",
  "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "apxinf-models-cuda"
+version = "0.1.0"
+dependencies = [
+ "apxinf-core",
+ "apxinf-cpu",
+ "apxinf-cuda-new",
+ "apxinf-loader",
+ "apxinf-model-api",
+ "apxinf-tokenizer",
+ "flate2",
+ "half",
+ "image",
+ "once_cell",
+ "serde",
+ "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 1.0.69",
 ]
