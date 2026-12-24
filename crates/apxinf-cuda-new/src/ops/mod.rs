@@ -19,8 +19,8 @@ pub mod prefetch;
 pub mod preprocess;
 pub mod qk_norm_rope;
 pub use qk_norm_rope::{
-    cache_append_row, k_norm_rope_offset, qk_norm_rope, qk_norm_rope_pair,
-    split_q_norm_rope_offset,
+    cache_append_row, fused_key_norm_rope, k_norm_rope_offset, qk_norm_rope, qk_norm_rope_pair,
+    split_norm_rope_query_no_gate, split_q_norm_rope_offset,
 };
 pub mod quantization;
 pub mod relative_attention;
@@ -44,7 +44,8 @@ pub(crate) use gemm::gemm_execution as execution;
 
 pub use crate::workspace::{ExecutionSession, GraphWorkspace};
 pub use attention::{
-    apply_output_gate, gate_quantize, split_query_and_gate, OutputGateArgs, OutputGateNumerics,
+    apply_output_gate, gate_quantize, gate_quantize_projection, split_query_and_gate,
+    OutputGateArgs, OutputGateNumerics,
     OutputGateSource,
 };
 pub use attention::{
@@ -73,7 +74,8 @@ pub use gather::{
 pub use gdn::{
     gdn_causal_conv_forward, gdn_causal_conv_l2norm_step, gdn_causal_conv_step, gdn_chunk_scan,
     gdn_continue, gdn_conv_prepare,
-    gdn_decay_and_beta, gdn_first_prefill, gdn_gated_norm, gdn_l2_normalize_heads, gdn_prefill,
+    gdn_decay_and_beta, gdn_decay_and_beta_seq_pair, gdn_first_prefill, gdn_gated_norm,
+    gdn_gated_norm_quantize_only, gdn_l2_normalize_heads, gdn_prefill,
     gdn_prefill_workspace_bytes, gdn_prepare_prefill, gdn_recurrent_decay_step, gdn_recurrent_step,
     gdn_state_elements,
     GdnChunkScanArgs, GdnChunkScanInput, GdnContinuationArgs, GdnDecayAndBetaArgs,
@@ -85,7 +87,8 @@ pub use gemm::{
     gemv, gemv_bias, gemv_multi, gemv_residual, gemv_stream, gemv_stream_pair,
     gemv_stream_quantized, gemv_unpacked_block_scaled, unpack_block_scaled_activation,
     GemvTarget,
-    pack_swiglu_weight_host, BlockQuantizedSwiGluArgs, GemmArgs, GemmBiasArgs,
+    pack_swiglu_weight_host, BlockQuantizedPairArgs, BlockQuantizedSwiGluArgs, GemmArgs,
+    GemmBiasArgs,
     GemmBiasGeluArgs, GemmBiasResidualArgs, GemmGegluArgs, GemmNumerics, GemmPolicy,
     GemmQuantization, GemmSwiGluArgs, GemmWeightLayout, GemvArgs, GemvBiasArgs, GemvBlockScales,
     OutputMajorSlot, RepackedWeight, WeightVersion,

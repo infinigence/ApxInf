@@ -25,7 +25,8 @@ pub use gemm_geglu::{gemm_geglu, GemmGegluArgs};
 pub use gemm_gelu::{gemm_bias_gelu, gemm_gelu_exact, GemmBiasGeluArgs};
 pub use gemm_relu2::gemm_relu_squared;
 pub use gemm_swiglu::{
-    gemm_swiglu, pack_swiglu_weight_host, BlockQuantizedSwiGluArgs, GemmSwiGluArgs,
+    gemm_swiglu, pack_swiglu_weight_host, BlockQuantizedPairArgs, BlockQuantizedSwiGluArgs,
+    GemmSwiGluArgs,
 };
 pub use gemv::{
     gemv, gemv_bias, gemv_multi, gemv_residual, gemv_stream, gemv_stream_pair,

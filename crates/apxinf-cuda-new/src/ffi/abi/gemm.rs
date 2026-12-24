@@ -238,6 +238,20 @@ device_work_abi! {
         row_major_scales: i32,
         stream: CudaStream,
     ) -> i32;
+    pub(crate) fn apxinf_gemm_nvfp4_quantize_rms_norm_add(
+        addend_bf16: *const c_void,
+        residual_bf16: *mut c_void,
+        norm_weight: *const c_void,
+        destination_packed: *mut c_void,
+        destination_scales: *mut c_void,
+        rows: i64,
+        k: i64,
+        sf_vec_size: u32,
+        epsilon: f32,
+        input_scale: f32,
+        row_major_scales: i32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn apxinf_gemm_nvfp4_quantize_swiglu(
         source_bf16: *const c_void,
         destination_packed: *mut c_void,
@@ -247,6 +261,22 @@ device_work_abi! {
         sf_vec_size: u32,
         input_scale: f32,
         row_major_scales: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn apxinf_gemm_nvfp4_fused_swiglu_gemm(
+        activation: *const c_void,
+        activation_scales: *const c_void,
+        weight: *const c_void,
+        weight_scales: *const c_void,
+        destination_packed: *mut c_void,
+        destination_scales: *mut c_void,
+        rows: i64,
+        n: i64,
+        k: i64,
+        total_k: i64,
+        block_offset: i64,
+        alpha: f32,
+        down_input_scale: f32,
         stream: CudaStream,
     ) -> i32;
     pub(crate) fn apxinf_gemm_nvfp4_swiglu(

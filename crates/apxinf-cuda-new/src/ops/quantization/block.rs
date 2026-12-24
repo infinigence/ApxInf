@@ -17,6 +17,11 @@ pub enum ScaleLayout {
 pub enum BlockQuantizationSemantic<'a> {
     Activation,
     RmsNorm { weight: &'a Tensor, epsilon: f32 },
+    RmsNormAdd {
+        weight: &'a Tensor,
+        residual: &'a Tensor,
+        epsilon: f32,
+    },
     SwiGlu,
 }
 
@@ -75,6 +80,36 @@ impl<'a> BlockQuantizationArgs<'a> {
         }
     }
 
+    /// `residual += input` in BF16, then RMSNorm with `weight` and block
+    /// quantization of the updated residual, without materializing the
+    /// normalized BF16 tensor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rms_norm_add(
+        input: &'a Tensor,
+        residual: &'a Tensor,
+        weight: &'a Tensor,
+        output: &'a Tensor,
+        scales: &'a Tensor,
+        epsilon: f32,
+        input_scale: f32,
+        block_size: u32,
+        scale_layout: ScaleLayout,
+    ) -> Self {
+        Self {
+            semantic: BlockQuantizationSemantic::RmsNormAdd {
+                weight,
+                residual,
+                epsilon,
+            },
+            input,
+            output,
+            scales,
+            input_scale,
+            block_size,
+            scale_layout,
+        }
+    }
+
     pub fn swiglu(
         input: &'a Tensor,
         output: &'a Tensor,
@@ -111,6 +146,22 @@ pub fn block_quantize(ctx: &CudaContext, args: BlockQuantizationArgs<'_>) -> Res
         BlockQuantizationSemantic::RmsNorm { weight, epsilon } => launch::nvfp4_quantize_rms_norm(
             ctx,
             args.input,
+            weight,
+            args.output,
+            args.scales,
+            epsilon,
+            args.input_scale,
+            args.block_size,
+            args.scale_layout,
+        ),
+        BlockQuantizationSemantic::RmsNormAdd {
+            weight,
+            residual,
+            epsilon,
+        } => launch::nvfp4_quantize_rms_norm_add(
+            ctx,
+            args.input,
+            residual,
             weight,
             args.output,
             args.scales,

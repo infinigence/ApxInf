@@ -370,6 +370,7 @@ __global__ void causal_conv_forward_pair_kernel(
 
 // Sequence-axis decay and beta: the single-token kernel with a token axis.
 // Same arithmetic, one element per (token, head).
+template <bool kPaired>
 __global__ void decay_and_beta_seq_kernel(
     const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ b,
     const __nv_bfloat16* __restrict__ a_log,
@@ -380,12 +381,21 @@ __global__ void decay_and_beta_seq_kernel(
   if (index >= total) return;
   // a_log and dt_bias are per-head parameters, shared across tokens.
   const int head = (int)(index % heads);
+  long long a_index = index;
+  long long b_index = index;
+  if constexpr (kPaired) {
+    // The combined [tokens, 2*heads] projection holds a in the first half of
+    // each row and b in the second.
+    const long long row = index / heads;
+    a_index = row * 2 * (long long)heads + head;
+    b_index = a_index + heads;
+  }
 
   const float shifted =
-      __bfloat162float(a[index]) + __bfloat162float(dt_bias[head]);
+      __bfloat162float(a[a_index]) + __bfloat162float(dt_bias[head]);
   const float softplus = shifted > 20.0f ? shifted : log1pf(__expf(shifted));
   decay[index] = -__expf(__bfloat162float(a_log[head])) * softplus;
-  const float raw = __bfloat162float(b[index]);
+  const float raw = __bfloat162float(b[b_index]);
   beta[index] = 1.0f / (1.0f + __expf(-raw));
 }
 
@@ -435,23 +445,35 @@ __global__ void gated_norm_seq_kernel(const Input* __restrict__ input,
 
 // Fused fixed-head-dimension path used by Qwen3.8. It preserves the BF16
 // output boundary, then quantizes that rounded value for the following GEMV.
-template <typename Input>
+template <typename Input, bool WriteOutput>
 __global__ void gated_norm_quantize_kernel(
     const Input* __restrict__ input,
     const __nv_bfloat16* __restrict__ gate,
     const __nv_bfloat16* __restrict__ weight,
     __nv_bfloat16* __restrict__ output, uint8_t* __restrict__ quantized,
     int rows, float epsilon, float inverse_scale) {
+  __shared__ __align__(16) Input s_in[16][128];
+  __shared__ __align__(16) __nv_bfloat16 s_gate[16][128];
+  __shared__ __align__(16) uint8_t s_out[16][128];
+  const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
-  const int row = blockIdx.x * 4 + threadIdx.x / 32;
+  const int row = blockIdx.x * 16 + warp;
   if (row >= rows) return;
   const long long base = static_cast<long long>(row) * 128;
+  // Each lane loads 4 contiguous elements (8 bytes) and stages the row in
+  // shared memory; the per-element arithmetic below keeps the original lane
+  // mapping, reduction order and rounding.
+  reinterpret_cast<uint2*>(s_in[warp])[lane] =
+      reinterpret_cast<const uint2*>(input + base)[lane];
+  reinterpret_cast<uint2*>(s_gate[warp])[lane] =
+      reinterpret_cast<const uint2*>(gate + base)[lane];
+  __syncwarp();
   float values[4];
   float total = 0.0f;
 #pragma unroll
   for (int slot = 0; slot < 4; ++slot) {
     const int column = lane + slot * 32;
-    values[slot] = norm_input(input, base + column);
+    values[slot] = norm_input(s_in[warp], column);
     total += values[slot] * values[slot];
   }
   for (int offset = 16; offset > 0; offset >>= 1)
@@ -464,13 +486,18 @@ __global__ void gated_norm_quantize_kernel(
     const float norm_rounded =
         __bfloat162float(__float2bfloat16(values[slot] * scale));
     const float normalized = norm_rounded * __bfloat162float(weight[column]);
-    const float z = __bfloat162float(gate[base + column]);
+    const float z = __bfloat162float(s_gate[warp][column]);
     const __nv_bfloat16 rounded =
         __float2bfloat16(normalized * z / (1.0f + __expf(-z)));
-    output[base + column] = rounded;
-    quantized[base + column] = __nv_cvt_float_to_fp8(
+    if constexpr (WriteOutput) {
+      output[base + column] = rounded;
+    }
+    s_out[warp][column] = __nv_cvt_float_to_fp8(
         __bfloat162float(rounded) * inverse_scale, __NV_SATFINITE, __NV_E4M3);
   }
+  __syncwarp();
+  reinterpret_cast<uint32_t*>(quantized + base)[lane] =
+      reinterpret_cast<const uint32_t*>(s_out[warp])[lane];
 }
 // Prepare a chunk of the GDN projection for the FlashInfer prefill kernel.
 //
@@ -1015,9 +1042,25 @@ int gdn_decay_and_beta_seq(const void* a, const void* b, const void* a_log,
   const int threads = 128;
   const long long total = (long long)tokens * heads;
   const long long blocks = (total + threads - 1) / threads;
-  decay_and_beta_seq_kernel<<<(int)blocks, threads, 0, stream>>>(
+  decay_and_beta_seq_kernel<false><<<(int)blocks, threads, 0, stream>>>(
       static_cast<const __nv_bfloat16*>(a),
       static_cast<const __nv_bfloat16*>(b),
+      static_cast<const __nv_bfloat16*>(a_log),
+      static_cast<const __nv_bfloat16*>(dt_bias), static_cast<float*>(decay),
+      static_cast<float*>(beta), tokens, heads);
+  return cudaGetLastError() == cudaSuccess ? 0 : -2;
+}
+
+int gdn_decay_and_beta_seq_pair(const void* ab, const void* a_log,
+                                const void* dt_bias, void* decay, void* beta,
+                                int tokens, int heads, cudaStream_t stream) {
+  if (tokens <= 0 || heads <= 0) return -1;
+  const int threads = 128;
+  const long long total = (long long)tokens * heads;
+  const long long blocks = (total + threads - 1) / threads;
+  decay_and_beta_seq_kernel<true><<<(int)blocks, threads, 0, stream>>>(
+      static_cast<const __nv_bfloat16*>(ab),
+      static_cast<const __nv_bfloat16*>(ab),
       static_cast<const __nv_bfloat16*>(a_log),
       static_cast<const __nv_bfloat16*>(dt_bias), static_cast<float*>(decay),
       static_cast<float*>(beta), tokens, heads);
@@ -1045,16 +1088,33 @@ int gdn_gated_norm_quantize(const void* input, const void* gate,
                             int rows, bool fp16_input, float epsilon, float input_scale,
                             cudaStream_t stream) {
   if (rows <= 0 || !(epsilon > 0.0f) || !(input_scale > 0.0f)) return -1;
-  const int blocks = (rows + 3) / 4;
+  const int blocks = (rows + 15) / 16;
+  const bool write_output = output != nullptr;
   if (fp16_input) {
-    gated_norm_quantize_kernel<<<blocks, 128, 0, stream>>>(
-        static_cast<const __half*>(input),
+    if (write_output) {
+      gated_norm_quantize_kernel<__half, true><<<blocks, 512, 0, stream>>>(
+          static_cast<const __half*>(input),
+          static_cast<const __nv_bfloat16*>(gate),
+          static_cast<const __nv_bfloat16*>(weight),
+          static_cast<__nv_bfloat16*>(output),
+          static_cast<uint8_t*>(quantized), rows, epsilon, 1.0f / input_scale);
+    } else {
+      gated_norm_quantize_kernel<__half, false><<<blocks, 512, 0, stream>>>(
+          static_cast<const __half*>(input),
+          static_cast<const __nv_bfloat16*>(gate),
+          static_cast<const __nv_bfloat16*>(weight),
+          static_cast<__nv_bfloat16*>(output),
+          static_cast<uint8_t*>(quantized), rows, epsilon, 1.0f / input_scale);
+    }
+  } else if (write_output) {
+    gated_norm_quantize_kernel<__nv_bfloat16, true><<<blocks, 512, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(input),
         static_cast<const __nv_bfloat16*>(gate),
         static_cast<const __nv_bfloat16*>(weight),
         static_cast<__nv_bfloat16*>(output),
         static_cast<uint8_t*>(quantized), rows, epsilon, 1.0f / input_scale);
   } else {
-    gated_norm_quantize_kernel<<<blocks, 128, 0, stream>>>(
+    gated_norm_quantize_kernel<__nv_bfloat16, false><<<blocks, 512, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(input),
         static_cast<const __nv_bfloat16*>(gate),
         static_cast<const __nv_bfloat16*>(weight),

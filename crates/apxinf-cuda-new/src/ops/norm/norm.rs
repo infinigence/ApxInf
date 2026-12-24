@@ -812,7 +812,7 @@ pub fn rms_norm_add_quantize(
     residual: Option<&Tensor>,
     weight: &Tensor,
     hidden: &Tensor,
-    normalized: &Tensor,
+    normalized: Option<&Tensor>,
     quantized: &Tensor,
     epsilon: f32,
     input_scale: f32,
@@ -838,7 +838,10 @@ pub fn rms_norm_add_quantize(
     };
     let weight_buffer = super::contracts::tensor_storage(ctx, weight, DType::BF16, width)?;
     let hidden_buffer = super::contracts::tensor_storage(ctx, hidden, DType::BF16, rows * width)?;
-    let normalized_buffer = super::contracts::tensor_storage(ctx, normalized, DType::BF16, rows * width)?;
+    let normalized_buffer = match normalized {
+        Some(tensor) => Some(super::contracts::tensor_storage(ctx, tensor, DType::BF16, rows * width)?),
+        None => None,
+    };
     let quantized_buffer = super::contracts::tensor_storage(ctx, quantized, DType::F8E4M3, rows * width)?;
     if crate::workspace::is_measurement() {
         return Ok(());
@@ -846,13 +849,16 @@ pub fn rms_norm_add_quantize(
     let residual_ptr = residual_buffer
         .as_ref()
         .map_or(std::ptr::null(), |buffer| buffer.ptr());
+    let normalized_ptr = normalized_buffer
+        .as_ref()
+        .map_or(std::ptr::null_mut(), |buffer| buffer.ptr());
     let launch_status = ctx.stream().with_current_device(|| unsafe {
         Ok(abi::apxinf_norm_add_rms_norm_plus1_quant_bf16(
             input_buffer.ptr(),
             residual_ptr,
             weight_buffer.ptr(),
             hidden_buffer.ptr(),
-            normalized_buffer.ptr(),
+            normalized_ptr,
             quantized_buffer.ptr(),
             rows as i64,
             width as i64,

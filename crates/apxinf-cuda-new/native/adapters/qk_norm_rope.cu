@@ -166,6 +166,68 @@ extern "C" apxinf_status_t apxinf_qk_norm_rope_split_offset(
   });
 }
 
+extern "C" apxinf_status_t apxinf_qk_norm_rope_split_nogate(
+    const void* fused, const void* weight, const void* positions, void* query,
+    int64_t tokens, int64_t heads, int64_t head_dim, int64_t rotary_dim,
+    int64_t position_stride, float theta, float epsilon,
+    apxinf_cuda_stream_t stream) {
+  return apxinf::framework::abi_boundary([&] {
+    if (fused == nullptr || weight == nullptr || positions == nullptr ||
+        query == nullptr) {
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                    "null qk norm rope split argument");
+    }
+    check_geometry(tokens, heads, head_dim, rotary_dim);
+    if (head_dim != 256 || position_stride <= 0) {
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                    "weight-offset qk norm rope requires head_dim 256");
+    }
+    const auto device_stream = static_cast<cudaStream_t>(stream);
+    apxinf::qk_norm_rope::kernels::split_norm_rope_query_nogate_warp_kernel<<<
+        static_cast<unsigned>(tokens), 256, 0, device_stream>>>(
+        static_cast<const __nv_bfloat16*>(fused),
+        static_cast<__nv_bfloat16*>(query),
+        static_cast<const __nv_bfloat16*>(weight),
+        static_cast<const int32_t*>(positions),
+        static_cast<int>(position_stride), static_cast<int>(tokens),
+        static_cast<int>(heads), static_cast<int>(head_dim),
+        static_cast<int>(rotary_dim), theta, epsilon);
+    apxinf::framework::check_cuda(cudaGetLastError());
+  });
+}
+
+extern "C" apxinf_status_t apxinf_qk_norm_rope_key_offset_fused(
+    void* data, const void* weight, const void* positions, int64_t tokens,
+    int64_t heads, int64_t head_dim, int64_t rotary_dim,
+    int64_t position_stride, float theta, float epsilon,
+    apxinf_cuda_stream_t stream) {
+  return apxinf::framework::abi_boundary([&] {
+    if (data == nullptr || weight == nullptr || positions == nullptr) {
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                    "null qk norm rope k argument");
+    }
+    if (tokens <= 0 || heads <= 0 || tokens > INT_MAX || heads > INT_MAX ||
+        position_stride <= 0) {
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                    "invalid qk norm rope k geometry");
+    }
+    if (head_dim != 256 || rotary_dim != 64) {
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                    "fused key norm rope requires head_dim 256, rotary 64");
+    }
+    const auto device_stream = static_cast<cudaStream_t>(stream);
+    apxinf::qk_norm_rope::kernels::fused_key_norm_rope_kernel<<<
+        static_cast<unsigned>(tokens), 256, 0, device_stream>>>(
+        static_cast<__nv_bfloat16*>(data),
+        static_cast<const __nv_bfloat16*>(weight),
+        static_cast<const int32_t*>(positions),
+        static_cast<int>(position_stride), static_cast<int>(tokens),
+        static_cast<int>(heads), static_cast<int>(head_dim),
+        static_cast<int>(rotary_dim), theta, epsilon);
+    apxinf::framework::check_cuda(cudaGetLastError());
+  });
+}
+
 extern "C" apxinf_status_t apxinf_qk_norm_rope_k_offset(
     void* data, const void* weight, const void* positions, int64_t rows,
     int64_t head_dim, int64_t rotary_dim, float theta, float epsilon,

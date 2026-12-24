@@ -41,10 +41,11 @@ pub struct Qwen38 {
     vision_session: Option<(vision::VisionScratch, ops::ExecutionSession)>,
     scratch: model::Scratch,
     prefill: Option<model::PrefillScratch>,
-    /// The prepared prefill session, with the token count it was prepared for.
-    /// Executions bind the GEMM shapes of that traversal, so a different count
-    /// cannot replay them.
-    prefill_session: Option<(usize, ops::ExecutionSession)>,
+    /// The captured whole-prefill phase, with the token count it was prepared
+    /// for and whether the forward gathers embeddings from the token ids.
+    /// Executions bind the GEMM shapes and scratch addresses of that traversal,
+    /// so a different count or embedding mode cannot replay it.
+    prefill_session: Option<(usize, bool, PreparedPhase)>,
     gdn_states: Vec<model::GdnState>,
     kv_caches: Vec<model::KvCache>,
     decode_phases: Option<Vec<PreparedPhase>>,
@@ -201,7 +202,7 @@ impl Qwen38 {
         if self
             .prefill_session
             .as_ref()
-            .is_some_and(|(prepared, _)| *prepared != tokens)
+            .is_some_and(|(prepared, _, _)| *prepared != tokens)
         {
             self.prefill_session = None;
         }
@@ -271,25 +272,41 @@ impl Qwen38 {
                 kv_caches,
                 count,
                 gather_embeddings,
+                positions.is_none(),
             );
             model::prefill_logits(ctx, model, prefill, scratch, count);
             Ok(())
         };
-        if let Some((_, session)) = self.prefill_session.as_ref() {
-            ops::with_session(session, || {
-                forward(
-                    &self.ctx,
-                    &self.model,
-                    prefill,
-                    &mut self.gdn_states,
-                    &mut self.kv_caches,
-                    &self.scratch,
-                )
-            })?;
+        if self
+            .prefill_session
+            .as_ref()
+            .is_some_and(|(prepared, gathered, _)| *prepared == count && *gathered == gather_embeddings)
+        {
+            self.prefill_session.as_ref().unwrap().2.replay()?;
         } else {
+            self.prefill_session = None;
+            model::upload_cu_seqlens(&self.ctx, prefill, count);
+            if std::env::var("APXINF_QWEN38_NO_GRAPH").is_ok() {
+                let session =
+                    ops::ExecutionSession::with_capacity(64 * 1024 * 1024, self.ctx.device_id())?;
+                ops::prepare_with_session(&session, || {
+                    forward(
+                        &self.ctx,
+                        &self.model,
+                        prefill,
+                        &mut self.gdn_states,
+                        &mut self.kv_caches,
+                        &self.scratch,
+                    )
+                })?;
+                model_runner::report_session("prefill", &session);
+                self.ctx.synchronize().map_err(Error::Cuda)?;
+                self.position = token_ids.len();
+                return Ok(self.logits_view());
+            }
             let session =
                 ops::ExecutionSession::with_capacity(64 * 1024 * 1024, self.ctx.device_id())?;
-            ops::prepare_with_session(&session, || {
+            let phase = PreparedPhase::prepare_and_capture(&self.ctx, session, || {
                 forward(
                     &self.ctx,
                     &self.model,
@@ -299,8 +316,8 @@ impl Qwen38 {
                     &self.scratch,
                 )
             })?;
-            model_runner::report_session("prefill", &session);
-            self.prefill_session = Some((count, session));
+            model_runner::report_phases("prefill", &[&phase], None);
+            self.prefill_session = Some((count, gather_embeddings, phase));
         }
         self.ctx.synchronize().map_err(Error::Cuda)?;
         self.position = token_ids.len();

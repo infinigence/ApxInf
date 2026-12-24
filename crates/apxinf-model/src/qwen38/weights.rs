@@ -23,10 +23,6 @@ fn scalar(tensors: &HashMap<String, Tensor>, name: &str) -> f32 {
     tensors[name].to_f32_vec().unwrap()[0]
 }
 
-fn device_f32(ctx: &CudaContext, value: f32) -> Tensor {
-    upload(ctx, &value.to_le_bytes(), vec![1], DType::F32)
-}
-
 /// An NVFP4 weight with its relaid-out scales and the alpha folding both
 /// per-tensor scales.
 pub(crate) struct Nvfp4Weight {
@@ -40,9 +36,8 @@ pub(crate) struct Nvfp4Weight {
 pub(crate) struct FusedFc1Weight {
     pub(crate) packed: Tensor,
     pub(crate) scales: Tensor,
-    pub(crate) alpha: Tensor,
-    pub(crate) input_global_scale: Tensor,
-    pub(crate) down_inverse_global_scale: Tensor,
+    pub(crate) alpha: f32,
+    pub(crate) down_input_scale: f32,
 }
 
 fn relayout(ctx: &CudaContext, source: &Tensor, rows: usize, k: usize) -> Tensor {
@@ -146,47 +141,34 @@ fn load_fused_gate_up(
         let gate_weight = cpu_bytes(&tensors[&format!("{prefix}.gate_proj.weight")]);
         let up_weight = cpu_bytes(&tensors[&format!("{prefix}.up_proj.weight")]);
         let bytes_per_row = HIDDEN / 2;
-        let mut interleaved_weight = vec![0u8; 2 * INTERMEDIATE * bytes_per_row];
-        for target_row in 0..2 * INTERMEDIATE {
-            let group_row = target_row % 128;
-            let source_row = target_row / 128 * 64 + group_row % 64;
-            let source = if group_row < 64 {
-                up_weight
-            } else {
-                gate_weight
-            };
-            let from = source_row * bytes_per_row;
-            let to = target_row * bytes_per_row;
-            interleaved_weight[to..to + bytes_per_row]
-                .copy_from_slice(&source[from..from + bytes_per_row]);
+        let mut pair_weight = vec![0u8; 2 * INTERMEDIATE * bytes_per_row];
+        for pair in 0..INTERMEDIATE {
+            let from = pair * bytes_per_row;
+            let to = 2 * pair * bytes_per_row;
+            pair_weight[to..to + bytes_per_row].copy_from_slice(&gate_weight[from..from + bytes_per_row]);
+            pair_weight[to + bytes_per_row..to + 2 * bytes_per_row]
+                .copy_from_slice(&up_weight[from..from + bytes_per_row]);
         }
-
         let gate_scales = cpu_bytes(&tensors[&format!("{prefix}.gate_proj.weight_scale")]);
         let up_scales = cpu_bytes(&tensors[&format!("{prefix}.up_proj.weight_scale")]);
         let scales_per_row = HIDDEN / BLOCK as usize;
-        let mut interleaved_scales = vec![0u8; 2 * INTERMEDIATE * scales_per_row];
-        for target_row in 0..2 * INTERMEDIATE {
-            let group_row = target_row % 128;
-            let source_row = target_row / 128 * 64 + group_row % 64;
-            let source = if group_row < 64 {
-                up_scales
-            } else {
-                gate_scales
-            };
-            let from = source_row * scales_per_row;
-            let to = target_row * scales_per_row;
-            interleaved_scales[to..to + scales_per_row]
-                .copy_from_slice(&source[from..from + scales_per_row]);
+        let mut pair_scales = vec![0u8; 2 * INTERMEDIATE * scales_per_row];
+        for pair in 0..INTERMEDIATE {
+            let from = pair * scales_per_row;
+            let to = 2 * pair * scales_per_row;
+            pair_scales[to..to + scales_per_row].copy_from_slice(&gate_scales[from..from + scales_per_row]);
+            pair_scales[to + scales_per_row..to + 2 * scales_per_row]
+                .copy_from_slice(&up_scales[from..from + scales_per_row]);
         }
         let packed = upload(
             ctx,
-            &interleaved_weight,
+            &pair_weight,
             vec![2 * INTERMEDIATE, HIDDEN / 2],
             DType::E2M1Pair,
         );
         let checkpoint_scales = upload(
             ctx,
-            &interleaved_scales,
+            &pair_scales,
             vec![2 * INTERMEDIATE, scales_per_row],
             DType::F8E4M3,
         );
@@ -194,9 +176,8 @@ fn load_fused_gate_up(
         FusedFc1Weight {
             packed,
             scales: relayout(ctx, &checkpoint_scales, 2 * INTERMEDIATE, HIDDEN),
-            alpha: device_f32(ctx, input_scale * weight_scale_2),
-            input_global_scale: device_f32(ctx, 1.0),
-            down_inverse_global_scale: device_f32(ctx, 1.0 / down_input_scale),
+            alpha: input_scale * weight_scale_2,
+            down_input_scale,
         }
     });
 

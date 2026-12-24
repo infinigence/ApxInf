@@ -1093,6 +1093,101 @@ fn gdn_decay_and_beta_sequence(ctx: &CudaContext, args: &GdnDecayAndBetaArgs<'_>
     launch(ctx, &spec, &bindings)
 }
 
+/// Quantized gated norm without materializing the BF16 output.
+///
+/// `input` is `[tokens, heads, 128]` BF16 or F16, `gate` and `weight` BF16,
+/// and `quantized` E4M3 against `input_scale`. Equivalent to
+/// [`gdn_gated_norm`] with a quantized output, minus the unused BF16 row.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_gated_norm_quantize_only(
+    ctx: &CudaContext,
+    input: &Tensor,
+    gate: &Tensor,
+    weight: &Tensor,
+    quantized: &Tensor,
+    epsilon: f32,
+    input_scale: f32,
+) -> Result<()> {
+    let dims = input.shape().dims().to_vec();
+    if dims.len() != 3 || dims[2] != 128 || dims[0] == 0 || dims[1] == 0 {
+        return Err(invalid(
+            "GDN norm quantization expects nonempty [tokens, heads, 128]",
+        ));
+    }
+    if gate.shape().dims() != dims.as_slice() || weight.shape().dims() != [128] {
+        return Err(invalid("GDN norm quantization gate or weight shape mismatch"));
+    }
+    dims[0]
+        .checked_mul(dims[1])
+        .filter(|value| *value <= i32::MAX as usize)
+        .ok_or_else(|| invalid("GDN norm quantization row extent overflows i32"))?;
+    if !epsilon.is_finite()
+        || epsilon <= 0.0
+        || !input_scale.is_finite()
+        || input_scale <= 0.0
+        || !(1.0 / input_scale).is_finite()
+        || !matches!(input.dtype(), DType::F16 | DType::BF16)
+    {
+        return Err(invalid(
+            "GDN norm quantization requires positive finite epsilon and scale",
+        ));
+    }
+    let input_buffer = tensor_storage(ctx, input, input.dtype(), &dims)?;
+    let gate_buffer = tensor_storage(ctx, gate, DType::BF16, &dims)?;
+    let weight_buffer = tensor_storage(ctx, weight, DType::BF16, &[128])?;
+    let quantized_buffer = tensor_storage(ctx, quantized, DType::F8E4M3, &dims)?;
+    let mut spec = abi::Spec::new(abi::operation::GATED_NORM, 3);
+    spec.input_dtype = dtype(input.dtype())?;
+    spec.output_dtype = dtype(DType::BF16)?;
+    spec.quantization = abi::quantization::STATIC_E4M3;
+    spec.tokens = dims[0] as i64;
+    spec.heads = dims[1] as i64;
+    spec.head_dim = dims[2] as i64;
+    let mut bindings = abi::Bindings::new(ctx.stream().handle());
+    bindings.input = input_buffer.ptr();
+    bindings.gate = gate_buffer.ptr();
+    bindings.weight = weight_buffer.ptr();
+    bindings.output = std::ptr::null_mut();
+    bindings.quantized = quantized_buffer.ptr();
+    bindings.epsilon = epsilon;
+    bindings.input_scale = input_scale;
+    launch(ctx, &spec, &bindings)
+}
+
+/// Paired sequence decay/beta reading one combined `[tokens, 2*heads]`
+/// BF16 projection: `a` in the first half of each row, `b` in the second.
+pub fn gdn_decay_and_beta_seq_pair(
+    ctx: &CudaContext,
+    ab: &Tensor,
+    a_log: &Tensor,
+    dt_bias: &Tensor,
+    decay: &Tensor,
+    beta: &Tensor,
+    tokens: usize,
+    heads: usize,
+) -> Result<()> {
+    if tokens == 0 || heads == 0 || tokens > i32::MAX as usize || heads > i32::MAX as usize {
+        return Err(invalid("paired GDN gates require nonempty tokens and heads"));
+    }
+    let ab_buffer = tensor_storage(ctx, ab, DType::BF16, &[tokens, 2 * heads])?;
+    let a_log_buffer = tensor_storage(ctx, a_log, DType::BF16, &[heads])?;
+    let dt_bias_buffer = tensor_storage(ctx, dt_bias, DType::BF16, &[heads])?;
+    let decay_buffer = tensor_storage(ctx, decay, DType::F32, &[tokens, heads])?;
+    let beta_buffer = tensor_storage(ctx, beta, DType::F32, &[tokens, heads])?;
+    let mut spec = abi::Spec::new(abi::operation::DECAY_AND_BETA_PAIR, 2);
+    spec.input_dtype = dtype(DType::BF16)?;
+    spec.output_dtype = dtype(DType::F32)?;
+    spec.tokens = tokens as i64;
+    spec.heads = heads as i64;
+    let mut bindings = abi::Bindings::new(ctx.stream().handle());
+    bindings.a = ab_buffer.ptr();
+    bindings.a_log = a_log_buffer.ptr();
+    bindings.dt_bias = dt_bias_buffer.ptr();
+    bindings.decay = decay_buffer.ptr();
+    bindings.beta = beta_buffer.ptr();
+    launch(ctx, &spec, &bindings)
+}
+
 /// Sequence implementation. FP16 inputs are rounded to BF16 before
 /// normalization, matching the existing explicit conversion contract.
 fn gdn_gated_norm_sequence(ctx: &CudaContext, args: &GdnGatedNormArgs<'_>) -> Result<()> {

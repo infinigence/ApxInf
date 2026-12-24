@@ -145,6 +145,27 @@ extern "C" apxinf_status_t apxinf_attention_gate_launch(
   });
 }
 
+extern "C" apxinf_status_t apxinf_attention_gate_quantize_projection(
+    const void* data, const void* fused, void* output, int64_t tokens,
+    int64_t heads, int64_t head_dim, float input_scale,
+    apxinf_cuda_stream_t stream) {
+  return abi_boundary([&] {
+    if (data == nullptr || fused == nullptr || output == nullptr ||
+        tokens <= 0 || heads <= 0 || head_dim <= 0 || head_dim % 8 != 0 ||
+        tokens > INT32_MAX || heads > INT32_MAX || head_dim > INT32_MAX)
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                    "invalid attention gate projection quantize arguments");
+    if (!(input_scale > 0.0f) || !std::isfinite(input_scale))
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                    "invalid attention gate quantize scale");
+    check(apxinf::cuda_new::attention::gate_quantize_projection(
+              data, fused, output, static_cast<int>(tokens),
+              static_cast<int>(heads), static_cast<int>(head_dim), input_scale,
+              static_cast<cudaStream_t>(stream)),
+          "attention gate projection quantize");
+  });
+}
+
 extern "C" apxinf_status_t apxinf_attention_gate_quantize(
     const void* data, const void* gate, void* output, int64_t count,
     float input_scale, apxinf_cuda_stream_t stream) {

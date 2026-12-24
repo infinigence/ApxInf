@@ -14,6 +14,7 @@ pub(crate) mod operation {
     pub const PREFILL: u32 = 6;
     pub const PREPARE_PREFILL: u32 = 7;
     pub const CONV_PREPARE: u32 = 8;
+    pub const DECAY_AND_BETA_PAIR: u32 = 9;
 }
 
 pub(crate) mod layout {

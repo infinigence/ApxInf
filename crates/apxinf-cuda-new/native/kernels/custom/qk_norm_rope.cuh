@@ -292,6 +292,150 @@ __global__ void k_norm_rope_offset_kernel(
   }
 }
 
+/* Prefill query stage for zero-centered (1 + weight) per-head RMSNorm:
+ * split the query half out of the fused [tokens, heads, 2 * head_dim]
+ * projection, normalize it, and apply partial rope, in one kernel. The gate
+ * half is left in the fused row for the fused gate quantizer. One warp owns a
+ * whole (token, head) query row: lane l owns columns l, l+32, ...; the lane
+ * mapping keeps the reduction tree, BF16 roundings and rope expressions
+ * identical to split_query_and_gate + weight-offset head norm + partial rope.
+ * Positions are read at `positions[token * position_stride]` so the caller
+ * can pass either a dense [tokens] or a [tokens, sections] tensor. */
+__global__ void split_norm_rope_query_nogate_warp_kernel(
+    const __nv_bfloat16* __restrict__ fused,
+    __nv_bfloat16* __restrict__ query,
+    const __nv_bfloat16* __restrict__ weight,
+    const int32_t* __restrict__ positions, int position_stride, int tokens,
+    int heads, int head_dim, int rotary_dim, float theta, float epsilon) {
+  const int token = blockIdx.x;
+  if (token >= tokens) return;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int warps = blockDim.x >> 5;
+  const int half = rotary_dim / 2;
+  float wgt[8];
+#pragma unroll
+  for (int w = 0; w < 8; ++w)
+    wgt[w] = __bfloat162float(weight[w * 32 + lane]);
+  const float inverse_frequency =
+      __powf(theta, -2.0f * static_cast<float>(lane) /
+                        static_cast<float>(rotary_dim));
+  const float angle =
+      static_cast<float>(positions[token * position_stride]) * inverse_frequency;
+  float sine;
+  float cosine;
+  __sincosf(angle, &sine, &cosine);
+  for (int head = warp; head < heads; head += warps) {
+    const __nv_bfloat16* in =
+        fused + ((long long)token * heads + head) * (2 * head_dim);
+    float values[8];
+#pragma unroll
+    for (int w = 0; w < 8; ++w)
+      values[w] = __bfloat162float(in[w * 32 + lane]);
+    float partial[8];
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      float sum = values[w] * values[w];
+      for (int offset = 16; offset > 0; offset >>= 1)
+        sum += __shfl_down_sync(0xFFFFFFFFu, sum, offset);
+      partial[w] = __shfl_sync(0xFFFFFFFFu, sum, 0);
+    }
+    float total = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) total += partial[w];
+    const float scale =
+        rsqrtf(total / static_cast<float>(head_dim) + epsilon);
+    __nv_bfloat16 normed[8];
+#pragma unroll
+    for (int w = 0; w < 8; ++w)
+      normed[w] =
+          __float2bfloat16(values[w] * scale * (1.0f + wgt[w]));
+    __nv_bfloat16* out =
+        query + ((long long)token * heads + head) * head_dim;
+    const float low = __bfloat162float(normed[0]);
+    const float high = __bfloat162float(normed[1]);
+    out[lane] = __float2bfloat16(low * cosine - high * sine);
+    out[lane + half] = __float2bfloat16(high * cosine + low * sine);
+#pragma unroll
+    for (int w = 2; w < 8; ++w)
+      out[w * 32 + lane] = normed[w];
+  }
+}
+
+/* Prefill key stage: per-head zero-centered (1 + weight) RMSNorm plus partial
+ * rope for the whole key cache in place. One block of 256 threads per token,
+ * heads processed sequentially; head_dim must be 256 (one thread per column)
+ * and rotary_dim 64. Replicates head_rms_norm_kernel's reduction tree and
+ * rounding, then partial rope's sin/cos table and pair arithmetic on the
+ * BF16-rounded normalized values. Positions are read at
+ * `positions[token * position_stride]`. */
+__global__ void fused_key_norm_rope_kernel(
+    __nv_bfloat16* __restrict__ data,
+    const __nv_bfloat16* __restrict__ weight,
+    const int32_t* __restrict__ positions, int position_stride, int tokens,
+    int heads, int head_dim, int rotary_dim, float theta, float epsilon) {
+  __shared__ float partial[8];
+  __shared__ float s_norm[256];
+  __shared__ float s_cos[32];
+  __shared__ float s_sin[32];
+  const int token = blockIdx.x;
+  if (token >= tokens) return;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int half = rotary_dim / 2;
+  if (tid < half) {
+    const float inverse_frequency =
+        __powf(theta, -2.0f * static_cast<float>(tid) /
+                          static_cast<float>(rotary_dim));
+    const float angle =
+        static_cast<float>(positions[token * position_stride]) *
+        inverse_frequency;
+    float sine;
+    float cosine;
+    __sincosf(angle, &sine, &cosine);
+    s_cos[tid] = cosine;
+    s_sin[tid] = sine;
+  }
+  const float wgt = __bfloat162float(weight[tid]);
+  for (int head = 0; head < heads; ++head) {
+    const long long base = ((long long)token * heads + head) * head_dim;
+    const float cached = __bfloat162float(data[base + tid]);
+    float sum = cached * cached;
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      sum += __shfl_down_sync(0xFFFFFFFFu, sum, offset);
+    }
+    if ((tid & 31) == 0) partial[warp] = sum;
+    __syncthreads();
+    if (tid == 0) {
+      float total = 0.0f;
+      for (int index = 0; index < 8; ++index) total += partial[index];
+      partial[0] = total;
+    }
+    __syncthreads();
+    const float scale = rsqrtf(partial[0] / 256.0f + epsilon);
+    const __nv_bfloat16 normed =
+        __float2bfloat16(cached * scale * (1.0f + wgt));
+    s_norm[tid] = __bfloat162float(normed);
+    __syncthreads();
+    if (tid < half) {
+      const float low = s_norm[tid];
+      const float high = s_norm[tid + half];
+      const float cosine = s_cos[tid];
+      const float sine = s_sin[tid];
+      const float sin_high = __fmul_rn(sine, high);
+      const float cos_high = __fmul_rn(cosine, high);
+      data[base + tid] =
+          __float2bfloat16(__fmaf_rn(cosine, low, -sin_high));
+      data[base + tid + half] =
+          __float2bfloat16(__fmaf_rn(sine, low, cos_high));
+    } else if (tid >= rotary_dim) {
+      data[base + tid] = normed;
+    }
+    __syncthreads();
+  }
+}
+
 /* Scatter one `row_elems`-wide BF16 row of `src` into the row-major `cache`
  * [capacity, row_elems] at the row index read from position[0].
  *

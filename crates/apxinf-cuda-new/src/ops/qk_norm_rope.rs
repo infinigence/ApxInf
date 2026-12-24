@@ -318,6 +318,129 @@ pub fn split_q_norm_rope_offset(
     status::check(launch_status)
 }
 
+/// Prefill query stage: split the query half out of the fused
+/// `[tokens, heads, 2 * head_dim]` projection, zero-centered `(1 + weight)`
+/// per-head RMSNorm, and partial rope, in one launch.
+///
+/// The gate half stays in `fused`; the fused gate quantizer reads it there.
+/// `positions` holds one I32 token position every `position_stride` ints
+/// (pass 1 for a dense `[tokens]` tensor, 3 for `[tokens, sections]`).
+/// Bit-identical to `split_query_and_gate` + weight-offset head norm +
+/// `partial_rope`; `head_dim` must be 256.
+#[allow(clippy::too_many_arguments)]
+pub fn split_norm_rope_query_no_gate(
+    ctx: &CudaContext,
+    fused: &Tensor,
+    query: &Tensor,
+    weight: &Tensor,
+    positions: &Tensor,
+    position_stride: usize,
+    heads: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+    theta: f32,
+    eps: f32,
+) -> Result<()> {
+    let dims = fused.shape().dims().to_vec();
+    if dims.len() != 3 || dims[1] != heads || dims[2] != 2 * head_dim {
+        return Err(invalid(
+            "split_norm_rope_query_no_gate expects [tokens, heads, 2 * head_dim]",
+        ));
+    }
+    let tokens = dims[0];
+    if tokens == 0 || heads == 0 || head_dim != 256 || position_stride == 0 {
+        return Err(invalid(
+            "split_norm_rope_query_no_gate requires nonempty tokens and head_dim 256",
+        ));
+    }
+    if rotary_dim == 0 || rotary_dim > head_dim || rotary_dim % 2 != 0 {
+        return Err(invalid("rotary width must be even and at most head_dim"));
+    }
+    let out_dims = vec![tokens, heads, head_dim];
+    if query.shape().dims() != out_dims.as_slice() {
+        return Err(invalid(
+            "split_norm_rope_query_no_gate output must be [tokens, heads, head_dim]",
+        ));
+    }
+    let fused_buffer = tensor_storage(ctx, fused, DType::BF16, tokens * heads * 2 * head_dim)?;
+    let weight_buffer = tensor_storage(ctx, weight, DType::BF16, head_dim)?;
+    let query_buffer = tensor_storage(ctx, query, DType::BF16, tokens * heads * head_dim)?;
+    let position_buffer =
+        tensor_storage(ctx, positions, DType::I32, tokens * position_stride)?;
+    let stream = ctx.stream();
+    let launch_status = stream
+        .with_current_device(|| unsafe {
+            Ok(abi::apxinf_qk_norm_rope_split_nogate(
+                fused_buffer.ptr(),
+                weight_buffer.ptr(),
+                position_buffer.ptr(),
+                query_buffer.ptr(),
+                tokens as i64,
+                heads as i64,
+                head_dim as i64,
+                rotary_dim as i64,
+                position_stride as i64,
+                theta,
+                eps,
+                stream.handle(),
+            ))
+        })
+        .map_err(Error::Cuda)?;
+    status::check(launch_status)
+}
+
+/// Prefill key stage: zero-centered `(1 + weight)` per-head RMSNorm plus
+/// partial rope in place over `[tokens, heads, head_dim]`. `head_dim` must be
+/// 256 and `rotary_dim` 64. `positions` is read every `position_stride` ints.
+#[allow(clippy::too_many_arguments)]
+pub fn fused_key_norm_rope(
+    ctx: &CudaContext,
+    data: &Tensor,
+    weight: &Tensor,
+    positions: &Tensor,
+    position_stride: usize,
+    tokens: usize,
+    heads: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+    theta: f32,
+    eps: f32,
+) -> Result<()> {
+    if tokens == 0 || heads == 0 || head_dim != 256 || rotary_dim != 64 || position_stride == 0 {
+        return Err(invalid(
+            "fused_key_norm_rope requires nonempty tokens, head_dim 256, rotary 64",
+        ));
+    }
+    if data.shape().dims() != [tokens, heads, head_dim] {
+        return Err(invalid(
+            "fused_key_norm_rope expects [tokens, heads, head_dim]",
+        ));
+    }
+    let data_buffer = tensor_storage(ctx, data, DType::BF16, tokens * heads * head_dim)?;
+    let weight_buffer = tensor_storage(ctx, weight, DType::BF16, head_dim)?;
+    let position_buffer =
+        tensor_storage(ctx, positions, DType::I32, tokens * position_stride)?;
+    let stream = ctx.stream();
+    let launch_status = stream
+        .with_current_device(|| unsafe {
+            Ok(abi::apxinf_qk_norm_rope_key_offset_fused(
+                data_buffer.ptr(),
+                weight_buffer.ptr(),
+                position_buffer.ptr(),
+                tokens as i64,
+                heads as i64,
+                head_dim as i64,
+                rotary_dim as i64,
+                position_stride as i64,
+                theta,
+                eps,
+                stream.handle(),
+            ))
+        })
+        .map_err(Error::Cuda)?;
+    status::check(launch_status)
+}
+
 /// Fused decode key stage: zero-centered `(1 + weight)` per-head RMSNorm plus
 /// partial rope in place over `[rows, head_dim]`, with `head_dim == 256` and
 /// the position read from `positions[0]`.

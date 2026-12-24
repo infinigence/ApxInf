@@ -1213,7 +1213,7 @@ extern "C" apxinf_status_t apxinf_norm_add_rms_norm_plus1_quant_bf16(
     apxinf_cuda_stream_t stream) {
   return apxinf::framework::abi_boundary([&] {
     if (input == nullptr || weight == nullptr || hidden_out == nullptr ||
-        normalized_out == nullptr || quantized_out == nullptr || rows <= 0 ||
+        quantized_out == nullptr || rows <= 0 ||
         width <= 0 || rows > INT32_MAX || width > INT32_MAX)
       throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
                     "invalid fused residual norm quantize arguments");

@@ -108,7 +108,7 @@ fn graph_report_level() -> u8 {
 
 const MIB: f64 = (1024 * 1024) as f64;
 
-fn report_phases(label: &str, phases: &[&PreparedPhase], memory_delta: Option<(usize, usize)>) {
+pub(crate) fn report_phases(label: &str, phases: &[&PreparedPhase], memory_delta: Option<(usize, usize)>) {
     let level = graph_report_level();
     if level == 0 || phases.is_empty() {
         return;

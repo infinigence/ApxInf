@@ -14,5 +14,10 @@ int apply_output_gate(void* data, const void* gate, long long count,
 // quantization.
 int gate_quantize(const void* data, const void* gate, void* output,
                   long long count, float input_scale, cudaStream_t stream);
+// Same output gate + quantization, reading the gate half directly from the
+// interleaved [tokens, heads, 2*head_dim] projection output.
+int gate_quantize_projection(const void* data, const void* fused, void* output,
+                             int tokens, int heads, int head_dim,
+                             float input_scale, cudaStream_t stream);
 
 }  // namespace apxinf::cuda_new::attention

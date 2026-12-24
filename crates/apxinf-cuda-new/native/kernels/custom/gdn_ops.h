@@ -90,6 +90,12 @@ int gdn_decay_and_beta_seq(const void* a, const void* b, const void* a_log,
                            const void* dt_bias, void* decay, void* beta,
                            int tokens, int heads, cudaStream_t stream);
 
+// Sequence-axis decay and beta reading the combined `[tokens, 2*heads]` BF16
+// projection: `a` is the first half of each row, `b` the second.
+int gdn_decay_and_beta_seq_pair(const void* ab, const void* a_log,
+                                const void* dt_bias, void* decay, void* beta,
+                                int tokens, int heads, cudaStream_t stream);
+
 // Sequence-axis gated norm. Tensors are [tokens, heads, head_dim] BF16;
 // `weight` stays [head_dim].
 int gdn_gated_norm_seq_f16(const void* input, const void* gate, const void* weight,

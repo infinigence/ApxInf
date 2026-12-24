@@ -91,6 +91,47 @@ __global__ void gate_quantize_kernel(const __nv_bfloat16* __restrict__ data,
   }
 }
 
+// Attention output gate (sigmoid) + per-tensor E4M3 quantization reading the
+// gate half directly from the interleaved `[tokens, heads, 2*head_dim]`
+// projection output. Same numerics as gate_quantize_kernel.
+__global__ void gate_quantize_projection_kernel(
+    const uint4* __restrict__ data, const uint4* __restrict__ fused,
+    uint2* __restrict__ output, long long vectors, int heads, int head_dim,
+    float inverse_scale) {
+  const long long index = blockIdx.x * (long long)blockDim.x + threadIdx.x;
+  if (index >= vectors) return;
+  const long long vectors_per_head = head_dim / 8;
+  const long long vectors_per_token = (long long)heads * vectors_per_head;
+  const long long token = index / vectors_per_token;
+  const long long rem = index - token * vectors_per_token;
+  const long long head = rem / vectors_per_head;
+  const long long within = rem - head * vectors_per_head;
+  const long long fused_index =
+      (token * heads + head) * (2 * vectors_per_head) +
+      vectors_per_head + within;
+  const uint4 value = data[index];
+  const uint4 gate_value = fused[fused_index];
+  const __nv_bfloat16* elements = reinterpret_cast<const __nv_bfloat16*>(&value);
+  const __nv_bfloat16* gate_elements =
+      reinterpret_cast<const __nv_bfloat16*>(&gate_value);
+  float gated[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float z = __bfloat162float(gate_elements[i]);
+    gated[i] = __bfloat162float(__float2bfloat16(
+        __bfloat162float(elements[i]) / (1.0f + __expf(-z))));
+  }
+  uint2 packed_output;
+  auto* pairs = reinterpret_cast<uint16_t*>(&packed_output);
+#pragma unroll
+  for (int offset = 0; offset < 4; ++offset)
+    pairs[offset] = __nv_cvt_float2_to_fp8x2(
+        make_float2(gated[2 * offset] * inverse_scale,
+                    gated[2 * offset + 1] * inverse_scale),
+        __NV_SATFINITE, __NV_E4M3);
+  output[index] = packed_output;
+}
+
 }  // namespace
 
 int gate_quantize(const void* data, const void* gate, void* output,
@@ -103,6 +144,28 @@ int gate_quantize(const void* data, const void* gate, void* output,
       static_cast<const __nv_bfloat16*>(data),
       static_cast<const __nv_bfloat16*>(gate),
       static_cast<uint8_t*>(output), count, 1.0f / input_scale);
+  return cudaGetLastError() == cudaSuccess ? 0 : -2;
+}
+
+int gate_quantize_projection(const void* data, const void* fused,
+                             void* output, int tokens, int heads, int head_dim,
+                             float input_scale, cudaStream_t stream) {
+  if (tokens <= 0 || heads <= 0 || head_dim <= 0 || head_dim % 8 != 0 ||
+      !(input_scale > 0.0f))
+    return -1;
+  const long long count = (long long)tokens * heads * head_dim;
+  if (reinterpret_cast<uintptr_t>(data) % 16 != 0 ||
+      reinterpret_cast<uintptr_t>(fused) % 16 != 0 ||
+      reinterpret_cast<uintptr_t>(output) % 8 != 0)
+    return -2;
+  const long long vectors = count / 8;
+  const int threads = 256;
+  const long long blocks = (vectors + threads - 1) / threads;
+  gate_quantize_projection_kernel<<<static_cast<int>(blocks), threads, 0,
+                                    stream>>>(
+      static_cast<const uint4*>(data), static_cast<const uint4*>(fused),
+      static_cast<uint2*>(output), vectors, heads, head_dim,
+      1.0f / input_scale);
   return cudaGetLastError() == cudaSuccess ? 0 : -2;
 }
 

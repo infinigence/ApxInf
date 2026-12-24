@@ -46,7 +46,7 @@ void require(bool condition, const char* message) {
 void validate_spec(const apxinf_gdn_spec_t& spec) {
   require(spec.version == APXINF_GDN_SPEC_VERSION,
           "unsupported GDN Spec version");
-  require(spec.operation <= APXINF_GDN_OPERATION_CONV_PREPARE,
+  require(spec.operation <= APXINF_GDN_OPERATION_DECAY_AND_BETA_PAIR,
           "invalid GDN operation");
   require(spec.input_dtype <= APXINF_DTYPE_I32 &&
               spec.output_dtype <= APXINF_DTYPE_I32,
@@ -94,7 +94,7 @@ extern "C" apxinf_status_t apxinf_gdn_launch(
 
       case APXINF_GDN_OPERATION_GATED_NORM: {
         require(bindings->input != nullptr && bindings->gate != nullptr &&
-                    bindings->weight != nullptr && bindings->output != nullptr &&
+                    bindings->weight != nullptr &&
                     extent(spec->heads) && extent(spec->head_dim),
                 "invalid GDN gated-norm contract");
         validate_finite_positive(bindings->epsilon,
@@ -137,7 +137,8 @@ extern "C" apxinf_status_t apxinf_gdn_launch(
                 "GDN norm quantization");
           return;
         }
-        require(spec->quantization == APXINF_GDN_QUANTIZATION_NONE &&
+        require(bindings->output != nullptr &&
+                    spec->quantization == APXINF_GDN_QUANTIZATION_NONE &&
                     spec->output_dtype == APXINF_DTYPE_BF16,
                 "invalid unquantized GDN gated-norm Spec");
         if (spec->rank == 2) {
@@ -192,6 +193,20 @@ extern "C" apxinf_status_t apxinf_gdn_launch(
                   bindings->window, as_int(spec->tokens),
                   as_int(spec->channels), as_int(spec->kernel_width), stream),
               "GDN conv forward");
+        return;
+
+      case APXINF_GDN_OPERATION_DECAY_AND_BETA_PAIR:
+        require(bindings->a != nullptr && bindings->a_log != nullptr &&
+                    bindings->dt_bias != nullptr &&
+                    bindings->decay != nullptr && bindings->beta != nullptr &&
+                    extent(spec->heads) && spec->rank == 2 &&
+                    extent(spec->tokens),
+                "invalid paired GDN decay/beta contract");
+        check(apxinf::cuda_new::gdn_ops::gdn_decay_and_beta_seq_pair(
+                  bindings->a, bindings->a_log, bindings->dt_bias,
+                  bindings->decay, bindings->beta, as_int(spec->tokens),
+                  as_int(spec->heads), stream),
+              "GDN paired sequence gates");
         return;
 
       case APXINF_GDN_OPERATION_DECAY_AND_BETA:
