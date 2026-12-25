@@ -174,6 +174,34 @@ def generate_plain_rms():
     return arrays
 
 
+
+SCALAR_ORDER_MARKER = "// Scalar-order KV attention fixture (independent Torch reference).\n"
+
+
+def generate_scalar_order_attention() -> list[str]:
+    """Small GQA/padded-prefix oracle; exact fast-profile bits have a separate gate."""
+    def pattern(shape, multiplier, period):
+        x = torch.arange(torch.tensor(shape).prod().item(), dtype=torch.int64)
+        return (((x * multiplier) % period - period // 2).float() / 16).to(torch.bfloat16).reshape(shape)
+    q = pattern((1, 4, 4, 16), 3, 17)
+    k = pattern((1, 9, 2, 16), 5, 19)
+    v = pattern((1, 9, 2, 16), 7, 23)
+    # Only seven keys participate. Padding must never enter any scalar prefix.
+    k[:, 7:] = float("nan")
+    v[:, 7:] = float("nan")
+    qh = q[0].float().permute(1, 0, 2)
+    kh = k[0, :7].float().repeat_interleave(2, dim=1).permute(1, 2, 0)
+    vh = v[0, :7].float().repeat_interleave(2, dim=1).permute(1, 0, 2)
+    scores = (qh @ kh) * 0.25
+    mask = torch.arange(7)[None, :] > (torch.arange(4) + 3)[:, None]
+    expected = (scores.masked_fill(mask, -float("inf")).softmax(-1) @ vh).permute(1, 0, 2).unsqueeze(0)
+    assert torch.isfinite(expected).all()
+    return [SCALAR_ORDER_MARKER + f"// PyTorch {torch.__version__}; CPU F32 reference from exact BF16 inputs.\n",
+            rust_array("KV_SCALAR_ORDER_Q", "u16", words(q), 8),
+            rust_array("KV_SCALAR_ORDER_K", "u16", words(k), 8),
+            rust_array("KV_SCALAR_ORDER_V", "u16", words(v), 8),
+            rust_array("KV_SCALAR_ORDER_EXPECTED", "f32", f32_bits(expected), 4)]
+
 def main() -> None:
     torch.set_num_threads(1)
     torch.use_deterministic_algorithms(True)
@@ -258,6 +286,7 @@ def main() -> None:
 
     arrays.extend(generate_channel_update())
     arrays.extend(generate_plain_rms())
+    arrays.extend(generate_scalar_order_attention())
 
     destination = Path(__file__).with_name("torch_l3_fixtures.rs")
     destination.write_text(
@@ -281,4 +310,13 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    import sys
+    if sys.argv[1:] == ["--scalar-order-only"]:
+        # Preserve all previously frozen arrays when adding this independent
+        # fixture on another CPU/Torch build; do not regenerate unrelated gold.
+        destination = Path(__file__).with_name("torch_l3_fixtures.rs")
+        original = destination.read_text().split(SCALAR_ORDER_MARKER, 1)[0]
+        destination.write_text(original + "\n".join(generate_scalar_order_attention()))
+    else:
+        assert not sys.argv[1:], "only --scalar-order-only is supported"
+        main()

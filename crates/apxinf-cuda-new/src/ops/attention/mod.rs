@@ -5,8 +5,10 @@ mod gates;
 mod kv_cache_attention;
 mod segmented_attention;
 mod softmax;
+mod scalar_order;
 
 pub use attention::attention;
+pub use scalar_order::kv_cache_attention_scalar_order;
 pub use contracts::{
     AttentionArgs, AttentionInput, AttentionMask, AttentionNumerics, AttentionPolicy,
 };

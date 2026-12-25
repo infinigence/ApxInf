@@ -17,11 +17,28 @@ constexpr uint32_t kProviderCustom = 4;
 bool supports_weight_only(const Spec& s) {
   return s.semantic == APXINF_GEMM_SEMANTIC_GEMM &&
       s.quantization == APXINF_GEMM_QUANT_BLOCK_SCALED_WEIGHT &&
-      s.a_dtype == APXINF_DTYPE_BF16 && s.b_dtype == APXINF_DTYPE_E2M1_PAIR &&
-      s.output_dtype == APXINF_DTYPE_BF16 && s.accumulation_dtype == APXINF_DTYPE_F32 &&
+      (s.a_dtype == APXINF_DTYPE_BF16 || s.a_dtype == APXINF_DTYPE_F16) && s.b_dtype == APXINF_DTYPE_E2M1_PAIR &&
+      s.output_dtype == s.a_dtype && s.accumulation_dtype == APXINF_DTYPE_F32 &&
       s.b_layout == APXINF_GEMM_LAYOUT_NK && s.numerics == APXINF_GEMM_NUMERICS_DEFAULT &&
       s.sf_vec_size == 16 && s.m > 0 && s.n > 0 && s.k > 0 &&
       s.n % 128 == 0 && s.k % 64 == 0;
+}
+bool supports_weight_only_tiled(const Spec& s) {
+  auto canonical = s;
+  canonical.b_layout = APXINF_GEMM_LAYOUT_NK;
+  if (s.a_dtype == APXINF_DTYPE_F16 && s.output_dtype == APXINF_DTYPE_F16) canonical.a_dtype=canonical.output_dtype=APXINF_DTYPE_BF16;
+  return s.b_layout == APXINF_GEMM_LAYOUT_NVFP4_N128_K64 &&
+      supports_weight_only(canonical) && s.alpha_is_unit && s.output_scale_is_unit;
+}
+bool supports_weight_only_stage_all(const Spec& s) {
+  return supports_weight_only_tiled(s) && s.m == 1 && s.n == 248320 && s.k == 2048;
+}
+bool supports_weight_only_wmma(const Spec& s) {
+  return supports_weight_only_tiled(s) && s.m == 4 && s.n == 248320 && s.k == 2048;
+}
+bool supports_weight_only_tiled_other(const Spec& s) {
+  return supports_weight_only_tiled(s) && !supports_weight_only_stage_all(s) &&
+      !supports_weight_only_wmma(s);
 }
 AlignmentRequirements weight_only_alignment(const Spec&) {
   AlignmentRequirements r{};
@@ -435,7 +452,7 @@ bool supports_cutlass_nvfp4(const Spec& spec) {
       spec.quantization != APXINF_GEMM_QUANT_NVFP4_BLOCK ||
       spec.a_dtype != APXINF_DTYPE_E2M1_PAIR ||
       spec.b_dtype != APXINF_DTYPE_E2M1_PAIR ||
-      spec.output_dtype != APXINF_DTYPE_BF16) {
+      (spec.output_dtype != APXINF_DTYPE_BF16 && spec.output_dtype != APXINF_DTYPE_F16)) {
     return false;
   }
   // Tactic 0 carries the tightest shape constraints. Gating on it keeps every
@@ -456,6 +473,23 @@ void cutlass_nvfp4_configurations(const Spec& spec, std::vector<int>& configs) {
       configs.push_back(tactic);
     }
   }
+}
+
+// One-CTA 128x128x128 avoids the cluster requirement of the tuned 2-CTA
+// variants and also supports K divisible by 128 rather than only 256.
+bool supports_cutlass_nvfp4_baseline(const Spec& spec) {
+  return spec.semantic == APXINF_GEMM_SEMANTIC_GEMM &&
+         spec.quantization == APXINF_GEMM_QUANT_NVFP4_BLOCK &&
+         spec.a_dtype == APXINF_DTYPE_E2M1_PAIR &&
+         spec.b_dtype == APXINF_DTYPE_E2M1_PAIR &&
+         spec.output_dtype == APXINF_DTYPE_BF16 &&
+         apxinf::cuda_new::cutlass_ops::nvfp4_gemm_tactic_supported(
+             3, static_cast<int>(spec.m), static_cast<int>(spec.n),
+             static_cast<int>(spec.k), static_cast<int>(spec.sf_vec_size));
+}
+
+void cutlass_nvfp4_baseline_configuration(const Spec&, std::vector<int>& configs) {
+  configs.push_back(3);
 }
 #endif
 
@@ -502,9 +536,12 @@ bool supports_device(const Implementation& implementation,
     return false;
   }
   const int sm = properties.major * 10 + properties.minor;
-  if (implementation.provider_id == kProviderCustom && implementation.implementation_id == 1 &&
+  if ((implementation.supports == supports_weight_only ||
+       implementation.supports == supports_weight_only_tiled_other ||
+       implementation.supports == supports_weight_only_stage_all ||
+       implementation.supports == supports_weight_only_wmma) &&
       sm != 101 && sm != 110) {
-    if (reason != nullptr) *reason = "weight-only SIMT candidate requires SM101/SM110";
+    if (reason != nullptr) *reason = "weight-only candidate requires SM101/SM110";
     return false;
   }
   const auto* target = compiled_target(sm);
@@ -578,8 +615,8 @@ void relu2_configurations(const Spec&, std::vector<int>& out) {
 
 #endif
 const ImplementationRegistry& registry(uint32_t semantic) {
-  // Every L3 semantic has one designated fallback. Packed formats unsupported
-  // by cuBLAS use the existing format-specific baseline selection in fallback().
+  // Prefer precision-preserving baselines to avoid per-execution FP8 weight
+  // expansion. cuBLAS remains the generic baseline for other contracts.
   static const ImplementationRegistry gemm_bias_gelu_entries = {
       {kProviderCublas, 1, 1, "cublas+custom-epilogue", WeightLayout::Canonical, 0, true, true, true,
        supports_cublas, vendor_alignment, cublas_resource_requirements,
@@ -653,6 +690,18 @@ const ImplementationRegistry& registry(uint32_t semantic) {
        0, true, true, false, supports_weight_only, weight_only_alignment,
        weight_only_resources, weight_only_configurations, prepare_weight_only,
        launch_weight_only, destroy_weight_only},
+      {kProviderCustom, 2, 1, "custom-block-scaled-weight-stage-all", WeightLayout::Nvfp4N128K64,
+       0, true, true, false, supports_weight_only_stage_all, weight_only_alignment,
+       weight_only_resources, one_configuration, prepare_weight_only,
+       launch_weight_only_tiled, destroy_weight_only},
+      {kProviderCustom, 3, 1, "custom-block-scaled-weight-wmma", WeightLayout::Nvfp4N128K64,
+       0, true, true, false, supports_weight_only_wmma, weight_only_alignment,
+       weight_only_resources, one_configuration, prepare_weight_only,
+       launch_weight_only_tiled, destroy_weight_only},
+      {kProviderCustom, 4, 1, "custom-block-scaled-weight-tiled-simt", WeightLayout::Nvfp4N128K64,
+       0, true, true, false, supports_weight_only_tiled_other, weight_only_alignment,
+       weight_only_resources, one_configuration, prepare_weight_only,
+       launch_weight_only_tiled, destroy_weight_only},
       {kProviderCublas, 1, 1, "cublas+custom-epilogue", WeightLayout::Canonical, 0, true, true, true,
        supports_cublas, vendor_alignment, cublas_resource_requirements,
        one_configuration, prepare_cublas, launch_cublas, destroy_cublas},
@@ -684,6 +733,11 @@ const ImplementationRegistry& registry(uint32_t semantic) {
       {kProviderCutlass, 4, 1, "cutlass-nvfp4-blockscaled", WeightLayout::NK, kDeviceFeatureCutlassSm100, true, true, false,
        supports_cutlass_nvfp4, cutlass_nvfp4_alignment,
        cutlass_nvfp4_resource_requirements, cutlass_nvfp4_configurations,
+       prepare_cutlass_nvfp4, launch_cutlass_nvfp4, destroy_cutlass},
+      {kProviderCutlass, 5, 1, "cutlass-nvfp4-baseline",
+       WeightLayout::NK, kDeviceFeatureCutlassSm100, true, true, false,
+       supports_cutlass_nvfp4_baseline, cutlass_nvfp4_alignment,
+       cutlass_nvfp4_resource_requirements, cutlass_nvfp4_baseline_configuration,
        prepare_cutlass_nvfp4, launch_cutlass_nvfp4, destroy_cutlass},
 #endif
 #ifdef APXINF_GEMM_CUTLASS_SM87_W8A8
@@ -822,9 +876,10 @@ const ImplementationRegistry& registry(uint32_t semantic) {
       [](const Implementation& implementation) {
         return implementation.fallback;
       });
-  if (fallback_count != 1) {
+  const auto expected_fallbacks = 1;
+  if (fallback_count != expected_fallbacks) {
     throw Failure(APXINF_STATUS_INTERNAL_ERROR,
-                  "GEMM semantic must register exactly one fallback");
+                  "GEMM semantic has an invalid baseline registry");
   }
   return *selected;
 }

@@ -1,6 +1,6 @@
 use std::ffi::c_void;
 
-use super::types::CudaStream;
+use super::types::{CudaStream, Runtime};
 use crate::ffi::raw::cuda_runtime::{cudaError_t, cudaStream_t};
 
 device_work_abi! {
@@ -65,6 +65,21 @@ device_work_abi! {
         count: i64,
         cols: i32,
         tokens_per_view: i32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn apxinf_elementwise_argmax_remap_workspace_size(
+        runtime: Runtime,
+        n: u32,
+        bytes: *mut u64,
+    ) -> i32;
+    pub(crate) fn apxinf_elementwise_argmax_remap_with_workspace_bf16(
+        runtime: Runtime,
+        logits: *const c_void,
+        n: u32,
+        remap: *const c_void,
+        out: *mut c_void,
+        workspace: *mut c_void,
+        bytes: u64,
         stream: CudaStream,
     ) -> i32;
     pub(crate) fn apxinf_elementwise_argmax_remap_bf16(

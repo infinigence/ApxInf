@@ -1,9 +1,29 @@
 # Qwen3.5/3.6-35B-A3B visual component
 
-This component migrates the Final vision tower, with model-owned BF16 visual
-weights, canonical pixels, CUDA Graph preparation/replay and a bounded per-image
-feature cache. It is a standalone Rust visual component; it does **not** register
-35B-A3B language generation, chat serving, KV reuse or MTP.
+The scalar NVFP4 decoder loads the vision tower on the first image request.
+The standalone constructor and the default and `fp8_dynamic` scalar variants
+use BF16. When patch convolution is available they select Conv3D, the default
+GEMM policy, warp normalization and prepared BF16 attention together. Other
+devices retain the ordered BF16 path.
+
+On supported Thor devices, `--model-variant fp16` converts the checkpoint's
+BF16 visual weights once at load time. Each canonical patch is already a
+flattened non-overlapping Conv3D window, so the FP16 tower projects it with
+a linear layer using the flattened filter and bias. It uses FP16 activations,
+per-image non-causal attention, FP16 merger output, feature cache and embedding
+injection. Different images never attend to each other. Floating-point
+rounding can change greedy output relative to BF16.
+
+FP16 blocks round each projection before adding its bias. QKV splitting,
+GELU and residual staging consume the bias directly. On SM110 the FP16
+FA2 path for 16 heads of width 72 uses an 80-column internal tile for
+1024–2500 patches per image. The physical stride remains 72 and the
+reduction still uses 64 keys per step. Regenerate tuning recipes after
+updating, since these blocks now request plain GEMMs.
+
+Scalar generation disables image feature reuse by default. Set
+`LoadOptions::encoder_cache_budget_bytes` to a positive budget to enable reuse
+on the loaded model. Standalone callers supply their own cache limits.
 
 `cuda_qwen35moe::Qwen35VisionEncoder` accepts a validated checkpoint `VisionConfig`,
 the `model.visual.*` CPU tensor map and a shared CUDA context. It validates the
@@ -13,7 +33,7 @@ family-local. Both families use `bounded_cache::BoundedLruCache` for policy.
 The public configuration validator accepts both checkpoint vision names,
 `qwen3_5_moe` and `qwen3_5_moe_vision`, with the same geometry and BF16 checks.
 
-Call `encode(pixels, grids)` with ordered canonical `[patches,1536]` BF16/F32
+Call `encode(pixels, grids)` with ordered canonical `[patches,1536]` BF16/F16/F32
 inputs and 1..16 still-image grids. On `[A,B] -> [A,B,C]`, cached A/B features are
 reused and only C reaches the encoder. Partial misses are deduplicated and the
 result preserves request order. Keys combine a SHA-256 tree digest of actual

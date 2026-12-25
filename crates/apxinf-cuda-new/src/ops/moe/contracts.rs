@@ -1,4 +1,3 @@
-// Adapted from ApxInf Final 96c62086b4c12fa5ba6a477dbc7d9afab59e1fcf; W4A16 baseline only.
 use apxinf_core::{Error, Result};
 
 /// Model-neutral stages shared by the CPU reference and fixed CUDA candidate.

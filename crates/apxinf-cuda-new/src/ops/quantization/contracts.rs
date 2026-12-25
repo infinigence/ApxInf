@@ -11,10 +11,16 @@ pub enum QuantizationSemantic {
     RowwiseE4m3,
     /// Shape-preserving F16 to BF16 conversion.
     CastF16ToBf16,
+    /// Shape-preserving numerical BF16 to F16 conversion.
+    CastBf16ToF16,
     /// Shape-preserving BF16 to F32 conversion.
     CastBf16ToF32,
     /// Shape-preserving F32 to BF16 conversion.
     CastF32ToBf16,
+    /// Shape-preserving F32 to F16 conversion.
+    CastF32ToF16,
+    /// E4M3 to BF16 with one positive, pre-calibrated dequantization scale.
+    FixedScaleE4m3ToBf16,
     /// Keep the leading columns of a contiguous BF16 matrix.
     SliceColumnsBf16,
     /// BF16 to signed INT8 with one computed F32 scale per row.
@@ -33,8 +39,11 @@ impl QuantizationSemantic {
             Self::FixedScaleE4m3 => 0,
             Self::RowwiseE4m3 => 1,
             Self::CastF16ToBf16 => 2,
+            Self::CastBf16ToF16 => 10,
             Self::CastBf16ToF32 => 5,
             Self::CastF32ToBf16 => 6,
+            Self::CastF32ToF16 => 11,
+            Self::FixedScaleE4m3ToBf16 => 9,
             Self::SliceColumnsBf16 => 3,
             Self::RowwiseI8 => 4,
             Self::SiluMulRowwiseI8 => 7,
@@ -58,7 +67,7 @@ pub struct QuantizationArgs<'a> {
     pub out: &'a mut Tensor,
     /// Required for rowwise quantization and otherwise forbidden.
     pub scales: Option<&'a mut Tensor>,
-    /// Used only by [`QuantizationSemantic::FixedScaleE4m3`].
+    /// Used by the two fixed-scale E4M3 conversion semantics.
     pub scale: f32,
 }
 
@@ -148,8 +157,11 @@ pub(crate) fn normalize(ctx: &CudaContext, args: QuantizationArgs<'_>) -> Result
             (input_shape[0], input_shape[1], output_shape[1])
         }
         QuantizationSemantic::FixedScaleE4m3
+        | QuantizationSemantic::FixedScaleE4m3ToBf16
         | QuantizationSemantic::CastF16ToBf16
+        | QuantizationSemantic::CastBf16ToF16
         | QuantizationSemantic::CastBf16ToF32
+        | QuantizationSemantic::CastF32ToF16
         | QuantizationSemantic::CastF32ToBf16 => {
             if args.input.shape() != args.out.shape() {
                 return Err(invalid(
@@ -177,6 +189,7 @@ pub(crate) fn normalize(ctx: &CudaContext, args: QuantizationArgs<'_>) -> Result
             }
             (args.input.dtype(), DType::F8E4M3)
         }
+        QuantizationSemantic::FixedScaleE4m3ToBf16 => (DType::F8E4M3, DType::BF16),
         QuantizationSemantic::RowwiseE4m3 => {
             if output_cols < input_cols {
                 return Err(invalid("rowwise E4M3 output width cannot shrink input"));
@@ -184,7 +197,9 @@ pub(crate) fn normalize(ctx: &CudaContext, args: QuantizationArgs<'_>) -> Result
             (DType::BF16, DType::F8E4M3)
         }
         QuantizationSemantic::CastF16ToBf16 => (DType::F16, DType::BF16),
+        QuantizationSemantic::CastBf16ToF16 => (DType::BF16, DType::F16),
         QuantizationSemantic::CastBf16ToF32 => (DType::BF16, DType::F32),
+        QuantizationSemantic::CastF32ToF16 => (DType::F32, DType::F16),
         QuantizationSemantic::CastF32ToBf16 => (DType::F32, DType::BF16),
         QuantizationSemantic::SliceColumnsBf16 => {
             if output_cols > input_cols {
@@ -200,7 +215,9 @@ pub(crate) fn normalize(ctx: &CudaContext, args: QuantizationArgs<'_>) -> Result
         }
         QuantizationSemantic::RotateRowwiseI8 => {
             if output_cols != input_cols {
-                return Err(invalid("rotated rowwise INT8 output shape must match input"));
+                return Err(invalid(
+                    "rotated rowwise INT8 output shape must match input",
+                ));
             }
             (DType::BF16, DType::I8)
         }
@@ -221,7 +238,10 @@ pub(crate) fn normalize(ctx: &CudaContext, args: QuantizationArgs<'_>) -> Result
             "rotated rowwise INT8 width must be a multiple of 256",
         ));
     }
-    if semantic == QuantizationSemantic::FixedScaleE4m3 {
+    if matches!(
+        semantic,
+        QuantizationSemantic::FixedScaleE4m3 | QuantizationSemantic::FixedScaleE4m3ToBf16
+    ) {
         if !(args.scale.is_finite() && args.scale > 0.0) {
             return Err(invalid("fixed E4M3 scale must be finite and positive"));
         }

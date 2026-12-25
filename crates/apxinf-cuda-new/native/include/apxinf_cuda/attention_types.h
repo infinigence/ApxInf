@@ -27,6 +27,9 @@ typedef enum {
   // qualification; this is a numerical contract, not a provider request.
   APXINF_ATTENTION_NUMERICS_STABLE = 1,
   APXINF_ATTENTION_NUMERICS_STAGED_BF16 = 2,
+  // Internal grouped child of scalar-order KV attention. Eligibility requires
+  // the actual M1 recipe's reduction profile; ordinary callers use the L3 API.
+  APXINF_ATTENTION_NUMERICS_SCALAR_ROWS = 3,
 } apxinf_attention_numerics_t;
 
 typedef struct {

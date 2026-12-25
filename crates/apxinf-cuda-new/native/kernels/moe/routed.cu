@@ -63,19 +63,14 @@ __device__ __nv_bfloat16 from_float<__nv_bfloat16>(float value) {
   return __float2bfloat16_rn(value);
 }
 
-// Valid expert IDs always precede padding, even for NaN/-infinity input.
-// The public mathematical domain is finite logits; malformed device values
-// may produce nonfinite weights but must never become an out-of-range index.
-__device__ bool route_better(float a, int aid, float b, int bid, int experts) {
-  const bool av = aid >= 0 && aid < experts;
-  const bool bv = bid >= 0 && bid < experts;
-  if (av != bv) return av;
-  if (!av) return aid < bid;
-  if (isnan(a) || isnan(b)) {
-    if (isnan(a) != isnan(b)) return !isnan(a);
-    return aid < bid;
-  }
-  return a > b || (a == b && aid < bid);
+// Encode the routing order once per lane. Padding sorts below every valid
+// expert, even NaN. Equal values (including signed zeros) prefer smaller IDs.
+__device__ uint64_t route_key(float value, int id, int experts) {
+  if (id >= experts) return 0;
+  const uint32_t bits = __float_as_uint(value == 0.0f ? 0.0f : value);
+  const uint32_t rank = isnan(value) ? 0u :
+      ((bits >> 31) ? ~bits : (bits ^ 0x80000000u));
+  return (static_cast<uint64_t>(rank) << 32) | ~static_cast<uint32_t>(id);
 }
 
 template <class T>
@@ -88,35 +83,32 @@ __global__ void route_topk_kernel(const T* __restrict__ logits,
   if (token >= tokens) return;
 
   const T* row = logits + static_cast<int64_t>(token) * experts;
-  __shared__ float values[kMaxExperts];
   __shared__ float probabilities[kMaxExperts];
-  __shared__ int indices[kMaxExperts];
+  __shared__ uint64_t exchange[kThreads];
+  __shared__ float maxima[kWarpsPerBlock];
   __shared__ float maximum;
   __shared__ float denominator;
 
   const int expert = threadIdx.x;
-  if (expert < experts) {
-    values[expert] = as_float(row[expert]);
-    indices[expert] = expert;
-  } else {
-    values[expert] = -FLT_MAX;
-    indices[expert] = INT_MAX;
+  const float value = expert < experts ? as_float(row[expert]) : -FLT_MAX;
+  uint64_t key = route_key(value, expert, experts);
+  float peak = fmaxf(value, -FLT_MAX);
+  for (int delta = 16; delta; delta >>= 1) {
+    peak = fmaxf(peak, __shfl_down_sync(0xffffffffu, peak, delta));
   }
+  if (expert % kWarpSize == 0) maxima[expert / kWarpSize] = peak;
   __syncthreads();
-
   if (expert == 0) {
-    float value = -FLT_MAX;
-    for (int candidate = 0; candidate < experts; ++candidate) {
-      value = fmaxf(value, values[candidate]);
-    }
-    maximum = value;
+    float max_value = maxima[0];
+    for (int i = 1; i < kWarpsPerBlock; ++i) max_value = fmaxf(max_value, maxima[i]);
+    maximum = max_value;
   }
   __syncthreads();
 
   // Compute independent exponentials in parallel, but retain the original
   // expert-order sum for numerically stable serving output.
   if (expert < experts) {
-    probabilities[expert] = expf(values[expert] - maximum);
+    probabilities[expert] = expf(value - maximum);
   }
   __syncthreads();
 
@@ -129,38 +121,33 @@ __global__ void route_topk_kernel(const T* __restrict__ logits,
   }
   __syncthreads();
 
-  // Sort all 256 candidates in parallel by descending logit and then ascending
-  // expert ID. Inactive lanes carry the worst possible key and sort last.
+  // Bitonic network. Only cross-warp exchanges need block barriers.
+  #pragma unroll
   for (int width = 2; width <= kThreads; width <<= 1) {
+    #pragma unroll
     for (int stride = width >> 1; stride > 0; stride >>= 1) {
-      const int other = expert ^ stride;
-      if (other > expert) {
-        const float left_value = values[expert];
-        const int left_id = indices[expert];
-        const float right_value = values[other];
-        const int right_id = indices[other];
-        const bool right_better =
-            route_better(right_value, right_id, left_value, left_id, experts);
-        const bool left_better =
-            route_better(left_value, left_id, right_value, right_id, experts);
-        const bool best_first = (expert & width) == 0;
-        const bool swap = best_first ? right_better : left_better;
-        if (swap) {
-          values[expert] = right_value;
-          indices[expert] = right_id;
-          values[other] = left_value;
-          indices[other] = left_id;
-        }
+      uint64_t peer;
+      if (stride >= kWarpSize) {
+        exchange[expert] = key;
+        __syncthreads();
+        peer = exchange[expert ^ stride];
+        __syncthreads();
+      } else {
+        peer = __shfl_xor_sync(0xffffffffu, key, stride);
       }
-      __syncthreads();
+      const bool take_max = ((expert & width) == 0) == ((expert & stride) == 0);
+      if (take_max ? peer > key : peer < key) key = peer;
     }
   }
-
+  if (expert < top_k) exchange[expert] = key;
+  __syncthreads();
   if (expert != 0) return;
 
+  int indices[kMaxTopK];
   float selected_sum = 0.0f;
   float weights[kMaxTopK];
   for (int slot = 0; slot < top_k; ++slot) {
+    indices[slot] = static_cast<int>(~static_cast<uint32_t>(exchange[slot]));
     weights[slot] = probabilities[indices[slot]] / denominator;
     selected_sum += weights[slot];
   }

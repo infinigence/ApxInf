@@ -30,6 +30,9 @@ typedef enum {
   /* Returned to the model only after a failed in-place writeback; not a valid
      Spec layout. */
   APXINF_GEMM_LAYOUT_INVALID = 5,
+  /* Prepared weight-only E2M1 and E4M3 blocks: [N/128,K/64,128,32/4].
+     Logical tensor extents remain [N,K/2] and [N,K/16]. */
+  APXINF_GEMM_LAYOUT_NVFP4_N128_K64 = 6,
 } apxinf_gemm_layout_t;
 
 typedef enum {

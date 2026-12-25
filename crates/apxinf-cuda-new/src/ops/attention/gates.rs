@@ -104,6 +104,7 @@ pub fn split_query_and_gate(
     query: &Tensor,
     gate: &Tensor,
 ) -> Result<()> {
+    let storage = crate::ops::mlp::storage_dtype(fused)?;
     let dims = query.shape().dims().to_vec();
     if dims.len() != 3 {
         return Err(invalid("query must be [tokens, heads, head_dim]"));
@@ -116,15 +117,15 @@ pub fn split_query_and_gate(
     let source_row_width = heads
         .checked_mul(fused_head_dim)
         .ok_or_else(|| invalid("query/gate split source width overflow"))?;
-    let fused_buffer = tensor_storage(ctx, fused, DType::BF16, &[tokens, heads, fused_head_dim])?;
-    let query_buffer = tensor_storage(ctx, query, DType::BF16, &dims)?;
-    let gate_buffer = tensor_storage(ctx, gate, DType::BF16, &dims)?;
+    let fused_buffer = tensor_storage(ctx, fused, storage, &[tokens, heads, fused_head_dim])?;
+    let query_buffer = tensor_storage(ctx, query, storage, &dims)?;
+    let gate_buffer = tensor_storage(ctx, gate, storage, &dims)?;
     launch_gate(
         ctx,
         abi::GateSpec {
             version: abi::GATE_SPEC_VERSION,
             semantic: abi::GATE_SEMANTIC_SPLIT_QUERY_GATE,
-            dtype: super::contracts::dtype_code(DType::BF16)?,
+            dtype: super::contracts::dtype_code(storage)?,
             source: abi::GATE_SOURCE_PROJECTION,
             numerics: abi::GATE_NUMERICS_FLEXIBLE,
             input_alignment: alignment_of(fused_buffer.ptr() as usize),
@@ -147,78 +148,78 @@ pub fn split_query_and_gate(
 
 /// Apply a sigmoid output gate in place.
 pub fn apply_output_gate(ctx: &CudaContext, args: OutputGateArgs<'_>) -> Result<()> {
+    let storage = crate::ops::mlp::storage_dtype(args.data)?;
     let dims = args.data.shape().dims().to_vec();
     if dims.is_empty() || dims.contains(&0) {
         return Err(invalid("output gate requires a non-empty tensor"));
     }
-    let data_buffer = tensor_storage(ctx, args.data, DType::BF16, &dims)?;
+    let data_buffer = tensor_storage(ctx, args.data, storage, &dims)?;
     let count = dims.iter().try_fold(1usize, |count, &extent| {
         count
             .checked_mul(extent)
             .ok_or_else(|| invalid("output gate element count overflow"))
     })?;
 
-    let (source_buffer, source, numerics, tokens, heads, head_dim, source_row_width) = match args
-        .source
-    {
-        OutputGateSource::Tensor(gate) => {
-            if dims != gate.shape().dims() {
-                return Err(invalid("output gate requires matching shapes"));
+    let (source_buffer, source, numerics, tokens, heads, head_dim, source_row_width) =
+        match args.source {
+            OutputGateSource::Tensor(gate) => {
+                if dims != gate.shape().dims() {
+                    return Err(invalid("output gate requires matching shapes"));
+                }
+                let gate_buffer = tensor_storage(ctx, gate, storage, &dims)?;
+                let numerics = match args.numerics {
+                    OutputGateNumerics::Flexible => abi::GATE_NUMERICS_FLEXIBLE,
+                    OutputGateNumerics::RoundedSigmoid => abi::GATE_NUMERICS_ROUNDED_SIGMOID,
+                };
+                (gate_buffer, abi::GATE_SOURCE_TENSOR, numerics, 0, 0, 0, 0)
             }
-            let gate_buffer = tensor_storage(ctx, gate, DType::BF16, &dims)?;
-            let numerics = match args.numerics {
-                OutputGateNumerics::Flexible => abi::GATE_NUMERICS_FLEXIBLE,
-                OutputGateNumerics::RoundedSigmoid => abi::GATE_NUMERICS_ROUNDED_SIGMOID,
-            };
-            (gate_buffer, abi::GATE_SOURCE_TENSOR, numerics, 0, 0, 0, 0)
-        }
-        OutputGateSource::InterleavedProjection {
-            projection,
-            heads,
-            head_dim,
-        } => {
-            if args.numerics != OutputGateNumerics::RoundedSigmoid {
-                return Err(invalid(
-                    "projection output gate requires rounded-sigmoid numerics",
-                ));
-            }
-            let data_shape = args.data.shape().dims();
-            let projection_shape = projection.shape().dims();
-            let data_width = heads
-                .checked_mul(head_dim)
-                .ok_or_else(|| invalid("projection output gate width overflow"))?;
-            let minimum_projection_width = data_width
-                .checked_mul(2)
-                .ok_or_else(|| invalid("projection output gate source width overflow"))?;
-            if data_shape.len() != 2
-                || projection_shape.len() != 2
-                || data_shape[0] != projection_shape[0]
-                || heads == 0
-                || head_dim == 0
-                || data_shape[1] != data_width
-                || projection_shape[1] < minimum_projection_width
-            {
-                return Err(invalid("projection output gate shape mismatch"));
-            }
-            let projection_buffer = tensor_storage(ctx, projection, DType::BF16, projection_shape)?;
-            (
-                projection_buffer,
-                abi::GATE_SOURCE_PROJECTION,
-                abi::GATE_NUMERICS_ROUNDED_SIGMOID,
-                data_shape[0],
+            OutputGateSource::InterleavedProjection {
+                projection,
                 heads,
                 head_dim,
-                projection_shape[1],
-            )
-        }
-    };
+            } => {
+                if args.numerics != OutputGateNumerics::RoundedSigmoid {
+                    return Err(invalid(
+                        "projection output gate requires rounded-sigmoid numerics",
+                    ));
+                }
+                let data_shape = args.data.shape().dims();
+                let projection_shape = projection.shape().dims();
+                let data_width = heads
+                    .checked_mul(head_dim)
+                    .ok_or_else(|| invalid("projection output gate width overflow"))?;
+                let minimum_projection_width = data_width
+                    .checked_mul(2)
+                    .ok_or_else(|| invalid("projection output gate source width overflow"))?;
+                if data_shape.len() != 2
+                    || projection_shape.len() != 2
+                    || data_shape[0] != projection_shape[0]
+                    || heads == 0
+                    || head_dim == 0
+                    || data_shape[1] != data_width
+                    || projection_shape[1] < minimum_projection_width
+                {
+                    return Err(invalid("projection output gate shape mismatch"));
+                }
+                let projection_buffer = tensor_storage(ctx, projection, storage, projection_shape)?;
+                (
+                    projection_buffer,
+                    abi::GATE_SOURCE_PROJECTION,
+                    abi::GATE_NUMERICS_ROUNDED_SIGMOID,
+                    data_shape[0],
+                    heads,
+                    head_dim,
+                    projection_shape[1],
+                )
+            }
+        };
 
     launch_gate(
         ctx,
         abi::GateSpec {
             version: abi::GATE_SPEC_VERSION,
             semantic: abi::GATE_SEMANTIC_APPLY_OUTPUT_GATE,
-            dtype: super::contracts::dtype_code(DType::BF16)?,
+            dtype: super::contracts::dtype_code(storage)?,
             source,
             numerics,
             input_alignment: alignment_of(source_buffer.ptr() as usize),

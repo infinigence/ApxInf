@@ -114,6 +114,7 @@ pub(crate) fn nvfp4_quantize_activation(
     block_size: u32,
     layout: ScaleLayout,
 ) -> Result<()> {
+    let storage = crate::ops::mlp::storage_dtype(activation)?;
     let dims = activation.shape().dims().to_vec();
     if dims.len() != 2 {
         return Err(invalid(
@@ -129,7 +130,7 @@ pub(crate) fn nvfp4_quantize_activation(
     }
     let required = layout.required_bytes(rows, k, block_size)?;
 
-    let source = tensor_storage(ctx, activation, DType::BF16, &dims)?;
+    let source = tensor_storage(ctx, activation, storage, &dims)?;
     let destination = tensor_storage(ctx, packed, DType::E2M1Pair, &[rows, k / 2])?;
     let scale_dims = scales.shape().dims().to_vec();
     let scale_buffer = tensor_storage(ctx, scales, DType::F8E4M3, &scale_dims)?;
@@ -144,7 +145,11 @@ pub(crate) fn nvfp4_quantize_activation(
         return Ok(());
     }
     unsafe {
-        status::check(abi::apxinf_gemm_nvfp4_quantize_activation(
+        status::check((if storage == DType::F16 {
+            abi::apxinf_gemm_nvfp4_quantize_activation_storage_f16
+        } else {
+            abi::apxinf_gemm_nvfp4_quantize_activation
+        })(
             source.ptr(),
             destination.ptr(),
             scale_buffer.ptr(),
@@ -174,6 +179,7 @@ pub(crate) fn nvfp4_quantize_rms_norm(
     block_size: u32,
     layout: ScaleLayout,
 ) -> Result<()> {
+    let storage = crate::ops::mlp::storage_dtype(input)?;
     let dims = input.shape().dims().to_vec();
     if dims.len() != 2 {
         return Err(invalid(
@@ -188,8 +194,8 @@ pub(crate) fn nvfp4_quantize_rms_norm(
         return Err(invalid("NVFP4 input_scale must be finite and positive"));
     }
     let required = layout.required_bytes(rows, k, block_size)?;
-    let source = tensor_storage(ctx, input, DType::BF16, &dims)?;
-    let weight = tensor_storage(ctx, norm_weight, DType::BF16, &[k])?;
+    let source = tensor_storage(ctx, input, storage, &dims)?;
+    let weight = tensor_storage(ctx, norm_weight, storage, &[k])?;
     let destination = tensor_storage(ctx, packed, DType::E2M1Pair, &[rows, k / 2])?;
     let scale_dims = scales.shape().dims().to_vec();
     let scale_buffer = tensor_storage(ctx, scales, DType::F8E4M3, &scale_dims)?;
@@ -203,7 +209,11 @@ pub(crate) fn nvfp4_quantize_rms_norm(
         return Ok(());
     }
     unsafe {
-        status::check(abi::apxinf_gemm_nvfp4_quantize_rms_norm(
+        status::check((if storage == DType::F16 {
+            abi::apxinf_gemm_nvfp4_quantize_rms_norm_storage_f16
+        } else {
+            abi::apxinf_gemm_nvfp4_quantize_rms_norm
+        })(
             source.ptr(),
             weight.ptr(),
             destination.ptr(),
@@ -233,6 +243,7 @@ pub(crate) fn nvfp4_quantize_swiglu(
     block_size: u32,
     layout: ScaleLayout,
 ) -> Result<()> {
+    let storage = crate::ops::mlp::storage_dtype(fused)?;
     let dims = fused.shape().dims().to_vec();
     if dims.len() != 2 || dims[1] % 2 != 0 {
         return Err(invalid("fused SwiGLU input must be [rows, 2*k]"));
@@ -245,7 +256,7 @@ pub(crate) fn nvfp4_quantize_swiglu(
         return Err(invalid("NVFP4 input_scale must be finite and positive"));
     }
     let required = layout.required_bytes(rows, k, block_size)?;
-    let source = tensor_storage(ctx, fused, DType::BF16, &dims)?;
+    let source = tensor_storage(ctx, fused, storage, &dims)?;
     let destination = tensor_storage(ctx, packed, DType::E2M1Pair, &[rows, k / 2])?;
     let scale_dims = scales.shape().dims().to_vec();
     let scale_buffer = tensor_storage(ctx, scales, DType::F8E4M3, &scale_dims)?;
@@ -259,7 +270,11 @@ pub(crate) fn nvfp4_quantize_swiglu(
         return Ok(());
     }
     unsafe {
-        status::check(abi::apxinf_gemm_nvfp4_quantize_swiglu(
+        status::check((if storage == DType::F16 {
+            abi::apxinf_gemm_nvfp4_quantize_swiglu_storage_f16
+        } else {
+            abi::apxinf_gemm_nvfp4_quantize_swiglu
+        })(
             source.ptr(),
             destination.ptr(),
             scale_buffer.ptr(),

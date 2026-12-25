@@ -36,6 +36,14 @@ enum Commands {
         #[arg(long)]
         model_variant: Option<String>,
 
+        /// Directory for CUDA operator recipes.
+        #[arg(long)]
+        tuning_dir: Option<PathBuf>,
+
+        /// Populate CUDA recipes before running with tuning disabled.
+        #[arg(long, requires = "tuning_dir")]
+        autotune: bool,
+
         /// Auxiliary checkpoint asset as NAME=PATH (for example draft=/path/to/DSpark)
         #[arg(long, value_parser = parse_asset)]
         asset: Vec<(String, PathBuf)>,
@@ -62,6 +70,11 @@ enum Commands {
         /// Maximum new tokens to generate
         #[arg(long)]
         max_tokens: Option<usize>,
+
+        /// Prompt plus generation capacity for CUDA Qwen3.6-35B
+        /// (default: 4096 or the smaller checkpoint limit).
+        #[arg(long)]
+        max_kv_cache_capacity: Option<usize>,
 
         /// Explicitly enable random categorical sampling.
         #[arg(long, conflicts_with = "greedy")]
@@ -343,12 +356,15 @@ fn main() {
             model,
             model_name,
             model_variant,
+            tuning_dir,
+            autotune,
             asset,
             chat_options,
             keep_special_tokens,
             prompt,
             image,
             max_tokens,
+            max_kv_cache_capacity,
             sample,
             greedy,
             temperature,
@@ -378,12 +394,15 @@ fn main() {
                 &model,
                 model_name.as_deref(),
                 model_variant.as_deref(),
+                tuning_dir,
+                autotune,
                 &asset,
                 chat_options.as_deref(),
                 keep_special_tokens,
                 &prompt,
                 image.as_ref(),
                 max_tokens,
+                max_kv_cache_capacity,
                 !no_eos_stop,
                 system.as_deref(),
                 device,
@@ -760,6 +779,29 @@ mod device_tests {
             "metal:0:1",
         ] {
             assert!(parse_device(spec).is_err(), "accepted {spec}");
+        }
+    }
+
+    #[test]
+    fn generate_distinguishes_kv_capacity_from_output_limit() {
+        for capacity in [None, Some(8192)] {
+            let mut args = vec![
+                "apxinf", "generate", "--model", "/checkpoint", "--prompt", "hello",
+                "--max-tokens", "4100",
+            ];
+            if capacity.is_some() {
+                args.extend(["--max-kv-cache-capacity", "8192"]);
+            }
+            let Commands::Generate {
+                max_kv_cache_capacity,
+                max_tokens,
+                ..
+            } = Cli::try_parse_from(args).unwrap().command
+            else {
+                panic!("expected generate command");
+            };
+            assert_eq!(max_kv_cache_capacity, capacity);
+            assert_eq!(max_tokens, Some(4100));
         }
     }
 
@@ -1211,12 +1253,15 @@ fn run_generate(
     model_dir: &PathBuf,
     model_name_override: Option<&str>,
     model_variant: Option<&str>,
+    tuning_dir: Option<PathBuf>,
+    autotune: bool,
     assets: &[(String, PathBuf)],
     chat_options: Option<&str>,
     keep_special_tokens: bool,
     prompt: &str,
     image_path: Option<&PathBuf>,
     max_tokens: Option<usize>,
+    max_kv_cache_capacity: Option<usize>,
     eos_stop: bool,
     system_prompt: Option<&str>,
     device: Device,
@@ -1236,6 +1281,9 @@ fn run_generate(
     println!("apxinf — LLM/VLM inference engine");
     println!();
 
+    if max_kv_cache_capacity == Some(0) {
+        return Err("--max-kv-cache-capacity must be positive".into());
+    }
     let mut asset_map = std::collections::BTreeMap::new();
     for (name, path) in assets {
         if asset_map.insert(name.clone(), path.clone()).is_some() {
@@ -1260,7 +1308,7 @@ fn run_generate(
     if image_path.is_some()
         && !matches!(
             model_name.as_str(),
-            "qwen3_vl" | "qwen3vl" | "qwen38" | "qwen3_8" | "qwen3_5" | "qwen3_5_text"
+            "qwen3_vl" | "qwen3vl" | "qwen38" | "qwen3_8" | "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe"
         )
     {
         return Err(format!("Model `{model_name}` does not support image input"));
@@ -1322,6 +1370,9 @@ fn run_generate(
         model_name: Some(model_name.clone()),
         model_variant: model_variant.map(str::to_owned),
         assets: asset_map,
+        max_kv_cache_capacity,
+        autotune,
+        tuning_path: tuning_dir,
         text_weight_dtype,
         generation_config: GenerationConfigSource::from_cli_value(generation_config),
         generation_overrides,

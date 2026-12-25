@@ -39,10 +39,10 @@ __global__ void flow_update_f32_kernel(
   }
 }
 
-template <bool StagedFp32 = false>
+template <bool StagedFp32, class T>
 __global__ void vision_position_kernel(
-    const __nv_bfloat16* __restrict__ table,
-    __nv_bfloat16* __restrict__ embeddings,
+    const T* __restrict__ table,
+    T* __restrict__ embeddings,
     int32_t* __restrict__ position_ids, int source_side, int height, int width,
     int hidden, int merge_size) {
   const int token = static_cast<int>(blockIdx.x);
@@ -96,19 +96,19 @@ __global__ void vision_position_kernel(
         (static_cast<long long>(row1) * source_side + column1) * hidden +
         channel;
     float value =
-        row_weight0 * column_weight0 * __bfloat162float(table[offset00]) +
-        row_weight0 * column_weight * __bfloat162float(table[offset01]) +
-        row_weight * column_weight0 * __bfloat162float(table[offset10]) +
-        row_weight * column_weight * __bfloat162float(table[offset11]);
+        row_weight0 * column_weight0 * static_cast<float>(table[offset00]) +
+        row_weight0 * column_weight * static_cast<float>(table[offset01]) +
+        row_weight * column_weight0 * static_cast<float>(table[offset10]) +
+        row_weight * column_weight * static_cast<float>(table[offset11]);
     if constexpr (StagedFp32) {
-      const float p00=__fmul_rn(__fmul_rn(row_weight0,column_weight0),__bfloat162float(table[offset00]));
-      const float p01=__fmul_rn(__fmul_rn(row_weight0,column_weight),__bfloat162float(table[offset01]));
-      const float p10=__fmul_rn(__fmul_rn(row_weight,column_weight0),__bfloat162float(table[offset10]));
-      const float p11=__fmul_rn(__fmul_rn(row_weight,column_weight),__bfloat162float(table[offset11]));
+      const float p00=__fmul_rn(__fmul_rn(row_weight0,column_weight0),static_cast<float>(table[offset00]));
+      const float p01=__fmul_rn(__fmul_rn(row_weight0,column_weight),static_cast<float>(table[offset01]));
+      const float p10=__fmul_rn(__fmul_rn(row_weight,column_weight0),static_cast<float>(table[offset10]));
+      const float p11=__fmul_rn(__fmul_rn(row_weight,column_weight),static_cast<float>(table[offset11]));
       value=__fadd_rn(__fadd_rn(__fadd_rn(p00,p01),p10),p11);
     }
     embeddings[static_cast<long long>(token) * hidden + channel] =
-        __float2bfloat16(value);
+        T(value);
   }
 }
 

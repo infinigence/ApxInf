@@ -5,6 +5,7 @@
 #include "../../../kernels/cutlass/ops/gemm/gemm_bf16_sm100.h"
 #include "../../../kernels/cutlass/ops/gemm/gemm_e4m3_sm100.h"
 #include "../../../kernels/cutlass/ops/gemm/gemm_nvfp4_sm100.h"
+#include "../../../kernels/cutlass/ops/gemm/gemm_nvfp4_f16_sm100.h"
 #endif
 #ifdef APXINF_GEMM_CUTLASS_SM89
 #include "../../../kernels/cutlass/ops/gemm/gemm_bf16_sm89.h"
@@ -21,6 +22,7 @@ namespace {
 struct CutlassNvfp4State {
 #ifdef APXINF_GEMM_CUTLASS
   apxinf::cuda_new::cutlass_ops::Nvfp4GemmExecution* nvfp4_execution = nullptr;
+  apxinf::cuda_new::cutlass_ops_f16::Nvfp4GemmExecution* nvfp4_f16_execution = nullptr;
 #endif
   // Provider-cached prepacked copy for canonical (layout 0) callers.
   bool owns_packed_weight = true;
@@ -40,6 +42,8 @@ struct CutlassNvfp4State {
       apxinf::cuda_new::cutlass_ops::nvfp4_gemm_destroy(nvfp4_execution);
     }
     nvfp4_execution = nullptr;
+    if(nvfp4_f16_execution) apxinf::cuda_new::cutlass_ops_f16::nvfp4_gemm_destroy(nvfp4_f16_execution);
+    nvfp4_f16_execution=nullptr;
 #endif
     if (owns_packed_weight && packed_weight != nullptr) cudaFree(packed_weight);
     if (padded_output != nullptr) cudaFree(padded_output);
@@ -567,7 +571,7 @@ size_t cutlass_nvfp4_resource_requirements(const Spec& spec) {
   size_t worst = 0;
   const int tactics = apxinf::cuda_new::cutlass_ops::nvfp4_gemm_tactic_count();
   for (int tactic = 0; tactic < tactics; ++tactic) {
-    worst = std::max(worst, apxinf::cuda_new::cutlass_ops::nvfp4_gemm_workspace_bytes(
+    worst = std::max(worst, (spec.output_dtype==APXINF_DTYPE_F16 ? apxinf::cuda_new::cutlass_ops_f16::nvfp4_gemm_workspace_bytes : apxinf::cuda_new::cutlass_ops::nvfp4_gemm_workspace_bytes)(
                                 static_cast<int>(spec.m), static_cast<int>(spec.n),
                                 static_cast<int>(spec.k),
                                 static_cast<int>(spec.sf_vec_size), tactic));
@@ -585,6 +589,21 @@ void prepare_cutlass_nvfp4(Execution& state) {
   const auto& spec = state.spec;
   const auto stream = static_cast<cudaStream_t>(bindings.stream);
   auto owned = std::make_unique<CutlassNvfp4State>();
+  size_t bytes=0;
+  if(spec.output_dtype==APXINF_DTYPE_F16) {
+  owned->nvfp4_f16_execution = apxinf::cuda_new::cutlass_ops_f16::nvfp4_gemm_prepare(
+      bindings.a, bindings.a_block_scales, bindings.b, bindings.b_block_scales,
+      bindings.output, static_cast<int>(spec.m), static_cast<int>(spec.n),
+      static_cast<int>(spec.k), static_cast<int>(spec.sf_vec_size),
+      bindings.alpha / bindings.output_scale, state.configuration, stream);
+  if (owned->nvfp4_f16_execution == nullptr) {
+    throw Failure(APXINF_STATUS_PROVIDER_ERROR,
+                  "CUTLASS NVFP4 persistent prepare failed");
+  }
+  bytes =
+      apxinf::cuda_new::cutlass_ops_f16::nvfp4_gemm_execution_workspace_bytes(
+          owned->nvfp4_f16_execution);
+  } else {
   owned->nvfp4_execution = apxinf::cuda_new::cutlass_ops::nvfp4_gemm_prepare(
       bindings.a, bindings.a_block_scales, bindings.b, bindings.b_block_scales,
       bindings.output, static_cast<int>(spec.m), static_cast<int>(spec.n),
@@ -594,9 +613,10 @@ void prepare_cutlass_nvfp4(Execution& state) {
     throw Failure(APXINF_STATUS_PROVIDER_ERROR,
                   "CUTLASS NVFP4 persistent prepare failed");
   }
-  const size_t bytes =
+  bytes =
       apxinf::cuda_new::cutlass_ops::nvfp4_gemm_execution_workspace_bytes(
           owned->nvfp4_execution);
+  }
   if (bytes > state.resource_limit) {
     owned->release_resources();
     throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
@@ -616,6 +636,11 @@ cudaError_t launch_cutlass_nvfp4(Execution& state) {
   const auto& spec = state.spec;
   auto& resources = provider(state);
   const auto stream = static_cast<cudaStream_t>(bindings.stream);
+  if(spec.output_dtype==APXINF_DTYPE_F16) {
+    if(!resources.nvfp4_f16_execution) return cudaErrorInvalidResourceHandle;
+    check_cutlass_status(apxinf::cuda_new::cutlass_ops_f16::nvfp4_gemm_launch(resources.nvfp4_f16_execution));
+    return cudaSuccess;
+  }
   if (resources.nvfp4_execution == nullptr) return cudaErrorInvalidResourceHandle;
   check_cutlass_status(apxinf::cuda_new::cutlass_ops::nvfp4_gemm_launch(
       resources.nvfp4_execution));

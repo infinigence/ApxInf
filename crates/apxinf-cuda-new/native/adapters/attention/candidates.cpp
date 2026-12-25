@@ -30,11 +30,17 @@ bool supports_custom(const Spec& spec) {
 }
 
 bool supports_dense_custom(const Spec& spec) {
+#if defined(APXINF_ATTENTION_FA2)
+  if (fa2_packed_gqa_requested(spec)) return false;
+#endif
   return spec.semantic == APXINF_ATTENTION_SEMANTIC_DENSE &&
          supports_custom(spec);
 }
 
 bool supports_kv_cache_custom(const Spec& spec) {
+#if defined(APXINF_ATTENTION_FA2)
+  if (fa2_packed_gqa_requested(spec)) return false;
+#endif
   return spec.semantic == APXINF_ATTENTION_SEMANTIC_KV_CACHE &&
          supports_custom(spec);
 }
@@ -76,9 +82,16 @@ bool supports_cublas_f16(const Spec& spec) {
 
 AlignmentRequirements natural_alignment(const Spec&) { return {}; }
 
+void staged_bf16_configurations(const Spec& spec, std::vector<int>& out) {
+  if (supports_staged_tiled(spec)) out.push_back(0);
+  // The original zero-workspace path also serves resource-limited callers.
+  out.push_back(1);
+}
+
 void one_configuration(const Spec&, std::vector<int>& configurations) {
   configurations.push_back(0);
 }
+
 
 #if defined(APXINF_ATTENTION_FA2)
 bool fa2_head_dim_supported(const Spec& spec) {
@@ -167,6 +180,7 @@ int stable_split_count(const Spec& spec) {
 }
 
 bool supports_fa2(const Spec& spec) {
+  if (fa2_packed_gqa_requested(spec)) return false;
   const bool layout_supported =
       spec.semantic == APXINF_ATTENTION_SEMANTIC_DENSE ||
       (spec.semantic == APXINF_ATTENTION_SEMANTIC_KV_CACHE &&
@@ -176,7 +190,6 @@ bool supports_fa2(const Spec& spec) {
   const bool bf16_supported =
       spec.dtype == APXINF_DTYPE_BF16 && fa2_head_dim_supported(spec);
   const bool f16_supported = spec.dtype == APXINF_DTYPE_F16 &&
-                             spec.mask == APXINF_ATTENTION_MASK_NONE &&
                              fa2_head_dim_supported(spec);
   const bool supported = layout_supported &&
                          spec.qkv_layout ==
@@ -212,6 +225,7 @@ bool supports_fa2_packed_qkv(const Spec& spec) {
 }
 
 bool supports_fa2_splitkv(const Spec& spec) {
+  if (fa2_packed_gqa_requested(spec)) return false;
   if (std::getenv("APXINF_DISABLE_FA2_SPLITKV") != nullptr) return false;
   return splitkv_shape_supported(spec) &&
          (spec.numerics == APXINF_ATTENTION_NUMERICS_FLEXIBLE ||
@@ -220,6 +234,10 @@ bool supports_fa2_splitkv(const Spec& spec) {
 
 void splitkv_configurations(const Spec& spec,
                             std::vector<int>& configurations) {
+  if (spec.numerics == APXINF_ATTENTION_NUMERICS_SCALAR_ROWS) {
+    configurations.push_back(5);
+    return;
+  }
   if (spec.numerics == APXINF_ATTENTION_NUMERICS_STABLE) {
     const int splits = stable_split_count(spec);
     if (splits > 1) configurations.push_back(splits);
@@ -261,6 +279,9 @@ bool supports_cutlass(const Spec& spec) {
   const bool cosmos3_edge_joint =
       spec.batch == 1 && spec.query_tokens == 1971 && spec.key_tokens == 2097 &&
       spec.head_dim == 128 && spec.query_heads == 16 && spec.kv_heads == 8;
+#if defined(APXINF_ATTENTION_FA2)
+  if (fa2_packed_gqa_requested(spec)) return false;
+#endif
   return spec.semantic == APXINF_ATTENTION_SEMANTIC_DENSE &&
          spec.qkv_layout == APXINF_ATTENTION_QKV_LAYOUT_SEPARATE &&
          spec.mask == APXINF_ATTENTION_MASK_NONE &&
@@ -372,6 +393,11 @@ const ImplementationRegistry& registry(uint32_t semantic) {
        fa2_resource_requirements, one_configuration, prepare_fa2, launch_fa2,
        destroy_fa2},
 #endif
+      {kProviderFa2, 4, 1, "flash-attention-2-packed-gqa-q1to4-v1",
+       apxinf::gemm::kDeviceFeatureFa2, true, true, false,
+       fa2_packed_gqa_requested, fa2_alignment,
+       fa2_packed_gqa_resource_requirements, splitkv_configurations,
+       prepare_fa2_packed_gqa, launch_fa2_packed_gqa, destroy_fa2_packed_gqa},
       {kProviderFa2, 3, 1, "flash-attention-2-split-kv",
        apxinf::gemm::kDeviceFeatureFa2, true, true, false,
        supports_fa2_splitkv, fa2_alignment,
@@ -405,13 +431,18 @@ const ImplementationRegistry& registry(uint32_t semantic) {
        destroy_d256_kv_split_sm110},
 #endif
 #if defined(APXINF_ATTENTION_FA2)
+      {kProviderFa2, 4, 1, "flash-attention-2-packed-gqa-q1to4-v1",
+       apxinf::gemm::kDeviceFeatureFa2, true, true, false,
+       fa2_packed_gqa_requested, fa2_alignment,
+       fa2_packed_gqa_resource_requirements, splitkv_configurations,
+       prepare_fa2_packed_gqa, launch_fa2_packed_gqa, destroy_fa2_packed_gqa},
       {kProviderFa2, 3, 1, "flash-attention-2-split-kv",
        apxinf::gemm::kDeviceFeatureFa2, true, true, false,
        supports_fa2_splitkv, fa2_alignment,
        fa2_splitkv_resource_requirements, splitkv_configurations,
        prepare_fa2_splitkv, launch_fa2_splitkv, destroy_fa2_splitkv},
       {kProviderFa2, 1, 1, "flash-attention-2-kv-cache",
-       apxinf::gemm::kDeviceFeatureFa2, true, true, false, supports_fa2,
+       apxinf::gemm::kDeviceFeatureFa2, true, true, true, supports_fa2,
        fa2_alignment, fa2_resource_requirements, one_configuration,
        prepare_fa2, launch_fa2, destroy_fa2},
 #endif
@@ -421,9 +452,9 @@ const ImplementationRegistry& registry(uint32_t semantic) {
        launch_custom, destroy_custom},
   };
   static const ImplementationRegistry segmented_entries = {
-      {kProviderCustom, 4, 1, "staged-bf16-segmented-attention", 0, true, true,
+      {kProviderCustom, 4, 2, "staged-bf16-segmented-attention", 0, true, true,
        false, supports_segmented_staged_bf16, natural_alignment,
-       custom_resource_requirements, one_configuration, prepare_custom,
+       custom_resource_requirements, staged_bf16_configurations, prepare_custom,
        launch_custom, destroy_custom},
 #if defined(APXINF_SEGMENTED_ATTENTION_SM110)
       {kProviderSpecializedSm110, 3, 1, "specialized-segmented-vision-sm110",

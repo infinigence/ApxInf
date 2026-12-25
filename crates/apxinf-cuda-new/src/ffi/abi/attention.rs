@@ -5,6 +5,7 @@ use super::types::{CudaStream, Runtime};
 use crate::ffi::raw::cuda_runtime::{cudaError_t, cudaStream_t};
 
 pub(crate) const SPEC_VERSION: u32 = 6;
+pub(crate) const NUMERICS_SCALAR_ROWS: u32 = 3;
 pub(crate) const SEMANTIC_DENSE: u32 = 0;
 pub(crate) const SEMANTIC_KV_CACHE: u32 = 1;
 pub(crate) const SEMANTIC_SEGMENTED: u32 = 2;
@@ -124,6 +125,13 @@ device_work_abi! {
         scale: f32,
         stream: CudaStream,
     ) -> i32;
+    pub(crate) fn apxinf_attention_scalar_rows_compatible(
+        runtime: Runtime,
+        spec: *const Spec,
+        policy: *const Policy,
+        bindings: *const Bindings,
+        compatible: *mut u32,
+    ) -> i32;
     pub(crate) fn apxinf_prefill_head_major_attention(
         runtime: Runtime,
         query: *const c_void,
@@ -163,6 +171,10 @@ device_work_abi! {
         execution: *mut Execution,
     ) -> i32;
     pub(crate) fn apxinf_attention_enqueue(execution: Execution) -> i32;
+    #[cfg(test)]
+    pub(crate) fn apxinf_attention_test_custom_workspace(execution: Execution) -> *const c_void;
+    #[cfg(test)]
+    pub(crate) fn apxinf_attention_test_is_live_device_pointer(pointer: *const c_void) -> i32;
     #[cfg(test)]
     pub(crate) fn apxinf_attention_test_validate_candidates(
         runtime: Runtime,

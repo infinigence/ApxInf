@@ -47,7 +47,14 @@ impl Default for GemmPolicy {
             online_tune: true,
             allow_fallback: true,
             graph_safe: true,
-            deterministic: false,
+            // cublasLt-native-fp8+custom-epilogue and cublasLt-native-nvfp4 are
+            // both registered deterministic=false (adapters/gemm/candidates.cpp),
+            // so with this at false the FP8 attention projections are free to
+            // return different bits on identical inputs. Setting
+            // APXINF_GEMM_DETERMINISTIC restricts the candidate set to the
+            // implementations that promise bit-reproducibility (cutlass-fp8,
+            // cutlass-nvfp4-blockscaled).
+            deterministic: std::env::var_os("APXINF_GEMM_DETERMINISTIC").is_some(),
             cache_dir: None,
         }
     }
@@ -95,6 +102,9 @@ pub enum GemmWeightLayout {
     Kn,
     /// Physical checkpoint layout `[N, K]`, used by W8A8 and packed NVFP4.
     OutputMajor,
+    /// Backend-prepared NVFP4 code/scale blocks. Construct with
+    /// `GemmArgs::prepared_weight_only`; tensor extents stay logical [N,K/2].
+    Nvfp4N128K64,
     /// Physical `[K, 2N]` projection with each gate tile immediately followed
     /// by the matching up tile. The tile width is an operand-layout property;
     /// candidates decide whether they support the requested width.
@@ -170,6 +180,25 @@ impl<'a> GemmArgs<'a> {
             block_size: 16,
         };
         args.weight_layout = GemmWeightLayout::OutputMajor;
+        args
+    }
+
+    /// BF16 GEMM using a shared, load-time prepared NVFP4 representation.
+    /// Preparation never quantizes A; device global_scale stays live.
+    pub fn prepared_weight_only(
+        a: &'a Tensor,
+        weight: &'a super::PreparedBlockScaledWeight,
+        global_scale: &'a Tensor,
+        out: &'a mut Tensor,
+    ) -> Self {
+        let mut args = Self::weight_only_block_quantized(
+            a,
+            &weight.qweight,
+            &weight.block_scales,
+            global_scale,
+            out,
+        );
+        args.weight_layout = GemmWeightLayout::Nvfp4N128K64;
         args
     }
 
@@ -501,9 +530,16 @@ fn normalize_fused<'a>(
     );
     let (output_major, gate_up_pair_width) = match args.weight_layout {
         GemmWeightLayout::Kn => (false, None),
-        GemmWeightLayout::OutputMajor => (true, None),
+        GemmWeightLayout::OutputMajor | GemmWeightLayout::Nvfp4N128K64 => (true, None),
         GemmWeightLayout::GateUpPairs { pair_width } => (false, Some(pair_width)),
     };
+    if args.weight_layout == GemmWeightLayout::Nvfp4N128K64
+        && (!weight_only || b_shape[0] % 128 != 0 || a_shape[1] % 64 != 0)
+    {
+        return Err(invalid(
+            "prepared NVFP4 layout requires weight-only GEMM, N%128=0 and K%64=0",
+        ));
+    }
     // Public storage is deliberately canonical and candidate-independent.
     // Candidates may transpose or pack internally while preparing an execution.
     //
@@ -648,9 +684,9 @@ fn normalize_fused<'a>(
             (3, Some(row_scales), Some(channel_scales))
         }
         GemmQuantization::BlockScaledWeight { block_size, .. } => {
-            if args.a.dtype() != DType::BF16
+            if !matches!(args.a.dtype(), DType::BF16 | DType::F16)
                 || args.b.dtype() != DType::E2M1Pair
-                || args.out.dtype() != DType::BF16
+                || args.out.dtype() != args.a.dtype()
                 || args.policy.accumulation_dtype != DType::F32
                 || semantic != Semantic::Gemm
                 || !output_major
@@ -889,6 +925,7 @@ fn normalize_fused<'a>(
                 match args.weight_layout {
                     GemmWeightLayout::Kn => 0,
                     GemmWeightLayout::OutputMajor => 1,
+                    GemmWeightLayout::Nvfp4N128K64 => 6,
                     GemmWeightLayout::GateUpPairs { .. } => 2,
                 }
             },
