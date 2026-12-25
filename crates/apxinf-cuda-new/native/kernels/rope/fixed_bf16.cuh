@@ -142,6 +142,73 @@ __global__ void qk_rms_norm_mrope_bf16_kernel(
       __float2bfloat16(first * sin_value + second * cos_value);
 }
 
+__global__ __launch_bounds__(128) void qk_rms_norm_mrope_bf16_warp_kernel(
+    const __nv_bfloat16* query_input, const __nv_bfloat16* query_weight,
+    __nv_bfloat16* query_output, const __nv_bfloat16* key_input,
+    const __nv_bfloat16* key_weight, __nv_bfloat16* key_output,
+    uint32_t query_heads, uint32_t key_heads, uint32_t seq_len, float eps,
+    float theta, const uint32_t* pos_ids, uint32_t sec_h, uint32_t sec_w) {
+  constexpr uint32_t kHeadDim = 128;
+  const uint32_t lane = threadIdx.x % 32;
+  const uint32_t combined_head = blockIdx.y * 4 + threadIdx.x / 32;
+  const uint32_t seq = blockIdx.x;
+  if (seq >= seq_len || combined_head >= query_heads + key_heads) return;
+  const bool is_query = combined_head < query_heads;
+  const uint32_t heads = is_query ? query_heads : key_heads;
+  const uint32_t head = is_query ? combined_head : combined_head - query_heads;
+  const __nv_bfloat16* input = is_query ? query_input : key_input;
+  const __nv_bfloat16* weight = is_query ? query_weight : key_weight;
+  __nv_bfloat16* output = is_query ? query_output : key_output;
+  const int64_t base =
+      (static_cast<int64_t>(seq) * heads + head) * kHeadDim;
+
+  float value[4];
+  float warp_sum[4];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    value[k] = __bfloat162float(input[base + lane + 32 * k]);
+    float square_sum = 0.0f;
+    square_sum += value[k] * value[k];
+    warp_sum[k] = square_sum;
+  }
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+#pragma unroll
+    for (int k = 0; k < 4; ++k)
+      warp_sum[k] += __shfl_xor_sync(0xffffffff, warp_sum[k], offset);
+  }
+  const float block_square_sum =
+      (warp_sum[0] + warp_sum[2]) + (warp_sum[1] + warp_sum[3]);
+  const float inverse_rms =
+      rsqrtf(block_square_sum / static_cast<float>(kHeadDim) + eps);
+  float rounded[4];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    rounded[k] = __bfloat162float(__float2bfloat16(
+        value[k] * inverse_rms *
+        __bfloat162float(weight[lane + 32 * k])));
+  }
+
+#pragma unroll
+  for (int half_index = 0; half_index < 2; ++half_index) {
+    const uint32_t pair = lane + 32 * half_index;
+    const uint32_t axis = mrope_axis_for_pair(pair, sec_h, sec_w);
+    const uint32_t pos = pos_ids[seq * 3 + axis];
+    const float freq =
+        1.0f / powf(theta, 2.0f * static_cast<float>(pair) /
+                              static_cast<float>(kHeadDim));
+    const float angle = static_cast<float>(pos) * freq;
+    const float cos_value = cosf(angle);
+    const float sin_value = sinf(angle);
+    const float first = rounded[half_index];
+    const float second = rounded[2 + half_index];
+    output[base + pair] =
+        __float2bfloat16(first * cos_value - second * sin_value);
+    output[base + kHeadDim / 2 + pair] =
+        __float2bfloat16(first * sin_value + second * cos_value);
+  }
+}
+
 __global__ void qkv_split_bias_vision_rope_precomputed_bf16_vec2_kernel(
     const __nv_bfloat16* qkv, const __nv_bfloat16* bias,
     __nv_bfloat16* q_out, __nv_bfloat16* k_out, __nv_bfloat16* v_out,

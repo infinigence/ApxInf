@@ -51,6 +51,7 @@ pub use attention::{
     AttentionNumerics, AttentionPolicy, KvCacheAttentionArgs, KvCacheDecodeMeta,
     PreparedBf16Attention, SegmentedAttentionArgs,
 };
+pub use cache::{l2_prefetch_prefix, l2_warm, l2_warm_join};
 pub use cache::core::{append as cache_append, concat_rows, copy_tensor, reserve_prefix};
 pub use code2wav::{
     add_bias_residual, channel_scale, clamp, rms_norm_hf, snake_beta as codec_snake_beta,

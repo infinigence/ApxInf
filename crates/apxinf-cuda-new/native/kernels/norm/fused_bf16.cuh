@@ -23,6 +23,52 @@ __device__ __forceinline__ float gelu_tanh(float value) {
          (1.0f + tanhf(kAlpha * (value + 0.044715f * value * value * value)));
 }
 
+__global__ void rms_norm_bf16_warp_2048_kernel(
+    const __nv_bfloat16* input, const __nv_bfloat16* weight,
+    __nv_bfloat16* output, int rows, int cols, float eps) {
+  const int row = blockIdx.x * 4 + threadIdx.x / 32;
+  const int lane = threadIdx.x % 32;
+  if (row >= rows) return;
+  uint2 values[16], weights[16];
+#pragma unroll
+  for (int group = 0; group < 16; ++group) {
+    const int column = lane * 4 + group * 128;
+    values[group] = *reinterpret_cast<const uint2*>(input + static_cast<int64_t>(row) * 2048 + column);
+    weights[group] = *reinterpret_cast<const uint2*>(weight + column);
+  }
+  float sums[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+  for (int group = 0; group < 16; ++group) {
+    const auto* packed = reinterpret_cast<const __nv_bfloat16*>(&values[group]);
+#pragma unroll
+    for (int element = 0; element < 4; ++element) {
+      const float value = __bfloat162float(packed[element]);
+      sums[element] = __fadd_rn(sums[element], __fmul_rn(value, value));
+    }
+  }
+  float sum = ((sums[0] + sums[1]) + sums[2]) + sums[3];
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    sum += __shfl_down_sync(0xffffffff, sum, offset);
+  }
+  sum = __shfl_sync(0xffffffff, sum, 0);
+  const float inverse_rms = rsqrtf(__fadd_rn(__fmul_rn(sum, 1.f / 2048.f), eps));
+#pragma unroll
+  for (int group = 0; group < 16; ++group) {
+    const auto* packed = reinterpret_cast<const __nv_bfloat16*>(&values[group]);
+    const auto* scale = reinterpret_cast<const __nv_bfloat16*>(&weights[group]);
+    uint2 result;
+    auto* normalized = reinterpret_cast<__nv_bfloat16*>(&result);
+#pragma unroll
+    for (int element = 0; element < 4; ++element) {
+      normalized[element] = __float2bfloat16(
+          __bfloat162float(packed[element]) * inverse_rms * __bfloat162float(scale[element]));
+    }
+    const int column = lane * 4 + group * 128;
+    *reinterpret_cast<uint2*>(output + static_cast<int64_t>(row) * 2048 + column) = result;
+  }
+}
+
 struct alignas(8) Bf16x4 {
   __nv_bfloat162 low;
   __nv_bfloat162 high;
@@ -167,15 +213,28 @@ bias_then_residual_adaptive_layer_norm_bf16_cached_1536_kernel(
   const int row = blockIdx.x;
   if (row >= rows) return;
   const int64_t base = static_cast<int64_t>(row) * 1536;
+  // Every operand is loaded up front: the modulation loads then overlap the
+  // row loads instead of following both reductions.
+  __nv_bfloat16 projection_values[6], bias_values[6], residual_values[6];
+  __nv_bfloat16 scale_values[6], shift_values[6];
+#pragma unroll
+  for (int i = 0; i < 6; ++i) {
+    const int col = threadIdx.x + i * static_cast<int>(blockDim.x);
+    projection_values[i] = projection[base + col];
+    bias_values[i] = projection_bias[col];
+    residual_values[i] = residual[base + col];
+    scale_values[i] = modulation[col];
+    shift_values[i] = modulation[1536 + col];
+  }
   float cache[6];
 #pragma unroll
   for (int i = 0; i < 6; ++i) {
     const int col = threadIdx.x + i * static_cast<int>(blockDim.x);
     const __nv_bfloat16 biased = __float2bfloat16(
-        __bfloat162float(projection[base + col]) +
-        __bfloat162float(projection_bias[col]));
+        __bfloat162float(projection_values[i]) +
+        __bfloat162float(bias_values[i]));
     const __nv_bfloat16 rounded = __float2bfloat16(
-        __bfloat162float(biased) + __bfloat162float(residual[base + col]));
+        __bfloat162float(biased) + __bfloat162float(residual_values[i]));
     hidden[base + col] = rounded;
     cache[i] = __bfloat162float(rounded);
   }
@@ -196,8 +255,8 @@ bias_then_residual_adaptive_layer_norm_bf16_cached_1536_kernel(
   for (int i = 0; i < 6; ++i) {
     const int col = threadIdx.x + i * static_cast<int>(blockDim.x);
     const float value = (cache[i] - mean) * inverse_std;
-    const float scale = __bfloat162float(modulation[col]);
-    const float shift = __bfloat162float(modulation[1536 + col]);
+    const float scale = __bfloat162float(scale_values[i]);
+    const float shift = __bfloat162float(shift_values[i]);
     normalized[base + col] =
         __float2bfloat16(value * (1.0f + scale) + shift);
   }
@@ -216,15 +275,28 @@ __global__ void bias_then_residual_layer_norm_bf16_cached_1536_kernel(
   const int row = blockIdx.x;
   if (row >= rows) return;
   const int64_t base = static_cast<int64_t>(row) * 1536;
+  // Every operand is loaded up front: the LayerNorm affine loads then
+  // overlap the row loads instead of following both reductions.
+  __nv_bfloat16 projection_values[6], bias_values[6], residual_values[6];
+  __nv_bfloat16 weight_values[6], norm_bias_values[6];
+#pragma unroll
+  for (int i = 0; i < 6; ++i) {
+    const int col = threadIdx.x + i * static_cast<int>(blockDim.x);
+    projection_values[i] = projection[base + col];
+    bias_values[i] = projection_bias[col];
+    residual_values[i] = residual[base + col];
+    weight_values[i] = norm_weight[col];
+    norm_bias_values[i] = norm_bias[col];
+  }
   float cache[6];
 #pragma unroll
   for (int i = 0; i < 6; ++i) {
     const int col = threadIdx.x + i * static_cast<int>(blockDim.x);
     const __nv_bfloat16 biased = __float2bfloat16(
-        __bfloat162float(projection[base + col]) +
-        __bfloat162float(projection_bias[col]));
+        __bfloat162float(projection_values[i]) +
+        __bfloat162float(bias_values[i]));
     const __nv_bfloat16 rounded = __float2bfloat16(
-        __bfloat162float(biased) + __bfloat162float(residual[base + col]));
+        __bfloat162float(biased) + __bfloat162float(residual_values[i]));
     hidden[base + col] = rounded;
     cache[i] = __bfloat162float(rounded);
   }
@@ -246,8 +318,8 @@ __global__ void bias_then_residual_layer_norm_bf16_cached_1536_kernel(
     const int col = threadIdx.x + i * static_cast<int>(blockDim.x);
     normalized[base + col] = __float2bfloat16(
         (cache[i] - mean) * inverse_std *
-            __bfloat162float(norm_weight[col]) +
-        __bfloat162float(norm_bias[col]));
+            __bfloat162float(weight_values[i]) +
+        __bfloat162float(norm_bias_values[i]));
   }
 }
 
@@ -259,6 +331,15 @@ __global__ void bias_residual_layer_norm_bf16_cached_1024_kernel(
   __shared__ float scratch[8];
   const int row = blockIdx.x;
   const int64_t base = static_cast<int64_t>(row) * 1024;
+  // The LayerNorm affine operands are loaded with the row so they do not
+  // follow both reductions.
+  __nv_bfloat16 weight_values[4], norm_bias_values[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int col = threadIdx.x + i * static_cast<int>(blockDim.x);
+    weight_values[i] = norm_weight[col];
+    norm_bias_values[i] = norm_bias[col];
+  }
   float cache[4];
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
@@ -288,8 +369,8 @@ __global__ void bias_residual_layer_norm_bf16_cached_1024_kernel(
   for (int i = 0; i < 4; ++i) {
     const int col = threadIdx.x + i * static_cast<int>(blockDim.x);
     const float value = (cache[i] - mean) * inverse_std *
-                            __bfloat162float(norm_weight[col]) +
-                        __bfloat162float(norm_bias[col]);
+                            __bfloat162float(weight_values[i]) +
+                        __bfloat162float(norm_bias_values[i]);
     normalized[base + col] = __float2bfloat16(value);
   }
 }
