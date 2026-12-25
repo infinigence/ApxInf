@@ -31,6 +31,7 @@ impl CudaDeviceAddress {
 
 struct CudaAllocation {
     ptr: *mut c_void,
+    device: usize,
 }
 
 // SAFETY: this allocation is released through the CUDA runtime and its raw
@@ -42,7 +43,13 @@ impl Drop for CudaAllocation {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
             unsafe {
+                let mut previous = 0i32;
+                let queried = ffi::cudaGetDevice(&mut previous) == ffi::CUDA_SUCCESS;
+                let switched = queried && ffi::cudaSetDevice(self.device as i32) == ffi::CUDA_SUCCESS;
                 let _ = ffi::cudaFree(self.ptr);
+                if switched && previous != self.device as i32 {
+                    let _ = ffi::cudaSetDevice(previous);
+                }
             }
         }
     }
@@ -77,19 +84,23 @@ impl CudaBuffer {
         if crate::workspace::is_measurement() {
             return Err("device allocation during activation measurement".into());
         }
+        let mut previous = 0i32;
         unsafe {
-            ffi::check_cuda(ffi::cudaSetDevice(device as i32))?;
+            ffi::check_cuda(ffi::cudaGetDevice(&mut previous))?;
+            let switched = previous != device as i32;
+            if switched { ffi::check_cuda(ffi::cudaSetDevice(device as i32))?; }
+            let mut ptr: *mut c_void = std::ptr::null_mut();
+            let raw_status = ffi::cudaMalloc(&mut ptr, num_bytes);
+            if raw_status != ffi::CUDA_SUCCESS {
+                // cudaMalloc reports the failure in its return code and also leaves
+                // it as the runtime last error. Callers that surface the Err must
+                // not leak that sticky error into the next launch check.
+                let _ = ffi::cudaGetLastError();
+            }
+            if switched { let _ = ffi::cudaSetDevice(previous); }
+            ffi::check_cuda(raw_status)?;
+            Ok(Self::from_allocation(ptr, num_bytes, device))
         }
-        let mut ptr: *mut c_void = std::ptr::null_mut();
-        let status = unsafe { ffi::cudaMalloc(&mut ptr, num_bytes) };
-        if status != ffi::CUDA_SUCCESS {
-            // cudaMalloc reports the failure in its return code and also leaves
-            // it as the runtime last error. Callers that surface the Err must
-            // not leak that sticky error into the next launch check.
-            let _ = unsafe { ffi::cudaGetLastError() };
-            ffi::check_cuda(status)?;
-        }
-        Ok(Self::from_allocation(ptr, num_bytes, device))
     }
 
     /// Like [`alloc`](Self::alloc), but reports device out-of-memory as
@@ -100,24 +111,27 @@ impl CudaBuffer {
         if crate::workspace::is_measurement() {
             return Err("allocation during activation measurement".into());
         }
+        let mut previous = 0i32;
         unsafe {
-            ffi::check_cuda(ffi::cudaSetDevice(device as i32))?;
+            ffi::check_cuda(ffi::cudaGetDevice(&mut previous))?;
+            let switched = previous != device as i32;
+            if switched { ffi::check_cuda(ffi::cudaSetDevice(device as i32))?; }
+            let mut ptr: *mut c_void = std::ptr::null_mut();
+            let status = ffi::cudaMalloc(&mut ptr, num_bytes);
+            if status != ffi::CUDA_SUCCESS {
+                let _ = ffi::cudaGetLastError();
+            }
+            if switched { let _ = ffi::cudaSetDevice(previous); }
+            if status == ffi::CUDA_ERROR_MEMORY_ALLOCATION {
+                return Ok(None);
+            }
+            ffi::check_cuda(status)?;
+            Ok(Some(Self::from_allocation(ptr, num_bytes, device)))
         }
-        let mut ptr: *mut c_void = std::ptr::null_mut();
-        let status = unsafe { ffi::cudaMalloc(&mut ptr, num_bytes) };
-        if status == ffi::CUDA_ERROR_MEMORY_ALLOCATION {
-            let _ = unsafe { ffi::cudaGetLastError() };
-            return Ok(None);
-        }
-        if status != ffi::CUDA_SUCCESS {
-            let _ = unsafe { ffi::cudaGetLastError() };
-        }
-        ffi::check_cuda(status)?;
-        Ok(Some(Self::from_allocation(ptr, num_bytes, device)))
     }
 
     fn from_allocation(ptr: *mut c_void, num_bytes: usize, device: usize) -> Self {
-        let owner: Arc<dyn std::any::Any + Send + Sync> = Arc::new(CudaAllocation { ptr });
+        let owner: Arc<dyn std::any::Any + Send + Sync> = Arc::new(CudaAllocation { ptr, device });
         Self {
             ptr,
             len: num_bytes,
@@ -173,9 +187,7 @@ impl CudaBuffer {
     /// Allocate and zero-fill.
     pub fn alloc_zeros(num_bytes: usize, device: usize) -> Result<Self, String> {
         let buf = Self::alloc(num_bytes, device)?;
-        unsafe {
-            ffi::check_cuda(ffi::cudaMemset(buf.ptr, 0, num_bytes))?;
-        }
+        buf.zero()?;
         Ok(buf)
     }
 
@@ -196,13 +208,39 @@ impl CudaBuffer {
         Ok(buf)
     }
 
+    pub(crate) fn with_device<T>(
+        &self,
+        operation: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut previous = 0i32;
+        unsafe {
+            ffi::check_cuda(ffi::cudaGetDevice(&mut previous))?;
+            let switched = previous != self.device as i32;
+            if switched { ffi::check_cuda(ffi::cudaSetDevice(self.device as i32))?; }
+            struct Restore { previous: i32, device: i32 }
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    if self.previous != self.device {
+                        unsafe { let _ = ffi::cudaSetDevice(self.previous); }
+                    }
+                }
+            }
+            let _restore = Restore { previous, device: self.device as i32 };
+            operation()
+        }
+    }
     /// Copy host data after earlier work on `stream`, and do not return until
     /// the pageable host slice is no longer needed by CUDA.
     pub fn copy_from_host_on(&self, src: &[u8], stream: &crate::CudaStream) -> Result<(), String> {
         if self.skip_host_upload_during_measurement()? {
             return Ok(());
         }
-        assert!(src.len() <= self.len, "source exceeds buffer size");
+        if src.len() > self.len {
+            return Err(format!(
+                "source of {} bytes exceeds buffer size {}",
+                src.len(), self.len
+            ));
+        }
         if stream.device() != self.device {
             return Err(format!(
                 "CUDA buffer is on device {}, but copy stream targets device {}",
@@ -270,20 +308,72 @@ impl CudaBuffer {
         })
     }
 
+    /// Queue a host-to-device copy of `len` bytes from pinned host memory.
+    ///
+    /// The copy is ordered on `ctx.stream()` instead of a synchronous
+    /// default-stream `cudaMemcpy`: earlier kernels reading the same
+    /// bytes still see the old contents, and later kernels see the new ones.
+    /// The device reads the source when the copy executes, so the caller must
+    /// keep `[source_byte_offset, source_byte_offset + len)` stable until then.
+    pub fn copy_from_host_async(
+        &self,
+        ctx: &crate::CudaContext,
+        byte_offset: usize,
+        source: &crate::HostMappedBuffer,
+        source_byte_offset: usize,
+        len: usize,
+    ) -> Result<(), String> {
+        if source.device != self.device || self.device != ctx.device_id() {
+            return Err("mapped copy device mismatch".into());
+        }
+        let end = byte_offset
+            .checked_add(len)
+            .ok_or_else(|| "mapped copy range overflow".to_string())?;
+        if end > self.len {
+            return Err(format!(
+                "mapped copy [{byte_offset}..{end}] exceeds {} bytes",
+                self.len
+            ));
+        }
+        let source_end = source_byte_offset
+            .checked_add(len)
+            .ok_or_else(|| "mapped copy range overflow".to_string())?;
+        if source_end > source.len {
+            return Err(format!(
+                "mapped copy source [{source_byte_offset}..{source_end}] exceeds {} bytes",
+                source.len
+            ));
+        }
+        ctx.stream().with_current_device(|| unsafe {
+            ffi::check_cuda(ffi::cudaMemcpyAsync(
+                (self.ptr as *mut u8).add(byte_offset).cast(),
+                (source.host_ptr as *const u8).add(source_byte_offset).cast(),
+                len,
+                ffi::cudaMemcpyKind::cudaMemcpyHostToDevice,
+                ctx.stream().handle(),
+            ))
+        })
+    }
+
     /// Copy data from this device buffer to host.
     pub fn copy_to_host(&self, dst: &mut [u8]) -> Result<(), String> {
         if crate::workspace::is_measurement() {
             return Err("device readback during activation measurement".into());
         }
-        assert!(dst.len() <= self.len, "destination exceeds buffer size");
-        unsafe {
+        if dst.len() > self.len {
+            return Err(format!(
+                "destination of {} bytes exceeds buffer size {}",
+                dst.len(), self.len
+            ));
+        }
+        self.with_device(|| unsafe {
             ffi::check_cuda(ffi::cudaMemcpy(
                 dst.as_mut_ptr() as *mut c_void,
                 self.ptr,
                 dst.len(),
                 ffi::cudaMemcpyKind::cudaMemcpyDeviceToHost,
             ))
-        }
+        })
     }
 
     /// Copy device data after earlier work on `stream`, and do not return
@@ -296,7 +386,12 @@ impl CudaBuffer {
         if crate::workspace::is_measurement() {
             return Err("device readback during activation measurement".into());
         }
-        assert!(dst.len() <= self.len, "destination exceeds buffer size");
+        if dst.len() > self.len {
+            return Err(format!(
+                "destination of {} bytes exceeds buffer size {}",
+                dst.len(), self.len
+            ));
+        }
         if stream.device() != self.device {
             return Err(format!(
                 "CUDA buffer is on device {}, but copy stream targets device {}",
@@ -321,7 +416,7 @@ impl CudaBuffer {
         if crate::workspace::is_measurement() {
             return Ok(());
         }
-        unsafe { ffi::check_cuda(ffi::cudaMemset(self.ptr, 0, self.len)) }
+        self.with_device(|| unsafe { ffi::check_cuda(ffi::cudaMemset(self.ptr, 0, self.len)) })
     }
 
     /// Device-to-device async copy of `num_bytes` from `source` on `stream`.
@@ -340,16 +435,21 @@ impl CudaBuffer {
                 self.len, source.len
             ));
         }
-        unsafe {
+        if source.device != self.device || stream.device() != self.device {
+            return Err(format!(
+                "device copy device mismatch: self={}, source={}, stream={}",
+                self.device, source.device, stream.device()
+            ));
+        }
+        stream.with_current_device(|| unsafe {
             ffi::check_cuda(ffi::cudaMemcpyAsync(
                 self.ptr,
                 source.ptr,
                 num_bytes,
                 ffi::cudaMemcpyKind::cudaMemcpyDeviceToDevice,
                 stream.handle(),
-            ))?;
-        }
-        Ok(())
+            ))
+        })
     }
 
     /// Fill the first `num_bytes` with `value` on `stream`.
@@ -368,15 +468,20 @@ impl CudaBuffer {
                 self.len
             ));
         }
-        unsafe {
+        if stream.device() != self.device {
+            return Err(format!(
+                "CUDA buffer is on device {}, stream targets device {}",
+                self.device, stream.device()
+            ));
+        }
+        stream.with_current_device(|| unsafe {
             ffi::check_cuda(ffi::cudaMemsetAsync(
                 self.ptr,
                 value,
                 num_bytes,
                 stream.handle(),
-            ))?;
-        }
-        Ok(())
+            ))
+        })
     }
 
     /// Fill `height` runs of `width` bytes, the first at `offset` and each
@@ -414,7 +519,13 @@ impl CudaBuffer {
         if width == 0 {
             return Ok(());
         }
-        unsafe {
+        if stream.device() != self.device {
+            return Err(format!(
+                "CUDA buffer is on device {}, stream targets device {}",
+                self.device, stream.device()
+            ));
+        }
+        stream.with_current_device(|| unsafe {
             ffi::check_cuda(ffi::cudaMemset2DAsync(
                 (self.ptr as *mut u8).add(offset) as *mut c_void,
                 pitch,
@@ -422,9 +533,8 @@ impl CudaBuffer {
                 width,
                 height,
                 stream.handle(),
-            ))?;
-        }
-        Ok(())
+            ))
+        })
     }
 
     /// Enqueue a zero-fill on `stream`.
@@ -647,7 +757,10 @@ impl PinnedRegion {
             return Ok(Self::unregistered(owner, device));
         }
         unsafe {
-            ffi::check_cuda(ffi::cudaSetDevice(device as i32))?;
+            let mut previous = 0i32;
+            ffi::check_cuda(ffi::cudaGetDevice(&mut previous))?;
+            let switched = previous != device as i32;
+            if switched { ffi::check_cuda(ffi::cudaSetDevice(device as i32))?; }
             // read-only: the device never writes through this registration, so read-only file maps are accepted
             let status = ffi::cudaHostRegister(
                 bytes.as_ptr() as *mut c_void,
@@ -659,6 +772,7 @@ impl PinnedRegion {
                 // keeps the error pending and the next native call that checks `cudaGetLastError` would report it.
                 let _ = ffi::cudaGetLastError();
             }
+            if switched { let _ = ffi::cudaSetDevice(previous); }
             ffi::check_cuda(status)?;
         }
         Ok(Self { owner, device, pinned: true })
@@ -689,9 +803,14 @@ impl Drop for PinnedRegion {
         }
         unsafe {
             // copies issued from this region may still be in flight
-            let _ = ffi::cudaSetDevice(self.device as i32);
+            let mut previous = 0i32;
+            let queried = ffi::cudaGetDevice(&mut previous) == ffi::CUDA_SUCCESS;
+            let switched = queried && ffi::cudaSetDevice(self.device as i32) == ffi::CUDA_SUCCESS;
             let _ = ffi::cudaDeviceSynchronize();
             let _ = ffi::cudaHostUnregister(self.bytes().as_ptr() as *mut c_void);
+            if switched && previous != self.device as i32 {
+                let _ = ffi::cudaSetDevice(previous);
+            }
         }
     }
 }
@@ -721,31 +840,34 @@ impl HostMappedBuffer {
             return Err("mapped CUDA allocation must be non-empty".into());
         }
         unsafe {
-            ffi::check_cuda(ffi::cudaSetDevice(device as i32))?;
-        }
-
-        let mut host_ptr = std::ptr::null_mut();
-        unsafe {
-            ffi::check_cuda(ffi::cudaHostAlloc(
-                &mut host_ptr,
-                len,
-                ffi::cudaHostAllocMapped | ffi::cudaHostAllocPortable,
-            ))?;
-
-            let mut device_ptr = std::ptr::null_mut();
-            if let Err(error) =
-                ffi::check_cuda(ffi::cudaHostGetDevicePointer(&mut device_ptr, host_ptr, 0))
-            {
-                let _ = ffi::cudaFreeHost(host_ptr);
-                return Err(error);
-            }
-            std::ptr::write_bytes(host_ptr, 0, len);
-            Ok(Self {
-                host_ptr,
-                device_ptr,
-                len,
-                device,
-            })
+            let mut previous = 0i32;
+            ffi::check_cuda(ffi::cudaGetDevice(&mut previous))?;
+            let switched = previous != device as i32;
+            if switched { ffi::check_cuda(ffi::cudaSetDevice(device as i32))?; }
+            let mut host_ptr = std::ptr::null_mut();
+            let status = (|| -> Result<Self, String> {
+                ffi::check_cuda(ffi::cudaHostAlloc(
+                    &mut host_ptr,
+                    len,
+                    ffi::cudaHostAllocMapped | ffi::cudaHostAllocPortable,
+                ))?;
+                let mut device_ptr = std::ptr::null_mut();
+                if let Err(error) =
+                    ffi::check_cuda(ffi::cudaHostGetDevicePointer(&mut device_ptr, host_ptr, 0))
+                {
+                    let _ = ffi::cudaFreeHost(host_ptr);
+                    return Err(error);
+                }
+                std::ptr::write_bytes(host_ptr, 0, len);
+                Ok(Self {
+                    host_ptr,
+                    device_ptr,
+                    len,
+                    device,
+                })
+            })();
+            if switched { let _ = ffi::cudaSetDevice(previous); }
+            status
         }
     }
 
@@ -807,6 +929,110 @@ impl HostMappedBuffer {
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         Ok(())
+    }
+
+    pub fn write_u32s_at(&self, word_offset: usize, values: &[u32]) -> Result<(), String> {
+        let offset_bytes = word_offset
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or_else(|| "mapped u32 write offset overflow".to_string())?;
+        let bytes = values
+            .len()
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or_else(|| "mapped u32 write size overflow".to_string())?;
+        let end = offset_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| "mapped u32 write size overflow".to_string())?;
+        if end > self.len {
+            return Err(format!("mapped buffer is {} bytes, need {end}", self.len));
+        }
+        unsafe {
+            for (index, value) in values.iter().copied().enumerate() {
+                std::ptr::write_volatile((self.host_ptr as *mut u32).add(word_offset + index), value);
+            }
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub fn write_f32s_at(&self, word_offset: usize, values: &[f32]) -> Result<(), String> {
+        let offset_bytes = word_offset
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| "mapped f32 write offset overflow".to_string())?;
+        let bytes = values
+            .len()
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| "mapped f32 write size overflow".to_string())?;
+        let end = offset_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| "mapped f32 write size overflow".to_string())?;
+        if end > self.len {
+            return Err(format!("mapped buffer is {} bytes, need {end}", self.len));
+        }
+        unsafe {
+            for (index, value) in values.iter().copied().enumerate() {
+                std::ptr::write_volatile((self.host_ptr as *mut f32).add(word_offset + index), value);
+            }
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub fn read_u32(&self, index: usize) -> Result<u32, String> {
+        let end = index
+            .checked_add(1)
+            .and_then(|value| value.checked_mul(std::mem::size_of::<u32>()))
+            .ok_or_else(|| "mapped u32 read overflow".to_string())?;
+        if end > self.len {
+            return Err(format!("mapped u32 index {index} exceeds {} bytes", self.len));
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        unsafe { Ok(std::ptr::read_volatile((self.host_ptr as *const u32).add(index))) }
+    }
+
+    /// Queue a device-to-host copy of `source` into this mapping at `byte_offset`.
+    ///
+    /// Ordered on `ctx.stream()` so the host may observe the result after the
+    /// matching event synchronizes.
+    pub fn copy_from_device_async(
+        &self,
+        ctx: &crate::CudaContext,
+        byte_offset: usize,
+        source: &Tensor,
+    ) -> Result<(), String> {
+        let bytes = source
+            .shape()
+            .dims()
+            .iter()
+            .try_fold(source.dtype().size_in_bytes(), |count, dim| count.checked_mul(*dim))
+            .ok_or_else(|| "mapped copy logical size overflow".to_string())?;
+        let source = CudaBuffer::from_tensor(source)?;
+        if source.device() != self.device
+            || self.device != ctx.device_id()
+            || ctx.stream().device() != self.device
+        {
+            return Err("mapped copy device mismatch".into());
+        }
+        if source.len() < bytes {
+            return Err("mapped copy source storage is smaller than its logical extent".into());
+        }
+        let end = byte_offset
+            .checked_add(bytes)
+            .ok_or_else(|| "mapped copy range overflow".to_string())?;
+        if end > self.len {
+            return Err(format!(
+                "mapped copy [{byte_offset}..{end}] exceeds {} bytes",
+                self.len
+            ));
+        }
+        ctx.stream().with_current_device(|| unsafe {
+            ffi::check_cuda(ffi::cudaMemcpyAsync(
+                (self.host_ptr as *mut u8).add(byte_offset).cast(),
+                source.ptr(),
+                bytes,
+                ffi::cudaMemcpyKind::cudaMemcpyDeviceToHost,
+                ctx.stream().handle(),
+            ))
+        })
     }
 
     pub fn address_at(&self, byte_offset: usize, len: usize) -> Result<CudaDeviceAddress, String> {
@@ -921,5 +1147,17 @@ mod tests {
         let second = PinnedRegion::register(Arc::clone(&owner), 0);
         assert!(first.is_err() || second.is_err(), "no registration failed");
         assert_eq!(unsafe { ffi::cudaPeekAtLastError() }, ffi::CUDA_SUCCESS);
+    }
+
+    #[test]
+    fn copy_from_host_on_rejects_oversized_source() {
+        let _guard = crate::CUDA_TEST_LOCK.lock().unwrap();
+        let ctx = crate::CudaContext::new(0).unwrap();
+        let buffer = CudaBuffer::alloc(4, ctx.device_id()).unwrap();
+        let oversized = vec![1u8; 8];
+        let err = buffer
+            .copy_from_host_on(&oversized, ctx.stream())
+            .expect_err("oversized host slice must return Err");
+        assert!(err.contains("exceeds buffer size"), "{err}");
     }
 }
