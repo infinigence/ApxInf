@@ -1,5 +1,7 @@
 //! Arena sizing, fixed inputs, warmup and graph capture.
 
+#![allow(unsafe_code)]
+
 use super::{image_bytes, noise_shape, patch_shape, Config, DcuPi05Model, DcuPi05Prepared};
 use crate::vla::{ExecutionPolicy, InferenceSpec, VlaRequest};
 use apxinf_core::{DType, Error, Result, Tensor};

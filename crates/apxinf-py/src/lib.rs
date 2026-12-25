@@ -2860,7 +2860,7 @@ mod tests {
             SchemaDecisionScore,
         };
 
-        const REQUEST: &str = include_str!("../../../tests/fixtures/decision/schema.json");
+        const REQUEST: &str = include_str!("../../../verification/fixtures/decision/schema.json");
 
         struct StubCodeRuntime {
             output: Option<apxinf_core::Result<DecisionOutput>>,
@@ -3178,5 +3178,115 @@ mod tests {
         assert!(PackedRgbU8::from_slices(&[&[]]).is_err());
         let part = &[1u8][..];
         assert!(PackedRgbU8::from_slices(&vec![part; 65_536]).is_err());
+    }
+
+    #[test]
+    fn speech_runner_from_pretrained_accepts_str_and_pathlike_and_rejects_non_path() {
+        use pyo3::exceptions::PyTypeError;
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let cls = py.get_type_bound::<SpeechRunner>();
+            let pathlib = py.import_bound("pathlib").unwrap();
+            let missing_str = "/nonexistent/apxinf-speech-checkpoint";
+            let missing_path = pathlib.call_method1("Path", (missing_str,)).unwrap();
+
+            let ns = PyDict::new_bound(py);
+            py.run_bound(
+                "class CustomPath:\n    def __init__(self, value):\n        self._value = value\n    def __fspath__(self):\n        return self._value\ncustom_path = CustomPath('/nonexistent/apxinf-speech-checkpoint')\n",
+                None,
+                Some(&ns),
+            )
+            .unwrap();
+            let custom_path = ns.get_item("custom_path").unwrap().unwrap();
+
+            let kwargs = PyDict::new_bound(py);
+            kwargs.set_item("device", "cpu").unwrap();
+            for arg in [
+                missing_str.into_py(py),
+                missing_path.into_py(py),
+                custom_path.into_py(py),
+            ] {
+                let err = cls
+                    .call_method("from_pretrained", (arg,), Some(&kwargs))
+                    .unwrap_err();
+                assert!(err.is_instance_of::<PyRuntimeError>(py), "{err}");
+            }
+
+            let err = cls
+                .call_method("from_pretrained", (123i64,), Some(&kwargs))
+                .unwrap_err();
+            assert!(err.is_instance_of::<PyTypeError>(py), "{err}");
+        });
+    }
+
+    #[test]
+    fn model_runner_load_assets_accepts_str_and_path_dicts_and_rejects_non_dict_or_bad_values() {
+        use pyo3::exceptions::PyTypeError;
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let cls = py.get_type_bound::<ModelRunner>();
+            let pathlib = py.import_bound("pathlib").unwrap();
+            let types_mod = py.import_bound("types").unwrap();
+            let path_obj = pathlib.call_method1("Path", ("/tmp/norm.json",)).unwrap();
+
+            let str_assets = PyDict::new_bound(py);
+            str_assets.set_item("norm", "/tmp/norm.json").unwrap();
+
+            let path_assets = PyDict::new_bound(py);
+            path_assets.set_item("norm", &path_obj).unwrap();
+
+            let mixed_assets = PyDict::new_bound(py);
+            mixed_assets.set_item("a", "/tmp/a.json").unwrap();
+            mixed_assets.set_item("b", &path_obj).unwrap();
+
+            for assets in [
+                str_assets.into_py(py),
+                path_assets.into_py(py),
+                mixed_assets.into_py(py),
+                py.None(),
+            ] {
+                let kwargs = PyDict::new_bound(py);
+                kwargs.set_item("device", "cpu").unwrap();
+                kwargs.set_item("assets", assets).unwrap();
+                let err = cls
+                    .call_method(
+                        "load",
+                        ("pi05", "/nonexistent/apxinf-model"),
+                        Some(&kwargs),
+                    )
+                    .unwrap_err();
+                assert!(err.is_instance_of::<PyRuntimeError>(py), "{err}");
+            }
+
+            let mapping_src = PyDict::new_bound(py);
+            mapping_src.set_item("norm", "/tmp/norm.json").unwrap();
+            let mapping_proxy = types_mod
+                .call_method1("MappingProxyType", (mapping_src,))
+                .unwrap();
+
+            let bad_value = PyDict::new_bound(py);
+            bad_value.set_item("norm", 123i64).unwrap();
+
+            let bad_key = PyDict::new_bound(py);
+            bad_key.set_item(1i64, "/tmp/norm.json").unwrap();
+
+            for assets in [
+                mapping_proxy.into_py(py),
+                bad_value.into_py(py),
+                bad_key.into_py(py),
+            ] {
+                let kwargs = PyDict::new_bound(py);
+                kwargs.set_item("device", "cpu").unwrap();
+                kwargs.set_item("assets", assets).unwrap();
+                let err = cls
+                    .call_method(
+                        "load",
+                        ("pi05", "/nonexistent/apxinf-model"),
+                        Some(&kwargs),
+                    )
+                    .unwrap_err();
+                assert!(err.is_instance_of::<PyTypeError>(py), "{err}");
+            }
+        });
     }
 }

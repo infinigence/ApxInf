@@ -26,3 +26,6 @@ pub use softmax::softmax;
 pub(crate) use kv_cache_attention::normalize as normalize_kv_cache_attention;
 #[cfg(test)]
 pub(crate) use segmented_attention::normalize as normalize_segmented_attention;
+
+mod materialized_bf16;
+pub use materialized_bf16::PreparedBf16Attention;

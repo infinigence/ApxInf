@@ -81,8 +81,13 @@ impl CudaBuffer {
             ffi::check_cuda(ffi::cudaSetDevice(device as i32))?;
         }
         let mut ptr: *mut c_void = std::ptr::null_mut();
-        unsafe {
-            ffi::check_cuda(ffi::cudaMalloc(&mut ptr, num_bytes))?;
+        let status = unsafe { ffi::cudaMalloc(&mut ptr, num_bytes) };
+        if status != ffi::CUDA_SUCCESS {
+            // cudaMalloc reports the failure in its return code and also leaves
+            // it as the runtime last error. Callers that surface the Err must
+            // not leak that sticky error into the next launch check.
+            let _ = unsafe { ffi::cudaGetLastError() };
+            ffi::check_cuda(status)?;
         }
         Ok(Self::from_allocation(ptr, num_bytes, device))
     }
@@ -91,7 +96,7 @@ impl CudaBuffer {
     /// `Ok(None)` for callers that have a working fallback. The runtime records
     /// the failed `cudaMalloc` as the last error; it is cleared so a later
     /// launch check does not misattribute it. Other failures are returned.
-    pub(crate) fn try_alloc(num_bytes: usize, device: usize) -> Result<Option<Self>, String> {
+    pub fn try_alloc(num_bytes: usize, device: usize) -> Result<Option<Self>, String> {
         if crate::workspace::is_measurement() {
             return Err("allocation during activation measurement".into());
         }
@@ -103,6 +108,9 @@ impl CudaBuffer {
         if status == ffi::CUDA_ERROR_MEMORY_ALLOCATION {
             let _ = unsafe { ffi::cudaGetLastError() };
             return Ok(None);
+        }
+        if status != ffi::CUDA_SUCCESS {
+            let _ = unsafe { ffi::cudaGetLastError() };
         }
         ffi::check_cuda(status)?;
         Ok(Some(Self::from_allocation(ptr, num_bytes, device)))
@@ -177,27 +185,15 @@ impl CudaBuffer {
         device: usize,
         stream: &crate::CudaStream,
     ) -> Result<Self, String> {
+        if stream.device() != device {
+            return Err(format!(
+                "CUDA buffer is on device {device}, but zero stream targets device {}",
+                stream.device()
+            ));
+        }
         let buf = Self::alloc(num_bytes, device)?;
-        unsafe {
-            ffi::check_cuda(ffi::cudaMemsetAsync(buf.ptr, 0, num_bytes, stream.handle()))?;
-        }
+        buf.zero_async(stream)?;
         Ok(buf)
-    }
-
-    /// Copy data from host to this device buffer.
-    pub fn copy_from_host(&self, src: &[u8]) -> Result<(), String> {
-        if self.skip_host_upload_during_measurement()? {
-            return Ok(());
-        }
-        assert!(src.len() <= self.len, "source exceeds buffer size");
-        unsafe {
-            ffi::check_cuda(ffi::cudaMemcpy(
-                self.ptr,
-                src.as_ptr() as *const c_void,
-                src.len(),
-                ffi::cudaMemcpyKind::cudaMemcpyHostToDevice,
-            ))
-        }
     }
 
     /// Copy host data after earlier work on `stream`, and do not return until
@@ -599,6 +595,29 @@ impl CudaBuffer {
         }
         Ok(self.clone().into_tensor(shape, dtype))
     }
+
+    /// Device-to-device copy into a fresh allocation. The returned tensor stays
+    /// readable after later writes to `self` (unlike [`as_tensor`]).
+    pub fn to_owned_tensor(
+        &self,
+        shape: Shape,
+        dtype: DType,
+        stream: &crate::CudaStream,
+    ) -> Result<Tensor, String> {
+        let expected = shape
+            .numel()
+            .checked_mul(dtype.size_in_bytes())
+            .ok_or_else(|| "CUDA tensor byte size overflow".to_string())?;
+        if expected != self.len {
+            return Err(format!(
+                "CUDA tensor copy needs {expected} bytes, buffer has {}",
+                self.len
+            ));
+        }
+        let owned = Self::alloc(expected, self.device)?;
+        owned.copy_from_device_async(self, expected, stream)?;
+        owned.as_tensor(shape, dtype)
+    }
 }
 
 /// Host bytes that device copies read directly, optionally page-locked for DMA.
@@ -750,6 +769,29 @@ impl HostMappedBuffer {
         self.write_u32s(&[value])
     }
 
+    /// Device-side copy of the first mapped `u32` into `dst`, ordered on `stream`.
+    pub fn copy_u32_to_device_on(
+        &self,
+        dst: &CudaBuffer,
+        stream: &crate::CudaStream,
+    ) -> Result<(), String> {
+        if self.len < 4 || dst.len() < 4 {
+            return Err("mapped u32 copy needs 4-byte source and destination".into());
+        }
+        if stream.device() != self.device || dst.device() != self.device {
+            return Err("mapped u32 copy device mismatch".into());
+        }
+        stream.with_current_device(|| unsafe {
+            ffi::check_cuda(ffi::cudaMemcpyAsync(
+                dst.ptr(),
+                self.device_ptr,
+                4,
+                ffi::cudaMemcpyKind::cudaMemcpyDeviceToDevice,
+                stream.handle(),
+            ))
+        })
+    }
+
     pub fn write_u32s(&self, values: &[u32]) -> Result<(), String> {
         let bytes = values
             .len()
@@ -895,6 +937,55 @@ mod tests {
     /// A failed registration is an expected outcome (the driver may refuse, or the device may lack read-only
     /// registration), and callers continue on the pageable path. It must not leave the runtime's pending error behind:
     /// the next native call that checks `cudaGetLastError` would report it as its own failure.
+    #[test]
+    fn to_owned_tensor_survives_source_overwrite() {
+        let _guard = crate::CUDA_TEST_LOCK.lock().unwrap();
+        let ctx = crate::CudaContext::new(0).unwrap();
+        let source = CudaBuffer::alloc(4, ctx.device_id()).unwrap();
+        source.copy_from_host_on(&1i32.to_le_bytes(), ctx.stream()).unwrap();
+        let kept = source
+            .to_owned_tensor(
+                Shape::new(vec![1]),
+                DType::I32,
+                ctx.stream(),
+            )
+            .unwrap();
+        source.copy_from_host_on(&2i32.to_le_bytes(), ctx.stream()).unwrap();
+        let aliased = source
+            .as_tensor(Shape::new(vec![1]), DType::I32)
+            .unwrap();
+        ctx.synchronize().unwrap();
+        let mut kept_bytes = [0u8; 4];
+        let mut aliased_bytes = [0u8; 4];
+        CudaBuffer::from_tensor(&kept)
+            .unwrap()
+            .copy_to_host(&mut kept_bytes)
+            .unwrap();
+        CudaBuffer::from_tensor(&aliased)
+            .unwrap()
+            .copy_to_host(&mut aliased_bytes)
+            .unwrap();
+        assert_eq!(i32::from_le_bytes(kept_bytes), 1);
+        assert_eq!(i32::from_le_bytes(aliased_bytes), 2);
+    }
+
+    #[test]
+    fn failed_alloc_leaves_no_pending_error() {
+        let _guard = crate::CUDA_TEST_LOCK.lock().unwrap();
+        let _ = unsafe { ffi::cudaGetLastError() };
+        let error = match CudaBuffer::alloc(1usize << 40, 0) {
+            Ok(_) => panic!("1TiB cudaMalloc unexpectedly succeeded"),
+            Err(error) => error,
+        };
+        assert!(
+            error.contains("CUDA error 2") || error.to_lowercase().contains("memory"),
+            "{error}"
+        );
+        assert_eq!(unsafe { ffi::cudaPeekAtLastError() }, ffi::CUDA_SUCCESS);
+        let recovered = CudaBuffer::alloc(4096, 0).expect("allocator usable after OOM");
+        assert_eq!(recovered.len(), 4096);
+    }
+
     #[test]
     fn failed_registration_leaves_no_pending_error() {
         let _guard = crate::CUDA_TEST_LOCK.lock().unwrap();

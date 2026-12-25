@@ -129,6 +129,9 @@ decoding only; it does not cache visual embeddings or language KV state.
 
 ## Benchmarking
 
+For the BF16 vision postprocessor A/B, recipe-source checks and scoped latency
+results, see [vision epilogue measurements](qwen38-vision-epilogue.md).
+
 For ordered-image HTTP measurements, CPU/CUDA preprocessing comparisons,
 BLINK multi-view results and the unresolved independent-reference discrepancy,
 see [multimodal validation](qwen38-multimodal-validation.md).

@@ -89,7 +89,7 @@ found in maintained documentation during this audit. Processor golden tests and
 local preprocessing graph tests are not substitutes. These thresholds remain
 pending; do not invent them or inherit PI0.5 static-FP8 thresholds blindly.
 
-LLM/VLM historical fixture rules are documented in tests/qwen3vl_reference/README.md:
+LLM/VLM historical fixture rules are documented in verification/golden/qwen3vl_reference/README.md:
 embedding exact; hidden max_abs < 0.05 and mean_abs < 0.005; final-logit argmax
 exact and top-5 overlap; first ten greedy tokens exact. Verify checkpoint/revision
 identity before using those dumps for any newly selected model size.
@@ -135,7 +135,7 @@ results. Checkpoints, calibration and fixtures stay in their existing locations.
 ```bash
 TASK_DIR=devlocal/model-lifecycle-refactor
 mkdir -p "$TASK_DIR/logs" "$TASK_DIR/results"
-bash scripts/check_model_family_boundaries.sh
+bash verification/checks/model_family_boundaries.sh
 cargo test -p apxinf-model --offline
 python -m pytest python/apxinf/tests -q -p no:cacheprovider
 ```

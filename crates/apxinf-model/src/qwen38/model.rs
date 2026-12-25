@@ -1087,15 +1087,16 @@ impl PrefillScratch {
 /// Called once before the forward is prepared or captured. A pageable H2D
 /// copy inside a captured region is not allowed, and the pair is constant for
 /// every GDN layer and every replay of the captured graph.
-pub(crate) fn upload_cu_seqlens(_ctx: &CudaContext, prefill: &PrefillScratch, tokens: usize) {
+pub(crate) fn upload_cu_seqlens(ctx: &CudaContext, prefill: &PrefillScratch, tokens: usize) {
     if let Some(cu) = prefill.cu_seqlens.as_ref() {
         CudaBuffer::from_tensor(cu)
             .unwrap()
-            .copy_from_host(
+            .copy_from_host_on(
                 &[0i32, tokens as i32]
                     .iter()
                     .flat_map(|value| value.to_le_bytes())
                     .collect::<Vec<u8>>(),
+                ctx.stream(),
             )
             .unwrap();
     }
@@ -1928,7 +1929,10 @@ pub(crate) fn prefill_step(
                         );
                         CudaBuffer::from_tensor(&reference)
                             .unwrap()
-                            .copy_from_host(&graph_tensor_bytes(&state.recurrent))
+                            .copy_from_host_on(
+                                &graph_tensor_bytes(&state.recurrent),
+                                ctx.stream(),
+                            )
                             .unwrap();
                         Some(reference)
                     } else {

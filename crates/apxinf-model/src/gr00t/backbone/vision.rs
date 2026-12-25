@@ -962,7 +962,9 @@ fn prepare_vision_position_ids(
             .flat_map(|position| position.to_ne_bytes())
             .collect::<Vec<_>>();
         let positions = DeviceBuffer::alloc(bytes.len(), cuda.device_id()).map_err(Error::Cuda)?;
-        positions.copy_from_host(&bytes).map_err(Error::Cuda)?;
+        positions
+            .copy_from_host_on(&bytes, cuda.context().stream())
+            .map_err(Error::Cuda)?;
         return Ok(PreparedVisionPositionBuffer::Cuda {
             positions,
             rotation_table: None,

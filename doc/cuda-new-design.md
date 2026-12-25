@@ -15,8 +15,8 @@ explicit shrinking allowlist.
 The architecture guard is intentionally CUDA-build independent:
 
 ```bash
-python3 scripts/check_cuda_new_architecture.py          # CI checks
-python3 scripts/check_cuda_new_architecture.py --list   # public src/ops inventory
+python3 verification/checks/cuda_new_architecture.py          # CI checks
+python3 verification/checks/cuda_new_architecture.py --list   # public src/ops inventory
 ```
 
 It rejects new forbidden L3 names, model-layer calls into cuda-new FFI, and CUDA

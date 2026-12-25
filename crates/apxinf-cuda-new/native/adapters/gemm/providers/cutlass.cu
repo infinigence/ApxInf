@@ -122,6 +122,10 @@ size_t cutlass_geglu_resource_requirements(const Spec& spec) {
 }
 
 size_t cutlass_bf16_swiglu_resource_requirements(const Spec& spec) {
+  // Tile-aligned M is written in place by the epilogue (see
+  // SwigluMiniCpm5Contract), so neither the staging buffer nor its D2D copy
+  // exists for those shapes.
+  if (spec.m > 0 && spec.m % kCutlassBf16SwiGluTileM == 0) return 0;
   constexpr size_t kPaddedRows = 3584;
   return kPaddedRows * static_cast<size_t>(spec.n / 2) * sizeof(uint16_t);
 }
@@ -298,8 +302,10 @@ void prepare_cutlass_bf16_swiglu(Execution& state) {
 #if defined(APXINF_GEMM_CUTLASS) && defined(APXINF_SEGMENTED_ATTENTION_SM110)
   auto owned_resources = std::make_unique<CutlassNvfp4State>();
   state.resource_bytes = cutlass_bf16_swiglu_resource_requirements(state.spec);
-  check_cuda(cudaMalloc(&owned_resources->padded_output,
-                        state.resource_bytes));
+  if (state.resource_bytes > 0) {
+    check_cuda(cudaMalloc(&owned_resources->padded_output,
+                          state.resource_bytes));
+  }
   state.provider_state = owned_resources.release();
 #else
   (void)state;
@@ -507,12 +513,18 @@ cudaError_t launch_cutlass_bf16_swiglu(Execution& state) {
   const auto& spec = state.spec;
   const auto stream = static_cast<cudaStream_t>(bindings.stream);
   auto& resources = provider(state);
+  // A tile-aligned M is written in place; only the padded shapes need staging
+  // and the full D2D copy that follows it.
+  void* const destination = resources.padded_output != nullptr
+                                ? resources.padded_output
+                                : bindings.output;
   check_cutlass_status(
       apxinf::cuda_new::cutlass_ops::bf16_dual_geglu_detail::
           production_dual_swiglu_bf16(
-              bindings.a, bindings.b, resources.padded_output,
+              bindings.a, bindings.b, destination,
               static_cast<int>(spec.m), static_cast<int>(spec.n / 2),
               static_cast<int>(spec.k), static_cast<int>(spec.n), stream));
+  if (resources.padded_output == nullptr) return cudaSuccess;
   return cudaMemcpyAsync(
       bindings.output, resources.padded_output,
       static_cast<size_t>(spec.m * (spec.n / 2)) * sizeof(uint16_t),

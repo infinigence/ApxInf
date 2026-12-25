@@ -1,0 +1,30 @@
+name: macOS verification
+
+on:
+  pull_request:
+    paths:
+      - crates/apxinf-audio-serving/**
+      - python/apxinf/apxinf/serving/audio_*.py
+      - verification/integration/audio_serving/**
+      - verification/fixtures/audio-serving/**
+      - verification/run.py
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/ci-macos.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audio-serving:
+    name: Audio serving E2E (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run audio serving CPU tests and E2E suite
+        run: python3 verification/run.py --only audio

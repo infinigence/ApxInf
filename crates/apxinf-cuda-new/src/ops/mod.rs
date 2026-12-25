@@ -26,6 +26,7 @@ pub mod quantization;
 pub mod relative_attention;
 pub mod rope;
 pub mod sampling;
+pub mod tensor_metadata;
 pub(crate) mod validation;
 mod volume;
 pub mod whisper_frontend;
@@ -53,7 +54,7 @@ pub use attention::{
     decode_attention_dynamic_workspace_bytes, decode_attention_workspace_bytes,
     kv_cache_attention, segmented_attention, AttentionArgs, AttentionInput, AttentionMask,
     AttentionNumerics, AttentionPolicy, KvCacheAttentionArgs, KvCacheDecodeMeta,
-    SegmentedAttentionArgs,
+    PreparedBf16Attention, SegmentedAttentionArgs,
 };
 pub use cache::core::{append as cache_append, concat_rows, copy_tensor, reserve_prefix};
 pub use code2wav::{
@@ -106,7 +107,9 @@ pub use prefetch::{
     l2_prefetch_wait, L2PrefetchTicket,
     L2_PREFETCH_MAX_REGIONS,
 };
-pub use preprocess::{vision_position, VisionPositionArgs};
+pub use preprocess::{
+    transpose_pad_channels, vision_position, vision_position_staged, VisionPositionArgs,
+};
 pub use quantization::{
     block_quantize, block_scale_buffer_bytes, pack_block_scales, quantization, quantize_per_tensor,
     BlockQuantizationArgs, BlockQuantizationSemantic, PackBlockScalesArgs, QuantizationArgs,
@@ -119,16 +122,19 @@ pub use rope::{
     execute_fractional_mrope as rope_apply_fractional_mrope,
     execute_fractional_mrope_into as rope_apply_fractional_mrope_into,
     execute_mrope as rope_apply_mrope, multimodal_rope, partial_rope, rms_norm_apply_precomputed,
-    rope, rotary_dim, split_grouped_qkv, split_qkv_axial_rope, split_qkv_cache,
-    split_qkv_mrope_cache, AxialRopeArgs, AxialRopeNumerics, DecodeRopeArgs, DecodeRotationArgs,
-    DecodeRotationPosition, GroupedQkvRopeArgs, MropeCacheArgs, MultimodalRopeArgs,
-    QkvCacheRopeArgs, RopeArgs, RopeSemantic,
+    rope, rotary_dim, split_grouped_qkv, split_qk_axial_rope_with_frequencies,
+    split_qkv_axial_rope, split_qkv_cache, split_qkv_mrope_cache, split_qkv_rope_append,
+    AxialRopeArgs, AxialRopeNumerics, DecodeRopeArgs, DecodeRotationArgs, DecodeRotationPosition,
+    GroupedQkvRopeArgs, MropeCacheArgs, MultimodalRopeArgs, QkvCacheRopeArgs, RopeArgs, RopeSemantic,
 };
 pub use conv1d::vocoder::{
     conv1d as vocoder_conv1d, conv_transpose1d, snake_beta, Conv1dArgs as VocoderConv1dArgs,
     Conv1dPadding, ConvTranspose1dArgs, SnakeBetaArgs,
 };
-pub use volume::{rgb_patch2x2, Conv3dArgs, Conv3dPolicy, PreparedConv3d, Unfold3dGeometry};
+pub use volume::{
+    patch_conv3d_available, prepare_patch_conv3d, rgb_patch2x2, Conv3dArgs, Conv3dPolicy,
+    PatchConv3dPlan, PreparedConv3d, Unfold3dGeometry,
+};
 pub use sampling::{argmax, exponential_race_sample, ArgmaxArgs, ExponentialRaceArgs,
     EXPONENTIAL_RACE_MAX_TOP_K, EXPONENTIAL_RACE_MAX_VOCAB};
 pub use cache::write_kv_cache_token;
