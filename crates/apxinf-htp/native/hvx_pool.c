@@ -37,7 +37,9 @@ enum { JOB_LINEAR = 0, JOB_GQA_DECODE = 1, JOB_GQA_BATCH = 2, JOB_SWIGLU_BATCH =
        JOB_HMX_FLASH_OACC = 43, JOB_HMX_FLASH_OUT = 44,
        JOB_HMX_FLASH_DEC_SOFT = 45, JOB_HMX_FLASH_DEC_OACC = 46,
        JOB_HMX_W8A8_RESCALE_SB = 47, JOB_HMX_FLASH_OACC_SOFT = 48,
-       JOB_HMX_W8A8_OUT_QKV = 49, JOB_HMX_FLASH_DEC_OACC_PAR = 50 };
+       JOB_HMX_W8A8_OUT_QKV = 49, JOB_HMX_FLASH_DEC_OACC_PAR = 50,
+       JOB_TILE_LINEAR_HOOK = 51, JOB_TILE_GU_SWIGLU_PACK = 52,
+       JOB_TILE_ARGMAX = 53 };
 enum hmx_epilogue { HMX_STORE_F32, HMX_UP_SWIGLU, HMX_GATE_UP_SWIGLU };
 struct r16_stage {
     uint8_t *act;
@@ -80,6 +82,11 @@ struct job {
     const uint8_t *w8_meta;
     float *w8_dw;
     unsigned gkh, ghalf;
+    const float *rms_w;
+    float rms_r;
+    const uint8_t *up_w;
+    uint8_t *act_down;
+    int has_hook, need_q6;
 };
 struct worker {
     qurt_thread_t tid;
@@ -155,8 +162,57 @@ static int pack_cache_valid;
 // Tile kernels keep broadcast activation packs in VTCM. Adjacent projections
 // sharing one activation vector reuse them until any other tape op runs.
 static const float *tile_cache_x;
+static uint8_t *tile_cache_act_ptr;
 static unsigned tile_cache_cols, tile_cache_tokens, tile_cache_x_stride, tile_cache_layout;
-static int tile_cache_valid;
+static int tile_cache_valid, tile_cache_need_q6;
+static _Alignas(128) uint32_t g_tile_pack_done;
+static struct apx_tile_argmax_out g_tile_amax[APX_MAX_HVX_WORKERS];
+static const float *g_tile_hook_x, *g_tile_hook_wrms;
+static float g_tile_hook_r;
+static unsigned g_tile_hook_cols, g_tile_hook_layout;
+static int g_tile_hook_active, g_tile_hook_need_q6;
+static uint8_t *g_tile_hook_dst;
+static uint8_t *tile_vtcm;
+static inline uint8_t *tile_current_act_ptr(void) {
+    return tile_cache_act_ptr ? tile_cache_act_ptr : tile_vtcm;
+}
+static inline void tile_make_hook(struct apx_tile_pack_hook *h,
+                                  const float *x, const float *w_rms, float rms_r,
+                                  unsigned cols, unsigned layout, int need_q6,
+                                  unsigned lane, uint8_t *dst) {
+    const unsigned G = cols / 32u;
+    h->x = x;
+    h->w_rms = w_rms;
+    h->rms_r = rms_r;
+    h->cols = cols;
+    h->layout = layout;
+    h->need_q6 = need_q6;
+    h->act_dst = dst;
+    h->u0 = (unsigned)(((uint64_t)G * lane) / lanes);
+    h->u1 = (unsigned)(((uint64_t)G * (lane + 1u)) / lanes);
+    h->done_cnt = &g_tile_pack_done;
+    h->total_lanes = lanes;
+}
+static inline void tile_run_pack_hook_pool(const struct apx_tile_pack_hook *hook) {
+    if (!hook) return;
+    if (hook->w_rms)
+        apx_tile_rms_pack_vtcm_flat(hook->x, hook->w_rms, hook->rms_r, hook->cols,
+                                    hook->act_dst, hook->u0, hook->u1,
+                                    hook->layout, hook->need_q6);
+    else
+        apx_tile_pack_vtcm_flat_ex(hook->x, hook->cols, hook->act_dst,
+                                   apx_tile_act_bytes(hook->cols), 1u, 0u,
+                                   hook->u0, hook->u1, hook->layout, hook->need_q6);
+    __asm__ volatile("syncht" ::: "memory");
+    if (hook->done_cnt && hook->total_lanes > 1u) {
+        __atomic_add_fetch(hook->done_cnt, 1u, __ATOMIC_RELEASE);
+        while (__atomic_load_n(hook->done_cnt, __ATOMIC_ACQUIRE) < hook->total_lanes) {
+#if defined(__hexagon__)
+            __asm__ volatile("pause(#16)" ::: "memory");
+#endif
+        }
+    }
+}
 // HMX prefill activation cache lives in the lower VTCM region; the tile path
 // and HMX path invalidate each other because both reuse offset 0.
 static const float *hmx_cache_x;
@@ -180,7 +236,6 @@ static const float *w8_cache_x;
 static unsigned w8_cache_cols, w8_cache_tokens, w8_cache_x_stride;
 static unsigned w8_cache_act_off, w8_cache_da_off;
 static int w8_cache_valid;
-static uint8_t *tile_vtcm;
 static size_t tile_vtcm_bytes;
 static struct apx_tile_spec tile_multi_specs[APX_TILE_MULTI_MAX];
 static unsigned tile_multi_count;
@@ -440,6 +495,41 @@ static void worker_main(void *arg) {
                                 j.v_stride, lane, lanes, j.w8_write_fp32);
         } else if (j.kind == JOB_TILE_MULTI) {
             w->err = tile_multi_lane(lane);
+        } else if (j.kind == JOB_TILE_LINEAR_HOOK) {
+            struct apx_tile_pack_hook hk;
+            const struct apx_tile_pack_hook *hkp = NULL;
+            if (j.has_hook) {
+                tile_make_hook(&hk, j.x, j.rms_w, j.rms_r, j.cols, j.layout,
+                               j.need_q6, j.lane, (uint8_t *)(uintptr_t)j.actv);
+                hkp = &hk;
+            }
+            w->err = apx_compact_linear_vtcm_ex(j.out, j.actv, j.weights, j.cols,
+                                                j.type, j.first, j.end,
+                                                j.tile_slot, j.lane, hkp, NULL);
+        } else if (j.kind == JOB_TILE_GU_SWIGLU_PACK) {
+            struct apx_tile_pack_hook hk;
+            const struct apx_tile_pack_hook *hkp = NULL;
+            if (j.has_hook) {
+                tile_make_hook(&hk, j.x, j.rms_w, j.rms_r, j.cols, 5u,
+                               0, j.lane, (uint8_t *)(uintptr_t)j.actv);
+                hkp = &hk;
+            }
+            w->err = apx_compact_gate_up_swiglu_pack(j.act_down, j.actv, j.weights,
+                                                     j.up_w, j.cols, j.first, j.end,
+                                                     j.tile_slot, j.lane, j.need_q6, hkp);
+            __asm__ volatile("syncht" ::: "memory");
+        } else if (j.kind == JOB_TILE_ARGMAX) {
+            struct apx_tile_pack_hook hk;
+            const struct apx_tile_pack_hook *hkp = NULL;
+            if (j.has_hook) {
+                tile_make_hook(&hk, j.x, j.rms_w, j.rms_r, j.cols, j.layout,
+                               j.need_q6, j.lane, (uint8_t *)(uintptr_t)j.actv);
+                hkp = &hk;
+            }
+            w->err = apx_compact_linear_vtcm_ex(NULL, j.actv, j.weights, j.cols,
+                                                j.type, j.first, j.end,
+                                                j.tile_slot, j.lane, hkp,
+                                                &g_tile_amax[j.lane]);
         } else if (j.kind == JOB_TILE_PACK) {
             const unsigned total = j.tokens * (j.cols / 32u);
             const unsigned u0 = (unsigned)(((uint64_t)total * lane) / lanes);
@@ -704,29 +794,36 @@ static void tile_pack_parallel(const float *x, unsigned cols, uint8_t *base,
     }
 }
 
-static int tile_prepare_act(const float *x, unsigned cols, unsigned tokens,
-                            unsigned x_stride, unsigned layout) {
+static int tile_prepare_act_ex(const float *x, unsigned cols, unsigned tokens,
+                               unsigned x_stride, unsigned layout, int need_q6) {
     const size_t ab = apx_tile_act_bytes(cols);
     if (!ab) return -1;
     if (tile_cache_valid && tile_cache_x == x && tile_cache_cols == cols &&
         tile_cache_tokens == tokens && tile_cache_x_stride == x_stride &&
-        tile_cache_layout == layout)
+        tile_cache_layout == layout && (!need_q6 || tile_cache_need_q6))
         return 0;
     if ((size_t)tokens * ab > tile_vtcm_capacity()) return 1;
     tile_pack_parallel(x, cols, tile_vtcm, ab, tokens, x_stride, layout);
     tile_cache_x = x;
+    tile_cache_act_ptr = tile_vtcm;
     tile_cache_cols = cols;
     tile_cache_tokens = tokens;
     tile_cache_x_stride = x_stride;
     tile_cache_layout = layout;
+    tile_cache_need_q6 = 1;
     tile_cache_valid = 1;
     return 0;
+}
+static int tile_prepare_act(const float *x, unsigned cols, unsigned tokens,
+                            unsigned x_stride, unsigned layout) {
+    return tile_prepare_act_ex(x, cols, tokens, x_stride, layout, 1);
 }
 
 static void tile_dispatch(float *out, const uint8_t *weights, unsigned cols,
                           unsigned rows, unsigned type, unsigned tokens,
                           unsigned out_stride, unsigned layout) {
     const unsigned ab = (unsigned)apx_tile_act_bytes(cols);
+    uint8_t *act = (tokens == 1u) ? tile_current_act_ptr() : tile_vtcm;
     for (unsigned i = 1; i < lanes; ++i) {
         struct worker *w = &workers[i - 1];
         w->err = 0;
@@ -734,23 +831,23 @@ static void tile_dispatch(float *out, const uint8_t *weights, unsigned cols,
             .kind = JOB_LINEAR, .out = out, .weights = weights, .cols = cols,
             .first = row_boundary(rows, i), .end = row_boundary(rows, i + 1),
             .type = type, .tokens = tokens, .x_stride = 0,
-            .out_stride = out_stride, .layout = layout, .actv = tile_vtcm,
+            .out_stride = out_stride, .layout = layout, .actv = act,
             .act_stride = ab, .tile_slot = tile_lane_slot(i), .lane = i};
         pool_wake_worker(w);
     }
     int rc;
     if (tokens == 1)
         rc = (layout == 5)
-            ? apx_compact_linear_vtcm(out, tile_vtcm, weights, cols, type, 0,
+            ? apx_compact_linear_vtcm(out, act, weights, cols, type, 0,
                                       row_boundary(rows, 1), tile_lane_slot(0), 0)
-            : apx_tile_linear_vtcm(out, tile_vtcm, weights, cols, type, 0,
+            : apx_tile_linear_vtcm(out, act, weights, cols, type, 0,
                                    row_boundary(rows, 1), tile_lane_slot(0), 0);
     else
         rc = (layout == 5)
-            ? apx_compact_linear_vtcm_batch(out, tile_vtcm, ab, weights, cols, type,
+            ? apx_compact_linear_vtcm_batch(out, act, ab, weights, cols, type,
                                             0, row_boundary(rows, 1), tokens,
                                             out_stride, tile_lane_slot(0), 0)
-            : apx_tile_linear_vtcm_batch(out, tile_vtcm, ab, weights, cols, type,
+            : apx_tile_linear_vtcm_batch(out, act, ab, weights, cols, type,
                                          0, row_boundary(rows, 1), tokens,
                                          out_stride, tile_lane_slot(0), 0);
     if (rc && !broken) broken = rc;
@@ -764,7 +861,7 @@ static void tile_dispatch(float *out, const uint8_t *weights, unsigned cols,
 static void tile_linear_rows(float *out, const float *x, const uint8_t *weights,
                              unsigned cols, unsigned rows, unsigned type,
                              unsigned layout) {
-    const int rc = tile_prepare_act(x, cols, 1, 0, layout);
+    const int rc = tile_prepare_act_ex(x, cols, 1, 0, layout, type == APX_Q6_K);
     if (rc) {
         if (!broken) broken = -1;
         return;
@@ -815,6 +912,13 @@ static int tile_multi_lane(unsigned lane) {
                                             total_tiles, total_bytes);
     unsigned seen = 0;
     int rc = 0;
+    int hooked = 0;
+    struct apx_tile_pack_hook hk;
+    if (g_tile_hook_active) {
+        tile_make_hook(&hk, g_tile_hook_x, g_tile_hook_wrms, g_tile_hook_r,
+                       g_tile_hook_cols, g_tile_hook_layout,
+                       g_tile_hook_need_q6, lane, g_tile_hook_dst);
+    }
     for (unsigned s = 0; s < count && !rc; ++s) {
         const unsigned s0 = seen, s1 = seen + tiles[s];
         seen = s1;
@@ -822,16 +926,19 @@ static int tile_multi_lane(unsigned lane) {
         const unsigned b = g1 < s1 ? g1 : s1;
         if (a >= b) continue;
         const struct apx_tile_spec *sp = &tile_multi_specs[s];
+        const struct apx_tile_pack_hook *hkp = (g_tile_hook_active && !hooked) ? &hk : NULL;
+        hooked = 1;
         rc = (sp->layout == 5u)
-            ? apx_compact_linear_vtcm(sp->out, tile_vtcm, sp->weights, cols,
-                                      sp->type, (a - s0) * APX_TILE_ROWS,
-                                      (b - s0) * APX_TILE_ROWS,
-                                      tile_lane_slot(lane), lane)
+            ? apx_compact_linear_vtcm_ex(sp->out, tile_vtcm, sp->weights, cols,
+                                         sp->type, (a - s0) * APX_TILE_ROWS,
+                                         (b - s0) * APX_TILE_ROWS,
+                                         tile_lane_slot(lane), lane, hkp, NULL)
             : apx_tile_linear_vtcm(sp->out, tile_vtcm, sp->weights, cols,
                                    sp->type, (a - s0) * APX_TILE_ROWS,
                                    (b - s0) * APX_TILE_ROWS,
                                    tile_lane_slot(lane), lane);
     }
+    if (g_tile_hook_active && !hooked) tile_run_pack_hook_pool(&hk);
     return rc;
 }
 
@@ -841,13 +948,17 @@ void apx_hvx_linear_rows_tile_multi(const float *x,
                                     unsigned count) {
     if (count < 1u || count > APX_TILE_MULTI_MAX || !specs) return;
     const unsigned cols = specs[0].cols;
-    for (unsigned s = 1; s < count; ++s)
+    int need_q6 = (specs[0].type == APX_Q6_K);
+    for (unsigned s = 1; s < count; ++s) {
         if (specs[s].cols != cols) return;
-    const int rc = tile_prepare_act(x, cols, 1, 0, specs[0].layout);
+        if (specs[s].type == APX_Q6_K) need_q6 = 1;
+    }
+    const int rc = tile_prepare_act_ex(x, cols, 1, 0, specs[0].layout, need_q6);
     if (rc) {
         if (!broken) broken = -1;
         return;
     }
+    g_tile_hook_active = 0;
     for (unsigned s = 0; s < count; ++s) tile_multi_specs[s] = specs[s];
     tile_multi_count = count;
     __asm__ volatile("" ::: "memory");
@@ -864,6 +975,202 @@ void apx_hvx_linear_rows_tile_multi(const float *x,
         const int werr = workers[i - 1].err;
         if (werr && !broken) broken = werr;
     }
+}
+
+__attribute__((visibility("hidden")))
+void apx_hvx_linear_rows_tile_multi_rms(const float *x, const float *w_rms,
+                                        float rms_r,
+                                        const struct apx_tile_spec *specs,
+                                        unsigned count) {
+    if (count < 1u || count > APX_TILE_MULTI_MAX || !specs) return;
+    const unsigned cols = specs[0].cols;
+    int need_q6 = (specs[0].type == APX_Q6_K);
+    for (unsigned s = 1; s < count; ++s) {
+        if (specs[s].cols != cols) return;
+        if (specs[s].type == APX_Q6_K) need_q6 = 1;
+    }
+    hmx_cache_valid = 0;
+    w8_cache_valid = 0;
+    tile_cache_valid = 0;
+    __atomic_store_n(&g_tile_pack_done, 0u, __ATOMIC_RELAXED);
+    g_tile_hook_x = x;
+    g_tile_hook_wrms = w_rms;
+    g_tile_hook_r = rms_r;
+    g_tile_hook_cols = cols;
+    g_tile_hook_layout = specs[0].layout;
+    g_tile_hook_need_q6 = need_q6;
+    g_tile_hook_dst = tile_vtcm;
+    g_tile_hook_active = 1;
+    for (unsigned s = 0; s < count; ++s) tile_multi_specs[s] = specs[s];
+    tile_multi_count = count;
+    __asm__ volatile("" ::: "memory");
+    for (unsigned i = 1; i < lanes; ++i) {
+        struct worker *w = &workers[i - 1];
+        w->err = 0;
+        w->job = (struct job){.kind = JOB_TILE_MULTI, .lane = i};
+        pool_wake_worker(w);
+    }
+    int mrc = tile_multi_lane(0);
+    if (mrc && !broken) broken = mrc;
+    for (unsigned i = 1; i < lanes; ++i) {
+        pool_wait_worker(&workers[i - 1]);
+        const int werr = workers[i - 1].err;
+        if (werr && !broken) broken = werr;
+    }
+    g_tile_hook_active = 0;
+}
+
+__attribute__((visibility("hidden")))
+void apx_hvx_linear_rows_tile_pack_run(float *out, const float *x,
+                                       const float *w_rms, float rms_r,
+                                       const uint8_t *weights, unsigned cols,
+                                       unsigned rows, unsigned type,
+                                       unsigned layout) {
+    const int need_q6 = (type == APX_Q6_K);
+    hmx_cache_valid = 0;
+    w8_cache_valid = 0;
+    tile_cache_valid = 0;
+    __atomic_store_n(&g_tile_pack_done, 0u, __ATOMIC_RELAXED);
+    for (unsigned i = 1; i < lanes; ++i) {
+        struct worker *w = &workers[i - 1];
+        w->err = 0;
+        w->job = (struct job){
+            .kind = JOB_TILE_LINEAR_HOOK, .out = out, .x = x, .weights = weights,
+            .cols = cols, .first = row_boundary(rows, i),
+            .end = row_boundary(rows, i + 1), .type = type, .layout = layout,
+            .actv = tile_vtcm, .tile_slot = tile_lane_slot(i), .lane = i,
+            .rms_w = w_rms, .rms_r = rms_r, .has_hook = 1, .need_q6 = need_q6};
+        pool_wake_worker(w);
+    }
+    struct apx_tile_pack_hook hk;
+    tile_make_hook(&hk, x, w_rms, rms_r, cols, layout, need_q6, 0u, tile_vtcm);
+    const int rc = apx_compact_linear_vtcm_ex(out, tile_vtcm, weights, cols, type,
+                                              0u, row_boundary(rows, 1),
+                                              tile_lane_slot(0), 0u, &hk, NULL);
+    if (rc && !broken) broken = rc;
+    for (unsigned i = 1; i < lanes; ++i) {
+        pool_wait_worker(&workers[i - 1]);
+        const int werr = workers[i - 1].err;
+        if (werr && !broken) broken = werr;
+    }
+    if (!w_rms) {
+        tile_cache_x = x;
+        tile_cache_act_ptr = tile_vtcm;
+        tile_cache_cols = cols;
+        tile_cache_tokens = 1u;
+        tile_cache_x_stride = 0u;
+        tile_cache_layout = layout;
+        tile_cache_need_q6 = need_q6;
+        tile_cache_valid = 1;
+    }
+}
+
+__attribute__((visibility("hidden")))
+int apx_hvx_linear_rows_tile_argmax(const float *x, const float *w_rms,
+                                    float rms_r, const uint8_t *weights,
+                                    unsigned cols, unsigned rows, unsigned type,
+                                    unsigned layout, uint32_t *out_idx) {
+    const int need_q6 = (type == APX_Q6_K);
+    hmx_cache_valid = 0;
+    w8_cache_valid = 0;
+    tile_cache_valid = 0;
+    const int do_hook = (x != NULL);
+    __atomic_store_n(&g_tile_pack_done, 0u, __ATOMIC_RELAXED);
+    for (unsigned i = 1; i < lanes; ++i) {
+        struct worker *w = &workers[i - 1];
+        w->err = 0;
+        g_tile_amax[i].bad = 0;
+        w->job = (struct job){
+            .kind = JOB_TILE_ARGMAX, .x = x, .weights = weights,
+            .cols = cols, .first = row_boundary(rows, i),
+            .end = row_boundary(rows, i + 1), .type = type, .layout = layout,
+            .actv = tile_vtcm, .tile_slot = tile_lane_slot(i), .lane = i,
+            .rms_w = w_rms, .rms_r = rms_r, .has_hook = do_hook, .need_q6 = need_q6};
+        pool_wake_worker(w);
+    }
+    struct apx_tile_pack_hook hk;
+    const struct apx_tile_pack_hook *hkp = NULL;
+    if (do_hook) {
+        tile_make_hook(&hk, x, w_rms, rms_r, cols, layout, need_q6, 0u, tile_vtcm);
+        hkp = &hk;
+    }
+    g_tile_amax[0].bad = 0;
+    const int rc0 = apx_compact_linear_vtcm_ex(NULL, tile_vtcm, weights, cols, type,
+                                               0u, row_boundary(rows, 1),
+                                               tile_lane_slot(0), 0u, hkp,
+                                               &g_tile_amax[0]);
+    if (rc0 && !broken) broken = rc0;
+    for (unsigned i = 1; i < lanes; ++i) {
+        pool_wait_worker(&workers[i - 1]);
+        const int werr = workers[i - 1].err;
+        if (werr && !broken) broken = werr;
+    }
+    if (broken) return -1;
+    for (unsigned i = 0; i < lanes; ++i)
+        if (g_tile_amax[i].bad) return 5;
+    uint32_t bi = g_tile_amax[0].idx;
+    float bv = g_tile_amax[0].val;
+    for (unsigned i = 1; i < lanes; ++i) {
+        if (g_tile_amax[i].val > bv ||
+            (g_tile_amax[i].val == bv && g_tile_amax[i].idx < bi)) {
+            bv = g_tile_amax[i].val;
+            bi = g_tile_amax[i].idx;
+        }
+    }
+    *out_idx = bi;
+    return 0;
+}
+
+__attribute__((visibility("hidden")))
+void apx_hvx_gate_up_swiglu_down_pack(const float *x, const float *w_rms,
+                                      float rms_r, const float *down_key,
+                                      const uint8_t *w_gate, const uint8_t *w_up,
+                                      unsigned cols, unsigned rows,
+                                      int down_need_q6) {
+    uint8_t *act_in = tile_vtcm;
+    uint8_t *act_down = tile_vtcm + apx_tile_act_bytes(cols);
+    const int do_hook = (x != NULL);
+    hmx_cache_valid = 0;
+    w8_cache_valid = 0;
+    tile_cache_valid = 0;
+    __atomic_store_n(&g_tile_pack_done, 0u, __ATOMIC_RELAXED);
+    for (unsigned i = 1; i < lanes; ++i) {
+        struct worker *w = &workers[i - 1];
+        w->err = 0;
+        w->job = (struct job){
+            .kind = JOB_TILE_GU_SWIGLU_PACK, .x = x, .weights = w_gate, .up_w = w_up,
+            .cols = cols, .first = row_boundary(rows, i),
+            .end = row_boundary(rows, i + 1), .actv = act_in, .act_down = act_down,
+            .tile_slot = tile_lane_slot(i), .lane = i,
+            .rms_w = w_rms, .rms_r = rms_r, .has_hook = do_hook,
+            .need_q6 = down_need_q6};
+        pool_wake_worker(w);
+    }
+    struct apx_tile_pack_hook hk;
+    const struct apx_tile_pack_hook *hkp = NULL;
+    if (do_hook) {
+        tile_make_hook(&hk, x, w_rms, rms_r, cols, 5u, 0, 0u, act_in);
+        hkp = &hk;
+    }
+    const int rc = apx_compact_gate_up_swiglu_pack(act_down, act_in, w_gate, w_up,
+                                                   cols, 0u, row_boundary(rows, 1),
+                                                   tile_lane_slot(0), 0u,
+                                                   down_need_q6, hkp);
+    __asm__ volatile("syncht" ::: "memory");
+    if (rc && !broken) broken = rc;
+    for (unsigned i = 1; i < lanes; ++i) {
+        pool_wait_worker(&workers[i - 1]);
+        const int werr = workers[i - 1].err;
+        if (werr && !broken) broken = werr;
+    }
+    tile_cache_x = down_key;
+    tile_cache_act_ptr = act_down;
+    tile_cache_cols = rows;
+    tile_cache_tokens = 1u;
+    tile_cache_x_stride = 0u;
+    tile_cache_layout = 5u;
+    tile_cache_need_q6 = down_need_q6;
+    tile_cache_valid = 1;
 }
 
 static inline void hvx_l2fetch_meta(const uint8_t *meta, unsigned pair0,

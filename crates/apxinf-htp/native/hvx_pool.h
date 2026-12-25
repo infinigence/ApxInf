@@ -37,6 +37,28 @@ void apx_hvx_linear_rows_tile_multi(const float *x,
                                     const struct apx_tile_spec *specs,
                                     unsigned count);
 __attribute__((visibility("hidden")))
+void apx_hvx_linear_rows_tile_multi_rms(const float *x, const float *w_rms,
+                                        float rms_r,
+                                        const struct apx_tile_spec *specs,
+                                        unsigned count);
+__attribute__((visibility("hidden")))
+void apx_hvx_linear_rows_tile_pack_run(float *out, const float *x,
+                                       const float *w_rms, float rms_r,
+                                       const uint8_t *weights, unsigned cols,
+                                       unsigned rows, unsigned type,
+                                       unsigned layout);
+__attribute__((visibility("hidden")))
+int apx_hvx_linear_rows_tile_argmax(const float *x, const float *w_rms,
+                                    float rms_r, const uint8_t *weights,
+                                    unsigned cols, unsigned rows, unsigned type,
+                                    unsigned layout, uint32_t *out_idx);
+__attribute__((visibility("hidden")))
+void apx_hvx_gate_up_swiglu_down_pack(const float *x, const float *w_rms,
+                                      float rms_r, const float *down_key,
+                                      const uint8_t *w_gate, const uint8_t *w_up,
+                                      unsigned cols, unsigned rows,
+                                      int down_need_q6);
+__attribute__((visibility("hidden")))
 void apx_hvx_linear_rows_batch(float *out, const float *x, const uint8_t *weights,
                                unsigned cols, unsigned rows, unsigned type,
                                unsigned tokens, unsigned x_stride, unsigned out_stride,

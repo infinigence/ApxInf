@@ -293,6 +293,26 @@ static inline void flush_kv_window(struct apx_plan *p, unsigned layer_begin,
     const size_t row_bytes = (size_t)p->kv * sizeof(uint16_t);
     const size_t off = (size_t)pos0 * row_bytes;
     const size_t len = (size_t)n * row_bytes;
+    if (len <= 1024u) {
+        for (unsigned l = layer_begin; l < layer_end; ++l) {
+            uint16_t *kp = p->k_layer[l];
+            uint16_t *vp = p->v_layer[l];
+            if (kp) {
+                const uintptr_t a0 = ((uintptr_t)kp + off) & ~(uintptr_t)63u;
+                const uintptr_t a1 = (((uintptr_t)kp + off + len) + 63u) & ~(uintptr_t)63u;
+                for (uintptr_t a = a0; a < a1; a += 64u)
+                    __asm__ volatile("dccleana(%0)" :: "r"(a) : "memory");
+            }
+            if (vp) {
+                const uintptr_t a0 = ((uintptr_t)vp + off) & ~(uintptr_t)63u;
+                const uintptr_t a1 = (((uintptr_t)vp + off + len) + 63u) & ~(uintptr_t)63u;
+                for (uintptr_t a = a0; a < a1; a += 64u)
+                    __asm__ volatile("dccleana(%0)" :: "r"(a) : "memory");
+            }
+        }
+        __asm__ volatile("syncht" ::: "memory");
+        return;
+    }
     for (unsigned l = layer_begin; l < layer_end; ++l) {
         uint16_t *kp = p->k_layer[l];
         uint16_t *vp = p->v_layer[l];
@@ -997,6 +1017,8 @@ int apx_graph_eval_window(struct apx_plan *p,const uint32_t *ids,unsigned n,unsi
     uint8_t *dst=out;
     for(unsigned j=0;j<n;j++){
 #ifdef __hexagon__
+        int fused_argmax=0;
+        uint32_t fused_argmax_idx=0u;
         if(__builtin_expect(p->prof_decode,0)&&j==0u&&op_begin==0u)
             memset(apx_prof,0,sizeof(apx_prof));
 #endif
@@ -1006,6 +1028,190 @@ int apx_graph_eval_window(struct apx_plan *p,const uint32_t *ids,unsigned n,unsi
         for(unsigned i=op_begin;i<limit;){
 #ifdef __hexagon__
             const struct apx_inst *op0=&p->op[i];
+            /* Pattern 1: APX_ADD(dst,src) + APX_RMS(out,dst,w_rms) fused into next decode linear */
+            if(op0->code==APX_ADD && i+2u<limit){
+                const struct apx_inst *rm=&p->op[i+1u];
+                const struct apx_inst *nx=&p->op[i+2u];
+                if(rm->code==APX_RMS && rm->b==op0->a && rm->d==op0->c &&
+                   nx->code==APX_LINEAR_ROWS && nx->d==5u && nx->b==rm->a){
+                    const struct apx_weight *rw=wt(p,rm->c);
+                    const struct apx_weight *nw=wt(p,nx->c);
+                    /* 1a: Add+RMS + paired Gate+Up+SwiGLU -> Down */
+                    if(i+5u<limit && p->op[i+4u].code==APX_SWIGLU &&
+                       (p->fused_glu[(i+4u)/32u]&(UINT32_C(1)<<((i+4u)%32u))) &&
+                       p->op[i+5u].code==APX_LINEAR_ROWS && p->op[i+5u].d==5u &&
+                       p->op[i+5u].b==nx->a){
+                        const struct apx_inst *up=&p->op[i+3u];
+                        const struct apx_weight *uw=wt(p,up->c);
+                        const struct apx_weight *dw=wt(p,p->op[i+5u].c);
+                        if(rw&&nw&&uw&&dw&&nw->data&&uw->data&&dw->cols==6144u&&
+                           nw->type==APX_Q4_K&&uw->type==APX_Q4_K&&
+                           nw->cols==2048u&&nw->rows==6144u&&
+                           uw->cols==2048u&&uw->rows==6144u){
+                            const uint64_t _t0=__builtin_expect(p->prof_decode,0)?HAP_perf_get_qtimer_count():0u;
+                            const float r=apx_add_ssq(p->a[op0->a].data,p->a[op0->b].data,
+                                                      (const float *)rw->data,op0->c,p->eps);
+                            const uint64_t _t1=__builtin_expect(p->prof_decode,0)?HAP_perf_get_qtimer_count():0u;
+                            apx_hvx_gate_up_swiglu_down_pack(
+                                p->a[op0->a].data,(const float *)rw->data,r,
+                                p->a[nx->a].data,nw->data,uw->data,
+                                nw->cols,nw->rows,dw->type==APX_Q6_K);
+                            if(__builtin_expect(p->prof_decode,0)){
+                                apx_prof[9]+=_t1-_t0;
+                                apx_prof[4]+=HAP_perf_get_qtimer_count()-_t1;
+                            }
+                            i+=5u;
+                            continue;
+                        }
+                    }
+                    /* 1b: Add+RMS + multi linear (e.g. QKV) */
+                    unsigned cnt=1u;
+                    if(nw&&nw->data&&(nw->type==APX_Q4_K||nw->type==APX_Q6_K)){
+                        while(cnt<APX_TILE_MULTI_MAX&&i+2u+cnt<limit){
+                            const struct apx_inst *op=&p->op[i+2u+cnt];
+                            if(op->code!=APX_LINEAR_ROWS||op->d!=5u||op->b!=nx->b)break;
+                            const struct apx_weight *w=wt(p,op->c);
+                            if(!w||!w->data||w->cols!=nw->cols||
+                               (w->type!=APX_Q4_K&&w->type!=APX_Q6_K))break;
+                            unsigned dup=0;
+                            for(unsigned k=0;k<cnt;k++)
+                                if(p->op[i+2u+k].a==op->a){dup=1;break;}
+                            if(dup)break;
+                            ++cnt;
+                        }
+                    }
+                    if(cnt>=2u&&rw){
+                        struct apx_tile_spec specs[APX_TILE_MULTI_MAX];
+                        for(unsigned k=0;k<cnt;k++){
+                            const struct apx_inst *op=&p->op[i+2u+k];
+                            const struct apx_weight *w=wt(p,op->c);
+                            specs[k]=(struct apx_tile_spec){p->a[op->a].data,w->data,
+                                                            w->cols,w->rows,w->type,5u};
+                        }
+                        const uint64_t _t0=__builtin_expect(p->prof_decode,0)?HAP_perf_get_qtimer_count():0u;
+                        const float r=apx_add_ssq(p->a[op0->a].data,p->a[op0->b].data,
+                                                  (const float *)rw->data,op0->c,p->eps);
+                        const uint64_t _t1=__builtin_expect(p->prof_decode,0)?HAP_perf_get_qtimer_count():0u;
+                        apx_hvx_linear_rows_tile_multi_rms(p->a[op0->a].data,
+                                                           (const float *)rw->data,r,specs,cnt);
+                        if(__builtin_expect(p->prof_decode,0)){
+                            apx_prof[9]+=_t1-_t0;
+                            apx_prof[cnt==3u?2u:(cnt==2u?4u:5u)]+=HAP_perf_get_qtimer_count()-_t1;
+                        }
+                        i+=2u+cnt;
+                        continue;
+                    }
+                    /* 1c: Add+RMS + lm_head fused argmax */
+                    if(is_last&&limit==p->no&&all==APX_ARGMAX_LOGITS&&
+                       i+2u==p->no-1u&&nx->a==p->output&&rw&&nw&&nw->data&&
+                       (nw->type==APX_Q4_K||nw->type==APX_Q6_K)){
+                        const uint64_t _t0=__builtin_expect(p->prof_decode,0)?HAP_perf_get_qtimer_count():0u;
+                        const float r=apx_add_ssq(p->a[op0->a].data,p->a[op0->b].data,
+                                                  (const float *)rw->data,op0->c,p->eps);
+                        const uint64_t _t1=__builtin_expect(p->prof_decode,0)?HAP_perf_get_qtimer_count():0u;
+                        const int arc=apx_hvx_linear_rows_tile_argmax(
+                            p->a[op0->a].data,(const float *)rw->data,r,nw->data,
+                            nw->cols,nw->rows,nw->type,5u,&fused_argmax_idx);
+                        if(__builtin_expect(p->prof_decode,0)){
+                            apx_prof[9]+=_t1-_t0;
+                            apx_prof[10]+=HAP_perf_get_qtimer_count()-_t1;
+                        }
+                        if(arc==5)return 5;
+                        if(arc==0){fused_argmax=1;i+=3u;continue;}
+                    }
+                    /* 1d: Add+RMS + single linear_rows */
+                    if(rw&&nw&&nw->data&&(nw->type==APX_Q4_K||nw->type==APX_Q6_K)){
+                        const uint64_t _t0=__builtin_expect(p->prof_decode,0)?HAP_perf_get_qtimer_count():0u;
+                        const float r=apx_add_ssq(p->a[op0->a].data,p->a[op0->b].data,
+                                                  (const float *)rw->data,op0->c,p->eps);
+                        const uint64_t _t1=__builtin_expect(p->prof_decode,0)?HAP_perf_get_qtimer_count():0u;
+                        apx_hvx_linear_rows_tile_pack_run(
+                            p->a[nx->a].data,p->a[op0->a].data,(const float *)rw->data,r,
+                            nw->data,nw->cols,nw->rows,nw->type,5u);
+                        if(__builtin_expect(p->prof_decode,0)){
+                            apx_prof[9]+=_t1-_t0;
+                            apx_prof[i+2u>=p->suffix?10u:(nw->cols>2048u?5u:3u)]+=HAP_perf_get_qtimer_count()-_t1;
+                        }
+                        i+=3u;
+                        continue;
+                    }
+                }
+            }
+            /* Pattern 2: Layer-0 APX_RMS + multi linear_rows (QKV) */
+            if(op0->code==APX_RMS && i+1u<limit){
+                const struct apx_inst *nx=&p->op[i+1u];
+                if(nx->code==APX_LINEAR_ROWS&&nx->d==5u&&nx->b==op0->a){
+                    const struct apx_weight *rw=wt(p,op0->c);
+                    const struct apx_weight *nw=wt(p,nx->c);
+                    unsigned cnt=1u;
+                    if(rw&&nw&&nw->data&&(nw->type==APX_Q4_K||nw->type==APX_Q6_K)){
+                        while(cnt<APX_TILE_MULTI_MAX&&i+1u+cnt<limit){
+                            const struct apx_inst *op=&p->op[i+1u+cnt];
+                            if(op->code!=APX_LINEAR_ROWS||op->d!=5u||op->b!=nx->b)break;
+                            const struct apx_weight *w=wt(p,op->c);
+                            if(!w||!w->data||w->cols!=nw->cols||
+                               (w->type!=APX_Q4_K&&w->type!=APX_Q6_K))break;
+                            unsigned dup=0;
+                            for(unsigned k=0;k<cnt;k++)
+                                if(p->op[i+1u+k].a==op->a){dup=1;break;}
+                            if(dup)break;
+                            ++cnt;
+                        }
+                    }
+                    if(cnt>=2u){
+                        struct apx_tile_spec specs[APX_TILE_MULTI_MAX];
+                        for(unsigned k=0;k<cnt;k++){
+                            const struct apx_inst *op=&p->op[i+1u+k];
+                            const struct apx_weight *w=wt(p,op->c);
+                            specs[k]=(struct apx_tile_spec){p->a[op->a].data,w->data,
+                                                            w->cols,w->rows,w->type,5u};
+                        }
+                        const uint64_t _t0=__builtin_expect(p->prof_decode,0)?HAP_perf_get_qtimer_count():0u;
+                        const float r=apx_rms_ssq(p->a[op0->b].data,(const float *)rw->data,
+                                                  op0->d,p->eps);
+                        const uint64_t _t1=__builtin_expect(p->prof_decode,0)?HAP_perf_get_qtimer_count():0u;
+                        apx_hvx_linear_rows_tile_multi_rms(p->a[op0->b].data,
+                                                           (const float *)rw->data,r,specs,cnt);
+                        if(__builtin_expect(p->prof_decode,0)){
+                            apx_prof[1]+=_t1-_t0;
+                            apx_prof[cnt==3u?2u:(cnt==2u?4u:5u)]+=HAP_perf_get_qtimer_count()-_t1;
+                        }
+                        i+=1u+cnt;
+                        continue;
+                    }
+                }
+            }
+            /* Pattern 3: Standalone layout5 Attn_O (pack overlapped behind first UDMA) */
+            if(op0->code==APX_LINEAR_ROWS&&op0->d==5u&&i<p->suffix){
+                const struct apx_weight *w0=wt(p,op0->c);
+                if(w0&&w0->data&&w0->cols==2048u&&w0->rows==2048u&&
+                   (w0->type==APX_Q4_K||w0->type==APX_Q6_K)){
+                    const uint64_t _t0=__builtin_expect(p->prof_decode,0)?HAP_perf_get_qtimer_count():0u;
+                    apx_hvx_linear_rows_tile_pack_run(
+                        p->a[op0->a].data,p->a[op0->b].data,NULL,0.0f,
+                        w0->data,w0->cols,w0->rows,w0->type,5u);
+                    if(__builtin_expect(p->prof_decode,0))
+                        apx_prof[3]+=HAP_perf_get_qtimer_count()-_t0;
+                    i++;
+                    continue;
+                }
+            }
+            /* Pattern 4: Standalone lm_head with APX_ARGMAX_LOGITS */
+            if(op0->code==APX_LINEAR_ROWS&&op0->d==5u&&
+               is_last&&limit==p->no&&all==APX_ARGMAX_LOGITS&&
+               i==p->no-1u&&op0->a==p->output){
+                const struct apx_weight *w0=wt(p,op0->c);
+                if(w0&&w0->data&&(w0->type==APX_Q4_K||w0->type==APX_Q6_K)){
+                    const uint64_t _t0=__builtin_expect(p->prof_decode,0)?HAP_perf_get_qtimer_count():0u;
+                    const int arc=apx_hvx_linear_rows_tile_argmax(
+                        p->a[op0->b].data,NULL,0.0f,w0->data,
+                        w0->cols,w0->rows,w0->type,5u,&fused_argmax_idx);
+                    if(__builtin_expect(p->prof_decode,0))
+                        apx_prof[10]+=HAP_perf_get_qtimer_count()-_t0;
+                    if(arc==5)return 5;
+                    if(arc==0){fused_argmax=1;i++;continue;}
+                }
+            }
             unsigned cnt=0;
             if(op0->code==APX_LINEAR_ROWS&&is_tile_layout(op0->d)){
                 const struct apx_weight *w0=wt(p,op0->c);
@@ -1079,6 +1285,11 @@ int apx_graph_eval_window(struct apx_plan *p,const uint32_t *ids,unsigned n,unsi
             const uint64_t _at0=__builtin_expect(p->prof_decode,0)?HAP_perf_get_qtimer_count():0u;
 #endif
             if(all==APX_ARGMAX_LOGITS){
+#ifdef __hexagon__
+                if(fused_argmax){
+                    memcpy(dst,&fused_argmax_idx,4);
+                }else
+#endif
                 if(argmax_output(p,dst))return 5;
                 dst+=4;
             }else{

@@ -1623,17 +1623,24 @@ impl Runtime {
         self.poisoned = true;
         if n_win <= 1 {
             let wire = self.base_wire(mode, false);
-            let mut req = words(&[ABI, wire, count, self.pos]);
-            req.extend(words(ids));
-            let rc = unsafe {
-                apx_run(
-                    self.h,
-                    req.as_ptr(),
-                    req.len() as i32,
-                    self.response.as_mut_ptr(),
-                    36,
-                )
+            let mut req = [0u8; 20];
+            req[0..4].copy_from_slice(&ABI.to_le_bytes());
+            req[4..8].copy_from_slice(&wire.to_le_bytes());
+            req[8..12].copy_from_slice(&count.to_le_bytes());
+            req[12..16].copy_from_slice(&self.pos.to_le_bytes());
+            req[16..20].copy_from_slice(&ids[0].to_le_bytes());
+            let mut req_vec: Option<Vec<u8>> = None;
+            let (ptr, len) = if count == 1 {
+                (req.as_ptr(), 20i32)
+            } else {
+                let mut v = words(&[ABI, wire, count, self.pos]);
+                v.extend(words(ids));
+                let l = v.len() as i32;
+                req_vec = Some(v);
+                (req_vec.as_ref().unwrap().as_ptr(), l)
             };
+            let rc = unsafe { apx_run(self.h, ptr, len, self.response.as_mut_ptr(), 36) };
+            drop(req_vec);
             if rc == 5 {
                 return Err(Error::Contract("non-finite DSP output"));
             }

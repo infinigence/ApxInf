@@ -40,6 +40,9 @@ void apx_compact_convert_rows(const uint8_t *src, uint8_t *dst, unsigned type, u
 void apx_linear_compact_host(float *out, const float *x, const uint8_t *w, unsigned cols,
                              unsigned type, unsigned first_row, unsigned end_row);
 #endif
+/* Fused single-token Add+SSQ / RMS-SSQ returning rsqrt(mean(x^2)+eps). */
+float apx_add_ssq(float *dst, const float *src, const float *w_rms, unsigned n, float eps);
+float apx_rms_ssq(const float *x, const float *w_rms, unsigned n, float eps);
 #if defined(APX_HVX)
 // VTCM broadcast activation pack and VTCM+UDMA double-buffered tile kernel
 // (single token and multi-token batch). They are called by the HVX pool.
@@ -52,6 +55,47 @@ void apx_tile_pack_vtcm_flat(const float *x, unsigned cols, void *vtcm_base,
                              size_t act_stride, unsigned tokens,
                              unsigned x_stride, unsigned unit0, unsigned unit1,
                              unsigned layout);
+__attribute__((visibility("hidden")))
+void apx_tile_pack_vtcm_flat_ex(const float *x, unsigned cols, void *vtcm_base,
+                                size_t act_stride, unsigned tokens,
+                                unsigned x_stride, unsigned unit0, unsigned unit1,
+                                unsigned layout, int need_q6);
+__attribute__((visibility("hidden")))
+void apx_tile_rms_pack_vtcm_flat(const float *x, const float *w_rms, float rms_r,
+                                 unsigned cols, void *vtcm_base,
+                                 unsigned unit0, unsigned unit1,
+                                 unsigned layout, int need_q6);
+/* Optional collaborative pack performed in the shadow of the first weight UDMA. */
+struct apx_tile_pack_hook {
+    const float *x;
+    const float *w_rms; /* NULL for plain pack, non-NULL for fused RMS+pack */
+    float rms_r;
+    unsigned cols;
+    unsigned layout;
+    int need_q6;
+    void *act_dst;
+    unsigned u0, u1;
+    uint32_t *done_cnt;
+    unsigned total_lanes;
+};
+/* Optional fused argmax accumulator for Decode lm_head (all == APX_ARGMAX_LOGITS). */
+struct apx_tile_argmax_out {
+    uint32_t idx;
+    float val;
+    int bad;
+};
+__attribute__((visibility("hidden")))
+int apx_compact_linear_vtcm_ex(float *out, const uint8_t *actv, const uint8_t *w,
+                               unsigned cols, unsigned type, unsigned first, unsigned end,
+                               void *vtcm_slot, unsigned lane,
+                               const struct apx_tile_pack_hook *hook,
+                               struct apx_tile_argmax_out *amax_out);
+__attribute__((visibility("hidden")))
+int apx_compact_gate_up_swiglu_pack(uint8_t *act_down, const uint8_t *act_in,
+                                    const uint8_t *w_gate, const uint8_t *w_up,
+                                    unsigned cols, unsigned first, unsigned end,
+                                    void *vtcm_slot, unsigned lane, int down_need_q6,
+                                    const struct apx_tile_pack_hook *hook);
 __attribute__((visibility("hidden")))
 int apx_tile_linear_vtcm(float *out, const uint8_t *actv, const uint8_t *w,
                          unsigned cols, unsigned type, unsigned first, unsigned end,

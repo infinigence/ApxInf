@@ -359,7 +359,7 @@ static _Alignas(128) float d3_split_sum[6][32];
 
 static inline int d3_gqa_split_eligible(unsigned hq, unsigned hk, unsigned d,
                                         unsigned visible, unsigned lanes) {
-    return d == 128u && hq == 16u && hk == 2u && lanes == 6u && visible >= 24u;
+    return d == 128u && hq == 16u && hk == 2u && lanes == 6u && visible >= 192u;
 }
 
 static inline float d3_scalar_expf(float x) {
