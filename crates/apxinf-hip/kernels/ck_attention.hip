@@ -102,6 +102,94 @@ extern "C" int apxinf_hip_ck_attention_supported(int dtype, int head_dim, int qu
 // `q_heads * head_dim` (contiguous), or wider when q is a column section of a
 // packed `[rows, q_width + 2 * kv_width]` projection. `out` is always
 // contiguous; q's batch stride is derived as `q_tokens * q_token_stride`.
+// `apxinf_hip_ck_attention` with the per-row log-sum-exp exported:
+// lse[(batch * q_heads + head) * q_tokens + row] in f32. Only the d128 masked
+// and unmasked batch (non-group) QRKSVS instantiations carry an LSE variant;
+// other geometries return kUnsupported and the caller falls back.
+extern "C" int apxinf_hip_ck_attention_lse(int dtype, const void* q, const void* k,
+                                           const void* v, void* out, void* lse, int batch,
+                                           int q_tokens, int q_heads, int kv_heads,
+                                           int head_dim, int kv_tokens,
+                                           long long kv_batch_stride,
+                                           long long kv_token_stride,
+                                           long long q_token_stride, float scale,
+                                           int query_start, void* stream) {
+  if (dtype != kDTypeBF16) return kUnsupported;
+  if (head_dim != 128) return kUnsupported;
+  if (ck_mask_type(query_start, q_tokens, kv_tokens) < 0 && query_start != -1)
+    return kUnsupported;
+  if (batch != 1 || lse == nullptr) return kUnsupported;
+  const auto fits_int32 = [](long long v) {
+    return v >= 0 && v <= static_cast<long long>(std::numeric_limits<int>::max());
+  };
+  if (!fits_int32(q_token_stride) || !fits_int32(kv_token_stride) ||
+      !fits_int32(kv_batch_stride) ||
+      !fits_int32(static_cast<long long>(q_tokens) * q_token_stride)) {
+    return kUnsupported;
+  }
+
+  fmha_fwd_traits traits{};
+  traits.hdim_q = head_dim;
+  traits.hdim_v = head_dim;
+  traits.data_type = "bf16";
+  traits.is_group_mode = false;
+  traits.is_v_rowmajor = true;
+  traits.has_logits_soft_cap = false;
+  const int mask = ck_mask_type(query_start, q_tokens, kv_tokens);
+  traits.mask_type = static_cast<mask_enum>(mask);
+  traits.bias_type = bias_enum::no_bias;
+  traits.has_lse = true;
+  traits.has_dropout = false;
+  traits.qscale_type = quant_scale_enum::no_scale;
+
+  fmha_fwd_args args{};
+  args.q_ptr = const_cast<void*>(q);
+  args.k_ptr = const_cast<void*>(k);
+  args.v_ptr = const_cast<void*>(v);
+  args.o_ptr = out;
+  args.lse_ptr = lse;
+  args.seqlen_q = q_tokens;
+  args.seqlen_k = kv_tokens;
+  args.batch = batch;
+  args.max_seqlen_q = q_tokens;
+  args.hdim_q = head_dim;
+  args.hdim_v = head_dim;
+  args.nhead_q = q_heads;
+  args.nhead_k = kv_heads;
+  args.scale_s = scale;
+  args.logits_soft_cap = 0.0f;
+  args.stride_q = static_cast<ck_tile::index_t>(q_token_stride);
+  args.stride_o = q_heads * head_dim;
+  args.stride_k = static_cast<ck_tile::index_t>(kv_token_stride);
+  args.stride_v = static_cast<ck_tile::index_t>(kv_token_stride);
+  args.nhead_stride_q = head_dim;
+  args.nhead_stride_o = head_dim;
+  args.nhead_stride_k = head_dim;
+  args.nhead_stride_v = head_dim;
+  // LSE layout: [batch, head, row] with head-major strides.
+  args.nhead_stride_lse = q_tokens;
+  args.batch_stride_q = static_cast<ck_tile::index_t>(q_tokens) *
+                        static_cast<ck_tile::index_t>(q_token_stride);
+  args.batch_stride_o = q_tokens * q_heads * head_dim;
+  args.batch_stride_k = static_cast<ck_tile::index_t>(kv_batch_stride);
+  args.batch_stride_v = static_cast<ck_tile::index_t>(kv_batch_stride);
+  args.batch_stride_lse = q_heads * q_tokens;
+  args.window_size_left = -1;
+  args.window_size_right = mask == 0 ? -1 : 0;
+  args.sink_size = 0;
+  args.mask_type = mask;
+
+  const ck_tile::stream_config config{static_cast<hipStream_t>(stream), false};
+  float elapsed = 0.f;
+  try {
+    elapsed = fmha_fwd(traits, args, config);
+  } catch (...) {
+    return kUnsupported;
+  }
+  if (elapsed < 0.f) return kUnsupported;
+  return 0;
+}
+
 extern "C" int apxinf_hip_ck_attention(int dtype, const void* q, const void* k,
                                        const void* v, void* out, int batch, int q_tokens,
                                        int q_heads, int kv_heads, int head_dim,
