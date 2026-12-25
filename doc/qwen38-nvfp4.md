@@ -196,7 +196,7 @@ Recipe-set SHA256:
 
 Task accuracy and tensor numerical agreement are separate checks.
 [GPQA Diamond](https://github.com/idavidrein/gpqa) completed all **198 questions: 96/198 (48.48%)**, thinking enabled with checkpoint
-xhigh effort and the current **8192-token prompt+output capacity**. Per-question
+xhigh effort and an **8192-token prompt+output capacity**. Per-question
 output budgets are 5351–8054 tokens. There are 98 length-limited responses and
 97 unfinished thinking spans; unfinished thinking has no final answer and scores
 zero. This score is not a 64K-output evaluation or a qualification of general
@@ -221,8 +221,9 @@ measured results.
 
 ## Limitations
 
-- Batch 1, text and up to 16 still images; prompt + generation bounded by the KV capacity fixed
-  at load (`max_seq_len`, minimum 4096).
+- Batch 1, text and up to 16 still images. Prompt and generation share the KV
+  capacity fixed at load. Both `generate` and `serve` default to 4096 tokens and support
+  `--max-kv-cache-capacity` to select a different capacity.
 - Video is not supported. Visual execution uses one prepared dense-attention
   traversal per image, rather than a fused variable-length multi-image kernel.
 - Validated on sm_110 only.

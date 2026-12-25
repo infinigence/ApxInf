@@ -13,7 +13,7 @@ use apxinf_core::{
 };
 use apxinf_loader::safetensors;
 
-use crate::llm_trait::{LlmCapabilities, LlmInput, LlmTrait};
+use crate::llm_trait::{LlmCapabilities, LlmInput, LlmTrait, DEFAULT_KV_CACHE_CAPACITY};
 #[cfg(feature = "cuda")]
 use crate::accelerator::downcast_cuda_new as cuda_backend;
 use crate::accelerator::create_backend;
@@ -34,6 +34,7 @@ pub struct GeneralQwen3VL {
     lm_head: Tensor,
     backend: Arc<dyn Backend>,
     kv: Box<dyn KvCache>,
+    kv_capacity: usize,
     /// mRoPE position delta set after a multimodal prefill. For decode
     /// tokens, the mRoPE position = linear_position + rope_delta. 0 for
     /// text-only (no image). Matches HF's `rope_deltas`.
@@ -72,13 +73,15 @@ impl GeneralQwen3VL {
         device: Device,
     ) -> Result<Self> {
         let backend = create_backend(device)?;
-        Self::from_weights_with_backend(config, tensors, backend)
+        let kv_capacity = config.text.max_position_embeddings.min(DEFAULT_KV_CACHE_CAPACITY);
+        Self::from_weights_with_backend(config, tensors, backend, kv_capacity)
     }
 
     pub(crate) fn from_weights_with_backend(
         config: Qwen3VLConfig,
         tensors: HashMap<String, Tensor>,
         backend: Arc<dyn Backend>,
+        kv_capacity: usize,
     ) -> Result<Self> {
         let weights = Qwen3VLTextWeights::from_map(&config, tensors.clone())?;
         let vision_weights = Qwen3VLVisionWeights::from_map(&config, tensors)?;
@@ -104,7 +107,7 @@ impl GeneralQwen3VL {
             config.text.n_layers,
             config.text.n_kv_heads,
             config.text.head_dim,
-            config.text.max_position_embeddings.min(4096),
+            kv_capacity,
         );
 
         // Create the CUDA decode graph if the backend is CUDA and the
@@ -114,7 +117,7 @@ impl GeneralQwen3VL {
             use apxinf_core::DType;
             let dtype = weights.token_embedding.dtype();
             if dtype == DType::BF16 {
-                let cfg = Self::decode_graph_cfg(&config, dtype);
+                let cfg = Self::decode_graph_cfg(&config, dtype, kv_capacity);
                 cuda_backend(&*backend)
                     .map(|cb| super::decode_graph::Qwen3VLDecodeGraph::new(cb, cfg))
                     .transpose()?
@@ -124,7 +127,7 @@ impl GeneralQwen3VL {
         };
 
         Ok(Self {
-            config, weights, vision_weights, lm_head, backend, kv,
+            config, weights, vision_weights, lm_head, backend, kv, kv_capacity,
             input_contract: None,
             rope_delta: 0,
             #[cfg(feature = "cuda")]
@@ -135,6 +138,7 @@ impl GeneralQwen3VL {
     #[cfg(feature = "cuda")]
     fn decode_graph_cfg(
         config: &Qwen3VLConfig, dtype: apxinf_core::DType,
+        kv_capacity: usize,
     ) -> super::decode_graph::Qwen3VLDecodeGraphConfig {
         let tc = &config.text;
         super::decode_graph::Qwen3VLDecodeGraphConfig {
@@ -145,7 +149,7 @@ impl GeneralQwen3VL {
             hidden_size: tc.hidden_size,
             intermediate_size: tc.intermediate_size,
             vocab_size: tc.vocab_size,
-            max_seq_len: tc.max_position_embeddings.min(4096),
+            max_seq_len: kv_capacity,
             rope_theta: tc.rope_theta,
             mrope_section: tc.mrope_section,
             rms_norm_eps: tc.rms_norm_eps,
@@ -237,6 +241,7 @@ impl GeneralQwen3VL {
         if seq_len == 0 {
             return Err(Error::Other("prefill: empty token_ids".into()));
         }
+        crate::llm_trait::validate_kv_capacity(self.kv.seq_len(), seq_len, self.kv_capacity)?;
         if grid_thw.is_empty() {
             return Err(Error::Other(
                 "Qwen3-VL image input requires at least one grid_thw entry".into(),
@@ -398,11 +403,11 @@ impl GeneralQwen3VL {
         let attn_out = if seq_len == 1 {
             b.sdpa_decode(&q, &mut *self.kv, layer_idx,
                           n_heads, n_kv_heads, head_dim, kv_len,
-                          tc.max_position_embeddings.min(4096))?
+                          self.kv_capacity)?
         } else {
             b.sdpa_prefill(&q, &mut *self.kv, layer_idx,
                            n_heads, n_kv_heads, head_dim, kv_len,
-                           tc.max_position_embeddings.min(4096))?
+                           self.kv_capacity)?
         };
 
         // Output projection + residual.
@@ -439,6 +444,12 @@ impl LlmTrait for GeneralQwen3VL {
         if seq_len == 0 {
             return Err(Error::Other("forward: empty token_ids".into()));
         }
+        // Eager appends use the live cursor, while graph decode also takes start_pos.
+        crate::llm_trait::validate_kv_capacity(
+            self.kv.seq_len().max(start_pos as usize),
+            seq_len,
+            self.kv_capacity,
+        )?;
 
         let _decode_range = crate::profiling::trace::range(if seq_len == 1 { "decode" } else { "prefill" });
 
@@ -503,7 +514,7 @@ impl LlmTrait for GeneralQwen3VL {
     }
 
     fn sequence_capacity(&self) -> Option<usize> {
-        Some(self.config.text.max_position_embeddings.min(4096))
+        Some(self.kv_capacity)
     }
 
     fn backend(&self) -> &dyn Backend {

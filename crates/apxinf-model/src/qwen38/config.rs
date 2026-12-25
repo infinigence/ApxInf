@@ -21,9 +21,6 @@ pub(crate) const HEAD_DIM: usize = 256;
 pub(crate) const ROPE_THETA: f32 = 1.0e7;
 pub(crate) const PARTIAL_ROTARY: f32 = 0.25;
 pub(crate) const MROPE_SECTION: [usize; 3] = [11, 11, 10];
-// The generic loader does not currently read max_position_embeddings from the
-// nested Qwen3.5 text_config, so keep enough cache for full-resolution images.
-pub(crate) const MIN_KV_CAPACITY: usize = 8192;
 
 // Multimodal token ids from the shipped Qwen3.5-27B checkpoint.
 pub(crate) const IMAGE_TOKEN_ID: u32 = 248056;

@@ -63,6 +63,11 @@ enum Commands {
         #[arg(long)]
         max_tokens: Option<usize>,
 
+        /// Prompt plus generation capacity for Llama, Qwen3-VL and CUDA Qwen38
+        /// (default: 4096 or the smaller checkpoint limit).
+        #[arg(long)]
+        max_kv_cache_capacity: Option<usize>,
+
         /// Explicitly enable random categorical sampling.
         #[arg(long, conflicts_with = "greedy")]
         sample: bool,
@@ -318,8 +323,13 @@ enum Commands {
         max_input_tokens: usize,
 
         /// Maximum generated tokens accepted per request
-        #[arg(long, default_value_t = 1024)]
+        #[arg(long, default_value_t = 2048)]
         max_output_tokens: usize,
+
+        /// Prompt plus generation capacity for Llama, Qwen3-VL and CUDA Qwen38
+        /// (default: 4096 or the smaller checkpoint limit).
+        #[arg(long)]
+        max_kv_cache_capacity: Option<usize>,
 
         /// Enable measured operator autotuning on recipe misses. Use only for
         /// an explicit warmup pass, then restart serving without this flag.
@@ -349,6 +359,7 @@ fn main() {
             prompt,
             image,
             max_tokens,
+            max_kv_cache_capacity,
             sample,
             greedy,
             temperature,
@@ -384,6 +395,7 @@ fn main() {
                 &prompt,
                 image.as_ref(),
                 max_tokens,
+                max_kv_cache_capacity,
                 !no_eos_stop,
                 system.as_deref(),
                 device,
@@ -544,10 +556,15 @@ fn main() {
             log_timing,
             max_input_tokens,
             max_output_tokens,
+            max_kv_cache_capacity,
             autotune,
             tuning_dir,
         } => {
-            if queue_capacity == 0 || max_input_tokens == 0 || max_output_tokens == 0 {
+            if queue_capacity == 0
+                || max_input_tokens == 0
+                || max_output_tokens == 0
+                || max_kv_cache_capacity == Some(0)
+            {
                 eprintln!("queue and token limits must be positive");
                 std::process::exit(1);
             }
@@ -594,6 +611,7 @@ fn main() {
                 model_variant,
                 encoder_cache_budget_bytes,
                 text_weight_dtype,
+                max_kv_cache_capacity,
                 assets,
                 autotune,
                 tuning_path: tuning_dir,
@@ -764,6 +782,29 @@ mod device_tests {
     }
 
     #[test]
+    fn generate_distinguishes_kv_capacity_from_output_limit() {
+        for capacity in [None, Some(8192)] {
+            let mut args = vec![
+                "apxinf", "generate", "--model", "/checkpoint", "--prompt", "hello",
+                "--max-tokens", "4100",
+            ];
+            if capacity.is_some() {
+                args.extend(["--max-kv-cache-capacity", "8192"]);
+            }
+            let Commands::Generate {
+                max_kv_cache_capacity,
+                max_tokens,
+                ..
+            } = Cli::try_parse_from(args).unwrap().command
+            else {
+                panic!("expected generate command");
+            };
+            assert_eq!(max_kv_cache_capacity, capacity);
+            assert_eq!(max_tokens, Some(4100));
+        }
+    }
+
+    #[test]
     fn accepts_explicit_family_and_variant() {
         let cli = Cli::try_parse_from([
             "apxinf",
@@ -794,6 +835,19 @@ mod device_tests {
 
     #[cfg(feature = "server")]
     #[test]
+    fn serving_default_output_limit() {
+        let cli = Cli::try_parse_from(["apxinf", "serve", "--model", "/checkpoint"]).unwrap();
+        let Commands::Serve {
+            max_output_tokens, ..
+        } = cli.command
+        else {
+            panic!("expected serve command");
+        };
+        assert_eq!(max_output_tokens, 2048);
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
     fn serving_cli_keeps_generic_model_loading_options() {
         let cli = Cli::try_parse_from([
             "apxinf",
@@ -816,6 +870,8 @@ mod device_tests {
             "32",
             "--max-output-tokens",
             "4",
+            "--max-kv-cache-capacity",
+            "8192",
             "--autotune",
             "--tuning-dir",
             "/recipes",
@@ -830,6 +886,7 @@ mod device_tests {
             queue_capacity,
             max_input_tokens,
             max_output_tokens,
+            max_kv_cache_capacity,
             autotune,
             tuning_dir,
             ..
@@ -849,6 +906,7 @@ mod device_tests {
             (queue_capacity, max_input_tokens, max_output_tokens),
             (2, 32, 4)
         );
+        assert_eq!(max_kv_cache_capacity, Some(8192));
         assert!(autotune);
         assert_eq!(tuning_dir, Some(std::path::PathBuf::from("/recipes")));
     }
@@ -1217,6 +1275,7 @@ fn run_generate(
     prompt: &str,
     image_path: Option<&PathBuf>,
     max_tokens: Option<usize>,
+    max_kv_cache_capacity: Option<usize>,
     eos_stop: bool,
     system_prompt: Option<&str>,
     device: Device,
@@ -1236,6 +1295,9 @@ fn run_generate(
     println!("apxinf — LLM/VLM inference engine");
     println!();
 
+    if max_kv_cache_capacity == Some(0) {
+        return Err("--max-kv-cache-capacity must be positive".into());
+    }
     let mut asset_map = std::collections::BTreeMap::new();
     for (name, path) in assets {
         if asset_map.insert(name.clone(), path.clone()).is_some() {
@@ -1322,6 +1384,7 @@ fn run_generate(
         model_name: Some(model_name.clone()),
         model_variant: model_variant.map(str::to_owned),
         assets: asset_map,
+        max_kv_cache_capacity,
         text_weight_dtype,
         generation_config: GenerationConfigSource::from_cli_value(generation_config),
         generation_overrides,
