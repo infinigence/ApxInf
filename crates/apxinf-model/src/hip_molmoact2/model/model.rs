@@ -632,9 +632,9 @@ impl HipMolmoAct2Model {
             } else {
                 native::gemm_strided_c(&self.ctx, &normed, &layer.qkv.weight, &qkv, qkv_stride)?;
             }
-            let q = column_view(&qkv, token_count, qkv_stride, 0, t.q_width())?;
-            let k_raw = column_view(&qkv, token_count, qkv_stride, t.q_width(), t.kv_width())?;
-            let value = column_view(&qkv, token_count, qkv_stride, t.q_width() + t.kv_width(), t.kv_width())?;
+            let q = native::column_view(&qkv, token_count, qkv_stride, 0, t.q_width())?;
+            let k_raw = native::column_view(&qkv, token_count, qkv_stride, t.q_width(), t.kv_width())?;
+            let value = native::column_view(&qkv, token_count, qkv_stride, t.q_width() + t.kv_width(), t.kv_width())?;
 
             // Qwen3 order: per-head RMSNorm over `head_dim`, then RoPE. The
             // section split puts every frequency pair on the sequence axis,
@@ -652,7 +652,7 @@ impl HipMolmoAct2Model {
                 arena.tensor(vec![token_count, t.kv_width()], DType::BF16)?
             } else {
                 let key_slab = arena.tensor(vec![token_count, key_stride], DType::BF16)?;
-                column_view(&key_slab, token_count, key_stride, 0, t.kv_width())?
+                native::column_view(&key_slab, token_count, key_stride, 0, t.kv_width())?
             };
             let key_rows = key_view.reshape(vec![token_count * t.num_kv_heads, t.head_dim])?;
             // The table path serves the vec kernel's shapes; anything else
@@ -853,8 +853,8 @@ impl HipMolmoAct2Model {
         let mut raw_k_views = Vec::with_capacity(layers);
         let mut raw_v_views = Vec::with_capacity(layers);
         for i in 0..layers {
-            raw_k_views.push(row_view(&raw_k_all, i * token_count, token_count, a.hidden_size)?);
-            raw_v_views.push(row_view(&raw_v_all, i * token_count, token_count, a.hidden_size)?);
+            raw_k_views.push(native::row_view(&raw_k_all, i * token_count, token_count, a.hidden_size)?);
+            raw_v_views.push(native::row_view(&raw_v_all, i * token_count, token_count, a.hidden_size)?);
         }
         let k_stride = kv.first().map_or(a.context_width, |l| l.key_row_stride);
         let v_stride = kv.first().map_or(a.context_width, |l| l.value_row_stride);
@@ -949,7 +949,7 @@ impl HipMolmoAct2Model {
             let mut packed_kv = Vec::with_capacity(layers);
             let mut projected = Vec::with_capacity(layers);
             for i in 0..layers {
-                packed_kv.push(row_view(&kv_pack_all, i, 1, layer_elems)?);
+                packed_kv.push(native::row_view(&kv_pack_all, i, 1, layer_elems)?);
                 projected.push(LayerKv {
                     key: raw_k_views[i].clone(),
                     value: raw_v_views[i].clone(),
@@ -981,8 +981,8 @@ impl HipMolmoAct2Model {
 
         let mut projected = Vec::with_capacity(layers);
         for i in 0..layers {
-            let key = row_view(&key_all, i * token_count, token_count, a.hidden_size)?;
-            let value = row_view(&val_all, i * token_count, token_count, a.hidden_size)?;
+            let key = native::row_view(&key_all, i * token_count, token_count, a.hidden_size)?;
+            let value = native::row_view(&val_all, i * token_count, token_count, a.hidden_size)?;
             projected.push(LayerKv { key, value, key_row_stride: a.hidden_size, value_row_stride: a.hidden_size });
         }
         Ok(ActionContext { kv: projected, packed_kv: None })
@@ -1130,9 +1130,9 @@ impl HipMolmoAct2Model {
                 _ => false,
             };
             if !fused_self_ok {
-                let q = column_view(&qkv, horizon, fused, 0, width)?;
-                let k_raw = column_view(&qkv, horizon, fused, width, width)?;
-                let value = column_view(&qkv, horizon, fused, 2 * width, width)?;
+                let q = native::column_view(&qkv, horizon, fused, 0, width)?;
+                let k_raw = native::column_view(&qkv, horizon, fused, width, width)?;
+                let value = native::column_view(&qkv, horizon, fused, 2 * width, width)?;
                 let q_rows = q.reshape(vec![horizon * a.num_heads, a.head_dim])?;
                 let k_rows = k_raw.reshape(vec![horizon * a.num_heads, a.head_dim])?;
                 let q_rotated_rows =
@@ -1634,92 +1634,6 @@ fn ones_row(ctx: &HipContext, width: usize) -> Result<Tensor> {
     let values = vec![bf16::from_f32(1.0); width];
     let host = Tensor::from_bf16(vec![width], &values)?;
     ctx.to_device(&host)
-}
-
-/// A `[rows, width]` view of `column_offset..column_offset + width` columns of
-/// a `[rows, fused]` packed tensor, without copying: the same device memory,
-/// a handle whose extent is the viewed slice. Downstream `ctx.ptr` checks
-/// pass because the slice's bytes are no larger than the view's extent, and
-/// every kernel that consumes the view must be told the *packed* row stride
-/// — `Tensor` itself still claims a dense `[rows, width]` layout.
-///
-/// SAFETY: the caller keeps `packed` alive for the view's lifetime (the arena
-/// does here — the view is dropped before the next `arena.reset`).
-fn row_view(packed: &Tensor, row_offset: usize, rows: usize, width: usize) -> Result<Tensor> {
-    use apxinf_core::storage::{GpuStorageHandle, Storage};
-    let device = packed.device();
-    let Storage::Gpu { handle, .. } = packed.storage() else {
-        return Err(Error::DeviceMismatch {
-            expected: device,
-            got: apxinf_core::Device::Cpu,
-        });
-    };
-    let element = DType::BF16.size_in_bytes();
-    let view_handle = unsafe {
-        GpuStorageHandle::from_raw_parts(
-            handle.ptr() + row_offset * width * element,
-            rows * width * element,
-            handle.owner().cloned(),
-        )
-    };
-    let tensor = unsafe {
-        Tensor::from_raw_parts_unchecked(
-            apxinf_core::Shape::new(vec![rows, width]),
-            DType::BF16,
-            device,
-            Storage::Gpu {
-                handle: view_handle,
-                device,
-            },
-        )
-    };
-    Ok(tensor)
-}
-
-fn column_view(packed: &Tensor, rows: usize, fused: usize, column_offset: usize, width: usize) -> Result<Tensor> {
-    use apxinf_core::storage::{GpuStorageHandle, Storage};
-    if rows * fused != packed.numel() {
-        return Err(Error::ShapeMismatch {
-            expected: format!("[{rows}, {fused}]"),
-            got: packed.shape().to_string(),
-        });
-    }
-    let device = packed.device();
-    let Storage::Gpu { handle, .. } = packed.storage() else {
-        return Err(Error::DeviceMismatch {
-            expected: device,
-            got: apxinf_core::Device::Cpu,
-        });
-    };
-    let element = DType::BF16.size_in_bytes();
-    // The view declares the whole remainder of the parent allocation, not
-    // just the dense `rows * width` section: the strided attention entries
-    // validate row-stride addressing against the declared storage extent,
-    // and this view is how the fused qkv path hands them a column of a
-    // padded row.
-    let available = (packed.numel() - column_offset) * element;
-    // SAFETY: `ptr + offset .. ptr + offset + available` lies inside the
-    // parent allocation, whose owner the cloned handle retains.
-    let view_handle = unsafe {
-        GpuStorageHandle::from_raw_parts(
-            handle.ptr() + column_offset * element,
-            available,
-            handle.owner().cloned(),
-        )
-    };
-    // SAFETY: the view holds at least `rows * width` BF16 elements, and its
-    // shape still describes the dense section.
-    Ok(unsafe {
-        Tensor::from_raw_parts_unchecked(
-            apxinf_core::Shape::new(vec![rows, width]),
-            DType::BF16,
-            device,
-            Storage::Gpu {
-                device,
-                handle: view_handle,
-            },
-        )
-    })
 }
 
 fn build_pooling_table(

@@ -347,15 +347,7 @@ impl HipMolmoAct2Prepared {
     }
 
     fn capture(&self) -> Result<(HipGraph, Tensor)> {
-        // Capture records this forward's addresses, so it must start from the
-        // same arena base every replay starts from.
-        self.arena.reset();
-        // The forward allocates from the arena and never synchronizes or
-        // downloads; every replay is preceded by `arena.reset()`.
-        // SAFETY: the closure issues only arena-backed kernels against fixed
-        // input addresses, and nothing it reads from the host is rebuilt per
-        // call. See `HipGraph::capture` for the guarantees it cannot check.
-        unsafe { HipGraph::capture(self.model.context(), || self.forward()) }
+        HipGraph::capture_after_arena_reset(self.model.context(), &self.arena, || self.forward())
     }
 
     /// Bytes of the activation arena this plan has used at its high-water

@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use apxinf_core::{DType, Error, NormalGenerator, Result, Tensor};
 
-pub use arena::HipArena;
+pub use arena::{column_view, row_view, HipArena};
 pub use attention::{
     act_cross_attention, act_cross_attention_single, act_cross_attention_single_splitk4,
     act_cross_reset_counters, act_cross_scratch_elements, act_cross_w32_splitk4,
