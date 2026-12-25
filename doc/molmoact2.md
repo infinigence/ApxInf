@@ -152,10 +152,12 @@ capture uses the same VLM blocks, context adapter and Euler arithmetic in child 
 * The admitted SM110 profiles use a parent CUDA Graph with a vision and embedding
   prefix, twelve three-layer VLM children, twelve three-layer first-step expert
   children, and a tail for the first Euler update, the remaining steps and output.
-  Each child has a private workspace. The expert children consume K/V as the
-  corresponding VLM groups complete. Other profiles and failed segmented captures
-  use whole-model capture. If whole-model capture fails, `PreferGraph` uses
-  prepared eager and reports the reason.
+  Each child has a private workspace. The backend chains children in capture
+  order, so each first-step expert group follows the VLM group that produces
+  its K/V. The parent retains those workspaces and boundary buffers until
+  replay completes. Other profiles and failed segmented captures use whole-model
+  capture. If whole-model capture fails, `PreferGraph` uses prepared eager and
+  reports the reason.
 * On SM110, ordinary token counts without a planar SwiGLU specialization reuse
   one layer of dense BF16 scratch for the packed VLM weights (142.5 MiB per plan
   for LIBERO), rather than keeping dense copies of every layer. Unpack and GEMMs

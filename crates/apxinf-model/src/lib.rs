@@ -1,13 +1,20 @@
 //! LLM model architectures and abstractions.
 
+#![cfg_attr(not(test), deny(unsafe_code))]
+
 mod accelerator;
 pub mod asr_trait;
 pub mod auto;
+pub mod bounded_cache;
 pub mod builtin;
 pub mod cuda_cosmos_policy;
 pub mod cuda_cosmos3_edge;
 #[cfg(feature = "cuda")]
+mod cuda_encoder_cache;
+#[cfg(feature = "cuda")]
 pub mod cuda_gpt_sovits;
+#[cfg(feature = "cuda")]
+pub mod cuda_minicpm5;
 pub mod cuda_minimax_h3;
 pub mod cuda_minimax_h3_image;
 pub mod cuda_molmoact2;
@@ -53,6 +60,8 @@ pub mod cuda_qwen3_asr;
 pub mod qwen38;
 #[cfg(feature = "cuda")]
 pub mod cuda_qwen3_tts;
+#[cfg(feature = "cuda")]
+pub mod cuda_qwen35moe;
 pub mod qwen3vl;
 pub mod qwen_drive;
 pub mod registry;
@@ -102,9 +111,10 @@ pub use qwen_drive::QwenDriveConfig;
 pub use qwen_drive::QwenDriveModelRunner;
 pub use registry::{get, list, register};
 pub use vla::{
-    Action, ExecutionMode, ExecutionPolicy, ImageLayout, InferenceSpec, InitialLatent, Observation,
-    PreparationStatus, PreparedInference, VisionObservation, VlaContract, VlaMetadata, VlaRequest,
-    VlaRuntime,
+    Action, ActionContract, ActionMetadata, ActionRequest, ActionRuntime, ExecutionMode,
+    ExecutionPolicy, ImageLayout, InferenceSpec, InitialLatent, Observation, PreparationStatus,
+    PrepareEffect, PrepareEvent, PrepareState, PrepareStateMachine, PreparedInference,
+    VisionObservation, VlaContract, VlaMetadata, VlaRequest, VlaRuntime,
 };
 
 /// Self-contained FP32 CPU PI0.5 port.

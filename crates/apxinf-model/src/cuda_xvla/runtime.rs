@@ -47,9 +47,15 @@ fn load_registered(
     path: &Path,
     _device: Device,
     backend: Arc<dyn Backend>,
-    _options: &LoadOptions,
+    options: &LoadOptions,
 ) -> Result<LoadedModel> {
-    Ok(LoadedModel::Vla(Box::new(load_runtime(path, backend)?)))
+    if options.model_variant.is_some() {
+        return Err(Error::Other(
+            "model xvla does not yet support model_variant".into(),
+        ));
+    }
+    options.reject_family_overrides("xvla")?;
+    Ok(LoadedModel::Action(Box::new(load_runtime(path, backend)?)))
 }
 
 fn load_runtime(path: &Path, backend: Arc<dyn Backend>) -> Result<XvlaRuntime> {
@@ -422,7 +428,9 @@ fn run_xvla(
 
     let mut features: Vec<Option<Tensor>> = Vec::with_capacity(profile.num_views);
     let frames = DeviceBuffer::alloc(parts.bytes.len(), ctx.device_id()).map_err(Error::Cuda)?;
-    frames.copy_from_host(parts.bytes).map_err(Error::Cuda)?;
+    frames
+        .copy_from_host_on(parts.bytes, ctx.stream())
+        .map_err(Error::Cuda)?;
     let tokens = normalize_views(ctx, &frames, parts.views, side)?;
     for index in 0..parts.views {
         let view = ops::elementwise::contiguous_rows(ctx, &tokens, index * side * side, side * side)?;
@@ -499,7 +507,9 @@ impl XvlaGraphs {
 
         let raw_rgb = DeviceBuffer::alloc(parts.views * frame_bytes, ctx.device_id())
             .map_err(Error::Cuda)?;
-        raw_rgb.copy_from_host(parts.bytes).map_err(Error::Cuda)?;
+        raw_rgb
+            .copy_from_host_on(parts.bytes, ctx.stream())
+            .map_err(Error::Cuda)?;
         let view_features = (0..profile.num_views)
             .map(|_| static_tensor(ctx, &[image_tokens, hidden]))
             .collect::<Result<Vec<_>>>()?;
@@ -628,7 +638,7 @@ impl XvlaGraphs {
         backend.synchronize()?;
         self.buffers
             .raw_rgb
-            .copy_from_host(parts.bytes)
+            .copy_from_host_on(parts.bytes, backend.context().stream())
             .map_err(Error::Cuda)?;
 
         let state_dims = self.buffers.state.shape().dims().to_vec();
@@ -646,7 +656,9 @@ impl XvlaGraphs {
                 generator.generate(rng)?;
             }
         }
-        self.buffers.indices.update_rows(parts.token_ids)?;
+        self.buffers
+            .indices
+            .update_rows(backend.context(), parts.token_ids)?;
         Ok(())
     }
 

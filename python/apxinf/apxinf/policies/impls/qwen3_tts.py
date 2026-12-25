@@ -77,3 +77,6 @@ class Qwen3TtsBasePolicy:
             text, reference_text, self._waveform(reference_audio), language=language,
             max_seconds=max_seconds, repetition_penalty=repetition_penalty,
         )
+
+    # Alias matching the other policies' call verb.
+    infer = synthesize

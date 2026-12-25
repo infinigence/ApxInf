@@ -59,7 +59,7 @@ bool supports_vendor_math(const Spec& spec) {
 }
 
 bool supports_cublas(const Spec& spec) {
-  return supports_vendor_math(spec);
+  return spec.numerics != APXINF_GEMM_NUMERICS_PAIRWISE_BF16_ODD && supports_vendor_math(spec);
 }
 
 bool supports_vendor(const Spec& spec) {
@@ -403,15 +403,23 @@ bool supports_cutlass_bf16_geglu(const Spec& spec) {
 }
 
 bool supports_cutlass_bf16_swiglu_sm110(const Spec& spec) {
-  return spec.m == 3387 && spec.n == 18432 && spec.k == 2560 &&
-         spec.a_dtype == APXINF_DTYPE_BF16 &&
-         spec.b_dtype == APXINF_DTYPE_BF16 &&
-         spec.output_dtype == APXINF_DTYPE_BF16 &&
-         spec.accumulation_dtype == APXINF_DTYPE_F32 &&
-         spec.alpha_is_unit != 0 && spec.output_scale_is_unit != 0 &&
-         spec.quantization == APXINF_GEMM_QUANT_NONE &&
-         spec.semantic == APXINF_GEMM_SEMANTIC_GEMM_SWIGLU &&
-         spec.b_layout == APXINF_GEMM_LAYOUT_GATE_UP_INTERLEAVED_256;
+  const bool common =
+      spec.a_dtype == APXINF_DTYPE_BF16 &&
+      spec.b_dtype == APXINF_DTYPE_BF16 &&
+      spec.output_dtype == APXINF_DTYPE_BF16 &&
+      spec.accumulation_dtype == APXINF_DTYPE_F32 &&
+      spec.alpha_is_unit != 0 && spec.output_scale_is_unit != 0 &&
+      spec.quantization == APXINF_GEMM_QUANT_NONE &&
+      spec.semantic == APXINF_GEMM_SEMANTIC_GEMM_SWIGLU &&
+      spec.b_layout == APXINF_GEMM_LAYOUT_GATE_UP_INTERLEAVED_256;
+  // Qwen-drive: hidden 2560, intermediate 9216, M pinned at 3387 so the
+  // epilogue's predicated tail is the only way to write it.
+  const bool qwen_drive = spec.m == 3387 && spec.n == 18432 && spec.k == 2560;
+  // MiniCPM5-2B: hidden 2048, intermediate 6144. Tile-aligned M only, which is
+  // what lets the epilogue write in place and skip the staging copy.
+  const bool minicpm5 = spec.m > 0 && spec.m % kCutlassBf16SwiGluTileM == 0 &&
+                        spec.n == 12288 && spec.k == 2048;
+  return common && (qwen_drive || minicpm5);
 }
 
 void cutlass_configurations(const Spec&,
@@ -609,6 +617,9 @@ const ImplementationRegistry& registry(uint32_t semantic) {
   // Keep GEMM+bias as a separate L3 tuning domain even though its current L1
   // candidates happen to be the same vendor implementations.
   static const ImplementationRegistry gemm_bias_entries = {
+      {kProviderCustom, 2, 1, "bf16-pairwise-round-odd", WeightLayout::NK, 0, true, true, false,
+       supports_pairwise_bf16_bias, vendor_alignment, pairwise_bf16_resource_requirements,
+       one_configuration, prepare_pairwise_bf16, launch_pairwise_bf16, destroy_pairwise_bf16},
       {kProviderCublas, 1, 1, "cublas+custom-epilogue", WeightLayout::Canonical, 0, true, true, true,
        supports_cublas, vendor_alignment, cublas_resource_requirements,
        one_configuration, prepare_cublas, launch_cublas, destroy_cublas},

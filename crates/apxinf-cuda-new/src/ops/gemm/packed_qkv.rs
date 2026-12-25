@@ -47,7 +47,7 @@ impl PackedQkv {
             }
             let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
             let weight = CudaBuffer::alloc(bytes.len(), ctx.device_id()).map_err(Error::Cuda)?;
-            weight.copy_from_host(&bytes).map_err(Error::Cuda)?;
+            weight.copy_from_host_on(&bytes, ctx.stream()).map_err(Error::Cuda)?;
             Ok(Some(Self { weight }))
         }
         #[cfg(not(apxinf_segmented_attention_sm110))]

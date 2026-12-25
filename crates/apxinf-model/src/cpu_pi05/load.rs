@@ -4,7 +4,7 @@ use super::model::CpuPi05Model;
 use super::runner::CpuPi05Runner;
 use super::weights::Weights;
 use crate::auto::{LoadOptions, LoadedModel, ModelPrecision};
-use apxinf_core::{Error, Result};
+use apxinf_core::{DType, Error, Result};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -35,6 +35,18 @@ pub(crate) fn load(
             "PI0.5 CPU reference does not support CUDA tuning or quantization calibration".into(),
         ));
     }
+    if options
+        .text_weight_dtype
+        .is_some_and(|dtype| dtype != DType::F32)
+        || options.weight_layout_budget_bytes.is_some()
+        || options.d3_text_profile_limit.is_some()
+        || options.d3_text_profile_token_budget.is_some()
+        || !options.assets.is_empty()
+    {
+        return Err(Error::Other(
+            "PI0.5 CPU reference does not support text_weight_dtype overrides, CUDA layout budgets, D3 text profile budgets, or extra assets".into(),
+        ));
+    }
     let root = if path.is_dir() {
         path
     } else {
@@ -61,7 +73,8 @@ pub(crate) fn load(
         None => Weights::from_safetensors(&config, path)?,
     };
     let model = Rc::new(CpuPi05Model::new(config.clone(), weights)?);
-    Ok(LoadedModel::Vla(Box::new(CpuPi05Runner::new(
+    options.reject_family_overrides("pi05")?;
+    Ok(LoadedModel::Action(Box::new(CpuPi05Runner::new(
         config, model,
     )?)))
 }

@@ -26,7 +26,7 @@ use crate::cuda_molmoact2::backend::ops::{
 };
 use crate::cuda_molmoact2::backend::{
     attention, gather, norm, AttentionArgs, AttentionMask, AttentionPolicy,
-    CaptureCompletion, CudaBuffer, CudaContext, GatherArgs, GatherPatchGeometry, GatherSemantic, NormArgs,
+    CudaBuffer, CudaContext, GatherArgs, GatherPatchGeometry, GatherSemantic, NormArgs,
 };
 use crate::cuda_molmoact2::config::MolmoAct2Config;
 use crate::cuda_molmoact2::model::VlmState;
@@ -1025,42 +1025,6 @@ impl Bf16Blocks {
         self.qk_rope(&n, which, prep)
     }
 
-    fn prefill_qk_norm_rope(
-        &self,
-        q: (&Tensor, &Tensor),
-        k: (&Tensor, &Tensor),
-        projections: [Option<CaptureCompletion>; 3],
-        prep: &Prepared,
-    ) -> Result<(Tensor, Tensor)> {
-        let ordered = || Ok((
-            self.qk_norm_rope(q.0, q.1, Qk::Query, prep)?,
-            self.qk_norm_rope(k.0, k.1, Qk::Key, prep)?,
-        ));
-        let [Some(q_done), Some(k_done), Some(v_done)] = projections else {
-            return ordered();
-        };
-        if q_done == k_done || q_done == v_done || k_done == v_done {
-            return ordered();
-        }
-        // Record only the single-kernel staged path. Each norm reads its own
-        // live projection and immutable weights/tables, and writes a distinct
-        // live output without using arena or provider scratch.
-        let Some(q_out) = self.staged_qk_norm_rope(q.0, q.1, Qk::Query, prep)? else {
-            return ordered();
-        };
-        let q_norm_done = CaptureCompletion::current(&self.ctx)?;
-        let Some(k_out) = self.staged_qk_norm_rope(k.0, k.1, Qk::Key, prep)? else {
-            let n = self.qk_norm(k.0, k.1, Qk::Key, prep)?;
-            return Ok((q_out, self.qk_rope(&n, Qk::Key, prep)?));
-        };
-        if let (Some(q_norm_done), Some(k_norm_done)) = (q_norm_done, CaptureCompletion::current(&self.ctx)?) {
-            CaptureCompletion::record_projection_norm_join(
-                &self.ctx, [q_done, k_done, v_done], [q_norm_done, k_norm_done],
-            )?;
-        }
-        Ok((q_out, k_out))
-    }
-
     fn gather_rows(&self, table: &Tensor, ids: &Tensor, rows: usize) -> Result<Tensor> {
         let cols = table.shape().dims()[1];
         let out = self.bf(&[rows, cols])?;
@@ -1324,22 +1288,11 @@ impl Bf16Blocks {
                 Some(normalized) => normalized,
                 None => self.rms(&x, &blk.attn_norm, t.eps, prep)?,
             };
-            let completion = || {
-                if prep.grouped_prefill {
-                    CaptureCompletion::current(&self.ctx)
-                } else {
-                    Ok(None)
-                }
-            };
             let q = self.linear(&h, &blk.q)?.reshape(dims(&[tokens, t.heads, t.head_dim]))?;
-            let q_done = completion()?;
             let k = self.linear(&h, &blk.k)?.reshape(dims(&[tokens, t.kv_heads, t.head_dim]))?;
-            let k_done = completion()?;
             let v = self.linear(&h, &blk.v)?.reshape(dims(&[tokens, t.kv_heads, t.head_dim]))?;
-            let v_done = completion()?;
-            let (q_out, k_out) = self.prefill_qk_norm_rope(
-                (&q, &blk.q_norm), (&k, &blk.k_norm), [q_done, k_done, v_done], prep,
-            )?;
+            let q_out = self.qk_norm_rope(&q, &blk.q_norm, Qk::Query, prep)?;
+            let k_out = self.qk_norm_rope(&k, &blk.k_norm, Qk::Key, prep)?;
             let attn = self.bf(&[tokens, t.heads, t.head_dim])?;
             if prep.has_padding {
                 // Invalid positions are not queries of any segment; define their attention output as

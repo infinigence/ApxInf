@@ -64,8 +64,8 @@ pub(super) fn capture_segmented(
     let (prefix, embedding) = capture_child(ctx, capacities, &mut probe_bytes, || {
         model.embed_observation(rgb, plan)
     })?;
-    let mut vlm = Vec::with_capacity(GRAPH_GROUPS);
-    let mut expert = Vec::with_capacity(GRAPH_GROUPS);
+    let mut children = Vec::with_capacity(2 * GRAPH_GROUPS + 2);
+    children.push(prefix);
     let embedding = crate::cuda_molmoact2::model::VlmState::from_residual(embedding);
     let mut vlm_outputs: Vec<VlmGroup> = Vec::with_capacity(GRAPH_GROUPS);
     let mut expert_outputs: Vec<ExpertStep> = Vec::with_capacity(GRAPH_GROUPS);
@@ -76,17 +76,13 @@ pub(super) fn capture_segmented(
         let (child, output) = capture_child(ctx, capacities, &mut probe_bytes, || {
             model.prefill_group(input, plan, first..first + GRAPH_GROUP_LAYERS)
         })?;
-        vlm.push((child, vec![group]));
+        children.push(child);
         vlm_outputs.push(output);
 
         let (child, (state, projected)) = capture_child(ctx, capacities, &mut probe_bytes, || {
             model.expert_step_group(plan, &vlm_outputs[group], first, expert_outputs.last(), noise)
         })?;
-        let mut dependencies = vec![group + 1];
-        if group > 0 {
-            dependencies.push(GRAPH_GROUPS + group);
-        }
-        expert.push((child, dependencies));
+        children.push(child);
         expert_outputs.push(state);
         context.append(projected)?;
     }
@@ -94,16 +90,8 @@ pub(super) fn capture_segmented(
     let (tail, ()) = capture_child(ctx, capacities, &mut probe_bytes, || {
         model.finish_flow(terminal, &context, out)
     })?;
-    let mut children = Vec::with_capacity(2 * GRAPH_GROUPS + 2);
-    children.push((prefix, vec![]));
-    children.extend(vlm);
-    children.extend(expert);
-    children.push((tail, vec![2 * GRAPH_GROUPS]));
+    children.push(tail);
     let boundaries = Rc::new((embedding, vlm_outputs, expert_outputs, context));
-    // SAFETY: every child has distinct writable scratch. Edges order both recurrences, the
-    // corresponding VLM-to-expert K/V handoff, and the tail. Recorded VLM joins use
-    // independent, scratch-free norms of live Q and K projections. Plan owns the remaining
-    // operands and drains before dropping the graph when replay could still be pending.
-    let graph = unsafe { CapturedGraph::compose(ctx, children, boundaries)? };
+    let graph = CapturedGraph::compose_serial(ctx, children, boundaries)?;
     Ok((graph, probe_bytes))
 }

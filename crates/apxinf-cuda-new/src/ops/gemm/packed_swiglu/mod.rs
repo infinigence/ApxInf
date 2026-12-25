@@ -166,7 +166,7 @@ impl PackedSwiGlu {
             let upload = |image: Vec<u32>| -> Result<CudaBuffer> {
                 let bytes: Vec<_> = image.into_iter().flat_map(u32::to_le_bytes).collect();
                 let out = CudaBuffer::alloc(bytes.len(), ctx.device_id()).map_err(Error::Cuda)?;
-                out.copy_from_host(&bytes).map_err(Error::Cuda)?;
+                out.copy_from_host_on(&bytes, ctx.stream()).map_err(Error::Cuda)?;
                 Ok(out)
             };
             Ok(Some(PackedSwiGluWeights { gate_up: upload(gate_up)?, down: upload(down_image)? }))

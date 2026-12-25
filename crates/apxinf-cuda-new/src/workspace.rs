@@ -1115,7 +1115,9 @@ mod tests {
             .prepare(|| Ok(provider_scratch(&other, 500)?.unwrap()))
             .unwrap();
         assert_ne!(small.ptr(), separate.ptr());
-        small.copy_from_host(&vec![42; small.len()]).unwrap();
+        small
+            .copy_from_host_on(&vec![42; small.len()], ctx.stream())
+            .unwrap();
         // Exceed the current block's granularity to force it to grow.
         let large = second
             .prepare(|| Ok(provider_scratch(&ctx, PROVIDER_SCRATCH_GRANULARITY + 1)?.unwrap()))
@@ -1130,6 +1132,7 @@ mod tests {
 
     #[test]
     fn measurement_does_not_create_native_resources_and_restores_phase() {
+        let stream = crate::CudaStream::new_on(0).unwrap();
         let session = ExecutionSession::with_virtual_capacity(1 << 20).unwrap();
         assert!(!is_measurement());
         let result: Result<()> = session.prepare(|| {
@@ -1139,7 +1142,7 @@ mod tests {
             assert!(CudaBuffer::try_alloc(32, 0).is_err());
             let buffer = session.workspace().allocate(32, 0)?;
             buffer.zero().unwrap();
-            buffer.copy_from_host(&[1; 32]).unwrap();
+            buffer.copy_from_host_on(&[1; 32], &stream).unwrap();
             assert!(buffer.copy_to_host(&mut [0; 32]).is_err());
             Err(Error::Other("intentional measurement failure".into()))
         });
@@ -1306,19 +1309,20 @@ mod tests {
 
     #[test]
     fn measurement_rejects_host_uploads_into_real_memory() {
+        let stream = crate::CudaStream::new_on(0).unwrap();
         let real = CudaBuffer::alloc(256, 0).unwrap();
         let session = ExecutionSession::with_virtual_capacity(4096).unwrap();
         session
             .prepare(|| {
                 let synthetic = session.workspace().allocate(256, 0)?;
-                synthetic.copy_from_host(&[1; 16]).unwrap();
-                assert!(real.copy_from_host(&[1; 16]).is_err());
+                synthetic.copy_from_host_on(&[1; 16], &stream).unwrap();
+                assert!(real.copy_from_host_on(&[1; 16], &stream).is_err());
                 // Device-side fills are skipped; the real traversal repeats them.
                 real.zero().unwrap();
                 Ok(())
             })
             .unwrap();
-        real.copy_from_host(&[1; 16]).unwrap();
+        real.copy_from_host_on(&[1; 16], &stream).unwrap();
     }
 
     #[test]

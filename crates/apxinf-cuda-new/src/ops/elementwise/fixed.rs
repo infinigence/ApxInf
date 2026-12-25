@@ -166,7 +166,9 @@ pub fn prepare_row_indices(
         .collect::<Vec<_>>();
     debug_assert_eq!(bytes.len(), required_bytes);
     let buffer = CudaBuffer::alloc(required_bytes, ctx.device_id()).map_err(Error::Cuda)?;
-    buffer.copy_from_host(&bytes).map_err(Error::Cuda)?;
+    buffer
+        .copy_from_host_on(&bytes, ctx.stream())
+        .map_err(Error::Cuda)?;
     let unique = rows
         .iter()
         .copied()

@@ -26,7 +26,7 @@ fn u32_buffer(device: usize, values: &[u32]) -> crate::CudaBuffer {
         .flat_map(|value| value.to_ne_bytes())
         .collect();
     let buffer = crate::CudaBuffer::alloc(bytes.len(), device).unwrap();
-    buffer.copy_from_host(&bytes).unwrap();
+    crate::transfers::copy_host_to_device(device, &bytes, buffer.ptr() as usize).unwrap();
     buffer
 }
 
@@ -1036,7 +1036,7 @@ fn staged_rgb_all_candidates_match_torch() {
     let ctx = CudaContext::new(0).unwrap();
     let bytes: Vec<_> = (0..768).map(|i| (i % 256) as u8).collect();
     let images = crate::CudaBuffer::alloc(768, 0).unwrap();
-    images.copy_from_host(&bytes).unwrap();
+    images.copy_from_host_on(&bytes, ctx.stream()).unwrap();
     let mut out = zeros_tensor(0, vec![256, 3], DType::BF16);
     let mut args = crate::GatherArgs::rgb_to_patches(
         &images,
@@ -1377,7 +1377,7 @@ fn fused_add_channel_l2_norm_silu_all_candidates_match_torch() {
                         .view(offset, words.len() * 2)
                         .unwrap();
                     let bytes: Vec<_> = words.iter().flat_map(|v| v.to_ne_bytes()).collect();
-                    buffer.copy_from_host(&bytes).unwrap();
+                    buffer.copy_from_host_on(&bytes, ctx.stream()).unwrap();
                     buffer
                         .as_tensor(apxinf_core::Shape::new(shape), DType::BF16)
                         .unwrap()
@@ -2064,7 +2064,7 @@ fn exponential_race_sample_matches_reference() {
         }
         let flags: Vec<u8> = seen_host.iter().map(|&flag| flag as u8).collect();
         let buffer = crate::CudaBuffer::from_tensor(&seen).unwrap();
-        buffer.copy_from_host(&flags).unwrap();
+        buffer.copy_from_host_on(&flags, ctx.stream()).unwrap();
         for step in 0u64..64 {
             exponential_race_sample(
                 &ctx,

@@ -969,10 +969,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .flat_map(|token| token.to_le_bytes())
         .collect::<Vec<_>>();
-    let token_ids = CudaBuffer::alloc_zeros(token_bytes.len(), context.device_id())
+    let token_ids = CudaBuffer::alloc(token_bytes.len(), context.device_id())
         .map_err(std::io::Error::other)?;
     token_ids
-        .copy_from_host(&token_bytes)
+        .copy_from_host_on(&token_bytes, context.stream())
         .map_err(std::io::Error::other)?;
     let time_embeddings = match model_variant {
         BenchVariant::Bf16 => upload_time_embeddings_bf16(&config, &context)?,

@@ -467,7 +467,7 @@ pub(super) fn load_registered(
             )?))
         }
     };
-    Ok(LoadedModel::Vla(Box::new(Pi0FastVlaRuntime {
+    Ok(LoadedModel::Action(Box::new(Pi0FastVlaRuntime {
         backend,
         config,
         runtime,

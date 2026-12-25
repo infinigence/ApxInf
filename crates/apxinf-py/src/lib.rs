@@ -6,14 +6,14 @@
 //!
 //! The public inference tier is numpy-in / numpy-out (host):
 //!
-//! * **L1** [`ModelRunner::infer_rgb`] — caller supplies resized RGB `uint8` images;
+//! * **L1** [`ActionRunner::infer`] — caller supplies resized RGB `uint8` images;
 //!   the selected Rust runtime converts RGB to patches.
 //!
-//! **L0** [`ModelRunner::infer_patches`] (caller supplies pre-computed `patches`,
-//! equivalent to a Rust `Observation(Patches)`) is exposed under the private
-//! `_infer_patches` name. It is the model-policy bridge for families such as
-//! WallOSS whose preprocessing stays in Python, and remains outside the public
-//! end-user API.
+//! **L0** diagnostics (pre-computed `patches`, preprocessed grids, checkpoint-free
+//! synthetic models) live on [`ActionDiagnostics`] (`_ActionDiagnostics`), and
+//! offline FP8 activation probes live on [`Calibrator`] (`_Calibrator`), keeping
+//! the production [`ActionRunner`] surface narrow (`load`, `contract`, `prepare`,
+//! `infer`).
 //!
 //! Both return the **normalized-domain** action as a `float32` numpy array of
 //! shape `[action_horizon, action_dim]`. Inference accepts optional exact
@@ -30,10 +30,11 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use numpy::ndarray::{Array1, Array2};
 use numpy::{
-    IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArrayDyn,
+    IntoPyArray, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArrayDyn,
     PyUntypedArrayMethods,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -48,8 +49,9 @@ use apxinf_model::tts_trait::{
 };
 use apxinf_model::{
     AutoModel, DecisionInput, DecisionOutput, DecisionSchema, ExecutionPolicy, ImageLayout,
-    LoadOptions, LoadedModel, ModelPrecision, Observation, Pi05Config, SchemaDecisionAnswer,
-    SyntheticWeights, VisionObservation, VlaContract, VlaMetadata, VlaRequest,
+    InferenceSpec, LoadOptions, LoadedModel, ModelPrecision, Observation, Pi05Config,
+    PreparedInference, SchemaDecisionAnswer, SyntheticWeights, VisionObservation, VlaContract,
+    VlaMetadata, VlaRequest,
 };
 use apxinf_tokenizer::{SentencePieceTokenizer as NativeSentencePiece, Tokenizer as NativeHf};
 
@@ -235,13 +237,7 @@ fn load_config(checkpoint: &Path) -> PyResult<Pi05Config> {
     }
 }
 
-/// Python binding for a loaded VLA runner. Holds the runtime and its contract,
-/// adapts NumPy inputs/outputs, and supplies default sampling keys.
-///
-/// The pi05 and MLX runtimes may own thread-bound `Rc`/`RefCell` resources;
-/// the handle is `unsendable` and must be used from the thread that created it.
-#[pyclass(unsendable)]
-pub struct ModelRunner {
+struct ActionRunnerInner {
     model: LoadedModel,
     contract: VlaContract,
     /// `Some` for autoregressive token VLAs (π0-FAST); `None` for continuous ones.
@@ -249,6 +245,130 @@ pub struct ModelRunner {
     device: Device,
     sampling_seed: Cell<u64>,
     sampling_draw: Cell<u64>,
+    prepared: RefCell<Option<Box<dyn PreparedInference>>>,
+}
+
+/// Immutable capability and geometry snapshot returned by [`ActionRunner::contract`].
+#[pyclass(name = "ActionContract")]
+pub struct ActionContract {
+    device: String,
+    model_variant: Option<String>,
+    execution_mode: String,
+    action_dim: usize,
+    action_horizon: usize,
+    initial_latent_shape: Vec<usize>,
+    num_views: usize,
+    image_size: usize,
+    patch_size: usize,
+    patches_per_view: usize,
+    max_token_len: usize,
+    accepts_rgb_u8: bool,
+    action_token_shape: Option<Vec<usize>>,
+}
+
+#[pymethods]
+impl ActionContract {
+    #[getter]
+    fn device(&self) -> &str {
+        &self.device
+    }
+
+    #[getter]
+    fn model_variant(&self) -> Option<&str> {
+        self.model_variant.as_deref()
+    }
+
+    #[getter]
+    fn execution_mode(&self) -> &str {
+        &self.execution_mode
+    }
+
+    #[getter]
+    fn action_dim(&self) -> usize {
+        self.action_dim
+    }
+
+    #[getter]
+    fn action_horizon(&self) -> usize {
+        self.action_horizon
+    }
+
+    #[getter]
+    fn initial_latent_shape(&self) -> Vec<usize> {
+        self.initial_latent_shape.clone()
+    }
+
+    #[getter]
+    fn num_views(&self) -> usize {
+        self.num_views
+    }
+
+    #[getter]
+    fn image_size(&self) -> usize {
+        self.image_size
+    }
+
+    #[getter]
+    fn patch_size(&self) -> usize {
+        self.patch_size
+    }
+
+    #[getter]
+    fn patches_per_view(&self) -> usize {
+        self.patches_per_view
+    }
+
+    #[getter]
+    fn max_token_len(&self) -> usize {
+        self.max_token_len
+    }
+
+    #[getter]
+    fn accepts_rgb_u8(&self) -> bool {
+        self.accepts_rgb_u8
+    }
+
+    #[getter]
+    fn action_token_shape(&self) -> Option<Vec<usize>> {
+        self.action_token_shape.clone()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ActionContract(device={}, variant={:?}, mode={}, action=[{}, {}], views={}, image={}, patch={})",
+            self.device,
+            self.model_variant,
+            self.execution_mode,
+            self.action_horizon,
+            self.action_dim,
+            self.num_views,
+            self.image_size,
+            self.patch_size,
+        )
+    }
+}
+
+/// Python binding for a loaded VLA/WAM action runner. Holds the runtime and its
+/// contract, adapts NumPy inputs/outputs, and exposes a narrow 4-member L1
+/// production surface (`load`, `contract`, `prepare`, `infer`).
+///
+/// The pi05 and MLX runtimes may own thread-bound `Rc`/`RefCell` resources;
+/// the handle is `unsendable` and must be used from the thread that created it.
+#[pyclass(name = "ActionRunner", unsendable)]
+pub struct ActionRunner {
+    inner: Rc<ActionRunnerInner>,
+}
+
+/// Internal offline calibration probe adapter bound to an [`ActionRunner`].
+#[pyclass(name = "_Calibrator", unsendable)]
+pub struct Calibrator {
+    inner: Rc<ActionRunnerInner>,
+}
+
+/// Internal L0/diagnostics and synthetic-benchmark adapter bound to an [`ActionRunner`].
+#[pyclass(name = "_ActionDiagnostics", unsendable)]
+pub struct ActionDiagnostics {
+    inner: Rc<ActionRunnerInner>,
 }
 
 /// Request-owned RGB snapshot. This object has no NumPy references and can be
@@ -1206,7 +1326,7 @@ struct PreprocessedVlaInput {
     embodiment_id: Option<usize>,
 }
 
-impl ModelRunner {
+impl ActionRunnerInner {
     fn require_rgb_contract(&self, method: &str) -> PyResult<VlaContract> {
         if !self.contract.accepts_rgb_u8 {
             Err(PyValueError::new_err(format!(
@@ -1809,41 +1929,12 @@ impl ModelRunner {
 }
 
 #[pymethods]
-impl ModelRunner {
-    /// Load a VLA checkpoint through the unified `AutoModel` frontend.
-    ///
-    /// * `model` — model name, e.g. `"pi05"`.
-    /// * `path` — checkpoint directory or index file.
-    /// * `device` — `cuda:N` (default), `hip:N`, `dcu:N`, `maca:N`, `metal:N` (`mlx:N` alias), or `cpu`.
-    ///   The selected family and compiled features must support that backend.
-    /// * `model_variant` — family-owned implementation selection for every VLA policy;
-    ///   PI0.5 CPU accepts auto/fp32_reference.
-    /// * `precision` — legacy runtime compatibility; leave auto when using model_variant.
-    /// * `calibration` — optional FP8 calibration json.
-    /// * `tactics` — optional hardware-wide GEMM tactics json.
-    /// * `autotune` — tune missing exact GEMM keys from the first real request.
-    /// * `sampling_seed` — seed for the implicit device-side noise stream used
-    ///   when inference is called without `noise`.
-    /// * `config_json` - optional `config.json`-shaped architecture JSON.
-    ///   `None` delegates config loading to AutoModel.
-    /// * `action_horizon` - override the checkpoint's chunk length. `None`
-    ///   (default) runs the native `config.json` value; an explicit value wins
-    ///   over it. The horizon is a sequence length, not a weight dimension, so
-    ///   the same weights load and run at the requested chunk length.
-    /// * `num_views` - serve fewer cameras than the checkpoint declares.
-    /// * `execution` - for VLA runtimes with selectable implicit plans, choose
-    ///   `"eager"`, `"prefer-graph"` (allows fallback), or `"require-graph"`
-    ///   (capture failure is an error). Omit to use the model's default.
-    ///
-    /// `num_views` exists because a deployment often has fewer cameras than the
-    /// checkpoint was trained with. Dropping the trailing views is numerically
-    /// equivalent to openpi zero-padding and masking them - a masked view is
-    /// excluded from attention, consumes no RoPE position, and the vision
-    /// tower has no per-slot parameters - while saving one view's worth of patch
-    /// tokens per step. Nothing weight-shaped depends on the count; it only sizes
-    /// the prefix, so this is a load-time constant, not a per-request one.
+impl ActionRunner {
+    /// Load a VLA/WAM checkpoint through the unified `AutoModel` frontend.
+    /// `device` accepts `cuda:N`, `hip:N`, `dcu:N`, `maca:N`, `metal:N` (`mlx:N`), or `cpu`.
     #[staticmethod]
     #[pyo3(signature = (model, path, device="cuda:0", precision="auto", calibration=None, tactics=None, autotune=false, config_json=None, action_horizon=None, num_views=None, num_flow_steps=None, flow_start_time=None, sampling_seed=0, assets=None, model_variant=None, weight_layout_budget_bytes=None, execution=None))]
+    #[allow(clippy::too_many_arguments)]
     fn load(
         model: &str,
         path: PathBuf,
@@ -1919,33 +2010,478 @@ impl ModelRunner {
         let contract = vla.contract();
         let action_tokens = vla.action_token_shape();
         Ok(Self {
-            model: loaded,
-            contract,
-            action_tokens,
-            device,
-            sampling_seed: Cell::new(sampling_seed),
-            sampling_draw: Cell::new(0),
+            inner: Rc::new(ActionRunnerInner {
+                model: loaded,
+                contract,
+                action_tokens,
+                device,
+                sampling_seed: Cell::new(sampling_seed),
+                sampling_draw: Cell::new(0),
+                prepared: RefCell::new(None),
+            }),
         })
     }
 
-    /// Build a **checkpoint-free** pi05 model with deterministic random weights.
+    /// Return an immutable capability and geometry snapshot for this loaded runtime.
+    fn contract(&self) -> PyResult<ActionContract> {
+        let vla = self.inner.model.vla().map_err(runtime_err)?;
+        let [action_horizon, action_dim] = self.inner.action_shape();
+        let num_views = self.inner.contract.num_views;
+        let patches_per_view = if num_views == 0 {
+            0
+        } else {
+            self.inner.patch_rows() / num_views
+        };
+        Ok(ActionContract {
+            device: self.inner.device.to_string(),
+            model_variant: vla.model_variant().map(str::to_owned),
+            execution_mode: vla.execution_mode().to_owned(),
+            action_dim,
+            action_horizon,
+            initial_latent_shape: vla.initial_latent_shape(),
+            num_views,
+            image_size: self.inner.contract.image_size,
+            patch_size: self.inner.contract.patch_size,
+            patches_per_view,
+            max_token_len: self.inner.max_token_len_value(),
+            accepts_rgb_u8: self.inner.contract.accepts_rgb_u8,
+            action_token_shape: self.inner.action_tokens.map(|s| s.to_vec()),
+        })
+    }
+
+    /// Prepare a fixed-shape execution plan for `(token_count, image_layout)` under `policy`.
+    /// Passing `token_count=None` clears any cached/prepared plan.
+    #[pyo3(signature = (token_count=None, image_layout="nhwc", policy="prefer-graph"))]
+    fn prepare(
+        &self,
+        token_count: Option<usize>,
+        image_layout: Option<&str>,
+        policy: &str,
+    ) -> PyResult<()> {
+        let vla = self.inner.model.vla().map_err(runtime_err)?;
+        match token_count {
+            None => {
+                self.inner.prepared.replace(None);
+                vla.clear_prepared().map_err(runtime_err)
+            }
+            Some(token_count) => {
+                let spec = InferenceSpec {
+                    token_count,
+                    image_layout: image_layout.map(parse_layout).transpose()?,
+                };
+                spec.validate().map_err(runtime_err)?;
+                let policy = parse_execution_policy(policy)?;
+                self.inner.prepared.replace(None);
+                let prepared = vla
+                    .prepare_with_policy(&spec, policy)
+                    .map_err(runtime_err)?;
+                self.inner.prepared.replace(Some(prepared));
+                Ok(())
+            }
+        }
+    }
+
+    /// Unified L1 RGB inference entry point.
     ///
-    /// Latency depends only on tensor shape and dtype, so the L0/L1 engine can be
-    /// benchmarked with no trained weights and no checkpoint on disk. The
-    /// architecture is `Pi05Config::default()` overlaid with the given shape
-    /// parameters, letting one call sweep 2/3-view, image size, horizon, etc.
-    ///
-    /// * `model` — model name, e.g. `"pi05"`.
-    /// * `device` — `cuda:N` (default), `hip:N`, `dcu:N`, `maca:N`, `metal:N` (`mlx:N` alias), or `cpu`.
-    ///   The selected family and compiled features must support that backend.
-    /// * `model_variant` — CUDA: `bf16` (default), `fp8_static`, or `int8_dynamic`;
-    ///   CPU: explicitly select `auto` or `fp32_reference`.
-    /// * `calibration` — for FP8: `"uniform:<scale>"` for a uniform activation
-    ///   scale (no calibration file), or a path to a calibration json.
-    /// * `tactics` - optional hardware-wide GEMM tactics json.
-    /// * `autotune` - tune missing exact GEMM keys from the first real request.
-    /// * `seed` - RNG seed for reproducible weights.
-    /// * `sampling_seed` - independent seed for implicit device-side noise.
+    /// Returns a dict:
+    /// * Continuous runtimes (`return_action_tokens=False`): `{"actions": NDArray[float32]}`
+    ///   (plus `"profile": dict[str, float]` when `profile=True`).
+    /// * Discrete token runtimes (`return_action_tokens=True`): `{"action_tokens": NDArray[uint32]}`.
+    #[pyo3(signature = (
+        rgb_u8,
+        layout,
+        token_ids,
+        *,
+        noise=None,
+        action_mask=None,
+        state=None,
+        image_grid_thw=None,
+        embodiment_id=None,
+        seed=None,
+        sequence=0,
+        draw=0,
+        profile=false,
+        return_action_tokens=false,
+        stop_token=None,
+        max_new_tokens=None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn infer<'py>(
+        &self,
+        py: Python<'py>,
+        rgb_u8: PyReadonlyArrayDyn<'py, u8>,
+        layout: &str,
+        token_ids: PyReadonlyArray1<'py, u32>,
+        noise: Option<PyReadonlyArrayDyn<'py, f32>>,
+        action_mask: Option<PyReadonlyArray2<'py, f32>>,
+        state: Option<PyReadonlyArray1<'py, f32>>,
+        image_grid_thw: Option<PyReadonlyArray2<'py, u32>>,
+        embodiment_id: Option<usize>,
+        seed: Option<u64>,
+        sequence: u64,
+        draw: u64,
+        profile: bool,
+        return_action_tokens: bool,
+        stop_token: Option<u32>,
+        max_new_tokens: Option<usize>,
+    ) -> PyResult<PyObject> {
+        if return_action_tokens {
+            if profile
+                || noise.is_some()
+                || seed.is_some()
+                || state.is_some()
+                || action_mask.is_some()
+                || embodiment_id.is_some()
+                || image_grid_thw.is_some()
+            {
+                return Err(PyValueError::new_err(
+                    "apxinf_py.ActionRunner.infer: return_action_tokens=True cannot be combined with noise/seed/state/action_mask/embodiment_id/image_grid_thw/profile",
+                ));
+            }
+            let token_shape = self.inner.action_tokens.ok_or_else(|| {
+                PyValueError::new_err(
+                    "apxinf_py.ActionRunner.infer: loaded model does not produce discrete action tokens (it is a continuous-action runtime)",
+                )
+            })?;
+            if let Some(limit) = max_new_tokens {
+                if limit == 0 || limit > token_shape[1] {
+                    return Err(PyValueError::new_err(format!(
+                        "max_new_tokens must be in 1..={}, got {limit}",
+                        token_shape[1]
+                    )));
+                }
+            }
+            let (observation, _) = self.inner.rgb_observation(
+                "ActionRunner.infer",
+                rgb_u8,
+                layout,
+                token_ids,
+                None,
+            )?;
+            let unused_latent = Tensor::zeros(Shape::new(vec![1, 1]), DType::F32);
+            let request = VlaRequest::provided(&observation, &unused_latent);
+            let decoded = self
+                .inner
+                .model
+                .infer_action_tokens_with_limit(&request, stop_token, max_new_tokens)
+                .map_err(runtime_err)?;
+            let values = decoded.to_f32_vec().map_err(runtime_err)?;
+            if values.is_empty() || values.len() > token_shape[1] {
+                return Err(PyRuntimeError::new_err(format!(
+                    "apxinf_py.ActionRunner.infer: runtime produced {} tokens, expected 1..={}",
+                    values.len(),
+                    token_shape[1]
+                )));
+            }
+            let ids = values.into_iter().map(|v| v as u32).collect::<Vec<u32>>();
+            let out = PyDict::new_bound(py);
+            out.set_item("action_tokens", Array1::from_vec(ids).into_pyarray_bound(py))?;
+            return Ok(out.into());
+        }
+
+        if stop_token.is_some() || max_new_tokens.is_some() {
+            return Err(PyValueError::new_err(
+                "apxinf_py.ActionRunner.infer: stop_token/max_new_tokens require return_action_tokens=True",
+            ));
+        }
+        if noise.is_some() && seed.is_some() {
+            return Err(PyValueError::new_err(
+                "apxinf_py.ActionRunner.infer: supply at most one of `noise` or `seed`",
+            ));
+        }
+
+        if let Some(embodiment_id) = embodiment_id {
+            if profile || action_mask.is_some() || image_grid_thw.is_some() {
+                return Err(PyValueError::new_err(
+                    "apxinf_py.ActionRunner.infer: embodiment_id cannot be combined with profile/action_mask/image_grid_thw",
+                ));
+            }
+            let state_arr = state.ok_or_else(|| {
+                PyValueError::new_err(
+                    "apxinf_py.ActionRunner.infer: embodiment_id requires `state`",
+                )
+            })?;
+            let contract = self.inner.require_rgb_contract("ActionRunner.infer")?;
+            let layout = parse_layout(layout)?;
+            let frame_bytes = contract.image_size * contract.image_size * 3;
+            let bytes = rgb_u8
+                .as_slice()
+                .map_err(|_| {
+                    PyValueError::new_err(
+                        "apxinf_py.ActionRunner.infer: rgb_u8 must be C-contiguous uint8",
+                    )
+                })?
+                .to_vec();
+            if bytes.is_empty() || bytes.len() % frame_bytes != 0 {
+                return Err(PyValueError::new_err(format!(
+                    "apxinf_py.ActionRunner.infer: rgb_u8 must contain whole {}x{}x3 frames, got {} bytes",
+                    contract.image_size,
+                    contract.image_size,
+                    bytes.len()
+                )));
+            }
+            let views = bytes.len() / frame_bytes;
+            if views > contract.num_views {
+                return Err(PyValueError::new_err(format!(
+                    "apxinf_py.ActionRunner.infer: got {views} camera views, model accepts at most {}",
+                    contract.num_views
+                )));
+            }
+            let tokens = token_ids
+                .as_slice()
+                .map_err(|_| {
+                    PyValueError::new_err(
+                        "apxinf_py.ActionRunner.infer: token_ids must be C-contiguous uint32",
+                    )
+                })?
+                .to_vec();
+            self.inner.validate_tokens(&tokens)?;
+            let state_tensor = self.inner.state_tensor(state_arr)?;
+            let observation = Observation {
+                vision: VisionObservation::RgbU8 { bytes, layout },
+                token_ids: tokens,
+                state: Some(state_tensor),
+                action_mask: None,
+            };
+            let metadata = VlaMetadata {
+                embodiment_id: Some(embodiment_id),
+                ..VlaMetadata::default()
+            };
+            let actions = match (noise, seed) {
+                (Some(noise), None) => {
+                    let noise_tensor = self.inner.noise_tensor(noise)?;
+                    let request =
+                        VlaRequest::provided_with_metadata(&observation, &noise_tensor, metadata);
+                    let flat = self.inner.model.infer_host_f32(&request).map_err(runtime_err)?;
+                    self.inner.action_array(py, flat)?
+                }
+                (None, Some(seed)) => {
+                    let request = VlaRequest::generated_with_metadata(
+                        &observation,
+                        RngKey::new(seed, sequence, draw),
+                        metadata,
+                    );
+                    let flat = self.inner.model.infer_host_f32(&request).map_err(runtime_err)?;
+                    self.inner.action_array(py, flat)?
+                }
+                (None, None) => {
+                    let request = VlaRequest::generated_with_metadata(
+                        &observation,
+                        self.inner.next_sampling_rng()?,
+                        metadata,
+                    );
+                    let flat = self.inner.model.infer_host_f32(&request).map_err(runtime_err)?;
+                    self.inner.action_array(py, flat)?
+                }
+                (Some(_), Some(_)) => unreachable!(),
+            };
+            let out = PyDict::new_bound(py);
+            out.set_item("actions", actions)?;
+            return Ok(out.into());
+        }
+
+        let (mut observation, grids) = self.inner.rgb_observation(
+            "ActionRunner.infer",
+            rgb_u8,
+            layout,
+            token_ids,
+            image_grid_thw,
+        )?;
+        observation.action_mask = action_mask
+            .map(|value| self.inner.action_mask_tensor(value))
+            .transpose()?;
+        if let Some(state) = state {
+            observation.state = Some(self.inner.state_tensor(state)?);
+        }
+
+        let out = PyDict::new_bound(py);
+        if profile {
+            let (actions, phases) = match (noise, seed) {
+                (Some(noise), None) => {
+                    let noise_tensor = self.inner.noise_tensor(noise)?;
+                    self.inner.run_profiled_provided(
+                        py,
+                        observation,
+                        noise_tensor,
+                        grids.as_deref(),
+                    )?
+                }
+                (None, Some(seed)) => self.inner.run_profiled_generated(
+                    py,
+                    observation,
+                    RngKey::new(seed, sequence, draw),
+                    grids.as_deref(),
+                )?,
+                (None, None) => {
+                    let rng = self.inner.next_sampling_rng()?;
+                    self.inner
+                        .run_profiled_generated(py, observation, rng, grids.as_deref())?
+                }
+                (Some(_), Some(_)) => unreachable!(),
+            };
+            out.set_item("actions", actions)?;
+            out.set_item("profile", phases)?;
+        } else {
+            let actions = match (noise, seed) {
+                (Some(noise), None) => {
+                    let noise_tensor = self.inner.noise_tensor(noise)?;
+                    self.inner
+                        .run_provided(py, observation, noise_tensor, grids.as_deref())?
+                }
+                (None, Some(seed)) => self.inner.run_generated(
+                    py,
+                    observation,
+                    RngKey::new(seed, sequence, draw),
+                    grids.as_deref(),
+                )?,
+                (None, None) => {
+                    let rng = self.inner.next_sampling_rng()?;
+                    self.inner
+                        .run_generated(py, observation, rng, grids.as_deref())?
+                }
+                (Some(_), Some(_)) => unreachable!(),
+            };
+            out.set_item("actions", actions)?;
+        }
+        Ok(out.into())
+    }
+
+    fn __repr__(&self) -> String {
+        let [horizon, dim] = self.inner.action_shape();
+        format!(
+            "ActionRunner(device={}, action=[{}, {}], views={}, image={}, patch={})",
+            self.inner.device,
+            horizon,
+            dim,
+            self.inner.contract.num_views,
+            self.inner.contract.image_size,
+            self.inner.contract.patch_size,
+        )
+    }
+}
+
+#[pymethods]
+impl Calibrator {
+    #[new]
+    fn new(runner: PyRef<'_, ActionRunner>) -> Self {
+        Self {
+            inner: Rc::clone(&runner.inner),
+        }
+    }
+
+    /// Stable logical sites required by this model's static-FP8 execution plan.
+    fn calibration_plan(&self) -> PyResult<Vec<String>> {
+        self.inner.model.calibration_plan().map_err(runtime_err)
+    }
+
+    /// Internal native-BF16 activation probe for fixed-shape RGB models.
+    #[pyo3(signature = (rgb_u8, layout, token_ids, noise))]
+    fn calibrate_rgb(
+        &self,
+        rgb_u8: PyReadonlyArrayDyn<'_, u8>,
+        layout: &str,
+        token_ids: PyReadonlyArray1<'_, u32>,
+        noise: PyReadonlyArrayDyn<'_, f32>,
+    ) -> PyResult<BTreeMap<String, f32>> {
+        let (observation, _) =
+            self.inner
+                .rgb_observation("_Calibrator.calibrate_rgb", rgb_u8, layout, token_ids, None)?;
+        let noise = self.inner.noise_tensor(noise)?;
+        self.inner
+            .model
+            .calibration_amax(&VlaRequest::provided(&observation, &noise))
+            .map_err(runtime_err)
+    }
+
+    /// Internal native-BF16 activation probe for discrete action-token models (π0-FAST).
+    #[pyo3(signature = (rgb_u8, layout, token_ids, stop_token=None))]
+    fn calibrate_tokens_rgb(
+        &self,
+        rgb_u8: PyReadonlyArrayDyn<'_, u8>,
+        layout: &str,
+        token_ids: PyReadonlyArray1<'_, u32>,
+        stop_token: Option<u32>,
+    ) -> PyResult<BTreeMap<String, f32>> {
+        self.inner.action_tokens.ok_or_else(|| {
+            PyValueError::new_err(
+                "apxinf_py._Calibrator.calibrate_tokens_rgb: loaded model does not produce \
+                 discrete action tokens (it is a continuous-action runtime)",
+            )
+        })?;
+        let (observation, _) = self.inner.rgb_observation(
+            "_Calibrator.calibrate_tokens_rgb",
+            rgb_u8,
+            layout,
+            token_ids,
+            None,
+        )?;
+        let unused_latent = Tensor::zeros(Shape::new(vec![1, 1]), DType::F32);
+        let request = VlaRequest::provided(&observation, &unused_latent);
+        self.inner
+            .model
+            .calibration_amax_stop(&request, stop_token)
+            .map_err(runtime_err)
+    }
+
+    /// Internal activation probe for processor-produced typed VLA inputs (GR00T).
+    #[pyo3(signature = (
+        pixel_values,
+        image_grid_thw,
+        token_ids,
+        attention_mask,
+        state,
+        embodiment_id,
+        noise,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn calibrate_preprocessed<'py>(
+        &self,
+        pixel_values: PyReadonlyArray2<'py, f32>,
+        image_grid_thw: PyReadonlyArray2<'py, u32>,
+        token_ids: PyReadonlyArray1<'py, u32>,
+        attention_mask: PyReadonlyArray1<'py, u8>,
+        state: PyReadonlyArrayDyn<'py, f32>,
+        embodiment_id: usize,
+        noise: PyReadonlyArrayDyn<'py, f32>,
+    ) -> PyResult<BTreeMap<String, f32>> {
+        let input = self.inner.preprocessed_vla_input(
+            "_Calibrator.calibrate_preprocessed",
+            pixel_values,
+            image_grid_thw,
+            token_ids,
+            attention_mask,
+            state,
+            Some(embodiment_id),
+            noise,
+        )?;
+        let metadata = VlaMetadata {
+            attention_mask: Some(&input.attention_mask),
+            image_grid_thw: Some(&input.image_grid_thw),
+            embodiment_id: input.embodiment_id,
+            planning: None,
+        };
+        self.inner
+            .model
+            .calibration_amax(&VlaRequest::provided_with_metadata(
+                &input.observation,
+                &input.latent,
+                metadata,
+            ))
+            .map_err(runtime_err)
+    }
+}
+
+#[pymethods]
+impl ActionDiagnostics {
+    #[new]
+    fn new(runner: PyRef<'_, ActionRunner>) -> Self {
+        Self {
+            inner: Rc::clone(&runner.inner),
+        }
+    }
+
+    /// Build a checkpoint-free pi05 ActionRunner with deterministic random weights.
+    /// `device` accepts `cuda:N`, `hip:N`, `dcu:N`, `maca:N`, `metal:N` (`mlx:N`), or `cpu`.
     #[staticmethod]
     #[pyo3(signature = (
         model,
@@ -1981,7 +2517,7 @@ impl ModelRunner {
         autotune: bool,
         seed: u64,
         sampling_seed: u64,
-    ) -> PyResult<Self> {
+    ) -> PyResult<ActionRunner> {
         let device = parse_device(device)?;
         let config = Pi05Config {
             num_views,
@@ -2015,7 +2551,7 @@ impl ModelRunner {
             calibration_path,
             tuning_path: tactics,
             autotune,
-            config: Some(config.clone()),
+            config: Some(config),
             synthetic: Some(SyntheticWeights { seed }),
             uniform_fp8_scale,
             ..LoadOptions::default()
@@ -2024,27 +2560,56 @@ impl ModelRunner {
         let vla = loaded.vla().map_err(runtime_err)?;
         let contract = vla.contract();
         let action_tokens = vla.action_token_shape();
-        Ok(Self {
-            model: loaded,
-            contract,
-            action_tokens,
-            device,
-            sampling_seed: Cell::new(sampling_seed),
-            sampling_draw: Cell::new(0),
+        Ok(ActionRunner {
+            inner: Rc::new(ActionRunnerInner {
+                model: loaded,
+                contract,
+                action_tokens,
+                device,
+                sampling_seed: Cell::new(sampling_seed),
+                sampling_draw: Cell::new(0),
+                prepared: RefCell::new(None),
+            }),
         })
     }
 
-    /// **L0** (internal, not public API) - infer from pre-computed patches. No
-    /// processor is applied. Exposed to Python as the private `_infer_patches`
-    /// for L0/L1 consistency tests only; may change or be removed without notice.
-    ///
-    /// * `patches` - `float32` `[num_views * patches_per_view, 3 * patch_size^2]`.
-    /// * `token_ids` - `uint32` `[token_count]` (1..=max_token_len).
-    /// * `noise` - optional `float32` with `initial_latent_shape`; omission
-    ///   uses the model's internal device-side sampling stream.
-    ///
-    /// Returns the normalized-domain action, `float32` `[action_horizon, action_dim]`.
-    #[pyo3(name = "_infer_patches", signature = (patches, token_ids, noise=None, action_mask=None))]
+    /// Snapshot contiguous uint8 frames into a one-shot owned RGB holder.
+    #[staticmethod]
+    fn pack_rgb_u8_frames<'py>(frames: &Bound<'py, PyList>) -> PyResult<PackedRgbU8> {
+        if frames.is_empty() || frames.len() > 65_535 {
+            return Err(PyValueError::new_err(
+                "RGB frame count must be in 1..=65535",
+            ));
+        }
+        let mut arrays = Vec::with_capacity(frames.len());
+        for item in frames.iter() {
+            let frame = item.extract::<PyReadonlyArray1<'py, u8>>().map_err(|_| {
+                PyValueError::new_err("RGB frames must be one-dimensional uint8 arrays")
+            })?;
+            arrays.push(frame);
+        }
+        let mut parts = Vec::with_capacity(arrays.len());
+        for frame in &arrays {
+            parts.push(
+                frame
+                    .as_slice()
+                    .map_err(|_| PyValueError::new_err("RGB frames must be C-contiguous uint8"))?,
+            );
+        }
+        PackedRgbU8::from_slices(&parts)
+    }
+
+    /// Reset the implicit device-side sampling stream used when `noise=None`.
+    #[pyo3(signature = (seed=None))]
+    fn reset_sampling(&self, seed: Option<u64>) {
+        if let Some(seed) = seed {
+            self.inner.sampling_seed.set(seed);
+        }
+        self.inner.sampling_draw.set(0);
+    }
+
+    /// L0: infer from pre-computed patches.
+    #[pyo3(signature = (patches, token_ids, noise=None, action_mask=None))]
     fn infer_patches<'py>(
         &self,
         py: Python<'py>,
@@ -2053,26 +2618,28 @@ impl ModelRunner {
         noise: Option<PyReadonlyArrayDyn<'py, f32>>,
         action_mask: Option<PyReadonlyArray2<'py, f32>>,
     ) -> PyResult<Bound<'py, PyArray2<f32>>> {
-        let expected = [self.patch_rows(), self.patch_width()];
+        let expected = [self.inner.patch_rows(), self.inner.patch_width()];
         let shape = patches.shape();
         if shape.len() != 2 || shape[0] != expected[0] || shape[1] != expected[1] {
             return Err(PyValueError::new_err(format!(
-                "apxinf_py._infer_patches: patches expected shape [{}, {}], got {:?}",
+                "apxinf_py._ActionDiagnostics.infer_patches: patches expected shape [{}, {}], got {:?}",
                 expected[0], expected[1], shape
             )));
         }
         let patch_data = patches.as_slice().map_err(|_| {
-            PyValueError::new_err("apxinf_py._infer_patches: patches must be C-contiguous float32")
+            PyValueError::new_err(
+                "apxinf_py._ActionDiagnostics.infer_patches: patches must be C-contiguous float32",
+            )
         })?;
         let tokens = token_ids
             .as_slice()
             .map_err(|_| {
                 PyValueError::new_err(
-                    "apxinf_py._infer_patches: token_ids must be C-contiguous uint32",
+                    "apxinf_py._ActionDiagnostics.infer_patches: token_ids must be C-contiguous uint32",
                 )
             })?
             .to_vec();
-        self.validate_tokens(&tokens)?;
+        self.inner.validate_tokens(&tokens)?;
 
         let patch_tensor = Tensor::from_f32(Shape::new(vec![expected[0], expected[1]]), patch_data)
             .map_err(runtime_err)?;
@@ -2082,22 +2649,67 @@ impl ModelRunner {
             token_ids: tokens,
             state: None,
             action_mask: action_mask
-                .map(|value| self.action_mask_tensor(value))
+                .map(|value| self.inner.action_mask_tensor(value))
                 .transpose()?,
         };
         match noise {
             Some(noise) => {
-                let noise_tensor = self.noise_tensor(noise)?;
-                self.run_provided(py, observation, noise_tensor, None)
+                let noise_tensor = self.inner.noise_tensor(noise)?;
+                self.inner.run_provided(py, observation, noise_tensor, None)
             }
-            None => self.run_generated(py, observation, self.next_sampling_rng()?, None),
+            None => self
+                .inner
+                .run_generated(py, observation, self.inner.next_sampling_rng()?, None),
         }
     }
 
-    /// Internal model-policy bridge for preprocessors that emit patch-grid,
-    /// attention-mask, state, and embodiment metadata in addition to patches.
-    /// The public policy owns all raw-observation processing and action decode.
-    #[pyo3(name = "_infer_preprocessed", signature = (
+    /// L0 seeded variant for runtime tests.
+    #[pyo3(signature = (patches, token_ids, seed, sequence=0, draw=0))]
+    fn infer_patches_seeded<'py>(
+        &self,
+        py: Python<'py>,
+        patches: PyReadonlyArray2<'py, f32>,
+        token_ids: PyReadonlyArray1<'py, u32>,
+        seed: u64,
+        sequence: u64,
+        draw: u64,
+    ) -> PyResult<Bound<'py, PyArray2<f32>>> {
+        let expected = [self.inner.patch_rows(), self.inner.patch_width()];
+        let shape = patches.shape();
+        if shape.len() != 2 || shape[0] != expected[0] || shape[1] != expected[1] {
+            return Err(PyValueError::new_err(format!(
+                "apxinf_py._ActionDiagnostics.infer_patches_seeded: patches expected shape [{}, {}], got {:?}",
+                expected[0], expected[1], shape
+            )));
+        }
+        let patch_data = patches.as_slice().map_err(|_| {
+            PyValueError::new_err(
+                "apxinf_py._ActionDiagnostics.infer_patches_seeded: patches must be C-contiguous float32",
+            )
+        })?;
+        let tokens = token_ids
+            .as_slice()
+            .map_err(|_| {
+                PyValueError::new_err(
+                    "apxinf_py._ActionDiagnostics.infer_patches_seeded: token_ids must be C-contiguous uint32",
+                )
+            })?
+            .to_vec();
+        self.inner.validate_tokens(&tokens)?;
+        let patch_tensor = Tensor::from_f32(Shape::new(vec![expected[0], expected[1]]), patch_data)
+            .map_err(runtime_err)?;
+        let observation = Observation {
+            vision: VisionObservation::Patches(patch_tensor),
+            token_ids: tokens,
+            state: None,
+            action_mask: None,
+        };
+        self.inner
+            .run_generated(py, observation, RngKey::new(seed, sequence, draw), None)
+    }
+
+    /// Internal model-policy bridge for processor-produced typed VLA inputs.
+    #[pyo3(signature = (
         pixel_values,
         image_grid_thw,
         token_ids,
@@ -2125,8 +2737,8 @@ impl ModelRunner {
         terminator_ids: Option<Vec<u32>>,
         closing_ids: Option<Vec<u32>>,
     ) -> PyResult<Bound<'py, PyArray2<f32>>> {
-        let input = self.preprocessed_vla_input(
-            "_infer_preprocessed",
+        let input = self.inner.preprocessed_vla_input(
+            "_ActionDiagnostics.infer_preprocessed",
             pixel_values,
             image_grid_thw,
             token_ids,
@@ -2168,41 +2780,12 @@ impl ModelRunner {
         };
         let request =
             VlaRequest::provided_with_metadata(&input.observation, &input.latent, metadata);
-        let flat = self.model.infer_host_f32(&request).map_err(runtime_err)?;
-        self.action_array(py, flat)
+        let flat = self.inner.model.infer_host_f32(&request).map_err(runtime_err)?;
+        self.inner.action_array(py, flat)
     }
 
-    /// Snapshot contiguous uint8 frames at the old concatenate point. The
-    /// returned request-local holder has no Python array references.
-    #[staticmethod]
-    #[pyo3(name = "_pack_rgb_u8_frames")]
-    fn pack_rgb_u8_frames<'py>(frames: &Bound<'py, PyList>) -> PyResult<PackedRgbU8> {
-        if frames.is_empty() || frames.len() > 65_535 {
-            return Err(PyValueError::new_err(
-                "RGB frame count must be in 1..=65535",
-            ));
-        }
-        let mut arrays = Vec::with_capacity(frames.len());
-        for item in frames.iter() {
-            let frame = item.extract::<PyReadonlyArray1<'py, u8>>().map_err(|_| {
-                PyValueError::new_err("RGB frames must be one-dimensional uint8 arrays")
-            })?;
-            arrays.push(frame);
-        }
-        let mut parts = Vec::with_capacity(arrays.len());
-        for frame in &arrays {
-            parts.push(
-                frame
-                    .as_slice()
-                    .map_err(|_| PyValueError::new_err("RGB frames must be C-contiguous uint8"))?,
-            );
-        }
-        PackedRgbU8::from_slices(&parts)
-    }
-
-    /// Internal variable-grid NHWC RGB bridge. Both entry points share the
-    /// same geometry, planning options, and native request path.
-    #[pyo3(name = "_infer_resized_rgb", signature = (
+    /// Internal variable-grid NHWC RGB bridge.
+    #[pyo3(signature = (
         rgb_u8, image_grid_thw, token_ids, attention_mask, state,
         embodiment_id, noise, *, num_steps=None, max_new_tokens=None,
         min_new_tokens=0, terminator_ids=None, closing_ids=None,
@@ -2228,9 +2811,13 @@ impl ModelRunner {
     ) -> PyResult<Bound<'py, PyArray2<f32>>> {
         let rgb = rgb_u8
             .as_slice()
-            .map_err(|_| PyValueError::new_err("_infer_resized_rgb: RGB must be contiguous uint8"))?
+            .map_err(|_| {
+                PyValueError::new_err(
+                    "_ActionDiagnostics.infer_resized_rgb: RGB must be contiguous uint8",
+                )
+            })?
             .to_vec();
-        self.infer_resized_rgb_owned(
+        self.inner.infer_resized_rgb_owned(
             py,
             rgb,
             image_grid_thw,
@@ -2248,7 +2835,8 @@ impl ModelRunner {
         )
     }
 
-    #[pyo3(name = "_infer_resized_rgb_packed", signature = (
+    /// Internal variable-grid NHWC RGB bridge consuming a one-shot `_PackedRgbU8` holder.
+    #[pyo3(signature = (
         packed, image_grid_thw, token_ids, attention_mask, state,
         embodiment_id, noise, *, num_steps=None, max_new_tokens=None,
         min_new_tokens=0, terminator_ids=None, closing_ids=None,
@@ -2274,7 +2862,7 @@ impl ModelRunner {
     ) -> PyResult<Bound<'py, PyArray2<f32>>> {
         let rgb = packed.take_bytes()?;
         drop(packed);
-        self.infer_resized_rgb_owned(
+        self.inner.infer_resized_rgb_owned(
             py,
             rgb,
             image_grid_thw,
@@ -2291,507 +2879,6 @@ impl ModelRunner {
             raw_resize_frames,
         )
     }
-
-    /// Internal bridge used by the public model-neutral calibration runner.
-    /// Preprocessing still belongs to the GR00T policy; the runtime only sees
-    /// the exact typed tensors it executes during normal inference.
-    #[pyo3(name = "_calibrate_preprocessed", signature = (
-        pixel_values,
-        image_grid_thw,
-        token_ids,
-        attention_mask,
-        state,
-        embodiment_id,
-        noise,
-    ))]
-    #[allow(clippy::too_many_arguments)]
-    fn calibrate_preprocessed<'py>(
-        &self,
-        pixel_values: PyReadonlyArray2<'py, f32>,
-        image_grid_thw: PyReadonlyArray2<'py, u32>,
-        token_ids: PyReadonlyArray1<'py, u32>,
-        attention_mask: PyReadonlyArray1<'py, u8>,
-        state: PyReadonlyArrayDyn<'py, f32>,
-        embodiment_id: usize,
-        noise: PyReadonlyArrayDyn<'py, f32>,
-    ) -> PyResult<BTreeMap<String, f32>> {
-        let input = self.preprocessed_vla_input(
-            "_calibrate_preprocessed",
-            pixel_values,
-            image_grid_thw,
-            token_ids,
-            attention_mask,
-            state,
-            Some(embodiment_id),
-            noise,
-        )?;
-        let metadata = VlaMetadata {
-            attention_mask: Some(&input.attention_mask),
-            image_grid_thw: Some(&input.image_grid_thw),
-            embodiment_id: input.embodiment_id,
-            planning: None,
-        };
-        self.model
-            .calibration_amax(&VlaRequest::provided_with_metadata(
-                &input.observation,
-                &input.latent,
-                metadata,
-            ))
-            .map_err(runtime_err)
-    }
-
-    /// **L0** seeded variant for runtime tests. The initial standard-normal
-    /// latent is generated directly in the prepared CUDA input buffer.
-    #[pyo3(name = "_infer_patches_seeded", signature = (patches, token_ids, seed, sequence=0, draw=0))]
-    fn infer_patches_seeded<'py>(
-        &self,
-        py: Python<'py>,
-        patches: PyReadonlyArray2<'py, f32>,
-        token_ids: PyReadonlyArray1<'py, u32>,
-        seed: u64,
-        sequence: u64,
-        draw: u64,
-    ) -> PyResult<Bound<'py, PyArray2<f32>>> {
-        let expected = [self.patch_rows(), self.patch_width()];
-        let shape = patches.shape();
-        if shape.len() != 2 || shape[0] != expected[0] || shape[1] != expected[1] {
-            return Err(PyValueError::new_err(format!(
-                "apxinf_py._infer_patches_seeded: patches expected shape [{}, {}], got {:?}",
-                expected[0], expected[1], shape
-            )));
-        }
-        let patch_data = patches.as_slice().map_err(|_| {
-            PyValueError::new_err(
-                "apxinf_py._infer_patches_seeded: patches must be C-contiguous float32",
-            )
-        })?;
-        let tokens = token_ids
-            .as_slice()
-            .map_err(|_| {
-                PyValueError::new_err(
-                    "apxinf_py._infer_patches_seeded: token_ids must be C-contiguous uint32",
-                )
-            })?
-            .to_vec();
-        self.validate_tokens(&tokens)?;
-        let patch_tensor = Tensor::from_f32(Shape::new(vec![expected[0], expected[1]]), patch_data)
-            .map_err(runtime_err)?;
-        let observation = Observation {
-            vision: VisionObservation::Patches(patch_tensor),
-            token_ids: tokens,
-            state: None,
-            action_mask: None,
-        };
-        self.run_generated(py, observation, RngKey::new(seed, sequence, draw), None)
-    }
-
-    /// **L1** - infer from resized RGB `uint8` images; the selected Rust runtime
-    /// converts RGB to patches.
-    ///
-    /// * `rgb_u8` - `uint8` images, `num_views * image_size * image_size * 3`
-    ///   bytes total, in `layout` order.
-    /// * `layout` - `"nhwc"` or `"nchw"`.
-    /// * `token_ids` - `uint32` `[token_count]`.
-    /// * `noise` - optional `float32` with `initial_latent_shape`; omission
-    ///   uses the model's internal device-side sampling stream.
-    /// * `image_grid_thw` - optional `uint32` `[views, 3]` patch grids for models
-    ///   that accept per-request image sizes; `rgb_u8` then packs each view at
-    ///   `grid_h * patch_size x grid_w * patch_size`.
-    ///
-    /// Returns the normalized-domain action, `float32` `[action_horizon, action_dim]`.
-    #[pyo3(signature = (rgb_u8, layout, token_ids, noise=None, action_mask=None, state=None, image_grid_thw=None))]
-    #[allow(clippy::too_many_arguments)]
-    fn infer_rgb<'py>(
-        &self,
-        py: Python<'py>,
-        rgb_u8: PyReadonlyArrayDyn<'py, u8>,
-        layout: &str,
-        token_ids: PyReadonlyArray1<'py, u32>,
-        noise: Option<PyReadonlyArrayDyn<'py, f32>>,
-        action_mask: Option<PyReadonlyArray2<'py, f32>>,
-        state: Option<PyReadonlyArray1<'py, f32>>,
-        image_grid_thw: Option<PyReadonlyArray2<'py, u32>>,
-    ) -> PyResult<Bound<'py, PyArray2<f32>>> {
-        let (mut observation, grids) =
-            self.rgb_observation("infer_rgb", rgb_u8, layout, token_ids, image_grid_thw)?;
-        observation.action_mask = action_mask
-            .map(|value| self.action_mask_tensor(value))
-            .transpose()?;
-        if let Some(state) = state {
-            observation.state = Some(self.state_tensor(state)?);
-        }
-        match noise {
-            Some(noise) => {
-                let noise_tensor = self.noise_tensor(noise)?;
-                self.run_provided(py, observation, noise_tensor, grids.as_deref())
-            }
-            None => {
-                let rng = self.next_sampling_rng()?;
-                self.run_generated(py, observation, rng, grids.as_deref())
-            }
-        }
-    }
-
-    /// **L1** raw-RGB inference for stateful, fixed-view VLA runtimes.
-    ///
-    /// X-VLA consumes camera frames, a proprioceptive vector, an instruction
-    /// token sequence and a domain id. `rgb_u8` carries one complete frame per
-    /// supplied camera in view order (`1..=num_views` frames); the runtime pads
-    /// the missing views exactly as the reference processor does. `state` is a
-    /// `float32` `[proprio_dim]` vector and `embodiment_id` selects the domain
-    /// row of the checkpoint's domain-aware projections.
-    #[pyo3(name = "infer_rgb_state", signature = (rgb_u8, layout, token_ids, state, embodiment_id, noise=None))]
-    fn infer_rgb_state<'py>(
-        &self,
-        py: Python<'py>,
-        rgb_u8: PyReadonlyArray1<'py, u8>,
-        layout: &str,
-        token_ids: PyReadonlyArray1<'py, u32>,
-        state: PyReadonlyArray1<'py, f32>,
-        embodiment_id: usize,
-        noise: Option<PyReadonlyArrayDyn<'py, f32>>,
-    ) -> PyResult<Bound<'py, PyArray2<f32>>> {
-        let contract = self.require_rgb_contract("infer_rgb_state")?;
-        let layout = parse_layout(layout)?;
-        let frame_bytes = contract.image_size * contract.image_size * 3;
-        let bytes = rgb_u8
-            .as_slice()
-            .map_err(|_| {
-                PyValueError::new_err(
-                    "apxinf_py.infer_rgb_state: rgb_u8 must be C-contiguous uint8",
-                )
-            })?
-            .to_vec();
-        if bytes.is_empty() || bytes.len() % frame_bytes != 0 {
-            return Err(PyValueError::new_err(format!(
-                "apxinf_py.infer_rgb_state: rgb_u8 must contain whole {}x{}x3 frames, got {} bytes",
-                contract.image_size,
-                contract.image_size,
-                bytes.len()
-            )));
-        }
-        let views = bytes.len() / frame_bytes;
-        if views > contract.num_views {
-            return Err(PyValueError::new_err(format!(
-                "apxinf_py.infer_rgb_state: got {views} camera views, model accepts at most {}",
-                contract.num_views
-            )));
-        }
-        let tokens = token_ids
-            .as_slice()
-            .map_err(|_| {
-                PyValueError::new_err(
-                    "apxinf_py.infer_rgb_state: token_ids must be C-contiguous uint32",
-                )
-            })?
-            .to_vec();
-        self.validate_tokens(&tokens)?;
-        let state_data = state.as_slice().map_err(|_| {
-            PyValueError::new_err("apxinf_py.infer_rgb_state: state must be C-contiguous float32")
-        })?;
-        if state_data.is_empty() {
-            return Err(PyValueError::new_err(
-                "apxinf_py.infer_rgb_state: state must be non-empty",
-            ));
-        }
-        let state =
-            Tensor::from_f32(Shape::new(vec![state_data.len()]), state_data).map_err(runtime_err)?;
-        let observation = Observation {
-            vision: VisionObservation::RgbU8 { bytes, layout },
-            token_ids: tokens,
-            state: Some(state),
-            action_mask: None,
-        };
-        let metadata = VlaMetadata {
-            embodiment_id: Some(embodiment_id),
-            ..VlaMetadata::default()
-        };
-        match noise {
-            Some(noise) => {
-                let noise_tensor = self.noise_tensor(noise)?;
-                let request =
-                    VlaRequest::provided_with_metadata(&observation, &noise_tensor, metadata);
-                let flat = self.model.infer_host_f32(&request).map_err(runtime_err)?;
-                self.action_array(py, flat)
-            }
-            None => {
-                let request = VlaRequest::generated_with_metadata(
-                    &observation,
-                    self.next_sampling_rng()?,
-                    metadata,
-                );
-                let flat = self.model.infer_host_f32(&request).map_err(runtime_err)?;
-                self.action_array(py, flat)
-            }
-        }
-    }
-
-    /// Diagnostic variant of [`ModelRunner::infer_rgb`] with model-local phase
-    /// timings. Currently only SmolVLA implements the profile.
-    #[pyo3(name = "infer_rgb_profiled", signature = (rgb_u8, layout, token_ids, noise=None, action_mask=None, state=None, image_grid_thw=None))]
-    #[allow(clippy::too_many_arguments)]
-    fn infer_rgb_profiled<'py>(
-        &self,
-        py: Python<'py>,
-        rgb_u8: PyReadonlyArrayDyn<'py, u8>,
-        layout: &str,
-        token_ids: PyReadonlyArray1<'py, u32>,
-        noise: Option<PyReadonlyArrayDyn<'py, f32>>,
-        action_mask: Option<PyReadonlyArray2<'py, f32>>,
-        state: Option<PyReadonlyArray1<'py, f32>>,
-        image_grid_thw: Option<PyReadonlyArray2<'py, u32>>,
-    ) -> PyResult<(Bound<'py, PyArray2<f32>>, BTreeMap<String, f64>)> {
-        let (mut observation, grids) = self.rgb_observation(
-            "infer_rgb_profiled",
-            rgb_u8,
-            layout,
-            token_ids,
-            image_grid_thw,
-        )?;
-        observation.action_mask = action_mask
-            .map(|value| self.action_mask_tensor(value))
-            .transpose()?;
-        if let Some(state) = state {
-            observation.state = Some(self.state_tensor(state)?);
-        }
-        match noise {
-            Some(noise) => {
-                let noise_tensor = self.noise_tensor(noise)?;
-                self.run_profiled_provided(py, observation, noise_tensor, grids.as_deref())
-            }
-            None => {
-                let rng = self.next_sampling_rng()?;
-                self.run_profiled_generated(py, observation, rng, grids.as_deref())
-            }
-        }
-    }
-
-    /// **L1** discrete action-token inference for autoregressive token VLAs
-    /// (π0-FAST). Raw observations in, FAST action tokens out.
-    ///
-    /// The engine returns token ids, never continuous actions: π0-FAST decodes
-    /// actions by autoregressing FAST tokens, so detokenization (BPE + DCT) and
-    /// unnormalization belong to the policy layer that knows the tokenizer.
-    ///
-    /// * `rgb_u8` — `uint8` `[num_views, image_size, image_size, 3]` or the
-    ///   channels-first equivalent selected by `layout`.
-    /// * `token_ids` — `uint32` `[token_count]` (1..=max_token_len).
-    ///
-    /// * `stop_token` — optional id that ends the stream: the runtime emits it
-    ///   and stops, returning a shorter array. Pass the FAST `|` terminator to
-    ///   skip the ~90% of `max_action_tokens` that the detokenizer discards.
-    ///
-    /// * `max_new_tokens` — optional per-call limit in `1..=max_action_tokens`.
-    ///   With `stop_token=None`, emit exactly this many ids (including any `|`).
-    ///   This bounds the actual decode loop, not a slice of a longer result.
-    ///
-    /// Returns `uint32` `[1..=max_action_tokens]`, including `stop_token` when
-    /// it was hit.
-    #[pyo3(name = "infer_action_tokens_rgb", signature = (rgb_u8, layout, token_ids, stop_token=None, *, max_new_tokens=None))]
-    fn infer_action_tokens_rgb<'py>(
-        &self,
-        py: Python<'py>,
-        rgb_u8: PyReadonlyArrayDyn<'py, u8>,
-        layout: &str,
-        token_ids: PyReadonlyArray1<'py, u32>,
-        stop_token: Option<u32>,
-        max_new_tokens: Option<usize>,
-    ) -> PyResult<Bound<'py, PyArray1<u32>>> {
-        let token_shape = self.action_tokens.ok_or_else(|| {
-            PyValueError::new_err(
-                "apxinf_py.infer_action_tokens_rgb: loaded model does not produce \
-                 discrete action tokens (it is a continuous-action runtime)",
-            )
-        })?;
-        if let Some(limit) = max_new_tokens {
-            if limit == 0 || limit > token_shape[1] {
-                return Err(PyValueError::new_err(format!(
-                    "max_new_tokens must be in 1..={}, got {limit}",
-                    token_shape[1]
-                )));
-            }
-        }
-        let (observation, _) =
-            self.rgb_observation("infer_action_tokens_rgb", rgb_u8, layout, token_ids, None)?;
-        // Token VLAs condition on the observation alone; the request still
-        // carries an initial latent, and the runtime ignores it.
-        let unused_latent = Tensor::zeros(Shape::new(vec![1, 1]), DType::F32);
-        let request = VlaRequest::provided(&observation, &unused_latent);
-        let decoded = self
-            .model
-            .infer_action_tokens_with_limit(&request, stop_token, max_new_tokens)
-            .map_err(runtime_err)?;
-        let values = decoded.to_f32_vec().map_err(runtime_err)?;
-        if values.is_empty() || values.len() > token_shape[1] {
-            return Err(PyRuntimeError::new_err(format!(
-                "apxinf_py.infer_action_tokens_rgb: runtime produced {} tokens, expected 1..={}",
-                values.len(),
-                token_shape[1]
-            )));
-        }
-        let ids = values
-            .into_iter()
-            .map(|value| value as u32)
-            .collect::<Vec<u32>>();
-        Ok(Array1::from_vec(ids).into_pyarray_bound(py))
-    }
-
-    /// Internal native-BF16 activation probe used by ``scripts/calibrate_pi05.py``.
-    #[pyo3(name = "_calibrate_rgb", signature = (rgb_u8, layout, token_ids, noise))]
-    fn calibrate_rgb(
-        &self,
-        rgb_u8: PyReadonlyArrayDyn<'_, u8>,
-        layout: &str,
-        token_ids: PyReadonlyArray1<'_, u32>,
-        noise: PyReadonlyArrayDyn<'_, f32>,
-    ) -> PyResult<BTreeMap<String, f32>> {
-        let (observation, _) =
-            self.rgb_observation("_calibrate_rgb", rgb_u8, layout, token_ids, None)?;
-        let noise = self.noise_tensor(noise)?;
-        self.model
-            .calibration_amax(&VlaRequest::provided(&observation, &noise))
-            .map_err(runtime_err)
-    }
-
-    /// Stable logical sites required by this model's static-FP8 execution plan.
-    #[pyo3(name = "_calibration_plan")]
-    fn calibration_plan(&self) -> PyResult<Vec<String>> {
-        self.model.calibration_plan().map_err(runtime_err)
-    }
-
-    /// Internal native-BF16 activation probe used by ``scripts/calibrate_pi0fast.py``.
-    ///
-    /// π0-FAST has no latent to seed: the decode is a deterministic greedy
-    /// argmax, so the same Observation always produces the same activations.
-    /// ``stop_token`` ends the capture where inference would: a profile is only
-    /// valid for the activations deployment quantizes, and free-running past the
-    /// terminator records decode steps no rollout ever reaches.
-    #[pyo3(name = "_calibrate_tokens_rgb", signature = (rgb_u8, layout, token_ids, stop_token=None))]
-    fn calibrate_tokens_rgb(
-        &self,
-        rgb_u8: PyReadonlyArrayDyn<'_, u8>,
-        layout: &str,
-        token_ids: PyReadonlyArray1<'_, u32>,
-        stop_token: Option<u32>,
-    ) -> PyResult<BTreeMap<String, f32>> {
-        self.action_tokens.ok_or_else(|| {
-            PyValueError::new_err(
-                "apxinf_py._calibrate_tokens_rgb: loaded model does not produce \
-                 discrete action tokens (it is a continuous-action runtime)",
-            )
-        })?;
-        let (observation, _) =
-            self.rgb_observation("_calibrate_tokens_rgb", rgb_u8, layout, token_ids, None)?;
-        let unused_latent = Tensor::zeros(Shape::new(vec![1, 1]), DType::F32);
-        let request = VlaRequest::provided(&observation, &unused_latent);
-        self.model
-            .calibration_amax_stop(&request, stop_token)
-            .map_err(runtime_err)
-    }
-
-    /// Seeded L1 inference. This avoids creating or transferring a host noise
-    /// array and fills the latent on the runtime's CUDA stream.
-    #[pyo3(signature = (rgb_u8, layout, token_ids, seed, sequence=0, draw=0))]
-    fn infer_rgb_seeded<'py>(
-        &self,
-        py: Python<'py>,
-        rgb_u8: PyReadonlyArrayDyn<'py, u8>,
-        layout: &str,
-        token_ids: PyReadonlyArray1<'py, u32>,
-        seed: u64,
-        sequence: u64,
-        draw: u64,
-    ) -> PyResult<Bound<'py, PyArray2<f32>>> {
-        let (observation, _) =
-            self.rgb_observation("infer_rgb_seeded", rgb_u8, layout, token_ids, None)?;
-        self.run_generated(py, observation, RngKey::new(seed, sequence, draw), None)
-    }
-
-    /// Reset the implicit device-side sampling stream used when `noise=None`.
-    /// Supplying a seed also replaces the configured seed.
-    #[pyo3(signature = (seed=None))]
-    fn reset_sampling(&self, seed: Option<u64>) {
-        if let Some(seed) = seed {
-            self.sampling_seed.set(seed);
-        }
-        self.sampling_draw.set(0);
-    }
-
-    /// Device string, e.g. `"cuda:0"`.
-    #[getter]
-    fn device(&self) -> String {
-        self.device.to_string()
-    }
-
-    /// Actual loaded implementation; `auto` is resolved during loading.
-    #[getter]
-    fn model_variant(&self) -> PyResult<Option<&'static str>> {
-        Ok(self.model.vla().map_err(runtime_err)?.model_variant())
-    }
-
-    /// Current implicit execution mode, as reported by the loaded VLA runtime.
-    /// Check after inference: a runtime may prepare its plan on first use.
-    #[getter]
-    fn execution_mode(&self) -> PyResult<&'static str> {
-        Ok(self.model.vla().map_err(runtime_err)?.execution_mode())
-    }
-
-    /// Complete supplied-noise shape; it may differ from the action readout.
-    #[getter]
-    fn initial_latent_shape(&self) -> PyResult<Vec<usize>> {
-        Ok(self.model.vla().map_err(runtime_err)?.initial_latent_shape())
-    }
-    #[getter]
-    fn action_dim(&self) -> usize {
-        self.action_shape()[1]
-    }
-
-    #[getter]
-    fn action_horizon(&self) -> usize {
-        self.action_shape()[0]
-    }
-
-    #[getter]
-    fn num_views(&self) -> usize {
-        self.contract.num_views
-    }
-
-    #[getter]
-    fn image_size(&self) -> usize {
-        self.contract.image_size
-    }
-
-    #[getter]
-    fn patch_size(&self) -> usize {
-        self.contract.patch_size
-    }
-
-    #[getter]
-    fn patches_per_view(&self) -> usize {
-        self.patch_rows() / self.num_views()
-    }
-
-    #[getter]
-    fn max_token_len(&self) -> usize {
-        self.max_token_len_value()
-    }
-
-    #[getter]
-    fn accepts_rgb_u8(&self) -> bool {
-        self.contract.accepts_rgb_u8
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "ModelRunner(device={}, action=[{}, {}], views={}, image={}, patch={})",
-            self.device(),
-            self.action_horizon(),
-            self.action_dim(),
-            self.num_views(),
-            self.image_size(),
-            self.patch_size(),
-        )
-    }
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
@@ -2806,7 +2893,10 @@ fn apxinf_py(module: &Bound<'_, PyModule>) -> PyResult<()> {
         "QWEN_DRIVE_FIXED_SCENE_TOKENS",
         apxinf_model::qwen_drive::FIXED_SCENE_TOKENS,
     )?;
-    module.add_class::<ModelRunner>()?;
+    module.add_class::<ActionRunner>()?;
+    module.add_class::<ActionContract>()?;
+    module.add_class::<Calibrator>()?;
+    module.add_class::<ActionDiagnostics>()?;
     module.add_class::<SpeechRunner>()?;
     module.add_class::<AsrRunner>()?;
     module.add_class::<DecisionRunner>()?;
@@ -2865,7 +2955,7 @@ mod tests {
             SchemaDecisionScore,
         };
 
-        const REQUEST: &str = include_str!("../../../tests/fixtures/decision/schema.json");
+        const REQUEST: &str = include_str!("../../../verification/fixtures/decision/schema.json");
 
         struct StubCodeRuntime {
             output: Option<apxinf_core::Result<DecisionOutput>>,
@@ -3183,5 +3273,115 @@ mod tests {
         assert!(PackedRgbU8::from_slices(&[&[]]).is_err());
         let part = &[1u8][..];
         assert!(PackedRgbU8::from_slices(&vec![part; 65_536]).is_err());
+    }
+
+    #[test]
+    fn speech_runner_from_pretrained_accepts_str_and_pathlike_and_rejects_non_path() {
+        use pyo3::exceptions::PyTypeError;
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let cls = py.get_type_bound::<SpeechRunner>();
+            let pathlib = py.import_bound("pathlib").unwrap();
+            let missing_str = "/nonexistent/apxinf-speech-checkpoint";
+            let missing_path = pathlib.call_method1("Path", (missing_str,)).unwrap();
+
+            let ns = PyDict::new_bound(py);
+            py.run_bound(
+                "class CustomPath:\n    def __init__(self, value):\n        self._value = value\n    def __fspath__(self):\n        return self._value\ncustom_path = CustomPath('/nonexistent/apxinf-speech-checkpoint')\n",
+                None,
+                Some(&ns),
+            )
+            .unwrap();
+            let custom_path = ns.get_item("custom_path").unwrap().unwrap();
+
+            let kwargs = PyDict::new_bound(py);
+            kwargs.set_item("device", "cpu").unwrap();
+            for arg in [
+                missing_str.into_py(py),
+                missing_path.into_py(py),
+                custom_path.into_py(py),
+            ] {
+                let err = cls
+                    .call_method("from_pretrained", (arg,), Some(&kwargs))
+                    .unwrap_err();
+                assert!(err.is_instance_of::<PyRuntimeError>(py), "{err}");
+            }
+
+            let err = cls
+                .call_method("from_pretrained", (123i64,), Some(&kwargs))
+                .unwrap_err();
+            assert!(err.is_instance_of::<PyTypeError>(py), "{err}");
+        });
+    }
+
+    #[test]
+    fn model_runner_load_assets_accepts_str_and_path_dicts_and_rejects_non_dict_or_bad_values() {
+        use pyo3::exceptions::PyTypeError;
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let cls = py.get_type_bound::<ActionRunner>();
+            let pathlib = py.import_bound("pathlib").unwrap();
+            let types_mod = py.import_bound("types").unwrap();
+            let path_obj = pathlib.call_method1("Path", ("/tmp/norm.json",)).unwrap();
+
+            let str_assets = PyDict::new_bound(py);
+            str_assets.set_item("norm", "/tmp/norm.json").unwrap();
+
+            let path_assets = PyDict::new_bound(py);
+            path_assets.set_item("norm", &path_obj).unwrap();
+
+            let mixed_assets = PyDict::new_bound(py);
+            mixed_assets.set_item("a", "/tmp/a.json").unwrap();
+            mixed_assets.set_item("b", &path_obj).unwrap();
+
+            for assets in [
+                str_assets.into_py(py),
+                path_assets.into_py(py),
+                mixed_assets.into_py(py),
+                py.None(),
+            ] {
+                let kwargs = PyDict::new_bound(py);
+                kwargs.set_item("device", "cpu").unwrap();
+                kwargs.set_item("assets", assets).unwrap();
+                let err = cls
+                    .call_method(
+                        "load",
+                        ("pi05", "/nonexistent/apxinf-model"),
+                        Some(&kwargs),
+                    )
+                    .unwrap_err();
+                assert!(err.is_instance_of::<PyRuntimeError>(py), "{err}");
+            }
+
+            let mapping_src = PyDict::new_bound(py);
+            mapping_src.set_item("norm", "/tmp/norm.json").unwrap();
+            let mapping_proxy = types_mod
+                .call_method1("MappingProxyType", (mapping_src,))
+                .unwrap();
+
+            let bad_value = PyDict::new_bound(py);
+            bad_value.set_item("norm", 123i64).unwrap();
+
+            let bad_key = PyDict::new_bound(py);
+            bad_key.set_item(1i64, "/tmp/norm.json").unwrap();
+
+            for assets in [
+                mapping_proxy.into_py(py),
+                bad_value.into_py(py),
+                bad_key.into_py(py),
+            ] {
+                let kwargs = PyDict::new_bound(py);
+                kwargs.set_item("device", "cpu").unwrap();
+                kwargs.set_item("assets", assets).unwrap();
+                let err = cls
+                    .call_method(
+                        "load",
+                        ("pi05", "/nonexistent/apxinf-model"),
+                        Some(&kwargs),
+                    )
+                    .unwrap_err();
+                assert!(err.is_instance_of::<PyTypeError>(py), "{err}");
+            }
+        });
     }
 }

@@ -60,7 +60,7 @@ impl PlanarSwiGluWeights {
             let upload = |bytes: &[u8]| -> Result<CudaBuffer> {
                 let buffer =
                     CudaBuffer::alloc(bytes.len(), ctx.device_id()).map_err(Error::Cuda)?;
-                buffer.copy_from_host(bytes).map_err(Error::Cuda)?;
+                buffer.copy_from_host_on(bytes, ctx.stream()).map_err(Error::Cuda)?;
                 Ok(buffer)
             };
             let pair = upload(&pack_panels(

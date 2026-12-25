@@ -10,7 +10,8 @@ use half::{bf16, f16};
 
 use crate::vla::{
     Action, ExecutionMode, ExecutionPolicy, ImageLayout, InferenceSpec, InitialLatent, Observation,
-    PreparationStatus, PreparedInference, VisionObservation, VlaRequest, VlaRuntime,
+    PreparationStatus, PrepareEffect, PrepareEvent, PrepareStateMachine, PreparedInference,
+    VisionObservation, VlaRequest, VlaRuntime,
 };
 
 use super::prepare::CapturedGraph;
@@ -131,7 +132,8 @@ impl Pi05PreparedInference {
                             bytes.len()
                         )));
                     }
-                    raw.copy_from_host(bytes).map_err(Error::Cuda)?;
+                    raw.copy_from_host_on(bytes, self.backend.stream())
+                        .map_err(Error::Cuda)?;
                     None
                 }
             },
@@ -157,7 +159,7 @@ impl Pi05PreparedInference {
                 self.normal_generator.borrow_mut().generate(rng)?;
             }
         }
-        copy_token_ids(&inputs.token_ids, &observation.token_ids)?;
+        copy_token_ids(&self.backend, &inputs.token_ids, &observation.token_ids)?;
         Ok(())
     }
 
@@ -288,6 +290,7 @@ pub struct Pi05ModelRunner {
     config: Arc<Pi05Config>,
     model: ModelVariant,
     prepared: RefCell<Option<(InferenceSpec, Rc<Pi05PreparedInference>)>>,
+    plan_state: RefCell<PrepareStateMachine>,
 }
 
 // Keep policy selection testable without inducing a real GPU capture failure.
@@ -333,11 +336,13 @@ impl Pi05ModelRunner {
         config: Arc<Pi05Config>,
         model: ModelVariant,
     ) -> Self {
+        let max_token_len = Some(config.max_token_len);
         Self {
             backend,
             config,
             model,
             prepared: RefCell::new(None),
+            plan_state: RefCell::new(PrepareStateMachine::new(max_token_len)),
             provider_workspace: ProviderWorkspace::default(),
         }
     }
@@ -370,8 +375,9 @@ impl Pi05ModelRunner {
             &Tensor::zeros(noise_shape(&self.config), dtype),
         )?;
         let normal_generator = backend::create_normal_generator(&self.backend, noise.clone())?;
-        let token_ids = DeviceBuffer::alloc_zeros(spec.token_count * 4, cuda.device_id())
-            .map_err(Error::Cuda)?;
+        let token_ids =
+            DeviceBuffer::alloc_zeros_async(spec.token_count * 4, cuda.device_id(), cuda.stream())
+                .map_err(Error::Cuda)?;
         Ok(PreparedBuffers {
             patches,
             noise,
@@ -427,7 +433,13 @@ impl Pi05ModelRunner {
         let raw_images = spec
             .image_layout
             .is_some()
-            .then(|| DeviceBuffer::alloc_zeros(image_bytes(&self.config), cuda.device_id()))
+            .then(|| {
+                DeviceBuffer::alloc_zeros_async(
+                    image_bytes(&self.config),
+                    cuda.device_id(),
+                    cuda.stream(),
+                )
+            })
             .transpose()
             .map_err(Error::Cuda)?;
         let inputs = self.prepare_eager_inputs(spec, patches, noise, token_ids, raw_images)?;
@@ -487,8 +499,12 @@ impl Pi05ModelRunner {
             None => {
                 let raw_images = if raw_rgb {
                     Some(
-                        DeviceBuffer::alloc_zeros(image_bytes(&self.config), cuda.device_id())
-                            .map_err(Error::Cuda)?,
+                        DeviceBuffer::alloc_zeros_async(
+                            image_bytes(&self.config),
+                            cuda.device_id(),
+                            cuda.stream(),
+                        )
+                        .map_err(Error::Cuda)?,
                     )
                 } else {
                     None
@@ -534,24 +550,47 @@ impl VlaRuntime for Pi05ModelRunner {
         let observation = request.observation;
         observation.validate()?;
         let spec = observation.inference_spec();
-        let needs_prepare = self
-            .prepared
-            .borrow()
-            .as_ref()
-            .map_or(true, |(cached_spec, _)| *cached_spec != spec);
-        if needs_prepare {
-            // Release the old implicit plan before preparing a replacement.
-            // Explicitly retained plans are caller-owned and remain alive.
-            self.clear_prepared()?;
+        let effects = self.plan_state.borrow_mut().apply(PrepareEvent::Run { spec });
+        for effect in effects {
+            match effect {
+                PrepareEffect::Reject(reason) => return Err(Error::Other(reason)),
+                PrepareEffect::DropPreviousPlan => {
+                    // Release the old implicit plan before preparing a replacement.
+                    // Explicitly retained plans are caller-owned and remain alive.
+                    backend::synchronize(&self.backend)?;
+                    drop(self.prepared.borrow_mut().take());
+                }
+                PrepareEffect::AllocateBuffers(_) => {}
+                PrepareEffect::CaptureGraph(target_spec) => {
+                    let built = match self.build_prepared(&target_spec, ExecutionPolicy::PreferGraph)
+                    {
+                        Ok(plan) => plan,
+                        Err(err) => {
+                            self.plan_state.borrow_mut().apply(PrepareEvent::Clear);
+                            return Err(err);
+                        }
+                    };
+                    let event = match built.status() {
+                        PreparationStatus::Ready {
+                            mode: ExecutionMode::Graph,
+                            ..
+                        } => PrepareEvent::CaptureSucceeded,
+                        PreparationStatus::Ready {
+                            mode: ExecutionMode::Eager,
+                            fallback_reason,
+                        } => PrepareEvent::CaptureFailed {
+                            reason: fallback_reason.unwrap_or_else(|| "eager fallback".into()),
+                        },
+                        _ => PrepareEvent::Clear,
+                    };
+                    self.plan_state.borrow_mut().apply(event);
+                    *self.prepared.borrow_mut() = Some((target_spec, Rc::new(built)));
+                }
+                PrepareEffect::FallbackEager { .. } | PrepareEffect::ExecutePlan(_) => {}
+            }
         }
         let prepared = {
             let mut cache = self.prepared.borrow_mut();
-            if cache
-                .as_ref()
-                .is_some_and(|(cached_spec, _)| *cached_spec != spec)
-            {
-                drop(cache.take());
-            }
             cached_or_build(&mut cache, spec, || {
                 self.build_prepared(&spec, ExecutionPolicy::PreferGraph)
             })?
@@ -581,29 +620,15 @@ impl VlaRuntime for Pi05ModelRunner {
     }
 
     fn execution_mode(&self) -> &'static str {
-        match self
-            .prepared
-            .borrow()
-            .as_ref()
-            .map(|(_, plan)| plan.status())
-        {
-            None => "unprepared",
-            Some(PreparationStatus::Ready {
-                mode: ExecutionMode::Graph,
-                ..
-            }) => "graph",
-            Some(PreparationStatus::Ready {
-                mode: ExecutionMode::Eager,
-                ..
-            }) => "eager",
-            Some(PreparationStatus::Invalidated) => "invalidated",
-            Some(PreparationStatus::RuntimeManaged) => "runtime-managed",
-        }
+        self.plan_state.borrow().execution_mode()
     }
 
     fn clear_prepared(&self) -> Result<()> {
-        backend::synchronize(&self.backend)?;
-        drop(self.prepared.borrow_mut().take());
+        let effects = self.plan_state.borrow_mut().apply(PrepareEvent::Clear);
+        if effects.contains(&PrepareEffect::DropPreviousPlan) || self.prepared.borrow().is_some() {
+            backend::synchronize(&self.backend)?;
+            drop(self.prepared.borrow_mut().take());
+        }
         Ok(())
     }
 
@@ -661,12 +686,14 @@ fn validate_image_bytes(config: &Pi05Config, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn copy_token_ids(buffer: &DeviceBuffer, token_ids: &[u32]) -> Result<()> {
+fn copy_token_ids(ctx: &Context, buffer: &DeviceBuffer, token_ids: &[u32]) -> Result<()> {
     let bytes = token_ids
         .iter()
         .flat_map(|value| value.to_ne_bytes())
         .collect::<Vec<_>>();
-    buffer.copy_from_host(&bytes).map_err(Error::Cuda)
+    buffer
+        .copy_from_host_on(&bytes, ctx.stream())
+        .map_err(Error::Cuda)
 }
 
 fn normalize_tensor(

@@ -25,7 +25,7 @@ pub(crate) fn load(
         ));
     };
     let ctx = Arc::new(MacaContext::new(device_id)?);
-    Ok(LoadedModel::Vla(Box::new(load_runner(
+    Ok(LoadedModel::Action(Box::new(load_runner(
         path, ctx, options, config,
     )?)))
 }
@@ -38,6 +38,7 @@ pub fn load_runner(
     options: &LoadOptions,
     config: Option<Config>,
 ) -> Result<MacaPi05Runner> {
+    options.reject_family_overrides("pi05")?;
     if options.precision != ModelPrecision::Auto {
         return Err(Error::Other(
             "π0.5 uses model_variant instead of precision".into(),

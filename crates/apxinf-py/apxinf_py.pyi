@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
+import os
+from typing import TypeVar, overload
+
 import numpy as np
 import numpy.typing as npt
 
 __version__: str
 
+_PathT = TypeVar("_PathT", bound=str | os.PathLike[str])
+
 class HfTokenizer:
     """Rust-backed Hugging Face ``tokenizer.json`` runtime."""
 
     @staticmethod
-    def from_file(path: str) -> "HfTokenizer": ...
+    def from_file(path: str | os.PathLike[str]) -> "HfTokenizer": ...
     def encode(self, text: str) -> list[int]: ...
+    def encode_with_special_tokens(self, text: str, add_special_tokens: bool) -> list[int]: ...
     def decode(self, token_ids: list[int]) -> str: ...
     def add_tokens(self, tokens: list[str]) -> int: ...
     def token_to_id(self, token: str) -> int | None: ...
@@ -23,192 +29,125 @@ class SentencePieceTokenizer:
     """Native SentencePiece ``.model`` runtime."""
 
     @staticmethod
-    def from_file(path: str) -> "SentencePieceTokenizer": ...
+    def from_file(path: str | os.PathLike[str]) -> "SentencePieceTokenizer": ...
     def encode(self, text: str, add_bos: bool = ...) -> list[int]: ...
 
 class _PackedRgbU8:
     """Owned contiguous RGB storage consumed by one inference call."""
     ...
 
-class ModelRunner:
-    """A loaded VLA model handle exposing its bare-model inference contract."""
-
-    @property
-    def execution_mode(self) -> str:
-        """Current implicit execution mode reported by the runtime."""
-        ...
-
-    @property
-    def initial_latent_shape(self) -> list[int]:
-        """Complete noise geometry declared by the runtime, including batch if required."""
-        ...
+class SpeechRunner:
+    """Loaded TTS runtime handle exposing fixed-shape preparation and synthesis."""
 
     @staticmethod
-    def load(
-        model: str,
-        path: str,
+    def from_pretrained(
+        model_path: str | os.PathLike[str],
         device: str = ...,
         precision: str = ...,
-        calibration: str | None = ...,
-        tactics: str | None = ...,
+        model_name: str = ...,
         autotune: bool = ...,
-        config_json: str | None = ...,
-        action_horizon: int | None = ...,
-        num_views: int | None = ...,
-        num_flow_steps: int | None = ...,
-        flow_start_time: float | None = ...,
-        sampling_seed: int = ...,
-        assets: dict[str, str] | None = ...,
-        model_variant: str | None = ...,
-        weight_layout_budget_bytes: int | None = ...,
-        execution: str | None = ...,
-    ) -> "ModelRunner":
-        """Load a checkpoint through the unified ``AutoModel`` frontend.
+        tuning_dir: str | os.PathLike[str] | None = ...,
+    ) -> "SpeechRunner": ...
 
-        ``device`` is ``cuda:N`` (default) or ``cpu``.
-        ``precision`` is ``auto`` (default), ``fp8``, ``bf16``, or ``int8``.
-        PI0.5 uses ``model_variant``: CUDA accepts ``auto``, ``bf16``,
-        ``fp8_static``, ``int8_dynamic``; CPU accepts ``auto``/``fp32_reference``.
-        Leave legacy ``precision`` at ``auto`` for PI0.5.
-        ``config_json`` supplies architecture JSON when it is stored outside the
-        checkpoint's ``config.json``. ``None`` leaves loading to AutoModel.
-        ``action_horizon`` overrides the checkpoint's chunk length (a sequence
-        length, not a weight dimension).
-        ``num_views`` serves fewer cameras than the checkpoint declares (1..=its
-        own count), which is numerically equivalent to openpi padding + masking
-        the absent views but skips their patch tokens.
-        ``num_flow_steps`` and ``flow_start_time`` are PI0.5 deployment overrides.
-        ``sampling_seed`` seeds the implicit device-side noise stream.
-        ``weight_layout_budget_bytes`` limits live extra PI0.5 BF16/FP8
-        language gate/up weight layouts. ``None`` permits one extra per weight
-        for concurrent consumers, released with its last execution/graph;
-        retired bases may change layout in place. ``0`` uses canonical layouts.
-        Temporary buffers and execution
-        workspaces are excluded.
-        ``execution`` selects an implicit plan policy for supported CUDA VLA
-        runtimes. Omit it for the model default; unsupported combinations raise
-        an error rather than ignoring an explicit request.
-        """
-        ...
-
-    def _infer_preprocessed(
+    def prepare(
         self,
-        pixel_values: npt.NDArray[np.float32],
-        image_grid_thw: npt.NDArray[np.uint32],
-        token_ids: npt.NDArray[np.uint32],
-        attention_mask: npt.NDArray[np.uint8],
-        state: npt.NDArray[np.float32],
-        embodiment_id: int | None,
-        noise: npt.NDArray[np.float32],
+        phone_count: int,
+        bert_token_count: int,
+        reference_phone_count: int,
+        reference_bert_token_count: int,
+        reference_audio_samples: int,
+        reference_frames: int,
+        reference_spec_frames: int,
+        target_frames: int,
+        sample_steps: int = ...,
+    ) -> None: ...
+
+    def clear_prepared(self) -> None: ...
+
+    def configure_cache(
+        self,
         *,
-        num_steps: int | None = None,
-        max_new_tokens: int | None = None,
-        min_new_tokens: int = 0,
-        terminator_ids: list[int] | None = None,
-        closing_ids: list[int] | None = None,
-    ) -> npt.NDArray[np.float32]:
-        """Private L0 path for processor-produced typed VLA inputs."""
-        ...
+        prompt: bool = ...,
+        text: bool = ...,
+        max_text_entries: int = ...,
+    ) -> None: ...
 
-    @staticmethod
-    def _pack_rgb_u8_frames(frames: list[npt.NDArray[np.uint8]]) -> _PackedRgbU8: ...
+    def clear_cache(self, *, reset_stats: bool = ...) -> None: ...
 
-    def _infer_resized_rgb(
+    def cache_info(self) -> dict[str, int | bool]: ...
+
+    @property
+    def is_prepared(self) -> bool: ...
+
+    def synthesize(
         self,
-        rgb_u8: npt.NDArray[np.uint8],
-        image_grid_thw: npt.NDArray[np.uint32],
-        token_ids: npt.NDArray[np.uint32],
-        attention_mask: npt.NDArray[np.uint8],
-        state: npt.NDArray[np.float32],
-        embodiment_id: int | None,
-        noise: npt.NDArray[np.float32],
+        phone_ids: npt.NDArray[np.uint32],
+        bert_token_ids: npt.NDArray[np.uint32],
+        word2ph: npt.NDArray[np.uint32],
+        reference_phone_ids: npt.NDArray[np.uint32],
+        reference_bert_token_ids: npt.NDArray[np.uint32],
+        reference_word2ph: npt.NDArray[np.uint32],
+        reference_audio_16k: npt.NDArray[np.float32],
+        reference_mel: npt.NDArray[np.float32],
+        reference_spec: npt.NDArray[np.float32],
         *,
-        num_steps: int | None = None,
-        max_new_tokens: int | None = None,
-        min_new_tokens: int = 0,
-        terminator_ids: list[int] | None = None,
-        closing_ids: list[int] | None = None,
-        raw_resize_frames: npt.NDArray[np.uint32] | None = None,
-    ) -> npt.NDArray[np.float32]: ...
+        seed: int = ...,
+        top_k: int = ...,
+        top_p: float = ...,
+        temperature: float = ...,
+        repetition_penalty: float = ...,
+        sample_steps: int = ...,
+        cfg_rate: float = ...,
+        max_seconds: float = ...,
+        speed_factor: float = ...,
+    ) -> dict[str, object]: ...
 
-    def _infer_resized_rgb_packed(
+    def prepare_qwen3_base(
         self,
-        packed: _PackedRgbU8,
-        image_grid_thw: npt.NDArray[np.uint32],
-        token_ids: npt.NDArray[np.uint32],
-        attention_mask: npt.NDArray[np.uint8],
-        state: npt.NDArray[np.float32],
-        embodiment_id: int | None,
-        noise: npt.NDArray[np.float32],
+        text: str,
+        reference_text: str,
+        reference_audio_24k: npt.NDArray[np.float32],
         *,
-        num_steps: int | None = None,
-        max_new_tokens: int | None = None,
-        min_new_tokens: int = 0,
-        terminator_ids: list[int] | None = None,
-        closing_ids: list[int] | None = None,
-        raw_resize_frames: npt.NDArray[np.uint32] | None = None,
-    ) -> npt.NDArray[np.float32]: ...
+        workspace_bytes: int,
+        language: str = ...,
+        max_seconds: float = ...,
+        repetition_penalty: float = ...,
+    ) -> None: ...
 
-    def _calibrate_preprocessed(
+    def synthesize_qwen3_base(
         self,
-        pixel_values: npt.NDArray[np.float32],
-        image_grid_thw: npt.NDArray[np.uint32],
-        token_ids: npt.NDArray[np.uint32],
-        attention_mask: npt.NDArray[np.uint8],
-        state: npt.NDArray[np.float32],
-        embodiment_id: int,
-        noise: npt.NDArray[np.float32],
-    ) -> dict[str, float]:
-        """Private activation probe used by the common calibration runner."""
-        ...
+        text: str,
+        reference_text: str,
+        reference_audio_24k: npt.NDArray[np.float32],
+        *,
+        language: str = ...,
+        max_seconds: float = ...,
+        repetition_penalty: float = ...,
+    ) -> dict[str, object]: ...
 
-    def _infer_patches(
-        self,
-        patches: npt.NDArray[np.float32],
-        token_ids: npt.NDArray[np.uint32],
-        noise: npt.NDArray[np.float32] | None = ...,
-        action_mask: npt.NDArray[np.float32] | None = ...,
-    ) -> npt.NDArray[np.float32]:
-        """Private L0 path used by model-specific policies and parity tests."""
-        ...
+    @property
+    def sample_rate(self) -> int: ...
+    @property
+    def device(self) -> str: ...
+    @property
+    def model_path(self) -> str: ...
+    def __repr__(self) -> str: ...
 
-    def infer_rgb(
-        self,
-        rgb_u8: npt.NDArray[np.uint8],
-        layout: str,
-        token_ids: npt.NDArray[np.uint32],
-        noise: npt.NDArray[np.float32] | None = ...,
-        action_mask: npt.NDArray[np.float32] | None = ...,
-        state: npt.NDArray[np.float32] | None = ...,
-        image_grid_thw: npt.NDArray[np.uint32] | None = ...,
-    ) -> npt.NDArray[np.float32]:
-        """L1: RGB inference; supplied noise must match ``initial_latent_shape``."""
-        ...
-
-    def _calibrate_rgb(
-        self,
-        rgb_u8: npt.NDArray[np.uint8],
-        layout: str,
-        token_ids: npt.NDArray[np.uint32],
-        noise: npt.NDArray[np.float32],
-    ) -> dict[str, float]: ...
-
-    def _calibrate_tokens_rgb(
-        self,
-        rgb_u8: npt.NDArray[np.uint8],
-        layout: str,
-        token_ids: npt.NDArray[np.uint32],
-        stop_token: int | None = ...,
-    ) -> dict[str, float]: ...
-
-    def _calibration_plan(self) -> list[str]: ...
+class ActionContract:
+    """Immutable capability and geometry snapshot returned by ``ActionRunner.contract()``."""
 
     @property
     def device(self) -> str: ...
     @property
+    def model_variant(self) -> str | None: ...
+    @property
+    def execution_mode(self) -> str: ...
+    @property
     def action_dim(self) -> int: ...
     @property
     def action_horizon(self) -> int: ...
+    @property
+    def initial_latent_shape(self) -> list[int]: ...
     @property
     def num_views(self) -> int: ...
     @property
@@ -221,16 +160,230 @@ class ModelRunner:
     def max_token_len(self) -> int: ...
     @property
     def accepts_rgb_u8(self) -> bool: ...
+    @property
+    def action_token_shape(self) -> list[int] | None: ...
+    def __repr__(self) -> str: ...
+
+class ActionRunner:
+    """A loaded VLA/WAM action runner exposing a narrow 4-member L1 surface."""
+
+    @overload
+    @staticmethod
+    def load(
+        model: str,
+        path: str | os.PathLike[str],
+        device: str = ...,
+        precision: str = ...,
+        calibration: str | os.PathLike[str] | None = ...,
+        tactics: str | os.PathLike[str] | None = ...,
+        autotune: bool = ...,
+        config_json: str | None = ...,
+        action_horizon: int | None = ...,
+        num_views: int | None = ...,
+        num_flow_steps: int | None = ...,
+        flow_start_time: float | None = ...,
+        sampling_seed: int = ...,
+        assets: dict[str, str | os.PathLike[str]] | None = ...,
+        model_variant: str | None = ...,
+        weight_layout_budget_bytes: int | None = ...,
+        execution: str | None = ...,
+    ) -> "ActionRunner": ...
+
+    @overload
+    @staticmethod
+    def load(
+        model: str,
+        path: str | os.PathLike[str],
+        device: str = ...,
+        precision: str = ...,
+        calibration: str | os.PathLike[str] | None = ...,
+        tactics: str | os.PathLike[str] | None = ...,
+        autotune: bool = ...,
+        config_json: str | None = ...,
+        action_horizon: int | None = ...,
+        num_views: int | None = ...,
+        num_flow_steps: int | None = ...,
+        flow_start_time: float | None = ...,
+        sampling_seed: int = ...,
+        assets: dict[str, _PathT] | None = ...,
+        model_variant: str | None = ...,
+        weight_layout_budget_bytes: int | None = ...,
+        execution: str | None = ...,
+    ) -> "ActionRunner": ...
+
+    def contract(self) -> ActionContract: ...
+
+    def prepare(
+        self,
+        token_count: int | None = ...,
+        image_layout: str | None = ...,
+        policy: str = ...,
+    ) -> None: ...
+
+    def infer(
+        self,
+        rgb_u8: npt.NDArray[np.uint8],
+        layout: str,
+        token_ids: npt.NDArray[np.uint32],
+        *,
+        noise: npt.NDArray[np.float32] | None = ...,
+        action_mask: npt.NDArray[np.float32] | None = ...,
+        state: npt.NDArray[np.float32] | None = ...,
+        image_grid_thw: npt.NDArray[np.uint32] | None = ...,
+        embodiment_id: int | None = ...,
+        seed: int | None = ...,
+        sequence: int = ...,
+        draw: int = ...,
+        profile: bool = ...,
+        return_action_tokens: bool = ...,
+        stop_token: int | None = ...,
+        max_new_tokens: int | None = ...,
+    ) -> dict[str, object]: ...
+
+    def __repr__(self) -> str: ...
+
+class _Calibrator:
+    """Internal offline FP8 calibration probe adapter bound to an ``ActionRunner``."""
+
+    def __init__(self, runner: ActionRunner) -> None: ...
+
+    def calibration_plan(self) -> list[str]: ...
+
+    def calibrate_rgb(
+        self,
+        rgb_u8: npt.NDArray[np.uint8],
+        layout: str,
+        token_ids: npt.NDArray[np.uint32],
+        noise: npt.NDArray[np.float32],
+    ) -> dict[str, float]: ...
+
+    def calibrate_tokens_rgb(
+        self,
+        rgb_u8: npt.NDArray[np.uint8],
+        layout: str,
+        token_ids: npt.NDArray[np.uint32],
+        stop_token: int | None = ...,
+    ) -> dict[str, float]: ...
+
+    def calibrate_preprocessed(
+        self,
+        pixel_values: npt.NDArray[np.float32],
+        image_grid_thw: npt.NDArray[np.uint32],
+        token_ids: npt.NDArray[np.uint32],
+        attention_mask: npt.NDArray[np.uint8],
+        state: npt.NDArray[np.float32],
+        embodiment_id: int,
+        noise: npt.NDArray[np.float32],
+    ) -> dict[str, float]: ...
+
+class _ActionDiagnostics:
+    """Internal L0/diagnostics and synthetic-benchmark adapter bound to an ``ActionRunner``."""
+
+    def __init__(self, runner: ActionRunner) -> None: ...
+
+    @staticmethod
+    def random(
+        model: str,
+        device: str = ...,
+        model_variant: str = ...,
+        num_views: int = ...,
+        image_size: int = ...,
+        action_horizon: int = ...,
+        action_dim: int = ...,
+        num_flow_steps: int = ...,
+        flow_start_time: float = ...,
+        max_token_len: int = ...,
+        calibration: str | None = ...,
+        tactics: str | os.PathLike[str] | None = ...,
+        autotune: bool = ...,
+        seed: int = ...,
+        sampling_seed: int = ...,
+    ) -> ActionRunner: ...
+
+    @staticmethod
+    def pack_rgb_u8_frames(frames: list[npt.NDArray[np.uint8]]) -> _PackedRgbU8: ...
+
+    def reset_sampling(self, seed: int | None = ...) -> None: ...
+
+    def infer_patches(
+        self,
+        patches: npt.NDArray[np.float32],
+        token_ids: npt.NDArray[np.uint32],
+        noise: npt.NDArray[np.float32] | None = ...,
+        action_mask: npt.NDArray[np.float32] | None = ...,
+    ) -> npt.NDArray[np.float32]: ...
+
+    def infer_patches_seeded(
+        self,
+        patches: npt.NDArray[np.float32],
+        token_ids: npt.NDArray[np.uint32],
+        seed: int,
+        sequence: int = ...,
+        draw: int = ...,
+    ) -> npt.NDArray[np.float32]: ...
+
+    def infer_preprocessed(
+        self,
+        pixel_values: npt.NDArray[np.float32],
+        image_grid_thw: npt.NDArray[np.uint32],
+        token_ids: npt.NDArray[np.uint32],
+        attention_mask: npt.NDArray[np.uint8],
+        state: npt.NDArray[np.float32],
+        embodiment_id: int | None,
+        noise: npt.NDArray[np.float32],
+        *,
+        num_steps: int | None = ...,
+        max_new_tokens: int | None = ...,
+        min_new_tokens: int = ...,
+        terminator_ids: list[int] | None = ...,
+        closing_ids: list[int] | None = ...,
+    ) -> npt.NDArray[np.float32]: ...
+
+    def infer_resized_rgb(
+        self,
+        rgb_u8: npt.NDArray[np.uint8],
+        image_grid_thw: npt.NDArray[np.uint32],
+        token_ids: npt.NDArray[np.uint32],
+        attention_mask: npt.NDArray[np.uint8],
+        state: npt.NDArray[np.float32],
+        embodiment_id: int | None,
+        noise: npt.NDArray[np.float32],
+        *,
+        num_steps: int | None = ...,
+        max_new_tokens: int | None = ...,
+        min_new_tokens: int = ...,
+        terminator_ids: list[int] | None = ...,
+        closing_ids: list[int] | None = ...,
+        raw_resize_frames: npt.NDArray[np.uint32] | None = ...,
+    ) -> npt.NDArray[np.float32]: ...
+
+    def infer_resized_rgb_packed(
+        self,
+        packed: _PackedRgbU8,
+        image_grid_thw: npt.NDArray[np.uint32],
+        token_ids: npt.NDArray[np.uint32],
+        attention_mask: npt.NDArray[np.uint8],
+        state: npt.NDArray[np.float32],
+        embodiment_id: int | None,
+        noise: npt.NDArray[np.float32],
+        *,
+        num_steps: int | None = ...,
+        max_new_tokens: int | None = ...,
+        min_new_tokens: int = ...,
+        terminator_ids: list[int] | None = ...,
+        closing_ids: list[int] | None = ...,
+        raw_resize_frames: npt.NDArray[np.uint32] | None = ...,
+    ) -> npt.NDArray[np.float32]: ...
 
 class DecisionRunner:
     """A loaded decision model handle for encoded-prompt or schema requests."""
 
     @staticmethod
     def load(
-        model_path: str,
+        model_path: str | os.PathLike[str],
         device: str = ...,
         autotune: bool = ...,
-        tuning_dir: str | None = ...,
+        tuning_dir: str | os.PathLike[str] | None = ...,
     ) -> "DecisionRunner":
         """Load a decision model checkpoint.
 
@@ -285,6 +438,7 @@ class DecisionRunner:
     def device(self) -> str: ...
     @property
     def model_path(self) -> str: ...
+    def __repr__(self) -> str: ...
 
 class AsrRunner:
     """A loaded ASR model handle exposing transcription and fixed-shape preparation.
@@ -295,10 +449,10 @@ class AsrRunner:
 
     @staticmethod
     def load(
-        model_path: str,
+        model_path: str | os.PathLike[str],
         device: str = ...,
         autotune: bool = ...,
-        tuning_dir: str | None = ...,
+        tuning_dir: str | os.PathLike[str] | None = ...,
     ) -> "AsrRunner": ...
 
     def prepare(
@@ -351,6 +505,7 @@ class AsrRunner:
     def device(self) -> str: ...
     @property
     def model_path(self) -> str: ...
+    def __repr__(self) -> str: ...
 
 # Exported by CUDA builds; shared fixed-profile geometry.
 QWEN_DRIVE_FIXED_SCENE_TOKENS: int

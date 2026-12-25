@@ -78,14 +78,16 @@ fn cpu_bytes(tensor: &Tensor) -> &[u8] {
 
 fn upload(ctx: &CudaContext, bytes: &[u8], dims: Vec<usize>, dtype: DType) -> Tensor {
     let buffer = CudaBuffer::alloc(bytes.len().max(1), ctx.device_id()).unwrap();
-    buffer.copy_from_host(bytes).unwrap();
+    buffer.copy_from_host_on(bytes, ctx.stream()).unwrap();
     buffer.as_tensor(Shape::new(dims), dtype).unwrap()
 }
 
 fn zeros(ctx: &CudaContext, dims: Vec<usize>, dtype: DType) -> Tensor {
     let bytes = dims.iter().product::<usize>() * dtype.size_in_bytes();
     let buffer = CudaBuffer::alloc(bytes.max(1), ctx.device_id()).unwrap();
-    buffer.copy_from_host(&vec![0u8; bytes.max(1)]).unwrap();
+    buffer
+        .copy_from_host_on(&vec![0u8; bytes.max(1)], ctx.stream())
+        .unwrap();
     buffer.as_tensor(Shape::new(dims), dtype).unwrap()
 }
 
@@ -1245,7 +1247,7 @@ fn verify_gdn_graphs(
                 .collect::<Vec<_>>();
             CudaBuffer::from_tensor(&scratch.hidden)
                 .unwrap()
-                .copy_from_host(&hidden)
+                .copy_from_host_on(&hidden, ctx.stream())
                 .unwrap();
             ctx.synchronize().unwrap();
             let initial_state = graph_tensor_bytes(&state.recurrent);
@@ -1271,15 +1273,15 @@ fn verify_gdn_graphs(
             );
             CudaBuffer::from_tensor(&scratch.hidden)
                 .unwrap()
-                .copy_from_host(&hidden)
+                .copy_from_host_on(&hidden, ctx.stream())
                 .unwrap();
             CudaBuffer::from_tensor(&state.recurrent)
                 .unwrap()
-                .copy_from_host(&initial_state)
+                .copy_from_host_on(&initial_state, ctx.stream())
                 .unwrap();
             CudaBuffer::from_tensor(&state.conv_window)
                 .unwrap()
-                .copy_from_host(&initial_conv)
+                .copy_from_host_on(&initial_conv, ctx.stream())
                 .unwrap();
             graph.replay().unwrap();
             ctx.synchronize().unwrap();
@@ -1698,11 +1700,11 @@ fn dump_layer_outputs() {
     // token id 100, position 0
     CudaBuffer::from_tensor(&scratch.token)
         .unwrap()
-        .copy_from_host(&100i32.to_le_bytes())
+        .copy_from_host_on(&100i32.to_le_bytes(), ctx.stream())
         .unwrap();
     CudaBuffer::from_tensor(&scratch.positions)
         .unwrap()
-        .copy_from_host(&0i32.to_le_bytes())
+        .copy_from_host_on(&0i32.to_le_bytes(), ctx.stream())
         .unwrap();
 
     ops::embedding_gather(&ctx, &model.embedding, &scratch.token, &scratch.hidden).unwrap();
@@ -2814,7 +2816,7 @@ fn prefill_step(
                         );
                         CudaBuffer::from_tensor(&reference)
                             .unwrap()
-                            .copy_from_host(&graph_tensor_bytes(&state.recurrent))
+                            .copy_from_host_on(&graph_tensor_bytes(&state.recurrent), ctx.stream())
                             .unwrap();
                         Some(reference)
                     } else {
@@ -2873,11 +2875,12 @@ fn prefill_step(
                     // kernel clamps its TMA descriptors per sequence.
                     CudaBuffer::from_tensor(cu)
                         .unwrap()
-                        .copy_from_host(
+                        .copy_from_host_on(
                             &[0i32, tokens as i32]
                                 .iter()
                                 .flat_map(|value| value.to_le_bytes())
                                 .collect::<Vec<u8>>(),
+                            ctx.stream(),
                         )
                         .unwrap();
 
@@ -3123,14 +3126,13 @@ fn prefill_step(
 
 /// Upload the prompt into the prefill token buffer.
 fn write_tokens(ctx: &CudaContext, prefill: &PrefillScratch, ids: &[u32]) {
-    let _ = ctx;
     let mut raw = Vec::with_capacity(ids.len() * 4);
     for &id in ids {
         raw.extend_from_slice(&(id as i32).to_le_bytes());
     }
     CudaBuffer::from_tensor(&prefill.tokens)
         .unwrap()
-        .copy_from_host(&raw)
+        .copy_from_host_on(&raw, ctx.stream())
         .unwrap();
     // Positions are simply 0..tokens for a fresh prompt.
     let mut positions = Vec::with_capacity(ids.len() * 4);
@@ -3139,7 +3141,7 @@ fn write_tokens(ctx: &CudaContext, prefill: &PrefillScratch, ids: &[u32]) {
     }
     CudaBuffer::from_tensor(&prefill.positions)
         .unwrap()
-        .copy_from_host(&positions)
+        .copy_from_host_on(&positions, ctx.stream())
         .unwrap();
 }
 
@@ -3347,11 +3349,11 @@ fn full_model_decodes_and_is_timed() {
         // position, since decode_step reads scratch.token and scratch.positions.
         CudaBuffer::from_tensor(&scratch.token)
             .unwrap()
-            .copy_from_host(&scratch.next_token_host().to_le_bytes())
+            .copy_from_host_on(&scratch.next_token_host().to_le_bytes(), ctx.stream())
             .unwrap();
         CudaBuffer::from_tensor(&scratch.positions)
             .unwrap()
-            .copy_from_host(&(position as i32).to_le_bytes())
+            .copy_from_host_on(&(position as i32).to_le_bytes(), ctx.stream())
             .unwrap();
         decode_step(
             &ctx,
@@ -4130,7 +4132,7 @@ fn compare_against_reference_tensors() {
         }
         CudaBuffer::from_tensor(&scratch.hidden)
             .unwrap()
-            .copy_from_host(&bytes)
+            .copy_from_host_on(&bytes, ctx.stream())
             .unwrap();
     };
 
@@ -4151,7 +4153,7 @@ fn compare_against_reference_tensors() {
         load_token(&scratch, token);
         CudaBuffer::from_tensor(&scratch.positions)
             .unwrap()
-            .copy_from_host(&(token as i32).to_le_bytes())
+            .copy_from_host_on(&(token as i32).to_le_bytes(), ctx.stream())
             .unwrap();
         attention_reference_step(
             &ctx,
@@ -4697,11 +4699,11 @@ fn teacher_forcing_logits() {
             // Teacher forcing: feed the prompt's own token, never the argmax.
             CudaBuffer::from_tensor(&scratch.token)
                 .unwrap()
-                .copy_from_host(&token.to_le_bytes())
+                .copy_from_host_on(&token.to_le_bytes(), ctx.stream())
                 .unwrap();
             CudaBuffer::from_tensor(&scratch.positions)
                 .unwrap()
-                .copy_from_host(&(position as i32).to_le_bytes())
+                .copy_from_host_on(&(position as i32).to_le_bytes(), ctx.stream())
                 .unwrap();
             let taps_ref = if want_hidden { Some(&mut taps) } else { None };
             tf_decode_step(
@@ -5213,18 +5215,16 @@ fn generate_from_a_real_prompt() {
 }
 
 fn set_token(ctx: &CudaContext, scratch: &Scratch, id: i32) {
-    let _ = ctx;
     CudaBuffer::from_tensor(&scratch.token)
         .unwrap()
-        .copy_from_host(&id.to_le_bytes())
+        .copy_from_host_on(&id.to_le_bytes(), ctx.stream())
         .unwrap();
 }
 
 fn set_position(ctx: &CudaContext, scratch: &Scratch, pos: usize) {
-    let _ = ctx;
     CudaBuffer::from_tensor(&scratch.positions)
         .unwrap()
-        .copy_from_host(&(pos as i32).to_le_bytes())
+        .copy_from_host_on(&(pos as i32).to_le_bytes(), ctx.stream())
         .unwrap();
 }
 
@@ -5241,8 +5241,7 @@ fn reset_state(ctx: &CudaContext, gdn_states: &mut [GdnState], kv_caches: &mut [
 }
 
 fn zero_tensor(ctx: &CudaContext, tensor: &Tensor) {
-    let _ = ctx;
     let buf = CudaBuffer::from_tensor(tensor).unwrap();
     let zeros = vec![0u8; buf.len()];
-    buf.copy_from_host(&zeros).unwrap();
+    buf.copy_from_host_on(&zeros, ctx.stream()).unwrap();
 }

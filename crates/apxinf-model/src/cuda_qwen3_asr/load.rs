@@ -16,6 +16,12 @@ pub fn load(
     _backend: Arc<dyn Backend>,
     options: &LoadOptions,
 ) -> Result<LoadedModel> {
+    if options.model_variant.is_some() {
+        return Err(Error::Other(
+            "model qwen3-asr does not yet support model_variant".into(),
+        ));
+    }
+    options.reject_family_overrides("qwen3-asr")?;
     if options.precision != ModelPrecision::Auto {
         return Err(Error::Other(
             "qwen3-asr requires the BF16 converted checkpoint; use precision=auto".into(),

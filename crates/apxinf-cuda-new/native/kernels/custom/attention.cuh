@@ -615,8 +615,10 @@ __global__ void segmented_attention_kernel(
       scores[key_token] = expf(scores[key_token] - maximum);
       sum += scores[key_token];
     }
-    for (int key_token = 0; key_token < tokens; ++key_token)
-      scores[key_token] /= sum;
+    for (int key_token = 0; key_token < tokens; ++key_token) {
+      const float probability = scores[key_token] / sum;
+      scores[key_token] = probability;
+    }
   }
   __syncthreads();
   for (int dimension = threadIdx.x; dimension < head_dim;

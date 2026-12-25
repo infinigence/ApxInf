@@ -147,15 +147,6 @@ extern "C" {
     pub fn cudaStreamBeginCapture(stream: cudaStream_t, mode: cudaStreamCaptureMode)
         -> cudaError_t;
     pub fn cudaStreamEndCapture(stream: cudaStream_t, pGraph: *mut *mut c_void) -> cudaError_t;
-    pub fn apxinf_capture_completion_node(
-        stream: cudaStream_t,
-        capture_id: *mut std::ffi::c_ulonglong,
-        node: *mut cudaGraphNode_t,
-    ) -> cudaError_t;
-    pub fn apxinf_graph_join_projection_norms(
-        graph: cudaGraph_t,
-        nodes: *const cudaGraphNode_t,
-    ) -> cudaError_t;
 
     pub fn cudaGetLastError() -> cudaError_t;
     pub fn cudaPeekAtLastError() -> cudaError_t;

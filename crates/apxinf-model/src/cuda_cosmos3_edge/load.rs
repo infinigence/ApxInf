@@ -63,15 +63,13 @@ pub(crate) fn load_with_cuda_new(
         cache_dir: recipe.cache_dir,
         ..Default::default()
     };
-    Ok(LoadedModel::Vla(Box::new(ModelRunner::new(
+    Ok(LoadedModel::Action(Box::new(ModelRunner::new(
         ctx,
         weights,
         gemm,
         attention,
         config.num_inference_steps,
-        options
-            .execution_policy
-            .unwrap_or(crate::vla::ExecutionPolicy::PreferGraph),
+        options.execution_policy,
     ))))
 }
 pub(super) fn load_registered(

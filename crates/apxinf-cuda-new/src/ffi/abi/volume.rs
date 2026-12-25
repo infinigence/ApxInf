@@ -83,3 +83,23 @@ device_work_abi! {
     ) -> i32;
     pub(crate) fn apxinf_conv3d_enqueue(execution: *mut c_void) -> i32;
 }
+
+unsafe extern "C" {
+    pub(crate) fn apxinf_patch_conv3d_available(runtime: Runtime) -> u32;
+}
+
+device_work_abi! {
+    pub(crate) fn apxinf_patch_conv3d_prepare(
+        runtime: Runtime,
+        shape: *const i32,
+        output_channels: i32,
+        bindings: *const ConvBindings,
+        workspace_bytes: *mut u64,
+        execution: *mut *mut c_void,
+    ) -> i32;
+    pub(crate) fn apxinf_patch_conv3d_bind(
+        execution: *mut c_void,
+        workspace: *mut c_void,
+        workspace_bytes: u64,
+    ) -> i32;
+}

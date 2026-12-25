@@ -215,11 +215,14 @@ def parse_args() -> argparse.Namespace:
 
 def _run_in_process(handle, policy, layers, observation, rgb, token_ids, noise, patches, warmup, samples, rgb_inputs=None):
     """Time the requested subset of the in-process layers L0/L1/L2."""
+    from apxinf.policies._runner import runner_diagnostics, runner_infer
+
+    diag = runner_diagnostics(handle)
     runners = {
-        "l0": lambda: handle._infer_patches(patches, token_ids, noise),
+        "l0": lambda: diag.infer_patches(patches, token_ids, noise),
         "l1": lambda: (
-            handle.infer_rgb(**rgb_inputs) if rgb_inputs is not None
-            else handle.infer_rgb(rgb, "nhwc", token_ids, noise)
+            runner_infer(handle, **rgb_inputs)["actions"] if rgb_inputs is not None
+            else runner_infer(handle, rgb, "nhwc", token_ids, noise=noise)["actions"]
         ),
         "l2": lambda: policy.infer(observation, noise=noise),
     }
@@ -337,7 +340,7 @@ def main() -> None:
 
     if in_process:
         if random:
-            from apxinf import ModelRunner
+            import apxinf_py
 
             # Random engines bypass Pi05Policy.from_pretrained, so this synthetic
             # benchmark is the sole caller that must resolve the package default.
@@ -357,7 +360,7 @@ def main() -> None:
                 # Synthetic FP8 has no calibration file; a uniform scale keeps the
                 # FP8 path on (the kernel falls back to a default tactic).
                 calibration = "uniform:1.0"
-            handle = ModelRunner.random(
+            handle = apxinf_py._ActionDiagnostics.random(
                 model=args.model,
                 device=args.device,
                 model_variant=args.model_variant,

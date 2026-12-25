@@ -53,7 +53,7 @@ pub(super) fn load_registered(
             Arc::clone(&config),
             weights,
         )?);
-        return Ok(LoadedModel::Vla(Box::new(SmolVlaModelRunner::new(
+        return Ok(LoadedModel::Action(Box::new(SmolVlaModelRunner::new(
             model, config,
         ))));
     }
@@ -68,7 +68,7 @@ pub(super) fn load_registered(
         Arc::clone(&config),
         weights,
     )?);
-    Ok(LoadedModel::Vla(Box::new(SmolVlaModelRunner::new(
+    Ok(LoadedModel::Action(Box::new(SmolVlaModelRunner::new(
         model, config,
     ))))
 }

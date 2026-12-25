@@ -19,7 +19,7 @@ use crate::vla::{
     PreparedInference, VlaRequest,
 };
 
-use super::super::backend::{ops, transfers, CudaEventTimer, DeviceBuffer, RuntimeBackend};
+use super::super::backend::{ops, transfers, Context, CudaEventTimer, DeviceBuffer, RuntimeBackend};
 use super::super::geometry::{upload_u32, DeviceVisionGeometry};
 use super::super::model::{
     ModelVariant, WallossDeviceInputs, WallossDeviceVision, WallossSchedule,
@@ -134,7 +134,12 @@ impl WallossPreparedInference {
                 let bytes = rgb_bytes(config, &shape)
                     .ok_or_else(|| Error::Other("walloss RGB byte count overflows".into()))?;
                 WallossDeviceVision::RgbU8 {
-                    raw_images: DeviceBuffer::alloc_zeros(bytes, device).map_err(Error::Cuda)?,
+                    raw_images: DeviceBuffer::alloc_zeros_async(
+                        bytes,
+                        device,
+                        backend.context().stream(),
+                    )
+                    .map_err(Error::Cuda)?,
                     layout,
                 }
             }
@@ -146,10 +151,10 @@ impl WallossPreparedInference {
                 DType::BF16,
             ))?,
             vision,
-            prefix_ids: upload_u32(device, &vec![0; prefix_tokens])?,
-            vision_row_map: upload_u32(device, &vec![0; prefix_tokens])?,
-            prefix_position_ids: upload_u32(device, &vec![0; prefix_tokens * 3])?,
-            action_position_ids: upload_u32(device, &vec![0; action_tokens * 3])?,
+            prefix_ids: upload_u32(backend.context(), &vec![0; prefix_tokens])?,
+            vision_row_map: upload_u32(backend.context(), &vec![0; prefix_tokens])?,
+            prefix_position_ids: upload_u32(backend.context(), &vec![0; prefix_tokens * 3])?,
+            action_position_ids: upload_u32(backend.context(), &vec![0; action_tokens * 3])?,
             initial_state: backend.to_device(&Tensor::zeros(action_shape, DType::BF16))?,
             action_mask: backend.to_device(&Tensor::from_bf16(
                 vec![action_shape.0, action_shape.1],
@@ -282,15 +287,29 @@ impl WallossPreparedInference {
                 transfers::copy_cpu_to_cuda(patches, &inputs.patches)?;
             }
             (WallossHostVision::RgbU8(bytes), WallossDeviceVision::RgbU8 { raw_images, .. }) => {
-                raw_images.copy_from_host(bytes).map_err(Error::Cuda)?;
+                raw_images
+                    .copy_from_host_on(bytes, self.backend.context().stream())
+                    .map_err(Error::Cuda)?;
             }
             _ => unreachable!("the prepared spec fixes the vision input mode"),
         }
         transfers::copy_cpu_to_cuda(&host.action_mask, &inputs.action_mask)?;
-        copy_u32(&inputs.prefix_ids, &host.prefix_ids)?;
-        copy_u32(&inputs.vision_row_map, &host.vision_row_map)?;
-        copy_u32(&inputs.prefix_position_ids, &host.prefix_position_ids)?;
-        copy_u32(&inputs.action_position_ids, &host.action_position_ids)?;
+        copy_u32(self.backend.context(), &inputs.prefix_ids, &host.prefix_ids)?;
+        copy_u32(
+            self.backend.context(),
+            &inputs.vision_row_map,
+            &host.vision_row_map,
+        )?;
+        copy_u32(
+            self.backend.context(),
+            &inputs.prefix_position_ids,
+            &host.prefix_position_ids,
+        )?;
+        copy_u32(
+            self.backend.context(),
+            &inputs.action_position_ids,
+            &host.action_position_ids,
+        )?;
         match (&request.initial_latent, &host.initial_state) {
             (InitialLatent::Provided(_), Some(state)) => {
                 transfers::copy_cpu_to_cuda(state, &inputs.initial_state)
@@ -358,7 +377,7 @@ pub(super) fn rgb_bytes(config: &WallossConfig, shape: &PreparedShape) -> Option
     })
 }
 
-fn copy_u32(buffer: &DeviceBuffer, values: &[u32]) -> Result<()> {
+fn copy_u32(ctx: &Context, buffer: &DeviceBuffer, values: &[u32]) -> Result<()> {
     let bytes = values
         .iter()
         .flat_map(|value| value.to_ne_bytes())
@@ -370,7 +389,9 @@ fn copy_u32(buffer: &DeviceBuffer, values: &[u32]) -> Result<()> {
             buffer.len()
         )));
     }
-    buffer.copy_from_host(&bytes).map_err(Error::Cuda)
+    buffer
+        .copy_from_host_on(&bytes, ctx.stream())
+        .map_err(Error::Cuda)
 }
 
 #[cfg(test)]

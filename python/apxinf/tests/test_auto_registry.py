@@ -30,8 +30,10 @@ def test_registry_registers_pi05():
     assert get_policy("PI05") is Pi05Policy  # case-insensitive
 
 
-def test_registry_rejects_conflicting_reregister():
-    from apxinf.policies import register_policy
+def test_registry_rejects_conflicting_reregister(monkeypatch):
+    from apxinf.policies import registry, register_policy
+
+    monkeypatch.setattr(registry, "_REGISTRY", dict(registry._REGISTRY))
 
     @register_policy("conflict_probe")
     class _A:
@@ -53,10 +55,11 @@ def test_autopolicy_not_instantiable():
         AutoPolicy()
 
 
-def test_autopolicy_dispatches_by_config_type(tmp_path):
+def test_autopolicy_dispatches_by_config_type(monkeypatch, tmp_path):
     from apxinf import AutoPolicy
-    from apxinf.policies import register_policy
+    from apxinf.policies import registry, register_policy
 
+    monkeypatch.setattr(registry, "_REGISTRY", dict(registry._REGISTRY))
     sentinel = object()
 
     @register_policy("stub_dispatch")
@@ -71,9 +74,11 @@ def test_autopolicy_dispatches_by_config_type(tmp_path):
     assert kwargs == {"precision": "bf16"}
 
 
-def test_autopolicy_model_type_override_skips_config(tmp_path):
+def test_autopolicy_model_type_override_skips_config(monkeypatch, tmp_path):
     from apxinf import AutoPolicy
-    from apxinf.policies import register_policy
+    from apxinf.policies import registry, register_policy
+
+    monkeypatch.setattr(registry, "_REGISTRY", dict(registry._REGISTRY))
 
     @register_policy("stub_override")
     class _StubPolicy:
@@ -104,4 +109,4 @@ def test_model_reexport_matches_binding():
     apxinf_py = pytest.importorskip("apxinf_py")
     import apxinf
 
-    assert apxinf.ModelRunner is apxinf_py.ModelRunner
+    assert apxinf.ActionRunner is apxinf_py.ActionRunner

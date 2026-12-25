@@ -43,6 +43,7 @@ from typing import Any, Callable, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 
 from ...processors.transforms import has_key, lookup_key
+from .._runner import runner_contract, runner_infer
 from ..registry import register_policy
 
 __all__ = ["MolmoAct2Policy"]
@@ -344,7 +345,8 @@ class MolmoAct2Policy:
         metadata: Optional[Mapping[str, Any]] = None,
     ):
         self.model_runner = model_runner
-        variant = getattr(model_runner, "model_variant", "bf16")
+        contract = runner_contract(model_runner)
+        variant = getattr(contract, "model_variant", "bf16")
         if variant != "bf16":
             # postprocess() closes the output boundary of the BF16 profile; another precision needs its own rule
             raise ValueError(f"MolmoAct2Policy implements the bf16 profile only, the runner is {variant!r}")
@@ -364,15 +366,16 @@ class MolmoAct2Policy:
             raise ValueError("MolmoAct2 image_layout must be 'hwc', 'chw', or None (auto)")
         self.image_layout = image_layout
 
-        if len(self.image_keys) != int(model_runner.num_views):
+        num_views = int(contract.num_views)
+        if len(self.image_keys) != num_views:
             raise ValueError(
-                f"MolmoAct2Policy requires {model_runner.num_views} image keys, got {len(self.image_keys)}"
+                f"MolmoAct2Policy requires {num_views} image keys, got {len(self.image_keys)}"
             )
-        self.image_size = int(model_runner.image_size)
-        patch = int(model_runner.patch_size) if hasattr(model_runner, "patch_size") else 14
+        self.image_size = int(contract.image_size)
+        patch = int(getattr(contract, "patch_size", 14))
         # the connector pools 2x2 patches; the single crop covers ceil(side / 2) tokens per side
         self.tokens_per_side = -(-(self.image_size // patch) // 2)
-        latent = tuple(getattr(model_runner, "initial_latent_shape", (1, 10, 32)))
+        latent = tuple(getattr(contract, "initial_latent_shape", (1, 10, 32)))
         self.latent_shape = latent
         self._horizon = int(latent[-2])
 
@@ -387,8 +390,8 @@ class MolmoAct2Policy:
             "action_horizon": self._horizon,
             "action_dim": ACTION_DIM,
             "state_dim": STATE_DIM,
-            "internal_action_dim": int(model_runner.action_dim),
-            "num_views": int(model_runner.num_views),
+            "internal_action_dim": int(contract.action_dim),
+            "num_views": num_views,
             "image_size": self.image_size,
             "initial_latent_shape": list(latent),
             **(dict(metadata) if metadata else {}),
@@ -444,7 +447,7 @@ class MolmoAct2Policy:
             if (image_transform is None and torch.__version__ == "2.10.0+cu130"
                     and torchvision.__version__ == "0.25.0+cu130"):
                 resize_pair = getattr(apxinf_py, "_resize_libero_camera_pair", None)
-            model_runner = apxinf_py.ModelRunner.load(
+            model_runner = apxinf_py.ActionRunner.load(
                 "molmoact2",
                 model_dir,
                 device=device,
@@ -497,10 +500,11 @@ class MolmoAct2Policy:
         prepared = time.perf_counter()
 
         normalized = np.asarray(
-            self.model_runner.infer_rgb(rgb, "nhwc", token_ids, selected_noise), dtype=np.float32
+            runner_infer(self.model_runner, rgb, "nhwc", token_ids, noise=selected_noise)["actions"],
+            dtype=np.float32,
         )
         model_done = time.perf_counter()
-        width = int(self.model_runner.action_dim)
+        width = int(runner_contract(self.model_runner).action_dim)
         if normalized.shape != (self._horizon, width):
             raise ValueError(f"MolmoAct2 runner returned {normalized.shape}, expected {(self._horizon, width)}")
         if not np.isfinite(normalized).all():
@@ -544,7 +548,7 @@ class MolmoAct2Policy:
         """What the native runner executes right now: ``"unprepared"`` (graph runner before its first call),
         ``"graph"`` (the captured whole-model CUDA graph) or ``"eager"`` (prepared eager: ``execution="eager"``, or the
         fallback of ``"prefer-graph"``; never the unprepared raw path)."""
-        mode = getattr(self.model_runner, "execution_mode", None)
+        mode = getattr(runner_contract(self.model_runner), "execution_mode", None)
         return str(mode() if callable(mode) else mode) if mode is not None else "unknown"
 
     @property

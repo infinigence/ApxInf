@@ -1,6 +1,8 @@
 //! Fixed buffers hold each request's RGB or patches, tokens and initial noise.
 //! One MACA graph covers RGB patchification through the last flow step.
 
+#![allow(unsafe_code)]
+
 use std::cell::RefCell;
 use std::rc::Rc;
 

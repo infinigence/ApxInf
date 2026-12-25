@@ -50,7 +50,7 @@ fn raw_bytes(tensor: &apxinf_core::Tensor) -> Vec<u8> {
 
 fn rgb_buffer(device: usize, bytes: &[u8]) -> crate::CudaBuffer {
     let buffer = crate::CudaBuffer::alloc(bytes.len(), device).unwrap();
-    buffer.copy_from_host(bytes).unwrap();
+    crate::transfers::copy_host_to_device(device, bytes, buffer.ptr() as usize).unwrap();
     buffer
 }
 
@@ -1026,6 +1026,45 @@ fn decode_rope_uses_tensor_bindings_and_head_major_multihead_cache() {
 }
 
 #[test]
+fn decode_rope_skips_cache_write_past_capacity() {
+    let ctx = CudaContext::new(0).unwrap();
+    let position_bytes = 3_u32.to_ne_bytes();
+    let position_tensor = bytes_tensor(0, vec![1], DType::I32, &position_bytes);
+    let position = crate::CudaBuffer::from_tensor(&position_tensor)
+        .unwrap()
+        .address();
+    let query = tensor(0, vec![1, 1, 2, 4], &[1.0; 8]);
+    let key = tensor(0, vec![1, 1, 2, 4], &[2.0; 8]);
+    let value = tensor(0, vec![1, 1, 2, 4], &[3.0; 8]);
+    let mut query_out = zeros_tensor(0, vec![1, 1, 2, 4], DType::BF16);
+    let mut key_cache = zeros_tensor(0, vec![1, 2, 3, 4], DType::BF16);
+    let mut value_cache = zeros_tensor(0, vec![1, 2, 3, 4], DType::BF16);
+    decode_rope(
+        &ctx,
+        DecodeRopeArgs::new(
+            &query,
+            &key,
+            &value,
+            &mut query_out,
+            &mut key_cache,
+            &mut value_cache,
+            position,
+            10_000.0,
+        ),
+    )
+    .unwrap();
+    ctx.synchronize().unwrap();
+    assert!(
+        values(&key_cache).iter().all(|&value| value == 0.0),
+        "K cache must stay empty when pos >= capacity"
+    );
+    assert!(
+        values(&value_cache).iter().all(|&value| value == 0.0),
+        "V cache must stay empty when pos >= capacity"
+    );
+}
+
+#[test]
 fn vision_position_fuses_interpolation_merge_order_ids_and_graph_replay() {
     use apxinf_core::DType;
 
@@ -1069,10 +1108,10 @@ fn vision_position_fuses_interpolation_merge_order_ids_and_graph_replay() {
     let embedding_buffer = crate::CudaBuffer::from_tensor(&embeddings).unwrap();
     let id_buffer = crate::CudaBuffer::from_tensor(&position_ids).unwrap();
     embedding_buffer
-        .copy_from_host(&vec![0xff; embedding_buffer.len()])
+        .copy_from_host_on(&vec![0xff; embedding_buffer.len()], ctx.stream())
         .unwrap();
     id_buffer
-        .copy_from_host(&vec![0xff; id_buffer.len()])
+        .copy_from_host_on(&vec![0xff; id_buffer.len()], ctx.stream())
         .unwrap();
     graph.replay().unwrap();
     ctx.synchronize().unwrap();
@@ -1306,7 +1345,7 @@ fn quantization_casts_f32_to_bf16_with_rounding() {
         std::slice::from_raw_parts(source.as_ptr().cast::<u8>(), std::mem::size_of_val(&source))
     };
     let buffer = crate::CudaBuffer::alloc(bytes.len(), 0).unwrap();
-    buffer.copy_from_host(bytes).unwrap();
+    buffer.copy_from_host_on(bytes, ctx.stream()).unwrap();
     let input = buffer
         .as_tensor(Shape::new(vec![1, source.len()]), DType::F32)
         .unwrap();
@@ -1532,7 +1571,7 @@ fn u32_buffer(device: usize, values: &[u32]) -> crate::CudaBuffer {
         .flat_map(|value| value.to_ne_bytes())
         .collect();
     let buffer = crate::CudaBuffer::alloc(bytes.len(), device).unwrap();
-    buffer.copy_from_host(&bytes).unwrap();
+    crate::transfers::copy_host_to_device(device, &bytes, buffer.ptr() as usize).unwrap();
     buffer
 }
 
@@ -2287,7 +2326,7 @@ fn gemm_swiglu_keeps_pair_layout_and_provider_padding_private() {
         .collect::<Vec<_>>();
     crate::CudaBuffer::from_tensor(&out)
         .unwrap()
-        .copy_from_host(&sentinel)
+        .copy_from_host_on(&sentinel, ctx.stream())
         .unwrap();
     graph.replay().unwrap();
     ctx.synchronize().unwrap();
@@ -2595,7 +2634,7 @@ fn packed_qkv_attention_uses_static_metadata_and_replays_numeric_output() {
         .collect();
     let output = crate::CudaBuffer::from_tensor(&out).unwrap();
     for _ in 0..2 {
-        output.copy_from_host(&sentinel).unwrap();
+        output.copy_from_host_on(&sentinel, ctx.stream()).unwrap();
         graph.replay().unwrap();
         ctx.synchronize().unwrap();
         let replayed = crate::transfers::to_cpu(&out)
@@ -2787,7 +2826,7 @@ fn attention_prepares_before_capture_and_replays_from_cache() {
     let sentinel: Vec<_> = (0..8)
         .flat_map(|_| bf16::from_f32(-123.0).to_bits().to_ne_bytes())
         .collect();
-    output.copy_from_host(&sentinel).unwrap();
+    output.copy_from_host_on(&sentinel, ctx.stream()).unwrap();
     graph.replay().unwrap();
     ctx.synchronize().unwrap();
     assert_eq!(values(&out), expected);
@@ -3156,7 +3195,7 @@ fn segmented_attention_prepares_before_capture_and_replays_from_cache() {
     let sentinel: Vec<_> = (0..6)
         .flat_map(|_| bf16::from_f32(-123.0).to_bits().to_ne_bytes())
         .collect();
-    output.copy_from_host(&sentinel).unwrap();
+    output.copy_from_host_on(&sentinel, ctx.stream()).unwrap();
     graph.replay().unwrap();
     ctx.synchronize().unwrap();
     assert_eq!(values(&out), expected);

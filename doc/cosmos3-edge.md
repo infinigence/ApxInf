@@ -67,10 +67,14 @@ requires regenerating its embeddings, not replacing `prompts.json` alone.
 `cuda_cosmos3_edge/weights` validates and packs UND/GEN/VAE tensors once.
 `model/blocks/bf16.rs` owns tensor layouts, VAE, per-request UND prefill and
 joint GEN denoising. `model_runner` owns request validation, bounded implicit
-plan, same-stream uploads, RNG, workspace and the whole-model Graph. It honors
-`eager`, `prefer_graph` and `require_graph`; a required capture failure is an
-error. Returned actions own independent device storage and survive replay,
-plan eviction and runner destruction.
+plan, same-stream uploads, RNG, workspace and the whole-model Graph. Ordinary
+`infer` and `prepare` use the policy selected at load time through Rust
+`LoadOptions.execution_policy` or Python `ModelRunner.load(..., execution=...)`.
+The runner defaults to `PreferGraph`, which falls back to eager if capture
+fails. Rust callers can select a policy for an individual plan through
+`prepare_with_policy` or `prepare_for`. `Eager` skips capture and
+`RequireGraph` propagates capture errors. Returned actions own independent
+device storage and survive replay, plan eviction and runner destruction.
 
 Between RGB/noise upload and action download, computation stays on the GPU.
 RGB normalization and `(channel,x,y)` 2×2 packing use a safe backend operator.
