@@ -841,6 +841,82 @@ impl Drop for HostMappedBuffer {
     }
 }
 
+#[allow(dead_code)]
+struct MappedOwner(Arc<HostMappedBuffer>);
+
+// SAFETY: the owning host thread writes the mapped words between graph
+// launches and GPU kernels only read them; there are no aliasing writes.
+unsafe impl Send for MappedOwner {}
+unsafe impl Sync for MappedOwner {}
+
+/// A zero-copy device tensor backed by mapped pinned host memory.
+///
+/// Intended for tiny graph inputs (token id, position) that the host updates
+/// between CUDA graph replays. On unified-memory devices a host store is
+/// visible to the device without a memcpy or a stream operation, so a replay
+/// can be enqueued with no host synchronization against prior work.
+pub struct MappedTensor {
+    buffer: Arc<HostMappedBuffer>,
+    tensor: Tensor,
+}
+
+// SAFETY: writes come from the owning host thread; the mapped allocation is
+// never reallocated while the tensor lives.
+unsafe impl Send for MappedTensor {}
+unsafe impl Sync for MappedTensor {}
+
+impl MappedTensor {
+    /// Allocate a one-element I32 CUDA tensor in mapped host memory.
+    pub fn alloc_i32(device: usize) -> Result<Self, String> {
+        Self::alloc_i32s(device, 1)
+    }
+
+    /// Allocate an `[count]` I32 CUDA tensor in mapped host memory.
+    pub fn alloc_i32s(device: usize, count: usize) -> Result<Self, String> {
+        if count == 0 {
+            return Err("mapped tensor must have at least one element".into());
+        }
+        let len = count
+            .checked_mul(std::mem::size_of::<i32>())
+            .ok_or_else(|| "mapped tensor size overflow".to_string())?;
+        let buffer = Arc::new(HostMappedBuffer::alloc(len, device)?);
+        let owner: Arc<dyn std::any::Any + Send + Sync> =
+            Arc::new(MappedOwner(Arc::clone(&buffer)));
+        let handle = unsafe {
+            GpuStorageHandle::from_raw_parts(
+                buffer.device_ptr as usize,
+                buffer.len(),
+                Some(owner),
+            )
+        };
+        let tensor = unsafe {
+            Tensor::from_raw_parts_unchecked(
+                Shape::new(vec![count]),
+                DType::I32,
+                Device::Cuda(device),
+                Storage::Gpu {
+                    device: Device::Cuda(device),
+                    handle,
+                },
+            )
+        };
+        Ok(Self { buffer, tensor })
+    }
+
+    pub fn tensor(&self) -> &Tensor {
+        &self.tensor
+    }
+
+    pub fn write_i32(&self, value: i32) -> Result<(), String> {
+        self.buffer.write_u32(value as u32)
+    }
+
+    pub fn write_i32s(&self, values: &[i32]) -> Result<(), String> {
+        let words: Vec<u32> = values.iter().map(|value| *value as u32).collect();
+        self.buffer.write_u32s(&words)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -11,7 +11,8 @@ pub use contracts::{
     AttentionArgs, AttentionInput, AttentionMask, AttentionNumerics, AttentionPolicy,
 };
 pub use gates::{
-    OutputGateArgs, OutputGateNumerics, OutputGateSource, apply_output_gate, split_query_and_gate,
+    OutputGateArgs, OutputGateNumerics, OutputGateSource, apply_output_gate, gate_quantize,
+    gate_quantize_projection, split_query_and_gate,
 };
 pub use kv_cache_attention::{
     KvCacheAttentionArgs, KvCacheDecodeMeta, KvCacheDecodePositions, decode_attention,

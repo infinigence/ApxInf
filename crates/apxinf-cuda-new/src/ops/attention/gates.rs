@@ -238,3 +238,93 @@ pub fn apply_output_gate(ctx: &CudaContext, args: OutputGateArgs<'_>) -> Result<
         },
     )
 }
+
+/// Attention output gate (`data / (1 + exp(-gate))`, BF16-rounded) followed by
+/// per-tensor E4M3 quantization against `input_scale`, one launch.
+pub fn gate_quantize(
+    ctx: &CudaContext,
+    data: &Tensor,
+    gate: &Tensor,
+    output: &Tensor,
+    input_scale: f32,
+) -> Result<()> {
+    let dims = data.shape().dims().to_vec();
+    if dims != gate.shape().dims() {
+        return Err(invalid("gate quantize requires matching shapes"));
+    }
+    if !(input_scale > 0.0) || !input_scale.is_finite() {
+        return Err(invalid("gate quantize requires a finite positive scale"));
+    }
+    let count = dims.iter().product::<usize>();
+    if count == 0 {
+        return Err(invalid("gate quantize requires nonempty input"));
+    }
+    let data_buffer = tensor_storage(ctx, data, DType::BF16, &dims)?;
+    let gate_buffer = tensor_storage(ctx, gate, DType::BF16, &dims)?;
+    let output_buffer = tensor_storage(ctx, output, DType::F8E4M3, &dims)?;
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
+    unsafe {
+        status::check(abi::apxinf_attention_gate_quantize(
+            data_buffer.ptr(),
+            gate_buffer.ptr(),
+            output_buffer.ptr(),
+            count as i64,
+            input_scale,
+            ctx.stream().handle(),
+        ))
+    }
+}
+
+/// Attention output gate (`data / (1 + exp(-gate))`, BF16-rounded) followed by
+/// per-tensor E4M3 quantization, reading the gate from the second half of each
+/// head slot in the fused `[tokens, heads, 2 * head_dim]` projection output.
+///
+/// `data` and `output` are `[tokens, heads * head_dim]`. Same numerics as
+/// [`gate_quantize`] on a dense gate, without materializing the gate tensor.
+pub fn gate_quantize_projection(
+    ctx: &CudaContext,
+    data: &Tensor,
+    projection: &Tensor,
+    output: &Tensor,
+    heads: usize,
+    head_dim: usize,
+    input_scale: f32,
+) -> Result<()> {
+    let dims = data.shape().dims().to_vec();
+    let fused_dims = projection.shape().dims().to_vec();
+    let width = heads
+        .checked_mul(head_dim)
+        .ok_or_else(|| invalid("gate quantize projection width overflow"))?;
+    if dims.len() != 2
+        || fused_dims.len() != 3
+        || dims[0] == 0
+        || dims[1] != width
+        || output.shape().dims() != dims.as_slice()
+        || fused_dims != [dims[0], heads, 2 * head_dim]
+    {
+        return Err(invalid("gate quantize projection shape mismatch"));
+    }
+    if !(input_scale > 0.0) || !input_scale.is_finite() {
+        return Err(invalid("gate quantize requires a finite positive scale"));
+    }
+    let data_buffer = tensor_storage(ctx, data, DType::BF16, &dims)?;
+    let fused_buffer = tensor_storage(ctx, projection, DType::BF16, &fused_dims)?;
+    let output_buffer = tensor_storage(ctx, output, DType::F8E4M3, &dims)?;
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
+    unsafe {
+        status::check(abi::apxinf_attention_gate_quantize_projection(
+            data_buffer.ptr(),
+            fused_buffer.ptr(),
+            output_buffer.ptr(),
+            dims[0] as i64,
+            heads as i64,
+            head_dim as i64,
+            input_scale,
+            ctx.stream().handle(),
+        ))
+    }
+}

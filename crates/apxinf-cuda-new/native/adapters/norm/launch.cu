@@ -1338,3 +1338,29 @@ extern "C" apxinf_status_t apxinf_norm_launch(
                           : launch_fixed_f16(*spec, *bindings))));
   });
 }
+
+extern "C" apxinf_status_t apxinf_norm_add_rms_norm_plus1_quant_bf16(
+    const void* input, const void* residual, const void* weight,
+    void* hidden_out, void* normalized_out, void* quantized_out, int64_t rows,
+    int64_t width, float epsilon, float input_scale,
+    apxinf_cuda_stream_t stream) {
+  return apxinf::framework::abi_boundary([&] {
+    if (input == nullptr || weight == nullptr || hidden_out == nullptr ||
+        quantized_out == nullptr || rows <= 0 ||
+        width <= 0 || rows > INT32_MAX || width > INT32_MAX)
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                    "invalid fused residual norm quantize arguments");
+    if (!(epsilon > 0.0f) || !std::isfinite(epsilon) ||
+        !(input_scale > 0.0f) || !std::isfinite(input_scale))
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                    "invalid fused residual norm quantize epsilon or scale");
+    const int status = apxinf::cuda_new::norm::rms_norm_add_quantize(
+        input, residual, weight, hidden_out, normalized_out, quantized_out,
+        static_cast<int>(rows), static_cast<int>(width), epsilon, input_scale,
+        static_cast<cudaStream_t>(stream));
+    if (status != 0)
+      throw Failure(APXINF_STATUS_PROVIDER_ERROR,
+                    "fused residual norm quantize failed with status " +
+                        std::to_string(status));
+  });
+}

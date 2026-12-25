@@ -11,6 +11,7 @@ use apxinf_cuda_new::{ops, CudaBuffer, CudaContext, PreparedPhase};
 
 use super::backend::{graph_tensor_bytes, prefix, view, zeros};
 use super::config::*;
+use super::prefetch;
 use super::weights::{Fp8Weight, GdnLayer, Layer, Model, Nvfp4Weight};
 
 /// Per-token working buffers, sized for one token of decode.
@@ -23,7 +24,7 @@ pub(crate) struct Scratch {
     mlp_fused: Tensor,
     mlp_activation: Tensor,
     mlp_scales: Tensor,
-    mlp_out: Tensor,
+    pub(super) mlp_out: Tensor,
     // attention
     qkv_fused: Tensor,
     query: Tensor,
@@ -256,9 +257,9 @@ fn nvfp4_decode_gemm(ctx: &CudaContext, mut args: ops::GemmArgs<'_>) -> apxinf_c
     ops::gemm(ctx, args)
 }
 
-/// residual = residual + MLP(RMSNorm(residual)), with the residual being the
-/// running hidden state. Taking it from `scratch` rather than as a separate
-/// argument keeps the borrow disjoint.
+/// MLP(RMSNorm(hidden)) written to `scratch.mlp_out`. The residual add is
+/// deferred to the next layer's fused norm (or the final norm), which adds
+/// `mlp_out` into `hidden` on the way past.
 pub(crate) fn nvfp4_mlp(
     ctx: &CudaContext,
     gate_up: &Nvfp4Weight,
@@ -318,7 +319,6 @@ pub(crate) fn nvfp4_mlp(
         ),
     )
     .unwrap();
-    ops::add_into(ctx, &scratch.mlp_out, &scratch.hidden).unwrap();
 }
 
 pub(crate) fn gdn_decode_layer(
@@ -326,66 +326,83 @@ pub(crate) fn gdn_decode_layer(
     gdn: &GdnLayer,
     scratch: &mut Scratch,
     state: &mut GdnState,
+    has_residual: bool,
 ) {
-    ops::norm::norm(
+    let residual = if has_residual {
+        Some(&scratch.mlp_out)
+    } else {
+        None
+    };
+    ops::rms_norm_add_quantize(
         ctx,
-        ops::NormArgs::rms(
-            &scratch.hidden,
-            &gdn.input_norm,
-            &scratch.normalized,
-            EPSILON,
-        )
-        .with_weight_offset(),
+        &scratch.hidden,
+        residual,
+        &gdn.input_norm,
+        &scratch.hidden,
+        Some(&scratch.normalized),
+        &scratch.fp8_activation,
+        EPSILON,
+        gdn.qkv.input_scale,
     )
     .unwrap();
-    fp8_projection(
-        ctx,
-        &gdn.qkv,
-        &scratch.normalized,
-        &scratch.fp8_activation,
-        &mut scratch.gdn_qkv,
-    );
-    fp8_projection(
-        ctx,
-        &gdn.z,
-        &scratch.normalized,
-        &scratch.fp8_activation,
-        &mut scratch.gdn_z,
-    );
+    if reuse_fp8_enabled() && gdn.z.input_scale == gdn.qkv.input_scale {
+        ops::gemv_multi(
+            ctx,
+            &scratch.fp8_activation,
+            &[
+                ops::GemvTarget {
+                    weight: &gdn.qkv.weight,
+                    output: &scratch.gdn_qkv,
+                    alpha: gdn.qkv.alpha,
+                },
+                ops::GemvTarget {
+                    weight: &gdn.z.weight,
+                    output: &scratch.gdn_z,
+                    alpha: gdn.z.alpha,
+                },
+            ],
+        )
+        .unwrap();
+    } else {
+        fp8_projection(
+            ctx,
+            &gdn.qkv,
+            &scratch.normalized,
+            &scratch.fp8_activation,
+            &mut scratch.gdn_qkv,
+        );
+        fp8_projection(
+            ctx,
+            &gdn.z,
+            &scratch.normalized,
+            &scratch.fp8_activation,
+            &mut scratch.gdn_z,
+        );
+    }
     let qkv_flat = view(&scratch.gdn_qkv, vec![QKV_WIDTH], DType::BF16);
-    ops::gdn_causal_conv_step(
+    ops::gdn_causal_conv_l2norm_step(
         ctx,
         &state.conv_window,
         &qkv_flat,
         &gdn.conv_weight,
         &scratch.gdn_conv,
+        2 * GDN_K_HEADS,
+        EPSILON,
     )
     .unwrap();
     let (q, k, v) = split_gdn_qkv(ctx, &scratch.gdn_conv);
-    ops::gdn_l2_normalize_heads(ctx, &q, EPSILON).unwrap();
-    ops::gdn_l2_normalize_heads(ctx, &k, EPSILON).unwrap();
     bf16_matvec(ctx, &gdn.in_proj_ab, &scratch.normalized, &scratch.gdn_ab);
     let (gdn_a, gdn_b) = split_gdn_ab(&scratch.gdn_ab);
-    ops::gdn_decay_and_beta(
-        ctx,
-        ops::GdnDecayAndBetaArgs {
-            a: &gdn_a,
-            b: &gdn_b,
-            a_log: &gdn.a_log,
-            dt_bias: &gdn.dt_bias,
-            decay: &scratch.gdn_decay,
-            beta: &scratch.gdn_beta,
-        },
-    )
-    .unwrap();
-    ops::gdn_recurrent_step(
+    ops::gdn_recurrent_decay_step(
         ctx,
         &state.recurrent,
         &q,
         &k,
         &v,
-        &scratch.gdn_decay,
-        &scratch.gdn_beta,
+        &gdn_a,
+        &gdn_b,
+        &gdn.a_log,
+        &gdn.dt_bias,
         &scratch.gdn_readout,
         GDN_K_HEADS,
     )
@@ -421,8 +438,15 @@ pub(crate) fn gdn_decode_layer(
         },
     )
     .unwrap();
-    fp8_projection_reuse_quantized(ctx, &gdn.out, &scratch.gdn_fp8, &mut scratch.projected);
-    ops::add_into(ctx, &scratch.projected, &scratch.hidden).unwrap();
+    ops::gemv_residual(
+        ctx,
+        &gdn.out.weight,
+        &scratch.gdn_fp8,
+        &scratch.hidden,
+        &scratch.hidden,
+        gdn.out.alpha,
+    )
+    .unwrap();
 }
 
 pub(crate) fn assert_scan_close(label: &str, candidate: &Tensor, reference: &Tensor, dtype: DType) {
@@ -535,8 +559,8 @@ pub(crate) fn decode_step(
     gdn_states: &mut [GdnState],
     kv_caches: &mut [KvCache],
     position: usize,
-) {
-    decode_step_inner(ctx, model, scratch, gdn_states, kv_caches, position, None);
+) -> apxinf_core::Result<()> {
+    decode_step_inner(ctx, model, scratch, gdn_states, kv_caches, position, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -548,7 +572,7 @@ pub(crate) fn decode_step_inner(
     kv_caches: &mut [KvCache],
     position: usize,
     decode_phases: Option<&[PreparedPhase]>,
-) {
+) -> apxinf_core::Result<()> {
     ops::embedding_gather(ctx, &model.embedding, &scratch.token, &scratch.hidden).unwrap();
 
     let rotary = ops::rotary_dim(HEAD_DIM, PARTIAL_ROTARY);
@@ -569,106 +593,138 @@ pub(crate) fn decode_step_inner(
                 let cache = &mut kv_caches[attention_index];
                 attention_index += 1;
 
-                ops::norm::norm(
+                let pf = prefetch::config();
+                prefetch::issue(
                     ctx,
-                    ops::NormArgs::rms(
-                        &scratch.hidden,
-                        &attention.input_norm,
-                        &scratch.normalized,
-                        EPSILON,
-                    )
-                    .with_weight_offset(),
+                    pf.bytes_top_attn,
+                    &[&attention.q.weight, &attention.k.weight, &attention.v.weight],
+                )?;
+                let residual = if layer_index > 0 {
+                    Some(&scratch.mlp_out)
+                } else {
+                    None
+                };
+                ops::rms_norm_add_quantize(
+                    ctx,
+                    &scratch.hidden,
+                    residual,
+                    &attention.input_norm,
+                    &scratch.hidden,
+                    Some(&scratch.normalized),
+                    &scratch.fp8_activation,
+                    EPSILON,
+                    attention.q.input_scale,
                 )
                 .unwrap();
-                fp8_projection(
-                    ctx,
-                    &attention.q,
-                    &scratch.normalized,
-                    &scratch.fp8_activation,
-                    &mut scratch.qkv_fused,
-                );
-                let fused_heads = view(
-                    &scratch.qkv_fused,
-                    vec![1, HEADS, 2 * HEAD_DIM],
-                    DType::BF16,
-                );
-                ops::split_query_and_gate(ctx, &fused_heads, &scratch.query, &scratch.query_gate)
-                    .unwrap();
 
                 // k and v project directly into this token's cache slot.
                 let mut key_slot = cache_slot(&cache.keys, position, vec![1, KV_HEADS * HEAD_DIM]);
                 let mut value_slot =
                     cache_slot(&cache.values, position, vec![1, KV_HEADS * HEAD_DIM]);
-                if reuse_fp8_enabled() && attention.k.input_scale == attention.q.input_scale {
-                    fp8_projection_reuse_quantized(
+                if reuse_fp8_enabled()
+                    && attention.k.input_scale == attention.q.input_scale
+                    && attention.v.input_scale == attention.q.input_scale
+                {
+                    ops::gemv_multi(
                         ctx,
-                        &attention.k,
                         &scratch.fp8_activation,
-                        &mut key_slot,
-                    );
+                        &[
+                            ops::GemvTarget {
+                                weight: &attention.q.weight,
+                                output: &scratch.qkv_fused,
+                                alpha: attention.q.alpha,
+                            },
+                            ops::GemvTarget {
+                                weight: &attention.k.weight,
+                                output: &key_slot,
+                                alpha: attention.k.alpha,
+                            },
+                            ops::GemvTarget {
+                                weight: &attention.v.weight,
+                                output: &value_slot,
+                                alpha: attention.v.alpha,
+                            },
+                        ],
+                    )
+                    .unwrap();
                 } else {
                     fp8_projection(
                         ctx,
-                        &attention.k,
+                        &attention.q,
                         &scratch.normalized,
                         &scratch.fp8_activation,
-                        &mut key_slot,
+                        &mut scratch.qkv_fused,
                     );
-                }
-                if reuse_fp8_enabled() && attention.v.input_scale == attention.q.input_scale {
-                    fp8_projection_reuse_quantized(
-                        ctx,
-                        &attention.v,
-                        &scratch.fp8_activation,
-                        &mut value_slot,
-                    );
-                } else {
-                    fp8_projection(
-                        ctx,
-                        &attention.v,
-                        &scratch.normalized,
-                        &scratch.fp8_activation,
-                        &mut value_slot,
-                    );
+                    if reuse_fp8_enabled() && attention.k.input_scale == attention.q.input_scale {
+                        fp8_projection_reuse_quantized(
+                            ctx,
+                            &attention.k,
+                            &scratch.fp8_activation,
+                            &mut key_slot,
+                        );
+                    } else {
+                        fp8_projection(
+                            ctx,
+                            &attention.k,
+                            &scratch.normalized,
+                            &scratch.fp8_activation,
+                            &mut key_slot,
+                        );
+                    }
+                    // K was the last projection to populate the shared buffer.
+                    if reuse_fp8_enabled() && attention.v.input_scale == attention.k.input_scale {
+                        fp8_projection_reuse_quantized(
+                            ctx,
+                            &attention.v,
+                            &scratch.fp8_activation,
+                            &mut value_slot,
+                        );
+                    } else {
+                        fp8_projection(
+                            ctx,
+                            &attention.v,
+                            &scratch.normalized,
+                            &scratch.fp8_activation,
+                            &mut value_slot,
+                        );
+                    }
                 }
 
-                let key_heads = cache_slot(&cache.keys, position, vec![KV_HEADS, HEAD_DIM]);
-                let query_heads = view(&scratch.query, vec![HEADS, HEAD_DIM], DType::BF16);
-                ops::norm::norm(
-                    ctx,
-                    ops::NormArgs::rms(&query_heads, &attention.q_norm, &query_heads, EPSILON)
-                        .with_weight_offset(),
-                )
-                .unwrap();
-                ops::norm::norm(
-                    ctx,
-                    ops::NormArgs::rms(&key_heads, &attention.k_norm, &key_heads, EPSILON)
-                        .with_weight_offset(),
-                )
-                .unwrap();
+                prefetch::issue(ctx, pf.bytes_mid_attn, &[&attention.o.weight])?;
 
+                let fused_heads = view(
+                    &scratch.qkv_fused,
+                    vec![1, HEADS, 2 * HEAD_DIM],
+                    DType::BF16,
+                );
                 let mut query_tokens = view(&scratch.query, vec![1, HEADS, HEAD_DIM], DType::BF16);
-                let mut key_tokens = cache_slot(&cache.keys, position, vec![1, KV_HEADS, HEAD_DIM]);
-                ops::multimodal_rope(
+                let mut gate_tokens =
+                    view(&scratch.query_gate, vec![1, HEADS, HEAD_DIM], DType::BF16);
+                ops::split_q_norm_rope_offset(
                     ctx,
-                    ops::MultimodalRopeArgs {
-                        data: &mut query_tokens,
-                        positions: &scratch.positions,
-                        rotary_dim: rotary,
-                        sections: MROPE_SECTION,
-                        theta: ROPE_THETA,
-                    },
+                    &fused_heads,
+                    &attention.q_norm,
+                    &mut query_tokens,
+                    &mut gate_tokens,
+                    &scratch.positions,
+                    HEADS,
+                    HEAD_DIM,
+                    rotary,
+                    ROPE_THETA,
+                    EPSILON,
                 )
                 .unwrap();
-                ops::multimodal_rope(
+                let mut key_heads = cache_slot(&cache.keys, position, vec![KV_HEADS, HEAD_DIM]);
+                ops::k_norm_rope_offset(
                     ctx,
-                    ops::MultimodalRopeArgs {
-                        data: &mut key_tokens,
-                        positions: &scratch.positions,
-                        rotary_dim: rotary,
-                        sections: MROPE_SECTION,
-                        theta: ROPE_THETA,
-                    },
+                    &mut key_heads,
+                    &attention.k_norm,
+                    &scratch.positions,
+                    KV_HEADS,
+                    HEAD_DIM,
+                    rotary,
+                    ROPE_THETA,
+                    EPSILON,
                 )
                 .unwrap();
 
@@ -710,20 +766,36 @@ pub(crate) fn decode_step_inner(
                 }
 
                 let gate_flat = view(&scratch.query_gate, vec![1, HEADS * HEAD_DIM], DType::BF16);
-                ops::apply_output_gate(
+                ops::gate_quantize(
                     ctx,
-                    ops::OutputGateArgs::new(&scratch.attention_out, &gate_flat),
+                    &scratch.attention_out,
+                    &gate_flat,
+                    &scratch.attention_fp8,
+                    attention.o.input_scale,
                 )
                 .unwrap();
-                fp8_projection(
+                ops::gemv_residual(
                     ctx,
-                    &attention.o,
-                    &scratch.attention_out,
+                    &attention.o.weight,
                     &scratch.attention_fp8,
-                    &mut scratch.projected,
-                );
-                ops::add_into(ctx, &scratch.projected, &scratch.hidden).unwrap();
+                    &scratch.hidden,
+                    &scratch.hidden,
+                    attention.o.alpha,
+                )
+                .unwrap();
 
+                prefetch::issue_pair(
+                    ctx,
+                    pf.bytes_gate_attn,
+                    &attention.gate_up.packed,
+                    &attention.gate_up.scales,
+                )?;
+                prefetch::issue_pair(
+                    ctx,
+                    pf.bytes_down_attn,
+                    &attention.down.packed,
+                    &attention.down.scales,
+                )?;
                 if let Some(phases) = decode_phases {
                     phases[layer_index].replay().unwrap();
                 } else {
@@ -739,6 +811,27 @@ pub(crate) fn decode_step_inner(
             Layer::Gdn(gdn) => {
                 let state_index = gdn_index;
                 gdn_index += 1;
+                let pf = prefetch::config();
+                prefetch::issue(ctx, pf.bytes_top_gdn, &[&gdn.qkv.weight, &gdn.z.weight])?;
+                prefetch::issue_specs(
+                    ctx,
+                    &[
+                        (&gdn.in_proj_ab, 0),
+                        (&gdn.out.weight, pf.bytes_mid_gdn),
+                    ],
+                )?;
+                prefetch::issue_pair(
+                    ctx,
+                    pf.bytes_gate_gdn,
+                    &gdn.gate_up.packed,
+                    &gdn.gate_up.scales,
+                )?;
+                prefetch::issue_pair(
+                    ctx,
+                    pf.bytes_down_gdn,
+                    &gdn.down.packed,
+                    &gdn.down.scales,
+                )?;
                 // One graph covers the whole layer: a GDN layer is
                 // position-independent -- its history lives in the recurrent
                 // state, not in a view sized by the current position -- so the
@@ -746,7 +839,13 @@ pub(crate) fn decode_step_inner(
                 if let Some(phases) = decode_phases {
                     phases[layer_index].replay().unwrap();
                 } else {
-                    gdn_decode_layer(ctx, gdn, scratch, &mut gdn_states[state_index]);
+                    gdn_decode_layer(
+                        ctx,
+                        gdn,
+                        scratch,
+                        &mut gdn_states[state_index],
+                        layer_index > 0,
+                    );
                     nvfp4_mlp(ctx, &gdn.gate_up, &gdn.down, &gdn.post_norm, scratch);
                 }
             }
@@ -772,15 +871,22 @@ pub(crate) fn decode_step_inner(
         );
     }
 
-    ops::norm::norm(
+    prefetch::issue_pair(
         ctx,
-        ops::NormArgs::rms(
-            &scratch.hidden,
-            &model.final_norm,
-            &scratch.normalized,
-            EPSILON,
-        )
-        .with_weight_offset(),
+        prefetch::config().bytes_lm,
+        &model.lm_head.packed,
+        &model.lm_head.scales,
+    )?;
+    ops::rms_norm_add_quantize(
+        ctx,
+        &scratch.hidden,
+        Some(&scratch.mlp_out),
+        &model.final_norm,
+        &scratch.hidden,
+        Some(&scratch.normalized),
+        &scratch.fp8_activation,
+        EPSILON,
+        model.lm_head.input_scale,
     )
     .unwrap();
     ops::block_quantize(
@@ -813,6 +919,7 @@ pub(crate) fn decode_step_inner(
         ops::ArgmaxArgs::new(&scratch.logits, &scratch.next_token),
     )
     .unwrap();
+    prefetch::join(ctx)
 }
 
 /// Dump per-layer hidden states for a single-token decode (token id 100,
@@ -885,6 +992,7 @@ pub(crate) struct PrefillScratch {
     gdn_z: Tensor,
     gdn_a: Tensor,
     gdn_b: Tensor,
+    gdn_ab: Tensor,
     gdn_decay: Tensor,
     gdn_beta: Tensor,
     gdn_readout: Tensor,
@@ -901,9 +1009,6 @@ pub(crate) struct PrefillScratch {
     cu_seqlens: Option<Tensor>,
     flashinfer_workspace: Option<Tensor>,
 }
-
-/// Row count whose native fused FC1 result has been accepted end to end.
-const FUSED_FC1_ROWS: usize = 2048;
 
 impl PrefillScratch {
     pub(crate) fn capacity(&self) -> usize {
@@ -954,6 +1059,7 @@ impl PrefillScratch {
             gdn_z: zeros(ctx, vec![t, Z_WIDTH], DType::BF16),
             gdn_a: zeros(ctx, vec![t, GDN_V_HEADS], DType::BF16),
             gdn_b: zeros(ctx, vec![t, GDN_V_HEADS], DType::BF16),
+            gdn_ab: zeros(ctx, vec![t, 2 * GDN_V_HEADS], DType::BF16),
             gdn_decay: zeros(ctx, vec![t, GDN_V_HEADS], DType::F32),
             gdn_beta: zeros(ctx, vec![t, GDN_V_HEADS], DType::F32),
             gdn_readout: zeros(ctx, vec![t, GDN_V_HEADS, GDN_HEAD_DIM], DType::BF16),
@@ -976,6 +1082,26 @@ impl PrefillScratch {
     }
 }
 
+/// Upload the constant single-prompt cu_seqlens pair for a prepared prefill.
+///
+/// Called once before the forward is prepared or captured. A pageable H2D
+/// copy inside a captured region is not allowed, and the pair is constant for
+/// every GDN layer and every replay of the captured graph.
+pub(crate) fn upload_cu_seqlens(ctx: &CudaContext, prefill: &PrefillScratch, tokens: usize) {
+    if let Some(cu) = prefill.cu_seqlens.as_ref() {
+        CudaBuffer::from_tensor(cu)
+            .unwrap()
+            .copy_from_host_on(
+                &[0i32, tokens as i32]
+                    .iter()
+                    .flat_map(|value| value.to_le_bytes())
+                    .collect::<Vec<u8>>(),
+                ctx.stream(),
+            )
+            .unwrap();
+    }
+}
+
 /// `[rows, hidden] x [hidden, cols] -> [rows, cols]`, in BF16.
 ///
 /// The row-count generalization of `bf16_matvec`; `weight` is `[K, N]` for the
@@ -994,6 +1120,13 @@ fn bf16_matmul_rows(
 }
 
 /// The MLP over `rows` tokens: `nvfp4_mlp` with a row count.
+///
+/// The residual add of the preceding projection (`hidden += projected`) is
+/// fused into the RMSNorm+NVFP4 quantizer here, so the caller must have
+/// written the projection into `scratch.projected` and must not have added it
+/// into `scratch.hidden` itself. The MLP output's residual add into `hidden`
+/// is deferred to the next layer's fused input norm (or the final add after
+/// the layer loop).
 fn nvfp4_mlp_rows(
     ctx: &CudaContext,
     gate_up: &Nvfp4Weight,
@@ -1002,29 +1135,52 @@ fn nvfp4_mlp_rows(
     scratch: &mut PrefillScratch,
     rows: usize,
 ) {
-    let fused_fc1 =
-        rows == FUSED_FC1_ROWS && gate_up.fused_fc1.is_some() && apxinf_cuda_new::NVFP4_GEMM_SWIGLU;
+    let fused_fc1 = rows % 128 == 0
+        && gate_up.fused_fc1.is_some()
+        && apxinf_cuda_new::NVFP4_GEMM_SWIGLU
+        && std::env::var("APXINF_QWEN38_FUSED_MLP_EPILOGUE").as_deref() != Ok("0");
     let hidden_rows = prefix(&scratch.hidden, vec![rows, HIDDEN], DType::BF16);
+    let projected = prefix(&scratch.projected, vec![rows, HIDDEN], DType::BF16);
     verify_finite_bf16(ctx, "prefill MLP input", &hidden_rows);
     let activation = prefix(
         &scratch.nvfp4_activation,
         vec![rows, HIDDEN / 2],
         DType::E2M1Pair,
     );
-    ops::block_quantize(
-        ctx,
-        ops::BlockQuantizationArgs::rms_norm(
-            &hidden_rows,
-            norm_weight,
-            &activation,
-            &scratch.nvfp4_scales,
-            EPSILON,
-            gate_up.input_scale,
-            BLOCK,
-            ops::ScaleLayout::GemmAtom,
-        ),
-    )
-    .unwrap();
+    if std::env::var("APXINF_QWEN38_FUSED_MLP_NORM_ADD").as_deref() != Ok("0") {
+        ops::block_quantize(
+            ctx,
+            ops::BlockQuantizationArgs::rms_norm_add(
+                &projected,
+                &hidden_rows,
+                norm_weight,
+                &activation,
+                &scratch.nvfp4_scales,
+                EPSILON,
+                gate_up.input_scale,
+                BLOCK,
+                ops::ScaleLayout::GemmAtom,
+            ),
+        )
+        .unwrap();
+    } else {
+        ops::add_into(ctx, &projected, &hidden_rows).unwrap();
+        ops::block_quantize(
+            ctx,
+            ops::BlockQuantizationArgs::rms_norm(
+                &hidden_rows,
+                norm_weight,
+                &activation,
+                &scratch.nvfp4_scales,
+                EPSILON,
+                gate_up.input_scale,
+                BLOCK,
+                ops::ScaleLayout::GemmAtom,
+            ),
+        )
+        .unwrap();
+    }
+    verify_finite_bf16(ctx, "prefill MLP residual", &hidden_rows);
 
     if std::env::var("APXINF_QWEN38_VERIFY_FINITE").as_deref() == Ok("1") {
         ctx.synchronize().unwrap();
@@ -1047,17 +1203,17 @@ fn nvfp4_mlp_rows(
         let weight = gate_up.fused_fc1.as_ref().unwrap();
         ops::gemm_swiglu(
             ctx,
-            ops::GemmSwiGluArgs::block_quantized(
-                &activation,
-                &scratch.nvfp4_scales,
-                &weight.packed,
-                &weight.scales,
-                &mlp_activation,
-                &scratch.mlp_scales,
-                &weight.alpha,
-                &weight.input_global_scale,
-                &weight.down_inverse_global_scale,
-            ),
+            ops::GemmSwiGluArgs::block_quantized_pairs(ops::BlockQuantizedPairArgs {
+                activation: &activation,
+                activation_scales: &scratch.nvfp4_scales,
+                weight: &weight.packed,
+                weight_scales: &weight.scales,
+                output: &mlp_activation,
+                output_scales: &scratch.mlp_scales,
+                alpha: weight.alpha,
+                output_input_scale: weight.down_input_scale,
+                block_size: BLOCK,
+            }),
         )
         .unwrap();
     } else {
@@ -1105,9 +1261,53 @@ fn nvfp4_mlp_rows(
     args.policy.cache_dir = gemm_cache_dir();
     ops::gemm(ctx, args).unwrap();
 
-    let residual = prefix(&scratch.hidden, vec![rows, HIDDEN], DType::BF16);
     verify_finite_bf16(ctx, "prefill MLP down", &mlp_out);
-    ops::add_into(ctx, &mlp_out, &residual).unwrap();
+}
+
+/// Layer-input RMSNorm fused with the shared FP8 quantization of
+/// [`quantize_shared_fp8_activation`], plus the deferred residual add of the
+/// previous layer's MLP output (`residual[r,c] += addend[r,c]` in BF16).
+///
+/// The normalized BF16 row is only written when a later op needs it
+/// (`normalized`); the attention projections all read the FP8 activation.
+#[allow(clippy::too_many_arguments)]
+fn rms_norm_and_quantize_shared_fp8(
+    ctx: &CudaContext,
+    norm_weight: &Tensor,
+    weights: &[&Fp8Weight],
+    source: &Tensor,
+    residual: Option<&Tensor>,
+    normalized: Option<&Tensor>,
+    quantized: &Tensor,
+    rows: usize,
+) {
+    let (first, rest) = weights
+        .split_first()
+        .expect("no projection to quantize for");
+    let k = first.weight.shape().dims()[1];
+    for other in rest {
+        assert_eq!(
+            other.input_scale, first.input_scale,
+            "projections sharing an activation must share input_scale"
+        );
+        assert_eq!(other.weight.shape().dims()[1], k, "shared activation width");
+    }
+    let source_rows = prefix(source, vec![rows, k], DType::BF16);
+    let residual_rows = residual.map(|tensor| prefix(tensor, vec![rows, k], DType::BF16));
+    let normalized_rows = normalized.map(|tensor| prefix(tensor, vec![rows, k], DType::BF16));
+    let quantized_rows = prefix(quantized, vec![rows, k], DType::F8E4M3);
+    ops::rms_norm_add_quantize(
+        ctx,
+        &source_rows,
+        residual_rows.as_ref(),
+        norm_weight,
+        &source_rows,
+        normalized_rows.as_ref(),
+        &quantized_rows,
+        EPSILON,
+        first.input_scale,
+    )
+    .unwrap();
 }
 
 /// Run a whole prompt through the model in one pass per layer.
@@ -1129,6 +1329,7 @@ pub(crate) fn prefill_step(
     kv_caches: &mut [KvCache],
     tokens: usize,
     gather_embeddings: bool,
+    text_only: bool,
 ) {
     assert!(
         tokens > 0 && tokens <= scratch.capacity,
@@ -1149,6 +1350,9 @@ pub(crate) fn prefill_step(
     let timing = std::env::var("APXINF_QWEN38_LAYER_TIMING").is_ok();
     let mut attention_time = 0.0f64;
     let mut gdn_time = 0.0f64;
+    // The MLP's down projection output is added into `hidden` by the next
+    // layer's fused input norm instead of a separate add kernel here.
+    let mut pending_mlp_add = false;
 
     for (layer_index, layer) in model.layers.iter().enumerate() {
         let layer_start = timing.then(Instant::now);
@@ -1159,17 +1363,42 @@ pub(crate) fn prefill_step(
                 attention_index += 1;
 
                 let hidden = prefix(&scratch.hidden, vec![tokens, HIDDEN], DType::BF16);
-                let normalized = prefix(&scratch.normalized, vec![tokens, HIDDEN], DType::BF16);
-                ops::norm::norm(
-                    ctx,
-                    ops::NormArgs::rms(&hidden, &attention.input_norm, &normalized, EPSILON)
-                        .with_weight_offset(),
-                )
-                .unwrap();
-
-                if reuse_fp8_enabled() {
-                    // q, k and v read the same post-norm activation, so it is
-                    // quantized once for all three.
+                let mlp_addend = pending_mlp_add
+                    .then(|| prefix(&scratch.mlp_out, vec![tokens, HIDDEN], DType::BF16));
+                pending_mlp_add = false;
+                let normalized = if std::env::var("APXINF_QWEN38_FUSED_NORM_FP8").as_deref()
+                    != Ok("0")
+                {
+                    // q, k and v read the same post-norm activation: one fused
+                    // residual-add + RMSNorm + FP8 quantization folds the
+                    // previous layer's residual add in, and only writes the
+                    // normalized BF16 row when something still reads it.
+                    let normalized = (!reuse_fp8_enabled()).then(|| {
+                        prefix(&scratch.normalized, vec![tokens, HIDDEN], DType::BF16)
+                    });
+                    rms_norm_and_quantize_shared_fp8(
+                        ctx,
+                        &attention.input_norm,
+                        &[&attention.q, &attention.k, &attention.v],
+                        &hidden,
+                        mlp_addend.as_ref(),
+                        normalized.as_ref(),
+                        &scratch.fp8_activation,
+                        tokens,
+                    );
+                    normalized
+                } else {
+                    if let Some(addend) = mlp_addend.as_ref() {
+                        ops::add_into(ctx, addend, &hidden).unwrap();
+                    }
+                    let normalized =
+                        prefix(&scratch.normalized, vec![tokens, HIDDEN], DType::BF16);
+                    ops::norm::norm(
+                        ctx,
+                        ops::NormArgs::rms(&hidden, &attention.input_norm, &normalized, EPSILON)
+                            .with_weight_offset(),
+                    )
+                    .unwrap();
                     quantize_shared_fp8_activation(
                         ctx,
                         &[&attention.q, &attention.k, &attention.v],
@@ -1177,6 +1406,10 @@ pub(crate) fn prefill_step(
                         &scratch.fp8_activation,
                         tokens,
                     );
+                    Some(normalized)
+                };
+
+                if reuse_fp8_enabled() {
                     fp8_projection_prequantized(
                         ctx,
                         &attention.q,
@@ -1185,10 +1418,13 @@ pub(crate) fn prefill_step(
                         tokens,
                     );
                 } else {
+                    let normalized = normalized
+                        .as_ref()
+                        .expect("unfused path materializes normalized");
                     fp8_projection_rows(
                         ctx,
                         &attention.q,
-                        &normalized,
+                        normalized,
                         &scratch.fp8_activation,
                         &mut scratch.qkv_fused,
                         tokens,
@@ -1205,7 +1441,31 @@ pub(crate) fn prefill_step(
                     vec![tokens, HEADS, HEAD_DIM],
                     DType::BF16,
                 );
-                ops::split_query_and_gate(ctx, &fused_heads, &query, &query_gate).unwrap();
+                let positions = prefix(&scratch.positions, vec![tokens, 3], DType::I32);
+                // The fused split+norm+rope kernels read the scalar position
+                // `positions[token * 3]`, which is the token index for
+                // text-only prompts; image prompts carry distinct temporal,
+                // height and width axes and keep the multimodal rope.
+                let fused_qnr =
+                    text_only && std::env::var("APXINF_QWEN38_FUSED_QNR").as_deref() != Ok("0");
+                if fused_qnr {
+                    ops::split_norm_rope_query_no_gate(
+                        ctx,
+                        &fused_heads,
+                        &query,
+                        &attention.q_norm,
+                        &positions,
+                        3,
+                        HEADS,
+                        HEAD_DIM,
+                        rotary,
+                        ROPE_THETA,
+                        EPSILON,
+                    )
+                    .unwrap();
+                } else {
+                    ops::split_query_and_gate(ctx, &fused_heads, &query, &query_gate).unwrap();
+                }
 
                 // Rows 0..tokens of the cache are a contiguous prefix, so k and
                 // v project straight into it exactly as decode does per token.
@@ -1229,10 +1489,13 @@ pub(crate) fn prefill_step(
                         tokens,
                     );
                 } else {
+                    let normalized = normalized
+                        .as_ref()
+                        .expect("unfused path materializes normalized");
                     fp8_projection_rows(
                         ctx,
                         &attention.k,
-                        &normalized,
+                        normalized,
                         &scratch.fp8_activation,
                         &mut key_rows,
                         tokens,
@@ -1240,60 +1503,106 @@ pub(crate) fn prefill_step(
                     fp8_projection_rows(
                         ctx,
                         &attention.v,
-                        &normalized,
+                        normalized,
                         &scratch.fp8_activation,
                         &mut value_rows,
                         tokens,
                     );
                 }
 
-                // Per-head RMSNorm is independent per row, so the token axis
-                // folds into the head axis.
-                let query_heads =
-                    prefix(&scratch.query, vec![tokens * HEADS, HEAD_DIM], DType::BF16);
-                let key_heads = cache_rows(&cache.keys, tokens, vec![tokens * KV_HEADS, HEAD_DIM]);
-                ops::norm::norm(
-                    ctx,
-                    ops::NormArgs::rms(&query_heads, &attention.q_norm, &query_heads, EPSILON)
-                        .with_weight_offset(),
-                )
-                .unwrap();
-                ops::norm::norm(
-                    ctx,
-                    ops::NormArgs::rms(&key_heads, &attention.k_norm, &key_heads, EPSILON)
-                        .with_weight_offset(),
-                )
-                .unwrap();
-
-                let positions = prefix(&scratch.positions, vec![tokens, 3], DType::I32);
                 // RoPE takes [tokens, heads, head_dim]; the batch axis the
                 // attention call wants is added separately below.
                 let mut query_tokens =
                     prefix(&scratch.query, vec![tokens, HEADS, HEAD_DIM], DType::BF16);
                 let mut key_tokens =
                     cache_rows(&cache.keys, tokens, vec![tokens, KV_HEADS, HEAD_DIM]);
-                ops::multimodal_rope(
-                    ctx,
-                    ops::MultimodalRopeArgs {
-                        data: &mut query_tokens,
-                        positions: &positions,
-                        rotary_dim: rotary,
-                        sections: MROPE_SECTION,
-                        theta: ROPE_THETA,
-                    },
-                )
-                .unwrap();
-                ops::multimodal_rope(
-                    ctx,
-                    ops::MultimodalRopeArgs {
-                        data: &mut key_tokens,
-                        positions: &positions,
-                        rotary_dim: rotary,
-                        sections: MROPE_SECTION,
-                        theta: ROPE_THETA,
-                    },
-                )
-                .unwrap();
+                if fused_qnr {
+                    // The query half's per-head norm and RoPE were fused into
+                    // split_norm_rope_query_no_gate; the key half does its
+                    // norm and RoPE in one pass when the geometry matches.
+                    if HEAD_DIM == 256 && rotary == 64 {
+                        ops::fused_key_norm_rope(
+                            ctx,
+                            &key_tokens,
+                            &attention.k_norm,
+                            &positions,
+                            3,
+                            tokens,
+                            KV_HEADS,
+                            HEAD_DIM,
+                            rotary,
+                            ROPE_THETA,
+                            EPSILON,
+                        )
+                        .unwrap();
+                    } else {
+                        let key_heads =
+                            cache_rows(&cache.keys, tokens, vec![tokens * KV_HEADS, HEAD_DIM]);
+                        ops::norm::norm(
+                            ctx,
+                            ops::NormArgs::rms(
+                                &key_heads,
+                                &attention.k_norm,
+                                &key_heads,
+                                EPSILON,
+                            )
+                            .with_weight_offset(),
+                        )
+                        .unwrap();
+                        ops::multimodal_rope(
+                            ctx,
+                            ops::MultimodalRopeArgs {
+                                data: &mut key_tokens,
+                                positions: &positions,
+                                rotary_dim: rotary,
+                                sections: MROPE_SECTION,
+                                theta: ROPE_THETA,
+                            },
+                        )
+                        .unwrap();
+                    }
+                } else {
+                    // Per-head RMSNorm is independent per row, so the token axis
+                    // folds into the head axis.
+                    let query_heads =
+                        prefix(&scratch.query, vec![tokens * HEADS, HEAD_DIM], DType::BF16);
+                    let key_heads =
+                        cache_rows(&cache.keys, tokens, vec![tokens * KV_HEADS, HEAD_DIM]);
+                    ops::norm::norm(
+                        ctx,
+                        ops::NormArgs::rms(&query_heads, &attention.q_norm, &query_heads, EPSILON)
+                            .with_weight_offset(),
+                    )
+                    .unwrap();
+                    ops::norm::norm(
+                        ctx,
+                        ops::NormArgs::rms(&key_heads, &attention.k_norm, &key_heads, EPSILON)
+                            .with_weight_offset(),
+                    )
+                    .unwrap();
+                    ops::multimodal_rope(
+                        ctx,
+                        ops::MultimodalRopeArgs {
+                            data: &mut query_tokens,
+                            positions: &positions,
+                            rotary_dim: rotary,
+                            sections: MROPE_SECTION,
+                            theta: ROPE_THETA,
+                        },
+                    )
+                    .unwrap();
+                    ops::multimodal_rope(
+                        ctx,
+                        ops::MultimodalRopeArgs {
+                            data: &mut key_tokens,
+                            positions: &positions,
+                            rotary_dim: rotary,
+                            sections: MROPE_SECTION,
+                            theta: ROPE_THETA,
+                        },
+                    )
+                    .unwrap();
+                }
                 verify_finite_bf16(ctx, &format!("layer{layer_index}/query"), &query_tokens);
                 verify_finite_bf16(ctx, &format!("layer{layer_index}/key"), &key_tokens);
                 verify_finite_bf16(ctx, &format!("layer{layer_index}/value"), &value_rows);
@@ -1323,36 +1632,68 @@ pub(crate) fn prefill_step(
                 ops::kv_cache_attention(ctx, args).unwrap();
                 verify_finite_bf16(ctx, &format!("layer{layer_index}/attention"), &out_4d);
 
-                let gate_flat = prefix(
-                    &scratch.query_gate,
-                    vec![tokens, HEADS * HEAD_DIM],
-                    DType::BF16,
-                );
                 let attention_out = prefix(
                     &scratch.attention_out,
                     vec![tokens, HEADS * HEAD_DIM],
                     DType::BF16,
                 );
-                ops::apply_output_gate(ctx, ops::OutputGateArgs::new(&attention_out, &gate_flat))
+                if fused_qnr {
+                    // Gate + FP8 quantization in one pass, reading the gate
+                    // straight from the fused q/gate projection; the BF16 gate
+                    // and gated output tensors are never materialized.
+                    // Scratch may be rounded up to CHUNK or retained from a
+                    // longer prompt. Bind exactly the live rows in both ops.
+                    let attention_fp8 = prefix(
+                        &scratch.attention_fp8,
+                        vec![tokens, HEADS * HEAD_DIM],
+                        DType::F8E4M3,
+                    );
+                    ops::gate_quantize_projection(
+                        ctx,
+                        &attention_out,
+                        &fused_heads,
+                        &attention_fp8,
+                        HEADS,
+                        HEAD_DIM,
+                        attention.o.input_scale,
+                    )
                     .unwrap();
-                fp8_projection_rows(
-                    ctx,
-                    &attention.o,
-                    &attention_out,
-                    &scratch.attention_fp8,
-                    &mut scratch.projected,
-                    tokens,
-                );
+                    fp8_projection_prequantized(
+                        ctx,
+                        &attention.o,
+                        &attention_fp8,
+                        &mut scratch.projected,
+                        tokens,
+                    );
+                } else {
+                    let gate_flat = prefix(
+                        &scratch.query_gate,
+                        vec![tokens, HEADS * HEAD_DIM],
+                        DType::BF16,
+                    );
+                    ops::apply_output_gate(
+                        ctx,
+                        ops::OutputGateArgs::new(&attention_out, &gate_flat),
+                    )
+                    .unwrap();
+                    fp8_projection_rows(
+                        ctx,
+                        &attention.o,
+                        &attention_out,
+                        &scratch.attention_fp8,
+                        &mut scratch.projected,
+                        tokens,
+                    );
+                }
 
                 let projected = prefix(&scratch.projected, vec![tokens, HIDDEN], DType::BF16);
-                let residual = prefix(&scratch.hidden, vec![tokens, HIDDEN], DType::BF16);
-                ops::add_into(ctx, &projected, &residual).unwrap();
                 verify_finite_bf16(
                     ctx,
-                    &format!("layer{layer_index}/attention-residual"),
-                    &residual,
+                    &format!("layer{layer_index}/attention-projected"),
+                    &projected,
                 );
-
+                // The residual add into hidden is fused into the MLP's
+                // RMSNorm+quantize (nvfp4_mlp_rows).
                 nvfp4_mlp_rows(
                     ctx,
                     &attention.gate_up,
@@ -1361,6 +1702,7 @@ pub(crate) fn prefill_step(
                     scratch,
                     tokens,
                 );
+                pending_mlp_add = true;
             }
             Layer::Gdn(gdn) => {
                 let state = &mut gdn_states[gdn_index];
@@ -1383,17 +1725,36 @@ pub(crate) fn prefill_step(
                 };
 
                 let hidden = prefix(&scratch.hidden, vec![tokens, HIDDEN], DType::BF16);
-                let normalized = prefix(&scratch.normalized, vec![tokens, HIDDEN], DType::BF16);
-                ops::norm::norm(
-                    ctx,
-                    ops::NormArgs::rms(&hidden, &gdn.input_norm, &normalized, EPSILON)
-                        .with_weight_offset(),
-                )
-                .unwrap();
-
-                if reuse_fp8_enabled() {
-                    // qkv and z read the same post-norm activation, so it is
-                    // quantized once for both.
+                let mlp_addend = pending_mlp_add
+                    .then(|| prefix(&scratch.mlp_out, vec![tokens, HIDDEN], DType::BF16));
+                pending_mlp_add = false;
+                let normalized =
+                    prefix(&scratch.normalized, vec![tokens, HIDDEN], DType::BF16);
+                if std::env::var("APXINF_QWEN38_FUSED_NORM_FP8").as_deref() != Ok("0") {
+                    // qkv and z read the same post-norm activation: one fused
+                    // residual-add + RMSNorm + FP8 quantization folds the
+                    // previous layer's residual add in. The normalized BF16 row
+                    // is still written for the a/b projections below.
+                    rms_norm_and_quantize_shared_fp8(
+                        ctx,
+                        &gdn.input_norm,
+                        &[&gdn.qkv, &gdn.z],
+                        &hidden,
+                        mlp_addend.as_ref(),
+                        Some(&normalized),
+                        &scratch.fp8_activation,
+                        tokens,
+                    );
+                } else {
+                    if let Some(addend) = mlp_addend.as_ref() {
+                        ops::add_into(ctx, addend, &hidden).unwrap();
+                    }
+                    ops::norm::norm(
+                        ctx,
+                        ops::NormArgs::rms(&hidden, &gdn.input_norm, &normalized, EPSILON)
+                            .with_weight_offset(),
+                    )
+                    .unwrap();
                     quantize_shared_fp8_activation(
                         ctx,
                         &[&gdn.qkv, &gdn.z],
@@ -1401,6 +1762,9 @@ pub(crate) fn prefill_step(
                         &scratch.fp8_activation,
                         tokens,
                     );
+                }
+
+                if reuse_fp8_enabled() {
                     fp8_projection_prequantized(
                         ctx,
                         &gdn.qkv,
@@ -1464,36 +1828,30 @@ pub(crate) fn prefill_step(
                 }
                 stage("conv", &mut mark);
 
+                // One fused projection for both gate inputs: reads the
+                // normalized activation once instead of twice.
                 bf16_matmul_rows(
                     ctx,
-                    &gdn.in_proj_a,
+                    &gdn.in_proj_ab,
                     &scratch.normalized,
-                    &scratch.gdn_a,
-                    tokens,
-                );
-                bf16_matmul_rows(
-                    ctx,
-                    &gdn.in_proj_b,
-                    &scratch.normalized,
-                    &scratch.gdn_b,
+                    &scratch.gdn_ab,
                     tokens,
                 );
                 // Only the real rows are written; the padding keeps g = 0 and
                 // beta = 0, which the scan treats as the identity.
-                let a_rows = prefix(&scratch.gdn_a, vec![tokens, GDN_V_HEADS], DType::BF16);
-                let b_rows = prefix(&scratch.gdn_b, vec![tokens, GDN_V_HEADS], DType::BF16);
+                let ab_rows =
+                    prefix(&scratch.gdn_ab, vec![tokens, 2 * GDN_V_HEADS], DType::BF16);
                 let decay_rows = prefix(&scratch.gdn_decay, vec![tokens, GDN_V_HEADS], DType::F32);
                 let beta_rows = prefix(&scratch.gdn_beta, vec![tokens, GDN_V_HEADS], DType::F32);
-                ops::gdn_decay_and_beta(
+                ops::gdn_decay_and_beta_seq_pair(
                     ctx,
-                    ops::GdnDecayAndBetaArgs {
-                        a: &a_rows,
-                        b: &b_rows,
-                        a_log: &gdn.a_log,
-                        dt_bias: &gdn.dt_bias,
-                        decay: &decay_rows,
-                        beta: &beta_rows,
-                    },
+                    &ab_rows,
+                    &gdn.a_log,
+                    &gdn.dt_bias,
+                    &decay_rows,
+                    &beta_rows,
+                    tokens,
+                    GDN_V_HEADS,
                 )
                 .unwrap();
                 stage("a/b+decay", &mut mark);
@@ -1540,9 +1898,9 @@ pub(crate) fn prefill_step(
                             tokens * QKV_WIDTH,
                         );
                         probe_fp16_range(
-                            &format!("GDN{gdn_index}/a"),
-                            &a_rows,
-                            tokens * GDN_V_HEADS,
+                            &format!("GDN{gdn_index}/ab"),
+                            &scratch.gdn_ab,
+                            tokens * 2 * GDN_V_HEADS,
                         );
                         probe_fp16_range(&format!("GDN{gdn_index}/Alog"), &gdn.a_log, GDN_V_HEADS);
                         probe_fp16_range(
@@ -1629,19 +1987,12 @@ pub(crate) fn prefill_step(
                         .unwrap();
                     }
 
-                    // cu_seqlens for a single prompt. No padding needed: the
-                    // kernel clamps its TMA descriptors per sequence.
-                    CudaBuffer::from_tensor(cu)
-                        .unwrap()
-                        .copy_from_host_on(
-                            &[0i32, tokens as i32]
-                                .iter()
-                                .flat_map(|value| value.to_le_bytes())
-                                .collect::<Vec<u8>>(),
-                            ctx.stream(),
-                        )
-                        .unwrap();
-
+                    // cu_seqlens for a single prompt was uploaded once before
+                    // preparation (see `upload_cu_seqlens`): a pageable H2D
+                    // copy is not allowed inside a captured graph, and the
+                    // pair is constant across layers and replays. No padding
+                    // is needed: the kernel clamps its TMA descriptors per
+                    // sequence.
                     ops::gdn_prefill(
                         ctx,
                         &q_rows,
@@ -1787,43 +2138,75 @@ pub(crate) fn prefill_step(
                     vec![tokens, GDN_V_HEADS, GDN_HEAD_DIM],
                     DType::F8E4M3,
                 );
-                ops::gdn_gated_norm(
-                    ctx,
-                    ops::GdnGatedNormArgs {
-                        input: &readout_rows,
-                        gate: ops::GdnGate::Dense(&z_heads),
-                        weight: &gdn.norm_weight,
-                        output: &gated,
-                        quantized: Some(ops::GdnQuantizedOutput {
-                            tensor: &quantized,
-                            input_scale: gdn.out.input_scale,
-                        }),
-                        epsilon: EPSILON,
-                    },
-                )
-                .unwrap();
+                let fused_gated_norm = std::env::var("APXINF_QWEN38_GDN_NORM_QUANTIZED")
+                    .as_deref()
+                    != Ok("0");
+                if fused_gated_norm
+                    && std::env::var("APXINF_QWEN38_VERIFY_FINITE").as_deref() != Ok("1")
+                {
+                    // The gated output's only consumer is the FP8 output
+                    // projection, so gate + norm + FP8 quantization run in one
+                    // kernel and the BF16 gated tensor is never written.
+                    ops::gdn_gated_norm_quantize_only(
+                        ctx,
+                        &readout_rows,
+                        &z_heads,
+                        &gdn.norm_weight,
+                        &quantized,
+                        EPSILON,
+                        gdn.out.input_scale,
+                    )
+                    .unwrap();
+                } else {
+                    ops::gdn_gated_norm(
+                        ctx,
+                        ops::GdnGatedNormArgs {
+                            input: &readout_rows,
+                            gate: ops::GdnGate::Dense(&z_heads),
+                            weight: &gdn.norm_weight,
+                            output: &gated,
+                            quantized: Some(ops::GdnQuantizedOutput {
+                                tensor: &quantized,
+                                input_scale: gdn.out.input_scale,
+                            }),
+                            epsilon: EPSILON,
+                        },
+                    )
+                    .unwrap();
+                    verify_finite_bf16(ctx, &format!("layer{layer_index}/gated"), &gated);
+                }
 
                 stage("gated norm", &mut mark);
-                verify_finite_bf16(ctx, &format!("layer{layer_index}/gated"), &gated);
 
-                fp8_projection_prequantized(
-                    ctx,
-                    &gdn.out,
-                    &scratch.gdn_fp8,
-                    &mut scratch.projected,
-                    tokens,
-                );
+                if fused_gated_norm {
+                    fp8_projection_prequantized(
+                        ctx,
+                        &gdn.out,
+                        &scratch.gdn_fp8,
+                        &mut scratch.projected,
+                        tokens,
+                    );
+                } else {
+                    let flat = prefix(&scratch.gdn_gated, vec![tokens, Z_WIDTH], DType::BF16);
+                    fp8_projection_rows(
+                        ctx,
+                        &gdn.out,
+                        &flat,
+                        &scratch.gdn_fp8,
+                        &mut scratch.projected,
+                        tokens,
+                    );
+                }
                 stage("out proj", &mut mark);
 
                 let projected = prefix(&scratch.projected, vec![tokens, HIDDEN], DType::BF16);
-                let residual = prefix(&scratch.hidden, vec![tokens, HIDDEN], DType::BF16);
                 verify_finite_bf16(
                     ctx,
                     &format!("layer{layer_index}/gdn-projected"),
                     &projected,
                 );
-                ops::add_into(ctx, &projected, &residual).unwrap();
-
+                // The residual add into hidden is fused into the MLP's
+                // RMSNorm+quantize (nvfp4_mlp_rows).
                 nvfp4_mlp_rows(
                     ctx,
                     &gdn.gate_up,
@@ -1832,6 +2215,7 @@ pub(crate) fn prefill_step(
                     scratch,
                     tokens,
                 );
+                pending_mlp_add = true;
                 stage("mlp", &mut mark);
             }
         }
@@ -1844,6 +2228,12 @@ pub(crate) fn prefill_step(
                 Layer::Gdn(_) => gdn_time += elapsed,
             }
         }
+    }
+
+    if pending_mlp_add {
+        let residual = prefix(&scratch.hidden, vec![tokens, HIDDEN], DType::BF16);
+        let mlp_out = prefix(&scratch.mlp_out, vec![tokens, HIDDEN], DType::BF16);
+        ops::add_into(ctx, &mlp_out, &residual).unwrap();
     }
 
     if timing {

@@ -90,6 +90,15 @@ int nvfp4_quantize_rms_norm(const void* src_bf16, const void* norm_weight,
                             float input_scale, int row_major_scales,
                             cudaStream_t stream);
 
+// Residual add (`residual += addend`, BF16) fused into the RMSNorm+NVFP4
+// quantizer: the row is read once and staged in shared memory instead of
+// being written by a separate add kernel and re-read by the quantization pass.
+int nvfp4_quantize_rms_norm_add(
+    const void* addend_bf16, void* residual_bf16, const void* norm_weight,
+    void* dst_packed, void* dst_scales, int rows, int k, int sf_vec,
+    float epsilon, float input_scale, int row_major_scales,
+    cudaStream_t stream);
+
 // SwiGLU fused with NVFP4 quantization.
 //
 // `src_bf16` is the [rows, 2*k] fused gate/up projection, gate first. The
@@ -109,5 +118,15 @@ int nvfp4_gemm_swiglu(
     void* c, void* c_sf, const void* alpha, const void* input_global_scale,
     const void* down_inverse_global_scale, void* workspace,
     size_t workspace_bytes, int rows, int n, int k, cudaStream_t stream);
+
+// Fused NVFP4 gate_up GEMM + SwiGLU + NVFP4 block-scale quantization.
+// `b` rows are interleaved per gate/up pair (row 2*p gate, row 2*p+1 up);
+// `packed`/`scales` receive the [rows, total_k/2] E2M1 activation and its
+// GemmAtom-layout E4M3 block scales directly, starting at `block_offset`.
+int nvfp4_fused_swiglu_gemm(const void* a, const void* a_sf, const void* b,
+                            const void* b_sf, void* packed, void* scales,
+                            int rows, int n, int k, int total_k,
+                            int block_offset, float alpha,
+                            float down_input_scale, cudaStream_t stream);
 
 }  // namespace apxinf::cuda_new::cutlass_ops

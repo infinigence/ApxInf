@@ -14,6 +14,7 @@ pub(crate) mod operation {
     pub const PREFILL: u32 = 6;
     pub const PREPARE_PREFILL: u32 = 7;
     pub const CONV_PREPARE: u32 = 8;
+    pub const DECAY_AND_BETA_PAIR: u32 = 9;
 }
 
 pub(crate) mod layout {
@@ -174,6 +175,32 @@ unsafe extern "C" {
     ) -> i32;
     pub(crate) fn apxinf_gdn_chunk_scan_prepare(device: i32) -> i32;
     pub(crate) fn apxinf_gdn_prefill_workspace_bytes(v_heads: i64, num_seqs: i64) -> i64;
+    pub(crate) fn apxinf_gdn_causal_conv_l2norm_step(
+        window: *mut c_void,
+        input: *const c_void,
+        weight: *const c_void,
+        output: *mut c_void,
+        channels: i64,
+        l2_heads: i64,
+        epsilon: f32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn apxinf_gdn_recurrent_decay_step(
+        state: *mut c_void,
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        a: *const c_void,
+        b: *const c_void,
+        a_log: *const c_void,
+        dt_bias: *const c_void,
+        output: *mut c_void,
+        v_heads: i64,
+        k_heads: i64,
+        v_dim: i64,
+        k_dim: i64,
+        stream: CudaStream,
+    ) -> i32;
 }
 
 device_work_abi! {

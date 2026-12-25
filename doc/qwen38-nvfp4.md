@@ -7,26 +7,24 @@ on Jetson AGX Thor (sm_110): batch 1, BF16 KV cache, CUDA-graph decode.
 Implementation: `crates/apxinf-model/src/qwen38/`, organized per
 [Model Layer Architecture](model-layer-architecture.md).
 
-## Optimizations are always on
+## Default execution paths
 
-There is no environment variable that turns a Qwen3.8 optimization on. The
-validated configuration — fused NVFP4 FC1 with SwiGLU and requantization,
-merged GDN decay projections, fused GDN norm + FP8 quantization, split-KV FA2
-decode, CUDA-graph decode, batched FlashInfer GDN prefill — is the default code
-path, selected by checkpoint shape and by what the build linked, not by the
-caller's environment.
+On Thor, prefill uses the fused layer input norm, FlashInfer GDN scan and
+a CUDA graph for repeated prompts with the same token count and embedding
+mode. A new token count or a switch between text and prepared embeddings
+rebuilds the phase. Decode uses per-layer graphs and L2 weight prefetch.
 
-The two selection inputs that do exist are build- or shape-derived:
+The pair-interleaved NVFP4 gate/up projection fuses SwiGLU and requantization
+when the build provides `apxinf_cuda_new::NVFP4_GEMM_SWIGLU` and the prefill
+row count is a multiple of 128. The epilogue masks partial clusters, including
+128 and 384 rows. Other lengths use separate gate/up GEMM and quantization.
 
-| Input | Effect |
-|---|---|
-| `sm_110` build target | compiles the native NVFP4 GEMM + SwiGLU kernel, surfaced as `apxinf_cuda_new::NVFP4_GEMM_SWIGLU`; other targets use the generic quantize → GEMM → quantize sequence. |
-| prompt length = 2048 tokens | the fused kernel is specialized to M=2048; other prefill lengths take the generic path. |
-
-`APXINF_QWEN38_GEMM_TUNE_CACHE` / `APXINF_QWEN38_TUNE_CACHE` still override the
-autotune recipe directory, and the `qwen38_*` test harnesses keep their own
-switches for A/B comparison, but neither changes which product path runs. See
-[Qwen3.8 env-gate audit](qwen38-env-gates-audit.md).
+For diagnostics, set `APXINF_QWEN38_FUSED_MLP_EPILOGUE=0` to use the separate
+path, `APXINF_QWEN38_NO_GRAPH=1` for eager prefill, or
+`APXINF_QWEN38_PREFETCH=0` to disable decode prefetch. Set switches before
+loading the model. Finite checks, layer and GDN timing, and host-side scan
+diagnostics also require eager prefill. Prepare recipes again after changing
+the kernel build or switching to a path that needs additional GEMMs.
 
 ## Requirements
 
@@ -217,7 +215,9 @@ measured results.
   `qwen38_nvfp4_quant_contract` (`apxinf-cuda-new`).
 - The 2048-token end-to-end benchmark exercises `ops::gemm_swiglu` with the
   block-quantized binding in every layer and checks identical generated tokens
-  across repeats. Other prompt lengths exercise the generic fallback.
+  across repeats. The ignored GPU test `fused_swiglu_guards_partial_clusters`
+  in `qwen38_nvfp4_gemm` checks packed values and block scales with guard
+  space beyond the logical outputs.
 
 ## Limitations
 

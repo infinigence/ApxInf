@@ -108,6 +108,14 @@ apxinf_status_t apxinf_gemm_nvfp4_quantize_rms_norm(
     int64_t k, uint32_t sf_vec_size, float epsilon, float input_scale,
     int32_t row_major_scales, apxinf_cuda_stream_t stream);
 
+/* Residual add fused with RMSNorm and NVFP4 quantization: `residual +=
+   addend` in BF16, then normalize and quantize the updated residual. */
+apxinf_status_t apxinf_gemm_nvfp4_quantize_rms_norm_add(
+    const void* addend_bf16, void* residual_bf16, const void* norm_weight,
+    void* destination_packed, void* destination_scales, int64_t rows,
+    int64_t k, uint32_t sf_vec_size, float epsilon, float input_scale,
+    int32_t row_major_scales, apxinf_cuda_stream_t stream);
+
 /* SwiGLU over a fused [rows, 2*k] gate/up projection, fused with NVFP4
    quantization. */
 apxinf_status_t apxinf_gemm_nvfp4_quantize_swiglu(
@@ -125,6 +133,16 @@ apxinf_status_t apxinf_gemm_nvfp4_swiglu(
     void* output, void* output_scales, const void* alpha,
     const void* input_global_scale, const void* down_inverse_global_scale,
     int64_t rows, int64_t n, int64_t k, apxinf_cuda_stream_t stream);
+
+/* Fused NVFP4 gate_up GEMM + SwiGLU + NVFP4 quantization. The weight rows are
+   interleaved per gate/up pair (row 2*p gate, row 2*p+1 up). Writes the
+   packed E2M1 activation and GemmAtom-layout block scales directly. */
+apxinf_status_t apxinf_gemm_nvfp4_fused_swiglu_gemm(
+    const void* activation, const void* activation_scales, const void* weight,
+    const void* weight_scales, void* destination_packed,
+    void* destination_scales, int64_t rows, int64_t n, int64_t k,
+    int64_t total_k, int64_t block_offset, float alpha,
+    float down_input_scale, apxinf_cuda_stream_t stream);
 
 uint64_t apxinf_gemm_execution_weight_prepack_count(
     apxinf_gemm_execution_t execution);

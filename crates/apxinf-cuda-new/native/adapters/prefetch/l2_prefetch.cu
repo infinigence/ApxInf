@@ -63,11 +63,12 @@ cudaError_t side_branch(SideBranch** out) {
 // Fork from `stream`: once the work enqueued so far on `stream` completes,
 // prefetch the given ranges into L2 on the side stream. Side work stays in
 // stream order among itself and never delays `stream` until the join.
-extern "C" cudaError_t apxinf_l2_prefetch_fork(cudaStream_t stream,
-                                               const void* const* pointers,
-                                               const uint64_t* bytes,
-                                               int count,
-                                               uint64_t* ticket) {
+static cudaError_t fork_impl(cudaStream_t stream,
+                             const void* const* pointers,
+                             const uint64_t* bytes,
+                             int count,
+                             uint64_t* ticket,
+                             bool evict_last) {
   if (count <= 0) return cudaSuccess;
   if (count > kMaxRegions || pointers == nullptr || bytes == nullptr) {
     return cudaErrorInvalidValue;
@@ -88,15 +89,43 @@ extern "C" cudaError_t apxinf_l2_prefetch_fork(cudaStream_t stream,
   if (status != cudaSuccess) return status;
   static const int ctas = env_int("APXINF_L2PF_CTAS", 2);
   static const int threads = env_int("APXINF_L2PF_THREADS", 1024);
-  l2_prefetch_kernel<<<ctas, threads, 0, side->stream>>>(regions);
+  if (evict_last) {
+    l2_prefetch_kernel<true><<<ctas, threads, 0, side->stream>>>(regions);
+  } else {
+    l2_prefetch_kernel<false><<<ctas, threads, 0, side->stream>>>(regions);
+  }
   status = cudaGetLastError();
   if (status != cudaSuccess) return status;
-  const unsigned long long issued = side->next_ticket++;
-  status = cudaEventRecord(side->done[issued % kTickets], side->stream);
-  if (status != cudaSuccess) return status;
-  if (ticket != nullptr) *ticket = issued;
+  // A fork without a ticket records no completion event: the caller only
+  // orders it with the final join, so the side stream carries one fewer event
+  // node per issue (and graphs capture fewer of them).
+  if (ticket != nullptr) {
+    const unsigned long long issued = side->next_ticket++;
+    status = cudaEventRecord(side->done[issued % kTickets], side->stream);
+    if (status != cudaSuccess) return status;
+    *ticket = issued;
+  }
   side->pending = true;
   return cudaSuccess;
+}
+
+extern "C" cudaError_t apxinf_l2_prefetch_fork(cudaStream_t stream,
+                                               const void* const* pointers,
+                                               const uint64_t* bytes,
+                                               int count,
+                                               uint64_t* ticket) {
+  return fork_impl(stream, pointers, bytes, count, ticket, false);
+}
+
+// Same fork with the touch loads tagged L2::evict_last, so the prefetched
+// lines survive the streaming reads that follow them.
+extern "C" cudaError_t apxinf_l2_prefetch_fork_hint(cudaStream_t stream,
+                                                    const void* const* pointers,
+                                                    const uint64_t* bytes,
+                                                    int count,
+                                                    uint64_t* ticket,
+                                                    int evict_last) {
+  return fork_impl(stream, pointers, bytes, count, ticket, evict_last != 0);
 }
 
 // Make `stream` wait for the prefetch of fork `ticket` (one of the last

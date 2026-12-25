@@ -108,6 +108,20 @@ mod fixed_launchers {
             cols: i32,
             stream: cudaStream_t,
         ) -> cudaError_t;
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn apxinf_norm_add_rms_norm_plus1_quant_bf16(
+            input: *const c_void,
+            residual: *const c_void,
+            weight: *const c_void,
+            hidden_out: *mut c_void,
+            normalized_out: *mut c_void,
+            quantized_out: *mut c_void,
+            rows: i64,
+            width: i64,
+            epsilon: f32,
+            input_scale: f32,
+            stream: cudaStream_t,
+        ) -> cudaError_t;
         pub(crate) fn apxinf_norm_adaln_gate_residual_rms_bf16(
             projection: *const c_void,
             residual: *const c_void,

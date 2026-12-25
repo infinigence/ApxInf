@@ -69,9 +69,27 @@ pub struct BlockQuantizedSwiGluArgs<'a> {
     pub output_inverse_global_scale: &'a Tensor,
 }
 
+/// Fused block-quantized gate/up GEMM + SwiGLU + block-quantize with the
+/// weight rows interleaved per gate/up pair (row `2*p` gate, `2*p+1` up).
+///
+/// Writes the packed block-quantized activation and its block scales directly,
+/// without a BF16 intermediate. Valid on the NVFP4 SM100 candidate.
+pub struct BlockQuantizedPairArgs<'a> {
+    pub activation: &'a Tensor,
+    pub activation_scales: &'a Tensor,
+    pub weight: &'a Tensor,
+    pub weight_scales: &'a Tensor,
+    pub output: &'a Tensor,
+    pub output_scales: &'a Tensor,
+    pub alpha: f32,
+    pub output_input_scale: f32,
+    pub block_size: u32,
+}
+
 pub enum GemmSwiGluArgs<'a> {
     Gemm(GemmArgs<'a>),
     BlockQuantized(BlockQuantizedSwiGluArgs<'a>),
+    BlockQuantizedPairs(BlockQuantizedPairArgs<'a>),
 }
 
 impl<'a> GemmSwiGluArgs<'a> {
@@ -103,6 +121,11 @@ impl<'a> GemmSwiGluArgs<'a> {
             output_inverse_global_scale,
         })
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn block_quantized_pairs(args: BlockQuantizedPairArgs<'a>) -> Self {
+        Self::BlockQuantizedPairs(args)
+    }
 }
 
 pub fn gemm_swiglu(ctx: &CudaContext, args: GemmSwiGluArgs<'_>) -> Result<()> {
@@ -123,6 +146,45 @@ pub fn gemm_swiglu(ctx: &CudaContext, args: GemmSwiGluArgs<'_>) -> Result<()> {
             args.input_global_scale,
             args.output_inverse_global_scale,
         ),
+        GemmSwiGluArgs::BlockQuantizedPairs(args) => {
+            let activation_dims = args.activation.shape().dims().to_vec();
+            let weight_dims = args.weight.shape().dims().to_vec();
+            let output_dims = args.output.shape().dims().to_vec();
+            if activation_dims.len() != 2
+                || weight_dims.len() != 2
+                || output_dims.len() != 2
+            {
+                return Err(Error::Other(
+                    "pair-interleaved SwiGLU GEMM operands must be rank 2".into(),
+                ));
+            }
+            let rows = activation_dims[0];
+            let k = weight_dims[1] * 2;
+            let n = weight_dims[0];
+            let total_k = output_dims[1] * 2;
+            if activation_dims[1] != weight_dims[1] || output_dims != [rows, n / 4] {
+                return Err(Error::Other(
+                    "pair-interleaved SwiGLU GEMM operand shapes disagree".into(),
+                ));
+            }
+            super::nvfp4_scales::nvfp4_fused_swiglu_gemm(
+                ctx,
+                args.activation,
+                args.activation_scales,
+                args.weight,
+                args.weight_scales,
+                args.output,
+                args.output_scales,
+                rows,
+                n,
+                k,
+                total_k,
+                0,
+                args.alpha,
+                args.output_input_scale,
+                args.block_size,
+            )
+        }
     }
 }
 

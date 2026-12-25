@@ -449,12 +449,30 @@ bool supports_cutlass_nvfp4(const Spec& spec) {
 
 void cutlass_nvfp4_configurations(const Spec& spec, std::vector<int>& configs) {
   const int tactics = apxinf::cuda_new::cutlass_ops::nvfp4_gemm_tactic_count();
-  for (int tactic = 0; tactic < tactics; ++tactic) {
-    if (apxinf::cuda_new::cutlass_ops::nvfp4_gemm_tactic_supported(
-            tactic, static_cast<int>(spec.m), static_cast<int>(spec.n),
-            static_cast<int>(spec.k), static_cast<int>(spec.sf_vec_size))) {
-      configs.push_back(tactic);
+  auto supported = [&](int tactic) {
+    return apxinf::cuda_new::cutlass_ops::nvfp4_gemm_tactic_supported(
+        tactic, static_cast<int>(spec.m), static_cast<int>(spec.n),
+        static_cast<int>(spec.k), static_cast<int>(spec.sf_vec_size));
+  };
+  // Only pin the three single-row shapes measured in full Qwen3.8 decode
+  // on Thor. Keep the complete search space for other devices and shapes.
+  const bool down = spec.n == 5120 && spec.k == 17408;
+  const bool gate_or_head =
+      spec.k == 5120 && (spec.n == 34816 || spec.n == 248320);
+  int device = 0;
+  cudaDeviceProp properties{};
+  if (spec.m == 1 && spec.sf_vec_size == 16 && (down || gate_or_head) &&
+      cudaGetDevice(&device) == cudaSuccess &&
+      cudaGetDeviceProperties(&properties, device) == cudaSuccess &&
+      properties.major == 11 && properties.minor == 0) {
+    const int preferred = down ? 0 : 1;
+    if (supported(preferred)) {
+      configs.push_back(preferred);
+      return;
     }
+  }
+  for (int tactic = 0; tactic < tactics; ++tactic) {
+    if (supported(tactic)) configs.push_back(tactic);
   }
 }
 #endif

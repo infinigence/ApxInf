@@ -38,6 +38,9 @@ pub(crate) fn apply_validated_kernel_defaults() {
         ("APXINF_GDN_PREPARE_PARALLEL", "5"),
         // Single split for the split-KV FA2 decode kernel (report 47).
         ("APXINF_FA2_DECODE_SPLITS", "1"),
+        // 4 CTAs x 1024 threads of 128-bit evict-last touches keep the decode
+        // prefetch stream saturated while leaving SMs to the main GEMMs.
+        ("APXINF_L2PF_CTAS", "4"),
     ] {
         if std::env::var_os(key).is_none() {
             std::env::set_var(key, value);
@@ -108,7 +111,7 @@ fn graph_report_level() -> u8 {
 
 const MIB: f64 = (1024 * 1024) as f64;
 
-fn report_phases(label: &str, phases: &[&PreparedPhase], memory_delta: Option<(usize, usize)>) {
+pub(crate) fn report_phases(label: &str, phases: &[&PreparedPhase], memory_delta: Option<(usize, usize)>) {
     let level = graph_report_level();
     if level == 0 || phases.is_empty() {
         return;
@@ -205,7 +208,7 @@ pub(crate) fn capture_decode_phases(
     let before_free = free_memory_if_reporting(ctx);
     let mut phases = Vec::with_capacity(model.layers.len());
     let mut gdn_index = 0usize;
-    for layer in &model.layers {
+    for (layer_index, layer) in model.layers.iter().enumerate() {
         let phase = match layer {
             Layer::Attention(attention) => PreparedPhase::prepare_and_capture(
                 ctx,
@@ -236,7 +239,7 @@ pub(crate) fn capture_decode_phases(
                     ops::ExecutionSession::with_capacity(PHASE_WORKSPACE, ctx.device_id())
                         .unwrap(),
                     || {
-                        gdn_decode_layer(ctx, gdn, scratch, state);
+                        gdn_decode_layer(ctx, gdn, scratch, state, layer_index > 0);
                         nvfp4_mlp(ctx, &gdn.gate_up, &gdn.down, &gdn.post_norm, scratch);
                         Ok(())
                     },
@@ -294,12 +297,15 @@ fn verify_gdn_graphs(
                 .copy_from_host_on(&hidden, ctx.stream())
                 .unwrap();
             ctx.synchronize().unwrap();
+            // The previous layer's pending residual is both input and output.
+            let initial_mlp = graph_tensor_bytes(&scratch.mlp_out);
             let initial_state = graph_tensor_bytes(&state.recurrent);
             let initial_conv = graph_tensor_bytes(&state.conv_window);
-            gdn_decode_layer(ctx, gdn, scratch, state);
+            gdn_decode_layer(ctx, gdn, scratch, state, layer_index > 0);
             nvfp4_mlp(ctx, &gdn.gate_up, &gdn.down, &gdn.post_norm, scratch);
             ctx.synchronize().unwrap();
             let expected_hidden = graph_tensor_bytes(&scratch.hidden);
+            let expected_mlp = graph_tensor_bytes(&scratch.mlp_out);
             let expected_state = graph_tensor_bytes(&state.recurrent);
             let expected_conv = graph_tensor_bytes(&state.conv_window);
             let expected_readout = graph_tensor_bytes(&scratch.gdn_readout);
@@ -313,6 +319,10 @@ fn verify_gdn_graphs(
                 .unwrap()
                 .copy_from_host_on(&hidden, ctx.stream())
                 .unwrap();
+            CudaBuffer::from_tensor(&scratch.mlp_out)
+                .unwrap()
+                .copy_from_host_on(&initial_mlp, ctx.stream())
+                .unwrap();
             CudaBuffer::from_tensor(&state.recurrent)
                 .unwrap()
                 .copy_from_host_on(&initial_state, ctx.stream())
@@ -325,6 +335,7 @@ fn verify_gdn_graphs(
             ctx.synchronize().unwrap();
             for (name, expected, tensor) in [
                 ("hidden", &expected_hidden, &scratch.hidden),
+                ("pending residual", &expected_mlp, &scratch.mlp_out),
                 ("state", &expected_state, &state.recurrent),
                 ("conv", &expected_conv, &state.conv_window),
                 ("readout", &expected_readout, &scratch.gdn_readout),
@@ -335,7 +346,7 @@ fn verify_gdn_graphs(
             }
         }
     }
-    assert_eq!(checked, 48 * 3 * 4);
+    assert_eq!(checked, 48 * 3 * 5);
     println!("GDN graph verification: {checked} bit-exact tensor comparisons passed");
 }
 
@@ -348,7 +359,7 @@ pub(crate) fn decode_step_with_phases(
     kv_caches: &mut [KvCache],
     position: usize,
     phases: &[PreparedPhase],
-) {
+) -> apxinf_core::Result<()> {
     decode_step_inner(
         ctx,
         model,
@@ -357,7 +368,7 @@ pub(crate) fn decode_step_with_phases(
         kv_caches,
         position,
         Some(phases),
-    );
+    )
 }
 
 /// Upload the prompt into the prefill token buffer.
@@ -532,5 +543,6 @@ mod tests {
                 "capture mutated GDN{index} conv window"
             );
         }
+        verify_gdn_graphs(&ctx, &model, &mut scratch, &mut states, &phases);
     }
 }

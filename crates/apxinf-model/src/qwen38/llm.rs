@@ -4,11 +4,16 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use apxinf_core::{Backend, DType, Device, Error, Result, Shape, Tensor};
-use apxinf_cuda_new::{ops, CudaBuffer, CudaContext, CudaNewBackend, PreparedPhase};
+use apxinf_core::{
+    Backend, DType, Device, Error, NextTokenLogits, Result, Shape, Tensor, TokenSampler,
+    TokenSamplingParams,
+};
+use apxinf_cuda_new::{
+    ops, CudaBuffer, CudaContext, CudaNewBackend, MappedTensor, PreparedPhase,
+};
 use apxinf_loader::ModelConfig;
 
-use crate::llm_trait::{LlmCapabilities, LlmInput, LlmTrait};
+use crate::llm_trait::{GeneratedToken, LlmCapabilities, LlmInput, LlmTrait, TokenSequence};
 
 use super::config::{
     CHUNK, CONV_WIDTH, FULL_ATTENTION_INTERVAL, GDN_HEAD_DIM, GDN_V_HEADS, HEAD_DIM, KV_HEADS,
@@ -38,13 +43,20 @@ pub struct Qwen38 {
     cuda_image_preprocessing: bool,
     scratch: model::Scratch,
     prefill: Option<model::PrefillScratch>,
-    /// The prepared prefill session, with the token count it was prepared for.
-    /// Executions bind the GEMM shapes of that traversal, so a different count
-    /// cannot replay them.
-    prefill_session: Option<(usize, ops::ExecutionSession)>,
+    /// The captured whole-prefill phase, with the token count it was prepared
+    /// for and whether the forward gathers embeddings from the token ids.
+    /// Executions bind the GEMM shapes and scratch addresses of that traversal,
+    /// so a different count or embedding mode cannot replay it.
+    prefill_session: Option<(usize, bool, PreparedPhase)>,
     gdn_states: Vec<model::GdnState>,
     kv_caches: Vec<model::KvCache>,
     decode_phases: Option<Vec<PreparedPhase>>,
+    /// Per-position zero-copy token/position slots: each decode step writes
+    /// its own mapped host words, so the host can feed the next step without
+    /// a memcpy or a synchronization against a still-running replay.
+    decode_slots: HashMap<usize, (MappedTensor, MappedTensor)>,
+    base_token: Tensor,
+    base_positions: Tensor,
     position: usize,
     /// Difference between linear cache positions and compressed image mRoPE.
     rope_delta: i64,
@@ -147,6 +159,8 @@ impl Qwen38 {
             .map(|_| model::KvCache::new(&ctx, capacity))
             .collect();
         let scratch = model::Scratch::new(&ctx);
+        let base_token = scratch.token.clone();
+        let base_positions = scratch.positions.clone();
 
         Ok(Self {
             ctx,
@@ -162,6 +176,9 @@ impl Qwen38 {
             gdn_states,
             kv_caches,
             decode_phases: None,
+            decode_slots: HashMap::new(),
+            base_token,
+            base_positions,
             position: 0,
             rope_delta: 0,
             kv_capacity: capacity,
@@ -196,6 +213,54 @@ impl Qwen38 {
         }
     }
 
+    /// Point the decode scratch at the mapped slot for `position` and write
+    /// this step's token and mRoPE position into it. Slots are allocated on
+    /// first use and never reallocated, so a captured graph's addresses stay
+    /// valid; distinct positions use distinct slots, which lets consecutive
+    /// steps be enqueued without waiting for the previous replay.
+    fn write_decode_inputs(&mut self, token: u32, position: usize) -> Result<()> {
+        let mrope_position = position as i64 + self.rope_delta;
+        if mrope_position < 0 || mrope_position > u32::MAX as i64 {
+            return Err(Error::Other(format!(
+                "qwen38 mRoPE position {mrope_position} is out of range"
+            )));
+        }
+        let mrope_position = mrope_position as u32;
+        if !self.decode_slots.contains_key(&position) {
+            let device = self.ctx.device_id();
+            let token_slot = MappedTensor::alloc_i32(device).map_err(Error::Other)?;
+            let position_slot = MappedTensor::alloc_i32s(device, 3).map_err(Error::Other)?;
+            self.decode_slots.insert(position, (token_slot, position_slot));
+        }
+        let (token_slot, position_slot) = self.decode_slots.get(&position).unwrap();
+        token_slot.write_i32(token as i32).map_err(Error::Other)?;
+        position_slot
+            .write_i32s(&[mrope_position as i32; 3])
+            .map_err(Error::Other)?;
+        self.scratch.token = token_slot.tensor().clone();
+        self.scratch.positions = position_slot.tensor().clone();
+        Ok(())
+    }
+
+    /// Enqueue one decode step without synchronizing. The next consumer of
+    /// the logits (the CUDA token sampler, which waits on the shared stream
+    /// before reading its host output) orders it against the device.
+    fn decode_token_unsynced(&mut self, token: u32, position: usize) -> Result<()> {
+        self.ensure_graphs();
+        self.write_decode_inputs(token, position)?;
+        model_runner::decode_step_with_phases(
+            &self.ctx,
+            &self.model,
+            &mut self.scratch,
+            &mut self.gdn_states,
+            &mut self.kv_caches,
+            position,
+            self.decode_phases.as_ref().unwrap(),
+        )?;
+        self.position = position + 1;
+        Ok(())
+    }
+
     fn ensure_prefill_scratch(&mut self, tokens: usize) {
         let needed = tokens.div_ceil(CHUNK) * CHUNK;
         let enough = self
@@ -204,10 +269,9 @@ impl Qwen38 {
             .map(|p| p.capacity() >= needed)
             .unwrap_or(false);
         if !enough {
-            self.prefill = Some(model::PrefillScratch::new(&self.ctx, needed));
-            // Executions bind the scratch addresses, so a new scratch means
-            // the prepared session no longer matches.
+            // Drop all executions bound to the old scratch before replacing it.
             self.prefill_session = None;
+            self.prefill = Some(model::PrefillScratch::new(&self.ctx, needed));
         }
         // Addresses are not the only binding: the prepared GEMMs carry the row
         // count of the traversal that prepared them, and `needed` rounds up to
@@ -217,7 +281,7 @@ impl Qwen38 {
         if self
             .prefill_session
             .as_ref()
-            .is_some_and(|(prepared, _)| *prepared != tokens)
+            .is_some_and(|(prepared, _, _)| *prepared != tokens)
         {
             self.prefill_session = None;
         }
@@ -287,25 +351,53 @@ impl Qwen38 {
                 kv_caches,
                 count,
                 gather_embeddings,
+                positions.is_none(),
             );
             model::prefill_logits(ctx, model, prefill, scratch, count);
             Ok(())
         };
-        if let Some((_, session)) = self.prefill_session.as_ref() {
-            ops::with_session(session, || {
-                forward(
-                    &self.ctx,
-                    &self.model,
-                    prefill,
-                    &mut self.gdn_states,
-                    &mut self.kv_caches,
-                    &self.scratch,
-                )
-            })?;
+        // Host-side checks and timing synchronize the stream. Run them on
+        // every traversal, outside capture, even if this shape has a graph.
+        let eager = std::env::var("APXINF_QWEN38_NO_GRAPH").as_deref() == Ok("1")
+            || std::env::var("APXINF_QWEN38_VERIFY_FINITE").as_deref() == Ok("1")
+            || [
+                "APXINF_QWEN38_LAYER_TIMING",
+                "APXINF_QWEN38_GDN_STAGES",
+                "APXINF_QWEN38_VERIFY_CAKE",
+                "APXINF_QWEN38_FP16_PROBE",
+            ]
+            .iter()
+            .any(|name| std::env::var(name).is_ok());
+        if !eager
+            && self.prefill_session.as_ref().is_some_and(|(prepared, gathered, _)| {
+                *prepared == count && *gathered == gather_embeddings
+            })
+        {
+            self.prefill_session.as_ref().unwrap().2.replay()?;
         } else {
+            self.prefill_session = None;
+            model::upload_cu_seqlens(&self.ctx, prefill, count);
+            if eager {
+                let session =
+                    ops::ExecutionSession::with_capacity(64 * 1024 * 1024, self.ctx.device_id())?;
+                ops::prepare_with_session(&session, || {
+                    forward(
+                        &self.ctx,
+                        &self.model,
+                        prefill,
+                        &mut self.gdn_states,
+                        &mut self.kv_caches,
+                        &self.scratch,
+                    )
+                })?;
+                model_runner::report_session("prefill", &session);
+                self.ctx.synchronize().map_err(Error::Cuda)?;
+                self.position = token_ids.len();
+                return Ok(self.logits_view());
+            }
             let session =
                 ops::ExecutionSession::with_capacity(64 * 1024 * 1024, self.ctx.device_id())?;
-            ops::prepare_with_session(&session, || {
+            let phase = PreparedPhase::prepare_and_capture(&self.ctx, session, || {
                 forward(
                     &self.ctx,
                     &self.model,
@@ -315,8 +407,8 @@ impl Qwen38 {
                     &self.scratch,
                 )
             })?;
-            model_runner::report_session("prefill", &session);
-            self.prefill_session = Some((count, session));
+            model_runner::report_phases("prefill", &[&phase], None);
+            self.prefill_session = Some((count, gather_embeddings, phase));
         }
         self.ctx.synchronize().map_err(Error::Cuda)?;
         self.position = token_ids.len();
@@ -384,18 +476,13 @@ impl LlmTrait for Qwen38 {
         }
 
         // Token-by-token: the harness decode path, graphs captured lazily on
-        // the first step.
+        // the first step. Each position writes its own mapped slot, so the
+        // loop can enqueue several steps without a host copy or an inter-step
+        // synchronization; one synchronize drains them at the end.
         self.ensure_graphs();
         for (offset, &token) in token_ids.iter().enumerate() {
             let position = start + offset;
-            model_runner::set_token(&self.ctx, &self.scratch, token as i32);
-            let mrope_position = position as i64 + self.rope_delta;
-            if mrope_position < 0 || mrope_position > u32::MAX as i64 {
-                return Err(Error::Other(format!(
-                    "qwen38 mRoPE position {mrope_position} is out of range"
-                )));
-            }
-            model_runner::set_mrope_position(&self.ctx, &self.scratch, [mrope_position as u32; 3]);
+            self.write_decode_inputs(token, position)?;
             model_runner::decode_step_with_phases(
                 &self.ctx,
                 &self.model,
@@ -404,7 +491,7 @@ impl LlmTrait for Qwen38 {
                 &mut self.kv_caches,
                 position,
                 self.decode_phases.as_ref().unwrap(),
-            );
+            )?;
         }
         self.ctx.synchronize().map_err(Error::Cuda)?;
         self.position = start + token_ids.len();
@@ -470,12 +557,70 @@ impl LlmTrait for Qwen38 {
 
     fn reset(&mut self) {
         model_runner::reset_state(&self.ctx, &mut self.gdn_states, &mut self.kv_caches);
+        self.scratch.token = self.base_token.clone();
+        self.scratch.positions = self.base_positions.clone();
         self.position = 0;
         self.rope_delta = 0;
     }
 
+    fn token_sequence<'a>(
+        &'a mut self,
+        first: Tensor,
+        sampler: Box<dyn TokenSampler>,
+        _params: &TokenSamplingParams,
+        prompt_end: u32,
+    ) -> Result<Box<dyn TokenSequence + 'a>> {
+        Ok(Box::new(Qwen38Sequence {
+            model: self,
+            sampler,
+            first: Some(first),
+            previous: None,
+            position: prompt_end,
+        }))
+    }
+
     fn vocab_size(&self) -> usize {
         VOCAB
+    }
+}
+
+/// Decode token producer for generation: enqueues each step without the
+/// extra `forward` synchronization and lets the sampler's stream wait order
+/// the step against the device. The sampler returns a host token, so the
+/// previous step has completed by the time the next position's slot is
+/// written.
+struct Qwen38Sequence<'a> {
+    model: &'a mut Qwen38,
+    sampler: Box<dyn TokenSampler>,
+    first: Option<Tensor>,
+    previous: Option<GeneratedToken>,
+    position: u32,
+}
+
+impl TokenSequence for Qwen38Sequence<'_> {
+    fn next(&mut self, _lookahead: bool) -> Result<GeneratedToken> {
+        let logits = if let Some(first) = self.first.take() {
+            first
+        } else {
+            let token = self.previous.unwrap().token_id;
+            self.model
+                .decode_token_unsynced(token, self.position as usize)?;
+            self.position += 1;
+            self.model.logits_view()
+        };
+        let sample = self
+            .sampler
+            .sample(NextTokenLogits::last(&logits, self.model.vocab_size())?)?;
+        let token = GeneratedToken {
+            token_id: sample.token_id,
+            logprob: sample.logprob,
+        };
+        self.previous = Some(token);
+        Ok(token)
+    }
+
+    fn finish(self: Box<Self>, _published: usize) -> Result<()> {
+        self.model.ctx.synchronize().map_err(Error::Cuda)
     }
 }
 
@@ -605,6 +750,38 @@ mod tests {
             replay,
             apxinf_cuda_new::transfers::to_cpu(&fresh)?.to_f32_vec()?
         );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA, real Qwen3.8 checkpoint and board lease"]
+    fn text_prefill_reuses_larger_scratch_and_replays_live_rows() -> Result<()> {
+        let path = std::path::PathBuf::from(std::env::var("APXINF_QWEN38_CHECKPOINT").unwrap());
+        let (weights, _) =
+            apxinf_loader::safetensors::load_native_path(&path).map_err(Error::Other)?;
+        let mut model = Qwen38::new_with_recipe_options(
+            weights,
+            Device::Cuda(0),
+            8192,
+            true,
+            std::env::var("APXINF_QWEN38_TEST_RECIPES").ok(),
+        )?;
+        let mut run = |count, last| -> Result<Vec<f32>> {
+            model.reset();
+            let mut ids = vec![100; count];
+            ids[count - 1] = last;
+            let logits = model.forward(&ids, 0)?;
+            let values = apxinf_cuda_new::transfers::to_cpu(&logits)?.to_f32_vec()?;
+            assert!(values.iter().all(|x| x.is_finite()));
+            Ok(values)
+        };
+        let short = run(64, 101)?;
+        run(384, 101)?;
+        assert!(run(64, 101)? == short);
+        assert!(run(64, 102)? != short);
+        assert!(run(64, 101)? == short);
+        let padded = run(513, 101)?;
+        assert!(run(513, 101)? == padded);
         Ok(())
     }
 

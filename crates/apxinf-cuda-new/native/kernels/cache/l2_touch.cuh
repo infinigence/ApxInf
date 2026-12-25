@@ -32,11 +32,17 @@ constexpr unsigned int kSinkTag = 0x9e3779b9u;
 
 __device__ unsigned int g_prefetch_sink;
 
+template <bool kEvictLast>
 __global__ void l2_prefetch_kernel(Regions regions) {
   const unsigned long long lane =
       static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
   const unsigned long long lanes =
       static_cast<unsigned long long>(gridDim.x) * blockDim.x;
+  unsigned long long evict_last = 0;
+  if constexpr (kEvictLast) {
+    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;"
+                 : "=l"(evict_last));
+  }
   unsigned int fold = 0;
   for (int r = 0; r < regions.count; ++r) {
     const char* base = regions.region[r].ptr;
@@ -49,8 +55,17 @@ __global__ void l2_prefetch_kernel(Regions regions) {
         const unsigned long long sector = s + u * lanes;
         value[u] = 0;
         if (sector < sectors) {
-          value[u] = __ldcg(reinterpret_cast<const unsigned int*>(
-              base + sector * kSectorBytes));
+          const char* p = base + sector * kSectorBytes;
+          if constexpr (kEvictLast) {
+            unsigned int x, y, z, w;
+            asm volatile(
+                "ld.global.cg.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                : "=r"(x), "=r"(y), "=r"(z), "=r"(w)
+                : "l"(p), "l"(evict_last));
+            value[u] = x ^ y ^ z ^ w;
+          } else {
+            value[u] = __ldcg(reinterpret_cast<const unsigned int*>(p));
+          }
         }
       }
 #pragma unroll

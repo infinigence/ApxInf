@@ -1,10 +1,11 @@
-use apxinf_core::{Result, Tensor};
+use apxinf_core::{DType, Result, Tensor};
 
 use super::contracts::{
     normalize, AffineKind, BiasOrder, GateKind, NormNumerics, Operation, Quantization, RawArgs,
     Statistic,
 };
 use super::launch;
+use crate::ffi::abi::{norm as abi, status};
 use crate::CudaContext;
 
 /// Statistic computed by the normalization core.
@@ -795,4 +796,77 @@ pub fn fused_add_channel_l2_norm_silu(
             output_scale: 1.0,
         },
     )
+}
+
+/// Residual add + zero-centered `(1 + weight)` RMSNorm + per-tensor E4M3
+/// quantization in one launch.
+///
+/// `residual` may be `None` (no add); `hidden` may alias `input`.
+/// `normalized` is BF16 and `quantized` is E4M3 against `input_scale`. Matches
+/// the unfused residual add, weight-offset norm, and scalar quantization
+/// kernels bit for bit.
+#[allow(clippy::too_many_arguments)]
+pub fn rms_norm_add_quantize(
+    ctx: &CudaContext,
+    input: &Tensor,
+    residual: Option<&Tensor>,
+    weight: &Tensor,
+    hidden: &Tensor,
+    normalized: Option<&Tensor>,
+    quantized: &Tensor,
+    epsilon: f32,
+    input_scale: f32,
+) -> Result<()> {
+    let dims = input.shape().dims().to_vec();
+    if dims.len() != 2 {
+        return Err(super::contracts::invalid("fused norm expects [rows, cols]"));
+    }
+    let (rows, width) = (dims[0], dims[1]);
+    if rows == 0 || width == 0 {
+        return Err(super::contracts::invalid("fused norm requires nonempty input"));
+    }
+    if !(epsilon > 0.0) || !epsilon.is_finite() || !(input_scale > 0.0) || !input_scale.is_finite()
+    {
+        return Err(super::contracts::invalid(
+            "fused norm requires finite positive epsilon and scale",
+        ));
+    }
+    let input_buffer = super::contracts::tensor_storage(ctx, input, DType::BF16, rows * width)?;
+    let residual_buffer = match residual {
+        Some(tensor) => Some(super::contracts::tensor_storage(ctx, tensor, DType::BF16, rows * width)?),
+        None => None,
+    };
+    let weight_buffer = super::contracts::tensor_storage(ctx, weight, DType::BF16, width)?;
+    let hidden_buffer = super::contracts::tensor_storage(ctx, hidden, DType::BF16, rows * width)?;
+    let normalized_buffer = match normalized {
+        Some(tensor) => Some(super::contracts::tensor_storage(ctx, tensor, DType::BF16, rows * width)?),
+        None => None,
+    };
+    let quantized_buffer = super::contracts::tensor_storage(ctx, quantized, DType::F8E4M3, rows * width)?;
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
+    let residual_ptr = residual_buffer
+        .as_ref()
+        .map_or(std::ptr::null(), |buffer| buffer.ptr());
+    let normalized_ptr = normalized_buffer
+        .as_ref()
+        .map_or(std::ptr::null_mut(), |buffer| buffer.ptr());
+    let launch_status = ctx.stream().with_current_device(|| unsafe {
+        Ok(abi::apxinf_norm_add_rms_norm_plus1_quant_bf16(
+            input_buffer.ptr(),
+            residual_ptr,
+            weight_buffer.ptr(),
+            hidden_buffer.ptr(),
+            normalized_ptr,
+            quantized_buffer.ptr(),
+            rows as i64,
+            width as i64,
+            epsilon,
+            input_scale,
+            ctx.stream().handle(),
+        ))
+    })
+    .map_err(apxinf_core::Error::Cuda)?;
+    status::check(launch_status)
 }

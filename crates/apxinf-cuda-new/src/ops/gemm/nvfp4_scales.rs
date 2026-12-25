@@ -219,6 +219,159 @@ pub(crate) fn nvfp4_quantize_rms_norm(
     }
 }
 
+/// Residual add fused with [`nvfp4_quantize_rms_norm`].
+///
+/// `residual[r,c] += addend[r,c]` in BF16 (`__hadd` rounding, the same as
+/// `add_into`), and the updated row is normalized with `norm_weight` and
+/// quantized to NVFP4 without ever materializing the normalized BF16 tensor.
+/// The row is staged in shared memory between the reduction and quantization
+/// passes, so it is read once from global instead of twice.
+pub(crate) fn nvfp4_quantize_rms_norm_add(
+    ctx: &CudaContext,
+    addend: &Tensor,
+    residual: &Tensor,
+    norm_weight: &Tensor,
+    packed: &Tensor,
+    scales: &Tensor,
+    epsilon: f32,
+    input_scale: f32,
+    block_size: u32,
+    layout: ScaleLayout,
+) -> Result<()> {
+    let dims = addend.shape().dims().to_vec();
+    if dims.len() != 2 {
+        return Err(invalid(
+            "fused residual RMSNorm quantization requires a rank-2 tensor",
+        ));
+    }
+    if residual.shape().dims() != dims.as_slice() {
+        return Err(invalid(
+            "fused residual RMSNorm quantization requires a matching residual shape",
+        ));
+    }
+    let (rows, k) = (dims[0], dims[1]);
+    if block_size == 0 || k % block_size as usize != 0 {
+        return Err(invalid("NVFP4 K must be a multiple of the block size"));
+    }
+    if !(input_scale > 0.0) || !input_scale.is_finite() {
+        return Err(invalid("NVFP4 input_scale must be finite and positive"));
+    }
+    let required = layout.required_bytes(rows, k, block_size)?;
+    let addend_buffer = tensor_storage(ctx, addend, DType::BF16, &dims)?;
+    let residual_buffer = tensor_storage(ctx, residual, DType::BF16, &dims)?;
+    let weight = tensor_storage(ctx, norm_weight, DType::BF16, &[k])?;
+    let destination = tensor_storage(ctx, packed, DType::E2M1Pair, &[rows, k / 2])?;
+    let scale_dims = scales.shape().dims().to_vec();
+    let scale_buffer = tensor_storage(ctx, scales, DType::F8E4M3, &scale_dims)?;
+    if scale_buffer.len() < required {
+        return Err(invalid(format!(
+            "NVFP4 scale destination holds {} bytes, needs {required}",
+            scale_buffer.len()
+        )));
+    }
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
+    unsafe {
+        status::check(abi::apxinf_gemm_nvfp4_quantize_rms_norm_add(
+            addend_buffer.ptr(),
+            residual_buffer.ptr() as *mut std::ffi::c_void,
+            weight.ptr(),
+            destination.ptr(),
+            scale_buffer.ptr(),
+            rows as i64,
+            k as i64,
+            block_size,
+            epsilon,
+            input_scale,
+            layout.flag(),
+            ctx.stream().handle(),
+        ))
+    }
+}
+
+/// Fused NVFP4 gate_up GEMM + SwiGLU + NVFP4 block-scale quantization.
+///
+/// `weight` rows are interleaved per gate/up pair (row 2*p gate, row 2*p+1
+/// up) and `weight_scales` is the matching GemmAtom layout. Writes the packed
+/// `[rows, total_k/2]` E2M1 activation and the GemmAtom-layout block scales at
+/// `block_offset` blocks directly, without a BF16 intermediate.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn nvfp4_fused_swiglu_gemm(
+    ctx: &CudaContext,
+    activation: &Tensor,
+    activation_scales: &Tensor,
+    weight: &Tensor,
+    weight_scales: &Tensor,
+    packed: &Tensor,
+    scales: &Tensor,
+    rows: usize,
+    n: usize,
+    k: usize,
+    total_k: usize,
+    block_offset: usize,
+    alpha: f32,
+    down_input_scale: f32,
+    block_size: u32,
+) -> Result<()> {
+    if block_size != 16
+        || rows % 128 != 0
+        || n % 128 != 0
+        || k % 128 != 0
+        || total_k % 64 != 0
+        || block_offset % 4 != 0
+        || block_offset.checked_add(n / 32).map_or(true, |end| end > total_k / 16)
+    {
+        return Err(invalid("unsupported fused NVFP4 SwiGLU GEMM shape"));
+    }
+    if !(alpha > 0.0) || !alpha.is_finite() || !(down_input_scale > 0.0)
+        || !down_input_scale.is_finite()
+    {
+        return Err(invalid("NVFP4 scales must be finite and positive"));
+    }
+    let source = tensor_storage(ctx, activation, DType::E2M1Pair, &[rows, k / 2])?;
+    let weight_buffer = tensor_storage(ctx, weight, DType::E2M1Pair, &[n, k / 2])?;
+    let destination = tensor_storage(ctx, packed, DType::E2M1Pair, &[rows, total_k / 2])?;
+    let scale_storage = |tensor: &Tensor, rows, cols| {
+        let required = nvfp4_scale_buffer_bytes(rows, cols, block_size)?;
+        if tensor.shape().numel() < required {
+            return Err(invalid(format!("fused SwiGLU needs {required} scale bytes")));
+        }
+        tensor_storage(ctx, tensor, DType::F8E4M3, tensor.shape().dims())
+    };
+    let activation_scale_buffer = scale_storage(activation_scales, rows, k)?;
+    let weight_scale_buffer = scale_storage(weight_scales, n, k)?;
+    let scale_buffer = scale_storage(scales, rows, total_k)?;
+    if (source.ptr() as usize) % 32 != 0
+        || (weight_buffer.ptr() as usize) % 32 != 0
+        || (activation_scale_buffer.ptr() as usize) % 16 != 0
+        || (weight_scale_buffer.ptr() as usize) % 16 != 0
+    {
+        return Err(invalid("unaligned fused SwiGLU operands"));
+    }
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
+    unsafe {
+        status::check(abi::apxinf_gemm_nvfp4_fused_swiglu_gemm(
+            source.ptr(),
+            activation_scale_buffer.ptr(),
+            weight_buffer.ptr(),
+            weight_scale_buffer.ptr(),
+            destination.ptr(),
+            scale_buffer.ptr(),
+            rows as i64,
+            n as i64,
+            k as i64,
+            total_k as i64,
+            block_offset as i64,
+            alpha,
+            down_input_scale,
+            ctx.stream().handle(),
+        ))
+    }
+}
+
 /// SwiGLU fused with NVFP4 quantization.
 ///
 /// `fused` is the `[rows, 2*k]` gate/up projection, gate first. Equivalent to

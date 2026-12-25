@@ -96,3 +96,76 @@ extern "C" apxinf_status_t apxinf_gemm_nvfp4_gemv(
           "NVFP4 GEMV");
   });
 }
+
+extern "C" apxinf_status_t apxinf_gemm_fp8_gemv_residual(
+    const void* weight, const void* activation, void* output,
+    const void* residual, int64_t n, int64_t k, float alpha,
+    apxinf_cuda_stream_t stream) {
+  return abi_boundary([&] {
+    if (weight == nullptr || activation == nullptr || output == nullptr ||
+        residual == nullptr || !extent(n) || !extent(k))
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                    "invalid FP8 GEMV residual arguments");
+    check(apxinf::cuda_new::gemm::fp8_gemv_residual(
+              weight, activation, output, residual, static_cast<int>(n),
+              static_cast<int>(k), alpha, static_cast<cudaStream_t>(stream)),
+          "FP8 GEMV residual");
+  });
+}
+
+extern "C" apxinf_status_t apxinf_gemm_fp8_gemv_multi(
+    const void* const* weights, const void* activation, void* const* outputs,
+    const int64_t* ns, const float* alphas, int64_t segments, int64_t k,
+    apxinf_cuda_stream_t stream) {
+  return abi_boundary([&] {
+    if (weights == nullptr || activation == nullptr || outputs == nullptr ||
+        ns == nullptr || alphas == nullptr || segments <= 0 || segments > 4 ||
+        !extent(k))
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                    "invalid FP8 GEMV multi arguments");
+    int counts[4] = {0, 0, 0, 0};
+    for (int64_t s = 0; s < segments; ++s) {
+      if (weights[s] == nullptr || outputs[s] == nullptr || !extent(ns[s]))
+        throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                      "invalid FP8 GEMV multi segment");
+      counts[s] = static_cast<int>(ns[s]);
+    }
+    check(apxinf::cuda_new::gemm::fp8_gemv_multi(
+              weights, activation, outputs, counts, alphas,
+              static_cast<int>(segments), static_cast<int>(k),
+              static_cast<cudaStream_t>(stream)),
+          "FP8 GEMV multi");
+  });
+}
+
+extern "C" apxinf_status_t apxinf_gemm_nvfp4_unpack_activation(
+    const void* packed, const void* scales, void* act_i8, void* act_scales,
+    int64_t k, apxinf_cuda_stream_t stream) {
+  return abi_boundary([&] {
+    if (packed == nullptr || scales == nullptr || act_i8 == nullptr ||
+        act_scales == nullptr || !extent(k))
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                    "invalid NVFP4 activation unpack arguments");
+    check(apxinf::cuda_new::gemm::nvfp4_unpack_activation(
+              packed, scales, act_i8, act_scales, static_cast<int>(k),
+              static_cast<cudaStream_t>(stream)),
+          "NVFP4 activation unpack");
+  });
+}
+
+extern "C" apxinf_status_t apxinf_gemm_nvfp4_gemv_i8(
+    const void* weight, const void* weight_scales, const void* act_i8,
+    const void* act_scales, void* output, const void* residual, int64_t n,
+    int64_t k, float alpha, apxinf_cuda_stream_t stream) {
+  return abi_boundary([&] {
+    if (weight == nullptr || weight_scales == nullptr || act_i8 == nullptr ||
+        act_scales == nullptr || output == nullptr || !extent(n) || !extent(k))
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                    "invalid NVFP4 INT8-activation GEMV arguments");
+    check(apxinf::cuda_new::gemm::nvfp4_gemv_i8(
+              weight, weight_scales, act_i8, act_scales, output, residual,
+              static_cast<int>(n), static_cast<int>(k), alpha,
+              static_cast<cudaStream_t>(stream)),
+          "NVFP4 INT8-activation GEMV");
+  });
+}

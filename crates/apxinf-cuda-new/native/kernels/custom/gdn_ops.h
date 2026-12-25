@@ -90,6 +90,12 @@ int gdn_decay_and_beta_seq(const void* a, const void* b, const void* a_log,
                            const void* dt_bias, void* decay, void* beta,
                            int tokens, int heads, cudaStream_t stream);
 
+// Sequence-axis decay and beta reading the combined `[tokens, 2*heads]` BF16
+// projection: `a` is the first half of each row, `b` the second.
+int gdn_decay_and_beta_seq_pair(const void* ab, const void* a_log,
+                                const void* dt_bias, void* decay, void* beta,
+                                int tokens, int heads, cudaStream_t stream);
+
 // Sequence-axis gated norm. Tensors are [tokens, heads, head_dim] BF16;
 // `weight` stays [head_dim].
 int gdn_gated_norm_seq_f16(const void* input, const void* gate, const void* weight,
@@ -123,5 +129,18 @@ int gdn_chunk_scan(const void* q, const void* k, const void* v, const void* g,
                    int v_heads, int k_heads, int chunk_size, int k_dim,
                    int num_chunks, int q_row_stride, int k_row_stride,
                    int v_row_stride, cudaStream_t stream);
+
+
+// Fused decode helpers: conv step + L2 norm of q/k heads; recurrent step with
+// decay/beta folded in.
+int gdn_causal_conv_l2norm_step(void* window, const void* input,
+                                const void* weight, void* output, int channels,
+                                int l2_heads, float epsilon,
+                                cudaStream_t stream);
+int gdn_recurrent_decay_step(void* state, const void* q, const void* k,
+                             const void* v, const void* a, const void* b,
+                             const void* a_log, const void* dt_bias,
+                             void* output, int v_heads, int k_heads, int v_dim,
+                             int k_dim, cudaStream_t stream);
 
 }  // namespace apxinf::cuda_new::gdn_ops

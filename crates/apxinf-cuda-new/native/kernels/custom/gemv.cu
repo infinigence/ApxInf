@@ -36,49 +36,89 @@ namespace {
 // converting the current one, so the load latency overlaps the 32 FMAs.
 // The values and their accumulation order are untouched -- only the issue
 // distance moves -- so this stays bit-identical.
+// Decode uses output == residual for the in-place attention/GDN add.
+template <bool kResidual>
 __global__ void fp8_gemv_kernel(const uint4* __restrict__ weight,
                                 const uint4* __restrict__ activation,
-                                __nv_bfloat16* __restrict__ output, int n,
-                                int k_vectors, float alpha) {
+                                __nv_bfloat16* output,
+                                const __nv_bfloat16* residual,
+                                int n, int k_vectors, float alpha) {
+  // Eight warps per block, two output rows per warp: the shared activation is
+  // loaded and converted once for both rows, and the weight stream is marked
+  // evict-first so it does not displace the activation from cache.
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
-  const int row = blockIdx.x * (blockDim.x >> 5) + warp;
-  if (row >= n) return;
+  const int row0 = (blockIdx.x * (blockDim.x >> 5) + warp) * 2;
+  if (row0 >= n) return;
+  const int row1 = row0 + 1;
+  const bool has1 = row1 < n;
 
-  const uint4* weight_row = weight + (long long)row * k_vectors;
-  float sum = 0.0f;
+  const uint4* weight0 = weight + (long long)row0 * k_vectors;
+  const uint4* weight1 = weight + (long long)row1 * k_vectors;
+  float sum0 = 0.0f;
+  float sum1 = 0.0f;
   int index = lane;
-  uint4 w = index < k_vectors ? weight_row[index] : uint4{0, 0, 0, 0};
-  uint4 a = index < k_vectors ? activation[index] : uint4{0, 0, 0, 0};
+  uint4 w0 = index < k_vectors ? __ldcs(weight0 + index) : uint4{0, 0, 0, 0};
+  uint4 w1 = (has1 && index < k_vectors) ? __ldcs(weight1 + index)
+                                         : uint4{0, 0, 0, 0};
   while (index < k_vectors) {
     const int next = index + 32;
-    uint4 w_next{0, 0, 0, 0};
-    uint4 a_next{0, 0, 0, 0};
+    uint4 w0_next{0, 0, 0, 0};
+    uint4 w1_next{0, 0, 0, 0};
     if (next < k_vectors) {
-      w_next = weight_row[next];
-      a_next = activation[next];
+      w0_next = __ldcs(weight0 + next);
+      if (has1) w1_next = __ldcs(weight1 + next);
     }
-    const __nv_fp8x2_storage_t* wp =
-        reinterpret_cast<const __nv_fp8x2_storage_t*>(&w);
+    const uint4 a = activation[index];
+    const __nv_fp8x2_storage_t* wp0 =
+        reinterpret_cast<const __nv_fp8x2_storage_t*>(&w0);
+    const __nv_fp8x2_storage_t* wp1 =
+        reinterpret_cast<const __nv_fp8x2_storage_t*>(&w1);
     const __nv_fp8x2_storage_t* ap =
         reinterpret_cast<const __nv_fp8x2_storage_t*>(&a);
 #pragma unroll
     for (int pair = 0; pair < 8; ++pair) {
-      const __half2 wh =
-          __half2(__nv_cvt_fp8x2_to_halfraw2(wp[pair], __NV_E4M3));
       const __half2 ah =
           __half2(__nv_cvt_fp8x2_to_halfraw2(ap[pair], __NV_E4M3));
-      sum += __low2float(wh) * __low2float(ah);
-      sum += __high2float(wh) * __high2float(ah);
+      const float a_low = __low2float(ah);
+      const float a_high = __high2float(ah);
+      const __half2 wh0 =
+          __half2(__nv_cvt_fp8x2_to_halfraw2(wp0[pair], __NV_E4M3));
+      sum0 += __low2float(wh0) * a_low;
+      sum0 += __high2float(wh0) * a_high;
+      if (has1) {
+        const __half2 wh1 =
+            __half2(__nv_cvt_fp8x2_to_halfraw2(wp1[pair], __NV_E4M3));
+        sum1 += __low2float(wh1) * a_low;
+        sum1 += __high2float(wh1) * a_high;
+      }
     }
-    w = w_next;
-    a = a_next;
+    w0 = w0_next;
+    w1 = w1_next;
     index = next;
   }
   for (int offset = 16; offset > 0; offset >>= 1) {
-    sum += __shfl_down_sync(0xFFFFFFFFu, sum, offset);
+    sum0 += __shfl_down_sync(0xFFFFFFFFu, sum0, offset);
+    if (has1) sum1 += __shfl_down_sync(0xFFFFFFFFu, sum1, offset);
   }
-  if (lane == 0) output[row] = __float2bfloat16(alpha * sum);
+  if (lane == 0) {
+    const __nv_bfloat16 p0 = __float2bfloat16(alpha * sum0);
+    if (kResidual) {
+      output[row0] = __float2bfloat16(__bfloat162float(p0) +
+                                      __bfloat162float(residual[row0]));
+    } else {
+      output[row0] = p0;
+    }
+    if (has1) {
+      const __nv_bfloat16 p1 = __float2bfloat16(alpha * sum1);
+      if (kResidual) {
+        output[row1] = __float2bfloat16(__bfloat162float(p1) +
+                                        __bfloat162float(residual[row1]));
+      } else {
+        output[row1] = p1;
+      }
+    }
+  }
 }
 
 __global__ void fp8_gemv_shared_kernel(const uint4* __restrict__ weight,
@@ -239,6 +279,186 @@ __global__ void nvfp4_dp4a_gemv_kernel(
   if (lane == 0) output[row] = __float2bfloat16(alpha * sum);
 }
 
+// Up to four FP8 projections sharing one activation in a single launch. Each
+// segment's row arithmetic is identical to fp8_gemv_kernel<false>; blocks are
+// partitioned across segments so every output row keeps its own warp.
+__global__ void fp8_gemv_multi_kernel(
+    const uint4* __restrict__ w0, const uint4* __restrict__ w1,
+    const uint4* __restrict__ w2, const uint4* __restrict__ w3,
+    const uint4* __restrict__ activation, __nv_bfloat16* __restrict__ o0,
+    __nv_bfloat16* __restrict__ o1, __nv_bfloat16* __restrict__ o2,
+    __nv_bfloat16* __restrict__ o3, int n0, int n1, int n2, int n3, float a0,
+    float a1, float a2, float a3, int k_vectors) {
+  constexpr int kRowsPerBlock = 16;
+  const int blocks0 = (n0 + kRowsPerBlock - 1) / kRowsPerBlock;
+  const int blocks1 = (n1 + kRowsPerBlock - 1) / kRowsPerBlock;
+  const int blocks2 = (n2 + kRowsPerBlock - 1) / kRowsPerBlock;
+  int b = blockIdx.x;
+  const uint4* weight = nullptr;
+  __nv_bfloat16* output = nullptr;
+  int n = 0;
+  float alpha = 0.0f;
+  if (b < blocks0) {
+    weight = w0; output = o0; n = n0; alpha = a0;
+  } else if ((b -= blocks0) < blocks1) {
+    weight = w1; output = o1; n = n1; alpha = a1;
+  } else if ((b -= blocks1) < blocks2) {
+    weight = w2; output = o2; n = n2; alpha = a2;
+  } else {
+    b -= blocks2;
+    weight = w3; output = o3; n = n3; alpha = a3;
+  }
+  if (weight == nullptr) return;
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int row0 = (b * (blockDim.x >> 5) + warp) * 2;
+  if (row0 >= n) return;
+  const int row1 = row0 + 1;
+  const bool has1 = row1 < n;
+
+  const uint4* weight0 = weight + (long long)row0 * k_vectors;
+  const uint4* weight1 = weight + (long long)row1 * k_vectors;
+  float sum0 = 0.0f;
+  float sum1 = 0.0f;
+  int index = lane;
+  uint4 w0v = index < k_vectors ? __ldcs(weight0 + index) : uint4{0, 0, 0, 0};
+  uint4 w1v = (has1 && index < k_vectors) ? __ldcs(weight1 + index)
+                                          : uint4{0, 0, 0, 0};
+  while (index < k_vectors) {
+    const int next = index + 32;
+    uint4 w0_next{0, 0, 0, 0};
+    uint4 w1_next{0, 0, 0, 0};
+    if (next < k_vectors) {
+      w0_next = __ldcs(weight0 + next);
+      if (has1) w1_next = __ldcs(weight1 + next);
+    }
+    const uint4 a = activation[index];
+    const __nv_fp8x2_storage_t* wp0 =
+        reinterpret_cast<const __nv_fp8x2_storage_t*>(&w0v);
+    const __nv_fp8x2_storage_t* wp1 =
+        reinterpret_cast<const __nv_fp8x2_storage_t*>(&w1v);
+    const __nv_fp8x2_storage_t* ap =
+        reinterpret_cast<const __nv_fp8x2_storage_t*>(&a);
+#pragma unroll
+    for (int pair = 0; pair < 8; ++pair) {
+      const __half2 ah =
+          __half2(__nv_cvt_fp8x2_to_halfraw2(ap[pair], __NV_E4M3));
+      const float a_low = __low2float(ah);
+      const float a_high = __high2float(ah);
+      const __half2 wh0 =
+          __half2(__nv_cvt_fp8x2_to_halfraw2(wp0[pair], __NV_E4M3));
+      sum0 += __low2float(wh0) * a_low;
+      sum0 += __high2float(wh0) * a_high;
+      if (has1) {
+        const __half2 wh1 =
+            __half2(__nv_cvt_fp8x2_to_halfraw2(wp1[pair], __NV_E4M3));
+        sum1 += __low2float(wh1) * a_low;
+        sum1 += __high2float(wh1) * a_high;
+      }
+    }
+    w0v = w0_next;
+    w1v = w1_next;
+    index = next;
+  }
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    sum0 += __shfl_down_sync(0xFFFFFFFFu, sum0, offset);
+    if (has1) sum1 += __shfl_down_sync(0xFFFFFFFFu, sum1, offset);
+  }
+  if (lane == 0) {
+    output[row0] = __float2bfloat16(alpha * sum0);
+    if (has1) output[row1] = __float2bfloat16(alpha * sum1);
+  }
+}
+
+// ---- Decode-optimized NVFP4 GEMV over a pre-unpacked int8 activation ----
+//
+// The activation vector is tiny (K bytes) and shared by every output row, so
+// it is unpacked once per projection into int8 values (2 * E2M1 value, exact)
+// plus f32 block scales. The row loop then only unpacks weight nibbles and
+// issues four-wide __dp4a against those int8 activations.
+__global__ void nvfp4_unpack_activation_kernel(const uint16_t* __restrict__ packed,
+                                               const uint8_t* __restrict__ scales,
+                                               int32_t* __restrict__ act_i8,
+                                               float* __restrict__ act_scales,
+                                               int words, int blocks) {
+  const int index = blockIdx.x * blockDim.x + threadIdx.x;
+  if (index >= words) return;
+  act_i8[index] = unpack_e2m1_int8(packed[index]);
+  if (index < blocks)
+    act_scales[index] = from_e4m3(scales[index]);
+}
+
+template <bool kResidual>
+__global__ void nvfp4_gemv_i8_kernel(const uint4* __restrict__ weight,
+                                     const uint8_t* __restrict__ weight_scales,
+                                     const int32_t* __restrict__ act_i8,
+                                     const float* __restrict__ act_scales,
+                                     __nv_bfloat16* output,
+                                     const __nv_bfloat16* residual,
+                                     int n, int k_vectors, float alpha) {
+  // Eight warps per block, each warp streams four output rows so the shared
+  // activation reads are amortized four ways. __ldcs marks the weight stream
+  // evict-first so it does not push the activation out of cache.
+  constexpr int kRowsPerWarp = 4;
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int base_row = (blockIdx.x * (blockDim.x >> 5) + warp) * kRowsPerWarp;
+
+  float total[kRowsPerWarp];
+#pragma unroll
+  for (int r = 0; r < kRowsPerWarp; ++r) total[r] = 0.0f;
+
+  for (int index = lane; index < k_vectors; index += 32) {
+    const float2 act_scale = *reinterpret_cast<const float2*>(act_scales + 2 * index);
+    const int32_t* act = act_i8 + (long long)index * 8;
+    uint4 w[kRowsPerWarp];
+    uint16_t sc[kRowsPerWarp];
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) {
+      const int row = base_row + r;
+      if (row < n) {
+        w[r] = __ldcs(weight + (long long)row * k_vectors + index);
+        sc[r] = *reinterpret_cast<const uint16_t*>(
+            weight_scales + (long long)row * (k_vectors * 2) + 2 * index);
+      } else {
+        w[r] = uint4{0, 0, 0, 0};
+        sc[r] = 0;
+      }
+    }
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) {
+      const uint16_t words[8] = {
+          (uint16_t)(w[r].x & 0xffff), (uint16_t)(w[r].x >> 16),
+          (uint16_t)(w[r].y & 0xffff), (uint16_t)(w[r].y >> 16),
+          (uint16_t)(w[r].z & 0xffff), (uint16_t)(w[r].z >> 16),
+          (uint16_t)(w[r].w & 0xffff), (uint16_t)(w[r].w >> 16)};
+      int acc0 = 0;
+      int acc1 = 0;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        acc0 = __dp4a(unpack_e2m1_int8(words[j]), act[j], acc0);
+        acc1 = __dp4a(unpack_e2m1_int8(words[4 + j]), act[4 + j], acc1);
+      }
+      total[r] += static_cast<float>(acc0) * 0.25f * from_e4m3(sc[r] & 0xff) * act_scale.x;
+      total[r] += static_cast<float>(acc1) * 0.25f * from_e4m3(sc[r] >> 8) * act_scale.y;
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < kRowsPerWarp; ++r) {
+    float value = total[r];
+    for (int offset = 16; offset > 0; offset >>= 1)
+      value += __shfl_down_sync(0xFFFFFFFFu, value, offset);
+    if (lane == 0 && base_row + r < n) {
+      __nv_bfloat16 out = __float2bfloat16(alpha * value);
+      if constexpr (kResidual) {
+        out = __float2bfloat16(__bfloat162float(out) +
+                               __bfloat162float(residual[base_row + r]));
+      }
+      output[base_row + r] = out;
+    }
+  }
+}
+
 }  // namespace
 
 int nvfp4_gemv(const void* weight, const void* weight_scales,
@@ -371,8 +591,8 @@ int fp8_gemv(const void* weight, const void* activation, void* output, int n,
   // FP8 decode projections are memory-bound and launch thousands of small
   // output-row blocks. Eight independent warps per block cuts the grid in
   // half while preserving the one-warp-per-row reduction.
-  constexpr int kRowsPerBlock = 8;
-  const int threads = kRowsPerBlock * 32;
+  constexpr int kRowsPerBlock = 16;  // 8 warps x 2 rows
+  const int threads = 256;
   const int blocks = (n + kRowsPerBlock - 1) / kRowsPerBlock;
   const char* shared = std::getenv("APXINF_FP8_GEMV_SHARED");
   if (shared != nullptr && std::strcmp(shared, "1") == 0 &&
@@ -382,9 +602,94 @@ int fp8_gemv(const void* weight, const void* activation, void* output, int n,
         static_cast<__nv_bfloat16*>(output), n, k / 16, alpha);
     return cudaGetLastError() == cudaSuccess ? 0 : -3;
   }
-  fp8_gemv_kernel<<<blocks, threads, 0, stream>>>(
+  fp8_gemv_kernel<false><<<blocks, threads, 0, stream>>>(
       static_cast<const uint4*>(weight), static_cast<const uint4*>(activation),
-      static_cast<__nv_bfloat16*>(output), n, k / 16, alpha);
+      static_cast<__nv_bfloat16*>(output), nullptr, n, k / 16, alpha);
+  return cudaGetLastError() == cudaSuccess ? 0 : -3;
+}
+
+int fp8_gemv_residual(const void* weight, const void* activation, void* output,
+                      const void* residual, int n, int k, float alpha,
+                      cudaStream_t stream) {
+  if (n <= 0 || k <= 0) return -1;
+  if (k % 16 != 0) return -2;
+  if (residual == nullptr) return -4;
+  constexpr int kRowsPerBlock = 16;
+  const int threads = 256;
+  const int blocks = (n + kRowsPerBlock - 1) / kRowsPerBlock;
+  fp8_gemv_kernel<true><<<blocks, threads, 0, stream>>>(
+      static_cast<const uint4*>(weight), static_cast<const uint4*>(activation),
+      static_cast<__nv_bfloat16*>(output),
+      static_cast<const __nv_bfloat16*>(residual), n, k / 16, alpha);
+  return cudaGetLastError() == cudaSuccess ? 0 : -3;
+}
+
+int fp8_gemv_multi(const void* const* weights, const void* activation,
+                   void* const* outputs, const int* ns, const float* alphas,
+                   int segments, int k, cudaStream_t stream) {
+  if (segments <= 0 || segments > 4 || k <= 0 || k % 16 != 0) return -1;
+  constexpr int kRowsPerBlock = 16;
+  int blocks = 0;
+  for (int s = 0; s < segments; ++s) {
+    if (weights[s] == nullptr || outputs[s] == nullptr || ns[s] <= 0) return -1;
+    blocks += (ns[s] + kRowsPerBlock - 1) / kRowsPerBlock;
+  }
+  const void* w[4] = {nullptr, nullptr, nullptr, nullptr};
+  void* o[4] = {nullptr, nullptr, nullptr, nullptr};
+  int n[4] = {0, 0, 0, 0};
+  float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  for (int s = 0; s < segments; ++s) {
+    w[s] = weights[s];
+    o[s] = outputs[s];
+    n[s] = ns[s];
+    a[s] = alphas[s];
+  }
+  fp8_gemv_multi_kernel<<<blocks, 256, 0, stream>>>(
+      static_cast<const uint4*>(w[0]), static_cast<const uint4*>(w[1]),
+      static_cast<const uint4*>(w[2]), static_cast<const uint4*>(w[3]),
+      static_cast<const uint4*>(activation),
+      static_cast<__nv_bfloat16*>(o[0]), static_cast<__nv_bfloat16*>(o[1]),
+      static_cast<__nv_bfloat16*>(o[2]), static_cast<__nv_bfloat16*>(o[3]),
+      n[0], n[1], n[2], n[3], a[0], a[1], a[2], a[3], k / 16);
+  return cudaGetLastError() == cudaSuccess ? 0 : -3;
+}
+
+int nvfp4_unpack_activation(const void* packed, const void* scales,
+                           void* act_i8, void* act_scales, int k,
+                           cudaStream_t stream) {
+  if (k <= 0 || k % 32 != 0) return -1;
+  const int words = k / 4;
+  const int blocks = k / 16;
+  const int threads = 256;
+  const int grid = (words + threads - 1) / threads;
+  nvfp4_unpack_activation_kernel<<<grid, threads, 0, stream>>>(
+      static_cast<const uint16_t*>(packed), static_cast<const uint8_t*>(scales),
+      static_cast<int32_t*>(act_i8), static_cast<float*>(act_scales),
+      words, blocks);
+  return cudaGetLastError() == cudaSuccess ? 0 : -3;
+}
+
+int nvfp4_gemv_i8(const void* weight, const void* weight_scales,
+                  const void* act_i8, const void* act_scales, void* output,
+                  const void* residual, int n, int k, float alpha,
+                  cudaStream_t stream) {
+  if (n <= 0 || k <= 0 || k % 32 != 0) return -1;
+  constexpr int kRowsPerBlock = 32;  // 8 warps x 4 rows
+  const int threads = 256;
+  const int grid = (n + kRowsPerBlock - 1) / kRowsPerBlock;
+  const int k_vectors = k / 32;
+  if (residual != nullptr) {
+    nvfp4_gemv_i8_kernel<true><<<grid, threads, 0, stream>>>(
+        static_cast<const uint4*>(weight), static_cast<const uint8_t*>(weight_scales),
+        static_cast<const int32_t*>(act_i8), static_cast<const float*>(act_scales),
+        static_cast<__nv_bfloat16*>(output),
+        static_cast<const __nv_bfloat16*>(residual), n, k_vectors, alpha);
+  } else {
+    nvfp4_gemv_i8_kernel<false><<<grid, threads, 0, stream>>>(
+        static_cast<const uint4*>(weight), static_cast<const uint8_t*>(weight_scales),
+        static_cast<const int32_t*>(act_i8), static_cast<const float*>(act_scales),
+        static_cast<__nv_bfloat16*>(output), nullptr, n, k_vectors, alpha);
+  }
   return cudaGetLastError() == cudaSuccess ? 0 : -3;
 }
 

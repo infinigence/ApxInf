@@ -5,11 +5,14 @@
 #include "../../kernels/cutlass/ops/gemm/gemm_nvfp4_sm100.h"
 #endif
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <limits>
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -483,16 +486,15 @@ extern "C" apxinf_status_t apxinf_gemm_prepare(
       recipe_found = true;
       source = "memory-recipe";
     } else {
-      const std::string serialized = apxinf::gemm::read_recipe(
-          cache_dir, key);
+      const std::string serialized = apxinf::gemm::read_recipe(cache_dir, key);
       std::istringstream input(serialized);
-    recipe_found = static_cast<bool>(
-        input >> recipe.provider_id >> recipe.implementation_id >>
-        recipe.implementation_version >> recipe.configuration);
-    if (recipe_found) {
-      input >> std::ws;
-      recipe_found = input.eof();
-    }
+      recipe_found = static_cast<bool>(
+          input >> recipe.provider_id >> recipe.implementation_id >>
+          recipe.implementation_version >> recipe.configuration);
+      if (recipe_found) {
+        input >> std::ws;
+        recipe_found = input.eof();
+      }
     }
 
     // Bind the selected layout, but do not modify model bytes until selection
@@ -843,6 +845,40 @@ extern "C" apxinf_status_t apxinf_gemm_nvfp4_quantize_rms_norm(
 #endif
 }
 
+extern "C" apxinf_status_t apxinf_gemm_nvfp4_quantize_rms_norm_add(
+    const void* addend_bf16, void* residual_bf16, const void* norm_weight,
+    void* destination_packed, void* destination_scales, int64_t rows,
+    int64_t k, uint32_t sf_vec_size, float epsilon, float input_scale,
+    int32_t row_major_scales, apxinf_cuda_stream_t stream) {
+#ifdef APXINF_GEMM_CUTLASS
+  return apxinf::framework::abi_boundary([&] {
+    if (addend_bf16 == nullptr || residual_bf16 == nullptr ||
+        norm_weight == nullptr || destination_packed == nullptr ||
+        destination_scales == nullptr || rows <= 0 || k <= 0 ||
+        rows > INT32_MAX || k > INT32_MAX) {
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                    "invalid fused residual+RMSNorm quantization arguments");
+    }
+    const int status = apxinf::cuda_new::cutlass_ops::nvfp4_quantize_rms_norm_add(
+        addend_bf16, residual_bf16, norm_weight, destination_packed,
+        destination_scales, static_cast<int>(rows), static_cast<int>(k),
+        static_cast<int>(sf_vec_size), epsilon, input_scale, row_major_scales,
+        static_cast<cudaStream_t>(stream));
+    if (status != 0) {
+      throw Failure(APXINF_STATUS_PROVIDER_ERROR,
+                    "fused residual+RMSNorm quantization failed with status " +
+                        std::to_string(status));
+    }
+  });
+#else
+  (void)addend_bf16; (void)residual_bf16; (void)norm_weight;
+  (void)destination_packed; (void)destination_scales; (void)rows; (void)k;
+  (void)sf_vec_size; (void)epsilon; (void)input_scale;
+  (void)row_major_scales; (void)stream;
+  return APXINF_STATUS_UNSUPPORTED;
+#endif
+}
+
 extern "C" apxinf_status_t apxinf_gemm_nvfp4_quantize_swiglu(
     const void* source_bf16, void* destination_packed,
     void* destination_scales, int64_t rows, int64_t k, uint32_t sf_vec_size,
@@ -909,6 +945,45 @@ extern "C" apxinf_status_t apxinf_gemm_nvfp4_swiglu(
   (void)weight_scales; (void)output; (void)output_scales; (void)alpha;
   (void)input_global_scale; (void)down_inverse_global_scale;
   (void)rows; (void)n; (void)k; (void)stream;
+  return APXINF_STATUS_UNSUPPORTED;
+#endif
+}
+
+extern "C" apxinf_status_t apxinf_gemm_nvfp4_fused_swiglu_gemm(
+    const void* activation, const void* activation_scales, const void* weight,
+    const void* weight_scales, void* destination_packed,
+    void* destination_scales, int64_t rows, int64_t n, int64_t k,
+    int64_t total_k, int64_t block_offset, float alpha,
+    float down_input_scale, apxinf_cuda_stream_t stream) {
+#ifdef APXINF_GEMM_CUTLASS
+  return apxinf::framework::abi_boundary([&] {
+    if (activation == nullptr || activation_scales == nullptr ||
+        weight == nullptr || weight_scales == nullptr ||
+        destination_packed == nullptr || destination_scales == nullptr ||
+        rows <= 0 || n <= 0 || k <= 0 || total_k <= 0 || block_offset < 0 ||
+        rows > INT32_MAX || n > INT32_MAX || k > INT32_MAX ||
+        total_k > INT32_MAX || block_offset > INT32_MAX) {
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                    "invalid fused NVFP4 SwiGLU GEMM arguments");
+    }
+    const int status =
+        apxinf::cuda_new::cutlass_ops::nvfp4_fused_swiglu_gemm(
+            activation, activation_scales, weight, weight_scales,
+            destination_packed, destination_scales, static_cast<int>(rows),
+            static_cast<int>(n), static_cast<int>(k),
+            static_cast<int>(total_k), static_cast<int>(block_offset), alpha,
+            down_input_scale, static_cast<cudaStream_t>(stream));
+    if (status != 0) {
+      throw Failure(APXINF_STATUS_PROVIDER_ERROR,
+                    "fused NVFP4 SwiGLU GEMM failed with status " +
+                        std::to_string(status));
+    }
+  });
+#else
+  (void)activation; (void)activation_scales; (void)weight;
+  (void)weight_scales; (void)destination_packed; (void)destination_scales;
+  (void)rows; (void)n; (void)k; (void)total_k; (void)block_offset;
+  (void)alpha; (void)down_input_scale; (void)stream;
   return APXINF_STATUS_UNSUPPORTED;
 #endif
 }
