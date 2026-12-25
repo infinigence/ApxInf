@@ -22,6 +22,11 @@ const MAX_RANGES: usize = 8;
 /// created outside CUDA graph capture: inside capture reuse an already
 /// initialized stream, and skip the hint when it is absent.
 fn warm_stream_for_hint(ctx: &CudaContext) -> Result<Option<&WarmStream>> {
+    // Activation measurement traverses a synthetic arena: it must not create
+    // a warm stream or submit any device work, initialized or not.
+    if crate::workspace::is_measurement() {
+        return Ok(None);
+    }
     if let Some(warm) = ctx.warm_stream_ready() {
         return Ok(Some(warm));
     }
@@ -76,6 +81,10 @@ pub fn l2_warm(ctx: &CudaContext, tensors: &[&Tensor], blocks: usize) -> Result<
 /// Make the context stream wait for every warm forked so far. A no-op when
 /// nothing is pending.
 pub fn l2_warm_join(ctx: &CudaContext) -> Result<()> {
+    // Measurement must not record or wait on events or touch streams.
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
     let Some(warm) = ctx.warm_stream_ready() else {
         return Ok(());
     };
