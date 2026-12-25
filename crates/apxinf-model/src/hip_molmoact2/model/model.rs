@@ -32,6 +32,8 @@
 //! * the action expert's norms carry no affine weights in the checkpoint, so
 //!   they run with an all-ones scale that the model holds as a constant.
 
+#![allow(unsafe_code)]
+
 use std::sync::Arc;
 
 use apxinf_core::{DType, Error, Result, Tensor};

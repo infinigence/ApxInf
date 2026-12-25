@@ -18,6 +18,8 @@
 //! from the prompt, and the noise — is uploaded **outside** the graph: a
 //! captured copy would replay the pointer of a buffer the caller rebuilds.
 
+#![allow(unsafe_code)]
+
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
