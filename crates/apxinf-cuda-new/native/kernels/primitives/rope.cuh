@@ -44,9 +44,9 @@ __global__ void rope_batched_f32_kernel(
     uint32_t head_dim, uint32_t n_heads, uint32_t seq_len,
     float rope_theta, uint32_t pos_offset)
 {
-    uint32_t pair_idx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t seq_idx  = blockIdx.x;
     uint32_t head_idx = blockIdx.y;
-    uint32_t seq_idx  = blockIdx.z;
+    uint32_t pair_idx = blockIdx.z * blockDim.x + threadIdx.x;
     if (pair_idx >= head_dim / 2) return;
 
     uint32_t pos = seq_idx + pos_offset;
@@ -55,10 +55,10 @@ __global__ void rope_batched_f32_kernel(
     float cos_val = cosf(angle);
     float sin_val = sinf(angle);
 
-    uint32_t base = seq_idx * n_heads * head_dim + head_idx * head_dim;
-    uint32_t half = head_dim / 2;
-    uint32_t idx0 = base + pair_idx;
-    uint32_t idx1 = base + half + pair_idx;
+    size_t base = ((size_t)seq_idx * n_heads + head_idx) * head_dim;
+    size_t half = head_dim / 2;
+    size_t idx0 = base + pair_idx;
+    size_t idx1 = base + half + pair_idx;
 
     float x0 = input[idx0];
     float x1 = input[idx1];
@@ -133,9 +133,9 @@ __global__ void rope_batched_bf16_kernel(
     uint32_t head_dim, uint32_t n_heads, uint32_t seq_len,
     float rope_theta, uint32_t pos_offset)
 {
-    uint32_t pair_idx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t seq_idx  = blockIdx.x;
     uint32_t head_idx = blockIdx.y;
-    uint32_t seq_idx  = blockIdx.z;
+    uint32_t pair_idx = blockIdx.z * blockDim.x + threadIdx.x;
     if (pair_idx >= head_dim / 2) return;
 
     uint32_t pos = seq_idx + pos_offset;
@@ -144,10 +144,10 @@ __global__ void rope_batched_bf16_kernel(
     float cos_val = cosf(angle);
     float sin_val = sinf(angle);
 
-    uint32_t base = seq_idx * n_heads * head_dim + head_idx * head_dim;
-    uint32_t half = head_dim / 2;
-    uint32_t idx0 = base + pair_idx;
-    uint32_t idx1 = base + half + pair_idx;
+    size_t base = ((size_t)seq_idx * n_heads + head_idx) * head_dim;
+    size_t half = head_dim / 2;
+    size_t idx0 = base + pair_idx;
+    size_t idx1 = base + half + pair_idx;
 
     float x0 = __bfloat162float(input[idx0]);
     float x1 = __bfloat162float(input[idx1]);
@@ -516,23 +516,23 @@ __global__ void rope_mrope_bf16_kernel(
     float theta, const uint32_t* pos_ids,
     uint32_t sec_h, uint32_t sec_w)
 {
-    uint32_t pair_idx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t seq_idx  = blockIdx.x;
     uint32_t head_idx = blockIdx.y;
-    uint32_t seq_idx  = blockIdx.z;
+    uint32_t pair_idx = blockIdx.z * blockDim.x + threadIdx.x;
     if (pair_idx >= head_dim / 2) return;
 
     uint32_t axis = mrope_axis_for_pair(pair_idx, sec_h, sec_w);
-    uint32_t pos  = pos_ids[seq_idx * 3 + axis];
+    uint32_t pos  = pos_ids[(size_t)seq_idx * 3 + axis];
 
     float freq    = 1.0f / powf(theta, 2.0f * (float)pair_idx / (float)head_dim);
     float angle   = (float)pos * freq;
     float cos_val = cosf(angle);
     float sin_val = sinf(angle);
 
-    uint32_t base = seq_idx * n_heads * head_dim + head_idx * head_dim;
-    uint32_t half = head_dim / 2;
-    uint32_t idx0 = base + pair_idx;
-    uint32_t idx1 = base + half + pair_idx;
+    size_t base = ((size_t)seq_idx * n_heads + head_idx) * head_dim;
+    size_t half = head_dim / 2;
+    size_t idx0 = base + pair_idx;
+    size_t idx1 = base + half + pair_idx;
     float x0 = __bfloat162float(input[idx0]);
     float x1 = __bfloat162float(input[idx1]);
     output[idx0] = __float2bfloat16(x0 * cos_val - x1 * sin_val);
@@ -547,23 +547,23 @@ __global__ void rope_mrope_f32_bf16_kernel(
     float theta, const float* pos_ids,
     uint32_t sec_h, uint32_t sec_w)
 {
-    uint32_t pair_idx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t seq_idx  = blockIdx.x;
     uint32_t head_idx = blockIdx.y;
-    uint32_t seq_idx  = blockIdx.z;
+    uint32_t pair_idx = blockIdx.z * blockDim.x + threadIdx.x;
     if (pair_idx >= head_dim / 2) return;
 
     uint32_t axis = mrope_axis_for_pair(pair_idx, sec_h, sec_w);
-    float pos  = pos_ids[seq_idx * 3 + axis];
+    float pos  = pos_ids[(size_t)seq_idx * 3 + axis];
 
     float freq    = 1.0f / powf(theta, 2.0f * (float)pair_idx / (float)head_dim);
     float angle   = pos * freq;
     float cos_val = cosf(angle);
     float sin_val = sinf(angle);
 
-    uint32_t base = seq_idx * n_heads * head_dim + head_idx * head_dim;
-    uint32_t half = head_dim / 2;
-    uint32_t idx0 = base + pair_idx;
-    uint32_t idx1 = base + half + pair_idx;
+    size_t base = ((size_t)seq_idx * n_heads + head_idx) * head_dim;
+    size_t half = head_dim / 2;
+    size_t idx0 = base + pair_idx;
+    size_t idx1 = base + half + pair_idx;
     float x0 = __bfloat162float(input[idx0]);
     float x1 = __bfloat162float(input[idx1]);
     output[idx0] = __float2bfloat16(x0 * cos_val - x1 * sin_val);
@@ -619,25 +619,25 @@ __global__ void rope_vision_2d_bf16_kernel(
     uint32_t head_dim, uint32_t n_heads, uint32_t seq_len,
     float theta, const uint32_t* pos_ids)
 {
-    uint32_t pair_idx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t seq_idx  = blockIdx.x;
     uint32_t head_idx = blockIdx.y;
-    uint32_t seq_idx  = blockIdx.z;
+    uint32_t pair_idx = blockIdx.z * blockDim.x + threadIdx.x;
     uint32_t half = head_dim / 2;
     if (pair_idx >= half) return;
 
     // First half of pairs → h axis (pos_ids[seq, 0]); second half → w.
     uint32_t axis = (pair_idx < half / 2) ? 0u : 1u;
     uint32_t pair_in_axis = pair_idx < half / 2 ? pair_idx : pair_idx - (half / 2);
-    uint32_t pos = pos_ids[seq_idx * 2 + axis];
+    uint32_t pos = pos_ids[(size_t)seq_idx * 2 + axis];
 
     float freq  = 1.0f / powf(theta, 2.0f * (float)pair_in_axis / (float)half);
     float angle = (float)pos * freq;
     float cos_val = cosf(angle);
     float sin_val = sinf(angle);
 
-    uint32_t base = seq_idx * n_heads * head_dim + head_idx * head_dim;
-    uint32_t idx0 = base + pair_idx;
-    uint32_t idx1 = base + half + pair_idx;
+    size_t base = ((size_t)seq_idx * n_heads + head_idx) * head_dim;
+    size_t idx0 = base + pair_idx;
+    size_t idx1 = base + half + pair_idx;
     float x0 = __bfloat162float(input[idx0]);
     float x1 = __bfloat162float(input[idx1]);
     output[idx0] = __float2bfloat16(x0 * cos_val - x1 * sin_val);
