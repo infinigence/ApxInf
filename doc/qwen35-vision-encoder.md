@@ -14,6 +14,13 @@ per-image non-causal attention, FP16 merger output, feature cache and embedding
 injection. Different images never attend to each other. Floating-point
 rounding can change greedy output relative to BF16.
 
+FP16 blocks round each projection before adding its bias. QKV splitting,
+GELU and residual staging consume the bias directly. On SM110 the FP16
+FA2 path for 16 heads of width 72 uses an 80-column internal tile for
+1024–2500 patches per image. The physical stride remains 72 and the
+reduction still uses 64 keys per step. Regenerate tuning recipes after
+updating, since these blocks now request plain GEMMs.
+
 Scalar generation disables image feature reuse by default. Set
 `LoadOptions::encoder_cache_budget_bytes` to a positive budget to enable reuse
 on the loaded model. Standalone callers supply their own cache limits.

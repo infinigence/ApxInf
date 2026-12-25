@@ -341,6 +341,25 @@ impl VisionScratch {
     }
 }
 
+// In FP16 the projection is rounded before bias addition. Let the next
+// operation add the bias so both rounding boundaries survive fusion.
+fn project_into(
+    ctx: &CudaContext,
+    input: &Tensor,
+    weight: &Tensor,
+    bias: &Tensor,
+    out: &mut Tensor,
+    numerics: ops::GemmNumerics,
+) -> Result<()> {
+    if input.dtype() == DType::F16 {
+        return ops::gemm(
+            ctx,
+            ops::GemmArgs::new(input, weight, out).with_output_major_weight(),
+        );
+    }
+    gemm_bias_into(ctx, input, weight, bias, out, numerics)
+}
+
 fn gemm_bias_into(
     ctx: &CudaContext,
     input: &Tensor,
@@ -378,6 +397,7 @@ fn layer_norm_into(
 #[allow(clippy::too_many_arguments)]
 fn bias_residual_layer_norm_into(
     ctx: &CudaContext,
+    bias: Option<&Tensor>,
     input: &Tensor,
     residual: &Tensor,
     weight: &Tensor,
@@ -387,7 +407,14 @@ fn bias_residual_layer_norm_into(
     eps: f32,
     numerics: ops::NormNumerics,
 ) -> Result<()> {
-    ops::copy_tensor(ctx, input, hidden)?;
+    if let Some(bias) = bias {
+        let mut add =
+            ops::PointwiseArgs::new(ops::PointwiseSemantic::BiasActivation, input, hidden);
+        add.bias = Some(bias);
+        ops::pointwise(ctx, add)?;
+    } else {
+        ops::copy_tensor(ctx, input, hidden)?;
+    }
     ops::add_into(ctx, residual, hidden)?;
     layer_norm_into(ctx, hidden, weight, norm_bias, normalized, eps, numerics)
 }
@@ -479,7 +506,7 @@ fn forward_device(
     )?;
 
     for (block_index, block) in weights.blocks.iter().enumerate() {
-        gemm_bias_into(
+        project_into(
             ctx,
             &normed,
             &block.qkv_w,
@@ -512,7 +539,7 @@ fn forward_device(
             let value = value.as_mut().unwrap();
             let rotary = ops::AxialRopeArgs {
                 qkv: &qkv,
-                bias: None,
+                bias: fp16.then_some(&block.qkv_b),
                 positions: &positions,
                 query: &mut query,
                 key: &mut key,
@@ -549,7 +576,7 @@ fn forward_device(
             }
         }
 
-        gemm_bias_into(
+        project_into(
             ctx,
             &attention_out.reshape(vec![patches, VISION_HIDDEN])?,
             &block.proj_w,
@@ -563,6 +590,7 @@ fn forward_device(
         // it, and it becomes this block's norm2 output.
         bias_residual_layer_norm_into(
             ctx,
+            fp16.then_some(&block.proj_b),
             &projected,
             &current,
             &block.norm2_w,
@@ -577,7 +605,7 @@ fn forward_device(
         // HF Linear rounds the biased projection to activation storage before GELU.
         // GEMM_BIAS_GELU rounds the unbiased projection first; keep the model's
         // explicit boundary instead of changing the activation's input.
-        gemm_bias_into(
+        project_into(
             ctx,
             &normed,
             &block.fc1_w,
@@ -591,6 +619,10 @@ fn forward_device(
             &mlp_projected,
             &mut mlp_hidden,
         );
+        if fp16 {
+            gelu.bias = Some(&block.fc1_b);
+            gelu.bias_rounding = true;
+        }
         gelu.activation = if gpu_math {
             ops::PointwiseActivation::Gelu
         } else {
@@ -598,7 +630,7 @@ fn forward_device(
         };
         ops::pointwise(ctx, gelu)?;
 
-        gemm_bias_into(
+        project_into(
             ctx,
             &mlp_hidden,
             &block.fc2_w,
@@ -616,6 +648,7 @@ fn forward_device(
             .unwrap_or((&weights.merger_norm_w, &weights.merger_norm_b));
         bias_residual_layer_norm_into(
             ctx,
+            fp16.then_some(&block.fc2_b),
             &mlp_out,
             &current,
             next_w,
@@ -633,7 +666,7 @@ fn forward_device(
     let mut merger_hidden = row_slice(&scratch.merger_hidden, 0, patches / factor)?;
     let mut merger_activated = row_slice(&scratch.merger_activated, 0, patches / factor)?;
     let mut merger_out = merger_out.clone();
-    gemm_bias_into(
+    project_into(
         ctx,
         &merged,
         &weights.merger_fc1_w,
@@ -646,6 +679,10 @@ fn forward_device(
         &merger_hidden,
         &mut merger_activated,
     );
+    if fp16 {
+        activation.bias = Some(&weights.merger_fc1_b);
+        activation.bias_rounding = true;
+    }
     activation.activation = ops::PointwiseActivation::GeluExact;
     ops::pointwise(ctx, activation)?;
     gemm_bias_into(
@@ -664,7 +701,9 @@ fn forward_device(
 pub(crate) fn validate_input(pixels: &Tensor, grids: &[[u32; 3]]) -> Result<()> {
     prepare(pixels, grids)?;
     if !matches!(pixels.dtype(), DType::F32 | DType::BF16 | DType::F16) {
-        return Err(Error::Other("Qwen3.5 pixels must be F32, F16 or BF16".into()));
+        return Err(Error::Other(
+            "Qwen3.5 pixels must be F32, F16 or BF16".into(),
+        ));
     }
     let bytes = pixels.shape().dims()[0]
         .checked_mul(1536)

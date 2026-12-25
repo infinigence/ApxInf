@@ -4108,3 +4108,36 @@ fn conv2d_prepared_accepts_naturally_aligned_buffer_views() {
     conv2d::conv2d(&ctx, Conv2dArgs::new(&input, &weight, &mut out)).unwrap();
     assert!(f32_values(&out).iter().all(|value| *value == 16.0));
 }
+
+#[test]
+#[ignore = "requires a Thor CUDA device and FA2"]
+fn f16_attention_72_uses_last_lane_and_masks_partial_tiles() {
+    let ctx = CudaContext::new(0).unwrap();
+    // Equal counts of positive and negative keys give an analytic softmax
+    // average. Only the last valid lane contributes to the dot product.
+    for tokens in [1024, 1026, 2500] {
+        let shape = vec![1, tokens, 16, 72];
+        let mut q = vec![0.0; tokens * 16 * 72];
+        let mut k = q.clone();
+        let mut v = q.clone();
+        for row in 0..tokens * 16 {
+            let sign = if row / 16 % 2 == 0 { 1.0 } else { -1.0 };
+            q[row * 72 + 71] = 4.0;
+            k[row * 72 + 71] = sign;
+            v[row * 72..(row + 1) * 72].fill(sign * (row % 16 + 1) as f32 / 16.0);
+        }
+        let query = f16_tensor(0, shape.clone(), &q);
+        let key = f16_tensor(0, shape.clone(), &k);
+        let value = f16_tensor(0, shape.clone(), &v);
+        let mut output = zeros_tensor(0, shape, DType::F16);
+        let mut args = AttentionArgs::new(&query, &key, &value, &mut output);
+        args.policy.cache_dir = Some(String::new());
+        attention(&ctx, args).unwrap();
+        ctx.synchronize().unwrap();
+        let mean = (4.0 / 72.0_f32.sqrt()).tanh();
+        for (row, values) in f16_values(&output).chunks_exact(72).enumerate() {
+            let expected = mean * (row % 16 + 1) as f32 / 16.0;
+            assert!(values.iter().all(|x| (x - expected).abs() < 0.001));
+        }
+    }
+}
