@@ -510,8 +510,10 @@ y      = x_mean + guidance_scale * (target - x_mean) * mask[row]
 
 The mask is `1` on `[0, min(delay_steps, overlap))` and decays exponentially
 (`c_i * expm1(c_i) / (e - 1)`) on `[delay_steps, overlap)`, with
-`overlap = min(rows, action_horizon, execution_horizon)` (execution horizon
-default `10`; `None` keeps every remaining row). `guidance_scale` is
+`overlap = min(rows, action_horizon)` as in RLinf's
+`build_rtc_target_and_mask`; ApxInf's optional `execution_horizon` (default
+`10`; `None` keeps every remaining row) further caps the overlap and is
+identical to `None` at H = 10. `guidance_scale` is
 `min((1 - paper_tau) / max(paper_tau + 1e-4, 1e-4), guidance_clip)` with
 `paper_tau = step / num_flow_steps`; the default clip is `1.0`, keeping the
 update a convex pull toward the target (with `clip = 5` and a long horizon the
@@ -577,9 +579,21 @@ run (85/100 in an earlier run) against the 90/100 sync baseline. Latency
 140.65 ms; mixed RTC p50 140.57 vs 140.79 ms), while the first RTC call drops
 from 273.53 ms to 134.04 ms with preload.
 
+Numerical alignment — against the official RLinf approximate-RTC formula
+(`rlinf/models/embodiment/openpi/sampling/rtc_guidance.py` and
+`sampling/rl_sampler.py`, `RLinf/RLinf` @ `cc051e8`, using the LeRobot π0.5
+PyTorch model on the same LIBERO task-0 frame, noise and previous chunk;
+2026-12-25, H = 10, 10 flow steps). Unguided: cos 0.999989, rel_L2 0.00480,
+max|diff| 0.00443. Guided cases (5 or 10 previous rows; delay 0/3/5; clip
+1/5): cos 0.999995–0.999996 and rel_L2 0.00272–0.00319 on the first 7 action
+dims (max|diff| 0.00290–0.00455); all 32 dims cos 0.999992–0.999995, rel_L2
+0.00323–0.00390. `execution_horizon = 10` equals `None` at H = 10 (bit
+identical). The reference loop matches LeRobot's own `sample_actions` to
+max|diff| 8.94e-8 unguided. Fixture and scripts:
+`devlocal/pi05-rlinf-rtc/parity/`.
+
 Not done:
 
-- Not yet numerically aligned against the official PyTorch or RLinf reference.
 - The scheduler lives in `scripts/eval_libero.py`, not the policy; a real-robot
   runner must drive the same `min_exec_horizon` / delay-buffer loop.
 - No real-robot environment/backend or WebSocket `rtc` support yet.
