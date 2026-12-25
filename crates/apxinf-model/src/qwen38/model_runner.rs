@@ -38,6 +38,9 @@ pub(crate) fn apply_validated_kernel_defaults() {
         ("APXINF_GDN_PREPARE_PARALLEL", "5"),
         // Single split for the split-KV FA2 decode kernel (report 47).
         ("APXINF_FA2_DECODE_SPLITS", "1"),
+        // 4 CTAs x 1024 threads of 128-bit evict-last touches keep the decode
+        // prefetch stream saturated while leaving SMs to the main GEMMs.
+        ("APXINF_L2PF_CTAS", "4"),
     ] {
         if std::env::var_os(key).is_none() {
             std::env::set_var(key, value);

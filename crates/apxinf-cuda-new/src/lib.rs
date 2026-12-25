@@ -19,7 +19,7 @@ mod workspace;
 pub(crate) static CUDA_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub use backend::CudaNewBackend;
-pub use buffer::{CudaBuffer, CudaDeviceAddress, HostMappedBuffer, PinnedRegion};
+pub use buffer::{CudaBuffer, CudaDeviceAddress, HostMappedBuffer, MappedTensor, PinnedRegion};
 pub use context::CudaContext;
 pub use cublas::{CublasHandle, CublasTranspose};
 pub use device_caps::{CudaArchFamily, CudaDeviceCaps};

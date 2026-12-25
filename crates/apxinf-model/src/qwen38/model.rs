@@ -783,15 +783,17 @@ pub(crate) fn decode_step_inner(
                 )
                 .unwrap();
 
-                prefetch::issue(
+                prefetch::issue_pair(
                     ctx,
                     pf.bytes_gate_attn,
-                    &[&attention.gate_up.packed, &attention.gate_up.scales],
+                    &attention.gate_up.packed,
+                    &attention.gate_up.scales,
                 );
-                prefetch::issue(
+                prefetch::issue_pair(
                     ctx,
                     pf.bytes_down_attn,
-                    &[&attention.down.packed, &attention.down.scales],
+                    &attention.down.packed,
+                    &attention.down.scales,
                 );
                 if let Some(phases) = decode_phases {
                     phases[layer_index].replay().unwrap();
@@ -810,20 +812,24 @@ pub(crate) fn decode_step_inner(
                 gdn_index += 1;
                 let pf = prefetch::config();
                 prefetch::issue(ctx, pf.bytes_top_gdn, &[&gdn.qkv.weight, &gdn.z.weight]);
-                prefetch::issue(
+                prefetch::issue_specs(
                     ctx,
-                    pf.bytes_mid_gdn,
-                    &[&gdn.in_proj_ab, &gdn.out.weight],
+                    &[
+                        (&gdn.in_proj_ab, 0),
+                        (&gdn.out.weight, pf.bytes_mid_gdn),
+                    ],
                 );
-                prefetch::issue(
+                prefetch::issue_pair(
                     ctx,
                     pf.bytes_gate_gdn,
-                    &[&gdn.gate_up.packed, &gdn.gate_up.scales],
+                    &gdn.gate_up.packed,
+                    &gdn.gate_up.scales,
                 );
-                prefetch::issue(
+                prefetch::issue_pair(
                     ctx,
                     pf.bytes_down_gdn,
-                    &[&gdn.down.packed, &gdn.down.scales],
+                    &gdn.down.packed,
+                    &gdn.down.scales,
                 );
                 // One graph covers the whole layer: a GDN layer is
                 // position-independent -- its history lives in the recurrent
@@ -864,10 +870,11 @@ pub(crate) fn decode_step_inner(
         );
     }
 
-    prefetch::issue(
+    prefetch::issue_pair(
         ctx,
         prefetch::config().bytes_lm,
-        &[&model.lm_head.packed, &model.lm_head.scales],
+        &model.lm_head.packed,
+        &model.lm_head.scales,
     );
     ops::rms_norm_add_quantize(
         ctx,
@@ -1634,11 +1641,16 @@ pub(crate) fn prefill_step(
                     // Gate + FP8 quantization in one pass, reading the gate
                     // straight from the fused q/gate projection; the BF16 gate
                     // and gated output tensors are never materialized.
+                    let attention_fp8 = prefix(
+                        &scratch.attention_fp8,
+                        vec![tokens, HEADS * HEAD_DIM],
+                        DType::F8E4M3,
+                    );
                     ops::gate_quantize_projection(
                         ctx,
                         &attention_out,
                         &fused_heads,
-                        &scratch.attention_fp8,
+                        &attention_fp8,
                         HEADS,
                         HEAD_DIM,
                         attention.o.input_scale,
