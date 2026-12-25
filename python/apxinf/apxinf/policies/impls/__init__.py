@@ -42,7 +42,6 @@ __all__ = [
     "Pi05Policy",
     "Pi0FastPolicy",
     "Gr00tPolicy",
-    "MolmoAct2Policy",
     "Qwen3AsrPolicy",
     "Qwen3TtsBasePolicy",
     "QwenDrivePolicy",
