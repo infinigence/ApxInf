@@ -241,7 +241,10 @@ def _run_precision(
     policy = Pi05Policy.from_pretrained(model_dir, **options)
     load_seconds = time.perf_counter() - load_started
     try:
-        shape = (int(policy.model_runner.action_horizon), int(policy.model_runner.action_dim))
+        from apxinf.policies._runner import runner_contract
+
+        contract = runner_contract(policy.model_runner)
+        shape = (int(contract.action_horizon), int(contract.action_dim))
         noises = [_noise(seed, index, shape) for index in range(len(observations))]
         raw_outputs = [
             policy.infer(observation, noise=noise)

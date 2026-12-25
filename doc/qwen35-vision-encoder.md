@@ -91,10 +91,10 @@ entry/byte eviction, disabled/oversized budgets, output and graph reuse after
 rejecting a larger non-finite input, and caller copies after eviction.
 
 ```bash
-cargo test --release -p apxinf-model --features cuda --lib cuda_qwen35moe::
+cargo test --release -p apxinf-models-cuda --features cuda --lib cuda_qwen35moe::
 APXINF_QWEN35_MODEL=/existing/Qwen3.6-35B-A3B-NVFP4 \
 APXINF_VISION_TEST_RECIPES=/absolute/vision-recipes \
-  cargo test --release -p apxinf-model --features cuda --lib \
+  cargo test --release -p apxinf-models-cuda --features cuda --lib \
   real_visual_encoder_cache_graph_and_output_ownership -- --ignored --nocapture
 ```
 

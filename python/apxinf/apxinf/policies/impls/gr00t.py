@@ -28,6 +28,7 @@ from ...calibration import (
     QuantizedOperator,
 )
 from ...processors.transforms import has_key, lookup_key
+from .._runner import runner_calibrator, runner_contract, runner_diagnostics
 from ..registry import register_policy
 from ._gr00t_assets import (
     MANIFEST as _ASSET_MANIFEST,
@@ -85,10 +86,11 @@ class Gr00tPolicy:
         self.state_key = processor.state_key
         self.prompt_key = processor.prompt_key
         self.noise_mode = noise_mode
+        contract = runner_contract(model_runner)
         self.action_horizon_out = (
-            int(action_horizon) if action_horizon is not None else int(model_runner.action_horizon)
+            int(action_horizon) if action_horizon is not None else int(contract.action_horizon)
         )
-        self.action_dim_out = int(action_dim) if action_dim is not None else int(model_runner.action_dim)
+        self.action_dim_out = int(action_dim) if action_dim is not None else int(contract.action_dim)
         self._rng = np.random.default_rng(seed)
         self._fixed_noise = self._sample_noise()
         # Constructing the fixed control tensor must not consume the first draw
@@ -97,8 +99,8 @@ class Gr00tPolicy:
         self.metadata = {
             "model_type": "gr00t",
             "action_horizon": self.action_horizon_out,
-            "model_action_horizon": int(model_runner.action_horizon),
-            "model_action_dim": int(model_runner.action_dim),
+            "model_action_horizon": int(contract.action_horizon),
+            "model_action_dim": int(contract.action_dim),
             "action_dim": self.action_dim_out,
             "num_views": len(self.image_keys),
             "image_keys": list(self.image_keys),
@@ -171,7 +173,7 @@ class Gr00tPolicy:
         if model_runner is None:
             import apxinf_py  # lazy optional native dependency
 
-            model_runner = apxinf_py.ModelRunner.load(
+            model_runner = apxinf_py.ActionRunner.load(
                 "gr00t",
                 str(model_dir),
                 device=device,
@@ -187,7 +189,7 @@ class Gr00tPolicy:
             noise_mode=noise_mode,
             action_horizon=resolved_action_horizon,
             action_dim=resolved_action_dim,
-            metadata={"model_variant": getattr(model_runner, "model_variant", None) or model_variant, "embodiment": embodiment, **(dict(metadata) if metadata else {})},
+            metadata={"model_variant": getattr(runner_contract(model_runner), "model_variant", None) or model_variant, "embodiment": embodiment, **(dict(metadata) if metadata else {})},
         )
 
     @staticmethod
@@ -229,7 +231,8 @@ class Gr00tPolicy:
 
     def fp8_execution_plan(self) -> Fp8ExecutionPlan:
         """Return the quantized operators selected by the native runtime."""
-        native_plan = getattr(self.model_runner, "_calibration_plan", None)
+        calibrator = runner_calibrator(self.model_runner)
+        native_plan = getattr(calibrator, "calibration_plan", None)
         if not callable(native_plan):
             raise RuntimeError("the loaded model does not expose an FP8 calibration plan")
         sites = tuple(native_plan())
@@ -260,15 +263,17 @@ class Gr00tPolicy:
         """Collect one deterministic BF16 activation sample for the common runner."""
         if not isinstance(observation, Mapping):
             raise TypeError(f"observation must be a mapping, got {type(observation)!r}")
-        calibrate = getattr(self.model_runner, "_calibrate_preprocessed", None)
+        calibrator = runner_calibrator(self.model_runner)
+        calibrate = getattr(calibrator, "calibrate_preprocessed", None)
         if not callable(calibrate):
             raise RuntimeError("the loaded model does not support GR00T calibration")
         encoded = self.processor.encode(observation)
+        contract = runner_contract(self.model_runner)
         rng = np.random.default_rng(
             np.random.SeedSequence([context.seed, context.sample_index])
         )
         noise = rng.standard_normal(
-            (1, int(self.model_runner.action_horizon), int(self.model_runner.action_dim)),
+            (1, int(contract.action_horizon), int(contract.action_dim)),
             dtype=np.float32,
         )
         noise = _round_to_bf16(noise)
@@ -297,9 +302,10 @@ class Gr00tPolicy:
             noise = self._fixed_noise.copy() if self.noise_mode == "fixed" else self._sample_noise()
         else:
             noise = np.ascontiguousarray(noise, dtype=np.float32)
+            contract = runner_contract(self.model_runner)
             expected_unbatched = (
-                int(self.model_runner.action_horizon),
-                int(self.model_runner.action_dim),
+                int(contract.action_horizon),
+                int(contract.action_dim),
             )
             expected_noise = (
                 1,
@@ -320,8 +326,9 @@ class Gr00tPolicy:
             noise = _round_to_bf16(noise)
 
         model_started = time.perf_counter()
+        diag = runner_diagnostics(self.model_runner)
         normalized = np.asarray(
-            self.model_runner._infer_preprocessed(
+            diag.infer_preprocessed(
                 encoded["pixel_values"],
                 encoded["image_grid_thw"],
                 encoded["token_ids"],
@@ -333,7 +340,8 @@ class Gr00tPolicy:
             dtype=np.float32,
         )
         model_ms = (time.perf_counter() - model_started) * 1000.0
-        expected = (int(self.model_runner.action_horizon), int(self.model_runner.action_dim))
+        contract = runner_contract(self.model_runner)
+        expected = (int(contract.action_horizon), int(contract.action_dim))
         if normalized.shape != expected:
             raise ValueError(f"model returned action shape {normalized.shape}, expected {expected}")
         if not np.isfinite(normalized).all():
@@ -379,8 +387,9 @@ class Gr00tPolicy:
     def _sample_noise(self) -> np.ndarray:
         # Match NVIDIA/ApxInf validation: sample f32, round through BF16, then
         # hand contiguous f32 values to the native binding.
+        contract = runner_contract(self.model_runner)
         values = self._rng.standard_normal(
-            (1, int(self.model_runner.action_horizon), int(self.model_runner.action_dim)), dtype=np.float32
+            (1, int(contract.action_horizon), int(contract.action_dim)), dtype=np.float32
         )
         return _round_to_bf16(values)
 

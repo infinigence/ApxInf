@@ -17,6 +17,7 @@ REPO_GATE = REPO_ROOT / "verification/checks/repo_contracts.py"
 PYI_GATE = REPO_ROOT / "verification/checks/pyo3_pyi_sync.py"
 CUDA_ARCH_GATE = REPO_ROOT / "verification/checks/cuda_new_architecture.py"
 FAMILY_BOUNDARY_GATE = REPO_ROOT / "verification/checks/model_family_boundaries.sh"
+MODEL_COVERAGE_GATE = REPO_ROOT / "scripts/generate_model_coverage.py"
 
 
 def _seed_minimal_repo(root: Path) -> None:
@@ -27,9 +28,45 @@ def _seed_minimal_repo(root: Path) -> None:
         fam_dir.mkdir(parents=True, exist_ok=True)
         (fam_dir / "mod.rs").write_text("pub fn ok() {}\n", encoding="utf-8")
 
+    api_dir = root / "crates/apxinf-model-api"
+    (api_dir / "src").mkdir(parents=True, exist_ok=True)
+    (api_dir / "Cargo.toml").write_text(
+        '[package]\nname = "apxinf-model-api"\nversion = "0.1.0"\nedition = "2021"\n'
+        '[dependencies]\napxinf-core = { path = "../apxinf-core" }\n',
+        encoding="utf-8",
+    )
+    (api_dir / "src/lib.rs").write_text("pub fn contract() {}\n", encoding="utf-8")
+
+    cuda_models = root / "crates/apxinf-models-cuda"
+    cuda_models.mkdir(parents=True, exist_ok=True)
+    (cuda_models / "Cargo.toml").write_text(
+        '[package]\nname = "apxinf-models-cuda"\nversion = "0.1.0"\nedition = "2021"\n'
+        '[dependencies]\n'
+        'apxinf-model-api = { path = "../apxinf-model-api" }\n'
+        'apxinf-cuda-new = { path = "../apxinf-cuda-new", optional = true }\n'
+        '[features]\ndefault = []\ncuda = ["dep:apxinf-cuda-new"]\n',
+        encoding="utf-8",
+    )
+    for family in ("alpha", "beta"):
+        fam_dir = cuda_models / "src" / family
+        fam_dir.mkdir(parents=True, exist_ok=True)
+        (fam_dir / "mod.rs").write_text("pub fn ok() {}\n", encoding="utf-8")
+
+    hip_models = root / "crates/apxinf-models-hip"
+    (hip_models / "src").mkdir(parents=True, exist_ok=True)
+    (hip_models / "Cargo.toml").write_text(
+        '[package]\nname = "apxinf-models-hip"\nversion = "0.1.0"\nedition = "2021"\n'
+        '[dependencies]\n'
+        'apxinf-model-api = { path = "../apxinf-model-api" }\n'
+        'apxinf-hip = { path = "../apxinf-hip" }\n',
+        encoding="utf-8",
+    )
+    (hip_models / "src/lib.rs").write_text("pub fn ok() {}\n", encoding="utf-8")
+
     py_dir = root / "crates/apxinf-py/src"
     py_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(REPO_ROOT / "crates/apxinf-py/src/lib.rs", py_dir / "lib.rs")
+    for src_file in sorted((REPO_ROOT / "crates/apxinf-py/src").glob("*.rs")):
+        shutil.copy2(src_file, py_dir / src_file.name)
     shutil.copy2(
         REPO_ROOT / "crates/apxinf-py/apxinf_py.pyi",
         root / "crates/apxinf-py/apxinf_py.pyi",
@@ -43,6 +80,7 @@ class VerificationContractsTest(unittest.TestCase):
             [sys.executable, str(REPO_GATE)],
             [sys.executable, str(CUDA_ARCH_GATE)],
             ["bash", str(FAMILY_BOUNDARY_GATE)],
+            [sys.executable, str(MODEL_COVERAGE_GATE), "--check"],
         ]
         for cmd in gates:
             res = subprocess.run(
@@ -124,7 +162,7 @@ class VerificationContractsTest(unittest.TestCase):
                 check=False,
             )
             self.assertNotEqual(res_param.returncode, 0)
-            self.assertIn("ModelRunner.load", res_param.stderr)
+            self.assertIn("ActionRunner.load", res_param.stderr)
 
             for mutated, expected_msg in (
                 (
@@ -472,11 +510,11 @@ class VerificationContractsTest(unittest.TestCase):
             self.assertIn("HfTokenizer.encode", res.stderr)
             self.assertIn("single @overload", res.stderr)
 
-            # 6. Swapping valid ModelRunner.load @overload order must still pass pyo3_pyi_sync.py.
+            # 6. Swapping valid ActionRunner.load @overload order must still pass pyo3_pyi_sync.py.
             marker = "    @overload\n    @staticmethod\n    def load(\n"
             first_idx = original.index(marker)
             second_idx = original.index(marker, first_idx + len(marker))
-            end_marker = '    ) -> "ModelRunner": ...\n'
+            end_marker = '    ) -> "ActionRunner": ...\n'
             end_idx = original.index(end_marker, second_idx) + len(end_marker)
             swapped = (
                 original[:first_idx]
@@ -553,7 +591,7 @@ class VerificationContractsTest(unittest.TestCase):
                     check=False,
                 )
                 self.assertNotEqual(res.returncode, 0, f"expected rejection for {expected}")
-                self.assertIn("ModelRunner.load", res.stderr)
+                self.assertIn("ActionRunner.load", res.stderr)
                 self.assertIn(expected, res.stderr)
 
             if importlib.util.find_spec("mypy") is not None:
@@ -571,13 +609,13 @@ class VerificationContractsTest(unittest.TestCase):
                     'pathlike_assets: dict[str, os.PathLike[str]] = {"norm": Path("/tmp/norm.json")}\n'
                     'mixed_assets: dict[str, str | Path] = {"a": "/tmp/a", "b": Path("/tmp/b")}\n'
                     'mixed_pathlike: dict[str, str | os.PathLike[str]] = {"a": "/tmp/a", "b": Path("/tmp/b")}\n'
-                    'apxinf_py.ModelRunner.load("pi05", "/tmp/m", assets=str_assets)\n'
-                    'apxinf_py.ModelRunner.load("pi05", Path("/tmp/m"), assets=path_assets)\n'
-                    'apxinf_py.ModelRunner.load("pi05", "/tmp/m", assets=pathlike_assets)\n'
-                    'apxinf_py.ModelRunner.load("pi05", "/tmp/m", assets=mixed_assets)\n'
-                    'apxinf_py.ModelRunner.load("pi05", "/tmp/m", assets=mixed_pathlike)\n'
-                    'apxinf_py.ModelRunner.load("pi05", "/tmp/m", assets={"a": "/tmp/a", "b": Path("/tmp/b")})\n'
-                    'apxinf_py.ModelRunner.load("pi05", "/tmp/m", assets=None)\n',
+                    'apxinf_py.ActionRunner.load("pi05", "/tmp/m", assets=str_assets)\n'
+                    'apxinf_py.ActionRunner.load("pi05", Path("/tmp/m"), assets=path_assets)\n'
+                    'apxinf_py.ActionRunner.load("pi05", "/tmp/m", assets=pathlike_assets)\n'
+                    'apxinf_py.ActionRunner.load("pi05", "/tmp/m", assets=mixed_assets)\n'
+                    'apxinf_py.ActionRunner.load("pi05", "/tmp/m", assets=mixed_pathlike)\n'
+                    'apxinf_py.ActionRunner.load("pi05", "/tmp/m", assets={"a": "/tmp/a", "b": Path("/tmp/b")})\n'
+                    'apxinf_py.ActionRunner.load("pi05", "/tmp/m", assets=None)\n',
                     encoding="utf-8",
                 )
                 bad_py = mypy_dir / "bad.py"
@@ -586,16 +624,16 @@ class VerificationContractsTest(unittest.TestCase):
                     "from types import MappingProxyType\n"
                     "import apxinf_py\n\n"
                     'm: Mapping[str, str] = MappingProxyType({"k": "/tmp/a"})\n'
-                    'apxinf_py.ModelRunner.load("pi05", "/tmp/m", assets=m)\n'
+                    'apxinf_py.ActionRunner.load("pi05", "/tmp/m", assets=m)\n'
                     'b1: dict[str, int] = {"k": 1}\n'
-                    'apxinf_py.ModelRunner.load("pi05", "/tmp/m", assets=b1)\n'
+                    'apxinf_py.ActionRunner.load("pi05", "/tmp/m", assets=b1)\n'
                     'b2: dict[int, str] = {1: "/tmp/a"}\n'
-                    'apxinf_py.ModelRunner.load("pi05", "/tmp/m", assets=b2)\n'
+                    'apxinf_py.ActionRunner.load("pi05", "/tmp/m", assets=b2)\n'
                     'b3: dict[str, bytes] = {"k": b"/tmp/a"}\n'
-                    'apxinf_py.ModelRunner.load("pi05", "/tmp/m", assets=b3)\n'
+                    'apxinf_py.ActionRunner.load("pi05", "/tmp/m", assets=b3)\n'
                     'b4: dict[str, str | int] = {"k": 1}\n'
-                    'apxinf_py.ModelRunner.load("pi05", "/tmp/m", assets=b4)\n'
-                    'apxinf_py.ModelRunner.load("pi05", "/tmp/m", assets={"k": 1})\n',
+                    'apxinf_py.ActionRunner.load("pi05", "/tmp/m", assets=b4)\n'
+                    'apxinf_py.ActionRunner.load("pi05", "/tmp/m", assets={"k": 1})\n',
                     encoding="utf-8",
                 )
                 env = dict(os.environ)
@@ -660,6 +698,154 @@ class VerificationContractsTest(unittest.TestCase):
             )
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("cross-family", res.stderr)
+
+
+    def test_negative_action_runner_surface_bloat_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_minimal_repo(root)
+            rs_path = root / "crates/apxinf-py/src/action.rs"
+            pyi_path = root / "crates/apxinf-py/apxinf_py.pyi"
+            rs_path.write_text(
+                rs_path.read_text(encoding="utf-8").replace(
+                    "    fn __repr__(&self) -> String {\n        let [horizon, dim]",
+                    "    fn debug_backdoor(&self) -> usize { 0 }\n\n    fn __repr__(&self) -> String {\n        let [horizon, dim]",
+                ),
+                encoding="utf-8",
+            )
+            pyi_path.write_text(
+                pyi_path.read_text(encoding="utf-8").replace(
+                    "    def __repr__(self) -> str: ...\n\nclass _Calibrator:",
+                    "    def debug_backdoor(self) -> int: ...\n    def __repr__(self) -> str: ...\n\nclass _Calibrator:",
+                ),
+                encoding="utf-8",
+            )
+            res = subprocess.run(
+                [sys.executable, str(REPO_GATE), "--root", str(root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("ActionRunner surface ratchet exceeded", res.stderr)
+            self.assertIn("debug_backdoor", res.stderr)
+
+    def test_negative_model_api_backend_dep_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_minimal_repo(root)
+            manifest = root / "crates/apxinf-model-api/Cargo.toml"
+            manifest.write_text(
+                manifest.read_text(encoding="utf-8")
+                + 'gpu = { package = "apxinf-cuda-new", path = "../apxinf-cuda-new" }\n'
+                + 'apxinf-cpu = { path = "../apxinf-cpu" }\n',
+                encoding="utf-8",
+            )
+            res = subprocess.run(
+                [sys.executable, str(REPO_GATE), "--root", str(root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("apxinf-model-api forbidden dependency `apxinf-cuda-new`", res.stderr)
+            self.assertIn("apxinf-model-api forbidden dependency `apxinf-cpu`", res.stderr)
+
+    def test_negative_backend_model_crate_isolation_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_minimal_repo(root)
+            hip_manifest = root / "crates/apxinf-models-hip/Cargo.toml"
+            hip_manifest.write_text(
+                hip_manifest.read_text(encoding="utf-8")
+                + 'apxinf-cuda-new = { path = "../apxinf-cuda-new" }\n'
+                + 'apxinf-models-cuda = { path = "../apxinf-models-cuda" }\n'
+                + 'apxinf-model = { path = "../apxinf-model" }\n',
+                encoding="utf-8",
+            )
+            cuda_manifest = root / "crates/apxinf-models-cuda/Cargo.toml"
+            cuda_manifest.write_text(
+                cuda_manifest.read_text(encoding="utf-8").replace(
+                    'apxinf-cuda-new = { path = "../apxinf-cuda-new", optional = true }',
+                    'apxinf-cuda-new = { path = "../apxinf-cuda-new", optional = true }\n'
+                    'apxinf-hip = { path = "../apxinf-hip" }',
+                ),
+                encoding="utf-8",
+            )
+            cpu_models = root / "crates/apxinf-models-cpu"
+            cpu_models.mkdir(parents=True, exist_ok=True)
+            (cpu_models / "Cargo.toml").write_text(
+                '[package]\nname = "apxinf-models-cpu"\nversion = "0.1.0"\nedition = "2021"\n'
+                '[dependencies]\n'
+                'apxinf-cpu = { path = "../apxinf-cpu" }\n'
+                'apxinf-cuda-new = { path = "../apxinf-cuda-new", optional = true }\n'
+                '[features]\ndefault = ["cuda"]\ncuda = ["dep:apxinf-cuda-new"]\n',
+                encoding="utf-8",
+            )
+            res = subprocess.run(
+                [sys.executable, str(REPO_GATE), "--root", str(root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("apxinf-models-hip forbidden backend dependency `apxinf-cuda-new`", res.stderr)
+            self.assertIn("apxinf-models-hip forbidden model-crate dependency `apxinf-models-cuda`", res.stderr)
+            self.assertIn("apxinf-models-hip forbidden model-crate dependency `apxinf-model`", res.stderr)
+            self.assertIn("apxinf-models-cuda forbidden backend dependency `apxinf-hip`", res.stderr)
+            self.assertIn("apxinf-models-cpu `default` features must not enable", res.stderr)
+
+    def test_negative_cross_family_import_in_split_cuda_crate_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_minimal_repo(root)
+            (root / "crates/apxinf-models-cuda/src/alpha/model.rs").write_text(
+                "use crate::beta::Helper;\n"
+                "pub fn call() -> Helper { Helper }\n",
+                encoding="utf-8",
+            )
+            res = subprocess.run(
+                [sys.executable, str(REPO_GATE), "--root", str(root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("apxinf-models-cuda/src/alpha/model.rs", res.stderr)
+            self.assertIn("cross-family", res.stderr)
+
+    def test_negative_model_coverage_readme_drift_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            models_dir = Path(tmp) / "models"
+            models_dir.mkdir(parents=True, exist_ok=True)
+            (models_dir / "demo-cuda.md").write_text(
+                "---\nfamily: Demo\ncontract: ActionRuntime\nbackend: CUDA\n"
+                "crate: apxinf-models-cuda\nmodule: demo\n---\n\nDemo summary.\n",
+                encoding="utf-8",
+            )
+            gen = subprocess.run(
+                [sys.executable, str(MODEL_COVERAGE_GATE), "--models-dir", str(models_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(gen.returncode, 0, gen.stderr)
+            readme = models_dir / "README.md"
+            readme.write_text(readme.read_text(encoding="utf-8") + "\n| Drift | X | Y |\n", encoding="utf-8")
+            chk = subprocess.run(
+                [
+                    sys.executable,
+                    str(MODEL_COVERAGE_GATE),
+                    "--models-dir",
+                    str(models_dir),
+                    "--check",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(chk.returncode, 0)
+            self.assertIn("out of date", chk.stderr)
 
 
 if __name__ == "__main__":

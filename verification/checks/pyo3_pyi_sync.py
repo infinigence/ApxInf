@@ -40,7 +40,7 @@ from rust_scan import (  # noqa: E402
     strip_rust_comments,
 )
 
-DEFAULT_RS = REPO_ROOT / "crates/apxinf-py/src/lib.rs"
+DEFAULT_RS = REPO_ROOT / "crates/apxinf-py/src"
 DEFAULT_PYI = REPO_ROOT / "crates/apxinf-py/apxinf_py.pyi"
 
 TypeSpec = tuple[Any, ...]
@@ -380,9 +380,42 @@ def parse_fn_header(text: str, pos: int) -> tuple[str, str, str | None, bool, in
     return fn_name, fn_params, ret_type, is_async, next_pos
 
 
+def _collect_rust_sources(rs_path: Path) -> list[Path]:
+    """Collect Rust module source files from either a directory or a root `.rs` file."""
+    if rs_path.is_dir():
+        return sorted(
+            p for p in rs_path.rglob("*.rs") if "tests" not in p.relative_to(rs_path).parts
+        )
+    files: list[Path] = []
+    seen: set[Path] = set()
+
+    def visit(file_path: Path) -> None:
+        resolved = file_path.resolve()
+        if resolved in seen or not resolved.is_file():
+            return
+        seen.add(resolved)
+        files.append(file_path)
+        clean = strip_cfg_test_modules(strip_rust_comments(file_path.read_text(encoding="utf-8")))
+        base_dir = file_path.parent
+        for mod_m in re.finditer(r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", clean):
+            mod_name = mod_m.group(1)
+            sibling = base_dir / f"{mod_name}.rs"
+            nested = base_dir / mod_name / "mod.rs"
+            if sibling.is_file():
+                visit(sibling)
+            elif nested.is_file():
+                visit(nested)
+
+    visit(rs_path)
+    return files
+
+
 def parse_rust_module(rs_path: Path) -> ModuleSurface:
-    raw = rs_path.read_text(encoding="utf-8")
-    clean = strip_cfg_test_modules(strip_rust_comments(raw))
+    sources = _collect_rust_sources(rs_path)
+    cleaned_sources = [
+        strip_cfg_test_modules(strip_rust_comments(p.read_text(encoding="utf-8")))
+        for p in sources
+    ]
 
     surface = ModuleSurface()
     rust_to_py_class: dict[str, str] = {}
@@ -390,192 +423,195 @@ def parse_rust_module(rs_path: Path) -> ModuleSurface:
     exported_classes: set[str] = set()
     exported_functions: set[str] = set()
 
-    # Pass 1: discover all #[pyclass] mappings first so Self/class types resolve cleanly.
-    i = 0
-    n = len(clean)
-    while i < n:
-        while i < n and clean[i].isspace():
-            i += 1
-        if i >= n:
-            break
-        if clean[i : i + 2] != "#[":
-            brace = clean.find("{", i)
-            semi = clean.find(";", i)
-            nxt = min([x for x in (brace, semi) if x != -1], default=n)
-            i = (find_matching_delim(clean, brace, "{", "}") + 1) if nxt == brace and brace != -1 else (nxt + 1)
-            continue
-        attrs, pos = read_attributes(clean, i)
-        if any(a.strip().startswith("pyclass") for a in attrs):
-            st_m = re.match(
-                r"(?:pub(?:\([^)]*\))?\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)\b", clean[pos:]
-            )
-            if st_m:
-                rust_name = st_m.group(1)
-                py_name = rust_name
-                for a in attrs:
-                    if a.strip().startswith("pyclass"):
-                        nm = re.search(r'name\s*=\s*"([^"]+)"', a)
-                        if nm:
-                            py_name = nm.group(1)
-                rust_to_py_class[rust_name] = py_name
-                surface.classes.setdefault(py_name, ClassSpec(name=py_name))
-        brace = clean.find("{", pos)
-        semi = clean.find(";", pos)
-        nxt = min([x for x in (brace, semi) if x != -1], default=n)
-        i = (find_matching_delim(clean, brace, "{", "}") + 1) if nxt == brace and brace != -1 else (nxt + 1)
-
-    # Pass 2: parse #[pymethods], #[pyfunction], #[pymodule].
-    i = 0
-    while i < n:
-        while i < n and clean[i].isspace():
-            i += 1
-        if i >= n:
-            break
-        if clean[i : i + 2] != "#[":
-            brace = clean.find("{", i)
-            semi = clean.find(";", i)
-            nxt = min([x for x in (brace, semi) if x != -1], default=n)
-            i = (find_matching_delim(clean, brace, "{", "}") + 1) if nxt == brace and brace != -1 else (nxt + 1)
-            continue
-
-        attrs, pos = read_attributes(clean, i)
-        has_pymethods = any(a.strip() == "pymethods" for a in attrs)
-        has_pyfunction = any(a.strip().startswith("pyfunction") for a in attrs)
-        has_pymodule = any(a.strip().startswith("pymodule") for a in attrs)
-
-        if has_pymethods:
-            imp_m = re.match(r"impl\s+(?:<[^>]*>\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\{", clean[pos:])
-            if not imp_m:
-                i = pos + 1
+    # Pass 1: discover all #[pyclass] mappings first so Self/class types resolve cleanly across files.
+    for clean in cleaned_sources:
+        i = 0
+        n = len(clean)
+        while i < n:
+            while i < n and clean[i].isspace():
+                i += 1
+            if i >= n:
+                break
+            if clean[i : i + 2] != "#[":
+                brace = clean.find("{", i)
+                semi = clean.find(";", i)
+                nxt = min([x for x in (brace, semi) if x != -1], default=n)
+                i = (find_matching_delim(clean, brace, "{", "}") + 1) if nxt == brace and brace != -1 else (nxt + 1)
                 continue
-            rust_cls = imp_m.group(1)
-            py_cls = rust_to_py_class.get(rust_cls, rust_cls)
-            cls_spec = surface.classes.setdefault(py_cls, ClassSpec(name=py_cls))
-            body_start = pos + imp_m.end() - 1
-            body_end = find_matching_delim(clean, body_start, "{", "}")
-            body = clean[body_start + 1 : body_end]
+            attrs, pos = read_attributes(clean, i)
+            if any(a.strip().startswith("pyclass") for a in attrs):
+                st_m = re.match(
+                    r"(?:pub(?:\([^)]*\))?\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)\b", clean[pos:]
+                )
+                if st_m:
+                    rust_name = st_m.group(1)
+                    py_name = rust_name
+                    for a in attrs:
+                        if a.strip().startswith("pyclass"):
+                            nm = re.search(r'name\s*=\s*"([^"]+)"', a)
+                            if nm:
+                                py_name = nm.group(1)
+                    rust_to_py_class[rust_name] = py_name
+                    surface.classes.setdefault(py_name, ClassSpec(name=py_name))
+            brace = clean.find("{", pos)
+            semi = clean.find(";", pos)
+            nxt = min([x for x in (brace, semi) if x != -1], default=n)
+            i = (find_matching_delim(clean, brace, "{", "}") + 1) if nxt == brace and brace != -1 else (nxt + 1)
 
-            j = 0
-            while j < len(body):
-                while j < len(body) and body[j].isspace():
-                    j += 1
-                if j >= len(body):
-                    break
-                m_attrs, m_pos = read_attributes(body, j)
-                if re.match(
-                    r"(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|unsafe|const)\s+)*fn\s+",
-                    body[m_pos:],
-                ):
-                    fn_name, fn_params, ret_raw, is_async, j = parse_fn_header(body, m_pos)
-                    override_name, sig_inner = parse_pyo3_attr(m_attrs)
-                    is_getter = any(a.strip().startswith("getter") for a in m_attrs)
-                    is_static = any(a.strip() == "staticmethod" for a in m_attrs)
-                    is_classmethod = any(a.strip() == "classmethod" for a in m_attrs)
-                    is_new = any(a.strip() == "new" for a in m_attrs)
-                    py_name = override_name or ("__init__" if is_new else fn_name)
-                    ret_spec = normalize_rust_type(
-                        ret_raw, current_cls=py_cls, class_map=rust_to_py_class
-                    )
-                    if is_getter:
-                        for a in m_attrs:
-                            gm = re.match(
-                                r"^getter\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)$", a.strip()
-                            )
-                            if gm:
-                                py_name = gm.group(1)
-                        cls_spec.members.setdefault(py_name, []).append(
-                            CallableSpec(
-                                name=py_name,
-                                kind="property",
-                                return_type=ret_spec,
-                                is_async=is_async,
-                            )
+    # Pass 2: parse #[pymethods], #[pyfunction], #[pymodule] across all collected files.
+    for clean in cleaned_sources:
+        i = 0
+        n = len(clean)
+        while i < n:
+            while i < n and clean[i].isspace():
+                i += 1
+            if i >= n:
+                break
+            if clean[i : i + 2] != "#[":
+                brace = clean.find("{", i)
+                semi = clean.find(";", i)
+                nxt = min([x for x in (brace, semi) if x != -1], default=n)
+                i = (find_matching_delim(clean, brace, "{", "}") + 1) if nxt == brace and brace != -1 else (nxt + 1)
+                continue
+
+            attrs, pos = read_attributes(clean, i)
+            has_pymethods = any(a.strip() == "pymethods" for a in attrs)
+            has_pyfunction = any(a.strip().startswith("pyfunction") for a in attrs)
+            has_pymodule = any(a.strip().startswith("pymodule") for a in attrs)
+
+            if has_pymethods:
+                imp_m = re.match(r"impl\s+(?:<[^>]*>\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\{", clean[pos:])
+                if not imp_m:
+                    i = pos + 1
+                    continue
+                rust_cls = imp_m.group(1)
+                py_cls = rust_to_py_class.get(rust_cls, rust_cls)
+                cls_spec = surface.classes.setdefault(py_cls, ClassSpec(name=py_cls))
+                body_start = pos + imp_m.end() - 1
+                body_end = find_matching_delim(clean, body_start, "{", "}")
+                body = clean[body_start + 1 : body_end]
+
+                j = 0
+                while j < len(body):
+                    while j < len(body) and body[j].isspace():
+                        j += 1
+                    if j >= len(body):
+                        break
+                    m_attrs, m_pos = read_attributes(body, j)
+                    if re.match(
+                        r"(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|unsafe|const)\s+)*fn\s+",
+                        body[m_pos:],
+                    ):
+                        fn_name, fn_params, ret_raw, is_async, j = parse_fn_header(body, m_pos)
+                        override_name, sig_inner = parse_pyo3_attr(m_attrs)
+                        is_getter = any(a.strip().startswith("getter") for a in m_attrs)
+                        is_static = any(a.strip() == "staticmethod" for a in m_attrs)
+                        is_classmethod = any(a.strip() == "classmethod" for a in m_attrs)
+                        is_new = any(a.strip() == "new" for a in m_attrs)
+                        py_name = override_name or ("__init__" if is_new else fn_name)
+                        ret_spec = normalize_rust_type(
+                            ret_raw, current_cls=py_cls, class_map=rust_to_py_class
                         )
+                        if is_getter:
+                            for a in m_attrs:
+                                gm = re.match(
+                                    r"^getter\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)$", a.strip()
+                                )
+                                if gm:
+                                    py_name = gm.group(1)
+                            cls_spec.members.setdefault(py_name, []).append(
+                                CallableSpec(
+                                    name=py_name,
+                                    kind="property",
+                                    return_type=ret_spec,
+                                    is_async=is_async,
+                                )
+                            )
+                        else:
+                            kind = (
+                                "staticmethod"
+                                if is_static
+                                else "classmethod"
+                                if is_classmethod
+                                else "method"
+                            )
+                            _, param_types = parse_rust_param_types(
+                                fn_params, current_cls=py_cls, class_map=rust_to_py_class
+                            )
+                            params = (
+                                parse_signature_macro(sig_inner, param_types)
+                                if sig_inner is not None
+                                else parse_rust_fn_params(
+                                    fn_params,
+                                    skip_cls=is_classmethod,
+                                    current_cls=py_cls,
+                                    class_map=rust_to_py_class,
+                                )
+                            )
+                            cls_spec.members.setdefault(py_name, []).append(
+                                CallableSpec(
+                                    name=py_name,
+                                    kind=kind,
+                                    params=params,
+                                    return_type=ret_spec,
+                                    is_async=is_async,
+                                )
+                            )
                     else:
-                        kind = (
-                            "staticmethod"
-                            if is_static
-                            else "classmethod"
-                            if is_classmethod
-                            else "method"
+                        semi = body.find(";", m_pos)
+                        brace = body.find("{", m_pos)
+                        nxt = min([x for x in (semi, brace) if x != -1], default=len(body))
+                        j = (
+                            (find_matching_delim(body, brace, "{", "}") + 1)
+                            if nxt == brace and brace != -1
+                            else (nxt + 1)
                         )
-                        _, param_types = parse_rust_param_types(
-                            fn_params, current_cls=py_cls, class_map=rust_to_py_class
-                        )
-                        params = (
-                            parse_signature_macro(sig_inner, param_types)
-                            if sig_inner is not None
-                            else parse_rust_fn_params(
-                                fn_params,
-                                skip_cls=is_classmethod,
-                                current_cls=py_cls,
-                                class_map=rust_to_py_class,
-                            )
-                        )
-                        cls_spec.members.setdefault(py_name, []).append(
-                            CallableSpec(
-                                name=py_name,
-                                kind=kind,
-                                params=params,
-                                return_type=ret_spec,
-                                is_async=is_async,
-                            )
-                        )
-                else:
-                    semi = body.find(";", m_pos)
-                    brace = body.find("{", m_pos)
-                    nxt = min([x for x in (semi, brace) if x != -1], default=len(body))
-                    j = (
-                        (find_matching_delim(body, brace, "{", "}") + 1)
-                        if nxt == brace and brace != -1
-                        else (nxt + 1)
-                    )
-            i = body_end + 1
-            continue
-
-        if has_pyfunction:
-            if re.match(
-                r"(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|unsafe|const)\s+)*fn\s+",
-                clean[pos:],
-            ):
-                fn_name, fn_params, ret_raw, is_async, i = parse_fn_header(clean, pos)
-                override_name, sig_inner = parse_pyo3_attr(attrs)
-                py_name = override_name or fn_name
-                _, param_types = parse_rust_param_types(fn_params, class_map=rust_to_py_class)
-                params = (
-                    parse_signature_macro(sig_inner, param_types)
-                    if sig_inner is not None
-                    else parse_rust_fn_params(fn_params, class_map=rust_to_py_class)
-                )
-                ret_spec = normalize_rust_type(ret_raw, class_map=rust_to_py_class)
-                rust_fn_to_spec[fn_name] = CallableSpec(
-                    name=py_name,
-                    kind="function",
-                    params=params,
-                    return_type=ret_spec,
-                    is_async=is_async,
-                )
-                continue
-
-        if has_pymodule:
-            fn_m = re.match(r"(?:pub(?:\([^)]*\))?\s+)?fn\s+[A-Za-z_][A-Za-z0-9_]*", clean[pos:])
-            if fn_m:
-                brace = clean.find("{", pos + fn_m.end())
-                body_end = find_matching_delim(clean, brace, "{", "}")
-                mod_body = clean[brace + 1 : body_end]
-                for cm in re.finditer(r"add_class::<\s*([A-Za-z_][A-Za-z0-9_]*)\s*>", mod_body):
-                    exported_classes.add(rust_to_py_class.get(cm.group(1), cm.group(1)))
-                for fm in re.finditer(r"wrap_pyfunction!\(\s*([A-Za-z_][A-Za-z0-9_]*)", mod_body):
-                    exported_functions.add(fm.group(1))
-                for am in re.finditer(r'\.\s*add\s*\(\s*"([^"]+)"\s*,', mod_body):
-                    surface.constants.add(am.group(1))
                 i = body_end + 1
                 continue
 
-        brace = clean.find("{", pos)
-        semi = clean.find(";", pos)
-        nxt = min([x for x in (brace, semi) if x != -1], default=n)
-        i = (find_matching_delim(clean, brace, "{", "}") + 1) if nxt == brace and brace != -1 else (nxt + 1)
+            if has_pyfunction:
+                if re.match(
+                    r"(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|unsafe|const)\s+)*fn\s+",
+                    clean[pos:],
+                ):
+                    fn_name, fn_params, ret_raw, is_async, i = parse_fn_header(clean, pos)
+                    override_name, sig_inner = parse_pyo3_attr(attrs)
+                    py_name = override_name or fn_name
+                    _, param_types = parse_rust_param_types(fn_params, class_map=rust_to_py_class)
+                    params = (
+                        parse_signature_macro(sig_inner, param_types)
+                        if sig_inner is not None
+                        else parse_rust_fn_params(fn_params, class_map=rust_to_py_class)
+                    )
+                    ret_spec = normalize_rust_type(ret_raw, class_map=rust_to_py_class)
+                    rust_fn_to_spec[fn_name] = CallableSpec(
+                        name=py_name,
+                        kind="function",
+                        params=params,
+                        return_type=ret_spec,
+                        is_async=is_async,
+                    )
+                    continue
+
+            if has_pymodule:
+                fn_m = re.match(r"(?:pub(?:\([^)]*\))?\s+)?fn\s+[A-Za-z_][A-Za-z0-9_]*", clean[pos:])
+                if fn_m:
+                    brace = clean.find("{", pos + fn_m.end())
+                    body_end = find_matching_delim(clean, brace, "{", "}")
+                    mod_body = clean[brace + 1 : body_end]
+                    for cm in re.finditer(r"add_class::<\s*([A-Za-z_][A-Za-z0-9_]*)\s*>", mod_body):
+                        exported_classes.add(rust_to_py_class.get(cm.group(1), cm.group(1)))
+                    for fm in re.finditer(r"wrap_pyfunction!\(\s*([A-Za-z_][A-Za-z0-9_]*)", mod_body):
+                        exported_functions.add(fm.group(1))
+                    for am in re.finditer(r'\.\s*add\s*\(\s*"([^"]+)"\s*,', mod_body):
+                        surface.constants.add(am.group(1))
+                    i = body_end + 1
+                    continue
+
+            brace = clean.find("{", pos)
+            semi = clean.find(";", pos)
+            nxt = min([x for x in (brace, semi) if x != -1], default=n)
+            i = (find_matching_delim(clean, brace, "{", "}") + 1) if nxt == brace and brace != -1 else (nxt + 1)
 
     if exported_classes:
         surface.classes = {k: v for k, v in surface.classes.items() if k in exported_classes}
@@ -1103,7 +1139,7 @@ def check_sync(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Check PyO3 Rust bindings match the .pyi stub.")
-    parser.add_argument("--rs", type=Path, default=DEFAULT_RS, help="Path to PyO3 Rust lib.rs")
+    parser.add_argument("--rs", type=Path, default=DEFAULT_RS, help="Path to PyO3 Rust src directory or lib.rs")
     parser.add_argument("--pyi", type=Path, default=DEFAULT_PYI, help="Path to .pyi stub file")
     args = parser.parse_args()
 

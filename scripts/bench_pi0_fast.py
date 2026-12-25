@@ -238,8 +238,10 @@ def _load_frames(path, variant: str, limit) -> list[dict]:
 
 
 def _synthetic_frames(policy, count: int, seed: int) -> list[dict]:
+    from apxinf.policies._runner import runner_contract
+
     rng = np.random.default_rng(seed)
-    size = policy.model.image_size
+    size = runner_contract(policy.model).image_size
     state_dim = int(policy.metadata["state_dim"])
     return [
         {
@@ -426,9 +428,13 @@ def main(policy_loader=None) -> None:
     observations = _observations(policy, frames, args.prompt)
     prepared = [_prepare(policy, observation) for observation in observations]
 
+    from apxinf.policies._runner import runner_infer
+
     def l1(payload):
         rgb, token_ids = payload
-        return handle.infer_action_tokens_rgb(rgb, "nhwc", token_ids, stop_token=stop_token)
+        return runner_infer(
+            handle, rgb, "nhwc", token_ids, return_action_tokens=True, stop_token=stop_token
+        )["action_tokens"]
 
     def l2(observation):
         return policy.infer(observation)["action_tokens"]
@@ -467,9 +473,15 @@ def main(policy_loader=None) -> None:
 
         def fixed(payload, length):
             rgb, token_ids = payload
-            return handle.infer_action_tokens_rgb(
-                rgb, "nhwc", token_ids, stop_token=None, max_new_tokens=length
-            )
+            return runner_infer(
+                handle,
+                rgb,
+                "nhwc",
+                token_ids,
+                return_action_tokens=True,
+                stop_token=None,
+                max_new_tokens=length,
+            )["action_tokens"]
 
         result["fixed_decode"] = _run_fixed(
             fixed, prepared[0], args.decode_lengths, args.samples, args.warmup
@@ -509,7 +521,9 @@ def main(policy_loader=None) -> None:
         if args.full_decode and "l1" in layers:
             def full(payload):
                 rgb, token_ids = payload
-                return handle.infer_action_tokens_rgb(rgb, "nhwc", token_ids)
+                return runner_infer(
+                    handle, rgb, "nhwc", token_ids, return_action_tokens=True
+                )["action_tokens"]
 
             ms, steps = _time_stream(full, prepared, min(args.samples, 5), 1)
             result["full_decode_ms"] = _stats(ms)

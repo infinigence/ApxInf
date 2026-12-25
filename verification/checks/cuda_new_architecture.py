@@ -14,6 +14,15 @@ OPS_ROOT = REPO_ROOT / "crates/apxinf-cuda-new/src/ops"
 MODEL_ROOT = REPO_ROOT / "crates/apxinf-model/src"
 ADAPTER_ROOT = REPO_ROOT / "crates/apxinf-cuda-new/native/adapters"
 
+
+def model_src_roots() -> list[Path]:
+    crates_root = REPO_ROOT / "crates"
+    return sorted(
+        path / "src"
+        for path in crates_root.iterdir()
+        if path.is_dir() and path.name.startswith("apxinf-model") and (path / "src").is_dir()
+    )
+
 PUBLIC_ITEM = re.compile(
     r"^\s*pub(?:\([^)]*\))?\s+"
     r"(?:async\s+|unsafe\s+|const\s+)?"
@@ -103,9 +112,13 @@ def main() -> int:
     for item in sorted(domain_hits):
         errors.append(f"forbidden model-domain name in cuda-new: {item}")
 
+    model_roots = model_src_roots()
+    if not model_roots:
+        errors.append("no crates/apxinf-model*/src directories found")
     model_ffi = re.compile(r"(?:apxinf_cuda_new::)?ffi::abi|apxinf_cuda_new::raw")
-    for path, line, source in matching_lines(MODEL_ROOT, (".rs",), model_ffi):
-        errors.append(f"model layer calls cuda-new FFI directly: {path}:{line}: {source}")
+    for model_root in model_roots:
+        for path, line, source in matching_lines(model_root, (".rs",), model_ffi):
+            errors.append(f"model layer calls cuda-new FFI directly: {path}:{line}: {source}")
 
     adapter_kernel = re.compile(r"\b__global__\b")
     for path, line, source in matching_lines(

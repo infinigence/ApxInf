@@ -11,6 +11,7 @@ from typing import Any, Mapping, Optional, Sequence, Tuple
 import numpy as np
 
 from ...processors.transforms import has_key, lookup_key
+from .._runner import reset_runner_sampling, runner_contract, runner_infer
 from ..registry import register_policy
 
 __all__ = ["SmolVlaPolicy"]
@@ -145,33 +146,34 @@ class SmolVlaPolicy:
         self.state_key = state_key
         self.prompt_key = prompt_key
 
-        if not self.image_keys or len(self.image_keys) != model_runner.num_views:
+        contract = runner_contract(model_runner)
+        if not self.image_keys or len(self.image_keys) != contract.num_views:
             raise ValueError(
-                f"SmolVlaPolicy requires {model_runner.num_views} image keys, "
+                f"SmolVlaPolicy requires {contract.num_views} image keys, "
                 f"got {len(self.image_keys)}"
             )
         if self.state_mean.shape != self.state_std.shape:
             raise ValueError("SmolVLA state mean/std shapes differ")
         if self.action_mean.shape != self.action_std.shape:
             raise ValueError("SmolVLA action mean/std shapes differ")
-        if self.action_mean.size != model_runner.action_dim:
+        if self.action_mean.size != contract.action_dim:
             raise ValueError(
                 f"SmolVLA action stats have {self.action_mean.size} values, "
-                f"expected {model_runner.action_dim}"
+                f"expected {contract.action_dim}"
             )
 
         self.metadata = {
             "model_type": "smolvla",
-            "model_variant": getattr(model_runner, "model_variant", "bf16"),
+            "model_variant": getattr(contract, "model_variant", "bf16"),
             "image_keys": list(self.image_keys),
             "state_key": self.state_key,
             "prompt_key": self.prompt_key,
-            "action_horizon": int(model_runner.action_horizon),
-            "action_dim": int(model_runner.action_dim),
+            "action_horizon": int(contract.action_horizon),
+            "action_dim": int(contract.action_dim),
             "state_dim": int(self.state_mean.size),
-            "num_views": int(model_runner.num_views),
-            "image_size": int(model_runner.image_size),
-            "max_token_len": int(model_runner.max_token_len),
+            "num_views": int(contract.num_views),
+            "image_size": int(contract.image_size),
+            "max_token_len": int(contract.max_token_len),
             **(dict(metadata) if metadata else {}),
         }
 
@@ -195,11 +197,13 @@ class SmolVlaPolicy:
     ) -> "SmolVlaPolicy":
         if model_variant not in ("bf16", "fp16"):
             raise ValueError("SmolVlaPolicy model_variant must be bf16 or fp16")
-        if action_dim is not None and model_runner is not None and action_dim != model_runner.action_dim:
-            raise ValueError(
-                f"SmolVlaPolicy action_dim={action_dim} conflicts with model "
-                f"action_dim={model_runner.action_dim}"
-            )
+        if action_dim is not None and model_runner is not None:
+            runner_action_dim = runner_contract(model_runner).action_dim
+            if action_dim != runner_action_dim:
+                raise ValueError(
+                    f"SmolVlaPolicy action_dim={action_dim} conflicts with model "
+                    f"action_dim={runner_action_dim}"
+                )
         model_dir = Path(model_dir)
         if model_runner is None:
             try:
@@ -215,7 +219,7 @@ class SmolVlaPolicy:
             )
             if not checkpoint.is_file():
                 checkpoint = model_dir
-            model_runner = apxinf_py.ModelRunner.load(
+            model_runner = apxinf_py.ActionRunner.load(
                 "smolvla_libero",
                 checkpoint,
                 device=device,
@@ -225,6 +229,8 @@ class SmolVlaPolicy:
                 autotune=bool(autotune),
                 model_variant=model_variant,
             )
+        else:
+            reset_runner_sampling(model_runner, int(seed))
 
         tokenizer = _SmolVlaTokenizer(_resolve_file(model_dir, "tokenizer.json"))
         state_file = _resolve_file(
@@ -233,10 +239,11 @@ class SmolVlaPolicy:
         action_file = _resolve_file(
             model_dir, "policy_postprocessor_step_0_unnormalizer_processor.safetensors"
         )
+        contract = runner_contract(model_runner)
         resolved_image_keys = tuple(
             image_keys
             if image_keys is not None
-            else _default_image_keys(model_dir, model_runner.num_views)
+            else _default_image_keys(model_dir, contract.num_views)
         )
         return cls(
             model_runner,
@@ -273,35 +280,28 @@ class SmolVlaPolicy:
         rgb = self._rgb(observation)
         state = self._state(lookup_key(observation, self.state_key))
         selected_noise = None
+        contract = runner_contract(self.model_runner)
+        expected = (contract.action_horizon, contract.action_dim)
         if noise is not None:
             selected_noise = np.ascontiguousarray(noise, dtype=np.float32)
-            expected = (self.model_runner.action_horizon, self.model_runner.action_dim)
             if selected_noise.shape != expected:
                 raise ValueError(
                     f"SmolVlaPolicy noise shape {selected_noise.shape} != {expected}"
                 )
 
         model_started = time.perf_counter()
-        runner_method = (
-            self.model_runner.infer_rgb_profiled
-            if profile
-            else self.model_runner.infer_rgb
-        )
-        runner_result = runner_method(
+        runner_result = runner_infer(
+            self.model_runner,
             rgb,
             "nhwc",
             token_ids,
-            selected_noise,
+            noise=selected_noise,
             state=state,
+            profile=profile,
         )
-        if profile:
-            normalized, phase_profile = runner_result
-            normalized = np.asarray(normalized, dtype=np.float32)
-        else:
-            normalized = np.asarray(runner_result, dtype=np.float32)
-            phase_profile = None
+        normalized = np.asarray(runner_result["actions"], dtype=np.float32)
+        phase_profile = runner_result.get("profile") if profile else None
         model_ms = (time.perf_counter() - model_started) * 1000.0
-        expected = (self.model_runner.action_horizon, self.model_runner.action_dim)
         if normalized.shape != expected:
             raise ValueError(
                 f"SmolVLA returned action shape {normalized.shape}, expected {expected}"
@@ -329,11 +329,11 @@ class SmolVlaPolicy:
 
     @property
     def action_dim(self) -> int:
-        return int(self.model_runner.action_dim)
+        return int(runner_contract(self.model_runner).action_dim)
 
     @property
     def action_horizon(self) -> int:
-        return int(self.model_runner.action_horizon)
+        return int(runner_contract(self.model_runner).action_horizon)
 
     def close(self) -> None:
         close = getattr(self.model_runner, "close", None)
@@ -344,7 +344,7 @@ class SmolVlaPolicy:
         if not isinstance(prompt, str):
             raise TypeError(f"SmolVLA prompt must be a string, got {type(prompt)!r}")
         text = prompt if prompt.endswith("\n") else f"{prompt}\n"
-        tokens = self.tokenizer.encode(text)[: self.model_runner.max_token_len]
+        tokens = self.tokenizer.encode(text)[: runner_contract(self.model_runner).max_token_len]
         if not tokens:
             raise ValueError("SmolVLA tokenized prompt is empty")
         return np.asarray(tokens, dtype=np.uint32)
@@ -353,7 +353,7 @@ class SmolVlaPolicy:
         from PIL import Image
 
         frames = []
-        target = self.model_runner.image_size
+        target = runner_contract(self.model_runner).image_size
         for key in self.image_keys:
             image = np.asarray(lookup_key(observation, key))
             if image.ndim != 3 or 3 not in image.shape:

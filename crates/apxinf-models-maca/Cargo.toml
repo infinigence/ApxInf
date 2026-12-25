@@ -1,0 +1,19 @@
+[package]
+name = "apxinf-models-maca"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "MetaX MACA model implementations (maca_pi05)."
+
+[dependencies]
+apxinf-core = { path = "../apxinf-core" }
+apxinf-loader = { path = "../apxinf-loader" }
+apxinf-maca = { path = "../apxinf-maca" }
+apxinf-model-api = { path = "../apxinf-model-api" }
+half = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+
+[dev-dependencies]
+tempfile = "3"

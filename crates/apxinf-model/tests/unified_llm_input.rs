@@ -109,7 +109,7 @@ fn load_generation_config_test_vla(
     _backend: Arc<dyn Backend>,
     _options: &LoadOptions,
 ) -> Result<LoadedModel> {
-    Ok(LoadedModel::Vla(Box::new(DummyVlaModel)))
+    Ok(LoadedModel::Action(Box::new(DummyVlaModel)))
 }
 
 #[derive(Default)]

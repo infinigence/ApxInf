@@ -1,5 +1,5 @@
 // Compile the same policy without requiring the native MLX backend.
-#[path = "../src/metal_qwen3_tts/decode.rs"]
+#[path = "../../apxinf-models-mlx/src/metal_qwen3_tts/decode.rs"]
 mod decode;
 
 #[test]

@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use apxinf_core::{DType, Device, RngKey};
 use apxinf_model::pi05::GemmaVariantConfig;
 use apxinf_model::{
-    register_builtin_models, registry, AutoModel, ImageLayout, LoadOptions, Observation,
-    Pi05Config, VisionObservation, VlaRequest,
+    register_builtin_models, registry, ActionRequest, AutoModel, ImageLayout, LoadOptions,
+    Observation, Pi05Config, VisionObservation,
 };
 
 fn tiny_pi05_config() -> Pi05Config {
@@ -117,7 +117,7 @@ fn cpu_pi05_loads_via_auto_model_and_rejects_unsupported_load_options() {
     let fixture = tiny_pi05_fixture_dir();
     let loaded = AutoModel::load_model(Device::Cpu, &fixture, &cpu_fixture_options())
         .expect("tiny pi05_cpu fixture should load through AutoModel");
-    let vla = loaded.vla().expect("loaded pi05 must expose VLA runtime");
+    let action = loaded.action().expect("loaded pi05 must expose ActionRuntime");
 
     let obs = Observation {
         vision: VisionObservation::RgbU8 {
@@ -128,11 +128,18 @@ fn cpu_pi05_loads_via_auto_model_and_rejects_unsupported_load_options() {
         state: None,
         action_mask: None,
     };
-    let out = vla
-        .infer_host_f32(&VlaRequest::generated(&obs, RngKey::new(3, 1, 4)))
+    let out = action
+        .infer_host_f32(&ActionRequest::generated(&obs, RngKey::new(3, 1, 4)))
         .expect("CPU PI0.5 public entry smoke inference should succeed");
     assert_eq!(out.len(), 9);
     assert!(out.iter().all(|v| v.is_finite()));
+
+    // Unknown family_overrides must fail closed.
+    let mut bad_override = cpu_fixture_options();
+    bad_override
+        .family_overrides
+        .insert("unknown_key".into(), "1".into());
+    assert!(AutoModel::load_model(Device::Cpu, &fixture, &bad_override).is_err());
 
     // Invalid or unsupported LoadOptions must fail explicitly, never silently fall back.
     let mut bad_variant = cpu_fixture_options();
@@ -160,4 +167,37 @@ fn cpu_pi05_loads_via_auto_model_and_rejects_unsupported_load_options() {
     let mut bad_calib = cpu_fixture_options();
     bad_calib.calibration_path = Some(PathBuf::from("/tmp/calibration.json"));
     assert!(AutoModel::load_model(Device::Cpu, &fixture, &bad_calib).is_err());
+}
+
+#[test]
+fn auto_model_rejects_unknown_family_overrides_uniformly_across_devices() {
+    let fixture = tiny_pi05_fixture_dir();
+    let cases = [
+        (Device::Cpu, "pi05"),
+        (Device::Cpu, "llama"),
+        (Device::Cpu, "qwen3vl"),
+        (Device::Cuda(0), "pi05"),
+        (Device::Cuda(0), "walloss"),
+        (Device::Cuda(0), "molmoact2"),
+        (Device::Cuda(0), "d3"),
+        (Device::Hip(0), "pi05"),
+        (Device::Dcu(0), "pi05"),
+        (Device::Maca(0), "pi05"),
+        (Device::Metal(0), "metal_qwen3"),
+    ];
+    for (device, model_name) in cases {
+        let mut opts = LoadOptions {
+            model_name: Some(model_name.into()),
+            ..LoadOptions::default()
+        };
+        opts.family_overrides
+            .insert("unknown_key".into(), "1".into());
+        let err = AutoModel::load_model(device, &fixture, &opts)
+            .err()
+            .unwrap_or_else(|| panic!("{model_name} on {device:?} must reject family_overrides"));
+        assert!(
+            err.to_string().contains("family_overrides"),
+            "{model_name} on {device:?} gave non-uniform error: {err}"
+        );
+    }
 }

@@ -9,6 +9,7 @@ so this test skips unless the loaded model_variant is bf16.
 
 import os
 
+import apxinf_py
 import numpy as np
 import pytest
 
@@ -32,24 +33,25 @@ def patchify_bf16(rgb_nhwc: np.ndarray, patch_size: int) -> np.ndarray:
 
 
 def test_l0_l1_consistency(model):
-    if model.model_variant != "bf16":
+    contract = model.contract()
+    if contract.model_variant != "bf16":
         pytest.skip("L0/L1 exact consistency reference is defined for bf16 only")
 
     rng = np.random.default_rng(1234)
     rgb = rng.integers(
-        0, 256, size=(model.num_views, model.image_size, model.image_size, 3), dtype=np.uint8
+        0, 256, size=(contract.num_views, contract.image_size, contract.image_size, 3), dtype=np.uint8
     )
     tokens = make_tokens(model)
     noise = make_noise(model, seed=7)
 
-    patches = np.ascontiguousarray(patchify_bf16(rgb, model.patch_size), dtype=np.float32)
+    patches = np.ascontiguousarray(patchify_bf16(rgb, contract.patch_size), dtype=np.float32)
     assert patches.shape == (
-        model.num_views * model.patches_per_view,
-        3 * model.patch_size * model.patch_size,
+        contract.num_views * contract.patches_per_view,
+        3 * contract.patch_size * contract.patch_size,
     )
 
-    action_l0 = model._infer_patches(patches, tokens, noise)
-    action_l1 = model.infer_rgb(np.ascontiguousarray(rgb), "nhwc", tokens, noise)
+    action_l0 = apxinf_py._ActionDiagnostics(model).infer_patches(patches, tokens, noise)
+    action_l1 = model.infer(np.ascontiguousarray(rgb), "nhwc", tokens, noise=noise)["actions"]
 
     atol = float(os.environ.get("APXINF_PI05_CONSISTENCY_ATOL", "2e-3"))
     np.testing.assert_allclose(action_l0, action_l1, atol=atol, rtol=0.0)

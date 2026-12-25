@@ -1,0 +1,19 @@
+[package]
+name = "apxinf-models-hip"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "AMD ROCm/HIP model implementations (hip_pi05, hip_gr00t)."
+
+[dependencies]
+apxinf-core = { path = "../apxinf-core" }
+apxinf-hip = { path = "../apxinf-hip" }
+apxinf-loader = { path = "../apxinf-loader" }
+apxinf-model-api = { path = "../apxinf-model-api" }
+half = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+
+[dev-dependencies]
+tempfile = "3"

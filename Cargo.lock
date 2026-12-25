@@ -217,8 +217,131 @@ dependencies = [
  "apxinf-loader",
  "apxinf-maca",
  "apxinf-mlx",
+ "apxinf-model-api",
+ "apxinf-models-cpu",
+ "apxinf-models-cuda",
+ "apxinf-models-dcu",
+ "apxinf-models-hip",
+ "apxinf-models-maca",
+ "apxinf-models-mlx",
  "apxinf-tokenizer",
  "flate2",
+ "half",
+ "image",
+ "prost",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
+name = "apxinf-model-api"
+version = "0.1.0"
+dependencies = [
+ "apxinf-core",
+ "apxinf-loader",
+ "half",
+ "once_cell",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "apxinf-models-cpu"
+version = "0.1.0"
+dependencies = [
+ "apxinf-core",
+ "apxinf-cpu",
+ "apxinf-cuda-new",
+ "apxinf-loader",
+ "apxinf-model-api",
+ "half",
+ "once_cell",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "apxinf-models-cuda"
+version = "0.1.0"
+dependencies = [
+ "apxinf-core",
+ "apxinf-cpu",
+ "apxinf-cuda-new",
+ "apxinf-loader",
+ "apxinf-model-api",
+ "apxinf-tokenizer",
+ "flate2",
+ "half",
+ "image",
+ "once_cell",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "apxinf-models-dcu"
+version = "0.1.0"
+dependencies = [
+ "apxinf-core",
+ "apxinf-dcu",
+ "apxinf-loader",
+ "apxinf-model-api",
+ "half",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "apxinf-models-hip"
+version = "0.1.0"
+dependencies = [
+ "apxinf-core",
+ "apxinf-hip",
+ "apxinf-loader",
+ "apxinf-model-api",
+ "half",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "apxinf-models-maca"
+version = "0.1.0"
+dependencies = [
+ "apxinf-core",
+ "apxinf-loader",
+ "apxinf-maca",
+ "apxinf-model-api",
+ "half",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "apxinf-models-mlx"
+version = "0.1.0"
+dependencies = [
+ "apxinf-core",
+ "apxinf-coreml",
+ "apxinf-loader",
+ "apxinf-mlx",
+ "apxinf-model-api",
+ "apxinf-tokenizer",
  "half",
  "image",
  "once_cell",

@@ -85,6 +85,11 @@ def checks() -> list[Check]:
             cmd=("bash", str(REPO_ROOT / "verification/checks/model_family_boundaries.sh")),
         ),
         Check(
+            name="model-coverage-docs",
+            category="static",
+            cmd=(py, str(REPO_ROOT / "scripts/generate_model_coverage.py"), "--check"),
+        ),
+        Check(
             name="verification-self-tests",
             category="self-tests",
             cmd=(
@@ -196,20 +201,55 @@ def checks() -> list[Check]:
             cmd=("cargo", "check", "--locked", "-p", "apxinf", "--no-default-features"),
         ),
         Check(
-            name="rust-model-lib-fast",
+            name="rust-model-api-tests",
+            category="rust",
+            cmd=("cargo", "test", "--locked", "-p", "apxinf-model-api"),
+        ),
+        Check(
+            name="rust-models-cpu-tests",
+            category="rust",
+            cmd=("cargo", "test", "--locked", "-p", "apxinf-models-cpu", "--lib"),
+        ),
+        Check(
+            name="rust-models-cuda-cpu-tests",
             category="rust",
             cmd=(
                 "cargo",
                 "test",
                 "--locked",
                 "-p",
-                "apxinf-model",
+                "apxinf-models-cuda",
                 "--no-default-features",
                 "--lib",
                 "--",
                 "--skip",
                 "pi05::weights::host::tests::synthetic_weights_",
             ),
+        ),
+        Check(
+            name="rust-models-hip-tests",
+            category="rust",
+            cmd=("cargo", "test", "--locked", "-p", "apxinf-models-hip", "--lib"),
+        ),
+        Check(
+            name="rust-models-dcu-check",
+            category="rust",
+            cmd=("cargo", "check", "--locked", "-p", "apxinf-models-dcu", "--lib", "--tests"),
+        ),
+        Check(
+            name="rust-models-maca-check",
+            category="rust",
+            cmd=("cargo", "check", "--locked", "-p", "apxinf-models-maca", "--lib", "--tests"),
+        ),
+        Check(
+            name="rust-models-mlx-check",
+            category="rust",
+            cmd=("cargo", "check", "--locked", "-p", "apxinf-models-mlx", "--lib", "--tests"),
+        ),
+        Check(
+            name="rust-model-lib-fast",
+            category="rust",
+            cmd=("cargo", "test", "--locked", "-p", "apxinf-model", "--no-default-features", "--lib"),
         ),
         Check(
             name="rust-model-integration",
@@ -227,6 +267,8 @@ def checks() -> list[Check]:
                 "unified_llm_input",
                 "--test",
                 "public_entry_contracts",
+                "--test",
+                "direct_backend_construction",
                 "--test",
                 "model_family_boundaries",
                 "--test",
@@ -262,15 +304,50 @@ def checks() -> list[Check]:
                     category="rust",
                     cmd=("cargo", "check", "--locked", "--features", "mlx-signpost"),
                 ),
+                Check(
+                    name="rust-models-mlx-native-check",
+                    category="rust",
+                    cmd=(
+                        "cargo",
+                        "check",
+                        "--locked",
+                        "-p",
+                        "apxinf-models-mlx",
+                        "--features",
+                        "native",
+                        "--lib",
+                        "--tests",
+                    ),
+                ),
             ]
         )
 
     items.extend(
         [
             Check(
+                name="rust-cuda-new-build-sources",
+                category="rust",
+                cmd=("cargo", "test", "--locked", "-p", "apxinf-cuda-new", "--test", "build_sources"),
+            ),
+            Check(
                 name="rust-cuda-new-tests-check",
                 category="rust",
                 cmd=("cargo", "check", "--locked", "-p", "apxinf-cuda-new", "--tests"),
+            ),
+            Check(
+                name="rust-models-cuda-check",
+                category="rust",
+                cmd=(
+                    "cargo",
+                    "check",
+                    "--locked",
+                    "-p",
+                    "apxinf-models-cuda",
+                    "--features",
+                    "cuda",
+                    "--lib",
+                    "--tests",
+                ),
             ),
             Check(
                 name="rust-model-cuda-check",

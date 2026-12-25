@@ -117,7 +117,7 @@ nor the Python FlashInfer package.
 ```bash
 bash crates/apxinf-maca/tests/sdk_rebuild.sh
 cargo test --locked -p apxinf-maca --lib
-cargo test --locked --release -p apxinf-model --features maca --lib maca_pi05
+cargo test --locked --release -p apxinf-models-maca --lib maca_pi05
 cargo test --locked --release -p apxinf-model --features maca \
   --test maca_pi05 -- --ignored --nocapture
 APXINF_PI05_CHECKPOINT="$CKPT" APXINF_PI05_DEVICE=maca:0 APXINF_PI05_MODEL_VARIANT=bf16 \

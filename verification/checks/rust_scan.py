@@ -2,7 +2,7 @@
 """Deterministic Rust lexical scanner, delimiter matcher, and cfg(test) module stripper.
 
 Intentionally contains no heuristic Rust grammar/statement/match-arm parser:
-- `crates/apxinf-model/src/lib.rs` enforces `#![cfg_attr(not(test), deny(unsafe_code))]`
+- `crates/apxinf-model*/src/lib.rs` enforces `#![cfg_attr(not(test), deny(unsafe_code))]`
   in `rustc` itself for compiled features.
 - Static Python gates strip test-only code strictly from `#[cfg(test)] mod <name> { ... }`
   blocks (and `tests/` / `*_test.rs` files), leaving inline `#[cfg(test)]` statements,

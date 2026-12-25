@@ -121,7 +121,7 @@ Run the maintained CPU checks without external BLAS:
 
 ```bash
 cargo test -p apxinf-cpu --lib
-cargo test -p apxinf-model --lib cpu_pi05::
+cargo test -p apxinf-models-cpu --lib cpu_pi05::
 cargo test -p apxinf-model --test cpu_pi05
 ```
 

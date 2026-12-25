@@ -1,5 +1,7 @@
 /target
 models/
+# `doc/models/` holds maintained model-coverage metadata, not downloaded weights.
+!doc/models/
 nsys/
 *.nsys-rep
 

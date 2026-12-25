@@ -13,6 +13,8 @@ mod cuda_arch;
 mod gemm_fingerprint;
 #[path = "build_support/nvcc_build.rs"]
 mod nvcc_build;
+#[path = "build_support/sources.rs"]
+mod sources;
 
 use cuda_arch::{
     gencode_args, is_cutlass_sm100_family, select_cuda_arch, target_features, ArchSelection,
@@ -277,6 +279,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build_support/attention_fingerprint.rs");
     println!("cargo:rerun-if-changed=build_support/conv3d_fingerprint.rs");
     println!("cargo:rerun-if-changed=build_support/gemm_fingerprint.rs");
+    println!("cargo:rerun-if-changed=build_support/sources.rs");
 
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let native = manifest.join("native");
@@ -289,6 +292,7 @@ fn main() {
         rerun_tree(directory);
     }
     rerun_tree(&native);
+    sources::emit_rerun_dirs(&native);
 
     let cuda = env::var("CUDA_PATH")
         .or_else(|_| env::var("CUDA_HOME"))
@@ -402,122 +406,7 @@ fn main() {
     write_arch_header(&out, &selection);
 
     let adapters = native.join("adapters");
-    let mut generic_sources = [
-        "runtime.cpp",
-        "gemm/candidates.cpp",
-        "gemm/tuning_key.cpp",
-        "../framework/tuning_db.cpp",
-        "gemm/autotune.cpp",
-        "gemm/reference.cpp",
-        "gemm/execution.cpp",
-        "gemm/providers/cublas.cu",
-        "gemm/providers/cublaslt.cu",
-        "gemm/providers/cutlass.cu",
-        "gemm/providers/custom.cu",
-        "gemm/providers/weight_only.cpp",
-        "gemm/providers/pairwise_bf16.cu",
-        "attention/candidates.cpp",
-        "attention/tuning_key.cpp",
-        "attention/autotune.cpp",
-        "attention/execution.cpp",
-        "attention/gates.cpp",
-        "attention/providers/custom.cu",
-        "attention/staged_bf16.cu",
-        "attention/materialized_bf16.cu",
-        "attention/providers/wide_bf16.cu",
-        "elementwise/ops.cpp",
-        "cache/ops.cpp",
-        "code2wav/ops.cpp",
-        "pointwise/fixed_bf16.cu",
-        "activation/fixed_bf16.cu",
-        "activation/fixed_decode.cu",
-        "activation/fixed_f16.cu",
-        "activation/fixed_swiglu_bf16.cu",
-        "attention/fixed_bf16.cu",
-        "attention/fixed_decode.cu",
-        "attention/fixed_f16.cu",
-        "cache/fixed_decode.cu",
-        "cache/write_token.cu",
-        "elementwise/fixed_bf16.cu",
-        "elementwise/fixed_decode.cu",
-        "elementwise/fixed_f16.cu",
-        "elementwise/fixed_rows.cu",
-        "attention/gates_rounded_bf16.cu",
-        "embedding/fixed_bf16.cu",
-        "embedding/fixed_decode.cu",
-        "embedding/sinusoidal_table.cu",
-        "gemm/gemv.cpp",
-        "gdn/fixed.cu",
-        "norm/fixed_bf16.cu",
-        "norm/warp_welford.cu",
-        "norm/fixed_decode.cu",
-        "norm/fixed_f16.cu",
-        "norm/fixed_gated_bf16.cu",
-        "norm/fused_bf16.cu",
-        "preprocess/fixed_bf16.cu",
-        "preprocess/fixed_f16.cu",
-        "preprocess/planning_bf16.cu",
-        "quantization/fixed_bf16.cu",
-        "quantization/per_tensor.cpp",
-        "rope/fixed_bf16.cu",
-        "rope/fixed_decode.cu",
-        "rope/fixed_f16.cu",
-        "rope/interleaved.cu",
-        "rope/qkv_bf16.cu",
-        "rope/partial.cpp",
-        "preprocess/ops.cpp",
-        "gdn/execution.cpp",
-        "sampling/argmax.cpp",
-        "conv/ops.cpp",
-        "sampling/suppress_bf16.cu",
-        "sampling/launch.cu",
-        "conv1d/fixed_f32.cu",
-        "sampling/exponential_race.cu",
-        "norm/launch.cu",
-        "norm/welford4.cu",
-        "pointwise/launch.cu",
-        "pointwise/gelu_tanh_exp2.cu",
-        "rope/launch.cu",
-        "rope/staged_fp32.cu",
-        "gather/launch.cu",
-        "quantization/launch.cu",
-        "volume.cu",
-        "conv3d.cu",
-        "conv2d.cu",
-        "whisper_frontend.cu",
-        "qk_norm_rope.cu",
-        "recurrence.cu",
-        "reduction.cu",
-        "tensor_metadata.cu",
-        "prefetch/l2_prefetch.cu",
-        "graph_switch.cu",
-    ]
-    .map(|source| adapters.join(source))
-    .to_vec();
-    generic_sources.push(native.join("kernels/custom/norm_weight_offset.cu"));
-    generic_sources.push(native.join("kernels/custom/pointwise_ops.cu"));
-    generic_sources.push(native.join("kernels/custom/quantization_ops.cu"));
-    generic_sources.push(native.join("kernels/custom/gemv.cu"));
-    generic_sources.push(native.join("kernels/custom/nvfp4_weight_gemv.cu"));
-    generic_sources.push(native.join("kernels/custom/elementwise_ops.cu"));
-    generic_sources.push(native.join("kernels/custom/cache_ops.cu"));
-    generic_sources.push(native.join("kernels/custom/quant_ops.cu"));
-    generic_sources.push(native.join("kernels/rope/multimodal.cu"));
-    generic_sources.push(native.join("kernels/custom/preprocess_ops.cu"));
-    generic_sources.push(native.join("kernels/custom/gdn_ops.cu"));
-    generic_sources.push(native.join("kernels/flashinfer_gdn/flashinfer_gdn_tma.cpp"));
-    generic_sources.push(native.join("kernels/custom/rope_partial.cu"));
-    generic_sources.push(native.join("kernels/custom/norm_head.cu"));
-    generic_sources.push(native.join("kernels/custom/attention_gates.cu"));
-    generic_sources.push(native.join("kernels/custom/gather_embedding.cu"));
-    generic_sources.push(native.join("kernels/custom/sampling_argmax.cu"));
-    generic_sources.push(native.join("kernels/custom/code2wav_ops.cu"));
-    generic_sources.push(native.join("adapters/conv1d/launch.cu"));
-    generic_sources.push(native.join("adapters/moe.cu"));
-    generic_sources.push(native.join("kernels/moe/routed.cu"));
-    generic_sources.push(native.join("adapters/relative_attention/launch.cu"));
-    generic_sources.push(native.join("kernels/custom/conv_ops.cu"));
-    generic_sources.push(native.join("tests/framework_backend.cu"));
+    let mut generic_sources = sources::discover_generic_sources(&native);
     let cutlass_root = native.join("kernels/cutlass");
     let fa2_root = native.join("kernels/fa2");
     let fa2_compat_root = native.join("kernels/fa2_compat");
@@ -618,8 +507,8 @@ fn main() {
     // Always compiled: without APXINF_ATTENTION_FA2 the translation unit is
     // only the extern "C" direct-dispatch stubs (strong symbols in the same
     // TU — a weak stub beside a strong member does not link correctly out of
-    // a static archive).
-    generic_sources.push(adapters.join("attention/providers/fa2.cpp"));
+    // a static archive). `adapters/attention/providers/fa2.cpp` is already
+    // included by `sources::discover_generic_sources(&native)`.
     let mut fa2_sources = Vec::new();
     if has_fa2 {
         fa2_sources.extend(
@@ -657,6 +546,15 @@ fn main() {
     }
     let patched_fa2_root =
         (!fa2_e4m3_sources.is_empty()).then(|| stage_patched_fa2(&native, &fa2_root, &out));
+    sources::verify_no_overlap(&[
+        ("generic", &generic_sources),
+        ("cutlass", &cutlass_sources),
+        ("sm110", &sm110_sources),
+        ("cutlass_sm87", &cutlass_sm87_sources),
+        ("cutlass_sm89", &cutlass_sm89_sources),
+        ("fa2", &fa2_sources),
+        ("fa2_e4m3", &fa2_e4m3_sources),
+    ]);
     let missing_sources = generic_sources
         .iter()
         .chain(&cutlass_sources)

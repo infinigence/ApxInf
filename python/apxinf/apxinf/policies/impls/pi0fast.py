@@ -53,6 +53,7 @@ from ...calibration import CalibrationContext, CalibrationPlan
 from ...processors import ImageStack, ParseImage, Pipeline, ResizeWithPadNoAntialias
 from ...processors.tokenize import discretize_state
 from ...processors.transforms import OBSERVATION, PROMPT, RGB, lookup_key
+from .._runner import runner_calibrator, runner_contract, runner_infer
 from ..base import VIEW_SLOTS
 from ..registry import register_policy
 
@@ -439,14 +440,15 @@ class Pi0FastPolicy:
         self.metadata = {**self._derived_metadata(), **self._extra_metadata}
 
     def _derived_metadata(self) -> dict:
+        contract = runner_contract(self.model)
         return {
             "model_type": "pi0_fast",
             "action_horizon": self._action_horizon,
             "action_dim": self._action_dim,
             "state_dim": int(self.state_mean.size),
             "max_state_dim": self.max_state_dim,
-            "image_size": [self.model.image_size, self.model.image_size],
-            "num_views": self.model.num_views,
+            "image_size": [contract.image_size, contract.image_size],
+            "num_views": contract.num_views,
             "image_keys": list(self.image_keys),
             "state_key": self.state_key,
             "prompt_key": self.prompt_key,
@@ -546,7 +548,7 @@ class Pi0FastPolicy:
             import apxinf_py
 
             path = str(checkpoint) if checkpoint is not None else str(model_dir / "model.safetensors")
-            model = apxinf_py.ModelRunner.load(
+            model = apxinf_py.ActionRunner.load(
                 "pi0_fast-cuda", path, device=device, model_variant=model_variant,
                 sampling_seed=int(seed), autotune=bool(autotune),
                 **({"tactics": str(tactics)} if tactics is not None else {}),
@@ -556,20 +558,21 @@ class Pi0FastPolicy:
                 **({"calibration": str(calibration)} if calibration is not None else {}),
             )
 
-        if num_views is not None and int(num_views) != int(model.num_views):
+        contract = runner_contract(model)
+        if num_views is not None and int(num_views) != int(contract.num_views):
             raise ValueError(
                 f"Pi0FastPolicy.from_pretrained: num_views={num_views} but the "
-                f"checkpoint serves {model.num_views} cameras; π0-FAST takes its view "
+                f"checkpoint serves {contract.num_views} cameras; π0-FAST takes its view "
                 "count from the checkpoint's config.json"
             )
 
         resolved_image_keys = tuple(
-            image_keys if image_keys is not None else _default_image_keys(model.num_views)
+            image_keys if image_keys is not None else _default_image_keys(contract.num_views)
         )
-        if len(resolved_image_keys) != int(model.num_views):
+        if len(resolved_image_keys) != int(contract.num_views):
             raise ValueError(
                 f"Pi0FastPolicy.from_pretrained: {len(resolved_image_keys)} image_keys "
-                f"{list(resolved_image_keys)} for {model.num_views} model views. Supply "
+                f"{list(resolved_image_keys)} for {contract.num_views} model views. Supply "
                 "one wire key per camera slot, in slot order."
             )
         if state_key is None:
@@ -641,7 +644,7 @@ class Pi0FastPolicy:
         image_pipeline = image_pipeline or Pipeline(
             [
                 ("parse", ParseImage()),
-                ("resize", ResizeWithPadNoAntialias(int(model.image_size))),
+                ("resize", ResizeWithPadNoAntialias(int(contract.image_size))),
             ]
         )
         return cls(
@@ -656,7 +659,7 @@ class Pi0FastPolicy:
                 [
                     (
                         "image_stack",
-                        ImageStack(image_pipeline, resolved_image_keys, int(model.image_size)),
+                        ImageStack(image_pipeline, resolved_image_keys, int(contract.image_size)),
                     )
                 ]
             ),
@@ -668,7 +671,7 @@ class Pi0FastPolicy:
             fast_skip_tokens=int(config.get("fast_skip_tokens", _DEFAULT_FAST_SKIP_TOKENS)),
             max_state_dim=int(config.get("max_state_dim", _DEFAULT_MAX_STATE_DIM)),
             max_action_tokens=int(config.get("max_action_tokens", _DEFAULT_MAX_ACTION_TOKENS)),
-            metadata={"model_variant": getattr(model, "model_variant", None) or ("bf16" if model_variant == "auto" else model_variant), **(dict(metadata) if metadata else {})},
+            metadata={"model_variant": getattr(contract, "model_variant", None) or ("bf16" if model_variant == "auto" else model_variant), **(dict(metadata) if metadata else {})},
         )
 
     # --- inference ---------------------------------------------------------
@@ -739,9 +742,14 @@ class Pi0FastPolicy:
         # returns the identical chunk while skipping ~90% of the autoregressive
         # steps (the terminator lands at token 12-30 of 256 on LIBERO frames).
         tokens = np.asarray(
-            self.model.infer_action_tokens_rgb(
-                rgb, "nhwc", token_ids, stop_token=int(self.tokenizer.pipe_token_id)
-            ),
+            runner_infer(
+                self.model,
+                rgb,
+                "nhwc",
+                token_ids,
+                return_action_tokens=True,
+                stop_token=int(self.tokenizer.pipe_token_id),
+            )["action_tokens"],
             dtype=np.uint32,
         )
         model_ms = (time.perf_counter() - model_started) * 1000.0
@@ -782,7 +790,8 @@ class Pi0FastPolicy:
 
     def calibration_plan(self) -> CalibrationPlan:
         """Return the stable sites selected by the native FP8 execution plan."""
-        native_plan = getattr(self.model, "_calibration_plan", None)
+        calibrator = runner_calibrator(self.model)
+        native_plan = getattr(calibrator, "calibration_plan", None)
         if not callable(native_plan):
             raise RuntimeError("the loaded model does not expose an FP8 calibration plan")
         return CalibrationPlan.runtime_validated_sites(
@@ -816,7 +825,8 @@ class Pi0FastPolicy:
         token_ids = self._prompt_ids(observation, prompt)
         data = self.input_pipeline({OBSERVATION: observation, PROMPT: prompt})
         rgb = data[RGB]
-        collect = getattr(self.model, "_calibrate_tokens_rgb", None)
+        calibrator = runner_calibrator(self.model)
+        collect = getattr(calibrator, "calibrate_tokens_rgb", None)
         if not callable(collect):
             raise RuntimeError("the loaded model does not support π0-FAST calibration")
         return collect(rgb, "nhwc", token_ids, stop_token=int(self.tokenizer.pipe_token_id))

@@ -18,6 +18,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
+from .._runner import reset_runner_sampling, runner_contract, runner_infer
 from ..registry import register_policy
 
 __all__ = ["XvlaPolicy"]
@@ -182,12 +183,13 @@ class XvlaPolicy:
         self.domain_id = int(domain_id)
         if self.domain_id < 0:
             raise ValueError(f"domain_id must be non-negative, got {self.domain_id}")
+        contract = runner_contract(model_runner)
         self.metadata = {
             "model_type": "xvla",
-            "action_horizon": int(model_runner.action_horizon),
-            "action_dim": int(model_runner.action_dim),
-            "num_views": int(model_runner.num_views),
-            "image_size": int(model_runner.image_size),
+            "action_horizon": int(contract.action_horizon),
+            "action_dim": int(contract.action_dim),
+            "num_views": int(contract.num_views),
+            "image_size": int(contract.image_size),
             "domain_id": self.domain_id,
             "image_keys": list(processor.image_keys),
             "state_key": processor.state_key,
@@ -219,26 +221,25 @@ class XvlaPolicy:
         if model_runner is None:
             import apxinf_py
 
-            model_runner = apxinf_py.ModelRunner.load(
+            model_runner = apxinf_py.ActionRunner.load(
                 "xvla",
                 str(checkpoint) if checkpoint is not None else str(model_dir),
                 device=device,
                 sampling_seed=int(seed),
             )
         if processor is None:
+            contract = runner_contract(model_runner)
             processor = _XvlaProcessor(
                 model_dir,
                 image_keys=image_keys,
                 state_key=state_key,
                 prompt_key=prompt_key,
-                max_token_len=int(model_runner.max_token_len),
-                proprio_dim=int(model_runner.action_dim),
+                max_token_len=int(contract.max_token_len),
+                proprio_dim=int(contract.action_dim),
             )
         elif not callable(processor):
             raise TypeError("processor must be callable")
-        reset = getattr(model_runner, "reset_sampling", None)
-        if callable(reset):
-            reset(int(seed))
+        reset_runner_sampling(model_runner, int(seed))
         return cls(model_runner, processor, domain_id=domain_id, metadata=metadata)
 
     def infer(self, observation: Mapping[str, Any], *, noise=None) -> dict:
@@ -250,14 +251,15 @@ class XvlaPolicy:
             if noise is not None
             else {}
         )
-        actions = self.model_runner.infer_rgb_state(
+        actions = runner_infer(
+            self.model_runner,
             rgb,
             "nhwc",
             token_ids,
-            state,
-            self.domain_id,
+            state=state,
+            embodiment_id=self.domain_id,
             **inference_kwargs,
-        )
+        )["actions"]
         model_ms = (time.perf_counter() - model_started) * 1000
         actions = np.ascontiguousarray(actions, dtype=np.float32)
         return {
@@ -272,11 +274,11 @@ class XvlaPolicy:
 
     @property
     def action_dim(self):
-        return int(self.model_runner.action_dim)
+        return int(runner_contract(self.model_runner).action_dim)
 
     @property
     def action_horizon(self):
-        return int(self.model_runner.action_horizon)
+        return int(runner_contract(self.model_runner).action_horizon)
 
     def close(self):
         close = getattr(self.model_runner, "close", None)

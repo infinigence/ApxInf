@@ -216,7 +216,9 @@ def state_finger_joints(policy) -> int:
 def resolve_observations(args, policy):
     """Resolve one CLI source into replayable public Observations plus identity."""
     if args.zero_fixture:
-        image_size = int(policy.model.image_size)
+        from apxinf.policies._runner import runner_contract
+
+        image_size = int(runner_contract(policy.model).image_size)
         observation = {
             key: np.zeros((image_size, image_size, 3), np.uint8) for key in policy.image_keys
         }

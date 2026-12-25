@@ -2,7 +2,6 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-model_root="$repo_root/crates/apxinf-model/src"
 
 # These directories are documented top-level infrastructure rather than model
 # families. Add a directory only after its shared ownership is reviewed.
@@ -19,19 +18,35 @@ is_shared_dir() {
     return 1
 }
 
-families=()
-for directory in "$model_root"/*; do
-    [[ -d "$directory" && -f "$directory/mod.rs" ]] || continue
-    family="$(basename "$directory")"
-    is_shared_dir "$family" && continue
-    families+=("$family")
+model_roots=()
+for crate_dir in "$repo_root"/crates/apxinf-model "$repo_root"/crates/apxinf-models-*; do
+    [[ -d "$crate_dir/src" ]] || continue
+    model_roots+=("$crate_dir/src")
 done
 
+if ((${#model_roots[@]} == 0)); then
+    echo 'model-family boundary violation: no crates/apxinf-model*/src directories found' >&2
+    exit 1
+fi
+
 violations=0
-# One scanner for every family pair. `use` items are matched across newlines,
-# so a braced multi-line import cannot hide a cross-family reference from a
-# line-oriented regex.
-if ! python3 - "$model_root" "${families[@]}" <<'PY'
+total_families=0
+# One scanner per crate for every family pair. `use` items are matched across
+# newlines, so a braced multi-line import cannot hide a cross-family reference
+# from a line-oriented regex.
+for model_root in "${model_roots[@]}"; do
+    families=()
+    for directory in "$model_root"/*; do
+        [[ -d "$directory" && -f "$directory/mod.rs" ]] || continue
+        family="$(basename "$directory")"
+        is_shared_dir "$family" && continue
+        families+=("$family")
+    done
+    total_families=$((total_families + ${#families[@]}))
+    if ((${#families[@]} == 0)); then
+        continue
+    fi
+    if ! python3 - "$model_root" "${families[@]}" <<'PY'
 import pathlib, re, sys
 
 root = pathlib.Path(sys.argv[1])
@@ -76,8 +91,14 @@ for family in families:
                     failed = True
 sys.exit(1 if failed else 0)
 PY
-then
-    violations=1
+    then
+        violations=1
+    fi
+done
+
+if ((total_families == 0)); then
+    echo 'model-family boundary violation: 0 model families discovered across crates/apxinf-model*/src' >&2
+    exit 1
 fi
 
 if ((violations)); then
@@ -96,6 +117,6 @@ python3 "$repo_root/verification/checks/model_boundaries/check_minimax_h3_image_
 python3 "$repo_root/verification/checks/model_boundaries/check_molmoact2_module_boundaries.py"
 python3 "$repo_root/verification/checks/model_boundaries/check_minimax_h3_module_boundaries.py"
 
-echo 'model-family boundary checks passed'
+echo "model-family boundary checks passed ($total_families families across ${#model_roots[@]} crates)"
 
 python3 "$repo_root/verification/checks/model_boundaries/check_cosmos3_edge_module_boundaries.py"

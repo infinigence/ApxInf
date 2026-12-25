@@ -77,7 +77,7 @@ The current Python input pipeline uses `processors/tokenize.py`, not bindings to
 the Rust state/prompt utilities. Production GPU action updates live in the Block
 implementations and kernels, not this CPU Euler helper. This file is neither an
 execution layer nor a second model implementation. Its five unit tests can run
-with `cargo test -p apxinf-model --no-default-features pi05::math::tests --lib`.
+with `cargo test -p apxinf-models-cuda --no-default-features pi05::math::tests --lib`.
 
 ### 对象关系：谁持有谁
 

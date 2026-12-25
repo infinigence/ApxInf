@@ -485,19 +485,20 @@ toolchain. If `nvcc --version` or `cargo --version` fails, set them up first:
 Three public layers, each wrapping the one before. Pick the outermost one that
 still leaves you the control you need.
 
-### L1 — native ModelRunner
+### L1 — native ActionRunner
 
 You own resize, tokenization, noise, and unnormalization; the model takes
 already-resized frames and returns a **normalized-domain** chunk.
 
 ```python
-from apxinf import ModelRunner
+from apxinf import ActionRunner
 
-model_runner = ModelRunner.load("pi05", "<path-to-model>/model.safetensors", model_variant="bf16")
+runner = ActionRunner.load("pi05", "<path-to-model>/model.safetensors", model_variant="bf16")
+spec = runner.contract()
 
-# rgb: uint8 [views, H, W, 3] at model_runner.image_size; tokens: uint32; noise: float32
-actions = model_runner.infer_rgb(rgb, "nhwc", token_ids, noise)   # (H, action_dim)
-model_runner.action_horizon, model_runner.num_views, model_runner.image_size
+# rgb: uint8 [views, H, W, 3] at spec.image_size; tokens: uint32; noise: float32
+actions = runner.infer(rgb, "nhwc", token_ids, noise=noise)["actions"]   # (H, action_dim)
+spec.action_horizon, spec.num_views, spec.image_size
 ```
 
 ### L2 — policy
@@ -793,7 +794,7 @@ python scripts/bench_pi05.py --model-dir <path-to-model> --model-variant bf16 --
   `--out` writes the report as JSON.
 
 The command above supports PI0.5 and WallOSS through `AutoPolicy` checkpoint
-selection. `l1` measures `ModelRunner.infer_rgb`; `l2` measures `policy.infer`,
+selection. `l1` measures `ActionRunner.infer`; `l2` measures `policy.infer`,
 including preprocessing and postprocessing. These are benchmark labels, not
 separate inference APIs. Both policies expose `prepare_rgb_inputs` so the
 benchmark uses their normal preprocessing, including WallOSS grids and masks.
