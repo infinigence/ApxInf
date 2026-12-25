@@ -15,7 +15,7 @@
  * Supported MiniCPM5 shapes:
  *   cols in {2048, 6144} -> n_groups = cols / 2048 in {1, 3} (full 64 K-tiles each)
  *   rows % 64 == 0, rows in [64, 6144] -> even ncol in [2, 192]
- *   tokens in [2, 256] -> n_row_tiles_64 = (tokens + 63) / 64 in [1, 4]
+ *   tokens in [2, 512] -> n_row_tiles_64 = (tokens + 63) / 64 in [1, 8]
  */
 enum {
     APX_W8A8_KGROUP_TILES = 64u,
@@ -44,6 +44,7 @@ struct apx_hmx_w8a8_plan {
     unsigned wbuf_off[2], cbuf_off[2];
     unsigned chunk_pairs, n_chunks;
     unsigned chunk_weight_stride; /* bytes per 32-col tile in source layout */
+    unsigned out_streamed, out_group_pairs, ssq_off, amax_off, lt_hf_off;
 };
 
 struct apx_hmx_w8a8_gu_plan {
@@ -57,6 +58,7 @@ struct apx_hmx_w8a8_gu_plan {
     unsigned da_in_off, da_in_bytes;
     unsigned dw_gate_off, dw_up_off, dw_bytes;
     unsigned gate_out_off, up_out_off, out_bytes;
+    unsigned chunk_streamed, amax_off, glu_fp16_off;
 };
 
 /* Portable planner: shared by cDSP and host unit tests. */
@@ -106,7 +108,8 @@ enum {
     APX_W8_EPI_V_KV_FP16 = 1,
     APX_W8_EPI_K_ROPE_FP16 = 2,
     APX_W8_EPI_Q_ROPE_F32 = 3,
-    APX_W8_EPI_Q_ROPE_TILE = 4
+    APX_W8_EPI_Q_ROPE_TILE = 4,
+    APX_W8_EPI_Q_ROPE_TILE_DDR = 5
 };
 struct apx_hmx_w8a8_qkv_epi {
     int mode;
@@ -121,6 +124,37 @@ APX_W8A8_HIDDEN void apx_hmx_w8a8_out_range(
     const float *da_vtcm, const float *dw_vtcm,
     const struct apx_hmx_w8a8_plan *p, unsigned unit0, unsigned unit1,
     int add_inplace);
+
+APX_W8A8_HIDDEN void apx_hmx_w8a8_out_chunk_range(
+    float *out, unsigned out_stride, const uint8_t *obuf,
+    const float *da_vtcm, const float *dw_vtcm,
+    const struct apx_hmx_w8a8_plan *p, unsigned pair0, unsigned chunk_np,
+    unsigned unit0, unsigned unit1, int add_inplace);
+
+APX_W8A8_HIDDEN void apx_hmx_w8a8_out_group_add_rms_range(
+    float *out, unsigned out_stride, uint8_t *vtcm,
+    const struct apx_hmx_w8a8_plan *p, const float *w_rms,
+    unsigned g_pair0, unsigned g_np, unsigned unit0, unsigned unit1);
+
+APX_W8A8_HIDDEN void apx_hmx_w8a8_rms_pack_pass2_range(
+    const float *x, unsigned x_stride, uint8_t *vtcm,
+    const struct apx_hmx_w8a8_plan *p, const float *w_rms, float eps,
+    unsigned act_dst_off, unsigned da_dst_off, unsigned lane, unsigned nlanes);
+
+APX_W8A8_HIDDEN void apx_hmx_w8a8_gu_chunk_swiglu_range(
+    uint8_t *vtcm, const struct apx_hmx_w8a8_gu_plan *gu,
+    const uint8_t *gate_chunk, const uint8_t *up_chunk,
+    unsigned pair0, unsigned np, unsigned lane, unsigned nlanes);
+
+APX_W8A8_HIDDEN void apx_hmx_w8a8_gu_pass2_pack_range(
+    uint8_t *vtcm, const struct apx_hmx_w8a8_gu_plan *gu,
+    unsigned g_down, unsigned lane, unsigned nlanes);
+
+APX_W8A8_HIDDEN void apx_hmx_w8a8_gu_half1_swiglu_pack_range(
+    uint8_t *vtcm, const struct apx_hmx_w8a8_gu_plan *gu,
+    const uint8_t *gate_chunk, const uint8_t *up_chunk,
+    unsigned g_down, unsigned pair0, unsigned np,
+    unsigned lane, unsigned nlanes);
 
 APX_W8A8_HIDDEN void apx_hmx_w8a8_out_qkv_range(
     float *out, unsigned out_stride, const uint8_t *out_vtcm,

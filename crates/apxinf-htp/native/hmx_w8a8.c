@@ -24,7 +24,7 @@ int apx_hmx_w8a8_plan_compute(unsigned cols, unsigned rows, unsigned type,
     if (layout != 4u && layout != 5u) return -1;
     if (cols != 2048u && cols != 6144u) return -1;
     if (!rows || (rows % 64u) || rows > 6144u) return -1;
-    if (tokens < 2u || tokens > 256u) return -1;
+    if (tokens < 2u || tokens > 512u) return -1;
 
     const unsigned n_k_tiles = cols / 32u;
     const unsigned n_groups = cols / 2048u;
@@ -61,6 +61,88 @@ int apx_hmx_w8a8_plan_compute(unsigned cols, unsigned rows, unsigned type,
     off = w8_align(off + p->da_bytes, APX_W8A8_OUT_TILE_BYTES);
 
     p->out_off = off;
+    if (tokens > 256u && n_groups == 3u) {
+        /* 8-pair (or 4/16-pair) grouped Down output for tokens > 256 (fits 512t in 8 MiB VTCM). */
+        p->out_streamed = 1u;
+        p->dw_off = off;
+        p->dw_bytes = ncol * n_groups * 32u * (unsigned)sizeof(float);
+        off = w8_align(off + p->dw_bytes, APX_W8A8_ALIGN);
+
+        p->bias_off = off;
+        p->bias_bytes = npairs * n_groups * APX_W8A8_BIAS_PAIR_BYTES;
+        off = w8_align(off + p->bias_bytes, APX_W8A8_ALIGN);
+
+        const unsigned sa_bytes = n_rt * 64u * (unsigned)sizeof(float);
+        p->ssq_off = off;
+        off = w8_align(off + sa_bytes, APX_W8A8_ALIGN);
+        p->amax_off = off;
+        off = w8_align(off + sa_bytes, 2048u);
+        const unsigned wbase0 = off;
+        const unsigned lt_hf_bytes = n_rt * 16u * 64u * 256u;
+
+        if (vtcm_cap > 0xffffffffu) vtcm_cap = 0xffffffffu;
+        if ((uint64_t)wbase0 >= (uint64_t)vtcm_cap) return -2;
+
+        const uint64_t pair_O = (uint64_t)n_groups * n_rt * 4u * APX_W8A8_OUT_TILE_BYTES;
+        const uint64_t pair_W = (uint64_t)n_k_tiles * APX_W8A8_WT_PAIR_BYTES;
+        const uint64_t pair_C = (uint64_t)2u * tile_src_stride;
+        unsigned og = 0u, chunk = 0u, use_hf = 0u, wbase = wbase0;
+        const unsigned ch_try[2] = {2u, 1u};
+        if ((uint64_t)wbase0 + lt_hf_bytes < (uint64_t)vtcm_cap) {
+            const unsigned wb_hf = w8_align(wbase0 + lt_hf_bytes, 2048u);
+            const unsigned og_hf[2] = {8u, 4u};
+            for (unsigned oi = 0; oi < 2u && !og; ++oi) {
+                const unsigned ogt = og_hf[oi];
+                if (ogt > npairs) continue;
+                for (unsigned ci = 0; ci < 2u; ++ci) {
+                    const unsigned cht = ch_try[ci];
+                    if (cht > ogt) continue;
+                    const uint64_t need = (uint64_t)wb_hf + (uint64_t)ogt * pair_O +
+                                          2u * (uint64_t)cht * (pair_W + pair_C);
+                    if (need <= (uint64_t)vtcm_cap) {
+                        og = ogt;
+                        chunk = cht;
+                        use_hf = 1u;
+                        wbase = wb_hf;
+                        break;
+                    }
+                }
+            }
+        }
+        const unsigned og_try[3] = {16u, 8u, 4u};
+        for (unsigned oi = 0; oi < 3u && !og; ++oi) {
+            const unsigned ogt = og_try[oi];
+            if (ogt > npairs) continue;
+            if (ogt == 16u && n_rt > 6u) continue;
+            for (unsigned ci = 0; ci < 2u; ++ci) {
+                const unsigned cht = ch_try[ci];
+                if (cht > ogt) continue;
+                const uint64_t need = (uint64_t)wbase0 + (uint64_t)ogt * pair_O +
+                                      2u * (uint64_t)cht * (pair_W + pair_C);
+                if (need <= (uint64_t)vtcm_cap) {
+                    og = ogt;
+                    chunk = cht;
+                    break;
+                }
+            }
+        }
+        if (!og || !chunk) return -3;
+        p->lt_hf_off = use_hf ? wbase0 : 0u;
+        const unsigned O = (unsigned)((uint64_t)og * pair_O);
+        const unsigned W = (unsigned)((uint64_t)chunk * pair_W);
+        const unsigned C = (unsigned)((uint64_t)chunk * pair_C);
+        p->out_group_pairs = og;
+        p->chunk_pairs = chunk;
+        p->n_chunks = (npairs + chunk - 1u) / chunk;
+        p->out_bytes = O;
+        p->out_off = wbase;
+        p->wbuf_off[0] = p->out_off + O;
+        p->wbuf_off[1] = p->wbuf_off[0] + W;
+        p->cbuf_off[0] = p->wbuf_off[1] + W;
+        p->cbuf_off[1] = p->cbuf_off[0] + C;
+        p->chunk_weight_stride = tile_src_stride;
+        return 0;
+    }
     /* Each (g, i, pair) stores 4 consecutive 2048B tiles: p_hi, p_lo, s_hi, s_lo. */
     p->out_bytes = n_groups * n_rt * npairs * 4u * APX_W8A8_OUT_TILE_BYTES;
     off = w8_align(off + p->out_bytes, APX_W8A8_ALIGN);
@@ -125,7 +207,7 @@ int apx_hmx_w8a8_plan_compute(unsigned cols, unsigned rows, unsigned type,
 int apx_hmx_w8a8_gu_plan_compute(size_t vtcm_cap, unsigned tokens,
                                  unsigned lanes, unsigned layout,
                                  struct apx_hmx_w8a8_gu_plan *gu) {
-    if (!gu || tokens < 2u || tokens > 256u || !lanes || lanes > 6u) return -1;
+    if (!gu || tokens < 2u || tokens > 512u || !lanes || lanes > 6u) return -1;
     if (layout != 4u && layout != 5u) return -1;
     if (vtcm_cap > 0xffffffffu) vtcm_cap = 0xffffffffu;
     const unsigned cap = (unsigned)(vtcm_cap & ~(size_t)2047u);
@@ -134,6 +216,128 @@ int apx_hmx_w8a8_gu_plan_compute(size_t vtcm_cap, unsigned tokens,
         ? (unsigned)apx_compact_tile_bytes(APX_Q4_K, 2048u)
         : n_kt * gb;
     const unsigned n_rt = (tokens + 63u) / 64u;
+    if (tokens > 256u) {
+        /* Chunk-streamed interleaved Gate+Up+SwiGLU for 257..512 tokens. */
+        const unsigned ncol = 64u, npairs = 32u;
+        memset(gu, 0, sizeof *gu);
+        gu->lanes = lanes;
+        gu->streamed_groups = 3u;
+        gu->chunk_streamed = 1u;
+        gu->act_down_off = 0u;
+        gu->act_down_bytes = n_rt * 192u * APX_W8A8_ACT_TILE_BYTES;
+        gu->da_down_off = gu->act_down_bytes;
+        gu->da_down_bytes = 3u * n_rt * 64u * (unsigned)sizeof(float);
+        gu->amax_off = w8_align(gu->da_down_off + gu->da_down_bytes, APX_W8A8_ALIGN);
+        const unsigned amax_bytes = n_rt * 64u * (unsigned)sizeof(float);
+        const unsigned tmp_off = w8_align(gu->amax_off + amax_bytes, APX_W8A8_ALIGN);
+        const unsigned tmp_bytes = lanes * 32u * 256u;
+
+        gu->act_in_bytes = n_rt * n_kt * APX_W8A8_ACT_TILE_BYTES;
+        if ((uint64_t)tmp_off + gu->act_in_bytes >= (uint64_t)cap) return -2;
+        gu->act_in_off = (cap - gu->act_in_bytes) & ~(unsigned)2047u;
+        gu->da_in_bytes = w8_align(n_rt * 64u * (unsigned)sizeof(float), APX_W8A8_ALIGN);
+        if (gu->act_in_off < gu->da_in_bytes) return -2;
+        gu->da_in_off = (gu->act_in_off - gu->da_in_bytes) & ~(APX_W8A8_ALIGN - 1u);
+        gu->dw_bytes = ncol * 32u * (unsigned)sizeof(float);
+        if (gu->da_in_off < 2u * gu->dw_bytes) return -2;
+        gu->dw_up_off = gu->da_in_off - gu->dw_bytes;
+        gu->dw_gate_off = gu->dw_up_off - gu->dw_bytes;
+        const unsigned bias_bytes = npairs * APX_W8A8_BIAS_PAIR_BYTES;
+        if (gu->dw_gate_off < bias_bytes) return -2;
+        const unsigned bias_off = (gu->dw_gate_off - bias_bytes) & ~(APX_W8A8_ALIGN - 1u);
+        const unsigned wend = bias_off;
+
+        const uint64_t pair_O = (uint64_t)n_rt * 4u * APX_W8A8_OUT_TILE_BYTES;
+        const uint64_t pair_W = (uint64_t)n_kt * APX_W8A8_WT_PAIR_BYTES;
+        const uint64_t pair_C = (uint64_t)2u * tile_src_stride;
+        unsigned og = 0u, chunk = 0u, wbase = 0u;
+        const unsigned ch_try[2] = {2u, 1u};
+
+        /* Prefer half-streamed og=16 (1.00 MiB Half-0 + per-lane Half-1 scratch). */
+        const unsigned hf0_off = w8_align(tmp_off + tmp_bytes, 2048u);
+        const unsigned hf0_bytes = n_rt * 16u * 32u * 256u;
+        const unsigned wb_h = w8_align(hf0_off + hf0_bytes, 2048u);
+        if (wb_h < wend) {
+            const uint64_t avail_h = (uint64_t)(wend - wb_h);
+            for (unsigned ci = 0; ci < 2u; ++ci) {
+                const unsigned cht = ch_try[ci];
+                const uint64_t need = 2u * 16u * pair_O +
+                                      2u * (uint64_t)cht * (pair_W + pair_C);
+                if (need <= avail_h) {
+                    og = 16u;
+                    chunk = cht;
+                    gu->chunk_streamed = 2u;
+                    gu->glu_tmp_off = tmp_off;
+                    gu->glu_tmp_bytes = tmp_bytes;
+                    gu->glu_fp16_off = hf0_off;
+                    wbase = wb_h;
+                    break;
+                }
+            }
+        }
+        if (!og) {
+            gu->glu_fp16_off = w8_align(gu->amax_off + amax_bytes, 2048u);
+            const unsigned glu_fp16_bytes = n_rt * 16u * 64u * 256u;
+            wbase = w8_align(gu->glu_fp16_off + glu_fp16_bytes, 2048u);
+            if (wbase >= wend) return -3;
+            const uint64_t avail = (uint64_t)(wend - wbase);
+            const unsigned og_try[2] = {8u, 4u};
+            for (unsigned oi = 0; oi < 2u && !og; ++oi) {
+                const unsigned ogt = og_try[oi];
+                for (unsigned ci = 0; ci < 2u; ++ci) {
+                    const unsigned cht = ch_try[ci];
+                    const uint64_t need = 2u * (uint64_t)ogt * pair_O +
+                                          2u * (uint64_t)cht * (pair_W + pair_C);
+                    if (need <= avail) {
+                        og = ogt;
+                        chunk = cht;
+                        gu->chunk_streamed = 1u;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!og || !chunk) return -5;
+        const unsigned O = (unsigned)((uint64_t)og * pair_O);
+        const unsigned W = (unsigned)((uint64_t)chunk * pair_W);
+        const unsigned C = (unsigned)((uint64_t)chunk * pair_C);
+        gu->gate_out_off = wbase;
+        gu->up_out_off = wbase + O;
+        gu->out_bytes = O;
+
+        struct apx_hmx_w8a8_plan *p = &gu->base;
+        p->cols = 2048u;
+        p->rows = 2048u;
+        p->type = APX_Q4_K;
+        p->layout = layout;
+        p->n_k_tiles = n_kt;
+        p->n_groups = 1u;
+        p->ncol = ncol;
+        p->npairs = npairs;
+        p->tokens = tokens;
+        p->n_row_tiles_64 = n_rt;
+        p->group_bytes = gb;
+        p->act_off = gu->act_in_off;
+        p->act_bytes = gu->act_in_bytes;
+        p->da_off = gu->da_in_off;
+        p->da_bytes = gu->da_in_bytes;
+        p->out_off = gu->gate_out_off;
+        p->out_bytes = O;
+        p->out_streamed = 1u;
+        p->out_group_pairs = og;
+        p->dw_off = gu->dw_gate_off;
+        p->dw_bytes = gu->dw_bytes;
+        p->bias_off = bias_off;
+        p->bias_bytes = bias_bytes;
+        p->wbuf_off[0] = gu->up_out_off + O;
+        p->wbuf_off[1] = p->wbuf_off[0] + W;
+        p->cbuf_off[0] = p->wbuf_off[1] + W;
+        p->cbuf_off[1] = p->cbuf_off[0] + C;
+        p->chunk_pairs = chunk;
+        p->n_chunks = (npairs + chunk - 1u) / chunk;
+        p->chunk_weight_stride = tile_src_stride;
+        return 0;
+    }
     const unsigned streamed = (n_rt >= 3u) ? 3u : 1u;
     const unsigned ncol = (streamed == 3u) ? 64u : 192u;
     const unsigned npairs = ncol / 2u;
@@ -1699,19 +1903,35 @@ static __attribute__((noinline)) void w8_out_qkv_unit(
     const HVX_Vector sign_80 = Q6_Vb_vsplat_R((int)0x80);
     const HVX_Vector zero = Q6_V_vzero();
     const int mode = epi->mode;
-    if (mode == APX_W8_EPI_Q_ROPE_TILE) {
+    if (mode == APX_W8_EPI_Q_ROPE_TILE || mode == APX_W8_EPI_Q_ROPE_TILE_DDR) {
         const unsigned nh = (tokens + 31u) >> 5u;
         const unsigned half = r_base >> 5u;
         if (half >= nh) return;
         const unsigned pp0 = (r_base & 31u) >> 1u;
-        uint8_t *q_base = (uint8_t *)out;
+        uint8_t *q_base;
+        unsigned nh_s, half_s;
+        if (mode == APX_W8_EPI_Q_ROPE_TILE_DDR && epi->kv_dst) {
+            if (half < 8u) {
+                q_base = (uint8_t *)epi->kv_dst;
+                nh_s = 8u;
+                half_s = half;
+            } else {
+                q_base = (uint8_t *)out;
+                nh_s = nh - 8u;
+                half_s = half - 8u;
+            }
+        } else {
+            q_base = (uint8_t *)out;
+            nh_s = nh;
+            half_s = half;
+        }
         if (r_base >= tokens) {
             for (unsigned ct = ct0; ct < ct1; ct += 2u) {
                 const unsigned h = ct >> 2u;
                 const unsigned chunk = (ct >> 1u) & 1u;
                 const unsigned kh = h >> 3u;
                 const unsigned g = h & 7u;
-                uint8_t *qd = q_base + (size_t)((kh * nh + half) * 8u + g) * 8192u;
+                uint8_t *qd = q_base + (size_t)((kh * nh_s + half_s) * 8u + g) * 8192u;
                 const size_t kt0_off = (size_t)(chunk * 2u) * 2048u;
                 const size_t kt1_off = kt0_off + 2048u;
                 w8_st128(qd + kt0_off + (size_t)pp0 * 128u, zero);
@@ -1735,7 +1955,7 @@ static __attribute__((noinline)) void w8_out_qkv_unit(
             const unsigned kh = h >> 3u;
             const unsigned g = h & 7u;
             const size_t cs_base = (size_t)r_base * 64u + (size_t)chunk * 32u;
-            uint8_t *qd = q_base + (size_t)((kh * nh + half) * 8u + g) * 8192u;
+            uint8_t *qd = q_base + (size_t)((kh * nh_s + half_s) * 8u + g) * 8192u;
             const size_t kt0_off = (size_t)(chunk * 2u) * 2048u;
             const size_t kt1_off = kt0_off + 2048u;
 
@@ -1931,16 +2151,18 @@ void apx_hmx_w8a8_run_chunk(
     const unsigned n_rt = p->n_row_tiles_64;
     const unsigned n_kt = p->n_k_tiles;
     const unsigned npairs = p->npairs;
+    const unsigned out_np = p->out_streamed ? p->out_group_pairs : npairs;
 
     for (unsigned g = 0; g < ng; ++g) {
         for (unsigned lp = 0; lp < npairs_chunk; ++lp) {
             const unsigned gp = pair0 + lp;
+            const unsigned out_p = p->out_streamed ? (gp & (out_np - 1u)) : gp;
             const uint8_t *wt_pair = wbuf + ((size_t)lp * n_kt + (size_t)g * 64u) * APX_W8A8_WT_PAIR_BYTES;
             const uint8_t *bias4 = bias_vtcm + ((size_t)gp * ng + g) * APX_W8A8_BIAS_PAIR_BYTES;
             apx_hmx_w8a8_load_bias4(bias4);
             for (unsigned i = 0; i < n_rt; ++i) {
                 const uint8_t *act = act_vtcm + ((size_t)i * n_kt + (size_t)g * 64u) * APX_W8A8_ACT_TILE_BYTES;
-                uint8_t *out4 = out_vtcm + (((size_t)g * n_rt + i) * npairs + gp) * (4u * APX_W8A8_OUT_TILE_BYTES);
+                uint8_t *out4 = out_vtcm + (((size_t)g * n_rt + i) * out_np + out_p) * (4u * APX_W8A8_OUT_TILE_BYTES);
                 apx_hmx_w8a8_64x64_2k(act, wt_pair, out4);
             }
         }
@@ -2740,6 +2962,605 @@ void apx_hmx_w8a8_out_add_rms_pack_range(
         } else {
             w8_rms_pack_pass2(dst0, out_stride, w_rms, tile_dst, amax, 1, v1, v2, v3);
         }
+    }
+}
+
+/* ---- 4. Chunk-streamed helpers for 257..512-token W8A8 prefill ---- */
+void apx_hmx_w8a8_out_chunk_range(
+    float *out, unsigned out_stride, const uint8_t *obuf,
+    const float *da_vtcm, const float *dw_vtcm,
+    const struct apx_hmx_w8a8_plan *p, unsigned pair0, unsigned chunk_np,
+    unsigned unit0, unsigned unit1, int add_inplace) {
+    const unsigned ng = p->n_groups;
+    const unsigned n_rt = p->n_row_tiles_64;
+    const unsigned tokens = p->tokens;
+    const unsigned total = (tokens + 3u) >> 2u;
+    if (unit1 > total) unit1 = total;
+    if (unit0 >= unit1 || !chunk_np) return;
+
+    const unsigned ct_cnt = 2u * chunk_np;
+    const size_t col_off = (size_t)pair0 * 64u;
+    const unsigned out_np = p->out_group_pairs;
+    const size_t out_g_stride = (size_t)n_rt * out_np * (4u * APX_W8A8_OUT_TILE_BYTES);
+    const unsigned da_g_stride = n_rt * 64u;
+    const float *dw_chunk = dw_vtcm + col_off * ng;
+
+    for (unsigned u = unit0; u < unit1; ++u) {
+        const unsigned i = u >> 4u;
+        const unsigned rg = u & 15u;
+        const unsigned r_base = u << 2u;
+        const int full_quad = (r_base + 3u < tokens);
+        const int v1 = (r_base + 1u < tokens);
+        const int v2 = (r_base + 2u < tokens);
+        float *dst0 = out + (size_t)r_base * out_stride + col_off;
+        float *dst1 = dst0 + out_stride;
+        float *dst2 = dst1 + out_stride;
+        float *dst3 = dst2 + out_stride;
+        if (add_inplace && u + 1u < unit1) {
+            const unsigned nr = (u + 1u) << 2u;
+            const unsigned nh = (nr + 3u < tokens) ? 4u
+                : ((nr + 2u < tokens) ? 3u : ((nr + 1u < tokens) ? 2u : 1u));
+            w8_l2fetch(out + (size_t)nr * out_stride + col_off,
+                       ct_cnt * 128u, out_stride * 4u, nh);
+        }
+        const uint8_t *ob = obuf + (size_t)i * out_np * (4u * APX_W8A8_OUT_TILE_BYTES) + rg * 128u;
+        w8_out_ngm_unit(dst0, dst1, dst2, dst3, 0u, ct_cnt, ob,
+                        da_vtcm + r_base, da_g_stride, dw_chunk, ng,
+                        out_g_stride, full_quad, v1, v2, add_inplace);
+    }
+}
+
+static __attribute__((noinline)) void w8_pack_pass2_hf_split(
+    const uint8_t *lt_hf0, const uint8_t *lt_hf1, uint8_t *tile_dst, const float amax[4]) {
+    const HVX_Vector v_one_u8 = Q6_Vb_vsplat_R(1);
+    const HVX_Vector inv0 = w8_splatf(127.0f * w8_rcp_f(amax[0]));
+    const HVX_Vector inv1 = w8_splatf(127.0f * w8_rcp_f(amax[1]));
+    const HVX_Vector inv2 = w8_splatf(127.0f * w8_rcp_f(amax[2]));
+    const HVX_Vector inv3 = w8_splatf(127.0f * w8_rcp_f(amax[3]));
+    if (amax[0] >= 0.01f && amax[1] >= 0.01f && amax[2] >= 0.01f && amax[3] >= 0.01f &&
+        amax[0] <= 65000.0f && amax[1] <= 65000.0f && amax[2] <= 65000.0f && amax[3] <= 65000.0f) {
+        const HVX_Vector zero = Q6_V_vzero();
+        const HVX_Vector inv01_hf = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(
+            Q6_Vqf32_vadd_VsfVsf(inv1, zero), Q6_Vqf32_vadd_VsfVsf(inv0, zero)));
+        const HVX_Vector inv23_hf = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(
+            Q6_Vqf32_vadd_VsfVsf(inv3, zero), Q6_Vqf32_vadd_VsfVsf(inv2, zero)));
+        const HVX_Vector v_sign_hf = Q6_Vh_vsplat_R((int)0x8000);
+        const HVX_Vector v_half_hf = Q6_Vh_vsplat_R(0x3800);
+        const HVX_Vector v_128_h = Q6_Vh_vsplat_R(128);
+        for (unsigned h = 0u; h < 2u; ++h) {
+            const uint8_t *src = h ? lt_hf1 : lt_hf0;
+            uint8_t *dst_base = tile_dst + (size_t)h * 32u * APX_W8A8_ACT_TILE_BYTES;
+            for (unsigned kt = 0u; kt < 32u; kt += 2u) {
+                const HVX_Vector x01_a = w8_ld128(src + (size_t)kt * 256u);
+                const HVX_Vector x23_a = w8_ld128(src + (size_t)kt * 256u + 128u);
+                const HVX_Vector x01_b = w8_ld128(src + (size_t)(kt + 1u) * 256u);
+                const HVX_Vector x23_b = w8_ld128(src + (size_t)(kt + 1u) * 256u + 128u);
+                const HVX_Vector b01_a = Q6_V_vor_VV(Q6_V_vand_VV(x01_a, v_sign_hf), v_half_hf);
+                const HVX_Vector b23_a = Q6_V_vor_VV(Q6_V_vand_VV(x23_a, v_sign_hf), v_half_hf);
+                const HVX_Vector b01_b = Q6_V_vor_VV(Q6_V_vand_VV(x01_b, v_sign_hf), v_half_hf);
+                const HVX_Vector b23_b = Q6_V_vor_VV(Q6_V_vand_VV(x23_b, v_sign_hf), v_half_hf);
+                const HVX_Vector p01_a = Q6_Vhf_equals_Vqf16(
+                    Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(x01_a, inv01_hf), b01_a));
+                const HVX_Vector p23_a = Q6_Vhf_equals_Vqf16(
+                    Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(x23_a, inv23_hf), b23_a));
+                const HVX_Vector p01_b = Q6_Vhf_equals_Vqf16(
+                    Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(x01_b, inv01_hf), b01_b));
+                const HVX_Vector p23_b = Q6_Vhf_equals_Vqf16(
+                    Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(x23_b, inv23_hf), b23_b));
+                const HVX_Vector h01_a = Q6_Vh_vadd_VhVh(Q6_Vh_vdeal_Vh(Q6_Vh_equals_Vhf(p01_a)), v_128_h);
+                const HVX_Vector h23_a = Q6_Vh_vadd_VhVh(Q6_Vh_vdeal_Vh(Q6_Vh_equals_Vhf(p23_a)), v_128_h);
+                const HVX_Vector h01_b = Q6_Vh_vadd_VhVh(Q6_Vh_vdeal_Vh(Q6_Vh_equals_Vhf(p01_b)), v_128_h);
+                const HVX_Vector h23_b = Q6_Vh_vadd_VhVh(Q6_Vh_vdeal_Vh(Q6_Vh_equals_Vhf(p23_b)), v_128_h);
+                w8_st128(dst_base + (size_t)kt * APX_W8A8_ACT_TILE_BYTES,
+                         Q6_Vub_vmax_VubVub(Q6_Vub_vpack_VhVh_sat(h23_a, h01_a), v_one_u8));
+                w8_st128(dst_base + (size_t)(kt + 1u) * APX_W8A8_ACT_TILE_BYTES,
+                         Q6_Vub_vmax_VubVub(Q6_Vub_vpack_VhVh_sat(h23_b, h01_b), v_one_u8));
+            }
+        }
+        return;
+    }
+    const HVX_Vector v_128p5 = w8_splat(0x43008000u);
+    for (unsigned h = 0u; h < 2u; ++h) {
+        const uint8_t *src = h ? lt_hf1 : lt_hf0;
+        uint8_t *dst_base = tile_dst + (size_t)h * 32u * APX_W8A8_ACT_TILE_BYTES;
+        for (unsigned kt = 0u; kt < 32u; ++kt) {
+            const HVX_VectorPair s01 = Q6_Wsf_vcvt_Vhf(w8_ld128(src + (size_t)kt * 256u));
+            const HVX_VectorPair s23 = Q6_Wsf_vcvt_Vhf(w8_ld128(src + (size_t)kt * 256u + 128u));
+            const HVX_Vector y0 = Q6_Vw_equals_Vsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(s01), inv0), v_128p5)));
+            const HVX_Vector y1 = Q6_Vw_equals_Vsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(s01), inv1), v_128p5)));
+            const HVX_Vector y2 = Q6_Vw_equals_Vsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(s23), inv2), v_128p5)));
+            const HVX_Vector y3 = Q6_Vw_equals_Vsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(s23), inv3), v_128p5)));
+            const HVX_Vector vh01 = Q6_Vh_vpacke_VwVw(y1, y0);
+            const HVX_Vector vh23 = Q6_Vh_vpacke_VwVw(y3, y2);
+            w8_st128(dst_base + (size_t)kt * APX_W8A8_ACT_TILE_BYTES,
+                     Q6_Vub_vmax_VubVub(Q6_Vub_vpack_VhVh_sat(vh23, vh01), v_one_u8));
+        }
+    }
+}
+
+static __attribute__((noinline)) void w8_out_group_add_rms_ng3_quad(
+    float *dst0, unsigned out_stride, const uint8_t *ob_base,
+    const float da0[4], const float da1[4], const float da2[4],
+    const float *dw_chunk, size_t out_g_stride, const float *w_rms_col,
+    unsigned n_ct, int full_quad, int v1, int v2,
+    float ssq_out[4], float amax_out[4], int first_group, uint8_t *lt_hf_col) {
+    const HVX_Vector sign_80 = Q6_Vb_vsplat_R((int)0x80);
+    const HVX_Vector zero = Q6_V_vzero();
+    const HVX_Vector abs_mask = w8_splat(0x7fffffffu);
+    float *dst1 = dst0 + out_stride;
+    float *dst2 = dst1 + out_stride;
+    float *dst3 = dst2 + out_stride;
+    const int d00 = w8_f32_bits_out(da0[0]), d01 = w8_f32_bits_out(da0[1]);
+    const int d02 = w8_f32_bits_out(da0[2]), d03 = w8_f32_bits_out(da0[3]);
+    const int d10 = w8_f32_bits_out(da1[0]), d11 = w8_f32_bits_out(da1[1]);
+    const int d12 = w8_f32_bits_out(da1[2]), d13 = w8_f32_bits_out(da1[3]);
+    const int d20 = w8_f32_bits_out(da2[0]), d21 = w8_f32_bits_out(da2[1]);
+    const int d22 = w8_f32_bits_out(da2[2]), d23 = w8_f32_bits_out(da2[3]);
+
+    if (full_quad) {
+        HVX_Vector s0 = zero, s1 = zero, s2 = zero, s3 = zero;
+        HVX_Vector m0 = zero, m1 = zero, m2 = zero, m3 = zero;
+        #pragma clang loop unroll(disable)
+        for (unsigned ct = 0u; ct < n_ct; ++ct) {
+            const size_t pair_off = (size_t)ct * (2u * APX_W8A8_OUT_TILE_BYTES);
+            const float *dw_ct = dw_chunk + (size_t)ct * 3u * 32u;
+            const HVX_Vector dw0 = Q6_Vqf32_vadd_VsfVsf(w8_ld128(dw_ct + 0u), zero);
+            const uint8_t *tp0 = ob_base + pair_off;
+            const HVX_VectorPair p0_16 = Q6_W_vshuff_VVR(Q6_V_vxor_VV(w8_ld128(tp0), sign_80), w8_ld128(tp0 + APX_W8A8_OUT_TILE_BYTES), -1);
+            const HVX_VectorPair p0_01 = Q6_Ww_vunpack_Vh(Q6_V_lo_W(p0_16));
+            const HVX_VectorPair p0_23 = Q6_Ww_vunpack_Vh(Q6_V_hi_W(p0_16));
+            HVX_Vector a0 = Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(p0_01)), d00), dw0);
+            HVX_Vector a1 = Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(p0_01)), d01), dw0);
+            HVX_Vector a2 = Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(p0_23)), d02), dw0);
+            HVX_Vector a3 = Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(p0_23)), d03), dw0);
+            const HVX_Vector dw1 = Q6_Vqf32_vadd_VsfVsf(w8_ld128(dw_ct + 32u), zero);
+            const uint8_t *tp1 = tp0 + out_g_stride;
+            const HVX_VectorPair p1_16 = Q6_W_vshuff_VVR(Q6_V_vxor_VV(w8_ld128(tp1), sign_80), w8_ld128(tp1 + APX_W8A8_OUT_TILE_BYTES), -1);
+            const HVX_VectorPair p1_01 = Q6_Ww_vunpack_Vh(Q6_V_lo_W(p1_16));
+            const HVX_VectorPair p1_23 = Q6_Ww_vunpack_Vh(Q6_V_hi_W(p1_16));
+            a0 = Q6_Vqf32_vadd_Vqf32Vqf32(a0, Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(p1_01)), d10), dw1));
+            a1 = Q6_Vqf32_vadd_Vqf32Vqf32(a1, Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(p1_01)), d11), dw1));
+            a2 = Q6_Vqf32_vadd_Vqf32Vqf32(a2, Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(p1_23)), d12), dw1));
+            a3 = Q6_Vqf32_vadd_Vqf32Vqf32(a3, Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(p1_23)), d13), dw1));
+            const HVX_Vector dw2 = Q6_Vqf32_vadd_VsfVsf(w8_ld128(dw_ct + 64u), zero);
+            const uint8_t *tp2 = tp1 + out_g_stride;
+            const HVX_VectorPair p2_16 = Q6_W_vshuff_VVR(Q6_V_vxor_VV(w8_ld128(tp2), sign_80), w8_ld128(tp2 + APX_W8A8_OUT_TILE_BYTES), -1);
+            const HVX_VectorPair p2_01 = Q6_Ww_vunpack_Vh(Q6_V_lo_W(p2_16));
+            const HVX_VectorPair p2_23 = Q6_Ww_vunpack_Vh(Q6_V_hi_W(p2_16));
+            a0 = Q6_Vqf32_vadd_Vqf32Vqf32(a0, Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(p2_01)), d20), dw2));
+            a1 = Q6_Vqf32_vadd_Vqf32Vqf32(a1, Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(p2_01)), d21), dw2));
+            a2 = Q6_Vqf32_vadd_Vqf32Vqf32(a2, Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(p2_23)), d22), dw2));
+            a3 = Q6_Vqf32_vadd_Vqf32Vqf32(a3, Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(p2_23)), d23), dw2));
+            const unsigned off = ct * 32u;
+            const HVX_Vector wv = w8_ld128u(w_rms_col + off);
+            const HVX_Vector y0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(a0, w8_ld128(dst0 + off)));
+            const HVX_Vector y1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(a1, w8_ld128(dst1 + off)));
+            const HVX_Vector y2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(a2, w8_ld128(dst2 + off)));
+            const HVX_Vector y3 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(a3, w8_ld128(dst3 + off)));
+            w8_st128(dst0 + off, y0);
+            w8_st128(dst1 + off, y1);
+            w8_st128(dst2 + off, y2);
+            w8_st128(dst3 + off, y3);
+            s0 = Q6_Vsf_vadd_VsfVsf(s0, Q6_Vsf_vmpy_VsfVsf(y0, y0));
+            s1 = Q6_Vsf_vadd_VsfVsf(s1, Q6_Vsf_vmpy_VsfVsf(y1, y1));
+            s2 = Q6_Vsf_vadd_VsfVsf(s2, Q6_Vsf_vmpy_VsfVsf(y2, y2));
+            s3 = Q6_Vsf_vadd_VsfVsf(s3, Q6_Vsf_vmpy_VsfVsf(y3, y3));
+            const HVX_Vector z0_qf = Q6_Vqf32_vmpy_VsfVsf(y0, wv);
+            const HVX_Vector z1_qf = Q6_Vqf32_vmpy_VsfVsf(y1, wv);
+            const HVX_Vector z2_qf = Q6_Vqf32_vmpy_VsfVsf(y2, wv);
+            const HVX_Vector z3_qf = Q6_Vqf32_vmpy_VsfVsf(y3, wv);
+            m0 = Q6_Vsf_vfmax_VsfVsf(m0, Q6_V_vand_VV(Q6_Vsf_equals_Vqf32(z0_qf), abs_mask));
+            m1 = Q6_Vsf_vfmax_VsfVsf(m1, Q6_V_vand_VV(Q6_Vsf_equals_Vqf32(z1_qf), abs_mask));
+            m2 = Q6_Vsf_vfmax_VsfVsf(m2, Q6_V_vand_VV(Q6_Vsf_equals_Vqf32(z2_qf), abs_mask));
+            m3 = Q6_Vsf_vfmax_VsfVsf(m3, Q6_V_vand_VV(Q6_Vsf_equals_Vqf32(z3_qf), abs_mask));
+            if (lt_hf_col) {
+                w8_st128(lt_hf_col + (size_t)ct * 256u,
+                         Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(z1_qf, z0_qf)));
+                w8_st128(lt_hf_col + (size_t)ct * 256u + 128u,
+                         Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(z3_qf, z2_qf)));
+            }
+        }
+        const float gs0 = w8_hsum_sf(s0), gs1 = w8_hsum_sf(s1), gs2 = w8_hsum_sf(s2), gs3 = w8_hsum_sf(s3);
+        const float gm0 = w8_hmax_sf(m0), gm1 = w8_hmax_sf(m1), gm2 = w8_hmax_sf(m2), gm3 = w8_hmax_sf(m3);
+        if (first_group) {
+            ssq_out[0] = gs0; ssq_out[1] = gs1; ssq_out[2] = gs2; ssq_out[3] = gs3;
+            amax_out[0] = gm0; amax_out[1] = gm1; amax_out[2] = gm2; amax_out[3] = gm3;
+        } else {
+            ssq_out[0] += gs0; ssq_out[1] += gs1; ssq_out[2] += gs2; ssq_out[3] += gs3;
+            if (gm0 > amax_out[0]) amax_out[0] = gm0;
+            if (gm1 > amax_out[1]) amax_out[1] = gm1;
+            if (gm2 > amax_out[2]) amax_out[2] = gm2;
+            if (gm3 > amax_out[3]) amax_out[3] = gm3;
+        }
+        return;
+    }
+
+    HVX_Vector s0 = zero, s1 = zero, s2 = zero;
+    HVX_Vector m0 = zero, m1 = zero, m2 = zero;
+    #pragma clang loop unroll(disable)
+    for (unsigned ct = 0u; ct < n_ct; ++ct) {
+        const size_t pair_off = (size_t)ct * (2u * APX_W8A8_OUT_TILE_BYTES);
+        const float *dw_ct = dw_chunk + (size_t)ct * 3u * 32u;
+        const HVX_Vector dw0 = Q6_Vqf32_vadd_VsfVsf(w8_ld128(dw_ct + 0u), zero);
+        const uint8_t *tp0 = ob_base + pair_off;
+        const HVX_VectorPair p0_16 = Q6_W_vshuff_VVR(Q6_V_vxor_VV(w8_ld128(tp0), sign_80), w8_ld128(tp0 + APX_W8A8_OUT_TILE_BYTES), -1);
+        const HVX_VectorPair p0_01 = Q6_Ww_vunpack_Vh(Q6_V_lo_W(p0_16));
+        const HVX_VectorPair p0_23 = Q6_Ww_vunpack_Vh(Q6_V_hi_W(p0_16));
+        HVX_Vector a0 = Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(p0_01)), d00), dw0);
+        HVX_Vector a1 = Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(p0_01)), d01), dw0);
+        HVX_Vector a2 = Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(p0_23)), d02), dw0);
+        const HVX_Vector dw1 = Q6_Vqf32_vadd_VsfVsf(w8_ld128(dw_ct + 32u), zero);
+        const uint8_t *tp1 = tp0 + out_g_stride;
+        const HVX_VectorPair p1_16 = Q6_W_vshuff_VVR(Q6_V_vxor_VV(w8_ld128(tp1), sign_80), w8_ld128(tp1 + APX_W8A8_OUT_TILE_BYTES), -1);
+        const HVX_VectorPair p1_01 = Q6_Ww_vunpack_Vh(Q6_V_lo_W(p1_16));
+        const HVX_VectorPair p1_23 = Q6_Ww_vunpack_Vh(Q6_V_hi_W(p1_16));
+        a0 = Q6_Vqf32_vadd_Vqf32Vqf32(a0, Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(p1_01)), d10), dw1));
+        a1 = Q6_Vqf32_vadd_Vqf32Vqf32(a1, Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(p1_01)), d11), dw1));
+        a2 = Q6_Vqf32_vadd_Vqf32Vqf32(a2, Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(p1_23)), d12), dw1));
+        const HVX_Vector dw2 = Q6_Vqf32_vadd_VsfVsf(w8_ld128(dw_ct + 64u), zero);
+        const uint8_t *tp2 = tp1 + out_g_stride;
+        const HVX_VectorPair p2_16 = Q6_W_vshuff_VVR(Q6_V_vxor_VV(w8_ld128(tp2), sign_80), w8_ld128(tp2 + APX_W8A8_OUT_TILE_BYTES), -1);
+        const HVX_VectorPair p2_01 = Q6_Ww_vunpack_Vh(Q6_V_lo_W(p2_16));
+        const HVX_VectorPair p2_23 = Q6_Ww_vunpack_Vh(Q6_V_hi_W(p2_16));
+        a0 = Q6_Vqf32_vadd_Vqf32Vqf32(a0, Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(p2_01)), d20), dw2));
+        a1 = Q6_Vqf32_vadd_Vqf32Vqf32(a1, Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(p2_01)), d21), dw2));
+        a2 = Q6_Vqf32_vadd_Vqf32Vqf32(a2, Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(p2_23)), d22), dw2));
+        const unsigned off = ct * 32u;
+        const HVX_Vector wv = w8_ld128u(w_rms_col + off);
+        const HVX_Vector y0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(a0, w8_ld128(dst0 + off)));
+        w8_st128(dst0 + off, y0);
+        s0 = Q6_Vsf_vadd_VsfVsf(s0, Q6_Vsf_vmpy_VsfVsf(y0, y0));
+        m0 = Q6_Vsf_vfmax_VsfVsf(m0, Q6_V_vand_VV(Q6_Vsf_vmpy_VsfVsf(y0, wv), abs_mask));
+        if (v1) {
+            const HVX_Vector y1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(a1, w8_ld128(dst1 + off)));
+            w8_st128(dst1 + off, y1);
+            s1 = Q6_Vsf_vadd_VsfVsf(s1, Q6_Vsf_vmpy_VsfVsf(y1, y1));
+            m1 = Q6_Vsf_vfmax_VsfVsf(m1, Q6_V_vand_VV(Q6_Vsf_vmpy_VsfVsf(y1, wv), abs_mask));
+        }
+        if (v2) {
+            const HVX_Vector y2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(a2, w8_ld128(dst2 + off)));
+            w8_st128(dst2 + off, y2);
+            s2 = Q6_Vsf_vadd_VsfVsf(s2, Q6_Vsf_vmpy_VsfVsf(y2, y2));
+            m2 = Q6_Vsf_vfmax_VsfVsf(m2, Q6_V_vand_VV(Q6_Vsf_vmpy_VsfVsf(y2, wv), abs_mask));
+        }
+    }
+    const float gs0 = w8_hsum_sf(s0);
+    const float gs1 = v1 ? w8_hsum_sf(s1) : 0.0f;
+    const float gs2 = v2 ? w8_hsum_sf(s2) : 0.0f;
+    const float gm0 = w8_hmax_sf(m0);
+    const float gm1 = v1 ? w8_hmax_sf(m1) : 0.0f;
+    const float gm2 = v2 ? w8_hmax_sf(m2) : 0.0f;
+    if (first_group) {
+        ssq_out[0] = gs0; ssq_out[1] = gs1; ssq_out[2] = gs2; ssq_out[3] = 0.0f;
+        amax_out[0] = gm0; amax_out[1] = gm1; amax_out[2] = gm2; amax_out[3] = 0.0f;
+    } else {
+        ssq_out[0] += gs0; ssq_out[1] += gs1; ssq_out[2] += gs2;
+        if (gm0 > amax_out[0]) amax_out[0] = gm0;
+        if (gm1 > amax_out[1]) amax_out[1] = gm1;
+        if (gm2 > amax_out[2]) amax_out[2] = gm2;
+    }
+}
+
+void apx_hmx_w8a8_out_group_add_rms_range(
+    float *out, unsigned out_stride, uint8_t *vtcm,
+    const struct apx_hmx_w8a8_plan *p, const float *w_rms,
+    unsigned g_pair0, unsigned g_np, unsigned unit0, unsigned unit1) {
+    const unsigned n_rt = p->n_row_tiles_64;
+    const unsigned tokens = p->tokens;
+    const unsigned total = (tokens + 3u) >> 2u;
+    if (unit1 > total) unit1 = total;
+    if (unit0 >= unit1 || !g_np) return;
+    const unsigned n_ct = 2u * g_np;
+    const size_t col_off = (size_t)g_pair0 * 64u;
+    const unsigned out_np = p->out_group_pairs;
+    const size_t out_g_stride = (size_t)n_rt * out_np * (4u * APX_W8A8_OUT_TILE_BYTES);
+    const unsigned da_g_stride = n_rt * 64u;
+    const uint8_t *out_vtcm = vtcm + p->out_off;
+    const float *old_da = (const float *)(vtcm + p->da_off);
+    const float *dw_chunk = (const float *)(vtcm + p->dw_off) + col_off * 3u;
+    float *ssq_all = (float *)(vtcm + p->ssq_off);
+    float *amax_all = (float *)(vtcm + p->amax_off);
+    const float *w_rms_col = w_rms + col_off;
+    uint8_t *lt_hf_base = p->lt_hf_off ? (vtcm + p->lt_hf_off) : NULL;
+    const int first_group = (g_pair0 == 0u);
+
+    for (unsigned u = unit0; u < unit1; ++u) {
+        const unsigned i = u >> 4u;
+        const unsigned rg = u & 15u;
+        const unsigned r_base = u << 2u;
+        const int full_quad = (r_base + 3u < tokens);
+        const int v1 = (r_base + 1u < tokens);
+        const int v2 = (r_base + 2u < tokens);
+        if (u + 1u < unit1) {
+            const unsigned nr = (u + 1u) << 2u;
+            const unsigned nh = (nr + 3u < tokens) ? 4u
+                : ((nr + 2u < tokens) ? 3u : ((nr + 1u < tokens) ? 2u : 1u));
+            w8_l2fetch(out + (size_t)nr * out_stride + col_off,
+                       n_ct * 128u, out_stride * 4u, nh);
+        }
+        const uint8_t *ob = out_vtcm + (size_t)i * out_np * (4u * APX_W8A8_OUT_TILE_BYTES) + rg * 128u;
+        const float *p0 = old_da + r_base;
+        const float *p1 = p0 + da_g_stride;
+        const float *p2 = p1 + da_g_stride;
+        const float d0[4] = {p0[0], p0[1], p0[2], p0[3]};
+        const float d1[4] = {p1[0], p1[1], p1[2], p1[3]};
+        const float d2[4] = {p2[0], p2[1], p2[2], p2[3]};
+        uint8_t *lt_hf_col = lt_hf_base ? (lt_hf_base + (size_t)u * 16384u + (size_t)g_pair0 * 512u) : NULL;
+        w8_out_group_add_rms_ng3_quad(out + (size_t)r_base * out_stride + col_off,
+                                      out_stride, ob, d0, d1, d2, dw_chunk,
+                                      out_g_stride, w_rms_col, n_ct,
+                                      full_quad, v1, v2,
+                                      ssq_all + r_base, amax_all + r_base, first_group,
+                                      lt_hf_col);
+    }
+}
+
+void apx_hmx_w8a8_rms_pack_pass2_range(
+    const float *x, unsigned x_stride, uint8_t *vtcm,
+    const struct apx_hmx_w8a8_plan *p, const float *w_rms, float eps,
+    unsigned act_dst_off, unsigned da_dst_off, unsigned lane, unsigned nlanes) {
+    if (!nlanes) return;
+    const unsigned n_rt = p->n_row_tiles_64;
+    const unsigned tokens = p->tokens;
+    const unsigned total = n_rt * 16u;
+    const float *ssq_all = (const float *)(vtcm + p->ssq_off);
+    const float *amax_all = (const float *)(vtcm + p->amax_off);
+    const uint8_t *lt_hf_base = p->lt_hf_off ? (vtcm + p->lt_hf_off) : NULL;
+    uint8_t *new_act = vtcm + act_dst_off;
+    float *new_da = (float *)(vtcm + da_dst_off);
+    const float inv_n = 1.0f / 2048.0f;
+    const float inv127 = 1.0f / 127.0f;
+
+    if (!lt_hf_base && lane < total) {
+        const unsigned r0 = lane << 2u;
+        if (r0 < tokens) {
+            const unsigned nh = (r0 + 3u < tokens) ? 4u : ((r0 + 2u < tokens) ? 3u : ((r0 + 1u < tokens) ? 2u : 1u));
+            w8_l2fetch(x + (size_t)r0 * x_stride, 2048u * 4u, x_stride * 4u, nh);
+        }
+    }
+    for (unsigned u = lane; u < total; u += nlanes) {
+        const unsigned i = u >> 4u;
+        const unsigned rg = u & 15u;
+        const unsigned r_base = u << 2u;
+        uint8_t *tile_dst = new_act + (size_t)i * 64u * APX_W8A8_ACT_TILE_BYTES + rg * 128u;
+        float *da_dst = new_da + r_base;
+        if (!lt_hf_base && u + nlanes < total) {
+            const unsigned nr = (u + nlanes) << 2u;
+            if (nr < tokens) {
+                const unsigned nh = (nr + 3u < tokens) ? 4u : ((nr + 2u < tokens) ? 3u : ((nr + 1u < tokens) ? 2u : 1u));
+                w8_l2fetch(x + (size_t)nr * x_stride, 2048u * 4u, x_stride * 4u, nh);
+            }
+        }
+        if (r_base >= tokens) {
+            const float z[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            da_dst[0] = 0.0f; da_dst[1] = 0.0f; da_dst[2] = 0.0f; da_dst[3] = 0.0f;
+            w8_rms_pack_pass2(x, x_stride, w_rms, tile_dst, z, 0, 0, 0, 0);
+            continue;
+        }
+        const int v1 = (r_base + 1u < tokens);
+        const int v2 = (r_base + 2u < tokens);
+        const int v3 = (r_base + 3u < tokens);
+        const float *ssq = ssq_all + r_base;
+        const float *amax = amax_all + r_base;
+        da_dst[0] = (amax[0] * w8_rsqrt_f(ssq[0] * inv_n + eps)) * inv127;
+        da_dst[1] = v1 ? (amax[1] * w8_rsqrt_f(ssq[1] * inv_n + eps)) * inv127 : 0.0f;
+        da_dst[2] = v2 ? (amax[2] * w8_rsqrt_f(ssq[2] * inv_n + eps)) * inv127 : 0.0f;
+        da_dst[3] = v3 ? (amax[3] * w8_rsqrt_f(ssq[3] * inv_n + eps)) * inv127 : 0.0f;
+        if (lt_hf_base && v3 &&
+            amax[0] <= 60000.0f && amax[1] <= 60000.0f &&
+            amax[2] <= 60000.0f && amax[3] <= 60000.0f) {
+            w8_pack_pass2_hf(lt_hf_base + (size_t)u * 16384u, tile_dst, amax);
+        } else {
+            w8_rms_pack_pass2(x + (size_t)r_base * x_stride, x_stride, w_rms,
+                              tile_dst, amax, 1, v1, v2, v3);
+        }
+    }
+}
+
+static __attribute__((noinline)) void w8_gu_pass1_chunk_quad(
+    const uint8_t *gb_base, const uint8_t *ub_base,
+    const float *dw_gate, const float *dw_up, const float da_in[4],
+    unsigned pair0, unsigned np, uint8_t *lt_dst, float amax[4]) {
+    const HVX_Vector sign_80 = Q6_Vb_vsplat_R((int)0x80);
+    const HVX_Vector zero = Q6_V_vzero();
+    const HVX_Vector max_x_hf = Q6_Vh_vsplat_R((int)0x47c0);      /* 7.75 */
+    const HVX_Vector magic_1024_hf = Q6_Vh_vsplat_R((int)0x6400); /* 1024.0 */
+    const HVX_Vector one_hf = Q6_Vh_vsplat_R((int)0x3c00);
+    const HVX_Vector mask1f_b = Q6_Vb_vsplat_R(0x1f);
+    const HVX_Vector sig_lut = w8_ld128(w8_sig_lut32_hf);
+    const HVX_Vector slp_lut = w8_ld128(w8_slp_lut32_hf);
+    const int da0_b = w8_f32_bits(da_in[0]);
+    const int da1_b = w8_f32_bits(da_in[1]);
+    const int da2_b = w8_f32_bits(da_in[2]);
+    const int da3_b = w8_f32_bits(da_in[3]);
+    const int da0_sq_b = w8_f32_bits(da_in[0] * da_in[0]);
+    const int da1_sq_b = w8_f32_bits(da_in[1] * da_in[1]);
+    const int da2_sq_b = w8_f32_bits(da_in[2] * da_in[2]);
+    const int da3_sq_b = w8_f32_bits(da_in[3] * da_in[3]);
+    HVX_Vector mx01_hf = zero, mx23_hf = zero;
+    const unsigned ct_base = pair0 * 2u;
+    const unsigned n_ct = np * 2u;
+    size_t p_off = 0u;
+    #pragma clang loop unroll(disable)
+    for (unsigned kt = 0; kt < n_ct; ++kt, p_off += (2u * APX_W8A8_OUT_TILE_BYTES)) {
+        const unsigned ct_loc = ct_base + kt;
+        const size_t loff = (size_t)kt * 256u;
+        const HVX_Vector dwg_sf = w8_ld128(dw_gate + (size_t)ct_loc * 32u);
+        const HVX_Vector dwu_sf = w8_ld128(dw_up + (size_t)ct_loc * 32u);
+        const HVX_Vector dwg_qf = Q6_Vqf32_vadd_VsfVsf(dwg_sf, zero);
+        const HVX_Vector dw_gu_qf = Q6_Vqf32_vmpy_VsfVsf(dwg_sf, dwu_sf);
+        const HVX_VectorPair g16 = Q6_W_vshuff_VVR(
+            Q6_V_vxor_VV(w8_ld128(gb_base + p_off), sign_80),
+            w8_ld128(gb_base + p_off + APX_W8A8_OUT_TILE_BYTES), -1);
+        const HVX_VectorPair u16 = Q6_W_vshuff_VVR(
+            Q6_V_vxor_VV(w8_ld128(ub_base + p_off), sign_80),
+            w8_ld128(ub_base + p_off + APX_W8A8_OUT_TILE_BYTES), -1);
+        const HVX_VectorPair gp01 = Q6_Ww_vunpack_Vh(Q6_V_lo_W(g16));
+        const HVX_VectorPair gp23 = Q6_Ww_vunpack_Vh(Q6_V_hi_W(g16));
+        const HVX_Vector g0_qf = Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(gp01)), da0_b), dwg_qf);
+        const HVX_Vector g1_qf = Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(gp01)), da1_b), dwg_qf);
+        const HVX_Vector g2_qf = Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(gp23)), da2_b), dwg_qf);
+        const HVX_Vector g3_qf = Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(gp23)), da3_b), dwg_qf);
+        HVX_VectorPair gu01_i = Q6_Ww_vmpy_VhVh(Q6_V_lo_W(g16), Q6_V_lo_W(u16));
+        gu01_i = Q6_W_vshuff_VVR(Q6_V_hi_W(gu01_i), Q6_V_lo_W(gu01_i), -4);
+        HVX_VectorPair gu23_i = Q6_Ww_vmpy_VhVh(Q6_V_hi_W(g16), Q6_V_hi_W(u16));
+        gu23_i = Q6_W_vshuff_VVR(Q6_V_hi_W(gu23_i), Q6_V_lo_W(gu23_i), -4);
+        const HVX_Vector gu0_qf = Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(gu01_i)), da0_sq_b), dw_gu_qf);
+        const HVX_Vector gu1_qf = Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(gu01_i)), da1_sq_b), dw_gu_qf);
+        const HVX_Vector gu2_qf = Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(gu23_i)), da2_sq_b), dw_gu_qf);
+        const HVX_Vector gu3_qf = Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(gu23_i)), da3_sq_b), dw_gu_qf);
+        const HVX_Vector g01_hf = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(g1_qf, g0_qf));
+        const HVX_Vector g23_hf = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(g3_qf, g2_qf));
+        HVX_Vector sig01_hf, sig23_hf;
+        w8_sig_vlut32_pair(g01_hf, g23_hf, zero, max_x_hf, magic_1024_hf, one_hf,
+                           mask1f_b, sig_lut, slp_lut, &sig01_hf, &sig23_hf);
+        const HVX_VectorPair sig01_qf = Q6_Wqf32_vmpy_VhfVhf(sig01_hf, one_hf);
+        const HVX_VectorPair sig23_qf = Q6_Wqf32_vmpy_VhfVhf(sig23_hf, one_hf);
+        const HVX_Vector y01_hf = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(
+            Q6_Vqf32_vmpy_Vqf32Vqf32(gu1_qf, Q6_V_hi_W(sig01_qf)),
+            Q6_Vqf32_vmpy_Vqf32Vqf32(gu0_qf, Q6_V_lo_W(sig01_qf))));
+        const HVX_Vector y23_hf = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(
+            Q6_Vqf32_vmpy_Vqf32Vqf32(gu3_qf, Q6_V_hi_W(sig23_qf)),
+            Q6_Vqf32_vmpy_Vqf32Vqf32(gu2_qf, Q6_V_lo_W(sig23_qf))));
+        w8_st128(lt_dst + loff, y01_hf);
+        w8_st128(lt_dst + loff + 128u, y23_hf);
+        mx01_hf = Q6_Vhf_vmax_VhfVhf(mx01_hf, Q6_Vhf_vabs_Vhf(y01_hf));
+        mx23_hf = Q6_Vhf_vmax_VhfVhf(mx23_hf, Q6_Vhf_vabs_Vhf(y23_hf));
+    }
+    const HVX_VectorPair mx01 = Q6_Wsf_vcvt_Vhf(mx01_hf);
+    const HVX_VectorPair mx23 = Q6_Wsf_vcvt_Vhf(mx23_hf);
+    const float cm0 = w8_hmax_sf(Q6_V_lo_W(mx01));
+    const float cm1 = w8_hmax_sf(Q6_V_hi_W(mx01));
+    const float cm2 = w8_hmax_sf(Q6_V_lo_W(mx23));
+    const float cm3 = w8_hmax_sf(Q6_V_hi_W(mx23));
+    if (pair0 == 0u) {
+        amax[0] = cm0; amax[1] = cm1; amax[2] = cm2; amax[3] = cm3;
+    } else {
+        if (cm0 > amax[0]) amax[0] = cm0;
+        if (cm1 > amax[1]) amax[1] = cm1;
+        if (cm2 > amax[2]) amax[2] = cm2;
+        if (cm3 > amax[3]) amax[3] = cm3;
+    }
+}
+
+void apx_hmx_w8a8_gu_chunk_swiglu_range(
+    uint8_t *vtcm, const struct apx_hmx_w8a8_gu_plan *gu,
+    const uint8_t *gate_chunk, const uint8_t *up_chunk,
+    unsigned pair0, unsigned np, unsigned lane, unsigned nlanes) {
+    if (!nlanes || !np) return;
+    const unsigned n_rt = gu->base.n_row_tiles_64;
+    const unsigned tokens = gu->base.tokens;
+    const unsigned out_np = gu->base.out_group_pairs;
+    const unsigned total = n_rt * 16u;
+    const float *dw_gate = (const float *)(vtcm + gu->dw_gate_off);
+    const float *dw_up = (const float *)(vtcm + gu->dw_up_off);
+    const float *da_in = (const float *)(vtcm + gu->da_in_off);
+    float *amax_all = (float *)(vtcm + gu->amax_off);
+    uint8_t *fp16_base = vtcm + gu->glu_fp16_off;
+    const int half_mode = (gu->chunk_streamed == 2u);
+
+    for (unsigned u = lane; u < total; u += nlanes) {
+        const unsigned i = u >> 4u;
+        const unsigned rg = u & 15u;
+        const unsigned r_base = i * 64u + rg * 4u;
+        if (r_base >= tokens) continue;
+        const float da_q[4] = {
+            da_in[r_base + 0u],
+            (r_base + 1u < tokens) ? da_in[r_base + 1u] : 0.0f,
+            (r_base + 2u < tokens) ? da_in[r_base + 2u] : 0.0f,
+            (r_base + 3u < tokens) ? da_in[r_base + 3u] : 0.0f,
+        };
+        const size_t tile_row_off = (size_t)i * out_np * (4u * APX_W8A8_OUT_TILE_BYTES) + rg * 128u;
+        uint8_t *lt_dst = half_mode
+            ? (fp16_base + (size_t)u * 8192u)
+            : (fp16_base + (size_t)u * 16384u + (size_t)pair0 * 512u);
+        w8_gu_pass1_chunk_quad(gate_chunk + tile_row_off, up_chunk + tile_row_off,
+                               dw_gate, dw_up, da_q, pair0, np,
+                               lt_dst, amax_all + (size_t)u * 4u);
+    }
+}
+
+void apx_hmx_w8a8_gu_half1_swiglu_pack_range(
+    uint8_t *vtcm, const struct apx_hmx_w8a8_gu_plan *gu,
+    const uint8_t *gate_chunk, const uint8_t *up_chunk,
+    unsigned g_down, unsigned pair0, unsigned np,
+    unsigned lane, unsigned nlanes) {
+    if (!nlanes || !np) return;
+    const unsigned n_rt = gu->base.n_row_tiles_64;
+    const unsigned tokens = gu->base.tokens;
+    const unsigned out_np = gu->base.out_group_pairs;
+    const unsigned total = n_rt * 16u;
+    const float *dw_gate = (const float *)(vtcm + gu->dw_gate_off);
+    const float *dw_up = (const float *)(vtcm + gu->dw_up_off);
+    const float *da_in = (const float *)(vtcm + gu->da_in_off);
+    uint8_t *act_down = vtcm + gu->act_down_off;
+    float *da_down = (float *)(vtcm + gu->da_down_off);
+    float *amax_all = (float *)(vtcm + gu->amax_off);
+    const uint8_t *fp16_base = vtcm + gu->glu_fp16_off;
+    uint8_t *lt_tmp = vtcm + gu->glu_tmp_off + (size_t)lane * 8192u;
+    const float inv127 = 1.0f / 127.0f;
+
+    for (unsigned u = lane; u < total; u += nlanes) {
+        const unsigned i = u >> 4u;
+        const unsigned rg = u & 15u;
+        const unsigned r_base = i * 64u + rg * 4u;
+        float *da_dst = da_down + (size_t)g_down * (n_rt * 64u) + r_base;
+        uint8_t *tile_dst = act_down + ((size_t)i * 192u + (size_t)g_down * 64u) * APX_W8A8_ACT_TILE_BYTES + rg * 128u;
+        if (r_base >= tokens) {
+            const float z[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            da_dst[0] = 0.0f; da_dst[1] = 0.0f; da_dst[2] = 0.0f; da_dst[3] = 0.0f;
+            w8_pack_pass2(NULL, 2048u, tile_dst, z, 0, 0, 0, 0);
+            continue;
+        }
+        const float da_q[4] = {
+            da_in[r_base + 0u],
+            (r_base + 1u < tokens) ? da_in[r_base + 1u] : 0.0f,
+            (r_base + 2u < tokens) ? da_in[r_base + 2u] : 0.0f,
+            (r_base + 3u < tokens) ? da_in[r_base + 3u] : 0.0f,
+        };
+        const size_t tile_row_off = (size_t)i * out_np * (4u * APX_W8A8_OUT_TILE_BYTES) + rg * 128u;
+        float *amax = amax_all + (size_t)u * 4u;
+        w8_gu_pass1_chunk_quad(gate_chunk + tile_row_off, up_chunk + tile_row_off,
+                               dw_gate, dw_up, da_q, pair0, np, lt_tmp, amax);
+        da_dst[0] = amax[0] * inv127;
+        da_dst[1] = amax[1] * inv127;
+        da_dst[2] = amax[2] * inv127;
+        da_dst[3] = amax[3] * inv127;
+        w8_pack_pass2_hf_split(fp16_base + (size_t)u * 8192u, lt_tmp, tile_dst, amax);
+    }
+}
+
+void apx_hmx_w8a8_gu_pass2_pack_range(
+    uint8_t *vtcm, const struct apx_hmx_w8a8_gu_plan *gu,
+    unsigned g_down, unsigned lane, unsigned nlanes) {
+    if (!nlanes) return;
+    const unsigned n_rt = gu->base.n_row_tiles_64;
+    const unsigned tokens = gu->base.tokens;
+    const unsigned total = n_rt * 16u;
+    uint8_t *act_down = vtcm + gu->act_down_off;
+    float *da_down = (float *)(vtcm + gu->da_down_off);
+    const float *amax_all = (const float *)(vtcm + gu->amax_off);
+    const uint8_t *fp16_base = vtcm + gu->glu_fp16_off;
+    const float inv127 = 1.0f / 127.0f;
+
+    for (unsigned u = lane; u < total; u += nlanes) {
+        const unsigned i = u >> 4u;
+        const unsigned rg = u & 15u;
+        const unsigned r_base = i * 64u + rg * 4u;
+        float *da_dst = da_down + (size_t)g_down * (n_rt * 64u) + r_base;
+        uint8_t *tile_dst = act_down + ((size_t)i * 192u + (size_t)g_down * 64u) * APX_W8A8_ACT_TILE_BYTES + rg * 128u;
+        if (r_base >= tokens) {
+            const float z[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            da_dst[0] = 0.0f; da_dst[1] = 0.0f; da_dst[2] = 0.0f; da_dst[3] = 0.0f;
+            w8_pack_pass2(NULL, 2048u, tile_dst, z, 0, 0, 0, 0);
+            continue;
+        }
+        const float *amax = amax_all + (size_t)u * 4u;
+        da_dst[0] = amax[0] * inv127;
+        da_dst[1] = amax[1] * inv127;
+        da_dst[2] = amax[2] * inv127;
+        da_dst[3] = amax[3] * inv127;
+        w8_pack_pass2_hf(fp16_base + (size_t)u * 16384u, tile_dst, amax);
     }
 }
 

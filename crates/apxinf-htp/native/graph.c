@@ -573,13 +573,18 @@ static void batch_prepare(struct apx_plan *p,unsigned need){
     // Bounded heap growth for a 128-token batch (12.25 MiB of prefix slots)
     // so a wide prefill performs one weight pass instead of re-reading all
     // weights in two 64-token sub-batches. Full-logits requests stay <=64.
-    const size_t limit=28u*1024u*1024u;
+    const size_t limit=64u*1024u*1024u;
     size_t cap=limit/per;
     if(cap>APX_MAX_WIDE_BATCH)cap=APX_MAX_WIDE_BATCH;
     if(cap<2u)return;
     unsigned tokens=need<(unsigned)cap?need:(unsigned)cap;
     if(tokens<2u)tokens=2u;
-    float *raw=calloc((size_t)tokens*p->batch_stride+32u,sizeof(float));
+    float *raw=NULL;
+    while(tokens>=2u){
+        raw=calloc((size_t)tokens*p->batch_stride+32u,sizeof(float));
+        if(raw)break;
+        tokens>>=1;
+    }
     if(!raw){
         // Keep a smaller live batch buffer usable when growing it fails; only
         // give up once no buffer (or no two-token request) is available.
@@ -752,8 +757,9 @@ static __attribute__((noinline)) int graph_eval_batch(struct apx_plan *p,const u
                                                     ow->rows <= 6144u &&
                                                     (ow->type == APX_Q4_K || ow->type == APX_Q6_K) &&
                                                     slot_dead_after(p, rc_idx + 2u, g->a));
-                                if (w8p_ok && apx_hmx_gqa_is_enabled() && (start + off + b > 512u) && b <= 256u) {
-                                    mode = 4; /* APX_W8_EPI_Q_ROPE_TILE */
+                                if (w8p_ok && apx_hmx_gqa_is_enabled() &&
+                                    (start + off + b > 512u || b > 256u) && b <= 512u) {
+                                    mode = (b >= 258u && start + off + b > 4096u) ? 5 : 4;
                                 } else {
                                     mode = 3; /* APX_W8_EPI_Q_ROPE_F32 */
                                 }
@@ -769,7 +775,7 @@ static __attribute__((noinline)) int graph_eval_batch(struct apx_plan *p,const u
                                     if (mode == 1) v_fused_layer = (int)rc->d;
                                     else if (mode == 2) k_fused_layer = (int)rc->d;
                                     else if (mode == 3) { q_fused_layer = (int)rc->d; q_prepacked_layer = -1; }
-                                    else if (mode == 4) { q_fused_layer = (int)rc->d; q_prepacked_layer = (int)rc->d; }
+                                    else if (mode == 4 || mode == 5) { q_fused_layer = (int)rc->d; q_prepacked_layer = (int)rc->d; }
                                     continue;
                                 }
                             }

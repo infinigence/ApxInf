@@ -226,7 +226,8 @@ impl LlmTrait for Model {
         if input.image.is_some() {
             return Err(Error::Contract("MiniCPM5 HTP is text-only"));
         }
-        self.prefill_logits(input.token_ids, WIDE_BATCH)
+        const MIN_PREFIX_REUSE: usize = 256;
+        self.prefill_logits(input.token_ids, MIN_PREFIX_REUSE)
     }
 
     fn backend(&self) -> &dyn Backend {

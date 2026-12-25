@@ -21,8 +21,8 @@ enum { APX_PLAN_MAGIC=0x41505850, APX_RESULT_MAGIC=0x41505847, APX_ABI=2,
        APX_WINDOW_SHIFT=22,
        APX_PROF_SHIFT=25,
        /* Full-logits requests keep the 64-token cap; last-row prefill may
-        * carry up to 256 tokens so long prompts share a single weight pass. */
-       APX_MAX_BATCH=64, APX_MAX_WIDE_BATCH=256, APX_MAX_CTX=131072 };
+        * carry up to 512 tokens so long prompts share a single weight pass. */
+       APX_MAX_BATCH=64, APX_MAX_WIDE_BATCH=512, APX_MAX_CTX=131072 };
 struct apx_weight { uint32_t cols, rows, type, size; const uint8_t *data; };
 struct apx_act { uint32_t n; float *data; };
 struct apx_inst { uint32_t code, a,b,c,d,e,f,g; };

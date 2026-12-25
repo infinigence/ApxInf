@@ -2075,20 +2075,25 @@ int apx_hmx_flash_plan(unsigned hq, unsigned hk, unsigned d, unsigned pos0,
                        size_t vtcm_cap, unsigned lanes,
                        struct apx_hmx_flash_plan *p) {
     if (!p || hq != 16u || hk != 2u || d != 128u || tokens < 2u ||
-        tokens > 256u || !lanes || lanes > 6u || pos0 + tokens <= 512u)
+        tokens > 512u || !lanes || lanes > 6u ||
+        (pos0 + tokens <= 512u && tokens <= 256u))
         return 1;
     if ((x_stride & 31u) || (out_stride & 31u) || x_stride < 2048u || out_stride < 2048u)
         return 1;
     const unsigned nh = (tokens + 31u) >> 5u;
     const unsigned sub_nh = (nh == 2u) ? 1u
         : ((nh <= APX_HMX_FLASH_SUB_NH) ? nh : APX_HMX_FLASH_SUB_NH);
-    const unsigned b_kv = APX_HMX_FLASH_PREFILL_BKV;
-    const unsigned b_nblk = APX_HMX_FLASH_PREFILL_BNBLK;
+    const unsigned b_kv = (tokens > 256u)
+        ? APX_HMX_FLASH_PREFILL_BKV_512 : APX_HMX_FLASH_PREFILL_BKV;
+    const unsigned b_nblk = (tokens > 256u)
+        ? APX_HMX_FLASH_PREFILL_BNBLK_512 : APX_HMX_FLASH_PREFILL_BNBLK;
     const unsigned ml_bytes = (2u * nh * 8u * 32u * 4u + 127u) & ~127u;
     const size_t q_bytes = (size_t)2u * nh * 8u * 8192u;
+    const unsigned q_top_off = (tokens > 256u) ? 6291456u : 7340032u;
+    const size_t q_top_max = 8388608u - (size_t)q_top_off;
     size_t off = 0x800u;
-    if (vtcm_cap >= 8388608u && q_bytes <= 1048576u) {
-        p->q_off = 7340032u;
+    if (vtcm_cap >= 8388608u && q_bytes <= q_top_max) {
+        p->q_off = q_top_off;
     } else {
         p->q_off = (unsigned)off; off += q_bytes;
     }
@@ -2109,8 +2114,9 @@ int apx_hmx_flash_plan(unsigned hq, unsigned hk, unsigned d, unsigned pos0,
     p->a_off = (unsigned)off; off += ml_bytes;
     p->b_off = (unsigned)off; off += ml_bytes;
     p->sm_off = 0u;
-    const size_t limit = (p->q_off == 7340032u) ? (size_t)p->q_off
-                                                : (vtcm_cap & ~(size_t)127u);
+    const size_t limit = (vtcm_cap >= 8388608u && p->q_off == q_top_off)
+                             ? (size_t)p->q_off
+                             : (vtcm_cap & ~(size_t)127u);
     if (off > limit) return 1;
     p->hq = hq; p->hk = hk; p->d = d; p->pos0 = pos0; p->tokens = tokens;
     p->x_stride = x_stride; p->out_stride = out_stride;

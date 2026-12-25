@@ -3,9 +3,9 @@ use apxinf_core::{Error, Result};
 
 pub const MAX_BATCH: usize = 64;
 /// Widest single-request batch for last-row prefill requests: one graph pass
-/// over 128 tokens lets each projection read and dequantize its weights once
-/// for four 32-token HMX tiles. Full-logits `forward` keeps `MAX_BATCH`.
-pub const WIDE_BATCH: usize = 256;
+/// over 512 tokens lets each projection read and dequantize its weights once
+/// for sixteen 32-token HMX tiles. Full-logits `forward` keeps `MAX_BATCH`.
+pub const WIDE_BATCH: usize = 512;
 pub(crate) const ABI: u32 = 2;
 pub(crate) const NO_LOGITS: u32 = 3;
 pub(crate) const ARGMAX_LOGITS: u32 = 4;

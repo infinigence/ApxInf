@@ -814,7 +814,7 @@ static void q8_c1_test(const uint8_t *q4){
 }
 static void hmx_w8a8_plan_and_ref_test(const uint8_t *q4, const uint8_t *q6) {
     const size_t vtcm = 8u * 1024u * 1024u;
-    const unsigned toks[] = { 2u, 27u, 64u, 85u, 128u, 213u, 256u };
+    const unsigned toks[] = { 2u, 27u, 64u, 85u, 128u, 213u, 256u, 512u };
     struct { unsigned c, r, t; } shapes[] = {
         { 2048u, 256u,  APX_Q4_K },
         { 2048u, 256u,  APX_Q6_K },
@@ -839,6 +839,19 @@ static void hmx_w8a8_plan_and_ref_test(const uint8_t *q4, const uint8_t *q6) {
                 const unsigned C = p.chunk_pairs * 2u * p.chunk_weight_stride;
                 assert(p.cbuf_off[1] + C <= vtcm);
                 assert(p.wbuf_off[0] + W == p.wbuf_off[1]);
+                if (p.out_streamed) {
+                    assert(p.out_group_pairs == 4u || p.out_group_pairs == 8u || p.out_group_pairs == 16u);
+                    assert(p.ssq_off >= p.bias_off + p.bias_bytes);
+                    assert(p.amax_off > p.ssq_off);
+                    if (p.lt_hf_off) {
+                        assert(p.lt_hf_off >= p.amax_off + p.n_row_tiles_64 * 64u * 4u);
+                        assert(p.lt_hf_off + p.n_row_tiles_64 * 16u * 64u * 256u <= p.out_off);
+                    }
+                    if (lay == 5u && toks[ti] == 512u && shapes[s].c == 6144u) {
+                        assert(p.lt_hf_off > 0u);
+                    }
+                    assert(p.out_off + p.out_bytes <= p.wbuf_off[0]);
+                }
                 if (lay == 5u)
                     assert(p.chunk_weight_stride == apx_compact_tile_bytes(shapes[s].t, shapes[s].c));
             }
@@ -852,25 +865,62 @@ static void hmx_w8a8_plan_and_ref_test(const uint8_t *q4, const uint8_t *q6) {
             assert(apx_hmx_w8a8_plan_compute(6144u, 2048u, APX_Q4_K, vtcm, toks[ti], lay, &dp) == 0);
             assert(gu.act_down_off == dp.act_off && gu.da_down_off == dp.da_off);
             assert((gu.gate_out_off & 2047u) == 0 && (gu.up_out_off & 2047u) == 0);
-            assert(gu.gate_out_off + gu.out_bytes == gu.up_out_off);
-            assert(gu.up_out_off + gu.out_bytes <= vtcm);
             const unsigned W = gu.base.chunk_pairs * gu.base.n_k_tiles * APX_W8A8_WT_PAIR_BYTES;
             const unsigned C = gu.base.chunk_pairs * 2u * gu.base.chunk_weight_stride;
             assert(gu.base.wbuf_off[0] + W == gu.base.wbuf_off[1]);
-            if (gu.streamed_groups == 3u) {
-                assert(gu.glu_tmp_off + gu.glu_tmp_bytes <= gu.base.bias_off);
+            if (gu.chunk_streamed) {
+                if (gu.chunk_streamed == 2u) {
+                    assert(gu.base.out_group_pairs == 16u);
+                    assert(gu.glu_tmp_bytes == 6u * 8192u);
+                    assert(gu.glu_tmp_off + gu.glu_tmp_bytes <= gu.glu_fp16_off);
+                    assert(gu.glu_fp16_off + gu.base.n_row_tiles_64 * 16u * 32u * 256u <= gu.gate_out_off);
+                } else {
+                    assert(gu.base.out_group_pairs == 4u || gu.base.out_group_pairs == 8u);
+                }
+                if (toks[ti] == 512u) {
+                    assert(gu.chunk_streamed == 2u);
+                    assert(gu.base.out_group_pairs == 16u);
+                }
+                assert(gu.gate_out_off + gu.out_bytes == gu.up_out_off);
+                assert(gu.up_out_off + gu.out_bytes <= gu.base.wbuf_off[0]);
                 assert(gu.base.cbuf_off[1] + C <= gu.base.bias_off);
-                assert(gu.base.bias_off + gu.base.bias_bytes <= gu.da_in_off);
-                assert(gu.up_out_off + gu.out_bytes <= gu.act_in_off);
+                assert(gu.base.bias_off + gu.base.bias_bytes <= gu.dw_gate_off);
+                assert(gu.dw_up_off + gu.dw_bytes <= gu.da_in_off);
                 assert(gu.act_in_off + gu.act_in_bytes <= vtcm);
-                assert(gu.base.chunk_pairs >= 3u);
             } else {
-                assert(gu.glu_tmp_off + gu.glu_tmp_bytes <= gu.da_in_off);
-                assert(gu.base.cbuf_off[1] + C <= gu.da_in_off);
+                assert(gu.gate_out_off + gu.out_bytes == gu.up_out_off);
+                assert(gu.up_out_off + gu.out_bytes <= vtcm);
+                if (gu.streamed_groups == 3u) {
+                    assert(gu.glu_tmp_off + gu.glu_tmp_bytes <= gu.base.bias_off);
+                    assert(gu.base.cbuf_off[1] + C <= gu.base.bias_off);
+                    assert(gu.base.bias_off + gu.base.bias_bytes <= gu.da_in_off);
+                    assert(gu.up_out_off + gu.out_bytes <= gu.act_in_off);
+                    assert(gu.act_in_off + gu.act_in_bytes <= vtcm);
+                    assert(gu.base.chunk_pairs >= 3u);
+                } else {
+                    assert(gu.glu_tmp_off + gu.glu_tmp_bytes <= gu.da_in_off);
+                    assert(gu.base.cbuf_off[1] + C <= gu.da_in_off);
+                }
             }
             if (lay == 5u)
                 assert(gu.base.chunk_weight_stride == apx_compact_tile_bytes(APX_Q4_K, 2048u));
         }
+    }
+    /* Native 512t FlashAttention VTCM budget check across 8 MiB page. */
+    {
+        const unsigned nh = 16u, sub_nh = 2u, b_kv = 896u, b_nblk = 28u;
+        const unsigned ml_bytes = (2u * nh * 8u * 32u * 4u + 127u) & ~127u;
+        const size_t q_off = 6291456u, q_bytes = (size_t)2u * nh * 8u * 8192u;
+        size_t off = 0x800u;
+        off += (size_t)2u * b_nblk * 4u * 2048u;       /* k */
+        off += (size_t)2u * 4u * b_nblk * 2048u;       /* v */
+        off += (size_t)2u * sub_nh * 8u * b_nblk * 2048u; /* sp[2] */
+        off += (size_t)2u * sub_nh * 8u * 4u * 2048u;  /* o[2] */
+        off += (size_t)2u * nh * 8u * 4u * 2048u;      /* oacc */
+        off += (size_t)2u * b_kv * 512u;               /* raw_k/v */
+        off = (off + 127u) & ~(size_t)127u;
+        off += (size_t)4u * ml_bytes;                  /* m, l, a, b */
+        assert(off <= q_off && q_off + q_bytes == vtcm);
     }
     /* Reference accuracy check: W8A8 vs FP32 layout4 tile dot product. */
     enum { C = 2048, R = 64, NB = C / 256 };
