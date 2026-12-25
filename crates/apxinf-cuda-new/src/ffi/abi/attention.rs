@@ -94,12 +94,24 @@ pub(crate) struct GateBindings {
 pub(crate) type Execution = *mut c_void;
 
 unsafe extern "C" {
+    pub(crate) fn apxinf_decode_attention_workspace_bytes() -> i64;
+    pub(crate) fn apxinf_attention_scratch_bytes(execution: Execution) -> u64;
+    pub(crate) fn apxinf_attention_bind_scratch(
+        execution: Execution,
+        buffer: *mut c_void,
+        bytes: u64,
+    ) -> i32;
+    pub(crate) fn apxinf_attention_destroy(execution: Execution);
+    #[cfg(test)]
+    pub(crate) fn apxinf_attention_summary(execution: Execution) -> *const c_char;
+}
+
+device_work_abi! {
     pub(crate) fn apxinf_attention_gate_launch(
         runtime: Runtime,
         spec: *const GateSpec,
         bindings: *const GateBindings,
     ) -> i32;
-    pub(crate) fn apxinf_decode_attention_workspace_bytes() -> i64;
     pub(crate) fn apxinf_decode_attention(
         runtime: Runtime,
         query: *const c_void,
@@ -112,6 +124,37 @@ unsafe extern "C" {
         scale: f32,
         stream: CudaStream,
     ) -> i32;
+    pub(crate) fn apxinf_prefill_head_major_attention(
+        runtime: Runtime,
+        query: *const c_void,
+        key_cache: *const c_void,
+        value_cache: *const c_void,
+        output: *mut c_void,
+        softmax_lse: *mut c_void,
+        lse_bytes: i64,
+        query_tokens: i64,
+        key_tokens: i64,
+        key_capacity: i64,
+        query_heads: i64,
+        kv_heads: i64,
+        head_dim: i64,
+        scale: f32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn apxinf_decode_attention_dynamic_workspace_bytes() -> i64;
+    pub(crate) fn apxinf_decode_attention_dynamic(
+        runtime: Runtime,
+        query: *const c_void,
+        key_cache: *const c_void,
+        value_cache: *const c_void,
+        output: *mut c_void,
+        workspace: *mut c_void,
+        workspace_bytes: i64,
+        seqused_device: *const c_void,
+        key_capacity: i64,
+        scale: f32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn apxinf_attention_prepare(
         runtime: Runtime,
         spec: *const Spec,
@@ -120,15 +163,6 @@ unsafe extern "C" {
         execution: *mut Execution,
     ) -> i32;
     pub(crate) fn apxinf_attention_enqueue(execution: Execution) -> i32;
-    pub(crate) fn apxinf_attention_scratch_bytes(execution: Execution) -> u64;
-    pub(crate) fn apxinf_attention_bind_scratch(
-        execution: Execution,
-        buffer: *mut c_void,
-        bytes: u64,
-    ) -> i32;
-    pub(crate) fn apxinf_attention_destroy(execution: Execution);
-    #[cfg(test)]
-    pub(crate) fn apxinf_attention_summary(execution: Execution) -> *const c_char;
     #[cfg(test)]
     pub(crate) fn apxinf_attention_test_validate_candidates(
         runtime: Runtime,
@@ -140,7 +174,7 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-unsafe extern "C" {
+device_work_abi! {
     pub(crate) fn apxinf_attention_fixed_decode_softmax_decode_f32(
         scores: *const c_void,
         output: *mut c_void,
@@ -181,6 +215,26 @@ unsafe extern "C" {
         pos_ptr: *const c_void,
         stream: cudaStream_t,
     ) -> cudaError_t;
+    pub(crate) fn apxinf_attention_fixed_decode_flash_splitkv_workspace_bytes(
+        n_kv_heads: u32,
+        head_dim: u32,
+    ) -> usize;
+    pub(crate) fn apxinf_attention_fixed_decode_flash_splitkv_bf16(
+        q: *const c_void,
+        k_cache: *const c_void,
+        v_cache: *const c_void,
+        out: *mut c_void,
+        workspace: *mut c_void,
+        n_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        bucket_kv_len: u32,
+        max_seq_len: u32,
+        num_splits: u32,
+        scale: f32,
+        pos_ptr: *const c_void,
+        stream: cudaStream_t,
+    ) -> cudaError_t;
 }
 
 mod fixed_launchers {
@@ -188,7 +242,7 @@ mod fixed_launchers {
 
     use crate::ffi::raw::cuda_runtime::{cudaError_t, cudaStream_t};
 
-    unsafe extern "C" {
+    device_work_abi! {
         // FIX (implement_r8): tiled block-per-row softmax (fp32 in, bf16 out) for the
         // route-3 composed vision attention; defined in adapters/custom_kernels.cu.
         pub(crate) fn apxinf_attention_row_softmax_f32_bf16(
@@ -215,3 +269,29 @@ mod fixed_launchers {
     }
 }
 pub(crate) use fixed_launchers::*;
+
+unsafe extern "C" {
+    pub(crate) fn apxinf_materialized_bf16_attention_prepare(
+        runtime: super::types::Runtime,
+        stream: super::types::CudaStream,
+        workspace: *mut std::ffi::c_void,
+        bytes: usize,
+        execution: *mut *mut std::ffi::c_void,
+    ) -> i32;
+    pub(crate) fn apxinf_materialized_bf16_attention_destroy(execution: *mut std::ffi::c_void);
+    pub(crate) fn apxinf_materialized_bf16_attention_enqueue(
+        execution: *mut std::ffi::c_void,
+        q: *const std::ffi::c_void,
+        k: *const std::ffi::c_void,
+        v: *const std::ffi::c_void,
+        output: *mut std::ffi::c_void,
+        scores: *mut std::ffi::c_void,
+        probabilities: *mut std::ffi::c_void,
+        weighted: *mut std::ffi::c_void,
+        tokens: i32,
+        heads: i32,
+        dim: i32,
+        value_stride: i32,
+        scale: f32,
+    ) -> i32;
+}

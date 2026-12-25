@@ -41,13 +41,15 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
 use apxinf_core::{DType, Device, RngKey, Shape, Tensor};
+use apxinf_model::asr_trait::{AsrRequest, AsrSpec, AsrStopReason, PreparedAsr};
 use apxinf_model::tts_trait::{
-    GptSovitsInputs, PreparedTts, TtsCacheConfig, TtsExtension, TtsRequest, TtsSampling, TtsSpec,
+    GptSovitsInputs, PreparedTts, Qwen3TtsBaseInputs, TtsCacheConfig, TtsExtension, TtsRequest,
+    TtsRequestSpec, TtsSampling, TtsSpec,
 };
 use apxinf_model::{
-    AutoModel, DecisionInput, DecisionOutput, DecisionSchema, ImageLayout, LoadOptions,
-    LoadedModel, ModelPrecision, Observation, Pi05Config, SchemaDecisionAnswer, SyntheticWeights,
-    VisionObservation, VlaContract, VlaMetadata, VlaRequest,
+    AutoModel, DecisionInput, DecisionOutput, DecisionSchema, ExecutionPolicy, ImageLayout,
+    LoadOptions, LoadedModel, ModelPrecision, Observation, Pi05Config, SchemaDecisionAnswer,
+    SyntheticWeights, VisionObservation, VlaContract, VlaMetadata, VlaRequest,
 };
 use apxinf_tokenizer::{SentencePieceTokenizer as NativeSentencePiece, Tokenizer as NativeHf};
 
@@ -140,10 +142,12 @@ fn parse_device(spec: &str) -> PyResult<Device> {
     match kind {
         "cuda" => Ok(Device::Cuda(index)),
         "hip" => Ok(Device::Hip(index)),
+        "dcu" => Ok(Device::Dcu(index)),
+        "maca" => Ok(Device::Maca(index)),
         "metal" | "mlx" => Ok(Device::Metal(index)),
         "cpu" => Ok(Device::Cpu),
         other => Err(PyValueError::new_err(format!(
-            "apxinf_py.load: unknown device `{other}` (expected cuda|hip|metal|mlx|cpu)"
+            "apxinf_py.load: unknown device `{other}` (expected cuda|hip|dcu|maca|metal|mlx|cpu)"
         ))),
     }
 }
@@ -156,6 +160,17 @@ fn parse_precision(spec: &str) -> PyResult<ModelPrecision> {
         "int8" | "w8a8" => Ok(ModelPrecision::W8A8),
         other => Err(PyValueError::new_err(format!(
             "apxinf_py.load: unknown precision `{other}` (expected auto|fp8|bf16|int8)"
+        ))),
+    }
+}
+
+fn parse_execution_policy(spec: &str) -> PyResult<ExecutionPolicy> {
+    match spec {
+        "eager" => Ok(ExecutionPolicy::Eager),
+        "prefer-graph" => Ok(ExecutionPolicy::PreferGraph),
+        "require-graph" => Ok(ExecutionPolicy::RequireGraph),
+        other => Err(PyValueError::new_err(format!(
+            "apxinf_py.load: unknown execution `{other}` (expected eager|prefer-graph|require-graph)"
         ))),
     }
 }
@@ -316,6 +331,34 @@ fn schema_answer_to_python<'py>(
     result.set_item("scores", scores)?;
     Ok(result)
 }
+fn qwen3_base_request<'a>(
+    text: &'a str,
+    reference_text: &'a str,
+    reference_audio_24k: &'a PyReadonlyArray1<'_, f32>,
+    language: &'a str,
+    max_seconds: f32,
+    repetition_penalty: f32,
+) -> PyResult<TtsRequest<'a>> {
+    let reference_audio_24k = reference_audio_24k.as_slice().map_err(|_| {
+        PyValueError::new_err("reference_audio_24k must be contiguous float32 [samples]")
+    })?;
+    Ok(TtsRequest {
+        text,
+        sampling: TtsSampling {
+            language: Some(language),
+            top_k: Some(1),
+            max_seconds: Some(max_seconds),
+            repetition_penalty: Some(repetition_penalty),
+            ..Default::default()
+        },
+        extension: TtsExtension::Qwen3TtsBase(Qwen3TtsBaseInputs {
+            reference_text,
+            reference_audio_24k,
+        }),
+        ..Default::default()
+    })
+}
+
 /// Python binding for a loaded GPT-SoVITS V5 tts runtime: the Python policy
 /// owns the text front-end and passes phone/BERT IDs and reference features
 /// through the tts contract's typed request extension.
@@ -323,6 +366,7 @@ fn schema_answer_to_python<'py>(
 pub struct SpeechRunner {
     model: LoadedModel,
     prepared: RefCell<Option<Box<dyn PreparedTts>>>,
+    prepared_request: Option<Box<dyn PreparedTts<TtsRequestSpec>>>,
     device: Device,
     model_path: PathBuf,
 }
@@ -337,6 +381,7 @@ impl SpeechRunner {
         precision="auto",
         model_name="gpt_sovits",
         autotune=false,
+        tuning_dir=None,
     ))]
     fn from_pretrained(
         model_path: PathBuf,
@@ -344,12 +389,14 @@ impl SpeechRunner {
         precision: &str,
         model_name: &str,
         autotune: bool,
+        tuning_dir: Option<PathBuf>,
     ) -> PyResult<Self> {
         let device = parse_device(device)?;
         let options = LoadOptions {
             model_name: Some(model_name.to_owned()),
             precision: parse_precision(precision)?,
             autotune,
+            tuning_path: tuning_dir,
             ..LoadOptions::default()
         };
         let mut model =
@@ -363,6 +410,7 @@ impl SpeechRunner {
         Ok(Self {
             model,
             prepared: RefCell::new(None),
+            prepared_request: None,
             device,
             model_path,
         })
@@ -414,8 +462,9 @@ impl SpeechRunner {
         Ok(())
     }
 
-    fn clear_prepared(&self) {
+    fn clear_prepared(&mut self) {
         self.prepared.replace(None);
+        self.prepared_request = None;
     }
 
     /// Control conditioning reuse independently of CUDA Graph preparation.
@@ -690,6 +739,69 @@ impl SpeechRunner {
         Ok(result.into())
     }
 
+    #[pyo3(signature = (text, reference_text, reference_audio_24k, *, workspace_bytes, language="auto", max_seconds=30.0, repetition_penalty=1.05))]
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_qwen3_base(
+        &mut self,
+        text: &str,
+        reference_text: &str,
+        reference_audio_24k: PyReadonlyArray1<'_, f32>,
+        workspace_bytes: usize,
+        language: &str,
+        max_seconds: f32,
+        repetition_penalty: f32,
+    ) -> PyResult<()> {
+        let request = qwen3_base_request(
+            text,
+            reference_text,
+            &reference_audio_24k,
+            language,
+            max_seconds,
+            repetition_penalty,
+        )?;
+        let plan = self
+            .model
+            .tts_mut()
+            .map_err(runtime_err)?
+            .prepare_request(&request, workspace_bytes)
+            .map_err(runtime_err)?;
+        self.prepared_request = Some(plan);
+        Ok(())
+    }
+
+    #[pyo3(signature = (text, reference_text, reference_audio_24k, *, language="auto", max_seconds=30.0, repetition_penalty=1.05))]
+    fn synthesize_qwen3_base<'py>(
+        &mut self,
+        py: Python<'py>,
+        text: &str,
+        reference_text: &str,
+        reference_audio_24k: PyReadonlyArray1<'py, f32>,
+        language: &str,
+        max_seconds: f32,
+        repetition_penalty: f32,
+    ) -> PyResult<PyObject> {
+        let request = qwen3_base_request(
+            text,
+            reference_text,
+            &reference_audio_24k,
+            language,
+            max_seconds,
+            repetition_penalty,
+        )?;
+        let audio = match &self.prepared_request {
+            Some(plan) => plan.run(&request),
+            None => self.model.synthesize(&request),
+        }
+        .map_err(runtime_err)?;
+        let valid_length = audio.samples.len();
+        let result = PyDict::new_bound(py);
+        result.set_item("samples", audio.samples.into_pyarray_bound(py))?;
+        result.set_item("sample_rate", audio.sample_rate)?;
+        result.set_item("valid_length", valid_length)?;
+        result.set_item("complete", audio.complete)?;
+        Ok(result.into())
+    }
+
     #[getter]
     fn sample_rate(&mut self) -> PyResult<u32> {
         Ok(self
@@ -727,6 +839,228 @@ impl SpeechRunner {
         ))
     }
 }
+/// ASR model runner (qwen3-asr, etc.). Loads via `AutoModel` and exposes
+/// `transcribe(waveform, language, task, max_new_tokens)` returning generated
+/// token ids plus stop metadata, plus optional fixed-profile preparation via
+/// `prepare` / `clear_prepared`. There is no `prompt_token_ids` parameter:
+/// families that build their prompt internally receive an empty slice.
+/// Tokenizer loading and text decoding stay in the policy layer.
+#[pyclass(unsendable)]
+pub struct AsrRunner {
+    model: LoadedModel,
+    prepared: RefCell<Option<Box<dyn PreparedAsr>>>,
+    device: Device,
+    model_path: PathBuf,
+}
+
+#[pymethods]
+impl AsrRunner {
+    /// Load an ASR model checkpoint (the family's converted `-apxinf`
+    /// directory).
+    ///
+    /// * `model_path` — checkpoint directory (config.json + safetensors).
+    /// * `device` — `cuda:N` (default `cuda:0`); the native ASR family is
+    ///   CUDA-only.
+    /// * `autotune` — tune missing GEMM recipes from the first request.
+    /// * `tuning_dir` — directory to persist tuning recipes.
+    #[staticmethod]
+    #[pyo3(signature = (model_path, device="cuda:0", autotune=false, tuning_dir=None))]
+    fn load(
+        model_path: PathBuf,
+        device: &str,
+        autotune: bool,
+        tuning_dir: Option<PathBuf>,
+    ) -> PyResult<Self> {
+        let device = parse_device(device)?;
+        let options = LoadOptions {
+            autotune,
+            tuning_path: tuning_dir,
+            ..LoadOptions::default()
+        };
+        let model = AutoModel::load_model(device, &model_path, &options).map_err(runtime_err)?;
+        model.asr().map_err(|_| {
+            PyValueError::new_err(format!(
+                "apxinf_py.AsrRunner.load: {:?} is not an ASR model",
+                model_path
+            ))
+        })?;
+        Ok(Self {
+            model,
+            prepared: RefCell::new(None),
+            device,
+            model_path,
+        })
+    }
+
+    /// Capture fixed-shape CUDA graphs for `AsrSpec(audio_samples, prompt_tokens, max_new_tokens)`.
+    ///
+    /// * `audio_samples` — exact waveform sample count that every `transcribe`
+    ///   call must supply while this prepared plan is active.
+    /// * `prompt_tokens` — exact prompt length for that audio length. For
+    ///   Qwen3-ASR the prompt is built internally from the audio length, so
+    ///   this must match the runtime's computed prompt length.
+    /// * `max_new_tokens` — upper bound on generated tokens; generation may
+    ///   stop earlier on EOS.
+    ///
+    /// The prepared plan replaces any previously prepared plan. A prepared
+    /// `transcribe` with a different waveform length (or a `max_new_tokens`
+    /// above this bound) is rejected; call `prepare` again or
+    /// `clear_prepared()` to change the audio length.
+    #[pyo3(signature = (audio_samples, prompt_tokens, max_new_tokens=512))]
+    fn prepare(
+        &self,
+        audio_samples: usize,
+        prompt_tokens: usize,
+        max_new_tokens: usize,
+    ) -> PyResult<()> {
+        let spec = AsrSpec {
+            audio_samples,
+            prompt_tokens,
+            max_new_tokens,
+        };
+        let prepared = self
+            .model
+            .asr()
+            .map_err(runtime_err)?
+            .prepare(&spec)
+            .map_err(runtime_err)?;
+        self.prepared.replace(Some(prepared));
+        Ok(())
+    }
+
+    /// Drop any active prepared ASR plan and revert `transcribe` to the direct
+    /// (non-prepared) path (variable audio lengths are again accepted, at the
+    /// cost of preparing the stage session). Also used to change audio length
+    /// after `prepare` without immediately preparing another plan.
+    fn clear_prepared(&self) {
+        self.prepared.replace(None);
+    }
+
+    #[getter]
+    fn is_prepared(&self) -> bool {
+        self.prepared.borrow().is_some()
+    }
+
+    /// Run one transcription request.
+    ///
+    /// * `waveform` — 1-D float32 numpy array, mono, already at the
+    ///   contract's sample rate (16 kHz). Direct (non-prepared) calls accept
+    ///   non-empty inputs up to the contract window (shorter inputs are padded;
+    ///   longer or empty inputs are rejected). With an active `prepare`, the
+    ///   sample count must equal the prepared `audio_samples` exactly; a
+    ///   different length requires re-preparing or `clear_prepared()`.
+    /// * `language` — explicit language code (e.g. `"Chinese"`); required by
+    ///   families without detection.
+    /// * `task` — `"transcribe"` (default).
+    /// * `max_new_tokens` — upper bound on generated tokens (default 512, the
+    ///   converted checkpoint's generation_config bound; clamped to the KV
+    ///   decode room). Generation may stop earlier on EOS or the decoder
+    ///   position limit; with an active `prepare`, values above the prepared
+    ///   bound are rejected.
+    ///
+    /// There is no `prompt_token_ids` parameter: the binding passes an empty
+    /// slice and families such as Qwen3-ASR build their prompt internally.
+    ///
+    /// Returns a dict with:
+    /// * `token_ids` — list[int] of generated ids (prefix excluded, EOS
+    ///   included when produced).
+    /// * `stopped_reason` — `"eos"`, `"max_tokens"`, or `"position_cap"`.
+    /// * `valid_tokens` — number of generated tokens.
+    #[pyo3(signature = (waveform, language, task="transcribe", max_new_tokens=512))]
+    fn transcribe(
+        &self,
+        py: Python<'_>,
+        waveform: PyReadonlyArray1<'_, f32>,
+        language: &str,
+        task: &str,
+        max_new_tokens: usize,
+    ) -> PyResult<PyObject> {
+        let wave = waveform.as_slice().map_err(|_| {
+            PyValueError::new_err(
+                "apxinf_py.AsrRunner.transcribe: waveform must be a 1-D float32 contiguous array",
+            )
+        })?;
+        let request = AsrRequest {
+            waveform: wave,
+            language: Some(language),
+            task: Some(task),
+            prompt_token_ids: &[],
+            max_new_tokens,
+        };
+        let output = if let Some(prepared) = self.prepared.borrow().as_ref() {
+            prepared.run(&request)
+        } else {
+            let asr = self.model.asr().map_err(runtime_err)?;
+            asr.transcribe(&request)
+        }
+        .map_err(runtime_err)?;
+        let reason = match output.stopped_reason {
+            AsrStopReason::Eos => "eos",
+            AsrStopReason::MaxTokens => "max_tokens",
+            AsrStopReason::PositionCap => "position_cap",
+        };
+        let result = PyDict::new_bound(py);
+        result.set_item("token_ids", output.token_ids)?;
+        result.set_item("stopped_reason", reason)?;
+        result.set_item("valid_tokens", output.valid_tokens)?;
+        Ok(result.into())
+    }
+
+    /// Sample rate the runtime's canonical waveform input uses (16 kHz).
+    #[getter]
+    fn sample_rate(&self) -> PyResult<u32> {
+        Ok(self.model.asr().map_err(runtime_err)?.contract().sample_rate)
+    }
+
+    /// Maximum waveform samples accepted by one request (30 s window).
+    #[getter]
+    fn max_audio_samples(&self) -> PyResult<usize> {
+        Ok(self
+            .model
+            .asr()
+            .map_err(runtime_err)?
+            .contract()
+            .max_audio_samples)
+    }
+
+    /// Maximum decoder positions.
+    #[getter]
+    fn max_decoder_positions(&self) -> PyResult<usize> {
+        Ok(self
+            .model
+            .asr()
+            .map_err(runtime_err)?
+            .contract()
+            .max_decoder_positions)
+    }
+
+    /// Language codes accepted by `transcribe`.
+    #[getter]
+    fn languages(&self) -> PyResult<Vec<String>> {
+        Ok(self.model.asr().map_err(runtime_err)?.contract().languages)
+    }
+
+    #[getter]
+    fn device(&self) -> String {
+        self.device.to_string()
+    }
+
+    #[getter]
+    fn model_path(&self) -> String {
+        self.model_path.display().to_string()
+    }
+
+    fn __repr__(&self) -> String {
+        let languages = self.languages().map(|l| l.len()).unwrap_or(0);
+        format!(
+            "AsrRunner(device={}, languages={}, path={:?})",
+            self.device(),
+            languages,
+            self.model_path
+        )
+    }
+}
+
 /// Decision model runner (d3-mini, Clef, etc.). Loads via `AutoModel` and exposes
 /// encoded-prompt and schema requests through the same model handle.
 #[pyclass(unsendable)]
@@ -1480,7 +1814,7 @@ impl ModelRunner {
     ///
     /// * `model` — model name, e.g. `"pi05"`.
     /// * `path` — checkpoint directory or index file.
-    /// * `device` — `cuda:N` (default), `metal:N` (`mlx:N` alias), or `cpu`.
+    /// * `device` — `cuda:N` (default), `hip:N`, `dcu:N`, `maca:N`, `metal:N` (`mlx:N` alias), or `cpu`.
     ///   The selected family and compiled features must support that backend.
     /// * `model_variant` — family-owned implementation selection for every VLA policy;
     ///   PI0.5 CPU accepts auto/fp32_reference.
@@ -1497,6 +1831,9 @@ impl ModelRunner {
     ///   over it. The horizon is a sequence length, not a weight dimension, so
     ///   the same weights load and run at the requested chunk length.
     /// * `num_views` - serve fewer cameras than the checkpoint declares.
+    /// * `execution` - for VLA runtimes with selectable implicit plans, choose
+    ///   `"eager"`, `"prefer-graph"` (allows fallback), or `"require-graph"`
+    ///   (capture failure is an error). Omit to use the model's default.
     ///
     /// `num_views` exists because a deployment often has fewer cameras than the
     /// checkpoint was trained with. Dropping the trailing views is numerically
@@ -1506,7 +1843,7 @@ impl ModelRunner {
     /// tokens per step. Nothing weight-shaped depends on the count; it only sizes
     /// the prefix, so this is a load-time constant, not a per-request one.
     #[staticmethod]
-    #[pyo3(signature = (model, path, device="cuda:0", precision="auto", calibration=None, tactics=None, autotune=false, config_json=None, action_horizon=None, num_views=None, num_flow_steps=None, flow_start_time=None, sampling_seed=0, assets=None, model_variant=None, weight_layout_budget_bytes=None))]
+    #[pyo3(signature = (model, path, device="cuda:0", precision="auto", calibration=None, tactics=None, autotune=false, config_json=None, action_horizon=None, num_views=None, num_flow_steps=None, flow_start_time=None, sampling_seed=0, assets=None, model_variant=None, weight_layout_budget_bytes=None, execution=None))]
     fn load(
         model: &str,
         path: PathBuf,
@@ -1524,6 +1861,7 @@ impl ModelRunner {
         assets: Option<BTreeMap<String, PathBuf>>,
         model_variant: Option<String>,
         weight_layout_budget_bytes: Option<usize>,
+        execution: Option<&str>,
     ) -> PyResult<Self> {
         let device = parse_device(device)?;
         // Only explicit PI0.5 overrides bypass AutoModel's config loading.
@@ -1567,6 +1905,7 @@ impl ModelRunner {
             precision: parse_precision(precision)?,
             model_variant,
             weight_layout_budget_bytes,
+            execution_policy: execution.map(parse_execution_policy).transpose()?,
             calibration_path: calibration,
             tuning_path: tactics,
             assets: assets.unwrap_or_default(),
@@ -1597,7 +1936,7 @@ impl ModelRunner {
     /// parameters, letting one call sweep 2/3-view, image size, horizon, etc.
     ///
     /// * `model` — model name, e.g. `"pi05"`.
-    /// * `device` — `cuda:N` (default), `metal:N` (`mlx:N` alias), or `cpu`.
+    /// * `device` — `cuda:N` (default), `hip:N`, `dcu:N`, `maca:N`, `metal:N` (`mlx:N` alias), or `cpu`.
     ///   The selected family and compiled features must support that backend.
     /// * `model_variant` — CUDA: `bf16` (default), `fp8_static`, or `int8_dynamic`;
     ///   CPU: explicitly select `auto` or `fp32_reference`.
@@ -2390,6 +2729,13 @@ impl ModelRunner {
         Ok(self.model.vla().map_err(runtime_err)?.model_variant())
     }
 
+    /// Current implicit execution mode, as reported by the loaded VLA runtime.
+    /// Check after inference: a runtime may prepare its plan on first use.
+    #[getter]
+    fn execution_mode(&self) -> PyResult<&'static str> {
+        Ok(self.model.vla().map_err(runtime_err)?.execution_mode())
+    }
+
     /// Complete supplied-noise shape; it may differ from the action readout.
     #[getter]
     fn initial_latent_shape(&self) -> PyResult<Vec<usize>> {
@@ -2457,6 +2803,7 @@ fn apxinf_py(module: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     module.add_class::<ModelRunner>()?;
     module.add_class::<SpeechRunner>()?;
+    module.add_class::<AsrRunner>()?;
     module.add_class::<DecisionRunner>()?;
     module.add_class::<PackedRgbU8>()?;
     module.add_class::<HfTokenizer>()?;
@@ -2513,7 +2860,7 @@ mod tests {
             SchemaDecisionScore,
         };
 
-        const REQUEST: &str = include_str!("../../../tests/fixtures/decision/schema.json");
+        const REQUEST: &str = include_str!("../../../verification/fixtures/decision/schema.json");
 
         struct StubCodeRuntime {
             output: Option<apxinf_core::Result<DecisionOutput>>,
@@ -2775,6 +3122,12 @@ mod tests {
         assert!(matches!(parse_device("cuda").unwrap(), Device::Cuda(0)));
         assert!(matches!(parse_device("hip").unwrap(), Device::Hip(0)));
         assert!(matches!(parse_device("hip:2").unwrap(), Device::Hip(2)));
+        assert_eq!(parse_device("dcu").unwrap(), Device::Dcu(0));
+        assert_eq!(parse_device("dcu:2").unwrap(), Device::Dcu(2));
+        assert!(parse_device("dcu:-1").is_err());
+        assert_eq!(parse_device("maca").unwrap(), Device::Maca(0));
+        assert_eq!(parse_device("maca:2").unwrap(), Device::Maca(2));
+        assert!(parse_device("maca:-1").is_err());
         assert!(matches!(parse_device("cuda:1").unwrap(), Device::Cuda(1)));
         assert!(matches!(parse_device("cpu").unwrap(), Device::Cpu));
         assert_eq!(parse_device("metal").unwrap(), Device::Metal(0));
@@ -2825,5 +3178,115 @@ mod tests {
         assert!(PackedRgbU8::from_slices(&[&[]]).is_err());
         let part = &[1u8][..];
         assert!(PackedRgbU8::from_slices(&vec![part; 65_536]).is_err());
+    }
+
+    #[test]
+    fn speech_runner_from_pretrained_accepts_str_and_pathlike_and_rejects_non_path() {
+        use pyo3::exceptions::PyTypeError;
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let cls = py.get_type_bound::<SpeechRunner>();
+            let pathlib = py.import_bound("pathlib").unwrap();
+            let missing_str = "/nonexistent/apxinf-speech-checkpoint";
+            let missing_path = pathlib.call_method1("Path", (missing_str,)).unwrap();
+
+            let ns = PyDict::new_bound(py);
+            py.run_bound(
+                "class CustomPath:\n    def __init__(self, value):\n        self._value = value\n    def __fspath__(self):\n        return self._value\ncustom_path = CustomPath('/nonexistent/apxinf-speech-checkpoint')\n",
+                None,
+                Some(&ns),
+            )
+            .unwrap();
+            let custom_path = ns.get_item("custom_path").unwrap().unwrap();
+
+            let kwargs = PyDict::new_bound(py);
+            kwargs.set_item("device", "cpu").unwrap();
+            for arg in [
+                missing_str.into_py(py),
+                missing_path.into_py(py),
+                custom_path.into_py(py),
+            ] {
+                let err = cls
+                    .call_method("from_pretrained", (arg,), Some(&kwargs))
+                    .unwrap_err();
+                assert!(err.is_instance_of::<PyRuntimeError>(py), "{err}");
+            }
+
+            let err = cls
+                .call_method("from_pretrained", (123i64,), Some(&kwargs))
+                .unwrap_err();
+            assert!(err.is_instance_of::<PyTypeError>(py), "{err}");
+        });
+    }
+
+    #[test]
+    fn model_runner_load_assets_accepts_str_and_path_dicts_and_rejects_non_dict_or_bad_values() {
+        use pyo3::exceptions::PyTypeError;
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let cls = py.get_type_bound::<ModelRunner>();
+            let pathlib = py.import_bound("pathlib").unwrap();
+            let types_mod = py.import_bound("types").unwrap();
+            let path_obj = pathlib.call_method1("Path", ("/tmp/norm.json",)).unwrap();
+
+            let str_assets = PyDict::new_bound(py);
+            str_assets.set_item("norm", "/tmp/norm.json").unwrap();
+
+            let path_assets = PyDict::new_bound(py);
+            path_assets.set_item("norm", &path_obj).unwrap();
+
+            let mixed_assets = PyDict::new_bound(py);
+            mixed_assets.set_item("a", "/tmp/a.json").unwrap();
+            mixed_assets.set_item("b", &path_obj).unwrap();
+
+            for assets in [
+                str_assets.into_py(py),
+                path_assets.into_py(py),
+                mixed_assets.into_py(py),
+                py.None(),
+            ] {
+                let kwargs = PyDict::new_bound(py);
+                kwargs.set_item("device", "cpu").unwrap();
+                kwargs.set_item("assets", assets).unwrap();
+                let err = cls
+                    .call_method(
+                        "load",
+                        ("pi05", "/nonexistent/apxinf-model"),
+                        Some(&kwargs),
+                    )
+                    .unwrap_err();
+                assert!(err.is_instance_of::<PyRuntimeError>(py), "{err}");
+            }
+
+            let mapping_src = PyDict::new_bound(py);
+            mapping_src.set_item("norm", "/tmp/norm.json").unwrap();
+            let mapping_proxy = types_mod
+                .call_method1("MappingProxyType", (mapping_src,))
+                .unwrap();
+
+            let bad_value = PyDict::new_bound(py);
+            bad_value.set_item("norm", 123i64).unwrap();
+
+            let bad_key = PyDict::new_bound(py);
+            bad_key.set_item(1i64, "/tmp/norm.json").unwrap();
+
+            for assets in [
+                mapping_proxy.into_py(py),
+                bad_value.into_py(py),
+                bad_key.into_py(py),
+            ] {
+                let kwargs = PyDict::new_bound(py);
+                kwargs.set_item("device", "cpu").unwrap();
+                kwargs.set_item("assets", assets).unwrap();
+                let err = cls
+                    .call_method(
+                        "load",
+                        ("pi05", "/nonexistent/apxinf-model"),
+                        Some(&kwargs),
+                    )
+                    .unwrap_err();
+                assert!(err.is_instance_of::<PyTypeError>(py), "{err}");
+            }
+        });
     }
 }

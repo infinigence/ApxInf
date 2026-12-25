@@ -285,7 +285,7 @@ impl RepackedWeight {
         let n64 = i64::try_from(n).map_err(|_| Error::Other("W8A8 N overflow".into()))?;
         let k64 = i64::try_from(k).map_err(|_| Error::Other("W8A8 K overflow".into()))?;
         let spec = abi::Spec {
-            version: 9,
+            version: 10,
             semantic: super::contracts::Semantic::Gemm as u32,
             a_dtype: 4,
             b_dtype: 4,
@@ -354,7 +354,7 @@ impl RepackedWeight {
         // depends on dtype/K/N and device features, never M. Future providers
         // with shape-dependent layouts must not be added to this fixed policy.
         let spec = abi::Spec {
-            version: 9,
+            version: 10,
             semantic: super::contracts::Semantic::Gemm as u32,
             a_dtype: 4,
             b_dtype: 4,
@@ -419,9 +419,13 @@ impl RepackedWeight {
                     }
                 }
             }
-            buffer.copy_from_host(&packed).map_err(Error::Cuda)?;
+            buffer
+                .copy_from_host_on(&packed, ctx.stream())
+                .map_err(Error::Cuda)?;
         } else {
-            buffer.copy_from_host(source).map_err(Error::Cuda)?;
+            buffer
+                .copy_from_host_on(source, ctx.stream())
+                .map_err(Error::Cuda)?;
         }
         let tensor = buffer.into_tensor(weight.shape().clone(), DType::I8);
         let state = Self::new(&tensor)?;

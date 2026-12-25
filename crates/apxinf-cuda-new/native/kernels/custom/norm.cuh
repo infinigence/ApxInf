@@ -380,6 +380,33 @@ __global__ void rms_norm(const T* input, const T* weight, T* output, int rows,
   }
 }
 
+template <class T, int kPerThread>
+__global__ void rms_norm_registered(const T* input, const T* weight, T* output,
+                                    int rows, int cols, float eps) {
+  __shared__ float scratch[32];
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  const int64_t base = static_cast<int64_t>(row) * cols;
+  float cached[kPerThread];
+#pragma unroll
+  for (int i = 0; i < kPerThread; ++i) {
+    cached[i] = to_float(input[base + threadIdx.x + i * blockDim.x]);
+  }
+  float square_sum = 0.0f;
+#pragma unroll
+  for (int i = 0; i < kPerThread; ++i) {
+    square_sum += cached[i] * cached[i];
+  }
+  const float inverse_rms =
+      rsqrtf(block_sum_parallel_unsafe(square_sum, scratch) / cols + eps);
+#pragma unroll
+  for (int i = 0; i < kPerThread; ++i) {
+    const int64_t index = base + threadIdx.x + i * blockDim.x;
+    output[index] = from_float<T>(cached[i] * inverse_rms *
+                                  to_float(weight[threadIdx.x + i * blockDim.x]));
+  }
+}
+
 // Eight independent rows per CTA. Keep the four 32-element partial sums
 // and their combination in the same order as the 256-thread RMS kernel.
 // Eight BF16 values per lane; preserve the scalar 128-column reduction tree.
@@ -936,6 +963,71 @@ __global__ void bias_residual_rms_norm_bf16_packed8(
         stored.x * inverse_rms * w.x, stored.y * inverse_rms * w.y);
   }
   *reinterpret_cast<uint4*>(normalized + base) = rounded.vector;
+
+}
+// Vector form of the operator above for the decode shapes: one 16-byte load
+// per operand per thread and the rounded row kept in registers, so `hidden` is
+// written once and never read back.  Requires cols == blockDim.x * 8 and
+// 16-byte aligned pointers; the caller checks both.  The squares are summed
+// over each thread's eight adjacent columns rather than a strided set, so the
+// reduction order differs from the scalar kernel by construction.
+__global__ void bias_residual_rms_norm_vec8_bf16(
+    const uint4* __restrict__ projection, const uint4* __restrict__ bias,
+    const uint4* __restrict__ residual, const uint4* __restrict__ weight,
+    uint4* __restrict__ hidden, uint4* __restrict__ normalized, int cols,
+    float eps) {
+  __shared__ float scratch[32];
+  const int64_t base =
+      static_cast<int64_t>(blockIdx.x) * (cols >> 3) + threadIdx.x;
+  const bool has_bias = bias != nullptr;
+  const uint4 packed_projection = projection[base];
+  const uint4 packed_residual = residual[base];
+  const uint4 packed_weight = weight[threadIdx.x];
+  uint4 packed_bias = make_uint4(0, 0, 0, 0);
+  if (has_bias) packed_bias = bias[threadIdx.x];
+  const __nv_bfloat162* p2 =
+      reinterpret_cast<const __nv_bfloat162*>(&packed_projection);
+  const __nv_bfloat162* r2 =
+      reinterpret_cast<const __nv_bfloat162*>(&packed_residual);
+  const __nv_bfloat162* b2 =
+      reinterpret_cast<const __nv_bfloat162*>(&packed_bias);
+  const __nv_bfloat162* w2 =
+      reinterpret_cast<const __nv_bfloat162*>(&packed_weight);
+  float cached[8];
+  float square_sum = 0.0f;
+  uint4 packed_hidden;
+  __nv_bfloat162* h2 = reinterpret_cast<__nv_bfloat162*>(&packed_hidden);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 projected = __bfloat1622float2(p2[i]);
+    const float2 residual_row = __bfloat1622float2(r2[i]);
+    float lo = projected.x + residual_row.x;
+    float hi = projected.y + residual_row.y;
+    if (has_bias) {
+      const float2 bias_row = __bfloat1622float2(b2[i]);
+      lo += bias_row.x;
+      hi += bias_row.y;
+    }
+    const __nv_bfloat162 rounded = __floats2bfloat162_rn(lo, hi);
+    h2[i] = rounded;
+    const float2 stored = __bfloat1622float2(rounded);
+    cached[2 * i] = stored.x;
+    cached[2 * i + 1] = stored.y;
+    square_sum += stored.x * stored.x;
+    square_sum += stored.y * stored.y;
+  }
+  hidden[base] = packed_hidden;
+  const float inverse_rms =
+      rsqrtf(block_sum_parallel_unsafe(square_sum, scratch) / cols + eps);
+  uint4 packed_normalized;
+  __nv_bfloat162* n2 = reinterpret_cast<__nv_bfloat162*>(&packed_normalized);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 scaled = __bfloat1622float2(w2[i]);
+    n2[i] = __floats2bfloat162_rn(cached[2 * i] * inverse_rms * scaled.x,
+                                  cached[2 * i + 1] * inverse_rms * scaled.y);
+  }
+  normalized[base] = packed_normalized;
 }
 
 template <class T>
@@ -1389,6 +1481,563 @@ __global__ void column_norm_input_statistics(
   for (int64_t row = threadIdx.x; row < rows; row += blockDim.x) {
     const int64_t index = row * cols + col;
     output[index] = from_float<T>(scale * to_float(input[index]) + shift);
+  }
+}
+
+// Warp-per-row FP8-output variants of the kernels above, for kernels
+// launched with 256 threads per row, cols % 8 == 0, cols <= 8 * 32 *
+// kVectors and 16-byte aligned rows. They are bitwise equal to the generic
+// kernels.
+//
+// Lane L owns the 16-byte vectors L, L + 32, ... of the row, i.e. columns
+// 8L + i + 256 j. Those are exactly the columns generic thread t = 8L + i
+// visits (t, t + 256, ...), so the lane's eight per-i partial sums in
+// ascending j are the generic threads' partial sums, and warp_row_sum
+// replays the generic warp_sum / block_sum_parallel_unsafe tree over those
+// 256 values addition by addition. Elementwise values use the generic
+// expressions unchanged. One warp per row keeps many rows in flight per SM
+// without block barriers.
+namespace warp_row {
+
+constexpr int kVectors = 8;  // most 16-byte vectors per lane (cols <= 2048)
+constexpr int kRowsPerBlock = 4;
+constexpr unsigned kFull = 0xffffffffu;
+
+struct alignas(16) Half8 {
+  half2 h[4];
+};
+
+__device__ __forceinline__ void to_float8(const Half8& in, float out[8]) {
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    out[2 * i] = __low2float(in.h[i]);
+    out[2 * i + 1] = __high2float(in.h[i]);
+  }
+}
+
+// One 128-bit load / store per vector (a Half8 copy would split into four
+// 32-bit accesses).
+__device__ __forceinline__ Half8 load8(const half* row, int vector) {
+  const uint4 bits = reinterpret_cast<const uint4*>(row)[vector];
+  Half8 out;
+  out.h[0] = *reinterpret_cast<const half2*>(&bits.x);
+  out.h[1] = *reinterpret_cast<const half2*>(&bits.y);
+  out.h[2] = *reinterpret_cast<const half2*>(&bits.z);
+  out.h[3] = *reinterpret_cast<const half2*>(&bits.w);
+  return out;
+}
+
+__device__ __forceinline__ void store8(half* row, int vector,
+                                       const Half8& value) {
+  uint4 bits;
+  bits.x = *reinterpret_cast<const unsigned*>(&value.h[0]);
+  bits.y = *reinterpret_cast<const unsigned*>(&value.h[1]);
+  bits.z = *reinterpret_cast<const unsigned*>(&value.h[2]);
+  bits.w = *reinterpret_cast<const unsigned*>(&value.h[3]);
+  reinterpret_cast<uint4*>(row)[vector] = bits;
+}
+
+__device__ __forceinline__ __nv_fp8_e4m3 quantize(float value,
+                                                  float inverse_scale) {
+  value = fminf(448.0f, fmaxf(-448.0f, value * inverse_scale));
+  return static_cast<__nv_fp8_e4m3>(value);
+}
+
+__device__ __forceinline__ void store_fp8x8(__nv_fp8_e4m3* row, int vector,
+                                            const __nv_fp8_e4m3 value[8]) {
+  uint2 packed;
+  packed.x = value[0].__x | (value[1].__x << 8) | (value[2].__x << 16) |
+             (static_cast<unsigned>(value[3].__x) << 24);
+  packed.y = value[4].__x | (value[5].__x << 8) | (value[6].__x << 16) |
+             (static_cast<unsigned>(value[7].__x) << 24);
+  reinterpret_cast<uint2*>(row)[vector] = packed;
+}
+
+// The generic 256-thread block sum of the partials of threads 8L + i
+// (partial[i] on lane L), returned on every lane.
+__device__ __forceinline__ float warp_row_sum(const float partial[8]) {
+  // warp_sum offset 16 and 8: generic lane x pairs with x + 16 (two lanes
+  // up here) and then with x + 8 (one lane up).
+  float b[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float a = partial[i] + __shfl_down_sync(kFull, partial[i], 2);
+    b[i] = a + __shfl_down_sync(kFull, a, 1);
+  }
+  // Offsets 4, 2, 1 stay within the lane; valid on lanes 4w (warp w).
+  const float c0 = b[0] + b[4], c1 = b[1] + b[5];
+  const float c2 = b[2] + b[6], c3 = b[3] + b[7];
+  const float warp_total = (c0 + c2) + (c1 + c3);
+  // Block level: warp 0 sums scratch[0..7] padded with zeros; adding the
+  // zeros leaves each value unchanged, so the tree is (e_x + e_{x+4}), then
+  // pairs two apart, then the last pair.
+  float f = warp_total + __shfl_down_sync(kFull, warp_total, 16);
+  f = f + __shfl_down_sync(kFull, f, 8);
+  f = f + __shfl_down_sync(kFull, f, 4);
+  return __shfl_sync(kFull, f, 0);
+}
+
+}  // namespace warp_row
+
+// The kernels below are templated on V, the 16-byte vectors per lane
+// (ceil(cols / 256)), and keep the row as packed halves: every cached value
+// is an F16 (an input element or the rounded hidden value), so converting it
+// to float on each use gives the same float as converting it once. Both keep
+// the register count low enough for every row of a prefill to be resident in
+// one wave.
+
+template <int V>
+__device__ __forceinline__ float warp_row_square_sum(const warp_row::Half8 (&row)[V],
+                                                     int lane, int vectors) {
+  using namespace warp_row;
+  float partial[8] = {};
+#pragma unroll
+  for (int j = 0; j < V; ++j) {
+    if (lane + 32 * j >= vectors) continue;
+    float x[8];
+    to_float8(row[j], x);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) partial[i] += x[i] * x[i];
+  }
+  return warp_row_sum(partial);
+}
+
+// Mean and inverse standard deviation of the cached row, as the generic
+// layer-norm kernels compute them.
+template <int V>
+__device__ __forceinline__ void warp_row_layer_stats(
+    const warp_row::Half8 (&row)[V], int lane, int vectors, int cols,
+    float eps, float& mean, float& inverse_std) {
+  using namespace warp_row;
+  float partial[8] = {};
+#pragma unroll
+  for (int j = 0; j < V; ++j) {
+    if (lane + 32 * j >= vectors) continue;
+    float x[8];
+    to_float8(row[j], x);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) partial[i] += x[i];
+  }
+  mean = warp_row_sum(partial) / cols;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) partial[i] = 0.0f;
+#pragma unroll
+  for (int j = 0; j < V; ++j) {
+    if (lane + 32 * j >= vectors) continue;
+    float x[8];
+    to_float8(row[j], x);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const float centered = x[i] - mean;
+      partial[i] += centered * centered;
+    }
+  }
+  inverse_std = rsqrtf(warp_row_sum(partial) / cols + eps);
+}
+
+template <int V>
+__device__ __forceinline__ void warp_row_load(const half* row_ptr, int lane,
+                                              int vectors,
+                                              warp_row::Half8 (&row)[V]) {
+  using namespace warp_row;
+#pragma unroll
+  for (int j = 0; j < V; ++j) {
+    const int vector = lane + 32 * j;
+    if (vector < vectors) row[j] = load8(row_ptr, vector);
+  }
+}
+
+// hidden = round_f16(projection + residual [+ bias]) as in the generic
+// kernels; the rounded values become the cached row. The projection and
+// residual loads of the row are issued before the first use so they are all
+// in flight.
+template <int V>
+__device__ __forceinline__ void warp_row_bias_residual(
+    const half* projection, const half* bias, const half* residual,
+    half* hidden, int64_t offset, int lane, int vectors,
+    warp_row::Half8 (&row)[V]) {
+  using namespace warp_row;
+  Half8 q[V];
+  warp_row_load<V>(projection + offset, lane, vectors, row);
+  warp_row_load<V>(residual + offset, lane, vectors, q);
+#pragma unroll
+  for (int j = 0; j < V; ++j) {
+    const int vector = lane + 32 * j;
+    if (vector >= vectors) continue;
+    float pf[8], qf[8], bf[8];
+    to_float8(row[j], pf);
+    to_float8(q[j], qf);
+    if (bias != nullptr) to_float8(load8(bias, vector), bf);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      float lo = pf[2 * i] + qf[2 * i];
+      float hi = pf[2 * i + 1] + qf[2 * i + 1];
+      if (bias != nullptr) {
+        lo += bf[2 * i];
+        hi += bf[2 * i + 1];
+      }
+      row[j].h[i] = __halves2half2(__float2half(lo), __float2half(hi));
+    }
+    store8(hidden + offset, vector, row[j]);
+  }
+}
+
+template <int V>
+__device__ __forceinline__ void warp_row_store_rms(
+    const warp_row::Half8 (&row)[V], const half* weight, float inverse_rms,
+    float inverse_scale, __nv_fp8_e4m3* out_row, int lane, int vectors) {
+  using namespace warp_row;
+#pragma unroll
+  for (int j = 0; j < V; ++j) {
+    const int vector = lane + 32 * j;
+    if (vector >= vectors) continue;
+    float x[8], w[8];
+    to_float8(row[j], x);
+    to_float8(load8(weight, vector), w);
+    __nv_fp8_e4m3 q[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      q[i] = quantize(x[i] * inverse_rms * w[i], inverse_scale);
+    store_fp8x8(out_row, vector, q);
+  }
+}
+
+template <int V>
+__device__ __forceinline__ void warp_row_store_layer(
+    const warp_row::Half8 (&row)[V], const half* weight, const half* bias,
+    float mean, float inverse_std, float inverse_scale,
+    __nv_fp8_e4m3* out_row, int lane, int vectors) {
+  using namespace warp_row;
+#pragma unroll
+  for (int j = 0; j < V; ++j) {
+    const int vector = lane + 32 * j;
+    if (vector >= vectors) continue;
+    float x[8], w[8], b[8];
+    to_float8(row[j], x);
+    to_float8(load8(weight, vector), w);
+    to_float8(load8(bias, vector), b);
+    __nv_fp8_e4m3 q[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      float value = (x[i] - mean) * inverse_std;
+      value = value * w[i] + b[i];
+      q[i] = quantize(value, inverse_scale);
+    }
+    store_fp8x8(out_row, vector, q);
+  }
+}
+
+template <int V>
+__global__ void rms_norm_quant_f16_e4m3_warp(
+    const half* input, const half* weight, __nv_fp8_e4m3* output,
+    int rows, int cols, float eps, float inverse_scale) {
+  using namespace warp_row;
+  const int lane = threadIdx.x & 31;
+  const int row_index = blockIdx.x * kRowsPerBlock + (threadIdx.x >> 5);
+  if (row_index >= rows) return;
+  const int vectors = cols / 8;
+  const int64_t offset = static_cast<int64_t>(row_index) * cols;
+  Half8 row[V];
+  warp_row_load<V>(input + offset, lane, vectors, row);
+  const float inverse_rms =
+      rsqrtf(warp_row_square_sum<V>(row, lane, vectors) / cols + eps);
+  warp_row_store_rms<V>(row, weight, inverse_rms, inverse_scale,
+                        output + offset, lane, vectors);
+}
+
+template <int V>
+__global__ void layer_norm_quant_f16_e4m3_warp(
+    const half* input, const half* weight, const half* bias,
+    __nv_fp8_e4m3* output, int rows, int cols, float eps,
+    float inverse_scale) {
+  using namespace warp_row;
+  const int lane = threadIdx.x & 31;
+  const int row_index = blockIdx.x * kRowsPerBlock + (threadIdx.x >> 5);
+  if (row_index >= rows) return;
+  const int vectors = cols / 8;
+  const int64_t offset = static_cast<int64_t>(row_index) * cols;
+  Half8 row[V];
+  warp_row_load<V>(input + offset, lane, vectors, row);
+  float mean, inverse_std;
+  warp_row_layer_stats<V>(row, lane, vectors, cols, eps, mean, inverse_std);
+  warp_row_store_layer<V>(row, weight, bias, mean, inverse_std, inverse_scale,
+                          output + offset, lane, vectors);
+}
+
+template <int V>
+__global__ void bias_residual_rms_norm_quant_f16_e4m3_warp(
+    const half* projection, const half* bias, const half* residual,
+    const half* weight, half* hidden, __nv_fp8_e4m3* normalized,
+    int rows, int cols, float eps, float inverse_scale) {
+  using namespace warp_row;
+  const int lane = threadIdx.x & 31;
+  const int row_index = blockIdx.x * kRowsPerBlock + (threadIdx.x >> 5);
+  if (row_index >= rows) return;
+  const int vectors = cols / 8;
+  const int64_t offset = static_cast<int64_t>(row_index) * cols;
+  Half8 row[V];
+  warp_row_bias_residual<V>(projection, bias, residual, hidden, offset, lane,
+                            vectors, row);
+  const float inverse_rms =
+      rsqrtf(warp_row_square_sum<V>(row, lane, vectors) / cols + eps);
+  warp_row_store_rms<V>(row, weight, inverse_rms, inverse_scale,
+                        normalized + offset, lane, vectors);
+}
+
+template <int V>
+__global__ void bias_residual_layer_norm_quant_f16_e4m3_warp(
+    const half* projection, const half* projection_bias, const half* residual,
+    const half* norm_weight, const half* norm_bias, half* hidden,
+    __nv_fp8_e4m3* normalized, int rows, int cols, float eps,
+    float inverse_scale) {
+  using namespace warp_row;
+  const int lane = threadIdx.x & 31;
+  const int row_index = blockIdx.x * kRowsPerBlock + (threadIdx.x >> 5);
+  if (row_index >= rows) return;
+  const int vectors = cols / 8;
+  const int64_t offset = static_cast<int64_t>(row_index) * cols;
+  Half8 row[V];
+  warp_row_bias_residual<V>(projection, projection_bias, residual, hidden,
+                            offset, lane, vectors, row);
+  float mean, inverse_std;
+  warp_row_layer_stats<V>(row, lane, vectors, cols, eps, mean, inverse_std);
+  warp_row_store_layer<V>(row, norm_weight, norm_bias, mean, inverse_std,
+                          inverse_scale, normalized + offset, lane, vectors);
+}
+
+struct alignas(16) NormBf16Pack8 {
+  __nv_bfloat162 pairs[4];
+};
+
+__global__ void bias_residual_bf16_vec8(
+    const NormBf16Pack8* projection, const NormBf16Pack8* bias,
+    const NormBf16Pack8* residual, NormBf16Pack8* output,
+    int64_t vec_count, int vec_cols) {
+  int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+  if (bias == nullptr) {
+    for (; index < vec_count; index += stride) {
+      const NormBf16Pack8 proj = projection[index];
+      const NormBf16Pack8 res = residual[index];
+      NormBf16Pack8 out;
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const float2 fp = __bfloat1622float2(proj.pairs[k]);
+        const float2 fr = __bfloat1622float2(res.pairs[k]);
+        out.pairs[k] = __floats2bfloat162_rn(fp.x + fr.x, fp.y + fr.y);
+      }
+      output[index] = out;
+    }
+  } else {
+    for (; index < vec_count; index += stride) {
+      const NormBf16Pack8 proj = projection[index];
+      const NormBf16Pack8 res = residual[index];
+      const NormBf16Pack8 b = bias[index % vec_cols];
+      NormBf16Pack8 out;
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const float2 fp = __bfloat1622float2(proj.pairs[k]);
+        const float2 fr = __bfloat1622float2(res.pairs[k]);
+        const float2 fb = __bfloat1622float2(b.pairs[k]);
+        out.pairs[k] = __floats2bfloat162_rn(
+            fp.x + fr.x + fb.x, fp.y + fr.y + fb.y);
+      }
+      output[index] = out;
+    }
+  }
+}
+
+template <int kVecsPerThread, bool kFullRow>
+__global__ void rms_norm_bf16_vec8_cached(
+    const NormBf16Pack8* input, const NormBf16Pack8* weight,
+    NormBf16Pack8* output, int rows, int vec_cols, float eps) {
+  __shared__ float scratch[32];
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  const int cols = vec_cols * 8;
+  const int64_t row_vec_base = static_cast<int64_t>(row) * vec_cols;
+  float vals[kVecsPerThread * 8];
+  float square_sum = 0.0f;
+#pragma unroll
+  for (int v = 0; v < kVecsPerThread; ++v) {
+    const int vec_col = threadIdx.x + v * static_cast<int>(blockDim.x);
+    if (kFullRow || vec_col < vec_cols) {
+      const NormBf16Pack8 in_pack = input[row_vec_base + vec_col];
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const float2 f = __bfloat1622float2(in_pack.pairs[k]);
+        vals[v * 8 + k * 2] = f.x;
+        vals[v * 8 + k * 2 + 1] = f.y;
+        square_sum += f.x * f.x + f.y * f.y;
+      }
+    }
+  }
+  const float inverse_rms =
+      rsqrtf(block_sum_parallel_unsafe(square_sum, scratch) / cols + eps);
+#pragma unroll
+  for (int v = 0; v < kVecsPerThread; ++v) {
+    const int vec_col = threadIdx.x + v * static_cast<int>(blockDim.x);
+    if (kFullRow || vec_col < vec_cols) {
+      const NormBf16Pack8 w_pack = weight[vec_col];
+      NormBf16Pack8 out_pack;
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const float2 fw = __bfloat1622float2(w_pack.pairs[k]);
+        out_pack.pairs[k] = __floats2bfloat162_rn(
+            vals[v * 8 + k * 2] * inverse_rms * fw.x,
+            vals[v * 8 + k * 2 + 1] * inverse_rms * fw.y);
+      }
+      output[row_vec_base + vec_col] = out_pack;
+    }
+  }
+}
+
+__global__ void rms_norm_bf16_vec8_strided(
+    const NormBf16Pack8* input, const NormBf16Pack8* weight,
+    NormBf16Pack8* output, int rows, int vec_cols, float eps) {
+  __shared__ float scratch[32];
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  const int cols = vec_cols * 8;
+  const int64_t row_vec_base = static_cast<int64_t>(row) * vec_cols;
+  float square_sum = 0.0f;
+  for (int vec_col = threadIdx.x; vec_col < vec_cols; vec_col += blockDim.x) {
+    const NormBf16Pack8 in_pack = input[row_vec_base + vec_col];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const float2 f = __bfloat1622float2(in_pack.pairs[k]);
+      square_sum += f.x * f.x + f.y * f.y;
+    }
+  }
+  const float inverse_rms =
+      rsqrtf(block_sum_parallel_unsafe(square_sum, scratch) / cols + eps);
+  for (int vec_col = threadIdx.x; vec_col < vec_cols; vec_col += blockDim.x) {
+    const NormBf16Pack8 in_pack = input[row_vec_base + vec_col];
+    const NormBf16Pack8 w_pack = weight[vec_col];
+    NormBf16Pack8 out_pack;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const float2 fi = __bfloat1622float2(in_pack.pairs[k]);
+      const float2 fw = __bfloat1622float2(w_pack.pairs[k]);
+      out_pack.pairs[k] = __floats2bfloat162_rn(
+          fi.x * inverse_rms * fw.x, fi.y * inverse_rms * fw.y);
+    }
+    output[row_vec_base + vec_col] = out_pack;
+  }
+}
+
+template <int kVecsPerThread, bool kFullRow>
+__global__ void bias_residual_rms_norm_bf16_vec8_cached(
+    const NormBf16Pack8* projection, const NormBf16Pack8* bias,
+    const NormBf16Pack8* residual, const NormBf16Pack8* weight,
+    NormBf16Pack8* hidden, NormBf16Pack8* normalized, int rows, int vec_cols,
+    float eps) {
+  __shared__ float scratch[32];
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  const int cols = vec_cols * 8;
+  const int64_t row_vec_base = static_cast<int64_t>(row) * vec_cols;
+  float vals[kVecsPerThread * 8];
+  float square_sum = 0.0f;
+#pragma unroll
+  for (int v = 0; v < kVecsPerThread; ++v) {
+    const int vec_col = threadIdx.x + v * static_cast<int>(blockDim.x);
+    if (kFullRow || vec_col < vec_cols) {
+      const NormBf16Pack8 proj = projection[row_vec_base + vec_col];
+      const NormBf16Pack8 res = residual[row_vec_base + vec_col];
+      NormBf16Pack8 b{};
+      if (bias != nullptr) b = bias[vec_col];
+      NormBf16Pack8 h_pack;
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const float2 fp = __bfloat1622float2(proj.pairs[k]);
+        const float2 fr = __bfloat1622float2(res.pairs[k]);
+        float sum_x = fp.x + fr.x;
+        float sum_y = fp.y + fr.y;
+        if (bias != nullptr) {
+          const float2 fb = __bfloat1622float2(b.pairs[k]);
+          sum_x += fb.x;
+          sum_y += fb.y;
+        }
+        const __nv_bfloat162 hp = __floats2bfloat162_rn(sum_x, sum_y);
+        h_pack.pairs[k] = hp;
+        const float2 fh = __bfloat1622float2(hp);
+        vals[v * 8 + k * 2] = fh.x;
+        vals[v * 8 + k * 2 + 1] = fh.y;
+        square_sum += fh.x * fh.x + fh.y * fh.y;
+      }
+      hidden[row_vec_base + vec_col] = h_pack;
+    }
+  }
+  const float inverse_rms =
+      rsqrtf(block_sum_parallel_unsafe(square_sum, scratch) / cols + eps);
+#pragma unroll
+  for (int v = 0; v < kVecsPerThread; ++v) {
+    const int vec_col = threadIdx.x + v * static_cast<int>(blockDim.x);
+    if (kFullRow || vec_col < vec_cols) {
+      const NormBf16Pack8 w_pack = weight[vec_col];
+      NormBf16Pack8 out_pack;
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const float2 fw = __bfloat1622float2(w_pack.pairs[k]);
+        out_pack.pairs[k] = __floats2bfloat162_rn(
+            vals[v * 8 + k * 2] * inverse_rms * fw.x,
+            vals[v * 8 + k * 2 + 1] * inverse_rms * fw.y);
+      }
+      normalized[row_vec_base + vec_col] = out_pack;
+    }
+  }
+}
+
+__global__ void bias_residual_rms_norm_bf16_vec8_strided(
+    const NormBf16Pack8* projection, const NormBf16Pack8* bias,
+    const NormBf16Pack8* residual, const NormBf16Pack8* weight,
+    NormBf16Pack8* hidden, NormBf16Pack8* normalized, int rows, int vec_cols,
+    float eps) {
+  __shared__ float scratch[32];
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  const int cols = vec_cols * 8;
+  const int64_t row_vec_base = static_cast<int64_t>(row) * vec_cols;
+  float square_sum = 0.0f;
+  for (int vec_col = threadIdx.x; vec_col < vec_cols; vec_col += blockDim.x) {
+    const NormBf16Pack8 proj = projection[row_vec_base + vec_col];
+    const NormBf16Pack8 res = residual[row_vec_base + vec_col];
+    NormBf16Pack8 b{};
+    if (bias != nullptr) b = bias[vec_col];
+    NormBf16Pack8 h_pack;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const float2 fp = __bfloat1622float2(proj.pairs[k]);
+      const float2 fr = __bfloat1622float2(res.pairs[k]);
+      float sum_x = fp.x + fr.x;
+      float sum_y = fp.y + fr.y;
+      if (bias != nullptr) {
+        const float2 fb = __bfloat1622float2(b.pairs[k]);
+        sum_x += fb.x;
+        sum_y += fb.y;
+      }
+      const __nv_bfloat162 hp = __floats2bfloat162_rn(sum_x, sum_y);
+      h_pack.pairs[k] = hp;
+      const float2 fh = __bfloat1622float2(hp);
+      square_sum += fh.x * fh.x + fh.y * fh.y;
+    }
+    hidden[row_vec_base + vec_col] = h_pack;
+  }
+  const float inverse_rms =
+      rsqrtf(block_sum_parallel_unsafe(square_sum, scratch) / cols + eps);
+  for (int vec_col = threadIdx.x; vec_col < vec_cols; vec_col += blockDim.x) {
+    const NormBf16Pack8 h_pack = hidden[row_vec_base + vec_col];
+    const NormBf16Pack8 w_pack = weight[vec_col];
+    NormBf16Pack8 out_pack;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const float2 fh = __bfloat1622float2(h_pack.pairs[k]);
+      const float2 fw = __bfloat1622float2(w_pack.pairs[k]);
+      out_pack.pairs[k] = __floats2bfloat162_rn(
+          fh.x * inverse_rms * fw.x, fh.y * inverse_rms * fw.y);
+    }
+    normalized[row_vec_base + vec_col] = out_pack;
   }
 }
 

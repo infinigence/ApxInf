@@ -6,6 +6,10 @@ Run it directly on Thor/Orin over SSH, or let a registered GitHub Actions runner
 execute the same command. Direct execution does **not** require GitHub runner
 registration or a device address in the repository.
 
+On MetaX C550, follow the [MACA instructions](../../../../doc/maca-pi05.md#full-checkpoint-reference-on-c550)
+to run the Rust test with `maca,openblas` on the same frozen inputs. The
+`run.py` wrapper below selects CUDA and its board-specific recipes.
+
 ## Test layout and portable checks
 
 - `../pi05_reference_gate.rs`: Cargo integration test; three portable metric/input
@@ -145,7 +149,7 @@ verified accuracy improvements; do not lower them or substitute easier inputs.
 
 The [GPU workflow](../../../../.github/workflows/pi05-reference-gpu.yml) only has
 `workflow_dispatch`; opening or updating a PR does **not** start GPU jobs.
-The [portable workflow](../../../../.github/workflows/pi05-reference.yml) runs
+The [portable workflow](../../../../.github/workflows/ci-cpu.yml) runs
 CPU tests and the monotonic-policy check automatically for PRs.
 
 For GPU dispatch, an administrator must first:

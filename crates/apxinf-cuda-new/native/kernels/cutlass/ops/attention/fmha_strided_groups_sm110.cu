@@ -75,7 +75,7 @@ using TileShape = Shape<_256, _128, _64>;
 // flagged FMHA translation unit's symbols (the FMHA headers are configured by
 // `-DAPXINF_*` macros, which do not take part in name mangling -- two
 // identically parameterised instantiations compiled with different flag lines
-// would be a silent ODR violation). `scripts/check_kernel_architecture.sh`
+// would be a silent ODR violation). `verification/checks/cuda_new_architecture.py`
 // does not look for that, so the guard is structural.
 struct VisionMask : cutlass::fmha::collective::ResidualMask {};
 

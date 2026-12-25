@@ -10,11 +10,24 @@ use std::path::Path;
 pub struct Linear {
     pub weight: Array,
     pub bias: Option<Array>,
+    /// Optional 4/6/8-bit copy selected by `APXINF_TTS_W8_PREDICTOR` or
+    /// `APXINF_TTS_W8_TALKER` for one-row projections.
+    pub decode_copy: Option<apxinf_mlx::Quantized>,
 }
 
 impl Linear {
-    /// `nn.Linear`: `addmm(bias, x, W.T)` or `x @ W.T`.
+    /// `nn.Linear`: `addmm(bias, x, W.T)` or `x @ W.T`, with the quantized lane for a
+    /// single decode row when the copy exists.
     pub fn apply(&self, x: &Array) -> Result<Array> {
+        if let Some(copy) = &self.decode_copy {
+            if super::decode::single_row(x.shape()) {
+                let projected = copy.project(x)?;
+                return match &self.bias {
+                    Some(b) => projected.add(b),
+                    None => Ok(projected),
+                };
+            }
+        }
         let w = self.weight.transpose(&[1, 0])?;
         match &self.bias {
             Some(b) => b.addmm(x, &w, 1.0, 1.0),
@@ -43,6 +56,49 @@ pub struct Layer {
     pub attention: Attention,
     pub post_norm: Array,
     pub mlp: Mlp,
+}
+
+pub(super) fn prepare_decode_copies(
+    stream: &Stream,
+    predictor: &mut [Layer],
+    talker: &mut [Layer],
+    fused_predictor: bool,
+    predictor_bits: Option<i32>,
+    talker_bits: Option<i32>,
+) -> Result<()> {
+    let mut pending = Vec::new();
+    for (label, layers, fused_mlp, bits) in [
+        ("predictor", predictor, fused_predictor, predictor_bits),
+        ("talker", talker, false, talker_bits),
+    ] {
+        let Some(bits) = bits else { continue };
+        let mut count = 0;
+        let mut add = |linear: &mut Linear| -> Result<()> {
+            let copy = apxinf_mlx::Quantized::new(&linear.weight, bits)?;
+            pending.extend(copy.arrays());
+            linear.decode_copy = Some(copy);
+            count += 1;
+            Ok(())
+        };
+        for layer in layers {
+            let a = &mut layer.attention;
+            for linear in [&mut a.q, &mut a.k, &mut a.v, &mut a.o] {
+                add(linear)?;
+            }
+            // Fused SwiGLU reads the BF16 weights directly.
+            if !fused_mlp {
+                let m = &mut layer.mlp;
+                for linear in [&mut m.gate, &mut m.up, &mut m.down] {
+                    add(linear)?;
+                }
+            }
+        }
+        eprintln!("Qwen3-TTS: W{bits} decode copies on {count} {label} projections");
+    }
+    if !pending.is_empty() {
+        stream.eval(&pending)?;
+    }
+    Ok(())
 }
 
 pub struct Talker {
@@ -176,6 +232,7 @@ impl Take {
             } else {
                 None
             },
+            decode_copy: None,
         })
     }
 
@@ -532,5 +589,76 @@ impl Codec {
         ]);
         t.finish(stream, &derived)?;
         Ok(codec)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linear_uses_the_copy_only_for_one_row_and_preserves_bias() -> Result<()> {
+        let s = Stream::cpu()?;
+        // Give the two paths distinct weights so an accidental fallback is visible.
+        let w = Array::from_f32(&s, &[1, 64], &[1.; 64])?;
+        let linear = Linear {
+            weight: Array::zeros(&s, &[1, 64], MlxDType::F32)?,
+            bias: Some(Array::from_f32(&s, &[1], &[2.])?),
+            decode_copy: Some(apxinf_mlx::Quantized::new(&w, 8)?),
+        };
+        let one = w.reshape(&[1, 1, 64])?;
+        let projected = linear.apply(&one)?.to_f32_vec()?;
+        assert!((projected[0] - 66.).abs() < 1e-4);
+        for shape in [[1, 2, 64], [2, 1, 64]] {
+            let many = Array::from_f32(&s, &shape, &[1.; 128])?;
+            assert_eq!(linear.apply(&many)?.to_f32_vec()?, [2., 2.]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decode_copies_follow_the_selected_mlp_and_eval_together() -> Result<()> {
+        let s = Stream::cpu()?;
+        let w = Array::zeros(&s, &[8, 64], MlxDType::F32)?;
+        let linear = || Linear {
+            weight: w.clone(),
+            bias: None,
+            decode_copy: None,
+        };
+        let layer = || Layer {
+            input_norm: w.clone(),
+            post_norm: w.clone(),
+            attention: Attention {
+                q: linear(),
+                k: linear(),
+                v: linear(),
+                o: linear(),
+                qk_norm: None,
+            },
+            mlp: Mlp {
+                gate: linear(),
+                up: linear(),
+                down: linear(),
+            },
+        };
+        for fused in [false, true] {
+            let mut predictor = [layer()];
+            let mut talker = [layer()];
+            let before = s.counters().eval_calls;
+            prepare_decode_copies(&s, &mut predictor, &mut talker, fused, None, None)?;
+            assert_eq!(s.counters().eval_calls, before);
+            prepare_decode_copies(&s, &mut predictor, &mut talker, fused, Some(8), Some(4))?;
+            assert_eq!(s.counters().eval_calls, before + 1);
+            for (l, bits, skip_mlp) in [(&predictor[0], 8, fused), (&talker[0], 4, false)] {
+                let a = &l.attention;
+                for linear in [&a.q, &a.k, &a.v, &a.o] {
+                    assert_eq!(linear.decode_copy.as_ref().unwrap().bits(), bits);
+                }
+                for linear in [&l.mlp.gate, &l.mlp.up, &l.mlp.down] {
+                    assert_eq!(linear.decode_copy.is_none(), skip_mlp);
+                }
+            }
+        }
+        Ok(())
     }
 }

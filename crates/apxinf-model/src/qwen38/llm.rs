@@ -14,8 +14,10 @@ use super::config::{
     CHUNK, CONV_WIDTH, FULL_ATTENTION_INTERVAL, GDN_HEAD_DIM, GDN_V_HEADS, HEAD_DIM, KV_HEADS,
     LAYERS, MIN_KV_CAPACITY, QKV_WIDTH, VOCAB,
 };
+use super::image_encoder::{EncoderCacheInfo, ImageEncoder};
 use super::vision_weights::VisionWeights;
 use super::{backend, model, model_runner, vision, weights};
+use crate::bounded_cache::CacheLimits;
 
 /// Qwen3.8-27B-NVFP4. Batch 1, text and optional image input, BF16 KV cache.
 ///
@@ -30,13 +32,10 @@ pub struct Qwen38 {
     backend: Arc<dyn Backend>,
     model: weights::Model,
     /// Some text-only checkpoints intentionally omit the visual tower.
-    vision: Option<VisionWeights>,
+    vision: Option<ImageEncoder>,
     input_contract: Option<crate::vision_preprocess::VisionContract>,
-    /// Stable per-shape vision buffers and the session owning that traversal's
-    /// prepared executions. `ExecutionKey` includes binding pointers, so the
-    /// cache only hits while the scratch addresses stay put; a new patch count
-    /// replaces both together.
-    vision_session: Option<(vision::VisionScratch, ops::ExecutionSession)>,
+    image_preprocessor: std::cell::RefCell<crate::vision_preprocess::CudaVisionPreprocessor>,
+    cuda_image_preprocessing: bool,
     scratch: model::Scratch,
     prefill: Option<model::PrefillScratch>,
     /// The prepared prefill session, with the token count it was prepared for.
@@ -53,7 +52,42 @@ pub struct Qwen38 {
 }
 
 impl Qwen38 {
-    pub(crate) fn set_vision_contract(&mut self, contract: crate::vision_preprocess::VisionContract) {
+    /// Bound retained encoder features; either zero limit disables reuse.
+    /// The cache survives language-sequence reset and is dropped on model unload.
+    pub fn set_encoder_cache_limits(&mut self, limits: CacheLimits) -> Result<()> {
+        if let Some(encoder) = self.vision.as_mut() {
+            encoder.set_limits(&self.ctx, limits)?;
+        }
+        Ok(())
+    }
+
+    pub fn encoder_cache_info(&self) -> Option<EncoderCacheInfo> {
+        self.vision.as_ref().map(ImageEncoder::info)
+    }
+
+    pub fn clear_encoder_cache(&mut self) -> Result<()> {
+        if let Some(encoder) = self.vision.as_mut() {
+            encoder.clear(&self.ctx)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_cuda_image_preprocessing(&mut self, enabled: bool) {
+        self.cuda_image_preprocessing = enabled;
+        eprintln!(
+            "qwen38 image preprocessing: {}",
+            if enabled {
+                "cuda (checkpoint-eligible RGB)"
+            } else {
+                "cpu"
+            }
+        );
+    }
+
+    pub(crate) fn set_vision_contract(
+        &mut self,
+        contract: crate::vision_preprocess::VisionContract,
+    ) {
         self.input_contract = Some(contract);
     }
 
@@ -94,7 +128,7 @@ impl Qwen38 {
         );
         let vision = weights
             .contains_key("model.visual.patch_embed.proj.weight")
-            .then(|| VisionWeights::load(&weights, &ctx))
+            .then(|| VisionWeights::load(&weights, &ctx).map(ImageEncoder::new))
             .transpose()?;
         let model = weights::load_model(&ctx, &weights, true);
         ctx.synchronize().map_err(Error::Cuda)?;
@@ -120,7 +154,8 @@ impl Qwen38 {
             model,
             vision,
             input_contract: None,
-            vision_session: None,
+            image_preprocessor: std::cell::RefCell::new(Default::default()),
+            cuda_image_preprocessing: true,
             scratch,
             prefill: None,
             prefill_session: None,
@@ -304,49 +339,13 @@ impl Qwen38 {
             ));
         }
         let (positions, embeddings, rope_delta) = {
-            let vision_weights = self.vision.as_ref().ok_or_else(|| {
-                Error::Other(
-                    "qwen38 checkpoint does not contain model.visual weights required for image input"
-                        .into(),
-                )
+            let encoder = self.vision.as_mut().ok_or_else(|| {
+                Error::Other("qwen38 checkpoint has no visual weights for image input".into())
             })?;
             let positions = vision::rope_positions(token_ids, grid_thw)?;
-            let pixels = vision::upload_pixels(&self.ctx, pixel_values)?;
-            // Reuse the scratch and its prepared executions when the patch
-            // count repeats; a different shape needs both rebuilt, since the
-            // prepared traversal binds this scratch's addresses and GEMM
-            // shapes. The first traversal on a fresh pair must prepare.
-            let patches = pixels.shape().dims()[0];
-            let reuse = self
-                .vision_session
-                .as_ref()
-                .is_some_and(|(scratch, _)| scratch.patches() == patches);
-            if !reuse {
-                let scratch = vision::VisionScratch::new(&self.ctx, patches)?;
-                let session = ops::ExecutionSession::with_capacity(
-                    VISION_SESSION_ARENA,
-                    self.ctx.device_id(),
-                )?;
-                self.vision_session = Some((scratch, session));
-            }
-            let (scratch, session) = self
-                .vision_session
-                .as_ref()
-                .expect("vision session installed above");
-            let visual = vision::forward(
-                vision_weights,
-                &self.ctx,
-                scratch,
-                session,
-                reuse,
-                &pixels,
-                grid_thw,
-            )?;
-            if !reuse {
-                model_runner::report_session("vision", session);
-            }
+            let visual = encoder.encode(&self.ctx, pixel_values, grid_thw)?;
             let embeddings =
-                vision::embed_and_replace(&self.ctx, &self.model.embedding, token_ids, &visual)?;
+                vision::embed_and_replace(&self.ctx, &self.model.embedding, token_ids, visual)?;
             let max_position = positions
                 .iter()
                 .flat_map(|position| position.iter())
@@ -389,14 +388,14 @@ impl LlmTrait for Qwen38 {
         self.ensure_graphs();
         for (offset, &token) in token_ids.iter().enumerate() {
             let position = start + offset;
-            model_runner::set_token(&self.scratch, token as i32);
+            model_runner::set_token(&self.ctx, &self.scratch, token as i32);
             let mrope_position = position as i64 + self.rope_delta;
             if mrope_position < 0 || mrope_position > u32::MAX as i64 {
                 return Err(Error::Other(format!(
                     "qwen38 mRoPE position {mrope_position} is out of range"
                 )));
             }
-            model_runner::set_mrope_position(&self.scratch, [mrope_position as u32; 3]);
+            model_runner::set_mrope_position(&self.ctx, &self.scratch, [mrope_position as u32; 3]);
             model_runner::decode_step_with_phases(
                 &self.ctx,
                 &self.model,
@@ -422,6 +421,34 @@ impl LlmTrait for Qwen38 {
 
     fn vision_contract(&self) -> Option<&crate::vision_preprocess::VisionContract> {
         self.input_contract.as_ref()
+    }
+
+    fn prepare_images(
+        &self,
+        tokens: &[u32],
+        images: &[crate::vision_preprocess::DecodedImage],
+        max_prompt_tokens: usize,
+    ) -> Result<crate::vision_preprocess::PreparedVision> {
+        let c = self
+            .input_contract
+            .as_ref()
+            .ok_or_else(|| Error::Other("qwen38 has no image contract".into()))?;
+        // Preserve the existing accepted CPU contract for normalization
+        // configurations outside the CUDA lookup-table support domain.
+        if self.cuda_image_preprocessing
+            && c.image_mean == [c.image_mean[0]; 3]
+            && c.image_std == [c.image_std[0]; 3]
+        {
+            self.image_preprocessor.borrow_mut().prepare(
+                &self.ctx,
+                c,
+                tokens,
+                images,
+                max_prompt_tokens,
+            )
+        } else {
+            c.prepare(tokens, images, max_prompt_tokens)
+        }
     }
 
     fn capabilities(&self) -> LlmCapabilities {
@@ -451,14 +478,6 @@ impl LlmTrait for Qwen38 {
         VOCAB
     }
 }
-
-/// Vision session arena. The tower's own activations live in `VisionScratch`,
-/// so this covers only what the GEMM and Attention providers sub-allocate for
-/// their own workspaces. Both this and the prefill session currently report
-/// 0.00 MiB used under `APXINF_QWEN38_GRAPH_REPORT=1`; the reservation matches
-/// the prefill session's rather than being tuned down, so a candidate that
-/// does want a workspace is not the one to discover the limit.
-const VISION_SESSION_ARENA: usize = 64 * 1024 * 1024;
 
 fn validate_kv_capacity(start: usize, len: usize, capacity: usize) -> Result<()> {
     let end = start
@@ -501,7 +520,93 @@ use ops as _ops_used;
 
 #[cfg(test)]
 mod tests {
-    use super::validate_kv_capacity;
+    use super::*;
+
+    #[test]
+    #[ignore = "requires CUDA, real Qwen27B checkpoint and board lease"]
+    fn invalid_image_then_valid_retry_and_transposed_grid_reuse() -> Result<()> {
+        let path = std::path::PathBuf::from(std::env::var("APXINF_QWEN38_MODEL").unwrap());
+        let (weights, _) =
+            apxinf_loader::safetensors::load_native_path(&path).map_err(Error::Other)?;
+        let mut model = Qwen38::new_with_recipe_options(
+            weights,
+            Device::Cuda(0),
+            8192,
+            false,
+            std::env::var("APXINF_QWEN38_TEST_RECIPES").ok(),
+        )?;
+        model.set_encoder_cache_limits(crate::bounded_cache::CacheLimits {
+            max_entries: 0,
+            max_bytes: 0,
+        })?;
+        let tokens = [
+            7,
+            super::super::config::IMAGE_TOKEN_ID,
+            super::super::config::IMAGE_TOKEN_ID,
+            8,
+        ];
+        let pixels = |rows| {
+            Tensor::from_bf16(
+                vec![rows, 1536],
+                &vec![half::bf16::from_f32(0.25); rows * 1536],
+            )
+        };
+        let grid = [[1, 2, 4]];
+        assert!(model
+            .prefill_with_image(&tokens, &pixels(4)?, &grid)
+            .is_err());
+        assert!(
+            model
+                .vision
+                .as_ref()
+                .unwrap()
+                .profile_identity_for_test()
+                .is_none(),
+            "rejected input published a profile"
+        );
+        model.reset();
+        model.prefill_with_image(&tokens, &pixels(8)?, &grid)?;
+        let identity = model
+            .vision
+            .as_ref()
+            .unwrap()
+            .profile_identity_for_test()
+            .unwrap();
+        assert!(model
+            .prefill_with_image(&tokens, &pixels(4)?, &grid)
+            .is_err());
+        assert_eq!(
+            identity,
+            model
+                .vision
+                .as_ref()
+                .unwrap()
+                .profile_identity_for_test()
+                .unwrap()
+        );
+        model.reset();
+        let transposed = [[1, 4, 2]];
+        let replay = model.prefill_with_image(&tokens, &pixels(8)?, &transposed)?;
+        let replay = apxinf_cuda_new::transfers::to_cpu(&replay)?.to_f32_vec()?;
+        assert_eq!(
+            identity,
+            model
+                .vision
+                .as_ref()
+                .unwrap()
+                .profile_identity_for_test()
+                .unwrap(),
+            "transpose rebuilt the profile"
+        );
+        model.reset();
+        model.vision.as_mut().unwrap().drop_profile_for_test();
+        let fresh = model.prefill_with_image(&tokens, &pixels(8)?, &transposed)?;
+        assert_eq!(
+            replay,
+            apxinf_cuda_new::transfers::to_cpu(&fresh)?.to_f32_vec()?
+        );
+        Ok(())
+    }
 
     #[test]
     fn kv_capacity_accepts_boundary_and_rejects_oversized_prefill() {

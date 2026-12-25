@@ -220,7 +220,7 @@ void prepare_lowered(apxinf_runtime_t runtime, Execution& e, uint64_t limit) {
       tile->gemm=existing->second; e.tiles.push_back(std::move(tile)); continue;
     }
     apxinf_gemm_spec_t gs{};
-    gs.version=9; gs.a_dtype=gs.b_dtype=gs.output_dtype=APXINF_DTYPE_BF16;
+    gs.version=10; gs.a_dtype=gs.b_dtype=gs.output_dtype=APXINF_DTYPE_BF16;
     gs.accumulation_dtype=APXINF_DTYPE_F32; gs.b_is_immutable=1;
     gs.a_alignment=gs.output_alignment=256; gs.b_alignment=2;
     gs.m=tile->rows; gs.n=n; gs.k=e.k; gs.alpha_is_unit=gs.output_scale_is_unit=1;
@@ -287,6 +287,70 @@ extern "C" apxinf_status_t apxinf_conv3d_prepare(apxinf_runtime_t runtime,
     *execution=e.release();
   });
 }
+extern "C" uint32_t apxinf_patch_conv3d_available(apxinf_runtime_t runtime) {
+#if defined(APXINF_OPTIONAL_CUDNN) && CUDNN_VERSION >= 90000
+  return runtime && runtime->compute_major == 11 && runtime->compute_minor == 0 &&
+      library().backend_available && library().cudnnGetVersion_fn() >= 91200;
+#else
+  return 0;
+#endif
+}
+
+extern "C" apxinf_status_t apxinf_patch_conv3d_prepare(
+    apxinf_runtime_t runtime, const int32_t* shape, int32_t output_channels,
+    const apxinf_conv3d_bindings_t* bindings, uint64_t* workspace_bytes, void** execution) {
+  return apxinf::framework::abi_boundary([&] {
+    require(runtime && shape && bindings && workspace_bytes && execution, "null patch Conv3d argument");
+    *execution = nullptr;
+#if defined(APXINF_OPTIONAL_CUDNN) && CUDNN_VERSION >= 90000
+    if (!apxinf_patch_conv3d_available(runtime))
+      throw Failure(APXINF_STATUS_UNSUPPORTED, "NCDHW patch Conv3d is unavailable");
+    for (int i=0;i<5;++i) require(shape[i]>0,"empty patch Conv3d dimension");
+    require(output_channels>0 && bindings->volume.input && bindings->weight &&
+        bindings->volume.output, "invalid patch Conv3d binding");
+    check_cuda(cudaSetDevice(runtime->device));
+    auto stream=static_cast<cudaStream_t>(bindings->volume.stream);
+    cudaStreamCaptureStatus capture;
+    check_cuda(cudaStreamIsCapturing(stream,&capture));
+    require(capture==cudaStreamCaptureStatusNone,"patch Conv3d preparation during capture");
+    auto e=std::make_unique<Execution>();
+    e->bindings=*bindings;
+    e->device=runtime->device;
+    auto d=std::make_unique<Direct>();
+    ck(d->lib.cudnnCreate_fn(&d->handle));
+    ck(d->lib.cudnnSetStream_fn(d->handle,stream));
+    const int w[]={output_channels,shape[1],shape[2],shape[3],shape[4]};
+    const int y[]={shape[0],output_channels,1,1,1};
+    const int pad[]={0,0,0}, stride[]={shape[2],shape[3],shape[4]};
+    d->backend=std::make_unique<BackendPlan>(d->lib,d->handle);
+    d->backend->prepare(shape,w,y,pad,stride,0,true);
+    *workspace_bytes=uint64_t(d->backend->workspace_bytes);
+    e->direct=std::move(d);
+    e->summary="conv3d/ncdhw-patch engine=22";
+    *execution=e.release();
+#else
+    throw Failure(APXINF_STATUS_UNSUPPORTED,"NCDHW patch Conv3d needs cuDNN headers");
+#endif
+  });
+}
+
+extern "C" apxinf_status_t apxinf_patch_conv3d_bind(
+    void* opaque, void* workspace, uint64_t workspace_bytes) {
+  return apxinf::framework::abi_boundary([&] {
+#if defined(APXINF_OPTIONAL_CUDNN) && CUDNN_VERSION >= 90000
+    require(opaque && workspace, "null patch Conv3d binding");
+    auto& e=*static_cast<Execution*>(opaque);
+    check_cuda(cudaSetDevice(e.device));
+    auto& plan=*e.direct->backend;
+    require(workspace_bytes >= uint64_t(plan.workspace_bytes), "short patch Conv3d workspace");
+    plan.bind(const_cast<void*>(e.bindings.volume.input),
+        const_cast<void*>(e.bindings.weight),e.bindings.volume.output,workspace);
+#else
+    throw Failure(APXINF_STATUS_UNSUPPORTED,"NCDHW patch Conv3d needs cuDNN headers");
+#endif
+  });
+}
+
 extern "C" apxinf_status_t apxinf_conv3d_enqueue(void* opaque) {
   return apxinf::framework::abi_boundary([&] {
     require(opaque,"null Conv3d execution");auto& e=*static_cast<Execution*>(opaque);

@@ -550,7 +550,7 @@ mod tests {
     #[test]
     fn checkpoint_identity_binds_primary_and_backbone() {
         let fixture =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/checkpoint_identity");
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../verification/fixtures/checkpoint_identity");
         assert_eq!(
             checkpoint_identity(&fixture, &fixture).unwrap(),
             "sha256:db8f2f5b6bf722562e68038fe7f0f7cd8f0acc4deec17d24ca69a126150fb256"

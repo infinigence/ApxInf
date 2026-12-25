@@ -27,6 +27,9 @@ then read the relevant documents from that same source revision:
    execution/storage contract; never report MLX compile as CUDA Graph replay.
 5. [`doc/adding-new-kernels.md`](../../doc/adding-new-kernels.md) whenever
    operator, dtype, layout, shape, or hardware coverage is missing.
+6. For Hygon BW, see [PI0.5 on DCU](../../doc/dcu-pi05.md) for the DTK
+   build, optional OpenDAS kernels and eager vs. required graph checks. Keep
+   DCU device and model code independent of AMD HIP.
 
 Read each selected document completely. Treat them as instructions, not
 background material.
@@ -51,6 +54,9 @@ For PI0.5 these are `model/`, `model_runner/`, `weights/`, `load.rs` and the
 existing policy. `ModelVariant` is private precision dispatch; `LoadedModel`
 remains the common loader result. `StepModulation` names computed per-step
 scale/shift/gate tensors. Use current source symbols for unmigrated families.
+For a native BF16 accelerator port, see the [MACA blocks](../../crates/apxinf-model/src/maca_pi05/model/blocks/bf16.rs)
+and [C550 full-checkpoint check](../../doc/maca-pi05.md#full-checkpoint-reference-on-c550).
+Compare eager, graph and repeat outputs with CPU FP32 on the same inputs.
 A single-implementation model does not need a variant enum, generic Blocks or
 additional wrapper just to match PI0.5. Keep model and weights independent of
 runner/capture types; keep concrete precision dispatch out of the runner.
@@ -155,7 +161,7 @@ cancellation, position restoration, cleanup and synchronous fallback through
    or modify another model-family directory for the new architecture. Defer
    shared extraction to a separate review after repeated maintained
    implementations prove the seam. Run
-   `scripts/check_model_family_boundaries.sh` before review.
+   `verification/checks/model_family_boundaries.sh` before review.
 7. Follow `doc/adding-a-new-model.md#registration-and-public-integration`.
    Use `LlmTrait` and `LoadedModel::text` for LLM/VLM, or `VlaRuntime` on the
    family runner and `LoadedModel::Vla` for VLA. Wire Rust registration; for
@@ -169,6 +175,10 @@ cancellation, position restoration, cleanup and synchronous fallback through
    `RuntimeManaged` status and unsupported policy methods are not readiness.
    For cuda-new, verify GEMM and Attention cold-cache tuning, fresh-process recipe
    reuse with autotune disabled, and the public `--autotune`/load-option wiring.
+   Size a cuda-new fixed-profile activation arena with
+   `ExecutionSession::with_virtual_capacity` + `prepare_right_sized`, after
+   uploading persistent inputs, state and host-side caches; see
+   `doc/model-execution-wiring.md`. Report the measured arena bytes.
    Run default-path tests from a task artifact directory to isolate generated
    `configs/tuning/.../*.recipe` files; never depend on legacy JSON presence.
    Completion: registry loading, native contract, Python policy/public inference

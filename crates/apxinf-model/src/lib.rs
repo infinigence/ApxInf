@@ -1,14 +1,23 @@
 //! LLM model architectures and abstractions.
 
+#![cfg_attr(not(test), deny(unsafe_code))]
+
 mod accelerator;
+pub mod asr_trait;
 pub mod auto;
+pub mod bounded_cache;
 pub mod builtin;
 pub mod cuda_cosmos_policy;
 pub mod cuda_cosmos3_edge;
 #[cfg(feature = "cuda")]
+mod cuda_encoder_cache;
+#[cfg(feature = "cuda")]
 pub mod cuda_gpt_sovits;
+#[cfg(feature = "cuda")]
+pub mod cuda_minicpm5;
 pub mod cuda_minimax_h3;
 pub mod cuda_minimax_h3_image;
+pub mod cuda_molmoact2;
 #[cfg(feature = "cuda")]
 pub mod cuda_xvla;
 pub mod d3;
@@ -20,6 +29,10 @@ pub mod gr00t;
 pub mod hip_gr00t;
 #[cfg(feature = "hip")]
 pub mod hip_pi05;
+#[cfg(feature = "dcu")]
+pub mod dcu_pi05;
+#[cfg(feature = "maca")]
+pub mod maca_pi05;
 pub mod image;
 pub mod vision_preprocess;
 pub mod llama;
@@ -42,7 +55,13 @@ pub mod pi05;
 pub mod pi0fast;
 pub mod profiling;
 #[cfg(feature = "cuda")]
+pub mod cuda_qwen3_asr;
+#[cfg(feature = "cuda")]
 pub mod qwen38;
+#[cfg(feature = "cuda")]
+pub mod cuda_qwen3_tts;
+#[cfg(feature = "cuda")]
+pub mod cuda_qwen35moe;
 pub mod qwen3vl;
 pub mod qwen_drive;
 pub mod registry;
@@ -53,6 +72,9 @@ pub mod video;
 pub mod vla;
 mod walloss;
 
+pub use asr_trait::{
+    AsrContract, AsrRequest, AsrSpec, AsrStopReason, AsrTrait, AsrTranscription, PreparedAsr,
+};
 pub use auto::{AutoModel, LoadOptions, LoadedModel, ModelPrecision, SyntheticWeights};
 pub use builtin::register_builtin_models;
 pub use d3::{
@@ -68,8 +90,9 @@ pub use debug::{DebugCapture, DebugConfig};
 pub use image::{GeneratedImage, ImageRequest, ImageRuntime};
 pub use video::{GeneratedVideo, VideoRequest, VideoRuntime};
 pub use tts_trait::{
-    GeneratedAudio, GptSovitsInputs, PreparedTts, TtsCacheConfig, TtsCacheInfo, TtsContract,
-    TtsExtension, TtsRequest, TtsTrait, TtsSampling, TtsSpec, gpt_sovits_inputs,
+    GeneratedAudio, GptSovitsInputs, PreparedTts, Qwen3TtsBaseInputs, TtsCacheConfig, TtsCacheInfo,
+    TtsContract, TtsExtension, TtsRequest, TtsRequestSpec, TtsTrait, TtsSampling, TtsSpec,
+    gpt_sovits_inputs,
 };
 pub use generation_config::{GenerationConfigSource, GenerationOptions, SamplingMode};
 #[cfg(feature = "cuda")]

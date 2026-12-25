@@ -10,7 +10,7 @@ out of scope.
 The mechanically discovered `src/ops` public-item inventory is available with:
 
 ```bash
-python3 scripts/check_cuda_new_architecture.py --list
+python3 verification/checks/cuda_new_architecture.py --list
 ```
 
 CI runs the same checker without `--list`. It rejects new L3 names that expose dtype,
@@ -88,15 +88,37 @@ stream.device() -> usize
 ```rust
 CudaBuffer::alloc(num_bytes, device) -> Result<Self, String>
 CudaBuffer::alloc_zeros(num_bytes, device) -> Result<Self, String>
-CudaBuffer::alloc_zeros_async(...) -> Result<Self, String>
-buf.copy_from_host(src: &[u8]) / buf.copy_to_host(dst: &mut [u8])
-buf.zero()
+CudaBuffer::alloc_zeros_async(num_bytes, device, stream: &CudaStream) -> Result<Self, String>
+buf.copy_from_host_on(src: &[u8], stream: &CudaStream) -> Result<(), String>
+buf.copy_to_host(dst: &mut [u8]) / buf.copy_to_host_on(dst: &mut [u8], stream: &CudaStream)
+buf.zero() / buf.zero_async(stream: &CudaStream)
 buf.len() / buf.is_empty() / buf.device()
 buf.address() -> CudaDeviceAddress
 buf.view(byte_offset, len) -> Result<Self, String>        // zero-copy slice
 CudaBuffer::from_tensor(&Tensor) -> Result<Self, String>  // borrows the Tensor's storage
 buf.as_tensor(shape, dtype) -> Result<Tensor, String>
 ```
+
+**Stream ordering and `copy_from_host` removal (breaking change):**
+`CudaBuffer::copy_from_host` was removed because legacy default-stream (Stream 0)
+`cudaMemcpy` does not order against ApxInf's `CUDA_STREAM_NON_BLOCKING` context
+stream. Existing callers must migrate to stream-explicit APIs:
+
+- Stream-ordered buffer upload: `buf.copy_from_host_on(bytes, ctx.stream())`
+  (checks `stream.device() == buf.device()` and drains `stream` before returning
+  so pageable host slices can be dropped immediately).
+- Whole-tensor upload: `transfers::to_cuda` (one-time init),
+  `transfers::to_cuda_on(ctx, tensor)`, or
+  `transfers::copy_cpu_to_cuda_on(ctx, src, dst)`.
+- Zero initialization vs. subsequent uploads/reads: never pair default-stream
+  `alloc_zeros` or `zero()` with `copy_from_host_on(..., ctx.stream())` or
+  kernels launched on `ctx.stream()`—waiting on `ctx.stream()` does not drain
+  Stream 0, so a delayed default-stream memset can overwrite uploaded data. Use
+  `alloc` when the upload overwrites the whole buffer, or
+  `alloc_zeros_async(len, device, ctx.stream())` / `zero_async(ctx.stream())`
+  when zero initialization must be ordered before same-stream writes or reads.
+- Readback: use `copy_to_host_on(dst, ctx.stream())` for stream-ordered reads
+  (or synchronize the producing stream/device before `copy_to_host`).
 
 ### 2.3a Copy streams, events and streamed weights
 
@@ -244,8 +266,18 @@ KvCacheAttentionArgs::new(query, key_cache, value_cache, out)
 // remaining public fields: valid_key_tokens / query_start / mask / scale / policy
 
 SegmentedAttentionArgs::new(query, key, value, out, offsets, host_offsets)
+// numerics: Flexible (default), or StagedBf16 for explicit eager BF16 boundaries
 // offsets: &CudaBuffer (U32 segment boundaries), host_offsets: &[u32] (same content on the host)
 ```
+
+`AttentionNumerics::StagedBf16` is restricted to segmented BF16 self-attention.
+The QK product rounds to BF16, scaling rounds again, softmax is computed in F32
+and rounded to BF16, and the PV product accumulates in F32 before BF16 output.
+Dot products use ordered BF16 pairs and round-to-odd F32 updates. Softmax uses
+SLEEF F32 exp, a four-lane sum, then reciprocal multiplication.
+Segments are independent; a prepared native implementation supports Graph replay
+and can be selected with fallback disabled. This numerical contract does not
+imply a model-level precision or throughput acceptance result.
 
 `KvCacheDecodeMeta` — fixed-address metadata for CUDA Graph decode (design doc §5.6):
 
@@ -320,6 +352,12 @@ split_grouped_qkv(ctx, GroupedQkvRopeArgs { ... })         // group-major Q/G/K/
 split_query_and_gate(ctx, fused, query, gate)              // q_proj output split
 apply_output_gate(ctx, OutputGateArgs { ... })             // sigmoid output gate, source/numerics in the contract
 ```
+
+`AxialRopeNumerics::StagedFp32` uses reciprocal positive-power frequencies,
+separately rounded FP32 rotation products/sums and a final BF16 boundary.
+`vision_position_staged` uses explicit FP32 four-tap interpolation and ordered
+summation before BF16 output. These are opt-in numerical contracts; existing
+rotation and interpolation entry points keep their previous defaults.
 
 Precomputed BF16 half-split rotation uses compile-time indexing for H=16,
 D=128 and the generic runtime-index path for other supported geometries. Both
@@ -541,6 +579,25 @@ Geometry fields must fit a positive `i32` (larger values are rejected). Every de
 formed in 64-bit arithmetic inside the kernels, so all admitted shapes — `replicate_pad` up to
 `i32::MAX`, `t * stride` or `j + crop_left` past `i32::MAX` — are served exactly.
 
+### 4.10 `ops::` L2 weight prefetch side branch (`prefetch.rs`)
+
+```rust
+ops::l2_prefetch(ctx, &[&Tensor]) -> Result<L2PrefetchTicket>  // at most L2_PREFETCH_MAX_REGIONS tensors
+ops::l2_prefetch_wait(ctx, ticket) -> Result<()>   // context stream waits for one fork (last 64 forks)
+ops::l2_prefetch_join(ctx) -> Result<()>           // context stream waits for every fork
+```
+
+A fork records the context stream and, once the work enqueued so far completes, reads the
+tensors' bytes into L2 on a per-device side stream (one 32-bit load per 32-byte sector:
+the prefetch hint instructions leave almost nothing resident on Thor). The context stream does
+not wait for side work until `l2_prefetch_join`; a graph capture must join every fork before
+it ends. The branch only reads, so it changes timing and never results. Side kernels share SMs
+with the main chain: few large CTAs (default 2 × 1024 threads; `APXINF_L2PF_CTAS`,
+`APXINF_L2PF_THREADS`) interfere least. PI0.5 FP8 streams the action-expert GEMM weights (plus the layer's prefix K/V and
+modulation) three GEMMs ahead, forking at the QKV and gate/up GEMMs of each layer, letting each
+GEMM wait for its own prefetch and continuing across denoise steps; it joins after the last step
+(`APXINF_PI05_L2PF_LEAD` / `_SLOTS` / `_WAIT` / `_EXTRAS` for experiments, `LEAD=0` disables).
+
 ---
 
 ## 5. Sessions and Graph Capture
@@ -550,12 +607,18 @@ Concepts and the two-pass mechanism are in design doc §5. The interface:
 ```rust
 // session: handle cache + operator order + workspace arena
 ExecutionSession::with_capacity(capacity_bytes, device) -> Result<Self>
+ExecutionSession::with_virtual_capacity(capacity_bytes) -> Result<Self>   // no device memory
 ExecutionSession::new(workspace: GraphWorkspace) -> Self
 session.workspace() -> &GraphWorkspace
 
 GraphWorkspace::new(capacity_bytes, device) -> Result<Self>
+GraphWorkspace::new_virtual(capacity_bytes) -> Result<Self>  // synthetic addresses, measurement only
 ws.allocate(bytes, device) -> Result<CudaBuffer>
-ws.capacity() / ws.used()
+ws.capacity() / ws.used() / ws.is_virtual()
+
+// fixed-profile sizing: measure on the virtual arena, allocate the measured
+// peak once, then run `operation` again on the real arena
+session.prepare_right_sized(device, |session| prepare_with_session(session, forward))
 
 // the two passes
 ops::prepare_with_session(&session, || forward())   // prepare pass: may allocate/tune, records order
@@ -580,6 +643,12 @@ Usage constraints (violations are loud errors, never silent):
   `HostMappedBuffer` metadata).
 - `with_session` / `replay()` are asynchronous submissions; the caller invokes
   `ctx.synchronize()` at the outer boundary.
+- A virtual arena is valid only for the measurement prepare inside
+  `prepare_right_sized`; `with_session` and capture reject it. The measurement
+  submits no device work, rejects device allocation, readback and host uploads
+  into real device memory, and skips device-side fills. After sizing, every
+  traversal must reproduce the measured allocation sizes, order and count.
+  See [model execution wiring](model-execution-wiring.md).
 
 ---
 
@@ -604,6 +673,7 @@ let ctx = CudaContext::new(0)?;
 ops::gemm(&ctx, GemmArgs::new(&a, &b, &mut out))?;
 
 // graph one phase: prepare once + capture once, then replay every step
+// (a fixed-profile runner sizes the arena with `prepare_right_sized` first)
 let phase = PreparedPhase::prepare_and_capture(
     &ctx,
     ExecutionSession::with_capacity(64 << 20, ctx.device_id())?,
@@ -667,3 +737,17 @@ tree. Geometry and alignment misses continue through existing generic paths.
 The BF16 plain `1971x2048x9216` GEMM offers CUDA13 cuBLASLt split-K2/4/8
 configurations during autotuning. These additions offer candidates; they do not
 replace a persisted recipe or establish an end-to-end latency claim.
+
+### Explicit vision numerical contracts
+
+Vision numerical primitives preserve explicit arithmetic without changing the
+family defaults. `GemmNumerics::PairwiseBf16Odd` admits only unit-scale BF16
+output-major GEMM+bias, F32 accumulation and even K. `NormNumerics::Welford4F32`
+admits plain BF16 weighted LayerNorm with width divisible by eight, at most
+32768, and explicit four-lane Welford/FMA order. `PointwiseActivation::GeluTanhExp2`
+is an unbiased BF16 tanh GELU with staged exp2 table/polynomial arithmetic.
+These narrow contracts support caller-owned outputs and Graph replay.
+`transpose_pad_channels` transforms BF16 `[B,C,S]` to `[B,S,Cp]` with zero
+padding for `Cp >= C`, rejecting overlapping input/output storage.
+
+GELU tanh-exp2 uses additive pointwise activation ABI value11; existing Mish5 through squared-ReLU10 retain their encodings. The ordered-pair GEMM baseline has custom implementation2, independent of weight-only implementation1. The existing default fallback identities are unchanged. These strict numerical policies require an exact prepared recipe or online tuning; they never fall back to different arithmetic.

@@ -22,6 +22,8 @@ mod backend;
 #[cfg(feature = "cuda")]
 mod config;
 #[cfg(feature = "cuda")]
+mod image_encoder;
+#[cfg(feature = "cuda")]
 mod llm;
 #[cfg(feature = "cuda")]
 mod model;
@@ -38,3 +40,6 @@ mod weights;
 pub use config::VOCAB;
 #[cfg(feature = "cuda")]
 pub use llm::Qwen38;
+
+#[cfg(feature = "cuda")]
+pub use image_encoder::{EncoderCacheInfo, DEFAULT_ENCODER_CACHE_LIMITS};

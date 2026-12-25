@@ -114,8 +114,8 @@ fn gemm_contract_rejects_previous_spec_version() {
     let args = GemmArgs::new(&activation, &weight, &mut output);
     let mut normalized =
         super::contracts::normalize(&ctx, args, super::contracts::Semantic::Gemm, None).unwrap();
-    assert_eq!(normalized.spec.version, 9);
-    normalized.spec.version = 8;
+    assert_eq!(normalized.spec.version, 10);
+    normalized.spec.version = 9;
     let error = match super::execution::prepare(&ctx, normalized) {
         Ok(_) => panic!("previous GEMM spec must be rejected"),
         Err(error) => error,
@@ -179,7 +179,7 @@ pub(super) fn tensor(device: usize, shape: Vec<usize>, values: &[f32]) -> Tensor
         )
     };
     let buffer = CudaBuffer::alloc(bytes.len(), device).unwrap();
-    buffer.copy_from_host(bytes).unwrap();
+    crate::transfers::copy_host_to_device(device, bytes, buffer.ptr() as usize).unwrap();
     buffer.as_tensor(Shape::new(shape), DType::BF16).unwrap()
 }
 
@@ -192,7 +192,7 @@ pub(super) fn f16_tensor(device: usize, shape: Vec<usize>, values: &[f32]) -> Te
         )
     };
     let buffer = CudaBuffer::alloc(bytes.len(), device).unwrap();
-    buffer.copy_from_host(bytes).unwrap();
+    crate::transfers::copy_host_to_device(device, bytes, buffer.ptr() as usize).unwrap();
     buffer.as_tensor(Shape::new(shape), DType::F16).unwrap()
 }
 
@@ -215,7 +215,7 @@ pub(super) fn f32_tensor(device: usize, shape: Vec<usize>, values: &[f32]) -> Te
 pub(super) fn zeros_tensor(device: usize, shape: Vec<usize>, dtype: DType) -> Tensor {
     let bytes = vec![0; shape.iter().product::<usize>() * dtype.size_in_bytes()];
     let buffer = CudaBuffer::alloc(bytes.len(), device).unwrap();
-    buffer.copy_from_host(&bytes).unwrap();
+    crate::transfers::copy_host_to_device(device, &bytes, buffer.ptr() as usize).unwrap();
     buffer.as_tensor(Shape::new(shape), dtype).unwrap()
 }
 
@@ -225,7 +225,7 @@ pub(super) fn bytes_tensor(device: usize, shape: Vec<usize>, dtype: DType, bytes
         shape.iter().product::<usize>() * dtype.size_in_bytes()
     );
     let buffer = CudaBuffer::alloc(bytes.len(), device).unwrap();
-    buffer.copy_from_host(bytes).unwrap();
+    crate::transfers::copy_host_to_device(device, bytes, buffer.ptr() as usize).unwrap();
     buffer.as_tensor(Shape::new(shape), dtype).unwrap()
 }
 
@@ -235,7 +235,7 @@ pub(super) fn scales(device: usize, values: &[f32]) -> Tensor {
         .flat_map(|value| value.to_ne_bytes())
         .collect();
     let buffer = CudaBuffer::alloc(bytes.len(), device).unwrap();
-    buffer.copy_from_host(&bytes).unwrap();
+    crate::transfers::copy_host_to_device(device, &bytes, buffer.ptr() as usize).unwrap();
     buffer
         .as_tensor(Shape::new(vec![values.len()]), DType::F32)
         .unwrap()
@@ -578,6 +578,45 @@ fn gr00t_m41_fp8_down_projection_rejects_the_unvalidated_cutlass_bf16_candidate(
 }
 
 #[test]
+fn cublas_survivor_runs_and_replays_after_peer_drop() {
+    let ctx = CudaContext::new(0).unwrap();
+    let upload = |shape: Vec<usize>, values: &[f32]| {
+        let bytes: Vec<_> = values.iter().flat_map(|&v| bf16::from_f32(v).to_bits().to_ne_bytes()).collect();
+        let buffer = CudaBuffer::alloc(bytes.len(), 0).unwrap();
+        buffer.copy_from_host_on(&bytes, ctx.stream()).unwrap();
+        buffer.as_tensor(Shape::new(shape), DType::BF16).unwrap()
+    };
+    let a = upload(vec![2, 3], &[1.0, 2.0, -1.0, 0.0, 3.0, 1.0]);
+    let b = upload(vec![3, 2], &[1.0, 2.0, 0.0, -1.0, 2.0, 1.0]);
+    let mut out = upload(vec![2, 2], &[0.0; 4]);
+    let mut peer_out = upload(vec![2, 2], &[0.0; 4]);
+    let prepare = |output: &mut Tensor| {
+        let mut args = GemmArgs::new(&a, &b, output);
+        args.policy.online_tune = false;
+        args.policy.cache_dir = Some(String::new());
+        let execution = prepare_test_gemm(&ctx, args).unwrap();
+        assert!(execution.summary().starts_with("cublas+custom-epilogue "), "{}", execution.summary());
+        execution
+    };
+    let survivor = prepare(&mut out);
+    let peer = prepare(&mut peer_out);
+    survivor.enqueue().unwrap();
+    ctx.synchronize().unwrap();
+    let graph = crate::capture(&ctx, || survivor.enqueue()).unwrap();
+    peer.enqueue().unwrap();
+    drop(peer);
+    survivor.enqueue().unwrap();
+    ctx.synchronize().unwrap();
+    assert_eq!(values(&out), vec![-1.0, -1.0, 2.0, -2.0]);
+    drop(survivor);
+    let output = CudaBuffer::from_tensor(&out).unwrap();
+    output.copy_from_host_on(&vec![0; output.len()], ctx.stream()).unwrap();
+    graph.replay().unwrap();
+    ctx.synchronize().unwrap();
+    assert_eq!(values(&out), vec![-1.0, -1.0, 2.0, -2.0]);
+}
+
+#[test]
 fn gpu_e2e_autotune_times_candidates_and_checks_winner_capture() {
     let ctx = CudaContext::new(0).unwrap();
     let (m, k, n) = (64, 64, 64);
@@ -633,7 +672,7 @@ fn gpu_e2e_graph_replay_overwrites_sentinel_and_matches_numeric_result() {
     let sentinel: Vec<u8> = (0..m * n)
         .flat_map(|_| bf16::from_f32(-123.0).to_bits().to_ne_bytes())
         .collect();
-    observed.copy_from_host(&sentinel).unwrap();
+    observed.copy_from_host_on(&sentinel, ctx.stream()).unwrap();
     assert!(values(&out).iter().all(|&value| value == -123.0));
 
     graph.replay().unwrap();
@@ -1462,7 +1501,7 @@ fn tuning_isolated_from_user_buffers_and_replay_results() {
         initial.extend_from_slice(&sentinel_word);
     }
     initial.extend_from_slice(&guard_word);
-    backing.copy_from_host(&initial).unwrap();
+    backing.copy_from_host_on(&initial, ctx.stream()).unwrap();
 
     let mut out = backing
         .view(2, output_bytes)
@@ -2022,7 +2061,7 @@ fn bf16_plain_gemm_recipe_resource_and_lifetime(configuration: i32) {
         .collect();
     CudaBuffer::from_tensor(&a)
         .unwrap()
-        .copy_from_host(&changed)
+        .copy_from_host_on(&changed, ctx.stream())
         .unwrap();
     drop(execution);
     drop(a);
@@ -3607,12 +3646,15 @@ fn shared_scratch_oom_keeps_private_scratch_and_enqueues() {
     let ctx = CudaContext::new(0).unwrap();
     let a = tensor(0, vec![2, 2], &[1.0, 2.0, 3.0, 4.0]);
     let b = tensor(0, vec![2, 2], &[1.0, 0.0, 0.0, 1.0]);
+    let bias = tensor(0, vec![2], &[0.0; 2]);
     let mut output = tensor(0, vec![2, 2], &[0.0; 4]);
     let enqueue = |out: &mut Tensor| {
         let mut args = GemmArgs::new(&a, &b, out);
         args.policy.online_tune = false;
         args.policy.cache_dir = Some(String::new());
-        gemm(&ctx, args)
+        // Use a projection scratch slice: the cuBLAS library workspace now
+        // belongs to the handle and does not participate in the session pool.
+        crate::ops::gemm_bias(&ctx, crate::ops::GemmBiasArgs { gemm: args, bias: &bias })
     };
 
     // Without injection the GEMM borrows a shared block, so it does request
@@ -3647,7 +3689,7 @@ fn shared_scratch_oom_keeps_private_scratch_and_enqueues() {
     let zeros = vec![0; CudaBuffer::from_tensor(&output).unwrap().len()];
     CudaBuffer::from_tensor(&output)
         .unwrap()
-        .copy_from_host(&zeros)
+        .copy_from_host_on(&zeros, ctx.stream())
         .unwrap();
     graph.replay().unwrap();
     ctx.synchronize().unwrap();

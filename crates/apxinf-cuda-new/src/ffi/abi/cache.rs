@@ -3,7 +3,7 @@ use std::ffi::c_void;
 use super::types::CudaStream;
 use crate::ffi::raw::cuda_runtime::{cudaError_t, cudaStream_t};
 
-unsafe extern "C" {
+device_work_abi! {
     pub(crate) fn apxinf_cache_bulk_prefetch(
         base: *const c_void, bytes: u64, chunk: u32, blocks: u32, threads: u32, stream: cudaStream_t,
     ) -> cudaError_t;
@@ -17,7 +17,7 @@ unsafe extern "C" {
     ) -> cudaError_t;
 }
 
-unsafe extern "C" {
+device_work_abi! {
     pub(crate) fn apxinf_cache_append_bf16(
         new_data: *const c_void,
         cache: *mut c_void,
@@ -30,7 +30,7 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-unsafe extern "C" {
+device_work_abi! {
     pub(crate) fn apxinf_cache_fixed_decode_append_decode_f32(
         cache: *mut c_void,
         new_data: *const c_void,

@@ -141,7 +141,7 @@ readout through that boundary. Subnetworks remain private inside the single
 BF16 file. Host storage does not depend on CUDA; weights never execute model
 forward methods. There is no additional WAM runtime, variant abstraction or
 import from another model family. The maintained
-[`ownership guard`](../scripts/check_cosmos_policy_module_boundaries.py) checks
+[`ownership guard`](../verification/checks/model_boundaries/check_cosmos_policy_module_boundaries.py) checks
 these dependencies and file placement; numerical tests establish behavior.
 
 The latent has nine frames: blank, current proprioception, current wrist image,

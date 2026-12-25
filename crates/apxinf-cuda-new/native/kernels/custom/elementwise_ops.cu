@@ -68,18 +68,74 @@ __global__ void scale_bf16_kernel(const __nv_bfloat16* __restrict__ input,
   output[index] = __float2bfloat16(__bfloat162float(input[index]) * factor);
 }
 
-// One thread per (row, col); the y grid dimension carries the row so a long
-// column axis still maps to whole warps.
-__global__ void add_bias_bf16_kernel(const __nv_bfloat16* __restrict__ input,
-                                     const __nv_bfloat16* __restrict__ bias,
-                                     __nv_bfloat16* __restrict__ output,
-                                     long long cols) {
-  const long long col = blockIdx.x * (long long)blockDim.x + threadIdx.x;
-  const long long row = blockIdx.y;
-  if (col >= cols) return;
-  const long long index = row * cols + col;
+// One element per thread on a flat grid: the row grid dimension used to give
+// one block per row, which wastes every lane past a short column axis and makes
+// block scheduling dominate (96-wide rows ran at ~10 GB/s).
+__global__ void add_bias_bf16_scalar_kernel(
+    const __nv_bfloat16* __restrict__ input, const __nv_bfloat16* __restrict__ bias,
+    __nv_bfloat16* __restrict__ output, long long count, long long cols) {
+  const long long index = blockIdx.x * (long long)blockDim.x + threadIdx.x;
+  if (index >= count) return;
+  const long long col = index % cols;
   output[index] = __float2bfloat16(__bfloat162float(input[index]) +
                                    __bfloat162float(bias[col]));
+}
+
+// Eight bf16 per thread (one 16-byte load and store per operand). Requires
+// `cols % kVec == 0` so a vector never straddles a row and `bias + col` stays
+// 16-byte aligned. The arithmetic is the per-element float add followed by a
+// round-to-nearest-even narrowing, identical to the scalar kernel.
+constexpr int kVec = 8;
+
+struct alignas(16) Bf16x8 {
+  __nv_bfloat162 pairs[4];
+};
+
+__global__ void add_bias_bf16_vec_kernel(const __nv_bfloat16* __restrict__ input,
+                                         const __nv_bfloat16* __restrict__ bias,
+                                         __nv_bfloat16* __restrict__ output,
+                                         long long count, long long cols) {
+  const long long base = (blockIdx.x * (long long)blockDim.x + threadIdx.x) * kVec;
+  if (base >= count) return;
+  const long long col = base % cols;
+  const Bf16x8 in_vec = *reinterpret_cast<const Bf16x8*>(input + base);
+  const Bf16x8 bias_vec = *reinterpret_cast<const Bf16x8*>(bias + col);
+  Bf16x8 out_vec;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 a = __bfloat1622float2(in_vec.pairs[i]);
+    const float2 b = __bfloat1622float2(bias_vec.pairs[i]);
+    out_vec.pairs[i] = __floats2bfloat162_rn(a.x + b.x, a.y + b.y);
+  }
+  *reinterpret_cast<Bf16x8*>(output + base) = out_vec;
+}
+
+// Eight elements per thread: one 16-byte load and store per operand, with the
+// same per-element float add and narrowing as the scalar kernel. The tail is
+// handled scalar so any count works.
+__global__ void add_bf16_vec_kernel(const __nv_bfloat16* __restrict__ a,
+                                    const __nv_bfloat16* __restrict__ b,
+                                    __nv_bfloat16* __restrict__ output,
+                                    long long count) {
+  const long long base = (blockIdx.x * (long long)blockDim.x + threadIdx.x) * kVec;
+  if (base >= count) return;
+  if (base + kVec <= count) {
+    const Bf16x8 av = *reinterpret_cast<const Bf16x8*>(a + base);
+    const Bf16x8 bv = *reinterpret_cast<const Bf16x8*>(b + base);
+    Bf16x8 out;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float2 x = __bfloat1622float2(av.pairs[i]);
+      const float2 y = __bfloat1622float2(bv.pairs[i]);
+      out.pairs[i] = __floats2bfloat162_rn(x.x + y.x, x.y + y.y);
+    }
+    *reinterpret_cast<Bf16x8*>(output + base) = out;
+    return;
+  }
+  for (long long index = base; index < count; ++index) {
+    output[index] = __float2bfloat16(__bfloat162float(a[index]) +
+                                     __bfloat162float(b[index]));
+  }
 }
 
 __global__ void gather_rows_bf16_kernel(const __nv_bfloat16* __restrict__ input,
@@ -209,6 +265,16 @@ int add_bf16(const void* a, const void* b, void* output, long long count,
   if (a == nullptr || b == nullptr || output == nullptr || count <= 0) {
     return -1;
   }
+  const bool aligned = ((reinterpret_cast<uintptr_t>(a) |
+                         reinterpret_cast<uintptr_t>(b) |
+                         reinterpret_cast<uintptr_t>(output)) & 15) == 0;
+  const long long blocks = block_count(count, kVec);
+  if (aligned && blocks <= 2147483647LL) {
+    add_bf16_vec_kernel<<<static_cast<int>(blocks), kThreads, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(a), static_cast<const __nv_bfloat16*>(b),
+        static_cast<__nv_bfloat16*>(output), count);
+    return cudaGetLastError() == cudaSuccess ? 0 : -2;
+  }
   add_bf16_kernel<<<static_cast<int>(block_count(count, 1)), kThreads, 0,
                     stream>>>(static_cast<const __nv_bfloat16*>(a),
                               static_cast<const __nv_bfloat16*>(b),
@@ -232,13 +298,25 @@ int add_bias_bf16(const void* input, const void* bias, void* output,
       cols <= 0) {
     return -1;
   }
-  const long long blocks_x = (cols + kThreads - 1) / kThreads;
-  if (blocks_x > 65535 || rows > 65535) return -1;
-  const dim3 grid(static_cast<unsigned>(blocks_x), static_cast<unsigned>(rows));
-  add_bias_bf16_kernel<<<grid, kThreads, 0, stream>>>(
-      static_cast<const __nv_bfloat16*>(input),
-      static_cast<const __nv_bfloat16*>(bias),
-      static_cast<__nv_bfloat16*>(output), cols);
+  const long long count = rows * cols;
+  const bool aligned = ((reinterpret_cast<uintptr_t>(input) |
+                         reinterpret_cast<uintptr_t>(bias) |
+                         reinterpret_cast<uintptr_t>(output)) & 15) == 0;
+  if (aligned && cols % kVec == 0) {
+    const long long blocks = block_count(count, kVec);
+    if (blocks > 2147483647LL) return -1;
+    add_bias_bf16_vec_kernel<<<static_cast<int>(blocks), kThreads, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(input),
+        static_cast<const __nv_bfloat16*>(bias),
+        static_cast<__nv_bfloat16*>(output), count, cols);
+  } else {
+    const long long blocks = block_count(count, 1);
+    if (blocks > 2147483647LL) return -1;
+    add_bias_bf16_scalar_kernel<<<static_cast<int>(blocks), kThreads, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(input),
+        static_cast<const __nv_bfloat16*>(bias),
+        static_cast<__nv_bfloat16*>(output), count, cols);
+  }
   return cudaGetLastError() == cudaSuccess ? 0 : -2;
 }
 

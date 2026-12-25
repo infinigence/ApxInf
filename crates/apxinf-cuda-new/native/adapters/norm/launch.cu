@@ -85,12 +85,26 @@ extern "C" cudaError_t apxinf_norm_add_rms_norm_plus1_bf16(
     const void* a, const void* b, const void* weight, void* sum_out,
     void* output, int rows, int cols, float eps, cudaStream_t stream);
 
+cudaError_t apxinf_layer_norm_warp_welford(const void*,const void*,const void*,void*,int,int,float,cudaStream_t);
+
+cudaError_t apxinf_layer_norm_welford4(const void*,const void*,const void*,void*,int,int,float,cudaStream_t);
+
 namespace {
 
 using apxinf::framework::Failure;
 namespace kernels = apxinf::norm::kernels;
 
 constexpr int kThreads = 256;
+
+// Off only when the caller asks for the scalar reference path, so an A/B can
+// run both forms out of one binary.
+bool fused_norm_vec8_enabled() {
+  static const bool enabled = [] {
+    const char* raw = ::getenv("APXINF_TTS_NORM_VEC8");
+    return raw == nullptr || !(raw[0] == '0' && raw[1] == '\0');
+  }();
+  return enabled;
+}
 constexpr int kMaxElementwiseBlocks = 4096;
 
 bool valid_alignment(uint32_t alignment) {
@@ -196,6 +210,15 @@ bool valid_contract(const apxinf_norm_spec_t& spec) {
 }
 
 void validate_spec(const apxinf_norm_spec_t& spec) {
+  if ((spec.numerics == APXINF_NORM_NUMERICS_WELFORD4_F32 ||
+       spec.numerics == APXINF_NORM_NUMERICS_WARP_WELFORD_F32) &&
+      (spec.operation != APXINF_NORM_OPERATION_NORM ||
+       spec.statistic != APXINF_NORM_STATISTIC_LAYER || spec.affine != APXINF_NORM_AFFINE_WEIGHT ||
+       spec.gate != APXINF_NORM_GATE_NONE || spec.quantization != APXINF_NORM_QUANTIZATION_NONE ||
+       spec.dtype != APXINF_DTYPE_BF16 || spec.output_dtype != APXINF_DTYPE_BF16 ||
+       spec.weight_offset || spec.has_bias || spec.cols > 32768 ||
+       spec.cols % (spec.numerics == APXINF_NORM_NUMERICS_WELFORD4_F32 ? 8 : 4)))
+    throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "invalid Welford LayerNorm contract");
   const bool grouped = spec.style_group_rows != 0;
   const bool grouped_norm = is_contract(spec, APXINF_NORM_OPERATION_NORM,
       APXINF_NORM_STATISTIC_LAYER, APXINF_NORM_AFFINE_ADAPTIVE, APXINF_NORM_GATE_NONE);
@@ -485,18 +508,43 @@ cudaError_t launch_quantized_f16(const apxinf_norm_spec_t& spec,
   const float inverse_scale = 1.0f / bindings.output_scale;
   auto stream = static_cast<cudaStream_t>(bindings.stream);
 
+  // Rows of whole 16-byte vectors use the warp-per-row kernels, which are
+  // bitwise equal to the generic kThreads-per-row ones.
+  static_assert(kThreads == 256, "warp_row kernels replay a 256-thread tree");
+  auto aligned16 = [](const void* pointer) {
+    return reinterpret_cast<uintptr_t>(pointer) % 16 == 0;
+  };
+  const bool warp_rows =
+      cols % 8 == 0 && cols <= 8 * 32 * kernels::warp_row::kVectors &&
+      aligned16(input) && aligned16(weight) && aligned16(normalized) &&
+      (bias == nullptr || aligned16(bias)) &&
+      (residual == nullptr || aligned16(residual)) &&
+      (hidden == nullptr || aligned16(hidden)) &&
+      (norm_bias == nullptr || aligned16(norm_bias));
+  constexpr int kRowsPerBlock = kernels::warp_row::kRowsPerBlock;
+  const int warp_blocks = (rows + kRowsPerBlock - 1) / kRowsPerBlock;
+  const int lane_vectors = (cols + 255) / 256;
+#define APXINF_NORM_CACHED(kernel, ...)                                      \
+  if (warp_rows && lane_vectors <= 5) {                                      \
+    kernels::kernel##_warp<5>                                                \
+        <<<warp_blocks, 32 * kRowsPerBlock, 0, stream>>>(__VA_ARGS__);        \
+  } else if (warp_rows) {                                                    \
+    kernels::kernel##_warp<8>                                                \
+        <<<warp_blocks, 32 * kRowsPerBlock, 0, stream>>>(__VA_ARGS__);        \
+  } else {                                                                   \
+    kernels::kernel<<<rows, kThreads, 0, stream>>>(__VA_ARGS__);              \
+  }
   if (is_contract(spec, APXINF_NORM_OPERATION_NORM,
                   APXINF_NORM_STATISTIC_RMS, APXINF_NORM_AFFINE_WEIGHT,
                   APXINF_NORM_GATE_NONE)) {
-    kernels::rms_norm_quant_f16_e4m3<<<rows, kThreads, 0, stream>>>(
-        input, weight, normalized, rows, cols, bindings.eps, inverse_scale);
+    APXINF_NORM_CACHED(rms_norm_quant_f16_e4m3, input, weight, normalized,
+                       rows, cols, bindings.eps, inverse_scale)
   } else if (is_contract(spec, APXINF_NORM_OPERATION_NORM,
                          APXINF_NORM_STATISTIC_LAYER,
                          APXINF_NORM_AFFINE_WEIGHT,
                          APXINF_NORM_GATE_NONE)) {
-    kernels::layer_norm_quant_f16_e4m3<<<rows, kThreads, 0, stream>>>(
-        input, weight, norm_bias, normalized, rows, cols, bindings.eps,
-        inverse_scale);
+    APXINF_NORM_CACHED(layer_norm_quant_f16_e4m3, input, weight, norm_bias,
+                       normalized, rows, cols, bindings.eps, inverse_scale)
   } else if (is_contract(spec, APXINF_NORM_OPERATION_NORM,
                          APXINF_NORM_STATISTIC_RMS,
                          APXINF_NORM_AFFINE_ADAPTIVE,
@@ -508,18 +556,16 @@ cudaError_t launch_quantized_f16(const apxinf_norm_spec_t& spec,
                          APXINF_NORM_STATISTIC_RMS,
                          APXINF_NORM_AFFINE_WEIGHT,
                          APXINF_NORM_GATE_NONE)) {
-    kernels::bias_residual_rms_norm_quant_f16_e4m3
-        <<<rows, kThreads, 0, stream>>>(
-            input, bias, residual, weight, hidden, normalized, rows, cols,
-            bindings.eps, inverse_scale);
+    APXINF_NORM_CACHED(bias_residual_rms_norm_quant_f16_e4m3, input, bias,
+                       residual, weight, hidden, normalized, rows, cols,
+                       bindings.eps, inverse_scale)
   } else if (is_contract(spec, APXINF_NORM_OPERATION_FUSED_ADD_NORM,
                          APXINF_NORM_STATISTIC_LAYER,
                          APXINF_NORM_AFFINE_WEIGHT,
                          APXINF_NORM_GATE_NONE)) {
-    kernels::bias_residual_layer_norm_quant_f16_e4m3
-        <<<rows, kThreads, 0, stream>>>(
-            input, bias, residual, weight, norm_bias, hidden, normalized, rows,
-            cols, bindings.eps, inverse_scale);
+    APXINF_NORM_CACHED(bias_residual_layer_norm_quant_f16_e4m3, input, bias,
+                       residual, weight, norm_bias, hidden, normalized, rows,
+                       cols, bindings.eps, inverse_scale)
   } else if (is_contract(spec, APXINF_NORM_OPERATION_FUSED_ADD_NORM,
                          APXINF_NORM_STATISTIC_RMS,
                          APXINF_NORM_AFFINE_ADAPTIVE,
@@ -542,6 +588,7 @@ cudaError_t launch_quantized_f16(const apxinf_norm_spec_t& spec,
   } else {
     return cudaErrorInvalidValue;
   }
+#undef APXINF_NORM_CACHED
   return cudaGetLastError();
 }
 
@@ -858,6 +905,22 @@ cudaError_t launch_fixed_bf16(const apxinf_runtime& runtime,
   if (is_contract(spec, APXINF_NORM_OPERATION_RESIDUAL_ADD,
                   APXINF_NORM_STATISTIC_NONE, APXINF_NORM_AFFINE_NONE,
                   APXINF_NORM_GATE_NONE)) {
+    const bool vec8_aligned = (cols & 7) == 0 &&
+        spec.input_alignment >= 16 && spec.residual_alignment >= 16 &&
+        spec.hidden_alignment >= 16 &&
+        (bindings.bias == nullptr || spec.bias_alignment >= 16);
+    if (vec8_aligned && (!bias_then_residual || bindings.bias == nullptr)) {
+      const int64_t vec_count =
+          (static_cast<int64_t>(spec.rows) * spec.cols) / 8;
+      kernels::bias_residual_bf16_vec8
+          <<<elementwise_blocks(vec_count), kThreads, 0, stream>>>(
+              static_cast<const kernels::NormBf16Pack8*>(bindings.input),
+              static_cast<const kernels::NormBf16Pack8*>(bindings.bias),
+              static_cast<const kernels::NormBf16Pack8*>(bindings.residual),
+              static_cast<kernels::NormBf16Pack8*>(bindings.hidden),
+              vec_count, cols / 8);
+      return cudaGetLastError();
+    }
     if (bias_then_residual && packed4) {
       return apxinf_norm_bias_then_residual_bf16_packed4(
           bindings.input, bindings.bias, bindings.residual, bindings.hidden,
@@ -939,6 +1002,100 @@ cudaError_t launch_fixed_bf16(const apxinf_runtime& runtime,
         bindings.hidden, bindings.norm_style, bindings.normalized,
         static_cast<uint32_t>(rows), static_cast<uint32_t>(cols),
         bindings.eps, stream);
+  }
+
+  const bool flexible_rms =
+      spec.numerics == APXINF_NORM_NUMERICS_FLEXIBLE &&
+      spec.weight_offset == 0 &&
+      spec.quantization == APXINF_NORM_QUANTIZATION_NONE &&
+      cols >= 128 && (cols & 7) == 0;
+  if (flexible_rms &&
+      is_contract(spec, APXINF_NORM_OPERATION_NORM,
+                  APXINF_NORM_STATISTIC_RMS, APXINF_NORM_AFFINE_WEIGHT,
+                  APXINF_NORM_GATE_NONE) &&
+      cols > 128 &&
+      spec.input_alignment >= 16 && spec.weight_alignment >= 16 &&
+      spec.normalized_alignment >= 16) {
+    const int vec_cols = cols / 8;
+    const auto* input_v =
+        static_cast<const kernels::NormBf16Pack8*>(bindings.input);
+    const auto* weight_v =
+        static_cast<const kernels::NormBf16Pack8*>(bindings.weight);
+    auto* norm_v =
+        static_cast<kernels::NormBf16Pack8*>(bindings.normalized);
+    if (cols == 2048) {
+      kernels::rms_norm_bf16_vec8_cached<1, true><<<rows, 256, 0, stream>>>(
+          input_v, weight_v, norm_v, rows, vec_cols, bindings.eps);
+    } else if (cols == 1024) {
+      kernels::rms_norm_bf16_vec8_cached<1, true><<<rows, 128, 0, stream>>>(
+          input_v, weight_v, norm_v, rows, vec_cols, bindings.eps);
+    } else if (cols == 4096) {
+      kernels::rms_norm_bf16_vec8_cached<2, true><<<rows, 256, 0, stream>>>(
+          input_v, weight_v, norm_v, rows, vec_cols, bindings.eps);
+    } else if (cols == 8192) {
+      kernels::rms_norm_bf16_vec8_cached<2, true><<<rows, 512, 0, stream>>>(
+          input_v, weight_v, norm_v, rows, vec_cols, bindings.eps);
+    } else if (vec_cols <= 256) {
+      kernels::rms_norm_bf16_vec8_cached<1, false><<<rows, 256, 0, stream>>>(
+          input_v, weight_v, norm_v, rows, vec_cols, bindings.eps);
+    } else {
+      kernels::rms_norm_bf16_vec8_strided<<<rows, kThreads, 0, stream>>>(
+          input_v, weight_v, norm_v, rows, vec_cols, bindings.eps);
+    }
+    return cudaGetLastError();
+  }
+  if (flexible_rms &&
+      is_contract(spec, APXINF_NORM_OPERATION_FUSED_ADD_NORM,
+                  APXINF_NORM_STATISTIC_RMS, APXINF_NORM_AFFINE_WEIGHT,
+                  APXINF_NORM_GATE_NONE) &&
+      spec.input_alignment >= 16 && spec.residual_alignment >= 16 &&
+      spec.weight_alignment >= 16 && spec.hidden_alignment >= 16 &&
+      spec.normalized_alignment >= 16 &&
+      (bindings.bias == nullptr || spec.bias_alignment >= 16)) {
+    const int vec_cols = cols / 8;
+    const auto* proj_v =
+        static_cast<const kernels::NormBf16Pack8*>(bindings.input);
+    const auto* bias_v =
+        static_cast<const kernels::NormBf16Pack8*>(bindings.bias);
+    const auto* res_v =
+        static_cast<const kernels::NormBf16Pack8*>(bindings.residual);
+    const auto* weight_v =
+        static_cast<const kernels::NormBf16Pack8*>(bindings.weight);
+    auto* hidden_v = static_cast<kernels::NormBf16Pack8*>(bindings.hidden);
+    auto* norm_v =
+        static_cast<kernels::NormBf16Pack8*>(bindings.normalized);
+    if (cols == 2048) {
+      kernels::bias_residual_rms_norm_bf16_vec8_cached<1, true>
+          <<<rows, 256, 0, stream>>>(
+              proj_v, bias_v, res_v, weight_v, hidden_v, norm_v, rows,
+              vec_cols, bindings.eps);
+    } else if (cols == 1024) {
+      kernels::bias_residual_rms_norm_bf16_vec8_cached<1, true>
+          <<<rows, 128, 0, stream>>>(
+              proj_v, bias_v, res_v, weight_v, hidden_v, norm_v, rows,
+              vec_cols, bindings.eps);
+    } else if (cols == 4096) {
+      kernels::bias_residual_rms_norm_bf16_vec8_cached<2, true>
+          <<<rows, 256, 0, stream>>>(
+              proj_v, bias_v, res_v, weight_v, hidden_v, norm_v, rows,
+              vec_cols, bindings.eps);
+    } else if (cols == 8192) {
+      kernels::bias_residual_rms_norm_bf16_vec8_cached<2, true>
+          <<<rows, 512, 0, stream>>>(
+              proj_v, bias_v, res_v, weight_v, hidden_v, norm_v, rows,
+              vec_cols, bindings.eps);
+    } else if (vec_cols <= 256) {
+      kernels::bias_residual_rms_norm_bf16_vec8_cached<1, false>
+          <<<rows, 256, 0, stream>>>(
+              proj_v, bias_v, res_v, weight_v, hidden_v, norm_v, rows,
+              vec_cols, bindings.eps);
+    } else {
+      kernels::bias_residual_rms_norm_bf16_vec8_strided
+          <<<rows, kThreads, 0, stream>>>(
+              proj_v, bias_v, res_v, weight_v, hidden_v, norm_v, rows,
+              vec_cols, bindings.eps);
+    }
+    return cudaGetLastError();
   }
   return launch<__nv_bfloat16>(spec, bindings);
 }
@@ -1032,6 +1189,12 @@ cudaError_t launch(const apxinf_norm_spec_t& spec,
       }
       kernels::rms_norm_128<T><<<(rows - 1) / 8 + 1, 256, 0, stream>>>(
           input, weight, normalized, rows, bindings.eps);
+    } else if (cols == kThreads * 4) {
+      kernels::rms_norm_registered<T, 4><<<rows, kThreads, 0, stream>>>(
+          input, weight, normalized, rows, cols, bindings.eps);
+    } else if (cols == kThreads * 8) {
+      kernels::rms_norm_registered<T, 8><<<rows, kThreads, 0, stream>>>(
+          input, weight, normalized, rows, cols, bindings.eps);
     } else {
       kernels::rms_norm<T><<<rows, kThreads, 0, stream>>>(
           input, weight, normalized, rows, cols, bindings.eps);
@@ -1096,6 +1259,33 @@ cudaError_t launch(const apxinf_norm_spec_t& spec,
             bindings.eps);
         return cudaGetLastError();
       }
+      // Decode shapes (1024/2048 wide): one 16-byte vector per thread with the
+      // rounded row kept in registers.  Skipped once APXINF_NORM_SCALAR is set
+      // so the exact-numerics escape hatch keeps covering every fast path.
+      {
+      const auto* packed_projection = reinterpret_cast<const uint4*>(input);
+      const auto* packed_bias = reinterpret_cast<const uint4*>(bias);
+      const auto* packed_residual = reinterpret_cast<const uint4*>(residual);
+      const auto* packed_weight = reinterpret_cast<const uint4*>(weight);
+      auto* packed_hidden = reinterpret_cast<uint4*>(hidden);
+      auto* packed_normalized = reinterpret_cast<uint4*>(normalized);
+      if (!scalar_path && fused_norm_vec8_enabled() &&
+          (cols == 1024 || cols == 2048) &&
+          reinterpret_cast<uintptr_t>(packed_projection) % 16 == 0 &&
+          reinterpret_cast<uintptr_t>(packed_residual) % 16 == 0 &&
+          reinterpret_cast<uintptr_t>(packed_weight) % 16 == 0 &&
+          reinterpret_cast<uintptr_t>(packed_hidden) % 16 == 0 &&
+          reinterpret_cast<uintptr_t>(packed_normalized) % 16 == 0 &&
+          (packed_bias == nullptr ||
+           reinterpret_cast<uintptr_t>(packed_bias) % 16 == 0)) {
+        kernels::bias_residual_rms_norm_vec8_bf16
+            <<<rows, cols / 8, 0, stream>>>(packed_projection, packed_bias,
+                                            packed_residual, packed_weight,
+                                            packed_hidden, packed_normalized,
+                                            cols, bindings.eps);
+        return cudaGetLastError();
+      }
+      }
     }
     kernels::bias_residual_rms_norm<T><<<rows, kThreads, 0, stream>>>(
         input, bias, residual, weight, hidden, normalized, rows, cols,
@@ -1139,6 +1329,16 @@ extern "C" apxinf_status_t apxinf_norm_launch(
     validate_spec(*spec);
     validate_bindings(*spec, *bindings);
     apxinf::framework::check_cuda(cudaSetDevice(runtime->device));
+    if (spec->numerics == APXINF_NORM_NUMERICS_WELFORD4_F32 ||
+        spec->numerics == APXINF_NORM_NUMERICS_WARP_WELFORD_F32) {
+      auto launch = spec->numerics == APXINF_NORM_NUMERICS_WELFORD4_F32
+          ? apxinf_layer_norm_welford4 : apxinf_layer_norm_warp_welford;
+      apxinf::framework::check_cuda(launch(bindings->input,
+          bindings->weight,bindings->norm_bias,bindings->normalized,
+          int(spec->rows),int(spec->cols),bindings->eps,
+          static_cast<cudaStream_t>(bindings->stream)));
+      return;
+    }
     apxinf::framework::check_cuda(
         spec->weight_offset != 0
             ? launch_weight_offset(*spec, *bindings)

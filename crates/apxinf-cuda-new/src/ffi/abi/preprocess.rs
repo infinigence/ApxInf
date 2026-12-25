@@ -2,7 +2,7 @@ use std::ffi::c_void;
 
 use super::types::CudaStream;
 
-unsafe extern "C" {
+device_work_abi! {
     pub(crate) fn apxinf_preprocess_temporal_merged_patches_bf16(
         images: *const c_void,
         patches: *mut c_void,
@@ -29,7 +29,7 @@ mod fixed_launchers {
 
     use crate::ffi::raw::cuda_runtime::{cudaError_t, cudaStream_t};
 
-    unsafe extern "C" {
+    device_work_abi! {
         pub(crate) fn apxinf_preprocess_fourier_features_bf16(
             waypoints: *const c_void,
             freqs: *const c_void,
@@ -63,6 +63,17 @@ mod fixed_launchers {
             stream: cudaStream_t,
         ) -> cudaError_t;
         pub(crate) fn apxinf_preprocess_vision_position_bf16(
+            table: *const c_void,
+            embeddings: *mut c_void,
+            position_ids: *mut c_void,
+            source_side: i32,
+            height: i32,
+            width: i32,
+            hidden: i32,
+            merge_size: i32,
+            stream: cudaStream_t,
+        ) -> cudaError_t;
+        pub(crate) fn apxinf_preprocess_vision_position_staged_bf16(
             table: *const c_void,
             embeddings: *mut c_void,
             position_ids: *mut c_void,
@@ -116,3 +127,15 @@ mod fixed_launchers {
     }
 }
 pub(crate) use fixed_launchers::*;
+
+unsafe extern "C" {
+    pub(crate) fn apxinf_preprocess_transpose_pad_channels_bf16(
+        input: *const c_void,
+        output: *mut c_void,
+        batches: i32,
+        channels: i32,
+        spatial: i32,
+        padded: i32,
+        stream: CudaStream,
+    ) -> i32;
+}

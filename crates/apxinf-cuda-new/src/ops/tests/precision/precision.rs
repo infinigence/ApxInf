@@ -26,7 +26,7 @@ fn u32_buffer(device: usize, values: &[u32]) -> crate::CudaBuffer {
         .flat_map(|value| value.to_ne_bytes())
         .collect();
     let buffer = crate::CudaBuffer::alloc(bytes.len(), device).unwrap();
-    buffer.copy_from_host(&bytes).unwrap();
+    crate::transfers::copy_host_to_device(device, &bytes, buffer.ptr() as usize).unwrap();
     buffer
 }
 
@@ -605,6 +605,35 @@ fn torch_validation_requires_the_l3_output_shape() {
 }
 
 #[test]
+fn fp8_gemm_rectangular_weights_preserve_row_stride() {
+    let ctx = CudaContext::new(0).unwrap();
+    for (k, n) in [(128, 64), (64, 128)] {
+        let selected = [1, k / 2, k - 1];
+        let mut input = vec![0; selected.len() * k];
+        for (row, &column) in selected.iter().enumerate() {
+            input[row * k + column] = 0x38; // E4M3 one
+        }
+        let weight: Vec<u8> = (0..k * n)
+            .map(|index| if (index / n + index % n) % 3 == 0 { 0x40 } else { 0x38 })
+            .collect();
+        let mut expected = Vec::with_capacity(selected.len() * n);
+        for row in selected {
+            expected.extend(weight[row * n..(row + 1) * n].iter().map(|&v| {
+                if v == 0x40 { 2.0 } else { 1.0 }
+            }));
+        }
+        let a = bytes_tensor(0, vec![selected.len(), k], DType::F8E4M3, &input);
+        let b = bytes_tensor(0, vec![k, n], DType::F8E4M3, &weight);
+        let mut out = zeros_tensor(0, vec![selected.len(), n], DType::F16);
+        let mut args = GemmArgs::new(&a, &b, &mut out);
+        args.quantization = GemmQuantization::Fp8UnitScale;
+        configure_torch_case(&mut args, 1.0, 1.0);
+        validate_all_candidates(&ctx, args, super::contracts::Semantic::Gemm, None, &expected)
+            .unwrap();
+    }
+}
+
+#[test]
 fn gemm_all_candidates_match_torch() {
     use torch_fixture as f;
 
@@ -958,7 +987,7 @@ fn staged_rgb_all_candidates_match_torch() {
     let ctx = CudaContext::new(0).unwrap();
     let bytes: Vec<_> = (0..768).map(|i| (i % 256) as u8).collect();
     let images = crate::CudaBuffer::alloc(768, 0).unwrap();
-    images.copy_from_host(&bytes).unwrap();
+    images.copy_from_host_on(&bytes, ctx.stream()).unwrap();
     let mut out = zeros_tensor(0, vec![256, 3], DType::BF16);
     let mut args = crate::GatherArgs::rgb_to_patches(
         &images,
@@ -1299,7 +1328,7 @@ fn fused_add_channel_l2_norm_silu_all_candidates_match_torch() {
                         .view(offset, words.len() * 2)
                         .unwrap();
                     let bytes: Vec<_> = words.iter().flat_map(|v| v.to_ne_bytes()).collect();
-                    buffer.copy_from_host(&bytes).unwrap();
+                    buffer.copy_from_host_on(&bytes, ctx.stream()).unwrap();
                     buffer
                         .as_tensor(apxinf_core::Shape::new(shape), DType::BF16)
                         .unwrap()
@@ -1986,7 +2015,7 @@ fn exponential_race_sample_matches_reference() {
         }
         let flags: Vec<u8> = seen_host.iter().map(|&flag| flag as u8).collect();
         let buffer = crate::CudaBuffer::from_tensor(&seen).unwrap();
-        buffer.copy_from_host(&flags).unwrap();
+        buffer.copy_from_host_on(&flags, ctx.stream()).unwrap();
         for step in 0u64..64 {
             exponential_race_sample(
                 &ctx,

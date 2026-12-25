@@ -234,4 +234,31 @@ mod tests {
             vec![0.0, 0.0, 9.0, 10.0, 0.0, 0.0, 0.0, 0.0, 11.0, 12.0, 0.0, 0.0]
         );
     }
+
+    #[test]
+    fn append_bf16_accepts_append_len_65536() {
+        let _guard = crate::CUDA_TEST_LOCK.lock().unwrap();
+        let ctx = CudaContext::new(0).unwrap();
+        const APPEND: usize = 65536;
+        const HEADS: usize = 2;
+        const DIM: usize = 8;
+        let cache = CudaKvCache::new(&ctx, 1, HEADS, DIM, APPEND).unwrap();
+        let values: Vec<bf16> = (0..APPEND * HEADS * DIM)
+            .map(|i| bf16::from_f32(((i / (HEADS * DIM)) + 1) as f32))
+            .collect();
+        let host = Tensor::from_bf16(Shape::new(vec![APPEND, HEADS, DIM]), &values).unwrap();
+        let input = crate::transfers::to_cuda(&host, 0).unwrap();
+        cache.append(&ctx, 0, &input, &input, APPEND).unwrap();
+        ctx.synchronize().unwrap();
+        let mut bytes = vec![0; cache.k_buffer(0).len()];
+        cache.k_buffer(0).copy_to_host(&mut bytes).unwrap();
+        let at = |h: usize, pos: usize, d: usize| {
+            let idx = h * APPEND * DIM + pos * DIM + d;
+            bf16::from_bits(u16::from_ne_bytes([bytes[idx * 2], bytes[idx * 2 + 1]])).to_f32()
+        };
+        assert_eq!(at(0, 0, 0), 1.0);
+        assert_eq!(at(1, 0, DIM - 1), 1.0);
+        assert_eq!(at(0, APPEND - 1, 0), APPEND as f32);
+        assert_eq!(at(1, APPEND - 1, DIM - 1), APPEND as f32);
+    }
 }

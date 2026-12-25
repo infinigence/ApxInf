@@ -60,6 +60,8 @@ Orin devices, and supports BF16, FP8 and INT8 precisions.
           </li>
           <li>AMD HIP/ROCm
           </li>
+          <li><a href="doc/dcu-pi05.md">Hygon BW (DCU), PI0.5 BF16</a></li>
+          <li><a href="doc/maca-pi05.md">MetaX C550 (MXMACA), PI0.5 BF16</a></li>
           <li>Apple Metal
           </li>
         </ul>
@@ -149,6 +151,23 @@ python scripts/bench_pi05.py --random-weights --model-variant fp8_static --layer
 
 Reported latency is P50 over 30 samples after 10 warm-up iterations
 (`--warmup` / `--samples`).
+
+To use the released Thor SM110 FP8 recipes, run the benchmark from the
+repository root with a calibrated checkpoint:
+
+```bash
+python scripts/bench_pi05.py --model-dir <path-to-model> \
+  --model-variant fp8_static --layer l1 --action-horizon 10 \
+  --warmup 10 --samples 50 --autotune
+```
+
+Prepare the checkpoint's `calibration.json` through the normal
+[FP8 calibration workflow](doc/pi05-fp8-calibration.md). The released records
+target the ordinary automatically detected SM110 build, CUDA 13.2 and cuBLASLt
+13.4.1; see [recipe compatibility and measurements](configs/tuning/nvidia/thor-sm110/cuda13.2-cublas13.4/pi05-fp8-prefetch/README.md).
+`--autotune` reuses matching records in the default hardware/toolkit directory
+and tunes only missing or invalidated records. Pass `--autotune RECIPE_DIR`
+to read and write a different directory.
 
 ### Run a policy through Python API
 
@@ -307,18 +326,39 @@ One or two views, batch 1. Best recorded P50.
 
 ### Qwen3.8-27B-NVFP4
 
-Text LLM, 48 Gated DeltaNet + 16 full-attention layers, mixed NVFP4/FP8.
-2048-token prompt, 128 greedy tokens, batch 1, BF16 KV cache; steady state
-after one warm-up generation. See [doc/qwen38-nvfp4.md](doc/qwen38-nvfp4.md)
-for CLI inference.
+Text/image VLM, 48 Gated DeltaNet + 16 full-attention layers, mixed NVFP4/FP8.
+2048-token prompt, 128 greedy tokens, batch 1, BF16 KV cache; prepared recipes,
+two excluded warm-up generations and ten measured generations. Thor-1, CUDA 13.0,
+2026-12-10; see [doc/qwen38-nvfp4.md](doc/qwen38-nvfp4.md) for inference, recipe
+preparation and evaluation details. Accuracy below is complete
+BLINK Multi-view_Reasoning validation (133 questions, greedy/no-thinking/max_tokens=32)
+and GPQA Diamond (198 questions,
+thinking/xhigh, 8192 total prompt+output tokens). GPQA has 98 length-limited
+responses and 97 unfinished thinking spans; unfinished thinking scores zero.
+A matched vLLM whole-model reference is still in progress; no reference score is
+available yet. A separate CPU/CUDA preprocessing control used max_tokens=64 and
+had identical predictions on all 133 BLINK questions. See the validation report
+for exact budgets and scoring.
 
-| Hardware | Precision | TTFT (2048) | Decode | Throughput |
-|---|---|---:|---:|---:|
-| Jetson AGX Thor | NVFP4/FP8 | 534 ms | 78.1 ms/token | 12.8 tok/s |
+| Hardware | Precision | Prefill / TTFT (ms) | Decode (tok/s) | BLINK multi-view val | GPQA Diamond (thinking) |
+|---|---|---:|---:|---:|---:|
+| Jetson AGX Thor | NVFP4/FP8 | 447.3 | 13.07 | 42.86% (57/133) | 48.48% (96/198) |
+
+Community references (different protocols): [NVIDIA's model
+card](https://huggingface.co/nvidia/Qwen3.8-27B-NVFP4/blob/482ca0f3832238542f8f5295dde86b5f22711d80/README.md#evaluation)
+reports GPQA Diamond **88.01%** for NVFP4, with 262144-token context and up to 65536 output tokens.
+For the same 133 BLINK validation IDs, our recount of the authors' saved predictions gives [GPT-4o
+59.40%
+(79/133)](https://github.com/zeyofu/BLINK_Benchmark/blob/529b0ba055416dea5df79d594e7f62a910d8a308/eval/saved_outputs/GPT4o/Multi-view_Reasoning.json)
+and [Qwen-VL-Max 51.88%
+(69/133)](https://github.com/zeyofu/BLINK_Benchmark/blob/529b0ba055416dea5df79d594e7f62a910d8a308/eval/saved_outputs/QwenVLMax/Multi-view_Reasoning.json).
+Those cross-model results use different generation/answer-extraction settings; none is a matched
+runtime comparison or an overall BLINK score.
 
 ```bash
 cargo run -p apxinf-model --features cuda --release --example qwen38_bench -- \
-    <path-to-Qwen3.8-27B-NVFP4> --prompt-len 2048 --max-new 128 --repeats 3
+    <path-to-Qwen3.8-27B-NVFP4> --prompt-len 2048 --max-new 128 --warmups 2 --repeats 10 \
+    --tuning-path ./devlocal/qwen38-bench/recipes
 ```
 
 
@@ -360,6 +400,13 @@ runtime to `apxinf-cuda-new`; they are pending re-measurement.
 | Hardware | Precision | Latency | Throughput |
 |---|---|---:|---:|
 | RTX 4090 | BF16 | 39.95 ms | 25.0 Hz |
+
+
+### Qwen3-TTS
+
+The native CUDA runtime synthesizes 24 kHz mono speech with Qwen3-TTS
+1.7B Base from reference audio, its transcript and target text. See
+[Qwen3-TTS Base](doc/qwen3-tts.md) for the Rust and Python APIs and benchmark procedure.
 
 
 ## Port a new model with an agent

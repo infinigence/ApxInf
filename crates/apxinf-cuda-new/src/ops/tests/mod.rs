@@ -10,8 +10,12 @@ use super::*;
 
 #[path = "backend_framework.rs"]
 mod framework;
+#[path = "gemm_swiglu_sched_sm110.rs"]
+mod gemm_swiglu_sched_sm110;
 #[path = "hd32_decode.rs"]
 mod hd32_decode;
+#[path = "hd128_decode.rs"]
+mod hd128_decode;
 mod l3_behavior;
 #[path = "precision/nvfp4_precision.rs"]
 mod nvfp4_precision;
@@ -20,3 +24,5 @@ mod operator_doc;
 mod precision;
 mod rope_precomputed;
 mod volume_lowering;
+
+mod weight_only_gemm;

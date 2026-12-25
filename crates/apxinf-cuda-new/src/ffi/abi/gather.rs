@@ -3,7 +3,7 @@ use std::ffi::c_void;
 pub(crate) use super::types::CudaStream;
 use super::types::Runtime;
 
-pub(crate) const SPEC_VERSION: u32 = 3;
+pub(crate) const SPEC_VERSION: u32 = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -40,7 +40,7 @@ pub(crate) struct Bindings {
     pub stream: CudaStream,
 }
 
-unsafe extern "C" {
+device_work_abi! {
     pub(crate) fn apxinf_gather_launch(
         runtime: Runtime,
         spec: *const Spec,

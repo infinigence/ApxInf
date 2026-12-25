@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use apxinf_core::{DType, Device, Error, Result, Tensor};
 
 use crate::accelerator::create_backend_with_recipe_options;
+use crate::asr_trait::{AsrRequest, AsrTrait, AsrTranscription};
 use crate::builtin::register_builtin_models;
 use crate::decision::{
     CodeDecisionRuntime, DecisionInput, DecisionModel, DecisionOutput, DecisionSchema,
@@ -23,7 +24,9 @@ use crate::profiling::GenerationProfile;
 use crate::registry;
 use crate::tts_trait::{GeneratedAudio, TtsRequest, TtsTrait};
 use crate::video::{GeneratedVideo, VideoRequest, VideoRuntime};
-use crate::vla::{Action, InferenceSpec, PreparedInference, VlaRequest, VlaRuntime};
+use crate::vla::{
+    Action, ExecutionPolicy, InferenceSpec, PreparedInference, VlaRequest, VlaRuntime,
+};
 
 /// User-level precision policy. Hardware/tactic dispatch remains in kernels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -45,8 +48,7 @@ pub struct SyntheticWeights {
 /// Optional loading policy for models that have calibrated or tuned variants.
 #[derive(Clone, Debug, Default)]
 pub struct LoadOptions {
-    /// Registry name override. `None` detects the model from
-    /// `config.json:model_type`.
+    /// Registry name override. None uses AutoModel::detect_model_name.
     pub model_name: Option<String>,
     /// Model-local compute implementation identifier. PI0.5 accepts
     /// auto, bf16, fp8_static and int8_dynamic on CUDA; auto/fp32_reference on CPU.
@@ -55,6 +57,10 @@ pub struct LoadOptions {
     pub model_variant: Option<String>,
     /// Legacy selection for model families not yet migrated to model_variant.
     pub precision: ModelPrecision,
+    /// Execution policy for VLA runtimes that support choosing how to build
+    /// their implicit plans. `None` leaves the choice to the model family;
+    /// [`AutoModel::load_model`] rejects explicit policies on other runtimes.
+    pub execution_policy: Option<ExecutionPolicy>,
     /// Optional text-model weight dtype. `None` preserves checkpoint dtype
     /// (except CPU backends, which currently require f32).
     pub text_weight_dtype: Option<DType>,
@@ -67,6 +73,9 @@ pub struct LoadOptions {
     /// Copies die with their last execution/graph; retired bases can transition
     /// in place. Some(0) fixes canonical without additional copies.
     pub weight_layout_budget_bytes: Option<usize>,
+    /// Qwen38 retained vision-encoder features. None uses 128 MiB / 64 entries;
+    /// Some(0) disables caching, including identity readback and hashing.
+    pub encoder_cache_budget_bytes: Option<usize>,
     /// Additional named model artifacts that are not embedded in the primary
     /// checkpoint. Model loaders must reject missing or unknown required
     /// assets instead of discovering them through process-global state.
@@ -110,6 +119,7 @@ pub enum LoadedModel {
     Image(Box<dyn ImageRuntime>),
     Video(Box<dyn VideoRuntime>),
     Tts(Box<dyn TtsTrait>),
+    Asr(Box<dyn AsrTrait>),
 }
 
 impl LoadedModel {
@@ -128,6 +138,7 @@ impl LoadedModel {
             Self::Image(_) => Err(Error::Other("loaded model is image, not text".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not text".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not text".into())),
+            Self::Asr(_) => Err(Error::Other("loaded model is asr, not text".into())),
         }
     }
 
@@ -139,6 +150,7 @@ impl LoadedModel {
             Self::Image(_) => Err(Error::Other("loaded model is image, not VLA".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not VLA".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not VLA".into())),
+            Self::Asr(_) => Err(Error::Other("loaded model is asr, not VLA".into())),
         }
     }
 
@@ -150,6 +162,7 @@ impl LoadedModel {
             Self::Image(_) => Err(Error::Other("loaded model is image, not decision".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not decision".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not decision".into())),
+            Self::Asr(_) => Err(Error::Other("loaded model is asr, not decision".into())),
         }
     }
 
@@ -177,6 +190,7 @@ impl LoadedModel {
             Self::Image(_) => Err(Error::Other("loaded model is image, not decision".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not decision".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not decision".into())),
+            Self::Asr(_) => Err(Error::Other("loaded model is asr, not decision".into())),
         }
     }
 
@@ -188,6 +202,7 @@ impl LoadedModel {
             Self::Image(_) => Err(Error::Other("loaded model is image, not decision".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not decision".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not decision".into())),
+            Self::Asr(_) => Err(Error::Other("loaded model is asr, not decision".into())),
         }
     }
 
@@ -199,6 +214,7 @@ impl LoadedModel {
             Self::Image(_) => Err(Error::Other("loaded model is image, not decision".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not decision".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not decision".into())),
+            Self::Asr(_) => Err(Error::Other("loaded model is asr, not decision".into())),
         }
     }
 
@@ -214,6 +230,7 @@ impl LoadedModel {
             Self::Image(_) => Err(Error::Other("loaded model is image, not text".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not text".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not text".into())),
+            Self::Asr(_) => Err(Error::Other("loaded model is asr, not text".into())),
         }
     }
 
@@ -232,11 +249,16 @@ impl LoadedModel {
     }
 
     pub fn prepare_images(
-        &self, tokens: &[u32], images: &[crate::vision_preprocess::DecodedImage], limit: usize,
+        &self,
+        tokens: &[u32],
+        images: &[crate::vision_preprocess::DecodedImage],
+        limit: usize,
     ) -> Result<crate::vision_preprocess::PreparedVision> {
         match self {
             Self::Text { model, .. } => model.prepare_images(tokens, images, limit),
-            _ => Err(Error::Other("decoded image generation needs a text runtime".into())),
+            _ => Err(Error::Other(
+                "decoded image generation needs a text runtime".into(),
+            )),
         }
     }
 
@@ -261,6 +283,9 @@ impl LoadedModel {
             )),
             Self::Tts(_) => Err(Error::Other(
                 "tts models do not use autoregressive generation defaults".into(),
+            )),
+            Self::Asr(_) => Err(Error::Other(
+                "asr models do not use autoregressive generation defaults".into(),
             )),
         }
     }
@@ -307,6 +332,7 @@ impl LoadedModel {
             Self::Image(_) => Err(Error::Other("loaded model is image, not text".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not text".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not text".into())),
+            Self::Asr(_) => Err(Error::Other("loaded model is asr, not text".into())),
         }
     }
 
@@ -318,6 +344,7 @@ impl LoadedModel {
             Self::Decision(_) => Err(Error::Other("loaded model is decision, not image".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not image".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not image".into())),
+            Self::Asr(_) => Err(Error::Other("loaded model is asr, not image".into())),
         }
     }
 
@@ -333,6 +360,7 @@ impl LoadedModel {
             Self::Decision(_) => Err(Error::Other("loaded model is decision, not video".into())),
             Self::Image(_) => Err(Error::Other("loaded model is image, not video".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not video".into())),
+            Self::Asr(_) => Err(Error::Other("loaded model is asr, not video".into())),
         }
     }
 
@@ -348,6 +376,7 @@ impl LoadedModel {
             Self::Decision(_) => Err(Error::Other("loaded model is decision, not tts".into())),
             Self::Image(_) => Err(Error::Other("loaded model is image, not tts".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not tts".into())),
+            Self::Asr(_) => Err(Error::Other("loaded model is asr, not tts".into())),
         }
     }
 
@@ -379,6 +408,22 @@ impl LoadedModel {
                 "loaded model does not support text generation".into(),
             )),
         }
+    }
+
+    pub fn asr(&self) -> Result<&dyn AsrTrait> {
+        match self {
+            Self::Asr(model) => Ok(&**model),
+            Self::Text { .. } => Err(Error::Other("loaded model is text, not asr".into())),
+            Self::Vla(_) => Err(Error::Other("loaded model is VLA, not asr".into())),
+            Self::Decision(_) => Err(Error::Other("loaded model is decision, not asr".into())),
+            Self::Image(_) => Err(Error::Other("loaded model is image, not asr".into())),
+            Self::Tts(_) => Err(Error::Other("loaded model is tts, not asr".into())),
+            Self::Video(_) => Err(Error::Other("loaded model is video, not asr".into())),
+        }
+    }
+
+    pub fn transcribe(&self, request: &AsrRequest<'_>) -> Result<AsrTranscription> {
+        self.asr()?.transcribe(request)
     }
 
     pub fn reset(&mut self) -> Result<()> {
@@ -480,7 +525,7 @@ impl LoadedModel {
 pub struct AutoModel;
 
 impl AutoModel {
-    /// Read a Hugging Face `model_type` and return its registry name.
+    /// Detect the registry name from package metadata, including LeRobot PI0.5.
     pub fn detect_model_name(path: impl AsRef<Path>) -> Result<String> {
         let path = path.as_ref();
         let model_dir = if path.is_dir() {
@@ -541,8 +586,13 @@ impl AutoModel {
             .map_err(|error| Error::Other(format!("read {}: {error}", config_path.display())))?;
         let config: serde_json::Value = serde_json::from_str(&raw)
             .map_err(|error| Error::Other(format!("parse {}: {error}", config_path.display())))?;
+        #[cfg(feature = "cuda")]
+        if let Some(name) = crate::cuda_minicpm5::official_checkpoint_registry_name(&config) {
+            return Ok(name.to_owned());
+        }
         let model_type = config
             .get("model_type")
+            .or_else(|| config.get("type").filter(|value| *value == "pi05"))
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| {
                 Error::Other(format!(
@@ -555,8 +605,8 @@ impl AutoModel {
 
     /// Load any supported model through one entry point.
     ///
-    /// By default, the registry name is detected from
-    /// `config.json:model_type`. Set [`LoadOptions::model_name`] only when a
+    /// By default, [`Self::detect_model_name`] selects the registry name.
+    /// Set [`LoadOptions::model_name`] only when a
     /// checkpoint needs an explicit registry-name override.
     pub fn load_model(
         device: Device,
@@ -573,10 +623,58 @@ impl AutoModel {
             }
         };
 
+        if options.encoder_cache_budget_bytes.is_some()
+            && !(matches!(device, Device::Cuda(_))
+                && matches!(
+                    model_name,
+                    "qwen38" | "qwen3_8" | "qwen3_5" | "qwen3_5_text"
+                ))
+        {
+            return Err(Error::Other(format!(
+                "model {model_name} does not support encoder_cache_budget_bytes on {device:?}"
+            )));
+        }
+
         if options.model_variant.is_some() && !supports_model_variant(model_name, device) {
             return Err(Error::Other(format!(
                 "model {model_name} does not yet support model_variant"
             )));
+        }
+
+        if options.execution_policy.is_some() && !supports_execution_policy(model_name, device) {
+            return Err(Error::Other(format!(
+                "model {model_name} does not support execution_policy on {device}"
+            )));
+        }
+
+        if matches!(device, Device::Dcu(_)) || model_name == "pi05-dcu" {
+            if !matches!(device, Device::Dcu(_)) || !matches!(model_name, "pi05" | "pi05-dcu") {
+                return Err(Error::UnsupportedDevice(device));
+            }
+            #[cfg(feature = "dcu")]
+            {
+                let config = options.config.as_ref().map(dcu_pi05_config);
+                return crate::dcu_pi05::load(path, device, options, config);
+            }
+            #[cfg(not(feature = "dcu"))]
+            return Err(Error::Other(
+                "DCU support not compiled in; enable the dcu feature".into(),
+            ));
+        }
+
+        if matches!(device, Device::Maca(_)) {
+            if model_name != "pi05" {
+                return Err(Error::UnsupportedDevice(device));
+            }
+            #[cfg(feature = "maca")]
+            {
+                let config = options.config.as_ref().map(maca_pi05_config);
+                return crate::maca_pi05::load(path, device, options, config);
+            }
+            #[cfg(not(feature = "maca"))]
+            return Err(Error::Other(
+                "MACA support not compiled in; enable the maca feature".into(),
+            ));
         }
 
         if matches!(model_name, "pi05" | "pi05-cuda" | "pi05-hip") {
@@ -595,7 +693,7 @@ impl AutoModel {
 
             #[cfg(not(feature = "cuda"))]
             return Err(Error::Other(
-                "PI0.5 requires CPU, CUDA or HIP support".into(),
+                "PI0.5 requires CPU, CUDA, HIP, DCU or MACA support".into(),
             ));
         }
 
@@ -636,14 +734,26 @@ impl AutoModel {
             #[cfg(feature = "cuda")]
             return crate::cuda_minimax_h3_image::load::load_with_cuda_new(path, device, options);
             #[cfg(not(feature = "cuda"))]
-            return Err(Error::Other("MiniMax-H3-Image requires CUDA support".into()));
+            return Err(Error::Other(
+                "MiniMax-H3-Image requires CUDA support".into(),
+            ));
+        }
+
+        if matches!(
+            model_name,
+            "molmoact2" | "molmoact2-cuda" | "cuda_molmoact2"
+        ) {
+            #[cfg(feature = "cuda")]
+            return crate::cuda_molmoact2::load::load_with_cuda_new(path, device, options);
+            #[cfg(not(feature = "cuda"))]
+            return Err(Error::Other("MolmoAct2 requires CUDA support".into()));
         }
 
         register_builtin_models();
         let device_name = match device {
             Device::Cuda(_) => Some("cuda"),
             Device::Hip(_) => Some("hip"),
-            Device::Metal(_) | Device::Cpu => None,
+            Device::Dcu(_) | Device::Maca(_) | Device::Metal(_) | Device::Cpu => None,
         };
 
         let specific_name = device_name.map(|suffix| format!("{model_name}-{suffix}"));
@@ -842,8 +952,78 @@ fn hip_pi05_config(frontend: &crate::pi05::Pi05Config) -> crate::hip_pi05::Confi
     }
 }
 
+#[cfg(feature = "dcu")]
+fn dcu_pi05_config(frontend: &crate::pi05::Pi05Config) -> crate::dcu_pi05::Config {
+    let gemma = |g: &crate::pi05::GemmaVariantConfig| crate::dcu_pi05::config::GemmaConfig {
+        width: g.width,
+        depth: g.depth,
+        mlp_dim: g.mlp_dim,
+        num_heads: g.num_heads,
+        num_kv_heads: g.num_kv_heads,
+        head_dim: g.head_dim,
+    };
+    crate::dcu_pi05::Config {
+        action_dim: frontend.action_dim,
+        action_horizon: frontend.action_horizon,
+        max_token_len: frontend.max_token_len,
+        num_flow_steps: frontend.num_flow_steps,
+        flow_start_time: frontend.flow_start_time,
+        num_views: frontend.num_views,
+        image_size: frontend.image_size,
+        patch_size: frontend.patch_size,
+        vision_width: frontend.vision_width,
+        vision_depth: frontend.vision_depth,
+        vision_mlp_dim: frontend.vision_mlp_dim,
+        vision_heads: frontend.vision_heads,
+        vision_head_dim: frontend.vision_head_dim,
+        vocab_size: frontend.vocab_size,
+        rms_norm_eps: frontend.rms_norm_eps,
+        layer_norm_eps: frontend.layer_norm_eps,
+        rope_theta: frontend.rope_theta,
+        time_min_period: frontend.time_min_period,
+        time_max_period: frontend.time_max_period,
+        language: gemma(&frontend.language),
+        action_expert: gemma(&frontend.action_expert),
+    }
+}
+
+#[cfg(feature = "maca")]
+fn maca_pi05_config(frontend: &crate::pi05::Pi05Config) -> crate::maca_pi05::Config {
+    let gemma = |g: &crate::pi05::GemmaVariantConfig| crate::maca_pi05::config::GemmaConfig {
+        width: g.width,
+        depth: g.depth,
+        mlp_dim: g.mlp_dim,
+        num_heads: g.num_heads,
+        num_kv_heads: g.num_kv_heads,
+        head_dim: g.head_dim,
+    };
+    crate::maca_pi05::Config {
+        action_dim: frontend.action_dim,
+        action_horizon: frontend.action_horizon,
+        max_token_len: frontend.max_token_len,
+        num_flow_steps: frontend.num_flow_steps,
+        flow_start_time: frontend.flow_start_time,
+        num_views: frontend.num_views,
+        image_size: frontend.image_size,
+        patch_size: frontend.patch_size,
+        vision_width: frontend.vision_width,
+        vision_depth: frontend.vision_depth,
+        vision_mlp_dim: frontend.vision_mlp_dim,
+        vision_heads: frontend.vision_heads,
+        vision_head_dim: frontend.vision_head_dim,
+        vocab_size: frontend.vocab_size,
+        rms_norm_eps: frontend.rms_norm_eps,
+        layer_norm_eps: frontend.layer_norm_eps,
+        rope_theta: frontend.rope_theta,
+        time_min_period: frontend.time_min_period,
+        time_max_period: frontend.time_max_period,
+        language: gemma(&frontend.language),
+        action_expert: gemma(&frontend.action_expert),
+    }
+}
+
 fn family_name(model_name: &str) -> &str {
-    for suffix in ["-cuda", "-hip", "-cpu", "-mlx"] {
+    for suffix in ["-cuda", "-hip", "-dcu", "-cpu", "-mlx"] {
         if let Some(stem) = model_name.strip_suffix(suffix) {
             return stem;
         }
@@ -854,10 +1034,24 @@ fn family_name(model_name: &str) -> &str {
 // Admission only: supported variant names and precision semantics are owned by
 // each family loader, not a second central implementation registry. A Metal
 // request reaches only a registered `metal_` factory, which parses its variant.
+/// Only admit an explicit policy for loaders that wire it into their implicit runner.
+fn supports_execution_policy(model_name: &str, device: Device) -> bool {
+    cfg!(feature = "cuda")
+        && matches!(device, Device::Cuda(_))
+        && matches!(
+            model_name,
+            "molmoact2" | "molmoact2-cuda" | "cuda_molmoact2" | "cosmos3-edge" | "cuda_cosmos3_edge"
+        )
+}
+
 fn supports_model_variant(model_name: &str, device: Device) -> bool {
     matches!(
         family_name(model_name),
         "pi05"
+            | "qwen38"
+            | "qwen3_8"
+            | "qwen3_5"
+            | "qwen3_5_text"
             | "qwen_drive"
             | "d3"
             | "walloss"
@@ -879,13 +1073,51 @@ fn supports_model_variant(model_name: &str, device: Device) -> bool {
             | "cuda_cosmos_policy"
             | "minimax-h3-image"
             | "cuda_minimax_h3_image"
+            | "molmoact2"
+            | "cuda_molmoact2"
             | "minimax-h3"
             | "cuda_minimax_h3"
     ) || matches!(device, Device::Metal(_))
+        || (matches!(device, Device::Cuda(_))
+            && matches!(
+                model_name,
+                "minicpm5" | "cuda_minicpm5" | "minicpm5-cuda"
+            ))
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoder_cache_option_rejects_unsupported_families_and_devices() {
+        for (name, device) in [
+            ("llama", Device::Cuda(0)),
+            ("qwen38", Device::Cpu),
+            ("qwen38", Device::Metal(0)),
+        ] {
+            let options = LoadOptions {
+                model_name: Some(name.into()),
+                encoder_cache_budget_bytes: Some(0),
+                ..Default::default()
+            };
+            let error = AutoModel::load_model(device, "missing-checkpoint", &options)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                error.contains("does not support encoder_cache_budget_bytes"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn qwen38_preprocessing_variants_reach_the_family_loader() {
+        for name in ["qwen38", "qwen3_8", "qwen3_5", "qwen3_5_text"] {
+            assert!(supports_model_variant(name, Device::Cuda(0)), "{name}");
+        }
+    }
 
     #[cfg(not(feature = "mlx"))]
     #[test]
@@ -909,6 +1141,41 @@ mod tests {
                     "{family}/{variant}: {error}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn explicit_execution_policy_is_rejected_before_unsupported_load() {
+        for (name, device) in [
+            ("pi05", Device::Cpu),
+            ("pi05", Device::Cuda(0)),
+            ("pi05-cuda", Device::Cuda(0)),
+            ("pi05-hip", Device::Hip(0)),
+            ("pi05", Device::Dcu(0)),
+            ("pi05-dcu", Device::Dcu(0)),
+            ("molmoact2", Device::Cpu),
+            ("cosmos3-edge", Device::Metal(0)),
+        ] {
+            for policy in [ExecutionPolicy::Eager, ExecutionPolicy::PreferGraph, ExecutionPolicy::RequireGraph] {
+                let options = LoadOptions {
+                    model_name: Some(name.into()),
+                    execution_policy: Some(policy),
+                    ..LoadOptions::default()
+                };
+                let error = AutoModel::load_model(device, "checkpoint-must-not-be-opened", &options)
+                    .err()
+                    .expect("unsupported explicit execution policy must fail");
+                assert_eq!(error.to_string(), Error::Other(format!(
+                    "model {name} does not support execution_policy on {device}"
+                )).to_string());
+            }
+        }
+    }
+
+    #[test]
+    fn cuda_execution_policy_admission_matches_consuming_loaders() {
+        for name in ["molmoact2", "molmoact2-cuda", "cuda_molmoact2", "cosmos3-edge", "cuda_cosmos3_edge"] {
+            assert_eq!(supports_execution_policy(name, Device::Cuda(0)), cfg!(feature = "cuda"), "{name}");
         }
     }
 
@@ -1047,7 +1314,6 @@ mod tests {
             "qwen3",
             "metal_qwen3",
             "qwen3-mlx",
-            "minicpm5",
             "metal_minicpm5",
             "minicpm5-mlx",
             "llama",
@@ -1059,6 +1325,11 @@ mod tests {
             assert!(supports_model_variant(name, Device::Metal(0)));
             assert!(!supports_model_variant(name, Device::Cpu));
             assert!(!supports_model_variant(name, Device::Cuda(0)));
+        }
+        for name in ["minicpm5", "cuda_minicpm5", "minicpm5-cuda"] {
+            assert!(supports_model_variant(name, Device::Metal(0)));
+            assert!(!supports_model_variant(name, Device::Cpu));
+            assert!(supports_model_variant(name, Device::Cuda(0)), "{name}");
         }
         assert!(supports_model_variant("pi05-cuda", Device::Cuda(0)));
         assert!(supports_model_variant("pi05-hip", Device::Hip(0)));
@@ -1090,6 +1361,36 @@ mod tests {
     fn cosmos_policy_admits_every_spelling_of_its_family() {
         for name in ["cosmos-policy", "cosmos-policy-cuda", "cuda_cosmos_policy"] {
             assert!(supports_model_variant(name, Device::Cuda(0)), "{name}");
+        }
+    }
+
+    /// MolmoAct2 answers under every spelling of its family, and an explicit `model_variant` passes the
+    /// central admission and reaches the family loader, which alone decides what it accepts: `bf16` goes on
+    /// to read the checkpoint config (missing in the empty directory), another variant is rejected by the
+    /// loader with its own message, never by the central check.
+    #[test]
+    fn molmoact2_admits_every_spelling_and_leaves_the_variant_to_its_loader() {
+        for name in ["molmoact2", "molmoact2-cuda", "cuda_molmoact2"] {
+            assert!(supports_model_variant(name, Device::Cuda(0)), "{name}");
+            let path = temporary_directory("molmoact2-admission");
+            for (variant, family_error) in [("bf16", "MolmoAct2 config:"), ("fp16", "only the BF16 profile")] {
+                let options = LoadOptions {
+                    model_name: Some(name.into()),
+                    model_variant: Some(variant.into()),
+                    ..LoadOptions::default()
+                };
+                let error = match AutoModel::load_model(Device::Cuda(0), &path, &options) {
+                    Ok(_) => panic!("an empty directory cannot load as MolmoAct2"),
+                    Err(error) => error.to_string(),
+                };
+                assert!(
+                    !error.contains("does not yet support model_variant"),
+                    "model_name={name} model_variant={variant} was rejected before the family loader: {error}"
+                );
+                let expected = if cfg!(feature = "cuda") { family_error } else { "requires CUDA support" };
+                assert!(error.contains(expected), "model_name={name} model_variant={variant}: {error}");
+            }
+            std::fs::remove_dir_all(path).unwrap();
         }
     }
 
@@ -1126,11 +1427,7 @@ mod tests {
     #[test]
     fn gr00t_hip_resolves_from_config_json_through_the_registry() {
         let path = temporary_directory("gr00t-hip-routing");
-        std::fs::write(
-            path.join("config.json"),
-            r#"{"model_type": "Gr00tN1d7"}"#,
-        )
-        .unwrap();
+        std::fs::write(path.join("config.json"), r#"{"model_type": "Gr00tN1d7"}"#).unwrap();
         assert_eq!(
             AutoModel::detect_model_name(&path).unwrap(),
             "Gr00tN1d7",
@@ -1183,6 +1480,17 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn minicpm5_cuda_is_registered_and_admits_bf16() {
+        register_builtin_models();
+        assert!(registry::get("cuda_minicpm5").is_some());
+        assert!(registry::get("minicpm5-cuda").is_some());
+        for name in ["minicpm5", "cuda_minicpm5", "minicpm5-cuda"] {
+            assert!(supports_model_variant(name, Device::Cuda(0)), "{name}");
+        }
+    }
+
     #[test]
     fn metal_names_resolve_without_double_prefixes() {
         for family in ["qwen3", "minicpm5"] {
@@ -1210,6 +1518,68 @@ mod tests {
         ));
         std::fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn official_minicpm5_config_is_not_detected_as_llama() {
+        let directory = temporary_directory("minicpm5-detection");
+        std::fs::write(
+            directory.join("config.json"),
+            crate::cuda_minicpm5::official_config_json(),
+        )
+        .unwrap();
+        assert_eq!(
+            AutoModel::detect_model_name(&directory).unwrap(),
+            "minicpm5"
+        );
+
+        std::fs::write(
+            directory.join("config.json"),
+            r#"{"model_type":"llama","hidden_size":4096,"num_hidden_layers":32}"#,
+        )
+        .unwrap();
+        assert_eq!(AutoModel::detect_model_name(&directory).unwrap(), "llama");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn pi05_backend_names_do_not_cross_devices() {
+        let dir = temporary_directory("dcu-pi05");
+        let config = dir.join("config.json");
+        std::fs::write(&config, r#"{"type":"pi05"}"#).unwrap();
+        assert_eq!(AutoModel::detect_model_name(&dir).unwrap(), "pi05");
+        std::fs::write(&config, r#"{"type":"pi05","model_type":"qwen3_5"}"#).unwrap();
+        assert_eq!(AutoModel::detect_model_name(&dir).unwrap(), "qwen3_5");
+        for (device, name) in [
+            (Device::Dcu(0), "pi05-hip"),
+            (Device::Dcu(0), "pi05-cuda"),
+            (Device::Dcu(0), "gr00t"),
+            (Device::Hip(0), "pi05-dcu"),
+            (Device::Maca(0), "pi05-dcu"),
+            (Device::Maca(0), "pi05-hip"),
+            (Device::Maca(0), "gr00t"),
+        ] {
+            let options = LoadOptions {
+                model_name: Some(name.into()),
+                ..Default::default()
+            };
+            assert!(matches!(AutoModel::load_model(device, &dir, &options),
+                Err(Error::UnsupportedDevice(d)) if d == device));
+        }
+        #[cfg(not(feature = "dcu"))]
+        for name in ["pi05", "pi05-dcu"] {
+            let options = LoadOptions {
+                model_name: Some(name.into()),
+                model_variant: Some("bf16".into()),
+                ..Default::default()
+            };
+            assert!(
+                matches!(AutoModel::load_model(Device::Dcu(0), &dir, &options),
+                Err(Error::Other(message)) if message.contains("enable the dcu feature"))
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

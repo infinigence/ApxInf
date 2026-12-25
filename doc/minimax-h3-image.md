@@ -120,8 +120,8 @@ VAE decode, RGB8 conversion.
   regression test covers it.
 
 Module boundaries are enforced by
-[`scripts/check_minimax_h3_image_module_boundaries.py`](../scripts/check_minimax_h3_image_module_boundaries.py),
-called from `scripts/check_model_family_boundaries.sh`.
+[`verification/checks/model_boundaries/check_minimax_h3_image_module_boundaries.py`](../verification/checks/model_boundaries/check_minimax_h3_image_module_boundaries.py),
+called from `verification/checks/model_family_boundaries.sh`.
 
 ## Validation and limits
 

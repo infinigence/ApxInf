@@ -48,7 +48,8 @@ inline bool has_row_channel_scales(const Spec& spec) {
 }
 
 inline bool has_block_scales(const Spec& spec) {
-  return spec.quantization == APXINF_GEMM_QUANT_NVFP4_BLOCK;
+  return spec.quantization == APXINF_GEMM_QUANT_NVFP4_BLOCK ||
+         spec.quantization == APXINF_GEMM_QUANT_BLOCK_SCALED_WEIGHT;
 }
 
 struct Execution;
@@ -134,9 +135,9 @@ inline bool supports_alignment(const Implementation& implementation,
          spec.a_scales_alignment >=
              (has_row_channel_scales(spec) ? required.a_scales : 0) &&
          spec.b_scales_alignment >=
-             (has_row_channel_scales(spec) ? required.b_scales : 0) &&
+             ((has_row_channel_scales(spec) || spec.quantization == APXINF_GEMM_QUANT_BLOCK_SCALED_WEIGHT) ? required.b_scales : 0) &&
          spec.a_block_scales_alignment >=
-             (has_block_scales(spec) ? required.a_block_scales : 0) &&
+             (spec.quantization == APXINF_GEMM_QUANT_NVFP4_BLOCK ? required.a_block_scales : 0) &&
          spec.b_block_scales_alignment >=
              (has_block_scales(spec) ? required.b_block_scales : 0) &&
          spec.output_alignment >= required.output;
@@ -165,6 +166,7 @@ struct Execution {
   int configuration = 0;
   int device = 0;
   const Implementation* implementation = nullptr;
+  bool candidate_trial = false;
   // Opaque provider-owned state. The common execution framework never knows which
   // handles, descriptors or algorithms a provider needs. Temporary buffer
   // bindings register with scratch for runner-owned storage after selection.
@@ -194,6 +196,14 @@ std::unique_ptr<CandidateTrial> prepare_trial(
 
 using ImplementationRegistry = apxinf::framework::Registry<Implementation>;
 const ImplementationRegistry& registry(uint32_t semantic);
+bool supports_pairwise_bf16_bias(const Spec&);
+size_t pairwise_bf16_resource_requirements(const Spec&);
+void prepare_pairwise_bf16(Execution&);
+void destroy_pairwise_bf16(Execution&) noexcept;
+cudaError_t launch_pairwise_bf16(Execution&);
+void prepare_weight_only(Execution& execution);
+cudaError_t launch_weight_only(Execution& execution);
+void destroy_weight_only(Execution& execution) noexcept;
 void prepare_cublas(Execution& execution);
 size_t cublas_resource_requirements(const Spec& spec);
 void destroy_cublas(Execution& execution) noexcept;
@@ -217,6 +227,12 @@ void prepare_cutlass_fp8_gemm(Execution& execution);
 void prepare_cutlass_w8a8(Execution& execution);
 void prepare_cutlass_geglu(Execution& execution);
 void prepare_cutlass_geglu_sm89(Execution& execution);
+// M tile shared by the BF16 SwiGLU dual-GEMM contracts
+// (gemm_bf16_geglu_interleaved_sm100.cu :: SwigluContract::kTileM and
+// ::SwigluMiniCpm5Contract::kTileM). A problem whose M is a multiple of it is
+// written in place by the epilogue, so it needs neither a padded staging
+// buffer nor the device-to-device copy that follows one.
+inline constexpr int64_t kCutlassBf16SwiGluTileM = 256;
 void prepare_cutlass_bf16_swiglu(Execution& execution);
 size_t cutlass_fp8_resource_requirements(const Spec& spec);
 size_t cutlass_w8a8_resource_requirements(const Spec& spec);
@@ -249,7 +265,7 @@ std::unique_ptr<Execution> prepare(const Implementation& implementation,
                                    int configuration, const Spec& spec,
                                    const apxinf_gemm_policy_t& policy,
                                    const apxinf_gemm_bindings_t& bindings,
-                                   int device);
+                                   int device, bool candidate_trial = false);
 Recipe tune(
     const Spec& spec, const apxinf_gemm_policy_t& policy,
     const apxinf_gemm_bindings_t& bindings, int device,

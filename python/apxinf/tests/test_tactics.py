@@ -20,6 +20,18 @@ class Pi05TacticSelectionTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "does not use CUDA tactics"):
                 _tactics.resolve_pi05_tactics("cpu", "fp32_reference", override=root / "tactics.json")
 
+    def test_dcu_and_maca_ignore_checkpoint_cuda_tactics(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = pathlib.Path(root) / "tactics.json"
+            path.touch()
+            with mock.patch.object(_tactics, "cuda_sm") as cuda_sm:
+                for kind in ("dcu", "maca"):
+                    with self.subTest(device=kind):
+                        self.assertIsNone(_tactics.resolve_pi05_tactics(f"{kind}:1", "bf16", model_dir=path.parent))
+                        with self.assertRaisesRegex(ValueError, f"{kind.upper()} does not use CUDA tactics"):
+                            _tactics.resolve_pi05_tactics(kind, "bf16", override=path)
+                cuda_sm.assert_not_called()
+
     def test_selects_validated_source_tactics(self):
         cases = [
             (87, "bf16", "orin-sm87"),

@@ -149,8 +149,13 @@ fn stage_patched_fa2(native: &Path, fa2_root: &Path, out: &Path) -> PathBuf {
     copy_tree(&fa2_root.join("flash_attn"), &staged.join("flash_attn"));
     let mut command = Command::new(if cfg!(windows) { "git" } else { "patch" });
     command.current_dir(&staged);
-    if cfg!(windows) { command.args(["apply", "--unsafe-paths", "-p0"]).arg(&patch); }
-    else { command.args(["--batch", "--forward", "-p0", "-i"]).arg(&patch); }
+    if cfg!(windows) {
+        command.args(["apply", "--unsafe-paths", "-p0"]).arg(&patch);
+    } else {
+        command
+            .args(["--batch", "--forward", "-p0", "-i"])
+            .arg(&patch);
+    }
     run(&mut command, "apply FA2 direct-E4M3 patch");
     std::fs::write(&stamp, &key)
         .unwrap_or_else(|error| panic!("write {}: {error}", stamp.display()));
@@ -229,7 +234,9 @@ fn configure_nvtx(cuda: &str, library_directories: &[PathBuf]) {
             .file(adapter)
             .include(PathBuf::from(cuda).join("include"))
             .compile("apxinf_nvtx");
-        if !cfg!(windows) { println!("cargo:rustc-link-lib=dl"); }
+        if !cfg!(windows) {
+            println!("cargo:rustc-link-lib=dl");
+        }
         println!("cargo:rustc-cfg=nvtx_header");
         return;
     }
@@ -288,7 +295,11 @@ fn main() {
         .unwrap_or_else(|_| "/usr/local/cuda".into());
     let cpu_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let library_directories = cuda_library_directories(&cuda, &cpu_arch);
-    let bundled_nvcc = PathBuf::from(&cuda).join(if cfg!(windows) { "bin/nvcc.exe" } else { "bin/nvcc" });
+    let bundled_nvcc = PathBuf::from(&cuda).join(if cfg!(windows) {
+        "bin/nvcc.exe"
+    } else {
+        "bin/nvcc"
+    });
     if library_directories.is_empty() || !bundled_nvcc.is_file() {
         let id = env::var("APXINF_KERNEL_BUILD_ID")
             .unwrap_or_else(|_| format!("gemm-no-cuda-{}", env!("CARGO_PKG_VERSION")));
@@ -366,8 +377,14 @@ fn main() {
                 .map(|arch| (arch.nvcc_arch.as_str(), arch.cutlass_arch.as_str())),
         )
     });
-    let conv3d_id = conv3d_fingerprint::build_id(&native, &target,
-        selection.targets.iter().map(|arch| (arch.nvcc_arch.as_str(), arch.cutlass_arch.as_str())));
+    let conv3d_id = conv3d_fingerprint::build_id(
+        &native,
+        &target,
+        selection
+            .targets
+            .iter()
+            .map(|arch| (arch.nvcc_arch.as_str(), arch.cutlass_arch.as_str())),
+    );
     let attention_id = attention_fingerprint::build_id(
         &native,
         &target,
@@ -397,15 +414,20 @@ fn main() {
         "gemm/providers/cublaslt.cu",
         "gemm/providers/cutlass.cu",
         "gemm/providers/custom.cu",
+        "gemm/providers/weight_only.cpp",
+        "gemm/providers/pairwise_bf16.cu",
         "attention/candidates.cpp",
         "attention/tuning_key.cpp",
         "attention/autotune.cpp",
         "attention/execution.cpp",
         "attention/gates.cpp",
         "attention/providers/custom.cu",
+        "attention/staged_bf16.cu",
+        "attention/materialized_bf16.cu",
         "attention/providers/wide_bf16.cu",
         "elementwise/ops.cpp",
         "cache/ops.cpp",
+        "code2wav/ops.cpp",
         "pointwise/fixed_bf16.cu",
         "activation/fixed_bf16.cu",
         "activation/fixed_decode.cu",
@@ -427,6 +449,7 @@ fn main() {
         "gemm/gemv.cpp",
         "gdn/fixed.cu",
         "norm/fixed_bf16.cu",
+        "norm/warp_welford.cu",
         "norm/fixed_decode.cu",
         "norm/fixed_f16.cu",
         "norm/fixed_gated_bf16.cu",
@@ -451,15 +474,24 @@ fn main() {
         "conv1d/fixed_f32.cu",
         "sampling/exponential_race.cu",
         "norm/launch.cu",
+        "norm/welford4.cu",
         "pointwise/launch.cu",
+        "pointwise/gelu_tanh_exp2.cu",
         "rope/launch.cu",
+        "rope/staged_fp32.cu",
         "gather/launch.cu",
         "quantization/launch.cu",
         "cache/l2_warm.cu",
         "volume.cu",
         "conv3d.cu",
+        "conv2d.cu",
+        "whisper_frontend.cu",
+        "qk_norm_rope.cu",
         "recurrence.cu",
         "reduction.cu",
+        "tensor_metadata.cu",
+        "prefetch/l2_prefetch.cu",
+        "graph_switch.cu",
     ]
     .map(|source| adapters.join(source))
     .to_vec();
@@ -467,6 +499,7 @@ fn main() {
     generic_sources.push(native.join("kernels/custom/pointwise_ops.cu"));
     generic_sources.push(native.join("kernels/custom/quantization_ops.cu"));
     generic_sources.push(native.join("kernels/custom/gemv.cu"));
+    generic_sources.push(native.join("kernels/custom/nvfp4_weight_gemv.cu"));
     generic_sources.push(native.join("kernels/custom/elementwise_ops.cu"));
     generic_sources.push(native.join("kernels/custom/cache_ops.cu"));
     generic_sources.push(native.join("kernels/custom/quant_ops.cu"));
@@ -479,7 +512,10 @@ fn main() {
     generic_sources.push(native.join("kernels/custom/attention_gates.cu"));
     generic_sources.push(native.join("kernels/custom/gather_embedding.cu"));
     generic_sources.push(native.join("kernels/custom/sampling_argmax.cu"));
+    generic_sources.push(native.join("kernels/custom/code2wav_ops.cu"));
     generic_sources.push(native.join("adapters/conv1d/launch.cu"));
+    generic_sources.push(native.join("adapters/moe.cu"));
+    generic_sources.push(native.join("kernels/moe/routed.cu"));
     generic_sources.push(native.join("adapters/relative_attention/launch.cu"));
     generic_sources.push(native.join("kernels/custom/conv_ops.cu"));
     generic_sources.push(native.join("tests/framework_backend.cu"));
@@ -537,6 +573,7 @@ fn main() {
                     "fmha_d256_causal_sm110.cu",
                     "fmha_d256_split_batch_sm110.cu",
                     "fmha_strided_groups_sm110.cu",
+                    "fmha_d128_causal_sm110.cu",
                 ]
                 .map(|source| attention.join(source)),
             );
@@ -590,6 +627,7 @@ fn main() {
             [
                 "fa2.cu",
                 "fa2_decode_splitkv.cu",
+                "fa2_decode_splitkv_hdim128.cu",
                 "flash_attn/flash_fwd_hdim128_bf16_sm80.cu",
                 "flash_attn/flash_fwd_hdim256_bf16_sm80.cu",
                 "flash_attn/flash_fwd_split_hdim256_bf16_sm80.cu",
@@ -745,7 +783,11 @@ fn main() {
             .arg(&source)
             .arg("-o")
             .arg(&object)
-            .args(if cfg!(windows) { &["-O3", "-std=c++17"][..] } else { &["--compiler-options", "-fPIC", "-O3", "-std=c++17"][..] })
+            .args(if cfg!(windows) {
+                &["-O3", "-std=c++17"][..]
+            } else {
+                &["--compiler-options", "-fPIC", "-O3", "-std=c++17"][..]
+            })
             .arg(format!("-I{}", native.join("include").display()))
             .arg(format!("-I{}", out.display()));
         // The conv1d adapter carries an optional cuDNN provider.
@@ -755,6 +797,12 @@ fn main() {
                 command.arg(format!("-I{}", directory.display()));
             }
         }
+        if matches!(
+            source.file_name().and_then(|s| s.to_str()),
+            Some("welford4.cu" | "staged_bf16.cu" | "staged_fp32.cu" | "gelu_tanh_exp2.cu")
+        ) {
+            command.arg("--fmad=false");
+        }
         // The build IDs fold a whole-tree fingerprint, so they change on any
         // kernel edit. Only the two tuning-key translation units read them;
         // putting them on every command line would invalidate the whole object
@@ -763,7 +811,11 @@ fn main() {
             .file_name()
             .is_some_and(|name| name == "tuning_key.cpp")
         {
-            if source.to_string_lossy().replace('\\', "/").contains("/gemm/") {
+            if source
+                .to_string_lossy()
+                .replace('\\', "/")
+                .contains("/gemm/")
+            {
                 command.arg(format!("-DAPXINF_GEMM_BUILD_ID=\"{id}\""));
             } else {
                 command.arg(format!("-DAPXINF_ATTENTION_BUILD_ID=\"{attention_id}\""));
@@ -845,6 +897,11 @@ fn main() {
                 "-DAPXINF_CORR_RING2=1",
                 "-DAPXINF_LOAD_SHAPE_PER_MODE=1",
             ];
+            if file_name == Some("fmha_d128_causal_sm110.cu") {
+                // MiniCPM5 head-major prefill FMHA: asm `ex2.approx.ftz`
+                // instead of the guarded `exp2f`; equal in the normal range.
+                command.args(["-DAPXINF_EX2_APPROX=1", "-DAPXINF_EX2_FTZ=1"]);
+            }
             if file_name == Some("fmha_d256_causal_sm110.cu") {
                 command.args(D256_COMMON).args([
                     "-DAPXINF_EX2_EMU_FREQ=14",
@@ -950,7 +1007,9 @@ fn main() {
             objects.push(object);
             continue;
         }
-        if !cfg!(windows) { command.arg("-MD").arg("-MF").arg(&deps); }
+        if !cfg!(windows) {
+            command.arg("-MD").arg("-MF").arg(&deps);
+        }
         jobs.push(nvcc_build::CompileJob {
             command,
             action: format!("compile {}", source.display()),
@@ -961,11 +1020,20 @@ fn main() {
     }
     nvcc_build::run_parallel(jobs, workers);
 
-    let archive = out.join(if cfg!(windows) { "apxinf_gemm_native.lib" } else { "libapxinf_gemm_native.a" });
+    let archive = out.join(if cfg!(windows) {
+        "apxinf_gemm_native.lib"
+    } else {
+        "libapxinf_gemm_native.a"
+    });
     let _ = std::fs::remove_file(&archive);
     let mut ar = Command::new(if cfg!(windows) { "lib.exe" } else { "ar" });
-    if cfg!(windows) { ar.arg("/NOLOGO").arg(format!("/OUT:{}", archive.display())).args(&objects); }
-    else { ar.arg("rcs").arg(&archive).args(&objects); }
+    if cfg!(windows) {
+        ar.arg("/NOLOGO")
+            .arg(format!("/OUT:{}", archive.display()))
+            .args(&objects);
+    } else {
+        ar.arg("rcs").arg(&archive).args(&objects);
+    }
     run(&mut ar, "archive GEMM native objects");
 
     println!("cargo:rustc-link-search=native={}", out.display());
@@ -976,10 +1044,14 @@ fn main() {
     println!("cargo:rustc-link-lib=cublasLt");
     println!("cargo:rustc-link-lib=cublas");
     println!("cargo:rustc-link-lib=cudart");
-    if !cfg!(windows) { println!("cargo:rustc-link-lib=dl"); }
+    if !cfg!(windows) {
+        println!("cargo:rustc-link-lib=dl");
+    }
     // The vendored FlashInfer GDN prefill builds its TMA descriptors with
     // cuTensorMapEncodeTiled, which lives in the driver library rather than
     // the runtime.
     println!("cargo:rustc-link-lib=cuda");
-    if !cfg!(windows) { println!("cargo:rustc-link-lib=stdc++"); }
+    if !cfg!(windows) {
+        println!("cargo:rustc-link-lib=stdc++");
+    }
 }
