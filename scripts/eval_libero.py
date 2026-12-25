@@ -260,19 +260,21 @@ def write_summary(
             ),
             "per_task": per_task,
         }
+    rollout_protocol = {
+        "max_steps": max_steps,
+        "replan_steps": replan_steps,
+        "wait_steps": WAIT_STEPS,
+    }
+    if mode != "sync" or rtc is not None:
+        rollout_protocol["mode"] = mode
+        rollout_protocol["rtc"] = rtc
     rows = list(ledger.values())
     document = {
         "schema": "apxinf.libero-eval.v2",
         "suites": sorted({key[0] for key in expected_keys}),
         "transport": transport,
         "precision": precision,
-        "rollout_protocol": {
-            "max_steps": max_steps,
-            "replan_steps": replan_steps,
-            "wait_steps": WAIT_STEPS,
-            "mode": mode,
-            "rtc": rtc,
-        },
+        "rollout_protocol": rollout_protocol,
         "expected_runs": len(expected_keys),
         "completed_runs": len(rows),
         "missing_runs": [
@@ -601,9 +603,11 @@ class InProcessBackend:
         return self._executor.submit(self._infer_impl, base, wrist, state, prompt, noise, rtc)
 
     def _infer_impl(self, base, wrist, state, prompt, noise, rtc):
-        result = self._policy.infer(
-            _observation(base, wrist, state, prompt, self._keys), noise=noise, rtc=rtc
-        )
+        observation = _observation(base, wrist, state, prompt, self._keys)
+        if rtc is None:
+            result = self._policy.infer(observation, noise=noise)
+        else:
+            result = self._policy.infer(observation, noise=noise, rtc=rtc)
         actions = np.asarray(result["actions"], dtype=np.float32)
         if self._is_gr00t:
             actions = libero_gr00t_action(actions)
