@@ -447,9 +447,17 @@ rounds x 20 samples, median round p50). Stage probe (10 samples): vision
 ~38.1 -> 3.7 ms. The whole win is the action expert going from ten passes
 to one.
 
+Numerical alignment — against the official PyTorch reference
+(`modeling_pi05_flashvla.py`, no autocast, slot 0 noise aligned; 2026-12-09):
+steady steps 3..19 **17/17 PASS** for both reference prompt encodings
+(`unpadded_50`: cos 0.99912–0.99991, rel_L2 0.0132–0.0421; `padded_200`: cos
+0.99936–0.99988, rel_L2 0.0152–0.0360). Pad bucket 64 is bit-identical to pad
+200. `pi05_flashvla_check --token-count 64 --steps 12` reports 877 graph
+nodes, `first_divergence_step: null`, 0 cold-start zero violations, and
+`max_abs_diff = 0.0` across all 12 graph-vs-eager steps.
+
 Not done:
 
-- Not yet numerically aligned against the official PyTorch reference.
 - `pi05_hip_bench --dump-stages` covers only the non-streaming arm: its loop
   drives `denoise_step` over `num_flow_steps`, which a streaming checkpoint
   does not run; streaming stage timings come from `pi05_stage_probe`.
@@ -472,4 +480,4 @@ anything below ~118 ms needs a precision (int8/quantization) project.
 
 FlashVLA streaming decode (above) is the one measured route below that ceiling
 — 96.8 ms at H = 10, T = 64 — on its own checkpoint, with a zero-delta cold
-start and no alignment against the official PyTorch reference yet.
+start and 17/17 steady-step PyTorch alignment passes.
