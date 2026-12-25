@@ -1722,10 +1722,14 @@ static __attribute__((noinline)) void w8_out_qkv_unit(
             return;
         }
         const HVX_Vector sl2e = w8_splatf(0.127517993f);
+        const HVX_Vector qda0 = Q6_Vsf_vmpy_VsfVsf(da0, sl2e);
+        const HVX_Vector qda1 = Q6_Vsf_vmpy_VsfVsf(da1, sl2e);
+        const HVX_Vector qda2 = Q6_Vsf_vmpy_VsfVsf(da2, sl2e);
+        const HVX_Vector qda3 = Q6_Vsf_vmpy_VsfVsf(da3, sl2e);
         for (unsigned ct = ct0; ct < ct1; ct += 2u) {
             HVX_Vector a0, a1, a2, a3, b0, b1, b2, b3;
-            w8_dec_ct_sf(ob, dw_vtcm, ct, da0, da1, da2, da3, sign_80, zero, &a0, &a1, &a2, &a3);
-            w8_dec_ct_sf(ob, dw_vtcm, ct + 1u, da0, da1, da2, da3, sign_80, zero, &b0, &b1, &b2, &b3);
+            w8_dec_ct_sf(ob, dw_vtcm, ct, qda0, qda1, qda2, qda3, sign_80, zero, &a0, &a1, &a2, &a3);
+            w8_dec_ct_sf(ob, dw_vtcm, ct + 1u, qda0, qda1, qda2, qda3, sign_80, zero, &b0, &b1, &b2, &b3);
             const unsigned h = ct >> 2u;
             const unsigned chunk = (ct >> 1u) & 1u;
             const unsigned kh = h >> 3u;
@@ -1739,16 +1743,12 @@ static __attribute__((noinline)) void w8_out_qkv_unit(
             w8_deint_pair(a0, b0, &e0, &o0);
             w8_rope_rot(e0, o0, w8_ld128(epi->cs + cs_base), w8_ld128(epi->sn + cs_base), &ne0, &no0);
             w8_reint_pair(ne0, no0, &r00, &r10);
-            r00 = Q6_Vsf_vmpy_VsfVsf(r00, sl2e);
-            r10 = Q6_Vsf_vmpy_VsfVsf(r10, sl2e);
             HVX_Vector r01 = zero, r11 = zero;
             if (v1) {
                 HVX_Vector e1, o1, ne1, no1;
                 w8_deint_pair(a1, b1, &e1, &o1);
                 w8_rope_rot(e1, o1, w8_ld128(epi->cs + cs_base + 64u), w8_ld128(epi->sn + cs_base + 64u), &ne1, &no1);
                 w8_reint_pair(ne1, no1, &r01, &r11);
-                r01 = Q6_Vsf_vmpy_VsfVsf(r01, sl2e);
-                r11 = Q6_Vsf_vmpy_VsfVsf(r11, sl2e);
             }
             w8_st128(qd + kt0_off + (size_t)pp0 * 128u, Q6_Vhf_vcvt_VsfVsf(r00, r01));
             w8_st128(qd + kt1_off + (size_t)pp0 * 128u, Q6_Vhf_vcvt_VsfVsf(r10, r11));
@@ -1759,15 +1759,11 @@ static __attribute__((noinline)) void w8_out_qkv_unit(
                 w8_deint_pair(a2, b2, &e2, &o2);
                 w8_rope_rot(e2, o2, w8_ld128(epi->cs + cs_base + 128u), w8_ld128(epi->sn + cs_base + 128u), &ne2, &no2);
                 w8_reint_pair(ne2, no2, &r02, &r12);
-                r02 = Q6_Vsf_vmpy_VsfVsf(r02, sl2e);
-                r12 = Q6_Vsf_vmpy_VsfVsf(r12, sl2e);
                 if (full_quad) {
                     HVX_Vector e3, o3, ne3, no3;
                     w8_deint_pair(a3, b3, &e3, &o3);
                     w8_rope_rot(e3, o3, w8_ld128(epi->cs + cs_base + 192u), w8_ld128(epi->sn + cs_base + 192u), &ne3, &no3);
                     w8_reint_pair(ne3, no3, &r03, &r13);
-                    r03 = Q6_Vsf_vmpy_VsfVsf(r03, sl2e);
-                    r13 = Q6_Vsf_vmpy_VsfVsf(r13, sl2e);
                 }
             }
             w8_st128(qd + kt0_off + (size_t)(pp0 + 1u) * 128u, Q6_Vhf_vcvt_VsfVsf(r02, r03));
@@ -2055,9 +2051,10 @@ static __attribute__((noinline)) void w8_gu_pass1_quad(
     for (unsigned kt = 0; kt < 64u; ++kt, p_off += (2u * APX_W8A8_OUT_TILE_BYTES)) {
         const unsigned ct_loc = ct_base + kt;
         const size_t loff = (size_t)kt * 256u;
-        const HVX_Vector dwg_qf = Q6_Vqf32_vadd_VsfVsf(w8_ld128(dw_gate + (size_t)ct_loc * 32u), zero);
+        const HVX_Vector dwg_sf = w8_ld128(dw_gate + (size_t)ct_loc * 32u);
         const HVX_Vector dwu_sf = w8_ld128(dw_up + (size_t)ct_loc * 32u);
-        const HVX_Vector dw_gu_qf = Q6_Vqf32_vmpy_Vqf32Vqf32(dwg_qf, Q6_Vqf32_vadd_VsfVsf(dwu_sf, zero));
+        const HVX_Vector dwg_qf = Q6_Vqf32_vadd_VsfVsf(dwg_sf, zero);
+        const HVX_Vector dw_gu_qf = Q6_Vqf32_vmpy_VsfVsf(dwg_sf, dwu_sf);
         const HVX_VectorPair g16 = Q6_W_vshuff_VVR(
             Q6_V_vxor_VV(w8_ld128(gb_base + p_off), sign_80),
             w8_ld128(gb_base + p_off + APX_W8A8_OUT_TILE_BYTES), -1);

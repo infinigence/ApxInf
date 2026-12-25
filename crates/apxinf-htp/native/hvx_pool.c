@@ -236,6 +236,10 @@ static const float *w8_cache_x;
 static unsigned w8_cache_cols, w8_cache_tokens, w8_cache_x_stride;
 static unsigned w8_cache_act_off, w8_cache_da_off;
 static int w8_cache_valid;
+static const float *w8_q_vtcm_key;
+static unsigned w8_q_vtcm_tokens;
+static int w8_q_vtcm_valid;
+#define APX_FLASH_Q_VTCM_OFF 7340032u
 static size_t tile_vtcm_bytes;
 static struct apx_tile_spec tile_multi_specs[APX_TILE_MULTI_MAX];
 static unsigned tile_multi_count;
@@ -243,12 +247,16 @@ static int tile_multi_lane(unsigned lane);
 void apx_hvx_pool_pack_reset(void) {
     pack_cache_valid = 0;
     tile_cache_valid = 0;
+    w8_q_vtcm_valid = 0;
     hmx_cache_valid = 0;
     w8_cache_valid = 0;
     hmx_handoff_valid = 0;
 }
 void apx_hvx_pool_set_w8a8(int allow_w8a8) {
     hmx_w8a8_enabled = allow_w8a8 != 0;
+}
+int apx_hmx_gqa_is_enabled(void) {
+    return hmx_gqa_enabled && hmx_enabled && !hmx_unavailable;
 }
 void apx_hvx_pool_handoff_arm(void) {
     hmx_handoff_x = hmx_pend_x;
@@ -631,6 +639,7 @@ void apx_hvx_pool_shutdown(void) {
     lanes = 1;
     pack_cache_valid = 0;
     tile_cache_valid = 0;
+    w8_q_vtcm_valid = 0;
     hmx_cache_valid = 0;
     w8_cache_valid = 0;
     hmx_handoff_valid = 0;
@@ -656,6 +665,7 @@ int apx_hvx_pool_end(void) {
     lanes = 1;
     pack_cache_valid = 0;
     tile_cache_valid = 0;
+    w8_q_vtcm_valid = 0;
     hmx_cache_valid = 0;
     w8_cache_valid = 0;
     hmx_handoff_valid = 0;
@@ -681,6 +691,7 @@ int apx_hvx_pool_begin(unsigned requested, int allow_hmx, int allow_gqa,
     hmx_unavailable = 0;
     hmx_cache_valid = 0;
     w8_cache_valid = 0;
+    w8_q_vtcm_valid = 0;
     hmx_handoff_valid = 0;
     if (requested == 1) {
         *active = 1;
@@ -755,6 +766,7 @@ int apx_hvx_pool_begin(unsigned requested, int allow_hmx, int allow_gqa,
     *active = lanes;
     pack_cache_valid = 0;
     tile_cache_valid = 0;
+    w8_q_vtcm_valid = 0;
     hmx_cache_valid = 0;
     w8_cache_valid = 0;
     return 0;
@@ -1512,9 +1524,19 @@ static int hmx_w8a8_try_linear_ex(float *out, const float *x, const uint8_t *wei
         ((uintptr_t)tile_vtcm & 2047u) ||
         ((x_stride | out_stride) & 31u)) return -1;
 
+    const int is_q_tile = (qkv_epi && qkv_epi->mode == APX_W8_EPI_Q_ROPE_TILE &&
+                           hmx_gqa_enabled && tile_vtcm_bytes >= 8388608u);
+    const int is_kv_epi = (qkv_epi && (qkv_epi->mode == APX_W8_EPI_V_KV_FP16 ||
+                                       qkv_epi->mode == APX_W8_EPI_K_ROPE_FP16));
+    const size_t plan_cap = (is_q_tile || (is_kv_epi && w8_q_vtcm_valid))
+                                ? (size_t)APX_FLASH_Q_VTCM_OFF : tile_vtcm_bytes;
+    if (!is_q_tile && !is_kv_epi) w8_q_vtcm_valid = 0;
+
     struct apx_hmx_w8a8_plan p;
-    if (apx_hmx_w8a8_plan_compute(cols, rows, type, tile_vtcm_bytes, tokens, layout, &p))
+    if (apx_hmx_w8a8_plan_compute(cols, rows, type, plan_cap, tokens, layout, &p)) {
+        w8_q_vtcm_valid = 0;
         return -1;
+    }
     if (norm_key) {
         if (!add_inplace || rows != 2048u || (p.n_groups != 1u && p.n_groups != 3u) ||
             !w_rms || (norm_stride & 31u) != 0u ||
@@ -1529,6 +1551,7 @@ static int hmx_w8a8_try_linear_ex(float *out, const float *x, const uint8_t *wei
                 qkv_epi->kv_stride != 256u)
                 return -1;
         } else if (m == APX_W8_EPI_Q_ROPE_F32 || m == APX_W8_EPI_Q_ROPE_TILE) {
+            if (m == APX_W8_EPI_Q_ROPE_TILE && !hmx_gqa_enabled) return -1;
             if (rows != 2048u || out_stride < 2048u) return -1;
         } else {
             return -1;
@@ -1689,6 +1712,7 @@ static int hmx_w8a8_try_linear_ex(float *out, const float *x, const uint8_t *wei
         if (pending_hmx) (void)apx_hmx_wait();
         if (pending_hvx) hmx_wait_hvx_workers();
         w8_cache_valid = 0;
+        w8_q_vtcm_valid = 0;
         return err;
     }
     apx_prof[3] += HAP_perf_get_qtimer_count() - _w8m0;
@@ -1732,8 +1756,9 @@ static int hmx_w8a8_try_linear_ex(float *out, const float *x, const uint8_t *wei
         w8_cache_valid = 1;
     } else if (qkv_epi && qkv_epi->mode != APX_W8_EPI_NONE) {
         const unsigned otot = apx_hmx_w8a8_out_units(&p);
+        float *q_out = is_q_tile ? (float *)(tile_vtcm + APX_FLASH_Q_VTCM_OFF) : out;
         pool_job.kind = JOB_HMX_W8A8_OUT_QKV;
-        pool_job.out = out;
+        pool_job.out = q_out;
         pool_job.out_stride = out_stride;
         pool_job.actv = out_vtcm;
         pool_job.w = da_vtcm;
@@ -1741,10 +1766,15 @@ static int hmx_w8a8_try_linear_ex(float *out, const float *x, const uint8_t *wei
         pool_job.w8p = &p;
         pool_job.w8epi = qkv_epi;
         pool_wake_shared_range(otot);
-        apx_hmx_w8a8_out_qkv_range(out, out_stride, out_vtcm, da_vtcm, dw_vtcm,
+        apx_hmx_w8a8_out_qkv_range(q_out, out_stride, out_vtcm, da_vtcm, dw_vtcm,
                                    &p, 0, pool_lane0_end(otot), qkv_epi);
         __asm__ volatile("syncht" ::: "memory");
         hmx_wait_hvx_workers();
+        if (is_q_tile) {
+            w8_q_vtcm_key = out;
+            w8_q_vtcm_tokens = tokens;
+            w8_q_vtcm_valid = 1;
+        }
     } else {
         const unsigned otot = apx_hmx_w8a8_out_units(&p);
         pool_job.kind = JOB_HMX_W8A8_OUT;
@@ -1793,6 +1823,7 @@ int apx_hmx_w8a8_rms_pack(const float *norm_key, const float *x,
                           unsigned tokens, unsigned x_stride,
                           unsigned norm_stride) {
     if (!hmx_w8a8_enabled || !hmx_enabled || hmx_unavailable) return -1;
+    w8_q_vtcm_valid = 0;
     if (cols != 2048u || tokens < 2u || tokens > 256u) return -1;
     if (!norm_key || !x || !w_rms || !tile_vtcm) return -1;
     if ((((uintptr_t)x) & 127u) || ((uintptr_t)tile_vtcm & 2047u) ||
@@ -1811,6 +1842,7 @@ int apx_hmx_w8a8_rms_pack(const float *norm_key, const float *x,
     tile_cache_valid = 0;
     hmx_cache_valid = 0;
     w8_cache_valid = 0;
+    w8_q_vtcm_valid = 0;
     hmx_handoff_valid = 0;
 
     const uint64_t _rt0 = HAP_perf_get_qtimer_count();
@@ -1893,6 +1925,7 @@ int apx_hmx_w8a8_gate_up_swiglu(float *out, const float *x, const uint8_t *gate,
     tile_cache_valid = 0;
     hmx_cache_valid = 0;
     w8_cache_valid = 0;
+    w8_q_vtcm_valid = 0;
     hmx_handoff_valid = 0;
 
     uint8_t *act_in = tile_vtcm + gu.act_in_off;
@@ -2566,6 +2599,7 @@ static int hmx_gqa_wide_try(float *out, const float *q, const uint16_t *k,
                             unsigned pos0, unsigned tokens, unsigned x_stride,
                             unsigned out_stride, int w8_handoff) {
     hmx_handoff_valid = 0;
+    w8_q_vtcm_valid = 0;
     if (!hmx_gqa_enabled || !hmx_enabled || hmx_unavailable) return 0;
     if (!tile_vtcm || ((uintptr_t)tile_vtcm & 2047u)) return 0;
     if ((((uintptr_t)out | (uintptr_t)q | (uintptr_t)k | (uintptr_t)v) & 127u)) return 0;
@@ -2785,19 +2819,20 @@ static int hmx_gqa_wide_try(float *out, const float *q, const uint16_t *k,
     return 1;
 }
 
-static inline void flash_fill_full_wave(struct apx_hmx_flash_wave *w,
-                                        const struct apx_hmx_flash_plan *fp,
-                                        unsigned gw, unsigned n_sub, unsigned na_full) {
+static inline void flash_fill_block_wave(struct apx_hmx_flash_wave *w,
+                                         const struct apx_hmx_flash_plan *fp,
+                                         unsigned gw, unsigned n_sub, unsigned na_full) {
     const unsigned b = gw / na_full;
     const unsigned wi = gw - b * na_full;
     const unsigned kh = (wi >= n_sub) ? 1u : 0u;
     const unsigned si = (wi >= n_sub) ? (wi - n_sub) : wi;
-    const unsigned h0 = si * APX_HMX_FLASH_SUB_NH;
-    const unsigned nh_w = (fp->nh - h0 < APX_HMX_FLASH_SUB_NH)
-                              ? (fp->nh - h0) : APX_HMX_FLASH_SUB_NH;
+    const unsigned h0 = si * fp->sub_nh;
+    const unsigned nh_w = (fp->nh - h0 < fp->sub_nh) ? (fp->nh - h0) : fp->sub_nh;
+    const unsigned k0 = b * fp->b_kv;
+    const unsigned klen = (fp->maxvis - k0 < fp->b_kv) ? (fp->maxvis - k0) : fp->b_kv;
     *w = (struct apx_hmx_flash_wave){
         .kh = kh, .h0 = h0, .nh_w = nh_w, .buf = gw & 1u,
-        .wave_nblk = fp->b_nblk, .k0 = b * fp->b_kv, .klen = fp->b_kv,
+        .wave_nblk = (klen + 31u) >> 5u, .k0 = k0, .klen = klen,
         .o_off = fp->o_off[gw & 1u],
     };
 }
@@ -2895,6 +2930,10 @@ static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
     const unsigned n_blocks = (maxvis + b_kv - 1u) / b_kv;
     const unsigned klen0 = maxvis < b_kv ? maxvis : b_kv;
 
+    const int q_in_vtcm = (q_prepacked && w8_q_vtcm_valid && w8_q_vtcm_key == q &&
+                           w8_q_vtcm_tokens == tokens && fp.q_off == APX_FLASH_Q_VTCM_OFF);
+    w8_q_vtcm_valid = 0;
+
     /* Stage 18: prep_q (+ chained UDMA b=0 launch) */
     uint64_t _ft0 = HAP_perf_get_qtimer_count();
     int dma_inflight = 0;
@@ -2902,37 +2941,44 @@ static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
                                vt + fp.raw_v_off[0], v, klen0 * 512u))
         return 0;
     dma_inflight = 1;
-    if (q_prepacked) {
-        const unsigned nvec = (2u * fp.nh * 8u * 8192u) / 128u;
-        pool_job = (struct job){.kind = JOB_VTCM_COPY, .actv = (const uint8_t *)q,
-                                .w8_dst = vt + fp.q_off};
-        pool_wake_shared_range(nvec);
-        apx_hmx_w8a8_copy_vtcm_range(vt + fp.q_off, (const uint8_t *)q, 0u, pool_lane0_end(nvec));
+    if (q_in_vtcm) {
+        apx_hmx_write_bias(vt);
+        __asm__ volatile("syncht" ::: "memory");
     } else {
-        const unsigned tq = 16u * fp.nh;
-        pool_job = (struct job){.kind = JOB_HMX_FLASH_PREP_Q, .x = q, .actv = vt, .fplan = &fp};
-        pool_wake_shared_range(tq);
-        apx_hmx_flash_prep_q_range(vt, &fp, q, 0u, pool_lane0_end(tq));
-    }
-    memset(vt + fp.l_off, 0, fp.ml_bytes);
-    apx_hmx_write_bias(vt);
-    __asm__ volatile("syncht" ::: "memory");
-    if (!hmg_join()) {
-        if (dma_inflight) (void)apx_hmx_dma_wait();
-        return 0;
+        if (q_prepacked) {
+            const unsigned nvec = (2u * fp.nh * 8u * 8192u) / 128u;
+            pool_job = (struct job){.kind = JOB_VTCM_COPY, .actv = (const uint8_t *)q,
+                                    .w8_dst = vt + fp.q_off};
+            pool_wake_shared_range(nvec);
+            apx_hmx_w8a8_copy_vtcm_range(vt + fp.q_off, (const uint8_t *)q, 0u, pool_lane0_end(nvec));
+        } else {
+            const unsigned tq = 16u * fp.nh;
+            pool_job = (struct job){.kind = JOB_HMX_FLASH_PREP_Q, .x = q, .actv = vt, .fplan = &fp};
+            pool_wake_shared_range(tq);
+            apx_hmx_flash_prep_q_range(vt, &fp, q, 0u, pool_lane0_end(tq));
+        }
+        apx_hmx_write_bias(vt);
+        __asm__ volatile("syncht" ::: "memory");
+        if (!hmg_join()) {
+            if (dma_inflight) (void)apx_hmx_dma_wait();
+            return 0;
+        }
     }
     apx_prof[18] += HAP_perf_get_qtimer_count() - _ft0;
 
     unsigned b_start = 0u;
     const unsigned n_full = pos0 / b_kv;
-    const unsigned n_sub = (fp.nh + APX_HMX_FLASH_SUB_NH - 1u) / APX_HMX_FLASH_SUB_NH;
+    const unsigned sub_nh = fp.sub_nh;
+    const unsigned n_sub = (fp.nh + sub_nh - 1u) / sub_nh;
     const unsigned na_full = 2u * n_sub;
-    if (n_full >= 2u && n_sub >= 2u && (fp.nh % APX_HMX_FLASH_SUB_NH) == 0u) {
-        const unsigned total_full_waves = n_full * na_full;
+    const unsigned b_ring_end = (n_full < n_blocks && pos0 + 32u > n_full * b_kv)
+                                    ? (n_full + 1u) : n_full;
+    if (b_ring_end >= 2u && n_sub >= 2u && (fp.nh % sub_nh) == 0u) {
+        const unsigned total_ring_waves = b_ring_end * na_full;
         struct apx_hmx_flash_wave ring[4];
-        flash_fill_full_wave(&ring[0], &fp, 0u, n_sub, na_full);
-        flash_fill_full_wave(&ring[1], &fp, 1u, n_sub, na_full);
-        flash_fill_full_wave(&ring[2], &fp, 2u, n_sub, na_full);
+        flash_fill_block_wave(&ring[0], &fp, 0u, n_sub, na_full);
+        flash_fill_block_wave(&ring[1], &fp, 1u, n_sub, na_full);
+        flash_fill_block_wave(&ring[2], &fp, 2u, n_sub, na_full);
 
         /* Prologue b=0: dmwait(0) -> prep_k(0,2) -> QK(0)||prep_v(0,2) -> dma(1) -> QK(1)||SOFT(0) */
         _ft0 = HAP_perf_get_qtimer_count();
@@ -2960,12 +3006,13 @@ static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
         __asm__ volatile("syncht" ::: "memory");
         apx_prof[21] += HAP_perf_get_qtimer_count() - _ft0;
 
+        const unsigned klen1 = (maxvis - b_kv < b_kv) ? (maxvis - b_kv) : b_kv;
         if (apx_hmx_dma_start_pair(vt + fp.raw_k_off[0],
                                    (const uint8_t *)k + (size_t)b_kv * 512u,
-                                   b_kv * 512u,
+                                   klen1 * 512u,
                                    vt + fp.raw_v_off[0],
                                    (const uint8_t *)v + (size_t)b_kv * 512u,
-                                   b_kv * 512u))
+                                   klen1 * 512u))
             return 0;
         dma_inflight = 1;
 
@@ -2989,12 +3036,12 @@ static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
 
         /* Continuous across-block ring steady state:
          * HMX PV(gw)+QK(gw+2) || HVX OACC(gw-1)+SOFT(gw+1) + half-slice prep(b+1). */
-        for (unsigned gw = 0u; gw + 1u < total_full_waves; ++gw) {
+        for (unsigned gw = 0u; gw + 1u < total_ring_waves; ++gw) {
             const unsigned b = gw / na_full;
             const unsigned wi = gw - b * na_full;
             const struct apx_hmx_flash_wave *fw_qk = NULL;
-            if (gw + 2u < total_full_waves) {
-                flash_fill_full_wave(&ring[(gw + 2u) & 3u], &fp, gw + 2u, n_sub, na_full);
+            if (gw + 2u < total_ring_waves) {
+                flash_fill_block_wave(&ring[(gw + 2u) & 3u], &fp, gw + 2u, n_sub, na_full);
                 fw_qk = &ring[(gw + 2u) & 3u];
             }
             _ft0 = HAP_perf_get_qtimer_count();
@@ -3015,7 +3062,9 @@ static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
             }
             /* Overlap next block's half-slice K/V prep behind in-flight HMX work. */
             if (b >= 1u && wi == 0u) {
-                if (!flash_run_prep_v(vt, &fp, 0u, b_kv, 1u)) {
+                const unsigned bk0 = b * b_kv;
+                const unsigned klen_b = (maxvis - bk0 < b_kv) ? (maxvis - bk0) : b_kv;
+                if (!flash_run_prep_v(vt, &fp, 0u, klen_b, 1u)) {
                     (void)apx_hmx_wait();
                     if (dma_inflight) (void)apx_hmx_dma_wait();
                     return 0;
@@ -3035,27 +3084,29 @@ static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
                     dma_inflight = 1;
                 }
             }
-            if (b + 1u < n_full) {
+            if (b + 1u < b_ring_end) {
+                const unsigned nk0 = (b + 1u) * b_kv;
+                const unsigned nklen = (maxvis - nk0 < b_kv) ? (maxvis - nk0) : b_kv;
                 if (wi == n_sub - 1u) {
                     if (dma_inflight) {
                         const int derr = apx_hmx_dma_wait();
                         dma_inflight = 0;
                         if (derr) { (void)apx_hmx_wait(); return 0; }
                     }
-                    if (!flash_run_prep_k(vt, &fp, 0u, b_kv, 0u)) {
+                    if (!flash_run_prep_k(vt, &fp, 0u, nklen, 0u)) {
                         (void)apx_hmx_wait();
                         return 0;
                     }
                 }
                 if (wi == n_sub) {
-                    if (!flash_run_prep_v(vt, &fp, 0u, b_kv, 0u)) {
+                    if (!flash_run_prep_v(vt, &fp, 0u, nklen, 0u)) {
                         (void)apx_hmx_wait();
                         if (dma_inflight) (void)apx_hmx_dma_wait();
                         return 0;
                     }
                 }
                 if (wi == na_full - 2u) {
-                    if (!flash_run_prep_k(vt, &fp, 0u, b_kv, 1u)) {
+                    if (!flash_run_prep_k(vt, &fp, 0u, nklen, 1u)) {
                         (void)apx_hmx_wait();
                         if (dma_inflight) (void)apx_hmx_dma_wait();
                         return 0;
@@ -3072,7 +3123,7 @@ static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
         }
 
         /* Drain last wave: HMX PV(last) || HVX OACC(last-1), then HVX OACC(last). */
-        const unsigned last = total_full_waves - 1u;
+        const unsigned last = total_ring_waves - 1u;
         _ft0 = HAP_perf_get_qtimer_count();
         if (apx_hmx_flash_submit_pv(vt, &fp, &ring[last & 3u])) {
             hmx_unavailable = 1;
@@ -3094,7 +3145,7 @@ static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
             return 0;
         }
         apx_prof[23] += HAP_perf_get_qtimer_count() - _ft0;
-        b_start = n_full;
+        b_start = b_ring_end;
     }
 
     for (unsigned b = b_start; b < n_blocks; ++b) {
@@ -3116,10 +3167,10 @@ static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
         struct apx_hmx_flash_wave waves[8];
         unsigned na = 0u;
         for (unsigned kh = 0; kh < 2u; ++kh) {
-            for (unsigned h0 = 0; h0 < fp.nh; h0 += APX_HMX_FLASH_SUB_NH) {
-                const unsigned nh_w = (fp.nh - h0 < APX_HMX_FLASH_SUB_NH)
+            for (unsigned h0 = 0; h0 < fp.nh; h0 += fp.sub_nh) {
+                const unsigned nh_w = (fp.nh - h0 < fp.sub_nh)
                                           ? (fp.nh - h0)
-                                          : APX_HMX_FLASH_SUB_NH;
+                                          : fp.sub_nh;
                 unsigned vis_end = pos0 + (h0 + nh_w) * 32u;
                 if (vis_end > maxvis) vis_end = maxvis;
                 if (vis_end <= k0) continue;
@@ -3337,6 +3388,7 @@ static int hmx_gqa_flash_decode_try(float *out, const float *q, const uint16_t *
         return 0;
     pack_cache_valid = 0;
     tile_cache_valid = 0;
+    w8_q_vtcm_valid = 0;
     hmx_cache_valid = 0;
     w8_cache_valid = 0;
     hmx_handoff_valid = 0;
@@ -3460,6 +3512,7 @@ int apx_hmx_gqa_wide_w8pack_ex(float *out, const float *q, const uint16_t *k,
                               x_stride, out_stride, 1, q_prepacked))
             return 0;
     }
+    w8_q_vtcm_valid = 0;
     return q_prepacked ? -1 : (hmx_gqa_wide_try(out, q, k, v, hq, hk, d, pos0, tokens,
                                                 x_stride, out_stride, 1) ? 0 : -1);
 }

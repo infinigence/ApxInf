@@ -19,6 +19,8 @@ __attribute__((visibility("hidden")))
 void apx_hvx_pool_handoff_arm(void);
 __attribute__((visibility("hidden")))
 void apx_hvx_pool_set_w8a8(int allow_w8a8);
+__attribute__((visibility("hidden")))
+int apx_hmx_gqa_is_enabled(void);
 void apx_hvx_linear_rows(float *out, const float *x, const uint8_t *weights,
                          unsigned cols, unsigned rows, unsigned type,
                          unsigned layout);

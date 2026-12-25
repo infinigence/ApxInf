@@ -752,7 +752,7 @@ static __attribute__((noinline)) int graph_eval_batch(struct apx_plan *p,const u
                                                     ow->rows <= 6144u &&
                                                     (ow->type == APX_Q4_K || ow->type == APX_Q6_K) &&
                                                     slot_dead_after(p, rc_idx + 2u, g->a));
-                                if (w8p_ok && (start + off + b > 512u) && b <= 256u) {
+                                if (w8p_ok && apx_hmx_gqa_is_enabled() && (start + off + b > 512u) && b <= 256u) {
                                     mode = 4; /* APX_W8_EPI_Q_ROPE_TILE */
                                 } else {
                                     mode = 3; /* APX_W8_EPI_Q_ROPE_F32 */
