@@ -238,8 +238,10 @@ def _load_frames(path, variant: str, limit) -> list[dict]:
 
 
 def _synthetic_frames(policy, count: int, seed: int) -> list[dict]:
+    from apxinf.policies._runner import runner_contract
+
     rng = np.random.default_rng(seed)
-    size = policy.model.image_size
+    size = runner_contract(policy.model).image_size
     state_dim = int(policy.metadata["state_dim"])
     return [
         {

@@ -32,7 +32,7 @@ def model_variant() -> str:
 
 
 @pytest.fixture(scope="session")
-def model(model_variant: str) -> "apxinf_py.ModelRunner":
+def model(model_variant: str) -> "apxinf_py.ActionRunner":
     kwargs = {
         "device": os.environ.get("APXINF_PI05_DEVICE", "cuda:0"),
         "model_variant": model_variant,
@@ -44,18 +44,31 @@ def model(model_variant: str) -> "apxinf_py.ModelRunner":
     if tactics:
         kwargs["tactics"] = tactics
     try:
-        return apxinf_py.ModelRunner.load("pi05", _checkpoint(), **kwargs)
-    except Exception as error:  # noqa: BLE001 - surface load failures as skips
-        pytest.skip(f"pi05 load failed (needs CUDA build + checkpoint): {error}")
+        return apxinf_py.ActionRunner.load("pi05", _checkpoint(), **kwargs)
+    except RuntimeError as error:
+        msg = str(error)
+        if any(
+            token in msg
+            for token in (
+                "CUDA support not compiled in",
+                "requires CPU, CUDA",
+                "No CUDA",
+                "CUDA driver",
+            )
+        ):
+            pytest.skip(f"pi05 CUDA runtime unavailable: {error}")
+        raise
 
 
-def make_tokens(model: "apxinf_py.ModelRunner", count: int = 16) -> np.ndarray:
-    count = min(count, model.max_token_len)
+def make_tokens(model: "apxinf_py.ActionRunner", count: int = 16) -> np.ndarray:
+    contract = model.contract()
+    count = min(count, contract.max_token_len)
     return np.zeros(count, dtype=np.uint32)
 
 
-def make_noise(model: "apxinf_py.ModelRunner", seed: int = 0) -> np.ndarray:
+def make_noise(model: "apxinf_py.ActionRunner", seed: int = 0) -> np.ndarray:
+    contract = model.contract()
     rng = np.random.default_rng(seed)
     return rng.standard_normal(
-        (model.action_horizon, model.action_dim), dtype=np.float32
+        (contract.action_horizon, contract.action_dim), dtype=np.float32
     )

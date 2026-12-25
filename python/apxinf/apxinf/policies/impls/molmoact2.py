@@ -42,7 +42,7 @@ from typing import Any, Callable, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 
 from ...processors.transforms import has_key, lookup_key
-from .._runner import runner_contract, runner_infer
+from .._runner import reset_runner_sampling, runner_contract, runner_infer
 from ..registry import register_policy
 
 __all__ = ["MolmoAct2Policy"]
@@ -323,7 +323,8 @@ class MolmoAct2Policy:
         metadata: Optional[Mapping[str, Any]] = None,
     ):
         self.model_runner = model_runner
-        variant = getattr(model_runner, "model_variant", "bf16")
+        contract = runner_contract(model_runner)
+        variant = getattr(contract, "model_variant", "bf16")
         if variant != "bf16":
             # postprocess() closes the output boundary of the BF16 profile; another precision needs its own rule
             raise ValueError(f"MolmoAct2Policy implements the bf16 profile only, the runner is {variant!r}")
@@ -342,15 +343,15 @@ class MolmoAct2Policy:
             raise ValueError("MolmoAct2 image_layout must be 'hwc', 'chw', or None (auto)")
         self.image_layout = image_layout
 
-        if len(self.image_keys) != int(model_runner.num_views):
+        if len(self.image_keys) != int(contract.num_views):
             raise ValueError(
-                f"MolmoAct2Policy requires {model_runner.num_views} image keys, got {len(self.image_keys)}"
+                f"MolmoAct2Policy requires {contract.num_views} image keys, got {len(self.image_keys)}"
             )
-        self.image_size = int(model_runner.image_size)
-        patch = int(model_runner.patch_size) if hasattr(model_runner, "patch_size") else 14
+        self.image_size = int(contract.image_size)
+        patch = int(contract.patch_size) if hasattr(contract, "patch_size") else 14
         # the connector pools 2x2 patches; the single crop covers ceil(side / 2) tokens per side
         self.tokens_per_side = -(-(self.image_size // patch) // 2)
-        latent = tuple(getattr(model_runner, "initial_latent_shape", (1, 10, 32)))
+        latent = tuple(getattr(contract, "initial_latent_shape", (1, 10, 32)))
         self.latent_shape = latent
         self._horizon = int(latent[-2])
 
@@ -365,8 +366,8 @@ class MolmoAct2Policy:
             "action_horizon": self._horizon,
             "action_dim": ACTION_DIM,
             "state_dim": STATE_DIM,
-            "internal_action_dim": int(model_runner.action_dim),
-            "num_views": int(model_runner.num_views),
+            "internal_action_dim": int(contract.action_dim),
+            "num_views": int(contract.num_views),
             "image_size": self.image_size,
             "initial_latent_shape": list(latent),
             **(dict(metadata) if metadata else {}),
@@ -427,6 +428,8 @@ class MolmoAct2Policy:
                 execution=execution,
                 model_variant=model_variant,
             )
+        else:
+            reset_runner_sampling(model_runner, int(seed))
         if tokenizer is None:
             tokenizer = _Tokenizer(model_dir)
         keys = tuple(image_keys) if image_keys is not None else tuple(tag.get("camera_keys") or ())

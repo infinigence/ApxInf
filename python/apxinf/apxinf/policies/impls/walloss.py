@@ -507,12 +507,13 @@ class WallossPolicy:
         self._action_delta = np.asarray(action_delta, np.float32)[:action_dim]
         self._action_dim = int(action_dim)
         self._native_rgb = bool(native_rgb)
+        contract = runner_contract(model_runner)
         self.metadata = {
             "model_type": "walloss",
-            "action_horizon": model_runner.action_horizon,
+            "action_horizon": contract.action_horizon,
             "action_dim": self._action_dim,
-            "model_action_dim": model_runner.action_dim,
-            "num_views": model_runner.num_views,
+            "model_action_dim": contract.action_dim,
+            "num_views": contract.num_views,
             "image_keys": list(getattr(processor, "image_keys", ())),
             "state_key": getattr(processor, "state_key", None),
             "prompt_key": getattr(processor, "prompt_key", None),
@@ -587,10 +588,11 @@ class WallossPolicy:
                 autotune=bool(autotune),
                 sampling_seed=int(seed),
             )
-        width = int(action_dim) if action_dim is not None else int(model_runner.action_dim)
-        if width < 1 or width > int(model_runner.action_dim):
+        contract = runner_contract(model_runner)
+        width = int(action_dim) if action_dim is not None else int(contract.action_dim)
+        if width < 1 or width > int(contract.action_dim):
             raise ValueError(
-                f"action_dim must be in 1..={model_runner.action_dim}, got {width}"
+                f"action_dim must be in 1..={contract.action_dim}, got {width}"
             )
         action_min, action_delta = _load_normalizer(
             model_dir / "normalizer_action.pth", norm_key
@@ -606,15 +608,15 @@ class WallossPolicy:
                     "WallOSS needs one camera name per image key, got "
                     f"{len(image_keys)} keys and {len(camera_names)} names"
                 )
-            native_rgb = bool(getattr(model_runner, "accepts_rgb_u8", False))
+            native_rgb = bool(getattr(contract, "accepts_rgb_u8", False))
             processor = _WallossProcessor(
                 model_dir,
                 image_keys=image_keys,
                 camera_names=camera_names,
                 state_key=state_key,
                 prompt_key=prompt_key,
-                action_horizon=model_runner.action_horizon,
-                action_dim=model_runner.action_dim,
+                action_horizon=contract.action_horizon,
+                action_dim=contract.action_dim,
                 norm_key=norm_key,
                 state_bins=resolved_state_bins,
                 native_rgb=native_rgb,
@@ -622,7 +624,7 @@ class WallossPolicy:
         elif not callable(processor):
             raise TypeError("processor must be callable")
         processor_metadata = {
-            "model_variant": getattr(model_runner, "model_variant", None) or ("bf16" if model_variant == "auto" else model_variant),
+            "model_variant": getattr(contract, "model_variant", None) or ("bf16" if model_variant == "auto" else model_variant),
             "image_keys": list(getattr(processor, "image_keys", image_keys)),
             "state_key": getattr(processor, "state_key", state_key),
             "prompt_key": getattr(processor, "prompt_key", prompt_key),
@@ -696,7 +698,7 @@ class WallossPolicy:
 
     @property
     def action_horizon(self):
-        return int(self.model_runner.action_horizon)
+        return int(runner_contract(self.model_runner).action_horizon)
 
     def close(self):
         close = getattr(self.model_runner, "close", None)

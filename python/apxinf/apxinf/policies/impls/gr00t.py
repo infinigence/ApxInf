@@ -86,10 +86,11 @@ class Gr00tPolicy:
         self.state_key = processor.state_key
         self.prompt_key = processor.prompt_key
         self.noise_mode = noise_mode
+        contract = runner_contract(model_runner)
         self.action_horizon_out = (
-            int(action_horizon) if action_horizon is not None else int(model_runner.action_horizon)
+            int(action_horizon) if action_horizon is not None else int(contract.action_horizon)
         )
-        self.action_dim_out = int(action_dim) if action_dim is not None else int(model_runner.action_dim)
+        self.action_dim_out = int(action_dim) if action_dim is not None else int(contract.action_dim)
         self._rng = np.random.default_rng(seed)
         self._fixed_noise = self._sample_noise()
         # Constructing the fixed control tensor must not consume the first draw
@@ -98,8 +99,8 @@ class Gr00tPolicy:
         self.metadata = {
             "model_type": "gr00t",
             "action_horizon": self.action_horizon_out,
-            "model_action_horizon": int(model_runner.action_horizon),
-            "model_action_dim": int(model_runner.action_dim),
+            "model_action_horizon": int(contract.action_horizon),
+            "model_action_dim": int(contract.action_dim),
             "action_dim": self.action_dim_out,
             "num_views": len(self.image_keys),
             "image_keys": list(self.image_keys),
@@ -188,7 +189,7 @@ class Gr00tPolicy:
             noise_mode=noise_mode,
             action_horizon=resolved_action_horizon,
             action_dim=resolved_action_dim,
-            metadata={"model_variant": getattr(model_runner, "model_variant", None) or model_variant, "embodiment": embodiment, **(dict(metadata) if metadata else {})},
+            metadata={"model_variant": getattr(runner_contract(model_runner), "model_variant", None) or model_variant, "embodiment": embodiment, **(dict(metadata) if metadata else {})},
         )
 
     @staticmethod
@@ -301,9 +302,10 @@ class Gr00tPolicy:
             noise = self._fixed_noise.copy() if self.noise_mode == "fixed" else self._sample_noise()
         else:
             noise = np.ascontiguousarray(noise, dtype=np.float32)
+            contract = runner_contract(self.model_runner)
             expected_unbatched = (
-                int(self.model_runner.action_horizon),
-                int(self.model_runner.action_dim),
+                int(contract.action_horizon),
+                int(contract.action_dim),
             )
             expected_noise = (
                 1,
@@ -385,8 +387,9 @@ class Gr00tPolicy:
     def _sample_noise(self) -> np.ndarray:
         # Match NVIDIA/ApxInf validation: sample f32, round through BF16, then
         # hand contiguous f32 values to the native binding.
+        contract = runner_contract(self.model_runner)
         values = self._rng.standard_normal(
-            (1, int(self.model_runner.action_horizon), int(self.model_runner.action_dim)), dtype=np.float32
+            (1, int(contract.action_horizon), int(contract.action_dim)), dtype=np.float32
         )
         return _round_to_bf16(values)
 

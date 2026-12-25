@@ -206,8 +206,11 @@ def _observation_identity(observations: Sequence[Mapping[str, object]]) -> str:
 def resolve_observations(args, policy):
     """Resolve one CLI source into replayable public Observations plus identity."""
     if args.zero_fixture:
+        from apxinf.policies._runner import runner_contract
+
+        image_size = runner_contract(policy.model_runner).image_size
         observation = {
-            key: np.zeros((policy.model_runner.image_size, policy.model_runner.image_size, 3), np.uint8)
+            key: np.zeros((image_size, image_size, 3), np.uint8)
             for key in policy.image_keys
         }
         observation[policy.prompt_key] = "synthetic calibration fixture"
@@ -253,9 +256,12 @@ def load_observations(args, policy) -> Iterable[Mapping[str, object]]:
 
 
 def deterministic_noise(policy, seed: int, sample_index: int) -> np.ndarray:
+    from apxinf.policies._runner import runner_contract
+
+    contract = runner_contract(policy.model_runner)
     rng = np.random.default_rng(np.random.SeedSequence([seed, sample_index]))
     return np.ascontiguousarray(
-        rng.standard_normal((policy.model_runner.action_horizon, policy.model_runner.action_dim)),
+        rng.standard_normal((contract.action_horizon, contract.action_dim)),
         dtype=np.float32,
     )
 

@@ -440,14 +440,15 @@ class Pi0FastPolicy:
         self.metadata = {**self._derived_metadata(), **self._extra_metadata}
 
     def _derived_metadata(self) -> dict:
+        contract = runner_contract(self.model)
         return {
             "model_type": "pi0_fast",
             "action_horizon": self._action_horizon,
             "action_dim": self._action_dim,
             "state_dim": int(self.state_mean.size),
             "max_state_dim": self.max_state_dim,
-            "image_size": [self.model.image_size, self.model.image_size],
-            "num_views": self.model.num_views,
+            "image_size": [contract.image_size, contract.image_size],
+            "num_views": contract.num_views,
             "image_keys": list(self.image_keys),
             "state_key": self.state_key,
             "prompt_key": self.prompt_key,
@@ -557,20 +558,21 @@ class Pi0FastPolicy:
                 **({"calibration": str(calibration)} if calibration is not None else {}),
             )
 
-        if num_views is not None and int(num_views) != int(model.num_views):
+        contract = runner_contract(model)
+        if num_views is not None and int(num_views) != int(contract.num_views):
             raise ValueError(
                 f"Pi0FastPolicy.from_pretrained: num_views={num_views} but the "
-                f"checkpoint serves {model.num_views} cameras; π0-FAST takes its view "
+                f"checkpoint serves {contract.num_views} cameras; π0-FAST takes its view "
                 "count from the checkpoint's config.json"
             )
 
         resolved_image_keys = tuple(
-            image_keys if image_keys is not None else _default_image_keys(model.num_views)
+            image_keys if image_keys is not None else _default_image_keys(contract.num_views)
         )
-        if len(resolved_image_keys) != int(model.num_views):
+        if len(resolved_image_keys) != int(contract.num_views):
             raise ValueError(
                 f"Pi0FastPolicy.from_pretrained: {len(resolved_image_keys)} image_keys "
-                f"{list(resolved_image_keys)} for {model.num_views} model views. Supply "
+                f"{list(resolved_image_keys)} for {contract.num_views} model views. Supply "
                 "one wire key per camera slot, in slot order."
             )
         if state_key is None:
@@ -642,7 +644,7 @@ class Pi0FastPolicy:
         image_pipeline = image_pipeline or Pipeline(
             [
                 ("parse", ParseImage()),
-                ("resize", ResizeWithPadNoAntialias(int(model.image_size))),
+                ("resize", ResizeWithPadNoAntialias(int(contract.image_size))),
             ]
         )
         return cls(
@@ -657,7 +659,7 @@ class Pi0FastPolicy:
                 [
                     (
                         "image_stack",
-                        ImageStack(image_pipeline, resolved_image_keys, int(model.image_size)),
+                        ImageStack(image_pipeline, resolved_image_keys, int(contract.image_size)),
                     )
                 ]
             ),
@@ -669,7 +671,7 @@ class Pi0FastPolicy:
             fast_skip_tokens=int(config.get("fast_skip_tokens", _DEFAULT_FAST_SKIP_TOKENS)),
             max_state_dim=int(config.get("max_state_dim", _DEFAULT_MAX_STATE_DIM)),
             max_action_tokens=int(config.get("max_action_tokens", _DEFAULT_MAX_ACTION_TOKENS)),
-            metadata={"model_variant": getattr(model, "model_variant", None) or ("bf16" if model_variant == "auto" else model_variant), **(dict(metadata) if metadata else {})},
+            metadata={"model_variant": getattr(contract, "model_variant", None) or ("bf16" if model_variant == "auto" else model_variant), **(dict(metadata) if metadata else {})},
         )
 
     # --- inference ---------------------------------------------------------

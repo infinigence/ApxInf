@@ -183,12 +183,13 @@ class XvlaPolicy:
         self.domain_id = int(domain_id)
         if self.domain_id < 0:
             raise ValueError(f"domain_id must be non-negative, got {self.domain_id}")
+        contract = runner_contract(model_runner)
         self.metadata = {
             "model_type": "xvla",
-            "action_horizon": int(model_runner.action_horizon),
-            "action_dim": int(model_runner.action_dim),
-            "num_views": int(model_runner.num_views),
-            "image_size": int(model_runner.image_size),
+            "action_horizon": int(contract.action_horizon),
+            "action_dim": int(contract.action_dim),
+            "num_views": int(contract.num_views),
+            "image_size": int(contract.image_size),
             "domain_id": self.domain_id,
             "image_keys": list(processor.image_keys),
             "state_key": processor.state_key,
@@ -227,13 +228,14 @@ class XvlaPolicy:
                 sampling_seed=int(seed),
             )
         if processor is None:
+            contract = runner_contract(model_runner)
             processor = _XvlaProcessor(
                 model_dir,
                 image_keys=image_keys,
                 state_key=state_key,
                 prompt_key=prompt_key,
-                max_token_len=int(model_runner.max_token_len),
-                proprio_dim=int(model_runner.action_dim),
+                max_token_len=int(contract.max_token_len),
+                proprio_dim=int(contract.action_dim),
             )
         elif not callable(processor):
             raise TypeError("processor must be callable")
@@ -272,11 +274,11 @@ class XvlaPolicy:
 
     @property
     def action_dim(self):
-        return int(self.model_runner.action_dim)
+        return int(runner_contract(self.model_runner).action_dim)
 
     @property
     def action_horizon(self):
-        return int(self.model_runner.action_horizon)
+        return int(runner_contract(self.model_runner).action_horizon)
 
     def close(self):
         close = getattr(self.model_runner, "close", None)

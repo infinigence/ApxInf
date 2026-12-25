@@ -68,7 +68,7 @@ from ...checkpoints.descriptor import (
     NormalizationPlan,
     TransformSpec,
 )
-from .._runner import runner_calibrator, runner_contract, runner_infer
+from .._runner import reset_runner_sampling, runner_calibrator, runner_contract, runner_infer
 from ..base import CANONICAL_STATE_KEY, VIEW_SLOTS, ModelRunnerProtocol
 from ...processors import (
     GaussianNoise,
@@ -189,10 +189,11 @@ class Pi05Policy:
         metadata: Optional[Mapping[str, Any]] = None,
     ):
         self.model_runner = model_runner
+        contract = runner_contract(model_runner)
         self.input_pipeline = input_pipeline
         self.output_pipeline = output_pipeline
         self.image_keys = tuple(
-            image_keys if image_keys is not None else _default_image_keys(model_runner.num_views)
+            image_keys if image_keys is not None else _default_image_keys(contract.num_views)
         )
         self.prompt_key = prompt_key
         self.state_key = state_key
@@ -226,7 +227,7 @@ class Pi05Policy:
             **self._extra_metadata,
         }
         # The loaded implementation is authoritative, including model_variant=auto.
-        resolved_variant = getattr(model_runner, "model_variant", None)
+        resolved_variant = getattr(contract, "model_variant", None)
         if resolved_variant is not None:
             self.metadata["model_variant"] = resolved_variant
 
@@ -238,15 +239,16 @@ class Pi05Policy:
         state_normalized: bool,
     ) -> dict:
         """Return metadata derived from the policy's active model and pipelines."""
+        contract = runner_contract(model_runner)
         return {
             "model_type": "pi05",
-            "action_horizon": model_runner.action_horizon,
+            "action_horizon": contract.action_horizon,
             "action_dim": self.action_dim_out,
-            "model_action_dim": model_runner.action_dim,
-            "num_flow_steps": getattr(model_runner, "num_flow_steps", None),
-            "flow_start_time": getattr(model_runner, "flow_start_time", None),
-            "num_views": model_runner.num_views,
-            "image_size": [model_runner.image_size, model_runner.image_size],
+            "model_action_dim": contract.action_dim,
+            "num_flow_steps": getattr(contract, "num_flow_steps", None),
+            "flow_start_time": getattr(contract, "flow_start_time", None),
+            "num_views": contract.num_views,
+            "image_size": [contract.image_size, contract.image_size],
             "image_keys": list(self.image_keys),
             "state_key": self.state_key,
             "prompt_key": self.prompt_key,
@@ -294,27 +296,28 @@ class Pi05Policy:
         by loading with ``num_views=``, which drops the trailing view slots at
         load time rather than zero-filling them per request.
         """
+        contract = runner_contract(model_runner)
         image_keys = tuple(
-            image_keys if image_keys is not None else _default_image_keys(model_runner.num_views)
+            image_keys if image_keys is not None else _default_image_keys(contract.num_views)
         )
-        if len(image_keys) != model_runner.num_views:
+        if len(image_keys) != contract.num_views:
             fix = (
                 f"load with num_views={len(image_keys)} to serve fewer cameras "
                 "than the checkpoint declares"
-                if len(image_keys) < model_runner.num_views
+                if len(image_keys) < contract.num_views
                 else "a checkpoint cannot serve more cameras than it was trained on"
             )
             raise ValueError(
-                f"Pi05Policy: model expects {model_runner.num_views} camera views but "
+                f"Pi05Policy: model expects {contract.num_views} camera views but "
                 f"{len(image_keys)} image_keys were given: {image_keys}. Supply "
                 f"exactly the loaded model's cameras (real views only, no "
                 f"padding), or {fix}."
             )
         image_pipeline = image_pipeline or Pipeline(
-            [("parse", ParseImage()), ("resize", ResizeWithPad(model_runner.image_size))]
+            [("parse", ParseImage()), ("resize", ResizeWithPad(contract.image_size))]
         )
         input_steps = [
-            ("image_stack", ImageStack(image_pipeline, image_keys, model_runner.image_size)),
+            ("image_stack", ImageStack(image_pipeline, image_keys, contract.image_size)),
             ("tokenize", Tokenize(tokenizer, state_normalizer, state_key)),
         ]
         # Without an explicit sampler, the binding uses its backend-native RNG.
@@ -522,33 +525,34 @@ class Pi05Policy:
             # ignoring the argument would serve a different shape than requested.
             raise ValueError(
                 f"Pi05Policy.from_pretrained: num_views={num_views} but the model "
-                f"passed in was loaded with {model_runner.num_views}; pass num_views to "
+                f"passed in was loaded with {runner_contract(model_runner).num_views}; pass num_views to "
                 "the load call instead"
             )
         elif (
             num_flow_steps is not None
-            and hasattr(model_runner, "num_flow_steps")
-            and int(num_flow_steps) != int(model_runner.num_flow_steps)
+            and hasattr(runner_contract(model_runner), "num_flow_steps")
+            and int(num_flow_steps) != int(runner_contract(model_runner).num_flow_steps)
         ):
             raise ValueError(
                 f"Pi05Policy.from_pretrained: num_flow_steps={num_flow_steps} but "
-                f"the model passed in was loaded with {model_runner.num_flow_steps}; pass "
+                f"the model passed in was loaded with {runner_contract(model_runner).num_flow_steps}; pass "
                 "num_flow_steps to the load call instead"
             )
         elif (
             flow_start_time is not None
-            and hasattr(model_runner, "flow_start_time")
-            and float(flow_start_time) != float(model_runner.flow_start_time)
+            and hasattr(runner_contract(model_runner), "flow_start_time")
+            and float(flow_start_time) != float(runner_contract(model_runner).flow_start_time)
         ):
             raise ValueError(
                 f"Pi05Policy.from_pretrained: flow_start_time={flow_start_time} but "
-                f"the model passed in was loaded with {model_runner.flow_start_time}; pass "
+                f"the model passed in was loaded with {runner_contract(model_runner).flow_start_time}; pass "
                 "flow_start_time to the load call instead"
             )
 
+        contract = runner_contract(model_runner)
         tokenizer = PromptTokenizer(
             _resolve_tokenizer(model_dir, tokenizer_path),
-            max_token_len=model_runner.max_token_len if hasattr(model_runner, "max_token_len") else 200,
+            max_token_len=contract.max_token_len if hasattr(contract, "max_token_len") else 200,
             discrete_state=discrete_state,
         )
         # Declared layouts carry canonical normalization facts. Flat native
@@ -579,7 +583,7 @@ class Pi05Policy:
             width = (
                 unnormalizer.width
                 if unnormalizer is not None
-                else int(action_dim) if action_dim is not None else int(model_runner.action_dim)
+                else int(action_dim) if action_dim is not None else int(contract.action_dim)
             )
             plan = NormalizationPlan(
                 state=None,
@@ -618,9 +622,7 @@ class Pi05Policy:
                     "embodiment-level parity.",
                     model_dir,
                 )
-        reset_sampling = getattr(model_runner, "reset_sampling", None)
-        if callable(reset_sampling):
-            reset_sampling(int(seed))
+        reset_runner_sampling(model_runner, int(seed))
 
         input_pipeline, output_pipeline = cls.default_pipelines(
             model_runner,
@@ -685,22 +687,21 @@ class Pi05Policy:
                 "actions are latency-only and numerically meaningless.",
                 stacklevel=2,
             )
-        max_token_len = int(getattr(model_runner, "max_token_len", 200))
+        contract = runner_contract(model_runner)
+        max_token_len = int(getattr(contract, "max_token_len", 200))
         if token_count is None:
             token_count = min(10, max_token_len)
         tokenizer = SyntheticTokenizer(token_count, max_token_len=max_token_len)
 
-        width = int(action_dim) if action_dim is not None else int(model_runner.action_dim)
+        width = int(action_dim) if action_dim is not None else int(contract.action_dim)
         # Identity quantile map: with eps=0, unnormalize is (x + 1) * 1 + (-1) == x.
         unnormalizer = Unnormalizer(q01=[-1.0] * width, q99=[1.0] * width, dims=width, eps=0.0)
-        reset_sampling = getattr(model_runner, "reset_sampling", None)
-        if callable(reset_sampling):
-            reset_sampling(int(seed))
+        reset_runner_sampling(model_runner, int(seed))
 
         if image_keys is None:
             # Resolved here rather than left to the two consumers below, so the
             # published metadata and the ImageStack step cannot drift apart.
-            image_keys = _default_image_keys(model_runner.num_views)
+            image_keys = _default_image_keys(contract.num_views)
 
         input_pipeline, output_pipeline = cls.default_pipelines(
             model_runner,
@@ -783,7 +784,8 @@ class Pi05Policy:
             selected_noise = data.get(NOISE)
         if selected_noise is not None:
             selected_noise = np.ascontiguousarray(selected_noise, dtype=np.float32)
-            expected_noise = (self.model_runner.action_horizon, self.model_runner.action_dim)
+            contract = runner_contract(self.model_runner)
+            expected_noise = (contract.action_horizon, contract.action_dim)
             if selected_noise.shape != expected_noise:
                 raise ValueError(
                     f"noise shape {selected_noise.shape}, expected {expected_noise}"
@@ -901,7 +903,7 @@ class Pi05Policy:
     @property
     def action_horizon(self) -> int:
         """Number of actions in one predicted chunk."""
-        return self.model_runner.action_horizon
+        return runner_contract(self.model_runner).action_horizon
 
     def close(self) -> None:
         close = getattr(self.model_runner, "close", None)

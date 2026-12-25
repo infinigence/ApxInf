@@ -132,8 +132,10 @@ def main() -> None:
     }
     observation["observation/state"] = rng.standard_normal(7, dtype=np.float32)
     observation["prompt"] = "pick up the red cube"
+    from apxinf.policies._runner import runner_contract
+
     noise = rng.standard_normal(
-        (policy.action_horizon, policy.model_runner.action_dim), dtype=np.float32
+        (policy.action_horizon, runner_contract(policy.model_runner).action_dim), dtype=np.float32
     )
 
     first = policy.infer(observation, noise=noise)

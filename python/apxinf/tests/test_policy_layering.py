@@ -376,12 +376,15 @@ def test_real_model_layering(model_dir):
         # import, i.e. exactly the regressions this test exists to catch.
         pytest.skip(f"pi05 load failed: {error}")
 
+    from apxinf.policies._runner import runner_calibrator, runner_contract, runner_infer
+
     assert isinstance(policy, Pi05Policy)
     obs = make_obs()
+    contract = runner_contract(policy.model_runner)
     # The real checkpoint's horizon and width come from the weights, not from
     # MockModel's constants — pi05_libero_base runs H=50, not HORIZON.
     noise = np.random.default_rng(0).standard_normal(
-        (policy.model_runner.action_horizon, policy.model_runner.action_dim), dtype=np.float32
+        (contract.action_horizon, contract.action_dim), dtype=np.float32
     )
     result = policy.infer(obs, noise=noise)
     normalized = result["normalized_actions"]
@@ -392,7 +395,9 @@ def test_real_model_layering(model_dir):
     image_stack = policy.input_pipeline["image_stack"]
     views = [image_stack.image_pipeline(obs[key]) for key in image_stack.image_keys]
     rgb = np.ascontiguousarray(np.stack(views), dtype=np.uint8)
-    l1 = policy.model_runner.infer_rgb(rgb, "nhwc", result["token_ids"], result["noise"])
+    l1 = runner_infer(
+        policy.model_runner, rgb, "nhwc", result["token_ids"], noise=result["noise"]
+    )["actions"]
     np.testing.assert_allclose(normalized, l1, rtol=0.0, atol=2e-3)
 
     # L2 minus unnormalize reproduces L1's first action_dim columns.
@@ -401,7 +406,7 @@ def test_real_model_layering(model_dir):
     np.testing.assert_allclose(result["actions"], recomputed, rtol=0.0, atol=2e-3)
 
     # The MACA port is BF16-only and has no static FP8 calibration sites.
-    if policy.model_runner.device.startswith("maca:"):
+    if contract.device.startswith("maca:"):
         with pytest.raises(RuntimeError, match="activation calibration is not supported"):
             policy.calibration_plan()
         with pytest.raises(RuntimeError, match="activation calibration is not supported"):
@@ -411,7 +416,7 @@ def test_real_model_layering(model_dir):
     # The real Observation seam reaches the native BF16 collector and must
     # cover exactly the stable sites declared by the FP8 execution plan.
     records = policy.calibrate_observation(obs, noise=noise)
-    assert set(records) == set(policy.model_runner._calibration_plan())
+    assert set(records) == set(runner_calibrator(policy.model_runner).calibration_plan())
     assert all(np.isfinite(value) and value >= 0.0 for value in records.values())
 
 
