@@ -1,3 +1,4 @@
+mod graph;
 mod prepare;
 mod runner;
 

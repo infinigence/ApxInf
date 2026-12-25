@@ -8,7 +8,7 @@ mod prefill;
 mod qkv;
 mod rms_precomputed;
 mod rope;
-pub use rms_precomputed::rms_norm_apply_precomputed;
+pub use rms_precomputed::{rms_norm_apply_precomputed, staged_rms_rope_128};
 
 pub use contracts::{RopeArgs, RopeSemantic};
 pub use decode::{

@@ -211,6 +211,7 @@ cudaError_t launch_cublas(Execution& execution);
 void prepare_cublaslt(Execution& execution);
 void prepare_cublaslt_native_fp8(Execution& execution);
 void prepare_cublaslt_f16_bias(Execution& execution);
+void prepare_cublaslt_wide_bf16_bias(Execution& execution);
 void prepare_cublaslt_native_fp4(Execution& execution);
 void prepare_cublaslt_native_fp8_gelu(Execution& execution);
 void prepare_cublaslt_split_geglu(Execution& execution);

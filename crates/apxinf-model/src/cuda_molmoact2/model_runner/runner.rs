@@ -322,7 +322,7 @@ mod tests {
         //! not tested here (see `doc/molmoact2.md`).
         use super::super::super::prepare::inject_capture_failure;
         use super::super::ModelRunner;
-        use crate::cuda_molmoact2::backend::ops::GemmPolicy;
+        use crate::cuda_molmoact2::backend::ops::{gemm::PlanarSwiGlu, GemmPolicy};
         use crate::cuda_molmoact2::backend::{AttentionPolicy, CudaBuffer, CudaContext};
         use crate::cuda_molmoact2::config::tests::libero_json;
         use crate::cuda_molmoact2::config::MolmoAct2Config;
@@ -456,13 +456,28 @@ mod tests {
             let dir = PathBuf::from(std::env::var("APXINF_MOLMOACT2_TEST_CHECKPOINT").expect("APXINF_MOLMOACT2_TEST_CHECKPOINT"));
             let cfg = MolmoAct2Config::from_file(&dir.join("config.json"))?;
             let ctx = Rc::new(CudaContext::new_with_autotune(0, false).map_err(Error::Cuda)?);
-            let weights = Rc::new(Bf16Weights::load(&dir, &cfg, 0)?);
+            let weights = Rc::new(Bf16Weights::load(&dir, &cfg, &ctx)?);
+            let packed = weights.expert.blocks.iter().filter(|block| {
+                matches!(&block.mlp, crate::cuda_molmoact2::weights::ExpertMlp::Packed { .. })
+            }).count();
+            eprintln!("MolmoAct2 packed Expert FFN blocks: {packed}/{}", cfg.expert.layers);
+            let packed_qkv = weights.expert.blocks.iter().filter(|block| {
+                matches!(&block.self_qkv, crate::cuda_molmoact2::weights::ExpertQkv::Packed { .. })
+            }).count();
+            eprintln!("MolmoAct2 packed Expert QKV blocks: {packed_qkv}/{}", cfg.expert.layers);
+            let packed_vlm = weights.planar_vlm_blocks();
+            if weights.vlm_planar.is_some() && (cfg.text.hidden, cfg.text.intermediate) == (2560, 9728) {
+                assert_eq!(packed_vlm, cfg.text.layers - 1, "every executed VLM FFN should pack");
+            }
             let gemm = GemmPolicy { online_tune: false, ..Default::default() };
             let attention = AttentionPolicy { online_tune: false, ..Default::default() };
             // The `Eager` policy: `infer` is prepared eager. Graph plans are built explicitly with `prepare_for`.
             let runner = ModelRunner::with_policy(ctx, weights, cfg.clone(), gemm, attention, ExecutionPolicy::Eager)?;
 
             let ids_a = prompt(&cfg, 24, 0, false);
+            assert!(!PlanarSwiGlu::supports_rows(ids_a.len()), "this profile must exercise the dense fallback");
+            let scratch_bytes = if packed_vlm == 0 { 0 } else { 3 * 2560 * 9728 * 2 };
+            assert_eq!(ids_a.len(), 423, "pin the ordinary-length LIBERO regression");
             let a = Input::new(&cfg, 1, &ids_a, 1);
             let ids_c = prompt(&cfg, 30, 0, false); // another token structure
             let c = Input::new(&cfg, 1, &ids_c, 1);
@@ -480,6 +495,7 @@ mod tests {
             eprintln!("MolmoAct2 eager probe bytes={}, first infer including preparation={:?}", plan.probe_bytes, first_infer.elapsed());
             assert_eq!(plan.probe_bytes, 256 << 20);
             assert!(!plan.is_graph());
+            assert_eq!(plan.vlm_ffn_selection(), (0, scratch_bytes), "prepared eager reserves at most one layer of dense scratch");
             assert_eq!(mode(&*plan), (ExecutionMode::Eager, None));
             assert_eq!(bytes(&runner.infer(&a.request())?), raw_a);
             assert!(Rc::ptr_eq(&plan, &runner.implicit_plan().unwrap()), "the same structure reuses the plan");
@@ -557,8 +573,10 @@ mod tests {
             eprintln!("MolmoAct2 graph probe bytes={}, preparation={:?}", graph.probe_bytes, started.elapsed());
             assert_eq!(graph.probe_bytes, 256 << 20);
             assert_eq!(mode(&graph), (ExecutionMode::Graph, None));
+            assert_eq!(graph.vlm_ffn_selection(), (0, scratch_bytes), "graph reserves at most one layer of dense scratch");
             assert_eq!(bytes(&graph.run(&a.request())?), raw_a, "graph equals raw eager");
             assert_eq!(bytes(&graph.run(&a.request())?), raw_a, "replays repeat");
+            eprintln!("MolmoAct2 dense VLM FFN fallback: rows={}, scratch bytes={scratch_bytes}, eager/graph parity", ids_a.len());
             assert_eq!(graph.recovery_waits.get(), 0);
             graph.fail_after_enqueue.set(true);
             let error = graph.run(&all_changed.request()).err().expect("injected graph failure");

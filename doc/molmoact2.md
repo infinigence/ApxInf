@@ -17,12 +17,12 @@ camera resize, see below).
 | --- | --- |
 | Checkpoint | `allenai/MolmoAct2-LIBERO`, revision `0d24a92bd1faf321ef497c3bbd5681af97c65aa2`, read in place |
 | Official reference code | `allenai/lerobot` (MolmoAct2 policy), revision `28b4f721f931aab554cb176412223f098023705f` |
-| Backend / dtype | CUDA, BF16, batch 1; whole-model CUDA Graph by default, prepared eager execution selectable (see *Execution and lifecycle*) |
+| Backend / dtype | CUDA, BF16, batch 1; CUDA Graph by default, prepared eager execution selectable (see *Execution and lifecycle*) |
 | Observation | Two cameras, one 378×378 crop each: `observation.images.image`, then `observation.images.wrist_image`; 8-D robot state; task text |
 | Sampling | Ten forward Euler steps, `t_i = i/10`, `dt = 0.1`; initial noise `[1, 10, 32]` |
 | Model output | Normalized padded actions, FP32 `[10, 32]` (dimensions 7..31 are exactly zero) |
 | Public output | Physical FP32 `[10, 7]` actions (`actions`; values are BF16-representable, see *Post-processing*), plus `normalized_actions`, `token_ids`, `noise`, `timing`, `metadata` |
-| Excluded | Think / depth reasoning, cross-frame cache, FAST discrete actions, training, quantization, other backends and robots, a graph split into separately captured segments |
+| Excluded | Think / depth reasoning, cross-frame cache, FAST discrete actions, training, quantization, other backends and robots |
 
 The registry keys are `molmoact2`, `molmoact2-cuda` and `cuda_molmoact2`. Central
 `model_variant` admission accepts all three spellings; the family loader owns what
@@ -80,6 +80,15 @@ checkpoint and `torch`/`torchvision`; options `--execution`, `--tactics`,
 | Request validation, noise handling, plan cache, result ownership | `model_runner/{runner,prepare}.rs` |
 | Checkpoint config, loader options, host/device weights | `config.rs`, `load.rs`, `weights/{host,bf16}.rs` |
 
+The last VLM block computes only the normalized and rotated key and the value
+that the action expert consumes; no later VLM block reads its hidden output.
+The connector, VLM and expert MLPs use the shared BF16 SiLU-multiply operator,
+which preserves the BF16 rounding of the SiLU result before multiplying by `up`.
+These optimizations apply to both graph and eager execution without changing
+checkpoint validation. On supported SM110 builds, dense BF16 connector pooling
+(one query and four keys per window) can select a warp-based FA2 candidate;
+other shapes and devices keep the ordinary attention route.
+
 **Prompt and state.** The task text is normalized like the official
 `_normalize_question_text`. The state is normalized with the `libero` q01/q99
 statistics (first seven entries; the eighth, the gripper, is kept), clipped,
@@ -87,19 +96,20 @@ mapped to 256 bins with round-half-even, and written into the prompt as
 `<state_N>` tokens. The model has no continuous state input, so the native runner
 rejects a continuous `state` argument. These helpers re-implement functions of
 the Python files shipped with the checkpoint; see *Provenance and license*.
+The built-in tokenizer reuses the two-image token prefix only when both LIBERO
+tokenizer files match the published hashes and the rendered prompt matches the
+certified split. Other tokenizers and prompt structures encode the full prompt.
 
 **Host resize.** The official pipeline resizes `uint8` images with torchvision's
 CPU bilinear kernel (`Resize([378, 378], BILINEAR, antialias=False)` on a
-channel-first view of the HWC frame, then a clip to `[0, 255]`). `resize_bilinear_u8`
-runs exactly those calls, so the default is the official resize and not an
-approximation (a NumPy re-implementation was tried and differed from the kernel by
-single codes on real frames, and one code changes the actions). It needs `torch`
-and `torchvision` (`pip install 'apxinf[molmoact2]'`); when they are missing the
-policy raises (also in `from_pretrained`, before any weight is read) and never
-falls back to another resize. Only this one image operation uses torch on the
-host; no official model code runs. The `image_transform=` hook still accepts any
-callable returning a 378×378 `uint8` image and replaces the default; its
-exactness is then the caller's.
+channel-first view of the HWC frame, then a clip to `[0, 255]`). The policy can
+use its native SIMD resize for two 256×256 frames on AArch64 Linux with Torch
+`2.10.0+cu130` and torchvision `0.25.0+cu130`. Otherwise `resize_bilinear_u8`
+calls the installed torchvision implementation. The default preprocessing still
+requires `torch` and `torchvision` (`pip install 'apxinf[molmoact2]'`); missing
+packages fail in `from_pretrained` before weights are read. The `image_transform=`
+hook replaces default resize with a caller-supplied 378×378 `uint8` transform.
+No official model code runs.
 
 **Post-processing.** The runner returns the trajectory in BF16 values widened to
 FP32. The policy crops seven dimensions, clips to `[-1, 1]`, unnormalizes in
@@ -130,19 +140,28 @@ observation, so no state of a previous observation survives a call.
 
 ## Execution and lifecycle
 
-Three paths share one traversal function (`MolmoAct2Model::forward`), so the
-model math exists once. They differ in what is prepared and kept:
+The eager and whole-model graph paths use `MolmoAct2Model::forward`. Segmented graph
+capture uses the same VLM blocks, context adapter and Euler arithmetic in child graphs.
 
 | Path | What is kept between requests | How it runs | Where it is used |
 | --- | --- | --- | --- |
 | **Raw eager** (`ModelRunner::run`, internal) | nothing: every request creates and destroys its own native GEMM/attention executions; no `ExecutionSession`, one synchronization per GEMM | host-enqueued, unprepared | the tuning pre-run and the reference of the maintained test; **not** an execution mode of `infer` |
 | **Prepared eager** (`execution="eager"` / `ExecutionPolicy::Eager`; also the fallback of `PreferGraph`) | a plan: stable input/output buffers, an `ExecutionSession` workspace arena and the prepared native executions | the same traversal enqueued from the host on every request, no capture, one synchronization at the end | the public eager path |
-| **Prepared graph** (default `PreferGraph`, or `RequireGraph`) | the same plan plus one captured whole-model graph (uploaded uint8 images → F32 output) | one replay per request | the public default path |
+| **Prepared graph** (default `PreferGraph`, or `RequireGraph`) | stable input/output buffers and the captured graph with its retained workspaces and prepared executions | one replay per request | the public default path |
 
-* The graph is a single graph, not Vision/Language/Action segments. Intermediates
-  live in a pre-sized workspace arena owned by the plan; no device allocation takes
-  place while it replays. If capture fails, `PreferGraph` falls back to the
-  prepared-eager plan and reports the reason.
+* The admitted SM110 profiles use a parent CUDA Graph with a vision and embedding
+  prefix, twelve three-layer VLM children, twelve three-layer first-step expert
+  children, and a tail for the first Euler update, the remaining steps and output.
+  Each child has a private workspace. The backend chains children in capture
+  order, so each first-step expert group follows the VLM group that produces
+  its K/V. The parent retains those workspaces and boundary buffers until
+  replay completes. Other profiles and failed segmented captures use whole-model
+  capture. If whole-model capture fails, `PreferGraph` uses prepared eager and
+  reports the reason.
+* On SM110, ordinary token counts without a planar SwiGLU specialization reuse
+  one layer of dense BF16 scratch for the packed VLM weights (142.5 MiB per plan
+  for LIBERO), rather than keeping dense copies of every layer. Unpack and GEMMs
+  are ordered on the same stream in prepared eager or whole-model graph replay.
 * A plan is built from a sample request. Its sizing probe starts at 256 MiB and
   retries up to 3 GiB only on arena slice exhaustion, not on CUDA allocation or
   execution errors. The stream is drained before a failed probe is discarded.
@@ -206,9 +225,10 @@ canonical pixels can supply `image_transform` instead.
 
 ### Resources and transfers
 
-Measured on Jetson Thor (unified memory), before the test-only cleanup of this
-change, on the same model code. Jetson readings mix everything, so the quantities
-below are different kinds and must not be added up or substituted for one another:
+Measured on Jetson Thor (unified memory) for the initial integration, before
+segmented capture and weight packing. These are not resource measurements of
+this optimization revision. The quantities below describe different kinds of
+resources and must not be added up or substituted for one another:
 
 | Kind | Amount | Meaning |
 | --- | --- | --- |
@@ -219,10 +239,11 @@ below are different kinds and must not be added up or substituted for one anothe
 | System-wide `MemAvailable` | fell by about 3.5 GiB while a plan was built | whole-machine reading next to the run (other tenants and page cache included) |
 
 The workspace figures above describe the historical run. Serving cuBLAS
-executions now share the 4 MiB scratch owned by their handle; the per-execution
-admission charge remains unchanged, so summed charges are not physical bytes.
-Autotune and validation trials get private handles and scratch, even when a
-serving handle is alive on the same stream.
+executions share a handle and use its 4 MiB default scratch when not rebound
+by an execution session. Segmented graph children require isolated provider
+scratch even if they were captured on the same stream: their kernels can
+run concurrently. The per-execution admission charge is not a count of physical
+bytes. Autotune and validation trials keep private handles and scratch.
 
 **Execution counts.** Building a whole-model plan *creates* 39 (model
 construction) + 1,461 (sizing probe) + 1,461 (real prepare) = 2,961 native GEMM
@@ -374,6 +395,11 @@ produced byte-identical action arrays. This is fixed-input evidence for
 The single-suite run is not an official four-suite LIBERO reproduction.
 
 ### Performance
+
+The measurements below describe the initial integration, not the segmented
+BF16 optimization. They are historical context, not a matched A/B against this
+revision. A fresh comparison must use the merged integration and this revision
+on the same device, inputs, settings, and timing boundary.
 
 Release build on Jetson Thor, one action chunk = all ten Euler steps. The two
 paths are timed at the same boundary: `Plan::run` binds the inputs in place, executes

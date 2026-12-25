@@ -177,6 +177,17 @@ AlignmentRequirements fused_f16_bias_alignment(const Spec& spec) {
   return requirements;
 }
 
+bool supports_wide_bf16_bias(const Spec& spec) {
+  return supports_cublaslt(spec) && spec.m == 1458 && spec.n == 3456 &&
+         spec.k == 1152 && spec.a_dtype == APXINF_DTYPE_BF16 &&
+         spec.b_dtype == APXINF_DTYPE_BF16 && spec.output_dtype == APXINF_DTYPE_BF16 &&
+         spec.accumulation_dtype == APXINF_DTYPE_F32 &&
+         spec.quantization == APXINF_GEMM_QUANT_NONE &&
+         spec.alpha_is_unit && spec.output_scale_is_unit &&
+         spec.a_alignment >= 256 && spec.b_alignment >= 256 &&
+         spec.bias_alignment >= 256 && spec.output_alignment >= 256;
+}
+
 #if defined(APXINF_GEMM_CUTLASS) || defined(APXINF_GEMM_CUTLASS_SM89) || \
     defined(APXINF_GEMM_CUTLASS_SM87_W8A8)
 AlignmentRequirements cutlass_fp8_alignment(const Spec&) {
@@ -626,6 +637,11 @@ const ImplementationRegistry& registry(uint32_t semantic) {
        supports_native_f16_bias, fused_f16_bias_alignment,
        cublaslt_f16_bias_resource_requirements, one_configuration,
        prepare_cublaslt_f16_bias, launch_cublaslt, destroy_cublaslt},
+      {kProviderCublasLt, 7, 1, "cublasLt-wide-bf16-bias-zero-workspace",
+       WeightLayout::Canonical, kDeviceFeatureFixedSm110, true, false, false,
+       supports_wide_bf16_bias, fused_f16_bias_alignment,
+       cublaslt_resource_requirements, one_configuration,
+       prepare_cublaslt_wide_bf16_bias, launch_cublaslt, destroy_cublaslt},
 #ifdef APXINF_GEMM_CUTLASS_SM87_W8A8
       {kProviderCutlass, 9, 1, "cutlass-w8a8-bias-m41-n4608-k1536-sm87", WeightLayout::NK, kDeviceFeatureCutlassSm87W8A8, true, true, false,
        supports_cutlass_w8a8_bias_m41_n4608_k1536,

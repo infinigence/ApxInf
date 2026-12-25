@@ -13,13 +13,86 @@ pub struct CapturedGraph {
     graph: ffi::cudaGraph_t,
     stream: Arc<crate::CudaStream>,
     _resources: Vec<Rc<dyn Any>>,
+    completion: Option<crate::CudaEvent>,
 }
 
 impl CapturedGraph {
+    /// Chain captured children on the same stream in the supplied order.
+    /// The parent owns the children and supplied boundary storage through replay.
+    /// Captured node order is preserved within each child.
+    pub fn compose_serial(
+        ctx: &CudaContext,
+        children: Vec<Self>,
+        boundaries: Rc<dyn Any>,
+    ) -> Result<Self> {
+        let stream = ctx.shared_stream();
+        if children.is_empty() || crate::workspace::is_capturing() {
+            return Err(Error::Other(
+                "parent graph requires children outside capture".into(),
+            ));
+        }
+        if children.iter().any(|child| !Arc::ptr_eq(&stream, &child.stream)) {
+            return Err(Error::Other(
+                "child graph stream does not match parent stream".into(),
+            ));
+        }
+        stream.synchronize().map_err(Error::Cuda)?;
+        stream
+            .with_current_device(|| {
+                let completion = crate::CudaEvent::new(ctx.device_id())?;
+                let (graph, exec) = unsafe {
+                    let mut graph = std::ptr::null_mut();
+                    ffi::check_cuda(ffi::cudaGraphCreate(&mut graph, 0))?;
+                    let result = (|| {
+                        let mut previous = None;
+                        for child in &children {
+                            let dependencies = previous.as_slice();
+                            let mut node = std::ptr::null_mut();
+                            ffi::check_cuda(ffi::cudaGraphAddChildGraphNode(
+                                &mut node,
+                                graph,
+                                dependencies.as_ptr(),
+                                dependencies.len(),
+                                child.graph,
+                            ))?;
+                            previous = Some(node);
+                        }
+                        instantiate(graph)
+                    })();
+                    if result.is_err() {
+                        let _ = ffi::cudaGraphDestroy(graph);
+                    }
+                    (graph, result?)
+                };
+                Ok(Self {
+                    exec,
+                    graph,
+                    stream: Arc::clone(&stream),
+                    _resources: vec![Rc::new(children), boundaries],
+                    completion: Some(completion),
+                })
+            })
+            .map_err(Error::Cuda)
+    }
+
     pub fn replay(&self) -> Result<()> {
+        if self.completion.is_some() && crate::workspace::is_capturing() {
+            return Err(Error::Other(
+                "serial graph replay requires an uncaptured stream".into(),
+            ));
+        }
         self.stream
-            .with_current_device(|| unsafe {
-                ffi::check_cuda(ffi::cudaGraphLaunch(self.exec, self.stream.handle()))
+            .with_current_device(|| {
+                unsafe {
+                    ffi::check_cuda(ffi::cudaGraphLaunch(self.exec, self.stream.handle()))?;
+                }
+                if let Some(completion) = &self.completion {
+                    if let Err(error) = self.stream.record(completion) {
+                        self.stream.synchronize()?;
+                        return Err(error);
+                    }
+                }
+                Ok(())
             })
             .map_err(Error::Cuda)
     }
@@ -49,9 +122,17 @@ impl apxinf_core::Graph for CapturedGraph {
 
 impl Drop for CapturedGraph {
     fn drop(&mut self) {
-        let _ = self.stream.with_current_device(|| unsafe {
-            ffi::check_cuda(ffi::cudaGraphExecDestroy(self.exec))?;
-            ffi::check_cuda(ffi::cudaGraphDestroy(self.graph))
+        let _ = self.stream.with_current_device(|| {
+            if let Some(completion) = &self.completion {
+                if completion.synchronize().is_err() {
+                    let _ = self.stream.synchronize();
+                }
+            }
+            unsafe {
+                let exec_result = ffi::check_cuda(ffi::cudaGraphExecDestroy(self.exec));
+                let graph_result = ffi::check_cuda(ffi::cudaGraphDestroy(self.graph));
+                exec_result.and(graph_result)
+            }
         });
     }
 }
@@ -79,28 +160,25 @@ pub(crate) fn end(ctx: &CudaContext) -> std::result::Result<CapturedGraph, Strin
         clear_capture_error();
     }
     end_status?;
-    let mut exec: ffi::cudaGraphExec_t = std::ptr::null_mut();
-    let status = unsafe {
-        ffi::cudaGraphInstantiate(
-            &mut exec,
-            graph,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if let Err(error) = ffi::check_cuda(status) {
-        unsafe {
-            let _ = ffi::cudaGraphDestroy(graph);
+    match instantiate(graph) {
+        Ok(exec) => Ok(CapturedGraph {
+            exec, graph, stream: ctx.shared_stream(), _resources: retained, completion: None,
+        }),
+        Err(error) => {
+            unsafe { let _ = ffi::cudaGraphDestroy(graph); }
+            Err(error)
         }
-        return Err(error);
     }
-    Ok(CapturedGraph {
-        exec,
-        graph,
-        stream: ctx.shared_stream(),
-        _resources: retained,
-    })
+}
+
+fn instantiate(graph: ffi::cudaGraph_t) -> std::result::Result<ffi::cudaGraphExec_t, String> {
+    let mut exec = std::ptr::null_mut();
+    unsafe {
+        ffi::check_cuda(ffi::cudaGraphInstantiate(
+            &mut exec, graph, std::ptr::null_mut(), std::ptr::null_mut(), 0,
+        ))?;
+    }
+    Ok(exec)
 }
 
 /// Discard a failed or unwinding capture without instantiating its graph.
@@ -527,6 +605,7 @@ fn instantiate_root(
         graph: std::mem::replace(&mut root.raw, std::ptr::null_mut()),
         stream: root.ctx.shared_stream(),
         _resources: resources,
+        completion: None,
     })
 }
 
