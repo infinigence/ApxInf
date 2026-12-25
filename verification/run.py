@@ -268,6 +268,8 @@ def checks() -> list[Check]:
                 "--test",
                 "public_entry_contracts",
                 "--test",
+                "direct_backend_construction",
+                "--test",
                 "model_family_boundaries",
                 "--test",
                 "cpu_pi05",

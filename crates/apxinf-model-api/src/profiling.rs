@@ -1,10 +1,50 @@
-//! Inference observability: host-side generation metrics.
+//! Inference observability: host-side generation metrics and pluggable trace
+//! range hooks.
 //!
 //! [`GenerationProfile`] measures timing metrics (TTFT/TPOT/TPS/latency) in
-//! process and reports numbers itself. External profiler trace markers live in
-//! backend-specific model crates so this contract crate stays hardware-neutral.
+//! process and reports numbers itself. [`trace`] provides a zero-GPU hook so
+//! backend crates (such as `mlx-signpost`) can receive named span markers from
+//! portable model code without introducing cross-backend dependencies.
 
 use std::time::{Duration, Instant};
+
+pub mod trace {
+    use std::any::Any;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::RwLock;
+
+    pub type RangeFactory = fn(&str) -> Box<dyn Any>;
+
+    static HAS_TRACE_HOOK: AtomicBool = AtomicBool::new(false);
+    static TRACE_FACTORY: RwLock<Option<RangeFactory>> = RwLock::new(None);
+
+    /// RAII span guard returned by [`range`]. Drops the backend marker guard
+    /// (when a hook is registered) on scope exit.
+    pub struct Range {
+        #[allow(dead_code)]
+        guard: Option<Box<dyn Any>>,
+    }
+
+    /// Install a process-wide trace range factory.
+    pub fn register_range_factory(factory: RangeFactory) {
+        let mut slot = TRACE_FACTORY.write().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(factory);
+        HAS_TRACE_HOOK.store(true, Ordering::Release);
+    }
+
+    /// Open a named trace range. When no backend hook is registered, this is a
+    /// single relaxed atomic load with no lock or allocation.
+    #[inline]
+    pub fn range(name: &str) -> Range {
+        if !HAS_TRACE_HOOK.load(Ordering::Acquire) {
+            return Range { guard: None };
+        }
+        let factory = *TRACE_FACTORY.read().unwrap_or_else(|e| e.into_inner());
+        Range {
+            guard: factory.map(|make| make(name)),
+        }
+    }
+}
 
 /// Timing profile for a single generation run.
 ///
@@ -183,5 +223,38 @@ mod tests {
         assert_eq!(profile.ttft_ms(), Some(10.0));
         assert_eq!(profile.tpot_ms(), Some(35.0));
         assert_eq!(profile.total_latency_ms(), Some(80.0));
+    }
+
+    #[test]
+    fn trace_hook_invokes_registered_factory_and_drops_guard() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static STARTED: AtomicUsize = AtomicUsize::new(0);
+        static DROPPED: AtomicUsize = AtomicUsize::new(0);
+        static LAST_LEN: AtomicUsize = AtomicUsize::new(0);
+
+        struct TestGuard;
+        impl Drop for TestGuard {
+            fn drop(&mut self) {
+                DROPPED.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        fn hook(name: &str) -> Box<dyn std::any::Any> {
+            STARTED.fetch_add(1, Ordering::SeqCst);
+            LAST_LEN.store(name.len(), Ordering::SeqCst);
+            Box::new(TestGuard)
+        }
+
+        let before_start = STARTED.load(Ordering::SeqCst);
+        let before_drop = DROPPED.load(Ordering::SeqCst);
+        trace::register_range_factory(hook);
+        {
+            let _guard = trace::range("vision");
+            assert_eq!(STARTED.load(Ordering::SeqCst), before_start + 1);
+            assert_eq!(DROPPED.load(Ordering::SeqCst), before_drop);
+            assert_eq!(LAST_LEN.load(Ordering::SeqCst), "vision".len());
+        }
+        assert_eq!(DROPPED.load(Ordering::SeqCst), before_drop + 1);
     }
 }

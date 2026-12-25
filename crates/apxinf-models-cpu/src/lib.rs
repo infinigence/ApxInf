@@ -19,12 +19,27 @@ pub mod trace {
     pub use apxinf_cuda_new::nvtx::{range, Range};
 
     #[cfg(not(feature = "cuda"))]
-    pub struct Range;
+    pub use apxinf_model_api::profiling::trace::{range, Range};
+}
 
-    #[cfg(not(feature = "cuda"))]
-    #[inline]
-    pub fn range(_name: &str) -> Range {
-        Range
+/// Resolve a backend for direct model constructors (`GeneralLlama::load`,
+/// `GeneralQwen3VL::from_weights` / `from_dir`) without requiring callers to
+/// have run `register_builtin_models()` first.
+pub(crate) fn create_direct_backend(device: Device) -> Result<Arc<dyn Backend>> {
+    match device {
+        Device::Cpu => Ok(Arc::new(apxinf_cpu::CpuBackend)),
+        other => {
+            if let Some(factory) = registry::get_backend(DeviceKind::from(other)) {
+                return factory(other, true, None);
+            }
+            #[cfg(feature = "cuda")]
+            if let Device::Cuda(id) = other {
+                return Ok(Arc::new(
+                    apxinf_cuda_new::CudaNewBackend::new_with_recipe_options(id, true, None)?,
+                ));
+            }
+            registry::create_backend(other)
+        }
     }
 }
 
@@ -117,4 +132,37 @@ fn upcast_bf16_weights(tensors: &mut HashMap<String, Tensor>) -> Result<()> {
         *tensor = Tensor::from_f32(shape, &tensor.to_f32_vec()?)?;
     }
     Ok(())
+}
+
+#[cfg(all(test, not(feature = "cuda")))]
+mod trace_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn cpu_trace_range_delegates_to_model_api_hook() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                DROPS.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        fn hook(_name: &str) -> Box<dyn std::any::Any> {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            Box::new(Guard)
+        }
+
+        let before_calls = CALLS.load(Ordering::SeqCst);
+        let before_drops = DROPS.load(Ordering::SeqCst);
+        apxinf_model_api::profiling::trace::register_range_factory(hook);
+        {
+            let _guard = crate::trace::range("vision");
+            assert_eq!(CALLS.load(Ordering::SeqCst), before_calls + 1);
+            assert_eq!(DROPS.load(Ordering::SeqCst), before_drops);
+        }
+        assert_eq!(DROPS.load(Ordering::SeqCst), before_drops + 1);
+    }
 }

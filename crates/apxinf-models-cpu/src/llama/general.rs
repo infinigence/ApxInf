@@ -15,7 +15,6 @@ use super::weights::{LlamaWeights, TransformerLayer};
 use apxinf_model_api::llm_trait::LlmTrait;
 #[cfg(feature = "cuda")]
 use crate::downcast_cuda_new as cuda_backend;
-use apxinf_model_api::registry::create_backend;
 #[cfg(feature = "cuda")]
 use super::decode_graph::{DecodeGraphConfig, DecodeGraphWeights, DecodeLayerWeights};
 
@@ -149,10 +148,7 @@ impl GeneralLlama {
 impl LlmTrait for GeneralLlama {
     fn load(config: ModelConfig, weights: HashMap<String, Tensor>, device: Device) -> Result<Self> {
         let llama_weights = LlamaWeights::from_map(&config, weights)?;
-        let backend = match device {
-            Device::Cpu => Arc::new(apxinf_cpu::CpuBackend),
-            other => create_backend(other)?,
-        };
+        let backend = crate::create_direct_backend(device)?;
         Self::new(config, llama_weights, backend)
     }
 

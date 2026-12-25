@@ -31,8 +31,14 @@ pub mod trace {
     }
 }
 
-/// Register the MLX backend factory and all Metal model implementations.
+/// Register the MLX backend factory, signpost trace hook (when enabled), and
+/// all Metal model implementations.
 pub fn register() {
+    #[cfg(all(feature = "signpost", target_os = "macos", target_arch = "aarch64"))]
+    apxinf_model_api::profiling::trace::register_range_factory(|name| {
+        Box::new(apxinf_mlx::signpost::range(name))
+    });
+
     #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
     {
         use std::sync::Arc;

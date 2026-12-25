@@ -16,7 +16,6 @@ use apxinf_loader::safetensors;
 use apxinf_model_api::llm_trait::{LlmCapabilities, LlmInput, LlmTrait};
 #[cfg(feature = "cuda")]
 use crate::downcast_cuda_new as cuda_backend;
-use apxinf_model_api::registry::create_backend;
 use super::config::Qwen3VLConfig;
 use super::weights::Qwen3VLTextWeights;
 use super::vision_weights::{Qwen3VLVisionWeights, transfer_vision_weights};
@@ -71,10 +70,7 @@ impl GeneralQwen3VL {
         tensors: HashMap<String, Tensor>,
         device: Device,
     ) -> Result<Self> {
-        let backend = match device {
-            Device::Cpu => Arc::new(apxinf_cpu::CpuBackend),
-            other => create_backend(other)?,
-        };
+        let backend = crate::create_direct_backend(device)?;
         Self::from_weights_with_backend(config, tensors, backend)
     }
 

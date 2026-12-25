@@ -131,6 +131,11 @@ pub fn register_backend(device: DeviceKind, factory: BackendFactory) {
     BACKEND_FACTORIES.lock().unwrap().insert(device, factory);
 }
 
+/// Look up a registered backend factory for a device kind without creating one.
+pub fn get_backend(device: DeviceKind) -> Option<BackendFactory> {
+    BACKEND_FACTORIES.lock().unwrap().get(&device).copied()
+}
+
 /// Create a portable backend using default online-tuning behavior.
 pub fn create_backend(device: Device) -> Result<Arc<dyn Backend>> {
     create_backend_with_recipe_options(device, true, None)
