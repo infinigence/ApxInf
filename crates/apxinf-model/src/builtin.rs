@@ -50,6 +50,8 @@ pub fn register_builtin_models() {
     crate::gr00t::register_builtin();
     #[cfg(feature = "hip")]
     crate::hip_gr00t::register_builtin();
+    #[cfg(feature = "hip")]
+    crate::hip_molmoact2::register_builtin();
     #[cfg(feature = "cuda")]
     crate::smolvla::register_builtin();
     #[cfg(feature = "cuda")]

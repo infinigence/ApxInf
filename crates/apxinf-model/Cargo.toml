@@ -73,6 +73,14 @@ name = "pi05_dcu_bench"
 required-features = ["dcu"]
 
 [[example]]
+name = "pi05_flashvla_check"
+required-features = ["hip"]
+
+[[example]]
+name = "pi05_stage_probe"
+required-features = ["hip"]
+
+[[example]]
 name = "gr00t_bench"
 required-features = ["cuda"]
 

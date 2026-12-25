@@ -326,8 +326,27 @@ class ModelRunner:
         action_mask: npt.NDArray[np.float32] | None = ...,
         state: npt.NDArray[np.float32] | None = ...,
         image_grid_thw: npt.NDArray[np.uint32] | None = ...,
+        attention_mask: npt.NDArray[np.uint8] | None = ...,
     ) -> npt.NDArray[np.float32]:
         """L1: RGB inference; supplied noise must match ``initial_latent_shape``."""
+        ...
+
+    def infer_rgb_rtc_approx(
+        self,
+        rgb_u8: npt.NDArray[np.uint8],
+        layout: str,
+        token_ids: npt.NDArray[np.uint32],
+        prev_remaining: npt.NDArray[np.float32],
+        delay_steps: int,
+        guidance_clip: float = ...,
+        noise: npt.NDArray[np.float32] | None = ...,
+        action_mask: npt.NDArray[np.float32] | None = ...,
+        state: npt.NDArray[np.float32] | None = ...,
+        image_grid_thw: npt.NDArray[np.uint32] | None = ...,
+        attention_mask: npt.NDArray[np.uint8] | None = ...,
+        execution_horizon: int | None = ...,
+    ) -> npt.NDArray[np.float32]:
+        """L1: ``infer_rgb`` with RLinf-style approximate RTC guidance."""
         ...
 
     def _calibrate_rgb(
@@ -374,6 +393,7 @@ class ModelRunner:
         action_mask: npt.NDArray[np.float32] | None = ...,
         state: npt.NDArray[np.float32] | None = ...,
         image_grid_thw: npt.NDArray[np.uint32] | None = ...,
+        attention_mask: npt.NDArray[np.uint8] | None = ...,
     ) -> tuple[npt.NDArray[np.float32], dict[str, float]]: ...
 
     def infer_action_tokens_rgb(
@@ -397,6 +417,11 @@ class ModelRunner:
     ) -> npt.NDArray[np.float32]: ...
 
     def reset_sampling(self, seed: int | None = ...) -> None: ...
+
+    def reset_state(self, seed: int = ..., sequence: int = ..., draw: int = ...) -> None: ...
+
+    @property
+    def stream_state(self) -> tuple[int, int] | None: ...
 
     def _calibration_plan(self) -> list[str]: ...
 

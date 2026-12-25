@@ -7,14 +7,14 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use apxinf_core::Result;
+use apxinf_core::{Result, RngKey};
 
 use super::super::config::Config;
 use super::super::model::HipPi05Model;
 use super::prepare::HipPi05Prepared;
 use crate::vla::{
-    Action, ExecutionMode, ExecutionPolicy, InferenceSpec, PreparationStatus, PreparedInference,
-    VlaContract, VlaRequest, VlaRuntime,
+    Action, ExecutionMode, ExecutionPolicy, InferenceSpec, Observation, PreparationStatus,
+    PreparedInference, RtcApproxRequest, VlaContract, VlaRequest, VlaRuntime,
 };
 
 pub struct HipPi05Runner {
@@ -53,6 +53,36 @@ impl HipPi05Runner {
     ) -> Result<HipPi05Prepared> {
         self.build(spec, policy)
     }
+
+    pub fn rtc_graph_usage(&self) -> (usize, usize) {
+        self.prepared
+            .borrow()
+            .as_ref()
+            .map_or((0, 0), |(_, plan)| plan.rtc_graph_usage())
+    }
+
+    fn prepared_for(&self, observation: &Observation) -> Result<Rc<HipPi05Prepared>> {
+        observation.validate()?;
+        let spec = observation.inference_spec();
+        let cached = self
+            .prepared
+            .borrow()
+            .as_ref()
+            .filter(|(s, _)| *s == spec)
+            .map(|(_, p)| Rc::clone(p));
+        if let Some(prepared) = cached {
+            return Ok(prepared);
+        }
+        let carried = match self.prepared.borrow().as_ref() {
+            Some((_, plan)) => plan.export_stream()?,
+            None => None,
+        };
+        self.clear_prepared()?;
+        let prepared = Rc::new(self.build(&spec, ExecutionPolicy::PreferGraph)?);
+        prepared.import_stream(carried)?;
+        *self.prepared.borrow_mut() = Some((spec, Rc::clone(&prepared)));
+        Ok(prepared)
+    }
 }
 
 impl VlaRuntime for HipPi05Runner {
@@ -77,24 +107,25 @@ impl VlaRuntime for HipPi05Runner {
     }
 
     fn infer(&self, request: &VlaRequest<'_>) -> Result<Action> {
-        request.observation.validate()?;
-        let spec = request.observation.inference_spec();
-        let cached = self
-            .prepared
-            .borrow()
-            .as_ref()
-            .filter(|(s, _)| *s == spec)
-            .map(|(_, p)| Rc::clone(p));
-        let prepared = match cached {
-            Some(prepared) => prepared,
-            None => {
-                self.clear_prepared()?;
-                let prepared = Rc::new(self.build(&spec, ExecutionPolicy::PreferGraph)?);
-                *self.prepared.borrow_mut() = Some((spec, Rc::clone(&prepared)));
-                prepared
-            }
-        };
-        prepared.run(request)
+        self.prepared_for(request.observation)?.run(request)
+    }
+
+    fn infer_rtc_approx(
+        &self,
+        request: &VlaRequest<'_>,
+        rtc: &RtcApproxRequest<'_>,
+    ) -> Result<Action> {
+        self.prepared_for(request.observation)?
+            .run_rtc_approx(request, rtc)
+    }
+
+    fn infer_rtc_approx_host_f32(
+        &self,
+        request: &VlaRequest<'_>,
+        rtc: &RtcApproxRequest<'_>,
+    ) -> Result<Vec<f32>> {
+        let action = self.infer_rtc_approx(request, rtc)?;
+        self.model.context().to_cpu(action.tensor())?.to_f32_vec()
     }
 
     fn prepare(&self, spec: &InferenceSpec) -> Result<Box<dyn PreparedInference>> {
@@ -132,6 +163,22 @@ impl VlaRuntime for HipPi05Runner {
             },
             None => "unprepared",
         }
+    }
+
+    fn reset_state(&self, rng: RngKey) -> Result<()> {
+        // Only the implicit plan is reachable here; a plan the caller owns
+        // explicitly is reset through its own handle.
+        if let Some((_, plan)) = self.prepared.borrow().as_ref() {
+            plan.reset_state(rng)?;
+        }
+        Ok(())
+    }
+
+    fn stream_state(&self) -> Option<(usize, usize)> {
+        self.prepared
+            .borrow()
+            .as_ref()
+            .and_then(|(_, plan)| plan.stream_state())
     }
 
     fn clear_prepared(&self) -> Result<()> {

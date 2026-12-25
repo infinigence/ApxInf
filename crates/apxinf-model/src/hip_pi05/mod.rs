@@ -17,6 +17,7 @@
 pub mod config;
 mod load;
 pub mod math;
+pub mod rtc_approx;
 mod model;
 mod model_runner;
 mod weights;
@@ -24,7 +25,7 @@ mod weights;
 pub use config::Config;
 pub(crate) use load::load;
 pub use load::load_runner;
-pub use model::{HipPi05Model, PrefixKvCache};
+pub use model::{HipPi05Model, PrefixKvCache, PrefixMask};
 pub use model_runner::{HipPi05Prepared, HipPi05Runner};
 
 /// The pre-restructure path of the checkpoint module. Every item lives in
