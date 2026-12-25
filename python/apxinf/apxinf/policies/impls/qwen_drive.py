@@ -28,7 +28,6 @@ from typing import Any, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
-from .._runner import runner_diagnostics
 from ..registry import register_policy
 
 __all__ = ["QwenDrivePolicy"]
@@ -240,12 +239,12 @@ class QwenDrivePolicy:
         mode = cls._validate_mode(mode)
         if num_steps is not None and int(num_steps) <= 0:
             raise ValueError("QwenDrivePolicy: num_steps must be positive")
-        from apxinf import ActionRunner
+        from apxinf import ModelRunner
 
         model_dir = Path(model_dir)
         config = json.loads((model_dir / "config.json").read_text())
         planner_path = Path(planner) if planner is not None else None
-        model_runner = ActionRunner.load(
+        model_runner = ModelRunner.load(
             "qwen_drive", model_dir, device=device, model_variant=model_variant,
             assets={"planner": planner_path} if planner_path is not None else None,
             tactics=tactics, autotune=autotune,
@@ -576,18 +575,9 @@ class QwenDrivePolicy:
         jobs = [(image, target,
                  self.current_pixels if is_current else self.history_pixels)
                 for image, target, is_current in frames]
-        diag = runner_diagnostics(self.model_runner)
-        has_resized_rgb = (
-            diag is not None
-            and (
-                diag.has_method("infer_resized_rgb")
-                if hasattr(diag, "has_method")
-                else hasattr(diag, "infer_resized_rgb")
-            )
-        )
         rgb_mode = (not with_reasoning and
                     self.patch_size == 16 and self.merge == 2 and self.temporal == 2 and
-                    has_resized_rgb)
+                    hasattr(self.model_runner, "_infer_resized_rgb"))
         raw_mode = rgb_mode
         if raw_mode:
             from PIL import __version__ as pillow_version
@@ -629,16 +619,12 @@ class QwenDrivePolicy:
                 raw_grids.append((final_h // self.patch_size, final_w // self.patch_size))
             if raw_mode:
                 use_owned_pack = (
-                    diag is not None
-                    and (
-                        (diag.has_method("pack_rgb_u8_frames") and diag.has_method("infer_resized_rgb_packed"))
-                        if hasattr(diag, "has_method")
-                        else (hasattr(diag, "pack_rgb_u8_frames") and hasattr(diag, "infer_resized_rgb_packed"))
-                    )
+                    hasattr(self.model_runner, "_pack_rgb_u8_frames")
+                    and hasattr(self.model_runner, "_infer_resized_rgb_packed")
                 )
                 if use_owned_pack:
                     # The holder snapshots all frames here and is consumed once by native infer.
-                    packed_raw = diag.pack_rgb_u8_frames(raw_values)
+                    packed_raw = self.model_runner._pack_rgb_u8_frames(raw_values)
                     raw_values.clear()
                     pixel_values = packed_raw
                 else:
@@ -681,9 +667,9 @@ class QwenDrivePolicy:
                 max_new_tokens=self.max_new_tokens, min_new_tokens=self.min_new_tokens,
                 terminator_ids=terminators, closing_ids=[self.im_end_id, *self.newline_ids],
             )
-        infer_native = (diag.infer_resized_rgb_packed if packed_raw is not None
-                        else diag.infer_resized_rgb if rgb_mode
-                        else diag.infer_preprocessed)
+        infer_native = (self.model_runner._infer_resized_rgb_packed if packed_raw is not None
+                        else self.model_runner._infer_resized_rgb if rgb_mode
+                        else self.model_runner._infer_preprocessed)
         if raw_mode:
             options["raw_resize_frames"] = raw_resize_frames
         trajectory = infer_native(

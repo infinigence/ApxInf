@@ -11,7 +11,6 @@ from typing import Any, Mapping, Optional, Sequence, Tuple
 import numpy as np
 
 from ...processors.transforms import has_key, lookup_key
-from .._runner import runner_contract, runner_infer
 from ..registry import register_policy
 
 __all__ = ["SmolVlaPolicy"]
@@ -216,7 +215,7 @@ class SmolVlaPolicy:
             )
             if not checkpoint.is_file():
                 checkpoint = model_dir
-            model_runner = apxinf_py.ActionRunner.load(
+            model_runner = apxinf_py.ModelRunner.load(
                 "smolvla_libero",
                 checkpoint,
                 device=device,
@@ -283,17 +282,24 @@ class SmolVlaPolicy:
                 )
 
         model_started = time.perf_counter()
-        runner_result = runner_infer(
-            self.model_runner,
+        runner_method = (
+            self.model_runner.infer_rgb_profiled
+            if profile
+            else self.model_runner.infer_rgb
+        )
+        runner_result = runner_method(
             rgb,
             "nhwc",
             token_ids,
-            noise=selected_noise,
+            selected_noise,
             state=state,
-            profile=profile,
         )
-        normalized = np.asarray(runner_result["actions"], dtype=np.float32)
-        phase_profile = runner_result.get("profile") if profile else None
+        if profile:
+            normalized, phase_profile = runner_result
+            normalized = np.asarray(normalized, dtype=np.float32)
+        else:
+            normalized = np.asarray(runner_result, dtype=np.float32)
+            phase_profile = None
         model_ms = (time.perf_counter() - model_started) * 1000.0
         expected = (self.model_runner.action_horizon, self.model_runner.action_dim)
         if normalized.shape != expected:

@@ -25,7 +25,7 @@ use crate::registry;
 use crate::tts_trait::{GeneratedAudio, TtsRequest, TtsTrait};
 use crate::video::{GeneratedVideo, VideoRequest, VideoRuntime};
 use crate::vla::{
-    Action, ActionRequest, ActionRuntime, ExecutionPolicy, InferenceSpec, PreparedInference,
+    Action, ExecutionPolicy, InferenceSpec, PreparedInference, VlaRequest, VlaRuntime,
 };
 
 /// User-level precision policy. Hardware/tactic dispatch remains in kernels.
@@ -104,31 +104,17 @@ pub struct LoadOptions {
     /// Deployment-level settings applied over model defaults and under each
     /// request's explicit [`GenerationOptions`].
     pub generation_overrides: GenerationOptions,
-    /// Family-owned load-time overrides that do not belong on the universal
-    /// `LoadOptions` struct. Families that do not recognize a key must fail
-    /// closed rather than ignoring it.
-    pub family_overrides: BTreeMap<String, String>,
 }
 
-impl LoadOptions {
-    /// Fail closed when a model family does not accept any `family_overrides`.
-    pub fn reject_family_overrides(&self, model: &str) -> Result<()> {
-        if let Some(first) = self.family_overrides.keys().next() {
-            return Err(Error::Other(format!(
-                "model {model} does not accept family_overrides key `{first}`"
-            )));
-        }
-        Ok(())
-    }
-}
-
-/// A loaded model across the 7 orthogonal runtime modalities.
+/// A loaded autoregressive language model (text-only or VLM), or a VLA model.
+/// Language generation and observation-to-action inference intentionally use
+/// separate traits.
 pub enum LoadedModel {
     Text {
         model: Box<dyn LlmTrait>,
         generation_defaults: GenerationOptions,
     },
-    Action(Box<dyn ActionRuntime>),
+    Vla(Box<dyn VlaRuntime>),
     Decision(DecisionModel),
     Image(Box<dyn ImageRuntime>),
     Video(Box<dyn VideoRuntime>),
@@ -147,7 +133,7 @@ impl LoadedModel {
     pub fn text_mut(&mut self) -> Result<&mut dyn LlmTrait> {
         match self {
             Self::Text { model, .. } => Ok(&mut **model),
-            Self::Action(_) => Err(Error::Other("loaded model is action, not text".into())),
+            Self::Vla(_) => Err(Error::Other("loaded model is VLA, not text".into())),
             Self::Decision(_) => Err(Error::Other("loaded model is decision, not text".into())),
             Self::Image(_) => Err(Error::Other("loaded model is image, not text".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not text".into())),
@@ -156,28 +142,23 @@ impl LoadedModel {
         }
     }
 
-    pub fn action(&self) -> Result<&dyn ActionRuntime> {
+    pub fn vla(&self) -> Result<&dyn VlaRuntime> {
         match self {
-            Self::Action(model) => Ok(&**model),
-            Self::Text { .. } => Err(Error::Other("loaded model is text, not action".into())),
-            Self::Decision(_) => Err(Error::Other("loaded model is decision, not action".into())),
-            Self::Image(_) => Err(Error::Other("loaded model is image, not action".into())),
-            Self::Video(_) => Err(Error::Other("loaded model is video, not action".into())),
-            Self::Tts(_) => Err(Error::Other("loaded model is tts, not action".into())),
-            Self::Asr(_) => Err(Error::Other("loaded model is asr, not action".into())),
+            Self::Vla(model) => Ok(&**model),
+            Self::Text { .. } => Err(Error::Other("loaded model is text, not VLA".into())),
+            Self::Decision(_) => Err(Error::Other("loaded model is decision, not VLA".into())),
+            Self::Image(_) => Err(Error::Other("loaded model is image, not VLA".into())),
+            Self::Video(_) => Err(Error::Other("loaded model is video, not VLA".into())),
+            Self::Tts(_) => Err(Error::Other("loaded model is tts, not VLA".into())),
+            Self::Asr(_) => Err(Error::Other("loaded model is asr, not VLA".into())),
         }
-    }
-
-    /// Transition alias for [`Self::action`].
-    pub fn vla(&self) -> Result<&dyn ActionRuntime> {
-        self.action()
     }
 
     pub fn decision_model_mut(&mut self) -> Result<&mut DecisionModel> {
         match self {
             Self::Decision(model) => Ok(model),
             Self::Text { .. } => Err(Error::Other("loaded model is text, not decision".into())),
-            Self::Action(_) => Err(Error::Other("loaded model is action, not decision".into())),
+            Self::Vla(_) => Err(Error::Other("loaded model is VLA, not decision".into())),
             Self::Image(_) => Err(Error::Other("loaded model is image, not decision".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not decision".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not decision".into())),
@@ -205,7 +186,7 @@ impl LoadedModel {
         match self {
             Self::Decision(model) => Ok(model.code()?.code_names()),
             Self::Text { .. } => Err(Error::Other("loaded model is text, not decision".into())),
-            Self::Action(_) => Err(Error::Other("loaded model is action, not decision".into())),
+            Self::Vla(_) => Err(Error::Other("loaded model is VLA, not decision".into())),
             Self::Image(_) => Err(Error::Other("loaded model is image, not decision".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not decision".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not decision".into())),
@@ -217,7 +198,7 @@ impl LoadedModel {
         match self {
             Self::Decision(model) => Ok(model.capabilities()),
             Self::Text { .. } => Err(Error::Other("loaded model is text, not decision".into())),
-            Self::Action(_) => Err(Error::Other("loaded model is action, not decision".into())),
+            Self::Vla(_) => Err(Error::Other("loaded model is VLA, not decision".into())),
             Self::Image(_) => Err(Error::Other("loaded model is image, not decision".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not decision".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not decision".into())),
@@ -229,7 +210,7 @@ impl LoadedModel {
         match self {
             Self::Decision(model) => Ok(model.code()?.token_ids()),
             Self::Text { .. } => Err(Error::Other("loaded model is text, not decision".into())),
-            Self::Action(_) => Err(Error::Other("loaded model is action, not decision".into())),
+            Self::Vla(_) => Err(Error::Other("loaded model is VLA, not decision".into())),
             Self::Image(_) => Err(Error::Other("loaded model is image, not decision".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not decision".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not decision".into())),
@@ -244,7 +225,7 @@ impl LoadedModel {
     pub fn text_capabilities(&self) -> Result<LlmCapabilities> {
         match self {
             Self::Text { model, .. } => Ok(model.capabilities()),
-            Self::Action(_) => Err(Error::Other("loaded model is action, not text".into())),
+            Self::Vla(_) => Err(Error::Other("loaded model is VLA, not text".into())),
             Self::Decision(model) => Ok(model.capabilities()),
             Self::Image(_) => Err(Error::Other("loaded model is image, not text".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not text".into())),
@@ -288,8 +269,8 @@ impl LoadedModel {
                 generation_defaults,
                 ..
             } => Ok(generation_defaults),
-            Self::Action(_) => Err(Error::Other(
-                "action models do not use autoregressive generation defaults".into(),
+            Self::Vla(_) => Err(Error::Other(
+                "VLA models do not use autoregressive generation defaults".into(),
             )),
             Self::Decision(_) => Err(Error::Other(
                 "decision models do not use autoregressive generation defaults".into(),
@@ -346,7 +327,7 @@ impl LoadedModel {
                     &mut on_token,
                 )
             }
-            Self::Action(_) => Err(Error::Other("loaded model is action, not text".into())),
+            Self::Vla(_) => Err(Error::Other("loaded model is VLA, not text".into())),
             Self::Decision(_) => Err(Error::Other("loaded model is decision, not text".into())),
             Self::Image(_) => Err(Error::Other("loaded model is image, not text".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not text".into())),
@@ -359,7 +340,7 @@ impl LoadedModel {
         match self {
             Self::Image(model) => Ok(&mut **model),
             Self::Text { .. } => Err(Error::Other("loaded model is text, not image".into())),
-            Self::Action(_) => Err(Error::Other("loaded model is action, not image".into())),
+            Self::Vla(_) => Err(Error::Other("loaded model is VLA, not image".into())),
             Self::Decision(_) => Err(Error::Other("loaded model is decision, not image".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not image".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not image".into())),
@@ -375,7 +356,7 @@ impl LoadedModel {
         match self {
             Self::Video(model) => Ok(&mut **model),
             Self::Text { .. } => Err(Error::Other("loaded model is text, not video".into())),
-            Self::Action(_) => Err(Error::Other("loaded model is action, not video".into())),
+            Self::Vla(_) => Err(Error::Other("loaded model is VLA, not video".into())),
             Self::Decision(_) => Err(Error::Other("loaded model is decision, not video".into())),
             Self::Image(_) => Err(Error::Other("loaded model is image, not video".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not video".into())),
@@ -391,7 +372,7 @@ impl LoadedModel {
         match self {
             Self::Tts(model) => Ok(&mut **model),
             Self::Text { .. } => Err(Error::Other("loaded model is text, not tts".into())),
-            Self::Action(_) => Err(Error::Other("loaded model is action, not tts".into())),
+            Self::Vla(_) => Err(Error::Other("loaded model is VLA, not tts".into())),
             Self::Decision(_) => Err(Error::Other("loaded model is decision, not tts".into())),
             Self::Image(_) => Err(Error::Other("loaded model is image, not tts".into())),
             Self::Video(_) => Err(Error::Other("loaded model is video, not tts".into())),
@@ -433,7 +414,7 @@ impl LoadedModel {
         match self {
             Self::Asr(model) => Ok(&**model),
             Self::Text { .. } => Err(Error::Other("loaded model is text, not asr".into())),
-            Self::Action(_) => Err(Error::Other("loaded model is action, not asr".into())),
+            Self::Vla(_) => Err(Error::Other("loaded model is VLA, not asr".into())),
             Self::Decision(_) => Err(Error::Other("loaded model is decision, not asr".into())),
             Self::Image(_) => Err(Error::Other("loaded model is image, not asr".into())),
             Self::Tts(_) => Err(Error::Other("loaded model is tts, not asr".into())),
@@ -450,20 +431,20 @@ impl LoadedModel {
         Ok(())
     }
 
-    pub fn infer(&self, request: &ActionRequest<'_>) -> Result<Action> {
+    pub fn infer(&self, request: &VlaRequest<'_>) -> Result<Action> {
         self.vla()?.infer(request)
     }
 
     /// Run VLA inference and copy the action to host as `f32`. Convenience for
     /// callers that need host values without holding a backend handle.
-    pub fn infer_host_f32(&self, request: &ActionRequest<'_>) -> Result<Vec<f32>> {
+    pub fn infer_host_f32(&self, request: &VlaRequest<'_>) -> Result<Vec<f32>> {
         self.vla()?.infer_host_f32(request)
     }
 
     /// Run a VLA inference with optional model-local phase timings.
     pub fn infer_host_f32_profiled(
         &self,
-        request: &ActionRequest<'_>,
+        request: &VlaRequest<'_>,
     ) -> Result<(Vec<f32>, BTreeMap<String, f64>)> {
         self.vla()?.infer_host_f32_profiled(request)
     }
@@ -480,7 +461,7 @@ impl LoadedModel {
     /// [`VlaRuntime::infer_action_tokens`]).
     pub fn infer_action_tokens(
         &self,
-        request: &ActionRequest<'_>,
+        request: &VlaRequest<'_>,
         stop_token: Option<u32>,
     ) -> Result<Tensor> {
         self.vla()?.infer_action_tokens(request, stop_token)
@@ -489,7 +470,7 @@ impl LoadedModel {
     /// Token-only inference with a request limit bounded by model capacity.
     pub fn infer_action_tokens_with_limit(
         &self,
-        request: &ActionRequest<'_>,
+        request: &VlaRequest<'_>,
         stop_token: Option<u32>,
         max_new_tokens: Option<usize>,
     ) -> Result<Tensor> {
@@ -497,14 +478,14 @@ impl LoadedModel {
             .infer_action_tokens_with_limit(request, stop_token, max_new_tokens)
     }
 
-    pub fn calibration_amax(&self, request: &ActionRequest<'_>) -> Result<BTreeMap<String, f32>> {
+    pub fn calibration_amax(&self, request: &VlaRequest<'_>) -> Result<BTreeMap<String, f32>> {
         self.vla()?.calibration_amax(request)
     }
 
     /// Calibration capture that a token decoder may end at `stop_token`.
     pub fn calibration_amax_stop(
         &self,
-        request: &ActionRequest<'_>,
+        request: &VlaRequest<'_>,
         stop_token: Option<u32>,
     ) -> Result<BTreeMap<String, f32>> {
         self.vla()?.calibration_amax_stop(request, stop_token)
@@ -528,7 +509,7 @@ impl LoadedModel {
 
     pub fn prepare_for(
         &self,
-        sample: &ActionRequest<'_>,
+        sample: &VlaRequest<'_>,
         policy: crate::ExecutionPolicy,
     ) -> Result<Box<dyn PreparedInference>> {
         self.vla()?.prepare_for(sample, policy)
@@ -651,6 +632,12 @@ impl AutoModel {
         {
             return Err(Error::Other(format!(
                 "model {model_name} does not support encoder_cache_budget_bytes on {device:?}"
+            )));
+        }
+
+        if options.model_variant.is_some() && !supports_model_variant(model_name, device) {
+            return Err(Error::Other(format!(
+                "model {model_name} does not yet support model_variant"
             )));
         }
 
@@ -1035,6 +1022,18 @@ fn maca_pi05_config(frontend: &crate::pi05::Pi05Config) -> crate::maca_pi05::Con
     }
 }
 
+fn family_name(model_name: &str) -> &str {
+    for suffix in ["-cuda", "-hip", "-dcu", "-cpu", "-mlx"] {
+        if let Some(stem) = model_name.strip_suffix(suffix) {
+            return stem;
+        }
+    }
+    model_name
+}
+
+// Admission only: supported variant names and precision semantics are owned by
+// each family loader, not a second central implementation registry. A Metal
+// request reaches only a registered `metal_` factory, which parses its variant.
 /// Only admit an explicit policy for loaders that wire it into their implicit runner.
 fn supports_execution_policy(model_name: &str, device: Device) -> bool {
     cfg!(feature = "cuda")
@@ -1043,6 +1042,47 @@ fn supports_execution_policy(model_name: &str, device: Device) -> bool {
             model_name,
             "molmoact2" | "molmoact2-cuda" | "cuda_molmoact2" | "cosmos3-edge" | "cuda_cosmos3_edge"
         )
+}
+
+fn supports_model_variant(model_name: &str, device: Device) -> bool {
+    matches!(
+        family_name(model_name),
+        "pi05"
+            | "qwen38"
+            | "qwen3_8"
+            | "qwen3_5"
+            | "qwen3_5_text"
+            | "qwen_drive"
+            | "d3"
+            | "walloss"
+            | "wall-oss"
+            | "wall_oss_05"
+            | "gr00t"
+            | "gr00t_n1_7"
+            | "Gr00tN1d7"
+            | "pi0_fast"
+            | "pi0fast"
+            | "smolvla"
+            | "smolvla_libero"
+            | "cosmos3-edge"
+            | "cuda_cosmos3_edge"
+            | "Gr00tN1d7-hip"
+            | "gr00t-hip"
+            | "gr00t_n1_7-hip"
+            | "cosmos-policy"
+            | "cuda_cosmos_policy"
+            | "minimax-h3-image"
+            | "cuda_minimax_h3_image"
+            | "molmoact2"
+            | "cuda_molmoact2"
+            | "minimax-h3"
+            | "cuda_minimax_h3"
+    ) || matches!(device, Device::Metal(_))
+        || (matches!(device, Device::Cuda(_))
+            && matches!(
+                model_name,
+                "minicpm5" | "cuda_minicpm5" | "minicpm5-cuda"
+            ))
 }
 
 #[cfg(test)]
@@ -1074,23 +1114,9 @@ mod tests {
 
     #[test]
     fn qwen38_preprocessing_variants_reach_the_family_loader() {
-        let path = temporary_directory("qwen38-admission");
         for name in ["qwen38", "qwen3_8", "qwen3_5", "qwen3_5_text"] {
-            let options = LoadOptions {
-                model_name: Some(name.into()),
-                model_variant: Some("auto".into()),
-                ..LoadOptions::default()
-            };
-            let error = match AutoModel::load_model(Device::Cuda(0), &path, &options) {
-                Ok(_) => panic!("empty directory must not load {name}"),
-                Err(error) => error.to_string(),
-            };
-            assert!(
-                !error.contains("does not yet support model_variant"),
-                "{name}: {error}"
-            );
+            assert!(supports_model_variant(name, Device::Cuda(0)), "{name}");
         }
-        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[cfg(not(feature = "mlx"))]
@@ -1266,11 +1292,9 @@ mod tests {
         config.validate().unwrap();
     }
 
-    /// The MiniMax-H3 and MiniMax-H3-Image loaders own their `model_variant` validation;
-    /// `AutoModel::load_model` forwards variants directly to the family loader.
+    /// The MiniMax-H3 and MiniMax-H3-Image loaders accept `model_variant` `auto` and `int8_convrot`; admission must let those reach them.
     #[test]
     fn minimax_h3_families_admit_their_model_variants() {
-        let path = temporary_directory("minimax-h3-admission");
         for name in [
             "minimax-h3-image",
             "minimax-h3-image-cuda",
@@ -1279,42 +1303,55 @@ mod tests {
             "minimax-h3-cuda",
             "cuda_minimax_h3",
         ] {
-            let options = LoadOptions {
-                model_name: Some(name.into()),
-                model_variant: Some("int8_convrot".into()),
-                ..LoadOptions::default()
-            };
-            let error = match AutoModel::load_model(Device::Cuda(0), &path, &options) {
-                Ok(_) => panic!("empty directory must not load {name}"),
-                Err(error) => error.to_string(),
-            };
-            assert!(
-                !error.contains("does not yet support model_variant"),
-                "{name}: {error}"
-            );
+            assert!(supports_model_variant(name, Device::Cuda(0)), "{name}");
         }
-        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
-    fn unported_families_reject_model_variant_fail_closed() {
-        let path = temporary_directory("unported-variant-rejection");
-        for name in ["llama", "qwen3_vl"] {
-            let options = LoadOptions {
-                model_name: Some(name.into()),
-                model_variant: Some("bf16".into()),
-                ..LoadOptions::default()
-            };
-            let error = match AutoModel::load_model(Device::Cpu, &path, &options) {
-                Ok(_) => panic!("{name} must reject unsupported model_variant"),
-                Err(error) => error.to_string(),
-            };
-            assert!(
-                error.contains("does not yet support model_variant"),
-                "{name}: {error}"
-            );
+    fn metal_variant_admission_is_family_and_device_specific() {
+        // Metal defers to the registered family factory; other devices keep the list.
+        for name in [
+            "qwen3",
+            "metal_qwen3",
+            "qwen3-mlx",
+            "metal_minicpm5",
+            "minicpm5-mlx",
+            "llama",
+            "qwen3_vl",
+            "qwen_image",
+            "metal_qwen_image",
+            "qwen_image-mlx",
+        ] {
+            assert!(supports_model_variant(name, Device::Metal(0)));
+            assert!(!supports_model_variant(name, Device::Cpu));
+            assert!(!supports_model_variant(name, Device::Cuda(0)));
         }
-        std::fs::remove_dir_all(path).unwrap();
+        for name in ["minicpm5", "cuda_minicpm5", "minicpm5-cuda"] {
+            assert!(supports_model_variant(name, Device::Metal(0)));
+            assert!(!supports_model_variant(name, Device::Cpu));
+            assert!(supports_model_variant(name, Device::Cuda(0)), "{name}");
+        }
+        assert!(supports_model_variant("pi05-cuda", Device::Cuda(0)));
+        assert!(supports_model_variant("pi05-hip", Device::Hip(0)));
+        assert!(supports_model_variant("qwen_drive", Device::Cpu));
+        assert!(supports_model_variant("smolvla", Device::Cuda(0)));
+        assert!(supports_model_variant("smolvla_libero", Device::Cuda(0)));
+        for name in [
+            "walloss",
+            "walloss-cuda",
+            "wall-oss",
+            "wall_oss_05-cuda",
+            "gr00t",
+            "gr00t-cuda",
+            "Gr00tN1d7",
+            "gr00t_n1_7-cuda",
+            "pi0_fast",
+            "pi0_fast-cuda",
+            "pi0fast",
+            "pi0fast-cuda",
+        ] {
+            assert!(supports_model_variant(name, Device::Cuda(0)), "{name}");
+        }
     }
 
     /// Cosmos Policy answers under both the family name and the name it
@@ -1322,30 +1359,19 @@ mod tests {
     /// the stripped qualifier rather than an entry of its own.
     #[test]
     fn cosmos_policy_admits_every_spelling_of_its_family() {
-        let path = temporary_directory("cosmos-policy-admission");
         for name in ["cosmos-policy", "cosmos-policy-cuda", "cuda_cosmos_policy"] {
-            let options = LoadOptions {
-                model_name: Some(name.into()),
-                model_variant: Some("bf16".into()),
-                ..LoadOptions::default()
-            };
-            let error = match AutoModel::load_model(Device::Cuda(0), &path, &options) {
-                Ok(_) => panic!("empty directory must not load {name}"),
-                Err(error) => error.to_string(),
-            };
-            assert!(
-                !error.contains("does not yet support model_variant"),
-                "{name}: {error}"
-            );
+            assert!(supports_model_variant(name, Device::Cuda(0)), "{name}");
         }
-        std::fs::remove_dir_all(path).unwrap();
     }
 
-    /// MolmoAct2 answers under every spelling of its family, and an explicit `model_variant`
-    /// reaches the family loader directly without a central allowlist.
+    /// MolmoAct2 answers under every spelling of its family, and an explicit `model_variant` passes the
+    /// central admission and reaches the family loader, which alone decides what it accepts: `bf16` goes on
+    /// to read the checkpoint config (missing in the empty directory), another variant is rejected by the
+    /// loader with its own message, never by the central check.
     #[test]
     fn molmoact2_admits_every_spelling_and_leaves_the_variant_to_its_loader() {
         for name in ["molmoact2", "molmoact2-cuda", "cuda_molmoact2"] {
+            assert!(supports_model_variant(name, Device::Cuda(0)), "{name}");
             let path = temporary_directory("molmoact2-admission");
             for (variant, family_error) in [("bf16", "MolmoAct2 config:"), ("fp16", "only the BF16 profile")] {
                 let options = LoadOptions {
@@ -1460,23 +1486,9 @@ mod tests {
         register_builtin_models();
         assert!(registry::get("cuda_minicpm5").is_some());
         assert!(registry::get("minicpm5-cuda").is_some());
-        let path = temporary_directory("minicpm5-admission");
         for name in ["minicpm5", "cuda_minicpm5", "minicpm5-cuda"] {
-            let options = LoadOptions {
-                model_name: Some(name.into()),
-                model_variant: Some("bf16".into()),
-                ..LoadOptions::default()
-            };
-            let error = match AutoModel::load_model(Device::Cuda(0), &path, &options) {
-                Ok(_) => panic!("empty directory must not load {name}"),
-                Err(error) => error.to_string(),
-            };
-            assert!(
-                !error.contains("does not yet support model_variant"),
-                "{name}: {error}"
-            );
+            assert!(supports_model_variant(name, Device::Cuda(0)), "{name}");
         }
-        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

@@ -38,8 +38,6 @@ import numpy as np
 
 __all__ = [
     "Policy",
-    "ActionRunnerProtocol",
-    "ActionContractProtocol",
     "ModelRunnerProtocol",
     "StateConditionedModelRunnerProtocol",
     "ComposablePolicy",
@@ -85,58 +83,6 @@ VIEW_SLOTS = ("base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")
 CANONICAL_IMAGE_KEYS = VIEW_SLOTS
 CANONICAL_STATE_KEY = "state"
 CANONICAL_PROMPT_KEY = "prompt"
-
-
-@runtime_checkable
-class ActionContractProtocol(Protocol):
-    """Immutable geometry and capability snapshot returned by ``ActionRunner.contract()``."""
-
-    device: str
-    model_variant: Optional[str]
-    execution_mode: str
-    action_dim: int
-    action_horizon: int
-    initial_latent_shape: Sequence[int]
-    num_views: int
-    image_size: int
-    patch_size: int
-    patches_per_view: int
-    max_token_len: int
-    accepts_rgb_u8: bool
-
-
-@runtime_checkable
-class ActionRunnerProtocol(Protocol):
-    """Narrow L1 production contract exposed by ``apxinf_py.ActionRunner``."""
-
-    def contract(self) -> ActionContractProtocol: ...
-
-    def prepare(
-        self,
-        token_count: Optional[int] = None,
-        image_layout: Optional[str] = "nhwc",
-        policy: str = "prefer-graph",
-    ) -> None: ...
-
-    def infer(
-        self,
-        rgb_u8: np.ndarray,
-        layout: str,
-        token_ids: np.ndarray,
-        *,
-        noise: Optional[np.ndarray] = None,
-        action_mask: Optional[np.ndarray] = None,
-        state: Optional[np.ndarray] = None,
-        image_grid_thw: Optional[np.ndarray] = None,
-        embodiment_id: Optional[int] = None,
-        seed: Optional[int] = None,
-        sequence: int = 0,
-        draw: int = 0,
-        profile: bool = False,
-        return_action_tokens: bool = False,
-        stop_token: Optional[int] = None,
-        max_new_tokens: Optional[int] = None,
-    ) -> Dict[str, Any]: ...
 
 
 @runtime_checkable

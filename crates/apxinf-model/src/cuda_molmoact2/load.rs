@@ -57,7 +57,7 @@ pub(crate) fn load_with_cuda_new(path: &Path, device: Device, options: &LoadOpti
     // prepared-eager plan without graph when the caller asks for `Eager` (`execution_policy`); `execution_mode()`
     // reports what ran.
     let policy = options.execution_policy.unwrap_or(ExecutionPolicy::PreferGraph);
-    Ok(LoadedModel::Action(Box::new(ModelRunner::with_policy(ctx, weights, config, gemm, attention, policy)?)))
+    Ok(LoadedModel::Vla(Box::new(ModelRunner::with_policy(ctx, weights, config, gemm, attention, policy)?)))
 }
 
 pub(super) fn load_registered(

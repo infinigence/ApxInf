@@ -197,7 +197,7 @@ def test_from_pretrained_keeps_image_transform_out_of_native_load_options(prepar
         calls.append((args, options))
         return runner
 
-    monkeypatch.setitem(sys.modules, "apxinf_py", SimpleNamespace(ActionRunner=SimpleNamespace(load=load)))
+    monkeypatch.setitem(sys.modules, "apxinf_py", SimpleNamespace(ModelRunner=SimpleNamespace(load=load)))
     transform = lambda image: image
     model = CosmosPolicy.from_pretrained(prepared_assets, state_key="state", image_transform=transform,
                                          autotune=True)
@@ -346,7 +346,7 @@ def test_prepared_assets_require_integrity_manifest_before_native_load(prepared_
     def unexpected_load(*args, **kwargs):
         raise AssertionError("native loading must not happen for unverified assets")
 
-    monkeypatch.setitem(sys.modules, "apxinf_py", SimpleNamespace(ActionRunner=SimpleNamespace(load=unexpected_load)))
+    monkeypatch.setitem(sys.modules, "apxinf_py", SimpleNamespace(ModelRunner=SimpleNamespace(load=unexpected_load)))
     path = prepared_assets / "conversion.json"
     if manifest is None:
         path.unlink()

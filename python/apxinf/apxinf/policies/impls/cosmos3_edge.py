@@ -18,7 +18,6 @@ import numpy as np
 
 from ...processors.transforms import lookup_key
 from ...checkpoints.cosmos3_edge import CHECKPOINT_REVISION, SOURCE_REVISION
-from .._runner import runner_contract, runner_infer
 from ..base import StateConditionedModelRunnerProtocol
 from ..registry import register_policy
 
@@ -104,11 +103,10 @@ class Cosmos3EdgePolicy:
             raise ValueError("Cosmos3-Edge requires one nonempty cached prompt")
         if any(not isinstance(key, str) or not key for key in (image_key, prompt_key)):
             raise ValueError("Cosmos3-Edge requires nonempty image_key and prompt_key")
-        contract = runner_contract(model_runner)
-        if (contract.action_horizon, contract.action_dim,
-                contract.num_views, contract.image_size) != (16, 10, 1, 544):
+        if (model_runner.action_horizon, model_runner.action_dim,
+                model_runner.num_views, model_runner.image_size) != (16, 10, 1, 544):
             raise ValueError("Cosmos3-Edge runner does not match the DROID direct profile")
-        if tuple(contract.initial_latent_shape) != _LATENT_SHAPE:
+        if tuple(model_runner.initial_latent_shape) != _LATENT_SHAPE:
             raise ValueError("Cosmos3-Edge requires the complete joint latent noise shape")
         self.model_runner: _EdgeRunner | None = model_runner
         self.prompt = prompts[0]
@@ -133,7 +131,7 @@ class Cosmos3EdgePolicy:
         prompts = _verify_assets(root, config)
         if model_runner is None:
             import apxinf_py
-            model_runner = apxinf_py.ActionRunner.load(
+            model_runner = apxinf_py.ModelRunner.load(
                 "cosmos3-edge", str(root), device=device, **load_options)
         elif load_options:
             raise ValueError("load options cannot be applied to an injected model_runner")
@@ -168,13 +166,9 @@ class Cosmos3EdgePolicy:
         # without it the default RGB contract would interpret image_size as a
         # square. patch_size=1 makes these grid extents the pixel dimensions.
         grid = np.asarray([[1, 544, 736]], dtype=np.uint32)
-        actions = np.array(
-            runner_infer(
-                self.model_runner, rgb, "nhwc", tokens, noise=selected_noise, image_grid_thw=grid
-            )["actions"],
-            dtype=np.float32,
-            copy=True,
-        )
+        actions = np.array(self.model_runner.infer_rgb(
+            rgb, "nhwc", tokens, selected_noise, image_grid_thw=grid),
+                           dtype=np.float32, copy=True)
         model_ms = (time.perf_counter() - model_started) * 1000
         if actions.shape != (16, 10) or not np.isfinite(actions).all():
             raise ValueError("Cosmos3-Edge runtime returned invalid actions")
