@@ -354,6 +354,9 @@ pub fn gemv_residual(
         return Err(invalid("GEMV residual activation must hold K elements"));
     }
     let activation_buffer = tensor_storage(ctx, activation, DType::F8E4M3, &activation_dims)?;
+    if k % 16 != 0 || (weight_buffer.ptr() as usize | activation_buffer.ptr() as usize) % 16 != 0 {
+        return Err(invalid("residual GEMV needs 16-byte aligned FP8 rows"));
+    }
     let output_dims = output.shape().dims().to_vec();
     if output_dims.iter().product::<usize>() != n {
         return Err(invalid("GEMV residual output must hold N elements"));
@@ -424,6 +427,11 @@ pub fn gemv_multi(
         ns[index] = n as i64;
         alphas[index] = target.alpha;
     }
+    if (activation_buffer.ptr() as usize) % 16 != 0
+        || weight_buffers.iter().any(|w| (w.ptr() as usize) % 16 != 0)
+    {
+        return Err(invalid("multi GEMV needs 16-byte aligned FP8 rows"));
+    }
     if crate::workspace::is_measurement() {
         return Ok(());
     }
@@ -479,6 +487,9 @@ pub fn unpack_block_scaled_activation(
     if f32_buffer.len() < k / 16 * 4 {
         return Err(invalid("block-scaled F32 activation scale buffer is too small"));
     }
+    if (packed_buffer.ptr() as usize) % 2 != 0 || (i8_buffer.ptr() as usize) % 4 != 0 {
+        return Err(invalid("unaligned block-scaled activation unpack buffers"));
+    }
     if crate::workspace::is_measurement() {
         return Ok(());
     }
@@ -515,6 +526,9 @@ pub fn gemv_unpacked_block_scaled(
         return Err(invalid("block-scaled GEMV weight must be [N, K/2]"));
     }
     let (n, k) = (weight_dims[0], weight_dims[1] * 2);
+    if n == 0 || k == 0 || k % 32 != 0 {
+        return Err(invalid("block-scaled GEMV requires N > 0 and K a positive multiple of 32"));
+    }
     let weight_buffer = tensor_storage(ctx, weight, DType::E2M1Pair, &weight_dims)?;
     let weight_scale_dims = weight_scales.shape().dims().to_vec();
     let weight_scale_buffer =
@@ -532,6 +546,14 @@ pub fn gemv_unpacked_block_scaled(
     if scale_buffer.len() < k / 16 * 4 {
         return Err(invalid("block-scaled GEMV F32 activation scales are too small"));
     }
+    // The CUDA kernel loads uint4, uint16_t, int32_t and float2 respectively.
+    if (weight_buffer.ptr() as usize) % 16 != 0
+        || (weight_scale_buffer.ptr() as usize) % 2 != 0
+        || (i8_buffer.ptr() as usize) % 4 != 0
+        || (scale_buffer.ptr() as usize) % 8 != 0
+    {
+        return Err(invalid("unaligned block-scaled GEMV operands"));
+    }
     let output_dims = output.shape().dims().to_vec();
     if output_dims.iter().product::<usize>() != n {
         return Err(invalid("block-scaled GEMV output must hold N elements"));
@@ -541,8 +563,8 @@ pub fn gemv_unpacked_block_scaled(
         Some(tensor) => {
             let dims = tensor.shape().dims().to_vec();
             let buffer = tensor_storage(ctx, tensor, DType::BF16, &dims)?;
-            if buffer.len() < n {
-                return Err(invalid("block-scaled GEMV residual is too small"));
+            if tensor.shape().numel() != n {
+                return Err(invalid("block-scaled GEMV residual must hold N elements"));
             }
             Some(buffer)
         }

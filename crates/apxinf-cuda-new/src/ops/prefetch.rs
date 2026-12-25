@@ -46,7 +46,7 @@ pub fn l2_prefetch_ranges(
 /// [`l2_prefetch_join`], which suits a pipeline that never waits on an
 /// individual fork; a capture must join before it ends. The touched lines are
 /// loaded with an `L2::evict_last` cache hint so they survive the streaming
-/// reads that follow them.
+/// reads that follow them. Each nonempty sector requires a 16-byte aligned base.
 pub fn l2_prefetch_ranges_untracked(
     ctx: &CudaContext,
     regions: &[(&Tensor, usize)],
@@ -72,6 +72,9 @@ fn fork_regions(
     let mut bytes = Vec::with_capacity(regions.len());
     for (tensor, requested) in regions {
         let buffer = CudaBuffer::from_tensor(tensor).map_err(apxinf_core::Error::Cuda)?;
+        if tensor.device() != apxinf_core::Device::Cuda(ctx.device_id()) {
+            return Err(invalid("L2 prefetch tensor is on another device"));
+        }
         let len = tensor.shape().numel() * tensor.dtype().size_in_bytes();
         let len = len.min(buffer.len());
         let requested = if *requested == 0 {
@@ -79,6 +82,11 @@ fn fork_regions(
         } else {
             (*requested).min(len) & !31usize
         };
+        // The hinted path uses a vectorized v4.u32 load per sector.
+        let alignment = if evict_last { 16 } else { 4 };
+        if requested >= 32 && (buffer.ptr() as usize) % alignment != 0 {
+            return Err(invalid("unaligned L2 prefetch tensor"));
+        }
         pointers.push(buffer.ptr() as *const std::ffi::c_void);
         bytes.push(requested as u64);
     }

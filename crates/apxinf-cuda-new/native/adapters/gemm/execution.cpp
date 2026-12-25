@@ -10,8 +10,6 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
-#include <filesystem>
-#include <fstream>
 #include <limits>
 #include <string>
 #include <vector>
@@ -24,51 +22,6 @@ using apxinf::gemm::Execution;
 bool valid_alignment_class(uint32_t alignment) {
   return alignment <= 256 &&
          (alignment == 0 || (alignment & (alignment - 1)) == 0);
-}
-
-// Recipes are recorded against the kernel build id that produced them.
-// Rebuilding the crate in another environment (same toolchain and kernel
-// tree) can still yield a different id, which would silently invalidate every
-// shipped recipe and drop the engine into an online-tuning lottery. Match the
-// spec portion of the key with the build-id field removed so a shipped recipe
-// stays usable across rebuilds; everything else (device, toolkit, shape,
-// dtypes, alignment class, policy) still has to match exactly.
-std::string normalize_recipe_key(const std::string& key) {
-  const size_t prefix = key.find("|ns|");
-  if (prefix == std::string::npos) return key;
-  const size_t start = prefix + 4;
-  const size_t end = key.find('|', start);
-  if (end == std::string::npos) return key;
-  return key.substr(0, start) + key.substr(end + 1);
-}
-
-std::string read_recipe_ignoring_build_id(const std::string& directory,
-                                          const std::string& key) {
-  if (directory.empty()) return {};
-  const std::string wanted = normalize_recipe_key(key);
-  std::error_code error;
-  std::vector<std::string> candidates;
-  for (const auto& entry :
-       std::filesystem::directory_iterator(directory, error)) {
-    if (error) break;
-    std::error_code entry_error;
-    if (!entry.is_regular_file(entry_error) || entry_error) continue;
-    if (entry.path().extension() != ".recipe") continue;
-    candidates.push_back(entry.path().string());
-  }
-  std::sort(candidates.begin(), candidates.end());
-  for (const auto& file : candidates) {
-    std::ifstream input(file);
-    std::string stored_key;
-    std::string stored_recipe;
-    if (!std::getline(input, stored_key) || !std::getline(input, stored_recipe)) {
-      continue;
-    }
-    if (normalize_recipe_key(stored_key) == wanted) return stored_recipe;
-  }
-  // The stored recipe still has to resolve to a configuration the selected
-  // implementation enumerates; callers validate that after parsing.
-  return {};
 }
 
 void validate_recorded_alignment(const void* pointer, uint32_t alignment,
@@ -529,10 +482,7 @@ extern "C" apxinf_status_t apxinf_gemm_prepare(
       recipe_found = true;
       source = "memory-recipe";
     } else {
-      std::string serialized = apxinf::gemm::read_recipe(cache_dir, key);
-      if (serialized.empty()) {
-        serialized = read_recipe_ignoring_build_id(cache_dir, key);
-      }
+      const std::string serialized = apxinf::gemm::read_recipe(cache_dir, key);
       std::istringstream input(serialized);
       recipe_found = static_cast<bool>(
           input >> recipe.provider_id >> recipe.implementation_id >>

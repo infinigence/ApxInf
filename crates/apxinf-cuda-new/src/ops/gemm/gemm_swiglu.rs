@@ -162,7 +162,7 @@ pub fn gemm_swiglu(ctx: &CudaContext, args: GemmSwiGluArgs<'_>) -> Result<()> {
             let k = weight_dims[1] * 2;
             let n = weight_dims[0];
             let total_k = output_dims[1] * 2;
-            if activation_dims[1] * 2 != k || output_dims[0] != rows {
+            if activation_dims[1] != weight_dims[1] || output_dims != [rows, n / 4] {
                 return Err(Error::Other(
                     "pair-interleaved SwiGLU GEMM operand shapes disagree".into(),
                 ));

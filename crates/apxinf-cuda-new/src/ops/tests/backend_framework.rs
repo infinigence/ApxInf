@@ -1092,6 +1092,20 @@ fn gpu_e2e_invalid_persisted_recipe_is_retuned() {
         restored.contains("source=tuned"),
         "an invalid persisted Recipe was accepted instead of retuned: {restored}"
     );
+
+    // A valid configuration from a different kernel build must miss even
+    // when every other field of the tuning key matches.
+    let path = std::fs::read_dir(&cache_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "recipe"))
+        .unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let (prefix, rest) = text.split_once("|ns|").unwrap();
+    let (_, suffix) = rest.split_once('|').unwrap();
+    std::fs::write(&path, format!("{prefix}|ns|stale-build|{suffix}")).unwrap();
+    let rebuilt = run(&CudaContext::new(0).unwrap());
+    assert!(rebuilt.contains("source=tuned"), "{rebuilt}");
     std::fs::remove_dir_all(cache_dir).unwrap();
 }
 

@@ -6,10 +6,8 @@
 //! index is read on the device so a captured decode graph survives position
 //! advance.
 //!
-//! Note the norm here is plain-weight RMSNorm (Qwen3 semantics: the weight
-//! multiplies directly). The zero-centered `(1 + weight)` form is a different
-//! numerics mode of the `norm` family (`with_weight_offset`) and does not
-//! apply to q/k norm.
+//! Qwen3 uses plain-weight RMSNorm. The Qwen3.8 offset and fused
+//! prefill entry points apply the zero-centered (1 + weight) variant.
 
 use apxinf_core::{DType, Error, Result, Tensor};
 
@@ -326,7 +324,7 @@ pub fn split_q_norm_rope_offset(
 /// `positions` holds one I32 token position every `position_stride` ints
 /// (pass 1 for a dense `[tokens]` tensor, 3 for `[tokens, sections]`).
 /// Bit-identical to `split_query_and_gate` + weight-offset head norm +
-/// `partial_rope`; `head_dim` must be 256.
+/// `partial_rope`; requires `head_dim = 256` and `rotary_dim = 64`.
 #[allow(clippy::too_many_arguments)]
 pub fn split_norm_rope_query_no_gate(
     ctx: &CudaContext,
@@ -353,8 +351,8 @@ pub fn split_norm_rope_query_no_gate(
             "split_norm_rope_query_no_gate requires nonempty tokens and head_dim 256",
         ));
     }
-    if rotary_dim == 0 || rotary_dim > head_dim || rotary_dim % 2 != 0 {
-        return Err(invalid("rotary width must be even and at most head_dim"));
+    if rotary_dim != 64 || position_stride > i32::MAX as usize / tokens {
+        return Err(invalid("prefill query requires rotary 64 and a valid position stride"));
     }
     let out_dims = vec![tokens, heads, head_dim];
     if query.shape().dims() != out_dims.as_slice() {
@@ -410,6 +408,9 @@ pub fn fused_key_norm_rope(
         return Err(invalid(
             "fused_key_norm_rope requires nonempty tokens, head_dim 256, rotary 64",
         ));
+    }
+    if position_stride > i32::MAX as usize / tokens {
+        return Err(invalid("prefill key position stride is too large"));
     }
     if data.shape().dims() != [tokens, heads, head_dim] {
         return Err(invalid(

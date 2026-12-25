@@ -60,11 +60,13 @@ __global__ void rms_norm_kernel(const __nv_bfloat16* __restrict__ input,
 // launch. The arithmetic and the reduction tree match rms_norm_kernel plus the
 // scalar add/quantize kernels bit for bit: 1024-thread warp partials, warp-0
 // reduction, BF16-rounded normalized value before scaling.
+// Qwen updates the residual stream in place (input == hidden_out) in
+// both kernels. These two pointers must be allowed to alias.
 __global__ void rms_norm_add_quantize_kernel(
-    const __nv_bfloat16* __restrict__ input,
+    const __nv_bfloat16* input,
     const __nv_bfloat16* __restrict__ residual,
     const __nv_bfloat16* __restrict__ weight,
-    __nv_bfloat16* __restrict__ hidden_out,
+    __nv_bfloat16* hidden_out,
     __nv_bfloat16* __restrict__ normalized_out,
     uint8_t* __restrict__ quantized_out, int rows, int width, float epsilon,
     float inverse_scale) {
@@ -128,10 +130,10 @@ __global__ void rms_norm_add_quantize_kernel(
 // requested before it is converted with the native E4M3 pair instruction.
 template <bool kAdd>
 __global__ void rms_norm_quant_fp8_fixed_kernel(
-    const __nv_bfloat16* __restrict__ input,
+    const __nv_bfloat16* input,
     const __nv_bfloat16* __restrict__ residual,
     const __nv_bfloat16* __restrict__ weight,
-    __nv_bfloat16* __restrict__ hidden_out,
+    __nv_bfloat16* hidden_out,
     __nv_bfloat16* __restrict__ normalized, uint2* __restrict__ fp8_output,
     int rows, int width, float epsilon, float inverse_scale) {
   extern __shared__ char smem[];

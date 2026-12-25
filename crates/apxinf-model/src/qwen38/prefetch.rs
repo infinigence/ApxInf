@@ -9,7 +9,7 @@
 
 use std::sync::OnceLock;
 
-use apxinf_core::Tensor;
+use apxinf_core::{Result, Tensor};
 use apxinf_cuda_new::{ops, CudaContext};
 
 pub(crate) struct PrefetchConfig {
@@ -58,9 +58,9 @@ pub(crate) fn config() -> &'static PrefetchConfig {
 
 /// Fork an untracked prefetch of `budget` bytes split across `tensors`
 /// proportionally to their logical sizes.
-pub(crate) fn issue(ctx: &CudaContext, budget: usize, tensors: &[&Tensor]) {
+pub(crate) fn issue(ctx: &CudaContext, budget: usize, tensors: &[&Tensor]) -> Result<()> {
     if !config().enabled || budget == 0 || tensors.is_empty() {
-        return;
+        return Ok(());
     }
     let sizes: Vec<usize> = tensors
         .iter()
@@ -68,7 +68,7 @@ pub(crate) fn issue(ctx: &CudaContext, budget: usize, tensors: &[&Tensor]) {
         .collect();
     let total: usize = sizes.iter().sum();
     if total == 0 {
-        return;
+        return Ok(());
     }
     let mut regions = Vec::with_capacity(tensors.len());
     for (tensor, &size) in tensors.iter().zip(sizes.iter()) {
@@ -77,10 +77,19 @@ pub(crate) fn issue(ctx: &CudaContext, budget: usize, tensors: &[&Tensor]) {
             regions.push((*tensor, share));
         }
     }
+    submit(ctx, &regions)
+}
+
+fn submit(ctx: &CudaContext, regions: &[(&Tensor, usize)]) -> Result<()> {
     if regions.is_empty() {
-        return;
+        return Ok(());
     }
-    let _ = ops::l2_prefetch_ranges_untracked(ctx, &regions);
+    if let Err(error) = ops::l2_prefetch_ranges_untracked(ctx, regions) {
+        // Earlier layers may already have forked work on the side stream.
+        join(ctx)?;
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn tensor_bytes(tensor: &Tensor) -> usize {
@@ -95,21 +104,26 @@ fn tensor_bytes(tensor: &Tensor) -> usize {
 /// block-scale tensor as if it were eight times larger. Every 16-element
 /// block reads one scale, so a size-proportional split would starve the
 /// scales while the packed weights absorb most of the budget.
-pub(crate) fn issue_pair(ctx: &CudaContext, budget: usize, packed: &Tensor, scales: &Tensor) {
+pub(crate) fn issue_pair(
+    ctx: &CudaContext,
+    budget: usize,
+    packed: &Tensor,
+    scales: &Tensor,
+) -> Result<()> {
     if !config().enabled || budget == 0 {
-        return;
+        return Ok(());
     }
     let packed_len = tensor_bytes(packed);
     let scales_len = tensor_bytes(scales);
     if packed_len == 0 || scales_len == 0 {
-        return;
+        return Ok(());
     }
     const SCALE_MULT: usize = 8;
     let weighted_packed = packed_len;
     let weighted_scales = scales_len.saturating_mul(SCALE_MULT);
     let total = weighted_packed.saturating_add(weighted_scales);
     if total == 0 {
-        return;
+        return Ok(());
     }
     let budget = budget.min(packed_len.saturating_add(scales_len));
     let mut remaining = budget;
@@ -124,33 +138,27 @@ pub(crate) fn issue_pair(ctx: &CudaContext, budget: usize, packed: &Tensor, scal
     if scales_share >= 32 {
         regions.push((scales, scales_share));
     }
-    if regions.is_empty() {
-        return;
-    }
-    let _ = ops::l2_prefetch_ranges_untracked(ctx, &regions);
+    submit(ctx, &regions)
 }
 
 /// Fork a prefetch with an explicit per-tensor byte budget (`0` means the
 /// whole tensor).
-pub(crate) fn issue_specs(ctx: &CudaContext, items: &[(&Tensor, usize)]) {
+pub(crate) fn issue_specs(ctx: &CudaContext, items: &[(&Tensor, usize)]) -> Result<()> {
     if !config().enabled {
-        return;
+        return Ok(());
     }
     let regions: Vec<(&Tensor, usize)> = items
         .iter()
         .copied()
         .filter(|(_, bytes)| *bytes == 0 || *bytes >= 32)
         .collect();
-    if regions.is_empty() {
-        return;
-    }
-    let _ = ops::l2_prefetch_ranges_untracked(ctx, &regions);
+    submit(ctx, &regions)
 }
 
 /// Order every prefetch forked during the step before the step ends.
-pub(crate) fn join(ctx: &CudaContext) {
+pub(crate) fn join(ctx: &CudaContext) -> Result<()> {
     if !config().enabled {
-        return;
+        return Ok(());
     }
-    let _ = ops::l2_prefetch_join(ctx);
+    ops::l2_prefetch_join(ctx)
 }

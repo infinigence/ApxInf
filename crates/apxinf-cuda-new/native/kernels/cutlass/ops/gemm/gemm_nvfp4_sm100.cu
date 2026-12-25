@@ -962,7 +962,6 @@ struct FusedSwiGluGemm {
       int total_blocks = 0;
       int block_offset = 0;
       CanonicalSfConfig::LayoutSF layout{};
-      int probe = 0;
       int fast_quant = 0;
     };
     using Params = Arguments;
@@ -1099,19 +1098,6 @@ struct FusedSwiGluGemm {
         tile_col0[slot] = static_cast<int>(get<1>(tTR_cD(0, 0, 0, _0{}, epi_n)));
       };
       auto flush_tile = [&]() {
-        if (params_.probe != 0) {
-          if (params_.probe == 2) {
-            unsigned long long sink = 0;
-            CUTLASS_PRAGMA_UNROLL
-            for (int e = 0; e < kSubtilesPerGroup; ++e) {
-              sink ^= tile_outputs[e][0] ^ tile_outputs[e][1];
-            }
-            if (static_cast<int>(sink) < 0) {
-              *reinterpret_cast<unsigned long long*>(params_.packed) = sink;
-            }
-          }
-          return;
-        }
         const int row = static_cast<int>(get<0>(tTR_cD(0, 0, 0, _0{}, 0)));
         auto scale_tensor =
             cute::make_tensor(static_cast<uint8_t*>(params_.scales),
@@ -1123,6 +1109,12 @@ struct FusedSwiGluGemm {
         // hints so the activation write does not displace the GEMM working set
         // from L2.
         const int low = tile_col0[0] <= tile_col0[1] ? 0 : 1;
+        // A 256x512 cluster can straddle the logical M or N boundary.
+        // Each store covers one row and 128 input columns (64 pairs);
+        // N is a multiple of 128. Predicate both stores only after every
+        // warp group has completed its TMEM loads and pipeline release.
+        if (row >= get<0>(problem_shape_mnkl) ||
+            tile_col0[low] >= get<1>(problem_shape_mnkl)) return;
         const int high = low ^ 1;
         const int low_block =
             params_.block_offset + tile_col0[low] / kColsPerBlock;
@@ -1165,10 +1157,8 @@ struct FusedSwiGluGemm {
         cutlass::arch::fence_view_async_tmem_load();
         acc_pipeline.consumer_release(acc_pipe_consumer_state);
         ++acc_pipe_consumer_state;
-        if (params_.probe != 1) {
-          process_subtile(rAcc0, sub_base, 0);
-          process_subtile(rAcc1, sub_base + 1, 1);
-        }
+        process_subtile(rAcc0, sub_base, 0);
+        process_subtile(rAcc1, sub_base + 1, 1);
       } else {
         // Single accumulator pipeline stage with two overlapping pseudo-
         // stages: the current stage overlaps the next stage by exactly one
@@ -1199,9 +1189,7 @@ struct FusedSwiGluGemm {
             acc_pipeline.consumer_release(acc_pipe_consumer_state);
             ++acc_pipe_consumer_state;
           }
-          if (params_.probe != 1) {
-            process_subtile(rAcc, epi_n, i);
-          }
+          process_subtile(rAcc, epi_n, i);
         }
       }
       flush_tile();
@@ -1237,41 +1225,11 @@ using FusedSwiGluTactic0 =
     FusedSwiGluGemm<Shape<_256, _256, _256>, Shape<_2, _2, _1>>;
 
 template <class Cfg>
-struct PreparedFusedSwiGlu {
-  using Gemm = typename Cfg::Gemm;
-  Gemm gemm;
-  void* workspace = nullptr;
-  size_t workspace_bytes = 0;
-  ~PreparedFusedSwiGlu() {
-    if (workspace != nullptr) cudaFree(workspace);
-  }
-};
-
-struct FusedSwiGluCacheEntry {
-  const void* a;
-  const void* a_sf;
-  const void* b;
-  const void* b_sf;
-  void* packed;
-  void* scales;
-  int m, n, k, total_k, block_offset;
-  float alpha, down_input_scale;
-  void* implementation;
-  int (*launch_fn)(void*, cudaStream_t);
-};
-
-template <class Cfg>
-int fused_swiglu_launch(void* opaque, cudaStream_t stream) {
-  auto* prepared = static_cast<PreparedFusedSwiGlu<Cfg>*>(opaque);
-  return prepared->gemm.run(stream) == cutlass::Status::kSuccess ? 0 : -4;
-}
-
-template <class Cfg>
 int fused_swiglu_prepare_and_launch(
     const void* a, const void* a_sf, const void* b, const void* b_sf,
     void* packed, void* scales, int m, int n, int k, int total_k,
     int block_offset, float alpha, float down_input_scale,
-    cudaStream_t stream, void** implementation_out) {
+    cudaStream_t stream) {
   using Gemm = typename Cfg::Gemm;
   using StrideA = typename Gemm::GemmKernel::StrideA;
   using StrideB = typename Gemm::GemmKernel::StrideB;
@@ -1279,17 +1237,12 @@ int fused_swiglu_prepare_and_launch(
       typename Gemm::GemmKernel::CollectiveMainloop::Sm1xxBlkScaledConfig;
   using ElementSF = typename ElementA::ScaleFactorType;
 
-  auto prepared = std::make_unique<PreparedFusedSwiGlu<Cfg>>();
+  Gemm gemm;
   auto problem = cute::make_shape(m, n, k, 1);
   StrideA stride_a = cutlass::make_cute_packed_stride(StrideA{}, {m, k, 1});
   StrideB stride_b = cutlass::make_cute_packed_stride(StrideB{}, {n, k, 1});
   auto out_layout = CanonicalSfConfig::tile_atom_to_shape_SFB(
       cute::make_shape(1, m, total_k, 1));
-  int probe = 0;
-  if (const char* p = std::getenv("APXINF_QWEN38_FUSED_PROBE")) {
-    if (p[0] == '1') probe = 1;
-    else if (p[0] == '2') probe = 2;
-  }
   int fast_quant = 0;
   if (const char* p = std::getenv("APXINF_QWEN38_FUSED_FASTQUANT")) {
     fast_quant = (p[0] == '1') ? 1 : 0;
@@ -1315,23 +1268,17 @@ int fused_swiglu_prepare_and_launch(
        reinterpret_cast<ElementSF const*>(b_sf),
        SfConfig::tile_atom_to_shape_SFB(problem)},
       {alpha, down_input_scale, packed, scales, total_k, total_k / 16,
-       block_offset, out_layout, probe, fast_quant},
+       block_offset, out_layout, fast_quant},
       {},
       {max_swizzle, raster}};
-  const size_t workspace_bytes = Gemm::get_workspace_size(args);
-  if (workspace_bytes != 0) {
-    if (cudaMalloc(&prepared->workspace, workspace_bytes) != cudaSuccess) {
-      return -5;
-    }
-  }
-  prepared->workspace_bytes = workspace_bytes;
-  if (prepared->gemm.can_implement(args) != cutlass::Status::kSuccess ||
-      prepared->gemm.initialize(args, prepared->workspace, stream) !=
-          cutlass::Status::kSuccess) {
+  // This persistent tactic needs no external workspace. The launch copies
+  // the params, so no per-address cache or allocation survives graph capture.
+  if (Gemm::get_workspace_size(args) != 0) return -5;
+  if (gemm.can_implement(args) != cutlass::Status::kSuccess ||
+      gemm.initialize(args, nullptr, stream) != cutlass::Status::kSuccess) {
     return -2;
   }
-  *implementation_out = prepared.release();
-  return 0;
+  return gemm.run(stream) == cutlass::Status::kSuccess ? 0 : -4;
 }
 
 int nvfp4_fused_swiglu_gemm(
@@ -1341,7 +1288,7 @@ int nvfp4_fused_swiglu_gemm(
     cudaStream_t stream) {
   if (rows <= 0 || n <= 0 || k <= 0 || total_k <= 0 || block_offset < 0 ||
       (rows % 128) != 0 || (n % 128) != 0 || (k % 128) != 0 ||
-      (total_k % 16) != 0 || block_offset + n / 32 > total_k / 16 ||
+      (total_k % 16) != 0 || block_offset > total_k / 16 - n / 32 ||
       !(alpha > 0.0f) || !(down_input_scale > 0.0f) || a == nullptr ||
       a_sf == nullptr || b == nullptr || b_sf == nullptr ||
       packed == nullptr || scales == nullptr) {
@@ -1356,38 +1303,9 @@ int nvfp4_fused_swiglu_gemm(
     return -13;
   }
 
-  static std::vector<FusedSwiGluCacheEntry> cache;
-  for (auto& entry : cache) {
-    if (entry.a == a && entry.a_sf == a_sf && entry.b == b &&
-        entry.b_sf == b_sf && entry.packed == packed &&
-        entry.scales == scales && entry.m == rows && entry.n == n &&
-        entry.k == k && entry.total_k == total_k &&
-        entry.block_offset == block_offset && entry.alpha == alpha &&
-        entry.down_input_scale == down_input_scale) {
-      return entry.launch_fn(entry.implementation, stream);
-    }
-  }
-  FusedSwiGluCacheEntry entry{};
-  entry.a = a;
-  entry.a_sf = a_sf;
-  entry.b = b;
-  entry.b_sf = b_sf;
-  entry.packed = packed;
-  entry.scales = scales;
-  entry.m = rows;
-  entry.n = n;
-  entry.k = k;
-  entry.total_k = total_k;
-  entry.block_offset = block_offset;
-  entry.alpha = alpha;
-  entry.down_input_scale = down_input_scale;
-  const int status = fused_swiglu_prepare_and_launch<FusedSwiGluTactic0>(
+  return fused_swiglu_prepare_and_launch<FusedSwiGluTactic0>(
       a, a_sf, b, b_sf, packed, scales, rows, n, k, total_k, block_offset,
-      alpha, down_input_scale, stream, &entry.implementation);
-  if (status != 0) return status;
-  entry.launch_fn = &fused_swiglu_launch<FusedSwiGluTactic0>;
-  cache.push_back(entry);
-  return entry.launch_fn(entry.implementation, stream);
+      alpha, down_input_scale, stream);
 }
 
 }  // namespace apxinf::cuda_new::cutlass_ops

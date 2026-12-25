@@ -446,16 +446,18 @@ void cutlass_nvfp4_configurations(const Spec& spec, std::vector<int>& configs) {
         tactic, static_cast<int>(spec.m), static_cast<int>(spec.n),
         static_cast<int>(spec.k), static_cast<int>(spec.sf_vec_size));
   };
-  // Single-row decode shapes use the end-to-end validated tactic rather than
-  // the isolated autotuner: at M=1 the candidate timings are within noise of
-  // each other and online tuning was observed to drift between tactics
-  // 0..4 across identical runs, costing up to ~0.25 ms per token. The
-  // validated choices are the ones that measured fastest in full-decode
-  // paired runs (down: 256x128x256 cluster 2x1, tactic 0; gate_up/lm_head:
-  // 128x128x256 cluster 2x1, tactic 1).
-  if (spec.m == 1) {
-    int preferred = 1;
-    if (spec.n == 5120 && spec.k == 17408) preferred = 0;
+  // Only pin the three single-row shapes measured in full Qwen3.8 decode
+  // on Thor. Keep the complete search space for other devices and shapes.
+  const bool down = spec.n == 5120 && spec.k == 17408;
+  const bool gate_or_head =
+      spec.k == 5120 && (spec.n == 34816 || spec.n == 248320);
+  int device = 0;
+  cudaDeviceProp properties{};
+  if (spec.m == 1 && spec.sf_vec_size == 16 && (down || gate_or_head) &&
+      cudaGetDevice(&device) == cudaSuccess &&
+      cudaGetDeviceProperties(&properties, device) == cudaSuccess &&
+      properties.major == 11 && properties.minor == 0) {
+    const int preferred = down ? 0 : 1;
     if (supported(preferred)) {
       configs.push_back(preferred);
       return;

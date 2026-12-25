@@ -36,11 +36,12 @@ namespace {
 // converting the current one, so the load latency overlaps the 32 FMAs.
 // The values and their accumulation order are untouched -- only the issue
 // distance moves -- so this stays bit-identical.
+// Decode uses output == residual for the in-place attention/GDN add.
 template <bool kResidual>
 __global__ void fp8_gemv_kernel(const uint4* __restrict__ weight,
                                 const uint4* __restrict__ activation,
-                                __nv_bfloat16* __restrict__ output,
-                                const __nv_bfloat16* __restrict__ residual,
+                                __nv_bfloat16* output,
+                                const __nv_bfloat16* residual,
                                 int n, int k_vectors, float alpha) {
   // Eight warps per block, two output rows per warp: the shared activation is
   // loaded and converted once for both rows, and the weight stream is marked
@@ -392,8 +393,8 @@ __global__ void nvfp4_gemv_i8_kernel(const uint4* __restrict__ weight,
                                      const uint8_t* __restrict__ weight_scales,
                                      const int32_t* __restrict__ act_i8,
                                      const float* __restrict__ act_scales,
-                                     __nv_bfloat16* __restrict__ output,
-                                     const __nv_bfloat16* __restrict__ residual,
+                                     __nv_bfloat16* output,
+                                     const __nv_bfloat16* residual,
                                      int n, int k_vectors, float alpha) {
   // Eight warps per block, each warp streams four output rows so the shared
   // activation reads are amortized four ways. __ldcs marks the weight stream

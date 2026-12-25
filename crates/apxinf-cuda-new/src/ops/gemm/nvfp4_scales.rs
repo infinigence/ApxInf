@@ -314,7 +314,14 @@ pub(crate) fn nvfp4_fused_swiglu_gemm(
     down_input_scale: f32,
     block_size: u32,
 ) -> Result<()> {
-    if block_size != 16 || k % 16 != 0 || total_k % 16 != 0 || n % 128 != 0 {
+    if block_size != 16
+        || rows % 128 != 0
+        || n % 128 != 0
+        || k % 128 != 0
+        || total_k % 64 != 0
+        || block_offset % 4 != 0
+        || block_offset.checked_add(n / 32).map_or(true, |end| end > total_k / 16)
+    {
         return Err(invalid("unsupported fused NVFP4 SwiGLU GEMM shape"));
     }
     if !(alpha > 0.0) || !alpha.is_finite() || !(down_input_scale > 0.0)
@@ -322,26 +329,25 @@ pub(crate) fn nvfp4_fused_swiglu_gemm(
     {
         return Err(invalid("NVFP4 scales must be finite and positive"));
     }
-    let activation_dims = activation.shape().dims().to_vec();
-    let source = tensor_storage(ctx, activation, DType::E2M1Pair, &activation_dims)?;
-    let activation_scale_dims = activation_scales.shape().dims().to_vec();
-    let activation_scale_buffer =
-        tensor_storage(ctx, activation_scales, DType::F8E4M3, &activation_scale_dims)?;
-    let weight_dims = weight.shape().dims().to_vec();
-    let weight_buffer = tensor_storage(ctx, weight, DType::E2M1Pair, &weight_dims)?;
-    let weight_scale_dims = weight_scales.shape().dims().to_vec();
-    let weight_scale_buffer =
-        tensor_storage(ctx, weight_scales, DType::F8E4M3, &weight_scale_dims)?;
-    let packed_dims = packed.shape().dims().to_vec();
-    let destination = tensor_storage(ctx, packed, DType::E2M1Pair, &packed_dims)?;
-    let required = nvfp4_scale_buffer_bytes(rows, total_k, block_size)?;
-    let scale_dims = scales.shape().dims().to_vec();
-    let scale_buffer = tensor_storage(ctx, scales, DType::F8E4M3, &scale_dims)?;
-    if scale_buffer.len() < required {
-        return Err(invalid(format!(
-            "NVFP4 scale destination holds {} bytes, needs {required}",
-            scale_buffer.len()
-        )));
+    let source = tensor_storage(ctx, activation, DType::E2M1Pair, &[rows, k / 2])?;
+    let weight_buffer = tensor_storage(ctx, weight, DType::E2M1Pair, &[n, k / 2])?;
+    let destination = tensor_storage(ctx, packed, DType::E2M1Pair, &[rows, total_k / 2])?;
+    let scale_storage = |tensor: &Tensor, rows, cols| {
+        let required = nvfp4_scale_buffer_bytes(rows, cols, block_size)?;
+        if tensor.shape().numel() < required {
+            return Err(invalid(format!("fused SwiGLU needs {required} scale bytes")));
+        }
+        tensor_storage(ctx, tensor, DType::F8E4M3, tensor.shape().dims())
+    };
+    let activation_scale_buffer = scale_storage(activation_scales, rows, k)?;
+    let weight_scale_buffer = scale_storage(weight_scales, n, k)?;
+    let scale_buffer = scale_storage(scales, rows, total_k)?;
+    if (source.ptr() as usize) % 32 != 0
+        || (weight_buffer.ptr() as usize) % 32 != 0
+        || (activation_scale_buffer.ptr() as usize) % 16 != 0
+        || (weight_scale_buffer.ptr() as usize) % 16 != 0
+    {
+        return Err(invalid("unaligned fused SwiGLU operands"));
     }
     if crate::workspace::is_measurement() {
         return Ok(());
