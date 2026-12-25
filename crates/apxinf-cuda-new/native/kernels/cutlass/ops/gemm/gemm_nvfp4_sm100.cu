@@ -1123,6 +1123,12 @@ struct FusedSwiGluGemm {
         // hints so the activation write does not displace the GEMM working set
         // from L2.
         const int low = tile_col0[0] <= tile_col0[1] ? 0 : 1;
+        // A 256x512 cluster can straddle the logical M or N boundary.
+        // Each store covers one row and 128 input columns (64 pairs);
+        // N is a multiple of 128. Predicate both stores only after every
+        // warp group has completed its TMEM loads and pipeline release.
+        if (row >= get<0>(problem_shape_mnkl) ||
+            tile_col0[low] >= get<1>(problem_shape_mnkl)) return;
         const int high = low ^ 1;
         const int low_block =
             params_.block_offset + tile_col0[low] / kColsPerBlock;

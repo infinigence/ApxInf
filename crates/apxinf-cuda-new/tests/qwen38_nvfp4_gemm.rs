@@ -223,3 +223,85 @@ fn real_gate_proj_weight_runs_through_the_nvfp4_gemm() {
     // catching a wrong scale direction or a mis-ordered nibble.
     assert!(worst < 3e-2, "worst relative error {worst}");
 }
+
+/// Exercise the same fused path as Qwen38 without requiring a checkpoint.
+/// Allocate guard space for the entire padded cluster, including N spill
+/// past the last row. Unit inputs give identical results at every position.
+#[test]
+#[ignore = "requires the SM100-family NVFP4 fused SwiGLU kernel"]
+fn fused_swiglu_guards_partial_clusters() {
+    assert!(apxinf_cuda_new::NVFP4_GEMM_SWIGLU);
+    let ctx = CudaContext::new(0).unwrap();
+    let filled = |len: usize, value: u8| {
+        let buffer = CudaBuffer::alloc(len, ctx.device_id()).unwrap();
+        buffer.copy_from_host(&vec![value; len]).unwrap();
+        buffer
+    };
+    let k = 256usize;
+    let operand = |rows: usize| {
+        let bytes = ops::block_scale_buffer_bytes(rows, k, 16).unwrap();
+        let packed = filled(rows * k / 2, 0x22)
+            .as_tensor(Shape::new(vec![rows, k / 2]), DType::E2M1Pair)
+            .unwrap();
+        let scales = filled(bytes, 0x38)
+            .as_tensor(Shape::new(vec![bytes]), DType::F8E4M3)
+            .unwrap();
+        (packed, scales)
+    };
+    let mut reference = None;
+    for (m, n) in [
+        (256usize, 512usize),
+        (128, 512),
+        (384, 512),
+        (384, 384),
+        (128, 34816),
+        (384, 34816),
+    ] {
+        let (a, a_sf) = operand(m);
+        let (b, b_sf) = operand(n);
+        let packed_bytes = m * n / 4;
+        let scale_bytes = ops::block_scale_buffer_bytes(m, n / 2, 16).unwrap();
+        let capacity = (m + 256) * (n + 512) / 4;
+        let packed = filled(capacity, 0xa5);
+        let scales = filled(capacity, 0xa5);
+        let output = packed
+            .view(0, packed_bytes)
+            .unwrap()
+            .as_tensor(Shape::new(vec![m, n / 4]), DType::E2M1Pair)
+            .unwrap();
+        let output_scales = scales
+            .view(0, scale_bytes)
+            .unwrap()
+            .as_tensor(Shape::new(vec![scale_bytes]), DType::F8E4M3)
+            .unwrap();
+        ops::gemm_swiglu(
+            &ctx,
+            ops::GemmSwiGluArgs::block_quantized_pairs(ops::BlockQuantizedPairArgs {
+                activation: &a,
+                activation_scales: &a_sf,
+                weight: &b,
+                weight_scales: &b_sf,
+                output: &output,
+                output_scales: &output_scales,
+                alpha: 1.0 / k as f32,
+                output_input_scale: 1.0,
+                block_size: 16,
+            }),
+        )
+        .unwrap();
+        ctx.synchronize().unwrap();
+        let check = |buf: &CudaBuffer, len: usize, label: &str| {
+            let mut data = vec![0; capacity];
+            buf.copy_to_host(&mut data).unwrap();
+            assert!(data[len..].iter().all(|&x| x == 0xa5), "{m}x{n} {label} overrun");
+            assert_ne!(data[0], 0xa5);
+            assert!(data[..len].iter().all(|&x| x == data[0]), "{m}x{n} {label} holes");
+            data[0]
+        };
+        let result = (
+            check(&packed, packed_bytes, "packed"),
+            check(&scales, scale_bytes, "scales"),
+        );
+        assert_eq!(result, *reference.get_or_insert(result));
+    }
+}
