@@ -65,7 +65,7 @@ def resolve_pi05_tactics(
 ) -> Path | None:
     """Resolve explicit, checkpoint-local, then source-tree PI0.5 tactics."""
     kind = device.partition(":")[0].lower()
-    if device == "cpu" or kind in ("dcu", "maca"):
+    if device == "cpu" or kind in ("dcu", "maca", "iluvatar"):
         if override is not None:
             target = "CPU reference" if device == "cpu" else kind.upper()
             raise ValueError(f"PI0.5 {target} does not use CUDA tactics")

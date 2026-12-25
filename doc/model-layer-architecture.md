@@ -32,7 +32,7 @@ apxinf-model
   architecture, weights, schedules and execution orchestration
                          |
                          v
-apxinf-cpu / apxinf-cuda-new / apxinf-hip / apxinf-dcu / apxinf-mlx
+apxinf-cpu / apxinf-cuda-new / apxinf-hip / apxinf-dcu / apxinf-maca / apxinf-iluvatar / apxinf-mlx
   model-neutral operators, kernel APIs
                          |
                          v
@@ -397,6 +397,7 @@ renamed as part of unrelated work.
 | WallOSS / `VlaRuntime` | `model/` (`WallossModel` + `ModelVariant` over BF16 and dynamic FP8, `blocks/`), `model_runner/` (`WallossModelRunner`, `prepare.rs`: explicit preparation policy/status, capture during preparation, one implicit plan replaced on shape change), `weights/`; per-request grids via `VlaMetadata::image_grid_thw` kept in the family's plan key; model-reported workspace backed by the config-only `workspace.rs` budget; rejected host requests preserve the cached plan; `check_walloss_module_boundaries.py`. See [WallOSS](walloss.md). |
 | PI0.5 on DCU / `VlaRuntime` | `dcu_pi05/` owns the checkpoint, BF16 weights, model blocks and prepared runner. `apxinf-dcu` owns DTK buffers, graph capture and attention selection on Hygon BW. See [PI0.5 on DCU](dcu-pi05.md). |
 | PI0.5 on MXMACA / `VlaRuntime` | In [`maca_pi05/`](../crates/apxinf-model/src/maca_pi05/), `model.rs` sequences vision, prefix KV and flow steps. `model/blocks/bf16.rs` implements the layers. `runner/prepare.rs` sizes and allocates fixed buffers and `runner.rs` owns capture and replay. [`apxinf-maca`](../crates/apxinf-maca/) owns streams, buffers, mcBLAS, mcFlashAttn and MACA kernels. See [build and checks](maca-pi05.md). |
+| PI0.5 on Iluvatar CoreX / `VlaRuntime` | In [`iluvatar_pi05/`](../crates/apxinf-model/src/iluvatar_pi05/), `model.rs` sequences vision, prefix KV and flow steps. `model/blocks/bf16.rs` implements the layers. `runner/prepare.rs` sizes and allocates fixed buffers and `runner.rs` owns capture and replay. [`apxinf-iluvatar`](../crates/apxinf-iluvatar/) owns streams, buffers, COREX cuBLAS, optional `cuinfer` FMHA and native kernels. See [build and checks](iluvatar-pi05.md). |
 | GR00T / `VlaRuntime` | Existing `vla_runtime.rs`, `executor.rs`, precision runtime/executor files and private `backbone/`; not migrated to PI0.5's explicit preparation contract |
 | GR00T on HIP / `VlaRuntime` | `hip_gr00t/` in the PI0.5 layout (`model/`, `model_runner/`, `weights/`); `ModelVariant` dispatch over a `Blocks` seam, audited workspace requirements, `EmbodimentSource` outliving upload, execution-policy-driven capture with graph replay; `check_hip_gr00t_module_boundaries.py` applies the PI0.5 rule set. See [HIP port](hip-gr00t.md) |
 | Llama, Qwen3-VL / `LlmTrait` | Existing `general.rs` and family-specific state/decode graph paths; shared autoregressive generation remains in `LlmTrait`, not the VLA runner |

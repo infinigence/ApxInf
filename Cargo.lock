@@ -172,6 +172,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "apxinf-iluvatar"
+version = "0.1.0"
+dependencies = [
+ "apxinf-core",
+ "apxinf-cpu",
+]
+
+[[package]]
 name = "apxinf-loader"
 version = "0.1.0"
 dependencies = [
@@ -214,6 +222,7 @@ dependencies = [
  "apxinf-cuda-new",
  "apxinf-dcu",
  "apxinf-hip",
+ "apxinf-iluvatar",
  "apxinf-loader",
  "apxinf-maca",
  "apxinf-mlx",
