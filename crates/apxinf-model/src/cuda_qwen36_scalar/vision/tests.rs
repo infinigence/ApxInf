@@ -56,6 +56,16 @@ fn visual_tensors(checkpoint: &Path) -> Result<HashMap<String, Tensor>> {
 #[test]
 #[ignore = "requires real Qwen3.6-35B-A3B visual weights and CUDA"]
 fn real_visual_encoder_cache_graph_and_output_ownership() -> Result<()> {
+    check_encoder(DType::BF16)
+}
+
+#[test]
+#[ignore = "requires real Qwen3.6-35B-A3B visual weights and CUDA"]
+fn real_fp16_visual_encoder_cache_graph_and_output_ownership() -> Result<()> {
+    check_encoder(DType::F16)
+}
+
+fn check_encoder(dtype: DType) -> Result<()> {
     let path = std::path::PathBuf::from(
         std::env::var("APXINF_QWEN35_MODEL").expect("existing checkpoint path"),
     );
@@ -66,10 +76,11 @@ fn real_visual_encoder_cache_graph_and_output_ownership() -> Result<()> {
     let ctx =
         Arc::new(CudaContext::new_with_recipe_options(0, true, Some(recipe)).map_err(Error::Cuda)?);
     let tensors = visual_tensors(&path)?;
-    let mut encoder = Qwen35VisionEncoder::from_visual_tensors(
+    let mut encoder = Qwen35VisionEncoder::with_storage(
         ctx.clone(),
         &config,
         &tensors,
+        dtype,
         DEFAULT_ENCODER_CACHE_LIMITS,
     )?;
     drop(tensors);
@@ -89,6 +100,7 @@ fn real_visual_encoder_cache_graph_and_output_ownership() -> Result<()> {
     let initial = ab.storage().as_cpu().unwrap().to_vec();
     let first = encoder.encode(&ab, &grids[..2])?;
     let output_ptr = first.storage().as_gpu().unwrap().ptr();
+    assert_eq!(first.dtype(), dtype);
     assert_eq!(first.shape().dims(), [3, 2048]);
     let first_bytes = read(first)?;
     assert!(transfers::to_cpu(first)?
@@ -105,7 +117,12 @@ fn real_visual_encoder_cache_graph_and_output_ownership() -> Result<()> {
     // Public output mutation must not poison immutable retained features.
     let zeros = upload(
         &ctx,
-        &Tensor::from_bf16(vec![3, 2048], &vec![half::bf16::ZERO; 3 * 2048])?,
+        &Tensor::from_raw(
+            Shape::new(vec![3, 2048]),
+            dtype,
+            Device::Cpu,
+            vec![0; 3 * 2048 * 2],
+        )?,
     )?;
     let hit = encoder.encode(&ab, &grids[..2])?;
     transfers::copy_cuda_to_cuda(&ctx, &zeros, hit)?;
@@ -115,7 +132,7 @@ fn real_visual_encoder_cache_graph_and_output_ownership() -> Result<()> {
     assert_eq!(retained.storage().as_gpu().unwrap().ptr(), output_ptr);
     let snapshot = apxinf_cuda_new::CudaBuffer::alloc(retained.size_in_bytes(), ctx.device_id())
         .map_err(Error::Cuda)?
-        .as_tensor(retained.shape().clone(), DType::BF16)
+        .as_tensor(retained.shape().clone(), dtype)
         .map_err(Error::Cuda)?;
     transfers::copy_cuda_to_cuda(&ctx, retained, &snapshot)?;
     ctx.synchronize().map_err(Error::Cuda)?;
@@ -142,7 +159,7 @@ fn real_visual_encoder_cache_graph_and_output_ownership() -> Result<()> {
     assert_eq!(encoder.cache_info().cache.bytes, 0);
     assert_eq!(read(encoder.encode(&abc, &grids)?)?, actual);
     // Exact eager/captured parity with identical prepared resources.
-    let staged = vision::upload_pixels(&ctx, &abc)?;
+    let staged = vision::upload_pixels(&ctx, &abc, dtype)?;
     let (scratch, phase) = encoder.session_for_test();
     vision::stage(&ctx, scratch, &staged)?;
     phase.run(|| vision::traverse(encoder.weights_for_test(), &ctx, scratch, &grids))?;
@@ -274,7 +291,10 @@ fn real_visual_encoder_cache_graph_and_output_ownership() -> Result<()> {
             )
             .unwrap();
             std::fs::write(
-                directory.join(format!("{name}-features.bf16")),
+                directory.join(format!(
+                    "{name}-features.{}",
+                    if dtype == DType::F16 { "f16" } else { "bf16" }
+                )),
                 read(output)?,
             )
             .unwrap();
@@ -294,6 +314,17 @@ fn real_visual_encoder_cache_graph_and_output_ownership() -> Result<()> {
     assert_eq!(encoder.cache_info().encoded_images, before + 1);
     assert_eq!(encoder.cache_info().cache.entries, 1);
     encoder.simulate_cache_copy_oom = false;
+    if dtype == DType::F16 {
+        // Same canonical pixels supplied as host F32 or device F16 must yield
+        // identical features. This check runs after the LRU assertions.
+        let floats = ab.to_f32_vec()?;
+        let input = Tensor::from_f32(ab.shape().clone(), &floats)?;
+        let halves: Vec<_> = floats.iter().copied().map(half::f16::from_f32).collect();
+        let half = Tensor::from_f16(ab.shape().clone(), &halves)?;
+        let gpu = upload(&ctx, &half)?;
+        let host_features = read(encoder.encode(&input, &grids[..2])?)?;
+        assert_eq!(read(encoder.encode(&gpu, &grids[..2])?)?, host_features);
+    }
     drop(encoder);
     assert_eq!(
         read(&retained)?,

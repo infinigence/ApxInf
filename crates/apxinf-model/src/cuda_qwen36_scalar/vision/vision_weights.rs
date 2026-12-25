@@ -28,6 +28,8 @@ pub(crate) struct VisionBlockWeights {
 pub(crate) enum PatchProjection {
     /// Checkpoint order [Cout, Cin, depth, height, width].
     Convolution { weight: Tensor, frequencies: Tensor },
+    /// Non-overlapping patches are already flattened in checkpoint order.
+    LinearF16(Tensor),
     /// Spatial-major patch projection, with channels padded to four.
     OrderedGemm(Tensor),
 }
@@ -69,23 +71,40 @@ fn upload(ctx: &CudaContext, tensor: &Tensor) -> Result<Tensor> {
         .map_err(Error::Cuda)
 }
 
-fn upload_named(
-    ctx: &CudaContext,
-    tensors: &HashMap<String, Tensor>,
-    name: &str,
-) -> Result<Tensor> {
-    upload(ctx, get(tensors, name)?)
-}
-
 impl VisionWeights {
     pub(crate) fn load(
         tensors: &HashMap<String, Tensor>,
         ctx: &CudaContext,
         convolution: bool,
+        dtype: DType,
     ) -> Result<Self> {
         validate_weights(tensors)?;
+        let weight = |name: &str| -> Result<Tensor> {
+            let src = get(tensors, name)?;
+            if dtype == DType::BF16 {
+                return upload(ctx, src);
+            }
+            let bf16 = upload(ctx, src)?;
+            let dst = apxinf_cuda_new::CudaBuffer::alloc(src.size_in_bytes(), ctx.device_id())
+                .map_err(Error::Cuda)?
+                .as_tensor(src.shape().clone(), DType::F16)
+                .map_err(Error::Cuda)?;
+            apxinf_cuda_new::ops::cast(ctx, &bf16, &dst)?;
+            ctx.synchronize().map_err(Error::Cuda)?;
+            Ok(dst)
+        };
         let patch = get(tensors, "model.visual.patch_embed.proj.weight")?;
-        let patch = if convolution {
+        let patch = if dtype == DType::F16 {
+            PatchProjection::LinearF16(weight("model.visual.patch_embed.proj.weight")?.reshape(
+                vec![
+                    VISION_HIDDEN,
+                    VISION_CHANNELS
+                        * VISION_TEMPORAL_PATCH_SIZE
+                        * VISION_PATCH_SIZE
+                        * VISION_PATCH_SIZE,
+                ],
+            )?)
+        } else if convolution {
             let half = VISION_HEAD_DIM / 2;
             let frequencies: Vec<f32> = (0..half / 2)
                 .map(|i| 1.0 / 10_000.0f32.powf((2 * i) as f32 / half as f32))
@@ -120,35 +139,32 @@ impl VisionWeights {
         for index in 0..VISION_DEPTH {
             let prefix = format!("model.visual.blocks.{index}");
             blocks.push(VisionBlockWeights {
-                norm1_w: upload_named(ctx, tensors, &format!("{prefix}.norm1.weight"))?,
-                norm1_b: upload_named(ctx, tensors, &format!("{prefix}.norm1.bias"))?,
-                qkv_w: upload_named(ctx, tensors, &format!("{prefix}.attn.qkv.weight"))?,
-                qkv_b: upload_named(ctx, tensors, &format!("{prefix}.attn.qkv.bias"))?,
-                proj_w: upload_named(ctx, tensors, &format!("{prefix}.attn.proj.weight"))?,
-                proj_b: upload_named(ctx, tensors, &format!("{prefix}.attn.proj.bias"))?,
-                norm2_w: upload_named(ctx, tensors, &format!("{prefix}.norm2.weight"))?,
-                norm2_b: upload_named(ctx, tensors, &format!("{prefix}.norm2.bias"))?,
-                fc1_w: upload_named(ctx, tensors, &format!("{prefix}.mlp.linear_fc1.weight"))?,
-                fc1_b: upload_named(ctx, tensors, &format!("{prefix}.mlp.linear_fc1.bias"))?,
-                fc2_w: upload_named(ctx, tensors, &format!("{prefix}.mlp.linear_fc2.weight"))?,
-                fc2_b: upload_named(ctx, tensors, &format!("{prefix}.mlp.linear_fc2.bias"))?,
+                norm1_w: weight(&format!("{prefix}.norm1.weight"))?,
+                norm1_b: weight(&format!("{prefix}.norm1.bias"))?,
+                qkv_w: weight(&format!("{prefix}.attn.qkv.weight"))?,
+                qkv_b: weight(&format!("{prefix}.attn.qkv.bias"))?,
+                proj_w: weight(&format!("{prefix}.attn.proj.weight"))?,
+                proj_b: weight(&format!("{prefix}.attn.proj.bias"))?,
+                norm2_w: weight(&format!("{prefix}.norm2.weight"))?,
+                norm2_b: weight(&format!("{prefix}.norm2.bias"))?,
+                fc1_w: weight(&format!("{prefix}.mlp.linear_fc1.weight"))?,
+                fc1_b: weight(&format!("{prefix}.mlp.linear_fc1.bias"))?,
+                fc2_w: weight(&format!("{prefix}.mlp.linear_fc2.weight"))?,
+                fc2_b: weight(&format!("{prefix}.mlp.linear_fc2.bias"))?,
             });
         }
 
-        let merger_fc1 = get(tensors, "model.visual.merger.linear_fc1.weight")?;
-        let merger_fc2 = get(tensors, "model.visual.merger.linear_fc2.weight")?;
-
         Ok(Self {
             patch,
-            patch_b: upload_named(ctx, tensors, "model.visual.patch_embed.proj.bias")?,
-            pos_embed: upload_named(ctx, tensors, "model.visual.pos_embed.weight")?,
+            patch_b: weight("model.visual.patch_embed.proj.bias")?,
+            pos_embed: weight("model.visual.pos_embed.weight")?,
             blocks,
-            merger_norm_w: upload_named(ctx, tensors, "model.visual.merger.norm.weight")?,
-            merger_norm_b: upload_named(ctx, tensors, "model.visual.merger.norm.bias")?,
-            merger_fc1_w: upload(ctx, merger_fc1)?,
-            merger_fc1_b: upload_named(ctx, tensors, "model.visual.merger.linear_fc1.bias")?,
-            merger_fc2_w: upload(ctx, merger_fc2)?,
-            merger_fc2_b: upload_named(ctx, tensors, "model.visual.merger.linear_fc2.bias")?,
+            merger_norm_w: weight("model.visual.merger.norm.weight")?,
+            merger_norm_b: weight("model.visual.merger.norm.bias")?,
+            merger_fc1_w: weight("model.visual.merger.linear_fc1.weight")?,
+            merger_fc1_b: weight("model.visual.merger.linear_fc1.bias")?,
+            merger_fc2_w: weight("model.visual.merger.linear_fc2.weight")?,
+            merger_fc2_b: weight("model.visual.merger.linear_fc2.bias")?,
         })
     }
 }

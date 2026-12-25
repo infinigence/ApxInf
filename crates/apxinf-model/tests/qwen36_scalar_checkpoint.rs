@@ -33,7 +33,7 @@ fn scalar_generate_capacity_cancel_and_retry() {
     };
     let mut model = AutoModel::load_model(Device::Cuda(0), path, &options).unwrap();
     if options.model_variant.as_deref() == Some("fp16") {
-        assert!(!model.text_capabilities().unwrap().image);
+        assert!(model.text_capabilities().unwrap().image);
     }
     let mut seed = 0x35A3_BF04_4096_0001u64;
     let ids: Vec<_> = (0..128)

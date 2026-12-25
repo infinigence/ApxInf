@@ -17,6 +17,8 @@ pub enum QuantizationSemantic {
     CastBf16ToF32,
     /// Shape-preserving F32 to BF16 conversion.
     CastF32ToBf16,
+    /// Shape-preserving F32 to F16 conversion.
+    CastF32ToF16,
     /// E4M3 to BF16 with one positive, pre-calibrated dequantization scale.
     FixedScaleE4m3ToBf16,
     /// Keep the leading columns of a contiguous BF16 matrix.
@@ -40,6 +42,7 @@ impl QuantizationSemantic {
             Self::CastBf16ToF16 => 10,
             Self::CastBf16ToF32 => 5,
             Self::CastF32ToBf16 => 6,
+            Self::CastF32ToF16 => 11,
             Self::FixedScaleE4m3ToBf16 => 9,
             Self::SliceColumnsBf16 => 3,
             Self::RowwiseI8 => 4,
@@ -158,6 +161,7 @@ pub(crate) fn normalize(ctx: &CudaContext, args: QuantizationArgs<'_>) -> Result
         | QuantizationSemantic::CastF16ToBf16
         | QuantizationSemantic::CastBf16ToF16
         | QuantizationSemantic::CastBf16ToF32
+        | QuantizationSemantic::CastF32ToF16
         | QuantizationSemantic::CastF32ToBf16 => {
             if args.input.shape() != args.out.shape() {
                 return Err(invalid(
@@ -195,6 +199,7 @@ pub(crate) fn normalize(ctx: &CudaContext, args: QuantizationArgs<'_>) -> Result
         QuantizationSemantic::CastF16ToBf16 => (DType::F16, DType::BF16),
         QuantizationSemantic::CastBf16ToF16 => (DType::BF16, DType::F16),
         QuantizationSemantic::CastBf16ToF32 => (DType::BF16, DType::F32),
+        QuantizationSemantic::CastF32ToF16 => (DType::F32, DType::F16),
         QuantizationSemantic::CastF32ToBf16 => (DType::F32, DType::BF16),
         QuantizationSemantic::SliceColumnsBf16 => {
             if output_cols > input_cols {
@@ -210,7 +215,9 @@ pub(crate) fn normalize(ctx: &CudaContext, args: QuantizationArgs<'_>) -> Result
         }
         QuantizationSemantic::RotateRowwiseI8 => {
             if output_cols != input_cols {
-                return Err(invalid("rotated rowwise INT8 output shape must match input"));
+                return Err(invalid(
+                    "rotated rowwise INT8 output shape must match input",
+                ));
             }
             (DType::BF16, DType::I8)
         }
@@ -231,7 +238,10 @@ pub(crate) fn normalize(ctx: &CudaContext, args: QuantizationArgs<'_>) -> Result
             "rotated rowwise INT8 width must be a multiple of 256",
         ));
     }
-    if matches!(semantic, QuantizationSemantic::FixedScaleE4m3 | QuantizationSemantic::FixedScaleE4m3ToBf16) {
+    if matches!(
+        semantic,
+        QuantizationSemantic::FixedScaleE4m3 | QuantizationSemantic::FixedScaleE4m3ToBf16
+    ) {
         if !(args.scale.is_finite() && args.scale > 0.0) {
             return Err(invalid("fixed E4M3 scale must be finite and positive"));
         }

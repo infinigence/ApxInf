@@ -152,14 +152,15 @@ cudaError_t launch_cast_bf16_f32(
   return cudaGetLastError();
 }
 
-cudaError_t launch_cast_f32_bf16(
+template<class T>
+cudaError_t launch_cast_f32(
     const void* input, void* output, int64_t count, cudaStream_t stream) {
   if (input == nullptr || output == nullptr || count <= 0)
     return cudaErrorInvalidValue;
   int blocks = static_cast<int>((count + 255) / 256);
   blocks = blocks > 4096 ? 4096 : blocks;
-  cast_f32_bf16_kernel<<<blocks, 256, 0, stream>>>(
-      static_cast<const float*>(input), static_cast<__nv_bfloat16*>(output), count);
+  cast_f32_kernel<<<blocks, 256, 0, stream>>>(
+      static_cast<const float*>(input), static_cast<T*>(output), count);
   return cudaGetLastError();
 }
 
@@ -247,7 +248,7 @@ void validate_recorded_alignment(const void* pointer, uint32_t alignment,
 
 void validate_spec(const apxinf_quantization_spec_t& spec) {
   if (spec.version != APXINF_QUANTIZATION_SPEC_VERSION ||
-      spec.semantic > APXINF_QUANTIZATION_SEMANTIC_CAST_BF16_F16 ||
+      spec.semantic > APXINF_QUANTIZATION_SEMANTIC_CAST_F32_F16 ||
       spec.scale_dtype != APXINF_DTYPE_F32 || spec.rows <= 0 ||
       spec.input_cols <= 0 || spec.output_cols <= 0 ||
       spec.rows > INT32_MAX || spec.input_cols > INT32_MAX ||
@@ -310,12 +311,14 @@ void validate_spec(const apxinf_quantization_spec_t& spec) {
                       "invalid BF16-to-F32 cast Spec");
       }
       break;
+    case APXINF_QUANTIZATION_SEMANTIC_CAST_F32_F16:
     case APXINF_QUANTIZATION_SEMANTIC_CAST_F32_BF16:
       if (spec.input_dtype != APXINF_DTYPE_F32 ||
-          spec.output_dtype != APXINF_DTYPE_BF16 ||
+          spec.output_dtype != (spec.semantic == APXINF_QUANTIZATION_SEMANTIC_CAST_F32_F16
+                                    ? APXINF_DTYPE_F16 : APXINF_DTYPE_BF16) ||
           spec.input_cols != spec.output_cols) {
         throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
-                      "invalid F32-to-BF16 cast Spec");
+                      "invalid F32-to-half cast Spec");
       }
       break;
     case APXINF_QUANTIZATION_SEMANTIC_DEQUANT_E4M3_BF16:
@@ -430,7 +433,10 @@ cudaError_t launch(const apxinf_runtime& runtime,
       return launch_cast_bf16_f32(
           bindings.input, bindings.output, input_count, stream);
     case APXINF_QUANTIZATION_SEMANTIC_CAST_F32_BF16:
-      return launch_cast_f32_bf16(
+      return launch_cast_f32<__nv_bfloat16>(
+          bindings.input, bindings.output, input_count, stream);
+    case APXINF_QUANTIZATION_SEMANTIC_CAST_F32_F16:
+      return launch_cast_f32<__half>(
           bindings.input, bindings.output, input_count, stream);
     case APXINF_QUANTIZATION_SEMANTIC_DEQUANT_E4M3_BF16:
       return launch_dequantize_e4m3_bf16(

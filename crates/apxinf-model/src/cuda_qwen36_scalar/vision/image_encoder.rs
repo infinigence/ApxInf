@@ -62,9 +62,22 @@ impl Qwen35VisionEncoder {
         tensors: &HashMap<String, Tensor>,
         limits: CacheLimits,
     ) -> Result<Self> {
-        let convolution = apxinf_cuda_new::ops::patch_conv3d_available(&ctx);
+        Self::with_storage(ctx, config, tensors, DType::BF16, limits)
+    }
+
+    pub(crate) fn with_storage(
+        ctx: Arc<CudaContext>,
+        config: &VisionConfig,
+        tensors: &HashMap<String, Tensor>,
+        dtype: DType,
+        limits: CacheLimits,
+    ) -> Result<Self> {
+        if !matches!(dtype, DType::BF16 | DType::F16) {
+            return Err(Error::Contract("vision storage must be BF16 or F16"));
+        }
+        let convolution = dtype == DType::BF16 && ops::patch_conv3d_available(&ctx);
         config.validate()?;
-        let weights = VisionWeights::load(tensors, &ctx, convolution)?;
+        let weights = VisionWeights::load(tensors, &ctx, convolution, dtype)?;
         ctx.synchronize().map_err(Error::Cuda)?;
         Ok(Self {
             ctx,
@@ -118,7 +131,7 @@ impl Qwen35VisionEncoder {
         grids: &[[u32; 3]],
         destination: Option<&Tensor>,
     ) -> Result<Tensor> {
-        let pixels = vision::upload_pixels(ctx, pixels)?;
+        let pixels = vision::upload_pixels(ctx, pixels, self.weights.patch_b.dtype())?;
         let reuse = self.session.as_ref().is_some_and(|profile| {
             profile.scratch.matches_grids(grids) && profile.scratch.direct == destination.is_some()
         });
@@ -146,7 +159,7 @@ impl Qwen35VisionEncoder {
         Ok(vision::output(&self.session.as_ref().unwrap().scratch))
     }
 
-    /// Encode ordered canonical BF16/F32 patches, reusing old image features.
+    /// Encode ordered canonical F16/BF16/F32 patches, reusing old image features.
     /// The next encode can overwrite this view. Finish using it first, including
     /// work on other streams. To keep a result, copy its data before the next
     /// call. Cloning a GPU Tensor only shares its storage.
@@ -186,7 +199,9 @@ impl Qwen35VisionEncoder {
             ctx.synchronize().map_err(Error::Cuda)?;
             self.session = None;
         }
-        let result = self.output.reserve(ctx, rows, VISION_OUT_HIDDEN)?;
+        let result =
+            self.output
+                .reserve_half(ctx, rows, VISION_OUT_HIDDEN, self.weights.patch_b.dtype())?;
         let Some(keys) = keys else {
             self.run(ctx, pixels, grids, Some(&result))?;
             return Ok(());
@@ -259,7 +274,7 @@ impl Qwen35VisionEncoder {
                 return Ok(None);
             };
             let owned = buffer
-                .as_tensor(source.shape().clone(), DType::BF16)
+                .as_tensor(source.shape().clone(), source.dtype())
                 .map_err(Error::Cuda)?;
             transfers::copy_cuda_to_cuda(ctx, source, &owned)?;
             ctx.synchronize().map_err(Error::Cuda)?;

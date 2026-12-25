@@ -11,6 +11,13 @@ unsafe extern "C" {
         scratch_bytes: usize,
         digest: *mut c_void,
     ) -> i32;
+    pub(crate) fn apxinf_tensor_nonfinite_f16(
+        runtime: Runtime,
+        stream: CudaStream,
+        input: *const c_void,
+        elements: usize,
+        flag: *mut c_void,
+    ) -> i32;
     pub(crate) fn apxinf_tensor_nonfinite(
         runtime: Runtime,
         stream: CudaStream,

@@ -110,14 +110,18 @@ __global__ void sha256_chunks(const uint8_t* input, size_t bytes, uint32_t* outp
   }
 }
 
-template<int ElementBytes>
+template<int ElementBytes, bool Half = false>
 __global__ void flag_nonfinite(const uint8_t* input, size_t elements, uint32_t* flag) {
   bool invalid = false;
   for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
        i < elements; i += size_t(gridDim.x) * blockDim.x) {
     const auto* value = input + i * ElementBytes;
-    invalid |= (value[ElementBytes - 1] & 0x7f) == 0x7f &&
-               (value[ElementBytes - 2] & 0x80) != 0;
+    if constexpr (Half) {
+      invalid |= (value[1] & 0x7c) == 0x7c;
+    } else {
+      invalid |= (value[ElementBytes - 1] & 0x7f) == 0x7f &&
+                 (value[ElementBytes - 2] & 0x80) != 0;
+    }
   }
   if (__syncthreads_or(invalid) && threadIdx.x == 0) atomicOr(flag, 1u);
 }

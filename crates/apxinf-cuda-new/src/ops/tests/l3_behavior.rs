@@ -1296,6 +1296,7 @@ fn quantization_rejects_packed_fp4_input() {
         (QuantizationSemantic::CastF16ToBf16, DType::BF16),
         (QuantizationSemantic::CastBf16ToF32, DType::F32),
         (QuantizationSemantic::CastF32ToBf16, DType::BF16),
+        (QuantizationSemantic::CastF32ToF16, DType::F16),
         (QuantizationSemantic::SliceColumnsBf16, DType::BF16),
         (QuantizationSemantic::RowwiseI8, DType::I8),
         (QuantizationSemantic::RotateRowwiseI8, DType::I8),
@@ -1361,6 +1362,13 @@ fn quantization_casts_f32_to_bf16_with_rounding() {
         .map(|value| bf16::from_f32(*value).to_f32())
         .collect::<Vec<_>>();
     assert_eq!(values(&output), expected);
+
+    // A direct conversion preserves precision that staging through BF16 loses.
+    let half_out = zeros_tensor(0, vec![1, source.len()], DType::F16);
+    crate::ops::cast(&ctx, &input, &half_out).unwrap();
+    ctx.synchronize().unwrap();
+    let actual = crate::transfers::to_cpu(&half_out).unwrap();
+    assert_eq!(actual.as_f16().unwrap(), &source.map(half::f16::from_f32));
 }
 
 #[test]

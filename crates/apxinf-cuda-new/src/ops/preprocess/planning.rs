@@ -38,7 +38,7 @@ pub fn vision_position(ctx: &CudaContext, args: VisionPositionArgs<'_>) -> Resul
 }
 
 /// Bilinear position interpolation with separately rounded F32 tap weights,
-/// products, and left-to-right four-tap summation before BF16 output.
+/// products, and left-to-right four-tap summation before BF16 or F16 output.
 pub fn vision_position_staged(ctx: &CudaContext, args: VisionPositionArgs<'_>) -> Result<()> {
     vision_position_impl(ctx, args, true)
 }
@@ -83,8 +83,13 @@ fn vision_position_impl(
             .map_err(|_| invalid("vision position dimension exceeds native limits"))?;
     }
 
-    let table = tensor_storage(ctx, args.table, DType::BF16, table_dims)?;
-    let embeddings = tensor_storage(ctx, args.embeddings, DType::BF16, &[tokens, hidden])?;
+    let dtype = if staged && args.table.dtype() == DType::F16 {
+        DType::F16
+    } else {
+        DType::BF16
+    };
+    let table = tensor_storage(ctx, args.table, dtype, table_dims)?;
+    let embeddings = tensor_storage(ctx, args.embeddings, dtype, &[tokens, hidden])?;
     let position_ids = tensor_storage(ctx, args.position_ids, DType::I32, &[tokens, 2])?;
     if storage_ranges_overlap(&table, &embeddings)
         || storage_ranges_overlap(&table, &position_ids)
@@ -100,7 +105,9 @@ fn vision_position_impl(
     for buffer in [&table, &embeddings, &position_ids] {
         crate::workspace::retain_buffer(buffer);
     }
-    let launch = if staged {
+    let launch = if dtype == DType::F16 {
+        preprocess_abi::apxinf_preprocess_vision_position_staged_f16
+    } else if staged {
         preprocess_abi::apxinf_preprocess_vision_position_staged_bf16
     } else {
         preprocess_abi::apxinf_preprocess_vision_position_bf16

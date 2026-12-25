@@ -48,7 +48,8 @@ extern "C" cudaError_t apxinf_preprocess_flow_update_f32(
   return cudaGetLastError();
 }
 
-extern "C" cudaError_t apxinf_preprocess_vision_position_bf16(
+template <bool Staged, class T>
+static cudaError_t launch_position(
     const void* table, void* embeddings, void* position_ids,
     int source_side, int height, int width, int hidden, int merge_size,
     cudaStream_t stream) {
@@ -60,33 +61,36 @@ extern "C" cudaError_t apxinf_preprocess_vision_position_bf16(
     return cudaErrorInvalidValue;
   }
   const int tokens = height * width;
-  vision_position_kernel<false><<<tokens, 256, 0, stream>>>(
-      static_cast<const __nv_bfloat16*>(table),
-      static_cast<__nv_bfloat16*>(embeddings),
+  vision_position_kernel<Staged><<<tokens, 256, 0, stream>>>(
+      static_cast<const T*>(table),
+      static_cast<T*>(embeddings),
       static_cast<int32_t*>(position_ids), source_side, height, width, hidden,
       merge_size);
   return cudaGetLastError();
 }
 
+extern "C" cudaError_t apxinf_preprocess_vision_position_bf16(
+    const void* table, void* embeddings, void* position_ids,
+    int source_side, int height, int width, int hidden, int merge_size,
+    cudaStream_t stream) {
+  return launch_position<false, __nv_bfloat16>(table, embeddings, position_ids,
+      source_side, height, width, hidden, merge_size, stream);
+}
 
 extern "C" cudaError_t apxinf_preprocess_vision_position_staged_bf16(
     const void* table, void* embeddings, void* position_ids,
     int source_side, int height, int width, int hidden, int merge_size,
     cudaStream_t stream) {
-  if (table == nullptr || embeddings == nullptr || position_ids == nullptr ||
-      source_side <= 0 || height <= 0 || width <= 0 || hidden <= 0 ||
-      merge_size <= 0 || height % merge_size != 0 ||
-      width % merge_size != 0 ||
-      height > std::numeric_limits<int>::max() / width) {
-    return cudaErrorInvalidValue;
-  }
-  const int tokens = height * width;
-  vision_position_kernel<true><<<tokens, 256, 0, stream>>>(
-      static_cast<const __nv_bfloat16*>(table),
-      static_cast<__nv_bfloat16*>(embeddings),
-      static_cast<int32_t*>(position_ids), source_side, height, width, hidden,
-      merge_size);
-  return cudaGetLastError();
+  return launch_position<true, __nv_bfloat16>(table, embeddings, position_ids,
+      source_side, height, width, hidden, merge_size, stream);
+}
+
+extern "C" cudaError_t apxinf_preprocess_vision_position_staged_f16(
+    const void* table, void* embeddings, void* position_ids,
+    int source_side, int height, int width, int hidden, int merge_size,
+    cudaStream_t stream) {
+  return launch_position<true, __half>(table, embeddings, position_ids,
+      source_side, height, width, hidden, merge_size, stream);
 }
 
 extern "C" cudaError_t apxinf_preprocess_transpose_pad_channels_bf16(const void* input,void* output,

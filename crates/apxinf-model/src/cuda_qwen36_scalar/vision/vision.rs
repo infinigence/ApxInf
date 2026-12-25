@@ -1,7 +1,7 @@
-//! Native BF16 Qwen3.5 vision tower and image-embedding injection.
+//! Native FP16/BF16 Qwen3.5 vision tower and image-embedding injection.
 //!
 //! Processor output packs ordered static images as canonical
-//! `[patches, 1536]` F32/BF16 plus `grid_thw`, whose `t` must be 1.
+//! `[patches, 1536]` F32/BF16/F16 plus `grid_thw`, whose `t` must be 1.
 //! Segmented attention keeps patches from different images independent.
 //!
 //! All per-request tower computation remains on CUDA. One fused kernel
@@ -44,7 +44,7 @@ fn device_tensor(ctx: &CudaContext, dims: &[usize], dtype: DType) -> Result<Tens
         .map_err(Error::Cuda)
 }
 
-pub(crate) fn upload_pixels(ctx: &CudaContext, pixels: &Tensor) -> Result<Tensor> {
+pub(crate) fn upload_pixels(ctx: &CudaContext, pixels: &Tensor, dtype: DType) -> Result<Tensor> {
     let on_device = if pixels.device() != Device::Cuda(ctx.device_id()) {
         let host = pixels
             .storage()
@@ -61,25 +61,12 @@ pub(crate) fn upload_pixels(ctx: &CudaContext, pixels: &Tensor) -> Result<Tensor
     } else {
         pixels.clone()
     };
-    match on_device.dtype() {
-        DType::BF16 => Ok(on_device),
-        DType::F32 => {
-            let dims = on_device.shape().dims().to_vec();
-            let mut out = device_tensor(ctx, &dims, DType::BF16)?;
-            ops::quantization(
-                ctx,
-                ops::QuantizationArgs::new(
-                    ops::QuantizationSemantic::CastF32ToBf16,
-                    &on_device,
-                    &mut out,
-                ),
-            )?;
-            Ok(out)
-        }
-        dtype => Err(Error::Other(format!(
-            "cuda_qwen35moe image pixel_values must be f32 or bf16, got {dtype}"
-        ))),
+    if on_device.dtype() == dtype {
+        return Ok(on_device);
     }
+    let out = device_tensor(ctx, on_device.shape().dims(), dtype)?;
+    ops::cast(ctx, &on_device, &out)?;
+    Ok(out)
 }
 
 /// One complete GPU-only traversal; the runner owns preparation/capture.
@@ -93,7 +80,7 @@ pub(crate) fn traverse(
     if scratch.grids != plan.grids {
         return Err(Error::Other("Qwen35 vision profile/grid mismatch".into()));
     }
-    if scratch.attention.is_some() {
+    if !matches!(weights.patch, PatchProjection::OrderedGemm(_)) {
         for (index, &[_, height, width]) in plan.grids.iter().enumerate() {
             let start = plan.offsets[index] as usize;
             let count = (plan.offsets[index + 1] - plan.offsets[index]) as usize;
@@ -104,7 +91,7 @@ pub(crate) fn traverse(
                 scratch,
                 &row_slice(&scratch.pixels, start, count)?,
                 &[],
-                Some(&scratch.patch_convolutions[index]),
+                scratch.patch_convolutions.get(index),
                 &row_slice(&scratch.merger_out, start / 4, count / 4)?,
             )?;
         }
@@ -246,10 +233,10 @@ impl VisionScratch {
             )));
         }
         let merged = patches / factor;
-        let gpu_math = matches!(&weights.patch, PatchProjection::Convolution { .. });
+        let per_image = !matches!(weights.patch, PatchProjection::OrderedGemm(_));
         // Every image uses its own logical shape to keep cache results
         // invariant to request packing. All images reuse one tower workspace.
-        let work_rows = if gpu_math {
+        let work_rows = if per_image {
             offsets
                 .windows(2)
                 .map(|p| (p[1] - p[0]) as usize)
@@ -260,7 +247,7 @@ impl VisionScratch {
         };
         let rows = [work_rows, VISION_HIDDEN];
         let work_merged = work_rows / factor;
-        let bf16 = DType::BF16;
+        let storage = weights.patch_b.dtype();
         let mut scratch = Self {
             direct: destination.is_some(),
             grids: grids.to_vec(),
@@ -274,9 +261,9 @@ impl VisionScratch {
                         * VISION_PATCH_SIZE
                         * VISION_PATCH_SIZE,
                 ],
-                bf16,
+                storage,
             )?,
-            packed_pixels: if gpu_math {
+            packed_pixels: if per_image {
                 None
             } else {
                 Some(device_tensor(
@@ -285,36 +272,36 @@ impl VisionScratch {
                         patches,
                         VISION_TEMPORAL_PATCH_SIZE * VISION_PATCH_SIZE * VISION_PATCH_SIZE * 4,
                     ],
-                    bf16,
+                    storage,
                 )?)
             },
             patch_convolutions: Vec::new(),
             attention: None,
-            pos_embeds: device_tensor(ctx, &rows, bf16)?,
+            pos_embeds: device_tensor(ctx, &rows, storage)?,
             pos_ids: device_tensor(ctx, &[work_rows, 2], DType::I32)?,
             x: [
-                device_tensor(ctx, &rows, bf16)?,
-                device_tensor(ctx, &rows, bf16)?,
+                device_tensor(ctx, &rows, storage)?,
+                device_tensor(ctx, &rows, storage)?,
             ],
-            normed: device_tensor(ctx, &rows, bf16)?,
-            qkv: device_tensor(ctx, &[work_rows, 3 * VISION_HIDDEN], bf16)?,
-            query: device_tensor(ctx, &rows, bf16)?,
-            key: device_tensor(ctx, &rows, bf16)?,
-            value: if gpu_math {
+            normed: device_tensor(ctx, &rows, storage)?,
+            qkv: device_tensor(ctx, &[work_rows, 3 * VISION_HIDDEN], storage)?,
+            query: device_tensor(ctx, &rows, storage)?,
+            key: device_tensor(ctx, &rows, storage)?,
+            value: if matches!(weights.patch, PatchProjection::Convolution { .. }) {
                 None
             } else {
-                Some(device_tensor(ctx, &rows, bf16)?)
+                Some(device_tensor(ctx, &rows, storage)?)
             },
-            attn: device_tensor(ctx, &rows, bf16)?,
-            projected: device_tensor(ctx, &rows, bf16)?,
-            mlp_projected: device_tensor(ctx, &[work_rows, VISION_INTERMEDIATE], bf16)?,
-            mlp_hidden: device_tensor(ctx, &[work_rows, VISION_INTERMEDIATE], bf16)?,
-            mlp_out: device_tensor(ctx, &rows, bf16)?,
-            merger_hidden: device_tensor(ctx, &[work_merged, VISION_HIDDEN * factor], bf16)?,
-            merger_activated: device_tensor(ctx, &[work_merged, VISION_HIDDEN * factor], bf16)?,
+            attn: device_tensor(ctx, &rows, storage)?,
+            projected: device_tensor(ctx, &rows, storage)?,
+            mlp_projected: device_tensor(ctx, &[work_rows, VISION_INTERMEDIATE], storage)?,
+            mlp_hidden: device_tensor(ctx, &[work_rows, VISION_INTERMEDIATE], storage)?,
+            mlp_out: device_tensor(ctx, &rows, storage)?,
+            merger_hidden: device_tensor(ctx, &[work_merged, VISION_HIDDEN * factor], storage)?,
+            merger_activated: device_tensor(ctx, &[work_merged, VISION_HIDDEN * factor], storage)?,
             merger_out: match destination {
                 Some(out) => out.clone(),
-                None => device_tensor(ctx, &[merged, VISION_OUT_HIDDEN], bf16)?,
+                None => device_tensor(ctx, &[merged, VISION_OUT_HIDDEN], storage)?,
             },
         };
         if let PatchProjection::Convolution { weight, .. } = &weights.patch {
@@ -417,8 +404,11 @@ fn forward_device(
     let eps = 1e-6f32;
     let patches = pixel_values.shape().dims()[0];
     let factor = VISION_MERGE * VISION_MERGE;
-    let gpu_math = patch_convolution.is_some();
-    let norm_numerics = if gpu_math {
+    let fp16 = pixel_values.dtype() == DType::F16;
+    let gpu_math = fp16 || patch_convolution.is_some();
+    let norm_numerics = if fp16 {
+        ops::NormNumerics::Flexible
+    } else if gpu_math {
         ops::NormNumerics::WarpWelfordF32
     } else {
         ops::NormNumerics::Welford4F32
@@ -448,7 +438,16 @@ fn forward_device(
     let mut mlp_out = row_slice(&scratch.mlp_out, 0, patches)?;
     let positions = row_slice(&scratch.pos_ids, 0, patches)?;
 
-    if let Some(convolution) = patch_convolution {
+    if let PatchProjection::LinearF16(weight) = &weights.patch {
+        gemm_bias_into(
+            ctx,
+            pixel_values,
+            weight,
+            &weights.patch_b,
+            &mut current,
+            gemm_numerics,
+        )?;
+    } else if let Some(convolution) = patch_convolution {
         convolution.enqueue()?;
         ops::elementwise_add_bias(ctx, &projected, &weights.patch_b, &current)?;
     } else if let PatchProjection::OrderedGemm(weight) = &weights.patch {
@@ -519,20 +518,35 @@ fn forward_device(
                 key: &mut key,
                 value,
                 theta: 10_000.0,
-                numerics: ops::AxialRopeNumerics::StagedFp32,
+                numerics: if fp16 {
+                    ops::AxialRopeNumerics::Flexible
+                } else {
+                    ops::AxialRopeNumerics::StagedFp32
+                },
             };
             ops::split_qkv_axial_rope(ctx, rotary)?;
-            let mut attention = ops::SegmentedAttentionArgs::new(
-                &query,
-                &key,
-                value,
-                &mut attention_out,
-                &scratch.offsets,
-                offsets,
-            );
-            attention.numerics = ops::AttentionNumerics::StagedBf16;
-            attention.scale = scale;
-            ops::segmented_attention(ctx, attention)?;
+            if fp16 {
+                // One image per call. Dense non-causal attention keeps the 72-wide
+                // head and avoids materializing the full matrix of scores.
+                let dims = vec![1, patches, VISION_HEADS, VISION_HEAD_DIM];
+                let q = query.reshape(dims.clone())?;
+                let k = key.reshape(dims.clone())?;
+                let v = value.reshape(dims.clone())?;
+                let mut out = attention_out.reshape(dims)?;
+                ops::attention(ctx, ops::AttentionArgs::new(&q, &k, &v, &mut out))?;
+            } else {
+                let mut attention = ops::SegmentedAttentionArgs::new(
+                    &query,
+                    &key,
+                    value,
+                    &mut attention_out,
+                    &scratch.offsets,
+                    offsets,
+                );
+                attention.numerics = ops::AttentionNumerics::StagedBf16;
+                attention.scale = scale;
+                ops::segmented_attention(ctx, attention)?;
+            }
         }
 
         gemm_bias_into(
@@ -560,7 +574,7 @@ fn forward_device(
         )?;
         std::mem::swap(&mut current, &mut spare);
 
-        // HF Linear rounds the biased projection to BF16 before GELU.
+        // HF Linear rounds the biased projection to activation storage before GELU.
         // GEMM_BIAS_GELU rounds the unbiased projection first; keep the model's
         // explicit boundary instead of changing the activation's input.
         gemm_bias_into(
@@ -649,8 +663,8 @@ fn forward_device(
 /// Validate the input representation before allocation or visual weight upload.
 pub(crate) fn validate_input(pixels: &Tensor, grids: &[[u32; 3]]) -> Result<()> {
     prepare(pixels, grids)?;
-    if !matches!(pixels.dtype(), DType::F32 | DType::BF16) {
-        return Err(Error::Other("Qwen3.5 pixels must be F32 or BF16".into()));
+    if !matches!(pixels.dtype(), DType::F32 | DType::BF16 | DType::F16) {
+        return Err(Error::Other("Qwen3.5 pixels must be F32, F16 or BF16".into()));
     }
     let bytes = pixels.shape().dims()[0]
         .checked_mul(1536)
@@ -666,6 +680,9 @@ pub(crate) fn validate_input(pixels: &Tensor, grids: &[[u32; 3]]) -> Result<()> 
                 DType::F32 => data
                     .chunks_exact(4)
                     .all(|v| f32::from_ne_bytes(v.try_into().unwrap()).is_finite()),
+                DType::F16 => data.chunks_exact(2).all(|v| {
+                    half::f16::from_bits(u16::from_ne_bytes(v.try_into().unwrap())).is_finite()
+                }),
                 DType::BF16 => data.chunks_exact(2).all(|v| {
                     half::bf16::from_bits(u16::from_ne_bytes(v.try_into().unwrap())).is_finite()
                 }),
@@ -699,7 +716,7 @@ pub(crate) fn embed_and_replace(
     let ids: Vec<i32> = token_ids.iter().map(|&value| value as i32).collect();
     let ids = upload_i32(ctx, vec![token_ids.len()], &ids)?;
     let hidden = embedding_table.shape().dims()[1];
-    let base = device_tensor(ctx, &[token_ids.len(), hidden], DType::BF16)?;
+    let base = device_tensor(ctx, &[token_ids.len(), hidden], embedding_table.dtype())?;
     ops::embedding_gather(ctx, embedding_table, &ids, &base)?;
     let mut ordinal = 0u32;
     let row_map: Vec<u32> = token_ids
@@ -722,7 +739,7 @@ pub(crate) fn embed_and_replace(
         )));
     }
     let row_map = upload_u32(ctx, &row_map)?;
-    let mut output = device_tensor(ctx, &[token_ids.len(), hidden], DType::BF16)?;
+    let mut output = device_tensor(ctx, &[token_ids.len(), hidden], embedding_table.dtype())?;
     let mut gather = ops::GatherArgs::new(ops::GatherSemantic::ReplaceRows, &base, &mut output);
     gather.replacement = Some(visual);
     gather.row_map = Some(&row_map);

@@ -83,7 +83,7 @@ impl Scalar {
                 .with_storage(storage);
         let session = Qwen35Session::new(&ctx, &decoder, &weights, attention, capacity)?;
         ctx.synchronize().map_err(Error::Cuda)?;
-        let vision_config = config.vision_config.filter(|_| storage == DType::BF16);
+        let vision_config = config.vision_config;
         Ok(Scalar {
             checkpoint: path.to_owned(),
             vision_config,
@@ -119,10 +119,11 @@ impl Scalar {
                 let tensor = reader.load_tensor(&name).map_err(Error::Other)?;
                 tensors.insert(name, tensor);
             }
-            self.encoder = Some(Qwen35VisionEncoder::from_visual_tensors(
+            self.encoder = Some(Qwen35VisionEncoder::with_storage(
                 self.ctx.clone(),
                 config,
                 &tensors,
+                self.weights.embedding.dtype(),
                 crate::bounded_cache::CacheLimits {
                     max_bytes: self.encoder_budget,
                     ..vision::DEFAULT_ENCODER_CACHE_LIMITS
@@ -284,11 +285,6 @@ impl LlmTrait for Scalar {
             ));
         }
         if let Some(image) = input.image {
-            if self.weights.embedding.dtype() == DType::F16 {
-                return Err(Error::Contract(
-                    "35B fp16 supports text only, use bf16 or fp8_dynamic for images".into(),
-                ));
-            }
             let positions = super::vision_input::ImagePositions::new(ids, image.grid_thw)?;
             // Reject invalid input before paying for the first weight upload.
             // A loaded encoder already checks the pixels on every encode.
