@@ -57,9 +57,8 @@ from typing import Any, NamedTuple, Optional, Protocol, Tuple
 
 import numpy as np
 
-import libero_video
-
 if __package__:
+    from . import libero_video
     from .libero_observation import (
         libero_gr00t_action,
         libero_gr00t_state,
@@ -69,6 +68,7 @@ if __package__:
         make_env,
     )
 else:
+    import libero_video
     from libero_observation import (
         libero_gr00t_action,
         libero_gr00t_state,
