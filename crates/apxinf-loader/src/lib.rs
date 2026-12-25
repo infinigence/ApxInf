@@ -1,6 +1,8 @@
 //! Model weight loading from SafeTensors and GGUF formats.
 
 pub mod config;
+#[cfg(feature = "expert-cache")]
+pub mod experts;
 pub mod gguf;
 pub mod mapped;
 pub mod safetensors;
