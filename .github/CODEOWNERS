@@ -12,6 +12,8 @@
 
 # Red Line 3: Backend FFI & unsafe memory/stream/graph primitives
 /crates/*/src/ffi/                                   @wong-1994
+/crates/*/src/ffi.rs                                 @wong-1994
 /crates/apxinf-cuda-new/src/buffer.rs                @wong-1994
 /crates/apxinf-cuda-new/src/context.rs               @wong-1994
-/crates/apxinf-cuda-new/src/graph.rs                 @wong-1994
+/crates/apxinf-cuda-new/src/stream.rs                @wong-1994
+/crates/*/src/graph.rs                               @wong-1994

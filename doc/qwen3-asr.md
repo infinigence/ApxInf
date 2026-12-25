@@ -158,12 +158,12 @@ runner.clear_prepared()
 
 ```bash
 # Non-ignored comparator test (host-only, checks NaN/Inf rejection)
-cargo test -p apxinf-model --features cuda cuda_qwen3_asr::tests::
+cargo test -p apxinf-models-cuda --features cuda --lib cuda_qwen3_asr::tests::
 
 # Rust + CUDA parity and fixed-shape prepare tests (on GPU host)
 APXINF_QWEN3ASR_CHECKPOINT=/path/to/Qwen3-ASR-1.7B-apxinf \
 APXINF_QWEN3ASR_FIXTURES=/path/to/fixtures \
-cargo test -p apxinf-model --features cuda cuda_qwen3_asr::tests:: -- --ignored --nocapture
+cargo test -p apxinf-models-cuda --features cuda --lib cuda_qwen3_asr::tests:: -- --ignored --nocapture
 
 # Python policy unit tests
 pytest python/apxinf/tests/test_qwen3_asr_policy.py

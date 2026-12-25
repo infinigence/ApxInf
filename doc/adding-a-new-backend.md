@@ -148,8 +148,12 @@ python3 scripts/generate_model_coverage.py
    - Touching red-line paths listed in `.github/CODEOWNERS`
      (`crates/apxinf-core/`, `crates/apxinf-model-api/`,
      `crates/apxinf-py/apxinf_py.pyi`, `verification/checks/`,
-     `verification/golden/`, `.github/workflows/`, backend `src/ffi/`) requires
-     explicit owner review.
+     `verification/golden/`, `.github/workflows/`, backend `src/ffi/` and
+     `src/ffi.rs`, CUDA `buffer.rs`/`context.rs`/`stream.rs`, and backend
+     `graph.rs`) routes PRs to the listed owners.
+   - Note: `.github/CODEOWNERS` only routes review requests; mandatory owner
+     approval requires a repository admin to enable branch protection or a
+     ruleset on `main` with **Require review from Code Owners** turned on.
    - Changes confined to `crates/apxinf-<partner>/`,
      `crates/apxinf-models-<partner>/`, and `doc/models/<slug>.md` merge
      independently with zero conflict against other backends.

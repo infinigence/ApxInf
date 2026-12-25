@@ -149,7 +149,7 @@ PYTHONPATH=python/apxinf python -m pytest \
   python/apxinf/tests/test_qwen_drive_policy.py \
   python/apxinf/tests/test_qwen_drive_padding.py
 cargo test --release -p apxinf-cuda-new --lib -- --test-threads=1
-cargo test --release -p apxinf-model --features cuda --lib capture_rejects_changed_phase_extent_or_count
+cargo test --release -p apxinf-models-cuda --features cuda --lib capture_rejects_changed_phase_extent_or_count
 bash verification/checks/model_family_boundaries.sh
 ```
 

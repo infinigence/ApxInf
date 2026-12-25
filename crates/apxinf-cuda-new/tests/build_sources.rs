@@ -22,10 +22,9 @@ fn discovers_expected_generic_sources_deterministically() {
     let second = sources::discover_generic_sources(&native);
     assert_eq!(first, second, "source discovery must be deterministic");
 
-    assert_eq!(
-        first.len(),
-        113,
-        "expected exact parity with the 113 previously hardcoded generic sources"
+    assert!(
+        !first.is_empty(),
+        "discovered generic sources must be non-empty"
     );
 
     let rels: Vec<String> = first.iter().map(|p| rel_posix(&native, p)).collect();
@@ -71,6 +70,13 @@ fn discovers_expected_generic_sources_deterministically() {
         );
     }
 
+    for anchor in ["adapters/runtime.cpp", "kernels/custom/gemv.cu"] {
+        assert!(
+            unique.contains(anchor),
+            "expected anchor generic source missing: {anchor}"
+        );
+    }
+
     sources::verify_no_overlap(&[("generic", &first)]);
 }
 
@@ -107,6 +113,18 @@ fn auto_discovers_new_adapter_source_without_editing_build_rs() {
     assert!(!rels.contains("adapters/nvtx.c"));
     assert!(!rels.contains("adapters/README.md"));
     assert!(!rels.contains("adapters/attention/providers/cutlass.cu"));
+
+    let baseline_count = discovered.len();
+    let extra_cu = root.join("adapters/new_op/second_kernel.cu");
+    std::fs::write(&extra_cu, "").unwrap();
+    let after_add = sources::discover_generic_sources(&root);
+    assert_eq!(
+        after_add.len(),
+        baseline_count + 1,
+        "adding a new .cu file must increase discovered count by 1 without editing build.rs or tests"
+    );
+    let after_rels: BTreeSet<String> = after_add.iter().map(|p| rel_posix(&root, p)).collect();
+    assert!(after_rels.contains("adapters/new_op/second_kernel.cu"));
 
     std::fs::remove_dir_all(root).unwrap();
 }

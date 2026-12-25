@@ -69,12 +69,12 @@ for a reproducible model experiment, as in #226.
 ## Validation and reporting
 
 ```bash
-cargo test -p apxinf-model --lib bounded_cache::
+cargo test -p apxinf-model-api --lib bounded_cache::
 cargo test -p apxinf-model --lib encoder_cache_option
-cargo test --release -p apxinf-model --features cuda --lib qwen38::
+cargo test --release -p apxinf-models-cuda --features cuda --lib qwen38::
 APXINF_QWEN38_MODEL=/existing/Qwen3.8-27B-NVFP4 \
 APXINF_ENCODER_TEST_RECIPES=/absolute/prepared/recipes \
-  cargo test --release -p apxinf-model --features cuda --lib \
+  cargo test --release -p apxinf-models-cuda --features cuda --lib \
   encoder_cache_partial_hits_ownership_and_eviction -- --ignored --nocapture
 cargo test --features server --bin apxinf serve_accepts_zero_encoder_feature_budget
 ```

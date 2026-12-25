@@ -4,7 +4,7 @@
 
 ```bash
 # Run the portable library test suite
-cargo test -p apxinf-core -p apxinf-cpu -p apxinf-loader -p apxinf-model -p apxinf-tokenizer --lib
+cargo test -p apxinf-core -p apxinf-cpu -p apxinf-loader -p apxinf-model-api -p apxinf-models-cpu -p apxinf-model -p apxinf-tokenizer --lib
 
 # Compile all workspace library, binary, and test targets
 cargo check --workspace --lib --bins --tests
@@ -13,6 +13,9 @@ cargo check --workspace --lib --bins --tests
 cargo test -p apxinf-core
 cargo test -p apxinf-cpu
 cargo test -p apxinf-loader
+cargo test -p apxinf-model-api
+cargo test -p apxinf-models-cpu
+cargo test -p apxinf-models-cuda --features cuda --lib
 cargo test -p apxinf-model
 cargo test -p apxinf-tokenizer
 
@@ -23,7 +26,8 @@ cargo test -p apxinf-cpu test_matmul_cpu
 ## Test Summary
 
 The portable suite covers `apxinf-core`, `apxinf-cpu`,
-`apxinf-loader`, `apxinf-model`, and `apxinf-tokenizer`. CUDA compilation is
+`apxinf-loader`, `apxinf-model-api`, `apxinf-models-cpu`, `apxinf-model`, and
+`apxinf-tokenizer`. CUDA compilation is
 covered by the workspace check above; CUDA-linked tests and benchmarks run on
 NVIDIA devices.
 

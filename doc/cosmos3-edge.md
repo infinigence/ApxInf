@@ -187,7 +187,7 @@ APXINF_COSMOS3_FIXTURE=/path/to/fixture \
 APXINF_COSMOS3_OUTPUT_DIR=/path/to/devlocal/cosmos-edge/results \
 APXINF_COSMOS3_RECIPES=/path/to/devlocal/cosmos-edge/recipes \
 APXINF_COSMOS3_AUTOTUNE=1 \
-cargo test --release --features cuda -p apxinf-model --lib \
+cargo test --release --features cuda -p apxinf-models-cuda --lib \
   cosmos3_edge_reference_and_preparation_lifetime -- --ignored --nocapture --test-threads=1
 ```
 

@@ -389,7 +389,7 @@ APXINF_PREPROCESS_REPEATS=10 cargo test --release -p apxinf-model \
     --features cuda --test vision_preprocessing -- --ignored --nocapture
 
 APXINF_QWEN38_MODEL=<checkpoint-directory> cargo test --release \
-    -p apxinf-model --features cuda --lib \
+    -p apxinf-models-cuda --features cuda --lib \
     packed_images_equal_independent_prepared_visual_encoding -- --ignored --nocapture
 ```
 

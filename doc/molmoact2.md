@@ -422,7 +422,7 @@ CPU-only unit tests (no GPU): configuration, geometry, weight mapping, request
 validation, loader option rejection, registry and admission:
 
 ```bash
-cargo test -p apxinf-model --features cuda --lib cuda_molmoact2
+cargo test -p apxinf-models-cuda --features cuda --lib cuda_molmoact2
 cargo test -p apxinf-model --lib auto::tests::molmoact2
 cargo check -p apxinf-model                      # without the cuda feature
 cargo test -p apxinf-cuda-new --lib operator_doc # the operator catalogue test
@@ -453,7 +453,7 @@ needed, and holds one prepared plan at a time):
 
 ```bash
 APXINF_MOLMOACT2_TEST_CHECKPOINT=/path/to/MolmoAct2-LIBERO \
-cargo test -p apxinf-model --features cuda --release --lib \
+cargo test -p apxinf-models-cuda --features cuda --release --lib \
     execution_paths_agree_and_follow_the_runner_contract -- --ignored --nocapture
 ```
 

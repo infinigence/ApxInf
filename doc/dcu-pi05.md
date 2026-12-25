@@ -50,7 +50,7 @@ OpenDAS `LICENSE` and CUTLASS `LICENSE.txt` notices.
 
 ```sh
 cargo test --release -p apxinf-dcu -- --test-threads=1
-cargo test --release -p apxinf-model --features dcu --lib dcu_pi05:: -- --ignored
+cargo test --release -p apxinf-models-dcu --lib dcu_pi05:: -- --ignored
 cargo tree -p apxinf-model --no-default-features --features dcu
 ```
 

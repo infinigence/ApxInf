@@ -187,7 +187,7 @@ regressions (missing checkpoints fail rather than silently skip when selected):
 
 ```bash
 APXINF_WALLOSS_TEST_MODEL=/path/to/wall-oss-0.5 \
-  cargo test --release -p apxinf-model --features cuda --lib \
+  cargo test --release -p apxinf-models-cuda --features cuda --lib \
   walloss::model_runner::runner::tests -- --ignored --test-threads=1
 ```
 
