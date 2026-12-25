@@ -191,9 +191,13 @@ impl VlaRuntime for XvlaRuntime {
         Ok(())
     }
 
+    fn action_to_host_f32(&self, action: &Action) -> Result<Vec<f32>> {
+        transfers::to_cpu(action.tensor())?.to_f32_vec()
+    }
+
     fn infer_host_f32(&self, request: &VlaRequest<'_>) -> Result<Vec<f32>> {
         let action = self.infer(request)?;
-        transfers::to_cpu(action.tensor())?.to_f32_vec()
+        self.action_to_host_f32(&action)
     }
 }
 

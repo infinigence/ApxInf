@@ -353,6 +353,12 @@ pub trait ActionRuntime {
         "runtime-managed"
     }
 
+    /// Convert an [`Action`] produced by this runtime or its [`PreparedInference`]
+    /// plans to host `f32` values.
+    fn action_to_host_f32(&self, action: &Action) -> Result<Vec<f32>> {
+        action.tensor().to_f32_vec()
+    }
+
     /// Run inference and copy the resulting action to host as `f32`.
     fn infer_host_f32(&self, request: &ActionRequest<'_>) -> Result<Vec<f32>>;
 

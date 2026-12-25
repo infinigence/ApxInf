@@ -53,6 +53,8 @@ static BACKEND_FACTORIES: Lazy<Mutex<HashMap<DeviceKind, BackendFactory>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 static EXECUTION_POLICY_SUPPORT: Lazy<Mutex<HashSet<(DeviceKind, &'static str)>>> =
     Lazy::new(|| Mutex::new(HashSet::new()));
+static FAMILY_OVERRIDE_SUPPORT: Lazy<Mutex<HashSet<(DeviceKind, &'static str)>>> =
+    Lazy::new(|| Mutex::new(HashSet::new()));
 
 /// Register a model implementation under a stable name.
 pub fn register(name: &'static str, factory: ModelFactory) {
@@ -179,6 +181,21 @@ pub fn register_execution_policy_support(device: DeviceKind, model_name: &'stati
 
 pub fn supports_execution_policy(model_name: &str, device: Device) -> bool {
     EXECUTION_POLICY_SUPPORT
+        .lock()
+        .unwrap()
+        .contains(&(DeviceKind::from(device), model_name))
+}
+
+/// Declare that `(device, model_name)` parses and validates `LoadOptions::family_overrides`.
+pub fn register_family_override_support(device: DeviceKind, model_name: &'static str) {
+    FAMILY_OVERRIDE_SUPPORT
+        .lock()
+        .unwrap()
+        .insert((device, model_name));
+}
+
+pub fn supports_family_overrides(model_name: &str, device: Device) -> bool {
+    FAMILY_OVERRIDE_SUPPORT
         .lock()
         .unwrap()
         .contains(&(DeviceKind::from(device), model_name))

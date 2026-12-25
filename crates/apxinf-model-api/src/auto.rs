@@ -657,6 +657,12 @@ impl AutoModel {
             )));
         }
 
+        if !options.family_overrides.is_empty()
+            && !registry::supports_family_overrides(model_name, device)
+        {
+            options.reject_family_overrides(model_name)?;
+        }
+
         if suffix_conflicts_with_device(model_name, device) {
             return Err(Error::UnsupportedDevice(device));
         }

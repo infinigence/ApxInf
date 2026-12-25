@@ -14,8 +14,9 @@ use pyo3::types::{PyDict, PyList};
 
 use apxinf_core::{DType, Device, RngKey, Shape, Tensor};
 use apxinf_model::{
-    AutoModel, ImageLayout, InferenceSpec, LoadOptions, LoadedModel, Observation, Pi05Config,
-    PreparedInference, SyntheticWeights, VisionObservation, VlaContract, VlaMetadata, VlaRequest,
+    AutoModel, ExecutionMode, ImageLayout, InferenceSpec, LoadOptions, LoadedModel, Observation,
+    Pi05Config, PreparationStatus, PreparedInference, SyntheticWeights, VisionObservation,
+    VlaContract, VlaMetadata, VlaRequest,
 };
 
 use crate::{parse_device, parse_execution_policy, parse_layout, parse_precision, runtime_err};
@@ -805,6 +806,27 @@ impl ActionRunnerInner {
         self.action_array(py, flat)
     }
 
+    /// Execute through a matching explicitly prepared plan when present; otherwise
+    /// release any stale prepared plan before delegating to implicit runtime inference
+    /// so two plans are never retained simultaneously.
+    fn infer_host_f32(&self, request: &VlaRequest<'_>) -> apxinf_core::Result<Vec<f32>> {
+        let use_prepared = self
+            .prepared
+            .borrow()
+            .as_ref()
+            .is_some_and(|plan| plan.spec().matches(request.observation));
+        if use_prepared {
+            let plan_ref = self.prepared.borrow();
+            let plan = plan_ref.as_ref().expect("checked prepared plan");
+            let action = plan.run(request)?;
+            return self.model.action()?.action_to_host_f32(&action);
+        }
+        if self.prepared.borrow().is_some() {
+            self.prepared.replace(None);
+        }
+        self.model.infer_host_f32(request)
+    }
+
     /// Run with an exact caller-provided latent. This is the correctness and
     /// OpenPI-parity path.
     fn run_provided<'py>(
@@ -816,7 +838,7 @@ impl ActionRunnerInner {
     ) -> PyResult<Bound<'py, PyArray2<f32>>> {
         let request =
             VlaRequest::provided_with_metadata(&observation, &latent, grid_metadata(grids));
-        let flat = self.model.infer_host_f32(&request).map_err(runtime_err)?;
+        let flat = self.infer_host_f32(&request).map_err(runtime_err)?;
         self.action_array(py, flat)
     }
 
@@ -829,7 +851,7 @@ impl ActionRunnerInner {
         grids: Option<&[[u32; 3]]>,
     ) -> PyResult<Bound<'py, PyArray2<f32>>> {
         let request = VlaRequest::generated_with_metadata(&observation, rng, grid_metadata(grids));
-        let flat = self.model.infer_host_f32(&request).map_err(runtime_err)?;
+        let flat = self.infer_host_f32(&request).map_err(runtime_err)?;
         self.action_array(py, flat)
     }
 
@@ -842,6 +864,9 @@ impl ActionRunnerInner {
     ) -> PyResult<(Bound<'py, PyArray2<f32>>, BTreeMap<String, f64>)> {
         let request =
             VlaRequest::provided_with_metadata(&observation, &latent, grid_metadata(grids));
+        if self.prepared.borrow().is_some() {
+            self.prepared.replace(None);
+        }
         let (flat, profile) = self
             .model
             .infer_host_f32_profiled(&request)
@@ -858,6 +883,9 @@ impl ActionRunnerInner {
         grids: Option<&[[u32; 3]]>,
     ) -> PyResult<(Bound<'py, PyArray2<f32>>, BTreeMap<String, f64>)> {
         let request = VlaRequest::generated_with_metadata(&observation, rng, grid_metadata(grids));
+        if self.prepared.borrow().is_some() {
+            self.prepared.replace(None);
+        }
         let (flat, profile) = self
             .model
             .infer_host_f32_profiled(&request)
@@ -971,10 +999,22 @@ impl ActionRunner {
         } else {
             self.inner.patch_rows() / num_views
         };
+        let execution_mode = match self.inner.prepared.borrow().as_ref().map(|p| p.status()) {
+            Some(PreparationStatus::Ready {
+                mode: ExecutionMode::Graph,
+                ..
+            }) => "graph",
+            Some(PreparationStatus::Ready {
+                mode: ExecutionMode::Eager,
+                ..
+            }) => "eager",
+            Some(PreparationStatus::Invalidated) => "invalidated",
+            Some(PreparationStatus::RuntimeManaged) | None => vla.execution_mode(),
+        };
         Ok(ActionContract {
             device: self.inner.device.to_string(),
             model_variant: vla.model_variant().map(str::to_owned),
-            execution_mode: vla.execution_mode().to_owned(),
+            execution_mode: execution_mode.to_owned(),
             action_dim,
             action_horizon,
             initial_latent_shape: vla.initial_latent_shape(),
@@ -1011,6 +1051,7 @@ impl ActionRunner {
                 spec.validate().map_err(runtime_err)?;
                 let policy = parse_execution_policy(policy)?;
                 self.inner.prepared.replace(None);
+                let _ = vla.clear_prepared();
                 let prepared = vla
                     .prepare_with_policy(&spec, policy)
                     .map_err(runtime_err)?;
@@ -1191,7 +1232,7 @@ impl ActionRunner {
                     let noise_tensor = self.inner.noise_tensor(noise)?;
                     let request =
                         VlaRequest::provided_with_metadata(&observation, &noise_tensor, metadata);
-                    let flat = self.inner.model.infer_host_f32(&request).map_err(runtime_err)?;
+                    let flat = self.inner.infer_host_f32(&request).map_err(runtime_err)?;
                     self.inner.action_array(py, flat)?
                 }
                 (None, Some(seed)) => {
@@ -1200,7 +1241,7 @@ impl ActionRunner {
                         RngKey::new(seed, sequence, draw),
                         metadata,
                     );
-                    let flat = self.inner.model.infer_host_f32(&request).map_err(runtime_err)?;
+                    let flat = self.inner.infer_host_f32(&request).map_err(runtime_err)?;
                     self.inner.action_array(py, flat)?
                 }
                 (None, None) => {
@@ -1209,7 +1250,7 @@ impl ActionRunner {
                         self.inner.next_sampling_rng()?,
                         metadata,
                     );
-                    let flat = self.inner.model.infer_host_f32(&request).map_err(runtime_err)?;
+                    let flat = self.inner.infer_host_f32(&request).map_err(runtime_err)?;
                     self.inner.action_array(py, flat)?
                 }
                 (Some(_), Some(_)) => unreachable!(),
@@ -1953,6 +1994,214 @@ mod tests {
                     .unwrap_err();
                 assert!(err.is_instance_of::<PyTypeError>(py), "{err}");
             }
+        });
+    }
+
+    #[test]
+    fn action_runner_infer_reuses_saved_prepared_plan_and_never_holds_two_plans() {
+        use apxinf_model::{Action, ActionRuntime, ExecutionPolicy};
+
+        #[derive(Default)]
+        struct Stats {
+            prepare_policies: Vec<ExecutionPolicy>,
+            prepared_run_count: usize,
+            implicit_infer_count: usize,
+            clear_count: usize,
+            live_plans: usize,
+            max_live_plans: usize,
+        }
+
+        struct RecordingPlan {
+            spec: InferenceSpec,
+            mode: ExecutionMode,
+            stats: Rc<RefCell<Stats>>,
+        }
+
+        impl Drop for RecordingPlan {
+            fn drop(&mut self) {
+                let mut stats = self.stats.borrow_mut();
+                stats.live_plans = stats.live_plans.saturating_sub(1);
+            }
+        }
+
+        impl PreparedInference for RecordingPlan {
+            fn spec(&self) -> &InferenceSpec {
+                &self.spec
+            }
+
+            fn status(&self) -> PreparationStatus {
+                PreparationStatus::Ready {
+                    mode: self.mode,
+                    fallback_reason: None,
+                }
+            }
+
+            fn run(&self, _request: &VlaRequest<'_>) -> apxinf_core::Result<Action> {
+                self.stats.borrow_mut().prepared_run_count += 1;
+                Ok(Action::new(Tensor::from_f32(
+                    Shape::new(vec![2, 3]),
+                    &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+                )?))
+            }
+        }
+
+        struct RecordingRuntime {
+            contract: VlaContract,
+            stats: Rc<RefCell<Stats>>,
+        }
+
+        impl ActionRuntime for RecordingRuntime {
+            fn contract(&self) -> VlaContract {
+                self.contract
+            }
+
+            fn infer(&self, _request: &VlaRequest<'_>) -> apxinf_core::Result<Action> {
+                let mut stats = self.stats.borrow_mut();
+                stats.implicit_infer_count += 1;
+                stats.max_live_plans = stats.max_live_plans.max(stats.live_plans + 1);
+                Ok(Action::new(Tensor::from_f32(
+                    Shape::new(vec![2, 3]),
+                    &[9.0, 9.0, 9.0, 9.0, 9.0, 9.0],
+                )?))
+            }
+
+            fn prepare(
+                &self,
+                spec: &InferenceSpec,
+            ) -> apxinf_core::Result<Box<dyn PreparedInference>> {
+                self.prepare_with_policy(spec, ExecutionPolicy::PreferGraph)
+            }
+
+            fn prepare_with_policy(
+                &self,
+                spec: &InferenceSpec,
+                policy: ExecutionPolicy,
+            ) -> apxinf_core::Result<Box<dyn PreparedInference>> {
+                let mut stats = self.stats.borrow_mut();
+                stats.prepare_policies.push(policy);
+                stats.live_plans += 1;
+                stats.max_live_plans = stats.max_live_plans.max(stats.live_plans);
+                let mode = match policy {
+                    ExecutionPolicy::Eager => ExecutionMode::Eager,
+                    ExecutionPolicy::PreferGraph | ExecutionPolicy::RequireGraph => {
+                        ExecutionMode::Graph
+                    }
+                };
+                Ok(Box::new(RecordingPlan {
+                    spec: *spec,
+                    mode,
+                    stats: Rc::clone(&self.stats),
+                }))
+            }
+
+            fn clear_prepared(&self) -> apxinf_core::Result<()> {
+                self.stats.borrow_mut().clear_count += 1;
+                Ok(())
+            }
+
+            fn execution_mode(&self) -> &'static str {
+                "unprepared"
+            }
+
+            fn infer_host_f32(&self, request: &VlaRequest<'_>) -> apxinf_core::Result<Vec<f32>> {
+                let action = self.infer(request)?;
+                self.action_to_host_f32(&action)
+            }
+        }
+
+        let contract = VlaContract {
+            action_shape: [2, 3],
+            patch_shape: [8, 12],
+            max_token_len: 16,
+            num_views: 2,
+            image_size: 4,
+            patch_size: 2,
+            accepts_rgb_u8: true,
+        };
+        let stats = Rc::new(RefCell::new(Stats::default()));
+        let runner = ActionRunner {
+            inner: Rc::new(ActionRunnerInner {
+                model: LoadedModel::Action(Box::new(RecordingRuntime {
+                    contract,
+                    stats: Rc::clone(&stats),
+                })),
+                contract,
+                action_tokens: None,
+                device: Device::Cpu,
+                sampling_seed: Cell::new(0),
+                sampling_draw: Cell::new(0),
+                prepared: RefCell::new(None),
+            }),
+        };
+
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            use numpy::ndarray::Array4;
+
+            let py_runner = Py::new(py, runner).unwrap();
+            let bound_runner = py_runner.bind(py);
+            let kwargs = PyDict::new_bound(py);
+            kwargs.set_item("policy", "eager").unwrap();
+            bound_runner
+                .call_method("prepare", (4usize, "nhwc"), Some(&kwargs))
+                .unwrap();
+
+            let snap = bound_runner.call_method0("contract").unwrap();
+            let mode: String = snap.getattr("execution_mode").unwrap().extract().unwrap();
+            assert_eq!(mode, "eager");
+            assert_eq!(stats.borrow().prepare_policies, vec![ExecutionPolicy::Eager]);
+            assert_eq!(stats.borrow().live_plans, 1);
+
+            let rgb = Array4::<u8>::zeros((2, 4, 4, 3)).into_pyarray_bound(py);
+            let tokens4 = Array1::<u32>::from_vec(vec![1, 2, 3, 4]).into_pyarray_bound(py);
+            for _ in 0..2 {
+                let out = bound_runner
+                    .call_method("infer", (&rgb, "nhwc", &tokens4), None)
+                    .unwrap();
+                let actions = out
+                    .get_item("actions")
+                    .unwrap()
+                    .extract::<PyReadonlyArray2<'_, f32>>()
+                    .unwrap();
+                assert_eq!(actions.as_slice().unwrap(), &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+            }
+            {
+                let s = stats.borrow();
+                assert_eq!(s.prepared_run_count, 2);
+                assert_eq!(s.implicit_infer_count, 0);
+                assert_eq!(s.prepare_policies.len(), 1);
+                assert_eq!(s.max_live_plans, 1);
+            }
+
+            // Different shape drops the saved prepared plan before delegating to implicit infer.
+            let tokens6 = Array1::<u32>::from_vec(vec![1, 2, 3, 4, 5, 6]).into_pyarray_bound(py);
+            let out = bound_runner
+                .call_method("infer", (&rgb, "nhwc", &tokens6), None)
+                .unwrap();
+            let actions = out
+                .get_item("actions")
+                .unwrap()
+                .extract::<PyReadonlyArray2<'_, f32>>()
+                .unwrap();
+            assert_eq!(actions.as_slice().unwrap(), &[9.0; 6]);
+            {
+                let s = stats.borrow();
+                assert_eq!(s.live_plans, 0);
+                assert_eq!(s.implicit_infer_count, 1);
+                assert_eq!(s.max_live_plans, 1);
+            }
+
+            // Re-prepare then explicit clear releases saved plan and calls clear_prepared.
+            bound_runner
+                .call_method("prepare", (4usize, "nhwc"), Some(&kwargs))
+                .unwrap();
+            assert_eq!(stats.borrow().live_plans, 1);
+            let clear_before = stats.borrow().clear_count;
+            bound_runner
+                .call_method("prepare", (py.None(),), None)
+                .unwrap();
+            assert_eq!(stats.borrow().live_plans, 0);
+            assert_eq!(stats.borrow().clear_count, clear_before + 1);
         });
     }
 }

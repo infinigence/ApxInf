@@ -338,6 +338,62 @@ impl PrepareStateMachine {
         self.next_generation = next_gen;
         effects
     }
+
+    /// Execute a `Run` event against runner-supplied side effects.
+    ///
+    /// If `drop_previous` fails (for example, stream synchronization fails),
+    /// the state machine rolls back to its pre-event snapshot so a subsequent
+    /// retry is not stuck in `Capturing`.
+    ///
+    /// If `build_plan` fails after the previous plan has already been dropped,
+    /// the state machine transitions to `Empty` so a retry can rebuild cleanly.
+    pub fn drive_run<E>(
+        &mut self,
+        spec: InferenceSpec,
+        mut drop_previous: impl FnMut() -> Result<(), E>,
+        mut build_plan: impl FnMut(InferenceSpec) -> Result<PreparationStatus, E>,
+        map_reject: impl FnOnce(String) -> E,
+    ) -> Result<(), E> {
+        let snapshot = self.clone();
+        let effects = self.apply(PrepareEvent::Run { spec });
+        for effect in effects {
+            match effect {
+                PrepareEffect::Reject(reason) => return Err(map_reject(reason)),
+                PrepareEffect::DropPreviousPlan => {
+                    if let Err(err) = drop_previous() {
+                        *self = snapshot;
+                        return Err(err);
+                    }
+                }
+                PrepareEffect::AllocateBuffers(_) => {}
+                PrepareEffect::CaptureGraph(target_spec) => {
+                    let status = match build_plan(target_spec) {
+                        Ok(status) => status,
+                        Err(err) => {
+                            self.apply(PrepareEvent::Clear);
+                            return Err(err);
+                        }
+                    };
+                    let event = match status {
+                        PreparationStatus::Ready {
+                            mode: ExecutionMode::Graph,
+                            ..
+                        } => PrepareEvent::CaptureSucceeded,
+                        PreparationStatus::Ready {
+                            mode: ExecutionMode::Eager,
+                            fallback_reason,
+                        } => PrepareEvent::CaptureFailed {
+                            reason: fallback_reason.unwrap_or_else(|| "eager fallback".into()),
+                        },
+                        _ => PrepareEvent::Clear,
+                    };
+                    self.apply(event);
+                }
+                PrepareEffect::FallbackEager { .. } | PrepareEffect::ExecutePlan(_) => {}
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -615,5 +671,104 @@ mod tests {
             }
         }
         assert_eq!(total_steps, (SEQUENCES as usize) * STEPS_PER_SEQ);
+    }
+
+    #[test]
+    fn drive_run_sync_failure_rolls_back_and_allows_retry() {
+        let mut sm = PrepareStateMachine::new(Some(64));
+        sm.drive_run::<String>(
+            spec(16),
+            || Ok(()),
+            |_| {
+                Ok(PreparationStatus::Ready {
+                    mode: ExecutionMode::Graph,
+                    fallback_reason: None,
+                })
+            },
+            |reason| reason,
+        )
+        .unwrap();
+        let ready = sm.state().clone();
+
+        let err = sm
+            .drive_run::<String>(
+                spec(32),
+                || Err("sync failed".into()),
+                |_| panic!("build_plan must not run when drop_previous fails"),
+                |reason| reason,
+            )
+            .unwrap_err();
+        assert_eq!(err, "sync failed");
+        assert_eq!(*sm.state(), ready);
+
+        sm.drive_run::<String>(
+            spec(32),
+            || Ok(()),
+            |_| {
+                Ok(PreparationStatus::Ready {
+                    mode: ExecutionMode::Graph,
+                    fallback_reason: None,
+                })
+            },
+            |reason| reason,
+        )
+        .unwrap();
+        assert!(matches!(
+            sm.state(),
+            PrepareState::Ready {
+                spec: s,
+                mode: ExecutionMode::Graph,
+                ..
+            } if *s == spec(32)
+        ));
+    }
+
+    #[test]
+    fn drive_run_build_failure_after_drop_clears_and_allows_retry() {
+        let mut sm = PrepareStateMachine::new(Some(64));
+        sm.drive_run::<String>(
+            spec(16),
+            || Ok(()),
+            |_| {
+                Ok(PreparationStatus::Ready {
+                    mode: ExecutionMode::Graph,
+                    fallback_reason: None,
+                })
+            },
+            |reason| reason,
+        )
+        .unwrap();
+
+        let err = sm
+            .drive_run::<String>(
+                spec(32),
+                || Ok(()),
+                |_| Err("capture boom".into()),
+                |reason| reason,
+            )
+            .unwrap_err();
+        assert_eq!(err, "capture boom");
+        assert_eq!(*sm.state(), PrepareState::Empty);
+
+        sm.drive_run::<String>(
+            spec(32),
+            || Ok(()),
+            |_| {
+                Ok(PreparationStatus::Ready {
+                    mode: ExecutionMode::Eager,
+                    fallback_reason: Some("fallback".into()),
+                })
+            },
+            |reason| reason,
+        )
+        .unwrap();
+        assert!(matches!(
+            sm.state(),
+            PrepareState::Ready {
+                spec: s,
+                mode: ExecutionMode::Eager,
+                ..
+            } if *s == spec(32)
+        ));
     }
 }

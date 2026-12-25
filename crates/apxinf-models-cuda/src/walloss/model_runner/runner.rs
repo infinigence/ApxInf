@@ -388,9 +388,13 @@ impl VlaRuntime for WallossModelRunner {
         Ok(())
     }
 
+    fn action_to_host_f32(&self, action: &Action) -> Result<Vec<f32>> {
+        self.backend.to_cpu(action.tensor())?.to_f32_vec()
+    }
+
     fn infer_host_f32(&self, request: &VlaRequest<'_>) -> Result<Vec<f32>> {
         let output = self.infer(request)?;
-        self.backend.to_cpu(output.tensor())?.to_f32_vec()
+        self.action_to_host_f32(&output)
     }
 }
 

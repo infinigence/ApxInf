@@ -209,14 +209,18 @@ impl VlaRuntime for ModelRunner {
         }
     }
 
-    fn infer_host_f32(&self, request: &VlaRequest<'_>) -> Result<Vec<f32>> {
-        let action = self.infer(request)?;
+    fn action_to_host_f32(&self, action: &Action) -> Result<Vec<f32>> {
         let mut bytes = vec![0u8; self.horizon() * self.action_width() * 4];
         CudaBuffer::from_tensor(action.tensor())
             .map_err(Error::Cuda)?
             .copy_to_host(&mut bytes)
             .map_err(Error::Cuda)?;
         Ok(bytes.chunks_exact(4).map(|b| f32::from_ne_bytes(b.try_into().unwrap())).collect())
+    }
+
+    fn infer_host_f32(&self, request: &VlaRequest<'_>) -> Result<Vec<f32>> {
+        let action = self.infer(request)?;
+        self.action_to_host_f32(&action)
     }
 }
 

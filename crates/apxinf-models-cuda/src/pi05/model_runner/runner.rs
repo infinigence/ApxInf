@@ -10,8 +10,8 @@ use half::{bf16, f16};
 
 use apxinf_model_api::vla::{
     Action, ExecutionMode, ExecutionPolicy, ImageLayout, InferenceSpec, InitialLatent, Observation,
-    PreparationStatus, PrepareEffect, PrepareEvent, PrepareStateMachine, PreparedInference,
-    VisionObservation, VlaRequest, VlaRuntime,
+    PreparationStatus, PrepareEvent, PrepareStateMachine, PreparedInference, VisionObservation,
+    VlaRequest, VlaRuntime,
 };
 
 use super::prepare::CapturedGraph;
@@ -550,45 +550,23 @@ impl VlaRuntime for Pi05ModelRunner {
         let observation = request.observation;
         observation.validate()?;
         let spec = observation.inference_spec();
-        let effects = self.plan_state.borrow_mut().apply(PrepareEvent::Run { spec });
-        for effect in effects {
-            match effect {
-                PrepareEffect::Reject(reason) => return Err(Error::Other(reason)),
-                PrepareEffect::DropPreviousPlan => {
-                    // Release the old implicit plan before preparing a replacement.
-                    // Explicitly retained plans are caller-owned and remain alive.
-                    backend::synchronize(&self.backend)?;
-                    drop(self.prepared.borrow_mut().take());
-                }
-                PrepareEffect::AllocateBuffers(_) => {}
-                PrepareEffect::CaptureGraph(target_spec) => {
-                    let built = match self.build_prepared(&target_spec, ExecutionPolicy::PreferGraph)
-                    {
-                        Ok(plan) => plan,
-                        Err(err) => {
-                            self.plan_state.borrow_mut().apply(PrepareEvent::Clear);
-                            return Err(err);
-                        }
-                    };
-                    let event = match built.status() {
-                        PreparationStatus::Ready {
-                            mode: ExecutionMode::Graph,
-                            ..
-                        } => PrepareEvent::CaptureSucceeded,
-                        PreparationStatus::Ready {
-                            mode: ExecutionMode::Eager,
-                            fallback_reason,
-                        } => PrepareEvent::CaptureFailed {
-                            reason: fallback_reason.unwrap_or_else(|| "eager fallback".into()),
-                        },
-                        _ => PrepareEvent::Clear,
-                    };
-                    self.plan_state.borrow_mut().apply(event);
-                    *self.prepared.borrow_mut() = Some((target_spec, Rc::new(built)));
-                }
-                PrepareEffect::FallbackEager { .. } | PrepareEffect::ExecutePlan(_) => {}
-            }
-        }
+        self.plan_state.borrow_mut().drive_run(
+            spec,
+            || {
+                // Release the old implicit plan before preparing a replacement.
+                // Explicitly retained plans are caller-owned and remain alive.
+                backend::synchronize(&self.backend)?;
+                drop(self.prepared.borrow_mut().take());
+                Ok(())
+            },
+            |target_spec| {
+                let built = self.build_prepared(&target_spec, ExecutionPolicy::PreferGraph)?;
+                let status = built.status();
+                *self.prepared.borrow_mut() = Some((target_spec, Rc::new(built)));
+                Ok(status)
+            },
+            Error::Other,
+        )?;
         let prepared = {
             let mut cache = self.prepared.borrow_mut();
             cached_or_build(&mut cache, spec, || {
@@ -624,17 +602,23 @@ impl VlaRuntime for Pi05ModelRunner {
     }
 
     fn clear_prepared(&self) -> Result<()> {
-        let effects = self.plan_state.borrow_mut().apply(PrepareEvent::Clear);
-        if effects.contains(&PrepareEffect::DropPreviousPlan) || self.prepared.borrow().is_some() {
+        let should_drop =
+            self.plan_state.borrow().state().has_live_plan() || self.prepared.borrow().is_some();
+        if should_drop {
             backend::synchronize(&self.backend)?;
             drop(self.prepared.borrow_mut().take());
         }
+        self.plan_state.borrow_mut().apply(PrepareEvent::Clear);
         Ok(())
+    }
+
+    fn action_to_host_f32(&self, action: &Action) -> Result<Vec<f32>> {
+        backend::to_cpu(action.tensor())?.to_f32_vec()
     }
 
     fn infer_host_f32(&self, request: &VlaRequest<'_>) -> Result<Vec<f32>> {
         let action = self.infer(request)?;
-        backend::to_cpu(action.tensor())?.to_f32_vec()
+        self.action_to_host_f32(&action)
     }
 
     fn calibration_amax(&self, request: &VlaRequest<'_>) -> Result<BTreeMap<String, f32>> {

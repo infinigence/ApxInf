@@ -19,6 +19,7 @@ pub fn load(
     options: &LoadOptions,
     config: Option<Config>,
 ) -> Result<LoadedModel> {
+    options.reject_family_overrides("pi05")?;
     let Device::Dcu(device_id) = device else {
         return Err(Error::Other("π0.5 DCU loader requires a DCU".into()));
     };

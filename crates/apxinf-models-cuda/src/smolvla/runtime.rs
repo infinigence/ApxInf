@@ -602,12 +602,16 @@ impl VlaRuntime for SmolVlaModelRunner {
         }
     }
 
-    fn infer_host_f32(&self, request: &VlaRequest<'_>) -> Result<Vec<f32>> {
-        let action = self.infer(request)?;
+    fn action_to_host_f32(&self, action: &Action) -> Result<Vec<f32>> {
         self.model
             .backend()
             .to_cpu(action.tensor())?
             .to_f32_vec()
+    }
+
+    fn infer_host_f32(&self, request: &VlaRequest<'_>) -> Result<Vec<f32>> {
+        let action = self.infer(request)?;
+        self.action_to_host_f32(&action)
     }
 
     fn infer_host_f32_profiled(

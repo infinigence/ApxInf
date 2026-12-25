@@ -234,9 +234,12 @@ impl VlaRuntime for QwenDriveModelRunner {
         self.last_mode.set(plan.execution_mode());
         Ok(result)
     }
+    fn action_to_host_f32(&self, action: &Action) -> Result<Vec<f32>> {
+        transfers::to_cpu(action.tensor())?.to_f32_vec()
+    }
     fn infer_host_f32(&self, request: &VlaRequest<'_>) -> Result<Vec<f32>> {
         let action = self.infer(request)?;
-        transfers::to_cpu(action.tensor())?.to_f32_vec()
+        self.action_to_host_f32(&action)
     }
     fn prepare(&self, _spec: &InferenceSpec) -> Result<Box<dyn PreparedInference>> {
         Err(Error::Other("qwen_drive requires prepare_for(sample, policy): InferenceSpec does not describe image grids, image-token positions or planner steps".into()))

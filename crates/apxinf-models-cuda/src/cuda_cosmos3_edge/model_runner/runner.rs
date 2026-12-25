@@ -176,8 +176,7 @@ impl VlaRuntime for ModelRunner {
             _ => "unprepared",
         }
     }
-    fn infer_host_f32(&self, request: &VlaRequest<'_>) -> Result<Vec<f32>> {
-        let action = self.infer(request)?;
+    fn action_to_host_f32(&self, action: &Action) -> Result<Vec<f32>> {
         let mut bytes = vec![0; ACTION_SHAPE[0] * ACTION_SHAPE[1] * 4];
         CudaBuffer::from_tensor(action.tensor())
             .map_err(Error::Cuda)?
@@ -187,5 +186,10 @@ impl VlaRuntime for ModelRunner {
             .chunks_exact(4)
             .map(|b| f32::from_ne_bytes(b.try_into().unwrap()))
             .collect())
+    }
+
+    fn infer_host_f32(&self, request: &VlaRequest<'_>) -> Result<Vec<f32>> {
+        let action = self.infer(request)?;
+        self.action_to_host_f32(&action)
     }
 }

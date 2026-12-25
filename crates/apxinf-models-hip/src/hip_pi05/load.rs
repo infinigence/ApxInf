@@ -19,6 +19,7 @@ pub fn load(
     options: &LoadOptions,
     config: Option<Config>,
 ) -> Result<LoadedModel> {
+    options.reject_family_overrides("pi05")?;
     let Device::Hip(device_id) = device else {
         return Err(Error::Other("π0.5 HIP loader requires a HIP device".into()));
     };

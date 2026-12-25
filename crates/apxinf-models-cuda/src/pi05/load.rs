@@ -15,6 +15,7 @@ pub(crate) fn load_with_cuda_new(
     device: Device,
     options: &LoadOptions,
 ) -> Result<LoadedModel> {
+    options.reject_family_overrides("pi05")?;
     let Device::Cuda(device_id) = device else {
         return Err(Error::Other("PI0.5 requires CUDA".into()));
     };

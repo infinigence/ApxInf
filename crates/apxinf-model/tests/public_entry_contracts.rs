@@ -168,3 +168,36 @@ fn cpu_pi05_loads_via_auto_model_and_rejects_unsupported_load_options() {
     bad_calib.calibration_path = Some(PathBuf::from("/tmp/calibration.json"));
     assert!(AutoModel::load_model(Device::Cpu, &fixture, &bad_calib).is_err());
 }
+
+#[test]
+fn auto_model_rejects_unknown_family_overrides_uniformly_across_devices() {
+    let fixture = tiny_pi05_fixture_dir();
+    let cases = [
+        (Device::Cpu, "pi05"),
+        (Device::Cpu, "llama"),
+        (Device::Cpu, "qwen3vl"),
+        (Device::Cuda(0), "pi05"),
+        (Device::Cuda(0), "walloss"),
+        (Device::Cuda(0), "molmoact2"),
+        (Device::Cuda(0), "d3"),
+        (Device::Hip(0), "pi05"),
+        (Device::Dcu(0), "pi05"),
+        (Device::Maca(0), "pi05"),
+        (Device::Metal(0), "metal_qwen3"),
+    ];
+    for (device, model_name) in cases {
+        let mut opts = LoadOptions {
+            model_name: Some(model_name.into()),
+            ..LoadOptions::default()
+        };
+        opts.family_overrides
+            .insert("unknown_key".into(), "1".into());
+        let err = AutoModel::load_model(device, &fixture, &opts)
+            .err()
+            .unwrap_or_else(|| panic!("{model_name} on {device:?} must reject family_overrides"));
+        assert!(
+            err.to_string().contains("family_overrides"),
+            "{model_name} on {device:?} gave non-uniform error: {err}"
+        );
+    }
+}
