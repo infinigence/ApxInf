@@ -7,19 +7,19 @@ Python frontend.
 inference. The policy-facing tier is L1; tokenize, normalize, and resize belong
 to the `apxinf` Python package:
 
-- **PI0.5 L1** `ModelRunner.infer_rgb(...)` — resized RGB in; vision patchification
+- **PI0.5 L1** `ActionRunner.infer(...)` — resized RGB in; vision patchification
   runs inside the Rust CUDA graph.
-- **WallOSS L1** `ModelRunner.infer_rgb(...)` — resized RGB in; Qwen2.5-VL
+- **WallOSS L1** `ActionRunner.infer(...)` — resized RGB in; Qwen2.5-VL
   normalization, temporal patchification, and spatial-merge ordering run in
   the captured CUDA path.
-- **WallOSS custom-processor bridge** `ModelRunner._infer_patches(...)` — canonical
+- **WallOSS custom-processor bridge** `_ActionDiagnostics(runner).infer_patches(...)` — canonical
   patches/tokens/action mask in, preserving user-defined Python processors.
 
 Returns `float32` `[action_horizon, action_dim]` in the **normalized** domain.
 
 > **L0** (pre-computed patches in, equivalent to a Rust `Observation(Patches)`)
-> is not an end-user API. It is reachable only under the private name
-> `ModelRunner._infer_patches`, for policy implementations and parity tests.
+> is not an end-user API. It is reachable only under the internal helper
+> `_ActionDiagnostics(runner).infer_patches`, for policy implementations and parity tests.
 
 ## Build
 
@@ -47,7 +47,7 @@ Device parsing also accepts `metal:N` and its `mlx:N` alias; the canonical
 reported name is `metal:N`. Parsing a device does not register an implementation:
 loading still requires the MLX feature and a family with a native MLX path.
 The existing CUDA-only VLA families do not gain Metal support through this alias.
-`ModelRunner` is thread-bound (`#[pyclass(unsendable)]`); use it from the Python
+`ActionRunner` is thread-bound (`#[pyclass(unsendable)]`); use it from the Python
 thread that created it, including when its tensors own lazy MLX arrays.
 
 ## Usage
@@ -56,15 +56,16 @@ thread that created it, including when its tensors own lazy MLX arrays.
 import numpy as np
 import apxinf_py
 
-model = apxinf_py.ModelRunner.load("pi05", "/path/to/checkpoint", device="cuda:0", model_variant="bf16")
+runner = apxinf_py.ActionRunner.load("pi05", "/path/to/checkpoint", device="cuda:0", model_variant="bf16")
+spec = runner.contract()
 
-rgb = np.zeros((model.num_views, model.image_size, model.image_size, 3), np.uint8)
+rgb = np.zeros((spec.num_views, spec.image_size, spec.image_size, 3), np.uint8)
 tokens = np.zeros(16, np.uint32)
 noise = np.random.default_rng(0).standard_normal(
-    model.initial_latent_shape, dtype=np.float32
+    spec.initial_latent_shape, dtype=np.float32
 )
 
-action = model.infer_rgb(rgb, "nhwc", tokens, noise)  # -> [horizon, dim] float32
+action = runner.infer(rgb, "nhwc", tokens, noise=noise)["actions"]  # -> [horizon, dim] float32
 ```
 
 Supplied noise must be finite, C-contiguous `float32` with the runtime's

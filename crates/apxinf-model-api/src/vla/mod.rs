@@ -265,6 +265,16 @@ pub trait PreparedInference {
     }
 
     fn run(&self, request: &ActionRequest<'_>) -> Result<Action>;
+
+    /// Run this prepared plan and report model-local phase timings, when supported.
+    fn run_profiled(
+        &self,
+        _request: &ActionRequest<'_>,
+    ) -> Result<(Action, BTreeMap<String, f64>)> {
+        Err(Error::Other(
+            "this action runtime does not expose phase profiling".into(),
+        ))
+    }
 }
 
 /// Fixed public shape contract of a loaded VLA/WAM action runtime.
@@ -361,6 +371,11 @@ pub trait ActionRuntime {
 
     /// Run inference and copy the resulting action to host as `f32`.
     fn infer_host_f32(&self, request: &ActionRequest<'_>) -> Result<Vec<f32>>;
+
+    /// Whether this runtime exposes phase timings via [`Self::infer_host_f32_profiled`].
+    fn supports_profiling(&self) -> bool {
+        false
+    }
 
     /// Run inference, return host actions, and report model-local phase timings.
     fn infer_host_f32_profiled(

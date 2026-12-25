@@ -614,6 +614,10 @@ impl VlaRuntime for SmolVlaModelRunner {
         self.action_to_host_f32(&action)
     }
 
+    fn supports_profiling(&self) -> bool {
+        true
+    }
+
     fn infer_host_f32_profiled(
         &self,
         request: &VlaRequest<'_>,
@@ -649,5 +653,12 @@ impl PreparedInference for SmolVlaPreparedInference {
 
     fn run(&self, request: &VlaRequest<'_>) -> Result<Action> {
         self.plan.run(request)
+    }
+
+    fn run_profiled(
+        &self,
+        request: &VlaRequest<'_>,
+    ) -> Result<(Action, BTreeMap<String, f64>)> {
+        self.plan.run_profiled(request)
     }
 }

@@ -810,11 +810,12 @@ impl ActionRunnerInner {
     /// release any stale prepared plan before delegating to implicit runtime inference
     /// so two plans are never retained simultaneously.
     fn infer_host_f32(&self, request: &VlaRequest<'_>) -> apxinf_core::Result<Vec<f32>> {
-        let use_prepared = self
-            .prepared
-            .borrow()
-            .as_ref()
-            .is_some_and(|plan| plan.spec().matches(request.observation));
+        let use_prepared = request.metadata.image_grid_thw.is_none()
+            && self
+                .prepared
+                .borrow()
+                .as_ref()
+                .is_some_and(|plan| plan.spec().matches(request.observation));
         if use_prepared {
             let plan_ref = self.prepared.borrow();
             let plan = plan_ref.as_ref().expect("checked prepared plan");
@@ -825,6 +826,36 @@ impl ActionRunnerInner {
             self.prepared.replace(None);
         }
         self.model.infer_host_f32(request)
+    }
+
+    /// Profiled counterpart to [`Self::infer_host_f32`]. Runtimes that do not
+    /// expose phase profiling fail immediately without evicting an explicit plan
+    /// or disturbing the caller's selected policy.
+    fn infer_host_f32_profiled(
+        &self,
+        request: &VlaRequest<'_>,
+    ) -> apxinf_core::Result<(Vec<f32>, BTreeMap<String, f64>)> {
+        let vla = self.model.vla()?;
+        if !vla.supports_profiling() {
+            return vla.infer_host_f32_profiled(request);
+        }
+        let use_prepared = request.metadata.image_grid_thw.is_none()
+            && self
+                .prepared
+                .borrow()
+                .as_ref()
+                .is_some_and(|plan| plan.spec().matches(request.observation));
+        if use_prepared {
+            let plan_ref = self.prepared.borrow();
+            let plan = plan_ref.as_ref().expect("checked prepared plan");
+            let (action, profile) = plan.run_profiled(request)?;
+            return Ok((vla.action_to_host_f32(&action)?, profile));
+        }
+        request.observation.validate()?;
+        if self.prepared.borrow().is_some() {
+            self.prepared.replace(None);
+        }
+        vla.infer_host_f32_profiled(request)
     }
 
     /// Run with an exact caller-provided latent. This is the correctness and
@@ -864,13 +895,7 @@ impl ActionRunnerInner {
     ) -> PyResult<(Bound<'py, PyArray2<f32>>, BTreeMap<String, f64>)> {
         let request =
             VlaRequest::provided_with_metadata(&observation, &latent, grid_metadata(grids));
-        if self.prepared.borrow().is_some() {
-            self.prepared.replace(None);
-        }
-        let (flat, profile) = self
-            .model
-            .infer_host_f32_profiled(&request)
-            .map_err(runtime_err)?;
+        let (flat, profile) = self.infer_host_f32_profiled(&request).map_err(runtime_err)?;
         let actions = self.action_array(py, flat)?;
         Ok((actions, profile))
     }
@@ -883,13 +908,7 @@ impl ActionRunnerInner {
         grids: Option<&[[u32; 3]]>,
     ) -> PyResult<(Bound<'py, PyArray2<f32>>, BTreeMap<String, f64>)> {
         let request = VlaRequest::generated_with_metadata(&observation, rng, grid_metadata(grids));
-        if self.prepared.borrow().is_some() {
-            self.prepared.replace(None);
-        }
-        let (flat, profile) = self
-            .model
-            .infer_host_f32_profiled(&request)
-            .map_err(runtime_err)?;
+        let (flat, profile) = self.infer_host_f32_profiled(&request).map_err(runtime_err)?;
         let actions = self.action_array(py, flat)?;
         Ok((actions, profile))
     }
@@ -1040,8 +1059,9 @@ impl ActionRunner {
         let vla = self.inner.model.vla().map_err(runtime_err)?;
         match token_count {
             None => {
+                vla.clear_prepared().map_err(runtime_err)?;
                 self.inner.prepared.replace(None);
-                vla.clear_prepared().map_err(runtime_err)
+                Ok(())
             }
             Some(token_count) => {
                 let spec = InferenceSpec {
@@ -1050,8 +1070,8 @@ impl ActionRunner {
                 };
                 spec.validate().map_err(runtime_err)?;
                 let policy = parse_execution_policy(policy)?;
+                vla.clear_prepared().map_err(runtime_err)?;
                 self.inner.prepared.replace(None);
-                let _ = vla.clear_prepared();
                 let prepared = vla
                     .prepare_with_policy(&spec, policy)
                     .map_err(runtime_err)?;
@@ -2202,6 +2222,473 @@ mod tests {
                 .unwrap();
             assert_eq!(stats.borrow().live_plans, 0);
             assert_eq!(stats.borrow().clear_count, clear_before + 1);
+        });
+    }
+
+    #[test]
+    fn action_runner_profile_preserves_prepared_plan_on_unsupported_and_reuses_when_supported() {
+        use apxinf_model::{Action, ActionRuntime, ExecutionPolicy};
+
+        #[derive(Default)]
+        struct Stats {
+            prepare_policies: Vec<ExecutionPolicy>,
+            prepared_run_count: usize,
+            prepared_profiled_run_count: usize,
+            implicit_infer_count: usize,
+            implicit_profiled_count: usize,
+            live_plans: usize,
+            max_live_plans: usize,
+        }
+
+        struct ProfilingPlan {
+            spec: InferenceSpec,
+            mode: ExecutionMode,
+            supports_profiling: bool,
+            stats: Rc<RefCell<Stats>>,
+        }
+
+        impl Drop for ProfilingPlan {
+            fn drop(&mut self) {
+                let mut stats = self.stats.borrow_mut();
+                stats.live_plans = stats.live_plans.saturating_sub(1);
+            }
+        }
+
+        impl PreparedInference for ProfilingPlan {
+            fn spec(&self) -> &InferenceSpec {
+                &self.spec
+            }
+
+            fn status(&self) -> PreparationStatus {
+                PreparationStatus::Ready {
+                    mode: self.mode,
+                    fallback_reason: None,
+                }
+            }
+
+            fn run(&self, _request: &VlaRequest<'_>) -> apxinf_core::Result<Action> {
+                self.stats.borrow_mut().prepared_run_count += 1;
+                Ok(Action::new(Tensor::from_f32(
+                    Shape::new(vec![2, 3]),
+                    &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+                )?))
+            }
+
+            fn run_profiled(
+                &self,
+                _request: &VlaRequest<'_>,
+            ) -> apxinf_core::Result<(Action, BTreeMap<String, f64>)> {
+                if !self.supports_profiling {
+                    return Err(apxinf_core::Error::Other(
+                        "this action runtime does not expose phase profiling".into(),
+                    ));
+                }
+                self.stats.borrow_mut().prepared_profiled_run_count += 1;
+                let mut profile = BTreeMap::new();
+                profile.insert("plan_eager_ms".to_string(), 1.5);
+                Ok((
+                    Action::new(Tensor::from_f32(
+                        Shape::new(vec![2, 3]),
+                        &[2.0, 2.0, 2.0, 2.0, 2.0, 2.0],
+                    )?),
+                    profile,
+                ))
+            }
+        }
+
+        struct ProfilingRuntime {
+            contract: VlaContract,
+            supports_profiling: bool,
+            stats: Rc<RefCell<Stats>>,
+        }
+
+        impl ActionRuntime for ProfilingRuntime {
+            fn contract(&self) -> VlaContract {
+                self.contract
+            }
+
+            fn infer(&self, _request: &VlaRequest<'_>) -> apxinf_core::Result<Action> {
+                self.stats.borrow_mut().implicit_infer_count += 1;
+                Ok(Action::new(Tensor::from_f32(
+                    Shape::new(vec![2, 3]),
+                    &[9.0; 6],
+                )?))
+            }
+
+            fn prepare(
+                &self,
+                spec: &InferenceSpec,
+            ) -> apxinf_core::Result<Box<dyn PreparedInference>> {
+                self.prepare_with_policy(spec, ExecutionPolicy::PreferGraph)
+            }
+
+            fn prepare_with_policy(
+                &self,
+                spec: &InferenceSpec,
+                policy: ExecutionPolicy,
+            ) -> apxinf_core::Result<Box<dyn PreparedInference>> {
+                let mut stats = self.stats.borrow_mut();
+                stats.prepare_policies.push(policy);
+                stats.live_plans += 1;
+                stats.max_live_plans = stats.max_live_plans.max(stats.live_plans);
+                let mode = match policy {
+                    ExecutionPolicy::Eager => ExecutionMode::Eager,
+                    ExecutionPolicy::PreferGraph | ExecutionPolicy::RequireGraph => {
+                        ExecutionMode::Graph
+                    }
+                };
+                Ok(Box::new(ProfilingPlan {
+                    spec: *spec,
+                    mode,
+                    supports_profiling: self.supports_profiling,
+                    stats: Rc::clone(&self.stats),
+                }))
+            }
+
+            fn clear_prepared(&self) -> apxinf_core::Result<()> {
+                Ok(())
+            }
+
+            fn execution_mode(&self) -> &'static str {
+                "unprepared"
+            }
+
+            fn infer_host_f32(&self, request: &VlaRequest<'_>) -> apxinf_core::Result<Vec<f32>> {
+                let action = self.infer(request)?;
+                self.action_to_host_f32(&action)
+            }
+
+            fn supports_profiling(&self) -> bool {
+                self.supports_profiling
+            }
+
+            fn infer_host_f32_profiled(
+                &self,
+                _request: &VlaRequest<'_>,
+            ) -> apxinf_core::Result<(Vec<f32>, BTreeMap<String, f64>)> {
+                if !self.supports_profiling {
+                    return Err(apxinf_core::Error::Other(
+                        "this action runtime does not expose phase profiling".into(),
+                    ));
+                }
+                self.stats.borrow_mut().implicit_profiled_count += 1;
+                let mut profile = BTreeMap::new();
+                profile.insert("implicit_ms".to_string(), 9.0);
+                Ok((vec![8.0; 6], profile))
+            }
+        }
+
+        let contract = VlaContract {
+            action_shape: [2, 3],
+            patch_shape: [8, 12],
+            max_token_len: 16,
+            num_views: 2,
+            image_size: 4,
+            patch_size: 2,
+            accepts_rgb_u8: true,
+        };
+
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            use numpy::ndarray::Array4;
+
+            let rgb = Array4::<u8>::zeros((2, 4, 4, 3)).into_pyarray_bound(py);
+            let tokens4 = Array1::<u32>::from_vec(vec![1, 2, 3, 4]).into_pyarray_bound(py);
+            let prepare_kwargs = PyDict::new_bound(py);
+            prepare_kwargs.set_item("policy", "eager").unwrap();
+            let profile_kwargs = PyDict::new_bound(py);
+            profile_kwargs.set_item("profile", true).unwrap();
+
+            // Part A: unsupported profiling preserves explicit Eager plan and policy.
+            let stats_a = Rc::new(RefCell::new(Stats::default()));
+            let runner_a = Py::new(
+                py,
+                ActionRunner {
+                    inner: Rc::new(ActionRunnerInner {
+                        model: LoadedModel::Action(Box::new(ProfilingRuntime {
+                            contract,
+                            supports_profiling: false,
+                            stats: Rc::clone(&stats_a),
+                        })),
+                        contract,
+                        action_tokens: None,
+                        device: Device::Cpu,
+                        sampling_seed: Cell::new(0),
+                        sampling_draw: Cell::new(0),
+                        prepared: RefCell::new(None),
+                    }),
+                },
+            )
+            .unwrap();
+            let bound_a = runner_a.bind(py);
+            bound_a
+                .call_method("prepare", (4usize, "nhwc"), Some(&prepare_kwargs))
+                .unwrap();
+            assert_eq!(stats_a.borrow().live_plans, 1);
+            assert_eq!(
+                bound_a
+                    .call_method0("contract")
+                    .unwrap()
+                    .getattr("execution_mode")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "eager"
+            );
+
+            let err = bound_a
+                .call_method("infer", (&rgb, "nhwc", &tokens4), Some(&profile_kwargs))
+                .unwrap_err();
+            assert!(err.is_instance_of::<PyRuntimeError>(py), "{err}");
+            assert!(
+                err.to_string().contains("does not expose phase profiling"),
+                "{err}"
+            );
+            assert_eq!(stats_a.borrow().live_plans, 1);
+            assert_eq!(
+                bound_a
+                    .call_method0("contract")
+                    .unwrap()
+                    .getattr("execution_mode")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "eager"
+            );
+
+            let out = bound_a
+                .call_method("infer", (&rgb, "nhwc", &tokens4), None)
+                .unwrap();
+            assert_eq!(
+                out.get_item("actions")
+                    .unwrap()
+                    .extract::<PyReadonlyArray2<'_, f32>>()
+                    .unwrap()
+                    .as_slice()
+                    .unwrap(),
+                &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+            );
+            {
+                let s = stats_a.borrow();
+                assert_eq!(s.prepared_run_count, 1);
+                assert_eq!(s.implicit_infer_count, 0);
+                assert_eq!(s.prepare_policies, vec![ExecutionPolicy::Eager]);
+            }
+
+            // Part B: profiling-capable runtime reuses the explicit plan for matching profile=True.
+            let stats_b = Rc::new(RefCell::new(Stats::default()));
+            let runner_b = Py::new(
+                py,
+                ActionRunner {
+                    inner: Rc::new(ActionRunnerInner {
+                        model: LoadedModel::Action(Box::new(ProfilingRuntime {
+                            contract,
+                            supports_profiling: true,
+                            stats: Rc::clone(&stats_b),
+                        })),
+                        contract,
+                        action_tokens: None,
+                        device: Device::Cpu,
+                        sampling_seed: Cell::new(0),
+                        sampling_draw: Cell::new(0),
+                        prepared: RefCell::new(None),
+                    }),
+                },
+            )
+            .unwrap();
+            let bound_b = runner_b.bind(py);
+            bound_b
+                .call_method("prepare", (4usize, "nhwc"), Some(&prepare_kwargs))
+                .unwrap();
+            let out_b = bound_b
+                .call_method("infer", (&rgb, "nhwc", &tokens4), Some(&profile_kwargs))
+                .unwrap();
+            assert_eq!(
+                out_b
+                    .get_item("actions")
+                    .unwrap()
+                    .extract::<PyReadonlyArray2<'_, f32>>()
+                    .unwrap()
+                    .as_slice()
+                    .unwrap(),
+                &[2.0; 6]
+            );
+            let profile_b: BTreeMap<String, f64> =
+                out_b.get_item("profile").unwrap().extract().unwrap();
+            assert_eq!(profile_b.get("plan_eager_ms"), Some(&1.5));
+            {
+                let s = stats_b.borrow();
+                assert_eq!(s.prepared_profiled_run_count, 1);
+                assert_eq!(s.implicit_profiled_count, 0);
+                assert_eq!(s.live_plans, 1);
+                assert_eq!(s.max_live_plans, 1);
+            }
+        });
+    }
+
+    #[test]
+    fn action_runner_prepare_propagates_clear_prepared_error_and_does_not_build_new_plan() {
+        use apxinf_model::{Action, ActionRuntime, ExecutionPolicy};
+
+        struct Stats {
+            fail_clear: bool,
+            implicit_plan_live: bool,
+            live_plans: usize,
+            max_live_plans: usize,
+            prepare_policies: Vec<ExecutionPolicy>,
+        }
+
+        struct OwnedPlan {
+            spec: InferenceSpec,
+            stats: Rc<RefCell<Stats>>,
+        }
+
+        impl Drop for OwnedPlan {
+            fn drop(&mut self) {
+                let mut stats = self.stats.borrow_mut();
+                stats.live_plans = stats.live_plans.saturating_sub(1);
+            }
+        }
+
+        impl PreparedInference for OwnedPlan {
+            fn spec(&self) -> &InferenceSpec {
+                &self.spec
+            }
+
+            fn status(&self) -> PreparationStatus {
+                PreparationStatus::Ready {
+                    mode: ExecutionMode::Eager,
+                    fallback_reason: None,
+                }
+            }
+
+            fn run(&self, _request: &VlaRequest<'_>) -> apxinf_core::Result<Action> {
+                Ok(Action::new(Tensor::from_f32(
+                    Shape::new(vec![2, 3]),
+                    &[1.0; 6],
+                )?))
+            }
+        }
+
+        struct FailingClearRuntime {
+            contract: VlaContract,
+            stats: Rc<RefCell<Stats>>,
+        }
+
+        impl ActionRuntime for FailingClearRuntime {
+            fn contract(&self) -> VlaContract {
+                self.contract
+            }
+
+            fn infer(&self, _request: &VlaRequest<'_>) -> apxinf_core::Result<Action> {
+                Ok(Action::new(Tensor::from_f32(
+                    Shape::new(vec![2, 3]),
+                    &[1.0; 6],
+                )?))
+            }
+
+            fn prepare(
+                &self,
+                spec: &InferenceSpec,
+            ) -> apxinf_core::Result<Box<dyn PreparedInference>> {
+                self.prepare_with_policy(spec, ExecutionPolicy::PreferGraph)
+            }
+
+            fn prepare_with_policy(
+                &self,
+                spec: &InferenceSpec,
+                policy: ExecutionPolicy,
+            ) -> apxinf_core::Result<Box<dyn PreparedInference>> {
+                let mut stats = self.stats.borrow_mut();
+                stats.prepare_policies.push(policy);
+                stats.live_plans += 1;
+                stats.max_live_plans = stats.max_live_plans.max(stats.live_plans);
+                Ok(Box::new(OwnedPlan {
+                    spec: *spec,
+                    stats: Rc::clone(&self.stats),
+                }))
+            }
+
+            fn clear_prepared(&self) -> apxinf_core::Result<()> {
+                let mut stats = self.stats.borrow_mut();
+                if stats.fail_clear {
+                    return Err(apxinf_core::Error::Other("injected sync failure".into()));
+                }
+                if stats.implicit_plan_live {
+                    stats.implicit_plan_live = false;
+                    stats.live_plans = stats.live_plans.saturating_sub(1);
+                }
+                Ok(())
+            }
+
+            fn infer_host_f32(&self, request: &VlaRequest<'_>) -> apxinf_core::Result<Vec<f32>> {
+                let action = self.infer(request)?;
+                self.action_to_host_f32(&action)
+            }
+        }
+
+        let contract = VlaContract {
+            action_shape: [2, 3],
+            patch_shape: [8, 12],
+            max_token_len: 16,
+            num_views: 2,
+            image_size: 4,
+            patch_size: 2,
+            accepts_rgb_u8: true,
+        };
+        let stats = Rc::new(RefCell::new(Stats {
+            fail_clear: true,
+            implicit_plan_live: true,
+            live_plans: 1,
+            max_live_plans: 1,
+            prepare_policies: Vec::new(),
+        }));
+        let runner = ActionRunner {
+            inner: Rc::new(ActionRunnerInner {
+                model: LoadedModel::Action(Box::new(FailingClearRuntime {
+                    contract,
+                    stats: Rc::clone(&stats),
+                })),
+                contract,
+                action_tokens: None,
+                device: Device::Cpu,
+                sampling_seed: Cell::new(0),
+                sampling_draw: Cell::new(0),
+                prepared: RefCell::new(None),
+            }),
+        };
+
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let py_runner = Py::new(py, runner).unwrap();
+            let bound = py_runner.bind(py);
+            let kwargs = PyDict::new_bound(py);
+            kwargs.set_item("policy", "eager").unwrap();
+
+            let err = bound
+                .call_method("prepare", (4usize, "nhwc"), Some(&kwargs))
+                .unwrap_err();
+            assert!(err.is_instance_of::<PyRuntimeError>(py), "{err}");
+            assert!(err.to_string().contains("injected sync failure"), "{err}");
+            {
+                let s = stats.borrow();
+                assert!(s.prepare_policies.is_empty());
+                assert!(s.implicit_plan_live);
+                assert_eq!(s.live_plans, 1);
+                assert_eq!(s.max_live_plans, 1);
+            }
+
+            stats.borrow_mut().fail_clear = false;
+            bound
+                .call_method("prepare", (4usize, "nhwc"), Some(&kwargs))
+                .unwrap();
+            {
+                let s = stats.borrow();
+                assert!(!s.implicit_plan_live);
+                assert_eq!(s.prepare_policies, vec![ExecutionPolicy::Eager]);
+                assert_eq!(s.live_plans, 1);
+                assert_eq!(s.max_live_plans, 1);
+            }
         });
     }
 }

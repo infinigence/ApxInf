@@ -338,6 +338,10 @@ impl VlaRuntime for WallossModelRunner {
         self.plan_for(request)?.run(request)
     }
 
+    fn supports_profiling(&self) -> bool {
+        true
+    }
+
     fn infer_host_f32_profiled(
         &self,
         request: &VlaRequest<'_>,

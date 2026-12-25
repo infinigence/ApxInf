@@ -364,6 +364,13 @@ impl PreparedInference for WallossPreparedInference {
         };
         Ok(Action::new(output))
     }
+
+    fn run_profiled(
+        &self,
+        request: &VlaRequest<'_>,
+    ) -> Result<(Action, BTreeMap<String, f64>)> {
+        WallossPreparedInference::run_profiled(self, request)
+    }
 }
 
 /// Packed `u8` byte count of the RGB views for `shape`, or `None` on overflow.
