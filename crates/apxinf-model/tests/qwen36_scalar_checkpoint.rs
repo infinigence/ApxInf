@@ -17,7 +17,7 @@ fn load_native_mixed_precision_checkpoint() {
 
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "requires Thor, QWEN36_CHECKPOINT and RECIPES"]
+#[ignore = "requires Thor, QWEN36_CHECKPOINT, KV and RECIPES"]
 fn scalar_generate_capacity_cancel_and_retry() {
     use apxinf_core::Device;
     use apxinf_model::{
@@ -32,6 +32,9 @@ fn scalar_generate_capacity_cancel_and_retry() {
         ..Default::default()
     };
     let mut model = AutoModel::load_model(Device::Cuda(0), path, &options).unwrap();
+    if options.model_variant.as_deref() == Some("fp16") {
+        assert!(!model.text_capabilities().unwrap().image);
+    }
     let mut seed = 0x35A3_BF04_4096_0001u64;
     let ids: Vec<_> = (0..128)
         .map(|_| {

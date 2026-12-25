@@ -192,6 +192,13 @@ pub fn load_qwen35_device_weights_from_path_with_options(
     execution: Qwen35ExecutionOptions,
 ) -> Result<Qwen35DeviceWeights> {
     let architecture = Qwen35MoeArchitecture::from_config(config)?;
+    if execution.activation_storage == super::execution::Qwen35ActivationStorage::Fp16
+        && (!matches!(ctx.caps().sm, 101 | 110) || !fused_routed_moe_available())
+    {
+        return Err(invalid(
+            "35B fp16 requires Thor SM101/SM110 with Edge NVFP4 MoE",
+        ));
+    }
     let mut loader = Qwen35SafetensorsLoader::open(config, path)?;
 
     let embedding = upload_unchanged(
@@ -221,12 +228,73 @@ pub fn load_qwen35_device_weights_from_path_with_options(
         )?);
     }
     loader.finish()?;
-    Ok(Qwen35DeviceWeights {
+    Qwen35DeviceWeights {
         embedding,
         layers,
         final_norm,
         lm_head,
-    })
+    }
+    .with_activation_storage(ctx, execution.activation_storage)
+}
+
+impl Qwen35DeviceWeights {
+    /// Convert resident dense operands once, before any prepared reader exists.
+    /// FP8/FP4 payloads and every quantization scale are retained byte-for-byte.
+    pub(super) fn with_activation_storage(
+        mut self,
+        ctx: &CudaContext,
+        storage: super::execution::Qwen35ActivationStorage,
+    ) -> Result<Self> {
+        if storage == super::execution::Qwen35ActivationStorage::Bf16 {
+            return Ok(self);
+        }
+        fn convert(ctx: &CudaContext, t: &mut Tensor, dtype: DType) -> Result<()> {
+            if t.dtype() == dtype {
+                return Ok(());
+            }
+            if t.dtype() != DType::BF16 {
+                return Err(invalid("FP16 dense conversion requires checkpoint BF16"));
+            }
+            let next =
+                CudaBuffer::alloc(t.shape().numel() * dtype.size_in_bytes(), ctx.device_id())
+                    .map_err(Error::Cuda)?
+                    .as_tensor(t.shape().clone(), dtype)
+                    .map_err(Error::Cuda)?;
+            ops::cast(ctx, t, &next)?;
+            ctx.synchronize().map_err(Error::Cuda)?;
+            *t = next;
+            Ok(())
+        }
+        fn half(ctx: &CudaContext, t: &mut Tensor) -> Result<()> {
+            convert(ctx, t, DType::F16)
+        }
+        fn dense(ctx: &CudaContext, l: &mut DeviceDenseLinear) -> Result<()> {
+            half(ctx, &mut l.weight)
+        }
+        half(ctx, &mut self.embedding)?;
+        half(ctx, &mut self.final_norm)?;
+        for layer in &mut self.layers {
+            half(ctx, &mut layer.input_layernorm)?;
+            half(ctx, &mut layer.post_attention_layernorm)?;
+            match &mut layer.mixer {
+                DeviceMixerWeights::Gdn(g) => {
+                    convert(ctx, &mut g.a_log, DType::F32)?;
+                    half(ctx, &mut g.conv1d)?;
+                    half(ctx, &mut g.dt_bias)?;
+                    half(ctx, &mut g.norm)?;
+                    dense(ctx, &mut g.in_proj_a)?;
+                    dense(ctx, &mut g.in_proj_b)?;
+                }
+                DeviceMixerWeights::FullAttention(a) => {
+                    half(ctx, &mut a.q_norm)?;
+                    half(ctx, &mut a.k_norm)?;
+                }
+            }
+            dense(ctx, &mut layer.moe.router)?;
+            dense(ctx, &mut layer.moe.shared_expert_gate)?;
+        }
+        Ok(self)
+    }
 }
 
 fn upload_layer(

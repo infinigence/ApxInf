@@ -192,6 +192,24 @@ pub struct Qwen35ExecutionOptions {
 }
 
 impl Qwen35ExecutionOptions {
+    pub(super) fn scalar_variant(variant: Option<&str>) -> Result<Self, String> {
+        match variant {
+            None | Some("auto" | "bf16") => Ok(Self::default()),
+            Some("fp8_dynamic") => Ok(Self {
+                kv_cache: Qwen35KvCacheDType::Fp8Dynamic,
+                ..Self::default()
+            }),
+            Some("fp16") => Ok(Self {
+                activation_storage: Qwen35ActivationStorage::Fp16,
+                kv_cache: Qwen35KvCacheDType::Fp16,
+                // Match the shared precision policy. Scalar generation allocates no draft.
+                draft_kv_cache: Qwen35DraftKvCacheDType::Fp16,
+                moe_activation: Qwen35MoeActivation::Nvfp4,
+            }),
+            Some(other) => Err(format!("unsupported 35B model variant {other}")),
+        }
+    }
+
     pub fn validate(self) -> Result<(), String> {
         if self.activation_storage == Qwen35ActivationStorage::Fp16
             && (self.kv_cache != Qwen35KvCacheDType::Fp16
@@ -331,5 +349,23 @@ mod tests {
         .validate()
         .is_err());
         assert_eq!("fp16".parse(), Ok(Qwen35ActivationStorage::Fp16));
+    }
+
+    #[test]
+    fn scalar_variants_bind_activation_and_kv_together() {
+        for name in [None, Some("auto"), Some("bf16")] {
+            assert_eq!(
+                Qwen35ExecutionOptions::scalar_variant(name),
+                Ok(Qwen35ExecutionOptions::default())
+            );
+        }
+        let half = Qwen35ExecutionOptions::scalar_variant(Some("fp16")).unwrap();
+        half.validate().unwrap();
+        assert_eq!(half.activation_storage, Qwen35ActivationStorage::Fp16);
+        assert_eq!(half.kv_cache, Qwen35KvCacheDType::Fp16);
+        let dynamic = Qwen35ExecutionOptions::scalar_variant(Some("fp8_dynamic")).unwrap();
+        assert_eq!(dynamic.activation_storage, Qwen35ActivationStorage::Bf16);
+        assert_eq!(dynamic.kv_cache, Qwen35KvCacheDType::Fp8Dynamic);
+        assert!(Qwen35ExecutionOptions::scalar_variant(Some("fp8")).is_err());
     }
 }

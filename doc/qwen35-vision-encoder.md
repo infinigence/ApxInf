@@ -9,6 +9,9 @@ policy, warp normalization and prepared BF16 attention together. Other devices
 retain the ordered BF16 path. The two paths can produce different greedy tokens
 because their floating-point reductions differ.
 
+Use the default BF16 variant or `fp8_dynamic` for image input. The optional
+`fp16` text decoder reports no image support and rejects image requests.
+
 Scalar generation disables image feature reuse by default. Set
 `LoadOptions::encoder_cache_budget_bytes` to a positive budget to enable reuse
 on the loaded model. Standalone callers supply their own cache limits.

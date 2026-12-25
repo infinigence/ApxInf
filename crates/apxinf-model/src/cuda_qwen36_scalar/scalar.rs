@@ -3,7 +3,7 @@ use super::{
     config::Qwen35MoeConfig,
     decoder::Qwen35Decoder,
     device_weights::{load_qwen35_device_weights_from_path_with_options, Qwen35DeviceWeights},
-    execution::{Qwen35ExecutionOptions, Qwen35KvCacheDType},
+    execution::Qwen35ExecutionOptions,
     session::Qwen35Session,
 };
 use crate::{LlmInput, LlmTrait, LoadOptions, LoadedModel};
@@ -60,15 +60,9 @@ impl Scalar {
         if capacity == 0 || capacity > limit {
             return Err(Error::Other(format!("KV capacity must be in 1..={limit}")));
         }
-        let kv_cache = match options.model_variant.as_deref() {
-            None | Some("auto" | "bf16") => Qwen35KvCacheDType::Bf16,
-            Some("fp8_dynamic") => Qwen35KvCacheDType::Fp8Dynamic,
-            Some(other) => return Err(Error::Other(format!("unsupported 35B KV variant {other}"))),
-        };
-        let execution = Qwen35ExecutionOptions {
-            kv_cache,
-            ..Default::default()
-        };
+        let execution = Qwen35ExecutionOptions::scalar_variant(options.model_variant.as_deref())
+            .map_err(Error::Other)?;
+        let storage = execution.activation_storage.tensor_dtype();
         execution.validate().map_err(Error::Other)?;
         let recipe = crate::auto::cuda_recipe_options(options)?;
         let ctx =
@@ -77,13 +71,19 @@ impl Scalar {
         let weights =
             load_qwen35_device_weights_from_path_with_options(&ctx, &config, path, execution)?;
         let dynamic = execution.uses_thor_dynamic_fp8_decode(ordinal, capacity);
-        let decoder = Qwen35Decoder::with_execution(&config, dynamic)?.with_bf16_decode_graphs(
-            execution.uses_thor_bf16_decode_graphs(ordinal, ctx.caps().sm, capacity),
-        );
-        let attention = Qwen35Fp8AttentionBackend::with_kv_cache(&config, kv_cache, None)?;
+        let decoder = Qwen35Decoder::with_execution(&config, dynamic)?
+            .with_bf16_decode_graphs(execution.uses_thor_bf16_decode_graphs(
+                ordinal,
+                ctx.caps().sm,
+                capacity,
+            ))
+            .with_storage(storage);
+        let attention =
+            Qwen35Fp8AttentionBackend::with_kv_cache(&config, execution.kv_cache, None)?
+                .with_storage(storage);
         let session = Qwen35Session::new(&ctx, &decoder, &weights, attention, capacity)?;
         ctx.synchronize().map_err(Error::Cuda)?;
-        let vision_config = config.vision_config;
+        let vision_config = config.vision_config.filter(|_| storage == DType::BF16);
         Ok(Scalar {
             checkpoint: path.to_owned(),
             vision_config,
@@ -284,6 +284,11 @@ impl LlmTrait for Scalar {
             ));
         }
         if let Some(image) = input.image {
+            if self.weights.embedding.dtype() == DType::F16 {
+                return Err(Error::Contract(
+                    "35B fp16 supports text only, use bf16 or fp8_dynamic for images".into(),
+                ));
+            }
             let positions = super::vision_input::ImagePositions::new(ids, image.grid_thw)?;
             // Reject invalid input before paying for the first weight upload.
             // A loaded encoder already checks the pixels on every encode.
