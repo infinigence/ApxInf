@@ -5,14 +5,16 @@
 
 pub mod auto;
 pub mod builtin;
+pub mod llama;
 pub mod profiling;
+pub mod qwen3vl;
 pub mod vision_preprocess;
 
 pub use apxinf_model_api::{
     asr_trait, bounded_cache, debug, decision, generation_config, image, llm_trait, registry,
     tts_trait, video, vla,
 };
-pub use apxinf_models_cpu::{cpu_pi05, llama, qwen3vl};
+pub use apxinf_models_cpu::cpu_pi05;
 pub use apxinf_models_cuda::{
     cuda_cosmos3_edge, cuda_cosmos_policy, cuda_minimax_h3, cuda_minimax_h3_image, cuda_molmoact2,
     d3, gr00t, pi05, pi0fast, qwen_drive,
