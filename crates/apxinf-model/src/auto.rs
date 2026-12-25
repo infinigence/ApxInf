@@ -638,6 +638,11 @@ impl AutoModel {
         if device == Device::Htp {
             return Self::load_htp(path, options);
         }
+        if options.max_context.is_some() {
+            return Err(Error::Contract(
+                "max_context override is only supported on Device::Htp",
+            ));
+        }
         let detected_model_name;
         let model_name = match options.model_name.as_deref() {
             Some(model_name) => model_name,
@@ -1146,6 +1151,19 @@ mod tests {
                 Error::UnsupportedDevice(Device::Htp) | Error::Contract(_)
             ));
         }
+    }
+
+    #[test]
+    fn non_htp_rejects_max_context() {
+        let options = LoadOptions {
+            model_name: Some("llama".into()),
+            max_context: Some(1024),
+            ..Default::default()
+        };
+        let error = AutoModel::load_model(Device::Cpu, "no-checkpoint", &options)
+            .err()
+            .expect("non-HTP device must reject max_context");
+        assert!(matches!(error, Error::Contract(_)));
     }
 
     #[cfg(not(feature = "mlx"))]

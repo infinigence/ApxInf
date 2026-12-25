@@ -4,7 +4,7 @@ mod graph;
 
 use apxinf_core::{
     Backend, DType, Device, Error, NextTokenLogits, Result, Tensor, TokenPenalties, TokenSampler,
-    TokenSelection, TokenSamplingParams,
+    TokenSamplingParams, TokenSelection,
 };
 use apxinf_htp::{Runtime, WIDE_BATCH};
 use apxinf_loader::ModelConfig;
@@ -46,7 +46,9 @@ pub(crate) fn factory(
         ));
     }
     let capacity = match options.max_context {
-        Some(n) => u32::try_from(n).map_err(|_| Error::Contract("MiniCPM5 HTP max_context overflow"))?,
+        Some(n) => {
+            u32::try_from(n).map_err(|_| Error::Contract("MiniCPM5 HTP max_context overflow"))?
+        }
         None => match std::env::var("APXINF_HTP_MAX_CTX") {
             Ok(s) if !s.is_empty() => s
                 .parse::<u32>()
@@ -55,7 +57,9 @@ pub(crate) fn factory(
         },
     };
     if !(1..=MAX_CAP).contains(&capacity) {
-        return Err(Error::Contract("MiniCPM5 HTP max_context must be 1..=131072"));
+        return Err(Error::Contract(
+            "MiniCPM5 HTP max_context must be 1..=131072",
+        ));
     }
     let (file, graph) = graph::load(path, capacity)?;
     let has_compact = graph.weights.iter().any(|w| w.compact);
@@ -65,15 +69,14 @@ pub(crate) fn factory(
         match std::env::var_os("APXINF_HTP_CACHE") {
             Some(v) if v == "0" => None,
             Some(v) if !v.is_empty() => Some(std::path::PathBuf::from(v)),
-            _ => Some(std::path::PathBuf::from(format!("{}.apxhtp", path.display()))),
+            _ => Some(std::path::PathBuf::from(format!(
+                "{}.apxhtp",
+                path.display()
+            ))),
         }
     };
-    let runtime = Runtime::load_with_cache(
-        file,
-        &graph,
-        "libapxgraph_skel.so",
-        cache_path.as_deref(),
-    )?;
+    let runtime =
+        Runtime::load_with_cache(file, &graph, "libapxgraph_skel.so", cache_path.as_deref())?;
     let prefix_cache_enabled = match std::env::var("APXINF_HTP_PREFIX_CACHE") {
         Ok(s) if s == "0" || s.eq_ignore_ascii_case("false") => false,
         _ => true,
@@ -291,6 +294,9 @@ impl LlmTrait for Model {
         if input.image.is_some() {
             return Err(Error::Contract("MiniCPM5 HTP is text-only"));
         }
+        if prompt_end as usize != input.token_ids.len() {
+            return Err(Error::Contract("MiniCPM5 HTP prompt_end mismatch"));
+        }
         if matches!(params.selection, TokenSelection::Greedy)
             && params.penalties == TokenPenalties::default()
             && !params.return_logprob
@@ -350,7 +356,12 @@ impl TokenSequence for HtpGreedyTokenSequence<'_> {
                 },
             }
         } else {
-            let prev_id = self.previous.unwrap().token_id;
+            let prev_id = self
+                .previous
+                .ok_or(Error::Contract(
+                    "missing previous token in HTP decode sequence",
+                ))?
+                .token_id;
             self.model.validate(&[prev_id], self.position)?;
             let (token_id, _) = self.model.runtime.forward_argmax(prev_id)?;
             self.model.cached_tokens.push(prev_id);

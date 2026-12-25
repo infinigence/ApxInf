@@ -10,14 +10,113 @@ pub(crate) const ABI: u32 = 2;
 pub(crate) const NO_LOGITS: u32 = 3;
 pub(crate) const ARGMAX_LOGITS: u32 = 4;
 pub(crate) const PROF_READ: u32 = 5;
-#[allow(dead_code)]
-pub(crate) const KV_BIND: u32 = 6;
 pub(crate) const SET_POS: u32 = 7;
-#[allow(dead_code)]
-pub(crate) const SHARD_DETACH: u32 = 8;
 pub(crate) const KV_BIND_BATCH: u32 = 9;
 pub(crate) const SHARD_DETACH_BATCH: u32 = 10;
 pub(crate) const SET_KV_CAP: u32 = 11;
+pub(crate) const CACHE_MAGIC: &[u8; 8] = b"APXHTP01";
+pub(crate) const CACHE_VERSION: u32 = 3;
+pub(crate) const CACHE_HEADER_BYTES: usize = 4096;
+pub(crate) const CACHE_MAX_SHARDS: usize = 64;
+const CACHE_LAYOUT_HASH_OFFSET: usize = 56 + 4 * CACHE_MAX_SHARDS;
+
+pub(crate) fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
+
+/// Deterministic identity hash of the repacked weight layout and offline
+/// W8A8 metadata produced for a `Graph`.
+pub(crate) fn graph_layout_hash(graph: &Graph) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    h = fnv1a_update(h, &ABI.to_le_bytes());
+    h = fnv1a_update(h, &(graph.weights.len() as u64).to_le_bytes());
+    for span in &graph.weights {
+        h = fnv1a_update(h, &span.offset.to_le_bytes());
+        h = fnv1a_update(h, &span.cols.to_le_bytes());
+        h = fnv1a_update(h, &span.rows.to_le_bytes());
+        h = fnv1a_update(h, &(span.kind as u32).to_le_bytes());
+        h = fnv1a_update(h, &span.bytes.to_le_bytes());
+        let flags = u8::from(span.q4k_c1)
+            | (u8::from(span.q4k_hdr) << 1)
+            | (u8::from(span.tile) << 2)
+            | (u8::from(span.compact) << 3);
+        h = fnv1a_update(h, &[flags]);
+        let meta = w8a8_meta_bytes(span.kind, span.cols, span.rows) as u64;
+        h = fnv1a_update(h, &meta.to_le_bytes());
+    }
+    h
+}
+
+pub(crate) fn encode_cache_header(
+    gguf_size: u64,
+    gguf_hash: u64,
+    layout_hash: u64,
+    total_resident: u64,
+    total_decode: u64,
+    shard_sizes: &[u32],
+) -> [u8; CACHE_HEADER_BYTES] {
+    debug_assert!(shard_sizes.len() <= CACHE_MAX_SHARDS);
+    let mut hdr = [0u8; CACHE_HEADER_BYTES];
+    hdr[0..8].copy_from_slice(CACHE_MAGIC);
+    hdr[8..12].copy_from_slice(&CACHE_VERSION.to_le_bytes());
+    hdr[16..24].copy_from_slice(&gguf_size.to_le_bytes());
+    hdr[24..32].copy_from_slice(&gguf_hash.to_le_bytes());
+    hdr[32..36].copy_from_slice(&(shard_sizes.len() as u32).to_le_bytes());
+    hdr[40..48].copy_from_slice(&total_resident.to_le_bytes());
+    hdr[48..56].copy_from_slice(&total_decode.to_le_bytes());
+    for (i, &s) in shard_sizes.iter().enumerate() {
+        hdr[56 + 4 * i..60 + 4 * i].copy_from_slice(&s.to_le_bytes());
+    }
+    hdr[CACHE_LAYOUT_HASH_OFFSET..CACHE_LAYOUT_HASH_OFFSET + 8]
+        .copy_from_slice(&layout_hash.to_le_bytes());
+    hdr
+}
+
+pub(crate) fn validate_cache_header(
+    hdr: &[u8; CACHE_HEADER_BYTES],
+    actual_file_len: u64,
+    gguf_size: u64,
+    gguf_hash: u64,
+    layout_hash: u64,
+    expected_shards: &[u32],
+) -> bool {
+    if expected_shards.len() > CACHE_MAX_SHARDS || &hdr[0..8] != CACHE_MAGIC {
+        return false;
+    }
+    let ver = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+    let sz = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
+    let h = u64::from_le_bytes(hdr[24..32].try_into().unwrap());
+    let ns = u32::from_le_bytes(hdr[32..36].try_into().unwrap()) as usize;
+    let lh = u64::from_le_bytes(
+        hdr[CACHE_LAYOUT_HASH_OFFSET..CACHE_LAYOUT_HASH_OFFSET + 8]
+            .try_into()
+            .unwrap(),
+    );
+    if ver != CACHE_VERSION
+        || sz != gguf_size
+        || h != gguf_hash
+        || lh != layout_hash
+        || ns != expected_shards.len()
+    {
+        return false;
+    }
+    let mut expected_file_len = CACHE_HEADER_BYTES as u64;
+    for (i, &want) in expected_shards.iter().enumerate() {
+        let got = u32::from_le_bytes(hdr[56 + 4 * i..60 + 4 * i].try_into().unwrap());
+        if got != want {
+            return false;
+        }
+        expected_file_len = match expected_file_len.checked_add(u64::from(want)) {
+            Some(v) => v,
+            None => return false,
+        };
+    }
+    actual_file_len == expected_file_len
+}
 pub(crate) const MAX_SHARD: usize = 256;
 pub(crate) const KV_SHARD_BASE: usize = 64;
 pub(crate) const MAX_CTX: u32 = 131_072;
@@ -201,13 +300,15 @@ pub(crate) fn compact_convert_chunk(kind: WeightKind, cols: u32, src: &[u8], dst
                 let pd = &mut dst[pr * COMPACT_Q6_PAIR_BYTES..(pr + 1) * COMPACT_Q6_PAIR_BYTES];
                 for r in 0..32 {
                     let blk0 = &src[r * raw_rb + (2 * pr) * 210..r * raw_rb + (2 * pr + 1) * 210];
-                    let blk1 = &src[r * raw_rb + (2 * pr + 1) * 210..r * raw_rb + (2 * pr + 2) * 210];
+                    let blk1 =
+                        &src[r * raw_rb + (2 * pr + 1) * 210..r * raw_rb + (2 * pr + 2) * 210];
                     pd[4 * r..4 * r + 2].copy_from_slice(&blk0[208..210]);
                     pd[4 * r + 2..4 * r + 4].copy_from_slice(&blk1[208..210]);
                 }
                 for s in 0..2 {
                     let b = 2 * pr + s;
-                    let sd = &mut pd[128 + s * COMPACT_Q6_SB_BYTES..128 + (s + 1) * COMPACT_Q6_SB_BYTES];
+                    let sd =
+                        &mut pd[128 + s * COMPACT_Q6_SB_BYTES..128 + (s + 1) * COMPACT_Q6_SB_BYTES];
                     for r in 0..32 {
                         let blk = &src[r * raw_rb + b * 210..r * raw_rb + (b + 1) * 210];
                         for k in 0..4 {
@@ -266,7 +367,8 @@ pub(crate) fn compute_w8a8_meta_pair(kind: WeightKind, cols: u32, src64: &[u8], 
                         let row_base = (side * 32 + r) * raw_rb;
                         let mut wmax = 0.0f32;
                         for b_local in 0..8 {
-                            let blk = &src64[row_base + (g * 8 + b_local) * 144..row_base + (g * 8 + b_local + 1) * 144];
+                            let blk = &src64[row_base + (g * 8 + b_local) * 144
+                                ..row_base + (g * 8 + b_local + 1) * 144];
                             let d = f16_value(u16::from_le_bytes([blk[0], blk[1]]));
                             let dm = f16_value(u16::from_le_bytes([blk[2], blk[3]]));
                             let sbytes = &blk[4..16];
@@ -275,23 +377,36 @@ pub(crate) fn compute_w8a8_meta_pair(kind: WeightKind, cols: u32, src64: &[u8], 
                                 let mn = dm * f32::from(q4_min(sbytes, gb));
                                 let e0 = mn.abs();
                                 let e1 = (15.0f32 * sf - mn).abs();
-                                if e0 > wmax { wmax = e0; }
-                                if e1 > wmax { wmax = e1; }
+                                if e0 > wmax {
+                                    wmax = e0;
+                                }
+                                if e1 > wmax {
+                                    wmax = e1;
+                                }
                             }
                         }
-                        let sc = if wmax > 1e-30f32 { 8128.0f32 / wmax } else { 0.0f32 };
+                        let sc = if wmax > 1e-30f32 {
+                            8128.0f32 / wmax
+                        } else {
+                            0.0f32
+                        };
                         let mut sum_w = 0i32;
                         let mut l1_w = 0i32;
                         for b_local in 0..8 {
-                            let blk = &src64[row_base + (g * 8 + b_local) * 144..row_base + (g * 8 + b_local + 1) * 144];
+                            let blk = &src64[row_base + (g * 8 + b_local) * 144
+                                ..row_base + (g * 8 + b_local + 1) * 144];
                             let d = f16_value(u16::from_le_bytes([blk[0], blk[1]]));
                             let dm = f16_value(u16::from_le_bytes([blk[2], blk[3]]));
                             let d_sc = d * sc;
                             let neg_m_sc = (-dm) * sc;
                             let sbytes = &blk[4..16];
                             for gb in 0..8 {
-                                let alpha = (d_sc * f32::from(q4_scale(sbytes, gb))).round_ties_even() as i32;
-                                let beta = (neg_m_sc * f32::from(q4_min(sbytes, gb))).round_ties_even() as i32;
+                                let alpha = (d_sc * f32::from(q4_scale(sbytes, gb)))
+                                    .round_ties_even()
+                                    as i32;
+                                let beta = (neg_m_sc * f32::from(q4_min(sbytes, gb)))
+                                    .round_ties_even()
+                                    as i32;
                                 let code_base = 16 + (gb >> 1) * 32;
                                 let shift = 4 * (gb & 1);
                                 for i in 0..32 {
@@ -303,7 +418,11 @@ pub(crate) fn compute_w8a8_meta_pair(kind: WeightKind, cols: u32, src64: &[u8], 
                             }
                         }
                         let max_mag = (l1_w as u32) << 7;
-                        let p = if max_mag != 0 { (17 - max_mag.leading_zeros() as i32).max(0) } else { 0 };
+                        let p = if max_mag != 0 {
+                            (17 - max_mag.leading_zeros() as i32).max(0)
+                        } else {
+                            0
+                        };
                         let rnd = (1i32 << p) >> 1;
                         let ib = (32768i32 << p) + rnd - (sum_w << 7);
                         let dw = wmax * (1.0f32 / 127.0f32) * ((1u32 << p) as f32);
@@ -311,7 +430,8 @@ pub(crate) fn compute_w8a8_meta_pair(kind: WeightKind, cols: u32, src64: &[u8], 
                         let exp_lo = ((24 - p) << 10) as u32;
                         let r4 = 4 * r;
                         mp[side * 128 + r4..side * 128 + r4 + 4].copy_from_slice(&sc.to_le_bytes());
-                        mp[256 + side * 128 + r4..256 + side * 128 + r4 + 4].copy_from_slice(&dw.to_le_bytes());
+                        mp[256 + side * 128 + r4..256 + side * 128 + r4 + 4]
+                            .copy_from_slice(&dw.to_le_bytes());
                         let b0 = 512 + side * 512;
                         mp[b0 + r4..b0 + r4 + 4].copy_from_slice(&exp_hi.to_le_bytes());
                         mp[b0 + 128 + r4..b0 + 128 + r4 + 4].copy_from_slice(&ib.to_le_bytes());
@@ -330,23 +450,33 @@ pub(crate) fn compute_w8a8_meta_pair(kind: WeightKind, cols: u32, src64: &[u8], 
                         let row_base = (side * 32 + r) * raw_rb;
                         let mut wmax = 0.0f32;
                         for b_local in 0..8 {
-                            let blk = &src64[row_base + (g * 8 + b_local) * 210..row_base + (g * 8 + b_local + 1) * 210];
+                            let blk = &src64[row_base + (g * 8 + b_local) * 210
+                                ..row_base + (g * 8 + b_local + 1) * 210];
                             let d = f16_value(u16::from_le_bytes([blk[208], blk[209]]));
                             for idx in 0..16 {
                                 let sf = (d * f32::from(blk[192 + idx] as i8)).abs();
-                                if sf > wmax { wmax = sf; }
+                                if sf > wmax {
+                                    wmax = sf;
+                                }
                             }
                         }
-                        let sc_q = if wmax > 1e-30f32 { 1016.0f32 / wmax } else { 0.0f32 };
+                        let sc_q = if wmax > 1e-30f32 {
+                            1016.0f32 / wmax
+                        } else {
+                            0.0f32
+                        };
                         let mut sum_w = 0i32;
                         let mut l1_w = 0i32;
                         for b_local in 0..8 {
-                            let blk = &src64[row_base + (g * 8 + b_local) * 210..row_base + (g * 8 + b_local + 1) * 210];
+                            let blk = &src64[row_base + (g * 8 + b_local) * 210
+                                ..row_base + (g * 8 + b_local + 1) * 210];
                             let d = f16_value(u16::from_le_bytes([blk[208], blk[209]]));
                             let d_sc = d * sc_q;
                             for gb in 0..8 {
                                 for h in 0..2 {
-                                    let mh = (d_sc * f32::from(blk[192 + 2 * gb + h] as i8)).round_ties_even() as i32;
+                                    let mh = (d_sc * f32::from(blk[192 + 2 * gb + h] as i8))
+                                        .round_ties_even()
+                                        as i32;
                                     for tt in 0..16 {
                                         let u = i32::from(q6_orig_u(blk, gb, 16 * h + tt)) - 32;
                                         let w = ((mh * u + 128) >> 8).clamp(-128, 127);
@@ -357,15 +487,21 @@ pub(crate) fn compute_w8a8_meta_pair(kind: WeightKind, cols: u32, src64: &[u8], 
                             }
                         }
                         let max_mag = (l1_w as u32) << 7;
-                        let p = if max_mag != 0 { (17 - max_mag.leading_zeros() as i32).max(0) } else { 0 };
+                        let p = if max_mag != 0 {
+                            (17 - max_mag.leading_zeros() as i32).max(0)
+                        } else {
+                            0
+                        };
                         let rnd = (1i32 << p) >> 1;
                         let ib = (32768i32 << p) + rnd - (sum_w << 7);
                         let dw = wmax * (32.0f32 / 127.0f32) * ((1u32 << p) as f32);
                         let exp_hi = ((16 - p) << 10) as u32;
                         let exp_lo = ((24 - p) << 10) as u32;
                         let r4 = 4 * r;
-                        mp[side * 128 + r4..side * 128 + r4 + 4].copy_from_slice(&sc_q.to_le_bytes());
-                        mp[256 + side * 128 + r4..256 + side * 128 + r4 + 4].copy_from_slice(&dw.to_le_bytes());
+                        mp[side * 128 + r4..side * 128 + r4 + 4]
+                            .copy_from_slice(&sc_q.to_le_bytes());
+                        mp[256 + side * 128 + r4..256 + side * 128 + r4 + 4]
+                            .copy_from_slice(&dw.to_le_bytes());
                         let b0 = 512 + side * 512;
                         mp[b0 + r4..b0 + r4 + 4].copy_from_slice(&exp_hi.to_le_bytes());
                         mp[b0 + 128 + r4..b0 + 128 + r4 + 4].copy_from_slice(&ib.to_le_bytes());
@@ -648,7 +784,8 @@ impl Graph {
                 hdr_row
                     .checked_mul(u64::from(w.rows))
                     .filter(|&n| n <= u64::from(i32::MAX as u32 - 16383))
-                    .ok_or(Error::Contract("HTP graph exceeds the tape ABI bounds"))? as u32
+                    .ok_or(Error::Contract("HTP graph exceeds the tape ABI bounds"))?
+                    as u32
             } else {
                 w.bytes
             };
@@ -710,24 +847,32 @@ impl Graph {
                     [8, a, b, weight(w)?, 1, 0, 0, 0]
                 }
                 LinearRowsQ8C1(a, b, w) => {
-                    if self.weights.get(w as usize).is_none_or(|span| {
-                        !span.q4k_c1 || span.q4k_hdr
-                    }) {
+                    if self
+                        .weights
+                        .get(w as usize)
+                        .is_none_or(|span| !span.q4k_c1 || span.q4k_hdr)
+                    {
                         return Err(invalid);
                     }
                     [8, a, b, weight(w)?, 3, 0, 0, 0]
                 }
                 LinearRowsQ8(a, b, w) => {
-                    if self.weights.get(w as usize).is_none_or(|span| {
-                        !span.q4k_hdr || span.q4k_c1 || span.cols > 2048
-                    }) {
+                    if self
+                        .weights
+                        .get(w as usize)
+                        .is_none_or(|span| !span.q4k_hdr || span.q4k_c1 || span.cols > 2048)
+                    {
                         return Err(invalid);
                     }
                     [8, a, b, weight(w)?, 2, 0, 0, 0]
                 }
                 LinearRowsTile(a, b, w) => {
                     if self.weights.get(w as usize).is_none_or(|span| {
-                        !span.tile || span.compact || span.q4k_c1 || span.q4k_hdr || span.cols > 6144
+                        !span.tile
+                            || span.compact
+                            || span.q4k_c1
+                            || span.q4k_hdr
+                            || span.cols > 6144
                     }) {
                         return Err(invalid);
                     }
@@ -735,7 +880,11 @@ impl Graph {
                 }
                 LinearRowsCompact(a, b, w) => {
                     if self.weights.get(w as usize).is_none_or(|span| {
-                        !span.compact || span.tile || span.q4k_c1 || span.q4k_hdr || span.cols > 6144
+                        !span.compact
+                            || span.tile
+                            || span.q4k_c1
+                            || span.q4k_hdr
+                            || span.cols > 6144
                     }) {
                         return Err(invalid);
                     }
@@ -792,8 +941,14 @@ mod tests {
         assert_eq!(tile_bytes(WeightKind::Q6K, 2048), Some(57_344));
         assert_eq!(tile_bytes(WeightKind::Q4K, 6144), Some(122_880));
         assert_eq!(tile_bytes(WeightKind::Q6K, 6144), Some(172_032));
-        assert_eq!(tile_span_bytes(WeightKind::Q4K, 2048, 6144), Some(7_864_320));
-        assert_eq!(tile_span_bytes(WeightKind::Q6K, 2048, 130_560), Some(233_963_520));
+        assert_eq!(
+            tile_span_bytes(WeightKind::Q4K, 2048, 6144),
+            Some(7_864_320)
+        );
+        assert_eq!(
+            tile_span_bytes(WeightKind::Q6K, 2048, 130_560),
+            Some(233_963_520)
+        );
         assert_eq!(tile_span_bytes(WeightKind::Q4K, 2048, 30), None);
         assert_eq!(tile_bytes(WeightKind::Q4K, 200), None);
     }
@@ -892,5 +1047,117 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cache_header_v3_validation_rejects_stale_or_corrupt_identity() {
+        let shards = [4096u32, 8192u32, 16384u32];
+        let total_len =
+            CACHE_HEADER_BYTES as u64 + shards.iter().map(|&s| u64::from(s)).sum::<u64>();
+        let hdr = encode_cache_header(
+            123456,
+            0x1111_2222_3333_4444,
+            0xaaaa_bbbb_cccc_dddd,
+            100,
+            50,
+            &shards,
+        );
+        assert!(validate_cache_header(
+            &hdr,
+            total_len,
+            123456,
+            0x1111_2222_3333_4444,
+            0xaaaa_bbbb_cccc_dddd,
+            &shards,
+        ));
+
+        // Reject old v2 cache headers.
+        let mut v2 = hdr;
+        v2[8..12].copy_from_slice(&2u32.to_le_bytes());
+        assert!(!validate_cache_header(
+            &v2,
+            total_len,
+            123456,
+            0x1111_2222_3333_4444,
+            0xaaaa_bbbb_cccc_dddd,
+            &shards,
+        ));
+        // Reject layout hash mismatch.
+        assert!(!validate_cache_header(
+            &hdr,
+            total_len,
+            123456,
+            0x1111_2222_3333_4444,
+            0xaaaa_bbbb_cccc_ddde,
+            &shards,
+        ));
+        // Reject GGUF hash mismatch.
+        assert!(!validate_cache_header(
+            &hdr,
+            total_len,
+            123456,
+            0x1111_2222_3333_4445,
+            0xaaaa_bbbb_cccc_dddd,
+            &shards,
+        ));
+        // Reject shard size mismatch and truncated file.
+        assert!(!validate_cache_header(
+            &hdr,
+            total_len,
+            123456,
+            0x1111_2222_3333_4444,
+            0xaaaa_bbbb_cccc_dddd,
+            &[4096, 8192, 16385],
+        ));
+        assert!(!validate_cache_header(
+            &hdr,
+            total_len - 1,
+            123456,
+            0x1111_2222_3333_4444,
+            0xaaaa_bbbb_cccc_dddd,
+            &shards,
+        ));
+        // Reject more than CACHE_MAX_SHARDS shards.
+        let too_many = [4096u32; CACHE_MAX_SHARDS + 1];
+        assert!(!validate_cache_header(
+            &hdr,
+            total_len,
+            123456,
+            0x1111_2222_3333_4444,
+            0xaaaa_bbbb_cccc_dddd,
+            &too_many,
+        ));
+    }
+
+    #[test]
+    fn graph_layout_hash_changes_with_span_layout_flags() {
+        let make = |compact: bool| Graph {
+            slots: vec![2048],
+            weights: vec![WeightSpan {
+                offset: 128,
+                cols: 2048,
+                rows: 64,
+                kind: WeightKind::Q4K,
+                bytes: 8 * 144 * 64,
+                q4k_c1: !compact,
+                q4k_hdr: false,
+                tile: false,
+                compact,
+            }],
+            ops: Vec::new(),
+            output_suffix: 0,
+            output: 0,
+            vocab: 2048,
+            capacity: 512,
+            caches: 1,
+            kv_width: 256,
+            head_dim: 128,
+            rms_eps: 1e-6,
+            rope_theta: 5_000_000.0,
+        };
+        assert_ne!(
+            graph_layout_hash(&make(true)),
+            graph_layout_hash(&make(false))
+        );
     }
 }

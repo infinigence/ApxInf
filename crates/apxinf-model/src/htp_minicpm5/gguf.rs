@@ -6,16 +6,16 @@ use std::{
     path::Path,
 };
 
-pub const F32: u32 = 0;
-pub const Q4_K: u32 = 12;
-pub const Q6_K: u32 = 14;
+pub(super) const F32: u32 = 0;
+pub(super) const Q4_K: u32 = 12;
+pub(super) const Q6_K: u32 = 14;
 #[derive(Clone, Copy, Debug)]
-pub struct Span {
-    pub cols: u32,
-    pub rows: u32,
-    pub kind: u32,
-    pub offset: u64,
-    pub bytes: u32,
+pub(super) struct Span {
+    pub(super) cols: u32,
+    pub(super) rows: u32,
+    pub(super) kind: u32,
+    pub(super) offset: u64,
+    pub(super) bytes: u32,
 }
 #[derive(Debug)]
 enum Value {
@@ -24,8 +24,8 @@ enum Value {
     Text(String),
     Ignored,
 }
-pub struct Checkpoint {
-    pub file: File,
+pub(super) struct Checkpoint {
+    pub(super) file: File,
     tensor: BTreeMap<String, Span>,
     meta: BTreeMap<String, Value>,
 }
@@ -108,7 +108,7 @@ fn value(r: &mut impl BufRead, ty: u32) -> io::Result<Value> {
         }
     })
 }
-pub fn row_bytes(cols: u32, kind: u32) -> Option<u32> {
+pub(super) fn row_bytes(cols: u32, kind: u32) -> Option<u32> {
     match kind {
         F32 => cols.checked_mul(4),
         Q4_K if cols % 256 == 0 => (cols / 256).checked_mul(144),
@@ -117,7 +117,7 @@ pub fn row_bytes(cols: u32, kind: u32) -> Option<u32> {
     }
 }
 impl Checkpoint {
-    pub fn open(path: &Path) -> io::Result<Self> {
+    pub(super) fn open(path: &Path) -> io::Result<Self> {
         let file = File::open(path)?;
         let len = file.metadata()?.len();
         let mut r = BufReader::new(file);
@@ -209,38 +209,44 @@ impl Checkpoint {
             meta,
         })
     }
-    pub fn require_u32(&self, key: &str, expected: u32) -> io::Result<()> {
+    pub(super) fn require_u32(&self, key: &str, expected: u32) -> io::Result<()> {
         if matches!(self.meta.get(key),Some(Value::Uint(n)) if *n==expected) {
             Ok(())
         } else {
             Err(invalid(format!("invalid {key}; expected {expected}")))
         }
     }
-    pub fn require_f32(&self, key: &str, expected: f32) -> io::Result<()> {
+    pub(super) fn require_f32(&self, key: &str, expected: f32) -> io::Result<()> {
         if matches!(self.meta.get(key),Some(Value::Float(n)) if n.to_bits()==expected.to_bits()) {
             Ok(())
         } else {
             Err(invalid(format!("invalid {key}; expected {expected}")))
         }
     }
-    pub fn require_text(&self, key: &str, expected: &str) -> io::Result<()> {
+    pub(super) fn require_text(&self, key: &str, expected: &str) -> io::Result<()> {
         if matches!(self.meta.get(key),Some(Value::Text(s)) if s==expected) {
             Ok(())
         } else {
             Err(invalid(format!("invalid {key}; expected {expected}")))
         }
     }
-    pub fn weight(&self, key: &str, cols: u32, rows: u32, kinds: &[u32]) -> io::Result<Span> {
+    pub(super) fn weight(
+        &self,
+        key: &str,
+        cols: u32,
+        rows: u32,
+        kinds: &[u32],
+    ) -> io::Result<Span> {
         self.tensor
             .get(key)
             .copied()
             .filter(|s| s.cols == cols && s.rows == rows && kinds.contains(&s.kind))
             .ok_or_else(|| invalid(format!("missing or incompatible tensor {key}")))
     }
-    pub fn count(&self) -> usize {
+    pub(super) fn count(&self) -> usize {
         self.tensor.len()
     }
-    pub fn find_unknown(&self, known: &std::collections::BTreeSet<u64>) -> Option<&str> {
+    pub(super) fn find_unknown(&self, known: &std::collections::BTreeSet<u64>) -> Option<&str> {
         self.tensor
             .iter()
             .find(|(_, s)| !known.contains(&s.offset))

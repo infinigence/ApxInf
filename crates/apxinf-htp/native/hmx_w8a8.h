@@ -12,7 +12,7 @@
  * double-buffering and rescales directly into interleaved paired weight.b:deep
  * tiles on the HVX pool (zero extra interleave pass).
  *
- * Supported MiniCPM5 shapes:
+ * Supported projection shapes:
  *   cols in {2048, 6144} -> n_groups = cols / 2048 in {1, 3} (full 64 K-tiles each)
  *   rows % 64 == 0, rows in [64, 6144] -> even ncol in [2, 192]
  *   tokens in [2, 512] -> n_row_tiles_64 = (tokens + 63) / 64 in [1, 8]

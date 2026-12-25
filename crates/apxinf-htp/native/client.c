@@ -112,6 +112,12 @@ int apx_sync(int fd,int end){
     do{rc=ioctl(fd,DMA_BUF_IOCTL_SYNC,&s);}while(rc<0&&(errno==EINTR||errno==EAGAIN));
     return rc<0?errno:0;
 }
+int apx_sync_read(int fd,int end){
+    struct dma_buf_sync s={.flags=DMA_BUF_SYNC_READ|(end?DMA_BUF_SYNC_END:DMA_BUF_SYNC_START)};
+    int rc;
+    do{rc=ioctl(fd,DMA_BUF_IOCTL_SYNC,&s);}while(rc<0&&(errno==EINTR||errno==EAGAIN));
+    return rc<0?errno:0;
+}
 int apx_map(int fd,void *p,int len){return fastrpc_mmap(CDSP_DOMAIN_ID,fd,p,0,(size_t)len,FASTRPC_MAP_FD);}
 int apx_unmap(int fd,void *p,int len){return fastrpc_munmap(CDSP_DOMAIN_ID,fd,p,(size_t)len);}
 int apx_prepare(uint64_t h,const uint8_t *p,int n){return apxgraph_prepare(h,p,n);}

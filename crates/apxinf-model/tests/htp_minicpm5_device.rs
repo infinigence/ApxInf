@@ -182,7 +182,7 @@ fn minicpm5_native_htp_forward_reset_prefill() -> Result<(), Box<dyn std::error:
     let suffix = model.prefill(LlmInput::text(&tokens))?;
     assert_eq!(suffix.as_f32()?, last);
 
-    // Cross the 64-token forward RPC boundary and the 256-token WIDE_BATCH
+    // Cross the 64-token forward RPC boundary and the 512-token WIDE_BATCH
     // prefill boundary. Rejected requests must be validated in full before
     // any prefix advances the KV.
     model.reset();
@@ -204,8 +204,11 @@ fn minicpm5_native_htp_forward_reset_prefill() -> Result<(), Box<dyn std::error:
     let chunked_suffix = model.prefill(LlmInput::text(&chunked_tokens))?;
     let (c_rel, c_cos) = rel_l2_cosine(chunked_suffix.as_f32()?, chunked_last);
     assert!(c_rel <= 0.15, "65-token prefill-vs-forward: rel_l2={c_rel}");
-    assert!(c_cos >= 0.990, "65-token prefill-vs-forward: cosine={c_cos}");
-    // Verify bit-exact single-token tail past WIDE_BATCH=256.
+    assert!(
+        c_cos >= 0.990,
+        "65-token prefill-vs-forward: cosine={c_cos}"
+    );
+    // Verify tolerant 257-token prefill-vs-forward across 4x64+1.
     let wide_tokens = vec![29u32; 257];
     model.reset();
     let wide_fwd = model.forward(&wide_tokens, 0)?;
@@ -213,8 +216,14 @@ fn minicpm5_native_htp_forward_reset_prefill() -> Result<(), Box<dyn std::error:
     model.reset();
     let wide_prefill = model.prefill(LlmInput::text(&wide_tokens))?;
     let (w_rel, w_cos) = rel_l2_cosine(wide_prefill.as_f32()?, wide_last);
-    assert!(w_rel <= 0.15, "257-token prefill-vs-forward: rel_l2={w_rel}");
-    assert!(w_cos >= 0.990, "257-token prefill-vs-forward: cosine={w_cos}");
+    assert!(
+        w_rel <= 0.15,
+        "257-token prefill-vs-forward: rel_l2={w_rel}"
+    );
+    assert!(
+        w_cos >= 0.990,
+        "257-token prefill-vs-forward: cosine={w_cos}"
+    );
     // The earlier tensors remain caller-owned after resets and later RPCs.
     assert_eq!(suffix.as_f32()?, last);
     println!("HTP_PUBLIC_STATE_PASS: reset, ownership, admission, 65/257-token forward/prefill");
@@ -343,7 +352,11 @@ fn minicpm5_native_htp_ppl_corpus() -> Result<(), Box<dyn std::error::Error>> {
     let mut flush = |name: &mut String, body: &mut String, docs: &mut Vec<(String, String)>| {
         let trimmed = body.trim();
         if !trimmed.is_empty() {
-            let label = if name.is_empty() { format!("doc{}", docs.len()) } else { name.clone() };
+            let label = if name.is_empty() {
+                format!("doc{}", docs.len())
+            } else {
+                name.clone()
+            };
             docs.push((label, trimmed.to_string()));
         }
         name.clear();
@@ -353,7 +366,8 @@ fn minicpm5_native_htp_ppl_corpus() -> Result<(), Box<dyn std::error::Error>> {
     for line in text.lines() {
         if line.trim() == "=====" {
             flush(&mut name, &mut body, &mut raw_docs);
-        } else if body.trim().is_empty() && name.is_empty()
+        } else if body.trim().is_empty()
+            && name.is_empty()
             && line.starts_with("# ")
             && line[2..].trim().split_whitespace().count() == 1
         {
@@ -372,7 +386,11 @@ fn minicpm5_native_htp_ppl_corpus() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(512);
     for (label, doc) in &raw_docs {
         let mut tokens = tokenizer.encode_with_special_tokens(doc, true)?;
-        assert!(tokens.len() >= 128, "doc {label} tokenized to {} < 128", tokens.len());
+        assert!(
+            tokens.len() >= 128,
+            "doc {label} tokenized to {} < 128",
+            tokens.len()
+        );
         if tokens.len() > max_len {
             tokens.truncate(max_len);
         }
@@ -381,7 +399,11 @@ fn minicpm5_native_htp_ppl_corpus() -> Result<(), Box<dyn std::error::Error>> {
 
     let options = LoadOptions {
         model_name: Some("minicpm5".into()),
-        max_context: if max_len > 512 { Some(max_len.next_power_of_two()) } else { None },
+        max_context: if max_len > 512 {
+            Some(max_len.next_power_of_two())
+        } else {
+            None
+        },
         ..Default::default()
     };
     let mut loaded = AutoModel::load_model(Device::Htp, &path, &options)?;
@@ -421,7 +443,10 @@ fn minicpm5_native_htp_ppl_corpus() -> Result<(), Box<dyn std::error::Error>> {
                 let logz = f64::from(max) + sum.ln();
                 let target = tokens[pos + 1] as usize;
                 let logp = f64::from(row[target]) - logz;
-                assert!(logp <= 1e-5, "doc={label} pos={pos}: positive logprob {logp}");
+                assert!(
+                    logp <= 1e-5,
+                    "doc={label} pos={pos}: positive logprob {logp}"
+                );
                 let ln = -logp;
                 nll += ln;
                 let hit = argmax == target;
@@ -429,7 +454,10 @@ fn minicpm5_native_htp_ppl_corpus() -> Result<(), Box<dyn std::error::Error>> {
                     top1 += 1;
                 }
                 n += 1;
-                println!("HTP_PPL_POS name={label} pos={pos} nll={ln:.8} top1={}", u8::from(hit));
+                println!(
+                    "HTP_PPL_POS name={label} pos={pos} nll={ln:.8} top1={}",
+                    u8::from(hit)
+                );
             }
         }
         assert_eq!(n, tokens.len() - 1);
@@ -478,7 +506,11 @@ fn minicpm5_native_htp_prefix_cache_equivalence() -> Result<(), Box<dyn std::err
     let tokenizer = apxinf_tokenizer::Tokenizer::from_file(&tokenizer_path)?;
     let unit = "the quick brown fox jumps over the lazy dog ";
     let mut base_text = String::new();
-    while tokenizer.encode_with_special_tokens(&base_text, true)?.len() < prefix_len + 16 {
+    while tokenizer
+        .encode_with_special_tokens(&base_text, true)?
+        .len()
+        < prefix_len + 16
+    {
         base_text.push_str(unit);
     }
     let mut prefix = tokenizer.encode_with_special_tokens(&base_text, true)?;
@@ -523,12 +555,20 @@ fn minicpm5_native_htp_prefix_cache_equivalence() -> Result<(), Box<dyn std::err
 
     // 1. Shared-prefix cold vs warm exact equivalence & TTFT speedup.
     let _ = model.generate_streaming_dyn(LlmInput::text(&unrelated), 1, &mut |_| {}, Some(1))?;
-    let (cold_tokens, cold_prof) =
-        model.generate_streaming_dyn(LlmInput::text(&prompt_b), gen_tokens, &mut |_| {}, Some(1))?;
+    let (cold_tokens, cold_prof) = model.generate_streaming_dyn(
+        LlmInput::text(&prompt_b),
+        gen_tokens,
+        &mut |_| {},
+        Some(1),
+    )?;
 
     let _ = model.generate_streaming_dyn(LlmInput::text(&prompt_a), 4, &mut |_| {}, Some(1))?;
-    let (warm_tokens, warm_prof) =
-        model.generate_streaming_dyn(LlmInput::text(&prompt_b), gen_tokens, &mut |_| {}, Some(1))?;
+    let (warm_tokens, warm_prof) = model.generate_streaming_dyn(
+        LlmInput::text(&prompt_b),
+        gen_tokens,
+        &mut |_| {},
+        Some(1),
+    )?;
 
     assert_eq!(
         warm_tokens, cold_tokens,
@@ -565,7 +605,8 @@ fn minicpm5_native_htp_prefix_cache_equivalence() -> Result<(), Box<dyn std::err
         // recomputes reply1 in batch W8A8; verify final-row logits closely match.
         let _ = model.generate_streaming_dyn(LlmInput::text(&prompt_b), 8, &mut |_| {}, Some(1))?;
         let warm_logits = model.prefill(LlmInput::text(&turn2_prompt))?;
-        let _ = model.generate_streaming_dyn(LlmInput::text(&unrelated), 1, &mut |_| {}, Some(1))?;
+        let _ =
+            model.generate_streaming_dyn(LlmInput::text(&unrelated), 1, &mut |_| {}, Some(1))?;
         let cold_logits = model.prefill(LlmInput::text(&turn2_prompt))?;
         let (rel, cos) = rel_l2_cosine(warm_logits.as_f32()?, cold_logits.as_f32()?);
         assert!(

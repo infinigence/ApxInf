@@ -3,14 +3,14 @@ use super::gguf::{Checkpoint, F32, Q4_K, Q6_K};
 use apxinf_htp::{Graph, Op, WeightKind, WeightSpan};
 use std::{collections::BTreeSet, io, path::Path};
 
-pub const VOCAB: u32 = 130560;
-pub const CAP: u32 = 512;
-pub const MAX_CAP: u32 = 131_072;
+pub(super) const VOCAB: u32 = 130560;
+pub(super) const CAP: u32 = 512;
+pub(super) const MAX_CAP: u32 = 131_072;
 /// Maximum prompt tokens evaluated per full-logits HTP `forward` RPC
 /// (matches `apxinf_htp::MAX_BATCH` and the native service's 64-token
 /// full-logits cap). Last-row `prefill` may use `apxinf_htp::WIDE_BATCH`
-/// (128 tokens, native service wide cap) for wider weight passes.
-pub const MAX_BATCH: usize = 64;
+/// (512 tokens, native service wide cap) for wider weight passes.
+pub(super) const MAX_BATCH: usize = 64;
 const D: u32 = 2048;
 const F: u32 = 6144;
 const HEAD: u32 = 128;
@@ -46,7 +46,13 @@ pub(super) fn load(path: &Path, capacity: u32) -> io::Result<(std::fs::File, Gra
     let mut weights = Vec::new();
     let last_c1 = std::cell::Cell::new(false);
     let mut w = |name: &str, d, n, types: &[u32], layout: u8| -> io::Result<u32> {
-        let layout = if layout == 4 && !use_tile { 3 } else if layout == 4 && use_repack { 5 } else { layout };
+        let layout = if layout == 4 && !use_tile {
+            3
+        } else if layout == 4 && use_repack {
+            5
+        } else {
+            layout
+        };
         let i = weights.len() as u32;
         let w = checkpoint.weight(name, d, n, types)?;
         let kind = match w.kind {
@@ -79,7 +85,13 @@ pub(super) fn load(path: &Path, capacity: u32) -> io::Result<(std::fs::File, Gra
     };
     let emb = w("token_embd.weight", D, VOCAB, &[Q4_K], 0)?;
     let norm = w("output_norm.weight", D, 1, &[F32], 0)?;
-    let head = w("output.weight", D, VOCAB, &[Q6_K], if use_tile { 4 } else { 0 })?;
+    let head = w(
+        "output.weight",
+        D,
+        VOCAB,
+        &[Q6_K],
+        if use_tile { 4 } else { 0 },
+    )?;
     let mut tape = vec![Op::Gather(0, emb)];
     for layer in 0..L {
         let mut w = |name, d, n, types: &[u32], layout| {
@@ -97,7 +109,13 @@ pub(super) fn load(path: &Path, capacity: u32) -> io::Result<(std::fs::File, Gra
             D,
             F,
             &[Q4_K],
-            if use_tile { 4 } else if quant_gate { 2 } else { 3 },
+            if use_tile {
+                4
+            } else if quant_gate {
+                2
+            } else {
+                3
+            },
         )?;
         let up = w("ffn_up", D, F, &[Q4_K], q_layout)?;
         let down = w("ffn_down", F, D, &[Q4_K, Q6_K], q_layout)?;

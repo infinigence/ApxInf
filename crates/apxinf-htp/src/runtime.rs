@@ -2,12 +2,12 @@
 use crate::{
     plan::{
         compact_convert_chunk, compact_span_bytes, compact_tile_bytes, compact_total_bytes,
-        compute_w8a8_meta_pair, f16_value, q4_min, q4_scale, tile_bytes, tile_convert_chunk,
-        tile_span_bytes, w8a8_meta_bytes, ABI, ARGMAX_LOGITS, FUSE_GATE_UP_ENABLE_SHIFT,
-        FUSE_UP_ENABLE_SHIFT, GQA_DISABLE_SHIFT, HMX_DISABLE_SHIFT, KV_BIND_BATCH,
-        KV_SHARD_BASE, MAX_HVX_WORKERS, MAX_SHARD, NO_LOGITS,
-        PROF_READ, PROF_SHIFT, SET_KV_CAP, SET_POS, SHARD_DETACH_BATCH, W8A8_DISABLE_SHIFT,
-        WINDOW_SHIFT, WORKER_SHIFT,
+        compute_w8a8_meta_pair, encode_cache_header, f16_value, fnv1a_update, graph_layout_hash,
+        q4_min, q4_scale, tile_bytes, tile_convert_chunk, tile_span_bytes, validate_cache_header,
+        w8a8_meta_bytes, ABI, ARGMAX_LOGITS, CACHE_HEADER_BYTES, CACHE_MAX_SHARDS,
+        FUSE_GATE_UP_ENABLE_SHIFT, FUSE_UP_ENABLE_SHIFT, GQA_DISABLE_SHIFT, HMX_DISABLE_SHIFT,
+        KV_BIND_BATCH, KV_SHARD_BASE, MAX_HVX_WORKERS, MAX_SHARD, NO_LOGITS, PROF_READ, PROF_SHIFT,
+        SET_KV_CAP, SET_POS, SHARD_DETACH_BATCH, W8A8_DISABLE_SHIFT, WINDOW_SHIFT, WORKER_SHIFT,
     },
     Graph, WeightKind, WeightSpan, MAX_BATCH, WIDE_BATCH,
 };
@@ -17,7 +17,7 @@ use std::{
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
     marker::PhantomData,
-    path::Path,
+    path::{Path, PathBuf},
     ptr::NonNull,
     rc::Rc,
     sync::{
@@ -37,6 +37,7 @@ extern "C" {
     fn apx_free(p: *mut c_void);
     fn apx_fd(p: *mut c_void) -> i32;
     fn apx_sync(fd: i32, end: i32) -> i32;
+    fn apx_sync_read(fd: i32, end: i32) -> i32;
     fn apx_map(fd: i32, p: *mut c_void, n: i32) -> i32;
     fn apx_unmap(fd: i32, p: *mut c_void, n: i32) -> i32;
     fn apx_prepare(h: u64, p: *const u8, n: i32) -> i32;
@@ -77,25 +78,18 @@ fn decode_bytes(span: &WeightSpan) -> Result<usize> {
         stored_bytes(span)
     }
 }
-const CACHE_MAGIC: &[u8; 8] = b"APXHTP01";
-const CACHE_VERSION: u32 = 2;
-const CACHE_HEADER_BYTES: usize = 4096;
-
-fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100_0000_01b3);
-    }
-    h
-}
-
-fn gguf_edge_hash(file: &mut File, len: u64) -> Result<u64> {
+fn gguf_sample_hash(file: &mut File, len: u64) -> Result<u64> {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     let take = (len as usize).min(65536);
     let mut buf = vec![0u8; take];
     file.seek(SeekFrom::Start(0))?;
     file.read_exact(&mut buf)?;
     h = fnv1a_update(h, &buf);
+    if len > 131_072 {
+        file.seek(SeekFrom::Start(len / 2 - 32_768))?;
+        file.read_exact(&mut buf)?;
+        h = fnv1a_update(h, &buf);
+    }
     if len > 65536 {
         file.seek(SeekFrom::Start(len - 65536))?;
         file.read_exact(&mut buf)?;
@@ -108,55 +102,24 @@ fn open_valid_cache(
     path: &Path,
     gguf_size: u64,
     gguf_hash: u64,
+    layout_hash: u64,
     expected_shards: &[u32],
 ) -> Option<File> {
     let mut f = File::open(path).ok()?;
     let mut hdr = [0u8; CACHE_HEADER_BYTES];
     f.read_exact(&mut hdr).ok()?;
-    if &hdr[0..8] != CACHE_MAGIC {
-        return None;
-    }
-    let ver = u32::from_le_bytes(hdr[8..12].try_into().ok()?);
-    let sz = u64::from_le_bytes(hdr[16..24].try_into().ok()?);
-    let h = u64::from_le_bytes(hdr[24..32].try_into().ok()?);
-    let ns = u32::from_le_bytes(hdr[32..36].try_into().ok()?) as usize;
-    if ver != CACHE_VERSION || sz != gguf_size || h != gguf_hash || ns != expected_shards.len() {
-        return None;
-    }
-    let mut expected_file_len = CACHE_HEADER_BYTES as u64;
-    for (i, &want) in expected_shards.iter().enumerate() {
-        let got = u32::from_le_bytes(hdr[56 + 4 * i..60 + 4 * i].try_into().ok()?);
-        if got != want {
-            return None;
-        }
-        expected_file_len += u64::from(want);
-    }
     let actual_len = f.metadata().ok()?.len();
-    if actual_len != expected_file_len {
+    if !validate_cache_header(
+        &hdr,
+        actual_len,
+        gguf_size,
+        gguf_hash,
+        layout_hash,
+        expected_shards,
+    ) {
         return None;
     }
     Some(f)
-}
-
-fn encode_cache_header(
-    gguf_size: u64,
-    gguf_hash: u64,
-    total_resident: u64,
-    total_decode: u64,
-    shard_sizes: &[u32],
-) -> [u8; CACHE_HEADER_BYTES] {
-    let mut hdr = [0u8; CACHE_HEADER_BYTES];
-    hdr[0..8].copy_from_slice(CACHE_MAGIC);
-    hdr[8..12].copy_from_slice(&CACHE_VERSION.to_le_bytes());
-    hdr[16..24].copy_from_slice(&gguf_size.to_le_bytes());
-    hdr[24..32].copy_from_slice(&gguf_hash.to_le_bytes());
-    hdr[32..36].copy_from_slice(&(shard_sizes.len() as u32).to_le_bytes());
-    hdr[40..48].copy_from_slice(&total_resident.to_le_bytes());
-    hdr[48..56].copy_from_slice(&total_decode.to_le_bytes());
-    for (i, &s) in shard_sizes.iter().enumerate() {
-        hdr[56 + 4 * i..60 + 4 * i].copy_from_slice(&s.to_le_bytes());
-    }
-    hdr
 }
 struct Shared {
     p: NonNull<c_void>,
@@ -172,6 +135,9 @@ impl Shared {
         Self::new_inner(n, true)
     }
     fn new_inner(n: usize, uncached: bool) -> Result<Self> {
+        if n == 0 {
+            return Err(Error::Contract("zero-byte HTP allocation"));
+        }
         let len = i32::try_from(n).map_err(|_| Error::Contract("HTP allocation exceeds ABI"))?;
         let raw = unsafe {
             if uncached {
@@ -192,6 +158,16 @@ impl Shared {
             return Err(Error::Contract("rpcmem_to_fd failed"));
         }
         Ok(s)
+    }
+    /// SAFETY: caller must ensure no DSP kernel is concurrently writing this
+    /// shard and must bracket CPU reads with `apx_sync_read(fd, 0/1)`.
+    unsafe fn as_slice(&self) -> &[u8] {
+        std::slice::from_raw_parts(self.p.as_ptr().cast(), self.len as usize)
+    }
+    /// SAFETY: caller must ensure exclusive host access and bracket writes
+    /// with `apx_sync(fd, 0/1)`.
+    unsafe fn as_mut_slice(&mut self) -> &mut [u8] {
+        std::slice::from_raw_parts_mut(self.p.as_ptr().cast(), self.len as usize)
     }
     fn init(&mut self, write: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<()> {
         status("DMA-BUF START", unsafe { apx_sync(self.fd, 0) })?;
@@ -276,15 +252,20 @@ impl AsyncSwapper {
                             let mut unmapped = Vec::with_capacity(unmap.len());
                             let mut mapped = Vec::with_capacity(map.len());
                             for s in unmap {
+                                // SAFETY: `Runtime` keeps every `Shared` alive and never drops
+                                // or frees a shard while `AsyncSwapper::in_flight` is true;
+                                // `wait()` or `stop()` always joins before teardown/clear.
                                 let rc = unsafe { apx_unmap(s.fd, s.ptr as *mut c_void, s.len) };
                                 if rc != 0 {
-                                    err = Some(format!("async fastrpc_munmap: 0x{:08x}", rc as u32));
+                                    err =
+                                        Some(format!("async fastrpc_munmap: 0x{:08x}", rc as u32));
                                     break;
                                 }
                                 unmapped.push((s.wi, s.si));
                             }
                             if err.is_none() {
                                 for s in map {
+                                    // SAFETY: same lifetime invariant as `unmap` above.
                                     let rc = unsafe { apx_map(s.fd, s.ptr as *mut c_void, s.len) };
                                     if rc != 0 {
                                         err = Some(format!(
@@ -296,7 +277,14 @@ impl AsyncSwapper {
                                     mapped.push((s.wi, s.si));
                                 }
                             }
-                            if done_tx.send(SwapDone { unmapped, mapped, err }).is_err() {
+                            if done_tx
+                                .send(SwapDone {
+                                    unmapped,
+                                    mapped,
+                                    err,
+                                })
+                                .is_err()
+                            {
                                 break;
                             }
                         }
@@ -312,7 +300,9 @@ impl AsyncSwapper {
         })
     }
     fn submit(&mut self, unmap: Vec<SwapShardRef>, map: Vec<SwapShardRef>) -> Result<()> {
-        debug_assert!(!self.in_flight);
+        if self.in_flight {
+            return Err(Error::Contract("overlapping async KV swap"));
+        }
         self.tx
             .send(SwapCmd::Work { unmap, map })
             .map_err(|_| Error::Other("htp-kv-swap thread exited".into()))?;
@@ -541,8 +531,10 @@ impl Runtime {
         let file_len = file.metadata()?.len();
         let blob = graph.encode(file_len)?;
         let mut r = Self::open(module, graph.capacity, graph.vocab)?;
+        let blob_len =
+            i32::try_from(blob.len()).map_err(|_| Error::Contract("HTP graph blob exceeds ABI"))?;
         status("DSP prepare", unsafe {
-            apx_prepare(r.h, blob.as_ptr(), blob.len() as i32)
+            apx_prepare(r.h, blob.as_ptr(), blob_len)
         })?;
         let mut batches: Vec<(Vec<(usize, WeightSpan, usize)>, usize)> = Vec::new();
         let mut batch = Vec::new();
@@ -582,14 +574,15 @@ impl Runtime {
         let shard_sizes: Vec<u32> = batches.iter().map(|(_, n)| *n as u32).collect();
         let has_compact = graph.weights.iter().any(|w| w.compact);
         let cache_file = if has_compact { cache_path } else { None };
+        let layout_hash = graph_layout_hash(graph);
         let gguf_hash = if cache_file.is_some() {
-            Some(gguf_edge_hash(&mut file, file_len)?)
+            Some(gguf_sample_hash(&mut file, file_len)?)
         } else {
             None
         };
         let mut warm = match (cache_file, gguf_hash) {
-            (Some(p), Some(h)) if shard_sizes.len() <= 64 => {
-                open_valid_cache(p, file_len, h, &shard_sizes)
+            (Some(p), Some(h)) if shard_sizes.len() <= CACHE_MAX_SHARDS => {
+                open_valid_cache(p, file_len, h, layout_hash, &shard_sizes)
             }
             _ => None,
         };
@@ -606,13 +599,14 @@ impl Runtime {
             }
         } else {
             let mut tmp_writer = match (cache_file, gguf_hash) {
-                (Some(p), Some(h)) if shard_sizes.len() <= 64 => {
-                    let tmp = p.with_extension("apxhtp.tmp");
+                (Some(p), Some(h)) if shard_sizes.len() <= CACHE_MAX_SHARDS => {
+                    let tmp = PathBuf::from(format!("{}.tmp.{}", p.display(), std::process::id()));
                     match File::create(&tmp) {
                         Ok(mut f) => {
                             let hdr = encode_cache_header(
                                 file_len,
                                 h,
+                                layout_hash,
                                 total_resident,
                                 total_decode,
                                 &shard_sizes,
@@ -648,8 +642,7 @@ impl Runtime {
         }
         let kv_uncached =
             std::env::var_os("APXINF_HTP_KV_UNCACHED").as_deref() == Some("1".as_ref());
-        let kv_eager =
-            std::env::var_os("APXINF_HTP_KV_EAGER").as_deref() == Some("1".as_ref());
+        let kv_eager = std::env::var_os("APXINF_HTP_KV_EAGER").as_deref() == Some("1".as_ref());
         let initial_kv_cap = if !kv_eager && graph.capacity > 32768 {
             32768u32
         } else {
@@ -684,9 +677,9 @@ impl Runtime {
             let h = r.h;
             r.kv_pinned_shards = pinned_shards;
             for (idx, shard) in r.kv_pinned_shards.iter_mut() {
-                shard
-                    .map()
-                    .map_err(|e| Error::Other(format!("pinned KV shard {idx} [{} bytes] {e}", shard.len)))?;
+                shard.map().map_err(|e| {
+                    Error::Other(format!("pinned KV shard {idx} [{} bytes] {e}", shard.len))
+                })?;
                 status(&format!("pinned KV shard {idx} attach"), unsafe {
                     apx_attach(h, *idx as i32, shard.fd, shard.len)
                 })?;
@@ -759,22 +752,15 @@ impl Runtime {
                 self.kv_uncached,
                 self.async_swap,
             )?;
+        // Stop any in-flight swapper before touching old KV shards so every
+        // `SwapShardRef` raw pointer has completed before CPU reads or unmaps.
+        if let Some(mut sw) = self.swapper.take() {
+            let wait_res = sw.wait(&mut self.kv_windows);
+            sw.stop();
+            wait_res?;
+        }
         // Copy existing `pos` tokens per layer before detaching old shards.
         if copy_bytes > 0 {
-            let find_ptr = |shards: &[(usize, Shared)], idx: usize| -> Option<(*const u8, i32)> {
-                shards.iter().find(|(i, _)| *i == idx).map(|(_, s)| (s.p.as_ptr().cast::<u8>() as *const u8, s.fd))
-            };
-            let old_lookup = |idx: usize| -> Option<(*const u8, i32)> {
-                if let Some(p) = find_ptr(&self.kv_pinned_shards, idx) {
-                    return Some(p);
-                }
-                for w in &self.kv_windows {
-                    if let Some(p) = find_ptr(&w.shards, idx) {
-                        return Some(p);
-                    }
-                }
-                None
-            };
             let mut all_old: Vec<(u32, usize, u32, usize, u32)> = self.kv_pinned_bindings.clone();
             for w in &self.kv_windows {
                 all_old.extend_from_slice(&w.bindings);
@@ -783,54 +769,118 @@ impl Runtime {
             for w in &new_windows {
                 all_new.extend_from_slice(&w.bindings);
             }
-            for (_, s) in &mut new_pinned_shards {
-                status("KV grow sync start", unsafe { apx_sync(s.fd, 0) })?;
+            // Invalidate ARM64 CPU caches for old shards so cDSP writes are visible.
+            for (_, s) in &self.kv_pinned_shards {
+                status("KV grow read sync start", unsafe { apx_sync_read(s.fd, 0) })?;
             }
-            for w in &mut new_windows {
-                for (_, s) in &mut w.shards {
+            for w in &self.kv_windows {
+                for (_, s) in &w.shards {
+                    status("KV grow read sync start", unsafe { apx_sync_read(s.fd, 0) })?;
+                }
+            }
+            let copy_res = (|| -> Result<()> {
+                for (_, s) in &mut new_pinned_shards {
                     status("KV grow sync start", unsafe { apx_sync(s.fd, 0) })?;
                 }
-            }
-            let mut new_lookup_mut = |idx: usize| -> Option<(*mut u8, i32)> {
-                if let Some((_, s)) = new_pinned_shards.iter_mut().find(|(i, _)| *i == idx) {
-                    return Some((s.p.as_ptr().cast::<u8>(), s.fd));
-                }
                 for w in &mut new_windows {
-                    if let Some((_, s)) = w.shards.iter_mut().find(|(i, _)| *i == idx) {
-                        return Some((s.p.as_ptr().cast::<u8>(), s.fd));
+                    for (_, s) in &mut w.shards {
+                        status("KV grow sync start", unsafe { apx_sync(s.fd, 0) })?;
                     }
                 }
-                None
-            };
-            for &(layer, ok_sh, ok_off, ov_sh, ov_off) in &all_old {
-                let &(_, nk_sh, nk_off, nv_sh, nv_off) = all_new
-                    .iter()
-                    .find(|(l, ..)| *l == layer)
-                    .ok_or(Error::Contract("missing layer binding during KV grow"))?;
-                let (ok_p, _) = old_lookup(ok_sh).ok_or(Error::Contract("missing old K shard"))?;
-                let (ov_p, _) = old_lookup(ov_sh).ok_or(Error::Contract("missing old V shard"))?;
-                let (nk_p, _) = new_lookup_mut(nk_sh).ok_or(Error::Contract("missing new K shard"))?;
-                let (nv_p, _) = new_lookup_mut(nv_sh).ok_or(Error::Contract("missing new V shard"))?;
-                unsafe {
-                    std::ptr::copy_nonoverlapping(ok_p.add(ok_off as usize), nk_p.add(nk_off as usize), copy_bytes);
-                    std::ptr::copy_nonoverlapping(ov_p.add(ov_off as usize), nv_p.add(nv_off as usize), copy_bytes);
+                let find_old = |idx: usize| -> Option<&Shared> {
+                    if let Some((_, s)) = self.kv_pinned_shards.iter().find(|(i, _)| *i == idx) {
+                        return Some(s);
+                    }
+                    for w in &self.kv_windows {
+                        if let Some((_, s)) = w.shards.iter().find(|(i, _)| *i == idx) {
+                            return Some(s);
+                        }
+                    }
+                    None
+                };
+                fn find_new_mut<'a>(
+                    pinned: &'a mut [(usize, Shared)],
+                    windows: &'a mut [KvWindow],
+                    idx: usize,
+                ) -> Option<&'a mut Shared> {
+                    if let Some((_, s)) = pinned.iter_mut().find(|(i, _)| *i == idx) {
+                        return Some(s);
+                    }
+                    for w in windows.iter_mut() {
+                        if let Some((_, s)) = w.shards.iter_mut().find(|(i, _)| *i == idx) {
+                            return Some(s);
+                        }
+                    }
+                    None
                 }
-            }
-            drop(new_lookup_mut);
-            for (_, s) in &mut new_pinned_shards {
-                status("KV grow sync end", unsafe { apx_sync(s.fd, 1) })?;
-            }
-            for w in &mut new_windows {
-                for (_, s) in &mut w.shards {
+                let copy_shard_range =
+                    |src: &Shared, src_off: u32, dst: &mut Shared, dst_off: u32| -> Result<()> {
+                        let s0 = src_off as usize;
+                        let s1 = s0
+                            .checked_add(copy_bytes)
+                            .ok_or(Error::Contract("KV copy range overflow"))?;
+                        let d0 = dst_off as usize;
+                        let d1 = d0
+                            .checked_add(copy_bytes)
+                            .ok_or(Error::Contract("KV copy range overflow"))?;
+                        // SAFETY: old shards are read-synced and idle; new shards are
+                        // freshly allocated and write-synced.
+                        let src_bytes = unsafe { src.as_slice() }
+                            .get(s0..s1)
+                            .ok_or(Error::Contract("KV copy source out of bounds"))?;
+                        let dst_bytes = unsafe { dst.as_mut_slice() }
+                            .get_mut(d0..d1)
+                            .ok_or(Error::Contract("KV copy destination out of bounds"))?;
+                        dst_bytes.copy_from_slice(src_bytes);
+                        Ok(())
+                    };
+                for &(layer, ok_sh, ok_off, ov_sh, ov_off) in &all_old {
+                    let &(_, nk_sh, nk_off, nv_sh, nv_off) = all_new
+                        .iter()
+                        .find(|(l, ..)| *l == layer)
+                        .ok_or(Error::Contract("missing layer binding during KV grow"))?;
+                    let old_k = find_old(ok_sh).ok_or(Error::Contract("missing old K shard"))?;
+                    let new_k = find_new_mut(&mut new_pinned_shards, &mut new_windows, nk_sh)
+                        .ok_or(Error::Contract("missing new K shard"))?;
+                    copy_shard_range(old_k, ok_off, new_k, nk_off)?;
+                    let old_v = find_old(ov_sh).ok_or(Error::Contract("missing old V shard"))?;
+                    let new_v = find_new_mut(&mut new_pinned_shards, &mut new_windows, nv_sh)
+                        .ok_or(Error::Contract("missing new V shard"))?;
+                    copy_shard_range(old_v, ov_off, new_v, nv_off)?;
+                }
+                for (_, s) in &mut new_pinned_shards {
                     status("KV grow sync end", unsafe { apx_sync(s.fd, 1) })?;
                 }
+                for w in &mut new_windows {
+                    for (_, s) in &mut w.shards {
+                        status("KV grow sync end", unsafe { apx_sync(s.fd, 1) })?;
+                    }
+                }
+                Ok(())
+            })();
+            let mut end_err: Option<Error> = None;
+            for (_, s) in &self.kv_pinned_shards {
+                if let Err(e) = status("KV grow read sync end", unsafe { apx_sync_read(s.fd, 1) }) {
+                    end_err.get_or_insert(e);
+                }
+            }
+            for w in &self.kv_windows {
+                for (_, s) in &w.shards {
+                    if let Err(e) =
+                        status("KV grow read sync end", unsafe { apx_sync_read(s.fd, 1) })
+                    {
+                        end_err.get_or_insert(e);
+                    }
+                }
+            }
+            copy_res?;
+            if let Some(e) = end_err {
+                return Err(e);
             }
         }
-        // Stop old swapper and detach/drop old shards cleanly.
-        if let Some(mut sw) = self.swapper.take() {
-            let _ = sw.wait(&mut self.kv_windows);
-            sw.stop();
-        }
+        // Any failure from detaching old shards onward leaves DSP bindings
+        // inconsistent; poison until the full swap finishes.
+        self.poisoned = true;
         let mut detach_ids = Vec::new();
         for &(idx, _) in &self.kv_pinned_shards {
             detach_ids.push(idx as u32);
@@ -848,9 +898,11 @@ impl Runtime {
             req.push(0);
             req.extend(detach_ids);
             let req_bytes = words(&req);
+            let req_len = i32::try_from(req_bytes.len())
+                .map_err(|_| Error::Contract("KV detach request exceeds ABI"))?;
             let mut out = [0u8; 32];
             status("KV grow detach old", unsafe {
-                apx_run(self.h, req_bytes.as_ptr(), req_bytes.len() as i32, out.as_mut_ptr(), 32)
+                apx_run(self.h, req_bytes.as_ptr(), req_len, out.as_mut_ptr(), 32)
             })?;
         }
         for w in &mut self.kv_windows {
@@ -871,9 +923,12 @@ impl Runtime {
             let h = self.h;
             self.kv_pinned_shards = new_pinned_shards;
             for (idx, shard) in self.kv_pinned_shards.iter_mut() {
-                shard
-                    .map()
-                    .map_err(|e| Error::Other(format!("grown pinned KV shard {idx} [{} bytes] {e}", shard.len)))?;
+                shard.map().map_err(|e| {
+                    Error::Other(format!(
+                        "grown pinned KV shard {idx} [{} bytes] {e}",
+                        shard.len
+                    ))
+                })?;
                 status(&format!("grown pinned KV shard {idx} attach"), unsafe {
                     apx_attach(h, *idx as i32, shard.fd, shard.len)
                 })?;
@@ -896,8 +951,13 @@ impl Runtime {
         if let Some(&first_swap) = self.swap_seq.first() {
             self.activate_kv_window(first_swap)?;
         }
+        self.poisoned = false;
         if self.trace {
-            eprintln!("HTP_KV_GROW pos={} new_cap={new_cap} windows={}", self.pos, self.kv_windows.len());
+            eprintln!(
+                "HTP_KV_GROW pos={} new_cap={new_cap} windows={}",
+                self.pos,
+                self.kv_windows.len()
+            );
         }
         Ok(())
     }
@@ -951,11 +1011,7 @@ impl Runtime {
         let next_swap = if self.kv_windows[cur_wi].pinned {
             self.swap_seq[0]
         } else {
-            let pos = self
-                .swap_seq
-                .iter()
-                .position(|&x| x == cur_wi)
-                .unwrap_or(0);
+            let pos = self.swap_seq.iter().position(|&x| x == cur_wi).unwrap_or(0);
             self.swap_seq[(pos + 1) % self.swap_seq.len()]
         };
         if self.kv_windows[cur_wi].pinned {
@@ -1016,9 +1072,9 @@ impl Runtime {
         }
         for (idx, shard) in self.kv_windows[target].shards.iter_mut() {
             if !shard.mapped {
-                shard
-                    .map()
-                    .map_err(|e| Error::Other(format!("KV shard {idx} [{} bytes] {e}", shard.len)))?;
+                shard.map().map_err(|e| {
+                    Error::Other(format!("KV shard {idx} [{} bytes] {e}", shard.len))
+                })?;
             }
         }
         self.attach_bind_kv_window(target)
@@ -1042,16 +1098,24 @@ impl Runtime {
             Ok(())
         })?;
         let idx = self.attach(b)?;
-        for &(off, value) in [sentinels.first().unwrap(), sentinels.last().unwrap()] {
-            if self.probe_byte(idx, off)? != value {
-                return Err(Error::Other(format!(
-                    "shard {idx} cache verification mismatch at {off}"
-                )));
+        if let (Some(&first), Some(&last)) = (sentinels.first(), sentinels.last()) {
+            for (off, value) in [first, last] {
+                if self.probe_byte(idx, off)? != value {
+                    return Err(Error::Other(format!(
+                        "shard {idx} cache verification mismatch at {off}"
+                    )));
+                }
             }
         }
         for &(i, _, off) in batch {
+            let w_idx =
+                i32::try_from(i).map_err(|_| Error::Contract("weight index exceeds ABI"))?;
+            let s_idx =
+                i32::try_from(idx).map_err(|_| Error::Contract("shard index exceeds ABI"))?;
+            let byte_off =
+                i32::try_from(off).map_err(|_| Error::Contract("weight offset exceeds ABI"))?;
             status("DSP weight bind", unsafe {
-                apx_bind(self.h, i as i32, idx as i32, off as i32)
+                apx_bind(self.h, w_idx, s_idx, byte_off)
             })?;
         }
         Ok(())
@@ -1074,7 +1138,9 @@ impl Runtime {
                     let raw_rb = match span.kind {
                         WeightKind::Q4K => (span.cols / 256) as usize * 144,
                         WeightKind::Q6K => (span.cols / 256) as usize * 210,
-                        WeightKind::F32 => return Err(Error::Contract("invalid compact weight kind")),
+                        WeightKind::F32 => {
+                            return Err(Error::Contract("invalid compact weight kind"))
+                        }
                     };
                     let tb = compact_tile_bytes(span.kind, span.cols)
                         .ok_or(Error::Contract("invalid compact tile geometry"))?;
@@ -1106,7 +1172,8 @@ impl Runtime {
                                 let r0 = p0 * 64;
                                 s.spawn(move || {
                                     for lp in 0..np {
-                                        let src64 = &raw_ref[(r0 + lp * 64) * raw_rb..(r0 + (lp + 1) * 64) * raw_rb];
+                                        let src64 = &raw_ref[(r0 + lp * 64) * raw_rb
+                                            ..(r0 + (lp + 1) * 64) * raw_rb];
                                         compact_convert_chunk(
                                             span.kind,
                                             span.cols,
@@ -1123,7 +1190,8 @@ impl Runtime {
                                             span.kind,
                                             span.cols,
                                             src64,
-                                            &mut m_slice[lp * pair_meta_bytes..(lp + 1) * pair_meta_bytes],
+                                            &mut m_slice
+                                                [lp * pair_meta_bytes..(lp + 1) * pair_meta_bytes],
                                         );
                                     }
                                 });
@@ -1142,7 +1210,8 @@ impl Runtime {
                                 t_rest = tr;
                                 s.spawn(move || {
                                     for j in 0..nt {
-                                        let src32 = &raw_ref[(ti + j) * 32 * raw_rb..(ti + j + 1) * 32 * raw_rb];
+                                        let src32 = &raw_ref
+                                            [(ti + j) * 32 * raw_rb..(ti + j + 1) * 32 * raw_rb];
                                         compact_convert_chunk(
                                             span.kind,
                                             span.cols,
@@ -1157,8 +1226,14 @@ impl Runtime {
                     }
                 } else if span.tile {
                     let (raw_rb, tb) = match span.kind {
-                        WeightKind::Q4K => ((span.cols / 256) as usize * 144, tile_bytes(span.kind, span.cols).unwrap()),
-                        WeightKind::Q6K => ((span.cols / 256) as usize * 210, tile_bytes(span.kind, span.cols).unwrap()),
+                        WeightKind::Q4K => (
+                            (span.cols / 256) as usize * 144,
+                            tile_bytes(span.kind, span.cols).unwrap(),
+                        ),
+                        WeightKind::Q6K => (
+                            (span.cols / 256) as usize * 210,
+                            tile_bytes(span.kind, span.cols).unwrap(),
+                        ),
                         WeightKind::F32 => return Err(Error::Contract("invalid tile weight kind")),
                     };
                     if span.rows % 32 != 0 || w.len() != (span.rows / 32) as usize * tb {
@@ -1174,7 +1249,12 @@ impl Runtime {
                         for j in 0..nr / 32 {
                             let src = &raw[j * 32 * raw_rb..(j + 1) * 32 * raw_rb];
                             let dst_off = ((row / 32) + j) * tb;
-                            tile_convert_chunk(span.kind, span.cols, src, &mut w[dst_off..dst_off + tb]);
+                            tile_convert_chunk(
+                                span.kind,
+                                span.cols,
+                                src,
+                                &mut w[dst_off..dst_off + tb],
+                            );
                         }
                         row += nr;
                     }
@@ -1246,16 +1326,24 @@ impl Runtime {
         })?;
         let idx = self.attach(b)?;
         // Verify first/last bytes of each physical shard after cache transfer.
-        for &(off, value) in [sentinels.first().unwrap(), sentinels.last().unwrap()] {
-            if self.probe_byte(idx, off)? != value {
-                return Err(Error::Other(format!(
-                    "shard {idx} verification mismatch at {off}"
-                )));
+        if let (Some(&first), Some(&last)) = (sentinels.first(), sentinels.last()) {
+            for (off, value) in [first, last] {
+                if self.probe_byte(idx, off)? != value {
+                    return Err(Error::Other(format!(
+                        "shard {idx} verification mismatch at {off}"
+                    )));
+                }
             }
         }
         for &(i, _, off) in batch {
+            let w_idx =
+                i32::try_from(i).map_err(|_| Error::Contract("weight index exceeds ABI"))?;
+            let s_idx =
+                i32::try_from(idx).map_err(|_| Error::Contract("shard index exceeds ABI"))?;
+            let byte_off =
+                i32::try_from(off).map_err(|_| Error::Contract("weight offset exceeds ABI"))?;
             status("DSP weight bind", unsafe {
-                apx_bind(self.h, i as i32, idx as i32, off as i32)
+                apx_bind(self.h, w_idx, s_idx, byte_off)
             })?;
         }
         Ok(())
@@ -1315,7 +1403,7 @@ impl Runtime {
     }
     pub fn forward(&mut self, ids: &[u32], all: bool) -> Result<(Tensor, Timing)> {
         // Full-logits responses keep the 64-row transport cap; last-row
-        // requests (prefill) may use the 128-token wide batch.
+        // requests (prefill) may use the 512-token wide batch (`WIDE_BATCH`).
         let limit = if all { MAX_BATCH } else { WIDE_BATCH };
         if self.h == 0
             || self.poisoned
@@ -1330,7 +1418,13 @@ impl Runtime {
         self.ensure_kv_capacity(self.pos + count)?;
         let mode = u32::from(all);
         let rows = if all { ids.len() } else { 1 };
-        let nbytes = 32 + 4 * self.vocab as usize * rows;
+        let nbytes = (self.vocab as usize)
+            .checked_mul(rows)
+            .and_then(|n| n.checked_mul(4))
+            .and_then(|n| n.checked_add(32))
+            .ok_or(Error::Contract("DSP response size overflow"))?;
+        let resp_len =
+            i32::try_from(nbytes).map_err(|_| Error::Contract("DSP response size exceeds ABI"))?;
         let start = Instant::now();
         let mut total_dsp_us = 0u64;
         let mut last_workers = self.hvx_workers;
@@ -1344,13 +1438,15 @@ impl Runtime {
             if self.response.len() != nbytes {
                 self.response.resize(nbytes, 0);
             }
+            let req_len = i32::try_from(req.len())
+                .map_err(|_| Error::Contract("DSP request size exceeds ABI"))?;
             status("DSP graph run", unsafe {
                 apx_run(
                     self.h,
                     req.as_ptr(),
-                    req.len() as i32,
+                    req_len,
                     self.response.as_mut_ptr(),
-                    self.response.len() as i32,
+                    resp_len,
                 )
             })?;
             let (d, w) = timing(&self.response, mode, self.hvx_workers)?;
@@ -1397,13 +1493,7 @@ impl Runtime {
                     last_workers = wk;
                 } else {
                     let rc = unsafe {
-                        apx_run(
-                            self.h,
-                            req.as_ptr(),
-                            req.len() as i32,
-                            ack.as_mut_ptr(),
-                            32,
-                        )
+                        apx_run(self.h, req.as_ptr(), req.len() as i32, ack.as_mut_ptr(), 32)
                     };
                     let ts2 = Instant::now();
                     let sw_res = self.wait_swapper();
@@ -1513,13 +1603,15 @@ impl Runtime {
             let wire = self.base_wire(mode, false);
             let mut req = words(&[ABI, wire, count, self.pos]);
             req.extend(words(ids));
+            let req_len = i32::try_from(req.len())
+                .map_err(|_| Error::Contract("DSP request size exceeds ABI"))?;
             status("DSP graph run", unsafe {
                 apx_run(
                     self.h,
                     req.as_ptr(),
-                    req.len() as i32,
+                    req_len,
                     self.response.as_mut_ptr(),
-                    self.response.len() as i32,
+                    32,
                 )
             })?;
             let (d, w) = timing(&self.response, mode, self.hvx_workers)?;
@@ -1689,13 +1781,7 @@ impl Runtime {
                     last_workers = wk;
                 } else {
                     let rc = unsafe {
-                        apx_run(
-                            self.h,
-                            req.as_ptr(),
-                            req.len() as i32,
-                            ack.as_mut_ptr(),
-                            32,
-                        )
+                        apx_run(self.h, req.as_ptr(), req.len() as i32, ack.as_mut_ptr(), 32)
                     };
                     let ts2 = Instant::now();
                     let sw_res = self.wait_swapper();
@@ -1716,6 +1802,9 @@ impl Runtime {
         let rpc_ms = start.elapsed().as_secs_f64() * 1000.;
         let (dsp_us, hvx_workers) = (total_dsp_us, last_workers);
         let token = u32::from_le_bytes(self.response[32..36].try_into().unwrap());
+        if token >= self.vocab {
+            return Err(Error::Contract("DSP argmax token out of vocabulary"));
+        }
         if self.trace {
             if n_win > 1 {
                 eprintln!(
@@ -1792,6 +1881,8 @@ impl Runtime {
         }
     }
     pub fn shutdown(&mut self) -> Result<()> {
+        // SAFETY: join the async swapper before closing cDSP or clearing/unmapping
+        // any `Shared` buffer referenced by `SwapShardRef::ptr`.
         if let Some(mut sw) = self.swapper.take() {
             let _ = sw.wait(&mut self.kv_windows);
             sw.stop();
@@ -1826,11 +1917,7 @@ impl Drop for Runtime {
         }
     }
 }
-fn bind_kv_batch(
-    h: u64,
-    bindings: &[(u32, usize, u32, usize, u32)],
-    label: &str,
-) -> Result<()> {
+fn bind_kv_batch(h: u64, bindings: &[(u32, usize, u32, usize, u32)], label: &str) -> Result<()> {
     if bindings.is_empty() {
         return Ok(());
     }
@@ -1849,10 +1936,20 @@ fn bind_kv_batch(
     let req_bytes = words(&req);
     let mut out = [0u8; 32];
     status(label, unsafe {
-        apx_run(h, req_bytes.as_ptr(), req_bytes.len() as i32, out.as_mut_ptr(), 32)
+        apx_run(
+            h,
+            req_bytes.as_ptr(),
+            req_bytes.len() as i32,
+            out.as_mut_ptr(),
+            32,
+        )
     })
 }
-type KvPlan = (Vec<(usize, Shared)>, Vec<(u32, usize, u32, usize, u32)>, Vec<KvWindow>);
+type KvPlan = (
+    Vec<(usize, Shared)>,
+    Vec<(u32, usize, u32, usize, u32)>,
+    Vec<KvWindow>,
+);
 fn alloc_layer_range(
     sl0: usize,
     sl1: usize,
@@ -1986,11 +2083,14 @@ fn build_kv_windows_from_meta(
     } else {
         max_pin
     };
-    let pinned_layers = match std::env::var_os("APXINF_HTP_PIN_LAYERS")
-        .and_then(|v| v.to_str().and_then(|s| s.parse::<usize>().ok()))
-    {
-        Some(n) => n.min(layers.saturating_sub(1)),
+    let pinned_layers = match std::env::var_os("APXINF_HTP_PIN_LAYERS") {
         None => default_pin,
+        Some(v) if v.is_empty() => default_pin,
+        Some(v) => v
+            .to_str()
+            .and_then(|s| s.parse::<usize>().ok())
+            .ok_or(Error::Contract("invalid APXINF_HTP_PIN_LAYERS"))?
+            .min(layers.saturating_sub(1)),
     };
     let rem_layers = layers - pinned_layers;
     let swap_budget = SWAP_VA_CAP
@@ -2001,7 +2101,9 @@ fn build_kv_windows_from_meta(
         // Two swap windows may be mapped concurrently during ping-pong overlap.
         let half = (max_swap / 2).max(1);
         let min_win = if total_kv > 4096 * 1024 * 1024 { 8 } else { 4 };
-        ((rem_layers + half - 1) / half).max(min_win).min(rem_layers)
+        ((rem_layers + half - 1) / half)
+            .max(min_win)
+            .min(rem_layers)
     } else {
         (rem_layers + max_swap - 1) / max_swap
     };
@@ -2082,6 +2184,9 @@ fn words(w: &[u32]) -> Vec<u8> {
     out
 }
 fn timing(out: &[u8], mode: u32, requested_workers: u32) -> Result<(u64, u32)> {
+    if out.len() < 32 {
+        return Err(Error::Contract("short DSP response"));
+    }
     let u32 = |off| u32::from_le_bytes(out[off..off + 4].try_into().unwrap());
     let u64 = |off| u64::from_le_bytes(out[off..off + 8].try_into().unwrap());
     let wire = u32(12);
