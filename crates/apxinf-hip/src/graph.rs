@@ -113,6 +113,23 @@ impl Drop for HipGraph {
 }
 
 impl HipGraph {
+    /// Capture a plan's forward after resetting its arena to the capture base.
+    ///
+    /// `work` must satisfy the same contract as [`HipGraph::capture`]: no
+    /// device allocation, no per-call host rebuild, no host round-trip, and a
+    /// fixed arena layout. The helper resets the supplied arena before capture
+    /// so the recorded addresses start at the same base every replay uses.
+    pub fn capture_after_arena_reset<T>(
+        ctx: &HipContext,
+        arena: &crate::native::HipArena,
+        work: impl FnOnce() -> Result<T>,
+    ) -> Result<(Self, T)> {
+        arena.reset();
+        // SAFETY: plan capture paths keep all work on the captured stream and
+        // reset the same arena before every replay; see `capture` above.
+        unsafe { Self::capture(ctx, work) }
+    }
+
     /// Record everything `work` issues, and return it as one launch.
     ///
     /// # What the caller must guarantee
