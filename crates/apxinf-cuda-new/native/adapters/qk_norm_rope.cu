@@ -178,9 +178,11 @@ extern "C" apxinf_status_t apxinf_qk_norm_rope_split_nogate(
                     "null qk norm rope split argument");
     }
     check_geometry(tokens, heads, head_dim, rotary_dim);
-    if (head_dim != 256 || position_stride <= 0) {
+    // One warp rotates exactly two 32-column groups.
+    if (head_dim != 256 || rotary_dim != 64 || position_stride <= 0 ||
+        position_stride > INT_MAX / tokens) {
       throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
-                    "weight-offset qk norm rope requires head_dim 256");
+                    "prefill query requires head_dim 256, rotary 64 and valid position stride");
     }
     const auto device_stream = static_cast<cudaStream_t>(stream);
     apxinf::qk_norm_rope::kernels::split_norm_rope_query_nogate_warp_kernel<<<
@@ -207,7 +209,7 @@ extern "C" apxinf_status_t apxinf_qk_norm_rope_key_offset_fused(
                     "null qk norm rope k argument");
     }
     if (tokens <= 0 || heads <= 0 || tokens > INT_MAX || heads > INT_MAX ||
-        position_stride <= 0) {
+        position_stride <= 0 || position_stride > INT_MAX / tokens) {
       throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
                     "invalid qk norm rope k geometry");
     }

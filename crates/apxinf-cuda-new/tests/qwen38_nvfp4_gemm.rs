@@ -274,21 +274,30 @@ fn fused_swiglu_guards_partial_clusters() {
             .unwrap()
             .as_tensor(Shape::new(vec![scale_bytes]), DType::F8E4M3)
             .unwrap();
-        ops::gemm_swiglu(
-            &ctx,
-            ops::GemmSwiGluArgs::block_quantized_pairs(ops::BlockQuantizedPairArgs {
-                activation: &a,
-                activation_scales: &a_sf,
-                weight: &b,
-                weight_scales: &b_sf,
-                output: &output,
-                output_scales: &output_scales,
-                alpha: 1.0 / k as f32,
-                output_input_scale: 1.0,
-                block_size: 16,
-            }),
-        )
-        .unwrap();
+        let launch = |activation_scales: &Tensor, weight_scales: &Tensor, output: &Tensor| {
+            ops::gemm_swiglu(
+                &ctx,
+                ops::GemmSwiGluArgs::block_quantized_pairs(ops::BlockQuantizedPairArgs {
+                    activation: &a,
+                    activation_scales,
+                    weight: &b,
+                    weight_scales,
+                    output,
+                    output_scales: &output_scales,
+                    alpha: 1.0 / k as f32,
+                    output_input_scale: 1.0,
+                    block_size: 16,
+                }),
+            )
+        };
+        if m < n {
+            assert!(launch(&a_sf, &a_sf, &output).is_err());
+            let short = filled(1, 0x38)
+                .as_tensor(Shape::new(vec![1]), DType::F8E4M3)
+                .unwrap();
+            assert!(launch(&short, &b_sf, &output).is_err());
+        }
+        launch(&a_sf, &b_sf, &output).unwrap();
         ctx.synchronize().unwrap();
         let check = |buf: &CudaBuffer, len: usize, label: &str| {
             let mut data = vec![0; capacity];
@@ -303,5 +312,71 @@ fn fused_swiglu_guards_partial_clusters() {
             check(&scales, scale_bytes, "scales"),
         );
         assert_eq!(result, *reference.get_or_insert(result));
+    }
+}
+
+fn empty_tensor(ctx: &CudaContext, dims: Vec<usize>, dtype: DType) -> Tensor {
+    let bytes = dims.iter().product::<usize>() * dtype.size_in_bytes();
+    CudaBuffer::alloc(bytes, ctx.device_id())
+        .unwrap()
+        .as_tensor(Shape::new(dims), dtype)
+        .unwrap()
+}
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn unpacked_gemv_rejects_short_bf16_residual() {
+    let ctx = CudaContext::new(0).unwrap();
+    let tensor = |dims, dtype| empty_tensor(&ctx, dims, dtype);
+    let (n, k) = (32, 128);
+    let short = tensor(vec![n / 2], DType::BF16);
+    let err = ops::gemv_unpacked_block_scaled(
+        &ctx,
+        &tensor(vec![n, k / 2], DType::E2M1Pair),
+        &tensor(vec![n, k / 16], DType::F8E4M3),
+        &tensor(vec![k], DType::I8),
+        &tensor(vec![k / 16], DType::F32),
+        &tensor(vec![n], DType::BF16),
+        Some(&short),
+        1.0,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("residual"), "{err}");
+}
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn untracked_prefetch_checks_vector_alignment() {
+    let ctx = CudaContext::new(0).unwrap();
+    let storage = CudaBuffer::alloc(64, ctx.device_id()).unwrap();
+    let view = |offset| {
+        storage
+            .view(offset, 32)
+            .unwrap()
+            .as_tensor(Shape::new(vec![32]), DType::I8)
+            .unwrap()
+    };
+    assert!(ops::l2_prefetch_ranges_untracked(&ctx, &[(&view(4), 32)]).is_err());
+    let aligned = view(16);
+    ops::l2_prefetch_ranges_untracked(&ctx, &[(&aligned, 32)]).unwrap();
+    ops::l2_prefetch_join(&ctx).unwrap();
+    ctx.synchronize().unwrap();
+}
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn prefill_query_rejects_unsupported_rotary_widths() {
+    let ctx = CudaContext::new(0).unwrap();
+    let tensor = |dims, dtype| empty_tensor(&ctx, dims, dtype);
+    let fused = tensor(vec![1, 1, 512], DType::BF16);
+    let query = tensor(vec![1, 1, 256], DType::BF16);
+    let weight = tensor(vec![256], DType::BF16);
+    let positions = tensor(vec![1], DType::I32);
+    for width in [32, 128] {
+        let err = ops::split_norm_rope_query_no_gate(
+            &ctx, &fused, &query, &weight, &positions, 1, 1, 256, width, 1e7, 1e-6,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("rotary"), "{err}");
     }
 }
