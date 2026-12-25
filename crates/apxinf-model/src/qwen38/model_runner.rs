@@ -291,12 +291,15 @@ fn verify_gdn_graphs(
                 .collect::<Vec<_>>();
             CudaBuffer::from_tensor(&scratch.hidden).unwrap().copy_from_host(&hidden).unwrap();
             ctx.synchronize().unwrap();
+            // The previous layer's pending residual is both input and output.
+            let initial_mlp = graph_tensor_bytes(&scratch.mlp_out);
             let initial_state = graph_tensor_bytes(&state.recurrent);
             let initial_conv = graph_tensor_bytes(&state.conv_window);
             gdn_decode_layer(ctx, gdn, scratch, state, layer_index > 0);
             nvfp4_mlp(ctx, &gdn.gate_up, &gdn.down, &gdn.post_norm, scratch);
             ctx.synchronize().unwrap();
             let expected_hidden = graph_tensor_bytes(&scratch.hidden);
+            let expected_mlp = graph_tensor_bytes(&scratch.mlp_out);
             let expected_state = graph_tensor_bytes(&state.recurrent);
             let expected_conv = graph_tensor_bytes(&state.conv_window);
             let expected_readout = graph_tensor_bytes(&scratch.gdn_readout);
@@ -307,12 +310,14 @@ fn verify_gdn_graphs(
                 f32::from_le_bytes(bytes.try_into().unwrap()).is_finite()
             }), "nonfinite state at layer {layer_index}, step {step}");
             CudaBuffer::from_tensor(&scratch.hidden).unwrap().copy_from_host(&hidden).unwrap();
+            CudaBuffer::from_tensor(&scratch.mlp_out).unwrap().copy_from_host(&initial_mlp).unwrap();
             CudaBuffer::from_tensor(&state.recurrent).unwrap().copy_from_host(&initial_state).unwrap();
             CudaBuffer::from_tensor(&state.conv_window).unwrap().copy_from_host(&initial_conv).unwrap();
             graph.replay().unwrap();
             ctx.synchronize().unwrap();
             for (name, expected, tensor) in [
                 ("hidden", &expected_hidden, &scratch.hidden),
+                ("pending residual", &expected_mlp, &scratch.mlp_out),
                 ("state", &expected_state, &state.recurrent),
                 ("conv", &expected_conv, &state.conv_window),
                 ("readout", &expected_readout, &scratch.gdn_readout),
@@ -323,7 +328,7 @@ fn verify_gdn_graphs(
             }
         }
     }
-    assert_eq!(checked, 48 * 3 * 4);
+    assert_eq!(checked, 48 * 3 * 5);
     println!("GDN graph verification: {checked} bit-exact tensor comparisons passed");
 }
 
@@ -336,7 +341,7 @@ pub(crate) fn decode_step_with_phases(
     kv_caches: &mut [KvCache],
     position: usize,
     phases: &[PreparedPhase],
-) {
+) -> apxinf_core::Result<()> {
     decode_step_inner(
         ctx,
         model,
@@ -345,7 +350,7 @@ pub(crate) fn decode_step_with_phases(
         kv_caches,
         position,
         Some(phases),
-    );
+    )
 }
 
 /// Upload the prompt into the prefill token buffer.
@@ -515,5 +520,6 @@ mod tests {
                 "capture mutated GDN{index} conv window"
             );
         }
+        verify_gdn_graphs(&ctx, &model, &mut scratch, &mut states, &phases);
     }
 }

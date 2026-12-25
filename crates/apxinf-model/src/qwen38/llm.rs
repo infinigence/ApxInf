@@ -189,10 +189,9 @@ impl Qwen38 {
             .map(|p| p.capacity() >= needed)
             .unwrap_or(false);
         if !enough {
-            self.prefill = Some(model::PrefillScratch::new(&self.ctx, needed));
-            // Executions bind the scratch addresses, so a new scratch means
-            // the prepared session no longer matches.
+            // Drop all executions bound to the old scratch before replacing it.
             self.prefill_session = None;
+            self.prefill = Some(model::PrefillScratch::new(&self.ctx, needed));
         }
         // Addresses are not the only binding: the prepared GEMMs carry the row
         // count of the traversal that prepared them, and `needed` rounds up to
@@ -277,16 +276,28 @@ impl Qwen38 {
             model::prefill_logits(ctx, model, prefill, scratch, count);
             Ok(())
         };
-        if self
-            .prefill_session
-            .as_ref()
-            .is_some_and(|(prepared, gathered, _)| *prepared == count && *gathered == gather_embeddings)
+        // Host-side checks and timing synchronize the stream. Run them on
+        // every traversal, outside capture, even if this shape has a graph.
+        let eager = std::env::var("APXINF_QWEN38_NO_GRAPH").as_deref() == Ok("1")
+            || std::env::var("APXINF_QWEN38_VERIFY_FINITE").as_deref() == Ok("1")
+            || [
+                "APXINF_QWEN38_LAYER_TIMING",
+                "APXINF_QWEN38_GDN_STAGES",
+                "APXINF_QWEN38_VERIFY_CAKE",
+                "APXINF_QWEN38_FP16_PROBE",
+            ]
+            .iter()
+            .any(|name| std::env::var(name).is_ok());
+        if !eager
+            && self.prefill_session.as_ref().is_some_and(|(prepared, gathered, _)| {
+                *prepared == count && *gathered == gather_embeddings
+            })
         {
             self.prefill_session.as_ref().unwrap().2.replay()?;
         } else {
             self.prefill_session = None;
             model::upload_cu_seqlens(&self.ctx, prefill, count);
-            if std::env::var("APXINF_QWEN38_NO_GRAPH").is_ok() {
+            if eager {
                 let session =
                     ops::ExecutionSession::with_capacity(64 * 1024 * 1024, self.ctx.device_id())?;
                 ops::prepare_with_session(&session, || {
@@ -448,7 +459,7 @@ impl LlmTrait for Qwen38 {
                 &mut self.kv_caches,
                 position,
                 self.decode_phases.as_ref().unwrap(),
-            );
+            )?;
         }
         self.ctx.synchronize().map_err(Error::Cuda)?;
         self.position = start + token_ids.len();
@@ -633,6 +644,38 @@ mod tests {
             replay,
             apxinf_cuda_new::transfers::to_cpu(&fresh)?.to_f32_vec()?
         );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA, real Qwen3.8 checkpoint and board lease"]
+    fn text_prefill_reuses_larger_scratch_and_replays_live_rows() -> Result<()> {
+        let path = std::path::PathBuf::from(std::env::var("APXINF_QWEN38_CHECKPOINT").unwrap());
+        let (weights, _) =
+            apxinf_loader::safetensors::load_native_path(&path).map_err(Error::Other)?;
+        let mut model = Qwen38::new_with_recipe_options(
+            weights,
+            Device::Cuda(0),
+            8192,
+            true,
+            std::env::var("APXINF_QWEN38_TEST_RECIPES").ok(),
+        )?;
+        let mut run = |count, last| -> Result<Vec<f32>> {
+            model.reset();
+            let mut ids = vec![100; count];
+            ids[count - 1] = last;
+            let logits = model.forward(&ids, 0)?;
+            let values = apxinf_cuda_new::transfers::to_cpu(&logits)?.to_f32_vec()?;
+            assert!(values.iter().all(|x| x.is_finite()));
+            Ok(values)
+        };
+        let short = run(64, 101)?;
+        run(384, 101)?;
+        assert!(run(64, 101)? == short);
+        assert!(run(64, 102)? != short);
+        assert!(run(64, 101)? == short);
+        let padded = run(513, 101)?;
+        assert!(run(513, 101)? == padded);
         Ok(())
     }
 

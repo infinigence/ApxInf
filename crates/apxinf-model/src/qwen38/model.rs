@@ -24,7 +24,7 @@ pub(crate) struct Scratch {
     mlp_fused: Tensor,
     mlp_activation: Tensor,
     mlp_scales: Tensor,
-    mlp_out: Tensor,
+    pub(super) mlp_out: Tensor,
     // attention
     qkv_fused: Tensor,
     query: Tensor,
@@ -559,8 +559,8 @@ pub(crate) fn decode_step(
     gdn_states: &mut [GdnState],
     kv_caches: &mut [KvCache],
     position: usize,
-) {
-    decode_step_inner(ctx, model, scratch, gdn_states, kv_caches, position, None);
+) -> apxinf_core::Result<()> {
+    decode_step_inner(ctx, model, scratch, gdn_states, kv_caches, position, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -572,7 +572,7 @@ pub(crate) fn decode_step_inner(
     kv_caches: &mut [KvCache],
     position: usize,
     decode_phases: Option<&[PreparedPhase]>,
-) {
+) -> apxinf_core::Result<()> {
     ops::embedding_gather(ctx, &model.embedding, &scratch.token, &scratch.hidden).unwrap();
 
     let rotary = ops::rotary_dim(HEAD_DIM, PARTIAL_ROTARY);
@@ -598,7 +598,7 @@ pub(crate) fn decode_step_inner(
                     ctx,
                     pf.bytes_top_attn,
                     &[&attention.q.weight, &attention.k.weight, &attention.v.weight],
-                );
+                )?;
                 let residual = if layer_index > 0 {
                     Some(&scratch.mlp_out)
                 } else {
@@ -671,7 +671,8 @@ pub(crate) fn decode_step_inner(
                             &mut key_slot,
                         );
                     }
-                    if reuse_fp8_enabled() && attention.v.input_scale == attention.q.input_scale {
+                    // K was the last projection to populate the shared buffer.
+                    if reuse_fp8_enabled() && attention.v.input_scale == attention.k.input_scale {
                         fp8_projection_reuse_quantized(
                             ctx,
                             &attention.v,
@@ -689,7 +690,7 @@ pub(crate) fn decode_step_inner(
                     }
                 }
 
-                prefetch::issue(ctx, pf.bytes_mid_attn, &[&attention.o.weight]);
+                prefetch::issue(ctx, pf.bytes_mid_attn, &[&attention.o.weight])?;
 
                 let fused_heads = view(
                     &scratch.qkv_fused,
@@ -787,12 +788,12 @@ pub(crate) fn decode_step_inner(
                     ctx,
                     pf.bytes_gate_attn,
                     &[&attention.gate_up.packed, &attention.gate_up.scales],
-                );
+                )?;
                 prefetch::issue(
                     ctx,
                     pf.bytes_down_attn,
                     &[&attention.down.packed, &attention.down.scales],
-                );
+                )?;
                 if let Some(phases) = decode_phases {
                     phases[layer_index].replay().unwrap();
                 } else {
@@ -809,22 +810,22 @@ pub(crate) fn decode_step_inner(
                 let state_index = gdn_index;
                 gdn_index += 1;
                 let pf = prefetch::config();
-                prefetch::issue(ctx, pf.bytes_top_gdn, &[&gdn.qkv.weight, &gdn.z.weight]);
+                prefetch::issue(ctx, pf.bytes_top_gdn, &[&gdn.qkv.weight, &gdn.z.weight])?;
                 prefetch::issue(
                     ctx,
                     pf.bytes_mid_gdn,
                     &[&gdn.in_proj_ab, &gdn.out.weight],
-                );
+                )?;
                 prefetch::issue(
                     ctx,
                     pf.bytes_gate_gdn,
                     &[&gdn.gate_up.packed, &gdn.gate_up.scales],
-                );
+                )?;
                 prefetch::issue(
                     ctx,
                     pf.bytes_down_gdn,
                     &[&gdn.down.packed, &gdn.down.scales],
-                );
+                )?;
                 // One graph covers the whole layer: a GDN layer is
                 // position-independent -- its history lives in the recurrent
                 // state, not in a view sized by the current position -- so the
@@ -868,7 +869,7 @@ pub(crate) fn decode_step_inner(
         ctx,
         prefetch::config().bytes_lm,
         &[&model.lm_head.packed, &model.lm_head.scales],
-    );
+    )?;
     ops::rms_norm_add_quantize(
         ctx,
         &scratch.hidden,
@@ -911,7 +912,7 @@ pub(crate) fn decode_step_inner(
         ops::ArgmaxArgs::new(&scratch.logits, &scratch.next_token),
     )
     .unwrap();
-    prefetch::join(ctx);
+    prefetch::join(ctx)
 }
 
 /// Dump per-layer hidden states for a single-token decode (token id 100,
@@ -1001,8 +1002,6 @@ pub(crate) struct PrefillScratch {
     cu_seqlens: Option<Tensor>,
     flashinfer_workspace: Option<Tensor>,
 }
-
-/// Row count whose native fused FC1 result has been accepted end to end.
 
 impl PrefillScratch {
     pub(crate) fn capacity(&self) -> usize {
@@ -1366,7 +1365,7 @@ pub(crate) fn prefill_step(
                     // residual-add + RMSNorm + FP8 quantization folds the
                     // previous layer's residual add in, and only writes the
                     // normalized BF16 row when something still reads it.
-                    let normalized = reuse_fp8_enabled().then(|| {
+                    let normalized = (!reuse_fp8_enabled()).then(|| {
                         prefix(&scratch.normalized, vec![tokens, HIDDEN], DType::BF16)
                     });
                     rms_norm_and_quantize_shared_fp8(
@@ -1634,11 +1633,18 @@ pub(crate) fn prefill_step(
                     // Gate + FP8 quantization in one pass, reading the gate
                     // straight from the fused q/gate projection; the BF16 gate
                     // and gated output tensors are never materialized.
+                    // Scratch may be rounded up to CHUNK or retained from a
+                    // longer prompt. Bind exactly the live rows in both ops.
+                    let attention_fp8 = prefix(
+                        &scratch.attention_fp8,
+                        vec![tokens, HEADS * HEAD_DIM],
+                        DType::F8E4M3,
+                    );
                     ops::gate_quantize_projection(
                         ctx,
                         &attention_out,
                         &fused_heads,
-                        &scratch.attention_fp8,
+                        &attention_fp8,
                         HEADS,
                         HEAD_DIM,
                         attention.o.input_scale,
@@ -1647,7 +1653,7 @@ pub(crate) fn prefill_step(
                     fp8_projection_prequantized(
                         ctx,
                         &attention.o,
-                        &scratch.attention_fp8,
+                        &attention_fp8,
                         &mut scratch.projected,
                         tokens,
                     );

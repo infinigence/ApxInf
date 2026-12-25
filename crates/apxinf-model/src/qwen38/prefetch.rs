@@ -9,7 +9,7 @@
 
 use std::sync::OnceLock;
 
-use apxinf_core::Tensor;
+use apxinf_core::{Result, Tensor};
 use apxinf_cuda_new::{ops, CudaContext};
 
 pub(crate) struct PrefetchConfig {
@@ -58,9 +58,9 @@ pub(crate) fn config() -> &'static PrefetchConfig {
 
 /// Fork an untracked prefetch of `budget` bytes split across `tensors`
 /// proportionally to their logical sizes.
-pub(crate) fn issue(ctx: &CudaContext, budget: usize, tensors: &[&Tensor]) {
+pub(crate) fn issue(ctx: &CudaContext, budget: usize, tensors: &[&Tensor]) -> Result<()> {
     if !config().enabled || budget == 0 || tensors.is_empty() {
-        return;
+        return Ok(());
     }
     let sizes: Vec<usize> = tensors
         .iter()
@@ -68,7 +68,7 @@ pub(crate) fn issue(ctx: &CudaContext, budget: usize, tensors: &[&Tensor]) {
         .collect();
     let total: usize = sizes.iter().sum();
     if total == 0 {
-        return;
+        return Ok(());
     }
     let mut regions = Vec::with_capacity(tensors.len());
     for (tensor, &size) in tensors.iter().zip(sizes.iter()) {
@@ -78,15 +78,20 @@ pub(crate) fn issue(ctx: &CudaContext, budget: usize, tensors: &[&Tensor]) {
         }
     }
     if regions.is_empty() {
-        return;
+        return Ok(());
     }
-    let _ = ops::l2_prefetch_ranges_untracked(ctx, &regions);
+    if let Err(error) = ops::l2_prefetch_ranges_untracked(ctx, &regions) {
+        // Earlier layers may already have forked work on the side stream.
+        join(ctx)?;
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Order every prefetch forked during the step before the step ends.
-pub(crate) fn join(ctx: &CudaContext) {
+pub(crate) fn join(ctx: &CudaContext) -> Result<()> {
     if !config().enabled {
-        return;
+        return Ok(());
     }
-    let _ = ops::l2_prefetch_join(ctx);
+    ops::l2_prefetch_join(ctx)
 }
