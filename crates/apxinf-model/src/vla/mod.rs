@@ -335,6 +335,22 @@ pub trait VlaRuntime {
         Err(Error::Other("VLA plan eviction is not supported".into()))
     }
 
+    /// Drop state the runtime carries across inferences, so the next one
+    /// starts from the beginning. A streaming policy keeps a buffer of
+    /// half-denoised action chunks alive between calls, which must not survive
+    /// an episode boundary; a runtime that carries nothing does nothing.
+    fn reset_state(&self, _rng: RngKey) -> Result<()> {
+        Ok(())
+    }
+
+    /// `(slots, step)` for a streaming runtime: the buffer holds `slots`
+    /// chunks and `step` inferences have run since the last reset, so the run
+    /// that just finished was a cold start exactly when `step < slots`.
+    /// `None` for a runtime that keeps no such state.
+    fn stream_state(&self) -> Option<(usize, usize)> {
+        None
+    }
+
     /// Current execution path for diagnostics and benchmarks. Implementations
     /// should report an eager fallback explicitly after a graph attempt.
     fn execution_mode(&self) -> &'static str {
