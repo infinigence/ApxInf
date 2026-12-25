@@ -4,16 +4,7 @@
 
 use std::sync::Arc;
 
-#[cfg(not(all(
-    feature = "cuda",
-    feature = "hip",
-    feature = "dcu",
-    feature = "mlx",
-    target_os = "macos",
-    target_arch = "aarch64"
-)))]
-use apxinf_core::Error;
-use apxinf_core::{Backend, Device, Result};
+use apxinf_core::{Backend, Device, Error, Result};
 
 pub(crate) fn create_backend(device: Device) -> Result<Arc<dyn Backend>> {
     create_backend_with_recipe_options(device, true, None)
@@ -26,6 +17,8 @@ pub(crate) fn create_backend_with_recipe_options(
 ) -> Result<Arc<dyn Backend>> {
     match device {
         Device::Cpu => Ok(Arc::new(apxinf_cpu::CpuBackend)),
+        // HTP executes a private Hexagon graph with host logits only.
+        Device::Htp => Err(Error::UnsupportedDevice(device)),
         // MACA has a native PI0.5 runtime, no portable text backend.
         Device::Maca(_) => Err(apxinf_core::Error::UnsupportedDevice(device)),
         #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]

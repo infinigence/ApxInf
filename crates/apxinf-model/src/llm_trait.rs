@@ -253,7 +253,8 @@ pub trait LlmTrait {
     /// Returns logits of shape `[seq_len, vocab_size]`.
     fn forward(&mut self, token_ids: &[u32], start_pos: u32) -> Result<Tensor>;
 
-    /// Backend that owns model tensors and creates the model-neutral sampler.
+    /// Backend for public output tensors and sampling. It need not own a
+    /// model's private weights or execution state (e.g. host logits from cDSP).
     fn backend(&self) -> &dyn Backend;
 
     /// Modalities accepted by [`Self::prefill`]. Text is always supported.
@@ -344,6 +345,20 @@ pub trait LlmTrait {
         Ok(Box::new(SyncTokenSequence::new(
             self, first, sampler, prompt_end,
         )))
+    }
+
+    /// Combined prefill and sequence setup; models can bypass returning full
+    /// logits for greedy decoding when the backend supports device argmax.
+    #[doc(hidden)]
+    fn prefill_token_sequence<'a>(
+        &'a mut self,
+        input: LlmInput<'_>,
+        sampler: Box<dyn TokenSampler>,
+        params: &TokenSamplingParams,
+        prompt_end: u32,
+    ) -> Result<Box<dyn TokenSequence + 'a>> {
+        let logits = self.prefill(input)?;
+        self.token_sequence(logits, sampler, params, prompt_end)
     }
 
     /// Cooperative cancellation through the same shared publication loop.
@@ -473,8 +488,8 @@ where
     model.reset();
     model.prewarm_decode(prompt_tokens.len(), options.max_new_tokens);
 
-    let logits = model.prefill(input)?;
-    let mut sequence = model.token_sequence(logits, sampler, &options.sampling, prompt_end)?;
+    let mut sequence =
+        model.prefill_token_sequence(input, sampler, &options.sampling, prompt_end)?;
     let overlaps = sequence.overlaps_callbacks();
     let mut generated = Vec::with_capacity(options.max_new_tokens);
     let run = (|| -> Result<()> {
