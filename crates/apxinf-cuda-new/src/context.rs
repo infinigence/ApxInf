@@ -199,11 +199,20 @@ impl CudaContext {
     pub fn caps(&self) -> &CudaDeviceCaps {
         &self.caps
     }
-    /// The L2-warming side stream, created on first use (never inside a
-    /// capture: the first `ops::l2_warm` runs during eager preparation).
+    /// The L2-warming side stream if it has already been created.
+    /// Non-creating: safe to call inside CUDA graph capture.
+    pub(crate) fn warm_stream_ready(&self) -> Option<&WarmStream> {
+        self.warm.get()
+    }
+    /// The L2-warming side stream, created on first use. Creation is only
+    /// allowed outside CUDA graph capture; inside capture callers must reuse
+    /// an initialized stream (see `warm_stream_ready`) or skip the hint.
     pub(crate) fn warm_stream(&self) -> Result<&WarmStream, String> {
         if let Some(warm) = self.warm.get() {
             return Ok(warm);
+        }
+        if crate::workspace::is_capturing() {
+            return Err("L2 warm stream must be created before CUDA graph capture".into());
         }
         let stream = CudaStream::new_on(self.device_id)?;
         let mut fork = std::ptr::null_mut();

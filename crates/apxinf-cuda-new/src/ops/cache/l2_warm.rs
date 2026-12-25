@@ -11,11 +11,25 @@ use std::sync::atomic::Ordering;
 
 use apxinf_core::{Device, Error, Result, Tensor};
 
+use crate::context::WarmStream;
 use crate::ffi;
 use crate::ffi::abi::cache as abi;
 use crate::{CudaBuffer, CudaContext};
 
 const MAX_RANGES: usize = 8;
+
+/// Resolve the side stream for issuing a hint. The warm stream may only be
+/// created outside CUDA graph capture: inside capture reuse an already
+/// initialized stream, and skip the hint when it is absent.
+fn warm_stream_for_hint(ctx: &CudaContext) -> Result<Option<&WarmStream>> {
+    if let Some(warm) = ctx.warm_stream_ready() {
+        return Ok(Some(warm));
+    }
+    if crate::workspace::is_capturing() {
+        return Ok(None);
+    }
+    ctx.warm_stream().map(Some).map_err(Error::Cuda)
+}
 
 /// Fork a read of `tensors` (at most eight) onto the warming side stream.
 /// `blocks` CTAs of 512 threads issue the loads; a few SMs suffice and leave
@@ -37,7 +51,9 @@ pub fn l2_warm(ctx: &CudaContext, tensors: &[&Tensor], blocks: usize) -> Result<
         pointers[index] = buffer.ptr() as *const _;
         bytes[index] = tensor.size_in_bytes().min(buffer.len());
     }
-    let warm = ctx.warm_stream().map_err(Error::Cuda)?;
+    let Some(warm) = warm_stream_for_hint(ctx)? else {
+        return Ok(());
+    };
     let main = ctx.stream().handle();
     let side = warm.stream.handle();
     unsafe {
@@ -60,7 +76,7 @@ pub fn l2_warm(ctx: &CudaContext, tensors: &[&Tensor], blocks: usize) -> Result<
 /// Make the context stream wait for every warm forked so far. A no-op when
 /// nothing is pending.
 pub fn l2_warm_join(ctx: &CudaContext) -> Result<()> {
-    let Ok(warm) = ctx.warm_stream() else {
+    let Some(warm) = ctx.warm_stream_ready() else {
         return Ok(());
     };
     if !warm.pending.swap(false, Ordering::Relaxed) {
@@ -83,7 +99,9 @@ pub fn l2_prefetch_prefix(ctx: &CudaContext, weight: &Tensor, limit: u64) -> Res
     let buffer = CudaBuffer::from_tensor(weight).map_err(Error::Cuda)?;
     let bytes = limit.min(weight.size_in_bytes().min(buffer.len()) as u64) & !15;
     if bytes == 0 { return Ok(()); }
-    let warm = ctx.warm_stream().map_err(Error::Cuda)?;
+    let Some(warm) = warm_stream_for_hint(ctx)? else {
+        return Ok(());
+    };
     let main = ctx.stream().handle();
     let side = warm.stream.handle();
     unsafe {
