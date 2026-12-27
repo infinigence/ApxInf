@@ -3,6 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::mem::{size_of, size_of_val};
 use std::rc::Rc;
 
 use apxinf_core::{DType, Error, NormalGenerator, Result, Shape};
@@ -49,7 +50,15 @@ fn validate_tokens(ids: &[u32]) -> Result<()> {
     Ok(())
 }
 
-fn validate_request(request: &VlaRequest<'_>) -> Result<()> {
+// Keep the latent aligned even for odd token counts. The generator and
+// encoder use this same view for both kinds of request.
+fn noise_offset(state_bytes: usize, id_bytes: usize) -> usize {
+    (state_bytes + id_bytes).next_multiple_of(16)
+}
+
+// Validate before plan creation or device access. Round the latent once:
+// the BF16 values checked for overflow are exactly those uploaded.
+fn pack_controls(request: &VlaRequest<'_>) -> Result<Vec<u8>> {
     let obs = request.observation;
     validate_spec(&obs.inference_spec())?;
     validate_tokens(&obs.token_ids)?;
@@ -73,22 +82,30 @@ fn validate_request(request: &VlaRequest<'_>) -> Result<()> {
         .state
         .as_ref()
         .ok_or_else(|| invalid("raw state required"))?;
-    if state.shape().dims() != [8] || state.as_f32()?.iter().any(|v| !v.is_finite()) {
+    let values = state.as_f32()?;
+    if state.shape().dims() != [8] || values.iter().any(|v| !v.is_finite()) {
         return Err(invalid("expected eight finite F32 state values"));
     }
-    if let InitialLatent::Provided(noise) = request.initial_latent {
-        if noise.shape().dims() != NOISE
-            || noise
-                .as_f32()?
-                .iter()
-                .any(|&v| !half::bf16::from_f32(v).is_finite())
-        {
-            return Err(invalid(
-                "expected finite F32 noise [40,132] representable as BF16",
-            ));
+    let noise = match request.initial_latent {
+        InitialLatent::Generate { .. } => &[][..],
+        InitialLatent::Provided(t) if t.shape().dims() == NOISE => t.as_f32()?,
+        _ => return Err(invalid("expected F32 noise [40,132]")),
+    };
+    let offset = noise_offset(size_of_val(values), size_of_val(obs.token_ids.as_slice()));
+    let mut data = Vec::with_capacity(offset + noise.len() * size_of::<half::bf16>());
+    data.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+    data.extend(obs.token_ids.iter().flat_map(|v| v.to_le_bytes()));
+    if !noise.is_empty() {
+        data.resize(offset, 0);
+        for &x in noise {
+            let value = half::bf16::from_f32(x);
+            if !value.is_finite() {
+                return Err(invalid("expected finite noise representable as BF16"));
+            }
+            data.extend_from_slice(&value.to_le_bytes());
         }
     }
-    Ok(())
+    Ok(data)
 }
 
 impl Inputs {
@@ -105,12 +122,22 @@ impl Inputs {
                 .map_err(Error::Cuda)?;
             Ok(array)
         };
-        let noise = zeros(Op::Encode, 0, 0)?;
+        // State, token IDs and optional noise occupy disjoint views of one
+        // allocation. Keep the RGB slice separate to avoid another host copy.
+        let state = &Op::State.spec(0)?.args[0];
+        let ids = &Op::Embed.spec(len)?.args[0];
+        let noise = &Op::Encode.spec(0)?.args[0];
+        let ids_offset = state.bytes()?;
+        let noise_offset = noise_offset(ids_offset, ids.bytes()?);
+        let controls = CudaBuffer::alloc_zeros(noise_offset + noise.bytes()?, ctx.device_id())
+            .map_err(Error::Cuda)?;
+        let view = |offset, size| controls.view(offset, size).map_err(Error::Cuda);
         Ok(Self {
             rgb: zeros(Op::Image, 0, 0)?,
-            state: zeros(Op::State, 0, 0)?,
-            ids: zeros(Op::Embed, len, 0)?,
-            noise,
+            state: state.bind(view(0, state.bytes()?)?)?,
+            ids: ids.bind(view(ids_offset, ids.bytes()?)?)?,
+            noise: noise.bind(view(noise_offset, noise.bytes()?)?)?,
+            controls,
             steps: [step(0)?, step(1)?, step(2)?, step(3)?],
             output: zeros(Op::Decode, 0, 2)?,
         })
@@ -120,49 +147,24 @@ impl Inputs {
         &self,
         ctx: &CudaContext,
         request: &VlaRequest<'_>,
+        controls: &[u8],
         generator: &RefCell<Box<dyn NormalGenerator>>,
     ) -> Result<()> {
         let obs = request.observation;
         let VisionObservation::RgbU8 { bytes, .. } = &obs.vision else {
             return Err(invalid("raw RGB required"));
         };
-        let upload = |a: &Array, src: &[u8]| {
-            a.storage()
-                .copy_from_host_on(src, ctx.stream())
-                .map_err(Error::Cuda)
-        };
-        upload(&self.rgb, bytes)?;
-        let state = obs
-            .state
-            .as_ref()
-            .ok_or_else(|| invalid("missing state"))?
-            .as_f32()?;
-        upload(
-            &self.state,
-            &state
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect::<Vec<_>>(),
-        )?;
-        upload(
-            &self.ids,
-            &obs.token_ids
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect::<Vec<_>>(),
-        )?;
-        match request.initial_latent {
-            InitialLatent::Provided(t) => {
-                let raw: Vec<_> = t
-                    .as_f32()?
-                    .iter()
-                    .flat_map(|&x| half::bf16::from_f32(x).to_le_bytes())
-                    .collect();
-                upload(&self.noise, &raw)?;
-            }
-            InitialLatent::Generate { rng } => {
-                generator.borrow_mut().generate(rng)?;
-            }
+        // Each pageable host copy synchronizes this stream. Upload all small
+        // inputs together, omitting the noise tail when sampling on device.
+        self.rgb
+            .storage()
+            .copy_from_host_on(bytes, ctx.stream())
+            .map_err(Error::Cuda)?;
+        self.controls
+            .copy_from_host_on(controls, ctx.stream())
+            .map_err(Error::Cuda)?;
+        if let InitialLatent::Generate { rng } = request.initial_latent {
+            generator.borrow_mut().generate(rng)?;
         }
         Ok(())
     }
@@ -233,12 +235,12 @@ impl Plan {
         }
     }
 
-    fn execute(&self, request: &VlaRequest<'_>) -> Result<()> {
+    fn execute(&self, request: &VlaRequest<'_>, controls: &[u8]) -> Result<()> {
         if !self.spec.matches(request.observation) {
             return Err(invalid("request does not match the prepared shape"));
         }
         let ctx = self.model.backend.context();
-        self.input.upload(ctx, request, &self.generator)?;
+        self.input.upload(ctx, request, controls, &self.generator)?;
         if let Some(graph) = &self.graph {
             graph.replay()?;
         } else {
@@ -302,8 +304,8 @@ impl PreparedInference for Plan {
         }
     }
     fn run(&self, request: &VlaRequest<'_>) -> Result<Action> {
-        validate_request(request)?;
-        self.execute(request)?;
+        let controls = pack_controls(request)?;
+        self.execute(request, &controls)?;
         self.device_action()
     }
 }
@@ -326,7 +328,7 @@ impl ModelRunner {
     }
 
     fn execute(&self, request: &VlaRequest<'_>) -> Result<Rc<Plan>> {
-        validate_request(request)?;
+        let controls = pack_controls(request)?;
         let spec = request.observation.inference_spec();
         let cached = self.plans.borrow().get(&spec).cloned();
         let plan = if let Some(plan) = cached {
@@ -336,7 +338,7 @@ impl ModelRunner {
             self.plans.borrow_mut().insert(spec, plan.clone());
             plan
         };
-        plan.execute(request)?;
+        plan.execute(request, &controls)?;
         self.mode.set(match plan.mode() {
             ExecutionMode::Graph => "cuda-graph",
             ExecutionMode::Eager if plan.fallback.is_some() => "eager-fallback",
@@ -385,7 +387,7 @@ impl VlaRuntime for ModelRunner {
         request: &VlaRequest<'_>,
         policy: ExecutionPolicy,
     ) -> Result<Box<dyn PreparedInference>> {
-        validate_request(request)?;
+        pack_controls(request)?;
         self.prepare_with_policy(&request.observation.inference_spec(), policy)
     }
     fn clear_prepared(&self) -> Result<()> {

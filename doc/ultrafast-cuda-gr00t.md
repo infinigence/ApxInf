@@ -184,10 +184,19 @@ owns pack validation and upload in `weights.rs`, forward order in `model/`
 and request binding, workspace measurement, sampling and graph lifetime in
 `model_runner/`. Each prepared shape executes preprocessing, 24 vision blocks,
 16 language blocks, four conditioning blocks, four passes through 32 denoising
-blocks, and action decode in a single graph. Repeated requests refresh all
-inputs. `clear_prepared` drops implicitly cached plans. Explicit plans keep
-their resources alive. A borrowed device action can be overwritten on the
-next run of its plan. `infer_host_f32` returns an owned copy.
+blocks, and action decode in a single graph. Each vision block releases
+its temporary buffers before the next residual update. Only the image and
+text KV buffers from the backbone and conditioning stages are kept for
+denoising. The same workspace can serve both stages.
+
+Each request uploads both RGB views together. The runtime packs the state,
+token IDs and optional BF16 noise for a second transfer into disjoint views
+of one allocation. It checks the rounded noise for overflow before upload.
+With device sampling, the generator writes the noise view directly.
+`clear_prepared` drops implicitly cached plans.
+Explicit plans keep their resources alive. A borrowed device action can be
+overwritten on the next run of its plan. `infer_host_f32` returns an owned
+copy.
 
 ```bash
 python -m pytest -q python/apxinf/tests/test_ultrafast_cuda_gr00t.py

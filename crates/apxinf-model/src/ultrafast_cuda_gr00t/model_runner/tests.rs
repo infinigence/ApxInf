@@ -29,7 +29,7 @@ fn validates_template_before_device_access() {
     for n in 1..=23 {
         let mut obs = observation(n);
         let validate =
-            |o: &Observation| validate_request(&VlaRequest::generated(o, RngKey::default()));
+            |o: &Observation| pack_controls(&VlaRequest::generated(o, RngKey::default()));
         validate(&obs).unwrap();
         for index in [0, 4, 67, 68, 69, 70, 133, 134, 135, obs.token_ids.len() - 1] {
             let old = std::mem::replace(&mut obs.token_ids[index], u32::MAX);
@@ -53,16 +53,58 @@ fn validates_template_before_device_access() {
 }
 
 #[test]
+fn packs_disjoint_state_ids_and_optional_latent() -> Result<()> {
+    let state = [-1.0, 2.0, 3.0, -4.0, 0.5, -0.5, 0.0, 1.0];
+    // Halfway inputs exercise both directions of ties-to-even.
+    let lo = 1.0_f32 + 1.0 / 256.0;
+    let hi = 1.0_f32 + 3.0 / 256.0;
+    let values = [lo, hi, -lo, -hi];
+    let repeats = NOISE[0] * NOISE[1] / values.len();
+    let noise = Tensor::from_f32(NOISE.to_vec(), &values.repeat(repeats))?;
+    let expected = [0x3f80u16, 0x3f82, 0xbf80, 0xbf82]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>()
+        .repeat(repeats);
+    for n in 1..=23 {
+        let mut obs = observation(n);
+        obs.state = Some(Tensor::from_f32(vec![8], &state)?);
+        let prefix = pack_controls(&VlaRequest::generated(&obs, RngKey::default()))?;
+        let tokens = obs
+            .token_ids
+            .iter()
+            .flat_map(|id| id.to_le_bytes())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            &prefix[..32],
+            state
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(&prefix[32..], tokens);
+        let full = pack_controls(&VlaRequest::provided(&obs, &noise))?;
+        let offset = full.len() - expected.len();
+        assert_eq!(offset % 16, 0);
+        assert!(offset - prefix.len() < 16);
+        assert_eq!(&full[..prefix.len()], prefix);
+        assert!(full[prefix.len()..offset].iter().all(|&v| v == 0));
+        assert_eq!(&full[offset..], expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn validates_latent_state_and_metadata() -> Result<()> {
     let mut obs = observation(8);
     let correct = Tensor::from_f32(vec![40, 132], &[0.; 5280])?;
-    validate_request(&VlaRequest::provided(&obs, &correct))?;
+    pack_controls(&VlaRequest::provided(&obs, &correct))?;
     for bad in [
         Tensor::from_f32(vec![16, 7], &[0.; 112])?,
         Tensor::from_f32(vec![40, 132], &[f32::NAN; 5280])?,
         Tensor::from_f32(vec![40, 132], &[f32::MAX; 5280])?,
     ] {
-        assert!(validate_request(&VlaRequest::provided(&obs, &bad)).is_err());
+        assert!(pack_controls(&VlaRequest::provided(&obs, &bad)).is_err());
     }
     let meta = VlaMetadata {
         embodiment_id: Some(2),
@@ -70,7 +112,7 @@ fn validates_latent_state_and_metadata() -> Result<()> {
         image_grid_thw: Some(&[[1, 16, 16]; 2]),
         planning: None,
     };
-    let validate = |m| validate_request(&VlaRequest::provided_with_metadata(&obs, &correct, m));
+    let validate = |m| pack_controls(&VlaRequest::provided_with_metadata(&obs, &correct, m));
     validate(meta)?;
     assert!(validate(VlaMetadata {
         embodiment_id: Some(1),
@@ -93,7 +135,7 @@ fn validates_latent_state_and_metadata() -> Result<()> {
         Some(Tensor::from_f32(vec![8], &[f32::INFINITY; 8])?),
     ] {
         obs.state = bad;
-        assert!(validate_request(&VlaRequest::provided(&obs, &correct)).is_err());
+        assert!(pack_controls(&VlaRequest::provided(&obs, &correct)).is_err());
     }
     Ok(())
 }

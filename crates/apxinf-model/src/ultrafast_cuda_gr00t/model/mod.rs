@@ -7,7 +7,8 @@ use std::sync::Arc;
 use apxinf_core::{Error, Result};
 
 use super::backend::{
-    add_residual, exact_gelu, project, Access, Array, CudaNewBackend, GraphWorkspace, Library, Op,
+    add_residual, exact_gelu, project, Access, Array, CudaBuffer, CudaNewBackend, GraphWorkspace,
+    Library, Op,
 };
 use super::weights::Weights;
 
@@ -19,6 +20,7 @@ pub(super) struct Model {
 
 pub(super) struct Inputs {
     pub rgb: Array,
+    pub controls: CudaBuffer,
     pub state: Array,
     pub ids: Array,
     pub noise: Array,
@@ -80,13 +82,13 @@ impl Forward<'_> {
         self.one(op, 0, args)
     }
 
-    fn vision(&self) -> Result<(Array, Vec<Array>)> {
+    fn patches(&self) -> Result<Array> {
         let pixels = self.fixed(
             Op::Image,
             &[&self.input.rgb, self.w("resize")?, self.w("rgb")?],
         )?;
         let padded = self.fixed(Op::Pad, &[&pixels])?;
-        let mut x = self.fixed(
+        self.fixed(
             Op::Patch,
             &[
                 &padded,
@@ -94,36 +96,45 @@ impl Forward<'_> {
                 self.w("patch.b")?,
                 self.w("vision.pos")?,
             ],
+        )
+    }
+
+    fn vision_block(&self, i: usize, x: &Array, next: &Array) -> Result<(Array, Array)> {
+        let w = |s: &str| self.w(&format!("vision.{i}.{s}"));
+        let qkv = self.fixed(
+            Op::VisionQkv,
+            &[
+                next,
+                w("qkv.w")?,
+                w("qkv.b")?,
+                self.w("vision.cos")?,
+                self.w("vision.sin")?,
+            ],
         )?;
+        let attn = self.fixed(Op::VisionAttention, &[&qkv])?;
+        let out = self.fixed(Op::VisionOut, &[&attn, w("out.w")?, w("out.b")?])?;
+        let [residual, act] = self.apply(
+            Op::VisionResidual,
+            0,
+            &[&out, x, w("norm2.w")?, w("norm2.b")?],
+        )?;
+        let up = self.fixed(
+            Op::VisionUp,
+            &[&act, w("up.w")?, w("up.b")?, self.w("gelu")?],
+        )?;
+        let ff = self.fixed(Op::VisionDown, &[&up, w("down.w")?, w("down.b")?])?;
+        Ok((residual, ff))
+    }
+
+    fn vision(&self) -> Result<(Array, Vec<Array>)> {
+        let mut x = self.patches()?;
         let mut next = self.fixed(
             Op::VisionNorm,
             &[&x, self.w("vision.0.norm1.w")?, self.w("vision.0.norm1.b")?],
         )?;
         let mut deep = Vec::with_capacity(3);
         for i in 0..24 {
-            let w = |s: &str| self.w(&format!("vision.{i}.{s}"));
-            let qkv = self.fixed(
-                Op::VisionQkv,
-                &[
-                    &next,
-                    w("qkv.w")?,
-                    w("qkv.b")?,
-                    self.w("vision.cos")?,
-                    self.w("vision.sin")?,
-                ],
-            )?;
-            let attn = self.fixed(Op::VisionAttention, &[&qkv])?;
-            let out = self.fixed(Op::VisionOut, &[&attn, w("out.w")?, w("out.b")?])?;
-            let [residual, act] = self.apply(
-                Op::VisionResidual,
-                0,
-                &[&out, &x, w("norm2.w")?, w("norm2.b")?],
-            )?;
-            let up = self.fixed(
-                Op::VisionUp,
-                &[&act, w("up.w")?, w("up.b")?, self.w("gelu")?],
-            )?;
-            let ff = self.fixed(Op::VisionDown, &[&up, w("down.w")?, w("down.b")?])?;
+            let (residual, ff) = self.vision_block(i, &x, &next)?;
             if i < 23 {
                 let following = |s: &str| self.w(&format!("vision.{}.{s}", i + 1));
                 [x, next] = self.apply(
@@ -382,14 +393,23 @@ impl Forward<'_> {
         self.fixed(op, &[&tmp, b])
     }
 
-    pub fn run(&self) -> Result<()> {
-        let state = self.fixed(Op::State, &[&self.input.state, self.w("state.bounds")?])?;
-        let (tokens, deep) = self.vision()?;
-        let x = self.language(tokens, &deep)?;
-        let vl = self.condition(&x)?;
+    // Return only the two KV buffers. The denoiser can reuse the storage
+    // occupied by the backbone and conditioning intermediates.
+    fn observation_kv(&self) -> Result<(Array, Array)> {
+        let vl = {
+            let (tokens, deep) = self.vision()?;
+            let x = self.language(tokens, &deep)?;
+            self.condition(&x)?
+        };
         let [images, words] = self.apply(Op::Separate, self.len, &[&vl])?;
         let image = self.kv(&images, "image", Op::ImageKv)?;
         let text = self.kv(&words, "text", Op::TextKv)?;
+        Ok((image, text))
+    }
+
+    pub fn run(&self) -> Result<()> {
+        let state = self.fixed(Op::State, &[&self.input.state, self.w("state.bounds")?])?;
+        let (image, text) = self.observation_kv()?;
         let st = self.state_linear(
             Op::StateBiasRelu,
             &state,
