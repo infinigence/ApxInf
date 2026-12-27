@@ -4,8 +4,9 @@
 
 use std::sync::Arc;
 
-use apxinf_core::{DType, Error, Result};
+use apxinf_core::{DType, Error, Result, Shape};
 use apxinf_cuda_new::ops::ultrafast::{Access, Array, Library, Op};
+use apxinf_cuda_new::ops::{gemm, GemmArgs};
 use apxinf_cuda_new::{CudaNewBackend, GraphWorkspace};
 
 use super::weights::Weights;
@@ -378,18 +379,18 @@ impl Forward<'_> {
         let ctx = self.model.backend.context();
         let input = &op.spec(0)?.args[0];
         let tmp = input.bind(self.ws.allocate(input.bytes()?, ctx.device_id())?)?;
-        apxinf_cuda_new::ops::gemm::write(
-            ctx,
-            DType::BF16,
-            1,
-            b.shape()[0],
-            x.shape()[0],
-            1.,
-            x.storage(),
-            w.storage(),
-            0.,
-            tmp.storage(),
-        )?;
+        // Use the backend's recipe-aware BF16 GEMM. These views share the
+        // original buffers, including the right-sized session output.
+        let matrix = |a: &Array, m, n| {
+            a.storage()
+                .as_tensor(Shape::new(vec![m, n]), DType::BF16)
+                .map_err(Error::Cuda)
+        };
+        let (k, n) = (x.shape()[0], b.shape()[0]);
+        let a = matrix(x, 1, k)?;
+        let weight = matrix(w, k, n)?;
+        let mut out = matrix(&tmp, 1, n)?;
+        gemm(ctx, GemmArgs::new(&a, &weight, &mut out))?;
         self.fixed(op, &[&tmp, b])
     }
 

@@ -260,6 +260,7 @@ fn configure_nvtx(cuda: &str, library_directories: &[PathBuf]) {
 }
 
 fn main() {
+    let ultrafast = env::var_os("CARGO_FEATURE_ULTRAFAST").is_some();
     println!("cargo:rustc-check-cfg=cfg(apxinf_nvfp4_gemm_swiglu)");
     println!("cargo:rustc-check-cfg=cfg(apxinf_segmented_attention_sm110)");
     println!("cargo:rustc-check-cfg=cfg(apxinf_fa2_decode)");
@@ -301,10 +302,7 @@ fn main() {
         "bin/nvcc"
     });
     if library_directories.is_empty() || !bundled_nvcc.is_file() {
-        assert!(
-            !cfg!(feature = "ultrafast"),
-            "ultrafast requires a CUDA toolkit"
-        );
+        assert!(!ultrafast, "ultrafast requires a CUDA toolkit");
         let id = env::var("APXINF_KERNEL_BUILD_ID")
             .unwrap_or_else(|_| format!("gemm-no-cuda-{}", env!("CARGO_PKG_VERSION")));
         println!("cargo:rustc-env=APXINF_KERNEL_BUILD_ID={id}");
@@ -405,7 +403,7 @@ fn main() {
     println!("cargo:rustc-env=APXINF_KERNEL_BUILD_ID={id}");
     write_arch_header(&out, &selection);
 
-    if cfg!(feature = "ultrafast") {
+    if ultrafast {
         assert!(
             selection.targets.iter().any(|target| target.sm() == 89),
             "ultrafast requires sm_89 in APXINF_CUDA_ARCH"
@@ -1044,7 +1042,7 @@ fn main() {
     }
     nvcc_build::run_parallel(jobs, workers);
 
-    if cfg!(feature = "ultrafast") {
+    if ultrafast {
         let object = out.join("ultrafast.o");
         run(
             Command::new(&bundled_nvcc)

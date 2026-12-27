@@ -168,3 +168,48 @@ fn auto_model_preparation_and_replay() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "set APXINF_ULTRAFAST_PACK to a converted LIBERO-10 pack on SM89"]
+fn state_projections_use_the_backend_recipe_directory() -> Result<()> {
+    let path = std::env::var_os("APXINF_ULTRAFAST_PACK").unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let input = observation(8);
+    let noise = Tensor::from_f32(vec![40, 132], &[0.; 5280])?;
+    let infer = |autotune| -> Result<Vec<f32>> {
+        let options = LoadOptions {
+            autotune,
+            tuning_path: Some(directory.path().to_path_buf()),
+            ..Default::default()
+        };
+        let LoadedModel::Vla(model) = AutoModel::load_model(Device::Cuda(0), &path, &options)?
+        else {
+            panic!("expected VLA");
+        };
+        let result = model.infer_host_f32(&VlaRequest::provided(&input, &noise))?;
+        assert_eq!(model.execution_mode(), "cuda-graph");
+        Ok(result)
+    };
+    let recipes = || {
+        std::fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "recipe"))
+            .map(|p| {
+                let record = std::fs::read(&p).unwrap();
+                assert!(!record.is_empty());
+                (p, record)
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    // A directory alone must not enable tuning. Both BF16 state shapes should
+    // produce recipes on opt-in, without touching the fixed attention kernels.
+    assert!(infer(false)?.iter().all(|x| x.is_finite()));
+    assert!(recipes().is_empty());
+    let tuned = infer(true)?;
+    let persisted = recipes();
+    assert_eq!(persisted.len(), 2);
+    assert_eq!(infer(false)?, tuned);
+    assert_eq!(recipes(), persisted);
+    Ok(())
+}
