@@ -301,6 +301,10 @@ fn main() {
         "bin/nvcc"
     });
     if library_directories.is_empty() || !bundled_nvcc.is_file() {
+        assert!(
+            !cfg!(feature = "ultrafast"),
+            "ultrafast requires a CUDA toolkit"
+        );
         let id = env::var("APXINF_KERNEL_BUILD_ID")
             .unwrap_or_else(|_| format!("gemm-no-cuda-{}", env!("CARGO_PKG_VERSION")));
         println!("cargo:rustc-env=APXINF_KERNEL_BUILD_ID={id}");
@@ -400,6 +404,26 @@ fn main() {
     );
     println!("cargo:rustc-env=APXINF_KERNEL_BUILD_ID={id}");
     write_arch_header(&out, &selection);
+
+    if cfg!(feature = "ultrafast") {
+        assert!(
+            selection.targets.iter().any(|target| target.sm() == 89),
+            "ultrafast requires sm_89 in APXINF_CUDA_ARCH"
+        );
+        println!("cargo:rerun-if-env-changed=APXINF_TRITON_PYTHON");
+        let python = env::var_os("APXINF_TRITON_PYTHON").unwrap_or_else(|| "python3".into());
+        let mut aot = Command::new(python);
+        if env::var("PROFILE").as_deref() == Ok("release") {
+            // Avoid embedding absolute source paths and debug tables in release cubins.
+            aot.env("TRITON_DISABLE_LINE_INFO", "1");
+        }
+        run(
+            aot.arg("-B")
+                .arg(native.join("kernels/ultrafast/triton/aot.py"))
+                .arg(&out),
+            "compile SM89 UltraFast kernels (requires triton==3.5.0)",
+        );
+    }
 
     let adapters = native.join("adapters");
     let mut generic_sources = [
@@ -1019,6 +1043,28 @@ fn main() {
         objects.push(object);
     }
     nvcc_build::run_parallel(jobs, workers);
+
+    if cfg!(feature = "ultrafast") {
+        let object = out.join("ultrafast.o");
+        run(
+            Command::new(&bundled_nvcc)
+                .args([
+                    "-c",
+                    "-O3",
+                    "-std=c++17",
+                    "-arch=sm_89",
+                    "-Xcompiler",
+                    "-fPIC",
+                ])
+                .arg(format!("-I{}", native.join("include").display()))
+                .arg(format!("-I{}", out.display()))
+                .arg(native.join("adapters/ultrafast/launch.cu"))
+                .arg("-o")
+                .arg(&object),
+            "compile UltraFast CUDA adapter",
+        );
+        objects.push(object);
+    }
 
     let archive = out.join(if cfg!(windows) {
         "apxinf_gemm_native.lib"

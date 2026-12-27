@@ -149,6 +149,7 @@ dependencies = [
  "apxinf-loader",
  "apxinf-tokenizer",
  "cc",
+ "flate2",
  "half",
  "serde_json",
 ]

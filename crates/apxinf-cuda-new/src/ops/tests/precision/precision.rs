@@ -1182,9 +1182,9 @@ fn bf16_plain_gemm_custom_options_all_candidates_match_reference() {
     }
 }
 
-// Same immutable metrics as native/adapters/gemm/reference.cpp. Norm has a
-// deterministic dispatcher, so visit its packed and fallback domains directly.
-fn channel_update_accuracy(actual: &[f32], expected: &[f32]) {
+// Shared by the normalization and UltraFast fixtures. Keep the immutable
+// accuracy thresholds in sync with native/adapters/gemm/reference.cpp.
+fn assert_torch_accuracy(actual: &[f32], expected: &[f32]) {
     assert_eq!(actual.len(), expected.len());
     let (mut error, mut signal, mut actual_energy, mut dot, mut max_scaled) =
         (0f64, 0f64, 0f64, 0f64, 0f64);
@@ -1366,7 +1366,7 @@ fn fused_add_channel_l2_norm_silu_all_candidates_match_torch() {
                         let expected_h: Vec<_> = (0..rows * cols)
                             .map(|i| expected_hidden[i % expected_hidden.len()])
                             .collect();
-                        channel_update_accuracy(&values(&normalized), &expected_y);
+                        assert_torch_accuracy(&values(&normalized), &expected_y);
                         assert_eq!(values(&hidden), expected_h);
                         // Both operation codes cover each deterministic launch domain.
                         let domain = if offset == 0 && rows >= 1024 && (cols == 96 || cols == 192) {
@@ -1442,7 +1442,9 @@ fn plain_rms_all_candidates_match_torch() {
                     ctx.synchronize().unwrap();
                     let eager = read_typed(&output);
                     let check = |actual: &[f32], reference: &[f32], stage| {
-                        if std::panic::catch_unwind(|| channel_update_accuracy(actual, reference)).is_err() {
+                        if std::panic::catch_unwind(|| assert_torch_accuracy(actual, reference))
+                            .is_err()
+                        {
                             panic!("RMS dtype={dtype:?} rows={rows} offsets={offsets:?} eps={eps} stage={stage}");
                         }
                     };
@@ -2061,3 +2063,7 @@ fn i32_values_of(out: &Tensor) -> Vec<i32> {
         .map(|chunk| i32::from_ne_bytes(chunk.try_into().unwrap()))
         .collect()
 }
+
+#[cfg(feature = "ultrafast")]
+#[path = "ultrafast.rs"]
+mod ultrafast_precision;

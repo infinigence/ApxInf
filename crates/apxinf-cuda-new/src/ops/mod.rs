@@ -24,6 +24,8 @@ pub mod relative_attention;
 pub mod rope;
 pub mod sampling;
 pub mod tensor_metadata;
+#[cfg(feature = "ultrafast")]
+pub mod ultrafast;
 pub(crate) mod validation;
 mod volume;
 pub mod whisper_frontend;
