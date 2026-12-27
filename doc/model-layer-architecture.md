@@ -349,6 +349,9 @@ or not another backend already implements the same family:
    named by the target `Device` (`cuda_`, `hip_`, `dcu_`, `maca_`, `metal_`, `cpu_`). For
    example `metal_qwen3/` is the Metal port of Qwen3; a CUDA port of the same
    family would be `cuda_qwen3/`, beside it rather than inside it.
+   An independently selectable implementation on an existing device can use
+   `<provider>_<device>_<family>/`, as in `ultrafast_cuda_gr00t/`. It owns
+   its runtime and resolves the same device backend through `AutoModel`.
 2. **A port is self-contained.** It depends only on the core crates
    (`apxinf-core`, `apxinf-loader`), its backend crate, and the cross-model
    interfaces (`vla`, `llm_trait`, `auto`/`registry`, `LoadOptions`). It never
@@ -398,6 +401,7 @@ renamed as part of unrelated work.
 | PI0.5 on DCU / `VlaRuntime` | `dcu_pi05/` owns the checkpoint, BF16 weights, model blocks and prepared runner. `apxinf-dcu` owns DTK buffers, graph capture and attention selection on Hygon BW. See [PI0.5 on DCU](dcu-pi05.md). |
 | PI0.5 on MXMACA / `VlaRuntime` | In [`maca_pi05/`](../crates/apxinf-model/src/maca_pi05/), `model.rs` sequences vision, prefix KV and flow steps. `model/blocks/bf16.rs` implements the layers. `runner/prepare.rs` sizes and allocates fixed buffers and `runner.rs` owns capture and replay. [`apxinf-maca`](../crates/apxinf-maca/) owns streams, buffers, mcBLAS, mcFlashAttn and MACA kernels. See [build and checks](maca-pi05.md). |
 | GR00T / `VlaRuntime` | Existing `vla_runtime.rs`, `executor.rs`, precision runtime/executor files and private `backbone/`; not migrated to PI0.5's explicit preparation contract |
+| UltraFast GR00T / `VlaRuntime` | `ultrafast_cuda_gr00t/` uses `model/` for the forward pass, `model_runner/` for explicit and cached graph preparation and `weights.rs` for format-1 packs. Requires `ultrafast` and SM89. See the [RTX 4090 port](ultrafast-cuda-gr00t.md) |
 | GR00T on HIP / `VlaRuntime` | `hip_gr00t/` in the PI0.5 layout (`model/`, `model_runner/`, `weights/`); `ModelVariant` dispatch over a `Blocks` seam, audited workspace requirements, `EmbodimentSource` outliving upload, execution-policy-driven capture with graph replay; `check_hip_gr00t_module_boundaries.py` applies the PI0.5 rule set. See [HIP port](hip-gr00t.md) |
 | Llama, Qwen3-VL / `LlmTrait` | Existing `general.rs` and family-specific state/decode graph paths; shared autoregressive generation remains in `LlmTrait`, not the VLA runner |
 | Qwen3-ASR / `AsrTrait`, CUDA | Self-contained `cuda_qwen3_asr/{config,weights,model,model_runner}`; Qwen3-ASR-1.7B BF16 with GPU log-mel frontend (`frontend.rs` reusing `apxinf-cuda-new` `whisper_frontend` helpers), 3× Conv2D + 24-layer windowed audio tower (`encoder.rs`), and 28-layer Qwen3 decoder (`decoder.rs`, `decode_step.rs`) with `KV_CAPACITY = 1024`. Eager `transcribe` caches only the most recent stage `ExecutionSession` per `(padded_samples, valid_frames)` and runs the captured `DecodeGraph` per step; explicit `AsrTrait::prepare` (`Qwen3AsrPrepared`) captures both the full `frontend -> encoder -> prefill` stage (`PreparedPhase`) and single-step decode (`DecodeGraph`) as CUDA Graphs. Decode hands off the next token ID on device (`ws.index -> ws.token` D2D inside the captured step; first token D2D from prefill's argmax); the host only reads the 4-byte argmax via stream-ordered `copy_to_host_on` for EOS stopping and writes the 4-byte position loop counter plus 8-byte mapped attention metadata per step (see accepted scoped host EOS boundary in [Qwen3-ASR](qwen3-asr.md)). Chinese (`task="transcribe"`) v1. See [Qwen3-ASR](qwen3-asr.md). |
@@ -665,7 +669,7 @@ GR00T retains its previous implementation pending its own stage.
 
 ## Public VLA variant selection
 
-All six Python VLA policies accept `model_variant` and pass it unchanged to
+The Python VLA policies listed below accept `model_variant` and pass it unchanged to
 `ModelRunner.load` / `LoadOptions.model_variant`. Python policy `precision`
 is rejected. PI0.5, SmolVLA, Qwen-Drive and WallOSS select their implementations
 in their model-local loaders. WallOSS selects BF16 or dynamic FP8 directly;
@@ -680,6 +684,7 @@ The generic loader only admits model names; it does not interpret variant names.
 | SmolVLA | bf16, fp16 |
 | Qwen-Drive | auto, bf16 |
 | GR00T | auto, bf16, fp8_static, int8_dynamic (hardware restrictions still apply) |
+| UltraFast GR00T (`ultrafast_cuda_gr00t`) | auto, 4090_best (SM89, LIBERO-10) |
 | PI0-FAST | auto, bf16, fp8_static |
 
 CPU CI exercises each policy through AutoPolicy up to the actual native load
