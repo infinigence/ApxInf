@@ -1036,6 +1036,9 @@ fn family_name(model_name: &str) -> &str {
 // request reaches only a registered `metal_` factory, which parses its variant.
 /// Only admit an explicit policy for loaders that wire it into their implicit runner.
 fn supports_execution_policy(model_name: &str, device: Device) -> bool {
+    if family_name(model_name) == "ultrafast_cuda_gr00t" {
+        return cfg!(feature = "ultrafast") && matches!(device, Device::Cuda(_));
+    }
     cfg!(feature = "cuda")
         && matches!(device, Device::Cuda(_))
         && matches!(
@@ -1045,6 +1048,9 @@ fn supports_execution_policy(model_name: &str, device: Device) -> bool {
 }
 
 fn supports_model_variant(model_name: &str, device: Device) -> bool {
+    if family_name(model_name) == "ultrafast_cuda_gr00t" {
+        return cfg!(feature = "ultrafast") && matches!(device, Device::Cuda(_));
+    }
     matches!(
         family_name(model_name),
         "pi05"

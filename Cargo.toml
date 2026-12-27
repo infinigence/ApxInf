@@ -23,6 +23,8 @@ edition = "2021"
 license = "Apache-2.0"
 
 [features]
+# SM89 UltraFast kernels. Requires Triton 3.5.0 only at build time.
+ultrafast = ["cuda", "apxinf-model/ultrafast"]
 default = []
 # CUDA GPU inference on the apxinf-cuda-new runtime. NVTX profiling markers
 # auto-detect the available CUDA header/library in apxinf-cuda-new's build.

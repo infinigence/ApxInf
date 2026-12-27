@@ -68,6 +68,8 @@ pub mod registry;
 #[cfg(feature = "cuda")]
 pub mod smolvla;
 pub mod tts_trait;
+#[cfg(feature = "ultrafast")]
+pub mod ultrafast_cuda_gr00t;
 pub mod video;
 pub mod vla;
 mod walloss;
