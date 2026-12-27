@@ -380,3 +380,49 @@ fn code2wav_scalar_covers_rows_past_grid_y_limit() {
     ctx.synchronize().unwrap();
     assert!(values(&output).iter().all(|&value| value == 6.0));
 }
+
+#[cfg(feature = "ultrafast")]
+#[test]
+fn ultrafast_prepare_and_rebind_on_one_stream() -> apxinf_core::Result<()> {
+    use apxinf_cuda_new::ultrafast::{Args, Library, Op};
+
+    let ctx = CudaContext::new(0).unwrap();
+    let lib = Library::new(&ctx)?;
+    let spec = Op::StateBias.spec(0)?;
+    let alloc = |index: usize| {
+        let arg = &spec.args[index];
+        arg.bind(CudaBuffer::alloc_zeros(arg.bytes()?, 0).unwrap())
+    };
+    let x = alloc(0)?;
+    let b = alloc(1)?;
+    let first = alloc(2)?;
+    let second = alloc(2)?;
+    let ones = bf16::ONE.to_le_bytes().repeat(1536);
+    x.storage().copy_from_host_on(&ones, ctx.stream()).unwrap();
+    let run = || {
+        lib.execute(Args {
+            spec,
+            arrays: &[&x, &b, &second],
+        })
+    };
+    assert!(capture(&ctx, run).is_err());
+    lib.launch(Op::StateBias, 0, &[&x, &b, &first])?;
+    let graph = capture(&ctx, run)?;
+    b.storage().copy_from_host_on(&ones, ctx.stream()).unwrap();
+    drop(lib);
+    drop(x);
+    drop(b);
+    graph.replay()?;
+    let mut result = vec![0; ones.len()];
+    first
+        .storage()
+        .copy_to_host_on(&mut result, ctx.stream())
+        .unwrap();
+    assert_eq!(result, ones);
+    second
+        .storage()
+        .copy_to_host_on(&mut result, ctx.stream())
+        .unwrap();
+    assert_eq!(result, bf16::from_f32(2.0).to_le_bytes().repeat(1536));
+    Ok(())
+}

@@ -2,6 +2,7 @@
 """Build SM89 cubins without a live GPU, PyTorch or runtime JIT compilation."""
 
 import argparse
+import hashlib
 import importlib
 import os
 import re
@@ -57,6 +58,12 @@ def compile_one(spec):
     return meta.name, meta.shared, kernel.asm["cubin"]
 
 
+def implementation_id(op):
+    # The ABI identifies a fixed implementation independently of catalog order.
+    name = f"ultrafast.sm89/{op}".encode("ascii")
+    return int.from_bytes(hashlib.sha256(name).digest()[:8], "big")
+
+
 def generate(out, workers):
     import triton
 
@@ -70,31 +77,30 @@ def generate(out, workers):
     native = sorted({s.op for s in specs if not s.source})
     assert len({(s.op, s.rows) for s in specs}) == len(specs)
     assert all(0 < len(s.bindings) <= 10 for s in specs)
+    assert len({implementation_id(op) for op in ops}) == len(ops)
     rust = [
         "#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]",
         "pub enum Op {" + ", ".join(ops) + "}",
         "pub(super) static SPECS: &[Spec] = &[",
     ]
-    cpp = [
-        "enum class Native { Cubin, " + ", ".join(native) + " };",
-        (
-            "struct Entry { Native op; int rows, argc; unsigned x, y, threads, shared;"
-            " const char *symbol; size_t offset, size; };"
-        ),
-        "constexpr Entry entries[] = {",
-    ]
+    (out / "ultrafast_ops.h").write_text(
+        "enum class Native { Cubin, " + ", ".join(native) + " };\n"
+    )
+    cpp = ["constexpr Implementation registry[] = {"]
     offsets, image = {}, bytearray()
     with ProcessPoolExecutor(max_workers=workers) as pool:
-        for idx, (s, binary) in enumerate(zip(specs, pool.map(compile_one, specs))):
+        for s, binary in zip(specs, pool.map(compile_one, specs)):
             args = ", ".join(
                 f'Binding {{ name: "{b.name}", element: Element::{b.dtype}, '
                 f"shape: &{list(b.shape)}, stride: {b.stride}, access: Access::{b.access} }}"
                 for b in s.bindings
             )
+            identity = f"0x{implementation_id(s.op):016x}"
             rust.append(
-                f"Spec {{ id: {idx}, op: Op::{s.op}, rows: {s.rows}, args: &[{args}] }},"
+                f"Spec {{ implementation: {identity}, op: Op::{s.op}, rows: {s.rows}, "
+                f"workspace: {s.workspace}, args: &[{args}] }},"
             )
-            key = f"{s.rows}, {len(s.bindings)}, "
+            key = f"{{{identity}ULL, {s.rows}, {len(s.bindings)}, {s.workspace}, "
             if binary:
                 name, shared, data = binary
                 if data not in offsets:
@@ -103,15 +109,13 @@ def generate(out, workers):
                     image.extend(data)
                 x, y = (s.grid + (1,))[:2]
                 cpp.append(
-                    "{Native::Cubin, "
-                    + key
+                    key
+                    + "Native::Cubin, "
                     + f'{x}, {y}, {s.warps * 32}, {shared}, "{name}", {offsets[data]}, {len(data)}'
                     + "},"
                 )
             else:
-                cpp.append(
-                    "{Native::" + s.op + ", " + key + "0, 0, 0, 0, nullptr, 0, 0},"
-                )
+                cpp.append(key + "Native::" + s.op + ", 0, 0, 0, 0, nullptr, 0, 0},")
     (out / "ultrafast.bin").write_bytes(image)
     rust += [
         "];",
@@ -126,7 +130,7 @@ def generate(out, workers):
     (out / "ultrafast.rs").write_text("\n".join(rust) + "\n")
     (out / "ultrafast.inc").write_text("\n".join(cpp + ["};"]) + "\n")
     print(
-        f"UltraFast: {len(ops)} operations, {len(specs)} specializations, {len(offsets)} cubins"
+        f"UltraFast: {len(ops)} bindings, {len(specs)} specializations, {len(offsets)} cubins"
     )
 
 

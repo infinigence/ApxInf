@@ -6,19 +6,6 @@ import triton.language as tl
 
 
 @triton.jit
-def _lookup(X, T, Y):
-    off = tl.program_id(0) * 1024 + tl.arange(0, 1024)
-    bits = tl.load(X + off).to(tl.uint16, bitcast=True).to(tl.int32)
-    tl.store(Y + off, tl.load(T + bits))
-
-
-@triton.jit
-def _add(X, R, Y):
-    off = tl.program_id(0) * 1024 + tl.arange(0, 1024)
-    tl.store(Y + off, tl.load(X + off) + tl.load(R + off))
-
-
-@triton.jit
 def _embed(Ids, Table, Image, Y):
     row = tl.program_id(0)
     off = tl.arange(0, 2048)

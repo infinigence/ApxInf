@@ -7,12 +7,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use apxinf_core::{Error, Result};
-use apxinf_cuda_new::ops::ultrafast::{Array, Element};
-use apxinf_cuda_new::{CudaBuffer, CudaContext};
 use apxinf_loader::MappedFile;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use super::backend::{Array, CudaBuffer, CudaContext, Element};
 use super::MODEL_TYPE;
 
 // Sorted "name|safetensors dtype|comma-separated dimensions\n" for format 1.
@@ -131,6 +130,11 @@ impl Weights {
         let (entries, data) = index(file.as_ref())?;
         let mut arrays = HashMap::with_capacity(entries.len());
         for (name, e) in entries {
+            // Format 1 includes a lookup table for the exact GELU. Validate
+            // the pack as before, but the shared pointwise op needs no table.
+            if name == "exact_gelu" {
+                continue;
+            }
             let [start, end] = e.data_offsets;
             let raw = &data[start..end];
             if name == "image_index" {

@@ -53,6 +53,7 @@ class Kernel:
     warps: int = 4
     stages: int = 3
     fusion: bool = True
+    workspace: int = 0
 
     @property
     def bindings(self):
@@ -372,14 +373,10 @@ def remaining():
         ("MergeUp", 128, 4096),
         ("MergeDown", 128, 2048),
     ):
-        yield Kernel(op, 0, f"X:b{m}x4096 W:b{n}x4096 B:b{n} Y:>b{m}x{n}")
+        yield Kernel(
+            op, 0, f"X:b{m}x4096 W:b{n}x4096 B:b{n} Y:>b{m}x{n}", workspace=1 << 20
+        )
     yield Kernel("DeepNorm", 0, "X:b128x4096 W:b4096 B:b4096 Y:>b128x4096")
-    yield Kernel(
-        "MergeGelu", 0, "X:b128x4096 T:b65536 Y:>b128x4096", "dense._lookup", (512,)
-    )
-    yield Kernel(
-        "VisionAdd", 0, "X:b512x1024 R:b512x1024 Y:>b512x1024", "dense._add", (512,)
-    )
     for op, n in (("StateBiasRelu", 1024), ("StateBias", 1536)):
         yield Kernel(
             op,
@@ -396,14 +393,6 @@ def remaining():
             f"Ids:i{m} Table:b151936x2048 Image:b128x2048 Y:>b{m}x2048",
             "dense._embed",
             (m,),
-        )
-        yield Kernel("FirstDown", m, f"X:b{m}x6144 W:b2048x6144 Y:>b{m}x2048")
-        yield Kernel(
-            "TextAdd",
-            m,
-            f"X:b{m}x2048 R:b{m}x2048 Y:>b{m}x2048",
-            "dense._add",
-            (2 * m,),
         )
         yield Kernel("VlNorm", m, f"X:b{m}x2048 W:b2048 B:b2048 Y:>b{m}x2048")
         yield Kernel(

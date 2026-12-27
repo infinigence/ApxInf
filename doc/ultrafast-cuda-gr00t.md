@@ -143,7 +143,10 @@ python scripts/eval_libero.py --backend in-process --precision mixed \
 
 **Optional GEMM tuning**
 
-The two BF16 state projections use the existing cuda-new GEMM provider.
+The two BF16 state projections and the first language down projection use
+the existing cuda-new GEMM operator. A single sequence length has three
+GEMM shapes. Additional lengths reuse the two state recipes and add one
+down-projection shape each.
 To tune missing recipes, pass `tactics=directory, autotune=True` to
 `AutoPolicy.from_pretrained` or add `--tactics "$OUT/recipes" --autotune`
 to the benchmark. A fresh process can use the same directory without
@@ -153,10 +156,29 @@ launch configurations. The runtime never tunes them during graph replay.
 
 ## Implementation and tests
 
-`apxinf-cuda-new::ops::ultrafast` exposes typed per-stream operators with
-checked shapes, strides, devices, access modes and alignment. The native
-adapter owns module and cuBLASLt handles. See [kernel provenance and
-changes](../crates/apxinf-cuda-new/native/kernels/ultrafast/VENDOR.md).
+The [CUDA catalog](../crates/apxinf-cuda-new/cuda-operator.md#fixed-sm89-signatures)
+maps binding names to semantic IDs. The optional
+`apxinf_cuda_new::ultrafast` module checks shapes, strides, devices, access
+modes and alignment. A versioned C ABI guards the compiled registry and
+embedded image. The native adapter owns module and cuBLASLt handles.
+See [kernel provenance and changes](../crates/apxinf-cuda-new/native/kernels/ultrafast/VENDOR.md).
+
+The port imports safe CUDA APIs through `backend.rs`. Shared `add_into`
+consumes the last use of a vision or text residual, and the merger uses
+`pointwise` with `GeluExact`. Format 1 still includes the exact GELU table.
+The loader verifies the original schema and checksum but skips uploading
+this unused table. GEMM consumes the state weights in KN order and the
+language weight in NK order without a transpose.
+
+The remaining fixed signatures preserve the source's rounding, packing,
+intermediate outputs and SM89 launch characteristics. In particular, the
+biased cuBLASLt projections require bias before conversion and a 1 MiB
+workspace limit. The staged decoder rounds the dot product first. The
+affine step normalization uses a single BF16 fused multiply-add. Reference
+tests include a rounding boundary where an extra conversion changes the
+FP8 output. Ordinary dense operations remain accessible through the shared
+CUDA interfaces.
+
 The standalone [Rust port](../crates/apxinf-model/src/ultrafast_cuda_gr00t)
 owns pack validation and upload in `weights.rs`, forward order in `model/`
 and request binding, workspace measurement, sampling and graph lifetime in
@@ -170,15 +192,22 @@ next run of its plan. `infer_host_f32` returns an owned copy.
 ```bash
 python -m pytest -q python/apxinf/tests/test_ultrafast_cuda_gr00t.py
 bash crates/apxinf-cuda-new/test-new.sh test --release --locked \
+    -p apxinf-cuda-new --lib operator_doc
+bash crates/apxinf-cuda-new/test-new.sh test --release --locked \
+    -p apxinf-cuda-new --features ultrafast --lib operator_doc
+bash crates/apxinf-cuda-new/test-new.sh test --release --locked \
+    -p apxinf-cuda-new --features ultrafast --test public_ops ultrafast
+bash crates/apxinf-cuda-new/test-new.sh test --release --locked \
     -p apxinf-cuda-new --features ultrafast --lib ultrafast -- --test-threads=1
 APXINF_ULTRAFAST_PACK="$PACK" cargo test --release --locked \
     -p apxinf-model --features ultrafast --lib ultrafast_cuda_gr00t \
     -- --include-ignored --test-threads=1
 ```
 
-The checked-in CPU PyTorch fixture covers all 68 operators. To exercise every
-compiled shape in eager and graph modes, generate an extended fixture in a new
-file and run the opt-in test. This step needs PyTorch and no model assets.
+The checked-in CPU PyTorch fixture covers all 64 fixed signatures. To exercise
+all 682 specializations in eager and graph modes, generate an extended fixture
+in a new file and run the opt-in test. This step needs PyTorch and no model
+assets. The catalog test also runs in a default build without Triton.
 
 ```bash
 TESTS=crates/apxinf-cuda-new/src/ops/tests/precision

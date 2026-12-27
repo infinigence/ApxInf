@@ -13,6 +13,8 @@ mod cuda_arch;
 mod gemm_fingerprint;
 #[path = "build_support/nvcc_build.rs"]
 mod nvcc_build;
+#[path = "build_support/ultrafast_fingerprint.rs"]
+mod ultrafast_fingerprint;
 
 use cuda_arch::{
     gencode_args, is_cutlass_sm100_family, select_cuda_arch, target_features, ArchSelection,
@@ -409,6 +411,7 @@ fn main() {
             "ultrafast requires sm_89 in APXINF_CUDA_ARCH"
         );
         println!("cargo:rerun-if-env-changed=APXINF_TRITON_PYTHON");
+        println!("cargo:rerun-if-changed=build_support/ultrafast_fingerprint.rs");
         let python = env::var_os("APXINF_TRITON_PYTHON").unwrap_or_else(|| "python3".into());
         let mut aot = Command::new(python);
         if env::var("PROFILE").as_deref() == Ok("release") {
@@ -421,6 +424,7 @@ fn main() {
                 .arg(&out),
             "compile SM89 UltraFast kernels (requires triton==3.5.0)",
         );
+        ultrafast_fingerprint::generate(&manifest, &out, &bundled_nvcc, &target);
     }
 
     let adapters = native.join("adapters");
@@ -541,6 +545,10 @@ fn main() {
     generic_sources.push(native.join("adapters/relative_attention/launch.cu"));
     generic_sources.push(native.join("kernels/custom/conv_ops.cu"));
     generic_sources.push(native.join("tests/framework_backend.cu"));
+    if ultrafast {
+        generic_sources.push(adapters.join("ultrafast/candidates.cpp"));
+        generic_sources.push(adapters.join("ultrafast/execution.cpp"));
+    }
     let cutlass_root = native.join("kernels/cutlass");
     let fa2_root = native.join("kernels/fa2");
     let fa2_compat_root = native.join("kernels/fa2_compat");
@@ -1046,17 +1054,10 @@ fn main() {
         let object = out.join("ultrafast.o");
         run(
             Command::new(&bundled_nvcc)
-                .args([
-                    "-c",
-                    "-O3",
-                    "-std=c++17",
-                    "-arch=sm_89",
-                    "-Xcompiler",
-                    "-fPIC",
-                ])
+                .args(ultrafast_fingerprint::FLAGS)
                 .arg(format!("-I{}", native.join("include").display()))
                 .arg(format!("-I{}", out.display()))
-                .arg(native.join("adapters/ultrafast/launch.cu"))
+                .arg(native.join("adapters/ultrafast/providers/fixed.cu"))
                 .arg("-o")
                 .arg(&object),
             "compile UltraFast CUDA adapter",

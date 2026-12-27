@@ -171,12 +171,12 @@ fn auto_model_preparation_and_replay() -> Result<()> {
 
 #[test]
 #[ignore = "set APXINF_ULTRAFAST_PACK to a converted LIBERO-10 pack on SM89"]
-fn state_projections_use_the_backend_recipe_directory() -> Result<()> {
+fn shared_projections_reuse_the_backend_recipe_directory() -> Result<()> {
     let path = std::env::var_os("APXINF_ULTRAFAST_PACK").unwrap();
     let directory = tempfile::tempdir().unwrap();
-    let input = observation(8);
     let noise = Tensor::from_f32(vec![40, 132], &[0.; 5280])?;
-    let infer = |autotune| -> Result<Vec<f32>> {
+    let infer = |autotune, tokens| -> Result<Vec<f32>> {
+        let input = observation(tokens);
         let options = LoadOptions {
             autotune,
             tuning_path: Some(directory.path().to_path_buf()),
@@ -202,14 +202,24 @@ fn state_projections_use_the_backend_recipe_directory() -> Result<()> {
             })
             .collect::<std::collections::BTreeMap<_, _>>()
     };
-    // A directory alone must not enable tuning. Both BF16 state shapes should
-    // produce recipes on opt-in, without touching the fixed attention kernels.
-    assert!(infer(false)?.iter().all(|x| x.is_finite()));
+    // Supplying a directory alone must not enable tuning. The two state
+    // projections are fixed shapes. Only the BF16 text GEMM varies by length.
+    let default = infer(false, 8)?;
+    assert!(default.iter().all(|x| x.is_finite()));
     assert!(recipes().is_empty());
-    let tuned = infer(true)?;
-    let persisted = recipes();
-    assert_eq!(persisted.len(), 2);
-    assert_eq!(infer(false)?, tuned);
-    assert_eq!(recipes(), persisted);
+    let tuned = infer(true, 8)?;
+    let first = recipes();
+    assert_eq!(first.len(), 3);
+    assert_eq!(infer(false, 8)?, tuned);
+    assert_eq!(recipes(), first);
+
+    let longer = infer(true, 9)?;
+    let both = recipes();
+    assert_eq!(both.len(), first.len() + 1);
+    for (path, record) in &first {
+        assert_eq!(both.get(path), Some(record));
+    }
+    assert_eq!(infer(false, 9)?, longer);
+    assert_eq!(recipes(), both);
     Ok(())
 }

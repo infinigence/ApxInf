@@ -62,9 +62,7 @@ def pattern(spec, b):
         # hits a sentinel, rather than a plausible neighboring activation.
         table = torch.full((65536,), -1234.0, dtype=BF)
         grid = (torch.arange(-7, 8) / 8.0).to(BF)
-        table[grid.view(torch.uint16).long()] = F.gelu(
-            grid, approximate="none" if spec.op == "MergeGelu" else "tanh"
-        )
+        table[grid.view(torch.uint16).long()] = F.gelu(grid, approximate="tanh")
         if spec.op == "VisionUp":
             # VisionUp also indexes values obtained after a dense projection.
             bits = torch.arange(65536, dtype=torch.int32).short().view(BF)
@@ -183,14 +181,10 @@ def vision(op, x, a):
     if op == "VisionUp":
         index = F.linear(x, a["W"], a["B"]).to(BF).view(torch.uint16).long()
         return a["T"][index]
-    if op in ("VisionOut", "VisionDown", "MergeUp", "MergeDown", "FirstDown"):
+    if op in ("VisionOut", "VisionDown", "MergeUp", "MergeDown"):
         return F.linear(x, a["W"], a.get("B"))
-    if op == "MergeGelu":
-        return F.gelu(x)
     if op in ("DeepNorm", "VlNorm"):
         return norm(x, a["W"], a["B"], 1e-6 if op == "DeepNorm" else 1e-5)
-    if op in ("VisionAdd", "TextAdd"):
-        return x + a["R"]
     raise KeyError(op)
 
 
@@ -274,7 +268,10 @@ def reference(spec, a):
         if op == "Sum":
             return x
         scale, shift = a["A"][int(a["Step"].item())].chunk(2)
-        z = bf(bf(bf(norm(x)) * scale) + shift)
+        # The SM89 step affine is one BF16 fused multiply-add. Evaluate
+        # the product and shift in FP32, then round once to BF16. Rounding
+        # the product separately can move the result across an E4M3 tie.
+        z = bf(bf(norm(x)) * scale + shift)
         if op.startswith("Merge"):
             return {"Y": x, "Out": fp8(z * 4)}
         return z if op == "Adaptive" else fp8(z * 4)

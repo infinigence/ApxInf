@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! UltraFast GR00T N1.7 for LIBERO-10 on SM89. Uses the standard CUDA backend.
 
+mod backend;
 mod model;
 mod model_runner;
 mod weights;
@@ -9,9 +10,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use apxinf_core::{Backend, Device, Error, Result};
-use apxinf_cuda_new::ops::ultrafast::Library;
 
-use crate::accelerator::downcast_cuda_new_arc;
+use self::backend::{downcast_cuda_new_arc, Library};
 use crate::auto::{LoadOptions, LoadedModel, ModelPrecision};
 use crate::vla::ExecutionPolicy;
 

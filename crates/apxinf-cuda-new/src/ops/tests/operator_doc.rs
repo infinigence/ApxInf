@@ -10,6 +10,13 @@ use crate::ops::conv1d::contracts as conv1d_contracts;
 use crate::ops::relative_attention::contracts as relative_attention_contracts;
 use crate::ops::{attention_contracts, contracts as gemm_contracts};
 
+#[cfg(feature = "ultrafast")]
+use crate::ops::ultrafast::contracts as ultrafast_contracts;
+// Only read the Rust contract list on a default build. No AOT or device needed.
+#[cfg(not(feature = "ultrafast"))]
+#[path = "../ultrafast/contracts.rs"]
+mod ultrafast_contracts;
+
 const CATALOG: &str = include_str!("../../../cuda-operator.md");
 const MARKER_PREFIX: &str = "<!-- l3-operator:";
 const MARKER_SUFFIX: &str = " -->";
@@ -42,6 +49,7 @@ fn every_l3_operator_appears_once_in_cuda_operator_doc() {
                 .copied()
                 .map(attention_contracts::Semantic::doc_id),
         )
+        .chain(ultrafast_contracts::DOC_IDS.iter().copied())
         .chain(crate::ops::volume::DOC_IDS.iter().copied())
         .chain(crate::ops::moe::DOC_IDS.iter().copied())
         .chain(crate::ops::rope::DOC_IDS.iter().copied())
@@ -87,4 +95,18 @@ fn every_l3_operator_appears_once_in_cuda_operator_doc() {
         documented_set, expected,
         "cuda-operator.md and the public L3 semantic list differ"
     );
+}
+
+#[cfg(feature = "ultrafast")]
+#[test]
+fn ultrafast_bindings_resolve_to_catalog_entries() {
+    let used: BTreeSet<_> = crate::ops::ultrafast::SPECS
+        .iter()
+        .map(|s| s.op.doc_id())
+        .collect();
+    let catalog: BTreeSet<_> = documented_operator_ids().into_iter().collect();
+    assert!(used.is_subset(&catalog));
+    for id in ultrafast_contracts::DOC_IDS {
+        assert!(used.contains(id), "no binding implements {id}");
+    }
 }

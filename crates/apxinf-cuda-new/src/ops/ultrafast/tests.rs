@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::*;
-use crate::{capture, ExecutionSession, CUDA_TEST_LOCK};
+use crate::{capture, CudaContext, ExecutionSession, CUDA_TEST_LOCK};
 use std::{fs, path::PathBuf};
 
 #[test]
 fn contracts_are_unique_and_bounded() {
-    for (idx, s) in SPECS.iter().enumerate() {
-        assert_eq!(s.op.spec(s.rows).unwrap().id as usize, idx);
+    let mut keys = std::collections::HashSet::new();
+    for s in SPECS {
+        assert!(std::ptr::eq(s.op.spec(s.rows).unwrap(), s));
+        assert!(keys.insert((s.implementation_id(), s.rows)));
+        assert!(s.workspace <= 1 << 20);
+        assert_eq!(s.rows, s.native().rows as usize);
         assert!(s.args.iter().any(|a| a.access != Access::Read));
         assert!(s.args.len() <= 10);
         for b in s.args {

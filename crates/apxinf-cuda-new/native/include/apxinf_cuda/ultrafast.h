@@ -1,25 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include <stddef.h>
 #include "status.h"
 #include "types.h"
+#include "ultrafast_types.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-typedef struct apxinf_ultrafast_execution* apxinf_ultrafast_t;
-
-// id, argument list and image are generated together from the kernel catalog.
-// The image always comes from the linked library, never a checkpoint.
-apxinf_status_t apxinf_ultrafast_prepare(uint32_t id, const uint8_t* image, size_t size,
-                                         apxinf_cuda_stream_t stream,
+// The image is linked into the library. Only prepare may load code or query
+// algorithms. The sole resource policy is a cap on reusable stream scratch.
+apxinf_status_t apxinf_ultrafast_prepare(const apxinf_ultrafast_spec_t* spec,
+                                         uint64_t workspace_limit, const uint8_t* image,
+                                         uint64_t image_bytes, apxinf_cuda_stream_t stream,
                                          apxinf_ultrafast_t* execution);
 
-apxinf_status_t apxinf_ultrafast_launch(apxinf_ultrafast_t execution, void* const* args,
-                                        size_t count, void* scratch, size_t bytes,
-                                        apxinf_cuda_stream_t stream);
+// Device addresses may change between calls. No selection occurs here.
+apxinf_status_t apxinf_ultrafast_enqueue(apxinf_ultrafast_t execution, void* const* args,
+                                         uint32_t count, void* scratch, uint64_t bytes,
+                                         apxinf_cuda_stream_t stream);
 
 apxinf_status_t apxinf_ultrafast_destroy(apxinf_ultrafast_t execution);
 

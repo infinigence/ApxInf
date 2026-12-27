@@ -201,13 +201,9 @@ candidates! {
     merge_up_all_candidates_match_torch => MergeUp(0);
     merge_down_all_candidates_match_torch => MergeDown(0);
     deep_norm_all_candidates_match_torch => DeepNorm(0);
-    merge_gelu_all_candidates_match_torch => MergeGelu(0);
-    vision_add_all_candidates_match_torch => VisionAdd(0);
     state_bias_relu_all_candidates_match_torch => StateBiasRelu(0);
     state_bias_all_candidates_match_torch => StateBias(0);
     embed_all_candidates_match_torch => Embed(149);
-    first_down_all_candidates_match_torch => FirstDown(149);
-    text_add_all_candidates_match_torch => TextAdd(149);
     vl_norm_all_candidates_match_torch => VlNorm(149);
     separate_all_candidates_match_torch => Separate(149);
     image_all_candidates_match_torch => Image(0);

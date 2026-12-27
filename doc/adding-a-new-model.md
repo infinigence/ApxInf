@@ -23,6 +23,10 @@ crates/apxinf-model/src/<model>/
 A new implementation that directly composes one backend's native APIs uses
 `<backend>_<family>/`, for example `cuda_cosmos_policy/`. Preserve existing
 public model names as loader aliases when renaming a native module.
+For an independently selectable implementation on the same device, use
+`<provider>_<device>_<family>/`, for example `ultrafast_cuda_gr00t/`. The
+provider owns its runtime and resolves the existing device backend through
+`AutoModel`.
 
 For a single BF16 VLA, follow the PI0.5 responsibility boundaries with one
 `model/blocks/bf16.rs` and one `weights/bf16.rs`, plus host checkpoint storage in
@@ -232,11 +236,11 @@ specialized fast path may recover a concrete backend for capabilities that do
 not belong on the portable trait. Trait is the floor; concrete types are the
 ceiling.
 
-A port written directly against one backend's native API goes in a
-self-contained `<backend>_<family>/` module (`metal_`, `cuda_`, `hip_`, `dcu_`, `maca_`, `cpu_`) that
-copies, rather than imports, any config, checkpoint or math code it shares with
-another backend's port; see
-[where backend-native model code lives](model-layer-architecture.md#where-backend-native-model-code-lives).
+Keep each native port self-contained under `<backend>_<family>/`
+(`metal_`, `cuda_`, `hip_`, `dcu_`, `maca_`, `cpu_`) or the
+`<provider>_<device>_<family>/` form above. A port owns its config, checkpoint
+interpretation and math. Share safe operators through the backend crate.
+See [where backend-native model code lives](model-layer-architecture.md#where-backend-native-model-code-lives).
 The provisional cross-backend design is not a prerequisite. Preserve measured
 performance and reference semantics when choosing the boundary.
 

@@ -4100,3 +4100,87 @@ fn conv2d_prepared_accepts_naturally_aligned_buffer_views() {
     conv2d::conv2d(&ctx, Conv2dArgs::new(&input, &weight, &mut out)).unwrap();
     assert!(f32_values(&out).iter().all(|value| *value == 16.0));
 }
+
+#[cfg(feature = "ultrafast")]
+#[test]
+fn ultrafast_signatures_preserve_layout_and_access_contracts() {
+    use crate::ultrafast::{Access, Element, Op};
+
+    let kv = Op::Cross.spec(10).unwrap();
+    for input in &kv.args[4..6] {
+        assert_eq!(input.element, Element::Bf16);
+        assert_eq!(input.shape, [10, 1536]);
+        assert_eq!(input.stride, 24576);
+        assert_eq!(input.access, Access::Read);
+        assert_eq!(input.bytes().unwrap(), 2 * (9 * 24576 + 1536));
+    }
+    for rows in [9, 33, 127, 129, usize::MAX] {
+        assert!(Op::Cross.spec(rows).is_err());
+    }
+    for rows in 138..=160 {
+        let packed = Op::QkNorm.spec(rows).unwrap();
+        assert_eq!(packed.args[0].shape, [rows, 4096]);
+        assert_eq!(packed.args[0].access, Access::ReadWrite);
+        assert!(packed.args[1..]
+            .iter()
+            .all(|arg| arg.access == Access::Read));
+        let parts = Op::TextPieces.spec(rows).unwrap();
+        assert_eq!(parts.args[2].shape, [2, rows, 2048]);
+        assert_eq!(parts.args[2].element, Element::I32);
+    }
+    assert_eq!(Op::Partial.doc_id(), Op::FinalPartial.doc_id());
+    assert_eq!(Op::VisionWarm.doc_id(), Op::VisionResidual.doc_id());
+    assert_eq!(Op::MergeDown.doc_id(), "gemm_bias");
+}
+
+#[cfg(feature = "ultrafast")]
+#[test]
+fn ultrafast_step_affine_rounds_the_fused_result_once() -> apxinf_core::Result<()> {
+    use crate::ultrafast::{Library, Op};
+    use crate::CudaBuffer;
+
+    let _lock = crate::CUDA_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let ctx = CudaContext::new(0).unwrap();
+    let library = Library::new(&ctx)?;
+    // Alternating +/-117/8192 has zero mean. With epsilon 1e-5 the
+    // positive lanes normalize to 0.9765625 after BF16 rounding. A fused
+    // scale of -0.375 and shift of 0.125 gives -0.2412109375. Rounding
+    // the product first would give -0.2421875 and an E4M3 tie at -0.96875.
+    let word = |x| bf16::from_f32(x).to_le_bytes();
+    let h = 117.0 / 8192.0;
+    let input = [word(h), word(-h)].concat().repeat(41 * 768);
+    let affine = [word(-0.375).repeat(1536), word(0.125).repeat(1536)]
+        .concat()
+        .repeat(4);
+    for op in [Op::Ada, Op::Adaptive, Op::MergeSelf, Op::MergeCross] {
+        let spec = op.spec(0)?;
+        let mut values = Vec::new();
+        for arg in spec.args {
+            let buf = CudaBuffer::alloc_zeros(arg.bytes()?, 0).unwrap();
+            match arg.name {
+                "X" | "R" => buf.copy_from_host_on(&input, ctx.stream()).unwrap(),
+                "A" => buf.copy_from_host_on(&affine, ctx.stream()).unwrap(),
+                _ => {}
+            }
+            values.push(arg.bind(buf)?);
+        }
+        library.launch(op, 0, &values.iter().collect::<Vec<_>>())?;
+        let out = spec.args.iter().position(|arg| arg.name == "Out").unwrap();
+        let mut bits = vec![0; spec.args[out].bytes()?];
+        values[out]
+            .storage()
+            .copy_to_host_on(&mut bits, ctx.stream())
+            .unwrap();
+        if op == Op::Adaptive {
+            assert!(bits
+                .chunks_exact(4)
+                .all(|pair| pair[..2] == word(-0.24121094)));
+        } else {
+            // 4 * -0.2412109375 rounds to -0.9375 (0xb7), not -1 (0xb8).
+            assert!(bits.iter().step_by(2).all(|&x| x == 0xb7), "{op:?}");
+        }
+    }
+    Ok(())
+}

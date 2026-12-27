@@ -4,11 +4,11 @@
 
 use std::sync::Arc;
 
-use apxinf_core::{DType, Error, Result, Shape};
-use apxinf_cuda_new::ops::ultrafast::{Access, Array, Library, Op};
-use apxinf_cuda_new::ops::{gemm, GemmArgs};
-use apxinf_cuda_new::{CudaNewBackend, GraphWorkspace};
+use apxinf_core::{Error, Result};
 
+use super::backend::{
+    add_residual, exact_gelu, project, Access, Array, CudaNewBackend, GraphWorkspace, Library, Op,
+};
 use super::weights::Weights;
 
 pub(super) struct Model {
@@ -138,7 +138,7 @@ impl Forward<'_> {
                     ],
                 )?;
             } else {
-                x = self.fixed(Op::VisionAdd, &[&residual, &ff])?;
+                x = add_residual(self.model.backend.context(), residual, &ff)?;
             }
             if matches!(i, 5 | 11 | 17) {
                 deep.push(self.merge(&x, deep.len())?);
@@ -165,7 +165,7 @@ impl Forward<'_> {
             )?
         };
         let up = self.fixed(Op::MergeUp, &[&norm, w("up.w")?, w("up.b")?])?;
-        let act = self.fixed(Op::MergeGelu, &[&up, self.w("exact_gelu")?])?;
+        let act = exact_gelu(self.model.backend.context(), self.ws, &up)?;
         self.fixed(Op::MergeDown, &[&act, w("down.w")?, w("down.b")?])
     }
 
@@ -192,8 +192,9 @@ impl Forward<'_> {
             x = if i == 0 {
                 // The first down projection stays BF16 for activation outliers.
                 let act = self.one(Op::Gate, m, &[&up])?;
-                let down = self.one(Op::FirstDown, m, &[&act, w("d.w")?])?;
-                self.one(Op::TextAdd, m, &[&down, &residual])?
+                let ctx = self.model.backend.context();
+                let down = project(ctx, self.ws, &act, w("d.w")?)?;
+                add_residual(ctx, down, &residual)?
             } else {
                 let [q, s] = self.apply(Op::QuantGate, m, &[&up, w("d.inv")?, w("d.w")?])?;
                 let pieces = self.one(Op::TextPieces, m, &[&q, w("d.w")?])?;
@@ -377,20 +378,7 @@ impl Forward<'_> {
     // matrix product before adding bias, as in the checkpoint's encoder.
     fn state_linear(&self, op: Op, x: &Array, w: &Array, b: &Array) -> Result<Array> {
         let ctx = self.model.backend.context();
-        let input = &op.spec(0)?.args[0];
-        let tmp = input.bind(self.ws.allocate(input.bytes()?, ctx.device_id())?)?;
-        // Use the backend's recipe-aware BF16 GEMM. These views share the
-        // original buffers, including the right-sized session output.
-        let matrix = |a: &Array, m, n| {
-            a.storage()
-                .as_tensor(Shape::new(vec![m, n]), DType::BF16)
-                .map_err(Error::Cuda)
-        };
-        let (k, n) = (x.shape()[0], b.shape()[0]);
-        let a = matrix(x, 1, k)?;
-        let weight = matrix(w, k, n)?;
-        let mut out = matrix(&tmp, 1, n)?;
-        gemm(ctx, GemmArgs::new(&a, &weight, &mut out))?;
+        let tmp = project(ctx, self.ws, x, w)?;
         self.fixed(op, &[&tmp, b])
     }
 

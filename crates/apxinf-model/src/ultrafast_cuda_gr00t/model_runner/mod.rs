@@ -6,16 +6,15 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use apxinf_core::{DType, Error, NormalGenerator, Result, Shape};
-use apxinf_cuda_new::ops::ultrafast::{Array, Op};
-use apxinf_cuda_new::{
-    capture, sampling, CapturedGraph, CudaBuffer, CudaContext, ExecutionSession,
-};
 
 use crate::vla::{
     Action, ExecutionMode, ExecutionPolicy, ImageLayout, InferenceSpec, InitialLatent,
     PreparationStatus, PreparedInference, VisionObservation, VlaContract, VlaRequest, VlaRuntime,
 };
 
+use super::backend::{
+    capture, sampling, Array, CapturedGraph, CudaBuffer, CudaContext, ExecutionSession, Op,
+};
 use super::model::{Forward, Inputs, Model};
 use super::VARIANT;
 

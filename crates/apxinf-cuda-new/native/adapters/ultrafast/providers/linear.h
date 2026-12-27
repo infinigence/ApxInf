@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include "../../framework/runtime_internal.h"
+#include "../../../framework/runtime_internal.h"
 #include <cublasLt.h>
 
-namespace uf {
-// Match the checkpoint's original FP32 bias epilogue and reduced-precision
-// split-K choices. All matrices are contiguous and weights are output-major.
+namespace apxinf::ultrafast {
+// BF16 NK matrices, FP32 accumulation and bias before the BF16 store.
 struct Linear {
   cublasLtHandle_t handle{};
   cublasLtMatmulDesc_t desc{};
@@ -14,7 +13,6 @@ struct Linear {
   cublasLtMatmulPreference_t pref{};
   cublasLtMatmulHeuristicResult_t choice{};
   size_t limit = 0;
-  bool biased = false;
 
   ~Linear() {
     if (pref) cublasLtMatmulPreferenceDestroy(pref);
@@ -31,14 +29,13 @@ struct Linear {
                                        "UltraFast BF16 cuBLASLt status " + std::to_string(result));
   }
 
-  void prepare(int m, int n, int k, bool bias) {
-    biased = bias;
-    limit = biased ? 1024 * 1024 : 8519680;
+  void prepare(int m, int n, int k, size_t workspace) {
+    limit = workspace;
     require(cublasLtCreate(&handle));
     require(cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
     const cublasOperation_t op = CUBLAS_OP_T;
     require(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &op, sizeof(op)));
-    if (biased) {
+    {
       const cublasLtEpilogue_t mode = CUBLASLT_EPILOGUE_BIAS;
       require(
           cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &mode, sizeof(mode)));
@@ -66,14 +63,14 @@ struct Linear {
     if (!scratch || bytes < limit)
       throw apxinf::framework::Failure(APXINF_STATUS_INVALID_ARGUMENT,
                                        "missing UltraFast provider scratch");
-    if (biased) {
+    {
       require(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, a + 2,
                                              sizeof(void*)));
     }
     float alpha = 1.f, beta = 0.f;
-    auto y = a[biased ? 3 : 2];
+    auto y = a[3];
     require(cublasLtMatmul(handle, desc, &alpha, a[1], weight, a[0], input, &beta, y, output, y,
                            output, &choice.algo, scratch, limit, stream));
   }
 };
-}  // namespace uf
+}  // namespace apxinf::ultrafast

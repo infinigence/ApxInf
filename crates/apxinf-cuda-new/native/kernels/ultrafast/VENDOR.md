@@ -15,14 +15,21 @@ The inventory includes host wrappers and unused candidate sources for provenance
 
 * The native adapter owns C ABI validation, cuBLASLt plans, module loading,
   stream launches and destruction. CUDA kernels are namespaced under `uf`.
-  The input kernels bound device-resident resize indices. Decoding clamps the
+  Preparation checks the signature version, implementation revision, build
+  fingerprint and available scratch before creating an execution. The input
+  kernels bound device-resident resize indices. Decoding clamps the
   first 16 × 7 action coordinates and uses FP64 bounds before FP32 output.
 * The `triton/uf_*.py` files keep device functions for the selected variant.
   They omit upstream model construction, host launches, calibration and timing
   code. Step and index accesses have explicit bounds. The dense operations,
-  affine normalization and adapter complete the Torch boundaries.
+  affine normalization and adapter complete the Torch boundaries. Shared
+  cuda-new operations replace the vision and text residual adds, exact GELU
+  lookup and first language down projection. The specialized bias operations
+  remain because of their measured small-vector launch cost and rounding.
+  The SM89 step affine contracts a BF16 multiply and add. Its independent
+  CPU reference rounds the normalized value and the fused result.
 * `triton/catalog.py` describes argument order, element types, access, shapes,
-  row strides and launch parameters. `triton/aot.py` generates matching Rust
+  row strides, scratch size and launch parameters. `triton/aot.py` generates matching Rust
   and C++ tables and compiles the selected kernels for SM89. The binary images
   are Cargo build outputs. ApxInf embeds them in the native library.
 * Model order, memory planning, CUDA Graph capture and replay live in Rust.

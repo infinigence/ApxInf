@@ -90,6 +90,7 @@ python3 "$repo_root/verification/checks/model_boundaries/check_pi05_module_bound
 python3 "$repo_root/verification/checks/model_boundaries/check_qwen_drive_module_boundaries.py"
 python3 "$repo_root/verification/checks/model_boundaries/check_walloss_module_boundaries.py"
 python3 "$repo_root/verification/checks/model_boundaries/check_hip_gr00t_module_boundaries.py"
+python3 "$repo_root/verification/checks/model_boundaries/check_ultrafast_cuda_gr00t_module_boundaries.py"
 
 python3 "$repo_root/verification/checks/model_boundaries/check_cosmos_policy_module_boundaries.py"
 python3 "$repo_root/verification/checks/model_boundaries/check_minimax_h3_image_module_boundaries.py"

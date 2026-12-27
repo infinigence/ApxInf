@@ -505,21 +505,31 @@ class InProcessBackend:
             "seed": args.model_seed if args.model_seed is not None else args.seed,
         }
         from apxinf.policies.auto import _read_model_type
+
         model_type = args.model_type or _read_model_type(pathlib.Path(args.model_dir))
         # Campaign precision is a numerical comparison category in the ledger.
         # Every policy loads through a model-local implementation ID.
         if model_type == "ultrafast_cuda_gr00t":
             if args.precision != "mixed" or args.suite != "libero_10":
-                raise ValueError("ultrafast_cuda_gr00t requires --precision mixed --suite libero_10")
+                raise ValueError(
+                    "ultrafast_cuda_gr00t requires --precision mixed --suite libero_10"
+                )
             if args.warm_start or args.flow_start_time is not None:
-                raise ValueError("ultrafast_cuda_gr00t uses four full steps without warm-start")
+                raise ValueError(
+                    "ultrafast_cuda_gr00t uses four full steps without warm-start"
+                )
             variant = "4090_best"
         elif args.precision == "mixed":
             raise ValueError("--precision mixed requires an ultrafast_cuda_gr00t pack")
-        elif model_type in ("walloss", "wall_oss_05", "wall-oss") and args.precision == "fp8":
+        elif (
+            model_type in ("walloss", "wall_oss_05", "wall-oss")
+            and args.precision == "fp8"
+        ):
             variant = "fp8_dynamic"
         else:
-            variant = {"bf16": "bf16", "fp8": "fp8_static", "int8": "int8_dynamic"}[args.precision]
+            variant = {"bf16": "bf16", "fp8": "fp8_static", "int8": "int8_dynamic"}[
+                args.precision
+            ]
         self._policy = AutoPolicy.from_pretrained(
             args.model_dir,
             model_type=args.model_type,
@@ -537,16 +547,21 @@ class InProcessBackend:
             **{name: value for name, value in options.items() if value is not None},
         )
         self.metadata = dict(getattr(self._policy, "metadata", {}))
-        self._is_gr00t = self.metadata.get("model_type") in ("gr00t", "ultrafast_cuda_gr00t")
+        self._is_gr00t = self.metadata.get("model_type") in (
+            "gr00t",
+            "ultrafast_cuda_gr00t",
+        )
 
     def state_from_observation(self, observation):
         if self._is_gr00t:
             return libero_gr00t_state(observation)
-        return libero_state(observation, finger_joints=state_finger_joints(self.metadata))
+        return libero_state(
+            observation, finger_joints=state_finger_joints(self.metadata)
+        )
 
     def infer(
         self, base, wrist, state, prompt, noise=None
-    ) -> Tuple[np.ndarray, Optional[np.ndarray], dict]:
+    ) -> tuple[np.ndarray, np.ndarray | None, dict]:
         result = self._policy.infer(
             _observation(base, wrist, state, prompt, self._keys), noise=noise
         )
@@ -745,7 +760,9 @@ def parse_args() -> argparse.Namespace:
         "--backend", choices=("websocket", "in-process"), required=True,
         help="reach the model through a running server, or build it in-process",
     )
-    parser.add_argument("--precision", choices=("fp8", "bf16", "int8", "mixed"), required=True)
+    parser.add_argument(
+        "--precision", choices=("fp8", "bf16", "int8", "mixed"), required=True
+    )
     parser.add_argument("--suite", default="libero_10", choices=(*ALL_SUITES, "all"))
     parser.add_argument(
         "--tasks", default="all",
