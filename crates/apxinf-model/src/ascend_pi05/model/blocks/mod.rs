@@ -9,6 +9,9 @@ pub(super) mod bf16;
 #[cfg(feature = "ascend-950-bf16")]
 #[path = "bf16_950/mod.rs"]
 pub(super) mod bf16;
+#[cfg(feature = "ascend-950-fp8")]
+#[path = "fp8_950/mod.rs"]
+pub(super) mod bf16;
 pub(super) use bf16::backbone::Bf16Blocks;
 pub use bf16::backbone::Bf16PrefixKvCache;
 
