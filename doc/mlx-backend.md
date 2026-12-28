@@ -14,7 +14,7 @@ tools; an external model provider is not the maintained inference path.
 
 The cross-backend composition contract is still under construction. This Metal
 port does not depend on that proposal or require a shared model graph. The
-`metal_qwen3` and `metal_minicpm5` modules own their native MLX composition,
+`metal_qwen3`, `metal_minicpm5` and `metal_muse_glimmer` modules own their native MLX composition,
 precision choices, state and compilation boundaries. Optimize these concrete
 paths against their reference outputs and measured workload performance.
 
@@ -576,3 +576,18 @@ sorting keys. Consumers must compare JSON values, not serialized map order.
 CUDA tuning records are explicitly sorted after parsing; CUDA hardware
 regressions remain to be run on a CUDA host. This PR does not claim those
 hardware checks from Metal-only testing.
+
+## Muse Glimmer text generation
+
+Use an affine 4-bit Muse Glimmer 1.5 checkpoint with group size 64. Set
+`MLX_ROOT` to the MLX SDK and pass a local directory containing `config.json`,
+`tokenizer.json` and the safetensors weights.
+
+```sh
+cargo run --release -p apxinf-model --features mlx --example muse_glimmer_greedy -- \
+  "$MODEL" "What causes tides?" 64
+```
+
+The example takes a raw prompt and generates a fixed number of tokens. The
+model supports a single text sequence with up to 8192 positions in total.
+Image and video tokens are rejected.
