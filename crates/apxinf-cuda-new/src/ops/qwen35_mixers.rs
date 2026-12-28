@@ -19,10 +19,10 @@ use crate::ops::gemm::contracts::tensor_storage;
 use crate::{transfers, CudaBuffer, CudaContext};
 
 use super::qwen35_gdn_compat::{
-    gdn_causal_conv_step, gdn_causal_conv_verify, gdn_conv_prepare, gdn_decay_and_beta,
-    gdn_decay_and_beta_seq, gdn_gated_norm, gdn_gated_norm_seq, gdn_gated_norm_seq_f16,
-    gdn_l2_normalize_heads, gdn_l2_normalize_heads_seq, gdn_prefill, gdn_recurrent_step,
-    gdn_recurrent_verify,
+    gdn_causal_conv_scan, gdn_causal_conv_step, gdn_causal_conv_verify, gdn_conv_prepare,
+    gdn_decay_and_beta, gdn_decay_and_beta_seq, gdn_gated_norm, gdn_gated_norm_quantize,
+    gdn_gated_norm_seq, gdn_gated_norm_seq_f16, gdn_l2_normalize_heads, gdn_l2_normalize_heads_seq,
+    gdn_prefill, gdn_recurrent_scan, gdn_recurrent_step, gdn_recurrent_verify,
 };
 
 pub const QWEN35_GDN_KEY_HEADS: usize = 16;
@@ -163,6 +163,43 @@ pub fn qwen35_gdn_decode(ctx: &CudaContext, args: &Qwen35GdnDecodeArgs<'_>) -> R
         &args.weights,
         &args.state,
         &args.scratch,
+        None,
+    )
+}
+
+/// Decode with the exact rounded gated output also quantized for its projection.
+pub fn qwen35_gdn_decode_quantized(
+    ctx: &CudaContext,
+    args: &Qwen35GdnDecodeArgs<'_>,
+    quantized: &Tensor,
+    input_scale: f32,
+) -> Result<()> {
+    validate_decode(ctx, args)?;
+    if args.projected_qkv.dtype() != DType::F16
+        || !input_scale.is_finite()
+        || input_scale <= 0.0
+        || !(1.0 / input_scale).is_finite()
+    {
+        return Err(invalid(
+            "quantized GDN decode requires FP16 and finite scale",
+        ));
+    }
+    tensor_storage(
+        ctx,
+        quantized,
+        DType::F8E4M3,
+        &[1, QWEN35_GDN_VALUE_HEADS, QWEN35_GDN_HEAD_DIM],
+    )?;
+    run_decode(
+        ctx,
+        args.projected_qkv,
+        args.z,
+        args.a,
+        args.b,
+        &args.weights,
+        &args.state,
+        &args.scratch,
+        Some((quantized, input_scale)),
     )
 }
 
@@ -190,7 +227,7 @@ pub fn qwen35_gdn_prefill(
     tokens: usize,
     args: &Qwen35GdnPrefillArgs<'_>,
 ) -> Result<()> {
-    qwen35_gdn_prefill_impl(ctx, tokens, args, None)
+    qwen35_gdn_prefill_impl(ctx, tokens, args, None, None)
 }
 
 /// Target verification reads immutable committed recurrent state and saves
@@ -201,7 +238,19 @@ pub fn qwen35_gdn_verify_from_source(
     args: &Qwen35GdnPrefillArgs<'_>,
     source: &Tensor,
 ) -> Result<()> {
-    qwen35_gdn_prefill_impl(ctx, tokens, args, Some(source))
+    qwen35_gdn_prefill_impl(ctx, tokens, args, Some(source), None)
+}
+
+/// Complete FP16 Cake prefill with the rounded gated output also quantized
+/// for its static FP8 output projection. The ordinary prefill API is unchanged.
+pub fn qwen35_gdn_prefill_quantized(
+    ctx: &CudaContext,
+    tokens: usize,
+    args: &Qwen35GdnPrefillArgs<'_>,
+    quantized: &Tensor,
+    input_scale: f32,
+) -> Result<()> {
+    qwen35_gdn_prefill_impl(ctx, tokens, args, None, Some((quantized, input_scale)))
 }
 
 fn qwen35_gdn_prefill_impl(
@@ -209,6 +258,7 @@ fn qwen35_gdn_prefill_impl(
     tokens: usize,
     args: &Qwen35GdnPrefillArgs<'_>,
     source: Option<&Tensor>,
+    quantized: Option<(&Tensor, f32)>,
 ) -> Result<()> {
     let storage = super::mlp::storage_dtype(args.projected_qkv)?;
     let conv_storage = if storage == DType::F16 {
@@ -217,6 +267,28 @@ fn qwen35_gdn_prefill_impl(
         DType::F32
     };
     validate_prefill(ctx, tokens, args)?;
+    if let Some((quantized, input_scale)) = quantized {
+        if storage != DType::F16
+            || (tokens < QWEN35_GDN_SCAN_CHUNK || tokens % QWEN35_GDN_SCAN_CHUNK != 0)
+            || args.cake.is_none()
+            || args.checkpoints.is_some()
+            || source.is_some()
+            || !input_scale.is_finite()
+            || input_scale <= 0.0
+            || !(1.0 / input_scale).is_finite()
+        {
+            return Err(invalid(
+                "quantized GDN prefill requires complete FP16 Cake rows and finite scale",
+            ));
+        }
+        // Validate the extra destination before convolution or recurrent state changes.
+        tensor_storage(
+            ctx,
+            quantized,
+            DType::F8E4M3,
+            &[tokens, QWEN35_GDN_VALUE_HEADS, QWEN35_GDN_HEAD_DIM],
+        )?;
+    }
 
     if let Some(source) = source {
         let checkpoints = args
@@ -496,17 +568,30 @@ fn qwen35_gdn_prefill_impl(
                 vec![cake_tokens, QWEN35_GDN_VALUE_HEADS, QWEN35_GDN_HEAD_DIM],
                 storage,
             )?;
-            gdn_gated_norm_seq_f16(
-                ctx,
-                &out16,
-                &z,
-                args.weights.norm,
-                &gated_output,
-                cake_tokens,
-                QWEN35_GDN_VALUE_HEADS,
-                QWEN35_GDN_HEAD_DIM,
-                QWEN35_GDN_EPSILON,
-            )?;
+            if let Some((quantized, input_scale)) = quantized {
+                gdn_gated_norm_quantize(
+                    ctx,
+                    &out16,
+                    &z,
+                    args.weights.norm,
+                    &gated_output,
+                    quantized,
+                    QWEN35_GDN_EPSILON,
+                    input_scale,
+                )?;
+            } else {
+                gdn_gated_norm_seq_f16(
+                    ctx,
+                    &out16,
+                    &z,
+                    args.weights.norm,
+                    &gated_output,
+                    cake_tokens,
+                    QWEN35_GDN_VALUE_HEADS,
+                    QWEN35_GDN_HEAD_DIM,
+                    QWEN35_GDN_EPSILON,
+                )?;
+            }
             cake_tokens
         }
     } else {
@@ -515,6 +600,119 @@ fn qwen35_gdn_prefill_impl(
 
     if exact_start == tokens {
         return Ok(());
+    }
+
+    // Independent preparation can cover the partial chunk together, while each
+    // recurrent row advances tokens in the original scalar arithmetic order.
+    let tail = tokens - exact_start;
+    if storage == DType::F16
+        && args.cake.is_some()
+        && args.checkpoints.is_none()
+        && source.is_none()
+        && quantized.is_none()
+        && (2..=63).contains(&tail)
+    {
+        let projected = element_view(
+            args.projected_qkv,
+            exact_start * QWEN35_GDN_QKV_WIDTH,
+            vec![tail, QWEN35_GDN_QKV_WIDTH],
+            storage,
+        )?;
+        let convolved = element_view(
+            args.scratch.convolved_qkv,
+            exact_start * QWEN35_GDN_QKV_WIDTH,
+            vec![tail, QWEN35_GDN_QKV_WIDTH],
+            storage,
+        )?;
+        let a = element_view(
+            args.a,
+            exact_start * QWEN35_GDN_VALUE_HEADS,
+            vec![tail, QWEN35_GDN_VALUE_HEADS],
+            storage,
+        )?;
+        let b = element_view(
+            args.b,
+            exact_start * QWEN35_GDN_VALUE_HEADS,
+            vec![tail, QWEN35_GDN_VALUE_HEADS],
+            storage,
+        )?;
+        let decay = element_view(
+            args.scratch.decay,
+            exact_start * QWEN35_GDN_VALUE_HEADS,
+            vec![tail, QWEN35_GDN_VALUE_HEADS],
+            DType::F32,
+        )?;
+        let beta = element_view(
+            args.scratch.beta,
+            exact_start * QWEN35_GDN_VALUE_HEADS,
+            vec![tail, QWEN35_GDN_VALUE_HEADS],
+            DType::F32,
+        )?;
+        let core = element_view(
+            args.scratch.core_output,
+            exact_start * QWEN35_GDN_VALUE_WIDTH,
+            vec![tail, QWEN35_GDN_VALUE_HEADS, QWEN35_GDN_HEAD_DIM],
+            storage,
+        )?;
+        let z = element_view(
+            args.z,
+            exact_start * QWEN35_GDN_VALUE_WIDTH,
+            vec![tail, QWEN35_GDN_VALUE_HEADS, QWEN35_GDN_HEAD_DIM],
+            storage,
+        )?;
+        let gated = element_view(
+            args.scratch.gated_output,
+            exact_start * QWEN35_GDN_VALUE_WIDTH,
+            vec![tail, QWEN35_GDN_VALUE_HEADS, QWEN35_GDN_HEAD_DIM],
+            storage,
+        )?;
+        let weight = conv_weight_view(args.weights.conv)?;
+        gdn_causal_conv_scan(ctx, args.state.conv, &projected, &weight, &convolved, tail)?;
+        gdn_l2_normalize_heads_seq(
+            ctx,
+            &convolved,
+            tail,
+            2 * QWEN35_GDN_KEY_HEADS,
+            QWEN35_GDN_HEAD_DIM,
+            QWEN35_GDN_QKV_WIDTH,
+            0,
+            QWEN35_GDN_EPSILON,
+        )?;
+        gdn_decay_and_beta_seq(
+            ctx,
+            &a,
+            &b,
+            args.weights.a_log,
+            args.weights.dt_bias,
+            &decay,
+            &beta,
+            tail,
+            QWEN35_GDN_VALUE_HEADS,
+        )?;
+        gdn_recurrent_scan(
+            ctx,
+            args.state.recurrent,
+            &convolved,
+            &decay,
+            &beta,
+            &core,
+            tail,
+            QWEN35_GDN_VALUE_HEADS,
+            QWEN35_GDN_KEY_HEADS,
+            [0, QWEN35_GDN_Q_WIDTH, 2 * QWEN35_GDN_Q_WIDTH],
+            QWEN35_GDN_QKV_WIDTH,
+        )?;
+        return gdn_gated_norm_seq(
+            ctx,
+            &core,
+            &z,
+            args.weights.norm,
+            &gated,
+            tail,
+            QWEN35_GDN_VALUE_HEADS,
+            QWEN35_GDN_HEAD_DIM,
+            QWEN35_GDN_EPSILON,
+        );
     }
 
     // Exact correctness path for a partial scan chunk.  It is intentionally
@@ -590,6 +788,7 @@ fn qwen35_gdn_prefill_impl(
             &args.weights,
             &args.state,
             &scratch,
+            None,
         )?;
         if let Some(checkpoints) = args.checkpoints.as_ref() {
             let conv = row_view(
@@ -626,6 +825,7 @@ fn run_decode(
     weights: &Qwen35GdnCoreWeights<'_>,
     state: &Qwen35GdnState<'_>,
     scratch: &Qwen35GdnDecodeScratch<'_>,
+    quantized: Option<(&Tensor, f32)>,
 ) -> Result<()> {
     let storage = super::mlp::storage_dtype(projected_qkv)?;
     let conv_weight = conv_weight_view(weights.conv)?;
@@ -655,8 +855,18 @@ fn run_decode(
         vec![QWEN35_GDN_VALUE_HEADS, QWEN35_GDN_HEAD_DIM],
         storage,
     )?;
-    gdn_l2_normalize_heads(ctx, &q, QWEN35_GDN_EPSILON)?;
-    gdn_l2_normalize_heads(ctx, &k, QWEN35_GDN_EPSILON)?;
+    if storage == DType::F16 {
+        let qk = element_view(
+            scratch.convolved_qkv,
+            0,
+            vec![2 * QWEN35_GDN_KEY_HEADS, QWEN35_GDN_HEAD_DIM],
+            storage,
+        )?;
+        gdn_l2_normalize_heads(ctx, &qk, QWEN35_GDN_EPSILON)?;
+    } else {
+        gdn_l2_normalize_heads(ctx, &q, QWEN35_GDN_EPSILON)?;
+        gdn_l2_normalize_heads(ctx, &k, QWEN35_GDN_EPSILON)?;
+    }
     gdn_decay_and_beta(
         ctx,
         a,
@@ -695,6 +905,22 @@ fn run_decode(
         vec![QWEN35_GDN_VALUE_HEADS, QWEN35_GDN_HEAD_DIM],
         storage,
     )?;
+    if let Some((quantized, input_scale)) = quantized {
+        let dims = vec![1, QWEN35_GDN_VALUE_HEADS, QWEN35_GDN_HEAD_DIM];
+        let input = element_view(&core_output, 0, dims.clone(), storage)?;
+        let gate = element_view(&z, 0, dims.clone(), storage)?;
+        let output = element_view(&gated_output, 0, dims, storage)?;
+        return gdn_gated_norm_quantize(
+            ctx,
+            &input,
+            &gate,
+            weights.norm,
+            &output,
+            quantized,
+            QWEN35_GDN_EPSILON,
+            input_scale,
+        );
+    }
     gdn_gated_norm(
         ctx,
         &core_output,

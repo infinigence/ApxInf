@@ -7,4 +7,5 @@
 #define nvfp4_moe_sm110_fc2_n128_bf16_Kernel_Module_t apxinf_f16_sm101_fc2_Kernel_Module_t
 #define apxinf_moe_edge_nvfp4_workspace_size apxinf_moe_edge_nvfp4_workspace_size_storage_f16
 #define apxinf_moe_edge_nvfp4 apxinf_moe_edge_nvfp4_storage_f16
+#define apxinf_moe_edge_nvfp4_concurrent apxinf_moe_edge_nvfp4_concurrent_storage_f16
 #include "runner_storage.cuh"

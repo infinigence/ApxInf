@@ -371,6 +371,25 @@ pub(crate) fn normalize_edge_nvfp4(
     ctx: &CudaContext,
     args: EdgeNvfp4MoeArgs<'_>,
 ) -> Result<NormalizedEdgeNvfp4> {
+    normalize_edge_nvfp4_output(ctx, args, false)
+}
+
+pub(crate) fn normalize_edge_nvfp4_expanded(
+    ctx: &CudaContext,
+    args: EdgeNvfp4MoeArgs<'_>,
+) -> Result<NormalizedEdgeNvfp4> {
+    validate_aliases(ctx, &[args.input, args.expert_ids, args.expert_weights,
+        args.weights.fc1_weight, args.weights.fc1_scales, args.weights.fc1_alpha,
+        args.weights.input_global_scale, args.weights.fc2_weight, args.weights.fc2_scales,
+        args.weights.fc2_alpha, args.weights.down_input_scale], &[args.output])?;
+    normalize_edge_nvfp4_output(ctx, args, true)
+}
+
+fn normalize_edge_nvfp4_output(
+    ctx: &CudaContext,
+    args: EdgeNvfp4MoeArgs<'_>,
+    expanded: bool,
+) -> Result<NormalizedEdgeNvfp4> {
     let storage = crate::ops::mlp::storage_dtype(args.input)?;
     let shape = args.input.shape().dims();
     if shape.len() != 2 {
@@ -438,7 +457,11 @@ pub(crate) fn normalize_edge_nvfp4(
     let fc2_alpha = tensor_storage(ctx, args.weights.fc2_alpha, DType::F32, &[experts])?;
     let down_input_scale =
         tensor_storage(ctx, args.weights.down_input_scale, DType::F32, &[experts])?;
-    let output = tensor_storage(ctx, args.output, storage, &[tokens, hidden])?;
+    if expanded && (storage != DType::F16 || hidden != 2048 || args.config.top_k != 8) {
+        return Err(invalid("expanded routed MoE requires FP16 width2048/topk8"));
+    }
+    let output_shape = if expanded { vec![tokens, 8, hidden] } else { vec![tokens, hidden] };
+    let output = tensor_storage(ctx, args.output, storage, &output_shape)?;
     if args.workspace.device() != ctx.device_id() {
         return Err(invalid("Edge NVFP4 workspace is on the wrong CUDA device"));
     }
@@ -1125,4 +1148,57 @@ fn validate_aliases(ctx: &CudaContext, inputs: &[&Tensor], outputs: &[&Tensor]) 
         writes.push(range);
     }
     Ok(())
+}
+
+pub(crate) fn normalize_reduce_shared_residual(
+    ctx: &CudaContext,
+    args: RoutedMoeAddSharedArgs<'_>,
+) -> Result<NormalizedAddShared> {
+    validate_aliases(
+        ctx,
+        &[
+            &args.routed_output,
+            &args.shared_output,
+            &args.shared_gate_logits,
+        ],
+        &[&args.output],
+    )?;
+
+    let shape = args.routed_output.shape().dims();
+    if shape.len() != 3 || shape[0] == 0 || shape[1] != 8 || shape[2] != 2048 || args.routed_output.dtype() != DType::F16 {
+        return Err(invalid("routed MoE add-shared expects FP16 [tokens, 8, 2048]"));
+    }
+    let (tokens, hidden) = (shape[0], shape[2]);
+    let activation_dtype = args.routed_output.dtype();
+    let routed_output = tensor_storage(ctx, args.routed_output, activation_dtype, shape)?;
+    let shared_output = tensor_storage(ctx, args.shared_output, activation_dtype, &[tokens, hidden])?;
+    let shared_gate_logits =
+        tensor_storage(ctx, args.shared_gate_logits, activation_dtype, &[tokens])?;
+    let output = tensor_storage(ctx, args.output, activation_dtype, &[tokens, hidden])?;
+    let spec = abi::CombineSpec {
+        version: abi::COMBINE_SPEC_VERSION,
+        dtype: supported_float(activation_dtype)?,
+        tokens: i32::try_from(tokens)
+            .map(|value| value as u32)
+            .map_err(|_| invalid("routed MoE token count exceeds the CUDA range"))?,
+        routes: i32::try_from(tokens.checked_mul(8).ok_or_else(|| invalid("expanded route count overflow"))?)
+            .map(|value| value as u32)
+            .map_err(|_| invalid("routed MoE token count exceeds the CUDA range"))?,
+        top_k: 8,
+        hidden: i32::try_from(hidden)
+            .map(|value| value as u32)
+            .map_err(|_| invalid("routed MoE hidden width exceeds the CUDA range"))?,
+    };
+    let bindings = abi::AddSharedBindings {
+        routed_output: routed_output.ptr(),
+        shared_output: shared_output.ptr(),
+        shared_gate_logits: shared_gate_logits.ptr(),
+        output: output.ptr(),
+        stream: ctx.stream().handle(),
+    };
+    Ok(NormalizedAddShared {
+        spec,
+        bindings,
+        storage: vec![routed_output, shared_output, shared_gate_logits, output],
+    })
 }

@@ -57,7 +57,7 @@ static apxinf_status_t add_rms_norm_f16(
     const auto aligned = [](const void* ptr) {
       return ptr != nullptr && reinterpret_cast<uintptr_t>(ptr) % 16 == 0;
     };
-    if ((rows != 4096 && (rows < 1 || rows > 4)) || !aligned(addend) || !aligned(residual) || !aligned(weight) ||
+    if (!valid_extent(rows) || !aligned(addend) || !aligned(residual) || !aligned(weight) ||
         !aligned(normalized) || !std::isfinite(epsilon) || epsilon < 0.0f) {
       throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "invalid fused FP16 residual RMSNorm binding");
     }
@@ -96,7 +96,7 @@ extern "C" apxinf_status_t apxinf_new_add_rms_norm_bf16_storage_f16(
 extern "C" apxinf_status_t apxinf_new_add_rms_norm_rows_storage_f16(
     const void* addend, void* residual, const void* weight, void* normalized,
     int64_t rows, float epsilon, apxinf_cuda_stream_t stream) {
-  if (rows < 1 || rows > 4) return APXINF_STATUS_INVALID_ARGUMENT;
+  if (!valid_extent(rows)) return APXINF_STATUS_INVALID_ARGUMENT;
   return add_rms_norm_f16(addend, residual, weight, normalized, rows, epsilon, stream);
 }
 

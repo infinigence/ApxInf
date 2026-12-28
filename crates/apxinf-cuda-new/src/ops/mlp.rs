@@ -52,7 +52,7 @@ pub fn rms_norm(
     }
 }
 /// Round the sum into the residual storage, then normalize that rounded row.
-/// Supports width 2048 with 4096 rows, plus FP16 rows 1..4 for verification.
+/// Supports width 2048 with 4096 rows, plus arbitrary positive FP16 rows.
 pub fn add_rms_norm_prefill(
     ctx: &CudaContext,
     addend: &Tensor,
@@ -65,10 +65,12 @@ pub fn add_rms_norm_prefill(
     let dims = addend.shape().dims();
     if dims.len() != 2
         || dims[1] != 2048
-        || !(dims[0] == 4096 || (storage == DType::F16 && (1..=4).contains(&dims[0])))
+        || dims[0] == 0
+        || dims[0] > i32::MAX as usize
+        || !(dims[0] == 4096 || storage == DType::F16)
     {
         return Err(invalid(
-            "residual RMSNorm requires [4096,2048], or FP16 [1..4,2048]",
+            "residual RMSNorm requires [4096,2048], or FP16 [rows,2048]",
         ));
     }
     let rows = dims[0];

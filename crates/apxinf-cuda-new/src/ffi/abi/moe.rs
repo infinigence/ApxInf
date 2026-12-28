@@ -199,6 +199,17 @@ unsafe extern "C" {
         bindings: *const AddSharedBindings,
     ) -> i32;
 
+    pub(crate) fn apxinf_moe_add_shared_residual(
+        runtime: Runtime,
+        spec: *const CombineSpec,
+        bindings: *const AddSharedBindings,
+    ) -> i32;
+    pub(crate) fn apxinf_moe_reduce_shared_residual(
+        runtime: Runtime,
+        spec: *const CombineSpec,
+        bindings: *const AddSharedBindings,
+    ) -> i32;
+
     pub(crate) fn apxinf_moe_nvfp4_experts(
         runtime: Runtime,
         spec: *const Nvfp4ExpertsSpec,
@@ -240,6 +251,17 @@ unsafe extern "C" {
         workspace_bytes: *mut usize,
     ) -> i32;
     pub(crate) fn apxinf_moe_edge_nvfp4_storage_f16(
+        runtime: Runtime,
+        spec: *const EdgeNvfp4Spec,
+        bindings: *const EdgeNvfp4Bindings,
+    ) -> i32;
+    pub(crate) fn apxinf_moe_edge_nvfp4_concurrent_storage_f16(
+        runtime: Runtime,
+        spec: *const EdgeNvfp4Spec,
+        bindings: *const EdgeNvfp4Bindings,
+    ) -> i32;
+
+    pub(crate) fn apxinf_moe_edge_nvfp4_expanded_storage_f16(
         runtime: Runtime,
         spec: *const EdgeNvfp4Spec,
         bindings: *const EdgeNvfp4Bindings,

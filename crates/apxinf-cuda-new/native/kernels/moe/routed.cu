@@ -10,6 +10,8 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
+#include "../edge_nvfp4_moe/ordered_route_reduce.cuh"
 
 namespace apxinf::cuda_new::moe_launch {
 namespace {
@@ -157,6 +159,38 @@ __global__ void route_topk_kernel(const T* __restrict__ logits,
     expert_weights[output + slot] =
         renormalize ? weights[slot] / selected_sum : weights[slot];
   }
+}
+
+__global__ void route_top8_warp_kernel(const __half* __restrict__ logits,int* __restrict__ ids,float* __restrict__ weights,int tokens,bool renormalize){
+ int token=blockIdx.x*(blockDim.x/32)+threadIdx.x/32,lane=threadIdx.x%32;if(token>=tokens)return;
+ __shared__ float probabilities[8][256];
+ int warp=threadIdx.x/32;float values[8],maximum=-FLT_MAX;uint32_t keys[8];
+ #pragma unroll
+ for(int piece=0;piece<8;piece++){
+  int expert=piece*32+lane;float value=__half2float(logits[token*256+expert]);values[piece]=value;unsigned bits=__half_as_ushort(logits[token*256+expert]);
+  if(value==0.f)bits=0;
+  unsigned rank=isnan(value)?0u:((bits&0x8000u)?((~bits)&0xffffu):(bits^0x8000u));
+  keys[piece]=(rank<<9)|(256-expert);
+  float peak=fmaxf(value,-FLT_MAX);
+  #pragma unroll
+  for(int off=16;off>0;off>>=1)peak=fmaxf(peak,__shfl_down_sync(0xffffffffu,peak,off));
+  peak=__shfl_sync(0xffffffffu,peak,0);maximum=piece==0?peak:fmaxf(maximum,peak);
+ }
+ #pragma unroll
+ for(int piece=0;piece<8;piece++)probabilities[warp][piece*32+lane]=expf(values[piece]-maximum);
+ __syncwarp();float denominator=0.f;if(lane==0){for(int i=0;i<256;i++)denominator+=probabilities[warp][i];}denominator=__shfl_sync(0xffffffffu,denominator,0);
+ float selected[8],sum=0.f;int indices[8];
+ #pragma unroll
+ for(int slot=0;slot<8;slot++){
+  uint32_t local=0;
+  #pragma unroll
+  for(int piece=0;piece<8;piece++)local=keys[piece]>local?keys[piece]:local;
+  uint32_t best=__reduce_max_sync(0xffffffffu,local);int index=256-int(best&511u);
+  #pragma unroll
+  for(int piece=0;piece<8;piece++)if(keys[piece]==best)keys[piece]=0;
+  if(lane==0){indices[slot]=index;selected[slot]=probabilities[warp][index]/denominator;sum+=selected[slot];}
+ }
+ if(lane==0){for(int slot=0;slot<8;slot++){ids[token*8+slot]=indices[slot];weights[token*8+slot]=renormalize?selected[slot]/sum:selected[slot];}}
 }
 
 __global__ void build_assignments_kernel(
@@ -480,6 +514,44 @@ __global__ void add_shared_kernel(
   }
 }
 
+__global__ void add_shared_residual_vector_kernel(const __half* __restrict__ routed,
+const __half* __restrict__ shared,const __half* __restrict__ gates,__half* __restrict__ output){
+ const int token=blockIdx.x;const int idx=token*256+threadIdx.x;
+ const float logit=__half2float(gates[token]);
+ const float gate=logit>=0.0f?1.0f/(1.0f+expf(-logit)):expf(logit)/(1.0f+expf(logit));
+ uint4 r=reinterpret_cast<const uint4*>(routed)[idx];
+ uint4 sh=reinterpret_cast<const uint4*>(shared)[idx];
+ uint4 out=reinterpret_cast<uint4*>(output)[idx];
+ const __half*rp=reinterpret_cast<const __half*>(&r);const __half*sp=reinterpret_cast<const __half*>(&sh);__half*op=reinterpret_cast<__half*>(&out);
+ #pragma unroll
+ for(int i=0;i<8;i++){
+ const __half rounded=__float2half_rn(__half2float(rp[i])+gate*__half2float(sp[i]));
+ op[i]=__float2half_rn(__half2float(op[i])+__half2float(rounded));
+ }
+ reinterpret_cast<uint4*>(output)[idx]=out;
+}
+
+template <class T>
+__global__ void add_shared_residual_kernel(
+    const T* __restrict__ routed_output,
+    const T* __restrict__ shared_output,
+    const T* __restrict__ shared_gate_logits, T* __restrict__ output,
+    int tokens, int hidden) {
+  const int token = static_cast<int>(blockIdx.x);
+  if (token >= tokens) return;
+  const float gate_logit = as_float(shared_gate_logits[token]);
+  const float gate = gate_logit >= 0.0f
+                         ? 1.0f / (1.0f + expf(-gate_logit))
+                         : expf(gate_logit) / (1.0f + expf(gate_logit));
+  for (int64_t dimension = threadIdx.x; dimension < hidden;
+       dimension += blockDim.x) {
+    const int64_t offset = static_cast<int64_t>(token) * hidden + dimension;
+    const T rounded = from_float<T>(as_float(routed_output[offset]) +
+                                   gate * as_float(shared_output[offset]));
+    output[offset] = from_float<T>(as_float(output[offset]) + as_float(rounded));
+  }
+}
+
 void validate_route_spec(const apxinf_moe_route_spec_t& spec) {
   if (spec.version != APXINF_MOE_ROUTE_SPEC_VERSION ||
       (spec.logits_dtype != APXINF_DTYPE_F32 &&
@@ -541,6 +613,17 @@ template <class T>
 cudaError_t launch_route_topk(const apxinf_moe_route_spec_t& spec,
                               const apxinf_moe_route_bindings_t& bindings) {
   auto stream = static_cast<cudaStream_t>(bindings.stream);
+  // A warp selects the same ordered top-eight keys without sorting the
+  // remaining experts. Retain the original expert-order softmax sum.
+  if constexpr (std::is_same_v<T, __half>) {
+    if (spec.tokens > 4 && spec.experts == 256 && spec.top_k == 8) {
+      route_top8_warp_kernel<<<static_cast<int>((spec.tokens + 3) / 4), 128, 0, stream>>>(
+          static_cast<const __half*>(bindings.logits), bindings.expert_ids,
+          bindings.expert_weights, static_cast<int>(spec.tokens),
+          spec.renormalize != 0);
+      return cudaGetLastError();
+    }
+  }
   route_topk_kernel<T><<<static_cast<int>(spec.tokens), kThreads, 0, stream>>>(
       static_cast<const T*>(bindings.logits), bindings.expert_ids,
       bindings.expert_weights, static_cast<int>(spec.tokens),
@@ -584,6 +667,34 @@ cudaError_t launch_add_shared(
     const apxinf_moe_combine_spec_t& spec,
     const apxinf_moe_add_shared_bindings_t& bindings) {
   add_shared_kernel<T><<<static_cast<int>(spec.tokens), kThreads, 0,
+                         static_cast<cudaStream_t>(bindings.stream)>>>(
+      static_cast<const T*>(bindings.routed_output),
+      static_cast<const T*>(bindings.shared_output),
+      static_cast<const T*>(bindings.shared_gate_logits),
+      static_cast<T*>(bindings.output), static_cast<int>(spec.tokens),
+      static_cast<int>(spec.hidden));
+  return cudaGetLastError();
+}
+
+template <class T>
+cudaError_t launch_add_shared_residual(
+    const apxinf_moe_combine_spec_t& spec,
+    const apxinf_moe_add_shared_bindings_t& bindings) {
+  if constexpr (std::is_same<T, __half>::value) {
+    const uintptr_t pointers = reinterpret_cast<uintptr_t>(bindings.routed_output) |
+        reinterpret_cast<uintptr_t>(bindings.shared_output) |
+        reinterpret_cast<uintptr_t>(bindings.output);
+    if (spec.hidden == 2048 && (pointers & 15u) == 0) {
+      add_shared_residual_vector_kernel<<<static_cast<int>(spec.tokens), 256, 0,
+          static_cast<cudaStream_t>(bindings.stream)>>>(
+          static_cast<const __half*>(bindings.routed_output),
+          static_cast<const __half*>(bindings.shared_output),
+          static_cast<const __half*>(bindings.shared_gate_logits),
+          static_cast<__half*>(bindings.output));
+      return cudaGetLastError();
+    }
+  }
+  add_shared_residual_kernel<T><<<static_cast<int>(spec.tokens), kThreads, 0,
                          static_cast<cudaStream_t>(bindings.stream)>>>(
       static_cast<const T*>(bindings.routed_output),
       static_cast<const T*>(bindings.shared_output),
@@ -788,6 +899,76 @@ apxinf_status_t moe_add_shared(
   });
 }
 
+__global__ void reduce_shared_residual(const unsigned short* __restrict__ expanded,
+ const __half* __restrict__ shared,const __half* __restrict__ gates,__half* __restrict__ output,int tokens){
+ const size_t idx=size_t(blockIdx.x)*blockDim.x+threadIdx.x;if(idx>=size_t(tokens)*2048)return;
+ const size_t token=idx/2048,col=idx%2048;
+ const float sum=apxinf::experimental::ordered_route_reduce::ordered_eight_sum<__half>(expanded+token*8*2048+col,2048);
+ const __half routed=__float2half_rn(sum);
+ const float logit=__half2float(gates[token]);
+ const float gate=logit>=0.f?1.f/(1.f+expf(-logit)):expf(logit)/(1.f+expf(logit));
+ const __half rounded=__float2half_rn(__half2float(routed)+gate*__half2float(shared[idx]));
+ output[idx]=__float2half_rn(__half2float(output[idx])+__half2float(rounded));
+}
+template<int Cols>
+__global__ void reduce_shared_residual_vec(const unsigned short* __restrict__ expanded,
+ const __half* __restrict__ shared,const __half* __restrict__ gates,__half* __restrict__ output,int tokens){
+ const size_t idx=(size_t(blockIdx.x)*blockDim.x+threadIdx.x)*Cols;if(idx>=size_t(tokens)*2048)return;
+ const size_t token=idx/2048,col=idx%2048;
+ using Vec=typename std::conditional<Cols==2,unsigned int,uint2>::type;
+ float accum[Cols]={};
+ #pragma unroll
+ for(int slot=0;slot<8;slot++){
+ Vec packed=*reinterpret_cast<const Vec*>(expanded+token*8*2048+col+slot*2048);
+ const __half* p=reinterpret_cast<const __half*>(&packed);
+ #pragma unroll
+ for(int c=0;c<Cols;c++){
+ float value=__half2float(p[c]),next;
+ asm volatile("add.rn.f32 %0, %1, %2;":"=f"(next):"f"(accum[c]),"f"(value));
+ accum[c]=next;
+ }
+ }
+ const float logit=__half2float(gates[token]);
+ const float gate=logit>=0.f?1.f/(1.f+expf(-logit)):expf(logit)/(1.f+expf(logit));
+ Vec sharedv=*reinterpret_cast<const Vec*>(shared+idx);
+ Vec outv=*reinterpret_cast<Vec*>(output+idx);
+ const __half* sh=reinterpret_cast<const __half*>(&sharedv);__half* op=reinterpret_cast<__half*>(&outv);
+ #pragma unroll
+ for(int c=0;c<Cols;c++){
+ const __half routed=__float2half_rn(accum[c]);
+ const __half rounded=__float2half_rn(__half2float(routed)+gate*__half2float(sh[c]));
+ op[c]=__float2half_rn(__half2float(op[c])+__half2float(rounded));
+ }
+ *reinterpret_cast<Vec*>(output+idx)=outv;
+}
+apxinf_status_t moe_add_shared_residual(
+    apxinf_runtime_t runtime, const apxinf_moe_combine_spec_t* spec,
+    const apxinf_moe_add_shared_bindings_t* bindings) {
+  return apxinf::framework::abi_boundary([&] {
+    if (runtime == nullptr || spec == nullptr || bindings == nullptr) {
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                    "null routed-MoE add-shared argument");
+    }
+    validate_combine_spec(*spec);
+    if (bindings->routed_output == nullptr ||
+        bindings->shared_output == nullptr ||
+        bindings->shared_gate_logits == nullptr || bindings->output == nullptr) {
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                    "missing routed-MoE add-shared binding");
+    }
+    apxinf::framework::check_cuda(cudaSetDevice(runtime->device));
+    cudaError_t status = cudaErrorInvalidValue;
+    if (spec->dtype == APXINF_DTYPE_F32) {
+      status = launch_add_shared_residual<float>(*spec, *bindings);
+    } else if (spec->dtype == APXINF_DTYPE_BF16) {
+      status = launch_add_shared_residual<__nv_bfloat16>(*spec, *bindings);
+    } else {
+      status = launch_add_shared_residual<__half>(*spec, *bindings);
+    }
+    apxinf::framework::check_cuda(status);
+  });
+}
+
 apxinf_status_t moe_nvfp4_experts(
     apxinf_runtime_t runtime, const apxinf_moe_nvfp4_experts_spec_t* spec,
     const apxinf_moe_nvfp4_experts_bindings_t* bindings) {
@@ -827,6 +1008,31 @@ apxinf_status_t moe_nvfp4_experts(
     }
     apxinf::framework::check_cuda(cudaSetDevice(runtime->device));
     apxinf::framework::check_cuda(launch_nvfp4_experts(*spec, *bindings));
+  });
+}
+
+apxinf_status_t moe_reduce_shared_residual(
+    apxinf_runtime_t runtime, const apxinf_moe_combine_spec_t* spec,
+    const apxinf_moe_add_shared_bindings_t* bindings) {
+  return apxinf::framework::abi_boundary([&] {
+    if (!runtime || !spec || !bindings) throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "null route tail argument");
+    validate_combine_spec(*spec);
+    if (spec->dtype != APXINF_DTYPE_F16 || spec->top_k != 8 || spec->hidden != 2048 ||
+        !bindings->routed_output || !bindings->shared_output || !bindings->shared_gate_logits || !bindings->output)
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "invalid route tail binding");
+    apxinf::framework::check_cuda(cudaSetDevice(runtime->device));
+    const auto stream = reinterpret_cast<cudaStream_t>(bindings->stream);
+    const auto* expanded = static_cast<const unsigned short*>(bindings->routed_output);
+    const auto* shared = static_cast<const __half*>(bindings->shared_output);
+    const auto* gates = static_cast<const __half*>(bindings->shared_gate_logits);
+    auto* output = static_cast<__half*>(bindings->output);
+    if (spec->tokens < 4096 &&
+        ((reinterpret_cast<uintptr_t>(expanded) | reinterpret_cast<uintptr_t>(shared) | reinterpret_cast<uintptr_t>(output)) & 7U) == 0) {
+      reduce_shared_residual_vec<4><<<(static_cast<size_t>(spec->tokens)*2048+1023)/1024, 256, 0, stream>>>(expanded,shared,gates,output,spec->tokens);
+    } else {
+      reduce_shared_residual<<<(static_cast<size_t>(spec->tokens)*2048+255)/256, 256, 0, stream>>>(expanded,shared,gates,output,spec->tokens);
+    }
+    apxinf::framework::check_cuda(cudaGetLastError());
   });
 }
 

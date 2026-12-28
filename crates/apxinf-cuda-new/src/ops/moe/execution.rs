@@ -32,6 +32,11 @@ pub fn routed_moe_add_shared(ctx: &CudaContext, args: RoutedMoeAddSharedArgs<'_>
     launch::add_shared(ctx, normalize_add_shared(ctx, args)?)
 }
 
+/// Round the combined routed/shared output, then add it into the residual output.
+pub fn routed_moe_add_shared_residual(ctx: &CudaContext, args: RoutedMoeAddSharedArgs<'_>) -> Result<()> {
+    launch::add_shared_residual(ctx, normalize_add_shared(ctx, args)?)
+}
+
 /// Run routed and shared NVFP4 SwiGLU experts without a host route round trip.
 ///
 /// This fixed correctness candidate reads checkpoint-native row-major block
@@ -90,4 +95,13 @@ pub fn small_routed_moe_workspace_size(
 /// contribution; the caller adds the gated shared expert.
 pub fn small_routed_moe(ctx: &CudaContext, args: EdgeBf16DecodeMoeArgs<'_>) -> Result<()> {
     launch::edge_bf16_decode(ctx, normalize_edge_bf16_decode(ctx, args)?)
+}
+
+/// Produce the eight rounded FP16 route contributions without summing them.
+pub fn fused_routed_moe_expanded(ctx: &CudaContext, args: EdgeNvfp4MoeArgs<'_>) -> Result<()> {
+    launch::edge_nvfp4_expanded(ctx, super::cuda_contracts::normalize_edge_nvfp4_expanded(ctx, args)?)
+}
+
+pub fn routed_moe_reduce_shared_residual(ctx: &CudaContext, args: RoutedMoeAddSharedArgs<'_>) -> Result<()> {
+    launch::reduce_shared_residual(ctx, super::cuda_contracts::normalize_reduce_shared_residual(ctx, args)?)
 }

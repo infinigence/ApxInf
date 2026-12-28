@@ -23,6 +23,10 @@ apxinf_status_t apxinf_moe_add_shared(
     apxinf_runtime_t runtime, const apxinf_moe_combine_spec_t* spec,
     const apxinf_moe_add_shared_bindings_t* bindings);
 
+apxinf_status_t apxinf_moe_add_shared_residual(
+    apxinf_runtime_t runtime, const apxinf_moe_combine_spec_t* spec,
+    const apxinf_moe_add_shared_bindings_t* bindings);
+
 apxinf_status_t apxinf_moe_nvfp4_experts(
     apxinf_runtime_t runtime, const apxinf_moe_nvfp4_experts_spec_t* spec,
     const apxinf_moe_nvfp4_experts_bindings_t* bindings);
@@ -64,6 +68,19 @@ apxinf_status_t apxinf_moe_edge_nvfp4_workspace_size_storage_f16(
 apxinf_status_t apxinf_moe_edge_nvfp4_storage_f16(
     apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t* spec,
     const apxinf_moe_edge_nvfp4_bindings_t* bindings);
+
+
+apxinf_status_t apxinf_moe_edge_nvfp4_concurrent_storage_f16(
+    apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t* spec,
+    const apxinf_moe_edge_nvfp4_bindings_t* bindings);
+
+apxinf_status_t apxinf_moe_edge_nvfp4_expanded_storage_f16(
+    apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t* spec,
+    const apxinf_moe_edge_nvfp4_bindings_t* bindings);
+
+apxinf_status_t apxinf_moe_reduce_shared_residual(
+    apxinf_runtime_t runtime, const apxinf_moe_combine_spec_t* spec,
+    const apxinf_moe_add_shared_bindings_t* bindings);
 
 #ifdef __cplusplus
 }

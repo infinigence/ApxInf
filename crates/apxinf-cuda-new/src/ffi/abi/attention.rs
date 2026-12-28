@@ -307,3 +307,18 @@ unsafe extern "C" {
         scale: f32,
     ) -> i32;
 }
+
+unsafe extern "C" {
+    pub(crate) fn apxinf_attention_gate_quantized_f16(
+        runtime: Runtime, data: *mut c_void, gate: *const c_void,
+        quantized: *mut c_void, count: i64, scale: f32, stream: CudaStream,
+    ) -> i32;
+}
+
+unsafe extern "C" {
+    pub(crate) fn apxinf_attention_split_gate_norm_f16(
+        runtime: Runtime, fused: *const c_void, weight: *const c_void,
+        query: *mut c_void, gate: *mut c_void, rows: i32, epsilon: f32,
+        stream: CudaStream,
+    ) -> i32;
+}

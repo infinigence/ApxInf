@@ -138,7 +138,7 @@ __global__ void recurrent_step_kernel(
 // Verification advances a short, fixed token sequence. Keeping the complete
 // 128-float state row resident across that sequence removes three redundant
 // state reads while still materializing every rollback checkpoint.
-template <bool PrefixOnly = false, bool SeparateSource = false>
+template <bool PrefixOnly = false, bool SeparateSource = false, bool SaveCheckpoints = true>
 __global__ void recurrent_verify_kernel(
     float* __restrict__ state, const float* __restrict__ initial_state,
     const Storage* __restrict__ q,
@@ -203,7 +203,7 @@ __global__ void recurrent_verify_kernel(
     s.z += delta * k2;
     s.w += delta * k3;
 
-    if (!PrefixOnly || token + 1 < tokens) {
+    if (SaveCheckpoints && (!PrefixOnly || token + 1 < tokens)) {
       float4* checkpoint = reinterpret_cast<float4*>(
           checkpoints + (((long long)token * total_rows + global_row) * k_dim));
       checkpoint[lane] = s;
@@ -284,6 +284,7 @@ __global__ void causal_conv_step_kernel(
       Precision::round(accumulator / (1.0f + __expf(-accumulator)));
 }
 
+template<bool SaveCheckpoints = true>
 __global__ void causal_conv_verify_kernel(
     ConvStorage* __restrict__ window, const Storage* __restrict__ input,
     const Storage* __restrict__ weight,
@@ -310,10 +311,12 @@ __global__ void causal_conv_verify_kernel(
       accumulator += history[index] * weights[index];
     output[(long long)token * channels + channel] =
         Precision::round(accumulator / (1.0f + __expf(-accumulator)));
+    if constexpr (SaveCheckpoints) {
     ConvStorage* checkpoint = checkpoints +
         ((long long)token * channels + channel) * kernel_width;
     for (int index = 0; index < kernel_width; ++index)
       checkpoint[index] = history[index];
+    }
   }
   for (int index = 0; index < kernel_width; ++index)
     slot[index] = history[index];
@@ -933,13 +936,29 @@ bool fp16_conv_read_ahead_enabled() {
   if (cached.device != device) {
     cudaDeviceProp properties{};
     if (cudaGetDeviceProperties(&properties, device) != cudaSuccess) return false;
-    cached = {device, properties.major == 10 && properties.minor == 1 &&
-                        properties.multiProcessorCount == 14};
+    cached = {device, ((properties.major == 10 && properties.minor == 1 &&
+                        properties.multiProcessorCount == 14) ||
+                        (properties.major == 11 && properties.minor == 0 &&
+                         properties.multiProcessorCount == 20))};
   }
   return cached.supported;
 }
 
-template<int HeadsPerBlock>
+bool fp16_conv_vector_taps_enabled() {
+  int device = -1;
+  if (cudaGetDevice(&device) != cudaSuccess) return false;
+  struct Support { int device = -1; bool supported = false; };
+  static thread_local Support cached;
+  if (cached.device != device) {
+    cudaDeviceProp properties{};
+    if (cudaGetDeviceProperties(&properties, device) != cudaSuccess) return false;
+    cached = {device, properties.major == 11 && properties.minor == 0 &&
+                      properties.multiProcessorCount == 20};
+  }
+  return cached.supported;
+}
+
+template<int HeadsPerBlock, bool VectorWeights = false>
 __global__ void fused_conv_prepare_temporal4_read_ahead_kernel(
     const Storage* input, const Storage* weights,
     const ConvStorage* initial_window,
@@ -958,9 +977,127 @@ __global__ void fused_conv_prepare_temporal4_read_ahead_kernel(
 #pragma unroll
     for (int part = 0; part < 4; ++part) {
       const int channel = head * 128 + part * 32 + lane;
+      if constexpr (VectorWeights) {
+        const uint2 packed = *reinterpret_cast<const uint2*>(weights + channel * 4);
+        const __half* taps = reinterpret_cast<const __half*>(&packed);
 #pragma unroll
-      for (int tap = 0; tap < 4; ++tap)
-        coefficients[tap][part] = Precision::load(weights[channel * 4 + tap]);
+        for (int tap = 0; tap < 4; ++tap)
+          coefficients[tap][part] = Precision::load(taps[tap]);
+      } else {
+#pragma unroll
+        for (int tap = 0; tap < 4; ++tap)
+          coefficients[tap][part] = Precision::load(weights[channel * 4 + tap]);
+      }
+#pragma unroll
+      for (int prior = 0; prior < 3; ++prior) {
+        const int source_token = first_token - 3 + prior;
+        history[prior][part] = source_token < 0
+            ? conv_float(initial_window[(long long)channel * 4 + source_token + 4])
+            : Precision::load(input[(long long)source_token * channels + channel]);
+      }
+    }
+    float current[4];
+#pragma unroll
+    for (int part = 0; part < 4; ++part) current[part] = Precision::load(input[(long long)first_token * channels + head * 128 + part * 32 + lane]);
+#pragma unroll 1
+    for (int step = 0; step < 4; ++step) {
+      const int token = first_token + step;
+      float next[4];
+#pragma unroll
+      for (int part = 0; part < 4; ++part) {
+        if (step < 3) {
+          const Storage* address = input + (long long)(token + 1) * channels +
+                                   head * 128 + part * 32 + lane;
+          unsigned short bits;
+          // Issue the real future load before the current step's arithmetic.
+          asm volatile("ld.global.u16 %0, [%1];"
+                       : "=h"(bits) : "l"(address) : "memory");
+          next[part] = __half2float(__ushort_as_half(bits));
+        } else {
+          next[part] = 0.0f;
+        }
+      }
+      float values[4];
+      float sums[4];
+#pragma unroll
+      for (int part = 0; part < 4; ++part) {
+        float accumulator = 0.0f;
+#pragma unroll
+        for (int tap = 0; tap < 4; ++tap) {
+          const float sample = tap < 3 ? history[tap][part] : current[part];
+          accumulator += sample * coefficients[tap][part];
+        }
+        values[part] = Precision::load(Precision::round(accumulator / (1.0f + __expf(-accumulator))));
+        sums[part] = 0.0f;
+        sums[part] += values[part] * values[part];
+      }
+      if (head < 2 * key_heads) {
+#pragma unroll
+        for (int shift = 16; shift > 0; shift >>= 1) {
+#pragma unroll
+          for (int part = 0; part < 4; ++part)
+            sums[part] += __shfl_down_sync(0xffffffffu, sums[part], shift);
+        }
+        float total = 0.0f;
+#pragma unroll
+      for (int part = 0; part < 4; ++part) total += sums[part];
+      total = __shfl_sync(0xffffffffu, total, 0);
+      const float inverse = rsqrtf(total + epsilon);
+      __half* destination = head < key_heads ? query : key;
+      const long long offset = ((long long)token * key_heads + head % key_heads) * 128;
+#pragma unroll
+      for (int part = 0; part < 4; ++part)
+        destination[offset + part * 32 + lane] = __float2half(values[part] * inverse);
+    } else {
+      const int value_head = head - 2 * key_heads;
+      const long long offset = ((long long)token * value_heads + value_head) * 128;
+#pragma unroll
+      for (int part = 0; part < 4; ++part)
+        value[offset + part * 32 + lane] = __float2half(values[part]);
+      if (lane == 0) alpha[(long long)token * value_heads + value_head] = __expf(decay[(long long)token * value_heads + value_head]);
+    }
+#pragma unroll
+      for (int part = 0; part < 4; ++part) {
+        history[0][part] = history[1][part];
+        history[1][part] = history[2][part];
+        history[2][part] = current[part];
+        current[part] = next[part];
+      }
+    }
+  }
+}
+
+// Qualified vector-tap path: constrain registers to improve resident warp count.
+template<int HeadsPerBlock, int Warps>
+__global__ __launch_bounds__(32 * Warps, 8) void fused_conv_prepare_temporal4_occupancy_kernel(
+    const Storage* input, const Storage* weights,
+    const ConvStorage* initial_window,
+    __half* query, __half* key, __half* value, const float* decay,
+    float* alpha, int tokens, int key_heads, int value_heads, float epsilon) {
+  const int first_token = blockIdx.x * 4;
+  const int lane = threadIdx.x % 32;
+  const int warp = threadIdx.x / 32;
+  const int heads = 2 * key_heads + value_heads;
+  const int channels = heads * 128;
+  const int first_head = blockIdx.y * HeadsPerBlock;
+  for (int head = first_head + warp; head < min(heads, first_head + HeadsPerBlock); head += Warps) {
+    // Keep the original four-tap arithmetic and reuse only its source values.
+    float history[3][4];
+    float coefficients[4][4];
+#pragma unroll
+    for (int part = 0; part < 4; ++part) {
+      const int channel = head * 128 + part * 32 + lane;
+      if constexpr (true) {
+        const uint2 packed = *reinterpret_cast<const uint2*>(weights + channel * 4);
+        const __half* taps = reinterpret_cast<const __half*>(&packed);
+#pragma unroll
+        for (int tap = 0; tap < 4; ++tap)
+          coefficients[tap][part] = Precision::load(taps[tap]);
+      } else {
+#pragma unroll
+        for (int tap = 0; tap < 4; ++tap)
+          coefficients[tap][part] = Precision::load(weights[channel * 4 + tap]);
+      }
 #pragma unroll
       for (int prior = 0; prior < 3; ++prior) {
         const int source_token = first_token - 3 + prior;
@@ -1187,12 +1324,21 @@ int gdn_conv_prepare(const void* input, const void* weight,
   if (temporal4) {
 #if APXINF_STORAGE_FP16
   if (fp16_conv_read_ahead_enabled()) {
+    if ((reinterpret_cast<uintptr_t>(weight) & 7u) == 0 && fp16_conv_vector_taps_enabled()) {
+    fused_conv_prepare_temporal4_occupancy_kernel<80, 4><<<dim3(tokens / 4, head_groups), 128, 0, stream>>>(
+        static_cast<const Storage*>(input),
+        static_cast<const Storage*>(weight), static_cast<const ConvStorage*>(window),
+        static_cast<__half*>(q_out), static_cast<__half*>(k_out), static_cast<__half*>(v_out),
+        static_cast<const float*>(decay), static_cast<float*>(alpha),
+        tokens, k_heads, v_heads, epsilon);
+    } else {
     fused_conv_prepare_temporal4_read_ahead_kernel<80><<<dim3(tokens / 4, head_groups), 256, 0, stream>>>(
         static_cast<const Storage*>(input),
         static_cast<const Storage*>(weight), static_cast<const ConvStorage*>(window),
         static_cast<__half*>(q_out), static_cast<__half*>(k_out), static_cast<__half*>(v_out),
         static_cast<const float*>(decay), static_cast<float*>(alpha),
         tokens, k_heads, v_heads, epsilon);
+    }
   } else
 #endif
   {
@@ -1436,6 +1582,32 @@ int gdn_recurrent_verify(void* state, const void* q, const void* k,
   return cudaGetLastError() == cudaSuccess ? 0 : -3;
 }
 
+#if APXINF_STORAGE_FP16
+int gdn_recurrent_scan(void* state, const void* q, const void* k,
+                         const void* v, const void* decay, const void* beta,
+                         void* output, int tokens,
+                         int v_heads, int k_heads, int v_dim, int k_dim,
+                         int q_row_stride, int k_row_stride,
+                         int v_row_stride, cudaStream_t stream) {
+  if (tokens <= 0 || tokens > 63 || v_heads <= 0 || k_heads <= 0 || v_dim <= 0 ||
+      k_dim <= 0 || v_heads % k_heads != 0) return -1;
+  if (k_dim != 128) return -4;
+  constexpr int kRowsPerBlock = 8;
+  const int threads = kRowsPerBlock * 32;
+  const int blocks =
+      (v_heads * v_dim + kRowsPerBlock - 1) / kRowsPerBlock;
+  recurrent_verify_kernel<false, false, false><<<blocks, threads, 0, stream>>>(
+      static_cast<float*>(state), nullptr, static_cast<const Storage*>(q),
+      static_cast<const Storage*>(k),
+      static_cast<const Storage*>(v), static_cast<const float*>(decay),
+      static_cast<const float*>(beta), static_cast<Storage*>(output),
+      nullptr, tokens, v_heads, k_heads, v_dim,
+      k_dim, q_row_stride, k_row_stride, v_row_stride);
+  return cudaGetLastError() == cudaSuccess ? 0 : -3;
+}
+
+#endif
+
 int gdn_recurrent_verify_from_source(void* state, const void* source, const void* q, const void* k,
                          const void* v, const void* decay, const void* beta,
                          void* output, void* checkpoints, int tokens,
@@ -1497,13 +1669,32 @@ int gdn_causal_conv_verify(void* window, const void* input,
       kernel_width > 8) return -1;
   const int threads = 256;
   const int blocks = (channels + threads - 1) / threads;
-  causal_conv_verify_kernel<<<blocks, threads, 0, stream>>>(
+  causal_conv_verify_kernel<><<<blocks, threads, 0, stream>>>(
       static_cast<ConvStorage*>(window), static_cast<const Storage*>(input),
       static_cast<const Storage*>(weight),
       static_cast<Storage*>(output), static_cast<ConvStorage*>(checkpoints),
       tokens, channels, kernel_width);
   return cudaGetLastError() == cudaSuccess ? 0 : -2;
 }
+
+#if APXINF_STORAGE_FP16
+int gdn_causal_conv_scan(void* window, const void* input,
+                           const void* weight, void* output,
+                           int tokens, int channels,
+                           int kernel_width, cudaStream_t stream) {
+  if (tokens <= 0 || tokens > 63 || channels <= 0 || kernel_width <= 0 ||
+      kernel_width > 8) return -1;
+  const int threads = 256;
+  const int blocks = (channels + threads - 1) / threads;
+  causal_conv_verify_kernel<false><<<blocks, threads, 0, stream>>>(
+      static_cast<ConvStorage*>(window), static_cast<const Storage*>(input),
+      static_cast<const Storage*>(weight),
+      static_cast<Storage*>(output), nullptr,
+      tokens, channels, kernel_width);
+  return cudaGetLastError() == cudaSuccess ? 0 : -2;
+}
+
+#endif
 
 int gdn_l2_normalize_heads(void* data, int heads, int head_dim, float epsilon,
                            cudaStream_t stream) {

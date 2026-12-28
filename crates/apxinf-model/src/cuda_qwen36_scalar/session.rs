@@ -3,7 +3,7 @@
 use super::architecture::MixerKind;
 use super::decoder::{
     DecoderOutput, DecoderPhase, DecoderScratch, FullAttentionBackend, HiddenSelection,
-    LogitsSelection, Qwen35DecodePhase, Qwen35Decoder,
+    LogitsSelection, PrefillExecution, Qwen35DecodePhase, Qwen35Decoder,
 };
 use super::device_weights::{DeviceMixerWeights, Qwen35DeviceWeights};
 use super::forward::GdnState;
@@ -11,6 +11,7 @@ use apxinf_core::{Error, Result};
 use apxinf_cuda_new::CudaContext;
 
 pub struct Qwen35Session<B: FullAttentionBackend> {
+    prefill_execution: Option<PrefillExecution>,
     committed_decode_phases: Option<Vec<Qwen35DecodePhase>>,
     decode_scratch: DecoderScratch,
     attention: B,
@@ -68,6 +69,7 @@ impl<B: FullAttentionBackend> Qwen35Session<B> {
             committed_attention,
             decode_scratch: decoder.allocate_decode_scratch(ctx)?,
             committed_decode_phases: None,
+            prefill_execution: None,
             capacity,
             position: 0,
         };
@@ -120,27 +122,34 @@ impl<B: FullAttentionBackend> Qwen35Session<B> {
             self.reset(ctx)?;
         }
         self.position = 0;
-        let output = decoder.run(
-            ctx,
-            weights,
-            &mut self.attention,
-            &mut self.committed_attention,
-            &self.committed_gdn,
-            tokens,
-            start,
-            DecoderPhase::Prefill,
-            if all {
-                LogitsSelection::All
-            } else {
-                LogitsSelection::Last
-            },
-            if all {
-                HiddenSelection::All
-            } else {
-                HiddenSelection::Last
-            },
-            None,
-        )?;
+        let output = if all {
+            self.prefill_execution = None;
+            decoder.run(
+                ctx,
+                weights,
+                &mut self.attention,
+                &mut self.committed_attention,
+                &self.committed_gdn,
+                tokens,
+                start,
+                DecoderPhase::Prefill,
+                LogitsSelection::All,
+                HiddenSelection::All,
+                None,
+            )?
+        } else {
+            decoder.run_prefill_reusing(
+                ctx,
+                weights,
+                &mut self.attention,
+                &mut self.committed_attention,
+                &self.committed_gdn,
+                tokens,
+                start,
+                None,
+                &mut self.prefill_execution,
+            )?
+        };
         ctx.synchronize().map_err(Error::Cuda)?;
         self.position = output.end_position;
         Ok(output)
@@ -210,18 +219,10 @@ impl Qwen35Session<super::attention_backend::Qwen35Fp8AttentionBackend> {
         self.reset(ctx)?;
         self.attention
             .set_image_positions(Some(std::rc::Rc::new(positions)));
-        let result = decoder.run(
-            ctx,
-            weights,
-            &mut self.attention,
-            &mut self.committed_attention,
-            &self.committed_gdn,
-            tokens,
-            0,
-            DecoderPhase::Prefill,
-            LogitsSelection::Last,
-            HiddenSelection::Last,
-            Some(embeddings),
+        let result = decoder.run_prefill_reusing(
+            ctx, weights, &mut self.attention, &mut self.committed_attention,
+            &self.committed_gdn, tokens, 0, Some(embeddings),
+            &mut self.prefill_execution,
         );
         let sync = ctx.synchronize().map_err(Error::Cuda);
         if result.is_err() || sync.is_err() {

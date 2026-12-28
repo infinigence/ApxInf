@@ -40,3 +40,9 @@ extern "C" apxinf_status_t apxinf_moe_edge_nvfp4_storage_f16(
     const apxinf_moe_edge_nvfp4_bindings_t*) {
   return apxinf::framework::abi_boundary([] { unsupported(); });
 }
+
+extern "C" apxinf_status_t apxinf_moe_edge_nvfp4_concurrent_storage_f16(
+    apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t* spec,
+    const apxinf_moe_edge_nvfp4_bindings_t* bindings) {
+  return apxinf_moe_edge_nvfp4_storage_f16(runtime, spec, bindings);
+}

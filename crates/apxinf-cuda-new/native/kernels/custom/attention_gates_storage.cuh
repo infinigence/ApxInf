@@ -4,6 +4,9 @@
 #include "attention_gates.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
+#include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -92,6 +95,47 @@ __global__ void apply_output_gate_vector_kernel(uint4* __restrict__ data,const u
   for(int i=index*8;i<count;++i)d[i]=output_gate_value(d[i],g[i]);
  }
 }
+// Retain the in-place FP16 result and quantize that rounded value, exactly
+// as a separate static E4M3 activation quantizer would do.
+__global__ void apply_output_gate_quantized_kernel(
+    uint4* __restrict__ output, const uint4* __restrict__ gate,
+    uint64_t* __restrict__ quantized, int vectors, float inverse_scale) {
+  int index = blockIdx.x * blockDim.x + threadIdx.x;
+  if (index >= vectors) return;
+  uint4 a = output[index], b = gate[index], out;
+  uint64_t packed = 0;
+  auto* av = reinterpret_cast<const __half*>(&a);
+  auto* bv = reinterpret_cast<const __half*>(&b);
+  auto* ov = reinterpret_cast<__half*>(&out);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    __half h = output_gate_value(av[i], bv[i]);
+    ov[i] = h;
+    packed |= uint64_t(__nv_cvt_float_to_fp8(
+        __half2float(h) * inverse_scale, __NV_SATFINITE, __NV_E4M3)) << (8 * i);
+  }
+  output[index] = out;
+  quantized[index] = packed;
+}
+__device__ __forceinline__ float head_norm_warp_sum(float value) {
+  for(int offset=16;offset>0;offset>>=1)
+    value += __shfl_down_sync(0xffffffffu,value,offset);
+  return value;
+}
+__global__ void split_query_gate_norm_kernel(const __half* __restrict__ fused,const __half* __restrict__ weight,__half* __restrict__ output,__half* __restrict__ gate,int rows,float epsilon){
+ int lane=threadIdx.x%32,row=blockIdx.x*4+threadIdx.x/32;if(row>=rows)return;
+ float values[8],sums[8];
+ #pragma unroll
+ for(int i=0;i<8;i++){values[i]=__half2float(fused[(size_t)row*512+i*32+lane]);sums[i]=values[i]*values[i];gate[(size_t)row*256+i*32+lane]=fused[(size_t)row*512+256+i*32+lane];}
+ #pragma unroll
+ for(int i=0;i<8;i++)sums[i]=head_norm_warp_sum(sums[i]);
+ float total=0;
+ #pragma unroll
+ for(int i=0;i<8;i++){float partial=__shfl_sync(0xffffffff,sums[i],0);if(lane==i)total=partial;}
+ total=head_norm_warp_sum(total);total=__shfl_sync(0xffffffff,total,0);float scale=rsqrtf(total/256.f+epsilon);
+ #pragma unroll
+ for(int i=0;i<8;i++){float normalized=__half2float(__float2half_rn(values[i]*scale));float gain=__half2float(__float2half_rn(1.f+__half2float(weight[i*32+lane])));output[(size_t)row*256+i*32+lane]=__float2half_rn(normalized*gain);}
+}
 #endif
 
 }  // namespace
@@ -111,8 +155,10 @@ int split_query_and_gate(const void* fused, void* query, void* gate,
       cudaDeviceProp properties{};
       if (cudaGetDevice(&device) != cudaSuccess ||
           cudaGetDeviceProperties(&properties, device) != cudaSuccess) return -2;
-      if (properties.major == 10 && properties.minor == 1 &&
-          properties.multiProcessorCount == 14) {
+      if ((properties.major == 10 && properties.minor == 1 &&
+           properties.multiProcessorCount == 14) ||
+          (properties.major == 11 && properties.minor == 0 &&
+           properties.multiProcessorCount == 20)) {
         const int vectors = 4096 * 16 * 256 / 8;
         split_query_and_gate_vector_kernel<<<(vectors + 255) / 256, 256, 0, stream>>>(
             static_cast<const uint4*>(fused), static_cast<uint4*>(query),
@@ -132,6 +178,33 @@ int split_query_and_gate(const void* fused, void* query, void* gate,
   return cudaGetLastError() == cudaSuccess ? 0 : -2;
 }
 
+#if APXINF_STORAGE_FP16
+int split_query_and_gate_norm(const void* fused, const void* weight,
+                              void* query, void* gate, int rows,
+                              float epsilon, cudaStream_t stream) {
+  if (!fused || !weight || !query || !gate || rows <= 0 ||
+      !std::isfinite(epsilon) || epsilon <= 0.0f) return -1;
+  split_query_gate_norm_kernel<<<(rows - 1) / 4 + 1, 128, 0, stream>>>(
+      static_cast<const __half*>(fused), static_cast<const __half*>(weight),
+      static_cast<__half*>(query), static_cast<__half*>(gate), rows, epsilon);
+  return cudaGetLastError() == cudaSuccess ? 0 : -2;
+}
+
+int apply_output_gate_quantized(void* data, const void* gate, void* quantized,
+                                long long count, float scale,
+                                cudaStream_t stream) {
+  if (!data || !gate || !quantized || count <= 0 || count > INT_MAX ||
+      count % 8 != 0 || !std::isfinite(scale) || scale <= 0.0f ||
+      ((reinterpret_cast<uintptr_t>(data) | reinterpret_cast<uintptr_t>(gate)) & 15u) ||
+      (reinterpret_cast<uintptr_t>(quantized) & 7u)) return -1;
+  int vectors = static_cast<int>(count / 8);
+  apply_output_gate_quantized_kernel<<<(vectors + 255) / 256, 256, 0, stream>>>(
+      static_cast<uint4*>(data), static_cast<const uint4*>(gate),
+      static_cast<uint64_t*>(quantized), vectors, 1.0f / scale);
+  return cudaGetLastError() == cudaSuccess ? 0 : -2;
+}
+#endif
+
 int apply_output_gate(void* data, const void* gate, long long count,
                       cudaStream_t stream) {
   if (count <= 0) return -1;
@@ -145,8 +218,10 @@ int apply_output_gate(void* data, const void* gate, long long count,
       cudaDeviceProp properties{};
       if (cudaGetDevice(&device) != cudaSuccess ||
           cudaGetDeviceProperties(&properties, device) != cudaSuccess) return -2;
-      if (properties.major == 10 && properties.minor == 1 &&
-          properties.multiProcessorCount == 14) {
+      if ((properties.major == 10 && properties.minor == 1 &&
+           properties.multiProcessorCount == 14) ||
+          (properties.major == 11 && properties.minor == 0 &&
+           properties.multiProcessorCount == 20)) {
         const int elements = 4096 * 16 * 256;
         apply_output_gate_vector_kernel<<<((elements + 7) / 8 + 255) / 256, 256, 0, stream>>>(
             static_cast<uint4*>(data), static_cast<const uint4*>(gate), elements);

@@ -97,6 +97,23 @@ pub(crate) fn add_shared(ctx: &CudaContext, normalized: NormalizedAddShared) -> 
     }
 }
 
+pub(crate) fn add_shared_residual(ctx: &CudaContext, normalized: NormalizedAddShared) -> Result<()> {
+    crate::workspace::validate_capture_target(
+        ctx.device_id(),
+        normalized.bindings.stream as usize,
+    )?;
+    for buffer in &normalized.storage {
+        crate::workspace::retain_buffer(buffer);
+    }
+    unsafe {
+        status::check(abi::apxinf_moe_add_shared_residual(
+            ctx.runtime(),
+            &normalized.spec,
+            &normalized.bindings,
+        ))
+    }
+}
+
 pub(crate) fn nvfp4_experts(ctx: &CudaContext, normalized: NormalizedNvfp4Experts) -> Result<()> {
     crate::workspace::validate_capture_target(
         ctx.device_id(),
@@ -136,12 +153,40 @@ fn edge_nvfp4_scheduled(
     }
     unsafe {
         let execute = if normalized.spec.dtype == 1 {
-            abi::apxinf_moe_edge_nvfp4_storage_f16
+            if concurrent {
+                abi::apxinf_moe_edge_nvfp4_concurrent_storage_f16
+            } else {
+                abi::apxinf_moe_edge_nvfp4_storage_f16
+            }
         } else if concurrent {
             abi::apxinf_moe_edge_nvfp4_concurrent
         } else {
             abi::apxinf_moe_edge_nvfp4
         };
         status::check(execute(ctx.runtime(), &normalized.spec, &normalized.bindings))
+    }
+}
+
+pub(crate) fn edge_nvfp4_expanded(ctx: &CudaContext, normalized: NormalizedEdgeNvfp4) -> Result<()> {
+    crate::workspace::validate_capture_target(ctx.device_id(), normalized.bindings.stream as usize)?;
+    for buffer in &normalized.storage { crate::workspace::retain_buffer(buffer); }
+    unsafe { status::check(abi::apxinf_moe_edge_nvfp4_expanded_storage_f16(
+        ctx.runtime(), &normalized.spec, &normalized.bindings)) }
+}
+
+pub(crate) fn reduce_shared_residual(ctx: &CudaContext, normalized: NormalizedAddShared) -> Result<()> {
+    crate::workspace::validate_capture_target(
+        ctx.device_id(),
+        normalized.bindings.stream as usize,
+    )?;
+    for buffer in &normalized.storage {
+        crate::workspace::retain_buffer(buffer);
+    }
+    unsafe {
+        status::check(abi::apxinf_moe_reduce_shared_residual(
+            ctx.runtime(),
+            &normalized.spec,
+            &normalized.bindings,
+        ))
     }
 }

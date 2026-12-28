@@ -685,6 +685,7 @@ fn main() {
         "cache/ops.cpp",
         "code2wav/ops.cpp",
         "pointwise/fixed_bf16.cu",
+        "pointwise/prefill_f16.cpp",
         "activation/fixed_bf16.cu",
         "activation/fixed_decode.cu",
         "activation/fixed_f16.cu",
@@ -811,6 +812,9 @@ fn main() {
     let attention_kernel_root = native.join("kernels/attention");
     let mut cutlass_sources = Vec::new();
     let mut sm110_sources = Vec::new();
+    if edge_nvfp4_moe && native_sm110 {
+        sm110_sources.push(native.join("kernels/edge_nvfp4_moe/quantize_f16_sm110a.cu"));
+    }
     let mut cutlass_sm87_sources = Vec::new();
     let mut cutlass_sm89_sources = Vec::new();
     if selection
@@ -1170,6 +1174,9 @@ fn main() {
         }
         if native_sm110 {
             command.arg("-DAPXINF_SEGMENTED_ATTENTION_SM110=1");
+        }
+        if edge_nvfp4_moe && native_sm110 {
+            command.arg("-DAPXINF_NATIVE_FP4_PACKING=1");
         }
         if edge_nvfp4_moe
             && matches!(

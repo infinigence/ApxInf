@@ -708,6 +708,24 @@ unsafe extern "C" {
         v_row_stride: i64,
         stream: CudaStream,
     ) -> i32;
+    pub(crate) fn apxinf_gdn_recurrent_scan_storage_f16(
+        state: *mut c_void,
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        decay: *const c_void,
+        beta: *const c_void,
+        output: *mut c_void,
+        tokens: i64,
+        v_heads: i64,
+        k_heads: i64,
+        v_dim: i64,
+        k_dim: i64,
+        q_row_stride: i64,
+        k_row_stride: i64,
+        v_row_stride: i64,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn apxinf_gdn_recurrent_verify_from_source_storage_f16(
         state: *mut c_void,
         source: *const c_void,
@@ -765,6 +783,16 @@ unsafe extern "C" {
         weight: *const c_void,
         output: *mut c_void,
         checkpoints: *mut c_void,
+        tokens: i64,
+        channels: i64,
+        kernel_width: i64,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn apxinf_gdn_causal_conv_scan_storage_f16(
+        window: *mut c_void,
+        input: *const c_void,
+        weight: *const c_void,
+        output: *mut c_void,
         tokens: i64,
         channels: i64,
         kernel_width: i64,

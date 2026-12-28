@@ -645,6 +645,99 @@ impl Qwen35Decoder {
         }
     }
 
+    /// Reuse only the most recent ordinary prompt profile. This is an eager
+    /// traversal on every call: prepare reuses matching native bindings and can
+    /// prepare changed attention positions without capturing stateful work.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_prefill_reusing<B: FullAttentionBackend>(
+        &self,
+        ctx: &CudaContext,
+        weights: &Qwen35DeviceWeights,
+        attention: &mut B,
+        attention_caches: &mut [B::Cache],
+        gdn_states: &[GdnState],
+        token_ids: &[u32],
+        start_position: usize,
+        embeddings: Option<&Tensor>,
+        cached: &mut Option<PrefillExecution>,
+    ) -> Result<DecoderOutput> {
+        let capacity = if token_ids.len() > super::MAX_BATCH_ROWS
+            && (self.thor_dynamic_fp8_decode || self.thor_bf16_decode_graphs
+                || self.storage == DType::F16)
+            && ExecutionSession::can_start()
+        {
+            attention.prefill_execution_session_capacity()
+        } else {
+            None
+        };
+        let Some(capacity) = capacity else {
+            *cached = None;
+            return self.run(ctx, weights, attention, attention_caches, gdn_states,
+                token_ids, start_position, DecoderPhase::Prefill,
+                LogitsSelection::Last, HiddenSelection::Last, embeddings);
+        };
+        self.validate_weights(weights)?;
+        self.validate_call(attention_caches.len(), gdn_states.len(), token_ids,
+            start_position, DecoderPhase::Prefill)?;
+        let device = ctx.device_id();
+        let stream = ctx.stream().handle() as usize;
+        let weight_id = weights as *const Qwen35DeviceWeights as usize;
+        let matches = cached.as_ref().is_some_and(|entry| {
+            entry.scratch.tokens == token_ids.len() && entry.device == device
+                && entry.stream == stream && entry.weights == weight_id
+                && entry.scratch.hidden.dtype() == self.storage
+                && entry.scratch.hidden_size == self.architecture.hidden_size
+                && entry.scratch.vocab_size == self.architecture.vocab_size
+                && entry.session.workspace().capacity() == capacity
+        });
+        if !matches {
+            // Retire before allocating the replacement, bounding retained prompt
+            // memory to one shape rather than all lengths seen by the session.
+            *cached = None;
+            let moe = self.architecture.layers[0].moe;
+            *cached = Some(PrefillExecution {
+                session: ExecutionSession::with_provider_workspace(
+                    apxinf_cuda_new::GraphWorkspace::new(capacity, device)?,
+                    apxinf_cuda_new::ProviderWorkspace::default(),
+                ).retire_stale_bindings(),
+                scratch: DecoderScratch::new(ctx, self.storage, token_ids.len(),
+                    self.architecture.hidden_size, self.architecture.vocab_size,
+                    moe.experts, moe.experts_per_token, moe.expert_intermediate_size,
+                    LogitsSelection::Last, HiddenSelection::Last)?,
+                device,
+                stream,
+                weights: weight_id,
+            });
+        }
+        let entry = cached.as_mut().expect("prefill profile was just installed");
+        let result = entry.session.prepare(|| {
+            entry.scratch.write_token_ids(ctx, token_ids)?;
+            self.run_after_token_ids(ctx, weights, attention, attention_caches,
+                gdn_states, None, start_position, DecoderPhase::Prefill,
+                LogitsSelection::Last, HiddenSelection::Last, &mut entry.scratch,
+                None, None, embeddings)
+        });
+        // Drain failures before dropping native executions and their storage.
+        let synchronized = ctx.synchronize().map_err(Error::Cuda);
+        let mut output = match (result, synchronized) {
+            (Ok(output), Ok(())) => output,
+            (Err(error), _) | (_, Err(error)) => {
+                *cached = None;
+                return Err(error);
+            }
+        };
+        // Ordinary prefill outputs own stable storage, unlike session decode
+        // views. Do not expose the cached scratch to subsequent prompt writes.
+        let logits = zeros(ctx, output.logits.shape().dims().to_vec(), self.storage)?;
+        let hidden = zeros(ctx, output.hidden_states.shape().dims().to_vec(), self.storage)?;
+        transfers::copy_cuda_to_cuda(ctx, &output.logits, &logits)?;
+        transfers::copy_cuda_to_cuda(ctx, &output.hidden_states, &hidden)?;
+        ctx.synchronize().map_err(Error::Cuda)?;
+        output.logits = logits;
+        output.hidden_states = hidden;
+        Ok(output)
+    }
+
     /// Allocate the one-row scratch bank reused by ordinary session decode.
     /// It is intentionally separate from variable prompt and MTP verification
     /// scratch so a large call does not permanently pin its buffers.
@@ -1080,13 +1173,11 @@ impl Qwen35Decoder {
                                 .gdn
                                 .decode_core(ctx, gdn, state, &scratch.normalized)?;
                             scratch.gdn.finish_decode_projection(ctx, gdn)?;
-                            ops::add_into(ctx, scratch.gdn.output(), &scratch.hidden)?;
-                            run_decode_moe_tail(ctx, resident, scratch, self.rms_norm_eps)
+                            run_decode_gdn_moe_tail(ctx, resident, scratch, self.rms_norm_eps)
                         } else if parallel_gdn {
                             scratch.gdn.decode_prepared_core(ctx, gdn, state)?;
                             scratch.gdn.finish_decode_projection(ctx, gdn)?;
-                            ops::add_into(ctx, scratch.gdn.output(), &scratch.hidden)?;
-                            run_decode_moe_tail(ctx, resident, scratch, self.rms_norm_eps)
+                            run_decode_gdn_moe_tail(ctx, resident, scratch, self.rms_norm_eps)
                         } else if graph_gdn_moe {
                             run_decode_moe_tail(ctx, resident, scratch, self.rms_norm_eps)
                         } else {
@@ -1195,8 +1286,7 @@ impl Qwen35Decoder {
                                 &scratch.normalized,
                             )?;
                             scratch.gdn.finish_decode_projection(ctx, gdn)?;
-                            ops::add_into(ctx, scratch.gdn.output(), &scratch.hidden)?;
-                            run_decode_moe_tail(ctx, resident, scratch, self.rms_norm_eps)
+                            run_decode_gdn_moe_tail(ctx, resident, scratch, self.rms_norm_eps)
                         } else {
                             scratch
                                 .gdn
@@ -1413,7 +1503,8 @@ impl Qwen35Decoder {
         let time_verify_layers =
             std::env::var("APXINF_QWEN35_VERIFY_LAYER_TIMING").as_deref() == Ok("1");
         let fuse_prefill_residual = phase == DecoderPhase::Prefill
-            && tokens == 4096
+            && tokens > 4
+            && (tokens == 4096 || scratch.hidden.dtype() == DType::F16)
             && self.architecture.hidden_size == 2048
             && decode_phases.is_none()
             && verify_phases.is_none()
@@ -1522,8 +1613,7 @@ impl Qwen35Decoder {
                                 .run(|| {
                                     scratch.gdn.decode_prepared_core(ctx, gdn, state)?;
                                     scratch.gdn.finish_decode_projection(ctx, gdn)?;
-                                    ops::add_into(ctx, scratch.gdn.output(), &scratch.hidden)?;
-                                    run_decode_moe_tail(ctx, resident, scratch, self.rms_norm_eps)
+                                    run_decode_gdn_moe_tail(ctx, resident, scratch, self.rms_norm_eps)
                                 })
                                 .map_err(|error| {
                                     layer_error(layer.index, "parallel prepared GDN layer", error)
@@ -1545,8 +1635,7 @@ impl Qwen35Decoder {
                                         &scratch.normalized,
                                     )?;
                                     scratch.gdn.finish_decode_projection(ctx, gdn)?;
-                                    ops::add_into(ctx, scratch.gdn.output(), &scratch.hidden)?;
-                                    run_decode_moe_tail(ctx, resident, scratch, self.rms_norm_eps)
+                                    run_decode_gdn_moe_tail(ctx, resident, scratch, self.rms_norm_eps)
                                 })
                                 .map_err(|error| {
                                     layer_error(layer.index, "prepared GDN layer", error)
@@ -1814,6 +1903,16 @@ impl Qwen35Decoder {
         }
         Ok(())
     }
+}
+
+// One replaceable variable-length profile. Native executions retain their bound
+// tensors and provider workspace; the session is dropped before scratch.
+pub(super) struct PrefillExecution {
+    session: ExecutionSession,
+    scratch: DecoderScratch,
+    device: usize,
+    stream: usize,
+    weights: usize,
 }
 
 pub(super) struct DecoderScratch {
@@ -2161,6 +2260,21 @@ fn run_verify_moe_tail(
     run_moe_from_normalized(ctx, resident, scratch)
 }
 
+// Preserve the rounded mixer residual and RMSNorm boundary while sharing a launch.
+fn run_decode_gdn_moe_tail(
+    ctx: &CudaContext,
+    resident: &DeviceLayerWeights,
+    scratch: &mut DecoderScratch,
+    rms_norm_eps: f32,
+) -> Result<()> {
+    if verify_fuses_residual_norm(scratch) {
+        run_verify_moe_tail(ctx, resident, scratch, rms_norm_eps)
+    } else {
+        ops::add_into(ctx, scratch.gdn.output(), &scratch.hidden)?;
+        run_decode_moe_tail(ctx, resident, scratch, rms_norm_eps)
+    }
+}
+
 fn run_decode_moe_tail(
     ctx: &CudaContext,
     resident: &DeviceLayerWeights,
@@ -2182,8 +2296,7 @@ fn run_moe_from_normalized(
     resident: &DeviceLayerWeights,
     scratch: &mut DecoderScratch,
 ) -> Result<()> {
-    scratch.moe.run(ctx, &resident.moe, &scratch.normalized)?;
-    ops::add_into(ctx, scratch.moe.output(), &scratch.hidden)
+    scratch.moe.run_add_residual(ctx, &resident.moe, &scratch.normalized, &scratch.hidden)
 }
 
 fn selected_rows(tokens: usize, selection: LogitsSelection) -> usize {

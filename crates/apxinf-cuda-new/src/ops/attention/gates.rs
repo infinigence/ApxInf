@@ -239,3 +239,50 @@ pub fn apply_output_gate(ctx: &CudaContext, args: OutputGateArgs<'_>) -> Result<
         },
     )
 }
+
+/// Apply the dense FP16 sigmoid gate and quantize its rounded result to E4M3.
+pub fn apply_output_gate_quantized_f16(
+    ctx: &CudaContext, data: &Tensor, gate: &Tensor, quantized: &Tensor, scale: f32,
+) -> Result<()> {
+    let dims = data.shape().dims();
+    let count = dims.iter().try_fold(1usize, |n, &d| n.checked_mul(d))
+        .ok_or_else(|| invalid("gate element count overflow"))?;
+    if dims.is_empty() || dims.contains(&0) || count % 8 != 0
+        || count > i32::MAX as usize || !scale.is_finite() || scale <= 0.0 {
+        return Err(invalid("invalid quantized FP16 output gate geometry or scale"));
+    }
+    let db = tensor_storage(ctx, data, DType::F16, dims)?;
+    let gb = tensor_storage(ctx, gate, DType::F16, dims)?;
+    let qb = tensor_storage(ctx, quantized, DType::F8E4M3, dims)?;
+    if (db.ptr() as usize | gb.ptr() as usize) & 15 != 0 || qb.ptr() as usize & 7 != 0 {
+        return Err(invalid("quantized FP16 output gate requires vector alignment"));
+    }
+    if crate::workspace::is_measurement() { return Ok(()); }
+    unsafe { status::check(abi::apxinf_attention_gate_quantized_f16(
+        ctx.runtime(), db.ptr(), gb.ptr(), qb.ptr(), count as i64, scale,
+        ctx.stream().handle(),
+    )) }
+}
+
+/// Split a projected FP16 query/gate and normalize each 256-wide query head.
+pub fn split_query_and_gate_norm_f16(
+    ctx: &CudaContext, fused: &Tensor, weight: &Tensor,
+    query: &Tensor, gate: &Tensor, epsilon: f32,
+) -> Result<()> {
+    let dims = query.shape().dims();
+    if dims.len() != 3 || dims.contains(&0) || dims[2] != 256
+        || !epsilon.is_finite() || epsilon <= 0.0 {
+        return Err(invalid("split query normalization requires 256-wide heads"));
+    }
+    let rows = dims[0].checked_mul(dims[1]).and_then(|n| i32::try_from(n).ok())
+        .ok_or_else(|| invalid("query head count exceeds i32"))?;
+    let fb = tensor_storage(ctx, fused, DType::F16, &[dims[0], dims[1], 512])?;
+    let wb = tensor_storage(ctx, weight, DType::F16, &[256])?;
+    let qb = tensor_storage(ctx, query, DType::F16, dims)?;
+    let gb = tensor_storage(ctx, gate, DType::F16, dims)?;
+    if crate::workspace::is_measurement() { return Ok(()); }
+    unsafe { status::check(abi::apxinf_attention_split_gate_norm_f16(
+        ctx.runtime(), fb.ptr(), wb.ptr(), qb.ptr(), gb.ptr(), rows, epsilon,
+        ctx.stream().handle(),
+    )) }
+}

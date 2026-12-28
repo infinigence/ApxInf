@@ -79,6 +79,33 @@ extern "C" apxinf_status_t apxinf_gdn_recurrent_verify_storage_f16(
   });
 }
 
+extern "C" apxinf_status_t apxinf_gdn_recurrent_scan_storage_f16(
+    void* state, const void* q, const void* k, const void* v,
+    const void* decay, const void* beta, void* output,
+    int64_t tokens, int64_t v_heads, int64_t k_heads, int64_t v_dim,
+    int64_t k_dim, int64_t q_row_stride, int64_t k_row_stride,
+    int64_t v_row_stride, apxinf_cuda_stream_t stream) {
+  return abi_boundary([&] {
+    if (state == nullptr || q == nullptr || k == nullptr || v == nullptr ||
+        decay == nullptr || beta == nullptr || output == nullptr ||
+        !extent(tokens) || tokens > 63 || !extent(v_heads) ||
+        !extent(k_heads) || !extent(v_dim) || !extent(k_dim) ||
+        !extent(q_row_stride) || !extent(k_row_stride) ||
+        !extent(v_row_stride)) {
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                    "invalid GDN recurrent verify arguments");
+    }
+    check(apxinf::cuda_new::gdn_ops_f16::gdn_recurrent_scan(
+              state, q, k, v, decay, beta, output,
+              static_cast<int>(tokens), static_cast<int>(v_heads),
+              static_cast<int>(k_heads), static_cast<int>(v_dim),
+              static_cast<int>(k_dim), static_cast<int>(q_row_stride),
+              static_cast<int>(k_row_stride), static_cast<int>(v_row_stride),
+              static_cast<cudaStream_t>(stream)),
+          "GDN recurrent verify");
+  });
+}
+
 extern "C" apxinf_status_t apxinf_gdn_recurrent_verify_from_source_storage_f16(
     void* state, const void* source, const void* q, const void* k, const void* v,
     const void* decay, const void* beta, void* output, void* checkpoints,
@@ -177,6 +204,26 @@ extern "C" apxinf_status_t apxinf_gdn_causal_conv_verify_storage_f16(
     }
     check(apxinf::cuda_new::gdn_ops_f16::gdn_causal_conv_verify(
               window, input, weight, output, checkpoints,
+              static_cast<int>(tokens), static_cast<int>(channels),
+              static_cast<int>(kernel_width),
+              static_cast<cudaStream_t>(stream)),
+          "GDN conv verify");
+  });
+}
+
+extern "C" apxinf_status_t apxinf_gdn_causal_conv_scan_storage_f16(
+    void* window, const void* input, const void* weight, void* output,
+     int64_t tokens, int64_t channels,
+    int64_t kernel_width, apxinf_cuda_stream_t stream) {
+  return abi_boundary([&] {
+    if (window == nullptr || input == nullptr || weight == nullptr ||
+        output == nullptr || !extent(tokens) || tokens > 63 ||
+        !extent(channels) || !extent(kernel_width)) {
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                    "invalid GDN conv verify arguments");
+    }
+    check(apxinf::cuda_new::gdn_ops_f16::gdn_causal_conv_scan(
+              window, input, weight, output,
               static_cast<int>(tokens), static_cast<int>(channels),
               static_cast<int>(kernel_width),
               static_cast<cudaStream_t>(stream)),

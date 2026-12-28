@@ -151,6 +151,76 @@ pub(crate) fn gdn_recurrent_verify(
     }
 }
 
+pub(crate) fn gdn_recurrent_scan(
+    ctx: &CudaContext,
+    state: &Tensor,
+    fused_qkv: &Tensor,
+    decay: &Tensor,
+    beta: &Tensor,
+    output: &Tensor,
+    tokens: usize,
+    v_heads: usize,
+    k_heads: usize,
+    offsets: [usize; 3],
+    row_width: usize,
+) -> Result<()> {
+    let storage = super::mlp::storage_dtype(fused_qkv)?;
+    let state_dims = state.shape().dims().to_vec();
+    if state_dims.len() != 3 {
+        return Err(invalid("GDN state must be [v_heads, v_dim, k_dim]"));
+    }
+    let (state_heads, v_dim, k_dim) = (state_dims[0], state_dims[1], state_dims[2]);
+    if tokens == 0 || k_heads == 0 || state_heads != v_heads || v_heads % k_heads != 0 {
+        return Err(invalid("invalid GDN verifier recurrence geometry"));
+    }
+    if storage != DType::F16
+        || !(2..=63).contains(&tokens)
+        || state_dims != [32, 128, 128]
+        || k_heads != 16
+        || v_heads != 32
+        || row_width != 8192
+        || offsets != [0, 2048, 4096]
+    {
+        return Err(invalid(
+            "FP16 tail scan requires2..63 rows and Qwen GDN geometry",
+        ));
+    }
+    let [q_offset, k_offset, v_offset] = offsets;
+    if q_offset + k_heads * k_dim > row_width
+        || k_offset + k_heads * k_dim > row_width
+        || v_offset + v_heads * v_dim > row_width
+    {
+        return Err(invalid("GDN verifier QKV offsets run past the fused row"));
+    }
+    let state_buffer = tensor_storage(ctx, state, DType::F32, &state_dims)?;
+    let fused_buffer = tensor_storage(ctx, fused_qkv, storage, &[tokens, row_width])?;
+    let decay_buffer = tensor_storage(ctx, decay, DType::F32, &[tokens, v_heads])?;
+    let beta_buffer = tensor_storage(ctx, beta, DType::F32, &[tokens, v_heads])?;
+    let output_buffer = tensor_storage(ctx, output, storage, &[tokens, v_heads, v_dim])?;
+    let base = fused_buffer.ptr() as *const u8;
+    let element = storage.size_in_bytes();
+    unsafe {
+        status::check(abi::apxinf_gdn_recurrent_scan_storage_f16(
+            state_buffer.ptr(),
+            base.add(q_offset * element).cast(),
+            base.add(k_offset * element).cast(),
+            base.add(v_offset * element).cast(),
+            decay_buffer.ptr(),
+            beta_buffer.ptr(),
+            output_buffer.ptr(),
+            tokens as i64,
+            v_heads as i64,
+            k_heads as i64,
+            v_dim as i64,
+            k_dim as i64,
+            row_width as i64,
+            row_width as i64,
+            row_width as i64,
+            ctx.stream().handle(),
+        ))
+    }
+}
+
 /// Per-head RMSNorm followed by the swish output gate.
 pub(crate) fn gdn_gated_norm(
     ctx: &CudaContext,
@@ -337,6 +407,50 @@ pub(crate) fn gdn_causal_conv_verify(
             weight_buffer.ptr(),
             output_buffer.ptr(),
             checkpoints_buffer.ptr(),
+            tokens as i64,
+            channels as i64,
+            kernel_width as i64,
+            ctx.stream().handle(),
+        ))
+    }
+}
+
+pub(crate) fn gdn_causal_conv_scan(
+    ctx: &CudaContext,
+    window: &Tensor,
+    input: &Tensor,
+    weight: &Tensor,
+    output: &Tensor,
+    tokens: usize,
+) -> Result<()> {
+    let storage = super::mlp::storage_dtype(input)?;
+    let conv_storage = if storage == DType::F16 {
+        DType::F16
+    } else {
+        DType::F32
+    };
+    let window_dims = window.shape().dims().to_vec();
+    if window_dims.len() != 2 || tokens == 0 {
+        return Err(invalid(
+            "GDN verifier conv requires [channels, width] state",
+        ));
+    }
+    if storage != DType::F16 || !(2..=63).contains(&tokens) || window_dims != [8192, 4] {
+        return Err(invalid(
+            "FP16 tail convolution requires2..63 rows and width8192",
+        ));
+    }
+    let (channels, kernel_width) = (window_dims[0], window_dims[1]);
+    let window_buffer = tensor_storage(ctx, window, conv_storage, &window_dims)?;
+    let input_buffer = tensor_storage(ctx, input, storage, &[tokens, channels])?;
+    let weight_buffer = tensor_storage(ctx, weight, storage, &window_dims)?;
+    let output_buffer = tensor_storage(ctx, output, storage, &[tokens, channels])?;
+    unsafe {
+        status::check(abi::apxinf_gdn_causal_conv_scan_storage_f16(
+            window_buffer.ptr(),
+            input_buffer.ptr(),
+            weight_buffer.ptr(),
+            output_buffer.ptr(),
             tokens as i64,
             channels as i64,
             kernel_width as i64,

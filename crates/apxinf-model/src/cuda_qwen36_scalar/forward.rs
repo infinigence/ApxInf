@@ -414,6 +414,42 @@ impl BaseMoeScratch {
         weights: &DeviceNvfp4Moe,
         input: &Tensor,
     ) -> Result<()> {
+        self.run_impl(ctx, weights, input, None)
+    }
+
+    /// Add the rounded MoE result into a caller-owned residual.
+    pub fn run_add_residual(
+        &mut self,
+        ctx: &CudaContext,
+        weights: &DeviceNvfp4Moe,
+        input: &Tensor,
+        residual: &Tensor,
+    ) -> Result<()> {
+        if self.output.dtype() == DType::F16
+            && matches!(&weights.routed_experts, DeviceNvfp4RoutedExperts::Edge(_))
+        {
+            validate_tensor(
+                residual,
+                ctx,
+                DType::F16,
+                &[self.tokens, self.hidden],
+                "MoE residual",
+            )?;
+            let mut residual = view(residual, vec![self.tokens, self.hidden], DType::F16)?;
+            self.run_impl(ctx, weights, input, Some(&mut residual))
+        } else {
+            self.run(ctx, weights, input)?;
+            ops::add_into(ctx, &self.output, residual)
+        }
+    }
+
+    fn run_impl(
+        &mut self,
+        ctx: &CudaContext,
+        weights: &DeviceNvfp4Moe,
+        input: &Tensor,
+        mut residual: Option<&mut Tensor>,
+    ) -> Result<()> {
         let storage = self.output.dtype();
         self.validate(ctx, weights, input)?;
         let config = RoutedMoeConfig::new(self.experts, self.top_k);
@@ -427,7 +463,7 @@ impl BaseMoeScratch {
         // routed/shared FFN capture. Eager and prepare execution remain serial.
         if matches!(self.tokens, 1 | 4) {
             if let DeviceNvfp4RoutedExperts::Edge(edge) = &weights.routed_experts {
-                if self.run_edge_capture_fork(ctx, weights, edge, input)? {
+                if self.run_edge_capture_fork(ctx, weights, edge, input, residual.as_deref_mut())? {
                     return Ok(());
                 }
             }
@@ -483,13 +519,31 @@ impl BaseMoeScratch {
                     .memset_async(i32::from(byte), workspace.len(), ctx.stream())
                     .map_err(Error::Cuda)?;
             }
+            let expanded = residual.is_some() && storage == DType::F16 && self.tokens > 4;
             let mut routed_output = CudaBuffer::from_tensor(&self.assignment_output)
                 .map_err(Error::Cuda)?
-                .view(0, self.tokens * self.hidden * storage.size_in_bytes())
+                .view(
+                    0,
+                    self.tokens
+                        * self.hidden
+                        * storage.size_in_bytes()
+                        * if expanded { 8 } else { 1 },
+                )
                 .map_err(Error::Cuda)?
-                .as_tensor(Shape::new(vec![self.tokens, self.hidden]), storage)
+                .as_tensor(
+                    Shape::new(if expanded {
+                        vec![self.tokens, 8, self.hidden]
+                    } else {
+                        vec![self.tokens, self.hidden]
+                    }),
+                    storage,
+                )
                 .map_err(Error::Cuda)?;
-            ops::fused_routed_moe(
+            (if expanded {
+                ops::fused_routed_moe_expanded
+            } else {
+                ops::fused_routed_moe
+            })(
                 ctx,
                 EdgeNvfp4MoeArgs {
                     config,
@@ -521,13 +575,19 @@ impl BaseMoeScratch {
                 self.scalar_projection_order,
             )?;
             let shared_gate_logits = view(&self.shared_gate_logits, vec![self.tokens], storage)?;
-            return ops::routed_moe_add_shared(
+            return (if expanded {
+                ops::routed_moe_reduce_shared_residual
+            } else if residual.is_some() {
+                ops::routed_moe_add_shared_residual
+            } else {
+                ops::routed_moe_add_shared
+            })(
                 ctx,
                 RoutedMoeAddSharedArgs {
                     routed_output: &routed_output,
                     shared_output: &self.shared_output,
                     shared_gate_logits: &shared_gate_logits,
-                    output: &mut self.output,
+                    output: residual.unwrap_or(&mut self.output),
                 },
             );
         }
@@ -921,6 +981,7 @@ impl BaseMoeScratch {
         weights: &DeviceNvfp4Moe,
         edge: &super::device_weights::DeviceEdgeNvfp4Experts,
         input: &Tensor,
+        residual: Option<&mut Tensor>,
     ) -> Result<bool> {
         let storage = self.output.dtype();
         let config = RoutedMoeConfig::new(self.experts, self.top_k);
@@ -1008,13 +1069,17 @@ impl BaseMoeScratch {
             return Ok(false);
         }
         let shared_gate_logits = view(&self.shared_gate_logits, vec![self.tokens], storage)?;
-        ops::routed_moe_add_shared(
+        (if residual.is_some() {
+            ops::routed_moe_add_shared_residual
+        } else {
+            ops::routed_moe_add_shared
+        })(
             ctx,
             RoutedMoeAddSharedArgs {
                 routed_output: &routed_output,
                 shared_output: &self.shared_output,
                 shared_gate_logits: &shared_gate_logits,
-                output: &mut self.output,
+                output: residual.unwrap_or(&mut self.output),
             },
         )?;
         Ok(true)
@@ -1115,17 +1180,21 @@ impl BaseMoeScratch {
             .map_err(Error::Cuda)?
             .as_tensor(Shape::new(vec![self.tokens, self.intermediate]), storage)
             .map_err(Error::Cuda)?;
-        ops::block_quantize(
-            ctx,
-            ops::BlockQuantizationArgs::activation(
-                input,
-                &packed,
-                &scales,
-                weights.shared_up.input_scale,
-                NVFP4_BLOCK_SIZE,
-                ops::ScaleLayout::GemmAtom,
-            ),
-        )?;
+        // The GEMM reads packed activations and scales without modifying them.
+        // Reuse the gate quantization only for bit-identical input scales.
+        if weights.shared_gate.input_scale.to_bits() != weights.shared_up.input_scale.to_bits() {
+            ops::block_quantize(
+                ctx,
+                ops::BlockQuantizationArgs::activation(
+                    input,
+                    &packed,
+                    &scales,
+                    weights.shared_up.input_scale,
+                    NVFP4_BLOCK_SIZE,
+                    ops::ScaleLayout::GemmAtom,
+                ),
+            )?;
+        }
         let up_weight_scales = weights
             .shared_up
             .gemm_block_scales
@@ -1648,7 +1717,29 @@ impl GdnScratch {
             },
             cake: self.cake_scratch(),
         };
-        if checkpoints.is_some() {
+        let fused_output = storage == DType::F16
+            && self.tokens >= ops::QWEN35_GDN_SCAN_CHUNK
+            && self.tokens % ops::QWEN35_GDN_SCAN_CHUNK == 0
+            && checkpoints.is_none()
+            && args.cake.is_some();
+        if fused_output {
+            let quantized = view(
+                &self.fp8_output_input,
+                vec![
+                    self.tokens,
+                    ops::QWEN35_GDN_VALUE_HEADS,
+                    ops::QWEN35_GDN_HEAD_DIM,
+                ],
+                DType::F8E4M3,
+            )?;
+            ops::qwen35_gdn_prefill_quantized(
+                ctx,
+                self.tokens,
+                &args,
+                &quantized,
+                weights.out_proj.input_scale,
+            )?;
+        } else if checkpoints.is_some() {
             let source = state
                 .verify_source
                 .as_ref()
@@ -1657,7 +1748,18 @@ impl GdnScratch {
         } else {
             ops::qwen35_gdn_prefill(ctx, self.tokens, &args)?;
         }
-        self.output_projection(ctx, weights)
+        if fused_output {
+            project_static_fp8_prequantized(
+                ctx,
+                &weights.out_proj,
+                &self.fp8_output_input,
+                &mut self.output,
+                self.tokens,
+                self.scalar_projection_order,
+            )
+        } else {
+            self.output_projection(ctx, weights)
+        }
     }
 
     /// The FP16 buffers the Cake prefill kernel needs, present together or not
@@ -1685,7 +1787,7 @@ impl GdnScratch {
         normalized_hidden: &Tensor,
     ) -> Result<()> {
         self.decode_core(ctx, weights, state, normalized_hidden)?;
-        self.output_projection(ctx, weights)
+        self.finish_decode_projection(ctx, weights)
     }
 
     pub(super) fn decode_core(
@@ -1825,24 +1927,31 @@ impl GdnScratch {
             vec![ops::QWEN35_GDN_VALUE_WIDTH],
             storage,
         )?;
-        ops::qwen35_gdn_decode(
-            ctx,
-            &ops::Qwen35GdnDecodeArgs {
-                projected_qkv: &projected_qkv,
-                z: &z,
-                a: &a,
-                b: &b,
-                weights: core_weights(weights),
-                state: core_state(state),
-                scratch: ops::Qwen35GdnDecodeScratch {
-                    convolved_qkv: &convolved_qkv,
-                    decay: &decay,
-                    beta: &beta,
-                    core_output: &core_output,
-                    gated_output: &gated_output,
-                },
+        let args = ops::Qwen35GdnDecodeArgs {
+            projected_qkv: &projected_qkv,
+            z: &z,
+            a: &a,
+            b: &b,
+            weights: core_weights(weights),
+            state: core_state(state),
+            scratch: ops::Qwen35GdnDecodeScratch {
+                convolved_qkv: &convolved_qkv,
+                decay: &decay,
+                beta: &beta,
+                core_output: &core_output,
+                gated_output: &gated_output,
             },
-        )
+        };
+        if storage == DType::F16 {
+            let quantized = view(
+                &self.fp8_output_input,
+                vec![1, ops::QWEN35_GDN_VALUE_HEADS, ops::QWEN35_GDN_HEAD_DIM],
+                DType::F8E4M3,
+            )?;
+            ops::qwen35_gdn_decode_quantized(ctx, &args, &quantized, weights.out_proj.input_scale)
+        } else {
+            ops::qwen35_gdn_decode(ctx, &args)
+        }
     }
 
     pub(super) fn finish_decode_projection(
@@ -1850,7 +1959,18 @@ impl GdnScratch {
         ctx: &CudaContext,
         weights: &DeviceGdnWeights,
     ) -> Result<()> {
-        self.output_projection(ctx, weights)
+        if self.output.dtype() == DType::F16 && self.tokens == 1 {
+            project_static_fp8_prequantized(
+                ctx,
+                &weights.out_proj,
+                &self.fp8_output_input,
+                &mut self.output,
+                self.tokens,
+                self.scalar_projection_order,
+            )
+        } else {
+            self.output_projection(ctx, weights)
+        }
     }
 
     pub fn output(&self) -> &Tensor {
@@ -1879,6 +1999,21 @@ impl GdnScratch {
                 &self.fp8_qkv_input,
                 [&self.projected_qkv, &self.z],
                 [weights.in_proj_qkv.alpha, weights.in_proj_z.alpha],
+            )?;
+            self.project_ab(ctx, weights, input)
+        } else if self.tokens > 4
+            && weights.in_proj_qkv.input_scale.to_bits() == weights.in_proj_z.input_scale.to_bits()
+        {
+            // Serial prefill uses the same activation and scale for both
+            // projections. Keep the GEMMs unchanged and quantize only once.
+            self.project_decode_qkv(ctx, weights, input)?;
+            project_static_fp8_prequantized(
+                ctx,
+                &weights.in_proj_z,
+                &self.fp8_qkv_input,
+                &mut self.z,
+                self.tokens,
+                self.scalar_projection_order,
             )?;
             self.project_ab(ctx, weights, input)
         } else {

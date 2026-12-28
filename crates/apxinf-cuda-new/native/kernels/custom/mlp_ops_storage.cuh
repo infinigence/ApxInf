@@ -1316,8 +1316,10 @@ int rms_norm_bf16(const void* input, const void* weight, void* output,
       cudaDeviceProp properties{};
       if (cudaGetDevice(&device) != cudaSuccess ||
           cudaGetDeviceProperties(&properties, device) != cudaSuccess) return -2;
-      if (properties.major == 10 && properties.minor == 1 &&
-          properties.multiProcessorCount == 14) {
+      if (((properties.major == 10 && properties.minor == 1 &&
+          properties.multiProcessorCount == 14) ||
+          (properties.major == 11 && properties.minor == 0 &&
+           properties.multiProcessorCount == 20))) {
         rms_norm_head_warp_kernel<<<(rows + 3) / 4, 128, 0, stream>>>(
             static_cast<const __half*>(input),
             static_cast<const __half*>(weight), static_cast<__half*>(output),
@@ -1329,7 +1331,7 @@ int rms_norm_bf16(const void* input, const void* weight, void* output,
   const uintptr_t pointer_bits = reinterpret_cast<uintptr_t>(input) |
       reinterpret_cast<uintptr_t>(weight) | reinterpret_cast<uintptr_t>(output);
   if (width == kResidualNormWidth && epsilon == 1.0e-6f &&
-      (rows == 1 || rows == 4 || rows == kResidualNormRows) &&
+      (rows == 1 || rows >= 4) &&
       (pointer_bits & 15u) == 0) {
     rms_norm_vector_kernel<<<rows, kResidualNormThreads, 0, stream>>>(
         static_cast<const Storage*>(input), static_cast<const Storage*>(weight),
@@ -1360,7 +1362,7 @@ int add_rms_norm_bf16(const void* addend, void* residual, const void* weight,
 int add_rms_norm_rows(const void* addend, void* residual, const void* weight,
                       void* normalized, int rows, float epsilon,
                       cudaStream_t stream) {
-  if (rows < 1 || rows > 4) return -1;
+  if (rows < 1) return -1;
   add_rms_norm_kernel<<<rows, kResidualNormThreads, 0, stream>>>(
       static_cast<const Storage*>(addend), static_cast<Storage*>(residual),
       static_cast<const Storage*>(weight), static_cast<Storage*>(normalized),

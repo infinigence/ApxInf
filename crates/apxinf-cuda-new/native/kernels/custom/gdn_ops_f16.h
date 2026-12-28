@@ -30,6 +30,12 @@ int gdn_recurrent_verify(void* state, const void* q, const void* k,
                          int v_heads, int k_heads, int v_dim, int k_dim,
                          int q_row_stride, int k_row_stride,
                          int v_row_stride, cudaStream_t stream);
+int gdn_recurrent_scan(void* state, const void* q, const void* k,
+                         const void* v, const void* decay, const void* beta,
+                         void* output,  int tokens,
+                         int v_heads, int k_heads, int v_dim, int k_dim,
+                         int q_row_stride, int k_row_stride,
+                         int v_row_stride, cudaStream_t stream);
 
 // Readonly source supplies the initial recurrent state. Only the first T-1
 // checkpoints are written; the final live state remains authoritative.
@@ -67,6 +73,10 @@ int gdn_causal_conv_step(void* window, const void* input, const void* weight,
 int gdn_causal_conv_verify(void* window, const void* input,
                            const void* weight, void* output,
                            void* checkpoints, int tokens, int channels,
+                           int kernel_width, cudaStream_t stream);
+int gdn_causal_conv_scan(void* window, const void* input,
+                           const void* weight, void* output,
+                            int tokens, int channels,
                            int kernel_width, cudaStream_t stream);
 
 // Causal depthwise conv1d over a whole prompt, then SiLU.

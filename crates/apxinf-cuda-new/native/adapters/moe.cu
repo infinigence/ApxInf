@@ -25,8 +25,20 @@ extern "C" apxinf_status_t apxinf_moe_add_shared(
   return apxinf::cuda_new::moe_launch::moe_add_shared(runtime, spec, bindings);
 }
 
+extern "C" apxinf_status_t apxinf_moe_add_shared_residual(
+    apxinf_runtime_t runtime, const apxinf_moe_combine_spec_t* spec,
+    const apxinf_moe_add_shared_bindings_t* bindings) {
+  return apxinf::cuda_new::moe_launch::moe_add_shared_residual(runtime, spec, bindings);
+}
+
 extern "C" apxinf_status_t apxinf_moe_nvfp4_experts(
     apxinf_runtime_t runtime, const apxinf_moe_nvfp4_experts_spec_t* spec,
     const apxinf_moe_nvfp4_experts_bindings_t* bindings) {
   return apxinf::cuda_new::moe_launch::moe_nvfp4_experts(runtime, spec, bindings);
+}
+
+extern "C" apxinf_status_t apxinf_moe_reduce_shared_residual(
+    apxinf_runtime_t runtime, const apxinf_moe_combine_spec_t* spec,
+    const apxinf_moe_add_shared_bindings_t* bindings) {
+  return apxinf::cuda_new::moe_launch::moe_reduce_shared_residual(runtime, spec, bindings);
 }

@@ -26,6 +26,12 @@
 #include "ordered_route_reduce.cuh"
 #include "parallel_layout.cuh"
 
+#if APXINF_MOE_FP16 && defined(APXINF_NATIVE_FP4_PACKING)
+extern "C" void apxinf_moe_quantize_f16_sm110a(
+ int tokens,int hidden,int grid,const __half* input,const int32_t* ids,
+ const float* scales,uint32_t* packed,uint8_t* sf,cudaStream_t stream);
+#endif
+
 using Storage=APXINF_MOE_STORAGE;
 using Precision=apxinf::cuda_new::StoragePrecision<Storage>;
 using StoragePair=typename Precision::Pair;
@@ -565,7 +571,7 @@ void ensure_store_module() {
 
 #endif
 void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
-            const apxinf_moe_edge_nvfp4_bindings_t& bindings) {
+            const apxinf_moe_edge_nvfp4_bindings_t& bindings, bool expanded = false, bool concurrent = false) {
   if (runtime == nullptr) {
     throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "null Edge NVFP4 MoE runtime");
   }
@@ -616,7 +622,7 @@ void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
   auto* fc1_sf = at<void>(bindings.workspace, layout.fc1_sf);
   const int routes = static_cast<int>(spec.tokens * spec.top_k);
   const auto stream = reinterpret_cast<cudaStream_t>(bindings.stream);
-  void* fc2_output = at<void>(bindings.workspace, layout.expanded_bf16);
+  void* fc2_output = expanded ? bindings.output : at<void>(bindings.workspace, layout.expanded_bf16);
   const size_t live_elements = checked_size_mul(spec.tokens, spec.hidden);
   const size_t expanded_elements = checked_size_mul(static_cast<size_t>(routes), spec.hidden);
   if (expanded_elements > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
@@ -661,6 +667,14 @@ void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
     const int blocks_per_sm = std::max(1, kMaxResidentThreadsPerSm /
                                              std::min(column_threads, kThreads));
     const int grid = std::min(routes, properties.multiProcessorCount * blocks_per_sm);
+#if APXINF_MOE_FP16 && defined(APXINF_NATIVE_FP4_PACKING)
+    if (spec.hidden == 2048 && spec.top_k == 8 && spec.tokens > 4 &&
+        properties.major == 11 && properties.minor == 0) {
+      apxinf_moe_quantize_f16_sm110a(spec.tokens,spec.hidden,grid,
+          static_cast<const __half*>(bindings.input),bindings.expert_ids,
+          bindings.input_global_scale,input_fp4,input_sf,stream);
+    } else
+#endif
     if (spec.hidden == 2048 && spec.top_k == 8 && spec.tokens >= static_cast<uint32_t>(grid)) {
       const int token_grid = std::min(static_cast<int>(spec.tokens), grid);
 #if CUDART_VERSION >= 13020 && !APXINF_MOE_FP16
@@ -701,6 +715,15 @@ void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
   const int64_t m = layout.permuted_m;
   const int64_t n1 = 2 * static_cast<int64_t>(spec.intermediate);
   const int32_t pdl = 0;
+  int active_clusters = properties.multiProcessorCount;
+#if CUDART_VERSION >= 13020 && APXINF_MOE_FP16
+  // The caller already captures an independent shared-expert peer. Reserve
+  // two SMs for that peer without changing the AOT arithmetic or work items.
+  if (concurrent && sm == 110 && properties.multiProcessorCount == 20 &&
+      supports_decode_setup_prefix(spec) && spec.tokens == 1) {
+    active_clusters = 18;
+  }
+#endif
   int result = cute_dsl_nvfp4_moe_sm110_fc1_swiglu_n128_wrapper(
       &fc1_module, input_fp4, const_cast<void*>(bindings.fc1_weight), input_sf,
       const_cast<void*>(bindings.fc1_scales), fc1_fp4, fc1_sf, fc2_output,
@@ -709,7 +732,7 @@ void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
       const_cast<float*>(bindings.input_global_scale),
       const_cast<float*>(bindings.down_input_scale), tile_group, tile_limit,
       permutation, num_tiles, routes, m, n1, spec.hidden, spec.experts,
-      properties.multiProcessorCount, pdl, stream);
+      active_clusters, pdl, stream);
   if (result != 0) {
     throw Failure(APXINF_STATUS_PROVIDER_ERROR,
                   "Edge NVFP4 MoE FC1 returned " + std::to_string(result));
@@ -725,7 +748,7 @@ void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
         const_cast<float*>(bindings.down_input_scale), tile_group, tile_limit,
         permutation, num_tiles, const_cast<float*>(bindings.expert_weights), m,
         spec.hidden, spec.intermediate, spec.experts, routes, 1,
-        properties.multiProcessorCount, pdl, stream);
+        active_clusters, pdl, stream);
   } else
 #endif
   {
@@ -736,13 +759,14 @@ void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
         const_cast<float*>(bindings.down_input_scale), tile_group, tile_limit,
         permutation, num_tiles, const_cast<float*>(bindings.expert_weights), m,
         spec.hidden, spec.intermediate, spec.experts, routes, 1,
-        properties.multiProcessorCount, pdl, stream);
+        active_clusters, pdl, stream);
   }
   if (result != 0) {
     throw Failure(APXINF_STATUS_PROVIDER_ERROR,
                   "Edge NVFP4 MoE FC2 returned " + std::to_string(result));
   }
   apxinf::framework::check_cuda(cudaGetLastError());
+  if (expanded) return;
   // FC2 already applied the original route weights. Sum the eight rounded
   // BF16 route contributions once, in fixed FP32 slot order, then RNE BF16.
   apxinf::experimental::ordered_route_reduce::ordered_route_reduce_kernel<Storage><<<
@@ -778,3 +802,34 @@ extern "C" apxinf_status_t apxinf_moe_edge_nvfp4(
     launch(runtime, *spec, *bindings);
   });
 }
+
+#if APXINF_MOE_FP16
+// Explicit expanded-output API; original token-major entrypoints are unchanged.
+extern "C" apxinf_status_t apxinf_moe_edge_nvfp4_expanded_storage_f16(
+    apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t* spec,
+    const apxinf_moe_edge_nvfp4_bindings_t* bindings) {
+  return apxinf::framework::abi_boundary([&] {
+    validate_spec(spec);
+    if (bindings == nullptr || spec->dtype != APXINF_DTYPE_F16 ||
+        spec->hidden != 2048 || spec->top_k != 8) {
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "invalid expanded FP16 MoE bindings");
+    }
+    launch(runtime, *spec, *bindings, true);
+  });
+}
+#endif
+
+#if APXINF_MOE_FP16
+extern "C" apxinf_status_t apxinf_moe_edge_nvfp4_concurrent(
+    apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t* spec,
+    const apxinf_moe_edge_nvfp4_bindings_t* bindings) {
+  return apxinf::framework::abi_boundary([&] {
+    validate_spec(spec);
+    if (bindings == nullptr) {
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                    "null Edge NVFP4 MoE bindings");
+    }
+    launch(runtime, *spec, *bindings, false, true);
+  });
+}
+#endif

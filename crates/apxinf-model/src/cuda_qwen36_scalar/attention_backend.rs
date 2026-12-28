@@ -644,7 +644,14 @@ impl FullAttentionBackend for Qwen35Fp8AttentionBackend {
             ],
             storage,
         )?;
-        ops::split_query_and_gate(ctx, &q_fused, &scratch.query, &scratch.gate)?;
+        let split_normalized = storage == DType::F16 && tokens > 4;
+        if split_normalized {
+            ops::attention::split_query_and_gate_norm_f16(ctx, &q_fused,
+                &request.weights.q_norm, &scratch.query, &scratch.gate,
+                ops::QWEN35_ATTENTION_RMS_EPSILON)?;
+        } else {
+            ops::split_query_and_gate(ctx, &q_fused, &scratch.query, &scratch.gate)?;
+        }
 
         // Head RMSNorm: the kernel wants [rows, head_dim], so flatten the head
         // dimension before calling, then use the 3D views for the RoPE that
@@ -657,12 +664,14 @@ impl FullAttentionBackend for Qwen35Fp8AttentionBackend {
             ],
             storage,
         )?;
-        ops::head_rms_norm(
-            ctx,
-            &q_2d,
-            &request.weights.q_norm,
-            ops::QWEN35_ATTENTION_RMS_EPSILON,
-        )?;
+        if !split_normalized {
+            ops::head_rms_norm(
+                ctx,
+                &q_2d,
+                &request.weights.q_norm,
+                ops::QWEN35_ATTENTION_RMS_EPSILON,
+            )?;
+        }
 
         let key_heads = view(
             &scratch.projected_key,
@@ -968,7 +977,13 @@ impl FullAttentionBackend for Qwen35Fp8AttentionBackend {
             ],
             storage,
         )?;
-        if !fused_gate {
+        let gate_quantized = !fused_gate && storage == DType::F16 && tokens > 4;
+        if gate_quantized {
+            let quantized = view(&scratch.fp8_output_input,
+                output_2d.shape().dims().to_vec(), DType::F8E4M3)?;
+            ops::attention::apply_output_gate_quantized_f16(ctx, &output_2d, &gate_2d,
+                &quantized, request.weights.o_proj.input_scale)?;
+        } else if !fused_gate {
             ops::apply_output_gate(ctx, ops::OutputGateArgs::new(&output_2d, &gate_2d))?;
         }
 
@@ -983,12 +998,14 @@ impl FullAttentionBackend for Qwen35Fp8AttentionBackend {
         )?;
         let mut output = request.output.clone();
         let mut project_output = || {
-            quantize_static_fp8(
-                ctx,
-                &attention_output,
-                &scratch.fp8_output_input,
-                request.weights.o_proj.input_scale,
-            )?;
+            if !gate_quantized {
+                quantize_static_fp8(
+                    ctx,
+                    &attention_output,
+                    &scratch.fp8_output_input,
+                    request.weights.o_proj.input_scale,
+                )?;
+            }
             project_static_fp8_prequantized(
                 ctx,
                 &request.weights.o_proj,
