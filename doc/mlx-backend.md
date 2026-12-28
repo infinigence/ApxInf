@@ -591,3 +591,18 @@ cargo run --release -p apxinf-model --features mlx --example muse_glimmer_greedy
 The example takes a raw prompt and generates a fixed number of tokens. The
 model supports a single text sequence with up to 8192 positions in total.
 Image and video tokens are rejected.
+
+To use speculative decoding, pass a matching DFlash-2 checkpoint as the last
+argument. Ordinary `AutoModel` generation never searches for a drafter.
+
+```sh
+cargo run --release -p apxinf-model --features mlx --example muse_glimmer_greedy -- \
+  "$MODEL" "What causes tides?" 64 "$MUSE_DRAFT"
+```
+
+Reuse `metal_muse_glimmer::SpeculativeDecoder` across requests to keep both
+models loaded. Each call to `generate` resets the KV caches and starts with
+empty proposal history. Leave 10 positions free for speculative rows within
+the 8192-position limit. The target scores a tree of proposals in one pass.
+Only the selected path advances the cache. Batched reductions can change
+close token choices compared with single-token decoding.

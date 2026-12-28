@@ -77,7 +77,7 @@ fn default_video_token() -> u64 {
 }
 
 fn finite_f32(value: f64, name: &str) -> Result<f32> {
-    if !value.is_finite() {
+    if !(value as f32).is_finite() {
         return Err(Error::Other(format!(
             "Muse Glimmer `{name}` must be finite"
         )));
@@ -154,7 +154,7 @@ impl MuseConfig {
             }
             plan.push(LayerPlan {
                 sliding,
-                rope_theta: (theta != &0.0).then_some(*theta as f32),
+                rope_theta: (theta != &0.0).then_some(finite_f32(*theta, "layer_rope_theta")?),
             });
         }
         let image_token_id = u32::try_from(file.image_token_id)

@@ -6,8 +6,12 @@
 //! SwiGLU, and `tanh` logit softcapping after `output_multiplier`.
 
 mod config;
+mod dflash;
 mod model;
+mod proposal;
 mod weights;
+
+pub use dflash::SpeculativeDecoder;
 
 use crate::auto::{LoadOptions, LoadedModel, ModelPrecision};
 use apxinf_core::{Backend, DType, Device, Error, Result};

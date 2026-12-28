@@ -14,6 +14,19 @@ pub(crate) struct Q4 {
 }
 
 impl Q4 {
+    /// Move the existing handles into a compiled call without unpacking weights.
+    pub(super) fn into_arrays(self) -> [Array; 3] {
+        [self.weight, self.scales, self.biases]
+    }
+
+    pub(super) fn from_trace(weight: &Array, scales: &Array, biases: &Array) -> Self {
+        Self {
+            weight: weight.clone(),
+            scales: scales.clone(),
+            biases: biases.clone(),
+        }
+    }
+
     pub(crate) fn apply(&self, x: &Array) -> Result<Array> {
         x.quantized_matmul(
             &self.weight,
@@ -58,12 +71,12 @@ pub(crate) struct Weights {
     pub layers: Vec<LayerWeights>,
 }
 
-struct Take {
-    map: HashMap<String, Array>,
+pub(super) struct Take {
+    pub(super) map: HashMap<String, Array>,
 }
 
 impl Take {
-    fn array(&mut self, name: &str, dtype: MlxDType, shape: &[usize]) -> Result<Array> {
+    pub(super) fn array(&mut self, name: &str, dtype: MlxDType, shape: &[usize]) -> Result<Array> {
         let array = self
             .map
             .remove(name)
@@ -97,7 +110,7 @@ impl Take {
         }
     }
 
-    fn q4(&mut self, name: &str, out: usize, input: usize) -> Result<Q4> {
+    pub(super) fn q4(&mut self, name: &str, out: usize, input: usize) -> Result<Q4> {
         if input % GROUP != 0 {
             return Err(Error::Other(format!(
                 "Muse Glimmer `{name}` input {input} is not divisible by {GROUP}"
@@ -118,7 +131,7 @@ impl Take {
         })
     }
 
-    fn finish(self) -> Result<()> {
+    pub(super) fn finish(self) -> Result<()> {
         let mut extra: Vec<_> = self.map.into_keys().collect();
         if extra.is_empty() {
             return Ok(());
@@ -126,7 +139,7 @@ impl Take {
         extra.sort();
         extra.truncate(8);
         Err(Error::Other(format!(
-            "Muse Glimmer has unconsumed text tensors: {}",
+            "Muse Glimmer has unconsumed tensors: {}",
             extra.join(", ")
         )))
     }
