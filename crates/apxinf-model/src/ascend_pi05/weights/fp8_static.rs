@@ -71,6 +71,11 @@ pub(super) fn load_language_layers(
             // resulting per-token scale to `aclnnQuantMatmulV4` as
             // `pertokenScale`. Every other language site is cast-only and needs
             // the INT64 `npu_trans_quant_param` form (null `pertokenScale`).
+            //
+            // The cast-only decision comes from the `fp8_dynamic_layers` list,
+            // NOT from the on-disk dtype: `fp8-mixed6` stores F32 scales for
+            // every site and distinguishes cast-only by a unit (1.0) vector,
+            // while a dynamic site carries real per-output-channel values.
             let weight_scale = if dynamic {
                 if scale.dtype() != DType::F32 {
                     return Err(Error::Other(format!(
@@ -111,6 +116,48 @@ pub(super) fn load_language_layers(
         });
     }
     Ok(layers)
+}
+
+/// Read one **offline-quantized** linear (`qweight` F8E4M3 `[N,K]` +
+/// `weight_scale` + optional `bias`) from the checkpoint map.
+///
+/// `fp8-mixed6` pre-quantizes the vision tower and the action expert too, so
+/// their projections no longer carry a BF16 `weight`. Every such site is
+/// cast-only: the scale is a unit (1.0) F32 vector and is re-encoded into the
+/// INT64 `npu_trans_quant_param` form the runtime consumes when it passes no
+/// `pertokenScale`.
+pub(super) fn take_offline_fp8_linear(
+    tensors: &mut HashMap<String, Tensor>,
+    prefix: &str,
+) -> Result<LinearWeights> {
+    let qweight = take(tensors, &format!("{prefix}.qweight"))?;
+    let scale = take(tensors, &format!("{prefix}.weight_scale"))?;
+    if qweight.dtype() != DType::F8E4M3 {
+        return Err(Error::Other(format!(
+            "offline FP8 `{prefix}.qweight` must be F8E4M3, got {}",
+            qweight.dtype()
+        )));
+    }
+    let dims = qweight.shape().dims();
+    if dims.len() != 2 || scale.shape().dims() != [dims[0]] {
+        return Err(Error::Other(format!(
+            "offline FP8 `{prefix}` needs `[N,K]` codes and an `[N]` scale"
+        )));
+    }
+    let bias = tensors.remove(&format!("{prefix}.bias"));
+    Ok(LinearWeights {
+        weight: qweight,
+        bias,
+        weight_scale: encode_fp8_cast_scale(&scale)?,
+        fp8_dynamic: false,
+    })
+}
+
+/// True when `prefix` carries the offline FP8 schema (`qweight`) rather than a
+/// canonical BF16 `weight`. `fp8-mixed6` quantizes vision and the expert
+/// offline; the older `fp8` checkpoint keeps them BF16 and quantizes at upload.
+pub(super) fn has_offline_fp8(tensors: &HashMap<String, Tensor>, prefix: &str) -> bool {
+    tensors.contains_key(&format!("{prefix}.qweight"))
 }
 
 /// Normalize a cast-only FP8 per-channel scale into the INT64 form
@@ -236,16 +283,8 @@ pub(super) fn quantize_bf16_fp8_vision_qkv(
     linears: &[&LinearWeights],
     ctx: &Context,
     cast_only: bool,
-    // `true` emits `bias / weight_scale` for the fused kernel, which injects the
-    // bias through the cube bias table *before* Fixpipe applies the per-channel
-    // scale. `false` keeps the plain bias for the aclnn path, where the GEMM
-    // already returns scaled values and the bias is added afterwards.
-    pre_scale_bias: bool,
 ) -> Result<Bf16LinearWeights> {
     let packed = quantize_bf16_fp8_group_layout(linears, ctx, cast_only, true)?;
-    if !pre_scale_bias {
-        return Ok(packed);
-    }
     let host = super::packing::concat_host_2d(
         &linears
             .iter()
@@ -258,7 +297,7 @@ pub(super) fn quantize_bf16_fp8_vision_qkv(
             "vision QKV weight must be a nonempty [K,N] matrix".into(),
         ));
     }
-    let (_, n) = (dims[0], dims[1]);
+    let (k, n) = (dims[0], dims[1]);
     let values = host.to_f32_vec()?;
     let mut scales = vec![0f32; n];
     for (i, &x) in values.iter().enumerate() {
@@ -290,6 +329,197 @@ pub(super) fn quantize_bf16_fp8_vision_qkv(
     })
 }
 
+/// Offline-FP8 counterpart of [`quantize_bf16_fp8_vision_qkv`]: concatenate the
+/// pre-quantized `qweight` codes and produce the pre-scaled FP32 bias the fused
+/// kernel's cube bias table needs (`bias / weight_scale`).
+///
+/// `fp8-mixed6` already stores the codes and scales, so this only re-packs them
+/// into the fused layout contract; no re-quantization happens.
+pub(super) fn vision_qkv_offline(
+    linears: &[&LinearWeights],
+    ctx: &Context,
+) -> Result<Bf16LinearWeights> {
+    let packed = from_host_parts_with_bias(linears, ctx)
+        .map_err(|e| Error::Other(format!("vision qkv pack: {e}")))?;
+    let scale_i64 = packed
+        .channel_scales
+        .as_ref()
+        .ok_or_else(|| Error::Other("vision QKV scales missing".into()))?;
+    if scale_i64.dtype() != DType::I64 {
+        return Err(Error::Other(
+            "vision QKV offline scales must be the I64 cast-only form".into(),
+        ));
+    }
+    let n = scale_i64.shape().dims()[0];
+    // Decode `(1 << 48) | f32_bits` back to the raw per-channel scale. The
+    // packed scales are already on device, so read them back explicitly.
+    let host_scales = backend::to_cpu(scale_i64)
+        .map_err(|e| Error::Other(format!("vision qkv scale d2h: {e}")))?;
+    let packed_scales: Vec<f32> = host_scales
+        .as_i64()
+        .map_err(|e| Error::Other(format!("vision qkv scale i64: {e}")))?
+        .iter()
+        .map(|&v| f32::from_bits((v as u64 & 0xFFFF_FFFF) as u32))
+        .collect();
+    if packed_scales.len() != n {
+        return Err(Error::Other("vision QKV scale length mismatch".into()));
+    }
+    let mut bias_scaled = Vec::with_capacity(n);
+    for linear in linears {
+        let bias = linear
+            .bias
+            .as_ref()
+            .ok_or_else(|| Error::Other("vision QKV bias missing".into()))?;
+        bias_scaled.extend(bias.to_f32_vec()?);
+    }
+    if bias_scaled.len() != n {
+        return Err(Error::Other("vision QKV bias length mismatch".into()));
+    }
+    for (v, scale) in bias_scaled.iter_mut().zip(packed_scales.iter()) {
+        *v /= *scale;
+    }
+    let bias = backend::to_device(ctx, &Tensor::from_f32(vec![n], &bias_scaled)?)?;
+    Ok(Bf16LinearWeights {
+        weight: packed.weight,
+        channel_scales: packed.channel_scales,
+        bias: Some(bias),
+    })
+}
+
+/// Offline-FP8 counterpart of [`quantize_bf16_fp8_kernel_parts`]: re-pack the
+/// checkpoint's `[N,K]` row-major codes into the panel-major layout the 950
+/// fused MIX kernels read, folding `prefix_scale` into the first
+/// `scale_prefix_rows` channels (the Q `1/sqrt(head_dim)` factor).
+///
+/// The codes and scales are already quantized, so no re-quantization happens:
+/// only the byte permutation and the scale fold the upload-time path would
+/// otherwise do.
+#[cfg(feature = "ascend-950-fp8")]
+pub(super) fn reorder_offline_fp8_kernel_parts(
+    linears: &[&LinearWeights],
+    ctx: &Context,
+    tile_rows: usize,
+    tile_out_cols: usize,
+    paired_gate_up: bool,
+    scale_prefix_rows: usize,
+    prefix_scale: f32,
+) -> Result<Bf16LinearWeights> {
+    const KP: usize = 256;
+    if linears.is_empty() || tile_rows == 0 || tile_out_cols == 0 {
+        return Err(Error::Other("packed FP8 kernel reorder contract mismatch".into()));
+    }
+    // Concatenate the per-projection `[N,K]` codes along the output axis.
+    let weight_rows: usize = linears.iter().map(|l| l.weight.shape().dims()[0]).sum();
+    let k = linears[0].weight.shape().dims()[1];
+    let n = weight_rows;
+    if k % KP != 0 || n % tile_out_cols != 0 {
+        return Err(Error::Other(format!(
+            "packed FP8 kernel reorder shape mismatch: K={k}, N={n}"
+        )));
+    }
+    let mut code_rows = Vec::with_capacity(n * k);
+    let mut scales = Vec::with_capacity(n);
+    for l in linears {
+        let dims = l.weight.shape().dims();
+        if dims.len() != 2 || dims[1] != k || l.weight.dtype() != DType::F8E4M3 {
+            return Err(Error::Other("offline FP8 codes disagree on K or dtype".into()));
+        }
+        code_rows.extend_from_slice(l.weight.as_f8_e4m3()?);
+        // `take_offline_fp8_linear` already encoded cast-only scales into the
+        // INT64 `npu_trans_quant_param` form; decode back to the raw F32 vector
+        // so the permutation below can fold `prefix_scale` into it.
+        let host_scale: Vec<f32> = match l.weight_scale.dtype() {
+            DType::F32 => l.weight_scale.to_f32_vec()?,
+            DType::I64 => l
+                .weight_scale
+                .as_i64()?
+                .iter()
+                .map(|&v| f32::from_bits((v as u64 & 0xFFFF_FFFF) as u32))
+                .collect(),
+            other => {
+                return Err(Error::Other(format!(
+                    "offline FP8 scale must be F32 or I64, got {other}"
+                )))
+            }
+        };
+        if host_scale.len() != dims[0] {
+            return Err(Error::Other("offline FP8 scale length mismatch".into()));
+        }
+        scales.extend_from_slice(&host_scale);
+    }
+    // Re-pack the checkpoint's `[N,K]` row-major codes as `[K,N]` row-major so
+    // the permutation below can use the same `(k * n) + channel` indexing as the
+    // upload-time path (`concat_host_2d` also hands it a `[K,N]` buffer).
+    let mut kn = vec![0u8; n * k];
+    for row in 0..n {
+        let src = row * k;
+        for col in 0..k {
+            kn[col * n + row] = code_rows[src + col];
+        }
+    }
+    let codes = kn;
+    if paired_gate_up && (tile_rows != 2 * tile_out_cols || n % 2 != 0) {
+        return Err(Error::Other("paired gate/up reorder expects 2x tile rows".into()));
+    }
+    let half = n / 2;
+    let tiles = if paired_gate_up {
+        half / tile_out_cols
+    } else {
+        n / tile_rows
+    };
+    let mut bytes = vec![0u8; n * k];
+    let mut out = 0usize;
+    for j in 0..tiles {
+        for p in 0..(k / KP) {
+            for kb in 0..(KP / 32) {
+                let k0 = p * KP + kb * 32;
+                for row in 0..tile_rows {
+                    let channel = if paired_gate_up {
+                        if row < tile_out_cols {
+                            j * tile_out_cols + row
+                        } else {
+                            half + j * tile_out_cols + (row - tile_out_cols)
+                        }
+                    } else {
+                        j * tile_rows + row
+                    };
+                    for t in 0..32 {
+                        bytes[out] = codes[(k0 + t) * n + channel];
+                        out += 1;
+                    }
+                }
+            }
+        }
+    }
+    let mut packed_scales: Vec<f32> = if paired_gate_up {
+        let mut ps = Vec::with_capacity(n);
+        for j in 0..tiles {
+            ps.extend_from_slice(&scales[j * tile_out_cols..(j + 1) * tile_out_cols]);
+            ps.extend_from_slice(
+                &scales[half + j * tile_out_cols..half + (j + 1) * tile_out_cols],
+            );
+        }
+        ps
+    } else {
+        scales
+    };
+    let prefix = scale_prefix_rows.min(n);
+    if prefix > 0 {
+        for s in &mut packed_scales[..prefix] {
+            *s *= prefix_scale;
+        }
+    }
+    let weight_device = backend::to_device(ctx, &Tensor::from_f8_e4m3(vec![n, k], &bytes)?)?;
+    let scales_device = backend::to_device(ctx, &encode_fp8_cast_scale(
+        &Tensor::from_f32(vec![n], &packed_scales)?,
+    )?)?;
+    Ok(Bf16LinearWeights {
+        weight: weight_device,
+        channel_scales: Some(scales_device),
+        bias: None,
+    })
+}
+
 /// Quantize BF16 `[K,N]` linears exactly like `quantize_bf16_fp8_group_layout`
 /// (transposeB codes, symmetric per-output-channel RTN I64 scales), but emit the
 /// weight/scale layout consumed by the 950 fused MIX kernels directly, in the
@@ -299,7 +529,7 @@ pub(super) fn quantize_bf16_fp8_vision_qkv(
 ///   * otherwise each tile is `tile_out_cols` contiguous output channels.
 /// Every weight tile is stored panel-major: for each K panel `KP=256`, blocks of
 /// `[KP/32][tile_rows][32]` bytes with K bytes contiguous.
-#[cfg(feature = "ascend-950-bf16")]
+#[cfg(feature = "ascend-950-fp8")]
 pub(super) fn quantize_bf16_fp8_kernel_parts(
     linears: &[&LinearWeights],
     ctx: &Context,
@@ -416,6 +646,188 @@ pub(super) fn from_host(linear: &LinearWeights, ctx: &Context) -> Result<Bf16Lin
     from_host_parts(&[linear], ctx)
 }
 
+/// Upload one already-FP8 linear that may carry a BF16 bias.
+///
+/// `fp8-mixed6` pre-quantizes the vision tower, whose projections keep their
+/// `bias` alongside `qweight`/`weight_scale`. `from_host_parts` rejects biases,
+/// so the single site takes this path: the codes are uploaded as-is (they are
+/// already `[N,K]`, no concatenation needed) and the bias is copied to device
+/// for the downstream GEMM epilogue.
+pub(super) fn from_host_with_bias(
+    linear: &LinearWeights,
+    ctx: &Context,
+) -> Result<Bf16LinearWeights> {
+    from_host_parts_with_bias(&[linear], ctx)
+}
+
+/// Transpose an offline F8 `[N,K]` code matrix into the plain `[K,N]` layout that
+/// `quantize_bf16_fp8_group_layout(.., transpose_b = false)` produces.
+///
+/// The vision output projection is square (`[1152,1152]`), so
+/// `project_with_prequant` cannot infer `transposeB` from the shapes alone: it
+/// falls back to `transpose_b = false` and therefore requires the `[K,N]` form.
+/// Uploading the raw `[N,K]` codes there would silently read the transposed
+/// matrix — which is exactly the accuracy collapse this helper avoids.
+fn transpose_f8_codes(codes: &Tensor) -> Result<Tensor> {
+    let dims = codes.shape().dims();
+    if dims.len() != 2 || codes.dtype() != DType::F8E4M3 {
+        return Err(Error::Other(
+            "FP8 transpose requires a 2D F8E4M3 code matrix".into(),
+        ));
+    }
+    let (n, k) = (dims[0], dims[1]);
+    let src = codes.as_f8_e4m3()?;
+    let mut dst = vec![0u8; src.len()];
+    for row in 0..n {
+        for col in 0..k {
+            dst[col * n + row] = src[row * k + col];
+        }
+    }
+    Tensor::from_f8_e4m3(vec![k, n], &dst)
+}
+
+/// Offline-FP8 vision output projection: emit the `[K,N]` code layout the
+/// square-GEMM inference path requires, with the bias kept in BF16.
+pub(super) fn from_host_with_bias_transposed(
+    linear: &LinearWeights,
+    ctx: &Context,
+) -> Result<Bf16LinearWeights> {
+    let scales = encode_fp8_cast_scale(&linear.weight_scale)
+        .map_err(|e| Error::Other(format!("vision out transp scale: {e}")))?;
+    let transposed = transpose_f8_codes(&linear.weight)
+        .map_err(|e| Error::Other(format!("vision out transp codes: {e}")))?;
+    let weight = backend::to_device(ctx, &transposed)
+        .map_err(|e| Error::Other(format!("vision out transp h2d: {e}")))?;
+    let scales = backend::to_device(ctx, &scales)
+        .map_err(|e| Error::Other(format!("vision out transp scale h2d: {e}")))?;
+    let bias = linear
+        .bias
+        .as_ref()
+        .map(|b| backend::to_device(ctx, b))
+        .transpose()
+        .map_err(|e| Error::Other(format!("vision out transp bias h2d: {e}")))?;
+    Ok(Bf16LinearWeights {
+        weight,
+        channel_scales: Some(scales),
+        bias,
+    })
+}
+
+/// Multi-tensor form of [`from_host_with_bias`]: concatenate the offline F8
+/// codes along the output axis (the vision QKV triple shares one `[3456,1152]`
+/// kernel) and concatenate the per-projection BF16 biases the same way.
+pub(super) fn from_host_parts_with_bias(
+    linears: &[&LinearWeights],
+    ctx: &Context,
+) -> Result<Bf16LinearWeights> {
+    if linears.is_empty() {
+        return Err(Error::Other("cannot pack an empty FP8 linear group".into()));
+    }
+    for l in linears {
+        if l.weight.dtype() != DType::F8E4M3 {
+            return Err(Error::Other(format!(
+                "offline FP8 linear requires F8E4M3 codes, got {}",
+                l.weight.dtype()
+            )));
+        }
+        if l.fp8_dynamic {
+            return Err(Error::Other(
+                "offline FP8 linear with bias must be cast-only".into(),
+            ));
+        }
+        if l.weight_scale.dtype() != DType::I64 && l.weight_scale.dtype() != DType::F32 {
+            return Err(Error::Other(format!(
+                "offline FP8 weight_scale must be F32 or I64, got {}",
+                l.weight_scale.dtype()
+            )));
+        }
+    }
+    let scale_encoded: Vec<Tensor> = linears
+        .iter()
+        .map(|l| encode_fp8_cast_scale(&l.weight_scale))
+        .collect::<Result<_>>()?;
+    let scales_same = scale_encoded
+        .iter()
+        .all(|s| s.dtype() == scale_encoded[0].dtype());
+    if !scales_same {
+        return Err(Error::Other(
+            "FP8 linear groups cannot mix cast-only and dynamic scale formats".into(),
+        ));
+    }
+    let weight = backend::to_device(
+        ctx,
+        &concat_f8e4m3_rows(
+            &linears
+                .iter()
+                .map(|linear| &linear.weight)
+                .collect::<Vec<_>>(),
+        )?,
+    )?;
+    let scale_total: usize = scale_encoded
+        .iter()
+        .map(|s| s.shape().dims()[0])
+        .sum();
+    let values: Vec<i64> = scale_encoded
+        .iter()
+        .flat_map(|s| s.as_i64().expect("encoded I64 scale").iter().copied())
+        .collect();
+    if values.len() != scale_total {
+        return Err(Error::Other("FP8 scale concatenation mismatch".into()));
+    }
+    let scales = backend::to_device(ctx, &Tensor::from_i64(vec![scale_total], &values)?)?;
+    // Biases are all-or-nothing across the group: the packed kernel applies one
+    // concatenated vector, and the vision QKV triple always carries all three.
+    let with_bias: Vec<&Tensor> = linears.iter().filter_map(|l| l.bias.as_ref()).collect();
+    if with_bias.len() != linears.len() && !with_bias.is_empty() {
+        return Err(Error::Other(
+            "FP8 linear group must carry biases for every member or none".into(),
+        ));
+    }
+    let bias = if with_bias.is_empty() {
+        None
+    } else {
+        let dtype = with_bias[0].dtype();
+        if !with_bias.iter().all(|b| b.dtype() == dtype) {
+            return Err(Error::Other("FP8 bias group mixes dtypes".into()));
+        }
+        let total: usize = with_bias.iter().map(|b| b.numel()).sum();
+        let host = match dtype {
+            DType::F32 => {
+                let values: Vec<f32> = with_bias
+                    .iter()
+                    .map(|b| b.to_f32_vec())
+                    .collect::<Result<Vec<_>>>()?
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                Tensor::from_f32(vec![total], &values)?
+            }
+            DType::BF16 => {
+                let values: Vec<half::bf16> = with_bias
+                    .iter()
+                    .map(|b| b.as_bf16())
+                    .collect::<Result<Vec<_>>>()?
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .collect();
+                Tensor::from_bf16(vec![total], &values)?
+            }
+            other => {
+                return Err(Error::Other(format!(
+                    "FP8 bias group must be F32 or BF16, got {other}"
+                )))
+            }
+        };
+        Some(backend::to_device(ctx, &host)?)
+    };
+    Ok(Bf16LinearWeights {
+        weight,
+        channel_scales: Some(scales),
+        bias,
+    })
+}
+
 /// Concatenate projections along their output (row) dimension and upload the
 /// combined F8E4M3 codes with a single concatenated per-channel scale vector.
 /// This yields graph-ready QKV and gate/up matrices without runtime
@@ -512,7 +924,7 @@ fn concat_f8e4m3_rows(tensors: &[&Tensor]) -> Result<Tensor> {
 /// Pair-pack the language gate/up F8 weight and I64 scales for the 950 fused
 /// gate/up+GeGLU kernel. Per 128 output columns: 128 `up` rows then 128 `gate`
 /// rows (the original packed layout is [up all | gate all]).
-#[cfg(feature = "ascend-950-bf16")]
+#[cfg(feature = "ascend-950-fp8")]
 fn pack_gate_up_for_kernel(
     up: &LinearWeights,
     gate: &LinearWeights,
@@ -606,7 +1018,7 @@ pub(super) fn device_language_layer(
     let output = from_host(&weights.attention.output, ctx)?;
     let post_attention_norm_scale =
         super::bf16_to_device(&weights.post_attention_norm_scale, ctx)?;
-    #[cfg(feature = "ascend-950-bf16")]
+    #[cfg(feature = "ascend-950-fp8")]
     let (gate_up, gate_up_packed_weight, gate_up_packed_scales) = {
         // Replace the original [up all | gate all] layout in place so the
         // device allocation footprint and upload order stay unchanged.
@@ -623,7 +1035,7 @@ pub(super) fn device_language_layer(
             Some(scales),
         )
     };
-    #[cfg(not(feature = "ascend-950-bf16"))]
+    #[cfg(not(feature = "ascend-950-fp8"))]
     let (gate_up, gate_up_packed_weight, gate_up_packed_scales): (
         Bf16LinearWeights,
         Option<Tensor>,

@@ -177,18 +177,37 @@ impl Pi05Weights {
 
         let _vision_start = std::time::Instant::now();
         let vision_prefix = format!("{ROOT}.paligemma.model.vision_tower.vision_model");
+        // `fp8-mixed6` pre-quantizes the vision tower: every projection stores
+        // `qweight`/`weight_scale` instead of a BF16 `weight`. The older `fp8`
+        // checkpoint keeps vision BF16 and quantizes at upload, so the loader
+        // picks the schema per checkpoint rather than per flag.
+        let vision_offline_fp8 = fp8
+            && super::fp8_static::has_offline_fp8(
+                &tensors,
+                &format!(
+                    "{vision_prefix}.encoder.layers.0.self_attn.q_proj"
+                ),
+            );
+        let mut vision_linear =
+            |tensors: &mut HashMap<String, Tensor>, name: &str| -> Result<LinearWeights> {
+                if vision_offline_fp8 {
+                    super::fp8_static::take_offline_fp8_linear(tensors, name)
+                } else {
+                    take_linear(tensors, name, true)
+                }
+            };
         let mut vision_blocks = Vec::with_capacity(config.vision_depth);
         for layer in 0..config.vision_depth {
             let p = format!("{vision_prefix}.encoder.layers.{layer}");
             vision_blocks.push(VisionBlockWeights {
                 norm1: take_layer_norm(&mut tensors, &format!("{p}.layer_norm1"))?,
-                q: take_linear(&mut tensors, &format!("{p}.self_attn.q_proj"), true)?,
-                k: take_linear(&mut tensors, &format!("{p}.self_attn.k_proj"), true)?,
-                v: take_linear(&mut tensors, &format!("{p}.self_attn.v_proj"), true)?,
-                output: take_linear(&mut tensors, &format!("{p}.self_attn.out_proj"), true)?,
+                q: vision_linear(&mut tensors, &format!("{p}.self_attn.q_proj"))?,
+                k: vision_linear(&mut tensors, &format!("{p}.self_attn.k_proj"))?,
+                v: vision_linear(&mut tensors, &format!("{p}.self_attn.v_proj"))?,
+                output: vision_linear(&mut tensors, &format!("{p}.self_attn.out_proj"))?,
                 norm2: take_layer_norm(&mut tensors, &format!("{p}.layer_norm2"))?,
-                fc1: take_linear(&mut tensors, &format!("{p}.mlp.fc1"), true)?,
-                fc2: take_linear(&mut tensors, &format!("{p}.mlp.fc2"), true)?,
+                fc1: vision_linear(&mut tensors, &format!("{p}.mlp.fc1"))?,
+                fc2: vision_linear(&mut tensors, &format!("{p}.mlp.fc2"))?,
             });
         }
 
@@ -243,7 +262,6 @@ impl Pi05Weights {
         let _lang_start = std::time::Instant::now();
         let language_prefix = format!("{ROOT}.paligemma.model.language_model");
 
-        // still carries them).
         let language_layers = match fp8 {
             true => {
                 let dynamic = Some(
@@ -359,17 +377,24 @@ impl Pi05Weights {
         let _lang_elapsed = _lang_start.elapsed();
         let _action_start = std::time::Instant::now();
         let action_prefix = format!("{ROOT}.gemma_expert.model");
+        // `fp8-mixed6` also pre-quantizes the action expert, so its projections
+        // store `qweight`/`weight_scale` instead of BF16 `weight`.
+        let action_offline_fp8 = fp8
+            && super::fp8_static::has_offline_fp8(
+                &tensors,
+                &format!("{action_prefix}.layers.0.self_attn.q_proj"),
+            );
         let mut action_layers = Vec::with_capacity(config.action_expert.depth);
         for layer in 0..config.action_expert.depth {
             let p = format!("{action_prefix}.layers.{layer}");
             action_layers.push(ActionLayerWeights {
                 input_norm: take_ada_norm(&mut tensors, &format!("{p}.input_layernorm"))?,
-                attention: take_attention(&mut tensors, &p)?,
+                attention: take_attention(&mut tensors, &p, action_offline_fp8)?,
                 post_attention_norm: take_ada_norm(
                     &mut tensors,
                     &format!("{p}.post_attention_layernorm"),
                 )?,
-                mlp: take_mlp(&mut tensors, &p)?,
+                mlp: take_mlp(&mut tensors, &p, action_offline_fp8)?,
             });
         }
 
@@ -574,22 +599,41 @@ fn synthetic_mlp(rng: &mut SyntheticRng, config: &GemmaVariantConfig) -> Result<
 fn take_attention(
     tensors: &mut HashMap<String, Tensor>,
     layer: &str,
+    offline_fp8: bool,
 ) -> Result<GemmaAttentionWeights> {
     let p = format!("{layer}.self_attn");
+    let mut linear = |tensors: &mut HashMap<String, Tensor>, name: &str| -> Result<LinearWeights> {
+        if offline_fp8 {
+            super::fp8_static::take_offline_fp8_linear(tensors, name)
+        } else {
+            take_linear(tensors, name, false)
+        }
+    };
     Ok(GemmaAttentionWeights {
-        q: take_linear(tensors, &format!("{p}.q_proj"), false)?,
-        k: take_linear(tensors, &format!("{p}.k_proj"), false)?,
-        v: take_linear(tensors, &format!("{p}.v_proj"), false)?,
-        output: take_linear(tensors, &format!("{p}.o_proj"), false)?,
+        q: linear(tensors, &format!("{p}.q_proj"))?,
+        k: linear(tensors, &format!("{p}.k_proj"))?,
+        v: linear(tensors, &format!("{p}.v_proj"))?,
+        output: linear(tensors, &format!("{p}.o_proj"))?,
     })
 }
 
-fn take_mlp(tensors: &mut HashMap<String, Tensor>, layer: &str) -> Result<GemmaMlpWeights> {
+fn take_mlp(
+    tensors: &mut HashMap<String, Tensor>,
+    layer: &str,
+    offline_fp8: bool,
+) -> Result<GemmaMlpWeights> {
     let p = format!("{layer}.mlp");
+    let mut linear = |tensors: &mut HashMap<String, Tensor>, name: &str| -> Result<LinearWeights> {
+        if offline_fp8 {
+            super::fp8_static::take_offline_fp8_linear(tensors, name)
+        } else {
+            take_linear(tensors, name, false)
+        }
+    };
     Ok(GemmaMlpWeights {
-        gate: take_linear(tensors, &format!("{p}.gate_proj"), false)?,
-        up: take_linear(tensors, &format!("{p}.up_proj"), false)?,
-        down: take_linear(tensors, &format!("{p}.down_proj"), false)?,
+        gate: linear(tensors, &format!("{p}.gate_proj"))?,
+        up: linear(tensors, &format!("{p}.up_proj"))?,
+        down: linear(tensors, &format!("{p}.down_proj"))?,
     })
 }
 

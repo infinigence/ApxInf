@@ -5,21 +5,38 @@
 use super::backend::DeviceBuffer;
 use apxinf_core::{Error, Result, Tensor};
 use std::collections::BTreeMap;
-use blocks::{Blocks, PrepareBlocks};
-pub(in crate::ascend_pi05) use blocks::WorkspaceRequirements;
+use blocks::Blocks;
 
 mod blocks;
 mod calibration;
 mod model;
 
+pub(in crate::ascend_pi05) use blocks::L3Policies;
 pub use calibration::Pi05CalibrationObserver;
-pub use model::build_bf16_model;
-pub(in crate::ascend_pi05) use model::{ModelVariant, PreparedForward};
+pub use model::{build_bf16_model, upload_time_embeddings_bf16};
+pub(in crate::ascend_pi05) use model::{build_bf16_model_with_policies, ModelVariant, PreparedModulation};
 
 use crate::ascend_pi05::backend::{Context, DeviceBuffer as _DeviceBuffer};
 use crate::ascend_pi05::AscendPi05ImageLayout;
 use apxinf_core::DType;
 use std::sync::Arc;
+
+/// Resource requirements supplied by a model implementation.
+pub struct WorkspaceRequirements {
+    pub bytes: usize,
+}
+
+pub trait PrepareBlocks: Blocks + 'static {
+    fn backend(&self) -> &Arc<Context>;
+    fn workspace_requirements(&self, tokens: usize) -> Result<WorkspaceRequirements>;
+    fn raw_patch_dtype(&self) -> DType;
+    fn preprocess(
+        &self,
+        images: &DeviceBuffer,
+        patches: &Tensor,
+        layout: AscendPi05ImageLayout,
+    ) -> Result<()>;
+}
 
 impl<B: PrepareBlocks> Pi05Model<B> {
     pub(in crate::ascend_pi05) fn backend(&self) -> &Arc<Context> {
@@ -128,7 +145,7 @@ impl<B: Blocks> Pi05Model<B> {
         }
         let mut state = noise.clone();
         let dt = -config.flow_start_time / config.num_flow_steps as f32;
-        let mut scratch = B::ActionScratch::default();
+        let mut scratch = <B as blocks::Blocks>::ActionScratch::default();
         for modulation in modulation {
             state = self
                 .blocks
@@ -291,9 +308,7 @@ impl Pi05Model<blocks::Bf16Blocks> {
                 for modulation in &modulation {
                     let (next_state, action_layer_outputs, internals) = self
                         .blocks
-                        .denoise_step_with_modulation_and_dump(
-                            &state, modulation, &prefix_cache, dt, &mut history,
-                        )?;
+                        .denoise_step_with_modulation_and_dump(&state, modulation, &prefix_cache, dt, &mut history)?;
                     state = next_state;
                     denoise_step_outputs.push((state.clone(), action_layer_outputs));
                     denoise_step_first_block_internals.push(internals);

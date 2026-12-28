@@ -10,6 +10,17 @@ use apxinf_core::{DType, Error, Result, Shape, Storage, Tensor};
 
 use crate::runtime::execution::context::AscendNewContext;
 
+// Shared score/probability scratch for the 3-op expert MQA path. Graph capture
+// records one address reused by every layer so the 1.6 MB pair stays L2-hot
+// instead of streaming 180 distinct buffers per replay.
+thread_local! {
+    static MQA_SCORE_SCRATCH: std::cell::RefCell<
+        Option<(usize, usize, usize,
+               crate::runtime::execution::buffer::AscendBuffer,
+               crate::runtime::execution::buffer::AscendBuffer)>
+    > = std::cell::RefCell::new(None);
+}
+
 // ── Args structs ──────────────────────────────────────────────────────
 
 #[derive(Clone, Debug)]
@@ -117,6 +128,89 @@ pub fn attention(ctx: &AscendNewContext, args: AttentionArgs<'_>) -> Result<()> 
     // `aclnnFlashAttentionScore` like every other geometry. A 3-op
     // Mm+Softmax+Mm shortcut was measured here and disagreed with FAS by ~0.36
     // cosine on PI0.5 end-to-end replay, so it is deliberately not used.
+
+    // Expert action MQA geometry [1,50,8,256] x shared KV [1,1001,1,256]:
+    // flatten the 8 query heads into 400 rows so QK and PV reuse the shared
+    // K/V once, with a middle aclnnSoftmax. Q is already scaled by
+    // 1/sqrt(head_dim) in the QKV RoPE epilogue.
+    if dtype == DType::BF16
+        && args.mask == AttentionMask::None
+        && args.scale == 0.0
+        && args.output_scale == 1.0
+        && q_dims == [1, 50, 8, 256]
+        && kv_dims == [1, 1001, 1, 256]
+    {
+        use crate::runtime::acl_tensor::{run_op, AclTensor};
+        use crate::runtime::ffi::aclnn;
+        use crate::runtime::execution::buffer::AscendBuffer;
+        let q_ptr = device_ptr(args.query)?;
+        let k_ptr = device_ptr(args.key)?;
+        let v_ptr = device_ptr(args.value)?;
+        let o_ptr = device_ptr(args.out)?;
+        let score_shape = Shape::new(vec![400, 1001]);
+        let score_bytes = 400 * 1001 * DType::BF16.size_in_bytes();
+        let pool_key = crate::runtime::current_workspace_pool() as usize;
+        let device_id = ctx.device_id();
+        let (logits_ptr, probs_ptr) = MQA_SCORE_SCRATCH.with(|cell| -> Result<(usize, usize)> {
+            let mut slot = cell.borrow_mut();
+            let stale = match slot.as_ref() {
+                Some((pkey, bytes, dev, _, _)) => {
+                    *pkey != pool_key || *bytes != score_bytes || *dev != device_id
+                }
+                None => true,
+            };
+            if stale {
+                let logits = AscendBuffer::alloc_zeros_session_aware(score_bytes, device_id)?;
+                let probs = AscendBuffer::alloc_zeros_session_aware(score_bytes, device_id)?;
+                *slot = Some((pool_key, score_bytes, device_id, logits, probs));
+            }
+            let (_, _, _, logits, probs) = slot.as_ref().unwrap();
+            Ok((logits.raw_ptr() as usize, probs.raw_ptr() as usize))
+        })?;
+        let q_shape = Shape::new(vec![400, 256]);
+        let v_shape = Shape::new(vec![1001, 256]);
+        let acl_q = AclTensor::from_device(q_ptr, &q_shape, DType::BF16);
+        let acl_k = AclTensor::from_device_transposed_2d(k_ptr, 256, 1001, DType::BF16);
+        let acl_v = AclTensor::from_device(v_ptr, &v_shape, DType::BF16);
+        let acl_logits = AclTensor::from_device(
+            logits_ptr, &score_shape, DType::BF16);
+        let acl_probs = AclTensor::from_device(
+            probs_ptr, &score_shape, DType::BF16);
+        let acl_out = AclTensor::from_device(o_ptr, &q_shape, DType::BF16);
+        run_op(
+            |ws, exec| unsafe {
+                aclnn::aclnnMmGetWorkspaceSize(
+                    acl_q.raw(), acl_k.raw(), acl_logits.raw(), 0, ws, exec)
+            },
+            |ws, size, exec, s| unsafe { aclnn::aclnnMm(ws, size, exec, s) },
+            stream,
+            "aclnnMm (expert MQA QK)",
+        )
+        .map_err(Error::Other)?;
+        run_op(
+            |ws, exec| unsafe {
+                aclnn::aclnnSoftmaxGetWorkspaceSize(
+                    acl_logits.raw(), 1, acl_probs.raw(), ws, exec)
+            },
+            |ws, size, exec, s| unsafe {
+                aclnn::aclnnSoftmax(ws, size, exec, s)
+            },
+            stream,
+            "aclnnSoftmax (expert MQA)",
+        )
+        .map_err(Error::Other)?;
+        run_op(
+            |ws, exec| unsafe {
+                aclnn::aclnnMmGetWorkspaceSize(
+                    acl_probs.raw(), acl_v.raw(), acl_out.raw(), 0, ws, exec)
+            },
+            |ws, size, exec, s| unsafe { aclnn::aclnnMm(ws, size, exec, s) },
+            stream,
+            "aclnnMm (expert MQA PV)",
+        )
+        .map_err(Error::Other)?;
+        return Ok(());
+    }
 
     // Create ACL tensors for Q, K, V, Out
     let acl_q = acl_tensor(args.query, dtype);

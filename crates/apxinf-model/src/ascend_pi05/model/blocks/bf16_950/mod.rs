@@ -1956,7 +1956,7 @@ pub(in crate::ascend_pi05::model) mod backbone {
         /// owns its device storage (deep copies the view-backed gates and the
         /// folded biases while their backing intermediates are still alive).
         /// See `prepare_all_modulation_inner` for the materialize flag.
-        fn prepare_all_modulation_materialized(
+        pub(in crate::ascend_pi05) fn prepare_all_modulation_materialized(
             &self,
             time_embeddings: &[Tensor],
         ) -> Result<Vec<Bf16StepModulation>> {

@@ -620,7 +620,7 @@ impl AutoModel {
                 feature = "ascend-950-fp8"
             ))]
             if matches!(device, Device::Npu(_)) {
-                return crate::ascend_pi05::load(path, device, options);
+                return crate::ascend_pi05::load(path, device, options, None);
             }
 
             #[cfg(feature = "cuda")]

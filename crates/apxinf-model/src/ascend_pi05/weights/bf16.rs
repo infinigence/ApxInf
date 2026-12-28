@@ -122,7 +122,7 @@ pub use linear::*;
 // Fully materialized native-BF16 PI0.5 weights (Ascend device).
 
 use crate::ascend_pi05::backend::Context;
-use apxinf_core::{Result, Tensor};
+use apxinf_core::{DType, Result, Tensor};
 
 use crate::ascend_pi05::{
     ActionLayerWeights, AdaRmsNormWeights, LanguageLayerWeights, LayerNormWeights, Pi05Weights,
@@ -267,23 +267,25 @@ impl Bf16DeviceVisionBlock {
         int8: bool,
         fp8: bool,
     ) -> Result<Self> {
-        // FP8 recipe (`fp8_static`): like the action expert, quantize only the
-        // large vision MLP pair at upload. The FC1/FC2 GEMMs dominate the BF16
-        // vision block ([768,1152]x[1152,4304] and the reverse), while the QKV
-        // and output projections are small enough that a per-layer runtime
-        // DynamicQuant launch would outweigh the FP8 GEMM saving. The biases
-        // stay on the packed linear and are applied by the existing downstream
-        // Gelu/add-residual kernels, so the execution schedule is unchanged.
+        // FP8 recipe: `fp8-mixed6` pre-quantizes every vision projection, so the
+        // offline `qweight`/`weight_scale` pair is uploaded as-is (bias kept in
+        // BF16 and applied by the downstream Gelu/add-residual kernels, so the
+        // execution schedule is unchanged). The older `fp8` checkpoint keeps
+        // vision BF16 and only its large MLP pair is quantized at upload.
+        let offline = fp8 && weights.q.weight.dtype() == DType::F8E4M3;
         Ok(Self {
             norm1: Bf16DeviceLayerNorm::from_host(&weights.norm1, backend)?,
-            // The fused `vision_qkv_fused` kernel injects the bias through the
-            // cube bias table *before* Fixpipe applies the per-channel scale, so
-            // the quantiser must emit `bias / weight_scale` as F32.
-            qkv: if fp8 {
+            qkv: if offline {
+                // Fused `vision_qkv_fused` consumes the row-major `[3456,1152]`
+                // `[N,K]` code block plus a pre-scaled F32 bias.
+                super::fp8_static::vision_qkv_offline(
+                    &[&weights.q, &weights.k, &weights.v],
+                    backend,
+                )?
+            } else if fp8 {
                 super::fp8_static::quantize_bf16_fp8_vision_qkv(
                     &[&weights.q, &weights.k, &weights.v],
                     backend,
-                    true,
                     true,
                 )?
             } else {
@@ -292,14 +294,35 @@ impl Bf16DeviceVisionBlock {
                     backend,
                 )?
             },
-            output: Bf16LinearWeights::from_host(&weights.output, backend)?,
+            output: if offline {
+                // Offline codes already carry the checkpoint's per-channel scales
+                // and a BF16 bias; upload them verbatim so the GEMM sees the same
+                // `[N,K]` transposeB contract as the language layers.
+                super::fp8_static::from_host_with_bias(&weights.output, backend)?
+            } else if fp8 {
+                super::fp8_static::quantize_bf16_fp8_group_layout(
+                    &[&weights.output],
+                    backend,
+                    true,
+                    false,
+                )?
+            } else {
+                Bf16LinearWeights::from_host(&weights.output, backend)?
+            },
             norm2: Bf16DeviceLayerNorm::from_host(&weights.norm2, backend)?,
-            fc1: if fp8 {
+            fc1: if offline {
+                super::fp8_static::from_host_with_bias(&weights.fc1, backend)?
+            } else if fp8 {
                 super::fp8_static::quantize_bf16_fp8_group(&[&weights.fc1], backend, true)?
             } else {
                 Bf16LinearWeights::from_host(&weights.fc1, backend)?
             },
-            fc2: if fp8 {
+            fc2: if offline {
+                // The upload path emits fc2 in the plain `[K,N]` layout
+                // (`transpose_b = false`), so the offline `[N=1152, K=4304]`
+                // codes must be transposed to match.
+                super::fp8_static::from_host_with_bias_transposed(&weights.fc2, backend)?
+            } else if fp8 {
                 super::fp8_static::quantize_bf16_fp8_group_layout(
                     &[&weights.fc2],
                     backend,
@@ -369,50 +392,117 @@ impl Bf16DeviceActionLayer {
             &weights.attention.v,
         ];
         let gate_up_parts = [&weights.mlp.up, &weights.mlp.gate];
-        // FP8 recipe: qkv, gate/up and down projections are quantized at upload in
-        // the cast-only (INT64 weight scale) form. Gate/up consumes AdaRMS F8
-        // codes directly; down consumes the GeGLU F8 epilogue codes; qkv is
-        // fed the next-layer AdaRMS F8 codes (the residual/norm launch emits
-        // them). The output projection stays BF16: its FP8 cast launch costs
-        // more than the FP8 GEMM saves at M=50 (round-0025 profile).
-        // BF16 activations are bounded, so the cast-only recipe avoids
-        // the per-row absmax rescale chain and the extra DynamicQuant launches.
-        #[cfg(feature = "ascend-950-bf16")]
-        let fp8_qkv = super::fp8_static::quantize_bf16_fp8_kernel_parts(
-            &qkv_parts, backend, 256, 256, false, 2048, 0.0625,
-        )?;
-        #[cfg(not(feature = "ascend-950-bf16"))]
-        let fp8_qkv = super::fp8_static::quantize_bf16_fp8_group(&qkv_parts, backend, true)?;
-        #[cfg(feature = "ascend-950-bf16")]
-        let fp8_gate_up = super::fp8_static::quantize_bf16_fp8_kernel_parts(
-            &gate_up_parts, backend, 256, 128, true, 0, 1.0,
-        )?;
-        #[cfg(not(feature = "ascend-950-bf16"))]
-        let fp8_gate_up = super::fp8_static::quantize_bf16_fp8_group(
-            &gate_up_parts, backend, true,
-        )?;
-        // The offline FP8 recipe quantizes the *language* backbone only. The
-        // action expert stays BF16 end to end: its AdaRMS prologue feeds the
-        // QKV GEMM from a modulation-modulated residual that this block does not
-        // emit as F8 codes, and its M=50 GEMMs are small enough that the FP8
-        // cast traffic cancels the GEMM saving (round-0025 profile on the FP8
-        // branch measured the same split — 597 BF16 expert matmuls per replay
-        // against only the language/vision 79 FP8 GEMMs).
-        let _ = (&fp8_qkv, &fp8_gate_up);
-        let (qkv, output, gate_up, down) = (
-            Bf16LinearWeights::from_host_parts(&qkv_parts, backend)?,
-            Bf16LinearWeights::from_host(&weights.attention.output, backend)?,
-            Bf16LinearWeights::from_host_parts(&gate_up_parts, backend)?,
-            Bf16LinearWeights::from_host(&weights.mlp.down, backend)?,
-        );
+        // FP8 recipe: `fp8-mixed6` pre-quantizes every expert projection, so the
+        // offline codes are uploaded as-is; the older `fp8` checkpoint keeps the
+        // expert BF16 and quantizes qkv/gate-up/down at upload in the cast-only
+        // (INT64 weight scale) form. Gate/up consumes AdaRMS F8 codes directly;
+        // down consumes the GeGLU F8 epilogue codes; qkv is fed the next-layer
+        // AdaRMS F8 codes (the residual/norm launch emits them).
+        //
+        // The output projection joins the FP8 group only for the offline recipe.
+        // round-0025 showed this site was a net loss when the BF16->F8 cast ran
+        // per layer; the offline quantisation removes the upload-time cost but
+        // keeps that runtime cast, so the benchmark reports the real price of
+        // this alignment instead of assuming a gain.
+        let offline = fp8 && weights.attention.q.weight.dtype() == DType::F8E4M3;
+        let fp8_qkv = if fp8 {
+            if offline {
+                // The fused expert kernel reads a panel-major code layout with
+                // the Q `1/sqrt(head_dim)` factor folded into its scales, so the
+                // offline codes are re-permuted exactly like the upload path.
+                #[cfg(feature = "ascend-950-fp8")]
+                let packed = super::fp8_static::reorder_offline_fp8_kernel_parts(
+                    &qkv_parts, backend, 256, 256, false, 2048, 0.0625,
+                )?;
+                #[cfg(not(feature = "ascend-950-fp8"))]
+                let packed = super::fp8_static::from_host_parts(&qkv_parts, backend)?;
+                packed
+            } else {
+                #[cfg(feature = "ascend-950-fp8")]
+                let packed = super::fp8_static::quantize_bf16_fp8_kernel_parts(
+                    &qkv_parts, backend, 256, 256, false, 2048, 0.0625,
+                )?;
+                #[cfg(not(feature = "ascend-950-fp8"))]
+                let packed = super::fp8_static::quantize_bf16_fp8_group(&qkv_parts, backend, true)?;
+                packed
+            }
+        } else {
+            Bf16LinearWeights::from_host_parts(&qkv_parts, backend)?
+        };
+        let fp8_gate_up = if fp8 {
+            if offline {
+                #[cfg(feature = "ascend-950-fp8")]
+                let packed = super::fp8_static::reorder_offline_fp8_kernel_parts(
+                    &gate_up_parts, backend, 256, 128, true, 0, 1.0,
+                )?;
+                #[cfg(not(feature = "ascend-950-fp8"))]
+                let packed = super::fp8_static::from_host_parts(&gate_up_parts, backend)?;
+                packed
+            } else {
+                #[cfg(feature = "ascend-950-fp8")]
+                let packed = super::fp8_static::quantize_bf16_fp8_kernel_parts(
+                    &gate_up_parts, backend, 256, 128, true, 0, 1.0,
+                )?;
+                #[cfg(not(feature = "ascend-950-fp8"))]
+                let packed =
+                    super::fp8_static::quantize_bf16_fp8_group(&gate_up_parts, backend, true)?;
+                packed
+            }
+        } else {
+            Bf16LinearWeights::from_host_parts(&gate_up_parts, backend)?
+        };
+        let (qkv, output, gate_up, down) = if fp8 {
+            let output_weights = if offline {
+                // `fp8-mixed6` stores the expert o_proj as cast-only codes, so it
+                // joins the FP8 group. round-0025 kept this site BF16 because the
+                // upload-time BF16->F8 cast dominated at M=50; the offline recipe
+                // removes that cast.
+                super::fp8_static::from_host(&weights.attention.output, backend)?
+            } else {
+                super::fp8_static::quantize_bf16_fp8_group(
+                    &[&weights.attention.output],
+                    backend,
+                    true,
+                )?
+            };
+            // Round-0021: cast-only activation form (INT64 weight scale).
+            // RMS-normalized activations are ~unit magnitude, so the E4M3
+            // relative precision does not need a per-row absmax rescale;
+            // dropping it removes the reduction chain from AdaRMS.
+            let down_weights = if offline {
+                super::fp8_static::from_host(&weights.mlp.down, backend)?
+            } else {
+                super::fp8_static::quantize_bf16_fp8_group(&[&weights.mlp.down], backend, true)?
+            };
+            (fp8_qkv, output_weights, fp8_gate_up, down_weights)
+        } else {
+            (
+                fp8_qkv,
+                Bf16LinearWeights::from_host(&weights.attention.output, backend)?,
+                fp8_gate_up,
+                Bf16LinearWeights::from_host(&weights.mlp.down, backend)?,
+            )
+        };
         Ok(Self {
             input_modulation: modulation_to_device(&weights.input_norm, backend)?,
             qkv,
             output,
             post_attention_modulation: modulation_to_device(&weights.post_attention_norm, backend)?,
             gate_up,
-            gate: Bf16LinearWeights::from_host(&weights.mlp.gate, backend)?,
-            up: Bf16LinearWeights::from_host(&weights.mlp.up, backend)?,
+            // The standalone gate/up copies feed the paths that read one half of
+            // the packed projection. `fp8-mixed6` stores them as offline F8
+            // codes, so they upload through the FP8 path rather than the BF16
+            // packer, which cannot interpret scale-less E4M3 data.
+            gate: if offline {
+                super::fp8_static::from_host(&weights.mlp.gate, backend)?
+            } else {
+                Bf16LinearWeights::from_host(&weights.mlp.gate, backend)?
+            },
+            up: if offline {
+                super::fp8_static::from_host(&weights.mlp.up, backend)?
+            } else {
+                Bf16LinearWeights::from_host(&weights.mlp.up, backend)?
+            },
             down,
         })
     }

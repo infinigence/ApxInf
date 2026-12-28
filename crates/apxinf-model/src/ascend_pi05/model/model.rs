@@ -1,11 +1,11 @@
 //! Construction and typed dispatch of loaded PI0.5 computation (Ascend, BF16 residuals and selective INT8).
-use super::blocks::{Bf16Blocks, Blocks, L3Policies};
+use super::blocks::{Bf16Blocks, L3Policies};
 use super::Bf16Model;
 use super::Pi05Model;
-use crate::ascend_pi05::backend::{self, Context, DeviceBuffer};
+use crate::ascend_pi05::backend::{self, Context};
 use crate::ascend_pi05::weights::Bf16Weights;
-use crate::ascend_pi05::Pi05Config;
-use apxinf_core::{DType, Error, Result, Tensor};
+use crate::ascend_pi05::{sinusoidal_time_embedding, Pi05Config};
+use apxinf_core::{Result, Tensor};
 use std::sync::Arc;
 
 pub fn build_bf16_model(
@@ -13,80 +13,107 @@ pub fn build_bf16_model(
     config: Arc<Pi05Config>,
     weights: Arc<Bf16Weights>,
 ) -> Result<Arc<Pi05Model<Bf16Blocks>>> {
+    build_bf16_model_with_policies(backend, config, weights, L3Policies::default())
+}
+
+pub(in crate::ascend_pi05) fn build_bf16_model_with_policies(
+    backend: Arc<Context>,
+    config: Arc<Pi05Config>,
+    weights: Arc<Bf16Weights>,
+    policies: L3Policies,
+) -> Result<Arc<Pi05Model<Bf16Blocks>>> {
     Ok(Arc::new(Pi05Model::from_blocks(Bf16Blocks::new(
-        backend, config, weights, L3Policies::default(),
+        backend, config, weights, policies,
     )?)))
 }
 
+pub fn upload_time_embeddings_bf16(config: &Pi05Config, context: &Context) -> Result<Vec<Tensor>> {
+    (0..config.num_flow_steps)
+        .map(|step| {
+            let time = config.flow_start_time * (1.0 - step as f32 / config.num_flow_steps as f32);
+            let values = sinusoidal_time_embedding(
+                time,
+                config.action_expert.width,
+                config.time_min_period,
+                config.time_max_period,
+            )
+            .into_iter()
+            .map(half::bf16::from_f32)
+            .collect::<Vec<_>>();
+            backend::to_device(
+                context,
+                &Tensor::from_bf16(vec![1, config.action_expert.width], &values)?,
+            )
+        })
+        .collect()
+}
 
-type Modulation = Vec<<Bf16Blocks as Blocks>::StepModulation>;
+use crate::ascend_pi05::backend::DeviceBuffer;
+use apxinf_core::{DType, Error};
 
 #[derive(Clone)]
-pub(in crate::ascend_pi05) struct ModelVariant {
-    model: Bf16Model,
-    time_embeddings: Arc<Vec<Tensor>>,
-    load_modulation: Option<Arc<Modulation>>,
-    int8: bool,
-    fp8: bool,
+pub(in crate::ascend_pi05) enum ModelVariant {
+    Bf16 {
+        model: Bf16Model,
+        time_embeddings: Arc<Vec<Tensor>>,
+        #[cfg(feature = "ascend-910b-bf16")]
+        modulation: Arc<Vec<super::blocks::bf16::backbone::Bf16StepModulation>>,
+    },
+    Int8Dynamic {
+        model: Bf16Model,
+        time_embeddings: Arc<Vec<Tensor>>,
+    },
+    /// Offline FP8 (`fp8-mixed6`): FP8 W8A8 language layers over the common
+    /// BF16 residual tree; vision and the action expert stay BF16.
+    Fp8Static {
+        model: Bf16Model,
+        time_embeddings: Arc<Vec<Tensor>>,
+    },
 }
 
 impl ModelVariant {
-    pub(in crate::ascend_pi05) fn new(
-        model: Bf16Model,
-        time_embeddings: Arc<Vec<Tensor>>,
-        int8: bool,
-        fp8: bool,
-    ) -> Result<Self> {
-        let load_modulation = model.blocks.load_modulation(&time_embeddings)?;
-        if load_modulation.is_some() {
+    pub(in crate::ascend_pi05) fn bf16(model: Bf16Model, time_embeddings: Arc<Vec<Tensor>>) -> Result<Self> {
+        #[cfg(feature = "ascend-910b-bf16")]
+        let modulation = {
+            let value = model.prepare_all_modulation(&time_embeddings)?;
             backend::synchronize(model.backend())?;
-        }
-        Ok(Self {
+            Arc::new(value)
+        };
+        Ok(Self::Bf16 {
             model,
             time_embeddings,
-            load_modulation: load_modulation.map(Arc::new),
-            int8,
-            fp8,
+            #[cfg(feature = "ascend-910b-bf16")]
+            modulation,
         })
     }
 
-    pub(in crate::ascend_pi05) fn overlap_cuts(&self, count: usize) -> Option<&'static [usize]> {
-        let config = self.model.config();
-        let cuts: &[usize] = if config.language.depth == 18 { &[8, 12, 14, 16] } else { &[9] };
-        let tokens = config.num_views * config.patches_per_view() + count;
-        (self.int8 && cuts[cuts.len() - 1] < config.language.depth
-            && self.model.blocks.supports_overlap(tokens)).then_some(cuts)
-    }
-
-    pub(in crate::ascend_pi05) fn infer_overlapped<'a>(
-        &self, patches: &Tensor, ids: &DeviceBuffer, count: usize, noise: &Tensor, cuts: &[usize],
-        regions: &mut backend::CaptureRegions<'a>, secondary: &backend::CaptureStream,
-        session: &'a backend::ExecutionSession,
-    ) -> Result<Tensor> {
-        let vision = self.model.encode_vision(patches)?;
-        let embedded = self.model.embed_prefix(&vision, ids, count)?;
-        self.model.blocks.infer_overlapped(&embedded, noise, cuts, regions, secondary, session)
-    }
-
     pub(in crate::ascend_pi05) fn name(&self) -> &'static str {
-        if self.fp8 {
-            "fp8_static"
-        } else if self.int8 {
-            "int8_dynamic"
-        } else {
-            "bf16"
+        match self {
+            Self::Bf16 { .. } => "bf16",
+            Self::Int8Dynamic { .. } => "int8_dynamic",
+            Self::Fp8Static { .. } => "fp8_static",
         }
     }
 
     pub(in crate::ascend_pi05) fn input_dtype(&self) -> DType {
-        DType::BF16
+        match self {
+            Self::Bf16 { .. } | Self::Int8Dynamic { .. } | Self::Fp8Static { .. } => DType::BF16,
+        }
+    }
+
+    pub(in crate::ascend_pi05) fn captured_patch_dtype(&self, _raw_rgb: bool) -> DType {
+        self.input_dtype()
     }
 
     pub(in crate::ascend_pi05) fn workspace_requirements(
         &self,
         token_count: usize,
     ) -> Result<super::WorkspaceRequirements> {
-        self.model.workspace_requirements(token_count)
+        match self {
+            Self::Bf16 { model, .. }
+            | Self::Int8Dynamic { model, .. }
+            | Self::Fp8Static { model, .. } => model.workspace_requirements(token_count),
+        }
     }
 
     pub(in crate::ascend_pi05) fn infer(
@@ -95,26 +122,35 @@ impl ModelVariant {
         token_ids: &DeviceBuffer,
         token_count: usize,
         noise: &Tensor,
+        _prequantized_fp8_patches: bool,
+        position_offset: Option<usize>,
     ) -> Result<Tensor> {
-        if let Some(modulation) = &self.load_modulation {
-            return self.model.infer_with_modulation(
-                patches, token_ids, token_count, noise, modulation, None,
-            );
+        match self {
+            #[cfg(feature = "ascend-910b-bf16")]
+            Self::Bf16 { model, modulation, .. } => model.infer_with_modulation(
+                patches, token_ids, token_count, noise, modulation, position_offset,
+            ),
+            #[cfg(not(feature = "ascend-910b-bf16"))]
+            Self::Bf16 { model, time_embeddings } => model.infer(
+                patches, token_ids, token_count, noise, time_embeddings, position_offset,
+            ),
+            Self::Int8Dynamic {
+                model,
+                time_embeddings,
+            }
+            | Self::Fp8Static {
+                model,
+                time_embeddings,
+            } => model.infer(
+                patches,
+                token_ids,
+                token_count,
+                noise,
+                time_embeddings,
+                position_offset,
+            ),
         }
-        self.model.infer(
-            patches, token_ids, token_count, noise, &self.time_embeddings, None,
-        )
     }
-
-    /// Prepare outside the capture/session so graph-referenced buffers have stable addresses.
-    pub(in crate::ascend_pi05) fn prepare_forward(&self) -> Result<PreparedForward> {
-        let modulation = self.model.blocks.capture_modulation(&self.time_embeddings)?;
-        if modulation.is_some() {
-            backend::synchronize(self.model.backend())?;
-        }
-        Ok(PreparedForward { model: self.clone(), modulation })
-    }
-
     pub(in crate::ascend_pi05) fn infer_with_dump(
         &self,
         patches: &Tensor,
@@ -123,20 +159,66 @@ impl ModelVariant {
         noise: &Tensor,
         position_offset: Option<usize>,
     ) -> Result<super::DumpOutput> {
-        self.model.infer_with_dump(
-            patches, token_ids, token_count, noise, &self.time_embeddings, position_offset,
-        )
+        match self {
+            Self::Bf16 {
+                model,
+                time_embeddings,
+                ..
+            }
+            | Self::Int8Dynamic {
+                model,
+                time_embeddings,
+            }
+            | Self::Fp8Static {
+                model,
+                time_embeddings,
+            } => model.infer_with_dump(
+                patches,
+                token_ids,
+                token_count,
+                noise,
+                time_embeddings,
+                position_offset,
+            ),
+        }
     }
 
+    pub(in crate::ascend_pi05) fn with_model<O: ModelOperation>(
+        &self,
+        operation: O,
+    ) -> Result<O::Output> {
+        match self {
+            Self::Bf16 {
+                model,
+                time_embeddings,
+                ..
+            }
+            | Self::Int8Dynamic {
+                model,
+                time_embeddings,
+            }
+            | Self::Fp8Static {
+                model,
+                time_embeddings,
+            } => operation.run(model, time_embeddings),
+        }
+    }
+}
+
+impl ModelVariant {
     pub(in crate::ascend_pi05) fn preprocess_rgb(
         &self,
         images: &DeviceBuffer,
         patches: &Tensor,
         layout: crate::ascend_pi05::AscendPi05ImageLayout,
     ) -> Result<()> {
-        self.model.preprocess(images, patches, layout)
+        use super::PrepareBlocks;
+        match self {
+            Self::Bf16 { model, .. }
+            | Self::Int8Dynamic { model, .. }
+            | Self::Fp8Static { model, .. } => model.blocks.preprocess(images, patches, layout),
+        }
     }
-
     pub(in crate::ascend_pi05) fn calibrate(
         &self,
         patches: &Tensor,
@@ -144,34 +226,91 @@ impl ModelVariant {
         count: usize,
         noise: &Tensor,
     ) -> Result<std::collections::BTreeMap<String, f32>> {
-        if self.int8 {
-            return Err(Error::Other(
+        match self {
+            Self::Bf16 {
+                model,
+                time_embeddings,
+                ..
+            } => model.calibrate(patches, tokens, count, noise, time_embeddings),
+            _ => Err(Error::Other(
                 "PI0.5 calibration requires model_variant=bf16".into(),
-            ));
+            )),
         }
-        self.model.calibrate(patches, tokens, count, noise, &self.time_embeddings)
     }
-}
+    // ── Iteration 7: out-of-graph pre-computed modulation ──────────────────
+    //
+    // The modulation chain (conditioning + fold gemms + slice/adds) is moved
+    // OUT of the RI capture. compute once per prepared inference, OUTSIDE the
+    // session (so its output buffers are standalone aclrtMalloc, addresses
+    // absolutely stable — never touched by the pool reset that clobbered the
+    // iteration-1 attempt), then have the capture closure only *reference*
+    // the pre-computed tensors via `infer_with_prepared_modulation`.
 
-/// Owns the model state used by the captured forward. Keep it alive until the graph is destroyed.
-pub(in crate::ascend_pi05) struct PreparedForward {
-    model: ModelVariant,
-    modulation: Option<Modulation>,
-}
+    /// Pre-compute all per-step modulation OUTSIDE any session/capture context.
+    ///
+    /// The returned `PreparedModulation` owns the device tensors (standalone
+    /// allocation, fixed addresses). Replay references these buffers by
+    /// address — the graph never recomputes the modulation chain.
+    pub(in crate::ascend_pi05) fn prepare_modulation(
+        &self,
+    ) -> Result<PreparedModulation> {
+        match self {
+            Self::Bf16 {
+                model,
+                time_embeddings,
+                ..
+            }
+            | Self::Int8Dynamic { model, time_embeddings }
+            | Self::Fp8Static { model, time_embeddings } => {
+                #[cfg(any(feature = "ascend-910b-fusions", feature = "ascend-910b-bf16"))]
+                let result = model.prepare_all_modulation(time_embeddings);
+                #[cfg(not(any(feature = "ascend-910b-fusions", feature = "ascend-910b-bf16")))]
+                let result = model.blocks.prepare_all_modulation_materialized(time_embeddings);
+                result.map(PreparedModulation::Bf16)
+            },
+        }
+    }
 
-impl PreparedForward {
-    pub(in crate::ascend_pi05) fn infer(
+    /// Forward pass that REUSES pre-computed modulation instead of running the
+    /// modulation chain. Used as the capture closure body in iteration 7.
+    ///
+    /// `position_offset=None` (graph mode; capturing with a real offset bakes
+    /// shifted RoPE frequencies — only eager mode supports valid_prefix_tokens).
+    pub(in crate::ascend_pi05) fn infer_with_prepared_modulation(
         &self,
         patches: &Tensor,
         token_ids: &DeviceBuffer,
         token_count: usize,
         noise: &Tensor,
+        modulation: &PreparedModulation,
+        position_offset: Option<usize>,
     ) -> Result<Tensor> {
-        if let Some(modulation) = &self.modulation {
-            return self.model.model.infer_with_modulation(
-                patches, token_ids, token_count, noise, modulation, None,
-            );
+        match self {
+            Self::Bf16 { model, .. }
+            | Self::Int8Dynamic { model, .. }
+            | Self::Fp8Static { model, .. } => {
+                let PreparedModulation::Bf16(modulation) = modulation;
+                model.infer_with_modulation(patches, token_ids, token_count, noise, modulation, position_offset)
+            }
         }
-        self.model.infer(patches, token_ids, token_count, noise)
     }
+}
+
+/// Type-erased per-step modulation set, pre-computed outside the RI graph.
+///
+/// Owns all device buffers so the addresses referenced by replay stay valid
+/// for the prepared inference lifetime.
+pub(in crate::ascend_pi05) enum PreparedModulation {
+    Bf16(Vec<super::blocks::bf16::backbone::Bf16StepModulation>),
+}
+
+
+/// Internal static-dispatch seam.
+pub(in crate::ascend_pi05) trait ModelOperation {
+    type Output;
+    fn run<B: super::PrepareBlocks>(
+        self,
+        model: &Arc<Pi05Model<B>>,
+        embeddings: &[Tensor],
+    ) -> Result<Self::Output>;
 }

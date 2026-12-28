@@ -14,34 +14,13 @@ use crate::vla::{
 };
 
 use crate::ascend_pi05::backend::{
-    self, capture, transfers, CapturedGraph, Context, DeviceBuffer, ExecutionSession,
-    ImageLayout as KernelImageLayout, PinnedReplay, RawStream,
+    self, ops, transfers, Context, DeviceBuffer, ExecutionSession, ImageLayout as KernelImageLayout,
 };
-use crate::ascend_pi05::model::{ModelVariant, PreparedForward};
+use crate::ascend_pi05::model::ModelVariant;
 use crate::ascend_pi05::Pi05Config;
+use apxinf_ascend::l3::graph::{capture, CapturedGraph};
 
-use super::staged_replay::StagedReplay;
-
-enum ReplayPlan {
-    Single(CapturedGraph),
-    Staged(StagedReplay),
-}
-
-impl ReplayPlan {
-    fn stream(&self) -> RawStream {
-        match self {
-            Self::Single(graph) => graph.stream(),
-            Self::Staged(graph) => graph.stream(),
-        }
-    }
-
-    fn replay(&self) -> Result<()> {
-        match self {
-            Self::Single(graph) => graph.replay(),
-            Self::Staged(graph) => graph.replay(),
-        }
-    }
-}
+use apxinf_ascend::l3::pinned_replay::PinnedReplay;
 
 struct EagerInputs {
     patches: Tensor,
@@ -65,9 +44,10 @@ pub struct Pi05PreparedInference {
     model: ModelVariant,
     inputs: EagerInputs,
     normal_generator: RefCell<Box<dyn NormalGenerator>>,
-    captured_graph: Option<ReplayPlan>,
+    captured_graph: Option<CapturedGraph>,
     pinned_replay: Option<RefCell<PinnedReplay>>,
-    prepared_forward: Option<PreparedForward>,
+    #[cfg(not(any(feature = "ascend-910b-fusions", feature = "ascend-910b-bf16")))]
+    modulation: Option<crate::ascend_pi05::model::PreparedModulation>,
     /// Output tensor from the capture run. After graph replay, this tensor's
     /// device buffer contains the new inference result.
     capture_output: Option<Tensor>,
@@ -87,7 +67,8 @@ impl Drop for Pi05PreparedInference {
         // aclmdlRIDestroy to segfault on freed pool memory.
         self.pinned_replay.take();
         self.captured_graph.take();
-        self.prepared_forward.take();
+        #[cfg(not(any(feature = "ascend-910b-fusions", feature = "ascend-910b-bf16")))]
+        self.modulation.take();
         // Drop capture_output next — it may reference pool memory.
         self.capture_output.take();
         // Remaining fields (inputs, session/pool, model, etc.) drop in
@@ -124,17 +105,16 @@ impl Pi05PreparedInference {
                 "initial latent",
             )?
             .expect("provided latent");
-            backend::reset_diagnostics();
-            let actions = staging.borrow_mut().run_on(
+            apxinf_ascend::l3::reset_diagnostics();
+            let actions = staging.borrow_mut().run(
                 &self.backend,
-                graph.stream(),
-                || graph.replay(),
+                graph,
                 (&patches, &self.inputs.patches),
                 (&noise, &self.inputs.noise),
                 (&request.observation.token_ids, &self.inputs.token_ids),
                 output,
             )?;
-            backend::print_diagnostics();
+            apxinf_ascend::l3::print_diagnostics();
             return Ok(actions);
         }
         let action = self.run(request)?;
@@ -190,7 +170,9 @@ impl Pi05PreparedInference {
     }
 
     fn run_eager(&self, inputs: &EagerInputs, request: &VlaRequest<'_>) -> Result<Action> {
+        let observation = request.observation;
         self.update_eager_inputs(inputs, request)?;
+        let raw_rgb = matches!(&observation.vision, VisionObservation::RgbU8 { .. });
 
         // RGB preprocessing if needed
         if let (Some(raw), Some(layout)) = (&inputs.raw_images, self.spec.image_layout) {
@@ -199,15 +181,17 @@ impl Pi05PreparedInference {
         }
 
         // Phase 5a diagnostics: reset counters before inference
-        backend::reset_diagnostics();
+        apxinf_ascend::l3::reset_diagnostics();
         let infer_start = std::time::Instant::now();
 
-        let action = backend::with_session(&inputs.session, || {
+        let action = ops::with_session(&inputs.session, || {
             self.model.infer(
                 &inputs.patches,
                 &inputs.token_ids,
                 self.spec.token_count,
                 &inputs.noise,
+                raw_rgb,
+                None::<usize>,
             )
         })?;
 
@@ -220,7 +204,7 @@ impl Pi05PreparedInference {
 
         let sync_elapsed = sync_start.elapsed();
 
-        backend::print_diagnostics();
+        apxinf_ascend::l3::print_diagnostics();
 
         Ok(Action::new(self.backend.retain_output(&action)?))
     }
@@ -254,6 +238,7 @@ impl PreparedInference for Pi05PreparedInference {
             )));
         }
         self.update_eager_inputs(&self.inputs, request)?;
+        let raw_rgb = matches!(&observation.vision, VisionObservation::RgbU8 { .. });
 
         // RGB preprocessing if needed (outside graph/closure — input update)
         if let (Some(raw), Some(layout)) = (&self.inputs.raw_images, self.spec.image_layout) {
@@ -261,7 +246,7 @@ impl PreparedInference for Pi05PreparedInference {
                 .preprocess_rgb(raw, &self.inputs.patches, kernel_image_layout(layout))?;
         }
 
-        backend::reset_diagnostics();
+        apxinf_ascend::l3::reset_diagnostics();
         let infer_start = std::time::Instant::now();
 
         let action = if let Some(graph) = &self.captured_graph {
@@ -271,12 +256,14 @@ impl PreparedInference for Pi05PreparedInference {
             self.capture_output.clone().expect("capture output")
         } else {
             // Eager mode: run all 4761 ops through with_session.
-            backend::with_session(&self.inputs.session, || {
+            ops::with_session(&self.inputs.session, || {
                 self.model.infer(
                     &self.inputs.patches,
                     &self.inputs.token_ids,
                     self.spec.token_count,
                     &self.inputs.noise,
+                    raw_rgb,
+                    None::<usize>,
                 )
             })?
         };
@@ -293,7 +280,7 @@ impl PreparedInference for Pi05PreparedInference {
         } else {
             "eager"
         };
-        backend::print_diagnostics();
+        apxinf_ascend::l3::print_diagnostics();
 
         Ok(Action::new(self.backend.retain_output(&action)?))
     }
@@ -351,11 +338,12 @@ impl Pi05ModelRunner {
             )));
         }
         let dtype = self.model.input_dtype();
+        let raw_rgb = spec.image_layout.is_some();
         let patches = backend::to_device(
             &self.backend,
             &Tensor::zeros(
                 patch_shape(&self.config),
-                self.model.input_dtype(),
+                self.model.captured_patch_dtype(raw_rgb),
             ),
         )?;
         let noise = backend::to_device(
@@ -391,12 +379,13 @@ impl Pi05ModelRunner {
             token_ids,
             session,
         };
+        let raw_rgb = inputs.raw_images.is_some();
 
         // Phase 5a diagnostics: time the prepare phase
-        backend::reset_diagnostics();
+        apxinf_ascend::l3::reset_diagnostics();
         let prepare_start = std::time::Instant::now();
 
-        let output = backend::prepare_with_session(&inputs.session, || {
+        let output = ops::prepare_with_session(&inputs.session, || {
             if let (Some(raw), Some(layout)) = (&inputs.raw_images, spec.image_layout) {
                 self.model
                     .preprocess_rgb(raw, &inputs.patches, kernel_image_layout(layout))?;
@@ -406,6 +395,8 @@ impl Pi05ModelRunner {
                 &inputs.token_ids,
                 spec.token_count,
                 &inputs.noise,
+                raw_rgb,
+                None,
             )
         })?;
 
@@ -414,7 +405,7 @@ impl Pi05ModelRunner {
         backend::synchronize(&self.backend)?;
         let sync_elapsed = sync_start.elapsed();
 
-        backend::print_diagnostics();
+        apxinf_ascend::l3::print_diagnostics();
 
         drop(output);
         Ok(inputs)
@@ -443,7 +434,8 @@ impl Pi05ModelRunner {
             normal_generator: RefCell::new(normal_generator),
             captured_graph: None,
             pinned_replay: None,
-            prepared_forward: None,
+            #[cfg(not(any(feature = "ascend-910b-fusions", feature = "ascend-910b-bf16")))]
+            modulation: None,
             capture_output: None,
             fallback_reason: None,
         })
@@ -477,34 +469,39 @@ impl Pi05ModelRunner {
                 .preprocess_rgb(raw, &inputs.patches, kernel_image_layout(layout))?;
         }
 
+        // Capture only the model.infer forward pass into an RI graph.
         let capture_start = std::time::Instant::now();
-        let prepared_forward = self.model.prepare_forward()?;
-        let capture_single = || {
-            capture(&self.backend, &inputs.session, || {
-                prepared_forward.infer(&inputs.patches, &inputs.token_ids, spec.token_count, &inputs.noise)
-            })
-            .map(|(graph, output)| (ReplayPlan::Single(graph), output))
-        };
-        let staged = if raw_rgb {
-            None
-        } else {
-            match StagedReplay::capture(
-                &self.model, &self.backend, &inputs.session,
-                &inputs.patches, &inputs.token_ids, spec.token_count, &inputs.noise,
-            ) {
-                Ok(staged) => staged.map(|(graph, output)| (ReplayPlan::Staged(graph), output)),
-                Err(error) => {
-                    eprintln!("[apxinf] PI0.5 staged graph capture failed: {error}");
-                    None
-                }
-            }
-        };
-        let (captured_graph, output) = match staged {
-            Some(replay) => replay,
-            None => capture_single()?,
-        };
+        let backend_ref = &self.backend;
+        let model_ref = &self.model;
+        let inputs_ref = &inputs;
+        let token_count = spec.token_count;
+
+        // Graph capture fixes position_offset to None (original mode).
+        // The current public request contract uses the full prefix positions.
+        #[cfg(not(any(feature = "ascend-910b-fusions", feature = "ascend-910b-bf16")))]
+        let modulation = self.model.prepare_modulation()?;
+        #[cfg(not(any(feature = "ascend-910b-fusions", feature = "ascend-910b-bf16")))]
+        backend::synchronize(&self.backend)?;
+        #[cfg(any(feature = "ascend-910b-fusions", feature = "ascend-910b-bf16"))]
+        let (captured_graph, output) = capture(backend_ref, &inputs.session, || {
+            model_ref.infer(
+                &inputs_ref.patches,
+                &inputs_ref.token_ids,
+                token_count,
+                &inputs_ref.noise,
+                raw_rgb,
+                None,
+            )
+        })?;
+        #[cfg(not(any(feature = "ascend-910b-fusions", feature = "ascend-910b-bf16")))]
+        let (captured_graph, output) = capture(backend_ref, &inputs.session, || {
+            model_ref.infer_with_prepared_modulation(
+                &inputs_ref.patches, &inputs_ref.token_ids, token_count,
+                &inputs_ref.noise, &modulation, None,
+            )
+        })?;
         let capture_elapsed = capture_start.elapsed();
-        let pinned_replay = if PinnedReplay::supported() && !raw_rgb && output.dtype() == DType::BF16 {
+        let pinned_replay = if cfg!(any(feature = "ascend-910b-fusions", feature = "ascend-950-fp8")) && !raw_rgb && output.dtype() == DType::BF16 {
             PinnedReplay::new(
                 inputs.patches.size_in_bytes(),
                 inputs.noise.size_in_bytes(),
@@ -526,7 +523,8 @@ impl Pi05ModelRunner {
             normal_generator: RefCell::new(normal_generator),
             captured_graph: Some(captured_graph),
             pinned_replay,
-            prepared_forward: Some(prepared_forward),
+            #[cfg(not(any(feature = "ascend-910b-fusions", feature = "ascend-910b-bf16")))]
+            modulation: Some(modulation),
             capture_output: Some(output),
             fallback_reason: None,
         })
@@ -565,14 +563,6 @@ impl Pi05ModelRunner {
 impl VlaRuntime for Pi05ModelRunner {
     fn model_variant(&self) -> Option<&'static str> {
         Some(self.model.name())
-    }
-
-    fn denoise_schedule(&self) -> Option<(usize, f32, &'static str)> {
-        Some((
-            self.config.num_flow_steps,
-            self.config.flow_start_time,
-            self.config.denoise_solver.as_str(),
-        ))
     }
 
     fn contract(&self) -> crate::VlaContract {
@@ -759,6 +749,7 @@ impl Pi05ModelRunner {
         let observation = request.observation;
         let spec = observation.inference_spec();
         let prepared = self.build_eager(&spec)?;
+        let raw_rgb = matches!(&observation.vision, VisionObservation::RgbU8 { .. });
 
         // CRITICAL: copy provided noise/patches/token_ids into the prepared
         // eager buffers (otherwise they stay at the zeros from
@@ -774,8 +765,8 @@ impl Pi05ModelRunner {
             )?;
         }
 
-        backend::reset_diagnostics();
-        let dump = backend::with_session(&prepared.inputs.session, || {
+        apxinf_ascend::l3::reset_diagnostics();
+        let dump = ops::with_session(&prepared.inputs.session, || {
             self.model.infer_with_dump(
                 &prepared.inputs.patches,
                 &prepared.inputs.token_ids,

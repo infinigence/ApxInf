@@ -143,7 +143,7 @@ pub(super) fn project_with_prequant(
     Ok(output)
 }
 /// Fused 950 language gate/up + GeGLU for the fixed workload shape.
-#[cfg(feature = "ascend-950-bf16")]
+#[cfg(feature = "ascend-950-fp8")]
 pub(super) fn project_paired_gate_up(
     ctx: &Context,
     activation: &Tensor,

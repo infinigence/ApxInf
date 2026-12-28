@@ -12,11 +12,15 @@ pub(super) mod bf16;
 #[cfg(feature = "ascend-950-fp8")]
 #[path = "fp8_950/mod.rs"]
 pub(super) mod bf16;
-// Shared by both 950 trees: the FP8 tree mirrors the BF16 one until its
-// fp8-mixed6 composition replaces the dispatch inside it.
-#[cfg(any(feature = "ascend-950-bf16", feature = "ascend-950-fp8"))]
+// Projection helpers owned by the FP8 tree. They live under `fp8_950/` and are
+// declared here because that tree calls them as `super::fp8_static` from its
+// module-level functions, where `super` is this module.
+#[cfg(feature = "ascend-950-fp8")]
 #[path = "fp8_950/fp8_static.rs"]
 pub(super) mod fp8_static;
+#[cfg(feature = "ascend-950-fp8")]
+#[path = "fp8_950/int8_dynamic.rs"]
+pub(super) mod int8_dynamic;
 pub(super) use bf16::backbone::Bf16Blocks;
 pub use bf16::backbone::Bf16PrefixKvCache;
 
@@ -24,22 +28,11 @@ use crate::ascend_pi05::{backend, backend::DeviceBuffer, AscendPi05ImageLayout, 
 use apxinf_core::{DType, Result, Tensor};
 use std::sync::Arc;
 
-/// Resource requirements supplied by a model implementation.
-pub struct WorkspaceRequirements {
-    pub bytes: usize,
-}
-
-pub trait PrepareBlocks: Blocks + 'static {
-    fn backend(&self) -> &Arc<backend::Context>;
-    fn workspace_requirements(&self, tokens: usize) -> Result<WorkspaceRequirements>;
-    fn raw_patch_dtype(&self) -> DType;
-    fn preprocess(
-        &self,
-        images: &DeviceBuffer,
-        patches: &Tensor,
-        layout: AscendPi05ImageLayout,
-    ) -> Result<()>;
-}
+// `PrepareBlocks` and `WorkspaceRequirements` are owned by `model`, which every
+// block tree is driven through. Re-export them here so the trees that name them
+// through `super::` (they sit under `model::blocks`) resolve to the same trait
+// the dataflow layer bounds on.
+pub use super::{PrepareBlocks, WorkspaceRequirements};
 
 #[derive(Clone)]
 pub(in crate::ascend_pi05) struct L3Policies {
@@ -51,10 +44,21 @@ pub(in crate::ascend_pi05) struct L3Policies {
 
 impl Default for L3Policies {
     fn default() -> Self {
-        let mut gemm = backend::ops::GemmPolicy::default();
-        #[cfg(feature = "ascend-950-bf16")]
-        { gemm.impl_preference = backend::ops::GemmImpl::AclnnFusedMatmul; }
-        Self { gemm, attention: backend::ops::AttentionPolicy::default(), #[cfg(feature = "ascend-910b-bf16")] mqa_910b: None }
+        // 2026-12-09 (user decision): stop using `aclnnFusedMatmul` — every GEMM
+        // now goes through the standard MatMulV3 interface, i.e.
+        // `GemmPolicy::default()` = `GemmImpl::AclnnMatmul` (plain GEMM ->
+        // `aclnnMm`; GEMM+bias falls back to `aclnnMatmul` + `aclnnAdd`, 2
+        // launches). The non-fusions build previously hardcoded
+        // `GemmImpl::AclnnFusedMatmul` here, which sent all expert/vision BF16
+        // GEMMs to the fused kernel (1030 ops/round in the 12-08 fp8 profile,
+        // MAC med 0.179). FP8 language GEMMs are unaffected: QuantMatmulV4
+        // still owns the W8A8 path.
+        Self {
+            gemm: backend::ops::GemmPolicy::default(),
+            attention: backend::ops::AttentionPolicy::default(),
+            #[cfg(feature = "ascend-910b-bf16")]
+            mqa_910b: None,
+        }
     }
 }
 
