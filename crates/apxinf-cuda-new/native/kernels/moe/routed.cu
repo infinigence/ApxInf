@@ -7,11 +7,14 @@
 #include <cuda_runtime.h>
 
 #include <cfloat>
+#include <cmath>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
 #include "../edge_nvfp4_moe/ordered_route_reduce.cuh"
+#include "../custom/swiglu_nvfp4_decode.cuh"
+#include "../../include/apxinf_cuda/mlp.h"
 
 namespace apxinf::cuda_new::moe_launch {
 namespace {
@@ -1037,3 +1040,29 @@ apxinf_status_t moe_reduce_shared_residual(
 }
 
 } // namespace apxinf::cuda_new::moe_launch
+
+// Direct MLP producer: no GEMM tactic or recipe is selected here.
+extern "C" apxinf_status_t apxinf_swiglu_nvfp4_decode_f16(
+    const void* gate, const void* up, void* packed, void* scales,
+    int64_t width, size_t scale_bytes, float input_scale,
+    apxinf_cuda_stream_t stream) {
+  return apxinf::framework::abi_boundary([&] {
+    const auto aligned = [](const void* p) {
+      return p && reinterpret_cast<uintptr_t>(p) % 16 == 0;
+    };
+    const size_t required = static_cast<size_t>((width + 63) / 64) * 512;
+    if (width <= 0 || width > 512 || width % 16 != 0 ||
+        scale_bytes < required || !aligned(gate) || !aligned(up) ||
+        !aligned(packed) || !aligned(scales) ||
+        !(input_scale > 0.0f) || !std::isfinite(input_scale)) {
+      throw apxinf::framework::Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                                       "invalid single-row SwiGLU NVFP4 binding");
+    }
+    apxinf::cuda_new::shared_quant::swiglu_nvfp4_decode_kernel<<<1, 256, 0,
+        static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const __half*>(gate), static_cast<const __half*>(up),
+        static_cast<uint8_t*>(packed), static_cast<uint8_t*>(scales),
+        static_cast<int>(width), required, input_scale);
+    apxinf::framework::check_cuda(cudaGetLastError());
+  });
+}

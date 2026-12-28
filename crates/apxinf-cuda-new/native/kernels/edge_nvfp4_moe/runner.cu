@@ -132,7 +132,9 @@ WorkspaceLayout workspace_layout(const apxinf_moe_edge_nvfp4_spec_t& spec) {
         static_cast<size_t>(layout.permuted_m) * spec.intermediate / 2);
   place(layout.fc1_sf,
         static_cast<size_t>(layout.permuted_m) * layout.padded_inter_sf);
-  if (uses_parallel_layout(spec.tokens)) {
+  // The public workspace query also sizes the FP16 provider. Reserve its
+  // long-prefill metadata even when BF16 retains the serial setup path.
+  if (spec.tokens >= 5) {
     const int blocks = apxinf::experimental::parallel_moe_layout::blocks_for(
         static_cast<int>(routes));
     place(layout.route_block_counts, static_cast<size_t>(blocks) * spec.experts * sizeof(int32_t));

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <stddef.h>
+
 #include "types.h"
 #include "status.h"
 
@@ -9,6 +11,14 @@ extern "C" {
 /* Elementwise and reduction operators used by transformer MLP blocks.
    Each has a single implementation and no tuned selection, so they are plain
    entry points rather than registry-backed operators. */
+
+/* One FP16 row, width multiple of 16 and <=512, GemmAtom block scales.
+   All pointers must be 16-byte aligned. Both FP16 rounding stages and complete
+   atom padding are produced on the supplied stream. */
+apxinf_status_t apxinf_swiglu_nvfp4_decode_f16(
+    const void* gate, const void* up, void* packed, void* scales,
+    int64_t width, size_t scale_bytes, float input_scale,
+    apxinf_cuda_stream_t stream);
 
 apxinf_status_t apxinf_new_rms_norm_bf16(const void* input, const void* weight,
                                      void* output, int64_t rows, int64_t width,

@@ -72,9 +72,9 @@ bool supports_decode_setup_prefix(const apxinf_moe_edge_nvfp4_spec_t& spec) {
 }
 
 bool uses_parallel_layout(int tokens) {
-  // Only use sizes covered by the prefill operator screen. Small batches
-  // use the combined layout and quantization kernel.
-  return tokens >= 5 && tokens <= 8192;
+  // Stable integer ranks preserve the serial layout at every prefill size.
+  // Small batches retain the combined layout and quantization kernel.
+  return tokens >= 5;
 }
 
 size_t checked_size_add(size_t a, size_t b) {

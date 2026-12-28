@@ -623,3 +623,44 @@ pub(crate) fn storage_dtype(tensor: &Tensor) -> Result<DType> {
         _ => Err(invalid("transformer storage requires BF16 or F16")),
     }
 }
+
+/// Quantize one split FP16 SwiGLU row, including all GemmAtom scale padding.
+/// Both SiLU and product round through FP16 exactly as `swiglu_split` does.
+pub fn swiglu_split_nvfp4_decode(
+    ctx: &CudaContext,
+    gate: &Tensor,
+    up: &Tensor,
+    packed: &Tensor,
+    scales: &Tensor,
+    input_scale: f32,
+) -> Result<()> {
+    let dims = gate.shape().dims();
+    if dims.len() != 2 || dims[0] != 1 || dims[1] == 0 || dims[1] > 512
+        || dims[1] % 16 != 0 || !input_scale.is_finite() || input_scale <= 0.0
+    {
+        return Err(invalid("single-row SwiGLU NVFP4 shape/scale mismatch"));
+    }
+    let width = dims[1];
+    let gate = tensor_storage(ctx, gate, DType::F16, dims)?;
+    let up = tensor_storage(ctx, up, DType::F16, dims)?;
+    let packed = tensor_storage(ctx, packed, DType::E2M1Pair, &[1, width / 2])?;
+    let scales = tensor_storage(ctx, scales, DType::F8E4M3, scales.shape().dims())?;
+    let required = crate::ops::block_scale_buffer_bytes(1, width, 16)?;
+    if scales.len() < required
+        || [gate.ptr(), up.ptr(), packed.ptr(), scales.ptr()]
+            .iter().any(|p| (*p as usize) % 16 != 0)
+    {
+        return Err(invalid("single-row SwiGLU NVFP4 storage/alignment mismatch"));
+    }
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
+    let stream = ctx.stream().handle();
+    crate::workspace::validate_capture_target(ctx.device_id(), stream as usize)?;
+    unsafe {
+        status::check(abi::apxinf_swiglu_nvfp4_decode_f16(
+            gate.ptr(), up.ptr(), packed.ptr(), scales.ptr(),
+            width as i64, required, input_scale, stream,
+        ))
+    }
+}

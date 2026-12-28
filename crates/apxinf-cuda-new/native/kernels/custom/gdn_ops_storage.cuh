@@ -1184,12 +1184,13 @@ __global__ __launch_bounds__(32 * Warps, 8) void fused_conv_prepare_temporal4_oc
 bool conv_temporal_storage_disjoint(const void* input, const void* weight,
                                    const void* window, const void* query,
                                    const void* key, const void* value,
-                                   const void* decay, const void* alpha) {
+                                   const void* decay, const void* alpha, int tokens) {
   const void* pointers[] = {input, weight, window, query, key, value, decay, alpha};
-  constexpr uintptr_t lengths[] = {
-      4096ULL * 8192 * 2, 8192ULL * 4 * 2, 8192ULL * 4 * sizeof(ConvStorage),
-      4096ULL * 16 * 128 * 2, 4096ULL * 16 * 128 * 2,
-      4096ULL * 32 * 128 * 2, 4096ULL * 32 * 4, 4096ULL * 32 * 4};
+  const uintptr_t rows = static_cast<uintptr_t>(tokens);
+  const uintptr_t lengths[] = {
+      rows * 8192 * 2, 8192ULL * 4 * 2, 8192ULL * 4 * sizeof(ConvStorage),
+      rows * 16 * 128 * 2, rows * 16 * 128 * 2,
+      rows * 32 * 128 * 2, rows * 32 * 4, rows * 32 * 4};
   for (int i = 0; i < 8; ++i) {
     const uintptr_t begin = reinterpret_cast<uintptr_t>(pointers[i]);
     if (begin == 0 || begin > UINTPTR_MAX - lengths[i]) return false;
@@ -1318,9 +1319,10 @@ int gdn_conv_prepare(const void* input, const void* weight,
     return -1;
   const int channels = static_cast<int>(channel_count);
   const int head_groups = (2 * k_heads + v_heads + 79) / 80;
-  const bool temporal4 = tokens == 4096 && k_heads == 16 && v_heads == 32 &&
+  const bool temporal4 = tokens >= 1024 && tokens % 4 == 0 &&
+      (APXINF_STORAGE_FP16 || tokens == 4096) && k_heads == 16 && v_heads == 32 &&
       conv_temporal_storage_disjoint(input, weight, window, q_out, k_out, v_out,
-                                     decay, alpha);
+                                     decay, alpha, tokens);
   if (temporal4) {
 #if APXINF_STORAGE_FP16
   if (fp16_conv_read_ahead_enabled()) {

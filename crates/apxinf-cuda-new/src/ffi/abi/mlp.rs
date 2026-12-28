@@ -3,6 +3,17 @@ use std::ffi::c_void;
 use super::types::CudaStream;
 
 unsafe extern "C" {
+    pub(crate) fn apxinf_swiglu_nvfp4_decode_f16(
+        gate: *const c_void,
+        up: *const c_void,
+        packed: *mut c_void,
+        scales: *mut c_void,
+        width: i64,
+        scale_bytes: usize,
+        input_scale: f32,
+        stream: CudaStream,
+    ) -> i32;
+
     pub(crate) fn apxinf_new_rms_norm_bf16(
         input: *const c_void,
         weight: *const c_void,

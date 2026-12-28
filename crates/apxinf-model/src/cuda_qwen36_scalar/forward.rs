@@ -1209,23 +1209,34 @@ impl BaseMoeScratch {
             &mut up_output,
         )?;
 
-        ops::swiglu_split(ctx, &gate_output, &up_output, &self.shared_intermediate)?;
         let inter_packed = view(
             inter_packed,
             vec![self.tokens, self.intermediate / 2],
             DType::E2M1Pair,
         )?;
-        ops::block_quantize(
-            ctx,
-            ops::BlockQuantizationArgs::activation(
-                &self.shared_intermediate,
-                &inter_packed,
-                inter_scales,
+        // One block can own the complete single-row scale atom padding.
+        // Larger rows and BF16 retain the existing split producer.
+        if self.tokens == 1 && storage == DType::F16
+            && self.intermediate <= 512 && self.intermediate % 16 == 0
+        {
+            ops::swiglu_split_nvfp4_decode(
+                ctx, &gate_output, &up_output, &inter_packed, inter_scales,
                 weights.shared_down.input_scale,
-                NVFP4_BLOCK_SIZE,
-                ops::ScaleLayout::GemmAtom,
-            ),
-        )?;
+            )?;
+        } else {
+            ops::swiglu_split(ctx, &gate_output, &up_output, &self.shared_intermediate)?;
+            ops::block_quantize(
+                ctx,
+                ops::BlockQuantizationArgs::activation(
+                    &self.shared_intermediate,
+                    &inter_packed,
+                    inter_scales,
+                    weights.shared_down.input_scale,
+                    NVFP4_BLOCK_SIZE,
+                    ops::ScaleLayout::GemmAtom,
+                ),
+            )?;
+        }
         let down_weight_scales = weights
             .shared_down
             .gemm_block_scales
