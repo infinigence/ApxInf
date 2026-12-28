@@ -177,12 +177,18 @@ impl<'a> ActionPrefetch<'a> {
         Ok(())
     }
 
-    /// Before GEMM `gemm` of this step (four per layer).
-    fn before_gemm(&mut self, ctx: &Context, gemm: usize) -> Result<()> {
-        let group = self.state.step * self.groups_per_step() + gemm;
+    /// Fork the prefetch slot assigned to GEMM `gemm`, if enabled.
+    fn issue_slot(&mut self, ctx: &Context, gemm: usize) -> Result<()> {
         if self.config.slots & (1 << (gemm % 4)) != 0 {
+            let group = self.state.step * self.groups_per_step() + gemm;
             self.issue(ctx, group)?;
         }
+        Ok(())
+    }
+
+    /// Wait for the prefetch ticket of GEMM `gemm`, if enabled.
+    fn wait_slot(&mut self, ctx: &Context, gemm: usize) -> Result<()> {
+        let group = self.state.step * self.groups_per_step() + gemm;
         while let Some(&(issued, ticket)) = self.state.tickets.front() {
             if issued > group {
                 break;
@@ -193,6 +199,12 @@ impl<'a> ActionPrefetch<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Before GEMM `gemm` of this step (four per layer).
+    fn before_gemm(&mut self, ctx: &Context, gemm: usize) -> Result<()> {
+        self.issue_slot(ctx, gemm)?;
+        self.wait_slot(ctx, gemm)
     }
 
     /// After the step's last kernel: join after the last step.
@@ -941,10 +953,6 @@ fn action_layer_fp8_static_with_policies(
     rope_theta: f32,
     mut prefetch: Option<(&mut ActionPrefetch, usize)>,
 ) -> Result<Fp8StaticActionLayerOutput> {
-    let mut before_gemm = |slot: usize| match prefetch.as_mut() {
-        Some((prefetch, layer)) => prefetch.before_gemm(ctx, 4 * *layer + slot),
-        None => Ok(()),
-    };
     let normalized = match attention_normalized {
         Some(normalized) => normalized.clone(),
         None => adaptive_rms_normalized_fp8(
@@ -956,7 +964,9 @@ fn action_layer_fp8_static_with_policies(
             scales.attention_norm,
         )?,
     };
-    before_gemm(0)?;
+    if let Some((prefetch, layer)) = prefetch.as_mut() {
+        prefetch.wait_slot(ctx, 4 * *layer)?;
+    }
     let qkv = fp8_gemm(
         ctx,
         policies,
@@ -964,6 +974,9 @@ fn action_layer_fp8_static_with_policies(
         scales.attention_norm,
         &weights.qkv,
     )?;
+    if let Some((prefetch, layer)) = prefetch.as_mut() {
+        prefetch.issue_slot(ctx, 4 * *layer)?;
+    }
     let q = split_qkv_to_cache(
         ctx,
         policies,
@@ -995,7 +1008,9 @@ fn action_layer_fp8_static_with_policies(
     ops::kv_cache_attention(ctx, attention_args)?;
     let attention = attention.reshape(vec![q_dims[0], config.num_heads * config.head_dim])?;
     let attention = fixed_quantize(ctx, policies, &attention, scales.attention_output)?;
-    before_gemm(1)?;
+    if let Some((prefetch, layer)) = prefetch.as_mut() {
+        prefetch.before_gemm(ctx, 4 * *layer + 1)?;
+    }
     let projected = fp8_gemm(
         ctx,
         policies,
@@ -1013,7 +1028,9 @@ fn action_layer_fp8_static_with_policies(
         rms_eps,
         scales.mlp_norm,
     )?;
-    before_gemm(2)?;
+    if let Some((prefetch, layer)) = prefetch.as_mut() {
+        prefetch.before_gemm(ctx, 4 * *layer + 2)?;
+    }
     let activated = fp8_gemm_geglu(
         ctx,
         policies,
@@ -1022,7 +1039,9 @@ fn action_layer_fp8_static_with_policies(
         &weights.gate_up,
         scales.mlp_activation,
     )?;
-    before_gemm(3)?;
+    if let Some((prefetch, layer)) = prefetch.as_mut() {
+        prefetch.before_gemm(ctx, 4 * *layer + 3)?;
+    }
     let projected = fp8_gemm(
         ctx,
         policies,
