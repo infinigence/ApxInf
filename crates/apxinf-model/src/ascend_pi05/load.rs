@@ -83,22 +83,46 @@ fn load_model_runner(
         ModelVariantChoice::Auto | ModelVariantChoice::Bf16 => false,
         #[cfg(feature = "ascend-910b-selective-int8")]
         ModelVariantChoice::Int8Dynamic => true,
-        _ => {
-            return Err(Error::Other(
-                "PI0.5 Ascend supports bf16 on all dedicated builds and int8_dynamic on ascend-910b-selective-int8".into(),
-            ))
-        }
+        _ => false,
     };
+    // Offline FP8 (`fp8-mixed6`): the language backbone runs W8A8 with
+    // pre-quantized F8E4M3 codes and per-output-channel scales, while vision and
+    // the action expert stay BF16. Available on every dedicated 950 build; the
+    // 910B packed path has no FP8 blocks.
+    let fp8 = match model_variant {
+        ModelVariantChoice::Fp8Static => {
+            #[cfg(feature = "ascend-910b-bf16")]
+            return Err(Error::Other(
+                "PI0.5 Ascend model_variant=fp8_static requires a 950 build".into(),
+            ));
+            #[cfg(not(feature = "ascend-910b-bf16"))]
+            true
+        }
+        ModelVariantChoice::Auto
+        | ModelVariantChoice::Bf16
+        | ModelVariantChoice::Int8Dynamic => false,
+    };
+    if int8 && fp8 {
+        return Err(Error::Other(
+            "PI0.5 Ascend model_variant cannot select int8 and fp8 at once".into(),
+        ));
+    }
     eprintln!(
         "[apxinf] PI0.5 Ascend model_variant={}",
-        if int8 { "int8_dynamic" } else { "bf16" }
+        if fp8 {
+            "fp8_static"
+        } else if int8 {
+            "int8_dynamic"
+        } else {
+            "bf16"
+        }
     );
 
     let synthetic = options.synthetic;
     let gen_start = std::time::Instant::now();
     let host_weights = match synthetic {
         Some(synthetic) => Pi05Weights::synthetic(&config, synthetic.seed)?,
-        None => Pi05Weights::from_safetensors_with_recipe(&config, path, int8)?,
+        None => Pi05Weights::from_safetensors_with_recipe(&config, path, int8, fp8)?,
     };
     eprintln!(
         "[apxinf] host_weights generation: {:.3}s",
@@ -106,10 +130,12 @@ fn load_model_runner(
     );
     backend::reset_h2d_diagnostics();
     let weights_start = std::time::Instant::now();
-    #[cfg(not(feature = "ascend-910b-selective-int8"))]
+    #[cfg(feature = "ascend-910b-bf16")]
     let weights = Arc::new(Bf16Weights::from_host(&host_weights, &backend)?);
-    #[cfg(feature = "ascend-910b-selective-int8")]
-    let weights = Arc::new(if int8 {
+    #[cfg(not(feature = "ascend-910b-bf16"))]
+    let weights = Arc::new(if fp8 {
+        Bf16Weights::from_host_fp8_static(&host_weights, &backend)?
+    } else if int8 {
         Bf16Weights::from_host_selective_int8(&host_weights, &backend)?
     } else {
         Bf16Weights::from_host(&host_weights, &backend)?
@@ -142,7 +168,7 @@ fn load_model_runner(
     backend::print_h2d_diagnostics();
     let model_start = std::time::Instant::now();
     let computation = build_bf16_model(Arc::clone(&backend), Arc::clone(&config), weights)?;
-    let model = ModelVariant::new(computation, time_embeddings, int8)?;
+    let model = ModelVariant::new(computation, time_embeddings, int8, fp8)?;
     eprintln!(
         "[apxinf] build_bf16_model: {:.3}s",
         model_start.elapsed().as_secs_f64()

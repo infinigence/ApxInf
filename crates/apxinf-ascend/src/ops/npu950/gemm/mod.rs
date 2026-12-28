@@ -1,5 +1,7 @@
 //! GEMM operations — `aclnnMatmul` and `aclnnGeGlu`.
 
+mod gemm_fp8;
+
 use apxinf_core::{DType, Device, Error, Result, Tensor};
 
 use crate::runtime::execution::context::AscendNewContext;
@@ -63,17 +65,25 @@ impl WeightVersion {
     }
 }
 
-/// Quantization mode for GEMM. Ascend implements None and W8A8.
+/// Quantization mode for GEMM. Ascend implements None, W8A8 and FP8 W8A8.
 #[derive(Clone, Debug)]
 pub enum GemmQuantization<'a> {
     None,
-    Fp8 {
-        row_scales: &'a Tensor,
-        channel_scales: &'a Tensor,
-    },
     W8A8 {
         row_scales: &'a Tensor,
         channel_scales: &'a Tensor,
+    },
+    /// FP8 W8A8 via `aclnnQuantMatmulV4` (QuantBatchMatmulV3): both operands are
+    /// F8E4M3 codes, `channel_scales` is the per-output-channel weight scale [N]
+    /// and `pertoken_scale` is the optional per-token activation scale [M]
+    /// (Some for dynamic-quantized activations, None for cast-only recipes where
+    /// the activation scale is 1). Output is BF16/F16.
+    Fp8 {
+        channel_scales: &'a Tensor,
+        pertoken_scale: Option<&'a Tensor>,
+        /// Weight stored [N,K] (reference `nd` layout) and consumed via
+        /// `transposeB`; false keeps the [K,N] row-major layout.
+        transpose_b: bool,
     },
     Fp8UnitScale,
     Nvfp4 {
@@ -159,6 +169,19 @@ pub fn gemm(ctx: &AscendNewContext, args: GemmArgs<'_>) -> Result<()> {
         } => {
             return gemm_w8a8(ctx, &args, row_scales, channel_scales);
         }
+        GemmQuantization::Fp8 {
+            channel_scales,
+            pertoken_scale,
+            transpose_b,
+        } => {
+            return gemm_fp8::gemm_fp8_w8a8(
+                ctx,
+                &args,
+                *pertoken_scale,
+                channel_scales,
+                *transpose_b,
+            );
+        }
         GemmQuantization::None => {}
         _ => {
             return Err(Error::Other(
@@ -229,36 +252,45 @@ pub fn gemm(ctx: &AscendNewContext, args: GemmArgs<'_>) -> Result<()> {
 pub fn gemm_geglu(ctx: &AscendNewContext, args: GemmGegluArgs<'_>) -> Result<()> {
     let a = args.gemm.a.shape().dims();
     let b = args.gemm.b.shape().dims();
+    // [2N,K] transposeB layout: K is b[1], 2N is b[0]. Otherwise [K,2N].
+    let transpose_b = matches!(
+        &args.gemm.quantization,
+        GemmQuantization::Fp8 { transpose_b: true, .. }
+    );
+    let (k, two_n) = if transpose_b { (b[1], b[0]) } else { (b[0], b[1]) };
     if a.len() != 2
         || b.len() != 2
         || a.contains(&0)
         || b.contains(&0)
-        || a[1] != b[0]
-        || b[1] % 2 != 0
-        || args.gemm.out.shape().dims() != [a[0], b[1] / 2]
-        || !matches!(args.gemm.out.dtype(), DType::BF16 | DType::F16)
+        || a[1] != k
+        || two_n % 2 != 0
+        || args.gemm.out.shape().dims() != [a[0], two_n / 2]
+        || !matches!(
+            args.gemm.out.dtype(),
+            DType::BF16 | DType::F16 | DType::F8E4M3
+        )
     {
         return Err(Error::Other(
-            "GEMM GeGLU requires [M,K]@[K,2N] -> float [M,N]".into(),
+            "GEMM GeGLU requires [M,K]@[K,2N]/[2N,K] -> float/F8 [M,N]".into(),
         ));
     }
     validate_bindings(ctx, &[args.gemm.a, args.gemm.b], &[args.gemm.out])?;
     let stream = ctx.raw_stream();
     let dtype = args.gemm.out.dtype();
+    // The projection itself stays BF16; only the fused GeGLU epilogue emits F8.
+    let gemm_dtype = if dtype == DType::F8E4M3 { DType::BF16 } else { dtype };
 
     // GEMM output shape: [M, 2N] (gate + up concatenated)
     let a_dims = args.gemm.a.shape().dims();
-    let b_dims = args.gemm.b.shape().dims();
     let m = a_dims[a_dims.len() - 2];
-    let n = b_dims[b_dims.len() - 1];
+    let n = two_n;
     let gemm_out_shape = apxinf_core::Shape::new(vec![m, n]);
     let geglu_out_shape = apxinf_core::Shape::new(vec![m, n / 2]);
 
     // Allocate intermediate GEMM output [M, 2N]
-    let gemm_out = ctx.allocate_output(gemm_out_shape.clone(), dtype)?;
+    let gemm_out = ctx.allocate_output(gemm_out_shape.clone(), gemm_dtype)?;
 
     let mut gemm_out = gemm_out;
-    let gemm_out_ptr = device_ptr(&gemm_out)?;
     gemm(
         ctx,
         GemmArgs {
@@ -272,7 +304,17 @@ pub fn gemm_geglu(ctx: &AscendNewContext, args: GemmGegluArgs<'_>) -> Result<()>
             weight_version: args.gemm.weight_version,
         },
     )?;
+    let gemm_out_ptr = device_ptr(&gemm_out)?;
 
+    #[cfg(feature = "950-bf16")]
+    if dtype == DType::F8E4M3 {
+        if super::fusions::try_geglu_f8(ctx, &gemm_out, args.gemm.out)? {
+            return Ok(());
+        }
+        return Err(Error::Other(
+            "GEMM GeGLU F8 epilogue unavailable for this shape".into(),
+        ));
+    }
     #[cfg(feature = "950-bf16")]
     if super::fusions::try_geglu(ctx, &gemm_out, args.gemm.out)? {
         return Ok(());
@@ -457,13 +499,13 @@ pub fn dynamic_quantize(
     if dims.len() != 2
         || dims.contains(&0)
         || !matches!(input.dtype(), DType::BF16 | DType::F16)
-        || codes.dtype() != DType::I8
+        || !matches!(codes.dtype(), DType::I8 | DType::F8E4M3)
         || codes.shape() != input.shape()
         || scales.dtype() != DType::F32
         || scales.shape().dims() != [dims[0]]
     {
         return Err(Error::Other(
-            "dynamic_quantize expects float [M,K], I8 [M,K], F32 [M]".into(),
+            "dynamic_quantize expects float [M,K], I8/FP8 [M,K], F32 [M]".into(),
         ));
     }
     validate_bindings(ctx, &[input], &[codes, scales])?;

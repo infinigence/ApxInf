@@ -94,6 +94,8 @@ fn dtype_code(dtype: DType) -> u32 {
         DType::I8 => 4,
         DType::I32 => 5,
         DType::E2M1Pair => 6,
+        // See gemm::contracts::dtype: INT64 has no CUDA quantization code.
+        DType::I64 => 7,
     }
 }
 

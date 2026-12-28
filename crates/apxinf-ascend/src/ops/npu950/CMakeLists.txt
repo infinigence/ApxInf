@@ -21,4 +21,12 @@ include(${CANN_ARCH_DIR}/tikcpp/ascendc_kernel_cmake/ascendc.cmake)
 ascendc_library(apxinf_950_bf16_kernels SHARED
     pointwise/native/pointwise_fusions.cpp
     rope/native/rope_fusions.cpp
-    norm/native/norm_fusions.cpp)
+    norm/native/norm_fusions.cpp
+    # FP8 W8A8 path: fused GEMM epilogues and prologue kernels used by the
+    # PI0.5 fp8_static blocks (language gate/up+GeGLU, expert gate/up+GeGLU,
+    # expert QKV+RoPE, vision QKV and vision FC1+GELU).
+    gemm/native/lang_gateup_geglu.cpp
+    gemm/native/expert_gateup_geglu.cpp
+    gemm/native/expert_qkv_rope.cpp
+    gemm/native/vision_fc1_gelu.cpp
+    gemm/native/vision_qkv_fused.cpp)

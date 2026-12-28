@@ -450,6 +450,43 @@ pub fn adaptive_rms_norm(ctx: &AscendNewContext, args: AdaptiveRmsNormArgs<'_>) 
     .map_err(|e| Error::Other(format!("adaptive_rms_norm add: {e}")))
 }
 
+/// Adaptive RMS norm plus cast-only F8 codes of the normalized output.
+pub fn adaptive_rms_norm_cast(
+    ctx: &AscendNewContext,
+    args: AdaptiveRmsNormArgs<'_>,
+    codes: &mut Tensor,
+) -> Result<()> {
+    #[cfg(feature = "950-bf16")]
+    if super::fusions::try_adarms_cast_codes(
+        ctx,
+        args.input,
+        args.norm_style,
+        args.normalized,
+        codes,
+        args.eps,
+    )? {
+        return Ok(());
+    }
+    let AdaptiveRmsNormArgs {
+        input,
+        norm_style,
+        normalized,
+        eps,
+        output_scale,
+    } = args;
+    adaptive_rms_norm(
+        ctx,
+        AdaptiveRmsNormArgs {
+            input,
+            norm_style,
+            normalized: &mut *normalized,
+            eps,
+            output_scale,
+        },
+    )?;
+    super::cast(ctx, normalized, DType::F8E4M3, codes)
+}
+
 /// Bias + residual: `hidden = (input + bias) + residual`.
 /// Uses `aclnnAdd` twice (or once if bias is None).
 /// NOTE: aclnnAdd does not support in-place (self == out ->161002).
@@ -702,6 +739,146 @@ pub fn ada_gate_residual_rms_norm(
 
     // Step 2: adaptive_rms_norm(hidden, norm_style) ->normalized
     adaptive_rms_norm(ctx, AdaptiveRmsNormArgs::new(args.hidden, args.norm_style, args.normalized, args.eps))
+}
+
+/// AdaGate residual + RMS norm + per-token FP8 quantization of `normalized`.
+///
+/// The fused kernel writes `hidden`, `normalized`, F8E4M3 `codes` and the F32
+/// per-row `scales`; the fallback runs the two norm kernels and then
+/// `aclnnDynamicQuant` so unsupported shapes stay correct.
+pub fn ada_gate_residual_rms_norm_quant(
+    ctx: &AscendNewContext,
+    args: AdaGateResidualRmsNormArgs<'_>,
+    codes: &mut Tensor,
+    scales: &mut Tensor,
+) -> Result<()> {
+    #[cfg(feature = "950-bf16")]
+    if super::fusions::try_adarms_gate_quant(
+        ctx,
+        args.input,
+        args.residual,
+        args.gate_style,
+        args.norm_style,
+        args.hidden,
+        args.normalized,
+        codes,
+        scales,
+        args.eps,
+    )? {
+        return Ok(());
+    }
+    ada_gate_residual(
+        ctx,
+        AdaGateResidualArgs::new(args.input, args.residual, args.gate_style, args.hidden),
+    )?;
+    adaptive_rms_norm(
+        ctx,
+        AdaptiveRmsNormArgs::new(args.hidden, args.norm_style, args.normalized, args.eps),
+    )?;
+    super::gemm::dynamic_quantize(ctx, args.normalized, codes, scales)
+}
+
+/// AdaGate residual + RMS norm + cast-only FP8 codes of `normalized`.
+///
+/// Used when the consumer GEMM has an INT64 per-output-channel weight scale
+/// (cast-only recipe): activation codes carry scale 1 instead of a per-row
+/// dynamic scale, so the eps-absmax rescale is removed from the fused kernel.
+pub fn ada_gate_residual_rms_norm_cast(
+    ctx: &AscendNewContext,
+    args: AdaGateResidualRmsNormArgs<'_>,
+    codes: &mut Tensor,
+) -> Result<()> {
+    #[cfg(feature = "950-bf16")]
+    if super::fusions::try_adarms_gate_cast(
+        ctx,
+        args.input,
+        args.residual,
+        args.gate_style,
+        args.norm_style,
+        args.hidden,
+        args.normalized,
+        codes,
+        args.eps,
+    )? {
+        return Ok(());
+    }
+    ada_gate_residual(
+        ctx,
+        AdaGateResidualArgs::new(args.input, args.residual, args.gate_style, args.hidden),
+    )?;
+    adaptive_rms_norm(
+        ctx,
+        AdaptiveRmsNormArgs::new(args.hidden, args.norm_style, args.normalized, args.eps),
+    )?;
+    super::cast(ctx, args.normalized, DType::F8E4M3, codes)
+}
+
+/// AdaGate residual + RMS norm + cast-only FP8 codes, without writing the
+/// normalized BF16 output. Used when the consumer is an FP8 projection fed by
+/// `codes` and only `hidden` (the residual stream) is needed downstream.
+/// Cast-only AdaRMS codes without writing the normalized BF16 output.
+pub fn adaptive_rms_norm_cast_codes_only(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    norm_style: &Tensor,
+    codes: &mut Tensor,
+    eps: f32,
+) -> Result<()> {
+    #[cfg(feature = "950-bf16")]
+    if super::fusions::try_adarms_cast_codes_only(ctx, input, norm_style, codes, eps)? {
+        return Ok(());
+    }
+    let mut normalized = ctx.allocate_output(input.shape().clone(), input.dtype())?;
+    adaptive_rms_norm_cast(
+        ctx,
+        AdaptiveRmsNormArgs::new(input, norm_style, &mut normalized, eps),
+        codes,
+    )
+}
+
+/// AdaRMS gate residual + RMS norm writing hidden and normalized BF16 without
+/// the unused cast-only F8 codes output.
+pub fn ada_gate_residual_rms_norm_cast_normalized_only(
+    ctx: &AscendNewContext,
+    args: AdaGateResidualRmsNormArgs<'_>,
+) -> Result<()> {
+    #[cfg(feature = "950-bf16")]
+    if super::fusions::try_adarms_gate_cast_norm(
+        ctx,
+        args.input,
+        args.residual,
+        args.gate_style,
+        args.norm_style,
+        args.hidden,
+        args.normalized,
+        args.eps,
+    )? {
+        return Ok(());
+    }
+    let mut codes = ctx.allocate_output(args.normalized.shape().clone(), DType::F8E4M3)?;
+    ada_gate_residual_rms_norm_cast(ctx, args, &mut codes)
+}
+
+pub fn ada_gate_residual_rms_norm_cast_codes_only(
+    ctx: &AscendNewContext,
+    args: AdaGateResidualRmsNormArgs<'_>,
+    codes: &mut Tensor,
+) -> Result<()> {
+    #[cfg(feature = "950-bf16")]
+    if super::fusions::try_adarms_gate_cast_codes(
+        ctx,
+        args.input,
+        args.residual,
+        args.gate_style,
+        args.norm_style,
+        args.hidden,
+        args.normalized,
+        codes,
+        args.eps,
+    )? {
+        return Ok(());
+    }
+    ada_gate_residual_rms_norm_cast(ctx, args, codes)
 }
 
 /// Bias then residual: `hidden = input + bias; hidden = hidden + residual`.

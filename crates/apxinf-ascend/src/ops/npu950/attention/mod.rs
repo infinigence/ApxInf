@@ -113,6 +113,11 @@ pub fn attention(ctx: &AscendNewContext, args: AttentionArgs<'_>) -> Result<()> 
         AttentionMask::Causal => 2i64,
     };
 
+    // Expert action MQA ([1,50,8,256] x shared KV [1,1001,1,256]) runs through
+    // `aclnnFlashAttentionScore` like every other geometry. A 3-op
+    // Mm+Softmax+Mm shortcut was measured here and disagreed with FAS by ~0.36
+    // cosine on PI0.5 end-to-end replay, so it is deliberately not used.
+
     // Create ACL tensors for Q, K, V, Out
     let acl_q = acl_tensor(args.query, dtype);
     let acl_k = acl_tensor(args.key, dtype);

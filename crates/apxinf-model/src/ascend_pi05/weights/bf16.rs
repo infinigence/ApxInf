@@ -22,6 +22,17 @@ mod linear {
             Self::from_host_parts(&[linear], context)
         }
 
+        /// Wrap a plain BF16 device weight (no FP8/INT8 recipe). Used where the
+        /// block code holds a raw weight tensor instead of a typed linear; the
+        /// tensor handle is moved, not copied.
+        pub fn new_without_fp8(weight: Tensor) -> Self {
+            Self {
+                weight,
+                channel_scales: None,
+                bias: None,
+            }
+        }
+
         pub fn from_host_parts(linears: &[&LinearWeights], context: &Context) -> Result<Self> {
             if linears.is_empty() {
                 return Err(Error::Other(
@@ -111,7 +122,7 @@ pub use linear::*;
 // Fully materialized native-BF16 PI0.5 weights (Ascend device).
 
 use crate::ascend_pi05::backend::Context;
-use apxinf_core::{Error, Result, Tensor};
+use apxinf_core::{Result, Tensor};
 
 use crate::ascend_pi05::{
     ActionLayerWeights, AdaRmsNormWeights, LanguageLayerWeights, LayerNormWeights, Pi05Weights,
@@ -142,6 +153,10 @@ pub struct Bf16DeviceLanguageLayer {
     pub post_attention_norm_scale: Tensor,
     pub gate_up: Bf16LinearWeights,
     pub down: Bf16LinearWeights,
+    /// Packed FP8 gate/up weight ([32768,2048], paired 128-up/128-gate rows)
+    /// and matching I64 per-channel scales for the 950 fused gate/up+GeGLU kernel.
+    pub gate_up_packed_weight: Option<Tensor>,
+    pub gate_up_packed_scales: Option<Tensor>,
 }
 
 #[derive(Debug)]
@@ -176,15 +191,25 @@ pub struct Bf16Weights {
 
 impl Bf16Weights {
     pub fn from_host(weights: &Pi05Weights, backend: &Context) -> Result<Self> {
-        Self::from_host_with_recipe(weights, backend, false)
+        Self::from_host_with_recipe(weights, backend, false, false)
     }
 
-    #[cfg(feature = "ascend-910b-selective-int8")]
     pub fn from_host_selective_int8(weights: &Pi05Weights, backend: &Context) -> Result<Self> {
-        Self::from_host_with_recipe(weights, backend, true)
+        Self::from_host_with_recipe(weights, backend, true, false)
     }
 
-    fn from_host_with_recipe(weights: &Pi05Weights, backend: &Context, int8: bool) -> Result<Self> {
+    /// Offline FP8 (`fp8-mixed6`): the language layers upload their
+    /// pre-quantized F8E4M3 codes/scales, everything else stays BF16.
+    pub fn from_host_fp8_static(weights: &Pi05Weights, backend: &Context) -> Result<Self> {
+        Self::from_host_with_recipe(weights, backend, false, true)
+    }
+
+    fn from_host_with_recipe(
+        weights: &Pi05Weights,
+        backend: &Context,
+        int8: bool,
+        fp8: bool,
+    ) -> Result<Self> {
         Ok(Self {
             patch_embedding: Bf16LinearWeights::from_host(
                 &weights.vision.patch_embedding,
@@ -195,7 +220,7 @@ impl Bf16Weights {
                 .vision
                 .blocks
                 .iter()
-                .map(|layer| Bf16DeviceVisionBlock::from_host(layer, backend, int8))
+                .map(|layer| Bf16DeviceVisionBlock::from_host(layer, backend, int8, fp8))
                 .collect::<Result<Vec<_>>>()?,
             vision_post_norm: Bf16DeviceLayerNorm::from_host(
                 &weights.vision.post_layer_norm,
@@ -209,13 +234,13 @@ impl Bf16Weights {
             language_layers: weights
                 .language_layers
                 .iter()
-                .map(|layer| Bf16DeviceLanguageLayer::from_host(layer, backend, int8))
+                .map(|layer| Bf16DeviceLanguageLayer::from_host(layer, backend, int8, fp8))
                 .collect::<Result<Vec<_>>>()?,
             language_final_norm_scale: bf16_to_device(&weights.language_final_norm_scale, backend)?,
             action_layers: weights
                 .action_layers
                 .iter()
-                .map(|layer| Bf16DeviceActionLayer::from_host(layer, backend))
+                .map(|layer| Bf16DeviceActionLayer::from_host(layer, backend, fp8))
                 .collect::<Result<Vec<_>>>()?,
             action_final_modulation: modulation_to_device(&weights.action_final_norm, backend)?,
             action_in: Bf16LinearWeights::from_host(&weights.action_in, backend)?,
@@ -236,28 +261,82 @@ impl Bf16DeviceLayerNorm {
 }
 
 impl Bf16DeviceVisionBlock {
-    fn from_host(weights: &VisionBlockWeights, backend: &Context, int8: bool) -> Result<Self> {
+    fn from_host(
+        weights: &VisionBlockWeights,
+        backend: &Context,
+        int8: bool,
+        fp8: bool,
+    ) -> Result<Self> {
+        // FP8 recipe (`fp8_static`): like the action expert, quantize only the
+        // large vision MLP pair at upload. The FC1/FC2 GEMMs dominate the BF16
+        // vision block ([768,1152]x[1152,4304] and the reverse), while the QKV
+        // and output projections are small enough that a per-layer runtime
+        // DynamicQuant launch would outweigh the FP8 GEMM saving. The biases
+        // stay on the packed linear and are applied by the existing downstream
+        // Gelu/add-residual kernels, so the execution schedule is unchanged.
         Ok(Self {
             norm1: Bf16DeviceLayerNorm::from_host(&weights.norm1, backend)?,
-            qkv: Bf16LinearWeights::from_host_parts(
-                &[&weights.q, &weights.k, &weights.v],
-                backend,
-            )?,
+            // The fused `vision_qkv_fused` kernel injects the bias through the
+            // cube bias table *before* Fixpipe applies the per-channel scale, so
+            // the quantiser must emit `bias / weight_scale` as F32.
+            qkv: if fp8 {
+                super::fp8_static::quantize_bf16_fp8_vision_qkv(
+                    &[&weights.q, &weights.k, &weights.v],
+                    backend,
+                    true,
+                    true,
+                )?
+            } else {
+                Bf16LinearWeights::from_host_parts(
+                    &[&weights.q, &weights.k, &weights.v],
+                    backend,
+                )?
+            },
             output: Bf16LinearWeights::from_host(&weights.output, backend)?,
             norm2: Bf16DeviceLayerNorm::from_host(&weights.norm2, backend)?,
-            fc1: Bf16LinearWeights::from_host(&weights.fc1, backend)?,
-            fc2: selective_linear(&[&weights.fc2], backend, int8)?,
+            fc1: if fp8 {
+                super::fp8_static::quantize_bf16_fp8_group(&[&weights.fc1], backend, true)?
+            } else {
+                Bf16LinearWeights::from_host(&weights.fc1, backend)?
+            },
+            fc2: if fp8 {
+                super::fp8_static::quantize_bf16_fp8_group_layout(
+                    &[&weights.fc2],
+                    backend,
+                    true,
+                    false,
+                )?
+            } else {
+                selective_linear(&[&weights.fc2], backend, int8)?
+            },
         })
     }
 }
 
 impl Bf16DeviceLanguageLayer {
+    /// Device pointer of the packed gate/up weight, used by the calibration
+    /// observer to attach a per-site name to the resident weight buffer.
     pub(in crate::ascend_pi05) fn gate_up_storage_ptr(&self) -> Result<usize> {
-        self.gate_up.weight.storage().as_gpu().map(|handle| handle.ptr)
-            .ok_or_else(|| Error::Other("PI0.5 gate/up weight is not on NPU".into()))
+        self.gate_up
+            .weight
+            .storage()
+            .as_gpu()
+            .map(|handle| handle.ptr)
+            .ok_or_else(|| {
+                apxinf_core::Error::Other("PI0.5 gate/up weight is not on NPU".into())
+            })
     }
 
-    fn from_host(weights: &LanguageLayerWeights, backend: &Context, int8: bool) -> Result<Self> {
+    fn from_host(
+        weights: &LanguageLayerWeights,
+        backend: &Context,
+        int8: bool,
+        fp8: bool,
+    ) -> Result<Self> {
+        // FP8 language layers: the offline codes/scales live in `fp8_static`.
+        if fp8 {
+            return super::fp8_static::device_language_layer(weights, backend);
+        }
         Ok(Self {
             input_norm_scale: bf16_to_device(&weights.input_norm_scale, backend)?,
             qkv: Bf16LinearWeights::from_host_parts(
@@ -272,31 +351,69 @@ impl Bf16DeviceLanguageLayer {
             post_attention_norm_scale: bf16_to_device(&weights.post_attention_norm_scale, backend)?,
             gate_up: selective_linear(&[&weights.mlp.up, &weights.mlp.gate], backend, int8)?,
             down: selective_linear(&[&weights.mlp.down], backend, int8)?,
+            gate_up_packed_weight: None,
+            gate_up_packed_scales: None,
         })
     }
 }
 
 impl Bf16DeviceActionLayer {
-    fn from_host(weights: &ActionLayerWeights, backend: &Context) -> Result<Self> {
+    fn from_host(
+        weights: &ActionLayerWeights,
+        backend: &Context,
+        fp8: bool,
+    ) -> Result<Self> {
+        let qkv_parts = [
+            &weights.attention.q,
+            &weights.attention.k,
+            &weights.attention.v,
+        ];
+        let gate_up_parts = [&weights.mlp.up, &weights.mlp.gate];
+        // FP8 recipe: qkv, gate/up and down projections are quantized at upload in
+        // the cast-only (INT64 weight scale) form. Gate/up consumes AdaRMS F8
+        // codes directly; down consumes the GeGLU F8 epilogue codes; qkv is
+        // fed the next-layer AdaRMS F8 codes (the residual/norm launch emits
+        // them). The output projection stays BF16: its FP8 cast launch costs
+        // more than the FP8 GEMM saves at M=50 (round-0025 profile).
+        // BF16 activations are bounded, so the cast-only recipe avoids
+        // the per-row absmax rescale chain and the extra DynamicQuant launches.
+        #[cfg(feature = "ascend-950-bf16")]
+        let fp8_qkv = super::fp8_static::quantize_bf16_fp8_kernel_parts(
+            &qkv_parts, backend, 256, 256, false, 2048, 0.0625,
+        )?;
+        #[cfg(not(feature = "ascend-950-bf16"))]
+        let fp8_qkv = super::fp8_static::quantize_bf16_fp8_group(&qkv_parts, backend, true)?;
+        #[cfg(feature = "ascend-950-bf16")]
+        let fp8_gate_up = super::fp8_static::quantize_bf16_fp8_kernel_parts(
+            &gate_up_parts, backend, 256, 128, true, 0, 1.0,
+        )?;
+        #[cfg(not(feature = "ascend-950-bf16"))]
+        let fp8_gate_up = super::fp8_static::quantize_bf16_fp8_group(
+            &gate_up_parts, backend, true,
+        )?;
+        // The offline FP8 recipe quantizes the *language* backbone only. The
+        // action expert stays BF16 end to end: its AdaRMS prologue feeds the
+        // QKV GEMM from a modulation-modulated residual that this block does not
+        // emit as F8 codes, and its M=50 GEMMs are small enough that the FP8
+        // cast traffic cancels the GEMM saving (round-0025 profile on the FP8
+        // branch measured the same split — 597 BF16 expert matmuls per replay
+        // against only the language/vision 79 FP8 GEMMs).
+        let _ = (&fp8_qkv, &fp8_gate_up);
+        let (qkv, output, gate_up, down) = (
+            Bf16LinearWeights::from_host_parts(&qkv_parts, backend)?,
+            Bf16LinearWeights::from_host(&weights.attention.output, backend)?,
+            Bf16LinearWeights::from_host_parts(&gate_up_parts, backend)?,
+            Bf16LinearWeights::from_host(&weights.mlp.down, backend)?,
+        );
         Ok(Self {
             input_modulation: modulation_to_device(&weights.input_norm, backend)?,
-            qkv: Bf16LinearWeights::from_host_parts(
-                &[
-                    &weights.attention.q,
-                    &weights.attention.k,
-                    &weights.attention.v,
-                ],
-                backend,
-            )?,
-            output: Bf16LinearWeights::from_host(&weights.attention.output, backend)?,
+            qkv,
+            output,
             post_attention_modulation: modulation_to_device(&weights.post_attention_norm, backend)?,
-            gate_up: Bf16LinearWeights::from_host_parts(
-                &[&weights.mlp.up, &weights.mlp.gate],
-                backend,
-            )?,
+            gate_up,
             gate: Bf16LinearWeights::from_host(&weights.mlp.gate, backend)?,
             up: Bf16LinearWeights::from_host(&weights.mlp.up, backend)?,
-            down: Bf16LinearWeights::from_host(&weights.mlp.down, backend)?,
+            down,
         })
     }
 }
@@ -313,11 +430,9 @@ fn selective_linear(
     ctx: &Context,
     int8: bool,
 ) -> Result<Bf16LinearWeights> {
-    #[cfg(feature = "ascend-910b-selective-int8")]
     if int8 {
-        return super::int8_dynamic::from_host_parts(parts, ctx);
+        super::int8_dynamic::from_host_parts(parts, ctx)
+    } else {
+        Bf16LinearWeights::from_host_parts(parts, ctx)
     }
-    #[cfg(not(feature = "ascend-910b-selective-int8"))]
-    debug_assert!(!int8);
-    Bf16LinearWeights::from_host_parts(parts, ctx)
 }

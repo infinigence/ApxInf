@@ -217,6 +217,20 @@ impl Tensor {
         )
     }
 
+    /// Create a tensor containing INT64 values.
+    ///
+    /// Used by the offline FP8 cast-only recipe: `aclnnQuantMatmulV4` takes the
+    /// per-channel weight scale in the `npu_trans_quant_param` bit layout when
+    /// no per-token scale is supplied, stored here as raw INT64 words.
+    pub fn from_i64(shape: impl Into<Shape>, data: &[i64]) -> Result<Self> {
+        Self::from_raw(
+            shape.into(),
+            DType::I64,
+            Device::Cpu,
+            bytemuck::cast_slice(data).to_vec(),
+        )
+    }
+
     // ── Accessors ───────────────────────────────────────────────────
 
     pub fn shape(&self) -> &Shape {
@@ -313,6 +327,12 @@ impl Tensor {
         Ok(bytemuck::cast_slice(self.storage.as_cpu().unwrap()))
     }
 
+    pub fn as_i64(&self) -> Result<&[i64]> {
+        self.ensure_cpu()?;
+        self.ensure_dtype(DType::I64)?;
+        Ok(bytemuck::cast_slice(self.storage.as_cpu().unwrap()))
+    }
+
     /// Convert data to f32 regardless of stored dtype (copies if bf16).
     pub fn to_f32_vec(&self) -> Result<Vec<f32>> {
         self.ensure_cpu()?;
@@ -327,6 +347,9 @@ impl Tensor {
                 "raw INT8 conversion requires an explicit quantization scale".into(),
             )),
             DType::I32 => Ok(self.as_i32()?.iter().map(|&x| x as f32).collect()),
+            DType::I64 => Err(Error::Other(
+                "raw INT64 conversion requires an explicit decode".into(),
+            )),
             DType::E2M1Pair => Err(Error::Other(
                 "raw FP4 conversion requires explicit block scales".into(),
             )),

@@ -12,6 +12,11 @@ pub(super) mod bf16;
 #[cfg(feature = "ascend-950-fp8")]
 #[path = "fp8_950/mod.rs"]
 pub(super) mod bf16;
+// Shared by both 950 trees: the FP8 tree mirrors the BF16 one until its
+// fp8-mixed6 composition replaces the dispatch inside it.
+#[cfg(any(feature = "ascend-950-bf16", feature = "ascend-950-fp8"))]
+#[path = "fp8_950/fp8_static.rs"]
+pub(super) mod fp8_static;
 pub(super) use bf16::backbone::Bf16Blocks;
 pub use bf16::backbone::Bf16PrefixKvCache;
 

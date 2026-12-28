@@ -208,11 +208,14 @@ private:
         for (uint32_t r = 0; r < n; ++r) {
             const uint32_t g = rowCursor + r;
             const uint32_t b = r * qkH;
-            // q: in-head [x1'|x2'] interleave; src contiguous (srcStride=0)
-            DataCopyPad(gq_[g * qh_ * dim_], out[b],
-                        DataCopyExtParams{static_cast<uint16_t>(qh_), halfB, 0, dstGap, 0});
-            DataCopyPad(gq_[g * qh_ * dim_ + half_], out[nb + b],
-                        DataCopyExtParams{static_cast<uint16_t>(qh_), halfB, 0, dstGap, 0});
+            // q: in-head [x1'|x2'] interleave; src contiguous (srcStride=0).
+            // q_heads == 0 is the KV-only last-language-layer path (no Q output).
+            if (qh_ > 0) {
+                DataCopyPad(gq_[g * qh_ * dim_], out[b],
+                            DataCopyExtParams{static_cast<uint16_t>(qh_), halfB, 0, dstGap, 0});
+                DataCopyPad(gq_[g * qh_ * dim_ + half_], out[nb + b],
+                            DataCopyExtParams{static_cast<uint16_t>(qh_), halfB, 0, dstGap, 0});
+            }
             // k: trailing kh heads of q1'/q2' are k's x1'/x2'
             DataCopyPad(gk_[g * kD], out[b + kOff],
                         DataCopyExtParams{static_cast<uint16_t>(kh_), halfB, 0, dstGap, 0});
@@ -343,7 +346,7 @@ extern "C" int launch_rope(void* stream,void* x,void* cos,void* sin,void* q,void
         !Aligned32(k) || !Aligned32(v)) {
         return 1;
     }
-    if (dim != 256u || qh == 0u || kh == 0u || qh + 2u * kh > 16u || rotate != 1u ||
+    if (dim != 256u || kh == 0u || qh + 2u * kh > 16u || rotate != 1u ||
         rows > 65535u) {
         return 2;
     }
@@ -358,6 +361,16 @@ extern "C" int launch_rope(void* stream,void* x,void* cos,void* sin,void* q,void
         const uint32_t rowsPerBlock = (rows <= 4u) ? rows : 4u;
         tileMax = CalcTileMax(qh, kh, dim, 4u);
         blockDim = (rows + rowsPerBlock - 1u) / rowsPerBlock;
+    } else if (rows == 951u && qh == 8u && kh == 1u) {
+        // Round-0034 probe on the 951x2560 language prefix shape:
+        // 40 blocks/tile 3 measured 12.29 us vs 56 blocks/tile 3 at 12.81 us.
+        tileMax = CalcTileMax(qh, kh, dim, 3u);
+        blockDim = (40u < aiv) ? 40u : aiv;
+    } else if (rows == 951u && qh == 0u && kh == 1u) {
+        // Last prefix layer KV-only path (951x512): 24 blocks/tile 5 measured
+        // 7.56 us vs 56 blocks/tile 3 at 10.21 us.
+        tileMax = CalcTileMax(qh, kh, dim, 5u);
+        blockDim = (24u < aiv) ? 24u : aiv;
     } else {
         tileMax = CalcTileMax(qh, kh, dim, kTileMaxCap);
         blockDim = aiv;

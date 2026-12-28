@@ -137,6 +137,9 @@ impl CublasHandle {
             DType::E2M1Pair => {
                 Err("packed FP4 operands need the cuda-new block-scaled GEMM".into())
             }
+            // INT64 never reaches a cuBLAS operand: it only carries Ascend FP8
+            // weight scales, which the CUDA backend does not consume.
+            DType::I64 => Err("INT64 is not a cuBLAS GEMM operand".into()),
         }
     }
 
@@ -239,6 +242,9 @@ impl CublasHandle {
             DType::E2M1Pair => {
                 Err("packed FP4 operands need the cuda-new block-scaled GEMM".into())
             }
+            // INT64 never reaches a cuBLAS operand: it only carries Ascend FP8
+            // weight scales, which the CUDA backend does not consume.
+            DType::I64 => Err("INT64 is not a cuBLAS GEMM operand".into()),
         }
     }
 
@@ -353,6 +359,9 @@ impl CublasHandle {
             DType::E2M1Pair => {
                 Err("packed FP4 operands need the cuda-new block-scaled GEMM".into())
             }
+            // INT64 never reaches a cuBLAS operand: it only carries Ascend FP8
+            // weight scales, which the CUDA backend does not consume.
+            DType::I64 => Err("INT64 is not a cuBLAS GEMM operand".into()),
         }
     }
 

@@ -16,7 +16,7 @@ extern "C" {
 
 // ── Experiment switches (opt-in, process-stable) ──────────────────────
 //
-// The enclosing `910b-selective-int8` feature remains the main opt-in. Inside it,
+// The enclosing `910b-fusions` feature remains the main opt-in. Inside it,
 // each non-GEMM candidate keeps its own switch so baseline behaviour can be
 // restored and each change can be attributed. `APXINF_950_NONGEMM=1` arms
 // the candidates; individual `APXINF_950_*` variables set to "0" disable one.
@@ -37,7 +37,7 @@ fn flags() -> &'static std::collections::HashMap<&'static str, bool> {
             Ok(value) => !matches!(value.as_str(), "0" | "false" | "off" | ""),
             Err(_) => default,
         };
-        let master = on("APXINF_950_NONGEMM", false) && is_950();
+        let master = on("APXINF_950_NONGEMM", true) && is_950();
         let mut map = HashMap::new();
         for (key, var) in [
             ("v_qkv_bias", "APXINF_950_V_QKV_BIAS"),
@@ -48,7 +48,9 @@ fn flags() -> &'static std::collections::HashMap<&'static str, bool> {
             ("v_qkv_bias_v2", "APXINF_950_V_QKV_BIAS_V2"),
             ("l_geglu_v2", "APXINF_950_L_GEGLU_V2"),
         ] {
-            map.insert(key, master && on(var, true));
+            // r8 probe: isolate the one measured-positive candidate. The other
+            // 950 non-GEMM switches measured neutral-to-negative when armed.
+            map.insert(key, master && on(var, key == "l_geglu_v2"));
         }
         map.insert("master", master);
         map
@@ -89,6 +91,79 @@ fn rows_1024(x: &Tensor) -> Option<u32> {
         .ok()
         .filter(|r| *r <= u32::MAX / 1024)
 }
+/// Block count for the AdaRMS launch family.
+///
+/// iter_16 probe: the launchers used to hardcode 24 blocks (a 910B-era AIV
+/// count) on every shape. The action-expert shape is rows=50 with 56 AIV on
+/// this 950PR, so each used core ran 2-3 rows serially while more than half the
+/// vector cores sat idle. The kernel walks rows with a block stride, so the
+/// launched grid directly trades per-core row count against start-up cost.
+/// `APXINF_950_ADARMS_BLOCKS` overrides the count for the screening scan.
+fn adarms_blocks(ctx: &AscendNewContext, rows: u32) -> Result<u32> {
+    if let Ok(value) = std::env::var("APXINF_950_ADARMS_BLOCKS") {
+        if let Ok(requested) = value.parse::<u32>() {
+            if requested > 0 {
+                // Never launch empty blocks: rows=1 with 24 blocks was observed
+                // to write nothing at all.
+                return Ok(requested.min(rows).max(1));
+            }
+        }
+    }
+    let aiv = device_vector_core_num(ctx.bound_device_id())?;
+    // Measured block-count scan on the real action-expert shape (rows=50,
+    // cols=1024, 56 AIV on this 950PR), median of three fresh processes:
+    //
+    //   8 -> 28.354 ms   18 -> 27.392 ms   32 -> 27.348 ms
+    //  12 -> 27.668 ms   20 -> 27.268 ms   40 -> 27.526 ms
+    //  16 -> 27.461 ms   22 -> 27.333 ms   48 -> 27.744 ms
+    //  24 -> 27.354 ms (old literal)       50 -> 27.864 ms
+    //
+    // Startup dominates this kernel: each block re-fetches the invariant
+    // gate/scale/shift segments and re-initialises its UB, so a wider grid costs
+    // more than the row-stride parallelism it buys. Twenty blocks (2-3 rows per
+    // block) is the measured minimum for this shape. Tiny shapes keep one row
+    // per block, and shapes outside the scanned range keep the old 24-block
+    // literal so no unmeasured geometry is changed.
+    let blocks = if rows < 16 {
+        rows
+    } else if rows <= 128 {
+        // Round-0029 scan of the double-buffered RegBase cast-codes kernel:
+        // 50-row shape optimum is 8 blocks (3.44 us isolated vs 4.36 us at 14).
+        8
+    } else {
+        24
+    };
+    Ok(blocks.min(aiv).max(1).min(rows))
+}
+
+/// Fused single-launch BF16 Euler update for the [50,32] action state.
+pub(super) fn try_action_euler(
+    ctx: &AscendNewContext,
+    state: &Tensor,
+    velocity: &Tensor,
+    out: &Tensor,
+    dt: f32,
+) -> Result<bool> {
+    if !supported(ctx, &[state, velocity, out])
+        || state.shape().dims() != [50, 32]
+        || velocity.shape() != state.shape()
+        || out.shape() != state.shape()
+        || !dt.is_finite()
+    {
+        return Ok(false);
+    }
+    status(unsafe {
+        launch_euler_update_bf16(
+            ctx.raw_stream(),
+            ptr(state)?,
+            ptr(velocity)?,
+            ptr(out)?,
+            dt,
+        )
+    })?;
+    Ok(true)
+}
+
 pub(super) fn try_adarms(
     ctx: &AscendNewContext,
     x: &Tensor,
@@ -117,10 +192,140 @@ pub(super) fn try_adarms(
             rows,
             1024,
             eps,
+            adarms_blocks(ctx, rows)?,
         )
     })?;
     Ok(true)
 }
+/// Round-0030: RegBase adaptive RMS norm producing both the normalized BF16
+/// output and cast-only F8 codes, used by the first action-expert layer so its
+/// QKV projection consumes codes without a standalone Cast launch.
+pub(super) fn try_adarms_cast_codes(
+    ctx: &AscendNewContext,
+    x: &Tensor,
+    style: &Tensor,
+    normalized: &Tensor,
+    codes: &Tensor,
+    eps: f32,
+) -> Result<bool> {
+    let Some(rows) = rows_1024(x) else {
+        return Ok(false);
+    };
+    if rows < 8
+        || !supported(ctx, &[x, style, normalized])
+        || x.shape() != normalized.shape()
+        || codes.dtype() != DType::F8E4M3
+        || codes.shape() != normalized.shape()
+        || codes.device() != Device::Npu(ctx.device_id())
+        || !(style.numel() == 2048 || style.numel() == 3072)
+        || !eps.is_finite()
+        || eps <= 0.0
+    {
+        return Ok(false);
+    }
+    status(unsafe {
+        launch_adarms_cast_codes_reg(
+            ctx.raw_stream(),
+            ptr(x)?,
+            ptr(style)?,
+            ptr(normalized)?,
+            ptr(codes)?,
+            rows,
+            1024,
+            eps,
+            adarms_blocks(ctx, rows)?,
+        )
+    })?;
+    Ok(true)
+}
+
+/// Cast-only AdaRMS codes without the unused normalized BF16 output. Used by
+/// the action-expert layer-0 attention norm whose QKV consumes only `codes`.
+pub(super) fn try_adarms_cast_codes_only(
+    ctx: &AscendNewContext,
+    x: &Tensor,
+    style: &Tensor,
+    codes: &Tensor,
+    eps: f32,
+) -> Result<bool> {
+    let Some(rows) = rows_1024(x) else {
+        return Ok(false);
+    };
+    if rows < 8
+        || !supported(ctx, &[x, style])
+        || codes.dtype() != DType::F8E4M3
+        || codes.shape() != x.shape()
+        || codes.device() != Device::Npu(ctx.device_id())
+        || !(style.numel() == 2048 || style.numel() == 3072)
+        || !eps.is_finite()
+        || eps <= 0.0
+    {
+        return Ok(false);
+    }
+    status(unsafe {
+        launch_adarms_cast_codes_only_reg(
+            ctx.raw_stream(),
+            ptr(x)?,
+            ptr(style)?,
+            ptr(codes)?,
+            rows,
+            1024,
+            eps,
+            adarms_blocks(ctx, rows)?,
+        )
+    })?;
+    Ok(true)
+}
+
+/// AdaRMS gate + hidden + normalized BF16 without the unused F8 codes.
+/// Used by the last action-expert layer whose output feeds `action_out`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_adarms_gate_cast_norm(
+    ctx: &AscendNewContext,
+    x: &Tensor,
+    residual: &Tensor,
+    gate_style: &Tensor,
+    norm_style: &Tensor,
+    hidden: &Tensor,
+    normalized: &Tensor,
+    eps: f32,
+) -> Result<bool> {
+    let Some(rows) = rows_1024(x) else {
+        return Ok(false);
+    };
+    let all_bf16 = [x, residual, gate_style, norm_style, hidden, normalized]
+        .iter()
+        .all(|t| t.dtype() == DType::BF16 && t.device() == Device::Npu(ctx.device_id()));
+    if rows < 8
+        || !all_bf16
+        || x.shape() != residual.shape()
+        || x.shape() != hidden.shape()
+        || x.shape() != normalized.shape()
+        || gate_style.numel() != 3072
+        || !(norm_style.numel() == 2048 || norm_style.numel() == 3072)
+        || !eps.is_finite()
+        || eps <= 0.0
+    {
+        return Ok(false);
+    }
+    status(unsafe {
+        launch_adarms_gate_cast_norm_reg(
+            ctx.raw_stream(),
+            ptr(x)?,
+            ptr(residual)?,
+            ptr(gate_style)?,
+            ptr(norm_style)?,
+            ptr(hidden)?,
+            ptr(normalized)?,
+            rows,
+            1024,
+            eps,
+            adarms_blocks(ctx, rows)?,
+        )
+    })?;
+    Ok(true)
+}
+
 pub(super) fn try_gate(
     ctx: &AscendNewContext,
     x: &Tensor,
@@ -201,17 +406,190 @@ pub(super) fn try_adarms_gate(
             rows,
             1024,
             eps,
+            adarms_blocks(ctx, rows)?,
         )
     })?;
     Ok(true)
 }
+/// iter_13: `try_adarms_gate` with an additional per-token FP8 quantization of
+/// `normalized` (`codes[M,cols]` F8E4M3, `scales[M]` F32). Used by the action
+/// expert so its gate/up projection no longer needs a separate DynamicQuant.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_adarms_gate_quant(
+    ctx: &AscendNewContext,
+    x: &Tensor,
+    residual: &Tensor,
+    gate_style: &Tensor,
+    norm_style: &Tensor,
+    hidden: &Tensor,
+    normalized: &Tensor,
+    codes: &Tensor,
+    scales: &Tensor,
+    eps: f32,
+) -> Result<bool> {
+    let Some(rows) = rows_1024(x) else {
+        return Ok(false);
+    };
+    let all_bf16 = [x, residual, gate_style, norm_style, hidden, normalized]
+        .iter()
+        .all(|t| t.dtype() == DType::BF16 && t.device() == Device::Npu(ctx.device_id()));
+    if rows < 8
+        || !all_bf16
+        || codes.dtype() != DType::F8E4M3
+        || codes.shape() != normalized.shape()
+        || codes.device() != Device::Npu(ctx.device_id())
+        || scales.dtype() != DType::F32
+        || scales.shape().dims() != [rows as usize]
+        || scales.device() != Device::Npu(ctx.device_id())
+        || x.shape() != residual.shape()
+        || x.shape() != hidden.shape()
+        || x.shape() != normalized.shape()
+        || gate_style.numel() != 3072
+        || !(norm_style.numel() == 2048 || norm_style.numel() == 3072)
+        || !eps.is_finite()
+        || eps <= 0.0
+    {
+        return Ok(false);
+    }
+    status(unsafe {
+        launch_adarms_gate_quant(
+            ctx.raw_stream(),
+            ptr(x)?,
+            ptr(residual)?,
+            ptr(gate_style)?,
+            ptr(norm_style)?,
+            ptr(hidden)?,
+            ptr(normalized)?,
+            ptr(codes)?,
+            ptr(scales)?,
+            rows,
+            1024,
+            eps,
+            adarms_blocks(ctx, rows)?,
+        )
+    })?;
+    Ok(true)
+}
+
+/// Round-0021: cast-only sibling of `try_adarms_gate_quant` for weights whose
+/// channel scales use the INT64 cast-only form. The normalized row is RMS-scaled
+/// to roughly unit magnitude, so the per-token absmax rescale is redundant for
+/// E4M3 relative precision; dropping it removes a reduction and rescale chain
+/// from every action-expert layer.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_adarms_gate_cast(
+    ctx: &AscendNewContext,
+    x: &Tensor,
+    residual: &Tensor,
+    gate_style: &Tensor,
+    norm_style: &Tensor,
+    hidden: &Tensor,
+    normalized: &Tensor,
+    codes: &Tensor,
+    eps: f32,
+) -> Result<bool> {
+    let Some(rows) = rows_1024(x) else {
+        return Ok(false);
+    };
+    let all_bf16 = [x, residual, gate_style, norm_style, hidden, normalized]
+        .iter()
+        .all(|t| t.dtype() == DType::BF16 && t.device() == Device::Npu(ctx.device_id()));
+    if rows < 8
+        || !all_bf16
+        || codes.dtype() != DType::F8E4M3
+        || codes.shape() != normalized.shape()
+        || codes.device() != Device::Npu(ctx.device_id())
+        || x.shape() != residual.shape()
+        || x.shape() != hidden.shape()
+        || x.shape() != normalized.shape()
+        || gate_style.numel() != 3072
+        || !(norm_style.numel() == 2048 || norm_style.numel() == 3072)
+        || !eps.is_finite()
+        || eps <= 0.0
+    {
+        return Ok(false);
+    }
+    status(unsafe {
+        launch_adarms_gate_cast_reg(
+            ctx.raw_stream(),
+            ptr(x)?,
+            ptr(residual)?,
+            ptr(gate_style)?,
+            ptr(norm_style)?,
+            ptr(hidden)?,
+            ptr(normalized)?,
+            ptr(codes)?,
+            rows,
+            1024,
+            eps,
+            adarms_blocks(ctx, rows)?,
+        )
+    })?;
+    Ok(true)
+}
+
+/// Round-0025: cast-only sibling that also skips the normalized BF16 output.
+/// Used by callers whose next consumer consumes only `codes` (FP8 QKV/gate-up)
+/// and `hidden` (the residual stream).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_adarms_gate_cast_codes(
+    ctx: &AscendNewContext,
+    x: &Tensor,
+    residual: &Tensor,
+    gate_style: &Tensor,
+    norm_style: &Tensor,
+    hidden: &Tensor,
+    normalized: &Tensor,
+    codes: &Tensor,
+    eps: f32,
+) -> Result<bool> {
+    let Some(rows) = rows_1024(x) else {
+        return Ok(false);
+    };
+    let all_bf16 = [x, residual, gate_style, norm_style, hidden, normalized]
+        .iter()
+        .all(|t| t.dtype() == DType::BF16 && t.device() == Device::Npu(ctx.device_id()));
+    if rows < 8
+        || !all_bf16
+        || codes.dtype() != DType::F8E4M3
+        || codes.shape() != normalized.shape()
+        || codes.device() != Device::Npu(ctx.device_id())
+        || x.shape() != residual.shape()
+        || x.shape() != hidden.shape()
+        || x.shape() != normalized.shape()
+        || gate_style.numel() != 3072
+        || !(norm_style.numel() == 2048 || norm_style.numel() == 3072)
+        || !eps.is_finite()
+        || eps <= 0.0
+    {
+        return Ok(false);
+    }
+    status(unsafe {
+        launch_adarms_gate_cast_codes_v2(
+            ctx.raw_stream(),
+            ptr(x)?,
+            ptr(residual)?,
+            ptr(gate_style)?,
+            ptr(norm_style)?,
+            ptr(hidden)?,
+            ptr(codes)?,
+            rows,
+            1024,
+            eps,
+            adarms_blocks(ctx, rows)?,
+        )
+    })?;
+    Ok(true)
+}
+
 pub(super) fn supports_rope(ctx: &AscendNewContext, a: &RopeArgs<'_>) -> bool {
     let d = a.qkv.shape().dims();
     if !supported(ctx, &[a.qkv, a.q, a.k, a.v])
         || d.len() != 2
         || d[0] == 0
         || a.head_dim != 256
-        || a.q_heads == 0
+        || (a.q_heads == 0
+            && !matches!(a.semantic, crate::ops::npu950::rope::RopeSemantic::SplitKvRope))
         || a.kv_heads == 0
     {
         return false;
@@ -239,7 +617,7 @@ pub(super) fn supports_rope(ctx: &AscendNewContext, a: &RopeArgs<'_>) -> bool {
     else {
         return false;
     };
-    a.q.numel() == d[0] * a.q_heads * 256
+    (a.q_heads == 0 || a.q.numel() == d[0] * a.q_heads * 256)
         && a.k.numel() >= kv_elements
         && a.v.numel() >= kv_elements
 }
@@ -310,6 +688,21 @@ pub(super) fn enqueue_rope(
     sin: usize,
 ) -> Result<()> {
     let offset = a.kv_output_offset * a.kv_heads * 256 * 2;
+    let rows = a.qkv.shape().dims()[0] as u32;
+    // The expert RoPE shape (rows=50) is launch-bound: the retained launcher
+    // filled all 56 AIV cores although only 50 rows exist, and each block
+    // re-fetches the same cos/sin segment. A measured scan (three fresh
+    // processes per point, 60 iterations) gave medians 26.790 / 26.827 /
+    // 26.891 / 26.886 ms for 12 / 14 / 16 / all-AIV blocks on dev6, so tiny
+    // shapes use 12 blocks (the floor for identical binaries was ~0.02 ms).
+    // Language (951 rows -> rope_v2) and vision (768 rows) keep every AIV.
+    let blocks = if rows <= 128 {
+        // Round-0034 isolated scan on the paired theta kernel (50-row action
+        // shape, 11 graph-batch runs): 9 blocks 4.27 us vs 12 blocks 4.39 us.
+        9u32.min(rows).max(1)
+    } else {
+        device_vector_core_num(ctx.bound_device_id())?
+    };
     status(unsafe {
         launch_rope(
             ctx.raw_stream(),
@@ -319,12 +712,12 @@ pub(super) fn enqueue_rope(
             ptr(a.q)?,
             (super::gemm::device_ptr(a.k)? + offset) as *mut _,
             (super::gemm::device_ptr(a.v)? + offset) as *mut _,
-            a.qkv.shape().dims()[0] as u32,
+            rows,
             a.q_heads as u32,
             a.kv_heads as u32,
             256,
             1,
-            device_vector_core_num(ctx.bound_device_id())?,
+            blocks,
         )
     })
 }
@@ -439,7 +832,56 @@ pub(super) fn try_geglu(
             ptr(output)?,
             dims[0] as u32,
             (dims[1] / 2) as u32,
+            // iter_15: same work-unit rule as the BF16 GeGLU path. The expert
+            // shape (50x4096 -> 50 units) measured 25 blocks at 6.407 us vs
+            // 50 blocks at 7.574 us; the language shape (951x16384 -> 1902
+            // units) stays at the live AIV count.
             geglu_blocks(ctx, dims[0], dims[1] / 2)?,
+        )
+    })?;
+    Ok(true)
+}
+
+/// GeGLU that writes F8_E4M3 codes instead of BF16 (MLP down-projection
+/// input). Same kernel contract as `try_geglu`, without the separate Cast.
+pub(super) fn try_geglu_f8(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    output: &mut Tensor,
+) -> Result<bool> {
+    let dims = input.shape().dims();
+    if !supported(ctx, &[input])
+        || dims.len() != 2
+        // The language MLP emits cols=32768; the now-FP8 action expert MLP
+        // emits cols=8192 (both gate/up halves of mlp_dim=4096). The kernel's
+        // 4096-element tile handles either width.
+        || !matches!(dims[1], 8192 | 32768)
+        || dims[0] == 0
+        || dims[0] > 4096
+        || output.dtype() != DType::F8E4M3
+        || output.shape().dims() != [dims[0], dims[1] / 2]
+        || output.device() != Device::Npu(ctx.device_id())
+    {
+        return Ok(false);
+    }
+    let cols = dims[1] / 2;
+    let tile = if cols % 16384 == 0 { 16384 } else if cols % 8192 == 0 { 8192 } else { 4096 };
+    let blocks = if cols == 4096 && dims[0] <= 128 {
+        // Round-0034 isolated scan on the 50x4096 shape: 18 blocks 4.85 us
+        // vs 20 blocks 5.10 us (min of 11 graph-batch runs).
+        18_u32.min(dims[0] as u32).max(1)
+    } else {
+        vector_blocks(ctx, dims[0] as u32)?
+    };
+    status(unsafe {
+        launch_geglu_f8_reg(
+            ctx.raw_stream(),
+            ptr(input)?,
+            ptr(output)?,
+            dims[0] as u32,
+            cols as u32,
+            tile,
+            blocks,
         )
     })?;
     Ok(true)
@@ -471,7 +913,34 @@ fn geglu_blocks(ctx: &AscendNewContext, rows: usize, cols: usize) -> Result<u32>
     // The geometry is now purely a function of the live device and the live shape: take the
     // real AIV count, and never launch more blocks than there is work for. `tile` only decides
     // how the work is counted, it no longer gates the block budget.
+    if cols == 4096 {
+        // Expert-only override: the language branch (cols=16384) must keep its
+        // all-AIV grid.
+        if let Ok(value) = std::env::var("APXINF_950_GEGLU_BLOCKS") {
+            if let Ok(requested) = value.parse::<u32>() {
+                if requested > 0 {
+                    return Ok(requested);
+                }
+            }
+        }
+    }
     let aiv = device_vector_core_num(ctx.bound_device_id())?;
+    // iter_16: measured scan on the action-expert F8 GeGLU shape (rows=50,
+    // cols=4096 -> 50 units), median of fresh processes:
+    //
+    //   8 -> 27.428 ms   12 -> 27.220 ms   20 -> 27.238 ms
+    //  10 -> 27.247 ms   14 -> 27.182 ms   25 -> 27.264 ms (old rule)
+    //                   16 -> 27.205 ms   30 -> 27.266 ms
+    //
+    // Startup again dominates; ~3.5 rows per block is the measured minimum.
+    // Keep every other shape on the existing work-unit rule.
+    if cols == 4096 && rows <= 128 {
+        // iter_27: the expert GeGLU branch measured consistently faster at 20
+        // blocks than at the derived 14 on the fixed 50-row replay (three
+        // fresh-process pairs, 25.666 vs 25.759 ms combined with the language
+        // norm fold). Keep the two-units-per-core floor for other row counts.
+        return Ok(20_u32.min(rows as u32).max(1).min(aiv));
+    }
     let tile = if cols % 8192 == 0 { 8192u32 } else { 4096u32 };
     let units = (rows as u32).saturating_mul((cols as u32 / tile).max(1));
     // iter_26: aim for two work units per core.

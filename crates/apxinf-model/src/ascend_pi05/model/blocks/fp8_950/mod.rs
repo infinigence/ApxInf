@@ -1,12 +1,15 @@
-//! FP8 blocks for PI0.5 (Ascend 950).
+//! BF16 blocks for PI0.5 (Ascend).
 //!
-//! Independent composition tree for the offline FP8 (`fp8-mixed6`) recipe.
-//! It currently mirrors `bf16_950/mod.rs` so the `ascend-950-fp8` build starts
-//! from a compiling, behaviour-identical baseline; the FP8-specific layer
-//! fusion lands on top of this tree without touching the BF16 one.
+//! The residual+norm helpers use fused aclnn ops so the op distribution matches
+//! the torch_npu execution plan:
 //!
-//! The two trees are selected at compile time in `blocks/mod.rs` (`#[path]` +
-//! `#[cfg(feature)]`), so neither has to stay compatible with the other.
+//! - "aclnnInplaceAddRmsNorm" (1 op) replaces "aclnnInplaceAdd" +
+//!   "aclnnAddRmsNorm" (2 ops) in the post-attention / post-MLP path.
+//! - "aclnnAddLayerNorm" (1 op) replaces "aclnnAdd" + "aclnnLayerNorm"
+//!   (2 ops) in the vision-encoder residual path.
+//!
+//! Every other op (attention, rope, split, pointwise silu/mul, gemm, geglu)
+//! runs through the common L3 op layer.
 
 use crate::ascend_pi05::backend::{
     ops::{
@@ -17,7 +20,9 @@ use crate::ascend_pi05::backend::{
         inplace_add_rms_norm_zero_copy as l3_inplace_add_rms_norm_zero_copy,
         bias_residual_rms_norm as l3_bias_residual_rms_norm, gemm as l3_gemm,
         gemm_bias as l3_gemm_bias, gemm_geglu as l3_gemm_geglu, layer_norm as l3_layer_norm,
-        pointwise as l3_pointwise, rms_norm as l3_rms_norm,
+        cast as l3_cast, pointwise as l3_pointwise, rms_norm as l3_rms_norm,
+        vision_fc1_gelu_f8 as l3_vision_fc1_gelu_f8,
+        vision_qkv_fused as l3_vision_qkv_fused,
         reserve_prefix as l3_reserve_prefix, rope as l3_rope, AttentionArgs, GatherArgs,
         AdaptiveRmsNormArgs, AddLayerNormArgs, BiasResidualArgs, BiasResidualLayerNormArgs,
         BiasResidualRmsNormArgs, GatherPatchGeometry, GatherSemantic,
@@ -277,6 +282,53 @@ fn gemm_bf16(
     Ok(output)
 }
 
+/// GEMM through a [`Bf16LinearWeights`] payload, dispatching on the stored
+/// weight dtype.
+///
+/// A BF16 weight takes the plain path; F8E4M3 codes come from the offline FP8
+/// (`fp8_static`) recipe and run `aclnnQuantMatmulV4` with the linear's
+/// per-output-channel scale (an F32 scale also carries a runtime per-token
+/// activation scale, an I64 scale is the cast-only form). INT8 code weights fall
+/// back to the selective dynamic-INT8 projection.
+fn gemm_linear_bf16(
+    ctx: &Context,
+    policies: &L3Policies,
+    activation: &Tensor,
+    linear: &Bf16LinearWeights,
+) -> Result<Tensor> {
+    if linear.weight.dtype() == DType::F8E4M3 {
+        // Callers that want the bias use `gemm_bias_linear_bf16`; the plain
+        // projection path must stay bias-free or the epilogue adds it twice.
+        return super::fp8_static::project(ctx, policies, activation, linear, false);
+    }
+    #[cfg(feature = "ascend-910b-selective-int8")]
+    if linear.channel_scales.is_some() {
+        return super::int8_dynamic::project(ctx, policies, activation, linear, false);
+    }
+    gemm_bf16(ctx, policies, activation, &linear.weight)
+}
+
+/// Gate/up GEMM followed by the GeGLU epilogue, dispatching on weight dtype.
+///
+/// The FP8 path fuses the GeGLU epilogue into the `aclnnQuantMatmulV4` result
+/// (and, under the 950 fusions build, into the paired gate/up kernel); the BF16
+/// path keeps the separate GeGLU launch.
+fn gemm_geglu_linear_bf16(
+    ctx: &Context,
+    policies: &L3Policies,
+    activation: &Tensor,
+    linear: &Bf16LinearWeights,
+) -> Result<Tensor> {
+    if linear.weight.dtype() == DType::F8E4M3 {
+        return super::fp8_static::project(ctx, policies, activation, linear, true);
+    }
+    #[cfg(feature = "ascend-910b-selective-int8")]
+    if linear.channel_scales.is_some() {
+        return super::int8_dynamic::project(ctx, policies, activation, linear, true);
+    }
+    gemm_geglu_bf16(ctx, policies, activation, &linear.weight)
+}
+
 /// Plain GEMM forced through `aclnnMatmul` (MatMulV3), regardless of
 /// `policies.gemm`. Used by the batched fold gemms (M = num_flow_steps) where
 /// `aclnnFusedMatmul` measured only 13-22% MAC utilization vs 94% for the
@@ -344,6 +396,44 @@ fn gemm_bias_bf16(
     gemm.policy = policies.gemm.clone();
     l3_gemm_bias(ctx, GemmBiasArgs { gemm, bias })?;
     Ok(output)
+}
+
+/// GEMM+bias through a [`Bf16LinearWeights`] payload, dispatching on weight
+/// dtype.
+///
+/// FP8 cannot use the fused BF16 matmul-with-bias kernel, so it projects first
+/// and then applies the bias with the same broadcast add the BF16 epilogue uses.
+/// Dropping the bias here would silently change every biased projection.
+fn gemm_bias_linear_bf16(
+    ctx: &Context,
+    policies: &L3Policies,
+    activation: &Tensor,
+    linear: &Bf16LinearWeights,
+    bias: &Tensor,
+) -> Result<Tensor> {
+    if linear.weight.dtype() == DType::F8E4M3 {
+        // The offline FP8 recipe (fp8_static) bakes no bias into the quantized
+        // operands: aclnnQuantMatmulV4 has no bias input. Mirror the reference
+        // build, which leaves the downstream bias slots at None, by folding the
+        // bias into the epilogue here only when the caller supplied one.
+        let projected = super::fp8_static::project(ctx, policies, activation, linear, false)?;
+        return bias_activation_bf16(ctx, &projected, Some(bias), PointwiseActivation::None);
+    }
+    gemm_bias_bf16(ctx, policies, activation, &linear.weight, bias)
+}
+
+/// Plain MatMulV3 GEMM through a [`Bf16LinearWeights`] payload, dispatching on
+/// weight dtype so the batched fold GEMMs also run on FP8 codes.
+fn gemm_matmul_linear_bf16(
+    ctx: &Context,
+    policies: &L3Policies,
+    activation: &Tensor,
+    linear: &Bf16LinearWeights,
+) -> Result<Tensor> {
+    if linear.weight.dtype() == DType::F8E4M3 {
+        return super::fp8_static::project(ctx, policies, activation, linear, false);
+    }
+    gemm_bf16_matmul(ctx, activation, &linear.weight)
 }
 
 fn gemm_geglu_bf16(
@@ -463,6 +553,83 @@ fn mha_bf16(
     args.policy = policies.attention.clone();
     l3_attention(ctx, args)?;
     output.reshape(query.shape().clone())
+}
+
+/// Independent q/k/v buffers for the fused vision QKV kernel, which writes the
+/// three projections straight into pre-shaped destinations.
+fn allocate_qkv_bf16(
+    ctx: &Context,
+    rows: usize,
+    heads: usize,
+    head_dim: usize,
+) -> Result<QkvTensors> {
+    let shape = Shape::new(vec![rows, heads, head_dim]);
+    Ok(QkvTensors {
+        q: ctx.allocate_output(shape.clone(), DType::BF16)?,
+        k: ctx.allocate_output(shape.clone(), DType::BF16)?,
+        v: ctx.allocate_output(shape, DType::BF16)?,
+    })
+}
+
+
+/// Build `[scale | 0]` from a raw modulation's first segment.
+///
+/// The cast-codes kernel adds the `+1` to the scale block itself, so feeding it
+/// the *raw* scale reproduces `rms_norm(x) * (1 + scale)` exactly — the same
+/// value `rms_bf16(x, attention_scale_weight)` produces in the folded-bias
+/// recipe. Zeroing the shift block keeps this equivalent to a plain RMSNorm
+/// (the shift is already folded into the QKV bias), while the kernel still
+/// emits the per-token FP8 codes the fused expert QKV wants.
+
+/// `rms_norm(x) * (1 + scale)` plus the per-token F8 codes of the same output.
+///
+/// `zero_shift_style_bf16` supplies `[scale | 0]`, so this reproduces the folded
+/// recipe's plain RMSNorm numerically while also producing the codes that the
+/// fused expert QKV kernels consume.
+fn rms_codes_bf16(
+    ctx: &Context,
+    input: &Tensor,
+    zero_shift_style: &Tensor,
+    eps: f32,
+) -> Result<(Tensor, Tensor)> {
+    let mut normalized = ctx.allocate_output(input.shape().clone(), DType::BF16)?;
+    let mut codes = ctx.allocate_output(input.shape().clone(), DType::F8E4M3)?;
+    crate::ascend_pi05::backend::ops::adaptive_rms_norm_cast(
+        ctx,
+        crate::ascend_pi05::backend::ops::AdaptiveRmsNormArgs::new(
+            input,
+            zero_shift_style,
+            &mut normalized,
+            eps,
+        ),
+        &mut codes,
+    )?;
+    Ok((normalized, codes))
+}
+
+fn zero_shift_style_bf16(ctx: &Context, scale: &Tensor) -> Result<Tensor> {
+    let cols = *scale
+        .shape()
+        .dims()
+        .last()
+        .ok_or_else(|| Error::Other("PI0.5 modulation scale has no columns".into()))?;
+    let mut style = ctx.allocate_output(Shape::new(vec![2 * cols]), DType::BF16)?;
+    crate::ascend_pi05::backend::ops::aclnn_muls(
+        device_ptr_2d(&style),
+        device_ptr_2d(&style),
+        &Shape::new(vec![2 * cols]),
+        0.0,
+        DType::BF16,
+        ctx.raw_stream(),
+    )?;
+    crate::ascend_pi05::backend::ops::aclnn_d2d_copy(
+        device_ptr_2d(&style),
+        device_ptr_2d(scale),
+        cols,
+        DType::BF16,
+        ctx.raw_stream(),
+    )?;
+    Ok(style)
 }
 
 fn split_qkv_bias_bf16(
@@ -834,7 +1001,10 @@ fn language_layer_bf16_with_policies(
     rope_theta: f32,
 ) -> Result<Bf16LanguageLayerOutput> {
     let normalized = rms_bf16(ctx, input, &weights.input_norm_scale, rms_eps)?;
-    let qkv = gemm_bf16(ctx, policies, &normalized, &weights.qkv.weight)?;
+      // NOTE: FP8 QKV has no matmul bias input, so the bias is injected at the
+      // split step. This mirrors the reference fused kernel, which folds the bias
+      // into the QKV epilogue.
+    let qkv = gemm_linear_bf16(ctx, policies, &normalized, &weights.qkv)?;
     let qkv = split_qkv_rope_bf16(
         ctx,
         &qkv,
@@ -859,9 +1029,54 @@ fn language_layer_bf16_with_policies(
     // inplace_add_rms (1 op) = 2 ops vs original 3 ops
     // (matmul + inplace_add bias + AddRmsNorm).
     let projected = match weights.output.bias.as_ref() {
-        Some(bias) => gemm_bias_bf16(ctx, policies, &attention, &weights.output.weight, bias)?,
-        None => gemm_bf16(ctx, policies, &attention, &weights.output.weight)?,
+        Some(bias) => gemm_bias_linear_bf16(ctx, policies, &attention, &weights.output, bias)?,
+        None => gemm_linear_bf16(ctx, policies, &attention, &weights.output)?,
     };
+    // FP8 gate/up: the packed pair runs the 950 fused gate/up+GeGLU kernel with
+    // the preceding residual add, RMSNorm and cast-only codes folded into its
+    // prologue. The epilogue emits F8 codes, so the down projection consumes
+    // them directly (cast-only), and DynamicQuant sites re-quantize them per
+    // token inside `fp8_static`.
+    #[cfg(feature = "ascend-950-bf16")]
+    if let (Some(packed_weight), Some(packed_scales)) = (
+        &weights.gate_up_packed_weight,
+        &weights.gate_up_packed_scales,
+    ) {
+            if weights.output.bias.is_none()
+            && projected.dtype() == DType::BF16
+            && projected.shape().dims() == [951, 2048]
+            && input.dtype() == DType::BF16
+            && input.shape().dims() == [951, 2048]
+            && weights.post_attention_norm_scale.dtype() == DType::BF16
+            && weights.post_attention_norm_scale.shape().dims() == [2048]
+        {
+            let mut codes_carrier = ctx.allocate_output(Shape::new(vec![951, 2048]), DType::F8E4M3)?;
+            let hidden = ctx.allocate_output(Shape::new(vec![951, 2048]), DType::BF16)?;
+            let mut activated =
+                ctx.allocate_output(Shape::new(vec![951, 16384]), DType::F8E4M3)?;
+            let mut workspace =
+                ctx.allocate_output(Shape::new(vec![28 * 2 * 256 * 256]), DType::BF16)?;
+            crate::ascend_pi05::backend::ops::language_gate_up_geglu_norm(
+                ctx,
+                &codes_carrier,
+                packed_weight,
+                packed_scales,
+                &mut workspace,
+                &mut activated,
+                &projected,
+                input,
+                &weights.post_attention_norm_scale,
+                &hidden,
+                rms_eps,
+            )?;
+            let down = gemm_linear_bf16(ctx, policies, &activated, &weights.down)?;
+            return Ok(Bf16LanguageLayerOutput {
+                hidden: bias_residual_bf16(ctx, &down, None, &hidden)?,
+                key: qkv.key_2d(tokens, config.head_dim)?,
+                value: qkv.value_2d(tokens, config.head_dim)?,
+            });
+        }
+    }
     let fused = inplace_add_rms_bf16(
         ctx,
         projected,
@@ -869,14 +1084,14 @@ fn language_layer_bf16_with_policies(
         &weights.post_attention_norm_scale,
         rms_eps,
     )?;
-    let activated = gemm_geglu_bf16(ctx, policies, &fused.normalized, &weights.gate_up.weight)?;
+    let activated = gemm_geglu_linear_bf16(ctx, policies, &fused.normalized, &weights.gate_up)?;
     // Fused path: gemm_bias (1 op) + bias_residual without bias (1 op,
     // just residual add) = 2 ops vs original 3 ops (matmul + bias add +
     // residual add). The down projection bias is fused into gemm_bias; the
     // residual add is a plain aclnnAdd (no norm here).
     let projected = match weights.down.bias.as_ref() {
-        Some(bias) => gemm_bias_bf16(ctx, policies, &activated, &weights.down.weight, bias)?,
-        None => gemm_bf16(ctx, policies, &activated, &weights.down.weight)?,
+        Some(bias) => gemm_bias_linear_bf16(ctx, policies, &activated, &weights.down, bias)?,
+        None => gemm_linear_bf16(ctx, policies, &activated, &weights.down)?,
     };
     let hidden = bias_residual_bf16(ctx, &projected, None, &fused.hidden)?;
     Ok(Bf16LanguageLayerOutput {
@@ -894,6 +1109,7 @@ pub fn action_layer_bf16(
     input: &Tensor,
     attention_normalized: Option<&Tensor>,
     attention_scale_weight: &Tensor,
+    attention_zero_shift_style: &Tensor,
     attention_gate: &Tensor,
     post_attention_scale_weight: &Tensor,
     mlp_gate: &Tensor,
@@ -919,6 +1135,7 @@ pub fn action_layer_bf16(
         input,
         attention_normalized,
         attention_scale_weight,
+        attention_zero_shift_style,
         attention_gate,
         post_attention_scale_weight,
         mlp_gate,
@@ -959,6 +1176,7 @@ fn action_layer_bf16_with_policies(
     input: &Tensor,
     attention_normalized: Option<&Tensor>,
     attention_scale_weight: &Tensor,
+    attention_zero_shift_style: &Tensor,
     attention_gate: &Tensor,
     post_attention_scale_weight: &Tensor,
     mlp_gate: &Tensor,
@@ -981,11 +1199,11 @@ fn action_layer_bf16_with_policies(
     //    For later blocks: attention_normalized is already the normed output
     let normalized = match attention_normalized {
         Some(value) => value.clone(),
-        None => rms_bf16(ctx, input, attention_scale_weight, rms_eps)?,
+        None => rms_codes_bf16(ctx, input, attention_zero_shift_style, rms_eps)?.0,
     };
 
     // 2. QKV GEMM with folded shift bias: MatMulV3(normed, qkv_weight, qkv_bias)
-    let qkv = gemm_bias_bf16(ctx, policies, &normalized, &weights.qkv.weight, qkv_bias)?;
+    let qkv = gemm_bias_linear_bf16(ctx, policies, &normalized, &weights.qkv, qkv_bias)?;
 
     // 3. Split QKV + RoPE into cache
     let q = split_qkv_rope_into_cache_bf16(
@@ -1019,7 +1237,7 @@ fn action_layer_bf16_with_policies(
     ])?;
 
     // 5. Output projection: MatMul(attn, output_weight)
-    let projected = gemm_bf16(ctx, policies, &attention, &weights.output.weight)?;
+    let projected = gemm_linear_bf16(ctx, policies, &attention, &weights.output)?;
 
     // 6. Mul(projected, attention_gate) — _gated_residual step 1
     let gated = mul_bf16(ctx, &projected, attention_gate)?;
@@ -1045,7 +1263,7 @@ fn action_layer_bf16_with_policies(
     // Mul(gelu(gate), up)
     let activated = mul_bf16(ctx, &gelu_out, &up_out)?;
     // MatMul(down_proj)
-    let projected = gemm_bf16(ctx, policies, &activated, &weights.down.weight)?;
+    let projected = gemm_linear_bf16(ctx, policies, &activated, &weights.down)?;
 
     // 9. Mul(projected, mlp_gate) — _gated_residual step 2
     let gated = mul_bf16(ctx, &projected, mlp_gate)?;
@@ -1079,6 +1297,7 @@ fn action_layer_bf16_with_policies_dump(
     input: &Tensor,
     attention_normalized: Option<&Tensor>,
     attention_scale_weight: &Tensor,
+    attention_zero_shift_style: &Tensor,
     attention_gate: &Tensor,
     post_attention_scale_weight: &Tensor,
     mlp_gate: &Tensor,
@@ -1098,10 +1317,10 @@ fn action_layer_bf16_with_policies_dump(
 ) -> Result<(Bf16ActionLayerOutput, Bf16ActionLayerInternals)> {
     let normalized = match attention_normalized {
         Some(value) => value.clone(),
-        None => rms_bf16(ctx, input, attention_scale_weight, rms_eps)?,
+        None => rms_codes_bf16(ctx, input, attention_zero_shift_style, rms_eps)?.0,
     };
     let normalized_capture = normalized.clone();
-    let qkv = gemm_bias_bf16(ctx, policies, &normalized, &weights.qkv.weight, qkv_bias)?;
+    let qkv = gemm_bias_linear_bf16(ctx, policies, &normalized, &weights.qkv, qkv_bias)?;
     let qkv_capture = qkv.clone();
     let q = split_qkv_rope_into_cache_bf16(
         ctx,
@@ -1135,7 +1354,7 @@ fn action_layer_bf16_with_policies_dump(
     ])?;
     let q_post_rope = q.clone();
     let attn_out = attention.clone();
-    let projected = gemm_bf16(ctx, policies, &attention, &weights.output.weight)?;
+    let projected = gemm_linear_bf16(ctx, policies, &attention, &weights.output)?;
     let attn_proj = projected.clone();
     let gated = mul_bf16(ctx, &projected, attention_gate)?;
     let fused = inplace_add_rms_bf16(
@@ -1152,7 +1371,7 @@ fn action_layer_bf16_with_policies_dump(
     let up_out = gemm_bias_bf16(ctx, policies, &fused.normalized, up_weight, up_proj_bias)?;
     let activated = mul_bf16(ctx, &gelu_out, &up_out)?;
     let geglu_out = activated.clone();
-    let projected = gemm_bf16(ctx, policies, &activated, &weights.down.weight)?;
+    let projected = gemm_linear_bf16(ctx, policies, &activated, &weights.down)?;
     let mlp_proj = projected.clone();
     let gated = mul_bf16(ctx, &projected, mlp_gate)?;
     let fused = inplace_add_rms_bf16(
@@ -1272,6 +1491,8 @@ pub fn vision_layer_bf16(
     head_dim: usize,
     layer_norm_eps: f32,
 ) -> Result<Tensor> {
+    let mut mlp_workspace =
+        ctx.allocate_output(Shape::new(vec![28 * 2 * 256 * 256]), DType::BF16)?;
     vision_layer_bf16_with_policies(
         ctx,
         &L3Policies::default(),
@@ -1281,6 +1502,7 @@ pub fn vision_layer_bf16(
         heads,
         head_dim,
         layer_norm_eps,
+        &mut mlp_workspace,
     )
 }
 
@@ -1294,6 +1516,7 @@ fn vision_layer_bf16_with_policies(
     heads: usize,
     head_dim: usize,
     layer_norm_eps: f32,
+    mlp_workspace: &mut Tensor,
 ) -> Result<Tensor> {
     let normalized = layer_bf16(
         ctx,
@@ -1307,16 +1530,63 @@ fn vision_layer_bf16_with_policies(
     // standalone bias add), so sha may legitimately vary (was 4a68de9c →
     // fde93a1e, ULP-scale). Per the amended acceptance rule: verify passes
     // (finite), then perf + libero-10 success-rate decide; NOT a hard sha ban.
-    let qkv = match weights.qkv.bias.as_ref() {
-        Some(bias) => gemm_bias_bf16(ctx, policies, &normalized, &weights.qkv.weight, bias)?,
-        None => gemm_bf16(ctx, policies, &normalized, &weights.qkv.weight)?,
+    // Fused vision QKV: one kernel casts the normalized activations to FP8,
+    // runs the quantised [768,1152]x[1152,3456] projection with the cube bias
+    // table and writes q/k/v directly. Falls back to the aclnn gemm + split
+    // whenever the weight form does not match, exactly like the reference.
+    let fused_qkv = {
+        let scales = weights
+            .qkv
+            .channel_scales
+            .as_ref()
+            .filter(|s| s.dtype() == DType::I64 && s.numel() == 3 * heads * head_dim);
+        match scales {
+            Some(scales)
+                if weights.qkv.weight.dtype() == DType::F8E4M3
+                    && weights.qkv.weight.shape().dims()
+                        == [3 * heads * head_dim, heads * head_dim]
+                    && normalized.dtype() == DType::BF16 =>
+            {
+                if let Some(bias) = weights.qkv.bias.as_ref() {
+                    let mut codes =
+                        ctx.allocate_output(normalized.shape().clone(), DType::F8E4M3)?;
+                    l3_cast(ctx, &normalized, DType::F8E4M3, &mut codes)?;
+                    let mut qkv = allocate_qkv_bf16(
+                        ctx,
+                        input.shape().dims()[0],
+                        heads,
+                        head_dim,
+                    )?;
+                    l3_vision_qkv_fused(
+                        ctx,
+                        &codes,
+                        &weights.qkv.weight,
+                        scales,
+                        bias,
+                        &mut qkv.q,
+                        &mut qkv.k,
+                        &mut qkv.v,
+                    )?;
+                    Some(qkv)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
     };
-    let qkv = split_qkv_bias_bf16(ctx, &qkv, None, heads, head_dim)?;
+    let qkv = match fused_qkv {
+        Some(qkv) => qkv,
+        None => {
+            let qkv = gemm_linear_bf16(ctx, policies, &normalized, &weights.qkv)?;
+            split_qkv_bias_bf16(ctx, &qkv, None, heads, head_dim)?
+        }
+    };
     let attention = mha_bf16(ctx, policies, &qkv.q, &qkv.k, &qkv.v, patches_per_view)?
         .reshape(vec![input.shape().dims()[0], heads * head_dim])?;
     // Note: aclnnAddLayerNorm fusion attempted but produces NaN in graph
     // capture mode. Using the 3-op bias_residual_layer path for now.
-    let projection = gemm_bf16(ctx, policies, &attention, &weights.output.weight)?;
+    let projection = gemm_linear_bf16(ctx, policies, &attention, &weights.output)?;
     let fused = bias_residual_layer_bf16(
         ctx,
         &projection,
@@ -1326,14 +1596,62 @@ fn vision_layer_bf16_with_policies(
         &weights.norm2.bias,
         layer_norm_eps,
     )?;
-    let activation = gemm_bf16(ctx, policies, &fused.normalized, &weights.fc1.weight)?;
-    let activation = bias_activation_bf16(
-        ctx,
-        &activation,
-        weights.fc1.bias.as_ref(),
-        PointwiseActivation::Gelu,
-    )?;
-    let projection = gemm_bf16(ctx, policies, &activation, &weights.fc2.weight)?;
+    // Fused FC1+GELU: one kernel runs the quantised [768,1152]x[4304,1152] GEMM,
+    // adds the bias, applies GELU and emits the F8 codes directly, so the FC2
+    // projection consumes them without a separate DynamicQuant launch.
+    let fc2_scales = weights
+        .fc2
+        .channel_scales
+        .as_ref()
+        .filter(|s| s.dtype() == DType::I64);
+    let fused_mlp = {
+        let fc1_scales = weights
+            .fc1
+            .channel_scales
+            .as_ref()
+            .filter(|s| s.dtype() == DType::I64);
+        match (fc1_scales, weights.fc1.bias.as_ref(), fc2_scales) {
+            (Some(fc1_scales), Some(fc1_bias), Some(_))
+                if weights.fc1.weight.dtype() == DType::F8E4M3
+                    && fc1_bias.dtype() == DType::BF16
+                    && weights.fc2.weight.dtype() == DType::F8E4M3
+                    && fused.normalized.dtype() == DType::BF16
+                    && fused.normalized.shape().dims() == [768, 1152] =>
+            {
+                let mut input_codes =
+                    ctx.allocate_output(fused.normalized.shape().clone(), DType::F8E4M3)?;
+                l3_cast(ctx, &fused.normalized, DType::F8E4M3, &mut input_codes)?;
+                let mut codes =
+                    ctx.allocate_output(Shape::new(vec![768, 4304]), DType::F8E4M3)?;
+                l3_vision_fc1_gelu_f8(
+                    ctx,
+                    &input_codes,
+                    &weights.fc1.weight,
+                    fc1_scales,
+                    mlp_workspace,
+                    fc1_bias,
+                    &mut codes,
+                )?;
+                Some(super::fp8_static::project_with_prequant(
+                    ctx, policies, &codes, &weights.fc2, false, None,
+                )?)
+            }
+            _ => None,
+        }
+    };
+    let projection = match fused_mlp {
+        Some(projection) => projection,
+        None => {
+            let activation = gemm_linear_bf16(ctx, policies, &fused.normalized, &weights.fc1)?;
+            let activation = bias_activation_bf16(
+                ctx,
+                &activation,
+                weights.fc1.bias.as_ref(),
+                PointwiseActivation::Gelu,
+            )?;
+            gemm_linear_bf16(ctx, policies, &activation, &weights.fc2)?
+        }
+    };
     bias_residual_bf16(ctx, &projection, weights.fc2.bias.as_ref(), &fused.hidden)
 }
 
@@ -1391,6 +1709,13 @@ pub(in crate::ascend_pi05::model) mod backbone {
     /// runtime  op (matching torch_npu's
     /// ).
     pub struct Bf16StepModulation {
+        /// Per-layer raw modulation `[scale|shift|gate]` (3*hidden BF16).
+        /// The fused AdaRMS kernels read all three segments themselves.
+        pub attention_modulation_raw: Vec<Tensor>,
+        /// Per-layer raw modulation for the post-attention AdaRMS kernel.
+        pub post_attention_modulation_raw: Vec<Tensor>,
+        /// Per-layer `[scale | 0]` fed to the cast-codes norm (no shift).
+        pub attention_zero_shift_style: Vec<Tensor>,
         /// Per-layer pre-attn RmsNorm gamma = 1 + input_scale. [hidden]
         pub attention_scale_weight: Vec<Tensor>,
         /// Per-layer attn output gate. [hidden]
@@ -1471,19 +1796,24 @@ pub(in crate::ascend_pi05::model) mod backbone {
             )?;
             let mut layer_outputs = Vec::with_capacity(self.config.vision_depth + 1);
             layer_outputs.push(hidden.clone());
-            for layer in &self.weights.vision_layers {
-                hidden = vision_layer_bf16_with_policies(
-                    self.ctx(),
-                    &self.policies,
-                    layer,
-                    &hidden,
-                    self.config.patches_per_view(),
-                    self.config.vision_heads,
-                    self.config.vision_head_dim,
-                    self.config.layer_norm_eps,
-                )?;
-                layer_outputs.push(hidden.clone());
-            }
+              for (index, layer) in self.weights.vision_layers.iter().enumerate() {
+                  let mut vision_mlp_ws = self.ctx().allocate_output(
+                      Shape::new(vec![28 * 2 * 256 * 256]),
+                      DType::BF16,
+                  )?;
+                  hidden = vision_layer_bf16_with_policies(
+                      self.ctx(),
+                      &self.policies,
+                      layer,
+                      &hidden,
+                      self.config.patches_per_view(),
+                      self.config.vision_heads,
+                      self.config.vision_head_dim,
+                      self.config.layer_norm_eps,
+                      &mut vision_mlp_ws,
+                  )?;
+                  layer_outputs.push(hidden.clone());
+              }
             let hidden = layer_bf16(
                 self.ctx(),
                 &hidden,
@@ -1603,6 +1933,7 @@ pub(in crate::ascend_pi05::model) mod backbone {
                         &hidden,
                         attention_normalized.as_ref(),
                         &modulation.attention_scale_weight[index],
+                        &modulation.attention_zero_shift_style[index],
                         &modulation.attention_gate[index],
                         &modulation.post_attention_scale_weight[index],
                         &modulation.mlp_gate[index],
@@ -1633,6 +1964,7 @@ pub(in crate::ascend_pi05::model) mod backbone {
                         &hidden,
                         attention_normalized.as_ref(),
                         &modulation.attention_scale_weight[index],
+                        &modulation.attention_zero_shift_style[index],
                         &modulation.attention_gate[index],
                         &modulation.post_attention_scale_weight[index],
                         &modulation.mlp_gate[index],
@@ -1690,7 +2022,14 @@ pub(in crate::ascend_pi05::model) mod backbone {
                 patches,
                 self.config.patches_per_view(),
             )?;
-            for layer in &self.weights.vision_layers {
+            // Scratch for the fused FC1+GELU kernel; one allocation is reused by
+            // every vision layer so the tiling buffers stay L2-hot.
+            let mut vision_mlp_ws = self.ctx().allocate_output(
+                Shape::new(vec![28 * 2 * 256 * 256]),
+                DType::BF16,
+            )?;
+            for (index, layer) in self.weights.vision_layers.iter().enumerate() {
+                let _ = index;
                 hidden = vision_layer_bf16_with_policies(
                     self.ctx(),
                     &self.policies,
@@ -1700,6 +2039,7 @@ pub(in crate::ascend_pi05::model) mod backbone {
                     self.config.vision_heads,
                     self.config.vision_head_dim,
                     self.config.layer_norm_eps,
+                    &mut vision_mlp_ws,
                 )?;
             }
             let hidden = layer_bf16(
@@ -1896,6 +2236,9 @@ pub(in crate::ascend_pi05::model) mod backbone {
         fn prepare_step_modulation(&self, time_embedding: &Tensor) -> Result<Bf16StepModulation> {
             let conditioning = self.conditioning(time_embedding)?;
             let depth = self.config.action_expert.depth;
+            let mut attention_modulation_raw = Vec::with_capacity(depth);
+            let mut post_attention_modulation_raw = Vec::with_capacity(depth);
+            let mut attention_zero_shift_style = Vec::with_capacity(depth);
             let mut attention_scale_weight = Vec::with_capacity(depth);
             let mut attention_gate = Vec::with_capacity(depth);
             let mut post_attention_scale_weight = Vec::with_capacity(depth);
@@ -1906,6 +2249,8 @@ pub(in crate::ascend_pi05::model) mod backbone {
             for layer in &self.weights.action_layers {
                 let raw = self.modulation_raw(&conditioning, &layer.input_modulation)?;
                 let (scale, shift, gate) = self.split_modulation(&raw)?;
+                attention_modulation_raw.push(raw.clone());
+                attention_zero_shift_style.push(zero_shift_style_bf16(self.ctx(), &scale)?);
                 attention_scale_weight.push(self.add_one_bf16(&scale)?);
                 attention_gate.push(gate);
                 qkv_bias.push(self.fold_shift_to_bias(
@@ -1913,6 +2258,7 @@ pub(in crate::ascend_pi05::model) mod backbone {
 
                 let raw = self.modulation_raw(&conditioning, &layer.post_attention_modulation)?;
                 let (scale, shift, gate) = self.split_modulation(&raw)?;
+                post_attention_modulation_raw.push(raw.clone());
                 post_attention_scale_weight.push(self.add_one_bf16(&scale)?);
                 mlp_gate.push(gate);
                 let gate_w = &layer.gate;
@@ -1929,6 +2275,9 @@ pub(in crate::ascend_pi05::model) mod backbone {
                 &shift, &self.weights.action_out.weight,
                 self.weights.action_out.bias.as_ref())?;
             Ok(Bf16StepModulation {
+                attention_modulation_raw,
+                post_attention_modulation_raw,
+                attention_zero_shift_style,
                 attention_scale_weight,
                 attention_gate,
                 post_attention_scale_weight,
@@ -2008,6 +2357,9 @@ pub(in crate::ascend_pi05::model) mod backbone {
             // Per-layer, per-step accumulation.
             let mut attention_scale_weight = vec![Vec::with_capacity(depth); steps];
             let mut attention_gate = vec![Vec::with_capacity(depth); steps];
+            let mut attention_modulation_raw = vec![Vec::with_capacity(depth); steps];
+            let mut post_attention_modulation_raw = vec![Vec::with_capacity(depth); steps];
+            let mut attention_zero_shift_style: Vec<Vec<Tensor>> = vec![Vec::with_capacity(depth); steps];
             let mut post_attention_scale_weight = vec![Vec::with_capacity(depth); steps];
             let mut mlp_gate = vec![Vec::with_capacity(depth); steps];
             let mut qkv_bias = vec![Vec::with_capacity(depth); steps];
@@ -2024,17 +2376,19 @@ pub(in crate::ascend_pi05::model) mod backbone {
                     let row = self.row_tensor(&raw, s, vec![3 * hidden])?;
                     let (scale, _shift, gate) = self.split_modulation(&row)?;
                     let scale_w = self.add_one_bf16(&scale)?;
+                    attention_zero_shift_style[s].push(zero_shift_style_bf16(self.ctx(), &scale)?);
                     attention_scale_weight[s].push(scale_w);
                     let gate = if materialize {
                         self.materialize_bf16(&gate)?
                     } else {
                         gate
                     };
+                    attention_modulation_raw[s].push(row.clone());
                     attention_gate[s].push(gate);
                 }
                 let qkv_bs = self.fold_shift_batched(
                     &raw,
-                    &layer.qkv.weight,
+                    &layer.qkv,
                     layer.qkv.bias.as_ref(),
                     hidden,
                     None,
@@ -2056,6 +2410,7 @@ pub(in crate::ascend_pi05::model) mod backbone {
                     } else {
                         gate
                     };
+                    post_attention_modulation_raw[s].push(row.clone());
                     mlp_gate[s].push(gate);
                 }
                 let gate_w = &layer.gate;
@@ -2064,11 +2419,11 @@ pub(in crate::ascend_pi05::model) mod backbone {
                 // and up fold gemms reuse the same bytes (bit-identical numerics).
                 let shift_batched = self.slice_shift_column(&raw, hidden)?;
                 let gate_bs = self.fold_shift_batched(
-                    &raw, &gate_w.weight, gate_w.bias.as_ref(), hidden,
+                    &raw, gate_w, gate_w.bias.as_ref(), hidden,
                     Some(&shift_batched), materialize,
                 )?;
                 let up_bs = self.fold_shift_batched(
-                    &raw, &up_w.weight, up_w.bias.as_ref(), hidden,
+                    &raw, up_w, up_w.bias.as_ref(), hidden,
                     Some(&shift_batched), materialize,
                 )?;
                 for s in 0..steps {
@@ -2086,7 +2441,7 @@ pub(in crate::ascend_pi05::model) mod backbone {
             }
             let out_bs = self.fold_shift_batched(
                 &raw,
-                &self.weights.action_out.weight,
+                &self.weights.action_out,
                 self.weights.action_out.bias.as_ref(),
                 hidden,
                 None,
@@ -2099,6 +2454,13 @@ pub(in crate::ascend_pi05::model) mod backbone {
             let mut modulations = Vec::with_capacity(steps);
             for s in 0..steps {
                 modulations.push(Bf16StepModulation {
+                    attention_zero_shift_style: std::mem::take(&mut attention_zero_shift_style[s]),
+                    attention_modulation_raw: std::mem::take(
+                        &mut attention_modulation_raw[s],
+                    ),
+                    post_attention_modulation_raw: std::mem::take(
+                        &mut post_attention_modulation_raw[s],
+                    ),
                     attention_scale_weight: std::mem::take(&mut attention_scale_weight[s]),
                     attention_gate: std::mem::take(&mut attention_gate[s]),
                     post_attention_scale_weight: std::mem::take(
@@ -2211,7 +2573,7 @@ pub(in crate::ascend_pi05::model) mod backbone {
         fn fold_shift_batched(
             &self,
             raw: &Tensor,
-            weight: &Tensor,
+            linear: &Bf16LinearWeights,
             orig_bias: Option<&Tensor>,
             hidden: usize,
             precomputed_shift: Option<&Tensor>,
@@ -2219,7 +2581,15 @@ pub(in crate::ascend_pi05::model) mod backbone {
         ) -> Result<Vec<Tensor>> {
             let dims = raw.shape().dims();
             let steps = dims[0];
-            let out = weight.shape().dims()[1];
+            // FP8 codes are stored [N,K] (out, in) for the transposeB GEMM, so the
+            // fold's output width is the *row* count; a BF16 [K,N] weight keeps
+            // the column count.
+            let w_dims = linear.weight.shape().dims();
+            let out = if linear.weight.dtype() == DType::F8E4M3 {
+                w_dims[0]
+            } else {
+                w_dims[1]
+            };
             // 1) contiguous shift column [steps, hidden]
             let shift_batched = match precomputed_shift {
                 Some(s) => s.clone(),
@@ -2246,7 +2616,7 @@ pub(in crate::ascend_pi05::model) mod backbone {
             //    utilization is 13-22% under aclnnFusedMatmul vs 94% under the
             //    aclnnMatmul path on comparable shapes (verified bit-identical
             //    output; end-to-end time neutral, structure strictly better).
-            let folded = gemm_bf16_matmul(self.ctx(), &shift_batched, weight)?;
+            let folded = gemm_matmul_linear_bf16(self.ctx(), &self.policies, &shift_batched, linear)?;
             // 3) optional bias add — a single batched broadcast add
             //    `[steps, out] + [out]` replaces the per-step 1D add loop.
             //    Each row is independently `folded[s,:] + orig_bias[:]`, so the
@@ -2352,6 +2722,7 @@ pub(in crate::ascend_pi05::model) mod backbone {
                     &hidden,
                     attention_normalized.as_ref(),
                     &modulation.attention_scale_weight[index],
+                    &modulation.attention_zero_shift_style[index],
                     &modulation.attention_gate[index],
                     &modulation.post_attention_scale_weight[index],
                     &modulation.mlp_gate[index],

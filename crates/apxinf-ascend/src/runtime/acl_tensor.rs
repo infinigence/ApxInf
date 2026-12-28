@@ -28,6 +28,7 @@ pub fn acl_dtype(dtype: DType) -> aclnn::aclDataType {
         DType::BF16 => aclnn::aclDataType::ACL_BF16,
         DType::I8 => aclnn::aclDataType::ACL_INT8,
         DType::I32 => aclnn::aclDataType::ACL_INT32,
+        DType::I64 => aclnn::aclDataType::ACL_INT64,
         DType::F8E4M3 => aclnn::aclDataType::ACL_FLOAT8_E4M3FN,
         DType::E2M1Pair => aclnn::aclDataType::ACL_FLOAT4_E2M1,
     }

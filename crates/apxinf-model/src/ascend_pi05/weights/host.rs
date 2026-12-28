@@ -17,9 +17,31 @@ const ROOT: &str = "paligemma_with_expert";
 
 #[derive(Debug)]
 pub struct LinearWeights {
-    /// Physical `[in, out]` matrix used by row-major GEMM.
+    /// Physical `[in, out]` matrix used by row-major GEMM. BF16 in the plain and
+    /// int8-dynamic recipes; F8E4M3 `[out, in]` codes in the offline FP8 recipe.
     pub weight: Tensor,
     pub bias: Option<Tensor>,
+    /// FP8 per-output-channel dequant scale `[out]`. F32 for the six
+    /// `fp8_dynamic_layers` sites (the runtime quantizes the activation per
+    /// token); I64 for cast-only sites, pre-encoded to the
+    /// `npu_trans_quant_param` form `aclnnQuantMatmulV4` requires when no
+    /// `pertokenScale` is given. Unit scale for non-FP8 weights.
+    pub weight_scale: Tensor,
+    /// True when the runtime quantizes this projection's activation per token
+    /// (`fp8_dynamic_layers`). False for cast-only sites and non-FP8 weights.
+    pub fp8_dynamic: bool,
+}
+
+impl LinearWeights {
+    /// BF16/int8 construction with the unit-scale, non-FP8 defaults.
+    pub fn new(weight: Tensor, bias: Option<Tensor>) -> Self {
+        Self {
+            weight,
+            bias,
+            weight_scale: Tensor::from_f32(vec![1], &[1.0]).expect("unit scale"),
+            fp8_dynamic: false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -106,20 +128,21 @@ pub struct Pi05Weights {
 impl Pi05Weights {
     /// Load a single-file or sharded LeRobot/OpenPI SafeTensors checkpoint.
     pub fn from_safetensors(config: &Pi05Config, path: &Path) -> Result<Self> {
-        Self::from_safetensors_with_recipe(config, path, false)
+        Self::from_safetensors_with_recipe(config, path, false, false)
     }
 
     pub(in crate::ascend_pi05) fn from_safetensors_with_recipe(
         config: &Pi05Config,
         path: &Path,
         int8: bool,
+        fp8: bool,
     ) -> Result<Self> {
         let io_start = std::time::Instant::now();
         let (tensors, _) = apxinf_loader::safetensors::load_native_path(path)
             .map_err(|error| Error::Other(format!("load π0.5 SafeTensors: {error}")))?;
         let io_elapsed = io_start.elapsed();
         let map_start = std::time::Instant::now();
-        let result = Self::from_map_with_recipe(config, tensors, int8);
+        let result = Self::from_map_with_recipe(config, tensors, int8, fp8, None);
         eprintln!(
             "[apxinf] from_safetensors: io={:.3}s from_map={:.3}s total={:.3}s",
             io_elapsed.as_secs_f64(),
@@ -132,13 +155,22 @@ impl Pi05Weights {
     /// Consume a LeRobot/OpenPI π0.5 safetensors map and validate every tensor
     /// required by the inference graph. Unused action LM-head weights may remain.
     pub fn from_map(config: &Pi05Config, tensors: HashMap<String, Tensor>) -> Result<Self> {
-        Self::from_map_with_recipe(config, tensors, false)
+        Self::from_map_with_recipe(config, tensors, false, false, None)
     }
 
+    /// Build the typed host weights for one quantization recipe.
+    ///
+    /// `fp8` reads the offline FP8 (`fp8-mixed6`) checkpoint schema: the 126
+    /// language linears are pre-quantized to F8E4M3 `qweight` plus a
+    /// per-output-channel `weight_scale`, while vision and the action expert
+    /// keep canonical BF16 weights. `fp8_dynamic` names the per-token dynamic
+    /// sites (defaults to the six `fp8-mixed6` `mlp.down_proj` layers).
     pub(super) fn from_map_with_recipe(
         config: &Pi05Config,
         mut tensors: HashMap<String, Tensor>,
         int8: bool,
+        fp8: bool,
+        fp8_dynamic: Option<Vec<String>>,
     ) -> Result<Self> {
         config.validate()?;
         normalize_lerobot_prefix(&mut tensors);
@@ -174,13 +206,13 @@ impl Pi05Weights {
             config.vision_width,
             3 * config.patch_size * config.patch_size,
         ])?;
-        let patch_embedding = LinearWeights {
-            weight: transpose_2d(&patch_weight)?,
-            bias: Some(take(
+        let patch_embedding = LinearWeights::new(
+            transpose_2d(&patch_weight)?,
+            Some(take(
                 &mut tensors,
                 &format!("{vision_prefix}.embeddings.patch_embedding.bias"),
             )?),
-        };
+        );
 
         let vision = VisionWeights {
             patch_embedding,
@@ -210,6 +242,21 @@ impl Pi05Weights {
         let _vision_elapsed = _vision_start.elapsed();
         let _lang_start = std::time::Instant::now();
         let language_prefix = format!("{ROOT}.paligemma.model.language_model");
+
+        // still carries them).
+        let language_layers = match fp8 {
+            true => {
+                let dynamic = Some(
+                    fp8_dynamic.unwrap_or_else(super::fp8_static::default_dynamic_sites),
+                );
+                super::fp8_static::load_language_layers(
+                    config,
+                    &mut tensors,
+                    &language_prefix,
+                    &dynamic,
+                )?
+            }
+            false => {
 
         // Phase 5c: Parallelize transpose_and_fold across language layers.
         // Step 1: Serially extract all tensors from the HashMap.
@@ -249,43 +296,43 @@ impl Pi05Weights {
         }
 
         // Step 2: Parallel transpose_and_fold — each layer is independent.
-        let mut language_layers = std::thread::scope(|s| {
+        std::thread::scope(|s| {
             let handles: Vec<_> = layer_raws
                 .into_iter()
                 .map(|raw| {
                     s.spawn(move || {
                         let attention = GemmaAttentionWeights {
-                            q: LinearWeights {
-                                weight: transpose_and_fold(&raw.q_weight, &raw.attention_scale)?,
-                                bias: None,
-                            },
-                            k: LinearWeights {
-                                weight: transpose_and_fold(&raw.k_weight, &raw.attention_scale)?,
-                                bias: None,
-                            },
-                            v: LinearWeights {
-                                weight: transpose_and_fold(&raw.v_weight, &raw.attention_scale)?,
-                                bias: None,
-                            },
+                            q: LinearWeights::new(
+                                transpose_and_fold(&raw.q_weight, &raw.attention_scale)?,
+                                None,
+                            ),
+                            k: LinearWeights::new(
+                                transpose_and_fold(&raw.k_weight, &raw.attention_scale)?,
+                                None,
+                            ),
+                            v: LinearWeights::new(
+                                transpose_and_fold(&raw.v_weight, &raw.attention_scale)?,
+                                None,
+                            ),
                             output: raw.o_linear,
                         };
                         let mlp = GemmaMlpWeights {
-                            gate: LinearWeights {
-                                weight: if int8 {
+                            gate: LinearWeights::new(
+                                if int8 {
                                     transpose_2d(&raw.gate_weight)?
                                 } else {
                                     transpose_and_fold(&raw.gate_weight, &raw.mlp_scale)?
                                 },
-                                bias: None,
-                            },
-                            up: LinearWeights {
-                                weight: if int8 {
+                                None,
+                            ),
+                            up: LinearWeights::new(
+                                if int8 {
                                     transpose_2d(&raw.up_weight)?
                                 } else {
                                     transpose_and_fold(&raw.up_weight, &raw.mlp_scale)?
                                 },
-                                bias: None,
-                            },
+                                None,
+                            ),
                             down: raw.down_linear,
                         };
                         Ok(LanguageLayerWeights {
@@ -305,7 +352,9 @@ impl Pi05Weights {
                 .into_iter()
                 .map(|h| h.join().unwrap())
                 .collect::<Result<Vec<_>>>()
-        })?;
+        })?
+            }
+        };
 
         let _lang_elapsed = _lang_start.elapsed();
         let _action_start = std::time::Instant::now();
@@ -477,12 +526,12 @@ fn synthetic_linear(
     out_dim: usize,
     has_bias: bool,
 ) -> Result<LinearWeights> {
-    Ok(LinearWeights {
-        weight: synthetic_tensor(rng, vec![in_dim, out_dim])?,
-        bias: has_bias
+    Ok(LinearWeights::new(
+        synthetic_tensor(rng, vec![in_dim, out_dim])?,
+        has_bias
             .then(|| synthetic_tensor(rng, vec![out_dim]))
             .transpose()?,
-    })
+    ))
 }
 
 fn synthetic_layer_norm(dim: usize) -> Result<LayerNormWeights> {
@@ -569,10 +618,10 @@ fn take_linear(
     let bias = has_bias
         .then(|| take(tensors, &format!("{prefix}.bias")))
         .transpose()?;
-    Ok(LinearWeights { weight, bias })
+    Ok(LinearWeights::new(weight, bias))
 }
 
-fn take(tensors: &mut HashMap<String, Tensor>, name: &str) -> Result<Tensor> {
+pub(super) fn take(tensors: &mut HashMap<String, Tensor>, name: &str) -> Result<Tensor> {
     tensors
         .remove(name)
         .ok_or_else(|| Error::Other(format!("missing π0.5 weight `{name}`")))
@@ -674,7 +723,7 @@ fn transpose_2d(tensor: &Tensor) -> Result<Tensor> {
     }
 }
 
-fn add_one(tensor: Tensor) -> Result<Tensor> {
+pub(super) fn add_one(tensor: Tensor) -> Result<Tensor> {
     let dims = tensor.shape().dims().to_vec();
     match tensor.dtype() {
         DType::F32 => {
@@ -925,7 +974,14 @@ fn validate_mlp(
 }
 
 fn expect_linear(name: &str, linear: &LinearWeights, input: usize, output: usize) -> Result<()> {
-    expect_shape(name, &linear.weight, &[input, output])?;
+    // FP8 `[N,K]` transposeB layout keeps the checkpoint's `[out,in]` codes
+    // untransposed; the BF16 path physically transposes to `[in,out]`.
+    if linear.weight.dtype() == DType::F8E4M3 {
+        expect_shape(name, &linear.weight, &[output, input])?;
+        expect_shape(&format!("{name}.weight_scale"), &linear.weight_scale, &[output])?;
+    } else {
+        expect_shape(name, &linear.weight, &[input, output])?;
+    }
     if let Some(bias) = &linear.bias {
         expect_shape(&format!("{name}.bias"), bias, &[output])?;
     }

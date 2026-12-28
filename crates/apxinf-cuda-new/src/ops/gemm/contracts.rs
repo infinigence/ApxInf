@@ -322,6 +322,9 @@ pub(crate) fn dtype(dtype: DType) -> Result<u32> {
         DType::I8 => Ok(4),
         DType::I32 => Ok(5),
         DType::E2M1Pair => Ok(6),
+        // INT64 is not a CUDA GEMM operand; the code exists so the match stays
+        // exhaustive after the Ascend FP8 weight-scale dtype was added.
+        DType::I64 => Ok(7),
     }
 }
 

@@ -200,14 +200,23 @@ pub use gemm::{
     GemmQuantization, WeightVersion, dynamic_quantize,
 };
 pub use norm::{
-    ada_gate_residual, ada_gate_residual_rms_norm, adaptive_rms_norm,
+    ada_gate_residual, ada_gate_residual_rms_norm, ada_gate_residual_rms_norm_cast,
+    ada_gate_residual_rms_norm_cast_codes_only,
+    ada_gate_residual_rms_norm_cast_normalized_only, ada_gate_residual_rms_norm_quant,
+    adaptive_rms_norm, adaptive_rms_norm_cast, adaptive_rms_norm_cast_codes_only,
     add_layer_norm, bias_residual, bias_residual_layer_norm, bias_residual_rms_norm,
     bias_then_residual, inplace_add_rms_norm_zero_copy, layer_norm, rms_norm,
     AdaGateResidualArgs, AdaGateResidualRmsNormArgs, AdaptiveRmsNormArgs,
     AddLayerNormArgs, BiasResidualArgs, BiasResidualLayerNormArgs, BiasResidualRmsNormArgs,
     BiasThenResidualArgs, LayerNormArgs, RmsNormArgs,
 };
-pub use pointwise::{bias_gelu, pointwise, PointwiseActivation, PointwiseArgs, PointwiseSemantic};
+pub use pointwise::{
+    bias_gelu, expert_gate_up_down_geglu_adarms, expert_gate_up_geglu,
+    expert_gate_up_geglu_adarms, expert_qkv_rope, expert_qkv_rope_adarms,
+    language_gate_up_geglu, language_gate_up_geglu_norm, pointwise, vision_bias_gelu_f8,
+    vision_fc1_gelu_f8, vision_fc1_gelu_norm_f8, vision_qkv_fused, vision_qkv_fused_norm,
+    ExpertGateUpAdarms, PointwiseActivation, PointwiseArgs, PointwiseSemantic,
+};
 pub use rope::{rope, RopeArgs, RopeSemantic};
 pub use shape_ops::{transpose, cast, cat, expand, sub, div, clamp};
 

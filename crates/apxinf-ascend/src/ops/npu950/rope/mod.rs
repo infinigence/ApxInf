@@ -20,6 +20,8 @@ use crate::runtime::execution::context::AscendNewContext;
 pub enum RopeSemantic {
     /// Grouped-query split with rotary embedding on Q and K.
     SplitQkvRope,
+    /// Last-language-layer KV-only split with rotary embedding on K (no Q).
+    SplitKvRope,
     /// Vision MHA split with optional bias, no rotation.
     SplitQkvBias,
 }
@@ -155,6 +157,20 @@ fn get_or_compute_cos_sin(
     Ok((cos_ptr, sin_ptr))
 }
 
+/// Cached cos/sin device pointers for a fused kernel (same key/table format as
+/// [`rope`]). Callers outside this module must already hold the cache alive.
+#[cfg(feature = "950-bf16")]
+pub(crate) fn cos_sin_pointers(
+    ctx: &AscendNewContext,
+    seq_len: usize,
+    head_dim: usize,
+    theta: f32,
+    position_offset: usize,
+    n_heads: usize,
+) -> Result<(usize, usize)> {
+    get_or_compute_cos_sin(ctx, seq_len, head_dim, theta, position_offset, n_heads)
+}
+
 // ── Implementation ────────────────────────────────────────────────────
 
 /// RoPE: split QKV, apply rotary embedding, optionally write K/V to cache.
@@ -197,6 +213,7 @@ pub fn rope(ctx: &AscendNewContext, args: RopeArgs<'_>) -> Result<()> {
     let k_out_ptr = k_out_base + kv_offset_bytes;
     let v_out_ptr = v_out_base + kv_offset_bytes;
 
+    let fused_split = matches!(args.semantic, RopeSemantic::SplitQkvRope | RopeSemantic::SplitKvRope);
     #[cfg(feature = "950-bf16")]
     if args.semantic == RopeSemantic::SplitQkvRope && args.bias.is_none()
         && super::fusions::experiment_flag("l_rope_v2")
@@ -207,12 +224,18 @@ pub fn rope(ctx: &AscendNewContext, args: RopeArgs<'_>) -> Result<()> {
         return Ok(());
     }
     #[cfg(feature = "950-bf16")]
-    if args.semantic == RopeSemantic::SplitQkvRope && args.bias.is_none()
+    if fused_split && args.bias.is_none()
         && super::fusions::supports_rope(ctx, &args)
     {
         let (cos,sin) = get_or_compute_cos_sin(ctx, seq_len, head_dim, args.theta, args.position_offset, q_heads)?;
         super::fusions::enqueue_rope(ctx, &args, cos, sin)?;
         return Ok(());
+    }
+    #[cfg(feature = "950-bf16")]
+    if args.semantic == RopeSemantic::SplitKvRope {
+        return Err(Error::Other(
+            "PI0.5 KV-only RoPE requires the 950 fused kernel".into(),
+        ));
     }
     // Vision split+bias: one vector pass replaces SplitWithSize + 3 bias Adds.
     #[cfg(feature = "950-bf16")]

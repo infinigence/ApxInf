@@ -14,6 +14,7 @@ BUILDS = {
     ("910b", "bf16"): ("ascend-910b-bf16", None, "Ascend910B4"),
     ("910b", "int8_dynamic"): ("ascend-910b-selective-int8", "libapxinf_910b_selective_int8_kernels.so", "Ascend910B4"),
     ("950", "bf16"): ("ascend-950-bf16", "libapxinf_950_bf16_kernels.so", "Ascend950PR_9589"),
+    ("950", "fp8_static"): ("ascend-950-fp8", "libapxinf_950_bf16_kernels.so", "Ascend950PR_9589"),
 }
 LEGACY_ARCHIVED_LIBRARIES = {
     "libapxinf_910b_selective_int8_kernels.so": "libapxinf_910b_fusions.so",

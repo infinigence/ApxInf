@@ -27,6 +27,7 @@ pub(in crate::ascend_pi05) struct ModelVariant {
     time_embeddings: Arc<Vec<Tensor>>,
     load_modulation: Option<Arc<Modulation>>,
     int8: bool,
+    fp8: bool,
 }
 
 impl ModelVariant {
@@ -34,6 +35,7 @@ impl ModelVariant {
         model: Bf16Model,
         time_embeddings: Arc<Vec<Tensor>>,
         int8: bool,
+        fp8: bool,
     ) -> Result<Self> {
         let load_modulation = model.blocks.load_modulation(&time_embeddings)?;
         if load_modulation.is_some() {
@@ -44,6 +46,7 @@ impl ModelVariant {
             time_embeddings,
             load_modulation: load_modulation.map(Arc::new),
             int8,
+            fp8,
         })
     }
 
@@ -66,7 +69,13 @@ impl ModelVariant {
     }
 
     pub(in crate::ascend_pi05) fn name(&self) -> &'static str {
-        if self.int8 { "int8_dynamic" } else { "bf16" }
+        if self.fp8 {
+            "fp8_static"
+        } else if self.int8 {
+            "int8_dynamic"
+        } else {
+            "bf16"
+        }
     }
 
     pub(in crate::ascend_pi05) fn input_dtype(&self) -> DType {
