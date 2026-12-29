@@ -322,3 +322,22 @@ unsafe extern "C" {
         stream: CudaStream,
     ) -> i32;
 }
+
+unsafe extern "C" {
+    pub(crate) fn apxinf_attention_query_only_f16(
+        fused: *const c_void,
+        weight: *const c_void,
+        query: *mut c_void,
+        rows: i32,
+        epsilon: f32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn apxinf_attention_projected_gate_fp8(
+        data: *mut c_void,
+        fused: *const c_void,
+        quantized: *mut c_void,
+        vectors: i32,
+        scale: f32,
+        stream: CudaStream,
+    ) -> i32;
+}

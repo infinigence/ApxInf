@@ -250,7 +250,19 @@ pub fn qwen35_gdn_prefill_quantized(
     quantized: &Tensor,
     input_scale: f32,
 ) -> Result<()> {
-    qwen35_gdn_prefill_impl(ctx, tokens, args, None, Some((quantized, input_scale)))
+    qwen35_gdn_prefill_impl(ctx, tokens, args, None, Some((quantized, input_scale, true)))
+}
+
+/// Complete FP16 Cake prefill for a projection that consumes only E4M3.
+/// The gated_output scratch is left untouched.
+pub fn qwen35_gdn_prefill_fp8_only(
+    ctx: &CudaContext,
+    tokens: usize,
+    args: &Qwen35GdnPrefillArgs<'_>,
+    quantized: &Tensor,
+    input_scale: f32,
+) -> Result<()> {
+    qwen35_gdn_prefill_impl(ctx, tokens, args, None, Some((quantized, input_scale, false)))
 }
 
 fn qwen35_gdn_prefill_impl(
@@ -258,7 +270,7 @@ fn qwen35_gdn_prefill_impl(
     tokens: usize,
     args: &Qwen35GdnPrefillArgs<'_>,
     source: Option<&Tensor>,
-    quantized: Option<(&Tensor, f32)>,
+    quantized: Option<(&Tensor, f32, bool)>,
 ) -> Result<()> {
     let storage = super::mlp::storage_dtype(args.projected_qkv)?;
     let conv_storage = if storage == DType::F16 {
@@ -267,7 +279,7 @@ fn qwen35_gdn_prefill_impl(
         DType::F32
     };
     validate_prefill(ctx, tokens, args)?;
-    if let Some((quantized, input_scale)) = quantized {
+    if let Some((quantized, input_scale, _)) = quantized {
         if storage != DType::F16
             || (tokens < QWEN35_GDN_SCAN_CHUNK || tokens % QWEN35_GDN_SCAN_CHUNK != 0)
             || args.cake.is_none()
@@ -572,13 +584,13 @@ fn qwen35_gdn_prefill_impl(
                 vec![cake_tokens, QWEN35_GDN_VALUE_HEADS, QWEN35_GDN_HEAD_DIM],
                 storage,
             )?;
-            if let Some((quantized, input_scale)) = quantized {
+            if let Some((quantized, input_scale, store_rounded)) = quantized {
                 gdn_gated_norm_quantize(
                     ctx,
                     &out16,
                     &z,
                     args.weights.norm,
-                    &gated_output,
+                    store_rounded.then_some(&gated_output),
                     quantized,
                     QWEN35_GDN_EPSILON,
                     input_scale,
@@ -983,7 +995,7 @@ fn run_decode(
             &input,
             &gate,
             weights.norm,
-            &output,
+            Some(&output),
             quantized,
             QWEN35_GDN_EPSILON,
             input_scale,

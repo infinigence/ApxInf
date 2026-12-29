@@ -266,7 +266,7 @@ pub(crate) fn gdn_gated_norm_quantize(
     input: &Tensor,
     gate: &Tensor,
     weight: &Tensor,
-    output: &Tensor,
+    output: Option<&Tensor>,
     quantized: &Tensor,
     epsilon: f32,
     input_scale: f32,
@@ -296,8 +296,26 @@ pub(crate) fn gdn_gated_norm_quantize(
     let input_buffer = tensor_storage(ctx, input, input.dtype(), &dims)?;
     let gate_buffer = tensor_storage(ctx, gate, storage, &dims)?;
     let weight_buffer = tensor_storage(ctx, weight, storage, &[128])?;
-    let output_buffer = tensor_storage(ctx, output, storage, &dims)?;
     let quantized_buffer = tensor_storage(ctx, quantized, DType::F8E4M3, &dims)?;
+    let Some(output) = output else {
+        if storage != DType::F16 || input.dtype() != DType::F16 {
+            return Err(invalid("FP8-only GDN prefill requires FP16 input and gate"));
+        }
+        return unsafe {
+            crate::ffi::check_cuda(abi::apxinf_gdn_prefill_fp8_only(
+                input_buffer.ptr(),
+                gate_buffer.ptr(),
+                weight_buffer.ptr(),
+                quantized_buffer.ptr(),
+                rows as i32,
+                epsilon,
+                input_scale,
+                ctx.stream().handle(),
+            ))
+            .map_err(apxinf_core::Error::Cuda)
+        };
+    };
+    let output_buffer = tensor_storage(ctx, output, storage, &dims)?;
     unsafe {
         status::check((if storage == DType::F16 {
             abi::apxinf_gdn_gated_norm_quantize_storage_f16

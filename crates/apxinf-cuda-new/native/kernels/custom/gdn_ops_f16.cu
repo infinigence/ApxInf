@@ -81,3 +81,16 @@ extern "C" int apxinf_qwen35_decode_conv_norm_gates(
       static_cast<float*>(decay), static_cast<float*>(beta), epsilon);
   return static_cast<int>(cudaGetLastError());
 }
+
+// The projection consumes only E4M3. Preserve the intermediate half rounding
+// while keeping the rounded value local to the producing thread.
+extern "C" int apxinf_gdn_prefill_fp8_only(
+    const void* input, const void* gate, const void* weight, void* quantized,
+    int rows, float epsilon, float scale, cudaStream_t stream) {
+  using namespace apxinf::cuda_new::gdn_ops_f16;
+  gated_norm_quantize_kernel<__half, false><<<(rows - 1) / 4 + 1, 128, 0, stream>>>(
+      static_cast<const __half*>(input), static_cast<const __half*>(gate),
+      static_cast<const __half*>(weight), nullptr,
+      static_cast<uint8_t*>(quantized), rows, epsilon, 1.0f / scale);
+  return static_cast<int>(cudaGetLastError());
+}

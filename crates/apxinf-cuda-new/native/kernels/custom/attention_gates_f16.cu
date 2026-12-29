@@ -3,6 +3,28 @@
 #define APXINF_STORAGE_FP16 1
 #include "attention_gates_storage.cuh"
 
+// The projected query/gate allocation stays live across suffix attention.
+// Leave the gate there and read it directly when producing the FP8 input.
+extern "C" int apxinf_attention_query_only_f16(
+    const void* fused, const void* weight, void* query, int rows,
+    float epsilon, cudaStream_t stream) {
+  using namespace apxinf::cuda_new::attention_f16;
+  split_query_gate_norm_kernel<false><<<(rows - 1) / 4 + 1, 128, 0, stream>>>(
+      static_cast<const __half*>(fused), static_cast<const __half*>(weight),
+      static_cast<__half*>(query), nullptr, rows, epsilon);
+  return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int apxinf_attention_projected_gate_fp8(
+    void* data, const void* fused, void* quantized, int vectors,
+    float scale, cudaStream_t stream) {
+  using namespace apxinf::cuda_new::attention_f16;
+  apply_output_gate_quantized_kernel<true><<<(vectors - 1) / 256 + 1, 256, 0, stream>>>(
+      static_cast<uint4*>(data), static_cast<const uint4*>(fused),
+      static_cast<uint64_t*>(quantized), vectors, 1.0f / scale);
+  return static_cast<int>(cudaGetLastError());
+}
+
 namespace {
 // One 256-thread CTA per query or KV head. Preserve both half rounding
 // boundaries before RoPE, and the two-stage head reduction.

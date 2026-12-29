@@ -286,3 +286,70 @@ pub fn split_query_and_gate_norm_f16(
         ctx.stream().handle(),
     )) }
 }
+
+/// Normalize the query half of each projected head. The projection must
+/// remain live for projected_gate_fp8, which reads the other half directly.
+pub fn projected_query_norm_f16(
+    ctx: &CudaContext,
+    fused: &Tensor,
+    weight: &Tensor,
+    query: &Tensor,
+    epsilon: f32,
+) -> Result<()> {
+    let dims = query.shape().dims();
+    if dims.len() != 3 || dims.contains(&0) || dims[2] != 256
+        || !epsilon.is_finite() || epsilon <= 0.0
+    {
+        return Err(invalid("projected query normalization requires 256-wide heads"));
+    }
+    let rows = dims[0].checked_mul(dims[1]).and_then(|n| i32::try_from(n).ok())
+        .ok_or_else(|| invalid("query head count exceeds i32"))?;
+    let fb = tensor_storage(ctx, fused, DType::F16, &[dims[0], dims[1], 512])?;
+    let wb = tensor_storage(ctx, weight, DType::F16, &[256])?;
+    let qb = tensor_storage(ctx, query, DType::F16, dims)?;
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
+    unsafe {
+        crate::ffi::check_cuda(abi::apxinf_attention_query_only_f16(
+            fb.ptr(), wb.ptr(), qb.ptr(), rows, epsilon, ctx.stream().handle(),
+        )).map_err(apxinf_core::Error::Cuda)
+    }
+}
+
+/// Quantize the rounded sigmoid-gated attention output directly into E4M3.
+/// Both the attention output and the interleaved projection are read-only.
+pub fn projected_gate_fp8(
+    ctx: &CudaContext,
+    data: &Tensor,
+    fused: &Tensor,
+    quantized: &Tensor,
+    scale: f32,
+) -> Result<()> {
+    let dims = data.shape().dims();
+    let projection = fused.shape().dims();
+    if dims.len() != 2 || dims.contains(&0) || dims[1] != 256
+        || dims[0] > i32::MAX as usize / 256
+        || projection.len() != 3 || projection[2] != 512
+        || projection[0].checked_mul(projection[1]) != Some(dims[0])
+        || !scale.is_finite() || scale <= 0.0
+    {
+        return Err(invalid("invalid projected gate geometry or scale"));
+    }
+    let vectors = dims[0].checked_mul(32).and_then(|n| i32::try_from(n).ok())
+        .ok_or_else(|| invalid("gate vector count exceeds i32"))?;
+    let db = tensor_storage(ctx, data, DType::F16, dims)?;
+    let fb = tensor_storage(ctx, fused, DType::F16, projection)?;
+    let qb = tensor_storage(ctx, quantized, DType::F8E4M3, dims)?;
+    if (db.ptr() as usize | fb.ptr() as usize) & 15 != 0 || qb.ptr() as usize & 7 != 0 {
+        return Err(invalid("projected gate requires vector alignment"));
+    }
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
+    unsafe {
+        crate::ffi::check_cuda(abi::apxinf_attention_projected_gate_fp8(
+            db.ptr(), fb.ptr(), qb.ptr(), vectors, scale, ctx.stream().handle(),
+        )).map_err(apxinf_core::Error::Cuda)
+    }
+}

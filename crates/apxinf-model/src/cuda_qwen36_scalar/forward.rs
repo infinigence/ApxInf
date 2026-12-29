@@ -1748,7 +1748,7 @@ impl GdnScratch {
                 ],
                 DType::F8E4M3,
             )?;
-            ops::qwen35_gdn_prefill_quantized(
+            ops::qwen35_gdn_prefill_fp8_only(
                 ctx,
                 self.tokens,
                 &args,
@@ -1824,9 +1824,36 @@ impl GdnScratch {
         if self.tokens==1 && self.hidden==2048 && hidden.dtype()==DType::F16 && weights.in_proj_qkv.input_scale.to_bits()==weights.in_proj_z.input_scale.to_bits() {
             self.validate(ctx,weights,state,normalized)?;
             ops::mlp::rms_norm_static_fp8(ctx,hidden,norm_weight,normalized,&self.fp8_qkv_input,epsilon,weights.in_proj_qkv.input_scale)?;
-            project_static_fp8_prequantized(ctx,&weights.in_proj_qkv,&self.fp8_qkv_input,&mut self.projected_qkv,self.tokens,self.scalar_projection_order)?;
-            project_static_fp8_prequantized(ctx,&weights.in_proj_z,&self.fp8_qkv_input,&mut self.z,self.tokens,self.scalar_projection_order)?;
-            self.project_ab(ctx,weights,normalized)?;
+            // A and B share the provider workspace, so keep them ordered. The
+            // one-row FP8 GEMVs use only the packed input and their own outputs.
+            // Join both branches before consuming the four projections.
+            let project_qkv_z = |scratch: &mut Self| {
+                project_static_fp8_prequantized(
+                    ctx,
+                    &weights.in_proj_qkv,
+                    &scratch.fp8_qkv_input,
+                    &mut scratch.projected_qkv,
+                    scratch.tokens,
+                    scratch.scalar_projection_order,
+                )?;
+                project_static_fp8_prequantized(
+                    ctx,
+                    &weights.in_proj_z,
+                    &scratch.fp8_qkv_input,
+                    &mut scratch.z,
+                    scratch.tokens,
+                    scratch.scalar_projection_order,
+                )
+            };
+            if !apxinf_cuda_new::capture_independent(
+                ctx,
+                self,
+                |scratch| scratch.project_ab(ctx, weights, normalized),
+                project_qkv_z,
+            )? {
+                project_qkv_z(self)?;
+                self.project_ab(ctx, weights, normalized)?;
+            }
             self.decode_prepared_core(ctx,weights,state)
         } else {
             zero_centered_rms_norm(ctx,hidden,norm_weight,normalized,epsilon)?;

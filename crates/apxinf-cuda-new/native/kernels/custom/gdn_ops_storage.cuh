@@ -595,7 +595,7 @@ __global__ void gated_norm_seq_kernel(const Input* __restrict__ input,
 
 // Fused fixed-head-dimension path used by Qwen3.8. It preserves the BF16
 // output boundary, then quantizes that rounded value for the following GEMV.
-template <typename Input>
+template <typename Input, bool StoreRounded = true>
 __global__ void gated_norm_quantize_kernel(
     const Input* __restrict__ input,
     const Storage* __restrict__ gate,
@@ -627,7 +627,7 @@ __global__ void gated_norm_quantize_kernel(
     const float z = Precision::load(gate[base + column]);
     const Storage rounded =
         Precision::round(normalized * z / (1.0f + __expf(-z)));
-    output[base + column] = rounded;
+    if constexpr (StoreRounded) output[base + column] = rounded;
     quantized[base + column] = __nv_cvt_float_to_fp8(
         Precision::load(rounded) * inverse_scale, __NV_SATFINITE, __NV_E4M3);
   }

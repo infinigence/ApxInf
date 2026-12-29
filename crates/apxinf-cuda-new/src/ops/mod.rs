@@ -148,7 +148,8 @@ pub use qwen35_attention::{
     QWEN35_KV_CACHE_BLOCK_TOKENS, QWEN35_SUFFIX_FMHA_AVAILABLE,
 };
 pub use qwen35_mixers::{
-    qwen35_gdn_decode, qwen35_gdn_decode_quantized, qwen35_gdn_prefill, qwen35_gdn_prefill_quantized, qwen35_gdn_verify_from_source, Qwen35GdnCakeScratch,
+    qwen35_gdn_decode, qwen35_gdn_decode_quantized, qwen35_gdn_prefill, qwen35_gdn_prefill_quantized,
+    qwen35_gdn_prefill_fp8_only, qwen35_gdn_verify_from_source, Qwen35GdnCakeScratch,
     Qwen35GdnCoreWeights, Qwen35GdnDecodeArgs, Qwen35GdnDecodeScratch, Qwen35GdnPrefillArgs,
     Qwen35GdnPrefillScratch, Qwen35GdnState, Qwen35GdnStateCheckpoints, QWEN35_GDN_CONV_WIDTH,
     QWEN35_GDN_EPSILON, QWEN35_GDN_HEAD_DIM, QWEN35_GDN_KEY_HEADS, QWEN35_GDN_QKV_WIDTH,

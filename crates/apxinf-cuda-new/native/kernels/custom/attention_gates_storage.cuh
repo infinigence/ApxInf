@@ -97,12 +97,15 @@ __global__ void apply_output_gate_vector_kernel(uint4* __restrict__ data,const u
 }
 // Retain the in-place FP16 result and quantize that rounded value, exactly
 // as a separate static E4M3 activation quantizer would do.
+template <bool ProjectedGate = false>
 __global__ void apply_output_gate_quantized_kernel(
     uint4* __restrict__ output, const uint4* __restrict__ gate,
     uint64_t* __restrict__ quantized, int vectors, float inverse_scale) {
   int index = blockIdx.x * blockDim.x + threadIdx.x;
   if (index >= vectors) return;
-  uint4 a = output[index], b = gate[index], out;
+  // A projected head has 32 query vectors followed by 32 gate vectors.
+  int gate_index = ProjectedGate ? index + (index / 32 + 1) * 32 : index;
+  uint4 a = output[index], b = gate[gate_index], out;
   uint64_t packed = 0;
   auto* av = reinterpret_cast<const __half*>(&a);
   auto* bv = reinterpret_cast<const __half*>(&b);
@@ -114,7 +117,7 @@ __global__ void apply_output_gate_quantized_kernel(
     packed |= uint64_t(__nv_cvt_float_to_fp8(
         __half2float(h) * inverse_scale, __NV_SATFINITE, __NV_E4M3)) << (8 * i);
   }
-  output[index] = out;
+  if constexpr (!ProjectedGate) output[index] = out;
   quantized[index] = packed;
 }
 __device__ __forceinline__ float head_norm_warp_sum(float value) {
@@ -122,11 +125,18 @@ __device__ __forceinline__ float head_norm_warp_sum(float value) {
     value += __shfl_down_sync(0xffffffffu,value,offset);
   return value;
 }
+template <bool CopyGate = true>
 __global__ void split_query_gate_norm_kernel(const __half* __restrict__ fused,const __half* __restrict__ weight,__half* __restrict__ output,__half* __restrict__ gate,int rows,float epsilon){
  int lane=threadIdx.x%32,row=blockIdx.x*4+threadIdx.x/32;if(row>=rows)return;
  float values[8],sums[8];
  #pragma unroll
- for(int i=0;i<8;i++){values[i]=__half2float(fused[(size_t)row*512+i*32+lane]);sums[i]=values[i]*values[i];gate[(size_t)row*256+i*32+lane]=fused[(size_t)row*512+256+i*32+lane];}
+ for (int i = 0; i < 8; ++i) {
+   int col = i * 32 + lane;
+   values[i] = __half2float(fused[(size_t)row * 512 + col]);
+   sums[i] = values[i] * values[i];
+   if constexpr (CopyGate)
+     gate[(size_t)row * 256 + col] = fused[(size_t)row * 512 + 256 + col];
+ }
  #pragma unroll
  for(int i=0;i<8;i++)sums[i]=head_norm_warp_sum(sums[i]);
  float total=0;

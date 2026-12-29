@@ -833,6 +833,16 @@ unsafe extern "C" {
         epsilon: f32,
         stream: CudaStream,
     ) -> i32;
+    pub(crate) fn apxinf_gdn_prefill_fp8_only(
+        input: *const c_void,
+        gate: *const c_void,
+        weight: *const c_void,
+        quantized: *mut c_void,
+        rows: i32,
+        epsilon: f32,
+        scale: f32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn apxinf_gdn_single_sequence_offsets(
         offsets: *mut c_void,
         tokens: i32,

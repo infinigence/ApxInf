@@ -651,6 +651,9 @@ impl FullAttentionBackend for Qwen35Fp8AttentionBackend {
             return result;
         }
 
+        // Long FP16 rows retain the gate in the projected query/gate buffer.
+        // The single-row decode path materializes the gate during KV append.
+        let mut projected_gate = None;
         if let Some(position) = decode_position {
             let position = i32::try_from(position)
                 .map_err(|_| invalid("Qwen3.5 decode position exceeds i32"))?;
@@ -685,9 +688,10 @@ impl FullAttentionBackend for Qwen35Fp8AttentionBackend {
             )?;
             let split_normalized = storage == DType::F16 && tokens > 4;
             if split_normalized {
-                ops::attention::split_query_and_gate_norm_f16(ctx, &q_fused,
-                    &request.weights.q_norm, &scratch.query, &scratch.gate,
+                ops::attention::projected_query_norm_f16(ctx, &q_fused,
+                    &request.weights.q_norm, &scratch.query,
                     ops::QWEN35_ATTENTION_RMS_EPSILON)?;
+                projected_gate = Some(q_fused);
             } else {
                 ops::split_query_and_gate(ctx, &q_fused, &scratch.query, &scratch.gate)?;
             }
@@ -1000,14 +1004,6 @@ impl FullAttentionBackend for Qwen35Fp8AttentionBackend {
         }
 
         // ---- Output gate (sigmoid, not silu) ----
-        let gate_2d = view(
-            &scratch.gate,
-            vec![
-                tokens * ops::QWEN35_ATTENTION_Q_HEADS,
-                ops::QWEN35_ATTENTION_HEAD_DIM,
-            ],
-            storage,
-        )?;
         let output_2d = view(
             &scratch.attention_output,
             vec![
@@ -1016,13 +1012,14 @@ impl FullAttentionBackend for Qwen35Fp8AttentionBackend {
             ],
             storage,
         )?;
-        let gate_quantized = !fused_gate && storage == DType::F16 && tokens > 4;
-        if gate_quantized {
+        let gate_quantized = projected_gate.is_some();
+        if let Some(q_fused) = projected_gate {
             let quantized = view(&scratch.fp8_output_input,
                 output_2d.shape().dims().to_vec(), DType::F8E4M3)?;
-            ops::attention::apply_output_gate_quantized_f16(ctx, &output_2d, &gate_2d,
+            ops::attention::projected_gate_fp8(ctx, &output_2d, &q_fused,
                 &quantized, request.weights.o_proj.input_scale)?;
         } else if !fused_gate {
+            let gate_2d = view(&scratch.gate, output_2d.shape().dims().to_vec(), storage)?;
             ops::apply_output_gate(ctx, ops::OutputGateArgs::new(&output_2d, &gate_2d))?;
         }
 
