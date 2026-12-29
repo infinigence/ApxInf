@@ -391,9 +391,9 @@ impl Pi05ModelRunner {
         raw_images: Option<DeviceBuffer>,
     ) -> Result<EagerInputs> {
         let mut session = ExecutionSession::with_provider_workspace(
-            GraphWorkspace::new_virtual(
+            GraphWorkspace::new_virtual(super::prepare::arena_capacity(
                 self.model.workspace_requirements(spec.token_count)?.bytes,
-            )?,
+            )?)?,
             self.provider_workspace.clone(),
         );
         let raw_rgb = raw_images.is_some();
