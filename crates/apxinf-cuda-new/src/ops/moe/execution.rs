@@ -105,3 +105,16 @@ pub fn fused_routed_moe_expanded(ctx: &CudaContext, args: EdgeNvfp4MoeArgs<'_>) 
 pub fn routed_moe_reduce_shared_residual(ctx: &CudaContext, args: RoutedMoeAddSharedArgs<'_>) -> Result<()> {
     launch::reduce_shared_residual(ctx, super::cuda_contracts::normalize_reduce_shared_residual(ctx, args)?)
 }
+
+/// Single-row router, deterministic expert layout, and routed projection producer.
+pub fn fused_routed_moe_concurrent_routed(ctx:&CudaContext,args:EdgeNvfp4MoeArgs<'_>,logits:&apxinf_core::Tensor)->Result<()> {
+ use apxinf_core::DType;
+ use crate::ops::gemm::contracts::{invalid,tensor_storage};
+ if ctx.caps().sm!=110 || args.input.dtype()!=DType::F16 || args.input.shape().dims()!=[1,2048] || args.config.experts!=256 || args.config.top_k!=8 || args.intermediate!=512 {return Err(invalid("unsupported fused router geometry"));}
+ super::cuda_contracts::validate_aliases(ctx,&[logits,args.input,args.weights.fc1_weight,args.weights.fc1_scales,args.weights.fc1_alpha,args.weights.input_global_scale,args.weights.fc2_weight,args.weights.fc2_scales,args.weights.fc2_alpha,args.weights.down_input_scale],&[args.expert_ids,args.expert_weights,args.output])?;
+ let router=tensor_storage(ctx,logits,DType::F16,&[1,256])?;
+ let renormalize=args.config.renormalize;
+ let mut normalized=normalize_edge_nvfp4(ctx,args)?;
+ normalized.storage.push(router.clone());
+ launch::edge_nvfp4_routed(ctx,normalized,router,renormalize)
+}

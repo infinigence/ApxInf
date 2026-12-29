@@ -101,7 +101,7 @@ pub use mlp::{
 };
 pub use mlp::{block_quantized_weight_gemv, dense_gemv, swiglu_split, swiglu_split_nvfp4_decode};
 pub use moe::{
-    combine_reference as routed_moe_combine_reference, fused_routed_moe, fused_routed_moe_expanded, fused_routed_moe_concurrent,
+    combine_reference as routed_moe_combine_reference, fused_routed_moe, fused_routed_moe_expanded, fused_routed_moe_concurrent, fused_routed_moe_concurrent_routed,
     fused_routed_moe_available, fused_routed_moe_workspace_size, prepare_expert_fc1,
     prepare_expert_scales, rescale_expert_weights, route_topk_reference, routed_moe_add_shared, routed_moe_add_shared_residual, routed_moe_reduce_shared_residual,
     routed_moe_combine, routed_moe_quantized_experts, routed_moe_route, routed_moe_route_topk,

@@ -1162,16 +1162,7 @@ impl Qwen35Decoder {
                         .transpose()?;
                     let prepared = PreparedPhase::prepare_and_capture(ctx, session, || {
                         if graph_gdn_full {
-                            qwen35_rms_norm(
-                                ctx,
-                                &scratch.hidden,
-                                &resident.input_layernorm,
-                                &mut scratch.normalized,
-                                self.rms_norm_eps,
-                            )?;
-                            scratch
-                                .gdn
-                                .decode_core(ctx, gdn, state, &scratch.normalized)?;
+                            scratch.gdn.decode_core_from_hidden(ctx,gdn,state,&scratch.hidden,&resident.input_layernorm,&mut scratch.normalized,self.rms_norm_eps)?;
                             scratch.gdn.finish_decode_projection(ctx, gdn)?;
                             run_decode_gdn_moe_tail(ctx, resident, scratch, self.rms_norm_eps)
                         } else if parallel_gdn {

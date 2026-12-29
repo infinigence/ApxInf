@@ -32,6 +32,14 @@ extern "C" void apxinf_moe_quantize_f16_sm110a(
  const float* scales,uint32_t* packed,uint8_t* sf,cudaStream_t stream);
 #endif
 
+#if defined(APXINF_NATIVE_FP4_PACKING) && CUDART_VERSION >= 13020
+extern "C" size_t apxinf_moe_fp16_private_scatter_workspace(int groups);
+#endif
+#if APXINF_MOE_FP16 && defined(APXINF_NATIVE_FP4_PACKING) && CUDART_VERSION >= 13020
+extern "C" int apxinf_moe_fp16_private_scatter_launch(const void*,const void*,const void*,const void*,void*,void*,size_t,
+ int,int,int,const float*,const float*,const int*,const int*,const int*,const float*,const int*,int,int,int,int,cudaStream_t);
+#endif
+
 using Storage=APXINF_MOE_STORAGE;
 using Precision=apxinf::cuda_new::StoragePrecision<Storage>;
 using StoragePair=typename Precision::Pair;
@@ -103,6 +111,7 @@ struct WorkspaceLayout {
   size_t route_block_counts{};
   size_t route_ranks{};
   size_t route_offsets{};
+  size_t private_scatter{};
   size_t expanded_bf16{};  // Private [tokens, top_k, hidden] for ordered reduction.
   size_t total{};
   int32_t permuted_m{};
@@ -156,6 +165,10 @@ WorkspaceLayout workspace_layout(const apxinf_moe_edge_nvfp4_spec_t& spec) {
   }
   const size_t expanded_elements = checked_size_mul(static_cast<size_t>(routes), spec.hidden);
   place(layout.expanded_bf16, checked_size_mul(expanded_elements, sizeof(uint16_t)));
+#if defined(APXINF_NATIVE_FP4_PACKING) && CUDART_VERSION >= 13020
+  // The public workspace-size query is shared by BF16 and FP16 callers.
+  if(spec.tokens>4)place(layout.private_scatter,apxinf_moe_fp16_private_scatter_workspace(layout.tile_entries));
+#endif
   layout.total = checked_size_add(cursor, kAlignment);
   return layout;
 }
@@ -331,6 +344,9 @@ __device__ void quantize_row(const Storage* input, int columns,
   }
 }
 
+#if APXINF_MOE_FP16
+#include "route_setup_f16.cuh"
+#endif
 __global__ __launch_bounds__(512, 4) void quantize_routed_kernel(
     int tokens, int top_k, int hidden, const Storage* input,
     const int32_t* expert_ids, const float* expert_scales,
@@ -571,7 +587,7 @@ void ensure_store_module() {
 
 #endif
 void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
-            const apxinf_moe_edge_nvfp4_bindings_t& bindings, bool expanded = false, bool concurrent = false) {
+            const apxinf_moe_edge_nvfp4_bindings_t& bindings, bool expanded = false, bool concurrent = false, const Storage* router_logits = nullptr, bool renormalize = true) {
   if (runtime == nullptr) {
     throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "null Edge NVFP4 MoE runtime");
   }
@@ -607,6 +623,13 @@ void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
 #else
   constexpr bool direct_store = false;
 #endif
+  bool private_scatter = false;
+#if APXINF_MOE_FP16 && defined(APXINF_NATIVE_FP4_PACKING) && CUDART_VERSION >= 13020
+  // Use a coalesced private epilogue once expanded output no longer fits L2.
+  private_scatter = expanded && !concurrent && sm==110 && spec.tokens>4 &&
+      spec.hidden==2048 && spec.intermediate==512 && spec.experts==256 && spec.top_k==8 &&
+      properties.l2CacheSize>0 && static_cast<size_t>(spec.tokens)*spec.top_k*spec.hidden*sizeof(uint16_t)>static_cast<size_t>(properties.l2CacheSize);
+#endif
   ensure_modules();
 #if CUDART_VERSION >= 13020 && !APXINF_MOE_FP16
   if (direct_store) ensure_store_module();
@@ -635,6 +658,13 @@ void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
     throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "Edge NVFP4 MoE ordered reduction grid is too large");
   }
 
+#if APXINF_MOE_FP16
+  if (router_logits) {
+    if (spec.tokens != 1 || !supports_decode_setup_prefix(spec)) throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "invalid fused router geometry");
+    fused_route_producer::fused_route_setup_kernel<<<1,256,0,stream>>>(router_logits,const_cast<int32_t*>(bindings.expert_ids),const_cast<float*>(bindings.expert_weights),1,256,8,renormalize,
+        static_cast<const Storage*>(bindings.input),bindings.input_global_scale,permutation,tile_group,tile_limit,num_tiles,input_fp4,input_sf);
+  } else
+#endif
   if (spec.tokens <= 4) {
     const int quant_blocks = std::min<int>(routes, properties.multiProcessorCount * 4);
     if (supports_decode_setup_prefix(spec)) {
@@ -718,16 +748,16 @@ void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
   int active_clusters = properties.multiProcessorCount;
 #if CUDART_VERSION >= 13020 && APXINF_MOE_FP16
   // The caller already captures an independent shared-expert peer. Reserve
-  // two SMs for that peer without changing the AOT arithmetic or work items.
+  // six SMs for that peer without changing the AOT arithmetic or work items.
   if (concurrent && sm == 110 && properties.multiProcessorCount == 20 &&
       supports_decode_setup_prefix(spec) && spec.tokens == 1) {
-    active_clusters = 18;
+    active_clusters = 14;
   }
 #endif
   int result = cute_dsl_nvfp4_moe_sm110_fc1_swiglu_n128_wrapper(
       &fc1_module, input_fp4, const_cast<void*>(bindings.fc1_weight), input_sf,
       const_cast<void*>(bindings.fc1_scales), fc1_fp4, fc1_sf, fc2_output,
-      static_cast<int64_t>(expanded_elements), direct_store ? 0 : 1,
+      static_cast<int64_t>(expanded_elements), (direct_store || private_scatter) ? 0 : 1,
       const_cast<float*>(bindings.fc1_alpha),
       const_cast<float*>(bindings.input_global_scale),
       const_cast<float*>(bindings.down_input_scale), tile_group, tile_limit,
@@ -739,6 +769,18 @@ void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
   }
   apxinf::framework::check_cuda(cudaGetLastError());
 
+#if APXINF_MOE_FP16 && defined(APXINF_NATIVE_FP4_PACKING) && CUDART_VERSION >= 13020
+  if (private_scatter) {
+    result=apxinf_moe_fp16_private_scatter_launch(fc1_fp4,fc1_sf,bindings.fc2_weight,bindings.fc2_scales,
+      fc2_output,at<void>(bindings.workspace,layout.private_scatter),bindings.workspace_bytes-layout.private_scatter,
+      layout.tile_entries,spec.hidden,spec.intermediate,bindings.fc2_alpha,bindings.down_input_scale,
+      tile_group,num_tiles,permutation,bindings.expert_weights,bindings.expert_ids,routes,spec.experts,
+      runtime->device,properties.multiProcessorCount,stream);
+    if(result!=0)throw Failure(APXINF_STATUS_PROVIDER_ERROR,"private FP16 FC2 returned "+std::to_string(result));
+    apxinf::framework::check_cuda(cudaGetLastError());
+    return;
+  }
+#endif
 #if CUDART_VERSION >= 13020 && !APXINF_MOE_FP16
   if (direct_store) {
     result = cute_dsl_nvfp4_moe_sm110_fc2_n128_store_bf16_wrapper(
@@ -831,5 +873,15 @@ extern "C" apxinf_status_t apxinf_moe_edge_nvfp4_concurrent(
     }
     launch(runtime, *spec, *bindings, false, true);
   });
+}
+#endif
+
+#if APXINF_MOE_FP16
+extern "C" apxinf_status_t apxinf_moe_edge_nvfp4_routed_storage_f16(apxinf_runtime_t runtime,const apxinf_moe_edge_nvfp4_spec_t* spec,const apxinf_moe_edge_nvfp4_bindings_t* bindings,const void* logits,int renormalize){
+ return apxinf::framework::abi_boundary([&]{
+  validate_spec(spec);
+  if(!bindings||!logits||spec->tokens!=1||!supports_decode_setup_prefix(*spec))throw Failure(APXINF_STATUS_INVALID_ARGUMENT,"invalid fused router bindings");
+  launch(runtime,*spec,*bindings,false,true,static_cast<const Storage*>(logits),renormalize!=0);
+ });
 }
 #endif

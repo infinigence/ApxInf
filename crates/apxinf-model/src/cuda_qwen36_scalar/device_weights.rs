@@ -82,6 +82,7 @@ pub struct DeviceNvfp4Linear {
 /// TensorRT-Edge-LLM's SM110 CuTeDSL routed-expert layout.
 #[derive(Debug)]
 pub struct DeviceEdgeNvfp4Experts {
+    pub uniform_input_scale: bool,
     pub fc1_weight: Tensor,
     pub fc1_scales: Tensor,
     pub fc1_alpha: Tensor,
@@ -681,7 +682,9 @@ fn pack_and_upload_edge_nvfp4_experts(
         4,
         4,
     ];
+    let uniform_input_scale = input_global_scale.iter().all(|v| v.to_bits() == input_global_scale[0].to_bits());
     Ok(DeviceEdgeNvfp4Experts {
+        uniform_input_scale,
         fc1_weight: upload_raw(
             vec![experts, 2 * intermediate, hidden / 2],
             DType::E2M1Pair,

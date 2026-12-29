@@ -158,3 +158,7 @@ extern "C" void apxinf_moe_quantize_f16_sm110a(
   quantize_routed_kernel<<<grid,256,0,stream>>>(tokens,8,hidden,input,ids,scales,packed,sf);
  }
 }
+
+#if CUDART_VERSION >= 13020
+#include "fp16_private_scatter_sm110a.cuh"
+#endif

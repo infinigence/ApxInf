@@ -991,11 +991,12 @@ impl BaseMoeScratch {
             .map_err(Error::Cuda)?
             .as_tensor(Shape::new(vec![self.tokens, self.hidden]), storage)
             .map_err(Error::Cuda)?;
+        let fused_route=self.tokens==1 && storage==DType::F16 && ctx.caps().sm==110 && self.hidden==2048 && self.intermediate==512 && self.experts==256 && self.top_k==8 && edge.uniform_input_scale;
         let captured = apxinf_cuda_new::capture_independent(
             ctx,
             self,
             |state| {
-                ops::routed_moe_route_topk(
+                if !fused_route { ops::routed_moe_route_topk(
                     ctx,
                     RoutedMoeRouteTopkArgs {
                         config,
@@ -1004,6 +1005,7 @@ impl BaseMoeScratch {
                         expert_weights: &mut state.expert_weights,
                     },
                 )?;
+                }
                 let workspace = state
                     .edge_workspace
                     .as_ref()
@@ -1029,8 +1031,11 @@ impl BaseMoeScratch {
                 }
                 // The shared-expert peer below is independent. Its qualified
                 // M4 provider can reserve resident SMs without changing math.
-                ops::fused_routed_moe_concurrent(
-                    ctx,
+                let execute = |args| {
+                    if fused_route {ops::fused_routed_moe_concurrent_routed(ctx,args,&state.router_logits)}
+                    else {ops::fused_routed_moe_concurrent(ctx,args)}
+                };
+                execute(
                     EdgeNvfp4MoeArgs {
                         config,
                         intermediate: state.intermediate,
@@ -1810,6 +1815,23 @@ impl GdnScratch {
     ) -> Result<()> {
         self.prepare_decode_inputs(ctx, weights, state, normalized_hidden)?;
         self.decode_prepared_core(ctx, weights, state)
+    }
+
+    pub(super) fn decode_core_from_hidden(
+        &mut self,ctx:&CudaContext,weights:&DeviceGdnWeights,state:&GdnState,
+        hidden:&Tensor,norm_weight:&Tensor,normalized:&mut Tensor,epsilon:f32,
+    )->Result<()> {
+        if self.tokens==1 && self.hidden==2048 && hidden.dtype()==DType::F16 && weights.in_proj_qkv.input_scale.to_bits()==weights.in_proj_z.input_scale.to_bits() {
+            self.validate(ctx,weights,state,normalized)?;
+            ops::mlp::rms_norm_static_fp8(ctx,hidden,norm_weight,normalized,&self.fp8_qkv_input,epsilon,weights.in_proj_qkv.input_scale)?;
+            project_static_fp8_prequantized(ctx,&weights.in_proj_qkv,&self.fp8_qkv_input,&mut self.projected_qkv,self.tokens,self.scalar_projection_order)?;
+            project_static_fp8_prequantized(ctx,&weights.in_proj_z,&self.fp8_qkv_input,&mut self.z,self.tokens,self.scalar_projection_order)?;
+            self.project_ab(ctx,weights,normalized)?;
+            self.decode_prepared_core(ctx,weights,state)
+        } else {
+            zero_centered_rms_norm(ctx,hidden,norm_weight,normalized,epsilon)?;
+            self.decode_core(ctx,weights,state,normalized)
+        }
     }
 
     pub(super) fn prepare_decode_inputs(

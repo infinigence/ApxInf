@@ -296,6 +296,84 @@ __global__ void rms_norm_vector_kernel(
   output_vectors[tid + kResidualNormThreads] = make_uint4(high[0], high[1], high[2], high[3]);
 }
 
+__global__ void rms_norm_fp8_vector_kernel(
+    const Storage* __restrict__ input,
+    const Storage* __restrict__ weight,
+    Storage* __restrict__ output, float epsilon,uint8_t* __restrict__ fp8,float inverse_scale) {
+  __shared__ float partials[kResidualNormPartials + 1];
+  const int tid = threadIdx.x;
+  const int64_t row_offset = static_cast<int64_t>(blockIdx.x) * kResidualNormWidth;
+  input += row_offset;
+  output += row_offset;
+  const auto* input_vectors = reinterpret_cast<const uint4*>(input);
+  const uint4 a0 = input_vectors[tid];
+  const uint4 a1 = input_vectors[tid + kResidualNormThreads];
+  uint32_t low[4] = {a0.x, a0.y, a0.z, a0.w};
+  uint32_t high[4] = {a1.x, a1.y, a1.z, a1.w};
+  float squares[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float a = unpack_residual_bf16(low[i / 2], i % 2);
+    const float b = unpack_residual_bf16(high[i / 2], i % 2);
+    float sum = __fmaf_rn(b, b, __fmul_rn(a, a));
+    sum = __fadd_rn(sum, __shfl_down_sync(0xffffffffu, sum, 2, 4));
+    squares[i] = __fadd_rn(sum, __shfl_down_sync(0xffffffffu, sum, 1, 4));
+  }
+  if (tid % 4 == 0) {
+    const float even = __fadd_rn(__fadd_rn(squares[0], squares[4]),
+                                 __fadd_rn(squares[2], squares[6]));
+    const float odd = __fadd_rn(__fadd_rn(squares[1], squares[5]),
+                                __fadd_rn(squares[3], squares[7]));
+    partials[tid / 4] = __fadd_rn(even, odd);
+  }
+  __syncthreads();
+  if (tid < kWarpSize) {
+    const float total = residual_norm_warp_sum(partials[tid]);
+    if (tid == 0) {
+      const float mean = __fmul_rn(total, 1.0f / static_cast<float>(kResidualNormWidth));
+      partials[kResidualNormPartials] = rsqrtf(__fadd_rn(mean, epsilon));
+    }
+  }
+  __syncthreads();
+
+  const float scale = partials[kResidualNormPartials];
+  const auto* weight_vectors = reinterpret_cast<const uint4*>(weight);
+  const uint4 w0 = weight_vectors[tid];
+  const uint4 w1 = weight_vectors[tid + kResidualNormThreads];
+  const uint32_t weight_low[4] = {w0.x, w0.y, w0.z, w0.w};
+  const uint32_t weight_high[4] = {w1.x, w1.y, w1.z, w1.w};
+#pragma unroll
+  for (int word = 0; word < 4; ++word) {
+    const auto normalize_pair = [scale](uint32_t values, uint32_t weights) {
+      const auto normalize = [&](int half) {
+        float scaled = __fmul_rn(unpack_residual_bf16(values, half), scale);
+        float gain = __fadd_rn(1.0f, unpack_residual_bf16(weights, half));
+#if APXINF_STORAGE_FP16
+        scaled=Precision::load(Precision::round(scaled));
+        gain=Precision::load(Precision::round(gain));
+#endif
+        return pack_residual_bf16(__fmul_rn(scaled, gain));
+      };
+      return normalize(0) | (normalize(1) << 16);
+    };
+    low[word] = normalize_pair(low[word], weight_low[word]);
+    high[word] = normalize_pair(high[word], weight_high[word]);
+  }
+  auto* output_vectors = reinterpret_cast<uint4*>(output);
+  output_vectors[tid] = make_uint4(low[0], low[1], low[2], low[3]);
+  output_vectors[tid + kResidualNormThreads] = make_uint4(high[0], high[1], high[2], high[3]);
+  fp8 += row_offset;
+  uint64_t lo8=0,hi8=0;
+  #pragma unroll
+  for(int i=0;i<8;++i){
+    lo8 |= uint64_t(__nv_cvt_float_to_fp8(unpack_residual_bf16(low[i/2],i%2)*inverse_scale,__NV_SATFINITE,__NV_E4M3)) << (8*i);
+    hi8 |= uint64_t(__nv_cvt_float_to_fp8(unpack_residual_bf16(high[i/2],i%2)*inverse_scale,__NV_SATFINITE,__NV_E4M3)) << (8*i);
+  }
+  reinterpret_cast<uint64_t*>(fp8)[tid]=lo8;
+  reinterpret_cast<uint64_t*>(fp8)[tid+kResidualNormThreads]=hi8;
+
+}
+
 #endif
 
 __device__ __forceinline__ float silu(float value) {

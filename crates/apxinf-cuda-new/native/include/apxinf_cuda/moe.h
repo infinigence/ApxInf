@@ -74,6 +74,13 @@ apxinf_status_t apxinf_moe_edge_nvfp4_concurrent_storage_f16(
     apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t* spec,
     const apxinf_moe_edge_nvfp4_bindings_t* bindings);
 
+/* Single FP16 row with uniform expert input scales. The expert_ids and
+   expert_weights bindings point to writable router outputs on this path. */
+apxinf_status_t apxinf_moe_edge_nvfp4_routed_storage_f16(
+    apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t* spec,
+    const apxinf_moe_edge_nvfp4_bindings_t* bindings, const void* logits,
+    int renormalize);
+
 apxinf_status_t apxinf_moe_edge_nvfp4_expanded_storage_f16(
     apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t* spec,
     const apxinf_moe_edge_nvfp4_bindings_t* bindings);

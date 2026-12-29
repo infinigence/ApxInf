@@ -363,6 +363,15 @@ pub(crate) fn edge_nvfp4_workspace_size(
     let mut bytes = 0usize;
     unsafe {
         status::check(abi::apxinf_moe_edge_nvfp4_workspace_size(&spec, &mut bytes))?;
+        // Both storage types use this allocation API. Their layouts can differ.
+        let mut fp16_spec = spec;
+        fp16_spec.dtype = dtype(DType::F16)?;
+        let mut fp16_bytes = 0usize;
+        status::check(abi::apxinf_moe_edge_nvfp4_workspace_size_storage_f16(
+            &fp16_spec,
+            &mut fp16_bytes,
+        ))?;
+        bytes = bytes.max(fp16_bytes);
     }
     Ok(bytes)
 }
@@ -1119,7 +1128,7 @@ pub(crate) fn normalize_nvfp4_experts(
 /// Fixed operators never read tensor contents during normalization. Validate
 /// physical storage intervals so safe callers cannot alias read-only inputs
 /// with outputs, including two differently-shaped views of one allocation.
-fn validate_aliases(ctx: &CudaContext, inputs: &[&Tensor], outputs: &[&Tensor]) -> Result<()> {
+pub(crate) fn validate_aliases(ctx: &CudaContext, inputs: &[&Tensor], outputs: &[&Tensor]) -> Result<()> {
     let interval = |tensor: &Tensor| -> Result<(usize, usize)> {
         if tensor.device() != apxinf_core::Device::Cuda(ctx.device_id()) {
             return Err(invalid("routed MoE tensors must be on the context device"));

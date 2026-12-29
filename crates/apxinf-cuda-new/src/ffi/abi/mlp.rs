@@ -189,6 +189,7 @@ unsafe extern "C" {
         k: i64,
         stream: CudaStream,
     ) -> i32;
+    pub(crate) fn apxinf_rms_norm_static_fp8_f16(input:*const c_void,weight:*const c_void,output:*mut c_void,fp8:*mut c_void,eps:f32,input_scale:f32,stream:CudaStream)->i32;
     pub(crate) fn apxinf_fp8_gemv_storage_f16(
         weight: *const c_void,
         activation: *const c_void,
