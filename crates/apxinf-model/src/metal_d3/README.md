@@ -4,14 +4,18 @@ This Metal port of the d3 decision family owns package interpretation, the
 forward composition and its compiled profiles. It calls safe `apxinf-mlx` array
 operations, without Python or an external model provider. It is registered as
 `metal_d3`; a `d3-code-readout-v1` package detects as `d3` and resolves here on
-`Device::Metal`. Target: `vllm-sr/d3-lite` (Qwen3.5-0.8B backbone), BF16 as
-stored, batch one, Apple Silicon macOS.
+`Device::Metal`. Both packages use BF16 weights and batch size one on Apple silicon.
 
-`config.rs` admits only the d3-lite geometry: hidden 1024, 24 layers (18 Gated
-DeltaNet, 6 full attention, every fourth), the 255-code FP32 readout with unit
-temperature, non-causal full attention, and the package manifest's parameter
-counts. Other geometry, including d3-mini, is rejected with the offending field.
-`weights.rs` checks every `language_model.*`, `visual.*` and readout tensor.
+| Package | Hidden width | Gated DeltaNet layers | Full attention layers | Inputs |
+| --- | ---: | ---: | ---: | --- |
+| `vllm-sr/d3-lite` | 1024 | 18 | 6 | Text or text with one image |
+| `vllm-sr/d3-mini` | 2560 | 24 | 8 | Text only |
+
+Every fourth layer uses noncausal full attention. Both packages use a 255-code FP32 readout with unit temperature.
+The loader checks the package identity, layer schedule, manifest counts and shapes of all loaded weights.
+Mini uses the Qwen3.5-4B revision `851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a`.
+It keeps the text weights in memory and skips the vision weights.
+Its runtime reports `TEXT_ONLY` and rejects image requests.
 
 `auto` and `bf16` select the same composition. CUDA tuning, calibration,
 synthetic weights and auxiliary assets are rejected.
@@ -24,7 +28,7 @@ candidate count. The runtime scores the first `candidate_count` package codes
 with a masked FP32 softmax at the last position. There is no decode and no KV
 cache.
 
-An image request passes one still image through `DecisionInput::with_vision`
+A d3-lite image request passes one still image through `DecisionInput::with_vision`
 (`pixel_values [N, 1536]`, `grid_thw [[1, h, w]]`). `preprocess.rs` reproduces
 the checkpoint processor from decoded RGB: `smart_resize` with Python
 round-half-even, PyTorch's int16 bicubic resize, `(u8 - 127.5) / 127.5` and
@@ -60,7 +64,7 @@ must bound it, as `examples/d3_decision_index.rs` does with
 
 ## Device tests
 
-The ignored tests run on an Apple Metal GPU with the real package:
+The first two tests accept either package on an Apple Metal GPU. Use d3-lite for the image tests.
 
 | Test | Inputs |
 | --- | --- |

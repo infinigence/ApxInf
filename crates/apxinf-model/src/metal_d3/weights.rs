@@ -1,4 +1,4 @@
-//! d3-lite checkpoint loading: `language_model.*` BF16 backbone tensors, the
+//! D3 checkpoint loading: `language_model.*` BF16 backbone tensors, the
 //! FP32 `readout.safetensors` matrix, and the `visual.*` vision tower, mapped
 //! into the Metal port's own typed weight trees.
 //!
@@ -175,7 +175,7 @@ impl Take {
 }
 
 impl Weights {
-    /// Loads every text tensor of the d3-lite package. The caller supplies a
+    /// Loads every text tensor of the D3 package. The caller supplies a
     /// validated [`Geometry`]; shapes below are derived from it so a geometry
     /// change cannot silently reuse the wrong layout.
     pub fn load(geometry: Geometry, stream: &Stream, checkpoint: &Path) -> Result<Self> {
@@ -184,7 +184,7 @@ impl Weights {
         let readout_file = checkpoint.join("readout.safetensors");
         if !readout_file.is_file() {
             return Err(Error::Other(format!(
-                "d3-lite checkpoint is missing {}",
+                "D3 checkpoint is missing {}",
                 readout_file.display()
             )));
         }
@@ -195,7 +195,7 @@ impl Weights {
         })?;
         let mut take = Take {
             map,
-            what: "d3-lite Metal checkpoint",
+            what: "D3 Metal checkpoint",
         };
         let hidden = geometry.hidden;
         let inter = geometry.intermediate;
@@ -283,7 +283,7 @@ impl VisionWeights {
         let map = apxinf_mlx::load_safetensors(stream, &files, |name| name.starts_with("visual."))?;
         let mut take = Take {
             map,
-            what: "d3-lite Metal vision checkpoint",
+            what: "D3 Metal vision checkpoint",
         };
         let hidden = vision.hidden;
         let patch_dim = 3 * vision.temporal_patch * vision.patch * vision.patch;

@@ -1,11 +1,10 @@
-//! d3-lite package configuration: checkpoint identity, backbone geometry and
+//! D3 package configuration: checkpoint identity, backbone geometry and
 //! the FP32 255-code readout contract.
 //!
 //! This module is the Metal port's own copy of the checkpoint contract. It
 //! intentionally does not import the CUDA-only `d3` family: backend-native
 //! ports are self-contained (see `doc/model-layer-architecture.md`, "Where
-//! backend-native model code lives"). The port runs the d3-lite geometry only;
-//! d3-mini and other Qwen3.5 hybrids fail at load time with a named field.
+//! backend-native model code lives"). Only the lite and mini packages qualify.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -55,6 +54,10 @@ pub struct Geometry {
 }
 
 impl Geometry {
+    pub(super) fn is_mini(self) -> bool {
+        self.hidden == 2_560
+    }
+
     pub fn key_dim(self) -> usize {
         self.k_heads * self.k_dim
     }
@@ -82,7 +85,7 @@ impl Geometry {
     }
 }
 
-/// The exact d3-lite package this port accepts.
+/// A validated D3 package.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub geometry: Geometry,
@@ -174,15 +177,13 @@ impl Config {
         manifest: Manifest,
         processor_file: PreprocessorConfig,
     ) -> Result<Self> {
-        let invalid = |message: String| Error::Other(format!("d3-lite config: {message}"));
+        let invalid = |message: String| Error::Other(format!("D3 config: {message}"));
         if checkpoint.architectures.as_slice() != ["Qwen3_5Model"]
             || checkpoint.dtype != BACKBONE_DTYPE
             || checkpoint.model_type != "qwen3_5"
             || !checkpoint.tie_word_embeddings
         {
-            return Err(invalid(
-                "unsupported d3-lite backbone identity or dtype".into(),
-            ));
+            return Err(invalid("unsupported D3 backbone identity or dtype".into()));
         }
         let text = &checkpoint.text_config;
         let geometry = Geometry {
@@ -205,6 +206,9 @@ impl Config {
             max_positions: text.max_position_embeddings,
         };
         Self::validate_text(text, geometry)?;
+        if checkpoint.vision_config.num_heads == 0 {
+            return Err(invalid("vision requires at least one head".into()));
+        }
         let vision = VisionContract {
             depth: checkpoint.vision_config.depth,
             hidden: checkpoint.vision_config.hidden_size,
@@ -220,10 +224,9 @@ impl Config {
             num_grid_per_side: (checkpoint.vision_config.num_position_embeddings as f64).sqrt()
                 as usize,
             rope_theta: checkpoint.vision_config.rope_parameters.rope_theta,
-            // 153 tensors: 12 blocks x 12 + merger 6 + patch embed 2 + pos embed 1.
-            tensors: 153,
+            tensors: if geometry.is_mini() { 297 } else { 153 },
         };
-        Self::validate_vision(&checkpoint.vision_config, vision)?;
+        Self::validate_vision(&checkpoint.vision_config, vision, geometry)?;
         let preprocessor = PreprocessorContract {
             min_pixels: IMAGE_MIN_PIXELS,
             max_pixels: IMAGE_MAX_PIXELS,
@@ -244,6 +247,18 @@ impl Config {
             geometry,
         )?;
         Self::validate_decision(&decision)?;
+        if geometry.is_mini()
+            && (decision.base_model != "Qwen/Qwen3.5-4B"
+                || decision.revision != "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a"
+                || decision
+                    .token_ids
+                    .iter()
+                    .any(|&id| id as usize >= geometry.vocab))
+        {
+            return Err(invalid(
+                "unsupported d3-mini decision identity or code token".into(),
+            ));
+        }
         let codes = decision.codes;
         let token_ids = decision.token_ids;
         let temperature = decision.temperature;
@@ -268,17 +283,21 @@ impl Config {
     }
 
     fn validate_text(text: &TextConfig, geometry: Geometry) -> Result<()> {
-        let invalid = |message: String| Error::Other(format!("d3-lite config: {message}"));
-        // The d3-lite backbone (vllm-sr/d3-lite): Qwen3.5-0.8B geometry.
-        let exact = geometry.hidden == 1_024
-            && geometry.intermediate == 3_584
-            && geometry.layers == 24
-            && geometry.q_heads == 8
-            && geometry.kv_heads == 2
-            && geometry.head_dim == 256
+        let invalid = |message: String| Error::Other(format!("D3 config: {message}"));
+        let profile = (
+            geometry.hidden,
+            geometry.intermediate,
+            geometry.layers,
+            geometry.q_heads,
+            geometry.kv_heads,
+            geometry.v_heads,
+        );
+        let exact = matches!(
+            profile,
+            (1_024, 3_584, 24, 8, 2, 16) | (2_560, 9_216, 32, 16, 4, 32)
+        ) && geometry.head_dim == 256
             && geometry.full_attention_interval == 4
             && geometry.k_heads == 16
-            && geometry.v_heads == 16
             && geometry.k_dim == 128
             && geometry.v_dim == 128
             && geometry.conv_kernel == 4
@@ -290,10 +309,7 @@ impl Config {
             && text.tie_word_embeddings
             && text.layer_types.len() == geometry.layers;
         if !exact {
-            return Err(invalid(
-                "unsupported d3-lite text geometry (this Metal port runs the 0.8B d3-lite backbone only)"
-                    .into(),
-            ));
+            return Err(invalid("unsupported D3 text geometry".into()));
         }
         for (index, kind) in text.layer_types.iter().enumerate() {
             let expected = if geometry.is_attention(index) {
@@ -316,33 +332,41 @@ impl Config {
             || geometry.rope_dims != 64
         {
             return Err(invalid(
-                "unsupported d3-lite normalization or partial RoPE contract".into(),
+                "unsupported D3 normalization or partial RoPE contract".into(),
             ));
         }
         Ok(())
     }
 
-    fn validate_vision(vision: &VisionConfig, contract: VisionContract) -> Result<()> {
-        let invalid = |message: String| Error::Other(format!("d3-lite config: {message}"));
-        if vision.depth != 12
-            || vision.hidden_size != 768
-            || vision.intermediate_size != 3_072
-            || vision.num_heads != 12
-            || vision.out_hidden_size != 1_024
+    fn validate_vision(
+        vision: &VisionConfig,
+        contract: VisionContract,
+        geometry: Geometry,
+    ) -> Result<()> {
+        let invalid = |message: String| Error::Other(format!("D3 config: {message}"));
+        let expected = if geometry.is_mini() {
+            (24, 1_024, 4_096, 16)
+        } else {
+            (12, 768, 3_072, 12)
+        };
+        if (
+            vision.depth,
+            vision.hidden_size,
+            vision.intermediate_size,
+            vision.num_heads,
+        ) != expected
+            || vision.out_hidden_size != geometry.hidden
             || vision.patch_size != 16
             || vision.temporal_patch_size != 2
             || vision.spatial_merge_size != 2
             || vision.num_position_embeddings != 2_304
-            || contract.out_hidden != contract.hidden * 4 / 3
             || contract.head_dim != 64
             || contract.num_grid_per_side * contract.num_grid_per_side
                 != contract.num_position_embeddings
             || vision.rope_parameters.rope_theta != VISION_ROPE_THETA
             || vision.rope_parameters.rope_type != "axial"
         {
-            return Err(invalid(
-                "unsupported d3-lite vision tower geometry (qwen3_5_vision depth 12)".into(),
-            ));
+            return Err(invalid("unsupported D3 vision tower geometry".into()));
         }
         Ok(())
     }
@@ -352,7 +376,7 @@ impl Config {
         file: &PreprocessorConfig,
         vision: VisionContract,
     ) -> Result<()> {
-        let invalid = |message: String| Error::Other(format!("d3-lite config: {message}"));
+        let invalid = |message: String| Error::Other(format!("D3 config: {message}"));
         let size = &file.size;
         if file.patch_size != vision.patch
             || file.temporal_patch_size != vision.temporal_patch
@@ -363,9 +387,7 @@ impl Config {
             || contract.min_pixels != IMAGE_MIN_PIXELS
             || contract.max_pixels != IMAGE_MAX_PIXELS
         {
-            return Err(invalid(
-                "unsupported d3-lite image preprocessor contract".into(),
-            ));
+            return Err(invalid("unsupported D3 image preprocessor contract".into()));
         }
         for (name, value) in [
             ("image_mean", contract.image_mean),
@@ -382,7 +404,7 @@ impl Config {
         }
         if contract.image_mean != [0.5, 0.5, 0.5] || contract.image_std != [0.5, 0.5, 0.5] {
             return Err(invalid(
-                "the d3-lite preprocessor normalizes RGB with mean/std 0.5".into(),
+                "the D3 preprocessor normalizes RGB with mean/std 0.5".into(),
             ));
         }
         Ok(())
@@ -398,10 +420,10 @@ impl Config {
         end: u32,
         geometry: Geometry,
     ) -> Result<()> {
-        let invalid = |message: String| Error::Other(format!("d3-lite config: {message}"));
+        let invalid = |message: String| Error::Other(format!("D3 config: {message}"));
         if image != 248_056 || video != 248_057 || start != 248_053 || end != 248_054 {
             return Err(invalid(
-                "unsupported d3-lite multimodal token IDs (image 248056, vision_start 248053, \
+                "unsupported D3 multimodal token IDs (image 248056, vision_start 248053, \
                  vision_end 248054)"
                     .into(),
             ));
@@ -420,7 +442,7 @@ impl Config {
     }
 
     fn validate_decision(decision: &DecisionConfig) -> Result<()> {
-        let invalid = |message: String| Error::Other(format!("d3-lite config: {message}"));
+        let invalid = |message: String| Error::Other(format!("D3 config: {message}"));
         if decision.format_version != 1
             || decision.format_id != FORMAT_ID
             || decision.prompt != PROMPT
@@ -430,7 +452,7 @@ impl Config {
             || decision.max_length.is_some()
             || decision.temperature != 1.0
         {
-            return Err(invalid("unsupported d3-lite decision contract".into()));
+            return Err(invalid("unsupported D3 decision contract".into()));
         }
         if decision.codes.len() != CODES || decision.token_ids.len() != CODES {
             return Err(invalid(format!(
@@ -443,11 +465,11 @@ impl Config {
             || decision.token_ids.iter().collect::<HashSet<_>>().len() != CODES
         {
             return Err(invalid(
-                "d3-lite decision codes and token IDs must be unique".into(),
+                "D3 decision codes and token IDs must be unique".into(),
             ));
         }
         if decision.codes.iter().any(|code| code.is_empty()) {
-            return Err(invalid("d3-lite decision codes must be nonempty".into()));
+            return Err(invalid("D3 decision codes must be nonempty".into()));
         }
         Ok(())
     }
@@ -458,21 +480,27 @@ impl Config {
         token_ids: &[u32],
         geometry: Geometry,
     ) -> Result<()> {
-        let invalid = |message: String| Error::Other(format!("d3-lite config: {message}"));
+        let invalid = |message: String| Error::Other(format!("D3 config: {message}"));
+        let (name, counts) = if geometry.is_mini() {
+            (
+                "d3-mini",
+                (4_205_751_296, 333_514_240, 652_800, 4_539_918_336),
+            )
+        } else {
+            ("d3-lite", (752_393_024, 100_592_896, 261_120, 853_247_040))
+        };
+        let p = &manifest.parameters;
         if manifest.schema != "d3-package-manifest/1"
-            || manifest.model_name != "d3-lite"
-            || manifest.repo_id != "vllm-sr/d3-lite"
+            || manifest.model_name != name
+            || manifest.repo_id != format!("vllm-sr/{name}")
             || manifest.format_id != FORMAT_ID
             || manifest.prompt != PROMPT
             || manifest.attention_mode != ATTENTION_MODE
             || manifest.max_input_tokens.is_some()
             || manifest.identity.model_sha256.len() != 64
-            || manifest.parameters.text != 752_393_024
-            || manifest.parameters.vision != 100_592_896
-            || manifest.parameters.readout != 261_120
-            || manifest.parameters.loaded != 853_247_040
+            || (p.text, p.vision, p.readout, p.loaded) != counts
         {
-            return Err(invalid("unsupported d3-lite package manifest".into()));
+            return Err(invalid("unsupported D3 package manifest".into()));
         }
         if manifest.parameters.readout != (codes.len() * geometry.hidden) as u64 {
             return Err(invalid(
@@ -594,9 +622,7 @@ struct PreprocessorSize {
 
 fn float3_array(values: [f32; 3], name: &str) -> Result<[f32; 3]> {
     if values.iter().any(|value| !value.is_finite()) {
-        return Err(Error::Other(format!(
-            "d3-lite config: {name} must be finite"
-        )));
+        return Err(Error::Other(format!("D3 config: {name} must be finite")));
     }
     Ok(values)
 }
@@ -797,7 +823,63 @@ mod tests {
     }
 
     #[test]
-    fn rejects_the_d3_mini_geometry_with_the_offending_identity() {
+    fn mini_requires_matching_text_vision_and_manifest() {
+        let (checkpoint, decision, manifest, preprocessor) = package_json();
+        let mut package: CheckpointConfig = serde_json::from_str(&checkpoint).unwrap();
+        let mut decision: DecisionConfig = serde_json::from_str(&decision).unwrap();
+        let mut manifest: Manifest = serde_json::from_str(&manifest).unwrap();
+        let processor: PreprocessorConfig = serde_json::from_str(&preprocessor).unwrap();
+        let text = &mut package.text_config;
+        text.hidden_size = 2_560;
+        text.intermediate_size = 9_216;
+        text.num_hidden_layers = 32;
+        text.num_attention_heads = 16;
+        text.num_key_value_heads = 4;
+        text.linear_num_value_heads = 32;
+        text.layer_types.extend_from_within(..8);
+        decision.base_model = "Qwen/Qwen3.5-4B".into();
+        decision.revision = "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a".into();
+        let parse =
+            |checkpoint: &CheckpointConfig, decision: &DecisionConfig, manifest: &Manifest| {
+                Config::compose(
+                    checkpoint.clone(),
+                    decision.clone(),
+                    manifest.clone(),
+                    processor.clone(),
+                )
+            };
+        assert!(parse(&package, &decision, &manifest)
+            .unwrap_err()
+            .to_string()
+            .contains("vision"));
+        let tower = &mut package.vision_config;
+        tower.depth = 24;
+        tower.hidden_size = 1_024;
+        tower.intermediate_size = 4_096;
+        tower.num_heads = 16;
+        tower.out_hidden_size = 2_560;
+        assert!(parse(&package, &decision, &manifest)
+            .unwrap_err()
+            .to_string()
+            .contains("manifest"));
+        manifest.model_name = "d3-mini".into();
+        manifest.repo_id = "vllm-sr/d3-mini".into();
+        manifest.parameters = ManifestParameters {
+            text: 4_205_751_296,
+            vision: 333_514_240,
+            readout: 652_800,
+            loaded: 4_539_918_336,
+        };
+        let config = parse(&package, &decision, &manifest).unwrap();
+        assert!(config.geometry.is_mini());
+        assert_eq!(config.geometry.conv_dim(), 8_192);
+        assert_eq!(config.geometry.layers, 32);
+        decision.revision.clear();
+        assert!(parse(&package, &decision, &manifest).is_err());
+    }
+
+    #[test]
+    fn rejects_mixed_lite_and_mini_geometry() {
         let (checkpoint, decision, manifest, preprocessor) = package_json();
         let mut value: serde_json::Value = serde_json::from_str(&checkpoint).unwrap();
         value["text_config"]["hidden_size"] = serde_json::json!(2560);
@@ -809,7 +891,7 @@ mod tests {
         )
         .unwrap_err()
         .to_string();
-        assert!(error.contains("d3-lite text geometry"), "{error}");
+        assert!(error.contains("D3 text geometry"), "{error}");
     }
 
     #[test]
