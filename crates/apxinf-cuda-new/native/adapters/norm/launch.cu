@@ -739,6 +739,23 @@ cudaError_t launch_fixed_f16(const apxinf_norm_spec_t& spec,
       is_contract(spec, APXINF_NORM_OPERATION_FUSED_ADD_NORM,
                   APXINF_NORM_STATISTIC_LAYER,
                   APXINF_NORM_AFFINE_WEIGHT, APXINF_NORM_GATE_NONE)) {
+    const auto aligned = [](const void* p) {
+      return reinterpret_cast<uintptr_t>(p) % alignof(half2) == 0;
+    };
+    if (aligned(bindings.input) && aligned(bindings.bias) &&
+        aligned(bindings.residual) && aligned(bindings.weight) &&
+        aligned(bindings.norm_bias) && aligned(bindings.hidden) &&
+        aligned(bindings.normalized)) {
+      kernels::vision_bias_residual_layer_norm_half2<<<rows, 128, 0, stream>>>(
+          static_cast<const half2*>(bindings.input),
+          static_cast<const half2*>(bindings.bias),
+          static_cast<const half2*>(bindings.residual),
+          static_cast<const half2*>(bindings.weight),
+          static_cast<const half2*>(bindings.norm_bias),
+          static_cast<half2*>(bindings.hidden),
+          static_cast<half2*>(bindings.normalized), bindings.eps);
+      return cudaGetLastError();
+    }
     kernels::vision_bias_residual_layer_norm_f16<<<rows, 256, 0, stream>>>(
         static_cast<const half*>(bindings.input),
         static_cast<const half*>(bindings.bias),

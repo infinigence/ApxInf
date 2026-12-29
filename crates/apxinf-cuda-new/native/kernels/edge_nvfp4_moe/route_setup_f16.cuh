@@ -3,9 +3,9 @@
 #include <cfloat>
 namespace fused_route_producer {
 __device__ void route_top8_single_warp(const __half* __restrict__ logits,int* __restrict__ ids,float* __restrict__ weights,int tokens,bool renormalize){
- int token=blockIdx.x*(blockDim.x/32)+threadIdx.x/32,lane=threadIdx.x%32;if(token>=tokens)return;
+ constexpr int token=0; int lane=threadIdx.x%32;
  __shared__ float probabilities[1][256];
- int warp=threadIdx.x/32;float values[8],maximum=-FLT_MAX;uint32_t keys[8];
+ constexpr int warp=0;float values[8],maximum=-FLT_MAX;uint32_t keys[8];
  #pragma unroll
  for(int piece=0;piece<8;piece++){
   int expert=piece*32+lane;float value=__half2float(logits[token*256+expert]);values[piece]=value;unsigned bits=__half_as_ushort(logits[token*256+expert]);
@@ -37,24 +37,36 @@ __device__ void route_top8_single_warp(const __half* __restrict__ logits,int* __
 
 __global__ void fused_route_setup_kernel(const __half* logits,int* expert_ids,float* expert_weights,int tokens,int experts,int top_k,bool renormalize,const Storage* input,const float* expert_scales,int* permuted_idx,int* tile_group,int* tile_limit,int* num_tiles,uint32_t* output_fp4,uint8_t* output_sf){
  const int expert=threadIdx.x;
- if(expert<32)route_top8_single_warp(logits,expert_ids,expert_weights,1,renormalize);
-  __syncthreads();
+ // A single CTA covers all 256 experts plus the top-k warp. Only
+ // unconditional scale equality makes the packed input independent of IDs.
+ __shared__ int selected[8];
+ const float base_scale = expert_scales[0];
+ const bool uniform = !__syncthreads_or(
+     expert < 256 && __float_as_uint(expert_scales[expert]) != __float_as_uint(base_scale));
+ if (expert >= 256) {
+   route_top8_single_warp(logits,selected,expert_weights,1,renormalize);
+ } else if (uniform) {
+   quantize_row<8>(input,2048,base_scale,output_fp4,output_sf);
+ }
+ __syncthreads();
+ if (expert >= 256) return;
   if(expert<8){
-    const int id=expert_ids[expert];int rank=0;
+    const int id=selected[expert];expert_ids[expert]=id;int rank=0;
     #pragma unroll
-    for(int slot=0;slot<8;slot++)rank+=expert_ids[slot]<id;
+    for(int slot=0;slot<8;slot++)rank+=selected[slot]<id;
     tile_group[rank]=id;tile_limit[rank]=rank*128+1;permuted_idx[rank*128]=expert;
     if(expert==0)num_tiles[0]=8;
   }
+  if (uniform) return;
   const int lane=threadIdx.x&31;
-  const float global=expert_scales[expert_ids[lane&7]];
+  const float global=expert_scales[selected[lane&7]];
   const unsigned bits=__float_as_uint(global);
   const unsigned first=__shfl_sync(0xffffffff,bits,0);
   const bool same=__all_sync(0xffffffff,bits==first);
   if(same)quantize_row<8>(input,2048,__uint_as_float(first),output_fp4,output_sf);
   else {
     const int slot=threadIdx.x/32;
-    const float global_scale=expert_scales[expert_ids[slot]];
+    const float global_scale=expert_scales[selected[slot]];
     const float inverse_global=1.f/fmaxf(global_scale,kSfScaleEpsilon);
     for(int column=lane;column<256;column+=32){
       const Bf16Vector vector=*reinterpret_cast<const Bf16Vector*>(input+column*8);

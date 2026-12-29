@@ -164,6 +164,7 @@ pub fn qwen35_gdn_decode(ctx: &CudaContext, args: &Qwen35GdnDecodeArgs<'_>) -> R
         &args.state,
         &args.scratch,
         None,
+        None,
     )
 }
 
@@ -173,6 +174,19 @@ pub fn qwen35_gdn_decode_quantized(
     args: &Qwen35GdnDecodeArgs<'_>,
     quantized: &Tensor,
     input_scale: f32,
+) -> Result<()> {
+    qwen35_gdn_decode_quantized_with_z(ctx, args, quantized, input_scale, None)
+}
+
+/// With a deferred Z projection, capture it alongside the independent recurrent
+/// update. The caller owns the projection and must supply disjoint Z storage
+/// and read-only inputs retained for the lifetime of the graph.
+pub fn qwen35_gdn_decode_quantized_with_z(
+    ctx: &CudaContext,
+    args: &Qwen35GdnDecodeArgs<'_>,
+    quantized: &Tensor,
+    input_scale: f32,
+    project_z: Option<&dyn Fn() -> Result<()>>,
 ) -> Result<()> {
     validate_decode(ctx, args)?;
     if args.projected_qkv.dtype() != DType::F16
@@ -200,6 +214,7 @@ pub fn qwen35_gdn_decode_quantized(
         &args.state,
         &args.scratch,
         Some((quantized, input_scale)),
+        project_z,
     )
 }
 
@@ -805,6 +820,7 @@ fn qwen35_gdn_prefill_impl(
             &args.state,
             &scratch,
             None,
+            None,
         )?;
         if let Some(checkpoints) = args.checkpoints.as_ref() {
             let conv = row_view(
@@ -892,16 +908,16 @@ fn try_decode_conv_norm_gates(
     Ok(true)
 }
 
-fn run_decode(
+fn run_recurrence(
     ctx: &CudaContext,
     projected_qkv: &Tensor,
-    z: &Tensor,
     a: &Tensor,
     b: &Tensor,
     weights: &Qwen35GdnCoreWeights<'_>,
     state: &Qwen35GdnState<'_>,
     scratch: &Qwen35GdnDecodeScratch<'_>,
-    quantized: Option<(&Tensor, f32)>,
+    quantized: bool,
+    core_output: &Tensor,
 ) -> Result<()> {
     let storage = super::mlp::storage_dtype(projected_qkv)?;
     let q = element_view(
@@ -922,7 +938,7 @@ fn run_decode(
         vec![QWEN35_GDN_VALUE_HEADS, QWEN35_GDN_HEAD_DIM],
         storage,
     )?;
-    if quantized.is_none()
+    if !quantized
         || !try_decode_conv_norm_gates(ctx, projected_qkv, a, b, weights, state, scratch)?
     {
         let conv_weight = conv_weight_view(weights.conv)?;
@@ -956,12 +972,6 @@ fn run_decode(
             scratch.beta,
         )?;
     }
-    let core_output = element_view(
-        scratch.core_output,
-        0,
-        vec![QWEN35_GDN_VALUE_HEADS, QWEN35_GDN_HEAD_DIM],
-        storage,
-    )?;
     gdn_recurrent_step(
         ctx,
         state.recurrent,
@@ -970,9 +980,44 @@ fn run_decode(
         &v,
         scratch.decay,
         scratch.beta,
-        &core_output,
+        core_output,
         QWEN35_GDN_KEY_HEADS,
+    )
+}
+
+fn run_decode(
+    ctx: &CudaContext,
+    projected_qkv: &Tensor,
+    z: &Tensor,
+    a: &Tensor,
+    b: &Tensor,
+    weights: &Qwen35GdnCoreWeights<'_>,
+    state: &Qwen35GdnState<'_>,
+    scratch: &Qwen35GdnDecodeScratch<'_>,
+    quantized: Option<(&Tensor, f32)>,
+    project_z: Option<&dyn Fn() -> Result<()>>,
+) -> Result<()> {
+    let storage = super::mlp::storage_dtype(projected_qkv)?;
+    let core_output = element_view(
+        scratch.core_output,
+        0,
+        vec![QWEN35_GDN_VALUE_HEADS, QWEN35_GDN_HEAD_DIM],
+        storage,
     )?;
+    let recur = || {
+        run_recurrence(
+            ctx, projected_qkv, a, b, weights, state, scratch,
+            quantized.is_some(), &core_output,
+        )
+    };
+    if let Some(project) = project_z {
+        if !crate::capture_independent(ctx, &mut (), |_| recur(), |_| project())? {
+            project()?;
+            recur()?;
+        }
+    } else {
+        recur()?;
+    }
     let z = element_view(
         z,
         0,

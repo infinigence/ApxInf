@@ -668,7 +668,7 @@ void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
 #if APXINF_MOE_FP16
   if (router_logits) {
     if (spec.tokens != 1 || !supports_decode_setup_prefix(spec)) throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "invalid fused router geometry");
-    fused_route_producer::fused_route_setup_kernel<<<1,256,0,stream>>>(router_logits,const_cast<int32_t*>(bindings.expert_ids),const_cast<float*>(bindings.expert_weights),1,256,8,renormalize,
+    fused_route_producer::fused_route_setup_kernel<<<1,288,0,stream>>>(router_logits,const_cast<int32_t*>(bindings.expert_ids),const_cast<float*>(bindings.expert_weights),1,256,8,renormalize,
         static_cast<const Storage*>(bindings.input),bindings.input_global_scale,permutation,tile_group,tile_limit,num_tiles,input_fp4,input_sf);
   } else
 #endif
