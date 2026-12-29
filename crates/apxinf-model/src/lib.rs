@@ -48,6 +48,8 @@ pub mod metal_qwen3;
 #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
 pub mod metal_qwen_image;
 #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+mod metal_minimax_h3;
+#[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
 pub mod metal_qwen3_tts;
 #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
 mod mlx_decode;
@@ -88,7 +90,7 @@ pub use decision::{
 };
 pub use debug::{DebugCapture, DebugConfig};
 pub use image::{GeneratedImage, ImageRequest, ImageRuntime};
-pub use video::{GeneratedVideo, VideoRequest, VideoRuntime};
+pub use video::{FrameConditionedVideo, GeneratedVideo, VideoRequest, VideoRuntime};
 pub use tts_trait::{
     GeneratedAudio, GptSovitsInputs, PreparedTts, Qwen3TtsBaseInputs, TtsCacheConfig, TtsCacheInfo,
     TtsContract, TtsExtension, TtsRequest, TtsRequestSpec, TtsTrait, TtsSampling, TtsSpec,

@@ -3,6 +3,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=MLX_ROOT");
     println!("cargo:rerun-if-changed=native/bridge.cpp");
     println!("cargo:rerun-if-changed=native/bridge.h");
+    println!("cargo:rerun-if-changed=native/mps_graph.mm");
+    println!("cargo:rerun-if-changed=native/mps_graph.h");
     println!("cargo:rerun-if-changed=native/signpost.c");
     if env::var_os("CARGO_FEATURE_SIGNPOST").is_some()
         && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
@@ -50,8 +52,19 @@ fn main() {
     cc::Build::new()
         .cpp(true)
         .std("c++20")
+        .file("native/mps_graph.mm")
+        .flag("-fobjc-arc")
+        .flag("-fvisibility=hidden")
+        .compile("apxinf_mps_graph");
+    for framework in ["Foundation", "Metal", "MetalPerformanceShaders", "MetalPerformanceShadersGraph"] {
+        println!("cargo:rustc-link-lib=framework={framework}");
+    }
+    cc::Build::new()
+        .cpp(true)
+        .std("c++20")
         .file("native/bridge.cpp")
         .include(root.join("include"))
+        .include(root.join("include/metal_cpp"))
         .flag("-fvisibility=hidden")
         .compile("apxinf_mlx_bridge");
     println!(
