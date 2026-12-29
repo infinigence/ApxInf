@@ -33,7 +33,7 @@ use super::weights::{Attention, GatedDelta, Mixer, Mlp, VisionWeights, Weights};
 struct Parts {
     geometry: Geometry,
     weights: Weights,
-    vision: Vision,
+    vision: Option<Vision>,
     image_token_id: u32,
     video_token_id: u32,
     vision_merge: usize,
@@ -96,8 +96,42 @@ impl Model {
         vision_weights: VisionWeights,
         text_limits: ProfileLimits,
     ) -> Result<Self> {
+        Self::build(config, stream, weights, Some(vision_weights), text_limits)
+    }
+
+    pub(super) fn from_checkpoint(
+        config: &Config,
+        stream: Stream,
+        path: &std::path::Path,
+        limits: ProfileLimits,
+    ) -> Result<Self> {
+        let weights = Weights::load(config.geometry, &stream, path)?;
+        let vision = if config.geometry.is_mini() {
+            None
+        } else {
+            Some(VisionWeights::load(config.vision, &stream, path)?)
+        };
+        Self::build(config, stream, weights, vision, limits)
+    }
+
+    pub(super) fn supports_images(&self) -> bool {
+        self.parts.vision.is_some()
+    }
+
+    fn build(
+        config: &Config,
+        stream: Stream,
+        weights: Weights,
+        vision_weights: Option<VisionWeights>,
+        text_limits: ProfileLimits,
+    ) -> Result<Self> {
         let geometry = config.geometry;
-        let vision = Vision::new(config, stream.clone(), vision_weights)?;
+        if geometry.is_mini() == vision_weights.is_some() {
+            return Err(Error::Contract("only d3-lite accepts vision weights"));
+        }
+        let vision = vision_weights
+            .map(|w| Vision::new(config, stream.clone(), w))
+            .transpose()?;
         let parts = Rc::new(Parts {
             geometry,
             weights,
@@ -124,19 +158,17 @@ impl Model {
     fn validate(&self, token_ids: &[u32], count: usize) -> Result<()> {
         let geometry = self.parts.geometry;
         if token_ids.is_empty() {
-            return Err(Error::Other(
-                "d3-lite decision needs at least one token".into(),
-            ));
+            return Err(Error::Other("D3 decision needs at least one token".into()));
         }
         if token_ids.len() > geometry.max_positions || token_ids.len() > MAX_INPUT_TOKENS {
             return Err(Error::Other(format!(
-                "d3-lite decision length {} exceeds the admitted maximum {MAX_INPUT_TOKENS}",
+                "D3 decision length {} exceeds the admitted maximum {MAX_INPUT_TOKENS}",
                 token_ids.len()
             )));
         }
         if count == 0 || count > super::config::CODES {
             return Err(Error::Other(format!(
-                "d3-lite candidate count {count} is outside 1..={}",
+                "D3 candidate count {count} is outside 1..={}",
                 super::config::CODES
             )));
         }
@@ -146,7 +178,7 @@ impl Model {
             .find(|(_, token)| **token as usize >= geometry.vocab)
         {
             return Err(Error::Other(format!(
-                "d3-lite token ID {token} at position {position} is outside vocabulary {}",
+                "D3 token ID {token} at position {position} is outside vocabulary {}",
                 geometry.vocab
             )));
         }
@@ -159,7 +191,7 @@ impl Model {
             .map(|&token| {
                 i32::try_from(token).map_err(|_| {
                     Error::Other(format!(
-                        "d3-lite token ID {token} exceeds the embedding index range"
+                        "D3 token ID {token} exceeds the embedding index range"
                     ))
                 })
             })
@@ -181,7 +213,7 @@ impl Model {
             let compiled = Compiled::with_shapeless(&parts.stream, 1, false, move |inputs| {
                 let [ids, count] = inputs else {
                     return Err(Error::Contract(
-                        "d3-lite compiled forward takes ids and candidate count",
+                        "D3 compiled forward takes ids and candidate count",
                     ));
                 };
                 forward(&trace_parts, ids, count)
@@ -228,7 +260,7 @@ impl Model {
                 let compiled = Compiled::with_shapeless(&parts.stream, 1, false, move |inputs| {
                     let [ids, positions, count, features, run_start] = inputs else {
                         return Err(Error::Contract(
-                            "d3-lite compiled image forward takes ids, mrope positions, \
+                            "D3 compiled image forward takes ids, mrope positions, \
                                  candidate count, merged image features and the placeholder \
                                  run start",
                         ));
@@ -261,12 +293,15 @@ impl Model {
         token_ids: &[u32],
         count: usize,
     ) -> Result<Vec<f32>> {
+        let vision = self
+            .parts
+            .vision
+            .as_ref()
+            .ok_or(Error::Contract("d3-mini accepts text only"))?;
         self.validate(token_ids, count)?;
         let merge = self.parts.vision_merge;
         if merge == 0 {
-            return Err(Error::Contract(
-                "d3-lite vision merge size must be positive",
-            ));
+            return Err(Error::Contract("D3 vision merge size must be positive"));
         }
         let (positions, slots) = multimodal_layout(
             token_ids,
@@ -283,11 +318,10 @@ impl Model {
         let run_start = slots[0];
         if slots.windows(2).any(|window| window[1] != window[0] + 1) {
             return Err(Error::Other(
-                "d3-lite Metal supports one image per request; multiple images are not wired"
-                    .into(),
+                "D3 Metal supports one image per request; multiple images are not wired".into(),
             ));
         }
-        let features = self.parts.vision.forward(pixel_values, grids)?;
+        let features = vision.forward(pixel_values, grids)?;
         let features = features.reshape(&[1, image_tokens, self.parts.geometry.hidden])?;
         // A concrete input keeps the prepared profile replaying without
         // re-tracing, because preparation passed concrete zero arrays.
@@ -327,7 +361,7 @@ fn multimodal_layout(
 ) -> Result<(Vec<i32>, Vec<i32>)> {
     if grids.is_empty() {
         return Err(Error::Other(
-            "d3-lite image request needs at least one grid".into(),
+            "D3 image request needs at least one grid".into(),
         ));
     }
     let length = token_ids.len();
@@ -339,7 +373,7 @@ fn multimodal_layout(
     while index < length {
         if token_ids[index] == video_token_id {
             return Err(Error::Other(
-                "d3-lite Metal image path does not read video tokens; video is not wired".into(),
+                "D3 Metal image path does not read video tokens; video is not wired".into(),
             ));
         }
         let image_run = token_ids[index] == image_token_id;
@@ -350,14 +384,13 @@ fn multimodal_layout(
         if image_run {
             let [temporal, grid_h, grid_w] = *grids.get(grid_index).ok_or_else(|| {
                 Error::Other(format!(
-                    "d3-lite prompt has more image runs than grids ({grid_index} grids consumed)"
+                    "D3 prompt has more image runs than grids ({grid_index} grids consumed)"
                 ))
             })?;
             grid_index += 1;
             if temporal != 1 {
                 return Err(Error::Other(
-                    "d3-lite Metal vision runs still images (grid t = 1); video is not wired"
-                        .into(),
+                    "D3 Metal vision runs still images (grid t = 1); video is not wired".into(),
                 ));
             }
             let merged_h = grid_h as usize / merge;
@@ -365,12 +398,12 @@ fn multimodal_layout(
             let expected = merged_h * merged_w;
             if merged_h == 0 || merged_w == 0 {
                 return Err(Error::Other(format!(
-                    "d3-lite image grid [{temporal}, {grid_h}, {grid_w}] is smaller than one merge block"
+                    "D3 image grid [{temporal}, {grid_h}, {grid_w}] is smaller than one merge block"
                 )));
             }
             if end - index != expected {
                 return Err(Error::Other(format!(
-                    "d3-lite image run at position {index} holds {} placeholders, expected {expected} \
+                    "D3 image run at position {index} holds {} placeholders, expected {expected} \
                      for grid [{temporal}, {grid_h}, {grid_w}]",
                     end - index
                 )));
@@ -398,13 +431,13 @@ fn multimodal_layout(
     }
     if grid_index != grids.len() {
         return Err(Error::Other(format!(
-            "d3-lite prompt consumed {grid_index} image grids but the request passed {}",
+            "D3 prompt consumed {grid_index} image grids but the request passed {}",
             grids.len()
         )));
     }
     if slots.is_empty() {
         return Err(Error::Other(
-            "d3-lite image request found no image_token_id placeholders".into(),
+            "D3 image request found no image_token_id placeholders".into(),
         ));
     }
     let flat = positions.into_iter().flatten().collect();
@@ -415,7 +448,7 @@ fn read_probabilities(output: &Array, count: usize) -> Result<Vec<f32>> {
     let values = output.to_f32_vec()?;
     if values.len() != super::config::CODES {
         return Err(Error::Other(format!(
-            "d3-lite forward returned {} probabilities, expected {}",
+            "D3 forward returned {} probabilities, expected {}",
             values.len(),
             super::config::CODES
         )));
@@ -455,10 +488,10 @@ enum RopeMode<'a> {
 /// the result is exactly the masked softmax the reference produces.
 fn forward(parts: &Parts, ids: &Array, candidate_count: &Array) -> Result<Vec<Array>> {
     let [1, length] = *ids.shape() else {
-        return Err(Error::Contract("d3-lite ids must be [1, L]"));
+        return Err(Error::Contract("D3 ids must be [1, L]"));
     };
     if length == 0 {
-        return Err(Error::Contract("d3-lite ids must be nonempty"));
+        return Err(Error::Contract("D3 ids must be nonempty"));
     }
     let hidden = parts.weights.embed.take(ids, 0)?;
     let positions = Array::arange(&parts.stream, 0.0, length as f32, 1.0, MlxDType::I32)?
@@ -469,7 +502,7 @@ fn forward(parts: &Parts, ids: &Array, candidate_count: &Array) -> Result<Vec<Ar
 
 /// The whole image request graph: embedding lookup, the eager vision tower's
 /// merged tokens written over the single contiguous `image_token_id` run, the
-/// same 24-layer stack under mRoPE, and the FP32 255-code readout. `positions`
+/// same text stack under mRoPE, and the FP32 255-code readout. `positions`
 /// is `[3, L]` I32, `features` `[1, M, hidden]` BF16 and `run_start` `[1]` I32
 /// — MLX's dynamic `slice_update` takes one start index per axis, so the
 /// placeholders must form one contiguous run (the processor's expansion of a
@@ -483,30 +516,30 @@ fn image_forward(
     run_start: &Array,
 ) -> Result<Vec<Array>> {
     let [1, length] = *ids.shape() else {
-        return Err(Error::Contract("d3-lite ids must be [1, L]"));
+        return Err(Error::Contract("D3 ids must be [1, L]"));
     };
     let [3, position_length] = *positions.shape() else {
-        return Err(Error::Contract("d3-lite mrope positions must be [3, L]"));
+        return Err(Error::Contract("D3 mrope positions must be [3, L]"));
     };
     if position_length != length {
         return Err(Error::Other(format!(
-            "d3-lite mrope positions cover {position_length} tokens, ids cover {length}"
+            "D3 mrope positions cover {position_length} tokens, ids cover {length}"
         )));
     }
     let [1, image_tokens, hidden_width] = *features.shape() else {
         return Err(Error::Contract(
-            "d3-lite merged image features must be [1, M, hidden]",
+            "D3 merged image features must be [1, M, hidden]",
         ));
     };
     if hidden_width != parts.geometry.hidden {
         return Err(Error::Other(format!(
-            "d3-lite merged image features have width {hidden_width}, expected {}",
+            "D3 merged image features have width {hidden_width}, expected {}",
             parts.geometry.hidden
         )));
     }
     if image_tokens == 0 || run_start.shape() != [1] {
         return Err(Error::Other(format!(
-            "d3-lite image scatter needs a nonempty feature run and a [1] start, got {:?} and {:?}",
+            "D3 image scatter needs a nonempty feature run and a [1] start, got {:?} and {:?}",
             features.shape(),
             run_start.shape()
         )));
@@ -525,7 +558,7 @@ fn image_forward(
     readout_tail(parts, &hidden, candidate_count)
 }
 
-/// The 24-layer stack under one rotary contract, ending at the final RMSNorm.
+/// The text stack under one rotary contract, ending at the final RMSNorm.
 /// The op order is shared by the text and image callables; only the rotary
 /// arguments differ.
 fn stack(parts: &Parts, mut hidden: Array, rope: &RopeMode<'_>) -> Result<Array> {
@@ -621,11 +654,11 @@ fn mrope_rotary(parts: &Parts, positions: &Array, length: usize) -> Result<(Arra
 /// the remaining features pass through untouched.
 fn mrope_apply(tensor: &Array, cos: &Array, sin: &Array, rotary: usize) -> Result<Array> {
     let [batch, heads, length, width] = *tensor.shape() else {
-        return Err(Error::Contract("d3-lite rotary input must be [B, H, L, D]"));
+        return Err(Error::Contract("D3 rotary input must be [B, H, L, D]"));
     };
     if rotary == 0 || rotary > width || rotary % 2 != 0 || cos.shape() != [length, rotary] {
         return Err(Error::Other(format!(
-            "d3-lite mrope needs even rotary width {rotary} ≤ {width} and cos/sin [{length}, {rotary}]"
+            "D3 mrope needs even rotary width {rotary} ≤ {width} and cos/sin [{length}, {rotary}]"
         )));
     }
     let active = tensor.slice_axis(3, 0, rotary)?;
@@ -735,7 +768,7 @@ fn attention_forward(
 ) -> Result<Array> {
     let geometry = parts.geometry;
     let [1, length, _] = *input.shape() else {
-        return Err(Error::Contract("d3-lite attention input must be [1, L, H]"));
+        return Err(Error::Contract("D3 attention input must be [1, L, H]"));
     };
     // One packed projection yields queries and the output gate: `[B, L, 2*heads*head_dim]`.
     let projected = project(input, &attention.q.weight)?.reshape(&[
@@ -887,18 +920,11 @@ mod tests {
     fn load_device_model(text_limits: ProfileLimits) -> Result<(Config, Stream, Model)> {
         let directory = std::env::var_os("APXINF_D3_CHECKPOINT")
             .map(std::path::PathBuf::from)
-            .expect("set APXINF_D3_CHECKPOINT to the d3-lite package directory");
+            .expect("set APXINF_D3_CHECKPOINT to the D3 package directory");
         let config = Config::from_dir(&directory)?;
         let stream = Stream::metal(0)?;
-        let weights = Weights::load(config.geometry, &stream, &directory)?;
-        let vision_weights = VisionWeights::load(config.vision, &stream, &directory)?;
-        let model = Model::new(
-            &config,
-            stream.clone(),
-            weights,
-            vision_weights,
-            text_limits,
-        )?;
+        let model = Model::from_checkpoint(&config, stream.clone(), &directory, text_limits)?;
+        assert_eq!(model.supports_images(), !config.geometry.is_mini());
         Ok((config, stream, model))
     }
 
@@ -910,6 +936,12 @@ mod tests {
     #[ignore = "requires APXINF_D3_CHECKPOINT and an Apple Metal GPU"]
     fn compiled_forward_matches_eager_replays_and_binds_changed_inputs() -> Result<()> {
         let (config, stream, mut model) = load_device_model(ProfileLimits::default())?;
+        if config.geometry.is_mini() {
+            assert!(matches!(
+                model.image_probabilities(&[], &[], &[1], 2),
+                Err(Error::Contract("d3-mini accepts text only"))
+            ));
+        }
         let count = config.codes.len();
         let tokens = 37usize;
         let first = vec![1u32; tokens];
@@ -1049,7 +1081,7 @@ mod tests {
 
         let checkpoint = std::env::var_os("APXINF_D3_CHECKPOINT")
             .map(std::path::PathBuf::from)
-            .expect("set APXINF_D3_CHECKPOINT to the d3-lite package directory");
+            .expect("set APXINF_D3_CHECKPOINT to the D3 package directory");
         let reference = std::env::var_os("APXINF_D3_VISION_REF")
             .map(std::path::PathBuf::from)
             .expect("set APXINF_D3_VISION_REF to the reference cases.json");
@@ -1115,7 +1147,12 @@ mod tests {
                 )));
             }
             let grids = [[case.grid_thw[0], case.grid_thw[1], case.grid_thw[2]]];
-            let native_stages = model.parts.vision.forward_stages(&pixels, &grids)?;
+            let native_stages = model
+                .parts
+                .vision
+                .as_ref()
+                .unwrap()
+                .forward_stages(&pixels, &grids)?;
             let stages = stage_index.get(&case.id);
             let mut case_worst = 0.0f64;
             println!("{}: grid={grids:?}", case.id);
@@ -1205,7 +1242,7 @@ mod tests {
 
         let checkpoint = std::env::var_os("APXINF_D3_CHECKPOINT")
             .map(std::path::PathBuf::from)
-            .expect("set APXINF_D3_CHECKPOINT to the d3-lite package directory");
+            .expect("set APXINF_D3_CHECKPOINT to the D3 package directory");
         let reference = std::env::var_os("APXINF_D3_VISION_REF")
             .map(std::path::PathBuf::from)
             .expect("set APXINF_D3_VISION_REF to the reference cases.json");
@@ -1233,7 +1270,7 @@ mod tests {
             .decision_model_mut()
             .map_err(|error| Error::Other(error.to_string()))?
         else {
-            return Err(Error::Contract("d3-lite loads as a code decision model"));
+            return Err(Error::Contract("D3 loads as a code decision model"));
         };
 
         let mut worst = 0.0f32;

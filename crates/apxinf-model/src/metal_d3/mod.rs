@@ -3,11 +3,10 @@
 //!
 //! The port is independent of the CUDA `d3` module at `src/d3/`: it copies the
 //! package contract it needs (see `doc/model-layer-architecture.md`, "Where
-//! backend-native model code lives") and admits only the d3-lite geometry.
+//! backend-native model code lives"). It supports d3-lite and d3-mini.
 //!
-//! Text requests run `language_model.*` (24 layers, 18 GatedDeltaNet + 6
-//! non-causal full attention) and the FP32 255-code readout, one compiled
-//! forward per request, no decode and no KV cache. Image requests add
+//! Text requests run `language_model.*` and the FP32 255-code readout in one
+//! compiled forward without decode or KV cache. Only d3-lite image requests add
 //! `visual.*` (12 blocks + spatial merger), the checkpoint's
 //! resize/normalize/patchify contract, and the multimodal placeholder/mRoPE
 //! wiring for one still image. Video inputs are not wired. See `README.md`.
@@ -36,8 +35,6 @@ use crate::decision::{
 };
 use crate::llm_trait::LlmCapabilities;
 use crate::{LoadOptions, LoadedModel, ModelPrecision};
-
-use weights::VisionWeights;
 
 /// Device-independent option admission, checked before the checkpoint is read.
 /// One BF16 composition of the checkpoint as stored (`auto` selects it); no
@@ -87,9 +84,7 @@ pub fn load(
     let native = backend
         .as_any()
         .downcast_ref::<MlxBackend>()
-        .ok_or(Error::Contract(
-            "d3-lite Metal requires the native MLX backend",
-        ))?
+        .ok_or(Error::Contract("D3 Metal requires the native MLX backend"))?
         .clone();
     if native.device() != device {
         return Err(Error::DeviceMismatch {
@@ -98,13 +93,11 @@ pub fn load(
         });
     }
     if !path.is_dir() {
-        return Err(Error::Contract("d3-lite loads a checkpoint directory"));
+        return Err(Error::Contract("D3 loads a checkpoint directory"));
     }
     let config = Config::from_dir(path)?;
     let stream: Stream = native.stream().clone();
-    let weights = Weights::load(config.geometry, &stream, path)?;
-    let vision_weights = VisionWeights::load(config.vision, &stream, path)?;
-    let model = Model::new(&config, stream, weights, vision_weights, text_limits)?;
+    let model = Model::from_checkpoint(&config, stream, path, text_limits)?;
     Ok(LoadedModel::Decision(DecisionModel::Code(Box::new(
         D3Runner {
             codes: config.codes.clone(),
@@ -125,12 +118,19 @@ pub struct D3Runner {
 
 impl CodeDecisionRuntime for D3Runner {
     fn capabilities(&self) -> LlmCapabilities {
-        LlmCapabilities::VISION
+        if self.model.supports_images() {
+            LlmCapabilities::VISION
+        } else {
+            LlmCapabilities::TEXT_ONLY
+        }
     }
 
     fn decide(&mut self, input: DecisionInput<'_>) -> Result<DecisionOutput> {
         let count = input.candidate_count;
         let probabilities = if let Some(image) = input.image {
+            if !self.model.supports_images() {
+                return Err(Error::Contract("d3-mini accepts text only"));
+            }
             let pixels = image.pixel_values.to_f32_vec()?;
             self.model
                 .image_probabilities(&pixels, image.grid_thw, input.token_ids, count)?
@@ -139,13 +139,13 @@ impl CodeDecisionRuntime for D3Runner {
         };
         if probabilities.len() != count {
             return Err(Error::Other(format!(
-                "d3-lite decision returned {} probabilities for {count} candidates",
+                "D3 decision returned {} probabilities for {count} candidates",
                 probabilities.len()
             )));
         }
         if probabilities.iter().any(|value| !value.is_finite()) {
             return Err(Error::Other(
-                "d3-lite readout produced non-finite probabilities".into(),
+                "D3 readout produced non-finite probabilities".into(),
             ));
         }
         // First maximum wins, matching the package reference and the CUDA path.
