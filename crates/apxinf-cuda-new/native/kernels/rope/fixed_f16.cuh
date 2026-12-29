@@ -31,9 +31,9 @@ __global__ void rope_half_split_f16_kernel(
     uint32_t head_dim, uint32_t n_heads, uint32_t seq_len,
     float rope_theta, uint32_t pos_offset)
 {
-    uint32_t pair_idx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t seq_idx  = blockIdx.x;
     uint32_t head_idx = blockIdx.y;
-    uint32_t seq_idx  = blockIdx.z;
+    uint32_t pair_idx = blockIdx.z * blockDim.x + threadIdx.x;
     if (pair_idx >= head_dim / 2) return;
 
     uint32_t pos = seq_idx + pos_offset;
@@ -45,9 +45,9 @@ __global__ void rope_half_split_f16_kernel(
     float cosine;
     sincosf(angle, &sine, &cosine);
 
-    uint32_t base = seq_idx * n_heads * head_dim + head_idx * head_dim;
-    uint32_t first = base + pair_idx;
-    uint32_t second = base + head_dim / 2 + pair_idx;
+    size_t base = (static_cast<size_t>(seq_idx) * n_heads + head_idx) * head_dim;
+    size_t first = base + pair_idx;
+    size_t second = base + head_dim / 2 + pair_idx;
     float x0 = __half2float(input[first]);
     float x1 = __half2float(input[second]);
     output[first] = __float2half(x0 * cosine - x1 * sine);
