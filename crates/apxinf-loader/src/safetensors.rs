@@ -20,6 +20,9 @@ use apxinf_core::{DType, Device, Shape, Tensor};
 
 use crate::config::ModelConfig;
 
+mod rows;
+pub use rows::TensorRows;
+
 /// A raw tensor entry from the SafeTensors JSON header.
 #[derive(Debug, Deserialize)]
 struct TensorInfo {
