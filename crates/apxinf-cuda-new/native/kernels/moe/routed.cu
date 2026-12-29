@@ -902,6 +902,83 @@ apxinf_status_t moe_add_shared(
   });
 }
 
+__global__ void finish_norm(const __half2* __restrict__ expanded,
+    const __half2* __restrict__ shared,const __half* __restrict__ gates,
+    __half2* __restrict__ hidden,const __half2* __restrict__ weight,
+    __half2* __restrict__ normalized,float eps) {
+  __shared__ float partial[33];
+  int tid=threadIdx.x,token=blockIdx.x;
+  float logit=__half2float(gates[token]);
+  float gate=logit>=0.f?1.f/(1.f+expf(-logit)):expf(logit)/(1.f+expf(logit));
+  __half2 residual[2];
+  #pragma unroll
+  for(int j=0;j<2;j++){
+    int col=tid+j*512, idx=token*1024+col;
+    float a=0,b=0;
+    #pragma unroll
+    for(int s=0;s<8;s++){
+      float2 x=__half22float2(expanded[(token*8+s)*1024+col]);
+      a=__fadd_rn(a,x.x);b=__fadd_rn(b,x.y);
+    }
+    float2 sh=__half22float2(shared[idx]),old=__half22float2(hidden[idx]);
+    float2 route=__half22float2(__floats2half2_rn(a,b));
+    float2 combined=__half22float2(__floats2half2_rn(route.x+gate*sh.x,route.y+gate*sh.y));
+    residual[j]=__floats2half2_rn(old.x+combined.x,old.y+combined.y);
+    hidden[idx]=residual[j];
+  }
+  // Pair channels separated by 1024, then reproduce the original
+  // 32-lane FP32 tree. Each thread holds two adjacent virtual lanes.
+  float2 l=__half22float2(residual[0]),h=__half22float2(residual[1]);
+  float a=__fmaf_rn(h.x,h.x,__fmul_rn(l.x,l.x));
+  float b=__fmaf_rn(h.y,h.y,__fmul_rn(l.y,l.y));
+  #pragma unroll
+  for(int i=8;i>0;i>>=1){
+    a=__fadd_rn(a,__shfl_down_sync(~0u,a,i,16));
+    b=__fadd_rn(b,__shfl_down_sync(~0u,b,i,16));
+  }
+  if(!(tid&15))partial[tid>>4]=__fadd_rn(a,b);
+  __syncthreads();
+  if(tid<32){
+    float total=partial[tid];
+    #pragma unroll
+    for(int offset=16;offset>0;offset>>=1)
+      total=__fadd_rn(total,__shfl_down_sync(0xffffffffu,total,offset));
+    if(!tid)partial[32]=rsqrtf(__fadd_rn(__fmul_rn(total,1.f/2048),eps));
+  }
+  __syncthreads();
+  #pragma unroll
+  for(int j=0;j<2;j++){
+    int col=tid+j*512;
+    float2 r=__half22float2(residual[j]),w=__half22float2(weight[col]);
+    __half2 s=__floats2half2_rn(r.x*partial[32],r.y*partial[32]);
+    __half2 g=__floats2half2_rn(1.f+w.x,1.f+w.y);
+    normalized[token*1024+col]=__hmul2_rn(s,g);
+  }
+}
+
+extern "C" apxinf_status_t apxinf_moe_finish_norm_f16(
+    apxinf_runtime_t runtime, const apxinf_moe_combine_spec_t* spec,
+    const apxinf_moe_add_shared_bindings_t* b, const void* weight,
+    void* normalized, float epsilon) {
+  return apxinf::framework::abi_boundary([&] {
+    if (!runtime || !spec || !b || !weight || !normalized)
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "null MoE RMSNorm binding");
+    validate_combine_spec(*spec);
+    if (spec->dtype != APXINF_DTYPE_F16 || spec->hidden != 2048 ||
+        spec->top_k != 8 || spec->tokens > INT_MAX / 8192 ||
+        !b->routed_output || !b->shared_output || !b->shared_gate_logits || !b->output)
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "invalid MoE RMSNorm binding");
+    apxinf::framework::check_cuda(cudaSetDevice(runtime->device));
+    finish_norm<<<spec->tokens, 512, 0, reinterpret_cast<cudaStream_t>(b->stream)>>>(
+        static_cast<const __half2*>(b->routed_output),
+        static_cast<const __half2*>(b->shared_output),
+        static_cast<const __half*>(b->shared_gate_logits),
+        static_cast<__half2*>(b->output), static_cast<const __half2*>(weight),
+        static_cast<__half2*>(normalized), epsilon);
+    apxinf::framework::check_cuda(cudaGetLastError());
+  });
+}
+
 __global__ void reduce_shared_residual(const unsigned short* __restrict__ expanded,
  const __half* __restrict__ shared,const __half* __restrict__ gates,__half* __restrict__ output,int tokens){
  const size_t idx=size_t(blockIdx.x)*blockDim.x+threadIdx.x;if(idx>=size_t(tokens)*2048)return;

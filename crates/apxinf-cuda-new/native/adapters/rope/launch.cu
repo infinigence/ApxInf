@@ -432,6 +432,21 @@ cudaError_t launch_split(const apxinf_rope_spec_t& spec,
               head_dim,bindings.theta,static_cast<const float*>(bindings.rotation_table),stream);
         }
       }
+      if constexpr (std::is_same_v<T, __half>) {
+        const auto aligned = [](const void* p) {
+          return reinterpret_cast<uintptr_t>(p) % alignof(__half2) == 0;
+        };
+        if (q_heads == 16 && head_dim == 72 && bias != nullptr &&
+            aligned(qkv) && aligned(bias) && aligned(q) && aligned(kv_k) &&
+            aligned(kv_v)) {
+          kernels::split_qkv_axial_rope_f16_72<<<tokens, 288, 0, stream>>>(
+              reinterpret_cast<const __half2*>(qkv),
+              reinterpret_cast<const __half2*>(bias), bindings.position,
+              reinterpret_cast<__half2*>(q), reinterpret_cast<__half2*>(kv_k),
+              reinterpret_cast<__half2*>(kv_v), bindings.theta);
+          break;
+        }
+      }
       kernels::split_qkv_axial_rope<<<
             tokens, 256, static_cast<size_t>(head_dim) * sizeof(float), stream>>>(
             qkv, bias, bindings.position, q, kv_k, kv_v, tokens, q_heads,

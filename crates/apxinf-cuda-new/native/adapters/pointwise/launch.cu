@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <type_traits>
 #include "../../include/apxinf_cuda/pointwise.h"
 #include "../../framework/runtime_internal.h"
 #include "../../kernels/custom/pointwise_ops.h"
@@ -314,6 +315,20 @@ cudaError_t launch(const apxinf_pointwise_spec_t& spec,
       };
       if (sizeof(T) == 2 && cols % 8 == 0 && aligned(input) && aligned(output) &&
           (bias == nullptr || aligned(bias))) {
+        if constexpr (std::is_same_v<T, __half>) {
+          if (cols == 4304 && bias != nullptr && spec.bias_rounding &&
+              spec.activation == APXINF_POINTWISE_ACTIVATION_GELU) {
+            constexpr int threads = 128;
+            const int64_t blocks = (count / 8 + threads - 1) / threads;
+            if (blocks <= INT_MAX) {
+              kernels::vision_bias_gelu_f16<<<blocks, threads, 0, stream>>>(
+                  reinterpret_cast<const uint4*>(input),
+                  reinterpret_cast<const uint4*>(bias),
+                  reinterpret_cast<uint4*>(output), rows);
+              break;
+            }
+          }
+        }
         const int threads = std::min(kDirectThreads, ((cols / 8 + 31) / 32) * 32);
         kernels::bias_activation_rows8<T><<<std::min(rows, 4096), threads, 0, stream>>>(
             input, bias, output, rows, cols, static_cast<int>(spec.activation),

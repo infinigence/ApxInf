@@ -204,6 +204,14 @@ unsafe extern "C" {
         spec: *const CombineSpec,
         bindings: *const AddSharedBindings,
     ) -> i32;
+    pub(crate) fn apxinf_moe_finish_norm_f16(
+        runtime: Runtime,
+        spec: *const CombineSpec,
+        bindings: *const AddSharedBindings,
+        weight: *const c_void,
+        normalized: *mut c_void,
+        epsilon: f32,
+    ) -> i32;
     pub(crate) fn apxinf_moe_reduce_shared_residual(
         runtime: Runtime,
         spec: *const CombineSpec,

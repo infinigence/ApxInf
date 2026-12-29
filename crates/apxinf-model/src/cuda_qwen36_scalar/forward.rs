@@ -414,7 +414,7 @@ impl BaseMoeScratch {
         weights: &DeviceNvfp4Moe,
         input: &Tensor,
     ) -> Result<()> {
-        self.run_impl(ctx, weights, input, None)
+        self.run_impl(ctx, weights, input, None, None)
     }
 
     /// Add the rounded MoE result into a caller-owned residual.
@@ -436,10 +436,33 @@ impl BaseMoeScratch {
                 "MoE residual",
             )?;
             let mut residual = view(residual, vec![self.tokens, self.hidden], DType::F16)?;
-            self.run_impl(ctx, weights, input, Some(&mut residual))
+            self.run_impl(ctx, weights, input, Some(&mut residual), None)
         } else {
             self.run(ctx, weights, input)?;
             ops::add_into(ctx, &self.output, residual)
+        }
+    }
+
+    /// The normalized input is dead after the shared gate projection. Reuse
+    /// its storage for the next layer only after this MoE consumes it.
+    pub(super) fn prefill_residual_norm(
+        &mut self,
+        ctx: &CudaContext,
+        weights: &DeviceNvfp4Moe,
+        normalized: &Tensor,
+        residual: &Tensor,
+        next_weight: &Tensor,
+        epsilon: f32,
+    ) -> Result<()> {
+        if self.tokens > 4 && self.output.dtype() == DType::F16
+            && matches!(&weights.routed_experts, DeviceNvfp4RoutedExperts::Edge(_))
+        {
+            validate_tensor(residual, ctx, DType::F16, &[self.tokens, self.hidden], "MoE residual")?;
+            let mut hidden = view(residual, vec![self.tokens, self.hidden], DType::F16)?;
+            self.run_impl(ctx, weights, normalized, Some(&mut hidden), Some((next_weight, epsilon)))
+        } else {
+            self.run_add_residual(ctx, weights, normalized, residual)?;
+            ops::mlp::rms_norm(ctx, residual, next_weight, normalized, epsilon)
         }
     }
 
@@ -449,6 +472,7 @@ impl BaseMoeScratch {
         weights: &DeviceNvfp4Moe,
         input: &Tensor,
         mut residual: Option<&mut Tensor>,
+        next_norm: Option<(&Tensor, f32)>,
     ) -> Result<()> {
         let storage = self.output.dtype();
         self.validate(ctx, weights, input)?;
@@ -575,6 +599,20 @@ impl BaseMoeScratch {
                 self.scalar_projection_order,
             )?;
             let shared_gate_logits = view(&self.shared_gate_logits, vec![self.tokens], storage)?;
+            if let Some((weight, epsilon)) = next_norm {
+                return ops::routed_moe_finish_norm(
+                    ctx,
+                    RoutedMoeAddSharedArgs {
+                        routed_output: &routed_output,
+                        shared_output: &self.shared_output,
+                        shared_gate_logits: &shared_gate_logits,
+                        output: residual.ok_or_else(|| invalid("missing prefill residual"))?,
+                    },
+                    weight,
+                    input,
+                    epsilon,
+                );
+            }
             return (if expanded {
                 ops::routed_moe_reduce_shared_residual
             } else if residual.is_some() {

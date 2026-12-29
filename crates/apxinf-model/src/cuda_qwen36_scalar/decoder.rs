@@ -1500,6 +1500,10 @@ impl Qwen35Decoder {
             && decode_phases.is_none()
             && verify_phases.is_none()
             && gdn_checkpoints.is_none();
+        // Large FP16 prefill uses the scalar eight-route reduction. Produce
+        // the following layer's input norm there, keeping the final tail intact.
+        let pipeline_norm = fuse_prefill_residual && tokens >= 4096
+            && scratch.hidden.dtype() == DType::F16 && ctx.caps().sm == 110;
         for (layer_offset, (layer, resident)) in self
             .architecture
             .layers
@@ -1510,6 +1514,11 @@ impl Qwen35Decoder {
             if time_verify_layers && verify_phases.is_some() {
                 ctx.synchronize().map_err(Error::Cuda)?;
             }
+            let next_norm = if pipeline_norm {
+                weights.layers.get(layer_offset + 1).map(|w| &w.input_layernorm)
+            } else {
+                None
+            };
             let verify_layer_started = Instant::now();
             trace_hash("pre", layer.index, &scratch.hidden);
             if let Some(phases) = verify_phases {
@@ -1681,14 +1690,16 @@ impl Qwen35Decoder {
                                 .map_err(|error| layer_error(layer.index, "MoE tail", error))?;
                         }
                     } else {
-                        qwen35_rms_norm(
-                            ctx,
-                            &scratch.hidden,
-                            &resident.input_layernorm,
-                            &mut scratch.normalized,
-                            self.rms_norm_eps,
-                        )
-                        .map_err(|error| layer_error(layer.index, "input RMSNorm", error))?;
+                        if !pipeline_norm || layer_offset == 0 {
+                            qwen35_rms_norm(
+                                ctx,
+                                &scratch.hidden,
+                                &resident.input_layernorm,
+                                &mut scratch.normalized,
+                                self.rms_norm_eps,
+                            )
+                            .map_err(|error| layer_error(layer.index, "input RMSNorm", error))?;
+                        }
                         match phase {
                             DecoderPhase::Prefill => match checkpoints {
                                 Some(checkpoints) => scratch
@@ -1734,7 +1745,12 @@ impl Qwen35Decoder {
                                 .map_err(|error| layer_error(layer.index, "GDN residual", error))?;
                         }
                         trace_hash("gdn_res", layer.index, &scratch.hidden);
-                        let moe = if fuse_prefill_residual {
+                        let moe = if let Some(weight) = next_norm {
+                            scratch.moe.prefill_residual_norm(
+                                ctx, &resident.moe, &scratch.normalized, &scratch.hidden,
+                                weight, self.rms_norm_eps,
+                            )
+                        } else if fuse_prefill_residual {
                             run_moe_from_normalized(ctx, resident, scratch)
                         } else {
                             run_decode_moe_tail(ctx, resident, scratch, self.rms_norm_eps)
@@ -1747,14 +1763,16 @@ impl Qwen35Decoder {
                     MixerKind::FullAttention(geometry),
                     DeviceMixerWeights::FullAttention(full_attention),
                 ) => {
-                    qwen35_rms_norm(
-                        ctx,
-                        &scratch.hidden,
-                        &resident.input_layernorm,
-                        &mut scratch.normalized,
-                        self.rms_norm_eps,
-                    )
-                    .map_err(|error| layer_error(layer.index, "input RMSNorm", error))?;
+                    if !pipeline_norm || layer_offset == 0 {
+                        qwen35_rms_norm(
+                            ctx,
+                            &scratch.hidden,
+                            &resident.input_layernorm,
+                            &mut scratch.normalized,
+                            self.rms_norm_eps,
+                        )
+                        .map_err(|error| layer_error(layer.index, "input RMSNorm", error))?;
+                    }
                     attention
                         .run(
                             ctx,
@@ -1795,7 +1813,12 @@ impl Qwen35Decoder {
                             layer_error(layer.index, "attention MoE graph replay", error)
                         })?;
                     } else {
-                        let moe = if fuse_prefill_residual {
+                        let moe = if let Some(weight) = next_norm {
+                            scratch.moe.prefill_residual_norm(
+                                ctx, &resident.moe, &scratch.normalized, &scratch.hidden,
+                                weight, self.rms_norm_eps,
+                            )
+                        } else if fuse_prefill_residual {
                             run_moe_from_normalized(ctx, resident, scratch)
                         } else {
                             run_decode_moe_tail(ctx, resident, scratch, self.rms_norm_eps)

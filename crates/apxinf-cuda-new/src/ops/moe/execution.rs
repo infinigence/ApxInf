@@ -118,3 +118,45 @@ pub fn fused_routed_moe_concurrent_routed(ctx:&CudaContext,args:EdgeNvfp4MoeArgs
  normalized.storage.push(router.clone());
  launch::edge_nvfp4_routed(ctx,normalized,router,renormalize)
 }
+
+/// Update the FP16 residual and normalize its rounded value for the next mixer.
+pub fn routed_moe_finish_norm(
+    ctx: &CudaContext,
+    args: RoutedMoeAddSharedArgs<'_>,
+    weight: &apxinf_core::Tensor,
+    normalized: &apxinf_core::Tensor,
+    epsilon: f32,
+) -> Result<()> {
+    use crate::ffi::abi::{moe as abi, status};
+    use crate::ops::gemm::contracts::tensor_storage;
+    use apxinf_core::DType;
+
+    super::cuda_contracts::validate_aliases(
+        ctx,
+        &[args.routed_output, args.shared_output, args.shared_gate_logits, weight],
+        &[&*args.output, normalized],
+    )?;
+    let hidden = args.output.clone();
+    let args = super::cuda_contracts::normalize_reduce_shared_residual(ctx, args)?;
+    let rows = args.spec.tokens as usize;
+    let w = tensor_storage(ctx, weight, DType::F16, &[2048])?;
+    let y = tensor_storage(ctx, normalized, DType::F16, &[rows, 2048])?;
+    let b = &args.bindings;
+    let addresses = b.routed_output as usize | b.shared_output as usize
+        | b.output as usize | w.ptr() as usize | y.ptr() as usize;
+    if ctx.caps().sm != 110 || rows < 4096 || rows > i32::MAX as usize / 8192
+        || epsilon != 1.0e-6 || addresses & 15 != 0
+    {
+        launch::reduce_shared_residual(ctx, args)?;
+        return crate::ops::mlp::rms_norm(ctx, &hidden, weight, normalized, epsilon);
+    }
+    crate::workspace::validate_capture_target(ctx.device_id(), b.stream as usize)?;
+    for buffer in args.storage.iter().chain([&w, &y]) {
+        crate::workspace::retain_buffer(buffer);
+    }
+    unsafe {
+        status::check(abi::apxinf_moe_finish_norm_f16(
+            ctx.runtime(), &args.spec, b, w.ptr(), y.ptr(), epsilon,
+        ))
+    }
+}

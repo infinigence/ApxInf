@@ -734,6 +734,21 @@ cudaError_t launch_fixed_f16(const apxinf_norm_spec_t& spec,
         bindings.input, bindings.weight, bindings.norm_bias,
         bindings.normalized, rows, cols, bindings.eps, stream);
   }
+  if (cols == 1152 && bindings.bias != nullptr &&
+      spec.bias_order == APXINF_NORM_BIAS_ORDER_THEN_RESIDUAL &&
+      is_contract(spec, APXINF_NORM_OPERATION_FUSED_ADD_NORM,
+                  APXINF_NORM_STATISTIC_LAYER,
+                  APXINF_NORM_AFFINE_WEIGHT, APXINF_NORM_GATE_NONE)) {
+    kernels::vision_bias_residual_layer_norm_f16<<<rows, 256, 0, stream>>>(
+        static_cast<const half*>(bindings.input),
+        static_cast<const half*>(bindings.bias),
+        static_cast<const half*>(bindings.residual),
+        static_cast<const half*>(bindings.weight),
+        static_cast<const half*>(bindings.norm_bias),
+        static_cast<half*>(bindings.hidden),
+        static_cast<half*>(bindings.normalized), bindings.eps);
+    return cudaGetLastError();
+  }
   return launch<__half>(spec, bindings);
 }
 

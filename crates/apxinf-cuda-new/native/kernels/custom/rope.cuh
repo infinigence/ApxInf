@@ -291,6 +291,43 @@ __global__ void split_qkv_bias(const T* qkv, const T* bias, T* q, T* k, T* v,
   }
 }
 
+// One block covers a token. Each thread rotates two adjacent pairs in
+// both Q and K and copies four V channels. All row strides are even.
+__global__ void split_qkv_axial_rope_f16_72(
+    const __half2* qkv, const __half2* bias, const uint32_t* positions,
+    __half2* query, __half2* key, __half2* value, float theta) {
+  constexpr int width = 16 * 36;
+  const int token = blockIdx.x;
+  const int i = threadIdx.x;
+  const int pair = i % 18;
+  const int col = i / 18 * 36 + pair;
+  __shared__ float sine[36], cosine[36];
+  if (i < 36) {
+    const float position = static_cast<float>(positions[token * 2 + i / 18]);
+    const float frequency = powf(theta, -2.0f * static_cast<float>(pair) / 36);
+    sincosf(position * frequency, &sine[i], &cosine[i]);
+  }
+  __syncthreads();
+  const auto add_bias = [&](int c) {
+    const float2 x = __half22float2(qkv[token * (3 * width) + c]);
+    const float2 b = __half22float2(bias[c]);
+    return __floats2half2_rn(x.x + b.x, x.y + b.y);
+  };
+  const float2 s = make_float2(sine[2 * pair], sine[2 * pair + 1]);
+  const float2 c = make_float2(cosine[2 * pair], cosine[2 * pair + 1]);
+#pragma unroll
+  for (int proj = 0; proj < 2; ++proj) {
+    const int offset = proj * width + col;
+    const float2 x = __half22float2(add_bias(offset));
+    const float2 y = __half22float2(add_bias(offset + 18));
+    __half2* dst = (proj ? key : query) + token * width + col;
+    dst[0] = __floats2half2_rn(x.x * c.x - y.x * s.x, x.y * c.y - y.y * s.y);
+    dst[18] = __floats2half2_rn(x.x * s.x + y.x * c.x, x.y * s.y + y.y * c.y);
+  }
+  value[token * width + i] = add_bias(2 * width + i);
+  value[token * width + i + 288] = add_bias(2 * width + i + 288);
+}
+
 // Packed half-precision QKV split with height/width axial rotary positions.
 template <bool StagedFp32 = false, class T>
 __global__ void split_qkv_axial_rope(

@@ -408,13 +408,30 @@ fn bias_residual_layer_norm_into(
     numerics: ops::NormNumerics,
 ) -> Result<()> {
     if let Some(bias) = bias {
-        let mut add =
-            ops::PointwiseArgs::new(ops::PointwiseSemantic::BiasActivation, input, hidden);
-        add.bias = Some(bias);
-        ops::pointwise(ctx, add)?;
-    } else {
-        ops::copy_tensor(ctx, input, hidden)?;
+        use ops::norm::{fused_add_norm, Affine, BiasOrder, FusedAddNormArgs, NormKind};
+        return fused_add_norm(
+            ctx,
+            FusedAddNormArgs {
+                input,
+                bias: Some(bias),
+                residual,
+                gate: None,
+                hidden,
+                normalized: Some(normalized),
+                kind: NormKind::Layer,
+                affine: Affine::Weight {
+                    weight,
+                    bias: Some(norm_bias),
+                    offset: false,
+                },
+                quantized: None,
+                numerics,
+                bias_order: BiasOrder::BiasThenResidual,
+                eps,
+            },
+        );
     }
+    ops::copy_tensor(ctx, input, hidden)?;
     ops::add_into(ctx, residual, hidden)?;
     layer_norm_into(ctx, hidden, weight, norm_bias, normalized, eps, numerics)
 }

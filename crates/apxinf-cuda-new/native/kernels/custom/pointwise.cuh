@@ -207,6 +207,26 @@ __global__ void tanh_sigmoid_gate(const T* input, const T* secondary,
   }
 }
 
+// Qwen vision's 4304-wide MLP has 538 vectors per row. Flatten them
+// across rows so only the last CTA can be partial. Round before GELU.
+__global__ void vision_bias_gelu_f16(const uint4* input, const uint4* bias,
+                                     uint4* output, int rows) {
+  constexpr int vectors = 4304 / 8;
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= static_cast<int64_t>(rows) * vectors) return;
+  const uint4 x = input[i];
+  const uint4 b = bias[static_cast<unsigned>(i % vectors)];
+  uint4 y;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const float v = __half2float(reinterpret_cast<const __half*>(&x)[j]) +
+                    __half2float(reinterpret_cast<const __half*>(&b)[j]);
+    reinterpret_cast<__half*>(&y)[j] =
+        __float2half(gelu_tanh(__half2float(__float2half(v))));
+  }
+  output[i] = y;
+}
+
 // bias_activation for rows of whole 16-byte vectors: grid-stride over rows,
 // eight contiguous columns per thread, 32-bit column math. Each element is
 // computed by the same expression as bias_activation.
