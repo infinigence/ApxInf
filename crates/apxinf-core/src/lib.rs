@@ -37,6 +37,8 @@ pub enum Device {
     Dcu(usize),
     /// A MetaX GPU addressed through MXMACA.
     Maca(usize),
+    /// An Iluvatar CoreX GPU addressed through the CoreX runtime.
+    Iluvatar(usize),
     Metal(usize),
 }
 
@@ -44,7 +46,12 @@ impl Device {
     pub fn is_gpu(&self) -> bool {
         matches!(
             self,
-            Device::Cuda(_) | Device::Hip(_) | Device::Dcu(_) | Device::Maca(_) | Device::Metal(_)
+            Device::Cuda(_)
+                | Device::Hip(_)
+                | Device::Dcu(_)
+                | Device::Maca(_)
+                | Device::Iluvatar(_)
+                | Device::Metal(_)
         )
     }
 }
@@ -57,6 +64,7 @@ impl std::fmt::Display for Device {
             Device::Hip(id) => write!(f, "hip:{id}"),
             Device::Dcu(id) => write!(f, "dcu:{id}"),
             Device::Maca(id) => write!(f, "maca:{id}"),
+            Device::Iluvatar(id) => write!(f, "iluvatar:{id}"),
             Device::Metal(id) => write!(f, "metal:{id}"),
         }
     }

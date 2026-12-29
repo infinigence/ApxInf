@@ -1,4 +1,4 @@
-//! CPU FP32 vs CUDA or MACA, including eager vs graph regression on pinned inputs.
+//! CPU FP32 vs CUDA, MACA, or Iluvatar, including eager vs graph regression on pinned inputs.
 //! See tests/pi05_reference/README.md. Measurement mode never reports a passing gate.
 use apxinf_core::{Device, Tensor};
 use apxinf_model::{
@@ -42,7 +42,7 @@ struct Limits {
     max_abs: f64,
     eager_graph_max_abs: f64,
 }
-#[cfg(any(feature = "cuda", feature = "maca", test))]
+#[cfg(any(feature = "cuda", feature = "maca", feature = "iluvatar", test))]
 impl Limits {
     fn accepts_reference(&self, metrics: &serde_json::Value) -> bool {
         metrics["cosine"].as_f64().unwrap() >= self.min_cosine
@@ -77,7 +77,7 @@ fn verify(path: &Path, expected: &str) -> Result<()> {
     }
     Ok(())
 }
-#[cfg(any(feature = "cuda", feature = "maca", test))]
+#[cfg(any(feature = "cuda", feature = "maca", feature = "iluvatar", test))]
 fn metrics(actual: &[f32], expected: &[f32]) -> Result<serde_json::Value> {
     if actual.is_empty()
         || actual.len() != expected.len()
@@ -112,9 +112,9 @@ fn run(args: Vec<String>) -> Result<()> {
     if !["cpu", "bf16", "fp8_static", "int8_dynamic"].contains(&variant) {
         return Err("unsupported variant".into());
     }
-    #[cfg(not(any(feature = "cuda", feature = "maca")))]
+    #[cfg(not(any(feature = "cuda", feature = "maca", feature = "iluvatar")))]
     if variant != "cpu" {
-        return Err("GPU comparison requires the cuda or maca feature".into());
+        return Err("GPU comparison requires the cuda, maca, or iluvatar feature".into());
     }
     let mut measure = false;
     let mut calibration = None;
@@ -268,18 +268,18 @@ fn run(args: Vec<String>) -> Result<()> {
     report["tuning"] = serde_json::json!({"directory": tuning, "autotune": autotune});
     report["cpu_reference_sha256"] = serde_json::json!(digest(Path::new(&reference_path))?);
     let mut rows = Vec::new();
-    #[cfg(any(feature = "cuda", feature = "maca"))]
+    #[cfg(any(feature = "cuda", feature = "maca", feature = "iluvatar"))]
     let mut passed = true;
-    #[cfg(not(any(feature = "cuda", feature = "maca")))]
+    #[cfg(not(any(feature = "cuda", feature = "maca", feature = "iluvatar")))]
     let passed = true;
     if variant == "cpu" {
         for (case, actions) in manifest.cases.iter().zip(&expected) {
             rows.push(serde_json::json!({"name":case.name, "actions": actions}));
         }
     } else {
-        #[cfg(not(any(feature = "cuda", feature = "maca")))]
-        return Err("GPU comparison requires the cuda or maca feature".into());
-        #[cfg(any(feature = "cuda", feature = "maca"))]
+        #[cfg(not(any(feature = "cuda", feature = "maca", feature = "iluvatar")))]
+        return Err("GPU comparison requires the cuda, maca, or iluvatar feature".into());
+        #[cfg(any(feature = "cuda", feature = "maca", feature = "iluvatar"))]
         {
             use apxinf_model::{ExecutionMode, ExecutionPolicy, PreparationStatus};
             // Keep the existing CUDA regression lanes unchanged in combined builds.
@@ -287,6 +287,8 @@ fn run(args: Vec<String>) -> Result<()> {
             let (device, to_cpu) = (Device::Cuda(0), apxinf_cuda_new::transfers::to_cpu);
             #[cfg(all(feature = "maca", not(feature = "cuda")))]
             let (device, to_cpu) = (Device::Maca(0), apxinf_maca::to_cpu);
+            #[cfg(all(feature = "iluvatar", not(any(feature = "cuda", feature = "maca"))))]
+            let (device, to_cpu) = (Device::Iluvatar(0), apxinf_iluvatar::to_cpu);
             report["device"] = serde_json::json!(device.to_string());
             let gpu = AutoModel::load_model(
                 device,
@@ -367,7 +369,7 @@ fn run(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-/// See tests/pi05_reference/README.md for CUDA or doc/maca-pi05.md for C550.
+/// See tests/pi05_reference/README.md for CUDA, doc/maca-pi05.md for C550, or doc/iluvatar-pi05.md for BI-V150.
 #[test]
 #[ignore = "requires external checkpoint and APXINF_PI05_GATE_ARGS"]
 fn full_checkpoint_reference() {

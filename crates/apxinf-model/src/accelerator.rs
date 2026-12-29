@@ -26,8 +26,8 @@ pub(crate) fn create_backend_with_recipe_options(
 ) -> Result<Arc<dyn Backend>> {
     match device {
         Device::Cpu => Ok(Arc::new(apxinf_cpu::CpuBackend)),
-        // MACA has a native PI0.5 runtime, no portable text backend.
-        Device::Maca(_) => Err(apxinf_core::Error::UnsupportedDevice(device)),
+        // MACA and Iluvatar have native PI0.5 runtimes, no portable text backend.
+        Device::Maca(_) | Device::Iluvatar(_) => Err(apxinf_core::Error::UnsupportedDevice(device)),
         #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
         Device::Metal(id) => Ok(Arc::new(apxinf_mlx::MlxBackend::new(id)?)),
         #[cfg(not(all(feature = "mlx", target_os = "macos", target_arch = "aarch64")))]
