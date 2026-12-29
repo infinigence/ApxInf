@@ -14,7 +14,7 @@ requests are refused at load time with the hardware reason.
 
 ## Layout
 
-Mirrors PI0.5's organization; `scripts/check_hip_gr00t_module_boundaries.py`
+Mirrors PI0.5's organization; `verification/checks/model_boundaries/check_hip_gr00t_module_boundaries.py`
 enforces the direction with the same rule set as `check_pi05_module_boundaries.py`.
 
 | Directory | Owns |

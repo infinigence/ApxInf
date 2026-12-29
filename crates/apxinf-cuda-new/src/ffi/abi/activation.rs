@@ -1,4 +1,10 @@
-unsafe extern "C" {
+device_work_abi! {
+    pub(crate) fn apxinf_activation_elu_bf16(
+        input: *const c_void,
+        output: *mut c_void,
+        count: i64,
+        stream: cudaStream_t,
+    ) -> cudaError_t;
     pub(crate) fn apxinf_activation_fixed_decode_silu_f32(
         input: *const c_void,
         output: *mut c_void,
@@ -27,7 +33,7 @@ mod fixed_launchers {
 
     use crate::ffi::raw::cuda_runtime::{cudaError_t, cudaStream_t};
 
-    unsafe extern "C" {
+    device_work_abi! {
         pub(crate) fn apxinf_activation_gelu_exact_bf16(
             input: *const c_void,
             output: *mut c_void,

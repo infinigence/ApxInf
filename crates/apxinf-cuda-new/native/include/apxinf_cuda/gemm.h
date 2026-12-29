@@ -6,9 +6,19 @@
 extern "C" {
 #endif
 
+apxinf_status_t apxinf_gemm_bf16_gemv(
+    const void* weight, const void* activation, void* output, int64_t n,
+    int64_t k, float alpha, apxinf_cuda_stream_t stream);
+apxinf_status_t apxinf_gemm_bf16_gemv2(
+    const void* weight, const void* activation, void* output, int64_t n,
+    int64_t k, float alpha, apxinf_cuda_stream_t stream);
 apxinf_status_t apxinf_gemm_fp8_gemv(
     const void* weight, const void* activation, void* output, int64_t n,
     int64_t k, float alpha, apxinf_cuda_stream_t stream);
+apxinf_status_t apxinf_gemm_i8_gemv(
+    const void* weight, const void* weight_scale, const void* activation,
+    void* output, int64_t n, int64_t k, float alpha,
+    apxinf_cuda_stream_t stream);
 apxinf_status_t apxinf_gemm_nvfp4_gemv(
     const void* weight, const void* weight_scales, const void* activation,
     const void* activation_scales, void* output, int64_t n, int64_t k,
@@ -16,7 +26,11 @@ apxinf_status_t apxinf_gemm_nvfp4_gemv(
 
 typedef struct apxinf_gemm_execution* apxinf_gemm_execution_t;
 
-/* weight_layout is model-owned state for an initially unprepared B (layout 0).
+/* Prepare, enqueue and destroy an execution on the same host thread. Keep
+   execution resources alive until pending work and dependent graph replay
+   finish; graphs using shared scratch must replay on the bound stream.
+
+   weight_layout is model-owned state for an initially unprepared B (layout 0).
    Prepare selects a kernel, packs through a local temporary, and writes back
    before returning an execution. On writeback failure it becomes INVALID.
    Canonical callers use layout 4 and may pass nullptr; their B is never changed. */

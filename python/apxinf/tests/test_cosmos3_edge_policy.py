@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import sys
 from types import SimpleNamespace
 
@@ -55,6 +56,33 @@ def prepared(tmp_path, observation):
                            "text.safetensors", "prompts.json")}
     (tmp_path / "conversion.json").write_text(json.dumps({"output_sha256": hashes}))
     return tmp_path
+
+
+@pytest.mark.parametrize(
+    "model, options, expected_mode",
+    [
+        ("cosmos3-edge", {}, "graph"),
+        ("cuda_cosmos3_edge", {"execution": "eager"}, "eager"),
+        ("cosmos3-edge", {"execution": "prefer-graph"}, "graph"),
+        ("cosmos3-edge", {"execution": "require-graph"}, "graph"),
+    ],
+)
+def test_native_load_honors_execution_policy(model, options, expected_mode):
+    assets = os.environ.get("APXINF_COSMOS3_ASSETS")
+    if not assets:
+        pytest.skip("requires CUDA and converted Cosmos3-Edge DROID assets")
+    from apxinf_py import ModelRunner
+
+    runner = ModelRunner.load(model, assets, **options)
+    assert runner.execution_mode == "unprepared"
+    rgb = np.full((544, 736, 3), 127, dtype=np.uint8)
+    tokens = np.array([0], dtype=np.uint32)
+    noise = np.zeros(runner.initial_latent_shape, dtype=np.float32)
+    grid = np.array([[1, 544, 736]], dtype=np.uint32)
+    actions = runner.infer_rgb(rgb, "nhwc", tokens, noise, image_grid_thw=grid)
+    assert actions.shape == (16, 10)
+    assert np.isfinite(actions).all()
+    assert runner.execution_mode == expected_mode
 
 
 def test_public_rgb_and_complete_joint_noise(observation):

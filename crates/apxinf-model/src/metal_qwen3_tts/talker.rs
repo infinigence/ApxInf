@@ -129,6 +129,7 @@ mod preparation_tests {
                     MlxDType::BF16,
                 )?)?,
                 bias: None,
+                decode_copy: None,
             })
         };
         let mlp = Mlp {

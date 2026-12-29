@@ -31,6 +31,13 @@ impl Gr00tBf16LinearWeights {
 impl DeviceLinearWeights for Gr00tBf16LinearWeights {
     type ReusableInput = ();
 
+    fn use_interleaved_rms() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("APXINF_GR00T_BF16_INTERLEAVED_RMS").as_deref() == Ok("1")
+        })
+    }
+
     fn forward(&self, input: &Tensor, backend: &RuntimeBackend) -> Result<Tensor> {
         super::calibration::observe(&self.calibration_name, input)?;
         let a = input.shape().dims();
@@ -146,5 +153,9 @@ impl DeviceLinearWeights for Gr00tBf16LinearWeights {
 
     fn supports_fused_self_qkv(&self) -> bool {
         true
+    }
+
+    fn window_prefetch_weight(&self) -> Option<&Tensor> {
+        Some(&self.weights.weight)
     }
 }

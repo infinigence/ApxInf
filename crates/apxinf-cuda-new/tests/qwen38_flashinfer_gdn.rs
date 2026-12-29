@@ -33,14 +33,16 @@ const CHUNK: usize = 64;
 
 fn upload(ctx: &CudaContext, bytes: &[u8], dims: Vec<usize>, dtype: DType) -> Tensor {
     let buffer = CudaBuffer::alloc(bytes.len().max(1), ctx.device_id()).unwrap();
-    buffer.copy_from_host(bytes).unwrap();
+    buffer.copy_from_host_on(bytes, ctx.stream()).unwrap();
     buffer.as_tensor(Shape::new(dims), dtype).unwrap()
 }
 
 fn zeros(ctx: &CudaContext, dims: Vec<usize>, dtype: DType) -> Tensor {
     let bytes = dims.iter().product::<usize>() * dtype.size_in_bytes();
     let buffer = CudaBuffer::alloc(bytes.max(1), ctx.device_id()).unwrap();
-    buffer.copy_from_host(&vec![0u8; bytes.max(1)]).unwrap();
+    buffer
+        .copy_from_host_on(&vec![0u8; bytes.max(1)], ctx.stream())
+        .unwrap();
     buffer.as_tensor(Shape::new(dims), dtype).unwrap()
 }
 

@@ -101,8 +101,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
         context.device_id(),
     )?;
-    let token_ids = CudaBuffer::alloc_zeros(token_count * 4, context.device_id())
-        .map_err(std::io::Error::other)?;
+    let token_ids = CudaBuffer::alloc_zeros_async(
+        token_count * 4,
+        context.device_id(),
+        context.stream(),
+    )
+    .map_err(std::io::Error::other)?;
     let time_embeddings = upload_time_embeddings_fp8_static(&config, &context)?;
     let runtime = build_fp8_static_model(
         context.clone(),

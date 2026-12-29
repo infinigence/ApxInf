@@ -205,6 +205,52 @@ fn dynamic_slice_update_preserves_old_state() -> Result<()> {
 }
 
 #[test]
+fn decode_copy_rejects_invalid_weights() -> Result<()> {
+    let s = Stream::cpu()?;
+    for shape in [&[64][..], &[1, 2, 64], &[2, 65]] {
+        let w = Array::zeros(&s, shape, D::F32)?;
+        assert!(matches!(
+            apxinf_mlx::Quantized::new(&w, 8),
+            Err(Error::Contract(_))
+        ));
+    }
+    Ok(())
+}
+
+fn check_decode_copy(s: &Stream) -> Result<()> {
+    let data: Vec<_> = (0..8 * 128).map(|i| (i % 31) as f32 / 16. - 1.).collect();
+    let w = Array::from_f32(s, &[8, 128], &data)?;
+    let x = Array::from_f32(s, &[1, 1, 128], &data[..128])?;
+    for bits in [4, 6, 8] {
+        let before = s.counters().eval_calls;
+        let copy = apxinf_mlx::Quantized::new(&w, bits)?;
+        assert_eq!(s.counters().eval_calls, before);
+        let [packed, scales, biases] = copy.arrays();
+        let dense = packed.dequantize(&scales, &biases, 64, bits)?;
+        let expected = x.matmul(&dense.transpose(&[1, 0])?)?;
+        let actual = copy.project(&x)?;
+        assert_eq!(actual.shape(), [1, 1, 8]);
+        for (a, b) in actual.to_f32_vec()?.iter().zip(expected.to_f32_vec()?) {
+            assert!((a - b).abs() < 1e-4, "W{bits}: {a} vs {b}");
+        }
+        let wrong = Array::zeros(s, &[1, 64], D::F32)?;
+        assert!(matches!(copy.project(&wrong), Err(Error::Contract(_))));
+    }
+    Ok(())
+}
+
+#[test]
+fn decode_copy_matches_dequantized_matmul() -> Result<()> {
+    check_decode_copy(&Stream::cpu()?)
+}
+
+#[test]
+#[ignore = "requires shared Metal qualification lock"]
+fn metal_decode_copy_matches_dequantized_matmul() -> Result<()> {
+    check_decode_copy(&Stream::metal(0)?)
+}
+
+#[test]
 fn quantized_matmul_and_array_math() -> Result<()> {
     let s = Stream::cpu()?;
     let data: Vec<f32> = (0..128).map(|i| ((i % 17) as f32 - 8.) / 8.).collect();

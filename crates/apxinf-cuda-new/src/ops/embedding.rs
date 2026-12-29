@@ -41,6 +41,9 @@ pub fn add_position_projected(
         .map_err(|_| Error::Other("position embedding cols exceed i32".into()))?;
     let tokens_i32 = i32::try_from(tokens_per_view)
         .map_err(|_| Error::Other("tokens_per_view exceeds i32".into()))?;
+    if crate::workspace::is_measurement() {
+        return Ok(output);
+    }
     unsafe {
         status::check(abi::apxinf_elementwise_bias_position_f32_bf16(
             projection_buffer.ptr(),
@@ -88,6 +91,9 @@ pub fn sinusoidal(
     let output = ctx.allocate_output(Shape::new(vec![shape[0], dim]), DType::BF16)?;
     let positions_buffer = CudaBuffer::from_tensor(positions).map_err(Error::Cuda)?;
     let output_buffer = CudaBuffer::from_tensor(&output).map_err(Error::Cuda)?;
+    if crate::workspace::is_measurement() {
+        return Ok(output);
+    }
     unsafe {
         raw::check_cuda(abi::apxinf_embedding_sinusoidal_embedding_bf16(
             positions_buffer.ptr(),
@@ -116,6 +122,9 @@ pub fn lookup_into(
     embed_dim: usize,
     seq_len: usize,
 ) -> Result<()> {
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
     use super::validation::{check_cuda, checked_bytes, require_address, require_buffers};
     use crate::ffi::abi::embedding as llmdec;
     require_buffers(
@@ -218,6 +227,9 @@ pub fn sinusoidal_embedding_table(
     {
         return Err(invalid("sinusoidal table storage is too small"));
     }
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
     unsafe {
         check_cuda(crate::ffi::abi::embedding::apxinf_embedding_sinusoidal_table(
             times_buffer.ptr(),
@@ -231,4 +243,54 @@ pub fn sinusoidal_embedding_table(
         ))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CudaBuffer, CudaContext};
+    use half::bf16;
+
+    fn bf16_at(bytes: &[u8], elem: usize) -> f32 {
+        let off = elem * 2;
+        bf16::from_bits(u16::from_ne_bytes([bytes[off], bytes[off + 1]])).to_f32()
+    }
+
+    #[test]
+    fn lookup_into_bf16_accepts_seq_len_65536() {
+        let _guard = crate::CUDA_TEST_LOCK.lock().unwrap();
+        let ctx = CudaContext::new(0).unwrap();
+        const SEQ: usize = 65536;
+        const DIM: usize = 256;
+        const VOCAB: usize = 2;
+        let table_host: Vec<u8> = (0..VOCAB * DIM)
+            .flat_map(|i| {
+                let token = i / DIM;
+                bf16::from_f32(token as f32 + 1.0).to_bits().to_ne_bytes()
+            })
+            .collect();
+        let table = CudaBuffer::alloc(table_host.len(), 0).unwrap();
+        table.copy_from_host_on(&table_host, ctx.stream()).unwrap();
+        let ids_host: Vec<u8> = (0..SEQ).flat_map(|_| 1u32.to_ne_bytes()).collect();
+        let ids = CudaBuffer::alloc(ids_host.len(), 0).unwrap();
+        ids.copy_from_host_on(&ids_host, ctx.stream()).unwrap();
+        let output = CudaBuffer::alloc_zeros(SEQ * DIM * 2, 0).unwrap();
+        lookup_into(
+            &ctx,
+            DType::BF16,
+            &table,
+            ids.address(),
+            &output,
+            DIM,
+            SEQ,
+        )
+        .unwrap();
+        ctx.synchronize().unwrap();
+        let mut out = vec![0u8; SEQ * DIM * 2];
+        output.copy_to_host(&mut out).unwrap();
+        assert_eq!(bf16_at(&out, 0), 2.0);
+        assert_eq!(bf16_at(&out, DIM - 1), 2.0);
+        assert_eq!(bf16_at(&out, (SEQ - 1) * DIM), 2.0);
+        assert_eq!(bf16_at(&out, SEQ * DIM - 1), 2.0);
+    }
 }

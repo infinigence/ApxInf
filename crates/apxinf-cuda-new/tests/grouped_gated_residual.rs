@@ -13,8 +13,13 @@ fn tensor(shape: Vec<usize>, values: &[f32], offset: usize) -> Tensor {
         .iter()
         .flat_map(|&x| bf16::from_f32(x).to_bits().to_ne_bytes())
         .collect();
-    buffer.copy_from_host(&bytes).unwrap();
-    buffer.as_tensor(Shape::new(shape), DType::BF16).unwrap()
+    let t = buffer.as_tensor(Shape::new(shape), DType::BF16).unwrap();
+    apxinf_cuda_new::transfers::copy_cpu_to_cuda(
+        &Tensor::from_raw(t.shape().clone(), DType::BF16, apxinf_core::Device::Cpu, bytes).unwrap(),
+        &t,
+    )
+    .unwrap();
+    t
 }
 fn bits(t: &Tensor) -> Vec<u16> {
     let mut bytes = vec![0; t.size_in_bytes()];
@@ -118,7 +123,7 @@ fn grouped_gate_matches_cpu_across_alignments_aliases_and_replay() {
         // Captured style and residual addresses must read changed contents.
         CudaBuffer::from_tensor(&style)
             .unwrap()
-            .copy_from_host(&vec![0; style.size_in_bytes()])
+            .copy_from_host_on(&vec![0; style.size_in_bytes()], ctx.stream())
             .unwrap();
         let rb: Vec<_> = a
             .iter()
@@ -126,7 +131,7 @@ fn grouped_gate_matches_cpu_across_alignments_aliases_and_replay() {
             .collect();
         CudaBuffer::from_tensor(&residual)
             .unwrap()
-            .copy_from_host(&rb)
+            .copy_from_host_on(&rb, ctx.stream())
             .unwrap();
         graph.replay().unwrap();
         ctx.synchronize().unwrap();

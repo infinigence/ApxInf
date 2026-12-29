@@ -47,7 +47,7 @@ impl Default for Conv3dPolicy {
 /// Enqueue allocates nothing and graphs retain the execution and all storage.
 pub struct PreparedConv3d(Rc<Execution>);
 struct Execution {
-    raw: NonNull<std::ffi::c_void>,
+    raw: Option<NonNull<std::ffi::c_void>>,
     _storage: Vec<CudaBuffer>,
     stream: Arc<CudaStream>,
 }
@@ -195,6 +195,23 @@ impl PreparedConv3d {
             allow_fallback: selection.allow_fallback,
             cache_dir: selection.cache_dir.clone(),
         };
+        let mut storage = vec![input, weight, out];
+        storage.extend(history);
+        // Retain only the graph-owned arena storage, not the per-tensor
+        // leases: a pooled output must be reusable after its producer is dead,
+        // and pinning the lease would make measured, prepared and captured
+        // lifetimes differ. Matches GEMM's `retained_for_execution`.
+        let storage: Vec<_> = storage
+            .iter()
+            .map(CudaBuffer::retained_for_execution)
+            .collect();
+        if crate::workspace::is_measurement() {
+            return Ok(Self(Rc::new(Execution {
+                raw: None,
+                _storage: storage,
+                stream: ctx.shared_stream(),
+            })));
+        }
         if let Some(execution) = crate::workspace::lookup_execution(&key) {
             crate::workspace::use_execution(&execution)?;
             return Ok(Self(execution));
@@ -214,15 +231,9 @@ impl PreparedConv3d {
                 &mut raw,
             ))?;
         }
-        let mut storage = vec![input, weight, out];
-        storage.extend(history);
         let execution = Rc::new(Execution {
-            raw: NonNull::new(raw).ok_or_else(|| invalid("null Conv3d execution"))?,
-            // Retain only the graph-owned arena storage, not the per-tensor
-            // leases: a pooled output must be reusable after its producer is
-            // dead, and pinning the lease would make prepare/capture bindings
-            // asymmetric. Matches GEMM's `retained_for_execution`.
-            _storage: storage.iter().map(CudaBuffer::retained_for_execution).collect(),
+            raw: Some(NonNull::new(raw).ok_or_else(|| invalid("null Conv3d execution"))?),
+            _storage: storage,
             stream: ctx.shared_stream(),
         });
         crate::workspace::store_execution(key, Rc::clone(&execution));
@@ -230,17 +241,30 @@ impl PreparedConv3d {
         Ok(Self(execution))
     }
     pub fn enqueue(&self) -> Result<()> {
+        if crate::workspace::is_measurement() {
+            return Ok(());
+        }
         crate::workspace::validate_capture_target(
             self.0.stream.device(),
             self.0.stream.handle() as usize,
         )?;
         crate::workspace::use_execution(&self.0)?;
-        unsafe { status::check(abi::apxinf_conv3d_enqueue(self.0.raw.as_ptr())) }
+        unsafe {
+            status::check(abi::apxinf_conv3d_enqueue(
+                self.0
+                    .raw
+                    .ok_or_else(|| invalid("measurement Conv3d cannot execute"))?
+                    .as_ptr(),
+            ))
+        }
     }
     /// Diagnostic implementation summary; it is not a provider-selection API.
     pub fn summary(&self) -> String {
+        let Some(raw) = self.0.raw else {
+            return "activation measurement".into();
+        };
         unsafe {
-            CStr::from_ptr(abi::apxinf_conv3d_summary(self.0.raw.as_ptr()))
+            CStr::from_ptr(abi::apxinf_conv3d_summary(raw.as_ptr()))
                 .to_string_lossy()
                 .into_owned()
         }
@@ -248,8 +272,139 @@ impl PreparedConv3d {
 }
 impl Drop for Execution {
     fn drop(&mut self) {
-        unsafe {
-            abi::apxinf_conv3d_destroy(self.raw.as_ptr());
+        if let Some(raw) = self.raw {
+            unsafe {
+                abi::apxinf_conv3d_destroy(raw.as_ptr());
+            }
         }
     }
+}
+
+/// Checks the availability of the deterministic NCDHW patch-projection path.
+pub fn patch_conv3d_available(ctx: &CudaContext) -> bool {
+    unsafe { abi::apxinf_patch_conv3d_available(ctx.runtime()) != 0 }
+}
+
+/// A planned convolution cannot be enqueued until its shared scratch is bound.
+pub struct PatchConv3dPlan {
+    execution: Execution,
+    workspace_bytes: usize,
+}
+
+impl PatchConv3dPlan {
+    pub fn workspace_bytes(&self) -> usize {
+        self.workspace_bytes
+    }
+
+    pub fn bind(mut self, workspace: &CudaBuffer) -> Result<PreparedConv3d> {
+        if !crate::workspace::may_prepare_native_resources() {
+            return Err(invalid("patch Conv3d binding during capture"));
+        }
+        let start = workspace.ptr() as usize;
+        if workspace.device() != self.execution._storage[0].device()
+            || workspace.len() < self.workspace_bytes.max(1)
+            || start % 16 != 0
+            || self.execution._storage.iter().any(|b| {
+                let other = b.ptr() as usize;
+                start < other.saturating_add(b.len())
+                    && other < start.saturating_add(workspace.len())
+            })
+        {
+            return Err(invalid("invalid patch Conv3d workspace"));
+        }
+        unsafe {
+            status::check(abi::apxinf_patch_conv3d_bind(
+                self.execution.raw.unwrap().as_ptr(),
+                workspace.ptr(),
+                workspace.len() as u64,
+            ))?;
+        }
+        self.execution._storage.push(workspace.clone());
+        Ok(PreparedConv3d(Rc::new(self.execution)))
+    }
+}
+
+/// Prepare independent BF16 NCDHW volumes with a full-volume convolution.
+/// The weight is [Cout,Cin,D,H,W], the output is [N,Cout], and the bias
+/// can be added after enqueue so it sees the rounded BF16 convolution.
+/// The caller may share the workspace with other stream-ordered operations.
+pub fn prepare_patch_conv3d(
+    ctx: &CudaContext,
+    input: &Tensor,
+    weight: &Tensor,
+    output: &Tensor,
+) -> Result<PatchConv3dPlan> {
+    if !crate::workspace::may_prepare_native_resources() {
+        return Err(invalid("patch Conv3d preparation during capture"));
+    }
+    let x = input.shape().dims();
+    let w = weight.shape().dims();
+    if x.len() != 5
+        || w.len() != 5
+        || x.contains(&0)
+        || w.contains(&0)
+        || w[1..] != x[1..]
+        || output.shape().dims() != [x[0], w[0]]
+    {
+        return Err(invalid(
+            "patch Conv3d requires matching NCDHW volumes and filters",
+        ));
+    }
+    let input = tensor_storage(ctx, input, DType::BF16, x)?;
+    let weight = tensor_storage(ctx, weight, DType::BF16, w)?;
+    let output = tensor_storage(ctx, output, DType::BF16, &[x[0], w[0]])?;
+    let storage = [input, weight, output];
+    if storage.iter().any(|b| b.ptr() as usize % 16 != 0) {
+        return Err(invalid(
+            "patch Conv3d requires aligned bindings on the context device",
+        ));
+    }
+    for (i, a) in storage.iter().enumerate() {
+        for b in &storage[i + 1..] {
+            let lhs = a.ptr() as usize;
+            let rhs = b.ptr() as usize;
+            if lhs < rhs.saturating_add(b.len()) && rhs < lhs.saturating_add(a.len()) {
+                return Err(invalid("patch Conv3d bindings overlap"));
+            }
+        }
+    }
+    let extent = |n| i32::try_from(n).map_err(|_| invalid("patch Conv3d extent exceeds i32"));
+    let shape = [
+        extent(x[0])?,
+        extent(x[1])?,
+        extent(x[2])?,
+        extent(x[3])?,
+        extent(x[4])?,
+    ];
+    let bindings = abi::ConvBindings {
+        volume: abi::Bindings {
+            input: storage[0].ptr(),
+            history: std::ptr::null(),
+            output: storage[2].ptr(),
+            stream: ctx.stream().handle(),
+        },
+        weight: storage[1].ptr(),
+    };
+    let mut bytes = 0;
+    let mut raw = std::ptr::null_mut();
+    unsafe {
+        status::check(abi::apxinf_patch_conv3d_prepare(
+            ctx.runtime(),
+            shape.as_ptr(),
+            extent(w[0])?,
+            &bindings,
+            &mut bytes,
+            &mut raw,
+        ))?;
+    }
+    let execution = Execution {
+        raw: Some(NonNull::new(raw).ok_or_else(|| invalid("null patch Conv3d execution"))?),
+        _storage: storage.to_vec(),
+        stream: ctx.shared_stream(),
+    };
+    Ok(PatchConv3dPlan {
+        execution,
+        workspace_bytes: usize::try_from(bytes)
+            .map_err(|_| invalid("patch workspace exceeds usize"))?,
+    })
 }

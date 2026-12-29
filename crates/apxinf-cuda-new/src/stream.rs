@@ -131,6 +131,15 @@ impl CudaEvent {
     pub fn device(&self) -> usize {
         self.device
     }
+
+    /// Block until the work recorded on this event has finished. Host-mapped
+    /// graph inputs may be overwritten only after this returns.
+    pub fn synchronize(&self) -> Result<(), String> {
+        unsafe {
+            ffi::check_cuda(ffi::cudaSetDevice(self.device as i32))?;
+            ffi::check_cuda(ffi::cudaEventSynchronize(self.handle))
+        }
+    }
 }
 
 impl Drop for CudaEvent {

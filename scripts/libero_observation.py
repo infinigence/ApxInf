@@ -10,7 +10,7 @@ duplication is accepted; the *divergence* is not, because a changed rotation,
 state layout, or action convention produces wrong success rates with no error.
 
 If you change ``libero_images`` or ``libero_state`` here, change the mirror. The
-golden values in ``tests/test_libero_observation.py`` (and the matching file in
+golden values in ``verification/integration/eval/test_libero_observation.py`` (and the matching file in
 apxinf-robo) are stated as literals for exactly that reason: they cannot be
 kept passing by editing the derivation.
 """

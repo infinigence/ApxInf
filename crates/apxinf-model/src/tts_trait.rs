@@ -92,6 +92,15 @@ pub enum TtsExtension<'a> {
     /// GPT-SoVITS V5: policy-layer front-end IDs and reference features;
     /// see [`GptSovitsInputs`].
     GptSovits(GptSovitsInputs<'a>),
+    /// Qwen3-TTS Base: non-streaming voice cloning from a reference waveform and transcript.
+    Qwen3TtsBase(Qwen3TtsBaseInputs<'a>),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Qwen3TtsBaseInputs<'a> {
+    pub reference_text: &'a str,
+    /// Normalized mono reference waveform at 24 kHz.
+    pub reference_audio_24k: &'a [f32],
 }
 
 /// Policy-layer front-end output and family-only knobs for GPT-SoVITS V5.
@@ -164,9 +173,20 @@ pub struct TtsSpec {
     pub sample_steps: usize,
 }
 
+/// Fixed shape inferred from an example request. Values of the supplied tokens
+/// and samples are not part of the profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TtsRequestSpec {
+    pub text_tokens: usize,
+    pub conditioning_tokens: usize,
+    pub reference_audio_samples: usize,
+    pub max_codec_frames: usize,
+    pub repetition_penalty_bits: u32,
+}
+
 /// A prepared, fixed-shape TTS plan.
-pub trait PreparedTts {
-    fn spec(&self) -> &TtsSpec;
+pub trait PreparedTts<S = TtsSpec> {
+    fn spec(&self) -> &S;
     fn run(&self, request: &TtsRequest<'_>) -> Result<GeneratedAudio>;
 }
 
@@ -242,6 +262,18 @@ pub trait TtsTrait {
             "explicit TTS preparation is not supported by this runtime".into(),
         ))
     }
+
+    /// Infer and prepare a fixed profile from a representative request.
+    /// The workspace limit is in bytes per captured phase.
+    fn prepare_request(
+        &self,
+        _request: &TtsRequest<'_>,
+        _workspace_bytes: usize,
+    ) -> Result<Box<dyn PreparedTts<TtsRequestSpec>>> {
+        Err(Error::Other(
+            "request-based TTS preparation is not supported by this runtime".into(),
+        ))
+    }
 }
 
 fn contract_unsupported() -> Error {
@@ -257,7 +289,7 @@ fn cache_unsupported() -> Error {
 pub fn gpt_sovits_inputs<'a>(request: &'a TtsRequest<'a>) -> Result<&'a GptSovitsInputs<'a>> {
     match &request.extension {
         TtsExtension::GptSovits(inputs) => Ok(inputs),
-        TtsExtension::None => Err(Error::Other(
+        _ => Err(Error::Other(
             "this TTS runtime is conditioned and requires GptSovits request inputs".into(),
         )),
     }
@@ -300,6 +332,7 @@ mod tests {
             sampling: TtsSampling::default(),
             extension: TtsExtension::None,
         };
+        assert!(runtime.prepare_request(&request, 1024).is_err());
         assert!(gpt_sovits_inputs(&request).is_err());
     }
 }

@@ -129,7 +129,7 @@ The production provider cannot use those flags.
 ```sh
 CARGO_TARGET_DIR=/tmp/apxinf-audio-serving-target cargo test -p apxinf-audio-serving
 CARGO_TARGET_DIR=/tmp/apxinf-audio-serving-target cargo build -p apxinf-audio-serving --bin apxinf-audio-serve
-APXINF_AUDIO_BIN=/tmp/apxinf-audio-serving-target/debug/apxinf-audio-serve python3 -m unittest discover -s tests/audio_serving -p 'test_*.py' -v
+APXINF_AUDIO_BIN=/tmp/apxinf-audio-serving-target/debug/apxinf-audio-serve python3 -m unittest discover -s verification/integration/audio_serving -p 'test_*.py' -v
 ```
 
 The public API maps common serving errors consistently.

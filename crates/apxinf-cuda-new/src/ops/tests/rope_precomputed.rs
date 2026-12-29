@@ -17,7 +17,7 @@ fn tensor(d: &[usize], v: &[f32], dtype: DType, offset: usize) -> Tensor {
         .unwrap()
         .view(offset, bytes.len())
         .unwrap();
-    b.copy_from_host(&bytes).unwrap();
+    crate::transfers::copy_host_to_device(0, &bytes, b.ptr() as usize).unwrap();
     b.as_tensor(Shape::new(d.to_vec()), dtype).unwrap()
 }
 fn read(t: &Tensor) -> Vec<u16> {
@@ -162,7 +162,7 @@ fn rms_rope_matches_unfused_cpu_alias_and_retained_graph() {
                 .unwrap();
             CudaBuffer::from_tensor(dst)
                 .unwrap()
-                .copy_from_host(&bytes)
+                .copy_from_host_on(&bytes, ctx.stream())
                 .unwrap();
         }
         unfused(&ctx, &x, &w, &t, &expected);
@@ -177,7 +177,7 @@ fn rms_rope_matches_unfused_cpu_alias_and_retained_graph() {
             .collect();
         CudaBuffer::from_tensor(&x)
             .unwrap()
-            .copy_from_host(&bytes)
+            .copy_from_host_on(&bytes, ctx.stream())
             .unwrap();
         drop(x);
         drop(w);

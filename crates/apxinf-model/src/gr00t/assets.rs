@@ -614,7 +614,7 @@ mod tests {
     #[test]
     fn legacy_snapshots_also_bind_processor_metadata() {
         let fixture =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/checkpoint_identity");
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../verification/fixtures/checkpoint_identity");
         assert_ne!(
             checkpoint_identity(&fixture, &fixture).unwrap(),
             "sha256:d23faece91e5ba14630dd918ed491b712b32c905f153a2bbb5065f355b5df094"

@@ -962,7 +962,9 @@ fn prepare_vision_position_ids(
             .flat_map(|position| position.to_ne_bytes())
             .collect::<Vec<_>>();
         let positions = DeviceBuffer::alloc(bytes.len(), cuda.device_id()).map_err(Error::Cuda)?;
-        positions.copy_from_host(&bytes).map_err(Error::Cuda)?;
+        positions
+            .copy_from_host_on(&bytes, cuda.context().stream())
+            .map_err(Error::Cuda)?;
         return Ok(PreparedVisionPositionBuffer::Cuda {
             positions,
             rotation_table: None,
@@ -1030,7 +1032,7 @@ fn segmented_vision_sdpa(
     output_name: &str,
     segmented_attention: Option<&VisionSegmentedAttention<'_>>,
     concat_quant: Option<&VisionConcatQuant<'_>>,
-    _allow_batched_segmented_attention: bool,
+    allow_batched_segmented_attention: bool,
 ) -> Result<Tensor> {
     if segment_lengths.is_empty() {
         return Err(Error::Other(
@@ -1041,7 +1043,7 @@ fn segmented_vision_sdpa(
         return vision_attention(b, q, k, v, segment_lengths[0], n_heads, head_dim);
     }
     #[cfg(not(feature = "cuda"))]
-    let _ = (output_name, segmented_attention, concat_quant);
+    let _ = (output_name, segmented_attention, concat_quant, allow_batched_segmented_attention);
     let row_width = n_heads
         .checked_mul(head_dim)
         .ok_or_else(|| Error::Other("Qwen3-VL attention row width overflow".into()))?;
@@ -1075,6 +1077,17 @@ fn segmented_vision_sdpa(
     #[cfg(feature = "cuda")]
     if let Some(cuda) = b.as_any().downcast_ref::<CudaBackend>() {
         if direct_segmented_attention_shape_supported(segment_lengths, n_heads, head_dim) {
+            if allow_batched_segmented_attention && cuda.context().caps().sm == 110 {
+                let shape = vec![segment_lengths.len(), segment_lengths[0], n_heads, head_dim];
+                let query = q.reshape(shape.clone())?;
+                let key = k.reshape(shape.clone())?;
+                let value = v.reshape(shape)?;
+                let mut output = cuda.context().allocate_output(query.shape().clone(), q.dtype())?;
+                let mut args = ops::AttentionArgs::new(&query, &key, &value, &mut output);
+                args.numerics = ops::AttentionNumerics::Flexible;
+                ops::attention(cuda.context(), args)?;
+                return output.reshape(vec![total_rows, row_width]);
+            }
             if let Some(segmented_attention) = segmented_attention {
                 if let Some(output) =
                     segmented_attention(q, k, v, segment_lengths, n_heads, head_dim)?

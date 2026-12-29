@@ -8,6 +8,9 @@
 //! as `0.5 v (1 + tanh(v / 2))`, gate and up normalized by their row maxima
 //! before the product, down as K-split INT8 convolutions, 512-token tiles.
 //! Weights are quantized on the host from the Q4 checkpoint.
+
+#![allow(unsafe_code)]
+
 use super::weights::{Mlp, Q4};
 use apxinf_core::{Error, Result};
 use apxinf_coreml::{ComputeUnits, Model, Operand, Package, ProgramBuilder, ProgramCache};

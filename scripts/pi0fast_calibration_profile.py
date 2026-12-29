@@ -7,7 +7,7 @@ files, name a dataset, resolve a source revision, and write the document
 atomically.
 
 The Rust side (``apxinf_model::pi0fast::checkpoint_identity``) reproduces
-:func:`checkpoint_identity` byte for byte; ``tests/fixtures/checkpoint_identity``
+:func:`checkpoint_identity` byte for byte; ``verification/fixtures/checkpoint_identity``
 pins both languages against the same expected digest.
 """
 

@@ -453,7 +453,7 @@ mod tests {
             .map(|i| (255 - i * 29 % 256) as u8)
             .collect::<Vec<_>>();
         let eager = |data: &[u8]| {
-            input.copy_from_host(data).unwrap();
+            input.copy_from_host_on(data, backend.context().stream()).unwrap();
             preprocess(&backend, &input, &output);
             backend.synchronize().unwrap();
             backend.to_cpu(&output).unwrap()
@@ -465,7 +465,7 @@ mod tests {
         preprocess(&backend, &input, &output);
         let graph = backend.end_capture().unwrap();
         let replay = |data: &[u8]| {
-            input.copy_from_host(data).unwrap();
+            input.copy_from_host_on(data, backend.context().stream()).unwrap();
             graph.replay().unwrap();
             backend.synchronize().unwrap();
             backend.to_cpu(&output).unwrap()

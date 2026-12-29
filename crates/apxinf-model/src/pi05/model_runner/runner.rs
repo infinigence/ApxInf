@@ -88,11 +88,12 @@ enum ExecStrategy {
 fn eager_traversal<T>(
     model: &ModelVariant,
     spec: &InferenceSpec,
-    inputs: &EagerInputs,
+    raw_images: Option<&DeviceBuffer>,
+    patches: &Tensor,
     operation: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
-    if let (Some(raw), Some(layout)) = (&inputs.raw_images, spec.image_layout) {
-        model.preprocess_rgb(raw, &inputs.patches, kernel_image_layout(layout))?;
+    if let (Some(raw), Some(layout)) = (raw_images, spec.image_layout) {
+        model.preprocess_rgb(raw, patches, kernel_image_layout(layout))?;
     }
     operation()
 }
@@ -130,7 +131,8 @@ impl Pi05PreparedInference {
                             bytes.len()
                         )));
                     }
-                    raw.copy_from_host(bytes).map_err(Error::Cuda)?;
+                    raw.copy_from_host_on(bytes, self.backend.stream())
+                        .map_err(Error::Cuda)?;
                     None
                 }
             },
@@ -156,7 +158,7 @@ impl Pi05PreparedInference {
                 self.normal_generator.borrow_mut().generate(rng)?;
             }
         }
-        copy_token_ids(&inputs.token_ids, &observation.token_ids)?;
+        copy_token_ids(&self.backend, &inputs.token_ids, &observation.token_ids)?;
         Ok(())
     }
 
@@ -165,15 +167,21 @@ impl Pi05PreparedInference {
         self.update_eager_inputs(inputs, request)?;
         let raw_rgb = matches!(&observation.vision, VisionObservation::RgbU8 { .. });
         Ok(Action::new(ops::with_session(&inputs.session, || {
-            eager_traversal(&self.model, &self.spec, inputs, || {
-                self.model.infer(
-                    &inputs.patches,
-                    &inputs.token_ids,
-                    self.spec.token_count,
-                    &inputs.noise,
-                    raw_rgb,
-                )
-            })
+            eager_traversal(
+                &self.model,
+                &self.spec,
+                inputs.raw_images.as_ref(),
+                &inputs.patches,
+                || {
+                    self.model.infer(
+                        &inputs.patches,
+                        &inputs.token_ids,
+                        self.spec.token_count,
+                        &inputs.noise,
+                        raw_rgb,
+                    )
+                },
+            )
         })?))
     }
 
@@ -184,14 +192,20 @@ impl Pi05PreparedInference {
     ) -> Result<BTreeMap<String, f32>> {
         self.update_eager_inputs(inputs, request)?;
         ops::with_session(&inputs.session, || {
-            eager_traversal(&self.model, &self.spec, inputs, || {
-                self.model.calibrate(
-                    &inputs.patches,
-                    &inputs.token_ids,
-                    self.spec.token_count,
-                    &inputs.noise,
-                )
-            })
+            eager_traversal(
+                &self.model,
+                &self.spec,
+                inputs.raw_images.as_ref(),
+                &inputs.patches,
+                || {
+                    self.model.calibrate(
+                        &inputs.patches,
+                        &inputs.token_ids,
+                        self.spec.token_count,
+                        &inputs.noise,
+                    )
+                },
+            )
         })
     }
 }
@@ -357,8 +371,9 @@ impl Pi05ModelRunner {
             &Tensor::zeros(noise_shape(&self.config), dtype),
         )?;
         let normal_generator = backend::create_normal_generator(&self.backend, noise.clone())?;
-        let token_ids = DeviceBuffer::alloc_zeros(spec.token_count * 4, cuda.device_id())
-            .map_err(Error::Cuda)?;
+        let token_ids =
+            DeviceBuffer::alloc_zeros_async(spec.token_count * 4, cuda.device_id(), cuda.stream())
+                .map_err(Error::Cuda)?;
         Ok(PreparedBuffers {
             patches,
             noise,
@@ -375,35 +390,32 @@ impl Pi05ModelRunner {
         token_ids: DeviceBuffer,
         raw_images: Option<DeviceBuffer>,
     ) -> Result<EagerInputs> {
-        let session = ExecutionSession::with_provider_workspace(
-            GraphWorkspace::new(
+        let mut session = ExecutionSession::with_provider_workspace(
+            GraphWorkspace::new_virtual(
                 self.model.workspace_requirements(spec.token_count)?.bytes,
-                self.backend.device_id(),
             )?,
             self.provider_workspace.clone(),
         );
-        let inputs = EagerInputs {
+        let raw_rgb = raw_images.is_some();
+        // Right-size the arena before building the persistent inputs struct,
+        // which owns `session` and would otherwise conflict with the resize.
+        let output = session.prepare_right_sized(self.backend.device_id(), |session| {
+            ops::prepare_with_session(session, || {
+                eager_traversal(&self.model, spec, raw_images.as_ref(), &patches, || {
+                    self.model
+                        .infer(&patches, &token_ids, spec.token_count, &noise, raw_rgb)
+                })
+            })
+        })?;
+        backend::synchronize(&self.backend)?;
+        drop(output);
+        Ok(EagerInputs {
             patches,
             raw_images,
             noise,
             token_ids,
             session,
-        };
-        let raw_rgb = inputs.raw_images.is_some();
-        let output = ops::prepare_with_session(&inputs.session, || {
-            eager_traversal(&self.model, spec, &inputs, || {
-                self.model.infer(
-                    &inputs.patches,
-                    &inputs.token_ids,
-                    spec.token_count,
-                    &inputs.noise,
-                    raw_rgb,
-                )
-            })
-        })?;
-        backend::synchronize(&self.backend)?;
-        drop(output);
-        Ok(inputs)
+        })
     }
 
     fn build_eager(&self, spec: &InferenceSpec) -> Result<Pi05PreparedInference> {
@@ -417,7 +429,13 @@ impl Pi05ModelRunner {
         let raw_images = spec
             .image_layout
             .is_some()
-            .then(|| DeviceBuffer::alloc_zeros(image_bytes(&self.config), cuda.device_id()))
+            .then(|| {
+                DeviceBuffer::alloc_zeros_async(
+                    image_bytes(&self.config),
+                    cuda.device_id(),
+                    cuda.stream(),
+                )
+            })
             .transpose()
             .map_err(Error::Cuda)?;
         let inputs = self.prepare_eager_inputs(spec, patches, noise, token_ids, raw_images)?;
@@ -477,8 +495,12 @@ impl Pi05ModelRunner {
             None => {
                 let raw_images = if raw_rgb {
                     Some(
-                        DeviceBuffer::alloc_zeros(image_bytes(&self.config), cuda.device_id())
-                            .map_err(Error::Cuda)?,
+                        DeviceBuffer::alloc_zeros_async(
+                            image_bytes(&self.config),
+                            cuda.device_id(),
+                            cuda.stream(),
+                        )
+                        .map_err(Error::Cuda)?,
                     )
                 } else {
                     None
@@ -651,12 +673,14 @@ fn validate_image_bytes(config: &Pi05Config, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn copy_token_ids(buffer: &DeviceBuffer, token_ids: &[u32]) -> Result<()> {
+fn copy_token_ids(ctx: &Context, buffer: &DeviceBuffer, token_ids: &[u32]) -> Result<()> {
     let bytes = token_ids
         .iter()
         .flat_map(|value| value.to_ne_bytes())
         .collect::<Vec<_>>();
-    buffer.copy_from_host(&bytes).map_err(Error::Cuda)
+    buffer
+        .copy_from_host_on(&bytes, ctx.stream())
+        .map_err(Error::Cuda)
 }
 
 fn normalize_tensor(

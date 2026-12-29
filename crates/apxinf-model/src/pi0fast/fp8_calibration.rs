@@ -429,7 +429,7 @@ fn unique_sites(label: &str, sites: &[String]) -> Result<BTreeSet<String>> {
 /// Content identity shared by calibration generation and runtime validation.
 ///
 /// The Python generator in `scripts/calibrate_pi0fast.py` reproduces this byte
-/// for byte; `tests/fixtures/checkpoint_identity` pins both sides. It is a
+/// for byte; `verification/fixtures/checkpoint_identity` pins both sides. It is a
 /// model-local copy on purpose: `apxinf-model` families do not import each
 /// other's calibration types.
 pub fn checkpoint_identity(path: &Path) -> Result<String> {
@@ -826,7 +826,7 @@ mod tests {
     #[test]
     fn checkpoint_identity_matches_the_shared_cross_language_fixture() {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/checkpoint_identity");
+            .join("../../verification/fixtures/checkpoint_identity");
         let expected = std::fs::read_to_string(fixture.join("expected.sha256"))
             .unwrap()
             .trim()

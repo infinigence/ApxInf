@@ -10,7 +10,7 @@ use std::collections::HashMap;
 #[test]
 fn shared_original_corpus() {
     let corpus: Value = serde_json::from_str(include_str!(
-        "../../../tests/fixtures/audio-serving/cases.json"
+        "../../../verification/fixtures/audio-serving/cases.json"
     ))
     .unwrap();
     let mut frames = HashMap::new();

@@ -351,7 +351,7 @@ fn hd32_decode_misaligned_bindings_keep_the_reference_contract() {
         }
         let payload = bytes.len() - 2;
         let backing = crate::CudaBuffer::alloc(bytes.len(), 0).unwrap();
-        backing.copy_from_host(&bytes).unwrap();
+        backing.copy_from_host_on(&bytes, ctx.stream()).unwrap();
         backing
             .view(2, payload)
             .unwrap()

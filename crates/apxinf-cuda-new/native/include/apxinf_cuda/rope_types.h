@@ -42,6 +42,11 @@ typedef enum {
   /* Rotary embedding over one input/output tensor. Rotation source and
      convention distinguish 1D, multimodal and vision-axis forms. */
   APXINF_ROPE_SEMANTIC_APPLY = 7,
+  /* Packed BF16 QKV split with Q into token-major rows and K/V rotated or
+     copied directly into head-major caches [kv_heads, cache_capacity,
+     head_dim]. `kv_output_offset` is the cache sequence index of token 0;
+     `cache_capacity` is max_seq_len. */
+  APXINF_ROPE_SEMANTIC_SPLIT_QKV_ROPE_HEAD_MAJOR_CACHE = 8,
 } apxinf_rope_semantic_t;
 
 typedef enum {
@@ -75,6 +80,8 @@ typedef enum {
   APXINF_ROPE_CONVENTION_HALF_SPLIT_INTERLEAVED_AXES = 3,
   /* Axial half-split rotation after the biased inputs are rounded to BF16. */
   APXINF_ROPE_CONVENTION_HALF_SPLIT_AXIAL_ROUNDED_INPUT = 4,
+  APXINF_ROPE_CONVENTION_HALF_SPLIT_AXIAL_STAGED_FP32 = 5,
+  APXINF_ROPE_CONVENTION_HALF_SPLIT_AXIAL_FREQUENCIES = 6,
 } apxinf_rope_convention_t;
 
 #define APXINF_ROPE_SPEC_VERSION 6u

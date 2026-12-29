@@ -318,7 +318,9 @@ fn device_tensor(
     dtype: DType,
 ) -> Result<Tensor> {
     let buffer = CudaBuffer::alloc(values.len(), ctx.device_id()).map_err(Error::Cuda)?;
-    buffer.copy_from_host(values).map_err(Error::Cuda)?;
+    buffer
+        .copy_from_host_on(values, ctx.stream())
+        .map_err(Error::Cuda)?;
     buffer
         .as_tensor(Shape::new(shape), dtype)
         .map_err(Error::Cuda)

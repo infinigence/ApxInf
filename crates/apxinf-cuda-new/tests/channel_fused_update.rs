@@ -5,24 +5,25 @@ use apxinf_cuda_new::{
     PointwiseArgs, PointwiseSemantic, ResidualAddArgs,
 };
 use half::bf16;
-fn upload(t: &Tensor, words: &[u16]) {
+fn upload(ctx: &CudaContext, t: &Tensor, words: &[u16]) {
     CudaBuffer::from_tensor(t)
         .unwrap()
-        .copy_from_host(
+        .copy_from_host_on(
             &words
                 .iter()
                 .flat_map(|v| v.to_ne_bytes())
                 .collect::<Vec<_>>(),
+            ctx.stream(),
         )
         .unwrap();
 }
-fn tensor(shape: Vec<usize>, words: &[u16], offset: usize) -> Tensor {
+fn tensor(ctx: &CudaContext, shape: Vec<usize>, words: &[u16], offset: usize) -> Tensor {
     let b = CudaBuffer::alloc(words.len() * 2 + offset, 0)
         .unwrap()
         .view(offset, words.len() * 2)
         .unwrap();
     let t = b.as_tensor(Shape::new(shape), DType::BF16).unwrap();
-    upload(&t, words);
+    upload(ctx, &t, words);
     t
 }
 fn bits(t: &Tensor) -> Vec<u16> {
@@ -45,22 +46,22 @@ fn check(
     offsets: [usize; 6],
 ) {
     let n = cols * rows;
-    let x = tensor(vec![rows, cols], &vec![0; n], offsets[0]);
-    let r = tensor(vec![rows, cols], &vec![0; n], offsets[1]);
-    let b = tensor(vec![cols], &vec![0; cols], offsets[2]);
-    let w = tensor(vec![cols], &vec![0; cols], offsets[3]);
+    let x = tensor(ctx, vec![rows, cols], &vec![0; n], offsets[0]);
+    let r = tensor(ctx, vec![rows, cols], &vec![0; n], offsets[1]);
+    let b = tensor(ctx, vec![cols], &vec![0; cols], offsets[2]);
+    let w = tensor(ctx, vec![cols], &vec![0; cols], offsets[3]);
     let h = match alias {
         1 => x.clone(),
         2 => r.clone(),
-        _ => tensor(vec![rows, cols], &vec![0; n], offsets[4]),
+        _ => tensor(ctx, vec![rows, cols], &vec![0; n], offsets[4]),
     };
     let mut y = match alias {
         3 => x.clone(),
         4 => r.clone(),
-        _ => tensor(vec![rows, cols], &vec![0; n], offsets[5]),
+        _ => tensor(ctx, vec![rows, cols], &vec![0; n], offsets[5]),
     };
-    let mut rh = tensor(vec![rows, cols], &vec![0; n], 0);
-    let mut ry = tensor(vec![rows, cols], &vec![0; n], 0);
+    let mut rh = tensor(ctx, vec![rows, cols], &vec![0; n], 0);
+    let mut ry = tensor(ctx, vec![rows, cols], &vec![0; n], 0);
     let graph = capture(ctx, || {
         fused_add_channel_l2_norm_silu(
             ctx,
@@ -100,10 +101,10 @@ fn check(
         let wdata: Vec<_> = (0..cols)
             .map(|i| bf16::from_f32(((i + seed) % 7) as f32 / 8. - 0.5).to_bits())
             .collect();
-        upload(&x, &xdata);
-        upload(&r, &rdata);
-        upload(&b, &bdata);
-        upload(&w, &wdata);
+        upload(ctx, &x, &xdata);
+        upload(ctx, &r, &rdata);
+        upload(ctx, &b, &bdata);
+        upload(ctx, &w, &wdata);
         if mode & 2 != 0 {
             residual_add(
                 ctx,
@@ -122,7 +123,7 @@ fn check(
             args.bias = (mode & 1 != 0).then_some(&b);
             pointwise(ctx, args).unwrap();
         } else {
-            upload(&rh, &xdata);
+            upload(ctx, &rh, &xdata);
         }
         channel_l2_norm_silu(
             ctx,
@@ -171,11 +172,11 @@ fn channel_fused_update_each_binding_misalignment() {
 #[test]
 fn channel_fused_update_rejects_invalid_contracts() {
     let ctx = CudaContext::new(0).unwrap();
-    let x = tensor(vec![2, 96], &vec![0; 192], 0);
+    let x = tensor(&ctx, vec![2, 96], &vec![0; 192], 0);
     let r = x.clone();
-    let b = tensor(vec![96], &vec![0; 96], 0);
+    let b = tensor(&ctx, vec![96], &vec![0; 96], 0);
     let w = b.clone();
-    let h = tensor(vec![2, 96], &vec![0; 192], 0);
+    let h = tensor(&ctx, vec![2, 96], &vec![0; 192], 0);
     let mut y = h.clone();
     let call = |input: &Tensor,
                 bias: Option<&Tensor>,
@@ -198,11 +199,11 @@ fn channel_fused_update_rejects_invalid_contracts() {
         )
     };
     assert!(call(&x, Some(&b), Some(&r), &h, &w, &mut y, 1e-12).is_err());
-    y = tensor(vec![2, 96], &vec![0; 192], 0);
+    y = tensor(&ctx, vec![2, 96], &vec![0; 192], 0);
     for eps in [0., -1., f32::NAN, f32::INFINITY] {
         assert!(call(&x, Some(&b), Some(&r), &h, &w, &mut y, eps).is_err());
     }
-    let wrong = tensor(vec![95], &vec![0; 95], 0);
+    let wrong = tensor(&ctx, vec![95], &vec![0; 95], 0);
     assert!(call(&x, Some(&wrong), Some(&r), &h, &w, &mut y, 1e-12).is_err());
     assert!(call(&x, Some(&b), Some(&wrong), &h, &w, &mut y, 1e-12).is_err());
     assert!(call(&x, Some(&b), Some(&r), &h, &wrong, &mut y, 1e-12).is_err());

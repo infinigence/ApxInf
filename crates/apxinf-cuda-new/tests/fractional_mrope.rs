@@ -17,7 +17,7 @@ fn fractional_positions_keep_integer_parity_and_rebind_in_graph() {
         })
         .collect();
     let input_buffer = CudaBuffer::alloc(values.len(), 0).unwrap();
-    input_buffer.copy_from_host(&values).unwrap();
+    input_buffer.copy_from_host_on(&values, ctx.stream()).unwrap();
     let input = input_buffer
         .as_tensor(vec![2, 1, 128].into(), DType::BF16)
         .unwrap();
@@ -30,7 +30,7 @@ fn fractional_positions_keep_integer_parity_and_rebind_in_graph() {
     let positions = CudaBuffer::alloc(24, 0).unwrap();
     let upload = |ids: &[f32]| {
         let bytes: Vec<u8> = ids.iter().flat_map(|v| v.to_ne_bytes()).collect();
-        positions.copy_from_host(&bytes).unwrap();
+        positions.copy_from_host_on(&bytes, ctx.stream()).unwrap();
     };
     let read = |tensor: &apxinf_core::Tensor| {
         ctx.synchronize().unwrap();

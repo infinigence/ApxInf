@@ -16,6 +16,11 @@ struct Execution {
 }
 impl PreparedIndexedMean {
     pub fn new(ctx: &CudaContext, input: &Tensor, out: &Tensor, indices: &[u32]) -> Result<Self> {
+        if crate::workspace::is_measurement() {
+            return Err(invalid(
+                "indexed mean needs prebuilt indices during measurement",
+            ));
+        }
         if !crate::workspace::may_prepare_native_resources() {
             return Err(invalid("indexed mean preparation during capture"));
         }
@@ -48,7 +53,8 @@ impl PreparedIndexedMean {
         }
         let map = CudaBuffer::alloc(indices.len() * 4, ctx.device_id()).map_err(Error::Cuda)?;
         let bytes: Vec<_> = indices.iter().flat_map(|i| i.to_ne_bytes()).collect();
-        map.copy_from_host(&bytes).map_err(Error::Cuda)?;
+        map.copy_from_host_on(&bytes, ctx.stream())
+            .map_err(Error::Cuda)?;
         let spec = abi::Spec {
             version: 1,
             reserved: 0,
@@ -78,6 +84,9 @@ impl PreparedIndexedMean {
         })))
     }
     pub fn enqueue(&self) -> Result<()> {
+        if crate::workspace::is_measurement() {
+            return Ok(());
+        }
         crate::workspace::validate_capture_target(
             self.0.stream.device(),
             self.0.stream.handle() as usize,

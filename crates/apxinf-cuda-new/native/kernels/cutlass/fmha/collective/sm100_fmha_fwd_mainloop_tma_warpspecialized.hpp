@@ -691,11 +691,11 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
   static_assert(cute::size(ClusterShape{}) == 1 || kIs2Sm,
                 "FMHA supports one- or two-CTA clusters");
 
-  // The dedicated hd256 2-CTA kernel uses an M256N128K128 UMMA atom and
-  // therefore stages the two K128 halves of Q independently.  NumQStages is
-  // still one from the softmax/tmem point of view; this is only the smem/TMA
-  // pipeline depth.
-  static constexpr int StageCountQ = kIs2Sm ? 2 : NumQStages;
+  // apxinf: StageCountQ is declared after TileShapeQK / TileShapePVMma below,
+  // because it follows the per-KV-tile QK instruction count.  The dedicated
+  // hd256 2-CTA kernel uses an M256N128K128 UMMA atom and stages the two K128
+  // halves of Q independently; at head_dim 128 there is exactly one, and a
+  // second stage would hold the *next* M tile's rows.
 
   // apxinf: depth of the mma -> softmax S pipeline. The stock collective has
   // one S slot per Q stage, which with a single Q stage means the MMA warp
@@ -720,7 +720,6 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
           ? APXINF_FMHA_KV_STAGES
           : (sizeof(Element_) == 1 ? 4 : 3));
 
-  using StagesQ = cutlass::gemm::collective::StageCount<StageCountQ>;
   using StagesKV = cutlass::gemm::collective::StageCount<StageCountKV>;
 
   using MmaSchedule = cute::conditional_t<
@@ -749,6 +748,35 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
       decltype(make_shape(get<0>(TileShapePV{}), _128{},
                           get<2>(TileShapePV{}))),
       TileShapePV>;
+
+  // apxinf: per-KV-tile instruction counts of the 2-CTA M256N128K128 atom.  The
+  // QK reduction is sliced at K128 and every PV instruction is N128 wide, so a
+  // head_dim of 256 takes two instructions and 128 takes one.
+  //
+  // These MUST equal what the loader stages, or the first unmatched
+  // `consumer_wait` wedges the whole block.  The loader already derives both
+  // from the same shapes -- `size<2>(TileShape)/size<2>(CollectiveMmaQK::
+  // TileShape)` and `size<2>(TileShape)/size<1>(CollectiveMmaPV::TileShape)`,
+  // i.e. K/128 and D/128.  The two spellings below are the mainloop's copy of
+  // the same arithmetic: 1 at head_dim 128, 2 at 256.
+  //
+  // 2026-12-09: this block used to issue both unconditionally, because the only
+  // instantiation that reached it was the hd256 one.  The d128 2-CTA arm
+  // therefore waited on a second K and a second V stage that a d128 loader
+  // never fills.
+  static constexpr int kNumQKIterations =
+      cute::size<2>(TileShape{}) / cute::size<2>(TileShapeQK{});
+  static constexpr int kNumPVIterations =
+      cute::size<2>(TileShape{}) / cute::size<1>(TileShapePVMma{});
+  static_assert(kNumQKIterations >= 1 && kNumQKIterations <= 2,
+                "FMHA supports one or two QK instructions per KV tile");
+  static_assert(kNumPVIterations >= 1 && kNumPVIterations <= 2,
+                "FMHA supports one or two PV instructions per KV tile");
+
+  // Q smem/TMA depth: one stage per 128-wide QK K slice on the 2-CTA path, one
+  // per 128-row M half on the 1-CTA path (NumQStages).
+  static constexpr int StageCountQ = kIs2Sm ? kNumQKIterations : NumQStages;
+  using StagesQ = cutlass::gemm::collective::StageCount<StageCountQ>;
 
   using CollectiveMmaQK = typename cutlass::gemm::collective::CollectiveBuilder<
       cutlass::arch::Sm100, cutlass::arch::OpClassTensorOp,
@@ -1079,10 +1107,16 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
     Tensor tSrQ0 = tSrQ(_,_,_,q_index);
 
     if constexpr (kIs2Sm) {
-      int q_index_hi = pipeline_q_consumer_state.index();
-      pipeline_q.consumer_wait(pipeline_q_consumer_state);
-      ++pipeline_q_consumer_state;
-      Tensor tSrQ1 = tSrQ(_,_,_,q_index_hi);
+      // Second K128 half of Q.  Only a head_dim above 128 stages one; at 128
+      // the loader commits a single Q stage, so waiting on a second would park
+      // the MMA warp forever.
+      Tensor tSrQ1 = tSrQ0;
+      if constexpr (kNumQKIterations == 2) {
+        int q_index_hi = pipeline_q_consumer_state.index();
+        pipeline_q.consumer_wait(pipeline_q_consumer_state);
+        ++pipeline_q_consumer_state;
+        tSrQ1 = tSrQ(_,_,_,q_index_hi);
+      }
 
       int n_tiles = mask_tile_count;
       auto issue_qk = [&]() {
@@ -1097,16 +1131,21 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
         pipeline_kv.consumer_release(pipeline_kv_release_state);
         ++pipeline_kv_release_state;
 
-        k_index = pipeline_kv_consumer_state.index();
-        pipeline_kv.consumer_wait(pipeline_kv_consumer_state);
-        ++pipeline_kv_consumer_state;
-        gemm_reset_zero_acc(mma_qk, tSrQ1,
-                            tSrK(_, _, _, k_index), tStS_i);
+        // Second K128 slice of the reduction.  Optional: head_dim 128 fits in
+        // one instruction and the loader staged one K copy, so there is no
+        // second stage to wait on or hand back.  Releasing one anyway would
+        // outrun the producer and flip an empty barrier's parity.
+        if constexpr (kNumQKIterations == 2) {
+          k_index = pipeline_kv_consumer_state.index();
+          pipeline_kv.consumer_wait(pipeline_kv_consumer_state);
+          ++pipeline_kv_consumer_state;
+          gemm_reset_zero_acc(mma_qk, tSrQ1,
+                              tSrK(_, _, _, k_index), tStS_i);
+          pipeline_kv.consumer_release(pipeline_kv_release_state);
+          ++pipeline_kv_release_state;
+        }
         pipeline_s0.producer_commit(pipeline_s0_producer_state);
         ++pipeline_s0_producer_state;
-
-        pipeline_kv.consumer_release(pipeline_kv_release_state);
-        ++pipeline_kv_release_state;
       };
 
       auto issue_pv = [&](int tile, auto final_tile) {
@@ -1139,17 +1178,22 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
         pipeline_kv.consumer_release(pipeline_kv_release_state);
         ++pipeline_kv_release_state;
 
-        v_index = pipeline_kv_consumer_state.index();
-        pipeline_kv.consumer_wait(pipeline_kv_consumer_state);
-        ++pipeline_kv_consumer_state;
-        if (tile == 0) {
-          gemm_pv_zero(tOrP_at(p_slot), 1, v_index);
-        } else {
-          gemm_pv_accumulate(tOrP_at(p_slot), 1, v_index);
+        // Second N128 instruction of the O tile.  At head_dim 128 the single
+        // instruction above already covers all of `TileShapePV[1]`, the loader
+        // staged no second V half, and the write would land past the O
+        // accumulator's columns.
+        if constexpr (kNumPVIterations == 2) {
+          v_index = pipeline_kv_consumer_state.index();
+          pipeline_kv.consumer_wait(pipeline_kv_consumer_state);
+          ++pipeline_kv_consumer_state;
+          if (tile == 0) {
+            gemm_pv_zero(tOrP_at(p_slot), 1, v_index);
+          } else {
+            gemm_pv_accumulate(tOrP_at(p_slot), 1, v_index);
+          }
+          pipeline_kv.consumer_release(pipeline_kv_release_state);
+          ++pipeline_kv_release_state;
         }
-
-        pipeline_kv.consumer_release(pipeline_kv_release_state);
-        ++pipeline_kv_release_state;
 
         pipeline_corr.producer_commit(pipeline_corr_producer_state);
         ++pipeline_corr_producer_state;
@@ -1168,8 +1212,10 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
 
       pipeline_q.consumer_release(pipeline_q_release_state);
       ++pipeline_q_release_state;
-      pipeline_q.consumer_release(pipeline_q_release_state);
-      ++pipeline_q_release_state;
+      if constexpr (kNumQKIterations == 2) {
+        pipeline_q.consumer_release(pipeline_q_release_state);
+        ++pipeline_q_release_state;
+      }
 
       // Match the softmax warp's trailing consumer release.
       pipeline_s0.producer_commit(pipeline_s0_producer_state);

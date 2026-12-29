@@ -34,12 +34,12 @@ use super::math::{
 use super::weights::Gr00tWeights;
 use super::Gr00tConfig;
 
-// The current stable-address bump arena needs cumulative allocation volume,
-// not peak live bytes. Nsight measured 2.521 GiB for the representative
-// three-view input; 4 GiB leaves alignment and small-shape variance headroom.
-// This is intentionally a first graph-correctness bound, not the final memory
-// plan. The maintained rationale lives in doc/gr00t-n1.7.md.
-const INITIAL_GRAPH_WORKSPACE_BYTES: usize = 4usize << 30;
+// Logical bound on activation offsets during virtual measurement; it reserves
+// no device memory, and the final arena is allocated at the measured peak.
+// The value is the real arena the graph path reserved before measurement
+// (Nsight measured 2.521 GiB cumulative for three views), so every profile
+// that prepared before still fits.
+const MEASUREMENT_ADDRESS_SPACE_BYTES: usize = 4usize << 30;
 const USE_FUSED_FP8_RMS_NORM: bool = true;
 const USE_FUSED_FP8_VISION_LAYER_NORM: bool = true;
 const USE_FUSED_FP8_VISION_CONCAT_QUANT: bool = true;
@@ -54,6 +54,122 @@ const USE_FUSED_FP8_SELF_QKV_BIAS: bool = true;
 const USE_FUSED_ADAPTIVE_LAYER_NORM_QUANT: bool = true;
 const USE_FUSED_FFN_BIAS_RESIDUAL: bool = true;
 const USE_FUSED_FP8_DIT_RESIDUAL_LAYER_NORM_QUANT: bool = true;
+
+/// Leading-byte budgets of the DiT window prefetch: while the DRAM-light
+/// kernels before a weight-streaming GEMM run (bias/attention, LayerNorm,
+/// GELU, split-K reduce + adaptive LayerNorm), a side lane warms the prefix
+/// of that GEMM's weight in L2. `APXINF_GR00T_DIT_L2_PREFETCH_KB` overrides
+/// the four budgets as `output,fc1,fc2,next_query` KiB; `off` disables it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DitWindowPrefetch {
+    output: u64,
+    fc1: u64,
+    fc2: u64,
+    next_query: u64,
+}
+
+impl DitWindowPrefetch {
+    const DEFAULT_KIB: [u64; 4] = [2048, 2048, 2048, 4096];
+
+    fn from_kib(kib: [u64; 4]) -> Option<Self> {
+        let [output, fc1, fc2, next_query] = kib.map(|value| value << 10);
+        (output | fc1 | fc2 | next_query != 0).then_some(Self {
+            output,
+            fc1,
+            fc2,
+            next_query,
+        })
+    }
+
+    fn parse(value: Option<&str>) -> Option<Self> {
+        let Some(value) = value else {
+            return Self::from_kib(Self::DEFAULT_KIB);
+        };
+        if value.trim() == "off" {
+            return None;
+        }
+        let parsed = value
+            .split(',')
+            .map(|part| part.trim().parse::<u64>().ok())
+            .collect::<Option<Vec<_>>>()?;
+        Self::from_kib(parsed.try_into().ok()?)
+    }
+
+    fn resolve<E: Gr00tPrecisionExecution>(sm: u32) -> Option<Self> {
+        if !E::USE_DIT_WINDOW_L2_PREFETCH || sm != 110 {
+            return None;
+        }
+        static RESOLVED: std::sync::OnceLock<Option<DitWindowPrefetch>> =
+            std::sync::OnceLock::new();
+        *RESOLVED.get_or_init(|| {
+            Self::parse(std::env::var("APXINF_GR00T_DIT_L2_PREFETCH_KB").ok().as_deref())
+        })
+    }
+}
+
+/// Leading-byte budgets of the BF16 Qwen backbone window prefetch, issued
+/// before the DRAM-light kernels that precede each weight-streaming GEMM:
+/// the attention RMSNorm (query), q/k RMSNorm+mRoPE and attention (output),
+/// the residual add + FFN RMSNorm (gate) and SiLU*mul (down).
+/// `APXINF_GR00T_QWEN_L2_PREFETCH_KB` overrides them as
+/// `query,output,gate,down` KiB; `off` disables it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QwenWindowPrefetch {
+    query: u64,
+    output: u64,
+    gate: u64,
+    down: u64,
+}
+
+impl QwenWindowPrefetch {
+    const DEFAULT_KIB: [u64; 4] = [3072, 8192, 4096, 3072];
+
+    fn parse(value: Option<&str>) -> Option<Self> {
+        let kib = match value {
+            None => Self::DEFAULT_KIB,
+            Some(value) if value.trim() == "off" => return None,
+            Some(value) => value
+                .split(',')
+                .map(|part| part.trim().parse::<u64>().ok())
+                .collect::<Option<Vec<_>>>()?
+                .try_into()
+                .ok()?,
+        };
+        let [query, output, gate, down] = kib.map(|value| value << 10);
+        (query | output | gate | down != 0).then_some(Self { query, output, gate, down })
+    }
+
+    fn resolve<E: Gr00tPrecisionExecution>(sm: u32) -> Option<Self> {
+        if !E::USE_DIT_WINDOW_L2_PREFETCH || sm != 110 {
+            return None;
+        }
+        static RESOLVED: std::sync::OnceLock<Option<QwenWindowPrefetch>> =
+            std::sync::OnceLock::new();
+        *RESOLVED.get_or_init(|| {
+            Self::parse(std::env::var("APXINF_GR00T_QWEN_L2_PREFETCH_KB").ok().as_deref())
+        })
+    }
+}
+
+fn prefetch_l2_tensor_prefix(backend: &RuntimeBackend, weight: &Tensor, bytes: u64) -> Result<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    ops::l2_prefetch_prefix(backend.context(), weight, bytes)
+}
+
+fn prefetch_l2_prefix<L: DeviceLinearWeights>(
+    backend: &RuntimeBackend,
+    linear: &L,
+    bytes: u64,
+) -> Result<()> {
+    match linear.window_prefetch_weight() {
+        Some(weight) if bytes > 0 => {
+            ops::l2_prefetch_prefix(backend.context(), weight, bytes)
+        }
+        _ => Ok(()),
+    }
+}
 
 /// Precision-specific weight materialization and layer-composition policy.
 ///
@@ -72,6 +188,7 @@ pub(super) trait Gr00tPrecisionExecution: Sized + 'static {
     const QK_RMS_MROPE_LEGACY_ENV: Option<&'static str> = None;
     const USE_PRECOMPUTED_BF16_VISION_ROPE: bool = false;
     const USE_FUSED_BF16_VISION_MLP_RESIDUAL_NORM: bool = false;
+    const USE_DIT_WINDOW_L2_PREFETCH: bool = false;
     const USE_BIAS_RESIDUAL_ADAPTIVE_LAYER_NORM: bool = false;
     const USE_BIAS_RESIDUAL_LAYER_NORM: bool = false;
     /// Architectures covered by this precision's accepted execution plan.
@@ -304,7 +421,7 @@ impl Gr00tGraphInputs {
         let token_ids =
             DeviceBuffer::alloc(token_bytes.len(), backend.device_id()).map_err(Error::Cuda)?;
         token_ids
-            .copy_from_host(&token_bytes)
+            .copy_from_host_on(&token_bytes, backend.context().stream())
             .map_err(Error::Cuda)?;
         Ok(Self {
             pixel_values,
@@ -344,7 +461,7 @@ impl Gr00tGraphInputs {
             )));
         }
         self.token_ids
-            .copy_from_host(&token_bytes)
+            .copy_from_host_on(&token_bytes, backend.context().stream())
             .map_err(Error::Cuda)
     }
 }
@@ -739,6 +856,7 @@ impl<E: Gr00tPrecisionExecution> Gr00tExecutor<E> {
         token_buffer: Option<DeviceBuffer>,
     ) -> Result<()> {
         self.prepare_embodiment(observation.embodiment_id)?;
+        self.prepare_backbone_positions(observation)?;
         if let Some(buffer) = token_buffer {
             self.backbone_token_cache = Some((observation.token_ids.clone(), buffer));
         } else if !matches!(
@@ -755,7 +873,9 @@ impl<E: Gr00tPrecisionExecution> Gr00tExecutor<E> {
                 _ => DeviceBuffer::alloc(bytes.len(), self.backend.device_id())
                     .map_err(Error::Cuda)?,
             };
-            buffer.copy_from_host(&bytes).map_err(Error::Cuda)?;
+            buffer
+                .copy_from_host_on(&bytes, self.backend.context().stream())
+                .map_err(Error::Cuda)?;
             self.backbone_token_cache = Some((observation.token_ids.clone(), buffer));
         }
         let token_groups = build_backbone_token_groups(
@@ -802,15 +922,16 @@ impl<E: Gr00tPrecisionExecution> Gr00tExecutor<E> {
         inputs: Gr00tGraphInputs,
         device_observation: Gr00tObservation,
     ) -> Result<Gr00tCapturedGraph> {
-        let workspace = ops::ExecutionSession::with_capacity(
-            INITIAL_GRAPH_WORKSPACE_BYTES,
-            self.backend.device_id(),
-        )?;
+        // Measure activation offsets without device execution or tuning;
+        // native selection and binding happen on the final real arena.
+        let mut workspace =
+            ops::ExecutionSession::with_virtual_capacity(MEASUREMENT_ADDRESS_SPACE_BYTES)?;
 
         let preflight_start = Instant::now();
-        let eager_output =
-            ops::prepare_with_session(&workspace, || self.infer_device(&device_observation))
-                .map_err(|error| Error::Other(format!("whole-graph preflight failed: {error}")))?;
+        let eager_output = workspace.prepare_right_sized(self.backend.device_id(), |session| {
+            ops::prepare_with_session(session, || self.infer_device(&device_observation))
+                .map_err(|error| Error::Other(format!("whole-graph preflight failed: {error}")))
+        })?;
         self.backend.synchronize()?;
         let preflight_seconds = preflight_start.elapsed().as_secs_f64();
         drop(eager_output);
@@ -861,17 +982,7 @@ impl<E: Gr00tPrecisionExecution> Gr00tExecutor<E> {
         Ok(())
     }
 
-    fn forward_backbone(
-        &mut self,
-        observation: &Gr00tObservation,
-        token_groups: &Gr00tBackboneTokenGroups,
-    ) -> Result<Tensor> {
-        let _backbone_range = crate::profiling::trace::range("gr00t_backbone");
-        let pixels = if observation.pixel_values.device() == self.backend.device() {
-            observation.pixel_values.clone()
-        } else {
-            self.backend.to_device(&observation.pixel_values)?
-        };
+    fn prepare_backbone_positions(&mut self, observation: &Gr00tObservation) -> Result<()> {
         if !matches!(
             &self.vision_position_cache,
             Some((grid, _)) if grid == &observation.image_grid_thw
@@ -888,6 +999,38 @@ impl<E: Gr00tPrecisionExecution> Gr00tExecutor<E> {
             )?;
             self.vision_position_cache = Some((observation.image_grid_thw.clone(), positions));
         }
+        let position_ids = multimodal_rope_positions(
+            &self.backbone_config,
+            &observation.token_ids,
+            &observation.image_grid_thw,
+        )?;
+        if !matches!(&self.backbone_position_cache, Some((cached, _)) if cached == &position_ids) {
+            let bytes = position_ids
+                .iter()
+                .flat_map(|position| position.to_ne_bytes())
+                .collect::<Vec<_>>();
+            let buffer =
+                DeviceBuffer::alloc(bytes.len(), self.backend.device_id()).map_err(Error::Cuda)?;
+            buffer
+                .copy_from_host_on(&bytes, self.backend.context().stream())
+                .map_err(Error::Cuda)?;
+            self.backbone_position_cache = Some((position_ids, buffer));
+        }
+        Ok(())
+    }
+
+    fn forward_backbone(
+        &mut self,
+        observation: &Gr00tObservation,
+        token_groups: &Gr00tBackboneTokenGroups,
+    ) -> Result<Tensor> {
+        let _backbone_range = crate::profiling::trace::range("gr00t_backbone");
+        let pixels = if observation.pixel_values.device() == self.backend.device() {
+            observation.pixel_values.clone()
+        } else {
+            self.backend.to_device(&observation.pixel_values)?
+        };
+        self.prepare_backbone_positions(observation)?;
         let positions = &self
             .vision_position_cache
             .as_ref()
@@ -1119,8 +1262,9 @@ impl<E: Gr00tPrecisionExecution> Gr00tExecutor<E> {
             },
             use_fused_bf16_vision_mlp_residual_norm,
             Some(&vision_bias_residual),
-            E::USE_CACHED_VISION_RESIDUAL_LAYER_NORM && self.backend.context().caps().sm == 87,
-            E::USE_BATCHED_VISION_ATTENTION && self.backend.context().caps().sm == 87,
+            E::USE_CACHED_VISION_RESIDUAL_LAYER_NORM
+                && matches!(self.backend.context().caps().sm, 87 | 110),
+            E::USE_BATCHED_VISION_ATTENTION && matches!(self.backend.context().caps().sm, 87 | 110),
         )
         .map_err(|error| Error::Other(format!("GR00T vision forward failed: {error}")))?;
         let image_positions = &token_groups.image;
@@ -1164,25 +1308,12 @@ impl<E: Gr00tPrecisionExecution> Gr00tExecutor<E> {
             false,
             &image_indices,
         )?;
-        let position_ids = multimodal_rope_positions(
-            &self.backbone_config,
-            &observation.token_ids,
-            &observation.image_grid_thw,
-        )?;
-        let position_buffer = match &self.backbone_position_cache {
-            Some((cached, buffer)) if cached == &position_ids => buffer.clone(),
-            _ => {
-                let bytes = position_ids
-                    .iter()
-                    .flat_map(|position| position.to_ne_bytes())
-                    .collect::<Vec<_>>();
-                let buffer = DeviceBuffer::alloc(bytes.len(), self.backend.device_id())
-                    .map_err(Error::Cuda)?;
-                buffer.copy_from_host(&bytes).map_err(Error::Cuda)?;
-                self.backbone_position_cache = Some((position_ids.clone(), buffer.clone()));
-                buffer
-            }
-        };
+        let position_buffer = self
+            .backbone_position_cache
+            .as_ref()
+            .ok_or_else(|| Error::Other("GR00T text positions were not prepared".into()))?
+            .1
+            .clone();
         for layer in 0..self.backbone_config.text.n_layers {
             let _layer_range = crate::profiling::trace::range("gr00t_qwen_layer");
             hidden = forward_qwen_layer(
@@ -1190,6 +1321,8 @@ impl<E: Gr00tPrecisionExecution> Gr00tExecutor<E> {
                 &self.backbone_config,
                 &self.backbone_text,
                 &self.backbone_linears,
+                QwenWindowPrefetch::resolve::<E>(self.backend.context().caps().sm)
+                    .filter(|_| self.backbone_linears.is_empty()),
                 E::USE_FUSED_QK_RMS_MROPE
                     && E::OPTIMIZED_SMS.contains(&self.backend.context().caps().sm)
                     && E::QK_RMS_MROPE_LEGACY_ENV
@@ -1204,6 +1337,9 @@ impl<E: Gr00tPrecisionExecution> Gr00tExecutor<E> {
             if let Some(deepstack) = vision_output.deepstack.get(layer) {
                 hidden = scatter_rows(&*self.backend, &hidden, deepstack, true, &image_indices)?;
             }
+        }
+        if QwenWindowPrefetch::resolve::<E>(self.backend.context().caps().sm).is_some() {
+            ops::l2_warm_join(self.backend.context())?;
         }
         // GR00T consumes Qwen3-VL's selected decoder-layer hidden state via
         // `outputs.hidden_states[-1]`. That value is captured before the
@@ -1312,6 +1448,7 @@ impl<E: Gr00tPrecisionExecution> Gr00tExecutor<E> {
             && hidden.shape().dims() == [41, 1536]
             && std::env::var_os("APXINF_GR00T_BF16_LEGACY_BIAS_RESIDUAL_ADAPTIVE_LN").is_none();
         let mut pending_feed_forward: Option<(Tensor, Tensor)> = None;
+        let window_prefetch = DitWindowPrefetch::resolve::<E>(self.backend.context().caps().sm);
 
         for (layer_index, block) in self.action.dit_blocks.iter().enumerate() {
             let _block_range = crate::profiling::trace::range("gr00t_dit_block");
@@ -1454,6 +1591,9 @@ impl<E: Gr00tPrecisionExecution> Gr00tExecutor<E> {
                 && hidden.shape().dims() == [41, self.config.input_embedding_dim]
                 && std::env::var_os("APXINF_GR00T_W8A8_LEGACY_ATTENTION_BIAS_RESIDUAL").is_none();
             let defer_attention_bias = use_bias_residual_layer_norm || fuse_attention_bias_residual;
+            if let Some(window) = window_prefetch {
+                prefetch_l2_prefix(&self.backend, &block.attention.output, window.output)?;
+            }
             let attention = match prepared_key_value {
                 Some(key_value) => forward_attention_with_prepared_key_value(
                     &*self.backend,
@@ -1477,6 +1617,9 @@ impl<E: Gr00tPrecisionExecution> Gr00tExecutor<E> {
                     !defer_attention_bias,
                 )?,
             };
+            if let Some(window) = window_prefetch {
+                prefetch_l2_prefix(&self.backend, &block.feed_forward.input, window.fc1)?;
+            }
             let fused_normalized = if USE_FUSED_FP8_DIT_RESIDUAL_LAYER_NORM_QUANT
                 && use_thor_fp8_fusions::<E>(self.backend.context().caps().sm)
                 && std::env::var_os("APXINF_GR00T_FP8_LEGACY_DIT_RESIDUAL_LN").is_none()
@@ -1565,14 +1708,41 @@ impl<E: Gr00tPrecisionExecution> Gr00tExecutor<E> {
                     };
                 }
                 if use_bias_residual_adaptive_layer_norm {
-                    pending_feed_forward = Some((
+                    let projection = if let Some(window) = window_prefetch {
+                        let next_query = self
+                            .action
+                            .dit_blocks
+                            .get(layer_index + 1)
+                            .map(|next| -> Result<Option<&Tensor>> {
+                                if dit_attention_source(&self.config, layer_index + 1)?
+                                    == Gr00tDitAttentionSource::StateActionSelf
+                                {
+                                    Ok(next
+                                        .attention
+                                        .fused_qkv
+                                        .as_ref()
+                                        .and_then(DeviceLinearWeights::window_prefetch_weight))
+                                } else {
+                                    Ok(next.attention.query.window_prefetch_weight())
+                                }
+                            })
+                            .transpose()?
+                            .flatten();
+                        forward_feed_forward_projection_window_prefetch(
+                            &*self.backend,
+                            &normalized,
+                            &block.feed_forward,
+                            window,
+                            next_query,
+                        )?
+                    } else {
                         forward_feed_forward_projection(
                             &*self.backend,
                             &normalized,
                             &block.feed_forward,
-                        )?,
-                        residual.clone(),
-                    ));
+                        )?
+                    };
+                    pending_feed_forward = Some((projection, residual.clone()));
                     residual
                 } else if USE_FUSED_FFN_BIAS_RESIDUAL
                     && block.feed_forward.output.uses_quantized_output()
@@ -1666,6 +1836,9 @@ impl<E: Gr00tPrecisionExecution> Gr00tExecutor<E> {
             1,
             self.config.action_horizon,
         )?;
+        if window_prefetch.is_some() {
+            ops::l2_warm_join(self.backend.context())?;
+        }
         euler_update(self.backend.context(), actions, &velocity, step.delta)
     }
 }
@@ -2155,14 +2328,22 @@ fn euler_update(ctx: &Context, state: &Tensor, velocity: &Tensor, dt: f32) -> Re
     Ok(output)
 }
 
-fn rms_norm(backend: &RuntimeBackend, input: &Tensor, weight: &Tensor, eps: f32) -> Result<Tensor> {
-    let output = backend
-        .context()
-        .allocate_output(input.shape().clone(), input.dtype())?;
-    ops::norm::norm(
-        backend.context(),
-        ops::NormArgs::rms(input, weight, &output, eps),
-    )?;
+fn rms_norm<L: DeviceLinearWeights>(
+    backend: &RuntimeBackend,
+    input: &Tensor,
+    weight: &Tensor,
+    eps: f32,
+) -> Result<Tensor> {
+    let ctx = backend.context();
+    let output = ctx.allocate_output(input.shape().clone(), input.dtype())?;
+    let mut args = ops::NormArgs::rms(input, weight, &output, eps);
+    if ctx.caps().sm == 110
+        && matches!(input.shape().dims(), [rows, 2048] if *rows >= 16)
+        && L::use_interleaved_rms()
+    {
+        args.numerics = ops::NormNumerics::InterleavedRms;
+    }
+    ops::norm::norm(ctx, args)?;
     Ok(output)
 }
 
@@ -2258,6 +2439,30 @@ fn forward_feed_forward_projection<E: Gr00tPrecisionExecution>(
     weights: &Gr00tDeviceFeedForwardWeights<E>,
 ) -> Result<Tensor> {
     forward_feed_forward_projection_with_quantized_input(backend, input, None, weights)
+}
+
+/// BF16 FC1 -> bias GELU -> FC2, identical to `forward_feed_forward_projection`
+/// on the BF16 path, with window prefetches of FC2 (after FC1) and of the
+/// next block's query projection (after FC2).
+fn forward_feed_forward_projection_window_prefetch<E: Gr00tPrecisionExecution>(
+    backend: &RuntimeBackend,
+    input: &Tensor,
+    weights: &Gr00tDeviceFeedForwardWeights<E>,
+    window: DitWindowPrefetch,
+    next_query: Option<&Tensor>,
+) -> Result<Tensor> {
+    let hidden = weights.input.forward(input, backend)?;
+    prefetch_l2_prefix(backend, &weights.output, window.fc2)?;
+    let hidden = if let Some(output) = weights.input.packed8_bias_gelu(&hidden, backend)? {
+        output
+    } else {
+        bias_activation(backend.context(), &hidden, weights.input.bias(), ops::pointwise::PointwiseActivation::Gelu)?
+    };
+    let output = weights.output.forward(&hidden, backend)?;
+    if let Some(next_query) = next_query.filter(|_| window.next_query > 0) {
+        ops::l2_prefetch_prefix(backend.context(), next_query, window.next_query)?;
+    }
+    Ok(output)
 }
 
 fn forward_feed_forward_projection_with_quantized_input<E: Gr00tPrecisionExecution>(
@@ -2906,6 +3111,7 @@ fn forward_qwen_layer<L: DeviceLinearWeights>(
     config: &Qwen3VLConfig,
     weights: &Qwen3VLTextWeights,
     linears: &BTreeMap<String, L>,
+    window_prefetch: Option<QwenWindowPrefetch>,
     use_fused_qk_rms_mrope: bool,
     input: &Tensor,
     layer_index: usize,
@@ -2914,6 +3120,9 @@ fn forward_qwen_layer<L: DeviceLinearWeights>(
     let sequence_len = input.shape().dims()[0];
     let text = &config.text;
     let layer = &weights.layers[layer_index];
+    if let Some(window) = window_prefetch {
+        prefetch_l2_tensor_prefix(backend, &layer.wq, window.query)?;
+    }
     let prefix = format!("backbone.text.layers.{layer_index}");
     let query_name = format!("{prefix}.query");
     let key_name = format!("{prefix}.key");
@@ -2928,7 +3137,7 @@ fn forward_qwen_layer<L: DeviceLinearWeights>(
         });
     let fused_qkv_norm = shared_qkv.is_some() && USE_FUSED_FP8_RMS_NORM;
     let normalized = if !fused_qkv_norm {
-        Some(rms_norm(
+        Some(rms_norm::<L>(
             backend,
             input,
             &layer.attn_norm_weight,
@@ -3018,6 +3227,9 @@ fn forward_qwen_layer<L: DeviceLinearWeights>(
             &layer.wv,
         )?
     };
+    if let Some(window) = window_prefetch {
+        prefetch_l2_tensor_prefix(backend, &layer.wo, window.output)?;
+    }
     let query = query.reshape(vec![sequence_len * text.n_heads, text.head_dim])?;
     let key = key.reshape(vec![sequence_len * text.n_kv_heads, text.head_dim])?;
     let value = value.reshape(vec![sequence_len, text.n_kv_heads, text.head_dim])?;
@@ -3047,9 +3259,9 @@ fn forward_qwen_layer<L: DeviceLinearWeights>(
             position_ids,
         )?
     } else {
-        let query = rms_norm(backend, &query, &layer.q_norm_weight, text.rms_norm_eps)?
+        let query = rms_norm::<L>(backend, &query, &layer.q_norm_weight, text.rms_norm_eps)?
             .reshape(vec![sequence_len, text.n_heads, text.head_dim])?;
-        let key = rms_norm(backend, &key, &layer.k_norm_weight, text.rms_norm_eps)?
+        let key = rms_norm::<L>(backend, &key, &layer.k_norm_weight, text.rms_norm_eps)?
             .reshape(vec![sequence_len, text.n_kv_heads, text.head_dim])?;
         let query = ops::rope::apply_mrope(
             backend.context(),
@@ -3080,6 +3292,9 @@ fn forward_qwen_layer<L: DeviceLinearWeights>(
         &attention,
         &layer.wo,
     )?;
+    if let Some(window) = window_prefetch {
+        prefetch_l2_tensor_prefix(backend, &layer.w_gate, window.gate)?;
+    }
     let hidden = backend.add(input, &attention)?;
     let gate_name = format!("{prefix}.gate");
     let up_name = format!("{prefix}.up");
@@ -3091,7 +3306,7 @@ fn forward_qwen_layer<L: DeviceLinearWeights>(
         .is_some_and(|(gate, _)| gate.activation_scale().is_some())
         && USE_FUSED_FP8_RMS_NORM;
     let normalized = if !fused_gate_up_norm {
-        Some(rms_norm(
+        Some(rms_norm::<L>(
             backend,
             &hidden,
             &layer.ffn_norm_weight,
@@ -3153,6 +3368,9 @@ fn forward_qwen_layer<L: DeviceLinearWeights>(
             &layer.w_up,
         )?
     };
+    if let Some(window) = window_prefetch {
+        prefetch_l2_tensor_prefix(backend, &layer.w_down, window.down)?;
+    }
     let down_name = format!("{prefix}.down");
     let feed_forward = if let Some(down) = linears
         .get(&down_name)
@@ -3338,6 +3556,45 @@ mod tests {
         int8_executor::Gr00tInt8Execution,
     };
     use super::*;
+
+    #[test]
+    fn dit_window_prefetch_is_bf16_thor_only_and_parses_budgets() {
+        assert_eq!(DitWindowPrefetch::resolve::<Gr00tFp8Execution>(110), None);
+        assert_eq!(DitWindowPrefetch::resolve::<Gr00tInt8Execution>(110), None);
+        assert_eq!(DitWindowPrefetch::resolve::<Gr00tBf16Execution>(87), None);
+        let default = DitWindowPrefetch::parse(None).expect("default budgets");
+        assert_eq!(
+            [default.output, default.fc1, default.fc2, default.next_query],
+            DitWindowPrefetch::DEFAULT_KIB.map(|kib| kib << 10)
+        );
+        assert_eq!(DitWindowPrefetch::parse(Some("off")), None);
+        assert_eq!(DitWindowPrefetch::parse(Some("0,0,0,0")), None);
+        assert_eq!(DitWindowPrefetch::parse(Some("1,2,3")), None);
+        assert_eq!(DitWindowPrefetch::parse(Some("1,x,3,4")), None);
+        assert_eq!(
+            DitWindowPrefetch::parse(Some("1, 2,0,4")),
+            Some(DitWindowPrefetch { output: 1 << 10, fc1: 2 << 10, fc2: 0, next_query: 4 << 10 })
+        );
+    }
+
+    #[test]
+    fn qwen_window_prefetch_is_bf16_thor_only_and_parses_budgets() {
+        assert_eq!(QwenWindowPrefetch::resolve::<Gr00tFp8Execution>(110), None);
+        assert_eq!(QwenWindowPrefetch::resolve::<Gr00tInt8Execution>(110), None);
+        assert_eq!(QwenWindowPrefetch::resolve::<Gr00tBf16Execution>(87), None);
+        let default = QwenWindowPrefetch::parse(None).expect("default budgets");
+        assert_eq!(
+            [default.query, default.output, default.gate, default.down],
+            QwenWindowPrefetch::DEFAULT_KIB.map(|kib| kib << 10)
+        );
+        assert_eq!(QwenWindowPrefetch::parse(Some("off")), None);
+        assert_eq!(QwenWindowPrefetch::parse(Some("0,0,0,0")), None);
+        assert_eq!(QwenWindowPrefetch::parse(Some("1,2")), None);
+        assert_eq!(
+            QwenWindowPrefetch::parse(Some("0,8,1,2")),
+            Some(QwenWindowPrefetch { query: 0, output: 8 << 10, gate: 1 << 10, down: 2 << 10 })
+        );
+    }
 
     #[test]
     fn thor_fp8_fusions_preserve_other_architecture_and_precision_paths() {

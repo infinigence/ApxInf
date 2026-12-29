@@ -3,7 +3,7 @@
 Dump HuggingFace reference activations + greedy token IDs for the apxinf
 Qwen3-VL test suite.
 
-Produces .npz files under tests/qwen3vl_reference/ that the apxinf unit tests
+Produces .npz files under verification/golden/qwen3vl_reference/ that the apxinf unit tests
 diff against their own outputs. Every dump is deterministic and uses bf16 on
 CUDA (matches the apxinf runtime dtype).
 
@@ -36,7 +36,7 @@ Usage:
     python scripts/hf_reference_dump.py --only qwen3vl_image
 
 Not part of the Rust build. Run locally to produce reference files, commit
-them (or ignore, see comment in tests/qwen3vl_reference/README.md), then
+them (or ignore, see comment in verification/golden/qwen3vl_reference/README.md), then
 Rust tests consume them via numpy npz format.
 """
 
@@ -50,7 +50,7 @@ import torch
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-OUTPUT_DIR = REPO_ROOT / "tests" / "qwen3vl_reference"
+OUTPUT_DIR = REPO_ROOT / "verification" / "golden" / "qwen3vl_reference"
 
 TINYLLAMA_MODEL_ENV = "APXINF_TINYLLAMA_MODEL_DIR"
 QWEN3VL_MODEL_ENV = "APXINF_QWEN3VL_MODEL_DIR"

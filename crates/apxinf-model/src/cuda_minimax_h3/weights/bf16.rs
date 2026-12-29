@@ -2,9 +2,9 @@
 //! No activation computation lives here.
 use super::host::Checkpoint;
 use crate::cuda_minimax_h3::backend::ops::RepackedWeight;
-use crate::cuda_minimax_h3::backend::{CudaBuffer, CudaContext};
+use crate::cuda_minimax_h3::backend::{transfers, CudaContext};
 use crate::cuda_minimax_h3::config::*;
-use apxinf_core::{DType, Error, Result, Shape, Tensor};
+use apxinf_core::{DType, Device, Error, Result, Shape, Tensor};
 use std::path::Path;
 
 /// One W8A8 linear: INT8 weight (logical `[K, N]`, physical layout owned by `layout`) and
@@ -109,11 +109,12 @@ pub(in crate::cuda_minimax_h3) struct DitWeights {
 }
 
 pub(in crate::cuda_minimax_h3) fn upload(tensor: &Tensor, device: usize) -> Result<Tensor> {
-    let bytes = tensor
-        .storage()
-        .as_cpu()
-        .ok_or_else(|| Error::Other("MiniMax-H3 upload requires host weights".into()))?;
-    upload_bytes(bytes, tensor.shape().clone(), tensor.dtype(), device)
+    if tensor.device() != Device::Cpu {
+        return Err(Error::Other(
+            "MiniMax-H3 upload requires host weights".into(),
+        ));
+    }
+    transfers::to_cuda(tensor, device)
 }
 
 pub(in crate::cuda_minimax_h3) fn upload_bytes(
@@ -122,9 +123,8 @@ pub(in crate::cuda_minimax_h3) fn upload_bytes(
     dtype: DType,
     device: usize,
 ) -> Result<Tensor> {
-    let buffer = CudaBuffer::alloc(bytes.len(), device).map_err(Error::Cuda)?;
-    buffer.copy_from_host(bytes).map_err(Error::Cuda)?;
-    buffer.as_tensor(shape, dtype).map_err(Error::Cuda)
+    let host = Tensor::from_raw(shape, dtype, Device::Cpu, bytes.to_vec())?;
+    transfers::to_cuda(&host, device)
 }
 
 pub(super) fn f32_vec(bytes: &[u8]) -> Vec<f32> {

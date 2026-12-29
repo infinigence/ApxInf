@@ -33,7 +33,7 @@ pub(crate) struct Bindings {
     pub scale: f32,
 }
 
-unsafe extern "C" {
+device_work_abi! {
     pub(crate) fn apxinf_quantization_fp8_per_tensor(
         input: *const c_void,
         output: *mut c_void,
@@ -53,7 +53,7 @@ mod fixed_launchers {
 
     use crate::ffi::raw::cuda_runtime::{cudaError_t, cudaStream_t};
 
-    unsafe extern "C" {
+    device_work_abi! {
         pub(crate) fn apxinf_quantization_concat_rows_quantize_bf16_e4m3(
             first: *const c_void,
             second: *const c_void,

@@ -212,6 +212,9 @@ pub(crate) fn normalize(ctx: &CudaContext, args: RelativeAttentionArgs<'_>) -> R
 pub(crate) fn execute(ctx: &CudaContext, normalized: Normalized) -> Result<()> {
     // The bindings point into these buffers; hold them until the launch returns.
     let _storage = &normalized.storage;
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
     crate::workspace::validate_capture_target(
         ctx.device_id(),
         normalized.bindings.stream as usize,

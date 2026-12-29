@@ -4,13 +4,21 @@ use apxinf_cuda_new::{
 };
 use half::bf16;
 fn tensor(d: &[usize], values: &[f32]) -> Tensor {
-    let b = CudaBuffer::alloc(values.len() * 2, 0).unwrap();
     let bytes: Vec<_> = values
         .iter()
         .flat_map(|&x| bf16::from_f32(x).to_bits().to_ne_bytes())
         .collect();
-    b.copy_from_host(&bytes).unwrap();
-    b.as_tensor(Shape::new(d.to_vec()), DType::BF16).unwrap()
+    apxinf_cuda_new::transfers::to_cuda(
+        &Tensor::from_raw(
+            Shape::new(d.to_vec()),
+            DType::BF16,
+            apxinf_core::Device::Cpu,
+            bytes,
+        )
+        .unwrap(),
+        0,
+    )
+    .unwrap()
 }
 fn read(t: &Tensor) -> Vec<f32> {
     let mut b = vec![0; t.size_in_bytes()];
@@ -115,7 +123,7 @@ fn conv3d_cpu_geometry_capture_and_lifetime() {
                     .iter()
                     .flat_map(|&x| bf16::from_f32(x).to_bits().to_ne_bytes())
                     .collect();
-                b.copy_from_host(&bytes).unwrap();
+                b.copy_from_host_on(&bytes, ctx.stream()).unwrap();
                 b.as_tensor(Shape::new(d.to_vec()), DType::BF16).unwrap()
             } else {
                 tensor(&d, &xvalues)
@@ -132,7 +140,7 @@ fn conv3d_cpu_geometry_capture_and_lifetime() {
                         .iter()
                         .flat_map(|&x| bf16::from_f32(x).to_bits().to_ne_bytes())
                         .collect();
-                    b.copy_from_host(&bytes).unwrap();
+                    b.copy_from_host_on(&bytes, ctx.stream()).unwrap();
                     b.as_tensor(Shape::new(vec![h, d[1], d[2], d[3]]), DType::BF16)
                         .unwrap()
                 } else {
@@ -238,7 +246,7 @@ fn conv3d_cpu_geometry_capture_and_lifetime() {
                 .collect();
             CudaBuffer::from_tensor(&x)
                 .unwrap()
-                .copy_from_host(&bytes)
+                .copy_from_host_on(&bytes, ctx.stream())
                 .unwrap();
             let updated_history: Vec<_> = hvalues.iter().map(|&x| -x).collect();
             if let Some(history) = &history {
@@ -248,7 +256,7 @@ fn conv3d_cpu_geometry_capture_and_lifetime() {
                     .collect();
                 CudaBuffer::from_tensor(history)
                     .unwrap()
-                    .copy_from_host(&bytes)
+                    .copy_from_host_on(&bytes, ctx.stream())
                     .unwrap();
             }
             for _ in 0..3 {
@@ -273,7 +281,7 @@ fn conv3d_lowered_gemm_tiled_fallback_eager_and_graph() {
         .iter()
         .flat_map(|&x| bf16::from_f32(x).to_bits().to_ne_bytes())
         .collect();
-    input_view.copy_from_host(&input_bytes).unwrap();
+    input_view.copy_from_host_on(&input_bytes, ctx.stream()).unwrap();
     let input = input_view
         .as_tensor(Shape::new(vec![1, 1, width, channels]), DType::BF16)
         .unwrap();

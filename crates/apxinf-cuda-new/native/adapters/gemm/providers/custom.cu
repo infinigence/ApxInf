@@ -218,6 +218,34 @@ cudaError_t launch_postprocess(const Spec& spec,
                                CommonResources& resources,
                                const apxinf_gemm_bindings_t& bindings,
                                void* projection) {
+  // The override lets the kernel harness compare both implementations with
+  // identical GEMM recipes and a single binary/build identity.
+  static const bool scalar_bias_gelu =
+      std::getenv("APXINF_GEMM_BIAS_GELU_SCALAR") != nullptr;
+  if (!scalar_bias_gelu &&
+      spec.semantic == APXINF_GEMM_SEMANTIC_GEMM_BIAS_GELU &&
+      spec.a_dtype == APXINF_DTYPE_BF16 &&
+      spec.b_dtype == APXINF_DTYPE_BF16 &&
+      spec.output_dtype == APXINF_DTYPE_BF16 &&
+      spec.quantization == APXINF_GEMM_QUANT_NONE &&
+      resources.projection_dtype == APXINF_DTYPE_BF16 &&
+      (spec.b_layout == 0 || spec.b_layout == 4) &&
+      spec.alpha_is_unit && spec.output_scale_is_unit &&
+      spec.n % 8 == 0 && bindings.bias != nullptr &&
+      (reinterpret_cast<uintptr_t>(projection) % 16 == 0) &&
+      (reinterpret_cast<uintptr_t>(bindings.bias) % 16 == 0) &&
+      (reinterpret_cast<uintptr_t>(bindings.output) % 16 == 0)) {
+    const int threads = static_cast<int>(
+        std::min<int64_t>(256, ((spec.n / 8 + 31) / 32) * 32));
+    apxinf::cuda_new::custom::finish_bias_gelu_bf16_rows8<<<
+        static_cast<int>(std::min<int64_t>(spec.m, 4096)), threads, 0,
+        static_cast<cudaStream_t>(bindings.stream)>>>(
+        static_cast<const __nv_bfloat16*>(projection),
+        static_cast<const __nv_bfloat16*>(bindings.bias),
+        static_cast<__nv_bfloat16*>(bindings.output), spec.m,
+        static_cast<int>(spec.n));
+    return cudaGetLastError();
+  }
   if (spec.semantic == APXINF_GEMM_SEMANTIC_GEMM_GELU_EXACT) {
     const int64_t count = spec.m * spec.n;
     const auto stream = static_cast<cudaStream_t>(bindings.stream);

@@ -4,6 +4,7 @@
 //! non-streaming. No Python model execution.
 mod codec;
 mod config;
+mod decode;
 mod ops;
 mod sample;
 mod talker;
@@ -118,7 +119,15 @@ pub fn load(
         );
     }
     let ops = Ops::new(&stream)?;
-    let (talker, predictor) = weights::Talker::load(&stream, path)?;
+    let (mut talker, mut predictor) = weights::Talker::load(&stream, path)?;
+    weights::prepare_decode_copies(
+        &stream,
+        &mut predictor.layers,
+        &mut talker.layers,
+        fused,
+        decode::copy_bits(std::env::var("APXINF_TTS_W8_PREDICTOR").ok().as_deref()),
+        decode::copy_bits(std::env::var("APXINF_TTS_W8_TALKER").ok().as_deref()),
+    )?;
     let model = Model::new(talker, predictor, &ops, fused)?;
     let decoder = codec::Decoder::new(weights::Codec::load(&stream, path)?, &ops)?;
     Ok(LoadedModel::Tts(Box::new(QwenTts {

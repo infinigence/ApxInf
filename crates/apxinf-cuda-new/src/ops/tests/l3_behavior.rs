@@ -50,7 +50,7 @@ fn raw_bytes(tensor: &apxinf_core::Tensor) -> Vec<u8> {
 
 fn rgb_buffer(device: usize, bytes: &[u8]) -> crate::CudaBuffer {
     let buffer = crate::CudaBuffer::alloc(bytes.len(), device).unwrap();
-    buffer.copy_from_host(bytes).unwrap();
+    crate::transfers::copy_host_to_device(device, bytes, buffer.ptr() as usize).unwrap();
     buffer
 }
 
@@ -1026,6 +1026,45 @@ fn decode_rope_uses_tensor_bindings_and_head_major_multihead_cache() {
 }
 
 #[test]
+fn decode_rope_skips_cache_write_past_capacity() {
+    let ctx = CudaContext::new(0).unwrap();
+    let position_bytes = 3_u32.to_ne_bytes();
+    let position_tensor = bytes_tensor(0, vec![1], DType::I32, &position_bytes);
+    let position = crate::CudaBuffer::from_tensor(&position_tensor)
+        .unwrap()
+        .address();
+    let query = tensor(0, vec![1, 1, 2, 4], &[1.0; 8]);
+    let key = tensor(0, vec![1, 1, 2, 4], &[2.0; 8]);
+    let value = tensor(0, vec![1, 1, 2, 4], &[3.0; 8]);
+    let mut query_out = zeros_tensor(0, vec![1, 1, 2, 4], DType::BF16);
+    let mut key_cache = zeros_tensor(0, vec![1, 2, 3, 4], DType::BF16);
+    let mut value_cache = zeros_tensor(0, vec![1, 2, 3, 4], DType::BF16);
+    decode_rope(
+        &ctx,
+        DecodeRopeArgs::new(
+            &query,
+            &key,
+            &value,
+            &mut query_out,
+            &mut key_cache,
+            &mut value_cache,
+            position,
+            10_000.0,
+        ),
+    )
+    .unwrap();
+    ctx.synchronize().unwrap();
+    assert!(
+        values(&key_cache).iter().all(|&value| value == 0.0),
+        "K cache must stay empty when pos >= capacity"
+    );
+    assert!(
+        values(&value_cache).iter().all(|&value| value == 0.0),
+        "V cache must stay empty when pos >= capacity"
+    );
+}
+
+#[test]
 fn vision_position_fuses_interpolation_merge_order_ids_and_graph_replay() {
     use apxinf_core::DType;
 
@@ -1069,10 +1108,10 @@ fn vision_position_fuses_interpolation_merge_order_ids_and_graph_replay() {
     let embedding_buffer = crate::CudaBuffer::from_tensor(&embeddings).unwrap();
     let id_buffer = crate::CudaBuffer::from_tensor(&position_ids).unwrap();
     embedding_buffer
-        .copy_from_host(&vec![0xff; embedding_buffer.len()])
+        .copy_from_host_on(&vec![0xff; embedding_buffer.len()], ctx.stream())
         .unwrap();
     id_buffer
-        .copy_from_host(&vec![0xff; id_buffer.len()])
+        .copy_from_host_on(&vec![0xff; id_buffer.len()], ctx.stream())
         .unwrap();
     graph.replay().unwrap();
     ctx.synchronize().unwrap();
@@ -1306,7 +1345,7 @@ fn quantization_casts_f32_to_bf16_with_rounding() {
         std::slice::from_raw_parts(source.as_ptr().cast::<u8>(), std::mem::size_of_val(&source))
     };
     let buffer = crate::CudaBuffer::alloc(bytes.len(), 0).unwrap();
-    buffer.copy_from_host(bytes).unwrap();
+    buffer.copy_from_host_on(bytes, ctx.stream()).unwrap();
     let input = buffer
         .as_tensor(Shape::new(vec![1, source.len()]), DType::F32)
         .unwrap();
@@ -1532,7 +1571,7 @@ fn u32_buffer(device: usize, values: &[u32]) -> crate::CudaBuffer {
         .flat_map(|value| value.to_ne_bytes())
         .collect();
     let buffer = crate::CudaBuffer::alloc(bytes.len(), device).unwrap();
-    buffer.copy_from_host(&bytes).unwrap();
+    crate::transfers::copy_host_to_device(device, &bytes, buffer.ptr() as usize).unwrap();
     buffer
 }
 
@@ -2287,7 +2326,7 @@ fn gemm_swiglu_keeps_pair_layout_and_provider_padding_private() {
         .collect::<Vec<_>>();
     crate::CudaBuffer::from_tensor(&out)
         .unwrap()
-        .copy_from_host(&sentinel)
+        .copy_from_host_on(&sentinel, ctx.stream())
         .unwrap();
     graph.replay().unwrap();
     ctx.synchronize().unwrap();
@@ -2595,7 +2634,7 @@ fn packed_qkv_attention_uses_static_metadata_and_replays_numeric_output() {
         .collect();
     let output = crate::CudaBuffer::from_tensor(&out).unwrap();
     for _ in 0..2 {
-        output.copy_from_host(&sentinel).unwrap();
+        output.copy_from_host_on(&sentinel, ctx.stream()).unwrap();
         graph.replay().unwrap();
         ctx.synchronize().unwrap();
         let replayed = crate::transfers::to_cpu(&out)
@@ -2787,7 +2826,7 @@ fn attention_prepares_before_capture_and_replays_from_cache() {
     let sentinel: Vec<_> = (0..8)
         .flat_map(|_| bf16::from_f32(-123.0).to_bits().to_ne_bytes())
         .collect();
-    output.copy_from_host(&sentinel).unwrap();
+    output.copy_from_host_on(&sentinel, ctx.stream()).unwrap();
     graph.replay().unwrap();
     ctx.synchronize().unwrap();
     assert_eq!(values(&out), expected);
@@ -3156,7 +3195,7 @@ fn segmented_attention_prepares_before_capture_and_replays_from_cache() {
     let sentinel: Vec<_> = (0..6)
         .flat_map(|_| bf16::from_f32(-123.0).to_bits().to_ne_bytes())
         .collect();
-    output.copy_from_host(&sentinel).unwrap();
+    output.copy_from_host_on(&sentinel, ctx.stream()).unwrap();
     graph.replay().unwrap();
     ctx.synchronize().unwrap();
     assert_eq!(values(&out), expected);
@@ -3246,6 +3285,10 @@ fn video_precision_semantics_reject_incompatible_bindings() {
     let images=crate::CudaBuffer::alloc(3,0).unwrap();
     let mut args=crate::GatherArgs::rgb_to_patches(&images,&mut out,crate::GatherPatchGeometry{views:1,image_size:1,patch_size:1,nhwc:true});
     args.semantic=crate::GatherSemantic::RgbToPatchesStaged;
+    assert!(crate::gather(&ctx,args).is_err());
+    // The reciprocal recipe validates the same geometry/shape contract.
+    let mut args=crate::GatherArgs::rgb_to_patches(&images,&mut out,crate::GatherPatchGeometry{views:1,image_size:1,patch_size:1,nhwc:true});
+    args.semantic=crate::GatherSemantic::RgbToPatchesReciprocal;
     assert!(crate::gather(&ctx,args).is_err());
 }
 
@@ -3846,4 +3889,214 @@ fn interleaved_table_rope_rotates_adjacent_pairs_with_f16_boundaries() {
             }
         }
     }
+}
+
+#[test]
+fn whisper_power_covers_elements_past_the_grid_cap() {
+    use whisper_frontend::power;
+
+    let ctx = CudaContext::new(0).unwrap();
+    // 4096 blocks x 256 threads is the launch cap; the extra tail elements
+    // only run under the kernel's grid-stride loop.
+    let count = 4096 * 256 + 3;
+    let re: Vec<f32> = (0..count).map(|i| (i % 17) as f32 * 0.5).collect();
+    let im: Vec<f32> = (0..count).map(|i| (i % 5) as f32 * 0.25).collect();
+    let re_tensor = f32_tensor(0, vec![count], &re);
+    let im_tensor = f32_tensor(0, vec![count], &im);
+    let mut out = zeros_tensor(0, vec![count], DType::F32);
+    power(&ctx, &re_tensor, &im_tensor, &mut out).unwrap();
+    ctx.synchronize().unwrap();
+    let actual = f32_values(&out);
+    for index in [0, 1, count / 2, 4096 * 256 - 1, 4096 * 256, count - 1] {
+        assert_eq!(
+            actual[index],
+            re[index] * re[index] + im[index] * im[index],
+            "index {index}"
+        );
+    }
+}
+
+#[test]
+fn whisper_frames_matches_host_reflection_and_rejects_overflowing_geometry() {
+    use whisper_frontend::frames;
+
+    let ctx = CudaContext::new(0).unwrap();
+    let (n_samples, n_fft, hop, pad, rows) = (400usize, 400usize, 160usize, 200usize, 2usize);
+    let waveform: Vec<f32> = (0..n_samples).map(|i| (i as f32) * 0.001).collect();
+    let hann: Vec<f32> = (0..n_fft).map(|i| 1.0 - (i as f32) * 0.001).collect();
+    let waveform_tensor = f32_tensor(0, vec![n_samples], &waveform);
+    let hann_tensor = f32_tensor(0, vec![n_fft], &hann);
+    let mut out = zeros_tensor(0, vec![rows, n_fft], DType::F32);
+    frames(
+        &ctx,
+        &waveform_tensor,
+        &hann_tensor,
+        &mut out,
+        n_fft,
+        hop,
+        pad,
+    )
+    .unwrap();
+    ctx.synchronize().unwrap();
+    let actual = f32_values(&out);
+    let reflect = |index: i64| -> usize {
+        let length = n_samples as i64;
+        let mut index = if index < 0 { -index } else { index };
+        if index >= length {
+            index = length - 1 - (index - (length - 1));
+        }
+        index as usize
+    };
+    for row in 0..rows {
+        for column in 0..n_fft {
+            let raw = (row * hop) as i64 - pad as i64 + column as i64;
+            let expected = waveform[reflect(raw)] * hann[column];
+            assert_eq!(actual[row * n_fft + column], expected, "row {row} col {column}");
+        }
+    }
+
+    // Same shape but eight rows: the last row's reflection would read past
+    // the padded signal, so the launch must reject the geometry.
+    let mut too_long = zeros_tensor(0, vec![8, n_fft], DType::F32);
+    let error = frames(
+        &ctx,
+        &waveform_tensor,
+        &hann_tensor,
+        &mut too_long,
+        n_fft,
+        hop,
+        pad,
+    )
+    .unwrap_err();
+    let message = format!("{error}");
+    assert!(message.contains("padded signal"), "{message}");
+
+    let error = frames(
+        &ctx,
+        &waveform_tensor,
+        &hann_tensor,
+        &mut out,
+        usize::MAX,
+        hop,
+        pad,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("geometry"), "{error}");
+}
+
+#[test]
+fn whisper_power_rejects_short_backing_storage() {
+    use apxinf_core::Tensor;
+
+    let ctx = CudaContext::new(0).unwrap();
+    let input = f32_tensor(0, vec![32], &[1.0; 32]);
+    let short = zeros_tensor(0, vec![1], DType::F32);
+    let mut out = Tensor::from_raw_parts(
+        Shape::new(vec![32]),
+        DType::F32,
+        short.device(),
+        short.storage().clone(),
+    );
+    let error = whisper_frontend::power(&ctx, &input, &input, &mut out).unwrap_err();
+    assert!(error.to_string().contains("power storage"), "{error}");
+}
+
+#[test]
+fn qk_norm_and_cache_append_use_the_context_device() {
+    use crate::ffi;
+
+    let ctx = CudaContext::new(0).unwrap();
+    let input = tensor(0, vec![1, 4], &[1.0; 4]);
+    let weight = tensor(0, vec![4], &[1.0; 4]);
+    let mut out = zeros_tensor(0, vec![1, 4], DType::BF16);
+    let position = zeros_tensor(0, vec![1], DType::I32);
+    let cache = zeros_tensor(0, vec![2, 4], DType::BF16);
+    let mut count = 0;
+    unsafe { ffi::check_cuda(ffi::cudaGetDeviceCount(&mut count)).unwrap() };
+    let caller_device = i32::from(count > 1);
+    unsafe { ffi::check_cuda(ffi::cudaSetDevice(caller_device)).unwrap() };
+
+    qk_norm_rope(
+        &ctx, &input, &weight, &mut out, &position, 1, 4, 4, 10_000.0, 0.0,
+    )
+    .unwrap();
+    cache_append_row(&ctx, &out, &cache, &position).unwrap();
+    let mut current = -1;
+    unsafe { ffi::check_cuda(ffi::cudaGetDevice(&mut current)).unwrap() };
+    assert_eq!(current, caller_device);
+    ctx.synchronize().unwrap();
+    unsafe { ffi::check_cuda(ffi::cudaSetDevice(0)).unwrap() };
+    assert_eq!(values(&cache), [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+}
+
+#[test]
+fn conv2d_direct_graphs_keep_their_streams_independent() {
+    use crate::ffi::abi::{conv2d as abi, status};
+    use conv2d::contracts::normalize;
+
+    let left = CudaContext::new(0).unwrap();
+    let right = CudaContext::new(0).unwrap();
+    let shape = vec![1, 64, 64, 8];
+    let count = shape.iter().product::<usize>();
+    let left_input = f32_tensor(0, shape.clone(), &vec![1.0; count]);
+    let right_input = f32_tensor(0, shape.clone(), &vec![2.0; count]);
+    let weight = f32_tensor(0, vec![8, 8, 1, 1], &[1.0; 64]);
+    let mut left_out = zeros_tensor(0, shape.clone(), DType::F32);
+    let mut right_out = zeros_tensor(0, shape, DType::F32);
+    let left_args = normalize(&left, Conv2dArgs::new(&left_input, &weight, &mut left_out)).unwrap();
+    let right_args = normalize(
+        &right,
+        Conv2dArgs::new(&right_input, &weight, &mut right_out),
+    )
+    .unwrap();
+    let left_launch = || unsafe {
+        status::check(abi::apxinf_conv2d_launch(
+            left.runtime(),
+            &left_args.spec,
+            &left_args.bindings,
+        ))
+    };
+    let right_launch = || unsafe {
+        status::check(abi::apxinf_conv2d_launch(
+            right.runtime(),
+            &right_args.spec,
+            &right_args.bindings,
+        ))
+    };
+    left_launch().unwrap();
+    left.synchronize().unwrap();
+    let left_graph = crate::capture(&left, left_launch).unwrap();
+    let right_graph = crate::capture(&right, right_launch).unwrap();
+    for _ in 0..16 {
+        left_graph.replay().unwrap();
+        right_graph.replay().unwrap();
+        left.synchronize().unwrap();
+        right.synchronize().unwrap();
+        assert!(f32_values(&left_out).iter().all(|value| *value == 8.0));
+        assert!(f32_values(&right_out).iter().all(|value| *value == 16.0));
+    }
+}
+
+#[test]
+fn conv2d_prepared_accepts_naturally_aligned_buffer_views() {
+    use std::mem::size_of;
+
+    let ctx = CudaContext::new(0).unwrap();
+    let shape = Shape::new(vec![1, 8, 8, 16]);
+    let bytes = shape.numel() * size_of::<f32>();
+    let input = f32_tensor(0, vec![1, 8, 8, 16], &[1.0; 1024]);
+    let weight = crate::CudaBuffer::from_tensor(&f32_tensor(0, vec![257], &[1.0; 257]))
+        .unwrap()
+        .view(size_of::<f32>(), 256 * size_of::<f32>())
+        .unwrap()
+        .as_tensor(Shape::new(vec![16, 16, 1, 1]), DType::F32)
+        .unwrap();
+    let mut out = crate::CudaBuffer::alloc(bytes + size_of::<f32>(), 0)
+        .unwrap()
+        .view(size_of::<f32>(), bytes)
+        .unwrap()
+        .as_tensor(shape, DType::F32)
+        .unwrap();
+    conv2d::conv2d(&ctx, Conv2dArgs::new(&input, &weight, &mut out)).unwrap();
+    assert!(f32_values(&out).iter().all(|value| *value == 16.0));
 }

@@ -67,6 +67,20 @@ extern "C" cudaError_t apxinf_rope_qk_rms_norm_mrope_bf16(
           ? 128
           : 256;
   if (head_dim / 2 > block_threads) return cudaErrorInvalidValue;
+    if (sm == 110 && block_threads == 128) {
+        dim3 grid(seq_len, (query_heads + key_heads + 3) / 4, 1);
+        qk_rms_norm_mrope_bf16_warp_kernel<<<
+            grid, dim3(128, 1, 1), 0, static_cast<cudaStream_t>(stream)>>>(
+            static_cast<const __nv_bfloat16*>(query_input),
+            static_cast<const __nv_bfloat16*>(query_weight),
+            static_cast<__nv_bfloat16*>(query_output),
+            static_cast<const __nv_bfloat16*>(key_input),
+            static_cast<const __nv_bfloat16*>(key_weight),
+            static_cast<__nv_bfloat16*>(key_output), query_heads, key_heads,
+            seq_len, eps, theta, static_cast<const uint32_t*>(pos_ids),
+            sec_h, sec_w);
+        return cudaGetLastError();
+    }
   dim3 grid(seq_len, query_heads + key_heads, 1);
   dim3 block(block_threads, 1, 1);
   qk_rms_norm_mrope_bf16_kernel<<<grid, block,

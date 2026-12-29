@@ -11,9 +11,11 @@ fn tensor(shape: Vec<usize>, values: &[f32]) -> Tensor {
         .iter()
         .flat_map(|v| bf16::from_f32(*v).to_bits().to_ne_bytes())
         .collect();
-    let buffer = CudaBuffer::alloc(bytes.len(), 0).unwrap();
-    buffer.copy_from_host(&bytes).unwrap();
-    buffer.as_tensor(Shape::new(shape), DType::BF16).unwrap()
+    apxinf_cuda_new::transfers::to_cuda(
+        &Tensor::from_raw(Shape::new(shape), DType::BF16, apxinf_core::Device::Cpu, bytes).unwrap(),
+        0,
+    )
+    .unwrap()
 }
 
 fn read(t: &Tensor) -> Vec<f32> {
@@ -139,7 +141,7 @@ fn check_joint_gqa_tail(nq: usize, nk: usize) {
         .collect();
     CudaBuffer::from_tensor(&vt)
         .unwrap()
-        .copy_from_host(&bytes)
+        .copy_from_host_on(&bytes, ctx.stream())
         .unwrap();
     drop(qt);
     drop(kt);

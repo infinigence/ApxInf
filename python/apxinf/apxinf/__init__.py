@@ -70,6 +70,8 @@ from .policies import (
     Pi05Policy,
     Pi0FastPolicy,
     Policy,
+    Qwen3AsrPolicy,
+    Qwen3TtsBasePolicy,
     WallossPolicy,
 )
 from .processors import (
@@ -93,6 +95,8 @@ __all__ = [
     "Pi05Policy",
     "Pi0FastPolicy",
     "Gr00tPolicy",
+    "Qwen3AsrPolicy",
+    "Qwen3TtsBasePolicy",
     "WallossPolicy",
     "AutoPolicy",
     "Cosmos3EdgePolicy",
@@ -140,4 +144,8 @@ def __getattr__(name: str):
         from apxinf_py import SpeechRunner
 
         return SpeechRunner
+    if name == "AsrRunner":
+        from apxinf_py import AsrRunner
+
+        return AsrRunner
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

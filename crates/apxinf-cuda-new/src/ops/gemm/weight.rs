@@ -419,9 +419,13 @@ impl RepackedWeight {
                     }
                 }
             }
-            buffer.copy_from_host(&packed).map_err(Error::Cuda)?;
+            buffer
+                .copy_from_host_on(&packed, ctx.stream())
+                .map_err(Error::Cuda)?;
         } else {
-            buffer.copy_from_host(source).map_err(Error::Cuda)?;
+            buffer
+                .copy_from_host_on(source, ctx.stream())
+                .map_err(Error::Cuda)?;
         }
         let tensor = buffer.into_tensor(weight.shape().clone(), DType::I8);
         let state = Self::new(&tensor)?;

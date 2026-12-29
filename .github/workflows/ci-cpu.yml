@@ -1,0 +1,90 @@
+name: CPU verification
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  static-and-python:
+    name: Static checks & Python tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Python verification dependencies
+        run: python3 -m pip install -e "python/apxinf[serving]" pytest sentencepiece
+      - name: Run static checks, gate self-tests, and Python suites
+        run: python3 verification/run.py --only static --only self-tests --only python
+
+  rust-contracts:
+    name: Rust CPU tests & compile checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Install NumPy for PyO3 in-crate tests
+        run: python3 -m pip install numpy
+      - name: Run Rust CPU tests and compile checks
+        run: python3 verification/run.py --only rust
+      - name: Run PyO3 lib tests
+        run: |
+          LD_LIBRARY_PATH="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR") or "")'):${LD_LIBRARY_PATH:-}" \
+            cargo test --locked -p apxinf-py --lib
+
+  audio-serving:
+    name: Audio serving E2E (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run audio serving CPU tests and E2E suite
+        run: python3 verification/run.py --only audio
+
+  pi05-reference-ratchet:
+    name: PI05 reference cosine ratchet
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate cosine policy and forbid regressions against PR base
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 crates/apxinf-model/tests/pi05_reference/gate.py
+          if [ -n "$BASE_SHA" ]; then
+            evidence=devlocal/pi05-cpu-reference/ci-policy
+            mkdir -p "$evidence"
+            policy=crates/apxinf-model/tests/pi05_reference/policy.json
+            checker=crates/apxinf-model/tests/pi05_reference/gate.py
+            # Preserve the ratchet when comparing against the pre-migration layout.
+            if ! git cat-file -e "$BASE_SHA:$policy" 2>/dev/null; then
+              policy=configs/pi05/reference-gate.json
+              checker=scripts/check_pi05_reference_gate.py
+            fi
+            if git cat-file -e "$BASE_SHA:$policy" 2>/dev/null; then
+              git show "$BASE_SHA:$policy" > "$evidence/base.json"
+              git show "$BASE_SHA:$checker" > "$evidence/check_base.py"
+              python3 "$evidence/check_base.py" --base "$evidence/base.json" \
+                --policy crates/apxinf-model/tests/pi05_reference/policy.json \
+                --manifest crates/apxinf-model/tests/fixtures/pi05_gpu/manifest.json
+            fi
+          fi

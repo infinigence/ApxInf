@@ -13,7 +13,8 @@ cargo build --release --features server,cuda
 ./target/release/apxinf serve \
   --model /path/to/checkpoint --device cuda:0 \
   --served-model-name local-model \
-  --max-input-tokens 4096 --max-output-tokens 1024
+  --max-input-tokens 6144 --max-output-tokens 2048 \
+  --max-kv-cache-capacity 8192
 ```
 
 For CPU text models use `--features server` and `--device cpu`. For native
@@ -28,6 +29,29 @@ The checkpoint must contain `tokenizer.json` and a chat template supported by
 and `--dtype auto|fp32|bf16` are forwarded to normal model loading. Sampling
 defaults come from the checkpoint's `generation_config.json`; explicit request
 settings override them.
+
+For CPU/CUDA Llama, Qwen3-VL, and CUDA Qwen38, `--max-kv-cache-capacity`
+sets the total prompt and generation capacity at model load. The default is
+4096 tokens, capped by a smaller checkpoint limit. Explicit values must be
+positive and within the checkpoint limit when it is declared. All three models
+preallocate exactly that many KV token slots, including for capacities that
+are not powers of two. The standalone `apxinf generate` command accepts the
+same `--max-kv-cache-capacity` option. Its `--max-tokens` option limits only
+the number of new tokens.
+
+For Llama and Qwen38, a checkpoint directory or shard index uses the limit
+in `config.json` first, then SafeTensors metadata. A standalone weights file
+uses its embedded limit first, falling back to the adjacent `config.json`
+only if that limit is absent. Pass the model family explicitly when the
+file has no usable configuration for model detection.
+
+`--max-input-tokens` limits the rendered prompt, including expanded image
+tokens, and defaults to 4096.
+The request's effective generation budget counts toward the KV limit.
+Over-capacity requests fail before prefill. When configuring the Rust server
+directly, the smaller of `ApiConfig.max_output_tokens` and
+`ApxInfEngineConfig.default_max_tokens` is the effective output limit. The CLI
+sets both from `--max-output-tokens`.
 
 OpenAI user content can be a string or an ordered array of text and image
 blocks. Assistant content remains text or nullable content with tool calls.
@@ -66,8 +90,10 @@ curl http://127.0.0.1:8000/v1/messages \
 
 OpenAI requests support `max_tokens` or `max_completion_tokens`, `temperature`,
 `top_k`, `top_p`, frequency/presence penalties, `seed`, `enable_thinking` and
-`chat_template_kwargs`. If no output limit is supplied, the server uses the
-smaller of 50 tokens and the deployment limit. Only one completion (`n=1`) is
+`chat_template_kwargs`. If neither output field is supplied, the server uses the
+smaller of `--max-output-tokens` (default 2048) and the KV slots remaining
+after rendering the prompt and expanding images. At least one slot must remain.
+Explicit budgets must fit both limits and are never silently shortened. Only one completion (`n=1`) is
 supported. Stop strings, wire log probabilities and non-text response formats
 are rejected. Prompt and output token limits must be positive; prompts over the
 configured limit are rejected before generation. Unknown model aliases fail

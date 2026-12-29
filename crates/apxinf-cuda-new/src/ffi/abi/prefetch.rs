@@ -2,7 +2,7 @@ use std::ffi::c_void;
 
 use crate::ffi::raw::cuda_runtime::{cudaError_t, cudaStream_t};
 
-unsafe extern "C" {
+device_work_abi! {
     pub(crate) fn apxinf_l2_prefetch_fork(
         stream: cudaStream_t,
         pointers: *const *const c_void,

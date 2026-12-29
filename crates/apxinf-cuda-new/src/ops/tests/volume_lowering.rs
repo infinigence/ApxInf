@@ -12,7 +12,7 @@ use crate::ops::volume::{PreparedUnfold3d, Unfold3dArgs};
 fn upload(shape: Vec<usize>, words: &[u16]) -> Tensor {
     let bytes: Vec<u8> = words.iter().flat_map(|v| v.to_le_bytes()).collect();
     let buffer = CudaBuffer::alloc(bytes.len(), 0).unwrap();
-    buffer.copy_from_host(&bytes).unwrap();
+    crate::transfers::copy_host_to_device(0, &bytes, buffer.ptr() as usize).unwrap();
     buffer.as_tensor(Shape::new(shape), DType::BF16).unwrap()
 }
 
@@ -148,7 +148,7 @@ fn tiled_unfold_history_padding_stride_and_graph_rebinding() {
         let bytes: Vec<u8> = changed.iter().flat_map(|v| v.to_le_bytes()).collect();
         CudaBuffer::from_tensor(&input)
             .unwrap()
-            .copy_from_host(&bytes)
+            .copy_from_host_on(&bytes, ctx.stream())
             .unwrap();
         let (changed_gold, _) = expected(&changed, &cache, shape, ht, geometry);
         drop(operation);

@@ -59,7 +59,7 @@ pub(crate) struct Bindings {
     pub output_scale: f32,
 }
 
-unsafe extern "C" {
+device_work_abi! {
     pub(crate) fn apxinf_norm_launch(
         runtime: Runtime,
         spec: *const Spec,
@@ -72,7 +72,7 @@ mod fixed_launchers {
 
     use crate::ffi::raw::cuda_runtime::{cudaError_t, cudaStream_t};
 
-    unsafe extern "C" {
+    device_work_abi! {
         #[allow(clippy::too_many_arguments)]
         pub(crate) fn apxinf_norm_gated_rms_silu_bf16(
             x: *const c_void,

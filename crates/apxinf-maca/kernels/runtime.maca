@@ -1,0 +1,120 @@
+// C ABI for the Rust MACA context. No SDK structs cross the boundary.
+#include <mcr/mc_runtime.h>
+#include <mcblas/mcblas.h>
+#include <cstdint>
+#include <cstdio>
+#include <climits>
+
+namespace {
+constexpr int kBlas = 100000;
+constexpr int kInvalidArgument = 200000;
+int blas_status(mcblasStatus_t status) {
+  return status == MCBLAS_STATUS_SUCCESS ? 0 : kBlas + static_cast<int>(status);
+}
+mcStream_t stream(void* p) { return static_cast<mcStream_t>(p); }
+
+// Host buffers are borrowed only for the duration of the call.
+int host_copy(void* dst, const void* src, uint64_t bytes, mcMemcpyKind kind, void* s) {
+  if (!bytes) return 0;
+  auto status = mcMemcpyAsync(dst, src, bytes, kind, stream(s));
+  return status == mcSuccess ? mcStreamSynchronize(stream(s)) : status;
+}
+}  // namespace
+
+extern "C" {
+int apxinf_maca_device_count(int* count) { return mcGetDeviceCount(count); }
+int apxinf_maca_set_device(int device) { return mcSetDevice(device); }
+
+int apxinf_maca_stream_create(void** out) {
+  mcStream_t raw = nullptr;
+  auto status = mcStreamCreate(&raw);
+  *out = raw;
+  return status;
+}
+int apxinf_maca_stream_destroy(void* s) { return mcStreamDestroy(stream(s)); }
+int apxinf_maca_stream_synchronize(void* s) { return mcStreamSynchronize(stream(s)); }
+
+int apxinf_maca_malloc(void** ptr, uint64_t bytes, int, void*) {
+  *ptr = nullptr;
+  return bytes ? mcMalloc(ptr, bytes) : mcSuccess;
+}
+int apxinf_maca_free(void* ptr, int, void* s) {
+  if (!ptr) return 0;
+  auto status = mcStreamSynchronize(stream(s));
+  auto freed = mcFree(ptr);
+  return status == mcSuccess ? freed : status;
+}
+int apxinf_maca_memcpy_htod(void* dst, const void* src, uint64_t bytes, void* s) {
+  return host_copy(dst, src, bytes, mcMemcpyHostToDevice, s);
+}
+int apxinf_maca_memcpy_dtoh(void* dst, const void* src, uint64_t bytes, void* s) {
+  return host_copy(dst, src, bytes, mcMemcpyDeviceToHost, s);
+}
+int apxinf_maca_memcpy_dtod(void* dst, const void* src, uint64_t bytes, void* s) {
+  return bytes ? mcMemcpyAsync(dst, src, bytes, mcMemcpyDeviceToDevice, stream(s)) : mcSuccess;
+}
+int apxinf_maca_error_string(int code, char* buf, int len) {
+  if (len <= 0) return kInvalidArgument;
+  if (code >= 300000) {
+    snprintf(buf, len, "mcFlashAttn status %d", code - 300000);
+    return 0;
+  }
+  const char* message;
+  if (code >= kInvalidArgument) message = "invalid argument to MACA operator";
+  else if (code >= kBlas) message = mcblasGetStatusString(static_cast<mcblasStatus_t>(code - kBlas));
+  else message = mcGetErrorString(static_cast<mcError_t>(code));
+  snprintf(buf, len, "%s", message ? message : "unknown MACA error");
+  return 0;
+}
+
+int apxinf_maca_blas_create(void** handle, void* s) {
+  *handle = nullptr;
+  mcblasHandle_t raw = nullptr;
+  auto status = mcblasCreate(&raw);
+  if (status != MCBLAS_STATUS_SUCCESS) return blas_status(status);
+  status = mcblasSetStream(raw, stream(s));
+  if (status == MCBLAS_STATUS_SUCCESS) *handle = raw;
+  else mcblasDestroy(raw);
+  return blas_status(status);
+}
+int apxinf_maca_blas_destroy(void* handle) {
+  return blas_status(mcblasDestroy(static_cast<mcblasHandle_t>(handle)));
+}
+int apxinf_maca_gemm(void* handle, int dtype, int m, int n, int k,
+                     const void* a, const void* b, void* c) {
+  if (dtype != 1) return kInvalidArgument;
+  // Row-major C = A B is column-major C^T = B^T A^T. Keep BF16 storage and FP32 sums.
+  const float alpha = 1.0f, beta = 0.0f;
+  return blas_status(mcblasGemmEx(static_cast<mcblasHandle_t>(handle),
+      MCBLAS_OP_N, MCBLAS_OP_N, n, m, k, &alpha, b, MACA_R_16BF, n,
+      a, MACA_R_16BF, k, &beta, c, MACA_R_16BF, n, MCBLAS_COMPUTE_32F, MCBLAS_GEMM_DEFAULT));
+}
+
+int apxinf_maca_graph_capture_begin(void* s) {
+  return mcStreamBeginCapture(stream(s), mcStreamCaptureModeThreadLocal);
+}
+int apxinf_maca_graph_capture_end(void* s, void** exec, int* nodes) {
+  *exec = nullptr;
+  *nodes = 0;
+  mcGraph_t graph = nullptr;
+  auto status = mcStreamEndCapture(stream(s), &graph);
+  if (status != mcSuccess) return status;
+  if (!graph) return kInvalidArgument;
+  size_t count = 0;
+  status = mcGraphGetNodes(graph, nullptr, &count);
+  if (status == mcSuccess && (!count || count > INT_MAX)) status = mcErrorInvalidValue;
+  mcGraphExec_t instance = nullptr;
+  if (status == mcSuccess) status = mcGraphInstantiate(&instance, graph, nullptr, nullptr, 0);
+  mcGraphDestroy(graph);
+  if (status != mcSuccess) return status;
+  *nodes = static_cast<int>(count);
+  *exec = instance;
+  return 0;
+}
+int apxinf_maca_graph_launch(void* exec, void* s) {
+  return mcGraphLaunch(static_cast<mcGraphExec_t>(exec), stream(s));
+}
+int apxinf_maca_graph_destroy(void* exec) {
+  return mcGraphExecDestroy(static_cast<mcGraphExec_t>(exec));
+}
+}  // extern "C"

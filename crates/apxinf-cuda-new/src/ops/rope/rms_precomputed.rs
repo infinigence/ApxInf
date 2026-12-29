@@ -84,6 +84,9 @@ pub fn rms_norm_apply_precomputed(
             .to_vec(),
     );
     crate::workspace::retain_resource(&storage);
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
     unsafe {
         status::check(abi::apxinf_rope_rms_precomputed_launch(
             ctx.runtime(),

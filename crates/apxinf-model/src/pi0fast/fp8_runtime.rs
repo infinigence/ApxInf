@@ -397,7 +397,7 @@ impl Pi0FastFp8Runtime {
         let step_bytes = std::mem::size_of::<u32>();
         let index = CudaBuffer::alloc(step_bytes, self.ctx().device_id()).map_err(Error::Cuda)?;
         index
-            .copy_from_host(&((rows - 1) as u32).to_ne_bytes())
+            .copy_from_host_on(&((rows - 1) as u32).to_ne_bytes(), self.ctx().stream())
             .map_err(Error::Cuda)?;
         let last = elementwise::gather_rows(self.ctx(), &hidden, &index, 1)?;
         Ok((last, keys, values))

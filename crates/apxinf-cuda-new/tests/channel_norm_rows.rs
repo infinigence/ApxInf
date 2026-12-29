@@ -6,9 +6,11 @@ fn tensor(shape: Vec<usize>, v: &[f32]) -> Tensor {
         .iter()
         .flat_map(|&x| bf16::from_f32(x).to_bits().to_ne_bytes())
         .collect();
-    let b = CudaBuffer::alloc(bytes.len(), 0).unwrap();
-    b.copy_from_host(&bytes).unwrap();
-    b.as_tensor(Shape::new(shape), DType::BF16).unwrap()
+    apxinf_cuda_new::transfers::to_cuda(
+        &Tensor::from_raw(Shape::new(shape), DType::BF16, apxinf_core::Device::Cpu, bytes).unwrap(),
+        0,
+    )
+    .unwrap()
 }
 fn bits(t: &Tensor) -> Vec<u16> {
     let mut b = vec![0; t.size_in_bytes()];
@@ -203,7 +205,7 @@ fn channel_l2_silu_packed_alignment_tail_and_bf16_edges() {
             .iter()
             .flat_map(|v| bf16::from_f32(*v).to_bits().to_ne_bytes())
             .collect();
-        buffer.copy_from_host(&bytes).unwrap();
+        buffer.copy_from_host_on(&bytes, ctx.stream()).unwrap();
         buffer.as_tensor(Shape::new(shape), DType::BF16).unwrap()
     };
     let patterns = [

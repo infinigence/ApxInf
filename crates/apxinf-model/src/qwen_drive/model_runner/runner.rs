@@ -53,7 +53,8 @@ impl QwenDriveModelRunner {
                 } else {
                     DeviceBuffer::alloc(bytes.len(), ctx.device_id()).map_err(Error::Cuda)?
                 };
-                raw.copy_from_host(bytes).map_err(Error::Cuda)?;
+                raw.copy_from_host_on(bytes, ctx.stream())
+                    .map_err(Error::Cuda)?;
                 let output_bytes = valid
                     .rows
                     .checked_mul(valid.width)
@@ -330,7 +331,8 @@ pub(super) fn rgb_bf16_lut(ctx: &Context) -> Result<DeviceBuffer> {
         bytes.extend_from_slice(&half::bf16::from_f32(f).to_bits().to_ne_bytes());
     }
     let lut = DeviceBuffer::alloc(bytes.len(), ctx.device_id()).map_err(Error::Cuda)?;
-    lut.copy_from_host(&bytes).map_err(Error::Cuda)?;
+    lut.copy_from_host_on(&bytes, ctx.stream())
+        .map_err(Error::Cuda)?;
     Ok(lut)
 }
 pub(super) fn validate<'a>(

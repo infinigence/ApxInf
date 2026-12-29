@@ -9,7 +9,7 @@
 //! Usage:
 //!   cargo run --example vision_check --features cuda -- \
 //!       "$APXINF_QWEN3VL_MODEL_DIR" \
-//!       tests/qwen3vl_reference/image_pixel_values.npy \
+//!       verification/golden/qwen3vl_reference/image_pixel_values.npy \
 //!       "1 20 20" \
 //!       /tmp/vision_out
 

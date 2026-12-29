@@ -288,7 +288,7 @@ fn upload_u32(ctx: &CudaContext, values: &[u32], what: &str) -> Result<CudaBuffe
     let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
     let buffer = CudaBuffer::alloc(bytes.len(), ctx.device_id()).map_err(Error::Cuda)?;
     buffer
-        .copy_from_host(&bytes)
+        .copy_from_host_on(&bytes, ctx.stream())
         .map_err(|error| Error::Other(format!("{what}: upload position ids failed: {error}")))?;
     Ok(buffer)
 }
@@ -297,7 +297,7 @@ fn upload_f32(ctx: &CudaContext, values: &[f32], what: &str) -> Result<CudaBuffe
     let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
     let buffer = CudaBuffer::alloc(bytes.len(), ctx.device_id()).map_err(Error::Cuda)?;
     buffer
-        .copy_from_host(&bytes)
+        .copy_from_host_on(&bytes, ctx.stream())
         .map_err(|error| Error::Other(format!("{what}: upload positions failed: {error}")))?;
     Ok(buffer)
 }

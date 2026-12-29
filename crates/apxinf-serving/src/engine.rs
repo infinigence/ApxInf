@@ -23,7 +23,10 @@ pub struct EngineRequest {
     pub tool_choice: ToolChoice,
     pub chat_template_kwargs: Map<String, Value>,
     pub enable_thinking: bool,
-    pub max_tokens: usize,
+    /// None uses the remaining KV capacity up to the server output limit.
+    pub max_tokens: Option<usize>,
+    /// The HTTP limit also applies when the client omits max_tokens.
+    pub api_max_output_tokens: usize,
     pub temperature: Option<f32>,
     pub top_k: Option<i64>,
     pub top_p: Option<f32>,
@@ -222,19 +225,24 @@ impl ChatEngine for ApxInfChatEngine {
                     .map_err(|error| ApiError::internal(error.to_string()))?,
             );
         }
-        let max_tokens = request
-            .max_tokens
-            .max(1)
-            .min(self.default_max_tokens.max(1));
+        // Reserve only one output slot until image expansion determines the prompt length.
+        let output_limit = request.api_max_output_tokens.min(self.default_max_tokens);
+        let reserved = request.max_tokens.unwrap_or(1);
+        if reserved == 0 || reserved > output_limit {
+            return Err(ApiError::invalid(
+                format!("requested output tokens must be in 1..={output_limit}"),
+                Some("max_tokens".into()),
+            ));
+        }
         let capacity = self
             .model
             .sequence_capacity()
             .ok_or_else(|| ApiError::unavailable("model sequence capacity is unknown"))?;
         let max_prompt = capacity
-            .checked_sub(max_tokens)
+            .checked_sub(reserved)
             .ok_or_else(|| {
                 ApiError::invalid(
-                    format!("max_tokens={max_tokens} exceeds model KV capacity={capacity}"),
+                    format!("max_tokens={reserved} exceeds model KV capacity={capacity}"),
                     Some("max_tokens".into()),
                 )
             })?
@@ -292,19 +300,19 @@ impl ChatEngine for ApxInfChatEngine {
             .as_ref()
             .map(|p| p.tokens.clone())
             .unwrap_or(rendered_tokens);
-        if prompt_tokens
-            .len()
-            .checked_add(max_tokens)
-            .is_none_or(|n| n > capacity)
-        {
+        let remaining = capacity.saturating_sub(prompt_tokens.len());
+        if remaining < reserved {
             return Err(ApiError::invalid(
                 format!(
-                    "prompt={} + max_tokens={max_tokens} exceeds model KV capacity={capacity}",
+                    "prompt={} + max_tokens={reserved} exceeds model KV capacity={capacity}",
                     prompt_tokens.len()
                 ),
                 Some("max_tokens".into()),
             ));
         }
+        let max_tokens = request
+            .max_tokens
+            .unwrap_or_else(|| remaining.min(output_limit));
         if prompt_tokens.is_empty() {
             return Err(ApiError::invalid(
                 "chat template produced an empty prompt",

@@ -171,12 +171,14 @@ The fixes below are confined to WallOSS:
   Invalid requests preserve the old plan. A valid replacement still releases
   it before allocating a new workspace, so two workspaces do not coexist.
   Device allocation/capture failures after that point can still empty the cache.
-- Workspace capacity derives from checkpoint dimensions: all layers' persistent
+- The workspace bound derives from checkpoint dimensions: all layers' persistent
   KV, one layer's MLP/attention scratch, vision and action scratch, then allocator
-  headroom. Checked arithmetic rejects overflow. This replaces coefficients
-  fitted only to short prompts; it does not guarantee that the maximum context
-  fits available device RAM. Capacity is deliberately conservative and increases
-  relative to the short-prompt estimate.
+  headroom. Checked arithmetic rejects overflow. The bound is deliberately
+  conservative, but it limits only the logical offsets of the virtual
+  measurement arena and reserves no device memory. Preparation then allocates
+  the arena at the measured activation peak, so device use does not grow with
+  the headroom. It does not guarantee that the maximum context fits available
+  device RAM.
 
 CPU tests check the live KV + SwiGLU lower bound at 243, 32768 and near-maximum
 prefix lengths, changed checkpoint widths/depth, and arithmetic overflow.
@@ -198,7 +200,7 @@ with `APXINF_WALLOSS_NO_GRAPH=1` to exercise graph and eager operation.
 The benchmark also checks effective execution mode via the profiled public
 entry point, even without `--profile`. It rejects a graph-labelled run that
 actually fell back to eager. This extra validation runs outside timed samples;
-`tests/test_bench_walloss.py` covers the CLI behavior without requiring a GPU.
+`verification/integration/benchmarks/test_bench_walloss.py` covers the CLI behavior without requiring a GPU.
 
 Follow-up verification on Jetson AGX Thor (sm_110, CUDA 13.2):
 

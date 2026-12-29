@@ -28,7 +28,7 @@ enum Commands {
         #[arg(short, long)]
         model: PathBuf,
 
-        /// Explicit registry family (e.g. minicpm5 when checkpoint model_type is llama)
+        /// Explicit registry family. Official MiniCPM5-2B is auto-detected; this override remains for aliases.
         #[arg(long)]
         model_name: Option<String>,
 
@@ -62,6 +62,11 @@ enum Commands {
         /// Maximum new tokens to generate
         #[arg(long)]
         max_tokens: Option<usize>,
+
+        /// Prompt plus generation capacity for Llama, Qwen3-VL and CUDA Qwen38
+        /// (default: 4096 or the smaller checkpoint limit).
+        #[arg(long)]
+        max_kv_cache_capacity: Option<usize>,
 
         /// Explicitly enable random categorical sampling.
         #[arg(long, conflicts_with = "greedy")]
@@ -266,6 +271,10 @@ enum Commands {
         #[arg(long)]
         model_variant: Option<String>,
 
+        /// Qwen38 retained encoder feature budget in bytes; 0 disables reuse
+        #[arg(long)]
+        encoder_cache_budget_bytes: Option<usize>,
+
         /// Auxiliary checkpoint asset as NAME=PATH
         #[arg(long, value_parser = parse_asset)]
         asset: Vec<(String, PathBuf)>,
@@ -314,8 +323,13 @@ enum Commands {
         max_input_tokens: usize,
 
         /// Maximum generated tokens accepted per request
-        #[arg(long, default_value_t = 1024)]
+        #[arg(long, default_value_t = 2048)]
         max_output_tokens: usize,
+
+        /// Prompt plus generation capacity for Llama, Qwen3-VL and CUDA Qwen38
+        /// (default: 4096 or the smaller checkpoint limit).
+        #[arg(long)]
+        max_kv_cache_capacity: Option<usize>,
 
         /// Enable measured operator autotuning on recipe misses. Use only for
         /// an explicit warmup pass, then restart serving without this flag.
@@ -345,6 +359,7 @@ fn main() {
             prompt,
             image,
             max_tokens,
+            max_kv_cache_capacity,
             sample,
             greedy,
             temperature,
@@ -380,6 +395,7 @@ fn main() {
                 &prompt,
                 image.as_ref(),
                 max_tokens,
+                max_kv_cache_capacity,
                 !no_eos_stop,
                 system.as_deref(),
                 device,
@@ -525,6 +541,7 @@ fn main() {
             model,
             model_name,
             model_variant,
+            encoder_cache_budget_bytes,
             asset,
             served_model_name,
             host,
@@ -532,13 +549,22 @@ fn main() {
             device,
             dtype,
             queue_capacity,
-            max_body_bytes, max_image_bytes, max_image_dimension, max_decoded_pixels, log_timing,
+            max_body_bytes,
+            max_image_bytes,
+            max_image_dimension,
+            max_decoded_pixels,
+            log_timing,
             max_input_tokens,
             max_output_tokens,
+            max_kv_cache_capacity,
             autotune,
             tuning_dir,
         } => {
-            if queue_capacity == 0 || max_input_tokens == 0 || max_output_tokens == 0 {
+            if queue_capacity == 0
+                || max_input_tokens == 0
+                || max_output_tokens == 0
+                || max_kv_cache_capacity == Some(0)
+            {
                 eprintln!("queue and token limits must be positive");
                 std::process::exit(1);
             }
@@ -583,7 +609,9 @@ fn main() {
             let load_options = LoadOptions {
                 model_name,
                 model_variant,
+                encoder_cache_budget_bytes,
                 text_weight_dtype,
+                max_kv_cache_capacity,
                 assets,
                 autotune,
                 tuning_path: tuning_dir,
@@ -593,7 +621,12 @@ fn main() {
                 host,
                 port,
                 queue_capacity,
-                media_limits:apxinf_serving::MediaLimits { body_bytes:max_body_bytes,image_bytes:max_image_bytes,image_dimension:max_image_dimension,decoded_pixels:max_decoded_pixels },
+                media_limits: apxinf_serving::MediaLimits {
+                    body_bytes: max_body_bytes,
+                    image_bytes: max_image_bytes,
+                    image_dimension: max_image_dimension,
+                    decoded_pixels: max_decoded_pixels,
+                },
                 log_timing,
                 api: apxinf_serving::ApiConfig {
                     served_model_name: alias,
@@ -633,7 +666,7 @@ fn parse_device(spec: &str) -> Result<Device, String> {
     let (kind, index) = match normalized.split_once(':') {
         Some((kind, index)) => {
             let index = index.parse::<usize>().map_err(|_| {
-                format!("Invalid device index in '{spec}'; use cpu, cuda:N, hip:N, or metal:N")
+                format!("Invalid device index in '{spec}'; use cpu, cuda:N, dcu:N, or metal:N")
             })?;
             (kind, index)
         }
@@ -642,9 +675,10 @@ fn parse_device(spec: &str) -> Result<Device, String> {
     match kind {
         "cpu" if index == 0 => Ok(Device::Cpu),
         "cuda" | "gpu" => Ok(Device::Cuda(index)),
+        "dcu" => Ok(Device::Dcu(index)),
         "metal" | "mlx" => Ok(Device::Metal(index)),
         _ => Err(format!(
-            "Unknown device '{spec}'; use cpu, cuda:N, or metal:N (mlx:N is an alias)"
+            "Unknown device '{spec}'; use cpu, cuda:N, dcu:N, or metal:N (mlx:N is an alias)"
         )),
     }
 }
@@ -699,11 +733,35 @@ mod device_tests {
     use apxinf_core::Device;
     use clap::Parser;
 
+    #[cfg(feature = "server")]
+    #[test]
+    fn serve_accepts_zero_encoder_feature_budget() {
+        let cli = Cli::try_parse_from([
+            "apxinf",
+            "serve",
+            "--model",
+            "unused",
+            "--encoder-cache-budget-bytes",
+            "0",
+        ])
+        .unwrap();
+        let Commands::Serve {
+            encoder_cache_budget_bytes,
+            ..
+        } = cli.command
+        else {
+            panic!("expected serve")
+        };
+        assert_eq!(encoder_cache_budget_bytes, Some(0));
+    }
+
     #[test]
     fn parses_explicit_accelerator_devices() {
         assert_eq!(parse_device("cpu").unwrap(), Device::Cpu);
         assert_eq!(parse_device("gpu").unwrap(), Device::Cuda(0));
         assert_eq!(parse_device("cuda:2").unwrap(), Device::Cuda(2));
+        assert_eq!(parse_device("dcu:1").unwrap(), Device::Dcu(1));
+        assert!(parse_device("dcu:-1").is_err());
         assert_eq!(parse_device("metal").unwrap(), Device::Metal(0));
         assert_eq!(parse_device("MLX:1").unwrap(), Device::Metal(1));
     }
@@ -720,6 +778,29 @@ mod device_tests {
             "metal:0:1",
         ] {
             assert!(parse_device(spec).is_err(), "accepted {spec}");
+        }
+    }
+
+    #[test]
+    fn generate_distinguishes_kv_capacity_from_output_limit() {
+        for capacity in [None, Some(8192)] {
+            let mut args = vec![
+                "apxinf", "generate", "--model", "/checkpoint", "--prompt", "hello",
+                "--max-tokens", "4100",
+            ];
+            if capacity.is_some() {
+                args.extend(["--max-kv-cache-capacity", "8192"]);
+            }
+            let Commands::Generate {
+                max_kv_cache_capacity,
+                max_tokens,
+                ..
+            } = Cli::try_parse_from(args).unwrap().command
+            else {
+                panic!("expected generate command");
+            };
+            assert_eq!(max_kv_cache_capacity, capacity);
+            assert_eq!(max_tokens, Some(4100));
         }
     }
 
@@ -754,6 +835,19 @@ mod device_tests {
 
     #[cfg(feature = "server")]
     #[test]
+    fn serving_default_output_limit() {
+        let cli = Cli::try_parse_from(["apxinf", "serve", "--model", "/checkpoint"]).unwrap();
+        let Commands::Serve {
+            max_output_tokens, ..
+        } = cli.command
+        else {
+            panic!("expected serve command");
+        };
+        assert_eq!(max_output_tokens, 2048);
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
     fn serving_cli_keeps_generic_model_loading_options() {
         let cli = Cli::try_parse_from([
             "apxinf",
@@ -776,6 +870,8 @@ mod device_tests {
             "32",
             "--max-output-tokens",
             "4",
+            "--max-kv-cache-capacity",
+            "8192",
             "--autotune",
             "--tuning-dir",
             "/recipes",
@@ -790,6 +886,7 @@ mod device_tests {
             queue_capacity,
             max_input_tokens,
             max_output_tokens,
+            max_kv_cache_capacity,
             autotune,
             tuning_dir,
             ..
@@ -800,12 +897,16 @@ mod device_tests {
         assert_eq!(device, "cpu");
         assert_eq!(model_name.as_deref(), Some("llama"));
         assert_eq!(model_variant.as_deref(), Some("reference"));
-        assert_eq!(asset, vec![("aux".into(), std::path::PathBuf::from("/asset"))]);
+        assert_eq!(
+            asset,
+            vec![("aux".into(), std::path::PathBuf::from("/asset"))]
+        );
         assert_eq!(served_model_name.as_deref(), Some("local"));
         assert_eq!(
             (queue_capacity, max_input_tokens, max_output_tokens),
             (2, 32, 4)
         );
+        assert_eq!(max_kv_cache_capacity, Some(8192));
         assert!(autotune);
         assert_eq!(tuning_dir, Some(std::path::PathBuf::from("/recipes")));
     }
@@ -921,7 +1022,7 @@ mod schema_decision_tests {
         SchemaDecisionOutput, SchemaDecisionRuntime, SchemaDecisionScore,
     };
 
-    const REQUEST: &str = include_str!("../tests/fixtures/decision/schema.json");
+    const REQUEST: &str = include_str!("../verification/fixtures/decision/schema.json");
 
     struct StubDecisionRuntime {
         output: Option<Result<SchemaDecisionOutput>>,
@@ -962,7 +1063,7 @@ mod schema_decision_tests {
             "--request",
             concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/tests/fixtures/decision/schema.json"
+                "/verification/fixtures/decision/schema.json"
             ),
         ];
         args.extend_from_slice(extra);
@@ -1174,6 +1275,7 @@ fn run_generate(
     prompt: &str,
     image_path: Option<&PathBuf>,
     max_tokens: Option<usize>,
+    max_kv_cache_capacity: Option<usize>,
     eos_stop: bool,
     system_prompt: Option<&str>,
     device: Device,
@@ -1193,6 +1295,9 @@ fn run_generate(
     println!("apxinf — LLM/VLM inference engine");
     println!();
 
+    if max_kv_cache_capacity == Some(0) {
+        return Err("--max-kv-cache-capacity must be positive".into());
+    }
     let mut asset_map = std::collections::BTreeMap::new();
     for (name, path) in assets {
         if asset_map.insert(name.clone(), path.clone()).is_some() {
@@ -1279,6 +1384,7 @@ fn run_generate(
         model_name: Some(model_name.clone()),
         model_variant: model_variant.map(str::to_owned),
         assets: asset_map,
+        max_kv_cache_capacity,
         text_weight_dtype,
         generation_config: GenerationConfigSource::from_cli_value(generation_config),
         generation_overrides,

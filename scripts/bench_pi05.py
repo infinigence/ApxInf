@@ -157,6 +157,7 @@ def parse_args() -> argparse.Namespace:
         type=pathlib.Path,
         help="local SentencePiece model for checkpoint L2 (otherwise resolve beside the checkpoint)",
     )
+    p.add_argument("--norm-stats", type=pathlib.Path, help="OpenPI normalization file for checkpoint inference")
 
     # Calibration is public for synthetic FP8 latency runs. Tactics are routed
     # internally by CUDA SM + model_variant below.
@@ -166,8 +167,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--tactics", type=pathlib.Path, help=argparse.SUPPRESS)
     p.add_argument(
         "--autotune",
-        action="store_true",
-        help="tune missing exact GEMM tactics from the benchmark workload and persist them",
+        nargs="?",
+        const=True,
+        default=False,
+        type=pathlib.Path,
+        metavar="RECIPE_DIR",
+        help="reuse matching recipes and tune misses; optionally read/write RECIPE_DIR",
     )
 
     # Architecture overrides — synthetic shapes. `--action-horizon` is the one
@@ -199,7 +204,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--warmup", type=int, default=10)
     p.add_argument("--samples", type=int, default=30)
     p.add_argument("--out", type=pathlib.Path)
-    return p.parse_args()
+    args = p.parse_args()
+    if isinstance(args.autotune, pathlib.Path):
+        if args.tactics is not None:
+            p.error("use either --autotune RECIPE_DIR or --tactics, not both")
+        args.tactics = args.autotune.resolve()
+        args.autotune = True
+    return args
 
 
 def _run_in_process(handle, policy, layers, observation, rgb, token_ids, noise, patches, warmup, samples, rgb_inputs=None):
@@ -287,6 +298,8 @@ def main() -> None:
 
     # --- one parameter-conflict validation pass (fail fast, consistent messages) ---
     in_process = [layer for layer in layers if layer in IN_PROCESS]
+    if args.norm_stats is not None and not (checkpoint and in_process):
+        raise SystemExit("--norm-stats requires --model-dir and an in-process layer")
     # L2 wraps the engine in synthetic processors when checkpoint-free, so it needs
     # no local weights. L3 attaches to a running server and is never gated on a
     # source here (start that server with --random-weights for a synthetic L3).
@@ -406,6 +419,7 @@ def main() -> None:
             options = {
                 "tactics": args.tactics,
                 "tokenizer_path": args.tokenizer,
+                "norm_stats": args.norm_stats,
                 "action_dim": (args.action_dim or None),
                 "action_horizon": args.action_horizon,
             }

@@ -361,7 +361,9 @@ pub(crate) fn upload_u32(ctx: &Context, values: &[u32]) -> Result<DeviceBuffer> 
         .flat_map(|value| value.to_ne_bytes())
         .collect();
     let buffer = DeviceBuffer::alloc(bytes.len().max(1), ctx.device_id()).map_err(Error::Cuda)?;
-    buffer.copy_from_host(&bytes).map_err(Error::Cuda)?;
+    buffer
+        .copy_from_host_on(&bytes, ctx.stream())
+        .map_err(Error::Cuda)?;
     Ok(buffer)
 }
 
@@ -1144,7 +1146,9 @@ pub(super) mod vision {
             .collect();
         let buffer =
             DeviceBuffer::alloc(bytes.len().max(1), ctx.device_id()).map_err(Error::Cuda)?;
-        buffer.copy_from_host(&bytes).map_err(Error::Cuda)?;
+        buffer
+            .copy_from_host_on(&bytes, ctx.stream())
+            .map_err(Error::Cuda)?;
         Ok(buffer)
     }
 
@@ -1617,7 +1621,9 @@ pub(crate) mod expert {
             .collect();
         let buffer =
             DeviceBuffer::alloc(bytes.len().max(1), ctx.device_id()).map_err(Error::Cuda)?;
-        buffer.copy_from_host(&bytes).map_err(Error::Cuda)?;
+        buffer
+            .copy_from_host_on(&bytes, ctx.stream())
+            .map_err(Error::Cuda)?;
         Ok(buffer)
     }
 

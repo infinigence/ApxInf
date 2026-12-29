@@ -42,7 +42,7 @@ fn rectangular_rgb_patches_preserve_rounding_and_mutable_graph_inputs() {
         storage.copy_to_host(&mut bytes).unwrap();
         bytes
     };
-    input.copy_from_host(&bytes).unwrap();
+    input.copy_from_host_on(&bytes, ctx.stream()).unwrap();
     rgb_patch2x2(&ctx, &input, &output).unwrap();
     assert_eq!(read(), expected(&bytes));
     let session = ExecutionSession::with_capacity(4096, 0).unwrap();
@@ -53,7 +53,7 @@ fn rectangular_rgb_patches_preserve_rounding_and_mutable_graph_inputs() {
     let graph = capture(&ctx, || session.run(|| rgb_patch2x2(&ctx, &input, &output))).unwrap();
     let changed: Vec<_> = bytes.iter().map(|v| 255 - v).collect();
     for values in [&changed, &bytes, &changed] {
-        input.copy_from_host(values).unwrap();
+        input.copy_from_host_on(values, ctx.stream()).unwrap();
         graph.replay().unwrap();
         assert_eq!(read(), expected(values));
     }

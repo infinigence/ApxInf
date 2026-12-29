@@ -17,9 +17,10 @@ use crate::{CudaBuffer, CudaContext};
 pub const L2_PREFETCH_MAX_REGIONS: usize = 8;
 
 /// One fork of [`l2_prefetch`]; valid for [`l2_prefetch_wait`] while it is
-/// among the last 64 forks on the device.
+/// among the last 64 forks on the device. During activation measurement,
+/// the ticket represents a skipped fork.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct L2PrefetchTicket(u64);
+pub struct L2PrefetchTicket(Option<u64>);
 
 /// Fork a side-stream L2 prefetch of the whole storage of each tensor.
 pub fn l2_prefetch(ctx: &CudaContext, tensors: &[&Tensor]) -> Result<L2PrefetchTicket> {
@@ -39,7 +40,12 @@ pub fn l2_prefetch(ctx: &CudaContext, tensors: &[&Tensor]) -> Result<L2PrefetchT
         pointers.push(buffer.ptr() as *const std::ffi::c_void);
         bytes.push(len.min(buffer.len()) as u64);
     }
-    ctx.stream().set_current_device().map_err(apxinf_core::Error::Cuda)?;
+    if crate::workspace::is_measurement() {
+        return Ok(L2PrefetchTicket(None));
+    }
+    ctx.stream()
+        .set_current_device()
+        .map_err(apxinf_core::Error::Cuda)?;
     let mut ticket = 0;
     unsafe {
         check_cuda(abi::apxinf_l2_prefetch_fork(
@@ -50,17 +56,30 @@ pub fn l2_prefetch(ctx: &CudaContext, tensors: &[&Tensor]) -> Result<L2PrefetchT
             &mut ticket,
         ))?;
     }
-    Ok(L2PrefetchTicket(ticket))
+    Ok(L2PrefetchTicket(Some(ticket)))
 }
 
 /// Make the context stream wait until the prefetch of `ticket` completes.
 pub fn l2_prefetch_wait(ctx: &CudaContext, ticket: L2PrefetchTicket) -> Result<()> {
-    ctx.stream().set_current_device().map_err(apxinf_core::Error::Cuda)?;
-    unsafe { check_cuda(abi::apxinf_l2_prefetch_wait(ctx.stream().handle(), ticket.0)) }
+    let Some(ticket) = ticket.0 else {
+        return Ok(());
+    };
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
+    ctx.stream()
+        .set_current_device()
+        .map_err(apxinf_core::Error::Cuda)?;
+    unsafe { check_cuda(abi::apxinf_l2_prefetch_wait(ctx.stream().handle(), ticket)) }
 }
 
 /// Make the context stream wait for every side prefetch forked so far.
 pub fn l2_prefetch_join(ctx: &CudaContext) -> Result<()> {
-    ctx.stream().set_current_device().map_err(apxinf_core::Error::Cuda)?;
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
+    ctx.stream()
+        .set_current_device()
+        .map_err(apxinf_core::Error::Cuda)?;
     unsafe { check_cuda(abi::apxinf_l2_prefetch_join(ctx.stream().handle())) }
 }

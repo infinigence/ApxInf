@@ -63,6 +63,32 @@ static __global__ void dequantize_i8_bf16(const int8_t* src,
  }
 }
 __device__ inline float gelu(float x) {return 0.5f*x*(1.f+tanhf(0.7978845608028654f*(x+0.044715f*x*x*x)));}
+
+// Unscaled, row-major BF16 projection + BF16 bias + GELU-tanh. Keep the
+// addition in FP32 until the final store, as in finish (no bias-round step).
+static __global__ void finish_bias_gelu_bf16_rows8(
+    const __nv_bfloat16* projection, const __nv_bfloat16* bias,
+    __nv_bfloat16* output, int64_t rows, int cols) {
+  for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+    const int64_t offset = row * cols;
+    for (int vector = threadIdx.x; vector < cols / 8;
+         vector += blockDim.x) {
+      uint4 input_bits = reinterpret_cast<const uint4*>(projection + offset)[vector];
+      uint4 bias_bits = reinterpret_cast<const uint4*>(bias)[vector];
+      const auto* in = reinterpret_cast<const __nv_bfloat16*>(&input_bits);
+      const auto* b = reinterpret_cast<const __nv_bfloat16*>(&bias_bits);
+      uint4 output_bits;
+      auto* out = reinterpret_cast<__nv_bfloat16*>(&output_bits);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float value = __bfloat162float(in[i]) + __bfloat162float(b[i]);
+        out[i] = __float2bfloat16_rn(gelu(value));
+      }
+      reinterpret_cast<uint4*>(output + offset)[vector] = output_bits;
+    }
+  }
+}
+
 static __global__ void finish(const void* projection,int projection_type,void* output,int out_type,
  const void* bias,int bias_type,const void* residual,int residual_type,const float* as,const float* bs,
  int64_t m,int64_t n,int semantic,int scale_mode,float alpha,float output_scale,int layout) {

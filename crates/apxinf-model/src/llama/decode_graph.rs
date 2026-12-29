@@ -15,7 +15,7 @@
 use apxinf_core::{Backend as _, DType, Error, Graph, KvCache, Result, RopeKind, Shape, Tensor};
 
 use apxinf_cuda_new::{
-    ops, CublasTranspose, CudaBuffer, CudaContext, CudaKvCache as CudaKVCache,
+    ops, CublasTranspose, CudaBuffer, CudaContext, CudaEvent, CudaKvCache as CudaKVCache,
     CudaNewBackend as CudaBackend, HostMappedBuffer,
 };
 
@@ -742,6 +742,7 @@ pub struct DecodeGraph {
     config: DecodeGraphConfig,
     workspace: DecodeWorkspace,
     buckets: Vec<BucketGraph>,
+    param_consumed: Option<CudaEvent>,
 }
 
 impl DecodeGraph {
@@ -751,7 +752,50 @@ impl DecodeGraph {
             config: cfg,
             workspace: ws,
             buckets: Vec::new(),
+            param_consumed: None,
         })
+    }
+
+    fn bind_controls(&mut self, token: u32, pos: u32) -> Result<()> {
+        if let Some(event) = &self.param_consumed {
+            event.synchronize().map_err(Error::Cuda)?;
+        }
+        write_u32_mapped(&self.workspace.token_buf, token);
+        write_u32_mapped(&self.workspace.pos_buf, pos);
+        Ok(())
+    }
+
+    fn publish_controls(&mut self, backend: &CudaBackend) -> Result<()> {
+        let ctx = backend.context();
+        if self.param_consumed.is_none() {
+            self.param_consumed =
+                Some(CudaEvent::new(ctx.device_id()).map_err(Error::Cuda)?);
+        }
+        ctx.stream()
+            .record(self.param_consumed.as_ref().unwrap())
+            .map_err(Error::Cuda)
+    }
+
+    fn settle_launch(&mut self, backend: &CudaBackend, launched: Result<()>) -> Result<()> {
+        match launched {
+            Ok(()) => match self.publish_controls(backend) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    let _ = backend.synchronize();
+                    Err(error)
+                }
+            },
+            Err(error) => {
+                if self.publish_controls(backend).is_ok() {
+                    if let Some(event) = &self.param_consumed {
+                        let _ = event.synchronize();
+                    }
+                } else {
+                    let _ = backend.synchronize();
+                }
+                Err(error)
+            }
+        }
     }
 
     fn bucket_for(&self, _pos: u32) -> usize {
@@ -794,7 +838,9 @@ impl DecodeGraph {
             // fresh cache (overwritten by prefill) or a bit-identical rewrite
             // of the last decoded token's row.
             if !warmed {
-                decode_forward_capturable(ctx, &self.workspace, weights, kv, &self.config, bkl)?;
+                let eager =
+                    decode_forward_capturable(ctx, &self.workspace, weights, kv, &self.config, bkl);
+                self.settle_launch(backend, eager)?;
                 backend.synchronize()?;
                 warmed = true;
             }
@@ -819,6 +865,12 @@ impl DecodeGraph {
         token: u32,
         pos: u32,
     ) -> Result<Tensor> {
+        if pos as usize != kv.seq_len() {
+            return Err(Error::Other(format!(
+                "llama start_pos {pos} does not match KV cursor {}",
+                kv.seq_len()
+            )));
+        }
         let ctx = backend.context();
         let bucket_kv_len = self.bucket_for(pos);
         let vocab = self.config.vocab_size;
@@ -828,16 +880,16 @@ impl DecodeGraph {
             .any(|b| b.bucket_kv_len == bucket_kv_len);
 
         if !have {
-            write_u32_mapped(&self.workspace.token_buf, token);
-            write_u32_mapped(&self.workspace.pos_buf, pos);
-            decode_forward_capturable(
+            self.bind_controls(token, pos)?;
+            let eager = decode_forward_capturable(
                 ctx,
                 &self.workspace,
                 weights,
                 kv,
                 &self.config,
                 bucket_kv_len,
-            )?;
+            );
+            self.settle_launch(backend, eager)?;
             backend.synchronize()?;
             let logits = device_logits(&self.workspace, vocab)?;
 
@@ -859,13 +911,12 @@ impl DecodeGraph {
             return Ok(logits);
         }
 
-        write_u32_mapped(&self.workspace.token_buf, token);
-        write_u32_mapped(&self.workspace.pos_buf, pos);
+        self.bind_controls(token, pos)?;
         // APXINF_NO_GRAPH: bypass graph replay and re-run the layer loop live.
         // Lets nsys see every per-token kernel (graph-replayed ops are
         // undercounted in the CUPTI activity trace). Profiling-only — do not
         // use in production (loses the launch-overhead amortization).
-        if std::env::var("APXINF_NO_GRAPH")
+        let launched = if std::env::var("APXINF_NO_GRAPH")
             .map(|v| !v.is_empty())
             .unwrap_or(false)
         {
@@ -876,18 +927,16 @@ impl DecodeGraph {
                 kv,
                 &self.config,
                 bucket_kv_len,
-            )?;
-            return device_logits(&self.workspace, vocab);
-        }
-        let graph = &self
-            .buckets
-            .iter()
-            .find(|bucket| bucket.bucket_kv_len == bucket_kv_len)
-            .unwrap()
-            .graph;
-        graph.replay()?;
-        // Sampling is enqueued on this same CUDA stream. Its tiny D2H result
-        // is the only synchronization needed in the steady-state loop.
+            )
+        } else {
+            self.buckets
+                .iter()
+                .find(|bucket| bucket.bucket_kv_len == bucket_kv_len)
+                .unwrap()
+                .graph
+                .replay()
+        };
+        self.settle_launch(backend, launched)?;
         device_logits(&self.workspace, vocab)
     }
 }
