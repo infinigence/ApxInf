@@ -404,6 +404,7 @@ renamed as part of unrelated work.
 | Qwen3-TTS Base / `TtsTrait`, CUDA | `cuda_qwen3_tts/`; `load.rs` owns the shared request adapter and prepared plan, `base.rs` composes the reference encoders, Talker, predictor and codec. BF16 greedy with eager synthesis and CUDA 13+ prepared profiles (single CUDA Graph for reference encoding and the autoregressive loop, followed by eager exact-tail `code2wav`). See [Qwen3-TTS Base](qwen3-tts.md). |
 | Qwen3 / `LlmTrait`, MLX | Independent `metal_qwen3/{config,weights,model}.rs`; exact 0.6B geometry/total context 40960, request-sized KV/RoPE and 256-token decode attention buckets; `bf16-public`, `bf16-compiled` (local functions and decoder blocks), `mixed-w8` (scoped projections, packed tied table, local functions and Q/K Metal fusion). |
 | MiniCPM5 / `LlmTrait`, MLX | Independent `metal_minicpm5/` with `model.rs`, `math.rs`, `weights.rs` and `dspark.rs`; official 2B/ordinary total context 65792, admitting 65536 prompt tokens plus 256 output tokens; request-sized KV/RoPE and 512-token long prefill; DSpark total context 4096; `bf16-public`, `bf16-compiled` (whole decode step and packed residual/norm), explicit `dspark` (compiled draft chain plus target verification). |
+| Muse Glimmer / `LlmTrait`, MLX | [`metal_muse_glimmer/`](../crates/apxinf-model/src/metal_muse_glimmer/) loads affine Q4 text weights and owns the full and sliding attention caches. Up to 8192 positions, text only. Explicit `SpeculativeDecoder` pairs the target with DFlash-2. |
 | MiniCPM5 / `LlmTrait`, CUDA | Independent `cuda_minicpm5/` with `config.rs`, `weights.rs`, `model.rs`, `prefill.rs` and `decode_graph.rs`; official 2B BF16, nested RoPE θ=5e6, Q width `n_heads*head_dim`, last-row generation `prefill`. Decode is a fixed-profile CUDA Graph (`flash_split` GQA attention, M=8 GEMM pad). Prefill is eager: fused RoPE+head-major KV append, FA2 on `sm_87` and CUTLASS FMHA d128 on `sm_110` (`Tq=Tk`), fused SwiGLU on tile-aligned M with packed `silu_mul` fallback. Total context 65792. Official 2B `model_type=llama` is detected as `minicpm5`; aliases `cuda_minicpm5` / `minicpm5-cuda` remain. See its [README](../crates/apxinf-model/src/cuda_minicpm5/README.md). |
 | Qwen3 / `LlmTrait`, MLX | Independent `metal_qwen3/{config,weights,model}.rs`; exact 0.6B geometry/context 2048; `bf16-public`, `bf16-compiled` (local functions and decoder blocks), `mixed-w8` (scoped projections, packed tied table, local functions and Q/K Metal fusion). |
 | MiniCPM5 / `LlmTrait`, MLX | Independent `metal_minicpm5/` with `model.rs`, `math.rs`, `weights.rs` and `dspark.rs`; official 2B/context 4096; `bf16-public`, `bf16-compiled` (whole decode step and packed residual/norm), explicit `dspark` (compiled draft chain plus target verification). |
@@ -434,7 +435,7 @@ extend a shared option only for a demonstrated contract, not by copying
 
 Metal model composition is performance-first and independent of the provisional
 cross-backend design. With the `mlx` feature, Metal selection resolves the
-registered `metal_<family>` factory: `metal_qwen3`, `metal_minicpm5`,
+registered `metal_<family>` factory: `metal_qwen3`, `metal_minicpm5`, `metal_muse_glimmer`,
 `metal_clef` and `metal_d3`.
 Qwen3 checkpoint detection uses `model_type=qwen3`. Official MiniCPM5-2B is
 detected from its 2B geometry even though `model_type=llama`; explicit aliases
