@@ -159,7 +159,9 @@ chat options containing `tools` enable this behavior automatically. MiniCPM's
 
 [`metal_minimax_h3`](minimax-h3-metal.md) runs the MiniMax-H3 FL2VA
 checkpoint on Apple M5 Ultra. `VideoRuntime` accepts a prompt alone or a prompt
-with RGB8 frame conditioning. The Metal implementation uses the native MLX
+with RGB8 frame conditioning. It supports a [style LoRA](minimax-h3-metal.md#apply-a-style-lora),
+[4-step Turbo](minimax-h3-metal.md#use-four-step-turbo), or both, with optional
+reuse of packed DiT layers across requests. The Metal implementation uses the native MLX
 array and compiled-callable APIs, Metal integer projections, and MPSGraph
 operators. It does not load the CUDA ConvRot package. See the family guide for
 the checkpoint layout, output formats, device restriction and example.

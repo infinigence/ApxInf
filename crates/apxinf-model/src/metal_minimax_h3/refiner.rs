@@ -1,3 +1,4 @@
+use super::lora::Lora;
 use super::weights::{FFN, HIDDEN, INNER};
 use apxinf_core::{Error, Result};
 use apxinf_loader::safetensors::safetensors_files;
@@ -28,7 +29,7 @@ pub struct TokenRefiner {
 }
 
 impl TokenRefiner {
-    pub fn load(stream: &Stream, partition: &Path) -> Result<Self> {
+    pub(super) fn load(stream: &Stream, partition: &Path, lora: &Lora) -> Result<Self> {
         let shards = safetensors_files(&partition.join("transformer")).map_err(Error::Other)?;
         let mut weights = load_safetensors(stream, &shards, |name| {
             name.starts_with("condition_proj.") || name.starts_with("token_refiner.")
@@ -40,7 +41,7 @@ impl TokenRefiner {
             if tensor.dtype() != MlxDType::BF16 || tensor.shape() != shape {
                 return Err(Error::Other(format!("expected BF16 {shape:?} for {name}")));
             }
-            Ok(tensor)
+            lora.merge(name, tensor)
         };
         let mut layers = Vec::with_capacity(2);
         for index in 0..2 {

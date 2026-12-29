@@ -164,6 +164,11 @@ the frames. The request borrows both slices; the runtime must not silently drop
 either one. Text-only backends reject the conditioned request by default.
 The [MiniMax-H3 Metal implementation](minimax-h3-metal.md) uses the original
 FL2VA partition and owns both the frame encoder and the audio/video decoders.
+Its family-local `lora.rs` validates and merges style and Turbo updates
+for attention and MLP projections in both the token refiner and the DiT.
+`VideoRuntime::set_lora` replaces one model-defined slot between requests.
+Backends without this capability reject the call. The Metal implementation
+invalidates its optional packed weight cache after a successful update.
 
 `TtsTrait` ([tts_trait.rs](../crates/apxinf-model/src/tts_trait.rs)) is the shared
 text-to-speech contract. A request carries the text and seed, optional sampling

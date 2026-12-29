@@ -1,6 +1,6 @@
 use super::model::BlockOps;
 use super::schedule::{DenoisingSchedule, EulerSampler, JointLayout, Latents};
-use super::weights::{DitWeights, Layer, Modulation, PatchWeights, BLOCKS, HIDDEN};
+use super::weights::{DitWeights, Layer, Modulation, PatchWeights, HIDDEN};
 use crate::VideoRequest;
 use apxinf_core::{Error, Result};
 use apxinf_mlx::fusions::OrderedProjection;
@@ -16,7 +16,7 @@ struct Step {
 pub(super) struct JointDenoiser<'weights> {
     stream: Stream,
     layout: JointLayout,
-    layers: Vec<Layer>,
+    layers: Rc<[Layer]>,
     modulation: &'weights Modulation,
     patches: PatchWeights,
     projection: OrderedProjection,
@@ -36,6 +36,7 @@ impl<'weights> JointDenoiser<'weights> {
         stream: &Stream,
         weights: &'weights mut DitWeights,
         request: &VideoRequest<'_>,
+        schedule: &DenoisingSchedule,
         text: &Array,
         tags: &[u8],
         anchors: &[Array],
@@ -44,8 +45,7 @@ impl<'weights> JointDenoiser<'weights> {
         if text.shape() != [layout.text_rows, HIDDEN] || text.dtype() != MlxDType::BF16 {
             return Err(Error::Contract("expected refined BF16 MiniMax-H3 text"));
         }
-        let schedule = DenoisingSchedule::new(request.steps, !anchors.is_empty())?;
-        let sampler = EulerSampler::new(stream, &schedule)?;
+        let sampler = EulerSampler::new(stream, schedule)?;
         let sample = layout.noise(stream, request.seed)?;
         let projection = OrderedProjection::new(stream)?;
         let patches = weights.patch_weights()?;
@@ -72,10 +72,8 @@ impl<'weights> JointDenoiser<'weights> {
                 audio: repeat(audio, layout.audio_rows())?,
             });
         }
-        let layers = (0..BLOCKS)
-            .map(|index| weights.prepare_block(index))
-            .collect::<Result<_>>()?;
-        let modulation = weights.modulation(&schedule)?;
+        let layers = weights.layers()?;
+        let modulation = weights.modulation(schedule)?;
         let ops = Rc::new(BlockOps::new(stream)?);
         let traced = ops.clone();
         let block = Compiled::new(stream, 1, move |inputs| Ok(vec![traced.forward(inputs)?]))?;

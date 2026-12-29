@@ -75,6 +75,8 @@ pub struct LoadOptions {
     /// None permits one extra live layout per weight for concurrent consumers.
     /// Copies die with their last execution/graph; retired bases can transition
     /// in place. Some(0) fixes canonical without additional copies.
+    /// MiniMax-H3 Metal retains one set of packed DiT layers only when
+    /// an explicit byte budget covers all layers. `None` disables retention.
     pub weight_layout_budget_bytes: Option<usize>,
     /// Qwen38 retained vision-encoder features. None uses 128 MiB / 64 entries;
     /// Some(0) disables caching, including identity readback and hashing.

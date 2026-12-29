@@ -1,3 +1,4 @@
+use super::lora::Lora;
 use super::schedule::DenoisingSchedule;
 use apxinf_core::{Error, Result};
 use apxinf_loader::safetensors::safetensors_files;
@@ -5,6 +6,7 @@ use apxinf_mlx::fusions::{PackedInt8Rows, RowInt8, SiluF32};
 use apxinf_mlx::{load_safetensors, Array, MlxDType, Stream};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 pub(super) const HIDDEN: usize = 5376;
 pub(super) const INNER: usize = 56 * 128;
@@ -27,12 +29,31 @@ pub struct DitWeights {
     stream: Stream,
     shards: Vec<PathBuf>,
     quantizer: RowInt8,
+    lora: Lora,
+    cache_budget: usize,
+    cached_layers: Option<Rc<[Layer]>>,
     modulation: Option<(Vec<f32>, Modulation)>,
 }
 
 pub(super) struct Layer {
     pub weights: DitProjections,
     pub norms: NormWeights,
+}
+
+impl Layer {
+    fn storage_bytes(&self) -> usize {
+        let w = &self.weights;
+        let n = &self.norms;
+        let bytes = |a: &Array| a.numel() * a.dtype().size_in_bytes();
+        [&w.qkv, &w.attention_out, &w.gate_up, &w.down]
+            .into_iter()
+            .map(|p| bytes(p.words()) + bytes(p.scales()))
+            .sum::<usize>()
+            + [&n.attention, &n.mlp, &n.query, &n.key]
+                .into_iter()
+                .map(bytes)
+                .sum::<usize>()
+    }
 }
 
 pub struct DitProjections {
@@ -178,7 +199,12 @@ impl DitWeights {
         Ok(Modulation { blocks, output })
     }
 
-    pub fn open(stream: &Stream, partition: &Path) -> Result<Self> {
+    pub(super) fn open(
+        stream: &Stream,
+        partition: &Path,
+        lora: Lora,
+        cache_budget: usize,
+    ) -> Result<Self> {
         let directory = partition.join("transformer");
         let config = directory.join("config.json");
         let raw = std::fs::read(&config)
@@ -198,11 +224,41 @@ impl DitWeights {
             stream: stream.clone(),
             shards: safetensors_files(&directory).map_err(Error::Other)?,
             quantizer: RowInt8::new(stream)?,
+            lora,
+            cache_budget,
+            cached_layers: None,
             modulation: None,
         })
     }
 
-    pub(super) fn prepare_block(&self, block: usize) -> Result<Layer> {
+    pub(super) fn lora(&self) -> &Lora {
+        &self.lora
+    }
+
+    pub(super) fn set_lora(&mut self, slot: &str, file: Option<(&Path, f32)>) -> Result<()> {
+        self.lora.replace(&self.stream, slot, file)?;
+        self.cached_layers = None;
+        // Modulation depends only on the time grid, checked separately at lookup.
+        Ok(())
+    }
+
+    pub(super) fn layers(&mut self) -> Result<Rc<[Layer]>> {
+        if let Some(layers) = &self.cached_layers {
+            return Ok(Rc::clone(layers));
+        }
+        let layers: Rc<[Layer]> = (0..BLOCKS)
+            .map(|index| self.prepare_block(index))
+            .collect::<Result<Vec<_>>>()?
+            .into();
+        if self.cache_budget != 0
+            && layers.iter().map(Layer::storage_bytes).sum::<usize>() <= self.cache_budget
+        {
+            self.cached_layers = Some(Rc::clone(&layers));
+        }
+        Ok(layers)
+    }
+
+    fn prepare_block(&self, block: usize) -> Result<Layer> {
         if block >= BLOCKS {
             return Err(Error::Contract("MiniMax-H3 DiT block out of range"));
         }
@@ -220,7 +276,7 @@ impl DitWeights {
             if tensor.dtype() != MlxDType::BF16 || tensor.shape() != shape {
                 return Err(Error::Other(format!("expected BF16 {shape:?} for {name}")));
             }
-            Ok(tensor)
+            self.lora.merge(&name, tensor)
         };
         let norms = NormWeights {
             attention: take("norm1", &[HIDDEN])?,

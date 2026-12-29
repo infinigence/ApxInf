@@ -139,3 +139,93 @@ fn fl2va_detection_requires_both_class_and_partition() {
         );
     }
 }
+
+#[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+#[test]
+#[ignore = "requires M5 Ultra, FL2VA, both LoRAs and independently merged reference media"]
+fn lora_switching_matches_reference_media() -> Result<(), Box<dyn std::error::Error>> {
+    use apxinf_core::Device;
+    use apxinf_model::{GeneratedVideo, LoadOptions};
+    use sha2::{Digest, Sha256};
+    use std::{env, fs, path::PathBuf};
+
+    #[derive(serde::Deserialize)]
+    struct Media {
+        rgb: String,
+        pcm: String,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Case {
+        prompt: String,
+        width: usize,
+        height: usize,
+        frames: usize,
+        seed: u64,
+        base: Media,
+        style: Media,
+        turbo: Media,
+        mixed: Media,
+    }
+
+    let case: Case = serde_json::from_slice(&fs::read(env::var("APXINF_MINIMAX_H3_LORA_CASE")?)?)?;
+    let style = PathBuf::from(env::var("APXINF_MINIMAX_H3_LORA")?);
+    let turbo = PathBuf::from(env::var("APXINF_MINIMAX_H3_TURBO_LORA")?);
+    let options = LoadOptions {
+        weight_layout_budget_bytes: Some(18 << 30),
+        ..LoadOptions::default()
+    };
+    let mut model = AutoModel::load_model(
+        Device::Metal(0),
+        env::var("APXINF_MINIMAX_H3_MODEL")?,
+        &options,
+    )?;
+    let runtime = model.video_mut()?;
+    let full = VideoRequest {
+        prompt: &case.prompt,
+        width: case.width,
+        height: case.height,
+        frames: case.frames,
+        steps: 20,
+        seed: case.seed,
+    };
+    let fast = VideoRequest { steps: 4, ..full };
+    let verify = |clip: &GeneratedVideo, reference: &Media| {
+        assert_eq!(
+            (clip.width, clip.height, clip.frames),
+            (case.width, case.height, case.frames)
+        );
+        assert_eq!(
+            (clip.frame_rate, clip.audio_sample_rate, clip.audio_channels),
+            (24, 32000, 2)
+        );
+        assert_eq!(format!("{:x}", Sha256::digest(&clip.rgb)), reference.rgb);
+        let mut pcm = Sha256::new();
+        for sample in &clip.audio {
+            pcm.update(sample.to_le_bytes());
+        }
+        assert_eq!(format!("{:x}", pcm.finalize()), reference.pcm);
+    };
+
+    assert!(runtime.generate(&fast).is_err());
+    let first = runtime.generate(&full)?;
+    verify(&first, &case.base);
+    runtime.set_lora("lora", Some((&style, 1.)))?;
+    verify(&runtime.generate(&full)?, &case.style);
+    assert!(runtime.set_lora("turbo_lora", Some((&style, 1.))).is_err());
+    assert!(runtime.set_lora("lora", Some((&turbo, 1.))).is_err());
+    verify(&runtime.generate(&full)?, &case.style);
+
+    runtime.set_lora("lora", Some((&style, 0.5)))?;
+    runtime.set_lora("turbo_lora", Some((&turbo, 1.)))?;
+    assert!(runtime.generate(&full).is_err());
+    verify(&runtime.generate(&fast)?, &case.mixed);
+    runtime.set_lora("lora", None)?;
+    verify(&runtime.generate(&fast)?, &case.turbo);
+    runtime.set_lora("lora", Some((&style, 0.)))?;
+    verify(&runtime.generate(&fast)?, &case.turbo);
+    runtime.set_lora("turbo_lora", None)?;
+    verify(&runtime.generate(&full)?, &case.base);
+    verify(&first, &case.base);
+    Ok(())
+}

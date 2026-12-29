@@ -295,17 +295,28 @@ pub struct DenoisingSchedule {
 }
 
 impl DenoisingSchedule {
-    pub fn new(steps: usize, conditioned: bool) -> Result<Self> {
-        if !(2..=1000).contains(&steps) {
-            return Err(Error::Contract("invalid MiniMax-H3 step count"));
-        }
+    pub(super) fn new(steps: usize, conditioned: bool, turbo: bool) -> Result<Self> {
+        let video_shift = match (turbo, steps) {
+            (false, 20) => 12.,
+            (true, 4) => 6.,
+            (false, _) => {
+                return Err(Error::Contract(
+                    "MiniMax-H3 Metal requires 20 steps without Turbo LoRA",
+                ))
+            }
+            (true, _) => {
+                return Err(Error::Contract(
+                    "MiniMax-H3 Metal requires 4 steps with Turbo LoRA",
+                ))
+            }
+        };
         let mut times = Vec::with_capacity(2 * steps);
         let mut rows = Vec::with_capacity(steps);
         let mut sigmas = Vec::with_capacity(steps + 1);
         for step in 0..steps {
             let base = 1. - step as f32 / steps as f32;
             let shift = |amount: f32| amount * base / (amount - 1.).mul_add(base, 1.);
-            let video = shift(12.);
+            let video = shift(video_shift);
             let audio = shift(3.);
             sigmas.push([video, audio]);
             let first = times.len();
@@ -389,5 +400,47 @@ impl DenoisingSchedule {
             .get(step)
             .ok_or(Error::Contract("denoising step out of range"))?;
         Ok([video, audio])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turbo_uses_four_shifted_euler_steps_and_separate_condition_time() -> Result<()> {
+        let plain = DenoisingSchedule::new(4, false, true)?;
+        assert_eq!(
+            plain.sigmas,
+            [
+                [1., 1.],
+                [18. / 19., 9. / 10.],
+                [6. / 7., 3. / 4.],
+                [2. / 3., 1. / 2.],
+                [0., 0.]
+            ]
+        );
+        assert_eq!(plain.rows, [[0, 0, 0], [1, 2, 1], [3, 4, 3], [5, 6, 5]]);
+        assert_eq!(plain.delta(3)?, [2. / 3., 1. / 2.]);
+        assert!(plain.delta(4).is_err());
+        let conditioned = DenoisingSchedule::new(4, true, true)?;
+        assert_eq!(conditioned.sigmas, plain.sigmas);
+        assert_eq!(
+            conditioned.rows,
+            [[0, 0, 7], [1, 2, 7], [3, 4, 7], [5, 6, 7]]
+        );
+        assert_eq!(conditioned.times[7], 0.999);
+        Ok(())
+    }
+
+    #[test]
+    fn turbo_and_standard_schedules_are_not_interchangeable() -> Result<()> {
+        let base = DenoisingSchedule::new(20, false, false)?;
+        assert_eq!(base.sigmas[10], [12. / 13., 3. / 4.]);
+        assert_eq!(base.steps(), 20);
+        assert!(DenoisingSchedule::new(20, false, true).is_err());
+        assert!(DenoisingSchedule::new(4, true, false).is_err());
+        assert!(DenoisingSchedule::new(8, false, true).is_err());
+        Ok(())
     }
 }

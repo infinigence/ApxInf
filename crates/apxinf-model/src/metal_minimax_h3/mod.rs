@@ -3,6 +3,7 @@ mod audio;
 mod denoise;
 mod language;
 mod load;
+mod lora;
 mod model;
 mod refiner;
 mod schedule;

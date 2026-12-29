@@ -82,6 +82,14 @@ pub struct GeneratedVideo {
 /// Text-to-video runtime. Implementations own their weights and preparation; request state (prompt embeddings, latents, noise) lives for one
 /// request.
 pub trait VideoRuntime {
+    /// Replace one model-defined LoRA slot with a file and strength, or clear it
+    /// with `None`. An error leaves the previous selection intact.
+    fn set_lora(&mut self, _slot: &str, _file: Option<(&std::path::Path, f32)>) -> Result<()> {
+        Err(Error::Contract(
+            "this video model does not support LoRA switching",
+        ))
+    }
+
     fn generate(&mut self, request: &VideoRequest<'_>) -> Result<GeneratedVideo>;
 
     fn generate_conditioned(
@@ -148,6 +156,10 @@ mod tests {
         assert_eq!(pair.first_rgb(), &[1; 6]);
         assert_eq!(pair.last_rgb(), Some([2; 6].as_slice()));
         let mut model = LoadedModel::Video(Box::new(TextOnly));
+        assert!(matches!(
+            model.video_mut()?.set_lora("lora", None),
+            Err(Error::Contract(_))
+        ));
         assert!(matches!(
             model.generate_conditioned_video(&pair),
             Err(Error::Contract(_))
