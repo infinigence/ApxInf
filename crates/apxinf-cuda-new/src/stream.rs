@@ -24,17 +24,22 @@ impl CudaStream {
 
     /// A non-blocking stream on `device`, for work that must overlap the context stream (for example weight copies).
     pub fn new_on(device: usize) -> Result<Self, String> {
+        let mut previous = 0i32;
         unsafe {
-            ffi::check_cuda(ffi::cudaSetDevice(device as i32))?;
-        }
-        let mut handle: ffi::cudaStream_t = std::ptr::null_mut();
-        unsafe {
-            ffi::check_cuda(ffi::cudaStreamCreateWithFlags(
+            ffi::check_cuda(ffi::cudaGetDevice(&mut previous))?;
+            let switched = previous != device as i32;
+            if switched { ffi::check_cuda(ffi::cudaSetDevice(device as i32))?; }
+            let mut handle: ffi::cudaStream_t = std::ptr::null_mut();
+            let created = ffi::check_cuda(ffi::cudaStreamCreateWithFlags(
                 &mut handle,
                 ffi::CUDA_STREAM_NON_BLOCKING,
-            ))?;
+            ));
+            if switched {
+                let _ = ffi::cudaSetDevice(previous);
+            }
+            created?;
+            Ok(Self { handle, device })
         }
-        Ok(Self { handle, device })
     }
 
     /// Block until all operations on this stream are complete.
@@ -45,7 +50,8 @@ impl CudaStream {
     }
 
     /// Make later work on this stream wait for everything `event` recorded.
-    /// An event that was never recorded is already complete.
+    /// An event that was never recorded is already complete. Cross-device
+    /// events are permitted, matching CUDA's `cudaStreamWaitEvent` contract.
     pub fn wait_for(&self, event: &CudaEvent) -> Result<(), String> {
         self.with_current_device(|| unsafe {
             ffi::check_cuda(ffi::cudaStreamWaitEvent(self.handle, event.handle, 0))
@@ -76,26 +82,28 @@ impl CudaStream {
         &self,
         operation: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
-        let mut previous = 0;
+        let mut previous = 0i32;
         unsafe {
             ffi::check_cuda(ffi::cudaGetDevice(&mut previous))?;
             if previous != self.device as i32 {
                 ffi::check_cuda(ffi::cudaSetDevice(self.device as i32))?;
             }
         }
-        let result = operation();
-        if previous != self.device as i32 {
-            let restore = unsafe { ffi::check_cuda(ffi::cudaSetDevice(previous)) };
-            if result.is_ok() {
-                restore?;
+        struct Restore { previous: i32, current: i32 }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                if self.previous != self.current {
+                    unsafe { let _ = ffi::cudaSetDevice(self.previous); }
+                }
             }
         }
-        result
+        let _restore = Restore { previous, current: self.device as i32 };
+        operation()
     }
 
     /// Default (null) stream.
     pub fn default_stream() -> Self {
-        let mut device = 0;
+        let mut device = 0i32;
         unsafe {
             let _ = ffi::cudaGetDevice(&mut device);
         }
@@ -117,27 +125,52 @@ unsafe impl Sync for CudaEvent {}
 
 impl CudaEvent {
     pub fn new(device: usize) -> Result<Self, String> {
-        let mut handle: ffi::cudaEvent_t = std::ptr::null_mut();
+        let mut previous = 0i32;
         unsafe {
-            ffi::check_cuda(ffi::cudaSetDevice(device as i32))?;
-            ffi::check_cuda(ffi::cudaEventCreateWithFlags(
+            ffi::check_cuda(ffi::cudaGetDevice(&mut previous))?;
+            let switched = previous != device as i32;
+            if switched { ffi::check_cuda(ffi::cudaSetDevice(device as i32))?; }
+            let mut handle: ffi::cudaEvent_t = std::ptr::null_mut();
+            let created = ffi::check_cuda(ffi::cudaEventCreateWithFlags(
                 &mut handle,
                 ffi::cudaEventDisableTiming,
-            ))?;
+            ));
+            if switched {
+                let _ = ffi::cudaSetDevice(previous);
+            }
+            created?;
+            Ok(Self { handle, device })
         }
-        Ok(Self { handle, device })
     }
 
     pub fn device(&self) -> usize {
         self.device
     }
 
-    /// Block until the work recorded on this event has finished. Host-mapped
-    /// graph inputs may be overwritten only after this returns.
+    /// Record this event on `stream` so a later `synchronize` observes every
+    /// operation queued before it, without a device-wide sync.
+    pub fn record(&self, stream: &CudaStream) -> Result<(), String> {
+        if stream.device() != self.device {
+            return Err("event and stream device mismatch".into());
+        }
+        stream.with_current_device(|| unsafe {
+            ffi::check_cuda(ffi::cudaEventRecord(self.handle, stream.handle()))
+        })
+    }
+
+    /// Block until this event has been recorded and its queued work completes.
+    /// Host-mapped graph inputs may be overwritten only after this returns.
     pub fn synchronize(&self) -> Result<(), String> {
+        let mut previous = 0i32;
         unsafe {
-            ffi::check_cuda(ffi::cudaSetDevice(self.device as i32))?;
-            ffi::check_cuda(ffi::cudaEventSynchronize(self.handle))
+            ffi::check_cuda(ffi::cudaGetDevice(&mut previous))?;
+            let switched = previous != self.device as i32;
+            if switched { ffi::check_cuda(ffi::cudaSetDevice(self.device as i32))?; }
+            let result = ffi::check_cuda(ffi::cudaEventSynchronize(self.handle));
+            if switched {
+                let _ = ffi::cudaSetDevice(previous);
+            }
+            result
         }
     }
 }
@@ -145,7 +178,13 @@ impl CudaEvent {
 impl Drop for CudaEvent {
     fn drop(&mut self) {
         unsafe {
+            let mut previous = 0i32;
+            let queried = ffi::cudaGetDevice(&mut previous) == ffi::CUDA_SUCCESS;
+            let switched = queried && ffi::cudaSetDevice(self.device as i32) == ffi::CUDA_SUCCESS;
             let _ = ffi::cudaEventDestroy(self.handle);
+            if switched && previous != self.device as i32 {
+                let _ = ffi::cudaSetDevice(previous);
+            }
         }
     }
 }

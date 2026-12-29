@@ -11,6 +11,9 @@ use std::sync::Arc;
 pub struct CapturedGraph {
     exec: ffi::cudaGraphExec_t,
     graph: ffi::cudaGraph_t,
+    /// Body graph of a conditional node this capture filled, when there was
+    /// one. Owned by `graph`; kept only so callers can audit it.
+    body: Option<ffi::cudaGraph_t>,
     stream: Arc<crate::CudaStream>,
     _resources: Vec<Rc<dyn Any>>,
 }
@@ -39,6 +42,29 @@ impl CapturedGraph {
             })
             .map_err(Error::Cuda)
     }
+
+    /// The captured graph itself, for crate-internal structural audits.
+    pub(crate) fn graph(&self) -> ffi::cudaGraph_t {
+        self.graph
+    }
+
+    /// Conditional body graph this capture filled, if any (see
+    /// [`WhileGraph::capture`]). Read-only: the parent graph owns it.
+    pub(crate) fn body_graph(&self) -> Option<*mut std::ffi::c_void> {
+        self.body
+    }
+
+    /// Node audit of this captured graph: `(nodes, memcpy nodes)`.
+    pub fn audit(&self) -> Result<(i64, i64)> {
+        crate::whisper_frontend::whisper_graph_audit(self.graph)
+    }
+
+    /// Node audit of the captured WHILE body graph, if any: `(nodes, memcpy nodes)`.
+    pub fn body_audit(&self) -> Result<Option<(i64, i64)>> {
+        self.body
+            .map(crate::whisper_frontend::whisper_graph_audit)
+            .transpose()
+    }
 }
 
 impl apxinf_core::Graph for CapturedGraph {
@@ -50,13 +76,283 @@ impl apxinf_core::Graph for CapturedGraph {
 impl Drop for CapturedGraph {
     fn drop(&mut self) {
         let _ = self.stream.with_current_device(|| unsafe {
-            ffi::check_cuda(ffi::cudaGraphExecDestroy(self.exec))?;
-            ffi::check_cuda(ffi::cudaGraphDestroy(self.graph))
+            if !self.exec.is_null() {
+                let _ = ffi::cudaGraphExecDestroy(self.exec);
+                self.exec = std::ptr::null_mut();
+            }
+            if !self.graph.is_null() {
+                let _ = ffi::cudaGraphDestroy(self.graph);
+                self.graph = std::ptr::null_mut();
+            }
+            Ok(())
         });
     }
 }
 
+thread_local! {
+    static DEVICE_META_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ACTIVE_WHILE_HANDLE: std::cell::Cell<Option<(u64, usize, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Opaque handle identifying the active CUDA 13 WHILE conditional node during
+/// [`WhileGraph::capture`]. It has no public constructor and is validated
+/// against the active capture context and stream before use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WhileHandle {
+    raw: u64,
+    device: usize,
+}
+
+impl WhileHandle {
+    pub(crate) fn raw(self) -> u64 {
+        self.raw
+    }
+
+    pub(crate) fn device(self) -> usize {
+        self.device
+    }
+}
+
+struct ActiveWhileGuard {
+    previous: Option<(u64, usize, usize)>,
+}
+
+impl ActiveWhileGuard {
+    fn enter(handle: WhileHandle, stream: usize) -> Self {
+        let previous = ACTIVE_WHILE_HANDLE
+            .with(|slot| slot.replace(Some((handle.raw, handle.device, stream))));
+        Self { previous }
+    }
+}
+
+impl Drop for ActiveWhileGuard {
+    fn drop(&mut self) {
+        ACTIVE_WHILE_HANDLE.with(|slot| slot.set(self.previous));
+    }
+}
+
+pub(crate) fn validate_while_handle(ctx: &CudaContext, handle: WhileHandle) -> Result<u64> {
+    if !crate::workspace::is_capturing() {
+        return Err(Error::Other(
+            "WHILE conditional handle does not match an active WHILE capture on this context/stream"
+                .into(),
+        ));
+    }
+    let expected = (handle.raw(), ctx.device_id(), ctx.stream().handle() as usize);
+    let active = ACTIVE_WHILE_HANDLE.with(|slot| slot.get());
+    if active != Some(expected) || handle.device() != ctx.device_id() {
+        return Err(Error::Other(
+            "WHILE conditional handle does not match an active WHILE capture on this context/stream"
+                .into(),
+        ));
+    }
+    Ok(handle.raw())
+}
+
+/// Scope in which loop-carried decode state is published from the device.
+///
+/// While one is alive on the thread, operators that would otherwise publish
+/// their runtime metadata from host staging (position rows, attention lengths)
+/// leave it alone, so a WHILE conditional body carries no host copy. Both the
+/// preparation and the capture traversal of that body must hold one.
+pub struct DeviceMetaGuard(());
+
+impl Drop for DeviceMetaGuard {
+    fn drop(&mut self) {
+        DEVICE_META_DEPTH.with(|depth| depth.set(depth.get() - 1));
+    }
+}
+
+pub(crate) fn enter_device_meta() -> DeviceMetaGuard {
+    DEVICE_META_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    DeviceMetaGuard(())
+}
+
+/// Whether the current thread is publishing loop-carried decode state from the
+/// device instead of from host staging (see [`DeviceMetaGuard`]).
+pub fn device_meta() -> bool {
+    DEVICE_META_DEPTH.with(|depth| depth.get() > 0)
+}
+
+/// A CUDA 13 WHILE conditional node together with its empty body graph.
+///
+/// The body is filled by [`Self::capture`] through
+/// `cudaStreamBeginCaptureToGraph`, and the instantiated executable is the
+/// parent graph: launching it runs the conditional, which runs the body for as
+/// long as the device keeps the handle non-zero.
+pub struct WhileGraph {
+    parent: Option<ffi::cudaGraph_t>,
+    body: ffi::cudaGraph_t,
+    handle: u64,
+    device: usize,
+}
+
+impl WhileGraph {
+    /// Adopt a conditional node created by the native side, which returns the
+    /// parent graph, its empty body graph and the condition handle (created with
+    /// a default launch value of 1).
+    pub(crate) fn from_parts(
+        device: usize,
+        parent: ffi::cudaGraph_t,
+        body: ffi::cudaGraph_t,
+        handle: u64,
+    ) -> Self {
+        Self {
+            parent: Some(parent),
+            body,
+            handle,
+            device,
+        }
+    }
+
+    /// Opaque handle of the condition variable, passed only to the capture
+    /// closure of [`Self::capture`].
+    #[allow(dead_code)]
+    pub(crate) fn while_handle(&self) -> WhileHandle {
+        WhileHandle {
+            raw: self.handle,
+            device: self.device,
+        }
+    }
+
+    /// Capture `operation` into the body graph and instantiate the parent.
+    pub fn capture(
+        mut self,
+        ctx: &CudaContext,
+        operation: impl FnOnce(WhileHandle) -> Result<()>,
+    ) -> Result<CapturedGraph> {
+        if crate::workspace::is_capturing() {
+            return Err(Error::Other(
+                "nested CUDA Graph capture is not supported".into(),
+            ));
+        }
+        if crate::workspace::is_relaxed_session_active() {
+            return Err(Error::Other(
+                "CUDA Graph capture is not supported inside a relaxed execution session".into(),
+            ));
+        }
+        if self.device != ctx.device_id() {
+            return Err(Error::Other(format!(
+                "WHILE graph is on CUDA {}, context targets {}",
+                self.device,
+                ctx.device_id()
+            )));
+        }
+        let parent = match self.parent.take() {
+            Some(parent) => parent,
+            None => return Err(Error::Other("WHILE graph was already captured".into())),
+        };
+        let destroy_parent = || unsafe {
+            let _ = ffi::cudaGraphDestroy(parent);
+        };
+        let began = ctx.stream().set_current_device().and_then(|_| unsafe {
+            ffi::check_cuda(ffi::cudaStreamBeginCaptureToGraph(
+                ctx.stream().handle(),
+                self.body,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                ffi::cudaStreamCaptureMode::cudaStreamCaptureModeThreadLocal,
+            ))
+        });
+        if let Err(error) = began {
+            destroy_parent();
+            return Err(Error::Cuda(error));
+        }
+        let handle = WhileHandle {
+            raw: self.handle,
+            device: self.device,
+        };
+        crate::workspace::begin_capture_retention(ctx.device_id(), ctx.stream().handle() as usize);
+        let operation_result = {
+            let _active = ActiveWhileGuard::enter(handle, ctx.stream().handle() as usize);
+            catch_unwind(AssertUnwindSafe(|| operation(handle)))
+        };
+        let mut ended: ffi::cudaGraph_t = std::ptr::null_mut();
+        let end_status = ctx.stream().set_current_device().and_then(|_| unsafe {
+            ffi::check_cuda(ffi::cudaStreamEndCapture(ctx.stream().handle(), &mut ended))
+        });
+        let retained = crate::workspace::end_capture_retention();
+        let end_status = match end_status {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                clear_capture_error();
+                Err(error)
+            }
+        };
+        let destroy_ended = |ended: &mut ffi::cudaGraph_t| unsafe {
+            if !ended.is_null() && *ended != self.body && *ended != parent {
+                let _ = ffi::cudaGraphDestroy(*ended);
+                *ended = std::ptr::null_mut();
+            }
+        };
+        match operation_result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                clear_capture_error();
+                destroy_ended(&mut ended);
+                destroy_parent();
+                return Err(error);
+            }
+            Err(payload) => {
+                clear_capture_error();
+                destroy_ended(&mut ended);
+                destroy_parent();
+                resume_unwind(payload);
+            }
+        }
+        end_status.map_err(|error| {
+            destroy_ended(&mut ended);
+            destroy_parent();
+            Error::Cuda(error)
+        })?;
+        if ended != self.body {
+            destroy_ended(&mut ended);
+            destroy_parent();
+            return Err(Error::Other(
+                "captured stream did not fill the WHILE body graph".into(),
+            ));
+        }
+        let mut exec: ffi::cudaGraphExec_t = std::ptr::null_mut();
+        let status = unsafe { ffi::cudaGraphInstantiate(&mut exec, parent, 0) };
+        if let Err(error) = ffi::check_cuda(status) {
+            destroy_parent();
+            return Err(Error::Cuda(error));
+        }
+        Ok(CapturedGraph {
+            exec,
+            graph: parent,
+            body: Some(self.body),
+            stream: ctx.shared_stream(),
+            _resources: retained,
+        })
+    }
+}
+
+impl Drop for WhileGraph {
+    fn drop(&mut self) {
+        if let Some(parent) = self.parent.take() {
+            let device = self.device as i32;
+            unsafe {
+                let mut previous = 0i32;
+                let queried = ffi::cudaGetDevice(&mut previous) == ffi::CUDA_SUCCESS;
+                let switched = queried && ffi::cudaSetDevice(device) == ffi::CUDA_SUCCESS;
+                let _ = ffi::cudaGraphDestroy(parent);
+                if switched && previous != device {
+                    let _ = ffi::cudaSetDevice(previous);
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn begin(ctx: &CudaContext) -> std::result::Result<(), String> {
+    if crate::workspace::is_relaxed_session_active() {
+        return Err(
+            "CUDA Graph capture is not supported inside a relaxed execution session".into(),
+        );
+    }
     let mode = ffi::cudaStreamCaptureMode::cudaStreamCaptureModeThreadLocal;
     // Keep this device current until `end`; switching devices during capture
     // can invalidate a thread-local capture.
@@ -80,15 +376,7 @@ pub(crate) fn end(ctx: &CudaContext) -> std::result::Result<CapturedGraph, Strin
     }
     end_status?;
     let mut exec: ffi::cudaGraphExec_t = std::ptr::null_mut();
-    let status = unsafe {
-        ffi::cudaGraphInstantiate(
-            &mut exec,
-            graph,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            0,
-        )
-    };
+    let status = unsafe { ffi::cudaGraphInstantiate(&mut exec, graph, 0) };
     if let Err(error) = ffi::check_cuda(status) {
         unsafe {
             let _ = ffi::cudaGraphDestroy(graph);
@@ -98,6 +386,7 @@ pub(crate) fn end(ctx: &CudaContext) -> std::result::Result<CapturedGraph, Strin
     Ok(CapturedGraph {
         exec,
         graph,
+        body: None,
         stream: ctx.shared_stream(),
         _resources: retained,
     })
@@ -131,6 +420,11 @@ pub fn capture(ctx: &CudaContext, operation: impl FnOnce() -> Result<()>) -> Res
     if crate::workspace::is_capturing() {
         return Err(Error::Other(
             "nested CUDA Graph capture is not supported".into(),
+        ));
+    }
+    if crate::workspace::is_relaxed_session_active() {
+        return Err(Error::Other(
+            "CUDA Graph capture is not supported inside a relaxed execution session".into(),
         ));
     }
     begin(ctx).map_err(Error::Cuda)?;
@@ -512,19 +806,12 @@ fn instantiate_root(
     resources: Vec<Rc<dyn Any>>,
 ) -> Result<CapturedGraph> {
     let mut exec = std::ptr::null_mut();
-    ffi::check_cuda(unsafe {
-        ffi::cudaGraphInstantiate(
-            &mut exec,
-            root.raw,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            0,
-        )
-    })
-    .map_err(Error::Cuda)?;
+    ffi::check_cuda(unsafe { ffi::cudaGraphInstantiate(&mut exec, root.raw, 0) })
+        .map_err(Error::Cuda)?;
     Ok(CapturedGraph {
         exec,
         graph: std::mem::replace(&mut root.raw, std::ptr::null_mut()),
+        body: None,
         stream: root.ctx.shared_stream(),
         _resources: resources,
     })
@@ -738,6 +1025,23 @@ mod tests {
             payload.downcast_ref::<&str>(),
             Some(&"capture recovery fixture")
         );
+        assert_eager_and_capture_recover(&ctx);
+    }
+
+    #[test]
+    fn relaxed_session_rejects_capture() {
+        let _guard = crate::CUDA_TEST_LOCK.lock().unwrap();
+        let ctx = CudaContext::new(0).unwrap();
+        let session = crate::ExecutionSession::dynamic(ctx.device_id()).unwrap();
+        let error = session
+            .run(|| capture(&ctx, || Ok(())))
+            .err()
+            .expect("capture in a relaxed session must be rejected");
+        assert!(
+            error.to_string().contains("relaxed execution session"),
+            "{error}"
+        );
+        assert!(!crate::workspace::is_capturing());
         assert_eager_and_capture_recover(&ctx);
     }
 

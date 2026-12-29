@@ -27,15 +27,33 @@ fn workspace_limit() -> u64 {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct ExecutionKey {
+struct Shape {
     spec: abi::Spec,
     accumulation: super::contracts::Conv1dAccumulation,
     device: usize,
-    input: usize,
     weight: usize,
     bias: usize,
-    output: usize,
     stream: usize,
+}
+
+/// Operand addresses that come out of a pooled arena; they do not recur
+/// across traversals of a relaxed session.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Pooled {
+    input: usize,
+    output: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ExecutionKey {
+    shape: Shape,
+    pooled: Pooled,
+}
+
+impl ExecutionKey {
+    fn same_execution_shape(&self, other: &Self) -> bool {
+        self.shape == other.shape
+    }
 }
 
 struct Execution {
@@ -52,14 +70,18 @@ impl Drop for Execution {
 
 pub(super) fn execute(ctx: &CudaContext, normalized: Normalized) -> Result<()> {
     let key = ExecutionKey {
-        spec: normalized.spec,
-        accumulation: normalized.accumulation,
-        device: ctx.device_id(),
-        input: normalized.bindings.input as usize,
-        weight: normalized.bindings.weight as usize,
-        bias: normalized.bindings.bias as usize,
-        output: normalized.bindings.output as usize,
-        stream: normalized.bindings.stream as usize,
+        shape: Shape {
+            spec: normalized.spec,
+            accumulation: normalized.accumulation,
+            device: ctx.device_id(),
+            weight: normalized.bindings.weight as usize,
+            bias: normalized.bindings.bias as usize,
+            stream: normalized.bindings.stream as usize,
+        },
+        pooled: Pooled {
+            input: normalized.bindings.input as usize,
+            output: normalized.bindings.output as usize,
+        },
     };
     if crate::workspace::is_measurement() {
         // Mirror the prepare traversal, whose cached execution keeps these
@@ -80,6 +102,14 @@ pub(super) fn execute(ctx: &CudaContext, normalized: Normalized) -> Result<()> {
         }
         execution
     } else {
+        // Relaxed sessions: an entry matching on every non-address field
+        // but bound to different pooled addresses can never hit again,
+        // so drop it before preparing a fresh one.
+        if crate::workspace::is_relaxed_session_active() {
+            let _ = crate::workspace::with_execution_cache::<ExecutionKey, Execution, ()>(|map| {
+                map.retain(|k, _| !(k.same_execution_shape(&key) && *k != key));
+            });
+        }
         if !crate::workspace::may_prepare_native_resources() {
             return Err(Error::Other(
                 "Conv1d execution cache miss; prepare the same bindings first".into(),
@@ -170,10 +200,18 @@ pub(super) fn execute(ctx: &CudaContext, normalized: Normalized) -> Result<()> {
                 "Conv1d prepare returned null execution".into(),
             ));
         }
+        // Relaxed sessions: do not retain operand storage on the cached
+        // execution (see gemm_execution.rs for the full rationale). Provider
+        // scratch is still retained because the native execution writes to it.
+        let storage = if crate::workspace::is_relaxed_session_active() {
+            Vec::new()
+        } else {
+            normalized.storage
+        };
         let mut execution = Execution {
             raw,
             stream: ctx.shared_stream(),
-            _storage: normalized.storage,
+            _storage: storage,
         };
         let bytes = unsafe { abi::apxinf_conv1d_scratch_bytes(raw) } as usize;
         if let Some(scratch) = crate::workspace::provider_scratch(ctx, bytes)? {

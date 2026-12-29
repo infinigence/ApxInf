@@ -46,10 +46,13 @@ pub fn qk_norm_rope(
         ));
     }
     let (rows, cols) = (dims[0], dims[1]);
-    if heads == 0 || rows % heads != 0 || cols != head_dim {
+    if rows == 0 || heads == 0 || rows % heads != 0 || cols != head_dim {
         return Err(invalid(
             "qk_norm_rope: rows must be tokens*heads and cols must be head_dim",
         ));
+    }
+    if !theta.is_finite() || theta <= 0.0 || !eps.is_finite() || eps < 0.0 {
+        return Err(invalid("qk_norm_rope theta and eps must be finite and valid"));
     }
     let tokens = rows / heads;
     if rotary_dim == 0 || rotary_dim > head_dim || rotary_dim % 2 != 0 {
@@ -58,10 +61,17 @@ pub fn qk_norm_rope(
     if output.shape().dims() != dims.as_slice() {
         return Err(invalid("qk_norm_rope output must match input shape"));
     }
-    let input_buffer = tensor_storage(ctx, input, DType::BF16, rows * cols)?;
-    let output_buffer = tensor_storage(ctx, output, DType::BF16, rows * cols)?;
+    let rows_cols = rows
+        .checked_mul(cols)
+        .ok_or_else(|| invalid("qk_norm_rope extent overflow"))?;
+    let input_buffer = tensor_storage(ctx, input, DType::BF16, rows_cols)?;
+    let output_buffer = tensor_storage(ctx, output, DType::BF16, rows_cols)?;
     let weight_buffer = tensor_storage(ctx, weight, DType::BF16, cols)?;
     let position_buffer = tensor_storage(ctx, positions, DType::I32, tokens)?;
+    let tokens_i = i64::try_from(tokens).map_err(|_| invalid("qk_norm_rope tokens overflow"))?;
+    let heads_i = i64::try_from(heads).map_err(|_| invalid("qk_norm_rope heads overflow"))?;
+    let head_dim_i = i64::try_from(head_dim).map_err(|_| invalid("qk_norm_rope head_dim overflow"))?;
+    let rotary_dim_i = i64::try_from(rotary_dim).map_err(|_| invalid("qk_norm_rope rotary_dim overflow"))?;
     let stream = ctx.stream();
     let launch_status = stream
         .with_current_device(|| unsafe {
@@ -70,10 +80,10 @@ pub fn qk_norm_rope(
                 weight_buffer.ptr(),
                 position_buffer.ptr(),
                 output_buffer.ptr(),
-                tokens as i64,
-                heads as i64,
-                head_dim as i64,
-                rotary_dim as i64,
+                tokens_i,
+                heads_i,
+                head_dim_i,
+                rotary_dim_i,
                 theta,
                 eps,
                 stream.handle(),
@@ -224,15 +234,24 @@ pub fn cache_append_row(
     }
     let cols = cache_dims[1];
     let src_dims = src.shape().dims().to_vec();
-    let src_elems: usize = src_dims.iter().product();
+    let src_elems: usize = src_dims
+        .iter()
+        .try_fold(1usize, |count, dim| count.checked_mul(*dim))
+        .ok_or_else(|| invalid("cache append source extent overflow"))?;
     if src_dims.is_empty() || src_elems != cols {
         return Err(invalid(format!(
             "cache append source holds {src_elems} elements, cache row is {cols}"
         )));
     }
+    let cache_elems = cache_dims[0]
+        .checked_mul(cols)
+        .ok_or_else(|| invalid("cache append cache extent overflow"))?;
     let src_buffer = tensor_storage(ctx, src, DType::BF16, src_elems)?;
-    let cache_buffer = tensor_storage(ctx, cache, DType::BF16, cache_dims[0] * cols)?;
+    let cache_buffer = tensor_storage(ctx, cache, DType::BF16, cache_elems)?;
     let position_buffer = tensor_storage(ctx, position, DType::I32, 1)?;
+    let cols_i = i64::try_from(cols).map_err(|_| invalid("cache append cols overflow"))?;
+    let capacity_i = i64::try_from(cache_dims[0])
+        .map_err(|_| invalid("cache append capacity overflow"))?;
     let stream = ctx.stream();
     let launch_status = stream
         .with_current_device(|| unsafe {
@@ -240,8 +259,90 @@ pub fn cache_append_row(
                 src_buffer.ptr(),
                 cache_buffer.ptr(),
                 position_buffer.ptr(),
-                cols as i64,
-                cache_dims[0] as i64,
+                cols_i,
+                capacity_i,
+                stream.handle(),
+            ))
+        })
+        .map_err(Error::Cuda)?;
+    status::check(launch_status)
+}
+fn cache_extent(dims: &[usize], name: &str) -> Result<(usize, usize)> {
+    let (capacity, cols) = match dims {
+        [capacity, cols] => (*capacity, *cols),
+        [1, capacity, heads, dim] => {
+            let cols = heads
+                .checked_mul(*dim)
+                .ok_or_else(|| invalid(format!("cache append {name} extent overflow")))?;
+            (*capacity, cols)
+        }
+        _ => {
+            return Err(invalid(format!(
+                "cache append {name} must be [capacity, cols] or [1, capacity, heads, dim]"
+            )))
+        }
+    };
+    if capacity == 0 || cols == 0 {
+        return Err(invalid(format!("cache append {name} has an empty extent")));
+    }
+    Ok((capacity, cols))
+}
+
+/// Append one F16 K row and one F16 V row per launch, both at the row index
+/// read from `position` (I32 `[1]`).
+///
+/// Same device-indexed semantics as [`cache_append_row`], for the F16 caches
+/// of the decoder self-attention.
+pub fn cache_append_row_dual(
+    ctx: &CudaContext,
+    src_k: &Tensor,
+    src_v: &Tensor,
+    cache_k: &Tensor,
+    cache_v: &Tensor,
+    position: &Tensor,
+) -> Result<()> {
+    let (capacity, cols) = cache_extent(cache_k.shape().dims(), "key cache")?;
+    let (value_capacity, value_cols) = cache_extent(cache_v.shape().dims(), "value cache")?;
+    if capacity != value_capacity || cols != value_cols {
+        return Err(invalid(
+            "cache append dual needs equal key and value cache extents",
+        ));
+    }
+    for (src, name) in [(src_k, "key"), (src_v, "value")] {
+        let src_elems: usize = src
+            .shape()
+            .dims()
+            .iter()
+            .try_fold(1usize, |count, dim| count.checked_mul(*dim))
+            .ok_or_else(|| invalid("cache append dual source extent overflow"))?;
+        if src.shape().dims().is_empty() || src_elems != cols {
+            return Err(invalid(format!(
+                "cache append dual {name} source holds {src_elems} elements, cache row is {cols}"
+            )));
+        }
+    }
+    let cache_elems = capacity
+        .checked_mul(cols)
+        .ok_or_else(|| invalid("cache append dual extent overflow"))?;
+    let src_k_buffer = tensor_storage(ctx, src_k, DType::F16, cols)?;
+    let src_v_buffer = tensor_storage(ctx, src_v, DType::F16, cols)?;
+    let cache_k_buffer = tensor_storage(ctx, cache_k, DType::F16, cache_elems)?;
+    let cache_v_buffer = tensor_storage(ctx, cache_v, DType::F16, cache_elems)?;
+    let position_buffer = tensor_storage(ctx, position, DType::I32, 1)?;
+    let cols_i = i64::try_from(cols).map_err(|_| invalid("cache append dual cols overflow"))?;
+    let capacity_i = i64::try_from(capacity)
+        .map_err(|_| invalid("cache append dual capacity overflow"))?;
+    let stream = ctx.stream();
+    let launch_status = stream
+        .with_current_device(|| unsafe {
+            Ok(abi::apxinf_qk_norm_rope_cache_append_row_dual(
+                src_k_buffer.ptr(),
+                src_v_buffer.ptr(),
+                cache_k_buffer.ptr(),
+                cache_v_buffer.ptr(),
+                position_buffer.ptr(),
+                cols_i,
+                capacity_i,
                 stream.handle(),
             ))
         })

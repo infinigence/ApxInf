@@ -5,7 +5,7 @@
 
 use apxinf_core::Result;
 
-use crate::{capture, CapturedGraph, CudaContext, ExecutionSession};
+use crate::{capture, CapturedGraph, CudaContext, ExecutionSession, WhileGraph};
 
 /// A prepared model phase with one captured graph.
 ///
@@ -40,6 +40,15 @@ pub struct PreparedPhase {
     prepared_workspace_used: usize,
 }
 
+fn reject_relaxed_capture(session: &ExecutionSession) -> Result<()> {
+    if session.is_relaxed() {
+        return Err(apxinf_core::Error::Other(
+            "CUDA Graph capture is not supported on a relaxed execution session".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl PreparedPhase {
     /// Run `operation` once to prepare native executions, then again to
     /// capture the same phase.
@@ -48,6 +57,7 @@ impl PreparedPhase {
         session: ExecutionSession,
         mut operation: impl FnMut() -> Result<()>,
     ) -> Result<Self> {
+        reject_relaxed_capture(&session)?;
         crate::ops::prepare_with_session(&session, &mut operation)?;
         // Read before capture: `with_session` below resets the offset.
         let prepared_workspace_used = session.workspace().used();
@@ -58,6 +68,78 @@ impl PreparedPhase {
             session,
             prepared_workspace_used,
         })
+    }
+
+    /// Prepare and capture a phase that lives inside a WHILE conditional body.
+    ///
+    /// Both traversals hold a device-meta guard, so the operators publish no
+    /// runtime position/length metadata from host staging:
+    /// the captured body carries only device reads, and the loop advances them
+    /// in a device step of its own. `operation` runs eagerly with `None` to
+    /// select native executions (a device step cannot run outside the graph),
+    /// then again inside the capture with the conditional handle it must set.
+    pub fn prepare_and_capture_while(
+        ctx: &CudaContext,
+        session: ExecutionSession,
+        while_graph: WhileGraph,
+        mut operation: impl FnMut(Option<crate::WhileHandle>) -> Result<()>,
+    ) -> Result<Self> {
+        reject_relaxed_capture(&session)?;
+        {
+            let _device_meta = crate::graph::enter_device_meta();
+            crate::ops::prepare_with_session(&session, || operation(None))?;
+        }
+        // Read before capture: `with_session` below resets the offset.
+        let prepared_workspace_used = session.workspace().used();
+        ctx.synchronize().map_err(apxinf_core::Error::Cuda)?;
+        let graph = crate::ops::with_session(&session, || {
+            let _device_meta = crate::graph::enter_device_meta();
+            while_graph.capture(ctx, |handle| operation(Some(handle)))
+        })?;
+        Ok(Self {
+            graph,
+            session,
+            prepared_workspace_used,
+        })
+    }
+
+    /// Prepare and capture a straight-line phase whose loop-carried decode
+    /// state is published from the device, like a WHILE body but without a
+    /// conditional node: `operation` runs the whole block eagerly to select the
+    /// native executions, then again inside the capture.
+    pub fn prepare_and_capture_device_meta(
+        ctx: &CudaContext,
+        session: ExecutionSession,
+        mut operation: impl FnMut() -> Result<()>,
+    ) -> Result<Self> {
+        reject_relaxed_capture(&session)?;
+        {
+            let _device_meta = crate::graph::enter_device_meta();
+            crate::ops::prepare_with_session(&session, &mut operation)?;
+        }
+        // Read before capture: `with_session` below resets the offset.
+        let prepared_workspace_used = session.workspace().used();
+        ctx.synchronize().map_err(apxinf_core::Error::Cuda)?;
+        let graph = crate::ops::with_session(&session, || {
+            let _device_meta = crate::graph::enter_device_meta();
+            capture(ctx, operation)
+        })?;
+        Ok(Self {
+            graph,
+            session,
+            prepared_workspace_used,
+        })
+    }
+
+    /// Node audit of the captured graph: `(nodes, memcpy nodes)`.
+    pub fn audit(&self) -> Result<(i64, i64)> {
+        self.graph.audit()
+    }
+
+    /// Node audit of the conditional body graph this phase captured into, if it
+    /// was captured as a WHILE body (see [`Self::prepare_and_capture_while`]).
+    pub fn body_audit(&self) -> Result<Option<(i64, i64)>> {
+        self.graph.body_audit()
     }
 
     /// Replay the prepared phase on its original stream.
@@ -89,5 +171,35 @@ impl PreparedPhase {
     /// Arena bytes reserved by `cudaMalloc` when the phase was built.
     pub fn workspace_capacity(&self) -> usize {
         self.session.workspace().capacity()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relaxed_session_rejects_prepared_capture() {
+        let _guard = crate::CUDA_TEST_LOCK.lock().unwrap();
+        let ctx = CudaContext::new(0).unwrap();
+        let session = ExecutionSession::dynamic(ctx.device_id()).unwrap();
+        let error = PreparedPhase::prepare_and_capture(&ctx, session, || Ok(()))
+            .err()
+            .expect("prepared capture on a relaxed session must be rejected");
+        assert!(
+            error.to_string().contains("relaxed execution session"),
+            "{error}"
+        );
+        assert!(!crate::workspace::is_capturing());
+
+        let session = ExecutionSession::dynamic(ctx.device_id()).unwrap();
+        let error = PreparedPhase::prepare_and_capture_device_meta(&ctx, session, || Ok(()))
+            .err()
+            .expect("device-meta prepared capture on a relaxed session must be rejected");
+        assert!(
+            error.to_string().contains("relaxed execution session"),
+            "{error}"
+        );
+        assert!(!crate::workspace::is_capturing());
     }
 }

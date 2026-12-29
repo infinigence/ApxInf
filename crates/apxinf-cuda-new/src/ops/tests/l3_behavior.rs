@@ -2826,6 +2826,9 @@ fn attention_prepares_before_capture_and_replays_from_cache() {
     let sentinel: Vec<_> = (0..8)
         .flat_map(|_| bf16::from_f32(-123.0).to_bits().to_ne_bytes())
         .collect();
+    // Ordered on the context stream: a legacy default-stream `cudaMemcpy`
+    // is not ordered against the non-blocking stream the replay launches on,
+    // so the sentinel could land after the replay overwrote it.
     output.copy_from_host_on(&sentinel, ctx.stream()).unwrap();
     graph.replay().unwrap();
     ctx.synchronize().unwrap();
@@ -3195,6 +3198,7 @@ fn segmented_attention_prepares_before_capture_and_replays_from_cache() {
     let sentinel: Vec<_> = (0..6)
         .flat_map(|_| bf16::from_f32(-123.0).to_bits().to_ne_bytes())
         .collect();
+    // Same ordering requirement as the dense-attention replay above.
     output.copy_from_host_on(&sentinel, ctx.stream()).unwrap();
     graph.replay().unwrap();
     ctx.synchronize().unwrap();
@@ -3893,7 +3897,7 @@ fn interleaved_table_rope_rotates_adjacent_pairs_with_f16_boundaries() {
 
 #[test]
 fn whisper_power_covers_elements_past_the_grid_cap() {
-    use whisper_frontend::power;
+    use crate::whisper_power;
 
     let ctx = CudaContext::new(0).unwrap();
     // 4096 blocks x 256 threads is the launch cap; the extra tail elements
@@ -3904,7 +3908,7 @@ fn whisper_power_covers_elements_past_the_grid_cap() {
     let re_tensor = f32_tensor(0, vec![count], &re);
     let im_tensor = f32_tensor(0, vec![count], &im);
     let mut out = zeros_tensor(0, vec![count], DType::F32);
-    power(&ctx, &re_tensor, &im_tensor, &mut out).unwrap();
+    whisper_power(&ctx, &re_tensor, &im_tensor, &mut out).unwrap();
     ctx.synchronize().unwrap();
     let actual = f32_values(&out);
     for index in [0, 1, count / 2, 4096 * 256 - 1, 4096 * 256, count - 1] {
@@ -3918,7 +3922,7 @@ fn whisper_power_covers_elements_past_the_grid_cap() {
 
 #[test]
 fn whisper_frames_matches_host_reflection_and_rejects_overflowing_geometry() {
-    use whisper_frontend::frames;
+    use crate::whisper_frames;
 
     let ctx = CudaContext::new(0).unwrap();
     let (n_samples, n_fft, hop, pad, rows) = (400usize, 400usize, 160usize, 200usize, 2usize);
@@ -3927,7 +3931,7 @@ fn whisper_frames_matches_host_reflection_and_rejects_overflowing_geometry() {
     let waveform_tensor = f32_tensor(0, vec![n_samples], &waveform);
     let hann_tensor = f32_tensor(0, vec![n_fft], &hann);
     let mut out = zeros_tensor(0, vec![rows, n_fft], DType::F32);
-    frames(
+    whisper_frames(
         &ctx,
         &waveform_tensor,
         &hann_tensor,
@@ -3958,7 +3962,7 @@ fn whisper_frames_matches_host_reflection_and_rejects_overflowing_geometry() {
     // Same shape but eight rows: the last row's reflection would read past
     // the padded signal, so the launch must reject the geometry.
     let mut too_long = zeros_tensor(0, vec![8, n_fft], DType::F32);
-    let error = frames(
+    let error = whisper_frames(
         &ctx,
         &waveform_tensor,
         &hann_tensor,
@@ -3971,7 +3975,7 @@ fn whisper_frames_matches_host_reflection_and_rejects_overflowing_geometry() {
     let message = format!("{error}");
     assert!(message.contains("padded signal"), "{message}");
 
-    let error = frames(
+    let error = whisper_frames(
         &ctx,
         &waveform_tensor,
         &hann_tensor,
@@ -3982,6 +3986,30 @@ fn whisper_frames_matches_host_reflection_and_rejects_overflowing_geometry() {
     )
     .unwrap_err();
     assert!(error.to_string().contains("geometry"), "{error}");
+}
+
+#[test]
+fn whisper_geometry_matches_the_compiled_kernels() {
+    // The Rust constants and the native macros are two spellings of one
+    // table; this is the check that keeps them equal. A drift here means a
+    // kernel would index past a buffer rather than a test failing late.
+    let geometry = crate::whisper_geometry();
+    assert_eq!(geometry.d_model, 1280);
+    assert_eq!(geometry.encoder_layers, 32);
+    assert_eq!(geometry.decoder_layers, 4);
+    assert_eq!(geometry.heads, 20);
+    assert_eq!(geometry.head_dim, 64);
+    assert_eq!(geometry.heads * geometry.head_dim, geometry.d_model);
+    assert_eq!(geometry.enc_frames, 1500);
+    assert_eq!(geometry.max_target_positions, 448);
+    assert_eq!(geometry.cross_splits, 8);
+    assert_eq!(geometry.samples, 480_000);
+    assert_eq!(geometry.n_fft, 400);
+    assert_eq!(geometry.hop, 160);
+    assert_eq!(geometry.mels, 128);
+    assert_eq!(geometry.frames, 3000);
+    assert_eq!(geometry.vocab, 51866);
+    assert_eq!(geometry.frontend_version, 1);
 }
 
 #[test]
@@ -3997,7 +4025,7 @@ fn whisper_power_rejects_short_backing_storage() {
         short.device(),
         short.storage().clone(),
     );
-    let error = whisper_frontend::power(&ctx, &input, &input, &mut out).unwrap_err();
+    let error = crate::whisper_power(&ctx, &input, &input, &mut out).unwrap_err();
     assert!(error.to_string().contains("power storage"), "{error}");
 }
 

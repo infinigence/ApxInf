@@ -73,6 +73,7 @@ from .policies import (
     Qwen3AsrPolicy,
     Qwen3TtsBasePolicy,
     WallossPolicy,
+    WhisperPolicy,
 )
 from .processors import (
     GaussianNoise,
@@ -98,6 +99,7 @@ __all__ = [
     "Qwen3AsrPolicy",
     "Qwen3TtsBasePolicy",
     "WallossPolicy",
+    "WhisperPolicy",
     "AutoPolicy",
     "Cosmos3EdgePolicy",
     # offline calibration framework

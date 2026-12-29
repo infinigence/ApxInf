@@ -365,9 +365,17 @@ fn gpu_e2e_candidate_alignment_is_selected_and_keyed_from_actual_bindings() {
 }
 
 pub(super) fn values(tensor: &Tensor) -> Vec<f32> {
-    let buffer = CudaBuffer::from_tensor(tensor).unwrap();
-    let mut bytes = vec![0; buffer.len()];
-    buffer.copy_to_host(&mut bytes).unwrap();
+    // `transfers::to_cpu` synchronizes the device before the copy: the
+    // operators launch on the context's non-blocking stream, and a
+    // legacy-default-stream `copy_to_host` is not ordered against it, so a
+    // plain readback can observe the buffer before the kernel wrote it
+    // (review §7 P1; this made an l3 replay test fail ~7% of runs).
+    let bytes = crate::transfers::to_cpu(tensor)
+        .unwrap()
+        .storage()
+        .as_cpu()
+        .unwrap()
+        .to_vec();
     bytes
         .chunks_exact(2)
         .map(|value| bf16::from_bits(u16::from_ne_bytes([value[0], value[1]])).to_f32())
@@ -376,9 +384,17 @@ pub(super) fn values(tensor: &Tensor) -> Vec<f32> {
 
 fn f16_values(tensor: &Tensor) -> Vec<f32> {
     assert_eq!(tensor.dtype(), DType::F16);
-    let buffer = CudaBuffer::from_tensor(tensor).unwrap();
-    let mut bytes = vec![0; buffer.len()];
-    buffer.copy_to_host(&mut bytes).unwrap();
+    // `transfers::to_cpu` synchronizes the device before the copy: the
+    // operators launch on the context's non-blocking stream, and a
+    // legacy-default-stream `copy_to_host` is not ordered against it, so a
+    // plain readback can observe the buffer before the kernel wrote it
+    // (review §7 P1; this made an l3 replay test fail ~7% of runs).
+    let bytes = crate::transfers::to_cpu(tensor)
+        .unwrap()
+        .storage()
+        .as_cpu()
+        .unwrap()
+        .to_vec();
     bytes
         .chunks_exact(2)
         .map(|value| half::f16::from_bits(u16::from_ne_bytes([value[0], value[1]])).to_f32())
@@ -387,9 +403,17 @@ fn f16_values(tensor: &Tensor) -> Vec<f32> {
 
 fn f32_values(tensor: &Tensor) -> Vec<f32> {
     assert_eq!(tensor.dtype(), DType::F32);
-    let buffer = CudaBuffer::from_tensor(tensor).unwrap();
-    let mut bytes = vec![0; buffer.len()];
-    buffer.copy_to_host(&mut bytes).unwrap();
+    // `transfers::to_cpu` synchronizes the device before the copy: the
+    // operators launch on the context's non-blocking stream, and a
+    // legacy-default-stream `copy_to_host` is not ordered against it, so a
+    // plain readback can observe the buffer before the kernel wrote it
+    // (review §7 P1; this made an l3 replay test fail ~7% of runs).
+    let bytes = crate::transfers::to_cpu(tensor)
+        .unwrap()
+        .storage()
+        .as_cpu()
+        .unwrap()
+        .to_vec();
     bytes
         .chunks_exact(4)
         .map(|value| f32::from_ne_bytes(value.try_into().unwrap()))

@@ -42,6 +42,9 @@ pub(crate) fn validate_request<'a>(request: &'a AsrRequest<'_>) -> Result<&'a st
 impl AsrTrait for Qwen3AsrModel {
     fn contract(&self) -> AsrContract {
         AsrContract {
+            model_type: "qwen3_asr".to_string(),
+            vocab_size: VOCAB,
+            default_max_new_tokens: MAX_NEW_TOKENS,
             sample_rate: SAMPLE_RATE,
             num_mel_bins: MEL_BINS,
             max_audio_samples: SAMPLES,

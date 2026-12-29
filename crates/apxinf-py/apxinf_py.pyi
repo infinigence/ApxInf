@@ -491,7 +491,15 @@ class AsrRunner:
     """A loaded ASR model handle exposing transcription and fixed-shape preparation.
 
     ``transcribe`` takes no ``prompt_token_ids`` parameter: the binding passes an
-    empty slice and families such as Qwen3-ASR build their prompt internally.
+    empty slice and families such as Qwen3-ASR and Whisper build their prompt
+    internally from ``language`` and ``task``. Language codes are
+    family-specific (bare checkpoint codes such as ``"zh"``/``"en"`` for
+    Whisper; ``"Chinese"`` for Qwen3-ASR); inspect :attr:`languages`.
+
+    Converted Whisper checkpoints carry weights and ``config.json`` only;
+    tokenizer files are loaded by ``apxinf.WhisperPolicy`` (pass
+    ``tokenizer_dir=`` when the checkpoint directory has none). ``AsrRunner``
+    itself depends on neither ``transformers`` nor ``torch``.
     """
 
     @staticmethod
@@ -506,16 +514,24 @@ class AsrRunner:
         self,
         audio_samples: int,
         prompt_tokens: int,
-        max_new_tokens: int = ...,
+        max_new_tokens: int | None = None,
     ) -> None:
         """Capture fixed-shape CUDA graphs for the exact profile.
 
         ``audio_samples`` must equal the sample count of every ``transcribe``
-        waveform while this plan is active; ``prompt_tokens`` must equal the
-        internally built prompt length for that audio length. ``max_new_tokens``
-        is an upper bound (EOS may stop earlier). Re-preparing replaces the
-        active plan; to transcribe a different audio length, call ``prepare``
-        again or ``clear_prepared()``.
+        waveform while this plan is active (``1..=480000``). Whisper
+        zero-pads each prepared replay into its canonical 480000-sample
+        window; Qwen3-ASR pads non-empty input only up to
+        ``max(audio_samples, 8000)`` and derives valid frames and prompt
+        length from ``audio_samples``. ``prompt_tokens`` must equal the
+        internally built prompt length for that audio length (Whisper builds a
+        fixed 4-token prefix, so pass ``4``). ``max_new_tokens`` is an
+        upper bound (EOS may stop earlier); when ``None``, the family default
+        is used (``444`` for Whisper, ``512`` for Qwen3-ASR). Explicit values
+        above the family limit (for example ``512`` or ``445`` for Whisper) are
+        rejected. Re-preparing replaces the active plan; to transcribe a
+        different audio length, call ``prepare`` again or ``clear_prepared()``.
+        A plan is reused sequentially on one thread.
         """
 
     def clear_prepared(self) -> None:
@@ -529,17 +545,33 @@ class AsrRunner:
         waveform: npt.NDArray[np.float32],
         language: str,
         task: str = ...,
-        max_new_tokens: int = ...,
+        max_new_tokens: int | None = None,
     ) -> dict:
         """Run one transcription request.
 
-        With an active prepared plan, ``waveform`` must contain exactly the
-        prepared ``audio_samples`` samples and ``max_new_tokens`` must not
-        exceed the prepared bound. ``max_new_tokens`` is an upper bound:
-        generation may stop early on EOS or the decoder position limit.
-        Returns ``{token_ids, stopped_reason, valid_tokens}``.
+        ``waveform`` must be a finite 1-D float32 contiguous array. ``language``
+        is an explicit family-specific code (Whisper bare codes such as
+        ``"zh"``/``"en"``; Qwen3-ASR ``"Chinese"``); auto-detection is not
+        supported. ``task`` must be ``"transcribe"`` (both Whisper
+        large-v3-turbo and Qwen3-ASR reject ``"translate"``). Direct calls
+        reject empty or oversized inputs; with an active prepared plan,
+        ``waveform`` must contain exactly the prepared ``audio_samples``
+        samples and an explicit ``max_new_tokens`` must not exceed the
+        prepared bound. When ``max_new_tokens`` is ``None``, direct calls use
+        ``default_max_new_tokens`` and prepared calls use
+        ``min(default_max_new_tokens, prepared.max_new_tokens)``. Generation
+        may stop early on EOS or the decoder position limit (Whisper: 448
+        positions minus the 4-token prefix, i.e. at most 444 generated tokens).
+        Returns ``{token_ids, stopped_reason, valid_tokens}`` with
+        ``stopped_reason`` in ``{"eos", "max_tokens", "position_cap"}``.
         """
 
+    @property
+    def model_type(self) -> str: ...
+    @property
+    def vocab_size(self) -> int: ...
+    @property
+    def default_max_new_tokens(self) -> int: ...
     @property
     def sample_rate(self) -> int: ...
     @property

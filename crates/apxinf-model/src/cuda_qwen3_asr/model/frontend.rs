@@ -12,8 +12,8 @@
 //! via device memset, with zero CPU roundtrips.
 
 use apxinf_core::{DType, Device, Error, Result, Shape, Tensor};
-use apxinf_cuda_new::ops::whisper_frontend::{
-    frames as whisper_frames, log_mel as whisper_log_mel, power as whisper_power, to_device,
+use apxinf_cuda_new::{
+    to_device_f32 as to_device, whisper_frames, whisper_log_mel, whisper_power,
 };
 use apxinf_cuda_new::ops::{self, GemmArgs};
 use apxinf_cuda_new::{transfers, CudaBuffer, CudaContext as Context};
@@ -224,8 +224,7 @@ impl Frontend {
         Self::gemm_f32_into(ctx, &ws.power, &self.mel_filter, &mut ws.mel_spec)?;
 
         // 5. Log-mel transform + F16 cast: [valid_frames, 128].
-        let mut scratch = self.max_scratch.clone();
-        whisper_log_mel(ctx, &ws.mel_spec, &mut ws.mel_f16, &mut scratch)?;
+        whisper_log_mel(ctx, &ws.mel_spec, &mut ws.mel_f16, &self.max_scratch)?;
 
         // 6. Cast valid frames F16 -> BF16 directly into `out[0..valid_frames]`,
         //    and zero any remaining frames on-device (no CPU roundtrip).

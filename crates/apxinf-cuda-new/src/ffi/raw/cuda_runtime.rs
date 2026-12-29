@@ -207,12 +207,23 @@ extern "C" {
         body: *mut cudaGraph_t,
     ) -> cudaError_t;
 
+    /// CUDA 13 signature: the pErrorNode/pLogBuffer/bufferSize arguments were
+    /// removed from the runtime entry point.
     pub fn cudaGraphInstantiate(
         pGraphExec: *mut cudaGraphExec_t,
         graph: cudaGraph_t,
-        pErrorNode: *mut *mut c_void,
-        pLogBuffer: *mut std::ffi::c_char,
-        bufferSize: usize,
+        flags: u64,
+    ) -> cudaError_t;
+
+    /// Capture the stream's work straight into an existing graph (the body of a
+    /// conditional node) instead of returning a new one from `end`.
+    pub fn cudaStreamBeginCaptureToGraph(
+        stream: cudaStream_t,
+        graph: cudaGraph_t,
+        dependencies: *const c_void,
+        dependencyData: *const c_void,
+        numDependencies: usize,
+        mode: cudaStreamCaptureMode,
     ) -> cudaError_t;
 
     pub fn cudaGraphGetNodes(

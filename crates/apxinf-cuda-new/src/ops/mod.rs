@@ -14,11 +14,12 @@ pub mod gemm;
 pub mod norm;
 pub mod moe;
 pub mod pillow_bicubic;
+pub mod pipeline_stats;
 pub mod pointwise;
 pub mod prefetch;
 pub mod preprocess;
 pub mod qk_norm_rope;
-pub use qk_norm_rope::{cache_append_row, qk_norm_rope, qk_norm_rope_pair};
+pub use qk_norm_rope::{cache_append_row, cache_append_row_dual, qk_norm_rope, qk_norm_rope_pair};
 pub mod quantization;
 pub mod relative_attention;
 pub mod rope;
@@ -26,6 +27,7 @@ pub mod sampling;
 pub mod tensor_metadata;
 pub(crate) mod validation;
 mod volume;
+
 pub mod whisper_frontend;
 
 // Keep these crate-private aliases while graph/workspace and unit tests still
