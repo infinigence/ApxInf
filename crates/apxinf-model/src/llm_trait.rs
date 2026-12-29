@@ -16,6 +16,20 @@ use serde::Serialize;
 use crate::generation_config::{GenerationOptions, ResolvedGenerationOptions};
 use crate::profiling::GenerationProfile;
 
+pub(crate) const DEFAULT_KV_CACHE_CAPACITY: usize = 4096;
+
+pub(crate) fn validate_kv_capacity(start: usize, len: usize, capacity: usize) -> Result<()> {
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| Error::Other("sequence length overflow".into()))?;
+    if end > capacity {
+        return Err(Error::Other(format!(
+            "sequence {end} exceeds the KV capacity {capacity} fixed at load"
+        )));
+    }
+    Ok(())
+}
+
 /// Processor output for one or more images in a generation prompt.
 ///
 /// `pixel_values` is deliberately borrowed: creating a text-only request does

@@ -8,11 +8,11 @@ use apxinf_core::{Backend, DType, Device, Error, Result, Shape, Tensor};
 use apxinf_cuda_new::{ops, CudaBuffer, CudaContext, CudaNewBackend, PreparedPhase};
 use apxinf_loader::ModelConfig;
 
-use crate::llm_trait::{LlmCapabilities, LlmInput, LlmTrait};
+use crate::llm_trait::{validate_kv_capacity, LlmCapabilities, LlmInput, LlmTrait};
 
 use super::config::{
     CHUNK, CONV_WIDTH, FULL_ATTENTION_INTERVAL, GDN_HEAD_DIM, GDN_V_HEADS, HEAD_DIM, KV_HEADS,
-    LAYERS, MIN_KV_CAPACITY, QKV_WIDTH, VOCAB,
+    LAYERS, QKV_WIDTH, VOCAB,
 };
 use super::image_encoder::{EncoderCacheInfo, ImageEncoder};
 use super::vision_weights::VisionWeights;
@@ -113,6 +113,9 @@ impl Qwen38 {
         let Device::Cuda(ordinal) = device else {
             return Err(Error::Other("qwen38 requires a CUDA device".into()));
         };
+        if kv_capacity == 0 {
+            return Err(Error::Other("invalid qwen38 KV allocation capacity".into()));
+        }
         // The remaining kernel-path selectors are getenv() switches inside the
         // cuda-new native code. They are part of this model's validated
         // execution (the acceptance md5 was produced with exactly these), so
@@ -139,12 +142,11 @@ impl Qwen38 {
         // the backend keeps the sampler on the same stream and device.
         let backend: Arc<dyn Backend> = Arc::new(CudaNewBackend::from_context(ctx.clone()));
 
-        let capacity = kv_capacity.next_power_of_two();
         let gdn_states: Vec<model::GdnState> = (0..LAYERS - LAYERS / FULL_ATTENTION_INTERVAL)
             .map(|_| model::GdnState::new(&ctx))
             .collect();
         let kv_caches: Vec<model::KvCache> = (0..LAYERS / FULL_ATTENTION_INTERVAL)
-            .map(|_| model::KvCache::new(&ctx, capacity))
+            .map(|_| model::KvCache::new(&ctx, kv_capacity))
             .collect();
         let scratch = model::Scratch::new(&ctx);
 
@@ -164,25 +166,8 @@ impl Qwen38 {
             decode_phases: None,
             position: 0,
             rope_delta: 0,
-            kv_capacity: capacity,
+            kv_capacity,
         })
-    }
-
-    pub(crate) fn load_with_recipe_options(
-        config: ModelConfig,
-        weights: HashMap<String, Tensor>,
-        device: Device,
-        allow_online_tune: bool,
-        recipe_cache_dir: Option<String>,
-    ) -> Result<Self> {
-        let capacity = config.max_seq_len.max(MIN_KV_CAPACITY);
-        Self::new_with_recipe_options(
-            weights,
-            device,
-            capacity,
-            allow_online_tune,
-            recipe_cache_dir,
-        )
     }
 
     fn ensure_graphs(&mut self) {
@@ -362,7 +347,9 @@ impl Qwen38 {
 
 impl LlmTrait for Qwen38 {
     fn load(config: ModelConfig, weights: HashMap<String, Tensor>, device: Device) -> Result<Self> {
-        let capacity = config.max_seq_len.max(MIN_KV_CAPACITY);
+        let capacity = config
+            .max_seq_len
+            .min(crate::llm_trait::DEFAULT_KV_CACHE_CAPACITY);
         Self::new(weights, device, capacity)
     }
 
@@ -477,18 +464,6 @@ impl LlmTrait for Qwen38 {
     fn vocab_size(&self) -> usize {
         VOCAB
     }
-}
-
-fn validate_kv_capacity(start: usize, len: usize, capacity: usize) -> Result<()> {
-    let end = start
-        .checked_add(len)
-        .ok_or_else(|| Error::Other("qwen38 sequence length overflow".into()))?;
-    if end > capacity {
-        return Err(Error::Other(format!(
-            "sequence {end} exceeds the KV capacity {capacity} fixed at load"
-        )));
-    }
-    Ok(())
 }
 
 // Constructors the wrapper needs for state it owns per generation session.

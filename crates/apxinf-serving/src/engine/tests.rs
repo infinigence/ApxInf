@@ -35,6 +35,10 @@ struct Checkpoint(PathBuf);
 
 impl Checkpoint {
     fn new() -> Self {
+        Self::with_context(128)
+    }
+
+    fn with_context(limit: usize) -> Self {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../devlocal/serving-contracts")
             .join(format!(
@@ -47,7 +51,7 @@ impl Checkpoint {
             "model_type":"llama", "hidden_size":8, "intermediate_size":16,
             "num_hidden_layers":1, "num_attention_heads":2,
             "num_key_value_heads":1, "vocab_size":8,
-            "max_position_embeddings":128, "rms_norm_eps":0.00001
+            "max_position_embeddings":limit, "rms_norm_eps":0.00001
         });
         std::fs::write(path.join("config.json"), config.to_string()).unwrap();
         let mut header = Map::new();
@@ -147,7 +151,8 @@ fn request() -> EngineRequest {
         tool_choice: ToolChoice::None,
         chat_template_kwargs: Map::new(),
         enable_thinking: false,
-        max_tokens: 4,
+        api_max_output_tokens: 2048,
+        max_tokens: Some(4),
         temperature: Some(0.0),
         top_k: None,
         top_p: None,
@@ -255,19 +260,103 @@ fn incremental_decode_holds_incomplete_multibyte_fallback_tokens() {
 }
 
 #[test]
+fn standalone_llama_uses_embedded_limit_despite_neighboring_config() {
+    let checkpoint = Checkpoint::new();
+    let path = checkpoint.0.join("model.safetensors");
+    let config = checkpoint.0.join("config.json");
+    let mut options = LoadOptions {
+        model_name: Some("llama".into()),
+        ..LoadOptions::default()
+    };
+    for adjacent in [
+        "{",
+        r#"{"max_position_embeddings":4}"#,
+        r#"{"max_position_embeddings":8192}"#,
+    ] {
+        std::fs::write(&config, adjacent).unwrap();
+        let mut model = AutoModel::load_model(Device::Cpu, &path, &options).unwrap();
+        assert_eq!(model.sequence_capacity(), Some(128));
+        model.forward(&[1, 1], 0).unwrap();
+    }
+    options.max_kv_cache_capacity = Some(129);
+    assert!(AutoModel::load_model(Device::Cpu, &path, &options).is_err());
+    // With a directory as input, its config is authoritative.
+    let model = AutoModel::load_model(Device::Cpu, &checkpoint.0, &options).unwrap();
+    assert_eq!(model.sequence_capacity(), Some(129));
+}
+
+fn check_forward_capacity(device: Device) {
+    let checkpoint = Checkpoint::with_context(8192);
+    let mut model = AutoModel::load_model(device, &checkpoint.0, &LoadOptions::default()).unwrap();
+    assert_eq!(model.sequence_capacity(), Some(4096));
+    assert!(model.forward(&[1; 4097], 0).is_err());
+    model.forward(&[1, 1], 0).unwrap();
+    // The cursor must survive rejected appends, even if start_pos understates it.
+    assert!(model.forward(&[1; 4095], 2).is_err());
+    assert!(model.forward(&[1; 4095], 0).is_err());
+    assert!(model.forward(&[1], 4096).is_err());
+    model.forward(&[1], 2).unwrap();
+
+    let opts = LoadOptions {
+        max_kv_cache_capacity: Some(33),
+        ..LoadOptions::default()
+    };
+    let mut model = AutoModel::load_model(device, &checkpoint.0, &opts).unwrap();
+    model.forward(&[1; 32], 0).unwrap();
+    assert!(model.forward(&[1, 1], 32).is_err());
+    model.forward(&[1], 32).unwrap();
+    assert!(model.forward(&[1], 33).is_err());
+    model.reset().unwrap();
+    model.forward(&[1, 1], 0).unwrap();
+}
+
+#[test]
+fn cpu_forward_capacity() {
+    check_forward_capacity(Device::Cpu);
+}
+
+#[test]
+#[ignore = "requires CUDA and apxinf-model/cuda"]
+fn cuda_forward_capacity() {
+    check_forward_capacity(Device::Cuda(0));
+}
+
+#[test]
 fn kv_capacity_rejects_overflow_and_next_request_still_works() {
     let checkpoint = Checkpoint::new();
-    let mut engine = checkpoint.engine(4096);
-    let mut over = request();
-    // Fixture template adds user/assistant markers: 123 + 2 + 4 > 128.
-    over.messages[0].content = Some(json!(vec!["world"; 123].join(" ")));
-    let error = engine.complete(over).unwrap_err();
-    assert_eq!(error.status, axum::http::StatusCode::BAD_REQUEST);
-    assert!(error.message.contains("KV capacity=128"));
-    let mut exact = request();
-    exact.messages[0].content = Some(json!(vec!["world"; 122].join(" ")));
-    assert_eq!(engine.complete(exact).unwrap().prompt_tokens, 124);
-    assert_eq!(engine.complete(request()).unwrap().completion_tokens, 4);
+    for (requested, capacity) in [(None, 128), (Some(32), 32)] {
+        let mut engine = ApxInfChatEngine::load(ApxInfEngineConfig {
+            model_path: checkpoint.0.clone(),
+            device: Device::Cpu,
+            load_options: LoadOptions {
+                max_kv_cache_capacity: requested,
+                ..LoadOptions::default()
+            },
+            default_max_tokens: 4,
+            max_input_tokens: 4096,
+        })
+        .unwrap();
+        assert_eq!(engine.model.sequence_capacity(), Some(capacity));
+        let mut over = request();
+        // The prompt includes two template tokens and reserves four more.
+        over.messages[0].content = Some(json!(vec!["world"; capacity - 5].join(" ")));
+        let error = engine.complete(over).unwrap_err();
+        assert_eq!(error.status, axum::http::StatusCode::BAD_REQUEST);
+        assert!(error.message.contains(&format!("KV capacity={capacity}")));
+        let mut exact = request();
+        exact.messages[0].content = Some(json!(vec!["world"; capacity - 6].join(" ")));
+        assert_eq!(engine.complete(exact).unwrap().prompt_tokens, capacity - 4);
+        assert_eq!(engine.complete(request()).unwrap().completion_tokens, 4);
+    }
+
+    let config_path = checkpoint.0.join("config.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    config["max_position_embeddings"] = json!(8192);
+    std::fs::write(config_path, config.to_string()).unwrap();
+    assert_eq!(
+        checkpoint.engine(4096).model.sequence_capacity(),
+        Some(4096)
+    );
 }
 
 #[test]
@@ -393,6 +482,11 @@ fn native_pixels_contract_expansion_and_second_turn_alignment() {
     assert_eq!(plain.text, streamed);
     assert_eq!(seen.load(Ordering::Relaxed), 2);
     assert!(engine.prompt_token_cache.is_empty());
+    engine.default_max_tokens = 2048;
+    r.max_tokens = None;
+    let auto = engine.complete(r.clone()).unwrap();
+    assert_eq!(auto.prompt_tokens, plain.prompt_tokens);
+    assert_eq!(auto.completion_tokens, 128 - auto.prompt_tokens);
     r.images.push(r.images[0].clone());
     let e = engine.complete(r).unwrap_err();
     assert!(e.message.contains("max_images=1"));
@@ -413,7 +507,7 @@ async fn overflowing_http_request_does_not_revoke_worker_readiness() {
             model_path: path,
             device: Device::Cpu,
             load_options: LoadOptions::default(),
-            default_max_tokens: 50,
+            default_max_tokens: 64,
             max_input_tokens: 4096,
         })
         .map(|m| Box::new(m) as Box<dyn ChatEngine>)
@@ -425,13 +519,16 @@ async fn overflowing_http_request_does_not_revoke_worker_readiness() {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert!(worker.ready());
-    let app = crate::router(
-        crate::ApiConfig {
-            served_model_name: "tiny".into(),
-            max_output_tokens: 50,
-        },
-        worker.clone(),
-    );
+    let router = |max_output_tokens| {
+        crate::router(
+            crate::ApiConfig {
+                served_model_name: "tiny".into(),
+                max_output_tokens,
+            },
+            worker.clone(),
+        )
+    };
+    let app = router(64);
     let request = |text: String, max_tokens: usize| {
         Request::post("/v1/chat/completions").header("content-type","application/json").body(Body::from(json!({"model":"tiny","messages":[{"role":"user","content":text}],"max_tokens":max_tokens}).to_string())).unwrap()
     };
@@ -444,6 +541,44 @@ async fn overflowing_http_request_does_not_revoke_worker_readiness() {
     let bytes = to_bytes(bad.into_body(), 4096).await.unwrap();
     assert!(String::from_utf8_lossy(&bytes).contains("KV capacity=128"));
     assert!(worker.ready());
+    // The template adds two tokens. Explicit budgets are never clamped.
+    for (api_limit, words, budget, expected) in [
+        (4, 1, None, 4),
+        (4, 1, Some(5), 0),
+        (4, 124, None, 2),
+        (96, 1, None, 64),
+        (96, 1, Some(65), 0),
+        (64, 1, None, 64),
+        (64, 102, None, 24),
+        (64, 125, None, 1),
+        (64, 126, None, 0),
+        (64, 102, Some(24), 24),
+        (64, 102, Some(25), 0),
+        (64, 1, Some(65), 0),
+        (64, 1, Some(0), 0),
+    ] {
+        let mut body = json!({"model":"tiny","messages":[{"role":"user","content":vec!["world"; words].join(" ")}]});
+        if let Some(limit) = budget {
+            body["max_completion_tokens"] = json!(limit);
+        }
+        let response = router(api_limit)
+            .oneshot(
+                Request::post("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        if expected == 0 {
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        } else {
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), 16384).await.unwrap();
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value["usage"]["completion_tokens"], expected);
+        }
+    }
     let good = app.oneshot(request("world".into(), 1)).await.unwrap();
     assert_eq!(good.status(), StatusCode::OK);
     assert!(worker.ready());
