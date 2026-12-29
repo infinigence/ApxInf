@@ -73,6 +73,13 @@ pub struct Config {
     pub time_max_period: f32,
     pub language: GemmaConfig,
     pub action_expert: GemmaConfig,
+    /// Streaming action decoding: how many staggered chunks the buffer holds.
+    /// `None` is the ordinary flow loop, which re-denoises one chunk of
+    /// `action_horizon` rows `num_flow_steps` times.
+    pub num_buffer_slots: Option<usize>,
+    /// What the policy emits while the buffer fills. `zero_delta` is the only
+    /// mode the reference implements.
+    pub cold_start_mode: String,
 }
 
 impl Default for Config {
@@ -99,6 +106,8 @@ impl Default for Config {
             time_max_period: 4.0,
             language: GemmaConfig::GEMMA_2B,
             action_expert: GemmaConfig::GEMMA_300M,
+            num_buffer_slots: None,
+            cold_start_mode: "zero_delta".to_string(),
         }
     }
 }
@@ -130,6 +139,13 @@ impl Config {
         );
         cfg.flow_start_time = f32_field(&v, "flow_start_time", cfg.flow_start_time);
         cfg.num_views = resolve_num_views(&v, cfg.num_views);
+        cfg.num_buffer_slots = v
+            .get("num_buffer_slots")
+            .and_then(|x| x.as_u64())
+            .map(|x| x as usize);
+        if let Some(mode) = v.get("cold_start_mode").and_then(|x| x.as_str()) {
+            cfg.cold_start_mode = mode.to_string();
+        }
         cfg.time_min_period = f32_field(&v, "min_period", cfg.time_min_period);
         cfg.time_max_period = f32_field(&v, "max_period", cfg.time_max_period);
         if let Some(size) = v
@@ -159,6 +175,19 @@ impl Config {
         3 * self.patch_size * self.patch_size
     }
 
+    /// Whether this config asks for streaming action decoding.
+    pub fn streaming(&self) -> bool {
+        self.num_buffer_slots.is_some()
+    }
+
+    /// Rows the action expert denoises in one pass: `num_buffer_slots` chunks
+    /// of `action_horizon` under streaming, `action_horizon` otherwise.
+    pub fn buffer_rows(&self) -> usize {
+        self.num_buffer_slots
+            .map(|slots| slots * self.action_horizon)
+            .unwrap_or(self.action_horizon)
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.patch_size == 0 || !self.image_size.is_multiple_of(self.patch_size) {
             return Err(Error::Other(format!(
@@ -183,6 +212,27 @@ impl Config {
                 "pi05 flow_start_time must be in (0, 1], got {}",
                 self.flow_start_time
             )));
+        }
+        if let Some(slots) = self.num_buffer_slots {
+            if slots < 2 {
+                return Err(Error::Other(format!(
+                    "pi05 num_buffer_slots must be at least 2, got {slots}"
+                )));
+            }
+            // The slot times are `(num_real - s) / slots`, which is the flow
+            // time of step `num_real - 1 - s` only when the flow starts at 1.
+            if self.flow_start_time != 1.0 {
+                return Err(Error::Other(format!(
+                    "pi05 streaming assumes flow_start_time 1.0, got {}",
+                    self.flow_start_time
+                )));
+            }
+            if self.cold_start_mode != "zero_delta" {
+                return Err(Error::Other(format!(
+                    "pi05 cold_start_mode {} is not implemented; only zero_delta is",
+                    self.cold_start_mode
+                )));
+            }
         }
         if self.language.depth != self.action_expert.depth
             || self.language.num_heads != self.action_expert.num_heads

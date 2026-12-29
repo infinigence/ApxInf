@@ -85,6 +85,44 @@ python scripts/eval_libero.py --backend in-process --device hip:0 --precision bf
   --model-dir <checkpoint> --norm-stats <checkpoint>/norm_stats.json --action-horizon 10 ...
 ```
 
+A FlashVLA checkpoint loads unchanged — its `config.json` says
+`type: pi05-flashvla` and sets `num_buffer_slots` — and `AutoPolicy` routes it
+to `Pi05FlashVlaPolicy`. `eval_libero.py` resets the streaming buffer at every
+episode boundary:
+
+```sh
+python scripts/eval_libero.py --backend in-process --device hip:0 --precision bf16 \
+  --model-dir <flashvla-checkpoint> --action-horizon 10 ...
+```
+
+An ordinary (non-streaming) pi05 checkpoint can run RLinf-style approximate
+RTC guidance. It adds no backward pass: each flow step pulls the Euler iterate
+toward the previous chunk's unexecuted suffix with a hard/soft mask and a
+clipped guidance scale. `scripts/eval_libero.py` implements the RLinf async
+scheduler in both deterministic and real-async modes:
+
+```sh
+# deterministic emulated delay (d = 3 steps)
+python scripts/eval_libero.py --backend in-process --device hip:0 --precision bf16 \
+  --model-dir <pi05-checkpoint> --norm-stats <checkpoint>/norm_stats.json \
+  --action-horizon 10 --rtc-mode emulated --rtc-delay 3 \
+  --rtc-min-exec-horizon 2 --rtc-guidance-clip 1.0 --rtc-execution-horizon 10
+
+# real asynchronous replanning at 20 Hz
+python scripts/eval_libero.py --backend in-process --device hip:0 --precision bf16 \
+  --model-dir <pi05-checkpoint> --norm-stats <checkpoint>/norm_stats.json \
+  --action-horizon 10 --rtc-mode async --control-hz 20 \
+  --rtc-min-exec-horizon 2 --rtc-initial-delay-steps 3 --rtc-guidance-clip 1.0 \
+  --rtc-execution-horizon 10
+```
+
+Add `--rtc-no-guidance` to run the same schedule without guidance (ablation),
+and `--video-dir <dir>` to record per-episode agent+wrist mp4s. RTC applies only
+to the non-streaming flow loop: a FlashVLA/streaming checkpoint rejects guided
+inference instead of silently ignoring it. `APXINF_PI05_RTC_PRELOAD=0` turns
+off the eager RTC graph capture at model load (default on) and falls back to
+capturing on the first guided call.
+
 `maturin develop --uv` is needed in a `uv` venv (no pip). The tokenizer crate
 builds `sentencepiece-sys` with cmake; `pip install cmake` into the venv if the
 host has none. ROCm 7.2's device linker on Ubuntu 26.04 needs the libxml2
@@ -374,6 +412,193 @@ to eager. The padded stride rides through `Ops::geglu_transposed`
 (`[inner, rows.next_multiple_of(16)]`), `apxinf_hip_gemm_nt`'s new `lda`
 parameter, and the arena budget (+1.1% on the language mlp_dim line).
 
+## FlashVLA streaming decode (2026-12-09)
+
+z-lab's FlashVLA replaces pi05's ten-step flow loop with asynchronous chunk
+streaming: one forward advances a ring of `num_buffer_slots` staggered chunks
+instead of re-denoising a single chunk ten times. The published checkpoint
+`z-lab/flashvla-pi05-libero` loads unchanged. The port is HIP-only — `AutoModel`
+refuses `pi05-flashvla` on any other device rather than silently running the
+ten-step loop under a streaming name.
+
+Execution (`model/model.rs`, `model_runner/prepare.rs`):
+
+- The ring holds `num_buffer_slots` (4 in the published checkpoint) chunks of
+  `action_horizon` (10) rows. The QKV/O/gate/down GEMMs run once over all
+  `slots * horizon` rows; attention and the two adaptive RMSNorm+gate launches
+  split per slot, because each slot's KV window ends at a different position
+  (`prefix.tokens + (s + 1) * horizon`).
+- One forward replaces ten denoising steps, so the captured graph drops from
+  2,311 to 877 nodes even though the per-pass action-expert launch count rises.
+- Cold start (`reset`) writes the generator's noise into slot 0 and emits zero
+  deltas until the first slot is clean (`cold_start_mode = zero_delta`); a
+  steady step pops slot 0, shifts the rest down and appends a fresh noise chunk.
+  `policy.reset()` is therefore mandatory at every episode boundary, and the
+  first `num_buffer_slots - 1` inferences of an episode return no chunk.
+- `folded_attention` gains a masked variant: `gap_pair` + `action_pos_offset`
+  pick each row's KV window, which is what lets a padded prompt share one
+  captured graph. The non-streaming call site keeps the old kernel with gap
+  `(0, 0)` and offset `0`, bit-identical. `prefix_attention.hip` adds the prefix
+  prefill the streaming graph needs.
+
+Checkpoint plumbing:
+
+- `config.rs` reads `num_buffer_slots` and `cold_start_mode` and validates what
+  streaming assumes: `num_buffer_slots >= 2`, `flow_start_time == 1.0` (the slot
+  times `(num_real - s) / slots` line up with the modulation schedule only when
+  the flow starts at 1) and `cold_start_mode == "zero_delta"`.
+- `state_cond: false` is mapped to discrete state in the prompt exactly as the
+  official `FlashVLAPi05PrepareLanguageProcessorStep` does (`np.digitize` over
+  `linspace(-1, 1, 257)`); `normalization_mapping` (MEAN_STD for state and
+  action) comes from the checkpoint config. `Pi05FlashVlaPolicy` pads the prompt
+  to a fixed rung (`pad_tokens`) so a discretized state never changes the token
+  count and rebuilds the graph.
+
+Results — LIBERO-10, 10 tasks x 50 trials, seed 7, H = 10, replan 5, max 520
+steps, in-process `--device hip:0`, BF16 (500 episodes per model):
+
+| | task success |
+|---|---|
+| **FlashVLA streaming** | **486/500 (97.20%)** |
+| The same weights, non-streaming twin | 474/500 (94.80%) |
+| Original `pi05_libero_base` | 474/500 (94.80%) |
+
+The non-streaming twin symlinks the streaming checkpoint's `model.safetensors`
+and differs only in `num_buffer_slots`, so the +12 episodes are attributable to
+streaming alone. Indicative only: z = -1.94, p = 0.053, and task 8 alone
+contributes 9 of the 12.
+
+Latency (T = 64, H = 10): p50 **130.91 -> 96.80 ms (1.35x)** (3 alternating
+rounds x 20 samples, median round p50). Stage probe (10 samples): vision
+19.31 / 19.39 ms, prefix 73.47 / 73.64 ms, rgb_to_patches + embed_prefix
+~0.06 ms; the action expert remainder (bench p50 minus the four stages)
+~38.1 -> 3.7 ms. The whole win is the action expert going from ten passes
+to one.
+
+Numerical alignment — against the official PyTorch reference
+(`modeling_pi05_flashvla.py`, no autocast, slot 0 noise aligned; 2026-12-09):
+steady steps 3..19 **17/17 PASS** for both reference prompt encodings
+(`unpadded_50`: cos 0.99912–0.99991, rel_L2 0.0132–0.0421; `padded_200`: cos
+0.99936–0.99988, rel_L2 0.0152–0.0360). Pad bucket 64 is bit-identical to pad
+200. `pi05_flashvla_check --token-count 64 --steps 12` reports 877 graph
+nodes, `first_divergence_step: null`, 0 cold-start zero violations, and
+`max_abs_diff = 0.0` across all 12 graph-vs-eager steps.
+
+Not done:
+
+- `pi05_hip_bench --dump-stages` covers only the non-streaming arm: its loop
+  drives `denoise_step` over `num_flow_steps`, which a streaming checkpoint
+  does not run; streaming stage timings come from `pi05_stage_probe`.
+- The four probe examples (`gemm_probe`, `pi05_stage_probe`,
+  `pi05_prefix_attn_probe`, `pi05_flashvla_check`) are measurement scaffolding,
+  not product entry points.
+- Only the *algorithmic* asynchrony is ported (staggered chunks inside one
+  forward). Overlapping inference with action execution is a separate concern
+  and is not part of this change.
+
+## RLinf-style approximate RTC (2026-12-14)
+
+RLinf's RTC guidance (`rlinf/models/embodiment/openpi/sampling/rtc_guidance.py`)
+is training-free approximate real-time chunking: no backward VJP pass through
+the action expert. Each flow step pulls the Euler iterate toward the previous
+chunk's unexecuted suffix:
+
+```
+x_mean = x + dt * v
+y      = x_mean + guidance_scale * (target - x_mean) * mask[row]
+```
+
+The mask is `1` on `[0, min(delay_steps, overlap))` and decays exponentially
+(`c_i * expm1(c_i) / (e - 1)`) on `[delay_steps, overlap)`, with
+`overlap = min(rows, action_horizon)` as in RLinf's
+`build_rtc_target_and_mask`; ApxInf's optional `execution_horizon` (default
+`10`; `None` keeps every remaining row) further caps the overlap and is
+identical to `None` at H = 10. `guidance_scale` is
+`min((1 - paper_tau) / max(paper_tau + 1e-4, 1e-4), guidance_clip)` with
+`paper_tau = step / num_flow_steps`; the default clip is `1.0`, keeping the
+update a convex pull toward the target (with `clip = 5` and a long horizon the
+early-step scale extrapolates past the target and degraded LIBERO-10). The async scheduler follows
+`rlinf/workers/env/rtc_env_worker.py`: replan when nothing is pending and the
+current chunk index reaches `min_exec_horizon` (default 2), and on arrival use
+`observed_delay` (the control steps actually elapsed during inference) as the
+new chunk index. `eval_libero.py` implements both deterministic
+`--rtc-mode emulated --rtc-delay d` and real 20 Hz `--rtc-mode async
+--control-hz f`; the synchronous baseline is paced at the same `--control-hz`
+so wall-clock comparisons include the same action-execution cadence. The
+ledger also records `episode_time`, `step_total_time`, `wait_inference_time`,
+`env_reset_time`, `rtc_bootstrap_time`, `final_drain_time` and `residual`.
+
+Execution (`kernels/rtc_approx.hip`, `hip_pi05/rtc_approx.rs`,
+`model_runner/prepare.rs`):
+
+- `rtc_approx_euler` computes the guided Euler update in one elementwise
+  kernel. `guidance_scale` is read from device memory, so one captured graph
+  replays without re-capturing when the clip changes. `target`, `mask` and the
+  per-step scale table live in fixed plan buffers; `clip = 0` is bit-identical
+  to unguided inference.
+- The RTC graph is captured eagerly during model load
+  (`APXINF_PI05_RTC_PRELOAD`, default on), moving the one-time capture cost
+  (~140 ms) off the first guided call; disabling it falls back to lazy capture
+  on that call. The unguided graph and its latency are untouched.
+- `HipPi05Model::denoise_step_with_rtc_approx` / `infer_rtc_approx` run the
+  ordinary ten-step flow loop with guidance. Streaming models reject RTC.
+- `Pi05Policy.infer(..., rtc={"prev_remaining", "delay_steps",
+  "guidance_clip", "execution_horizon"})` forwards to
+  `ModelRunner.infer_rgb_rtc_approx`; `prev_remaining` is the previous chunk's
+  unexecuted suffix in the model's normalized action space (`[rows, action_dim]`,
+  `rows <= action_horizon`).
+- `--video-dir` with `scripts/libero_video.py` records agent+wrist side-by-side
+  mp4s through ffmpeg (inert when `--video-dir` is omitted).
+
+Results — LIBERO-Spatial, 100 episodes each (10 tasks x 10 trials), seed 7,
+H = 10, BF16, in-process `--device hip:0`, sync baseline paced at 20 Hz
+(2026-12-16):
+
+| configuration | success | episode_time | step_total_time | wait_inference_time | env_reset_time | rtc_bootstrap_time | residual | model ms/call | mean delay |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| sync (replan 5) | 100/100 | 8.809 s | 4.521 s | 3.000 s | 1.264 s | 0 s | 0.024 s | 135.6 | — |
+| RTC async 20 Hz, `clip=1.0, execution_horizon=10` | 99/100 | 7.068 s | 5.310 s | 0.053 s | 1.477 s | 0.183 s | 0.044 s | 136.2 | 3.01 steps |
+
+`wait_inference_time` excludes the one-time `rtc_bootstrap_time`; of the
+0.053 s RTC value, 0.0529 s is the episode-end `final_drain_time` and only
+~0.00017 s is result retrieval inside the control loop. Earlier emulated
+sweeps on Spatial (d = 3) were 100/100 for sync and RTC (async without
+guidance 99/100); the real-async runs observed a mean delay of 3.01 steps and
+no starvation.
+
+On the harder LIBERO-10 suite (H = 20, 100 episodes), the original
+`clip = 5` + full-overlap default degraded guidance (emulated d4 78/100, d6
+59/100 vs sync 90/100, naive d6 86/100); with the `execution_horizon = 10`,
+`guidance_clip = 1.0` defaults, a seeded 12-episode subset (tasks 0/4/9,
+emulated delay 6) moved from 5/12 (old default) to 8/12, matching the naive
+8/12 baseline. Real-async (mean delay 3.6 steps) scored 84/100 in the timed
+run (85/100 in an earlier run) against the 90/100 sync baseline. Latency
+(T = 64, clean machine, graph replay): sync vs RTC model p50 H = 10 129.10 /
+129.10 ms, H = 20 142.87 / 142.96 ms, H = 50 174.05 / 173.84 ms. Preload A/B
+(800 mixed iterations): no steady-state impact (sync-only p50 140.57 vs
+140.65 ms; mixed RTC p50 140.57 vs 140.79 ms), while the first RTC call drops
+from 273.53 ms to 134.04 ms with preload.
+
+Numerical alignment — against the official RLinf approximate-RTC formula
+(`rlinf/models/embodiment/openpi/sampling/rtc_guidance.py` and
+`sampling/rl_sampler.py`, `RLinf/RLinf` @ `cc051e8`, using the LeRobot π0.5
+PyTorch model on the same LIBERO task-0 frame, noise and previous chunk;
+2026-12-25, H = 10, 10 flow steps). Unguided: cos 0.999989, rel_L2 0.00480,
+max|diff| 0.00443. Guided cases (5 or 10 previous rows; delay 0/3/5; clip
+1/5): cos 0.999995–0.999996 and rel_L2 0.00272–0.00319 on the first 7 action
+dims (max|diff| 0.00290–0.00455); all 32 dims cos 0.999992–0.999995, rel_L2
+0.00323–0.00390. `execution_horizon = 10` equals `None` at H = 10 (bit
+identical). The reference loop matches LeRobot's own `sample_actions` to
+max|diff| 8.94e-8 unguided. Fixture and scripts:
+`devlocal/pi05-rlinf-rtc/parity/`.
+
+Not done:
+
+- The scheduler lives in `scripts/eval_libero.py`, not the policy; a real-robot
+  runner must drive the same `min_exec_horizon` / delay-buffer loop.
+- No real-robot environment/backend or WebSocket `rtc` support yet.
+- The earlier gradient-guidance (VJP) RTC path is not part of this change.
+
 ## Next
 
 The full LIBERO-10 regression above is the gate for the campaign's changes
@@ -383,3 +608,12 @@ historical number. With the roofline's kernel-layer levers all closed
 (action attention shipped; split-K and language-GeGLU-fusion closed by
 measurement), the ~132.7 ms baseline is the ceiling of BF16 on this part —
 anything below ~118 ms needs a precision (int8/quantization) project.
+
+FlashVLA streaming decode (above) is the one measured route below that ceiling
+— 96.8 ms at H = 10, T = 64 — on its own checkpoint, with a zero-delta cold
+start and 17/17 steady-step PyTorch alignment passes.
+
+RLinf-style approximate RTC (above) is a separate inference-time guidance route
+for ordinary (non-streaming) pi05 checkpoints; it adds no measurable
+steady-state latency over the sync graph and moves inference blocking off the
+robot clock with the async scheduler.

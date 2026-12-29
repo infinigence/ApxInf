@@ -109,6 +109,22 @@ pub struct VlaMetadata<'a> {
     pub planning: Option<&'a PlanningOptions>,
 }
 
+/// RLinf-style approximate Real-Time Chunking guidance request.
+///
+/// The previous chunk's unexecuted suffix (`prev_remaining`, `[rows, action_dim]`)
+/// is matched over the overlap prefix with a hard mask on `[0, delay_steps)` and
+/// an exponential soft mask on `[delay_steps, overlap)`. Each denoising step pulls
+/// the Euler iterate directly toward the target without a backward VJP pass.
+/// `execution_horizon` optionally caps how many rows of `prev_remaining` take
+/// part in the overlap; `None` keeps every remaining row.
+#[derive(Clone, Copy, Debug)]
+pub struct RtcApproxRequest<'a> {
+    pub prev_remaining: &'a Tensor,
+    pub delay_steps: usize,
+    pub guidance_clip: f32,
+    pub execution_horizon: Option<usize>,
+}
+
 /// Complete VLA request: an environment observation plus the model-generation
 /// input that is deliberately not part of the observation itself.
 #[derive(Clone, Copy, Debug)]
@@ -303,6 +319,27 @@ pub trait VlaRuntime {
     }
 
     fn infer(&self, request: &VlaRequest<'_>) -> Result<Action>;
+
+    /// Inference with RLinf-style approximate RTC guidance.
+    fn infer_rtc_approx(
+        &self,
+        _request: &VlaRequest<'_>,
+        _rtc: &RtcApproxRequest<'_>,
+    ) -> Result<Action> {
+        Err(Error::Other(
+            "RLinf-style RTC guidance is not supported by this runtime".into(),
+        ))
+    }
+
+    fn infer_rtc_approx_host_f32(
+        &self,
+        _request: &VlaRequest<'_>,
+        _rtc: &RtcApproxRequest<'_>,
+    ) -> Result<Vec<f32>> {
+        Err(Error::Other(
+            "RLinf-style RTC guidance is not supported by this runtime".into(),
+        ))
+    }
     fn prepare(&self, spec: &InferenceSpec) -> Result<Box<dyn PreparedInference>>;
 
     /// Prepare without tuning on placeholder data. Compatible runs do not
@@ -333,6 +370,22 @@ pub trait VlaRuntime {
     /// This is not a request/RNG reset.
     fn clear_prepared(&self) -> Result<()> {
         Err(Error::Other("VLA plan eviction is not supported".into()))
+    }
+
+    /// Drop state the runtime carries across inferences, so the next one
+    /// starts from the beginning. A streaming policy keeps a buffer of
+    /// half-denoised action chunks alive between calls, which must not survive
+    /// an episode boundary; a runtime that carries nothing does nothing.
+    fn reset_state(&self, _rng: RngKey) -> Result<()> {
+        Ok(())
+    }
+
+    /// `(slots, step)` for a streaming runtime: the buffer holds `slots`
+    /// chunks and `step` inferences have run since the last reset, so the run
+    /// that just finished was a cold start exactly when `step < slots`.
+    /// `None` for a runtime that keeps no such state.
+    fn stream_state(&self) -> Option<(usize, usize)> {
+        None
     }
 
     /// Current execution path for diagnostics and benchmarks. Implementations
