@@ -693,6 +693,7 @@ __global__ void gdn_prepare_prefill_parallel_kernel(
     for (int shift = 16; shift > 0; shift >>= 1) {
       sum += __shfl_down_sync(0xFFFFFFFFu, sum, shift);
     }
+    sum = __shfl_sync(0xFFFFFFFFu, sum, 0);
     const float inverse = rsqrtf(sum + epsilon);
     __half* destination = pass == 0 ? q_out : k_out;
     __half* output = destination + ((long long)token * k_heads + head) * dim;
@@ -738,6 +739,7 @@ __global__ void gdn_prepare_prefill_warp_kernel(
     for (int shift = 16; shift > 0; shift >>= 1) {
       sum += __shfl_down_sync(0xFFFFFFFFu, sum, shift);
     }
+    sum = __shfl_sync(0xFFFFFFFFu, sum, 0);
     const float inverse = rsqrtf(sum + epsilon);
     __half* destination = pass == 0 ? q_out : k_out;
     __half* output = destination + ((long long)token * k_heads + head) * dim;
