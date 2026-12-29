@@ -1,0 +1,35 @@
+#!/bin/zsh
+# The media, ASR and MLX-LM packages use separate Python environments.
+set -eu
+base=${0:A:h}
+envroot=${APXINF_M4_ENVS:-${base:h:h}}
+task=${1:-list}
+name=${2:-}
+if [[ "$task" == --root ]]; then
+    task=${3:-list}
+    name=${4:-}
+elif [[ "$task" == --root=* ]]; then
+    task=${2:-list}
+    name=${3:-}
+fi
+export PYTHONNOUSERSITE=1 HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false
+case "$task" in
+    vision|jev|muse) python="$envroot/enginetailor-lfm3-mlx-venv/bin/python" ;;
+    asr) python="$envroot/qwen3-asr-env/bin/python" ;;
+    archive)
+        if [[ "$name" == verigen || "$name" == --* && " $* " == *" verigen "* ]]; then
+            python="$envroot/qwen3-asr-env/bin/python"
+        else
+            python="$envroot/omlx-env/bin/python"
+        fi ;;
+    d3-lite|d3-mini|qwen38) python="$envroot/omlx-env/bin/python" ;;
+    inkling)
+        python="$envroot/omlx-env/bin/python"
+        export PYTHONPATH="$envroot/omlx-deepseek-dca25f1d"
+        if [[ $(git -C "$PYTHONPATH" rev-parse HEAD) != dca25f1d6b5a893ea03c25af6f0dd971508b0a38 ]]; then
+            print -u2 "Inkling requires oMLX revision dca25f1d."
+            exit 1
+        fi ;;
+    *) python=python3 ;;
+esac
+exec "$python" "$base/apxinf_m4.py" "$@"

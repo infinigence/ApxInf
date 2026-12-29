@@ -116,6 +116,7 @@ def checks() -> list[Check]:
                 "verification/integration/benchmarks",
                 "verification/integration/calibration",
                 "verification/integration/eval",
+                "verification/integration/offline",
                 "verification/integration/serving",
             ),
             pythonpath=True,

@@ -38,7 +38,7 @@ bash verification/checks/model_family_boundaries.sh
    - [test_verification_contracts.py](tests/test_verification_contracts.py): negative and positive regression tests proving static gates accept the real repo and reject injected violations.
 3. **Python & Integration Suites (`--only python`)**
    - `python/apxinf/tests/`: all Python frontend package unit and public-entry contract tests.
-   - `verification/integration/{benchmarks,calibration,eval,serving}/`: cross-script benchmark, calibration, LIBERO observation/eval, and OpenPI websocket tests discovered automatically by directory.
+   - `verification/integration/{benchmarks,calibration,eval,offline,serving}/`: cross-script benchmark, calibration, LIBERO observation/eval, offline inference, and OpenPI websocket tests discovered automatically by directory.
    - `skills/finish-work-session/tests/`: token-accounting helper tests.
    - `crates/apxinf-model/tests/pi05_reference/`: PI0.5 reference gate tests and monotonic cosine policy.
 4. **Rust CPU Contracts & CPU-Side Type-Checking (`--only rust`)**
@@ -61,7 +61,7 @@ Two clear, non-overlapping layers replace ad-hoc test folders:
 2. **Repository-wide verification (`verification/`)**:
    - `verification/run.py`: single unified CPU runner (used both locally and by CI).
    - `verification/checks/`: static architecture & contract linters.
-   - `verification/integration/`: multi-script / cross-process integration suites (`audio_serving/`, `benchmarks/`, `calibration/`, `eval/`, `serving/`).
+   - `verification/integration/`: multi-script / cross-process integration suites (`audio_serving/`, `benchmarks/`, `calibration/`, `eval/`, `offline/`, `serving/`).
    - `verification/fixtures/`: shared cross-language fixtures (`audio-serving/`, `checkpoint_identity/`, `decision/`).
    - `verification/golden/`: maintained golden reference dumps (`qwen3vl_reference/`).
    - `verification/tests/`: regression tests for the verification gates themselves.

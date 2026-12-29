@@ -99,6 +99,8 @@ See the [MLX architecture and supported profiles](doc/mlx-backend.md) and
 [native SDK setup](crates/apxinf-mlx/README.md) for build requirements,
 MiniCPM/DSpark commands and supported options.
 
+For standalone Python and CLI adapters, see [offline inference on Apple silicon](doc/m4-offline.md).
+
 ### Serve an LLM/VLM over HTTP
 
 Build with `--features server,cuda` and run `apxinf serve --model /path/to/checkpoint
