@@ -1,5 +1,8 @@
 # GR00T N1.7
 
+For the optional UltraFast SM89 implementation, see [GR00T N1.7 on RTX 4090](ultrafast-cuda-gr00t.md).
+It has a separate pack format and model type. The instructions below apply to the standard GR00T loader.
+
 ApxInf serves the NVIDIA GR00T N1.7 model core through the same public path as
 the other VLA families:
 

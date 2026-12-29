@@ -50,6 +50,8 @@ pub use stream::{CudaEvent, CudaStream};
 pub use workspace::ProviderWorkspace;
 
 pub mod ops;
+#[cfg(feature = "ultrafast")]
+pub use ops::ultrafast;
 pub use ops::{Conv3dArgs, Conv3dPolicy, PreparedConv3d, Unfold3dGeometry};
 
 /// Whether the SM110 native NVFP4 GEMM+SwiGLU implementation is available.

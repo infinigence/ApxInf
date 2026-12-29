@@ -965,3 +965,149 @@ The adapter uses the caller's context stream for all kernels and the metadata
 copy. Output is 32 bytes per requested digest and a single 4-byte status word
 when validation is requested. The input and digest scratch stay on CUDA.
 Call outside graph capture, at the boundary where the host consumes the result.
+
+## Fixed SM89 signatures
+
+The optional `ultrafast` module exposes a set of fixed signatures through one
+safe interface. Use `Op::spec(rows)` for the ordered bindings and
+`Op::doc_id()` for the public mathematical contract. The
+[signature catalog](native/kernels/ultrafast/triton/catalog.py) defines the
+exact type, shape, element stride and access of each argument. A binding name
+identifies a signature, not a new semantic or a tunable provider choice.
+A change to length, prefetch target or tile alone needs no new marker.
+
+### Existing matrix and attention contracts
+
+These signatures use the catalog entries above with the following fixed
+layouts and rounding constraints. Standard dense layouts remain available
+through the original entry points.
+
+| Contract | Binding signatures | Computation |
+| --- | --- | --- |
+| `gemm` | `TextQkv`, `TextUp` | INT8 dot with FP32 per-row and per-output scales, then BF16. |
+| `gemm_bias` | `VisionDown`, `MergeUp`, `MergeDown`, `VisionOut`, `ImageKv`, `TextKv`, `ConditionQkv`, `ConditionUp`, `SelfQkv`, `DecoderDown` | BF16 projections use output-major weights. The vision projection and merger add bias in FP32 before conversion. The decoder rounds the dot first. Packed INT8 uses row/channel scales. Packed E4M3 uses FP32 weight scale divided by four. |
+| `gemm_bias_residual` | `ConditionOut`, `AttentionOut` | The INT8 variant rounds the scaled, biased projection to BF16 before the residual. The E4M3 variant adds bias and residual before the BF16 store. |
+| `attention` | `VisionAttention`, `Causal`, `Condition` | Scaled dot-product attention. Two separate 256-row images have 16 heads of width 64. Causal text has 16 query and eight KV heads of width 128. Non-causal conditioning uses 32 heads of width 64. |
+
+### Shared fixed operations
+
+These entries extend catalog coverage to existing fixed operations. The
+SM89 signatures specify the exact numerical and layout policies below.
+
+<!-- l3-operator:elementwise_add -->
+<!-- l3-operator:BiasActivation -->
+<!-- l3-operator:Norm -->
+<!-- l3-operator:FusedAddNorm -->
+<!-- l3-operator:Swiglu -->
+<!-- l3-operator:EulerUpdate -->
+
+| Contract | Binding signatures | Computation |
+| --- | --- | --- |
+| `elementwise_add` | `StateBias` | Dense 1536-element BF16 vector plus bias. |
+| `BiasActivation` | `StateBiasRelu` | BF16 vector plus bias, then ReLU, width 1024. |
+| `Norm` | `VisionNorm`, `DeepNorm`, `VlNorm` | Weighted BF16 LayerNorm with bias. Use epsilon 1e-6 for widths 1024 and 4096, 1e-5 for 2048. Preserve the four-warp FP32 reduction. |
+| `FusedAddNorm` | `VisionResidual`, `VisionWarm` | Write both the BF16 residual sum and its weighted LayerNorm. The optional next weight is read only for prefetch. |
+| `Swiglu` | `Gate` | Split the input into two 6144-column halves. Round SiLU to BF16 before multiplying by the second half. |
+| `EulerUpdate` | `Euler` | Accumulate `x + 0.25 * velocity` in FP32 and return BF16. |
+
+### Additional contracts
+
+<!-- l3-operator:RgbResizeTemporalPatches -->
+<!-- l3-operator:RangeNormalizePad -->
+<!-- l3-operator:CropRangeDecode -->
+<!-- l3-operator:TemporalPatchChannelPad -->
+<!-- l3-operator:StagedLinearPosition -->
+<!-- l3-operator:LinearRotaryQkv -->
+<!-- l3-operator:LinearBf16Lookup -->
+<!-- l3-operator:InterleaveEmbeddings -->
+<!-- l3-operator:IndexedRowAdd -->
+<!-- l3-operator:SeparateModalities -->
+<!-- l3-operator:PackedQkRmsRotary -->
+<!-- l3-operator:HadamardRowI8 -->
+<!-- l3-operator:RmsHadamardRowI8 -->
+<!-- l3-operator:LayerHadamardRowI8 -->
+<!-- l3-operator:GatedHadamardRowI8 -->
+<!-- l3-operator:LookupHadamardRowI8 -->
+<!-- l3-operator:RowChannelI8Residual -->
+<!-- l3-operator:Int8DotPartials -->
+<!-- l3-operator:ScaledInt32FoldResidual -->
+<!-- l3-operator:LinearStepSilu -->
+<!-- l3-operator:PrependLinearPosition -->
+<!-- l3-operator:StepAdaptiveLayerNorm -->
+<!-- l3-operator:ScaledLayerNormE4m3 -->
+<!-- l3-operator:ScaledGeluE4m3 -->
+<!-- l3-operator:E4m3DotPartials -->
+<!-- l3-operator:ScaledFoldResidual -->
+<!-- l3-operator:ScaledFoldResidualAdaptive -->
+<!-- l3-operator:AttentionE4m3 -->
+<!-- l3-operator:ProjectedAttentionE4m3 -->
+<!-- l3-operator:StagedLinearBiasRelu -->
+
+| Contract | Binding signatures | Computation |
+| --- | --- | --- |
+| `RgbResizeTemporalPatches` | `Image` | Two U8 NHWC images, 256 square. Interpolate with a bounded I32 index/weight table (11 fractional bits), map through 256 BF16 entries and duplicate the temporal plane. Emit `[512,1536]` in 2×2 patch groups. |
+| `RangeNormalizePad` | `State` | Map eight FP32 values from FP64 low/high bounds to `[-1,1]`, clamp and zero-pad to 132 BF16 values. Supply strictly increasing bounds. |
+| `CropRangeDecode` | `Decode` | Crop `[40,132]` to the first `[16,7]`, clamp finite values to `[-1,1]`, undo the range transform with FP64 bounds and return FP32. Nonfinite inputs propagate. |
+| `TemporalPatchChannelPad` | `Pad` | Reorder each `[3,512]` row to `[512,3]` and pad the last dimension to eight with zeros. |
+| `StagedLinearPosition` | `Patch` | Round the BF16 projection, add bias and round again before adding the row position. |
+| `LinearRotaryQkv` | `VisionQkv` | Project with bias, apply FP32 half-turn rotary tables to Q and K, then pack QKV by image and groups of four heads. |
+| `LinearBf16Lookup` | `VisionUp` | Project with bias and use the resulting BF16 bits to index a caller-supplied 65,536-entry BF16 table. |
+| `InterleaveEmbeddings` | `Embed` | Gather I32 token IDs from `[151936,2048]`, clamping IDs to the vocabulary, and replace rows `[4,68)` and `[70,134)` with two 64-row spans. |
+| `IndexedRowAdd` | `Inject` | Update distinct rows in place with 128 BF16 vectors using I64 indices. Supply unique indices. Out-of-range rows are skipped. |
+| `SeparateModalities` | `Separate` | Extract the two 64-row spans in order and compact the other rows into a separate tensor. |
+| `PackedQkRmsRotary` | `QkNorm` | In-place RMSNorm (epsilon 1e-6) and rotary transform of the Q and K partitions in `[M,4096]`. V is untouched. Use BF16 intermediate products. |
+| `HadamardRowI8` | `QuantPlain`, `QuantOut`, `Rotate` | Multiply by per-column inverse scales, rotate in groups and produce signed INT8 values plus FP32 row scales. |
+| `RmsHadamardRowI8` | `QuantQkv`, `QuantUp` | Apply weighted RMSNorm (epsilon 1e-6) with BF16 stages before the 256-wide rotation. |
+| `LayerHadamardRowI8` | `QuantLayerNorm` | Apply affine LayerNorm (epsilon 1e-5) and round to BF16 before the 64-wide rotation. |
+| `GatedHadamardRowI8` | `QuantGate` | Apply staged BF16 SwiGLU before the 256-wide rotation. |
+| `LookupHadamardRowI8` | `QuantGelu` | Apply a caller-supplied BF16 lookup before the 64-wide rotation. |
+| `RowChannelI8Residual` | `TextOut` | Scale a packed INT8 projection using row and channel factors, round to BF16, then add the residual. No bias. |
+| `Int8DotPartials` | `TextPieces`, `ConditionPieces` | Expose two half-depth signed I32 partial products of a packed INT8 projection. |
+| `ScaledInt32FoldResidual` | `TextFold`, `ConditionFold` | Sum the two I32 planes, scale by row and channel, add optional BF16 bias, round to BF16 and add the residual. |
+| `LinearStepSilu` | `Encode` | Project `[40,132]` to `[40,1536]`, round, add the selected step vector with BF16 rounding, then apply SiLU. |
+| `PrependLinearPosition` | `Join` | Prepend a caller-supplied vector to 40 projected rows. Add positions after the biased projection has rounded to BF16. |
+| `StepAdaptiveLayerNorm` | `Ada`, `Adaptive` | Normalize 41 rows of width 1536, round to BF16, then apply step scale and shift with one BF16 fused multiply-add. Return BF16 or scale by four and store E4M3. |
+| `ScaledLayerNormE4m3` | `PreFf` | FP32 LayerNorm without affine weights, followed by scaling by eight and E4M3 conversion. |
+| `ScaledGeluE4m3` | `FfUp` | Packed E4M3 projection with weight scale divided by eight, BF16 bias, tanh GELU and output scale four. |
+| `E4m3DotPartials` | `Partial`, `FinalPartial` | Expose three FP32 planes of a packed E4M3 projection split evenly over the input width. Both schedules have the same contract. |
+| `ScaledFoldResidual` | `Sum` | Sum three FP32 planes, scale by the weight factor divided by four, add bias and residual, and write BF16. |
+| `ScaledFoldResidualAdaptive` | `MergeSelf`, `MergeCross` | Write both the BF16 fold result and its step-conditioned, normalized E4M3 form. The next projection weight is read only for prefetch. |
+| `AttentionE4m3` | `SelfAttention` | Attend over 41 strided BF16 Q/K/V rows, 32 heads of width 48. Convert unnormalized probabilities to BF16 before multiplying by V, normalize in FP32, round to BF16 and scale by four for E4M3. |
+| `ProjectedAttentionE4m3` | `Cross` | Produce the BF16 query from a packed E4M3 projection with scaled bias epilogue. Attend over strided BF16 keys and values with the same probability and output staging. |
+| `StagedLinearBiasRelu` | `DecoderUp` | Round the projection to BF16, add BF16 bias, then apply ReLU. |
+
+### Layout, precision and execution limits
+
+- Select zero rows for constant signatures. Dynamic text matrices use
+  `M = 138..160` inclusive. The separated key/value sequences use `M - 128`
+  or 128 rows. The self-attention stride is 4608 elements, and the
+  cross-attention key and value strides are 24576. Other arrays are dense.
+  All storage must start on a 16-byte boundary on the library's device.
+  Only `ReadWrite` bindings can be updated in place. Separate writable views
+  cannot overlap any other argument. Two readers may share storage.
+- In packed projections the logical weight is `[N,K]`. Store tiles as
+  `[N/group,K/depth,group,depth]`. The INT8 group and depth come from
+  `INT8` in the catalog. Split INT8 uses depth 128 with groups 2048 or 128.
+  E4M3 uses depth 128 and groups 32 for QKV and partials, 512 for attention
+  output, 384 for projected queries and 256 for GELU. Scales are device FP32.
+- Hadamard rotations use the unnormalized Sylvester basis. The 256-wide path
+  rotates FP32 values. The 64-wide path rounds before and after rotation to
+  BF16. For each rotated row `z` and width `d`, set
+  `a = max(max(abs(z)), 1e-12)`, emit nearest-even `z * 127 / a` and
+  row scale `a / (127 * sqrt(d))`. Use device I32 step indices 0 through 3.
+  Step normalization uses epsilon 1e-5. E4M3 conversion saturates at ±448.
+- Construct one `Library` from a CUDA context outside sizing and capture.
+  `Library::execute(Args)` and its `launch` shorthand normalize bindings
+  before the first enqueue. A sizing pass validates without device work.
+  Prepare each signature once on that stream before capture. The graph
+  retains modules and allocations. Addresses can change on a subsequent
+  enqueue. Graph replay uses the addresses captured by that graph.
+- Each supported signature has one baseline, with no persisted selection.
+  The maximum shared scratch is 1 MiB for biased BF16 projections and zero
+  for other signatures. Invalid ABI versions, build IDs, shapes, alignment
+  or workspace fail before launch. A device other than SM89 or a missing
+  legal cuBLASLt algorithm is unsupported. There is no runtime compiler or
+  approximate shape fallback.
+- See the [independent Torch reference](src/ops/tests/precision/ultrafast_reference.py)
+  and [reproduction commands](../../doc/ultrafast-cuda-gr00t.md). The tests
+  check both eager and graph outputs and require bitwise agreement on replay.

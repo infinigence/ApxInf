@@ -50,6 +50,12 @@ actual family-local owner for each responsibility:
 | Public observation and action semantics | Python `<Family>Policy`, existing native `ModelRunner` binding |
 | Device operation or kernel gap | safe model-neutral backend API, then provider implementation |
 
+For a separately selectable implementation on an existing device, see the
+[UltraFast SM89 port](../../doc/ultrafast-cuda-gr00t.md). Its provider-prefixed
+`ultrafast_cuda_gr00t/` module owns the pack, model and prepared plans,
+and `apxinf-cuda-new::ops::ultrafast` owns the typed operators. Keep the CUDA
+device backend and the default GR00T loader independent of the optional feature.
+
 For PI0.5 these are `model/`, `model_runner/`, `weights/`, `load.rs` and the
 existing policy. `ModelVariant` is private precision dispatch; `LoadedModel`
 remains the common loader result. `StepModulation` names computed per-step

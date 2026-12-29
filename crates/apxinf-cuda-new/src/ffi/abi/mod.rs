@@ -49,6 +49,8 @@ pub(crate) mod sampling;
 pub(crate) mod status;
 pub(crate) mod tensor_metadata;
 pub(crate) mod types;
+#[cfg(feature = "ultrafast")]
+pub(crate) mod ultrafast;
 pub(crate) mod volume;
 
 pub(crate) mod whisper_frontend;

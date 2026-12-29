@@ -322,7 +322,8 @@ One or two views, batch 1. Best recorded P50.
 | Jetson AGX Orin | BF16 | 75.778 ms | 84.864 ms |
 | Jetson AGX Orin | W8A8 | 56.711 ms | 64.924 ms |
 
-[Details](doc/gr00t-n1.7.md).
+[Details](doc/gr00t-n1.7.md). The optional [UltraFast RTX 4090 port](doc/ultrafast-cuda-gr00t.md)
+uses a converted LIBERO-10 pack and the `4090_best` mixed-precision variant.
 
 ### Qwen3.8-27B-NVFP4
 

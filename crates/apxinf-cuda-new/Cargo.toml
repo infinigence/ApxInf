@@ -6,6 +6,8 @@ license = "Apache-2.0"
 build = "build.rs"
 
 [features]
+# SM89 UltraFast kernels. Requires Triton 3.5.0 only at build time.
+ultrafast = []
 default = []
 # Kept as an empty Cargo capability for cuda-new-specific profiling builds.
 nvtx = []
@@ -19,6 +21,7 @@ cc = "1"
 serde_json = "1"
 
 [dev-dependencies]
+flate2 = "1"
 apxinf-cpu = { path = "../apxinf-cpu" }
 # Integration tests read a real checkpoint to prove the on-disk bytes are
 # consumed correctly; the library itself does not depend on the loader.

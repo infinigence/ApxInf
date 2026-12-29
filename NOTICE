@@ -154,3 +154,17 @@ LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
 ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+UltraFast Embodied
+https://github.com/ultrafast-embodied/ultrafast-embodied
+Original code in VLA and RUA is licensed under the Apache License 2.0
+(see LICENSE). Third-party software, model weights, datasets and simulation
+assets remain subject to their respective licenses and notices.
+
+The optional SM89 port adapts the GR00T N1.7 RTX 4090 kernels and weight
+transforms from revision 582229304b28c576f6187780c3dbcff95a3f6b34.
+See crates/apxinf-cuda-new/native/kernels/ultrafast/VENDOR.md for details.
+The NVIDIA model assets used with this port are supplied separately.
+
+Licensed by NVIDIA Corporation under the NVIDIA Open Model License
+Built on NVIDIA Cosmos

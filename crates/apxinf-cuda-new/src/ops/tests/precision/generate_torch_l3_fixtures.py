@@ -281,4 +281,11 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    import sys
+
+    if sys.argv[1:] == ["--ultrafast"]:
+        from ultrafast_reference import main as generate_ultrafast
+
+        generate_ultrafast()
+    else:
+        main()

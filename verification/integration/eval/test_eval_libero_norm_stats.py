@@ -82,6 +82,49 @@ def test_gr00t_model_directory_and_two_joint_state_reach_policy(monkeypatch, tmp
     )
 
 
+def test_ultrafast_gr00t_mixed_policy_and_decoded_actions(monkeypatch, tmp_path):
+    from apxinf import UltraFastGr00tPolicy
+
+    (tmp_path / "config.json").write_text(
+        json.dumps({"model_type": "ultrafast_cuda_gr00t"})
+    )
+
+    class Stub:
+        def encode_with_special_tokens(self, text, special):
+            return list(range(8))
+
+        def infer_rgb(self, images, layout, ids, *, noise, state):
+            np.testing.assert_allclose(state, [1, 2, 3, 0, 0, 0, 0.04, -0.04])
+            actions = np.zeros((16, 7), dtype=np.float32)
+            actions[0, -1] = 1.0
+            return actions
+
+    original = UltraFastGr00tPolicy.from_pretrained
+
+    def load(path, **kwargs):
+        assert kwargs["model_variant"] == "4090_best"
+        return original(path, model_runner=Stub(), tokenizer=Stub(), **kwargs)
+
+    monkeypatch.setattr(UltraFastGr00tPolicy, "from_pretrained", staticmethod(load))
+    args = parse(monkeypatch, tmp_path, "--precision", "mixed")
+    backend = eval_libero.InProcessBackend(args, eval_libero.resolve_wire_keys(args))
+    state = backend.state_from_observation(
+        {
+            "robot0_eef_pos": [1, 2, 3],
+            "robot0_eef_quat": [0, 0, 0, 1],
+            "robot0_gripper_qpos": [0.04, -0.04],
+        }
+    )
+    rgb = np.zeros((256, 256, 3), dtype=np.uint8)
+    actions, normalized, _ = backend.infer(rgb, rgb, state, "instruction")
+    assert normalized is None
+    np.testing.assert_array_equal(actions[:2, -1], [-1.0, 1.0])
+    backend.close()
+    with pytest.raises(ValueError, match="mixed"):
+        args = parse(monkeypatch, tmp_path)
+        eval_libero.InProcessBackend(args, eval_libero.resolve_wire_keys(args))
+
+
 def test_gr00t_decoded_gripper_is_adapted_before_libero_step(monkeypatch, tmp_path):
     class FakePolicy:
         metadata = {"model_type": "gr00t"}

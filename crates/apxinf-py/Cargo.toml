@@ -21,6 +21,8 @@ pyo3 = "0.22"
 numpy = "0.22"
 
 [features]
+# SM89 UltraFast kernels. Requires Triton 3.5.0 only at build time.
+ultrafast = ["cuda", "apxinf-model/ultrafast"]
 default = []
 mlx = ["apxinf-model/mlx"]
 # `mlx-signpost` additionally enables the os_signpost profiling ranges.
