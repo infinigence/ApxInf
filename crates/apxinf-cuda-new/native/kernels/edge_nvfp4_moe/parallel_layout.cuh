@@ -22,7 +22,7 @@ inline int blocks_for(int routes) {
 // between the global passes so replay does not need a resident-grid barrier.
 static __global__ void count_and_rank(const int32_t* ids, int routes, int max_padded,
                                int32_t* block_counts, int32_t* ranks,
-                               int32_t* permutation) {
+                               int32_t* permutation, int32_t* gather) {
   __shared__ int32_t warp_counts[kWarps][kExperts];
   int lane = threadIdx.x % 32;
   int warp = threadIdx.x / 32;
@@ -30,6 +30,7 @@ static __global__ void count_and_rank(const int32_t* ids, int routes, int max_pa
   for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < max_padded;
        i += gridDim.x * blockDim.x) {
     permutation[i] = -1;
+    if (gather) gather[i] = -1;
   }
   __syncthreads();
 
@@ -96,16 +97,26 @@ static __global__ void prefix_and_tiles(int blocks, int32_t* block_counts,
 
 static __global__ void scatter(const int32_t* ids, const int32_t* ranks,
                         const int32_t* block_prefix, const int32_t* offsets,
-                        int routes, int32_t* permutation) {
+                        int routes, int32_t* permutation, int32_t* gather,
+                        const float* scales) {
   int row_base = blockIdx.x * kSegment + threadIdx.x;
 #pragma unroll
   for (int j = 0; j < kPerLane; ++j) {
     int row = row_base + j * kThreads;
+    const int id = row < routes ? ids[row] : -1;
+    const unsigned valid = __ballot_sync(0xffffffff, id >= 0 && id < kExperts);
     if (row < routes) {
-      int id = ids[row];
       if (id >= 0 && id < kExperts) {
         int position = offsets[id] + block_prefix[blockIdx.x * kExperts + id] + ranks[row];
         permutation[position] = row;
+        if (gather) {
+          // Each aligned group of eight lanes owns one token. Select its
+          // first route with identical scale bits, just as in the packer.
+          const unsigned group = 0xffu << (threadIdx.x & 24);
+          const unsigned peers = __match_any_sync(valid & group,
+                                                  __float_as_uint(scales[id]));
+          gather[position] = ((__ffs(peers) - 1) & 7) * (routes / 8) + row / 8;
+        }
       }
     }
   }
@@ -114,13 +125,14 @@ static __global__ void scatter(const int32_t* ids, const int32_t* ranks,
 inline void launch(const int32_t* ids, int routes, int max_padded,
                    int32_t* block_counts, int32_t* ranks, int32_t* offsets,
                    int32_t* permutation, int32_t* tile_groups,
-                   int32_t* tile_limits, int32_t* num_tiles, cudaStream_t stream) {
+                   int32_t* tile_limits, int32_t* num_tiles, cudaStream_t stream,
+                   int32_t* gather = nullptr, const float* scales = nullptr) {
   int blocks = blocks_for(routes);
   count_and_rank<<<blocks, kThreads, 0, stream>>>(
-      ids, routes, max_padded, block_counts, ranks, permutation);
+      ids, routes, max_padded, block_counts, ranks, permutation, gather);
   prefix_and_tiles<<<1, kThreads, 0, stream>>>(
       blocks, block_counts, offsets, tile_groups, tile_limits, num_tiles);
   scatter<<<blocks, kThreads, 0, stream>>>(
-      ids, ranks, block_counts, offsets, routes, permutation);
+      ids, ranks, block_counts, offsets, routes, permutation, gather, scales);
 }
 }  // namespace apxinf::experimental::parallel_moe_layout

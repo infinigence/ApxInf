@@ -29,7 +29,7 @@
 #if APXINF_MOE_FP16 && defined(APXINF_NATIVE_FP4_PACKING)
 extern "C" void apxinf_moe_quantize_f16_sm110a(
  int tokens,int hidden,int grid,const __half* input,const int32_t* ids,
- const float* scales,uint32_t* packed,uint8_t* sf,cudaStream_t stream);
+ const float* scales,uint32_t* packed,uint8_t* sf,cudaStream_t stream,bool compact);
 #endif
 
 #if defined(APXINF_NATIVE_FP4_PACKING) && CUDART_VERSION >= 13020
@@ -640,6 +640,13 @@ void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
   auto* tile_group = at<int32_t>(bindings.workspace, layout.tile_group);
   auto* tile_limit = at<int32_t>(bindings.workspace, layout.tile_limit);
   auto* permutation = at<int32_t>(bindings.workspace, layout.permuted_to_expanded);
+  // Expanded callers supply their own output. Reuse the unused internal
+  // output allocation for an independent padded FC1 gather map.
+  auto* gather = private_scatter && spec.tokens >= 64 &&
+                         static_cast<size_t>(layout.permuted_m) * sizeof(int32_t) <=
+                             static_cast<size_t>(spec.tokens) * spec.top_k * spec.hidden * sizeof(uint16_t)
+                     ? at<int32_t>(bindings.workspace, layout.expanded_bf16)
+                     : nullptr;
   auto* num_tiles = at<int32_t>(bindings.workspace, layout.num_tiles);
   auto* fc1_fp4 = at<void>(bindings.workspace, layout.fc1_fp4);
   auto* fc1_sf = at<void>(bindings.workspace, layout.fc1_sf);
@@ -687,7 +694,8 @@ void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
           at<int32_t>(bindings.workspace, layout.route_block_counts),
           at<int32_t>(bindings.workspace, layout.route_ranks),
           at<int32_t>(bindings.workspace, layout.route_offsets),
-          permutation, tile_group, tile_limit, num_tiles, stream);
+          permutation, tile_group, tile_limit, num_tiles, stream,
+          gather, bindings.input_global_scale);
     } else {
       build_layout_kernel<<<1, 256, 3 * spec.experts * sizeof(int32_t), stream>>>(
           bindings.expert_ids, permutation, tile_group, tile_limit, num_tiles,
@@ -702,7 +710,7 @@ void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
         properties.major == 11 && properties.minor == 0) {
       apxinf_moe_quantize_f16_sm110a(spec.tokens,spec.hidden,grid,
           static_cast<const __half*>(bindings.input),bindings.expert_ids,
-          bindings.input_global_scale,input_fp4,input_sf,stream);
+          bindings.input_global_scale,input_fp4,input_sf,stream,gather != nullptr);
     } else
 #endif
     if (spec.hidden == 2048 && spec.top_k == 8 && spec.tokens >= static_cast<uint32_t>(grid)) {
@@ -761,7 +769,7 @@ void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
       const_cast<float*>(bindings.fc1_alpha),
       const_cast<float*>(bindings.input_global_scale),
       const_cast<float*>(bindings.down_input_scale), tile_group, tile_limit,
-      permutation, num_tiles, routes, m, n1, spec.hidden, spec.experts,
+      gather ? gather : permutation, num_tiles, routes, m, n1, spec.hidden, spec.experts,
       active_clusters, pdl, stream);
   if (result != 0) {
     throw Failure(APXINF_STATUS_PROVIDER_ERROR,

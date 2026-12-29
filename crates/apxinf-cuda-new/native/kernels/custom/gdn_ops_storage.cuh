@@ -1177,6 +1177,68 @@ __global__ __launch_bounds__(32 * Warps, 8) void fused_conv_prepare_temporal4_oc
   }
 }
 
+// One warp owns a head over four tokens. All warps of a CTA have
+// the same Q/K vs V role. No head loop or inter-warp synchronization.
+__global__ void conv_head_tile(
+    const Storage* __restrict__ input, const Storage* __restrict__ weights,
+    const ConvStorage* __restrict__ window, __half* __restrict__ q,
+    __half* __restrict__ k, __half* __restrict__ v,
+    const float* __restrict__ decay, float* __restrict__ alpha,
+    float epsilon) {
+  const int head = blockIdx.x * 4 + threadIdx.x / 32;
+  const int lane = threadIdx.x & 31;
+  const int t = blockIdx.y * 4;
+  float y[4][4];
+#pragma unroll
+  for (int p = 0; p < 4; ++p) {
+    int c = head * 128 + 32 * p + lane;
+    uint2 taps = *reinterpret_cast<const uint2*>(weights + 4 * c);
+    float w[4], x[7];
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      w[j] = Precision::load(reinterpret_cast<const __half*>(&taps)[j]);
+#pragma unroll
+    for (int j = 0; j < 7; ++j) {
+      int r = t + j - 3;
+      x[j] = r < 0 ? conv_float(window[4 * c + r + 4])
+                   : Precision::load(input[r * 8192 + c]);
+    }
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      float a = 0.f;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) a += x[s+j] * w[j];
+      y[s][p] = Precision::load(Precision::round(a / (1.f + __expf(-a))));
+    }
+  }
+#pragma unroll
+  for (int s = 0; s < 4; ++s) {
+    if (head < 32) {
+      float total = 0.f;
+#pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        float sum = 0.f;
+        sum += y[s][p] * y[s][p];
+#pragma unroll
+        for (int d = 16; d; d >>= 1)
+          sum += __shfl_down_sync(0xffffffffu, sum, d);
+        total += sum;
+      }
+      float inv = rsqrtf(__shfl_sync(0xffffffffu, total, 0) + epsilon);
+      __half* dst = head < 16 ? q : k;
+#pragma unroll
+      for (int p = 0; p < 4; ++p)
+        dst[((t+s)*16 + head%16)*128 + 32*p + lane] = __float2half(y[s][p]*inv);
+    } else {
+#pragma unroll
+      for (int p = 0; p < 4; ++p)
+        v[((t+s)*32 + head-32)*128 + 32*p + lane] = __float2half(y[s][p]);
+      // One warp covers all 32 scalar decay values, contiguous in memory.
+      if (head == 32) alpha[(t+s)*32 + lane] = __expf(decay[(t+s)*32 + lane]);
+    }
+  }
+}
+
 #endif
 
 // Restrict temporal reuse to disjoint storage; preserve the original dispatch
@@ -1323,6 +1385,20 @@ int gdn_conv_prepare(const void* input, const void* weight,
       (APXINF_STORAGE_FP16 || tokens == 4096) && k_heads == 16 && v_heads == 32 &&
       conv_temporal_storage_disjoint(input, weight, window, q_out, k_out, v_out,
                                      decay, alpha, tokens);
+#if APXINF_STORAGE_FP16
+  // Short grids need more independent warps. Keep temporal4 for long sequences.
+  if (tokens >= 64 && tokens < 1024 && tokens % 4 == 0 && k_heads == 16 && v_heads == 32 &&
+      (reinterpret_cast<uintptr_t>(weight) & 7u) == 0 &&
+      conv_temporal_storage_disjoint(input, weight, window, q_out,
+          k_out, v_out, decay, alpha, tokens) &&
+      fp16_conv_read_ahead_enabled() && fp16_conv_vector_taps_enabled()) {
+    conv_head_tile<<<dim3(16, tokens / 4), 128, 0, stream>>>(
+        static_cast<const Storage*>(input), static_cast<const Storage*>(weight),
+        static_cast<const ConvStorage*>(window), static_cast<__half*>(q_out),
+        static_cast<__half*>(k_out), static_cast<__half*>(v_out),
+        static_cast<const float*>(decay), static_cast<float*>(alpha), epsilon);
+  } else
+#endif
   if (temporal4) {
 #if APXINF_STORAGE_FP16
   if (fp16_conv_read_ahead_enabled()) {

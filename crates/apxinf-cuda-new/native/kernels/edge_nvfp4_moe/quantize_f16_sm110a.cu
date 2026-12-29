@@ -118,6 +118,7 @@ __global__ __launch_bounds__(512, 4) void quantize_routed_kernel(
 // Only the 2048-wide top-8 prefill profile uses this token-major traversal.
 // Every warp independently compares the same eight actual scale bit patterns;
 // no host promise, block barrier, temporary buffer or additional launch is needed.
+template<bool Compact>
 __global__ __launch_bounds__(512, 4) void quantize_routed_token_kernel(
     int tokens, int hidden, const Storage* input,
     const int32_t* expert_ids, const float* expert_scales,
@@ -127,6 +128,22 @@ __global__ __launch_bounds__(512, 4) void quantize_routed_token_kernel(
   for (int token = blockIdx.x; token < tokens; token += gridDim.x) {
     const int64_t first_row = static_cast<int64_t>(token) * kTopK;
     const float scale = expert_scales[expert_ids[first_row + (lane & (kTopK - 1))]];
+    if constexpr (Compact) {
+      // All warps see the same eight scales. Pack each distinct row once,
+      // keeping the common first row contiguous across tokens.
+      unsigned leaders = __ballot_sync(0xffffffff,
+          lane == __ffs(__match_any_sync(0xffffffff, __float_as_uint(scale))) - 1);
+      while (leaders) {
+        const int slot = __ffs(leaders) - 1;
+        const int64_t row = static_cast<int64_t>(slot) * tokens + token;
+        quantize_row(input + static_cast<int64_t>(token) * hidden, hidden,
+                     __shfl_sync(0xffffffff, scale, slot),
+                     output_fp4 + row * hidden / 8,
+                     output_sf + row * hidden / kSfVecSize);
+        leaders &= leaders - 1;
+      }
+      continue;
+    }
     const uint32_t first_bits = __shfl_sync(0xffffffff, __float_as_uint(scale), 0);
     const bool equal = __all_sync(0xffffffff, __float_as_uint(scale) == first_bits);
     if (equal) {
@@ -150,10 +167,13 @@ __global__ __launch_bounds__(512, 4) void quantize_routed_token_kernel(
 }
 extern "C" void apxinf_moe_quantize_f16_sm110a(
  int tokens,int hidden,int grid,const __half* input,const int32_t* ids,
- const float* scales,uint32_t* packed,uint8_t* sf,cudaStream_t stream) {
+ const float* scales,uint32_t* packed,uint8_t* sf,cudaStream_t stream,bool compact) {
  if(tokens>=64) {
   const int token_grid = tokens < grid ? tokens : grid;
-  quantize_routed_token_kernel<<<token_grid,256,0,stream>>>(tokens,hidden,input,ids,scales,packed,sf);
+  if (compact)
+   quantize_routed_token_kernel<true><<<token_grid,256,0,stream>>>(tokens,hidden,input,ids,scales,packed,sf);
+  else
+   quantize_routed_token_kernel<false><<<token_grid,256,0,stream>>>(tokens,hidden,input,ids,scales,packed,sf);
  } else {
   quantize_routed_kernel<<<grid,256,0,stream>>>(tokens,8,hidden,input,ids,scales,packed,sf);
  }

@@ -530,15 +530,19 @@ fn qwen35_gdn_prefill_impl(
                 QWEN35_GDN_VALUE_HEADS,
                 QWEN35_GDN_EPSILON,
             )?;
-            let seqlens = Tensor::from_i32(
-                vec![2],
-                &[
-                    0,
-                    i32::try_from(cake_tokens)
-                        .map_err(|_| invalid("Qwen3.5 GDN prompt exceeds i32"))?,
-                ],
-            )?;
-            transfers::copy_cpu_to_cuda_on_stream(ctx, seqlens, cake.cu_seqlens)?;
+            // Generate the two offsets on the consumer stream. A pageable
+            // host upload would synchronize the stream at every GDN layer.
+            let offsets = tensor_storage(ctx, cake.cu_seqlens, DType::I32, &[2])?;
+            let end = i32::try_from(cake_tokens)
+                .map_err(|_| invalid("Qwen3.5 GDN prompt exceeds i32"))?;
+            unsafe {
+                crate::ffi::check_cuda(crate::ffi::abi::gdn::apxinf_gdn_single_sequence_offsets(
+                    offsets.ptr(),
+                    end,
+                    ctx.stream().handle(),
+                ))
+                .map_err(Error::Cuda)?;
+            }
             gdn_prefill(
                 ctx,
                 &q16,
