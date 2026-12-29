@@ -8,10 +8,10 @@
 //! * Prepared (`Plan`): one fixed token structure (image layout, prefill segments, number of visible
 //!   context rows). The plan owns every device buffer the computation touches: the uint8 image buffer,
 //!   the BF16 noise buffer (+ its F32 staging buffer for host-supplied noise), the token / context-row
-//!   tables, the F32 output, and an `ExecutionSession` arena that backs every intermediate tensor and
-//!   keeps the prepared native executions. Normally the whole
-//!   `vision -> connector -> VLM -> adapter -> 10 flow steps -> publish` traversal is captured as ONE
-//!   CUDA graph; each request rewrites the buffer contents in place and replays it. A plan built with
+//!   tables, the F32 output, and the workspace and prepared executions for its traversal.
+//!   Graph replay uses a parent of independent VLM and expert children for the admitted SM110
+//!   profiles, or a whole-model capture for other profiles. Each request rewrites the input
+//!   buffers in place and replays the graph. A plan built with
 //!   `ExecutionPolicy::Eager` (and the fallback plan of `PreferGraph`) is *prepared eager*: the same
 //!   buffers and session, no capture; each request rewrites the buffers and the host enqueues the same
 //!   traversal on the prepared executions, with one synchronization at the end. The traversal is
@@ -26,6 +26,7 @@ use apxinf_core::{DType, Error, NormalGenerator, Result, Shape, Tensor};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use super::graph::{capture_segmented, prepare_and_drain, probe_high_water, MIB};
 use super::runner::{invalid, ModelRunner};
 
 /// Persistent per-runner state of the eager path: the BF16 `[horizon, width]` noise the generator writes.
@@ -96,44 +97,16 @@ impl ModelRunner {
 
         // Publish independent device storage: the result never aliases a scratch buffer.
         let mut out = alloc_tensor(&self.ctx, vec![horizon, width], DType::F32)?;
-        self.model.forward(&rgb, &plan, &noise, &mut out)?;
-        self.ctx.synchronize().map_err(Error::Cuda)?;
+        prepare_and_drain(&self.ctx, || self.model.forward(&rgb, &plan, &noise, &mut out))?;
         Ok(Action::new(out))
     }
 }
 
 // ----------------------------------------------------------------------------- prepared plan
 
-const MIB: usize = 1 << 20;
 // The fixed profile's measured real arena fits below 256 MiB on the validation
 // prompts. Longer prompts can retry, up to the previous fixed 3 GiB allocation.
 const PROBE_CAPACITIES: [usize; 5] = [256 * MIB, 512 * MIB, 1024 * MIB, 2048 * MIB, 3072 * MIB];
-
-/// Drain work even on failure: the traversal may have enqueued kernels that
-/// still refer to this session's allocations or the plan's stable buffers.
-fn prepare_and_drain(ctx: &CudaContext, prepare: impl FnOnce() -> Result<()>) -> Result<()> {
-    let result = prepare();
-    ctx.synchronize().map_err(Error::Cuda)?;
-    result
-}
-
-fn probe_high_water(
-    ctx: &CudaContext,
-    capacities: &[usize],
-    prepare: impl Fn(&ExecutionSession) -> Result<()>,
-) -> Result<(usize, usize)> {
-    for (i, &capacity) in capacities.iter().enumerate() {
-        let probe = ExecutionSession::with_capacity(capacity, ctx.device_id())?;
-        match prepare_and_drain(ctx, || prepare(&probe)) {
-            Ok(()) => return Ok((probe.used(), capacity)),
-            Err(Error::WorkspaceExhausted { .. }) if i + 1 < capacities.len() => {
-                // The stream was drained; the failed session is dropped before retrying.
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    unreachable!("probe requires at least one capacity")
-}
 
 #[cfg(test)]
 thread_local! {
@@ -146,14 +119,16 @@ pub(in crate::cuda_molmoact2) fn inject_capture_failure(on: bool) {
     INJECT_CAPTURE_FAILURE.with(|flag| flag.set(on));
 }
 
-/// One prepared profile: fixed token structure, stable buffers, a workspace arena and the prepared
-/// executions, plus (normally) the captured graph. `run` binds a request's inputs in place and executes
-/// (graph replay, or the host-enqueued traversal when there is no graph); it never captures, tunes or
-/// allocates workspace.
+enum PreparedExecution {
+    Graph(CapturedGraph),
+    Eager(ExecutionSession),
+}
+
+/// One prepared profile: fixed token structure, stable buffers and prepared executions.
+/// `run` binds inputs in place and executes without capturing, tuning or allocating workspace.
 pub(in crate::cuda_molmoact2) struct Plan {
     // Dropped first: the graph references every buffer below.
-    graph: Option<CapturedGraph>,
-    session: ExecutionSession,
+    execution: PreparedExecution,
     plan: RequestPlan,
     structure: HostPlan,
     rgb: CudaBuffer,
@@ -214,42 +189,64 @@ impl Plan {
             model.forward(&rgb, &plan, &noise, &mut out)
         };
 
-        // 1. Probe only the arena high-water mark; no prepared resources are kept.
-        let (high_water, _probe_bytes) = probe_high_water(&ctx, capacities, |probe| {
-            prepare_with_session(probe, traverse)
-        })?;
-        let arena_bytes = (high_water + high_water / 8 + 16 * MIB).next_multiple_of(MIB);
-
-        // 2. The real arena: prepare (native GEMM / attention executions) then capture the same traversal.
-        let session = ExecutionSession::with_capacity(arena_bytes, device)?;
-        prepare_and_drain(&ctx, || prepare_with_session(&session, traverse))?;
-
-        // The captured traversal; tests can make it fail to exercise the capture-failure paths.
-        let capture_body = || {
-            with_session(&session, || {
-                #[cfg(test)]
-                if INJECT_CAPTURE_FAILURE.with(std::cell::Cell::get) {
-                    return Err(Error::Other("injected capture failure".into()));
-                }
-                traverse()
-            })
+        let capture_injected = || {
+            #[cfg(test)]
+            { INJECT_CAPTURE_FAILURE.with(std::cell::Cell::get) }
+            #[cfg(not(test))]
+            { false }
         };
-        let (graph, fallback_reason) = match policy {
-            ExecutionPolicy::Eager => (None, None),
-            ExecutionPolicy::RequireGraph => (Some(capture(&ctx, capture_body)?), None),
-            ExecutionPolicy::PreferGraph => match capture(&ctx, capture_body) {
-                Ok(graph) => (Some(graph), None),
-                Err(error) => {
-                    eprintln!("[apxinf] MolmoAct2 graph capture unavailable, using eager: {error}");
-                    (None, Some(error.to_string()))
+        let segmented = if !matches!(policy, ExecutionPolicy::Eager)
+            && !capture_injected()
+            && model.supports_segmented_graph(&plan)
+        {
+            match capture_segmented(&model, &ctx, &rgb, &plan, &noise, &out, capacities) {
+                Ok(result) => {
+                    eprintln!("[apxinf] MolmoAct2 using segmented CUDA Graph");
+                    Some(result)
                 }
-            },
+                Err(error) => {
+                    eprintln!("[apxinf] MolmoAct2 segmented capture unavailable, using whole-model capture: {error}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let (execution, fallback_reason, _probe_bytes) = if let Some((graph, probe_bytes)) = segmented {
+            (PreparedExecution::Graph(graph), None, probe_bytes)
+        } else {
+            let (high_water, probe_bytes) = probe_high_water(&ctx, capacities, |probe| {
+                prepare_with_session(probe, traverse)
+            })?;
+            let arena_bytes = (high_water + high_water / 8 + 16 * MIB).next_multiple_of(MIB);
+            let session = ExecutionSession::with_capacity(arena_bytes, device)?;
+            prepare_and_drain(&ctx, || prepare_with_session(&session, traverse))?;
+            let capture_body = || {
+                with_session(&session, || {
+                    if capture_injected() {
+                        return Err(Error::Other("injected capture failure".into()));
+                    }
+                    traverse()
+                })
+            };
+            let (execution, fallback_reason) = match policy {
+                ExecutionPolicy::Eager => (PreparedExecution::Eager(session), None),
+                ExecutionPolicy::RequireGraph => (PreparedExecution::Graph(capture(&ctx, capture_body)?), None),
+                ExecutionPolicy::PreferGraph => match capture(&ctx, capture_body) {
+                    Ok(graph) => (PreparedExecution::Graph(graph), None),
+                    Err(error) => {
+                        eprintln!("[apxinf] MolmoAct2 graph capture unavailable, using eager: {error}");
+                        (PreparedExecution::Eager(session), Some(error.to_string()))
+                    }
+                },
+            };
+            (execution, fallback_reason, probe_bytes)
         };
         ctx.synchronize().map_err(Error::Cuda)?;
+        model.report_vlm_ffn(&plan);
         let spec = sample.observation.inference_spec();
         Ok(Self {
-            graph,
-            session,
+            execution,
             plan,
             structure: host,
             rgb,
@@ -276,7 +273,12 @@ impl Plan {
     }
 
     pub fn is_graph(&self) -> bool {
-        self.graph.is_some()
+        matches!(self.execution, PreparedExecution::Graph(_))
+    }
+
+    #[cfg(test)]
+    pub(super) fn vlm_ffn_selection(&self) -> (usize, usize) {
+        self.plan.vlm_ffn_selection()
     }
 
     /// Bind the request's inputs into the plan's stable buffers and execute. `host` is the analysis of
@@ -313,11 +315,11 @@ impl Plan {
                 self.generator.try_borrow_mut().map_err(|_| invalid("plan is already running"))?.generate(rng)?;
             }
         }
-        match &self.graph {
-            Some(graph) => graph.replay()?,
-            None => {
+        match &self.execution {
+            PreparedExecution::Graph(graph) => graph.replay()?,
+            PreparedExecution::Eager(session) => {
                 let mut out = self.out.clone();
-                with_session(&self.session, || self.model.forward(&self.rgb, &self.plan, &self.noise, &mut out))?;
+                with_session(session, || self.model.forward(&self.rgb, &self.plan, &self.noise, &mut out))?;
             }
         }
         #[cfg(test)]
@@ -354,7 +356,7 @@ impl PreparedInference for Plan {
 
     fn status(&self) -> PreparationStatus {
         PreparationStatus::Ready {
-            mode: if self.graph.is_some() { ExecutionMode::Graph } else { ExecutionMode::Eager },
+            mode: if matches!(self.execution, PreparedExecution::Graph(_)) { ExecutionMode::Graph } else { ExecutionMode::Eager },
             fallback_reason: self.fallback_reason.clone(),
         }
     }
@@ -390,7 +392,7 @@ mod tests {
         assert!(matches!(probe_high_water(&ctx, &[256], alloc),
             Err(Error::WorkspaceExhausted { required: 512, capacity: 256 })));
         assert_eq!(attempts.get(), 3);
-        let error = probe_high_water(&ctx, &[256, 512], |_| {
+        let error = probe_high_water::<()>(&ctx, &[256, 512], |_| {
             attempts.set(attempts.get() + 1);
             Err(Error::Cuda("injected CUDA error".into()))
         });

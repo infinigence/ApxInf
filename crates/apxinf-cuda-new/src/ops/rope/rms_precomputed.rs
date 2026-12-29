@@ -95,3 +95,59 @@ pub fn rms_norm_apply_precomputed(
         ))
     }
 }
+
+/// Weighted RMS and half-split RoPE with BF16 rounding after each stage.
+/// Input and trigonometric tensors are contiguous BF16 [head_rows, 128].
+/// Declines unaligned operands without launching; output must not overlap any input.
+pub fn staged_rms_rope_128(
+    ctx: &CudaContext,
+    input: &Tensor,
+    weight: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    epsilon: f32,
+    output: &Tensor,
+) -> Result<bool> {
+    use crate::{ffi::raw::cuda_runtime as raw, workspace};
+    use apxinf_core::Error;
+    let &[rows, 128] = input.shape().dims() else {
+        return Err(invalid("staged RMS RoPE requires [head_rows, 128]"));
+    };
+    let row_count = i32::try_from(rows).map_err(|_| invalid("staged RMS RoPE row count exceeds range"))?;
+    if rows == 0 || !epsilon.is_finite() || epsilon <= 0.0 || weight.shape().dims() != [128]
+        || [cos, sin, output].iter().any(|t| t.shape() != input.shape())
+    {
+        return Err(invalid("invalid staged RMS RoPE operand or epsilon"));
+    }
+    let count = rows.checked_mul(128).ok_or_else(|| invalid("staged RMS RoPE size overflow"))?;
+    let input = tensor_storage(ctx, input, DType::BF16, count)?;
+    let weight = tensor_storage(ctx, weight, DType::BF16, 128)?;
+    let cos = tensor_storage(ctx, cos, DType::BF16, count)?;
+    let sin = tensor_storage(ctx, sin, DType::BF16, count)?;
+    let output = tensor_storage(ctx, output, DType::BF16, count)?;
+    let out_ptr = output.ptr() as usize;
+    let operands = [&input, &weight, &cos, &sin];
+    for tensor in operands {
+        let ptr = tensor.ptr() as usize;
+        if ptr < out_ptr.saturating_add(output.len()) && out_ptr < ptr.saturating_add(tensor.len()) {
+            return Err(invalid("staged RMS RoPE output overlaps input"));
+        }
+    }
+    if operands.into_iter().chain([&output]).any(|b| b.ptr() as usize % 16 != 0) {
+        return Ok(false);
+    }
+    let stream = ctx.stream();
+    workspace::validate_capture_target(ctx.device_id(), stream.handle() as usize)?;
+    for tensor in operands.into_iter().chain([&output]) {
+        workspace::retain_buffer(&tensor.retained_for_execution());
+    }
+    if workspace::is_measurement() {
+        return Ok(true);
+    }
+    stream.with_current_device(|| unsafe {
+        raw::check_cuda(abi::apxinf_norm_staged_rms_rope_128(
+            input.ptr(), weight.ptr(), cos.ptr(), sin.ptr(), output.ptr(), row_count, epsilon, stream.handle(),
+        ))
+    }).map_err(Error::Cuda)?;
+    Ok(true)
+}

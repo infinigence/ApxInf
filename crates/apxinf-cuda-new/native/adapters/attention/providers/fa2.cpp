@@ -16,6 +16,9 @@ int fa2_bf16_decode_splitkv(const void* q, const void* k, const void* v,
                            void* output, void* workspace, int key_tokens,
                            float softmax_scale, cudaStream_t stream);
 
+int fa2_bf16_short_kv(const void* q, const void* k, const void* v,
+                       void* output, void* softmax_lse, int batch,
+                       float softmax_scale, cudaStream_t stream);
 int fa2_bf16(const void* q, const void* k, const void* v, void* output,
              void* softmax_lse, int batch, int query_tokens, int key_tokens,
              int query_heads, int kv_heads, int head_dim, float softmax_scale,
@@ -346,6 +349,16 @@ cudaError_t launch_fa2_segmented(Execution& execution) {
 void destroy_fa2_segmented(Execution& execution) noexcept {
   delete static_cast<Fa2SegmentedState*>(execution.provider_state);
   execution.provider_state = nullptr;
+}
+
+cudaError_t launch_fa2_short_kv(Execution& execution) {
+  auto* state = static_cast<Fa2State*>(execution.provider_state);
+  const auto& bindings = execution.bindings;
+  return static_cast<cudaError_t>(
+      apxinf::cuda_new::cutlass_ops::fa2_bf16_short_kv(
+          bindings.query, bindings.key, bindings.value, bindings.output,
+          state->softmax_lse, static_cast<int>(execution.spec.batch),
+          bindings.scale, static_cast<cudaStream_t>(bindings.stream)));
 }
 
 cudaError_t launch_fa2(Execution& execution) {

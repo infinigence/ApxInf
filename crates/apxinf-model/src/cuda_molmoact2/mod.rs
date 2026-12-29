@@ -4,9 +4,9 @@
 //! the 36 per-layer K/V tensors, a context adapter projects them for the action expert, and the expert
 //! runs ten forward Euler flow steps. The family is selected as `molmoact2` (`cuda_molmoact2`) and
 //! returns normalized padded actions `[10, 32]`; the Python policy owns the prompt, the image resize,
-//! state discretization and the physical action units. By default one captured whole-model CUDA graph runs
-//! the traversal (prepared eager execution, the same traversal enqueued from the host, stays selectable); see
-//! `doc/molmoact2.md`.
+//! state discretization and the physical action units. The default path replays a CUDA graph, with
+//! segmented capture on admitted profiles. Prepared eager execution stays selectable.
+//! See `doc/molmoact2.md`.
 
 #[cfg(feature = "cuda")]
 mod backend;

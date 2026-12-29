@@ -268,3 +268,12 @@ device_work_abi! {
         bindings: *const RmsPrecomputedBindings,
     ) -> i32;
 }
+
+use crate::ffi::raw::cuda_runtime as raw;
+
+device_work_abi! {
+    pub(crate) fn apxinf_norm_staged_rms_rope_128(
+        input: *const c_void, weight: *const c_void, cos: *const c_void, sin: *const c_void,
+        output: *mut c_void, rows: i32, eps: f32, stream: raw::cudaStream_t,
+    ) -> raw::cudaError_t;
+}

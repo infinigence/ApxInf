@@ -258,6 +258,33 @@ fn rms_rope_packed_special_values_match_unfused_bits() {
     assert_eq!(read(&x), read(&expected));
 }
 
+#[test]
+fn staged_rms_rope_preserves_virtual_layout_without_device_work() {
+    use crate::ops::rope::staged_rms_rope_128;
+    use crate::ExecutionSession;
+
+    let _guard = crate::CUDA_TEST_LOCK.lock().unwrap();
+    let ctx = CudaContext::new(0).unwrap();
+    let input = tensor(&[2, 128], &[1.0; 256], DType::BF16, 0);
+    let weight = tensor(&[128], &[1.0; 128], DType::BF16, 0);
+    let cos = tensor(&[2, 128], &[1.0; 256], DType::BF16, 0);
+    let sin = tensor(&[2, 128], &[0.0; 256], DType::BF16, 0);
+    let mut session = ExecutionSession::with_virtual_capacity(4096).unwrap();
+    let output = session
+        .prepare_right_sized(ctx.device_id(), |session| {
+            session.prepare(|| {
+                let out = ctx.allocate_output(input.shape().clone(), DType::BF16)?;
+                // The native ABI rejects synthetic addresses. The measured traversal
+                // must still select this same fast path and record the output slice.
+                assert!(staged_rms_rope_128(&ctx, &input, &weight, &cos, &sin, 1e-6, &out)?);
+                Ok(out)
+            })
+        })
+        .unwrap();
+    ctx.synchronize().unwrap();
+    assert_eq!(read(&output), vec![bf16::ONE.to_bits(); 256]);
+}
+
 /// A session-arena activation passed to the fused RMSNorm+RoPE must not stay leased after the call during capture: preparation
 /// frees it at once and reuses its block, so a lease kept by capture shifts every later arena allocation and the prepared
 /// executions that bind those addresses miss.

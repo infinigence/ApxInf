@@ -180,6 +180,13 @@ pub type cudaGraphExec_t = *mut c_void;
 
 extern "C" {
     pub fn cudaGraphCreate(graph: *mut cudaGraph_t, flags: u32) -> cudaError_t;
+    pub fn cudaGraphAddChildGraphNode(
+        node: *mut cudaGraphNode_t,
+        graph: cudaGraph_t,
+        dependencies: *const cudaGraphNode_t,
+        dependency_count: usize,
+        child: cudaGraph_t,
+    ) -> cudaError_t;
     pub fn apxinf_graph_switch_handle(graph: cudaGraph_t, handle: *mut u64) -> cudaError_t;
     pub fn apxinf_graph_capture_into(stream: cudaStream_t, graph: cudaGraph_t) -> cudaError_t;
     pub fn apxinf_graph_switch_select(

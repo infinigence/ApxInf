@@ -341,6 +341,7 @@ impl<K: Eq + Hash + 'static, V: Any> ExecutionCache for TypedExecutionCache<K, V
 struct ExecutionSessionInner {
     workspace: Rc<GraphWorkspace>,
     scratch: ProviderWorkspace,
+    require_provider_scratch: bool,
     caches: RefCell<HashMap<TypeId, Box<dyn ExecutionCache>>>,
     generation: Cell<u64>,
     retire_stale_bindings: bool,
@@ -405,6 +406,14 @@ impl ExecutionSession {
         GraphWorkspace::new(capacity_bytes, device).map(Self::new)
     }
 
+    /// Create a session whose provider scratch is private to the session and
+    /// must be bound successfully. Use this for concurrently replayable children.
+    pub fn with_isolated_provider_scratch(capacity_bytes: usize, device: usize) -> Result<Self> {
+        let mut session = Self::with_capacity(capacity_bytes, device)?;
+        Rc::get_mut(&mut session.inner).expect("new session is unique").require_provider_scratch = true;
+        Ok(session)
+    }
+
     /// Like [`Self::new`], but preparation pins arena blocks for the length of
     /// its traversal exactly as capture does.
     ///
@@ -447,6 +456,7 @@ impl ExecutionSession {
             inner: Rc::new(ExecutionSessionInner {
                 workspace: Rc::new(workspace),
                 scratch,
+                require_provider_scratch: false,
                 caches: RefCell::new(HashMap::new()),
                 generation: Cell::new(0),
                 retire_stale_bindings: false,
@@ -996,8 +1006,8 @@ pub(crate) fn output_buffer_tail_zeroed(
 /// Callers reach this after native prepare already allocated working private
 /// scratch, so sharing is an optimization rather than a requirement. If the
 /// shared block itself cannot be allocated for lack of device memory, this
-/// returns `None` and the execution keeps its private scratch instead of
-/// failing prepare; any other allocation error still propagates.
+/// returns `None` for serial sessions. An isolated session requires a scratch
+/// binding because some providers use stream-shared default allocations.
 pub(crate) fn provider_scratch(
     ctx: &crate::CudaContext,
     bytes: usize,
@@ -1023,6 +1033,9 @@ pub(crate) fn provider_scratch(
             let Some(buffer) =
                 CudaBuffer::try_alloc(capacity, ctx.device_id()).map_err(Error::Cuda)?
             else {
+                if inner.require_provider_scratch {
+                    return Err(Error::Cuda(format!("cannot allocate {capacity} bytes of isolated provider scratch")));
+                }
                 return Ok(None);
             };
             scratch.insert(key, buffer);

@@ -369,6 +369,55 @@ fn attention_sm100_fmha_candidate_matches_reference() {
 }
 
 #[test]
+fn attention_bf16_short_kv_matches_fa2_in_eager_and_graph() {
+    let ctx = CudaContext::new(0).unwrap();
+    let (batch, heads, dim) = (392, 16, 72);
+    let (q_shape, kv_shape) = (vec![batch, 1, heads, dim], vec![batch, 4, heads, dim]);
+    let data = |len, seed| {
+        let mut state = seed;
+        (0..len)
+            .map(|_| {
+                state = u32::wrapping_add(u32::wrapping_mul(state, 1664525), 1013904223);
+                ((state >> 23) as f32 - 256.0) / 128.0
+            })
+            .collect::<Vec<_>>()
+    };
+    let q_len = batch * heads * dim;
+    let query = tensor(0, q_shape.clone(), &data(q_len, 1));
+    let key = tensor(0, kv_shape.clone(), &data(4 * q_len, 2));
+    let value = tensor(0, kv_shape, &data(4 * q_len, 3));
+    let mut output = zeros_tensor(0, q_shape, DType::BF16);
+    let mut bits = |numerics| {
+        let mut args = AttentionArgs::new(&query, &key, &value, &mut output);
+        args.numerics = numerics;
+        args.policy.online_tune = false;
+        args.policy.cache_dir = Some(String::new());
+        let normalized = super::attention_contracts::normalize(&ctx, args).unwrap();
+        let execution = super::attention_execution::prepare(&ctx, normalized).unwrap();
+        execution.enqueue_for_test().unwrap();
+        ctx.synchronize().unwrap();
+        let eager: Vec<_> = values(&output).into_iter().map(f32::to_bits).collect();
+        let graph = crate::capture(&ctx, || execution.enqueue_for_test()).unwrap();
+        crate::CudaBuffer::from_tensor(&output)
+            .unwrap()
+            .zero_async(ctx.stream())
+            .unwrap();
+        graph.replay().unwrap();
+        ctx.synchronize().unwrap();
+        let replay: Vec<_> = values(&output).into_iter().map(f32::to_bits).collect();
+        assert_eq!(eager, replay, "{}", execution.summary());
+        (execution.summary().to_owned(), eager)
+    };
+    let (stock, expected) = bits(AttentionNumerics::Stable);
+    let (selected, actual) = bits(AttentionNumerics::Flexible);
+    eprintln!("short-KV baseline: {stock}; selected: {selected}");
+    assert!(stock.starts_with("flash-attention-2 "), "{stock}");
+    assert!(selected.starts_with("flash-attention-2-short-kv ") || selected == stock, "{selected}");
+    let mismatch = expected.iter().zip(&actual).position(|(a, b)| a != b);
+    assert_eq!(mismatch, None, "short-KV output must match stock FA2 bits");
+}
+
+#[test]
 fn attention_f16_vision_recipe_miss_uses_fa2_and_matches_reference() {
     let ctx = CudaContext::new(0).unwrap();
     let (batch, tokens, heads, head_dim) = (1, 256, 16, 72);
