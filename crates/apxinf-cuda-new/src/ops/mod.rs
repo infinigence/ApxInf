@@ -131,6 +131,7 @@ pub use quantization::{
     QuantizationArgs, QuantizationSemantic, ScaleLayout,
 };
 pub use qwen35_attention::{
+    qwen35_prepare_text_decode_f16,
     decode_cache_element, encode_cache_element, qwen35_attention_draft_cache,
     qwen35_attention_reference, qwen35_attention_static_cache, qwen35_decode_attention, qwen35_decode_attention_append,
     qwen35_draft_attention_workspace_elements, qwen35_dynamic_decode_attention,

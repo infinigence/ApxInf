@@ -819,6 +819,20 @@ unsafe extern "C" {
         epsilon: f32,
         stream: CudaStream,
     ) -> i32;
+    pub(crate) fn apxinf_qwen35_decode_conv_norm_gates(
+        window: *mut c_void,
+        input: *const c_void,
+        weights: *const c_void,
+        output: *mut c_void,
+        a: *const c_void,
+        b: *const c_void,
+        a_log: *const c_void,
+        bias: *const c_void,
+        decay: *mut c_void,
+        beta: *mut c_void,
+        epsilon: f32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn apxinf_gdn_single_sequence_offsets(
         offsets: *mut c_void,
         tokens: i32,

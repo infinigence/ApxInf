@@ -193,6 +193,22 @@ pub(crate) struct F16AppendDecodeBindings {
 }
 
 unsafe extern "C" {
+    pub(crate) fn apxinf_qwen35_prepare_text_decode_scalar_f16(
+        qg: *const c_void,
+        key: *const c_void,
+        value: *const c_void,
+        q_weight: *const c_void,
+        k_weight: *const c_void,
+        position: i32,
+        query: *mut c_void,
+        gate: *mut c_void,
+        k_cache: *mut c_void,
+        v_cache: *mut c_void,
+        offset: usize,
+        epsilon: f32,
+        theta: f32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn apxinf_qwen35_f16_append_supported(device: i32, supported: *mut i32) -> i32;
     pub(crate) fn apxinf_qwen35_f16_append_decode_attention(
         runtime: Runtime,

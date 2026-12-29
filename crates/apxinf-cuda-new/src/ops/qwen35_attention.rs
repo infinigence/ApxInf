@@ -1270,6 +1270,65 @@ pub fn qwen35_suffix_fmha(
     ))
 }
 
+/// Single-row FP16 attention preparation. The cache offset is independent of
+/// the RoPE position, which may be compressed after a multimodal prefix.
+#[allow(clippy::too_many_arguments)]
+pub fn qwen35_prepare_text_decode_f16(
+    ctx: &CudaContext,
+    qg: &Tensor,
+    key: &Tensor,
+    value: &Tensor,
+    q_weight: &Tensor,
+    k_weight: &Tensor,
+    position: i32,
+    query: &Tensor,
+    gate: &Tensor,
+    cache: Qwen35Fp16KvCache<'_>,
+    offset: usize,
+    theta: f32,
+) -> Result<()> {
+    let shape = cache.key.shape().dims();
+    let capacity = match shape {
+        [blocks, 128, 2, 256] => blocks.checked_mul(128),
+        [tokens, 2, 256] => Some(*tokens),
+        _ => None,
+    }
+    .ok_or_else(|| invalid("invalid FP16 decode cache shape"))?;
+    if position < 0 || offset >= capacity || !theta.is_finite() || theta <= 0.0 {
+        return Err(invalid("invalid FP16 decode position, offset or theta"));
+    }
+    let qg = tensor_storage(ctx, qg, DType::F16, &[1, 8192])?;
+    let k = tensor_storage(ctx, key, DType::F16, &[1, 512])?;
+    let v = tensor_storage(ctx, value, DType::F16, &[1, 512])?;
+    let qw = tensor_storage(ctx, q_weight, DType::F16, &[256])?;
+    let kw = tensor_storage(ctx, k_weight, DType::F16, &[256])?;
+    let q = tensor_storage(ctx, query, DType::F16, &[1, 16, 256])?;
+    let g = tensor_storage(ctx, gate, DType::F16, &[1, 16, 256])?;
+    let kc = tensor_storage(ctx, cache.key, DType::F16, shape)?;
+    let vc = tensor_storage(ctx, cache.value, DType::F16, shape)?;
+    let inputs = [&qg, &k, &v, &qw, &kw];
+    let outputs = [&q, &g, &kc, &vc];
+    validate_disjoint(&inputs, &outputs)?;
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
+    let stream = ctx.stream().handle();
+    crate::workspace::validate_capture_target(ctx.device_id(), stream as usize)?;
+    if crate::workspace::is_capturing() {
+        for buffer in inputs.into_iter().chain(outputs) {
+            crate::workspace::retain_buffer(buffer);
+        }
+    }
+    unsafe {
+        crate::ffi::check_cuda(abi::apxinf_qwen35_prepare_text_decode_scalar_f16(
+            qg.ptr(), k.ptr(), v.ptr(), qw.ptr(), kw.ptr(), position,
+            q.ptr(), g.ptr(), kc.ptr(), vc.ptr(), offset,
+            QWEN35_ATTENTION_RMS_EPSILON, theta, stream,
+        ))
+        .map_err(Error::Cuda)
+    }
+}
+
 fn validate_disjoint(inputs: &[&CudaBuffer], outputs: &[&CudaBuffer]) -> Result<()> {
     for (i, output) in outputs.iter().enumerate() {
         if inputs.iter().any(|input| storage_overlaps(input, output))

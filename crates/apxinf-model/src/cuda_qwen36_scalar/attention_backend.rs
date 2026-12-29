@@ -496,10 +496,28 @@ impl FullAttentionBackend for Qwen35Fp8AttentionBackend {
         )?;
         let image_positions = self.image_positions.clone();
         let scratch = self.scratch(ctx, tokens, cache.capacity, request.phase)?;
-        if let Some(plan) = image_positions.as_ref() {
-            scratch.ensure_image_positions(ctx, request.start_position, plan)?;
+        // Text decode uses one identical coordinate for all three axes.
+        // Pass it as a kernel argument so no position upload is needed.
+        // After an image prefix, the effective position can differ from the
+        // physical KV offset. Preserve the full plan for image prompt rows.
+        let decode_position = if request.phase == DecoderPhase::Decode
+            && tokens == 1
+            && storage == DType::F16
+            && cache.dtype == Qwen35KvCacheDType::Fp16
+        {
+            match image_positions.as_ref() {
+                Some(plan) => plan.text_continuation_start(request.start_position, tokens)?,
+                None => Some(request.start_position),
+            }
         } else {
-            scratch.ensure_text_positions(ctx, request.start_position)?;
+            None
+        };
+        if decode_position.is_none() {
+            if let Some(plan) = image_positions.as_ref() {
+                scratch.ensure_image_positions(ctx, request.start_position, plan)?;
+            } else {
+                scratch.ensure_text_positions(ctx, request.start_position)?;
+            }
         }
         let profile_attention = tokens == super::MAX_BATCH_ROWS
             && std::env::var_os("APXINF_QWEN35_ATTENTION_TIMING").is_some();
@@ -633,162 +651,183 @@ impl FullAttentionBackend for Qwen35Fp8AttentionBackend {
             return result;
         }
 
-        // ---- Decomposed pre/post processing (shared with old scalar path) ----
-        // Split fused query+gate → query / gate [tokens, Q_HEADS, HEAD_DIM]
-        let q_fused = view(
-            &scratch.projected_query_gate,
-            vec![
-                tokens,
-                ops::QWEN35_ATTENTION_Q_HEADS,
-                2 * ops::QWEN35_ATTENTION_HEAD_DIM,
-            ],
-            storage,
-        )?;
-        let split_normalized = storage == DType::F16 && tokens > 4;
-        if split_normalized {
-            ops::attention::split_query_and_gate_norm_f16(ctx, &q_fused,
-                &request.weights.q_norm, &scratch.query, &scratch.gate,
-                ops::QWEN35_ATTENTION_RMS_EPSILON)?;
-        } else {
-            ops::split_query_and_gate(ctx, &q_fused, &scratch.query, &scratch.gate)?;
-        }
-
-        // Head RMSNorm: the kernel wants [rows, head_dim], so flatten the head
-        // dimension before calling, then use the 3D views for the RoPE that
-        // follows.
-        let q_2d = view(
-            &scratch.query,
-            vec![
-                tokens * ops::QWEN35_ATTENTION_Q_HEADS,
-                ops::QWEN35_ATTENTION_HEAD_DIM,
-            ],
-            storage,
-        )?;
-        if !split_normalized {
-            ops::head_rms_norm(
+        if let Some(position) = decode_position {
+            let position = i32::try_from(position)
+                .map_err(|_| invalid("Qwen3.5 decode position exceeds i32"))?;
+            ops::qwen35_prepare_text_decode_f16(
                 ctx,
-                &q_2d,
+                &scratch.projected_query_gate,
+                &scratch.projected_key,
+                &scratch.projected_value,
                 &request.weights.q_norm,
-                ops::QWEN35_ATTENTION_RMS_EPSILON,
+                &request.weights.k_norm,
+                position,
+                &scratch.query,
+                &scratch.gate,
+                ops::Qwen35Fp16KvCache {
+                    key: &cache.key,
+                    value: &cache.value,
+                },
+                request.start_position,
+                rope_theta,
             )?;
-        }
+        } else {
+            // ---- Decomposed pre/post processing (shared with old scalar path) ----
+            // Split fused query+gate → query / gate [tokens, Q_HEADS, HEAD_DIM]
+            let q_fused = view(
+                &scratch.projected_query_gate,
+                vec![
+                    tokens,
+                    ops::QWEN35_ATTENTION_Q_HEADS,
+                    2 * ops::QWEN35_ATTENTION_HEAD_DIM,
+                ],
+                storage,
+            )?;
+            let split_normalized = storage == DType::F16 && tokens > 4;
+            if split_normalized {
+                ops::attention::split_query_and_gate_norm_f16(ctx, &q_fused,
+                    &request.weights.q_norm, &scratch.query, &scratch.gate,
+                    ops::QWEN35_ATTENTION_RMS_EPSILON)?;
+            } else {
+                ops::split_query_and_gate(ctx, &q_fused, &scratch.query, &scratch.gate)?;
+            }
 
-        let key_heads = view(
-            &scratch.projected_key,
-            vec![
-                tokens,
-                ops::QWEN35_ATTENTION_KV_HEADS,
-                ops::QWEN35_ATTENTION_HEAD_DIM,
-            ],
-            storage,
-        )?;
-        let key_2d = view(
-            &scratch.projected_key,
-            vec![
-                tokens * ops::QWEN35_ATTENTION_KV_HEADS,
-                ops::QWEN35_ATTENTION_HEAD_DIM,
-            ],
-            storage,
-        )?;
-        ops::head_rms_norm(
-            ctx,
-            &key_2d,
-            &request.weights.k_norm,
-            ops::QWEN35_ATTENTION_RMS_EPSILON,
-        )?;
-
-        if let Some(positions) = scratch.image_positions.as_ref() {
-            // BF16/general prefill needs all three axes, just like the fused FP8 paths.
-            for mut data in [scratch.query.clone(), key_heads.clone()] {
-                ops::multimodal_rope(
+            // Head RMSNorm: the kernel wants [rows, head_dim], so flatten the head
+            // dimension before calling, then use the 3D views for the RoPE that
+            // follows.
+            let q_2d = view(
+                &scratch.query,
+                vec![
+                    tokens * ops::QWEN35_ATTENTION_Q_HEADS,
+                    ops::QWEN35_ATTENTION_HEAD_DIM,
+                ],
+                storage,
+            )?;
+            if !split_normalized {
+                ops::head_rms_norm(
                     ctx,
-                    ops::MultimodalRopeArgs {
-                        data: &mut data,
-                        positions,
-                        rotary_dim: ops::QWEN35_ATTENTION_ROTARY_DIM,
-                        sections: [11, 11, 10],
-                        theta: rope_theta,
-                    },
+                    &q_2d,
+                    &request.weights.q_norm,
+                    ops::QWEN35_ATTENTION_RMS_EPSILON,
                 )?;
             }
-        } else {
-            // Partial RoPE (mRoPE) on query and key.
-            // `partial_rope` expects 1-D positions [tokens]; `ensure_text_positions`
-            // fills [3, tokens] for mRoPE, whose three channels are identical in
-            // text mode.  Take the first channel as a view.
-            let pos_bytes = tokens * DType::I32.size_in_bytes();
-            let positions_1d = CudaBuffer::from_tensor(&scratch.positions)
-                .map_err(Error::Cuda)?
-                .view(0, pos_bytes)
-                .map_err(Error::Cuda)?
-                .as_tensor(Shape::new(vec![tokens]), DType::I32)
-                .map_err(Error::Cuda)?;
-            ops::partial_rope(
-                ctx,
-                &scratch.query,
-                &positions_1d,
-                ops::QWEN35_ATTENTION_ROTARY_DIM,
-                rope_theta,
-            )?;
-            ops::partial_rope(
-                ctx,
-                &key_heads,
-                &positions_1d,
-                ops::QWEN35_ATTENTION_ROTARY_DIM,
-                rope_theta,
-            )?;
-        }
 
-        // ---- Append K/V using the selected runtime cache representation ----
-        let cache_dtype = cache.dtype.tensor_dtype();
-        let kv_elements = tokens * ops::QWEN35_ATTENTION_KV_WIDTH;
-        let kv_bytes = kv_elements * cache_dtype.size_in_bytes();
-        let cache_offset_bytes =
-            request.start_position * ops::QWEN35_ATTENTION_KV_WIDTH * cache_dtype.size_in_bytes();
-        let scales = cache.scales;
-        for (src, dst_tensor, key) in [
-            (&scratch.projected_key, &cache.key, true),
-            (&scratch.projected_value, &cache.value, false),
-        ] {
-            let src_view = CudaBuffer::from_tensor(src)
-                .map_err(Error::Cuda)?
-                .as_tensor(
-                    Shape::new(vec![tokens, ops::QWEN35_ATTENTION_KV_WIDTH]),
-                    storage,
-                )
-                .map_err(Error::Cuda)?;
-            let mut dst_view = CudaBuffer::from_tensor(dst_tensor)
-                .map_err(Error::Cuda)?
-                .view(cache_offset_bytes, kv_bytes)
-                .map_err(Error::Cuda)?
-                .as_tensor(
-                    Shape::new(vec![tokens, ops::QWEN35_ATTENTION_KV_WIDTH]),
-                    cache_dtype,
-                )
-                .map_err(Error::Cuda)?;
-            match cache.dtype {
-                Qwen35KvCacheDType::Bf16 => {
-                    transfers::copy_cuda_to_cuda(ctx, &src_view, &dst_view)?;
+            let key_heads = view(
+                &scratch.projected_key,
+                vec![
+                    tokens,
+                    ops::QWEN35_ATTENTION_KV_HEADS,
+                    ops::QWEN35_ATTENTION_HEAD_DIM,
+                ],
+                storage,
+            )?;
+            let key_2d = view(
+                &scratch.projected_key,
+                vec![
+                    tokens * ops::QWEN35_ATTENTION_KV_HEADS,
+                    ops::QWEN35_ATTENTION_HEAD_DIM,
+                ],
+                storage,
+            )?;
+            ops::head_rms_norm(
+                ctx,
+                &key_2d,
+                &request.weights.k_norm,
+                ops::QWEN35_ATTENTION_RMS_EPSILON,
+            )?;
+
+            if let Some(positions) = scratch.image_positions.as_ref() {
+                // BF16/general prefill needs all three axes, just like the fused FP8 paths.
+                for mut data in [scratch.query.clone(), key_heads.clone()] {
+                    ops::multimodal_rope(
+                        ctx,
+                        ops::MultimodalRopeArgs {
+                            data: &mut data,
+                            positions,
+                            rotary_dim: ops::QWEN35_ATTENTION_ROTARY_DIM,
+                            sections: [11, 11, 10],
+                            theta: rope_theta,
+                        },
+                    )?;
                 }
-                Qwen35KvCacheDType::Fp16 => {
-                    super::forward::copy_half_storage(ctx, &src_view, &dst_view)?
+            } else {
+                // Partial RoPE (mRoPE) on query and key.
+                // `partial_rope` expects 1-D positions [tokens]; `ensure_text_positions`
+                // fills [3, tokens] for mRoPE, whose three channels are identical in
+                // text mode.  Take the first channel as a view.
+                let pos_bytes = tokens * DType::I32.size_in_bytes();
+                let positions_1d = CudaBuffer::from_tensor(&scratch.positions)
+                    .map_err(Error::Cuda)?
+                    .view(0, pos_bytes)
+                    .map_err(Error::Cuda)?
+                    .as_tensor(Shape::new(vec![tokens]), DType::I32)
+                    .map_err(Error::Cuda)?;
+                ops::partial_rope(
+                    ctx,
+                    &scratch.query,
+                    &positions_1d,
+                    ops::QWEN35_ATTENTION_ROTARY_DIM,
+                    rope_theta,
+                )?;
+                ops::partial_rope(
+                    ctx,
+                    &key_heads,
+                    &positions_1d,
+                    ops::QWEN35_ATTENTION_ROTARY_DIM,
+                    rope_theta,
+                )?;
+            }
+
+            // ---- Append K/V using the selected runtime cache representation ----
+            let cache_dtype = cache.dtype.tensor_dtype();
+            let kv_elements = tokens * ops::QWEN35_ATTENTION_KV_WIDTH;
+            let kv_bytes = kv_elements * cache_dtype.size_in_bytes();
+            let cache_offset_bytes =
+                request.start_position * ops::QWEN35_ATTENTION_KV_WIDTH * cache_dtype.size_in_bytes();
+            for (src, dst_tensor, key) in [
+                (&scratch.projected_key, &cache.key, true),
+                (&scratch.projected_value, &cache.value, false),
+            ] {
+                let src_view = CudaBuffer::from_tensor(src)
+                    .map_err(Error::Cuda)?
+                    .as_tensor(
+                        Shape::new(vec![tokens, ops::QWEN35_ATTENTION_KV_WIDTH]),
+                        storage,
+                    )
+                    .map_err(Error::Cuda)?;
+                let mut dst_view = CudaBuffer::from_tensor(dst_tensor)
+                    .map_err(Error::Cuda)?
+                    .view(cache_offset_bytes, kv_bytes)
+                    .map_err(Error::Cuda)?
+                    .as_tensor(
+                        Shape::new(vec![tokens, ops::QWEN35_ATTENTION_KV_WIDTH]),
+                        cache_dtype,
+                    )
+                    .map_err(Error::Cuda)?;
+                match cache.dtype {
+                    Qwen35KvCacheDType::Bf16 => {
+                        transfers::copy_cuda_to_cuda(ctx, &src_view, &dst_view)?;
+                    }
+                    Qwen35KvCacheDType::Fp16 => {
+                        super::forward::copy_half_storage(ctx, &src_view, &dst_view)?
+                    }
+                    Qwen35KvCacheDType::Fp8 => {
+                        let scales = cache.scales.ok_or_else(|| {
+                            invalid(
+                                "Qwen3.6 FP8 KV cache requested without checkpoint calibration scales",
+                            )
+                        })?;
+                        let scale = if key { scales.key } else { scales.value };
+                        let mut args = ops::QuantizationArgs::new(
+                            ops::QuantizationSemantic::FixedScaleE4m3,
+                            &src_view,
+                            &mut dst_view,
+                        );
+                        args.scale = scale;
+                        ops::quantization(ctx, args)?;
+                    }
+                    Qwen35KvCacheDType::Fp8Dynamic => unreachable!("dynamic path returned above"),
                 }
-                Qwen35KvCacheDType::Fp8 => {
-                    let scales = scales.ok_or_else(|| {
-                        invalid(
-                            "Qwen3.6 FP8 KV cache requested without checkpoint calibration scales",
-                        )
-                    })?;
-                    let scale = if key { scales.key } else { scales.value };
-                    let mut args = ops::QuantizationArgs::new(
-                        ops::QuantizationSemantic::FixedScaleE4m3,
-                        &src_view,
-                        &mut dst_view,
-                    );
-                    args.scale = scale;
-                    ops::quantization(ctx, args)?;
-                }
-                Qwen35KvCacheDType::Fp8Dynamic => unreachable!("dynamic path returned above"),
             }
         }
 
@@ -844,7 +883,7 @@ impl FullAttentionBackend for Qwen35Fp8AttentionBackend {
                 )?;
                 let mut key_bf16 = scratch.fp8_prefix_view(true, valid)?;
                 let mut value_bf16 = scratch.fp8_prefix_view(false, valid)?;
-                let scales = scales.ok_or_else(|| {
+                let scales = cache.scales.ok_or_else(|| {
                     invalid("Qwen3.6 FP8 KV cache requested without checkpoint calibration scales")
                 })?;
                 for (input, output, scale) in [

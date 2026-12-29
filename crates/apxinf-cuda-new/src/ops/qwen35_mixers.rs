@@ -820,6 +820,66 @@ fn qwen35_gdn_prefill_impl(
     Ok(())
 }
 
+// Called after validate_decode. The packed window and tap loads require
+// eight-byte alignment. Retain serial ordering for overlapping views.
+fn try_decode_conv_norm_gates(
+    ctx: &CudaContext,
+    projected_qkv: &Tensor,
+    a: &Tensor,
+    b: &Tensor,
+    weights: &Qwen35GdnCoreWeights<'_>,
+    state: &Qwen35GdnState<'_>,
+    scratch: &Qwen35GdnDecodeScratch<'_>,
+) -> Result<bool> {
+    let tensors = [
+        state.conv,
+        projected_qkv,
+        weights.conv,
+        scratch.convolved_qkv,
+        a,
+        b,
+        weights.a_log,
+        weights.dt_bias,
+        scratch.decay,
+        scratch.beta,
+    ];
+    let mut ptrs = [std::ptr::null_mut(); 10];
+    for (i, tensor) in tensors.iter().enumerate() {
+        let buffer = CudaBuffer::from_tensor(tensor).map_err(Error::Cuda)?;
+        ptrs[i] = buffer.ptr();
+        let start = ptrs[i] as usize;
+        for j in 0..i {
+            let other = ptrs[j] as usize;
+            if start < other + tensors[j].dtype().size_in_bytes() * tensors[j].numel()
+                && other < start + tensor.dtype().size_in_bytes() * tensor.numel()
+            {
+                return Ok(false);
+            }
+        }
+    }
+    if (ptrs[0] as usize | ptrs[2] as usize) & 7 != 0 {
+        return Ok(false);
+    }
+    unsafe {
+        crate::ffi::check_cuda(crate::ffi::abi::gdn::apxinf_qwen35_decode_conv_norm_gates(
+            ptrs[0],
+            ptrs[1],
+            ptrs[2],
+            ptrs[3],
+            ptrs[4],
+            ptrs[5],
+            ptrs[6],
+            ptrs[7],
+            ptrs[8],
+            ptrs[9],
+            QWEN35_GDN_EPSILON,
+            ctx.stream().handle(),
+        ))
+        .map_err(Error::Cuda)?;
+    }
+    Ok(true)
+}
+
 fn run_decode(
     ctx: &CudaContext,
     projected_qkv: &Tensor,
@@ -832,15 +892,6 @@ fn run_decode(
     quantized: Option<(&Tensor, f32)>,
 ) -> Result<()> {
     let storage = super::mlp::storage_dtype(projected_qkv)?;
-    let conv_weight = conv_weight_view(weights.conv)?;
-    gdn_causal_conv_step(
-        ctx,
-        state.conv,
-        projected_qkv,
-        &conv_weight,
-        scratch.convolved_qkv,
-    )?;
-
     let q = element_view(
         scratch.convolved_qkv,
         0,
@@ -859,27 +910,40 @@ fn run_decode(
         vec![QWEN35_GDN_VALUE_HEADS, QWEN35_GDN_HEAD_DIM],
         storage,
     )?;
-    if storage == DType::F16 {
-        let qk = element_view(
+    if quantized.is_none()
+        || !try_decode_conv_norm_gates(ctx, projected_qkv, a, b, weights, state, scratch)?
+    {
+        let conv_weight = conv_weight_view(weights.conv)?;
+        gdn_causal_conv_step(
+            ctx,
+            state.conv,
+            projected_qkv,
+            &conv_weight,
             scratch.convolved_qkv,
-            0,
-            vec![2 * QWEN35_GDN_KEY_HEADS, QWEN35_GDN_HEAD_DIM],
-            storage,
         )?;
-        gdn_l2_normalize_heads(ctx, &qk, QWEN35_GDN_EPSILON)?;
-    } else {
-        gdn_l2_normalize_heads(ctx, &q, QWEN35_GDN_EPSILON)?;
-        gdn_l2_normalize_heads(ctx, &k, QWEN35_GDN_EPSILON)?;
+
+        if storage == DType::F16 {
+            let qk = element_view(
+                scratch.convolved_qkv,
+                0,
+                vec![2 * QWEN35_GDN_KEY_HEADS, QWEN35_GDN_HEAD_DIM],
+                storage,
+            )?;
+            gdn_l2_normalize_heads(ctx, &qk, QWEN35_GDN_EPSILON)?;
+        } else {
+            gdn_l2_normalize_heads(ctx, &q, QWEN35_GDN_EPSILON)?;
+            gdn_l2_normalize_heads(ctx, &k, QWEN35_GDN_EPSILON)?;
+        }
+        gdn_decay_and_beta(
+            ctx,
+            a,
+            b,
+            weights.a_log,
+            weights.dt_bias,
+            scratch.decay,
+            scratch.beta,
+        )?;
     }
-    gdn_decay_and_beta(
-        ctx,
-        a,
-        b,
-        weights.a_log,
-        weights.dt_bias,
-        scratch.decay,
-        scratch.beta,
-    )?;
     let core_output = element_view(
         scratch.core_output,
         0,
