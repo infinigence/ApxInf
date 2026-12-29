@@ -326,6 +326,7 @@ class ModelRunner:
         action_mask: npt.NDArray[np.float32] | None = ...,
         state: npt.NDArray[np.float32] | None = ...,
         image_grid_thw: npt.NDArray[np.uint32] | None = ...,
+        attention_mask: npt.NDArray[np.uint8] | None = ...,
     ) -> npt.NDArray[np.float32]:
         """L1: RGB inference; supplied noise must match ``initial_latent_shape``."""
         ...
@@ -374,6 +375,7 @@ class ModelRunner:
         action_mask: npt.NDArray[np.float32] | None = ...,
         state: npt.NDArray[np.float32] | None = ...,
         image_grid_thw: npt.NDArray[np.uint32] | None = ...,
+        attention_mask: npt.NDArray[np.uint8] | None = ...,
     ) -> tuple[npt.NDArray[np.float32], dict[str, float]]: ...
 
     def infer_action_tokens_rgb(
@@ -397,6 +399,11 @@ class ModelRunner:
     ) -> npt.NDArray[np.float32]: ...
 
     def reset_sampling(self, seed: int | None = ...) -> None: ...
+
+    def reset_state(self, seed: int = ..., sequence: int = ..., draw: int = ...) -> None: ...
+
+    @property
+    def stream_state(self) -> tuple[int, int] | None: ...
 
     def _calibration_plan(self) -> list[str]: ...
 

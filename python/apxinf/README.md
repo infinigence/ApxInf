@@ -167,6 +167,17 @@ Any default step is replaceable at construction (`image_pipeline=`,
 `tokenizer=`, `unnormalizer=`, `noise=`) for a custom high-performance
 implementation.
 
+### FlashVLA streaming (pi05-flashvla)
+
+A FlashVLA checkpoint — the LeRobot PI0.5 layout with `type: pi05-flashvla` and
+`num_buffer_slots` in its `config.json` — dispatches to `Pi05FlashVlaPolicy`,
+which decodes actions as a stream of staggered chunks instead of ten flow steps
+(HIP only; see [PI0.5 on AMD](../../doc/hip-pi05.md)). The `infer` contract is
+the same, with two streaming rules: call `policy.reset()` at every episode
+boundary — the buffer of half-denoised chunks must not survive into the next
+episode — and expect zero-delta chunks for the first `num_buffer_slots - 1`
+inferences while the buffer fills.
+
 ### Cosmos Policy direct mode
 
 `AutoPolicy` recognizes prepared `cosmos-policy` assets. The supported BF16

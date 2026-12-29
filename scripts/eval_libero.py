@@ -328,6 +328,12 @@ class Backend(Protocol):
     #: Static description sent by / read from the underlying policy.
     metadata: dict
 
+    # Backends may also expose ``reset() -> None``, called at the start of
+    # every episode. A streaming policy carries a buffer of half-denoised
+    # action chunks across inferences, which must not survive into the next
+    # episode. It is optional: a backend whose policy keeps no such state has
+    # nothing to reset, and the websocket transport has no message for it.
+
     def state_from_observation(self, observation) -> Any:
         """Return the state representation expected by the selected policy."""
         ...
@@ -556,6 +562,12 @@ class InProcessBackend:
             "server_processor_seconds": max(0.0, total_ms - model_ms) / 1000.0,
         }
 
+    def reset(self) -> None:
+        """Start a new episode: drop any state the policy carries across calls."""
+        reset = getattr(self._policy, "reset", None)
+        if callable(reset):
+            reset()
+
     def close(self) -> None:
         close = getattr(self._policy, "close", None)
         if callable(close):
@@ -590,6 +602,11 @@ def run_episode(
 ) -> dict:
     episode_started = time.perf_counter()
     env.reset()
+    # A streaming policy's buffer of half-denoised chunks belongs to the
+    # episode that produced it; a new episode starts from a cold one.
+    reset_backend = getattr(backend, "reset", None)
+    if callable(reset_backend):
+        reset_backend()
     observation = env.set_init_state(initial_state)
     dummy_action = [0.0] * 6 + [settle_gripper]
     for _ in range(WAIT_STEPS):

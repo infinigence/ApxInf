@@ -34,6 +34,19 @@ pub struct PrefixKvCache {
     pub tokens: usize,
 }
 
+/// Device-side padding mask and action RoPE offset for fixed-shape padded
+/// prefix graphs.
+///
+/// `gap_pair` holds `[gap_start, gap_end]` as two `i32` values on the device;
+/// `action_pos_offset` holds `vision_rows + real_token_count` as one `i32`
+/// on the device. Both live at fixed addresses inside `HipPi05Prepared` and
+/// are updated in `bind_inputs` before replaying the captured graph.
+#[derive(Clone, Copy)]
+pub struct PrefixMask<'a> {
+    pub gap_pair: &'a HipDeviceBytes,
+    pub action_pos_offset: &'a HipDeviceBytes,
+}
+
 /// Modulation for one flow step: per action layer, the `[3 * width]`
 /// scale/shift/gate of the attention input and of the MLP input, plus the
 /// final norm's.
@@ -160,7 +173,12 @@ impl HipPi05Model {
             modulation: Vec::new(),
             constants,
         };
-        model.modulation = model.prepare_modulation()?;
+        model.modulation = model.prepare_modulation_for(
+            model
+                .config
+                .num_buffer_slots
+                .unwrap_or(model.config.num_flow_steps),
+        )?;
         model.ctx.synchronize()?;
         Ok(model)
     }
@@ -206,7 +224,7 @@ impl HipPi05Model {
         add(token_count * lang.width);
         add(prefix * lang.width);
         // Language layers and the prefix cache.
-        let cache_rows = prefix + config.action_horizon;
+        let cache_rows = prefix + config.buffer_rows();
         for _ in 0..lang.depth {
             add(cache_rows * lang.num_kv_heads * lang.head_dim);
             add(cache_rows * lang.num_kv_heads * lang.head_dim);
@@ -232,7 +250,7 @@ impl HipPi05Model {
             add(prefix * lang.width);
         }
         // Flow steps.
-        let h = config.action_horizon;
+        let h = config.buffer_rows();
         // Attention scratch (split-KV partials, F32) for every attention call:
         // 27 vision, 17 language (the last layer stops before attention), and
         // one per action layer per flow step. Sized for the scratch-maximal
@@ -264,19 +282,29 @@ impl HipPi05Model {
             kv_tokens: prefix,
        causal_query_start: None,
         };
+        // Streaming runs `num_buffer_slots` windows of `action_horizon` rows
+        // rather than one call over the whole buffer, so the scratch is sized
+        // for the window and the windows share it.
         let action_attention = AttentionGeometry {
             batch: 1,
-            q_tokens: h,
+            q_tokens: config.action_horizon,
             q_heads: act.num_heads,
             kv_heads: act.num_kv_heads,
             head_dim: act.head_dim,
-            kv_tokens: prefix + h,
-       causal_query_start: None,
+            kv_tokens: prefix + config.action_horizon,
+            causal_query_start: None,
+        };
+        // One pass per inference under streaming: a pass advances every slot
+        // once, however many flow steps the non-streaming config names.
+        let action_passes = if config.streaming() {
+            1
+        } else {
+            config.num_flow_steps
         };
         let attention_scratch = config.vision_depth * scratch(vision_attention)
             + lang.depth.saturating_sub(1) * scratch(prefix_attention)
-            + config.num_flow_steps * act.depth * scratch(action_attention);
-        for _ in 0..config.num_flow_steps {
+            + action_passes * act.depth * scratch(action_attention);
+        for _ in 0..action_passes {
             add(h * act.width);
             add(h * act.width);
             add(h * act.width);
@@ -458,18 +486,29 @@ impl HipPi05Model {
     /// The language model over the prefix, keeping only each layer's K/V. The
     /// last layer stops after its QKV projection: nothing reads its output.
     pub fn prefix_forward(&self, arena: &HipArena, prefix: &Tensor) -> Result<PrefixKvCache> {
+        self.prefix_forward_masked(arena, prefix, None)
+    }
+
+    pub fn prefix_forward_masked(
+        &self,
+        arena: &HipArena,
+        prefix: &Tensor,
+        mask: Option<&PrefixMask<'_>>,
+    ) -> Result<PrefixKvCache> {
         let ops = self.ops(arena);
         let c = &self.config;
         let lang = c.language;
         let tokens = prefix.shape().dims()[0];
-        let cache_rows = tokens + c.action_horizon;
+        // The action tokens are appended to this cache, and a streaming plan
+        // writes `slots` chunks into it, not one.
+        let cache_rows = tokens + c.buffer_rows();
         let mut hidden = prefix.clone();
         let (mut keys, mut values) = (Vec::new(), Vec::new());
         for (index, layer) in self.weights.language_layers.iter().enumerate() {
             let kv = [cache_rows, lang.num_kv_heads, lang.head_dim];
             let (key, value) = (ops.tensor(&kv)?, ops.tensor(&kv)?);
             let last = index + 1 == lang.depth;
-            hidden = self.language_layer(&ops, layer, &hidden, &key, &value, !last)?;
+            hidden = self.language_layer(&ops, layer, &hidden, &key, &value, !last, mask)?;
             keys.push(key);
             values.push(value);
         }
@@ -480,6 +519,7 @@ impl HipPi05Model {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn language_layer(
         &self,
         ops: &Ops,
@@ -488,6 +528,7 @@ impl HipPi05Model {
         key: &Tensor,
         value: &Tensor,
         compute_tail: bool,
+        mask: Option<&PrefixMask<'_>>,
     ) -> Result<Tensor> {
         let c = &self.config;
         let lang = c.language;
@@ -523,21 +564,32 @@ impl HipPi05Model {
             return Ok(input.clone());
         }
         let attention = ops.tensor(&[tokens, lang.num_heads * lang.head_dim])?;
-        ops.attention(
-            &q,
-            key,
-            value,
-            &AttentionGeometry {
-                batch: 1,
-                q_tokens: tokens,
-                q_heads: lang.num_heads,
-                kv_heads: lang.num_kv_heads,
-                head_dim: lang.head_dim,
-                kv_tokens: tokens,
-                causal_query_start: None,
-            },
-            &attention,
-        )?;
+        let geom = AttentionGeometry {
+            batch: 1,
+            q_tokens: tokens,
+            q_heads: lang.num_heads,
+            kv_heads: lang.num_kv_heads,
+            head_dim: lang.head_dim,
+            kv_tokens: tokens,
+            causal_query_start: None,
+        };
+        if let Some(mask) = mask {
+            if lang.num_kv_heads == 1 && lang.head_dim == 256 {
+                native::attention_prefix_wmma_masked(
+                    &self.ctx,
+                    &q,
+                    key,
+                    value,
+                    &geom,
+                    &attention,
+                    mask.gap_pair,
+                )?;
+            } else {
+                ops.attention(&q, key, value, &geom, &attention)?;
+            }
+        } else {
+            ops.attention(&q, key, value, &geom, &attention)?;
+        }
         let projected = ops.tensor(&[tokens, lang.width])?;
         native::gemm(&self.ctx, &attention, &layer.output.weight, &projected)?;
         let (hidden, normalized) = (
@@ -578,14 +630,19 @@ impl HipPi05Model {
         Ok(out)
     }
 
-    /// Time conditioning → per-layer modulation, for every flow step.
-    fn prepare_modulation(&self) -> Result<Vec<StepModulation>> {
+    /// Time conditioning → per-layer modulation, for `steps` flow steps.
+    ///
+    /// Streaming passes `num_buffer_slots` rather than `num_flow_steps`: slot
+    /// `s` of a full buffer is denoised at `(s + 1) / slots`, which is the
+    /// flow time of step `slots - 1 - s` here, and the reference checkpoint
+    /// keeps `num_inference_steps: 10` from its non-streaming base.
+    fn prepare_modulation_for(&self, steps: usize) -> Result<Vec<StepModulation>> {
         let ops = self.ops(&self.constants);
         let c = &self.config;
         let w = &self.weights;
-        (0..c.num_flow_steps)
+        (0..steps)
             .map(|step| {
-                let time = c.flow_start_time * (1.0 - step as f32 / c.num_flow_steps as f32);
+                let time = c.flow_start_time * (1.0 - step as f32 / steps as f32);
                 let embedding: Vec<bf16> = sinusoidal_time_embedding(
                     time,
                     c.action_expert.width,
@@ -772,6 +829,277 @@ impl HipPi05Model {
             &out_normalized,
         )?;
         Ok((out, out_normalized))
+    }
+
+    /// One streaming pass over the first `num_real` chunks of `active`,
+    /// `[num_real * action_horizon, action_dim]`, against a prefix cache.
+    ///
+    /// Slot `s` is denoised at `tau = (num_real - s) / slots`, which is the
+    /// flow time of step `num_real - 1 - s` in `modulation`. The chunk-wise
+    /// causal mask is `num_real` windows of `action_horizon` rows, the s-th
+    /// reading `prefix + (s + 1) * action_horizon` keys: every earlier chunk
+    /// and its own, nothing later.
+    fn stream_velocity(
+        &self,
+        arena: &HipArena,
+        active: &Tensor,
+        num_real: usize,
+        prefix: &PrefixKvCache,
+        mask: Option<&PrefixMask<'_>>,
+    ) -> Result<Tensor> {
+        let c = &self.config;
+        let act = c.action_expert;
+        let chunk = c.action_horizon;
+        let depth = act.depth;
+        if prefix.keys.len() != depth || prefix.values.len() != depth {
+            return Err(Error::Other("pi0.5 HIP: prefix cache depth mismatch".into()));
+        }
+        if num_real == 0 || num_real > self.modulation.len() {
+            return Err(Error::Other(format!(
+                "pi0.5 streaming: {num_real} real slots is outside 1..={}",
+                self.modulation.len()
+            )));
+        }
+        let ops = self.ops(arena);
+        let rows = num_real * chunk;
+        let style = |s: usize| &self.modulation[num_real - 1 - s];
+        let arch = self.ctx.caps().base_arch();
+
+        let mut hidden = ops.linear(active, &self.weights.action_in)?;
+        let mut normalized = ops.tensor(&[rows, act.width])?;
+        for s in 0..num_real {
+            native::ada_rms_norm_rows(
+                &self.ctx,
+                &hidden,
+                &style(s).attention[0],
+                0,
+                c.rms_norm_eps,
+                &normalized,
+                s * chunk,
+                chunk,
+            )?;
+        }
+
+        for (index, layer) in self.weights.action_layers.iter().enumerate() {
+            let qkv = ops.matmul(&normalized, &layer.qkv.weight)?;
+            let q = ops.tensor(&[rows, act.num_heads, act.head_dim])?;
+            let rope = QkvRope {
+                q_heads: act.num_heads,
+                kv_heads: act.num_kv_heads,
+                head_dim: act.head_dim,
+                theta: c.rope_theta,
+                position_offset: prefix.tokens,
+            };
+            if let Some(mask) = mask {
+                native::split_qkv_rope_at_pos(
+                    &self.ctx,
+                    &qkv,
+                    layer.qkv.bias.as_ref(),
+                    &rope,
+                    mask.action_pos_offset,
+                    &q,
+                    &prefix.keys[index],
+                    &prefix.values[index],
+                    prefix.tokens,
+                )?;
+            } else {
+                native::split_qkv_rope(
+                    &self.ctx,
+                    &qkv,
+                    layer.qkv.bias.as_ref(),
+                    &rope,
+                    &q,
+                    &prefix.keys[index],
+                    &prefix.values[index],
+                    prefix.tokens,
+                )?;
+            }
+            let attention = ops.tensor(&[rows, act.num_heads * act.head_dim])?;
+            // One scratch serves every window: the launches are sequential on
+            // this stream, so one window partials are consumed before the next
+            // writes them.
+            let mut geometry = AttentionGeometry {
+                batch: 1,
+                q_tokens: chunk,
+                q_heads: act.num_heads,
+                kv_heads: act.num_kv_heads,
+                head_dim: act.head_dim,
+                kv_tokens: prefix.tokens + chunk,
+                causal_query_start: None,
+            };
+            let kernel = native::attention_kernel(arch, &geometry);
+            let elements = native::attention_scratch_elements(&geometry, kernel);
+            let scratch = (elements > 0)
+                .then(|| arena.tensor(vec![elements], DType::F32))
+                .transpose()?;
+            for s in 0..num_real {
+                geometry.kv_tokens = prefix.tokens + (s + 1) * chunk;
+                if let (Some(mask), native::AttentionKernel::Folded, Some(sc)) =
+                    (mask, kernel, scratch.as_ref())
+                {
+                    native::attention_folded_at_masked(
+                        &self.ctx,
+                        &q,
+                        &prefix.keys[index],
+                        &prefix.values[index],
+                        &geometry,
+                        sc,
+                        &attention,
+                        s * chunk,
+                        s * chunk,
+                        mask.gap_pair,
+                    )?;
+                } else {
+                    native::attention_at(
+                        &self.ctx,
+                        &q,
+                        &prefix.keys[index],
+                        &prefix.values[index],
+                        &geometry,
+                        kernel,
+                        scratch.as_ref(),
+                        &attention,
+                        s * chunk,
+                        s * chunk,
+                    )?;
+                }
+            }
+            let projected = ops.tensor(&[rows, act.width])?;
+            native::gemm(&self.ctx, &attention, &layer.output.weight, &projected)?;
+            let (residual, pre_mlp) = (
+                ops.tensor(&[rows, act.width])?,
+                ops.tensor(&[rows, act.width])?,
+            );
+            for s in 0..num_real {
+                native::ada_gate_residual_rms_norm_rows(
+                    &self.ctx,
+                    &projected,
+                    &hidden,
+                    &style(s).attention[index],
+                    0,
+                    &style(s).mlp[index],
+                    0,
+                    c.rms_norm_eps,
+                    &residual,
+                    &pre_mlp,
+                    s * chunk,
+                    chunk,
+                )?;
+            }
+            let activated = ops.geglu(&pre_mlp, &layer.gate_up)?;
+            let down = ops.tensor(&[rows, act.width])?;
+            native::gemm(&self.ctx, &activated, &layer.down.weight, &down)?;
+            let (out, out_normalized) = (
+                ops.tensor(&[rows, act.width])?,
+                ops.tensor(&[rows, act.width])?,
+            );
+            for s in 0..num_real {
+                let next_norm = if index + 1 < depth {
+                    &style(s).attention[index + 1]
+                } else {
+                    &style(s).final_norm
+                };
+                native::ada_gate_residual_rms_norm_rows(
+                    &self.ctx,
+                    &down,
+                    &residual,
+                    &style(s).mlp[index],
+                    0,
+                    next_norm,
+                    0,
+                    c.rms_norm_eps,
+                    &out,
+                    &out_normalized,
+                    s * chunk,
+                    chunk,
+                )?;
+            }
+            hidden = out;
+            normalized = out_normalized;
+        }
+        ops.linear(&normalized, &self.weights.action_out)
+    }
+
+    /// One cold-start step with `num_real` real chunks: denoise the first
+    /// `num_real * action_horizon` rows of `buffer`, keep them, and put a fresh
+    /// noise chunk in slot `num_real`.
+    ///
+    /// The slots past that are left alone. The reference zeroes them, but they
+    /// are masked out of the pass and each is overwritten with noise before it
+    /// becomes real, so nothing ever reads them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_step_cold(
+        &self,
+        arena: &HipArena,
+        patches: &Tensor,
+        token_ids: &HipDeviceBytes,
+        token_count: usize,
+        buffer: &Tensor,
+        noise: &Tensor,
+        num_real: usize,
+        mask: Option<&PrefixMask<'_>>,
+    ) -> Result<()> {
+        let c = &self.config;
+        let chunk = c.action_horizon;
+        let slots = c
+            .num_buffer_slots
+            .ok_or_else(|| Error::Other("pi0.5 cold start needs num_buffer_slots".into()))?;
+        if num_real == 0 || num_real >= slots {
+            return Err(Error::Other(format!(
+                "pi0.5 cold start: {num_real} real slots is outside 1..{slots}"
+            )));
+        }
+        let vision = self.encode_vision(arena, patches)?;
+        let prefix = self.embed_prefix(arena, &vision, token_ids, token_count)?;
+        let cache = self.prefix_forward_masked(arena, &prefix, mask)?;
+        let rows = num_real * chunk;
+        let active = arena.tensor(vec![rows, c.action_dim], DType::BF16)?;
+        native::copy_row_range(&self.ctx, buffer, 0, rows, &active, 0)?;
+        let velocity = self.stream_velocity(arena, &active, num_real, &cache, mask)?;
+        let updated = arena.tensor(vec![rows, c.action_dim], DType::BF16)?;
+        native::euler_update(&self.ctx, &active, &velocity, -1.0 / slots as f32, &updated)?;
+        native::copy_row_range(&self.ctx, &updated, 0, rows, buffer, 0)?;
+        native::copy_row_range(&self.ctx, noise, 0, chunk, buffer, num_real * chunk)?;
+        Ok(())
+    }
+
+    /// One steady streaming step: the buffer is full, so every slot is
+    /// denoised, the cleanest chunk is popped as the action, and the buffer
+    /// shifts down by one chunk with a fresh noise chunk appended.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_step_steady(
+        &self,
+        arena: &HipArena,
+        patches: &Tensor,
+        token_ids: &HipDeviceBytes,
+        token_count: usize,
+        buffer: &Tensor,
+        noise: &Tensor,
+        output: &Tensor,
+        mask: Option<&PrefixMask<'_>>,
+    ) -> Result<()> {
+        let c = &self.config;
+        let chunk = c.action_horizon;
+        let slots = c
+            .num_buffer_slots
+            .ok_or_else(|| Error::Other("pi0.5 streaming needs num_buffer_slots".into()))?;
+        let rows = slots * chunk;
+        let vision = self.encode_vision(arena, patches)?;
+        let prefix = self.embed_prefix(arena, &vision, token_ids, token_count)?;
+        let cache = self.prefix_forward_masked(arena, &prefix, mask)?;
+        // Match official `_steady_streaming`: slot `slots - 1` already holds
+        // the fresh noise chunk written by the previous step (step `slots - 2`
+        // of cold start or the shift at the end of the previous steady step).
+        // Denoise all `slots` chunks, pop slot 0 as output, shift 1..slots
+        // down to 0..slots-1, and append this call's `noise` at `slots - 1`
+        // for the *next* step.
+        let velocity = self.stream_velocity(arena, buffer, slots, &cache, mask)?;
+        let updated = arena.tensor(vec![rows, c.action_dim], DType::BF16)?;
+        native::euler_update(&self.ctx, buffer, &velocity, -1.0 / slots as f32, &updated)?;
+        native::copy_row_range(&self.ctx, &updated, 0, chunk, output, 0)?;
+        native::copy_row_range(&self.ctx, &updated, chunk, rows - chunk, buffer, 0)?;
+        native::copy_row_range(&self.ctx, noise, 0, chunk, buffer, (slots - 1) * chunk)?;
+        Ok(())
     }
 
     /// The whole inference: patches, token ids and initial noise → actions

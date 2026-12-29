@@ -28,6 +28,8 @@ pub mod gr00t;
 #[cfg(feature = "hip")]
 pub mod hip_gr00t;
 #[cfg(feature = "hip")]
+pub mod hip_molmoact2;
+#[cfg(feature = "hip")]
 pub mod hip_pi05;
 #[cfg(feature = "dcu")]
 pub mod dcu_pi05;

@@ -39,6 +39,7 @@ const SOURCES: &[&str] = &[
     "elementwise.hip",
     "native_attention.hip",
     "folded_attention.hip",
+    "prefix_attention.hip",
     "rope.hip",
 ];
 
@@ -235,6 +236,7 @@ fn main() {
     );
     println!("cargo:rustc-link-lib=dylib=amdhip64");
     println!("cargo:rustc-link-lib=dylib=hipblas");
+    println!("cargo:rustc-link-lib=dylib=rocblas");
     if blaslt {
         println!("cargo:rustc-link-lib=dylib=hipblaslt");
     }

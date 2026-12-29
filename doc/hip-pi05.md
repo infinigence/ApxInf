@@ -85,6 +85,16 @@ python scripts/eval_libero.py --backend in-process --device hip:0 --precision bf
   --model-dir <checkpoint> --norm-stats <checkpoint>/norm_stats.json --action-horizon 10 ...
 ```
 
+A FlashVLA checkpoint loads unchanged — its `config.json` says
+`type: pi05-flashvla` and sets `num_buffer_slots` — and `AutoPolicy` routes it
+to `Pi05FlashVlaPolicy`. `eval_libero.py` resets the streaming buffer at every
+episode boundary:
+
+```sh
+python scripts/eval_libero.py --backend in-process --device hip:0 --precision bf16 \
+  --model-dir <flashvla-checkpoint> --action-horizon 10 ...
+```
+
 `maturin develop --uv` is needed in a `uv` venv (no pip). The tokenizer crate
 builds `sentencepiece-sys` with cmake; `pip install cmake` into the venv if the
 host has none. ROCm 7.2's device linker on Ubuntu 26.04 needs the libxml2
@@ -374,6 +384,90 @@ to eager. The padded stride rides through `Ops::geglu_transposed`
 (`[inner, rows.next_multiple_of(16)]`), `apxinf_hip_gemm_nt`'s new `lda`
 parameter, and the arena budget (+1.1% on the language mlp_dim line).
 
+## FlashVLA streaming decode (2026-12-09)
+
+z-lab's FlashVLA replaces pi05's ten-step flow loop with asynchronous chunk
+streaming: one forward advances a ring of `num_buffer_slots` staggered chunks
+instead of re-denoising a single chunk ten times. The published checkpoint
+`z-lab/flashvla-pi05-libero` loads unchanged. The port is HIP-only — `AutoModel`
+refuses `pi05-flashvla` on any other device rather than silently running the
+ten-step loop under a streaming name.
+
+Execution (`model/model.rs`, `model_runner/prepare.rs`):
+
+- The ring holds `num_buffer_slots` (4 in the published checkpoint) chunks of
+  `action_horizon` (10) rows. The QKV/O/gate/down GEMMs run once over all
+  `slots * horizon` rows; attention and the two adaptive RMSNorm+gate launches
+  split per slot, because each slot's KV window ends at a different position
+  (`prefix.tokens + (s + 1) * horizon`).
+- One forward replaces ten denoising steps, so the captured graph drops from
+  2,311 to 877 nodes even though the per-pass action-expert launch count rises.
+- Cold start (`reset`) writes the generator's noise into slot 0 and emits zero
+  deltas until the first slot is clean (`cold_start_mode = zero_delta`); a
+  steady step pops slot 0, shifts the rest down and appends a fresh noise chunk.
+  `policy.reset()` is therefore mandatory at every episode boundary, and the
+  first `num_buffer_slots - 1` inferences of an episode return no chunk.
+- `folded_attention` gains a masked variant: `gap_pair` + `action_pos_offset`
+  pick each row's KV window, which is what lets a padded prompt share one
+  captured graph. The non-streaming call site keeps the old kernel with gap
+  `(0, 0)` and offset `0`, bit-identical. `prefix_attention.hip` adds the prefix
+  prefill the streaming graph needs.
+
+Checkpoint plumbing:
+
+- `config.rs` reads `num_buffer_slots` and `cold_start_mode` and validates what
+  streaming assumes: `num_buffer_slots >= 2`, `flow_start_time == 1.0` (the slot
+  times `(num_real - s) / slots` line up with the modulation schedule only when
+  the flow starts at 1) and `cold_start_mode == "zero_delta"`.
+- `state_cond: false` is mapped to discrete state in the prompt exactly as the
+  official `FlashVLAPi05PrepareLanguageProcessorStep` does (`np.digitize` over
+  `linspace(-1, 1, 257)`); `normalization_mapping` (MEAN_STD for state and
+  action) comes from the checkpoint config. `Pi05FlashVlaPolicy` pads the prompt
+  to a fixed rung (`pad_tokens`) so a discretized state never changes the token
+  count and rebuilds the graph.
+
+Results — LIBERO-10, 10 tasks x 50 trials, seed 7, H = 10, replan 5, max 520
+steps, in-process `--device hip:0`, BF16 (500 episodes per model):
+
+| | task success |
+|---|---|
+| **FlashVLA streaming** | **486/500 (97.20%)** |
+| The same weights, non-streaming twin | 474/500 (94.80%) |
+| Original `pi05_libero_base` | 474/500 (94.80%) |
+
+The non-streaming twin symlinks the streaming checkpoint's `model.safetensors`
+and differs only in `num_buffer_slots`, so the +12 episodes are attributable to
+streaming alone. Indicative only: z = -1.94, p = 0.053, and task 8 alone
+contributes 9 of the 12.
+
+Latency (T = 64, H = 10): p50 **130.91 -> 96.80 ms (1.35x)** (3 alternating
+rounds x 20 samples, median round p50). Stage probe (10 samples): vision
+19.31 / 19.39 ms, prefix 73.47 / 73.64 ms, rgb_to_patches + embed_prefix
+~0.06 ms; the action expert remainder (bench p50 minus the four stages)
+~38.1 -> 3.7 ms. The whole win is the action expert going from ten passes
+to one.
+
+Numerical alignment — against the official PyTorch reference
+(`modeling_pi05_flashvla.py`, no autocast, slot 0 noise aligned; 2026-12-09):
+steady steps 3..19 **17/17 PASS** for both reference prompt encodings
+(`unpadded_50`: cos 0.99912–0.99991, rel_L2 0.0132–0.0421; `padded_200`: cos
+0.99936–0.99988, rel_L2 0.0152–0.0360). Pad bucket 64 is bit-identical to pad
+200. `pi05_flashvla_check --token-count 64 --steps 12` reports 877 graph
+nodes, `first_divergence_step: null`, 0 cold-start zero violations, and
+`max_abs_diff = 0.0` across all 12 graph-vs-eager steps.
+
+Not done:
+
+- `pi05_hip_bench --dump-stages` covers only the non-streaming arm: its loop
+  drives `denoise_step` over `num_flow_steps`, which a streaming checkpoint
+  does not run; streaming stage timings come from `pi05_stage_probe`.
+- The four probe examples (`gemm_probe`, `pi05_stage_probe`,
+  `pi05_prefix_attn_probe`, `pi05_flashvla_check`) are measurement scaffolding,
+  not product entry points.
+- Only the *algorithmic* asynchrony is ported (staggered chunks inside one
+  forward). Overlapping inference with action execution is a separate concern
+  and is not part of this change.
+
 ## Next
 
 The full LIBERO-10 regression above is the gate for the campaign's changes
@@ -383,3 +477,7 @@ historical number. With the roofline's kernel-layer levers all closed
 (action attention shipped; split-K and language-GeGLU-fusion closed by
 measurement), the ~132.7 ms baseline is the ceiling of BF16 on this part —
 anything below ~118 ms needs a precision (int8/quantization) project.
+
+FlashVLA streaming decode (above) is the one measured route below that ceiling
+— 96.8 ms at H = 10, T = 64 — on its own checkpoint, with a zero-delta cold
+start and 17/17 steady-step PyTorch alignment passes.

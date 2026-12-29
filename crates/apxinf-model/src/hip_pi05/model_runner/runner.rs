@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use apxinf_core::Result;
+use apxinf_core::{Result, RngKey};
 
 use super::super::config::Config;
 use super::super::model::HipPi05Model;
@@ -88,8 +88,18 @@ impl VlaRuntime for HipPi05Runner {
         let prepared = match cached {
             Some(prepared) => prepared,
             None => {
+                // A streaming buffer is state, not shape: a plan rebuilt for a
+                // different token count has to pick up where the old one left
+                // off. Without this the episode's cold start restarts whenever
+                // the prompt's token count moves — which, with the state
+                // discretized into the prompt, is every few inferences.
+                let carried = match self.prepared.borrow().as_ref() {
+                    Some((_, plan)) => plan.export_stream()?,
+                    None => None,
+                };
                 self.clear_prepared()?;
                 let prepared = Rc::new(self.build(&spec, ExecutionPolicy::PreferGraph)?);
+                prepared.import_stream(carried)?;
                 *self.prepared.borrow_mut() = Some((spec, Rc::clone(&prepared)));
                 prepared
             }
@@ -132,6 +142,22 @@ impl VlaRuntime for HipPi05Runner {
             },
             None => "unprepared",
         }
+    }
+
+    fn reset_state(&self, rng: RngKey) -> Result<()> {
+        // Only the implicit plan is reachable here; a plan the caller owns
+        // explicitly is reset through its own handle.
+        if let Some((_, plan)) = self.prepared.borrow().as_ref() {
+            plan.reset_state(rng)?;
+        }
+        Ok(())
+    }
+
+    fn stream_state(&self) -> Option<(usize, usize)> {
+        self.prepared
+            .borrow()
+            .as_ref()
+            .and_then(|(_, plan)| plan.stream_state())
     }
 
     fn clear_prepared(&self) -> Result<()> {
