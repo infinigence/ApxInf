@@ -301,6 +301,20 @@ __global__ void split_qkv_axial_rope_f16_72(
   const int i = threadIdx.x;
   const int pair = i % 18;
   const int col = i / 18 * 36 + pair;
+  const auto add_bias = [&](int c) {
+    const float2 x = __half22float2(qkv[token * (3 * width) + c]);
+    const float2 b = __half22float2(bias[c]);
+    return __floats2half2_rn(x.x + b.x, x.y + b.y);
+  };
+  // Stage the rounded projections before the rotary table barrier.
+  __half2 lo[2], hi[2];
+#pragma unroll
+  for (int proj = 0; proj < 2; ++proj) {
+    lo[proj] = add_bias(proj * width + col);
+    hi[proj] = add_bias(proj * width + col + 18);
+  }
+  const auto v0 = add_bias(2 * width + i);
+  const auto v1 = add_bias(2 * width + i + 288);
   __shared__ float sine[36], cosine[36];
   if (i < 36) {
     const float position = static_cast<float>(positions[token * 2 + i / 18]);
@@ -308,24 +322,18 @@ __global__ void split_qkv_axial_rope_f16_72(
     sincosf(position * frequency, &sine[i], &cosine[i]);
   }
   __syncthreads();
-  const auto add_bias = [&](int c) {
-    const float2 x = __half22float2(qkv[token * (3 * width) + c]);
-    const float2 b = __half22float2(bias[c]);
-    return __floats2half2_rn(x.x + b.x, x.y + b.y);
-  };
   const float2 s = make_float2(sine[2 * pair], sine[2 * pair + 1]);
   const float2 c = make_float2(cosine[2 * pair], cosine[2 * pair + 1]);
 #pragma unroll
   for (int proj = 0; proj < 2; ++proj) {
-    const int offset = proj * width + col;
-    const float2 x = __half22float2(add_bias(offset));
-    const float2 y = __half22float2(add_bias(offset + 18));
+    const float2 x = __half22float2(lo[proj]);
+    const float2 y = __half22float2(hi[proj]);
     __half2* dst = (proj ? key : query) + token * width + col;
     dst[0] = __floats2half2_rn(x.x * c.x - y.x * s.x, x.y * c.y - y.y * s.y);
     dst[18] = __floats2half2_rn(x.x * s.x + y.x * c.x, x.y * s.y + y.y * c.y);
   }
-  value[token * width + i] = add_bias(2 * width + i);
-  value[token * width + i + 288] = add_bias(2 * width + i + 288);
+  value[token * width + i] = v0;
+  value[token * width + i + 288] = v1;
 }
 
 // Packed half-precision QKV split with height/width axial rotary positions.

@@ -119,13 +119,13 @@ __global__ __launch_bounds__(512, 4) void quantize_routed_kernel(
 // Every warp independently compares the same eight actual scale bit patterns;
 // no host promise, block barrier, temporary buffer or additional launch is needed.
 template<bool Compact>
-__global__ __launch_bounds__(512, 4) void quantize_routed_token_kernel(
+__device__ __forceinline__ void pack_tokens(
     int tokens, int hidden, const Storage* input,
     const int32_t* expert_ids, const float* expert_scales,
-    uint32_t* output_fp4, uint8_t* output_sf) {
+    uint32_t* output_fp4, uint8_t* output_sf, int start, int step) {
   constexpr int kTopK = 8;
   const int lane = threadIdx.x & 31;
-  for (int token = blockIdx.x; token < tokens; token += gridDim.x) {
+  for (int token = start; token < tokens; token += step) {
     const int64_t first_row = static_cast<int64_t>(token) * kTopK;
     const float scale = expert_scales[expert_ids[first_row + (lane & (kTopK - 1))]];
     if constexpr (Compact) {
@@ -164,6 +164,93 @@ __global__ __launch_bounds__(512, 4) void quantize_routed_token_kernel(
   }
 }
 
+template<bool Compact>
+__global__ __launch_bounds__(512, 4) void quantize_routed_token_kernel(
+    int tokens, int hidden, const Storage* input,
+    const int32_t* expert_ids, const float* expert_scales,
+    uint32_t* output_fp4, uint8_t* output_sf) {
+  pack_tokens<Compact>(tokens, hidden, input, expert_ids, expert_scales,
+                       output_fp4, output_sf, blockIdx.x, gridDim.x);
+}
+
+// Each warp owns a contiguous range of routes. Within a warp use match
+// masks to preserve slot order even when many tokens select one expert.
+template<int Items>
+__device__ __forceinline__ void short_layout(
+    const int* ids, int routes, int padded, int* permutation,
+    int* groups, int* limits, int* num_tiles) {
+  __shared__ int counts[8][256];
+  __shared__ int totals[8];
+  const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+  const int base = warp * (32 * Items) + lane;
+  for (int i = tid; i < padded / 4; i += 256)
+    reinterpret_cast<int4*>(permutation)[i] = make_int4(-1, -1, -1, -1);
+#pragma unroll
+  for (int w = 0; w < 8; ++w) counts[w][tid] = 0;
+  __syncthreads();
+  int experts[Items], ranks[Items];
+#pragma unroll
+  for (int j = 0; j < Items; ++j) {
+    const int row = base + 32 * j;
+    const int id = row < routes ? ids[row] : -1;
+    experts[j] = id;
+    const unsigned peers = __match_any_sync(0xffffffff, id);
+    const unsigned lower = peers & ((1u << lane) - 1);
+    const int prior = id >= 0 ? counts[warp][id] : 0;
+    ranks[j] = prior + __popc(lower);
+    __syncwarp();
+    if (id >= 0 && !lower) counts[warp][id] = prior + __popc(peers);
+    __syncwarp();
+  }
+  __syncthreads();
+  int count = 0;
+#pragma unroll
+  for (int w = 0; w < 8; ++w) {
+    const int n = counts[w][tid];
+    counts[w][tid] = count;
+    count += n;
+  }
+  const int tiles = (count + 127) / 128;
+  int sum = tiles;
+#pragma unroll
+  for (int d = 1; d < 32; d *= 2) {
+    int x = __shfl_up_sync(0xffffffff, sum, d);
+    if (lane >= d) sum += x;
+  }
+  if (lane == 31) totals[warp] = sum;
+  __syncthreads();
+  int first = sum - tiles;
+#pragma unroll
+  for (int w = 0; w < 8; ++w)
+    if (warp > w) first += totals[w];
+  if (tid == 255) *num_tiles = first + tiles;
+  for (int t = 0; t < tiles; ++t) {
+    groups[first + t] = tid;
+    limits[first + t] = first * 128 + min(count, (t + 1) * 128);
+  }
+#pragma unroll
+  for (int w = 0; w < 8; ++w) counts[w][tid] += first * 128;
+  __syncthreads();
+#pragma unroll
+  for (int j = 0; j < Items; ++j)
+    if (experts[j] >= 0)
+      permutation[counts[warp][experts[j]] + ranks[j]] = base + 32 * j;
+}
+
+template<int Items>
+__global__ void prepare_short_routes(
+    int tokens, const Storage* input, const int* ids, const float* scales,
+    uint32_t* packed, uint8_t* sf, int padded, int* permutation,
+    int* groups, int* limits, int* num_tiles) {
+  if (blockIdx.x == 0) {
+    short_layout<Items>(ids, tokens * 8, padded, permutation, groups, limits, num_tiles);
+    return;
+  }
+  pack_tokens<false>(tokens, 2048, input, ids, scales, packed, sf,
+                     blockIdx.x - 1, gridDim.x - 1);
+}
+
+
 }
 extern "C" void apxinf_moe_quantize_f16_sm110a(
  int tokens,int hidden,int grid,const __half* input,const int32_t* ids,
@@ -179,6 +266,17 @@ extern "C" void apxinf_moe_quantize_f16_sm110a(
  }
 }
 
+extern "C" void apxinf_moe_prepare_short_f16_sm110a(
+    int tokens, int grid, const __half* input, const int* ids,
+    const float* scales, uint32_t* packed, uint8_t* sf, int padded,
+    int* permutation, int* groups, int* limits, int* num_tiles, cudaStream_t stream) {
+  const int blocks = min(tokens, grid) + 1;
+  auto kernel = tokens <= 128 ? prepare_short_routes<4> : prepare_short_routes<12>;
+  kernel<<<blocks, 256, 0, stream>>>(tokens, input, ids, scales, packed, sf,
+                                    padded, permutation, groups, limits, num_tiles);
+}
+
 #if CUDART_VERSION >= 13020
+#include "short_fc2_sm110a.cuh"
 #include "fp16_private_scatter_sm110a.cuh"
 #endif

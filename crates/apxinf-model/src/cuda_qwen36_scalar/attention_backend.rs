@@ -286,6 +286,55 @@ impl Qwen35Fp8AttentionBackend {
     }
 }
 
+/// Session-owned, fixed one-row views. Positions, KV pointers and live
+/// lengths remain entirely in the eager core between graph launches.
+pub struct DecodeProjections {
+    input: Tensor,
+    qg: Tensor,
+    key: Tensor,
+    value: Tensor,
+    attended: Tensor,
+    packed: Tensor,
+}
+
+impl DecodeProjections {
+    pub(super) fn capture_qkv(
+        &self,
+        ctx: &CudaContext,
+        weights: &DeviceAttentionWeights<DeviceStaticFp8Linear>,
+        normalized: &Tensor,
+    ) -> Result<()> {
+        quantize_static_fp8(ctx, normalized, &self.input, weights.q_proj.input_scale)?;
+        // These M1 GEMVs only share the read-only activation. They use no
+        // provider workspace. Rejoin both branches before the eager KV append.
+        let project = |w: &DeviceStaticFp8Linear, out: &Tensor| {
+            ops::scaled_gemv(ctx, &w.weight, &self.input, out, w.alpha)
+        };
+        if !apxinf_cuda_new::capture_independent(
+            ctx,
+            &mut (),
+            |_| project(&weights.q_proj, &self.qg),
+            |_| {
+                project(&weights.k_proj, &self.key)?;
+                project(&weights.v_proj, &self.value)
+            },
+        )? {
+            return Err(invalid("decode projection fork requires graph capture"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn capture_output(
+        &self,
+        ctx: &CudaContext,
+        weight: &DeviceStaticFp8Linear,
+        output: &Tensor,
+    ) -> Result<()> {
+        quantize_static_fp8(ctx, &self.attended, &self.packed, weight.input_scale)?;
+        ops::scaled_gemv(ctx, &weight.weight, &self.packed, output, weight.alpha)
+    }
+}
+
 impl FullAttentionBackend for Qwen35Fp8AttentionBackend {
     fn prefill_execution_session_capacity(&self) -> Option<usize> {
         // Long prefill owns its GDN/attention tensors outside the arena, and
@@ -444,6 +493,26 @@ impl FullAttentionBackend for Qwen35Fp8AttentionBackend {
         Ok(())
     }
 
+    fn decode_projections(
+        &mut self,
+        ctx: &CudaContext,
+        capacity: usize,
+    ) -> Result<Option<DecodeProjections>> {
+        if self.storage != DType::F16 || self.kv_cache_dtype != Qwen35KvCacheDType::Fp16 {
+            return Ok(None);
+        }
+        // scratch() retains the one-row profile for the entire session.
+        let a = self.scratch(ctx, 1, capacity, DecoderPhase::Decode)?;
+        Ok(Some(DecodeProjections {
+            input: a.fp8_projection_input.clone(),
+            qg: a.projected_query_gate.clone(),
+            key: a.projected_key.clone(),
+            value: a.projected_value.clone(),
+            attended: view(&a.attention_output, vec![1, 4096], DType::F16)?,
+            packed: a.fp8_output_input.clone(),
+        }))
+    }
+
     fn run(
         &mut self,
         ctx: &CudaContext,
@@ -452,6 +521,13 @@ impl FullAttentionBackend for Qwen35Fp8AttentionBackend {
     ) -> Result<()> {
         let storage = request.normalized_hidden.dtype();
         let tokens = validate_request(ctx, self.hidden_size, &request, cache)?;
+        if request.captured_projections
+            && (request.phase != DecoderPhase::Decode || tokens != 1
+                || storage != DType::F16 || cache.dtype != Qwen35KvCacheDType::Fp16
+                || !request.persistent_projection_bindings)
+        {
+            return Err(invalid("invalid captured attention projection bindings"));
+        }
         let rope_theta = self.rope_theta;
         // All ordinary prefix chunks own temporary decoder bindings, even
         // when they happen to have the verifier's four-row shape. Retain
@@ -482,7 +558,7 @@ impl FullAttentionBackend for Qwen35Fp8AttentionBackend {
             request.layer_index,
             request.phase,
             tokens,
-            request.persistent_projection_bindings && !image_prefill,
+            request.persistent_projection_bindings && !image_prefill && !request.captured_projections,
             request.scalar_projection_order,
         )?;
         let post_projection = Self::projection_session(
@@ -491,7 +567,7 @@ impl FullAttentionBackend for Qwen35Fp8AttentionBackend {
             request.layer_index,
             request.phase,
             tokens,
-            request.persistent_projection_bindings && !image_prefill,
+            request.persistent_projection_bindings && !image_prefill && !request.captured_projections,
             request.scalar_projection_order,
         )?;
         let image_positions = self.image_positions.clone();
@@ -531,7 +607,7 @@ impl FullAttentionBackend for Qwen35Fp8AttentionBackend {
             || project_attention_qkv(ctx, &request, scratch, tokens, image_prefill);
         if let Some(session) = pre_projection {
             session.run(project_qkv)?;
-        } else {
+        } else if !request.captured_projections {
             project_qkv()?;
         }
         if profile_attention {
@@ -1021,6 +1097,11 @@ impl FullAttentionBackend for Qwen35Fp8AttentionBackend {
         } else if !fused_gate {
             let gate_2d = view(&scratch.gate, output_2d.shape().dims().to_vec(), storage)?;
             ops::apply_output_gate(ctx, ops::OutputGateArgs::new(&output_2d, &gate_2d))?;
+        }
+
+        if request.captured_projections {
+            // The next span consumes attention_output on this same stream.
+            return Ok(());
         }
 
         // ---- o_proj GEMM ----

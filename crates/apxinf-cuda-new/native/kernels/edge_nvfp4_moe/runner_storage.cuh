@@ -27,6 +27,10 @@
 #include "parallel_layout.cuh"
 
 #if APXINF_MOE_FP16 && defined(APXINF_NATIVE_FP4_PACKING)
+extern "C" void apxinf_moe_prepare_short_f16_sm110a(
+    int tokens, int grid, const __half* input, const int* ids,
+    const float* scales, uint32_t* packed, uint8_t* sf, int padded,
+    int* permutation, int* groups, int* limits, int* num_tiles, cudaStream_t stream);
 extern "C" void apxinf_moe_quantize_f16_sm110a(
  int tokens,int hidden,int grid,const __half* input,const int32_t* ids,
  const float* scales,uint32_t* packed,uint8_t* sf,cudaStream_t stream,bool compact);
@@ -36,6 +40,9 @@ extern "C" void apxinf_moe_quantize_f16_sm110a(
 extern "C" size_t apxinf_moe_fp16_private_scatter_workspace(int groups);
 #endif
 #if APXINF_MOE_FP16 && defined(APXINF_NATIVE_FP4_PACKING) && CUDART_VERSION >= 13020
+extern "C" int apxinf_moe_short_fc2_sm110a(
+    const void*, const void*, const void*, const void*, void*, const float*, const float*,
+    const int*, const int*, const int*, const int*, const float*, int, int, cudaStream_t);
 extern "C" int apxinf_moe_fp16_private_scatter_launch(const void*,const void*,const void*,const void*,void*,void*,size_t,
  int,int,int,const float*,const float*,const int*,const int*,const int*,const float*,const int*,int,int,int,int,cudaStream_t);
 #endif
@@ -687,6 +694,18 @@ void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
           bindings.input_global_scale, permutation, tile_group, tile_limit,
           num_tiles, input_fp4, input_sf);
     }
+#if APXINF_MOE_FP16 && defined(APXINF_NATIVE_FP4_PACKING)
+  } else if (expanded && !concurrent && !gather && sm == 110 &&
+             spec.hidden == 2048 && spec.tokens >= 64 && spec.tokens <= 384 &&
+             reinterpret_cast<uintptr_t>(permutation) % alignof(int4) == 0) {
+    // A single CTA can rank up to 12 routes per thread. The other CTAs
+    // independently pack the token-major input using the same grid cap.
+    const int grid = properties.multiProcessorCount * (kMaxResidentThreadsPerSm / 256);
+    apxinf_moe_prepare_short_f16_sm110a(
+        spec.tokens, grid, static_cast<const __half*>(bindings.input),
+        bindings.expert_ids, bindings.input_global_scale, input_fp4, input_sf,
+        layout.permuted_m, permutation, tile_group, tile_limit, num_tiles, stream);
+#endif
   } else {
     if (uses_parallel_layout(spec.tokens)) {
       apxinf::experimental::parallel_moe_layout::launch(
@@ -762,10 +781,22 @@ void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
     active_clusters = 14;
   }
 #endif
+  // The short layout assigns every route a distinct expanded row. Its
+  // complete-K FC2 writes the rounded contribution directly to that row.
+  bool short_store = false;
+#if APXINF_MOE_FP16 && defined(APXINF_NATIVE_FP4_PACKING) && CUDART_VERSION >= 13020
+  const auto aligned = [](const void* p) { return reinterpret_cast<uintptr_t>(p) % 16 == 0; };
+  short_store = expanded && !concurrent && !private_scatter && sm == 110 &&
+                spec.hidden == 2048 && spec.intermediate == 512 &&
+                spec.tokens >= 64 && spec.tokens <= 384 &&
+                properties.sharedMemPerBlockOptin >= 217 * 1024 &&
+                aligned(permutation) && aligned(fc1_fp4) && aligned(fc1_sf) &&
+                aligned(bindings.fc2_weight) && aligned(bindings.fc2_scales) && aligned(fc2_output);
+#endif
   int result = cute_dsl_nvfp4_moe_sm110_fc1_swiglu_n128_wrapper(
       &fc1_module, input_fp4, const_cast<void*>(bindings.fc1_weight), input_sf,
       const_cast<void*>(bindings.fc1_scales), fc1_fp4, fc1_sf, fc2_output,
-      static_cast<int64_t>(expanded_elements), (direct_store || private_scatter) ? 0 : 1,
+      static_cast<int64_t>(expanded_elements), (direct_store || private_scatter || short_store) ? 0 : 1,
       const_cast<float*>(bindings.fc1_alpha),
       const_cast<float*>(bindings.input_global_scale),
       const_cast<float*>(bindings.down_input_scale), tile_group, tile_limit,
@@ -778,6 +809,18 @@ void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
   apxinf::framework::check_cuda(cudaGetLastError());
 
 #if APXINF_MOE_FP16 && defined(APXINF_NATIVE_FP4_PACKING) && CUDART_VERSION >= 13020
+  if (short_store) {
+    result = apxinf_moe_short_fc2_sm110a(
+        fc1_fp4, bindings.fc2_weight, fc1_sf, bindings.fc2_scales, fc2_output,
+        bindings.fc2_alpha, bindings.down_input_scale, tile_group, tile_limit,
+        permutation, num_tiles, bindings.expert_weights, layout.permuted_m,
+        properties.multiProcessorCount, stream);
+    if (result != 0) {
+      throw Failure(APXINF_STATUS_PROVIDER_ERROR, "short FP16 FC2 returned " + std::to_string(result));
+    }
+    apxinf::framework::check_cuda(cudaGetLastError());
+    return;
+  }
   if (private_scatter) {
     result=apxinf_moe_fp16_private_scatter_launch(fc1_fp4,fc1_sf,bindings.fc2_weight,bindings.fc2_scales,
       fc2_output,at<void>(bindings.workspace,layout.private_scatter),bindings.workspace_bytes-layout.private_scatter,

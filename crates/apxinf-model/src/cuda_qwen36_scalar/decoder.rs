@@ -16,6 +16,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::Instant;
 
+use super::attention_backend::DecodeProjections;
 use super::architecture::{AttentionGeometry, MixerKind, Qwen35MoeArchitecture};
 use super::config::Qwen35MoeConfig;
 use super::device_weights::{
@@ -122,9 +123,17 @@ impl GdnProjectionPhase {
     }
 }
 
+struct DecodeSpan {
+    graph: apxinf_cuda_new::CapturedGraph,
+    layers: usize,
+    _bindings: Rc<DecodeProjections>,
+}
+
 /// One layer's prepared/captured body plus the optional exact multi-stream
 /// projection front-end used by `APXINF_QWEN35_GRAPH_GDN=parallel`.
 pub(super) struct Qwen35DecodePhase {
+    // Drop the combined graph before the sessions whose buffers it uses.
+    span: Option<DecodeSpan>,
     prepared: PreparedPhase,
     projections: Option<GdnProjectionPhase>,
 }
@@ -136,6 +145,17 @@ impl Qwen35DecodePhase {
 
     fn replay(&self) -> Result<()> {
         self.prepared.replay()
+    }
+
+    fn replay_decode(&self, allow_span: bool) -> Result<usize> {
+        if allow_span {
+            if let Some(span) = &self.span {
+                span.graph.replay()?;
+                return Ok(span.layers);
+            }
+        }
+        self.replay()?;
+        Ok(1)
     }
 }
 
@@ -219,6 +239,8 @@ pub enum HiddenSelection {
 
 /// Immutable call contract passed to the full-attention implementation.
 pub struct FullAttentionRequest<'a> {
+    /// QKV and O execute in the surrounding fixed decode spans.
+    pub captured_projections: bool,
     pub layer_index: usize,
     pub phase: DecoderPhase,
     /// Only session-owned decode/verifier scratch may retain projection
@@ -243,6 +265,14 @@ pub struct FullAttentionRequest<'a> {
 /// on error.
 pub trait FullAttentionBackend {
     type Cache;
+
+    fn decode_projections(
+        &mut self,
+        _ctx: &CudaContext,
+        _capacity: usize,
+    ) -> Result<Option<DecodeProjections>> {
+        Ok(None)
+    }
 
     /// Arena capacity for an outer one-pass session around long text prefill.
     ///
@@ -1087,6 +1117,7 @@ impl Qwen35Decoder {
                     .run(
                         ctx,
                         FullAttentionRequest {
+                            captured_projections: false,
                             layer_index: layer.index,
                             phase: DecoderPhase::Prefill,
                             persistent_projection_bindings: scratch.persistent_projection_bindings,
@@ -1115,11 +1146,8 @@ impl Qwen35Decoder {
         Ok(())
     }
 
-    /// Capture one fixed-shape decode graph per transformer layer. Full
-    /// attention remains eager because its live KV prefix changes every row;
-    /// its position-independent MoE tail is captured. GDN projections remain
-    /// eager to preserve the exact GEMM result while the fixed-shape recurrent
-    /// state update is captured.
+    /// Keep individual phases for diagnostics and for partial graph modes.
+    /// Attention preparation, append and reduction use the live prefix eagerly.
     pub(super) fn capture_decode_phases(
         &self,
         ctx: &CudaContext,
@@ -1191,11 +1219,102 @@ impl Qwen35Decoder {
                 }
             };
             phases.push(Qwen35DecodePhase {
+                span: None,
                 prepared,
                 projections,
             });
         }
         Ok(phases)
+    }
+
+    /// Bind the one-row attention profile on first decode, when the eager
+    /// backend normally allocates it. Capture records no model execution.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn capture_decode_spans(
+        &self,
+        ctx: &CudaContext,
+        weights: &Qwen35DeviceWeights,
+        gdn_states: &[GdnState],
+        scratch: &mut DecoderScratch,
+        attention: &mut impl FullAttentionBackend,
+        capacity: usize,
+        phases: &mut [Qwen35DecodePhase],
+    ) -> Result<()> {
+        let graph_gdn_mode = self.graph_gdn_mode();
+        // Every span starts after the previous live attention kernel and
+        // ends before the next. Individual phases remain available for
+        // diagnostics, alternate backends, and configurations without spans.
+        if self.storage == DType::F16 && ctx.caps().sm == 110
+            && self.thor_bf16_decode_graphs && graph_gdn_mode == "full"
+            && scratch.persistent_projection_bindings && scratch.tokens == 1
+            && matches!(weights.layers.first().map(|l| &l.mixer), Some(DeviceMixerWeights::Gdn(_)))
+            && std::env::var("APXINF_QWEN35_GRAPH_ATTN_MOE").as_deref() != Ok("0")
+            && std::env::var("APXINF_QWEN35_HASH_TRACE").is_err()
+        {
+            if phases.len() != weights.layers.len() || gdn_states.len() != self.architecture.gdn_layers().count() {
+                return Err(invalid("decode span binding count mismatch"));
+            }
+            let Some(bindings) = attention.decode_projections(ctx, capacity)? else {
+                return Ok(());
+            };
+            let bindings = Rc::new(bindings);
+            let mut spans = Vec::new();
+            let mut start = 0;
+            let mut state = 0;
+            while start < phases.len() {
+                let mut end = start + 1;
+                while end < phases.len()
+                    && matches!(&weights.layers[end].mixer, DeviceMixerWeights::Gdn(_))
+                {
+                    end += 1;
+                }
+                let graph = apxinf_cuda_new::capture(ctx, || {
+                    if let DeviceMixerWeights::FullAttention(a) = &weights.layers[start].mixer {
+                        bindings.capture_output(ctx, &a.o_proj, &scratch.mixer_output)?;
+                        ops::add_into(ctx, &scratch.mixer_output, &scratch.hidden)?;
+                    }
+                    // Each original session still sees its own binding order.
+                    for index in start..end {
+                        let resident = &weights.layers[index];
+                        phases[index].run(|| match &resident.mixer {
+                            DeviceMixerWeights::Gdn(gdn) => {
+                                scratch.gdn.decode_core_from_hidden(
+                                    ctx, gdn, &gdn_states[state], &scratch.hidden,
+                                    &resident.input_layernorm, &mut scratch.normalized,
+                                    self.rms_norm_eps,
+                                )?;
+                                state += 1;
+                                scratch.gdn.finish_decode_projection(ctx, gdn)?;
+                                run_decode_gdn_moe_tail(ctx, resident, scratch, self.rms_norm_eps)
+                            }
+                            DeviceMixerWeights::FullAttention(_) => {
+                                run_decode_moe_tail(ctx, resident, scratch, self.rms_norm_eps)
+                            }
+                        })?;
+                    }
+                    if let Some(next) = weights.layers.get(end) {
+                        if let DeviceMixerWeights::FullAttention(a) = &next.mixer {
+                            qwen35_rms_norm(ctx, &scratch.hidden, &next.input_layernorm,
+                                &mut scratch.normalized, self.rms_norm_eps)?;
+                            bindings.capture_qkv(ctx, a, &scratch.normalized)?;
+                        }
+                    }
+                    Ok(())
+                })?;
+                spans.push((start, DecodeSpan {
+                    graph,
+                    layers: end - start,
+                    _bindings: Rc::clone(&bindings),
+                }));
+                start = end;
+            }
+            // Publish only after every preceding QKV and following O graph
+            // has been captured successfully.
+            for (index, span) in spans {
+                phases[index].span = Some(span);
+            }
+        }
+        Ok(())
     }
 
     /// Diagnostic used while bringing up graph replay on a new CUDA target.
@@ -1504,6 +1623,11 @@ impl Qwen35Decoder {
         // the following layer's input norm there, keeping the final tail intact.
         let pipeline_norm = fuse_prefill_residual && tokens >= 4096
             && scratch.hidden.dtype() == DType::F16 && ctx.caps().sm == 110;
+        let allow_span = decode_phases.and_then(|p| p.first()).is_some_and(|p| p.span.is_some())
+            && graph_gdn_full && graph_attention_moe
+            && gdn_checkpoints.is_none() && verify_phases.is_none()
+            && std::env::var("APXINF_QWEN35_HASH_TRACE").is_err();
+        let mut replayed_until = 0;
         for (layer_offset, (layer, resident)) in self
             .architecture
             .layers
@@ -1511,6 +1635,12 @@ impl Qwen35Decoder {
             .zip(&weights.layers)
             .enumerate()
         {
+            // These GDN layers were enqueued by the preceding span.
+            if layer_offset < replayed_until {
+                debug_assert!(matches!(&layer.mixer, MixerKind::Gdn(_)));
+                gdn_index += 1;
+                continue;
+            }
             if time_verify_layers && verify_phases.is_some() {
                 ctx.synchronize().map_err(Error::Cuda)?;
             }
@@ -1672,9 +1802,9 @@ impl Qwen35Decoder {
                                 })?;
                         }
                         if !prepared_gdn_full && !parallel_gdn {
-                            phases[layer_offset].replay().map_err(|error| {
-                                layer_error(layer.index, "GDN graph replay", error)
-                            })?;
+                            let count = phases[layer_offset].replay_decode(allow_span)
+                                .map_err(|error| layer_error(layer.index, "GDN graph replay", error))?;
+                            replayed_until = layer_offset + count;
                         }
                         if !graph_gdn_full && !graph_gdn_moe && !prepared_gdn_full && !parallel_gdn
                         {
@@ -1763,7 +1893,7 @@ impl Qwen35Decoder {
                     MixerKind::FullAttention(geometry),
                     DeviceMixerWeights::FullAttention(full_attention),
                 ) => {
-                    if !pipeline_norm || layer_offset == 0 {
+                    if !allow_span && (!pipeline_norm || layer_offset == 0) {
                         qwen35_rms_norm(
                             ctx,
                             &scratch.hidden,
@@ -1777,6 +1907,7 @@ impl Qwen35Decoder {
                         .run(
                             ctx,
                             FullAttentionRequest {
+                                captured_projections: allow_span,
                                 layer_index: layer.index,
                                 phase,
                                 persistent_projection_bindings: scratch
@@ -1803,15 +1934,15 @@ impl Qwen35Decoder {
                         .map_err(|error| {
                             layer_error(layer.index, "attention residual RMSNorm", error)
                         })?;
-                    } else {
+                    } else if !allow_span {
                         ops::add_into(ctx, &scratch.mixer_output, &scratch.hidden).map_err(
                             |error| layer_error(layer.index, "attention residual", error),
                         )?;
                     }
                     if let Some(phases) = decode_phases.filter(|_| graph_attention_moe) {
-                        phases[layer_offset].replay().map_err(|error| {
-                            layer_error(layer.index, "attention MoE graph replay", error)
-                        })?;
+                        let count = phases[layer_offset].replay_decode(allow_span)
+                            .map_err(|error| layer_error(layer.index, "attention MoE graph replay", error))?;
+                        replayed_until = layer_offset + count;
                     } else {
                         let moe = if let Some(weight) = next_norm {
                             scratch.moe.prefill_residual_norm(

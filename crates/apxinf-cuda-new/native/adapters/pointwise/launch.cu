@@ -319,7 +319,8 @@ cudaError_t launch(const apxinf_pointwise_spec_t& spec,
           if (cols == 4304 && bias != nullptr && spec.bias_rounding &&
               spec.activation == APXINF_POINTWISE_ACTIVATION_GELU) {
             constexpr int threads = 128;
-            const int64_t blocks = (count / 8 + threads - 1) / threads;
+            const int64_t blocks =
+                (kernels::vision_gelu_band_vectors(rows) + threads - 1) / threads;
             if (blocks <= INT_MAX) {
               kernels::vision_bias_gelu_f16<<<blocks, threads, 0, stream>>>(
                   reinterpret_cast<const uint4*>(input),

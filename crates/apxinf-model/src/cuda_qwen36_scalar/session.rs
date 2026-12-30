@@ -13,6 +13,7 @@ use apxinf_cuda_new::CudaContext;
 pub struct Qwen35Session<B: FullAttentionBackend> {
     prefill_execution: Option<PrefillExecution>,
     committed_decode_phases: Option<Vec<Qwen35DecodePhase>>,
+    decode_spans_ready: bool,
     decode_scratch: DecoderScratch,
     attention: B,
     committed_gdn: Vec<GdnState>,
@@ -69,6 +70,7 @@ impl<B: FullAttentionBackend> Qwen35Session<B> {
             committed_attention,
             decode_scratch: decoder.allocate_decode_scratch(ctx)?,
             committed_decode_phases: None,
+            decode_spans_ready: false,
             prefill_execution: None,
             capacity,
             position: 0,
@@ -168,6 +170,20 @@ impl<B: FullAttentionBackend> Qwen35Session<B> {
         }
         self.validate_capacity(start, 1)?;
         self.position = 0;
+        if !self.decode_spans_ready {
+            if let Some(phases) = self.committed_decode_phases.as_deref_mut() {
+                decoder.capture_decode_spans(
+                    ctx,
+                    weights,
+                    &self.committed_gdn,
+                    &mut self.decode_scratch,
+                    &mut self.attention,
+                    self.capacity,
+                    phases,
+                )?;
+            }
+            self.decode_spans_ready = true;
+        }
         let output = decoder.run_decode_reusing(
             ctx,
             weights,

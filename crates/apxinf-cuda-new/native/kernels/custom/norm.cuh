@@ -1063,6 +1063,7 @@ __global__ void vision_bias_residual_layer_norm_half2(
   __shared__ float scratch[16];
   const int64_t base = static_cast<int64_t>(blockIdx.x) * (width / 2);
   float2 values[items];
+  half2 result[items], scale[items], shift[items];
   float2 sum = {};
 #pragma unroll
   for (int i = 0; i < items; ++i) {
@@ -1071,11 +1072,19 @@ __global__ void vision_bias_residual_layer_norm_half2(
       const auto idx = base + col;
       const half2 biased = __hadd2(projection[idx], bias[col]);
       const half2 updated = __hadd2(biased, residual[idx]);
-      hidden[idx] = updated;
+      result[i] = updated;
+      scale[i] = weight[col];
+      shift[i] = norm_bias[col];
       values[i] = __half22float2(updated);
       sum.x += values[i].x;
       sum.y += values[i].y;
     }
+  }
+  // Issue all input reads before storing hidden, which may alias residual.
+#pragma unroll
+  for (int i = 0; i < items; ++i) {
+    const int col = threadIdx.x + i * threads;
+    if (col < width / 2) hidden[base + col] = result[i];
   }
   const float mean = vision_reduce_pair(sum, scratch) / width;
   float2 variance = {};
@@ -1093,8 +1102,8 @@ __global__ void vision_bias_residual_layer_norm_half2(
   for (int i = 0; i < items; ++i) {
     const int col = threadIdx.x + i * threads;
     if (col < width / 2) {
-      const float2 w = __half22float2(weight[col]);
-      const float2 b = __half22float2(norm_bias[col]);
+      const float2 w = __half22float2(scale[i]);
+      const float2 b = __half22float2(shift[i]);
       normalized[base + col] = __floats2half2_rn(
           values[i].x * inv_std * w.x + b.x, values[i].y * inv_std * w.y + b.y);
     }
