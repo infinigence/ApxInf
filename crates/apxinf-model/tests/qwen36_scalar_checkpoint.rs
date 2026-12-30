@@ -112,20 +112,22 @@ fn scalar_serving_images_then_text_preserves_forward_results() -> apxinf_core::R
     // Switch to text without an explicit reset, then keep an earlier decode
     // result alive across a subsequent forward of the same shape.
     let ids = [11, 12, 13, 14, 15, 16, 17, 18];
-    model.forward(&ids, 0)?;
-    let first = model.forward(&[19], ids.len() as u32)?;
-    let saved = to_cpu(&first)?.to_f32_vec()?;
-    let next = model.forward(&[20], ids.len() as u32 + 1)?;
-    assert_ne!(
-        first.storage().as_gpu().unwrap().ptr(),
-        next.storage().as_gpu().unwrap().ptr()
-    );
-    assert_eq!(saved, to_cpu(&first)?.to_f32_vec()?);
-    model.reset()?;
-    model.forward(&ids, 0)?;
-    assert_eq!(
-        saved,
-        to_cpu(&model.forward(&[19], ids.len() as u32)?)?.to_f32_vec()?
-    );
+    for rows in [1, 2] {
+        let current = &[19, 20][..rows];
+        let following = &[21, 22][..rows];
+        model.forward(&ids, 0)?;
+        let first = model.forward(current, ids.len() as u32)?;
+        let saved = to_cpu(&first)?.into_cpu_bytes()?;
+        let next = model.forward(following, (ids.len() + rows) as u32)?;
+        assert_ne!(
+            first.storage().as_gpu().unwrap().ptr(),
+            next.storage().as_gpu().unwrap().ptr()
+        );
+        assert_eq!(saved, to_cpu(&first)?.into_cpu_bytes()?);
+        model.reset()?;
+        model.forward(&ids, 0)?;
+        let replay = model.forward(current, ids.len() as u32)?;
+        assert_eq!(saved, to_cpu(&replay)?.into_cpu_bytes()?);
+    }
     Ok(())
 }
