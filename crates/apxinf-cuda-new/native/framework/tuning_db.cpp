@@ -3,21 +3,21 @@
 // The file name is an FNV-1a hash of the caller-provided exact key. The file
 // stores the full key on its first line and the opaque serialized recipe on its
 // second, so reads still reject hash collisions and truncated content. Writes
-// use a unique temporary file, fsync, rename and a directory fsync. Empty directories,
+// flush a unique temporary file before renaming it into place. Empty directories,
 // missing or malformed files, and I/O failures behave as cache misses; callers
 // own recipe serialization, parsing, and implementation validation.
 #include "runtime_internal.h"
 
-#include <filesystem>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
-#include <fcntl.h>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #ifdef _WIN32
-#include <process.h>
-#define getpid _getpid
+#include <io.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -57,9 +57,19 @@ void write_recipe(const std::string& directory, const std::string& key,
   if (error) return;
   const auto destination = path(directory, key);
   std::string temporary = destination + ".XXXXXX";
+  const std::string contents = key + '\n' + recipe + '\n';
+#ifdef _WIN32
+  // _mktemp_s only chooses a name. Exclusive creation closes the race
+  // between choosing it and opening it, even with concurrent writers.
+  if (_mktemp_s(temporary.data(), temporary.size() + 1) != 0) return;
+  std::FILE* file = nullptr;
+  if (fopen_s(&file, temporary.c_str(), "wbx") != 0) return;
+  bool complete = std::fwrite(contents.data(), 1, contents.size(), file) == contents.size() &&
+                  std::fflush(file) == 0 && _commit(_fileno(file)) == 0;
+  if (std::fclose(file) != 0) complete = false;
+#else
   const int fd = mkstemp(temporary.data());
   if (fd < 0) return;
-  const std::string contents = key + '\n' + recipe + '\n';
   size_t offset = 0;
   bool complete = true;
   while (offset < contents.size()) {
@@ -74,20 +84,19 @@ void write_recipe(const std::string& directory, const std::string& key,
   }
   if (complete) complete = ::fsync(fd) == 0;
   if (::close(fd) != 0) complete = false;
-  if (!complete) {
-    ::unlink(temporary.c_str());
+#endif
+  if (complete) std::filesystem::rename(temporary, destination, error);
+  if (!complete || error) {
+    std::filesystem::remove(temporary, error);
     return;
   }
-  std::filesystem::rename(temporary, destination, error);
-  if (error) {
-    ::unlink(temporary.c_str());
-    return;
-  }
+#ifndef _WIN32
   const int directory_fd = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY);
   if (directory_fd >= 0) {
     ::fsync(directory_fd);
     ::close(directory_fd);
   }
+#endif
 }
 
 }  // namespace apxinf::framework

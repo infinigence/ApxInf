@@ -13,7 +13,9 @@
 #include <cstdint>
 #include <type_traits>
 #include "../edge_nvfp4_moe/ordered_route_reduce.cuh"
+#if CUDART_VERSION >= 12080
 #include "../custom/swiglu_nvfp4_decode.cuh"
+#endif
 #include "../../include/apxinf_cuda/mlp.h"
 
 namespace apxinf::cuda_new::moe_launch {
@@ -1124,6 +1126,7 @@ extern "C" apxinf_status_t apxinf_swiglu_nvfp4_decode_f16(
     int64_t width, size_t scale_bytes, float input_scale,
     apxinf_cuda_stream_t stream) {
   return apxinf::framework::abi_boundary([&] {
+#if CUDART_VERSION >= 12080
     const auto aligned = [](const void* p) {
       return p && reinterpret_cast<uintptr_t>(p) % 16 == 0;
     };
@@ -1141,5 +1144,9 @@ extern "C" apxinf_status_t apxinf_swiglu_nvfp4_decode_f16(
         static_cast<uint8_t*>(packed), static_cast<uint8_t*>(scales),
         static_cast<int>(width), required, input_scale);
     apxinf::framework::check_cuda(cudaGetLastError());
+#else
+    throw apxinf::framework::Failure(
+        APXINF_STATUS_UNSUPPORTED, "NVFP4 SwiGLU decode requires CUDA 12.8 or newer");
+#endif
   });
 }

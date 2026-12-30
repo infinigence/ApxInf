@@ -31,85 +31,6 @@ fn stable_source_key(source: &Path, native: &Path) -> u64 {
         })
 }
 
-fn migrate_sibling_object_cache(
-    out: &Path,
-    object: &Path,
-    deps: &Path,
-    stamp: &Path,
-    cmdline: &str,
-) -> bool {
-    let Some(build_root) = out.parent().and_then(Path::parent) else {
-        return false;
-    };
-    // Native commands are identical across Cargo profiles (-O3 is explicit).
-    // Reuse only through the same full argv and dependency validation below.
-    let target_root = build_root
-        .parent()
-        .and_then(Path::parent)
-        .unwrap_or(build_root);
-    let roots = [
-        build_root.to_path_buf(),
-        target_root.join("debug/build"),
-        target_root.join("release/build"),
-    ];
-    let entries = roots
-        .into_iter()
-        .filter_map(|root| std::fs::read_dir(root).ok())
-        .flatten();
-    let Some(object_name) = object.file_name() else {
-        return false;
-    };
-    let Some(deps_name) = deps.file_name() else {
-        return false;
-    };
-    let Some(stamp_name) = stamp.file_name() else {
-        return false;
-    };
-    let current_out = out.to_string_lossy();
-    for entry in entries.flatten() {
-        if !entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with("apxinf-cuda-new-")
-        {
-            continue;
-        }
-        let candidate_out = entry.path().join("out");
-        if candidate_out == out {
-            continue;
-        }
-        let candidate_object = candidate_out.join(object_name);
-        let candidate_deps = candidate_out.join(deps_name);
-        let candidate_stamp = candidate_out.join(stamp_name);
-        let candidate_out_text = candidate_out.to_string_lossy();
-        let candidate_cmdline = cmdline.replace(current_out.as_ref(), candidate_out_text.as_ref());
-        if !nvcc_build::object_is_current(
-            &candidate_object,
-            &candidate_deps,
-            &candidate_stamp,
-            &candidate_cmdline,
-        ) {
-            continue;
-        }
-        std::fs::copy(&candidate_object, object).unwrap_or_else(|error| {
-            panic!(
-                "migrate {} to {}: {error}",
-                candidate_object.display(),
-                object.display()
-            )
-        });
-        let dependency_rule = std::fs::read_to_string(&candidate_deps)
-            .unwrap_or_else(|error| panic!("read {}: {error}", candidate_deps.display()))
-            .replace(candidate_out_text.as_ref(), current_out.as_ref());
-        std::fs::write(deps, dependency_rule)
-            .unwrap_or_else(|error| panic!("write {}: {error}", deps.display()));
-        std::fs::write(stamp, cmdline)
-            .unwrap_or_else(|error| panic!("write {}: {error}", stamp.display()));
-        return true;
-    }
-    false
-}
-
 fn write_arch_header(out: &Path, selection: &ArchSelection) -> PathBuf {
     let path = out.join("apxinf_cuda_arches.h");
     let mut header = String::from(
@@ -670,7 +591,6 @@ fn main() {
         "gemm/providers/custom.cu",
         "gemm/providers/pairwise_bf16.cu",
         "gemm/providers/weight_only.cpp",
-        "gemm/providers/pairwise_bf16.cu",
         "attention/candidates.cpp",
         "attention/tuning_key.cpp",
         "attention/autotune.cpp",
@@ -1039,7 +959,8 @@ fn main() {
     let mut objects = Vec::new();
     let workers = nvcc_build::parallelism();
     let mut jobs: Vec<nvcc_build::CompileJob> = Vec::new();
-    for (index, source) in generic_sources
+    let mut outputs = std::collections::HashSet::new();
+    for source in generic_sources
         .drain(..)
         .map(|source| (source, false, false, false, false, false, false))
         .chain(
@@ -1072,13 +993,18 @@ fn main() {
                 .into_iter()
                 .map(|source| (source, false, false, false, false, false, true)),
         )
-        .enumerate()
     {
         let (source, is_cutlass, is_sm110, is_cutlass_sm87, is_cutlass_sm89, is_fa2, is_fa2_e4m3) =
             source;
         let stem = source.file_stem().unwrap().to_string_lossy().to_string();
         let source_key = stable_source_key(&source, &native);
         let object = out.join(format!("gemm-{source_key:016x}-{stem}.o"));
+        assert!(
+            outputs.insert(object.clone()),
+            "duplicate nvcc output {} for {}",
+            object.display(),
+            source.display()
+        );
         let mut command = Command::new(&bundled_nvcc);
         command
             .arg("-c")
@@ -1345,7 +1271,8 @@ fn main() {
         }
         // Skip the compile when a previous run produced a current object: the
         // recorded command line is identical and every dependency is older.
-        // The misses join the worker pool after the loop.
+        // Keep reuse local to OUT_DIR. A sibling profile may have staged a
+        // different FA2 patch or generated header at the same relative path.
         let deps = out.join(format!("gemm-{source_key:016x}-{stem}.d"));
         let stamp = out.join(format!("gemm-{source_key:016x}-{stem}.cmdline"));
         let cmdline = nvcc_build::describe_command(&command);
@@ -1353,11 +1280,9 @@ fn main() {
             objects.push(object);
             continue;
         }
-        if !cfg!(windows) && migrate_sibling_object_cache(&out, &object, &deps, &stamp, &cmdline) {
-            objects.push(object);
-            continue;
+        if !cfg!(windows) {
+            command.arg("-MD").arg("-MF").arg(&deps);
         }
-        if !cfg!(windows) { command.arg("-MD").arg("-MF").arg(&deps); }
         jobs.push(nvcc_build::CompileJob {
             command,
             action: format!("compile {}", source.display()),
