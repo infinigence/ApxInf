@@ -136,7 +136,7 @@ pub(super) fn project_with_prequant(
         transpose_b,
     };
     if geglu {
-        ops::gemm_geglu(ctx, ops::GemmGegluArgs { gemm })?;
+        ops::gemm_geglu(ctx, ops::GemmGegluArgs { gemm, bias: None })?;
     } else {
         ops::gemm(ctx, gemm)?;
     }

@@ -120,4 +120,18 @@ extern "C" {
         eps: f32,
         blocks: u32,
     ) -> i32;
+    /// gate + residual + RMSNorm fold (BF16 action prologue).
+        pub(crate) fn launch_gate_residual_rms(
+        stream: *mut c_void,
+        x: *mut c_void,
+        residual: *mut c_void,
+        gate: *mut c_void,
+        weight: *mut c_void,
+        hidden: *mut c_void,
+        out: *mut c_void,
+        rows: u32,
+        cols: u32,
+        eps: f32,
+        blocks: u32,
+    ) -> i32;
 }

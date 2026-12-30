@@ -1055,3 +1055,672 @@ pub(super) fn enqueue_qkv_bias(ctx: &AscendNewContext, a: &RopeArgs<'_>) -> Resu
         )
     })
 }
+
+// ── BF16 native GEMM family ───────────────────────────────────────────
+//
+// The BF16 build runs one kernel per stage of its timeline (action
+// QKV/gate-up/down/output, the language QKV/gate-up/down trio, vision
+// QKV/FC1 and the norm+Euler fold), carried by
+// `libapxinf_950_bf16opt_kernels.so`. These launchers are additive: the FP8
+// entry points above keep working unchanged.
+
+extern "C" {
+    fn launch_vision_fc1_gelu_bf16(
+        stream: *mut c_void,
+        input: *mut c_void,
+        weight: *mut c_void,
+        bias: *mut c_void,
+        output: *mut c_void,
+    ) -> i32;
+}
+
+pub(super) fn enqueue_vision_fc1_gelu(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    weight: &Tensor,
+    bias: &Tensor,
+    output: &Tensor,
+) -> Result<()> {
+    status(unsafe {
+        launch_vision_fc1_gelu_bf16(
+            ctx.raw_stream(),
+            ptr(input)?,
+            ptr(weight)?,
+            ptr(bias)?,
+            ptr(output)?,
+        )
+    })
+}
+
+extern "C" {
+    fn launch_vision_fc1_gelu_norm_bf16(
+        stream: *mut c_void,
+        x1: *mut c_void,
+        residual: *mut c_void,
+        proj_bias: *mut c_void,
+        gamma: *mut c_void,
+        beta: *mut c_void,
+        hidden_out: *mut c_void,
+        input: *mut c_void,
+        weight: *mut c_void,
+        bias: *mut c_void,
+        output: *mut c_void,
+        eps: f32,
+    ) -> i32;
+}
+
+pub(super) fn enqueue_vision_fc1_gelu_norm(
+    ctx: &AscendNewContext,
+    x1: &Tensor,
+    residual: &Tensor,
+    proj_bias: &Tensor,
+    gamma: &Tensor,
+    beta: &Tensor,
+    eps: f32,
+    hidden_out: &Tensor,
+    normalized: &Tensor,
+    weight: &Tensor,
+    bias: &Tensor,
+    output: &Tensor,
+) -> Result<()> {
+    status(unsafe {
+        launch_vision_fc1_gelu_norm_bf16(
+            ctx.raw_stream(),
+            ptr(x1)?,
+            ptr(residual)?,
+            ptr(proj_bias)?,
+            ptr(gamma)?,
+            ptr(beta)?,
+            ptr(hidden_out)?,
+            ptr(normalized)?,
+            ptr(weight)?,
+            ptr(bias)?,
+            ptr(output)?,
+            eps,
+        )
+    })
+}
+
+extern "C" {
+    fn launch_lm_gate_up_geglu(
+        stream: *mut c_void,
+        input: *mut c_void,
+        weight: *mut c_void,
+        output: *mut c_void,
+    ) -> i32;
+}
+
+extern "C" {
+    fn launch_lm_down_950(
+        stream: *mut c_void,
+        input: *mut c_void,
+        weight: *mut c_void,
+        out: *mut c_void,
+    ) -> i32;
+}
+
+extern "C" {
+    fn launch_action_output_950(
+        stream: *mut c_void,
+        input: *mut c_void,
+        weight: *mut c_void,
+        out: *mut c_void,
+    ) -> i32;
+}
+
+extern "C" {
+    fn launch_vision_qkv_split_950(
+        stream: *mut c_void,
+        input: *mut c_void,
+        weight: *mut c_void,
+        bias: *mut c_void,
+        out_q: *mut c_void,
+        out_k: *mut c_void,
+        out_v: *mut c_void,
+    ) -> i32;
+}
+
+pub(super) fn enqueue_vision_qkv_split_950(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    weight: &Tensor,
+    bias: &Tensor,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+) -> Result<()> {
+    status(unsafe {
+        launch_vision_qkv_split_950(
+            ctx.raw_stream(),
+            ptr(input)?,
+            ptr(weight)?,
+            ptr(bias)?,
+            ptr(q)?,
+            ptr(k)?,
+            ptr(v)?,
+        )
+    })
+}
+
+extern "C" {
+    fn launch_vision_qkv_split_norm_950(
+        stream: *mut c_void,
+        x1: *mut c_void,
+        residual: *mut c_void,
+        proj_bias: *mut c_void,
+        gamma: *mut c_void,
+        beta: *mut c_void,
+        hidden_out: *mut c_void,
+        input: *mut c_void,
+        weight: *mut c_void,
+        bias: *mut c_void,
+        out_q: *mut c_void,
+        out_k: *mut c_void,
+        out_v: *mut c_void,
+        eps: f32,
+    ) -> i32;
+}
+
+pub(super) fn enqueue_vision_qkv_split_norm_950(
+    ctx: &AscendNewContext,
+    x1: &Tensor,
+    residual: &Tensor,
+    proj_bias: &Tensor,
+    gamma: &Tensor,
+    beta: &Tensor,
+    eps: f32,
+    hidden_out: &Tensor,
+    normalized: &Tensor,
+    weight: &Tensor,
+    bias: &Tensor,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+) -> Result<()> {
+    status(unsafe {
+        launch_vision_qkv_split_norm_950(
+            ctx.raw_stream(),
+            ptr(x1)?,
+            ptr(residual)?,
+            ptr(proj_bias)?,
+            ptr(gamma)?,
+            ptr(beta)?,
+            ptr(hidden_out)?,
+            ptr(normalized)?,
+            ptr(weight)?,
+            ptr(bias)?,
+            ptr(q)?,
+            ptr(k)?,
+            ptr(v)?,
+            eps,
+        )
+    })
+}
+
+extern "C" {
+    fn launch_language_out_950(
+        stream: *mut c_void,
+        input: *mut c_void,
+        weight: *mut c_void,
+        out: *mut c_void,
+    ) -> i32;
+}
+
+pub(super) fn enqueue_language_out_950(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    weight: &Tensor,
+    out: &Tensor,
+) -> Result<()> {
+    status(unsafe {
+        launch_language_out_950(
+            ctx.raw_stream(),
+            ptr(input)?,
+            ptr(weight)?,
+            ptr(out)?,
+        )
+    })
+}
+
+pub(super) fn enqueue_action_output_950(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    weight: &Tensor,
+    out: &Tensor,
+) -> Result<()> {
+    status(unsafe {
+        launch_action_output_950(
+            ctx.raw_stream(),
+            ptr(input)?,
+            ptr(weight)?,
+            ptr(out)?,
+        )
+    })
+}
+
+pub(super) fn enqueue_lm_down_950(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    weight: &Tensor,
+    out: &Tensor,
+) -> Result<()> {
+    status(unsafe {
+        launch_lm_down_950(
+            ctx.raw_stream(),
+            ptr(input)?,
+            ptr(weight)?,
+            ptr(out)?,
+        )
+    })
+}
+
+pub(super) fn enqueue_lm_gate_up_geglu(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    weight: &Tensor,
+    output: &Tensor,
+) -> Result<()> {
+    status(unsafe {
+        launch_lm_gate_up_geglu(
+            ctx.raw_stream(),
+            ptr(input)?,
+            ptr(weight)?,
+            ptr(output)?,
+        )
+    })
+}
+
+extern "C" {
+    fn launch_lm_qkv_rope(
+        stream: *mut c_void,
+        input: *mut c_void,
+        weight: *mut c_void,
+        cos: *mut c_void,
+        sin: *mut c_void,
+        q: *mut c_void,
+        k: *mut c_void,
+        v: *mut c_void,
+    ) -> i32;
+}
+
+pub(super) fn enqueue_lm_qkv_rope(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    weight: &Tensor,
+    cos: usize,
+    sin: usize,
+    q: &Tensor,
+    key_cache: &Tensor,
+    value_cache: &Tensor,
+) -> Result<()> {
+    status(unsafe {
+        launch_lm_qkv_rope(
+            ctx.raw_stream(),
+            ptr(input)?,
+            ptr(weight)?,
+            cos as *mut c_void,
+            sin as *mut c_void,
+            ptr(q)?,
+            ptr(key_cache)?,
+            ptr(value_cache)?,
+        )
+    })
+}
+
+extern "C" {
+    fn launch_action_qkv_rope(
+        stream: *mut c_void,
+        input: *mut c_void,
+        weight: *mut c_void,
+        bias: *mut c_void,
+        cos: *mut c_void,
+        sin: *mut c_void,
+        q: *mut c_void,
+        k: *mut c_void,
+        v: *mut c_void,
+    ) -> i32;
+    fn launch_action_norm_qkv_rope(
+        stream: *mut c_void,
+        input: *mut c_void,
+        weight: *mut c_void,
+        bias: *mut c_void,
+        cos: *mut c_void,
+        sin: *mut c_void,
+        q: *mut c_void,
+        k: *mut c_void,
+        v: *mut c_void,
+        x: *mut c_void,
+        residual: *mut c_void,
+        gate: *mut c_void,
+        nweight: *mut c_void,
+        hidden: *mut c_void,
+        eps: f32,
+    ) -> i32;
+    fn launch_action_norm_only_qkv_rope(
+        stream: *mut c_void,
+        input: *mut c_void,
+        weight: *mut c_void,
+        bias: *mut c_void,
+        cos: *mut c_void,
+        sin: *mut c_void,
+        q: *mut c_void,
+        k: *mut c_void,
+        v: *mut c_void,
+        x: *mut c_void,
+        nweight: *mut c_void,
+        eps: f32,
+    ) -> i32;
+}
+
+pub(super) fn enqueue_action_qkv_rope(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    weight: &Tensor,
+    bias: &Tensor,
+    cos: usize,
+    sin: usize,
+    q: &Tensor,
+    key_cache_ptr: usize,
+    value_cache_ptr: usize,
+) -> Result<()> {
+    status(unsafe {
+        launch_action_qkv_rope(
+            ctx.raw_stream(),
+            ptr(input)?,
+            ptr(weight)?,
+            ptr(bias)?,
+            cos as *mut c_void,
+            sin as *mut c_void,
+            ptr(q)?,
+            key_cache_ptr as *mut c_void,
+            value_cache_ptr as *mut c_void,
+        )
+    })
+}
+
+pub(super) fn enqueue_action_norm_qkv_rope(
+    ctx: &AscendNewContext,
+    normalized: &Tensor,
+    weight: &Tensor,
+    bias: &Tensor,
+    cos: usize,
+    sin: usize,
+    q: &Tensor,
+    key_cache_ptr: usize,
+    value_cache_ptr: usize,
+    x: &Tensor,
+    residual: &Tensor,
+    gate: &Tensor,
+    nweight: &Tensor,
+    hidden: &Tensor,
+    eps: f32,
+) -> Result<()> {
+    status(unsafe {
+        launch_action_norm_qkv_rope(
+            ctx.raw_stream(),
+            ptr(normalized)?,
+            ptr(weight)?,
+            ptr(bias)?,
+            cos as *mut c_void,
+            sin as *mut c_void,
+            ptr(q)?,
+            key_cache_ptr as *mut c_void,
+            value_cache_ptr as *mut c_void,
+            ptr(x)?,
+            ptr(residual)?,
+            ptr(gate)?,
+            ptr(nweight)?,
+            ptr(hidden)?,
+            eps,
+        )
+    })
+}
+
+pub(super) fn enqueue_action_norm_only_qkv_rope(
+    ctx: &AscendNewContext,
+    normalized: &Tensor,
+    weight: &Tensor,
+    bias: &Tensor,
+    cos: usize,
+    sin: usize,
+    q: &Tensor,
+    key_cache_ptr: usize,
+    value_cache_ptr: usize,
+    x: &Tensor,
+    nweight: &Tensor,
+    eps: f32,
+) -> Result<()> {
+    status(unsafe {
+        launch_action_norm_only_qkv_rope(
+            ctx.raw_stream(),
+            ptr(normalized)?,
+            ptr(weight)?,
+            ptr(bias)?,
+            cos as *mut c_void,
+            sin as *mut c_void,
+            ptr(q)?,
+            key_cache_ptr as *mut c_void,
+            value_cache_ptr as *mut c_void,
+            ptr(x)?,
+            ptr(nweight)?,
+            eps,
+        )
+    })
+}
+
+extern "C" {
+    fn launch_action_down_geglu(
+        stream: *mut c_void,
+        gate_up: *mut c_void,
+        bias: *mut c_void,
+        activated: *mut c_void,
+        weight: *mut c_void,
+        out: *mut c_void,
+    ) -> i32;
+}
+
+pub(super) fn enqueue_action_down_geglu(
+    ctx: &AscendNewContext,
+    gate_up: &Tensor,
+    bias: Option<&Tensor>,
+    activated: &Tensor,
+    weight: &Tensor,
+    out: &Tensor,
+) -> Result<()> {
+    let bias_ptr = match bias {
+        Some(b) => ptr(b)?,
+        None => std::ptr::null_mut(),
+    };
+    status(unsafe {
+        launch_action_down_geglu(
+            ctx.raw_stream(),
+            ptr(gate_up)?,
+            bias_ptr,
+            ptr(activated)?,
+            ptr(weight)?,
+            ptr(out)?,
+        )
+    })
+}
+
+extern "C" {
+    fn launch_action_out_norm_euler(
+        stream: *mut c_void,
+        projected: *mut c_void,
+        gate: *mut c_void,
+        residual: *mut c_void,
+        norm_weight: *mut c_void,
+        normalized: *mut c_void,
+        gemm_weight: *mut c_void,
+        bias: *mut c_void,
+        state: *mut c_void,
+        updated: *mut c_void,
+        eps: f32,
+        dt: f32,
+    ) -> i32;
+}
+
+pub(super) fn enqueue_action_out_norm_euler(
+    ctx: &AscendNewContext,
+    projected: &Tensor,
+    gate: &Tensor,
+    residual: &Tensor,
+    norm_weight: &Tensor,
+    eps: f32,
+    gemm_weight: &Tensor,
+    bias: &Tensor,
+    state: &Tensor,
+    dt: f32,
+    normalized: &Tensor,
+    updated: &Tensor,
+) -> Result<()> {
+    status(unsafe {
+        launch_action_out_norm_euler(
+            ctx.raw_stream(),
+            ptr(projected)?,
+            ptr(gate)?,
+            ptr(residual)?,
+            ptr(norm_weight)?,
+            ptr(normalized)?,
+            ptr(gemm_weight)?,
+            ptr(bias)?,
+            ptr(state)?,
+            ptr(updated)?,
+            eps,
+            dt,
+        )
+    })
+}
+
+extern "C" {
+    fn launch_action_gate_up_norm(
+        stream: *mut c_void,
+        projected: *mut c_void,
+        residual: *mut c_void,
+        gate: *mut c_void,
+        norm_weight: *mut c_void,
+        hidden: *mut c_void,
+        normalized: *mut c_void,
+        weight: *mut c_void,
+        bias: *mut c_void,
+        out: *mut c_void,
+        eps: f32,
+    ) -> i32;
+}
+
+pub(super) fn enqueue_action_gate_up_norm(
+    ctx: &AscendNewContext,
+    projected: &Tensor,
+    residual: &Tensor,
+    gate: &Tensor,
+    norm_weight: &Tensor,
+    hidden: &Tensor,
+    normalized: &Tensor,
+    weight: &Tensor,
+    bias: &Tensor,
+    out: &Tensor,
+    eps: f32,
+) -> Result<()> {
+    status(unsafe {
+        launch_action_gate_up_norm(
+            ctx.raw_stream(),
+            ptr(projected)?,
+            ptr(residual)?,
+            ptr(gate)?,
+            ptr(norm_weight)?,
+            ptr(hidden)?,
+            ptr(normalized)?,
+            ptr(weight)?,
+            ptr(bias)?,
+            ptr(out)?,
+            eps,
+        )
+    })
+}
+
+pub(super) fn enqueue_lm_gate_up_geglu_gelu_mul(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    output: &Tensor,
+    rows: usize,
+) -> Result<()> {
+    let in_shape = apxinf_core::Shape::new(vec![rows * 128, 256]);
+    let out_shape = apxinf_core::Shape::new(vec![rows * 128, 128]);
+    let acl_in = crate::runtime::acl_tensor::AclTensor::from_device(
+        super::gemm::device_ptr(input)?,
+        &in_shape,
+        DType::BF16,
+    );
+    let acl_out = crate::runtime::acl_tensor::AclTensor::from_device(
+        super::gemm::device_ptr(output)?,
+        &out_shape,
+        DType::BF16,
+    );
+    let approximate = std::ffi::CString::new("tanh").unwrap();
+    crate::runtime::acl_tensor::run_op(
+        |ws, exec| unsafe {
+            crate::runtime::ffi::aclnn::aclnnGeluMulGetWorkspaceSize(
+                acl_in.raw(),
+                approximate.as_ptr(),
+                acl_out.raw(),
+                ws,
+                exec,
+            )
+        },
+        |ws, size, exec, s| unsafe {
+            crate::runtime::ffi::aclnn::aclnnGeluMul(ws, size, exec, s)
+        },
+        ctx.raw_stream(),
+        "aclnnGeluMul (LM fallback)",
+    )
+    .map_err(|e| Error::Other(format!("aclnnGeluMul LM fallback: {e}")))
+}
+
+pub(super) fn try_gate_residual_rms(
+    ctx: &AscendNewContext,
+    x: &Tensor,
+    residual: &Tensor,
+    gate: &Tensor,
+    weight: &Tensor,
+    hidden: &Tensor,
+    normalized: &Tensor,
+    eps: f32,
+) -> Result<bool> {
+    let Some(rows) = rows_1024(x) else {
+        return Ok(false);
+    };
+    if rows == 0
+        || !supported(ctx, &[x, residual, gate, weight, hidden, normalized])
+        || x.shape() != residual.shape()
+        || x.shape() != hidden.shape()
+        || x.shape() != normalized.shape()
+        || gate.numel() != 1024
+        || weight.numel() != 1024
+        || !eps.is_finite()
+        || eps <= 0.0
+    {
+        return Ok(false);
+    }
+    status(unsafe {
+        launch_gate_residual_rms(
+            ctx.raw_stream(),
+            ptr(x)?,
+            ptr(residual)?,
+            ptr(gate)?,
+            ptr(weight)?,
+            ptr(hidden)?,
+            ptr(normalized)?,
+            rows,
+            1024,
+            eps,
+            gate_blocks(),
+        )
+    })?;
+    Ok(true)
+}
+
+fn gate_blocks() -> u32 {
+    // 50 rows over 16 blocks: 12 blocks take 4 rows and 1 takes 2.
+    // Full-model paired A/B against 18 blocks: +0.069 ms median (4/4 wins).
+    16
+}

@@ -460,6 +460,27 @@ extern "C" {
     ) -> aclnnStatus;
 }
 
+// ---- Operator: aclnnGeluMul ----
+// GeluMul: each row of `input` is split into two equal halves; out = gelu(left) * right.
+// The BF16 vision FC1 epilogue fuses its GELU and gate multiply through this.
+
+extern "C" {
+    pub fn aclnnGeluMulGetWorkspaceSize(
+        input: *const aclTensor,
+        approximate: *const c_char,
+        out: *const aclTensor,
+        workspace_size: *mut u64,
+        executor: *mut *mut aclOpExecutor,
+    ) -> aclnnStatus;
+
+    pub fn aclnnGeluMul(
+        workspace: *mut c_void,
+        workspace_size: u64,
+        executor: *mut aclOpExecutor,
+        stream: aclrtStream,
+    ) -> aclnnStatus;
+}
+
 // ---- Operator: aclnnGeGlu ----
 // GeGLU: split input along dim, out = A * Gelu(B)
 // approximate: 0 = tanh, 1 = none

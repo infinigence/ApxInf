@@ -390,11 +390,11 @@ fn gemm_geglu_bf16_prequant(
     // 910B reuses an explicit [M, 2N] projection buffer across steps; the 950
     // op allocates its own intermediate.
     #[cfg(feature = "ascend-910b-fusions")]
-    l3_gemm_geglu_with_scratch(ctx, GemmGegluArgs { gemm }, projection)?;
+    l3_gemm_geglu_with_scratch(ctx, GemmGegluArgs { gemm, bias: None }, projection)?;
     #[cfg(not(feature = "ascend-910b-fusions"))]
     {
         let _ = projection;
-        l3_gemm_geglu(ctx, GemmGegluArgs { gemm })?;
+        l3_gemm_geglu(ctx, GemmGegluArgs { gemm, bias: None })?;
     }
     Ok(output)
 }

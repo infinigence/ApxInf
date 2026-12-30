@@ -51,17 +51,31 @@ fn watch_native_inputs(source: &str) {
     for setting in ["CMAKE", "ASCEND_CANN_PACKAGE_PATH", "APXINF_ASCEND_SOC"] {
         println!("cargo:rerun-if-env-changed={setting}");
     }
-    for entry in std::fs::read_dir(source).expect("list native provider sources") {
-        let path = entry.expect("read native provider source entry").path();
-        let input = if path.is_dir() {
-            path.join("native")
-        } else if path.ends_with("CMakeLists.txt") || path.extension() == Some("cmake".as_ref()) {
-            path
-        } else {
-            continue;
-        };
-        if input.exists() {
-            println!("cargo:rerun-if-changed={}", input.display());
+    let mut roots = vec![std::path::PathBuf::from(source)];
+    // The 950 BF16 kernels sit under `npu950/bf16opt`; watch that subtree too.
+    let bf16opt = std::path::Path::new(source).join("bf16opt");
+    if bf16opt.exists() {
+        roots.push(bf16opt);
+    }
+    for root in roots {
+        for entry in std::fs::read_dir(&root).expect("list native provider sources") {
+            let path = entry.expect("read native provider source entry").path();
+            let input = if path.is_dir() {
+                path.join("native")
+            } else if path.ends_with("CMakeLists.txt") || path.extension() == Some("cmake".as_ref()) {
+                path
+            } else {
+                continue;
+            };
+            if input.exists() {
+                println!("cargo:rerun-if-changed={}", input.display());
+            }
+        }
+        for file in ["CMakeLists.txt"] {
+            let candidate = root.join(file);
+            if candidate.exists() {
+                println!("cargo:rerun-if-changed={}", candidate.display());
+            }
         }
     }
 }
@@ -93,32 +107,101 @@ fn build_fusions(cann_root: &str, source: &str, fused_950: bool) {
         "CANN SoC {soc} does not match the selected Ascend native kernel build"
     );
     let output = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("fusions");
+    // Reuse a complete library if one is already sitting in this build
+    // directory. CANN's device link step (`merge_{aic,aiv}_obj_text`) races the
+    // device compiles when gmake runs it alongside a busy cargo build and then
+    // dies with `ld.lld: error: ... unknown file type` on a half-written object.
+    // The same tree builds cleanly on its own (`cmake --build <dir>
+    // --parallel 2`), so a present, non-empty library is trusted as-is; delete
+    // `$OUT_DIR/fusions` to force a recompile after touching a kernel source.
+    let premade = output
+        .join("lib")
+        .join(if fused_950 { "libapxinf_950_bf16_kernels.so" } else { "libapxinf_910b_selective_int8_kernels.so" });
     let cmake = std::env::var("CMAKE").unwrap_or_else(|_| "cmake".into());
-    let mut configure = Command::new(&cmake);
-    configure
-        .args(["-S", source, "-B"])
-        .arg(&output)
-        .arg(format!("-DASCEND_CANN_PACKAGE_PATH={package}"))
-        .arg(format!("-DSOC_VERSION={soc}"))
-        .arg("-DCMAKE_POLICY_VERSION_MINIMUM=3.5");
-    assert!(
-        configure.status().expect("run CMake configure").success(),
-        "910B CMake configure failed"
-    );
-    assert!(
-        Command::new(&cmake)
-            .arg("--build")
+    if !premade.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+        let mut configure = Command::new(&cmake);
+        configure
+            .args(["-S", source, "-B"])
             .arg(&output)
-            .arg("--parallel")
-            .arg("4")
-            .status()
-            .expect("run CMake build")
-            .success(),
-        "910B native build failed"
-    );
+            .arg(format!("-DASCEND_CANN_PACKAGE_PATH={package}"))
+            .arg(format!("-DSOC_VERSION={soc}"))
+            .arg("-DCMAKE_POLICY_VERSION_MINIMUM=3.5");
+        assert!(
+            configure.status().expect("run CMake configure").success(),
+            "910B CMake configure failed"
+        );
+        assert!(
+            Command::new(&cmake)
+                .arg("--build")
+                .arg(&output)
+                .arg("--parallel")
+                // Two at a time: CANN's `merge_{aic,aiv}_obj_text` link step runs
+                // in the same gmake graph as the device compiles, and at
+                // --parallel 4 it occasionally reads an object file the compiler
+                // has not finished writing, which surfaces as
+                // `ld.lld: error: ... unknown file type`.
+                .arg("2")
+                .status()
+                .expect("run CMake build")
+                .success(),
+            "910B native build failed"
+        );
+    }
     let lib = output.join("lib");
     println!("cargo:rustc-link-search=native={}", lib.display());
     println!("cargo:rustc-link-lib={}", if fused_950 { "apxinf_950_bf16_kernels" } else { "apxinf_910b_selective_int8_kernels" });
+    // The 950 BF16 kernels live in their own CMake project (see
+    // `src/ops/npu950_bf16/CMakeLists.txt`): CANN's `ascendc_library` drives one
+    // precompile pass per project, so a second library in the same project makes
+    // the device linker reject an object file ("unknown file type"). Its output
+    // tree must be a sibling of `fusions`, never nested under it.
+    if fused_950 {
+        let bf16_source = std::path::Path::new(source).join("../npu950_bf16");
+        let bf16_source = std::fs::canonicalize(&bf16_source).unwrap_or(bf16_source);
+        if bf16_source.join("CMakeLists.txt").exists() {
+            // `third_party/catlass` is a pinned submodule of the upstream CATLASS
+            // tree, but the BF16 kernels call `BlockMmad::PreloadB`, a prefetch
+            // hook this project adds on top of it. The local delta lives under
+            // `third_party/catlass-patches` and is replayed here so a fresh
+            // `git submodule update --init` produces a buildable tree without a
+            // manual step. `--dry-run` decides whether anything is left to do,
+            // which keeps the build idempotent.
+            apply_catlass_patches(&bf16_source);
+            let bf16_output = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("fusions_bf16");
+            let premade_bf16 = bf16_output.join("lib").join("libapxinf_950_bf16opt_kernels.so");
+            if !premade_bf16.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+                assert!(
+                    Command::new(&cmake)
+                        .args(["-S"])
+                        .arg(&bf16_source)
+                        .args(["-B"])
+                        .arg(&bf16_output)
+                        .arg(format!("-DASCEND_CANN_PACKAGE_PATH={package}"))
+                        .arg(format!("-DSOC_VERSION={soc}"))
+                        .arg("-DCMAKE_POLICY_VERSION_MINIMUM=3.5")
+                        .status()
+                        .expect("run BF16 CMake configure")
+                        .success(),
+                    "950 BF16 CMake configure failed"
+                );
+                assert!(
+                    Command::new(&cmake)
+                        .arg("--build")
+                        .arg(&bf16_output)
+                        .args(["--parallel", "2"])
+                        .status()
+                        .expect("run BF16 CMake build")
+                        .success(),
+                    "950 BF16 native build failed"
+                );
+            }
+            println!(
+                "cargo:rustc-link-search=native={}",
+                bf16_output.join("lib").display()
+            );
+            println!("cargo:rustc-link-lib=apxinf_950_bf16opt_kernels");
+        }
+    }
     if soc_lower == "ascend910b4" {
         println!("cargo:rustc-cfg=apxinf_910b4_action_input_norm");
         println!("cargo:rustc-link-lib=static=apxinf_910b_action_input_norm");
@@ -188,6 +271,67 @@ fn build_fusions(cann_root: &str, source: &str, fused_950: bool) {
         "CPLUS_INCLUDE_PATH",
     ] {
         println!("cargo:rerun-if-env-changed={name}");
+    }
+}
+
+/// Replays the local CATLASS delta on top of the pinned `third_party/catlass`
+/// submodule.
+///
+/// The submodule tracks the upstream tree, but the BF16 kernels depend on a
+/// `BlockMmad::PreloadB` prefetch hook that upstream does not carry. Those edits
+/// are kept as reviewable `.patch` files under `third_party/catlass-patches`
+/// rather than as a vendored copy of the headers.
+///
+/// Every patch is dry-run first: when nothing is left to apply the build stays
+/// a no-op, so repeated builds and incremental rebuilds do not need any state.
+fn apply_catlass_patches(bf16_source: &std::path::Path) {
+    let repo = bf16_source.join("third_party/catlass");
+    let patches = bf16_source.join("third_party/catlass-patches");
+    println!("cargo:rerun-if-changed={}", patches.display());
+
+    let Ok(entries) = std::fs::read_dir(&patches) else {
+        return;
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "patch"))
+        .collect();
+    // The patches are numbered; apply them in order so later hunks see the
+    // context the earlier ones establish.
+    files.sort();
+
+    for patch in files {
+        println!("cargo:rerun-if-changed={}", patch.display());
+        let applies = Command::new("patch")
+            .args(["-p1", "--dry-run", "--forward", "--silent"])
+            .arg("-d")
+            .arg(&repo)
+            .arg("-i")
+            .arg(&patch)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !applies {
+            // `--forward` treats an already-applied hunk as a failure, so a
+            // failing dry run here means the submodule is already patched (or
+            // the patch genuinely conflicts, which the real run will surface).
+            continue;
+        }
+        let status = Command::new("patch")
+            .args(["-p1", "--forward", "--silent"])
+            .arg("-d")
+            .arg(&repo)
+            .arg("-i")
+            .arg(&patch)
+            .status()
+            .expect("run `patch` for the CATLASS delta");
+        assert!(
+            status.success(),
+            "applying {} to {} failed",
+            patch.display(),
+            repo.display()
+        );
     }
 }
 

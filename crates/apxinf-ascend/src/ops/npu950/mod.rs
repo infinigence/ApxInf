@@ -196,8 +196,15 @@ pub use attention::{attention, AttentionArgs, AttentionMask, AttentionPolicy};
 pub use cache::{concat_rows, reserve_prefix};
 pub use gather::{gather, GatherArgs, GatherPatchGeometry, GatherSemantic};
 pub use gemm::{
-    gemm, gemm_bias, gemm_geglu, GemmArgs, GemmBiasArgs, GemmGegluArgs, GemmImpl, GemmPolicy,
+    gemm, gemm_bias, gemm_bias_gelu, gemm_geglu, GemmArgs, GemmBiasArgs, GemmBiasGeluArgs,
+    GemmGegluArgs, GemmImpl, GemmPolicy,
     GemmQuantization, WeightVersion, dynamic_quantize,
+};
+#[cfg(feature = "950-bf16")]
+pub use gemm::{
+    action_down_geglu_950, action_gate_up_norm_950, action_gate_up_raw_950, action_out_norm_euler_950,
+    action_output_950, language_out_950, lm_down_950, vision_fc1_gelu_norm_950,
+    vision_qkv_split_950, vision_qkv_split_norm_950,
 };
 pub use norm::{
     ada_gate_residual, ada_gate_residual_rms_norm, ada_gate_residual_rms_norm_cast,
@@ -206,6 +213,7 @@ pub use norm::{
     adaptive_rms_norm, adaptive_rms_norm_cast, adaptive_rms_norm_cast_codes_only,
     add_layer_norm, bias_residual, bias_residual_layer_norm, bias_residual_rms_norm,
     bias_then_residual, inplace_add_rms_norm_zero_copy, layer_norm, rms_norm,
+    try_gate_residual_rms_norm,
     AdaGateResidualArgs, AdaGateResidualRmsNormArgs, AdaptiveRmsNormArgs,
     AddLayerNormArgs, BiasResidualArgs, BiasResidualLayerNormArgs, BiasResidualRmsNormArgs,
     BiasThenResidualArgs, LayerNormArgs, RmsNormArgs,
@@ -218,6 +226,10 @@ pub use pointwise::{
     ExpertGateUpAdarms, PointwiseActivation, PointwiseArgs, PointwiseSemantic,
 };
 pub use rope::{rope, RopeArgs, RopeSemantic};
+#[cfg(feature = "950-bf16")]
+pub use rope::{
+    try_action_norm_only_qkv_rope, try_action_norm_qkv_rope, try_action_qkv_rope, try_lm_qkv_rope,
+};
 pub use shape_ops::{transpose, cast, cat, expand, sub, div, clamp};
 
 // ── Legacy raw helpers (torch_npu graph alignment) ─────────────────────
@@ -379,4 +391,72 @@ pub fn aclnn_add(
         "aclnnAdd",
     )
     .map_err(|e| apxinf_core::Error::Other(format!("aclnn_add: {e}")))
+}
+
+// BF16 path helpers: scaled residual add and a dtype-typed scalar multiply;
+// both used by the action prologue before the native kernels take over.
+pub fn aclnn_add_scaled(
+    self_ptr: usize,
+    out_ptr: usize,
+    shape: &apxinf_core::Shape,
+    alpha: impl FnOnce() -> f32,
+    other_ptr: usize,
+    other_shape: &apxinf_core::Shape,
+    dtype: apxinf_core::DType,
+    stream: crate::runtime::ffi::acl::aclrtStream,
+) -> apxinf_core::Result<()> {
+    if shape.numel() == 0 {
+        return Ok(());
+    }
+    let acl_self = crate::runtime::acl_tensor::AclTensor::from_device(self_ptr, shape, dtype);
+    let acl_other = crate::runtime::acl_tensor::AclTensor::from_device(other_ptr, other_shape, dtype);
+    let acl_out = crate::runtime::acl_tensor::AclTensor::from_device(out_ptr, shape, dtype);
+    let acl_alpha = crate::runtime::acl_tensor::AclScalar::f32(alpha());
+    crate::runtime::acl_tensor::run_op(
+        |ws, exec| unsafe {
+            crate::runtime::ffi::aclnn::aclnnAddGetWorkspaceSize(
+                acl_self.raw(),
+                acl_other.raw(),
+                acl_alpha.raw(),
+                acl_out.raw(),
+                ws,
+                exec,
+            )
+        },
+        |ws, ws_size, exec, s| unsafe { crate::runtime::ffi::aclnn::aclnnAdd(ws, ws_size, exec, s) },
+        stream,
+        "aclnnAdd (euler)",
+    )
+    .map_err(|e| apxinf_core::Error::Other(format!("aclnn_add_scaled: {e}")))
+}
+
+pub fn aclnn_muls_with(
+    input_ptr: usize,
+    out_ptr: usize,
+    shape: &apxinf_core::Shape,
+    scalar: impl FnOnce() -> f32,
+    dtype: apxinf_core::DType,
+    stream: crate::runtime::ffi::acl::aclrtStream,
+) -> apxinf_core::Result<()> {
+    if shape.numel() == 0 {
+        return Ok(());
+    }
+    let acl_in = crate::runtime::acl_tensor::AclTensor::from_device(input_ptr, shape, dtype);
+    let acl_out = crate::runtime::acl_tensor::AclTensor::from_device(out_ptr, shape, dtype);
+    let acl_scalar = crate::runtime::acl_tensor::AclScalar::f32(scalar());
+    crate::runtime::acl_tensor::run_op(
+        |ws, exec| unsafe {
+            crate::runtime::ffi::aclnn::aclnnMulsGetWorkspaceSize(
+                acl_in.raw(),
+                acl_scalar.raw(),
+                acl_out.raw(),
+                ws,
+                exec,
+            )
+        },
+        |ws, ws_size, exec, s| unsafe { crate::runtime::ffi::aclnn::aclnnMuls(ws, ws_size, exec, s) },
+        stream,
+        "aclnnMuls",
+    )
+    .map_err(|e| apxinf_core::Error::Other(format!("aclnn_muls: {e}")))
 }

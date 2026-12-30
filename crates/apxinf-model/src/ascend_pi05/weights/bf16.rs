@@ -70,6 +70,85 @@ mod linear {
                 channel_scales: None,
             })
         }
+        /// Pack gate and up projections with columns interleaved in blocks of
+        /// `chunk`: `[gate_chunk0 | up_chunk0 | gate_chunk1 | up_chunk1 ...]`.
+        /// The CANN `aclnnGeluMul` path reads each 2*chunk row slice as
+        /// `gelu(left) * right`; this layout produces the canonical activation
+        /// columns without extra transpose or permutation kernels.
+        pub fn from_host_gate_up_interleaved(
+            up: &LinearWeights,
+            gate: &LinearWeights,
+            chunk: usize,
+            context: &Context,
+        ) -> Result<Self> {
+            let up_t = to_bf16_host(&up.weight)?;
+            let gate_t = to_bf16_host(&gate.weight)?;
+            let dims = up_t.shape().dims().to_vec();
+            let gdims = gate_t.shape().dims().to_vec();
+            if dims.len() != 2 || gdims != dims {
+                return Err(Error::Other(format!(
+                    "interleaved gate/up weights must share a 2-D shape: {dims:?} vs {gdims:?}"
+                )));
+            }
+            let (rows, cols) = (dims[0], dims[1]);
+            if chunk == 0 || cols % chunk != 0 {
+                return Err(Error::Other(format!(
+                    "interleaved gate/up: chunk {chunk} does not divide {cols}"
+                )));
+            }
+            let gate_v = gate_t.as_bf16()?;
+            let up_v = up_t.as_bf16()?;
+            let chunks = cols / chunk;
+            let mut weight_v = vec![half::bf16::ZERO; rows * 2 * cols];
+            for row in 0..rows {
+                let src = row * cols;
+                let dst = row * 2 * cols;
+                for c in 0..chunks {
+                    let s = src + c * chunk;
+                    let d = dst + 2 * c * chunk;
+                    weight_v[d..d + chunk].copy_from_slice(&gate_v[s..s + chunk]);
+                    weight_v[d + chunk..d + 2 * chunk].copy_from_slice(&up_v[s..s + chunk]);
+                }
+            }
+            let weight_t = Tensor::from_bf16(vec![rows, 2 * cols], &weight_v)?;
+            let bias = match (up.bias.as_ref(), gate.bias.as_ref()) {
+                (None, None) => None,
+                (Some(ub), Some(gb)) => {
+                    let ub_t = to_bf16_host(ub)?;
+                    let gb_t = to_bf16_host(gb)?;
+                    let uv = ub_t.as_bf16()?;
+                    let gv = gb_t.as_bf16()?;
+                    if uv.len() != cols || gv.len() != cols {
+                        return Err(Error::Other(format!(
+                            "interleaved gate/up bias length mismatch: {} and {} vs {cols}",
+                            uv.len(),
+                            gv.len()
+                        )));
+                    }
+                    let mut bias_v = vec![half::bf16::ZERO; 2 * cols];
+                    for c in 0..chunks {
+                        let s = c * chunk;
+                        let d = 2 * c * chunk;
+                        bias_v[d..d + chunk].copy_from_slice(&gv[s..s + chunk]);
+                        bias_v[d + chunk..d + 2 * chunk].copy_from_slice(&uv[s..s + chunk]);
+                    }
+                    Some(backend::to_device(
+                        context,
+                        &Tensor::from_bf16(vec![2 * cols], &bias_v)?,
+                    )?)
+                }
+                _ => {
+                    return Err(Error::Other(
+                        "cannot pack BF16 projections with mixed bias presence".into(),
+                    ))
+                }
+            };
+            Ok(Self {
+                weight: backend::to_device(context, &weight_t)?,
+                bias,
+                channel_scales: None,
+            })
+        }
     }
 
     fn to_bf16_host(tensor: &Tensor) -> Result<Tensor> {
@@ -116,6 +195,7 @@ mod linear {
         }
         Tensor::from_bf16(vec![values.len()], &values)
     }
+
 }
 pub use linear::*;
 
@@ -372,7 +452,18 @@ impl Bf16DeviceLanguageLayer {
             )?,
             output: selective_linear(&[&weights.attention.output], backend, int8)?,
             post_attention_norm_scale: bf16_to_device(&weights.post_attention_norm_scale, backend)?,
-            gate_up: selective_linear(&[&weights.mlp.up, &weights.mlp.gate], backend, int8)?,
+            gate_up: if int8 {
+                selective_linear(&[&weights.mlp.up, &weights.mlp.gate], backend, int8)?
+            } else {
+                // [gate_chunk(128) | up_chunk(128)] column interleave, matching the
+                // fused gate/up+GeGLU kernel and its GeluMul fallback.
+                Bf16LinearWeights::from_host_gate_up_interleaved(
+                    &weights.mlp.up,
+                    &weights.mlp.gate,
+                    128,
+                    backend,
+                )?
+            },
             down: selective_linear(&[&weights.mlp.down], backend, int8)?,
             gate_up_packed_weight: None,
             gate_up_packed_scales: None,
@@ -449,7 +540,15 @@ impl Bf16DeviceActionLayer {
                 packed
             }
         } else {
-            Bf16LinearWeights::from_host_parts(&gate_up_parts, backend)?
+            // [gate_chunk(512) | up_chunk(512)] column interleave: the 950
+            // gate/up+RMSNorm kernel and the aclnnGeluMul fallback both read
+            // each 2*chunk slice as `gelu(left) * right`.
+            Bf16LinearWeights::from_host_gate_up_interleaved(
+                &weights.mlp.up,
+                &weights.mlp.gate,
+                512,
+                backend,
+            )?
         };
         let (qkv, output, gate_up, down) = if fp8 {
             let output_weights = if offline {

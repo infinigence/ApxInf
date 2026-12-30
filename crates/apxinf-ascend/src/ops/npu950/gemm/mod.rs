@@ -138,6 +138,8 @@ impl<'a> GemmArgs<'a> {
 /// Arguments for fused GEMM + GeGLU.
 pub struct GemmGegluArgs<'a> {
     pub gemm: GemmArgs<'a>,
+    /// Optional `[2N]` bias added to the pre-activation GEMM output.
+    pub bias: Option<&'a Tensor>,
 }
 
 /// Arguments for fused GEMM + bias: `out = a @ b + bias`.
@@ -149,6 +151,11 @@ pub struct GemmBiasArgs<'a> {
     pub gemm: GemmArgs<'a>,
     pub bias: &'a Tensor,
 }
+pub struct GemmBiasGeluArgs<'a> {
+    pub gemm: GemmArgs<'a>,
+    pub bias: &'a Tensor,
+}
+
 
 /// Fused-op-type string tags for `aclnnFusedMatmul`.
 ///
@@ -275,6 +282,28 @@ pub fn gemm_geglu(ctx: &AscendNewContext, args: GemmGegluArgs<'_>) -> Result<()>
         ));
     }
     validate_bindings(ctx, &[args.gemm.a, args.gemm.b], &[args.gemm.out])?;
+    // Language gate/up: the native 950 kernel owns the fixed `[M,2048] @
+    // [2048,32768] -> [M,16384]` shape; every other row count falls back to the
+    // GEMM + aclnnGeluMul pair, which reads the interleaved columns directly.
+    #[cfg(feature = "950-bf16")]
+    if args.gemm.a.dtype() == DType::BF16
+        && args.gemm.b.dtype() == DType::BF16
+        && args.gemm.out.dtype() == DType::BF16
+        && args.gemm.b.shape().dims() == [2048, 32768]
+        && args.gemm.a.shape().dims()[1] == 2048
+        && args.gemm.out.shape().dims() == [args.gemm.a.shape().dims()[0], 16384]
+        && args.bias.is_none()
+    {
+        let rows = args.gemm.a.shape().dims()[0];
+        if rows == 951 {
+            return super::fusions::enqueue_lm_gate_up_geglu(
+                ctx, args.gemm.a, args.gemm.b, args.gemm.out,
+            );
+        }
+        return super::fusions::enqueue_lm_gate_up_geglu_gelu_mul(
+            ctx, args.gemm.a, args.gemm.out, rows,
+        );
+    }
     let stream = ctx.raw_stream();
     let dtype = args.gemm.out.dtype();
     // The projection itself stays BF16; only the fused GeGLU epilogue emits F8.
@@ -304,6 +333,39 @@ pub fn gemm_geglu(ctx: &AscendNewContext, args: GemmGegluArgs<'_>) -> Result<()>
             weight_version: args.gemm.weight_version,
         },
     )?;
+    // The reference routes biased gate/up through `aclnnAddmmWeightNz` when the
+    // projection is the wide expert one (`[50,1024] @ [1024,8192]`): the NZ weight
+    // plus the bias epilogue measured faster there, while the much larger LM
+    // projection stays on the fused/bias path.
+    if let Some(bias) = args.bias {
+        #[cfg(feature = "950-bf16")]
+        if n == 8192
+            && m <= 64
+            && args.gemm.weight_version.is_some()
+            && bias.dtype() == DType::BF16
+        {
+            run_addmm_weight_nz_950(
+                ctx,
+                args.gemm.a,
+                args.gemm.b,
+                bias,
+                args.gemm.out,
+                args.gemm.weight_version.unwrap(),
+            )?;
+            return Ok(());
+        }
+        let out_shape = gemm_out.shape().clone();
+        let bias_shape = bias.shape().clone();
+        super::aclnn_inplace_add(
+            device_ptr(&gemm_out)?,
+            device_ptr(bias)?,
+            &out_shape,
+            &bias_shape,
+            gemm_dtype,
+            ctx.raw_stream(),
+        )
+        .map_err(|e| Error::Other(format!("GEMM GeGLU bias add: {e}")))?;
+    }
     let gemm_out_ptr = device_ptr(&gemm_out)?;
 
     #[cfg(feature = "950-bf16")]
@@ -423,7 +485,7 @@ fn nz_weight(ctx: &AscendNewContext, weight: &Tensor, version: WeightVersion) ->
 }
 
 #[cfg(feature = "950-bf16")]
-fn nz_bf16_weight(
+pub(super) fn nz_bf16_weight(
     ctx: &AscendNewContext,
     weight: &Tensor,
     version: WeightVersion,
@@ -1134,4 +1196,487 @@ fn gemm_fused(
         "aclnnFusedMatmul",
     )
     .map_err(|e| Error::Other(format!("gemm_fused: {e}")))
+}
+
+// ── BF16 950 native GEMM family ────────────────────────────────────────
+pub fn action_gate_up_raw_950(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    weight: &Tensor,
+    bias: &Tensor,
+    output: &mut Tensor,
+) -> Result<bool> {
+    if !(input.dtype() == DType::BF16
+        && weight.dtype() == DType::BF16
+        && bias.dtype() == DType::BF16
+        && output.dtype() == DType::BF16
+        && input.device() == Device::Npu(ctx.device_id())
+        && weight.device() == Device::Npu(ctx.device_id())
+        && bias.device() == Device::Npu(ctx.device_id())
+        && output.device() == Device::Npu(ctx.device_id()))
+        || input.shape().dims() != [50, 1024]
+        || weight.shape().dims() != [1024, 8192]
+        || bias.numel() != 8192
+        || output.shape().dims() != [50, 8192]
+    {
+        return Ok(false);
+    }
+    run_addmm_weight_nz_950(ctx, input, weight, bias, output, WeightVersion::new(1))?;
+    Ok(true)
+}
+
+pub fn action_gate_up_norm_950(
+    ctx: &AscendNewContext,
+    projected: &Tensor,
+    residual: &Tensor,
+    gate: &Tensor,
+    norm_weight: &Tensor,
+    eps: f32,
+    weight: &Tensor,
+    bias: &Tensor,
+    hidden: &mut Tensor,
+    normalized: &mut Tensor,
+    output: &mut Tensor,
+) -> Result<bool> {
+    let dev = Device::Npu(ctx.device_id());
+    if !(projected.dtype() == DType::BF16
+        && residual.dtype() == DType::BF16
+        && gate.dtype() == DType::BF16
+        && norm_weight.dtype() == DType::BF16
+        && weight.dtype() == DType::BF16
+        && bias.dtype() == DType::BF16
+        && hidden.dtype() == DType::BF16
+        && normalized.dtype() == DType::BF16
+        && output.dtype() == DType::BF16
+        && projected.device() == dev
+        && residual.device() == dev
+        && gate.device() == dev
+        && norm_weight.device() == dev
+        && weight.device() == dev
+        && bias.device() == dev
+        && hidden.device() == dev
+        && normalized.device() == dev
+        && output.device() == dev)
+        || projected.shape().dims() != [50, 1024]
+        || residual.shape().dims() != [50, 1024]
+        || gate.numel() != 1024
+        || norm_weight.numel() != 1024
+        || weight.shape().dims() != [1024, 8192]
+        || bias.numel() != 8192
+        || hidden.shape().dims() != [50, 1024]
+        || normalized.shape().dims() != [50, 1024]
+        || output.shape().dims() != [50, 8192]
+        || !eps.is_finite()
+        || eps <= 0.0
+    {
+        return Ok(false);
+    }
+    let packed = nz_bf16_weight(ctx, weight, WeightVersion::new(1))?;
+    super::fusions::enqueue_action_gate_up_norm(
+        ctx,
+        projected,
+        residual,
+        gate,
+        norm_weight,
+        hidden,
+        normalized,
+        &packed,
+        bias,
+        output,
+        eps,
+    )?;
+    Ok(true)
+}
+
+pub fn action_down_geglu_950(
+    ctx: &AscendNewContext,
+    gate_up: &Tensor,
+    bias: Option<&Tensor>,
+    weight: &Tensor,
+    output: &mut Tensor,
+) -> Result<bool> {
+    let dev = Device::Npu(ctx.device_id());
+    if !(gate_up.dtype() == DType::BF16
+        && weight.dtype() == DType::BF16
+        && output.dtype() == DType::BF16
+        && gate_up.device() == dev
+        && weight.device() == dev
+        && output.device() == dev)
+        || gate_up.shape().dims() != [50, 8192]
+        || weight.shape().dims() != [4096, 1024]
+        || output.shape().dims() != [50, 1024]
+    {
+        return Ok(false);
+    }
+    if let Some(b) = bias {
+        if b.dtype() != DType::BF16 || b.device() != dev || b.numel() != 8192 {
+            return Ok(false);
+        }
+    }
+    let packed = nz_bf16_weight(ctx, weight, WeightVersion::new(1))?;
+    let activated = ctx.allocate_output(apxinf_core::Shape::new(vec![50, 4096]), DType::BF16)?;
+    super::fusions::enqueue_action_down_geglu(ctx, gate_up, bias, &activated, &packed, output)?;
+    Ok(true)
+}
+
+pub fn action_out_norm_euler_950(
+    ctx: &AscendNewContext,
+    projected: &Tensor,
+    gate: &Tensor,
+    residual: &Tensor,
+    norm_weight: &Tensor,
+    eps: f32,
+    weight: &Tensor,
+    bias: &Tensor,
+    state: &Tensor,
+    dt: f32,
+    normalized: &Tensor,
+    updated: &Tensor,
+) -> Result<bool> {
+    let dev = Device::Npu(ctx.device_id());
+    if !(projected.dtype() == DType::BF16
+        && gate.dtype() == DType::BF16
+        && residual.dtype() == DType::BF16
+        && norm_weight.dtype() == DType::BF16
+        && weight.dtype() == DType::BF16
+        && bias.dtype() == DType::BF16
+        && state.dtype() == DType::BF16
+        && normalized.dtype() == DType::BF16
+        && updated.dtype() == DType::BF16
+        && projected.device() == dev
+        && gate.device() == dev
+        && residual.device() == dev
+        && norm_weight.device() == dev
+        && weight.device() == dev
+        && bias.device() == dev
+        && state.device() == dev
+        && normalized.device() == dev
+        && updated.device() == dev)
+        || projected.shape().dims() != [50, 1024]
+        || residual.shape().dims() != [50, 1024]
+        || gate.shape().numel() != 1024
+        || norm_weight.shape().numel() != 1024
+        || weight.shape().dims() != [1024, 32]
+        || bias.numel() != 32
+        || state.shape().dims() != [50, 32]
+        || normalized.shape().dims() != [50, 1024]
+        || updated.shape().dims() != [50, 32]
+        || !eps.is_finite()
+        || eps <= 0.0
+        || !dt.is_finite()
+    {
+        return Ok(false);
+    }
+    super::fusions::enqueue_action_out_norm_euler(
+        ctx,
+        projected,
+        gate,
+        residual,
+        norm_weight,
+        eps,
+        weight,
+        bias,
+        state,
+        dt,
+        normalized,
+        updated,
+    )?;
+    Ok(true)
+}
+
+pub fn lm_down_950(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    weight: &Tensor,
+    output: &mut Tensor,
+) -> Result<bool> {
+    let dev = Device::Npu(ctx.device_id());
+    if !(input.dtype() == DType::BF16
+        && weight.dtype() == DType::BF16
+        && output.dtype() == DType::BF16
+        && input.device() == dev
+        && weight.device() == dev
+        && output.device() == dev)
+        || input.shape().dims() != [951, 16384]
+        || weight.shape().dims() != [16384, 2048]
+        || output.shape().dims() != [951, 2048]
+    {
+        return Ok(false);
+    }
+    super::fusions::enqueue_lm_down_950(ctx, input, weight, output)?;
+    Ok(true)
+}
+
+pub fn action_output_950(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    weight: &Tensor,
+    output: &mut Tensor,
+) -> Result<bool> {
+    let dev = Device::Npu(ctx.device_id());
+    if !(input.dtype() == DType::BF16
+        && weight.dtype() == DType::BF16
+        && output.dtype() == DType::BF16
+        && input.device() == dev
+        && weight.device() == dev
+        && output.device() == dev)
+        || input.shape().dims() != [50, 2048]
+        || weight.shape().dims() != [2048, 1024]
+        || output.shape().dims() != [50, 1024]
+    {
+        return Ok(false);
+    }
+    let packed = nz_bf16_weight(ctx, weight, WeightVersion::new(1))?;
+    super::fusions::enqueue_action_output_950(ctx, input, &packed, output)?;
+    Ok(true)
+}
+
+pub fn vision_qkv_split_950(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    weight: &Tensor,
+    bias: &Tensor,
+    q: &mut Tensor,
+    k: &mut Tensor,
+    v: &mut Tensor,
+) -> Result<bool> {
+    let dev = Device::Npu(ctx.device_id());
+    if !(input.dtype() == DType::BF16
+        && weight.dtype() == DType::BF16
+        && bias.dtype() == DType::BF16
+        && q.dtype() == DType::BF16
+        && k.dtype() == DType::BF16
+        && v.dtype() == DType::BF16
+        && input.device() == dev
+        && weight.device() == dev
+        && bias.device() == dev
+        && q.device() == dev
+        && k.device() == dev
+        && v.device() == dev)
+        || input.shape().dims() != [768, 1152]
+        || weight.shape().dims() != [1152, 3456]
+        || bias.numel() != 3456
+        || q.shape().dims() != [768, 16, 72]
+        || k.shape().dims() != [768, 16, 72]
+        || v.shape().dims() != [768, 16, 72]
+    {
+        return Ok(false);
+    }
+    let packed = nz_bf16_weight(ctx, weight, WeightVersion::new(1))?;
+    super::fusions::enqueue_vision_qkv_split_950(
+        ctx, input, &packed, bias, q, k, v,
+    )?;
+    Ok(true)
+}
+
+pub fn vision_qkv_split_norm_950(
+    ctx: &AscendNewContext,
+    x1: &Tensor,
+    residual: &Tensor,
+    proj_bias: &Tensor,
+    norm_weight: &Tensor,
+    norm_bias: &Tensor,
+    eps: f32,
+    hidden_out: &mut Tensor,
+    normalized: &mut Tensor,
+    weight: &Tensor,
+    bias: &Tensor,
+    q: &mut Tensor,
+    k: &mut Tensor,
+    v: &mut Tensor,
+) -> Result<bool> {
+    let dev = Device::Npu(ctx.device_id());
+    if !(x1.dtype() == DType::BF16
+        && residual.dtype() == DType::BF16
+        && proj_bias.dtype() == DType::BF16
+        && norm_weight.dtype() == DType::BF16
+        && norm_bias.dtype() == DType::BF16
+        && hidden_out.dtype() == DType::BF16
+        && normalized.dtype() == DType::BF16
+        && weight.dtype() == DType::BF16
+        && bias.dtype() == DType::BF16
+        && q.dtype() == DType::BF16
+        && k.dtype() == DType::BF16
+        && v.dtype() == DType::BF16
+        && x1.device() == dev
+        && residual.device() == dev
+        && proj_bias.device() == dev
+        && norm_weight.device() == dev
+        && norm_bias.device() == dev
+        && hidden_out.device() == dev
+        && normalized.device() == dev
+        && weight.device() == dev
+        && bias.device() == dev
+        && q.device() == dev
+        && k.device() == dev
+        && v.device() == dev)
+        || x1.shape().dims() != [768, 1152]
+        || residual.shape().dims() != [768, 1152]
+        || proj_bias.numel() != 1152
+        || norm_weight.numel() != 1152
+        || norm_bias.numel() != 1152
+        || hidden_out.shape().dims() != [768, 1152]
+        || normalized.shape().dims() != [768, 1152]
+        || weight.shape().dims() != [1152, 3456]
+        || bias.numel() != 3456
+        || q.shape().dims() != [768, 16, 72]
+        || k.shape().dims() != [768, 16, 72]
+        || v.shape().dims() != [768, 16, 72]
+        || !(eps.is_finite() && eps > 0.0)
+    {
+        return Ok(false);
+    }
+    let packed = nz_bf16_weight(ctx, weight, WeightVersion::new(1))?;
+    super::fusions::enqueue_vision_qkv_split_norm_950(
+        ctx, x1, residual, proj_bias, norm_weight, norm_bias, eps, hidden_out, normalized,
+        &packed, bias, q, k, v,
+    )?;
+    Ok(true)
+}
+
+pub fn vision_fc1_gelu_norm_950(
+    ctx: &AscendNewContext,
+    x1: &Tensor,
+    residual: &Tensor,
+    proj_bias: &Tensor,
+    norm_weight: &Tensor,
+    norm_bias: &Tensor,
+    eps: f32,
+    weight: &Tensor,
+    bias: &Tensor,
+    hidden_out: &mut Tensor,
+    normalized: &mut Tensor,
+    output: &mut Tensor,
+) -> Result<bool> {
+    let dev = Device::Npu(ctx.device_id());
+    if !(x1.dtype() == DType::BF16
+        && residual.dtype() == DType::BF16
+        && proj_bias.dtype() == DType::BF16
+        && norm_weight.dtype() == DType::BF16
+        && norm_bias.dtype() == DType::BF16
+        && weight.dtype() == DType::BF16
+        && bias.dtype() == DType::BF16
+        && hidden_out.dtype() == DType::BF16
+        && normalized.dtype() == DType::BF16
+        && output.dtype() == DType::BF16
+        && x1.device() == dev
+        && residual.device() == dev
+        && proj_bias.device() == dev
+        && norm_weight.device() == dev
+        && norm_bias.device() == dev
+        && weight.device() == dev
+        && bias.device() == dev
+        && hidden_out.device() == dev
+        && normalized.device() == dev
+        && output.device() == dev)
+        || x1.shape().dims() != [768, 1152]
+        || residual.shape().dims() != [768, 1152]
+        || proj_bias.numel() != 1152
+        || norm_weight.numel() != 1152
+        || norm_bias.numel() != 1152
+        || weight.shape().dims() != [1152, 4304]
+        || bias.numel() != 4304
+        || hidden_out.shape().dims() != [768, 1152]
+        || normalized.shape().dims() != [768, 1152]
+        || output.shape().dims() != [768, 4304]
+        || !(eps.is_finite() && eps > 0.0)
+    {
+        return Ok(false);
+    }
+    let packed = nz_bf16_weight(ctx, weight, WeightVersion::new(1))?;
+    super::fusions::enqueue_vision_fc1_gelu_norm(
+        ctx, x1, residual, proj_bias, norm_weight, norm_bias, eps, hidden_out, normalized,
+        &packed, bias, output,
+    )?;
+    Ok(true)
+}
+
+pub fn language_out_950(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    weight: &Tensor,
+    output: &mut Tensor,
+) -> Result<bool> {
+    let dev = Device::Npu(ctx.device_id());
+    if !(input.dtype() == DType::BF16
+        && weight.dtype() == DType::BF16
+        && output.dtype() == DType::BF16
+        && input.device() == dev
+        && weight.device() == dev
+        && output.device() == dev)
+        || input.shape().dims() != [951, 2048]
+        || weight.shape().dims() != [2048, 2048]
+        || output.shape().dims() != [951, 2048]
+    {
+        return Ok(false);
+    }
+    super::fusions::enqueue_language_out_950(ctx, input, weight, output)?;
+    Ok(true)
+}
+
+pub fn gemm_bias_gelu(ctx: &AscendNewContext, args: GemmBiasGeluArgs<'_>) -> Result<()> {
+    let a = args.gemm.a.shape().dims();
+    let b = args.gemm.b.shape().dims();
+    let bias = args.bias.shape().dims();
+    if cfg!(feature = "950-fusions")
+        && a == [768, 1152]
+        && b == [1152, 4304]
+        && args.gemm.out.shape().dims() == [768, 4304]
+        && bias == [4304]
+        && args.gemm.a.dtype() == DType::BF16
+        && args.gemm.b.dtype() == DType::BF16
+        && args.bias.dtype() == DType::BF16
+        && args.gemm.out.dtype() == DType::BF16
+    {
+        #[cfg(feature = "950-fusions")]
+        {
+            let packed = nz_bf16_weight(ctx, args.gemm.b, WeightVersion::new(1))?;
+            return super::fusions::enqueue_vision_fc1_gelu(
+                ctx,
+                args.gemm.a,
+                &packed,
+                args.bias,
+                args.gemm.out,
+            );
+        }
+    }
+    Err(Error::Other(
+        "gemm_bias_gelu: unsupported shape/dtype for fused vision FC1 lane".into(),
+    ))
+}
+
+// BF16 GEMM+bias helper for the 950 kernels.
+fn run_addmm_weight_nz_950(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    weight: &Tensor,
+    bias: &Tensor,
+    output: &mut Tensor,
+    version: WeightVersion,
+) -> Result<()> {
+    use crate::runtime::acl_tensor::{run_op, AclScalar, AclTensor};
+    use crate::runtime::ffi::aclnn::{aclnnAddmmWeightNz, aclnnAddmmWeightNzGetWorkspaceSize};
+    let packed = nz_bf16_weight(ctx, weight, version)?;
+    let nd = |t: &Tensor| -> Result<AclTensor> {
+        let storage = t.shape().dims().iter().map(|&d| d as i64).collect::<Vec<_>>();
+        Ok(AclTensor::from_device_with_storage(device_ptr(t)?, t.shape(), DType::BF16, &storage))
+    };
+    let a = nd(input)?;
+    let n = output.shape().dims()[1];
+    let k = input.shape().dims()[1];
+    let b = AclTensor::from_device_nz_bf16(device_ptr(&packed)?, k, n);
+    let bias = nd(bias)?;
+    let out = nd(output)?;
+    let unit = AclScalar::f32(1.0);
+    run_op(
+        |ws, exec| unsafe {
+            aclnnAddmmWeightNzGetWorkspaceSize(
+                bias.raw(), a.raw(), b.raw(), unit.raw(), unit.raw(), out.raw(), 0, ws, exec,
+            )
+        },
+        |ws, size, exec, stream| unsafe { aclnnAddmmWeightNz(ws, size, exec, stream) },
+        ctx.raw_stream(),
+        "aclnnAddmmWeightNz",
+    )
+    .map_err(|e| Error::Other(format!("gemm_bias_nz: {e}")))
 }

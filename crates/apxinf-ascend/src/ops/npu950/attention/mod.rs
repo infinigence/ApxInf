@@ -61,6 +61,11 @@ pub struct AttentionArgs<'a> {
     pub scale: f32,
     pub output_scale: f32,
     pub policy: AttentionPolicy,
+    /// The caller already scaled Q (typically in the QKV RoPE epilogue), so the
+    /// attention entry point must not apply `scale` a second time. The BF16
+    /// blocks set this; the FP8 blocks express the same thing by leaving
+    /// `scale` at 0.
+    pub pre_scaled: bool,
 }
 
 impl<'a> AttentionArgs<'a> {
@@ -74,6 +79,7 @@ impl<'a> AttentionArgs<'a> {
             scale: 0.0, // 0 = auto (1/sqrt(head_dim))
             output_scale: 1.0,
             policy: AttentionPolicy::default(),
+            pre_scaled: false,
         }
     }
 }

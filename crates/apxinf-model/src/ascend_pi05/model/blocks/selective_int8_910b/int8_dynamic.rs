@@ -64,7 +64,7 @@ pub(super) fn project_codes_into(
 ) -> Result<()> {
     let gemm = code_gemm_args(policy, codes, rows, weights, output)?;
     if geglu {
-        ops::gemm_geglu(ctx, ops::GemmGegluArgs { gemm })
+        ops::gemm_geglu(ctx, ops::GemmGegluArgs { gemm, bias: None })
     } else {
         ops::gemm(ctx, gemm)
     }

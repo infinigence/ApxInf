@@ -1074,3 +1074,27 @@ fn add_layer_norm_910b(ctx: &AscendNewContext, args: BiasResidualLayerNormArgs<'
 
 #[cfg(feature = "950-bf16")]
 pub(super) mod native;
+
+// BF16 path: the action prologue's gate+residual+RMSNorm fold.
+pub fn try_gate_residual_rms_norm(
+    ctx: &AscendNewContext,
+    x: &Tensor,
+    residual: &Tensor,
+    gate: &Tensor,
+    weight: &Tensor,
+    hidden: &Tensor,
+    normalized: &Tensor,
+    eps: f32,
+) -> Result<bool> {
+    #[cfg(feature = "950-bf16")]
+    {
+        return super::fusions::try_gate_residual_rms(
+            ctx, x, residual, gate, weight, hidden, normalized, eps,
+        );
+    }
+    #[cfg(not(feature = "950-bf16"))]
+    {
+        let _ = (ctx, x, residual, gate, weight, hidden, normalized, eps);
+        Ok(false)
+    }
+}

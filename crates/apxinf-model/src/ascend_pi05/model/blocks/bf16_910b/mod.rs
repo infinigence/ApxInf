@@ -297,7 +297,7 @@ fn gemm_geglu_bf16(
     let mut gemm = GemmArgs::new(activation, canonical_weight, &mut output)
         .with_immutable_weight(WeightVersion::new(1));
     gemm.policy = policies.gemm.clone();
-    l3_gemm_geglu(ctx, GemmGegluArgs { gemm })?;
+    l3_gemm_geglu(ctx, GemmGegluArgs { gemm, bias: None })?;
     Ok(output)
 }
 
