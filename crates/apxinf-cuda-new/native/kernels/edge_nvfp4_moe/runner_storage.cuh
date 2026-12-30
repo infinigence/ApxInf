@@ -126,6 +126,7 @@ struct WorkspaceLayout {
   size_t route_ranks{};
   size_t route_offsets{};
   size_t private_scatter{};
+  size_t gather{};
   size_t expanded_bf16{};  // Private [tokens, top_k, hidden] for ordered reduction.
   size_t total{};
   int32_t permuted_m{};
@@ -141,7 +142,8 @@ int64_t pad_up(int64_t value, int64_t alignment) {
   return ((value + alignment - 1) / alignment) * alignment;
 }
 
-WorkspaceLayout workspace_layout(const apxinf_moe_edge_nvfp4_spec_t& spec) {
+WorkspaceLayout workspace_layout(const apxinf_moe_edge_nvfp4_spec_t& spec,
+                                 bool expanded = false) {
   WorkspaceLayout layout{};
   const int64_t routes = static_cast<int64_t>(spec.tokens) * spec.top_k;
   layout.permuted_m = static_cast<int32_t>(
@@ -177,8 +179,16 @@ WorkspaceLayout workspace_layout(const apxinf_moe_edge_nvfp4_spec_t& spec) {
     place(layout.route_ranks, static_cast<size_t>(routes) * sizeof(int32_t));
     place(layout.route_offsets, static_cast<size_t>(spec.experts) * sizeof(int32_t));
   }
-  const size_t expanded_elements = checked_size_mul(static_cast<size_t>(routes), spec.hidden);
-  place(layout.expanded_bf16, checked_size_mul(expanded_elements, sizeof(uint16_t)));
+  if (expanded) {
+    // FC2 writes the caller's route tensor. Only the optional FC1 gather
+    // map needs a separate slot, with an index for each padded row.
+    if (spec.tokens >= 64) {
+      place(layout.gather, checked_size_mul(layout.permuted_m, sizeof(int32_t)));
+    }
+  } else {
+    const size_t elements = checked_size_mul(static_cast<size_t>(routes), spec.hidden);
+    place(layout.expanded_bf16, checked_size_mul(elements, sizeof(uint16_t)));
+  }
 #if defined(APXINF_NATIVE_FP4_PACKING) && CUDART_VERSION >= 13020
   // The public workspace-size query is shared by BF16 and FP16 callers.
   if(spec.tokens>4)place(layout.private_scatter,apxinf_moe_fp16_private_scatter_workspace(layout.tile_entries));
@@ -627,7 +637,7 @@ void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
     throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
                   "missing Edge NVFP4 MoE binding");
   }
-  const WorkspaceLayout layout = workspace_layout(spec);
+  const WorkspaceLayout layout = workspace_layout(spec, expanded);
   if (bindings.workspace_bytes < layout.total) {
     throw Failure(APXINF_STATUS_INVALID_ARGUMENT,
                   "Edge NVFP4 MoE workspace is too small");
@@ -654,12 +664,8 @@ void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
   auto* tile_group = at<int32_t>(bindings.workspace, layout.tile_group);
   auto* tile_limit = at<int32_t>(bindings.workspace, layout.tile_limit);
   auto* permutation = at<int32_t>(bindings.workspace, layout.permuted_to_expanded);
-  // Expanded callers supply their own output. Reuse the unused internal
-  // output allocation for an independent padded FC1 gather map.
-  auto* gather = private_scatter && spec.tokens >= 64 &&
-                         static_cast<size_t>(layout.permuted_m) * sizeof(int32_t) <=
-                             static_cast<size_t>(spec.tokens) * spec.top_k * spec.hidden * sizeof(uint16_t)
-                     ? at<int32_t>(bindings.workspace, layout.expanded_bf16)
+  auto* gather = private_scatter && spec.tokens >= 64
+                     ? at<int32_t>(bindings.workspace, layout.gather)
                      : nullptr;
   auto* num_tiles = at<int32_t>(bindings.workspace, layout.num_tiles);
   auto* fc1_fp4 = at<void>(bindings.workspace, layout.fc1_fp4);
@@ -939,6 +945,17 @@ extern "C" apxinf_status_t apxinf_moe_edge_nvfp4(
 
 #if APXINF_MOE_FP16
 // Explicit expanded-output API; original token-major entrypoints are unchanged.
+extern "C" apxinf_status_t apxinf_moe_edge_nvfp4_expanded_workspace_size_storage_f16(
+    const apxinf_moe_edge_nvfp4_spec_t* spec, size_t* workspace_bytes) {
+  return apxinf::framework::abi_boundary([&] {
+    validate_spec(spec);
+    if (workspace_bytes == nullptr || spec->hidden != 2048 || spec->top_k != 8) {
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "invalid expanded FP16 MoE workspace query");
+    }
+    *workspace_bytes = workspace_layout(*spec, true).total;
+  });
+}
+
 extern "C" apxinf_status_t apxinf_moe_edge_nvfp4_expanded_storage_f16(
     apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t* spec,
     const apxinf_moe_edge_nvfp4_bindings_t* bindings) {

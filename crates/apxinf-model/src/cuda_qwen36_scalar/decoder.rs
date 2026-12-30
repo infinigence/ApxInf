@@ -2101,7 +2101,7 @@ impl DecoderScratch {
             final_normalized: zeros(ctx, vec![hidden_rows, hidden_size], storage)?,
             logits: zeros(ctx, vec![logit_rows, vocab_size], storage)?,
             gdn: GdnScratch::with_storage(ctx, tokens, hidden_size, storage)?,
-            moe: BaseMoeScratch::with_storage(
+            moe: BaseMoeScratch::for_residual(
                 ctx,
                 tokens,
                 hidden_size,

@@ -270,6 +270,10 @@ unsafe extern "C" {
     ) -> i32;
 
     pub(crate) fn apxinf_moe_edge_nvfp4_routed_storage_f16(runtime:Runtime,spec:*const EdgeNvfp4Spec,bindings:*const EdgeNvfp4Bindings,logits:*const c_void,renormalize:i32)->i32;
+    pub(crate) fn apxinf_moe_edge_nvfp4_expanded_workspace_size_storage_f16(
+        spec: *const EdgeNvfp4Spec,
+        workspace_bytes: *mut usize,
+    ) -> i32;
     pub(crate) fn apxinf_moe_edge_nvfp4_expanded_storage_f16(
         runtime: Runtime,
         spec: *const EdgeNvfp4Spec,

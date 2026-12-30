@@ -272,7 +272,8 @@ pub struct BaseMoeScratch {
     token_assignment_indices: Tensor,
     assignment_weights: Tensor,
     expert_offsets: Tensor,
-    route_intermediate: Tensor,
+    // None only for an expanded-output decoder that cannot run the reference path.
+    route_intermediate: Option<Tensor>,
     shared_intermediate: Tensor,
     assignment_output: Tensor,
     shared_output: Tensor,
@@ -282,11 +283,11 @@ pub struct BaseMoeScratch {
     /// Per-expert gate+up interleaved workspace.  The first half is gate output,
     /// the second half is up output; `ops::swiglu` consumes this layout.
     expert_fused: Option<Tensor>,
-    /// Per-expert quantised-gathered activation, `[routes, hidden/2]` E2M1Pair.
+    /// Packed activations use token rows for shared-only work and route rows otherwise.
     act_packed: Option<Tensor>,
     /// Block scales for the per-expert quantised activation, `[routes, hidden/16]` F8E4M3.
     act_scales: Option<Tensor>,
-    /// Per-expert quantised intermediate, `[routes, intermediate/2]` E2M1Pair.
+    /// Packed intermediate follows the activation row count.
     inter_packed: Option<Tensor>,
     /// Block scales for the per-expert quantised intermediate, `[routes, intermediate/16]` F8E4M3.
     inter_scales: Option<Tensor>,
@@ -328,8 +329,57 @@ impl BaseMoeScratch {
         intermediate: usize,
         storage: DType,
     ) -> Result<Self> {
-        let config = RoutedMoeConfig::new(experts, top_k);
+        Self::allocate(
+            ctx,
+            tokens,
+            hidden,
+            RoutedMoeConfig::new(experts, top_k),
+            intermediate,
+            storage,
+            false,
+        )
+    }
+
+    /// Decoder layers always consume the MoE result in a residual operation.
+    /// Keep a full workspace for decode, BF16 and reference execution.
+    pub(super) fn for_residual(
+        ctx: &CudaContext,
+        tokens: usize,
+        hidden: usize,
+        experts: usize,
+        top_k: usize,
+        intermediate: usize,
+        storage: DType,
+    ) -> Result<Self> {
+        let expanded_only = ops::fused_routed_moe_available()
+            && Self::expanded_residual(storage, tokens)
+            && (hidden, experts, top_k, intermediate) == (2048, 256, 8, 512);
+        Self::allocate(
+            ctx,
+            tokens,
+            hidden,
+            RoutedMoeConfig::new(experts, top_k),
+            intermediate,
+            storage,
+            expanded_only,
+        )
+    }
+
+    fn expanded_residual(storage: DType, tokens: usize) -> bool {
+        storage == DType::F16 && tokens > 4
+    }
+
+    fn allocate(
+        ctx: &CudaContext,
+        tokens: usize,
+        hidden: usize,
+        config: RoutedMoeConfig,
+        intermediate: usize,
+        storage: DType,
+        expanded_only: bool,
+    ) -> Result<Self> {
         config.validate()?;
+        let (experts, top_k) = (config.experts, config.top_k);
         if tokens == 0 || hidden == 0 || intermediate == 0 {
             return Err(invalid("Qwen3.5 routed-MoE dimensions must be non-zero"));
         }
@@ -342,16 +392,18 @@ impl BaseMoeScratch {
         let routes = tokens
             .checked_mul(top_k)
             .ok_or_else(|| invalid("Qwen3.5 routed-MoE route count overflow"))?;
-        // Keep both execution candidates allocation-stable. The load-time
-        // Qwen3.5 policy selects which one runs; process-global environment
-        // variables must not override the CLI contract.
-        let nvfp4_ok = true;
+        // The Edge provider owns routed quantization. Only the shared expert
+        // uses these three per-row buffers in the expanded decoder path.
         let edge_ok = ops::fused_routed_moe_available();
-        let quant_rows = if nvfp4_ok { routes } else { tokens };
+        let quant_rows = if expanded_only { tokens } else { routes };
         let edge_workspace = edge_ok
             .then(|| {
-                let bytes =
-                    ops::fused_routed_moe_workspace_size(config, tokens, hidden, intermediate)?;
+                let size = if expanded_only {
+                    ops::moe::fused_routed_moe_expanded_workspace_size
+                } else {
+                    ops::fused_routed_moe_workspace_size
+                };
+                let bytes = size(config, tokens, hidden, intermediate)?;
                 CudaBuffer::alloc(bytes, ctx.device_id()).map_err(Error::Cuda)
             })
             .transpose()?;
@@ -365,37 +417,29 @@ impl BaseMoeScratch {
             token_assignment_indices: zeros(ctx, vec![routes], DType::I32)?,
             assignment_weights: zeros(ctx, vec![routes], DType::F32)?,
             expert_offsets: zeros(ctx, vec![experts + 1], DType::I32)?,
-            route_intermediate: zeros(ctx, vec![routes, intermediate], storage)?,
+            route_intermediate: (!expanded_only)
+                .then(|| zeros(ctx, vec![routes, intermediate], storage))
+                .transpose()?,
             shared_intermediate: zeros(ctx, vec![tokens, intermediate], storage)?,
             assignment_output: zeros(ctx, vec![routes, hidden], storage)?,
             shared_output: zeros(ctx, vec![tokens, hidden], storage)?,
             shared_gate_logits: zeros(ctx, vec![tokens, 1], storage)?,
             output: zeros(ctx, vec![tokens, hidden], storage)?,
             scalar_projection_order: false,
-            expert_fused: (nvfp4_ok || edge_ok)
-                .then(|| zeros(ctx, vec![quant_rows, 2 * intermediate], storage))
-                .transpose()?,
-            act_packed: (nvfp4_ok || edge_ok)
-                .then(|| zeros(ctx, vec![quant_rows, hidden / 2], DType::E2M1Pair))
-                .transpose()?,
+            expert_fused: Some(zeros(ctx, vec![quant_rows, 2 * intermediate], storage)?),
+            act_packed: Some(zeros(ctx, vec![quant_rows, hidden / 2], DType::E2M1Pair)?),
             act_scales: if edge_ok {
                 let bytes = ops::block_scale_buffer_bytes(tokens, hidden, NVFP4_BLOCK_SIZE)?;
                 Some(zeros(ctx, vec![bytes], DType::F8E4M3)?)
             } else {
-                nvfp4_ok
-                    .then(|| zeros(ctx, vec![quant_rows, hidden / 16], DType::F8E4M3))
-                    .transpose()?
+                Some(zeros(ctx, vec![quant_rows, hidden / 16], DType::F8E4M3)?)
             },
-            inter_packed: (nvfp4_ok || edge_ok)
-                .then(|| zeros(ctx, vec![quant_rows, intermediate / 2], DType::E2M1Pair))
-                .transpose()?,
+            inter_packed: Some(zeros(ctx, vec![quant_rows, intermediate / 2], DType::E2M1Pair)?),
             inter_scales: if edge_ok {
                 let bytes = ops::block_scale_buffer_bytes(tokens, intermediate, NVFP4_BLOCK_SIZE)?;
                 Some(zeros(ctx, vec![bytes], DType::F8E4M3)?)
             } else {
-                nvfp4_ok
-                    .then(|| zeros(ctx, vec![quant_rows, intermediate / 16], DType::F8E4M3))
-                    .transpose()?
+                Some(zeros(ctx, vec![quant_rows, intermediate / 16], DType::F8E4M3)?)
             },
             edge_workspace,
             tokens,
@@ -454,7 +498,7 @@ impl BaseMoeScratch {
         next_weight: &Tensor,
         epsilon: f32,
     ) -> Result<()> {
-        if self.tokens > 4 && self.output.dtype() == DType::F16
+        if Self::expanded_residual(self.output.dtype(), self.tokens)
             && matches!(&weights.routed_experts, DeviceNvfp4RoutedExperts::Edge(_))
         {
             validate_tensor(residual, ctx, DType::F16, &[self.tokens, self.hidden], "MoE residual")?;
@@ -476,6 +520,12 @@ impl BaseMoeScratch {
     ) -> Result<()> {
         let storage = self.output.dtype();
         self.validate(ctx, weights, input)?;
+        let expanded = residual.is_some() && Self::expanded_residual(storage, self.tokens);
+        if self.route_intermediate.is_none()
+            && !(expanded && matches!(&weights.routed_experts, DeviceNvfp4RoutedExperts::Edge(_)))
+        {
+            return Err(invalid("decoder MoE scratch requires an expanded Edge residual"));
+        }
         let config = RoutedMoeConfig::new(self.experts, self.top_k);
         let nvfp4_ok = weights.activation == Qwen35MoeActivation::Nvfp4;
 
@@ -543,7 +593,6 @@ impl BaseMoeScratch {
                     .memset_async(i32::from(byte), workspace.len(), ctx.stream())
                     .map_err(Error::Cuda)?;
             }
-            let expanded = residual.is_some() && storage == DType::F16 && self.tokens > 4;
             let mut routed_output = CudaBuffer::from_tensor(&self.assignment_output)
                 .map_err(Error::Cuda)?
                 .view(
@@ -630,6 +679,10 @@ impl BaseMoeScratch {
             );
         }
 
+        let route_intermediate = self
+            .route_intermediate
+            .as_mut()
+            .ok_or_else(|| invalid("reference MoE intermediate is unavailable"))?;
         let (expert_gate, expert_up, expert_down) = match &weights.routed_experts {
             DeviceNvfp4RoutedExperts::Reference { gate, up, down } => (gate, up, down),
             DeviceNvfp4RoutedExperts::Edge(_) => unreachable!(),
@@ -803,7 +856,7 @@ impl BaseMoeScratch {
                 )?;
 
                 let mut inter_out = view(
-                    &self.route_intermediate,
+                    route_intermediate,
                     vec![expert_tokens, self.intermediate],
                     storage,
                 )?;
@@ -980,7 +1033,7 @@ impl BaseMoeScratch {
                         block_scales: &weights.shared_down.block_scales,
                         alpha: &weights.shared_down.weight_scale_2,
                     },
-                    route_intermediate: &mut self.route_intermediate,
+                    route_intermediate,
                     shared_intermediate: &mut self.shared_intermediate,
                     assignment_output: &mut self.assignment_output,
                     shared_output: &mut self.shared_output,
@@ -2441,4 +2494,40 @@ fn zero_centered_rms_norm(
     eps: f32,
 ) -> Result<()> {
     ops::mlp::rms_norm(ctx, input, checkpoint_weight, output, eps)
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a Thor CUDA device and the Edge provider"]
+fn only_expanded_decoder_scratch_uses_shared_expert_rows() {
+    assert!(ops::fused_routed_moe_available());
+    let ctx = CudaContext::new(0).unwrap();
+    for (storage, tokens, residual, compact) in [
+        (DType::F16, 4, true, false),
+        (DType::BF16, 64, true, false),
+        (DType::F16, 64, false, false),
+        (DType::F16, 5, true, true),
+        (DType::F16, 64, true, true),
+    ] {
+        let allocate = if residual {
+            BaseMoeScratch::for_residual
+        } else {
+            BaseMoeScratch::with_storage
+        };
+        let scratch = allocate(&ctx, tokens, 2048, 256, 8, 512, storage).unwrap();
+        let rows = if compact { tokens } else { tokens * 8 };
+        assert_eq!(scratch.route_intermediate.is_none(), compact);
+        for buffer in [&scratch.expert_fused, &scratch.act_packed, &scratch.inter_packed] {
+            assert_eq!(buffer.as_ref().unwrap().shape().dims()[0], rows);
+        }
+        assert_eq!(scratch.assignment_output.shape().dims(), &[tokens * 8, 2048]);
+        let size = if compact {
+            ops::moe::fused_routed_moe_expanded_workspace_size
+        } else {
+            ops::fused_routed_moe_workspace_size
+        };
+        let bytes = size(RoutedMoeConfig::new(256, 8), tokens, 2048, 512).unwrap();
+        assert_eq!(scratch.edge_workspace.as_ref().unwrap().len(), bytes);
+        ctx.synchronize().unwrap();
+    }
 }

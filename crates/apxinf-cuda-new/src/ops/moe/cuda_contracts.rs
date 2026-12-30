@@ -376,6 +376,23 @@ pub(crate) fn edge_nvfp4_workspace_size(
     Ok(bytes)
 }
 
+pub(crate) fn expanded_workspace_size(
+    config: RoutedMoeConfig,
+    tokens: usize,
+    hidden: usize,
+    intermediate: usize,
+) -> Result<usize> {
+    let mut spec = edge_spec(config, tokens, hidden, intermediate)?;
+    spec.dtype = dtype(DType::F16)?;
+    let mut bytes = 0;
+    unsafe {
+        status::check(abi::apxinf_moe_edge_nvfp4_expanded_workspace_size_storage_f16(
+            &spec, &mut bytes,
+        ))?;
+    }
+    Ok(bytes)
+}
+
 pub(crate) fn normalize_edge_nvfp4(
     ctx: &CudaContext,
     args: EdgeNvfp4MoeArgs<'_>,
@@ -474,7 +491,11 @@ fn normalize_edge_nvfp4_output(
     if args.workspace.device() != ctx.device_id() {
         return Err(invalid("Edge NVFP4 workspace is on the wrong CUDA device"));
     }
-    let required = edge_nvfp4_workspace_size(args.config, tokens, hidden, inter)?;
+    let required = if expanded {
+        expanded_workspace_size(args.config, tokens, hidden, inter)?
+    } else {
+        edge_nvfp4_workspace_size(args.config, tokens, hidden, inter)?
+    };
     if args.workspace.len() < required {
         return Err(invalid(format!(
             "Edge NVFP4 workspace requires {required} bytes, got {}",

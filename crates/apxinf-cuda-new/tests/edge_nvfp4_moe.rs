@@ -3,6 +3,9 @@
 use std::time::Instant;
 
 use apxinf_core::{DType, Shape, Tensor};
+use apxinf_cuda_new::ops::moe::{
+    fused_routed_moe_expanded, fused_routed_moe_expanded_workspace_size,
+};
 use apxinf_cuda_new::{
     encode_cache_element, fused_routed_moe, fused_routed_moe_available,
     fused_routed_moe_workspace_size, prepare_expert_scales, transfers, CudaBuffer, CudaContext,
@@ -72,19 +75,53 @@ fn quant_dequant_block(value: f32, global_scale: f32) -> f32 {
 }
 
 #[test]
+fn expanded_workspace_replaces_route_output_with_padded_gather_map() {
+    let config = RoutedMoeConfig::new(EXPERTS, TOP_K);
+    let expanded =
+        |tokens| fused_routed_moe_expanded_workspace_size(config, tokens, HIDDEN, INTERMEDIATE);
+    if !fused_routed_moe_available() {
+        assert!(expanded(64).is_err());
+        return;
+    }
+    for tokens in [1, 4, 5, 63, 64, 65, 24 * 1024, 36 * 1024] {
+        let shared = fused_routed_moe_workspace_size(config, tokens, HIDDEN, INTERMEDIATE).unwrap();
+        let routes = tokens * TOP_K;
+        let gather = if tokens >= 64 {
+            (routes + 127 * EXPERTS).div_ceil(128) * 128 * std::mem::size_of::<i32>()
+        } else {
+            0
+        };
+        assert_eq!(
+            shared - expanded(tokens).unwrap(),
+            routes * HIDDEN * DType::F16.size_in_bytes() - gather,
+            "tokens={tokens}"
+        );
+    }
+    assert!(fused_routed_moe_expanded_workspace_size(config, 64, 1024, INTERMEDIATE).is_err());
+}
+
+#[test]
 fn qwen35_edge_nvfp4_synthetic_matches_quantized_constant_reference() {
-    run_synthetic(DType::BF16, None);
+    run_synthetic(DType::BF16, None, false);
 }
 
 #[test]
 #[ignore = "exclusive SM101 FP16 MoE AOT precision and Graph checks"]
 fn fp16_edge_nvfp4_matches_quantized_fp32_reference_and_graphs() {
     for tokens in [1, 4, 64] {
-        run_synthetic(DType::F16, Some(tokens));
+        run_synthetic(DType::F16, Some(tokens), false);
     }
 }
 
-fn run_synthetic(dtype: DType, tokens_override: Option<usize>) {
+#[test]
+#[ignore = "exclusive Thor compact FP16 MoE workspace, parity and Graph checks"]
+fn expanded_fp16_edge_nvfp4_uses_exact_workspace_and_preserves_guard() {
+    for tokens in [5, 64, 1024] {
+        run_synthetic(DType::F16, Some(tokens), true);
+    }
+}
+
+fn run_synthetic(dtype: DType, tokens_override: Option<usize>, expanded: bool) {
     let ctx = CudaContext::new(0).unwrap();
     if matches!(ctx.caps().sm, 101 | 110) {
         assert!(
@@ -187,19 +224,34 @@ fn run_synthetic(dtype: DType, tokens_override: Option<usize>) {
         &ctx,
         &Tensor::from_f32(vec![EXPERTS], &vec![1.0; EXPERTS]).unwrap(),
     );
-    let workspace = CudaBuffer::alloc(
-        fused_routed_moe_workspace_size(config, tokens, HIDDEN, INTERMEDIATE).unwrap(),
-        ctx.device_id(),
-    )
-    .unwrap();
-    let mut output =
-        CudaBuffer::alloc_zeros(tokens * HIDDEN * dtype.size_in_bytes(), ctx.device_id())
-            .unwrap()
-            .as_tensor(Shape::new(vec![tokens, HIDDEN]), dtype)
-            .unwrap();
+    let size = if expanded {
+        fused_routed_moe_expanded_workspace_size
+    } else {
+        fused_routed_moe_workspace_size
+    };
+    let bytes = size(config, tokens, HIDDEN, INTERMEDIATE).unwrap();
+    let allocation = CudaBuffer::alloc(bytes + 256, ctx.device_id()).unwrap();
+    let workspace = allocation.view(0, bytes).unwrap();
+    let guard = allocation.view(bytes, 256).unwrap();
+    guard.fill_async(0xa5, ctx.stream()).unwrap();
+    let shape = if expanded {
+        vec![tokens, TOP_K, HIDDEN]
+    } else {
+        vec![tokens, HIDDEN]
+    };
+    let output_bytes = shape.iter().product::<usize>() * dtype.size_in_bytes();
+    let mut output = CudaBuffer::alloc_zeros(output_bytes, ctx.device_id())
+        .unwrap()
+        .as_tensor(Shape::new(shape), dtype)
+        .unwrap();
 
+    let launch = if expanded {
+        fused_routed_moe_expanded
+    } else {
+        fused_routed_moe
+    };
     let mut run = || {
-        fused_routed_moe(
+        launch(
             &ctx,
             EdgeNvfp4MoeArgs {
                 config,
@@ -258,6 +310,10 @@ fn run_synthetic(dtype: DType, tokens_override: Option<usize>) {
         started.elapsed() / iterations
     );
 
+    let mut tail = [0u8; 256];
+    guard.copy_to_host(&mut tail).unwrap();
+    assert_eq!(tail, [0xa5; 256]);
+
     let effective_input = quant_dequant_block(1.0, 1.0);
     let projection_weight = 0.5 * decode_cache_element(scale_code);
     let round = |v: f32| {
@@ -271,6 +327,12 @@ fn run_synthetic(dtype: DType, tokens_override: Option<usize>) {
     let activated = (gate / (1.0 + (-gate).exp())) * gate;
     let effective_intermediate = quant_dequant_block(activated, 1.0);
     let expected = round(INTERMEDIATE as f32 * effective_intermediate * projection_weight);
+    // Every route has the same weights and contributes exactly 1/top_k.
+    let expected = if expanded {
+        expected / TOP_K as f32
+    } else {
+        expected
+    };
     let host = transfers::to_cpu(&output).unwrap();
     let actual: Vec<f32> = if dtype == DType::F16 {
         host.as_f16().unwrap().iter().map(|v| v.to_f32()).collect()

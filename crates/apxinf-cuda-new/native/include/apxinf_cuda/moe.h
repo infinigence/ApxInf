@@ -81,6 +81,10 @@ apxinf_status_t apxinf_moe_edge_nvfp4_routed_storage_f16(
     const apxinf_moe_edge_nvfp4_bindings_t* bindings, const void* logits,
     int renormalize);
 
+/* Only for the expanded output entrypoint. The caller owns all route outputs. */
+apxinf_status_t apxinf_moe_edge_nvfp4_expanded_workspace_size_storage_f16(
+    const apxinf_moe_edge_nvfp4_spec_t* spec, size_t* workspace_bytes);
+
 apxinf_status_t apxinf_moe_edge_nvfp4_expanded_storage_f16(
     apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t* spec,
     const apxinf_moe_edge_nvfp4_bindings_t* bindings);

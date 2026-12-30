@@ -61,6 +61,17 @@ pub fn fused_routed_moe_workspace_size(
     workspace_size(config, tokens, hidden, intermediate)
 }
 
+/// Workspace for [`fused_routed_moe_expanded`] only. Callers sharing one
+/// allocation with token-major execution must use [`fused_routed_moe_workspace_size`].
+pub fn fused_routed_moe_expanded_workspace_size(
+    config: RoutedMoeConfig,
+    tokens: usize,
+    hidden: usize,
+    intermediate: usize,
+) -> Result<usize> {
+    super::cuda_contracts::expanded_workspace_size(config, tokens, hidden, intermediate)
+}
+
 /// Execute the SM110 TensorRT-Edge-LLM CuTeDSL routed NVFP4 MoE kernel.
 ///
 /// The result already includes top-k routing weights and is token-major. The

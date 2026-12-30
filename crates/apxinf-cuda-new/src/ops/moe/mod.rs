@@ -20,6 +20,7 @@ pub use cuda_contracts::{
     RoutedMoeRouteArgs, RoutedMoeRouteTopkArgs,
 };
 pub use execution::{
+    fused_routed_moe_expanded_workspace_size,
     fused_routed_moe, fused_routed_moe_expanded, fused_routed_moe_concurrent, fused_routed_moe_concurrent_routed, fused_routed_moe_available, fused_routed_moe_workspace_size,
     routed_moe_add_shared, routed_moe_add_shared_residual, routed_moe_reduce_shared_residual, routed_moe_finish_norm, routed_moe_combine, routed_moe_quantized_experts, routed_moe_route,
     routed_moe_route_topk, small_routed_moe, small_routed_moe_available,
