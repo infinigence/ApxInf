@@ -121,8 +121,20 @@ mod tests {
         if !fork || !capture_independent(ctx,b,|s|first(ctx,s),|s|second(ctx,s))? {first(ctx,b)?;second(ctx,b)?;}
         ops::elementwise::add(ctx,&b.a,&b.b,&b.out)
     }
+    fn frontier_supported() -> bool {
+        // Probe the compiled shim, not the installed driver. Byte 0 of a
+        // default edge is always valid unless built against CUDA < 12.8.
+        match unsafe { apxinf_capture_frontier_test_edge(0, 0) } {
+            1 => true,
+            -1 => false,
+            value => panic!("invalid default edge probe: {value}"),
+        }
+    }
     #[test]
     fn same_session_fork_exact_topology_resources_and_replay() {
+        if !frontier_supported() {
+            return;
+        }
         let _lock=crate::CUDA_TEST_LOCK.lock().unwrap();
         let ctx=CudaContext::new_with_autotune(0,false).unwrap();
         let host=Tensor::from_bf16(vec![1,64],&(0..64).map(|i|bf16::from_f32((i as f32-32.)/64.)).collect::<Vec<_>>()).unwrap();
@@ -163,6 +175,33 @@ mod tests {
     #[test]
     fn failed_ignored_error_and_panic_poison_then_next_capture_recovers() {
         let _lock=crate::CUDA_TEST_LOCK.lock().unwrap();let ctx=CudaContext::new_with_autotune(0,false).unwrap();let buffer=CudaBuffer::alloc(16,0).unwrap();let other=CudaBuffer::alloc(16,0).unwrap();
+        let mut calls = 0;
+        let count = |n: &mut usize| {
+            *n += 1;
+            Ok(())
+        };
+        assert!(!capture_independent(&ctx, &mut calls, count, count).unwrap());
+        assert_eq!(calls, 0);
+        if !frontier_supported() {
+            // The older shim returns cudaErrorNotSupported before either branch.
+            // Even a caller swallowing this error must not publish a partial graph.
+            let unsupported = "capture independent branches begin: CUDA status 801";
+            let result = capture(&ctx, || {
+                buffer.fill_async(0, ctx.stream()).map_err(Error::Cuda)?;
+                let error = capture_independent(
+                    &ctx,
+                    &mut (),
+                    |_| panic!("unsupported fork entered first branch"),
+                    |_| panic!("unsupported fork entered second branch"),
+                )
+                .unwrap_err();
+                assert!(matches!(error, Error::Other(message) if message == unsupported));
+                Ok(())
+            });
+            assert!(matches!(result, Err(Error::Other(message)) if message == unsupported));
+            recovered(&ctx, &buffer);
+            return;
+        }
         for fault in [Fault::Begin,Fault::AfterFirst,Fault::Rewind,Fault::AfterSecond,Fault::Join,Fault::GraphId,Fault::GraphHandle,Fault::NonDefaultEdge] {
             INJECT.with(|f|f.set(Some(fault)));
             let result=capture(&ctx,||{
@@ -185,6 +224,5 @@ mod tests {
         for offset in 0..64 {let zero=unsafe{apxinf_capture_frontier_test_edge(offset,0)};if zero<0{break}assert_eq!(zero,1);assert_eq!(unsafe{apxinf_capture_frontier_test_edge(offset,1)},0);edge_bytes+=1;}assert!(edge_bytes>0&&edge_bytes<64);
         let second=CudaContext::new_with_autotune(0,false).unwrap();
         assert!(capture(&ctx,||{let _ignored=capture_independent(&second,&mut(),|_|Ok(()),|_|Ok(()));Ok(())}).is_err());recovered(&ctx,&buffer);
-        let mut calls=0;assert!(!capture_independent(&ctx,&mut calls,|s|{*s+=1;Ok(())},|s|{*s+=1;Ok(())}).unwrap());assert_eq!(calls,0);
     }
 }
