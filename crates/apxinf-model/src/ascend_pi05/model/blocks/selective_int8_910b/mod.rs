@@ -22,7 +22,7 @@ use crate::ascend_pi05::backend::{
 };
 use apxinf_core::{DType, Error, Result, Shape, Tensor};
 
-use super::{DenoiseHistory, L3Policies, PrepareBlocks, WorkspaceRequirements};
+use super::{embed_fixed_prefix, DenoiseHistory, L3Policies, LiberoBucket, PrepareBlocks, WorkspaceRequirements};
 use crate::ascend_pi05::{
     Bf16DeviceActionLayer, Bf16DeviceLanguageLayer, Bf16DeviceVisionBlock, Bf16LinearWeights,
     GemmaVariantConfig,
@@ -541,9 +541,22 @@ fn mqa_bf16(
         } else {
             None
         };
-        crate::ascend_pi05::backend::ops::padded_small_mqa_with_schedule(
-            ctx, args, key_tokens, scores, _packed_value, _overlaps_prefix,
-        )?;
+        if let Some(bucket) = &policies.libero_bucket {
+            crate::ascend_pi05::backend::ops::padded_small_mqa_with_valid_prefix(
+                ctx, args, scores, _packed_value, _overlaps_prefix, &bucket.valid_prefix,
+            )?;
+        } else {
+            crate::ascend_pi05::backend::ops::padded_small_mqa_with_schedule(
+                ctx, args, key_tokens, scores, _packed_value, _overlaps_prefix,
+            )?;
+        }
+        return output.reshape(query.shape().clone());
+    }
+    if let Some(bucket) = &policies.libero_bucket {
+        if q[0] != 951 {
+            return Err(Error::Other("PI0.5 LIBERO bucket requires padded INT8 MQA".into()));
+        }
+        crate::ascend_pi05::backend::ops::attention_with_padding_mask(ctx, args, &bucket.prefix_mask)?;
         return output.reshape(query.shape().clone());
     }
     match prefix_scratch {
@@ -713,6 +726,7 @@ fn split_qkv_rope_into_cache_bf16(
     cache_offset: usize,
     _packed_value: Option<PackedRopeValue<'_>>,
     query_scratch: Option<&mut Option<Tensor>>,
+    action_policies: Option<&L3Policies>,
 ) -> Result<Tensor> {
     let shape = qkv.shape().dims();
     let expected_width = (q_heads + 2 * kv_heads)
@@ -745,6 +759,14 @@ fn split_qkv_rope_into_cache_bf16(
         use crate::ascend_pi05::backend::ops::{
             rope_with_nz_action_value, rope_with_packed_action_value, rope_with_packed_prefix_value,
         };
+        if let (PackedRopeValue::Suffix(value, store_dense), Some(bucket)) =
+            (&packed_value, action_policies.and_then(|policies| policies.libero_bucket.as_ref()))
+        {
+            crate::ascend_pi05::backend::ops::rope::rope_with_replay_action_value(
+                ctx, args, value, *store_dense, &bucket.action_rope,
+            )?;
+            return Ok(q);
+        }
         match packed_value {
             PackedRopeValue::Prefix(value) => rope_with_packed_prefix_value(ctx, args, value)?,
             PackedRopeValue::Suffix(value, true) => rope_with_packed_action_value(ctx, args, value)?,
@@ -752,7 +774,11 @@ fn split_qkv_rope_into_cache_bf16(
         }
         return Ok(q);
     }
-    l3_rope(ctx, args)?;
+    if let Some(bucket) = action_policies.and_then(|policies| policies.libero_bucket.as_ref()) {
+        crate::ascend_pi05::backend::ops::rope::rope_with_replay_tables(ctx, args, &bucket.action_rope)?;
+    } else {
+        l3_rope(ctx, args)?;
+    }
     Ok(q)
 }
 
@@ -897,6 +923,7 @@ pub fn language_layer_bf16(
         weights,
         input,
         compute_tail,
+        None,
         position_offset,
         rms_eps,
         rope_theta,
@@ -911,6 +938,7 @@ fn language_layer_bf16_with_policies(
     weights: &Bf16DeviceLanguageLayer,
     input: &Tensor,
     compute_tail: bool,
+    valid_tokens: Option<usize>,
     position_offset: usize,
     rms_eps: f32,
     rope_theta: f32,
@@ -936,7 +964,7 @@ fn language_layer_bf16_with_policies(
         });
     }
     let attention = mqa_bf16(
-        ctx, policies, &qkv.q, &qkv.k, &qkv.v, tokens, false,
+        ctx, policies, &qkv.q, &qkv.k, &qkv.v, valid_tokens.unwrap_or(tokens), false,
         None, None, false, None, None,
     )?
     .reshape(vec![tokens, config.num_heads * config.head_dim])?;
@@ -964,6 +992,7 @@ fn language_layer_bf16_into_cache(
     config: GemmaVariantConfig,
     weights: &Bf16DeviceLanguageLayer,
     input: &Tensor,
+    valid_tokens: usize,
     attention_normalized: Option<&Tensor>,
     next_layer: Option<&Bf16DeviceLanguageLayer>,
     position_offset: usize,
@@ -1002,6 +1031,7 @@ fn language_layer_bf16_into_cache(
         cache_offset,
         packed_value.map(PackedRopeValue::Prefix),
         Some(&mut scratch.attention.query),
+        None,
     )?;
     let Some(next_layer) = next_layer else {
         return Ok((input.clone(), None));
@@ -1026,7 +1056,7 @@ fn language_layer_bf16_into_cache(
         &q,
         &key,
         &value,
-        tokens,
+        valid_tokens,
         false,
         None,
         None,
@@ -1186,6 +1216,7 @@ fn action_layer_bf16_with_policies(
         kv_cache_offset,
         packed_value.map(|value| PackedRopeValue::Suffix(value, store_dense_value)),
         query_scratch,
+        Some(policies),
     )?;
     // The projection reads the PV output, and the gate reads the projection.
     // Both reads finish before the next serial layer reuses these buffers.
@@ -1318,6 +1349,7 @@ fn action_layer_bf16_with_policies_dump(
         prefix_k,
         prefix_v,
         kv_cache_offset,
+        None,
         None,
         None,
     )?;
@@ -1802,6 +1834,7 @@ pub(in crate::ascend_pi05::model) mod backbone {
         pub(super) config: Arc<Pi05Config>,
         pub(super) weights: Arc<Bf16Weights>,
         pub(super) policies: L3Policies,
+        prefix_padding: Option<Tensor>,
     }
 
     impl Bf16Blocks {
@@ -1809,9 +1842,19 @@ pub(in crate::ascend_pi05::model) mod backbone {
             backend: Arc<Context>,
             config: Arc<Pi05Config>,
             weights: Arc<Bf16Weights>,
-            policies: L3Policies,
+            mut policies: L3Policies,
         ) -> Result<Self> {
             config.validate()?;
+            if config.libero_single_graph {
+                policies.libero_bucket = Some(Arc::new(LiberoBucket::new(
+                    &backend, config.rope_theta,
+                )?));
+            }
+            let prefix_padding = if config.libero_fixed_prefix {
+                Some(backend.allocate_output(Shape::new(vec![439, config.language.width]), DType::BF16)?)
+            } else {
+                None
+            };
             if weights.vision_layers.len() != config.vision_depth
                 || weights.language_layers.len() != config.language.depth
                 || weights.action_layers.len() != config.action_expert.depth
@@ -1826,6 +1869,7 @@ pub(in crate::ascend_pi05::model) mod backbone {
                 config,
                 weights,
                 policies,
+                prefix_padding,
             };
             if cfg!(feature = "ascend-910b-selective-int8") {
                 let embeddings = crate::ascend_pi05::weights::upload_time_embeddings_bf16(
@@ -2006,6 +2050,7 @@ pub(in crate::ascend_pi05::model) mod backbone {
             &self,
             layer: &Bf16DeviceLanguageLayer,
             input: &Tensor,
+            valid_tokens: usize,
             attention_normalized: Option<&Tensor>,
             next_layer: Option<&Bf16DeviceLanguageLayer>,
             cache_rows: usize,
@@ -2027,6 +2072,7 @@ pub(in crate::ascend_pi05::model) mod backbone {
                 self.config.language,
                 layer,
                 input,
+                valid_tokens,
                 attention_normalized,
                 next_layer,
                 0,
@@ -2312,6 +2358,9 @@ pub(in crate::ascend_pi05::model) mod backbone {
             args.ids = Some(token_ids);
             args.vocab_size = self.weights.token_embedding.shape().dims()[0];
             l3_gather(self.ctx(), args)?;
+            if let Some(padding) = &self.prefix_padding {
+                return embed_fixed_prefix(self.ctx(), vision_tokens, &language, padding);
+            }
             l3_concat_rows(self.ctx(), vision_tokens, &language)
         }
 
@@ -2335,11 +2384,12 @@ pub(in crate::ascend_pi05::model) mod backbone {
             let mut keys = Vec::with_capacity(self.config.language.depth);
             let mut values = Vec::with_capacity(self.config.language.depth);
             let total = prefix.shape().dims()[0];
+            let live = if self.config.libero_fixed_prefix && !self.config.libero_single_graph { position_offset } else { None };
             let cache_rows = self.prefix_cache_rows(total);
             #[cfg(feature = "ascend-910b-selective-int8")]
             let direct_cache = self.prefer_direct_prefix_cache(total, cache_rows);
             #[cfg(feature = "ascend-910b-selective-int8")]
-            let mut packed_values = if direct_cache && self.prefer_packed_prefix_values(total, cache_rows)
+            let mut packed_values = if live.is_none() && direct_cache && self.prefer_packed_prefix_values(total, cache_rows)
             {
                 (0..self.weights.language_layers.len())
                     .map(|_| crate::ascend_pi05::backend::ops::try_allocate_rope_packed_prefix_value(self.ctx()))
@@ -2366,6 +2416,7 @@ pub(in crate::ascend_pi05::model) mod backbone {
                     let (output, next_normalized) = self.prefix_layer_into_cache(
                         layer,
                         &hidden,
+                        live.unwrap_or(total),
                         attention_normalized.as_ref(),
                         self.weights.language_layers.get(index + 1),
                         cache_rows,
@@ -2404,6 +2455,7 @@ pub(in crate::ascend_pi05::model) mod backbone {
                     layer,
                     &hidden,
                     compute_tail,
+                    live,
                     0,
                     self.config.rms_norm_eps,
                     self.config.rope_theta,
@@ -2416,7 +2468,7 @@ pub(in crate::ascend_pi05::model) mod backbone {
                 values.push(l3_reserve_prefix(self.ctx(), &output.value, cache_rows)?);
             }
             self.finish_prefix_cache(
-                keys, values, total, position_offset, packed_values, initialized,
+                keys, values, live.unwrap_or(total), position_offset, packed_values, initialized,
             )
         }
 
@@ -2653,6 +2705,7 @@ pub(in crate::ascend_pi05::model) mod backbone {
         fn infer_overlapped<'a>(
             &self,
             embedded: &Tensor,
+            valid_prefix: Option<usize>,
             noise: &Tensor,
             cuts: &[usize],
             regions: &mut crate::ascend_pi05::backend::CaptureRegions<'a>,
@@ -2662,12 +2715,12 @@ pub(in crate::ascend_pi05::model) mod backbone {
             let last_cut = cuts[cuts.len() - 1];
             let prefix = self.prefix_forward_impl(
                 embedded,
-                None,
+                valid_prefix,
                 None,
                 Some((cuts, &mut || regions.next_on_current_stream())),
             )?;
             let prefix = Bf16PrefixKvCache {
-                store_dense_value: false,
+                store_dense_value: valid_prefix.is_some(),
                 ..prefix
             };
             regions.next_on_secondary(secondary, secondary_session)?;
@@ -2694,6 +2747,13 @@ pub(in crate::ascend_pi05::model) mod backbone {
                 )?;
             }
             Ok(state)
+        }
+
+        fn update_libero_bucket(&self, text_tokens: usize) -> Result<()> {
+            if let Some(bucket) = &self.policies.libero_bucket {
+                bucket.update(text_tokens)?;
+            }
+            Ok(())
         }
 
         fn config(&self) -> &Pi05Config {

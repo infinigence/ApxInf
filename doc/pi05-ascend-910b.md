@@ -68,3 +68,34 @@ For in-process LIBERO evaluation use `--denoise-solver ab2 --num-flow-steps 6`.
 For one-step warm start, use `--denoise-solver euler --warm-start` to
 enable the evaluator's action cache. By default, it uses one step and
 starts at 0.5 with an equal blend of cached actions and new noise.
+
+## LIBERO fixed prefix bucket
+
+Set `libero_fixed_prefix: true` and `libero_single_graph: true` in the
+checkpoint JSON to reuse one prepared shape across prompt lengths. Provide
+three 224×224 camera slots, with the two live cameras first, and 1–183 text
+tokens. The third physical camera slot is masked. The action horizon is 50.
+Use `ascend-910b-bf16` for BF16 or `ascend-910b-selective-int8` for
+`int8_dynamic`. Both flags default to false.
+
+The physical prefix stays at 951 rows. Each request updates the prefix mask,
+valid prefix length and action RoPE tables before replay. Action keys occupy
+slots 951–1000. BF16 uses a single replay region and selective INT8 uses a
+staged replay plan. Activation dumps and calibration require the
+variable-length path.
+
+For the 910B1 configuration, load CANN 9.2.0 and set
+`APXINF_ASCEND_SOC=Ascend910B1` when building. This selects the B1 device check
+for the packed BF16 kernels and the B1 build and dispatch for selective INT8.
+The fixed graph closed-loop evaluation on this configuration used 400 LIBERO
+episodes per variant and replan 10.
+
+| Variant | Solver | Successful episodes |
+| --- | --- | ---: |
+| BF16 | Euler 10 | 389/400 |
+| Selective INT8 | Euler 10 | 389/400 |
+| Selective INT8 | AB2 6 | 392/400 |
+
+An INT8 Euler 10 request from LIBERO-10 task 8, initial state 6, reproduced
+a gripper sign change against the previous variable-length replay plan. The
+fixed graph results above are specific to 910B1.

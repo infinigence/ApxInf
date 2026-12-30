@@ -30,7 +30,7 @@ ascendc_library(apxinf_910b_selective_int8_kernels SHARED
     attention/native/attention_fusions.cpp)
 
 # Register the Cube projection and Vector kernels as independent device binaries.
-if(SOC_LOWER STREQUAL "ascend910b4")
+if(SOC_LOWER STREQUAL "ascend910b4" OR SOC_LOWER STREQUAL "ascend910b1")
   ascendc_library(apxinf_910b_action_input_norm STATIC norm/native/action_input_norm.cpp)
   ascendc_library(apxinf_910b_action_euler STATIC pointwise/native/action_euler.cpp)
   ascendc_library(apxinf_910b_overlap_qkv STATIC rope/native/overlap_qkv.cpp)

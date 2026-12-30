@@ -211,10 +211,11 @@ pub use attention::{
 #[cfg(feature = "910b-selective-int8")]
 pub use attention::{
     init_padded_small_mqa_cache, padded_small_mqa, padded_small_mqa_rows,
-    padded_small_mqa_with_packed_value, padded_small_mqa_with_schedule, padded_small_mqa_with_scratch, try_pack_padded_small_mqa_value,
+    padded_small_mqa_with_packed_value, padded_small_mqa_with_schedule, padded_small_mqa_with_valid_prefix, padded_small_mqa_with_scratch, try_pack_padded_small_mqa_value,
 };
 #[cfg(feature = "910b-bf16")]
 pub use attention::{attention, AttentionArgs, AttentionMask, AttentionPolicy};
+pub use attention::attention_with_padding_mask;
 pub use cache::{concat_rows, reserve_prefix};
 pub use gather::{gather, GatherArgs, GatherPatchGeometry, GatherSemantic};
 #[cfg(not(feature = "910b-bf16"))]

@@ -50,7 +50,7 @@ impl ModelVariant {
     pub(in crate::ascend_pi05) fn overlap_cuts(&self, count: usize) -> Option<&'static [usize]> {
         let config = self.model.config();
         let cuts: &[usize] = if config.language.depth == 18 { &[8, 12, 14, 16] } else { &[9] };
-        let tokens = config.num_views * config.patches_per_view() + count;
+        let tokens = if config.libero_fixed_prefix { 951 } else { config.num_views * config.patches_per_view() + count };
         (self.int8 && cuts[cuts.len() - 1] < config.language.depth
             && self.model.blocks.supports_overlap(tokens)).then_some(cuts)
     }
@@ -62,7 +62,12 @@ impl ModelVariant {
     ) -> Result<Tensor> {
         let vision = self.model.encode_vision(patches)?;
         let embedded = self.model.embed_prefix(&vision, ids, count)?;
-        self.model.blocks.infer_overlapped(&embedded, noise, cuts, regions, secondary, session)
+        let valid = self.model.config().libero_fixed_prefix.then_some(512 + count);
+        self.model.blocks.infer_overlapped(&embedded, valid, noise, cuts, regions, secondary, session)
+    }
+
+    pub(in crate::ascend_pi05) fn update_libero_bucket(&self, text_tokens: usize) -> Result<()> {
+        self.model.blocks.update_libero_bucket(text_tokens)
     }
 
     pub(in crate::ascend_pi05) fn name(&self) -> &'static str {
@@ -77,7 +82,7 @@ impl ModelVariant {
         &self,
         token_count: usize,
     ) -> Result<super::WorkspaceRequirements> {
-        self.model.workspace_requirements(token_count)
+        self.model.workspace_requirements(if self.model.config().libero_fixed_prefix { 183 } else { token_count })
     }
 
     pub(in crate::ascend_pi05) fn infer(

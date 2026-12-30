@@ -33,10 +33,53 @@ pub trait PrepareBlocks: Blocks + 'static {
     ) -> Result<()>;
 }
 
+#[cfg(any(feature = "ascend-910b-bf16", feature = "ascend-910b-selective-int8"))]
+pub(in crate::ascend_pi05) struct LiberoBucket {
+    pub prefix_mask: DeviceBuffer,
+    pub valid_prefix: DeviceBuffer,
+    pub action_rope: backend::ops::rope::ReplayRopeTables,
+    cos: Vec<u16>,
+    sin: Vec<u16>,
+}
+
+#[cfg(any(feature = "ascend-910b-bf16", feature = "ascend-910b-selective-int8"))]
+impl LiberoBucket {
+    fn new(ctx: &backend::Context, theta: f32) -> Result<Self> {
+        let (cos, sin) = backend::ops::rope::rope_coefficients(951 + 50, 256, theta);
+        let bucket = Self {
+            prefix_mask: DeviceBuffer::alloc_zeros(951 * 951, ctx.device_id())?,
+            valid_prefix: DeviceBuffer::alloc_zeros(size_of::<u32>(), ctx.device_id())?,
+            action_rope: backend::ops::rope::ReplayRopeTables::new(ctx, 50, 256)?,
+            cos,
+            sin,
+        };
+        // Allocate and initialize before any warmup or graph capture.
+        bucket.update(183)?;
+        Ok(bucket)
+    }
+
+    fn update(&self, text_tokens: usize) -> Result<()> {
+        if !(1..=183).contains(&text_tokens) {
+            return Err(apxinf_core::Error::Other("PI0.5 LIBERO bucket expects 1 through 183 text tokens".into()));
+        }
+        let valid = 512 + text_tokens;
+        let mut mask = vec![1; 951 * 951];
+        for row in mask.chunks_exact_mut(951) {
+            row[..valid].fill(0);
+        }
+        self.prefix_mask.copy_from_host(&mask)?;
+        self.valid_prefix.copy_from_host(&(valid as u32).to_ne_bytes())?;
+        let range = valid * 256..(valid + 50) * 256;
+        self.action_rope.upload(&self.cos[range.clone()], &self.sin[range])
+    }
+}
+
 #[derive(Clone)]
 pub(in crate::ascend_pi05) struct L3Policies {
     pub gemm: backend::ops::GemmPolicy,
     pub attention: backend::ops::AttentionPolicy,
+    #[cfg(any(feature = "ascend-910b-bf16", feature = "ascend-910b-selective-int8"))]
+    pub libero_bucket: Option<Arc<LiberoBucket>>,
     #[cfg(feature = "ascend-910b-bf16")]
     pub mqa_910b: Option<backend::ops::attention::Bf16Mqa910b>,
 }
@@ -46,7 +89,14 @@ impl Default for L3Policies {
         let mut gemm = backend::ops::GemmPolicy::default();
         #[cfg(feature = "ascend-950-bf16")]
         { gemm.impl_preference = backend::ops::GemmImpl::AclnnFusedMatmul; }
-        Self { gemm, attention: backend::ops::AttentionPolicy::default(), #[cfg(feature = "ascend-910b-bf16")] mqa_910b: None }
+        Self {
+            gemm,
+            attention: backend::ops::AttentionPolicy::default(),
+            #[cfg(any(feature = "ascend-910b-bf16", feature = "ascend-910b-selective-int8"))]
+            libero_bucket: None,
+            #[cfg(feature = "ascend-910b-bf16")]
+            mqa_910b: None,
+        }
     }
 }
 
@@ -112,6 +162,35 @@ fn scale_velocity(ctx: &backend::Context, input: &Tensor, scale: f32) -> Result<
     Ok(output)
 }
 
+#[cfg(any(feature = "ascend-910b-bf16", feature = "ascend-910b-selective-int8"))]
+fn tensor_prefix_rows(tensor: &Tensor, rows: usize) -> Result<Tensor> {
+    let mut dims = tensor.shape().dims().to_vec();
+    if rows > dims[0] {
+        return Err(apxinf_core::Error::Other("PI0.5 prefix exceeds its physical buffer".into()));
+    }
+    let row_bytes = tensor.size_in_bytes() / dims[0];
+    dims[0] = rows;
+    backend::DeviceBuffer::from_tensor(tensor)?
+        .view(0, row_bytes * rows)?
+        .as_tensor(apxinf_core::Shape::new(dims), tensor.dtype())
+}
+
+#[cfg(any(feature = "ascend-910b-bf16", feature = "ascend-910b-selective-int8"))]
+fn embed_fixed_prefix(
+    ctx: &backend::Context,
+    vision: &Tensor,
+    language: &Tensor,
+    padding: &Tensor,
+) -> Result<Tensor> {
+    let live_vision = tensor_prefix_rows(vision, 512)?;
+    let embedded = backend::ops::concat_rows(ctx, &live_vision, language)?;
+    let rows = embedded.shape().dims()[0];
+    let tail = tensor_prefix_rows(padding, 951usize.checked_sub(rows).ok_or_else(|| {
+        apxinf_core::Error::Other("PI0.5 LIBERO token count exceeds the fixed prefix".into())
+    })?)?;
+    backend::ops::concat_rows(ctx, &embedded, &tail)
+}
+
 /// Internal, statically dispatched seam.
 pub trait Blocks {
     type Prefix;
@@ -119,12 +198,13 @@ pub trait Blocks {
     type ActionScratch: Default;
     fn supports_overlap(&self, _tokens: usize) -> bool { false }
     fn infer_overlapped<'a>(
-        &self, _embedded: &Tensor, _noise: &Tensor, _cuts: &[usize],
+        &self, _embedded: &Tensor, _valid_prefix: Option<usize>, _noise: &Tensor, _cuts: &[usize],
         _regions: &mut backend::CaptureRegions<'a>, _secondary: &backend::CaptureStream,
         _session: &'a backend::ExecutionSession,
     ) -> Result<Tensor> {
         Err(apxinf_core::Error::Other("prefix overlap is unavailable".into()))
     }
+    fn update_libero_bucket(&self, _text_tokens: usize) -> Result<()> { Ok(()) }
     fn config(&self) -> &Pi05Config;
     fn vision(&self, patches: &Tensor, native: bool) -> Result<Tensor>;
     fn embed_prefix(&self, vision: &Tensor, ids: &DeviceBuffer, count: usize) -> Result<Tensor>;

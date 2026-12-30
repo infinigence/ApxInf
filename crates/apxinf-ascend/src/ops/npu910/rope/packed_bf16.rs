@@ -166,6 +166,18 @@ fn get_or_compute_cos_sin(
 /// QKV split uses `aclnnSplitWithSize` (single op, replaces per-token D2D loop).
 /// Bias add uses `aclnnAdd` with broadcasting (replaces per-token add_inplace loop).
 pub fn rope(ctx: &AscendNewContext, args: RopeArgs<'_>) -> Result<()> {
+    rope_impl(ctx, args, None)
+}
+
+pub fn rope_with_replay_tables(
+    ctx: &AscendNewContext, args: RopeArgs<'_>, tables: &super::ReplayRopeTables,
+) -> Result<()> {
+    rope_impl(ctx, args, Some(tables))
+}
+
+fn rope_impl(
+    ctx: &AscendNewContext, args: RopeArgs<'_>, tables: Option<&super::ReplayRopeTables>,
+) -> Result<()> {
     let stream = ctx.raw_stream();
     let dtype = args.qkv.dtype();
 
@@ -176,6 +188,10 @@ pub fn rope(ctx: &AscendNewContext, args: RopeArgs<'_>) -> Result<()> {
     let q_heads = args.q_heads;
 
     let elem_size = dtype.size_in_bytes();
+    let cos_sin = |heads| match tables {
+        Some(tables) => tables.pointers(ctx, seq_len, head_dim),
+        None => get_or_compute_cos_sin(ctx, seq_len, head_dim, args.theta, args.position_offset, heads),
+    };
     let q_cols = q_heads * head_dim;
     let kv_cols = kv_heads * head_dim;
     let total_cols = q_cols + 2 * kv_cols;
@@ -239,9 +255,7 @@ pub fn rope(ctx: &AscendNewContext, args: RopeArgs<'_>) -> Result<()> {
             _ => None,
         };
         if let Some((blocks, launch)) = launch {
-            let (cos_ptr, sin_ptr) = get_or_compute_cos_sin(
-                ctx, seq_len, head_dim, args.theta, args.position_offset, q_heads,
-            )?;
+            let (cos_ptr, sin_ptr) = cos_sin(q_heads)?;
             let status = unsafe {
                 launch(
                     blocks,
@@ -289,12 +303,8 @@ pub fn rope(ctx: &AscendNewContext, args: RopeArgs<'_>) -> Result<()> {
     if args.semantic == RopeSemantic::SplitQkvRope {
         // cos/sin are cached on device — warmup pass computes + H2D,
         // capture pass reuses cached device pointers (no H2D during RI capture).
-        let (cos_q_ptr, sin_q_ptr) = get_or_compute_cos_sin(
-            ctx, seq_len, head_dim, args.theta, args.position_offset, q_heads,
-        )?;
-        let (cos_k_ptr, sin_k_ptr) = get_or_compute_cos_sin(
-            ctx, seq_len, head_dim, args.theta, args.position_offset, kv_heads,
-        )?;
+        let (cos_q_ptr, sin_q_ptr) = cos_sin(q_heads)?;
+        let (cos_k_ptr, sin_k_ptr) = cos_sin(kv_heads)?;
 
         let cos_q_shape = Shape::new(vec![seq_len, 1, head_dim]);
         let sin_q_shape = Shape::new(vec![seq_len, 1, head_dim]);

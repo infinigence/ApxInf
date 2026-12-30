@@ -79,6 +79,24 @@ impl<'a> AttentionArgs<'a> {
 /// - softmaxSumOut: [batch, heads, seq, 8] FP32
 /// - softmaxOutOut: same shape as Q (optional, can be NULL)
 pub fn attention(ctx: &AscendNewContext, args: AttentionArgs<'_>) -> Result<()> {
+    attention_impl(ctx, args, None)
+}
+
+/// Use a device-resident [query rows, key rows] boolean mask (true hides a key).
+/// Keep this buffer alive through graph replay and update its contents between requests.
+pub fn attention_with_padding_mask(
+    ctx: &AscendNewContext,
+    args: AttentionArgs<'_>,
+    mask: &crate::runtime::execution::buffer::AscendBuffer,
+) -> Result<()> {
+    attention_impl(ctx, args, Some(mask))
+}
+
+fn attention_impl(
+    ctx: &AscendNewContext,
+    args: AttentionArgs<'_>,
+    mask: Option<&crate::runtime::execution::buffer::AscendBuffer>,
+) -> Result<()> {
     let stream = ctx.raw_stream();
     let dtype = args.query.dtype();
 
@@ -134,6 +152,18 @@ pub fn attention(ctx: &AscendNewContext, args: AttentionArgs<'_>) -> Result<()> 
         sm_sum_buf.raw_ptr(), &sm_shape, DType::F32,
     );
 
+    let acl_mask = if let Some(mask) = mask {
+        let key_rows = kv_dims[kv_dims.len() - 3];
+        if mask.device_id() != ctx.device_id() || mask.size() != seq_len * key_rows {
+            return Err(Error::Other("FlashAttentionScore: invalid padding mask binding".into()));
+        }
+        Some(crate::runtime::acl_tensor::AclTensor::from_device_bool(
+            mask.raw_ptr(), seq_len, key_rows,
+        ))
+    } else {
+        None
+    };
+
     let layout = std::ffi::CString::new("BSND").unwrap();
 
     crate::runtime::acl_tensor::run_op(
@@ -145,7 +175,7 @@ pub fn attention(ctx: &AscendNewContext, args: AttentionArgs<'_>) -> Result<()> 
                 std::ptr::null(), // realShift
                 std::ptr::null(), // dropMask
                 std::ptr::null(), // paddingMask
-                std::ptr::null(), // attenMask
+                acl_mask.as_ref().map_or(std::ptr::null(), |mask| mask.raw()), // attenMask
                 std::ptr::null(), // prefix
                 scale_value,
                 1.0,              // keepProb
@@ -296,13 +326,36 @@ impl Bf16Mqa910b {
         }
 
         #[cfg(feature = "910b-bf16")]
-        return self.run_910b(ctx, args);
+        return self.run_910b(ctx, args, None);
         #[cfg(not(feature = "910b-bf16"))]
         Err(Error::Other("BF16 MQA requires the 910B kernel feature".into()))
     }
 
     #[cfg(feature = "910b-bf16")]
-    fn run_910b(&self, ctx: &AscendNewContext, args: AttentionArgs<'_>) -> Result<()> {
+    pub fn run_with_prefix_mask(
+        &self,
+        ctx: &AscendNewContext,
+        args: AttentionArgs<'_>,
+        valid_prefix: &crate::runtime::execution::buffer::AscendBuffer,
+    ) -> Result<()> {
+        if ctx.device_id() != self.device_id
+            || !self.matches_with_valid_rows(&args, Self::KEYS)
+            || args.key.shape().dims() != Self::ALIGNED_KV
+            || valid_prefix.device_id() != ctx.device_id()
+            || valid_prefix.size() != 4
+        {
+            return Err(Error::Other("invalid BF16 action MQA prefix mask binding".into()));
+        }
+        self.run_910b(ctx, args, Some(valid_prefix))
+    }
+
+    #[cfg(feature = "910b-bf16")]
+    fn run_910b(
+        &self,
+        ctx: &AscendNewContext,
+        args: AttentionArgs<'_>,
+        valid_prefix: Option<&crate::runtime::execution::buffer::AscendBuffer>,
+    ) -> Result<()> {
         use super::super::gemm::{gemm, GemmArgs};
         use crate::runtime::ffi::acl;
         use std::ffi::c_void;
@@ -326,13 +379,17 @@ impl Bf16Mqa910b {
         } else {
             aclrtlaunch_apxinf_action_scaled_softmax_910b
         };
+        let blocks = (Self::ROWS / 16) as u32;
+        let scores_ptr = device_ptr(&scores)? as *mut c_void;
+        let probabilities_ptr = device_ptr(&probabilities)? as *mut c_void;
         let status = unsafe {
-            launch_softmax(
-                (Self::ROWS / 16) as u32,
-                stream,
-                device_ptr(&scores)? as *mut c_void,
-                device_ptr(&probabilities)? as *mut c_void,
-            )
+            if let Some(valid_prefix) = valid_prefix {
+                aclrtlaunch_apxinf_action_dynamic_softmax_910b(
+                    blocks, stream, scores_ptr, probabilities_ptr, valid_prefix.raw_ptr() as *mut c_void,
+                )
+            } else {
+                launch_softmax(blocks, stream, scores_ptr, probabilities_ptr)
+            }
         };
         acl::check(status as i32, "BF16 action scaled softmax").map_err(Error::Other)?;
         if !crate::runtime::acl_tensor::is_in_session() {
@@ -353,6 +410,14 @@ extern "C" {
         cache_k: *mut std::ffi::c_void,
         cache_v: *mut std::ffi::c_void,
     ) -> u32;
+    fn aclrtlaunch_apxinf_action_dynamic_softmax_910b(
+        blocks: u32,
+        stream: crate::runtime::ffi::acl::aclrtStream,
+        scores: *mut std::ffi::c_void,
+        probabilities: *mut std::ffi::c_void,
+        valid_prefix: *mut std::ffi::c_void,
+    ) -> u32;
+
     fn aclrtlaunch_apxinf_action_aligned_softmax_910b(
         blocks: u32,
         stream: crate::runtime::ffi::acl::aclrtStream,

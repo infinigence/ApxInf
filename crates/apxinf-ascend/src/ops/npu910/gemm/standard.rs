@@ -181,7 +181,7 @@ pub fn gemm(ctx: &AscendNewContext, args: GemmArgs<'_>) -> Result<()> {
         && match args.b.shape().dims() {
             [1024, 8192] | [4096, 1024] => true,
             // The action QKV and output projections also favor NZ on 910B4.
-            [1024, 2560] | [2048, 1024] => super::super::fusions::is_910b4(),
+            [1024, 2560] | [2048, 1024] => super::super::fusions::supports_native_fusions(),
             _ => false,
         };
     #[cfg(feature = "910b-selective-int8")]

@@ -34,6 +34,14 @@ extern "C" {
         probs: *mut c_void,
         blocks: u32,
     ) -> i32;
+    pub(crate) fn launch_padded_small_mqa_dynamic_softmax(
+        stream: *mut c_void,
+        logits: *mut c_void,
+        probabilities: *mut c_void,
+        valid_prefix: *mut c_void,
+        blocks: u32,
+    ) -> i32;
+
     pub(crate) fn launch_padded_small_mqa_scaled_softmax(
         stream: *mut c_void,
         logits: *mut c_void,

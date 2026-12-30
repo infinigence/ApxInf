@@ -91,6 +91,10 @@ pub struct Pi05Config {
     pub action_dim: usize,
     pub action_horizon: usize,
     pub max_token_len: usize,
+    /// Use 951 physical language rows, with two live camera views and a masked third view.
+    pub libero_fixed_prefix: bool,
+    /// Use replay-time lengths in the 951-row LIBERO bucket.
+    pub libero_single_graph: bool,
     pub num_flow_steps: usize,
     pub flow_start_time: f32,
     pub denoise_solver: DenoiseSolver,
@@ -119,6 +123,8 @@ impl Default for Pi05Config {
             action_dim: 32,
             action_horizon: 50,
             max_token_len: 200,
+            libero_fixed_prefix: false,
+            libero_single_graph: false,
             num_flow_steps: 10,
             flow_start_time: 1.0,
             denoise_solver: DenoiseSolver::Euler,
@@ -204,6 +210,10 @@ impl Pi05Config {
                 .parse()?;
         }
         cfg.num_views = resolve_num_views(&v, cfg.num_views);
+        cfg.libero_fixed_prefix = v.get("libero_fixed_prefix")
+            .and_then(serde_json::Value::as_bool).unwrap_or(false);
+        cfg.libero_single_graph = v.get("libero_single_graph")
+            .and_then(serde_json::Value::as_bool).unwrap_or(false);
         cfg.discrete_state_input = v
             .get("discrete_state_input")
             .and_then(|x| x.as_bool())
@@ -478,6 +488,21 @@ impl Pi05Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.libero_single_graph
+            && (!cfg!(any(feature = "ascend-910b-bf16", feature = "ascend-910b-selective-int8"))
+                || !self.libero_fixed_prefix
+                || self.max_token_len < 183
+                || (self.language.num_heads, self.language.num_kv_heads, self.language.head_dim) != (8, 1, 256)
+                || (self.action_expert.num_heads, self.action_expert.num_kv_heads, self.action_expert.head_dim)
+                    != (8, 1, 256))
+        {
+            return Err(Error::Other("PI0.5 LIBERO single graph requires the 910B 951-row bucket and 8/1/256 MQA".into()));
+        }
+        if self.libero_fixed_prefix
+            && (self.num_views, self.image_size, self.patch_size, self.action_horizon) != (3, 224, 14, 50)
+        {
+            return Err(Error::Other("PI0.5 LIBERO fixed prefix requires three physical views and horizon 50".into()));
+        }
         if self.image_size % self.patch_size != 0 {
             return Err(Error::Other(format!(
                 "pi05 image size {} is not divisible by patch size {}",

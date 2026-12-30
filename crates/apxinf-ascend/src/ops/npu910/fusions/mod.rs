@@ -113,7 +113,7 @@ pub fn prefer_qkv_bias_fusion(rows: usize) -> bool {
 
 /// Prefer fused vision residual and normalization for the measured INT8 geometry.
 pub fn prefer_vision_ffn_fusion(rows: usize, width: usize, quantized_fc2: bool) -> bool {
-    let measured = rows == 768 && width == 1152 && quantized_fc2 && is_910b4();
+    let measured = rows == 768 && width == 1152 && quantized_fc2 && supports_native_fusions();
     fusion_flag("v_ffn_fuse", measured)
 }
 
@@ -121,13 +121,13 @@ pub fn prefer_vision_ffn_fusion(rows: usize, width: usize, quantized_fc2: bool) 
 pub fn prefer_vision_fc1_addmm(input: &Tensor, weight: &Tensor) -> bool {
     input.shape().dims() == [768, 1152]
         && weight.shape().dims() == [1152, 4304]
-        && is_910b4()
+        && supports_native_fusions()
         && fusion_flag("v_fc1_addmm", true)
 }
 
 /// Write language K/V directly into the padded cache for the measured W8A8 path.
 pub fn prefer_language_kv_direct(padded_cache: bool, quantized_mlp: bool) -> bool {
-    fusion_flag("l_kv_direct", padded_cache && quantized_mlp && is_910b4())
+    fusion_flag("l_kv_direct", padded_cache && quantized_mlp && supports_native_fusions())
 }
 
 /// The measured wide language GeGLU and quantizer geometry on the 910B4.
@@ -138,7 +138,7 @@ pub fn prefer_geglu_dynamic_quant(rows: usize, packed_cols: usize) -> bool {
     {
         return false;
     }
-    is_910b4()
+    supports_native_fusions()
 }
 
 #[cfg(apxinf_910b4_geglu_quant_vector)]
@@ -147,7 +147,7 @@ pub(super) fn prefer_geglu_paired_dynamic_quant(rows: usize, packed_cols: usize)
 }
 
 pub(super) fn prefer_small_mqa() -> bool {
-    is_910b4() && fusion_flag("small_mqa", true)
+    supports_native_fusions() && fusion_flag("small_mqa", true)
 }
 
 #[cfg(apxinf_910b4_rope_vector)]
@@ -163,19 +163,24 @@ pub(super) fn prefer_rope_packed_prefix_value() -> bool {
 }
 
 pub(super) fn prefer_add_rms_dynamic_quant() -> bool {
-    is_910b4() && fusion_flag("l_add_rms_dynamic_quant", true)
+    supports_native_fusions() && fusion_flag("l_add_rms_dynamic_quant", true)
 }
 
 pub(super) fn prefer_add_rounded_rms_norm() -> bool {
-    is_910b4() && fusion_flag("l_add_rounded_rms_norm", true)
+    supports_native_fusions() && fusion_flag("l_add_rounded_rms_norm", true)
 }
 
-pub(super) fn is_910b4() -> bool {
+pub(super) fn supports_native_fusions() -> bool {
     let name = unsafe { aclrtGetSocName() };
-    !name.is_null()
-        && unsafe { CStr::from_ptr(name) }
-            .to_bytes()
-            .starts_with(b"Ascend910B4")
+    if name.is_null() {
+        return false;
+    }
+    let name = unsafe { CStr::from_ptr(name) }.to_bytes();
+    if cfg!(apxinf_910b1) {
+        name == b"Ascend910B1"
+    } else {
+        name.starts_with(b"Ascend910B4")
+    }
 }
 
 fn supported(ctx: &AscendNewContext, tensors: &[&Tensor]) -> bool {
@@ -319,7 +324,7 @@ pub fn try_action_down_gate_with_scratch(
     #[cfg(apxinf_910b4_action_down)]
     {
         const PARTIAL_BYTES: u64 = 2 * 50 * 1024 * 4;
-        if !is_910b4()
+        if !supports_native_fusions()
             || !fusion_flag("action_down_split_k", true)
             || activation.shape().dims() != [50, 4096]
             || weight.shape().dims() != [4096, 1024]
@@ -424,7 +429,7 @@ pub(super) fn try_adarms_gate(
     let normalized = ptr(normalized)?;
 
     #[cfg(apxinf_910b4_adarms_gate_vector)]
-    if rows == 50 && is_910b4() {
+    if rows == 50 && supports_native_fusions() {
         status(unsafe {
             launch_adarms_gate_vector(stream, x, residual, gate_style, style, hidden, normalized, eps)
         })?;
@@ -549,7 +554,7 @@ pub(super) fn enqueue_rope(
     let cores = device_vector_core_num(ctx.bound_device_id())?;
 
     #[cfg(apxinf_910b4_rope_vector)]
-    if is_910b4() && a.q_heads == 8 && a.kv_heads == 1 && matches!(rows, 50 | 951) {
+    if supports_native_fusions() && a.q_heads == 8 && a.kv_heads == 1 && matches!(rows, 50 | 951) {
         let blocks = cores.min(if rows == 50 { 17 } else { 40 });
         return status(unsafe {
             launch_rope_vector(stream, x, cos as *mut _, sin as *mut _, q, k, v, rows, blocks)
@@ -730,7 +735,7 @@ pub fn try_action_input_norm(
     eps: f32,
 ) -> Result<Option<(Tensor, Tensor)>> {
     #[cfg(apxinf_910b4_action_input_norm)]
-    if is_910b4()
+    if supports_native_fusions()
         && fusion_flag("action_input_norm", true)
         && projection.shape().dims() == [50, 1024]
         && bias.shape().dims() == [1024]
@@ -774,7 +779,7 @@ pub fn try_action_euler(
     dt: f32,
 ) -> Result<bool> {
     #[cfg(apxinf_910b4_action_euler)]
-    if is_910b4()
+    if supports_native_fusions()
         && fusion_flag("action_euler", true)
         && [state, velocity, &*output]
             .iter()
@@ -829,7 +834,7 @@ pub(super) fn try_action_geglu(
         || !matches!(args.quantization, GemmQuantization::None)
         || args.alpha != 1.0
         || args.output_scale != 1.0
-        || !is_910b4()
+        || !supports_native_fusions()
         || !fusion_flag("action_gate_up", true)
     {
         return Ok(ActionGeglu::Unavailable);
@@ -872,7 +877,7 @@ pub(super) fn try_geglu(
         return Ok(false);
     }
     #[cfg(apxinf_910b4_geglu_vector)]
-    if dims == [50, 8192] && is_910b4() && fusion_flag("narrow_geglu_v2", true) {
+    if dims == [50, 8192] && supports_native_fusions() && fusion_flag("narrow_geglu_v2", true) {
         status(unsafe {
             launch_geglu_vector(
                 ctx.raw_stream(),
@@ -931,7 +936,7 @@ pub(super) fn enqueue_geglu_dynamic_quant(
     #[cfg(apxinf_910b4_geglu_quant_vector)]
     let launch = if _paired {
         launch_geglu_paired_dynamic_quant_vector
-    } else if is_910b4() {
+    } else if supports_native_fusions() {
         launch_geglu_dynamic_quant_vector
     } else {
         launch_geglu_dynamic_quant
@@ -1020,7 +1025,7 @@ fn try_w8a8_down(
     ) -> i32,
 ) -> Result<bool> {
     let pool = crate::runtime::current_workspace_pool();
-    if pool.is_null() || !is_910b4() || vector_blocks(ctx, 2 * blocks)? != 2 * blocks {
+    if pool.is_null() || !supports_native_fusions() || vector_blocks(ctx, 2 * blocks)? != 2 * blocks {
         return Ok(false);
     }
     let [input, weight, rows, channels, out] = bindings;
@@ -1118,7 +1123,7 @@ pub(super) fn try_language_gate_up_geglu(
 
 #[cfg(apxinf_910b4_language_dynamic_quant)]
 pub(super) fn prefer_language_dynamic_quant() -> bool {
-    is_910b4() && fusion_flag("l_dynamic_quant", true)
+    supports_native_fusions() && fusion_flag("l_dynamic_quant", true)
 }
 
 #[cfg(apxinf_910b4_language_dynamic_quant)]
@@ -1134,7 +1139,7 @@ pub(super) fn enqueue_language_dynamic_quant(
 
 #[cfg(apxinf_910b4_vision_gelu_quant)]
 pub(super) fn prefer_vision_gelu_dynamic_quant() -> bool {
-    is_910b4() && fusion_flag("v_gelu_dynamic_quant", true)
+    supports_native_fusions() && fusion_flag("v_gelu_dynamic_quant", true)
 }
 
 #[cfg(apxinf_910b4_vision_gelu_quant)]
@@ -1191,7 +1196,7 @@ pub(super) fn try_vision_add_layer_norm(
     };
     let matrices = [args.input, args.residual, &*args.hidden, &*args.normalized];
     let vectors = [bias, args.weight, args.norm_bias];
-    if !is_910b4()
+    if !supports_native_fusions()
         || !fusion_flag("v_add_layer_norm", true)
         || !supported(ctx, &matrices)
         || !supported(ctx, &vectors)
@@ -1310,7 +1315,7 @@ pub(super) fn try_padded_small_mqa_qk(
     overlaps_prefix: bool,
 ) -> Result<bool> {
     #[cfg(apxinf_910b4_small_mqa_qk)]
-    if is_910b4() && fusion_flag("small_mqa_qk", true) {
+    if supports_native_fusions() && fusion_flag("small_mqa_qk", true) {
         // Early action shares Cube capacity with the prefix continuation.
         let blocks = if overlaps_prefix { 10 } else { 20 };
         status(unsafe {
@@ -1333,7 +1338,7 @@ pub(super) fn try_padded_small_mqa_pv(
     overlaps_prefix: bool,
 ) -> Result<bool> {
     #[cfg(apxinf_910b4_small_mqa_pv)]
-    if is_910b4() && fusion_flag("small_mqa_pv", true) {
+    if supports_native_fusions() && fusion_flag("small_mqa_pv", true) {
         let probabilities = ptr(probabilities)?;
         let packed_value = ptr(packed_value)?;
         let output = ptr(output)?;
@@ -1361,6 +1366,7 @@ pub(super) fn enqueue_small_mqa_scaled_softmax(
     ctx: &AscendNewContext,
     logits: &mut Tensor,
     compact_probs: Option<&mut Tensor>,
+    valid_prefix: Option<&crate::runtime::execution::buffer::AscendBuffer>,
 ) -> Result<()> {
     let input = ptr(logits)?;
     let padded = compact_probs.is_none();
@@ -1368,8 +1374,19 @@ pub(super) fn enqueue_small_mqa_scaled_softmax(
         Some(probs) => ptr(probs)?,
         None => input,
     };
+    if let Some(valid_prefix) = valid_prefix {
+        if !padded {
+            return Err(Error::Other("masked small MQA requires padded scores".into()));
+        }
+        return status(unsafe {
+            launch_padded_small_mqa_dynamic_softmax(
+                ctx.raw_stream(), input, output, valid_prefix.raw_ptr() as *mut c_void,
+                vector_blocks(ctx, 32)?,
+            )
+        });
+    }
     #[cfg(apxinf_910b4_small_mqa_softmax_vector)]
-    if padded && is_910b4() {
+    if padded && supports_native_fusions() {
         return status(unsafe {
             launch_padded_small_mqa_scaled_softmax_vector(
                 ctx.raw_stream(),
@@ -1479,7 +1496,7 @@ pub fn try_vision_attention(
         const VIEW_TOKENS: usize = 256;
         const BSND: [usize; 3] = [3 * VIEW_TOKENS, 16, 72];
         const WORKSPACE: usize = BLOCKS * TILE_SLOTS * TILE_ROWS * VIEW_TOKENS * (4 + 2);
-        if !is_910b4()
+        if !supports_native_fusions()
             || !fusion_flag("v_attention", true)
             || policy.workspace_limit < WORKSPACE
             || policy.deterministic
@@ -1538,7 +1555,7 @@ pub fn try_overlap_qkv(ctx: &AscendNewContext, args: &super::gemm::GemmArgs<'_>)
         let Some(version) = args.weight_version else {
             return Ok(false);
         };
-        if !is_910b4()
+        if !supports_native_fusions()
             || !fusion_flag("overlap_qkv", true)
             || args.policy.impl_preference != GemmImpl::AclnnMatmul
             || args.policy.accumulation_dtype != DType::F32
@@ -1586,7 +1603,7 @@ pub fn try_action_attention_output(
         let Some(version) = args.weight_version else {
             return Ok(false);
         };
-        if !is_910b4()
+        if !supports_native_fusions()
             || !fusion_flag("action_attention_output", true)
             || args.policy.impl_preference != GemmImpl::AclnnMatmul
             || args.policy.accumulation_dtype != DType::F32
@@ -1637,7 +1654,7 @@ pub fn try_vision_out_cube(
     {
         use super::gemm::{nz_bf16_weight, validate_bindings, GemmImpl};
 
-        if !is_910b4()
+        if !supports_native_fusions()
             || !fusion_flag("v_out_cube", true)
             || policy.impl_preference != GemmImpl::AclnnMatmul
             || policy.accumulation_dtype != DType::F32
@@ -1684,7 +1701,7 @@ pub fn try_vision_qkv_cube(
         use super::gemm::{device_ptr, nz_bf16_weight, validate_bindings, GemmImpl};
 
         let [q, k, v] = outputs;
-        if !is_910b4()
+        if !supports_native_fusions()
             || !fusion_flag("v_qkv_cube", true)
             || policy.impl_preference != GemmImpl::AclnnMatmul
             || policy.accumulation_dtype != DType::F32
@@ -1796,7 +1813,7 @@ pub(super) fn enqueue_qkv_bias_v2(ctx: &AscendNewContext, a: &RopeArgs<'_>) -> R
         .ok_or_else(|| Error::Other("qkv_bias requires bias".into()))?;
     let rows = a.qkv.shape().dims()[0] as u32;
     let blocks = vector_blocks(ctx, rows)?;
-    if rows == 768 && a.q_heads == 16 && a.kv_heads == 16 && a.head_dim == 72 && is_910b4() {
+    if rows == 768 && a.q_heads == 16 && a.kv_heads == 16 && a.head_dim == 72 && supports_native_fusions() {
         #[cfg(apxinf_910b4_vision_qkv_bias_vector)]
         return status(unsafe {
             aclrtlaunch_pi05_vision_qkv_bias_vector(

@@ -13,6 +13,8 @@ pub use npu950::*;
 pub fn validate_device(ctx: &crate::runtime::execution::AscendNewContext) -> apxinf_core::Result<()> {
     let expected = if cfg!(feature = "950-bf16") {
         "Ascend950"
+    } else if cfg!(apxinf_910b1) {
+        "Ascend910B1"
     } else if cfg!(feature = "910b-bf16") {
         "Ascend910B4-1"
     } else {

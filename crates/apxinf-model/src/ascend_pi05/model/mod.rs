@@ -93,6 +93,14 @@ impl<B: Blocks> Pi05Model<B> {
         self.blocks.vision(patches, false)
     }
 
+    fn live_prefix_rows(&self, text_tokens: usize, position: Option<usize>) -> Option<usize> {
+        if self.blocks.config().libero_fixed_prefix {
+            Some(512 + text_tokens)
+        } else {
+            position
+        }
+    }
+
     pub fn embed_prefix(&self, vision: &Tensor, ids: &DeviceBuffer, count: usize) -> Result<Tensor> {
         self.blocks.embed_prefix(vision, ids, count)
     }
@@ -183,7 +191,7 @@ impl<B: Blocks> Pi05Model<B> {
         let modulation = self.blocks.eager_modulation(embeddings)?;
         let vision = self.blocks.vision(patches, native)?;
         let prefix = self.blocks.embed_prefix(&vision, ids, count)?;
-        let prefix = self.blocks.prefix_with_offset(&prefix, position_offset)?;
+        let prefix = self.blocks.prefix_with_offset(&prefix, self.live_prefix_rows(count, position_offset))?;
         match modulation {
             Some(modulation) => self.denoise_all_steps_with_modulation(noise, &modulation, &prefix),
             None => self.denoise_embeddings(noise, embeddings, &prefix),
@@ -223,7 +231,7 @@ impl<B: Blocks> Pi05Model<B> {
     ) -> Result<Tensor> {
         let vision = self.blocks.vision(patches, native)?;
         let prefix = self.blocks.embed_prefix(&vision, ids, count)?;
-        let prefix = self.blocks.prefix_with_offset(&prefix, position_offset)?;
+        let prefix = self.blocks.prefix_with_offset(&prefix, self.live_prefix_rows(count, position_offset))?;
         self.denoise_all_steps_with_modulation(noise, modulation, &prefix)
     }
     pub fn infer_with_modulation(

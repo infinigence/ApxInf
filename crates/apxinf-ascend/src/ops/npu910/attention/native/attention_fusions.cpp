@@ -29,7 +29,19 @@ extern "C" __global__ __aicore__ void init_padded_small_mqa_cache(GM_ADDR key, G
     outputQueue.FreeTensor(zeros);
 }
 
+extern "C" __global__ __aicore__ void padded_small_mqa_dynamic_softmax(
+    GM_ADDR logits, GM_ADDR probs, GM_ADDR validPrefix) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    SmallMqaScaledSoftmax<true, 13, true>(logits, probs, validPrefix);
+}
+
 #ifndef ASCENDC_CPU_DEBUG
+extern "C" int launch_padded_small_mqa_dynamic_softmax(
+    void* stream, void* logits, void* probabilities, void* validPrefix, uint32_t blocks) {
+    padded_small_mqa_dynamic_softmax<<<blocks, nullptr, stream>>>(logits, probabilities, validPrefix);
+    return 0;
+}
+
 extern "C" int launch_small_mqa_scaled_softmax(
     void* stream, void* logits, void* probs, uint32_t blocks) {
     small_mqa_scaled_softmax<<<blocks, nullptr, stream>>>(logits, probs);

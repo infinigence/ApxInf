@@ -2,6 +2,7 @@
 
 #include "kernel_operator.h"
 #include "lib/activation/softmax.h"
+#include "action_padding_mask.h"
 
 using namespace AscendC;
 
@@ -31,8 +32,8 @@ __aicore__ inline SoftMaxTiling SoftmaxTile()
     tile.rangeM = 1;
     return tile;
 }
-template <uint32_t GmPitch, uint32_t Pitch>
-__aicore__ inline void ScaledSoftmax(GM_ADDR scores, GM_ADDR probabilities)
+template <uint32_t GmPitch, uint32_t Pitch, bool DynamicPadding = false>
+__aicore__ inline void ScaledSoftmax(GM_ADDR scores, GM_ADDR probabilities, GM_ADDR length = nullptr)
 {
     constexpr uint32_t kTile = kRowsPerBlock * Pitch;
 
@@ -63,10 +64,14 @@ __aicore__ inline void ScaledSoftmax(GM_ADDR scores, GM_ADDR probabilities)
     PipeBarrier<PIPE_V>();
     // The physical stride includes DMA padding. The softmax reductions use
     // exactly the 1001 keys supplied by the QK projection.
+    if constexpr (DynamicPadding) {
+        static_assert(GmPitch == ACTION_KV_PITCH && Pitch == ACTION_KV_PITCH);
+        MaskActionPadding(scaled, kRowsPerBlock, ReadActionPrefixLength(length));
+    }
     SoftMax<float>(probs, scaled, scratch.Get<uint8_t>(), SoftmaxTile<Pitch>(),
-                   {kRowsPerBlock, Pitch, kRowsPerBlock, kKeys});
+                   {kRowsPerBlock, Pitch, kRowsPerBlock, DynamicPadding ? Pitch : kKeys});
     PipeBarrier<PIPE_V>();
-    if constexpr (GmPitch != kKeys) {
+    if constexpr (GmPitch != kKeys && !DynamicPadding) {
         // Start at column 1000 (a datablock boundary) and preserve lane 0.
         // SoftMax only defines the valid columns, so explicitly clear the PV tail.
         constexpr uint32_t lastValid = kKeys - 1;

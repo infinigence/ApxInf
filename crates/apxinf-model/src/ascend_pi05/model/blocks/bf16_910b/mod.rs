@@ -25,7 +25,7 @@ use crate::ascend_pi05::backend::{
 };
 use apxinf_core::{DType, Error, Result, Shape, Tensor};
 
-use super::{DenoiseHistory, L3Policies, PrepareBlocks, WorkspaceRequirements};
+use super::{embed_fixed_prefix, DenoiseHistory, L3Policies, LiberoBucket, PrepareBlocks, WorkspaceRequirements};
 use crate::ascend_pi05::{
     weights::Bf16LanguageGateUp, Bf16DeviceActionLayer, Bf16DeviceLanguageLayer,
     Bf16DeviceVisionBlock, Bf16LinearWeights, GemmaVariantConfig,
@@ -340,6 +340,23 @@ fn mqa_bf16(
     };
     let query4 = query.reshape(Shape::new(vec![1, q[0], q[1], q[2]]))?;
     let mut output = ctx.allocate_output(query4.shape().clone(), DType::BF16)?;
+    if let Some(bucket) = &policies.libero_bucket {
+        use crate::ascend_pi05::backend::ops::attention_with_padding_mask;
+        if q[0] == 50 {
+            let key = kv_view(key, available_tokens)?;
+            let value = kv_view(value, available_tokens)?;
+            let args = AttentionArgs::new(&query4, &key, &value, &mut output);
+            let mqa = policies.mqa_910b.as_ref()
+                .ok_or_else(|| Error::Other("PI0.5 LIBERO bucket requires BF16 MQA".into()))?;
+            mqa.run_with_prefix_mask(ctx, args, &bucket.valid_prefix)?;
+        } else {
+            let key = kv_view(key, key_tokens)?;
+            let value = kv_view(value, key_tokens)?;
+            let args = AttentionArgs::new(&query4, &key, &value, &mut output);
+            attention_with_padding_mask(ctx, args, &bucket.prefix_mask)?;
+        }
+        return output.reshape(query.shape().clone());
+    }
     if let Some(mqa) = &policies.mqa_910b {
         let storage_rows = mqa.storage_rows(key_tokens, available_tokens);
         let key_view = kv_view(key, storage_rows)?;
@@ -491,6 +508,7 @@ fn split_qkv_rope_into_cache_bf16(
     key_cache: &Tensor,
     value_cache: &Tensor,
     cache_offset: usize,
+    policies: Option<&L3Policies>,
 ) -> Result<Tensor> {
     let shape = qkv.shape().dims();
     let expected_width = (q_heads + 2 * kv_heads)
@@ -507,9 +525,7 @@ fn split_qkv_rope_into_cache_bf16(
     )?;
     let mut key_cache = key_cache.clone();
     let mut value_cache = value_cache.clone();
-    l3_rope(
-        ctx,
-        RopeArgs {
+    let args = RopeArgs {
             semantic: RopeSemantic::SplitQkvRope,
             qkv,
             bias,
@@ -522,8 +538,12 @@ fn split_qkv_rope_into_cache_bf16(
             theta,
             position_offset,
             kv_output_offset: cache_offset,
-        },
-    )?;
+    };
+    if let Some(bucket) = policies.and_then(|policies| policies.libero_bucket.as_ref()) {
+        crate::ascend_pi05::backend::ops::rope::rope_with_replay_tables(ctx, args, &bucket.action_rope)?;
+    } else {
+        l3_rope(ctx, args)?;
+    }
     Ok(q)
 }
 
@@ -654,6 +674,7 @@ pub fn language_layer_bf16(
         weights,
         input,
         compute_tail,
+        None,
         position_offset,
         rms_eps,
         rope_theta,
@@ -668,6 +689,7 @@ fn language_layer_bf16_with_policies(
     weights: &Bf16DeviceLanguageLayer,
     input: &Tensor,
     compute_tail: bool,
+    valid_tokens: Option<usize>,
     position_offset: usize,
     rms_eps: f32,
     rope_theta: f32,
@@ -692,7 +714,7 @@ fn language_layer_bf16_with_policies(
             value: qkv.value_2d(tokens, config.head_dim)?,
         });
     }
-    let attention = mqa_bf16(ctx, policies, &qkv.q, &qkv.k, &qkv.v, tokens)?
+    let attention = mqa_bf16(ctx, policies, &qkv.q, &qkv.k, &qkv.v, valid_tokens.unwrap_or(tokens))?
         .reshape(vec![tokens, config.num_heads * config.head_dim])?;
     let projected = project_bf16(ctx, policies, &attention, &weights.output, 951)?;
     let packed_projection = match (
@@ -806,6 +828,7 @@ fn action_layer_bf16_with_policies(
         prefix_k,
         prefix_v,
         kv_cache_offset,
+        Some(policies),
     )?;
     let attention = mqa_bf16(
         ctx,
@@ -882,6 +905,7 @@ fn action_layer_bf16_with_policies_dump(
         prefix_k,
         prefix_v,
         kv_cache_offset,
+        None,
     )?;
     // Capture K and V from the prefix cache (post-RoPE for K).
     let seq_len = input.shape().dims()[0];
@@ -1185,6 +1209,7 @@ pub(in crate::ascend_pi05::model) mod backbone {
         pub(super) config: Arc<Pi05Config>,
         pub(super) weights: Arc<Bf16Weights>,
         pub(super) policies: L3Policies,
+        prefix_padding: Option<Tensor>,
     }
 
     impl Bf16Blocks {
@@ -1195,6 +1220,16 @@ pub(in crate::ascend_pi05::model) mod backbone {
             mut policies: L3Policies,
         ) -> Result<Self> {
             config.validate()?;
+            if config.libero_single_graph {
+                policies.libero_bucket = Some(Arc::new(LiberoBucket::new(
+                    &backend, config.rope_theta,
+                )?));
+            }
+            let prefix_padding = if config.libero_fixed_prefix {
+                Some(backend.allocate_output(Shape::new(vec![439, config.language.width]), DType::BF16)?)
+            } else {
+                None
+            };
             if weights.vision_layers.len() != config.vision_depth
                 || weights.language_layers.len() != config.language.depth
                 || weights.action_layers.len() != config.action_expert.depth
@@ -1216,6 +1251,7 @@ pub(in crate::ascend_pi05::model) mod backbone {
                 config,
                 weights,
                 policies,
+                prefix_padding,
             })
         }
 
@@ -1269,6 +1305,7 @@ pub(in crate::ascend_pi05::model) mod backbone {
                     layer,
                     &hidden,
                     index + 1 < self.config.language.depth,
+                    None,
                     0,
                     self.config.rms_norm_eps,
                     self.config.rope_theta,
@@ -1502,6 +1539,9 @@ pub(in crate::ascend_pi05::model) mod backbone {
             args.ids = Some(token_ids);
             args.vocab_size = self.weights.token_embedding.shape().dims()[0];
             l3_gather(self.ctx(), args)?;
+            if let Some(padding) = &self.prefix_padding {
+                return embed_fixed_prefix(self.ctx(), vision_tokens, &language, padding);
+            }
             l3_concat_rows(self.ctx(), vision_tokens, &language)
         }
 
@@ -1513,6 +1553,8 @@ pub(in crate::ascend_pi05::model) mod backbone {
             let mut hidden = prefix.clone();
             let mut keys = Vec::with_capacity(self.config.language.depth);
             let mut values = Vec::with_capacity(self.config.language.depth);
+            let total = prefix.shape().dims()[0];
+            let valid = if self.config.libero_fixed_prefix && !self.config.libero_single_graph { position_offset } else { None };
             for (index, layer) in self.weights.language_layers.iter().enumerate() {
                 let output = language_layer_bf16_with_policies(
                     self.ctx(),
@@ -1521,6 +1563,7 @@ pub(in crate::ascend_pi05::model) mod backbone {
                     layer,
                     &hidden,
                     index + 1 < self.config.language.depth,
+                    valid,
                     0,
                     self.config.rms_norm_eps,
                     self.config.rope_theta,
@@ -1530,11 +1573,10 @@ pub(in crate::ascend_pi05::model) mod backbone {
                 keys.push(key);
                 values.push(value);
             }
-            let total = prefix.shape().dims()[0];
             Ok(Bf16PrefixKvCache {
                 keys,
                 values,
-                tokens: total,
+                tokens: valid.unwrap_or(total),
                 position_offset: position_offset.unwrap_or(total),
             })
         }
@@ -1711,6 +1753,13 @@ pub(in crate::ascend_pi05::model) mod backbone {
         type Prefix = Bf16PrefixKvCache;
         type StepModulation = Bf16StepModulation;
         type ActionScratch = DenoiseHistory;
+        fn update_libero_bucket(&self, text_tokens: usize) -> Result<()> {
+            if let Some(bucket) = &self.policies.libero_bucket {
+                bucket.update(text_tokens)?;
+            }
+            Ok(())
+        }
+
         fn config(&self) -> &Pi05Config {
             &self.config
         }

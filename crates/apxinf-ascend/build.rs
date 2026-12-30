@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(apxinf_910b1)");
     println!("cargo:rustc-check-cfg=cfg(apxinf_910b4_action_input_norm)");
     println!("cargo:rustc-check-cfg=cfg(apxinf_910b4_action_euler)");
     println!("cargo:rustc-check-cfg=cfg(apxinf_910b4_overlap_qkv)");
@@ -41,6 +42,9 @@ fn main() {
     let source = if fused_950 { "src/ops/npu950" } else { "src/ops/npu910" };
     watch_native_inputs(source);
     if packed_bf16 {
+        if std::env::var("APXINF_ASCEND_SOC").is_ok_and(|soc| soc.eq_ignore_ascii_case("Ascend910B1")) {
+            println!("cargo:rustc-cfg=apxinf_910b1");
+        }
         build_packed_bf16(source);
     } else {
         build_fusions(&cann_root, source, fused_950);
@@ -119,7 +123,10 @@ fn build_fusions(cann_root: &str, source: &str, fused_950: bool) {
     let lib = output.join("lib");
     println!("cargo:rustc-link-search=native={}", lib.display());
     println!("cargo:rustc-link-lib={}", if fused_950 { "apxinf_950_bf16_kernels" } else { "apxinf_910b_selective_int8_kernels" });
-    if soc_lower == "ascend910b4" {
+    if soc_lower == "ascend910b1" {
+        println!("cargo:rustc-cfg=apxinf_910b1");
+    }
+    if matches!(soc_lower.as_str(), "ascend910b4" | "ascend910b1") {
         println!("cargo:rustc-cfg=apxinf_910b4_action_input_norm");
         println!("cargo:rustc-link-lib=static=apxinf_910b_action_input_norm");
         println!("cargo:rustc-cfg=apxinf_910b4_action_euler");

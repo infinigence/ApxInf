@@ -95,7 +95,17 @@ pub struct FlashAttentionStats {
 /// - softmaxSumOut: [batch, heads, seq, 8] FP32
 /// - softmaxOutOut: same shape as Q (optional, can be NULL)
 pub fn attention(ctx: &AscendNewContext, args: AttentionArgs<'_>) -> Result<()> {
-    attention_impl(ctx, args, None)
+    attention_impl(ctx, args, None, None)
+}
+
+/// Use a device-resident [query rows, key rows] boolean mask (true hides a key).
+/// Keep this buffer alive through graph replay and update its contents between requests.
+pub fn attention_with_padding_mask(
+    ctx: &AscendNewContext,
+    args: AttentionArgs<'_>,
+    mask: &crate::runtime::execution::buffer::AscendBuffer,
+) -> Result<()> {
+    attention_impl(ctx, args, None, Some(mask))
 }
 
 /// Run FlashAttentionScore with reusable max and sum output storage.
@@ -105,13 +115,14 @@ pub fn attention_with_stats(
     args: AttentionArgs<'_>,
     stats: &mut Option<FlashAttentionStats>,
 ) -> Result<()> {
-    attention_impl(ctx, args, Some(stats))
+    attention_impl(ctx, args, Some(stats), None)
 }
 
 fn attention_impl(
     ctx: &AscendNewContext,
     args: AttentionArgs<'_>,
     stats: Option<&mut Option<FlashAttentionStats>>,
+    mask: Option<&crate::runtime::execution::buffer::AscendBuffer>,
 ) -> Result<()> {
     let stream = ctx.raw_stream();
     let dtype = args.query.dtype();
@@ -149,6 +160,7 @@ fn attention_impl(
 
     #[cfg(feature = "910b-selective-int8")]
     if stats.is_none()
+        && mask.is_none()
         && q_dims == [1, 50, 8, 256]
         && kv_dims == [1, SMALL_MQA_LIVE_KEYS, 1, 256]
         && args.value.shape() == args.key.shape()
@@ -161,7 +173,7 @@ fn attention_impl(
         && args.output_scale == 1.0
         && super::super::fusions::prefer_small_mqa()
     {
-        return small_mqa(ctx, args, SMALL_MQA_LIVE_KEYS, None, None, false);
+        return small_mqa(ctx, args, SMALL_MQA_LIVE_KEYS, None, None, false, None);
     }
 
     // In unmasked MQA, all eight heads use the same K/V rows and each
@@ -169,7 +181,7 @@ fn attention_impl(
     // Folding the heads into the query sequence selects a faster CANN tiling
     // for the PI0.5 prefix on 910B4 without moving any data.
     #[cfg(feature = "910b-selective-int8")]
-    let fold_query_heads = q_dims == [1, 951, 8, 256]
+    let fold_query_heads = mask.is_none() && q_dims == [1, 951, 8, 256]
         && kv_dims == [1, 951, 1, 256]
         && args.value.shape() == args.key.shape()
         && args.out.shape() == args.query.shape()
@@ -179,7 +191,7 @@ fn attention_impl(
         && args.mask == AttentionMask::None
         && scale_value == 0.0625
         && args.output_scale == 1.0
-        && super::super::fusions::is_910b4();
+        && super::super::fusions::supports_native_fusions();
     #[cfg(not(feature = "910b-selective-int8"))]
     let fold_query_heads = false;
 
@@ -233,6 +245,18 @@ fn attention_impl(
     let acl_sm_max = crate::runtime::acl_tensor::AclTensor::from_device(max_ptr, &sm_shape, DType::F32);
     let acl_sm_sum = crate::runtime::acl_tensor::AclTensor::from_device(sum_ptr, &sm_shape, DType::F32);
 
+    let acl_mask = if let Some(mask) = mask {
+        let key_rows = kv_dims[kv_dims.len() - 3];
+        if mask.device_id() != ctx.device_id() || mask.size() != seq_len * key_rows {
+            return Err(Error::Other("FlashAttentionScore: invalid padding mask binding".into()));
+        }
+        Some(crate::runtime::acl_tensor::AclTensor::from_device_bool(
+            mask.raw_ptr(), seq_len, key_rows,
+        ))
+    } else {
+        None
+    };
+
     let layout = std::ffi::CString::new("BSND").unwrap();
 
     crate::runtime::acl_tensor::run_op(
@@ -244,7 +268,7 @@ fn attention_impl(
                 std::ptr::null(), // realShift
                 std::ptr::null(), // dropMask
                 std::ptr::null(), // paddingMask
-                std::ptr::null(), // attenMask
+                acl_mask.as_ref().map_or(std::ptr::null(), |mask| mask.raw()), // attenMask
                 std::ptr::null(), // prefix
                 scale_value,
                 1.0,              // keepProb
@@ -366,6 +390,36 @@ pub fn padded_small_mqa_with_schedule(
     packed_value: Option<&Tensor>,
     overlaps_prefix: bool,
 ) -> Result<()> {
+    padded_small_mqa_impl(ctx, args, live_keys, scores, packed_value, overlaps_prefix, None)
+}
+
+#[cfg(feature = "910b-selective-int8")]
+pub fn padded_small_mqa_with_valid_prefix(
+    ctx: &AscendNewContext,
+    args: AttentionArgs<'_>,
+    scores: Option<&mut Tensor>,
+    packed_value: Option<&Tensor>,
+    overlaps_prefix: bool,
+    valid_prefix: &crate::runtime::execution::buffer::AscendBuffer,
+) -> Result<()> {
+    if valid_prefix.device_id() != ctx.device_id() || valid_prefix.size() != 4 {
+        return Err(Error::Other("invalid small MQA prefix length buffer".into()));
+    }
+    padded_small_mqa_impl(
+        ctx, args, SMALL_MQA_LIVE_KEYS, scores, packed_value, overlaps_prefix, Some(valid_prefix),
+    )
+}
+
+#[cfg(feature = "910b-selective-int8")]
+fn padded_small_mqa_impl(
+    ctx: &AscendNewContext,
+    args: AttentionArgs<'_>,
+    live_keys: usize,
+    scores: Option<&mut Tensor>,
+    packed_value: Option<&Tensor>,
+    overlaps_prefix: bool,
+    valid_prefix: Option<&crate::runtime::execution::buffer::AscendBuffer>,
+) -> Result<()> {
     if padded_small_mqa_rows(&[50, 8, 256], live_keys, 1).is_none()
         || args.query.shape().dims() != [1, 50, 8, 256]
         || args.key.shape().dims() != [1, SMALL_MQA_PADDED_KEYS, 1, 256]
@@ -383,7 +437,7 @@ pub fn padded_small_mqa_with_schedule(
     {
         return Err(Error::Other("invalid padded small MQA bindings".into()));
     }
-    small_mqa(ctx, args, SMALL_MQA_PADDED_KEYS, scores, packed_value, overlaps_prefix)
+    small_mqa(ctx, args, SMALL_MQA_PADDED_KEYS, scores, packed_value, overlaps_prefix, valid_prefix)
 }
 
 // All eight query heads share one key/value head. Flattening S and H
@@ -396,6 +450,7 @@ fn small_mqa(
     scores: Option<&mut Tensor>,
     packed_value: Option<&Tensor>,
     overlaps_prefix: bool,
+    valid_prefix: Option<&crate::runtime::execution::buffer::AscendBuffer>,
 ) -> Result<()> {
     use crate::runtime::acl_tensor::AclTensor;
     use crate::runtime::ffi::aclnn;
@@ -456,7 +511,7 @@ fn small_mqa(
         let score = desc(logits, &score_shape, &[400, kv_storage_rows])?;
         mm(&q, &k_t, &score, "aclnnMm (MQA QK)")?;
     }
-    super::super::fusions::enqueue_small_mqa_scaled_softmax(ctx, logits, probs.as_mut())?;
+    super::super::fusions::enqueue_small_mqa_scaled_softmax(ctx, logits, probs.as_mut(), valid_prefix)?;
     let probabilities = probs.as_ref().unwrap_or(logits);
     let value = if let Some(packed) = packed_value {
         if padded

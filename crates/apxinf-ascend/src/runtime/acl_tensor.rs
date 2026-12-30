@@ -66,6 +66,19 @@ impl AclTensor {
         Self { raw }
     }
 
+    /// Describe a contiguous device buffer of byte-sized ACL boolean elements.
+    pub(crate) fn from_device_bool(ptr: usize, rows: usize, cols: usize) -> Self {
+        let dims = [rows as i64, cols as i64];
+        let strides = [cols as i64, 1];
+        let raw = unsafe {
+            aclnn::aclCreateTensor(
+                dims.as_ptr(), 2, aclnn::aclDataType::ACL_BOOL, strides.as_ptr(), 0,
+                aclnn::aclFormat::ACL_FORMAT_ND, dims.as_ptr(), 2, ptr as *mut c_void,
+            )
+        };
+        Self { raw }
+    }
+
     /// Create an aclTensor with explicit storage dimensions.
     ///
     /// `storage_dims` specifies the actual size of the underlying storage.

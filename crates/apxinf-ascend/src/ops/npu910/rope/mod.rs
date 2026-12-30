@@ -10,3 +10,6 @@ pub use standard::*;
 
 #[cfg(feature = "910b-selective-int8")]
 pub(super) mod native;
+
+mod replay_tables;
+pub use replay_tables::{rope_coefficients, ReplayRopeTables};

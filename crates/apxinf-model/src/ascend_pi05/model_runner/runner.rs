@@ -96,6 +96,17 @@ impl Drop for Pi05PreparedInference {
 }
 
 impl Pi05PreparedInference {
+    fn input_tokens<'a>(&self, ids: &'a [u32]) -> Result<Cow<'a, [u32]>> {
+        if !self.config.libero_single_graph {
+            return Ok(Cow::Borrowed(ids));
+        }
+        self.backend.ensure_context();
+        self.model.update_libero_bucket(ids.len())?;
+        let mut padded = vec![0; 183];
+        padded[..ids.len()].copy_from_slice(ids);
+        Ok(Cow::Owned(padded))
+    }
+
     fn run_host_f32(&self, request: &VlaRequest<'_>) -> Result<Vec<f32>> {
         if let (
             Some(graph),
@@ -125,13 +136,14 @@ impl Pi05PreparedInference {
             )?
             .expect("provided latent");
             backend::reset_diagnostics();
+            let token_ids = self.input_tokens(&request.observation.token_ids)?;
             let actions = staging.borrow_mut().run_on(
                 &self.backend,
                 graph.stream(),
                 || graph.replay(),
                 (&patches, &self.inputs.patches),
                 (&noise, &self.inputs.noise),
-                (&request.observation.token_ids, &self.inputs.token_ids),
+                (&token_ids, &self.inputs.token_ids),
                 output,
             )?;
             backend::print_diagnostics();
@@ -185,7 +197,8 @@ impl Pi05PreparedInference {
                 self.normal_generator.borrow_mut().generate(rng)?;
             }
         }
-        copy_token_ids(&inputs.token_ids, &observation.token_ids)?;
+        let token_ids = self.input_tokens(&observation.token_ids)?;
+        copy_token_ids(&inputs.token_ids, &token_ids)?;
         Ok(())
     }
 
@@ -246,7 +259,7 @@ impl PreparedInference for Pi05PreparedInference {
     fn run(&self, request: &VlaRequest<'_>) -> Result<Action> {
         let observation = request.observation;
         observation.validate()?;
-        if !self.spec.matches(observation) {
+        if graph_spec(&self.config, observation.inference_spec())? != self.spec {
             return Err(Error::Other(format!(
                 "prepared PI0.5 spec {:?} does not match observation {:?}",
                 self.spec,
@@ -327,7 +340,7 @@ impl Pi05ModelRunner {
     ) -> Result<std::rc::Rc<Pi05PreparedInference>> {
         let observation = request.observation;
         observation.validate()?;
-        let spec = observation.inference_spec();
+        let spec = graph_spec(&self.config, observation.inference_spec())?;
         let needs_prepare = self
             .prepared
             .borrow()
@@ -503,6 +516,13 @@ impl Pi05ModelRunner {
             Some(replay) => replay,
             None => capture_single()?,
         };
+        if self.config.libero_single_graph && std::env::var_os("APXINF_PI05_GRAPH_DIAG").is_some() {
+            let graph_type = match &captured_graph {
+                ReplayPlan::Single(_) => "single",
+                ReplayPlan::Staged(_) => "staged",
+            };
+            eprintln!("[apxinf] PI0.5 LIBERO 951 captured {graph_type} graph");
+        }
         let capture_elapsed = capture_start.elapsed();
         let pinned_replay = if PinnedReplay::supported() && !raw_rgb && output.dtype() == DType::BF16 {
             PinnedReplay::new(
@@ -537,6 +557,8 @@ impl Pi05ModelRunner {
         spec: &InferenceSpec,
         policy: ExecutionPolicy,
     ) -> Result<Pi05PreparedInference> {
+        let bucket = graph_spec(&self.config, *spec)?;
+        let spec = &bucket;
         if matches!(policy, ExecutionPolicy::Eager) {
             return self.build_eager(spec);
         }
@@ -640,6 +662,9 @@ impl VlaRuntime for Pi05ModelRunner {
 
     fn calibration_amax(&self, request: &VlaRequest<'_>) -> Result<BTreeMap<String, f32>> {
         request.observation.validate()?;
+        if self.config.libero_single_graph {
+            return Err(Error::Other("PI0.5 calibration requires the variable-length path".into()));
+        }
         let prepared = self.build_eager(&request.observation.inference_spec())?;
         prepared.run_eager(&prepared.inputs, request)?;
         // The calibrate method is on the model, called via the model variant
@@ -680,6 +705,16 @@ fn noise_shape(config: &Pi05Config) -> Vec<usize> {
 
 fn image_bytes(config: &Pi05Config) -> usize {
     config.num_views * 3 * config.image_size * config.image_size
+}
+
+fn graph_spec(config: &Pi05Config, mut spec: InferenceSpec) -> Result<InferenceSpec> {
+    if config.libero_single_graph {
+        if !(1..=183).contains(&spec.token_count) {
+            return Err(Error::Other("PI0.5 LIBERO bucket expects 1 through 183 text tokens".into()));
+        }
+        spec.token_count = 183;
+    }
+    Ok(spec)
 }
 
 fn copy_token_ids(buffer: &DeviceBuffer, token_ids: &[u32]) -> Result<()> {
@@ -758,6 +793,9 @@ impl Pi05ModelRunner {
         request.observation.validate()?;
         let observation = request.observation;
         let spec = observation.inference_spec();
+        if self.config.libero_single_graph {
+            return Err(Error::Other("PI0.5 activation dumps require the variable-length path".into()));
+        }
         let prepared = self.build_eager(&spec)?;
 
         // CRITICAL: copy provided noise/patches/token_ids into the prepared

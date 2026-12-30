@@ -219,7 +219,7 @@ pub fn rope_with_packed_action_value(
     args: RopeArgs<'_>,
     packed_value: &Tensor,
 ) -> Result<()> {
-    rope_with_action_value_layout(ctx, args, packed_value, true)
+    rope_with_action_value_layout(ctx, args, packed_value, true, None)
 }
 
 /// Write the action value suffix only to the NZ cache consumed by padded MQA.
@@ -229,7 +229,18 @@ pub fn rope_with_nz_action_value(
     args: RopeArgs<'_>,
     packed_value: &Tensor,
 ) -> Result<()> {
-    rope_with_action_value_layout(ctx, args, packed_value, false)
+    rope_with_action_value_layout(ctx, args, packed_value, false, None)
+}
+
+#[cfg(feature = "910b-selective-int8")]
+pub fn rope_with_replay_action_value(
+    ctx: &AscendNewContext,
+    args: RopeArgs<'_>,
+    packed_value: &Tensor,
+    store_dense_value: bool,
+    tables: &super::ReplayRopeTables,
+) -> Result<()> {
+    rope_with_action_value_layout(ctx, args, packed_value, store_dense_value, Some(tables))
 }
 
 #[cfg(feature = "910b-selective-int8")]
@@ -238,6 +249,7 @@ fn rope_with_action_value_layout(
     args: RopeArgs<'_>,
     packed_value: &Tensor,
     store_dense_value: bool,
+    tables: Option<&super::ReplayRopeTables>,
 ) -> Result<()> {
     #[cfg(apxinf_910b4_rope_vector)]
     if super::super::fusions::prefer_packed_small_mqa_value()
@@ -252,14 +264,17 @@ fn rope_with_action_value_layout(
         && super::super::fusions::supports_rope(ctx, &args)
     {
         super::super::gemm::validate_bindings(ctx, &[args.qkv], &[args.q, args.k, args.v, packed_value])?;
-        let (cos, sin) = get_or_compute_cos_sin(
-            ctx, 50, args.head_dim, args.theta, args.position_offset, args.q_heads,
-        )?;
+        let (cos, sin) = match tables {
+            Some(tables) => tables.pointers(ctx, 50, args.head_dim)?,
+            None => get_or_compute_cos_sin(
+                ctx, 50, args.head_dim, args.theta, args.position_offset, args.q_heads,
+            )?,
+        };
         return super::super::fusions::enqueue_rope_with_packed_action_value(
             ctx, &args, packed_value, cos, sin, store_dense_value,
         );
     }
-    let _ = (ctx, args, packed_value, store_dense_value);
+    let _ = (ctx, args, packed_value, store_dense_value, tables);
     Err(Error::Other("invalid padded MQA action RoPE bindings".into()))
 }
 
@@ -273,6 +288,18 @@ fn rope_with_action_value_layout(
 /// QKV split uses `aclnnSplitWithSize` (single op, replaces per-token D2D loop).
 /// Bias add uses `aclnnAdd` with broadcasting (replaces per-token add_inplace loop).
 pub fn rope(ctx: &AscendNewContext, args: RopeArgs<'_>) -> Result<()> {
+    rope_impl(ctx, args, None)
+}
+
+pub fn rope_with_replay_tables(
+    ctx: &AscendNewContext, args: RopeArgs<'_>, tables: &super::ReplayRopeTables,
+) -> Result<()> {
+    rope_impl(ctx, args, Some(tables))
+}
+
+fn rope_impl(
+    ctx: &AscendNewContext, args: RopeArgs<'_>, tables: Option<&super::ReplayRopeTables>,
+) -> Result<()> {
     let stream = ctx.raw_stream();
     let dtype = args.qkv.dtype();
 
@@ -283,6 +310,10 @@ pub fn rope(ctx: &AscendNewContext, args: RopeArgs<'_>) -> Result<()> {
     let q_heads = args.q_heads;
 
     let elem_size = dtype.size_in_bytes();
+    let cos_sin = |heads| match tables {
+        Some(tables) => tables.pointers(ctx, seq_len, head_dim),
+        None => get_or_compute_cos_sin(ctx, seq_len, head_dim, args.theta, args.position_offset, heads),
+    };
     let q_cols = q_heads * head_dim;
     let kv_cols = kv_heads * head_dim;
     let total_cols = q_cols + 2 * kv_cols;
@@ -308,7 +339,7 @@ pub fn rope(ctx: &AscendNewContext, args: RopeArgs<'_>) -> Result<()> {
         && super::super::fusions::experiment_flag("l_rope_v2")
         && super::super::fusions::supports_rope_v2(ctx, &args)
     {
-        let (cos,sin) = get_or_compute_cos_sin(ctx, seq_len, head_dim, args.theta, args.position_offset, q_heads)?;
+        let (cos,sin) = cos_sin(q_heads)?;
         super::super::fusions::enqueue_rope_v2(ctx, &args, cos, sin)?;
         return Ok(());
     }
@@ -316,7 +347,7 @@ pub fn rope(ctx: &AscendNewContext, args: RopeArgs<'_>) -> Result<()> {
     if args.semantic == RopeSemantic::SplitQkvRope && args.bias.is_none()
         && super::super::fusions::supports_rope(ctx, &args)
     {
-        let (cos,sin) = get_or_compute_cos_sin(ctx, seq_len, head_dim, args.theta, args.position_offset, q_heads)?;
+        let (cos,sin) = cos_sin(q_heads)?;
         super::super::fusions::enqueue_rope(ctx, &args, cos, sin)?;
         return Ok(());
     }
@@ -390,9 +421,7 @@ pub fn rope(ctx: &AscendNewContext, args: RopeArgs<'_>) -> Result<()> {
     if args.semantic == RopeSemantic::SplitQkvRope {
         // cos/sin are cached on device — warmup pass computes + H2D,
         // capture pass reuses cached device pointers (no H2D during RI capture).
-        let (cos_ptr, sin_ptr) = get_or_compute_cos_sin(
-            ctx, seq_len, head_dim, args.theta, args.position_offset, q_heads,
-        )?;
+        let (cos_ptr, sin_ptr) = cos_sin(q_heads)?;
 
         let cos_shape = Shape::new(vec![seq_len, 1, head_dim]);
         let sin_shape = Shape::new(vec![seq_len, 1, head_dim]);
