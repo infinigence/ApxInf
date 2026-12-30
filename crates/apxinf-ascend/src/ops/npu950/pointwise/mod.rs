@@ -974,6 +974,18 @@ fn pointwise_euler_update(ctx: &AscendNewContext, args: PointwiseArgs<'_>) -> Re
     let dtype = args.input.dtype();
     let shape = args.input.shape().clone();
 
+    // Single-launch fused BF16 Euler update on the fixed [50, 32] action state.
+    // `ascend-950-fp8` pulls in `950-bf16`, so the FP8 composition relies on this
+    // path too; only the MXFP4 backbone drops it, matching its reference stack.
+    #[cfg(all(feature = "950-bf16", not(feature = "950-mxfp4")))]
+    if dtype == DType::BF16 && shape.dims() == [50, 32] {
+        if let Some(velocity) = args.secondary {
+            if super::fusions::try_action_euler(ctx, args.input, velocity, args.out, args.dt)? {
+                return Ok(());
+            }
+        }
+    }
+
     let state_ptr = device_ptr(args.input)?;
     let out_ptr = device_ptr(args.out)?;
 

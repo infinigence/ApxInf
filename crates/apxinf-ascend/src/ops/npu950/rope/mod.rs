@@ -541,8 +541,16 @@ pub fn rope(ctx: &AscendNewContext, args: RopeArgs<'_>) -> Result<()> {
             return Ok(());
         }
     }
+    // `SplitKvRope` is the last-language-layer KV-only variant of the same
+    // fused split+rotate kernel, so it shares this branch. Testing only for
+    // `SplitQkvRope` here silently pushes that one layer onto the
+    // SplitWithSize + per-half RoPE fallback.
+    let fused_split = matches!(
+        args.semantic,
+        RopeSemantic::SplitQkvRope | RopeSemantic::SplitKvRope
+    );
     #[cfg(any(feature = "950-bf16", feature = "950-mxfp4"))]
-    if args.semantic == RopeSemantic::SplitQkvRope && args.bias.is_none()
+    if fused_split && args.bias.is_none()
         && super::fusions::supports_rope(ctx, &args)
     {
         let (cos,sin) = get_or_compute_cos_sin(ctx, seq_len, head_dim, args.theta, args.position_offset, q_heads)?;
