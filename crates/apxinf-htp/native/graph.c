@@ -788,7 +788,7 @@ static __attribute__((noinline)) int graph_eval_batch(struct apx_plan *p,const u
                 const int q_ok = (q_fused_layer == (int)rc->d) ||
                                  (is_last && all == APX_NO_LOGITS && i + 1u == prefix);
                 if (q_ok && k_fused_layer == (int)rc->d && v_fused_layer == (int)rc->d) {
-                    if (p->kv_external) flush_kv_window(p, rc->d, rc->d + 1u, start + off, b);
+                    if (p->kv_external || b > 256u) flush_kv_window(p, rc->d, rc->d + 1u, start + off, b);
                     q_fused_layer = k_fused_layer = v_fused_layer = -1;
                     continue;
                 }
@@ -801,7 +801,7 @@ static __attribute__((noinline)) int graph_eval_batch(struct apx_plan *p,const u
                                        p->cs, p->sn, b, start + off, rc->e, rc->f, rc->g, p->head / 2,
                                        p->k_layer[rc->d], p->v_layer[rc->d], p->kv,
                                        bstride(p, rc->a), bstride(p, rc->b), bstride(p, rc->c), 0);
-                    if (p->kv_external) flush_kv_window(p, rc->d, rc->d + 1u, start + off, b);
+                    if (p->kv_external || b > 256u) flush_kv_window(p, rc->d, rc->d + 1u, start + off, b);
                     apx_prof[6] += HAP_perf_get_qtimer_count() - _rt0;
                     continue;
                 }

@@ -8,7 +8,20 @@
 #include <qurt_thread.h>
 #include <qurt_sem.h>
 #include <qurt_hvx.h>
+#include <qurt_memory.h>
 #include <HAP_perf.h>
+
+static inline void hvx_flush_dcache(const void *ptr, size_t bytes) {
+#if defined(__hexagon__)
+    if (!ptr || !bytes) return;
+    const uintptr_t a0 = (uintptr_t)ptr & ~(uintptr_t)63u;
+    const uintptr_t a1 = ((uintptr_t)ptr + bytes + 63u) & ~(uintptr_t)63u;
+    qurt_mem_cache_clean((qurt_addr_t)a0, (qurt_size_t)(a1 - a0),
+                         QURT_MEM_CACHE_FLUSH, QURT_MEM_DCACHE);
+#else
+    (void)ptr; (void)bytes;
+#endif
+}
 #if defined(__hexagon__)
 #include <hexagon_protos.h>
 #endif
@@ -2019,6 +2032,9 @@ static int hmx_w8a8_try_linear_ex(float *out, const float *x, const uint8_t *wei
             w8_q_vtcm_off = q_vtcm_off;
             w8_q_vtcm_valid = 1;
         } else if (is_q_tile_ddr) {
+            const unsigned nh_q = (tokens + 31u) >> 5u;
+            if (nh_q > 8u)
+                hvx_flush_dcache(out, (size_t)2u * (nh_q - 8u) * 8u * 8192u);
             w8_q_vtcm_key = out;
             w8_q_vtcm_tokens = 256u;
             w8_q_vtcm_off = APX_FLASH_Q_VTCM_OFF;
@@ -3820,6 +3836,7 @@ static int hmx_gqa_flash_try(float *out, const float *q, const uint16_t *k,
         apx_hmx_flash_out_w8pack_range(vt, &fp, act_dst, da_dst, tokens, 0u, lanes);
         __asm__ volatile("syncht" ::: "memory");
         if (!hmg_join()) return 0;
+        hvx_flush_dcache(out, 524288u + 1024u);
     } else if (w8_handoff == 3) {
         const size_t act_all_bytes = (size_t)((256u + tokens + 63u) >> 6u) * 64u * 2048u;
         uint8_t *act_dst = vt + 524288u;
