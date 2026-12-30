@@ -118,3 +118,25 @@ prepared profile. Different values for those profile fields require a new
 plan. The runner reports capture and capacity errors to the caller. This
 canonical validation entry point is independent of `AutoModel`. Hardware
 acceptance requires eager parity with XInfer and changed-input graph parity.
+
+### WALL-OSS-1.0-Nano native 910B4-1 profiles
+
+Build `apxinf-model` with one of the following features after loading
+CANN 9.3. Use the same `NanoBf16Runner::load`, `prepare_graph` and
+`run_request` entry points for both profiles.
+
+| Cargo feature | Precision | Published experiment |
+| --- | --- | --- |
+| `ascend-910b-bf16-native` | BF16 | R15 |
+| `ascend-910b-bf16-int8` | Selective W8A8 prefix, BF16 vision and action | R18 |
+
+Both profiles use the BF16 checkpoint. The INT8 profile quantizes selected
+prefix projection weights on load and their activations at inference. The
+native build discovers CATLASS in the CANN package or through
+`APXINF_CATLASS_INCLUDE`.
+
+The accepted 910B4 measurements used a full-size synthetic checkpoint and
+batch 1 with the 448/372 camera profile, 868 vision patches and five Euler
+steps. The canonical model request measured 22.10 ms for BF16 and 20.595 ms
+for selective INT8. The policy adapter's image and action processing are
+outside this timing boundary.
