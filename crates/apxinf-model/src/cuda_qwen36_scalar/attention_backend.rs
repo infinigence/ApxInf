@@ -733,7 +733,7 @@ impl FullAttentionBackend for Qwen35Fp8AttentionBackend {
         if let Some(position) = decode_position {
             let position = i32::try_from(position)
                 .map_err(|_| invalid("Qwen3.5 decode position exceeds i32"))?;
-            ops::qwen35_prepare_text_decode_f16(
+            ops::qwen35_prepare_text_decode(
                 ctx,
                 &scratch.projected_query_gate,
                 &scratch.projected_key,
@@ -764,7 +764,7 @@ impl FullAttentionBackend for Qwen35Fp8AttentionBackend {
             )?;
             let split_normalized = storage == DType::F16 && tokens > 4;
             if split_normalized {
-                ops::attention::projected_query_norm_f16(ctx, &q_fused,
+                ops::attention::projected_query_norm(ctx, &q_fused,
                     &request.weights.q_norm, &scratch.query,
                     ops::QWEN35_ATTENTION_RMS_EPSILON)?;
                 projected_gate = Some(q_fused);
@@ -1092,7 +1092,7 @@ impl FullAttentionBackend for Qwen35Fp8AttentionBackend {
         if let Some(q_fused) = projected_gate {
             let quantized = view(&scratch.fp8_output_input,
                 output_2d.shape().dims().to_vec(), DType::F8E4M3)?;
-            ops::attention::projected_gate_fp8(ctx, &output_2d, &q_fused,
+            ops::attention::projected_gate_quantize(ctx, &output_2d, &q_fused,
                 &quantized, request.weights.o_proj.input_scale)?;
         } else if !fused_gate {
             let gate_2d = view(&scratch.gate, output_2d.shape().dims().to_vec(), storage)?;

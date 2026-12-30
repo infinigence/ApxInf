@@ -100,7 +100,7 @@ pub use mlp::{
     block_quantized_gemv, quantize_activation_per_tensor, rms_norm, scaled_gemv, swiglu,
     swiglu_round_product,
 };
-pub use mlp::{block_quantized_weight_gemv, dense_gemv, swiglu_split, swiglu_split_nvfp4_decode};
+pub use mlp::{block_quantized_weight_gemv, dense_gemv, swiglu_split, swiglu_split_quantize_decode};
 pub use moe::{
     combine_reference as routed_moe_combine_reference, fused_routed_moe, fused_routed_moe_expanded, fused_routed_moe_concurrent, fused_routed_moe_concurrent_routed,
     fused_routed_moe_available, fused_routed_moe_workspace_size, prepare_expert_fc1,
@@ -132,7 +132,7 @@ pub use quantization::{
     QuantizationArgs, QuantizationSemantic, ScaleLayout,
 };
 pub use qwen35_attention::{
-    qwen35_prepare_text_decode_f16,
+    qwen35_prepare_text_decode,
     decode_cache_element, encode_cache_element, qwen35_attention_draft_cache,
     qwen35_attention_reference, qwen35_attention_static_cache, qwen35_decode_attention, qwen35_decode_attention_append,
     qwen35_draft_attention_workspace_elements, qwen35_dynamic_decode_attention,
@@ -151,7 +151,7 @@ pub use qwen35_attention::{
 pub use qwen35_mixers::{
     qwen35_gdn_decode, qwen35_gdn_decode_quantized,
     qwen35_gdn_decode_quantized_with_z, qwen35_gdn_prefill, qwen35_gdn_prefill_quantized,
-    qwen35_gdn_prefill_fp8_only, qwen35_gdn_verify_from_source, Qwen35GdnCakeScratch,
+    qwen35_gdn_prefill_quantized_only, qwen35_gdn_verify_from_source, Qwen35GdnCakeScratch,
     Qwen35GdnCoreWeights, Qwen35GdnDecodeArgs, Qwen35GdnDecodeScratch, Qwen35GdnPrefillArgs,
     Qwen35GdnPrefillScratch, Qwen35GdnState, Qwen35GdnStateCheckpoints, QWEN35_GDN_CONV_WIDTH,
     QWEN35_GDN_EPSILON, QWEN35_GDN_HEAD_DIM, QWEN35_GDN_KEY_HEADS, QWEN35_GDN_QKV_WIDTH,

@@ -1273,7 +1273,7 @@ pub fn qwen35_suffix_fmha(
 /// Single-row FP16 attention preparation. The cache offset is independent of
 /// the RoPE position, which may be compressed after a multimodal prefix.
 #[allow(clippy::too_many_arguments)]
-pub fn qwen35_prepare_text_decode_f16(
+pub fn qwen35_prepare_text_decode(
     ctx: &CudaContext,
     qg: &Tensor,
     key: &Tensor,

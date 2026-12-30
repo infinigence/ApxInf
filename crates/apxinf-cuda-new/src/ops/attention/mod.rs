@@ -14,8 +14,8 @@ pub use contracts::{
 };
 pub use gates::{
     OutputGateArgs, OutputGateNumerics, OutputGateSource, apply_output_gate, split_query_and_gate,
-    apply_output_gate_quantized_f16, split_query_and_gate_norm_f16,
-    projected_query_norm_f16, projected_gate_fp8,
+    apply_output_gate_quantized, split_query_and_gate_norm,
+    projected_query_norm, projected_gate_quantize,
 };
 pub use kv_cache_attention::{
     KvCacheAttentionArgs, KvCacheDecodeMeta, KvCacheDecodePositions, decode_attention,

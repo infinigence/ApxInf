@@ -241,7 +241,7 @@ pub fn apply_output_gate(ctx: &CudaContext, args: OutputGateArgs<'_>) -> Result<
 }
 
 /// Apply the dense FP16 sigmoid gate and quantize its rounded result to E4M3.
-pub fn apply_output_gate_quantized_f16(
+pub fn apply_output_gate_quantized(
     ctx: &CudaContext, data: &Tensor, gate: &Tensor, quantized: &Tensor, scale: f32,
 ) -> Result<()> {
     let dims = data.shape().dims();
@@ -265,7 +265,7 @@ pub fn apply_output_gate_quantized_f16(
 }
 
 /// Split a projected FP16 query/gate and normalize each 256-wide query head.
-pub fn split_query_and_gate_norm_f16(
+pub fn split_query_and_gate_norm(
     ctx: &CudaContext, fused: &Tensor, weight: &Tensor,
     query: &Tensor, gate: &Tensor, epsilon: f32,
 ) -> Result<()> {
@@ -288,8 +288,8 @@ pub fn split_query_and_gate_norm_f16(
 }
 
 /// Normalize the query half of each projected head. The projection must
-/// remain live for projected_gate_fp8, which reads the other half directly.
-pub fn projected_query_norm_f16(
+/// remain live for projected_gate_quantize, which reads the other half directly.
+pub fn projected_query_norm(
     ctx: &CudaContext,
     fused: &Tensor,
     weight: &Tensor,
@@ -319,7 +319,7 @@ pub fn projected_query_norm_f16(
 
 /// Quantize the rounded sigmoid-gated attention output directly into E4M3.
 /// Both the attention output and the interleaved projection are read-only.
-pub fn projected_gate_fp8(
+pub fn projected_gate_quantize(
     ctx: &CudaContext,
     data: &Tensor,
     fused: &Tensor,

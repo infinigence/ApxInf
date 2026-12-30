@@ -1262,7 +1262,7 @@ impl BaseMoeScratch {
         if self.tokens == 1 && storage == DType::F16
             && self.intermediate <= 512 && self.intermediate % 16 == 0
         {
-            ops::swiglu_split_nvfp4_decode(
+            ops::swiglu_split_quantize_decode(
                 ctx, &gate_output, &up_output, &inter_packed, inter_scales,
                 weights.shared_down.input_scale,
             )?;
@@ -1786,7 +1786,7 @@ impl GdnScratch {
                 ],
                 DType::F8E4M3,
             )?;
-            ops::qwen35_gdn_prefill_fp8_only(
+            ops::qwen35_gdn_prefill_quantized_only(
                 ctx,
                 self.tokens,
                 &args,
@@ -1861,7 +1861,7 @@ impl GdnScratch {
     )->Result<()> {
         if self.tokens==1 && self.hidden==2048 && hidden.dtype()==DType::F16 && weights.in_proj_qkv.input_scale.to_bits()==weights.in_proj_z.input_scale.to_bits() {
             self.validate(ctx,weights,state,normalized)?;
-            ops::mlp::rms_norm_static_fp8(ctx,hidden,norm_weight,normalized,&self.fp8_qkv_input,epsilon,weights.in_proj_qkv.input_scale)?;
+            ops::mlp::rms_norm_static_quantize(ctx,hidden,norm_weight,normalized,&self.fp8_qkv_input,epsilon,weights.in_proj_qkv.input_scale)?;
             // A and B share a provider workspace. Only QKV is needed
             // with them to begin convolution and the recurrent update.
             let project_qkv = |scratch: &mut Self| {

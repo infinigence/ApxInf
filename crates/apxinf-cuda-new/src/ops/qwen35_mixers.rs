@@ -270,7 +270,7 @@ pub fn qwen35_gdn_prefill_quantized(
 
 /// Complete FP16 Cake prefill for a projection that consumes only E4M3.
 /// The gated_output scratch is left untouched.
-pub fn qwen35_gdn_prefill_fp8_only(
+pub fn qwen35_gdn_prefill_quantized_only(
     ctx: &CudaContext,
     tokens: usize,
     args: &Qwen35GdnPrefillArgs<'_>,
