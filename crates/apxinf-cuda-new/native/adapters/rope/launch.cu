@@ -190,7 +190,9 @@ void validate_spec(const apxinf_rope_spec_t& spec) {
                   "RoPE semantic does not take multimodal fields");
   }
   if (spec.semantic == APXINF_ROPE_SEMANTIC_SPLIT_QKV_AXIAL &&
-      (spec.dtype != APXINF_DTYPE_BF16 || spec.head_dim > 256 ||
+      ((spec.dtype == APXINF_DTYPE_F16 &&
+        spec.rotary_convention != APXINF_ROPE_CONVENTION_HALF_SPLIT_AXIAL) ||
+       spec.head_dim > 256 ||
        spec.head_dim % 4 != 0 || spec.rotary_dim != spec.head_dim ||
        spec.section_t != 0 || spec.section_h != spec.head_dim / 4 ||
        spec.section_w != spec.head_dim / 4 || spec.cache_capacity != 0)) {
@@ -198,8 +200,7 @@ void validate_spec(const apxinf_rope_spec_t& spec) {
                   "invalid axial RoPE Spec");
   }
   if (spec.semantic == APXINF_ROPE_SEMANTIC_PARTIAL_MROPE &&
-      (spec.dtype != APXINF_DTYPE_BF16 || spec.has_bias != 0 ||
-       spec.q_heads > 65535 ||
+      (spec.has_bias != 0 || spec.q_heads > 65535 ||
        spec.rotary_dim != 64 || spec.rotary_dim > spec.head_dim ||
        spec.section_t != 11 || spec.section_h != 11 ||
        spec.section_w != 10 ||
@@ -429,15 +430,27 @@ cudaError_t launch_split(const apxinf_rope_spec_t& spec,
             spec.rotary_convention == APXINF_ROPE_CONVENTION_HALF_SPLIT_AXIAL_FREQUENCIES) {
           return apxinf_axial_staged_fp32(qkv,bias,bindings.position,q,kv_k,kv_v,tokens,q_heads,
               head_dim,bindings.theta,static_cast<const float*>(bindings.rotation_table),stream);
-        } else {
-        kernels::split_qkv_axial_rope<<<
+        }
+      }
+      if constexpr (std::is_same_v<T, __half>) {
+        const auto aligned = [](const void* p) {
+          return reinterpret_cast<uintptr_t>(p) % alignof(__half2) == 0;
+        };
+        if (q_heads == 16 && head_dim == 72 && bias != nullptr &&
+            aligned(qkv) && aligned(bias) && aligned(q) && aligned(kv_k) &&
+            aligned(kv_v)) {
+          kernels::split_qkv_axial_rope_f16_72<<<tokens, 288, 0, stream>>>(
+              reinterpret_cast<const __half2*>(qkv),
+              reinterpret_cast<const __half2*>(bias), bindings.position,
+              reinterpret_cast<__half2*>(q), reinterpret_cast<__half2*>(kv_k),
+              reinterpret_cast<__half2*>(kv_v), bindings.theta);
+          break;
+        }
+      }
+      kernels::split_qkv_axial_rope<<<
             tokens, 256, static_cast<size_t>(head_dim) * sizeof(float), stream>>>(
             qkv, bias, bindings.position, q, kv_k, kv_v, tokens, q_heads,
             head_dim, bindings.theta);
-        }
-      } else {
-        return cudaErrorInvalidValue;
-      }
       break;
     default:
       return cudaErrorInvalidValue;
@@ -445,6 +458,7 @@ cudaError_t launch_split(const apxinf_rope_spec_t& spec,
   return cudaGetLastError();
 }
 
+template <class T>
 cudaError_t launch_partial_mrope(const apxinf_rope_spec_t& spec,
                                  const apxinf_rope_bindings_t& bindings) {
   const int half = static_cast<int>(spec.rotary_dim / 2);
@@ -452,7 +466,7 @@ cudaError_t launch_partial_mrope(const apxinf_rope_spec_t& spec,
   kernels::partial_multimodal_rope<<<
       dim3(static_cast<unsigned>(spec.tokens), spec.q_heads), threads, 0,
       static_cast<cudaStream_t>(bindings.stream)>>>(
-      static_cast<__nv_bfloat16*>(bindings.q),
+      static_cast<T*>(bindings.q),
       bindings.position, static_cast<int>(spec.tokens),
       static_cast<int>(spec.q_heads), static_cast<int>(spec.head_dim),
       static_cast<int>(spec.rotary_dim), static_cast<int>(spec.section_h),
@@ -675,7 +689,9 @@ extern "C" apxinf_status_t apxinf_rope_launch(
             : spec->semantic == APXINF_ROPE_SEMANTIC_APPLY
                   ? launch_apply(*spec, *bindings)
             : spec->semantic == APXINF_ROPE_SEMANTIC_PARTIAL_MROPE
-                  ? launch_partial_mrope(*spec, *bindings)
+                  ? (spec->dtype == APXINF_DTYPE_F16
+                         ? launch_partial_mrope<__half>(*spec, *bindings)
+                         : launch_partial_mrope<__nv_bfloat16>(*spec, *bindings))
             : spec->semantic == APXINF_ROPE_SEMANTIC_SPLIT_QKV_VISION
                   ? launch_vision(runtime, *spec, *bindings)
             : spec->semantic == APXINF_ROPE_SEMANTIC_SPLIT_QKV_MROPE_CACHE

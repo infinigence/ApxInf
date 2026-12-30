@@ -1030,6 +1030,134 @@ __global__ void bias_residual_rms_norm_vec8_bf16(
   normalized[base] = packed_normalized;
 }
 
+// Each thread owns adjacent even/odd lanes of the scalar kernel below.
+// A 16-thread group reproduces one logical warp: offsets 16,8,4,2
+// become 8,4,2,1 on each component, then offset 1 is a local add.
+// Each warp finishes the same eight-part reduction. Separate scratch
+// regions for mean and variance avoid a barrier before reusing storage.
+__device__ __forceinline__ float vision_reduce_end(float *partial) {
+  __syncthreads();
+  const int lane = threadIdx.x & 31;
+  float v = lane < 8 ? partial[lane] : 0.f;
+  v = warp_sum(v);
+  return __shfl_sync(0xffffffff, v, 0);
+}
+
+__device__ __forceinline__ float vision_reduce_pair(float2 v, float *partial) {
+#pragma unroll
+  for (int offset = 8; offset; offset /= 2) {
+    v.x += __shfl_down_sync(0xffffffff, v.x, offset, 16);
+    v.y += __shfl_down_sync(0xffffffff, v.y, offset, 16);
+  }
+  if ((threadIdx.x & 15) == 0) partial[threadIdx.x / 16] = v.x + v.y;
+  return vision_reduce_end(partial);
+}
+
+__global__ void vision_bias_residual_layer_norm_half2(
+    const half2* projection, const half2* bias, const half2* residual,
+    const half2* weight, const half2* norm_bias, half2* hidden,
+    half2* normalized, float eps) {
+  constexpr int width = 1152;
+  constexpr int threads = 128;
+  constexpr int items = (width / 2 + threads - 1) / threads;
+  __shared__ float scratch[16];
+  const int64_t base = static_cast<int64_t>(blockIdx.x) * (width / 2);
+  float2 values[items];
+  half2 result[items], scale[items], shift[items];
+  float2 sum = {};
+#pragma unroll
+  for (int i = 0; i < items; ++i) {
+    const int col = threadIdx.x + i * threads;
+    if (col < width / 2) {
+      const auto idx = base + col;
+      const half2 biased = __hadd2(projection[idx], bias[col]);
+      const half2 updated = __hadd2(biased, residual[idx]);
+      result[i] = updated;
+      scale[i] = weight[col];
+      shift[i] = norm_bias[col];
+      values[i] = __half22float2(updated);
+      sum.x += values[i].x;
+      sum.y += values[i].y;
+    }
+  }
+  // Issue all input reads before storing hidden, which may alias residual.
+#pragma unroll
+  for (int i = 0; i < items; ++i) {
+    const int col = threadIdx.x + i * threads;
+    if (col < width / 2) hidden[base + col] = result[i];
+  }
+  const float mean = vision_reduce_pair(sum, scratch) / width;
+  float2 variance = {};
+#pragma unroll
+  for (int i = 0; i < items; ++i) {
+    if (threadIdx.x + i * threads < width / 2) {
+      values[i].x -= mean;
+      values[i].y -= mean;
+      variance.x += values[i].x * values[i].x;
+      variance.y += values[i].y * values[i].y;
+    }
+  }
+  const float inv_std = rsqrtf(vision_reduce_pair(variance, scratch + 8) / width + eps);
+#pragma unroll
+  for (int i = 0; i < items; ++i) {
+    const int col = threadIdx.x + i * threads;
+    if (col < width / 2) {
+      const float2 w = __half22float2(scale[i]);
+      const float2 b = __half22float2(shift[i]);
+      normalized[base + col] = __floats2half2_rn(
+          values[i].x * inv_std * w.x + b.x, values[i].y * inv_std * w.y + b.y);
+    }
+  }
+}
+
+// The FP16 vision tower rounds both additions separately. Keep each
+// thread's strided elements live across the original 256-thread reductions.
+__global__ void vision_bias_residual_layer_norm_f16(
+    const half* projection, const half* bias, const half* residual,
+    const half* weight, const half* norm_bias, half* hidden,
+    half* normalized, float eps) {
+  constexpr int width = 1152;
+  constexpr int threads = 256;
+  constexpr int items = (width + threads - 1) / threads;
+  __shared__ float scratch[threads / 32];
+  const int64_t base = static_cast<int64_t>(blockIdx.x) * width;
+  float values[items];
+  float sum = 0.0f;
+#pragma unroll
+  for (int i = 0; i < items; ++i) {
+    const int col = threadIdx.x + i * threads;
+    if (col < width) {
+      const auto idx = base + col;
+      const half biased = __hadd(projection[idx], bias[col]);
+      const half updated = __hadd(biased, residual[idx]);
+      hidden[idx] = updated;
+      values[i] = __half2float(updated);
+      sum += values[i];
+    }
+  }
+  const float mean = block_sum_parallel_unsafe(sum, scratch) / width;
+  float variance = 0.0f;
+#pragma unroll
+  for (int i = 0; i < items; ++i) {
+    if (threadIdx.x + i * threads < width) {
+      values[i] -= mean;
+      variance += values[i] * values[i];
+    }
+  }
+  __syncthreads();
+  const float inv_std =
+      rsqrtf(block_sum_parallel_unsafe(variance, scratch) / width + eps);
+#pragma unroll
+  for (int i = 0; i < items; ++i) {
+    const int col = threadIdx.x + i * threads;
+    if (col < width) {
+      normalized[base + col] = __float2half(
+          values[i] * inv_std * __half2float(weight[col]) +
+          __half2float(norm_bias[col]));
+    }
+  }
+}
+
 template <class T>
 __global__ void bias_residual_layer_norm(const T* projection,
                                          const T* projection_bias,

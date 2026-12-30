@@ -6,6 +6,7 @@ mod accelerator;
 pub mod asr_trait;
 pub mod auto;
 pub mod bounded_cache;
+pub mod cuda_qwen36_scalar;
 pub mod builtin;
 pub mod cuda_cosmos_policy;
 pub mod cuda_cosmos3_edge;
@@ -61,7 +62,7 @@ pub mod qwen38;
 #[cfg(feature = "cuda")]
 pub mod cuda_qwen3_tts;
 #[cfg(feature = "cuda")]
-pub mod cuda_qwen35moe;
+pub use cuda_qwen36_scalar::vision as cuda_qwen35moe;
 pub mod qwen3vl;
 pub mod qwen_drive;
 pub mod registry;

@@ -16,7 +16,7 @@ const FLAG_BYTES: usize = 4;
 /// include the original range length in the identity if it can vary.
 ///
 /// Nonempty ranges must partition the logical byte extent. An empty list skips
-/// hashing. The finite check supports BF16 and F32. Only digests and an optional
+/// hashing. The finite check supports F16, BF16 and F32. Only digests and an optional
 /// status word cross back to the host, in one copy ordered on the context stream.
 pub fn tensor_metadata(
     ctx: &CudaContext,
@@ -35,7 +35,7 @@ pub fn tensor_metadata(
     if bytes == 0
         || source.device() != ctx.device_id()
         || source.len() < bytes
-        || (check_finite && !matches!(tensor.dtype(), DType::BF16 | DType::F32))
+        || (check_finite && !matches!(tensor.dtype(), DType::F16 | DType::BF16 | DType::F32))
         || (!range_bytes.is_empty()
             && (range_bytes.contains(&0)
                 || range_bytes
@@ -76,14 +76,27 @@ pub fn tensor_metadata(
 
     if check_finite {
         unsafe {
-            status::check(abi::apxinf_tensor_nonfinite(
-                ctx.runtime(),
-                ctx.stream().handle(),
-                source.ptr(),
-                bytes / byte_width,
-                byte_width as i32,
-                result.ptr().cast::<u8>().add(digest_bytes).cast(),
-            ))?;
+            let flag = result.ptr().cast::<u8>().add(digest_bytes).cast();
+            let elements = bytes / byte_width;
+            let stream = ctx.stream().handle();
+            status::check(if tensor.dtype() == DType::F16 {
+                abi::apxinf_tensor_nonfinite_f16(
+                    ctx.runtime(),
+                    stream,
+                    source.ptr(),
+                    elements,
+                    flag,
+                )
+            } else {
+                abi::apxinf_tensor_nonfinite(
+                    ctx.runtime(),
+                    stream,
+                    source.ptr(),
+                    elements,
+                    byte_width as i32,
+                    flag,
+                )
+            })?;
         }
     }
     let mut host = vec![0; result.len()];

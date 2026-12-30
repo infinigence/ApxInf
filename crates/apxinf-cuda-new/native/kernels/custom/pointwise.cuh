@@ -207,6 +207,39 @@ __global__ void tanh_sigmoid_gate(const T* input, const T* secondary,
   }
 }
 
+// Partition whole rows into four bands. Corresponding vectors in each
+// band share a bias load. The final band may be short or empty.
+constexpr int vision_gelu_bands = 4;
+__host__ __device__ constexpr int64_t vision_gelu_band_vectors(int rows) {
+  return ((static_cast<int64_t>(rows) + vision_gelu_bands - 1) /
+          vision_gelu_bands) * (4304 / 8);
+}
+
+__global__ void vision_bias_gelu_f16(const uint4* input, const uint4* bias,
+                                     uint4* output, int rows) {
+  constexpr int vectors = 4304 / 8;
+  const int64_t stride = vision_gelu_band_vectors(rows);
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= stride) return;
+  const unsigned local = (blockIdx.x % vectors) * blockDim.x + threadIdx.x;
+  const uint4 b = bias[local % vectors];
+#pragma unroll
+  for (int band = 0; band < vision_gelu_bands; ++band) {
+    const int64_t idx = i + band * stride;
+    if (idx >= static_cast<int64_t>(rows) * vectors) return;
+    const uint4 x = input[idx];
+    uint4 y;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float v = __half2float(reinterpret_cast<const __half*>(&x)[j]) +
+                      __half2float(reinterpret_cast<const __half*>(&b)[j]);
+      reinterpret_cast<__half*>(&y)[j] =
+          __float2half(gelu_tanh(__half2float(__float2half(v))));
+    }
+    output[idx] = y;
+  }
+}
+
 // bias_activation for rows of whole 16-byte vectors: grid-stride over rows,
 // eight contiguous columns per thread, 32-bit column math. Each element is
 // computed by the same expression as bias_activation.

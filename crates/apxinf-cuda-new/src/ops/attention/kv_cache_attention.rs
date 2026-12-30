@@ -122,6 +122,15 @@ impl KvCacheDecodeMeta {
         })
     }
 
+    pub(crate) fn binding(&self, ctx: &CudaContext, capacity: usize) -> Result<*const i32> {
+        if self.key_capacity != capacity || self.device() != ctx.device_id() {
+            return Err(invalid(
+                "decode metadata device/capacity differs from KV cache",
+            ));
+        }
+        Ok(self.device_address().cast_const().cast())
+    }
+
     pub(crate) fn device_words(&self) -> Result<Tensor> {
         let DecodeMetaStorage::Device(storage) = &self.storage else {
             return Err(invalid(

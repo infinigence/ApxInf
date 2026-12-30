@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+#define APXINF_MOE_FP16 1
+#define APXINF_MOE_STORAGE __half
+#define APXINF_MOE_DTYPE APXINF_DTYPE_F16
+#define cute_dsl_edge_bf16_moe_sm110_grouped_wrapper cute_dsl_apxinf_f16_sm101_grouped_wrapper
+#define edge_bf16_moe_sm110_grouped_Kernel_Module_Load apxinf_f16_sm101_grouped_Kernel_Module_Load
+#define edge_bf16_moe_sm110_grouped_Kernel_Module_t apxinf_f16_sm101_grouped_Kernel_Module_t
+#define apxinf_moe_edge_bf16_decode_workspace_size apxinf_moe_edge_bf16_decode_workspace_size_storage_f16
+#define apxinf_moe_edge_bf16_decode apxinf_moe_edge_bf16_decode_storage_f16
+#include "runner_storage.cuh"

@@ -291,11 +291,57 @@ __global__ void split_qkv_bias(const T* qkv, const T* bias, T* q, T* k, T* v,
   }
 }
 
-// Packed BF16 QKV split with height/width axial rotary positions.
+// One block covers a token. Each thread rotates two adjacent pairs in
+// both Q and K and copies four V channels. All row strides are even.
+__global__ void split_qkv_axial_rope_f16_72(
+    const __half2* qkv, const __half2* bias, const uint32_t* positions,
+    __half2* query, __half2* key, __half2* value, float theta) {
+  constexpr int width = 16 * 36;
+  const int token = blockIdx.x;
+  const int i = threadIdx.x;
+  const int pair = i % 18;
+  const int col = i / 18 * 36 + pair;
+  const auto add_bias = [&](int c) {
+    const float2 x = __half22float2(qkv[token * (3 * width) + c]);
+    const float2 b = __half22float2(bias[c]);
+    return __floats2half2_rn(x.x + b.x, x.y + b.y);
+  };
+  // Stage the rounded projections before the rotary table barrier.
+  __half2 lo[2], hi[2];
+#pragma unroll
+  for (int proj = 0; proj < 2; ++proj) {
+    lo[proj] = add_bias(proj * width + col);
+    hi[proj] = add_bias(proj * width + col + 18);
+  }
+  const auto v0 = add_bias(2 * width + i);
+  const auto v1 = add_bias(2 * width + i + 288);
+  __shared__ float sine[36], cosine[36];
+  if (i < 36) {
+    const float position = static_cast<float>(positions[token * 2 + i / 18]);
+    const float frequency = powf(theta, -2.0f * static_cast<float>(pair) / 36);
+    sincosf(position * frequency, &sine[i], &cosine[i]);
+  }
+  __syncthreads();
+  const float2 s = make_float2(sine[2 * pair], sine[2 * pair + 1]);
+  const float2 c = make_float2(cosine[2 * pair], cosine[2 * pair + 1]);
+#pragma unroll
+  for (int proj = 0; proj < 2; ++proj) {
+    const float2 x = __half22float2(lo[proj]);
+    const float2 y = __half22float2(hi[proj]);
+    __half2* dst = (proj ? key : query) + token * width + col;
+    dst[0] = __floats2half2_rn(x.x * c.x - y.x * s.x, x.y * c.y - y.y * s.y);
+    dst[18] = __floats2half2_rn(x.x * s.x + y.x * c.x, x.y * s.y + y.y * c.y);
+  }
+  value[token * width + i] = v0;
+  value[token * width + i + 288] = v1;
+}
+
+// Packed half-precision QKV split with height/width axial rotary positions.
+template <bool StagedFp32 = false, class T>
 __global__ void split_qkv_axial_rope(
-    const __nv_bfloat16* qkv, const __nv_bfloat16* bias,
-    const uint32_t* positions, __nv_bfloat16* query, __nv_bfloat16* key,
-    __nv_bfloat16* value, int tokens, int heads, int head_dim, float theta) {
+    const T* qkv, const T* bias,
+    const uint32_t* positions, T* query, T* key,
+    T* value, int tokens, int heads, int head_dim, float theta) {
   const int token = blockIdx.x;
   const int half = head_dim / 2;
   const int projection_width = heads * head_dim;
@@ -310,8 +356,9 @@ __global__ void split_qkv_axial_rope(
     const int axis = slot / quarter;
     const int pair = slot - axis * quarter;
     const float position = static_cast<float>(positions[token * 2 + axis]);
-    const float frequency =
-        powf(theta, -2.0f * static_cast<float>(pair) / half);
+    const float frequency = StagedFp32
+        ? __fdiv_rn(1.0f, powf(theta, __fdiv_rn(2.0f * pair, static_cast<float>(half))))
+        : powf(theta, -2.0f * static_cast<float>(pair) / half);
     sincosf(position * frequency, &sine[slot], &cosine[slot]);
   }
   __syncthreads();
@@ -325,32 +372,39 @@ __global__ void split_qkv_axial_rope(
     const int projection_offset = is_key ? projection_width : 0;
     const int source = token * fused_width + projection_offset + head * head_dim;
     const int bias_base = projection_offset + head * head_dim;
-    float first = __bfloat162float(qkv[source + pair]);
-    float second = __bfloat162float(qkv[source + half + pair]);
+    float first = static_cast<float>(qkv[source + pair]);
+    float second = static_cast<float>(qkv[source + half + pair]);
     if (bias != nullptr) {
-      first += __bfloat162float(bias[bias_base + pair]);
-      second += __bfloat162float(bias[bias_base + half + pair]);
+      first += static_cast<float>(bias[bias_base + pair]);
+      second += static_cast<float>(bias[bias_base + half + pair]);
     }
-    first = __bfloat162float(__float2bfloat16(first));
-    second = __bfloat162float(__float2bfloat16(second));
+    first = static_cast<float>(T(first));
+    second = static_cast<float>(T(second));
     const int axis = pair < quarter ? 0 : 1;
     const int slot = axis * quarter + (pair < quarter ? pair : pair - quarter);
-    __nv_bfloat16* destination =
+    T* destination =
         (is_key ? key : query) + (token * heads + head) * head_dim;
+    if constexpr (StagedFp32) {
+      destination[pair] = T(__fsub_rn(
+          __fmul_rn(first, cosine[slot]), __fmul_rn(second, sine[slot])));
+      destination[half + pair] = T(__fadd_rn(
+          __fmul_rn(first, sine[slot]), __fmul_rn(second, cosine[slot])));
+    } else {
     destination[pair] =
-        __float2bfloat16(first * cosine[slot] - second * sine[slot]);
+        T(first * cosine[slot] - second * sine[slot]);
     destination[half + pair] =
-        __float2bfloat16(first * sine[slot] + second * cosine[slot]);
+        T(first * sine[slot] + second * cosine[slot]);
+    }
   }
 
   for (int column = threadIdx.x; column < projection_width;
        column += blockDim.x) {
     const int source = token * fused_width + 2 * projection_width + column;
-    float result = __bfloat162float(qkv[source]);
+    float result = static_cast<float>(qkv[source]);
     if (bias != nullptr) {
-      result += __bfloat162float(bias[2 * projection_width + column]);
+      result += static_cast<float>(bias[2 * projection_width + column]);
     }
-    value[token * projection_width + column] = __float2bfloat16(result);
+    value[token * projection_width + column] = T(result);
   }
 }
 
@@ -362,8 +416,9 @@ __device__ __forceinline__ int multimodal_axis(int pair, int section_h,
   return 0;
 }
 
+template<class T>
 __global__ void partial_multimodal_rope(
-    __nv_bfloat16* data, const uint32_t* positions, int tokens, int heads,
+    T* data, const uint32_t* positions, int tokens, int heads,
     int head_dim, int rotary_dim, int section_h, int section_w, float theta) {
   const int token = blockIdx.x;
   const int head = blockIdx.y;
@@ -378,11 +433,11 @@ __global__ void partial_multimodal_rope(
     float sine;
     float cosine;
     __sincosf(position * frequency, &sine, &cosine);
-    const float low = __bfloat162float(data[base + pair]);
-    const float high = __bfloat162float(data[base + half + pair]);
-    data[base + pair] = __float2bfloat16(low * cosine - high * sine);
+    const float low = static_cast<float>(data[base + pair]);
+    const float high = static_cast<float>(data[base + half + pair]);
+    data[base + pair] = T(low * cosine - high * sine);
     data[base + half + pair] =
-        __float2bfloat16(high * cosine + low * sine);
+        T(high * cosine + low * sine);
   }
 }
 

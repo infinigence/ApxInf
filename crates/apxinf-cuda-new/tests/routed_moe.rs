@@ -330,6 +330,31 @@ fn route_rejects_alias_and_invalid_contracts_without_writing() {
 }
 
 #[test]
+fn topk_orders_signed_zeros_and_ties_across_warps() {
+    let ctx = CudaContext::new(0).unwrap();
+    let mut values = vec![-3.0f32; 255];
+    for id in [0, 31, 32, 63, 64, 127, 128, 191, 192, 254] {
+        values[id] = if id % 2 == 0 { -0.0 } else { 0.0 };
+    }
+    let logits = to_cuda(&ctx, &Tensor::from_f32(vec![1, 255], &values).unwrap());
+    let mut ids = zeros(&ctx, vec![1, 8], DType::I32);
+    let mut weights = zeros(&ctx, vec![1, 8], DType::F32);
+    ops::routed_moe_route_topk(
+        &ctx,
+        RoutedMoeRouteTopkArgs {
+            config: RoutedMoeConfig::new(255, 8),
+            logits: &logits,
+            expert_ids: &mut ids,
+            expert_weights: &mut weights,
+        },
+    )
+    .unwrap();
+    ctx.synchronize().unwrap();
+    assert_eq!(read_i32(&ids), [0, 31, 32, 63, 64, 127, 128, 191]);
+    assert!(read_f32(&weights).iter().all(|w| w.is_finite()));
+}
+
+#[test]
 fn nonfinite_logits_never_select_padding_lanes() {
     let ctx = CudaContext::new(0).unwrap();
     for values in [

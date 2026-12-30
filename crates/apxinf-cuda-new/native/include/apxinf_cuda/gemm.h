@@ -134,6 +134,25 @@ apxinf_status_t apxinf_gemm_test_validate_candidates(
     const apxinf_gemm_bindings_t* bindings, const float* expected_output,
     uint64_t expected_output_len);
 
+/* Fixed IEEE-half storage variants; recurrence remains FP32. */
+apxinf_status_t apxinf_gemm_nvfp4_quantize_activation_storage_f16(
+    const void* source_bf16, void* destination_packed,
+    void* destination_scales, int64_t rows, int64_t k, uint32_t sf_vec_size,
+    float input_scale, int32_t row_major_scales,
+    apxinf_cuda_stream_t stream);
+
+apxinf_status_t apxinf_gemm_nvfp4_quantize_rms_norm_storage_f16(
+    const void* source_bf16, const void* norm_weight,
+    void* destination_packed, void* destination_scales, int64_t rows,
+    int64_t k, uint32_t sf_vec_size, float epsilon, float input_scale,
+    int32_t row_major_scales, apxinf_cuda_stream_t stream);
+
+apxinf_status_t apxinf_gemm_nvfp4_quantize_swiglu_storage_f16(
+    const void* source_bf16, void* destination_packed,
+    void* destination_scales, int64_t rows, int64_t k, uint32_t sf_vec_size,
+    float input_scale, int32_t row_major_scales,
+    apxinf_cuda_stream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

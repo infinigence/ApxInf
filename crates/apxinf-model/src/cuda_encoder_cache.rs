@@ -26,6 +26,19 @@ impl EncoderOutput {
         rows: usize,
         width: usize,
     ) -> Result<Tensor> {
+        self.reserve_half(ctx, rows, width, DType::BF16)
+    }
+
+    pub(crate) fn reserve_half(
+        &mut self,
+        ctx: &CudaContext,
+        rows: usize,
+        width: usize,
+        dtype: DType,
+    ) -> Result<Tensor> {
+        if !matches!(dtype, DType::F16 | DType::BF16) {
+            return Err(Error::Contract("vision output requires 16-bit floats"));
+        }
         let bytes = rows
             .checked_mul(width)
             .and_then(|n| n.checked_mul(2))
@@ -41,7 +54,7 @@ impl EncoderOutput {
             .unwrap()
             .view(0, bytes)
             .map_err(Error::Cuda)?
-            .as_tensor(Shape::new(vec![rows, width]), DType::BF16)
+            .as_tensor(Shape::new(vec![rows, width]), dtype)
             .map_err(Error::Cuda)?;
         Ok(self.view.insert(view).clone())
     }
@@ -210,10 +223,11 @@ mod tests {
         let (actual, _) = tensor_metadata(&ctx, &subject, &lengths, false)?;
         assert_eq!(actual, expected);
 
-        for dtype in [DType::BF16, DType::F32] {
+        for dtype in [DType::F16, DType::BF16, DType::F32] {
             let width = dtype.size_in_bytes();
             let logical = 17 * width;
             let invalid: &[u8] = match dtype {
+                DType::F16 => &half::f16::INFINITY.to_bits().to_le_bytes(),
                 DType::BF16 => &half::bf16::NAN.to_bits().to_le_bytes(),
                 DType::F32 => &f32::NEG_INFINITY.to_le_bytes(),
                 _ => unreachable!(),

@@ -107,3 +107,21 @@ fn gemm_abi_kernel_target_and_architectures_change_the_build_id() {
         fixture.fingerprint("x86_64-unknown-linux-gnu", "sm_110", "sm_110a")
     );
 }
+
+#[test]
+fn prepared_weight_kernel_inputs_invalidate_gemm_recipes() {
+    let fixture = populated_fixture();
+    for file in [
+        "kernels/custom/nvfp4_a16_blackwell_gemv.cu",
+        "kernels/custom/mlp_ops.h",
+        "kernels/custom/nvfp4_a16_blackwell_gemv_stub.cpp",
+    ] {
+        fixture.write(file, "original-prepared-weight-input");
+        let original = fixture.fingerprint("aarch64-unknown-linux-gnu", "sm_110", "sm_110a");
+        fixture.write(file, "changed-prepared-weight-input");
+        assert_ne!(
+            original,
+            fixture.fingerprint("aarch64-unknown-linux-gnu", "sm_110", "sm_110a")
+        );
+    }
+}

@@ -106,15 +106,21 @@ fn normalize_axial(
         i32::try_from(value).map_err(|_| invalid("axial RoPE dimension exceeds native limits"))?;
     }
 
-    let qkv = tensor_storage(ctx, qkv, DType::BF16, tokens * 3 * projection)?;
+    let dtype = qkv.dtype();
+    if dtype != DType::BF16
+        && !(dtype == DType::F16 && matches!(numerics, AxialRopeNumerics::Flexible))
+    {
+        return Err(invalid("axial RoPE requires BF16 or flexible F16"));
+    }
+    let qkv = tensor_storage(ctx, qkv, dtype, tokens * 3 * projection)?;
     let bias = bias
-        .map(|tensor| tensor_storage(ctx, tensor, DType::BF16, 3 * projection))
+        .map(|tensor| tensor_storage(ctx, tensor, dtype, 3 * projection))
         .transpose()?;
     let positions = tensor_storage(ctx, positions, DType::I32, tokens * 2)?;
-    let query = tensor_storage(ctx, query, DType::BF16, tokens * projection)?;
-    let key = tensor_storage(ctx, key, DType::BF16, tokens * projection)?;
+    let query = tensor_storage(ctx, query, dtype, tokens * projection)?;
+    let key = tensor_storage(ctx, key, dtype, tokens * projection)?;
     let value = value
-        .map(|v| tensor_storage(ctx, v, DType::BF16, tokens * projection))
+        .map(|v| tensor_storage(ctx, v, dtype, tokens * projection))
         .transpose()?;
 
     let bias_ptr = bias
@@ -129,7 +135,7 @@ fn normalize_axial(
     let spec = abi::Spec {
         version: abi::SPEC_VERSION,
         semantic,
-        dtype: 2,
+        dtype: if dtype == DType::F16 { 1 } else { 2 },
         has_bias: u32::from(!bias_ptr.is_null()),
         layout: abi::LAYOUT_PACKED_QKV,
         cache_write: abi::CACHE_WRITE_TOKEN_MAJOR,
@@ -294,6 +300,7 @@ fn normalize_mrope_cache(ctx: &CudaContext, args: MropeCacheArgs<'_>) -> Result<
 }
 
 fn normalize_multimodal(ctx: &CudaContext, args: MultimodalRopeArgs<'_>) -> Result<Normalized> {
+    let storage = crate::ops::mlp::storage_dtype(args.data)?;
     let dims = args.data.shape().dims();
     if dims.len() != 3 {
         return Err(invalid("multimodal RoPE expects [tokens, heads, head_dim]"));
@@ -319,12 +326,12 @@ fn normalize_multimodal(ctx: &CudaContext, args: MultimodalRopeArgs<'_>) -> Resu
         i32::try_from(value)
             .map_err(|_| invalid("multimodal RoPE dimension exceeds native limits"))?;
     }
-    let data = tensor_storage(ctx, args.data, DType::BF16, tokens * heads * head_dim)?;
+    let data = tensor_storage(ctx, args.data, storage, tokens * heads * head_dim)?;
     let positions = tensor_storage(ctx, args.positions, DType::I32, tokens * 3)?;
     let spec = abi::Spec {
         version: abi::SPEC_VERSION,
         semantic: 4,
-        dtype: 2,
+        dtype: if storage == DType::F16 { 1 } else { 2 },
         has_bias: 0,
         layout: abi::LAYOUT_IN_PLACE,
         cache_write: abi::CACHE_WRITE_NONE,

@@ -1,5 +1,6 @@
 #include "internal.h"
 #include "../../kernels/custom/attention_gates.h"
+#include "../../kernels/custom/attention_gates_f16.h"
 
 #include <cstdint>
 #include <limits>
@@ -39,7 +40,7 @@ void check(int status, const char* what) {
 void validate_spec(const apxinf_attention_gate_spec_t& spec) {
   if (spec.version != APXINF_ATTENTION_GATE_SPEC_VERSION ||
       spec.semantic > APXINF_ATTENTION_GATE_SEMANTIC_APPLY_OUTPUT_GATE ||
-      spec.dtype != APXINF_DTYPE_BF16 ||
+      (spec.dtype != APXINF_DTYPE_BF16 && spec.dtype != APXINF_DTYPE_F16) ||
       spec.source > APXINF_ATTENTION_GATE_SOURCE_PROJECTION ||
       spec.numerics > APXINF_ATTENTION_GATE_NUMERICS_ROUNDED_SIGMOID ||
       !valid_alignment(spec.input_alignment) ||
@@ -115,6 +116,16 @@ extern "C" apxinf_status_t apxinf_attention_gate_launch(
     validate_spec(*spec);
     validate_bindings(*spec, *bindings);
     const auto stream = static_cast<cudaStream_t>(bindings->stream);
+    if (spec->dtype == APXINF_DTYPE_F16) {
+      if (spec->semantic == APXINF_ATTENTION_GATE_SEMANTIC_SPLIT_QUERY_GATE) {
+        check(apxinf::cuda_new::attention_f16::split_query_and_gate(bindings->input, bindings->output, bindings->auxiliary, static_cast<int>(spec->tokens), static_cast<int>(spec->heads), static_cast<int>(spec->head_dim), stream), "half query/gate split");
+      } else {
+        if (spec->source != APXINF_ATTENTION_GATE_SOURCE_TENSOR || spec->numerics != APXINF_ATTENTION_GATE_NUMERICS_FLEXIBLE)
+          throw Failure(APXINF_STATUS_UNSUPPORTED,"half output gate requires dense flexible numerics");
+        check(apxinf::cuda_new::attention_f16::apply_output_gate(bindings->output,bindings->input,spec->elements,stream),"half output gate");
+      }
+      return;
+    }
     if (spec->semantic == APXINF_ATTENTION_GATE_SEMANTIC_SPLIT_QUERY_GATE) {
       check(apxinf::cuda_new::attention::split_query_and_gate(
                 bindings->input, bindings->output, bindings->auxiliary,

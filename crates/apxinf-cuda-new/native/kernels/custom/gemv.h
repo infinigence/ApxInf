@@ -24,3 +24,9 @@ int nvfp4_a16_gemv(const void* activation, const void* qweights,
                   void* output, int n, int k, int rows, float alpha, float output_scale, int configuration, cudaStream_t stream);
 
 }  // namespace apxinf::cuda_new::gemm
+
+namespace apxinf::cuda_new::gemm_f16 {
+int nvfp4_a16_gemv(const void* activation, const void* qweights,
+                  const void* block_scales, const void* global_scale,
+                  void* output, int n, int k, int rows, float alpha, float output_scale, int configuration, cudaStream_t stream);
+}

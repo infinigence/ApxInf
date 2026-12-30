@@ -13,6 +13,8 @@ pub(crate) mod nvfp4_scales;
 mod observer;
 mod weight;
 pub use weight::{OutputMajorSlot, RepackedWeight};
+mod prepared_weight;
+pub use prepared_weight::PreparedBlockScaledWeight;
 
 pub use contracts::{
     GemmArgs, GemmNumerics, GemmPolicy, GemmQuantization, GemmWeightLayout, WeightVersion,

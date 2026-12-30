@@ -46,6 +46,22 @@ __global__ void pairwise_bf16_bias(
 
 // Independent output accumulators retain exactly the scalar kernel's ordered
 // pair reduction. Padding separates the shared banks used by adjacent columns.
+// FTZ instructions implement the contract's input/output subnormal flushing
+// without masking every operand in the inner loop. Directed bounds still
+// detect inexact additions; zero must stay flushed after setting the odd bit.
+__device__ __forceinline__ float pairwise_add_round_odd(float a, float b) {
+  return numerics::add_round_odd_native(a, b);
+}
+
+__device__ __forceinline__ float pairwise_bf16_product(float a, float b) {
+  float result;
+  asm("mul.rn.ftz.f32 %0, %1, %2;" : "=f"(result) : "f"(a), "f"(b));
+  return result;
+}
+
+// NK BF16 weights, a single ordered K reduction and a final FP32 bias addition.
+// Independent register accumulators reuse shared loads without reassociating
+// any dot product. The padded shared stride avoids conflicts across columns.
 template <int RowsPerThread, int ColumnsPerThread>
 __global__ void pairwise_bf16_bias_tiled(
     const __nv_bfloat16* a, const __nv_bfloat16* b,
@@ -72,25 +88,26 @@ __global__ void pairwise_bf16_bias_tiled(
           ? __bfloat162float(b[int64_t(r) * k + c]) : 0.f;
     }
     __syncthreads();
+    #pragma unroll 4
     for (int i = 0; i < 64 && begin + i < k; i += 2) {
-#pragma unroll
+      #pragma unroll
       for (int rr = 0; rr < RowsPerThread; ++rr) {
-#pragma unroll
+        #pragma unroll
         for (int cc = 0; cc < ColumnsPerThread; ++cc) {
           const int r = threadIdx.y + rr * 8;
           const int c = threadIdx.x + cc * 16;
-          const float p0 = numerics::bf16_product(x[r][i], w[c][i]);
-          const float p1 = numerics::bf16_product(x[r][i + 1], w[c][i + 1]);
-          sum[rr][cc] = numerics::add_round_odd(
-              sum[rr][cc], numerics::add_round_odd(p0, p1));
+          const float p0 = pairwise_bf16_product(x[r][i], w[c][i]);
+          const float p1 = pairwise_bf16_product(x[r][i + 1], w[c][i + 1]);
+          sum[rr][cc] = pairwise_add_round_odd(
+              sum[rr][cc], pairwise_add_round_odd(p0, p1));
         }
       }
     }
     __syncthreads();
   }
-#pragma unroll
+  #pragma unroll
   for (int rr = 0; rr < RowsPerThread; ++rr) {
-#pragma unroll
+    #pragma unroll
     for (int cc = 0; cc < ColumnsPerThread; ++cc) {
       const int row = tile_row * Rows + threadIdx.y + rr * 8;
       const int column = tile_column * Columns + threadIdx.x + cc * 16;

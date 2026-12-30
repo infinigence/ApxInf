@@ -643,6 +643,14 @@ namespace cutlass::fmha::collective {
 
 using namespace cute;
 
+// A mask may select a deeper KV load pipeline without changing its tile or
+// softmax order. Existing collectives retain the four-slot 2-CTA contract.
+template<class Mask, class = void>
+struct FmhaKvPipelineStages : cute::Int<4> {};
+template<class Mask>
+struct FmhaKvPipelineStages<Mask, std::void_t<decltype(Mask::kKvPipelineStages)>>
+    : cute::Int<Mask::kKvPipelineStages> {};
+
 template<
   class Element_,
   class ElementQK_,
@@ -715,7 +723,7 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
   // Number of distinct 128-column S slots in tmem: two for the stock
   // ping-pong layout (S0/S1), and NumSStages for the single-Q-stage path.
   static constexpr int NumSSlots = kSingleQStage ? NumSStages : NumQStages;
-  static constexpr int StageCountKV = kIs2Sm ? 4
+  static constexpr int StageCountKV = kIs2Sm ? FmhaKvPipelineStages<Mask>::value
       : (APXINF_FMHA_KV_STAGES > 0
           ? APXINF_FMHA_KV_STAGES
           : (sizeof(Element_) == 1 ? 4 : 3));

@@ -1,8 +1,7 @@
-// Adapted from ApxInf Final 96c62086b4c12fa5ba6a477dbc7d9afab59e1fcf; W4A16 baseline only.
 use apxinf_core::{DType, Result, Tensor};
 
 use super::contracts::RoutedMoeConfig;
-use crate::ffi::abi::moe as abi;
+use crate::ffi::abi::{moe as abi, status};
 use crate::ops::gemm::contracts::{dtype, invalid, tensor_storage};
 use crate::ops::ScaleLayout;
 use crate::{CudaBuffer, CudaContext};
@@ -103,6 +102,63 @@ pub struct RoutedMoeNvfp4ExpertsArgs<'a> {
     pub shared_output: &'a mut Tensor,
 }
 
+/// TensorRT-Edge-LLM/CuTeDSL packed routed-expert weights.
+///
+/// FC1 uses 64-row `[up, gate]` interleaving. Scale tensors use the physical
+/// 128x4 CuTe MMA layout; their rank documents that layout but the kernel
+/// consumes the storage as bytes.
+#[derive(Clone, Copy)]
+pub struct EdgeNvfp4MoeWeights<'a> {
+    pub fc1_weight: &'a Tensor,
+    pub fc1_scales: &'a Tensor,
+    pub fc1_alpha: &'a Tensor,
+    pub input_global_scale: &'a Tensor,
+    pub fc2_weight: &'a Tensor,
+    pub fc2_scales: &'a Tensor,
+    pub fc2_alpha: &'a Tensor,
+    pub down_input_scale: &'a Tensor,
+}
+
+pub struct EdgeNvfp4MoeArgs<'a> {
+    pub config: RoutedMoeConfig,
+    pub intermediate: usize,
+    /// BF16 `[tokens, hidden]`.
+    pub input: &'a Tensor,
+    /// Token-major I32 `[tokens, top_k]`.
+    pub expert_ids: &'a Tensor,
+    /// Token-major F32 `[tokens, top_k]`.
+    pub expert_weights: &'a Tensor,
+    pub weights: EdgeNvfp4MoeWeights<'a>,
+    pub workspace: &'a CudaBuffer,
+    /// BF16 routed contribution `[tokens, hidden]`; routing weights are
+    /// already applied by FC2.
+    pub output: &'a mut Tensor,
+}
+
+#[derive(Clone, Copy)]
+pub struct EdgeBf16DecodeMoeWeights<'a> {
+    /// BF16 `[experts, 2 * intermediate, hidden]`, with 64-row
+    /// `[up, gate]` interleaving matching TensorRT-Edge-LLM.
+    pub fc1_weight: &'a Tensor,
+    /// BF16 `[experts, hidden, intermediate]`.
+    pub fc2_weight: &'a Tensor,
+}
+
+pub struct EdgeBf16DecodeMoeArgs<'a> {
+    pub config: RoutedMoeConfig,
+    pub intermediate: usize,
+    /// One BF16 decode row `[1, hidden]`.
+    pub input: &'a Tensor,
+    /// Token-major I32 `[1, top_k]`.
+    pub expert_ids: &'a Tensor,
+    /// Token-major F32 `[1, top_k]`.
+    pub expert_weights: &'a Tensor,
+    pub weights: EdgeBf16DecodeMoeWeights<'a>,
+    pub workspace: &'a CudaBuffer,
+    /// BF16 routed contribution `[1, hidden]`.
+    pub output: &'a mut Tensor,
+}
+
 pub(crate) struct NormalizedRoute {
     pub spec: abi::RouteSpec,
     pub bindings: abi::RouteBindings,
@@ -131,6 +187,358 @@ pub(crate) struct NormalizedNvfp4Experts {
     pub spec: abi::Nvfp4ExpertsSpec,
     pub bindings: abi::Nvfp4ExpertsBindings,
     pub storage: Vec<CudaBuffer>,
+}
+
+pub(crate) struct NormalizedEdgeNvfp4 {
+    pub spec: abi::EdgeNvfp4Spec,
+    pub bindings: abi::EdgeNvfp4Bindings,
+    pub storage: Vec<CudaBuffer>,
+}
+
+pub(crate) struct NormalizedEdgeBf16Decode {
+    pub spec: abi::EdgeBf16DecodeSpec,
+    pub bindings: abi::EdgeBf16DecodeBindings,
+    pub storage: Vec<CudaBuffer>,
+}
+
+fn edge_bf16_decode_spec(
+    config: RoutedMoeConfig,
+    hidden: usize,
+    intermediate: usize,
+) -> Result<abi::EdgeBf16DecodeSpec> {
+    config.validate()?;
+    if config.experts != 256 || config.top_k != 8 {
+        return Err(invalid(
+            "Edge BF16 decode MoE requires exactly 256 experts and top-8",
+        ));
+    }
+    if hidden == 0 || hidden % 128 != 0 || intermediate == 0 || intermediate % 64 != 0 {
+        return Err(invalid(
+            "Edge BF16 decode MoE requires hidden multiple of 128 and intermediate multiple of 64",
+        ));
+    }
+    Ok(abi::EdgeBf16DecodeSpec {
+        version: abi::EDGE_BF16_DECODE_SPEC_VERSION,
+        dtype: dtype(DType::BF16)?,
+        experts: u32::try_from(config.experts)
+            .map_err(|_| invalid("Edge BF16 expert count exceeds u32"))?,
+        top_k: u32::try_from(config.top_k).map_err(|_| invalid("Edge BF16 top-k exceeds u32"))?,
+        hidden: u32::try_from(hidden).map_err(|_| invalid("Edge BF16 hidden exceeds u32"))?,
+        intermediate: u32::try_from(intermediate)
+            .map_err(|_| invalid("Edge BF16 intermediate exceeds u32"))?,
+    })
+}
+
+pub(crate) fn edge_bf16_decode_workspace_size(
+    config: RoutedMoeConfig,
+    hidden: usize,
+    intermediate: usize,
+) -> Result<usize> {
+    let spec = edge_bf16_decode_spec(config, hidden, intermediate)?;
+    let mut bytes = 0usize;
+    unsafe {
+        status::check(abi::apxinf_moe_edge_bf16_decode_workspace_size(
+            &spec, &mut bytes,
+        ))?;
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn normalize_edge_bf16_decode(
+    ctx: &CudaContext,
+    args: EdgeBf16DecodeMoeArgs<'_>,
+) -> Result<NormalizedEdgeBf16Decode> {
+    let storage = crate::ops::mlp::storage_dtype(args.input)?;
+    let shape = args.input.shape().dims();
+    if shape.len() != 2 || shape[0] != 1 {
+        return Err(invalid(
+            "Edge BF16 decode input must have shape [1, hidden]",
+        ));
+    }
+    let hidden = shape[1];
+    let mut spec = edge_bf16_decode_spec(args.config, hidden, args.intermediate)?;
+    spec.dtype = dtype(storage)?;
+    let input = tensor_storage(ctx, args.input, storage, &[1, hidden])?;
+    let expert_ids = tensor_storage(ctx, args.expert_ids, DType::I32, &[1, args.config.top_k])?;
+    let expert_weights = tensor_storage(
+        ctx,
+        args.expert_weights,
+        DType::F32,
+        &[1, args.config.top_k],
+    )?;
+    let fc1_weight = tensor_storage(
+        ctx,
+        args.weights.fc1_weight,
+        storage,
+        &[args.config.experts, 2 * args.intermediate, hidden],
+    )?;
+    let fc2_weight = tensor_storage(
+        ctx,
+        args.weights.fc2_weight,
+        storage,
+        &[args.config.experts, hidden, args.intermediate],
+    )?;
+    let output = tensor_storage(ctx, args.output, storage, &[1, hidden])?;
+    if args.workspace.device() != ctx.device_id() {
+        return Err(invalid(
+            "Edge BF16 decode workspace is on the wrong CUDA device",
+        ));
+    }
+    let required = edge_bf16_decode_workspace_size(args.config, hidden, args.intermediate)?;
+    if args.workspace.len() < required {
+        return Err(invalid(format!(
+            "Edge BF16 decode workspace requires {required} bytes, got {}",
+            args.workspace.len()
+        )));
+    }
+    let workspace = args.workspace.clone();
+    let bindings = abi::EdgeBf16DecodeBindings {
+        input: input.ptr(),
+        expert_ids: expert_ids.ptr().cast(),
+        expert_weights: expert_weights.ptr().cast(),
+        fc1_weight: fc1_weight.ptr(),
+        fc2_weight: fc2_weight.ptr(),
+        workspace: workspace.ptr(),
+        workspace_bytes: workspace.len(),
+        output: output.ptr(),
+        stream: ctx.stream().handle(),
+    };
+    Ok(NormalizedEdgeBf16Decode {
+        spec,
+        bindings,
+        storage: vec![
+            input,
+            expert_ids,
+            expert_weights,
+            fc1_weight,
+            fc2_weight,
+            workspace,
+            output,
+        ],
+    })
+}
+
+fn edge_spec(
+    config: RoutedMoeConfig,
+    tokens: usize,
+    hidden: usize,
+    intermediate: usize,
+) -> Result<abi::EdgeNvfp4Spec> {
+    config.validate()?;
+    if config.experts != 256 || config.top_k != 8 {
+        return Err(invalid(
+            "Edge NVFP4 MoE currently requires exactly 256 experts and top-8",
+        ));
+    }
+    if tokens == 0
+        || hidden == 0
+        || hidden % 128 != 0
+        || intermediate == 0
+        || intermediate % 64 != 0
+    {
+        return Err(invalid(
+            "Edge NVFP4 MoE requires non-zero tokens, hidden multiple of 128, and intermediate multiple of 64",
+        ));
+    }
+    Ok(abi::EdgeNvfp4Spec {
+        version: abi::EDGE_NVFP4_SPEC_VERSION,
+        dtype: dtype(DType::BF16)?,
+        tokens: u32::try_from(tokens).map_err(|_| invalid("Edge NVFP4 token count exceeds u32"))?,
+        experts: u32::try_from(config.experts)
+            .map_err(|_| invalid("Edge NVFP4 expert count exceeds u32"))?,
+        top_k: u32::try_from(config.top_k).map_err(|_| invalid("Edge NVFP4 top-k exceeds u32"))?,
+        hidden: u32::try_from(hidden).map_err(|_| invalid("Edge NVFP4 hidden size exceeds u32"))?,
+        intermediate: u32::try_from(intermediate)
+            .map_err(|_| invalid("Edge NVFP4 intermediate size exceeds u32"))?,
+    })
+}
+
+pub(crate) fn edge_nvfp4_workspace_size(
+    config: RoutedMoeConfig,
+    tokens: usize,
+    hidden: usize,
+    intermediate: usize,
+) -> Result<usize> {
+    let spec = edge_spec(config, tokens, hidden, intermediate)?;
+    let mut bytes = 0usize;
+    unsafe {
+        status::check(abi::apxinf_moe_edge_nvfp4_workspace_size(&spec, &mut bytes))?;
+        // Both storage types use this allocation API. Their layouts can differ.
+        let mut fp16_spec = spec;
+        fp16_spec.dtype = dtype(DType::F16)?;
+        let mut fp16_bytes = 0usize;
+        status::check(abi::apxinf_moe_edge_nvfp4_workspace_size_storage_f16(
+            &fp16_spec,
+            &mut fp16_bytes,
+        ))?;
+        bytes = bytes.max(fp16_bytes);
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn expanded_workspace_size(
+    config: RoutedMoeConfig,
+    tokens: usize,
+    hidden: usize,
+    intermediate: usize,
+) -> Result<usize> {
+    let mut spec = edge_spec(config, tokens, hidden, intermediate)?;
+    spec.dtype = dtype(DType::F16)?;
+    let mut bytes = 0;
+    unsafe {
+        status::check(abi::apxinf_moe_edge_nvfp4_expanded_workspace_size_storage_f16(
+            &spec, &mut bytes,
+        ))?;
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn normalize_edge_nvfp4(
+    ctx: &CudaContext,
+    args: EdgeNvfp4MoeArgs<'_>,
+) -> Result<NormalizedEdgeNvfp4> {
+    normalize_edge_nvfp4_output(ctx, args, false)
+}
+
+pub(crate) fn normalize_edge_nvfp4_expanded(
+    ctx: &CudaContext,
+    args: EdgeNvfp4MoeArgs<'_>,
+) -> Result<NormalizedEdgeNvfp4> {
+    validate_aliases(ctx, &[args.input, args.expert_ids, args.expert_weights,
+        args.weights.fc1_weight, args.weights.fc1_scales, args.weights.fc1_alpha,
+        args.weights.input_global_scale, args.weights.fc2_weight, args.weights.fc2_scales,
+        args.weights.fc2_alpha, args.weights.down_input_scale], &[args.output])?;
+    normalize_edge_nvfp4_output(ctx, args, true)
+}
+
+fn normalize_edge_nvfp4_output(
+    ctx: &CudaContext,
+    args: EdgeNvfp4MoeArgs<'_>,
+    expanded: bool,
+) -> Result<NormalizedEdgeNvfp4> {
+    let storage = crate::ops::mlp::storage_dtype(args.input)?;
+    let shape = args.input.shape().dims();
+    if shape.len() != 2 {
+        return Err(invalid("Edge NVFP4 input must have shape [tokens, hidden]"));
+    }
+    let (tokens, hidden) = (shape[0], shape[1]);
+    let mut spec = edge_spec(args.config, tokens, hidden, args.intermediate)?;
+    spec.dtype = dtype(storage)?;
+    let input = tensor_storage(ctx, args.input, storage, &[tokens, hidden])?;
+    let expert_ids = tensor_storage(
+        ctx,
+        args.expert_ids,
+        DType::I32,
+        &[tokens, args.config.top_k],
+    )?;
+    let expert_weights = tensor_storage(
+        ctx,
+        args.expert_weights,
+        DType::F32,
+        &[tokens, args.config.top_k],
+    )?;
+    let experts = args.config.experts;
+    let inter = args.intermediate;
+    let fc1_weight = tensor_storage(
+        ctx,
+        args.weights.fc1_weight,
+        DType::E2M1Pair,
+        &[experts, 2 * inter, hidden / 2],
+    )?;
+    let fc1_scales = tensor_storage(
+        ctx,
+        args.weights.fc1_scales,
+        DType::F8E4M3,
+        &[
+            experts,
+            (2 * inter).div_ceil(128),
+            (hidden / 16).div_ceil(4),
+            32,
+            4,
+            4,
+        ],
+    )?;
+    let fc1_alpha = tensor_storage(ctx, args.weights.fc1_alpha, DType::F32, &[experts])?;
+    let input_global_scale =
+        tensor_storage(ctx, args.weights.input_global_scale, DType::F32, &[experts])?;
+    let fc2_weight = tensor_storage(
+        ctx,
+        args.weights.fc2_weight,
+        DType::E2M1Pair,
+        &[experts, hidden, inter / 2],
+    )?;
+    let fc2_scales = tensor_storage(
+        ctx,
+        args.weights.fc2_scales,
+        DType::F8E4M3,
+        &[
+            experts,
+            hidden.div_ceil(128),
+            (inter / 16).div_ceil(4),
+            32,
+            4,
+            4,
+        ],
+    )?;
+    let fc2_alpha = tensor_storage(ctx, args.weights.fc2_alpha, DType::F32, &[experts])?;
+    let down_input_scale =
+        tensor_storage(ctx, args.weights.down_input_scale, DType::F32, &[experts])?;
+    if expanded && (storage != DType::F16 || hidden != 2048 || args.config.top_k != 8) {
+        return Err(invalid("expanded routed MoE requires FP16 width2048/topk8"));
+    }
+    let output_shape = if expanded { vec![tokens, 8, hidden] } else { vec![tokens, hidden] };
+    let output = tensor_storage(ctx, args.output, storage, &output_shape)?;
+    if args.workspace.device() != ctx.device_id() {
+        return Err(invalid("Edge NVFP4 workspace is on the wrong CUDA device"));
+    }
+    let required = if expanded {
+        expanded_workspace_size(args.config, tokens, hidden, inter)?
+    } else {
+        edge_nvfp4_workspace_size(args.config, tokens, hidden, inter)?
+    };
+    if args.workspace.len() < required {
+        return Err(invalid(format!(
+            "Edge NVFP4 workspace requires {required} bytes, got {}",
+            args.workspace.len()
+        )));
+    }
+    let workspace = args.workspace.clone();
+    let bindings = abi::EdgeNvfp4Bindings {
+        input: input.ptr(),
+        expert_ids: expert_ids.ptr().cast(),
+        expert_weights: expert_weights.ptr().cast(),
+        fc1_weight: fc1_weight.ptr(),
+        fc1_scales: fc1_scales.ptr(),
+        fc1_alpha: fc1_alpha.ptr().cast(),
+        input_global_scale: input_global_scale.ptr().cast(),
+        fc2_weight: fc2_weight.ptr(),
+        fc2_scales: fc2_scales.ptr(),
+        fc2_alpha: fc2_alpha.ptr().cast(),
+        down_input_scale: down_input_scale.ptr().cast(),
+        workspace: workspace.ptr(),
+        workspace_bytes: workspace.len(),
+        output: output.ptr(),
+        stream: ctx.stream().handle(),
+    };
+    Ok(NormalizedEdgeNvfp4 {
+        spec,
+        bindings,
+        storage: vec![
+            input,
+            expert_ids,
+            expert_weights,
+            fc1_weight,
+            fc1_scales,
+            fc1_alpha,
+            input_global_scale,
+            fc2_weight,
+            fc2_scales,
+            fc2_alpha,
+            down_input_scale,
+            output,
+            workspace,
+        ],
+    })
 }
 
 struct ProjectionBuffers {
@@ -741,7 +1149,7 @@ pub(crate) fn normalize_nvfp4_experts(
 /// Fixed operators never read tensor contents during normalization. Validate
 /// physical storage intervals so safe callers cannot alias read-only inputs
 /// with outputs, including two differently-shaped views of one allocation.
-fn validate_aliases(ctx: &CudaContext, inputs: &[&Tensor], outputs: &[&Tensor]) -> Result<()> {
+pub(crate) fn validate_aliases(ctx: &CudaContext, inputs: &[&Tensor], outputs: &[&Tensor]) -> Result<()> {
     let interval = |tensor: &Tensor| -> Result<(usize, usize)> {
         if tensor.device() != apxinf_core::Device::Cuda(ctx.device_id()) {
             return Err(invalid("routed MoE tensors must be on the context device"));
@@ -770,4 +1178,57 @@ fn validate_aliases(ctx: &CudaContext, inputs: &[&Tensor], outputs: &[&Tensor]) 
         writes.push(range);
     }
     Ok(())
+}
+
+pub(crate) fn normalize_reduce_shared_residual(
+    ctx: &CudaContext,
+    args: RoutedMoeAddSharedArgs<'_>,
+) -> Result<NormalizedAddShared> {
+    validate_aliases(
+        ctx,
+        &[
+            &args.routed_output,
+            &args.shared_output,
+            &args.shared_gate_logits,
+        ],
+        &[&args.output],
+    )?;
+
+    let shape = args.routed_output.shape().dims();
+    if shape.len() != 3 || shape[0] == 0 || shape[1] != 8 || shape[2] != 2048 || args.routed_output.dtype() != DType::F16 {
+        return Err(invalid("routed MoE add-shared expects FP16 [tokens, 8, 2048]"));
+    }
+    let (tokens, hidden) = (shape[0], shape[2]);
+    let activation_dtype = args.routed_output.dtype();
+    let routed_output = tensor_storage(ctx, args.routed_output, activation_dtype, shape)?;
+    let shared_output = tensor_storage(ctx, args.shared_output, activation_dtype, &[tokens, hidden])?;
+    let shared_gate_logits =
+        tensor_storage(ctx, args.shared_gate_logits, activation_dtype, &[tokens])?;
+    let output = tensor_storage(ctx, args.output, activation_dtype, &[tokens, hidden])?;
+    let spec = abi::CombineSpec {
+        version: abi::COMBINE_SPEC_VERSION,
+        dtype: supported_float(activation_dtype)?,
+        tokens: i32::try_from(tokens)
+            .map(|value| value as u32)
+            .map_err(|_| invalid("routed MoE token count exceeds the CUDA range"))?,
+        routes: i32::try_from(tokens.checked_mul(8).ok_or_else(|| invalid("expanded route count overflow"))?)
+            .map(|value| value as u32)
+            .map_err(|_| invalid("routed MoE token count exceeds the CUDA range"))?,
+        top_k: 8,
+        hidden: i32::try_from(hidden)
+            .map(|value| value as u32)
+            .map_err(|_| invalid("routed MoE hidden width exceeds the CUDA range"))?,
+    };
+    let bindings = abi::AddSharedBindings {
+        routed_output: routed_output.ptr(),
+        shared_output: shared_output.ptr(),
+        shared_gate_logits: shared_gate_logits.ptr(),
+        output: output.ptr(),
+        stream: ctx.stream().handle(),
+    };
+    Ok(NormalizedAddShared {
+        spec,
+        bindings,
+        storage: vec![routed_output, shared_output, shared_gate_logits, output],
+    })
 }

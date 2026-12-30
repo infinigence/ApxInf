@@ -63,6 +63,13 @@ apxinf_status_t apxinf_elementwise_argmax_remap_bf16(
     const void* logits, uint32_t n, const void* remap, void* out,
     apxinf_cuda_stream_t stream);
 
+/* Prepared-session scratch, bounded to 64KiB; zero means baseline path. */
+apxinf_status_t apxinf_elementwise_argmax_remap_workspace_size(
+    apxinf_runtime_t runtime, uint32_t n, uint64_t* bytes);
+apxinf_status_t apxinf_elementwise_argmax_remap_with_workspace_bf16(
+    apxinf_runtime_t runtime, const void* logits, uint32_t n, const void* remap,
+    void* out, void* workspace, uint64_t bytes, apxinf_cuda_stream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

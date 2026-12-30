@@ -61,6 +61,9 @@ using ImplementationRegistry = apxinf::framework::Registry<Implementation>;
 
 struct TuningKeys {
   std::string key;
+  std::string legacy_key;
+  // Exact parent build accepted only for the reviewed scratch-only port.
+  std::string parent_key;
 };
 
 struct Execution {
@@ -94,6 +97,8 @@ TuningKeys tuning_keys(const Spec& spec,
                        const apxinf_attention_policy_t& policy, int device);
 
 size_t custom_resource_requirements(const Spec& spec, int configuration);
+inline constexpr int kStagedQueryChunkRows = 128;
+bool supports_staged_tiled(const Spec& spec);
 void prepare_custom(Execution& execution);
 cudaError_t launch_custom(Execution& execution);
 void destroy_custom(Execution& execution) noexcept;
@@ -118,6 +123,11 @@ cudaError_t launch_cublas_f16(Execution& execution);
 void destroy_cublas_f16(Execution& execution) noexcept;
 
 #if defined(APXINF_ATTENTION_FA2)
+bool fa2_packed_gqa_requested(const Spec& spec);
+size_t fa2_packed_gqa_resource_requirements(const Spec&, int);
+void prepare_fa2_packed_gqa(Execution&);
+cudaError_t launch_fa2_packed_gqa(Execution&);
+void destroy_fa2_packed_gqa(Execution&) noexcept;
 size_t fa2_resource_requirements(const Spec& spec, int configuration);
 void prepare_fa2(Execution& execution);
 cudaError_t launch_fa2(Execution& execution);

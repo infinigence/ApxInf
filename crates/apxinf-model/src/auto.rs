@@ -65,7 +65,7 @@ pub struct LoadOptions {
     /// (except CPU backends, which currently require f32).
     pub text_weight_dtype: Option<DType>,
     /// Prompt plus generation capacity for fixed-cache Llama, Qwen3-VL, and
-    /// CUDA Qwen38. None uses 4096 or the smaller checkpoint limit.
+    /// CUDA Qwen38 and Qwen3.6-35B. None uses 4096 or the smaller checkpoint limit.
     pub max_kv_cache_capacity: Option<usize>,
     pub calibration_path: Option<PathBuf>,
     /// For cuda-new, override the recipe directory. None uses the shared
@@ -77,6 +77,8 @@ pub struct LoadOptions {
     /// in place. Some(0) fixes canonical without additional copies.
     pub weight_layout_budget_bytes: Option<usize>,
     /// Qwen38 retained vision-encoder features. None uses 128 MiB / 64 entries;
+    /// Qwen3.6-35B defaults to no feature reuse. Set a positive budget to
+    /// retain features for repeated requests (up to 64 entries).
     /// Some(0) disables caching, including identity readback and hashing.
     pub encoder_cache_budget_bytes: Option<usize>,
     /// Additional named model artifacts that are not embedded in the primary
@@ -629,8 +631,13 @@ impl AutoModel {
         if options.encoder_cache_budget_bytes.is_some()
             && !(matches!(device, Device::Cuda(_))
                 && matches!(
-                    model_name,
-                    "qwen38" | "qwen3_8" | "qwen3_5" | "qwen3_5_text"
+                    family_name(model_name),
+                    "qwen38"
+                        | "qwen3_8"
+                        | "qwen3_5"
+                        | "qwen3_5_text"
+                        | "qwen3_5_moe"
+                        | "qwen3_5_moe_text"
                 ))
         {
             return Err(Error::Other(format!(
@@ -647,7 +654,8 @@ impl AutoModel {
         if let Some(capacity) = options.max_kv_cache_capacity {
             let supported = match model_name {
                 "llama" | "qwen3_vl" | "qwen3vl" => matches!(device, Device::Cpu | Device::Cuda(_)),
-                "qwen38" | "qwen3_8" | "qwen3_5" | "qwen3_5_text" => {
+                "qwen38" | "qwen3_8" | "qwen3_5" | "qwen3_5_text"
+                | "qwen3_5_moe" | "qwen3_5_moe_text" => {
                     matches!(device, Device::Cuda(_))
                 }
                 _ => false,
@@ -1069,7 +1077,7 @@ fn supports_model_variant(model_name: &str, device: Device) -> bool {
     matches!(
         family_name(model_name),
         "pi05"
-            | "qwen38"
+            | "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen38"
             | "qwen3_8"
             | "qwen3_5"
             | "qwen3_5_text"
@@ -1109,6 +1117,43 @@ fn supports_model_variant(model_name: &str, device: Device) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kv_capacity_admits_dense_and_moe_models_before_loading() {
+        // Zero must reach the shared capacity check, without requiring CUDA
+        // or opening a checkpoint. A second family guard would reject it first.
+        for name in [
+            "llama",
+            "qwen3_vl",
+            "qwen3vl",
+            "qwen38",
+            "qwen3_8",
+            "qwen3_5",
+            "qwen3_5_text",
+            "qwen3_5_moe",
+            "qwen3_5_moe_text",
+        ] {
+            let options = LoadOptions {
+                model_name: Some(name.into()),
+                max_kv_cache_capacity: Some(0),
+                ..Default::default()
+            };
+            for device in [Device::Cpu, Device::Cuda(0)] {
+                let supported = matches!(device, Device::Cuda(_))
+                    || matches!(name, "llama" | "qwen3_vl" | "qwen3vl");
+                let expected = if supported {
+                    "max_kv_cache_capacity must be positive"
+                } else {
+                    "does not support max_kv_cache_capacity"
+                };
+                let error = AutoModel::load_model(device, "missing-checkpoint", &options)
+                    .err()
+                    .unwrap()
+                    .to_string();
+                assert!(error.contains(expected), "{name} {device:?}: {error}");
+            }
+        }
+    }
 
     #[test]
     fn encoder_cache_option_rejects_unsupported_families_and_devices() {

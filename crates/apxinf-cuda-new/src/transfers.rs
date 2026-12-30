@@ -1,5 +1,7 @@
 //! Safe CUDA tensor transfers and bounds-checked device copy primitives.
 
+use std::sync::{Arc, Mutex, OnceLock};
+
 use apxinf_core::{DType, Device, Error, Result, Shape, Storage, Tensor};
 
 use crate::CudaBuffer;
@@ -112,6 +114,161 @@ fn fixed_copy_parts<'a>(
         .ok_or_else(|| Error::Other("expected CUDA storage".into()))?
         .ptr();
     Ok((device_id, bytes, destination_ptr))
+}
+
+/// Upload an owned CPU tensor on the context stream and wait for completion.
+///
+/// Ownership keeps temporary host bytes alive until DMA finishes. This is a
+/// conservative, synchronous host boundary, not a capture-safe async staging
+/// API. It rejects CUDA Graph capture before allocating or submitting work.
+/// Existing default-stream transfer functions keep their original behavior.
+pub fn to_cuda_on_stream(ctx: &crate::CudaContext, source: Tensor) -> Result<Tensor> {
+    if source.device() != Device::Cpu {
+        return Err(Error::Other("copy source must be a CPU tensor".into()));
+    }
+    ensure_upload_outside_capture(ctx)?;
+    let bytes = source.storage().as_cpu()
+        .ok_or_else(|| Error::Other("expected CPU storage".into()))?.len();
+    let buffer = CudaBuffer::alloc(bytes, ctx.device_id()).map_err(Error::Cuda)?;
+    let destination = buffer.into_tensor(source.shape().clone(), source.dtype());
+    copy_cpu_to_cuda_on_stream(ctx, source, &destination)?;
+    Ok(destination)
+}
+
+// Keep the stream alive as well as both ends of an unconfirmed DMA, even
+// if its context is torn down. Never synchronize CUDA while holding the lock.
+struct PendingUpload {
+    stream: Arc<crate::CudaStream>,
+    _host: Vec<u8>,
+    _device: CudaBuffer,
+}
+
+static PENDING_UPLOADS: OnceLock<Mutex<Vec<PendingUpload>>> = OnceLock::new();
+
+fn retain_upload(upload: PendingUpload) {
+    PENDING_UPLOADS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(upload);
+}
+
+// On the next upload, also retry streams left behind by a destroyed context.
+// A failure on a different stream must not block a healthy context.
+pub(crate) fn retry_uploads(
+    ctx: &crate::CudaContext,
+    retry_device: bool,
+) -> std::result::Result<(), String> {
+    let Some(queue) = PENDING_UPLOADS.get() else {
+        return Ok(());
+    };
+    let pending: Vec<_> = {
+        let mut uploads = queue.lock().unwrap_or_else(|e| e.into_inner());
+        uploads
+            .extract_if(.., |upload| {
+                std::ptr::eq(upload.stream.as_ref(), ctx.stream())
+                    || (retry_device && upload.stream.device() == ctx.device_id())
+            })
+            .collect()
+    };
+    let mut result = Ok(());
+    for upload in pending {
+        if let Err(error) = upload.stream.synchronize() {
+            if std::ptr::eq(upload.stream.as_ref(), ctx.stream()) {
+                result = Err(error);
+            }
+            retain_upload(upload);
+        }
+    }
+    result
+}
+
+// A submit error can report earlier asynchronous work. Only a completed
+// stream fence proves it is safe to drop either owner.
+fn finish_upload<T>(
+    owners: T,
+    submitted: std::result::Result<(), String>,
+    fence: std::result::Result<(), String>,
+    retain: impl FnOnce(T),
+) -> Result<()> {
+    if fence.is_err() {
+        retain(owners);
+    }
+    submitted.and(fence).map_err(Error::Cuda)
+}
+
+/// Copy owned CPU staging into fixed CUDA storage on the context stream.
+///
+/// Prior writes/reads, this H2D, and subsequent kernels share stream order.
+/// This function waits for that stream before dropping the CPU source or
+/// returning success. An unconfirmed copy retains both owners until the
+/// stream can be drained. Capture is explicitly unsupported; callers must upload
+/// changing inputs outside capture, then capture only device-side consumers.
+pub fn copy_cpu_to_cuda_on_stream(
+    ctx: &crate::CudaContext,
+    source: Tensor,
+    destination: &Tensor,
+) -> Result<()> {
+    validate_cpu_upload(&source, destination, ctx.device_id())?;
+    ensure_upload_outside_capture(ctx)?;
+    let destination = CudaBuffer::from_tensor(destination).map_err(Error::Cuda)?;
+    let bytes = source.into_cpu_bytes()?;
+    if bytes.len() != destination.len() {
+        return Err(Error::Other(
+            "fixed CUDA input storage length mismatch".into(),
+        ));
+    }
+    retry_uploads(ctx, true).map_err(Error::Cuda)?;
+    let submitted = ctx.stream().with_current_device(|| unsafe {
+        ffi::check_cuda(ffi::cudaMemcpyAsync(
+            destination.ptr(),
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            ffi::cudaMemcpyKind::cudaMemcpyHostToDevice,
+            ctx.stream().handle(),
+        ))
+    });
+    finish_upload(
+        (bytes, destination),
+        submitted,
+        ctx.stream().synchronize(),
+        |(host, device)| {
+            retain_upload(PendingUpload {
+                stream: ctx.shared_stream(),
+                _host: host,
+                _device: device,
+            })
+        },
+    )
+}
+
+fn validate_cpu_upload(source: &Tensor, destination: &Tensor, device_id: usize) -> Result<()> {
+    if source.device() != Device::Cpu {
+        return Err(Error::Other("copy source must be a CPU tensor".into()));
+    }
+    if destination.device() != Device::Cuda(device_id) {
+        return Err(Error::Other("fixed CUDA copy destination does not match context device".into()));
+    }
+    if source.shape() != destination.shape() || source.dtype() != destination.dtype() {
+        return Err(Error::Other("fixed CUDA input shape/dtype mismatch".into()));
+    }
+    Ok(())
+}
+
+fn ensure_upload_outside_capture(ctx: &crate::CudaContext) -> Result<()> {
+    if crate::workspace::is_capturing() {
+        return Err(Error::Other("owned CPU upload is not supported during CUDA Graph capture; upload before capture".into()));
+    }
+    // Also recognize captures started through a caller's raw CUDA interface,
+    // outside the Rust capture-retention boundary. CUDA enum ABI is int32.
+    let mut capture_status = 0i32;
+    ctx.stream().with_current_device(|| unsafe {
+        ffi::check_cuda(ffi::cudaStreamIsCapturing(ctx.stream().handle(), &mut capture_status))
+    }).map_err(Error::Cuda)?;
+    if capture_status != 0 {
+        return Err(Error::Other("owned CPU upload is not supported during CUDA Graph capture; upload before capture".into()));
+    }
+    Ok(())
 }
 
 /// Copy a shape-identical CUDA tensor into stable-address CUDA storage on the
@@ -420,4 +577,85 @@ pub(crate) fn copy_device_to_host(
         ))?;
     }
     Ok(destination)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_cpu_upload;
+    use apxinf_core::storage::GpuStorageHandle;
+    use apxinf_core::{DType, Device, Shape, Storage, Tensor};
+
+    #[test]
+    fn upload_owners_survive_only_unconfirmed_fences() {
+        let mut held = Vec::new();
+        for submit_ok in [true, false] {
+            for fence_ok in [true, false] {
+                let owners = std::sync::Arc::new(());
+                let result = super::finish_upload(
+                    owners.clone(),
+                    submit_ok.then_some(()).ok_or_else(|| "submit".into()),
+                    fence_ok.then_some(()).ok_or_else(|| "sync".into()),
+                    |pair| held.push(pair),
+                );
+                assert_eq!(result.is_ok(), submit_ok && fence_ok);
+                assert_eq!(
+                    std::sync::Arc::strong_count(&owners),
+                    if fence_ok { 1 } else { 2 }
+                );
+                if let Some(pair) = held.pop() {
+                    super::finish_upload(pair, Ok(()), Ok(()), |_| panic!("already drained"))
+                        .unwrap();
+                    assert_eq!(std::sync::Arc::strong_count(&owners), 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn recovered_stream_releases_pending_upload() {
+        let _guard = crate::CUDA_TEST_LOCK.lock().unwrap();
+        let ctx = crate::CudaContext::new(0).unwrap();
+        let buffer = crate::CudaBuffer::alloc(8, 0).unwrap();
+        // Inject an unconfirmed fence without poisoning the CUDA context.
+        let pending = super::PendingUpload {
+            stream: ctx.shared_stream(),
+            _host: vec![0; 8],
+            _device: buffer.clone(),
+        };
+        let result =
+            super::finish_upload(pending, Ok(()), Err("sync".into()), super::retain_upload);
+        assert!(result.is_err());
+        assert!(!buffer.is_uniquely_owned());
+        ctx.synchronize().unwrap();
+        assert!(buffer.is_uniquely_owned());
+    }
+
+    // Empty CUDA metadata has no allocation to dereference or release. These
+    // validation tests call no CUDA APIs and require no GPU context.
+    fn empty_cuda(device: usize, shape: Vec<usize>, dtype: DType) -> Tensor {
+        Tensor::from_raw_parts(
+            Shape::new(shape), dtype, Device::Cuda(device),
+            Storage::Gpu {
+                device: Device::Cuda(device),
+                handle: GpuStorageHandle { ptr: 0, len: 0, _prevent_leak: None },
+            },
+        )
+    }
+
+    #[test]
+    fn ctx_upload_validates_cpu_shape_dtype_and_context_device_without_cuda() {
+        let source = Tensor::from_i32(vec![0], &[]).unwrap();
+        let destination = empty_cuda(0, vec![0], DType::I32);
+        validate_cpu_upload(&source, &destination, 0).unwrap();
+        assert!(validate_cpu_upload(&source, &destination, 1).unwrap_err()
+            .to_string().contains("context device"));
+        assert!(validate_cpu_upload(&source, &empty_cuda(0, vec![0, 1], DType::I32), 0)
+            .unwrap_err().to_string().contains("shape/dtype"));
+        assert!(validate_cpu_upload(&source, &empty_cuda(0, vec![0], DType::F32), 0)
+            .unwrap_err().to_string().contains("shape/dtype"));
+        assert!(validate_cpu_upload(&destination, &destination, 0).unwrap_err()
+            .to_string().contains("CPU tensor"));
+        assert!(validate_cpu_upload(&source, &source, 0).unwrap_err()
+            .to_string().contains("context device"));
+    }
 }

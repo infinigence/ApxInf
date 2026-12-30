@@ -268,3 +268,16 @@ device_work_abi! {
         bindings: *const RmsPrecomputedBindings,
     ) -> i32;
 }
+
+device_work_abi! {
+    pub(crate) fn apxinf_rope_partial_f16(
+        data: *mut c_void,
+        positions: *const c_void,
+        tokens: i64,
+        heads: i64,
+        head_dim: i64,
+        rotary_dim: i64,
+        theta: f32,
+        stream: CudaStream,
+    ) -> i32;
+}

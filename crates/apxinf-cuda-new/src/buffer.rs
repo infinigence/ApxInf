@@ -8,7 +8,7 @@ use apxinf_core::{DType, Device, Shape, Tensor};
 
 use crate::ffi;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CudaDeviceAddress {
     ptr: *mut c_void,
     len: usize,
@@ -63,6 +63,18 @@ unsafe impl Send for CudaBuffer {}
 unsafe impl Sync for CudaBuffer {}
 
 impl CudaBuffer {
+    /// True only for a standalone allocation held solely by this buffer.
+    /// Clones, tensor handles and slices all retain the backing allocation.
+    /// The caller is still responsible for stream ordering before reuse.
+    pub fn is_uniquely_owned(&self) -> bool {
+        // A direct allocation holds two references, one for each owner field.
+        // Workspace leases and custom owners have different lifetime rules.
+        self.owner.is::<CudaAllocation>()
+            && Arc::ptr_eq(&self.owner, &self.retained_owner)
+            && Arc::strong_count(&self.owner) == 2
+            && Arc::weak_count(&self.owner) == 0
+    }
+
     /// Stable allocation owner, including buffers wrapped into tensor handles.
     pub(crate) fn allocation_owner(&self) -> &Arc<dyn std::any::Any + Send + Sync> {
         let mut owner = &self.owner;
@@ -350,6 +362,11 @@ impl CudaBuffer {
             ))?;
         }
         Ok(())
+    }
+
+    /// Fill the entire allocation on the given stream.
+    pub fn fill_async(&self, value: u8, stream: &crate::CudaStream) -> Result<(), String> {
+        self.memset_async(i32::from(value), self.len(), stream)
     }
 
     /// Fill the first `num_bytes` with `value` on `stream`.
@@ -844,6 +861,22 @@ impl Drop for HostMappedBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allocation_reuse_waits_for_tensor_clones_and_views() {
+        let _guard = crate::CUDA_TEST_LOCK.lock().unwrap();
+        let buffer = CudaBuffer::alloc(8, 0).unwrap();
+        assert!(buffer.is_uniquely_owned());
+        let tensor = buffer.as_tensor(Shape::new(vec![2]), DType::I32).unwrap();
+        let clone = tensor.clone();
+        drop(tensor);
+        assert!(!buffer.is_uniquely_owned());
+        let slice = CudaBuffer::from_tensor(&clone).unwrap().view(4, 4).unwrap();
+        drop(clone);
+        assert!(!buffer.is_uniquely_owned());
+        drop(slice);
+        assert!(buffer.is_uniquely_owned());
+    }
 
     #[test]
     fn stream_ordered_host_copies_observe_prior_work() {

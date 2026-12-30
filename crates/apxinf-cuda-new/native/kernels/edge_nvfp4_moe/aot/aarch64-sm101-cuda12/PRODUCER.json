@@ -1,0 +1,11 @@
+{
+  "source_repository": "NVIDIA/TensorRT-Edge-LLM",
+  "source_commit": "1231d6415ce38d0b2f20b3308ac24e58ec4100a8",
+  "source_tree_clean": true,
+  "architecture": "sm_101a",
+  "cuda": "12.8",
+  "precision": "FP16 FC2 output and homogeneous FP16 MTP grouped GEMM; FP32 accumulation",
+  "sha256": "9542e8088e23db7d48160062beaf4970555e8bf6c469cbf2ed9826ed42e2eb17",
+  "generator": "../../generate_sm101_fp16_aot.sh",
+  "links": "CUDA dialect runtime shim supplied by existing Edge MoE archive"
+}

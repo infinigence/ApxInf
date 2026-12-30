@@ -5,13 +5,17 @@ mod gates;
 mod kv_cache_attention;
 mod segmented_attention;
 mod softmax;
+mod scalar_order;
 
 pub use attention::attention;
+pub use scalar_order::kv_cache_attention_scalar_order;
 pub use contracts::{
     AttentionArgs, AttentionInput, AttentionMask, AttentionNumerics, AttentionPolicy,
 };
 pub use gates::{
     OutputGateArgs, OutputGateNumerics, OutputGateSource, apply_output_gate, split_query_and_gate,
+    apply_output_gate_quantized, split_query_and_gate_norm,
+    projected_query_norm, projected_gate_quantize,
 };
 pub use kv_cache_attention::{
     KvCacheAttentionArgs, KvCacheDecodeMeta, KvCacheDecodePositions, decode_attention,

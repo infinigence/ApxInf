@@ -51,7 +51,7 @@ extern "C" apxinf_status_t apxinf_sha256_tree(apxinf_runtime_t runtime, void* st
   });
 }
 
-extern "C" apxinf_status_t apxinf_tensor_nonfinite(apxinf_runtime_t runtime, void* stream,
+static apxinf_status_t check_nonfinite(bool fp16, apxinf_runtime_t runtime, void* stream,
     const void* input, size_t elements, int element_bytes, void* flag) {
   return apxinf::framework::abi_boundary([&] {
     require(runtime && input && elements && flag && (element_bytes == 2 || element_bytes == 4),
@@ -62,7 +62,10 @@ extern "C" apxinf_status_t apxinf_tensor_nonfinite(apxinf_runtime_t runtime, voi
     check_cuda(cudaMemsetAsync(flag, 0, sizeof(uint32_t), cuda_stream));
     constexpr size_t threads = 256;
     const int blocks = static_cast<int>(std::min<size_t>((elements - 1) / threads + 1, 1024));
-    if (element_bytes == 2) {
+    if (fp16) {
+      kernels::flag_nonfinite<2, true><<<blocks, threads, 0, cuda_stream>>>(
+          static_cast<const uint8_t*>(input), elements, static_cast<uint32_t*>(flag));
+    } else if (element_bytes == 2) {
       kernels::flag_nonfinite<2><<<blocks, threads, 0, cuda_stream>>>(
           static_cast<const uint8_t*>(input), elements, static_cast<uint32_t*>(flag));
     } else {
@@ -71,4 +74,14 @@ extern "C" apxinf_status_t apxinf_tensor_nonfinite(apxinf_runtime_t runtime, voi
     }
     check_cuda(cudaGetLastError());
   });
+}
+
+extern "C" apxinf_status_t apxinf_tensor_nonfinite(apxinf_runtime_t runtime, void* stream,
+    const void* input, size_t elements, int element_bytes, void* flag) {
+  return check_nonfinite(false, runtime, stream, input, elements, element_bytes, flag);
+}
+
+extern "C" apxinf_status_t apxinf_tensor_nonfinite_f16(apxinf_runtime_t runtime, void* stream,
+    const void* input, size_t elements, void* flag) {
+  return check_nonfinite(true, runtime, stream, input, elements, 2, flag);
 }
