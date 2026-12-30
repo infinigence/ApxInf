@@ -250,6 +250,15 @@ impl Tensor {
 
     // ── CPU data access ─────────────────────────────────────────────
 
+    /// Take ownership of the original host allocation without copying its bytes.
+    pub fn into_cpu_bytes(self) -> Result<Vec<u8>> {
+        self.ensure_cpu()?;
+        match self.storage {
+            Storage::Cpu(bytes) => Ok(bytes),
+            _ => Err(Error::Other("CPU tensor does not contain host storage".into())),
+        }
+    }
+
     /// Mutably borrow CPU data without changing the tensor's shape, dtype or storage.
     pub fn as_cpu_bytes_mut(&mut self) -> Result<&mut [u8]> {
         self.ensure_cpu()?;

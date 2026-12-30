@@ -1,5 +1,7 @@
 //! Safe CUDA tensor transfers and bounds-checked device copy primitives.
 
+use std::sync::{Arc, Mutex, OnceLock};
+
 use apxinf_core::{DType, Device, Error, Result, Shape, Storage, Tensor};
 
 use crate::CudaBuffer;
@@ -133,13 +135,74 @@ pub fn to_cuda_on_stream(ctx: &crate::CudaContext, source: Tensor) -> Result<Ten
     Ok(destination)
 }
 
+// Keep the stream alive as well as both ends of an unconfirmed DMA, even
+// if its context is torn down. Never synchronize CUDA while holding the lock.
+struct PendingUpload {
+    stream: Arc<crate::CudaStream>,
+    _host: Vec<u8>,
+    _device: CudaBuffer,
+}
+
+static PENDING_UPLOADS: OnceLock<Mutex<Vec<PendingUpload>>> = OnceLock::new();
+
+fn retain_upload(upload: PendingUpload) {
+    PENDING_UPLOADS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(upload);
+}
+
+// On the next upload, also retry streams left behind by a destroyed context.
+// A failure on a different stream must not block a healthy context.
+pub(crate) fn retry_uploads(
+    ctx: &crate::CudaContext,
+    retry_device: bool,
+) -> std::result::Result<(), String> {
+    let Some(queue) = PENDING_UPLOADS.get() else {
+        return Ok(());
+    };
+    let pending: Vec<_> = {
+        let mut uploads = queue.lock().unwrap_or_else(|e| e.into_inner());
+        uploads
+            .extract_if(.., |upload| {
+                std::ptr::eq(upload.stream.as_ref(), ctx.stream())
+                    || (retry_device && upload.stream.device() == ctx.device_id())
+            })
+            .collect()
+    };
+    let mut result = Ok(());
+    for upload in pending {
+        if let Err(error) = upload.stream.synchronize() {
+            if std::ptr::eq(upload.stream.as_ref(), ctx.stream()) {
+                result = Err(error);
+            }
+            retain_upload(upload);
+        }
+    }
+    result
+}
+
+// A submit error can report earlier asynchronous work. Only a completed
+// stream fence proves it is safe to drop either owner.
+fn finish_upload<T>(
+    owners: T,
+    submitted: std::result::Result<(), String>,
+    fence: std::result::Result<(), String>,
+    retain: impl FnOnce(T),
+) -> Result<()> {
+    if fence.is_err() {
+        retain(owners);
+    }
+    submitted.and(fence).map_err(Error::Cuda)
+}
+
 /// Copy owned CPU staging into fixed CUDA storage on the context stream.
 ///
 /// Prior writes/reads, this H2D, and subsequent kernels share stream order.
 /// This function waits for that stream before dropping the CPU source or
-/// returning success. On a submission/completion error it conservatively
-/// retains both source and destination owners: an error cannot prove pending
-/// DMA has stopped. Capture is explicitly unsupported; callers must upload
+/// returning success. An unconfirmed copy retains both owners until the
+/// stream can be drained. Capture is explicitly unsupported; callers must upload
 /// changing inputs outside capture, then capture only device-side consumers.
 pub fn copy_cpu_to_cuda_on_stream(
     ctx: &crate::CudaContext,
@@ -149,24 +212,34 @@ pub fn copy_cpu_to_cuda_on_stream(
     validate_cpu_upload(&source, destination, ctx.device_id())?;
     ensure_upload_outside_capture(ctx)?;
     let destination = CudaBuffer::from_tensor(destination).map_err(Error::Cuda)?;
-    let bytes = source.storage().as_cpu()
-        .ok_or_else(|| Error::Other("expected CPU storage".into()))?;
+    let bytes = source.into_cpu_bytes()?;
     if bytes.len() != destination.len() {
-        return Err(Error::Other("fixed CUDA input storage length mismatch".into()));
+        return Err(Error::Other(
+            "fixed CUDA input storage length mismatch".into(),
+        ));
     }
+    retry_uploads(ctx, true).map_err(Error::Cuda)?;
     let submitted = ctx.stream().with_current_device(|| unsafe {
         ffi::check_cuda(ffi::cudaMemcpyAsync(
-            destination.ptr(), bytes.as_ptr().cast(), bytes.len(),
-            ffi::cudaMemcpyKind::cudaMemcpyHostToDevice, ctx.stream().handle(),
+            destination.ptr(),
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            ffi::cudaMemcpyKind::cudaMemcpyHostToDevice,
+            ctx.stream().handle(),
         ))
     });
-    if let Err(error) = submitted.and_then(|()| ctx.synchronize()) {
-        // A CUDA error can describe earlier asynchronous work. Do not infer
-        // from it that this copy did not queue or may no longer access memory.
-        std::mem::forget((source, destination));
-        return Err(Error::Cuda(error));
-    }
-    Ok(())
+    finish_upload(
+        (bytes, destination),
+        submitted,
+        ctx.stream().synchronize(),
+        |(host, device)| {
+            retain_upload(PendingUpload {
+                stream: ctx.shared_stream(),
+                _host: host,
+                _device: device,
+            })
+        },
+    )
 }
 
 fn validate_cpu_upload(source: &Tensor, destination: &Tensor, device_id: usize) -> Result<()> {
@@ -248,64 +321,6 @@ pub fn copy_cuda_to_cuda(
             ))
         })
         .map_err(Error::Cuda)
-}
-
-/// Copy a contiguous CUDA matrix into a column range of another row-major
-/// CUDA matrix. Source and destination must share row count, dtype and device.
-///
-/// This is used by native MTP fusion to form
-/// `[normalized_embedding, normalized_target_hidden]` without staging either
-/// half on the host.
-pub fn copy_cuda_columns(
-    ctx: &crate::CudaContext,
-    source: &Tensor,
-    destination: &Tensor,
-    destination_column: usize,
-) -> Result<()> {
-    let source_dims = source.shape().dims();
-    let destination_dims = destination.shape().dims();
-    if source_dims.len() != 2
-        || destination_dims.len() != 2
-        || source_dims[0] != destination_dims[0]
-        || source.dtype() != destination.dtype()
-        || source.device() != destination.device()
-        || source.device() != Device::Cuda(ctx.device_id())
-        || destination_column
-            .checked_add(source_dims[1])
-            .is_none_or(|end| end > destination_dims[1])
-    {
-        return Err(Error::Other(
-            "CUDA column copy requires compatible row-major matrices".into(),
-        ));
-    }
-    let element = source.dtype().size_in_bytes();
-    let width = source_dims[1]
-        .checked_mul(element)
-        .ok_or_else(|| Error::Other("CUDA column-copy width overflow".into()))?;
-    let source_pitch = width;
-    let destination_pitch = destination_dims[1]
-        .checked_mul(element)
-        .ok_or_else(|| Error::Other("CUDA column-copy pitch overflow".into()))?;
-    let source = CudaBuffer::from_tensor(source).map_err(Error::Cuda)?;
-    let destination = CudaBuffer::from_tensor(destination).map_err(Error::Cuda)?;
-    unsafe {
-        ffi::check_cuda(ffi::cudaMemcpy2DAsync(
-            destination
-                .address()
-                .ptr()
-                .cast::<u8>()
-                .add(destination_column * element)
-                .cast(),
-            destination_pitch,
-            source.address().ptr(),
-            source_pitch,
-            width,
-            source_dims[0],
-            ffi::cudaMemcpyKind::cudaMemcpyDeviceToDevice,
-            ctx.stream().handle(),
-        ))
-        .map_err(Error::Cuda)
-    }
 }
 
 /// Transfer a CUDA tensor back to CPU.
@@ -569,6 +584,51 @@ mod tests {
     use super::validate_cpu_upload;
     use apxinf_core::storage::GpuStorageHandle;
     use apxinf_core::{DType, Device, Shape, Storage, Tensor};
+
+    #[test]
+    fn upload_owners_survive_only_unconfirmed_fences() {
+        let mut held = Vec::new();
+        for submit_ok in [true, false] {
+            for fence_ok in [true, false] {
+                let owners = std::sync::Arc::new(());
+                let result = super::finish_upload(
+                    owners.clone(),
+                    submit_ok.then_some(()).ok_or_else(|| "submit".into()),
+                    fence_ok.then_some(()).ok_or_else(|| "sync".into()),
+                    |pair| held.push(pair),
+                );
+                assert_eq!(result.is_ok(), submit_ok && fence_ok);
+                assert_eq!(
+                    std::sync::Arc::strong_count(&owners),
+                    if fence_ok { 1 } else { 2 }
+                );
+                if let Some(pair) = held.pop() {
+                    super::finish_upload(pair, Ok(()), Ok(()), |_| panic!("already drained"))
+                        .unwrap();
+                    assert_eq!(std::sync::Arc::strong_count(&owners), 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn recovered_stream_releases_pending_upload() {
+        let _guard = crate::CUDA_TEST_LOCK.lock().unwrap();
+        let ctx = crate::CudaContext::new(0).unwrap();
+        let buffer = crate::CudaBuffer::alloc(8, 0).unwrap();
+        // Inject an unconfirmed fence without poisoning the CUDA context.
+        let pending = super::PendingUpload {
+            stream: ctx.shared_stream(),
+            _host: vec![0; 8],
+            _device: buffer.clone(),
+        };
+        let result =
+            super::finish_upload(pending, Ok(()), Err("sync".into()), super::retain_upload);
+        assert!(result.is_err());
+        assert!(!buffer.is_uniquely_owned());
+        ctx.synchronize().unwrap();
+        assert!(buffer.is_uniquely_owned());
+    }
 
     // Empty CUDA metadata has no allocation to dereference or release. These
     // validation tests call no CUDA APIs and require no GPU context.

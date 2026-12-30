@@ -274,7 +274,8 @@ impl CudaContext {
     }
 
     pub fn synchronize(&self) -> Result<(), String> {
-        self.stream.synchronize()
+        self.stream.synchronize()?;
+        crate::transfers::retry_uploads(self, false)
     }
 
     /// Free and total device memory, in bytes.
@@ -315,6 +316,7 @@ impl CudaContext {
 
 impl Drop for CudaContext {
     fn drop(&mut self) {
+        let _ = crate::transfers::retry_uploads(self, false);
         unsafe { crate::ffi::abi::runtime::apxinf_runtime_destroy(self.runtime) }
     }
 }
