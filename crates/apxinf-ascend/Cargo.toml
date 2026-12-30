@@ -8,6 +8,9 @@ license = "Apache-2.0"
 910b-selective-int8 = []
 950-bf16 = []
 910b-bf16 = []
+# MXFP4 W4A4 whole-network build (CATLASS GEMM + MX quant kernels).
+# Mutually exclusive with 950-bf16: each precision gets its own backbone.
+950-mxfp4 = []
 
 [dependencies]
 apxinf-core = { path = "../apxinf-core" }

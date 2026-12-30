@@ -31,6 +31,7 @@ pub fn acl_dtype(dtype: DType) -> aclnn::aclDataType {
         DType::I64 => aclnn::aclDataType::ACL_INT64,
         DType::F8E4M3 => aclnn::aclDataType::ACL_FLOAT8_E4M3FN,
         DType::E2M1Pair => aclnn::aclDataType::ACL_FLOAT4_E2M1,
+        DType::E8M0 => aclnn::aclDataType::ACL_FLOAT8_E8M0,
     }
 }
 
@@ -51,6 +52,40 @@ impl AclTensor {
         let strides: Vec<i64> = shape.strides().iter().map(|&s| s as i64).collect();
         let acl_dt = acl_dtype(dtype);
 
+        let raw = unsafe {
+            aclnn::aclCreateTensor(
+                dims.as_ptr(),
+                dims.len() as u64,
+                acl_dt,
+                strides.as_ptr(),
+                0,
+                aclnn::aclFormat::ACL_FORMAT_ND,
+                ptr::null(),
+                0,
+                ptr as *mut c_void,
+            )
+        };
+        Self { raw }
+    }
+
+    /// Create an aclTensor whose ACL view shape differs from the tensor's
+    /// physical shape (row-major strides over the given `dims`).
+    ///
+    /// Needed by the MXFP4 path: `aclnnDynamicMxQuant` declares its FLOAT4_E2M1
+    /// output with the *logical* `[M, K]` shape while the backing tensor stores
+    /// packed `[M, K/2]` bytes, and `aclnnQuantMatmulV5`'s MX path declares
+    /// `[2M, ...]` views over `[M, ...]`-payload buffers.
+    pub fn from_device_with_dims(ptr: usize, dims: &[i64], dtype: DType) -> Self {
+        let strides: Vec<i64> = {
+            let mut acc = 1i64;
+            let mut s = vec![0i64; dims.len()];
+            for i in (0..dims.len()).rev() {
+                s[i] = acc;
+                acc = acc.wrapping_mul(dims[i]);
+            }
+            s
+        };
+        let acl_dt = acl_dtype(dtype);
         let raw = unsafe {
             aclnn::aclCreateTensor(
                 dims.as_ptr(),
@@ -100,7 +135,7 @@ impl AclTensor {
         Self { raw }
     }
 
-    #[cfg(any(feature = "910b-selective-int8", feature = "950-bf16"))]
+    #[cfg(any(feature = "910b-selective-int8", feature = "950-bf16", feature = "950-mxfp4"))]
     // Physical [N,K], logical [K,N] for transposed-B GEMM.
     pub fn from_device_transposed_2d(ptr: usize, k: usize, n: usize, dtype: DType) -> Self {
         let dims = [k as i64, n as i64];
@@ -122,7 +157,7 @@ impl AclTensor {
         Self { raw }
     }
 
-    #[cfg(any(feature = "910b-selective-int8", feature = "950-bf16"))]
+    #[cfg(any(feature = "910b-selective-int8", feature = "950-bf16", feature = "950-mxfp4"))]
     pub fn from_device_nz_i8(ptr: usize, k: usize, n: usize) -> Self {
         let dims = [k as i64, n as i64];
         let strides = [n as i64, 1];
@@ -143,7 +178,7 @@ impl AclTensor {
         Self { raw }
     }
 
-    #[cfg(any(feature = "910b-selective-int8", feature = "950-bf16"))]
+    #[cfg(any(feature = "910b-selective-int8", feature = "950-bf16", feature = "950-mxfp4"))]
     pub fn from_device_nz_bf16(ptr: usize, k: usize, n: usize) -> Self {
         let dims = [k as i64, n as i64];
         let strides = [n as i64, 1];

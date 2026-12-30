@@ -7,18 +7,21 @@ mod accelerator;
         feature = "ascend-910b-bf16",
         feature = "ascend-910b-selective-int8",
         feature = "ascend-950-bf16",
-        feature = "ascend-950-fp8"
+        feature = "ascend-950-fp8",
+        feature = "ascend-950-mxfp4"
     ))
 ))]
 compile_error!(
-    "Select one of ascend-910b-bf16, ascend-910b-selective-int8, ascend-950-bf16 or ascend-950-fp8"
+    "Select one of ascend-910b-bf16, ascend-910b-selective-int8, ascend-950-bf16, \
+     ascend-950-fp8 or ascend-950-mxfp4"
 );
 
 #[cfg(any(
     feature = "ascend-910b-bf16",
     feature = "ascend-910b-selective-int8",
     feature = "ascend-950-bf16",
-    feature = "ascend-950-fp8"
+    feature = "ascend-950-fp8",
+    feature = "ascend-950-mxfp4"
 ))]
 pub mod ascend_pi05;
 pub mod auto;

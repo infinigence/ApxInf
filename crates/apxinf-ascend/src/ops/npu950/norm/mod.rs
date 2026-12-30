@@ -319,7 +319,7 @@ pub fn layer_norm(ctx: &AscendNewContext, args: LayerNormArgs<'_>) -> Result<()>
 /// Adaptive RMS norm: split norm_style into scale + shift, then
 /// `normalized = rms_norm(input) * scale + shift`.
 pub fn adaptive_rms_norm(ctx: &AscendNewContext, args: AdaptiveRmsNormArgs<'_>) -> Result<()> {
-    #[cfg(feature = "950-bf16")]
+    #[cfg(any(feature = "950-bf16", feature = "950-mxfp4"))]
     if super::fusions::try_adarms(ctx, args.input, args.norm_style, args.normalized, args.eps)? { return Ok(()); }
 
     let stream = ctx.raw_stream();
@@ -456,7 +456,7 @@ pub fn adaptive_rms_norm_cast(
     args: AdaptiveRmsNormArgs<'_>,
     codes: &mut Tensor,
 ) -> Result<()> {
-    #[cfg(feature = "950-bf16")]
+    #[cfg(any(feature = "950-bf16", feature = "950-mxfp4"))]
     if super::fusions::try_adarms_cast_codes(
         ctx,
         args.input,
@@ -641,7 +641,7 @@ pub fn bias_residual_rms_norm(ctx: &AscendNewContext, args: BiasResidualRmsNormA
 
 /// Bias + residual + Layer norm.
 pub fn bias_residual_layer_norm(ctx: &AscendNewContext, args: BiasResidualLayerNormArgs<'_>) -> Result<()> {
-    #[cfg(feature = "950-bf16")]
+    #[cfg(any(feature = "950-bf16", feature = "950-mxfp4"))]
     if args.input.dtype() == DType::BF16 { return add_layer_norm_910b(ctx, args); }
 
     // Step 1: hidden = (input + bias) + residual (reuse bias_residual)
@@ -653,7 +653,7 @@ pub fn bias_residual_layer_norm(ctx: &AscendNewContext, args: BiasResidualLayerN
 
 /// AdaGate residual: `hidden = input * gate_style[2*cols:3*cols] + residual`.
 pub fn ada_gate_residual(ctx: &AscendNewContext, args: AdaGateResidualArgs<'_>) -> Result<()> {
-    #[cfg(feature = "950-bf16")]
+    #[cfg(any(feature = "950-bf16", feature = "950-mxfp4"))]
     if super::fusions::try_gate(ctx, args.input, args.gate_style, args.residual, args.hidden)? { return Ok(()); }
 
     let stream = ctx.raw_stream();
@@ -720,7 +720,7 @@ pub fn ada_gate_residual_rms_norm(
 ) -> Result<()> {
     // iter_4: one fused launch for both steps when the shapes are in contract. The fused kernel
     // writes `hidden` as well, so the two-kernel path below stays as the fallback.
-    #[cfg(feature = "950-bf16")]
+    #[cfg(any(feature = "950-bf16", feature = "950-mxfp4"))]
     if super::fusions::try_adarms_gate(
         ctx,
         args.input,
@@ -752,7 +752,7 @@ pub fn ada_gate_residual_rms_norm_quant(
     codes: &mut Tensor,
     scales: &mut Tensor,
 ) -> Result<()> {
-    #[cfg(feature = "950-bf16")]
+    #[cfg(any(feature = "950-bf16", feature = "950-mxfp4"))]
     if super::fusions::try_adarms_gate_quant(
         ctx,
         args.input,
@@ -788,7 +788,7 @@ pub fn ada_gate_residual_rms_norm_cast(
     args: AdaGateResidualRmsNormArgs<'_>,
     codes: &mut Tensor,
 ) -> Result<()> {
-    #[cfg(feature = "950-bf16")]
+    #[cfg(any(feature = "950-bf16", feature = "950-mxfp4"))]
     if super::fusions::try_adarms_gate_cast(
         ctx,
         args.input,
@@ -824,7 +824,7 @@ pub fn adaptive_rms_norm_cast_codes_only(
     codes: &mut Tensor,
     eps: f32,
 ) -> Result<()> {
-    #[cfg(feature = "950-bf16")]
+    #[cfg(any(feature = "950-bf16", feature = "950-mxfp4"))]
     if super::fusions::try_adarms_cast_codes_only(ctx, input, norm_style, codes, eps)? {
         return Ok(());
     }
@@ -842,7 +842,7 @@ pub fn ada_gate_residual_rms_norm_cast_normalized_only(
     ctx: &AscendNewContext,
     args: AdaGateResidualRmsNormArgs<'_>,
 ) -> Result<()> {
-    #[cfg(feature = "950-bf16")]
+    #[cfg(any(feature = "950-bf16", feature = "950-mxfp4"))]
     if super::fusions::try_adarms_gate_cast_norm(
         ctx,
         args.input,
@@ -864,7 +864,7 @@ pub fn ada_gate_residual_rms_norm_cast_codes_only(
     args: AdaGateResidualRmsNormArgs<'_>,
     codes: &mut Tensor,
 ) -> Result<()> {
-    #[cfg(feature = "950-bf16")]
+    #[cfg(any(feature = "950-bf16", feature = "950-mxfp4"))]
     if super::fusions::try_adarms_gate_cast_codes(
         ctx,
         args.input,
@@ -1045,7 +1045,7 @@ pub fn add_layer_norm(ctx: &AscendNewContext, mut args: AddLayerNormArgs<'_>) ->
     .map_err(|e| Error::Other(format!("add_layer_norm: {e}")))
 }
 
-#[cfg(feature = "950-bf16")]
+#[cfg(any(feature = "950-bf16", feature = "950-mxfp4"))]
 fn add_layer_norm_910b(ctx: &AscendNewContext, args: BiasResidualLayerNormArgs<'_>) -> Result<()> {
     let dtype = args.input.dtype();
     let dims = args.input.shape().dims();
@@ -1072,7 +1072,7 @@ fn add_layer_norm_910b(ctx: &AscendNewContext, args: BiasResidualLayerNormArgs<'
     ).map_err(|e| Error::Other(format!("aclnnAddLayerNorm: {e}")))
 }
 
-#[cfg(feature = "950-bf16")]
+#[cfg(any(feature = "950-bf16", feature = "950-mxfp4"))]
 pub(super) mod native;
 
 // BF16 path: the action prologue's gate+residual+RMSNorm fold.
@@ -1086,13 +1086,13 @@ pub fn try_gate_residual_rms_norm(
     normalized: &Tensor,
     eps: f32,
 ) -> Result<bool> {
-    #[cfg(feature = "950-bf16")]
+    #[cfg(any(feature = "950-bf16", feature = "950-mxfp4"))]
     {
         return super::fusions::try_gate_residual_rms(
             ctx, x, residual, gate, weight, hidden, normalized, eps,
         );
     }
-    #[cfg(not(feature = "950-bf16"))]
+    #[cfg(not(any(feature = "950-bf16", feature = "950-mxfp4")))]
     {
         let _ = (ctx, x, residual, gate, weight, hidden, normalized, eps);
         Ok(false)

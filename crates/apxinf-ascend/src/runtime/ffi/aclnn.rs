@@ -63,6 +63,7 @@ pub enum aclDataType {
     ACL_BOOL = 12,
     ACL_BF16 = 27,
     ACL_FLOAT8_E4M3FN = 36,
+    ACL_FLOAT8_E8M0 = 37,
     ACL_FLOAT4_E2M1 = 40,
 }
 
@@ -1074,7 +1075,7 @@ extern "C" {
         stream: aclrtStream,
     ) -> aclnnStatus;
 
-    #[cfg(any(feature = "910b-selective-int8", feature = "950-bf16"))]
+    #[cfg(any(feature = "910b-selective-int8", feature = "950-bf16", feature = "950-mxfp4"))]
     pub fn aclnnAddmmWeightNzGetWorkspaceSize(
         bias: *const aclTensor,
         a: *const aclTensor,
@@ -1086,7 +1087,7 @@ extern "C" {
         ws: *mut u64,
         exec: *mut *mut aclOpExecutor,
     ) -> aclnnStatus;
-    #[cfg(any(feature = "910b-selective-int8", feature = "950-bf16"))]
+    #[cfg(any(feature = "910b-selective-int8", feature = "950-bf16", feature = "950-mxfp4"))]
     pub fn aclnnAddmmWeightNz(
         ws: *mut c_void,
         size: u64,
@@ -1141,5 +1142,93 @@ extern "C" {
         workspace_size: u64,
         executor: *mut aclOpExecutor,
         stream: aclrtStream,
+    ) -> aclnnStatus;
+}
+
+extern "C" {
+// ---- Operator: aclnnDynamicMxQuant (MXFP4/MXFP8 activation quantization) ----
+//
+// Quantizes BF16/FP16 `x` into packed MX operands with OCP-MX block scales:
+// `yOut` is FLOAT4_E2M1 (or FLOAT8_E4M3FN) declared with the *logical* shape
+// of `x` (the ACL dtype packs two E2M1 values per byte), `mxscaleOut` is
+// FLOAT8_E8M0 with shape `[M, ceil(K/64), 2]` for blocksize 32. Verified on
+// Ascend950PR / CANN 9.1.0: axis=-1, roundMode "round", dstType 40,
+// blocksize 32, scaleAlg 0; codes match a host RTN reference bit-exactly.
+    pub fn aclnnDynamicMxQuantGetWorkspaceSize(
+        x: *const aclTensor,
+        axis: i64,
+        round_mode: *mut c_char,
+        dst_type: i64,
+        blocksize: i64,
+        scale_alg: i64,
+        y_out: *const aclTensor,
+        mxscale_out: *const aclTensor,
+        workspace: *mut u64,
+        executor: *mut *mut aclOpExecutor,
+    ) -> aclnnStatus;
+    pub fn aclnnDynamicMxQuant(
+        workspace: *mut c_void,
+        size: u64,
+        executor: *mut aclOpExecutor,
+        stream: crate::runtime::ffi::acl::aclrtStream,
+    ) -> aclnnStatus;
+
+// ---- Operator: aclnnAddRmsNormDynamicMxQuant (fused Add+RMSNorm+MX quant) ----
+    pub fn aclnnAddRmsNormDynamicMxQuantGetWorkspaceSize(
+        x1: *const aclTensor,
+        x2: *const aclTensor,
+        gamma: *const aclTensor,
+        beta: *const aclTensor,
+        epsilon: f64,
+        scale_alg: i64,
+        round_mode: *mut c_char,
+        dst_type: i64,
+        output_rstd: bool,
+        y_out: *mut aclTensor,
+        x_out: *mut aclTensor,
+        mxscale_out: *mut aclTensor,
+        rstd_out: *mut aclTensor,
+        workspace: *mut u64,
+        executor: *mut *mut aclOpExecutor,
+    ) -> aclnnStatus;
+    pub fn aclnnAddRmsNormDynamicMxQuant(
+        workspace: *mut c_void,
+        size: u64,
+        executor: *mut aclOpExecutor,
+        stream: crate::runtime::ffi::acl::aclrtStream,
+    ) -> aclnnStatus;
+
+// ---- Operator: aclnnQuantMatmulV5 (MX W4A4 quantized GEMM) ----
+//
+// `y = x1 @ x2^T` over packed MX operands. Verified conventions on
+// Ascend950PR / CANN 9.1.0 (see ops/npu950/gemm/gemm_mxfp4.rs):
+// - x1/x2: FLOAT4_E2M1 codes; x2 is `[N, K]` logical with `transposeX2`.
+// - x1Scale/x2Scale: FLOAT8_E8M0 `[rows, ceil(K/64), 2]`.
+// - groupSize = 0 lets the op infer the MX group (1, 1, 32).
+// - The 9.1.0 tiling computes `floor(shape0 / 2)` rows for the MX x1 path,
+//   so callers declare x1/x1Scale/out with twice the real token count and
+//   keep the payload in the first half of each buffer.
+    pub fn aclnnQuantMatmulV5GetWorkspaceSize(
+        x1: *const aclTensor,
+        x2: *const aclTensor,
+        x1_scale: *const aclTensor,
+        x2_scale: *const aclTensor,
+        y_scale: *const aclTensor,
+        x1_offset: *const aclTensor,
+        x2_offset: *const aclTensor,
+        y_offset: *const aclTensor,
+        bias: *const aclTensor,
+        transpose_x1: bool,
+        transpose_x2: bool,
+        group_size: i64,
+        out: *mut aclTensor,
+        workspace: *mut u64,
+        executor: *mut *mut aclOpExecutor,
+    ) -> aclnnStatus;
+    pub fn aclnnQuantMatmulV5(
+        workspace: *mut c_void,
+        size: u64,
+        executor: *mut aclOpExecutor,
+        stream: crate::runtime::ffi::acl::aclrtStream,
     ) -> aclnnStatus;
 }

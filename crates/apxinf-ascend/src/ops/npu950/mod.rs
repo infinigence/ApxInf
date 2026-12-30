@@ -7,7 +7,7 @@ pub mod attention;
 pub mod cache;
 pub mod gather;
 pub mod gemm;
-#[cfg(feature = "950-bf16")]
+#[cfg(any(feature = "950-bf16", feature = "950-mxfp4"))]
 pub(crate) mod fusions;
 pub mod norm;
 pub mod pointwise;
@@ -21,7 +21,7 @@ pub use crate::runtime::execution::workspace::{with_session, prepare_with_sessio
 ///
 /// `APXINF_950_NONGEMM=1` arms the non-GEMM candidates; each candidate can
 /// still be disabled with its own `APXINF_950_*` variable set to "0".
-#[cfg(feature = "950-bf16")]
+#[cfg(any(feature = "950-bf16", feature = "950-mxfp4"))]
 pub fn experiment_flag(name: &str) -> bool {
     fusions::experiment_flag(name)
 }
@@ -193,6 +193,8 @@ pub fn aclnn_split_with_size(
 
 // Re-export all op functions and their arg types
 pub use attention::{attention, AttentionArgs, AttentionMask, AttentionPolicy};
+#[cfg(all(feature = "950-mxfp4", apxinf_catlass_gemm))]
+pub use attention::attention_action_mqa_quant;
 pub use cache::{concat_rows, reserve_prefix};
 pub use gather::{gather, GatherArgs, GatherPatchGeometry, GatherSemantic};
 pub use gemm::{
@@ -200,7 +202,15 @@ pub use gemm::{
     GemmGegluArgs, GemmImpl, GemmPolicy,
     GemmQuantization, WeightVersion, dynamic_quantize,
 };
-#[cfg(feature = "950-bf16")]
+#[cfg(feature = "950-mxfp4")]
+pub use gemm::{
+    add_rms_norm_dynamic_mx_quant, dynamic_mx_quant, gemm_bias_add, gemm_gelu, gemm_mul,
+    gemm_mul_add_rms, gemm_qkv_split, quant_matmul_mx_w4a4, GemmBiasAddArgs, GemmMulAddRmsArgs,
+    GemmMulArgs,
+};
+#[cfg(all(feature = "950-mxfp4", apxinf_catlass_gemm))]
+pub use gemm::gemm_qkv_split_into;
+#[cfg(any(feature = "950-bf16", feature = "950-mxfp4"))]
 pub use gemm::{
     action_down_geglu_950, action_gate_up_norm_950, action_gate_up_raw_950, action_out_norm_euler_950,
     action_output_950, language_out_950, lm_down_950, vision_fc1_gelu_norm_950,
@@ -225,8 +235,29 @@ pub use pointwise::{
     vision_fc1_gelu_f8, vision_fc1_gelu_norm_f8, vision_qkv_fused, vision_qkv_fused_norm,
     ExpertGateUpAdarms, PointwiseActivation, PointwiseArgs, PointwiseSemantic,
 };
+// ── MXFP4 (950-mxfp4 build) ───────────────────────────────────────────────
+#[cfg(feature = "950-mxfp4")]
+pub use pointwise::{
+    dit_gate_add_rmsnorm_mx_quant, geglu_mx_quant, vit_fc1_gemm_gelu_mx, vit_gelu_pad_mx_quant,
+};
+#[cfg(all(feature = "950-mxfp4", apxinf_catlass_gemm))]
+pub use pointwise::{action_gateup_geglu_mx, mx_geglu_quant, mx_gemm_add_rmsnorm_quant};
+#[cfg(all(feature = "950-mxfp4", apxinf_catlass_gemm))]
+pub use pointwise::{dit_rmsnorm_mx_quant, language_layer_post_fused, layernorm_mx_quant};
+#[cfg(all(feature = "950-mxfp4", apxinf_catlass_gemm))]
+pub use pointwise::{mx_gemm_gate_norm_quant, mx_gemm_gate_norm_quant_norm, vision_layer_post_fused};
+#[cfg(all(feature = "950-mxfp4", apxinf_catlass_gemm))]
+pub use pointwise::{vision_gemm_layernorm_mx_quant, vision_qkv_split_mx};
+#[cfg(all(feature = "950-mxfp4", apxinf_catlass_gemm))]
+pub use pointwise::{action_layer_fused, ActionLayerFusedOutput};
+#[cfg(all(feature = "950-mxfp4", apxinf_catlass_gemm))]
+pub use pointwise::{LanguageLayerPostFusedOutput, VisionLayerPostFusedOutput};
+#[cfg(feature = "950-mxfp4")]
+pub use pointwise::euler_update;
 pub use rope::{rope, RopeArgs, RopeSemantic};
-#[cfg(feature = "950-bf16")]
+#[cfg(all(feature = "950-mxfp4", apxinf_catlass_gemm))]
+pub use rope::{action_qkv_mx_split_rope, language_qkv_split_rope_mx, rope_qk_inplace};
+#[cfg(any(feature = "950-bf16", feature = "950-mxfp4"))]
 pub use rope::{
     try_action_norm_only_qkv_rope, try_action_norm_qkv_rope, try_action_qkv_rope, try_lm_qkv_rope,
 };

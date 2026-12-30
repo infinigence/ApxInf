@@ -1,17 +1,17 @@
 //! Select the Ascend operator implementation at build time.
-#[cfg(not(feature = "950-bf16"))]
+#[cfg(not(any(feature = "950-bf16", feature = "950-mxfp4")))]
 mod npu910;
-#[cfg(feature = "950-bf16")]
+#[cfg(any(feature = "950-bf16", feature = "950-mxfp4"))]
 mod npu950;
 
-#[cfg(not(feature = "950-bf16"))]
+#[cfg(not(any(feature = "950-bf16", feature = "950-mxfp4")))]
 pub use npu910::*;
-#[cfg(feature = "950-bf16")]
+#[cfg(any(feature = "950-bf16", feature = "950-mxfp4"))]
 pub use npu950::*;
 
 /// Check that the selected native kernels match the bound device.
 pub fn validate_device(ctx: &crate::runtime::execution::AscendNewContext) -> apxinf_core::Result<()> {
-    let expected = if cfg!(feature = "950-bf16") {
+    let expected = if cfg!(any(feature = "950-bf16", feature = "950-mxfp4")) {
         "Ascend950"
     } else if cfg!(feature = "910b-bf16") {
         "Ascend910B4-1"

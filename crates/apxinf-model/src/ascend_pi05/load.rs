@@ -34,6 +34,46 @@ pub(super) fn load_model_runner(
     load_model_runner_with_policies(path, backend, options, config, policies)
 }
 
+/// Build the PI0.5 configuration for one load, honouring the denoising-schedule
+/// overrides the 910B loader exposes.
+///
+/// Precedence: explicit [`AscendPi05Overrides`] keywords (and
+/// `options.num_views`) win over the checkpoint's `config.json`, which wins over
+/// [`Pi05Config::default`]. `num_flow_steps` and `denoise_solver` are
+/// independent fields: the solver is never derived from a variant suffix.
+fn resolve_config(path: &Path, options: &LoadOptions) -> Result<Pi05Config> {
+    let overrides = &options.ascend_pi05;
+    let config_path = artifact_root(path).join("config.json");
+    let mut config = match overrides.config_json.as_deref() {
+        Some(raw) => Pi05Config::parse_json(raw)?,
+        None if config_path.is_file() => Pi05Config::from_json_file(&config_path)?,
+        None => Pi05Config::default(),
+    };
+    if let Some(horizon) = overrides.action_horizon {
+        config.action_horizon = horizon;
+    }
+    if let Some(views) = options.num_views {
+        if views == 0 || views > config.num_views {
+            return Err(Error::Other(format!(
+                "PI0.5 num_views={views} must be in 1..={}",
+                config.num_views
+            )));
+        }
+        config.num_views = views;
+    }
+    if let Some(steps) = overrides.num_flow_steps {
+        config.num_flow_steps = steps;
+    }
+    if let Some(start_time) = overrides.flow_start_time {
+        config.flow_start_time = start_time;
+    }
+    if let Some(solver) = overrides.denoise_solver.as_deref() {
+        config.denoise_solver = solver.parse()?;
+    }
+    config.validate()?;
+    Ok(config)
+}
+
 fn load_model_runner_with_policies(
     path: &Path,
     backend: Arc<backend::Context>,
@@ -41,12 +81,9 @@ fn load_model_runner_with_policies(
     config: Option<Pi05Config>,
     policies: L3Policies,
 ) -> Result<Pi05ModelRunner> {
-    let root = artifact_root(path);
-    let config_path = root.join("config.json");
     let config = Arc::new(match config {
         Some(config) => config,
-        None if config_path.is_file() => Pi05Config::from_json_file(&config_path)?,
-        None => Pi05Config::default(),
+        None => resolve_config(path, options)?,
     });
     if options.precision != ModelPrecision::Auto {
         return Err(Error::Other(
@@ -59,8 +96,9 @@ fn load_model_runner_with_policies(
         .as_deref()
         .unwrap_or("bf16")
         .parse::<ModelVariantChoice>()?;
+    let mxfp4 = matches!(model_variant, ModelVariantChoice::Mxfp4);
     let int8 = match model_variant {
-        ModelVariantChoice::Auto | ModelVariantChoice::Bf16 => false,
+        ModelVariantChoice::Auto | ModelVariantChoice::Bf16 | ModelVariantChoice::Mxfp4 => false,
         #[cfg(not(feature = "ascend-910b-bf16"))]
         ModelVariantChoice::Int8Dynamic => true,
         _ => false,
@@ -79,9 +117,10 @@ fn load_model_runner_with_policies(
                     .into(),
             ))
         }
-        ModelVariantChoice::Auto | ModelVariantChoice::Bf16 | ModelVariantChoice::Int8Dynamic => {
-            false
-        }
+        ModelVariantChoice::Auto
+        | ModelVariantChoice::Bf16
+        | ModelVariantChoice::Int8Dynamic
+        | ModelVariantChoice::Mxfp4 => false,
     };
     if int8 && fp8 {
         return Err(Error::Other(
@@ -92,6 +131,8 @@ fn load_model_runner_with_policies(
         "[apxinf] PI0.5 Ascend model_variant={}",
         if fp8 {
             "fp8_static"
+        } else if mxfp4 {
+            "mxfp4"
         } else if int8 {
             "int8_dynamic"
         } else {
@@ -103,7 +144,7 @@ fn load_model_runner_with_policies(
     let gen_start = std::time::Instant::now();
     let host_weights = match synthetic {
         Some(synthetic) => Pi05Weights::synthetic(&config, synthetic.seed)?,
-        None => Pi05Weights::from_safetensors_with_recipe(&config, path, int8, fp8)?,
+        None => Pi05Weights::from_safetensors_with_recipe(&config, path, int8, fp8, mxfp4)?,
     };
     eprintln!(
         "[apxinf] host_weights generation: {:.3}s",
@@ -114,7 +155,18 @@ fn load_model_runner_with_policies(
     #[cfg(feature = "ascend-910b-bf16")]
     let weights = Arc::new(Bf16Weights::from_host(&host_weights, &backend)?);
     #[cfg(not(feature = "ascend-910b-bf16"))]
-    let weights = Arc::new(if fp8 {
+    let weights = Arc::new(if mxfp4 {
+        #[cfg(feature = "ascend-950-mxfp4")]
+        {
+            Bf16Weights::from_host_mxfp4(&host_weights, &backend)?
+        }
+        #[cfg(not(feature = "ascend-950-mxfp4"))]
+        {
+            return Err(Error::Other(
+                "PI0.5 Ascend model_variant=mxfp4 requires the `ascend-950-mxfp4` build".into(),
+            ));
+        }
+    } else if fp8 {
         Bf16Weights::from_host_fp8_static(&host_weights, &backend)?
     } else if int8 {
         Bf16Weights::from_host_selective_int8(&host_weights, &backend)?
@@ -161,6 +213,11 @@ fn load_model_runner_with_policies(
         }
     } else if int8 {
         ModelVariant::Int8Dynamic {
+            model: computation,
+            time_embeddings,
+        }
+    } else if mxfp4 {
+        ModelVariant::Mxfp4 {
             model: computation,
             time_embeddings,
         }

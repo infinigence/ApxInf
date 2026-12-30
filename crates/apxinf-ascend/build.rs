@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(apxinf_catlass_gemm)");
     println!("cargo:rustc-check-cfg=cfg(apxinf_910b4_action_input_norm)");
     println!("cargo:rustc-check-cfg=cfg(apxinf_910b4_action_euler)");
     println!("cargo:rustc-check-cfg=cfg(apxinf_910b4_overlap_qkv)");
@@ -28,22 +29,46 @@ fn main() {
     let packed_bf16 = std::env::var_os("CARGO_FEATURE_910B_BF16").is_some();
     let int8 = std::env::var_os("CARGO_FEATURE_910B_SELECTIVE_INT8").is_some();
     let fused_950 = std::env::var_os("CARGO_FEATURE_950_BF16").is_some();
-    assert!(usize::from(packed_bf16) + usize::from(int8) + usize::from(fused_950) <= 1,
-        "select one Ascend native operator build");
-    if !(packed_bf16 || int8 || fused_950) {
+    let mxfp4_950 = std::env::var_os("CARGO_FEATURE_950_MXFP4").is_some();
+    {
+        let mut ks: Vec<String> = std::env::vars()
+            .filter(|(k, _)| k.starts_with("CARGO_FEATURE_"))
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        ks.sort();
+        println!("cargo:warning=FEATURES: {}", ks.join(" "));
+    }
+    // One precision per build: the 950 backbones (BF16, FP8-on-BF16, MXFP4) are
+    // selected at compile time so no binary ever carries two of them.
+    assert!(
+        usize::from(packed_bf16) + usize::from(int8) + usize::from(fused_950) + usize::from(mxfp4_950)
+            <= 1,
+        "select one Ascend native operator build"
+    );
+    if !(packed_bf16 || int8 || fused_950 || mxfp4_950) {
         return;
     }
+    // Both 950 families take their kernels from `src/ops/npu950/`; only the BF16
+    // build also compiles the separate `npu950_bf16/` kernel library.
+    let family_950 = fused_950 || mxfp4_950;
     let cann_root = std::env::var("ASCEND_HOME_PATH")
         .unwrap_or_else(|_| "/usr/local/Ascend/cann-9.1.0/x86_64-linux".to_string());
 
     link_runtime(&cann_root);
     println!("cargo:rerun-if-env-changed=ASCEND_HOME_PATH");
-    let source = if fused_950 { "src/ops/npu950" } else { "src/ops/npu910" };
+    let source = if family_950 { "src/ops/npu950" } else { "src/ops/npu910" };
     watch_native_inputs(source);
     if packed_bf16 {
         build_packed_bf16(source);
     } else {
-        build_fusions(&cann_root, source, fused_950);
+        build_fusions(&cann_root, source, family_950, mxfp4_950);
+        // Vendored CATLASS MX GEMM and fusion kernels (bisheng ASC project,
+        // CMake-built): a separate shared library the runtime dlopens through
+        // the `APXINF_CATLASS_GEMM_SO` path baked here. Only the MXFP4 build
+        // carries it, so the BF16 and FP8 backbones link nothing extra.
+        if mxfp4_950 {
+            build_catlass_gemm();
+        }
     }
 }
 
@@ -87,7 +112,7 @@ fn link_runtime(cann_root: &str) {
     }
 }
 
-fn build_fusions(cann_root: &str, source: &str, fused_950: bool) {
+fn build_fusions(cann_root: &str, source: &str, fused_950: bool, mxfp4_950: bool) {
     use std::{path::PathBuf, process::Command};
     let package = std::env::var("ASCEND_CANN_PACKAGE_PATH").unwrap_or_else(|_| {
         let path = PathBuf::from(cann_root);
@@ -125,6 +150,12 @@ fn build_fusions(cann_root: &str, source: &str, fused_950: bool) {
             .arg(&output)
             .arg(format!("-DASCEND_CANN_PACKAGE_PATH={package}"))
             .arg(format!("-DSOC_VERSION={soc}"))
+            // The MXFP4 build alone pulls in `mx/native/mx_fusions.cpp`; the
+            // BF16 / FP8 kernel libraries must not carry those symbols.
+            .arg(format!(
+                "-DAPXINF_MXFP4={}",
+                if mxfp4_950 { "ON" } else { "OFF" }
+            ))
             .arg("-DCMAKE_POLICY_VERSION_MINIMUM=3.5");
         assert!(
             configure.status().expect("run CMake configure").success(),
@@ -154,8 +185,9 @@ fn build_fusions(cann_root: &str, source: &str, fused_950: bool) {
     // `src/ops/npu950_bf16/CMakeLists.txt`): CANN's `ascendc_library` drives one
     // precompile pass per project, so a second library in the same project makes
     // the device linker reject an object file ("unknown file type"). Its output
-    // tree must be a sibling of `fusions`, never nested under it.
-    if fused_950 {
+    // tree must be a sibling of `fusions`, never nested under it. Only the BF16
+    // build owns this project; the MXFP4 build takes just the CANN kernels above.
+    if std::env::var_os("CARGO_FEATURE_950_BF16").is_some() {
         let bf16_source = std::path::Path::new(source).join("../npu950_bf16");
         let bf16_source = std::fs::canonicalize(&bf16_source).unwrap_or(bf16_source);
         if bf16_source.join("CMakeLists.txt").exists() {
@@ -378,4 +410,135 @@ fn build_packed_bf16(source: &str) {
         println!("cargo:rustc-link-lib=dylib={library}");
     }
     println!("cargo:rustc-link-lib=dylib=stdc++");
+}
+
+/// CMake (bisheng ASC language) produces `libapxinf_catlass_gemm.so`; the
+/// benchmark binary is produced by an example in a downstream crate, so a
+/// link-arg from this build script does not reach its linker invocation.
+/// Load the kernel library explicitly at run time instead of adding a NEEDED
+/// entry that would require LD_LIBRARY_PATH.
+fn build_catlass_gemm() {
+    use std::{path::{Path, PathBuf}, process::Command};
+    fn hash_tree(hash: &mut u64, root: &Path) {
+        let Ok(entries) = std::fs::read_dir(root) else { return };
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for path in paths {
+            if path.is_dir() {
+                hash_tree(hash, &path);
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            for byte in name.bytes() {
+                *hash ^= u64::from(byte);
+                *hash = hash.wrapping_mul(0x100000001b3);
+            }
+            if let Ok(bytes) = std::fs::read(&path) {
+                for byte in bytes {
+                    *hash ^= u64::from(byte);
+                    *hash = hash.wrapping_mul(0x100000001b3);
+                }
+            }
+        }
+    }
+    let source_dir = PathBuf::from("src/ops/npu950/catlass_gemm");
+    let mx_dir = PathBuf::from("src/ops/npu950/mx/native");
+    let mut source_hash: u64 = 0xcbf29ce484222325;
+    // Hash the top-level CATLASS sources only; `third_party/catlass` is a
+    // pinned read-only submodule whose churn would otherwise defeat build reuse.
+    let Ok(entries) = std::fs::read_dir(&source_dir) else {
+        panic!("missing Catlass source directory");
+    };
+    let mut top: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    top.sort();
+    for path in &top {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        for byte in name.bytes() {
+            source_hash ^= u64::from(byte);
+            source_hash = source_hash.wrapping_mul(0x100000001b3);
+        }
+        if let Ok(bytes) = std::fs::read(path) {
+            for byte in bytes {
+                source_hash ^= u64::from(byte);
+                source_hash = source_hash.wrapping_mul(0x100000001b3);
+            }
+        }
+    }
+    hash_tree(&mut source_hash, &mx_dir);
+    let tag = format!("{source_hash:016x}");
+    let output = PathBuf::from(std::env::var_os("OUT_DIR").unwrap())
+        .join(format!("catlass-gemm-{tag}"));
+    let lib_so = output.join("libapxinf_catlass_gemm.so");
+    if !lib_so.is_file() {
+        let cmake = std::env::var("CMAKE").unwrap_or_else(|_| "cmake".into());
+        // `find_package(ASC)` in the Catlass project resolves through the CANN
+        // toolkit's own CMake package dir, and the project itself reads
+        // `ASCEND_HOME_PATH`; neither is exported by the kernel build, so pass
+        // both explicitly instead of relying on a login shell.
+        let cann_root = std::env::var("ASCEND_HOME_PATH").unwrap_or_else(|_| {
+            std::env::var("ASCEND_CANN_PACKAGE_PATH")
+                .unwrap_or_else(|_| "/usr/local/Ascend/cann-9.1.0".to_string())
+        });
+        let asc_compiler = format!(
+            "{cann_root}/x86_64-linux/ccec_compiler/bin/bisheng"
+        );
+        assert!(
+            Command::new(&cmake)
+                .args(["-S", "src/ops/npu950/catlass_gemm", "-B"])
+                .arg(&output)
+                .arg("-DCMAKE_POLICY_VERSION_MINIMUM=3.5")
+                .arg(format!("-DCMAKE_ASC_COMPILER={asc_compiler}"))
+                .arg(format!("-DCMAKE_PREFIX_PATH={cann_root}/x86_64-linux/lib64/cmake"))
+                .env("ASCEND_HOME_PATH", &cann_root)
+                .status()
+                .expect("run Catlass CMake configure")
+                .success(),
+            "Catlass GEMM CMake configure failed"
+        );
+        assert!(
+            Command::new(&cmake)
+                .arg("--build")
+                .arg(&output)
+                .arg("--parallel")
+                .arg("4")
+                .env("ASCEND_HOME_PATH", &cann_root)
+                .status()
+                .expect("run Catlass CMake build")
+                .success(),
+            "Catlass GEMM native build failed"
+        );
+    }
+    println!(
+        "cargo:rustc-env=APXINF_CATLASS_GEMM_SO={}",
+        lib_so.display()
+    );
+    println!("cargo:rustc-cfg=apxinf_catlass_gemm");
+    // Emit one rerun-if-changed per hashed file (in addition to the source
+    // directories) so edits to nested headers reliably invalidate the build
+    // script fingerprint instead of reusing a stale embedded library path.
+    println!("cargo:rerun-if-changed=src/ops/npu950/catlass_gemm");
+    println!("cargo:rerun-if-changed=src/ops/npu950/mx/native");
+    for path in &top {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+    fn emit_tree_rerun(root: &Path) {
+        let Ok(entries) = std::fs::read_dir(root) else { return };
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for path in paths {
+            if path.is_dir() {
+                emit_tree_rerun(&path);
+            } else {
+                println!("cargo:rerun-if-changed={}", path.display());
+            }
+        }
+    }
+    emit_tree_rerun(&mx_dir);
+    for name in ["APXINF_ASCEND_SOC", "CMAKE"] {
+        println!("cargo:rerun-if-env-changed={name}");
+    }
 }

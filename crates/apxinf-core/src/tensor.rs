@@ -207,6 +207,14 @@ impl Tensor {
         Self::from_raw(shape.into(), DType::E2M1Pair, Device::Cpu, data.to_vec())
     }
 
+    /// Create a tensor of E8M0 scale bytes (`exponent + 127`).
+    ///
+    /// `shape` is physical: for MXFP4/MXFP8 operands of logical width `K` the
+    /// scale tensor carries `K/32` bytes per row.
+    pub fn from_e8m0(shape: impl Into<Shape>, data: &[u8]) -> Result<Self> {
+        Self::from_raw(shape.into(), DType::E8M0, Device::Cpu, data.to_vec())
+    }
+
     /// Create a tensor containing signed INT32 values.
     pub fn from_i32(shape: impl Into<Shape>, data: &[i32]) -> Result<Self> {
         Self::from_raw(
@@ -321,6 +329,13 @@ impl Tensor {
         Ok(self.storage.as_cpu().unwrap())
     }
 
+    /// Raw E8M0 scale bytes (`exponent + 127`, one per 32-element block).
+    pub fn as_e8m0(&self) -> Result<&[u8]> {
+        self.ensure_cpu()?;
+        self.ensure_dtype(DType::E8M0)?;
+        Ok(self.storage.as_cpu().unwrap())
+    }
+
     pub fn as_i32(&self) -> Result<&[i32]> {
         self.ensure_cpu()?;
         self.ensure_dtype(DType::I32)?;
@@ -352,6 +367,9 @@ impl Tensor {
             )),
             DType::E2M1Pair => Err(Error::Other(
                 "raw FP4 conversion requires explicit block scales".into(),
+            )),
+            DType::E8M0 => Err(Error::Other(
+                "raw E8M0 conversion requires an exponent decode".into(),
             )),
         }
     }

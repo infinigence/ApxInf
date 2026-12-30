@@ -298,3 +298,168 @@ fn acl_tensor(tensor: &Tensor, dtype: apxinf_core::DType) -> crate::runtime::acl
         dtype,
     )
 }
+
+// ── MXFP4 (950-mxfp4 build) ───────────────────────────────────────────────
+// Gated by `950-mxfp4`: the BF16 and FP8 builds compile none of it.
+
+
+/// Fused action-expert MQA that also writes the MXFP4 activation codes and
+/// scales of the [50, 2048] attention output directly from the PV epilogue.
+#[cfg(feature = "950-mxfp4")]
+pub fn attention_action_mqa_quant(
+    ctx: &AscendNewContext,
+    query: &Tensor,
+    key: &Tensor,
+    value: &Tensor,
+    out: &Tensor,
+    codes: &Tensor,
+    scales: &Tensor,
+) -> Result<()> {
+    if query.dtype() != DType::BF16
+        || key.dtype() != DType::BF16
+        || value.dtype() != DType::BF16
+        || out.dtype() != DType::BF16
+        || query.shape().dims() != [1, 50, 8, 256]
+        || key.shape().dims() != [1, 1001, 1, 256]
+        || value.shape().dims() != [1, 1001, 1, 256]
+        || out.shape().dims() != [1, 50, 8, 256]
+    {
+        return Err(Error::Other(
+            "attention_action_mqa_quant: unexpected action MQA geometry".into(),
+        ));
+    }
+    let q_ptr = device_ptr(query)?;
+    let k_ptr = device_ptr(key)?;
+    let v_ptr = device_ptr(value)?;
+    let out_ptr = device_ptr(out)?;
+    let codes_ptr = device_ptr(codes)?;
+    let scales_ptr = device_ptr(scales)?;
+    let _ = (codes_ptr, scales_ptr);
+    action_mqa_core(
+        ctx,
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        out_ptr,
+        value,
+        out,
+        Some((codes, scales)),
+    )
+}
+
+// ── MXFP4 helper (950-mxfp4 build) ──
+
+#[cfg(feature = "950-mxfp4")]
+fn action_mqa_core(
+    ctx: &AscendNewContext,
+    q_ptr: usize,
+    k_ptr: usize,
+    v_ptr: usize,
+    out_ptr: usize,
+    value_t: &Tensor,
+    out_t: &Tensor,
+    quant_out: Option<(&Tensor, &Tensor)>,
+) -> Result<()> {
+    use crate::runtime::acl_tensor::{run_op, AclTensor};
+    use crate::runtime::ffi::aclnn;
+    use apxinf_core::Shape;
+
+    let stream = ctx.raw_stream();
+    let s_shape = Shape::new(vec![400, 1001]);
+    let need_alloc = ctx.action_attn_scratch.borrow().is_none();
+    if need_alloc {
+        let logits = ctx.allocate_output(s_shape.clone(), DType::BF16)?;
+        let probs = ctx.allocate_output(s_shape.clone(), DType::BF16)?;
+        let partial = ctx.allocate_output(Shape::new(vec![4, 400, 256]), DType::F32)?;
+        *ctx.action_attn_scratch.borrow_mut() = Some((logits, probs, partial));
+    }
+    let (logits, probs) = {
+        let cache = ctx.action_attn_scratch.borrow();
+        let (lg, pb, _pt) = cache.as_ref().unwrap();
+        (device_ptr(lg)?, device_ptr(pb)?)
+    };
+    let probs_buf = ctx.action_attn_scratch.borrow().as_ref().unwrap().1.clone();
+    let partial_buf = ctx.action_attn_scratch.borrow().as_ref().unwrap().2.clone();
+
+    let q_shape = Shape::new(vec![400, 256]);
+    #[cfg(feature = "950-mxfp4")]
+    if let Some((codes, scales)) = quant_out {
+        if super::fusions::action_attn_fused(
+            ctx,
+            q_ptr,
+            k_ptr,
+            &probs_buf,
+            value_t,
+            out_t,
+            codes,
+            scales,
+            &partial_buf,
+        )? {
+            return Ok(());
+        }
+    }
+    let mut fused_qk_softmax = false;
+    #[cfg(feature = "950-mxfp4")]
+    {
+        fused_qk_softmax = super::fusions::action_qk_softmax(
+            ctx, q_ptr, k_ptr, &probs_buf,
+        )?;
+    }
+    if !fused_qk_softmax {
+    let a_q = AclTensor::from_device(q_ptr, &q_shape, DType::BF16);
+    let b_k = AclTensor::from_device_transposed_2d(k_ptr, 256, 1001, DType::BF16);
+    let c_s = AclTensor::from_device(logits, &s_shape, DType::BF16);
+    run_op(
+        |ws, exec| unsafe {
+            aclnn::aclnnMmGetWorkspaceSize(a_q.raw(), b_k.raw(), c_s.raw(), 0, ws, exec)
+        },
+        |ws, size, exec, s| unsafe { aclnn::aclnnMm(ws, size, exec, s) },
+        stream,
+        "aclnnMm (action QK)",
+    )
+    .map_err(|e| Error::Other(format!("action_mqa QK: {e}")))?;
+
+    let s_in = AclTensor::from_device(logits, &s_shape, DType::BF16);
+    let p_out = AclTensor::from_device(probs, &s_shape, DType::BF16);
+    run_op(
+        |ws, exec| unsafe {
+            aclnn::aclnnSoftmaxGetWorkspaceSize(s_in.raw(), 1, p_out.raw(), ws, exec)
+        },
+        |ws, size, exec, s| unsafe { aclnn::aclnnSoftmax(ws, size, exec, s) },
+        stream,
+        "aclnnSoftmax (action attention)",
+    )
+    .map_err(|e| Error::Other(format!("action_mqa softmax: {e}")))?;
+    }
+
+    if let Some((codes, scales)) = quant_out {
+        if super::fusions::action_attn_pv_quant(
+            ctx,
+            &probs_buf,
+            value_t,
+            out_t,
+            codes,
+            scales,
+        )? {
+            return Ok(());
+        }
+        return Err(Error::Other(
+            "action MQA PV quant kernel unavailable".into(),
+        ));
+    }
+
+    // PV: [400,1001] @ [1001,256] -> caller output viewed as [400,256].
+    let a_p = AclTensor::from_device(probs, &s_shape, DType::BF16);
+    let b_v = AclTensor::from_device(v_ptr, &Shape::new(vec![1001, 256]), DType::BF16);
+    let c_o = AclTensor::from_device(out_ptr, &q_shape, DType::BF16);
+    run_op(
+        |ws, exec| unsafe {
+            aclnn::aclnnMmGetWorkspaceSize(a_p.raw(), b_v.raw(), c_o.raw(), 0, ws, exec)
+        },
+        |ws, size, exec, s| unsafe { aclnn::aclnnMm(ws, size, exec, s) },
+        stream,
+        "aclnnMm (action PV)",
+    )
+    .map_err(|e| Error::Other(format!("action_mqa PV: {e}")))?;
+    Ok(())
+}

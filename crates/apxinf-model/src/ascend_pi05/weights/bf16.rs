@@ -232,6 +232,11 @@ pub struct Bf16DeviceLanguageLayer {
     pub output: Bf16LinearWeights,
     pub post_attention_norm_scale: Tensor,
     pub gate_up: Bf16LinearWeights,
+    /// Split MLP halves: gate carries the GELU epilogue, up is linear.
+    /// Only the MXFP4 MX-quantized path and the BF16 `bf16_cann` backbone read
+    /// them; the FP8 recipe keeps the fused `gate_up` payload instead.
+    pub gate: Bf16LinearWeights,
+    pub up: Bf16LinearWeights,
     pub down: Bf16LinearWeights,
     /// Packed FP8 gate/up weight ([32768,2048], paired 128-up/128-gate rows)
     /// and matching I64 per-channel scales for the 950 fused gate/up+GeGLU kernel.
@@ -249,6 +254,13 @@ pub struct Bf16DeviceActionLayer {
     pub gate: Bf16LinearWeights,
     pub up: Bf16LinearWeights,
     pub down: Bf16LinearWeights,
+    /// Exact BF16 dequantization of the packed expert QKV codes, row-stacked in
+    /// packing order and transposed to `[in, sum(out)]`. Only the MXFP4 recipe
+    /// populates it: the load-time adarms shift-fold GEMMs need BF16 operands
+    /// while the runtime path keeps the packed codes.
+    pub fold_qkv: Option<Bf16LinearWeights>,
+    /// Same idea for the expert gate/up pair.
+    pub fold_gate_up: Option<Bf16LinearWeights>,
 }
 
 #[derive(Debug)]
@@ -284,11 +296,37 @@ impl Bf16Weights {
         Self::from_host_with_recipe(weights, backend, false, true)
     }
 
+    /// MXFP4 W4A4 (`mxfp4`): the offline `ckpt_mxfp4_w4a4` payloads upload
+    /// untouched through `weights::mxfp4`, covering all three towers.
+    #[cfg(feature = "ascend-950-mxfp4")]
+    pub fn from_host_mxfp4(weights: &Pi05Weights, backend: &Context) -> Result<Self> {
+        Self::from_host_with_recipe_mxfp4(weights, backend, true)
+    }
+
     fn from_host_with_recipe(
         weights: &Pi05Weights,
         backend: &Context,
         int8: bool,
         fp8: bool,
+    ) -> Result<Self> {
+        Self::from_host_with_recipe_inner(weights, backend, int8, fp8, false)
+    }
+
+    #[cfg(feature = "ascend-950-mxfp4")]
+    fn from_host_with_recipe_mxfp4(
+        weights: &Pi05Weights,
+        backend: &Context,
+        mxfp4: bool,
+    ) -> Result<Self> {
+        Self::from_host_with_recipe_inner(weights, backend, false, false, mxfp4)
+    }
+
+    fn from_host_with_recipe_inner(
+        weights: &Pi05Weights,
+        backend: &Context,
+        int8: bool,
+        fp8: bool,
+        #[allow(unused_variables)] mxfp4: bool,
     ) -> Result<Self> {
         Ok(Self {
             patch_embedding: Bf16LinearWeights::from_host(
@@ -300,7 +338,7 @@ impl Bf16Weights {
                 .vision
                 .blocks
                 .iter()
-                .map(|layer| Bf16DeviceVisionBlock::from_host(layer, backend, int8, fp8))
+                .map(|layer| Bf16DeviceVisionBlock::from_host(layer, backend, int8, fp8, mxfp4))
                 .collect::<Result<Vec<_>>>()?,
             vision_post_norm: Bf16DeviceLayerNorm::from_host(
                 &weights.vision.post_layer_norm,
@@ -314,13 +352,13 @@ impl Bf16Weights {
             language_layers: weights
                 .language_layers
                 .iter()
-                .map(|layer| Bf16DeviceLanguageLayer::from_host(layer, backend, int8, fp8))
+                .map(|layer| Bf16DeviceLanguageLayer::from_host(layer, backend, int8, fp8, mxfp4))
                 .collect::<Result<Vec<_>>>()?,
             language_final_norm_scale: bf16_to_device(&weights.language_final_norm_scale, backend)?,
             action_layers: weights
                 .action_layers
                 .iter()
-                .map(|layer| Bf16DeviceActionLayer::from_host(layer, backend, fp8))
+                .map(|layer| Bf16DeviceActionLayer::from_host(layer, backend, fp8, mxfp4))
                 .collect::<Result<Vec<_>>>()?,
             action_final_modulation: modulation_to_device(&weights.action_final_norm, backend)?,
             action_in: Bf16LinearWeights::from_host(&weights.action_in, backend)?,
@@ -346,7 +384,14 @@ impl Bf16DeviceVisionBlock {
         backend: &Context,
         int8: bool,
         fp8: bool,
+        #[allow(unused_variables)] mxfp4: bool,
     ) -> Result<Self> {
+        // MXFP4 vision: packed E2M1 codes + E8M0 block scales upload through
+        // `weights::mxfp4` (full-domain offline checkpoint).
+        #[cfg(feature = "ascend-950-mxfp4")]
+        if mxfp4 {
+            return super::mxfp4::device_vision_block(weights, backend);
+        }
         // FP8 recipe: `fp8-mixed6` pre-quantizes every vision projection, so the
         // offline `qweight`/`weight_scale` pair is uploaded as-is (bias kept in
         // BF16 and applied by the downstream Gelu/add-residual kernels, so the
@@ -435,7 +480,13 @@ impl Bf16DeviceLanguageLayer {
         backend: &Context,
         int8: bool,
         fp8: bool,
+        #[allow(unused_variables)] mxfp4: bool,
     ) -> Result<Self> {
+        // MXFP4 language: the online-RTN codes/scales live in `mxfp4`.
+        #[cfg(feature = "ascend-950-mxfp4")]
+        if mxfp4 {
+            return super::mxfp4::device_language_layer(weights, backend);
+        }
         // FP8 language layers: the offline codes/scales live in `fp8_static`.
         if fp8 {
             return super::fp8_static::device_language_layer(weights, backend);
@@ -464,6 +515,8 @@ impl Bf16DeviceLanguageLayer {
                     backend,
                 )?
             },
+            gate: selective_linear(&[&weights.mlp.gate], backend, int8)?,
+            up: selective_linear(&[&weights.mlp.up], backend, int8)?,
             down: selective_linear(&[&weights.mlp.down], backend, int8)?,
             gate_up_packed_weight: None,
             gate_up_packed_scales: None,
@@ -476,7 +529,13 @@ impl Bf16DeviceActionLayer {
         weights: &ActionLayerWeights,
         backend: &Context,
         fp8: bool,
+        #[allow(unused_variables)] mxfp4: bool,
     ) -> Result<Self> {
+        // Full-domain MXFP4: the offline DiT payloads upload through `mxfp4`.
+        #[cfg(feature = "ascend-950-mxfp4")]
+        if mxfp4 {
+            return super::mxfp4::device_action_layer(weights, backend);
+        }
         let qkv_parts = [
             &weights.attention.q,
             &weights.attention.k,
@@ -603,6 +662,10 @@ impl Bf16DeviceActionLayer {
                 Bf16LinearWeights::from_host(&weights.mlp.up, backend)?
             },
             down,
+            // Only the MXFP4 recipe keeps packed codes, so only it needs the
+            // dequantized fold twins.
+            fold_qkv: None,
+            fold_gate_up: None,
         })
     }
 }

@@ -128,7 +128,7 @@ pub struct Pi05Weights {
 impl Pi05Weights {
     /// Load a single-file or sharded LeRobot/OpenPI SafeTensors checkpoint.
     pub fn from_safetensors(config: &Pi05Config, path: &Path) -> Result<Self> {
-        Self::from_safetensors_with_recipe(config, path, false, false)
+        Self::from_safetensors_with_recipe(config, path, false, false, false)
     }
 
     pub(in crate::ascend_pi05) fn from_safetensors_with_recipe(
@@ -136,13 +136,14 @@ impl Pi05Weights {
         path: &Path,
         int8: bool,
         fp8: bool,
+        mxfp4: bool,
     ) -> Result<Self> {
         let io_start = std::time::Instant::now();
         let (tensors, _) = apxinf_loader::safetensors::load_native_path(path)
             .map_err(|error| Error::Other(format!("load π0.5 SafeTensors: {error}")))?;
         let io_elapsed = io_start.elapsed();
         let map_start = std::time::Instant::now();
-        let result = Self::from_map_with_recipe(config, tensors, int8, fp8, None);
+        let result = Self::from_map_with_recipe(config, tensors, int8, fp8, None, mxfp4);
         eprintln!(
             "[apxinf] from_safetensors: io={:.3}s from_map={:.3}s total={:.3}s",
             io_elapsed.as_secs_f64(),
@@ -155,7 +156,7 @@ impl Pi05Weights {
     /// Consume a LeRobot/OpenPI π0.5 safetensors map and validate every tensor
     /// required by the inference graph. Unused action LM-head weights may remain.
     pub fn from_map(config: &Pi05Config, tensors: HashMap<String, Tensor>) -> Result<Self> {
-        Self::from_map_with_recipe(config, tensors, false, false, None)
+        Self::from_map_with_recipe(config, tensors, false, false, None, false)
     }
 
     /// Build the typed host weights for one quantization recipe.
@@ -171,12 +172,40 @@ impl Pi05Weights {
         int8: bool,
         fp8: bool,
         fp8_dynamic: Option<Vec<String>>,
+        #[allow(unused_variables)] mxfp4: bool,
     ) -> Result<Self> {
         config.validate()?;
         normalize_lerobot_prefix(&mut tensors);
 
         let _vision_start = std::time::Instant::now();
         let vision_prefix = format!("{ROOT}.paligemma.model.vision_tower.vision_model");
+        let language_prefix = format!("{ROOT}.paligemma.model.language_model");
+        let action_prefix = format!("{ROOT}.gemma_expert.model");
+        // Full-domain offline MXFP4 detection (ViT 162 + LLM 126 + DiT 126 =
+        // 414 quantized sites, aligned with the offline exporter's
+        // `ckpt_mxfp4_w4a4`). When true, the vision/language/action towers take
+        // their pre-quantized qweight/weight_scale payloads instead of the
+        // canonical BF16 weights; Connector/ActionIO/adarms/norm/embed stay
+        // BF16 in every case.
+        #[cfg(feature = "ascend-950-mxfp4")]
+        let mxfp4_offline_full = mxfp4
+            && super::mxfp4::offline_checkpoint_full_present(
+                &tensors,
+                &[
+                    format!("{language_prefix}.layers.0.self_attn.q_proj.qweight"),
+                    format!("{vision_prefix}.encoder.layers.0.self_attn.q_proj.qweight"),
+                    format!("{action_prefix}.layers.0.self_attn.q_proj.qweight"),
+                ],
+            );
+        #[cfg(not(feature = "ascend-950-mxfp4"))]
+        let mxfp4_offline_full = false;
+        if mxfp4_offline_full {
+            eprintln!(
+                "[apxinf] mxfp4: full-domain offline checkpoint detected \
+                 (ViT 162 + LLM 126 + DiT 126 = 414 sites) — loading pre-quantized \
+                 E2M1/E8M0 payloads (no RTN)"
+            );
+        }
         // `fp8-mixed6` pre-quantizes the vision tower: every projection stores
         // `qweight`/`weight_scale` instead of a BF16 `weight`. The older `fp8`
         // checkpoint keeps vision BF16 and quantizes at upload, so the loader
@@ -193,7 +222,7 @@ impl Pi05Weights {
                 if vision_offline_fp8 {
                     super::fp8_static::take_offline_fp8_linear(tensors, name)
                 } else {
-                    take_linear(tensors, name, true)
+                    take_linear_recipe(tensors, name, mxfp4_offline_full, true)
                 }
             };
         let mut vision_blocks = Vec::with_capacity(config.vision_depth);
@@ -262,8 +291,40 @@ impl Pi05Weights {
         let _lang_start = std::time::Instant::now();
         let language_prefix = format!("{ROOT}.paligemma.model.language_model");
 
-        let language_layers = match fp8 {
-            true => {
+        let language_layers = match (fp8, mxfp4) {
+            // MXFP4 W4A4 (950 op set only; `load.rs` rejects the variant on
+            // other builds before reaching this point). An offline MXFP4
+            // checkpoint (`qweight`/`weight_scale` payloads) loads untouched; a
+            // canonical BF16 checkpoint falls back to the load-time RTN.
+            (false, true) => {
+                #[cfg(feature = "ascend-950-mxfp4")]
+                {
+                    if super::mxfp4::offline_checkpoint_present(&tensors, &language_prefix) {
+                        eprintln!(
+                            "[apxinf] mxfp4: offline checkpoint detected — \
+                             loading pre-quantized E2M1/E8M0 payloads (no RTN)"
+                        );
+                        super::mxfp4::load_language_layers_offline(
+                            config,
+                            &mut tensors,
+                            &language_prefix,
+                        )?
+                    } else {
+                        eprintln!(
+                            "[apxinf] mxfp4: canonical BF16 checkpoint — \
+                             online RTN quantization at load time"
+                        );
+                        super::mxfp4::load_language_layers(config, &mut tensors, &language_prefix)?
+                    }
+                }
+                #[cfg(not(feature = "ascend-950-mxfp4"))]
+                {
+                    return Err(Error::Other(
+                        "PI0.5 mxfp4 requires the `ascend-950-mxfp4` build".into(),
+                    ));
+                }
+            }
+            (true, _) => {
                 let dynamic = Some(
                     fp8_dynamic.unwrap_or_else(super::fp8_static::default_dynamic_sites),
                 );
@@ -274,7 +335,7 @@ impl Pi05Weights {
                     &dynamic,
                 )?
             }
-            false => {
+            (false, false) => {
 
         // Phase 5c: Parallelize transpose_and_fold across language layers.
         // Step 1: Serially extract all tensors from the HashMap.
@@ -389,12 +450,12 @@ impl Pi05Weights {
             let p = format!("{action_prefix}.layers.{layer}");
             action_layers.push(ActionLayerWeights {
                 input_norm: take_ada_norm(&mut tensors, &format!("{p}.input_layernorm"))?,
-                attention: take_attention(&mut tensors, &p, action_offline_fp8)?,
+                attention: take_attention(&mut tensors, &p, action_offline_fp8, mxfp4_offline_full)?,
                 post_attention_norm: take_ada_norm(
                     &mut tensors,
                     &format!("{p}.post_attention_layernorm"),
                 )?,
-                mlp: take_mlp(&mut tensors, &p, action_offline_fp8)?,
+                mlp: take_mlp(&mut tensors, &p, action_offline_fp8, mxfp4_offline_full)?,
             });
         }
 
@@ -600,13 +661,14 @@ fn take_attention(
     tensors: &mut HashMap<String, Tensor>,
     layer: &str,
     offline_fp8: bool,
+    mx: bool,
 ) -> Result<GemmaAttentionWeights> {
     let p = format!("{layer}.self_attn");
     let mut linear = |tensors: &mut HashMap<String, Tensor>, name: &str| -> Result<LinearWeights> {
         if offline_fp8 {
             super::fp8_static::take_offline_fp8_linear(tensors, name)
         } else {
-            take_linear(tensors, name, false)
+            take_linear_recipe(tensors, name, mx, false)
         }
     };
     Ok(GemmaAttentionWeights {
@@ -621,13 +683,14 @@ fn take_mlp(
     tensors: &mut HashMap<String, Tensor>,
     layer: &str,
     offline_fp8: bool,
+    mx: bool,
 ) -> Result<GemmaMlpWeights> {
     let p = format!("{layer}.mlp");
     let mut linear = |tensors: &mut HashMap<String, Tensor>, name: &str| -> Result<LinearWeights> {
         if offline_fp8 {
             super::fp8_static::take_offline_fp8_linear(tensors, name)
         } else {
-            take_linear(tensors, name, false)
+            take_linear_recipe(tensors, name, mx, false)
         }
     };
     Ok(GemmaMlpWeights {
@@ -651,6 +714,23 @@ fn take_ada_norm(tensors: &mut HashMap<String, Tensor>, prefix: &str) -> Result<
     Ok(AdaRmsNormWeights {
         modulation: take_linear(tensors, &format!("{prefix}.dense"), true)?,
     })
+}
+
+/// Linear payload fetch that honours the online/offline quantization recipe.
+/// `mx` selects the packed E2M1 `qweight` + E8M0 `weight_scale` schema used by
+/// the offline `ckpt_mxfp4_w4a4` checkpoint; every other recipe keeps the
+/// canonical BF16 `weight`.
+fn take_linear_recipe(
+    tensors: &mut HashMap<String, Tensor>,
+    name: &str,
+    #[allow(unused_variables)] mx: bool,
+    has_bias: bool,
+) -> Result<LinearWeights> {
+    #[cfg(feature = "ascend-950-mxfp4")]
+    if mx {
+        return super::mxfp4::take_mx_linear(tensors, name, has_bias);
+    }
+    take_linear(tensors, name, has_bias)
 }
 
 fn take_linear(
@@ -702,7 +782,7 @@ fn normalize_lerobot_prefix(tensors: &mut HashMap<String, Tensor>) {
         .collect();
 }
 
-fn transpose_2d(tensor: &Tensor) -> Result<Tensor> {
+pub(super) fn transpose_2d(tensor: &Tensor) -> Result<Tensor> {
     let dims = tensor.shape().dims();
     if dims.len() != 2 {
         return Err(Error::Other(format!(
@@ -1023,6 +1103,20 @@ fn expect_linear(name: &str, linear: &LinearWeights, input: usize, output: usize
     if linear.weight.dtype() == DType::F8E4M3 {
         expect_shape(name, &linear.weight, &[output, input])?;
         expect_shape(&format!("{name}.weight_scale"), &linear.weight_scale, &[output])?;
+    } else if linear.weight.dtype() == DType::E2M1Pair {
+        // MXFP4 packed codes keep the reference `[N, K] = [out, in]`
+        // orientation with two 4-bit codes per byte -> `[output, K/2]`; the
+        // OCP-MX E8M0 block scales carry one byte per 32 elements ->
+        // `[output, K/32]`. K is the kernel width: the logical input rounded up
+        // to a multiple of 64 (ViT fc2: 4304 -> 4352, zero-padded by the
+        // exporter; aligned sites are unchanged).
+        let k_kernel = input.div_ceil(64) * 64;
+        expect_shape(name, &linear.weight, &[output, k_kernel / 2])?;
+        expect_shape(
+            &format!("{name}.weight_scale"),
+            &linear.weight_scale,
+            &[output, k_kernel / 32],
+        )?;
     } else {
         expect_shape(name, &linear.weight, &[input, output])?;
     }

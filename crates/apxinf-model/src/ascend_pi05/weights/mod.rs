@@ -14,6 +14,8 @@ mod fp8_static_calibration;
 mod host;
 #[cfg(not(feature = "ascend-910b-bf16"))]
 mod int8_dynamic;
+#[cfg(feature = "ascend-950-mxfp4")]
+mod mxfp4;
 mod packing;
 
 pub use bf16::*;

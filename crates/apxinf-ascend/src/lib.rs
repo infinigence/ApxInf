@@ -6,7 +6,8 @@
 #![cfg(any(
     feature = "910b-selective-int8",
     feature = "910b-bf16",
-    feature = "950-bf16"
+    feature = "950-bf16",
+    feature = "950-mxfp4"
 ))]
 
 pub mod backend;

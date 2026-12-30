@@ -69,6 +69,12 @@ pub(in crate::ascend_pi05) enum ModelVariant {
         model: Bf16Model,
         time_embeddings: Arc<Vec<Tensor>>,
     },
+    /// MXFP4 W4A4 backbone (`950-mxfp4` build): online MX quantization with
+    /// CATLASS MX GEMMs over the common BF16 residual tree.
+    Mxfp4 {
+        model: Bf16Model,
+        time_embeddings: Arc<Vec<Tensor>>,
+    },
 }
 
 impl ModelVariant {
@@ -92,12 +98,13 @@ impl ModelVariant {
             Self::Bf16 { .. } => "bf16",
             Self::Int8Dynamic { .. } => "int8_dynamic",
             Self::Fp8Static { .. } => "fp8_static",
+            Self::Mxfp4 { .. } => "mxfp4",
         }
     }
 
     pub(in crate::ascend_pi05) fn input_dtype(&self) -> DType {
         match self {
-            Self::Bf16 { .. } | Self::Int8Dynamic { .. } | Self::Fp8Static { .. } => DType::BF16,
+            Self::Bf16 { .. } | Self::Int8Dynamic { .. } | Self::Fp8Static { .. } | Self::Mxfp4 { .. } => DType::BF16,
         }
     }
 
@@ -112,7 +119,8 @@ impl ModelVariant {
         match self {
             Self::Bf16 { model, .. }
             | Self::Int8Dynamic { model, .. }
-            | Self::Fp8Static { model, .. } => model.workspace_requirements(token_count),
+            | Self::Fp8Static { model, .. }
+            | Self::Mxfp4 { model, .. } => model.workspace_requirements(token_count),
         }
     }
 
@@ -139,6 +147,10 @@ impl ModelVariant {
                 time_embeddings,
             }
             | Self::Fp8Static {
+                model,
+                time_embeddings,
+            }
+            | Self::Mxfp4 {
                 model,
                 time_embeddings,
             } => model.infer(
@@ -172,6 +184,10 @@ impl ModelVariant {
             | Self::Fp8Static {
                 model,
                 time_embeddings,
+            }
+            | Self::Mxfp4 {
+                model,
+                time_embeddings,
             } => model.infer_with_dump(
                 patches,
                 token_ids,
@@ -200,6 +216,10 @@ impl ModelVariant {
             | Self::Fp8Static {
                 model,
                 time_embeddings,
+            }
+            | Self::Mxfp4 {
+                model,
+                time_embeddings,
             } => operation.run(model, time_embeddings),
         }
     }
@@ -216,7 +236,8 @@ impl ModelVariant {
         match self {
             Self::Bf16 { model, .. }
             | Self::Int8Dynamic { model, .. }
-            | Self::Fp8Static { model, .. } => model.blocks.preprocess(images, patches, layout),
+            | Self::Fp8Static { model, .. }
+            | Self::Mxfp4 { model, .. } => model.blocks.preprocess(images, patches, layout),
         }
     }
     pub(in crate::ascend_pi05) fn calibrate(
@@ -261,7 +282,8 @@ impl ModelVariant {
                 ..
             }
             | Self::Int8Dynamic { model, time_embeddings }
-            | Self::Fp8Static { model, time_embeddings } => {
+            | Self::Fp8Static { model, time_embeddings }
+            | Self::Mxfp4 { model, time_embeddings } => {
                 #[cfg(any(feature = "ascend-910b-fusions", feature = "ascend-910b-bf16"))]
                 let result = model.prepare_all_modulation(time_embeddings);
                 #[cfg(not(any(feature = "ascend-910b-fusions", feature = "ascend-910b-bf16")))]
@@ -288,7 +310,8 @@ impl ModelVariant {
         match self {
             Self::Bf16 { model, .. }
             | Self::Int8Dynamic { model, .. }
-            | Self::Fp8Static { model, .. } => {
+            | Self::Fp8Static { model, .. }
+            | Self::Mxfp4 { model, .. } => {
                 let PreparedModulation::Bf16(modulation) = modulation;
                 model.infer_with_modulation(patches, token_ids, token_count, noise, modulation, position_offset)
             }

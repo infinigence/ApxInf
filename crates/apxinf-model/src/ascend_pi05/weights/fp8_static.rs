@@ -1052,6 +1052,10 @@ pub(super) fn device_language_layer(
         output,
         post_attention_norm_scale,
         gate_up,
+        // FP8 keeps the fused gate/up payload; the split halves are uploaded for
+        // the backbones that read them (they are otherwise untouched).
+        gate: from_host_parts(&[&weights.mlp.gate], ctx)?,
+        up: from_host_parts(&[&weights.mlp.up], ctx)?,
         down,
         gate_up_packed_weight,
         gate_up_packed_scales,

@@ -7,11 +7,63 @@ use std::ffi::{c_char, c_void, CStr};
 use super::pointwise::native::*;
 use super::norm::native::*;
 use super::rope::native::*;
+/// CATLASS (dlopen) fused-kernel launcher entries, ported for the 950
+/// CATLASS GEMM library (`APXINF_CATLASS_GEMM_SO`). Every launcher stays gated
+/// by `cfg(apxinf_catlass_gemm)`, which build.rs sets only when that library
+/// was built; without it the module compiles to a few unused native twins and
+/// changes no behaviour.
+#[cfg(feature = "950-mxfp4")]
+mod catlass;
+
+// Re-export, one by one, the catlass entries consumed by the GEMM / pointwise
+// / norm op layers. A glob would also widen this module's own native twins.
+#[cfg(apxinf_catlass_gemm)]
+pub(super) use catlass::{
+    try_action_add_rms, try_action_attn_pv_quant, try_action_gateup, try_action_gateup_geglu,
+    try_action_qkv, try_action_splitk, try_action_splitk_norm, try_euler_update, try_qkv_rope,
+    try_vision_fc,
+};
+// MXFP4 launchers that have no local wrapper in this module; the rest
+// are defined below as `try_*` wrappers that forward to `catlass::`.
+#[cfg(feature = "950-mxfp4")]
+pub(super) use catlass::{
+    try_action_attn_fused, try_action_qk_softmax, try_action_qkv_mx_split_rope, try_dynamic_mx_quant_fast, try_geglu_mx_quant_cat, try_layernorm_mx_quant_cat, try_vit_gelu_pad_mx_quant_cat,
+};
+
 extern "C" {
     fn aclrtGetLastError(level: i32) -> i32;
     fn aclrtGetSocName() -> *const c_char;
     fn aclrtGetDeviceInfo(device_id: u32, attr: i32, value: *mut i64) -> i32;
-
+    fn launch_geglu_mx_quant(
+        stream: *mut c_void,
+        x: *mut c_void,
+        codes: *mut c_void,
+        scales: *mut c_void,
+        rows: u32,
+        cols: u32,
+        blocks: u32,
+    ) -> i32;
+    fn launch_vit_gelu_pad_mx_quant(
+        stream: *mut c_void,
+        x: *mut c_void,
+        codes: *mut c_void,
+        scales: *mut c_void,
+        rows: u32,
+        blocks: u32,
+    ) -> i32;
+    fn launch_dit_gate_add_rmsnorm_mx_quant(
+        stream: *mut c_void,
+        proj: *mut c_void,
+        gate: *mut c_void,
+        residual: *mut c_void,
+        gamma: *mut c_void,
+        hidden_out: *mut c_void,
+        codes: *mut c_void,
+        scales: *mut c_void,
+        rows: u32,
+        eps: f32,
+        blocks: u32,
+    ) -> i32;
 }
 
 // ── Experiment switches (opt-in, process-stable) ──────────────────────
@@ -1723,4 +1775,678 @@ fn gate_blocks() -> u32 {
     // 50 rows over 16 blocks: 12 blocks take 4 rows and 1 takes 2.
     // Full-model paired A/B against 18 blocks: +0.069 ms median (4/4 wins).
     16
+}
+
+// ── MXFP4 launcher wrappers (950-mxfp4 build) ─────────────────────────────
+// Each entry forwards to the CATLASS launcher in `catlass.rs` and returns
+// Ok(false) when the shape/pointer contract does not match, so callers can
+// fall back to the plain multi-op path. Gated by `apxinf_catlass_gemm`.
+/// Fused Vision MXFP4 QKV GEMM + bias + SplitV. Returns Ok(false) when shape
+/// or pointer contracts do not match, so callers fall back to the split path.
+#[cfg(all(apxinf_catlass_gemm, feature = "950-mxfp4"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_vision_qkv_split_mx(
+    ctx: &AscendNewContext,
+    input_codes: &Tensor,
+    input_scales: &Tensor,
+    weights_codes: &Tensor,
+    weights_scales: &Tensor,
+    bias: &Tensor,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    rows: usize,
+    kdim: usize,
+    n: usize,
+) -> Result<bool> {
+    let dev = Device::Npu(ctx.device_id());
+    let on_dev = |t: &Tensor| t.device() == dev;
+    if !on_dev(input_codes) || !on_dev(input_scales) || !on_dev(weights_codes)
+        || !on_dev(weights_scales) || !on_dev(bias) || !on_dev(q) || !on_dev(k)
+        || !on_dev(v)
+        || input_codes.dtype() != DType::E2M1Pair
+        || input_scales.dtype() != DType::E8M0
+        || weights_codes.dtype() != DType::E2M1Pair
+        || weights_scales.dtype() != DType::E8M0
+        || bias.dtype() != DType::BF16
+        || q.dtype() != DType::BF16 || k.dtype() != DType::BF16
+        || v.dtype() != DType::BF16
+        || rows == 0 || kdim % 64 != 0 || n != 3456
+        || bias.numel() != n
+        || q.numel() != rows * 1152
+        || k.numel() != rows * 1152
+        || v.numel() != rows * 1152
+    {
+        return Ok(false);
+    }
+    catlass::try_vision_qkv_split_mx(
+        ctx, input_codes, input_scales, weights_codes, weights_scales, bias,
+        q, k, v, rows, kdim, n,
+    )
+}
+
+/// Fused Vision residual-add + LayerNorm + MX quant. Returns Ok(false) when
+/// geometry is unsupported so the caller keeps the multi-op path.
+#[cfg(all(apxinf_catlass_gemm, feature = "950-mxfp4"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_layernorm_mx_quant(
+    ctx: &AscendNewContext,
+    x1: &Tensor,
+    x2: Option<&Tensor>,
+    pbias: Option<&Tensor>,
+    gamma: &Tensor,
+    beta: &Tensor,
+    hidden_out: Option<&Tensor>,
+    codes: &Tensor,
+    scales: &Tensor,
+    rows: usize,
+    cols: usize,
+    eps: f32,
+) -> Result<bool> {
+    let dev = Device::Npu(ctx.device_id());
+    let on_dev = |t: &Tensor| t.device() == dev;
+    if !supported(ctx, &[x1, gamma, beta])
+        || !on_dev(codes) || !on_dev(scales)
+        || x1.dtype() != DType::BF16
+        || gamma.dtype() != DType::BF16
+        || beta.dtype() != DType::BF16
+        || codes.dtype() != DType::E2M1Pair
+        || scales.dtype() != DType::E8M0
+        || cols != 1152
+        || rows == 0
+        || x1.shape().dims() != [rows, cols]
+        || gamma.numel() != cols
+        || beta.numel() != cols
+        || codes.size_in_bytes() < rows * cols / 2
+        || scales.size_in_bytes() < rows * cols / 32
+    {
+        return Ok(false);
+    }
+    if let Some(t) = x2 {
+        if t.dtype() != DType::BF16 || t.shape().dims() != [rows, cols] || !on_dev(t) {
+            return Ok(false);
+        }
+    }
+    if let Some(t) = pbias {
+        if t.dtype() != DType::BF16 || t.numel() != cols || !on_dev(t) {
+            return Ok(false);
+        }
+    }
+    if let Some(t) = hidden_out {
+        if t.dtype() != DType::BF16 || t.shape().dims() != [rows, cols] || !on_dev(t) {
+            return Ok(false);
+        }
+    }
+    catlass::try_layernorm_mx_quant_cat(
+        ctx, x1, x2, pbias, gamma, beta, hidden_out, codes, scales, rows, cols, eps,
+    )
+}
+
+/// Fused Vision MXFP4 GEMM + residual-add + LayerNorm + MX quant.
+#[cfg(all(apxinf_catlass_gemm, feature = "950-mxfp4"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_vision_gemm_layernorm_mx_quant(
+    ctx: &AscendNewContext,
+    variant: i32,
+    a_codes: &Tensor,
+    a_scales: &Tensor,
+    b_codes: &Tensor,
+    b_scales: &Tensor,
+    bias: Option<&Tensor>,
+    residual: &Tensor,
+    pbias: Option<&Tensor>,
+    gamma: &Tensor,
+    beta: &Tensor,
+    proj_hidden: &Tensor,
+    codes: &Tensor,
+    scales: &Tensor,
+    rows: usize,
+    k: usize,
+) -> Result<bool> {
+    if !supported(ctx, &[residual, gamma, beta, proj_hidden]) {
+        return Ok(false);
+    }
+    catlass::try_vision_gemm_layernorm_mx_quant(
+        ctx, variant, a_codes, a_scales, b_codes, b_scales, bias, residual, pbias,
+        gamma, beta, proj_hidden, codes, scales, rows, k,
+    )
+}
+
+/// Fused language-prefix MXFP4 QKV GEMM + split + RoPE.
+#[cfg(all(apxinf_catlass_gemm, feature = "950-mxfp4"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_language_qkv_mx_split_rope(
+    ctx: &AscendNewContext,
+    a_codes: &Tensor,
+    a_scales: &Tensor,
+    b_codes: &Tensor,
+    b_scales: &Tensor,
+    cos: usize,
+    sin: usize,
+    q: &Tensor,
+    k_ptr: usize,
+    v_ptr: usize,
+    rows: usize,
+    k: usize,
+    n: usize,
+) -> Result<bool> {
+    catlass::try_language_qkv_mx_split_rope(
+        ctx, a_codes, a_scales, b_codes, b_scales, cos, sin, q, k_ptr, v_ptr, rows, k, n,
+    )
+}
+
+/// GeGLU + activation MX quant for the MXFP4 path. `input` is the
+/// `[rows, 2*cols]` BF16 QMM output; writes packed E2M1 codes (`[rows, cols/2]`)
+/// and E8M0 scales (`[rows, cols/32]`) into the head of the provided buffers.
+/// Row-wise BF16 -> MXFP4 activation quant (native), returns false on any
+/// geometry/dtype mismatch so the caller keeps the aclnn DynamicMxQuant path.
+pub(super) fn try_dynamic_mx_quant(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    codes: &Tensor,
+    scales: &Tensor,
+    rows: usize,
+    cols: usize,
+) -> Result<bool> {
+    if input.dtype() != DType::BF16
+        || codes.dtype() != DType::E2M1Pair
+        || scales.dtype() != DType::E8M0
+        || !supported(ctx, &[input])
+        || input.shape().dims() != [rows, cols]
+        || cols == 0
+        || cols % 64 != 0
+        || rows == 0
+        || rows > u32::MAX as usize
+        || cols > 4096
+        || codes.size_in_bytes() < rows * cols / 2
+        || scales.size_in_bytes() < rows * cols / 32
+    {
+        return Ok(false);
+    }
+    #[cfg(all(apxinf_catlass_gemm, feature = "950-mxfp4"))]
+    {
+        catlass::try_dynamic_mx_quant_fast(ctx, input, codes, scales, rows, cols)
+    }
+    #[cfg(not(all(apxinf_catlass_gemm, feature = "950-mxfp4")))]
+    {
+        let _ = (ctx, input, codes, scales, rows, cols);
+        Ok(false)
+    }
+}
+
+pub(super) fn try_geglu_mx_quant(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    codes: &Tensor,
+    scales: &Tensor,
+    rows: usize,
+    cols: usize,
+) -> Result<()> {
+    if input.dtype() != DType::BF16
+        || !supported(ctx, &[input])
+        || input.shape().dims() != [rows, 2 * cols]
+        || cols == 0
+        || cols % 4096 != 0
+        || rows == 0
+        || rows > u32::MAX as usize
+        || cols > u32::MAX as usize
+    {
+        return Err(Error::Other("geglu_mx_quant geometry/dtype mismatch".into()));
+    }
+    let aiv = device_vector_core_num(ctx.bound_device_id())? as usize;
+    let tasks = rows * (cols / 4096);
+    let blocks = tasks.clamp(1, aiv) as u32;
+    #[cfg(all(apxinf_catlass_gemm, feature = "950-mxfp4"))]
+    if catlass::try_geglu_mx_quant_cat(ctx, input, codes, scales, rows, cols, blocks)? {
+        return Ok(());
+    }
+    status(unsafe {
+        launch_geglu_mx_quant(
+            ctx.raw_stream(),
+            ptr(input)?,
+            ptr(codes)?,
+            ptr(scales)?,
+            rows as u32,
+            cols as u32,
+            blocks,
+        )
+    })
+}
+
+/// Fused action first-layer RMSNorm + MXFP4 activation quant.
+pub(super) fn try_dit_rmsnorm_mx_quant(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    gamma: &Tensor,
+    codes: &Tensor,
+    scales: &Tensor,
+    rows: usize,
+    cols: usize,
+    eps: f32,
+) -> Result<bool> {
+    let dev = Device::Npu(ctx.device_id());
+    let on_dev = |t: &Tensor| t.device() == dev;
+    if !on_dev(input) || !on_dev(gamma) || !on_dev(codes) || !on_dev(scales)
+        || input.dtype() != DType::BF16
+        || gamma.dtype() != DType::BF16
+        || codes.dtype() != DType::E2M1Pair
+        || scales.dtype() != DType::E8M0
+        || cols != 1024
+        || rows == 0
+        || rows > 56
+        || input.shape().dims() != [rows, cols]
+        || gamma.numel() != cols
+        || codes.size_in_bytes() < 2 * rows * cols / 2
+        || scales.size_in_bytes() < 2 * rows * cols / 32
+    {
+        return Ok(false);
+    }
+    #[cfg(all(apxinf_catlass_gemm, feature = "950-mxfp4"))]
+    {
+        catlass::try_dit_rmsnorm_mx_quant(ctx, input, gamma, codes, scales, rows, cols, eps)
+    }
+    #[cfg(not(all(apxinf_catlass_gemm, feature = "950-mxfp4")))]
+    {
+        let _ = (rows, cols, eps);
+        Ok(false)
+    }
+}
+
+/// Fused vision fc1 MXFP4 GEMM + bias + GELU + zero pad + activation MX quant.
+#[cfg(all(apxinf_catlass_gemm, feature = "950-mxfp4"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_vit_fc1_gemm_gelu_mx(
+    ctx: &AscendNewContext,
+    a_codes: &Tensor,
+    a_scales: &Tensor,
+    b_codes: &Tensor,
+    b_scales: &Tensor,
+    bias: &Tensor,
+    codes: &Tensor,
+    scales: &Tensor,
+    rows: usize,
+    k: usize,
+    n: usize,
+) -> Result<bool> {
+    catlass::try_vit_fc1_gemm_gelu_mx(
+        ctx, a_codes, a_scales, b_codes, b_scales, bias, codes, scales, rows, k, n,
+    )
+}
+
+/// Vision fc1 GELU (tanh) + zero pad 4304->4352 + activation MX quant.
+pub(super) fn try_vit_gelu_pad_mx_quant(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    codes: &Tensor,
+    scales: &Tensor,
+    rows: usize,
+) -> Result<()> {
+    if input.dtype() != DType::BF16
+        || !supported(ctx, &[input])
+        || input.shape().dims() != [rows, 4304]
+        || rows == 0
+        || rows > u32::MAX as usize
+    {
+        return Err(Error::Other(
+            "vit_gelu_pad_mx_quant geometry/dtype mismatch".into(),
+        ));
+    }
+    let aiv = device_vector_core_num(ctx.bound_device_id())? as usize;
+    let blocks = rows.div_ceil(2).clamp(1, aiv) as u32;
+    #[cfg(all(apxinf_catlass_gemm, feature = "950-mxfp4"))]
+    if catlass::try_vit_gelu_pad_mx_quant_cat(ctx, input, codes, scales, rows, blocks)? {
+        return Ok(());
+    }
+    status(unsafe {
+        launch_vit_gelu_pad_mx_quant(
+            ctx.raw_stream(),
+            ptr(input)?,
+            ptr(codes)?,
+            ptr(scales)?,
+            rows as u32,
+            blocks,
+        )
+    })
+}
+
+/// Action expert gate mul + residual add + RMSNorm + activation MX quant.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_dit_gate_add_rmsnorm_mx_quant(
+    ctx: &AscendNewContext,
+    proj: &Tensor,
+    gate: &Tensor,
+    residual: &Tensor,
+    gamma: &Tensor,
+    hidden_out: &Tensor,
+    codes: &Tensor,
+    scales: &Tensor,
+    rows: usize,
+    eps: f32,
+) -> Result<()> {
+    if proj.dtype() != DType::BF16
+        || gate.dtype() != DType::BF16
+        || residual.dtype() != DType::BF16
+        || gamma.dtype() != DType::BF16
+        || hidden_out.dtype() != DType::BF16
+        || !supported(ctx, &[proj, gate, residual, gamma, hidden_out])
+        || proj.shape().dims() != [rows, 1024]
+        || gate.shape().dims() != [rows, 1024]
+        || residual.shape().dims() != [rows, 1024]
+        || hidden_out.shape().dims() != [rows, 1024]
+        || gamma.numel() != 1024
+        || rows == 0
+        || rows > u32::MAX as usize
+    {
+        return Err(Error::Other(
+            "dit_gate_add_rmsnorm_mx_quant geometry/dtype mismatch".into(),
+        ));
+    }
+    status(unsafe {
+        launch_dit_gate_add_rmsnorm_mx_quant(
+            ctx.raw_stream(),
+            ptr(proj)?,
+            ptr(gate)?,
+            ptr(residual)?,
+            ptr(gamma)?,
+            ptr(hidden_out)?,
+            ptr(codes)?,
+            ptr(scales)?,
+            rows as u32,
+            eps,
+            14,
+        )
+    })
+}
+
+
+/// Fused MXFP4 W4A4 gate/up GEMM + GeGLU + activation MX quant (CatLASS
+/// mixed cube/vector kernel). Returns Ok(false) when the CatLASS kernel
+/// library or the shape is unavailable so the caller keeps the aclnn path.
+#[cfg(all(apxinf_catlass_gemm, feature = "950-mxfp4"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_mx_geglu_quant(
+    ctx: &AscendNewContext,
+    a_codes: &Tensor,
+    a_scales: &Tensor,
+    b_codes: &Tensor,
+    b_scales: &Tensor,
+    bias: Option<&Tensor>,
+    out_codes: &Tensor,
+    out_scales: &Tensor,
+    rows: usize,
+    k: usize,
+    n: usize,
+) -> Result<bool> {
+    catlass::try_mx_geglu_quant(
+        ctx, a_codes, a_scales, b_codes, b_scales, bias, out_codes, out_scales,
+        rows, k, n,
+    )
+}
+
+/// Plain CatLASS MXFP4 W4A4 GEMM writing BF16 [rows, n] with optional F32 bias.
+#[cfg(all(apxinf_catlass_gemm, feature = "950-mxfp4"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_mx_gemm_plain(
+    ctx: &AscendNewContext,
+    a_codes: &Tensor,
+    a_scales: &Tensor,
+    b_codes: &Tensor,
+    b_scales: &Tensor,
+    bias: Option<&Tensor>,
+    out: &Tensor,
+    rows: usize,
+    k: usize,
+    n: usize,
+) -> Result<bool> {
+    catlass::try_mx_gemm_plain(
+        ctx, a_codes, a_scales, b_codes, b_scales, bias, out, rows, k, n,
+    )
+}
+
+/// Fused MXFP4 action GEMM + gate-add-RMSNorm + activation MX quant.
+#[cfg(all(apxinf_catlass_gemm, feature = "950-mxfp4"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_mx_gemm_gate_norm_quant(
+    ctx: &AscendNewContext,
+    a_codes: &Tensor,
+    a_scales: &Tensor,
+    b_codes: &Tensor,
+    b_scales: &Tensor,
+    proj: &Tensor,
+    gate: &Tensor,
+    residual: &Tensor,
+    gamma: &Tensor,
+    hidden_out: &Tensor,
+    codes: &Tensor,
+    scales: &Tensor,
+    rows: usize,
+    k: usize,
+    n: usize,
+    eps: f32,
+) -> Result<bool> {
+    catlass::try_mx_gemm_gate_norm_quant(
+        ctx, a_codes, a_scales, b_codes, b_scales, proj, gate, residual, gamma,
+        hidden_out, codes, scales, rows, k, n, eps,
+    )
+}
+
+/// Fused MXFP4 action GEMM + gate-add-RMSNorm + activation MX quant with
+/// an optional BF16 normalized output for the final action layer.
+#[cfg(all(apxinf_catlass_gemm, feature = "950-mxfp4"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_mx_gemm_gate_norm_quant_norm(
+    ctx: &AscendNewContext,
+    a_codes: &Tensor,
+    a_scales: &Tensor,
+    b_codes: &Tensor,
+    b_scales: &Tensor,
+    proj: &Tensor,
+    gate: &Tensor,
+    residual: &Tensor,
+    gamma: &Tensor,
+    hidden_out: &Tensor,
+    codes: &Tensor,
+    scales: &Tensor,
+    norm_out: &Tensor,
+    rows: usize,
+    k: usize,
+    n: usize,
+    eps: f32,
+) -> Result<bool> {
+    catlass::try_mx_gemm_gate_norm_quant_norm(
+        ctx, a_codes, a_scales, b_codes, b_scales, proj, gate, residual, gamma,
+        hidden_out, codes, scales, norm_out, rows, k, n, eps,
+    )
+}
+
+/// Fused MXFP4 language GEMM + residual-add-RMSNorm + activation MX quant.
+#[cfg(all(apxinf_catlass_gemm, feature = "950-mxfp4"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_mx_gemm_add_rmsnorm_quant(
+    ctx: &AscendNewContext,
+    a_codes: &Tensor,
+    a_scales: &Tensor,
+    b_codes: &Tensor,
+    b_scales: &Tensor,
+    residual: &Tensor,
+    gamma: &Tensor,
+    hidden_out: &Tensor,
+    codes: &Tensor,
+    scales: &Tensor,
+    rows: usize,
+    k: usize,
+    n: usize,
+    eps: f32,
+) -> Result<bool> {
+    catlass::try_mx_gemm_add_rmsnorm_quant(
+        ctx, a_codes, a_scales, b_codes, b_scales, residual, gamma,
+        hidden_out, codes, scales, rows, k, n, eps,
+    )
+}
+
+/// Fully fused BF16 action MQA chain (QK + softmax + PV + MX quant).
+#[cfg(all(apxinf_catlass_gemm, feature = "950-mxfp4"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn action_qkv_mx_split_rope(
+    ctx: &AscendNewContext,
+    a_codes: &Tensor,
+    a_scales: &Tensor,
+    b_codes: &Tensor,
+    b_scales: &Tensor,
+    bias: &Tensor,
+    cos: usize,
+    sin: usize,
+    q: &Tensor,
+    k_ptr: usize,
+    v_ptr: usize,
+    rows: usize,
+    k: usize,
+    n: usize,
+) -> Result<bool> {
+    catlass::try_action_qkv_mx_split_rope(
+        ctx, a_codes, a_scales, b_codes, b_scales, bias, cos, sin, q, k_ptr, v_ptr,
+        rows, k, n,
+    )
+}
+
+#[cfg(all(apxinf_catlass_gemm, feature = "950-mxfp4"))]
+pub(crate) fn action_attn_fused(
+    ctx: &AscendNewContext,
+    q_ptr: usize,
+    k_ptr: usize,
+    probs: &Tensor,
+    v: &Tensor,
+    attn_out: &Tensor,
+    codes: &Tensor,
+    scales: &Tensor,
+    partial: &Tensor,
+) -> Result<bool> {
+    catlass::try_action_attn_fused(ctx, q_ptr, k_ptr, probs, v, attn_out, codes, scales, partial)
+}
+
+#[cfg(not(all(apxinf_catlass_gemm, feature = "950-mxfp4")))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn action_attn_fused(
+    _ctx: &AscendNewContext,
+    _q_ptr: usize,
+    _k_ptr: usize,
+    _probs: &Tensor,
+    _v: &Tensor,
+    _attn_out: &Tensor,
+    _codes: &Tensor,
+    _scales: &Tensor,
+    _partial: &Tensor,
+) -> Result<bool> {
+    Ok(false)
+}
+
+/// Fused BF16 action-attention PV GEMM + MXFP4 activation quant.
+#[cfg(all(apxinf_catlass_gemm, feature = "950-mxfp4"))]
+pub(crate) fn action_attn_pv_quant(
+    ctx: &AscendNewContext,
+    probs: &Tensor,
+    v: &Tensor,
+    attn_out: &Tensor,
+    codes: &Tensor,
+    scales: &Tensor,
+) -> Result<bool> {
+    catlass::try_action_attn_pv_quant(ctx, probs, v, attn_out, codes, scales)
+}
+/// Fused MXFP4 action gate_up GEMM + GeGLU + activation MX quant.
+#[cfg(all(apxinf_catlass_gemm, feature = "950-mxfp4"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_action_gateup_geglu_mx(
+    ctx: &AscendNewContext,
+    a_codes: &Tensor,
+    a_scales: &Tensor,
+    b_codes: &Tensor,
+    b_scales: &Tensor,
+    bias: &Tensor,
+    scratch: &Tensor,
+    out_codes: &Tensor,
+    out_scales: &Tensor,
+    rows: usize,
+    k: usize,
+    n: usize,
+) -> Result<bool> {
+    catlass::try_action_gateup_geglu_mx(
+        ctx, a_codes, a_scales, b_codes, b_scales, bias, scratch,
+        out_codes, out_scales, rows, k, n,
+    )
+}
+
+/// Fused BF16 action QK GEMM + row softmax (in-place on the probs buffer).
+#[cfg(all(apxinf_catlass_gemm, feature = "950-mxfp4"))]
+pub(crate) fn action_qk_softmax(
+    ctx: &AscendNewContext,
+    q_ptr: usize,
+    k_ptr: usize,
+    out: &Tensor,
+) -> Result<bool> {
+    catlass::try_action_qk_softmax(ctx, q_ptr, k_ptr, out)
+}
+
+#[cfg(not(all(apxinf_catlass_gemm, feature = "950-mxfp4")))]
+pub(crate) fn action_qk_softmax(
+    _ctx: &AscendNewContext,
+    _q_ptr: usize,
+    _k_ptr: usize,
+    _out: &Tensor,
+) -> Result<bool> {
+    Ok(false)
+}
+
+#[cfg(all(apxinf_catlass_gemm, feature = "950-mxfp4"))]
+pub(super) fn try_language_qkv_rope(
+    ctx: &AscendNewContext,
+    a: &RopeArgs<'_>,
+    cos: usize,
+    sin: usize,
+) -> Result<bool> {
+    catlass::try_language_qkv_rope(ctx, a, cos, sin)
+}
+
+#[cfg(not(all(apxinf_catlass_gemm, feature = "950-mxfp4")))]
+pub(super) fn try_language_qkv_rope(
+    _ctx: &AscendNewContext,
+    _a: &RopeArgs<'_>,
+    _cos: usize,
+    _sin: usize,
+) -> Result<bool> {
+    Ok(false)
+}
+
+/// Fully fused action-expert layer (QKV+RoPE, MQA, output norm, gate_up GeGLU,
+/// down norm) in one mixed AIC/AIV kernel.
+#[cfg(all(apxinf_catlass_gemm, feature = "950-mxfp4"))]
+pub(in crate::ops::npu950) use catlass::ActionLayerFusedArgs;
+
+#[cfg(all(apxinf_catlass_gemm, feature = "950-mxfp4"))]
+pub(in crate::ops::npu950) fn try_action_layer_fused(
+    ctx: &AscendNewContext,
+    args: &ActionLayerFusedArgs,
+) -> Result<bool> {
+    catlass::try_action_layer_fused(ctx, args)
+}
+
+#[cfg(all(apxinf_catlass_gemm, feature = "950-mxfp4"))]
+pub(in crate::ops::npu950) use catlass::VisionLayerPostFusedArgs;
+
+#[cfg(all(apxinf_catlass_gemm, feature = "950-mxfp4"))]
+pub(in crate::ops::npu950) fn try_vision_layer_post_fused(
+    ctx: &AscendNewContext,
+    args: &VisionLayerPostFusedArgs,
+) -> Result<bool> {
+    catlass::try_vision_layer_post_fused(ctx, args)
+}
+
+#[cfg(all(apxinf_catlass_gemm, feature = "950-mxfp4"))]
+pub(in crate::ops::npu950) use catlass::LanguageLayerPostFusedArgs;
+
+#[cfg(all(apxinf_catlass_gemm, feature = "950-mxfp4"))]
+pub(in crate::ops::npu950) fn try_language_layer_post_fused(
+    ctx: &AscendNewContext,
+    args: &LanguageLayerPostFusedArgs,
+) -> Result<bool> {
+    catlass::try_language_layer_post_fused(ctx, args)
 }

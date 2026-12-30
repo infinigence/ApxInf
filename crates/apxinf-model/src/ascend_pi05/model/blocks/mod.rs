@@ -12,6 +12,12 @@ pub(super) mod bf16;
 #[cfg(feature = "ascend-950-fp8")]
 #[path = "fp8_950/mod.rs"]
 pub(super) mod bf16;
+/// MXFP4 W4A4 backbone: its own copy of the 950 residual tree with MX-quantized
+/// language projections. Deliberately NOT shared with `bf16_950/` or
+/// `fp8_950/` so each precision owns its whole network.
+#[cfg(feature = "ascend-950-mxfp4")]
+#[path = "mxfp4_950/mod.rs"]
+pub(super) mod bf16;
 // Projection helpers owned by the FP8 tree. They live under `fp8_950/` and are
 // declared here because that tree calls them as `super::fp8_static` from its
 // module-level functions, where `super` is this module.
@@ -21,6 +27,11 @@ pub(super) mod fp8_static;
 #[cfg(feature = "ascend-950-fp8")]
 #[path = "fp8_950/int8_dynamic.rs"]
 pub(super) mod int8_dynamic;
+/// MXFP4 MX-quantized projections (W4A4 language tower + MX vision prologues).
+/// A self-contained module, not shared with the BF16 or FP8 backbones.
+#[cfg(feature = "ascend-950-mxfp4")]
+#[path = "mxfp4_950/mxfp4.rs"]
+pub(super) mod mxfp4;
 pub(super) use bf16::backbone::Bf16Blocks;
 pub use bf16::backbone::Bf16PrefixKvCache;
 
@@ -88,12 +99,30 @@ impl DenoiseHistory {
         if solver == crate::ascend_pi05::DenoiseSolver::Euler {
             return Ok((velocity, dt));
         }
+        // AB2 combination, composed exactly like the 910B BF16 backbone:
+        //
+        //   partial  = v - 0.5*v_prev          (aclnnSub with alpha=0.5)
+        //   combined = partial + 0.5*v         (one Euler axpy)
+        //
+        // which evaluates to `1.5*v - 0.5*v_prev` in three pointwise launches
+        // (one sub + one axpy) instead of scaling both operands first. The
+        // action state is only (batch, horizon*action_dim), so the fused form
+        // keeps the captured graph at the same node count as the reference.
         let combined = if let Some(previous) = &self.0 {
-            let current = scale_velocity(ctx, &velocity, 1.5)?;
-            let previous = scale_velocity(ctx, previous, 0.5)?;
-            let mut combined = ctx.allocate_output(velocity.shape().clone(), DType::BF16)?;
-            backend::ops::sub(ctx, &current, &previous, 1.0, &mut combined)?;
-            combined
+            #[cfg(feature = "ascend-950-mxfp4")]
+            {
+                let mut partial = ctx.allocate_output(velocity.shape().clone(), DType::BF16)?;
+                backend::ops::sub(ctx, &velocity, previous, 0.5, &mut partial)?;
+                backend::ops::euler_update(ctx, &partial, &velocity, 0.5)?
+            }
+            #[cfg(not(feature = "ascend-950-mxfp4"))]
+            {
+                let current = scale_velocity(ctx, &velocity, 1.5)?;
+                let previous = scale_velocity(ctx, previous, 0.5)?;
+                let mut combined = ctx.allocate_output(velocity.shape().clone(), DType::BF16)?;
+                backend::ops::sub(ctx, &current, &previous, 1.0, &mut combined)?;
+                combined
+            }
         } else {
             velocity.clone()
         };

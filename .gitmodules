@@ -1,3 +1,6 @@
 [submodule "crates/apxinf-ascend/src/ops/npu950_bf16/third_party/catlass"]
 	path = crates/apxinf-ascend/src/ops/npu950_bf16/third_party/catlass
 	url = https://gitcode.com/cann/catlass.git
+[submodule "crates/apxinf-ascend/src/ops/npu950/catlass_gemm/third_party/catlass"]
+	path = crates/apxinf-ascend/src/ops/npu950/catlass_gemm/third_party/catlass
+	url = https://gitcode.com/cann/catlass.git

@@ -23,6 +23,13 @@ pub enum DType {
     /// logical-shape field means every existing size and stride computation
     /// stays correct without a second notion of shape.
     E2M1Pair,
+    /// An 8-bit exponent-only float (OCP MX block scale): the byte stores
+    /// `exponent + 127` and decodes to `2^exponent`.
+    ///
+    /// Used as the block-scale dtype of MXFP4/MXFP8 operands
+    /// (`aclnnDynamicMxQuant` / `aclnnQuantMatmulV5`); one byte per 32-element
+    /// block, so an `[N, K]` operand carries `[N, K/32]` scale bytes.
+    E8M0,
 }
 
 impl DType {
@@ -36,6 +43,7 @@ impl DType {
             DType::I32 => 4,
             DType::I64 => 8,
             DType::E2M1Pair => 1,
+            DType::E8M0 => 1,
         }
     }
 }
@@ -51,6 +59,7 @@ impl std::fmt::Display for DType {
             DType::I32 => write!(f, "i32"),
             DType::I64 => write!(f, "i64"),
             DType::E2M1Pair => write!(f, "e2m1_pair"),
+            DType::E8M0 => write!(f, "e8m0"),
         }
     }
 }
