@@ -26,6 +26,16 @@ extern "C" {
         beta: *mut c_void,
         log_decay: *mut c_void,
     ) -> u32;
+
+    fn aclrtlaunch_apxinf_delta_cann_gates_320_bf16_910b(
+        blocks: u32,
+        stream: *mut c_void,
+        ab: *mut c_void,
+        dt_bias: *mut c_void,
+        negative_decay: *mut c_void,
+        beta: *mut c_void,
+        log_decay: *mut c_void,
+    ) -> u32;
 }
 
 const PROJECTED: usize = 2 * HEADS;
@@ -44,7 +54,7 @@ pub fn try_cann_gates_bf16(
     let &[rows, projected] = ab.shape().dims() else {
         return Ok(false);
     };
-    if !matches!(rows, 384 | 448)
+    if !matches!(rows, 320 | 384 | 448)
         || projected != PROJECTED
         || dt_bias.shape().dims() != [HEADS]
         || negative_decay.shape().dims() != [HEADS]
@@ -119,8 +129,10 @@ pub fn try_cann_gates_bf16(
     ) -> u32;
     let launch: Launch = if rows == 448 {
         aclrtlaunch_apxinf_delta_cann_gates_bf16_910b
-    } else {
+    } else if rows == 384 {
         aclrtlaunch_apxinf_delta_cann_gates_384_bf16_910b
+    } else {
+        aclrtlaunch_apxinf_delta_cann_gates_320_bf16_910b
     };
     let status = unsafe {
         launch(

@@ -37,4 +37,14 @@ impl PreparedForward<'_> {
     pub fn prefill_short(&self) -> bool {
         self.blocks.prefill_short(&self.inputs)
     }
+
+    /// Whether the next forward uses the cached-prefix 320-row suffix path.
+    pub fn suffix_ready(&self) -> bool {
+        self.blocks.suffix_ready(&self.inputs)
+    }
+
+    /// Seed the fixed 64-token prefix cache from the current request inputs.
+    pub fn seed_prefix(&mut self) -> Result<()> {
+        self.blocks.seed_prefix(&self.inputs)
+    }
 }

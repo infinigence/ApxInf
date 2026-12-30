@@ -38,7 +38,7 @@ pub fn try_packed_qkv_rms_partial_rope_bf16(
     let &[tokens, 5120] = packed.shape().dims() else {
         return Ok(None);
     };
-    if !matches!(tokens, 16 | 384 | 448 | 528)
+    if !matches!(tokens, 16 | 320 | 384 | 448 | 528)
         || [packed, &*key, &*value]
             .iter()
             .any(|t| t.dtype() != DType::BF16)

@@ -15,6 +15,28 @@ use ops::{
 const LANGUAGE: &str = "model.language_model";
 const QK_L2_EPS: f32 = 1e-6;
 
+/// Normalized layer input. When the fused add/RMS/quantization kernel ran,
+/// the BF16 tensor is only materialized for consumers that still read it.
+pub(super) struct Normed {
+    bf16: Option<Tensor>,
+    quant: Option<(Tensor, Tensor)>,
+}
+
+impl Normed {
+    pub(super) fn from_bf16(tensor: Tensor) -> Self {
+        Self {
+            bf16: Some(tensor),
+            quant: None,
+        }
+    }
+
+    fn bf16(&self) -> Result<&Tensor> {
+        self.bf16
+            .as_ref()
+            .ok_or(Error::Contract("missing normalized Nano BF16 input"))
+    }
+}
+
 struct DeltaConstants {
     taps: Vec<Tensor>,
     dt_bias: Tensor,
@@ -131,6 +153,8 @@ pub(super) struct PrefillConstants {
     full: PrefillRows,
     #[cfg(feature = "ascend-910b-bf16-native")]
     short: Option<PrefillRows>,
+    #[cfg(feature = "ascend-910b-bf16-int8")]
+    suffix: Option<SuffixRows>,
 }
 
 impl PrefillConstants {
@@ -171,11 +195,19 @@ impl PrefillConstants {
                 None
             }
         };
+        #[cfg(feature = "ascend-910b-bf16-int8")]
+        let suffix = if short.is_some() {
+            SuffixRows::prepare(math, cfg, inputs, 320, last)?
+        } else {
+            None
+        };
         Ok(Self {
             last,
             full,
             #[cfg(feature = "ascend-910b-bf16-native")]
             short,
+            #[cfg(feature = "ascend-910b-bf16-int8")]
+            suffix,
         })
     }
 
@@ -188,6 +220,11 @@ impl PrefillConstants {
         {
             false
         }
+    }
+
+    #[cfg(feature = "ascend-910b-bf16-int8")]
+    pub(super) fn suffix(&self) -> Option<&SuffixRows> {
+        self.suffix.as_ref()
     }
 
     pub(super) fn rows(&self, short: bool) -> &PrefillRows {
@@ -203,6 +240,203 @@ impl PrefillConstants {
 
     pub(super) fn last(&self) -> usize {
         self.last
+    }
+}
+
+
+/// Per-layer scratch and row views for the 320-row cached-prefix suffix
+/// prefill (prompt rows 64..383).
+#[cfg(feature = "ascend-910b-bf16-int8")]
+pub(super) struct SuffixRows {
+    rows: usize,
+    delta: Vec<Option<DeltaConstants>>,
+    /// Per DeltaNet layer padded [3 + rows, 6144] conv scratch whose first
+    /// three rows hold the cached prefix history and are filled by the seed.
+    convolutions: Vec<Option<ConvolutionScratch>>,
+    /// Per DeltaNet layer FP32 recurrent state [16, 128, 128] after row 63.
+    states: Vec<Option<Tensor>>,
+    mlp: Option<MlpScratch>,
+    cos: Tensor,
+    sin: Tensor,
+    token_ids: Tensor,
+    image_spans: Vec<(usize, usize)>,
+    mask: ops::attention::AttentionVisibility,
+}
+
+#[cfg(feature = "ascend-910b-bf16-int8")]
+impl SuffixRows {
+    fn int8_matrix_ok(math: &Math<'_>, name: &str, dims: (usize, usize)) -> bool {
+        use crate::ascend_walloss::weights::weight_dims;
+        math.weights
+            .optional(&format!("{name}.weight"))
+            .is_some_and(|weight| {
+                weight.dtype() == DType::I8 && weight_dims(weight) == Some(dims)
+            })
+            && math
+                .weights
+                .optional(&format!("{name}.weight_scale"))
+                .is_some_and(|scale| {
+                    scale.dtype() == DType::F32 && scale.shape().dims() == [dims.1]
+                })
+    }
+
+    fn bf16_nz_ok(math: &Math<'_>, name: &str, dims: [usize; 2]) -> bool {
+        math.weights
+            .nz_weight(&format!("{name}.weight"))
+            .is_some_and(|weight| weight.logical_shape().dims() == dims)
+    }
+
+    fn prepare(
+        math: &Math<'_>,
+        cfg: &CheckpointGeometry,
+        inputs: &Inputs,
+        rows: usize,
+        last: usize,
+    ) -> Result<Option<Self>> {
+        let text = cfg.text();
+        let prompt = inputs.token_ids.numel();
+        if prompt < 64 || rows != 320 || text.hidden_size != 2048 || math.int8_scratch.is_none() {
+            return Ok(None);
+        }
+        let Some(prefix_mask) = inputs.prompt_mask_short.as_ref() else {
+            return Ok(None);
+        };
+        let Some(mask) = prefix_mask.try_causal_suffix_view(math.ctx, 64, rows)? else {
+            return Ok(None);
+        };
+        let mut image_spans = Vec::with_capacity(inputs.image_spans.len());
+        for &(start, count) in &inputs.image_spans {
+            let Some(shifted) = start.checked_sub(64) else {
+                return Ok(None);
+            };
+            if shifted + count > rows {
+                return Ok(None);
+            }
+            image_spans.push((shifted, count));
+        }
+        let mut delta = Vec::with_capacity(last + 1);
+        let mut convolutions = Vec::with_capacity(last + 1);
+        let mut states = Vec::with_capacity(last + 1);
+        let channels = text.linear_num_value_heads * text.linear_value_head_dim;
+        let mlp_ready = |prefix: &str| -> bool {
+            SuffixRows::int8_matrix_ok(math, &format!("{prefix}.gate_up_proj"), (2048, 12288))
+                && SuffixRows::int8_matrix_ok(math, &format!("{prefix}.down_proj"), (6144, 2048))
+        };
+        for (index, kind) in text.layer_types.iter().take(last + 1).enumerate() {
+            let layer = format!("{LANGUAGE}.layers.{index}");
+            match kind {
+                LayerKind::LinearAttention => {
+                    let name = format!("{layer}.linear_attn");
+                    let ok = SuffixRows::int8_matrix_ok(
+                        math,
+                        &format!("{name}.in_proj_qkv"),
+                        (2048, 3 * channels),
+                    ) && SuffixRows::int8_matrix_ok(
+                        math,
+                        &format!("{name}.in_proj_z"),
+                        (2048, 2048),
+                    ) && SuffixRows::bf16_nz_ok(math, &format!("{name}.in_proj_ab"), [2048, 32])
+                        && SuffixRows::bf16_nz_ok(math, &format!("{name}.out_proj"), [2048, 2048])
+                        && mlp_ready(&format!("{layer}.mlp"))
+                        && math
+                            .weights
+                            .optional(&format!("{name}.norm.weight"))
+                            .is_some();
+                    if !ok {
+                        return Ok(None);
+                    }
+                    delta.push(Some(DeltaConstants::prepare(math, &name, rows)?));
+                    convolutions.push(ConvolutionScratch::prepare(
+                        math,
+                        rows,
+                        &inputs.conv_zero,
+                        3,
+                    )?);
+                    let Some(state) = math
+                        .output(
+                            (
+                                text.linear_num_value_heads,
+                                text.linear_value_head_dim,
+                                text.linear_value_head_dim,
+                            ),
+                            DType::F32,
+                        )
+                        .ok()
+                    else {
+                        return Ok(None);
+                    };
+                    states.push(Some(state));
+                }
+                LayerKind::FullAttention => {
+                    let name = format!("{layer}.self_attn");
+                    let weights_ok = if index == last {
+                        SuffixRows::int8_matrix_ok(math, &format!("{name}.k_proj"), (2048, 512))
+                            && SuffixRows::int8_matrix_ok(
+                                math,
+                                &format!("{name}.v_proj"),
+                                (2048, 512),
+                            )
+                            && math
+                                .weights
+                                .optional(&format!("{name}.k_norm.weight"))
+                                .is_some()
+                    } else {
+                        let qkv_ok = math
+                            .weights
+                            .int8_qkv_weight(&format!("{name}.qkv_proj.weight"))
+                            .is_some_and(|(codes, scales)| {
+                                use crate::ascend_walloss::weights::weight_dims;
+                                weight_dims(codes) == Some((2048, 5120))
+                                    && scales.dtype() == DType::F32
+                                    && scales.shape().dims() == [5120]
+                            });
+                        qkv_ok
+                            && SuffixRows::bf16_nz_ok(math, &format!("{name}.o_proj"), [2048, 2048])
+                            && math
+                                .weights
+                                .optional(&format!("{name}.q_norm.weight"))
+                                .is_some()
+                            && math
+                                .weights
+                                .optional(&format!("{name}.k_norm.weight"))
+                                .is_some()
+                            && mlp_ready(&format!("{layer}.mlp"))
+                    };
+                    if !weights_ok {
+                        return Ok(None);
+                    }
+                    delta.push(None);
+                    convolutions.push(None);
+                    states.push(None);
+                }
+            }
+        }
+        let prompt_cos = inputs.prompt_cos.reshape((prompt, 64))?;
+        let prompt_sin = inputs.prompt_signed_sin.reshape((prompt, 64))?;
+        let view = |tensor: &Tensor| -> Result<Option<Tensor>> {
+            ops::shape_ops::try_row_view(math.ctx, tensor, 64, rows)?
+                .map(|view| view.reshape((rows, 1, 64)))
+                .transpose()
+        };
+        let (Some(cos), Some(sin)) = (view(&prompt_cos)?, view(&prompt_sin)?) else {
+            return Ok(None);
+        };
+        let ids = inputs.token_ids.reshape((prompt, 1))?;
+        let Some(token_ids) = ops::shape_ops::try_row_view(math.ctx, &ids, 64, rows)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            rows,
+            delta,
+            convolutions,
+            states,
+            mlp: None,
+            cos,
+            sin,
+            token_ids: token_ids.reshape(vec![rows])?,
+            image_spans,
+            mask,
+        }))
     }
 }
 
@@ -262,11 +496,17 @@ impl MlpScratch {
         }))
     }
 
-    pub(super) fn project(&self, math: &Math<'_>, input: &Tensor, name: &str) -> Result<Tensor> {
+    pub(super) fn project(&self, math: &Math<'_>, input: &Normed, name: &str) -> Result<Tensor> {
         let gate_up_key = format!("{name}.gate_up_proj.weight");
         let Some(down) = math.weights.nz_weight(&format!("{name}.down_proj.weight")) else {
-            return math.mlp(input, name, self.width);
+            return math.mlp_with_quant(
+                input.bf16.as_ref(),
+                name,
+                self.width,
+                input.quant.as_ref(),
+            );
         };
+        let input_bf16 = input.bf16()?;
         let mut output = self.down.clone();
         match &self.activation {
             MlpActivationScratch::Cann {
@@ -276,10 +516,20 @@ impl MlpScratch {
                 silu,
             } => {
                 let Some(gate_up) = math.weights.nz_weight(&gate_up_key) else {
-                    return math.mlp(input, name, self.width);
+                    return math.mlp_with_quant(
+                        input.bf16.as_ref(),
+                        name,
+                        self.width,
+                        input.quant.as_ref(),
+                    );
                 };
                 let mut projected = projected.clone();
-                gemm::gemm_two_column_groups_nz_into(math.ctx, input, gate_up, &mut projected)?;
+                gemm::gemm_two_column_groups_nz_into(
+                    math.ctx,
+                    input_bf16,
+                    gate_up,
+                    &mut projected,
+                )?;
                 let mut silu = silu.clone();
                 unary(math.ctx, Unary::Silu, gate, &mut silu)?;
                 // SiLU has consumed the original gate. Its BF16 output and
@@ -297,9 +547,21 @@ impl MlpScratch {
                 } else if let Some(split) = math.weights.nz_weight(&gate_up_key) {
                     gemm::GateUpSwiGluWeight::Split(split)
                 } else {
-                    return math.mlp(input, name, self.width);
+                    return math.mlp_with_quant(
+                        input.bf16.as_ref(),
+                        name,
+                        self.width,
+                        input.quant.as_ref(),
+                    );
                 };
-                gemm::gemm_swiglu_mlp_bf16(math.ctx, input, gate_up, down, scratch, &mut output)?;
+                gemm::gemm_swiglu_mlp_bf16(
+                    math.ctx,
+                    input_bf16,
+                    gate_up,
+                    down,
+                    scratch,
+                    &mut output,
+                )?;
             }
         }
         Ok(output)
@@ -461,18 +723,54 @@ fn norm_head_f32(math: &Math<'_>, x: &Tensor, weight: &str, eps: f32) -> Result<
 
 fn project_kv(
     math: &Math<'_>,
-    x: &Tensor,
+    x: Option<&Tensor>,
+    quantized: Option<&(Tensor, Tensor)>,
     name: &str,
     suffix: &str,
     geometry: &CheckpointGeometry,
     (cache, start): (&mut Kv, usize),
 ) -> Result<Kv> {
     let cfg = geometry.text();
-    let shape = (x.shape().dims()[0], cfg.num_key_value_heads, cfg.head_dim);
+    let rows = match (x, quantized) {
+        (Some(x), _) => x.shape().dims()[0],
+        (None, Some((codes, _))) => codes.shape().dims()[0],
+        (None, None) => return Err(Error::Contract("missing Nano KV projection input")),
+    };
+    let shape = (rows, cfg.num_key_value_heads, cfg.head_dim);
+    let key_name = format!("{name}.k_proj{suffix}");
     let key = math
-        .linear(x, &format!("{name}.k_proj{suffix}"))?
+        .linear_with_quant(&key_name, quantized, x)?
         .reshape(shape)?;
-    let value = cache.project_value(math, x, &format!("{name}.v_proj{suffix}"), start, shape)?;
+    let value_name = format!("{name}.v_proj{suffix}");
+    let quantized_value = {
+        #[cfg(feature = "ascend-910b-bf16-int8")]
+        {
+            quantized.is_some()
+                && math
+                    .weights
+                    .optional(&format!("{value_name}.weight"))
+                    .is_some_and(|weight| weight.dtype() == DType::I8)
+        }
+        #[cfg(not(feature = "ascend-910b-bf16-int8"))]
+        {
+            false
+        }
+    };
+    let value = if quantized_value {
+        let value = math
+            .linear_with_quant(&value_name, quantized, x)?
+            .reshape(shape)?;
+        ops::cache::write_rows(math.ctx, &mut cache.value, start, &value)?;
+        value
+    } else {
+        cache.project_value(
+            math,
+            x.ok_or(Error::Contract("missing Nano KV BF16 input"))?,
+            &value_name,
+            start,
+            shape,
+        )?
+    };
     Ok(Kv {
         key,
         value,
@@ -526,7 +824,8 @@ fn split_packed_qkv(
 
 pub(super) fn qkv(
     math: &Math<'_>,
-    x: &Tensor,
+    x: Option<&Tensor>,
+    quantized: Option<&(Tensor, Tensor)>,
     name: &str,
     suffix: &str,
     geometry: &CheckpointGeometry,
@@ -535,21 +834,71 @@ pub(super) fn qkv(
     cache_rows: (&mut Kv, usize),
 ) -> Result<Qkv> {
     let cfg = geometry.text();
-    let rows = x.shape().dims()[0];
+    let rows = match (x, quantized) {
+        (Some(x), _) => x.shape().dims()[0],
+        (None, Some((codes, _))) => codes.shape().dims()[0],
+        (None, None) => return Err(Error::Contract("missing Nano QKV input")),
+    };
     let width = cfg.head_dim;
     let (cache, start) = cache_rows;
     let q_cols = cfg.num_attention_heads * width;
     let k_cols = cfg.num_key_value_heads * width;
-    let (q, gate, Kv { key, value, .. }) = if let Some(weight) = math
+    let packed_weight = math
         .weights
-        .nz_weight(&format!("{name}.qkv_proj{suffix}.weight"))
-    {
+        .nz_weight(&format!("{name}.qkv_proj{suffix}.weight"));
+    let packed_projection: Option<Tensor> = if let Some(weight) = packed_weight {
+        let x = math.cast(
+            x.ok_or(Error::Contract("missing Nano QKV BF16 input"))?,
+            DType::BF16,
+        )?;
         let mut packed = math.output((rows, 2 * (q_cols + k_cols)), DType::BF16)?;
-        let x = math.cast(x, DType::BF16)?;
         ops::gemm::gemm_weight_nz(math.ctx, &x, weight, &mut packed)?;
+        Some(packed)
+    } else {
+        #[cfg(feature = "ascend-910b-bf16-int8")]
+        {
+            if suffix.is_empty() {
+                if let Some((codes_weight, channel_scales)) = math
+                    .weights
+                    .int8_qkv_weight(&format!("{name}.qkv_proj.weight"))
+                {
+                    let (codes, row_scales) = match quantized {
+                        Some((codes, scales)) => (codes.clone(), scales.clone()),
+                        None => {
+                            let x = math.cast(
+                                x.ok_or(Error::Contract("missing Nano QKV input"))?,
+                                DType::BF16,
+                            )?;
+                            math.quantize_input(&x)?
+                        }
+                    };
+                    let (_, cols) = crate::ascend_walloss::weights::weight_dims(codes_weight)
+                        .ok_or(Error::Contract("invalid Nano INT8 QKV weight shape"))?;
+                    let mut packed = math.output((rows, cols), DType::BF16)?;
+                    math.w8a8_gemm_into(
+                        &codes,
+                        &row_scales,
+                        codes_weight,
+                        channel_scales,
+                        &mut packed,
+                    )?;
+                    Some(packed)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        #[cfg(not(feature = "ascend-910b-bf16-int8"))]
+        {
+            None
+        }
+    };
+    let (q, gate, Kv { key, value, .. }) = if let Some(packed) = packed_projection {
         #[cfg(feature = "ascend-910b-bf16-native")]
         if (cfg.num_attention_heads, cfg.num_key_value_heads, width) == (8, 2, 256)
-            && matches!(rows, 16 | 384 | 448 | 528)
+            && matches!(rows, 16 | 320 | 384 | 448 | 528)
         {
             let key_matrix = cache.key.reshape((cache.key.shape().dims()[0], k_cols))?;
             let value_matrix = cache
@@ -593,11 +942,12 @@ pub(super) fn qkv(
             (cache, start),
         )?
     } else {
+        let x = x.ok_or(Error::Contract("missing Nano QKV fallback input"))?;
         let q = math
             .linear(x, &format!("{name}.q_proj{suffix}"))?
             .reshape((rows, cfg.num_attention_heads, 2 * width))?;
         let [q, gate] = math.split_last(&q, [width; 2])?;
-        let kv = project_kv(math, x, name, suffix, geometry, (cache, start))?;
+        let kv = project_kv(math, Some(x), None, name, suffix, geometry, (cache, start))?;
         (q, gate.reshape((rows, q_cols))?, kv)
     };
     let q = norm_head_f32(
@@ -697,9 +1047,12 @@ fn l2(math: &Math<'_>, input: &Tensor) -> Result<Tensor> {
 fn try_project_with_prefix(
     math: &Math<'_>,
     x: &Tensor,
+    pre_quant: Option<&(Tensor, Tensor)>,
     name: &str,
     scratch: &ConvolutionScratch,
+    quantized: &mut Option<(Tensor, Tensor)>,
 ) -> Result<Option<(Tensor, Tensor)>> {
+    let _ = &quantized;
     let [rows, hidden] = *x.shape().dims() else {
         return Ok(None);
     };
@@ -719,6 +1072,20 @@ fn try_project_with_prefix(
         ops::gemm::gemm_weight_nz(math.ctx, x, weight, &mut projected)?;
     } else {
         let weight = math.weights.get(&weight_name)?;
+        #[cfg(feature = "ascend-910b-bf16-int8")]
+        if weight.dtype() == DType::I8 {
+            if crate::ascend_walloss::weights::weight_dims(weight) != Some((hidden, channels)) {
+                return Ok(None);
+            }
+            let (codes, row_scales) = match pre_quant {
+                Some((codes, scales)) => (codes.clone(), scales.clone()),
+                None => math.quantize_input(x)?,
+            };
+            let channel_scales = math.weights.get(&format!("{name}.weight_scale"))?;
+            math.w8a8_gemm_into(&codes, &row_scales, weight, channel_scales, &mut projected)?;
+            *quantized = Some((codes, row_scales));
+            return Ok(Some((projected, scratch.padded.clone())));
+        }
         if weight.dtype() != DType::BF16 || weight.shape().dims() != [hidden, channels] {
             return Ok(None);
         }
@@ -804,16 +1171,51 @@ fn projected_causal_convolution(
     math.unary(Unary::Silu, &math.cast(&total, DType::BF16)?)
 }
 
+/// Per-layer prefix-cache hooks for one DeltaNet layer.
+#[allow(dead_code)]
+struct DeltaExtras<'a> {
+    /// Cached FP32 state after row 63 (320-row suffix path).
+    initial_state: Option<&'a Tensor>,
+    /// Prefix-seed capture destinations: the projected rows 61..63 history and
+    /// the FP32 state after chunk 0.
+    seed_state: Option<&'a Tensor>,
+    seed_history: Option<&'a Tensor>,
+}
+
+/// Copy projected rows 61..63 (padded rows 64..66) into a suffix layer's
+/// three leading convolution history rows.
+#[cfg(feature = "ascend-910b-bf16-int8")]
+fn copy_seed_history(math: &Math<'_>, padded: &Tensor, history: &Tensor) -> Result<()> {
+    const HISTORY_ROW: usize = 64;
+    const CHANNELS: usize = 6144;
+    let (Storage::Gpu { handle: source, .. }, Storage::Gpu { handle: target, .. }) =
+        (padded.storage(), history.storage())
+    else {
+        return Err(Error::Contract("prefix seed history needs NPU storage"));
+    };
+    let source_ptr = source.ptr() + HISTORY_ROW * CHANNELS * DType::BF16.size_in_bytes();
+    ops::aclnn_d2d_copy(
+        target.ptr(),
+        source_ptr,
+        3 * CHANNELS,
+        DType::BF16,
+        math.ctx.raw_stream(),
+    )
+}
+
 fn delta(
     math: &Math<'_>,
-    x: &Tensor,
+    x_normed: &Normed,
     name: &str,
     input: &Inputs,
     cfg: &CheckpointGeometry,
     recurrence: &mut GatedDeltaRule<'_>,
     constants: &DeltaConstants,
     convolution: Option<&ConvolutionScratch>,
+    extras: &DeltaExtras<'_>,
 ) -> Result<Tensor> {
+    let x = x_normed.bf16()?;
+    let pre_quant = x_normed.quant.as_ref();
     let cfg = cfg.text();
     let rows = x.shape().dims()[0];
     let heads = cfg.linear_num_value_heads;
@@ -822,12 +1224,24 @@ fn delta(
     // Padded prompt rows are a trailing suffix isolated by the causal mask and
     // never read by the action attention mask. Skip the per-layer zeroing mul.
     let projection = format!("{name}.in_proj_qkv");
+    let mut quantized_input: Option<(Tensor, Tensor)> = None;
     let prefixed = match convolution {
-        Some(scratch) if constants.taps.len() > 1 => {
-            try_project_with_prefix(math, &x, &projection, scratch)?
-        }
+        Some(scratch) if constants.taps.len() > 1 => try_project_with_prefix(
+            math,
+            x,
+            pre_quant,
+            &projection,
+            scratch,
+            &mut quantized_input,
+        )?,
         _ => None,
     };
+    #[cfg(feature = "ascend-910b-bf16-int8")]
+    if let (Some(history), Some((_, padded))) = (extras.seed_history, prefixed.as_ref()) {
+        copy_seed_history(math, padded, history)?;
+    }
+    #[cfg(not(feature = "ascend-910b-bf16-int8"))]
+    let _ = extras;
     let tnd = (rows, heads, width);
     let weight = math.weights.get(&format!("{name}.norm.weight"))?;
     let mut output = math.output(tnd, DType::BF16)?;
@@ -892,13 +1306,60 @@ fn delta(
         }
     };
     #[cfg(feature = "ascend-910b-bf16-native")]
+    let mut fused_conv_qkv: Option<(Tensor, Tensor, Tensor)> = None;
+    #[cfg(feature = "ascend-910b-bf16-native")]
     let ab = if let Some((_, ab_flat, _, _, _)) = &fused_delta {
         Some(ab_flat.clone())
     } else if recurrence.supports_projected_gates() && x.dtype() == DType::BF16 {
         let weight_name = format!("{name}.in_proj_ab.weight");
         if let Some(weight) = math.weights.nz_weight(&weight_name) {
             let mut out = math.output((rows, 32), DType::BF16)?;
-            ops::gemm::gemm_weight_nz(math.ctx, x, weight, &mut out)?;
+            // The W8A8 path hides this BF16 projection under the causal
+            // convolution + SiLU + L2 kernel on the vector half.
+            #[cfg(feature = "ascend-910b-bf16-int8")]
+            let fused = {
+                let z_int8 = math
+                    .weights
+                    .optional(&format!("{name}.in_proj_z.weight"))
+                    .is_some_and(|weight| weight.dtype() == DType::I8);
+                let mut done = false;
+                if matches!(rows, 320 | 384)
+                    && channels == 2048
+                    && prefixed.is_some()
+                    && quantized_input.is_some()
+                    && recurrence.supports_cann_qkv()
+                    && z_int8
+                {
+                    if let Some((_, padded)) = prefixed.as_ref() {
+                        let mut q = math.output(tnd, DType::BF16)?;
+                        let mut k = math.output(tnd, DType::BF16)?;
+                        let mut v = math.output(tnd, DType::BF16)?;
+                        let dims = weight.logical_shape().dims();
+                        if ops::linear_attention::try_delta_ab_conv_bf16(
+                            math.ctx,
+                            x,
+                            padded,
+                            &constants.taps,
+                            weight.storage_ptr(),
+                            [dims[0], dims[1]],
+                            &mut out,
+                            &mut q,
+                            &mut k,
+                            &mut v,
+                            QK_L2_EPS,
+                        )? {
+                            fused_conv_qkv = Some((q, k, v));
+                            done = true;
+                        }
+                    }
+                }
+                done
+            };
+            #[cfg(not(feature = "ascend-910b-bf16-int8"))]
+            let fused = false;
+            if !fused {
+                ops::gemm::gemm_weight_nz(math.ctx, x, weight, &mut out)?;
+            }
             Some(out)
         } else {
             math.weights
@@ -968,9 +1429,37 @@ fn delta(
     }
     let gate = match fused_delta.as_ref() {
         Some((gate_flat, _, _, _, _)) => gate_flat.clone().reshape(tnd)?,
-        None => math
-            .linear(&x, &format!("{name}.in_proj_z"))?
-            .reshape(tnd)?,
+        None => {
+            let fallback = |math: &Math<'_>| -> Result<Tensor> {
+                math.linear(&x, &format!("{name}.in_proj_z"))?.reshape(tnd)
+            };
+            #[cfg(feature = "ascend-910b-bf16-int8")]
+            {
+                if let Some((codes, row_scales)) = quantized_input.as_ref() {
+                    let inner = x.shape().dims()[1];
+                    let z_name = format!("{name}.in_proj_z");
+                    if math
+                        .weights
+                        .optional(&format!("{z_name}.weight"))
+                        .is_some_and(|weight| {
+                            weight.dtype() == DType::I8
+                                && crate::ascend_walloss::weights::weight_dims(weight)
+                                    == Some((inner, channels))
+                        })
+                    {
+                        math.linear_w8a8(&z_name, codes, row_scales)?.reshape(tnd)?
+                    } else {
+                        fallback(math)?
+                    }
+                } else {
+                    fallback(math)?
+                }
+            }
+            #[cfg(not(feature = "ascend-910b-bf16-int8"))]
+            {
+                fallback(math)?
+            }
+        }
     };
     #[cfg(feature = "ascend-910b-bf16-native")]
     let readout = || ops::linear_attention::GatedDeltaReadout {
@@ -980,7 +1469,7 @@ fn delta(
     };
     #[cfg(feature = "ascend-910b-bf16-native")]
     if recurrence.supports_cann_qkv()
-        && matches!(rows, 384 | 448)
+        && matches!(rows, 320 | 384 | 448)
         && channels == 2048
         && x.dtype() == DType::BF16
     {
@@ -993,8 +1482,7 @@ fn delta(
                 let a = math.cast(&math.linear(&x, &format!("{name}.in_proj_a"))?, DType::F32)?;
                 let a = math.add(&a, &constants.dt_bias)?;
                 let abs = math.unary(Unary::Abs, &a)?;
-                let positive =
-                    math.unary(Unary::MultiplyScalar(0.5), &math.add(&a, &abs)?)?;
+                let positive = math.unary(Unary::MultiplyScalar(0.5), &math.add(&a, &abs)?)?;
                 let minus_abs = math.unary(Unary::MultiplyScalar(-1.0), &abs)?;
                 let exp = math.unary(Unary::Exp, &minus_abs)?;
                 let exp_one = math.unary(Unary::AddScalar(1.0), &exp)?;
@@ -1003,6 +1491,8 @@ fn delta(
                 Ok((beta, log_decay))
             };
             let (q, k, v) = if let Some((_, _, q_fused, k_fused, v_fused)) = fused_delta.as_ref() {
+                (q_fused.clone(), k_fused.clone(), v_fused.clone())
+            } else if let Some((q_fused, k_fused, v_fused)) = fused_conv_qkv.as_ref() {
                 (q_fused.clone(), k_fused.clone(), v_fused.clone())
             } else {
                 let mut q = math.output(tnd, DType::BF16)?;
@@ -1030,12 +1520,7 @@ fn delta(
                         prefixed.clone(),
                     )?;
                     if !ops::linear_attention::try_split_l2_qkv_bf16(
-                        math.ctx,
-                        &qkv,
-                        &mut q,
-                        &mut k,
-                        &mut v,
-                        QK_L2_EPS,
+                        math.ctx, &qkv, &mut q, &mut k, &mut v, QK_L2_EPS,
                     )? {
                         let [q_raw, k_raw, v_raw] = math.split_last(&qkv, [channels; 3])?;
                         q = l2(math, &q_raw.reshape((rows, heads, width))?)?;
@@ -1064,17 +1549,46 @@ fn delta(
                 fallback_gates()?
             };
             let mut normalized = math.output(tnd, DType::BF16)?;
-            let fused_recurrence = rows == 384
-                && recurrence.try_enqueue_native_384_with_readout(
+            let fused_recurrence = if rows == 384 {
+                recurrence.try_enqueue_native_384_with_readout(
                     &q,
                     &k,
                     &v,
                     &beta,
                     &log_decay,
                     readout(),
+                    extras.seed_state,
                     &mut normalized,
-                )?;
+                )?
+            } else if rows == 320 {
+                let state = extras
+                    .initial_state
+                    .ok_or(Error::Contract("missing cached 320-row prefix state"))?;
+                recurrence.try_enqueue_native_320_with_readout(
+                    &q,
+                    &k,
+                    &v,
+                    &beta,
+                    &log_decay,
+                    state,
+                    readout(),
+                    &mut normalized,
+                )?
+            } else {
+                false
+            };
             if !fused_recurrence {
+                if rows == 320 {
+                    return Err(Error::Contract(
+                        "native 320-row chunk gated delta is unavailable",
+                    ));
+                }
+                #[cfg(feature = "ascend-910b-bf16-int8")]
+                if extras.seed_state.is_some() {
+                    return Err(Error::Contract(
+                        "native 384-row chunk gated delta must record prefix state",
+                    ));
+                }
                 let mut rec_output = math.output(tnd, DType::BF16)?;
                 recurrence.enqueue_cann_qkv(&q, &k, &v, &beta, &log_decay, &mut rec_output)?;
                 if !ops::linear_attention::try_delta_readout_rows_bf16(
@@ -1098,8 +1612,7 @@ fn delta(
                     )?;
                     let weighted = math.mul(&normed, weight)?;
                     let gate_flat = gate.reshape((rows * heads, width))?;
-                    let gate_f32 =
-                        math.unary(Unary::Silu, &math.cast(&gate_flat, DType::F32)?)?;
+                    let gate_f32 = math.unary(Unary::Silu, &math.cast(&gate_flat, DType::F32)?)?;
                     let mut y = math.output((rows * heads, width), DType::F32)?;
                     binary(
                         math.ctx,
@@ -1294,14 +1807,90 @@ fn add_and_normalize(
     update: &Tensor,
     weight: &Tensor,
     eps: f32,
-) -> Result<(Tensor, Tensor)> {
+    keep_normalized: bool,
+) -> Result<(Tensor, Normed)> {
+    #[cfg(feature = "ascend-910b-bf16-int8")]
+    if let Some(outputs) =
+        norm::try_add_rms_quant_bf16(math.ctx, residual, update, weight, eps, keep_normalized)?
+    {
+        return Ok((
+            outputs.hidden,
+            Normed {
+                bf16: outputs.normalized,
+                quant: Some((outputs.codes, outputs.scales)),
+            },
+        ));
+    }
+    let _ = keep_normalized;
     #[cfg(feature = "ascend-910b-bf16-native")]
-    if let Some(outputs) = norm::try_add_rms_bf16(math.ctx, residual, update, weight, eps)? {
-        return Ok(outputs);
+    if let Some((hidden, normalized)) =
+        norm::try_add_rms_bf16(math.ctx, residual, update, weight, eps)?
+    {
+        return Ok((
+            hidden,
+            Normed {
+                bf16: Some(normalized),
+                quant: None,
+            },
+        ));
     }
     let hidden = math.add(residual, update)?;
     let normalized = math.cast(&math.rms(&hidden, weight, eps)?, DType::BF16)?;
-    Ok((hidden, normalized))
+    Ok((
+        hidden,
+        Normed {
+            bf16: Some(normalized),
+            quant: None,
+        },
+    ))
+}
+
+/// Whether a full-attention layer consumes only quantized activations in the
+/// native 384-row INT8 path, so its input need not be written as BF16.
+fn full_attention_quant_only(
+    math: &Math<'_>,
+    cfg: &CheckpointGeometry,
+    index: usize,
+    last: usize,
+    rows: usize,
+) -> bool {
+    #[cfg(feature = "ascend-910b-bf16-int8")]
+    {
+        let _ = cfg;
+        if !matches!(rows, 320 | 384) {
+            return false;
+        }
+        let name = format!("{LANGUAGE}.layers.{index}.self_attn");
+        if index == last {
+            ["k_proj", "v_proj"].iter().all(|projection| {
+                math.weights
+                    .optional(&format!("{name}.{projection}.weight"))
+                    .is_some_and(|weight| weight.dtype() == DType::I8)
+            })
+        } else {
+            math.weights
+                .int8_qkv_weight(&format!("{name}.qkv_proj.weight"))
+                .is_some()
+        }
+    }
+    #[cfg(not(feature = "ascend-910b-bf16-int8"))]
+    {
+        let _ = (math, cfg, index, last, rows);
+        false
+    }
+}
+
+/// Which prefill variant runs: full/short rows, a prefix seed over the short
+/// rows with cache capture hooks, or the 320-row cached-prefix suffix.
+pub(super) enum PrefillMode<'a> {
+    Normal(&'a PrefillRows),
+    #[cfg(feature = "ascend-910b-bf16-int8")]
+    Seed {
+        rows: &'a PrefillRows,
+        suffix: &'a SuffixRows,
+    },
+    #[cfg(feature = "ascend-910b-bf16-int8")]
+    Suffix(&'a SuffixRows),
 }
 
 pub(super) fn prefill(
@@ -1311,20 +1900,81 @@ pub(super) fn prefill(
     vision: &Tensor,
     recurrence: &mut GatedDeltaRule<'_>,
     cache: &mut [Option<Kv>],
-    constants: &PrefillRows,
+    mode: PrefillMode<'_>,
     last: usize,
 ) -> Result<()> {
     let table = math
         .weights
         .get("model.language_model.embed_tokens.weight")?;
-    let rows = constants.rows;
     let width = cfg.text().hidden_size;
+    #[cfg(feature = "ascend-910b-bf16-int8")]
+    let (rows, token_ids, image_spans, cos, sin, cache_start, prompt_mask) = match &mode {
+        PrefillMode::Normal(constants) => (
+            constants.rows,
+            &constants.token_ids,
+            &input.image_spans,
+            &constants.cos,
+            &constants.sin,
+            0usize,
+            if constants.rows == input.token_ids.numel() {
+                &input.prompt_mask
+            } else {
+                input
+                    .prompt_mask_short
+                    .as_ref()
+                    .ok_or(Error::Contract("missing short Nano prompt mask"))?
+            },
+        ),
+        PrefillMode::Seed {
+            rows: constants, ..
+        } => (
+            constants.rows,
+            &constants.token_ids,
+            &input.image_spans,
+            &constants.cos,
+            &constants.sin,
+            0usize,
+            input
+                .prompt_mask_short
+                .as_ref()
+                .ok_or(Error::Contract("missing short Nano prompt mask"))?,
+        ),
+        PrefillMode::Suffix(suffix) => (
+            suffix.rows,
+            &suffix.token_ids,
+            &suffix.image_spans,
+            &suffix.cos,
+            &suffix.sin,
+            64usize,
+            &suffix.mask,
+        ),
+    };
+    #[cfg(not(feature = "ascend-910b-bf16-int8"))]
+    let (rows, token_ids, image_spans, cos, sin, cache_start, prompt_mask) = {
+        let PrefillMode::Normal(constants) = &mode;
+        (
+            constants.rows,
+            &constants.token_ids,
+            &input.image_spans,
+            &constants.cos,
+            &constants.sin,
+            0usize,
+            if constants.rows == input.token_ids.numel() {
+                &input.prompt_mask
+            } else {
+                input
+                    .prompt_mask_short
+                    .as_ref()
+                    .ok_or(Error::Contract("missing short Nano prompt mask"))?
+            },
+        )
+    };
     let mut text = math.output((rows, width), DType::BF16)?;
-    ops::gather::lookup(math.ctx, table, &constants.token_ids, &mut text)?;
+    ops::gather::lookup(math.ctx, table, token_ids, &mut text)?;
     let mut cursor = 0;
     let mut visual_cursor = 0;
-    let mut pieces = Vec::with_capacity(input.image_spans.len() * 2 + 1);
-    for &(start, count) in &input.image_spans {
+    let mut pieces = Vec::with_capacity(image_spans.len() * 2 + 1);
+    for &(start, count) in image_spans {
         if start > cursor {
             pieces.push(math.row_view_or_slice(&text, cursor, start - cursor)?);
         }
@@ -1340,30 +1990,71 @@ pub(super) fn prefill(
     let first_weight = math
         .weights
         .get(&format!("{LANGUAGE}.layers.0.input_layernorm.weight"))?;
-    let mut n = math.cast(&math.rms(&x, first_weight, eps)?, DType::BF16)?;
-    let prompt_mask = if rows == input.token_ids.numel() {
-        &input.prompt_mask
-    } else {
-        input
-            .prompt_mask_short
-            .as_ref()
-            .ok_or(Error::Contract("missing short Nano prompt mask"))?
+    let mut n = Normed {
+        bf16: Some(math.cast(&math.rms(&x, first_weight, eps)?, DType::BF16)?),
+        quant: None,
     };
     for (index, kind) in cfg.text().layer_types.iter().take(last + 1).enumerate() {
         let head = format!("{LANGUAGE}.layers.{index}");
         let mixed = match kind {
-            LayerKind::LinearAttention => delta(
-                math,
-                &n,
-                &format!("{head}.linear_attn"),
-                input,
-                cfg,
-                recurrence,
-                constants.delta[index]
-                    .as_ref()
-                    .ok_or(Error::Contract("missing Nano linear-attention constants"))?,
-                constants.convolution.as_ref(),
-            )?,
+            LayerKind::LinearAttention => {
+                #[cfg(feature = "ascend-910b-bf16-int8")]
+                let (delta_constants, convolution, initial_state, seed_state, seed_history) =
+                    match &mode {
+                        PrefillMode::Normal(rows) => (
+                            rows.delta[index].as_ref(),
+                            rows.convolution.as_ref(),
+                            None,
+                            None,
+                            None,
+                        ),
+                        PrefillMode::Seed { rows, suffix } => {
+                            let conv = suffix.convolutions[index].as_ref();
+                            let state = suffix.states[index].as_ref();
+                            (
+                                rows.delta[index].as_ref(),
+                                rows.convolution.as_ref(),
+                                None,
+                                state,
+                                conv.map(|scratch| &scratch.padded),
+                            )
+                        }
+                        PrefillMode::Suffix(suffix) => (
+                            suffix.delta[index].as_ref(),
+                            suffix.convolutions[index].as_ref(),
+                            suffix.states[index].as_ref(),
+                            None,
+                            None,
+                        ),
+                    };
+                #[cfg(not(feature = "ascend-910b-bf16-int8"))]
+                let PrefillMode::Normal(rows) = &mode;
+                #[cfg(not(feature = "ascend-910b-bf16-int8"))]
+                let (delta_constants, convolution, initial_state, seed_state, seed_history) = (
+                    rows.delta[index].as_ref(),
+                    rows.convolution.as_ref(),
+                    None::<&Tensor>,
+                    None::<&Tensor>,
+                    None::<&Tensor>,
+                );
+                let extras = DeltaExtras {
+                    initial_state,
+                    seed_state,
+                    seed_history,
+                };
+                delta(
+                    math,
+                    &n,
+                    &format!("{head}.linear_attn"),
+                    input,
+                    cfg,
+                    recurrence,
+                    delta_constants
+                        .ok_or(Error::Contract("missing Nano linear-attention constants"))?,
+                    convolution,
+                    &extras,
+                )?
+            }
             LayerKind::FullAttention => {
                 let name = format!("{head}.self_attn");
                 let layer = cache[index]
@@ -1371,25 +2062,64 @@ pub(super) fn prefill(
                     .ok_or(Error::Contract("missing Nano full-attention KV buffer"))?;
                 // Prefill ends at this cache write. Only K and V feed the action loop.
                 if index == last {
-                    let Kv { key, .. } = project_kv(math, &n, &name, "", cfg, (layer, 0))?;
+                    let Kv { key, .. } = project_kv(
+                        math,
+                        n.bf16.as_ref(),
+                        n.quant.as_ref(),
+                        &name,
+                        "",
+                        cfg,
+                        (layer, cache_start),
+                    )?;
                     let normed = norm_head_f32(math, &key, &format!("{name}.k_norm.weight"), eps)?;
                     let key = math
                         .cast(&normed, DType::BF16)?
                         .reshape(key.shape().clone())?;
-                    let key = math.rotate(&key, &constants.cos, &constants.sin)?;
-                    layer.write_key(math, 0, &key)?;
+                    let key = math.rotate(&key, cos, sin)?;
+                    layer.write_key(math, cache_start, &key)?;
                     break;
                 }
                 let binding = qkv(
                     math,
-                    &n,
+                    n.bf16.as_ref(),
+                    n.quant.as_ref(),
                     &name,
                     "",
                     cfg,
-                    &constants.cos,
-                    &constants.sin,
-                    (layer, 0),
+                    cos,
+                    sin,
+                    (layer, cache_start),
                 )?;
+                #[cfg(feature = "ascend-910b-bf16-int8")]
+                let y = match &mode {
+                    PrefillMode::Suffix(suffix) => {
+                        let k_cols = cfg.text().num_key_value_heads * cfg.text().head_dim;
+                        let shape = (
+                            384usize,
+                            cfg.text().num_key_value_heads,
+                            cfg.text().head_dim,
+                        );
+                        let key_matrix =
+                            layer.key.reshape((layer.key.shape().dims()[0], k_cols))?;
+                        let value_matrix = layer
+                            .value
+                            .reshape((layer.value.shape().dims()[0], k_cols))?;
+                        let key = ops::shape_ops::try_row_view(math.ctx, &key_matrix, 0, 384)?
+                            .ok_or(Error::Contract("unaligned suffix KV key view"))?
+                            .reshape(shape.clone())?;
+                        let value = ops::shape_ops::try_row_view(math.ctx, &value_matrix, 0, 384)?
+                            .ok_or(Error::Contract("unaligned suffix KV value view"))?
+                            .reshape(shape)?;
+                        math.attention(&binding.query, &key, &value, &suffix.mask)?
+                    }
+                    _ => math.attention(
+                        &binding.query,
+                        &binding.kv.key,
+                        &binding.kv.value,
+                        prompt_mask,
+                    )?,
+                };
+                #[cfg(not(feature = "ascend-910b-bf16-int8"))]
                 let y = math.attention(
                     &binding.query,
                     &binding.kv.key,
@@ -1405,18 +2135,45 @@ pub(super) fn prefill(
         let post_weight = math
             .weights
             .get(&format!("{head}.post_attention_layernorm.weight"))?;
-        let (hidden, mlp_input) = add_and_normalize(math, &x, &mixed, post_weight, eps)?;
         let mlp = format!("{head}.mlp");
-        let update = match &constants.mlp {
+        #[cfg(feature = "ascend-910b-bf16-int8")]
+        let mlp_ready = matches!(rows, 320 | 384)
+            && math.int8_mlp_ready(&mlp, cfg.text().hidden_size, cfg.text().intermediate_size);
+        #[cfg(not(feature = "ascend-910b-bf16-int8"))]
+        let mlp_ready = false;
+        let (hidden, mlp_input) =
+            add_and_normalize(math, &x, &mixed, post_weight, eps, !mlp_ready)?;
+        #[cfg(feature = "ascend-910b-bf16-int8")]
+        let mlp_scratch = match &mode {
+            PrefillMode::Normal(rows) => rows.mlp.as_ref(),
+            PrefillMode::Seed { rows, .. } => rows.mlp.as_ref(),
+            PrefillMode::Suffix(suffix) => suffix.mlp.as_ref(),
+        };
+        #[cfg(not(feature = "ascend-910b-bf16-int8"))]
+        let PrefillMode::Normal(normal_rows) = &mode;
+        #[cfg(not(feature = "ascend-910b-bf16-int8"))]
+        let mlp_scratch = normal_rows.mlp.as_ref();
+        let update = match mlp_scratch {
             Some(scratch) => scratch.project(math, &mlp_input, &mlp)?,
-            None => math.mlp(&mlp_input, &mlp, cfg.text().intermediate_size)?,
+            None => math.mlp_with_quant(
+                mlp_input.bf16.as_ref(),
+                &mlp,
+                cfg.text().intermediate_size,
+                mlp_input.quant.as_ref(),
+            )?,
         };
         let next_weight = math.weights.get(&format!(
             "{LANGUAGE}.layers.{}.input_layernorm.weight",
             index + 1
         ))?;
+        let next_quant_only = cfg
+            .text()
+            .layer_types
+            .get(index + 1)
+            .is_some_and(|kind| *kind == LayerKind::FullAttention)
+            && full_attention_quant_only(math, cfg, index + 1, last, rows);
         // Consume the down projection before the next FFN reuses its scratch.
-        (x, n) = add_and_normalize(math, &hidden, &update, next_weight, eps)?;
+        (x, n) = add_and_normalize(math, &hidden, &update, next_weight, eps, !next_quant_only)?;
     }
     Ok(())
 }

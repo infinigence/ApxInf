@@ -23,15 +23,20 @@ constexpr int SlotElements = TileRows * TileCols;
 constexpr int Ready = 4;
 constexpr int Released = Ready + Slots;
 constexpr uint8_t IntraCore = 2;
+// Spread the 880 padded rows evenly over the five row slabs (176/176/176/176/164)
+// instead of 192/192/192/192/100, so the critical core processes 176 rows while
+// the matmul tiling and slot layout stay unchanged.
+constexpr int StepRows = 11 * Fractal;
 static_assert(Width % ColGroups == 0 && GroupCols % TileCols == 0);
-static_assert(Rows - (RowSlabs - 1) * TileRows > TileRows / 2);
+static_assert(StepRows <= TileRows && StepRows % Fractal == 0);
+static_assert(RowSlabs * StepRows >= Rows && (RowSlabs - 1) * StepRows < Rows);
 
 struct Slab {
     int row, col, rows;
 
     __aicore__ explicit Slab(int core)
-        : row(core % RowSlabs * TileRows), col(core / RowSlabs * GroupCols),
-          rows(Rows - row < TileRows ? Rows - row : TileRows) {}
+        : row(core % RowSlabs * StepRows), col(core / RowSlabs * GroupCols),
+          rows(Rows - row < StepRows ? Rows - row : StepRows) {}
 };
 
 #if defined(__DAV_C220_CUBE__)

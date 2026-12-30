@@ -1264,6 +1264,46 @@ fn gemm_w8a8(
     run_w8a8(ctx, args.a, &b_descriptor, rows, channels, args.out)
 }
 
+/// W8A8 GEMM against a FRACTAL_NZ `[N/32, K/16, 16, 32]` INT8 weight.
+#[cfg(feature = "910b-bf16-int8")]
+pub fn gemm_w8a8_nz(
+    ctx: &AscendNewContext,
+    a: &Tensor,
+    b_nz: &Tensor,
+    row_scales: &Tensor,
+    channel_scales: &Tensor,
+    out: &mut Tensor,
+) -> Result<()> {
+    let a_dims = a.shape().dims();
+    let out_dims = out.shape().dims();
+    if a_dims.len() != 2 || out_dims.len() != 2 || a_dims[0] != out_dims[0] {
+        return Err(Error::Other(
+            "W8A8 NZ GEMM requires I8 [M,K] @ NZ[K,N] -> BF16 [M,N]".into(),
+        ));
+    }
+    let (m, k) = (a_dims[0], a_dims[1]);
+    let n = out_dims[1];
+    if m == 0
+        || k == 0
+        || n == 0
+        || k % 16 != 0
+        || n % 32 != 0
+        || a.dtype() != DType::I8
+        || b_nz.dtype() != DType::I8
+        || b_nz.shape().dims() != [n / 32, k / 16, 16, 32]
+        || row_scales.dtype() != DType::F32
+        || row_scales.shape().dims() != [m]
+        || channel_scales.dtype() != DType::F32
+        || channel_scales.shape().dims() != [n]
+        || !matches!(out.dtype(), DType::BF16 | DType::F16)
+    {
+        return Err(Error::Other("invalid W8A8 NZ GEMM operands".into()));
+    }
+    validate_bindings(ctx, &[a, b_nz, row_scales, channel_scales], &[out])?;
+    let b = crate::runtime::acl_tensor::AclTensor::from_device_nz_i8(device_ptr(b_nz)?, k, n);
+    run_w8a8(ctx, a, &b, row_scales, channel_scales, out)
+}
+
 fn w8a8_tensor_desc(tensor: &Tensor) -> Result<crate::runtime::acl_tensor::AclTensor> {
     Ok(crate::runtime::acl_tensor::AclTensor::from_device(
         device_ptr(tensor)?,

@@ -34,8 +34,6 @@ static_assert(HalfRows == 32 && StateHalfRows == 64);
 // Intra-core CrossCore flag ids (0..5; avoids reserved SyncAll range 11..14).
 constexpr int FlagGramReady = 0;   // AIC PIPE_FIX -> both AIVs (chunks 0..5)
 constexpr int FlagPrepReady = 1;   // both AIVs PIPE_MTE3 -> AIC (chunks 0..5)
-constexpr int FlagWUReady = 2;     // AIC PIPE_FIX -> both AIVs (chunks 1..5)
-constexpr int FlagResReady = 3;    // both AIVs PIPE_MTE3 -> AIC (chunks 1..5)
 constexpr int FlagOutReady = 4;    // AIC PIPE_FIX -> both AIVs (chunks 0..5)
 constexpr int FlagStateReady = 5;  // both AIVs PIPE_MTE3 -> AIC (chunks 0..4)
 
@@ -53,7 +51,7 @@ constexpr uint32_t OffU = OffW + TileElems * sizeof(bfloat16_t);       // [64, 1
 constexpr uint32_t OffP = OffU + TileElems * sizeof(float);            // [64, 128] f32
 constexpr uint32_t OffOprior = OffP + TileElems * sizeof(float);       // [64, 128] f32
 constexpr uint32_t OffR = OffOprior + TileElems * sizeof(float);       // [64, 128] bf16
-constexpr uint32_t OffOintra = OffR + TileElems * sizeof(bfloat16_t);  // [64, 128] f32
+constexpr uint32_t OffOintra = OffR + TileElems * sizeof(bfloat16_t);  // [64, 128] bf16
 constexpr uint32_t OffDS = OffOintra + TileElems * sizeof(float);      // [128, 128] f32
 constexpr uint32_t OffS = OffDS + Dim * Dim * sizeof(float);           // [128, 128] bf16
 constexpr uint32_t HeadScratchBytes = OffS + Dim * Dim * sizeof(bfloat16_t);
@@ -117,25 +115,42 @@ __aicore__ inline void LoadB_NoTrans(const LocalTensor<bfloat16_t>& dst,
 class DeltaCube {
 public:
     __aicore__ inline void Run(GM_ADDR qAddr, GM_ADDR kAddr, GM_ADDR scratch, uint32_t head) {
-        constexpr uint32_t A1Bytes = TileElems * sizeof(bfloat16_t);
-        constexpr uint32_t B1Bytes = Dim * Dim * sizeof(bfloat16_t);
-        constexpr uint32_t OffA1_0 = 0;
-        constexpr uint32_t OffA1_1 = OffA1_0 + A1Bytes;
-        constexpr uint32_t OffB1_0 = OffA1_1 + A1Bytes;
-        constexpr uint32_t OffB1_1 = OffB1_0 + B1Bytes;
-        static_assert(OffB1_1 + B1Bytes <= 512 * 1024);
+        // Dedicated non-overlapping L1 regions (bytes within the unified 512 KiB L1).
+        constexpr uint32_t L1Q = 0;             // [64, 128] bf16, 16 KiB
+        constexpr uint32_t L1KA = 16384;        // [64, 128] bf16, 16 KiB
+        constexpr uint32_t L1T = 32768;         // [64, 64] bf16, 8 KiB
+        constexpr uint32_t L1Qin = 40960;       // [64, 128] bf16, 16 KiB
+        constexpr uint32_t L1W = 57344;         // [64, 128] bf16, 16 KiB
+        constexpr uint32_t L1Scores = 73728;    // [64, 64] bf16, 8 KiB
+        constexpr uint32_t L1KB = 192512;       // [64, 128] bf16, 16 KiB
+        constexpr uint32_t L1Y = 94208;         // [64, 128] bf16, 16 KiB
+        constexpr uint32_t L1X = 110592;        // [64, 128] bf16, 16 KiB
+        constexpr uint32_t L1Sstate = 126976;   // [128, 128] bf16, 32 KiB
+        constexpr uint32_t L1R = 159744;        // [64, 128] bf16, 16 KiB
+        constexpr uint32_t L1Kout = 176128;     // [64, 128] bf16, 16 KiB
+        static_assert(L1KB + TileElems * sizeof(bfloat16_t) <= 512 * 1024);
         static_assert(TileElems * sizeof(bfloat16_t) <= 64 * 1024);
         static_assert(Dim * Dim * sizeof(bfloat16_t) <= 64 * 1024);
         static_assert(Dim * Dim * sizeof(float) <= 128 * 1024);
 
         InitSocState();
-        a1_0 = LocalTensor<bfloat16_t>(TPosition::A1, OffA1_0, TileElems);
-        a1_1 = LocalTensor<bfloat16_t>(TPosition::A1, OffA1_1, TileElems);
-        b1_0 = LocalTensor<bfloat16_t>(TPosition::B1, OffB1_0, Dim * Dim);
-        b1_1 = LocalTensor<bfloat16_t>(TPosition::B1, OffB1_1, Dim * Dim);
+        qL1 = LocalTensor<bfloat16_t>(TPosition::A1, L1Q, TileElems);
+        kAL1 = LocalTensor<bfloat16_t>(TPosition::A1, L1KA, TileElems);
+        tL1 = LocalTensor<bfloat16_t>(TPosition::A1, L1T, ChunkElems);
+        qinL1 = LocalTensor<bfloat16_t>(TPosition::A1, L1Qin, TileElems);
+        wL1 = LocalTensor<bfloat16_t>(TPosition::A1, L1W, TileElems);
+        scoresL1 = LocalTensor<bfloat16_t>(TPosition::A1, L1Scores, ChunkElems);
+        kbL1 = LocalTensor<bfloat16_t>(TPosition::B1, L1KB, TileElems);
+        yL1 = LocalTensor<bfloat16_t>(TPosition::B1, L1Y, TileElems);
+        xL1 = LocalTensor<bfloat16_t>(TPosition::B1, L1X, TileElems);
+        sL1 = LocalTensor<bfloat16_t>(TPosition::B1, L1Sstate, Dim * Dim);
+        rL1 = LocalTensor<bfloat16_t>(TPosition::B1, L1R, TileElems);
+        koutL1 = LocalTensor<bfloat16_t>(TPosition::B1, L1Kout, TileElems);
         a2 = LocalTensor<bfloat16_t>(TPosition::A2, 0, TileElems);
         b2 = LocalTensor<bfloat16_t>(TPosition::B2, 0, Dim * Dim);
         acc = LocalTensor<float>(TPosition::CO1, 0, Dim * Dim);
+        acc0 = acc;
+        acc1 = acc[Dim * Chunk];
 
         GlobalTensor<bfloat16_t> qGm, kGm;
         qGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(qAddr));
@@ -150,11 +165,8 @@ public:
         auto qinGm = HeadBuf<bfloat16_t>(scratch, head, OffQin);
         auto koutGm = HeadBuf<bfloat16_t>(scratch, head, OffKout);
         auto wGm = HeadBuf<bfloat16_t>(scratch, head, OffW);
-        auto uGm = HeadBuf<float>(scratch, head, OffU);
-        auto pGm = HeadBuf<float>(scratch, head, OffP);
-        auto opriorGm = HeadBuf<float>(scratch, head, OffOprior);
+        auto oGm = HeadBuf<bfloat16_t>(scratch, head, OffOintra);
         auto rGm = HeadBuf<bfloat16_t>(scratch, head, OffR);
-        auto ointraGm = HeadBuf<float>(scratch, head, OffOintra);
         auto dsGm = HeadBuf<float>(scratch, head, OffDS);
         auto sGm = HeadBuf<bfloat16_t>(scratch, head, OffS);
 
@@ -163,25 +175,25 @@ public:
             const uint32_t rowOff = c * Chunk * HeadStride + headCol;
 
             // Step 1: Gram matrices M_kk = K_c @ K_c^T and M_qk = Q_c @ K_c^T.
-            DataCopy(a1_0, qGm[rowOff], Nd2NzParams{1, Chunk, Dim, 0, HeadStride, Chunk, 1, 0});
-            DataCopy(a1_1, kGm[rowOff], Nd2NzParams{1, Chunk, Dim, 0, HeadStride, Chunk, 1, 0});
-            DataCopy(b1_0, kGm[rowOff], Nd2NzParams{1, Chunk, Dim, 0, HeadStride, Chunk, 1, 0});
+            DataCopy(qL1, qGm[rowOff], Nd2NzParams{1, Chunk, Dim, 0, HeadStride, Chunk, 1, 0});
+            DataCopy(kAL1, kGm[rowOff], Nd2NzParams{1, Chunk, Dim, 0, HeadStride, Chunk, 1, 0});
+            DataCopy(kbL1, kGm[rowOff], Nd2NzParams{1, Chunk, Dim, 0, HeadStride, Chunk, 1, 0});
             Mte2ToMte1();
-            LoadA_NoTrans(a2, a1_1, Chunk, Dim);
-            LoadB_Trans(b2, b1_0, Dim, Chunk);
+            LoadA_NoTrans(a2, kAL1, Chunk, Dim);
+            LoadB_Trans(b2, kbL1, Dim, Chunk);
             Mte1ToM();
-            Mmad(acc, a2, b2, MmadParams{Chunk, Chunk, Dim, 0, false, true});
+            Mmad(acc0, a2, b2, MmadParams{Chunk, Chunk, Dim, 0, false, true});
             MToFix();
-            Fixpipe(mkkGm, acc,
+            Fixpipe(mkkGm, acc0,
                     FixpipeParamsV220{Chunk, Chunk, Chunk, Chunk, false,
                                       QuantMode_t::NoQuant, 0, 1, 0, 0, 0});
             FixToM();
             MToMte1();
-            LoadA_NoTrans(a2, a1_0, Chunk, Dim);
+            LoadA_NoTrans(a2, qL1, Chunk, Dim);
             Mte1ToM();
-            Mmad(acc, a2, b2, MmadParams{Chunk, Chunk, Dim, 0, false, true});
+            Mmad(acc0, a2, b2, MmadParams{Chunk, Chunk, Dim, 0, false, true});
             MToFix();
-            Fixpipe(mqkGm, acc,
+            Fixpipe(mqkGm, acc0,
                     FixpipeParamsV220{Chunk, Chunk, Chunk, Chunk, false,
                                       QuantMode_t::NoQuant, 0, 1, 0, 0, 0});
             FixToM();
@@ -189,21 +201,18 @@ public:
             Mte1ToMte2();
             NotifyEvent<PIPE_FIX>(FlagGramReady);
 
-            // Step 2: WY transform U = T @ Y (and W = T @ X, P = W @ S, Oprior = Qin @ S for c > 0).
+            // Step 2: WY transform and intra-chunk state projections.
             CrossCoreWaitFlag(FlagPrepReady);
-            DataCopy(a1_0, tGm, Nd2NzParams{1, Chunk, Chunk, 0, Chunk, Chunk, 1, 0});
-            DataCopy(b1_0, yGm, Nd2NzParams{1, Chunk, Dim, 0, Dim, Chunk, 1, 0});
-            if (c > 0) {
-                DataCopy(b1_1, xGm, Nd2NzParams{1, Chunk, Dim, 0, Dim, Chunk, 1, 0});
-            }
-            Mte2ToMte1();
-            LoadA_NoTrans(a2, a1_0, Chunk, Chunk);
-            LoadB_NoTrans(b2, b1_0, Chunk, Dim);
-            Mte1ToM();
-            Mmad(acc, a2, b2, MmadParams{Chunk, Dim, Chunk, 0, false, true});
-            MToFix();
+            DataCopy(tL1, tGm, Nd2NzParams{1, Chunk, Chunk, 0, Chunk, Chunk, 1, 0});
+            DataCopy(yL1, yGm, Nd2NzParams{1, Chunk, Dim, 0, Dim, Chunk, 1, 0});
             if (c == 0) {
-                Fixpipe(rGm, acc,
+                Mte2ToMte1();
+                LoadA_NoTrans(a2, tL1, Chunk, Chunk);
+                LoadB_NoTrans(b2, yL1, Chunk, Dim);
+                Mte1ToM();
+                Mmad(acc0, a2, b2, MmadParams{Chunk, Dim, Chunk, 0, false, true});
+                MToFix();
+                Fixpipe(rGm, acc0,
                         FixpipeParamsV220{Dim, Chunk, Chunk, Dim, false,
                                           QuantMode_t::F322BF16, 0, 1, 0, 0, 0});
                 FixToM();
@@ -212,75 +221,87 @@ public:
                 // Same-core Fixpipe(GM) -> DataCopy(GM->L1) hazard barrier for R_0.
                 PipeBarrier<PIPE_ALL>();
             } else {
-                Fixpipe(uGm, acc,
-                        FixpipeParamsV220{Dim, Chunk, Chunk, Dim, false,
-                                          QuantMode_t::NoQuant, 0, 1, 0, 0, 0});
-                FixToM();
-                MToMte1();
-                // Reuse T already resident in a2 for W = T @ X.
-                LoadB_NoTrans(b2, b1_1, Chunk, Dim);
+                DataCopy(xL1, xGm, Nd2NzParams{1, Chunk, Dim, 0, Dim, Chunk, 1, 0});
+                DataCopy(qinL1, qinGm, Nd2NzParams{1, Chunk, Dim, 0, Dim, Chunk, 1, 0});
+                Mte2ToMte1();
+                // X is pre-negated by the vector half, so W' = T @ Xneg = -W.
+                LoadA_NoTrans(a2, tL1, Chunk, Chunk);
+                LoadB_NoTrans(b2, xL1, Chunk, Dim);
                 Mte1ToM();
-                Mmad(acc, a2, b2, MmadParams{Chunk, Dim, Chunk, 0, false, true});
+                Mmad(acc0, a2, b2, MmadParams{Chunk, Dim, Chunk, 0, false, true});
                 MToFix();
-                Fixpipe(wGm, acc,
+                Fixpipe(wGm, acc0,
                         FixpipeParamsV220{Dim, Chunk, Chunk, Dim, false,
                                           QuantMode_t::F322BF16, 0, 1, 0, 0, 0});
                 FixToM();
                 MToMte1();
                 Mte1ToMte2();
-                // Same-core Fixpipe(GM) -> DataCopy(GM->L1) hazard barrier for W_c.
+                // Same-core Fixpipe(GM) -> DataCopy(GM->L1) hazard barrier for W'_c.
                 PipeBarrier<PIPE_ALL>();
 
                 CrossCoreWaitFlag(FlagStateReady);
-                DataCopy(a1_0, wGm, Nd2NzParams{1, Chunk, Dim, 0, Dim, Chunk, 1, 0});
-                DataCopy(a1_1, qinGm, Nd2NzParams{1, Chunk, Dim, 0, Dim, Chunk, 1, 0});
-                DataCopy(b1_0, sGm, Nd2NzParams{1, Dim, Dim, 0, Dim, Dim, 1, 0});
+                DataCopy(wL1, wGm, Nd2NzParams{1, Chunk, Dim, 0, Dim, Chunk, 1, 0});
+                DataCopy(sL1, sGm, Nd2NzParams{1, Dim, Dim, 0, Dim, Dim, 1, 0});
                 Mte2ToMte1();
-                LoadA_NoTrans(a2, a1_0, Chunk, Dim);
-                LoadB_NoTrans(b2, b1_0, Dim, Dim);
+                // P' = W' @ S = -P into acc0 (FP32), then accumulate U = T @ Y
+                // so the accumulator holds R = U - P directly without a GM
+                // round trip through the vector half.
+                LoadA_NoTrans(a2, wL1, Chunk, Dim);
+                LoadB_NoTrans(b2, sL1, Dim, Dim);
                 Mte1ToM();
-                Mmad(acc, a2, b2, MmadParams{Chunk, Dim, Dim, 0, false, true});
-                MToFix();
-                Fixpipe(pGm, acc,
-                        FixpipeParamsV220{Dim, Chunk, Chunk, Dim, false,
-                                          QuantMode_t::NoQuant, 0, 1, 0, 0, 0});
-                FixToM();
+                Mmad(acc0, a2, b2, MmadParams{Chunk, Dim, Dim, 0, false, true});
                 MToMte1();
-                // Reuse S already resident in b2 for Oprior = Qin @ S.
-                LoadA_NoTrans(a2, a1_1, Chunk, Dim);
+                // Oprior = Qin @ S into acc1; S stays resident in b2.
+                LoadA_NoTrans(a2, qinL1, Chunk, Dim);
                 Mte1ToM();
-                Mmad(acc, a2, b2, MmadParams{Chunk, Dim, Dim, 0, false, true});
+                Mmad(acc1, a2, b2, MmadParams{Chunk, Dim, Dim, 0, false, true});
+                MToMte1();
+                LoadA_NoTrans(a2, tL1, Chunk, Chunk);
+                LoadB_NoTrans(b2, yL1, Chunk, Dim);
+                Mte1ToM();
+                Mmad(acc0, a2, b2, MmadParams{Chunk, Dim, Chunk, 0, false, false});
                 MToFix();
-                Fixpipe(opriorGm, acc,
+                Fixpipe(rGm, acc0,
                         FixpipeParamsV220{Dim, Chunk, Chunk, Dim, false,
-                                          QuantMode_t::NoQuant, 0, 1, 0, 0, 0});
+                                          QuantMode_t::F322BF16, 0, 1, 0, 0, 0});
                 FixToM();
                 MToMte1();
                 Mte1ToMte2();
-                NotifyEvent<PIPE_FIX>(FlagWUReady);
-                CrossCoreWaitFlag(FlagResReady);
+                // Same-core Fixpipe(GM) -> DataCopy(GM->L1) hazard barrier for R_c.
+                PipeBarrier<PIPE_ALL>();
             }
 
-            // Step 3: O_intra = scores @ R, and dS = Kout^T @ R (for c < NumChunks - 1).
-            DataCopy(a1_0, scoresGm, Nd2NzParams{1, Chunk, Chunk, 0, Chunk, Chunk, 1, 0});
-            DataCopy(b1_0, rGm, Nd2NzParams{1, Chunk, Dim, 0, Dim, Chunk, 1, 0});
+            // Step 3: O = O_prior + O_intra accumulated in L0C and written as
+            // BF16, and dS = Kout^T @ R (for c < NumChunks - 1).
+            DataCopy(scoresL1, scoresGm, Nd2NzParams{1, Chunk, Chunk, 0, Chunk, Chunk, 1, 0});
+            DataCopy(rL1, rGm, Nd2NzParams{1, Chunk, Dim, 0, Dim, Chunk, 1, 0});
             if (c + 1 < NumChunks) {
-                DataCopy(a1_1, koutGm, Nd2NzParams{1, Chunk, Dim, 0, Dim, Chunk, 1, 0});
+                DataCopy(koutL1, koutGm, Nd2NzParams{1, Chunk, Dim, 0, Dim, Chunk, 1, 0});
             }
             Mte2ToMte1();
-            LoadA_NoTrans(a2, a1_0, Chunk, Chunk);
-            LoadB_NoTrans(b2, b1_0, Chunk, Dim);
+            LoadA_NoTrans(a2, scoresL1, Chunk, Chunk);
+            LoadB_NoTrans(b2, rL1, Chunk, Dim);
             Mte1ToM();
-            Mmad(acc, a2, b2, MmadParams{Chunk, Dim, Chunk, 0, false, true});
-            MToFix();
-            Fixpipe(ointraGm, acc,
-                    FixpipeParamsV220{Dim, Chunk, Chunk, Dim, false,
-                                      QuantMode_t::NoQuant, 0, 1, 0, 0, 0});
-            FixToM();
-            MToMte1();
+            if (c == 0) {
+                Mmad(acc0, a2, b2, MmadParams{Chunk, Dim, Chunk, 0, false, true});
+                MToFix();
+                Fixpipe(oGm, acc0,
+                        FixpipeParamsV220{Dim, Chunk, Chunk, Dim, false,
+                                          QuantMode_t::F322BF16, 0, 1, 0, 0, 0});
+                FixToM();
+                MToMte1();
+            } else {
+                Mmad(acc1, a2, b2, MmadParams{Chunk, Dim, Chunk, 0, false, false});
+                MToFix();
+                Fixpipe(oGm, acc1,
+                        FixpipeParamsV220{Dim, Chunk, Chunk, Dim, false,
+                                          QuantMode_t::F322BF16, 0, 1, 0, 0, 0});
+                FixToM();
+                MToMte1();
+            }
             if (c + 1 < NumChunks) {
                 // Reuse R already resident in b2 for dS = Kout^T @ R.
-                LoadA_Trans(a2, a1_1, Dim, Chunk);
+                LoadA_Trans(a2, koutL1, Dim, Chunk);
                 Mte1ToM();
                 Mmad(acc, a2, b2, MmadParams{Dim, Dim, Chunk, 0, false, true});
                 MToFix();
@@ -321,8 +342,10 @@ private:
         WaitFlag<HardEvent::FIX_M>(EVENT_ID0);
     }
 
-    LocalTensor<bfloat16_t> a1_0, a1_1, b1_0, b1_1, a2, b2;
-    LocalTensor<float> acc;
+    LocalTensor<bfloat16_t> qL1, kAL1, tL1, qinL1, wL1, scoresL1;
+    LocalTensor<bfloat16_t> kbL1, yL1, xL1, sL1, rL1, koutL1;
+    LocalTensor<bfloat16_t> a2, b2;
+    LocalTensor<float> acc, acc0, acc1;
 };
 
 __aicore__ inline void SolveInverse64(
@@ -382,17 +405,20 @@ __aicore__ inline void DeltaVector(
     GM_ADDR qAddr, GM_ADDR kAddr, GM_ADDR vAddr, GM_ADDR betaAddr, GM_ADDR logDecayAddr,
     GM_ADDR gateAddr, GM_ADDR weightAddr,
     GM_ADDR causalAddr, GM_ADDR negStrictLowerAddr, GM_ADDR identityAddr,
-    GM_ADDR transposeOffsetsAddr, GM_ADDR scratch, GM_ADDR outAddr,
+    GM_ADDR transposeOffsetsAddr, GM_ADDR scratch, GM_ADDR stateOutAddr, GM_ADDR outAddr,
     uint32_t head, uint32_t lane, float eps) {
-    constexpr uint32_t PoolFloats = 38912; // 152 KiB shared scratch pool
-    constexpr uint32_t VecFloats = 1024;   // 4 KiB 1D vector helpers
-    static_assert((StateHalfElems + Dim + VecFloats + PoolFloats) * sizeof(float) <= 192 * 1024);
+    constexpr uint32_t MaskFloats = 4 * ChunkElems; // causal, lower, identity, offsets
+    constexpr uint32_t PoolFloats = 5 * ChunkElems; // 80 KiB working pool
+    constexpr uint32_t VecFloats = 1024;            // 4 KiB 1D vector helpers
+    static_assert((StateHalfElems + Dim + VecFloats + PoolFloats + MaskFloats) * sizeof(float) <=
+                  192 * 1024);
 
     TPipe pipe;
-    TBuf<TPosition::VECCALC> stateBuf, weightBuf, vecBuf, poolBuf;
+    TBuf<TPosition::VECCALC> stateBuf, weightBuf, vecBuf, maskBuf, poolBuf;
     pipe.InitBuffer(stateBuf, StateHalfElems * sizeof(float));
     pipe.InitBuffer(weightBuf, Dim * sizeof(float));
     pipe.InitBuffer(vecBuf, VecFloats * sizeof(float));
+    pipe.InitBuffer(maskBuf, MaskFloats * sizeof(float));
     pipe.InitBuffer(poolBuf, PoolFloats * sizeof(float));
 
     auto stateUb = stateBuf.Get<float>();
@@ -406,6 +432,11 @@ __aicore__ inline void DeltaVector(
     auto scaleExpCum = vecBase[5 * Chunk];
     auto tmp64 = vecBase[6 * Chunk];
     auto brcb64 = vecBase[7 * Chunk]; // 512 floats (Chunk * FloatLanesPerBlock)
+    auto maskBase = maskBuf.Get<float>();
+    auto causalM = maskBase;
+    auto lowerM = maskBase[ChunkElems];
+    auto identityM = maskBase[2 * ChunkElems];
+    auto offsetsM = maskBase[3 * ChunkElems].ReinterpretCast<uint32_t>();
     auto pool = poolBuf.Get<float>();
 
     GlobalTensor<bfloat16_t> qGm, kGm, vGm, betaGm, gateGm, weightGm, outGm;
@@ -432,18 +463,18 @@ __aicore__ inline void DeltaVector(
     auto yGm = HeadBuf<bfloat16_t>(scratch, head, OffY);
     auto qinGm = HeadBuf<bfloat16_t>(scratch, head, OffQin);
     auto koutGm = HeadBuf<bfloat16_t>(scratch, head, OffKout);
-    auto uGm = HeadBuf<float>(scratch, head, OffU);
-    auto pGm = HeadBuf<float>(scratch, head, OffP);
-    auto opriorGm = HeadBuf<float>(scratch, head, OffOprior);
-    auto rGm = HeadBuf<bfloat16_t>(scratch, head, OffR);
-    auto ointraGm = HeadBuf<float>(scratch, head, OffOintra);
+    auto oGm = HeadBuf<bfloat16_t>(scratch, head, OffOintra);
     auto dsGm = HeadBuf<float>(scratch, head, OffDS);
     auto sGm = HeadBuf<bfloat16_t>(scratch, head, OffS);
 
-    // Load and widen the readout RMSNorm weight once for all chunks.
+    // Load the constant masks once and widen the readout RMSNorm weight.
     {
         auto weightBf16 = pool.ReinterpretCast<bfloat16_t>();
         DataCopy(weightBf16, weightGm, Dim);
+        DataCopy(causalM, causalGm, ChunkElems);
+        DataCopy(lowerM, lowerGm, ChunkElems);
+        DataCopy(identityM, identityGm, ChunkElems);
+        DataCopy(offsetsM, offsetsGm, ChunkElems);
         Mte2ToV();
         Cast(weightF32, weightBf16, RoundMode::CAST_NONE, Dim);
         PipeBarrier<PIPE_V>();
@@ -469,12 +500,12 @@ __aicore__ inline void DeltaVector(
             Cast(betaF32, betaBf16, RoundMode::CAST_NONE, BetaElems);
             VToS();
 
-            float acc = 0.0f;
+            float accSum = 0.0f;
             for (uint32_t i = 0; i < Chunk; ++i) {
                 const uint32_t idx = i * Heads + head;
                 betaH.SetValue(i, betaF32.GetValue(idx));
-                acc += logF32.GetValue(idx);
-                cumH.SetValue(i, acc);
+                accSum += logF32.GetValue(idx);
+                cumH.SetValue(i, accSum);
             }
             SToV();
             Exp(expCum, cumH, Chunk);
@@ -492,70 +523,64 @@ __aicore__ inline void DeltaVector(
                 Mul(betaExpCum, betaH, expCum, Chunk);
                 Muls(scaleExpCum, expCum, Scale, Chunk);
                 PipeBarrier<PIPE_V>();
+                // X is stored negated so the cube can accumulate U - P in L0C.
+                Muls(betaExpCum, betaExpCum, -1.0f, Chunk);
+                PipeBarrier<PIPE_V>();
             }
             VToMte2();
         }
 
         // Step 1: lane 0 solves WY inverse T & scores; lane 1 scales X, Y, Qin, Kout.
         if (lane == 0) {
-            auto s0 = pool[0 * ChunkElems]; // dec / causal
-            auto s1 = pool[1 * ChunkElems]; // mkk / power
-            auto s2 = pool[2 * ChunkElems]; // mqk / scores
-            auto s3 = pool[3 * ChunkElems]; // solved (T)
-            auto s4 = pool[4 * ChunkElems]; // transposed
-            auto s5 = pool[5 * ChunkElems]; // offsets (uint32)
-            auto s6 = pool[6 * ChunkElems]; // negStrictLower / identity / bf16Out
-            auto s7 = pool[7 * ChunkElems]; // broadcast (PivotTile * Chunk * 8 = 4096 f32)
+            auto power = pool[0 * ChunkElems];        // mkk / A
+            auto mqkScores = pool[1 * ChunkElems];    // mqk / scores
+            auto decT = pool[2 * ChunkElems];         // dec / solved (T)
+            auto transposedBf = pool[3 * ChunkElems]; // transposed / bf16 output
+            auto broadcast = pool[4 * ChunkElems];    // PivotTile * Chunk * 8 = 4096 f32
 
-            DataCopy(s0, causalGm, ChunkElems);
-            DataCopy(s1, mkkGm, ChunkElems);
-            DataCopy(s2, mqkGm, ChunkElems);
-            DataCopy(s6, lowerGm, ChunkElems);
-            DataCopy(s5.ReinterpretCast<uint32_t>(), offsetsGm, ChunkElems);
+            DataCopy(power, mkkGm, ChunkElems);
+            DataCopy(mqkScores, mqkGm, ChunkElems);
             Mte2ToV();
 
             // Build lower-triangular decay = exp((cum[i] - cum[j]) * causal) * causal.
             Brcb(brcb64, cumH, ChunkRowBlocks, {1, FloatLanesPerBlock});
             PipeBarrier<PIPE_V>();
-            Sub(s3, brcb64, cumH, Chunk, Chunk, {1, 0, 1, ChunkRowBlocks, 1, 0});
+            Sub(decT, brcb64, cumH, Chunk, Chunk, {1, 0, 1, ChunkRowBlocks, 1, 0});
             PipeBarrier<PIPE_V>();
-            Mul(s3, s3, s0, ChunkElems);
+            Mul(decT, decT, causalM, ChunkElems);
             PipeBarrier<PIPE_V>();
-            Exp(s3, s3, ChunkElems);
+            Exp(decT, decT, ChunkElems);
             PipeBarrier<PIPE_V>();
-            Mul(s3, s3, s0, ChunkElems);
+            Mul(decT, decT, causalM, ChunkElems);
             PipeBarrier<PIPE_V>();
 
             // scores = Scale * dec * Mqk -> BF16.
-            Mul(s2, s2, s3, ChunkElems);
+            Mul(mqkScores, mqkScores, decT, ChunkElems);
             PipeBarrier<PIPE_V>();
-            Muls(s2, s2, Scale, ChunkElems);
+            Muls(mqkScores, mqkScores, Scale, ChunkElems);
             PipeBarrier<PIPE_V>();
-            auto scoresBf16 = s4.ReinterpretCast<bfloat16_t>();
-            Cast(scoresBf16, s2, RoundMode::CAST_RINT, ChunkElems);
+            auto scoresBf16 = transposedBf.ReinterpretCast<bfloat16_t>();
+            Cast(scoresBf16, mqkScores, RoundMode::CAST_RINT, ChunkElems);
             VToMte3();
             DataCopy(scoresGm, scoresBf16, ChunkElems);
             Mte3ToV();
 
             // A = -(beta_i * dec_ij * Mkk_ij) on strict lower triangle.
-            Mul(s1, s1, s3, ChunkElems);
+            Mul(power, power, decT, ChunkElems);
             Brcb(brcb64, betaH, ChunkRowBlocks, {1, FloatLanesPerBlock});
             PipeBarrier<PIPE_V>();
-            Mul(s1, s1, brcb64, Chunk, Chunk, {1, 1, 0, ChunkRowBlocks, ChunkRowBlocks, 1});
+            Mul(power, power, brcb64, Chunk, Chunk, {1, 1, 0, ChunkRowBlocks, ChunkRowBlocks, 1});
             PipeBarrier<PIPE_V>();
-            Mul(s1, s1, s6, ChunkElems);
-            PipeBarrier<PIPE_V>();
-
-            // Load identity into s6 (after s6's lower mask was consumed) and initialize T = I + A.
-            VToMte2();
-            DataCopy(s6, identityGm, ChunkElems);
-            Mte2ToV();
-            Add(s3, s6, s1, ChunkElems);
+            Mul(power, power, lowerM, ChunkElems);
             PipeBarrier<PIPE_V>();
 
-            SolveInverse64(s3, s1, s5.ReinterpretCast<uint32_t>(), s4, s7);
-            auto tBf16 = s6.ReinterpretCast<bfloat16_t>();
-            Cast(tBf16, s3, RoundMode::CAST_RINT, ChunkElems);
+            // Initialize T = I + A from the resident identity.
+            Add(decT, identityM, power, ChunkElems);
+            PipeBarrier<PIPE_V>();
+
+            SolveInverse64(decT, power, offsetsM, transposedBf, broadcast);
+            auto tBf16 = transposedBf.ReinterpretCast<bfloat16_t>();
+            Cast(tBf16, decT, RoundMode::CAST_RINT, ChunkElems);
             VToMte3();
             DataCopy(tGm, tBf16, ChunkElems);
             Mte3ToV();
@@ -647,27 +672,7 @@ __aicore__ inline void DeltaVector(
         }
         NotifyEvent<PIPE_MTE3>(FlagPrepReady);
 
-        // Step 2: R = cast_bf16(U - P) for c > 0 (both lanes handle 32 rows each).
-        if (c > 0) {
-            const uint32_t rowOff = lane * HalfElems;
-            auto uF32 = pool[0];
-            auto pF32 = pool[HalfElems];
-            auto rBf16 = pool[2 * HalfElems].ReinterpretCast<bfloat16_t>();
-            CrossCoreWaitFlag(FlagWUReady);
-            VToMte2();
-            DataCopy(uF32, uGm[rowOff], HalfElems);
-            DataCopy(pF32, pGm[rowOff], HalfElems);
-            Mte2ToV();
-            Sub(uF32, uF32, pF32, HalfElems);
-            PipeBarrier<PIPE_V>();
-            Cast(rBf16, uF32, RoundMode::CAST_RINT, HalfElems);
-            VToMte3();
-            DataCopy(rGm[rowOff], rBf16, HalfElems);
-            Mte3ToV();
-            NotifyEvent<PIPE_MTE3>(FlagResReady);
-        }
-
-        // Step 3: wait for O_intra (and dS if c + 1 < NumChunks).
+        // Step 3: wait for O (and dS if c + 1 < NumChunks).
         CrossCoreWaitFlag(FlagOutReady);
 
         // Step 3a: Update persistent FP32 state and publish BF16 S before readout
@@ -690,12 +695,19 @@ __aicore__ inline void DeltaVector(
             Cast(sBf16, stateUb, RoundMode::CAST_RINT, StateHalfElems);
             VToMte3();
             DataCopy(sGm[sOff], sBf16, StateHalfElems);
+            // Optional prefix-seed capture: store the FP32 state after chunk 0
+            // so the 320-row suffix kernel can resume from the identical state.
+            if (c == 0 && stateOutAddr != 0) {
+                GlobalTensor<float> stateOutGm;
+                stateOutGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(stateOutAddr));
+                DataCopy(stateOutGm[head * Dim * Dim + sOff], stateUb, StateHalfElems);
+            }
             Mte3ToV();
             NotifyEvent<PIPE_MTE3>(FlagStateReady);
         }
 
-        // Step 3b: Combine O = cast_bf16(O_intra + O_prior) and run the exact
-        // fused gated RMS readout copied from delta_readout_rows_bf16.cpp.
+        // Step 3b: The cube already rounded O = O_intra + O_prior to BF16 and
+        // the fused gated RMS readout consumes that BF16 tensor.
         {
             const uint32_t rowStart = lane * HalfRows;
             const uint32_t rowOff = rowStart * Dim;
@@ -704,28 +716,19 @@ __aicore__ inline void DeltaVector(
             auto data = pool[0];                                          // 4096 f32 (16 KiB)
             auto work = pool[HalfElems];                                  // 4096 f32 (16 KiB)
             auto aux = pool[2 * HalfElems];                               // 4096 f32 (16 KiB)
-            auto gateBf16 = pool[3 * HalfElems].ReinterpretCast<bfloat16_t>(); // 4096 bf16 (8 KiB)
-            auto rounded = gateBf16[HalfElems];                           // 4096 bf16 (8 KiB)
-            auto outBf16 = rounded[HalfElems];                            // 4096 bf16 (8 KiB)
+            auto gateBf16 = pool[3 * HalfElems].ReinterpretCast<bfloat16_t>(); // 4096 bf16
+            auto rounded = gateBf16[HalfElems];                           // 4096 bf16
+            auto outBf16 = rounded[HalfElems];                            // 4096 bf16
             auto stats = pool[4 * HalfElems + HalfElems / 2];             // 32 f32
             auto broadcast = stats[HalfRows];                             // 256 f32
 
             VToMte2();
-            DataCopy(data, ointraGm[rowOff], HalfElems);
-            if (c > 0) {
-                DataCopy(work, opriorGm[rowOff], HalfElems);
-            }
+            DataCopy(rounded, oGm[rowOff], HalfElems);
             DataCopy(gateBf16, gateGm[gmOff],
                      DataCopyParams{HalfRows, CopyBlocks128, GapBlocks128, 0});
             Mte2ToV();
 
-            if (c > 0) {
-                Add(data, data, work, HalfElems);
-                PipeBarrier<PIPE_V>();
-            }
             // Preserve the BF16 rounding point between recurrence output and readout.
-            Cast(rounded, data, RoundMode::CAST_RINT, HalfElems);
-            PipeBarrier<PIPE_V>();
             Cast(data, rounded, RoundMode::CAST_NONE, HalfElems);
             PipeBarrier<PIPE_V>();
 
@@ -794,7 +797,7 @@ extern "C" __global__ __aicore__ void apxinf_chunk_gated_delta_384_bf16_910b(
     GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR beta, GM_ADDR logDecay,
     GM_ADDR gate, GM_ADDR weight,
     GM_ADDR causal, GM_ADDR negStrictLower, GM_ADDR identity, GM_ADDR transposeOffsets,
-    GM_ADDR scratch, GM_ADDR out, float eps) {
+    GM_ADDR scratch, GM_ADDR stateOut, GM_ADDR out, float eps) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     const uint32_t head = GetBlockIdx() / GetTaskRation();
     if (head >= Heads) {
@@ -807,6 +810,6 @@ extern "C" __global__ __aicore__ void apxinf_chunk_gated_delta_384_bf16_910b(
     if ASCEND_IS_AIV {
         DeltaVector(q, k, v, beta, logDecay, gate, weight,
                     causal, negStrictLower, identity, transposeOffsets,
-                    scratch, out, head, GetSubBlockIdx(), eps);
+                    scratch, stateOut, out, head, GetSubBlockIdx(), eps);
     }
 }

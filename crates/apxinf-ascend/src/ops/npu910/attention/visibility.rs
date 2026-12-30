@@ -9,8 +9,14 @@ use super::{AttentionArgs, AttentionMask};
 /// Callers provide true for visible keys. This type owns the CANN-side mask.
 pub struct AttentionVisibility {
     device_mask: Tensor,
+    /// Precomputed additive FP32 bias (0 for visible keys, `MASK_BIAS` for
+    /// excluded keys) consumed by the native 910B attention kernels.
+    #[cfg(all(feature = "910b-bf16-native", not(feature = "910b-bf16")))]
+    device_bias: Tensor,
     /// Visible prefix length when every query row sees keys `[0, min(row + 1, valid))`.
     prefix_valid: Option<usize>,
+    /// True for a row-sliced suffix view of a canonical cumulative causal mask.
+    suffix_causal: bool,
 }
 
 impl AttentionVisibility {
@@ -42,11 +48,120 @@ impl AttentionVisibility {
         prefix_valid: Option<usize>,
     ) -> Result<Self> {
         ctx.ensure_context();
+        #[cfg(all(feature = "910b-bf16-native", not(feature = "910b-bf16")))]
+        let device_bias = {
+            let bias = bias_from_mask(&cpu)?;
+            ctx.retain_output(&to_npu(&bias, ctx.device_id())?)?
+        };
         let device_mask = ctx.retain_output(&to_npu(&cpu, ctx.device_id())?)?;
         Ok(Self {
             device_mask,
+            #[cfg(all(feature = "910b-bf16-native", not(feature = "910b-bf16")))]
+            device_bias,
             prefix_valid,
+            suffix_causal: false,
         })
+    }
+
+    /// Row-slice a canonical cumulative causal mask into a suffix view.
+    /// The view exposes query rows `start..start + rows` with the same keys;
+    /// `causal_suffix()` reports whether the offset causal fast path applies.
+    #[cfg(all(feature = "910b-bf16-native", not(feature = "910b-bf16")))]
+    pub fn try_causal_suffix_view(
+        &self,
+        ctx: &AscendNewContext,
+        start: usize,
+        rows: usize,
+    ) -> Result<Option<Self>> {
+        let dims = self.device_mask.shape().dims();
+        let &[batch, one, total, keys] = dims else {
+            return Ok(None);
+        };
+        if batch != 1
+            || one != 1
+            || rows == 0
+            || keys == 0
+            || start.checked_add(rows).is_none_or(|end| end > total)
+        {
+            return Ok(None);
+        }
+        let device = Device::Npu(ctx.device_id());
+        if self.device_mask.device() != device
+            || self.device_mask.dtype() != DType::I8
+            || self.device_bias.device() != device
+            || self.device_bias.dtype() != DType::F32
+            || self.device_bias.shape().dims() != dims
+        {
+            return Ok(None);
+        }
+        let slice_view = |tensor: &Tensor, dtype: DType| -> Result<Option<Tensor>> {
+            let Storage::Gpu {
+                handle,
+                device: storage_device,
+            } = tensor.storage()
+            else {
+                return Ok(None);
+            };
+            if *storage_device != device {
+                return Ok(None);
+            }
+            let row_bytes = keys
+                .checked_mul(dtype.size_in_bytes())
+                .ok_or(Error::Contract("mask row size overflow"))?;
+            let offset = start
+                .checked_mul(row_bytes)
+                .ok_or(Error::Contract("mask view offset overflow"))?;
+            let bytes = rows
+                .checked_mul(row_bytes)
+                .ok_or(Error::Contract("mask view size overflow"))?;
+            let base = handle.ptr();
+            let Some(end) = offset.checked_add(bytes) else {
+                return Ok(None);
+            };
+            if base == 0 || handle.len() < end {
+                return Ok(None);
+            }
+            let ptr = base + offset;
+            if ptr % 32 != 0 {
+                return Ok(None);
+            }
+            let Some(owner) = handle.owner() else {
+                return Ok(None);
+            };
+            // The checked range lies inside the source mask and the view
+            // retains its owner, so in-place mask refreshes stay visible.
+            let view_handle = unsafe {
+                apxinf_core::storage::GpuStorageHandle::from_raw_parts(
+                    ptr,
+                    bytes,
+                    Some(owner.clone()),
+                )
+            };
+            let view = unsafe {
+                Tensor::from_raw_parts_unchecked(
+                    Shape::from((1, 1, rows, keys)),
+                    dtype,
+                    device,
+                    Storage::Gpu {
+                        handle: view_handle,
+                        device,
+                    },
+                )
+            };
+            Ok(Some(view))
+        };
+        let (Some(device_mask), Some(device_bias)) = (
+            slice_view(&self.device_mask, DType::I8)?,
+            slice_view(&self.device_bias, DType::F32)?,
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            device_mask,
+            device_bias,
+            prefix_valid: self.prefix_valid,
+            suffix_causal: self.prefix_valid.is_some(),
+        }))
     }
 
     /// Refresh mask bytes between synchronized requests, outside capture.
@@ -72,6 +187,11 @@ impl AttentionVisibility {
         self.prefix_valid
     }
 
+    #[cfg(all(feature = "910b-bf16-native", not(feature = "910b-bf16")))]
+    pub(super) fn causal_suffix(&self) -> bool {
+        self.suffix_causal
+    }
+
     fn update_mask(
         &mut self,
         ctx: &AscendNewContext,
@@ -82,6 +202,11 @@ impl AttentionVisibility {
         }
         ctx.ensure_context();
         let cpu = pack(self.device_mask.shape().clone())?;
+        #[cfg(all(feature = "910b-bf16-native", not(feature = "910b-bf16")))]
+        {
+            let bias = bias_from_mask(&cpu)?;
+            copy_cpu_to_npu(&bias, &self.device_bias)?;
+        }
         copy_cpu_to_npu(&cpu, &self.device_mask)
     }
 
@@ -145,6 +270,26 @@ impl AttentionVisibility {
     pub(super) fn device_mask(&self) -> &Tensor {
         &self.device_mask
     }
+
+    #[cfg(all(feature = "910b-bf16-native", not(feature = "910b-bf16")))]
+    pub(super) fn device_bias(&self) -> &Tensor {
+        &self.device_bias
+    }
+}
+
+/// Additive attention bias matching the native kernels' mask constant.
+#[cfg(all(feature = "910b-bf16-native", not(feature = "910b-bf16")))]
+const MASK_BIAS: f32 = -1.0e20;
+
+/// Convert an excluded-key mask (nonzero = excluded) into its FP32 bias.
+#[cfg(all(feature = "910b-bf16-native", not(feature = "910b-bf16")))]
+fn bias_from_mask(mask: &Tensor) -> Result<Tensor> {
+    let values: Vec<f32> = mask
+        .as_i8()?
+        .iter()
+        .map(|&excluded| if excluded != 0 { MASK_BIAS } else { 0.0 })
+        .collect();
+    Tensor::from_f32(mask.shape().clone(), &values)
 }
 
 /// Returns the visible prefix length when row `i` sees exactly `[0, min(i + 1, valid))`.

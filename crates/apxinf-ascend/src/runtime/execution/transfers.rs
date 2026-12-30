@@ -122,6 +122,45 @@ pub fn copy_cpu_to_npu(source: &Tensor, destination: &Tensor) -> Result<()> {
     .map_err(|e| Error::Other(format!("copy_cpu_to_npu: {e}")))
 }
 
+/// Queue a host-to-device copy on `stream` without blocking the host.
+///
+/// The source bytes must stay valid until the stream has synchronized.
+pub fn copy_cpu_to_npu_async(
+    source: &Tensor,
+    destination: &Tensor,
+    stream: aclrtStream,
+) -> Result<()> {
+    if source.shape() != destination.shape() || source.dtype() != destination.dtype() {
+        return Err(Error::Other(
+            "copy_cpu_to_npu_async: shape or dtype mismatch".into(),
+        ));
+    }
+    let cpu_bytes = match source.storage() {
+        Storage::Cpu(bytes) => bytes.as_slice(),
+        _ => {
+            return Err(Error::Other(
+                "copy_cpu_to_npu_async: source must be CPU".into(),
+            ))
+        }
+    };
+    let dev_ptr = match destination.storage() {
+        Storage::Gpu { handle, .. } => handle.ptr(),
+        _ => {
+            return Err(Error::Other(
+                "copy_cpu_to_npu_async: dest must be NPU".into(),
+            ))
+        }
+    };
+    let num_bytes = source.size_in_bytes();
+    transfers::h2d_async(
+        dev_ptr as *mut std::ffi::c_void,
+        cpu_bytes.as_ptr() as *const std::ffi::c_void,
+        num_bytes,
+        stream,
+    )
+    .map_err(|e| Error::Other(format!("copy_cpu_to_npu_async: {e}")))
+}
+
 /// Copy an NPU tensor to CPU.
 pub fn to_cpu(tensor: &Tensor) -> Result<Tensor> {
     if tensor.device() == Device::Cpu {

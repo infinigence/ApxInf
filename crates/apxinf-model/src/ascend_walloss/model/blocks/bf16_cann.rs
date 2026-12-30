@@ -3,7 +3,7 @@ use apxinf_core::{DType, Error, Result, Tensor};
 use super::{
     action::{action, ActionModulations},
     math::Math,
-    prefill::{prefill, Kv, PackedKv, PrefillConstants},
+    prefill::{prefill, Kv, PackedKv, PrefillConstants, PrefillMode},
     vision::vision,
     Inputs,
 };
@@ -88,9 +88,60 @@ pub(in crate::ascend_walloss::model) struct PreparedBlocks<'a> {
     recurrence: GatedDeltaRule<'a>,
     #[cfg(feature = "ascend-910b-bf16-native")]
     recurrence_short: Option<GatedDeltaRule<'a>>,
+    #[cfg(feature = "ascend-910b-bf16-int8")]
+    recurrence_suffix: Option<GatedDeltaRule<'a>>,
     cache: Vec<Option<Kv>>,
+    /// Pointer table for the single-launch 448-prompt KV pack (table, layers).
+    #[cfg(feature = "ascend-910b-bf16-native")]
+    kv_pack_table: Option<(Tensor, usize)>,
     prefill_constants: PrefillConstants,
     modulations: ActionModulations,
+}
+
+#[cfg(feature = "ascend-910b-bf16-native")]
+fn device_address(tensor: &Tensor) -> Option<u64> {
+    match tensor.storage() {
+        apxinf_core::Storage::Gpu { handle, .. } => {
+            let ptr = handle.ptr();
+            (ptr != 0 && ptr % 32 == 0).then_some(ptr as u64)
+        }
+        _ => None,
+    }
+}
+
+/// Build the per-layer pointer table consumed by the batched 448-prompt KV
+/// pack kernel. Returns `None` for any layer set that does not match the
+/// canonical 464-row cache / 384-row packed layout so callers keep the
+/// per-layer launches.
+#[cfg(feature = "ascend-910b-bf16-native")]
+fn build_kv_pack_table(ctx: &Context, cache: &[Option<Kv>]) -> Result<Option<(Tensor, usize)>> {
+    let mut words: Vec<i32> = Vec::new();
+    let mut layers = 0usize;
+    for layer in cache.iter().flatten() {
+        let Some(packed) = &layer.packed else {
+            return Ok(None);
+        };
+        if layer.key.shape().dims() != [464, 2, 256]
+            || layer.value.shape().dims() != [464, 2, 256]
+            || packed.key_nz.shape().dims() != [2, 16, 384, 16]
+            || packed.value_nz.shape().dims() != [2, 16, 384, 16]
+        {
+            return Ok(None);
+        }
+        for tensor in [&layer.key, &layer.value, &packed.key_nz, &packed.value_nz] {
+            let Some(address) = device_address(tensor) else {
+                return Ok(None);
+            };
+            words.push((address & 0xffff_ffff) as i32);
+            words.push((address >> 32) as i32);
+        }
+        layers += 1;
+    }
+    if layers == 0 {
+        return Ok(None);
+    }
+    let table = upload(ctx, &Tensor::from_i32(vec![words.len()], &words)?)?;
+    Ok(Some((table, layers)))
 }
 
 impl<'a> PreparedBlocks<'a> {
@@ -123,6 +174,9 @@ impl<'a> PreparedBlocks<'a> {
             ctx,
             weights,
             rotary_swap_indices,
+            #[cfg(feature = "ascend-910b-bf16-int8")]
+            int8_scratch: crate::ascend_walloss::backend::ops::gemm::allocate_int8_scratch(ctx)
+                .ok(),
         };
         let prefill_constants = PrefillConstants::prepare(&math, cfg, inputs)?;
         #[cfg(feature = "ascend-910b-bf16-native")]
@@ -138,7 +192,27 @@ impl<'a> PreparedBlocks<'a> {
         } else {
             None
         };
+        #[cfg(feature = "ascend-910b-bf16-int8")]
+        let recurrence_suffix = if prefill_constants.suffix().is_some() {
+            GatedDeltaRule::prepare_packed_qk(
+                ctx,
+                320,
+                text.linear_num_key_heads,
+                text.linear_num_value_heads,
+            )
+            .ok()
+            .filter(|plan| plan.native_320_available())
+        } else {
+            None
+        };
         let modulations = ActionModulations::prepare(&math, cfg, inputs)?;
+        let cache = prepare_kv(ctx, cfg, prompt, horizon)?;
+        #[cfg(feature = "ascend-910b-bf16-native")]
+        let kv_pack_table = if prompt == 448 {
+            build_kv_pack_table(ctx, &cache)?
+        } else {
+            None
+        };
         Ok(Self {
             math,
             cfg,
@@ -150,7 +224,11 @@ impl<'a> PreparedBlocks<'a> {
             )?,
             #[cfg(feature = "ascend-910b-bf16-native")]
             recurrence_short,
-            cache: prepare_kv(ctx, cfg, prompt, horizon)?,
+            #[cfg(feature = "ascend-910b-bf16-int8")]
+            recurrence_suffix,
+            cache,
+            #[cfg(feature = "ascend-910b-bf16-native")]
+            kv_pack_table,
             prefill_constants,
             modulations,
         })
@@ -171,50 +249,151 @@ impl<'a> PreparedBlocks<'a> {
         }
     }
 
-    pub fn forward(&mut self, inputs: &Inputs) -> Result<Tensor> {
-        let vision = vision(&self.math, self.cfg, inputs)?;
-        let short = self.prefill_short(inputs);
-        let last = self.prefill_constants.last();
-        if short {
-            #[cfg(feature = "ascend-910b-bf16-native")]
-            {
-                let recurrence = self
+    /// Whether the cached-prefix 320-row suffix prefill can run for these inputs.
+    pub fn suffix_ready(&self, inputs: &Inputs) -> bool {
+        #[cfg(feature = "ascend-910b-bf16-int8")]
+        {
+            self.prefill_short(inputs)
+                && self.prefill_constants.suffix().is_some()
+                && self
+                    .recurrence_suffix
+                    .as_ref()
+                    .is_some_and(|plan| plan.native_320_available())
+                && self
                     .recurrence_short
-                    .as_mut()
-                    .ok_or(Error::Contract("missing short Nano recurrence plan"))?;
-                prefill(
-                    &self.math,
-                    self.cfg,
-                    inputs,
-                    &vision,
-                    recurrence,
-                    &mut self.cache,
-                    self.prefill_constants.rows(true),
-                    last,
-                )?;
+                    .as_ref()
+                    .is_some_and(|plan| plan.native_384_available())
+        }
+        #[cfg(not(feature = "ascend-910b-bf16-int8"))]
+        {
+            let _ = inputs;
+            false
+        }
+    }
+
+    /// Seed the 64-token fixed prefix cache from the validated 384-row prefill:
+    /// full-attention KV rows, each DeltaNet layer's three projected convolution
+    /// history rows and its FP32 recurrent state after chunk 0. Runs outside
+    /// graph capture on prefix changes; the timed graph replays only the suffix.
+    pub fn seed_prefix(&mut self, inputs: &Inputs) -> Result<()> {
+        #[cfg(feature = "ascend-910b-bf16-int8")]
+        {
+            if !self.suffix_ready(inputs) {
+                return Ok(());
             }
-        } else {
+            let vision = vision(&self.math, self.cfg, inputs)?;
+            let last = self.prefill_constants.last();
+            let rows = self.prefill_constants.rows(true);
+            let suffix = self
+                .prefill_constants
+                .suffix()
+                .ok_or(Error::Contract("missing Nano prefix suffix scratch"))?;
+            let recurrence = self
+                .recurrence_short
+                .as_mut()
+                .ok_or(Error::Contract("missing short Nano recurrence plan"))?;
             prefill(
                 &self.math,
                 self.cfg,
                 inputs,
                 &vision,
-                &mut self.recurrence,
+                recurrence,
                 &mut self.cache,
-                self.prefill_constants.rows(false),
+                PrefillMode::Seed { rows, suffix },
+                last,
+            )
+        }
+        #[cfg(not(feature = "ascend-910b-bf16-int8"))]
+        {
+            let _ = inputs;
+            Ok(())
+        }
+    }
+
+    pub fn forward(&mut self, inputs: &Inputs) -> Result<Tensor> {
+        let vision = vision(&self.math, self.cfg, inputs)?;
+        let last = self.prefill_constants.last();
+        #[cfg(feature = "ascend-910b-bf16-int8")]
+        let used_suffix = if self.suffix_ready(inputs) {
+            let suffix = self
+                .prefill_constants
+                .suffix()
+                .ok_or(Error::Contract("missing Nano prefix suffix scratch"))?;
+            let recurrence = self
+                .recurrence_suffix
+                .as_mut()
+                .ok_or(Error::Contract("missing suffix Nano recurrence plan"))?;
+            prefill(
+                &self.math,
+                self.cfg,
+                inputs,
+                &vision,
+                recurrence,
+                &mut self.cache,
+                PrefillMode::Suffix(suffix),
                 last,
             )?;
+            true
+        } else {
+            false
+        };
+        #[cfg(not(feature = "ascend-910b-bf16-int8"))]
+        let used_suffix = false;
+        if !used_suffix {
+            if self.prefill_short(inputs) {
+                #[cfg(feature = "ascend-910b-bf16-native")]
+                {
+                    let recurrence = self
+                        .recurrence_short
+                        .as_mut()
+                        .ok_or(Error::Contract("missing short Nano recurrence plan"))?;
+                    prefill(
+                        &self.math,
+                        self.cfg,
+                        inputs,
+                        &vision,
+                        recurrence,
+                        &mut self.cache,
+                        PrefillMode::Normal(self.prefill_constants.rows(true)),
+                        last,
+                    )?;
+                }
+            } else {
+                prefill(
+                    &self.math,
+                    self.cfg,
+                    inputs,
+                    &vision,
+                    &mut self.recurrence,
+                    &mut self.cache,
+                    PrefillMode::Normal(self.prefill_constants.rows(false)),
+                    last,
+                )?;
+            }
         }
         #[cfg(feature = "ascend-910b-bf16-native")]
-        for layer in self.cache.iter().flatten() {
-            if let Some(packed) = &layer.packed {
-                crate::ascend_walloss::backend::ops::attention::pack_prompt_kv_bf16(
-                    self.math.ctx,
-                    &layer.key,
-                    &layer.value,
-                    &packed.key_nz,
-                    &packed.value_nz,
-                )?;
+        {
+            let mut packed_batch = false;
+            if let Some((table, layers)) = &self.kv_pack_table {
+                packed_batch =
+                    crate::ascend_walloss::backend::ops::attention::pack_prompt_kv_448_table_bf16(
+                        self.math.ctx,
+                        table,
+                        *layers,
+                    )?;
+            }
+            if !packed_batch {
+                for layer in self.cache.iter().flatten() {
+                    if let Some(packed) = &layer.packed {
+                        crate::ascend_walloss::backend::ops::attention::pack_prompt_kv_bf16(
+                            self.math.ctx,
+                            &layer.key,
+                            &layer.value,
+                            &packed.key_nz,
+                            &packed.value_nz,
+                        )?;
+                    }
+                }
             }
         }
         action(

@@ -23,6 +23,7 @@ pub fn try_sigmoid_mul_bf16(
 ) -> Result<Option<Tensor>> {
     let (rows, blocks) = match input.shape().dims() {
         [16, 2048] => (16, 32),
+        [320, 2048] => (320, 40),
         [384, 2048] => (384, 40),
         [448, 2048] => (448, 40),
         [528, 2048] => (528, 40),

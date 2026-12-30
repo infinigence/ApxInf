@@ -129,7 +129,11 @@ impl AclTensor {
         Self { raw }
     }
 
-    #[cfg(any(feature = "910b-selective-int8", feature = "950-bf16"))]
+    #[cfg(any(
+        feature = "910b-selective-int8",
+        feature = "910b-bf16-int8",
+        feature = "950-bf16"
+    ))]
     pub fn from_device_nz_i8(ptr: usize, k: usize, n: usize) -> Self {
         let dims = [k as i64, n as i64];
         let strides = [n as i64, 1];

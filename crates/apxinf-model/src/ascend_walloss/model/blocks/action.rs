@@ -220,7 +220,11 @@ pub(super) fn action(
     let project_mlp = |input: &Tensor, name: &str| {
         #[cfg(feature = "ascend-910b-bf16-native")]
         if let Some(scratch) = &mlp_scratch {
-            return scratch.project(math, input, name);
+            return scratch.project(
+                math,
+                &super::prefill::Normed::from_bf16(input.clone()),
+                name,
+            );
         }
         math.mlp(input, name, mlp_width)
     };
@@ -283,7 +287,8 @@ pub(super) fn action(
                     let name = format!("{name}.self_attn");
                     let qkv = qkv(
                         math,
-                        &normed,
+                        Some(&normed),
+                        None,
                         &name,
                         "_action",
                         cfg,

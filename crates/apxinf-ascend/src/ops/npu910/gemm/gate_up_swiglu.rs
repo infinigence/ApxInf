@@ -95,6 +95,17 @@ extern "C" {
         output: *mut c_void,
     ) -> u32;
 
+    fn aclrtlaunch_apxinf_action_mlp_swiglu_bf16_910b(
+        blocks: u32,
+        stream: *mut c_void,
+        input: *mut c_void,
+        gate_up_weight: *mut c_void,
+        down_weight: *mut c_void,
+        scratch: *mut c_void,
+        product: *mut c_void,
+        output: *mut c_void,
+    ) -> u32;
+
     fn aclrtlaunch_apxinf_gate_up_swiglu_448_bf16_910b(
         blocks: u32,
         stream: *mut c_void,
@@ -281,6 +292,27 @@ pub fn gemm_swiglu_mlp_bf16(
         Ok(ptr as *mut c_void)
     };
     let product = address(&scratch.product)?;
+    if rows == SHORT_ROWS {
+        // Single-launch Action MLP: gate/up + SwiGLU, global barrier, down.
+        let status = unsafe {
+            aclrtlaunch_apxinf_action_mlp_swiglu_bf16_910b(
+                tiling.cores,
+                ctx.raw_stream(),
+                address(input)?,
+                address(&weight.storage)?,
+                address(&down.storage)?,
+                address(&scratch.tiles)?,
+                product,
+                address(output)?,
+            )
+        };
+        if status != 0 {
+            return Err(Error::Other(format!(
+                "910B BF16 action SwiGLU MLP launch failed: {status}"
+            )));
+        }
+        return Ok(());
+    }
     let packed_down = if rows == PACKED_ROWS || rows == PACKED_ROWS_448 || rows == PACKED_ROWS_384 {
         Some((address(&down.storage)?, address(output)?))
     } else {

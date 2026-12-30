@@ -120,6 +120,54 @@ extern "C" {
         weight: *mut c_void,
         output: *mut c_void,
     ) -> u32;
+
+    fn aclrtlaunch_apxinf_gemm_projection_320x2048x6144_bf16_910b(
+        blocks: u32,
+        stream: *mut c_void,
+        input: *mut c_void,
+        weight: *mut c_void,
+        output: *mut c_void,
+    ) -> u32;
+
+    fn aclrtlaunch_apxinf_gemm_projection_320x2048x2048_bf16_910b(
+        blocks: u32,
+        stream: *mut c_void,
+        input: *mut c_void,
+        weight: *mut c_void,
+        output: *mut c_void,
+    ) -> u32;
+
+    fn aclrtlaunch_apxinf_gemm_projection_320x2048x5120_bf16_910b(
+        blocks: u32,
+        stream: *mut c_void,
+        input: *mut c_void,
+        weight: *mut c_void,
+        output: *mut c_void,
+    ) -> u32;
+
+    fn aclrtlaunch_apxinf_gemm_projection_320x2048x32_bf16_910b(
+        blocks: u32,
+        stream: *mut c_void,
+        input: *mut c_void,
+        weight: *mut c_void,
+        output: *mut c_void,
+    ) -> u32;
+
+    fn aclrtlaunch_apxinf_gemm_projection_16x2048x1024_bf16_910b(
+        blocks: u32,
+        stream: *mut c_void,
+        input: *mut c_void,
+        weight: *mut c_void,
+        output: *mut c_void,
+    ) -> u32;
+
+    fn aclrtlaunch_apxinf_gemm_projection_16x1024x5120_bf16_910b(
+        blocks: u32,
+        stream: *mut c_void,
+        input: *mut c_void,
+        weight: *mut c_void,
+        output: *mut c_void,
+    ) -> u32;
 }
 
 fn launch_for(rows: usize, inner: usize, columns: usize) -> Option<(u32, Launch)> {
@@ -174,6 +222,27 @@ fn launch_for(rows: usize, inner: usize, columns: usize) -> Option<(u32, Launch)
             aclrtlaunch_apxinf_gemm_projection_384x2048x5120_bf16_910b,
         )),
         (384, 2048, 32) => Some((5, aclrtlaunch_apxinf_gemm_projection_384x2048x32_bf16_910b)),
+        (320, 2048, 6144) => Some((
+            20,
+            aclrtlaunch_apxinf_gemm_projection_320x2048x6144_bf16_910b,
+        )),
+        (320, 2048, 2048) => Some((
+            20,
+            aclrtlaunch_apxinf_gemm_projection_320x2048x2048_bf16_910b,
+        )),
+        (320, 2048, 5120) => Some((
+            20,
+            aclrtlaunch_apxinf_gemm_projection_320x2048x5120_bf16_910b,
+        )),
+        (320, 2048, 32) => Some((10, aclrtlaunch_apxinf_gemm_projection_320x2048x32_bf16_910b)),
+        (16, 2048, 1024) => Some((
+            16,
+            aclrtlaunch_apxinf_gemm_projection_16x2048x1024_bf16_910b,
+        )),
+        (16, 1024, 5120) => Some((
+            20,
+            aclrtlaunch_apxinf_gemm_projection_16x1024x5120_bf16_910b,
+        )),
         _ => None,
     }
 }

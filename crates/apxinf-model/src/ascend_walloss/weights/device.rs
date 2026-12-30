@@ -2,6 +2,8 @@ use apxinf_core::{Error, Result, Tensor};
 
 use super::super::backend::{upload, Context};
 use super::CheckpointWeights;
+#[cfg(feature = "ascend-910b-bf16-int8")]
+use super::int8;
 
 pub(in super::super) struct PatchWeights {
     pub weight: Tensor,
@@ -46,6 +48,10 @@ use std::collections::HashMap;
 pub(in super::super) struct DeviceWeights {
     tensors: HashMap<String, Tensor>,
     nz_weights: HashMap<String, Bf16NzWeight>,
+    /// Packed W8A8 full-attention QKV weights: `[in, 5120]` codes and `[5120]`
+    /// per-output-channel scales, keyed by `...self_attn.qkv_proj.weight`.
+    #[cfg(feature = "ascend-910b-bf16-int8")]
+    int8_qkv_weights: HashMap<String, (Tensor, Tensor)>,
     #[cfg(feature = "ascend-910b-bf16-native")]
     interleaved_gate_up_weights: HashMap<String, InterleavedGateUpBf16Weight>,
     #[cfg(feature = "ascend-910b-bf16-native")]
@@ -62,12 +68,26 @@ impl DeviceWeights {
         let mut tensors = HashMap::new();
         let mut nz_weights = HashMap::new();
         let use_nz = Bf16NzWeight::supported(ctx);
+        #[cfg(feature = "ascend-910b-bf16-int8")]
+        let mut int8_qkv_weights = HashMap::new();
         #[cfg(feature = "ascend-910b-bf16-native")]
         let mut interleaved_gate_up_weights = HashMap::new();
         #[cfg(feature = "ascend-910b-bf16-native")]
         let mut vision_mlp_weights = HashMap::new();
         let last_prefill_layer = checkpoint.geometry().prompt_kv_layers().last();
+        #[cfg(feature = "ascend-910b-bf16-int8")]
+        let last_full_attention = last_prefill_layer.ok_or(Error::Contract("missing Nano full-attention layer"))?;
         let mut source: HashMap<_, _> = checkpoint.tensors().collect();
+        #[cfg(feature = "ascend-910b-bf16-int8")]
+        pack_attention_projections_int8(
+            ctx,
+            checkpoint,
+            &mut source,
+            &mut nz_weights,
+            &mut int8_qkv_weights,
+            use_nz,
+        )?;
+        #[cfg(not(feature = "ascend-910b-bf16-int8"))]
         if use_nz {
             pack_attention_projections(ctx, checkpoint, &mut source, &mut nz_weights)?;
         }
@@ -112,6 +132,22 @@ impl DeviceWeights {
             } else {
                 value.clone()
             };
+            #[cfg(feature = "ascend-910b-bf16-int8")]
+            if data.ndim() == 2
+                && data.dtype() == apxinf_core::DType::BF16
+                && int8::is_prefix_projection(key, last_full_attention)
+            {
+                let (codes, scales) = int8::quantize_weight(&data)?;
+                // Store FRACTAL_NZ codes for the aligned projection shapes so
+                // both the native and aclnn W8A8 paths read the same weight.
+                let codes = match int8::pack_nz(&codes) {
+                    Ok(packed) => packed,
+                    Err(_) => codes,
+                };
+                tensors.insert(key.to_owned(), upload(ctx, &codes)?);
+                tensors.insert(format!("{key}_scale"), upload(ctx, &scales)?);
+                continue;
+            }
             let device = upload(ctx, &data)?;
             #[cfg(feature = "ascend-910b-bf16-native")]
             if key.starts_with("model.visual.blocks.") {
@@ -153,6 +189,8 @@ impl DeviceWeights {
         Ok(Self {
             tensors,
             nz_weights,
+            #[cfg(feature = "ascend-910b-bf16-int8")]
+            int8_qkv_weights,
             #[cfg(feature = "ascend-910b-bf16-native")]
             interleaved_gate_up_weights,
             #[cfg(feature = "ascend-910b-bf16-native")]
@@ -171,6 +209,13 @@ impl DeviceWeights {
 
     pub fn nz_weight(&self, name: &str) -> Option<&Bf16NzWeight> {
         self.nz_weights.get(name)
+    }
+
+    #[cfg(feature = "ascend-910b-bf16-int8")]
+    pub fn int8_qkv_weight(&self, name: &str) -> Option<(&Tensor, &Tensor)> {
+        self.int8_qkv_weights
+            .get(name)
+            .map(|(codes, scales)| (codes, scales))
     }
 
     #[cfg(feature = "ascend-910b-bf16-native")]
@@ -242,7 +287,7 @@ fn is_action_gate_up(name: &str) -> bool {
         .is_some_and(|(_, projection)| projection == "mlp_action_expert.gate_up_proj.weight")
 }
 
-#[cfg(feature = "ascend-910b-bf16-cann")]
+#[cfg(all(feature = "ascend-910b-bf16-cann", not(feature = "ascend-910b-bf16-int8")))]
 fn pack_attention_projections(
     ctx: &Context,
     checkpoint: &CheckpointWeights,
@@ -358,4 +403,105 @@ fn is_prefill_nz_weight(name: &str, last_layer: Option<usize>) -> bool {
                 | "linear_attn.out_proj.weight"
                 | "self_attn.o_proj.weight"
         )
+}
+
+/// INT8 build: pack the full-attention prefill QKV projections into one W8A8
+/// weight with the same `[query, gate, key, value]` column order as the BF16
+/// packed QKV weight (per-column RTN is permutation-equivariant, so the codes
+/// and scales match quantizing q/k/v individually). The action QKV weights stay
+/// BF16 and keep their packed NZ representation.
+#[cfg(feature = "ascend-910b-bf16-int8")]
+fn pack_attention_projections_int8(
+    ctx: &Context,
+    checkpoint: &CheckpointWeights,
+    source: &mut HashMap<&str, &Tensor>,
+    weights: &mut HashMap<String, Bf16NzWeight>,
+    int8_weights: &mut HashMap<String, (Tensor, Tensor)>,
+    use_nz: bool,
+) -> Result<()> {
+    let geometry = checkpoint.geometry();
+    let text = geometry.text();
+    if (
+        text.num_attention_heads,
+        text.num_key_value_heads,
+        text.head_dim,
+    ) != (8, 2, 256)
+    {
+        return Ok(());
+    }
+    let q_width = text.num_attention_heads * text.head_dim;
+    let kv_width = text.num_key_value_heads * text.head_dim;
+    let columns = 2 * (q_width + kv_width);
+    let last = geometry.prompt_kv_layers().last();
+    for layer in geometry.prompt_kv_layers() {
+        let name = format!("model.language_model.layers.{layer}.self_attn");
+        for (suffix, hidden, expected) in [
+            ("", text.hidden_size, 2048usize),
+            ("_action", geometry.action().action_hidden_size, 1024usize),
+        ] {
+            // The last Prefill layer computes only K and V.
+            if hidden != expected || (suffix.is_empty() && Some(layer) == last) {
+                continue;
+            }
+            let keys = ["q", "k", "v"].map(|proj| format!("{name}.{proj}_proj{suffix}.weight"));
+            let take = |source: &mut HashMap<&str, &Tensor>, key: &str| -> Result<Tensor> {
+                source
+                    .remove(key)
+                    .cloned()
+                    .ok_or(Error::Contract("missing Nano attention projection"))
+            };
+            let (q, k, v) = if suffix.is_empty() {
+                let get = |key: &str| -> Result<Tensor> {
+                    checkpoint
+                        .get(key)
+                        .cloned()
+                        .ok_or(Error::Contract("missing Nano attention projection"))
+                };
+                (get(&keys[0])?, get(&keys[1])?, get(&keys[2])?)
+            } else if use_nz {
+                (
+                    take(source, &keys[0])?,
+                    take(source, &keys[1])?,
+                    take(source, &keys[2])?,
+                )
+            } else {
+                continue;
+            };
+            let (q, k, v) = (q.as_bf16()?, k.as_bf16()?, v.as_bf16()?);
+            // The checkpoint interleaves query and gate rows by head. Move
+            // each to its own column group while transposing [out, in].
+            let head_stride = 2 * text.head_dim * hidden;
+            let mut packed = Vec::with_capacity(hidden * columns);
+            for col in 0..hidden {
+                for offset in [0, text.head_dim] {
+                    for head in q.chunks_exact(head_stride) {
+                        let start = offset * hidden;
+                        let end = start + text.head_dim * hidden;
+                        packed.extend(head[start..end].chunks_exact(hidden).map(|row| row[col]));
+                    }
+                }
+                packed.extend(
+                    k.chunks_exact(hidden)
+                        .chain(v.chunks_exact(hidden))
+                        .map(|row| row[col]),
+                );
+            }
+            let packed = Tensor::from_bf16((hidden, columns), &packed)?;
+            if suffix.is_empty() {
+                let (codes, scales) = int8::quantize_weight(&packed)?;
+                let codes = int8::pack_nz(&codes)?;
+                int8_weights.insert(
+                    format!("{name}.qkv_proj{suffix}.weight"),
+                    (upload(ctx, &codes)?, upload(ctx, &scales)?),
+                );
+            } else {
+                let device = upload(ctx, &packed)?;
+                weights.insert(
+                    format!("{name}.qkv_proj{suffix}.weight"),
+                    Bf16NzWeight::pack(ctx, &device)?,
+                );
+            }
+        }
+    }
+    Ok(())
 }

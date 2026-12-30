@@ -21,6 +21,8 @@ mod gated_residual;
 pub use add_layer_norm::try_add_layer_norm_bf16;
 #[cfg(feature = "910b-bf16-native")]
 pub use add_rms::try_add_rms_bf16;
+#[cfg(feature = "910b-bf16-int8")]
+pub use add_rms::{try_add_rms_quant_bf16, AddRmsQuantOutput};
 #[cfg(feature = "910b-bf16-native")]
 pub use gated_residual::{
     try_action_adarms_initial_bf16, try_action_adarms_pair_bf16,

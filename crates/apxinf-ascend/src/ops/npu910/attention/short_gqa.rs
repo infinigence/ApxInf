@@ -92,13 +92,14 @@ pub(super) fn try_enqueue(
         return Ok(false);
     }
 
-    let inputs = [
-        args.query,
-        args.key,
-        args.value,
-        visibility.device_mask(),
-        &*args.out,
-    ];
+    let bias = visibility.device_bias();
+    if bias.dtype() != DType::F32
+        || bias.device() != apxinf_core::Device::Npu(ctx.device_id())
+        || bias.shape().dims() != [1, 1, QUERIES, keys]
+    {
+        return Ok(false);
+    }
+    let inputs = [args.query, args.key, args.value, bias, &*args.out];
     let mut addresses = [std::ptr::null_mut(); 5];
     for (address, tensor) in addresses.iter_mut().zip(inputs) {
         let ptr = device_ptr(tensor)?;

@@ -5,8 +5,9 @@ use half::bf16;
 
 use super::super::{
     backend::{
-        prompt_ids_row_view, transfers::copy_cpu_to_npu, try_action_row_view, upload,
-        AttentionVisibility, Context,
+        prompt_ids_row_view,
+        transfers::{copy_cpu_to_npu, copy_cpu_to_npu_async},
+        try_action_row_view, upload, AttentionVisibility, Context,
     },
     model::{supports_vision_frame_batching, supports_vision_half_rotation, Inputs},
     CheckpointGeometry,
@@ -200,16 +201,27 @@ pub(super) fn refresh_values(
         request.padding_action.as_f32()?,
     )?;
     ctx.ensure_context();
-    for (source, destination) in [
-        (request.patches, &dst.patches),
-        (value_staging, &dst.request_values),
-    ] {
-        copy_cpu_to_npu(source, destination)?;
+    // The request copies are queued on the execution stream; run_request
+    // synchronizes the stream before returning, so the borrowed host sources
+    // stay valid until the transfers complete. Any failure synchronizes here
+    // before the error propagates.
+    let stream = ctx.raw_stream();
+    let result = (|| -> Result<()> {
+        for (source, destination) in [
+            (request.patches, &dst.patches),
+            (value_staging, &dst.request_values),
+        ] {
+            copy_cpu_to_npu_async(source, destination, stream)?;
+        }
+        if let (Some(source), Some(destination)) = (request.pinned, &dst.pinned) {
+            copy_cpu_to_npu_async(source, destination, stream)?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = ctx.synchronize();
     }
-    if let (Some(source), Some(destination)) = (request.pinned, &dst.pinned) {
-        copy_cpu_to_npu(source, destination)?;
-    }
-    Ok(())
+    result
 }
 
 fn pack_request_values(

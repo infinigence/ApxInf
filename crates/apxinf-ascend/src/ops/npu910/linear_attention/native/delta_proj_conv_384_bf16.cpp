@@ -229,3 +229,24 @@ extern "C" __global__ __aicore__ void apxinf_delta_proj_conv_384_bf16_910b(
     ConvL2(padded, tap0, tap1, tap2, tap3, q_out, k_out, v_out, eps);
 #endif
 }
+
+// The W8A8 DeltaNet path projects in_proj_z with the INT8 cube kernel; this
+// mixed kernel hides the BF16 in_proj_ab projection on five cube cores under
+// the same vector causal convolution + SiLU + L2 normalization.
+extern "C" __global__ __aicore__ void apxinf_delta_ab_conv_384_bf16_910b(
+    GM_ADDR input, GM_ADDR ab_weight, GM_ADDR ab_out,
+    GM_ADDR padded,
+    GM_ADDR tap0, GM_ADDR tap1, GM_ADDR tap2, GM_ADDR tap3,
+    GM_ADDR q_out, GM_ADDR k_out, GM_ADDR v_out, float eps)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    using namespace AscendC;
+#if defined(__DAV_C220_CUBE__)
+    if (GetBlockIdx() < 5) {
+        ProjectRows<ProjectionGeometry<384, 2048, 32, 5, 80, 32, 512, 128>>(
+            input, ab_weight, ab_out);
+    }
+#elif defined(__DAV_C220_VEC__)
+    ConvL2(padded, tap0, tap1, tap2, tap3, q_out, k_out, v_out, eps);
+#endif
+}

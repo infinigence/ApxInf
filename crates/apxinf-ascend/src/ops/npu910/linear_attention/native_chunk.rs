@@ -1,5 +1,6 @@
 //! Chip-local 16-block MIX chunked gated delta rule with fused gated RMS
-//! readout for the 384-row P448 prefill path.
+//! readout for the 384-row P448 prefill path and its 320-row cached-prefix
+//! suffix path.
 
 use std::ffi::c_void;
 
@@ -10,12 +11,34 @@ use crate::runtime::execution::{transfers::to_npu, AscendNewContext};
 use super::{HEADS, WIDTH};
 
 pub(super) const TOKENS: usize = 384;
+pub(super) const TOKENS_SUFFIX: usize = 320;
 const CHUNK: usize = 64;
 const HEAD_SCRATCH_BYTES: usize = 376_832;
 const TOTAL_SCRATCH_BYTES: usize = HEADS * HEAD_SCRATCH_BYTES;
 
 const _: () = assert!(HEADS == 16 && WIDTH == 128 && TOKENS % CHUNK == 0);
+const _: () = assert!(TOKENS_SUFFIX % CHUNK == 0);
 const _: () = assert!(HEAD_SCRATCH_BYTES % 256 == 0);
+
+type ChunkLaunch = unsafe extern "C" fn(
+    u32,
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    f32,
+) -> u32;
 
 extern "C" {
     fn aclrtlaunch_apxinf_chunk_gated_delta_384_bf16_910b(
@@ -33,14 +56,35 @@ extern "C" {
         identity: *mut c_void,
         transpose_offsets: *mut c_void,
         scratch: *mut c_void,
+        state: *mut c_void,
+        out: *mut c_void,
+        eps: f32,
+    ) -> u32;
+
+    fn aclrtlaunch_apxinf_chunk_gated_delta_320_bf16_910b(
+        blocks: u32,
+        stream: *mut c_void,
+        q: *mut c_void,
+        k: *mut c_void,
+        v: *mut c_void,
+        beta: *mut c_void,
+        log_decay: *mut c_void,
+        gate: *mut c_void,
+        weight: *mut c_void,
+        causal: *mut c_void,
+        neg_strict_lower: *mut c_void,
+        identity: *mut c_void,
+        transpose_offsets: *mut c_void,
+        scratch: *mut c_void,
+        state: *mut c_void,
         out: *mut c_void,
         eps: f32,
     ) -> u32;
 }
 
-/// Pre-uploaded 64x64 masks and per-head GM workspace for the native 384-row
-/// chunked gated delta kernel.
-pub(super) struct NativeChunk384 {
+/// Pre-uploaded 64x64 masks and per-head GM workspace shared by the native
+/// chunked gated delta kernels.
+struct ChunkWorkspace {
     causal: Tensor,
     neg_strict_lower: Tensor,
     identity: Tensor,
@@ -48,8 +92,8 @@ pub(super) struct NativeChunk384 {
     scratch: Tensor,
 }
 
-impl NativeChunk384 {
-    pub(super) fn prepare(ctx: &AscendNewContext) -> Result<Self> {
+impl ChunkWorkspace {
+    fn prepare(ctx: &AscendNewContext) -> Result<Self> {
         crate::ops::validate_device(ctx)?;
         let upload_mask = |element: fn(usize, usize) -> f32| -> Result<Tensor> {
             let values: Vec<_> = (0..CHUNK)
@@ -78,9 +122,10 @@ impl NativeChunk384 {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn enqueue_with_readout(
+    fn enqueue(
         &self,
         ctx: &AscendNewContext,
+        tokens: usize,
         query: &Tensor,
         key: &Tensor,
         value: &Tensor,
@@ -88,11 +133,13 @@ impl NativeChunk384 {
         log_decay: &Tensor,
         gate: &Tensor,
         weight: &Tensor,
+        state: Option<&Tensor>,
         eps: f32,
         output: &mut Tensor,
     ) -> Result<bool> {
-        let tnd = [TOKENS, HEADS, WIDTH];
-        let gates = [TOKENS, HEADS];
+        let tnd = [tokens, HEADS, WIDTH];
+        let gates = [tokens, HEADS];
+        let state_shape = [HEADS, WIDTH, WIDTH];
         let device = Device::Npu(ctx.device_id());
         if query.shape().dims() != tnd
             || key.shape().dims() != tnd
@@ -112,6 +159,9 @@ impl NativeChunk384 {
             || gate.dtype() != DType::BF16
             || weight.dtype() != DType::BF16
             || output.dtype() != DType::BF16
+            || state.is_some_and(|tensor| {
+                tensor.shape().dims() != state_shape || tensor.dtype() != DType::F32
+            })
         {
             return Ok(false);
         }
@@ -159,6 +209,13 @@ impl NativeChunk384 {
         ) else {
             return Ok(false);
         };
+        let state_extent = match state {
+            Some(tensor) => match extent(tensor, &state_shape, DType::F32)? {
+                Some(extent) => Some(extent),
+                None => return Ok(false),
+            },
+            None => None,
+        };
         let mask_shape = [CHUNK, CHUNK];
         let (Some(causal), Some(lower), Some(identity), Some(offsets), Some(scratch)) = (
             extent(&self.causal, &mask_shape, DType::F32)?,
@@ -177,8 +234,24 @@ impl NativeChunk384 {
                 return Ok(false);
             }
         }
+        if let Some(state) = state_extent {
+            if overlaps(o, state) {
+                return Ok(false);
+            }
+            for src in [q, k, v, b, g, z, w] {
+                if overlaps(state, src) {
+                    return Ok(false);
+                }
+            }
+        }
+        let state_ptr = state_extent.map_or(std::ptr::null_mut(), |(ptr, _)| ptr as *mut c_void);
+        let launch: ChunkLaunch = if tokens == TOKENS {
+            aclrtlaunch_apxinf_chunk_gated_delta_384_bf16_910b
+        } else {
+            aclrtlaunch_apxinf_chunk_gated_delta_320_bf16_910b
+        };
         let status = unsafe {
-            aclrtlaunch_apxinf_chunk_gated_delta_384_bf16_910b(
+            launch(
                 HEADS as u32,
                 ctx.raw_stream(),
                 q.0 as *mut c_void,
@@ -193,15 +266,109 @@ impl NativeChunk384 {
                 identity.0 as *mut c_void,
                 offsets.0 as *mut c_void,
                 scratch.0 as *mut c_void,
+                state_ptr,
                 o.0 as *mut c_void,
                 eps,
             )
         };
         if status != 0 {
             return Err(Error::Other(format!(
-                "910B BF16 native chunk gated delta 384 launch failed: {status}"
+                "910B BF16 native chunk gated delta {tokens} launch failed: {status}"
             )));
         }
         Ok(true)
+    }
+}
+
+/// Pre-uploaded masks and per-head GM workspace for the native 384-row
+/// chunked gated delta kernel.
+pub(super) struct NativeChunk384 {
+    workspace: ChunkWorkspace,
+}
+
+impl NativeChunk384 {
+    pub(super) fn prepare(ctx: &AscendNewContext) -> Result<Self> {
+        Ok(Self {
+            workspace: ChunkWorkspace::prepare(ctx)?,
+        })
+    }
+
+    /// Run the 384-row recurrence and readout. `state_out` optionally captures
+    /// the FP32 state after chunk 0 for a cached-prefix seed.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn enqueue_with_readout(
+        &self,
+        ctx: &AscendNewContext,
+        query: &Tensor,
+        key: &Tensor,
+        value: &Tensor,
+        beta: &Tensor,
+        log_decay: &Tensor,
+        gate: &Tensor,
+        weight: &Tensor,
+        state_out: Option<&Tensor>,
+        eps: f32,
+        output: &mut Tensor,
+    ) -> Result<bool> {
+        self.workspace.enqueue(
+            ctx,
+            TOKENS,
+            query,
+            key,
+            value,
+            beta,
+            log_decay,
+            gate,
+            weight,
+            state_out,
+            eps,
+            output,
+        )
+    }
+}
+
+/// Pre-uploaded masks and per-head GM workspace for the native 320-row
+/// cached-prefix suffix kernel.
+pub(super) struct NativeChunk320 {
+    workspace: ChunkWorkspace,
+}
+
+impl NativeChunk320 {
+    pub(super) fn prepare(ctx: &AscendNewContext) -> Result<Self> {
+        Ok(Self {
+            workspace: ChunkWorkspace::prepare(ctx)?,
+        })
+    }
+
+    /// Run the five suffix chunks from the cached FP32 prefix state.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn enqueue_with_readout(
+        &self,
+        ctx: &AscendNewContext,
+        query: &Tensor,
+        key: &Tensor,
+        value: &Tensor,
+        beta: &Tensor,
+        log_decay: &Tensor,
+        gate: &Tensor,
+        weight: &Tensor,
+        initial_state: &Tensor,
+        eps: f32,
+        output: &mut Tensor,
+    ) -> Result<bool> {
+        self.workspace.enqueue(
+            ctx,
+            TOKENS_SUFFIX,
+            query,
+            key,
+            value,
+            beta,
+            log_decay,
+            gate,
+            weight,
+            Some(initial_state),
+            eps,
+            output,
+        )
     }
 }

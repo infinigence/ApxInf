@@ -23,7 +23,6 @@ constexpr int PackedColBlocks = HeadDim / 16;
 constexpr int PackedHeadElements = PackedColBlocks * PackedRows * 16;
 static_assert((Heads / KvHeads) % HeadsPerCube == 0);
 static_assert(PackedColBlocks == 16);
-constexpr float MaskValue = -1.0e20f;
 constexpr int ScoresReady = 4;
 constexpr int ProbabilitiesReady = 6;
 constexpr int LoadReady = 6;
@@ -191,43 +190,30 @@ __aicore__ inline void Vector(GM_ADDR maskAddr, GM_ADDR scoreAddr, GM_ADDR probA
     constexpr int MaskElements = Queries * Keys;
     constexpr int ReduceBlock = 8;
     constexpr int WorkBytes = Queries * (64 + 2 * ReduceBlock) * sizeof(float);
-    constexpr int HalfOffset = MaskElements * sizeof(int8_t);
     constexpr int ScoreOffset = MaskElements * sizeof(float);
     constexpr int ProbOffset = ScoreOffset + Elements * sizeof(float);
     constexpr int WorkOffset = ProbOffset + Elements * sizeof(bfloat16_t);
     constexpr int LaneBytes = WorkOffset + WorkBytes;
     static_assert(HeadsPerCube * LaneBytes <= 192 * 1024);
-    static_assert(HalfOffset + MaskElements * sizeof(half) <= Elements * sizeof(float));
+    static_assert(Elements == MaskElements);
     const int offset = (firstHead + lane) * ScoreElements;
 
-    GlobalTensor<int8_t> mask;
+    GlobalTensor<float> biasGm;
     GlobalTensor<float> scores;
     GlobalTensor<bfloat16_t> prob;
-    mask.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(maskAddr));
+    biasGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(maskAddr));
     scores.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(scoreAddr) + offset);
     prob.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(probAddr) + offset);
 
     InitSocState();
     const int base = lane * LaneBytes;
-    // The int8 and FP16 mask staging is dead before the score DMA.
-    const LocalTensor<int8_t> excluded(TPosition::VECCALC, base + ScoreOffset, MaskElements);
-    const LocalTensor<half> halves(TPosition::VECCALC, base + ScoreOffset + HalfOffset, MaskElements);
     const LocalTensor<float> bias(TPosition::VECCALC, base, MaskElements);
     const LocalTensor<float> x(TPosition::VECCALC, base + ScoreOffset, Elements);
     const LocalTensor<bfloat16_t> p(TPosition::VECCALC, base + ProbOffset, Elements);
     const LocalTensor<uint8_t> work(TPosition::VECCALC, base + WorkOffset, WorkBytes);
-    DataCopy(excluded, mask, MaskElements);
-    SetFlag<HardEvent::MTE2_V>(LoadReady);
-    WaitFlag<HardEvent::MTE2_V>(LoadReady);
-    Cast(halves, excluded, RoundMode::CAST_NONE, MaskElements);
-    PipeBarrier<PIPE_V>();
-    Cast(bias, halves, RoundMode::CAST_NONE, MaskElements);
-    PipeBarrier<PIPE_V>();
-    Muls(bias, bias, MaskValue, MaskElements);
-    SetFlag<HardEvent::V_MTE2>(LoadReady);
+    DataCopy(bias, biasGm, MaskElements);
 
     CrossCoreWaitFlag(ScoresReady);
-    WaitFlag<HardEvent::V_MTE2>(LoadReady);
     DataCopy(x, scores, Elements);
     SetFlag<HardEvent::MTE2_V>(LoadReady);
     WaitFlag<HardEvent::MTE2_V>(LoadReady);

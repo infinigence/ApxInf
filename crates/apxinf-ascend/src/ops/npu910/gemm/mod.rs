@@ -26,6 +26,11 @@ pub use projection::*;
 #[cfg(feature = "910b-selective-int8")]
 pub(super) mod native;
 
+#[cfg(feature = "910b-bf16-int8")]
+mod int8_native;
+#[cfg(feature = "910b-bf16-int8")]
+pub use int8_native::*;
+
 #[cfg(any(feature = "910b-bf16", feature = "910b-bf16-cann"))]
 mod nz_weight {
     use std::ffi::CStr;

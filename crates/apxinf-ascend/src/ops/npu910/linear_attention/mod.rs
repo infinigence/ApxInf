@@ -25,7 +25,7 @@ mod scan;
 #[cfg(feature = "910b-bf16-native")]
 pub use cann_gates::try_cann_gates_bf16;
 #[cfg(feature = "910b-bf16-native")]
-pub use delta_proj_conv::try_delta_proj_conv_bf16;
+pub use delta_proj_conv::{try_delta_ab_conv_bf16, try_delta_proj_conv_bf16};
 #[cfg(feature = "910b-bf16-native")]
 pub use qkv_l2::try_conv_l2_qkv_bf16;
 #[cfg(feature = "910b-bf16-native")]
@@ -113,6 +113,8 @@ pub struct GatedDeltaRule<'ctx> {
     schedule: Schedule<'ctx>,
     #[cfg(feature = "910b-bf16-native")]
     native_chunk: Option<native_chunk::NativeChunk384>,
+    #[cfg(feature = "910b-bf16-native")]
+    native_chunk_320: Option<native_chunk::NativeChunk320>,
 }
 
 enum Schedule<'ctx> {
@@ -120,6 +122,9 @@ enum Schedule<'ctx> {
     Chunked(Box<chunked::Chunked>),
     #[cfg(feature = "910b-bf16-native")]
     Cann(Box<cann::CannDelta<'ctx>>),
+    /// Only the chip-local native suffix kernel runs for this plan.
+    #[cfg(feature = "910b-bf16-native")]
+    Native,
 }
 
 impl<'ctx> GatedDeltaRule<'ctx> {
@@ -169,6 +174,25 @@ impl<'ctx> GatedDeltaRule<'ctx> {
                 None
             };
         #[cfg(feature = "910b-bf16-native")]
+        let native_chunk_320 = if packed
+            && tokens == native_chunk::TOKENS_SUFFIX
+            && super::supports_910b4_1_kernels()
+        {
+            native_chunk::NativeChunk320::prepare(ctx).ok()
+        } else {
+            None
+        };
+        #[cfg(feature = "910b-bf16-native")]
+        if native_chunk_320.is_some() {
+            return Ok(Self {
+                ctx,
+                tokens,
+                schedule: Schedule::Native,
+                native_chunk,
+                native_chunk_320,
+            });
+        }
+        #[cfg(feature = "910b-bf16-native")]
         if packed && matches!(tokens, 384 | 448) && super::supports_910b4_1_kernels() {
             if let Ok(plan) = cann::CannDelta::prepare(ctx, tokens) {
                 return Ok(Self {
@@ -176,6 +200,7 @@ impl<'ctx> GatedDeltaRule<'ctx> {
                     tokens,
                     schedule: Schedule::Cann(Box::new(plan)),
                     native_chunk,
+                    native_chunk_320,
                 });
             }
         }
@@ -190,6 +215,8 @@ impl<'ctx> GatedDeltaRule<'ctx> {
             schedule,
             #[cfg(feature = "910b-bf16-native")]
             native_chunk,
+            #[cfg(feature = "910b-bf16-native")]
+            native_chunk_320,
         })
     }
 
@@ -329,7 +356,19 @@ impl<'ctx> GatedDeltaRule<'ctx> {
     /// Whether the CANN BF16 recurrence schedule is active for this plan.
     #[cfg(feature = "910b-bf16-native")]
     pub fn supports_cann_qkv(&self) -> bool {
-        matches!(self.schedule, Schedule::Cann(_))
+        matches!(self.schedule, Schedule::Cann(_) | Schedule::Native)
+    }
+
+    /// Whether the 320-row cached-prefix suffix kernel plan is available.
+    #[cfg(feature = "910b-bf16-native")]
+    pub fn native_320_available(&self) -> bool {
+        self.native_chunk_320.is_some() && self.tokens == native_chunk::TOKENS_SUFFIX
+    }
+
+    /// Whether the 384-row native kernel plan (and its seed state capture) is available.
+    #[cfg(feature = "910b-bf16-native")]
+    pub fn native_384_available(&self) -> bool {
+        self.native_chunk.is_some() && self.tokens == native_chunk::TOKENS
     }
 
     /// Submit normalized contiguous BF16 query/key/value with the CANN
@@ -366,6 +405,7 @@ impl<'ctx> GatedDeltaRule<'ctx> {
         beta: &Tensor,
         log_decay: &Tensor,
         readout: GatedDeltaReadout<'_>,
+        state_out: Option<&Tensor>,
         output: &mut Tensor,
     ) -> Result<bool> {
         let Some(plan) = &self.native_chunk else {
@@ -383,6 +423,43 @@ impl<'ctx> GatedDeltaRule<'ctx> {
             log_decay,
             readout.gate,
             readout.weight,
+            state_out,
+            readout.eps,
+            output,
+        )
+    }
+
+    /// Run the chip-local 320-row suffix chunked gated delta rule from the
+    /// cached FP32 prefix state with fused gated RMS readout.
+    #[cfg(feature = "910b-bf16-native")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_enqueue_native_320_with_readout(
+        &mut self,
+        query: &Tensor,
+        key: &Tensor,
+        value: &Tensor,
+        beta: &Tensor,
+        log_decay: &Tensor,
+        initial_state: &Tensor,
+        readout: GatedDeltaReadout<'_>,
+        output: &mut Tensor,
+    ) -> Result<bool> {
+        let Some(plan) = &self.native_chunk_320 else {
+            return Ok(false);
+        };
+        if self.tokens != native_chunk::TOKENS_SUFFIX {
+            return Ok(false);
+        }
+        plan.enqueue_with_readout(
+            self.ctx,
+            query,
+            key,
+            value,
+            beta,
+            log_decay,
+            readout.gate,
+            readout.weight,
+            initial_state,
             readout.eps,
             output,
         )
@@ -392,7 +469,7 @@ impl<'ctx> GatedDeltaRule<'ctx> {
     pub fn supports_projected_gates(&self) -> bool {
         let schedule_supported = match &self.schedule {
             Schedule::Chunked(_) => self.tokens == qkv_pack::TOKENS,
-            Schedule::Cann(_) => true,
+            Schedule::Cann(_) | Schedule::Native => true,
             Schedule::Sequential(_) => false,
         };
         schedule_supported && super::supports_910b4_1_kernels()
@@ -624,6 +701,10 @@ impl<'ctx> GatedDeltaRule<'ctx> {
             #[cfg(feature = "910b-bf16-native")]
             Schedule::Cann(_) => Err(Error::Contract(
                 "gated delta rule requires separate query and key operands for CANN",
+            )),
+            #[cfg(feature = "910b-bf16-native")]
+            Schedule::Native => Err(Error::Contract(
+                "gated delta rule suffix plan only runs the native 320 kernel",
             )),
         }
     }

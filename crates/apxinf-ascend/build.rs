@@ -28,6 +28,7 @@ fn main() {
     let packed_bf16 = std::env::var_os("CARGO_FEATURE_910B_BF16").is_some();
     let native_bf16 = std::env::var_os("CARGO_FEATURE_910B_BF16_NATIVE").is_some();
     let cann_bf16 = std::env::var_os("CARGO_FEATURE_910B_BF16_CANN").is_some();
+    let bf16_int8 = std::env::var_os("CARGO_FEATURE_910B_BF16_INT8").is_some();
     let int8 = std::env::var_os("CARGO_FEATURE_910B_SELECTIVE_INT8").is_some();
     let fused_950 = std::env::var_os("CARGO_FEATURE_950_BF16").is_some();
     assert!(usize::from(cann_bf16) + usize::from(packed_bf16) + usize::from(int8) + usize::from(fused_950) <= 1,
@@ -44,14 +45,19 @@ fn main() {
         if native_bf16 {
             let source = "src/ops/npu910";
             watch_native_inputs(source);
-            build_bf16_kernels(source, "APXINF_NATIVE_BF16", "apxinf_910b_native_bf16_kernels");
+            build_bf16_kernels(
+                source,
+                "APXINF_NATIVE_BF16",
+                "apxinf_910b_native_bf16_kernels",
+                bf16_int8,
+            );
         }
         return;
     }
     let source = if fused_950 { "src/ops/npu950" } else { "src/ops/npu910" };
     watch_native_inputs(source);
     if packed_bf16 {
-        build_bf16_kernels(source, "APXINF_PACKED_BF16", "apxinf_910b_bf16_kernels");
+        build_bf16_kernels(source, "APXINF_PACKED_BF16", "apxinf_910b_bf16_kernels", false);
     } else {
         build_fusions(&cann_root, source, fused_950);
     }
@@ -201,7 +207,7 @@ fn build_fusions(cann_root: &str, source: &str, fused_950: bool) {
     }
 }
 
-fn build_bf16_kernels(source: &str, option: &str, library: &str) {
+fn build_bf16_kernels(source: &str, option: &str, library: &str, bf16_int8: bool) {
     let build_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("ascend-kernels");
     let compiler = std::env::var_os("CXX").unwrap_or_else(|| "c++".into());
     let search_paths = Command::new(compiler)
@@ -226,6 +232,10 @@ fn build_bf16_kernels(source: &str, option: &str, library: &str) {
         .arg(&build_dir)
         .args(["-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"])
         .arg(format!("-D{option}=ON"))
+        .arg(format!(
+            "-DAPXINF_BF16_INT8={}",
+            if bf16_int8 { "ON" } else { "OFF" }
+        ))
         .env("CPLUS_INCLUDE_PATH", &includes)
         .status()
         .expect("configure Ascend C kernel build");

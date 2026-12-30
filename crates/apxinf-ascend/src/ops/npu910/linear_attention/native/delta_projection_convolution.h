@@ -26,12 +26,21 @@ __aicore__ inline void Apply(LocalTensor<bfloat16_t> out, LocalTensor<float> x,
                             LocalTensor<float> work)
 {
     constexpr uint32_t Elements = Rows * Width;
-    MultiplyTap<Rows, Width>(sum, x[3 * Width], coefficients);
+    // Accumulate the four taps in increasing delay order with one fused
+    // multiply-add per tap instead of a separate Mul and Add pass.
+    constexpr uint32_t VectorLanes = 64;
+    constexpr uint8_t rowStride = Width * sizeof(float) / 32;
+    const BinaryRepeatParams broadcast{1, 1, 1, rowStride, rowStride, 0};
+    for (uint32_t column = 0; column < Width; column += VectorLanes) {
+        Mul(sum[column], x[3 * Width + column], coefficients[column],
+            VectorLanes, Rows, broadcast);
+    }
+    PipeBarrier<PIPE_V>();
     for (uint32_t delay = 1; delay < 4; ++delay) {
-        MultiplyTap<Rows, Width>(work, x[(3 - delay) * Width], coefficients[delay * Width]);
-        PipeBarrier<PIPE_V>();
-        // Keep separate FP32 multiply and add, in increasing delay order.
-        Add(sum, sum, work, Elements);
+        for (uint32_t column = 0; column < Width; column += VectorLanes) {
+            MulAddDst(sum[column], x[(3 - delay) * Width + column],
+                      coefficients[delay * Width + column], VectorLanes, Rows, broadcast);
+        }
         PipeBarrier<PIPE_V>();
     }
     Cast(out, sum, RoundMode::CAST_RINT, Elements);

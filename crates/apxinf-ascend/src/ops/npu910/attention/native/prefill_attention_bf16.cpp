@@ -25,7 +25,6 @@ constexpr int Fractal = 16;
 constexpr int QueryStride = Heads * HeadDim;
 constexpr int CacheStride = KvHeads * HeadDim;
 constexpr float Scale = 0.0625f;
-constexpr float MaskValue = -1.0e20f;
 constexpr int ScoresReady = 0;
 constexpr int ProbabilitiesReady = 4;
 constexpr int LoadReady = 5;
@@ -319,24 +318,20 @@ __aicore__ inline void Vector(GM_ADDR maskAddr, GM_ADDR scoreAddr, GM_ADDR probA
     constexpr int ScoreOffset = MaskElements * sizeof(float);
     constexpr int ProbOffset = ScoreOffset + Elements * sizeof(float);
     constexpr int WorkOffset = ProbOffset + Elements * sizeof(bfloat16_t);
-    constexpr int StageOffset = WorkOffset + WorkBytes;
-    constexpr int LaneBytes =
-        StageOffset + MaskElements * (sizeof(int8_t) + sizeof(half));
+    constexpr int LaneBytes = WorkOffset + WorkBytes;
     static_assert(RowSplit == 24 && RowSplit % ReduceBlock == 0);
     static_assert(LaneBytes <= 192 * 1024);
 
     // Each AIV subcore owns its own UB, so both lanes address from zero.
-    const LocalTensor<int8_t> excluded(TPosition::VECCALC, StageOffset, MaskElements);
-    const LocalTensor<half> halves(TPosition::VECCALC, StageOffset + MaskElements, MaskElements);
     const LocalTensor<float> bias(TPosition::VECCALC, 0, MaskElements);
     const LocalTensor<float> x(TPosition::VECCALC, ScoreOffset, Elements);
     const LocalTensor<bfloat16_t> p(TPosition::VECCALC, ProbOffset, Elements);
     const LocalTensor<uint8_t> work(TPosition::VECCALC, WorkOffset, WorkBytes);
 
-    GlobalTensor<int8_t> mask;
+    GlobalTensor<float> biasGm;
     GlobalTensor<float> scores;
     GlobalTensor<bfloat16_t> prob;
-    mask.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(maskAddr));
+    biasGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(maskAddr));
     scores.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(scoreAddr));
     prob.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(probAddr));
 
@@ -364,36 +359,29 @@ __aicore__ inline void Vector(GM_ADDR maskAddr, GM_ADDR scoreAddr, GM_ADDR probA
         const int probOffset = (block * MaxTasks + local) * CubeRows * Keys + row * Keys;
         if (causal != 0) {
             // Only the causal cumulative prompt mask reaches this path. Load
-            // the live [RowSplit, panelEnd] mask slice, widen it to the same
-            // additive bias (0 for visible, -1e20 for excluded), and skip
-            // trailing key panels that are fully excluded for every query row
-            // in this tile. Skipped probabilities are exact zero terms in the
-            // retained SoftMax and PV accumulation.
+            // the precomputed additive FP32 bias (0 for visible, -1e20 for
+            // excluded) and skip trailing key panels that are fully excluded
+            // for every query row in this tile. Skipped probabilities are
+            // exact zero terms in the retained SoftMax and PV accumulation.
             const int panels = TaskPanels(tile, 1);
             const int panelEnd = TilePanelEnd(panels);
             const int elem = RowSplit * panelEnd;
             const int blocks = panelEnd / 8;
             const int gap = (Keys - panelEnd) / 8;
-            // The full [RowSplit, Keys] mask slice starts on a 32-byte boundary
-            // (row and tile offsets are multiples of 24 and 48 rows of 528
-            // bytes) and is a whole number of 32-byte blocks, so one aligned
-            // DataCopy replaces the byte-granular DataCopyPad path. The bias is
-            // then added to the compact [RowSplit, panelEnd] score window with
-            // strided adds (the 528-float bias pitch is 66 blocks).
+            // The full [RowSplit, Keys] FP32 bias slice is a whole number of
+            // 32-byte blocks, so one aligned DataCopy replaces the former
+            // int8->half->float conversion. The bias is then added to the
+            // compact [RowSplit, panelEnd] score window with strided adds (the
+            // 528-float bias pitch is 66 blocks).
             const int maskOffset = (tile * CubeRows + row) * Keys;
-            DataCopy(excluded, mask[maskOffset], MaskElements);
+            DataCopy(bias, biasGm[maskOffset], MaskElements);
             DataCopy(x, scores[scoreOffset],
                      DataCopyParams{static_cast<uint16_t>(RowSplit),
                                     static_cast<uint16_t>(blocks),
                                     static_cast<uint16_t>(gap), 0});
             SetFlag<HardEvent::MTE2_V>(LoadReady);
             WaitFlag<HardEvent::MTE2_V>(LoadReady);
-            Cast(halves, excluded, RoundMode::CAST_NONE, MaskElements);
             Muls(x, x, Scale, elem);
-            PipeBarrier<PIPE_V>();
-            Cast(bias, halves, RoundMode::CAST_NONE, MaskElements);
-            PipeBarrier<PIPE_V>();
-            Muls(bias, bias, MaskValue, MaskElements);
             PipeBarrier<PIPE_V>();
             const BinaryRepeatParams biasAdd{
                 1, 1, 1, static_cast<uint8_t>(panelEnd / 8),
@@ -437,16 +425,7 @@ __aicore__ inline void Vector(GM_ADDR maskAddr, GM_ADDR scoreAddr, GM_ADDR probA
             continue;
         }
         const int maskOffset = (tile * CubeRows + row) * Keys;
-        DataCopy(excluded, mask[maskOffset], MaskElements);
-        SetFlag<HardEvent::MTE2_V>(LoadReady);
-        WaitFlag<HardEvent::MTE2_V>(LoadReady);
-        Cast(halves, excluded, RoundMode::CAST_NONE, MaskElements);
-        PipeBarrier<PIPE_V>();
-        Cast(bias, halves, RoundMode::CAST_NONE, MaskElements);
-        PipeBarrier<PIPE_V>();
-        Muls(bias, bias, MaskValue, MaskElements);
-        SetFlag<HardEvent::V_MTE2>(LoadReady);
-        WaitFlag<HardEvent::V_MTE2>(LoadReady);
+        DataCopy(bias, biasGm[maskOffset], MaskElements);
         DataCopy(x, scores[scoreOffset], Elements);
         SetFlag<HardEvent::MTE2_V>(LoadReady);
         WaitFlag<HardEvent::MTE2_V>(LoadReady);
