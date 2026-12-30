@@ -184,12 +184,11 @@ pub struct Qwen35DeviceWeights {
 }
 
 use super::loader::{load_qwen35_layer, ManifestAccess, Qwen35SafetensorsLoader};
-use std::path::Path;
 
-pub fn load_qwen35_device_weights_from_path_with_options(
+pub(super) fn load_qwen35_device_weights(
     ctx: &CudaContext,
     config: &Qwen35MoeConfig,
-    path: &Path,
+    mut loader: Qwen35SafetensorsLoader,
     execution: Qwen35ExecutionOptions,
 ) -> Result<Qwen35DeviceWeights> {
     let architecture = Qwen35MoeArchitecture::from_config(config)?;
@@ -200,8 +199,6 @@ pub fn load_qwen35_device_weights_from_path_with_options(
             "35B fp16 requires Thor SM101/SM110 with Edge NVFP4 MoE",
         ));
     }
-    let mut loader = Qwen35SafetensorsLoader::open(config, path)?;
-
     let embedding = upload_unchanged(
         ctx,
         loader.take("model.language_model.embed_tokens.weight")?,
@@ -384,7 +381,9 @@ fn upload_nvfp4_moe(
     activation: Qwen35MoeActivation,
 ) -> Result<DeviceNvfp4Moe> {
     if activation == Qwen35MoeActivation::Nvfp4 && !fused_routed_moe_available() {
-        return Err(invalid("NVFP4 activation requires the validated Thor fused MoE provider; use BF16 activation (W4A16) on other targets"));
+        return Err(invalid(
+            "NVFP4 activation requires the validated Thor fused MoE provider",
+        ));
     }
     let RoutedMoeWeights {
         router,

@@ -1119,6 +1119,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn kv_capacity_admits_dense_and_moe_models_before_loading() {
+        // Zero must reach the shared capacity check, without requiring CUDA
+        // or opening a checkpoint. A second family guard would reject it first.
+        for name in [
+            "llama",
+            "qwen3_vl",
+            "qwen3vl",
+            "qwen38",
+            "qwen3_8",
+            "qwen3_5",
+            "qwen3_5_text",
+            "qwen3_5_moe",
+            "qwen3_5_moe_text",
+        ] {
+            let options = LoadOptions {
+                model_name: Some(name.into()),
+                max_kv_cache_capacity: Some(0),
+                ..Default::default()
+            };
+            for device in [Device::Cpu, Device::Cuda(0)] {
+                let supported = matches!(device, Device::Cuda(_))
+                    || matches!(name, "llama" | "qwen3_vl" | "qwen3vl");
+                let expected = if supported {
+                    "max_kv_cache_capacity must be positive"
+                } else {
+                    "does not support max_kv_cache_capacity"
+                };
+                let error = AutoModel::load_model(device, "missing-checkpoint", &options)
+                    .err()
+                    .unwrap()
+                    .to_string();
+                assert!(error.contains(expected), "{name} {device:?}: {error}");
+            }
+        }
+    }
+
+    #[test]
     fn encoder_cache_option_rejects_unsupported_families_and_devices() {
         for (name, device) in [
             ("llama", Device::Cuda(0)),

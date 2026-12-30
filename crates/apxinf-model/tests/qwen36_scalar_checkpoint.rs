@@ -16,13 +16,9 @@ fn load_native_mixed_precision_checkpoint() {
 }
 
 #[cfg(feature = "cuda")]
-#[test]
-#[ignore = "requires Thor, QWEN36_CHECKPOINT, KV and RECIPES"]
-fn scalar_generate_capacity_cancel_and_retry() {
+fn load_scalar() -> apxinf_model::LoadedModel {
     use apxinf_core::Device;
-    use apxinf_model::{
-        AutoModel, GenerationCancellation, GenerationOptions, LlmInput, LoadOptions,
-    };
+    use apxinf_model::{AutoModel, LoadOptions};
     let path = PathBuf::from(std::env::var_os("QWEN36_CHECKPOINT").unwrap());
     let options = LoadOptions {
         model_variant: Some(std::env::var("KV").unwrap()),
@@ -31,10 +27,19 @@ fn scalar_generate_capacity_cancel_and_retry() {
         autotune: std::env::var_os("TUNE").is_some(),
         ..Default::default()
     };
-    let mut model = AutoModel::load_model(Device::Cuda(0), path, &options).unwrap();
-    if options.model_variant.as_deref() == Some("fp16") {
-        assert!(model.text_capabilities().unwrap().image);
-    }
+    AutoModel::load_model(Device::Cuda(0), path, &options).unwrap()
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires Thor, QWEN36_CHECKPOINT, KV and RECIPES"]
+fn scalar_generate_capacity_cancel_and_retry() {
+    use apxinf_model::{GenerationCancellation, GenerationOptions, LlmInput};
+    let mut model = load_scalar();
+    assert_eq!(
+        model.text_capabilities().unwrap().image,
+        model.vision_contract().is_some()
+    );
     let mut seed = 0x35A3_BF04_4096_0001u64;
     let ids: Vec<_> = (0..128)
         .map(|_| {
@@ -69,4 +74,58 @@ fn scalar_generate_capacity_cancel_and_retry() {
             serde_json::from_slice(&std::fs::read(reference).unwrap()).unwrap();
         assert_eq!(result.token_ids(), expected);
     }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires Thor, full multimodal QWEN36_CHECKPOINT, KV and RECIPES"]
+fn scalar_serving_images_then_text_preserves_forward_results() -> apxinf_core::Result<()> {
+    use apxinf_core::DType;
+    use apxinf_cuda_new::transfers::to_cpu;
+    use apxinf_model::{vision_preprocess::DecodedImage, GenerationOptions, ImageInput, LlmInput};
+
+    let mut model = load_scalar();
+    assert!(model.text_capabilities()?.image);
+    let contract = model.vision_contract().expect("missing vision contract");
+    let pixels = match std::env::var("KV").unwrap().as_str() {
+        "fp16" => DType::F32,
+        _ => DType::BF16,
+    };
+    assert_eq!(contract.pixel_dtype, pixels);
+    let image = |value| DecodedImage {
+        rgb: vec![value; 256 * 256 * 3],
+        width: 256,
+        height: 256,
+    };
+    let prompt = [248053, 248056, 248054, 10, 248053, 248056, 248054, 11];
+    let prepared = model.prepare_images(&prompt, &[image(32), image(192)], 254)?;
+    assert_eq!(prepared.pixels.dtype(), pixels);
+    let mut settings = GenerationOptions::apxinf_defaults();
+    settings.max_new_tokens = Some(2);
+    let input = LlmInput::with_image(
+        &prepared.tokens,
+        ImageInput::new(&prepared.pixels, &prepared.grid),
+    );
+    let generated = model.generate_streaming_with_options(input, &settings, |_| {})?;
+    assert_eq!(generated.tokens.len(), 2);
+
+    // Switch to text without an explicit reset, then keep an earlier decode
+    // result alive across a subsequent forward of the same shape.
+    let ids = [11, 12, 13, 14, 15, 16, 17, 18];
+    model.forward(&ids, 0)?;
+    let first = model.forward(&[19], ids.len() as u32)?;
+    let saved = to_cpu(&first)?.to_f32_vec()?;
+    let next = model.forward(&[20], ids.len() as u32 + 1)?;
+    assert_ne!(
+        first.storage().as_gpu().unwrap().ptr(),
+        next.storage().as_gpu().unwrap().ptr()
+    );
+    assert_eq!(saved, to_cpu(&first)?.to_f32_vec()?);
+    model.reset()?;
+    model.forward(&ids, 0)?;
+    assert_eq!(
+        saved,
+        to_cpu(&model.forward(&[19], ids.len() as u32)?)?.to_f32_vec()?
+    );
+    Ok(())
 }

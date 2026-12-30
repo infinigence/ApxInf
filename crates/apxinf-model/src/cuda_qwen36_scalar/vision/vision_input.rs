@@ -49,8 +49,8 @@ impl VisionConfig {
 
 /// Packed image boundaries. Each still image owns an independent attention span.
 pub(crate) fn image_patch_offsets(grids: &[[u32; 3]]) -> Result<Vec<u32>> {
-    if grids.is_empty() || grids.len() > 16 {
-        return Err(invalid("vision input requires1..=16 image grids"));
+    if grids.is_empty() || grids.len() > super::MAX_IMAGES {
+        return Err(invalid("vision input requires 1..=16 image grids"));
     }
     let mut offsets = Vec::with_capacity(grids.len() + 1);
     offsets.push(0u32);

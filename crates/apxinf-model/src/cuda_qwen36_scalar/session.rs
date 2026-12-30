@@ -19,7 +19,11 @@ pub struct Qwen35Session<B: FullAttentionBackend> {
     committed_gdn: Vec<GdnState>,
     committed_attention: Vec<B::Cache>,
     capacity: usize,
-    position: usize,
+    // Only Some(0) certifies a completed reset. A failed device step leaves
+    // None until the next reset has cleared both KV and recurrent state.
+    position: Option<usize>,
+    #[cfg(test)]
+    pub(super) reset_count: usize,
 }
 
 impl<B: FullAttentionBackend> Qwen35Session<B> {
@@ -73,7 +77,9 @@ impl<B: FullAttentionBackend> Qwen35Session<B> {
             decode_spans_ready: false,
             prefill_execution: None,
             capacity,
-            position: 0,
+            position: None,
+            #[cfg(test)]
+            reset_count: 0,
         };
         let cuda_graphs = decoder.thor_dynamic_fp8_decode()
             || decoder.thor_bf16_decode_graphs()
@@ -91,7 +97,7 @@ impl<B: FullAttentionBackend> Qwen35Session<B> {
     }
 
     pub fn position(&self) -> usize {
-        self.position
+        self.position.unwrap_or(0)
     }
 
     pub fn capacity(&self) -> usize {
@@ -99,14 +105,33 @@ impl<B: FullAttentionBackend> Qwen35Session<B> {
     }
 
     pub fn reset(&mut self, ctx: &CudaContext) -> Result<()> {
-        self.position = 0;
+        if self.position == Some(0) {
+            return Ok(());
+        }
+        self.position = None;
         for state in &self.committed_gdn {
             state.reset(ctx)?;
         }
         for cache in &mut self.committed_attention {
             self.attention.reset_cache(ctx, cache)?;
         }
-        ctx.synchronize().map_err(Error::Cuda)
+        ctx.synchronize().map_err(Error::Cuda)?;
+        self.position = Some(0);
+        #[cfg(test)]
+        {
+            self.reset_count += 1;
+        }
+        Ok(())
+    }
+
+    fn begin_prefill(&mut self, ctx: &CudaContext, rows: usize, append: bool) -> Result<usize> {
+        let start = if append { self.position() } else { 0 };
+        self.validate_capacity(start, rows)?;
+        if start == 0 {
+            self.reset(ctx)?;
+        }
+        self.position = None;
+        Ok(start)
     }
 
     pub fn prefill(
@@ -118,12 +143,7 @@ impl<B: FullAttentionBackend> Qwen35Session<B> {
         append: bool,
         all: bool,
     ) -> Result<DecoderOutput> {
-        let start = if append { self.position } else { 0 };
-        self.validate_capacity(start, tokens.len())?;
-        if !append {
-            self.reset(ctx)?;
-        }
-        self.position = 0;
+        let start = self.begin_prefill(ctx, tokens.len(), append)?;
         let output = if all {
             self.prefill_execution = None;
             decoder.run(
@@ -153,7 +173,7 @@ impl<B: FullAttentionBackend> Qwen35Session<B> {
             )?
         };
         ctx.synchronize().map_err(Error::Cuda)?;
-        self.position = output.end_position;
+        self.position = Some(output.end_position);
         Ok(output)
     }
 
@@ -164,12 +184,12 @@ impl<B: FullAttentionBackend> Qwen35Session<B> {
         weights: &Qwen35DeviceWeights,
         token: u32,
     ) -> Result<DecoderOutput> {
-        let start = self.position;
+        let start = self.position();
         if start == 0 {
             return Err(invalid("decode requires a committed prompt"));
         }
         self.validate_capacity(start, 1)?;
-        self.position = 0;
+        self.position = None;
         if !self.decode_spans_ready {
             if let Some(phases) = self.committed_decode_phases.as_deref_mut() {
                 decoder.capture_decode_spans(
@@ -196,7 +216,7 @@ impl<B: FullAttentionBackend> Qwen35Session<B> {
             self.committed_decode_phases.as_deref(),
         )?;
         ctx.synchronize().map_err(Error::Cuda)?;
-        self.position = output.end_position;
+        self.position = Some(output.end_position);
         Ok(output)
     }
 
@@ -231,8 +251,7 @@ impl Qwen35Session<super::attention_backend::Qwen35Fp8AttentionBackend> {
         embeddings: &apxinf_core::Tensor,
         positions: super::vision_input::ImagePositions,
     ) -> Result<DecoderOutput> {
-        self.validate_capacity(0, tokens.len())?;
-        self.reset(ctx)?;
+        self.begin_prefill(ctx, tokens.len(), false)?;
         self.attention
             .set_image_positions(Some(std::rc::Rc::new(positions)));
         let result = decoder.run_prefill_reusing(
@@ -246,7 +265,7 @@ impl Qwen35Session<super::attention_backend::Qwen35Fp8AttentionBackend> {
         }
         let output = result?;
         sync?;
-        self.position = output.end_position;
+        self.position = Some(output.end_position);
         Ok(output)
     }
 }

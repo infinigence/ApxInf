@@ -2,17 +2,57 @@ use super::{
     attention_backend::Qwen35Fp8AttentionBackend,
     config::Qwen35MoeConfig,
     decoder::Qwen35Decoder,
-    device_weights::{load_qwen35_device_weights_from_path_with_options, Qwen35DeviceWeights},
-    execution::Qwen35ExecutionOptions,
+    device_weights::{load_qwen35_device_weights, Qwen35DeviceWeights},
+    execution::{Qwen35ActivationStorage, Qwen35ExecutionOptions},
+    loader::Qwen35SafetensorsLoader,
     session::Qwen35Session,
+    vision::{self, Qwen35VisionEncoder},
 };
-use crate::{LlmInput, LlmTrait, LoadOptions, LoadedModel};
+use crate::{vision_preprocess::VisionContract, LlmInput, LlmTrait, LoadOptions, LoadedModel};
 use apxinf_core::{Backend, DType, Device, Error, Result, Shape, Tensor};
 use apxinf_cuda_new::{transfers, CudaBuffer, CudaContext};
 use apxinf_loader::ModelConfig;
-use std::{cell::RefCell, collections::HashMap, path::Path, sync::Arc};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
-use super::vision::{self, Qwen35VisionEncoder};
+struct ScalarVision {
+    config: vision::VisionConfig,
+    contract: VisionContract,
+}
+
+impl ScalarVision {
+    fn from_checkpoint(
+        root: &Path,
+        config: &Qwen35MoeConfig,
+        activation: Qwen35ActivationStorage,
+    ) -> Result<Self> {
+        let tower = config
+            .vision_config
+            .as_ref()
+            .ok_or(Error::Contract("35B visual weights require vision_config"))?;
+        tower.validate()?;
+        // The shared processor emits BF16 or F32. Cast F32 directly to FP16
+        // on upload to avoid rounding FP16 inputs through BF16.
+        let pixels = match activation {
+            Qwen35ActivationStorage::Fp16 => DType::F32,
+            Qwen35ActivationStorage::Bf16 => DType::BF16,
+        };
+        let contract =
+            VisionContract::from_dir(root, "qwen36-35b-a3b", vision::MAX_IMAGES, pixels)?;
+        if contract.image_token_id != vision::IMAGE_TOKEN_ID
+            || config.vision_start_token_id != Some(248053)
+            || config.vision_end_token_id != Some(248054)
+        {
+            return Err(Error::Contract(
+                "35B image token IDs do not match the vision position layout",
+            ));
+        }
+        Ok(Self {
+            config: tower.clone(),
+            contract,
+        })
+    }
+}
+
 struct Scalar {
     session: Qwen35Session<Qwen35Fp8AttentionBackend>,
     decoder: Qwen35Decoder,
@@ -20,9 +60,9 @@ struct Scalar {
     backend: Arc<dyn Backend>,
     vocab_size: usize,
     reset_error: Option<String>,
-    decode_logits_cache: RefCell<Option<(usize, Tensor)>>,
+    decode_logits_cache: Option<CudaBuffer>,
     checkpoint: std::path::PathBuf,
-    vision_config: Option<vision::VisionConfig>,
+    vision: Option<ScalarVision>,
     encoder: Option<Qwen35VisionEncoder>,
     encoder_budget: usize,
     ctx: Arc<CudaContext>,
@@ -65,11 +105,20 @@ impl Scalar {
         let storage = execution.activation_storage.tensor_dtype();
         execution.validate().map_err(Error::Other)?;
         let recipe = crate::auto::cuda_recipe_options(options)?;
+        let loader = Qwen35SafetensorsLoader::open(&config, path)?;
+        let vision = if loader.has_vision_weights()? {
+            Some(ScalarVision::from_checkpoint(
+                root,
+                &config,
+                execution.activation_storage,
+            )?)
+        } else {
+            None
+        };
         let ctx =
             CudaContext::new_with_recipe_options(ordinal, recipe.online_tune, recipe.cache_dir)
                 .map_err(Error::Cuda)?;
-        let weights =
-            load_qwen35_device_weights_from_path_with_options(&ctx, &config, path, execution)?;
+        let weights = load_qwen35_device_weights(&ctx, &config, loader, execution)?;
         let dynamic = execution.uses_thor_dynamic_fp8_decode(ordinal, capacity);
         let decoder = Qwen35Decoder::with_execution(&config, dynamic)?
             .with_bf16_decode_graphs(execution.uses_thor_bf16_decode_graphs(
@@ -83,10 +132,9 @@ impl Scalar {
                 .with_storage(storage);
         let session = Qwen35Session::new(&ctx, &decoder, &weights, attention, capacity)?;
         ctx.synchronize().map_err(Error::Cuda)?;
-        let vision_config = config.vision_config;
         Ok(Scalar {
             checkpoint: path.to_owned(),
-            vision_config,
+            vision,
             encoder: None,
             encoder_budget: options.encoder_cache_budget_bytes.unwrap_or(0),
             session,
@@ -96,16 +144,16 @@ impl Scalar {
             ctx: Arc::new(ctx),
             vocab_size: config.text_config.vocab_size,
             reset_error: None,
-            decode_logits_cache: RefCell::new(None),
+            decode_logits_cache: None,
         })
     }
     // Keep the vision tower off the device for text-only requests.
     fn ensure_encoder(&mut self) -> Result<&mut Qwen35VisionEncoder> {
         if self.encoder.is_none() {
-            let config = self
-                .vision_config
+            let vision = self
+                .vision
                 .as_ref()
-                .ok_or_else(|| Error::Contract("checkpoint has no vision_config".into()))?;
+                .ok_or(Error::Contract("checkpoint has no vision tower"))?;
             let mut reader =
                 apxinf_loader::safetensors::NativeSafetensorsReader::open_path(&self.checkpoint)
                     .map_err(Error::Other)?;
@@ -121,7 +169,7 @@ impl Scalar {
             }
             self.encoder = Some(Qwen35VisionEncoder::with_storage(
                 self.ctx.clone(),
-                config,
+                &vision.config,
                 &tensors,
                 self.weights.embedding.dtype(),
                 crate::bounded_cache::CacheLimits {
@@ -132,24 +180,22 @@ impl Scalar {
         }
         Ok(self.encoder.as_mut().expect("encoder initialized"))
     }
-    fn allocate_decode_logits(&self, rows: usize) -> Result<Tensor> {
-        // Every row is fully overwritten by copy_decode_logits_row before any
-        // reader sees it, so the reused buffer does not need re-zeroing.
-        if let Some((cached_rows, tensor)) = self.decode_logits_cache.borrow().as_ref() {
-            if *cached_rows == rows {
-                return Ok(tensor.clone());
-            }
-        }
+    fn allocate_decode_logits(&mut self, rows: usize) -> Result<Tensor> {
         let (_, total_bytes) = decode_logits_layout(rows, self.vocab_size)?;
-        let output =
-            CudaBuffer::alloc_zeros_async(total_bytes, self.ctx.device_id(), self.ctx.stream())
-                .map_err(Error::Cuda)?
-                .as_tensor(
-                    Shape::new(vec![rows, self.vocab_size]),
-                    self.weights.embedding.dtype(),
-                )
-                .map_err(Error::Cuda)?;
-        *self.decode_logits_cache.borrow_mut() = Some((rows, output.clone()));
+        // The synchronous sampler drops each row before requesting another.
+        // A caller retaining a forward result (or any view) needs fresh storage.
+        let buffer = match self.decode_logits_cache.take() {
+            Some(buffer) if buffer.len() == total_bytes && buffer.is_uniquely_owned() => buffer,
+            _ => CudaBuffer::alloc(total_bytes, self.ctx.device_id()).map_err(Error::Cuda)?,
+        };
+        // copy_decode_logits_row fills every row before the result is published.
+        let output = buffer
+            .as_tensor(
+                Shape::new(vec![rows, self.vocab_size]),
+                self.weights.embedding.dtype(),
+            )
+            .map_err(Error::Cuda)?;
+        self.decode_logits_cache = Some(buffer);
         Ok(output)
     }
 
@@ -322,11 +368,14 @@ impl LlmTrait for Scalar {
         Ok(out.logits)
     }
     fn capabilities(&self) -> crate::LlmCapabilities {
-        if self.vision_config.is_some() {
+        if self.vision_contract().is_some() {
             crate::LlmCapabilities::VISION
         } else {
             crate::LlmCapabilities::TEXT_ONLY
         }
+    }
+    fn vision_contract(&self) -> Option<&VisionContract> {
+        self.vision.as_ref().map(|vision| &vision.contract)
     }
     fn reset(&mut self) {
         self.session.clear_image_positions();
@@ -342,6 +391,64 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::{env, time::Instant};
+
+    #[test]
+    fn checkpoint_vision_prepares_ordered_images_for_both_activations() -> Result<()> {
+        use crate::vision_preprocess::DecodedImage;
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut raw = super::super::config::tests::valid_value();
+        raw["vision_start_token_id"] = json!(248053);
+        raw["vision_end_token_id"] = json!(248054);
+        raw["image_token_id"] = json!(248056);
+        raw["vision_config"] = json!({
+            "depth":27, "hidden_size":1152, "intermediate_size":4304, "num_heads":16,
+            "in_channels":3, "out_hidden_size":2048, "patch_size":16, "spatial_merge_size":2,
+            "temporal_patch_size":2, "num_position_embeddings":2304,
+            "hidden_act":"gelu_pytorch_tanh", "dtype":"bfloat16", "model_type":"qwen3_5_moe_vision"
+        });
+        let path = root.join("config.json");
+        fs::write(&path, raw.to_string()).unwrap();
+        let config = Qwen35MoeConfig::from_json_file(&path)?;
+        let load = |activation| ScalarVision::from_checkpoint(root, &config, activation);
+        assert!(load(Qwen35ActivationStorage::Fp16).is_err());
+        fs::write(
+            root.join("preprocessor_config.json"),
+            json!({
+                "size":{"shortest_edge":65536,"longest_edge":16777216},
+                "patch_size":16, "temporal_patch_size":2, "merge_size":2,
+                "image_mean":[0.5,0.5,0.5], "image_std":[0.5,0.5,0.5],
+                "image_processor_type":"Qwen2VLImageProcessorFast"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let image = |width| DecodedImage {
+            rgb: vec![128; width * 256 * 3],
+            width,
+            height: 256,
+        };
+        let images = [image(256), image(512)];
+        let prompt = [248053, 248056, 248054, 10, 248053, 248056, 248054, 11];
+        for (activation, pixels) in [
+            (Qwen35ActivationStorage::Fp16, DType::F32),
+            (Qwen35ActivationStorage::Bf16, DType::BF16),
+        ] {
+            let contract = load(activation)?.contract;
+            assert!(contract.prepare(&prompt, &images, 197).is_err());
+            let prepared = contract.prepare(&prompt, &images, 198)?;
+            assert_eq!(prepared.tokens.len(), 198);
+            assert_eq!(prepared.grid, [[1, 16, 16], [1, 16, 32]]);
+            assert_eq!(prepared.pixels.dtype(), pixels);
+            vision::validate_input(&prepared.pixels, &prepared.grid)?;
+            super::super::vision_input::ImagePositions::new(&prepared.tokens, &prepared.grid)?;
+        }
+        raw["image_token_id"] = json!(42);
+        fs::write(path, raw.to_string()).unwrap();
+        assert!(load(Qwen35ActivationStorage::Fp16).is_err());
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires QWEN36_CHECKPOINT and a dedicated Thor GPU"]
@@ -383,6 +490,7 @@ mod tests {
         let ctx = &model.ctx;
         for i in 0..warm + count {
             model.session.reset(ctx)?;
+            let resets = model.session.reset_count;
             if prefix > 0 {
                 model
                     .session
@@ -402,6 +510,7 @@ mod tests {
                 )?
                 .greedy_token_ids(ctx)?[0];
             let prefill = start.elapsed().as_secs_f64() * 1000.;
+            assert_eq!(model.session.reset_count, resets);
             assert_eq!(model.session.position(), prefix + input);
             let start = Instant::now();
             let mut tokens = Vec::with_capacity(output);
@@ -476,11 +585,13 @@ mod tests {
         let mut canonical = None;
         for i in 0..if tune { 1 } else { 12 } {
             model.reset();
+            let resets = model.session.reset_count;
             let t = Instant::now();
             let logits =
                 model.prefill(LlmInput::with_image(&ids, ImageInput::new(&pixels, &grids)))?;
             let host = apxinf_cuda_new::transfers::to_cpu(&logits)?.to_f32_vec()?;
             let tt = t.elapsed().as_secs_f64() * 1000.;
+            assert_eq!(model.session.reset_count, resets);
             assert!(host.iter().all(|x| x.is_finite()));
             let first = host
                 .iter()

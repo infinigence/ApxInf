@@ -67,6 +67,10 @@ pub struct Qwen35MoeConfig {
     pub tie_word_embeddings: bool,
     #[cfg(feature = "cuda")]
     pub vision_config: Option<super::vision::VisionConfig>,
+    #[cfg(feature = "cuda")]
+    pub vision_start_token_id: Option<u32>,
+    #[cfg(feature = "cuda")]
+    pub vision_end_token_id: Option<u32>,
     pub text_config: Qwen35MoeTextConfig,
     pub quantization_config: ModelOptNvfp4Config,
 }
@@ -392,7 +396,7 @@ pub(crate) mod tests {
         assert!(parse_trt_fp8_kv_cache_scales(int8).is_err());
     }
 
-    fn valid_value() -> serde_json::Value {
+    pub(crate) fn valid_value() -> serde_json::Value {
         let layer_types: Vec<_> = (0..40)
             .map(|index| {
                 if (index + 1) % 4 == 0 {

@@ -30,14 +30,16 @@ and `--dtype auto|fp32|bf16` are forwarded to normal model loading. Sampling
 defaults come from the checkpoint's `generation_config.json`; explicit request
 settings override them.
 
-For CPU/CUDA Llama, Qwen3-VL, and CUDA Qwen38, `--max-kv-cache-capacity`
-sets the total prompt and generation capacity at model load. The default is
-4096 tokens, capped by a smaller checkpoint limit. Explicit values must be
-positive and within the checkpoint limit when it is declared. All three models
-preallocate exactly that many KV token slots, including for capacities that
-are not powers of two. The standalone `apxinf generate` command accepts the
+For CPU/CUDA Llama and Qwen3-VL, CUDA Qwen38 and CUDA Qwen3.6-35B-A3B,
+`--max-kv-cache-capacity` sets the total prompt and generation capacity at
+model load, including expanded image tokens. The default is 4096 tokens,
+capped by a smaller checkpoint limit. Explicit values must be positive and
+within the checkpoint limit. The standalone `apxinf generate` command accepts the
 same `--max-kv-cache-capacity` option. Its `--max-tokens` option limits only
 the number of new tokens.
+
+Llama, Qwen3-VL and Qwen38 allocate exactly the configured number of KV slots,
+including for capacities that are not powers of two.
 
 For Llama and Qwen38, a checkpoint directory or shard index uses the limit
 in `config.json` first, then SafeTensors metadata. A standalone weights file
@@ -52,6 +54,16 @@ Over-capacity requests fail before prefill. When configuring the Rust server
 directly, the smaller of `ApiConfig.max_output_tokens` and
 `ApxInfEngineConfig.default_max_tokens` is the effective output limit. The CLI
 sets both from `--max-output-tokens`.
+
+On Thor with the fused Edge NVFP4 MoE backend, use the Qwen3.6-35B-A3B-NVFP4
+checkpoint directory and add `--model-variant fp16` for FP16 text and vision
+activations, KV and convolution state. The default variant uses BF16. Both
+use scalar decoding with MTP disabled. Image requests require the visual
+weights, a matching `vision_config` and `preprocessor_config.json`. The
+loader validates the manifest at startup and uploads the tower on the first
+image request. A checkpoint without visual weights serves text only.
+For this model, `--encoder-cache-budget-bytes` enables a bounded image
+feature cache (default 0). Each new request starts with fresh KV and GDN state.
 
 OpenAI user content can be a string or an ordered array of text and image
 blocks. Assistant content remains text or nullable content with tool calls.
@@ -150,8 +162,7 @@ Transport limits are explicit `ServeConfig.media_limits` values with CLI flags:
 
 Model limits are separate: serving reads the loaded vision contract and never
 narrows the checkpoint's resize budget. Qwen3-VL declares `max_images=1`;
-Qwen38 declares `max_images=16` after independent multi-image visual execution
-validation. Image counts include historical user turns. Exceeding the loaded
+Qwen38 and Qwen3.6-35B-A3B declare `max_images=16` for still images. Image counts include historical user turns. Exceeding the loaded
 model's limit returns 400 naming the model and `max_images`.
 Remote/file URLs, animations, tool-result images and image detail other than
 `auto` are rejected. Input length is checked after image-placeholder expansion.

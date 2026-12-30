@@ -7,7 +7,9 @@ GEMM policy, warp normalization and prepared BF16 attention together. Other
 devices retain the ordered BF16 path.
 
 On supported Thor devices, `--model-variant fp16` converts the checkpoint's
-BF16 visual weights once at load time. Each canonical patch is already a
+BF16 visual weights once when the encoder loads. The 35B CLI and HTTP
+processor pass FP32 patches to the FP16 upload without intermediate BF16
+rounding. Each canonical patch is already a
 flattened non-overlapping Conv3D window, so the FP16 tower projects it with
 a linear layer using the flattened filter and bias. It uses FP16 activations,
 per-image non-causal attention, FP16 merger output, feature cache and embedding
@@ -111,7 +113,7 @@ entry/byte eviction, disabled/oversized budgets, output and graph reuse after
 rejecting a larger non-finite input, and caller copies after eviction.
 
 ```bash
-cargo test --release -p apxinf-model --features cuda --lib cuda_qwen35moe::
+cargo test --release -p apxinf-model --features cuda --lib cuda_qwen36_scalar::vision::
 APXINF_QWEN35_MODEL=/existing/Qwen3.6-35B-A3B-NVFP4 \
 APXINF_VISION_TEST_RECIPES=/absolute/vision-recipes \
   cargo test --release -p apxinf-model --features cuda --lib \

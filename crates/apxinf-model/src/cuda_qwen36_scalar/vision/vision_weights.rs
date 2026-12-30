@@ -179,9 +179,39 @@ mod tests {
         assert_eq!(VISION_HIDDEN * VISION_MERGE * VISION_MERGE, 4608);
         assert_eq!(VISION_CHANNELS * VISION_TEMPORAL_PATCH_SIZE * 16 * 16, 1536);
     }
+
+    #[test]
+    fn incomplete_or_mistyped_tower_fails_before_upload() {
+        let patch = "model.visual.patch_embed.proj.weight";
+        let shape = [VISION_HIDDEN, 3, 2, 16, 16];
+        let missing = validate_specs(|name| (name == patch).then_some((DType::BF16, &shape[..])));
+        assert!(missing
+            .unwrap_err()
+            .to_string()
+            .contains("patch_embed.proj.bias"));
+        for (dtype, dims) in [(DType::F16, &shape[..]), (DType::BF16, &shape[..4])] {
+            let err = validate_specs(|_| Some((dtype, dims))).unwrap_err();
+            assert!(err.to_string().contains(patch));
+        }
+    }
 }
 
 fn validate_weights(tensors: &HashMap<String, Tensor>) -> Result<()> {
+    validate_specs(|name| {
+        tensors
+            .get(name)
+            .map(|tensor| (tensor.dtype(), tensor.shape().dims()))
+    })
+}
+
+/// Check the same ABI before advertising image support, without loading payloads.
+pub(crate) fn validate_manifest(
+    reader: &apxinf_loader::safetensors::NativeSafetensorsReader,
+) -> Result<()> {
+    validate_specs(|name| reader.tensor_metadata(name).map(|m| (m.dtype, m.shape)))
+}
+
+fn validate_specs<'a>(lookup: impl Fn(&str) -> Option<(DType, &'a [usize])>) -> Result<()> {
     let h = VISION_HIDDEN;
     let merged = h * VISION_MERGE * VISION_MERGE;
     let mut specs = vec![
@@ -232,12 +262,11 @@ fn validate_weights(tensors: &HashMap<String, Tensor>) -> Result<()> {
         }
     }
     for (name, shape) in specs {
-        let tensor = get(tensors, &name)?;
-        if tensor.dtype() != DType::BF16 || tensor.shape().dims() != shape.as_slice() {
+        let (dtype, dims) = lookup(&name)
+            .ok_or_else(|| Error::Other(format!("missing Qwen3.5 vision weight {name}")))?;
+        if dtype != DType::BF16 || dims != shape.as_slice() {
             return Err(Error::Other(format!(
-                "Qwen3.5 vision weight {name}: expected BF16 {shape:?}, got {} {:?}",
-                tensor.dtype(),
-                tensor.shape().dims()
+                "Qwen3.5 vision weight {name}: expected BF16 {shape:?}, got {dtype} {dims:?}"
             )));
         }
     }

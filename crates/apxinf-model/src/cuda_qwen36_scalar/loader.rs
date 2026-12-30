@@ -139,6 +139,16 @@ mod streaming {
             })
         }
 
+        /// A language-only export may retain the original vision_config.
+        /// Only advertise a tower if all of its weights are actually present.
+        pub(crate) fn has_vision_weights(&self) -> Result<bool> {
+            if !self.reader.tensor_names().any(is_visual_weight) {
+                return Ok(false);
+            }
+            super::super::vision::validate_manifest(&self.reader)?;
+            Ok(true)
+        }
+
         pub(crate) fn finish(self) -> Result<usize> {
             if !self.remaining_specs.is_empty() {
                 let mut names = self.remaining_specs.into_keys().collect::<Vec<_>>();

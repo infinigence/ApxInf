@@ -279,7 +279,7 @@ enum Commands {
         #[arg(long)]
         model_variant: Option<String>,
 
-        /// Qwen38 retained encoder feature budget in bytes; 0 disables reuse
+        /// Qwen38 / Qwen3.6-35B retained image features in bytes (0 disables reuse)
         #[arg(long)]
         encoder_cache_budget_bytes: Option<usize>,
 
@@ -790,6 +790,17 @@ mod device_tests {
             "metal:0:1",
         ] {
             assert!(parse_device(spec).is_err(), "accepted {spec}");
+        }
+    }
+
+    #[test]
+    fn fp16_vision_skips_intermediate_bf16_rounding() {
+        let values = [1.0 + 1.0 / 1024.0];
+        let pixels = |model, variant| super::image_pixels(model, variant, vec![1], &values).unwrap();
+        let fp16 = pixels("qwen3_5_moe", Some("fp16"));
+        assert_eq!(fp16.as_f32().unwrap(), values);
+        for other in [pixels("qwen3_5_moe", None), pixels("qwen38", None)] {
+            assert_eq!(other.as_bf16().unwrap()[0].to_f32(), 1.0);
         }
     }
 
@@ -1371,8 +1382,7 @@ fn run_generate(
             grid,
             tokens.len()
         );
-        let pixels = Tensor::from_bf16(shape, &data)
-            .map_err(|error| format!("Invalid processor output: {error}"))?;
+        let pixels = image_pixels(&model_name, model_variant, shape, &data)?;
         (tokens, Some((pixels, vec![grid])))
     } else {
         let tokens = encode_prompt(&tok, prompt, system_prompt, template_options.as_ref())
@@ -1796,7 +1806,7 @@ fn preprocess_image(
     prompt: &str,
     system_prompt: Option<&str>,
     template_options: Option<&serde_json::Map<String, serde_json::Value>>,
-) -> Result<(Vec<half::bf16>, Vec<usize>, [u32; 3], Vec<u32>), String> {
+) -> Result<(Vec<f32>, Vec<usize>, [u32; 3], Vec<u32>), String> {
     use std::process::Command;
 
     let suffix = std::process::id();
@@ -1909,15 +1919,32 @@ with open(metadata_path, "w") as output:
                 .ok_or_else(|| "processor returned a non-integer token".to_string())
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let (pixel_shape, pixel_data) = read_npy_f32_to_bf16(&pixel_path)?;
+    let (pixel_shape, pixel_data) = read_npy_f32(&pixel_path)?;
 
     let _ = std::fs::remove_file(&pixel_path);
     let _ = std::fs::remove_file(&metadata_path);
     Ok((pixel_data, pixel_shape, grid, tokens))
 }
 
-/// Read a NumPy v1 f32 array and convert it to bf16.
-fn read_npy_f32_to_bf16(path: &std::path::Path) -> Result<(Vec<usize>, Vec<half::bf16>), String> {
+fn image_pixels(
+    model: &str,
+    variant: Option<&str>,
+    shape: Vec<usize>,
+    values: &[f32],
+) -> Result<Tensor, String> {
+    // Keep the processor's f32 values until the FP16 encoder upload. Rounding
+    // through bf16 first loses three bits of precision in the significand.
+    if model == "qwen3_5_moe" && variant == Some("fp16") {
+        Tensor::from_f32(shape, values)
+    } else {
+        let data: Vec<_> = values.iter().copied().map(half::bf16::from_f32).collect();
+        Tensor::from_bf16(shape, &data)
+    }
+    .map_err(|error| format!("Invalid processor output: {error}"))
+}
+
+/// Read a NumPy v1 f32 array without changing the processor's precision.
+fn read_npy_f32(path: &std::path::Path) -> Result<(Vec<usize>, Vec<f32>), String> {
     use std::io::Read;
 
     let mut file =
@@ -1958,7 +1985,7 @@ fn read_npy_f32_to_bf16(path: &std::path::Path) -> Result<(Vec<usize>, Vec<half:
     }
     let data = raw
         .chunks_exact(4)
-        .map(|bytes| half::bf16::from_f32(f32::from_le_bytes(bytes.try_into().unwrap())))
+        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
         .collect();
     Ok((shape, data))
 }
