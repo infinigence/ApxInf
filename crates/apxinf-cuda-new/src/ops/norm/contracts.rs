@@ -119,6 +119,9 @@ pub enum NormNumerics {
     Welford4F32,
     /// Four consecutive values per lane and a four-warp FP32 Welford reduction.
     WarpWelfordF32,
+    /// Sum squares in four interleaved FP32 accumulators per lane before
+    /// the warp reduction. Supported for plain BF16 RMSNorm of width 2048.
+    InterleavedRms,
 }
 
 impl NormNumerics {
@@ -130,6 +133,7 @@ impl NormNumerics {
             Self::StagedBf16 => 3,
             Self::Welford4F32 => 4,
             Self::WarpWelfordF32 => 5,
+            Self::InterleavedRms => 6,
         }
     }
 }

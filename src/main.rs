@@ -71,7 +71,7 @@ enum Commands {
         #[arg(long)]
         max_tokens: Option<usize>,
 
-        /// Prompt plus generation capacity for CUDA Qwen3.6-35B
+        /// Prompt plus generation capacity for Llama, Qwen3-VL, CUDA Qwen38 and CUDA Qwen3.6-35B
         /// (default: 4096 or the smaller checkpoint limit).
         #[arg(long)]
         max_kv_cache_capacity: Option<usize>,
@@ -331,8 +331,13 @@ enum Commands {
         max_input_tokens: usize,
 
         /// Maximum generated tokens accepted per request
-        #[arg(long, default_value_t = 1024)]
+        #[arg(long, default_value_t = 2048)]
         max_output_tokens: usize,
+
+        /// Prompt plus generation capacity for Llama, Qwen3-VL, CUDA Qwen38 and CUDA Qwen3.6-35B
+        /// (default: 4096 or the smaller checkpoint limit).
+        #[arg(long)]
+        max_kv_cache_capacity: Option<usize>,
 
         /// Enable measured operator autotuning on recipe misses. Use only for
         /// an explicit warmup pass, then restart serving without this flag.
@@ -563,10 +568,15 @@ fn main() {
             log_timing,
             max_input_tokens,
             max_output_tokens,
+            max_kv_cache_capacity,
             autotune,
             tuning_dir,
         } => {
-            if queue_capacity == 0 || max_input_tokens == 0 || max_output_tokens == 0 {
+            if queue_capacity == 0
+                || max_input_tokens == 0
+                || max_output_tokens == 0
+                || max_kv_cache_capacity == Some(0)
+            {
                 eprintln!("queue and token limits must be positive");
                 std::process::exit(1);
             }
@@ -613,6 +623,7 @@ fn main() {
                 model_variant,
                 encoder_cache_budget_bytes,
                 text_weight_dtype,
+                max_kv_cache_capacity,
                 assets,
                 autotune,
                 tuning_path: tuning_dir,
@@ -836,6 +847,19 @@ mod device_tests {
 
     #[cfg(feature = "server")]
     #[test]
+    fn serving_default_output_limit() {
+        let cli = Cli::try_parse_from(["apxinf", "serve", "--model", "/checkpoint"]).unwrap();
+        let Commands::Serve {
+            max_output_tokens, ..
+        } = cli.command
+        else {
+            panic!("expected serve command");
+        };
+        assert_eq!(max_output_tokens, 2048);
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
     fn serving_cli_keeps_generic_model_loading_options() {
         let cli = Cli::try_parse_from([
             "apxinf",
@@ -858,6 +882,8 @@ mod device_tests {
             "32",
             "--max-output-tokens",
             "4",
+            "--max-kv-cache-capacity",
+            "8192",
             "--autotune",
             "--tuning-dir",
             "/recipes",
@@ -872,6 +898,7 @@ mod device_tests {
             queue_capacity,
             max_input_tokens,
             max_output_tokens,
+            max_kv_cache_capacity,
             autotune,
             tuning_dir,
             ..
@@ -891,6 +918,7 @@ mod device_tests {
             (queue_capacity, max_input_tokens, max_output_tokens),
             (2, 32, 4)
         );
+        assert_eq!(max_kv_cache_capacity, Some(8192));
         assert!(autotune);
         assert_eq!(tuning_dir, Some(std::path::PathBuf::from("/recipes")));
     }

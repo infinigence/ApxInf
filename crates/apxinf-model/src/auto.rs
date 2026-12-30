@@ -48,8 +48,6 @@ pub struct SyntheticWeights {
 /// Optional loading policy for models that have calibrated or tuned variants.
 #[derive(Clone, Debug, Default)]
 pub struct LoadOptions {
-    /// Exact prompt plus output budget for scalar text inference.
-    pub max_kv_cache_capacity: Option<usize>,
     /// Registry name override. None uses AutoModel::detect_model_name.
     pub model_name: Option<String>,
     /// Model-local compute implementation identifier. PI0.5 accepts
@@ -66,6 +64,9 @@ pub struct LoadOptions {
     /// Optional text-model weight dtype. `None` preserves checkpoint dtype
     /// (except CPU backends, which currently require f32).
     pub text_weight_dtype: Option<DType>,
+    /// Prompt plus generation capacity for fixed-cache Llama, Qwen3-VL, and
+    /// CUDA Qwen38 and Qwen3.6-35B. None uses 4096 or the smaller checkpoint limit.
+    pub max_kv_cache_capacity: Option<usize>,
     pub calibration_path: Option<PathBuf>,
     /// For cuda-new, override the recipe directory. None uses the shared
     /// hardware/toolkit tuning directory; legacy JSON records are not loaded.
@@ -627,15 +628,6 @@ impl AutoModel {
             }
         };
 
-        if options.max_kv_cache_capacity.is_some()
-            && !(matches!(device, Device::Cuda(_))
-                && matches!(family_name(model_name), "qwen3_5_moe" | "qwen3_5_moe_text"))
-        {
-            return Err(Error::Other(format!(
-                "model {model_name} does not support max_kv_cache_capacity on {device}"
-            )));
-        }
-
         if options.encoder_cache_budget_bytes.is_some()
             && !(matches!(device, Device::Cuda(_))
                 && matches!(
@@ -657,6 +649,25 @@ impl AutoModel {
             return Err(Error::Other(format!(
                 "model {model_name} does not yet support model_variant"
             )));
+        }
+
+        if let Some(capacity) = options.max_kv_cache_capacity {
+            let supported = match model_name {
+                "llama" | "qwen3_vl" | "qwen3vl" => matches!(device, Device::Cpu | Device::Cuda(_)),
+                "qwen38" | "qwen3_8" | "qwen3_5" | "qwen3_5_text"
+                | "qwen3_5_moe" | "qwen3_5_moe_text" => {
+                    matches!(device, Device::Cuda(_))
+                }
+                _ => false,
+            };
+            if !supported {
+                return Err(Error::Other(format!(
+                    "model {model_name} on {device:?} does not support max_kv_cache_capacity"
+                )));
+            }
+            if capacity == 0 {
+                return Err(Error::Other("max_kv_cache_capacity must be positive".into()));
+            }
         }
 
         if options.execution_policy.is_some() && !supports_execution_policy(model_name, device) {

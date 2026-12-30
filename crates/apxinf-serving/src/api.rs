@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use apxinf_model::GenerationOptions;
 use axum::{
     body::{Body, Bytes},
     extract::{rejection::JsonRejection, DefaultBodyLimit, State},
@@ -220,23 +219,15 @@ async fn chat_completions(
         .as_ref()
         .is_some_and(|options| options.include_usage);
     let parallel_tool_calls = request.parallel_tool_calls;
-    let max_tokens = request
-        .max_completion_tokens
-        .or(request.max_tokens)
-        .unwrap_or_else(|| {
-            state
-                .api
-                .max_output_tokens
-                .min(GenerationOptions::DEFAULT_MAX_NEW_TOKENS)
-        });
     let engine_request = EngineRequest {
+        api_max_output_tokens: state.api.max_output_tokens,
         messages: request.messages,
         images,
         tools: request.tools,
         tool_choice: tool_choice.clone(),
         chat_template_kwargs: request.chat_template_kwargs,
         enable_thinking: request.enable_thinking.unwrap_or(false),
-        max_tokens,
+        max_tokens: request.max_completion_tokens.or(request.max_tokens),
         temperature: request.temperature,
         top_k: request.top_k,
         top_p: request.top_p,
@@ -333,17 +324,15 @@ async fn messages(
     let tool_choice = validate_tool_choice(openai_request.tool_choice.as_ref(), &registry)?;
     let parallel_tool_calls = openai_request.parallel_tool_calls;
     let stream = openai_request.stream;
-    let max_tokens = openai_request
-        .max_tokens
-        .expect("Anthropic max_tokens was validated as required");
     let engine_request = EngineRequest {
+        api_max_output_tokens: state.api.max_output_tokens,
         messages: openai_request.messages,
         images,
         tools: openai_request.tools,
         tool_choice: tool_choice.clone(),
         chat_template_kwargs: openai_request.chat_template_kwargs,
         enable_thinking: openai_request.enable_thinking.unwrap_or(false),
-        max_tokens,
+        max_tokens: openai_request.max_tokens,
         temperature: openai_request.temperature,
         top_k: openai_request.top_k,
         top_p: openai_request.top_p,

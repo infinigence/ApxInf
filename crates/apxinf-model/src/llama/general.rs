@@ -158,13 +158,14 @@ impl LlmTrait for GeneralLlama {
         if seq_len == 0 {
             return Err(Error::Other("forward: empty token_ids".into()));
         }
-
         if start_pos as usize != self.kv.seq_len() {
             return Err(Error::Other(format!(
                 "llama start_pos {start_pos} does not match KV cursor {}",
                 self.kv.seq_len()
             )));
         }
+
+        crate::llm_trait::validate_kv_capacity(start_pos as usize, seq_len, self.config.max_seq_len)?;
 
         // Decode fast path: seq_len==1 with an allocation-free decode
         // workspace + CUDA Graph capture (CUDA only). Falls back to the

@@ -60,6 +60,7 @@ pub use attention::{
     PreparedBf16Attention, SegmentedAttentionArgs,
     kv_cache_attention_scalar_order,
 };
+pub use cache::{l2_prefetch_prefix, l2_warm, l2_warm_join};
 pub use cache::core::{append as cache_append, concat_rows, copy_tensor, reserve_prefix};
 pub use code2wav::{
     add_bias_residual, channel_scale, clamp, rms_norm_hf, snake_beta as codec_snake_beta,
