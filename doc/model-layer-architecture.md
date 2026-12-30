@@ -193,6 +193,11 @@ only on image dimensions.
 
 ### Repacked GEMM weight ownership
 
+The Qwen3.6-35B-A3B NVFP4 output projection prepares its codes and block
+scales directly from the CPU checkpoint. Prefill and decode share one
+`PreparedBlockScaledWeight` on the device and bind the same global scale.
+Shared experts retain their checkpoint layout for their own projections.
+
 PI0.5 BF16 host preparation borrows an already-BF16 CPU tensor for a single
 projection or direct upload. Fused QKV and gate/up projections concatenate their
 output columns directly in BF16, after the same elementwise rounding for F32 or

@@ -42,22 +42,18 @@ pub struct DeviceStaticFp8Linear {
     pub input_features: usize,
     pub output_features: usize,
 }
-/// Canonical output-major NVFP4 linear for BF16-input GEMM.
-/// Codes are `[N,K/2]`, E4M3 scales `[N,K/16]`, global scale F32 `[1]`.
-/// Activations and outputs remain BF16; only the resident weight is W4.
+
+/// The LM head has one GEMM-ready NVFP4 representation for both activation
+/// types. Only the per-tensor scale is bound separately at execution time.
 #[derive(Debug)]
-pub struct DeviceNvfp4A16Linear {
-    /// Shared compressed GEMM representation, prepared once at weight load.
-    /// Canonical tensors below remain available for mutable shortlist staging.
-    pub prepared: Option<ops::PreparedBlockScaledWeight>,
-    pub qweight: Tensor,
-    pub block_scales: Tensor,
+pub struct DeviceLmHead {
+    pub prepared: ops::PreparedBlockScaledWeight,
     pub global_scale: Tensor,
     pub input_features: usize,
     pub output_features: usize,
 }
 
-/// One checkpoint-native ModelOpt NVFP4 projection on CUDA.
+/// Checkpoint-native ModelOpt NVFP4 projection for the shared expert.
 #[derive(Debug)]
 pub struct DeviceNvfp4Linear {
     /// Packed E2M1 pairs, `[N, K / 2]`.
@@ -73,8 +69,6 @@ pub struct DeviceNvfp4Linear {
     pub weight_scale_2: Tensor,
     /// Host scalar mirror used to configure quantized GEMM without a D2H copy.
     pub weight_scale_2_value: f32,
-    /// W4A16 view sharing the canonical checkpoint allocations with this linear.
-    pub a16: Option<DeviceNvfp4A16Linear>,
     pub input_features: usize,
     pub output_features: usize,
 }
@@ -179,8 +173,7 @@ pub struct Qwen35DeviceWeights {
     pub embedding: Tensor,
     pub layers: Vec<DeviceLayerWeights>,
     pub final_norm: Tensor,
-    /// Checkpoint-order NVFP4 `[vocab, hidden/2]` and its GEMM scale bindings.
-    pub lm_head: DeviceNvfp4Linear,
+    pub lm_head: DeviceLmHead,
 }
 
 use super::loader::{load_qwen35_layer, ManifestAccess, Qwen35SafetensorsLoader};
@@ -204,7 +197,7 @@ pub(super) fn load_qwen35_device_weights(
         loader.take("model.language_model.embed_tokens.weight")?,
     )?;
     let final_norm = upload_unchanged(ctx, loader.take("model.language_model.norm.weight")?)?;
-    let lm_head = upload_nvfp4(
+    let lm_head = upload_lm_head(
         ctx,
         super::loader::load_nvfp4_linear_for_device(
             &mut loader,
@@ -212,7 +205,6 @@ pub(super) fn load_qwen35_device_weights(
             architecture.hidden_size,
             architecture.vocab_size,
         )?,
-        "lm_head",
     )?;
 
     let mut layers = Vec::with_capacity(architecture.layers.len());
@@ -476,11 +468,7 @@ fn upload_static_fp8(
     })
 }
 
-fn upload_nvfp4(
-    ctx: &CudaContext,
-    weights: Nvfp4LinearWeights<Tensor>,
-    label: &str,
-) -> Result<DeviceNvfp4Linear> {
+fn validate_nvfp4(weights: &Nvfp4LinearWeights<Tensor>, label: &str) -> Result<()> {
     weights.validate()?;
     validate_cpu_tensor(
         &weights.packed_weight,
@@ -496,21 +484,36 @@ fn upload_nvfp4(
             weights.input_features / NVFP4_BLOCK_SIZE,
         ],
         &format!("{label} block scales"),
+    )
+}
+
+fn upload_lm_head(ctx: &CudaContext, weights: Nvfp4LinearWeights<Tensor>) -> Result<DeviceLmHead> {
+    validate_nvfp4(&weights, "lm_head")?;
+    // Repack directly from CPU. Prefill and decode share the same layout.
+    let prepared = ops::PreparedBlockScaledWeight::from_checkpoint(
+        ctx,
+        &weights.packed_weight,
+        &weights.block_scales,
+        512 * 1024 * 1024,
     )?;
-    let prepared_head = if label == "lm_head" {
-        Some(ops::PreparedBlockScaledWeight::from_checkpoint(
-            ctx,
-            &weights.packed_weight,
-            &weights.block_scales,
-            512 * 1024 * 1024,
-        )?)
-    } else {
-        None
-    };
+    Ok(DeviceLmHead {
+        prepared,
+        global_scale: upload_f32(ctx, &[weights.weight_scale_2])?,
+        input_features: weights.input_features,
+        output_features: weights.output_features,
+    })
+}
+
+fn upload_nvfp4(
+    ctx: &CudaContext,
+    weights: Nvfp4LinearWeights<Tensor>,
+    label: &str,
+) -> Result<DeviceNvfp4Linear> {
+    validate_nvfp4(&weights, label)?;
     let weight_scale_2_value = weights.weight_scale_2;
     let packed_weight = upload_unchanged(ctx, weights.packed_weight)?;
     let block_scales = upload_unchanged(ctx, weights.block_scales)?;
-    let gemm_block_scales = if label != "lm_head" && fused_routed_moe_available() {
+    let gemm_block_scales = if fused_routed_moe_available() {
         let bytes = ops::block_scale_buffer_bytes(
             weights.output_features,
             weights.input_features,
@@ -535,14 +538,6 @@ fn upload_nvfp4(
         None
     };
     let weight_scale_2 = upload_f32(ctx, &[weight_scale_2_value])?;
-    let a16 = (label == "lm_head").then(|| DeviceNvfp4A16Linear {
-        prepared: prepared_head,
-        qweight: packed_weight.clone(),
-        block_scales: block_scales.clone(),
-        global_scale: weight_scale_2.clone(),
-        input_features: weights.input_features,
-        output_features: weights.output_features,
-    });
     Ok(DeviceNvfp4Linear {
         packed_weight,
         block_scales,
@@ -550,7 +545,6 @@ fn upload_nvfp4(
         input_scale: weights.input_scale,
         weight_scale_2,
         weight_scale_2_value,
-        a16,
         input_features: weights.input_features,
         output_features: weights.output_features,
     })
@@ -775,179 +769,6 @@ fn transpose_and_upload_bf16(
         bytes,
     )?;
     transfers::to_cuda_on_stream(ctx, host)
-}
-
-/// Quantize a checkpoint-native BF16 matrix into canonical `[N,K/2]` codes
-/// and `[N,K/16]` scales using the existing Edge-LLM quantization rule.
-fn quantize_and_upload_nvfp4_a16(
-    ctx: &CudaContext,
-    tensor: &Tensor,
-    label: &str,
-) -> Result<DeviceNvfp4A16Linear> {
-    if tensor.device() != Device::Cpu || tensor.dtype() != DType::BF16 {
-        return Err(invalid(format!(
-            "{label} NVFP4-A16 source must be CPU BF16"
-        )));
-    }
-    let dims = tensor.shape().dims();
-    if dims.len() != 2 || dims[0] == 0 || dims[1] == 0 || dims[0] % 128 != 0 || dims[1] % 64 != 0 {
-        return Err(invalid(format!(
-            "{label} NVFP4-A16 source must be [N,K] with N%128=0 and K%64=0, got {dims:?}"
-        )));
-    }
-    let (n, k) = (dims[0], dims[1]);
-    let source = tensor.as_bf16()?;
-    let workers = std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .min(16)
-        .min(n / 128);
-    let chunk = source.len().div_ceil(workers);
-    let amax = std::thread::scope(|scope| {
-        source
-            .chunks(chunk)
-            .map(|values| {
-                scope.spawn(move || {
-                    values
-                        .iter()
-                        .map(|value| value.to_f32().abs())
-                        .fold(0.0f32, f32::max)
-                })
-            })
-            .collect::<Vec<_>>()
-            .into_iter()
-            .map(|handle| handle.join().expect("NVFP4-A16 amax worker panicked"))
-            .fold(0.0f32, f32::max)
-    });
-    let global_scale = if amax > 0.0 {
-        amax / (6.0 * 448.0)
-    } else {
-        1.0
-    };
-    let n_tiles = n / 128;
-    let k_tiles = k / 64;
-    let q_bytes_per_n_tile = k_tiles * 128 * 32;
-    let scale_bytes_per_n_tile = k_tiles * 128 * 4;
-    let mut qweight = vec![0u8; n_tiles * q_bytes_per_n_tile];
-    let mut block_scales = vec![0u8; n_tiles * scale_bytes_per_n_tile];
-    let tiles_per_worker = n_tiles.div_ceil(workers);
-    std::thread::scope(|scope| {
-        for (worker, (q_chunk, scale_chunk)) in qweight
-            .chunks_mut(tiles_per_worker * q_bytes_per_n_tile)
-            .zip(block_scales.chunks_mut(tiles_per_worker * scale_bytes_per_n_tile))
-            .enumerate()
-        {
-            let first_n_tile = worker * tiles_per_worker;
-            scope.spawn(move || {
-                let local_n_tiles = q_chunk.len() / q_bytes_per_n_tile;
-                for local_n_tile in 0..local_n_tiles {
-                    let n_tile = first_n_tile + local_n_tile;
-                    for k_tile in 0..k_tiles {
-                        for row_in_tile in 0..128 {
-                            let row = n_tile * 128 + row_in_tile;
-                            let source_tile =
-                                &source[row * k + k_tile * 64..row * k + (k_tile + 1) * 64];
-                            let physical_row =
-                                (local_n_tile * 128 + row_in_tile) * k_tiles + k_tile;
-                            let q_row = &mut q_chunk[physical_row * 32..(physical_row + 1) * 32];
-                            let scale_row =
-                                &mut scale_chunk[physical_row * 4..(physical_row + 1) * 4];
-                            for group in 0..4 {
-                                let values = &source_tile[group * 16..(group + 1) * 16];
-                                let block_amax = values
-                                    .iter()
-                                    .map(|value| value.to_f32().abs())
-                                    .fold(0.0f32, f32::max);
-                                let scale_code =
-                                    encode_e4m3_fast(block_amax / (6.0 * global_scale));
-                                scale_row[group] = scale_code;
-                                let step = ops::decode_cache_element(scale_code) * global_scale;
-                                for pair in 0..8 {
-                                    let low = quantize_e2m1(values[pair * 2].to_f32(), step);
-                                    let high = quantize_e2m1(values[pair * 2 + 1].to_f32(), step);
-                                    q_row[group * 8 + pair] = low | (high << 4);
-                                }
-                            }
-                        }
-                    }
-                }
-            });
-        }
-    });
-
-    let q_host = Tensor::from_raw(
-        Shape::new(vec![n, k / 2]),
-        DType::E2M1Pair,
-        Device::Cpu,
-        qweight,
-    )?;
-    let scale_host = Tensor::from_raw(
-        Shape::new(vec![n, k / NVFP4_BLOCK_SIZE]),
-        DType::F8E4M3,
-        Device::Cpu,
-        block_scales,
-    )?;
-    let global_host = Tensor::from_f32(vec![1], &[global_scale])?;
-    let prepared = Some(ops::PreparedBlockScaledWeight::from_checkpoint(
-        ctx,
-        &q_host,
-        &scale_host,
-        512 * 1024 * 1024,
-    )?);
-    Ok(DeviceNvfp4A16Linear {
-        prepared,
-        qweight: transfers::to_cuda_on_stream(ctx, q_host)?,
-        block_scales: transfers::to_cuda_on_stream(ctx, scale_host)?,
-        global_scale: transfers::to_cuda_on_stream(ctx, global_host)?,
-        input_features: k,
-        output_features: n,
-    })
-}
-
-fn quantize_e2m1(value: f32, step: f32) -> u8 {
-    if step == 0.0 {
-        return 0;
-    }
-    const BOUNDS: [f32; 7] = [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0];
-    let scaled = (value / step).clamp(-6.0, 6.0);
-    let magnitude = scaled.abs();
-    let code = BOUNDS
-        .iter()
-        .position(|bound| magnitude <= *bound)
-        .unwrap_or(7) as u8;
-    code | if scaled < 0.0 { 0x08 } else { 0 }
-}
-
-/// Fast finite E4M3 RNE encoder equivalent to Edge-LLM/Torch's raw bytes.
-fn encode_e4m3_fast(value: f32) -> u8 {
-    if value.is_nan() {
-        return 0x7f;
-    }
-    let sign = if value.is_sign_negative() { 0x80 } else { 0 };
-    let value = value.abs();
-    if value == 0.0 {
-        return sign;
-    }
-    if !value.is_finite() || value >= 448.0 {
-        return sign | 0x7e;
-    }
-    if value < 2.0f32.powi(-6) {
-        // RNE can carry the largest subnormal into the smallest normal (0x08).
-        return sign | ((value * 512.0).round_ties_even().min(8.0) as u8);
-    }
-    let bits = value.to_bits();
-    let exponent = ((bits >> 23) & 0xff) as i32 - 127;
-    let normalized = f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000) - 1.0;
-    let mut exponent_bits = exponent + 7;
-    let mut mantissa = (normalized * 8.0).round_ties_even() as i32;
-    if mantissa == 8 {
-        exponent_bits += 1;
-        mantissa = 0;
-    }
-    if exponent_bits > 15 || (exponent_bits == 15 && mantissa >= 7) {
-        return sign | 0x7e;
-    }
-    sign | ((exponent_bits as u8) << 3) | mantissa as u8
 }
 
 fn transpose_bf16_bytes(

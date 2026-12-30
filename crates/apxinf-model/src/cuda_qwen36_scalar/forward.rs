@@ -14,7 +14,7 @@ use apxinf_cuda_new::{
 };
 
 use super::device_weights::{
-    DeviceGdnWeights, DeviceNvfp4Linear, DeviceNvfp4Moe, DeviceNvfp4RoutedExperts,
+    DeviceGdnWeights, DeviceLmHead, DeviceNvfp4Moe, DeviceNvfp4RoutedExperts,
     DeviceStaticFp8Linear, Qwen35DeviceWeights,
 };
 use super::execution::Qwen35MoeActivation;
@@ -165,29 +165,13 @@ impl TextBoundaryScratch {
 /// Weight decoding, row tiling and kernel selection remain backend details.
 pub(crate) fn project_lm_head(
     ctx: &CudaContext,
-    head: &DeviceNvfp4Linear,
+    head: &DeviceLmHead,
     input: &Tensor,
     output: &mut Tensor,
 ) -> Result<()> {
-    let weight = head
-        .a16
-        .as_ref()
-        .ok_or_else(|| invalid("Qwen3.6 lm_head W4A16 layout is unavailable"))?;
-    if let Some(prepared) = &weight.prepared {
-        return ops::gemm(
-            ctx,
-            ops::GemmArgs::prepared_weight_only(input, prepared, &weight.global_scale, output),
-        );
-    }
     ops::gemm(
         ctx,
-        ops::GemmArgs::weight_only_block_quantized(
-            input,
-            &weight.qweight,
-            &weight.block_scales,
-            &weight.global_scale,
-            output,
-        ),
+        ops::GemmArgs::prepared_weight_only(input, &head.prepared, &head.global_scale, output),
     )
 }
 
