@@ -3,9 +3,9 @@
 //! Each function mirrors `apxinf_cuda_new::ops::*` and is called by
 //! PI0.5's hardware-agnostic `blocks/bf16.rs`.
 
-#[cfg(feature = "910b-bf16")]
+#[cfg(any(feature = "910b-bf16", feature = "910b-bf16-cann"))]
 mod bf16_support;
-#[cfg(feature = "910b-bf16")]
+#[cfg(any(feature = "910b-bf16", feature = "910b-bf16-cann"))]
 use bf16_support::supports_910b4_1_kernels;
 pub mod attention;
 pub mod cache;

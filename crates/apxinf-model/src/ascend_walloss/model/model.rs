@@ -18,13 +18,7 @@ impl NanoModel {
     }
 
     pub fn prepare<'a>(&'a self, ctx: &'a Context, inputs: Inputs) -> Result<PreparedForward<'a>> {
-        let blocks = PreparedBlocks::prepare(
-            ctx,
-            &self.weights,
-            &self.geometry,
-            inputs.token_ids.numel(),
-            inputs.noise.shape().dims()[0],
-        )?;
+        let blocks = PreparedBlocks::prepare(ctx, &self.weights, &self.geometry, &inputs)?;
         Ok(PreparedForward { blocks, inputs })
     }
 }
@@ -37,5 +31,10 @@ pub(in crate::ascend_walloss) struct PreparedForward<'a> {
 impl PreparedForward<'_> {
     pub fn enqueue(&mut self) -> Result<Tensor> {
         self.blocks.forward(&self.inputs)
+    }
+
+    /// Whether the next forward uses the 384-row prefill path.
+    pub fn prefill_short(&self) -> bool {
+        self.blocks.prefill_short(&self.inputs)
     }
 }

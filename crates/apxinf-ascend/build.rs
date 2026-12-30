@@ -26,6 +26,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(apxinf_910b4_vision_attention)");
     println!("cargo:rustc-check-cfg=cfg(apxinf_910b4_vision_qkv_bias_vector)");
     let packed_bf16 = std::env::var_os("CARGO_FEATURE_910B_BF16").is_some();
+    let native_bf16 = std::env::var_os("CARGO_FEATURE_910B_BF16_NATIVE").is_some();
     let cann_bf16 = std::env::var_os("CARGO_FEATURE_910B_BF16_CANN").is_some();
     let int8 = std::env::var_os("CARGO_FEATURE_910B_SELECTIVE_INT8").is_some();
     let fused_950 = std::env::var_os("CARGO_FEATURE_950_BF16").is_some();
@@ -40,19 +41,24 @@ fn main() {
     link_runtime(&cann_root);
     println!("cargo:rerun-if-env-changed=ASCEND_HOME_PATH");
     if cann_bf16 {
+        if native_bf16 {
+            let source = "src/ops/npu910";
+            watch_native_inputs(source);
+            build_bf16_kernels(source, "APXINF_NATIVE_BF16", "apxinf_910b_native_bf16_kernels");
+        }
         return;
     }
     let source = if fused_950 { "src/ops/npu950" } else { "src/ops/npu910" };
     watch_native_inputs(source);
     if packed_bf16 {
-        build_packed_bf16(source);
+        build_bf16_kernels(source, "APXINF_PACKED_BF16", "apxinf_910b_bf16_kernels");
     } else {
         build_fusions(&cann_root, source, fused_950);
     }
 }
 
 fn watch_native_inputs(source: &str) {
-    for setting in ["CMAKE", "ASCEND_CANN_PACKAGE_PATH", "APXINF_ASCEND_SOC"] {
+    for setting in ["CMAKE", "ASCEND_CANN_PACKAGE_PATH", "APXINF_ASCEND_SOC", "APXINF_CATLASS_INCLUDE"] {
         println!("cargo:rerun-if-env-changed={setting}");
     }
     for entry in std::fs::read_dir(source).expect("list native provider sources") {
@@ -195,7 +201,7 @@ fn build_fusions(cann_root: &str, source: &str, fused_950: bool) {
     }
 }
 
-fn build_packed_bf16(source: &str) {
+fn build_bf16_kernels(source: &str, option: &str, library: &str) {
     let build_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("ascend-kernels");
     let compiler = std::env::var_os("CXX").unwrap_or_else(|| "c++".into());
     let search_paths = Command::new(compiler)
@@ -218,7 +224,8 @@ fn build_packed_bf16(source: &str) {
     let configured = Command::new(&cmake)
         .args(["-S", source, "-B"])
         .arg(&build_dir)
-        .args(["-DCMAKE_BUILD_TYPE=Release", "-DAPXINF_PACKED_BF16=ON", "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"])
+        .args(["-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"])
+        .arg(format!("-D{option}=ON"))
         .env("CPLUS_INCLUDE_PATH", &includes)
         .status()
         .expect("configure Ascend C kernel build");
@@ -233,7 +240,7 @@ fn build_packed_bf16(source: &str) {
 
     println!("cargo:rerun-if-env-changed=CXX");
     println!("cargo:rustc-link-search=native={}", build_dir.join("lib").display());
-    println!("cargo:rustc-link-lib=static=apxinf_910b_bf16_kernels");
+    println!("cargo:rustc-link-lib=static={library}");
     for library in ["runtime", "profapi", "unified_dlog", "mmpa", "c_sec"] {
         println!("cargo:rustc-link-lib=dylib={library}");
     }

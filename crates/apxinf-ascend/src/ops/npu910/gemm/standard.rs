@@ -203,12 +203,219 @@ pub fn gemm(ctx: &AscendNewContext, args: GemmArgs<'_>) -> Result<()> {
     let acl_b = weight_descriptor(ctx, args.b, args.weight_version)?;
     let acl_out = crate::runtime::acl_tensor::AclTensor::from_device(out_ptr, args.out.shape(), dtype);
 
+    run_mm(stream, &acl_a, &acl_b, &acl_out)
+}
+
+/// BF16 GEMM with an immutable right-hand operand packed outside inference.
+#[cfg(feature = "910b-bf16-cann")]
+pub fn gemm_weight_nz(
+    ctx: &AscendNewContext,
+    a: &Tensor,
+    b: &super::Bf16NzWeight,
+    out: &mut Tensor,
+) -> Result<()> {
+    use crate::runtime::acl_tensor::AclTensor;
+
+    let [m, k] = a.shape().dims() else {
+        return Err(Error::Contract("BF16 NZ GEMM input must be a matrix"));
+    };
+    let [bk, n] = b.logical_shape().dims() else {
+        return Err(Error::Contract("BF16 NZ GEMM weight must be a matrix"));
+    };
+    if k != bk
+        || out.shape().dims() != [*m, *n]
+        || a.dtype() != DType::BF16
+        || out.dtype() != DType::BF16
+    {
+        return Err(Error::Contract("incompatible BF16 NZ GEMM operands"));
+    }
+    validate_bindings(ctx, &[a, &b.storage], &[out])?;
+    #[cfg(feature = "910b-bf16-native")]
+    if super::try_gemm_weight_nz_bf16(ctx, a, b, out)? {
+        return Ok(());
+    }
+    let stream = ctx.raw_stream();
+    let acl_a = AclTensor::from_device(device_ptr(a)?, a.shape(), DType::BF16);
+    let acl_out = AclTensor::from_device(device_ptr(out)?, out.shape(), DType::BF16);
+    let acl_b = b.descriptor()?;
+    // Select the dedicated NZ-weight tiling for these projection shapes.
+    if !matches!(
+        (*m, *k, *n),
+        (528, 2048, 12288) | (528, 6144, 2048) | (16, 2048, 1024)
+    )
+        || !super::super::supports_910b4_1_kernels()
+    {
+        return run_mm(stream, &acl_a, &acl_b, &acl_out);
+    }
+
+    run_mm_weight_nz(stream, &acl_a, &acl_b, &acl_out)
+}
+
+#[cfg(feature = "910b-bf16-cann")]
+fn run_mm_weight_nz(
+    stream: crate::runtime::ffi::acl::aclrtStream,
+    a: &crate::runtime::acl_tensor::AclTensor,
+    b: &crate::runtime::acl_tensor::AclTensor,
+    out: &crate::runtime::acl_tensor::AclTensor,
+) -> Result<()> {
+    use crate::runtime::acl_tensor::run_op;
+    use crate::runtime::ffi::aclnn;
+
+    run_op(
+        |ws, exec| unsafe {
+            aclnn::aclnnMatmulWeightNzGetWorkspaceSize(a.raw(), b.raw(), out.raw(), 0, ws, exec)
+        },
+        |ws, size, exec, s| unsafe { aclnn::aclnnMatmulWeightNz(ws, size, exec, s) },
+        stream,
+        "aclnnMatmulWeightNz",
+    )
+    .map_err(Error::Other)
+}
+
+/// Multiply the same BF16 rows by two equal column groups of an NZ weight.
+///
+/// The result is a batch-major matrix [2 * M, N]. Each group occupies M
+/// contiguous rows, with no column split after the projection.
+#[cfg(feature = "910b-bf16-cann")]
+pub fn try_gemm_two_column_groups_nz(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    weight: &super::Bf16NzWeight,
+) -> Result<Option<Tensor>> {
+    if input.dtype() != DType::BF16 || !super::super::supports_910b4_1_kernels() {
+        return Ok(None);
+    }
+    let (m, k, n) = match (input.shape().dims(), weight.logical_shape().dims()) {
+        ([528, 2048], [2048, 12288]) => (528, 2048, 6144),
+        ([16, 1024], [1024, 4096]) => {
+            return gemm_batched_column_groups_nz(ctx, input, weight, 16, 1024, 2048).map(Some);
+        }
+        _ => return Ok(None),
+    };
+
+    let mut output = ctx.allocate_output((2 * m, n).into(), DType::BF16)?;
+    gemm_two_column_groups_nz_into(ctx, input, weight, &mut output)?;
+    Ok(Some(output))
+}
+
+#[cfg(feature = "910b-bf16-cann")]
+pub fn supports_gemm_two_column_groups_nz_into(
+    ctx: &AscendNewContext,
+    rows: usize,
+    inner: usize,
+    columns_per_group: usize,
+) -> bool {
+    if (rows, inner, columns_per_group) != (528, 2048, 6144) {
+        return false;
+    }
+    ctx.ensure_context();
+    super::super::supports_910b4_1_kernels()
+}
+
+/// Write two equal NZ column groups into consecutive row ranges of a BF16 matrix.
+#[cfg(feature = "910b-bf16-cann")]
+pub fn gemm_two_column_groups_nz_into(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    weight: &super::Bf16NzWeight,
+    output: &mut Tensor,
+) -> Result<()> {
+    use crate::runtime::acl_tensor::AclTensor;
+    use crate::runtime::ffi::aclnn;
+
+    let ([m, k], [wk, columns], [om, n]) = (
+        input.shape().dims(),
+        weight.logical_shape().dims(),
+        output.shape().dims(),
+    ) else {
+        return Err(Error::Contract("grouped NZ GEMM requires matrices"));
+    };
+    let (m, k, n) = (*m, *k, *n);
+    if *wk != k
+        || *columns != n.saturating_mul(2)
+        || *om != m.saturating_mul(2)
+        || input.dtype() != DType::BF16
+        || output.dtype() != DType::BF16
+        || !supports_gemm_two_column_groups_nz_into(ctx, m, k, n)
+    {
+        return Err(Error::Contract("incompatible grouped NZ GEMM operands"));
+    }
+    validate_bindings(ctx, &[input, &weight.storage], &[output])?;
+    let weight_ptr = device_ptr(&weight.storage)?;
+    let output_ptr = device_ptr(output)?;
+    let input = AclTensor::from_device(device_ptr(input)?, input.shape(), DType::BF16);
+    let stream = ctx.raw_stream();
+    let item_bytes = DType::BF16.size_in_bytes();
+    // NZ stores N tiles outermost, so both groups are already contiguous.
+    // Use rank-2 descriptors to give each group dedicated NZ matmul tiling.
+    for group in 0..2 {
+        let rhs = AclTensor::from_device_with_format(
+            weight_ptr + group * k * n * item_bytes,
+            &(k, n).into(),
+            DType::BF16,
+            &[(n / 16) as i64, (k / 16) as i64, 16, 16],
+            aclnn::aclFormat::ACL_FORMAT_FRACTAL_NZ,
+        );
+        let out = AclTensor::from_device(
+            output_ptr + group * m * n * item_bytes,
+            &(m, n).into(),
+            DType::BF16,
+        );
+        run_mm_weight_nz(stream, &input, &rhs, &out)?;
+    }
+    Ok(())
+}
+
+/// A single batched launch exposes both column groups for short inputs.
+#[cfg(feature = "910b-bf16-cann")]
+fn gemm_batched_column_groups_nz(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    weight: &super::Bf16NzWeight,
+    m: usize,
+    k: usize,
+    n: usize,
+) -> Result<Tensor> {
+    use crate::runtime::acl_tensor::{run_op, AclTensor};
+    use crate::runtime::ffi::aclnn;
+
+    let output = ctx.allocate_output((2, m, n).into(), DType::BF16)?;
+    validate_bindings(ctx, &[input, &weight.storage], &[&output])?;
+    let input = AclTensor::from_device(device_ptr(input)?, &(1, m, k).into(), DType::BF16);
+    // N tiles are outermost in the packed matrix, so splitting the N
+    // tiles into two batches leaves the immutable weight bytes in place.
+    let weight = AclTensor::from_device_with_format(
+        device_ptr(&weight.storage)?,
+        &(2, k, n).into(),
+        DType::BF16,
+        &[2, (n / 16) as i64, (k / 16) as i64, 16, 16],
+        aclnn::aclFormat::ACL_FORMAT_FRACTAL_NZ,
+    );
+    let out = AclTensor::from_device(device_ptr(&output)?, output.shape(), DType::BF16);
+    run_op(
+        |ws, exec| unsafe {
+            aclnn::aclnnMatmulGetWorkspaceSize(input.raw(), weight.raw(), out.raw(), 0, ws, exec)
+        },
+        |ws, size, exec, stream| unsafe { aclnn::aclnnMatmul(ws, size, exec, stream) },
+        ctx.raw_stream(),
+        "aclnnMatmul (batched NZ column groups)",
+    )
+    .map_err(Error::Other)?;
+    output.reshape((2 * m, n))
+}
+
+fn run_mm(
+    stream: crate::runtime::ffi::acl::aclrtStream,
+    a: &crate::runtime::acl_tensor::AclTensor,
+    b: &crate::runtime::acl_tensor::AclTensor,
+    out: &crate::runtime::acl_tensor::AclTensor,
+) -> Result<()> {
     crate::runtime::acl_tensor::run_op(
         |ws, exec| unsafe {
             crate::runtime::ffi::aclnn::aclnnMmGetWorkspaceSize(
-                acl_a.raw(),
-                acl_b.raw(),
-                acl_out.raw(),
+                a.raw(),
+                b.raw(),
+                out.raw(),
                 0, // cube_math_type: 0 = default
                 ws,
                 exec,
@@ -218,9 +425,7 @@ pub fn gemm(ctx: &AscendNewContext, args: GemmArgs<'_>) -> Result<()> {
         stream,
         "aclnnMm",
     )
-    .map_err(|e| Error::Other(format!("gemm: {e}")))?;
-
-    Ok(())
+    .map_err(|e| Error::Other(format!("gemm: {e}")))
 }
 
 /// GEMM followed by GeGLU; bounded 910B shapes use a single-output kernel.

@@ -1,12 +1,32 @@
-//! Dense floating-point arithmetic for unfused device compositions.
+//! Dense floating-point arithmetic and reductions for device compositions.
+
+use std::ffi::c_void;
 
 use apxinf_core::{DType, Device, Error, Result, Storage, Tensor};
 
 use crate::runtime::{
-    acl_tensor::{run_op, AclScalar, AclTensor},
+    acl_tensor::{acl_dtype, run_op, AclIntArray, AclScalar, AclTensor},
     execution::AscendNewContext,
-    ffi::aclnn,
+    ffi::{acl::aclrtStream, aclnn},
 };
+
+extern "C" {
+    fn aclnnReduceSumGetWorkspaceSize(
+        input: *const aclnn::aclTensor,
+        axes: *const aclnn::aclIntArray,
+        keep_dim: bool,
+        dtype: aclnn::aclDataType,
+        output: *mut aclnn::aclTensor,
+        workspace_size: *mut u64,
+        executor: *mut *mut aclnn::aclOpExecutor,
+    ) -> aclnn::aclnnStatus;
+    fn aclnnReduceSum(
+        workspace: *mut c_void,
+        workspace_size: u64,
+        executor: *mut aclnn::aclOpExecutor,
+        stream: aclrtStream,
+    ) -> aclnn::aclnnStatus;
+}
 
 #[derive(Clone, Copy)]
 pub enum Unary {
@@ -27,6 +47,8 @@ pub enum Binary {
     Add,
     Subtract,
     Multiply,
+    /// Widen the BF16 left operand before multiplying by an FP32 right operand.
+    MultiplyPromoteBf16,
 }
 
 pub fn unary(ctx: &AscendNewContext, op: Unary, input: &Tensor, out: &mut Tensor) -> Result<()> {
@@ -74,7 +96,13 @@ pub fn binary(
     rhs: &Tensor,
     out: &mut Tensor,
 ) -> Result<()> {
-    if lhs.dtype() != rhs.dtype() || lhs.dtype() != out.dtype() || lhs.shape() != out.shape() {
+    let compatible_dtype = match op {
+        Binary::MultiplyPromoteBf16 => {
+            lhs.dtype() == DType::BF16 && rhs.dtype() == DType::F32 && out.dtype() == DType::F32
+        }
+        _ => lhs.dtype() == rhs.dtype() && lhs.dtype() == out.dtype(),
+    };
+    if !compatible_dtype || lhs.shape() != out.shape() {
         return Err(Error::Contract("incompatible binary operands"));
     }
     let left = lhs.shape().dims();
@@ -106,8 +134,42 @@ pub fn binary(
     match op {
         Binary::Add => call!(aclnnAddGetWorkspaceSize, aclnnAdd, one.raw()),
         Binary::Subtract => call!(aclnnSubGetWorkspaceSize, aclnnSub, one.raw()),
-        Binary::Multiply => call!(aclnnMulGetWorkspaceSize, aclnnMul),
+        Binary::Multiply | Binary::MultiplyPromoteBf16 => {
+            call!(aclnnMulGetWorkspaceSize, aclnnMul)
+        }
     }
+}
+
+/// Sum a dense matrix across columns, keeping the result as one column
+/// with the same dtype as the input.
+pub fn sum_rows(ctx: &AscendNewContext, input: &Tensor, out: &mut Tensor) -> Result<()> {
+    let &[rows, cols] = input.shape().dims() else {
+        return Err(Error::Contract("row sum needs a matrix"));
+    };
+    if rows == 0 || cols == 0 || out.shape().dims() != [rows, 1] || input.dtype() != out.dtype() {
+        return Err(Error::Contract("incompatible row sum operands"));
+    }
+    let dtype = acl_dtype(out.dtype());
+    let input = describe(ctx, input)?;
+    let out = describe(ctx, out)?;
+    let axes = AclIntArray::new(&[1]);
+    run_op(
+        |ws, exec| unsafe {
+            aclnnReduceSumGetWorkspaceSize(
+                input.raw(),
+                axes.raw(),
+                true,
+                dtype,
+                out.raw(),
+                ws,
+                exec,
+            )
+        },
+        |ws, bytes, exec, stream| unsafe { aclnnReduceSum(ws, bytes, exec, stream) },
+        ctx.raw_stream(),
+        "aclnnReduceSum",
+    )
+    .map_err(Error::Other)
 }
 
 fn describe(ctx: &AscendNewContext, tensor: &Tensor) -> Result<AclTensor> {

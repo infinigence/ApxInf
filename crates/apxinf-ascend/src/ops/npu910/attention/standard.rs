@@ -116,7 +116,40 @@ pub fn masked_attention(
     args: AttentionArgs<'_>,
     visibility: &AttentionVisibility,
 ) -> Result<()> {
+    masked_attention_with_packed(ctx, args, visibility, None, None)
+}
+
+/// Masked attention with optional pre-packed FRACTAL_NZ K/V panels for the
+/// short Action grouped-query path. Unsupported shapes ignore the panels.
+#[cfg(feature = "910b-bf16-native")]
+pub fn masked_attention_packed(
+    ctx: &AscendNewContext,
+    args: AttentionArgs<'_>,
+    visibility: &AttentionVisibility,
+    packed_key: Option<&Tensor>,
+    packed_value: Option<&Tensor>,
+) -> Result<()> {
+    masked_attention_with_packed(ctx, args, visibility, packed_key, packed_value)
+}
+
+fn masked_attention_with_packed(
+    ctx: &AscendNewContext,
+    args: AttentionArgs<'_>,
+    visibility: &AttentionVisibility,
+    packed_key: Option<&Tensor>,
+    packed_value: Option<&Tensor>,
+) -> Result<()> {
     visibility.validate_attention(ctx, &args)?;
+    #[cfg(feature = "910b-bf16-native")]
+    if super::short_gqa::try_enqueue(ctx, &args, visibility, packed_key, packed_value)? {
+        return Ok(());
+    }
+    #[cfg(not(feature = "910b-bf16-native"))]
+    let _ = (packed_key, packed_value);
+    #[cfg(feature = "910b-bf16-native")]
+    if super::prefill_attention::try_enqueue(ctx, &args, visibility)? {
+        return Ok(());
+    }
     attention_impl(ctx, args, None, Some(visibility))
 }
 

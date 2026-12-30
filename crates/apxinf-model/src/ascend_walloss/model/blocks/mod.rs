@@ -16,3 +16,8 @@ mod bf16_cann;
 use super::Inputs;
 #[cfg(feature = "ascend-910b-bf16-cann")]
 pub(super) use bf16_cann::PreparedBlocks;
+
+#[cfg(feature = "ascend-910b-bf16-cann")]
+pub(in crate::ascend_walloss) use vision::{
+    supports_vision_frame_batching, supports_vision_half_rotation,
+};

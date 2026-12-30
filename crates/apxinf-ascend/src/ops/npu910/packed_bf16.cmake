@@ -29,5 +29,13 @@ ascendc_library(apxinf_910b_bf16_kernels STATIC
     "${CMAKE_CURRENT_LIST_DIR}/rope/native/packed_bf16/vision_qkv_bias.cpp"
 )
 
-ascendc_include_directories(apxinf_910b_bf16_kernels PRIVATE
-    "${ASCEND_CANN_PACKAGE_PATH}/opp/built-in/op_impl/ai_core/tbe/impl/ops_legacy/ascendc/common/catlass/include")
+if(DEFINED ENV{APXINF_CATLASS_INCLUDE} AND EXISTS "$ENV{APXINF_CATLASS_INCLUDE}")
+  set(APXINF_CATLASS_INCLUDE "$ENV{APXINF_CATLASS_INCLUDE}")
+elseif(EXISTS "${ASCEND_CANN_PACKAGE_PATH}/opp/built-in/op_impl/ai_core/tbe/impl/ops_legacy/ascendc/common/catlass/include")
+  set(APXINF_CATLASS_INCLUDE "${ASCEND_CANN_PACKAGE_PATH}/opp/built-in/op_impl/ai_core/tbe/impl/ops_legacy/ascendc/common/catlass/include")
+elseif(EXISTS "${ASCEND_CANN_PACKAGE_PATH}/opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc/common/catlass/include")
+  set(APXINF_CATLASS_INCLUDE "${ASCEND_CANN_PACKAGE_PATH}/opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc/common/catlass/include")
+else()
+  message(FATAL_ERROR "CATLASS include directory not found (set APXINF_CATLASS_INCLUDE)")
+endif()
+ascendc_include_directories(apxinf_910b_bf16_kernels PRIVATE "${APXINF_CATLASS_INCLUDE}")

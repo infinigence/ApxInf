@@ -243,9 +243,12 @@ pub fn rms_norm(ctx: &AscendNewContext, args: RmsNormArgs<'_>) -> Result<()> {
     let dtype = args.input.dtype();
     let shape = args.input.shape().clone();
 
-    // rstd output: same shape as input, but MUST be FP32 (not BF16)
-    // aclnnRmsNorm rejects BF16 rstd with 161002 (PARAM_INVALID) on this CANN stack
-    let rstd = ctx.allocate_output(shape.clone(), DType::F32)?;
+    // rstd output: non-reduced dimensions match input, reduced last dim is 1 (FP32)
+    let mut rstd_dims = shape.dims().to_vec();
+    if let Some(last) = rstd_dims.last_mut() {
+        *last = 1;
+    }
+    let rstd = ctx.allocate_output(Shape::new(rstd_dims), DType::F32)?;
 
     let acl_input = acl_tensor(args.input, dtype);
     let acl_weight = acl_tensor(args.weight, dtype);
@@ -339,7 +342,11 @@ pub fn adaptive_rms_norm(ctx: &AscendNewContext, args: AdaptiveRmsNormArgs<'_>) 
     let weight_shape = Shape::new(vec![cols]);
     let weight = get_or_create_ones_weight(ctx, cols, dtype)?;
 
-    let rstd = ctx.allocate_output(shape.clone(), DType::F32)?;
+    let mut rstd_dims = shape.dims().to_vec();
+    if let Some(last) = rstd_dims.last_mut() {
+        *last = 1;
+    }
+    let rstd = ctx.allocate_output(Shape::new(rstd_dims), DType::F32)?;
     let acl_input = acl_tensor(args.input, dtype);
     let acl_weight = acl_tensor(&weight, dtype);
     let acl_out = acl_tensor(args.normalized, dtype);

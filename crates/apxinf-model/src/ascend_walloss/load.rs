@@ -26,7 +26,7 @@ pub(super) fn load(root: &Path, device: usize, action_shape: [usize; 2]) -> Resu
     }
     let ctx = Context::new(device)?;
     backend::ops::validate_device(&ctx)?;
-    let weights = DeviceWeights::load(&ctx, &checkpoint)?;
+    let weights = DeviceWeights::load(&ctx, &checkpoint, action_shape[0])?;
     let (geometry, visual_positions, vocabulary) = checkpoint.into_preparation_assets()?;
     Ok(NanoBf16Runner::new(
         NanoModel::new(geometry, weights),

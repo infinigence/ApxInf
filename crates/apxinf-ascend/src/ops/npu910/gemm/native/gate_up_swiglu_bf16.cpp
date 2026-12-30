@@ -1,0 +1,12 @@
+#include "gate_up_swiglu_bf16.h"
+
+extern "C" __global__ __aicore__ void apxinf_gate_up_swiglu_bf16_910b(
+    GM_ADDR input, GM_ADDR weight, GM_ADDR scratch, GM_ADDR output)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+#if defined(__DAV_C220_CUBE__)
+    Project<Prefill, true>(input, weight, scratch);
+#elif defined(__DAV_C220_VEC__)
+    Activate<Prefill, true>(scratch, output);
+#endif
+}

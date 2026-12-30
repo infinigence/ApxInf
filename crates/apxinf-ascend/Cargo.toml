@@ -9,6 +9,7 @@ license = "Apache-2.0"
 950-bf16 = []
 910b-bf16 = []
 910b-bf16-cann = []
+910b-bf16-native = ["910b-bf16-cann"]
 
 [dependencies]
 apxinf-core = { path = "../apxinf-core" }

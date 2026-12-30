@@ -263,6 +263,77 @@ fn rope_with_action_value_layout(
     Err(Error::Other("invalid padded MQA action RoPE bindings".into()))
 }
 
+/// Width supported by the FP32 half-rotation path for packed heads.
+#[cfg(feature = "910b-bf16-cann")]
+pub fn supports_f32_half_rotation(width: usize) -> bool {
+    width == 64
+}
+
+/// Apply half-layout RoPE with FP32 activations and coefficients. Tables have
+/// shape [tokens, 1, width] and repeat each sine and cosine half.
+#[cfg(feature = "910b-bf16-cann")]
+pub fn rotate_half_f32(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    output: &mut Tensor,
+) -> Result<()> {
+    use crate::runtime::{
+        acl_tensor::{run_op, AclTensor},
+        ffi::aclnn,
+    };
+
+    let &[tokens, heads, width] = input.shape().dims() else {
+        return Err(Error::Contract("FP32 half rotation requires TND input"));
+    };
+    if tokens == 0
+        || heads == 0
+        || !supports_f32_half_rotation(width)
+        || output.shape() != input.shape()
+        || cos.shape().dims() != [tokens, 1, width]
+        || sin.shape() != cos.shape()
+        || [input, cos, sin, output]
+            .iter()
+            .any(|t| t.dtype() != DType::F32)
+    {
+        return Err(Error::Contract("incompatible FP32 half rotation operands"));
+    }
+    super::super::gemm::validate_bindings(ctx, &[input, cos, sin], &[output])?;
+    let descriptor = |t: &Tensor| -> Result<AclTensor> {
+        Ok(AclTensor::from_device(
+            device_ptr(t)?,
+            t.shape(),
+            DType::F32,
+        ))
+    };
+    let (input, cos, sin, output) = (
+        descriptor(input)?,
+        descriptor(cos)?,
+        descriptor(sin)?,
+        descriptor(output)?,
+    );
+    run_op(
+        |ws, exec| unsafe {
+            aclnn::aclnnRotaryPositionEmbeddingGetWorkspaceSize(
+                input.raw(),
+                cos.raw(),
+                sin.raw(),
+                0,
+                output.raw(),
+                ws,
+                exec,
+            )
+        },
+        |ws, bytes, exec, stream| unsafe {
+            aclnn::aclnnRotaryPositionEmbedding(ws, bytes, exec, stream)
+        },
+        ctx.raw_stream(),
+        "aclnnRotaryPositionEmbedding(FP32)",
+    )
+    .map_err(Error::Other)
+}
+
 /// RoPE: split QKV, apply rotary embedding, optionally write K/V to cache.
 ///
 /// QKV layout: [seq_len, (q_heads + 2*kv_heads) * head_dim]  (2D contiguous)

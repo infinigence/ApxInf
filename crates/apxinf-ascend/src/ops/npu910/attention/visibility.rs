@@ -9,6 +9,8 @@ use super::{AttentionArgs, AttentionMask};
 /// Callers provide true for visible keys. This type owns the CANN-side mask.
 pub struct AttentionVisibility {
     device_mask: Tensor,
+    /// Visible prefix length when every query row sees keys `[0, min(row + 1, valid))`.
+    prefix_valid: Option<usize>,
 }
 
 impl AttentionVisibility {
@@ -20,19 +22,66 @@ impl AttentionVisibility {
         visible: &[bool],
     ) -> Result<Self> {
         let shape = Shape::from((batch, 1, queries, keys));
-        let cpu = pack(shape, visible)?;
+        Self::upload_mask(ctx, pack(shape, visible)?, None)
+    }
+
+    /// Batch-one visibility with one nonempty `[start, end)` key range per query.
+    pub fn upload_contiguous(
+        ctx: &AscendNewContext,
+        keys: usize,
+        visible: &[[usize; 2]],
+    ) -> Result<Self> {
+        let shape = Shape::from((1, 1, visible.len(), keys));
+        let prefix_valid = canonical_prefix_length(visible, keys);
+        Self::upload_mask(ctx, pack_contiguous(shape, visible)?, prefix_valid)
+    }
+
+    fn upload_mask(
+        ctx: &AscendNewContext,
+        cpu: Tensor,
+        prefix_valid: Option<usize>,
+    ) -> Result<Self> {
         ctx.ensure_context();
         let device_mask = ctx.retain_output(&to_npu(&cpu, ctx.device_id())?)?;
-        Ok(Self { device_mask })
+        Ok(Self {
+            device_mask,
+            prefix_valid,
+        })
     }
 
     /// Refresh mask bytes between synchronized requests, outside capture.
     pub fn update(&mut self, ctx: &AscendNewContext, visible: &[bool]) -> Result<()> {
+        self.prefix_valid = None;
+        self.update_mask(ctx, |shape| pack(shape, visible))
+    }
+
+    /// Refresh a contiguous mask at its existing address, outside capture.
+    pub fn update_contiguous(
+        &mut self,
+        ctx: &AscendNewContext,
+        visible: &[[usize; 2]],
+    ) -> Result<()> {
+        let keys = self.device_mask.shape().dims()[3];
+        self.prefix_valid = canonical_prefix_length(visible, keys);
+        self.update_mask(ctx, |shape| pack_contiguous(shape, visible))
+    }
+
+    /// Canonical cumulative causal visibility with its visible prefix length.
+    #[cfg(all(feature = "910b-bf16-native", not(feature = "910b-bf16")))]
+    pub(super) fn prefix_causal_valid(&self) -> Option<usize> {
+        self.prefix_valid
+    }
+
+    fn update_mask(
+        &mut self,
+        ctx: &AscendNewContext,
+        pack: impl FnOnce(Shape) -> Result<Tensor>,
+    ) -> Result<()> {
         if self.device_mask.device() != Device::Npu(ctx.device_id()) {
             return Err(Error::Contract("attention mask belongs to another device"));
         }
         ctx.ensure_context();
-        let cpu = pack(self.device_mask.shape().clone(), visible)?;
+        let cpu = pack(self.device_mask.shape().clone())?;
         copy_cpu_to_npu(&cpu, &self.device_mask)
     }
 
@@ -91,6 +140,24 @@ impl AttentionVisibility {
         }
         Ok(mask)
     }
+
+    #[cfg(all(feature = "910b-bf16-native", not(feature = "910b-bf16")))]
+    pub(super) fn device_mask(&self) -> &Tensor {
+        &self.device_mask
+    }
+}
+
+/// Returns the visible prefix length when row `i` sees exactly `[0, min(i + 1, valid))`.
+fn canonical_prefix_length(visible: &[[usize; 2]], keys: usize) -> Option<usize> {
+    let valid = visible.last()?.get(1).copied()?;
+    if valid == 0 || valid > keys {
+        return None;
+    }
+    let canonical = visible
+        .iter()
+        .enumerate()
+        .all(|(row, &[start, end])| start == 0 && end == (row + 1).min(valid));
+    canonical.then_some(valid)
 }
 
 fn pack(shape: Shape, visible: &[bool]) -> Result<Tensor> {
@@ -102,6 +169,24 @@ fn pack(shape: Shape, visible: &[bool]) -> Result<Tensor> {
         ));
     }
     let excluded = visible.iter().map(|&keep| u8::from(!keep)).collect();
+    Tensor::from_raw(shape, DType::I8, Device::Cpu, excluded)
+}
+
+fn pack_contiguous(shape: Shape, visible: &[[usize; 2]]) -> Result<Tensor> {
+    let count = elements(&shape)?;
+    let &[1, 1, queries, keys] = shape.dims() else {
+        return Err(Error::Contract("contiguous attention requires batch one"));
+    };
+    if visible.len() != queries {
+        return Err(Error::Contract("invalid contiguous attention query count"));
+    }
+    let mut excluded = vec![1; count];
+    for (row, &[start, end]) in excluded.chunks_exact_mut(keys).zip(visible) {
+        if start >= end || end > keys {
+            return Err(Error::Contract("invalid contiguous attention key range"));
+        }
+        row[start..end].fill(0);
+    }
     Tensor::from_raw(shape, DType::I8, Device::Cpu, excluded)
 }
 
