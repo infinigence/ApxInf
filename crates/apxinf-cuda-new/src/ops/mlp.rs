@@ -666,8 +666,31 @@ pub fn swiglu_split_quantize_decode(
 }
 
 /// Normalize one FP16 row and produce its static FP8 projection operand.
-pub fn rms_norm_static_quantize(ctx:&CudaContext,input:&Tensor,weight:&Tensor,output:&Tensor,fp8:&Tensor,eps:f32,input_scale:f32)->Result<()> {
- if input.shape().dims()!=[1,2048] || output.shape().dims()!=[1,2048] || fp8.shape().dims()!=[1,2048] || weight.shape().dims()!=[2048] || !(input_scale>0.0f32) || !input_scale.is_finite() || !(eps>0.0f32) || !eps.is_finite(){return Err(invalid("invalid RMSNorm static FP8 contract"));}
- let x=tensor_storage(ctx,input,DType::F16,&[1,2048])?;let w=tensor_storage(ctx,weight,DType::F16,&[2048])?;let y=tensor_storage(ctx,output,DType::F16,&[1,2048])?;let q=tensor_storage(ctx,fp8,DType::F8E4M3,&[1,2048])?;
- unsafe {status::check(abi::apxinf_rms_norm_static_fp8_f16(x.ptr(),w.ptr(),y.ptr(),q.ptr(),eps,input_scale,ctx.stream().handle()))}
+pub fn rms_norm_static_quantize(
+    ctx: &CudaContext,
+    input: &Tensor,
+    weight: &Tensor,
+    output: &Tensor,
+    fp8: &Tensor,
+    eps: f32,
+    input_scale: f32,
+) -> Result<()> {
+    if !input_scale.is_finite() || input_scale <= 0.0 || !eps.is_finite() || eps <= 0.0 {
+        return Err(invalid("invalid RMSNorm static FP8 scale or epsilon"));
+    }
+    let x = tensor_storage(ctx, input, DType::F16, &[1, 2048])?;
+    let w = tensor_storage(ctx, weight, DType::F16, &[2048])?;
+    let y = tensor_storage(ctx, output, DType::F16, &[1, 2048])?;
+    let q = tensor_storage(ctx, fp8, DType::F8E4M3, &[1, 2048])?;
+    unsafe {
+        status::check(abi::apxinf_rms_norm_static_fp8_f16(
+            x.ptr(),
+            w.ptr(),
+            y.ptr(),
+            q.ptr(),
+            eps,
+            input_scale,
+            ctx.stream().handle(),
+        ))
+    }
 }
