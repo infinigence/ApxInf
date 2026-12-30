@@ -82,7 +82,10 @@ __device__ __forceinline__ void issue(Stage& t, unsigned acc, unsigned bar) {
                :: "r"(bar) : "memory");
 }
 
-__device__ __forceinline__ void store(unsigned src, __half* dst, float scale) {
+template<bool Long>
+__device__ __forceinline__ void store(unsigned src, __half* dst, float scale,
+                                      int row, uint4* temp) {
+  const int lane = threadIdx.x % 32;
 #pragma unroll
   for (int j = 0; j < 128; j += 32) {
     float r[32];
@@ -99,7 +102,7 @@ __device__ __forceinline__ void store(unsigned src, __half* dst, float scale) {
                    "=f"(r[28]), "=f"(r[29]), "=f"(r[30]), "=f"(r[31])
                  : "r"(src + j));
     asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
-    if (dst) {
+    if (Long || dst) {
       // Exactly one writer per expanded route/channel. Retain the original
       // atomic add to +0 locally, including its treatment of negative zero.
 #pragma unroll
@@ -112,13 +115,36 @@ __device__ __forceinline__ void store(unsigned src, __half* dst, float scale) {
           h = __hadd2_rn(h, __float2half2_rn(0.f));
           words[k] = __half_as_ushort(h.x) | (unsigned(__half_as_ushort(h.y)) << 16);
         }
-        *reinterpret_cast<uint4*>(dst + j + v) =
-            make_uint4(words[0], words[1], words[2], words[3]);
+        uint4 packed = make_uint4(words[0], words[1], words[2], words[3]);
+        if constexpr (Long) {
+          temp[lane * 16 + (((j + v) / 8) ^ (lane & 7))] = packed;
+        } else {
+          *reinterpret_cast<uint4*>(dst + j + v) = packed;
+        }
       }
     }
   }
+  if constexpr (Long) {
+    // The MMA completion barrier retires this stage's A operand. Each
+    // warp reuses 8 KiB for its 32 rows, swizzled in 16-byte units.
+    // Two half-warps now write two contiguous 256-byte row segments.
+    __syncwarp();
+#pragma unroll
+    for (int i = 0; i < 32; i += 2) {
+      const int r = i + lane / 16;
+      const int target = __shfl_sync(0xffffffffu, row, r);
+      const int col = lane & 15;
+      if (target >= 0) {
+        reinterpret_cast<uint4*>(dst)[size_t(target) * 256 + col] =
+            temp[r * 16 + (col ^ (r & 7))];
+      }
+    }
+    // Order the generic shared accesses before releasing A back to TMA.
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+  }
 }
 
+template<bool Long>
 __global__ void project(const __grid_constant__ CUtensorMap a,
                         const __grid_constant__ CUtensorMap b,
                         const unsigned char* as, const unsigned char* bs,
@@ -152,7 +178,7 @@ __global__ void project(const __grid_constant__ CUtensorMap a,
     if (warp == 4) {
       if (tid == 128) {
         const int w = groups[g] * 16 + c;
-        const int stripes = (limits[g] - 128 * g + 15) / 16;
+        const int stripes = Long ? 8 : (limits[g] - 128 * g + 15) / 16;
         if (tile >= gridDim.x * stages) wait(s.free + stage, phase ^ 1);
         const unsigned bar = sm(s.loaded + stage);
         // Both scale blocks and the full weight tile are always consumed.
@@ -164,11 +190,13 @@ __global__ void project(const __grid_constant__ CUtensorMap a,
         load(sm(t.b), &b, 0, 128 * w, bar);
         load(sm(t.b) + 16384, &b, 128, 128 * w, bar);
         scales(sm(t.bs), bs + 4096 * w, bar);
-        for (int j = 0; j < stripes; ++j) {
+        // Long FC1 reserves complete 128-row padded tiles. Read each
+        // half in one transaction. Padding never has a live permutation.
+        for (int j = 0; j < (Long ? 1 : stripes); ++j) {
           load(sm(t.a) + 2048 * j, &a, 0, 128 * g + 16 * j, bar);
           load(sm(t.a) + 16384 + 2048 * j, &a, 128, 128 * g + 16 * j, bar);
         }
-        scales(sm(t.as), as + 4096 * g, bar);
+        scales(sm(t.as), as + size_t(4096) * g, bar);
       }
     } else if (warp == 5) {
       if (tid == 160) {
@@ -184,7 +212,10 @@ __global__ void project(const __grid_constant__ CUtensorMap a,
       wait(s.done + stage, phase);
       asm volatile("tcgen05.fence::after_thread_sync;");
       if (warp * 32 < count) {
-        store(stage * 128 + (warp << 21), row >= 0 ? out + row * 2048 + c * 128 : nullptr, scale);
+        __half* dst = Long ? out + c * 128
+                           : (row >= 0 ? out + row * 2048 + c * 128 : nullptr);
+        store<Long>(stage * 128 + (warp << 21), dst, scale, row,
+                    reinterpret_cast<uint4*>(t.a) + 512 * warp);
       }
       asm volatile("tcgen05.fence::before_thread_sync;");
       __syncwarp();
@@ -222,9 +253,41 @@ extern "C" int apxinf_moe_short_fc2_sm110a(
   if (short_fc2::map(&ma, a, padded, 16) != CUDA_SUCCESS ||
       short_fc2::map(&mb, b, 256 * 2048, 128) != CUDA_SUCCESS) return -1;
   constexpr int bytes = sizeof(short_fc2::Shared);
-  if (cudaFuncSetAttribute(short_fc2::project, cudaFuncAttributeMaxDynamicSharedMemorySize,
+  if (cudaFuncSetAttribute(short_fc2::project<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                            bytes) != cudaSuccess) return -2;
-  short_fc2::project<<<sms, 192, bytes, stream>>>(
+  short_fc2::project<false><<<sms, 192, bytes, stream>>>(
+      ma, mb, static_cast<const unsigned char*>(as), static_cast<const unsigned char*>(bs),
+      static_cast<__half*>(out), alpha, down, groups, limits, perm, nt, weights);
+  return 0;
+}
+
+// Parallel routing omits invalid expert IDs. Their expanded rows must still
+// contribute +0 to the ordered reduction, including on graph replay.
+namespace short_fc2 {
+__global__ void zero_invalid(const int* ids, int routes, __half* out) {
+  const int r = blockIdx.x * blockDim.x + threadIdx.x;
+  if (r < routes && static_cast<unsigned>(ids[r]) >= 256u) {
+    for (int c = 0; c < 256; ++c) {
+      reinterpret_cast<uint4*>(out)[size_t(r) * 256 + c] = make_uint4(0, 0, 0, 0);
+    }
+  }
+}
+}  // namespace short_fc2
+
+extern "C" int apxinf_moe_long_fc2_sm110a(
+    const int* ids, int routes, const void* a, const void* b, const void* as, const void* bs,
+    void* out, const float* alpha, const float* down, const int* groups, const int* limits,
+    const int* perm, const int* nt, const float* weights, int padded, int sms,
+    cudaStream_t stream) {
+  CUtensorMap ma, mb;
+  if (short_fc2::map(&ma, a, padded, 128) != CUDA_SUCCESS ||
+      short_fc2::map(&mb, b, 256 * 2048, 128) != CUDA_SUCCESS) return -1;
+  constexpr int bytes = sizeof(short_fc2::Shared);
+  if (cudaFuncSetAttribute(short_fc2::project<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                           bytes) != cudaSuccess) return -2;
+  short_fc2::zero_invalid<<<(routes + 255) / 256, 256, 0, stream>>>(
+      ids, routes, static_cast<__half*>(out));
+  short_fc2::project<true><<<sms, 192, bytes, stream>>>(
       ma, mb, static_cast<const unsigned char*>(as), static_cast<const unsigned char*>(bs),
       static_cast<__half*>(out), alpha, down, groups, limits, perm, nt, weights);
   return 0;

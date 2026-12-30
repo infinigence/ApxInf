@@ -277,6 +277,7 @@ extern "C" void apxinf_moe_prepare_short_f16_sm110a(
 }
 
 #if CUDART_VERSION >= 13020
+#include "decode_fc2_sm110a.cuh"
 #include "short_fc2_sm110a.cuh"
 #include "fp16_private_scatter_sm110a.cuh"
 #endif

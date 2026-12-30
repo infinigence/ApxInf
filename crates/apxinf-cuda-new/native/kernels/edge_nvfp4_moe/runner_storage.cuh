@@ -40,6 +40,13 @@ extern "C" void apxinf_moe_quantize_f16_sm110a(
 extern "C" size_t apxinf_moe_fp16_private_scatter_workspace(int groups);
 #endif
 #if APXINF_MOE_FP16 && defined(APXINF_NATIVE_FP4_PACKING) && CUDART_VERSION >= 13020
+extern "C" int apxinf_moe_decode_fc2_sm110a(
+    const void*, const void*, const void*, const void*, void*, const float*, const float*,
+    const int*, const int*, const int*, const float*, cudaStream_t);
+extern "C" int apxinf_moe_long_fc2_sm110a(
+    const int*, int, const void*, const void*, const void*, const void*, void*,
+    const float*, const float*, const int*, const int*, const int*, const int*,
+    const float*, int, int, cudaStream_t);
 extern "C" int apxinf_moe_short_fc2_sm110a(
     const void*, const void*, const void*, const void*, void*, const float*, const float*,
     const int*, const int*, const int*, const int*, const float*, int, int, cudaStream_t);
@@ -784,8 +791,16 @@ void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
   // The short layout assigns every route a distinct expanded row. Its
   // complete-K FC2 writes the rounded contribution directly to that row.
   bool short_store = false;
+  bool decode_reduce = false;
 #if APXINF_MOE_FP16 && defined(APXINF_NATIVE_FP4_PACKING) && CUDART_VERSION >= 13020
   const auto aligned = [](const void* p) { return reinterpret_cast<uintptr_t>(p) % 16 == 0; };
+  // Only the fused router guarantees eight distinct expert tiles with a
+  // single live row each. Other callers can supply duplicate expert IDs.
+  decode_reduce = router_logits && concurrent && !expanded && sm == 110 &&
+                  properties.multiProcessorCount == 20 && spec.tokens == 1 &&
+                  supports_decode_setup_prefix(spec) && properties.sharedMemPerBlockOptin >= 193 * 1024 &&
+                  aligned(fc1_fp4) && aligned(fc1_sf) && aligned(bindings.fc2_weight) &&
+                  aligned(bindings.fc2_scales) && aligned(bindings.output);
   short_store = expanded && !concurrent && !private_scatter && sm == 110 &&
                 spec.hidden == 2048 && spec.intermediate == 512 &&
                 spec.tokens >= 64 && spec.tokens <= 384 &&
@@ -796,7 +811,8 @@ void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
   int result = cute_dsl_nvfp4_moe_sm110_fc1_swiglu_n128_wrapper(
       &fc1_module, input_fp4, const_cast<void*>(bindings.fc1_weight), input_sf,
       const_cast<void*>(bindings.fc1_scales), fc1_fp4, fc1_sf, fc2_output,
-      static_cast<int64_t>(expanded_elements), (direct_store || private_scatter || short_store) ? 0 : 1,
+      static_cast<int64_t>(expanded_elements),
+      (direct_store || private_scatter || short_store || decode_reduce) ? 0 : 1,
       const_cast<float*>(bindings.fc1_alpha),
       const_cast<float*>(bindings.input_global_scale),
       const_cast<float*>(bindings.down_input_scale), tile_group, tile_limit,
@@ -809,6 +825,17 @@ void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
   apxinf::framework::check_cuda(cudaGetLastError());
 
 #if APXINF_MOE_FP16 && defined(APXINF_NATIVE_FP4_PACKING) && CUDART_VERSION >= 13020
+  if (decode_reduce) {
+    result = apxinf_moe_decode_fc2_sm110a(
+        fc1_fp4, fc1_sf, bindings.fc2_weight, bindings.fc2_scales, bindings.output,
+        bindings.fc2_alpha, bindings.down_input_scale, tile_group, permutation,
+        bindings.expert_ids, bindings.expert_weights, stream);
+    if (result != 0) {
+      throw Failure(APXINF_STATUS_PROVIDER_ERROR, "decode FP16 FC2 returned " + std::to_string(result));
+    }
+    apxinf::framework::check_cuda(cudaGetLastError());
+    return;
+  }
   if (short_store) {
     result = apxinf_moe_short_fc2_sm110a(
         fc1_fp4, bindings.fc2_weight, fc1_sf, bindings.fc2_scales, fc2_output,
@@ -817,6 +844,20 @@ void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
         properties.multiProcessorCount, stream);
     if (result != 0) {
       throw Failure(APXINF_STATUS_PROVIDER_ERROR, "short FP16 FC2 returned " + std::to_string(result));
+    }
+    apxinf::framework::check_cuda(cudaGetLastError());
+    return;
+  }
+  if (private_scatter && properties.sharedMemPerBlockOptin >= 217 * 1024 &&
+      aligned(permutation) && aligned(fc1_fp4) && aligned(fc1_sf) &&
+      aligned(bindings.fc2_weight) && aligned(bindings.fc2_scales) && aligned(fc2_output)) {
+    result = apxinf_moe_long_fc2_sm110a(
+        bindings.expert_ids, routes, fc1_fp4, bindings.fc2_weight, fc1_sf, bindings.fc2_scales,
+        fc2_output, bindings.fc2_alpha, bindings.down_input_scale, tile_group, tile_limit,
+        permutation, num_tiles, bindings.expert_weights, layout.permuted_m,
+        properties.multiProcessorCount, stream);
+    if (result != 0) {
+      throw Failure(APXINF_STATUS_PROVIDER_ERROR, "long FP16 FC2 returned " + std::to_string(result));
     }
     apxinf::framework::check_cuda(cudaGetLastError());
     return;
