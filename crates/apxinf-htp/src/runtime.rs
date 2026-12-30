@@ -3,11 +3,12 @@ use crate::{
     plan::{
         compact_convert_chunk, compact_span_bytes, compact_tile_bytes, compact_total_bytes,
         compute_w8a8_meta_pair, encode_cache_header, f16_value, fnv1a_update, graph_layout_hash,
-        q4_min, q4_scale, tile_bytes, tile_convert_chunk, tile_span_bytes, validate_cache_header,
-        w8a8_meta_bytes, ABI, ARGMAX_LOGITS, CACHE_HEADER_BYTES, CACHE_MAX_SHARDS,
-        FUSE_GATE_UP_ENABLE_SHIFT, FUSE_UP_ENABLE_SHIFT, GQA_DISABLE_SHIFT, HMX_DISABLE_SHIFT,
-        KV_BIND_BATCH, KV_SHARD_BASE, MAX_HVX_WORKERS, MAX_SHARD, NO_LOGITS, PROF_READ, PROF_SHIFT,
-        SET_KV_CAP, SET_POS, SHARD_DETACH_BATCH, W8A8_DISABLE_SHIFT, WINDOW_SHIFT, WORKER_SHIFT,
+        progressive_initial_kv_cap, progressive_next_kv_cap, q4_min, q4_scale, tile_bytes,
+        tile_convert_chunk, tile_span_bytes, validate_cache_header, w8a8_meta_bytes, ABI,
+        ARGMAX_LOGITS, CACHE_HEADER_BYTES, CACHE_MAX_SHARDS, FUSE_GATE_UP_ENABLE_SHIFT,
+        FUSE_UP_ENABLE_SHIFT, GQA_DISABLE_SHIFT, HMX_DISABLE_SHIFT, KV_BIND_BATCH, KV_SHARD_BASE,
+        MAX_HVX_WORKERS, MAX_SHARD, NO_LOGITS, PROF_READ, PROF_SHIFT, SET_KV_CAP, SET_POS,
+        SHARD_DETACH_BATCH, W8A8_DISABLE_SHIFT, WINDOW_SHIFT, WORKER_SHIFT,
     },
     Graph, WeightKind, WeightSpan, MAX_BATCH, WIDE_BATCH,
 };
@@ -643,11 +644,7 @@ impl Runtime {
         let kv_uncached =
             std::env::var_os("APXINF_HTP_KV_UNCACHED").as_deref() == Some("1".as_ref());
         let kv_eager = std::env::var_os("APXINF_HTP_KV_EAGER").as_deref() == Some("1".as_ref());
-        let initial_kv_cap = if !kv_eager && graph.capacity > 32768 {
-            32768u32
-        } else {
-            graph.capacity
-        };
+        let initial_kv_cap = progressive_initial_kv_cap(graph.capacity, kv_eager);
         let layer_start = compute_kv_layer_start(graph)?;
         r.kv_caches = graph.caches;
         r.kv_width = graph.kv_width;
@@ -737,7 +734,7 @@ impl Runtime {
         if needed <= self.kv_alloc_cap || self.capacity <= 512 {
             return Ok(());
         }
-        let new_cap = if needed <= 65536 { 65536u32 } else { 131072u32 }.min(self.capacity);
+        let new_cap = progressive_next_kv_cap(self.capacity, needed);
         let copy_bytes = (self.pos as usize)
             .checked_mul(self.kv_width as usize)
             .and_then(|n| n.checked_mul(2))

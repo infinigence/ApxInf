@@ -896,6 +896,30 @@ impl Graph {
     }
 }
 
+/// Choose the initial progressive KV allocation capacity. Avoids a one-time
+/// reallocation right after a 32K prompt when `capacity` only adds modest
+/// generation headroom (`<= 40,960`).
+#[cfg_attr(not(feature = "native"), allow(dead_code))]
+pub(crate) fn progressive_initial_kv_cap(capacity: u32, kv_eager: bool) -> u32 {
+    if !kv_eager && capacity > 40_960 {
+        32_768
+    } else {
+        capacity
+    }
+}
+
+/// Choose the next progressive KV allocation capacity when `needed` exceeds
+/// `kv_alloc_cap`. Avoids stopping at 64K when `capacity` only adds modest
+/// generation headroom (`<= 73,728`).
+#[cfg_attr(not(feature = "native"), allow(dead_code))]
+pub(crate) fn progressive_next_kv_cap(capacity: u32, needed: u32) -> u32 {
+    if needed <= 65_536 && capacity > 73_728 {
+        65_536
+    } else {
+        capacity.min(131_072)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1159,5 +1183,24 @@ mod tests {
             graph_layout_hash(&make(true)),
             graph_layout_hash(&make(false))
         );
+    }
+
+    #[test]
+    fn progressive_kv_cap_avoids_headroom_boundary_realloc() {
+        assert_eq!(progressive_initial_kv_cap(512, false), 512);
+        assert_eq!(progressive_initial_kv_cap(32_768, false), 32_768);
+        assert_eq!(progressive_initial_kv_cap(32_896, false), 32_896);
+        assert_eq!(progressive_initial_kv_cap(33_024, false), 33_024);
+        assert_eq!(progressive_initial_kv_cap(40_960, false), 40_960);
+        assert_eq!(progressive_initial_kv_cap(65_536, false), 32_768);
+        assert_eq!(progressive_initial_kv_cap(65_792, false), 32_768);
+        assert_eq!(progressive_initial_kv_cap(131_072, false), 32_768);
+        assert_eq!(progressive_initial_kv_cap(131_072, true), 131_072);
+
+        assert_eq!(progressive_next_kv_cap(65_536, 32_769), 65_536);
+        assert_eq!(progressive_next_kv_cap(65_792, 32_769), 65_792);
+        assert_eq!(progressive_next_kv_cap(73_728, 65_536), 73_728);
+        assert_eq!(progressive_next_kv_cap(131_072, 32_769), 65_536);
+        assert_eq!(progressive_next_kv_cap(131_072, 65_537), 131_072);
     }
 }
