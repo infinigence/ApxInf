@@ -393,7 +393,9 @@ const ImplementationRegistry& registry(uint32_t semantic) {
        fa2_resource_requirements, one_configuration, prepare_fa2, launch_fa2,
        destroy_fa2},
 #endif
-      {kProviderFa2, 4, 1, "flash-attention-2-packed-gqa-q1to4-v1",
+      // Dense ID 4 already identifies packed QKV. Recipe lookup resolves
+      // the ID before checking layout support. KV-cache has its own registry.
+      {kProviderFa2, 6, 1, "flash-attention-2-packed-gqa-q1to4-v1",
        apxinf::gemm::kDeviceFeatureFa2, true, true, false,
        fa2_packed_gqa_requested, fa2_alignment,
        fa2_packed_gqa_resource_requirements, splitkv_configurations,

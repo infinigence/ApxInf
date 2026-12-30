@@ -35,6 +35,14 @@ fn run_child(stage: &str, operator: &str, directory: &Path) {
         ])
         .env("APXINF_STRICT_RECIPE_TEST_STAGE", stage)
         .env("APXINF_STRICT_RECIPE_TEST_OPERATOR", operator)
+        .env(
+            "APXINF_FA2_PACKED_GQA",
+            if operator.ends_with("-packed-gqa") {
+                "1"
+            } else {
+                "0"
+            },
+        )
         .env("APXINF_STRICT_RECIPE_TEST_DIRECTORY", directory)
         .env(
             "APXINF_REQUIRE_RECIPES",
@@ -47,10 +55,20 @@ fn run_child(stage: &str, operator: &str, directory: &Path) {
 
 #[test]
 fn strict_recipes_preserve_outputs_and_require_restorable_files() {
+    check_recipe_round_trips(&["gemm", "attention"]);
+}
+
+#[test]
+#[ignore = "requires a Thor GPU with FA2 and an isolated recipe directory"]
+fn packed_gqa_dense_and_kv_recipes_round_trip() {
+    check_recipe_round_trips(&["dense-packed-gqa", "kv-packed-gqa"]);
+}
+
+fn check_recipe_round_trips(operators: &[&str]) {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../devlocal/model-microbench/strict-recipes")
         .join(std::process::id().to_string());
-    for operator in ["gemm", "attention"] {
+    for &operator in operators {
         let directory = root.join(operator);
         std::fs::create_dir_all(&directory).unwrap();
         run_child("missing", operator, &directory);
@@ -62,6 +80,19 @@ fn strict_recipes_preserve_outputs_and_require_restorable_files() {
             .collect();
         assert!(!recipes.is_empty(), "tuning did not persist a recipe");
         let original: Vec<_> = recipes.iter().map(|p| std::fs::read(p).unwrap()).collect();
+        // The same tensor geometry selects distinct semantic registries. A
+        // successful fallback or the old dense packed-QKV ID must not pass.
+        if operator.ends_with("-packed-gqa") {
+            assert_eq!(original.len(), 1);
+            let mut lines = std::str::from_utf8(&original[0]).unwrap().lines();
+            assert!(lines.next().unwrap().ends_with("|packed-gqa-q1to4-v1"));
+            let id = if operator == "dense-packed-gqa" {
+                "2 6 1 "
+            } else {
+                "2 4 1 "
+            };
+            assert!(lines.next().unwrap().starts_with(id), "{operator}");
+        }
         run_child("restore", operator, &directory);
         for (path, expected) in recipes.iter().zip(original) {
             assert_eq!(
@@ -97,14 +128,26 @@ fn strict_recipe_child() {
         (output, before, outcome, 64.0f32)
     } else {
         let q = tensor(&ctx, vec![1, 1, 16, 256], false);
-        let k = tensor(&ctx, vec![1, 129, 2, 256], false);
-        let v = tensor(&ctx, vec![1, 129, 2, 256], true);
+        let keys = if operator.ends_with("-packed-gqa") {
+            4097
+        } else {
+            129
+        };
+        let k = tensor(&ctx, vec![1, keys, 2, 256], false);
+        let v = tensor(&ctx, vec![1, keys, 2, 256], true);
         let mut output = tensor(&ctx, vec![1, 1, 16, 256], false);
         let before = bytes(&output);
-        let outcome = ops::kv_cache_attention(
-            &ctx,
-            ops::KvCacheAttentionArgs::new(&q, &k, &v, &mut output),
-        );
+        let outcome = if operator == "dense-packed-gqa" {
+            ops::attention(
+                &ctx,
+                ops::AttentionArgs::new(&q, &k, &v, &mut output).causal(),
+            )
+        } else {
+            ops::kv_cache_attention(
+                &ctx,
+                ops::KvCacheAttentionArgs::new(&q, &k, &v, &mut output),
+            )
+        };
         (output, before, outcome, 1.0f32)
     };
     if stage == "missing" || stage == "corrupt" {
