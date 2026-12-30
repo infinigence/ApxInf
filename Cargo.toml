@@ -5,6 +5,7 @@ members = [
     "crates/apxinf-cpu",
     "crates/apxinf-cuda-new",
     "crates/apxinf-hip",
+    "crates/apxinf-htp",
     "crates/apxinf-dcu",
     "crates/apxinf-maca",
     "crates/apxinf-mlx",
@@ -51,6 +52,8 @@ hip = ["dep:apxinf-hip", "apxinf-model/hip"]
 # Hygon BW uses its own DTK backend.
 dcu = ["apxinf-model/dcu"]
 maca = ["apxinf-model/maca"]
+# Experimental, single-session Qualcomm Hexagon v79 inference on Android.
+android-htp = ["apxinf-model/android-htp"]
 # Optional CPU GEMM acceleration. Requires an installed OpenBLAS library.
 # May be combined with GPU features; OpenBLAS only affects the CPU backend.
 openblas = ["apxinf-cpu/openblas"]

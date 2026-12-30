@@ -22,7 +22,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = { version = "0.10", optional = true }
 
+[target.'cfg(all(target_os = "android", target_arch = "aarch64"))'.dependencies]
+apxinf-htp = { path = "../apxinf-htp", optional = true, features = ["native"] }
+
 [dev-dependencies]
+apxinf-htp = { path = "../apxinf-htp" }
 apxinf-tokenizer = { path = "../apxinf-tokenizer" }
 flate2 = "1"
 tempfile = "3"
@@ -55,6 +59,7 @@ pi05-only = ["cuda"]
 hip = ["dep:apxinf-hip"]
 dcu = ["dep:apxinf-dcu"]
 maca = ["dep:apxinf-maca"]
+android-htp = ["dep:apxinf-htp"]
 
 [[example]]
 name = "pi05_bench"

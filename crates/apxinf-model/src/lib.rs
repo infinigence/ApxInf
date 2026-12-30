@@ -29,6 +29,8 @@ pub mod gr00t;
 pub mod hip_gr00t;
 #[cfg(feature = "hip")]
 pub mod hip_pi05;
+#[cfg(all(feature = "android-htp", target_os = "android", target_arch = "aarch64"))]
+mod htp_minicpm5;
 #[cfg(feature = "dcu")]
 pub mod dcu_pi05;
 #[cfg(feature = "maca")]

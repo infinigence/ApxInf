@@ -1,0 +1,10 @@
+#include "AEEStdDef.idl"
+#include "remote.idl"
+
+interface apxgraph : remote_handle64 {
+    AEEResult prepare(in sequence<octet> plan);
+    AEEResult attach(in long idx, in long fd, in long bytes);
+    AEEResult bind(in long weight, in long idx, in long offset);
+    AEEResult reset();
+    AEEResult run(in sequence<octet> request, rout sequence<octet> response);
+};

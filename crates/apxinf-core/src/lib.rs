@@ -38,6 +38,8 @@ pub enum Device {
     /// A MetaX GPU addressed through MXMACA.
     Maca(usize),
     Metal(usize),
+    /// Qualcomm Hexagon cDSP graph execution (one domain on the phone).
+    Htp,
 }
 
 impl Device {
@@ -58,6 +60,7 @@ impl std::fmt::Display for Device {
             Device::Dcu(id) => write!(f, "dcu:{id}"),
             Device::Maca(id) => write!(f, "maca:{id}"),
             Device::Metal(id) => write!(f, "metal:{id}"),
+            Device::Htp => write!(f, "htp"),
         }
     }
 }
