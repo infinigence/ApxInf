@@ -24,7 +24,7 @@ fn main() {
     }
     let root = PathBuf::from(
         env::var_os("MLX_ROOT")
-            .expect("set MLX_ROOT to the MLX 0.32.3 C++ SDK root (include/ and lib/)"),
+            .expect("set MLX_ROOT to the MLX 0.32.3 or 0.32.5 C++ SDK root (include/ and lib/)"),
     );
     println!("cargo:rerun-if-changed={}", root.join("include/mlx/version.h").display());
     let version = fs::read_to_string(root.join("include/mlx/version.h"))
@@ -37,11 +37,12 @@ fn main() {
                 .flatten()
         })
     };
+    let patch = macro_value("MLX_VERSION_PATCH");
     assert!(
         macro_value("MLX_VERSION_MAJOR") == Some("0")
             && macro_value("MLX_VERSION_MINOR") == Some("32")
-            && macro_value("MLX_VERSION_PATCH") == Some("3"),
-        "apxinf-mlx pins MLX 0.32.3 headers and library"
+            && matches!(patch, Some("3" | "5")),
+        "apxinf-mlx accepts MLX 0.32.3 or 0.32.5 headers and library, got patch {patch:?}"
     );
     assert!(
         root.join("lib/libmlx.dylib").is_file(),
