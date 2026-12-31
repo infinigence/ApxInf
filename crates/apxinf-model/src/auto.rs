@@ -1514,7 +1514,7 @@ mod tests {
 
     #[test]
     fn metal_names_resolve_without_double_prefixes() {
-        for family in ["qwen3", "minicpm5"] {
+        for family in ["qwen3", "minicpm5", "mistral_large5", "nemochonk"] {
             let expected = format!("metal_{family}");
             assert_eq!(metal_registry_name(family), expected);
             assert_eq!(metal_registry_name(&expected), expected);
