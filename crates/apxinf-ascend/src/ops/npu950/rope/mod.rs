@@ -145,8 +145,8 @@ fn get_or_compute_cos_sin(
     // Use session-aware alloc to avoid aclrtMemset during RI capture.
     let cos_buf = crate::runtime::execution::buffer::AscendBuffer::alloc_zeros(cos_bytes_len, ctx.device_id())?;
     let sin_buf = crate::runtime::execution::buffer::AscendBuffer::alloc_zeros(sin_bytes_len, ctx.device_id())?;
-    cos_buf.copy_from_host(&cos_bytes_vec)?;
-    sin_buf.copy_from_host(&sin_bytes_vec)?;
+    cos_buf.copy_host_bytes_blocking(&cos_bytes_vec)?;
+    sin_buf.copy_host_bytes_blocking(&sin_bytes_vec)?;
 
     let cos_ptr = cos_buf.raw_ptr();
     let sin_ptr = sin_buf.raw_ptr();
@@ -167,8 +167,8 @@ fn get_or_compute_cos_sin(
         crate::runtime::execution::buffer::AscendBuffer::alloc_zeros(cos_f32_bytes.len(), ctx.device_id())?;
     let sin_f32_buf =
         crate::runtime::execution::buffer::AscendBuffer::alloc_zeros(sin_f32_bytes.len(), ctx.device_id())?;
-    cos_f32_buf.copy_from_host(cos_f32_bytes)?;
-    sin_f32_buf.copy_from_host(sin_f32_bytes)?;
+    cos_f32_buf.copy_host_bytes_blocking(cos_f32_bytes)?;
+    sin_f32_buf.copy_host_bytes_blocking(sin_f32_bytes)?;
     let cos_f32_ptr = cos_f32_buf.raw_ptr();
     let sin_f32_ptr = sin_f32_buf.raw_ptr();
 
@@ -1020,8 +1020,8 @@ pub(crate) fn get_or_compute_cos_sin_heads(
     let sin_bytes_len = sin_bytes_vec.len();
     let cos_buf = crate::runtime::execution::buffer::AscendBuffer::alloc_zeros(cos_bytes_len, ctx.device_id())?;
     let sin_buf = crate::runtime::execution::buffer::AscendBuffer::alloc_zeros(sin_bytes_len, ctx.device_id())?;
-    cos_buf.copy_from_host(&cos_bytes_vec)?;
-    sin_buf.copy_from_host(&sin_bytes_vec)?;
+    cos_buf.copy_host_bytes_blocking(&cos_bytes_vec)?;
+    sin_buf.copy_host_bytes_blocking(&sin_bytes_vec)?;
     // Butterfly offsets for the RoPE half rotation: within each head the
     // destination element j reads source element (j + head_dim/2) % dim.
     // The offset table is in BYTES; the source here is fp32.
@@ -1036,7 +1036,7 @@ pub(crate) fn get_or_compute_cos_sin_heads(
     let offsets_bytes = bytemuck::cast_slice(&offsets);
     let offset_buf =
         crate::runtime::execution::buffer::AscendBuffer::alloc_zeros(offsets_bytes.len(), ctx.device_id())?;
-    offset_buf.copy_from_host(offsets_bytes)?;
+    offset_buf.copy_host_bytes_blocking(offsets_bytes)?;
     let cos_ptr = cos_buf.raw_ptr();
     let sin_ptr = sin_buf.raw_ptr();
     let offset_ptr = offset_buf.raw_ptr();

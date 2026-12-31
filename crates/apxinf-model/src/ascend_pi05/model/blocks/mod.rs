@@ -76,8 +76,8 @@ impl LiberoBucket {
         for row in mask.chunks_exact_mut(951) {
             row[..valid].fill(0);
         }
-        self.prefix_mask.copy_from_host(&mask)?;
-        self.valid_prefix.copy_from_host(&(valid as u32).to_ne_bytes())?;
+        self.prefix_mask.copy_host_bytes_blocking(&mask)?;
+        self.valid_prefix.copy_host_bytes_blocking(&(valid as u32).to_ne_bytes())?;
         let range = valid * 256..(valid + 50) * 256;
         self.action_rope.upload(&self.cos[range.clone()], &self.sin[range])
     }

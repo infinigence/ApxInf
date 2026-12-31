@@ -25,8 +25,8 @@ impl ReplayRopeTables {
 
     /// Upload a contiguous window from precomputed tables before submitting replay.
     pub fn upload(&self, cos: &[u16], sin: &[u16]) -> Result<()> {
-        self.cos.copy_from_host(bytemuck::cast_slice(cos))?;
-        self.sin.copy_from_host(bytemuck::cast_slice(sin))
+        self.cos.copy_host_bytes_blocking(bytemuck::cast_slice(cos))?;
+        self.sin.copy_host_bytes_blocking(bytemuck::cast_slice(sin))
     }
 
     pub(super) fn pointers(

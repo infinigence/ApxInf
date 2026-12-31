@@ -171,7 +171,7 @@ impl Pi05PreparedInference {
                             bytes.len()
                         )));
                     }
-                    raw.copy_from_host(bytes)?;
+                    raw.copy_host_bytes_blocking(bytes)?;
                     None
                 }
             },
@@ -722,7 +722,7 @@ fn copy_token_ids(buffer: &DeviceBuffer, token_ids: &[u32]) -> Result<()> {
         .iter()
         .flat_map(|value| value.to_ne_bytes())
         .collect::<Vec<_>>();
-    buffer.copy_from_host(&bytes)
+    buffer.copy_host_bytes_blocking(&bytes)
 }
 
 fn normalize_tensor<'a>(
