@@ -8,6 +8,10 @@ mod backend;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 mod causal_conv;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
+mod conv_window;
+#[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
+mod decode_head;
+#[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 mod device_caps;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 mod ffi;
@@ -18,7 +22,7 @@ mod quantized;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 pub use array::{
     clear_cache, load_safetensors, memory_stats, reset_peak_memory, set_cache_limit, Array,
-    Compiled, MemoryStats, MetalKernel, MlxDType, Stream, StreamCounters, TemplateArg,
+    Compiled, MemoryStats, MetalKernel, MlxDType, QuantMode, Stream, StreamCounters, TemplateArg,
 };
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 pub use backend::{greedy_token_arrays, MlxBackend};
@@ -33,6 +37,8 @@ mod gate_swiglu;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 mod gated_delta;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
+mod gated_delta_product;
+#[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 mod half_split_rope;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 mod interleaved_qk_norm_rope;
@@ -43,6 +49,8 @@ mod mpp_gemm;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 mod mrope_rope;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
+mod mxfp4_routed;
+#[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 mod q4_f16;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 mod qk_norm_rope;
@@ -50,3 +58,5 @@ mod qk_norm_rope;
 pub mod signpost;
 #[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
 mod swiglu_gemv;
+#[cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
+mod wide_residual;

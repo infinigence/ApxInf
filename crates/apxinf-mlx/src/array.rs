@@ -91,12 +91,13 @@ pub enum MlxDType {
     I32 = 3,
     U32 = 4,
     Bool = 5,
+    U8 = 6,
 }
 impl MlxDType {
     pub fn size_in_bytes(self) -> usize {
         match self {
             Self::F16 | Self::BF16 => 2,
-            Self::Bool => 1,
+            Self::Bool | Self::U8 => 1,
             _ => 4,
         }
     }
@@ -108,9 +109,20 @@ impl MlxDType {
             3 => Ok(Self::I32),
             4 => Ok(Self::U32),
             5 => Ok(Self::Bool),
+            6 => Ok(Self::U8),
             _ => Err(error("invalid native dtype")),
         }
     }
+}
+
+/// Quantization layout selector passed to MLX quantized matmul and dequantize ops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum QuantMode {
+    Affine = 0,
+    Mxfp8 = 1,
+    Mxfp4 = 2,
+    Nvfp4 = 3,
 }
 
 fn metal_caps(index: i32) -> Result<MetalDeviceCaps> {
@@ -514,6 +526,12 @@ impl Array {
     pub fn less_equal(&self, b: &Self) -> Result<Self> {
         self.binary(26, b)
     }
+    pub fn greater(&self, b: &Self) -> Result<Self> {
+        self.binary(65, b)
+    }
+    pub fn logical_and(&self, b: &Self) -> Result<Self> {
+        self.binary(66, b)
+    }
     pub fn equal(&self, b: &Self) -> Result<Self> {
         self.binary(36, b)
     }
@@ -563,6 +581,11 @@ impl Array {
     }
     pub fn take(&self, indices: &Self, axis: i32) -> Result<Self> {
         self.stream().op(19, &[self, indices], &[axis], &[])
+    }
+    pub fn take_along_axis(&self, indices: &Self, axis: i32) -> Result<Self> {
+        let normalized = normalize_axis(axis, self.shape().len())?;
+        self.stream()
+            .op(64, &[self, indices], &[normalized as i32], &[])
     }
     pub fn slice_update(&self, update: &Self, index: &Self, axes: &[i32]) -> Result<Self> {
         self.stream().op(20, &[self, update, index], axes, &[])
@@ -893,6 +916,15 @@ impl Array {
         let values = own_many(self.stream(), &mut out)?;
         Ok(values.try_into().unwrap())
     }
+    /// Quantize along the last axis into MXFP4 (group_size=32, 4-bit), returning `[weight, scales]`.
+    pub fn quantize_mxfp4(&self) -> Result<[Self; 2]> {
+        let mut out = [std::ptr::null_mut(); 2];
+        check(unsafe {
+            ffi::apx_mlx_quantize_mxfp4(self.stream().raw(), self.raw(), out.as_mut_ptr())
+        })?;
+        let values = own_many(self.stream(), &mut out)?;
+        Ok(values.try_into().unwrap())
+    }
     pub fn quantized_matmul(
         &self,
         weight: &Self,
@@ -902,10 +934,75 @@ impl Array {
         group_size: i32,
         bits: i32,
     ) -> Result<Self> {
+        self.quantized_matmul_with_mode(
+            weight,
+            scales,
+            Some(biases),
+            transpose,
+            group_size,
+            bits,
+            QuantMode::Affine,
+        )
+    }
+    pub fn quantized_matmul_with_mode(
+        &self,
+        weight: &Self,
+        scales: &Self,
+        biases: Option<&Self>,
+        transpose: bool,
+        group_size: i32,
+        bits: i32,
+        mode: QuantMode,
+    ) -> Result<Self> {
+        let mut inputs = vec![self, weight, scales];
+        if let Some(b) = biases {
+            inputs.push(b);
+        }
         self.stream().op(
             31,
-            &[self, weight, scales, biases],
-            &[transpose as i32, group_size, bits],
+            &inputs,
+            &[transpose as i32, group_size, bits, mode as i32],
+            &[],
+        )
+    }
+    /// Gathered quantized matrix multiply (`mx::gather_qmm`), used for routed MoE layers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gather_qmm(
+        &self,
+        weight: &Self,
+        scales: &Self,
+        biases: Option<&Self>,
+        lhs_indices: Option<&Self>,
+        rhs_indices: Option<&Self>,
+        transpose: bool,
+        group_size: i32,
+        bits: i32,
+        mode: QuantMode,
+        sorted_indices: bool,
+    ) -> Result<Self> {
+        let mut inputs = vec![self, weight, scales];
+        if let Some(b) = biases {
+            inputs.push(b);
+        }
+        if let Some(lhs) = lhs_indices {
+            inputs.push(lhs);
+        }
+        if let Some(rhs) = rhs_indices {
+            inputs.push(rhs);
+        }
+        self.stream().op(
+            63,
+            &inputs,
+            &[
+                transpose as i32,
+                group_size,
+                bits,
+                biases.is_some() as i32,
+                lhs_indices.is_some() as i32,
+                rhs_indices.is_some() as i32,
+                mode as i32,
+                sorted_indices as i32,
+            ],
             &[],
         )
     }
@@ -918,8 +1015,22 @@ impl Array {
         group_size: i32,
         bits: i32,
     ) -> Result<Self> {
+        self.dequantize_with_mode(scales, Some(biases), group_size, bits, QuantMode::Affine)
+    }
+    pub fn dequantize_with_mode(
+        &self,
+        scales: &Self,
+        biases: Option<&Self>,
+        group_size: i32,
+        bits: i32,
+        mode: QuantMode,
+    ) -> Result<Self> {
+        let mut inputs = vec![self, scales];
+        if let Some(b) = biases {
+            inputs.push(b);
+        }
         self.stream()
-            .op(39, &[self, scales, biases], &[group_size, bits], &[])
+            .op(39, &inputs, &[group_size, bits, mode as i32], &[])
     }
 }
 fn own_many(stream: &Stream, raw: &mut [ffi::Handle]) -> Result<Vec<Array>> {
@@ -1174,6 +1285,18 @@ impl MetalKernel {
         source: &str,
         header: &str,
     ) -> Result<Self> {
+        Self::new_with_options(stream, name, inputs, outputs, source, header, true)
+    }
+
+    pub fn new_with_options(
+        stream: &Stream,
+        name: &str,
+        inputs: &[&str],
+        outputs: &[&str],
+        source: &str,
+        header: &str,
+        ensure_row_contiguous: bool,
+    ) -> Result<Self> {
         if stream.metal_index().is_none() {
             return Err(error("custom Metal kernels require a Metal stream"));
         }
@@ -1187,7 +1310,7 @@ impl MetalKernel {
         let op: Vec<_> = outs.iter().map(|s| s.as_ptr()).collect();
         let mut raw = std::ptr::null_mut();
         check(unsafe {
-            ffi::apx_mlx_metal_new(
+            ffi::apx_mlx_metal_new_with_options(
                 name.as_ptr(),
                 source.as_ptr(),
                 header.as_ptr(),
@@ -1195,6 +1318,7 @@ impl MetalKernel {
                 ip.len(),
                 op.as_ptr(),
                 op.len(),
+                ensure_row_contiguous as i32,
                 &mut raw,
             )
         })?;

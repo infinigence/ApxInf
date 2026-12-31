@@ -77,6 +77,11 @@ extern "C" {
         bits: i32,
         outputs: *mut Handle,
     ) -> i32;
+    pub fn apx_mlx_quantize_mxfp4(
+        stream: Handle,
+        input: *const c_void,
+        outputs: *mut Handle,
+    ) -> i32;
     pub fn apx_mlx_safetensors_load(
         path: *const c_char,
         out: *mut Handle,
@@ -89,7 +94,7 @@ extern "C" {
         array: *mut Handle,
     ) -> i32;
     pub fn apx_mlx_safetensors_free(loaded: Handle);
-    pub fn apx_mlx_metal_new(
+    pub fn apx_mlx_metal_new_with_options(
         name: *const c_char,
         source: *const c_char,
         header: *const c_char,
@@ -97,6 +102,7 @@ extern "C" {
         input_count: usize,
         outputs: *const *const c_char,
         output_count: usize,
+        ensure_row_contiguous: i32,
         out: *mut Handle,
     ) -> i32;
     pub fn apx_mlx_metal_free(kernel: Handle);
