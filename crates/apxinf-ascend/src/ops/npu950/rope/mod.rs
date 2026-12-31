@@ -9,6 +9,8 @@
 //! re-issuing H2D transfers (forbidden during RI capture).
 
 use std::cell::RefCell;
+#[allow(unused_imports)]
+use std::ffi::c_void;
 
 use apxinf_core::{DType, Device, Error, Result, Shape, Storage, Tensor};
 
@@ -22,6 +24,9 @@ pub enum RopeSemantic {
     SplitQkvRope,
     /// Vision MHA split with optional bias, no rotation.
     SplitQkvBias,
+    /// Split into K/V only, with rotary embedding on K (the action expert's
+    /// shared-score path reads Q from the gate projection instead).
+    SplitKvRope,
 }
 
 pub struct RopeArgs<'a> {
@@ -46,9 +51,13 @@ use std::collections::HashMap;
 struct CosSinEntry {
     cos_ptr: usize,
     sin_ptr: usize,
+    cos_f32_ptr: usize,
+    sin_f32_ptr: usize,
     // Keep device buffers alive
     _cos_buf: crate::runtime::execution::buffer::AscendBuffer,
     _sin_buf: crate::runtime::execution::buffer::AscendBuffer,
+    _cos_f32_buf: crate::runtime::execution::buffer::AscendBuffer,
+    _sin_f32_buf: crate::runtime::execution::buffer::AscendBuffer,
 }
 
 thread_local! {
@@ -142,17 +151,330 @@ fn get_or_compute_cos_sin(
     let cos_ptr = cos_buf.raw_ptr();
     let sin_ptr = sin_buf.raw_ptr();
 
+    // Pre-widened FP32 copies of the exact BF16-rounded tables, for the
+    // fused LM QKV+RoPE epilogue (bf16 -> f32 is an exact high-word expansion).
+    let cos_f32: Vec<f32> = cos_bf16
+        .iter()
+        .map(|&b| f32::from_bits((b as u32) << 16))
+        .collect();
+    let sin_f32: Vec<f32> = sin_bf16
+        .iter()
+        .map(|&b| f32::from_bits((b as u32) << 16))
+        .collect();
+    let cos_f32_bytes: &[u8] = bytemuck::cast_slice(&cos_f32);
+    let sin_f32_bytes: &[u8] = bytemuck::cast_slice(&sin_f32);
+    let cos_f32_buf =
+        crate::runtime::execution::buffer::AscendBuffer::alloc_zeros(cos_f32_bytes.len(), ctx.device_id())?;
+    let sin_f32_buf =
+        crate::runtime::execution::buffer::AscendBuffer::alloc_zeros(sin_f32_bytes.len(), ctx.device_id())?;
+    cos_f32_buf.copy_from_host(cos_f32_bytes)?;
+    sin_f32_buf.copy_from_host(sin_f32_bytes)?;
+    let cos_f32_ptr = cos_f32_buf.raw_ptr();
+    let sin_f32_ptr = sin_f32_buf.raw_ptr();
+
     // Cache the device buffers
     COS_SIN_CACHE.with(|c| {
         c.borrow_mut().insert(key, CosSinEntry {
             cos_ptr,
             sin_ptr,
+            cos_f32_ptr,
+            sin_f32_ptr,
             _cos_buf: cos_buf,
             _sin_buf: sin_buf,
+            _cos_f32_buf: cos_f32_buf,
+            _sin_f32_buf: sin_f32_buf,
         });
     });
 
     Ok((cos_ptr, sin_ptr))
+}
+
+fn get_or_compute_cos_sin_f32(
+    ctx: &AscendNewContext,
+    seq_len: usize,
+    head_dim: usize,
+    theta: f32,
+    position_offset: usize,
+    n_heads: usize,
+) -> Result<(usize, usize)> {
+    let _ = get_or_compute_cos_sin(ctx, seq_len, head_dim, theta, position_offset, n_heads)?;
+    let key = (seq_len, head_dim, theta.to_bits(), position_offset, n_heads);
+    COS_SIN_CACHE.with(|c| {
+        let map = c.borrow();
+        let entry = map.get(&key).unwrap();
+        Ok((entry.cos_f32_ptr, entry.sin_f32_ptr))
+    })
+}
+
+/// Fused LM QKV projection + split + RoPE for the fixed 951-row prefix shape.
+/// Returns Ok(false) when the shapes do not match so the caller keeps the
+/// generic GEMM + split/rope chain.
+#[cfg(feature = "950-bf16")]
+pub fn try_lm_qkv_rope(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    weight: &Tensor,
+    bias: Option<&Tensor>,
+    q: &Tensor,
+    key_cache: &Tensor,
+    value_cache: &Tensor,
+    q_heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    theta: f32,
+    position_offset: usize,
+) -> Result<bool> {
+    let a = input.shape().dims();
+    let b = weight.shape().dims();
+    if !cfg!(any(feature = "950-bf16", feature = "950-fp8", feature = "950-mxfp4"))
+        || bias.is_some()
+        || q_heads != 8
+        || kv_heads != 1
+        || head_dim != 256
+        || position_offset != 0
+        || a != [951, 2048]
+        || b != [2048, 2560]
+        || q.shape().dims() != [951, 8, 256]
+        || input.dtype() != DType::BF16
+        || weight.dtype() != DType::BF16
+        || q.dtype() != DType::BF16
+        || key_cache.dtype() != DType::BF16
+        || value_cache.dtype() != DType::BF16
+        || key_cache.numel() < 951 * 256
+        || value_cache.numel() < 951 * 256
+        || input.device() != Device::Npu(ctx.device_id())
+        || weight.device() != Device::Npu(ctx.device_id())
+        || q.device() != Device::Npu(ctx.device_id())
+        || key_cache.device() != Device::Npu(ctx.device_id())
+        || value_cache.device() != Device::Npu(ctx.device_id())
+    {
+        return Ok(false);
+    }
+    let (cos, sin) = get_or_compute_cos_sin_f32(ctx, 951, 256, theta, position_offset, q_heads)?;
+    // Pack the immutable QKV weight once into the zN layout the MIX kernel reads.
+    let packed = super::gemm::nz_bf16_weight(ctx, weight, super::gemm::WeightVersion::new(1))?;
+    super::fusions::enqueue_lm_qkv_rope(
+        ctx, input, &packed, cos, sin, q, key_cache, value_cache,
+    )?;
+    Ok(true)
+}
+
+/// Fused action QKV projection + bias + split + RoPE into the persistent KV
+/// cache for the fixed 50-row expert shape. Returns Ok(false) when the shapes
+/// do not match so the caller keeps the generic GEMM + split/rope chain.
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "950-bf16")]
+pub fn try_action_qkv_rope(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    weight: &Tensor,
+    bias: &Tensor,
+    q: &Tensor,
+    key_cache: &Tensor,
+    value_cache: &Tensor,
+    q_heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    theta: f32,
+    position_offset: usize,
+    kv_cache_offset: usize,
+) -> Result<bool> {
+    let a = input.shape().dims();
+    let b = weight.shape().dims();
+    if !cfg!(any(feature = "950-bf16", feature = "950-fp8", feature = "950-mxfp4"))
+        || q_heads != 8
+        || kv_heads != 1
+        || head_dim != 256
+        || a != [50, 1024]
+        || b != [1024, 2560]
+        || q.shape().dims() != [50, 8, 256]
+        || bias.shape().dims() != [2560]
+        || input.dtype() != DType::BF16
+        || weight.dtype() != DType::BF16
+        || bias.dtype() != DType::BF16
+        || q.dtype() != DType::BF16
+        || key_cache.dtype() != DType::BF16
+        || value_cache.dtype() != DType::BF16
+        || key_cache.shape().dims().len() != 2
+        || value_cache.shape().dims().len() != 2
+        || key_cache.shape().dims()[1] != 256
+        || value_cache.shape().dims()[1] != 256
+        || key_cache.shape().dims()[0] < kv_cache_offset + 50
+        || value_cache.shape().dims()[0] < kv_cache_offset + 50
+        || input.device() != Device::Npu(ctx.device_id())
+        || weight.device() != Device::Npu(ctx.device_id())
+        || bias.device() != Device::Npu(ctx.device_id())
+        || q.device() != Device::Npu(ctx.device_id())
+        || key_cache.device() != Device::Npu(ctx.device_id())
+        || value_cache.device() != Device::Npu(ctx.device_id())
+    {
+        return Ok(false);
+    }
+    let (cos, sin) = get_or_compute_cos_sin_f32(ctx, 50, 256, theta, position_offset, q_heads)?;
+    let kv_offset_bytes = kv_cache_offset * 256 * DType::BF16.size_in_bytes();
+    let key_ptr = device_ptr(key_cache)? + kv_offset_bytes;
+    let value_ptr = device_ptr(value_cache)? + kv_offset_bytes;
+    // Pack the immutable QKV weight once into the zN layout the MIX kernel reads.
+    let packed = super::gemm::nz_bf16_weight(ctx, weight, super::gemm::WeightVersion::new(1))?;
+    super::fusions::enqueue_action_qkv_rope(
+        ctx, input, &packed, bias, cos, sin, q, key_ptr, value_ptr,
+    )?;
+    Ok(true)
+}
+
+/// Fused deferred post-MLP gated residual + RMS norm into the action QKV
+/// projection + bias + split + RoPE launch. Returns Ok(false) when any shape
+/// or dtype is outside the fixed action-expert contract.
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "950-bf16")]
+pub fn try_action_norm_qkv_rope(
+    ctx: &AscendNewContext,
+    x: &Tensor,
+    residual: &Tensor,
+    gate: &Tensor,
+    norm_weight: &Tensor,
+    hidden: &Tensor,
+    normalized: &Tensor,
+    weight: &Tensor,
+    bias: &Tensor,
+    eps: f32,
+    q: &Tensor,
+    key_cache: &Tensor,
+    value_cache: &Tensor,
+    q_heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    theta: f32,
+    position_offset: usize,
+    kv_cache_offset: usize,
+) -> Result<bool> {
+    let a = x.shape().dims();
+    let b = weight.shape().dims();
+    if !cfg!(any(feature = "950-bf16", feature = "950-fp8", feature = "950-mxfp4"))
+        || q_heads != 8
+        || kv_heads != 1
+        || head_dim != 256
+        || a != [50, 1024]
+        || b != [1024, 2560]
+        || residual.shape().dims() != [50, 1024]
+        || hidden.shape().dims() != [50, 1024]
+        || normalized.shape().dims() != [50, 1024]
+        || gate.shape().numel() != 1024
+        || norm_weight.shape().numel() != 1024
+        || q.shape().dims() != [50, 8, 256]
+        || bias.shape().dims() != [2560]
+        || x.dtype() != DType::BF16
+        || residual.dtype() != DType::BF16
+        || gate.dtype() != DType::BF16
+        || norm_weight.dtype() != DType::BF16
+        || hidden.dtype() != DType::BF16
+        || normalized.dtype() != DType::BF16
+        || weight.dtype() != DType::BF16
+        || bias.dtype() != DType::BF16
+        || q.dtype() != DType::BF16
+        || key_cache.dtype() != DType::BF16
+        || value_cache.dtype() != DType::BF16
+        || key_cache.shape().dims().len() != 2
+        || value_cache.shape().dims().len() != 2
+        || key_cache.shape().dims()[1] != 256
+        || value_cache.shape().dims()[1] != 256
+        || key_cache.shape().dims()[0] < kv_cache_offset + 50
+        || value_cache.shape().dims()[0] < kv_cache_offset + 50
+        || !eps.is_finite()
+        || eps <= 0.0
+        || x.device() != Device::Npu(ctx.device_id())
+        || weight.device() != Device::Npu(ctx.device_id())
+        || bias.device() != Device::Npu(ctx.device_id())
+        || q.device() != Device::Npu(ctx.device_id())
+        || key_cache.device() != Device::Npu(ctx.device_id())
+        || value_cache.device() != Device::Npu(ctx.device_id())
+    {
+        return Ok(false);
+    }
+    let (cos, sin) = get_or_compute_cos_sin_f32(ctx, 50, 256, theta, position_offset, q_heads)?;
+    let kv_offset_bytes = kv_cache_offset * 256 * DType::BF16.size_in_bytes();
+    let key_ptr = device_ptr(key_cache)? + kv_offset_bytes;
+    let value_ptr = device_ptr(value_cache)? + kv_offset_bytes;
+    let packed = super::gemm::nz_bf16_weight(ctx, weight, super::gemm::WeightVersion::new(1))?;
+    super::fusions::enqueue_action_norm_qkv_rope(
+        ctx, normalized, &packed, bias, cos, sin, q, key_ptr, value_ptr,
+        x, residual, gate, norm_weight, hidden, eps,
+    )?;
+    Ok(true)
+}
+
+/// Fused pre-attention RMS norm into the action QKV projection + bias + split
+/// + RoPE launch for the fixed layer-0 shape. Returns Ok(false) when any shape
+/// or dtype is outside the fixed action-expert contract.
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "950-bf16")]
+pub fn try_action_norm_only_qkv_rope(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    norm_weight: &Tensor,
+    normalized: &Tensor,
+    weight: &Tensor,
+    bias: &Tensor,
+    eps: f32,
+    q: &Tensor,
+    key_cache: &Tensor,
+    value_cache: &Tensor,
+    q_heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    theta: f32,
+    position_offset: usize,
+    kv_cache_offset: usize,
+) -> Result<bool> {
+    let a = input.shape().dims();
+    let b = weight.shape().dims();
+    if !cfg!(any(feature = "950-bf16", feature = "950-fp8", feature = "950-mxfp4"))
+        || q_heads != 8
+        || kv_heads != 1
+        || head_dim != 256
+        || a != [50, 1024]
+        || b != [1024, 2560]
+        || normalized.shape().dims() != [50, 1024]
+        || norm_weight.shape().numel() != 1024
+        || q.shape().dims() != [50, 8, 256]
+        || bias.shape().dims() != [2560]
+        || input.dtype() != DType::BF16
+        || norm_weight.dtype() != DType::BF16
+        || normalized.dtype() != DType::BF16
+        || weight.dtype() != DType::BF16
+        || bias.dtype() != DType::BF16
+        || q.dtype() != DType::BF16
+        || key_cache.dtype() != DType::BF16
+        || value_cache.dtype() != DType::BF16
+        || key_cache.shape().dims().len() != 2
+        || value_cache.shape().dims().len() != 2
+        || key_cache.shape().dims()[1] != 256
+        || value_cache.shape().dims()[1] != 256
+        || key_cache.shape().dims()[0] < kv_cache_offset + 50
+        || value_cache.shape().dims()[0] < kv_cache_offset + 50
+        || !eps.is_finite()
+        || eps <= 0.0
+        || input.device() != Device::Npu(ctx.device_id())
+        || norm_weight.device() != Device::Npu(ctx.device_id())
+        || normalized.device() != Device::Npu(ctx.device_id())
+        || weight.device() != Device::Npu(ctx.device_id())
+        || bias.device() != Device::Npu(ctx.device_id())
+        || q.device() != Device::Npu(ctx.device_id())
+        || key_cache.device() != Device::Npu(ctx.device_id())
+        || value_cache.device() != Device::Npu(ctx.device_id())
+    {
+        return Ok(false);
+    }
+    let (cos, sin) = get_or_compute_cos_sin_f32(ctx, 50, 256, theta, position_offset, q_heads)?;
+    let kv_offset_bytes = kv_cache_offset * 256 * DType::BF16.size_in_bytes();
+    let key_ptr = device_ptr(key_cache)? + kv_offset_bytes;
+    let value_ptr = device_ptr(value_cache)? + kv_offset_bytes;
+    let packed = super::gemm::nz_bf16_weight(ctx, weight, super::gemm::WeightVersion::new(1))?;
+    super::fusions::enqueue_action_norm_only_qkv_rope(
+        ctx, normalized, &packed, bias, cos, sin, q, key_ptr, value_ptr,
+        input, norm_weight, eps,
+    )?;
+    Ok(true)
 }
 
 // ── Implementation ────────────────────────────────────────────────────
@@ -197,7 +519,7 @@ pub fn rope(ctx: &AscendNewContext, args: RopeArgs<'_>) -> Result<()> {
     let k_out_ptr = k_out_base + kv_offset_bytes;
     let v_out_ptr = v_out_base + kv_offset_bytes;
 
-    #[cfg(feature = "950-bf16")]
+    #[cfg(any(feature = "950-bf16", feature = "950-fp8", feature = "950-mxfp4"))]
     if args.semantic == RopeSemantic::SplitQkvRope && args.bias.is_none()
         && super::fusions::experiment_flag("l_rope_v2")
         && super::fusions::supports_rope_v2(ctx, &args)
@@ -206,8 +528,33 @@ pub fn rope(ctx: &AscendNewContext, args: RopeArgs<'_>) -> Result<()> {
         super::fusions::enqueue_rope_v2(ctx, &args, cos, sin)?;
         return Ok(());
     }
-    #[cfg(feature = "950-bf16")]
-    if args.semantic == RopeSemantic::SplitQkvRope && args.bias.is_none()
+    // CatLASS SplitQkv+RoPE for the multi-row language prefix: one AIC/AIV
+    // kernel does the QKV split, the RoPE rotation and the KV-cache scatter.
+    // Gated on `rows > 64` because the fused kernel targets the prefill shape;
+    // the single-row decode step keeps the vector `enqueue_rope` below.
+    #[cfg(all(apxinf_catlass_gemm, feature = "950-mxfp4"))]
+    if args.semantic == RopeSemantic::SplitQkvRope
+        && args.bias.is_none()
+        && args.qkv.shape().dims().first().copied().unwrap_or(0) > 64
+        && super::fusions::supports_rope(ctx, &args)
+    {
+        let (cos, sin) = get_or_compute_cos_sin(
+            ctx, seq_len, head_dim, args.theta, args.position_offset, q_heads,
+        )?;
+        if super::fusions::try_language_qkv_rope(ctx, &args, cos, sin)? {
+            return Ok(());
+        }
+    }
+    // `SplitKvRope` is the last-language-layer KV-only variant of the same
+    // fused split+rotate kernel, so it shares this branch. Testing only for
+    // `SplitQkvRope` here silently pushes that one layer onto the
+    // SplitWithSize + per-half RoPE fallback.
+    let fused_split = matches!(
+        args.semantic,
+        RopeSemantic::SplitQkvRope | RopeSemantic::SplitKvRope
+    );
+    #[cfg(any(feature = "950-bf16", feature = "950-fp8", feature = "950-mxfp4"))]
+    if fused_split && args.bias.is_none()
         && super::fusions::supports_rope(ctx, &args)
     {
         let (cos,sin) = get_or_compute_cos_sin(ctx, seq_len, head_dim, args.theta, args.position_offset, q_heads)?;
@@ -215,7 +562,7 @@ pub fn rope(ctx: &AscendNewContext, args: RopeArgs<'_>) -> Result<()> {
         return Ok(());
     }
     // Vision split+bias: one vector pass replaces SplitWithSize + 3 bias Adds.
-    #[cfg(feature = "950-bf16")]
+    #[cfg(any(feature = "950-bf16", feature = "950-fp8", feature = "950-mxfp4"))]
     if args.semantic == RopeSemantic::SplitQkvBias
         && super::fusions::experiment_flag("v_qkv_bias")
         && super::fusions::experiment_flag("v_qkv_bias_v2")
@@ -224,7 +571,7 @@ pub fn rope(ctx: &AscendNewContext, args: RopeArgs<'_>) -> Result<()> {
         super::fusions::enqueue_qkv_bias_v2(ctx, &args)?;
         return Ok(());
     }
-    #[cfg(feature = "950-bf16")]
+    #[cfg(any(feature = "950-bf16", feature = "950-fp8", feature = "950-mxfp4"))]
     if args.semantic == RopeSemantic::SplitQkvBias
         && super::fusions::experiment_flag("v_qkv_bias")
         && super::fusions::supports_qkv_bias(ctx, &args)
@@ -407,5 +754,364 @@ fn add_inplace_2d(
         .map_err(|e| Error::Other(format!("rope add_inplace_2d broadcast: {e}")))
 }
 
-#[cfg(feature = "950-bf16")]
+#[cfg(any(feature = "950-bf16", feature = "950-fp8", feature = "950-mxfp4"))]
 pub(super) mod native;
+
+// Kept from the FP8 entry points: the pointwise prologue reads the shared
+// cos/sin tables through this helper.
+pub(crate) fn cos_sin_pointers(
+    ctx: &AscendNewContext,
+    seq_len: usize,
+    head_dim: usize,
+    theta: f32,
+    position_offset: usize,
+    n_heads: usize,
+) -> Result<(usize, usize)> {
+    get_or_compute_cos_sin(ctx, seq_len, head_dim, theta, position_offset, n_heads)
+}
+
+// ── MXFP4 (950-mxfp4 build) ───────────────────────────────────────────────
+// Gated by `950-mxfp4`: the BF16 and FP8 builds compile none of it.
+
+
+/// Fused action QKV MXFP4 GEMM + bias + split + RoPE + Q pre-scale.
+/// Returns `Ok(None)` when the geometry/backend cannot use the fused kernel
+/// so the caller keeps the existing plain-GEMM + split/rope path.
+#[cfg(all(feature = "950-mxfp4", apxinf_catlass_gemm))]
+#[allow(clippy::too_many_arguments)]
+pub fn action_qkv_mx_split_rope(
+    ctx: &AscendNewContext,
+    a_codes: &Tensor,
+    a_scales: &Tensor,
+    b_codes: &Tensor,
+    b_scales: &Tensor,
+    bias: &Tensor,
+    q_heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    theta: f32,
+    position_offset: usize,
+    key_cache: &Tensor,
+    value_cache: &Tensor,
+    cache_offset: usize,
+    rows: usize,
+    k: usize,
+    n: usize,
+) -> Result<Option<Tensor>> {
+    if rows != 50
+        || q_heads != 8
+        || kv_heads != 1
+        || head_dim != 256
+        || k != 1024
+        || n != 2560
+    {
+        return Ok(None);
+    }
+    let Some(kv_rows) = cache_offset.checked_add(rows) else {
+        return Ok(None);
+    };
+    let kv_elems = kv_rows
+        .checked_mul(kv_heads)
+        .and_then(|v| v.checked_mul(head_dim))
+        .unwrap_or(usize::MAX);
+    if key_cache.numel() < kv_elems || value_cache.numel() < kv_elems {
+        return Ok(None);
+    }
+    let (cos, sin, _offsets) = get_or_compute_cos_sin_heads(
+        ctx,
+        rows,
+        head_dim,
+        theta,
+        position_offset,
+        1,
+    )?;
+    let mut q = ctx.allocate_output(
+        Shape::new(vec![rows, q_heads, head_dim]),
+        DType::BF16,
+    )?;
+    let kv_offset_bytes = cache_offset * kv_heads * head_dim * 2;
+    let k_ptr = device_ptr(key_cache)? + kv_offset_bytes;
+    let v_ptr = device_ptr(value_cache)? + kv_offset_bytes;
+    if super::fusions::action_qkv_mx_split_rope(
+        ctx,
+        a_codes,
+        a_scales,
+        b_codes,
+        b_scales,
+        bias,
+        cos,
+        sin,
+        &q,
+        k_ptr,
+        v_ptr,
+        rows,
+        k,
+        n,
+    )? {
+        return Ok(Some(q));
+    }
+    Ok(None)
+}
+
+
+/// Fused language-prefix MXFP4 QKV GEMM + split + RoPE. Returns `Ok(None)`
+/// when the shape/kernel is unavailable so the caller keeps the split path.
+#[cfg(all(feature = "950-mxfp4", apxinf_catlass_gemm))]
+#[allow(clippy::too_many_arguments)]
+pub fn language_qkv_split_rope_mx(
+    ctx: &AscendNewContext,
+    a_codes: &Tensor,
+    a_scales: &Tensor,
+    w_codes: &Tensor,
+    w_scales: &Tensor,
+    q_heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    theta: f32,
+    position_offset: usize,
+    key_cache: &Tensor,
+    value_cache: &Tensor,
+    cache_offset: usize,
+    rows: usize,
+    k: usize,
+    n: usize,
+) -> Result<Option<Tensor>> {
+    if rows < 128
+        || q_heads != 8
+        || kv_heads != 1
+        || head_dim != 256
+        || k != 2048
+        || n != 2560
+    {
+        return Ok(None);
+    }
+    let Some(kv_rows) = cache_offset.checked_add(rows) else {
+        return Ok(None);
+    };
+    let kv_elems = kv_rows
+        .checked_mul(kv_heads)
+        .and_then(|v| v.checked_mul(head_dim))
+        .unwrap_or(usize::MAX);
+    if key_cache.numel() < kv_elems || value_cache.numel() < kv_elems {
+        return Ok(None);
+    }
+    let (cos, sin) = get_or_compute_cos_sin(
+        ctx, rows, head_dim, theta, position_offset, q_heads,
+    )?;
+    let mut q = ctx.allocate_output(Shape::new(vec![rows, q_heads, head_dim]), DType::BF16)?;
+    let kv_offset_bytes = cache_offset * kv_heads * head_dim * 2;
+    let k_ptr = device_ptr(key_cache)? + kv_offset_bytes;
+    let v_ptr = device_ptr(value_cache)? + kv_offset_bytes;
+    if super::fusions::try_language_qkv_mx_split_rope(
+        ctx, a_codes, a_scales, w_codes, w_scales, cos, sin,
+        &q, k_ptr, v_ptr, rows, k, n,
+    )? {
+        return Ok(Some(q));
+    }
+    Ok(None)
+}
+
+// ── MXFP4 helper (950-mxfp4 build) ──
+
+// ── Head-replicated cos/sin tables for the fused Catlass SplitQkv+RoPE ──
+
+struct CosSinHeadsEntry {
+    cos_ptr: usize,
+    sin_ptr: usize,
+    /// Byte-offset table for the fused SplitQkv+RoPE butterfly gather.
+    offset_ptr: usize,
+    // Keep device buffers alive
+    _cos_buf: crate::runtime::execution::buffer::AscendBuffer,
+    _sin_buf: crate::runtime::execution::buffer::AscendBuffer,
+    _offset_buf: crate::runtime::execution::buffer::AscendBuffer,
+}
+
+thread_local! {
+    /// Same tables replicated across `n_heads` for the fused SplitQkv+RoPE
+    /// kernel, so RoPE cos/sin multiply is one vector op over all heads.
+    static COS_SIN_HEADS_CACHE: RefCell<HashMap<(usize, usize, u32, usize, usize), CosSinHeadsEntry>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Build BF16 cos/sin tables in HALF layout, replicated `repeat` times per
+/// position row. `negate_sin_second_half` flips the sign bit of the second
+/// half, matching the fused kernel's butterfly rotation contract.
+///
+/// Ported unchanged from the model-opt-loop best stack (`a/best` l3/ops/rope.rs).
+fn build_cos_sin_bf16(
+    seq_len: usize,
+    head_dim: usize,
+    theta: f32,
+    position_offset: usize,
+    repeat: usize,
+    negate_sin_second_half: bool,
+) -> (Vec<u8>, Vec<u8>) {
+    let half_dim = head_dim / 2;
+    let mut cos_half = Vec::with_capacity(seq_len * half_dim);
+    let mut sin_half = Vec::with_capacity(seq_len * half_dim);
+    for s in 0..seq_len {
+        let pos = (position_offset + s) as f64;
+        for i in 0..half_dim {
+            let freq = (theta as f64).powf(-2.0 * (i as f64) / (head_dim as f64));
+            let angle = pos * freq;
+            cos_half.push(angle.cos() as f32);
+            sin_half.push(angle.sin() as f32);
+        }
+    }
+
+    // Full head_dim row in HALF layout: [c0..c(half-1), c0..c(half-1)].
+    let total_elems = seq_len * head_dim * repeat;
+    let mut cos_bf16: Vec<u16> = Vec::with_capacity(total_elems);
+    let mut sin_bf16: Vec<u16> = Vec::with_capacity(total_elems);
+    for s in 0..seq_len {
+        for _ in 0..repeat {
+            for i in 0..half_dim {
+                let c_bits = cos_half[s * half_dim + i].to_bits();
+                cos_bf16.push((c_bits >> 16) as u16);
+            }
+            for i in 0..half_dim {
+                let c_bits = cos_half[s * half_dim + i].to_bits();
+                cos_bf16.push((c_bits >> 16) as u16);
+            }
+            for i in 0..half_dim {
+                let s_bits = sin_half[s * half_dim + i].to_bits();
+                sin_bf16.push((s_bits >> 16) as u16);
+            }
+            for i in 0..half_dim {
+                let s_bits = sin_half[s * half_dim + i].to_bits();
+                let mut encoded = (s_bits >> 16) as u16;
+                if negate_sin_second_half {
+                    encoded ^= 0x8000;
+                }
+                sin_bf16.push(encoded);
+            }
+        }
+    }
+    (
+        bytemuck::cast_slice(&cos_bf16).to_vec(),
+        bytemuck::cast_slice(&sin_bf16).to_vec(),
+    )
+}
+
+/// Head-replicated cos/sin tables for the fused Catlass SplitQkv+RoPE
+/// kernel. Ported unchanged from the model-opt-loop best stack (`a/best`
+/// l3/ops/rope.rs); buffer paths adapted to this crate's runtime module.
+pub(crate) fn get_or_compute_cos_sin_heads(
+    ctx: &AscendNewContext,
+    seq_len: usize,
+    head_dim: usize,
+    theta: f32,
+    position_offset: usize,
+    n_heads: usize,
+) -> Result<(usize, usize, usize)> {
+    let key = (seq_len, head_dim, theta.to_bits(), position_offset, n_heads);
+    let cached = COS_SIN_HEADS_CACHE.with(|c| c.borrow().contains_key(&key));
+    if cached {
+        return COS_SIN_HEADS_CACHE.with(|c| {
+            let map = c.borrow();
+            let entry = map.get(&key).unwrap();
+            Ok((entry.cos_ptr, entry.sin_ptr, entry.offset_ptr))
+        });
+    }
+
+    let (cos_bytes_vec, sin_bytes_vec) =
+        build_cos_sin_bf16(seq_len, head_dim, theta, position_offset, n_heads, true);
+    let cos_bytes_len = cos_bytes_vec.len();
+    let sin_bytes_len = sin_bytes_vec.len();
+    let cos_buf = crate::runtime::execution::buffer::AscendBuffer::alloc_zeros(cos_bytes_len, ctx.device_id())?;
+    let sin_buf = crate::runtime::execution::buffer::AscendBuffer::alloc_zeros(sin_bytes_len, ctx.device_id())?;
+    cos_buf.copy_from_host(&cos_bytes_vec)?;
+    sin_buf.copy_from_host(&sin_bytes_vec)?;
+    // Butterfly offsets for the RoPE half rotation: within each head the
+    // destination element j reads source element (j + head_dim/2) % dim.
+    // The offset table is in BYTES; the source here is fp32.
+    let half_dim = head_dim / 2;
+    let elem_bytes = std::mem::size_of::<f32>();
+    let mut offsets: Vec<u32> = Vec::with_capacity(n_heads * head_dim);
+    for h in 0..n_heads {
+        for j in 0..head_dim {
+            offsets.push(((h * head_dim + (j + half_dim) % head_dim) * elem_bytes) as u32);
+        }
+    }
+    let offsets_bytes = bytemuck::cast_slice(&offsets);
+    let offset_buf =
+        crate::runtime::execution::buffer::AscendBuffer::alloc_zeros(offsets_bytes.len(), ctx.device_id())?;
+    offset_buf.copy_from_host(offsets_bytes)?;
+    let cos_ptr = cos_buf.raw_ptr();
+    let sin_ptr = sin_buf.raw_ptr();
+    let offset_ptr = offset_buf.raw_ptr();
+    COS_SIN_HEADS_CACHE.with(|c| {
+        c.borrow_mut().insert(key, CosSinHeadsEntry {
+            cos_ptr,
+            sin_ptr,
+            offset_ptr,
+            _cos_buf: cos_buf,
+            _sin_buf: sin_buf,
+            _offset_buf: offset_buf,
+        });
+    });
+    Ok((cos_ptr, sin_ptr, offset_ptr))
+}
+
+// ── In-place Q/K RoPE for the MXFP4 action path (950-mxfp4 build) ──
+
+/// Apply RoPE in place to already-split contiguous Q `[S, q_heads, D]` and
+/// K `[S, kv_heads, D]` buffers. Used when a fused QKV GEMM has written the
+/// three destinations directly (so no SplitV/RoPE pair is needed).
+pub fn rope_qk_inplace(
+    ctx: &AscendNewContext,
+    q: &Tensor,
+    k: &Tensor,
+    q_heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    theta: f32,
+    position_offset: usize,
+) -> Result<()> {
+    let q_dims = q.shape().dims();
+    let k_dims = k.shape().dims();
+    if q_dims.len() != 3
+        || k_dims.len() != 3
+        || q_dims[1] != q_heads
+        || k_dims[1] != kv_heads
+        || q_dims[2] != head_dim
+        || k_dims[2] != head_dim
+        || q_dims[0] != k_dims[0]
+    {
+        return Err(Error::Other(
+            "PI0.5 BF16 fused RoPE Q/K shape mismatch".into(),
+        ));
+    }
+    let seq_len = q_dims[0];
+    let dtype = q.dtype();
+    let (cos_ptr, sin_ptr) = get_or_compute_cos_sin(
+        ctx, seq_len, head_dim, theta, position_offset, q_heads,
+    )?;
+    let cos_shape = Shape::new(vec![seq_len, 1, head_dim]);
+    let sin_shape = Shape::new(vec![seq_len, 1, head_dim]);
+    let q_shape = Shape::new(vec![seq_len, q_heads, head_dim]);
+    let k_shape = Shape::new(vec![seq_len, kv_heads, head_dim]);
+    let acl_q = crate::runtime::acl_tensor::AclTensor::from_device(device_ptr(q)?, &q_shape, dtype);
+    let acl_k = crate::runtime::acl_tensor::AclTensor::from_device(device_ptr(k)?, &k_shape, dtype);
+    let acl_cos = crate::runtime::acl_tensor::AclTensor::from_device(cos_ptr, &cos_shape, dtype);
+    let acl_sin = crate::runtime::acl_tensor::AclTensor::from_device(sin_ptr, &sin_shape, dtype);
+    crate::runtime::acl_tensor::run_op(
+        |ws, exec| unsafe {
+            crate::runtime::ffi::aclnn::aclnnApplyRotaryPosEmbGetWorkspaceSize(
+                acl_q.raw(),
+                acl_k.raw(),
+                acl_cos.raw(),
+                acl_sin.raw(),
+                4,
+                ws,
+                exec,
+            )
+        },
+        |ws, ws_size, exec, s| unsafe {
+            crate::runtime::ffi::aclnn::aclnnApplyRotaryPosEmb(ws, ws_size, exec, s)
+        },
+        ctx.raw_stream(),
+        "aclnnApplyRotaryPosEmb(fused QK)",
+    )
+    .map_err(|e| Error::Other(format!("rope_qk_inplace: {e}")))
+}

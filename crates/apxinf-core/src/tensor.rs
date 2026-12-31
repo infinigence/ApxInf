@@ -207,11 +207,33 @@ impl Tensor {
         Self::from_raw(shape.into(), DType::E2M1Pair, Device::Cpu, data.to_vec())
     }
 
+    /// Create a tensor of E8M0 scale bytes (`exponent + 127`).
+    ///
+    /// `shape` is physical: for MXFP4/MXFP8 operands of logical width `K` the
+    /// scale tensor carries `K/32` bytes per row.
+    pub fn from_e8m0(shape: impl Into<Shape>, data: &[u8]) -> Result<Self> {
+        Self::from_raw(shape.into(), DType::E8M0, Device::Cpu, data.to_vec())
+    }
+
     /// Create a tensor containing signed INT32 values.
     pub fn from_i32(shape: impl Into<Shape>, data: &[i32]) -> Result<Self> {
         Self::from_raw(
             shape.into(),
             DType::I32,
+            Device::Cpu,
+            bytemuck::cast_slice(data).to_vec(),
+        )
+    }
+
+    /// Create a tensor containing INT64 values.
+    ///
+    /// Used by the offline FP8 cast-only recipe: `aclnnQuantMatmulV4` takes the
+    /// per-channel weight scale in the `npu_trans_quant_param` bit layout when
+    /// no per-token scale is supplied, stored here as raw INT64 words.
+    pub fn from_i64(shape: impl Into<Shape>, data: &[i64]) -> Result<Self> {
+        Self::from_raw(
+            shape.into(),
+            DType::I64,
             Device::Cpu,
             bytemuck::cast_slice(data).to_vec(),
         )
@@ -307,9 +329,22 @@ impl Tensor {
         Ok(self.storage.as_cpu().unwrap())
     }
 
+    /// Raw E8M0 scale bytes (`exponent + 127`, one per 32-element block).
+    pub fn as_e8m0(&self) -> Result<&[u8]> {
+        self.ensure_cpu()?;
+        self.ensure_dtype(DType::E8M0)?;
+        Ok(self.storage.as_cpu().unwrap())
+    }
+
     pub fn as_i32(&self) -> Result<&[i32]> {
         self.ensure_cpu()?;
         self.ensure_dtype(DType::I32)?;
+        Ok(bytemuck::cast_slice(self.storage.as_cpu().unwrap()))
+    }
+
+    pub fn as_i64(&self) -> Result<&[i64]> {
+        self.ensure_cpu()?;
+        self.ensure_dtype(DType::I64)?;
         Ok(bytemuck::cast_slice(self.storage.as_cpu().unwrap()))
     }
 
@@ -327,8 +362,14 @@ impl Tensor {
                 "raw INT8 conversion requires an explicit quantization scale".into(),
             )),
             DType::I32 => Ok(self.as_i32()?.iter().map(|&x| x as f32).collect()),
+            DType::I64 => Err(Error::Other(
+                "raw INT64 conversion requires an explicit decode".into(),
+            )),
             DType::E2M1Pair => Err(Error::Other(
                 "raw FP4 conversion requires explicit block scales".into(),
+            )),
+            DType::E8M0 => Err(Error::Other(
+                "raw E8M0 conversion requires an exponent decode".into(),
             )),
         }
     }

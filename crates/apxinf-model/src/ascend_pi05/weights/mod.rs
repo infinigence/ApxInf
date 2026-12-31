@@ -1,19 +1,26 @@
 //! Ascend device weights for PI0.5.
 //!
-//! BF16 residual storage with optional Selective-99 INT8 projections.
+//! BF16 residual storage with optional Selective-99 INT8 projections, or the
+//! offline FP8 (`fp8-mixed6`) recipe.
 
 #[cfg(not(feature = "ascend-910b-bf16"))]
 mod bf16;
 #[cfg(feature = "ascend-910b-bf16")]
 #[path = "bf16_packed.rs"]
 mod bf16;
+#[cfg(not(feature = "ascend-910b-bf16"))]
+mod fp8_static;
 mod fp8_static_calibration;
 mod host;
-#[cfg(feature = "ascend-910b-selective-int8")]
+#[cfg(not(feature = "ascend-910b-bf16"))]
 mod int8_dynamic;
+#[cfg(feature = "ascend-950-mxfp4")]
+mod mxfp4;
 mod packing;
 
 pub use bf16::*;
+#[cfg(not(feature = "ascend-910b-bf16"))]
+pub use fp8_static::*;
 pub use fp8_static_calibration::*;
 pub use host::*;
 pub use packing::*;

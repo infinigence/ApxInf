@@ -5,3 +5,4 @@ crates/apxinf-cuda/kernels/cutlass/tools/** whitespace=-trailing-space,-space-be
 crates/apxinf-cuda-new/native/kernels/cutlass/fmha/** whitespace=-trailing-space,-space-before-tab
 crates/apxinf-cuda-new/native/kernels/cutlass/include/** whitespace=-trailing-space,-space-before-tab
 crates/apxinf-cuda-new/native/kernels/cutlass/tools/** whitespace=-trailing-space,-space-before-tab
+/crates/apxinf-ascend/src/ops/npu950/fusions/native/bf16/third_party/catlass-patches/*.patch -whitespace

@@ -7,7 +7,7 @@ pub mod attention;
 pub mod cache;
 pub mod gather;
 pub mod gemm;
-#[cfg(feature = "950-bf16")]
+#[cfg(any(feature = "950-bf16", feature = "950-fp8", feature = "950-mxfp4"))]
 pub(crate) mod fusions;
 pub mod norm;
 pub mod pointwise;
@@ -21,7 +21,7 @@ pub use crate::runtime::execution::workspace::{with_session, prepare_with_sessio
 ///
 /// `APXINF_950_NONGEMM=1` arms the non-GEMM candidates; each candidate can
 /// still be disabled with its own `APXINF_950_*` variable set to "0".
-#[cfg(feature = "950-bf16")]
+#[cfg(any(feature = "950-bf16", feature = "950-fp8", feature = "950-mxfp4"))]
 pub fn experiment_flag(name: &str) -> bool {
     fusions::experiment_flag(name)
 }
@@ -193,22 +193,75 @@ pub fn aclnn_split_with_size(
 
 // Re-export all op functions and their arg types
 pub use attention::{attention, AttentionArgs, AttentionMask, AttentionPolicy};
+#[cfg(all(feature = "950-mxfp4", apxinf_catlass_gemm))]
+pub use attention::attention_action_mqa_quant;
 pub use cache::{concat_rows, reserve_prefix};
 pub use gather::{gather, GatherArgs, GatherPatchGeometry, GatherSemantic};
 pub use gemm::{
-    gemm, gemm_bias, gemm_geglu, GemmArgs, GemmBiasArgs, GemmGegluArgs, GemmImpl, GemmPolicy,
+    gemm, gemm_bias, gemm_geglu, GemmArgs, GemmBiasArgs,
+    GemmGegluArgs, GemmImpl, GemmPolicy,
     GemmQuantization, WeightVersion, dynamic_quantize,
 };
+#[cfg(feature = "950-mxfp4")]
+pub use gemm::{
+    add_rms_norm_dynamic_mx_quant, dynamic_mx_quant, gemm_bias_add, gemm_gelu, gemm_mul,
+    gemm_mul_add_rms, gemm_qkv_split, quant_matmul_mx_w4a4, GemmBiasAddArgs, GemmMulAddRmsArgs,
+    GemmMulArgs,
+};
+#[cfg(all(feature = "950-mxfp4", apxinf_catlass_gemm))]
+pub use gemm::gemm_qkv_split_into;
+#[cfg(feature = "950-bf16")]
+pub use gemm::{
+    gemm_bias_gelu, GemmBiasGeluArgs, action_down_geglu_950, action_gate_up_norm_950, action_gate_up_raw_950, action_out_norm_euler_950,
+    action_output_950, language_out_950, lm_down_950, vision_fc1_gelu_norm_950,
+    vision_qkv_split_950, vision_qkv_split_norm_950,
+};
 pub use norm::{
-    ada_gate_residual, ada_gate_residual_rms_norm, adaptive_rms_norm,
+    ada_gate_residual, ada_gate_residual_rms_norm, ada_gate_residual_rms_norm_cast,
+    ada_gate_residual_rms_norm_cast_codes_only,
+    ada_gate_residual_rms_norm_cast_normalized_only, ada_gate_residual_rms_norm_quant,
+    adaptive_rms_norm, adaptive_rms_norm_cast, adaptive_rms_norm_cast_codes_only,
     add_layer_norm, bias_residual, bias_residual_layer_norm, bias_residual_rms_norm,
     bias_then_residual, inplace_add_rms_norm_zero_copy, layer_norm, rms_norm,
     AdaGateResidualArgs, AdaGateResidualRmsNormArgs, AdaptiveRmsNormArgs,
     AddLayerNormArgs, BiasResidualArgs, BiasResidualLayerNormArgs, BiasResidualRmsNormArgs,
     BiasThenResidualArgs, LayerNormArgs, RmsNormArgs,
 };
-pub use pointwise::{bias_gelu, pointwise, PointwiseActivation, PointwiseArgs, PointwiseSemantic};
+#[cfg(feature = "950-bf16")]
+pub use norm::try_gate_residual_rms_norm;
+pub use pointwise::{
+    bias_gelu, expert_gate_up_down_geglu_adarms, expert_gate_up_geglu,
+    expert_gate_up_geglu_adarms, expert_qkv_rope, expert_qkv_rope_adarms,
+    language_gate_up_geglu, language_gate_up_geglu_norm, pointwise, vision_bias_gelu_f8,
+    vision_fc1_gelu_f8, vision_fc1_gelu_norm_f8, vision_qkv_fused, vision_qkv_fused_norm,
+    ExpertGateUpAdarms, PointwiseActivation, PointwiseArgs, PointwiseSemantic,
+};
+// ── MXFP4 (950-mxfp4 build) ───────────────────────────────────────────────
+#[cfg(feature = "950-mxfp4")]
+pub use pointwise::{
+    dit_gate_add_rmsnorm_mx_quant, geglu_mx_quant, vit_fc1_gemm_gelu_mx, vit_gelu_pad_mx_quant,
+};
+#[cfg(all(feature = "950-mxfp4", apxinf_catlass_gemm))]
+pub use pointwise::{action_gateup_geglu_mx, mx_geglu_quant, mx_gemm_add_rmsnorm_quant};
+#[cfg(all(feature = "950-mxfp4", apxinf_catlass_gemm))]
+pub use pointwise::{dit_rmsnorm_mx_quant, language_layer_post_fused, layernorm_mx_quant};
+#[cfg(all(feature = "950-mxfp4", apxinf_catlass_gemm))]
+pub use pointwise::{mx_gemm_gate_norm_quant, mx_gemm_gate_norm_quant_norm, vision_layer_post_fused};
+#[cfg(all(feature = "950-mxfp4", apxinf_catlass_gemm))]
+pub use pointwise::{vision_gemm_layernorm_mx_quant, vision_qkv_split_mx};
+#[cfg(all(feature = "950-mxfp4", apxinf_catlass_gemm))]
+pub use pointwise::{action_layer_fused, ActionLayerFusedOutput};
+#[cfg(all(feature = "950-mxfp4", apxinf_catlass_gemm))]
+pub use pointwise::{LanguageLayerPostFusedOutput, VisionLayerPostFusedOutput};
+#[cfg(feature = "950-mxfp4")]
+pub use pointwise::euler_update;
 pub use rope::{rope, RopeArgs, RopeSemantic};
+#[cfg(all(feature = "950-mxfp4", apxinf_catlass_gemm))]
+pub use rope::{action_qkv_mx_split_rope, language_qkv_split_rope_mx, rope_qk_inplace};
+#[cfg(feature = "950-bf16")]
+pub use rope::{
+    try_action_norm_only_qkv_rope, try_action_norm_qkv_rope, try_action_qkv_rope, try_lm_qkv_rope,
+};
 pub use shape_ops::{transpose, cast, cat, expand, sub, div, clamp};
 
 // ── Legacy raw helpers (torch_npu graph alignment) ─────────────────────
@@ -370,4 +423,72 @@ pub fn aclnn_add(
         "aclnnAdd",
     )
     .map_err(|e| apxinf_core::Error::Other(format!("aclnn_add: {e}")))
+}
+
+// BF16 path helpers: scaled residual add and a dtype-typed scalar multiply;
+// both used by the action prologue before the native kernels take over.
+pub fn aclnn_add_scaled(
+    self_ptr: usize,
+    out_ptr: usize,
+    shape: &apxinf_core::Shape,
+    alpha: impl FnOnce() -> f32,
+    other_ptr: usize,
+    other_shape: &apxinf_core::Shape,
+    dtype: apxinf_core::DType,
+    stream: crate::runtime::ffi::acl::aclrtStream,
+) -> apxinf_core::Result<()> {
+    if shape.numel() == 0 {
+        return Ok(());
+    }
+    let acl_self = crate::runtime::acl_tensor::AclTensor::from_device(self_ptr, shape, dtype);
+    let acl_other = crate::runtime::acl_tensor::AclTensor::from_device(other_ptr, other_shape, dtype);
+    let acl_out = crate::runtime::acl_tensor::AclTensor::from_device(out_ptr, shape, dtype);
+    let acl_alpha = crate::runtime::acl_tensor::AclScalar::f32(alpha());
+    crate::runtime::acl_tensor::run_op(
+        |ws, exec| unsafe {
+            crate::runtime::ffi::aclnn::aclnnAddGetWorkspaceSize(
+                acl_self.raw(),
+                acl_other.raw(),
+                acl_alpha.raw(),
+                acl_out.raw(),
+                ws,
+                exec,
+            )
+        },
+        |ws, ws_size, exec, s| unsafe { crate::runtime::ffi::aclnn::aclnnAdd(ws, ws_size, exec, s) },
+        stream,
+        "aclnnAdd (euler)",
+    )
+    .map_err(|e| apxinf_core::Error::Other(format!("aclnn_add_scaled: {e}")))
+}
+
+pub fn aclnn_muls_with(
+    input_ptr: usize,
+    out_ptr: usize,
+    shape: &apxinf_core::Shape,
+    scalar: impl FnOnce() -> f32,
+    dtype: apxinf_core::DType,
+    stream: crate::runtime::ffi::acl::aclrtStream,
+) -> apxinf_core::Result<()> {
+    if shape.numel() == 0 {
+        return Ok(());
+    }
+    let acl_in = crate::runtime::acl_tensor::AclTensor::from_device(input_ptr, shape, dtype);
+    let acl_out = crate::runtime::acl_tensor::AclTensor::from_device(out_ptr, shape, dtype);
+    let acl_scalar = crate::runtime::acl_tensor::AclScalar::f32(scalar());
+    crate::runtime::acl_tensor::run_op(
+        |ws, exec| unsafe {
+            crate::runtime::ffi::aclnn::aclnnMulsGetWorkspaceSize(
+                acl_in.raw(),
+                acl_scalar.raw(),
+                acl_out.raw(),
+                ws,
+                exec,
+            )
+        },
+        |ws, ws_size, exec, s| unsafe { crate::runtime::ffi::aclnn::aclnnMuls(ws, ws_size, exec, s) },
+        stream,
+        "aclnnMuls",
+    )
+    .map_err(|e| apxinf_core::Error::Other(format!("aclnn_muls: {e}")))
 }

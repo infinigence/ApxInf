@@ -616,7 +616,9 @@ impl AutoModel {
             #[cfg(any(
                 feature = "ascend-910b-bf16",
                 feature = "ascend-910b-selective-int8",
-                feature = "ascend-950-bf16"
+                feature = "ascend-950-bf16",
+                feature = "ascend-950-fp8",
+                feature = "ascend-950-mxfp4"
             ))]
             if matches!(device, Device::Npu(_)) {
                 return crate::ascend_pi05::load(path, device, options);

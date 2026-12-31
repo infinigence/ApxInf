@@ -524,7 +524,7 @@ impl Pi05ModelRunner {
             eprintln!("[apxinf] PI0.5 LIBERO 951 captured {graph_type} graph");
         }
         let capture_elapsed = capture_start.elapsed();
-        let pinned_replay = if PinnedReplay::supported() && !raw_rgb && output.dtype() == DType::BF16 {
+        let pinned_replay = if backend::supports_pinned_replay() && !raw_rgb && output.dtype() == DType::BF16 {
             PinnedReplay::new(
                 inputs.patches.size_in_bytes(),
                 inputs.noise.size_in_bytes(),

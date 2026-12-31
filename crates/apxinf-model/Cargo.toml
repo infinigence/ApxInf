@@ -64,6 +64,8 @@ ascend-runtime = ["dep:apxinf-ascend"]
 ascend-910b-selective-int8 = ["ascend-runtime", "apxinf-ascend/910b-selective-int8"]
 ascend-910b-bf16 = ["ascend-runtime", "apxinf-ascend/910b-bf16"]
 ascend-950-bf16 = ["ascend-runtime", "apxinf-ascend/950-bf16"]
+ascend-950-fp8 = ["ascend-runtime", "apxinf-ascend/950-fp8"]
+ascend-950-mxfp4 = ["ascend-runtime", "apxinf-ascend/950-mxfp4"]
 
 [[example]]
 name = "pi05_bench"

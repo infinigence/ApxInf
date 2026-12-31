@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check Ascend module, chip and operator directory ownership."""
 from pathlib import Path
+import os
 import re
 import sys
 import tomllib
@@ -17,7 +18,7 @@ COMPOSITION = {
     "gemm": {"shape_ops", "fusions"},
     "norm": {"gemm", "fusions"},
     "rope": {"attention", "fusions", "gemm"},
-    "pointwise": {"fusions"},
+    "pointwise": {"fusions", "rope"},
     "fusions": {"attention", "gemm", "norm", "pointwise", "rope", "shape_ops"},
 }
 
@@ -26,9 +27,17 @@ def rust_source(path):
     return re.sub(r"/\*.*?\*/|//[^\n]*", "", path.read_text(), flags=re.S)
 
 
+def provider_files(root):
+    for directory, subdirectories, files in os.walk(root):
+        if Path(directory).name == "third_party":
+            # Pinned CATLASS is an external dependency, not in-tree operator code.
+            subdirectories[:] = [name for name in subdirectories if name != "catlass"]
+        yield from (Path(directory) / name for name in files)
+
+
 def check_native_sources(rust_ops):
     failures = []
-    sources = [path for path in ASCEND.rglob("*") if path.suffix in NATIVE_EXTENSIONS]
+    sources = [path for path in provider_files(ASCEND) if path.suffix in NATIVE_EXTENSIONS]
     private_headers = {path.name for path in sources if path.suffix.startswith(".h")}
     for path in sources:
         if not path.is_relative_to(rust_ops):
@@ -47,7 +56,7 @@ def check_native_sources(rust_ops):
 
     for chip in sorted(CHIPS):
         provider = rust_ops / f"npu{chip}"
-        for path in provider.rglob("*"):
+        for path in provider_files(provider):
             if path.name != "CMakeLists.txt" and path.suffix != ".cmake":
                 continue
             code = re.sub(r"#[^\n]*", "", path.read_text())
@@ -55,8 +64,10 @@ def check_native_sources(rust_ops):
                 failures.append(f"{path.relative_to(ROOT)}: CMake path escapes its chip")
             for name in re.findall(r'[^\s"()]+\.(?:c|cc|cpp|cxx)(?=[\s")]|$)', code):
                 source = Path(name.removeprefix("${CMAKE_CURRENT_LIST_DIR}/"))
-                if (source.is_absolute() or len(source.parts) < 3 or source.parts[1] != "native"
-                        or not (provider / source).is_file()):
+                candidate = path.parent / source
+                parts = candidate.relative_to(provider).parts if not source.is_absolute() else ()
+                if (len(parts) < 3 or parts[1] != "native"
+                        or not candidate.is_file()):
                     failures.append(f"{path.relative_to(ROOT)}: CMake source must be chip-local: {name}")
     return failures
 
@@ -70,6 +81,8 @@ def check_pi05():
         "ascend-910b-selective-int8": "910b-selective-int8",
         "ascend-910b-bf16": "910b-bf16",
         "ascend-950-bf16": "950-bf16",
+        "ascend-950-fp8": "950-fp8",
+        "ascend-950-mxfp4": "950-mxfp4",
     }.items():
         if set(features.get(feature, ())) != {"ascend-runtime", f"apxinf-ascend/{provider}"}:
             failures.append(f"{manifest.relative_to(ROOT)}: {feature} must select its own Ascend provider")
@@ -77,6 +90,8 @@ def check_pi05():
         "selective_int8_910b/mod.rs": 'feature="ascend-910b-selective-int8"',
         "bf16_910b/mod.rs": 'feature="ascend-910b-bf16"',
         "bf16_950/mod.rs": 'feature="ascend-950-bf16"',
+        "fp8_950/mod.rs": 'feature="ascend-950-fp8"',
+        "mxfp4_950/mod.rs": 'feature="ascend-950-mxfp4"',
     }
     if "ascend" in features or (selector.parent / "bf16_cann.rs").exists():
         failures.append("PI0.5 Ascend requires a dedicated build and blocks directory")
@@ -135,7 +150,7 @@ def check_pi05():
         if not in_blocks:
             continue
         if path != selector:
-            if re.search(r"\b(?:bf16_cann|bf16_950|bf16_910b|selective_int8_910b)\b", code):
+            if re.search(r"\b(?:bf16_cann|bf16_950|bf16_910b|selective_int8_910b|fp8_950|mxfp4_950)\b", code):
                 failures.append(f"{path.relative_to(ROOT)}: blocks implementations must be independent")
             # Contracts are in blocks/mod.rs. Backbones may refer to the model
             # module as a Rust visibility scope, but may not call up into it.

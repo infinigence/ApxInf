@@ -44,24 +44,29 @@ provider. A missing provider is reported explicitly.
 | --- | --- | --- |
 | `ascend-910b-bf16` | 910B4-1 packed BF16 kernels | BF16 |
 | `ascend-910b-selective-int8` | 910B native fusions and ACLNN | BF16 and selective INT8 |
-| `ascend-950-bf16` | 950 native fusions and ACLNN | BF16 |
+| `ascend-950-bf16` | 950 native BF16 fusions and ACLNN | `bf16` |
+| `ascend-950-fp8` | 950 FP8 fusions and ACLNN | `fp8_static` |
+| `ascend-950-mxfp4` | 950 CATLASS MX fusions and ACLNN | `mxfp4` |
 
 Select one hardware-specific feature when building Ascend support. The same
 feature names apply to the workspace binary and Python bindings.
 
-The three native PI0.5 builds select independent implementations of
+The five native PI0.5 builds select independent implementations of
 `Blocks` and `PrepareBlocks` in
 [`model/blocks/`](../crates/apxinf-model/src/ascend_pi05/model/blocks/mod.rs).
 `ascend-910b-bf16` selects `bf16_910b/`, `ascend-910b-selective-int8` selects
-`selective_int8_910b/`, and `ascend-950-bf16` selects `bf16_950/`.
+`selective_int8_910b/`, and the three 950 features select `bf16_950/`, `fp8_950/`, and `mxfp4_950/` respectively.
 
-The backend features are `910b-bf16`, `910b-selective-int8`, and
-`950-bf16`. They build `libapxinf_910b_bf16_kernels.a`,
-`libapxinf_910b_selective_int8_kernels.so`, and
-`libapxinf_950_bf16_kernels.so`, respectively. The Selective INT8
-build also supports the existing BF16 workload for compatibility.
-`model_variant=int8_dynamic` explicitly selects quantized weights and
-projections on that build.
+The 950 BF16 and MXFP4 features require pinned CATLASS headers. Run
+`git submodule update --init` before building them in the CANN environment.
+The BF16 and MXFP4 native libraries build from separate CMake projects under
+`npu950/fusions/native/`. FP8 uses the common 950 library and has its own
+weight and graph preparation path.
+
+Select the offline FP8 checkpoint using `model_variant="fp8_static"` or
+the MXFP4 checkpoint using `model_variant="mxfp4"`. The selective INT8 build
+accepts `bf16` and `int8_dynamic`. Denoising solver, step count and starting
+time use the existing PI0.5 load options for all five builds.
 
 The runner owns buffers, capture, replay and transfers. It asks the model for
 a prepared forward and retains it until the graph is destroyed. Blocks own

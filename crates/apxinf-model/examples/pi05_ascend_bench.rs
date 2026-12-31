@@ -25,7 +25,8 @@ use std::time::Instant;
 
 use apxinf_core::{Device, Tensor};
 use apxinf_model::{
-    AutoModel, ExecutionMode, ExecutionPolicy, ImageLayout, LoadOptions, Observation,
+    AscendPi05Overrides, AutoModel, ExecutionMode, ExecutionPolicy, ImageLayout, LoadOptions,
+    Observation,
     PreparationStatus, VisionObservation, VlaRequest,
 };
 use fixtures::{AnyResult, Fixture, Geometry};
@@ -49,7 +50,8 @@ fn main() -> AnyResult<()> {
     let usage = "usage: pi05_ascend_bench <checkpoint> [--token-count T] [--iterations N] \
                  [--warmup N] [--image-input nhwc|patches] [--images-u8 <raw>] \
                  [--token-ids-u32le <raw>] [--noise-bf16-u16le <raw>] \
-                 [--dump-actions-f32 <raw>] [--device N] \
+                 [--dump-actions-f32 <raw>] [--device N] [--model-variant V] \
+                 [--num-flow-steps N] [--denoise-solver euler|ab2] [--flow-start-time F] \
                  [--reference-actions-f32 <raw>] [--max-rel-l2 R] [--max-abs-error A]";
     let checkpoint = args.get(1).filter(|a| !a.starts_with("--")).ok_or(usage)?;
     let token_count: usize = flag("--token-count").map_or(Ok(10), |v| v.parse())?;
@@ -83,9 +85,18 @@ fn main() -> AnyResult<()> {
         source.parent().unwrap_or(Path::new("."))
     };
 
+    // Denoising schedule overrides, mirroring the 910B loader contract: the
+    // solver and the step count are independent fields (no `_ab2_6` variant
+    // suffix), and both take precedence over the checkpoint's `config.json`.
     let options = LoadOptions {
         model_name: Some("pi05".to_owned()),
-        model_variant: Some(flag("--model-variant").unwrap_or_else(|| "bf16".into())),
+        model_variant: flag("--model-variant"),
+        ascend_pi05: AscendPi05Overrides {
+            num_flow_steps: flag("--num-flow-steps").map(|v| v.parse::<usize>()).transpose()?,
+            denoise_solver: flag("--denoise-solver"),
+            flow_start_time: flag("--flow-start-time").map(|v| v.parse::<f32>()).transpose()?,
+            ..AscendPi05Overrides::default()
+        },
         ..LoadOptions::default()
     };
     let started = Instant::now();

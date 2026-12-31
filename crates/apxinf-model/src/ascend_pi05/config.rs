@@ -720,6 +720,8 @@ pub enum ModelVariantChoice {
     Bf16,
     Fp8Static,
     Int8Dynamic,
+    /// MXFP4 W4A4 backbone (`950-mxfp4` build only).
+    Mxfp4,
 }
 impl ModelVariantChoice {
     pub fn as_str(self) -> &'static str {
@@ -728,6 +730,7 @@ impl ModelVariantChoice {
             Self::Bf16 => "bf16",
             Self::Fp8Static => "fp8_static",
             Self::Int8Dynamic => "int8_dynamic",
+            Self::Mxfp4 => "mxfp4",
         }
     }
     pub fn resolve(self, sm: u32, has_fp8_scales: bool) -> Self {
@@ -756,7 +759,8 @@ impl std::str::FromStr for ModelVariantChoice {
         match value {
             "auto" => Ok(Self::Auto), "bf16" => Ok(Self::Bf16),
             "fp8_static" => Ok(Self::Fp8Static), "int8_dynamic" => Ok(Self::Int8Dynamic),
-            _ => Err(apxinf_core::Error::Other(format!("unknown PI0.5 model_variant {value:?}; expected auto, bf16, fp8_static or int8_dynamic"))),
+            "mxfp4" => Ok(Self::Mxfp4),
+            _ => Err(apxinf_core::Error::Other(format!("unknown PI0.5 model_variant {value:?}; expected auto, bf16, fp8_static, int8_dynamic or mxfp4"))),
         }
     }
 }

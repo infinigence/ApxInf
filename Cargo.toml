@@ -57,6 +57,8 @@ musa-mttx = ["musa", "apxinf-musa/mttx"]
 ascend-910b-bf16 = ["apxinf-model/ascend-910b-bf16"]
 ascend-910b-selective-int8 = ["apxinf-model/ascend-910b-selective-int8"]
 ascend-950-bf16 = ["apxinf-model/ascend-950-bf16"]
+ascend-950-fp8 = ["apxinf-model/ascend-950-fp8"]
+ascend-950-mxfp4 = ["apxinf-model/ascend-950-mxfp4"]
 # Optional CPU GEMM acceleration. Requires an installed OpenBLAS library.
 # May be combined with GPU features; OpenBLAS only affects the CPU backend.
 openblas = ["apxinf-cpu/openblas"]

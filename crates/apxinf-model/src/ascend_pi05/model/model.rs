@@ -4,7 +4,7 @@ use super::Bf16Model;
 use super::Pi05Model;
 use crate::ascend_pi05::backend::{self, Context, DeviceBuffer};
 use crate::ascend_pi05::weights::Bf16Weights;
-use crate::ascend_pi05::Pi05Config;
+use crate::ascend_pi05::{ModelVariantChoice, Pi05Config};
 use apxinf_core::{DType, Error, Result, Tensor};
 use std::sync::Arc;
 
@@ -26,14 +26,14 @@ pub(in crate::ascend_pi05) struct ModelVariant {
     model: Bf16Model,
     time_embeddings: Arc<Vec<Tensor>>,
     load_modulation: Option<Arc<Modulation>>,
-    int8: bool,
+    variant: ModelVariantChoice,
 }
 
 impl ModelVariant {
     pub(in crate::ascend_pi05) fn new(
         model: Bf16Model,
         time_embeddings: Arc<Vec<Tensor>>,
-        int8: bool,
+        variant: ModelVariantChoice,
     ) -> Result<Self> {
         let load_modulation = model.blocks.load_modulation(&time_embeddings)?;
         if load_modulation.is_some() {
@@ -43,7 +43,7 @@ impl ModelVariant {
             model,
             time_embeddings,
             load_modulation: load_modulation.map(Arc::new),
-            int8,
+            variant,
         })
     }
 
@@ -51,7 +51,7 @@ impl ModelVariant {
         let config = self.model.config();
         let cuts: &[usize] = if config.language.depth == 18 { &[8, 12, 14, 16] } else { &[9] };
         let tokens = if config.libero_fixed_prefix { 951 } else { config.num_views * config.patches_per_view() + count };
-        (self.int8 && cuts[cuts.len() - 1] < config.language.depth
+        (self.variant == ModelVariantChoice::Int8Dynamic && cuts[cuts.len() - 1] < config.language.depth
             && self.model.blocks.supports_overlap(tokens)).then_some(cuts)
     }
 
@@ -71,7 +71,7 @@ impl ModelVariant {
     }
 
     pub(in crate::ascend_pi05) fn name(&self) -> &'static str {
-        if self.int8 { "int8_dynamic" } else { "bf16" }
+        self.variant.as_str()
     }
 
     pub(in crate::ascend_pi05) fn input_dtype(&self) -> DType {
@@ -140,7 +140,7 @@ impl ModelVariant {
         count: usize,
         noise: &Tensor,
     ) -> Result<std::collections::BTreeMap<String, f32>> {
-        if self.int8 {
+        if self.variant != ModelVariantChoice::Bf16 {
             return Err(Error::Other(
                 "PI0.5 calibration requires model_variant=bf16".into(),
             ));

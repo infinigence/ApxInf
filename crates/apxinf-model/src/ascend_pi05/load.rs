@@ -5,7 +5,7 @@ use super::*;
 use crate::auto::{LoadOptions, LoadedModel, ModelPrecision};
 use apxinf_core::Result;
 use apxinf_core::{Device, Error};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 pub(crate) fn load(
@@ -29,11 +29,7 @@ fn resolve_config(path: &Path, options: &LoadOptions) -> Result<Pi05Config> {
     let config_path = artifact_root(path).join("config.json");
     let mut config = match overrides.config_json.as_deref() {
         Some(raw) => Pi05Config::parse_json(raw)?,
-        None if config_path.is_file() => {
-            let raw = std::fs::read_to_string(&config_path)
-                .map_err(|err| Error::Other(format!("read {}: {err}", config_path.display())))?;
-            Pi05Config::parse_json(&raw)?
-        }
+        None if config_path.is_file() => Pi05Config::from_json_file(&config_path)?,
         None => Pi05Config::default(),
     };
     if let Some(horizon) = overrides.action_horizon {
@@ -74,31 +70,35 @@ fn load_model_runner(
         ));
     }
 
-    let model_variant = options
-        .model_variant
-        .as_deref()
-        .unwrap_or("bf16")
-        .parse::<ModelVariantChoice>()?;
-    let int8 = match model_variant {
-        ModelVariantChoice::Auto | ModelVariantChoice::Bf16 => false,
-        #[cfg(feature = "ascend-910b-selective-int8")]
-        ModelVariantChoice::Int8Dynamic => true,
-        _ => {
-            return Err(Error::Other(
-                "PI0.5 Ascend supports bf16 on all dedicated builds and int8_dynamic on ascend-910b-selective-int8".into(),
-            ))
-        }
+    let default_variant = if cfg!(feature = "ascend-950-mxfp4") {
+        ModelVariantChoice::Mxfp4
+    } else {
+        ModelVariantChoice::Bf16
     };
-    eprintln!(
-        "[apxinf] PI0.5 Ascend model_variant={}",
-        if int8 { "int8_dynamic" } else { "bf16" }
-    );
+    let variant = match options.model_variant.as_deref().unwrap_or("auto").parse()? {
+        ModelVariantChoice::Auto => default_variant,
+        variant => variant,
+    };
+    let supported = match variant {
+        ModelVariantChoice::Bf16 => !cfg!(feature = "ascend-950-mxfp4"),
+        ModelVariantChoice::Int8Dynamic => cfg!(feature = "ascend-910b-selective-int8"),
+        ModelVariantChoice::Fp8Static => cfg!(feature = "ascend-950-fp8"),
+        ModelVariantChoice::Mxfp4 => cfg!(feature = "ascend-950-mxfp4"),
+        ModelVariantChoice::Auto => unreachable!("auto variant resolved"),
+    };
+    if !supported {
+        return Err(Error::Other(format!("PI0.5 Ascend model_variant={} is unavailable in this build", variant.as_str())));
+    }
+    let int8 = variant == ModelVariantChoice::Int8Dynamic;
+    let fp8 = variant == ModelVariantChoice::Fp8Static;
+    let mxfp4 = variant == ModelVariantChoice::Mxfp4;
+    eprintln!("[apxinf] PI0.5 Ascend model_variant={}", variant.as_str());
 
     let synthetic = options.synthetic;
     let gen_start = std::time::Instant::now();
     let host_weights = match synthetic {
         Some(synthetic) => Pi05Weights::synthetic(&config, synthetic.seed)?,
-        None => Pi05Weights::from_safetensors_with_recipe(&config, path, int8)?,
+        None => Pi05Weights::from_safetensors_with_recipe(&config, path, int8, fp8, mxfp4)?,
     };
     eprintln!(
         "[apxinf] host_weights generation: {:.3}s",
@@ -106,10 +106,23 @@ fn load_model_runner(
     );
     backend::reset_h2d_diagnostics();
     let weights_start = std::time::Instant::now();
-    #[cfg(not(feature = "ascend-910b-selective-int8"))]
+    #[cfg(feature = "ascend-910b-bf16")]
     let weights = Arc::new(Bf16Weights::from_host(&host_weights, &backend)?);
-    #[cfg(feature = "ascend-910b-selective-int8")]
-    let weights = Arc::new(if int8 {
+    #[cfg(not(feature = "ascend-910b-bf16"))]
+    let weights = Arc::new(if mxfp4 {
+        #[cfg(feature = "ascend-950-mxfp4")]
+        {
+            Bf16Weights::from_host_mxfp4(&host_weights, &backend)?
+        }
+        #[cfg(not(feature = "ascend-950-mxfp4"))]
+        {
+            return Err(Error::Other(
+                "PI0.5 Ascend model_variant=mxfp4 requires the `ascend-950-mxfp4` build".into(),
+            ));
+        }
+    } else if fp8 {
+        Bf16Weights::from_host_fp8_static(&host_weights, &backend)?
+    } else if int8 {
         Bf16Weights::from_host_selective_int8(&host_weights, &backend)?
     } else {
         Bf16Weights::from_host(&host_weights, &backend)?
@@ -142,7 +155,7 @@ fn load_model_runner(
     backend::print_h2d_diagnostics();
     let model_start = std::time::Instant::now();
     let computation = build_bf16_model(Arc::clone(&backend), Arc::clone(&config), weights)?;
-    let model = ModelVariant::new(computation, time_embeddings, int8)?;
+    let model = ModelVariant::new(computation, time_embeddings, variant)?;
     eprintln!(
         "[apxinf] build_bf16_model: {:.3}s",
         model_start.elapsed().as_secs_f64()

@@ -7,7 +7,7 @@ use crate::runtime::execution::buffer::AscendBuffer;
 
 /// L3 context for Ascend NPU, mirroring `apxinf_cuda_new::CudaContext`.
 pub struct AscendNewContext {
-    #[cfg(any(feature = "910b-selective-int8", feature = "950-bf16"))]
+    #[cfg(any(feature = "910b-selective-int8", feature = "950-bf16", feature = "950-fp8", feature = "950-mxfp4"))]
     #[doc(hidden)]
     pub nz_weights: std::cell::RefCell<
         std::collections::HashMap<(usize, u64, usize, usize, usize, usize, usize), (Tensor, Tensor)>,
@@ -15,10 +15,14 @@ pub struct AscendNewContext {
     pub(super) capture_stream: std::cell::Cell<Option<usize>>,
     device_id: usize,
     inner: std::sync::Arc<std::sync::Mutex<crate::runtime::AscendContext>>,
-    #[cfg(any(feature = "910b-selective-int8", feature = "950-bf16"))]
+    #[cfg(any(feature = "910b-selective-int8", feature = "950-bf16", feature = "950-fp8", feature = "950-mxfp4"))]
     #[doc(hidden)]
     pub packed_weights:
         std::cell::RefCell<std::collections::HashMap<(usize, u64, usize, usize), (Tensor, Tensor)>>,
+    /// Reusable Q/K/V scratch for the fused action attention (MXFP4 build).
+    #[cfg(feature = "950-mxfp4")]
+    #[doc(hidden)]
+    pub action_attn_scratch: std::cell::RefCell<Option<(Tensor, Tensor, Tensor)>>,
 }
 
 impl AscendNewContext {
@@ -30,10 +34,12 @@ impl AscendNewContext {
             capture_stream: std::cell::Cell::new(None),
             device_id,
             inner: std::sync::Arc::new(std::sync::Mutex::new(inner)),
-            #[cfg(any(feature = "910b-selective-int8", feature = "950-bf16"))]
+            #[cfg(any(feature = "910b-selective-int8", feature = "950-bf16", feature = "950-fp8", feature = "950-mxfp4"))]
             packed_weights: Default::default(),
-            #[cfg(any(feature = "910b-selective-int8", feature = "950-bf16"))]
+            #[cfg(any(feature = "910b-selective-int8", feature = "950-bf16", feature = "950-fp8", feature = "950-mxfp4"))]
             nz_weights: Default::default(),
+            #[cfg(feature = "950-mxfp4")]
+            action_attn_scratch: Default::default(),
         })
     }
 

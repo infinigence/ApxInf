@@ -304,6 +304,10 @@ fn parse_dtype(s: &str) -> Option<DType> {
         "F16" => Some(DType::F16),
         "BF16" => Some(DType::BF16),
         "I8" => Some(DType::I8),
+        // INT64-encoded quantization scales: `aclnnQuantMatmulV4` consumes the
+        // FP8 cast-only per-channel weight scale in the `npu_trans_quant_param`
+        // bit layout, which the FP8 checkpoint stores as raw INT64 words.
+        "I64" => Some(DType::I64),
         "F8_E4M3" => Some(DType::F8E4M3),
         // SafeTensors has no sub-byte float dtype, so quantizers that emit
         // packed FP4 store it as U8 with the trailing dimension halved.

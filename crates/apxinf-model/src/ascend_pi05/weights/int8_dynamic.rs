@@ -101,6 +101,9 @@ mod tests {
             &crate::ascend_pi05::Pi05Config::default(),
             original.clone(),
             true,
+            false,
+            None,
+            false,
         )
         .unwrap();
         let mut count = 0;

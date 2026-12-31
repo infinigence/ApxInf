@@ -1,0 +1,246 @@
+--- a/include/catlass/gemm/block/block_mmad_preload_async_with_callback_tla.hpp
++++ b/include/catlass/gemm/block/block_mmad_preload_async_with_callback_tla.hpp
+@@ -130,8 +130,11 @@
+     static_assert(
+         PRELOAD_STAGES <= MIN_L1_STAGES, "PRELOAD_STAGES must not exceed the smaller of L1A_STAGES and L1B_STAGES!");
+ 
++    // Bias shares the L1A event pipeline: the bias GM->L1 copy is attached to
++    // the kL1Idx==0 A load and its L1->BT copy is issued before the kL0Idx==0
++    // A copy, so the existing A-event handshake also orders the bias transfer.
+     static_assert(
+-        (!HAS_BIAS && (L1A_STAGES + L1B_STAGES) <= 8) || (HAS_BIAS && (L1A_STAGES + L1B_STAGES + MIN_L1_STAGES) <= 8),
++        (L1A_STAGES + L1B_STAGES) <= 8,
+         "L1 Buffer overflow: Exceeds the supported range of EVENT(0~7)");
+     static_assert(
+         (!HAS_BIAS && (L0A_STAGES + L0B_STAGES) <= 8) || (HAS_BIAS && (L0A_STAGES + L0B_STAGES) <= 7),
+@@ -194,9 +197,6 @@
+             AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(l0CEventList[i]);
+         }
+         if constexpr (HAS_BIAS) {
+-            for (uint32_t i = 0; i < MIN_L1_STAGES; ++i) {
+-                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BiasEventList[i]);
+-            }
+             AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(L0A_STAGES + L0B_STAGES);
+         }
+     }
+@@ -210,7 +210,7 @@
+         // Check L1TileShape
+         if constexpr (HAS_BIAS) {
+             static constexpr uint32_t BIAS_BUF_SIZE = L0_TILE_N * sizeof(ElementAccumulator);
+-            static constexpr uint32_t L1BIAS_SIZE = L1_TILE_N * MIN_L1_STAGES * sizeof(ElementBias);
++            static constexpr uint32_t L1BIAS_SIZE = L1_TILE_N * sizeof(ElementBias);
+             static_assert(
+                 BIAS_BUF_SIZE <= ArchTag::BIAS_SIZE, "BIAS_BUF_SIZE exceeding the BT space! Reduce L0_TILE_N");
+             static_assert(
+@@ -229,6 +229,9 @@
+ 
+         uint32_t kL1Loop = CeilDiv<L1_TILE_K>(kBlockActual);
+ 
++        uint32_t preCount = preloadedBCount;
++        preloadedBCount = 0;
++
+         uint32_t mL1Actual = mBlockActual;
+         if constexpr (std::is_same_v<ArchTag, Arch::AtlasA2>) {
+             // Avoid using the gemv mode in mmad
+@@ -269,38 +272,37 @@
+             } else {
+                 copyGmToL1A(tensorL1A, tensorTileA);
+             }
+-            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[l1AListId]);
+-            // Load matrix B tile from GM to L1
+-            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[l1BListId]);
+-            auto tensorL1B = tla::MakeTensor(l1BTensorList[l1BListId], L1B_LAYOUT, Arch::PositionL1{});
+-            auto tensorTileB =
+-                GetTile(tensorB, tla::MakeCoord(kL1TileIdx * L1_TILE_K, 0), tla::MakeShape(kL1Actual, nBlockActual));
+-            if constexpr (ENABLE_L1_RESIDENT) {
+-                if (lastAddrB[l1BListId] != tensorTileB.data().GetPhyAddr() ||
+-                    tla::get<0>(tensorTileB.coord()) != lastCoordB[l1BListId].row() ||
+-                    tla::get<1>(tensorTileB.coord()) != lastCoordB[l1BListId].column()) {
+-                    copyGmToL1B(tensorL1B, tensorTileB);
+-                    lastCoordB[l1BListId] =
+-                        MatrixCoord{tla::get<0>(tensorTileB.coord()), tla::get<1>(tensorTileB.coord())};
+-                    lastAddrB[l1BListId] = const_cast<__gm__ typename AscendC::GlobalTensor<ElementB>::PrimType*>(
+-                        tensorTileB.data().GetPhyAddr());
+-                }
+-            } else {
+-                copyGmToL1B(tensorL1B, tensorTileB);
+-            }
+-            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[l1BListId]);
+-
+             if constexpr (HAS_BIAS && !std::is_same_v<TensorBias, EmptyClass>) {
+                 if (kL1Idx == 0) {
+                     using CopyGmToL1Bias = typename TileCopy::template CopyGmToL1Bias<TensorBias>;
+                     CopyGmToL1Bias copyGmToL1Bias;
+-                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BiasEventList[l1BiasListId]);
+-                    auto l1Bias = l1BiasTensor[l1BiasListId].template ReinterpretCast<ElementBias>();
++                    auto l1Bias = l1BiasTensor.template ReinterpretCast<ElementBias>();
+                     auto tensorL1Bias = tla::MakeTensor(l1Bias, L1BIAS_LAYOUT, Arch::PositionL1{});
+                     copyGmToL1Bias(tensorL1Bias, tensorBias);
+-                    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1BiasEventList[l1BiasListId]);
+                 }
+             }
++            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[l1AListId]);
++            // Load matrix B tile from GM to L1 (unless prefetched by PreloadB)
++            if (kL1Idx >= preCount) {
++                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[l1BListId]);
++                auto tensorL1B = tla::MakeTensor(l1BTensorList[l1BListId], L1B_LAYOUT, Arch::PositionL1{});
++                auto tensorTileB =
++                    GetTile(tensorB, tla::MakeCoord(kL1TileIdx * L1_TILE_K, 0), tla::MakeShape(kL1Actual, nBlockActual));
++                if constexpr (ENABLE_L1_RESIDENT) {
++                    if (lastAddrB[l1BListId] != tensorTileB.data().GetPhyAddr() ||
++                        tla::get<0>(tensorTileB.coord()) != lastCoordB[l1BListId].row() ||
++                        tla::get<1>(tensorTileB.coord()) != lastCoordB[l1BListId].column()) {
++                        copyGmToL1B(tensorL1B, tensorTileB);
++                        lastCoordB[l1BListId] =
++                            MatrixCoord{tla::get<0>(tensorTileB.coord()), tla::get<1>(tensorTileB.coord())};
++                        lastAddrB[l1BListId] = const_cast<__gm__ typename AscendC::GlobalTensor<ElementB>::PrimType*>(
++                            tensorTileB.data().GetPhyAddr());
++                    }
++                } else {
++                    copyGmToL1B(tensorL1B, tensorTileB);
++                }
++                AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[l1BListId]);
++            }
+ 
+             // If the number of preload instructions reaches the upper limit, perform an mmad calculation on L1 tile
+             if (preloadCount == PRELOAD_STAGES) {
+@@ -314,7 +316,6 @@
+             auto& l1TileMmadParams = l1TileMmadParamsList[preloadL1TileMmadParamsId];
+             l1TileMmadParams.l1AListId = l1AListId;
+             l1TileMmadParams.l1BListId = l1BListId;
+-            l1TileMmadParams.l1BiasListId = l1BiasListId;
+             l1TileMmadParams.mL1Actual = mL1Actual;
+             l1TileMmadParams.nL1Actual = nL1Actual;
+             l1TileMmadParams.kL1Actual = kL1Actual;
+@@ -336,11 +337,6 @@
+             }
+             l1AListId = (l1AListId + 1 < L1A_STAGES) ? (l1AListId + 1) : 0;
+             l1BListId = (l1BListId + 1 < L1B_STAGES) ? (l1BListId + 1) : 0;
+-            if constexpr (HAS_BIAS && !std::is_same_v<TensorBias, EmptyClass>) {
+-                if (kL1Idx == 0) {
+-                    l1BiasListId = (l1BiasListId + 1 < MIN_L1_STAGES) ? (l1BiasListId + 1) : 0;
+-                }
+-            }
+         }
+     }
+ 
+@@ -354,6 +350,31 @@
+         }
+     }
+ 
++    template <class TensorB>
++    CATLASS_DEVICE void PreloadB(TensorB& tensorB, GemmCoord const& actualShape)
++    {
++        using CopyGmToL1B = typename TileCopy::template CopyGmToL1B<TensorB>;
++        CopyGmToL1B copyGmToL1B;
++        uint32_t kBlockActual = actualShape.k();
++        uint32_t nBlockActual = actualShape.n();
++        uint32_t kL1Loop = CeilDiv<L1_TILE_K>(kBlockActual);
++        uint32_t count = kL1Loop < L1B_STAGES ? kL1Loop : L1B_STAGES;
++        uint32_t slot = l1BListId;
++        for (uint32_t kL1Idx = 0; kL1Idx < count; ++kL1Idx) {
++            uint32_t kL1Actual =
++                (kL1Idx < kL1Loop - 1) ? L1_TILE_K : (kBlockActual - kL1Idx * L1_TILE_K);
++            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[slot]);
++            auto tensorL1B = tla::MakeTensor(l1BTensorList[slot], L1B_LAYOUT, Arch::PositionL1{});
++            auto tensorTileB = GetTile(
++                tensorB, tla::MakeCoord(kL1Idx * L1_TILE_K, 0),
++                tla::MakeShape(kL1Actual, nBlockActual));
++            copyGmToL1B(tensorL1B, tensorTileB);
++            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[slot]);
++            slot = (slot + 1 < L1B_STAGES) ? (slot + 1) : 0;
++        }
++        preloadedBCount = count;
++    }
++
+     // When enabling L1 resident mode, restore the pointer and coordinates that record the last state
+     // to the initial state. if two blockmmad instances need to be consecutively invoked at the kernel layer,
+     // RestoreStatus() must be inserted between them.
+@@ -374,7 +395,6 @@
+     struct L1TileMmadParams {
+         uint32_t l1AListId;
+         uint32_t l1BListId;
+-        uint32_t l1BiasListId;
+         uint32_t mL1Actual;
+         uint32_t nL1Actual;
+         uint32_t kL1Actual;
+@@ -407,13 +427,8 @@
+             l1BEventList[i] = i + L1A_STAGES;
+             AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[i]);
+         }
+-        for (uint32_t i = 0; i < MIN_L1_STAGES; ++i) {
+-            if constexpr (HAS_BIAS) {
+-                l1BiasTensor[i] = resource.l1Buf.template GetBufferByByte<uint8_t>(
+-                    l1BiasOffset + L1_TILE_N * sizeof(ElementBias) * i);
+-                l1BiasEventList[i] = i + L1A_STAGES + L1B_STAGES;
+-                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BiasEventList[i]);
+-            }
++        if constexpr (HAS_BIAS) {
++            l1BiasTensor = resource.l1Buf.template GetBufferByByte<uint8_t>(l1BiasOffset);
+         }
+     }
+ 
+@@ -483,6 +498,18 @@
+             if (kL0Idx == 0) {
+                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[params.l1AListId]);
+             }
++            bool initC = (params.isKLoopFirst && (kL0Idx == 0));
++            if constexpr (HAS_BIAS) {
++                if (params.isNeedAddBias && initC) {
++                    AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(L0A_STAGES + L0B_STAGES);
++                    auto l1Bias = l1BiasTensor.template ReinterpretCast<ElementBias>();
++                    auto tensorL1Bias = tla::MakeTensor(l1Bias, L1BIAS_LAYOUT, Arch::PositionL1{});
++                    auto tensorTileL1Bias = GetTile(tensorL1Bias, tla::MakeCoord(0), tla::MakeShape(params.nL1Actual));
++                    // Load bias to l0 biasTable before the A copy so the A
++                    // event release also covers this bias L1 read.
++                    copyL1ToBT(tensorL0Bias, tensorTileL1Bias);
++                }
++            }
+             copyL1ToL0A(tensorL0A, tensorTileL1A);
+             if (kL0Idx == kL0Loop - 1) {
+                 AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[params.l1AListId]);
+@@ -504,20 +531,6 @@
+                 AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[params.l1BListId]);
+             }
+ 
+-            bool initC = (params.isKLoopFirst && (kL0Idx == 0));
+-            if constexpr (HAS_BIAS) {
+-                if (params.isNeedAddBias && initC) {
+-                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1BiasEventList[params.l1BiasListId]);
+-                    AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(L0A_STAGES + L0B_STAGES);
+-                    auto l1Bias = l1BiasTensor[params.l1BiasListId].template ReinterpretCast<ElementBias>();
+-                    auto tensorL1Bias = tla::MakeTensor(l1Bias, L1BIAS_LAYOUT, Arch::PositionL1{});
+-                    auto tensorTileL1Bias = GetTile(tensorL1Bias, tla::MakeCoord(0), tla::MakeShape(params.nL1Actual));
+-                    // Load bias to l0 biasTable
+-                    copyL1ToBT(tensorL0Bias, tensorTileL1Bias);
+-                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BiasEventList[params.l1BiasListId]);
+-                }
+-            }
+-
+             AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID0);
+             AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID0);
+ 
+@@ -581,7 +594,6 @@
+     int32_t l1BEventList[L1B_STAGES];
+     uint32_t l1AListId{0};
+     uint32_t l1BListId{0};
+-    uint32_t l1BiasListId{0};
+ 
+     AscendC::LocalTensor<ElementA> l0ATensorList[L0A_STAGES];
+     int32_t l0AEventList[L0A_STAGES];
+@@ -595,13 +607,13 @@
+     int32_t l0CEventList[L0C_STAGES_];
+     uint32_t l0CListId{0};
+ 
+-    AscendC::LocalTensor<uint8_t> l1BiasTensor[MIN_L1_STAGES];
+-    int32_t l1BiasEventList[MIN_L1_STAGES];
++    AscendC::LocalTensor<uint8_t> l1BiasTensor;
+     AscendC::LocalTensor<ElementAccumulator> l0BiasTensor;
+ 
+     L1TileMmadParams l1TileMmadParamsList[PRELOAD_STAGES];
+     uint32_t l1TileMmadParamsId{0};
+     uint32_t preloadCount{0};
++    uint32_t preloadedBCount{0};
+ 
+     __gm__ typename AscendC::GlobalTensor<ElementA>::PrimType* lastAddrA[L1A_STAGES];
+     __gm__ typename AscendC::GlobalTensor<ElementB>::PrimType* lastAddrB[L1B_STAGES];

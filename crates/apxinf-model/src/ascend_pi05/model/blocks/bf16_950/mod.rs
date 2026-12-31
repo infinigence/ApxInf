@@ -19,19 +19,20 @@ use crate::ascend_pi05::backend::{
         bias_residual_layer_norm as l3_bias_residual_layer_norm,
         inplace_add_rms_norm_zero_copy as l3_inplace_add_rms_norm_zero_copy,
         bias_residual_rms_norm as l3_bias_residual_rms_norm, gemm as l3_gemm,
-        gemm_bias as l3_gemm_bias, gemm_geglu as l3_gemm_geglu, layer_norm as l3_layer_norm,
+        gemm_bias as l3_gemm_bias, gemm_bias_gelu as l3_gemm_bias_gelu,
+        gemm_geglu as l3_gemm_geglu, layer_norm as l3_layer_norm,
         pointwise as l3_pointwise, rms_norm as l3_rms_norm,
         reserve_prefix as l3_reserve_prefix, rope as l3_rope, AttentionArgs, GatherArgs,
         AdaptiveRmsNormArgs, AddLayerNormArgs, BiasResidualArgs, BiasResidualLayerNormArgs,
         BiasResidualRmsNormArgs, GatherPatchGeometry, GatherSemantic,
-        GemmArgs, GemmBiasArgs, GemmGegluArgs, LayerNormArgs, PointwiseActivation,
+        GemmArgs, GemmBiasArgs, GemmBiasGeluArgs, GemmGegluArgs, LayerNormArgs, PointwiseActivation,
         PointwiseArgs, PointwiseSemantic, RmsNormArgs, RopeArgs, RopeSemantic, WeightVersion,
     },
     Context, DeviceBuffer,
 };
 use apxinf_core::{DType, Error, Result, Shape, Tensor};
 
-use super::{DenoiseHistory, L3Policies, PrepareBlocks, WorkspaceRequirements};
+use super::{DenoiseHistory, L3Policies};
 use crate::ascend_pi05::{
     Bf16DeviceActionLayer, Bf16DeviceLanguageLayer, Bf16DeviceVisionBlock, Bf16LinearWeights,
     GemmaVariantConfig,
@@ -41,6 +42,12 @@ pub struct Bf16LanguageLayerOutput {
     pub hidden: Tensor,
     pub key: Tensor,
     pub value: Tensor,
+    /// Full `[prefix+horizon, kv_width]` persistent cache when the caller
+    /// supplied one; already holds the prefix K/V rows written in place.
+    pub cache_key: Option<Tensor>,
+    pub cache_value: Option<Tensor>,
+    /// Residual+norm for the next layer, produced by one AddRmsNorm.
+    pub next_normalized: Option<Tensor>,
 }
 
 pub struct Bf16ActionLayerOutput {
@@ -91,6 +98,23 @@ struct QkvTensors {
 struct ResidualNormTensors {
     hidden: Tensor,
     normalized: Tensor,
+}
+
+/// Deferred post-MLP residual + LayerNorm for a vision layer: computed by the
+/// next layer's fused QKV kernel prologue instead of a standalone
+/// aclnnAddLayerNorm launch.
+struct VisionPendingNorm {
+    projection: Tensor,
+    proj_bias: Tensor,
+    residual: Tensor,
+    norm_weight: Tensor,
+    norm_bias: Tensor,
+}
+
+struct VisionLayerOutput {
+    hidden: Option<Tensor>,
+    normalized: Option<Tensor>,
+    pending_norm: Option<VisionPendingNorm>,
 }
 
 fn rms_bf16(ctx: &Context, input: &Tensor, weight: &Tensor, eps: f32) -> Result<Tensor> {
@@ -164,11 +188,11 @@ fn add_bf16(ctx: &Context, a: &Tensor, b: &Tensor) -> Result<Tensor> {
 /// Matches torch_npu graph `Muls` op for velocity * dt in euler update.
 fn muls_bf16(ctx: &Context, input: &Tensor, scalar: f32) -> Result<Tensor> {
     let out = ctx.allocate_output(input.shape().clone(), DType::BF16)?;
-    crate::ascend_pi05::backend::ops::aclnn_muls(
+    crate::ascend_pi05::backend::ops::aclnn_muls_with(
         device_ptr_2d(input),
         device_ptr_2d(&out),
         input.shape(),
-        scalar,
+        || scalar,
         DType::BF16,
         ctx.raw_stream(),
     )?;
@@ -231,10 +255,25 @@ fn euler_update_bf16(
     velocity: &Tensor,
     dt: f32,
 ) -> Result<Tensor> {
-    // torch_npu graph: Muls(velocity, dt) -> Add(state, scaled_vel).
-    // Split into 2 ops to match graph op sequence (no fused EulerUpdate).
-    let scaled = muls_bf16(ctx, velocity, dt)?;
-    add_bf16(ctx, state, &scaled)
+    // `state + dt * velocity` in one `aclnnAdd` launch.
+    //
+    // The two-launch form (Muls(velocity, dt) then Add(state, scaled)) rounds
+    // `velocity * dt` to bf16 before the add. Here one op applies the bf16
+    // product of `velocity` and `dt` and adds it to `state` with a single
+    // rounding, which is at least as accurate. The scalar is bound on every
+    // call (see `aclnn_add_scaled`), so a recorded op carries its value.
+    let out = ctx.allocate_output(state.shape().clone(), DType::BF16)?;
+    crate::ascend_pi05::backend::ops::aclnn_add_scaled(
+        device_ptr_2d(state),
+        device_ptr_2d(&out),
+        state.shape(),
+        || dt,
+        device_ptr_2d(velocity),
+        velocity.shape(),
+        DType::BF16,
+        ctx.raw_stream(),
+    )?;
+    Ok(out)
 }
 
 fn add_position_bf16(
@@ -274,8 +313,43 @@ fn gemm_bf16(
         )));
     }
     let mut output = ctx.allocate_output(Shape::new(vec![a[0], b[1]]), DType::BF16)?;
+    #[cfg(feature = "ascend-950-bf16")]
+    if a == [50, 2048]
+        && b == [2048, 1024]
+        && crate::ascend_pi05::backend::ops::action_output_950(
+            ctx, activation, weight, &mut output,
+        )?
+    {
+        return Ok(output);
+    }
+    #[cfg(feature = "ascend-950-bf16")]
+    if a == [951, 2048]
+        && b == [2048, 2048]
+        && crate::ascend_pi05::backend::ops::language_out_950(
+            ctx, activation, weight, &mut output,
+        )?
+    {
+        return Ok(output);
+    }
     let mut args = GemmArgs::new(activation, weight, &mut output);
+    // The action-expert output projection `[50,2048] @ [2048,1024]` is an
+    // immutable weight; marking it immutable lets the 950 GEMM path pack it to
+    // NZ once during warmup and reuse the packed descriptor on every replay.
+    // Expert output (`[2048,1024]`) and both vision MLP projections
+    // (`[1152,4304]` FC1, `[4304,1152]` FC2) are immutable. Marking them lets
+    // the 950 GEMM path pack them to NZ once during warmup and reuse the packed
+    // descriptor on every replay. Round 0011 measured the vision pair ~0.1 ms
+    // faster per inference with no numerics change.
+    if b == [2048, 1024] || b == [1152, 4304] || b == [4304, 1152] {
+        args = args.with_immutable_weight(WeightVersion::new(1));
+    }
     args.policy = policies.gemm.clone();
+    // Bias/activation-free GEMMs run faster through MatMulV3 (`aclnnMm`) than
+    // through the FusedMatMul common kernel on this 950PR: the expert down and
+    // output projections and the LM down projection all measured lower kernel
+    // time with no change in BF16 accumulation. Keep fused lanes where bias or
+    // activation is actually consumed (`gemm_bias`, `gemm_geglu`).
+    args.policy.impl_preference = crate::ascend_pi05::backend::ops::GemmImpl::AclnnMatmul;
     l3_gemm(ctx, args)?;
     Ok(output)
 }
@@ -288,11 +362,18 @@ fn gemm_bf16(
 /// (bitwise-verified against the FusedMatmul path where applicable).
 fn gemm_bf16_matmul(
     ctx: &Context,
+    policies: &L3Policies,
     activation: &Tensor,
     weight: &Tensor,
 ) -> Result<Tensor> {
     let a = activation.shape().dims();
     let b = weight.shape().dims();
+    // The FP8 recipes reach this fold with quantized weights; the forced
+    // MatMulV3 shortcut only applies to a plain BF16 weight, so defer to the
+    // general path (which owns the W8A8/FP8 epilogues) otherwise.
+    if weight.dtype() != DType::BF16 && a.len() == 2 && b.len() == 2 && a[1] == b[1] {
+        return gemm_bf16(ctx, policies, activation, weight);
+    }
     if activation.dtype() != DType::BF16
         || weight.dtype() != DType::BF16
         || a.len() != 2
@@ -344,6 +425,11 @@ fn gemm_bias_bf16(
     }
     let mut output = ctx.allocate_output(Shape::new(vec![a[0], b[1]]), DType::BF16)?;
     let mut gemm = GemmArgs::new(activation, weight, &mut output);
+    // Vision FC1 `[1152,4304]` is immutable; the 950 path packs it to NZ once
+    // during warmup and folds the bias into the `aclnnAddmmWeightNz` epilogue.
+    if b == [1152, 4304] {
+        gemm = gemm.with_immutable_weight(WeightVersion::new(1));
+    }
     gemm.policy = policies.gemm.clone();
     l3_gemm_bias(ctx, GemmBiasArgs { gemm, bias })?;
     Ok(output)
@@ -374,7 +460,81 @@ fn gemm_geglu_bf16(
     let mut gemm = GemmArgs::new(activation, canonical_weight, &mut output)
         .with_immutable_weight(WeightVersion::new(1));
     gemm.policy = policies.gemm.clone();
-    l3_gemm_geglu(ctx, GemmGegluArgs { gemm })?;
+    l3_gemm_geglu(ctx, GemmGegluArgs { gemm, bias: None })?;
+    Ok(output)
+}
+
+/// Fused GEMM + GeGLU with a concatenated gate/up projection bias.
+///
+/// `canonical_weight` columns are `[up | gate]` and `bias` is the matching
+/// `[up_bias | gate_bias]`, so one fused launch computes
+/// `gelu(normed @ gate + gate_bias) * (normed @ up + up_bias)`: the exact
+/// math of the two `gemm_bias` calls plus `gelu` + `mul`, with the bias fused
+/// into the matmul and both halves sharing one kernel.
+fn gemm_geglu_bias_bf16(
+    ctx: &Context,
+    policies: &L3Policies,
+    activation: &Tensor,
+    canonical_weight: &Tensor,
+    bias: &Tensor,
+) -> Result<Tensor> {
+    let a = activation.shape().dims();
+    let b = canonical_weight.shape().dims();
+    if activation.dtype() != DType::BF16
+        || canonical_weight.dtype() != DType::BF16
+        || bias.dtype() != DType::BF16
+        || a.len() != 2
+        || b.len() != 2
+        || a[1] != b[0]
+        || b[1] % 2 != 0
+        || bias.shape().numel() != b[1]
+    {
+        return Err(Error::Other(format!(
+            "PI0.5 BF16 GEMM+GeGLU+bias shape/dtype mismatch: {} {a:?} @ {} {b:?} + {} {:?}",
+            activation.dtype(),
+            canonical_weight.dtype(),
+            bias.dtype(),
+            bias.shape().dims()
+        )));
+    }
+    let mut output = ctx.allocate_output(Shape::new(vec![a[0], b[1] / 2]), DType::BF16)?;
+    let mut gemm = GemmArgs::new(activation, canonical_weight, &mut output)
+        .with_immutable_weight(WeightVersion::new(1));
+    gemm.policy = policies.gemm.clone();
+    l3_gemm_geglu(ctx, GemmGegluArgs { gemm, bias: Some(bias) })?;
+    Ok(output)
+}
+
+/// Fused GEMM + bias + GELU for the three-view vision FC1 lane.
+fn gemm_bias_gelu_bf16(
+    ctx: &Context,
+    policies: &L3Policies,
+    activation: &Tensor,
+    weight: &Tensor,
+    bias: &Tensor,
+) -> Result<Tensor> {
+    let a = activation.shape().dims();
+    let b = weight.shape().dims();
+    if activation.dtype() != DType::BF16
+        || weight.dtype() != DType::BF16
+        || bias.dtype() != DType::BF16
+        || a.len() != 2
+        || b.len() != 2
+        || a[1] != b[0]
+        || bias.shape().numel() != b[1]
+    {
+        return Err(Error::Other(format!(
+            "PI0.5 BF16 GEMM+bias+GELU shape/dtype mismatch: {} {a:?} @ {} {b:?} + {} {:?}",
+            activation.dtype(),
+            weight.dtype(),
+            bias.dtype(),
+            bias.shape().dims()
+        )));
+    }
+    let mut output = ctx.allocate_output(Shape::new(vec![a[0], b[1]]), DType::BF16)?;
+    let mut gemm = GemmArgs::new(activation, weight, &mut output);
+    gemm.policy = policies.gemm.clone();
+    l3_gemm_bias_gelu(ctx, GemmBiasGeluArgs { gemm, bias })?;
     Ok(output)
 }
 
@@ -385,6 +545,7 @@ fn mqa_bf16(
     key: &Tensor,
     value: &Tensor,
     key_tokens: usize,
+    pre_scaled: bool,
 ) -> Result<Tensor> {
     let q = query.shape().dims();
     let k = key.shape().dims();
@@ -431,6 +592,7 @@ fn mqa_bf16(
     let query4 = query.reshape(Shape::new(vec![1, q[0], q[1], q[2]]))?;
     let mut output = ctx.allocate_output(query4.shape().clone(), DType::BF16)?;
     let mut args = AttentionArgs::new(&query4, &key, &value, &mut output);
+    args.pre_scaled = pre_scaled;
     args.policy = policies.attention.clone();
     l3_attention(ctx, args)?;
     output.reshape(query.shape().clone())
@@ -666,6 +828,36 @@ fn bias_residual_rms_bf16(
     Ok(ResidualNormTensors { hidden, normalized })
 }
 
+/// Gated residual + RMS norm in one launch when the native 950 kernel covers
+/// the `[rows,1024]` BF16 shape; otherwise the exact two-launch fallback
+/// (`aclnnMul` + `aclnnInplaceAddRmsNorm`).
+fn gate_residual_rms_bf16(
+    ctx: &Context,
+    projection: &Tensor,
+    gate: &Tensor,
+    residual: &Tensor,
+    weight: &Tensor,
+    eps: f32,
+) -> Result<ResidualNormTensors> {
+    let mut hidden = ctx.allocate_output(projection.shape().clone(), DType::BF16)?;
+    let mut normalized = ctx.allocate_output(projection.shape().clone(), DType::BF16)?;
+    let fused = crate::ascend_pi05::backend::ops::try_gate_residual_rms_norm(
+        ctx,
+        projection,
+        residual,
+        gate,
+        weight,
+        &hidden,
+        &normalized,
+        eps,
+    )?;
+    if fused {
+        return Ok(ResidualNormTensors { hidden, normalized });
+    }
+    let gated = mul_bf16(ctx, projection, gate)?;
+    inplace_add_rms_bf16(ctx, gated, residual, weight, eps)
+}
+
 /// Fused residual + RMS norm via `aclnnInplaceAddRmsNorm`.
 ///
 /// `projection_with_bias` is modified in place: `projection_with_bias += residual`.
@@ -817,10 +1009,13 @@ pub fn language_layer_bf16(
         config,
         weights,
         input,
+        None,
+        None,
         compute_tail,
         position_offset,
         rms_eps,
         rope_theta,
+        None,
     )
 }
 
@@ -831,32 +1026,125 @@ fn language_layer_bf16_with_policies(
     config: GemmaVariantConfig,
     weights: &Bf16DeviceLanguageLayer,
     input: &Tensor,
+    input_normalized: Option<&Tensor>,
+    next_norm_scale: Option<&Tensor>,
     compute_tail: bool,
     position_offset: usize,
     rms_eps: f32,
     rope_theta: f32,
+    kv_cache: Option<(&Tensor, &Tensor)>,
 ) -> Result<Bf16LanguageLayerOutput> {
-    let normalized = rms_bf16(ctx, input, &weights.input_norm_scale, rms_eps)?;
-    let qkv = gemm_bf16(ctx, policies, &normalized, &weights.qkv.weight)?;
-    let qkv = split_qkv_rope_bf16(
-        ctx,
-        &qkv,
-        weights.qkv.bias.as_ref(),
-        config.num_heads,
-        config.num_kv_heads,
-        config.head_dim,
-        rope_theta,
-        position_offset,
-    )?;
+    let normalized_owned;
+    let normalized = match input_normalized {
+        Some(n) => n,
+        None => {
+            normalized_owned = rms_bf16(ctx, input, &weights.input_norm_scale, rms_eps)?;
+            &normalized_owned
+        }
+    };
     let tokens = input.shape().dims()[0];
+    let (qkv, cache_key, cache_value) = match kv_cache {
+        Some((key_cache, value_cache)) => {
+            let mut fused_q = None;
+            #[cfg(feature = "ascend-950-bf16")]
+            if weights.qkv.bias.is_none()
+                && tokens == 951
+                && config.num_heads == 8
+                && config.num_kv_heads == 1
+                && config.head_dim == 256
+                && position_offset == 0
+            {
+                let mut q_out = ctx.allocate_output(
+                    Shape::new(vec![tokens, config.num_heads, config.head_dim]),
+                    DType::BF16,
+                )?;
+                if crate::ascend_pi05::backend::ops::try_lm_qkv_rope(
+                    ctx,
+                    normalized,
+                    &weights.qkv.weight,
+                    None,
+                    &q_out,
+                    key_cache,
+                    value_cache,
+                    config.num_heads,
+                    config.num_kv_heads,
+                    config.head_dim,
+                    rope_theta,
+                    position_offset,
+                )? {
+                    fused_q = Some(q_out);
+                }
+            }
+            // Non-fused fallback: GEMM then split QKV + RoPE, writing K/V
+            // straight into the persistent `[prefix+horizon]` cache at row 0.
+            let q = match fused_q {
+                Some(q) => q,
+                None => {
+                    let qkv_tmp = gemm_bf16(ctx, policies, normalized, &weights.qkv.weight)?;
+                    split_qkv_rope_into_cache_bf16(
+                        ctx,
+                        &qkv_tmp,
+                        weights.qkv.bias.as_ref(),
+                        config.num_heads,
+                        config.num_kv_heads,
+                        config.head_dim,
+                        rope_theta,
+                        position_offset,
+                        key_cache,
+                        value_cache,
+                        0,
+                    )?
+                }
+            };
+            let k = slice_kv_rows_bf16(
+                key_cache,
+                0,
+                tokens,
+                config.num_kv_heads,
+                config.head_dim,
+            )?;
+            let v = slice_kv_rows_bf16(
+                value_cache,
+                0,
+                tokens,
+                config.num_kv_heads,
+                config.head_dim,
+            )?;
+            (
+                QkvTensors { q, k, v },
+                Some(key_cache.clone()),
+                Some(value_cache.clone()),
+            )
+        }
+        None => {
+            let qkv_tmp = gemm_bf16(ctx, policies, normalized, &weights.qkv.weight)?;
+            (
+                split_qkv_rope_bf16(
+                    ctx,
+                    &qkv_tmp,
+                    weights.qkv.bias.as_ref(),
+                    config.num_heads,
+                    config.num_kv_heads,
+                    config.head_dim,
+                    rope_theta,
+                    position_offset,
+                )?,
+                None,
+                None,
+            )
+        }
+    };
     if !compute_tail {
         return Ok(Bf16LanguageLayerOutput {
             hidden: input.clone(),
             key: qkv.key_2d(tokens, config.head_dim)?,
             value: qkv.value_2d(tokens, config.head_dim)?,
+            cache_key,
+            cache_value,
+            next_normalized: None,
         });
     }
-    let attention = mqa_bf16(ctx, policies, &qkv.q, &qkv.k, &qkv.v, tokens)?
+    let attention = mqa_bf16(ctx, policies, &qkv.q, &qkv.k, &qkv.v, tokens, false)?
         .reshape(vec![tokens, config.num_heads * config.head_dim])?;
     // Fused path: gemm_bias (1 op, bias fused into matmul) +
     // inplace_add_rms (1 op) = 2 ops vs original 3 ops
@@ -877,15 +1165,40 @@ fn language_layer_bf16_with_policies(
     // just residual add) = 2 ops vs original 3 ops (matmul + bias add +
     // residual add). The down projection bias is fused into gemm_bias; the
     // residual add is a plain aclnnAdd (no norm here).
-    let projected = match weights.down.bias.as_ref() {
-        Some(bias) => gemm_bias_bf16(ctx, policies, &activated, &weights.down.weight, bias)?,
-        None => gemm_bf16(ctx, policies, &activated, &weights.down.weight)?,
+    let mut fused_down: Option<Tensor> = None;
+    if weights.down.bias.is_none()
+        && activated.shape().dims() == [951, 16384]
+        && weights.down.weight.shape().dims() == [16384, 2048]
+    {
+        let mut down_out = ctx.allocate_output(Shape::new(vec![951, 2048]), DType::BF16)?;
+        if crate::ascend_pi05::backend::ops::lm_down_950(
+            ctx,
+            &activated,
+            &weights.down.weight,
+            &mut down_out,
+        )? {
+            fused_down = Some(down_out);
+        }
+    }
+    let projected = match (fused_down, weights.down.bias.as_ref()) {
+        (Some(out), _) => out,
+        (None, Some(bias)) => gemm_bias_bf16(ctx, policies, &activated, &weights.down.weight, bias)?,
+        (None, None) => gemm_bf16(ctx, policies, &activated, &weights.down.weight)?,
     };
-    let hidden = bias_residual_bf16(ctx, &projected, None, &fused.hidden)?;
+    let (hidden, next_normalized) = match next_norm_scale {
+        Some(weight) => {
+            let next = bias_residual_rms_bf16(ctx, &projected, None, &fused.hidden, weight, rms_eps)?;
+            (next.hidden, Some(next.normalized))
+        }
+        None => (bias_residual_bf16(ctx, &projected, None, &fused.hidden)?, None),
+    };
     Ok(Bf16LanguageLayerOutput {
         hidden,
         key: qkv.key_2d(tokens, config.head_dim)?,
         value: qkv.value_2d(tokens, config.head_dim)?,
+        cache_key,
+        cache_value,
+        next_normalized,
     })
 }
 
@@ -904,6 +1217,7 @@ pub fn action_layer_bf16(
     qkv_bias: &Tensor,
     gate_proj_bias: &Tensor,
     up_proj_bias: &Tensor,
+    gateup_proj_bias: &Tensor,
     gate_weight: &Tensor,
     up_weight: &Tensor,
     prefix_k: &Tensor,
@@ -929,6 +1243,7 @@ pub fn action_layer_bf16(
         qkv_bias,
         gate_proj_bias,
         up_proj_bias,
+        gateup_proj_bias,
         gate_weight,
         up_weight,
         prefix_k,
@@ -969,6 +1284,7 @@ fn action_layer_bf16_with_policies(
     qkv_bias: &Tensor,
     gate_proj_bias: &Tensor,
     up_proj_bias: &Tensor,
+    gateup_proj_bias: &Tensor,
     gate_weight: &Tensor,
     up_weight: &Tensor,
     prefix_k: &Tensor,
@@ -987,23 +1303,62 @@ fn action_layer_bf16_with_policies(
         None => rms_bf16(ctx, input, attention_scale_weight, rms_eps)?,
     };
 
-    // 2. QKV GEMM with folded shift bias: MatMulV3(normed, qkv_weight, qkv_bias)
-    let qkv = gemm_bias_bf16(ctx, policies, &normalized, &weights.qkv.weight, qkv_bias)?;
-
-    // 3. Split QKV + RoPE into cache
-    let q = split_qkv_rope_into_cache_bf16(
-        ctx,
-        &qkv,
-        None, // bias already folded into qkv_bias via gemm_bias
-        config.num_heads,
-        config.num_kv_heads,
-        config.head_dim,
-        rope_theta,
-        position_offset,
-        prefix_k,
-        prefix_v,
-        kv_cache_offset,
-    )?;
+    // 2-3. Fused QKV GEMM + folded bias + split + RoPE into the persistent
+    // KV cache for the fixed 50-row expert shape, with a generic fallback.
+    let mut fused_q: Option<Tensor> = None;
+    #[cfg(feature = "ascend-950-bf16")]
+    if input.shape().dims() == [50, 1024]
+        && weights.qkv.weight.shape().dims() == [1024, 2560]
+        && qkv_bias.shape().numel() == 2560
+        && config.num_heads == 8
+        && config.num_kv_heads == 1
+        && config.head_dim == 256
+        && kv_key_count == 1001
+    {
+        let mut q_out = ctx.allocate_output(
+            Shape::new(vec![50, config.num_heads, config.head_dim]),
+            DType::BF16,
+        )?;
+        if crate::ascend_pi05::backend::ops::try_action_qkv_rope(
+            ctx,
+            &normalized,
+            &weights.qkv.weight,
+            qkv_bias,
+            &q_out,
+            prefix_k,
+            prefix_v,
+            config.num_heads,
+            config.num_kv_heads,
+            config.head_dim,
+            rope_theta,
+            position_offset,
+            kv_cache_offset,
+        )? {
+            fused_q = Some(q_out);
+        }
+    }
+    let fused_qkv = fused_q.is_some();
+    let q = match fused_q {
+        Some(q) => q,
+        None => {
+            // QKV GEMM with folded shift bias: MatMulV3(normed, qkv_weight, qkv_bias)
+            let qkv = gemm_bias_bf16(ctx, policies, &normalized, &weights.qkv.weight, qkv_bias)?;
+            // Split QKV + RoPE into cache
+            split_qkv_rope_into_cache_bf16(
+                ctx,
+                &qkv,
+                None, // bias already folded into qkv_bias via gemm_bias
+                config.num_heads,
+                config.num_kv_heads,
+                config.head_dim,
+                rope_theta,
+                position_offset,
+                prefix_k,
+                prefix_v,
+                kv_cache_offset,
+            )?
+        }
+    };
 
 
 
@@ -1015,6 +1370,7 @@ fn action_layer_bf16_with_policies(
         prefix_k,
         prefix_v,
         kv_key_count,
+        fused_qkv,
     )?
     .reshape(vec![
         input.shape().dims()[0],
@@ -1024,40 +1380,38 @@ fn action_layer_bf16_with_policies(
     // 5. Output projection: MatMul(attn, output_weight)
     let projected = gemm_bf16(ctx, policies, &attention, &weights.output.weight)?;
 
-    // 6. Mul(projected, attention_gate) — _gated_residual step 1
-    let gated = mul_bf16(ctx, &projected, attention_gate)?;
-
-    // 7. InplaceAddRmsNorm(gated, input, post_attention_scale_weight)
-    //    → hidden (residual), normalized (for MLP)
-    let fused = inplace_add_rms_bf16(
+    // 6-7. Gated residual + pre-MLP norm in one native launch:
+    //      hidden = bf16(bf16(projected * attention_gate) + input)
+    //      normalized = rms_norm(hidden, post_attention_scale_weight)
+    let fused = gate_residual_rms_bf16(
         ctx,
-        gated,
+        &projected,
+        attention_gate,
         input,
         post_attention_scale_weight,
         rms_eps,
     )?;
 
 
-    // 8. MLP: gate_proj + Gelu + up_proj + Mul + down_proj
-    //    MatMul(gate_proj) with folded shift bias
-    let gate_out = gemm_bias_bf16(ctx, policies, &fused.normalized, gate_weight, gate_proj_bias)?;
-    // Gelu(gate_out)
-    let gelu_out = gelu_bf16(ctx, &gate_out)?;
-    // MatMul(up_proj) with folded shift bias
-    let up_out = gemm_bias_bf16(ctx, policies, &fused.normalized, up_weight, up_proj_bias)?;
-    // Mul(gelu(gate), up)
-    let activated = mul_bf16(ctx, &gelu_out, &up_out)?;
+    // 8. MLP: one fused GEMM+GeGLU over the packed `[up | gate]` weight with
+    //    the matching folded `[up_bias | gate_bias]` bias:
+    //    activated = gelu(normed @ gate + gate_bias) * (normed @ up + up_bias).
+    //    This replaces gate GEMM + Gelu + up GEMM + Mul (4 launches).
+    let activated = gemm_geglu_bias_bf16(
+        ctx,
+        policies,
+        &fused.normalized,
+        &weights.gate_up.weight,
+        gateup_proj_bias,
+    )?;
     // MatMul(down_proj)
     let projected = gemm_bf16(ctx, policies, &activated, &weights.down.weight)?;
 
-    // 9. Mul(projected, mlp_gate) — _gated_residual step 2
-    let gated = mul_bf16(ctx, &projected, mlp_gate)?;
-
-    // 10. InplaceAddRmsNorm(gated, fused.hidden, next_scale_weight)
-    //     → hidden (residual), next_normalized (for next layer)
-    let fused = inplace_add_rms_bf16(
+    // 9-10. Gated residual + next-layer pre-norm in one native launch.
+    let fused = gate_residual_rms_bf16(
         ctx,
-        gated,
+        &projected,
+        mlp_gate,
         &fused.hidden,
         next_scale_weight,
         rms_eps,
@@ -1068,6 +1422,317 @@ fn action_layer_bf16_with_policies(
         hidden: fused.hidden,
         next_normalized: fused.normalized,
     })
+}
+
+/// Action layer with the post-MLP gated residual + RMS norm deferred into the
+/// following layer's fused QKV kernel. Returns either the pending
+/// `(mlp_projection, hidden_attn_residual)` for the next layer, or, when
+/// `finish_norm` is set (last layer), the final normalized tensor feeding
+/// `action_out`.
+#[allow(clippy::too_many_arguments)]
+fn action_layer_bf16_norm_fused(
+    ctx: &Context,
+    policies: &L3Policies,
+    config: GemmaVariantConfig,
+    weights: &Bf16DeviceActionLayer,
+    hidden_input: Option<&Tensor>,
+    pending_norm: Option<(&Tensor, &Tensor, &Tensor, &Tensor)>,
+    attention_scale_weight: &Tensor,
+    attention_gate: &Tensor,
+    post_attention_scale_weight: &Tensor,
+    mlp_gate: &Tensor,
+    next_scale_weight: &Tensor,
+    finish_norm: bool,
+    qkv_bias: &Tensor,
+    gateup_proj_bias: &Tensor,
+    prefix_k: &Tensor,
+    prefix_v: &Tensor,
+    position_offset: usize,
+    kv_cache_offset: usize,
+    kv_key_count: usize,
+    rms_eps: f32,
+    rope_theta: f32,
+) -> Result<(Option<(Tensor, Tensor)>, Option<Tensor>)> {
+    let mut fused_q: Option<Tensor> = None;
+    let (hidden_i, normalized_i) = if let Some((x, residual, gate, norm_weight)) = pending_norm {
+        let mut hidden_out = ctx.allocate_output(x.shape().clone(), DType::BF16)?;
+        let mut normalized_out = ctx.allocate_output(x.shape().clone(), DType::BF16)?;
+        let mut fused_norm = false;
+        #[cfg(feature = "ascend-950-bf16")]
+        if x.shape().dims() == [50, 1024]
+            && weights.qkv.weight.shape().dims() == [1024, 2560]
+            && qkv_bias.shape().numel() == 2560
+            && config.num_heads == 8
+            && config.num_kv_heads == 1
+            && config.head_dim == 256
+            && kv_key_count == 1001
+        {
+            let q_out = ctx.allocate_output(
+                Shape::new(vec![50, config.num_heads, config.head_dim]),
+                DType::BF16,
+            )?;
+            if crate::ascend_pi05::backend::ops::try_action_norm_qkv_rope(
+                ctx,
+                x,
+                residual,
+                gate,
+                norm_weight,
+                &hidden_out,
+                &normalized_out,
+                &weights.qkv.weight,
+                qkv_bias,
+                rms_eps,
+                &q_out,
+                prefix_k,
+                prefix_v,
+                config.num_heads,
+                config.num_kv_heads,
+                config.head_dim,
+                rope_theta,
+                position_offset,
+                kv_cache_offset,
+            )? {
+                fused_q = Some(q_out);
+                fused_norm = true;
+            }
+        }
+        if !fused_norm {
+            let fused = gate_residual_rms_bf16(ctx, x, gate, residual, norm_weight, rms_eps)?;
+            hidden_out = fused.hidden;
+            normalized_out = fused.normalized;
+        }
+        (hidden_out, normalized_out)
+    } else {
+        let input = hidden_input.ok_or_else(|| {
+            Error::Other("action_layer_bf16_norm_fused: missing layer input".into())
+        })?;
+        let mut normalized = ctx.allocate_output(input.shape().clone(), DType::BF16)?;
+        let mut fused_norm = false;
+        #[cfg(feature = "ascend-950-bf16")]
+        if input.shape().dims() == [50, 1024]
+            && weights.qkv.weight.shape().dims() == [1024, 2560]
+            && qkv_bias.shape().numel() == 2560
+            && config.num_heads == 8
+            && config.num_kv_heads == 1
+            && config.head_dim == 256
+            && kv_key_count == 1001
+        {
+            let q_out = ctx.allocate_output(
+                Shape::new(vec![50, config.num_heads, config.head_dim]),
+                DType::BF16,
+            )?;
+            if crate::ascend_pi05::backend::ops::try_action_norm_only_qkv_rope(
+                ctx,
+                input,
+                attention_scale_weight,
+                &normalized,
+                &weights.qkv.weight,
+                qkv_bias,
+                rms_eps,
+                &q_out,
+                prefix_k,
+                prefix_v,
+                config.num_heads,
+                config.num_kv_heads,
+                config.head_dim,
+                rope_theta,
+                position_offset,
+                kv_cache_offset,
+            )? {
+                fused_q = Some(q_out);
+                fused_norm = true;
+            }
+        }
+        if !fused_norm {
+            normalized = rms_bf16(ctx, input, attention_scale_weight, rms_eps)?;
+        }
+        (input.clone(), normalized)
+    };
+
+    let (q, pre_scaled) = match fused_q {
+        Some(q) => (q, true),
+        None => {
+            let mut fallback_q: Option<Tensor> = None;
+            #[cfg(feature = "ascend-950-bf16")]
+            if hidden_i.shape().dims() == [50, 1024]
+                && weights.qkv.weight.shape().dims() == [1024, 2560]
+                && qkv_bias.shape().numel() == 2560
+                && config.num_heads == 8
+                && config.num_kv_heads == 1
+                && config.head_dim == 256
+                && kv_key_count == 1001
+            {
+                let q_out = ctx.allocate_output(
+                    Shape::new(vec![50, config.num_heads, config.head_dim]),
+                    DType::BF16,
+                )?;
+                if crate::ascend_pi05::backend::ops::try_action_qkv_rope(
+                    ctx,
+                    &normalized_i,
+                    &weights.qkv.weight,
+                    qkv_bias,
+                    &q_out,
+                    prefix_k,
+                    prefix_v,
+                    config.num_heads,
+                    config.num_kv_heads,
+                    config.head_dim,
+                    rope_theta,
+                    position_offset,
+                    kv_cache_offset,
+                )? {
+                    fallback_q = Some(q_out);
+                }
+            }
+            match fallback_q {
+                Some(q) => (q, true),
+                None => {
+                    let qkv =
+                        gemm_bias_bf16(ctx, policies, &normalized_i, &weights.qkv.weight, qkv_bias)?;
+                    let q = split_qkv_rope_into_cache_bf16(
+                        ctx,
+                        &qkv,
+                        None,
+                        config.num_heads,
+                        config.num_kv_heads,
+                        config.head_dim,
+                        rope_theta,
+                        position_offset,
+                        prefix_k,
+                        prefix_v,
+                        kv_cache_offset,
+                    )?;
+                    (q, false)
+                }
+            }
+        }
+    };
+
+    let attention = mqa_bf16(
+        ctx,
+        policies,
+        &q,
+        prefix_k,
+        prefix_v,
+        kv_key_count,
+        pre_scaled,
+    )?
+    .reshape(vec![
+        hidden_i.shape().dims()[0],
+        config.num_heads * config.head_dim,
+    ])?;
+
+    let projected = gemm_bf16(ctx, policies, &attention, &weights.output.weight)?;
+    let mut fused_norm_mlp: Option<(ResidualNormTensors, Tensor)> = None;
+    #[cfg(feature = "ascend-950-bf16")]
+    if projected.shape().dims() == [50, 1024]
+        && hidden_i.shape().dims() == [50, 1024]
+        && attention_gate.numel() == 1024
+        && post_attention_scale_weight.numel() == 1024
+        && weights.gate_up.weight.shape().dims() == [1024, 8192]
+        && gateup_proj_bias.shape().numel() == 8192
+        && weights.down.weight.shape().dims() == [4096, 1024]
+    {
+        let mut hidden_out = ctx.allocate_output(Shape::new(vec![50, 1024]), DType::BF16)?;
+        let mut normalized_out =
+            ctx.allocate_output(Shape::new(vec![50, 1024]), DType::BF16)?;
+        let mut gate_up_raw =
+            ctx.allocate_output(Shape::new(vec![50, 8192]), DType::BF16)?;
+        if crate::ascend_pi05::backend::ops::action_gate_up_norm_950(
+            ctx,
+            &projected,
+            &hidden_i,
+            attention_gate,
+            post_attention_scale_weight,
+            rms_eps,
+            &weights.gate_up.weight,
+            gateup_proj_bias,
+            &mut hidden_out,
+            &mut normalized_out,
+            &mut gate_up_raw,
+        )? {
+            let mut down_out =
+                ctx.allocate_output(Shape::new(vec![50, 1024]), DType::BF16)?;
+            if crate::ascend_pi05::backend::ops::action_down_geglu_950(
+                ctx,
+                &gate_up_raw,
+                None,
+                &weights.down.weight,
+                &mut down_out,
+            )? {
+                fused_norm_mlp = Some((
+                    ResidualNormTensors {
+                        hidden: hidden_out,
+                        normalized: normalized_out,
+                    },
+                    down_out,
+                ));
+            }
+        }
+    }
+    let (fused1, projected_mlp) = match fused_norm_mlp {
+        Some(pair) => pair,
+        None => {
+            let fused1 = gate_residual_rms_bf16(
+                ctx,
+                &projected,
+                attention_gate,
+                &hidden_i,
+                post_attention_scale_weight,
+                rms_eps,
+            )?;
+            let projected_mlp = {
+                let mut fused_mlp: Option<Tensor> = None;
+                #[cfg(feature = "ascend-950-bf16")]
+                if fused1.normalized.shape().dims() == [50, 1024]
+                    && weights.gate_up.weight.shape().dims() == [1024, 8192]
+                    && gateup_proj_bias.shape().numel() == 8192
+                    && weights.down.weight.shape().dims() == [4096, 1024]
+                {
+                    let mut gate_up_raw =
+                        ctx.allocate_output(Shape::new(vec![50, 8192]), DType::BF16)?;
+                    if crate::ascend_pi05::backend::ops::action_gate_up_raw_950(
+                        ctx,
+                        &fused1.normalized,
+                        &weights.gate_up.weight,
+                        gateup_proj_bias,
+                        &mut gate_up_raw,
+                    )? {
+                        let mut down_out =
+                            ctx.allocate_output(Shape::new(vec![50, 1024]), DType::BF16)?;
+                        if crate::ascend_pi05::backend::ops::action_down_geglu_950(
+                            ctx,
+                            &gate_up_raw,
+                            None,
+                            &weights.down.weight,
+                            &mut down_out,
+                        )? {
+                            fused_mlp = Some(down_out);
+                        }
+                    }
+                }
+                match fused_mlp {
+                    Some(out) => out,
+                    None => {
+                        let activated = gemm_geglu_bias_bf16(
+                            ctx,
+                            policies,
+                            &fused1.normalized,
+                            &weights.gate_up.weight,
+                            gateup_proj_bias,
+                        )?;
+                        gemm_bf16(ctx, policies, &activated, &weights.down.weight)?
+                    }
+                }
+            };
+            (fused1, projected_mlp)
+        }
+    };
+
+    // The last layer's deferred norm is returned as pending input so the
+    // caller can fuse it with the action_out projection and Euler update.
+    let _ = (finish_norm, mlp_gate, next_scale_weight);
+    Ok((Some((projected_mlp, fused1.hidden)), None))
 }
 
 /// Variant of [`action_layer_bf16_with_policies`] that captures every
@@ -1089,6 +1754,7 @@ fn action_layer_bf16_with_policies_dump(
     qkv_bias: &Tensor,
     gate_proj_bias: &Tensor,
     up_proj_bias: &Tensor,
+    gateup_proj_bias: &Tensor,
     gate_weight: &Tensor,
     up_weight: &Tensor,
     prefix_k: &Tensor,
@@ -1131,6 +1797,7 @@ fn action_layer_bf16_with_policies_dump(
         prefix_k,
         prefix_v,
         kv_key_count,
+        false,
     )?
     .reshape(vec![
         input.shape().dims()[0],
@@ -1279,12 +1946,18 @@ pub fn vision_layer_bf16(
         ctx,
         &L3Policies::default(),
         weights,
-        input,
+        Some(input),
+        None,
+        None,
+        None,
+        false,
         patches_per_view,
         heads,
         head_dim,
         layer_norm_eps,
-    )
+    )?
+    .hidden
+    .ok_or_else(|| Error::Other("vision_layer_bf16: missing hidden output".into()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1292,52 +1965,274 @@ fn vision_layer_bf16_with_policies(
     ctx: &Context,
     policies: &L3Policies,
     weights: &Bf16DeviceVisionBlock,
-    input: &Tensor,
+    input: Option<&Tensor>,
+    pending_norm: Option<&VisionPendingNorm>,
+    input_normalized: Option<&Tensor>,
+    next_norm: Option<(&Tensor, &Tensor)>,
+    fuse_norm: bool,
     patches_per_view: usize,
     heads: usize,
     head_dim: usize,
     layer_norm_eps: f32,
-) -> Result<Tensor> {
-    let normalized = layer_bf16(
-        ctx,
-        input,
-        &weights.norm1.weight,
-        &weights.norm1.bias,
-        layer_norm_eps,
-    )?;
+) -> Result<VisionLayerOutput> {
+    let mut input_hidden_owned: Option<Tensor> = input.cloned();
+    let mut normalized_owned: Option<Tensor> = input_normalized.cloned();
+    let mut fused_qkv: Option<QkvTensors> = None;
+
+    // Fuse the deferred post-MLP residual + LayerNorm (next layer's norm1)
+    // into this layer's QKV kernel prologue.
+    #[cfg(feature = "ascend-950-bf16")]
+    if fuse_norm {
+        if let Some(pn) = pending_norm {
+            if pn.projection.shape().dims() == [768, 1152]
+                && pn.residual.shape().dims() == [768, 1152]
+                && weights.qkv.weight.shape().dims() == [1152, 3456]
+                && weights.qkv.bias.as_ref().map_or(false, |b| b.numel() == 3456)
+                && heads == 16
+                && head_dim == 72
+            {
+                let mut hidden_out =
+                    ctx.allocate_output(Shape::new(vec![768, 1152]), DType::BF16)?;
+                let mut norm_out =
+                    ctx.allocate_output(Shape::new(vec![768, 1152]), DType::BF16)?;
+                let shape = Shape::new(vec![768, heads, head_dim]);
+                let mut q = ctx.allocate_output(shape.clone(), DType::BF16)?;
+                let mut k = ctx.allocate_output(shape.clone(), DType::BF16)?;
+                let mut v = ctx.allocate_output(shape, DType::BF16)?;
+                if crate::ascend_pi05::backend::ops::vision_qkv_split_norm_950(
+                    ctx,
+                    &pn.projection,
+                    &pn.residual,
+                    &pn.proj_bias,
+                    &pn.norm_weight,
+                    &pn.norm_bias,
+                    layer_norm_eps,
+                    &mut hidden_out,
+                    &mut norm_out,
+                    &weights.qkv.weight,
+                    weights.qkv.bias.as_ref().unwrap(),
+                    &mut q,
+                    &mut k,
+                    &mut v,
+                )? {
+                    fused_qkv = Some(QkvTensors { q, k, v });
+                    input_hidden_owned = Some(hidden_out);
+                    normalized_owned = Some(norm_out);
+                }
+            }
+        }
+    }
+    if let Some(pn) = pending_norm {
+        if fused_qkv.is_none() {
+            let fused = bias_residual_layer_bf16(
+                ctx,
+                &pn.projection,
+                Some(&pn.proj_bias),
+                &pn.residual,
+                &pn.norm_weight,
+                &pn.norm_bias,
+                layer_norm_eps,
+            )?;
+            input_hidden_owned = Some(fused.hidden);
+            normalized_owned = Some(fused.normalized);
+        }
+    }
+    let input_hidden =
+        input_hidden_owned.ok_or_else(|| Error::Other("vision layer missing input".into()))?;
+    let normalized = match normalized_owned {
+        Some(n) => n,
+        None => layer_bf16(
+            ctx,
+            &input_hidden,
+            &weights.norm1.weight,
+            &weights.norm1.bias,
+            layer_norm_eps,
+        )?,
+    };
     // NOTE(iter8, 2026-11-13): bias folded into gemm_bias epilogue (skill
     // FUS-11) — this is an OPERATOR-IMPLEMENTATION change (gemm epilogue vs
     // standalone bias add), so sha may legitimately vary (was 4a68de9c →
     // fde93a1e, ULP-scale). Per the amended acceptance rule: verify passes
     // (finite), then perf + libero-10 success-rate decide; NOT a hard sha ban.
-    let qkv = match weights.qkv.bias.as_ref() {
-        Some(bias) => gemm_bias_bf16(ctx, policies, &normalized, &weights.qkv.weight, bias)?,
-        None => gemm_bf16(ctx, policies, &normalized, &weights.qkv.weight)?,
+    #[cfg(feature = "ascend-950-bf16")]
+    if fused_qkv.is_none()
+        && normalized.dtype() == DType::BF16
+        && normalized.shape().dims() == [768, 1152]
+        && weights.qkv.weight.shape().dims() == [1152, 3456]
+        && weights.qkv.bias.as_ref().map_or(false, |b| b.numel() == 3456)
+        && heads == 16
+        && head_dim == 72
+    {
+        let bias = weights.qkv.bias.as_ref().unwrap();
+        let shape = Shape::new(vec![768, heads, head_dim]);
+        let mut q = ctx.allocate_output(shape.clone(), DType::BF16)?;
+        let mut k = ctx.allocate_output(shape.clone(), DType::BF16)?;
+        let mut v = ctx.allocate_output(shape, DType::BF16)?;
+        if crate::ascend_pi05::backend::ops::vision_qkv_split_950(
+            ctx,
+            &normalized,
+            &weights.qkv.weight,
+            bias,
+            &mut q,
+            &mut k,
+            &mut v,
+        )? {
+            fused_qkv = Some(QkvTensors { q, k, v });
+        }
+    }
+    let qkv = match fused_qkv {
+        Some(qkv) => qkv,
+        None => {
+            let qkv = match weights.qkv.bias.as_ref() {
+                Some(bias) => {
+                    gemm_bias_bf16(ctx, policies, &normalized, &weights.qkv.weight, bias)?
+                }
+                None => gemm_bf16(ctx, policies, &normalized, &weights.qkv.weight)?,
+            };
+            split_qkv_bias_bf16(ctx, &qkv, None, heads, head_dim)?
+        }
     };
-    let qkv = split_qkv_bias_bf16(ctx, &qkv, None, heads, head_dim)?;
     let attention = mha_bf16(ctx, policies, &qkv.q, &qkv.k, &qkv.v, patches_per_view)?
-        .reshape(vec![input.shape().dims()[0], heads * head_dim])?;
+        .reshape(vec![input_hidden.shape().dims()[0], heads * head_dim])?;
     // Note: aclnnAddLayerNorm fusion attempted but produces NaN in graph
     // capture mode. Using the 3-op bias_residual_layer path for now.
     let projection = gemm_bf16(ctx, policies, &attention, &weights.output.weight)?;
-    let fused = bias_residual_layer_bf16(
-        ctx,
-        &projection,
-        weights.output.bias.as_ref(),
-        input,
-        &weights.norm2.weight,
-        &weights.norm2.bias,
-        layer_norm_eps,
-    )?;
-    let activation = gemm_bf16(ctx, policies, &fused.normalized, &weights.fc1.weight)?;
-    let activation = bias_activation_bf16(
-        ctx,
-        &activation,
-        weights.fc1.bias.as_ref(),
-        PointwiseActivation::Gelu,
-    )?;
+
+    // Fuse norm2 (post-attention residual + LayerNorm) into the FC1 kernel
+    // prologue on the fixed three-view shape.
+    let mut fused_norm_fc1: Option<(ResidualNormTensors, Tensor)> = None;
+    #[cfg(feature = "ascend-950-bf16")]
+    if fuse_norm
+        && projection.shape().dims() == [768, 1152]
+        && input_hidden.shape().dims() == [768, 1152]
+        && weights.output.bias.as_ref().map_or(false, |b| b.numel() == 1152)
+        && weights.norm2.weight.numel() == 1152
+        && weights.norm2.bias.numel() == 1152
+        && weights.fc1.weight.shape().dims() == [1152, 4304]
+        && weights.fc1.bias.as_ref().map_or(false, |b| b.numel() == 4304)
+    {
+        let mut hidden_out =
+            ctx.allocate_output(Shape::new(vec![768, 1152]), DType::BF16)?;
+        let mut norm_out = ctx.allocate_output(Shape::new(vec![768, 1152]), DType::BF16)?;
+        let mut act = ctx.allocate_output(Shape::new(vec![768, 4304]), DType::BF16)?;
+        if crate::ascend_pi05::backend::ops::vision_fc1_gelu_norm_950(
+            ctx,
+            &projection,
+            &input_hidden,
+            weights.output.bias.as_ref().unwrap(),
+            &weights.norm2.weight,
+            &weights.norm2.bias,
+            layer_norm_eps,
+            &weights.fc1.weight,
+            weights.fc1.bias.as_ref().unwrap(),
+            &mut hidden_out,
+            &mut norm_out,
+            &mut act,
+        )? {
+            fused_norm_fc1 = Some((
+                ResidualNormTensors {
+                    hidden: hidden_out,
+                    normalized: norm_out,
+                },
+                act,
+            ));
+        }
+    }
+    let (fused, activation) = match fused_norm_fc1 {
+        Some((fused, activation)) => (fused, activation),
+        None => {
+            let fused = bias_residual_layer_bf16(
+                ctx,
+                &projection,
+                weights.output.bias.as_ref(),
+                &input_hidden,
+                &weights.norm2.weight,
+                &weights.norm2.bias,
+                layer_norm_eps,
+            )?;
+            // Vision FC1: fold the bias into the immutable-weight GEMM epilogue
+            // and keep only the Gelu elementwise launch.
+            let activation = match weights.fc1.bias.as_ref() {
+                Some(bias)
+                    if input_hidden.shape().dims()[0] == 768
+                        && weights.fc1.weight.shape().dims() == [1152, 4304]
+                        && weights.fc1.bias.as_ref().is_some() =>
+                {
+                    gemm_bias_gelu_bf16(
+                        ctx,
+                        policies,
+                        &fused.normalized,
+                        &weights.fc1.weight,
+                        bias,
+                    )?
+                }
+                Some(bias) => {
+                    let projected = gemm_bias_bf16(
+                        ctx,
+                        policies,
+                        &fused.normalized,
+                        &weights.fc1.weight,
+                        bias,
+                    )?;
+                    gelu_bf16(ctx, &projected)?
+                }
+                None => {
+                    let projected =
+                        gemm_bf16(ctx, policies, &fused.normalized, &weights.fc1.weight)?;
+                    gelu_bf16(ctx, &projected)?
+                }
+            };
+            (fused, activation)
+        }
+    };
     let projection = gemm_bf16(ctx, policies, &activation, &weights.fc2.weight)?;
-    bias_residual_bf16(ctx, &projection, weights.fc2.bias.as_ref(), &fused.hidden)
+    if let Some((weight, bias)) = next_norm {
+        #[cfg(feature = "ascend-950-bf16")]
+        if fuse_norm
+            && projection.shape().dims() == [768, 1152]
+            && fused.hidden.shape().dims() == [768, 1152]
+            && weights.fc2.bias.as_ref().map_or(false, |b| b.numel() == 1152)
+            && weight.numel() == 1152
+            && bias.numel() == 1152
+        {
+            return Ok(VisionLayerOutput {
+                hidden: None,
+                normalized: None,
+                pending_norm: Some(VisionPendingNorm {
+                    projection,
+                    proj_bias: weights.fc2.bias.as_ref().unwrap().clone(),
+                    residual: fused.hidden,
+                    norm_weight: weight.clone(),
+                    norm_bias: bias.clone(),
+                }),
+            });
+        }
+        let fused = bias_residual_layer_bf16(
+            ctx,
+            &projection,
+            weights.fc2.bias.as_ref(),
+            &fused.hidden,
+            weight,
+            bias,
+            layer_norm_eps,
+        )?;
+        Ok(VisionLayerOutput {
+            hidden: Some(fused.hidden),
+            normalized: Some(fused.normalized),
+            pending_norm: None,
+        })
+    } else {
+        Ok(VisionLayerOutput {
+            hidden: Some(bias_residual_bf16(
+                ctx,
+                &projection,
+                weights.fc2.bias.as_ref(),
+                &fused.hidden,
+            )?),
+            normalized: None,
+            pending_norm: None,
+        })
+    }
 }
 
 trait QkvViews {
@@ -1411,18 +2306,26 @@ pub(in crate::ascend_pi05::model) mod backbone {
         pub gate_proj_bias: Vec<Tensor>,
         /// Per-layer up_proj bias = up_weight^T @ post_shift.
         pub up_proj_bias: Vec<Tensor>,
+        /// Per-layer concatenated `[up_proj_bias | gate_proj_bias]` matching
+        /// `weights.gate_up.weight`, for the fused GEMM+GeGLU MLP launch.
+        pub gateup_proj_bias: Vec<Tensor>,
         /// action_out bias = action_out_weight^T @ final_shift + orig bias.
         pub action_out_bias: Tensor,
     }
 
     pub struct Bf16Blocks {
-        pub(super) backend: Arc<Context>,
-        pub(super) config: Arc<Pi05Config>,
-        pub(super) weights: Arc<Bf16Weights>,
-        pub(super) policies: L3Policies,
+        pub(in crate::ascend_pi05::model) backend: Arc<Context>,
+        pub(in crate::ascend_pi05::model) config: Arc<Pi05Config>,
+        pub(in crate::ascend_pi05::model) weights: Arc<Bf16Weights>,
+        pub(in crate::ascend_pi05::model) policies: L3Policies,
     }
 
     impl Bf16Blocks {
+        /// Weights handle handed to the calibration observer.
+        pub(in crate::ascend_pi05::model) fn calibration_weights(&self) -> &Bf16Weights {
+            &self.weights
+        }
+
         pub(in crate::ascend_pi05) fn new(
             backend: Arc<Context>,
             config: Arc<Pi05Config>,
@@ -1444,10 +2347,6 @@ pub(in crate::ascend_pi05::model) mod backbone {
                 weights,
                 policies,
             })
-        }
-
-        pub(in crate::ascend_pi05::model) fn calibration_weights(&self) -> &Bf16Weights {
-            &self.weights
         }
 
         fn ctx(&self) -> &Context {
@@ -1474,17 +2373,33 @@ pub(in crate::ascend_pi05::model) mod backbone {
             )?;
             let mut layer_outputs = Vec::with_capacity(self.config.vision_depth + 1);
             layer_outputs.push(hidden.clone());
-            for layer in &self.weights.vision_layers {
-                hidden = vision_layer_bf16_with_policies(
+            let mut vision_normalized: Option<Tensor> = None;
+            for (index, layer) in self.weights.vision_layers.iter().enumerate() {
+                let next_norm = if index + 1 < self.weights.vision_layers.len() {
+                    let norm = &self.weights.vision_layers[index + 1].norm1;
+                    Some((&norm.weight, &norm.bias))
+                } else {
+                    None
+                };
+                let input_norm = vision_normalized.as_ref();
+                let output = vision_layer_bf16_with_policies(
                     self.ctx(),
                     &self.policies,
                     layer,
-                    &hidden,
+                    Some(&hidden),
+                    None,
+                    input_norm,
+                    next_norm,
+                    false,
                     self.config.patches_per_view(),
                     self.config.vision_heads,
                     self.config.vision_head_dim,
                     self.config.layer_norm_eps,
                 )?;
+                hidden = output
+                    .hidden
+                    .ok_or_else(|| Error::Other("vision dump layer missing hidden".into()))?;
+                vision_normalized = output.normalized;
                 layer_outputs.push(hidden.clone());
             }
             let hidden = layer_bf16(
@@ -1522,23 +2437,43 @@ pub(in crate::ascend_pi05::model) mod backbone {
             let mut keys = Vec::with_capacity(self.config.language.depth);
             let mut values = Vec::with_capacity(self.config.language.depth);
             let mut layer_outputs = Vec::with_capacity(self.config.language.depth);
+            let mut addrms_normalized: Option<Tensor> = None;
             for (index, layer) in self.weights.language_layers.iter().enumerate() {
+                let next_scale = if index + 1 < self.config.language.depth {
+                    Some(&self.weights.language_layers[index + 1].input_norm_scale)
+                } else {
+                    None
+                };
+                let tokens = prefix.shape().dims()[0];
+                let cache_rows = tokens + self.config.action_horizon;
+                let cache_cols =
+                    self.config.language.num_kv_heads * self.config.language.head_dim;
+                let key_cache = self
+                    .ctx()
+                    .allocate_output(Shape::new(vec![cache_rows, cache_cols]), DType::BF16)?;
+                let value_cache = self
+                    .ctx()
+                    .allocate_output(Shape::new(vec![cache_rows, cache_cols]), DType::BF16)?;
+                let input_norm = addrms_normalized.as_ref();
                 let output = language_layer_bf16_with_policies(
                     self.ctx(),
                     &self.policies,
                     self.config.language,
                     layer,
                     &hidden,
+                    input_norm,
+                    next_scale,
                     index + 1 < self.config.language.depth,
                     0,
                     self.config.rms_norm_eps,
                     self.config.rope_theta,
+                    Some((&key_cache, &value_cache)),
                 )?;
                 hidden = output.hidden;
+                addrms_normalized = output.next_normalized.clone();
                 layer_outputs.push(hidden.clone());
-                let cache_rows = prefix.shape().dims()[0] + self.config.action_horizon;
-                keys.push(l3_reserve_prefix(self.ctx(), &output.key, cache_rows)?);
-                values.push(l3_reserve_prefix(self.ctx(), &output.value, cache_rows)?);
+                keys.push(output.cache_key.clone().unwrap_or(key_cache));
+                values.push(output.cache_value.clone().unwrap_or(value_cache));
             }
             let total = prefix.shape().dims()[0];
             Ok((
@@ -1560,6 +2495,7 @@ pub(in crate::ascend_pi05::model) mod backbone {
             dt: f32,
             history: &mut DenoiseHistory,
         ) -> Result<(Tensor, Vec<Tensor>, Option<Bf16ActionLayerInternals>)> {
+            let _ = history;
             if prefix.keys.len() != self.config.action_expert.depth
                 || prefix.values.len() != self.config.action_expert.depth
                 || modulation.attention_scale_weight.len() != self.config.action_expert.depth
@@ -1613,6 +2549,7 @@ pub(in crate::ascend_pi05::model) mod backbone {
                         &modulation.qkv_bias[index],
                         &modulation.gate_proj_bias[index],
                         &modulation.up_proj_bias[index],
+                        &modulation.gateup_proj_bias[index],
                         &gate_w.weight,
                         &up_w.weight,
                         &prefix.keys[index],
@@ -1643,6 +2580,7 @@ pub(in crate::ascend_pi05::model) mod backbone {
                         &modulation.qkv_bias[index],
                         &modulation.gate_proj_bias[index],
                         &modulation.up_proj_bias[index],
+                        &modulation.gateup_proj_bias[index],
                         &gate_w.weight,
                         &up_w.weight,
                         &prefix.keys[index],
@@ -1668,12 +2606,6 @@ pub(in crate::ascend_pi05::model) mod backbone {
                 &self.weights.action_out.weight,
                 &modulation.action_out_bias,
             )?;
-            let (velocity, dt) = history.update(
-                self.ctx(),
-                self.config.denoise_solver,
-                velocity,
-                dt,
-            )?;
             let next_state = euler_update_bf16(self.ctx(), state, &velocity, dt)?;
             Ok((next_state, layer_outputs, first_block_internals))
         }
@@ -1693,17 +2625,40 @@ pub(in crate::ascend_pi05::model) mod backbone {
                 patches,
                 self.config.patches_per_view(),
             )?;
-            for layer in &self.weights.vision_layers {
-                hidden = vision_layer_bf16_with_policies(
+            let mut vision_normalized: Option<Tensor> = None;
+            let mut pending_norm: Option<VisionPendingNorm> = None;
+            for (index, layer) in self.weights.vision_layers.iter().enumerate() {
+                let next_norm = if index + 1 < self.weights.vision_layers.len() {
+                    let norm = &self.weights.vision_layers[index + 1].norm1;
+                    Some((&norm.weight, &norm.bias))
+                } else {
+                    None
+                };
+                let input_norm = vision_normalized.as_ref();
+                let (input_ref, pending_ref) = if pending_norm.is_some() {
+                    (None, pending_norm.as_ref())
+                } else {
+                    (Some(&hidden), None)
+                };
+                let output = vision_layer_bf16_with_policies(
                     self.ctx(),
                     &self.policies,
                     layer,
-                    &hidden,
+                    input_ref,
+                    pending_ref,
+                    input_norm,
+                    next_norm,
+                    true,
                     self.config.patches_per_view(),
                     self.config.vision_heads,
                     self.config.vision_head_dim,
                     self.config.layer_norm_eps,
                 )?;
+                if let Some(h) = output.hidden {
+                    hidden = h;
+                }
+                vision_normalized = output.normalized;
+                pending_norm = output.pending_norm;
             }
             let hidden = layer_bf16(
                 self.ctx(),
@@ -1765,22 +2720,42 @@ pub(in crate::ascend_pi05::model) mod backbone {
             let mut hidden = prefix.clone();
             let mut keys = Vec::with_capacity(self.config.language.depth);
             let mut values = Vec::with_capacity(self.config.language.depth);
+            let mut addrms_normalized: Option<Tensor> = None;
             for (index, layer) in self.weights.language_layers.iter().enumerate() {
+                let next_scale = if index + 1 < self.config.language.depth {
+                    Some(&self.weights.language_layers[index + 1].input_norm_scale)
+                } else {
+                    None
+                };
+                let tokens = prefix.shape().dims()[0];
+                let cache_rows = tokens + self.config.action_horizon;
+                let cache_cols =
+                    self.config.language.num_kv_heads * self.config.language.head_dim;
+                let key_cache = self
+                    .ctx()
+                    .allocate_output(Shape::new(vec![cache_rows, cache_cols]), DType::BF16)?;
+                let value_cache = self
+                    .ctx()
+                    .allocate_output(Shape::new(vec![cache_rows, cache_cols]), DType::BF16)?;
+                let input_norm = addrms_normalized.as_ref();
                 let output = language_layer_bf16_with_policies(
                     self.ctx(),
                     &self.policies,
                     self.config.language,
                     layer,
                     &hidden,
+                    input_norm,
+                    next_scale,
                     index + 1 < self.config.language.depth,
                     0,
                     self.config.rms_norm_eps,
                     self.config.rope_theta,
+                    Some((&key_cache, &value_cache)),
                 )?;
                 hidden = output.hidden;
-                let cache_rows = prefix.shape().dims()[0] + self.config.action_horizon;
-                keys.push(l3_reserve_prefix(self.ctx(), &output.key, cache_rows)?);
-                values.push(l3_reserve_prefix(self.ctx(), &output.value, cache_rows)?);
+                addrms_normalized = output.next_normalized.clone();
+                keys.push(output.cache_key.clone().unwrap_or(key_cache));
+                values.push(output.cache_value.clone().unwrap_or(value_cache));
             }
             let total = prefix.shape().dims()[0];
             Ok(Bf16PrefixKvCache {
@@ -1896,6 +2871,61 @@ pub(in crate::ascend_pi05::model) mod backbone {
             }
         }
 
+        /// Interleave canonical gate/up bias vectors as 512-wide blocks:
+        /// `[gate_chunk0 | up_chunk0 | gate_chunk1 | up_chunk1 ...]`.
+        /// This matches the interleaved packed `gate_up` weight consumed by
+        /// `aclnnGeluMul` on the action-expert GeGLU path.
+        fn interleave_gate_up_bias(
+            &self,
+            gate: &Tensor,
+            up: &Tensor,
+            width: usize,
+            materialize: bool,
+        ) -> Result<Tensor> {
+            const CHUNK: usize = 512;
+            if width % CHUNK != 0
+                || gate.dtype() != DType::BF16
+                || up.dtype() != DType::BF16
+                || gate.numel() != width
+                || up.numel() != width
+            {
+                return Err(Error::Other(format!(
+                    "interleave_gate_up_bias: unsupported width {width} or dtypes"
+                )));
+            }
+            let out = self
+                .ctx()
+                .allocate_output(Shape::new(vec![2 * width]), DType::BF16)?;
+            let out_ptr = device_ptr_of(&out);
+            let gate_ptr = device_ptr_of(gate);
+            let up_ptr = device_ptr_of(up);
+            let chunk_bytes = CHUNK * DType::BF16.size_in_bytes();
+            let stream = self.ctx().raw_stream();
+            for c in 0..width / CHUNK {
+                let gate_dst = out_ptr + 2 * c * chunk_bytes;
+                let up_dst = gate_dst + chunk_bytes;
+                crate::ascend_pi05::backend::ops::aclnn_d2d_copy(
+                    gate_dst,
+                    gate_ptr + c * chunk_bytes,
+                    CHUNK,
+                    DType::BF16,
+                    stream,
+                )?;
+                crate::ascend_pi05::backend::ops::aclnn_d2d_copy(
+                    up_dst,
+                    up_ptr + c * chunk_bytes,
+                    CHUNK,
+                    DType::BF16,
+                    stream,
+                )?;
+            }
+            if materialize {
+                self.materialize_bf16(&out)
+            } else {
+                Ok(out)
+            }
+        }
+
         fn prepare_step_modulation(&self, time_embedding: &Tensor) -> Result<Bf16StepModulation> {
             let conditioning = self.conditioning(time_embedding)?;
             let depth = self.config.action_expert.depth;
@@ -1931,6 +2961,16 @@ pub(in crate::ascend_pi05::model) mod backbone {
             let action_out_bias = self.fold_shift_to_bias(
                 &shift, &self.weights.action_out.weight,
                 self.weights.action_out.bias.as_ref())?;
+            let mut gateup_proj_bias = Vec::with_capacity(depth);
+            for index in 0..depth {
+                let width = gate_proj_bias[index].shape().numel();
+                gateup_proj_bias.push(self.interleave_gate_up_bias(
+                    &gate_proj_bias[index],
+                    &up_proj_bias[index],
+                    width,
+                    false,
+                )?);
+            }
             Ok(Bf16StepModulation {
                 attention_scale_weight,
                 attention_gate,
@@ -1940,6 +2980,7 @@ pub(in crate::ascend_pi05::model) mod backbone {
                 qkv_bias,
                 gate_proj_bias,
                 up_proj_bias,
+                gateup_proj_bias,
                 action_out_bias,
             })
         }
@@ -1956,7 +2997,7 @@ pub(in crate::ascend_pi05::model) mod backbone {
         /// owns its device storage (deep copies the view-backed gates and the
         /// folded biases while their backing intermediates are still alive).
         /// See `prepare_all_modulation_inner` for the materialize flag.
-        fn prepare_all_modulation_materialized(
+        pub(in crate::ascend_pi05) fn prepare_all_modulation_materialized(
             &self,
             time_embeddings: &[Tensor],
         ) -> Result<Vec<Bf16StepModulation>> {
@@ -2016,6 +3057,7 @@ pub(in crate::ascend_pi05::model) mod backbone {
             let mut qkv_bias = vec![Vec::with_capacity(depth); steps];
             let mut gate_proj_bias = vec![Vec::with_capacity(depth); steps];
             let mut up_proj_bias = vec![Vec::with_capacity(depth); steps];
+            let mut gateup_proj_bias = vec![Vec::with_capacity(depth); steps];
             let mut final_norm_scale_weight = vec![Vec::with_capacity(1); steps];
             let mut action_out_bias = vec![Vec::with_capacity(1); steps];
 
@@ -2078,6 +3120,18 @@ pub(in crate::ascend_pi05::model) mod backbone {
                     gate_proj_bias[s].push(gate_bs[s].clone());
                     up_proj_bias[s].push(up_bs[s].clone());
                 }
+                // Interleave `[gate_chunk | up_chunk]` once per step/layer,
+                // outside the timed replay, matching the packed `gate_up`
+                // weight columns consumed by `aclnnGeluMul`.
+                let width = gate_bs[0].shape().numel();
+                for s in 0..steps {
+                    gateup_proj_bias[s].push(self.interleave_gate_up_bias(
+                        &gate_bs[s],
+                        &up_bs[s],
+                        width,
+                        materialize,
+                    )?);
+                }
             }
             // final + action_out (per-step independent)
             let raw = self.modulation_raw_batched(&cond, &self.weights.action_final_modulation)?;
@@ -2113,6 +3167,7 @@ pub(in crate::ascend_pi05::model) mod backbone {
                     qkv_bias: std::mem::take(&mut qkv_bias[s]),
                     gate_proj_bias: std::mem::take(&mut gate_proj_bias[s]),
                     up_proj_bias: std::mem::take(&mut up_proj_bias[s]),
+                    gateup_proj_bias: std::mem::take(&mut gateup_proj_bias[s]),
                     action_out_bias: std::mem::take(&mut action_out_bias[s]).remove(0),
                 });
             }
@@ -2249,7 +3304,7 @@ pub(in crate::ascend_pi05::model) mod backbone {
             //    utilization is 13-22% under aclnnFusedMatmul vs 94% under the
             //    aclnnMatmul path on comparable shapes (verified bit-identical
             //    output; end-to-end time neutral, structure strictly better).
-            let folded = gemm_bf16_matmul(self.ctx(), &shift_batched, weight)?;
+            let folded = gemm_bf16_matmul(self.ctx(), &self.policies, &shift_batched, weight)?;
             // 3) optional bias add — a single batched broadcast add
             //    `[steps, out] + [out]` replaces the per-step 1D add loop.
             //    Each row is independently `folded[s,:] + orig_bias[:]`, so the
@@ -2311,7 +3366,6 @@ pub(in crate::ascend_pi05::model) mod backbone {
             modulation: &Bf16StepModulation,
             prefix: &Bf16PrefixKvCache,
             dt: f32,
-            history: &mut DenoiseHistory,
         ) -> Result<Tensor> {
             if prefix.keys.len() != self.config.action_expert.depth
                 || prefix.values.len() != self.config.action_expert.depth
@@ -2337,61 +3391,132 @@ pub(in crate::ascend_pi05::model) mod backbone {
                     &self.weights.action_in.weight,
                 )?,
             };
-            let mut attention_normalized = None;
-            for index in 0..self.config.action_expert.depth {
+            let depth = self.config.action_expert.depth;
+            let mut pending: Option<(Tensor, Tensor)> = None;
+            for index in 0..depth {
                 let layer = &self.weights.action_layers[index];
-                let next_scale_weight = if index + 1 < self.config.action_expert.depth {
+                let next_scale_weight = if index + 1 < depth {
                     &modulation.attention_scale_weight[index + 1]
                 } else {
                     &modulation.final_norm_scale_weight
                 };
-                let gate_w = &layer.gate;
-                let up_w = &layer.up;
-                let output = action_layer_bf16_with_policies(
-                    self.ctx(),
-                    &self.policies,
-                    self.config.action_expert,
-                    layer,
-                    &hidden,
-                    attention_normalized.as_ref(),
-                    &modulation.attention_scale_weight[index],
-                    &modulation.attention_gate[index],
-                    &modulation.post_attention_scale_weight[index],
-                    &modulation.mlp_gate[index],
-                    next_scale_weight,
-                    &modulation.qkv_bias[index],
-                    &modulation.gate_proj_bias[index],
-                    &modulation.up_proj_bias[index],
-                    &gate_w.weight,
-                    &up_w.weight,
-                    &prefix.keys[index],
-                    &prefix.values[index],
-                    prefix.position_offset,
-                    prefix.tokens,
-                    prefix.tokens + self.config.action_horizon,
-                    self.config.rms_norm_eps,
-                    self.config.rope_theta,
-                )?;
-                hidden = output.hidden;
-                attention_normalized = Some(output.next_normalized);
+                let finish_norm = index + 1 == depth;
+                let (pending_out, final_norm) = if index == 0 {
+                    action_layer_bf16_norm_fused(
+                        self.ctx(),
+                        &self.policies,
+                        self.config.action_expert,
+                        layer,
+                        Some(&hidden),
+                        None,
+                        &modulation.attention_scale_weight[index],
+                        &modulation.attention_gate[index],
+                        &modulation.post_attention_scale_weight[index],
+                        &modulation.mlp_gate[index],
+                        next_scale_weight,
+                        finish_norm,
+                        &modulation.qkv_bias[index],
+                        &modulation.gateup_proj_bias[index],
+                        &prefix.keys[index],
+                        &prefix.values[index],
+                        prefix.position_offset,
+                        prefix.tokens,
+                        prefix.tokens + self.config.action_horizon,
+                        self.config.rms_norm_eps,
+                        self.config.rope_theta,
+                    )?
+                } else {
+                    let (prev_proj, prev_hidden) = pending.take().ok_or_else(|| {
+                        Error::Other("PI0.5 action expert missing deferred norm input".into())
+                    })?;
+                    let prev_gate = &modulation.mlp_gate[index - 1];
+                    action_layer_bf16_norm_fused(
+                        self.ctx(),
+                        &self.policies,
+                        self.config.action_expert,
+                        layer,
+                        None,
+                        Some((
+                            &prev_proj,
+                            &prev_hidden,
+                            prev_gate,
+                            &modulation.attention_scale_weight[index],
+                        )),
+                        &modulation.attention_scale_weight[index],
+                        &modulation.attention_gate[index],
+                        &modulation.post_attention_scale_weight[index],
+                        &modulation.mlp_gate[index],
+                        next_scale_weight,
+                        finish_norm,
+                        &modulation.qkv_bias[index],
+                        &modulation.gateup_proj_bias[index],
+                        &prefix.keys[index],
+                        &prefix.values[index],
+                        prefix.position_offset,
+                        prefix.tokens,
+                        prefix.tokens + self.config.action_horizon,
+                        self.config.rms_norm_eps,
+                        self.config.rope_theta,
+                    )?
+                };
+                let _ = final_norm;
+                pending = pending_out;
             }
-            let hidden = attention_normalized.ok_or_else(|| {
+            let (final_projected, final_hidden) = pending.take().ok_or_else(|| {
                 Error::Other("PI0.5 action expert must contain at least one layer".into())
             })?;
-            let velocity = gemm_bias_bf16(
-                self.ctx(),
-                &self.policies,
-                &hidden,
-                &self.weights.action_out.weight,
-                &modulation.action_out_bias,
-            )?;
-            let (velocity, dt) = history.update(
-                self.ctx(),
-                self.config.denoise_solver,
-                velocity,
-                dt,
-            )?;
-            let updated = euler_update_bf16(self.ctx(), state, &velocity, dt)?;
+            let final_gate = &modulation.mlp_gate[depth - 1];
+            let final_weight = &modulation.final_norm_scale_weight;
+            let mut updated_fused: Option<Tensor> = None;
+            #[cfg(feature = "ascend-950-bf16")]
+            if final_projected.shape().dims() == [50, 1024]
+                && self.weights.action_out.weight.shape().dims() == [1024, 32]
+                && modulation.action_out_bias.numel() == 32
+                && state.shape().dims() == [50, 32]
+            {
+                let mut normalized =
+                    self.ctx().allocate_output(Shape::new(vec![50, 1024]), DType::BF16)?;
+                let mut updated =
+                    self.ctx().allocate_output(Shape::new(vec![50, 32]), DType::BF16)?;
+                if crate::ascend_pi05::backend::ops::action_out_norm_euler_950(
+                    self.ctx(),
+                    &final_projected,
+                    final_gate,
+                    &final_hidden,
+                    final_weight,
+                    self.config.rms_norm_eps,
+                    &self.weights.action_out.weight,
+                    &modulation.action_out_bias,
+                    state,
+                    dt,
+                    &normalized,
+                    &updated,
+                )? {
+                    updated_fused = Some(updated);
+                }
+            }
+            let updated = match updated_fused {
+                Some(updated) => updated,
+                None => {
+                    let hidden = gate_residual_rms_bf16(
+                        self.ctx(),
+                        &final_projected,
+                        final_gate,
+                        &final_hidden,
+                        final_weight,
+                        self.config.rms_norm_eps,
+                    )?
+                    .normalized;
+                    let velocity = gemm_bias_bf16(
+                        self.ctx(),
+                        &self.policies,
+                        &hidden,
+                        &self.weights.action_out.weight,
+                        &modulation.action_out_bias,
+                    )?;
+                    euler_update_bf16(self.ctx(), state, &velocity, dt)?
+                }
+            };
             Ok(updated)
         }
 
@@ -2403,15 +3528,15 @@ pub(in crate::ascend_pi05::model) mod backbone {
             dt: f32,
         ) -> Result<Tensor> {
             let modulation = self.prepare_step_modulation(time_embedding)?;
-            self.denoise_step_with_modulation(
-                state, &modulation, prefix, dt, &mut DenoiseHistory::default(),
-            )
+            self.denoise_step_with_modulation(state, &modulation, prefix, dt)
         }
     }
 
     impl super::super::Blocks for Bf16Blocks {
         type Prefix = Bf16PrefixKvCache;
         type StepModulation = Bf16StepModulation;
+        /// The BF16 timeline folds the solver update into
+        /// `action_out_norm_euler`, so a step keeps no host-side history.
         type ActionScratch = DenoiseHistory;
         fn config(&self) -> &Pi05Config {
             &self.config
@@ -2437,8 +3562,7 @@ pub(in crate::ascend_pi05::model) mod backbone {
             self.prepare_all_modulation(embeddings)
         }
         fn capture_modulation(
-            &self,
-            embeddings: &[Tensor],
+            &self, embeddings: &[Tensor],
         ) -> Result<Option<Vec<Self::StepModulation>>> {
             self.prepare_all_modulation_materialized(embeddings).map(Some)
         }
@@ -2465,19 +3589,20 @@ pub(in crate::ascend_pi05::model) mod backbone {
             dt: f32,
             scratch: &mut Self::ActionScratch,
         ) -> Result<Tensor> {
-            self.denoise_step_with_modulation(state, modulation, prefix, dt, scratch)
+            let _ = scratch;
+            self.denoise_step_with_modulation(state, modulation, prefix, dt)
         }
     }
 }
 
-impl PrepareBlocks for backbone::Bf16Blocks {
+impl super::PrepareBlocks for backbone::Bf16Blocks {
     fn backend(&self) -> &std::sync::Arc<crate::ascend_pi05::backend::Context> {
         &self.backend
     }
     fn workspace_requirements(
         &self,
         _tokens: usize,
-    ) -> apxinf_core::Result<WorkspaceRequirements> {
+    ) -> apxinf_core::Result<super::WorkspaceRequirements> {
         // Workspace pool for aclnn operators + output tensor arena.
         // Two uses during graph capture: (1) run_op workspace — alloc +
         // rewind per op, only needs peak single-op size; (2) allocate_output
@@ -2495,7 +3620,7 @@ impl PrepareBlocks for backbone::Bf16Blocks {
         // Pool is allocated ONCE (model-runner-level session reuse), so 6GB
         // does not cause HBM fragmentation.
         // If this returns Err in practice, increase here.
-        Ok(WorkspaceRequirements {
+        Ok(super::WorkspaceRequirements {
             bytes: 6 * 1024 * 1024 * 1024,
         })
     }

@@ -1,5 +1,13 @@
 //! GEMM operations — `aclnnMatmul` and `aclnnGeGlu`.
 
+#[cfg(feature = "950-mxfp4")]
+mod gemm_mxfp4;
+
+#[cfg(feature = "950-mxfp4")]
+pub use gemm_mxfp4::{add_rms_norm_dynamic_mx_quant, dynamic_mx_quant, quant_matmul_mx_w4a4};
+
+mod gemm_fp8;
+
 use apxinf_core::{DType, Device, Error, Result, Tensor};
 
 use crate::runtime::execution::context::AscendNewContext;
@@ -63,17 +71,25 @@ impl WeightVersion {
     }
 }
 
-/// Quantization mode for GEMM. Ascend implements None and W8A8.
+/// Quantization mode for GEMM. Ascend implements None, W8A8 and FP8 W8A8.
 #[derive(Clone, Debug)]
 pub enum GemmQuantization<'a> {
     None,
-    Fp8 {
-        row_scales: &'a Tensor,
-        channel_scales: &'a Tensor,
-    },
     W8A8 {
         row_scales: &'a Tensor,
         channel_scales: &'a Tensor,
+    },
+    /// FP8 W8A8 via `aclnnQuantMatmulV4` (QuantBatchMatmulV3): both operands are
+    /// F8E4M3 codes, `channel_scales` is the per-output-channel weight scale [N]
+    /// and `pertoken_scale` is the optional per-token activation scale [M]
+    /// (Some for dynamic-quantized activations, None for cast-only recipes where
+    /// the activation scale is 1). Output is BF16/F16.
+    Fp8 {
+        channel_scales: &'a Tensor,
+        pertoken_scale: Option<&'a Tensor>,
+        /// Weight stored [N,K] (reference `nd` layout) and consumed via
+        /// `transposeB`; false keeps the [K,N] row-major layout.
+        transpose_b: bool,
     },
     Fp8UnitScale,
     Nvfp4 {
@@ -128,6 +144,8 @@ impl<'a> GemmArgs<'a> {
 /// Arguments for fused GEMM + GeGLU.
 pub struct GemmGegluArgs<'a> {
     pub gemm: GemmArgs<'a>,
+    /// Optional `[2N]` bias added to the pre-activation GEMM output.
+    pub bias: Option<&'a Tensor>,
 }
 
 /// Arguments for fused GEMM + bias: `out = a @ b + bias`.
@@ -139,6 +157,12 @@ pub struct GemmBiasArgs<'a> {
     pub gemm: GemmArgs<'a>,
     pub bias: &'a Tensor,
 }
+#[cfg(feature = "950-bf16")]
+pub struct GemmBiasGeluArgs<'a> {
+    pub gemm: GemmArgs<'a>,
+    pub bias: &'a Tensor,
+}
+
 
 /// Fused-op-type string tags for `aclnnFusedMatmul`.
 ///
@@ -147,6 +171,10 @@ pub struct GemmBiasArgs<'a> {
 const FUSED_OP_NONE: &str = "";
 const FUSED_OP_GELU: &str = "Gelu";
 const FUSED_OP_GELU_TANH: &str = "GeluTanh";
+#[allow(dead_code)]
+const FUSED_OP_MUL: &str = "mul";
+#[allow(dead_code)]
+const FUSED_OP_ADD: &str = "add";
 
 // ── Implementations ───────────────────────────────────────────────────
 
@@ -159,6 +187,19 @@ pub fn gemm(ctx: &AscendNewContext, args: GemmArgs<'_>) -> Result<()> {
         } => {
             return gemm_w8a8(ctx, &args, row_scales, channel_scales);
         }
+        GemmQuantization::Fp8 {
+            channel_scales,
+            pertoken_scale,
+            transpose_b,
+        } => {
+            return gemm_fp8::gemm_fp8_w8a8(
+                ctx,
+                &args,
+                *pertoken_scale,
+                channel_scales,
+                *transpose_b,
+            );
+        }
         GemmQuantization::None => {}
         _ => {
             return Err(Error::Other(
@@ -167,7 +208,7 @@ pub fn gemm(ctx: &AscendNewContext, args: GemmArgs<'_>) -> Result<()> {
         }
     }
     if args.policy.impl_preference == GemmImpl::AclnnFusedMatmul {
-        return gemm_fused(ctx, args.a, args.b, None, FUSED_OP_NONE, args.out);
+        return gemm_fused(ctx, args.a, args.b, None, None, FUSED_OP_NONE, args.out);
     }
     let stream = ctx.raw_stream();
     let dtype = args.a.dtype();
@@ -176,7 +217,7 @@ pub fn gemm(ctx: &AscendNewContext, args: GemmArgs<'_>) -> Result<()> {
     let out_ptr = device_ptr(args.out)?;
 
     let acl_a = crate::runtime::acl_tensor::AclTensor::from_device(a_ptr, args.a.shape(), dtype);
-    #[cfg(feature = "950-bf16")]
+    #[cfg(any(feature = "950-bf16", feature = "950-fp8", feature = "950-mxfp4"))]
     let use_nz = args.b.dtype() == DType::BF16
         && args.b.shape().dims().len() == 2
         && args.b.shape().dims()[0] % 16 == 0
@@ -190,7 +231,7 @@ pub fn gemm(ctx: &AscendNewContext, args: GemmArgs<'_>) -> Result<()> {
             || (args.a.shape().dims()[0] == 50
                 && (args.b.shape().dims() == [1024, 8192]
                     || args.b.shape().dims() == [4096, 1024])));
-    #[cfg(feature = "950-bf16")]
+    #[cfg(any(feature = "950-bf16", feature = "950-fp8", feature = "950-mxfp4"))]
     let acl_b = if use_nz && args.weight_version.is_some() {
         let d = args.b.shape().dims();
         let w = nz_bf16_weight(ctx, args.b, args.weight_version.unwrap())?;
@@ -198,7 +239,7 @@ pub fn gemm(ctx: &AscendNewContext, args: GemmArgs<'_>) -> Result<()> {
     } else {
         weight_descriptor(ctx, args.b, args.weight_version)?
     };
-    #[cfg(not(feature = "950-bf16"))]
+    #[cfg(not(any(feature = "950-bf16", feature = "950-fp8", feature = "950-mxfp4")))]
     let acl_b = weight_descriptor(ctx, args.b, args.weight_version)?;
     let acl_out = crate::runtime::acl_tensor::AclTensor::from_device(out_ptr, args.out.shape(), dtype);
 
@@ -229,36 +270,65 @@ pub fn gemm(ctx: &AscendNewContext, args: GemmArgs<'_>) -> Result<()> {
 pub fn gemm_geglu(ctx: &AscendNewContext, args: GemmGegluArgs<'_>) -> Result<()> {
     let a = args.gemm.a.shape().dims();
     let b = args.gemm.b.shape().dims();
-    if a.len() != 2
-        || b.len() != 2
-        || a.contains(&0)
+    if a.len() != 2 || b.len() != 2 {
+        return Err(Error::Other("GEMM GeGLU requires rank-2 operands".into()));
+    }
+    // [2N,K] transposeB layout: K is b[1], 2N is b[0]. Otherwise [K,2N].
+    let transpose_b = matches!(
+        &args.gemm.quantization,
+        GemmQuantization::Fp8 { transpose_b: true, .. }
+    );
+    let (k, two_n) = if transpose_b { (b[1], b[0]) } else { (b[0], b[1]) };
+    if a.contains(&0)
         || b.contains(&0)
-        || a[1] != b[0]
-        || b[1] % 2 != 0
-        || args.gemm.out.shape().dims() != [a[0], b[1] / 2]
-        || !matches!(args.gemm.out.dtype(), DType::BF16 | DType::F16)
+        || a[1] != k
+        || two_n % 2 != 0
+        || args.gemm.out.shape().dims() != [a[0], two_n / 2]
+        || !matches!(
+            args.gemm.out.dtype(),
+            DType::BF16 | DType::F16 | DType::F8E4M3
+        )
     {
         return Err(Error::Other(
-            "GEMM GeGLU requires [M,K]@[K,2N] -> float [M,N]".into(),
+            "GEMM GeGLU requires [M,K]@[K,2N]/[2N,K] -> float/F8 [M,N]".into(),
         ));
     }
     validate_bindings(ctx, &[args.gemm.a, args.gemm.b], &[args.gemm.out])?;
+    // Language gate/up: the native 950 kernel owns the fixed `[M,2048] @
+    // [2048,32768] -> [M,16384]` shape; every other row count falls back to the
+    // GEMM + aclnnGeluMul pair, which reads the interleaved columns directly.
+    // BF16-only native fast path: its kernels live in the separate
+    // BF16 native fusion library.
+    #[cfg(feature = "950-bf16")]
+    let interleaved_language = args.gemm.a.dtype() == DType::BF16
+        && args.gemm.b.dtype() == DType::BF16
+        && args.gemm.out.dtype() == DType::BF16
+        && args.gemm.b.shape().dims() == [2048, 32768]
+        && args.gemm.a.shape().dims()[1] == 2048
+        && args.gemm.out.shape().dims() == [args.gemm.a.shape().dims()[0], 16384]
+        && args.bias.is_none();
+    #[cfg(feature = "950-bf16")]
+    if interleaved_language && a[0] == 951 {
+        return super::fusions::enqueue_lm_gate_up_geglu(
+            ctx, args.gemm.a, args.gemm.b, args.gemm.out,
+        );
+    }
     let stream = ctx.raw_stream();
     let dtype = args.gemm.out.dtype();
+    // The projection itself stays BF16; only the fused GeGLU epilogue emits F8.
+    let gemm_dtype = if dtype == DType::F8E4M3 { DType::BF16 } else { dtype };
 
     // GEMM output shape: [M, 2N] (gate + up concatenated)
     let a_dims = args.gemm.a.shape().dims();
-    let b_dims = args.gemm.b.shape().dims();
     let m = a_dims[a_dims.len() - 2];
-    let n = b_dims[b_dims.len() - 1];
+    let n = two_n;
     let gemm_out_shape = apxinf_core::Shape::new(vec![m, n]);
     let geglu_out_shape = apxinf_core::Shape::new(vec![m, n / 2]);
 
     // Allocate intermediate GEMM output [M, 2N]
-    let gemm_out = ctx.allocate_output(gemm_out_shape.clone(), dtype)?;
+    let gemm_out = ctx.allocate_output(gemm_out_shape.clone(), gemm_dtype)?;
 
     let mut gemm_out = gemm_out;
-    let gemm_out_ptr = device_ptr(&gemm_out)?;
     gemm(
         ctx,
         GemmArgs {
@@ -272,8 +342,57 @@ pub fn gemm_geglu(ctx: &AscendNewContext, args: GemmGegluArgs<'_>) -> Result<()>
             weight_version: args.gemm.weight_version,
         },
     )?;
-
     #[cfg(feature = "950-bf16")]
+    if interleaved_language {
+        return super::fusions::enqueue_lm_gate_up_geglu_gelu_mul(
+            ctx, &gemm_out, args.gemm.out, a[0],
+        );
+    }
+    // The reference routes biased gate/up through `aclnnAddmmWeightNz` when the
+    // projection is the wide expert one (`[50,1024] @ [1024,8192]`): the NZ weight
+    // plus the bias epilogue measured faster there, while the much larger LM
+    // projection stays on the fused/bias path.
+    if let Some(bias) = args.bias {
+        #[cfg(any(feature = "950-bf16", feature = "950-fp8", feature = "950-mxfp4"))]
+        if n == 8192
+            && m <= 64
+            && args.gemm.weight_version.is_some()
+            && bias.dtype() == DType::BF16
+        {
+            run_addmm_weight_nz_950(
+                ctx,
+                args.gemm.a,
+                args.gemm.b,
+                bias,
+                args.gemm.out,
+                args.gemm.weight_version.unwrap(),
+            )?;
+            return Ok(());
+        }
+        let out_shape = gemm_out.shape().clone();
+        let bias_shape = bias.shape().clone();
+        super::aclnn_inplace_add(
+            device_ptr(&gemm_out)?,
+            device_ptr(bias)?,
+            &out_shape,
+            &bias_shape,
+            gemm_dtype,
+            ctx.raw_stream(),
+        )
+        .map_err(|e| Error::Other(format!("GEMM GeGLU bias add: {e}")))?;
+    }
+    let gemm_out_ptr = device_ptr(&gemm_out)?;
+
+    #[cfg(any(feature = "950-bf16", feature = "950-fp8", feature = "950-mxfp4"))]
+    if dtype == DType::F8E4M3 {
+        if super::fusions::try_geglu_f8(ctx, &gemm_out, args.gemm.out)? {
+            return Ok(());
+        }
+        return Err(Error::Other(
+            "GEMM GeGLU F8 epilogue unavailable for this shape".into(),
+        ));
+    }
+    #[cfg(any(feature = "950-bf16", feature = "950-fp8", feature = "950-mxfp4"))]
     if super::fusions::try_geglu(ctx, &gemm_out, args.gemm.out)? {
         return Ok(());
     }
@@ -325,7 +444,7 @@ pub(super) fn device_ptr(tensor: &Tensor) -> Result<usize> {
 /// Prepare a physical [N,K] copy once for explicitly immutable weights.
 /// Source storage is retained so a cached pointer cannot be recycled; packing
 /// is standalone storage and must finish during warmup, before capture.
-#[cfg(feature = "950-bf16")]
+#[cfg(any(feature = "950-bf16", feature = "950-fp8", feature = "950-mxfp4"))]
 fn transposed_weight(
     ctx: &AscendNewContext,
     weight: &Tensor,
@@ -353,7 +472,7 @@ fn transposed_weight(
     Ok(packed)
 }
 
-#[cfg(feature = "950-bf16")]
+#[cfg(any(feature = "950-bf16", feature = "950-fp8", feature = "950-mxfp4"))]
 fn nz_weight(ctx: &AscendNewContext, weight: &Tensor, version: WeightVersion) -> Result<Tensor> {
     let dims = weight.shape().dims();
     let (k, n) = (dims[0], dims[1]);
@@ -380,8 +499,8 @@ fn nz_weight(ctx: &AscendNewContext, weight: &Tensor, version: WeightVersion) ->
     Ok(packed)
 }
 
-#[cfg(feature = "950-bf16")]
-fn nz_bf16_weight(
+#[cfg(any(feature = "950-bf16", feature = "950-fp8", feature = "950-mxfp4"))]
+pub(crate) fn nz_bf16_weight(
     ctx: &AscendNewContext,
     weight: &Tensor,
     version: WeightVersion,
@@ -417,13 +536,13 @@ fn weight_descriptor(
 ) -> Result<crate::runtime::acl_tensor::AclTensor> {
     // Large down projections favor ND on 910B: physical transpose selects
     // a slower tiling. Keep logical weights and quantization unchanged.
-    #[cfg(feature = "950-bf16")]
+    #[cfg(any(feature = "950-bf16", feature = "950-fp8", feature = "950-mxfp4"))]
     if weight.dtype() == DType::BF16 && weight.shape().dims() == [16384, 2048] {
         return Ok(crate::runtime::acl_tensor::AclTensor::from_device(
             device_ptr(weight)?, weight.shape(), weight.dtype(),
         ));
     }
-    #[cfg(feature = "950-bf16")]
+    #[cfg(any(feature = "950-bf16", feature = "950-fp8", feature = "950-mxfp4"))]
     if let Some(version) =
         version.filter(|_| weight.dtype() == DType::BF16 && weight.shape().dims().len() == 2)
     {
@@ -457,13 +576,13 @@ pub fn dynamic_quantize(
     if dims.len() != 2
         || dims.contains(&0)
         || !matches!(input.dtype(), DType::BF16 | DType::F16)
-        || codes.dtype() != DType::I8
+        || !matches!(codes.dtype(), DType::I8 | DType::F8E4M3)
         || codes.shape() != input.shape()
         || scales.dtype() != DType::F32
         || scales.shape().dims() != [dims[0]]
     {
         return Err(Error::Other(
-            "dynamic_quantize expects float [M,K], I8 [M,K], F32 [M]".into(),
+            "dynamic_quantize expects float [M,K], I8/FP8 [M,K], F32 [M]".into(),
         ));
     }
     validate_bindings(ctx, &[input], &[codes, scales])?;
@@ -530,7 +649,7 @@ fn gemm_w8a8(
             t.dtype(),
         ))
     };
-    #[cfg(feature = "950-bf16")]
+    #[cfg(any(feature = "950-bf16", feature = "950-fp8", feature = "950-mxfp4"))]
     let packed = if let Some(version) = args
         .weight_version
         .filter(|_| a[0] >= 128 && b[0] % 16 == 0 && b[1] % 32 == 0)
@@ -539,13 +658,13 @@ fn gemm_w8a8(
     } else {
         None
     };
-    #[cfg(feature = "950-bf16")]
+    #[cfg(any(feature = "950-bf16", feature = "950-fp8", feature = "950-mxfp4"))]
     let b_descriptor = if let Some(weight) = &packed {
         crate::runtime::acl_tensor::AclTensor::from_device_nz_i8(device_ptr(weight)?, b[0], b[1])
     } else {
         desc(args.b)?
     };
-    #[cfg(not(feature = "950-bf16"))]
+    #[cfg(not(any(feature = "950-bf16", feature = "950-fp8", feature = "950-mxfp4")))]
     let b_descriptor = desc(args.b)?;
     let (a, b, row, channel, out) = (
         desc(args.a)?,
@@ -720,13 +839,13 @@ mod int8_tests {
             assert!(gemm(&ctx, bad).is_err());
             drop(captured);
         }
-        #[cfg(feature = "950-bf16")]
+        #[cfg(any(feature = "950-bf16", feature = "950-fp8", feature = "950-mxfp4"))]
         {
             check_immutable_w8a8_packing_reference_replay_and_version(&ctx);
             check_bf16_nz_reference_replay(&ctx);
         }
     }
-    #[cfg(feature = "950-bf16")]
+    #[cfg(any(feature = "950-bf16", feature = "950-fp8", feature = "950-mxfp4"))]
     fn check_bf16_nz_reference_replay(ctx: &AscendNewContext) {
         for (m, k, n) in [
             (50, 2048, 1024),
@@ -779,7 +898,7 @@ mod int8_tests {
             );
         }
     }
-    #[cfg(feature = "950-bf16")]
+    #[cfg(any(feature = "950-bf16", feature = "950-fp8", feature = "950-mxfp4"))]
     fn check_immutable_w8a8_packing_reference_replay_and_version(ctx: &AscendNewContext) {
         for (m, k, n) in [
             (17, 2048, 2048),
@@ -1008,7 +1127,7 @@ pub fn gemm_bias(ctx: &AscendNewContext, args: GemmBiasArgs<'_>) -> Result<()> {
             .map_err(|e| Error::Other(format!("gemm_bias add: {e}")))
         }
         GemmImpl::AclnnFusedMatmul => {
-            gemm_fused(ctx, args.gemm.a, args.gemm.b, Some(args.bias), FUSED_OP_NONE, args.gemm.out)
+            gemm_fused(ctx, args.gemm.a, args.gemm.b, Some(args.bias), None, FUSED_OP_NONE, args.gemm.out)
         }
     }
 }
@@ -1057,6 +1176,7 @@ fn gemm_fused(
     a: &Tensor,
     b: &Tensor,
     bias: Option<&Tensor>,
+    x3: Option<&Tensor>,
     fused_op: &str,
     out: &mut Tensor,
 ) -> Result<()> {
@@ -1069,6 +1189,16 @@ fn gemm_fused(
     let acl_bias = bias.map(|t| {
         crate::runtime::acl_tensor::AclTensor::from_device(device_ptr(t).unwrap_or(0), t.shape(), dtype)
     });
+    // Extra operand for the `mul` / `add` fused epilogues (`aclnnFusedMatmul`
+    // multiplies or adds it to the matmul result). NULL when the epilogue is a
+    // plain activation.
+    let acl_x3 = x3.map(|t| {
+        crate::runtime::acl_tensor::AclTensor::from_device(
+            device_ptr(t).unwrap_or(0),
+            t.shape(),
+            dtype,
+        )
+    });
     let fused_op_c = std::ffi::CString::new(fused_op).map_err(|_| Error::Other("fused_op contains NUL".into()))?;
 
     crate::runtime::acl_tensor::run_op(
@@ -1077,7 +1207,7 @@ fn gemm_fused(
                 acl_a.raw(),
                 acl_b.raw(),
                 acl_bias.as_ref().map_or(std::ptr::null(), |t| t.raw()),
-                std::ptr::null(), // x3 (extra operand, NULL for none/gelu)
+                acl_x3.as_ref().map_or(std::ptr::null(), |t| t.raw()),
                 fused_op_c.as_ptr(),
                 0, // cube_math_type: 0 = default
                 acl_out.raw(),
@@ -1092,4 +1222,960 @@ fn gemm_fused(
         "aclnnFusedMatmul",
     )
     .map_err(|e| Error::Other(format!("gemm_fused: {e}")))
+}
+
+// ── BF16 950 native GEMM family ────────────────────────────────────────
+#[cfg(feature = "950-bf16")]
+pub fn action_gate_up_raw_950(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    weight: &Tensor,
+    bias: &Tensor,
+    output: &mut Tensor,
+) -> Result<bool> {
+    if !(input.dtype() == DType::BF16
+        && weight.dtype() == DType::BF16
+        && bias.dtype() == DType::BF16
+        && output.dtype() == DType::BF16
+        && input.device() == Device::Npu(ctx.device_id())
+        && weight.device() == Device::Npu(ctx.device_id())
+        && bias.device() == Device::Npu(ctx.device_id())
+        && output.device() == Device::Npu(ctx.device_id()))
+        || input.shape().dims() != [50, 1024]
+        || weight.shape().dims() != [1024, 8192]
+        || bias.numel() != 8192
+        || output.shape().dims() != [50, 8192]
+    {
+        return Ok(false);
+    }
+    run_addmm_weight_nz_950(ctx, input, weight, bias, output, WeightVersion::new(1))?;
+    Ok(true)
+}
+
+#[cfg(feature = "950-bf16")]
+pub fn action_gate_up_norm_950(
+    ctx: &AscendNewContext,
+    projected: &Tensor,
+    residual: &Tensor,
+    gate: &Tensor,
+    norm_weight: &Tensor,
+    eps: f32,
+    weight: &Tensor,
+    bias: &Tensor,
+    hidden: &mut Tensor,
+    normalized: &mut Tensor,
+    output: &mut Tensor,
+) -> Result<bool> {
+    let dev = Device::Npu(ctx.device_id());
+    if !(projected.dtype() == DType::BF16
+        && residual.dtype() == DType::BF16
+        && gate.dtype() == DType::BF16
+        && norm_weight.dtype() == DType::BF16
+        && weight.dtype() == DType::BF16
+        && bias.dtype() == DType::BF16
+        && hidden.dtype() == DType::BF16
+        && normalized.dtype() == DType::BF16
+        && output.dtype() == DType::BF16
+        && projected.device() == dev
+        && residual.device() == dev
+        && gate.device() == dev
+        && norm_weight.device() == dev
+        && weight.device() == dev
+        && bias.device() == dev
+        && hidden.device() == dev
+        && normalized.device() == dev
+        && output.device() == dev)
+        || projected.shape().dims() != [50, 1024]
+        || residual.shape().dims() != [50, 1024]
+        || gate.numel() != 1024
+        || norm_weight.numel() != 1024
+        || weight.shape().dims() != [1024, 8192]
+        || bias.numel() != 8192
+        || hidden.shape().dims() != [50, 1024]
+        || normalized.shape().dims() != [50, 1024]
+        || output.shape().dims() != [50, 8192]
+        || !eps.is_finite()
+        || eps <= 0.0
+    {
+        return Ok(false);
+    }
+    let packed = nz_bf16_weight(ctx, weight, WeightVersion::new(1))?;
+    super::fusions::enqueue_action_gate_up_norm(
+        ctx,
+        projected,
+        residual,
+        gate,
+        norm_weight,
+        hidden,
+        normalized,
+        &packed,
+        bias,
+        output,
+        eps,
+    )?;
+    Ok(true)
+}
+
+#[cfg(feature = "950-bf16")]
+pub fn action_down_geglu_950(
+    ctx: &AscendNewContext,
+    gate_up: &Tensor,
+    bias: Option<&Tensor>,
+    weight: &Tensor,
+    output: &mut Tensor,
+) -> Result<bool> {
+    let dev = Device::Npu(ctx.device_id());
+    if !(gate_up.dtype() == DType::BF16
+        && weight.dtype() == DType::BF16
+        && output.dtype() == DType::BF16
+        && gate_up.device() == dev
+        && weight.device() == dev
+        && output.device() == dev)
+        || gate_up.shape().dims() != [50, 8192]
+        || weight.shape().dims() != [4096, 1024]
+        || output.shape().dims() != [50, 1024]
+    {
+        return Ok(false);
+    }
+    if let Some(b) = bias {
+        if b.dtype() != DType::BF16 || b.device() != dev || b.numel() != 8192 {
+            return Ok(false);
+        }
+    }
+    let packed = nz_bf16_weight(ctx, weight, WeightVersion::new(1))?;
+    let activated = ctx.allocate_output(apxinf_core::Shape::new(vec![50, 4096]), DType::BF16)?;
+    super::fusions::enqueue_action_down_geglu(ctx, gate_up, bias, &activated, &packed, output)?;
+    Ok(true)
+}
+
+#[cfg(feature = "950-bf16")]
+pub fn action_out_norm_euler_950(
+    ctx: &AscendNewContext,
+    projected: &Tensor,
+    gate: &Tensor,
+    residual: &Tensor,
+    norm_weight: &Tensor,
+    eps: f32,
+    weight: &Tensor,
+    bias: &Tensor,
+    state: &Tensor,
+    dt: f32,
+    normalized: &Tensor,
+    updated: &Tensor,
+) -> Result<bool> {
+    let dev = Device::Npu(ctx.device_id());
+    if !(projected.dtype() == DType::BF16
+        && gate.dtype() == DType::BF16
+        && residual.dtype() == DType::BF16
+        && norm_weight.dtype() == DType::BF16
+        && weight.dtype() == DType::BF16
+        && bias.dtype() == DType::BF16
+        && state.dtype() == DType::BF16
+        && normalized.dtype() == DType::BF16
+        && updated.dtype() == DType::BF16
+        && projected.device() == dev
+        && gate.device() == dev
+        && residual.device() == dev
+        && norm_weight.device() == dev
+        && weight.device() == dev
+        && bias.device() == dev
+        && state.device() == dev
+        && normalized.device() == dev
+        && updated.device() == dev)
+        || projected.shape().dims() != [50, 1024]
+        || residual.shape().dims() != [50, 1024]
+        || gate.shape().numel() != 1024
+        || norm_weight.shape().numel() != 1024
+        || weight.shape().dims() != [1024, 32]
+        || bias.numel() != 32
+        || state.shape().dims() != [50, 32]
+        || normalized.shape().dims() != [50, 1024]
+        || updated.shape().dims() != [50, 32]
+        || !eps.is_finite()
+        || eps <= 0.0
+        || !dt.is_finite()
+    {
+        return Ok(false);
+    }
+    super::fusions::enqueue_action_out_norm_euler(
+        ctx,
+        projected,
+        gate,
+        residual,
+        norm_weight,
+        eps,
+        weight,
+        bias,
+        state,
+        dt,
+        normalized,
+        updated,
+    )?;
+    Ok(true)
+}
+
+#[cfg(feature = "950-bf16")]
+pub fn lm_down_950(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    weight: &Tensor,
+    output: &mut Tensor,
+) -> Result<bool> {
+    let dev = Device::Npu(ctx.device_id());
+    if !(input.dtype() == DType::BF16
+        && weight.dtype() == DType::BF16
+        && output.dtype() == DType::BF16
+        && input.device() == dev
+        && weight.device() == dev
+        && output.device() == dev)
+        || input.shape().dims() != [951, 16384]
+        || weight.shape().dims() != [16384, 2048]
+        || output.shape().dims() != [951, 2048]
+    {
+        return Ok(false);
+    }
+    super::fusions::enqueue_lm_down_950(ctx, input, weight, output)?;
+    Ok(true)
+}
+
+#[cfg(feature = "950-bf16")]
+pub fn action_output_950(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    weight: &Tensor,
+    output: &mut Tensor,
+) -> Result<bool> {
+    let dev = Device::Npu(ctx.device_id());
+    if !(input.dtype() == DType::BF16
+        && weight.dtype() == DType::BF16
+        && output.dtype() == DType::BF16
+        && input.device() == dev
+        && weight.device() == dev
+        && output.device() == dev)
+        || input.shape().dims() != [50, 2048]
+        || weight.shape().dims() != [2048, 1024]
+        || output.shape().dims() != [50, 1024]
+    {
+        return Ok(false);
+    }
+    let packed = nz_bf16_weight(ctx, weight, WeightVersion::new(1))?;
+    super::fusions::enqueue_action_output_950(ctx, input, &packed, output)?;
+    Ok(true)
+}
+
+#[cfg(feature = "950-bf16")]
+pub fn vision_qkv_split_950(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    weight: &Tensor,
+    bias: &Tensor,
+    q: &mut Tensor,
+    k: &mut Tensor,
+    v: &mut Tensor,
+) -> Result<bool> {
+    let dev = Device::Npu(ctx.device_id());
+    if !(input.dtype() == DType::BF16
+        && weight.dtype() == DType::BF16
+        && bias.dtype() == DType::BF16
+        && q.dtype() == DType::BF16
+        && k.dtype() == DType::BF16
+        && v.dtype() == DType::BF16
+        && input.device() == dev
+        && weight.device() == dev
+        && bias.device() == dev
+        && q.device() == dev
+        && k.device() == dev
+        && v.device() == dev)
+        || input.shape().dims() != [768, 1152]
+        || weight.shape().dims() != [1152, 3456]
+        || bias.numel() != 3456
+        || q.shape().dims() != [768, 16, 72]
+        || k.shape().dims() != [768, 16, 72]
+        || v.shape().dims() != [768, 16, 72]
+    {
+        return Ok(false);
+    }
+    let packed = nz_bf16_weight(ctx, weight, WeightVersion::new(1))?;
+    super::fusions::enqueue_vision_qkv_split_950(
+        ctx, input, &packed, bias, q, k, v,
+    )?;
+    Ok(true)
+}
+
+#[cfg(feature = "950-bf16")]
+pub fn vision_qkv_split_norm_950(
+    ctx: &AscendNewContext,
+    x1: &Tensor,
+    residual: &Tensor,
+    proj_bias: &Tensor,
+    norm_weight: &Tensor,
+    norm_bias: &Tensor,
+    eps: f32,
+    hidden_out: &mut Tensor,
+    normalized: &mut Tensor,
+    weight: &Tensor,
+    bias: &Tensor,
+    q: &mut Tensor,
+    k: &mut Tensor,
+    v: &mut Tensor,
+) -> Result<bool> {
+    let dev = Device::Npu(ctx.device_id());
+    if !(x1.dtype() == DType::BF16
+        && residual.dtype() == DType::BF16
+        && proj_bias.dtype() == DType::BF16
+        && norm_weight.dtype() == DType::BF16
+        && norm_bias.dtype() == DType::BF16
+        && hidden_out.dtype() == DType::BF16
+        && normalized.dtype() == DType::BF16
+        && weight.dtype() == DType::BF16
+        && bias.dtype() == DType::BF16
+        && q.dtype() == DType::BF16
+        && k.dtype() == DType::BF16
+        && v.dtype() == DType::BF16
+        && x1.device() == dev
+        && residual.device() == dev
+        && proj_bias.device() == dev
+        && norm_weight.device() == dev
+        && norm_bias.device() == dev
+        && hidden_out.device() == dev
+        && normalized.device() == dev
+        && weight.device() == dev
+        && bias.device() == dev
+        && q.device() == dev
+        && k.device() == dev
+        && v.device() == dev)
+        || x1.shape().dims() != [768, 1152]
+        || residual.shape().dims() != [768, 1152]
+        || proj_bias.numel() != 1152
+        || norm_weight.numel() != 1152
+        || norm_bias.numel() != 1152
+        || hidden_out.shape().dims() != [768, 1152]
+        || normalized.shape().dims() != [768, 1152]
+        || weight.shape().dims() != [1152, 3456]
+        || bias.numel() != 3456
+        || q.shape().dims() != [768, 16, 72]
+        || k.shape().dims() != [768, 16, 72]
+        || v.shape().dims() != [768, 16, 72]
+        || !(eps.is_finite() && eps > 0.0)
+    {
+        return Ok(false);
+    }
+    let packed = nz_bf16_weight(ctx, weight, WeightVersion::new(1))?;
+    super::fusions::enqueue_vision_qkv_split_norm_950(
+        ctx, x1, residual, proj_bias, norm_weight, norm_bias, eps, hidden_out, normalized,
+        &packed, bias, q, k, v,
+    )?;
+    Ok(true)
+}
+
+#[cfg(feature = "950-bf16")]
+pub fn vision_fc1_gelu_norm_950(
+    ctx: &AscendNewContext,
+    x1: &Tensor,
+    residual: &Tensor,
+    proj_bias: &Tensor,
+    norm_weight: &Tensor,
+    norm_bias: &Tensor,
+    eps: f32,
+    weight: &Tensor,
+    bias: &Tensor,
+    hidden_out: &mut Tensor,
+    normalized: &mut Tensor,
+    output: &mut Tensor,
+) -> Result<bool> {
+    let dev = Device::Npu(ctx.device_id());
+    if !(x1.dtype() == DType::BF16
+        && residual.dtype() == DType::BF16
+        && proj_bias.dtype() == DType::BF16
+        && norm_weight.dtype() == DType::BF16
+        && norm_bias.dtype() == DType::BF16
+        && weight.dtype() == DType::BF16
+        && bias.dtype() == DType::BF16
+        && hidden_out.dtype() == DType::BF16
+        && normalized.dtype() == DType::BF16
+        && output.dtype() == DType::BF16
+        && x1.device() == dev
+        && residual.device() == dev
+        && proj_bias.device() == dev
+        && norm_weight.device() == dev
+        && norm_bias.device() == dev
+        && weight.device() == dev
+        && bias.device() == dev
+        && hidden_out.device() == dev
+        && normalized.device() == dev
+        && output.device() == dev)
+        || x1.shape().dims() != [768, 1152]
+        || residual.shape().dims() != [768, 1152]
+        || proj_bias.numel() != 1152
+        || norm_weight.numel() != 1152
+        || norm_bias.numel() != 1152
+        || weight.shape().dims() != [1152, 4304]
+        || bias.numel() != 4304
+        || hidden_out.shape().dims() != [768, 1152]
+        || normalized.shape().dims() != [768, 1152]
+        || output.shape().dims() != [768, 4304]
+        || !(eps.is_finite() && eps > 0.0)
+    {
+        return Ok(false);
+    }
+    let packed = nz_bf16_weight(ctx, weight, WeightVersion::new(1))?;
+    super::fusions::enqueue_vision_fc1_gelu_norm(
+        ctx, x1, residual, proj_bias, norm_weight, norm_bias, eps, hidden_out, normalized,
+        &packed, bias, output,
+    )?;
+    Ok(true)
+}
+
+#[cfg(feature = "950-bf16")]
+pub fn language_out_950(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    weight: &Tensor,
+    output: &mut Tensor,
+) -> Result<bool> {
+    let dev = Device::Npu(ctx.device_id());
+    if !(input.dtype() == DType::BF16
+        && weight.dtype() == DType::BF16
+        && output.dtype() == DType::BF16
+        && input.device() == dev
+        && weight.device() == dev
+        && output.device() == dev)
+        || input.shape().dims() != [951, 2048]
+        || weight.shape().dims() != [2048, 2048]
+        || output.shape().dims() != [951, 2048]
+    {
+        return Ok(false);
+    }
+    super::fusions::enqueue_language_out_950(ctx, input, weight, output)?;
+    Ok(true)
+}
+
+#[cfg(feature = "950-bf16")]
+pub fn gemm_bias_gelu(ctx: &AscendNewContext, args: GemmBiasGeluArgs<'_>) -> Result<()> {
+    let a = args.gemm.a.shape().dims();
+    let b = args.gemm.b.shape().dims();
+    let bias = args.bias.shape().dims();
+    if a == [768, 1152]
+        && b == [1152, 4304]
+        && args.gemm.out.shape().dims() == [768, 4304]
+        && bias == [4304]
+        && args.gemm.a.dtype() == DType::BF16
+        && args.gemm.b.dtype() == DType::BF16
+        && args.bias.dtype() == DType::BF16
+        && args.gemm.out.dtype() == DType::BF16
+    {
+        {
+            let packed = nz_bf16_weight(ctx, args.gemm.b, WeightVersion::new(1))?;
+            return super::fusions::enqueue_vision_fc1_gelu(
+                ctx,
+                args.gemm.a,
+                &packed,
+                args.bias,
+                args.gemm.out,
+            );
+        }
+    }
+    Err(Error::Other(
+        "gemm_bias_gelu: unsupported shape/dtype for fused vision FC1 lane".into(),
+    ))
+}
+
+// BF16 GEMM+bias helper for the 950 kernels.
+fn run_addmm_weight_nz_950(
+    ctx: &AscendNewContext,
+    input: &Tensor,
+    weight: &Tensor,
+    bias: &Tensor,
+    output: &mut Tensor,
+    version: WeightVersion,
+) -> Result<()> {
+    use crate::runtime::acl_tensor::{run_op, AclScalar, AclTensor};
+    use crate::runtime::ffi::aclnn::{aclnnAddmmWeightNz, aclnnAddmmWeightNzGetWorkspaceSize};
+    let packed = nz_bf16_weight(ctx, weight, version)?;
+    let nd = |t: &Tensor| -> Result<AclTensor> {
+        let storage = t.shape().dims().iter().map(|&d| d as i64).collect::<Vec<_>>();
+        Ok(AclTensor::from_device_with_storage(device_ptr(t)?, t.shape(), DType::BF16, &storage))
+    };
+    let a = nd(input)?;
+    let n = output.shape().dims()[1];
+    let k = input.shape().dims()[1];
+    let b = AclTensor::from_device_nz_bf16(device_ptr(&packed)?, k, n);
+    let bias = nd(bias)?;
+    let out = nd(output)?;
+    let unit = AclScalar::f32(1.0);
+    run_op(
+        |ws, exec| unsafe {
+            aclnnAddmmWeightNzGetWorkspaceSize(
+                bias.raw(), a.raw(), b.raw(), unit.raw(), unit.raw(), out.raw(), 0, ws, exec,
+            )
+        },
+        |ws, size, exec, stream| unsafe { aclnnAddmmWeightNz(ws, size, exec, stream) },
+        ctx.raw_stream(),
+        "aclnnAddmmWeightNz",
+    )
+    .map_err(|e| Error::Other(format!("gemm_bias_nz: {e}")))
+}
+
+// ── MXFP4 GEMM epilogues (950-mxfp4 build) ────────────────────────────────
+// Fused bias/residual/multiply/RMSNorm epilogues and the QKV-split GEMM that
+// the MXFP4 backbone composes its projections from. Gated by `950-mxfp4`, so
+// the BF16 and FP8 builds keep their own op set untouched.
+
+/// Arguments for fused GEMM + bias + residual epilogue:
+/// `out = a @ b + bias + residual`.
+pub struct GemmBiasAddArgs<'a> {
+    pub gemm: GemmArgs<'a>,
+    pub bias: Option<&'a Tensor>,
+    pub residual: &'a Tensor,
+}
+
+
+/// Arguments for fused GEMM + multiply epilogue: `out = (a @ b) * gate`.
+pub struct GemmMulArgs<'a> {
+    pub gemm: GemmArgs<'a>,
+    pub gate: &'a Tensor,
+}
+
+
+/// GEMM with fused multiply gate, residual add and RMSNorm epilogue:
+/// `residual = bf16(projection * gate) + residual`,
+/// `out = rms_norm(residual, weight)`.
+pub struct GemmMulAddRmsArgs<'a> {
+    pub gemm: GemmArgs<'a>,
+    pub gate: &'a Tensor,
+    pub residual: &'a Tensor,
+    pub norm_weight: &'a Tensor,
+    pub eps: f32,
+}
+
+
+/// GEMM with fused bias and residual add epilogue:
+/// `out = a @ b + bias + residual`.
+///
+/// Uses `aclnnFusedMatmul`'s `add` epilogue (x3 operand) so the standalone
+/// bandwidth-bound residual `aclnnAdd` disappears. The ADD epilogue requires
+/// a non-null x3 operand; bias is optional.
+pub fn gemm_bias_add(ctx: &AscendNewContext, args: GemmBiasAddArgs<'_>) -> Result<()> {
+    let out_shape = args.gemm.out.shape().dims().to_vec();
+    let res_shape = args.residual.shape().dims().to_vec();
+    if out_shape != res_shape {
+        return Err(Error::Other(format!(
+            "gemm_bias_add residual shape mismatch: out {out_shape:?} vs residual {res_shape:?}"
+        )));
+    }
+    match args.gemm.policy.impl_preference {
+        GemmImpl::AclnnFusedMatmul => gemm_fused(
+            ctx,
+            args.gemm.a,
+            args.gemm.b,
+            args.bias,
+            Some(args.residual),
+            FUSED_OP_ADD,
+            args.gemm.out,
+        ),
+        GemmImpl::AclnnMatmul => {
+            match args.bias {
+                Some(bias) => gemm_bias(
+                    ctx,
+                    GemmBiasArgs {
+                        gemm: GemmArgs {
+                            a: args.gemm.a,
+                            b: args.gemm.b,
+                            out: &mut *args.gemm.out,
+                            quantization: args.gemm.quantization,
+                            alpha: args.gemm.alpha,
+                            output_scale: args.gemm.output_scale,
+                            policy: args.gemm.policy,
+                            weight_version: args.gemm.weight_version,
+                        },
+                        bias,
+                    },
+                )?,
+                None => gemm_matmul(ctx, args.gemm.a, args.gemm.b, args.gemm.out)?,
+            }
+            let stream = ctx.raw_stream();
+            let dtype = args.gemm.out.dtype();
+            let acl_out = crate::runtime::acl_tensor::AclTensor::from_device(
+                device_ptr(args.gemm.out)?,
+                args.gemm.out.shape(),
+                dtype,
+            );
+            let acl_res = crate::runtime::acl_tensor::AclTensor::from_device(
+                device_ptr(args.residual)?,
+                args.residual.shape(),
+                dtype,
+            );
+            crate::runtime::acl_tensor::run_op(
+                |ws, exec| unsafe {
+                    crate::runtime::ffi::aclnn::aclnnAddGetWorkspaceSize(
+                        acl_out.raw(),
+                        acl_res.raw(),
+                        crate::runtime::acl_tensor::AclScalar::f32(1.0).raw(),
+                        acl_out.raw(),
+                        ws,
+                        exec,
+                    )
+                },
+                |ws, ws_size, exec, s| unsafe {
+                    crate::runtime::ffi::aclnn::aclnnAdd(ws, ws_size, exec, s)
+                },
+                stream,
+                "aclnnAdd (gemm_bias_add)",
+            )
+            .map_err(|e| Error::Other(format!("gemm_bias_add add: {e}")))
+        }
+    }
+}
+
+
+/// GEMM with a fused GELU epilogue: `out = gelu(a @ b)`.
+///
+/// Uses `aclnnFusedMatmul`'s activation epilogue so BF16 activations are
+/// produced without a separate bandwidth-bound Gelu launch. Falls back to a
+/// plain GEMM followed by an explicit Gelu when the policy selects
+/// `AclnnMatmul`.
+pub fn gemm_gelu(ctx: &AscendNewContext, args: GemmArgs<'_>) -> Result<()> {
+    if args.policy.impl_preference == GemmImpl::AclnnFusedMatmul {
+        return gemm_fused(ctx, args.a, args.b, None, None, FUSED_OP_GELU_TANH, args.out);
+    }
+    gemm_matmul(ctx, args.a, args.b, args.out)?;
+    let stream = ctx.raw_stream();
+    let dtype = args.out.dtype();
+    let acl_out = crate::runtime::acl_tensor::AclTensor::from_device(
+        device_ptr(args.out)?,
+        args.out.shape(),
+        dtype,
+    );
+    crate::runtime::acl_tensor::run_op(
+        |ws, exec| unsafe {
+            crate::runtime::ffi::aclnn::aclnnGeluGetWorkspaceSize(
+                acl_out.raw(),
+                acl_out.raw(),
+                ws,
+                exec,
+            )
+        },
+        |ws, ws_size, exec, s| unsafe {
+            crate::runtime::ffi::aclnn::aclnnGelu(ws, ws_size, exec, s)
+        },
+        stream,
+        "aclnnGelu",
+    )
+    .map_err(|e| Error::Other(format!("gemm_gelu gelu: {e}")))?;
+    Ok(())
+}
+
+
+/// GEMM with fused multiply epilogue: `out = (a @ b) * gate`.
+///
+/// Used to fold the per-step adaptive modulation gate into the projection
+/// GEMM, removing one standalone bandwidth-bound Mul launch per application.
+pub fn gemm_mul(ctx: &AscendNewContext, args: GemmMulArgs<'_>) -> Result<()> {
+    let out_shape = args.gemm.out.shape().dims().to_vec();
+    let gate_shape = args.gate.shape().dims().to_vec();
+    #[cfg(apxinf_catlass_gemm)]
+    if args.gemm.alpha == 1.0
+        && args.gemm.output_scale == 1.0
+        && matches!(&args.gemm.quantization, GemmQuantization::None)
+        && super::fusions::try_action_splitk(
+            ctx,
+            args.gemm.a,
+            args.gemm.b,
+            None,
+            Some(args.gate),
+            args.gemm.out,
+        )?
+    {
+        return Ok(());
+    }
+    let gate_full = if gate_shape == out_shape {
+        None
+    } else {
+        let mut full = ctx.allocate_output(args.gemm.out.shape().clone(), args.gemm.out.dtype())?;
+        let reshaped = if gate_shape.len() == 1 {
+            args.gate.reshape(apxinf_core::Shape::new(vec![1, gate_shape[0]]))?
+        } else {
+            args.gate.clone()
+        };
+        super::shape_ops::expand(
+            ctx,
+            &reshaped,
+            &[out_shape[0] as i64, out_shape[1] as i64],
+            &mut full,
+        )?;
+        Some(full)
+    };
+    let gate = gate_full.as_ref().unwrap_or(args.gate);
+    match args.gemm.policy.impl_preference {
+        GemmImpl::AclnnFusedMatmul => gemm_fused(
+            ctx,
+            args.gemm.a,
+            args.gemm.b,
+            None,
+            Some(gate),
+            FUSED_OP_MUL,
+            args.gemm.out,
+        ),
+        GemmImpl::AclnnMatmul => {
+            gemm_matmul(ctx, args.gemm.a, args.gemm.b, args.gemm.out)?;
+            let stream = ctx.raw_stream();
+            let dtype = args.gemm.out.dtype();
+            let acl_out = crate::runtime::acl_tensor::AclTensor::from_device(
+                device_ptr(args.gemm.out)?,
+                args.gemm.out.shape(),
+                dtype,
+            );
+            let acl_gate = crate::runtime::acl_tensor::AclTensor::from_device(
+                device_ptr(gate)?,
+                gate.shape(),
+                dtype,
+            );
+            crate::runtime::acl_tensor::run_op(
+                |ws, exec| unsafe {
+                    crate::runtime::ffi::aclnn::aclnnMulGetWorkspaceSize(
+                        acl_out.raw(),
+                        acl_gate.raw(),
+                        acl_out.raw(),
+                        ws,
+                        exec,
+                    )
+                },
+                |ws, ws_size, exec, s| unsafe {
+                    crate::runtime::ffi::aclnn::aclnnMul(ws, ws_size, exec, s)
+                },
+                stream,
+                "aclnnMul (gemm_mul)",
+            )
+            .map_err(|e| Error::Other(format!("gemm_mul mul: {e}")))?;
+            Ok(())
+        }
+    }
+}
+
+
+/// GEMM with fused multiply gate, residual add and RMSNorm.
+///
+/// Returns `Ok(true)` when the fused Catlass split-K epilogue handled the
+/// fixed action down-projection shape; `Ok(false)` means the caller must run
+/// the regular `gemm_mul` + `inplace_add_rms_norm` pair.
+pub fn gemm_mul_add_rms(
+    ctx: &AscendNewContext,
+    args: GemmMulAddRmsArgs<'_>,
+) -> Result<bool> {
+    #[cfg(apxinf_catlass_gemm)]
+    if args.gemm.alpha == 1.0
+        && args.gemm.output_scale == 1.0
+        && matches!(&args.gemm.quantization, GemmQuantization::None)
+        && super::fusions::try_action_splitk_norm(
+            ctx,
+            args.gemm.a,
+            args.gemm.b,
+            args.gate,
+            args.residual,
+            args.norm_weight,
+            args.gemm.out,
+            args.eps,
+        )?
+    {
+        return Ok(true);
+    }
+    let _ = args;
+    Ok(false)
+}
+
+
+#[cfg(apxinf_catlass_gemm)]
+pub fn gemm_qkv_split(
+    ctx: &AscendNewContext,
+    a: &Tensor,
+    b: &Tensor,
+    bias: Option<&Tensor>,
+    q_heads: usize,
+    head_dim: usize,
+    kv_heads: usize,
+) -> Result<Option<(Tensor, Tensor, Tensor)>> {
+    let Some((m, n)) = qkv_split_shape(a, b, bias, q_heads, head_dim, kv_heads) else {
+        return Ok(None);
+    };
+    let _ = n;
+    let mut q = ctx.allocate_output(
+        apxinf_core::Shape::new(vec![m, q_heads, head_dim]),
+        DType::BF16,
+    )?;
+    let mut k_t = ctx.allocate_output(
+        apxinf_core::Shape::new(vec![m, kv_heads, head_dim]),
+        DType::BF16,
+    )?;
+    let mut v = ctx.allocate_output(
+        apxinf_core::Shape::new(vec![m, kv_heads, head_dim]),
+        DType::BF16,
+    )?;
+    gemm_qkv_split_into(ctx, a, b, bias, q_heads, head_dim, kv_heads, &q, &k_t, &v)?;
+    Ok(Some((q, k_t, v)))
+}
+
+
+/// Same fused asymmetric Q/K/V projection as [`gemm_qkv_split`], but writes the
+/// three destinations into caller-provided buffers (used to stream K/V straight
+/// into the persistent prefix cache).
+#[cfg(apxinf_catlass_gemm)]
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_qkv_split_into(
+    ctx: &AscendNewContext,
+    a: &Tensor,
+    b: &Tensor,
+    bias: Option<&Tensor>,
+    q_heads: usize,
+    head_dim: usize,
+    kv_heads: usize,
+    q: &Tensor,
+    k_t: &Tensor,
+    v: &Tensor,
+) -> Result<bool> {
+    let Some((m, n)) = qkv_split_shape(a, b, bias, q_heads, head_dim, kv_heads) else {
+        return Ok(false);
+    };
+    let k = a.shape().dims()[1];
+    let split_q = q_heads * head_dim;
+    let split_kv = kv_heads * head_dim;
+    let launch = vision_qkv_split_launcher()?;
+    let bias_ptr = match bias {
+        Some(bias) => device_ptr(bias)? as *mut std::ffi::c_void,
+        None => std::ptr::null_mut(),
+    };
+    let code = unsafe {
+        launch(
+            ctx.raw_stream(),
+            device_ptr(a)? as *mut std::ffi::c_void,
+            device_ptr(b)? as *mut std::ffi::c_void,
+            bias_ptr,
+            device_ptr(q)? as *mut std::ffi::c_void,
+            device_ptr(k_t)? as *mut std::ffi::c_void,
+            device_ptr(v)? as *mut std::ffi::c_void,
+            m as u32,
+            n as u32,
+            k as u32,
+            split_q as u32,
+            split_kv as u32,
+        )
+    };
+    if code != 0 {
+        return Err(Error::Other(format!(
+            "Catlass vision QKV split launch failed: {code}"
+        )));
+    }
+    Ok(true)
+}
+
+// ── Vision QKV-split GEMM helpers (950-mxfp4 build) ───────────────────────
+// The fused vision QKV projection is a CATLASS kernel loaded from the MX GEMM
+// library at runtime; `qkv_split_shape` is the shared shape/pointer contract
+// check both the plain and the fused entry use before committing.
+
+/// Fused vision QKV projection writing `q`, `k`, `v` directly.
+///
+/// The GEMM epilogue routes each aligned 128-wide N tile into the buffer
+/// belonging to that head group, so the standalone `SplitV` that used to slice
+/// the `[rows, 3 * heads * head_dim]` projection is folded into the matmul.
+/// Returns `Ok(None)` when the shape/layout is unsupported and the caller must
+/// run the regular GEMM + split pair.
+#[cfg(apxinf_catlass_gemm)]
+type VisionQkvSplitFn = unsafe extern "C" fn(
+    *mut std::ffi::c_void,
+    *mut std::ffi::c_void,
+    *mut std::ffi::c_void,
+    *mut std::ffi::c_void,
+    *mut std::ffi::c_void,
+    *mut std::ffi::c_void,
+    *mut std::ffi::c_void,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+) -> i32;
+
+
+#[cfg(apxinf_catlass_gemm)]
+fn vision_qkv_split_launcher() -> Result<VisionQkvSplitFn> {
+    use std::ffi::{c_char, c_void, CString};
+    use std::sync::OnceLock;
+
+    extern "C" {
+        fn dlopen(file: *const c_char, mode: i32) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+    const RTLD_NOW: i32 = 2;
+
+    static LAUNCHER: OnceLock<Option<VisionQkvSplitFn>> = OnceLock::new();
+    let launcher = LAUNCHER.get_or_init(|| unsafe {
+        let path = CString::new(env!("APXINF_CATLASS_GEMM_SO")).ok()?;
+        let handle = dlopen(path.as_ptr(), RTLD_NOW);
+        if handle.is_null() {
+            return None;
+        }
+        let symbol = CString::new("launch_vision_qkv_split_gemm").ok()?;
+        let address = dlsym(handle, symbol.as_ptr());
+        if address.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<*mut c_void, VisionQkvSplitFn>(address))
+        }
+    });
+    launcher.ok_or_else(|| {
+        Error::Other(format!(
+            "cannot load Catlass vision QKV split kernel library {}",
+            env!("APXINF_CATLASS_GEMM_SO")
+        ))
+    })
+}
+
+
+#[cfg(apxinf_catlass_gemm)]
+fn qkv_split_shape(
+    a: &Tensor,
+    b: &Tensor,
+    bias: Option<&Tensor>,
+    q_heads: usize,
+    head_dim: usize,
+    kv_heads: usize,
+) -> Option<(usize, usize)> {
+    if a.dtype() != DType::BF16
+        || b.dtype() != DType::BF16
+        || q_heads == 0
+        || kv_heads == 0
+        || head_dim == 0
+        || head_dim > 256
+    {
+        return None;
+    }
+    let a_dims = a.shape().dims();
+    let b_dims = b.shape().dims();
+    if a_dims.len() != 2 || b_dims.len() != 2 {
+        return None;
+    }
+    let (m, k) = (a_dims[0], a_dims[1]);
+    let (bk, n) = (b_dims[0], b_dims[1]);
+    let split_q = q_heads.checked_mul(head_dim)?;
+    let split_kv = kv_heads.checked_mul(head_dim)?;
+    let width = split_q.checked_add(split_kv.checked_mul(2)?)?;
+    // The epilogue selects Q/K/V per 128-wide global N tile.
+    if m == 0
+        || k == 0
+        || bk != k
+        || n != width
+        || split_q % 128 != 0
+        || split_kv % 128 != 0
+        || m > u32::MAX as usize
+        || n > u32::MAX as usize
+        || k > u32::MAX as usize
+    {
+        return None;
+    }
+    if let Some(bias) = bias {
+        if bias.dtype() != DType::BF16 || bias.numel() != n {
+            return None;
+        }
+    }
+    Some((m, n))
 }
