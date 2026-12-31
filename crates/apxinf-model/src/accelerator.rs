@@ -25,6 +25,7 @@ pub(crate) fn create_backend_with_recipe_options(
     recipe_cache_dir: Option<String>,
 ) -> Result<Arc<dyn Backend>> {
     match device {
+        Device::Npu(_) => Err(apxinf_core::Error::UnsupportedDevice(device)),
         Device::Cpu => Ok(Arc::new(apxinf_cpu::CpuBackend)),
         // MACA has a native PI0.5 runtime, no portable text backend.
         Device::Maca(_) => Err(apxinf_core::Error::UnsupportedDevice(device)),

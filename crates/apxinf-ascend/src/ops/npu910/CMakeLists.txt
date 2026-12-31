@@ -1,0 +1,63 @@
+cmake_minimum_required(VERSION 3.16)
+project(apxinf_910b_selective_int8_kernels LANGUAGES CXX)
+if(APXINF_PACKED_BF16)
+  include(packed_bf16.cmake)
+  return()
+endif()
+set(CMAKE_BUILD_TYPE Release)
+# SoC names are lower-case in CANN's tikcpp list (`ascend910b4`,
+# `ascend950pr_9589`); older callers passed `Ascend910B4`. Accept both.
+string(TOLOWER "${SOC_VERSION}" SOC_LOWER)
+if(NOT SOC_LOWER MATCHES "^ascend910")
+  message(FATAL_ERROR "Expected Ascend 910 SoC, got ${SOC_VERSION}")
+endif()
+# CANN's top-level package root, before the host-arch component
+# (`aarch64-linux` on aarch64 hosts, `x86_64-linux` on x86_64 hosts).
+if(EXISTS ${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux/tikcpp/ascendc_kernel_cmake/ascendc.cmake)
+  set(CANN_ARCH_DIR ${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux)
+elseif(EXISTS ${ASCEND_CANN_PACKAGE_PATH}/x86_64-linux/tikcpp/ascendc_kernel_cmake/ascendc.cmake)
+  set(CANN_ARCH_DIR ${ASCEND_CANN_PACKAGE_PATH}/x86_64-linux)
+else()
+  message(FATAL_ERROR "no tikcpp/ascendc_kernel_cmake under ${ASCEND_CANN_PACKAGE_PATH}")
+endif()
+message(STATUS "CANN host component: ${CANN_ARCH_DIR}")
+include(${CANN_ARCH_DIR}/tikcpp/ascendc_kernel_cmake/ascendc.cmake)
+ascendc_library(apxinf_910b_selective_int8_kernels SHARED
+    pointwise/native/pointwise_fusions.cpp
+    rope/native/rope_fusions.cpp
+    norm/native/norm_fusions.cpp
+    gemm/native/gemm_fusions.cpp
+    attention/native/attention_fusions.cpp)
+
+# Register the Cube projection and Vector kernels as independent device binaries.
+if(SOC_LOWER STREQUAL "ascend910b4" OR SOC_LOWER STREQUAL "ascend910b1")
+  ascendc_library(apxinf_910b_action_input_norm STATIC norm/native/action_input_norm.cpp)
+  ascendc_library(apxinf_910b_action_euler STATIC pointwise/native/action_euler.cpp)
+  ascendc_library(apxinf_910b_overlap_qkv STATIC rope/native/overlap_qkv.cpp)
+  ascendc_library(apxinf_910b_action_attention_output STATIC gemm/native/action_attention_output.cpp)
+  ascendc_library(apxinf_910b_action_gate_up STATIC gemm/native/action_gate_up.cpp)
+  ascendc_library(apxinf_910b_action_down STATIC gemm/native/action_down.cpp)
+  ascendc_library(apxinf_910b_action_down_merge STATIC gemm/native/action_down_merge.cpp)
+  ascendc_library(apxinf_910b_adarms_gate_vector STATIC norm/native/adarms_gate_vector.cpp)
+  ascendc_library(apxinf_910b_small_mqa_softmax_vector STATIC attention/native/small_mqa_softmax_vector.cpp)
+  ascendc_library(apxinf_910b_small_mqa_qk STATIC attention/native/small_mqa_qk.cpp)
+  ascendc_library(apxinf_910b_small_mqa_pv STATIC attention/native/small_mqa_pv.cpp)
+  ascendc_library(apxinf_910b_language_down STATIC gemm/native/language_down.cpp)
+  ascendc_library(apxinf_910b_language_gate_up_geglu STATIC gemm/native/language_gate_up_geglu.cpp)
+  ascendc_library(apxinf_910b_rounded_geglu_quant STATIC gemm/native/rounded_geglu_quant.cpp)
+  ascendc_library(apxinf_910b_geglu_quant_vector STATIC gemm/native/geglu_quant_vector.cpp)
+  ascendc_library(apxinf_910b_geglu_vector STATIC pointwise/native/geglu_vector.cpp)
+  ascendc_library(apxinf_910b_rope_vector STATIC rope/native/rope_vector.cpp)
+  ascendc_library(apxinf_910b_vision_gelu_quant STATIC gemm/native/vision_gelu_quant.cpp)
+  ascendc_library(apxinf_910b_vision_gelu_quant_padded STATIC gemm/native/vision_gelu_quant_padded.cpp)
+  ascendc_library(apxinf_910b_vision_fc1_cube STATIC gemm/native/vision_fc1_cube.cpp)
+  ascendc_library(apxinf_910b_vision_fc2 STATIC gemm/native/vision_fc2.cpp)
+  ascendc_library(apxinf_910b_language_dynamic_quant STATIC gemm/native/language_dynamic_quant.cpp)
+  ascendc_library(apxinf_910b_add_rms_dynamic_quant_vector STATIC norm/native/add_rms_dynamic_quant_vector.cpp)
+  ascendc_library(apxinf_910b_add_rounded_rms_norm_vector STATIC norm/native/add_rounded_rms_norm_vector.cpp)
+  ascendc_library(apxinf_910b_vision_add_layer_norm STATIC norm/native/vision_add_layer_norm.cpp)
+  ascendc_library(apxinf_910b_vision_qkv_cube STATIC rope/native/vision_qkv_cube.cpp)
+  ascendc_library(apxinf_910b_vision_out_cube STATIC gemm/native/vision_out_cube.cpp)
+  ascendc_library(apxinf_910b_vision_attention STATIC attention/native/vision_attention.cpp)
+  ascendc_library(apxinf_910b_vision_qkv_bias_vector STATIC rope/native/vision_qkv_bias_vector.cpp)
+endif()

@@ -140,6 +140,7 @@ impl CublasHandle {
             DType::E2M1Pair => {
                 Err("packed FP4 operands need the cuda-new block-scaled GEMM".into())
             }
+            DType::I64 | DType::E8M0 => Err(format!("{dtype} is not a cuBLAS GEMM operand").into()),
         }
     }
 
@@ -245,6 +246,7 @@ impl CublasHandle {
             DType::E2M1Pair => {
                 Err("packed FP4 operands need the cuda-new block-scaled GEMM".into())
             }
+            DType::I64 | DType::E8M0 => Err(format!("{dtype} is not a cuBLAS GEMM operand").into()),
         }
     }
 
@@ -362,6 +364,7 @@ impl CublasHandle {
             DType::E2M1Pair => {
                 Err("packed FP4 operands need the cuda-new block-scaled GEMM".into())
             }
+            DType::I64 | DType::E8M0 => Err(format!("{dtype} is not a cuBLAS GEMM operand").into()),
         }
     }
 

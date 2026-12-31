@@ -367,6 +367,7 @@ fn parse_dtype(s: &str) -> Option<DType> {
         "BF16" => Some(DType::BF16),
         "F8_E4M3" => Some(DType::F8E4M3),
         "I32" => Some(DType::I32),
+        "I64" => Some(DType::I64),
         // SafeTensors has no sub-byte float dtype, so quantizers that emit
         // packed FP4 store it as U8 with the trailing dimension halved.
         // `E2M1Pair` means exactly that -- one byte holding two E2M1 values --

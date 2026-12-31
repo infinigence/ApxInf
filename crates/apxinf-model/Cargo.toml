@@ -5,6 +5,7 @@ edition = "2021"
 license = "Apache-2.0"
 
 [dependencies]
+apxinf-ascend = { path = "../apxinf-ascend", optional = true }
 apxinf-core = { path = "../apxinf-core" }
 apxinf-cpu = { path = "../apxinf-cpu" }
 apxinf-mlx = { path = "../apxinf-mlx", optional = true }
@@ -34,6 +35,12 @@ sha2 = "0.10"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 [features]
+ascend-runtime = ["dep:apxinf-ascend"]
+ascend-910b-selective-int8 = ["ascend-runtime", "apxinf-ascend/910b-selective-int8"]
+ascend-910b-bf16 = ["ascend-runtime", "apxinf-ascend/910b-bf16"]
+ascend-950-bf16 = ["ascend-runtime", "apxinf-ascend/950-bf16"]
+ascend-950-fp8 = ["ascend-runtime", "apxinf-ascend/950-fp8"]
+ascend-950-mxfp4 = ["ascend-runtime", "apxinf-ascend/950-mxfp4"]
 default = []
 openblas = ["apxinf-cpu/openblas"]
 # Full NVIDIA CUDA inference on the apxinf-cuda-new runtime.
@@ -55,6 +62,10 @@ pi05-only = ["cuda"]
 hip = ["dep:apxinf-hip"]
 dcu = ["dep:apxinf-dcu"]
 maca = ["dep:apxinf-maca"]
+
+[[example]]
+name = "pi05_ascend_bench"
+required-features = ["ascend-runtime"]
 
 [[example]]
 name = "pi05_bench"

@@ -1,0 +1,15 @@
+--- a/include/catlass/gemm/tile/tile_mmad.hpp
++++ b/include/catlass/gemm/tile/tile_mmad.hpp
+@@ -165,6 +165,12 @@
+         if constexpr (std::is_same_v<ElementA, float> && std::is_same_v<LayoutTagL1A, layout::nZ>) {
+             mmadParams.kDirectionAlign = true;
+         }
++        if constexpr (!std::is_same_v<LayoutTagL1A, layout::VectorLayout>) {
++            // Matrix tiles use ZZ in L0A even for a single row. GEMV would read ND.
++            if (m == 1) {
++                mmadParams.m = C0_NUM_PER_FRACTAL;
++            }
++        }
+ #endif
+ #if (defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201 || __NPU_ARCH__ == 9202))
+         if constexpr (std::is_same_v<LayoutTagL1A, layout::VectorLayout>) {

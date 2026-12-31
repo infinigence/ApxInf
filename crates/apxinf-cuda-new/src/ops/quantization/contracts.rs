@@ -85,15 +85,16 @@ fn invalid(message: impl Into<String>) -> Error {
     Error::Other(message.into())
 }
 
-fn dtype_code(dtype: DType) -> u32 {
+fn dtype_code(dtype: DType) -> Result<u32> {
     match dtype {
-        DType::F32 => 0,
-        DType::F16 => 1,
-        DType::BF16 => 2,
-        DType::F8E4M3 => 3,
-        DType::I8 => 4,
-        DType::I32 => 5,
-        DType::E2M1Pair => 6,
+        DType::F32 => Ok(0),
+        DType::F16 => Ok(1),
+        DType::BF16 => Ok(2),
+        DType::F8E4M3 => Ok(3),
+        DType::I8 => Ok(4),
+        DType::I32 => Ok(5),
+        DType::E2M1Pair => Ok(6),
+        DType::I64 | DType::E8M0 => Err(invalid(format!("unsupported CUDA quantization dtype {dtype}"))),
     }
 }
 
@@ -302,9 +303,9 @@ pub(crate) fn normalize(ctx: &CudaContext, args: QuantizationArgs<'_>) -> Result
         spec: abi::Spec {
             version: abi::SPEC_VERSION,
             semantic: semantic.code(),
-            input_dtype: dtype_code(expected_input),
-            output_dtype: dtype_code(expected_output),
-            scale_dtype: dtype_code(DType::F32),
+            input_dtype: dtype_code(expected_input)?,
+            output_dtype: dtype_code(expected_output)?,
+            scale_dtype: dtype_code(DType::F32)?,
             input_alignment,
             secondary_alignment,
             output_alignment,

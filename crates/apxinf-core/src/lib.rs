@@ -38,6 +38,8 @@ pub enum Device {
     /// A MetaX GPU addressed through MXMACA.
     Maca(usize),
     Metal(usize),
+    /// Huawei Ascend NPU owned by the CANN runtime.
+    Npu(usize),
 }
 
 impl Device {
@@ -58,6 +60,7 @@ impl std::fmt::Display for Device {
             Device::Dcu(id) => write!(f, "dcu:{id}"),
             Device::Maca(id) => write!(f, "maca:{id}"),
             Device::Metal(id) => write!(f, "metal:{id}"),
+            Device::Npu(id) => write!(f, "npu:{id}"),
         }
     }
 }

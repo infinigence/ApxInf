@@ -666,7 +666,7 @@ fn parse_device(spec: &str) -> Result<Device, String> {
     let (kind, index) = match normalized.split_once(':') {
         Some((kind, index)) => {
             let index = index.parse::<usize>().map_err(|_| {
-                format!("Invalid device index in '{spec}'; use cpu, cuda:N, dcu:N, or metal:N")
+                format!("Invalid device index in '{spec}'; use cpu, cuda:N, dcu:N, npu:N, or metal:N")
             })?;
             (kind, index)
         }
@@ -676,9 +676,10 @@ fn parse_device(spec: &str) -> Result<Device, String> {
         "cpu" if index == 0 => Ok(Device::Cpu),
         "cuda" | "gpu" => Ok(Device::Cuda(index)),
         "dcu" => Ok(Device::Dcu(index)),
+        "npu" => Ok(Device::Npu(index)),
         "metal" | "mlx" => Ok(Device::Metal(index)),
         _ => Err(format!(
-            "Unknown device '{spec}'; use cpu, cuda:N, dcu:N, or metal:N (mlx:N is an alias)"
+            "Unknown device '{spec}'; use cpu, cuda:N, dcu:N, npu:N, or metal:N (mlx:N is an alias)"
         )),
     }
 }

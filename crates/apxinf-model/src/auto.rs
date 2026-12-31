@@ -45,6 +45,16 @@ pub struct SyntheticWeights {
     pub seed: u64,
 }
 
+/// Load-time overrides for the Ascend PI0.5 checkpoint configuration.
+#[derive(Clone, Debug, Default)]
+pub struct AscendPi05Overrides {
+    pub config_json: Option<String>,
+    pub action_horizon: Option<usize>,
+    pub num_flow_steps: Option<usize>,
+    pub flow_start_time: Option<f32>,
+    pub denoise_solver: Option<String>,
+}
+
 /// Optional loading policy for models that have calibrated or tuned variants.
 #[derive(Clone, Debug, Default)]
 pub struct LoadOptions {
@@ -98,6 +108,8 @@ pub struct LoadOptions {
     pub num_views: Option<usize>,
     /// Explicit architecture config, overriding any on-disk `config.json`.
     pub config: Option<Pi05Config>,
+    /// Configuration overrides for the Ascend PI0.5 loader.
+    pub ascend_pi05: AscendPi05Overrides,
     /// When set, load deterministic random weights instead of a checkpoint.
     pub synthetic: Option<SyntheticWeights>,
     /// Uniform FP8 activation scale, replacing a calibration file (synthetic use).
@@ -668,6 +680,22 @@ impl AutoModel {
             )));
         }
 
+        if matches!(device, Device::Npu(_)) {
+            if model_name != "pi05" {
+                return Err(Error::UnsupportedDevice(device));
+            }
+            #[cfg(any(
+                feature = "ascend-910b-bf16",
+                feature = "ascend-910b-selective-int8",
+                feature = "ascend-950-bf16",
+                feature = "ascend-950-fp8",
+                feature = "ascend-950-mxfp4"
+            ))]
+            return crate::ascend_pi05::load(path, device, options);
+            #[cfg(not(feature = "ascend-runtime"))]
+            return Err(Error::UnsupportedDevice(device));
+        }
+
         if matches!(device, Device::Dcu(_)) || model_name == "pi05-dcu" {
             if !matches!(device, Device::Dcu(_)) || !matches!(model_name, "pi05" | "pi05-dcu") {
                 return Err(Error::UnsupportedDevice(device));
@@ -774,7 +802,7 @@ impl AutoModel {
         let device_name = match device {
             Device::Cuda(_) => Some("cuda"),
             Device::Hip(_) => Some("hip"),
-            Device::Dcu(_) | Device::Maca(_) | Device::Metal(_) | Device::Cpu => None,
+            Device::Dcu(_) | Device::Maca(_) | Device::Metal(_) | Device::Npu(_) | Device::Cpu => None,
         };
 
         let specific_name = device_name.map(|suffix| format!("{model_name}-{suffix}"));

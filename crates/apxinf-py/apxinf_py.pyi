@@ -166,10 +166,12 @@ class ModelRunner:
         model_variant: str | None = ...,
         weight_layout_budget_bytes: int | None = ...,
         execution: str | None = ...,
+        *,
+        denoise_solver: str | None = ...,
     ) -> "ModelRunner":
         """Load a checkpoint through the unified ``AutoModel`` frontend.
 
-        ``device`` is ``cuda:N`` (default) or ``cpu``.
+        ``device`` may be ``npu:N`` for PI0.5 with Ascend support.
         ``precision`` is ``auto`` (default), ``fp8``, ``bf16``, or ``int8``.
         PI0.5 uses ``model_variant``: CUDA accepts ``auto``, ``bf16``,
         ``fp8_static``, ``int8_dynamic``; CPU accepts ``auto``/``fp32_reference``.
@@ -182,6 +184,7 @@ class ModelRunner:
         own count), which is numerically equivalent to openpi padding + masking
         the absent views but skips their patch tokens.
         ``num_flow_steps`` and ``flow_start_time`` are PI0.5 deployment overrides.
+        ``denoise_solver`` selects ``euler`` or ``ab2`` on Ascend PI0.5.
         ``sampling_seed`` seeds the implicit device-side noise stream.
         ``weight_layout_budget_bytes`` limits live extra PI0.5 BF16/FP8
         language gate/up weight layouts. ``None`` permits one extra per weight
@@ -215,6 +218,8 @@ class ModelRunner:
         model_variant: str | None = ...,
         weight_layout_budget_bytes: int | None = ...,
         execution: str | None = ...,
+        *,
+        denoise_solver: str | None = ...,
     ) -> "ModelRunner": ...
 
     @staticmethod
@@ -404,6 +409,12 @@ class ModelRunner:
     def device(self) -> str: ...
     @property
     def model_variant(self) -> str | None: ...
+    @property
+    def num_flow_steps(self) -> int | None: ...
+    @property
+    def flow_start_time(self) -> float | None: ...
+    @property
+    def denoise_solver(self) -> str | None: ...
     @property
     def action_dim(self) -> int: ...
     @property

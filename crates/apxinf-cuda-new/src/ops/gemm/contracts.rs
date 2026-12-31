@@ -354,6 +354,7 @@ pub(crate) fn dtype(dtype: DType) -> Result<u32> {
         DType::I8 => Ok(4),
         DType::I32 => Ok(5),
         DType::E2M1Pair => Ok(6),
+        DType::I64 | DType::E8M0 => Err(invalid(format!("unsupported CUDA GEMM dtype {dtype}"))),
     }
 }
 
