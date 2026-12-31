@@ -5,6 +5,7 @@ edition = "2021"
 license = "Apache-2.0"
 
 [dependencies]
+apxinf-ascend = { path = "../apxinf-ascend", optional = true }
 apxinf-core = { path = "../apxinf-core" }
 apxinf-cpu = { path = "../apxinf-cpu" }
 apxinf-mlx = { path = "../apxinf-mlx", optional = true }
@@ -34,6 +35,10 @@ sha2 = "0.10"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 [features]
+ascend-runtime = ["dep:apxinf-ascend"]
+ascend-910b-bf16-cann = ["ascend-runtime", "apxinf-ascend/910b-bf16-cann"]
+ascend-910b-bf16-native = ["ascend-910b-bf16-cann", "apxinf-ascend/910b-bf16-native"]
+ascend-910b-bf16-int8 = ["ascend-910b-bf16-native", "apxinf-ascend/910b-bf16-int8"]
 default = []
 openblas = ["apxinf-cpu/openblas"]
 # Full NVIDIA CUDA inference on the apxinf-cuda-new runtime.

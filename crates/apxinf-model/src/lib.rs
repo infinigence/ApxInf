@@ -3,6 +3,8 @@
 #![cfg_attr(not(test), deny(unsafe_code))]
 
 mod accelerator;
+#[cfg(feature = "ascend-910b-bf16-cann")]
+pub mod ascend_walloss;
 pub mod asr_trait;
 pub mod auto;
 pub mod bounded_cache;

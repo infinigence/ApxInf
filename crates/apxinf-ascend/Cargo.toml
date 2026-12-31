@@ -1,0 +1,20 @@
+[package]
+name = "apxinf-ascend"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[features]
+910b-selective-int8 = []
+950-bf16 = []
+910b-bf16 = []
+910b-bf16-cann = []
+910b-bf16-native = ["910b-bf16-cann"]
+910b-bf16-int8 = ["910b-bf16-native"]
+
+[dependencies]
+apxinf-core = { path = "../apxinf-core" }
+apxinf-cpu = { path = "../apxinf-cpu" }
+half = { version = "2", features = ["bytemuck"] }
+bytemuck = "1"
+libc = "0.2"

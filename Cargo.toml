@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/apxinf-ascend",
     "crates/apxinf-audio-serving",
     "crates/apxinf-core",
     "crates/apxinf-cpu",
