@@ -171,12 +171,12 @@ impl AscendBuffer {
         Self { inner, device_id }
     }
 
-    /// Copy host bytes into this device buffer.
-    pub fn copy_from_host(&self, host_bytes: &[u8]) -> Result<()> {
+    /// Transfer host bytes synchronously using ACL memcpy.
+    pub fn copy_host_bytes_blocking(&self, host_bytes: &[u8]) -> Result<()> {
         let len = host_bytes.len();
         if len > self.inner.len() {
             return Err(Error::Other(format!(
-                "copy_from_host: {len} bytes > buffer size {}",
+                "copy_host_bytes_blocking: {len} bytes > buffer size {}",
                 self.inner.len()
             )));
         }
@@ -186,7 +186,7 @@ impl AscendBuffer {
                 host_bytes.as_ptr() as *const std::ffi::c_void,
                 len,
             )
-            .map_err(|e| Error::Other(format!("copy_from_host: {e}")))?;
+            .map_err(|e| Error::Other(format!("copy_host_bytes_blocking: {e}")))?;
         }
         Ok(())
     }

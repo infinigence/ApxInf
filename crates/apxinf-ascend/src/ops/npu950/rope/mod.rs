@@ -136,8 +136,8 @@ fn get_or_compute_cos_sin(
     // Use session-aware alloc to avoid aclrtMemset during RI capture.
     let cos_buf = crate::runtime::execution::buffer::AscendBuffer::alloc_zeros(cos_bytes_len, ctx.device_id())?;
     let sin_buf = crate::runtime::execution::buffer::AscendBuffer::alloc_zeros(sin_bytes_len, ctx.device_id())?;
-    cos_buf.copy_from_host(&cos_bytes_vec)?;
-    sin_buf.copy_from_host(&sin_bytes_vec)?;
+    cos_buf.copy_host_bytes_blocking(&cos_bytes_vec)?;
+    sin_buf.copy_host_bytes_blocking(&sin_bytes_vec)?;
 
     let cos_ptr = cos_buf.raw_ptr();
     let sin_ptr = sin_buf.raw_ptr();
