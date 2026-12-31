@@ -244,6 +244,7 @@ class Pi05Policy:
             "model_action_dim": model_runner.action_dim,
             "num_flow_steps": getattr(model_runner, "num_flow_steps", None),
             "flow_start_time": getattr(model_runner, "flow_start_time", None),
+            "denoise_solver": getattr(model_runner, "denoise_solver", None),
             "num_views": model_runner.num_views,
             "image_size": [model_runner.image_size, model_runner.image_size],
             "image_keys": list(self.image_keys),
@@ -349,6 +350,7 @@ class Pi05Policy:
         action_horizon: Optional[int] = None,
         num_flow_steps: Optional[int] = None,
         flow_start_time: Optional[float] = None,
+        denoise_solver: Optional[str] = None,
         seed: int = 0,
         discrete_state: bool = False,
         state_norm_key: str = "state",
@@ -502,6 +504,7 @@ class Pi05Policy:
                 **({"num_views": int(num_views)} if num_views is not None else {}),
                 **({"num_flow_steps": int(num_flow_steps)} if num_flow_steps is not None else {}),
                 **({"flow_start_time": float(flow_start_time)} if flow_start_time is not None else {}),
+                **({"denoise_solver": denoise_solver} if denoise_solver is not None else {}),
                 sampling_seed=int(seed),
             )
         elif weight_layout_budget_bytes is not None:
@@ -526,7 +529,7 @@ class Pi05Policy:
             )
         elif (
             num_flow_steps is not None
-            and hasattr(model_runner, "num_flow_steps")
+            and getattr(model_runner, "num_flow_steps", None) is not None
             and int(num_flow_steps) != int(model_runner.num_flow_steps)
         ):
             raise ValueError(
@@ -536,13 +539,17 @@ class Pi05Policy:
             )
         elif (
             flow_start_time is not None
-            and hasattr(model_runner, "flow_start_time")
+            and getattr(model_runner, "flow_start_time", None) is not None
             and float(flow_start_time) != float(model_runner.flow_start_time)
         ):
             raise ValueError(
                 f"Pi05Policy.from_pretrained: flow_start_time={flow_start_time} but "
                 f"the model passed in was loaded with {model_runner.flow_start_time}; pass "
                 "flow_start_time to the load call instead"
+            )
+        if denoise_solver is not None and denoise_solver != getattr(model_runner, "denoise_solver", None):
+            raise ValueError(
+                "Pi05Policy.from_pretrained: denoise_solver conflicts with the supplied model runner"
             )
 
         tokenizer = PromptTokenizer(

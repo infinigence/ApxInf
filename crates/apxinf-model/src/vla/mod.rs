@@ -283,6 +283,11 @@ pub trait VlaRuntime {
         None
     }
 
+    /// Resolved fixed flow schedule (step count, start time, solver), if exposed.
+    fn denoise_schedule(&self) -> Option<(usize, f32, &'static str)> {
+        None
+    }
+
     /// Fixed input/output capabilities of this loaded checkpoint.
     fn contract(&self) -> VlaContract;
 

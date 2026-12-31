@@ -1,0 +1,100 @@
+--- a/include/catlass/gemm/block/block_mmad_preload_async_with_callback_tla_l0c_to_ub.hpp
++++ b/include/catlass/gemm/block/block_mmad_preload_async_with_callback_tla_l0c_to_ub.hpp
+@@ -259,6 +259,9 @@
+         GemmCoord l1TileShape(L1_TILE_M, L1_TILE_N, L1_TILE_K);
+         GemmCoord l0TileShape(L0_TILE_M, L0_TILE_N, L0_TILE_K);
+ 
++        uint32_t preCount = preloadedBCount;
++        preloadedBCount = 0;
++
+         uint32_t mL1Actual = mBlockActual;
+         uint32_t nL1Actual = nBlockActual;
+ 
+@@ -297,25 +300,27 @@
+             }
+ 
+             AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[l1AListId]);
+-            // Load matrix B tile from GM to L1
+-            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[l1BListId]);
+-            auto tensorL1B = tla::MakeTensor(l1BTensorList[l1BListId], L1B_LAYOUT, Arch::PositionL1{});
+-            auto tensorTileB =
+-                GetTile(tensorB, tla::MakeCoord(kL1TileIdx * L1_TILE_K, 0), tla::MakeShape(kL1Actual, nBlockActual));
+-            if constexpr (ENABLE_L1_RESIDENT) {
+-                if (lastAddrB[l1BListId] != tensorTileB.data().GetPhyAddr() ||
+-                    tla::get<0>(tensorTileB.coord()) != lastCoordB[l1BListId].row() ||
+-                    tla::get<1>(tensorTileB.coord()) != lastCoordB[l1BListId].column()) {
++            // Load matrix B tile from GM to L1 (unless prefetched by PreloadB)
++            if (kL1Idx >= preCount) {
++                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[l1BListId]);
++                auto tensorL1B = tla::MakeTensor(l1BTensorList[l1BListId], L1B_LAYOUT, Arch::PositionL1{});
++                auto tensorTileB =
++                    GetTile(tensorB, tla::MakeCoord(kL1TileIdx * L1_TILE_K, 0), tla::MakeShape(kL1Actual, nBlockActual));
++                if constexpr (ENABLE_L1_RESIDENT) {
++                    if (lastAddrB[l1BListId] != tensorTileB.data().GetPhyAddr() ||
++                        tla::get<0>(tensorTileB.coord()) != lastCoordB[l1BListId].row() ||
++                        tla::get<1>(tensorTileB.coord()) != lastCoordB[l1BListId].column()) {
++                        copyGmToL1B(tensorL1B, tensorTileB);
++                        lastCoordB[l1BListId] = MatrixCoord{
++                            (uint32_t)tla::get<0>(tensorTileB.coord()), (uint32_t)tla::get<1>(tensorTileB.coord())};
++                        lastAddrB[l1BListId] = const_cast<__gm__ typename AscendC::GlobalTensor<ElementB>::PrimType*>(
++                            tensorTileB.data().GetPhyAddr());
++                    }
++                } else {
+                     copyGmToL1B(tensorL1B, tensorTileB);
+-                    lastCoordB[l1BListId] = MatrixCoord{
+-                        (uint32_t)tla::get<0>(tensorTileB.coord()), (uint32_t)tla::get<1>(tensorTileB.coord())};
+-                    lastAddrB[l1BListId] = const_cast<__gm__ typename AscendC::GlobalTensor<ElementB>::PrimType*>(
+-                        tensorTileB.data().GetPhyAddr());
+                 }
+-            } else {
+-                copyGmToL1B(tensorL1B, tensorTileB);
++                AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[l1BListId]);
+             }
+-            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[l1BListId]);
+ 
+             if constexpr (HAS_BIAS && !std::is_same_v<TensorBias, EmptyClass>) {
+                 if (kL1Idx == 0) {
+@@ -530,6 +535,35 @@
+         }
+     }
+ 
++    // Issue the first min(L1B_STAGES, ceil(K / L1_TILE_K)) B-tile loads
++    // independently of the A tile. The next operator() call skips those B
++    // loads and consumes the prefetched L1 stages, so an independent producer
++    // (e.g. a paired AIV prologue) can overlap with the weight fetch.
++    template <class TensorB>
++    CATLASS_DEVICE void PreloadB(TensorB& tensorB, GemmCoord const& actualShape)
++    {
++        using CopyGmToL1B = typename TileCopy::template CopyGmToL1B<TensorB>;
++        CopyGmToL1B copyGmToL1B;
++        uint32_t kBlockActual = actualShape.k();
++        uint32_t nBlockActual = actualShape.n();
++        uint32_t kL1Loop = CeilDiv<L1_TILE_K>(kBlockActual);
++        uint32_t count = kL1Loop < L1B_STAGES ? kL1Loop : L1B_STAGES;
++        uint32_t slot = l1BListId;
++        for (uint32_t kL1Idx = 0; kL1Idx < count; ++kL1Idx) {
++            uint32_t kL1Actual =
++                (kL1Idx < kL1Loop - 1) ? L1_TILE_K : (kBlockActual - kL1Idx * L1_TILE_K);
++            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[slot]);
++            auto tensorL1B = tla::MakeTensor(l1BTensorList[slot], L1B_LAYOUT, Arch::PositionL1{});
++            auto tensorTileB = GetTile(
++                tensorB, tla::MakeCoord(kL1Idx * L1_TILE_K, 0),
++                tla::MakeShape(kL1Actual, nBlockActual));
++            copyGmToL1B(tensorL1B, tensorTileB);
++            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[slot]);
++            slot = (slot + 1 < L1B_STAGES) ? (slot + 1) : 0;
++        }
++        preloadedBCount = count;
++    }
++
+ private:
+     struct L1TileMmadParams {
+         uint32_t l1AListId;
+@@ -779,6 +813,7 @@
+     L1TileMmadParams l1TileMmadParamsList[PRELOAD_STAGES];
+     uint32_t l1TileMmadParamsId{0};
+     uint32_t preloadCount{0};
++    uint32_t preloadedBCount{0};
+ 
+     __gm__ typename AscendC::GlobalTensor<ElementA>::PrimType* lastAddrA[L1A_STAGES];
+     __gm__ typename AscendC::GlobalTensor<ElementB>::PrimType* lastAddrB[L1B_STAGES];

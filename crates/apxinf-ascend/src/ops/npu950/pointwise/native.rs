@@ -1,0 +1,220 @@
+use std::ffi::c_void;
+
+extern "C" {
+    pub(crate) fn launch_geglu(
+        stream: *mut c_void,
+        x: *mut c_void,
+        out: *mut c_void,
+        rows: u32,
+        cols: u32,
+        blocks: u32,
+    ) -> i32;
+    pub(crate) fn launch_geglu_v2_b(
+        stream: *mut c_void,
+        x: *mut c_void,
+        out: *mut c_void,
+        rows: u32,
+        cols: u32,
+        blocks: u32,
+    ) -> i32;
+    pub(crate) fn launch_geglu_f8_reg(
+        stream: *mut c_void,
+        x: *mut c_void,
+        out: *mut c_void,
+        rows: u32,
+        cols: u32,
+        tile: u32,
+        blocks: u32,
+    ) -> i32;
+    pub(crate) fn launch_geglu_f8(
+        stream: *mut c_void,
+        x: *mut c_void,
+        out: *mut c_void,
+        rows: u32,
+        cols: u32,
+        blocks: u32,
+    ) -> i32;
+    pub(crate) fn launch_pointwise(
+        stream: *mut c_void,
+        x: *mut c_void,
+        style: *mut c_void,
+        y: *mut c_void,
+        out: *mut c_void,
+        rows: u32,
+        cols: u32,
+        mode: u32,
+    ) -> i32;
+    pub(crate) fn launch_fused_bias_gelu(
+        stream: *mut c_void,
+        x: *mut c_void,
+        bias: *mut c_void,
+        out: *mut c_void,
+        rows: u32,
+        cols: u32,
+        blocks: u32,
+    ) -> i32;
+    pub(crate) fn launch_euler_update_bf16(
+        stream: *mut c_void,
+        state: *mut c_void,
+        velocity: *mut c_void,
+        out: *mut c_void,
+        dt: f32,
+    ) -> i32;
+    pub(crate) fn launch_vision_bias_gelu_f8_reg(
+        stream: *mut c_void,
+        x: *mut c_void,
+        bias: *mut c_void,
+        out: *mut c_void,
+        rows: u32,
+        cols: u32,
+        blocks: u32,
+    ) -> i32;
+    pub(crate) fn launch_expert_gateup_geglu(
+        stream: *mut c_void,
+        a: *mut c_void,
+        w: *mut c_void,
+        scale: *mut c_void,
+        ws: *mut c_void,
+        out: *mut c_void,
+        blocks: u32,
+    ) -> i32;
+    pub(crate) fn launch_expert_gateup_geglu_adarms(
+        stream: *mut c_void,
+        a: *mut c_void,
+        w: *mut c_void,
+        scale: *mut c_void,
+        ws: *mut c_void,
+        out: *mut c_void,
+        blocks: u32,
+        proj: *mut c_void,
+        residual: *mut c_void,
+        gate_style: *mut c_void,
+        norm_style: *mut c_void,
+        hidden_out: *mut c_void,
+        eps: f32,
+    ) -> i32;
+    pub(crate) fn launch_expert_gateup_down_adarms(
+        stream: *mut c_void,
+        a: *mut c_void,
+        w: *mut c_void,
+        scale: *mut c_void,
+        ws: *mut c_void,
+        out: *mut c_void,
+        blocks: u32,
+        proj: *mut c_void,
+        residual: *mut c_void,
+        gate_style: *mut c_void,
+        norm_style: *mut c_void,
+        hidden_out: *mut c_void,
+        eps: f32,
+        down_w: *mut c_void,
+        down_scale: *mut c_void,
+        down_out: *mut c_void,
+    ) -> i32;
+    pub(crate) fn launch_expert_qkv_rope(
+        stream: *mut c_void,
+        a: *mut c_void,
+        w: *mut c_void,
+        scale: *mut c_void,
+        ws: *mut c_void,
+        q: *mut c_void,
+        k: *mut c_void,
+        v: *mut c_void,
+        cos: *mut c_void,
+        sin: *mut c_void,
+        blocks: u32,
+    ) -> i32;
+    pub(crate) fn launch_expert_qkv_rope_adarms(
+        stream: *mut c_void,
+        a: *mut c_void,
+        w: *mut c_void,
+        scale: *mut c_void,
+        ws: *mut c_void,
+        q: *mut c_void,
+        k: *mut c_void,
+        v: *mut c_void,
+        cos: *mut c_void,
+        sin: *mut c_void,
+        blocks: u32,
+        proj: *mut c_void,
+        residual: *mut c_void,
+        gate_style: *mut c_void,
+        norm_style: *mut c_void,
+        hidden_out: *mut c_void,
+        eps: f32,
+    ) -> i32;
+    pub(crate) fn launch_lang_gateup_geglu(
+        stream: *mut c_void,
+        a: *mut c_void,
+        w: *mut c_void,
+        scale: *mut c_void,
+        ws: *mut c_void,
+        out: *mut c_void,
+    ) -> i32;
+    pub(crate) fn launch_lang_gateup_geglu_norm(
+        stream: *mut c_void,
+        a: *mut c_void,
+        w: *mut c_void,
+        scale: *mut c_void,
+        ws: *mut c_void,
+        out: *mut c_void,
+        proj: *mut c_void,
+        residual: *mut c_void,
+        norm_gamma: *mut c_void,
+        hidden_out: *mut c_void,
+        norm_eps: f32,
+    ) -> i32;
+    pub(crate) fn launch_vision_fc1_gelu(
+        stream: *mut c_void,
+        a: *mut c_void,
+        w: *mut c_void,
+        scale: *mut c_void,
+        ws: *mut c_void,
+        bias: *mut c_void,
+        out: *mut c_void,
+    ) -> i32;
+    pub(crate) fn launch_vision_fc1_gelu_norm(
+        stream: *mut c_void,
+        a: *mut c_void,
+        w: *mut c_void,
+        scale: *mut c_void,
+        ws: *mut c_void,
+        bias: *mut c_void,
+        out: *mut c_void,
+        proj: *mut c_void,
+        residual: *mut c_void,
+        out_bias: *mut c_void,
+        norm_gamma: *mut c_void,
+        norm_beta: *mut c_void,
+        hidden_out: *mut c_void,
+        norm_eps: f32,
+    ) -> i32;
+    pub(crate) fn launch_vision_qkv_fused(
+        stream: *mut c_void,
+        a: *mut c_void,
+        w: *mut c_void,
+        scale: *mut c_void,
+        bias: *mut c_void,
+        q: *mut c_void,
+        k: *mut c_void,
+        v: *mut c_void,
+    ) -> i32;
+    pub(crate) fn launch_vision_qkv_fused_norm(
+        stream: *mut c_void,
+        a: *mut c_void,
+        w: *mut c_void,
+        scale: *mut c_void,
+        bias: *mut c_void,
+        q: *mut c_void,
+        k: *mut c_void,
+        v: *mut c_void,
+        proj: *mut c_void,
+        residual: *mut c_void,
+        proj_bias: *mut c_void,
+        norm_gamma: *mut c_void,
+        norm_beta: *mut c_void,
+        hidden_out: *mut c_void,
+        norm_eps: f32,
+    ) -> i32;
+
+}
